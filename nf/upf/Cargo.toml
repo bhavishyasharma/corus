@@ -1,0 +1,16 @@
+[package]
+name = "corus-upf"
+description = "User Plane Function."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "corus-upf"
+path = "src/main.rs"

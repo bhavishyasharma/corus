@@ -1,0 +1,245 @@
+# corus architecture
+
+corus is an open source 5G Standalone (SA) core network written in Rust. This
+document records the architecture and repository layout, and the decisions
+behind them. Change it in the same PR as any change that departs from it.
+
+## Goals
+
+- **Standards first.** Target 3GPP Release 19. Every interface cites the TS
+  and version it implements, and codecs are tested against vectors from the
+  specs. The exact spec versions are pinned in `specs/README.md`.
+- **One NF, one crate.** Each network function (NF) is an independent library
+  crate with a clear boundary. NFs talk to each other only over the standard
+  interfaces, never through shared Rust state.
+- **One binary per NF.** Each NF builds its own binary (`corus-amf`,
+  `corus-smf`, ...) and ships as its own container image, so NFs scale,
+  restart and upgrade independently.
+- **Interoperable.** corus must work with third-party RANs and UE simulators
+  (UERANSIM, srsRAN, OAI) and with other cores' NFs (Open5GS, free5GC) over SBI.
+
+### Non-goals for the first milestone
+
+4G/EPC interworking (N26, SMF+PGW-C), roaming (SEPP), charging (CHF), NEF,
+network slicing beyond static NSSF config, and hardware-accelerated user plane.
+
+## Milestone 1: a UE gets an IP address and pings
+
+The first milestone uses UERANSIM as the gNB and UE. It covers:
+
+1. NG Setup between the gNB and AMF
+2. UE registration with 5G-AKA and SUCI (null scheme and Profile A)
+3. PDU session establishment for IPv4
+4. User traffic over GTP-U through the UPF to the data network
+5. Deregistration, and release of the session
+
+NFs in scope: **NRF, AMF, SMF, UPF, AUSF, UDM, UDR, PCF** (static policy) and
+**NSSF** (static config).
+
+## System view
+
+```mermaid
+flowchart LR
+  UE["UE"] -- "N1 (NAS, via gNB)" --> AMF
+  gNB["gNB"] -- "N2 NGAP/SCTP" --> AMF
+  gNB -- "N3 GTP-U/UDP" --> UPF
+  UPF -- "N6 IP" --> DN["Data network"]
+  SMF -- "N4 PFCP/UDP" --> UPF
+
+  subgraph SBI["Service-based interface: HTTP/2 + JSON"]
+    AMF
+    SMF
+    AUSF
+    UDM
+    UDR
+    PCF
+    NSSF
+    NRF
+  end
+```
+
+All control-plane NFs register with the NRF and discover each other through it.
+Indirect communication through an SCP is out of scope for milestone 1, but the
+SBI client goes through one discovery and routing layer so an SCP can be added
+there later.
+
+## Interfaces and protocol crates
+
+| Interface | Protocol | Spec | Crate | Notes |
+|-----------|----------|------|-------|-------|
+| SBI | HTTP/2 + JSON (OpenAPI) | TS 29.500, 29.501, 29.5xx | `corus-sbi`, `corus-sbi-models` | Models generated from the 3GPP OpenAPI YAML |
+| N1 | NAS-5GS | TS 24.501 | `corus-nas` | Hand-written codec; the TLV layout does not suit generators |
+| N2 | NGAP over SCTP | TS 38.413, 38.412 | `corus-ngap` | ASN.1 APER, generated from the spec ASN.1 |
+| N4 | PFCP over UDP | TS 29.244 | `corus-pfcp` | Hand-written TLV codec |
+| N3, N9 | GTP-U over UDP | TS 29.281 | `corus-gtpu` | Header and extension codec, used by the UPF and tests |
+| Security | 5G-AKA, EAP-AKA', NAS security, SUCI | TS 33.501, 35.205–208 | `corus-crypto` | Milenage, KDFs, NEA/NIA 1–3, ECIES profiles A and B |
+
+Codec crates have no I/O and no async. They take bytes and return typed
+messages, and the reverse. This keeps them fuzzable and reusable by other
+projects.
+
+## Inside a network function
+
+Every NF crate follows the same shape:
+
+```
+nf/amf/src/
+  lib.rs          pub async fn run(config, shutdown) -> Result<()>
+  config.rs       typed config section for this NF
+  context/        state: UE contexts, sessions, gNB associations
+  procedures/     3GPP procedures as explicit state machines
+  sbi/            HTTP handlers (server) and typed consumers (client)
+  n2/, n1/, n4/   transport adapters for the NF's non-SBI interfaces
+```
+
+- **Runtime.** Tokio, multi-threaded.
+- **Concurrency model.** Stateful entities (a UE in the AMF, a PDU session in
+  the SMF) are actors: one Tokio task with a mailbox per entity. Procedures for
+  one UE run in order without locks, and different UEs run in parallel. Shared
+  indexes (SUPI to UE, TEID to session) are concurrent maps that hold actor
+  handles, never state.
+- **Procedures** are written as state machines with explicit timers (T3550,
+  T3560 and so on), so retransmission and timeout paths are testable without a
+  network.
+- **State storage.** NF state is in memory for milestone 1. Subscriber data
+  lives in the UDR behind a `SubscriberStore` trait: PostgreSQL in production
+  and an in-memory store for tests.
+
+## User plane (UPF)
+
+The UPF forwards packets in the kernel with eBPF from the start. There is no
+userspace datapath.
+
+- **Control side (`nf/upf`):** the PFCP server (N4) and the session table. It
+  turns PDRs, FARs, QERs and URRs into entries in eBPF maps, and reads usage
+  counters back for usage reports. It loads and attaches the programs with
+  `aya`.
+- **Datapath (`nf/upf/ebpf`):** eBPF programs written in Rust with
+  `aya-ebpf`.
+  - Uplink: an XDP program on the N3 interface matches GTP-U by TEID, removes
+    the GTP-U/UDP/IP header and redirects the inner packet to N6.
+  - Downlink: an XDP program on the N6 interface matches the UE IP address,
+    adds the GTP-U/UDP/IP header and redirects the packet to N3.
+  - Maps: PDRs keyed by TEID (uplink) and UE IP (downlink), FARs, QERs
+    (token-bucket rate limits), and per-CPU URR counters.
+- **Slow path:** anything the programs do not forward is passed to the kernel
+  stack, where the control side handles it on ordinary sockets. That covers
+  GTP-U echo, error indication, end markers, and packets buffered while a UE
+  is idle (FAR action BUFF).
+- **Requirements:** Linux 6.1 or later, with XDP support in the NIC driver
+  (generic XDP works for labs and CI, with lower throughput). Building the
+  eBPF programs needs a nightly toolchain and `bpf-linker`. The `ebpf` crate is
+  outside the main workspace because it builds for the `bpfel-unknown-none`
+  target, and `cargo xtask build-ebpf` builds it.
+- **Testing:** program tests run packets through `BPF_PROG_TEST_RUN`. The
+  end-to-end tests use veth pairs in network namespaces.
+
+The UPF and the SCTP transport for N2 are Linux-only. Everything else builds
+and runs its unit tests on macOS.
+
+## Management and configuration
+
+corus is managed through 3GPP SA5 management services, not only through
+config files:
+
+- **Models:** the network resource models (NRMs): the generic NRM (TS 28.622,
+  28.623) and the 5GC NRM (TS 28.541), for example the `NRFFunction`
+  and `AMFFunction` IOCs.
+- **Services:** the provisioning MnS (TS 28.532) to create, read, modify and
+  delete managed objects, plus notifications. Fault and performance management
+  (TS 28.545, 28.550, 28.552) come later.
+- **Codegen:** the 28.xxx OpenAPI models are generated by the same pipeline
+  as the SBI models, so the generator must handle the full 3GPP schema set
+  rather than only what the SBI APIs reach.
+- **Placement:** every NF serves the provisioning MnS for its own NRM
+  subtree (for example `corus-nrf` serves its `NRFFunction`). There is no
+  separate OAM component.
+- **Consumers are out of scope:** corus only produces management services.
+  The operator brings the consumer (OSS, domain manager or orchestrator),
+  which talks to each NF over the standard interfaces.
+- The TOML file supplies bootstrap settings (addresses, PLMN, NRF URI).
+  Everything that the NRM defines can be changed at runtime through the
+  provisioning MnS.
+
+## Cross-cutting concerns
+
+- **Configuration:** one TOML file, one section per NF, loaded with `serde`.
+  Environment variables override file values. Each NF only reads its own
+  section, so one file can be shared by every NF in a lab, or split per
+  container.
+- **Observability:** `tracing` for structured logs and spans, with a SUPI or
+  session ID on every span. OpenTelemetry export for traces, and a Prometheus
+  endpoint for metrics.
+- **Errors:** `thiserror` in libraries and `anyhow` only at the binary edge.
+  SBI errors map to `ProblemDetails` (TS 29.571), and NAS and NGAP failures map
+  to their spec cause codes.
+- **Security:** rustls for SBI TLS, and OAuth2 client credentials through the
+  NRF (TS 33.501 §13.4). Both are optional in lab mode.
+- **Unsafe code:** forbidden by default (`#![forbid(unsafe_code)]`). Only the
+  UPF eBPF programs and the SCTP crate may opt out, with a comment that justifies each use.
+
+## Repository layout
+
+```
+corus/
+├── Cargo.toml              workspace root: members, shared deps, lints
+├── rust-toolchain.toml     pinned stable toolchain
+├── crates/                 shared libraries
+│   ├── types/              corus-types: PLMN, SUPI, SUCI, GUTI, TAI, S-NSSAI, DNN
+│   ├── crypto/             corus-crypto
+│   ├── nas/                corus-nas
+│   ├── ngap/               corus-ngap
+│   ├── pfcp/               corus-pfcp
+│   ├── gtpu/               corus-gtpu
+│   ├── sbi-models/         corus-sbi-models (generated)
+│   ├── sbi/                corus-sbi: HTTP/2 server and client, NRF client, OAuth2
+│   ├── config/             corus-config
+│   └── telemetry/          corus-telemetry
+├── nf/                     one crate and one binary per network function
+│   │                       (nf/upf/ebpf: the UPF's eBPF programs, outside the workspace)
+│   ├── nrf/  amf/  smf/  upf/  ausf/
+│   └── udm/  udr/  pcf/  nssf/
+├── xtask/                  codegen and dev tasks: `cargo xtask codegen`
+├── specs/                  vendored 3GPP OpenAPI YAML and ASN.1, with release tags
+├── config/                 example configs (e.g. `corus.example.toml`)
+├── deploy/                 docker compose and Helm chart
+├── tests/                  end-to-end tests against UERANSIM
+└── docs/                   architecture, ADRs, procedure notes
+```
+
+Crate packages are named `corus-<dir>`, for example `nf/amf` is `corus-amf`.
+Each NF crate has a `lib.rs` with `run(config, shutdown)`, which tests call
+directly, and a thin `main.rs` that builds the `corus-<nf>` binary.
+
+Generated code (SBI models, NGAP) is produced by `cargo xtask codegen` and
+checked in. This keeps normal builds fast and lets reviewers see what changed
+when the specs are updated.
+
+## Testing strategy
+
+| Layer | How |
+|-------|-----|
+| Codecs | Round-trip tests, spec test vectors (TS 35.208 for Milenage, TS 33.501 Annex C for SUCI), pcap fixtures from real gNBs, and `cargo-fuzz` targets |
+| Procedures | State-machine tests with a mock clock and mock peers |
+| NF | SBI contract tests against the OpenAPI schemas |
+| System | Docker compose with UERANSIM in CI: register, establish a session, ping |
+| Interop | Swap single NFs with Open5GS or free5GC equivalents |
+
+## Decisions
+
+| Topic | Decision |
+|-------|----------|
+| License | AGPL-3.0-only |
+| 3GPP release | Release 19 |
+| Packaging | One binary and container image per NF |
+| Subscriber store | PostgreSQL |
+| UPF datapath | eBPF (XDP) with `aya`, no userspace datapath |
+| Management | SA5 NRMs and provisioning MnS (TS 28.532), served by each NF |
+| SBI and management models | Generated with `typify` ([ADR 0002](adr/0002-sbi-and-management-models.md)) |
+| NGAP codec | Generated with `hampi` ([ADR 0001](adr/0001-ngap-codec.md)) |
+
+## Open decisions
+
+These need an owner and an ADR in `docs/adr/` before work on them starts:
+
+1. **Minimum supported Rust version** and release cadence.

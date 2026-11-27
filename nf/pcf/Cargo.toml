@@ -1,0 +1,16 @@
+[package]
+name = "corus-pcf"
+description = "Policy Control Function."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "corus-pcf"
+path = "src/main.rs"

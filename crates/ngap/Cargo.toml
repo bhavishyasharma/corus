@@ -1,0 +1,12 @@
+[package]
+name = "corus-ngap"
+description = "NGAP message codec, ASN.1 APER (TS 38.413)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

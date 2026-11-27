@@ -1,0 +1,18 @@
+# Input for `cargo xtask codegen`.
+#
+# `roots` are OpenAPI files in specs/5g-apis (globs allowed, without .yaml).
+# Every schema they define, and every schema those reference in other files,
+# is generated. Add an NF's APIs and management models here as the NF is built.
+
+[sbi-models]
+output = "crates/sbi-models/src/generated"
+roots = [
+    # Common data types
+    "TS29571_CommonData",
+    # NRF (TS 29.510)
+    "TS29510_*",
+    # Management: provisioning MnS, generic NRM, 5GC NRM (NRFFunction etc.)
+    "TS28532_*",
+    "TS28623_*",
+    "TS28541_*",
+]
