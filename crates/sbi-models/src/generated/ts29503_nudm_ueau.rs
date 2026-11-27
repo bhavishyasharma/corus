@@ -74,7 +74,7 @@ pub struct AuthEvent {
     #[serde(rename = "authRemovalInd", skip_serializing_if = "::std::option::Option::is_none")]
     pub auth_removal_ind: ::std::option::Option<bool>,
     #[serde(rename = "authType")]
-    pub auth_type: AuthType,
+    pub auth_type: NudmUeauAuthType,
     #[serde(
         rename = "dataRestorationCallbackUri",
         skip_serializing_if = "::std::option::Option::is_none"
@@ -100,76 +100,6 @@ pub struct AuthEvent {
     pub time_stamp: ::chrono::DateTime<::chrono::offset::Utc>,
     #[serde(rename = "udrRestartInd", skip_serializing_if = "::std::option::Option::is_none")]
     pub udr_restart_ind: ::std::option::Option<bool>,
-}
-#[doc = "Indicates the authentication method."]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-#[serde(untagged)]
-pub enum AuthType {
-    Known(AuthTypeKnown),
-    Other(::std::string::String),
-}
-impl ::std::fmt::Display for AuthType {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match self {
-            Self::Known(x) => x.fmt(f),
-            Self::Other(x) => x.fmt(f),
-        }
-    }
-}
-impl ::std::convert::From<AuthTypeKnown> for AuthType {
-    fn from(value: AuthTypeKnown) -> Self {
-        Self::Known(value)
-    }
-}
-#[doc = "`AuthTypeKnown`"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum AuthTypeKnown {
-    #[serde(rename = "5G_AKA")]
-    X5gAka,
-    #[serde(rename = "EAP_AKA_PRIME")]
-    EapAkaPrime,
-    #[serde(rename = "EAP_TLS")]
-    EapTls,
-    #[serde(rename = "NONE")]
-    None,
-    #[serde(rename = "EAP_TTLS")]
-    EapTtls,
-}
-impl ::std::fmt::Display for AuthTypeKnown {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match *self {
-            Self::X5gAka => f.write_str("5G_AKA"),
-            Self::EapAkaPrime => f.write_str("EAP_AKA_PRIME"),
-            Self::EapTls => f.write_str("EAP_TLS"),
-            Self::None => f.write_str("NONE"),
-            Self::EapTtls => f.write_str("EAP_TTLS"),
-        }
-    }
-}
-impl ::std::str::FromStr for AuthTypeKnown {
-    type Err = self::error::ConversionError;
-    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        match value {
-            "5G_AKA" => Ok(Self::X5gAka),
-            "EAP_AKA_PRIME" => Ok(Self::EapAkaPrime),
-            "EAP_TLS" => Ok(Self::EapTls),
-            "NONE" => Ok(Self::None),
-            "EAP_TTLS" => Ok(Self::EapTtls),
-            _ => Err("invalid value".into()),
-        }
-    }
-}
-impl ::std::convert::TryFrom<&str> for AuthTypeKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for AuthTypeKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
 }
 #[doc = "`AuthenticatedInd`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -238,7 +168,7 @@ pub struct AuthenticationInfoResult {
     #[serde(rename = "authAaa", skip_serializing_if = "::std::option::Option::is_none")]
     pub auth_aaa: ::std::option::Option<bool>,
     #[serde(rename = "authType")]
-    pub auth_type: AuthType,
+    pub auth_type: NudmUeauAuthType,
     #[serde(
         rename = "authenticationVector",
         skip_serializing_if = "::std::option::Option::is_none"
@@ -1224,11 +1154,91 @@ impl ::std::convert::TryFrom<::std::string::String> for NodeTypeKnown {
         value.parse()
     }
 }
+#[doc = "Indicates the authentication method."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum NudmUeauAuthType {
+    Known(NudmUeauAuthTypeKnown),
+    Other(::std::string::String),
+}
+impl ::std::fmt::Display for NudmUeauAuthType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match self {
+            Self::Known(x) => x.fmt(f),
+            Self::Other(x) => x.fmt(f),
+        }
+    }
+}
+impl ::std::convert::From<NudmUeauAuthTypeKnown> for NudmUeauAuthType {
+    fn from(value: NudmUeauAuthTypeKnown) -> Self {
+        Self::Known(value)
+    }
+}
+#[doc = "`NudmUeauAuthTypeKnown`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum NudmUeauAuthTypeKnown {
+    #[serde(rename = "5G_AKA")]
+    X5gAka,
+    #[serde(rename = "EAP_AKA_PRIME")]
+    EapAkaPrime,
+    #[serde(rename = "EAP_TLS")]
+    EapTls,
+    #[serde(rename = "NONE")]
+    None,
+    #[serde(rename = "EAP_TTLS")]
+    EapTtls,
+}
+impl ::std::fmt::Display for NudmUeauAuthTypeKnown {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::X5gAka => f.write_str("5G_AKA"),
+            Self::EapAkaPrime => f.write_str("EAP_AKA_PRIME"),
+            Self::EapTls => f.write_str("EAP_TLS"),
+            Self::None => f.write_str("NONE"),
+            Self::EapTtls => f.write_str("EAP_TTLS"),
+        }
+    }
+}
+impl ::std::str::FromStr for NudmUeauAuthTypeKnown {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "5G_AKA" => Ok(Self::X5gAka),
+            "EAP_AKA_PRIME" => Ok(Self::EapAkaPrime),
+            "EAP_TLS" => Ok(Self::EapTls),
+            "NONE" => Ok(Self::None),
+            "EAP_TTLS" => Ok(Self::EapTtls),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for NudmUeauAuthTypeKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for NudmUeauAuthTypeKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
 #[doc = "`NudmUeauResynchronizationInfo`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct NudmUeauResynchronizationInfo {
     pub auts: Auts,
     pub rand: Rand,
+}
+#[doc = "`NudmUeauRgAuthCtx`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct NudmUeauRgAuthCtx {
+    #[serde(rename = "authInd")]
+    pub auth_ind: bool,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub supi: ::std::option::Option<Supi>,
+    #[serde(rename = "supportedFeatures", skip_serializing_if = "::std::option::Option::is_none")]
+    pub supported_features: ::std::option::Option<SupportedFeatures>,
 }
 #[doc = "`NumOfRequestedVectors`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -1280,7 +1290,7 @@ pub struct ProSeAuthenticationInfoRequest {
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct ProSeAuthenticationInfoResult {
     #[serde(rename = "authType")]
-    pub auth_type: AuthType,
+    pub auth_type: NudmUeauAuthType,
     #[serde(
         rename = "proseAuthenticationVectors",
         skip_serializing_if = "::std::option::Option::is_none"
@@ -1357,16 +1367,6 @@ impl<'de> ::serde::Deserialize<'de> for Rand {
         ::std::convert::TryFrom::try_from(::std::string::String::deserialize(deserializer)?)
             .map_err(|e: self::error::ConversionError| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
-}
-#[doc = "`RgAuthCtx`"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct RgAuthCtx {
-    #[serde(rename = "authInd")]
-    pub auth_ind: bool,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub supi: ::std::option::Option<Supi>,
-    #[serde(rename = "supportedFeatures", skip_serializing_if = "::std::option::Option::is_none")]
-    pub supported_features: ::std::option::Option<SupportedFeatures>,
 }
 #[doc = "`ServingNetworkName`"]
 #[derive(:: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

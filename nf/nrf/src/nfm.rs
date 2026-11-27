@@ -73,9 +73,6 @@ async fn update(
     Json(ops): Json<Vec<PatchItem>>,
 ) -> Result<Response, SbiError> {
     let id = parse_id(&id)?;
-    if ops.is_empty() {
-        return Err(SbiError::new(Cause::MandatoryIeIncorrect, "the JSON Patch is empty"));
-    }
     let profile = nrf.registry.patch(id, &ops, Instant::now())?;
     let heartbeat = ops.iter().all(|op| HEARTBEAT_PATHS.contains(&op.path.as_str()));
     if heartbeat {

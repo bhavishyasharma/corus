@@ -10,3 +10,12 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+aes.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+
+[dev-dependencies]
+hex.workspace = true

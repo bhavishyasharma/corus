@@ -11,6 +11,11 @@ roots = [
     "TS29571_CommonData",
     # NRF (TS 29.510)
     "TS29510_*",
+    # UDM (TS 29.503), UDR (TS 29.504, TS 29.505), AUSF (TS 29.509)
+    "TS29503_*",
+    "TS29504_*",
+    "TS29505_*",
+    "TS29509_*",
     # Management: provisioning MnS, generic NRM, 5GC NRM (NRFFunction etc.)
     "TS28532_*",
     "TS28623_*",

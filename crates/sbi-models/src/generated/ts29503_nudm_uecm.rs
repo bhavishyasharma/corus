@@ -54,52 +54,6 @@ pub struct AuthTriggerInfo {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub supi: ::std::option::Option<Supi>,
 }
-#[doc = "Contains identities representing those UEs potentially affected by a data-loss event, or a subscriber data migration event, at the UDR\n"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
-pub struct DataRestorationNotification {
-    #[serde(rename = "anyUeInd", skip_serializing_if = "::std::option::Option::is_none")]
-    pub any_ue_ind: ::std::option::Option<bool>,
-    #[serde(
-        rename = "ausfRediscoveryInd",
-        skip_serializing_if = "::std::option::Option::is_none"
-    )]
-    pub ausf_rediscovery_ind: ::std::option::Option<bool>,
-    #[serde(rename = "dataToResync", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub data_to_resync: ::std::vec::Vec<UdmDataToResynchronize>,
-    #[serde(rename = "dnnList", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub dnn_list: ::std::vec::Vec<Dnn>,
-    #[serde(rename = "gpsiRanges", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub gpsi_ranges: ::std::vec::Vec<NnrfNfManagementIdentityRange>,
-    #[serde(
-        rename = "lastReplicationTime",
-        skip_serializing_if = "::std::option::Option::is_none"
-    )]
-    pub last_replication_time: ::std::option::Option<::chrono::DateTime<::chrono::offset::Utc>>,
-    #[serde(
-        rename = "noResynchronizationRequired",
-        skip_serializing_if = "::std::option::Option::is_none"
-    )]
-    pub no_resynchronization_required: ::std::option::Option<bool>,
-    #[serde(rename = "plmnId", skip_serializing_if = "::std::option::Option::is_none")]
-    pub plmn_id: ::std::option::Option<PlmnId>,
-    #[serde(rename = "recoveryTime", skip_serializing_if = "::std::option::Option::is_none")]
-    pub recovery_time: ::std::option::Option<::chrono::DateTime<::chrono::offset::Utc>>,
-    #[serde(rename = "rediscoveryInd", skip_serializing_if = "::std::option::Option::is_none")]
-    pub rediscovery_ind: ::std::option::Option<bool>,
-    #[serde(rename = "resetIds", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub reset_ids: ::std::vec::Vec<::std::string::String>,
-    #[serde(
-        rename = "resynchronizationTime",
-        skip_serializing_if = "::std::option::Option::is_none"
-    )]
-    pub resynchronization_time: ::std::option::Option<::chrono::DateTime<::chrono::offset::Utc>>,
-    #[serde(rename = "sNssaiList", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub s_nssai_list: ::std::vec::Vec<Snssai>,
-    #[serde(rename = "supiRanges", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub supi_ranges: ::std::vec::Vec<NnrfNfManagementSupiRange>,
-    #[serde(rename = "udmGroupId", skip_serializing_if = "::std::option::Option::is_none")]
-    pub udm_group_id: ::std::option::Option<NfGroupId>,
-}
 #[doc = "This datatype is supported by the POST HTTP method, and it includes the deregistration data.\n"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct DeregistrationData {
@@ -633,6 +587,52 @@ pub struct NudmUecmAmfNon3GppAccessRegistration {
     pub urrp_indicator: ::std::option::Option<bool>,
     #[serde(rename = "vgmlcAddress", skip_serializing_if = "::std::option::Option::is_none")]
     pub vgmlc_address: ::std::option::Option<VgmlcAddress>,
+}
+#[doc = "Contains identities representing those UEs potentially affected by a data-loss event, or a subscriber data migration event, at the UDR\n"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct NudmUecmDataRestorationNotification {
+    #[serde(rename = "anyUeInd", skip_serializing_if = "::std::option::Option::is_none")]
+    pub any_ue_ind: ::std::option::Option<bool>,
+    #[serde(
+        rename = "ausfRediscoveryInd",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub ausf_rediscovery_ind: ::std::option::Option<bool>,
+    #[serde(rename = "dataToResync", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub data_to_resync: ::std::vec::Vec<UdmDataToResynchronize>,
+    #[serde(rename = "dnnList", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub dnn_list: ::std::vec::Vec<Dnn>,
+    #[serde(rename = "gpsiRanges", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub gpsi_ranges: ::std::vec::Vec<NnrfNfManagementIdentityRange>,
+    #[serde(
+        rename = "lastReplicationTime",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub last_replication_time: ::std::option::Option<::chrono::DateTime<::chrono::offset::Utc>>,
+    #[serde(
+        rename = "noResynchronizationRequired",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub no_resynchronization_required: ::std::option::Option<bool>,
+    #[serde(rename = "plmnId", skip_serializing_if = "::std::option::Option::is_none")]
+    pub plmn_id: ::std::option::Option<PlmnId>,
+    #[serde(rename = "recoveryTime", skip_serializing_if = "::std::option::Option::is_none")]
+    pub recovery_time: ::std::option::Option<::chrono::DateTime<::chrono::offset::Utc>>,
+    #[serde(rename = "rediscoveryInd", skip_serializing_if = "::std::option::Option::is_none")]
+    pub rediscovery_ind: ::std::option::Option<bool>,
+    #[serde(rename = "resetIds", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub reset_ids: ::std::vec::Vec<::std::string::String>,
+    #[serde(
+        rename = "resynchronizationTime",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub resynchronization_time: ::std::option::Option<::chrono::DateTime<::chrono::offset::Utc>>,
+    #[serde(rename = "sNssaiList", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub s_nssai_list: ::std::vec::Vec<Snssai>,
+    #[serde(rename = "supiRanges", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub supi_ranges: ::std::vec::Vec<NnrfNfManagementSupiRange>,
+    #[serde(rename = "udmGroupId", skip_serializing_if = "::std::option::Option::is_none")]
+    pub udm_group_id: ::std::option::Option<NfGroupId>,
 }
 #[doc = "This data type contains the IP-SW-GW routing information."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]

@@ -102,8 +102,10 @@ nf/amf/src/
   T3560 and so on), so retransmission and timeout paths are testable without a
   network.
 - **State storage.** NF state is in memory for milestone 1. Subscriber data
-  lives in the UDR behind a `SubscriberStore` trait: PostgreSQL in production
-  and an in-memory store for tests.
+  lives in the UDR's `SubscriberStore`: PostgreSQL in production and an
+  in-memory store for tests and labs. Each resource is stored as the JSON of
+  its TS 29.505 data type, checked against the generated model on every
+  write, so the 3GPP models are the schema.
 
 ## User plane (UPF)
 

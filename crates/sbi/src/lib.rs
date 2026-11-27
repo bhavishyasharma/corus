@@ -15,10 +15,12 @@
 pub mod client;
 mod error;
 mod json;
+mod patch;
 pub mod server;
 
 pub use error::{Cause, SbiError};
 pub use json::{Json, parse_json};
+pub use patch::apply_patch;
 
 /// Media type of JSON bodies (TS 29.500 §5.4).
 pub const APPLICATION_JSON: &str = "application/json";

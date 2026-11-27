@@ -16,6 +16,7 @@ axum.workspace = true
 bytes.workspace = true
 corus-sbi-models.workspace = true
 http.workspace = true
+json-patch.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

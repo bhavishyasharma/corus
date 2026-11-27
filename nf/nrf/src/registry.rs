@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
-use corus_sbi::{Cause, SbiError, parse_json};
+use corus_sbi::{Cause, SbiError, apply_patch};
 use corus_sbi_models::{
     NnrfNfManagementNfProfile as NfProfile, NnrfNfManagementNfStatus as NfStatus,
     NnrfNfManagementNfStatusKnown as NfStatusKnown, PatchItem,
@@ -71,19 +71,9 @@ impl Registry {
     /// Apply a JSON Patch to a profile (TS 29.510 §5.2.2.3). This is also how
     /// NFs send heartbeats, so it refreshes the NF's heartbeat.
     pub fn patch(&self, id: Uuid, ops: &[PatchItem], now: Instant) -> Result<NfProfile, SbiError> {
-        let patch: json_patch::Patch = serde_json::to_value(ops)
-            .and_then(serde_json::from_value)
-            .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("invalid JSON Patch: {e}")))?;
-
         let mut nfs = self.write();
         let entry = nfs.get_mut(&id).ok_or_else(|| not_found(id))?;
-        let mut doc = serde_json::to_value(&entry.profile)
-            .map_err(|e| SbiError::new(Cause::SystemFailure, format!("serializing profile: {e}")))?;
-        json_patch::patch(&mut doc, &patch)
-            .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("JSON Patch does not apply: {e}")))?;
-        let bytes = serde_json::to_vec(&doc)
-            .map_err(|e| SbiError::new(Cause::SystemFailure, format!("serializing profile: {e}")))?;
-        let mut updated: NfProfile = parse_json(&bytes)?;
+        let mut updated = apply_patch(&entry.profile, ops)?;
 
         if updated.nf_instance_id.0 != id {
             return Err(modification_not_allowed(

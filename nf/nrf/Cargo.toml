@@ -21,7 +21,6 @@ axum.workspace = true
 corus-sbi.workspace = true
 corus-sbi-models.workspace = true
 http.workspace = true
-json-patch.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

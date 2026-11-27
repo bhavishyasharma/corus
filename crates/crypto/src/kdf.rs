@@ -1,0 +1,103 @@
+//! Key derivation: the generic KDF (TS 33.220 Annex B.2) and the 5G-AKA
+//! derivations of TS 33.501 Annex A.
+
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// The generic KDF: HMAC-SHA-256(key, S) with
+/// S = FC ‖ P0 ‖ L0 ‖ P1 ‖ L1 ‖ …, where Li is the length of Pi as two
+/// big-endian bytes (TS 33.220 Annex B.2).
+pub fn kdf(key: &[u8], fc: u8, params: &[&[u8]]) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC takes keys of any length");
+    mac.update(&[fc]);
+    for p in params {
+        let len = u16::try_from(p.len()).expect("KDF parameters are under 64 KiB");
+        mac.update(p);
+        mac.update(&len.to_be_bytes());
+    }
+    mac.finalize().into_bytes().into()
+}
+
+/// The serving network name (TS 24.501 §9.12.1, TS 33.501 §6.1.1.4):
+/// `5G:mnc<MNC>.mcc<MCC>.3gppnetwork.org`, with a two-digit MNC padded to three.
+pub fn serving_network_name(mcc: &str, mnc: &str) -> String {
+    format!("5G:mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org")
+}
+
+/// K_AUSF from CK ‖ IK (TS 33.501 Annex A.2).
+pub fn kausf(ck: &[u8; 16], ik: &[u8; 16], serving_network_name: &str, sqn_xor_ak: &[u8; 6]) -> [u8; 32] {
+    kdf(&ck_ik(ck, ik), 0x6a, &[serving_network_name.as_bytes(), sqn_xor_ak])
+}
+
+/// RES* or XRES* from CK ‖ IK: the 128 least significant bits of the KDF
+/// output (TS 33.501 Annex A.4).
+pub fn res_star(ck: &[u8; 16], ik: &[u8; 16], serving_network_name: &str, rand: &[u8; 16], res: &[u8]) -> [u8; 16] {
+    let out = kdf(&ck_ik(ck, ik), 0x6b, &[serving_network_name.as_bytes(), rand, res]);
+    out[16..].try_into().unwrap()
+}
+
+/// HRES* or HXRES*: the 128 least significant bits of SHA-256(RAND ‖ RES*)
+/// (TS 33.501 Annex A.5).
+pub fn hres_star(rand: &[u8; 16], res_star: &[u8; 16]) -> [u8; 16] {
+    let digest = Sha256::new().chain_update(rand).chain_update(res_star).finalize();
+    digest[16..].try_into().unwrap()
+}
+
+/// K_SEAF from K_AUSF (TS 33.501 Annex A.6).
+pub fn kseaf(kausf: &[u8; 32], serving_network_name: &str) -> [u8; 32] {
+    kdf(kausf, 0x6c, &[serving_network_name.as_bytes()])
+}
+
+fn ck_ik(ck: &[u8; 16], ik: &[u8; 16]) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(ck);
+    key[16..].copy_from_slice(ik);
+    key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn h<const N: usize>(s: &str) -> [u8; N] {
+        hex::decode(s).unwrap().try_into().unwrap()
+    }
+
+    /// TS 33.501 gives no test data for these derivations. The expected values
+    /// come from an independent implementation (Python's `hmac`/`hashlib`)
+    /// of the same layout, with CK, IK, RAND, RES and SQN ⊕ AK from TS 35.208
+    /// test set 1.
+    #[test]
+    fn derivations_match_a_reference_implementation() {
+        let ck = h("b40ba9a3c58b2a05bbf0d987b21bf8cb");
+        let ik = h("f769bcd751044604127672711c6d3441");
+        let rand = h("23553cbe9637a89d218ae64dae47bf35");
+        let res: [u8; 8] = h("a54211d5e3ba50bf");
+        let sqn_xor_ak: [u8; 6] = std::array::from_fn(|i| h::<6>("ff9bb4d0b607")[i] ^ h::<6>("aa689c648370")[i]);
+        let sn = "5G:mnc001.mcc001.3gppnetwork.org";
+
+        let kausf = kausf(&ck, &ik, sn, &sqn_xor_ak);
+        assert_eq!(
+            kausf,
+            h::<32>("474698caf02cc715db2ec0726510cfee6caa5bb1a649cb01224f2e23af94de1b")
+        );
+        let xres_star = res_star(&ck, &ik, sn, &rand, &res);
+        assert_eq!(xres_star, h::<16>("f236a7417272bfb2d66d4d670733b527"));
+        assert_eq!(
+            hres_star(&rand, &xres_star),
+            h::<16>("20a71900b01776bfd773e8c15a825446")
+        );
+        assert_eq!(
+            kseaf(&kausf, sn),
+            h::<32>("8dff166c02edd5b177950d50cdd3fe93756cc53951856a95cb5ee9aabd35e220")
+        );
+    }
+
+    #[test]
+    fn serving_network_names() {
+        assert_eq!(serving_network_name("001", "01"), "5G:mnc001.mcc001.3gppnetwork.org");
+        assert_eq!(serving_network_name("310", "410"), "5G:mnc410.mcc310.3gppnetwork.org");
+    }
+}

@@ -12,6 +12,20 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: corus
+          POSTGRES_PASSWORD: corus
+          POSTGRES_DB: corus
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U corus"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -24,6 +38,8 @@ jobs:
         run: cargo clippy --workspace --all-targets
       - name: Test
         run: cargo test --workspace
+        env:
+          CORUS_TEST_DATABASE_URL: postgres://corus:corus@localhost:5432/corus
       - name: Generated code is up to date
         run: |
           cargo xtask codegen
