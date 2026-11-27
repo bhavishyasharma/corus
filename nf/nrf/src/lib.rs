@@ -2,9 +2,11 @@
 //!
 //! Implemented so far: the `Nnrf_NFManagement` service's NF register, update,
 //! heartbeat, deregister and read operations ([`nfm`]), with NFs marked
-//! `SUSPENDED` when their heartbeats stop. Profiles are held in memory.
+//! `SUSPENDED` when their heartbeats stop; and the `Nnrf_NFDiscovery`
+//! service's NF discover operation ([`disc`]). Profiles are held in memory.
 
 pub mod config;
+pub mod disc;
 pub mod nfm;
 pub mod registry;
 
@@ -73,7 +75,7 @@ where
     let nrf = Arc::new(Nrf::new(config));
     tracing::info!(addr = %listener.local_addr()?, "NRF serving SBI");
     let watchdog = tokio::spawn(watch_heartbeats(nrf.clone()));
-    let result = corus_sbi::server::serve(listener, nfm::router(nrf), shutdown).await;
+    let result = corus_sbi::server::serve(listener, nfm::router(nrf.clone()).merge(disc::router(nrf)), shutdown).await;
     watchdog.abort();
     result.context("serving SBI")
 }

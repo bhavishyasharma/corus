@@ -116,6 +116,11 @@ impl Registry {
             .collect()
     }
 
+    /// Copies of every stored profile, in NF instance ID order.
+    pub fn profiles(&self) -> Vec<NfProfile> {
+        self.read().values().map(|entry| entry.profile.clone()).collect()
+    }
+
     /// Mark `SUSPENDED` every NF whose heartbeat is overdue at `now`, and
     /// return their IDs.
     pub fn suspend_overdue(&self, now: Instant) -> Vec<Uuid> {

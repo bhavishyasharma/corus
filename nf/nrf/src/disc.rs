@@ -1,0 +1,341 @@
+//! The `Nnrf_NFDiscovery` service (TS 29.510 §5.3, §6.2): NF discover.
+//!
+//! Profiles are matched on their JSON form: most filters reach into nested,
+//! NF-specific information (such as `smfInfo.sNssaiSmfInfoList[].dnnSmfInfoList[].dnn`),
+//! and the JSON form covers both the single (`smfInfo`) and map
+//! (`smfInfoList`) variants alike.
+//!
+//! Query parameters that are not evaluated are listed in the result's
+//! `ignoredQueryParams`, so consumers can tell a filter was not applied.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Query, State};
+use axum::routing::get;
+use corus_sbi::{Cause, Json, SbiError};
+use corus_sbi_models::{PlmnId, SearchResult, Snssai};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::Nrf;
+
+/// API name and version in request paths.
+pub const BASE_PATH: &str = "/nnrf-disc/v1";
+
+/// Query parameters that describe the requester and need no evaluation.
+const INFORMATIONAL: &[&str] = &["requester-nf-instance-id", "requester-nf-instance-fqdn"];
+
+/// Query parameters this NRF evaluates.
+const EVALUATED: &[&str] = &[
+    "target-nf-type",
+    "requester-nf-type",
+    "target-nf-instance-id",
+    "service-names",
+    "snssais",
+    "target-plmn-list",
+    "dnn",
+    "limit",
+];
+
+pub fn router(nrf: Arc<Nrf>) -> Router {
+    Router::new()
+        .route(&format!("{BASE_PATH}/nf-instances"), get(search))
+        .with_state(nrf)
+}
+
+/// `GET /nf-instances`: find the registered NF instances that match a query.
+async fn search(
+    State(nrf): State<Arc<Nrf>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<SearchResult>, SbiError> {
+    let search = Search::from_query(&query)?;
+    let nrf_plmns: Vec<Value> = nrf.config.plmn_list.iter().map(to_json).collect::<Result<_, _>>()?;
+
+    let mut found = Vec::new();
+    for profile in nrf.registry.profiles() {
+        if search.limit.is_some_and(|limit| found.len() >= limit) {
+            break;
+        }
+        let mut doc = to_json(&profile)?;
+        if search.select(&mut doc, &nrf_plmns) {
+            found.push(doc);
+        }
+    }
+    tracing::debug!(
+        target_nf_type = %search.target_nf_type,
+        requester_nf_type = %search.requester_nf_type,
+        found = found.len(),
+        "NF discovery"
+    );
+
+    let mut ignored: Vec<&String> = query
+        .keys()
+        .filter(|k| !EVALUATED.contains(&k.as_str()) && !INFORMATIONAL.contains(&k.as_str()))
+        .collect();
+    ignored.sort();
+    let mut result = json!({
+        "validityPeriod": nrf.config.discovery.validity_period,
+        "nfInstances": found,
+    });
+    if !ignored.is_empty() {
+        result["ignoredQueryParams"] = json!(ignored);
+    }
+    serde_json::from_value(result)
+        .map(Json)
+        .map_err(|e| SbiError::new(Cause::SystemFailure, format!("building the search result: {e}")))
+}
+
+/// The evaluated parts of a discovery query.
+#[derive(Debug)]
+struct Search {
+    target_nf_type: String,
+    requester_nf_type: String,
+    target_nf_instance_id: Option<Uuid>,
+    service_names: Vec<String>,
+    /// Requested S-NSSAIs, as JSON (`{"sst": 1, "sd": "010203"}`).
+    snssais: Vec<Value>,
+    /// Requested PLMNs, as JSON (`{"mcc": "001", "mnc": "01"}`).
+    target_plmns: Vec<Value>,
+    dnn: Option<String>,
+    limit: Option<usize>,
+}
+
+impl Search {
+    fn from_query(query: &HashMap<String, String>) -> Result<Self, SbiError> {
+        let required = |name: &str| {
+            query.get(name).cloned().ok_or_else(|| {
+                SbiError::new(Cause::MandatoryQueryParamMissing, format!("{name} is required"))
+                    .with_invalid_param(name, "missing")
+            })
+        };
+        let limit = match query.get("limit") {
+            None => None,
+            Some(v) => match v.parse::<usize>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => return Err(invalid("limit", "must be a positive integer")),
+            },
+        };
+        let target_nf_instance_id = query
+            .get("target-nf-instance-id")
+            .map(|v| v.parse().map_err(|_| invalid("target-nf-instance-id", "not a UUID")))
+            .transpose()?;
+        Ok(Search {
+            target_nf_type: required("target-nf-type")?,
+            requester_nf_type: required("requester-nf-type")?,
+            target_nf_instance_id,
+            // `style: form, explode: false`: comma-separated.
+            service_names: query
+                .get("service-names")
+                .map(|v| v.split(',').map(str::to_string).collect())
+                .unwrap_or_default(),
+            snssais: json_param::<Vec<Snssai>>(query, "snssais")?,
+            target_plmns: json_param::<Vec<PlmnId>>(query, "target-plmn-list")?,
+            dnn: query.get("dnn").cloned(),
+            limit,
+        })
+    }
+
+    /// Whether the profile matches. On a match, also drop the services the
+    /// requester may not use or did not ask for.
+    fn select(&self, doc: &mut Value, nrf_plmns: &[Value]) -> bool {
+        let matches = doc["nfStatus"] == "REGISTERED"
+            && doc["nfType"] == self.target_nf_type.as_str()
+            && self
+                .target_nf_instance_id
+                .is_none_or(|id| doc["nfInstanceId"] == id.to_string().as_str())
+            && allows(doc, &self.requester_nf_type)
+            && self.plmn_matches(doc, nrf_plmns)
+            && self.snssai_matches(doc)
+            && self.dnn_matches(doc);
+        matches && self.select_services(doc)
+    }
+
+    /// An NF without a `plmnList` belongs to the NRF's PLMNs; if neither is
+    /// known, the NF matches any PLMN.
+    fn plmn_matches(&self, doc: &Value, nrf_plmns: &[Value]) -> bool {
+        if self.target_plmns.is_empty() {
+            return true;
+        }
+        let plmns = match doc["plmnList"].as_array() {
+            Some(list) if !list.is_empty() => list.as_slice(),
+            _ => nrf_plmns,
+        };
+        plmns.is_empty()
+            || plmns.iter().any(|plmn| {
+                self.target_plmns
+                    .iter()
+                    .any(|t| plmn["mcc"] == t["mcc"] && plmn["mnc"] == t["mnc"])
+            })
+    }
+
+    /// An NF without `sNssais` serves any S-NSSAI (TS 29.510 §6.1.6.2.2).
+    fn snssai_matches(&self, doc: &Value) -> bool {
+        if self.snssais.is_empty() {
+            return true;
+        }
+        match doc["sNssais"].as_array() {
+            Some(served) if !served.is_empty() => {
+                served.iter().any(|ext| self.snssais.iter().any(|s| snssai_in(s, ext)))
+            }
+            _ => true,
+        }
+    }
+
+    /// Look for the DNN in SMF and UPF information; an NF that lists no DNNs
+    /// serves any DNN. DNNs compare case-insensitively (TS 23.003 §9.1).
+    fn dnn_matches(&self, doc: &Value) -> bool {
+        let Some(dnn) = &self.dnn else {
+            return true;
+        };
+        let served = served_dnns(doc);
+        served.is_empty() || served.iter().any(|d| d == "*" || d.eq_ignore_ascii_case(dnn))
+    }
+
+    /// Keep only the services the requester may use and, if `service-names`
+    /// was given, asked for. Returns false if services were asked for and none
+    /// is left.
+    fn select_services(&self, doc: &mut Value) -> bool {
+        let keep = |service: &Value| {
+            service["nfServiceStatus"] == "REGISTERED"
+                && allows(service, &self.requester_nf_type)
+                && (self.service_names.is_empty()
+                    || service["serviceName"]
+                        .as_str()
+                        .is_some_and(|name| self.service_names.iter().any(|n| n == name)))
+        };
+        let mut left = 0;
+        if let Some(services) = doc.get_mut("nfServices").and_then(Value::as_array_mut) {
+            services.retain(keep);
+            left += services.len();
+        }
+        if let Some(services) = doc.get_mut("nfServiceList").and_then(Value::as_object_mut) {
+            services.retain(|_, service| keep(service));
+            left += services.len();
+        }
+        // Empty collections have `minItems: 1` / `minProperties: 1`; drop them.
+        for key in ["nfServices", "nfServiceList"] {
+            let empty =
+                doc[key].as_array().is_some_and(Vec::is_empty) || doc[key].as_object().is_some_and(|m| m.is_empty());
+            if empty && let Some(object) = doc.as_object_mut() {
+                object.remove(key);
+            }
+        }
+        self.service_names.is_empty() || left > 0
+    }
+}
+
+/// Whether a profile or service's `allowedNfTypes` (if any) admits the requester.
+fn allows(doc: &Value, requester_nf_type: &str) -> bool {
+    match doc["allowedNfTypes"].as_array() {
+        Some(allowed) if !allowed.is_empty() => allowed.iter().any(|t| t == requester_nf_type),
+        _ => true,
+    }
+}
+
+/// Whether a requested S-NSSAI is within a served `ExtSnssai`: same SST, and
+/// the same SD, or an SD within one of its `sdRanges`, or any SD if `wildcardSd`.
+fn snssai_in(requested: &Value, served: &Value) -> bool {
+    if requested["sst"] != served["sst"] {
+        return false;
+    }
+    if served["wildcardSd"] == true {
+        return true;
+    }
+    let sd = requested["sd"].as_str();
+    if let Some(ranges) = served["sdRanges"].as_array() {
+        let sd = sd.and_then(|sd| u32::from_str_radix(sd, 16).ok());
+        return sd.is_some_and(|sd| {
+            ranges.iter().any(|range| {
+                let bound = |key: &str| range[key].as_str().and_then(|v| u32::from_str_radix(v, 16).ok());
+                matches!((bound("start"), bound("end")), (Some(start), Some(end)) if (start..=end).contains(&sd))
+            })
+        });
+    }
+    match (sd, served["sd"].as_str()) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// DNNs listed in a profile's SMF and UPF information.
+fn served_dnns(doc: &Value) -> Vec<String> {
+    let mut dnns = Vec::new();
+    for (info, list, per_snssai, per_dnn) in [
+        ("smfInfo", "smfInfoList", "sNssaiSmfInfoList", "dnnSmfInfoList"),
+        ("upfInfo", "upfInfoList", "sNssaiUpfInfoList", "dnnUpfInfoList"),
+    ] {
+        let infos = std::iter::once(&doc[info]).chain(doc[list].as_object().into_iter().flat_map(|m| m.values()));
+        for info in infos {
+            for item in info[per_snssai].as_array().into_iter().flatten() {
+                for dnn in item[per_dnn].as_array().into_iter().flatten() {
+                    if let Some(dnn) = dnn["dnn"].as_str() {
+                        dnns.push(dnn.to_string());
+                    }
+                }
+            }
+        }
+    }
+    dnns
+}
+
+/// A query parameter encoded as JSON (`content: application/json`), checked
+/// against its model and returned as JSON values.
+fn json_param<T: DeserializeOwned + serde::Serialize>(
+    query: &HashMap<String, String>,
+    name: &str,
+) -> Result<Vec<Value>, SbiError> {
+    let Some(raw) = query.get(name) else {
+        return Ok(Vec::new());
+    };
+    let parsed: T = serde_json::from_str(raw).map_err(|e| invalid(name, &e.to_string()))?;
+    match serde_json::to_value(parsed) {
+        Ok(Value::Array(items)) => Ok(items),
+        Ok(other) => Ok(vec![other]),
+        Err(e) => Err(invalid(name, &e.to_string())),
+    }
+}
+
+fn invalid(name: &str, reason: &str) -> SbiError {
+    SbiError::new(Cause::InvalidQueryParam, format!("{name}: {reason}")).with_invalid_param(name, reason)
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, SbiError> {
+    serde_json::to_value(value).map_err(|e| SbiError::new(Cause::SystemFailure, format!("serializing: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snssai_matching() {
+        let requested = json!({ "sst": 1, "sd": "00000A" });
+        assert!(snssai_in(&requested, &json!({ "sst": 1, "sd": "00000a" })));
+        assert!(!snssai_in(&requested, &json!({ "sst": 2, "sd": "00000a" })));
+        assert!(!snssai_in(&requested, &json!({ "sst": 1 })));
+        assert!(snssai_in(&requested, &json!({ "sst": 1, "wildcardSd": true })));
+        assert!(snssai_in(
+            &requested,
+            &json!({ "sst": 1, "sdRanges": [{ "start": "000001", "end": "0000FF" }] })
+        ));
+        assert!(!snssai_in(
+            &requested,
+            &json!({ "sst": 1, "sdRanges": [{ "start": "000100", "end": "0001FF" }] })
+        ));
+        assert!(snssai_in(&json!({ "sst": 1 }), &json!({ "sst": 1 })));
+    }
+
+    #[test]
+    fn dnns_from_smf_and_upf_info() {
+        let doc = json!({
+            "smfInfo": { "sNssaiSmfInfoList": [{ "sNssai": { "sst": 1 }, "dnnSmfInfoList": [{ "dnn": "internet" }] }] },
+            "upfInfoList": { "a": { "sNssaiUpfInfoList": [{ "sNssai": { "sst": 1 }, "dnnUpfInfoList": [{ "dnn": "ims" }] }] } },
+        });
+        assert_eq!(served_dnns(&doc), vec!["internet", "ims"]);
+        assert!(served_dnns(&json!({})).is_empty());
+    }
+}

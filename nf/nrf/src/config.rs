@@ -3,13 +3,18 @@
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 
+use corus_sbi_models::PlmnId;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
+    /// PLMNs this NRF serves. NFs that register without a `plmnList` are
+    /// taken to belong to these (TS 29.510 §6.1.6.2.2).
+    pub plmn_list: Vec<PlmnId>,
     pub sbi: SbiConfig,
     pub nf_management: NfManagementConfig,
+    pub discovery: DiscoveryConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,6 +59,19 @@ impl Default for NfManagementConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct DiscoveryConfig {
+    /// Seconds an NF may cache a discovery result (`validityPeriod`).
+    pub validity_period: u32,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        DiscoveryConfig { validity_period: 3600 }
+    }
+}
+
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
@@ -68,6 +86,8 @@ mod tests {
     fn parses_a_full_file() {
         let config = Config::from_toml(
             r#"
+            plmn-list = [{ mcc = "001", mnc = "01" }]
+
             [sbi]
             bind = "0.0.0.0:80"
             api-root = "http://nrf.5gc.mnc001.mcc001.3gppnetwork.org"
@@ -81,6 +101,8 @@ mod tests {
         assert_eq!(config.sbi.bind.port(), 80);
         assert_eq!(config.nf_management.default_heartbeat_timer.get(), 30);
         assert_eq!(config.nf_management.min_heartbeat_timer.get(), 1);
+        assert_eq!(config.plmn_list.len(), 1);
+        assert_eq!(config.discovery.validity_period, 3600);
     }
 
     #[test]
