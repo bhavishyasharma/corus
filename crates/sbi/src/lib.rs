@@ -18,7 +18,7 @@ mod json;
 pub mod server;
 
 pub use error::{Cause, SbiError};
-pub use json::Json;
+pub use json::{Json, parse_json};
 
 /// Media type of JSON bodies (TS 29.500 §5.4).
 pub const APPLICATION_JSON: &str = "application/json";

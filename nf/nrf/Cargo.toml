@@ -14,3 +14,21 @@ workspace = true
 [[bin]]
 name = "corus-nrf"
 path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+corus-sbi.workspace = true
+corus-sbi-models.workspace = true
+http.workspace = true
+json-patch.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true

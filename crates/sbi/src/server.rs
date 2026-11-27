@@ -3,7 +3,6 @@
 use std::future::Future;
 
 use axum::Router;
-use axum::response::{IntoResponse, Response};
 use http::{StatusCode, Uri};
 use tokio::net::TcpListener;
 
@@ -32,15 +31,9 @@ async fn not_found(uri: Uri) -> SbiError {
     )
 }
 
-async fn method_not_allowed(uri: Uri) -> Response {
-    let mut err = SbiError::new(
-        Cause::UnspecifiedMsgFailure,
+async fn method_not_allowed(uri: Uri) -> SbiError {
+    SbiError::without_cause(
+        StatusCode::METHOD_NOT_ALLOWED,
         format!("method not allowed on {}", uri.path()),
-    );
-    // TS 29.500 defines no cause for 405, so send status and detail only.
-    err.status = StatusCode::METHOD_NOT_ALLOWED;
-    err.problem.status = Some(405);
-    err.problem.cause = None;
-    err.problem.title = StatusCode::METHOD_NOT_ALLOWED.canonical_reason().map(str::to_string);
-    err.into_response()
+    )
 }

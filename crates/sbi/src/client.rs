@@ -126,7 +126,7 @@ impl SbiClient {
         let body = if bytes.is_empty() {
             None
         } else {
-            Some(crate::json::parse(&bytes).map_err(|source| ClientError::InvalidBody { status, source })?)
+            Some(crate::parse_json(&bytes).map_err(|source| ClientError::InvalidBody { status, source })?)
         };
         Ok(SbiResponse { status, headers, body })
     }

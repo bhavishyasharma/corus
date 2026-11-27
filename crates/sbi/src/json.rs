@@ -38,13 +38,13 @@ where
         let body = Bytes::from_request(req, state)
             .await
             .map_err(|e| SbiError::new(Cause::UnspecifiedMsgFailure, e.body_text()))?;
-        parse(&body).map(Json)
+        parse_json(&body).map(Json)
     }
 }
 
-/// Parse a JSON body, mapping a missing field to `MANDATORY_IE_MISSING` and
+/// Parse a JSON body into `T`, mapping a missing field to `MANDATORY_IE_MISSING` and
 /// any other failure to `INVALID_MSG_FORMAT`.
-pub(crate) fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, SbiError> {
+pub fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, SbiError> {
     let de = &mut serde_json::Deserializer::from_slice(body);
     serde_path_to_error::deserialize(de).map_err(|e| {
         let pointer = json_pointer(e.path());
@@ -117,14 +117,14 @@ mod tests {
 
     #[test]
     fn missing_field_is_mandatory_ie_missing() {
-        let err = parse::<Body>(br#"{"items": []}"#).unwrap_err();
+        let err = parse_json::<Body>(br#"{"items": []}"#).unwrap_err();
         assert_eq!(err.cause(), Some("MANDATORY_IE_MISSING"));
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
     #[test]
     fn wrong_type_points_at_the_ie() {
-        let err = parse::<Body>(br#"{"name": "x", "items": [{"port": "eighty"}]}"#).unwrap_err();
+        let err = parse_json::<Body>(br#"{"name": "x", "items": [{"port": "eighty"}]}"#).unwrap_err();
         assert_eq!(err.cause(), Some("INVALID_MSG_FORMAT"));
         assert_eq!(err.problem.invalid_params[0].param, "/items/0/port");
     }

@@ -82,6 +82,22 @@ impl SbiError {
         }
     }
 
+    /// An error with no cause, for statuses that TS 29.500 gives no
+    /// application error for (such as 404 for a resource that does not
+    /// exist, or 405).
+    pub fn without_cause(status: StatusCode, detail: impl Into<String>) -> Self {
+        let problem = ProblemDetails {
+            status: Some(i64::from(status.as_u16())),
+            detail: Some(detail.into()),
+            title: status.canonical_reason().map(str::to_string),
+            ..Default::default()
+        };
+        SbiError {
+            status,
+            problem: Box::new(problem),
+        }
+    }
+
     /// Add an invalid parameter (a JSON pointer to the IE, and why).
     pub fn with_invalid_param(mut self, param: impl Into<String>, reason: impl Into<String>) -> Self {
         self.problem.invalid_params.push(InvalidParam {
