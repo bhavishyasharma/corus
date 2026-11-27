@@ -1,1 +1,28 @@
-//! HTTP/2 SBI server and client, NRF discovery and OAuth2 (TS 29.500, 29.510).
+//! The service-based interface (SBI) layer shared by every corus NF:
+//! HTTP/2 server and client, JSON bodies, and `ProblemDetails` errors
+//! (TS 29.500, TS 29.501).
+//!
+//! - [`server`]: serve an axum [`Router`](axum::Router) over HTTP/2.
+//! - [`Json`]: request and response bodies, with 3GPP error responses for
+//!   malformed requests.
+//! - [`SbiError`]: an error response carrying `ProblemDetails`.
+//! - [`client::SbiClient`]: call other NFs.
+//!
+//! TLS (rustls) is not wired in yet; servers and clients speak HTTP/2 over
+//! cleartext TCP with prior knowledge (h2c), as TS 29.500 allows inside a
+//! trusted network.
+
+pub mod client;
+mod error;
+mod json;
+pub mod server;
+
+pub use error::{Cause, SbiError};
+pub use json::Json;
+
+/// Media type of JSON bodies (TS 29.500 §5.4).
+pub const APPLICATION_JSON: &str = "application/json";
+/// Media type of `ProblemDetails` error bodies (RFC 9457, TS 29.500 §5.4).
+pub const APPLICATION_PROBLEM_JSON: &str = "application/problem+json";
+/// Media type of JSON Patch request bodies (RFC 6902).
+pub const APPLICATION_JSON_PATCH: &str = "application/json-patch+json";
