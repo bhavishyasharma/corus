@@ -166,14 +166,18 @@ impl SubscriberStore {
 }
 
 impl SubscriberStore {
-    /// UE IDs with any data, in order, after `after`, at most `limit`.
-    pub async fn ue_ids(&self, after: Option<&str>, limit: usize) -> Result<Vec<String>, SbiError> {
+    /// UE IDs with any data that start with `prefix`, in order, after
+    /// `after`, at most `limit`.
+    pub async fn ue_ids(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>, SbiError> {
         match self {
             SubscriberStore::Memory(map) => {
                 let map = map.lock().await;
                 let mut ids: Vec<String> = Vec::new();
                 for key in map.keys() {
-                    if after.is_some_and(|a| key.ue_id.as_str() <= a) || ids.last() == Some(&key.ue_id) {
+                    if !key.ue_id.starts_with(prefix)
+                        || after.is_some_and(|a| key.ue_id.as_str() <= a)
+                        || ids.last() == Some(&key.ue_id)
+                    {
                         continue;
                     }
                     if ids.len() == limit {
@@ -184,10 +188,12 @@ impl SubscriberStore {
                 Ok(ids)
             }
             SubscriberStore::Postgres(pool) => sqlx::query_scalar(
-                "SELECT DISTINCT ue_id FROM subscription_data WHERE ue_id > $1 ORDER BY ue_id LIMIT $2",
+                "SELECT DISTINCT ue_id FROM subscription_data
+                 WHERE ue_id > $1 AND starts_with(ue_id, $3) ORDER BY ue_id LIMIT $2",
             )
             .bind(after.unwrap_or(""))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .bind(prefix)
             .fetch_all(pool)
             .await
             .map_err(db_error),

@@ -14,13 +14,13 @@ mod form;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use corus_console_form::Schemas;
 use futures::AsyncReadExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::http_client::{AsyncBody, HttpClient, http};
@@ -212,12 +212,55 @@ struct ConsoleApp {
     /// A document to (re)open in the editor at the next render, which has
     /// the window that building inputs needs.
     want_editor: Option<String>,
+    /// Objects in the form (by JSON pointer) whose uncommon members are
+    /// offered too.
+    expanded: HashSet<String>,
+    /// A destructive action waiting for the operator to confirm it.
+    confirm: Option<Confirm>,
+    /// The subscriber list's search box.
+    search: Entity<InputState>,
+    /// Where the next page of the list starts, if there is one.
+    next: Option<String>,
+    /// Bumped by each new search, so replies to older ones are dropped.
+    list_generation: u64,
+    _search_changed: Subscription,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Confirm {
+    DeleteSubscriber(String),
+    RemoveDocument,
+}
+
+/// Subscribers per page of the list.
+const PAGE: usize = 50;
+
+/// `s` for a URL query value.
+fn query_value(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 impl ConsoleApp {
     fn new(origin: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let token_input = cx.new(|cx| InputState::new(window, cx).placeholder("Operator token").masked(true));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search SUPI"));
+        let search_changed = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.refresh(cx);
+            }
+        });
         ConsoleApp {
+            expanded: HashSet::new(),
+            confirm: None,
+            search,
+            next: None,
+            list_generation: 0,
+            _search_changed: search_changed,
             api: format!("{}/api/v1", origin.trim_end_matches('/')),
             token: None,
             token_input,
@@ -301,27 +344,56 @@ impl ConsoleApp {
         );
     }
 
+    /// The SUPI prefix to list: the search text, with `imsi-` added to
+    /// bare digits.
+    fn prefix(&self, cx: &App) -> String {
+        let text = self.search.read(cx).value().trim().to_string();
+        if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+            format!("imsi-{text}")
+        } else {
+            text
+        }
+    }
+
+    /// The first page of the list, for the current search.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.list_generation += 1;
+        self.load_page(None, cx);
+    }
+
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        let after = self.next.clone();
+        if after.is_some() {
+            self.load_page(after, cx);
+        }
+    }
+
+    fn load_page(&mut self, after: Option<String>, cx: &mut Context<Self>) {
         let Some(token) = self.token.clone() else { return };
-        self.request(
-            "GET",
-            "/subscribers?limit=1000".into(),
-            token,
-            None,
-            cx,
-            |this, reply, _| {
-                if reply.ok() {
-                    this.subscribers = reply.body["subscribers"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|s| s.as_str().map(str::to_string))
-                        .collect();
-                } else {
-                    this.message = Some((true, reply.problem()));
+        let generation = self.list_generation;
+        let mut path = format!("/subscribers?limit={PAGE}&prefix={}", query_value(&self.prefix(cx)));
+        if let Some(after) = &after {
+            path.push_str(&format!("&after={}", query_value(after)));
+        }
+        self.request("GET", path, token, None, cx, move |this, reply, _| {
+            if generation != this.list_generation {
+                return;
+            }
+            if reply.ok() {
+                let page = reply.body["subscribers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str().map(str::to_string));
+                if after.is_none() {
+                    this.subscribers.clear();
                 }
-            },
-        );
+                this.subscribers.extend(page);
+                this.next = reply.body["next"].as_str().map(str::to_string);
+            } else {
+                this.message = Some((true, reply.problem()));
+            }
+        });
     }
 
     fn open(&mut self, supi: String, cx: &mut Context<Self>) {
@@ -341,11 +413,13 @@ impl ConsoleApp {
                         supi,
                         documents: reply.body,
                     };
+                    this.confirm = None;
                     if same {
                         this.want_editor = this.editor.as_ref().map(|e| e.resource.clone());
                     } else {
                         this.editor = None;
                         this.message = None;
+                        this.expanded.clear();
                     }
                 } else {
                     this.message = Some((true, reply.problem()));
@@ -408,6 +482,10 @@ impl ConsoleApp {
         };
         let document = documents.get(&resource).cloned();
         let s = Schemas::new(&schema);
+        if self.editor.as_ref().is_none_or(|e| e.resource != resource) {
+            self.expanded.clear();
+        }
+        self.confirm = None;
         let root = form::Node::build(&s, s.root(), document.as_ref(), false, window, cx);
         self.editor = Some(Editor {
             resource,
@@ -555,21 +633,47 @@ impl ConsoleApp {
                             })),
                     ),
             )
-            .child(v_flex().id("subscribers").flex_1().overflow_y_scroll().children(
-                self.subscribers.iter().enumerate().map(|(i, supi)| {
-                    let s = supi.clone();
-                    div()
-                        .id(("subscriber", i))
-                        .px_3()
-                        .py_1()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_sm()
-                        .when(selected.as_deref() == Some(supi.as_str()), |d| d.bg(theme.accent))
-                        .hover(|d| d.bg(theme.secondary_hover))
-                        .child(supi.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| this.open(s.clone(), cx)))
-                }),
-            ))
+            .child(div().px_3().pb_2().child(Input::new(&self.search).small()))
+            .child(
+                v_flex()
+                    .id("subscribers")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .children(self.subscribers.iter().enumerate().map(|(i, supi)| {
+                        let s = supi.clone();
+                        div()
+                            .id(("subscriber", i))
+                            .px_3()
+                            .py_1()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_sm()
+                            .when(selected.as_deref() == Some(supi.as_str()), |d| d.bg(theme.accent))
+                            .hover(|d| d.bg(theme.secondary_hover))
+                            .child(supi.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| this.open(s.clone(), cx)))
+                    }))
+                    .when(self.subscribers.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("No subscribers"),
+                        )
+                    })
+                    .when(self.next.is_some(), |list| {
+                        list.child(
+                            div().px_3().py_2().child(
+                                Button::new("load-more")
+                                    .ghost()
+                                    .small()
+                                    .label("Load more")
+                                    .on_click(cx.listener(|this, _, _, cx| this.load_more(cx))),
+                            ),
+                        )
+                    }),
+            )
     }
 
     fn render_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -625,27 +729,42 @@ impl ConsoleApp {
             tab = if selected { tab.primary() } else { tab.ghost() };
             tabs = tabs.child(tab);
         }
-        let mut pane = v_flex()
-            .gap_3()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_family(theme.mono_font_family.clone())
-                            .child(supi.to_string()),
-                    )
-                    .child(
-                        Button::new("delete")
-                            .danger()
-                            .small()
-                            .label("Delete subscriber")
-                            .loading(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| this.delete(s.clone(), cx))),
-                    ),
-            )
-            .child(tabs);
+        let mut header = h_flex().gap_3().items_center().child(
+            div()
+                .text_xl()
+                .font_family(theme.mono_font_family.clone())
+                .child(supi.to_string()),
+        );
+        if self.confirm == Some(Confirm::DeleteSubscriber(supi.to_string())) {
+            header = header
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child("Delete this subscriber and all of its data?"),
+                )
+                .child(
+                    Button::new("delete-confirmed")
+                        .danger()
+                        .small()
+                        .label("Delete")
+                        .loading(self.busy)
+                        .on_click(cx.listener(move |this, _, _, cx| this.delete(s.clone(), cx))),
+                )
+                .child(cancel_button(cx));
+        } else {
+            header = header.child(
+                Button::new("delete")
+                    .danger()
+                    .small()
+                    .label("Delete subscriber")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm = Some(Confirm::DeleteSubscriber(s.clone()));
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut pane = v_flex().gap_3().child(header).child(tabs);
         match &self.editor {
             None => {
                 pane = pane.child(
@@ -674,18 +793,39 @@ impl ConsoleApp {
                         .loading(self.busy)
                         .on_click(cx.listener(|this, _, _, cx| this.save_document(cx))),
                 );
-                if editor.exists {
+                if editor.exists && self.confirm == Some(Confirm::RemoveDocument) {
+                    actions = actions
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.danger)
+                                .child(format!("Remove {} from this subscriber?", editor.resource)),
+                        )
+                        .child(
+                            Button::new("remove-confirmed")
+                                .danger()
+                                .small()
+                                .label("Remove")
+                                .loading(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.remove_document(cx))),
+                        )
+                        .child(cancel_button(cx));
+                } else if editor.exists {
                     actions = actions.child(
                         Button::new("remove-document")
                             .ghost()
                             .small()
                             .label("Remove document")
-                            .on_click(cx.listener(|this, _, _, cx| this.remove_document(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(Confirm::RemoveDocument);
+                                cx.notify();
+                            })),
                     );
                 }
                 let ctx = form::Ctx {
                     schemas: Schemas::new(&editor.schema),
                     errors: &editor.errors,
+                    expanded: &self.expanded,
                 };
                 pane = pane
                     .child(actions)
@@ -699,6 +839,17 @@ impl ConsoleApp {
         }
         pane
     }
+}
+
+fn cancel_button(cx: &mut Context<ConsoleApp>) -> Button {
+    Button::new("cancel")
+        .ghost()
+        .small()
+        .label("Cancel")
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.confirm = None;
+            cx.notify();
+        }))
 }
 
 impl Render for ConsoleApp {

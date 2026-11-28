@@ -254,3 +254,32 @@ async fn bad_input() {
     let (status, _) = api.get(&format!("/subscribers/{}/trace-data", supi())).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn search_and_pages() {
+    for (name, store) in stores().await {
+        let api = Api::start(store).await;
+        let prefix = format!("imsi-00101{:08}", uuid::Uuid::new_v4().as_u128() % 100_000_000);
+        for i in 0..3 {
+            let supi = format!("{prefix}{i:02}");
+            let (status, _) = api
+                .send(reqwest::Method::POST, "/subscribers", &new_subscriber(&supi))
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{name}");
+        }
+        let (_, page) = api.get(&format!("/subscribers?prefix={prefix}&limit=2")).await;
+        assert_eq!(
+            page["subscribers"],
+            json!([format!("{prefix}00"), format!("{prefix}01")]),
+            "{name}"
+        );
+        let next = page["next"].as_str().unwrap().to_string();
+        let (_, page) = api
+            .get(&format!("/subscribers?prefix={prefix}&limit=2&after={next}"))
+            .await;
+        assert_eq!(page["subscribers"], json!([format!("{prefix}02")]), "{name}");
+        assert!(page["next"].is_null(), "{name}");
+        let (_, none) = api.get(&format!("/subscribers?prefix={prefix}9")).await;
+        assert_eq!(none["subscribers"], json!([]), "{name}");
+    }
+}

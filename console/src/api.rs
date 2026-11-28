@@ -5,7 +5,8 @@
 //!
 //! - `GET /api/v1/resources`: the provisionable resources.
 //! - `GET /api/v1/resources/{resource}/schema`: a resource's JSON Schema.
-//! - `GET /api/v1/subscribers?after=&limit=`: subscribers, in order.
+//! - `GET /api/v1/subscribers?prefix=&after=&limit=`: subscribers whose
+//!   SUPI starts with `prefix`, in order, a page at a time.
 //! - `POST /api/v1/subscribers`: create a subscriber from credentials and a
 //!   service profile.
 //! - `GET`, `DELETE /api/v1/subscribers/{supi}`: all of a subscriber's
@@ -119,13 +120,15 @@ async fn schema(State(console): State<Arc<Console>>, Path(name): Path<String>) -
 
 #[derive(Debug, Deserialize)]
 struct ListQuery {
+    #[serde(default)]
+    prefix: String,
     after: Option<String>,
     limit: Option<usize>,
 }
 
 async fn list(State(console): State<Arc<Console>>, Query(q): Query<ListQuery>) -> Result<Json<Value>, SbiError> {
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
-    let ids = console.store.ue_ids(q.after.as_deref(), limit).await?;
+    let ids = console.store.ue_ids(&q.prefix, q.after.as_deref(), limit).await?;
     let next = (ids.len() == limit).then(|| ids.last().cloned()).flatten();
     Ok(Json(json!({ "subscribers": ids, "next": next })))
 }

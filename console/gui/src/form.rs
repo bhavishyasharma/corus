@@ -21,6 +21,41 @@ use serde_json::{Map, Value};
 
 use crate::ConsoleApp;
 
+/// The optional members operators usually set, by model name
+/// (`hints.json`), in the order to offer them.
+fn common(model: Option<&str>) -> &'static [String] {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static HINTS: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+    let hints = HINTS.get_or_init(|| {
+        let doc: Value = serde_json::from_str(include_str!("../hints.json")).expect("hints.json is JSON");
+        doc.as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(model, h)| {
+                let list = h["common"].as_array()?;
+                Some((
+                    model.clone(),
+                    list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                ))
+            })
+            .collect()
+    });
+    model.and_then(|m| hints.get(m)).map_or(&[], Vec::as_slice)
+}
+
+/// Where a member sorts: required first, then the common ones in hint
+/// order, then the rest by name.
+fn rank<'p>(p: &'p Property, common: &[String]) -> (u8, usize, &'p str) {
+    if p.required {
+        (0, 0, &p.name)
+    } else if let Some(i) = common.iter().position(|c| *c == p.name) {
+        (1, i, &p.name)
+    } else {
+        (2, 0, &p.name)
+    }
+}
+
 /// One step from a node to a child.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -32,6 +67,8 @@ pub enum Step {
 
 pub enum Node {
     Object {
+        /// The model's name, for hints.
+        model: Option<String>,
         properties: Vec<Property>,
         members: Vec<(Property, Node)>,
         /// Members the schema does not name, kept as they were.
@@ -115,6 +152,7 @@ impl Node {
                     }
                 }
                 Node::Object {
+                    model: s.model(schema),
                     properties,
                     members,
                     unknown,
@@ -404,6 +442,8 @@ fn first_sentence(d: &str) -> String {
 pub struct Ctx<'a> {
     pub schemas: Schemas<'a>,
     pub errors: &'a [(String, String)],
+    /// Objects (by JSON pointer) whose uncommon members are offered too.
+    pub expanded: &'a std::collections::HashSet<String>,
 }
 
 fn edit_button(id: SharedString, label: &str, path: Vec<Step>, edit: Edit, cx: &mut Context<ConsoleApp>) -> Button {
@@ -431,10 +471,16 @@ pub fn render(node: &Node, path: Vec<Step>, pointer: String, c: &Ctx, cx: &mut C
         .collect();
     let body: AnyElement = match node {
         Node::Object {
-            properties, members, ..
+            model,
+            properties,
+            members,
+            ..
         } => {
+            let common = common(model.as_deref());
             let mut rows = v_flex().gap_2();
-            for (p, child) in members {
+            let mut ordered: Vec<&(Property, Node)> = members.iter().collect();
+            ordered.sort_by(|a, b| rank(&a.0, common).cmp(&rank(&b.0, common)));
+            for (p, child) in ordered {
                 let mut child_path = path.clone();
                 child_path.push(Step::Member(p.name.clone()));
                 let child_pointer = format!("{pointer}/{}", p.name);
@@ -466,16 +512,20 @@ pub fn render(node: &Node, path: Vec<Step>, pointer: String, c: &Ctx, cx: &mut C
                     cx,
                 )));
             }
-            let absent: Vec<&Property> = properties
+            let mut absent: Vec<&Property> = properties
                 .iter()
                 .filter(|p| !members.iter().any(|(m, _)| m.name == p.name))
                 .collect();
-            if !absent.is_empty() {
+            absent.sort_by(|a, b| rank(a, common).cmp(&rank(b, common)));
+            let expanded = c.expanded.contains(&pointer) || common.is_empty();
+            let (shown, more): (Vec<&Property>, Vec<&Property>) =
+                absent.into_iter().partition(|p| expanded || common.contains(&p.name));
+            if !shown.is_empty() || !more.is_empty() {
                 let mut add = h_flex()
                     .flex_wrap()
                     .gap_1()
                     .child(div().text_xs().text_color(theme.muted_foreground).child("Add:"));
-                for p in absent {
+                for p in shown {
                     add = add.child(edit_button(
                         id(&format!("add/{}", p.name)),
                         &p.name,
@@ -483,6 +533,19 @@ pub fn render(node: &Node, path: Vec<Step>, pointer: String, c: &Ctx, cx: &mut C
                         Edit::AddMember(p.name.clone()),
                         cx,
                     ));
+                }
+                if !more.is_empty() {
+                    let at = pointer.clone();
+                    add = add.child(
+                        Button::new(id("more"))
+                            .ghost()
+                            .xsmall()
+                            .label(format!("More ({})", more.len()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.expanded.insert(at.clone());
+                                cx.notify();
+                            })),
+                    );
                 }
                 rows = rows.child(add);
             }

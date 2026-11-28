@@ -100,6 +100,29 @@ impl<'a> Schemas<'a> {
         schema
     }
 
+    /// The name of the model `schema` refers to, after its `$ref`s: the
+    /// last one's name without its file (`DnnConfiguration` for
+    /// `#/$defs/TS29503_Nudm_SDM.DnnConfiguration`). `None` inline.
+    pub fn model(&self, schema: &Value) -> Option<String> {
+        let mut s = schema;
+        let mut name = None;
+        for _ in 0..32 {
+            let Some(target) = s
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+            else {
+                break;
+            };
+            name = Some(target.rsplit_once('.').map_or(target, |(_, n)| n).to_string());
+            match self.doc.get("$defs").and_then(|d| d.get(target)) {
+                Some(next) => s = next,
+                None => break,
+            }
+        }
+        name
+    }
+
     /// The first description along `schema`'s `$ref`s.
     pub fn description(&self, schema: &Value) -> Option<String> {
         let mut s = schema;
@@ -388,6 +411,8 @@ mod tests {
             }
         );
         assert_eq!(s.description(&p("kind").schema).as_deref(), Some("A kind."));
+        assert_eq!(s.model(&p("kind").schema).as_deref(), Some("Kind"));
+        assert_eq!(s.model(&p("count").schema), None);
         assert_eq!(
             s.shape(&p("count").schema),
             Shape::Integer {

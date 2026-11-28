@@ -1,0 +1,23 @@
+{
+  "_comment": "Presentation hints for the console GUI, by model name (TS 29.505 / 29.503 / 29.571). 'common' lists the optional members operators usually set, in the order to show them; the form offers those first and the rest under 'More'. Hints never change what is valid.",
+  "AccessAndMobilitySubscriptionData": {
+    "common": ["nssai", "subscribedUeAmbr", "gpsis", "ratRestrictions", "coreNetworkTypeRestrictions", "forbiddenAreas", "serviceAreaRestriction", "rfspIndex", "subsRegTimer", "ueUsageType", "micoAllowed", "activeTime", "odbPacketServices", "internalGroupIds"]
+  },
+  "Nssai": { "common": ["defaultSingleNssais", "singleNssais"] },
+  "Snssai": { "common": ["sd"] },
+  "SessionManagementSubscriptionData": {
+    "common": ["dnnConfigurations", "internalGroupIds", "3gppChargingCharacteristics", "sessInactTimer"]
+  },
+  "DnnConfiguration": {
+    "common": ["pduSessionTypes", "sscModes", "5gQosProfile", "sessionAmbr", "staticIpAddress", "upSecurity", "iwkEpsInd", "3gppChargingCharacteristics", "secondaryAuth"]
+  },
+  "SubscribedDefaultQos": { "common": ["priorityLevel"] },
+  "PduSessionTypes": { "common": ["allowedSessionTypes"] },
+  "SscModes": { "common": ["allowedSscModes"] },
+  "AuthenticationSubscription": {
+    "common": ["encPermanentKey", "encOpcKey", "authenticationManagementField", "algorithmId", "sequenceNumber", "supi"]
+  },
+  "SequenceNumber": { "common": ["sqnScheme", "sqn"] },
+  "SmfSelectionSubscriptionData": { "common": ["subscribedSnssaiInfos"] },
+  "DnnInfo": { "common": ["defaultDnnIndicator", "dnnBarred", "lboRoamingAllowed", "iwkEpsInd"] }
+}

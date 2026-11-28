@@ -55,6 +55,9 @@ specifications define, with no extra methods, paths or ports.
   it is tested against the real schemas) reads a schema as field shapes.
   An object shows its required members and the ones the document has,
   and offers the rest to add, which keeps the large 3GPP models usable.
+  `console/gui/hints.json` names, per model, the optional members
+  operators usually set: they are offered first and the rest under
+  "More". Hints change presentation only, never what is valid.
   Errors from the console are shown at the field they name; a document
   that matches none of a schema's alternatives is reported through the
   alternative that got deepest into it.
