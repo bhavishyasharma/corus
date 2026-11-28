@@ -273,37 +273,59 @@ fn ue_security_capabilities(cap: &UeSecurityCapability) -> UESecurityCapabilitie
 /// The UE-AMBR the AMF gives gNBs, in bit/s, when the subscription has none.
 pub const UE_AMBR_BPS: u64 = 1_000_000_000;
 
-/// PDU SESSION RESOURCE SETUP REQUEST (TS 38.413 §9.2.1.1) for one session,
-/// with the NAS-PDU for the UE and the SMF's setup request transfer.
+/// One session in a PDU SESSION RESOURCE SETUP REQUEST: its ID, S-NSSAI,
+/// the NAS-PDU for it (5GSM), and the SMF's setup request transfer.
+#[derive(Debug, Clone)]
+pub struct SessionSetup {
+    pub pdu_session_id: u8,
+    pub s_nssai: SNssai,
+    pub nas: Option<Vec<u8>>,
+    pub transfer: Vec<u8>,
+}
+
+/// PDU SESSION RESOURCE SETUP REQUEST (TS 38.413 §9.2.1.1): the sessions,
+/// and a NAS-PDU for the UE not tied to one of them (a SERVICE ACCEPT).
 pub fn pdu_session_resource_setup_request(
     amf_ue_ngap_id: u64,
     ran_ue_ngap_id: u32,
-    pdu_session_id: u8,
-    s_nssai: &SNssai,
+    sessions: Vec<SessionSetup>,
     nas: Option<Vec<u8>>,
-    transfer: Vec<u8>,
     ue_ambr: (u64, u64),
 ) -> NGAP_PDU {
     use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as V;
-    let item = PDUSessionResourceSetupItemSUReq {
-        pdu_session_id: PDUSessionID(pdu_session_id),
-        pdu_session_nas_pdu: nas.map(NAS_PDU),
-        s_nssai: self::s_nssai(s_nssai),
-        pdu_session_resource_setup_request_transfer:
-            PDUSessionResourceSetupItemSUReqPDUSessionResourceSetupRequestTransfer(transfer),
-        ie_extensions: None,
-    };
+    let items = sessions
+        .into_iter()
+        .map(|s| PDUSessionResourceSetupItemSUReq {
+            pdu_session_id: PDUSessionID(s.pdu_session_id),
+            pdu_session_nas_pdu: s.nas.map(NAS_PDU),
+            s_nssai: self::s_nssai(&s.s_nssai),
+            pdu_session_resource_setup_request_transfer:
+                PDUSessionResourceSetupItemSUReqPDUSessionResourceSetupRequestTransfer(s.transfer),
+            ie_extensions: None,
+        })
+        .collect();
     let ambr = UEAggregateMaximumBitRate {
         ue_aggregate_maximum_bit_rate_dl: BitRate(ue_ambr.1),
         ue_aggregate_maximum_bit_rate_ul: BitRate(ue_ambr.0),
         ie_extensions: None,
     };
-    let ies = ies!(PDUSessionResourceSetupRequestProtocolIEs, PDUSessionResourceSetupRequestProtocolIEs_Entry, V;
+    let mut ies = ies!(PDUSessionResourceSetupRequestProtocolIEs, PDUSessionResourceSetupRequestProtocolIEs_Entry, V;
         (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
         (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
-        (ID_PDU_SESSION_RESOURCE_SETUP_LIST_SU_REQ, REJECT, Id_PDUSessionResourceSetupListSUReq(PDUSessionResourceSetupListSUReq(vec![item]))),
+        (ID_PDU_SESSION_RESOURCE_SETUP_LIST_SU_REQ, REJECT, Id_PDUSessionResourceSetupListSUReq(PDUSessionResourceSetupListSUReq(items))),
         (ID_UE_AGGREGATE_MAXIMUM_BIT_RATE, IGNORE, Id_UEAggregateMaximumBitRate(ambr)),
     );
+    if let Some(nas) = nas {
+        // After the NGAP IDs, as the message's IEs are ordered.
+        ies.0.insert(
+            2,
+            PDUSessionResourceSetupRequestProtocolIEs_Entry {
+                id: ProtocolIE_ID(ID_NAS_PDU),
+                criticality: Criticality(Criticality::REJECT),
+                value: V::Id_NAS_PDU(NAS_PDU(nas)),
+            },
+        );
+    }
     initiating(
         ID_PDU_SESSION_RESOURCE_SETUP,
         Criticality::REJECT,

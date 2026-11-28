@@ -294,17 +294,72 @@ impl Ue {
             None if service_type == SERVICE_TYPE_SIGNALLING => Vec::new(),
             None => self.sessions.keys().copied().collect(),
         };
-        let (setup, _) = self.activate_sessions(wanted).await;
+        let (setup, failed) = self.activate_sessions(wanted).await;
+        let nas = self.service_accept(ies.get(iei::UPLINK_DATA_STATUS).is_some(), &failed)?;
+        self.context_setup(nas, setup).await?;
+        Ok(true)
+    }
 
+    /// A SERVICE REQUEST in CM-CONNECTED (TS 24.501 §5.6.1.1), for the user
+    /// plane of sessions the UE has uplink data for: their setup goes to
+    /// the gNB in PDU SESSION RESOURCE SETUP REQUEST with the SERVICE
+    /// ACCEPT (TS 23.502 §4.2.3.2 step 12).
+    pub(super) async fn connected_service_request(&mut self, request: GmmMessage) -> Step<()> {
+        let GmmBody::ServiceRequest { service_type, .. } = request.body else {
+            return Ok(());
+        };
+        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, service_type, "service request in CM-CONNECTED");
+        self.sync_sessions(request.ies.get(iei::PDU_SESSION_STATUS)).await;
+        let uplink_data = request.ies.get(iei::UPLINK_DATA_STATUS).map(psi_bitmap);
+        let wanted: Vec<u8> = uplink_data
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|p| self.sessions.contains_key(p))
+            .collect();
+        let (setup, failed) = self.activate_sessions(wanted).await;
+        let nas = self.service_accept(uplink_data.is_some(), &failed)?;
+        if setup.is_empty() {
+            return self.send_nas(nas).await;
+        }
+        let sessions = setup
+            .into_iter()
+            .map(|(pdu_session_id, s_nssai, transfer)| ngap::SessionSetup {
+                pdu_session_id,
+                s_nssai,
+                nas: None,
+                transfer,
+            })
+            .collect();
+        let pdu = ngap::pdu_session_resource_setup_request(
+            self.amf_ue_ngap_id,
+            self.ran_ue_ngap_id,
+            sessions,
+            Some(nas),
+            self.ue_ambr(),
+        );
+        self.send_ngap(&pdu).await
+    }
+
+    /// SERVICE ACCEPT, protected: the UE's PDU sessions and, if it asked
+    /// for user plane (`uplink_data`), those that could not be set up.
+    fn service_accept(&mut self, uplink_data: bool, failed: &[u8]) -> Step<Vec<u8>> {
         let mut accept = GmmMessage::new(GmmBody::ServiceAccept);
         accept
             .ies
             .set(iei::PDU_SESSION_STATUS, to_psi_bitmap(self.sessions.keys().copied()))
             .expect("defined");
+        if uplink_data && !failed.is_empty() {
+            accept
+                .ies
+                .set(
+                    iei::PDU_SESSION_REACTIVATION_RESULT,
+                    to_psi_bitmap(failed.iter().copied()),
+                )
+                .expect("defined");
+        }
         let accept = accept.encode().expect("encodes");
-        let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
-        self.context_setup(nas, setup).await?;
-        Ok(true)
+        self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)
     }
 
     /// Release the sessions the UE no longer has: those missing from its
@@ -344,11 +399,7 @@ impl Ue {
     pub(super) async fn context_setup(&mut self, nas: Vec<u8>, setup: Vec<(u8, SNssai, Vec<u8>)>) -> Step<()> {
         let context = self.security.as_ref().ok_or(Abort::Release(cause::unspecified()))?;
         let allowed = self.allowed_nssai();
-        let ue_ambr = self
-            .subscription
-            .as_ref()
-            .and_then(|s| s.ue_ambr)
-            .unwrap_or((ngap::UE_AMBR_BPS, ngap::UE_AMBR_BPS));
+        let ue_ambr = self.ue_ambr();
         let pdu = ngap::initial_context_setup_request(
             &self.amf.config,
             InitialContextSetup {

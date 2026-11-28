@@ -902,3 +902,87 @@ async fn deregistration_from_cm_idle() {
     gnb.expect_release().await;
     until("the session released", || smf.session_count() == 0).await;
 }
+
+/// SERVICE REQUEST in CM-CONNECTED (TS 24.501 §5.6.1.1): after an update
+/// that left the session's user plane down, the UE asks for it. Signalling
+/// only gets a SERVICE ACCEPT; with uplink data, the accept comes in the
+/// PDU SESSION RESOURCE SETUP REQUEST for the session.
+#[tokio::test]
+async fn service_request_in_cm_connected() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, upf).await;
+
+    // Connected again, the session's user plane still down.
+    let nas = registration_update(&mut ue, &guti, PERIODIC, true, &SESSION_1, None);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let ics = gnb.downlink().await;
+    assert!(ics.kgnb.is_some(), "follow-on request: initial context setup");
+    let amf_id = ics.amf_ue_ngap_id;
+    ue.read(&ics.nas);
+    gnb.initial_context_setup_response(amf_id, RAN_ID + 1).await;
+
+    let s_tmsi = MobileIdentity::STmsi(STmsi {
+        amf_set_id: guti.amf_set_id,
+        amf_pointer: guti.amf_pointer,
+        tmsi: guti.tmsi,
+    });
+    let request = |service_type: u8, uplink_data: Option<&[u8]>| {
+        let mut m = GmmMessage::new(GmmBody::ServiceRequest {
+            ngksi: Ngksi { mapped: false, ksi: 0 },
+            service_type,
+            s_tmsi: s_tmsi.clone(),
+        });
+        m.ies.set(iei::PDU_SESSION_STATUS, SESSION_1.to_vec()).unwrap();
+        if let Some(status) = uplink_data {
+            m.ies.set(iei::UPLINK_DATA_STATUS, status.to_vec()).unwrap();
+        }
+        m
+    };
+
+    // Signalling: the accept alone.
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &request(0, None));
+    gnb.uplink_nas(amf_id, RAN_ID + 1, nas).await;
+    let dl = gnb.downlink().await;
+    let accept = ue.read(&dl.nas);
+    assert_eq!(accept.body, GmmBody::ServiceAccept);
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&SESSION_1[..]));
+
+    // Uplink data on session 1.
+    let nas = ue.protect(
+        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+        &request(1, Some(&SESSION_1)),
+    );
+    gnb.uplink_nas(amf_id, RAN_ID + 1, nas).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let accept = ue.read(&find_ie!(setup.protocol_i_es, S::Id_NAS_PDU).unwrap().0);
+    assert_eq!(accept.body, GmmBody::ServiceAccept);
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_REACTIVATION_RESULT), None);
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    assert_eq!(items.0.len(), 1);
+    assert_eq!(items.0[0].pdu_session_id.0, 1);
+    assert!(items.0[0].pdu_session_nas_pdu.is_none());
+
+    gnb.send(setup_response(amf_id, 1)).await;
+    until("downlink on the gNB's tunnel", || {
+        let modifications = upf.received(m::SESSION_MODIFICATION_REQUEST);
+        let Some(far) = modifications.last().and_then(|m| m.ie(t::UPDATE_FAR)) else {
+            return false;
+        };
+        far.child(t::UPDATE_FORWARDING_PARAMETERS)
+            .and_then(|f| f.child(t::OUTER_HEADER_CREATION))
+            .and_then(|o| OuterHeaderCreation::from_ie(o).ok())
+            .is_some_and(|o| o.teid == GNB_TEID)
+    })
+    .await;
+}

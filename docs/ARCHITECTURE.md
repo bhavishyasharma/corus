@@ -40,7 +40,7 @@ Since milestone 1: subscription data from the UDM (allowed NSSAI, UE-AMBR,
 default DNN, Session-AMBR and default QoS), subscriber provisioning through
 `corus-console`, and CM-IDLE: AN release keeps the UE's context and
 sessions, a Service Request brings the user plane back (TS 23.502 §4.2.6,
-§4.2.3.2), and downlink data for an idle UE has the UPF report it, the SMF
+§4.2.3.2; in CM-CONNECTED too, for sessions whose user plane is down), and downlink data for an idle UE has the UPF report it, the SMF
 ask the AMF to reach the UE, and the AMF page it (§4.2.3.3), the UPF
 holding the packets until the UE is back. Mobility and periodic
 registration updates (TS 23.502 §4.2.2.2.2) go to the UE's existing

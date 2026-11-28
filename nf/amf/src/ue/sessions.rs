@@ -208,17 +208,18 @@ impl Ue {
             .unwrap_or(self.amf.slices[0]);
         match transfer.n2 {
             Some((kind, n2)) if kind == "PDU_RES_SETUP_REQ" => {
+                let session = ngap::SessionSetup {
+                    pdu_session_id: psi,
+                    s_nssai,
+                    nas,
+                    transfer: n2,
+                };
                 let pdu = ngap::pdu_session_resource_setup_request(
                     self.amf_ue_ngap_id,
                     self.ran_ue_ngap_id,
-                    psi,
-                    &s_nssai,
-                    nas,
-                    n2,
-                    self.subscription
-                        .as_ref()
-                        .and_then(|s| s.ue_ambr)
-                        .unwrap_or((ngap::UE_AMBR_BPS, ngap::UE_AMBR_BPS)),
+                    vec![session],
+                    None,
+                    self.ue_ambr(),
                 );
                 self.send_ngap(&pdu).await
             }

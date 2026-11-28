@@ -614,6 +614,14 @@ impl Ue {
         if allowed.is_empty() { served.clone() } else { allowed }
     }
 
+    /// The UE-AMBR (uplink, downlink) in bit/s: subscribed, or the default.
+    fn ue_ambr(&self) -> (u64, u64) {
+        self.subscription
+            .as_ref()
+            .and_then(|s| s.ue_ambr)
+            .unwrap_or((ngap::UE_AMBR_BPS, ngap::UE_AMBR_BPS))
+    }
+
     /// The configured TACs in the GUAMI's PLMN, the UE's current one first.
     fn tai_list(&self) -> TaiList {
         let mut tacs: Vec<u32> = self.amf.config.tacs.clone();
@@ -687,9 +695,16 @@ impl Ue {
                 Some(UeEvent::SessionReleaseResponse(released)) => self.session_release_response(released).await?,
                 Some(UeEvent::Uplink(octets)) => {
                     let Some(message) = self.uplink(&octets) else { continue };
-                    if matches!(message.body, GmmBody::RegistrationRequest { .. }) {
-                        self.connected_update(message).await?;
-                        continue;
+                    match message.body {
+                        GmmBody::RegistrationRequest { .. } => {
+                            self.connected_update(message).await?;
+                            continue;
+                        }
+                        GmmBody::ServiceRequest { .. } => {
+                            self.connected_service_request(message).await?;
+                            continue;
+                        }
+                        _ => {}
                     }
                     match message.body {
                         GmmBody::DeregistrationRequestUeOriginating {
