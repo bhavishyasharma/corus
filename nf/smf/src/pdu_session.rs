@@ -11,7 +11,7 @@ use corus_nas::gsm::{GsmBody, GsmMessage};
 use corus_nas::types::SNssai;
 use corus_sbi::multipart::{Multipart, NAS, NGAP, Part};
 use corus_sbi::{Cause, SbiError};
-use corus_sbi_models::{SmContextCreateData, SmContextUpdateData, UpCnxState, UpCnxStateKnown};
+use corus_sbi_models::{HoState, HoStateKnown, SmContextCreateData, SmContextUpdateData, UpCnxState, UpCnxStateKnown};
 use http::{HeaderMap, Method, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
@@ -143,6 +143,7 @@ async fn create(
         upf_seid: established.upf_seid,
         upf_n3: established.upf_n3,
         gnb_n3: None,
+        handover_target: None,
         policy,
         usage: Default::default(),
     };
@@ -222,6 +223,11 @@ async fn update(
         r.and_then(|r| parts.iter().find(|p| p.content_id == r.content_id))
     };
 
+    if let Some(HoState::Known(state)) = data.ho_state.as_ref() {
+        let n2 = part(data.n2_sm_info.as_ref()).map(|p| p.body.as_slice());
+        return smf.handover(&reference, &context, *state, n2).await;
+    }
+
     // The AMF deactivates the user plane when the UE leaves CM-CONNECTED,
     // and asks for it again on a Service Request (TS 23.502 §4.2.6,
     // §4.2.3.2).
@@ -296,6 +302,20 @@ async fn update(
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             info_type::PDU_RES_REL_RSP => return Ok(StatusCode::NO_CONTENT.into_response()),
+            // Xn handover (TS 23.502 §4.9.1.2.2): the target gNB's tunnel.
+            info_type::PATH_SWITCH_REQ => {
+                let gnb = n2::path_switch_tunnel(&n2.body).ok_or_else(|| {
+                    SbiError::new(Cause::MandatoryIeIncorrect, "no gNB tunnel in the path switch transfer")
+                })?;
+                smf.switch_downlink(&reference, &context, gnb).await?;
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "path switched");
+                let body = json!({
+                    "n2SmInfo": { "contentId": "n2SmInfo" },
+                    "n2SmInfoType": info_type::PATH_SWITCH_REQ_ACK,
+                });
+                let transfer = n2::path_switch_acknowledge_transfer(context.upf_n3.0, context.upf_n3.1);
+                return Ok(Multipart::new(body, vec![Part::new("n2SmInfo", NGAP, transfer)]).into_response());
+            }
             other => {
                 return Err(SbiError::new(
                     Cause::MandatoryIeIncorrect,
@@ -338,6 +358,112 @@ async fn update(
         }
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+impl Smf {
+    /// Forward the session's downlink to a gNB tunnel.
+    async fn switch_downlink(
+        &self,
+        reference: &str,
+        context: &SmContext,
+        gnb: (std::net::Ipv4Addr, u32),
+    ) -> Result<(), SbiError> {
+        session::forward_downlink(&self.n4, context.upf_seid, gnb)
+            .await
+            .map_err(|e| {
+                tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
+                SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
+            })?;
+        if let Some(c) = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(reference)
+        {
+            c.gnb_n3 = Some(gnb);
+            c.handover_target = None;
+        }
+        Ok(())
+    }
+
+    /// N2 handover without a UPF change (TS 23.502 §4.9.1.3): the session's
+    /// setup information for the target, the target's tunnel and the
+    /// command for the source, then the switch of the downlink when the UE
+    /// arrives.
+    async fn handover(
+        &self,
+        reference: &str,
+        context: &SmContext,
+        state: HoStateKnown,
+        n2: Option<&[u8]>,
+    ) -> Result<Response, SbiError> {
+        let (psi, supi) = (context.pdu_session_id, &context.supi);
+        match state {
+            HoStateKnown::Preparing => {
+                let p = context.policy;
+                let transfer = n2::setup_request_transfer(
+                    context.upf_n3.0,
+                    context.upf_n3.1,
+                    u64::from(p.ambr_uplink_kbps) * 1000,
+                    u64::from(p.ambr_downlink_kbps) * 1000,
+                    p.five_qi,
+                    p.arp_priority,
+                );
+                tracing::info!(%supi, psi, "handover preparing");
+                let body = json!({
+                    "hoState": "PREPARING",
+                    "n2SmInfo": { "contentId": "n2SmInfo" },
+                    "n2SmInfoType": info_type::PDU_RES_SETUP_REQ,
+                });
+                Ok(Multipart::new(body, vec![Part::new("n2SmInfo", NGAP, transfer)]).into_response())
+            }
+            HoStateKnown::Prepared => {
+                let target = n2.and_then(n2::handover_acknowledge_tunnel).ok_or_else(|| {
+                    SbiError::new(
+                        Cause::MandatoryIeIncorrect,
+                        "no target tunnel in the handover request acknowledge transfer",
+                    )
+                })?;
+                if let Some(c) = self
+                    .contexts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(reference)
+                {
+                    c.handover_target = Some(target);
+                }
+                tracing::info!(%supi, psi, target = %target.0, target_teid = target.1, "handover prepared");
+                let body = json!({
+                    "hoState": "PREPARED",
+                    "n2SmInfo": { "contentId": "n2SmInfo" },
+                    "n2SmInfoType": info_type::HANDOVER_CMD,
+                });
+                let transfer = n2::handover_command_transfer();
+                Ok(Multipart::new(body, vec![Part::new("n2SmInfo", NGAP, transfer)]).into_response())
+            }
+            HoStateKnown::Completed => {
+                let target = context.handover_target.ok_or_else(|| {
+                    SbiError::new(Cause::MandatoryIeIncorrect, "no handover prepared for the session")
+                })?;
+                self.switch_downlink(reference, context, target).await?;
+                tracing::info!(%supi, psi, gnb = %target.0, gnb_teid = target.1, "handover completed");
+                Ok(Multipart::new(json!({ "hoState": "COMPLETED" }), vec![]).into_response())
+            }
+            HoStateKnown::Cancelled => {
+                if let Some(c) = self
+                    .contexts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(reference)
+                {
+                    c.handover_target = None;
+                }
+                tracing::info!(%supi, psi, "handover cancelled");
+                Ok(Multipart::new(json!({ "hoState": "CANCELLED" }), vec![]).into_response())
+            }
+            HoStateKnown::None => Ok(Multipart::new(json!({ "hoState": "NONE" }), vec![]).into_response()),
+        }
+    }
 }
 
 /// `POST /sm-contexts/{ref}/release` (TS 29.502 §5.2.2.4): the AMF releases

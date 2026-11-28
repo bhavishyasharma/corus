@@ -1,5 +1,8 @@
 amf-name = "corus-amf"
-tacs = [1]
+tacs = [1, 2]
+# Only the UE's current TA: moving to the other gNB's TA (TAC 2) makes the
+# UE update its registration.
+registration-area = "current"
 
 [guami]
 mcc = "001"

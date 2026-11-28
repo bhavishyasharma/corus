@@ -197,17 +197,26 @@ impl Core {
     }
 
     pub async fn connect(&self) -> Gnb {
+        self.connect_gnb("test-gnb", GNB_ID).await
+    }
+
+    /// A gNB with its own peer name and gNB ID, as for handover.
+    pub async fn connect_gnb(&self, peer: &str, gnb_id: u32) -> Gnb {
         let (to_amf, rx) = mpsc::channel(32);
         let (tx, from_amf) = mpsc::channel(32);
         self.associations
             .send(Association {
-                peer: "test-gnb".into(),
+                peer: peer.into(),
                 rx,
                 tx,
             })
             .await
             .unwrap();
-        Gnb { to_amf, from_amf }
+        Gnb {
+            to_amf,
+            from_amf,
+            gnb_id,
+        }
     }
 }
 
@@ -386,6 +395,24 @@ pub fn initiating(code: u8, value: InitiatingMessageValue) -> NGAP_PDU {
 pub struct Gnb {
     pub to_amf: mpsc::Sender<Vec<u8>>,
     pub from_amf: mpsc::Receiver<N2Out>,
+    /// The 22-bit gNB ID it sets up with.
+    pub gnb_id: u32,
+}
+
+/// The gNB ID of [`Core::connect`]'s gNB.
+pub const GNB_ID: u32 = 0x3f_ffff;
+
+/// A gNB's Global RAN Node ID in PLMN 001/01.
+pub fn global_gnb_id(gnb_id: u32) -> GlobalRANNodeID {
+    let mut bits = BitVec::<u8, Msb0>::with_capacity(22);
+    for i in (0..22).rev() {
+        bits.push((gnb_id >> i) & 1 == 1);
+    }
+    GlobalRANNodeID::GlobalGNB_ID(GlobalGNB_ID {
+        plmn_identity: plmn(),
+        gnb_id: GNB_ID::GNB_ID(GNB_ID_gNB_ID(bits)),
+        ie_extensions: None,
+    })
 }
 
 /// A DOWNLINK NAS TRANSPORT or an INITIAL CONTEXT SETUP REQUEST, as the UE sees it.
@@ -428,11 +455,11 @@ impl Gnb {
             }]),
             ie_extensions: None,
         }]);
-        let id = GlobalRANNodeID::GlobalGNB_ID(GlobalGNB_ID {
-            plmn_identity: p,
-            gnb_id: GNB_ID::GNB_ID(GNB_ID_gNB_ID(bitvec![u8, Msb0; 1; 22])),
-            ie_extensions: None,
-        });
+        let GlobalRANNodeID::GlobalGNB_ID(mut id) = global_gnb_id(self.gnb_id) else {
+            unreachable!()
+        };
+        id.plmn_identity = p;
+        let id = GlobalRANNodeID::GlobalGNB_ID(id);
         let ies = ies!(NGSetupRequestProtocolIEs, NGSetupRequestProtocolIEs_Entry, V;
             (ID_GLOBAL_RAN_NODE_ID, REJECT, Id_GlobalRANNodeID(id)),
             (ID_RAN_NODE_NAME, IGNORE, Id_RANNodeName(RANNodeName("test-gnb".into()))),

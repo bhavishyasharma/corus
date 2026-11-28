@@ -14,6 +14,10 @@ pub struct Config {
     pub guami: GuamiConfig,
     /// Tracking area codes this AMF serves, in the GUAMI's PLMN.
     pub tacs: Vec<u32>,
+    /// The registration area a UE is given (its TAI list): every TAC this
+    /// AMF serves, or only the UE's current one, so that it makes a
+    /// mobility registration update in each new tracking area.
+    pub registration_area: RegistrationArea,
     /// Network slices this AMF serves.
     pub slices: Vec<SliceConfig>,
     pub n2: N2Config,
@@ -32,6 +36,7 @@ impl Default for Config {
             amf_name: "corus-amf".into(),
             guami: GuamiConfig::default(),
             tacs: vec![1],
+            registration_area: RegistrationArea::All,
             slices: vec![SliceConfig { sst: 1, sd: None }],
             n2: N2Config::default(),
             sbi: SbiConfig::default(),
@@ -167,6 +172,16 @@ impl Default for SecurityConfig {
             ciphering: vec!["NEA2".into(), "NEA0".into()],
         }
     }
+}
+
+/// The TAI list given to UEs (TS 23.501 §5.3.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegistrationArea {
+    /// Every tracking area this AMF serves.
+    All,
+    /// The UE's current tracking area only.
+    Current,
 }
 
 /// Timer values, in seconds.

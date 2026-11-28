@@ -16,6 +16,9 @@ pub mod info_type {
     pub const PDU_RES_SETUP_FAIL: &str = "PDU_RES_SETUP_FAIL";
     pub const PDU_RES_REL_CMD: &str = "PDU_RES_REL_CMD";
     pub const PDU_RES_REL_RSP: &str = "PDU_RES_REL_RSP";
+    pub const PATH_SWITCH_REQ: &str = "PATH_SWITCH_REQ";
+    pub const PATH_SWITCH_REQ_ACK: &str = "PATH_SWITCH_REQ_ACK";
+    pub const HANDOVER_CMD: &str = "HANDOVER_CMD";
 }
 
 fn gtp_tunnel(address: Ipv4Addr, teid: u32) -> UPTransportLayerInformation {
@@ -101,9 +104,47 @@ pub fn setup_request_transfer(
 /// (TS 38.413 §9.3.4.2).
 pub fn setup_response_tunnel(octets: &[u8]) -> Option<(Ipv4Addr, u32)> {
     let transfer: PDUSessionResourceSetupResponseTransfer = decode_value(octets).ok()?;
-    let UPTransportLayerInformation::GTPTunnel(tunnel) =
-        transfer.dl_qos_flow_per_tnl_information.up_transport_layer_information
-    else {
+    tunnel(transfer.dl_qos_flow_per_tnl_information.up_transport_layer_information)
+}
+
+/// The target gNB's N3 tunnel from a Path Switch Request Transfer (TS
+/// 38.413 §9.3.4.8).
+pub fn path_switch_tunnel(octets: &[u8]) -> Option<(Ipv4Addr, u32)> {
+    let transfer: PathSwitchRequestTransfer = decode_value(octets).ok()?;
+    tunnel(transfer.dl_ngu_up_tnl_information)
+}
+
+/// The target gNB's N3 tunnel from a Handover Request Acknowledge Transfer
+/// (TS 38.413 §9.3.4.11).
+pub fn handover_acknowledge_tunnel(octets: &[u8]) -> Option<(Ipv4Addr, u32)> {
+    let transfer: HandoverRequestAcknowledgeTransfer = decode_value(octets).ok()?;
+    tunnel(transfer.dl_ngu_up_tnl_information)
+}
+
+/// Path Switch Request Acknowledge Transfer (TS 38.413 §9.3.4.9): the
+/// UPF's N3 tunnel, unchanged.
+pub fn path_switch_acknowledge_transfer(upf: Ipv4Addr, teid: u32) -> Vec<u8> {
+    let transfer = PathSwitchRequestAcknowledgeTransfer {
+        ul_ngu_up_tnl_information: Some(gtp_tunnel(upf, teid)),
+        security_indication: None,
+        ie_extensions: None,
+    };
+    encode_value(&transfer).expect("the transfer encodes")
+}
+
+/// Handover Command Transfer (TS 38.413 §9.3.4.10): no data forwarding.
+pub fn handover_command_transfer() -> Vec<u8> {
+    let transfer = HandoverCommandTransfer {
+        dl_forwarding_up_tnl_information: None,
+        qos_flow_to_be_forwarded_list: None,
+        data_forwarding_response_drb_list: None,
+        ie_extensions: None,
+    };
+    encode_value(&transfer).expect("the transfer encodes")
+}
+
+fn tunnel(information: UPTransportLayerInformation) -> Option<(Ipv4Addr, u32)> {
+    let UPTransportLayerInformation::GTPTunnel(tunnel) = information else {
         return None;
     };
     let address = tunnel.transport_layer_address.0.into_vec();

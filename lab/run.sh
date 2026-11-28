@@ -1,12 +1,14 @@
 #!/bin/bash
-# In the lab VM, as root: the corus NFs, a UERANSIM gNB and UE in the ran
+# In the lab VM, as root: the corus NFs, UERANSIM gNBs and a UE in the ran
 # namespace, a data network host in the dn namespace (lab/netns.sh). The UE
 # registers, opens a PDU session, pings the data network host through the
 # UPF, goes to CM-IDLE when the gNB releases it, comes back with a Service
 # Request for the next ping, goes idle again and is paged when the data
 # network host pings it, goes idle once more and makes a periodic
 # registration update when T3512 (20 s in lab/conf/amf.toml) expires, pings
-# again with its context kept, and deregisters.
+# again with its context kept. Last, a second gNB in TA 2 comes up and the
+# first goes away: the UE reselects the second in CM-IDLE, makes a mobility
+# registration update into the new TA, is pinged through it, and deregisters.
 #   limactl shell corus -- sudo "$PWD/lab/run.sh"
 set -u
 LAB=$(cd "$(dirname "$0")" && pwd)
@@ -30,7 +32,12 @@ trap stop EXIT
 sed -e "s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc: '01'/; s/address: 127.0.0.5/address: 10.200.0.1/" \
     -e "s/ngapIp: 127.0.0.1/ngapIp: 10.200.0.2/; s/gtpIp: 127.0.0.1/gtpIp: 10.200.0.2/" \
   "$U/config/open5gs-gnb.yaml" > "$RUN/gnb.yaml"
+# The second gNB: another cell, TA 2, its own addresses.
+sed -e "s/nci: '0x000000010'/nci: '0x000000020'/; s/tac: 1/tac: 2/; s/linkIp: 127.0.0.1/linkIp: 127.0.0.2/" \
+    -e "s/ngapIp: 10.200.0.2/ngapIp: 10.200.0.3/; s/gtpIp: 10.200.0.2/gtpIp: 10.200.0.3/" \
+  "$RUN/gnb.yaml" > "$RUN/gnb2.yaml"
 sed -e "s/imsi-999700000000001/$SUPI/; s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc: '01'/" \
+    -e "s/^  - 127.0.0.1$/  - 127.0.0.1\n  - 127.0.0.2/" \
   "$U/config/open5gs-ue.yaml" > "$RUN/ue.yaml"
 
 # The UE's credentials: UERANSIM's sample key and OPc.
@@ -39,6 +46,7 @@ sed -e "s/imsi-999700000000001/$SUPI/; s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc
   --session-ambr "${LAB_SESSION_AMBR:-1 Gbps}") 2>/dev/null
 
 export RUST_LOG=${RUST_LOG:-info}
+strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
 start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&1 & }
 wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && return; sleep 0.1; done; echo "no '$2' in $1.log"; }
 start upf; wait_for upf "UPF serving N4"
@@ -101,15 +109,31 @@ ip netns exec ran ping -I uesimtun0 -c 3 -W 3 10.201.0.2 > "$RUN/ping-updated.lo
 PING_UPDATED=$?
 cat "$RUN/ping-updated.log"
 
+# Idle mobility into a new tracking area: gNB 2 (TA 2) comes up, the UE
+# goes idle, and gNB 1 goes away. The UE reselects gNB 2; TA 2 is outside
+# its registration area, so it makes a mobility registration update.
+ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb2.yaml" > "$RUN/gnb2.log" 2>&1 &
+wait_for gnb2 "NG Setup procedure is successful"
+IDLE=$(grep -c "CM-IDLE" "$RUN/amf.log")
+release
+for _ in $(seq 100); do [ "$(grep -c "CM-IDLE" "$RUN/amf.log")" -gt "$IDLE" ] && break; sleep 0.1; done
+pkill -INT -f "nr-gnb -c $RUN/gnb.yaml"
+for _ in $(seq 600); do strip "$RUN/amf.log" | grep -q "registration_type=2" && break; sleep 0.1; done
+# UERANSIM's UE asks for no user plane after the update, so the data network
+# host pings it: the SMF has the AMF set the session up on gNB 2.
+ip netns exec dn ping -c 3 -W 3 "$UE_IP" > "$RUN/ping-moved.log" 2>&1
+PING_MOVED=$?
+cat "$RUN/ping-moved.log"
+
 ip netns exec ran "$U/build/nr-cli" $SUPI -e "deregister normal" >> "$RUN/cli.log" 2>&1
 sleep 2
 
-strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
-if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_UPDATED -eq 0 ] \
+if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_UPDATED -eq 0 ] && [ $PING_MOVED -eq 0 ] \
+   && strip "$RUN/amf.log" | grep -q "registration_type=2" \
    && strip "$RUN/amf.log" | grep -q "registration updated" && strip "$RUN/amf.log" | grep -q "paging" \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, and deregistered (logs in $LOG)"
+  echo "PASS: the UE registered, pinged the data network through the UPF, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

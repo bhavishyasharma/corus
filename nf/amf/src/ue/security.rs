@@ -64,6 +64,10 @@ pub struct SecurityContext {
     pub dl_count: u32,
     /// The uplink NAS COUNT of the last message that verified, if any.
     pub ul_count: Option<u32>,
+    /// The NH chain of the current AS security context (TS 33.501
+    /// §6.9.2.1.1): the last NH and its NH chaining count.
+    pub nh: [u8; 32],
+    pub ncc: u8,
 }
 
 impl SecurityContext {
@@ -80,6 +84,8 @@ impl SecurityContext {
             keys,
             dl_count: 0,
             ul_count: None,
+            nh: [0; 32],
+            ncc: 0,
         }
     }
 
@@ -129,9 +135,23 @@ impl SecurityContext {
         Ok(plain)
     }
 
-    /// K_gNB for the current uplink COUNT (TS 33.501 Annex A.9).
-    pub fn kgnb(&self) -> [u8; 32] {
-        kdf::kgnb(&self.kamf, self.ul_count.unwrap_or(0))
+    /// K_gNB for a new AS security context, from the current uplink COUNT
+    /// (TS 33.501 Annex A.9). It has NCC 0 and starts the NH chain: the NH
+    /// derived from it has NCC 1 (§6.9.2.1.1).
+    pub fn start_as(&mut self) -> [u8; 32] {
+        let kgnb = kdf::kgnb(&self.kamf, self.ul_count.unwrap_or(0));
+        self.nh = kdf::nh(&self.kamf, &kgnb);
+        self.ncc = 1;
+        kgnb
+    }
+
+    /// The next {NH, NCC} pair for a handover's target gNB (TS 33.501
+    /// §6.9.2.3.3, §6.9.2.3.4): NCC goes up by one and the NH is derived
+    /// from the last. The NCC sent is three bits.
+    pub fn next_hop(&mut self) -> ([u8; 32], u8) {
+        self.nh = kdf::nh(&self.kamf, &self.nh);
+        self.ncc = self.ncc.wrapping_add(1);
+        (self.nh, self.ncc & 0x07)
     }
 }
 

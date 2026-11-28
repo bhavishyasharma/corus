@@ -34,6 +34,9 @@ pub struct SmContext {
     pub upf_n3: (Ipv4Addr, u32),
     /// The gNB's N3 tunnel, while the user plane is active.
     pub gnb_n3: Option<(Ipv4Addr, u32)>,
+    /// The target gNB's N3 tunnel during an N2 handover, from preparation
+    /// until the UE arrives there.
+    pub handover_target: Option<(Ipv4Addr, u32)>,
     /// The Session-AMBR and default QoS, for setting up the user plane
     /// again after it was deactivated.
     pub policy: crate::subscription::SessionPolicy,

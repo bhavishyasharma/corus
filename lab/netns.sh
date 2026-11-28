@@ -1,6 +1,6 @@
 #!/bin/bash
 # The lab's namespaces (run as root):
-#   netns ran: the gNB and UE, 10.200.0.2 on ran0 <-> veth-ran 10.200.0.1 (N2, N3)
+#   netns ran: the gNBs and UE, 10.200.0.2 and .3 on ran0 <-> veth-ran 10.200.0.1 (N2, N3)
 #   netns dn:  a data network host, 10.201.0.2 on dn0 <-> veth-dn 10.201.0.1 (N6)
 # UE addresses (10.45.0.0/16) route back through the UPF.
 set -euo pipefail
@@ -9,7 +9,8 @@ up)
   ip netns add ran
   ip link add veth-ran type veth peer name ran0 netns ran
   ip addr add 10.200.0.1/24 dev veth-ran && ip link set veth-ran up
-  ip -n ran addr add 10.200.0.2/24 dev ran0 && ip -n ran link set ran0 up && ip -n ran link set lo up
+  ip -n ran addr add 10.200.0.2/24 dev ran0 && ip -n ran addr add 10.200.0.3/24 dev ran0
+  ip -n ran link set ran0 up && ip -n ran link set lo up
   ip netns add dn
   ip link add veth-dn type veth peer name dn0 netns dn
   ip addr add 10.201.0.1/24 dev veth-dn && ip link set veth-dn up

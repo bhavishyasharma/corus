@@ -7,7 +7,7 @@ use corus_ngap::*;
 use tokio::sync::mpsc;
 
 use crate::ngap::{self, cause, read_plmn, read_tac};
-use crate::ue::{Reconnect, Ue, UeEvent};
+use crate::ue::{Admitted, PathSwitch, Reconnect, Required, Ue, UeEvent};
 use crate::{Amf, Association, N2Out};
 
 pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
@@ -36,7 +36,9 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     let response = ng_setup(&amf, &request, &peer);
                     set_up = matches!(response, NGAP_PDU::SuccessfulOutcome(_));
                     if set_up {
-                        amf.add_gnb(&peer, association.tx.clone());
+                        use NGSetupRequestProtocolIEs_EntryValue as Ie;
+                        let id = find_ie!(request.protocol_i_es, Ie::Id_GlobalRANNodeID).and_then(ngap::ran_node_key);
+                        amf.add_gnb(&peer, id, association.tx.clone());
                     }
                     send(&association.tx, N2Out::non_ue(&response)).await;
                 }
@@ -57,6 +59,61 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     let nas = find_ie!(ies, Ie::Id_NAS_PDU).map(|n| n.0.clone());
                     if let (Some(id), Some(nas)) = (id, nas) {
                         route(&amf, &association, id, UeEvent::Uplink(nas)).await;
+                    }
+                }
+                InitiatingMessageValue::Id_PathSwitchRequest(message) => {
+                    if let Some(id) = path_switch_request(&amf, &association, message).await {
+                        ues.push(id);
+                    }
+                }
+                InitiatingMessageValue::Id_HandoverPreparation(message) => {
+                    use HandoverRequiredProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
+                        let target = match find_ie!(ies, Ie::Id_TargetID) {
+                            Some(TargetID::TargetRANNodeID(t)) => ngap::ran_node_key(&t.global_ran_node_id),
+                            _ => None,
+                        };
+                        let sessions = find_ie!(ies, Ie::Id_PDUSessionResourceListHORqd)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| (i.pdu_session_id.0, i.handover_required_transfer.0.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let required = Required {
+                            target,
+                            cause: find_ie!(ies, Ie::Id_Cause).cloned().unwrap_or_else(cause::unspecified),
+                            sessions,
+                            container: find_ie!(ies, Ie::Id_SourceToTarget_TransparentContainer)
+                                .map(|c| c.0.clone())
+                                .unwrap_or_default(),
+                        };
+                        route(&amf, &association, id.0, UeEvent::HandoverRequired(required)).await;
+                    }
+                }
+                InitiatingMessageValue::Id_HandoverNotification(message) => {
+                    use HandoverNotifyProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
+                        let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_tai);
+                        route(&amf, &association, id.0, UeEvent::HandoverNotify(tai)).await;
+                    }
+                }
+                InitiatingMessageValue::Id_HandoverCancel(message) => {
+                    use HandoverCancelProtocolIEs_EntryValue as Ie;
+                    if let Some(id) = find_ie!(message.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
+                        route(&amf, &association, id.0, UeEvent::HandoverCancel).await;
+                    }
+                }
+                InitiatingMessageValue::Id_UplinkRANStatusTransfer(message) => {
+                    use UplinkRANStatusTransferProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    if let (Some(id), Some(container)) = (
+                        find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID),
+                        find_ie!(ies, Ie::Id_RANStatusTransfer_TransparentContainer),
+                    ) {
+                        route(&amf, &association, id.0, UeEvent::RanStatus(container.clone())).await;
                     }
                 }
                 InitiatingMessageValue::Id_UEContextReleaseRequest(message) => {
@@ -163,6 +220,32 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &association, id.0, UeEvent::SessionReleaseResponse(released)).await;
                     }
                 }
+                SuccessfulOutcomeValue::Id_HandoverResourceAllocation(ack) => {
+                    use HandoverRequestAcknowledgeProtocolIEs_EntryValue as Ie;
+                    let ies = &ack.protocol_i_es;
+                    if let (Some(id), Some(ran)) = (
+                        find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID),
+                        find_ie!(ies, Ie::Id_RAN_UE_NGAP_ID),
+                    ) {
+                        let sessions = find_ie!(ies, Ie::Id_PDUSessionResourceAdmittedList)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| (i.pdu_session_id.0, i.handover_request_acknowledge_transfer.0.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let admitted = Admitted {
+                            ran_ue_ngap_id: ran.0,
+                            sessions,
+                            container: find_ie!(ies, Ie::Id_TargetToSource_TransparentContainer)
+                                .map(|c| c.0.clone())
+                                .unwrap_or_default(),
+                        };
+                        // The UE's connection at this (target) gNB.
+                        ues.push(id.0);
+                        route(&amf, &association, id.0, UeEvent::HandoverRequestAcknowledge(admitted)).await;
+                    }
+                }
                 SuccessfulOutcomeValue::Id_UEContextRelease(complete) => {
                     use UEContextReleaseCompleteProtocolIEs_EntryValue as Ie;
                     if let Some(id) = find_ie!(complete.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
@@ -178,6 +261,12 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &association, id.0, UeEvent::InitialContextSetupFailure).await;
                     }
                 }
+                UnsuccessfulOutcomeValue::Id_HandoverResourceAllocation(failure) => {
+                    use HandoverFailureProtocolIEs_EntryValue as Ie;
+                    if let Some(id) = find_ie!(failure.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
+                        route(&amf, &association, id.0, UeEvent::HandoverFailure).await;
+                    }
+                }
                 _ => tracing::debug!(%peer, "unsuccessful outcome not handled"),
             },
         }
@@ -187,7 +276,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
     amf.remove_gnb(&peer);
     for id in ues {
         if let Some(ue) = amf.ue(id) {
-            let _ = ue.send(UeEvent::N2Lost).await;
+            let _ = ue.send(UeEvent::N2Lost(association.tx.clone())).await;
         }
     }
 }
@@ -289,12 +378,7 @@ fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: Initia
     let ies = &message.protocol_i_es;
     let ran_ue_ngap_id = find_ie!(ies, Ie::Id_RAN_UE_NGAP_ID)?.0;
     let nas = find_ie!(ies, Ie::Id_NAS_PDU)?.0.clone();
-    let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(|uli| match uli {
-        UserLocationInformation::UserLocationInformationNR(nr) => {
-            Some((read_plmn(&nr.tai.plmn_identity)?, read_tac(&nr.tai.tac)?))
-        }
-        _ => None,
-    });
+    let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_tai);
     let returning = returning(amf, &nas, find_ie!(ies, Ie::Id_FiveG_S_TMSI));
     let known = match returning {
         Some(Returning::Service(tmsi) | Returning::Registered(tmsi)) => amf.ue_by_tmsi(tmsi).map(|e| (tmsi, e)),
@@ -337,6 +421,52 @@ fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: Initia
         tai,
     );
     tokio::spawn(ue.run(nas));
+    Some(id)
+}
+
+/// The TAI of an NR user location.
+fn uli_tai(uli: &UserLocationInformation) -> Option<(corus_nas::types::PlmnId, u32)> {
+    match uli {
+        UserLocationInformation::UserLocationInformationNR(nr) => {
+            Some((read_plmn(&nr.tai.plmn_identity)?, read_tac(&nr.tai.tac)?))
+        }
+        _ => None,
+    }
+}
+
+/// Hand a PATH SWITCH REQUEST to the UE it names (by its AMF UE NGAP ID at
+/// the source), which takes this association as its own. A UE this AMF does
+/// not know gets PATH SWITCH REQUEST FAILURE. Returns the AMF UE NGAP ID.
+async fn path_switch_request(amf: &Arc<Amf>, association: &Association, message: PathSwitchRequest) -> Option<u64> {
+    use PathSwitchRequestProtocolIEs_EntryValue as Ie;
+    let ies = &message.protocol_i_es;
+    let ran_ue_ngap_id = find_ie!(ies, Ie::Id_RAN_UE_NGAP_ID)?.0;
+    let id = find_ie!(ies, Ie::Id_SourceAMF_UE_NGAP_ID)?.0;
+    let sessions: Vec<(u8, Vec<u8>)> = find_ie!(ies, Ie::Id_PDUSessionResourceToBeSwitchedDLList)
+        .map(|l| {
+            l.0.iter()
+                .map(|i| (i.pdu_session_id.0, i.path_switch_request_transfer.0.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(ue) = amf.ue(id) else {
+        tracing::info!(peer = %association.peer, amf_ue_ngap_id = id, "path switch for an unknown UE");
+        let psis: Vec<u8> = sessions.iter().map(|(p, _)| *p).collect();
+        let pdu = ngap::path_switch_request_failure(id, ran_ue_ngap_id, &psis, cause::unknown_local_ue_ngap_id());
+        send(&association.tx, corus_ngap::encode(&pdu).ok().map(N2Out::ue)).await;
+        return None;
+    };
+    let failed = find_ie!(ies, Ie::Id_PDUSessionResourceFailedToSetupListPSReq)
+        .map(|l| l.0.iter().map(|i| i.pdu_session_id.0).collect())
+        .unwrap_or_default();
+    let request = PathSwitch {
+        ran_ue_ngap_id,
+        gnb: association.tx.clone(),
+        tai: find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_tai),
+        sessions,
+        failed,
+    };
+    ue.send(UeEvent::PathSwitch(request)).await.ok()?;
     Some(id)
 }
 

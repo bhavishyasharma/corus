@@ -77,6 +77,9 @@ pub struct Association {
 }
 
 /// The AMF's shared state.
+/// A gNB's encoded Global RAN Node ID, if it gave one, and its association.
+type GnbEntry = (Option<Vec<u8>>, mpsc::Sender<N2Out>);
+
 #[derive(Debug)]
 pub struct Amf {
     pub config: Config,
@@ -90,8 +93,10 @@ pub struct Amf {
     ues: Mutex<HashMap<u64, mpsc::Sender<UeEvent>>>,
     /// Registered UEs by SUPI, for N1N2 message transfers.
     supis: Mutex<HashMap<String, mpsc::Sender<UeEvent>>>,
-    /// The gNBs set up with this AMF, by peer, for paging.
-    gnbs: Mutex<HashMap<String, mpsc::Sender<N2Out>>>,
+    /// The gNBs set up with this AMF, by peer: their Global RAN Node ID
+    /// (encoded, see [`ngap::ran_node_key`]), for handover, and their
+    /// association, for paging.
+    gnbs: Mutex<HashMap<String, GnbEntry>>,
     /// UE tasks by the 5G-TMSI of their 5G-GUTI, to find a UE that comes
     /// back from CM-IDLE.
     tmsis: Mutex<HashMap<u32, mpsc::Sender<UeEvent>>>,
@@ -155,11 +160,21 @@ impl Amf {
         Duration::from_secs(self.config.timers.t3560)
     }
 
-    fn add_gnb(&self, peer: &str, tx: mpsc::Sender<N2Out>) {
+    fn add_gnb(&self, peer: &str, id: Option<Vec<u8>>, tx: mpsc::Sender<N2Out>) {
         self.gnbs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(peer.to_string(), tx);
+            .insert(peer.to_string(), (id, tx));
+    }
+
+    /// The association of the gNB with this Global RAN Node ID (encoded).
+    fn gnb_by_id(&self, id: &[u8]) -> Option<mpsc::Sender<N2Out>> {
+        self.gnbs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .find(|(key, _)| key.as_deref() == Some(id))
+            .map(|(_, tx)| tx.clone())
     }
 
     fn remove_gnb(&self, peer: &str) {
@@ -177,7 +192,7 @@ impl Amf {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
+            .map(|(_, tx)| tx.clone())
             .collect();
         for gnb in &gnbs {
             let _ = gnb.try_send(N2Out {

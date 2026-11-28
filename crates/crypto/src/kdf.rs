@@ -86,6 +86,12 @@ pub fn kgnb(kamf: &[u8; 32], uplink_nas_count: u32) -> [u8; 32] {
     kdf(kamf, 0x6e, &[&uplink_nas_count.to_be_bytes(), &[0x01]])
 }
 
+/// NH (Next Hop) from K_AMF and the sync input: the K_gNB of the initial
+/// AS security context, then the previous NH (TS 33.501 Annex A.10).
+pub fn nh(kamf: &[u8; 32], sync_input: &[u8; 32]) -> [u8; 32] {
+    kdf(kamf, 0x6f, &[sync_input])
+}
+
 fn ck_ik(ck: &[u8; 16], ik: &[u8; 16]) -> [u8; 32] {
     let mut key = [0u8; 32];
     key[..16].copy_from_slice(ck);
@@ -145,6 +151,17 @@ mod tests {
         assert_eq!(algorithm_key(&kamf, AlgorithmType::NasInt, 2), h::<16>(KNASINT));
         assert_eq!(algorithm_key(&kamf, AlgorithmType::NasEnc, 2), h::<16>(KNASENC));
         assert_eq!(kgnb(&kamf, 0), h::<32>(KGNB));
+    }
+
+    #[test]
+    fn next_hop() {
+        let kamf: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let sync: [u8; 32] = std::array::from_fn(|i| 32 + i as u8);
+        // HMAC-SHA-256(K_AMF, 0x6f ‖ sync ‖ 0x0020), computed independently.
+        assert_eq!(
+            nh(&kamf, &sync),
+            h::<32>("d4d9e4c756cf51c9a58a854ce7b3921ec45c6d3794187fbfbd8370c7f0051d49")
+        );
     }
 
     #[test]

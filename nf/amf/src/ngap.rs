@@ -333,6 +333,251 @@ pub fn pdu_session_resource_setup_request(
     )
 }
 
+fn allowed_nssai(slices: &[SNssai]) -> AllowedNSSAI {
+    AllowedNSSAI(
+        slices
+            .iter()
+            .map(|s| AllowedNSSAI_Item {
+                s_nssai: s_nssai(s),
+                ie_extensions: None,
+            })
+            .collect(),
+    )
+}
+
+/// The {NH, NCC} pair for a handover's target (TS 38.413 §9.3.1.88).
+fn security_context(next_hop: ([u8; 32], u8)) -> SecurityContext {
+    SecurityContext {
+        next_hop_chaining_count: NextHopChainingCount(next_hop.1),
+        next_hop_nh: SecurityKey(bits_from_octets(&next_hop.0)),
+        ie_extensions: None,
+    }
+}
+
+/// A Global RAN Node ID as a lookup key: its PER encoding.
+pub fn ran_node_key(id: &GlobalRANNodeID) -> Option<Vec<u8>> {
+    encode_value(id).ok()
+}
+
+/// PATH SWITCH REQUEST ACKNOWLEDGE (TS 38.413 §9.2.3.9): the new {NH, NCC}
+/// and the switched sessions with the SMF's acknowledge transfers.
+pub fn path_switch_request_acknowledge(
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    next_hop: ([u8; 32], u8),
+    switched: Vec<(u8, Vec<u8>)>,
+    allowed: &[SNssai],
+    ue_security_capability: &UeSecurityCapability,
+) -> NGAP_PDU {
+    use PathSwitchRequestAcknowledgeProtocolIEs_EntryValue as V;
+    let items = switched
+        .into_iter()
+        .map(|(psi, transfer)| PDUSessionResourceSwitchedItem {
+            pdu_session_id: PDUSessionID(psi),
+            path_switch_request_acknowledge_transfer:
+                PDUSessionResourceSwitchedItemPathSwitchRequestAcknowledgeTransfer(transfer),
+            ie_extensions: None,
+        })
+        .collect();
+    let ies = ies!(PathSwitchRequestAcknowledgeProtocolIEs, PathSwitchRequestAcknowledgeProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+        (ID_UE_SECURITY_CAPABILITIES, REJECT, Id_UESecurityCapabilities(ue_security_capabilities(ue_security_capability))),
+        (ID_SECURITY_CONTEXT, REJECT, Id_SecurityContext(security_context(next_hop))),
+        (ID_PDU_SESSION_RESOURCE_SWITCHED_LIST, IGNORE, Id_PDUSessionResourceSwitchedList(PDUSessionResourceSwitchedList(items))),
+        (ID_ALLOWED_NSSAI, REJECT, Id_AllowedNSSAI(allowed_nssai(allowed))),
+    );
+    successful(
+        ID_PATH_SWITCH_REQUEST,
+        Criticality::REJECT,
+        SuccessfulOutcomeValue::Id_PathSwitchRequest(PathSwitchRequestAcknowledge { protocol_i_es: ies }),
+    )
+}
+
+/// PATH SWITCH REQUEST FAILURE (TS 38.413 §9.2.3.10): none of the sessions
+/// could be switched; they are released.
+pub fn path_switch_request_failure(
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    sessions: &[u8],
+    cause: Cause,
+) -> NGAP_PDU {
+    use PathSwitchRequestFailureProtocolIEs_EntryValue as V;
+    let transfer = encode_value(&PathSwitchRequestUnsuccessfulTransfer {
+        cause,
+        ie_extensions: None,
+    })
+    .expect("the transfer encodes");
+    let items = sessions
+        .iter()
+        .map(|psi| PDUSessionResourceReleasedItemPSFail {
+            pdu_session_id: PDUSessionID(*psi),
+            path_switch_request_unsuccessful_transfer:
+                PDUSessionResourceReleasedItemPSFailPathSwitchRequestUnsuccessfulTransfer(transfer.clone()),
+            ie_extensions: None,
+        })
+        .collect();
+    let ies = ies!(PathSwitchRequestFailureProtocolIEs, PathSwitchRequestFailureProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+        (ID_PDU_SESSION_RESOURCE_RELEASED_LIST_PS_FAIL, IGNORE, Id_PDUSessionResourceReleasedListPSFail(PDUSessionResourceReleasedListPSFail(items))),
+    );
+    unsuccessful(
+        ID_PATH_SWITCH_REQUEST,
+        Criticality::REJECT,
+        UnsuccessfulOutcomeValue::Id_PathSwitchRequest(PathSwitchRequestFailure { protocol_i_es: ies }),
+    )
+}
+
+/// What HANDOVER REQUEST carries (TS 38.413 §9.2.3.4).
+pub struct HandoverResources<'a> {
+    /// The AMF UE NGAP ID for the UE at the target.
+    pub amf_ue_ngap_id: u64,
+    pub cause: Cause,
+    pub ue_ambr: (u64, u64),
+    pub ue_security_capability: &'a UeSecurityCapability,
+    pub next_hop: ([u8; 32], u8),
+    /// ID, S-NSSAI and the SMF's setup request transfer.
+    pub sessions: Vec<(u8, SNssai, Vec<u8>)>,
+    pub allowed_nssai: &'a [SNssai],
+    pub container: Vec<u8>,
+}
+
+impl std::fmt::Debug for HandoverResources<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandoverResources")
+            .field("amf_ue_ngap_id", &self.amf_ue_ngap_id)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn handover_request(config: &Config, request: HandoverResources<'_>) -> NGAP_PDU {
+    use HandoverRequestProtocolIEs_EntryValue as V;
+    let items = request
+        .sessions
+        .into_iter()
+        .map(|(psi, s, transfer)| PDUSessionResourceSetupItemHOReq {
+            pdu_session_id: PDUSessionID(psi),
+            s_nssai: s_nssai(&s),
+            handover_request_transfer: PDUSessionResourceSetupItemHOReqHandoverRequestTransfer(transfer),
+            ie_extensions: None,
+        })
+        .collect();
+    let ambr = UEAggregateMaximumBitRate {
+        ue_aggregate_maximum_bit_rate_dl: BitRate(request.ue_ambr.1),
+        ue_aggregate_maximum_bit_rate_ul: BitRate(request.ue_ambr.0),
+        ie_extensions: None,
+    };
+    let ies = ies!(HandoverRequestProtocolIEs, HandoverRequestProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(request.amf_ue_ngap_id))),
+        (ID_HANDOVER_TYPE, REJECT, Id_HandoverType(HandoverType(HandoverType::INTRA5GS))),
+        (ID_CAUSE, IGNORE, Id_Cause(request.cause)),
+        (ID_UE_AGGREGATE_MAXIMUM_BIT_RATE, REJECT, Id_UEAggregateMaximumBitRate(ambr)),
+        (ID_UE_SECURITY_CAPABILITIES, REJECT, Id_UESecurityCapabilities(ue_security_capabilities(request.ue_security_capability))),
+        (ID_SECURITY_CONTEXT, REJECT, Id_SecurityContext(security_context(request.next_hop))),
+        (ID_PDU_SESSION_RESOURCE_SETUP_LIST_HO_REQ, REJECT, Id_PDUSessionResourceSetupListHOReq(PDUSessionResourceSetupListHOReq(items))),
+        (ID_ALLOWED_NSSAI, REJECT, Id_AllowedNSSAI(allowed_nssai(request.allowed_nssai))),
+        (ID_SOURCE_TO_TARGET_TRANSPARENT_CONTAINER, REJECT, Id_SourceToTarget_TransparentContainer(SourceToTarget_TransparentContainer(request.container))),
+        (ID_GUAMI, REJECT, Id_GUAMI(guami(config))),
+    );
+    initiating(
+        ID_HANDOVER_RESOURCE_ALLOCATION,
+        Criticality::REJECT,
+        InitiatingMessageValue::Id_HandoverResourceAllocation(HandoverRequest { protocol_i_es: ies }),
+    )
+}
+
+/// HANDOVER COMMAND (TS 38.413 §9.2.3.2) to the source: the sessions the
+/// target admitted, with the SMF's command transfers, and the target's
+/// container for the UE.
+pub fn handover_command(
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    sessions: Vec<(u8, Vec<u8>)>,
+    container: Vec<u8>,
+) -> NGAP_PDU {
+    use HandoverCommandProtocolIEs_EntryValue as V;
+    let mut ies = ies!(HandoverCommandProtocolIEs, HandoverCommandProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+        (ID_HANDOVER_TYPE, REJECT, Id_HandoverType(HandoverType(HandoverType::INTRA5GS))),
+    );
+    if !sessions.is_empty() {
+        let items = sessions
+            .into_iter()
+            .map(|(psi, transfer)| PDUSessionResourceHandoverItem {
+                pdu_session_id: PDUSessionID(psi),
+                handover_command_transfer: PDUSessionResourceHandoverItemHandoverCommandTransfer(transfer),
+                ie_extensions: None,
+            })
+            .collect();
+        ies.0.push(HandoverCommandProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_PDU_SESSION_RESOURCE_HANDOVER_LIST),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_PDUSessionResourceHandoverList(PDUSessionResourceHandoverList(items)),
+        });
+    }
+    ies.0.push(HandoverCommandProtocolIEs_Entry {
+        id: ProtocolIE_ID(ID_TARGET_TO_SOURCE_TRANSPARENT_CONTAINER),
+        criticality: Criticality(Criticality::REJECT),
+        value: V::Id_TargetToSource_TransparentContainer(TargetToSource_TransparentContainer(container)),
+    });
+    successful(
+        ID_HANDOVER_PREPARATION,
+        Criticality::REJECT,
+        SuccessfulOutcomeValue::Id_HandoverPreparation(HandoverCommand { protocol_i_es: ies }),
+    )
+}
+
+/// HANDOVER PREPARATION FAILURE (TS 38.413 §9.2.3.3).
+pub fn handover_preparation_failure(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, cause: Cause) -> NGAP_PDU {
+    use HandoverPreparationFailureProtocolIEs_EntryValue as V;
+    let ies = ies!(HandoverPreparationFailureProtocolIEs, HandoverPreparationFailureProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+        (ID_CAUSE, IGNORE, Id_Cause(cause)),
+    );
+    unsuccessful(
+        ID_HANDOVER_PREPARATION,
+        Criticality::REJECT,
+        UnsuccessfulOutcomeValue::Id_HandoverPreparation(HandoverPreparationFailure { protocol_i_es: ies }),
+    )
+}
+
+/// DOWNLINK RAN STATUS TRANSFER (TS 38.413 §9.2.3.14): the source's PDCP
+/// status, for the target.
+pub fn downlink_ran_status_transfer(
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    container: RANStatusTransfer_TransparentContainer,
+) -> NGAP_PDU {
+    use DownlinkRANStatusTransferProtocolIEs_EntryValue as V;
+    let ies = ies!(DownlinkRANStatusTransferProtocolIEs, DownlinkRANStatusTransferProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+        (ID_RAN_STATUS_TRANSFER_TRANSPARENT_CONTAINER, REJECT, Id_RANStatusTransfer_TransparentContainer(container)),
+    );
+    initiating(
+        ID_DOWNLINK_RAN_STATUS_TRANSFER,
+        Criticality::IGNORE,
+        InitiatingMessageValue::Id_DownlinkRANStatusTransfer(DownlinkRANStatusTransfer { protocol_i_es: ies }),
+    )
+}
+
+/// HANDOVER CANCEL ACKNOWLEDGE (TS 38.413 §9.2.3.12).
+pub fn handover_cancel_acknowledge(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32) -> NGAP_PDU {
+    use HandoverCancelAcknowledgeProtocolIEs_EntryValue as V;
+    let ies = ies!(HandoverCancelAcknowledgeProtocolIEs, HandoverCancelAcknowledgeProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+    );
+    successful(
+        ID_HANDOVER_CANCEL,
+        Criticality::REJECT,
+        SuccessfulOutcomeValue::Id_HandoverCancel(HandoverCancelAcknowledge { protocol_i_es: ies }),
+    )
+}
+
 /// PDU SESSION RESOURCE RELEASE COMMAND (TS 38.413 §9.2.1.5) for one session.
 pub fn pdu_session_resource_release_command(
     amf_ue_ngap_id: u64,
@@ -451,6 +696,28 @@ pub mod cause {
 
     pub fn unknown_local_ue_ngap_id() -> Cause {
         Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::UNKNOWN_LOCAL_UE_NGAP_ID))
+    }
+
+    pub fn successful_handover() -> Cause {
+        Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::SUCCESSFUL_HANDOVER))
+    }
+
+    pub fn handover_failure_in_target() -> Cause {
+        Cause::RadioNetwork(CauseRadioNetwork(
+            CauseRadioNetwork::HO_FAILURE_IN_TARGET_5GC_NGRAN_NODE_OR_TARGET_SYSTEM,
+        ))
+    }
+
+    pub fn unknown_target_id() -> Cause {
+        Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::UNKNOWN_TARGET_ID))
+    }
+
+    pub fn handover_cancelled() -> Cause {
+        Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::HANDOVER_CANCELLED))
+    }
+
+    pub fn tngrelocoverall_expiry() -> Cause {
+        Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::TNGRELOCOVERALL_EXPIRY))
     }
 
     pub fn message_not_compatible() -> Cause {

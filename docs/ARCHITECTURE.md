@@ -46,7 +46,11 @@ holding the packets until the UE is back. Mobility and periodic
 registration updates (TS 23.502 §4.2.2.2.2) go to the UE's existing
 context, keeping its sessions, and a UE whose request does not verify is
 authenticated again in place; a UE that does not update before its mobile
-reachable timer runs out is implicitly deregistered. The UPF reports each session's
+reachable timer runs out is implicitly deregistered. Handover in
+CM-CONNECTED, within the AMF and UPF: over Xn (the target's PATH SWITCH
+REQUEST, TS 23.502 §4.9.1.2) and over N2 (HANDOVER REQUIRED to HANDOVER
+NOTIFY, §4.9.1.3, without data forwarding), the SMF moving the downlink and
+the AMF giving the target a fresh {NH, NCC} (TS 33.501 §6.9.2.3). The UPF reports each session's
 traffic to the SMF (a volume URR, periodically and when the session ends)
 and enforces its Session-AMBR (the QER's MBR).
 

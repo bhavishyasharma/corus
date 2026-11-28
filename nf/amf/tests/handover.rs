@@ -1,0 +1,545 @@
+//! Handover between two gNBs, in process: a registered UE with PDU session
+//! 1 on gNB 1 moves to gNB 2 over Xn (PATH SWITCH REQUEST) or N2 (HANDOVER
+//! REQUIRED to HANDOVER NOTIFY), the SMF moving the downlink on the
+//! simulated UPF.
+
+mod common;
+
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+use bitvec::prelude::*;
+use common::*;
+use corus_crypto::kdf;
+use corus_nas::gmm::{GmmBody, GmmMessage, iei};
+use corus_nas::gsm::{self, GsmBody, GsmMessage};
+use corus_nas::security::header_type;
+use corus_nas::types::{MobileIdentity, Ngksi, SNssai};
+use corus_ngap::*;
+use corus_pfcp::ies::OuterHeaderCreation;
+use corus_pfcp::types::{ie as t, message as m};
+
+const SOURCE_N3: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
+const TARGET_N3: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 10);
+const SOURCE_TEID: u32 = 0x77;
+const TARGET_TEID: u32 = 0xaa;
+const SOURCE_GNB: u32 = 1;
+const TARGET_GNB: u32 = 2;
+const TARGET_RAN_ID: u32 = 20;
+
+fn gtp_tunnel(address: Ipv4Addr, teid: u32) -> UPTransportLayerInformation {
+    UPTransportLayerInformation::GTPTunnel(GTPTunnel {
+        transport_layer_address: TransportLayerAddress(BitVec::from_slice(&address.octets())),
+        gtp_teid: GTP_TEID(teid.to_be_bytes().to_vec()),
+        ie_extensions: None,
+    })
+}
+
+fn establishment_request(psi: u8) -> GmmMessage {
+    let mut sm = GsmMessage::new(
+        psi,
+        1,
+        GsmBody::EstablishmentRequest {
+            integrity_protection_max_data_rate: [0xff, 0xff],
+        },
+    );
+    sm.ies.set(gsm::iei::PDU_SESSION_TYPE, vec![1]).unwrap();
+    let mut ul = GmmMessage::new(GmmBody::UlNasTransport {
+        payload_container_type: 1,
+        payload_container: sm.encode().unwrap(),
+    });
+    ul.ies.set(iei::PDU_SESSION_ID, vec![psi]).unwrap();
+    ul.ies.set(iei::REQUEST_TYPE, vec![1]).unwrap();
+    ul.ies.set(iei::S_NSSAI, SNssai::new(1, None).encode()).unwrap();
+    ul.ies.set(iei::DNN, b"\x08internet".to_vec()).unwrap();
+    ul
+}
+
+fn setup_response(amf_ue_ngap_id: u64, psi: u8) -> NGAP_PDU {
+    use PDUSessionResourceSetupResponseProtocolIEs_EntryValue as V;
+    let transfer = PDUSessionResourceSetupResponseTransfer {
+        dl_qos_flow_per_tnl_information: QosFlowPerTNLInformation {
+            up_transport_layer_information: gtp_tunnel(SOURCE_N3, SOURCE_TEID),
+            associated_qos_flow_list: AssociatedQosFlowList(vec![AssociatedQosFlowItem {
+                qos_flow_identifier: QosFlowIdentifier(1),
+                qos_flow_mapping_indication: None,
+                ie_extensions: None,
+            }]),
+            ie_extensions: None,
+        },
+        additional_dl_qos_flow_per_tnl_information: None,
+        security_result: None,
+        qos_flow_failed_to_setup_list: None,
+        ie_extensions: None,
+    };
+    let item = PDUSessionResourceSetupItemSURes {
+        pdu_session_id: PDUSessionID(psi),
+        pdu_session_resource_setup_response_transfer:
+            PDUSessionResourceSetupItemSUResPDUSessionResourceSetupResponseTransfer(encode_value(&transfer).unwrap()),
+        ie_extensions: None,
+    };
+    let ies = ies!(PDUSessionResourceSetupResponseProtocolIEs, PDUSessionResourceSetupResponseProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID))),
+        (ID_PDU_SESSION_RESOURCE_SETUP_LIST_SU_RES, IGNORE, Id_PDUSessionResourceSetupListSURes(PDUSessionResourceSetupListSURes(vec![item]))),
+    );
+    NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        procedure_code: ProcedureCode(ID_PDU_SESSION_RESOURCE_SETUP),
+        criticality: Criticality(Criticality::REJECT),
+        value: SuccessfulOutcomeValue::Id_PDUSessionResourceSetup(PDUSessionResourceSetupResponse {
+            protocol_i_es: ies,
+        }),
+    })
+}
+
+/// The TEID the UPF last forwards downlink to.
+fn downlink_teid(upf: &FakeUpf) -> Option<u32> {
+    upf.received(m::SESSION_MODIFICATION_REQUEST)
+        .iter()
+        .rev()
+        .find_map(|m| {
+            m.ie(t::UPDATE_FAR)?
+                .child(t::UPDATE_FORWARDING_PARAMETERS)?
+                .child(t::OUTER_HEADER_CREATION)
+                .and_then(|o| OuterHeaderCreation::from_ie(o).ok())
+                .map(|o| o.teid)
+        })
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+struct Setup {
+    core: Core,
+    source: Gnb,
+    target: Gnb,
+    ue: Ue,
+    amf_id: u64,
+    guti: corus_nas::types::Guti,
+}
+
+/// Two gNBs, and a UE registered on the first with PDU session 1 set up.
+async fn connected_with_session() -> Setup {
+    let core = Core::start_with_smf().await;
+    let mut source = core.connect_gnb("gnb-1", SOURCE_GNB).await;
+    assert!(is_ng_setup_response(&source.ng_setup("001", "01").await));
+    let mut target = core.connect_gnb("gnb-2", TARGET_GNB).await;
+    assert!(is_ng_setup_response(&target.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut source, &mut ue).await;
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    source.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = source.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    ue.read(&items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    source.send(setup_response(amf_id, 1)).await;
+    let upf = core.upf.as_ref().unwrap();
+    until("the downlink to the source", || downlink_teid(upf) == Some(SOURCE_TEID)).await;
+    Setup {
+        core,
+        source,
+        target,
+        ue,
+        amf_id,
+        guti,
+    }
+}
+
+/// The {NH, NCC} the target gets on the first handover: NH for NCC 1 from
+/// the initial K_gNB, then the next (TS 33.501 §6.9.2.1.1, §6.9.2.3.3).
+fn first_handover_nh(ue: &Ue) -> Vec<u8> {
+    let kamf = ue.kamf.unwrap();
+    let nh1 = kdf::nh(&kamf, &kdf::kgnb(&kamf, 0));
+    kdf::nh(&kamf, &nh1).to_vec()
+}
+
+fn security_capabilities() -> UESecurityCapabilities {
+    let field = || bitvec![u8, Msb0; 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    UESecurityCapabilities {
+        n_rencryption_algorithms: NRencryptionAlgorithms(field()),
+        n_rintegrity_protection_algorithms: NRintegrityProtectionAlgorithms(field()),
+        eutr_aencryption_algorithms: EUTRAencryptionAlgorithms(field()),
+        eutr_aintegrity_protection_algorithms: EUTRAintegrityProtectionAlgorithms(field()),
+        ie_extensions: None,
+    }
+}
+
+/// The UE deregisters through `gnb`, which gets the accept and the release.
+async fn deregister_through(gnb: &mut Gnb, ue: &mut Ue, amf_id: u64, ran_id: u32, guti: corus_nas::types::Guti) {
+    let dereg = GmmMessage::new(GmmBody::DeregistrationRequestUeOriginating {
+        deregistration_type: 0x01,
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        mobile_identity: MobileIdentity::Guti(guti),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &dereg);
+    gnb.uplink_nas(amf_id, ran_id, nas).await;
+    let dl = gnb.downlink().await;
+    assert_eq!(dl.amf_ue_ngap_id, amf_id);
+    assert_eq!(ue.read(&dl.nas).body, GmmBody::DeregistrationAcceptUeOriginating);
+    gnb.expect_release().await;
+}
+
+/// Xn handover: PATH SWITCH REQUEST from the target moves the downlink and
+/// the UE's N2 connection there, with a fresh {NH, NCC}.
+#[tokio::test]
+async fn xn_handover() {
+    let Setup {
+        core,
+        source: _source,
+        mut target,
+        mut ue,
+        amf_id,
+        guti,
+    } = connected_with_session().await;
+    let upf = core.upf.as_ref().unwrap();
+
+    use PathSwitchRequestProtocolIEs_EntryValue as V;
+    let transfer = PathSwitchRequestTransfer {
+        dl_ngu_up_tnl_information: gtp_tunnel(TARGET_N3, TARGET_TEID),
+        dl_ngu_tnl_information_reused: None,
+        user_plane_security_information: None,
+        qos_flow_accepted_list: QosFlowAcceptedList(vec![QosFlowAcceptedItem {
+            qos_flow_identifier: QosFlowIdentifier(1),
+            ie_extensions: None,
+        }]),
+        ie_extensions: None,
+    };
+    let item = PDUSessionResourceToBeSwitchedDLItem {
+        pdu_session_id: PDUSessionID(1),
+        path_switch_request_transfer: PDUSessionResourceToBeSwitchedDLItemPathSwitchRequestTransfer(
+            encode_value(&transfer).unwrap(),
+        ),
+        ie_extensions: None,
+    };
+    let ies = ies!(PathSwitchRequestProtocolIEs, PathSwitchRequestProtocolIEs_Entry, V;
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(TARGET_RAN_ID))),
+        (ID_SOURCE_AMF_UE_NGAP_ID, REJECT, Id_SourceAMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_USER_LOCATION_INFORMATION, IGNORE, Id_UserLocationInformation(uli())),
+        (ID_UE_SECURITY_CAPABILITIES, IGNORE, Id_UESecurityCapabilities(security_capabilities())),
+        (ID_PDU_SESSION_RESOURCE_TO_BE_SWITCHED_DL_LIST, IGNORE, Id_PDUSessionResourceToBeSwitchedDLList(PDUSessionResourceToBeSwitchedDLList(vec![item]))),
+    );
+    target
+        .send(initiating(
+            ID_PATH_SWITCH_REQUEST,
+            InitiatingMessageValue::Id_PathSwitchRequest(PathSwitchRequest { protocol_i_es: ies }),
+        ))
+        .await;
+
+    let NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        value: SuccessfulOutcomeValue::Id_PathSwitchRequest(ack),
+        ..
+    }) = target.recv().await
+    else {
+        panic!("expected a path switch request acknowledge")
+    };
+    use PathSwitchRequestAcknowledgeProtocolIEs_EntryValue as A;
+    assert_eq!(find_ie!(ack.protocol_i_es, A::Id_AMF_UE_NGAP_ID).unwrap().0, amf_id);
+    assert_eq!(
+        find_ie!(ack.protocol_i_es, A::Id_RAN_UE_NGAP_ID).unwrap().0,
+        TARGET_RAN_ID
+    );
+    let security = find_ie!(ack.protocol_i_es, A::Id_SecurityContext).unwrap();
+    assert_eq!(security.next_hop_chaining_count.0, 2);
+    assert_eq!(security.next_hop_nh.0.clone().into_vec(), first_handover_nh(&ue));
+    let switched = find_ie!(ack.protocol_i_es, A::Id_PDUSessionResourceSwitchedList).unwrap();
+    assert_eq!(switched.0.len(), 1);
+    assert_eq!(switched.0[0].pdu_session_id.0, 1);
+    until("the downlink to the target", || downlink_teid(upf) == Some(TARGET_TEID)).await;
+
+    // NAS now goes through the target.
+    deregister_through(&mut target, &mut ue, amf_id, TARGET_RAN_ID, guti).await;
+}
+
+/// HANDOVER REQUIRED from the source, naming gNB `target_gnb`.
+fn handover_required(amf_id: u64, target_gnb: u32) -> NGAP_PDU {
+    use HandoverRequiredProtocolIEs_EntryValue as V;
+    let target = TargetID::TargetRANNodeID(TargetRANNodeID {
+        global_ran_node_id: global_gnb_id(target_gnb),
+        selected_tai: TAI {
+            plmn_identity: plmn(),
+            tac: TAC(vec![0, 0, 1]),
+            ie_extensions: None,
+        },
+        ie_extensions: None,
+    });
+    let transfer = HandoverRequiredTransfer {
+        direct_forwarding_path_availability: None,
+        ie_extensions: None,
+    };
+    let item = PDUSessionResourceItemHORqd {
+        pdu_session_id: PDUSessionID(1),
+        handover_required_transfer: PDUSessionResourceItemHORqdHandoverRequiredTransfer(
+            encode_value(&transfer).unwrap(),
+        ),
+        ie_extensions: None,
+    };
+    let ies = ies!(HandoverRequiredProtocolIEs, HandoverRequiredProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID))),
+        (ID_HANDOVER_TYPE, REJECT, Id_HandoverType(HandoverType(HandoverType::INTRA5GS))),
+        (ID_CAUSE, IGNORE, Id_Cause(Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::HANDOVER_DESIRABLE_FOR_RADIO_REASON)))),
+        (ID_TARGET_ID, REJECT, Id_TargetID(target)),
+        (ID_PDU_SESSION_RESOURCE_LIST_HO_RQD, REJECT, Id_PDUSessionResourceListHORqd(PDUSessionResourceListHORqd(vec![item]))),
+        (ID_SOURCE_TO_TARGET_TRANSPARENT_CONTAINER, REJECT, Id_SourceToTarget_TransparentContainer(SourceToTarget_TransparentContainer(vec![1, 2, 3]))),
+    );
+    initiating(
+        ID_HANDOVER_PREPARATION,
+        InitiatingMessageValue::Id_HandoverPreparation(HandoverRequired { protocol_i_es: ies }),
+    )
+}
+
+/// The HANDOVER REQUEST at the target: its AMF UE NGAP ID.
+async fn expect_handover_request(target: &mut Gnb, ue: &Ue) -> u64 {
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_HandoverResourceAllocation(request),
+        ..
+    }) = target.recv().await
+    else {
+        panic!("expected a handover request")
+    };
+    use HandoverRequestProtocolIEs_EntryValue as R;
+    let ies = &request.protocol_i_es;
+    let security = find_ie!(ies, R::Id_SecurityContext).unwrap();
+    assert_eq!(security.next_hop_chaining_count.0, 2);
+    assert_eq!(security.next_hop_nh.0.clone().into_vec(), first_handover_nh(ue));
+    assert_eq!(
+        find_ie!(ies, R::Id_SourceToTarget_TransparentContainer).unwrap().0,
+        vec![1, 2, 3]
+    );
+    let sessions = find_ie!(ies, R::Id_PDUSessionResourceSetupListHOReq).unwrap();
+    assert_eq!(sessions.0.len(), 1);
+    assert_eq!(sessions.0[0].pdu_session_id.0, 1);
+    let transfer: PDUSessionResourceSetupRequestTransfer =
+        decode_value(&sessions.0[0].handover_request_transfer.0).unwrap();
+    use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as T;
+    let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) =
+        find_ie!(transfer.protocol_i_es, T::Id_UL_NGU_UP_TNLInformation)
+    else {
+        panic!()
+    };
+    assert_eq!(tunnel.transport_layer_address.0.clone().into_vec(), UPF_N3.octets());
+    find_ie!(ies, R::Id_AMF_UE_NGAP_ID).unwrap().0
+}
+
+/// HANDOVER REQUEST ACKNOWLEDGE from the target, admitting session 1.
+fn handover_request_acknowledge(target_id: u64) -> NGAP_PDU {
+    use HandoverRequestAcknowledgeProtocolIEs_EntryValue as V;
+    let transfer = HandoverRequestAcknowledgeTransfer {
+        dl_ngu_up_tnl_information: gtp_tunnel(TARGET_N3, TARGET_TEID),
+        dl_forwarding_up_tnl_information: None,
+        security_result: None,
+        qos_flow_setup_response_list: QosFlowListWithDataForwarding(vec![QosFlowItemWithDataForwarding {
+            qos_flow_identifier: QosFlowIdentifier(1),
+            data_forwarding_accepted: None,
+            ie_extensions: None,
+        }]),
+        qos_flow_failed_to_setup_list: None,
+        data_forwarding_response_drb_list: None,
+        ie_extensions: None,
+    };
+    let item = PDUSessionResourceAdmittedItem {
+        pdu_session_id: PDUSessionID(1),
+        handover_request_acknowledge_transfer: PDUSessionResourceAdmittedItemHandoverRequestAcknowledgeTransfer(
+            encode_value(&transfer).unwrap(),
+        ),
+        ie_extensions: None,
+    };
+    let ies = ies!(HandoverRequestAcknowledgeProtocolIEs, HandoverRequestAcknowledgeProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(target_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(TARGET_RAN_ID))),
+        (ID_PDU_SESSION_RESOURCE_ADMITTED_LIST, IGNORE, Id_PDUSessionResourceAdmittedList(PDUSessionResourceAdmittedList(vec![item]))),
+        (ID_TARGET_TO_SOURCE_TRANSPARENT_CONTAINER, REJECT, Id_TargetToSource_TransparentContainer(TargetToSource_TransparentContainer(vec![4, 5]))),
+    );
+    NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        procedure_code: ProcedureCode(ID_HANDOVER_RESOURCE_ALLOCATION),
+        criticality: Criticality(Criticality::REJECT),
+        value: SuccessfulOutcomeValue::Id_HandoverResourceAllocation(HandoverRequestAcknowledge { protocol_i_es: ies }),
+    })
+}
+
+/// The HANDOVER COMMAND at the source.
+async fn expect_handover_command(source: &mut Gnb, amf_id: u64) {
+    let NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        value: SuccessfulOutcomeValue::Id_HandoverPreparation(command),
+        ..
+    }) = source.recv().await
+    else {
+        panic!("expected a handover command")
+    };
+    use HandoverCommandProtocolIEs_EntryValue as C;
+    let ies = &command.protocol_i_es;
+    assert_eq!(find_ie!(ies, C::Id_AMF_UE_NGAP_ID).unwrap().0, amf_id);
+    assert_eq!(
+        find_ie!(ies, C::Id_TargetToSource_TransparentContainer).unwrap().0,
+        vec![4, 5]
+    );
+    let sessions = find_ie!(ies, C::Id_PDUSessionResourceHandoverList).unwrap();
+    assert_eq!(sessions.0[0].pdu_session_id.0, 1);
+}
+
+/// N2 handover: preparation through the SMF, execution, the downlink moved
+/// to the target, the source's context released.
+#[tokio::test]
+async fn n2_handover() {
+    let Setup {
+        core,
+        mut source,
+        mut target,
+        mut ue,
+        amf_id,
+        guti,
+    } = connected_with_session().await;
+    let upf = core.upf.as_ref().unwrap();
+
+    source.send(handover_required(amf_id, TARGET_GNB)).await;
+    let target_id = expect_handover_request(&mut target, &ue).await;
+    assert_ne!(target_id, amf_id, "a new AMF UE NGAP ID at the target");
+    target.send(handover_request_acknowledge(target_id)).await;
+    expect_handover_command(&mut source, amf_id).await;
+    assert_eq!(
+        downlink_teid(upf),
+        Some(SOURCE_TEID),
+        "still to the source until the UE arrives"
+    );
+
+    use HandoverNotifyProtocolIEs_EntryValue as V;
+    let ies = ies!(HandoverNotifyProtocolIEs, HandoverNotifyProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(target_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(TARGET_RAN_ID))),
+        (ID_USER_LOCATION_INFORMATION, IGNORE, Id_UserLocationInformation(uli())),
+    );
+    target
+        .send(initiating(
+            ID_HANDOVER_NOTIFICATION,
+            InitiatingMessageValue::Id_HandoverNotification(HandoverNotify { protocol_i_es: ies }),
+        ))
+        .await;
+    until("the downlink to the target", || downlink_teid(upf) == Some(TARGET_TEID)).await;
+    let release = source.expect_release().await;
+    assert_eq!(
+        release,
+        Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::SUCCESSFUL_HANDOVER))
+    );
+
+    deregister_through(&mut target, &mut ue, target_id, TARGET_RAN_ID, guti).await;
+}
+
+/// The target cannot take the UE: HANDOVER PREPARATION FAILURE to the
+/// source, and the downlink stays.
+#[tokio::test]
+async fn n2_handover_refused_by_the_target() {
+    let Setup {
+        core,
+        mut source,
+        mut target,
+        ue,
+        amf_id,
+        ..
+    } = connected_with_session().await;
+    let upf = core.upf.as_ref().unwrap();
+
+    source.send(handover_required(amf_id, TARGET_GNB)).await;
+    let target_id = expect_handover_request(&mut target, &ue).await;
+    use HandoverFailureProtocolIEs_EntryValue as V;
+    let ies = ies!(HandoverFailureProtocolIEs, HandoverFailureProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(target_id))),
+        (ID_CAUSE, IGNORE, Id_Cause(Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::NO_RADIO_RESOURCES_AVAILABLE_IN_TARGET_CELL)))),
+    );
+    target
+        .send(NGAP_PDU::UnsuccessfulOutcome(UnsuccessfulOutcome {
+            procedure_code: ProcedureCode(ID_HANDOVER_RESOURCE_ALLOCATION),
+            criticality: Criticality(Criticality::REJECT),
+            value: UnsuccessfulOutcomeValue::Id_HandoverResourceAllocation(HandoverFailure { protocol_i_es: ies }),
+        }))
+        .await;
+    let NGAP_PDU::UnsuccessfulOutcome(UnsuccessfulOutcome {
+        value: UnsuccessfulOutcomeValue::Id_HandoverPreparation(_),
+        ..
+    }) = source.recv().await
+    else {
+        panic!("expected a handover preparation failure")
+    };
+    assert_eq!(downlink_teid(upf), Some(SOURCE_TEID));
+}
+
+/// A target this AMF has no association with: HANDOVER PREPARATION FAILURE.
+#[tokio::test]
+async fn n2_handover_to_an_unknown_target() {
+    let Setup { mut source, amf_id, .. } = connected_with_session().await;
+    source.send(handover_required(amf_id, 3)).await;
+    let NGAP_PDU::UnsuccessfulOutcome(UnsuccessfulOutcome {
+        value: UnsuccessfulOutcomeValue::Id_HandoverPreparation(failure),
+        ..
+    }) = source.recv().await
+    else {
+        panic!("expected a handover preparation failure")
+    };
+    use HandoverPreparationFailureProtocolIEs_EntryValue as F;
+    assert_eq!(
+        find_ie!(failure.protocol_i_es, F::Id_Cause),
+        Some(&Cause::RadioNetwork(CauseRadioNetwork(
+            CauseRadioNetwork::UNKNOWN_TARGET_ID
+        )))
+    );
+}
+
+/// The source cancels after the command: the target releases its context,
+/// and the UE carries on at the source.
+#[tokio::test]
+async fn n2_handover_cancelled() {
+    let Setup {
+        core,
+        mut source,
+        mut target,
+        mut ue,
+        amf_id,
+        guti,
+    } = connected_with_session().await;
+    let upf = core.upf.as_ref().unwrap();
+
+    source.send(handover_required(amf_id, TARGET_GNB)).await;
+    let target_id = expect_handover_request(&mut target, &ue).await;
+    target.send(handover_request_acknowledge(target_id)).await;
+    expect_handover_command(&mut source, amf_id).await;
+
+    use HandoverCancelProtocolIEs_EntryValue as V;
+    let ies = ies!(HandoverCancelProtocolIEs, HandoverCancelProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID))),
+        (ID_CAUSE, IGNORE, Id_Cause(Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::HANDOVER_CANCELLED)))),
+    );
+    source
+        .send(initiating(
+            ID_HANDOVER_CANCEL,
+            InitiatingMessageValue::Id_HandoverCancel(HandoverCancel { protocol_i_es: ies }),
+        ))
+        .await;
+    let NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        value: SuccessfulOutcomeValue::Id_HandoverCancel(_),
+        ..
+    }) = source.recv().await
+    else {
+        panic!("expected a handover cancel acknowledge")
+    };
+    target.expect_release().await;
+    assert_eq!(downlink_teid(upf), Some(SOURCE_TEID));
+
+    deregister_through(&mut source, &mut ue, amf_id, RAN_ID, guti).await;
+}

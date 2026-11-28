@@ -148,7 +148,7 @@ impl Ue {
             let wake = paging.map_or(deadline, |(next, _)| next.min(deadline));
             let event = match self.stashed.take() {
                 Some(r) => UeEvent::Reconnect(r),
-                None => match tokio::time::timeout_at(wake, self.events.recv()).await {
+                None => match tokio::time::timeout_at(wake, self.recv()).await {
                     Err(_) if tokio::time::Instant::now() < deadline => {
                         paging = match paging {
                             Some((_, left)) if left > 0 => {
@@ -397,7 +397,11 @@ impl Ue {
     /// sessions' user plane, then wait for the gNB's answer: the UE is in
     /// CM-CONNECTED.
     pub(super) async fn context_setup(&mut self, nas: Vec<u8>, setup: Vec<(u8, SNssai, Vec<u8>)>) -> Step<()> {
-        let context = self.security.as_ref().ok_or(Abort::Release(cause::unspecified()))?;
+        let kgnb = self
+            .security
+            .as_mut()
+            .ok_or(Abort::Release(cause::unspecified()))?
+            .start_as();
         let allowed = self.allowed_nssai();
         let ue_ambr = self.ue_ambr();
         let pdu = ngap::initial_context_setup_request(
@@ -407,7 +411,7 @@ impl Ue {
                 ran_ue_ngap_id: self.ran_ue_ngap_id,
                 allowed_nssai: &allowed,
                 ue_security_capability: self.ue_security_capability.as_ref().expect("registered"),
-                kgnb: context.kgnb(),
+                kgnb,
                 nas,
                 sessions: setup,
                 ue_ambr,
@@ -417,7 +421,7 @@ impl Ue {
 
         let deadline = tokio::time::Instant::now() + CONTEXT_SETUP_WAIT;
         loop {
-            match tokio::time::timeout_at(deadline, self.events.recv()).await {
+            match tokio::time::timeout_at(deadline, self.recv()).await {
                 Err(_) => {
                     tracing::warn!(
                         amf_ue_ngap_id = self.amf_ue_ngap_id,
@@ -425,7 +429,7 @@ impl Ue {
                     );
                     return Err(Abort::Release(cause::unspecified()));
                 }
-                Ok(None) | Ok(Some(UeEvent::N2Lost)) | Ok(Some(UeEvent::Superseded)) => return Err(Abort::Gone),
+                Ok(None) | Ok(Some(UeEvent::N2Lost(_))) | Ok(Some(UeEvent::Superseded)) => return Err(Abort::Gone),
                 Ok(Some(UeEvent::ReleaseRequest)) => return Err(Abort::Release(cause::normal_release())),
                 Ok(Some(UeEvent::InitialContextSetupFailure)) => {
                     tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "initial context setup failed");

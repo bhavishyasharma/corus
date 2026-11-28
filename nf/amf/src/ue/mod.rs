@@ -7,12 +7,14 @@
 //! The procedures read as sequential code: each NAS exchange sends a message
 //! and waits for the answer, retransmitting on T3560 or T3550 expiry.
 
+mod handover;
 mod idle;
 pub mod security;
 mod sessions;
 pub mod subscription;
 mod update;
 
+pub use handover::{Admitted, PathSwitch, Required};
 pub use sessions::N1N2;
 
 use std::sync::Arc;
@@ -63,8 +65,8 @@ pub enum UeEvent {
     /// The gNB asks to release the UE context (UE CONTEXT RELEASE REQUEST).
     ReleaseRequest,
     ReleaseComplete,
-    /// The N2 association went away.
-    N2Lost,
+    /// The N2 association went away (the one this sender reaches).
+    N2Lost(mpsc::Sender<N2Out>),
     /// An N1N2 message transfer from an SMF.
     N1N2(N1N2),
     /// PDU SESSION RESOURCE SETUP RESPONSE: the sessions set up and those
@@ -79,6 +81,20 @@ pub enum UeEvent {
     Reconnect(Reconnect),
     /// The UE registered afresh in another task: this one ends.
     Superseded,
+    /// PATH SWITCH REQUEST: the UE moved to another gNB over Xn.
+    PathSwitch(PathSwitch),
+    /// HANDOVER REQUIRED from the source gNB.
+    HandoverRequired(Required),
+    /// HANDOVER REQUEST ACKNOWLEDGE from the target gNB.
+    HandoverRequestAcknowledge(Admitted),
+    /// HANDOVER FAILURE from the target gNB.
+    HandoverFailure,
+    /// HANDOVER NOTIFY: the UE is at the target, in this TAI.
+    HandoverNotify(Option<(corus_nas::types::PlmnId, u32)>),
+    /// HANDOVER CANCEL from the source gNB.
+    HandoverCancel,
+    /// UPLINK RAN STATUS TRANSFER from the source gNB, for the target.
+    RanStatus(corus_ngap::RANStatusTransfer_TransparentContainer),
 }
 
 /// A new N2 connection for a UE in CM-IDLE: its INITIAL UE MESSAGE.
@@ -462,7 +478,7 @@ impl Ue {
         let accept = accept.encode().expect("encodes");
 
         let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
-        let context = self.security.as_ref().expect("security established");
+        let kgnb = self.security.as_mut().expect("security established").start_as();
         let pdu = ngap::initial_context_setup_request(
             &amf.config,
             InitialContextSetup {
@@ -470,7 +486,7 @@ impl Ue {
                 ran_ue_ngap_id: self.ran_ue_ngap_id,
                 allowed_nssai: &allowed,
                 ue_security_capability: self.ue_security_capability.as_ref().expect("checked"),
-                kgnb: context.kgnb(),
+                kgnb,
                 nas,
                 sessions: Vec::new(),
                 ue_ambr: (ngap::UE_AMBR_BPS, ngap::UE_AMBR_BPS),
@@ -483,7 +499,7 @@ impl Ue {
         let mut retransmissions = 0;
         let mut setup_done = false;
         loop {
-            match tokio::time::timeout(amf.t3550(), self.events.recv()).await {
+            match tokio::time::timeout(amf.t3550(), self.recv()).await {
                 Err(_) => {
                     retransmissions += 1;
                     if retransmissions > MAX_RETRANSMISSIONS {
@@ -496,7 +512,7 @@ impl Ue {
                     let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
                     self.send_nas(nas).await?;
                 }
-                Ok(None) | Ok(Some(UeEvent::N2Lost)) => return Err(Abort::Gone),
+                Ok(None) | Ok(Some(UeEvent::N2Lost(_))) => return Err(Abort::Gone),
                 Ok(Some(UeEvent::InitialContextSetupResponse { .. })) => setup_done = true,
                 Ok(Some(UeEvent::InitialContextSetupFailure)) => {
                     tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "initial context setup failed");
@@ -508,7 +524,14 @@ impl Ue {
                     UeEvent::N1N2(_)
                     | UeEvent::SessionSetupResponse { .. }
                     | UeEvent::SessionReleaseResponse(_)
-                    | UeEvent::Reconnect(_),
+                    | UeEvent::Reconnect(_)
+                    | UeEvent::PathSwitch(_)
+                    | UeEvent::HandoverRequired(_)
+                    | UeEvent::HandoverRequestAcknowledge(_)
+                    | UeEvent::HandoverFailure
+                    | UeEvent::HandoverNotify(_)
+                    | UeEvent::HandoverCancel
+                    | UeEvent::RanStatus(_),
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -622,7 +645,8 @@ impl Ue {
             .unwrap_or((ngap::UE_AMBR_BPS, ngap::UE_AMBR_BPS))
     }
 
-    /// The configured TACs in the GUAMI's PLMN, the UE's current one first.
+    /// The configured TACs in the GUAMI's PLMN, the UE's current one first;
+    /// or only that one, if the registration area is the current TA.
     fn tai_list(&self) -> TaiList {
         let mut tacs: Vec<u32> = self.amf.config.tacs.clone();
         if let Some((plmn, current)) = &self.tai
@@ -630,6 +654,9 @@ impl Ue {
             && let Some(at) = tacs.iter().position(|t| t == current)
         {
             tacs[..=at].rotate_right(1);
+            if self.amf.config.registration_area == crate::config::RegistrationArea::Current {
+                tacs.truncate(1);
+            }
         }
         let tacs = tacs
             .iter()
@@ -656,11 +683,11 @@ impl Ue {
 
     async fn registered(&mut self) -> Step<Leave> {
         loop {
-            match self.events.recv().await {
+            match self.recv().await {
                 None | Some(UeEvent::Superseded) => return Err(Abort::Gone),
                 // The gNB lost the UE, or the association went down: the UE
                 // is in CM-IDLE (TS 23.502 §4.2.6).
-                Some(UeEvent::N2Lost) | Some(UeEvent::ReleaseComplete) => {
+                Some(UeEvent::N2Lost(_)) | Some(UeEvent::ReleaseComplete) => {
                     self.deactivate_sessions().await;
                     return Ok(Leave::Idle);
                 }
@@ -688,6 +715,21 @@ impl Ue {
                     }
                 }
                 Some(UeEvent::InitialContextSetupResponse { .. } | UeEvent::InitialContextSetupFailure) => {}
+                Some(UeEvent::PathSwitch(request)) => {
+                    if !self.path_switch(request).await? {
+                        self.deactivate_sessions().await;
+                        return Ok(Leave::Idle);
+                    }
+                }
+                Some(UeEvent::HandoverRequired(required)) => self.handover(required).await?,
+                // Left over from a handover that has ended.
+                Some(
+                    UeEvent::HandoverRequestAcknowledge(_)
+                    | UeEvent::HandoverFailure
+                    | UeEvent::HandoverNotify(_)
+                    | UeEvent::HandoverCancel
+                    | UeEvent::RanStatus(_),
+                ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::SessionSetupResponse { setup, failed }) => {
                     self.session_setup_response(setup, failed).await?;
@@ -758,6 +800,17 @@ impl Ue {
 
     // ---- Plumbing --------------------------------------------------------
 
+    /// The next event, without notices of loss from associations the UE
+    /// has left (as after a handover).
+    async fn recv(&mut self) -> Option<UeEvent> {
+        loop {
+            match self.events.recv().await? {
+                UeEvent::N2Lost(gnb) if !gnb.same_channel(&self.gnb) => continue,
+                event => return Some(event),
+            }
+        }
+    }
+
     /// Send a plain message and wait for the UE's answer, retransmitting on
     /// T3560 expiry (TS 24.501 §5.4.1.3.7, §5.4.3.6).
     async fn exchange_plain(&mut self, message: &GmmMessage) -> Step<GmmMessage> {
@@ -786,9 +839,9 @@ impl Ue {
             sent += 1;
             let deadline = tokio::time::Instant::now() + timer;
             loop {
-                match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                match tokio::time::timeout_at(deadline, self.recv()).await {
                     Err(_) => break,
-                    Ok(None) | Ok(Some(UeEvent::N2Lost)) | Ok(Some(UeEvent::ReleaseComplete)) => {
+                    Ok(None) | Ok(Some(UeEvent::N2Lost(_))) | Ok(Some(UeEvent::ReleaseComplete)) => {
                         return Err(Abort::Gone);
                     }
                     Ok(Some(UeEvent::ReleaseRequest)) => return Err(Abort::Release(cause::normal_release())),
@@ -882,9 +935,9 @@ impl Ue {
         let pdu = ngap::ue_context_release_command(self.amf_ue_ngap_id, self.ran_ue_ngap_id, cause);
         self.send_ngap(&pdu).await?;
         let wait = async {
-            while let Some(event) = self.events.recv().await {
+            while let Some(event) = self.recv().await {
                 match event {
-                    UeEvent::ReleaseComplete | UeEvent::N2Lost => break,
+                    UeEvent::ReleaseComplete | UeEvent::N2Lost(_) => break,
                     UeEvent::Reconnect(r) => {
                         self.stashed = Some(r);
                         break;
