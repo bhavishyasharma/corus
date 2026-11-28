@@ -2,7 +2,8 @@
 # In the lab VM, as root: the corus NFs, a UERANSIM gNB and UE in the ran
 # namespace, a data network host in the dn namespace (lab/netns.sh). The UE
 # registers, opens a PDU session, pings the data network host through the
-# UPF, and deregisters.
+# UPF, goes to CM-IDLE when the gNB releases it, comes back with a Service
+# Request for the next ping, and deregisters.
 #   limactl shell corus -- sudo "$PWD/lab/run.sh"
 set -u
 LAB=$(cd "$(dirname "$0")" && pwd)
@@ -49,12 +50,23 @@ ip netns exec ran ip -4 addr show uesimtun0 2>/dev/null | grep inet
 ip netns exec ran ping -I uesimtun0 -c 3 -W 2 10.201.0.2 > "$RUN/ping.log" 2>&1
 PING=$?
 cat "$RUN/ping.log"
-ip netns exec ran "$U/build/nr-cli" $SUPI -e "deregister normal" > "$RUN/cli.log" 2>&1
+
+# AN release: the gNB releases the UE, which goes to CM-IDLE; the next ping
+# needs a Service Request.
+GNB=$(ip netns exec ran "$U/build/nr-cli" --dump | grep -i gnb | head -1)
+ip netns exec ran "$U/build/nr-cli" "$GNB" -e "ue-release 1" > "$RUN/cli.log" 2>&1
+wait_for amf "CM-IDLE"
+ip netns exec ran ping -I uesimtun0 -c 3 -W 3 10.201.0.2 > "$RUN/ping-idle.log" 2>&1
+PING_IDLE=$?
+cat "$RUN/ping-idle.log"
+
+ip netns exec ran "$U/build/nr-cli" $SUPI -e "deregister normal" >> "$RUN/cli.log" 2>&1
 sleep 2
 
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
-if [ $PING -eq 0 ] && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, and deregistered (logs in $LOG)"
+if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && strip "$RUN/amf.log" | grep -q "CM-CONNECTED" \
+   && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
+  echo "PASS: the UE registered, pinged the data network through the UPF, went idle, came back with a Service Request, pinged again, and deregistered (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

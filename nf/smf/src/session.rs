@@ -30,8 +30,11 @@ pub struct SmContext {
     pub upf_seid: u64,
     /// The UPF's N3 tunnel.
     pub upf_n3: (Ipv4Addr, u32),
-    /// The gNB's N3 tunnel, once known.
+    /// The gNB's N3 tunnel, while the user plane is active.
     pub gnb_n3: Option<(Ipv4Addr, u32)>,
+    /// The Session-AMBR and default QoS, for setting up the user plane
+    /// again after it was deactivated.
+    pub policy: crate::subscription::SessionPolicy,
 }
 
 /// Where the UPF terminates the session.
@@ -181,6 +184,21 @@ pub async fn forward_downlink(n4: &N4, upf_seid: u64, gnb: (Ipv4Addr, u32)) -> R
                     .to_ie(),
                 ],
             ),
+        ],
+    );
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
+        .await
+        .map(drop)
+}
+
+/// Stop forwarding downlink traffic: buffer it and notify the SMF (TS
+/// 23.502 §4.2.6, AN release). The UPF drops what it cannot buffer.
+pub async fn buffer_downlink(n4: &N4, upf_seid: u64) -> Result<(), N4Error> {
+    let update = Ie::grouped(
+        t::UPDATE_FAR,
+        vec![
+            ies::far_id(2),
+            ies::apply_action(apply_action::BUFF | apply_action::NOCP),
         ],
     );
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])

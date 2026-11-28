@@ -7,7 +7,7 @@ use corus_ngap::*;
 use tokio::sync::mpsc;
 
 use crate::ngap::{self, cause, read_plmn, read_tac};
-use crate::ue::{Ue, UeEvent};
+use crate::ue::{Reconnect, Ue, UeEvent};
 use crate::{Amf, Association, N2Out};
 
 pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
@@ -69,8 +69,39 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
             NGAP_PDU::SuccessfulOutcome(m) => match m.value {
                 SuccessfulOutcomeValue::Id_InitialContextSetup(response) => {
                     use InitialContextSetupResponseProtocolIEs_EntryValue as Ie;
-                    if let Some(id) = find_ie!(response.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
-                        route(&amf, &association, id.0, UeEvent::InitialContextSetupResponse).await;
+                    let ies = &response.protocol_i_es;
+                    if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
+                        let setup = find_ie!(ies, Ie::Id_PDUSessionResourceSetupListCxtRes)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| {
+                                        (
+                                            i.pdu_session_id.0,
+                                            i.pdu_session_resource_setup_response_transfer.0.clone(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let failed = find_ie!(ies, Ie::Id_PDUSessionResourceFailedToSetupListCxtRes)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| {
+                                        (
+                                            i.pdu_session_id.0,
+                                            i.pdu_session_resource_setup_unsuccessful_transfer.0.clone(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        route(
+                            &amf,
+                            &association,
+                            id.0,
+                            UeEvent::InitialContextSetupResponse { setup, failed },
+                        )
+                        .await;
                     }
                 }
                 SuccessfulOutcomeValue::Id_PDUSessionResourceSetup(response) => {
@@ -184,7 +215,31 @@ fn ng_setup(amf: &Amf, request: &NGSetupRequest, peer: &str) -> NGAP_PDU {
     }
 }
 
-/// Start a UE task for an INITIAL UE MESSAGE. Returns its AMF UE NGAP ID.
+/// The 5G-TMSI of a SERVICE REQUEST, the initial NAS message of a UE in
+/// CM-IDLE (TS 24.501 §5.6.1): from the INITIAL UE MESSAGE's 5G-S-TMSI, or
+/// from the message's cleartext IEs. `None` for other messages.
+fn service_request_tmsi(nas: &[u8], s_tmsi: Option<&FiveG_S_TMSI>) -> Option<u32> {
+    use corus_nas::gmm::{GmmBody, GmmMessage};
+    use corus_nas::types::MobileIdentity;
+    let message = match corus_nas::decode(nas).ok()? {
+        corus_nas::NasMessage::Gmm(m) => m,
+        corus_nas::NasMessage::Protected(p) if !p.is_ciphered() => GmmMessage::decode(&p.message).ok()?,
+        _ => return None,
+    };
+    let GmmBody::ServiceRequest { s_tmsi: identity, .. } = message.body else {
+        return None;
+    };
+    if let Some(s) = s_tmsi {
+        return Some(u32::from_be_bytes(s.five_g_tmsi.0.clone().try_into().ok()?));
+    }
+    match identity {
+        MobileIdentity::STmsi(s) => Some(s.tmsi),
+        _ => None,
+    }
+}
+
+/// Start a UE task for an INITIAL UE MESSAGE, or hand a SERVICE REQUEST to
+/// the task of the UE it comes from. Returns the AMF UE NGAP ID.
 fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: InitialUEMessage) -> Option<u64> {
     use InitialUEMessageProtocolIEs_EntryValue as Ie;
     let ies = &message.protocol_i_es;
@@ -196,6 +251,29 @@ fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: Initia
         }
         _ => None,
     });
+    if let Some(tmsi) = service_request_tmsi(&nas, find_ie!(ies, Ie::Id_FiveG_S_TMSI)) {
+        let Some(events) = amf.ue_by_tmsi(tmsi) else {
+            // Not a UE this AMF knows: it registers again (TS 24.501
+            // §5.6.1.5, cause #9).
+            tracing::info!(peer = %association.peer, tmsi = format!("{tmsi:08x}"), "service request from an unknown UE");
+            reject_service(amf, association, ran_ue_ngap_id);
+            return None;
+        };
+        let id = amf.add_ue(events.clone());
+        tracing::debug!(peer = %association.peer, amf_ue_ngap_id = id, ran_ue_ngap_id, "service request");
+        let reconnect = Reconnect {
+            amf_ue_ngap_id: id,
+            ran_ue_ngap_id,
+            gnb: association.tx.clone(),
+            nas,
+            tai,
+        };
+        if events.try_send(UeEvent::Reconnect(reconnect)).is_err() {
+            amf.remove_ue(id);
+            return None;
+        }
+        return Some(id);
+    }
     let (events_tx, events_rx) = mpsc::channel(16);
     let id = amf.add_ue(events_tx.clone());
     tracing::debug!(peer = %association.peer, amf_ue_ngap_id = id, ran_ue_ngap_id, "initial UE message");
@@ -209,6 +287,28 @@ fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: Initia
     );
     tokio::spawn(ue.run(nas));
     Some(id)
+}
+
+/// SERVICE REJECT with #9 (UE identity cannot be derived by the network),
+/// unprotected, and release.
+fn reject_service(amf: &Amf, association: &Association, ran_ue_ngap_id: u32) {
+    use corus_nas::gmm::{GmmBody, GmmMessage};
+    let id = amf.next_id();
+    let reject = GmmMessage::new(GmmBody::ServiceReject { cause: 9 })
+        .encode()
+        .expect("encodes");
+    let tx = association.tx.clone();
+    let ue_associated = |pdu: NGAP_PDU| corus_ngap::encode(&pdu).ok().map(N2Out::ue);
+    let reject = ue_associated(ngap::downlink_nas_transport(id, ran_ue_ngap_id, reject));
+    let release = ue_associated(ngap::ue_context_release_command(
+        id,
+        ran_ue_ngap_id,
+        cause::normal_release(),
+    ));
+    tokio::spawn(async move {
+        send(&tx, reject).await;
+        send(&tx, release).await;
+    });
 }
 
 async fn route(amf: &Amf, association: &Association, amf_ue_ngap_id: u64, event: UeEvent) {

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Create (once) and start the lab VM: Ubuntu 24.04 on Lima, with SCTP,
-# PostgreSQL and UERANSIM. The VM sees only this lab directory.
+# PostgreSQL and UERANSIM (with lab/ueransim/*.patch). The VM sees only this
+# lab directory.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 NAME=${CORUS_LAB_VM:-corus}
@@ -24,7 +25,13 @@ limactl shell "$NAME" -- bash -eo pipefail -c "
   if [ ! -x ~/UERANSIM/build/nr-ue ]; then
     rm -rf ~/UERANSIM
     git clone -q --depth 1 --branch $UERANSIM_TAG https://github.com/aligungr/UERANSIM ~/UERANSIM
-    make -C ~/UERANSIM -j\$(nproc)
   fi
+  # Lab patches (lab/ueransim/*.patch), applied once each.
+  for p in $LAB/ueransim/*.patch; do
+    if git -C ~/UERANSIM apply --check \"\$p\" 2>/dev/null; then
+      git -C ~/UERANSIM apply \"\$p\" && rm -f ~/UERANSIM/build/nr-gnb
+    fi
+  done
+  [ -x ~/UERANSIM/build/nr-ue ] && [ -x ~/UERANSIM/build/nr-gnb ] || make -C ~/UERANSIM -j\$(nproc)
 "
 echo "VM $NAME ready"

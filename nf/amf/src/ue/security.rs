@@ -112,6 +112,23 @@ impl SecurityContext {
         Ok(plain)
     }
 
+    /// Decipher the value of a NAS message container in the uplink message
+    /// that last verified, at its COUNT (TS 24.501 §4.4.6).
+    pub fn decipher(&self, container: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut plain = container.to_vec();
+        self.keys
+            .ciphering
+            .apply(
+                &self.keys.k_nas_enc,
+                self.ul_count.unwrap_or(0),
+                corus_crypto::nas::NAS_BEARER_3GPP,
+                Direction::Uplink,
+                &mut plain,
+            )
+            .map_err(|_| Error::UnsupportedAlgorithm)?;
+        Ok(plain)
+    }
+
     /// K_gNB for the current uplink COUNT (TS 33.501 Annex A.9).
     pub fn kgnb(&self) -> [u8; 32] {
         kdf::kgnb(&self.kamf, self.ul_count.unwrap_or(0))

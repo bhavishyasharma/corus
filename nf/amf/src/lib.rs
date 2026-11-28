@@ -17,7 +17,7 @@ pub mod ngap;
 pub mod sctp;
 pub mod ue;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -90,7 +90,9 @@ pub struct Amf {
     ues: Mutex<HashMap<u64, mpsc::Sender<UeEvent>>>,
     /// Registered UEs by SUPI, for N1N2 message transfers.
     supis: Mutex<HashMap<String, mpsc::Sender<UeEvent>>>,
-    tmsis: Mutex<HashSet<u32>>,
+    /// UE tasks by the 5G-TMSI of their 5G-GUTI, to find a UE that comes
+    /// back from CM-IDLE.
+    tmsis: Mutex<HashMap<u32, mpsc::Sender<UeEvent>>>,
 }
 
 /// An authentication started at the AUSF (TS 29.509 §5.2.2.2.2).
@@ -150,8 +152,13 @@ impl Amf {
         Duration::from_secs(self.config.timers.t3560)
     }
 
+    /// An AMF UE NGAP ID no UE has.
+    fn next_id(&self) -> u64 {
+        self.next_amf_ue_ngap_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn add_ue(&self, events: mpsc::Sender<UeEvent>) -> u64 {
-        let id = self.next_amf_ue_ngap_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id();
         self.ues.lock().unwrap_or_else(|e| e.into_inner()).insert(id, events);
         id
     }
@@ -164,15 +171,26 @@ impl Amf {
         self.ues.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     }
 
+    /// Route `supi` to this task. A task already serving the SUPI (the UE
+    /// registered afresh, as from CM-IDLE with a new registration) is told
+    /// to end.
     fn add_supi(&self, supi: &str, events: mpsc::Sender<UeEvent>) {
-        self.supis
+        let old = self
+            .supis
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(supi.to_string(), events);
+            .insert(supi.to_string(), events.clone());
+        if let Some(old) = old.filter(|old| !old.same_channel(&events)) {
+            let _ = old.try_send(UeEvent::Superseded);
+        }
     }
 
-    fn remove_supi(&self, supi: &str) {
-        self.supis.lock().unwrap_or_else(|e| e.into_inner()).remove(supi);
+    /// Stop routing `supi` to this task (unless another task took it over).
+    fn remove_supi(&self, supi: &str, events: &mpsc::Sender<UeEvent>) {
+        let mut supis = self.supis.lock().unwrap_or_else(|e| e.into_inner());
+        if supis.get(supi).is_some_and(|s| s.same_channel(events)) {
+            supis.remove(supi);
+        }
     }
 
     fn ue_by_supi(&self, supi: &str) -> Option<mpsc::Sender<UeEvent>> {
@@ -184,18 +202,23 @@ impl Amf {
         self.ues.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// A 5G-TMSI no other UE has.
-    fn allocate_tmsi(&self) -> u32 {
+    /// A 5G-TMSI no other UE has, routed to `events`.
+    fn allocate_tmsi(&self, events: mpsc::Sender<UeEvent>) -> u32 {
         let mut tmsis = self.tmsis.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let mut octets = [0u8; 4];
             getrandom::fill(&mut octets).expect("randomness");
             let tmsi = u32::from_be_bytes(octets);
             // All ones is reserved (TS 23.003 §2.4).
-            if tmsi != u32::MAX && tmsis.insert(tmsi) {
+            if tmsi != u32::MAX && !tmsis.contains_key(&tmsi) {
+                tmsis.insert(tmsi, events);
                 return tmsi;
             }
         }
+    }
+
+    fn ue_by_tmsi(&self, tmsi: u32) -> Option<mpsc::Sender<UeEvent>> {
+        self.tmsis.lock().unwrap_or_else(|e| e.into_inner()).get(&tmsi).cloned()
     }
 
     fn free_tmsi(&self, tmsi: u32) {

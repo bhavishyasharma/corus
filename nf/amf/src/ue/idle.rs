@@ -1,0 +1,313 @@
+//! CM-IDLE and the Service Request (TS 23.502 §4.2.6, §4.2.3.2; TS 24.501
+//! §5.6.1).
+//!
+//! When the gNB releases a registered UE's N2 connection (AN release), the
+//! AMF tells the SMF to deactivate each PDU session's user plane and keeps
+//! the UE's context: its 5G-GUTI, NAS security context and sessions. The UE
+//! comes back with a SERVICE REQUEST in a new INITIAL UE MESSAGE, which the
+//! gNB task routes here by its 5G-TMSI. The AMF checks it with the NAS
+//! security context, asks the SMF to activate the sessions the UE has data
+//! for, and sends SERVICE ACCEPT inside INITIAL CONTEXT SETUP REQUEST with
+//! the new K_gNB and the sessions' N2 information.
+//!
+//! A UE that stays in CM-IDLE past its mobile reachable timer (T3512 plus
+//! four minutes, TS 24.501 §5.3.7) is implicitly deregistered.
+
+use std::time::Duration;
+
+use corus_nas::NasMessage;
+use corus_nas::gmm::{GmmBody, GmmMessage, iei};
+use corus_nas::security::header_type;
+use corus_sbi::multipart::Multipart;
+use http::Method;
+use serde_json::{Value, json};
+
+use super::{Abort, Reconnect, Step, Ue, UeEvent, gmm_cause};
+use crate::ngap::{self, InitialContextSetup, cause};
+
+/// The mobile reachable timer beyond T3512 (TS 24.501 §5.3.7: by default
+/// four minutes more).
+const MOBILE_REACHABLE_MARGIN: Duration = Duration::from_secs(240);
+
+/// How long the gNB has to answer INITIAL CONTEXT SETUP REQUEST.
+const CONTEXT_SETUP_WAIT: Duration = Duration::from_secs(10);
+
+/// Service types (TS 24.501 §9.11.3.50).
+const SERVICE_TYPE_SIGNALLING: u8 = 0;
+
+/// A bitmap of PDU session IDs 0 to 15 (TS 24.501 §9.11.3.44, §9.11.3.57):
+/// the first octet has PSI 0 in bit 1 to PSI 7 in bit 8, the second PSI 8
+/// to 15.
+fn psi_bitmap(v: &[u8]) -> Vec<u8> {
+    (1u8..16)
+        .filter(|psi| {
+            let (octet, bit) = (usize::from(psi / 8), psi % 8);
+            v.get(octet).is_some_and(|o| o & (1 << bit) != 0)
+        })
+        .collect()
+}
+
+fn to_psi_bitmap(psis: impl IntoIterator<Item = u8>) -> Vec<u8> {
+    let mut out = vec![0u8; 2];
+    for psi in psis.into_iter().filter(|p| *p < 16) {
+        out[usize::from(psi / 8)] |= 1 << (psi % 8);
+    }
+    out
+}
+
+impl Ue {
+    /// Take on a new N2 connection.
+    pub(super) fn connect(&mut self, r: Reconnect) {
+        self.amf_ue_ngap_id = r.amf_ue_ngap_id;
+        self.ran_ue_ngap_id = r.ran_ue_ngap_id;
+        self.gnb = r.gnb;
+        if r.tai.is_some() {
+            self.tai = r.tai;
+        }
+        self.pending_nas = r.nas;
+    }
+
+    /// Wait in CM-IDLE for the UE to come back. `Ok` once it is connected
+    /// again; `Abort::Gone` when it is implicitly deregistered or registers
+    /// afresh elsewhere.
+    pub(super) async fn idle(&mut self) -> Step<()> {
+        self.amf.remove_ue(self.amf_ue_ngap_id);
+        tracing::info!(supi = ?self.supi, sessions = self.sessions.len(), "CM-IDLE");
+        let reachable = Duration::from_secs(self.amf.config.timers.t3512) + MOBILE_REACHABLE_MARGIN;
+        let deadline = tokio::time::Instant::now() + reachable;
+        loop {
+            let event = match self.stashed.take() {
+                Some(r) => UeEvent::Reconnect(r),
+                None => match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                    Err(_) => {
+                        tracing::info!(supi = ?self.supi, "mobile reachable timer expired; implicitly deregistered");
+                        return Err(Abort::Gone);
+                    }
+                    Ok(None) | Ok(Some(UeEvent::Superseded)) => return Err(Abort::Gone),
+                    Ok(Some(event)) => event,
+                },
+            };
+            match event {
+                UeEvent::Reconnect(r) => {
+                    self.connect(r);
+                    let nas = std::mem::take(&mut self.pending_nas);
+                    match self.service_request(&nas).await {
+                        Ok(true) => return Ok(()),
+                        // Rejected: the UE stays in CM-IDLE.
+                        Ok(false) => {
+                            self.amf.remove_ue(self.amf_ue_ngap_id);
+                        }
+                        Err(Abort::Gone) => {
+                            self.amf.remove_ue(self.amf_ue_ngap_id);
+                        }
+                        Err(Abort::Release(cause)) => {
+                            let _ = self.release(cause).await;
+                            self.amf.remove_ue(self.amf_ue_ngap_id);
+                        }
+                    }
+                }
+                UeEvent::N1N2(transfer) => {
+                    // Paging is not supported yet: the SMF's message is not
+                    // delivered (TS 23.502 §4.2.3.3).
+                    tracing::warn!(
+                        supi = ?self.supi,
+                        psi = transfer.pdu_session_id,
+                        "N1N2 message for a UE in CM-IDLE dropped; paging is not supported"
+                    );
+                }
+                // Left over from the released connection.
+                other => tracing::debug!(event = ?std::mem::discriminant(&other), "ignored in CM-IDLE"),
+            }
+        }
+    }
+
+    /// Tell the SMF that each session's user plane is down
+    /// (Nsmf_PDUSession_UpdateSMContext, upCnxState DEACTIVATED).
+    pub(super) async fn deactivate_sessions(&mut self) {
+        for (psi, session) in self.sessions.clone() {
+            let url = format!("{}/modify", session.context);
+            let data = json!({ "upCnxState": "DEACTIVATED" });
+            if let Err(e) = self
+                .amf
+                .client
+                .send_multipart::<_, Value>(Method::POST, &url, &data, &[])
+                .await
+            {
+                tracing::warn!(supi = ?self.supi, psi, error = %e, "deactivating the user plane failed");
+            }
+        }
+    }
+
+    /// Ask the SMF to set the session's user plane up again: its N2
+    /// information for the gNB (PDU Session Resource Setup Request
+    /// Transfer).
+    async fn activate_session(&mut self, psi: u8) -> Option<Vec<u8>> {
+        let session = self.sessions.get(&psi)?.clone();
+        let url = format!("{}/modify", session.context);
+        let data = json!({ "upCnxState": "ACTIVATING" });
+        let response = match self
+            .amf
+            .client
+            .send_multipart::<_, Value>(Method::POST, &url, &data, &[])
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(supi = ?self.supi, psi, error = %e, "activating the user plane failed");
+                return None;
+            }
+        };
+        let Multipart { json, parts } = response.body?;
+        if json["n2SmInfoType"] != "PDU_RES_SETUP_REQ" {
+            return None;
+        }
+        let id = json["n2SmInfo"]["contentId"].as_str()?;
+        parts.into_iter().find(|p| p.content_id == id).map(|p| p.body)
+    }
+
+    /// Handle the initial NAS message of a new connection: a SERVICE REQUEST.
+    /// `Ok(true)` once the UE is in CM-CONNECTED; `Ok(false)` if the request
+    /// was rejected.
+    pub(super) async fn service_request(&mut self, nas: &[u8]) -> Step<bool> {
+        // Integrity protected with the current context (TS 24.501 §4.4.4.3);
+        // `uplink` checks it and advances the uplink COUNT, which K_gNB
+        // follows.
+        if !matches!(corus_nas::decode(nas), Ok(NasMessage::Protected(_))) {
+            return self.reject_service(gmm_cause::UE_IDENTITY_CANNOT_BE_DERIVED).await;
+        }
+        let Some(request) = self.uplink(nas) else {
+            return self.reject_service(gmm_cause::UE_IDENTITY_CANNOT_BE_DERIVED).await;
+        };
+        let GmmBody::ServiceRequest { service_type, .. } = request.body else {
+            tracing::warn!(supi = ?self.supi, "expected a service request");
+            return self.reject_service(gmm_cause::PROTOCOL_ERROR).await;
+        };
+        // IEs other than the cleartext ones come ciphered in a NAS message
+        // container (TS 24.501 §4.4.6).
+        let mut ies = request.ies.clone();
+        if let Some(container) = request.ies.get(iei::NAS_MESSAGE_CONTAINER) {
+            let plain = self.security.as_ref().and_then(|c| c.decipher(container).ok());
+            match plain.as_deref().map(GmmMessage::decode) {
+                Some(Ok(full)) if matches!(full.body, GmmBody::ServiceRequest { .. }) => ies = full.ies,
+                _ => {
+                    tracing::warn!(supi = ?self.supi, "service request container not understood");
+                    return self.reject_service(gmm_cause::PROTOCOL_ERROR).await;
+                }
+            }
+        }
+        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, service_type, "service request");
+
+        // Sessions the UE no longer has are released (TS 24.501 §5.6.1.4).
+        if let Some(status) = ies.get(iei::PDU_SESSION_STATUS) {
+            let ue_has = psi_bitmap(status);
+            let gone: Vec<u8> = self.sessions.keys().copied().filter(|p| !ue_has.contains(p)).collect();
+            for psi in gone {
+                if let Some(session) = self.sessions.remove(&psi) {
+                    let url = format!("{}/release", session.context);
+                    if let Err(e) = self.amf.client.post::<_, Value>(&url, &json!({})).await {
+                        tracing::warn!(supi = ?self.supi, psi, error = %e, "ReleaseSMContext failed");
+                    }
+                }
+            }
+        }
+        // The sessions with uplink data, or all of them for data service.
+        let wanted: Vec<u8> = match ies.get(iei::UPLINK_DATA_STATUS) {
+            Some(status) => psi_bitmap(status),
+            None if service_type == SERVICE_TYPE_SIGNALLING => Vec::new(),
+            None => self.sessions.keys().copied().collect(),
+        };
+        let mut setup = Vec::new();
+        for psi in wanted {
+            if let Some(transfer) = self.activate_session(psi).await {
+                let s_nssai = self.sessions[&psi].s_nssai;
+                setup.push((psi, s_nssai, transfer));
+            }
+        }
+
+        let mut accept = GmmMessage::new(GmmBody::ServiceAccept);
+        accept
+            .ies
+            .set(iei::PDU_SESSION_STATUS, to_psi_bitmap(self.sessions.keys().copied()))
+            .expect("defined");
+        let accept = accept.encode().expect("encodes");
+        let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
+        let context = self.security.as_ref().expect("checked above");
+        let allowed = self.allowed_nssai();
+        let ue_ambr = self
+            .subscription
+            .as_ref()
+            .and_then(|s| s.ue_ambr)
+            .unwrap_or((ngap::UE_AMBR_BPS, ngap::UE_AMBR_BPS));
+        let pdu = ngap::initial_context_setup_request(
+            &self.amf.config,
+            InitialContextSetup {
+                amf_ue_ngap_id: self.amf_ue_ngap_id,
+                ran_ue_ngap_id: self.ran_ue_ngap_id,
+                allowed_nssai: &allowed,
+                ue_security_capability: self.ue_security_capability.as_ref().expect("registered"),
+                kgnb: context.kgnb(),
+                nas,
+                sessions: setup.iter().map(|(p, s, t)| (*p, *s, t.clone())).collect(),
+                ue_ambr,
+            },
+        );
+        self.send_ngap(&pdu).await?;
+
+        let deadline = tokio::time::Instant::now() + CONTEXT_SETUP_WAIT;
+        loop {
+            match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                Err(_) => {
+                    tracing::warn!(
+                        amf_ue_ngap_id = self.amf_ue_ngap_id,
+                        "no answer to the initial context setup"
+                    );
+                    return Err(Abort::Release(cause::unspecified()));
+                }
+                Ok(None) | Ok(Some(UeEvent::N2Lost)) | Ok(Some(UeEvent::Superseded)) => return Err(Abort::Gone),
+                Ok(Some(UeEvent::ReleaseRequest)) => return Err(Abort::Release(cause::normal_release())),
+                Ok(Some(UeEvent::InitialContextSetupFailure)) => {
+                    tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "initial context setup failed");
+                    return Err(Abort::Release(cause::unspecified()));
+                }
+                Ok(Some(UeEvent::InitialContextSetupResponse { setup, failed })) => {
+                    tracing::info!(
+                        amf_ue_ngap_id = self.amf_ue_ngap_id,
+                        supi = ?self.supi,
+                        sessions = setup.len(),
+                        "CM-CONNECTED"
+                    );
+                    self.session_setup_response(setup, failed).await?;
+                    return Ok(true);
+                }
+                Ok(Some(other)) => {
+                    tracing::debug!(event = ?std::mem::discriminant(&other), "ignored during service request")
+                }
+            }
+        }
+    }
+
+    /// SERVICE REJECT, then release the connection; the UE stays in CM-IDLE.
+    async fn reject_service(&mut self, cause_value: u8) -> Step<bool> {
+        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, cause = cause_value, "service rejected");
+        let reject = GmmMessage::new(GmmBody::ServiceReject { cause: cause_value })
+            .encode()
+            .expect("encodes");
+        // Without a verified message the reject goes unprotected (TS 24.501
+        // §4.4.4.2).
+        self.send_nas(reject).await?;
+        self.release(cause::normal_release()).await?;
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psi_bitmaps() {
+        assert_eq!(psi_bitmap(&[0b0000_0110, 0b1000_0000]), vec![1, 2, 15]);
+        assert_eq!(to_psi_bitmap([1, 2, 15]), vec![0b0000_0110, 0b1000_0000]);
+        assert_eq!(psi_bitmap(&[0x01]), Vec::<u8>::new(), "PSI 0 is not a session");
+    }
+}

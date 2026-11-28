@@ -455,6 +455,21 @@ impl Gnb {
         .await;
     }
 
+    /// UE CONTEXT RELEASE REQUEST, as for user inactivity.
+    pub async fn ue_context_release_request(&self, amf_ue_ngap_id: u64, ran_ue_ngap_id: u32) {
+        use UEContextReleaseRequestProtocolIEs_EntryValue as V;
+        let ies = ies!(UEContextReleaseRequestProtocolIEs, UEContextReleaseRequestProtocolIEs_Entry, V;
+            (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+            (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+            (ID_CAUSE, IGNORE, Id_Cause(Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::USER_INACTIVITY)))),
+        );
+        self.send(initiating(
+            ID_UE_CONTEXT_RELEASE_REQUEST,
+            InitiatingMessageValue::Id_UEContextReleaseRequest(UEContextReleaseRequest { protocol_i_es: ies }),
+        ))
+        .await;
+    }
+
     pub async fn ue_context_release_complete(&self, amf_ue_ngap_id: u64, ran_ue_ngap_id: u32) {
         use UEContextReleaseCompleteProtocolIEs_EntryValue as V;
         let ies = ies!(UEContextReleaseCompleteProtocolIEs, UEContextReleaseCompleteProtocolIEs_Entry, V;

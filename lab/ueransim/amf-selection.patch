@@ -1,0 +1,21 @@
+UERANSIM v3.2.7's gNB selects an AMF only by the first S-NSSAI in a plain
+Registration Request's Requested NSSAI. Any other initial NAS message, such
+as the Service Request of a UE in CM-IDLE, finds no AMF and is dropped. With
+no requested slice, fall back to a connected AMF.
+
+--- a/src/gnb/ngap/nnsf.cpp
++++ b/src/gnb/ngap/nnsf.cpp
+@@ -23,6 +23,13 @@ NgapAmfContext *NgapTask::selectAmf(int ueId, int32_t &requestedSliceType)
+             }
+         }
+     }
++    if (requestedSliceType < 0) {
++        for (auto &amf : m_amfCtx) {
++            if (amf.second->state == EAmfState::CONNECTED) {
++                return amf.second;
++            }
++        }
++    }
+     return nullptr;
+ }
+ 

@@ -36,6 +36,13 @@ The first milestone uses UERANSIM as the gNB and UE. It covers:
 NFs in scope: **NRF, AMF, SMF, UPF, AUSF, UDM, UDR, PCF** (static policy) and
 **NSSF** (static config).
 
+Since milestone 1: subscription data from the UDM (allowed NSSAI, UE-AMBR,
+default DNN, Session-AMBR and default QoS), subscriber provisioning through
+`corus-console`, and CM-IDLE: AN release keeps the UE's context and
+sessions with downlink buffered at the UPF, and a Service Request brings the
+user plane back (TS 23.502 §4.2.6, §4.2.3.2). Network-triggered service
+request (paging) is next.
+
 ## System view
 
 ```mermaid

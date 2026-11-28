@@ -152,6 +152,11 @@ pub struct InitialContextSetup<'a> {
     pub ue_security_capability: &'a UeSecurityCapability,
     pub kgnb: [u8; 32],
     pub nas: Vec<u8>,
+    /// PDU sessions to set up: ID, S-NSSAI and the SMF's setup request
+    /// transfer (for a Service Request).
+    pub sessions: Vec<(u8, SNssai, Vec<u8>)>,
+    /// UE-AMBR (uplink, downlink) in bit/s, sent with sessions.
+    pub ue_ambr: (u64, u64),
 }
 
 impl std::fmt::Debug for InitialContextSetup<'_> {
@@ -175,7 +180,7 @@ pub fn initial_context_setup_request(config: &Config, ics: InitialContextSetup<'
             })
             .collect(),
     );
-    let ies = ies!(InitialContextSetupRequestProtocolIEs, InitialContextSetupRequestProtocolIEs_Entry, V;
+    let mut ies = ies!(InitialContextSetupRequestProtocolIEs, InitialContextSetupRequestProtocolIEs_Entry, V;
         (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(ics.amf_ue_ngap_id))),
         (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ics.ran_ue_ngap_id))),
         (ID_GUAMI, REJECT, Id_GUAMI(guami(config))),
@@ -184,6 +189,31 @@ pub fn initial_context_setup_request(config: &Config, ics: InitialContextSetup<'
         (ID_SECURITY_KEY, REJECT, Id_SecurityKey(SecurityKey(bits_from_octets(&ics.kgnb)))),
         (ID_NAS_PDU, IGNORE, Id_NAS_PDU(NAS_PDU(ics.nas))),
     );
+    // With sessions, the UE-AMBR is mandatory (TS 38.413 §9.2.2.1).
+    if !ics.sessions.is_empty() {
+        let items = ics
+            .sessions
+            .into_iter()
+            .map(|(psi, s, transfer)| PDUSessionResourceSetupItemCxtReq {
+                pdu_session_id: PDUSessionID(psi),
+                nas_pdu: None,
+                s_nssai: s_nssai(&s),
+                pdu_session_resource_setup_request_transfer:
+                    PDUSessionResourceSetupItemCxtReqPDUSessionResourceSetupRequestTransfer(transfer),
+                ie_extensions: None,
+            })
+            .collect();
+        let ambr = UEAggregateMaximumBitRate {
+            ue_aggregate_maximum_bit_rate_dl: BitRate(ics.ue_ambr.1),
+            ue_aggregate_maximum_bit_rate_ul: BitRate(ics.ue_ambr.0),
+            ie_extensions: None,
+        };
+        let more = ies!(InitialContextSetupRequestProtocolIEs, InitialContextSetupRequestProtocolIEs_Entry, V;
+            (ID_UE_AGGREGATE_MAXIMUM_BIT_RATE, REJECT, Id_UEAggregateMaximumBitRate(ambr)),
+            (ID_PDU_SESSION_RESOURCE_SETUP_LIST_CXT_REQ, REJECT, Id_PDUSessionResourceSetupListCxtReq(PDUSessionResourceSetupListCxtReq(items))),
+        );
+        ies.0.extend(more.0);
+    }
     initiating(
         ID_INITIAL_CONTEXT_SETUP,
         Criticality::REJECT,

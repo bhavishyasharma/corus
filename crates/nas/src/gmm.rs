@@ -46,6 +46,10 @@ pub mod iei {
     pub const UE_SECURITY_CAPABILITY: u8 = 0x2e;
     pub const REQUESTED_NSSAI: u8 = 0x2f;
     pub const NAS_MESSAGE_CONTAINER: u8 = 0x71;
+    // Service request and accept
+    pub const UPLINK_DATA_STATUS: u8 = 0x40;
+    pub const PDU_SESSION_STATUS: u8 = 0x50;
+    pub const PDU_SESSION_REACTIVATION_RESULT: u8 = 0x26;
     // Registration accept
     pub const GUTI: u8 = 0x77;
     pub const TAI_LIST: u8 = 0x54;

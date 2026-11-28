@@ -11,7 +11,7 @@ use corus_nas::gsm::{GsmBody, GsmMessage};
 use corus_nas::types::SNssai;
 use corus_sbi::multipart::{Multipart, NAS, NGAP, Part};
 use corus_sbi::{Cause, SbiError};
-use corus_sbi_models::{SmContextCreateData, SmContextUpdateData};
+use corus_sbi_models::{SmContextCreateData, SmContextUpdateData, UpCnxState, UpCnxStateKnown};
 use http::{HeaderMap, Method, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
@@ -132,6 +132,7 @@ async fn create(
         upf_seid: established.upf_seid,
         upf_n3: established.upf_n3,
         gnb_n3: None,
+        policy,
     };
     let reference = uuid::Uuid::new_v4().to_string();
     smf.contexts
@@ -204,6 +205,47 @@ async fn update(
     let part = |r: Option<&corus_sbi_models::RefToBinaryData>| {
         r.and_then(|r| parts.iter().find(|p| p.content_id == r.content_id))
     };
+
+    // The AMF deactivates the user plane when the UE leaves CM-CONNECTED,
+    // and asks for it again on a Service Request (TS 23.502 §4.2.6,
+    // §4.2.3.2).
+    match data.up_cnx_state.as_ref() {
+        Some(UpCnxState::Known(UpCnxStateKnown::Deactivated)) => {
+            session::buffer_downlink(&smf.n4, context.upf_seid).await.map_err(|e| {
+                tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
+                SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
+            })?;
+            if let Some(c) = smf
+                .contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&reference)
+            {
+                c.gnb_n3 = None;
+            }
+            tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "user plane deactivated");
+            return Ok(Multipart::new(json!({ "upCnxState": "DEACTIVATED" }), vec![]).into_response());
+        }
+        Some(UpCnxState::Known(UpCnxStateKnown::Activating)) => {
+            let p = context.policy;
+            let transfer = n2::setup_request_transfer(
+                context.upf_n3.0,
+                context.upf_n3.1,
+                u64::from(p.ambr_uplink_kbps) * 1000,
+                u64::from(p.ambr_downlink_kbps) * 1000,
+                p.five_qi,
+                p.arp_priority,
+            );
+            tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "user plane activating");
+            let body = json!({
+                "upCnxState": "ACTIVATING",
+                "n2SmInfo": { "contentId": "n2SmInfo" },
+                "n2SmInfoType": info_type::PDU_RES_SETUP_REQ,
+            });
+            return Ok(Multipart::new(body, vec![Part::new("n2SmInfo", NGAP, transfer)]).into_response());
+        }
+        _ => {}
+    }
 
     if let Some(n2) = part(data.n2_sm_info.as_ref()) {
         let kind = data.n2_sm_info_type.as_ref().map(|t| t.to_string()).unwrap_or_default();

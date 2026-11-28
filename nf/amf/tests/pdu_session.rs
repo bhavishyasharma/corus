@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use bitvec::prelude::*;
 use common::*;
+use corus_crypto::nas::Direction;
 use corus_nas::gmm::{GmmBody, GmmMessage, iei};
 use corus_nas::gsm::{self, GsmBody, GsmMessage};
 use corus_nas::security::header_type;
-use corus_nas::types::{MobileIdentity, Ngksi, SNssai};
+use corus_nas::types::{MobileIdentity, Ngksi, SNssai, STmsi};
 use corus_ngap::*;
-use corus_pfcp::ies::{OuterHeaderCreation, read_apply_action};
+use corus_pfcp::ies::{OuterHeaderCreation, apply_action, read_apply_action};
 use corus_pfcp::types::{ie as t, message as m};
 
 const GNB_N3: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
@@ -43,13 +44,13 @@ fn establishment_request(psi: u8) -> GmmMessage {
     ul
 }
 
-/// PDU SESSION RESOURCE SETUP RESPONSE with the gNB's tunnel.
-fn setup_response(amf_ue_ngap_id: u64, psi: u8) -> NGAP_PDU {
+/// The gNB's PDU Session Resource Setup Response Transfer: its tunnel.
+fn setup_response_transfer(teid: u32) -> Vec<u8> {
     let transfer = PDUSessionResourceSetupResponseTransfer {
         dl_qos_flow_per_tnl_information: QosFlowPerTNLInformation {
             up_transport_layer_information: UPTransportLayerInformation::GTPTunnel(GTPTunnel {
                 transport_layer_address: TransportLayerAddress(BitVec::from_slice(&GNB_N3.octets())),
-                gtp_teid: GTP_TEID(GNB_TEID.to_be_bytes().to_vec()),
+                gtp_teid: GTP_TEID(teid.to_be_bytes().to_vec()),
                 ie_extensions: None,
             }),
             associated_qos_flow_list: AssociatedQosFlowList(vec![AssociatedQosFlowItem {
@@ -64,11 +65,16 @@ fn setup_response(amf_ue_ngap_id: u64, psi: u8) -> NGAP_PDU {
         qos_flow_failed_to_setup_list: None,
         ie_extensions: None,
     };
+    encode_value(&transfer).unwrap()
+}
+
+/// PDU SESSION RESOURCE SETUP RESPONSE with the gNB's tunnel.
+fn setup_response(amf_ue_ngap_id: u64, psi: u8) -> NGAP_PDU {
     use PDUSessionResourceSetupResponseProtocolIEs_EntryValue as V;
     let item = PDUSessionResourceSetupItemSURes {
         pdu_session_id: PDUSessionID(psi),
         pdu_session_resource_setup_response_transfer:
-            PDUSessionResourceSetupItemSUResPDUSessionResourceSetupResponseTransfer(encode_value(&transfer).unwrap()),
+            PDUSessionResourceSetupItemSUResPDUSessionResourceSetupResponseTransfer(setup_response_transfer(GNB_TEID)),
         ie_extensions: None,
     };
     let ies = ies!(PDUSessionResourceSetupResponseProtocolIEs, PDUSessionResourceSetupResponseProtocolIEs_Entry, V;
@@ -319,4 +325,189 @@ async fn unsubscribed_dnn_is_rejected() {
             .received(m::SESSION_ESTABLISHMENT_REQUEST)
             .is_empty()
     );
+}
+
+/// The apply action of the last PFCP session modification the UPF received.
+fn last_far_action(upf: &FakeUpf) -> Option<u16> {
+    let modifications = upf.received(m::SESSION_MODIFICATION_REQUEST);
+    let far = modifications.last()?.ie(t::UPDATE_FAR)?;
+    read_apply_action(far.child(t::APPLY_ACTION)?).ok()
+}
+
+/// SERVICE REQUEST (TS 24.501 §8.2.16) for data on `psi`, with the
+/// non-cleartext IEs in a ciphered NAS message container (§4.4.6).
+fn service_request(ue: &mut Ue, s_tmsi: STmsi, psi: u8) -> Vec<u8> {
+    let body = GmmBody::ServiceRequest {
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        service_type: 1,
+        s_tmsi: MobileIdentity::STmsi(s_tmsi),
+    };
+    let bitmap = |psi: u8| {
+        let mut v = vec![0u8; 2];
+        v[usize::from(psi / 8)] |= 1 << (psi % 8);
+        v
+    };
+    let mut full = GmmMessage::new(body.clone());
+    full.ies.set(iei::UPLINK_DATA_STATUS, bitmap(psi)).unwrap();
+    full.ies.set(iei::PDU_SESSION_STATUS, bitmap(psi)).unwrap();
+    let mut container = full.encode().unwrap();
+    let keys = ue.keys.as_ref().unwrap();
+    keys.ciphering
+        .apply(&keys.k_nas_enc, ue.ul_count, 1, Direction::Uplink, &mut container)
+        .unwrap();
+    let mut outer = GmmMessage::new(body);
+    outer.ies.set(iei::NAS_MESSAGE_CONTAINER, container).unwrap();
+    ue.protect(header_type::INTEGRITY_PROTECTED, &outer)
+}
+
+/// AN release takes the UE to CM-IDLE with its session kept and downlink
+/// buffered; a SERVICE REQUEST brings the user plane back on a new tunnel.
+#[tokio::test]
+async fn idle_and_service_request() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    ue.read(&items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    gnb.send(setup_response(amf_id, 1)).await;
+    until("the downlink to the gNB", || {
+        last_far_action(upf) == Some(apply_action::FORW)
+    })
+    .await;
+
+    // The gNB releases the UE for inactivity.
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    until("buffered downlink", || {
+        last_far_action(upf) == Some(apply_action::BUFF | apply_action::NOCP)
+    })
+    .await;
+    assert_eq!(smf.session_count(), 1, "the session outlives the connection");
+
+    // The UE has uplink data: SERVICE REQUEST on a new connection.
+    let s_tmsi = STmsi {
+        amf_set_id: guti.amf_set_id,
+        amf_pointer: guti.amf_pointer,
+        tmsi: guti.tmsi,
+    };
+    let count = ue.ul_count;
+    let nas = service_request(&mut ue, s_tmsi, 1);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_InitialContextSetup(ics),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected an initial context setup request")
+    };
+    use InitialContextSetupRequestProtocolIEs_EntryValue as C;
+    let new_id = find_ie!(ics.protocol_i_es, C::Id_AMF_UE_NGAP_ID).unwrap().0;
+    assert_ne!(new_id, amf_id);
+    // K_gNB from the Service Request's uplink COUNT (TS 33.501 §6.9.2).
+    let kgnb = find_ie!(ics.protocol_i_es, C::Id_SecurityKey)
+        .unwrap()
+        .0
+        .clone()
+        .into_vec();
+    let expected = corus_crypto::kdf::kgnb(&ue.kamf.unwrap(), count);
+    assert_eq!(kgnb, expected.to_vec());
+    let accept = ue.read(&find_ie!(ics.protocol_i_es, C::Id_NAS_PDU).unwrap().0);
+    assert_eq!(accept.body, GmmBody::ServiceAccept);
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&[0b10, 0][..]));
+    let sessions = find_ie!(ics.protocol_i_es, C::Id_PDUSessionResourceSetupListCxtReq).unwrap();
+    assert_eq!(sessions.0.len(), 1);
+    assert_eq!(sessions.0[0].pdu_session_id.0, 1);
+    let transfer: PDUSessionResourceSetupRequestTransfer =
+        decode_value(&sessions.0[0].pdu_session_resource_setup_request_transfer.0).unwrap();
+    use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as T;
+    let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) =
+        find_ie!(transfer.protocol_i_es, T::Id_UL_NGU_UP_TNLInformation)
+    else {
+        panic!()
+    };
+    assert_eq!(tunnel.transport_layer_address.0.clone().into_vec(), UPF_N3.octets());
+
+    // The gNB's new tunnel reaches the UPF.
+    use InitialContextSetupResponseProtocolIEs_EntryValue as V;
+    let item = PDUSessionResourceSetupItemCxtRes {
+        pdu_session_id: PDUSessionID(1),
+        pdu_session_resource_setup_response_transfer:
+            PDUSessionResourceSetupItemCxtResPDUSessionResourceSetupResponseTransfer(setup_response_transfer(0x88)),
+        ie_extensions: None,
+    };
+    let ies = ies!(InitialContextSetupResponseProtocolIEs, InitialContextSetupResponseProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(new_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID + 1))),
+        (ID_PDU_SESSION_RESOURCE_SETUP_LIST_CXT_RES, IGNORE, Id_PDUSessionResourceSetupListCxtRes(PDUSessionResourceSetupListCxtRes(vec![item]))),
+    );
+    gnb.send(NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        procedure_code: ProcedureCode(ID_INITIAL_CONTEXT_SETUP),
+        criticality: Criticality(Criticality::REJECT),
+        value: SuccessfulOutcomeValue::Id_InitialContextSetup(InitialContextSetupResponse { protocol_i_es: ies }),
+    }))
+    .await;
+    until("downlink on the new tunnel", || {
+        let modifications = upf.received(m::SESSION_MODIFICATION_REQUEST);
+        let Some(far) = modifications.last().and_then(|m| m.ie(t::UPDATE_FAR)) else {
+            return false;
+        };
+        far.child(t::UPDATE_FORWARDING_PARAMETERS)
+            .and_then(|f| f.child(t::OUTER_HEADER_CREATION))
+            .and_then(|o| OuterHeaderCreation::from_ie(o).ok())
+            .is_some_and(|o| o.teid == 0x88)
+    })
+    .await;
+
+    // Connected again: NAS flows on the new connection.
+    let dereg = GmmMessage::new(GmmBody::DeregistrationRequestUeOriginating {
+        deregistration_type: 0x09,
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        mobile_identity: MobileIdentity::Guti(guti),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &dereg);
+    gnb.uplink_nas(new_id, RAN_ID + 1, nas).await;
+    gnb.expect_release().await;
+    until("the session released", || smf.session_count() == 0).await;
+}
+
+/// A SERVICE REQUEST with a 5G-TMSI the AMF does not know: #9, so the UE
+/// registers again.
+#[tokio::test]
+async fn service_request_from_an_unknown_ue() {
+    let core = Core::start_with_smf().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let request = GmmMessage::new(GmmBody::ServiceRequest {
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        service_type: 1,
+        s_tmsi: MobileIdentity::STmsi(STmsi {
+            amf_set_id: 1,
+            amf_pointer: 0,
+            tmsi: 0x1234_5678,
+        }),
+    });
+    gnb.initial_ue_message(RAN_ID, request.encode().unwrap()).await;
+    let dl = gnb.downlink().await;
+    let reject = GmmMessage::decode(&dl.nas).unwrap();
+    assert_eq!(reject.body, GmmBody::ServiceReject { cause: 9 });
+    gnb.expect_release().await;
 }

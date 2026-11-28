@@ -1,11 +1,13 @@
 //! One task per UE: registration (TS 23.502 §4.2.2.2, TS 24.501 §5.5.1),
 //! with 5G-AKA through the AUSF (TS 33.501 §6.1.3.2) and NAS security mode
 //! control (TS 24.501 §5.4.2), then the registered UE's NAS messages, until
-//! deregistration or release.
+//! deregistration. In between, the UE may go to CM-IDLE and come back with a
+//! Service Request ([`idle`]).
 //!
 //! The procedures read as sequential code: each NAS exchange sends a message
 //! and waits for the answer, retransmitting on T3560 or T3550 expiry.
 
+mod idle;
 pub mod security;
 mod sessions;
 pub mod subscription;
@@ -50,7 +52,12 @@ const MAX_RETRANSMISSIONS: usize = 4;
 pub enum UeEvent {
     /// A NAS-PDU from UPLINK NAS TRANSPORT.
     Uplink(Vec<u8>),
-    InitialContextSetupResponse,
+    /// INITIAL CONTEXT SETUP RESPONSE, with the PDU sessions set up and
+    /// those that failed (each with its transfer octets).
+    InitialContextSetupResponse {
+        setup: Vec<(u8, Vec<u8>)>,
+        failed: Vec<(u8, Vec<u8>)>,
+    },
     InitialContextSetupFailure,
     /// The gNB asks to release the UE context (UE CONTEXT RELEASE REQUEST).
     ReleaseRequest,
@@ -67,6 +74,28 @@ pub enum UeEvent {
     },
     /// PDU SESSION RESOURCE RELEASE RESPONSE.
     SessionReleaseResponse(Vec<(u8, Vec<u8>)>),
+    /// The UE, in CM-IDLE, is back on a new N2 connection.
+    Reconnect(Reconnect),
+    /// The UE registered afresh in another task: this one ends.
+    Superseded,
+}
+
+/// A new N2 connection for a UE in CM-IDLE: its INITIAL UE MESSAGE.
+#[derive(Debug)]
+pub struct Reconnect {
+    pub amf_ue_ngap_id: u64,
+    pub ran_ue_ngap_id: u32,
+    pub gnb: mpsc::Sender<N2Out>,
+    pub nas: Vec<u8>,
+    pub tai: Option<(corus_nas::types::PlmnId, u32)>,
+}
+
+/// How the registered state ends.
+enum Leave {
+    /// The UE deregistered.
+    Deregistered,
+    /// The N2 connection was released: the UE is in CM-IDLE.
+    Idle,
 }
 
 /// Why a UE task ended early.
@@ -98,6 +127,10 @@ pub(crate) struct Ue {
     sessions: std::collections::HashMap<u8, sessions::PduSession>,
     /// From the UDM; `None` if it could not be fetched.
     subscription: Option<subscription::Subscription>,
+    /// The initial NAS message of a reconnection, not yet handled.
+    pending_nas: Vec<u8>,
+    /// A reconnection that arrived while a release was under way.
+    stashed: Option<Reconnect>,
 }
 
 impl Ue {
@@ -125,16 +158,22 @@ impl Ue {
             guti: None,
             sessions: Default::default(),
             subscription: None,
+            pending_nas: Vec::new(),
+            stashed: None,
         }
     }
 
-    /// Run the UE until it deregisters or its context is released.
+    /// Run the UE until it deregisters, its registration fails, or it stays
+    /// unreachable in CM-IDLE.
     pub(crate) async fn run(mut self, initial_nas: Vec<u8>) {
-        let id = self.amf_ue_ngap_id;
-        let outcome = match self.register(&initial_nas).await {
-            Ok(()) => self.registered().await,
-            Err(abort) => Err(abort),
-        };
+        let mut outcome = self.register(&initial_nas).await;
+        while outcome.is_ok() {
+            outcome = match self.registered().await {
+                Ok(Leave::Deregistered) => break,
+                Ok(Leave::Idle) => self.idle().await,
+                Err(abort) => Err(abort),
+            };
+        }
         match outcome {
             Ok(()) | Err(Abort::Gone) => {}
             Err(Abort::Release(cause)) => {
@@ -145,11 +184,11 @@ impl Ue {
             self.amf.free_tmsi(guti.tmsi);
         }
         if let Some(supi) = &self.supi {
-            self.amf.remove_supi(supi);
+            self.amf.remove_supi(supi, &self.events_tx);
         }
         self.release_sessions().await;
-        self.amf.remove_ue(id);
-        tracing::debug!(amf_ue_ngap_id = id, supi = ?self.supi, "UE context removed");
+        self.amf.remove_ue(self.amf_ue_ngap_id);
+        tracing::debug!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, "UE context removed");
     }
 
     // ---- Registration ----------------------------------------------------
@@ -401,7 +440,7 @@ impl Ue {
             amf_region_id: amf.config.guami.region_id,
             amf_set_id: amf.config.guami.set_id,
             amf_pointer: amf.config.guami.pointer,
-            tmsi: amf.allocate_tmsi(),
+            tmsi: amf.allocate_tmsi(self.events_tx.clone()),
         };
         self.guti = Some(guti.clone());
         let allowed = self.allowed_nssai();
@@ -442,6 +481,8 @@ impl Ue {
                 ue_security_capability: self.ue_security_capability.as_ref().expect("checked"),
                 kgnb: context.kgnb(),
                 nas,
+                sessions: Vec::new(),
+                ue_ambr: (ngap::UE_AMBR_BPS, ngap::UE_AMBR_BPS),
             },
         );
         self.send_ngap(&pdu).await?;
@@ -465,15 +506,18 @@ impl Ue {
                     self.send_nas(nas).await?;
                 }
                 Ok(None) | Ok(Some(UeEvent::N2Lost)) => return Err(Abort::Gone),
-                Ok(Some(UeEvent::InitialContextSetupResponse)) => setup_done = true,
+                Ok(Some(UeEvent::InitialContextSetupResponse { .. })) => setup_done = true,
                 Ok(Some(UeEvent::InitialContextSetupFailure)) => {
                     tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "initial context setup failed");
                     return Err(Abort::Release(cause::unspecified()));
                 }
                 Ok(Some(UeEvent::ReleaseRequest)) => return Err(Abort::Release(cause::normal_release())),
-                Ok(Some(UeEvent::ReleaseComplete)) => return Err(Abort::Gone),
+                Ok(Some(UeEvent::ReleaseComplete)) | Ok(Some(UeEvent::Superseded)) => return Err(Abort::Gone),
                 Ok(Some(
-                    UeEvent::N1N2(_) | UeEvent::SessionSetupResponse { .. } | UeEvent::SessionReleaseResponse(_),
+                    UeEvent::N1N2(_)
+                    | UeEvent::SessionSetupResponse { .. }
+                    | UeEvent::SessionReleaseResponse(_)
+                    | UeEvent::Reconnect(_),
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -572,12 +616,39 @@ impl Ue {
 
     // ---- Registered ------------------------------------------------------
 
-    async fn registered(&mut self) -> Step<()> {
+    async fn registered(&mut self) -> Step<Leave> {
         loop {
             match self.events.recv().await {
-                None | Some(UeEvent::N2Lost) | Some(UeEvent::ReleaseComplete) => return Err(Abort::Gone),
-                Some(UeEvent::ReleaseRequest) => return Err(Abort::Release(cause::normal_release())),
-                Some(UeEvent::InitialContextSetupResponse | UeEvent::InitialContextSetupFailure) => {}
+                None | Some(UeEvent::Superseded) => return Err(Abort::Gone),
+                // The gNB lost the UE, or the association went down: the UE
+                // is in CM-IDLE (TS 23.502 §4.2.6).
+                Some(UeEvent::N2Lost) | Some(UeEvent::ReleaseComplete) => {
+                    self.deactivate_sessions().await;
+                    return Ok(Leave::Idle);
+                }
+                // AN release (TS 23.502 §4.2.6), as for user inactivity.
+                Some(UeEvent::ReleaseRequest) => {
+                    self.release(cause::normal_release()).await?;
+                    self.deactivate_sessions().await;
+                    return Ok(Leave::Idle);
+                }
+                Some(UeEvent::Reconnect(r)) => {
+                    // A new connection while this one stands: the old one is
+                    // stale (TS 38.413 §8.6.1).
+                    tracing::info!(
+                        amf_ue_ngap_id = self.amf_ue_ngap_id,
+                        "new N2 connection; old one released"
+                    );
+                    let _ = self.release(cause::normal_release()).await;
+                    self.deactivate_sessions().await;
+                    self.amf.remove_ue(self.amf_ue_ngap_id);
+                    self.connect(r);
+                    let nas = std::mem::take(&mut self.pending_nas);
+                    if !self.service_request(&nas).await? {
+                        return Ok(Leave::Idle);
+                    }
+                }
+                Some(UeEvent::InitialContextSetupResponse { .. } | UeEvent::InitialContextSetupFailure) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::SessionSetupResponse { setup, failed }) => {
                     self.session_setup_response(setup, failed).await?;
@@ -589,7 +660,8 @@ impl Ue {
                         GmmBody::DeregistrationRequestUeOriginating {
                             deregistration_type, ..
                         } => {
-                            return self.deregister(deregistration_type).await;
+                            self.deregister(deregistration_type).await?;
+                            return Ok(Leave::Deregistered);
                         }
                         GmmBody::UlNasTransport {
                             payload_container_type,
@@ -612,7 +684,8 @@ impl Ue {
         }
     }
 
-    /// UE-initiated deregistration (TS 24.501 §5.5.2.2).
+    /// UE-initiated deregistration (TS 24.501 §5.5.2.2): never `Ok`; the
+    /// UE context is released.
     async fn deregister(&mut self, deregistration_type: u8) -> Step<()> {
         let switch_off = deregistration_type & 0x08 != 0;
         tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, switch_off, "deregistration");
@@ -753,14 +826,20 @@ impl Ue {
         self.gnb.send(N2Out::ue(octets)).await.map_err(|_| Abort::Gone)
     }
 
-    /// UE CONTEXT RELEASE COMMAND, then wait (briefly) for the complete.
+    /// UE CONTEXT RELEASE COMMAND, then wait (briefly) for the complete. A
+    /// reconnection meanwhile is kept for CM-IDLE to handle.
     async fn release(&mut self, cause: corus_ngap::Cause) -> Step<()> {
         let pdu = ngap::ue_context_release_command(self.amf_ue_ngap_id, self.ran_ue_ngap_id, cause);
         self.send_ngap(&pdu).await?;
         let wait = async {
             while let Some(event) = self.events.recv().await {
-                if matches!(event, UeEvent::ReleaseComplete | UeEvent::N2Lost) {
-                    break;
+                match event {
+                    UeEvent::ReleaseComplete | UeEvent::N2Lost => break,
+                    UeEvent::Reconnect(r) => {
+                        self.stashed = Some(r);
+                        break;
+                    }
+                    _ => {}
                 }
             }
         };
