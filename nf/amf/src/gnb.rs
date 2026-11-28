@@ -219,31 +219,71 @@ fn ng_setup(amf: &Amf, request: &NGSetupRequest, peer: &str) -> NGAP_PDU {
     }
 }
 
-/// The 5G-TMSI of a SERVICE REQUEST, the initial NAS message of a UE in
-/// CM-IDLE (TS 24.501 §5.6.1): from the INITIAL UE MESSAGE's 5G-S-TMSI, or
-/// from the message's cleartext IEs. `None` for other messages.
-fn service_request_tmsi(nas: &[u8], s_tmsi: Option<&FiveG_S_TMSI>) -> Option<u32> {
-    use corus_nas::gmm::{GmmBody, GmmMessage};
-    use corus_nas::types::MobileIdentity;
+/// What an initial NAS message from a UE this AMF may know is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Returning {
+    /// A SERVICE REQUEST from a UE in CM-IDLE (TS 24.501 §5.6.1).
+    Service(u32),
+    /// A REGISTRATION REQUEST for mobility or periodic updating, or a
+    /// DEREGISTRATION REQUEST, with one of this AMF's 5G-GUTIs (TS 24.501
+    /// §5.5.1.3, §5.5.2.2).
+    Registered(u32),
+}
+
+/// The 5G-TMSI an initial NAS message identifies its UE by, if it comes
+/// from a UE that may be registered here: a SERVICE REQUEST (its 5G-TMSI
+/// from the INITIAL UE MESSAGE's 5G-S-TMSI, or from the message), or a
+/// registration update or deregistration with a 5G-GUTI of this AMF's
+/// GUAMI.
+fn returning(amf: &Amf, nas: &[u8], s_tmsi: Option<&FiveG_S_TMSI>) -> Option<Returning> {
+    use corus_nas::gmm::{GmmBody, GmmMessage, RegistrationType};
+    use corus_nas::types::{Guti, MobileIdentity};
+    let guami = &amf.config.guami;
+    let ours = |guti: &Guti| {
+        guti.plmn == guami.plmn()
+            && guti.amf_region_id == guami.region_id
+            && guti.amf_set_id == guami.set_id
+            && guti.amf_pointer == guami.pointer
+    };
     let message = match corus_nas::decode(nas).ok()? {
         corus_nas::NasMessage::Gmm(m) => m,
         corus_nas::NasMessage::Protected(p) if !p.is_ciphered() => GmmMessage::decode(&p.message).ok()?,
         _ => return None,
     };
-    let GmmBody::ServiceRequest { s_tmsi: identity, .. } = message.body else {
-        return None;
-    };
-    if let Some(s) = s_tmsi {
-        return Some(u32::from_be_bytes(s.five_g_tmsi.0.clone().try_into().ok()?));
-    }
-    match identity {
-        MobileIdentity::STmsi(s) => Some(s.tmsi),
+    match message.body {
+        GmmBody::ServiceRequest { s_tmsi: identity, .. } => {
+            if let Some(s) = s_tmsi {
+                return Some(Returning::Service(u32::from_be_bytes(
+                    s.five_g_tmsi.0.clone().try_into().ok()?,
+                )));
+            }
+            match identity {
+                MobileIdentity::STmsi(s) => Some(Returning::Service(s.tmsi)),
+                _ => None,
+            }
+        }
+        GmmBody::RegistrationRequest {
+            registration_type,
+            mobile_identity: MobileIdentity::Guti(guti),
+            ..
+        } if matches!(
+            registration_type.kind,
+            RegistrationType::MOBILITY_UPDATING | RegistrationType::PERIODIC_UPDATING
+        ) =>
+        {
+            ours(&guti).then_some(Returning::Registered(guti.tmsi))
+        }
+        GmmBody::DeregistrationRequestUeOriginating {
+            mobile_identity: MobileIdentity::Guti(guti),
+            ..
+        } => ours(&guti).then_some(Returning::Registered(guti.tmsi)),
         _ => None,
     }
 }
 
-/// Start a UE task for an INITIAL UE MESSAGE, or hand a SERVICE REQUEST to
-/// the task of the UE it comes from. Returns the AMF UE NGAP ID.
+/// Start a UE task for an INITIAL UE MESSAGE, or hand a SERVICE REQUEST,
+/// registration update or deregistration to the task of the UE it comes
+/// from. Returns the AMF UE NGAP ID.
 fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: InitialUEMessage) -> Option<u64> {
     use InitialUEMessageProtocolIEs_EntryValue as Ie;
     let ies = &message.protocol_i_es;
@@ -255,16 +295,23 @@ fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: Initia
         }
         _ => None,
     });
-    if let Some(tmsi) = service_request_tmsi(&nas, find_ie!(ies, Ie::Id_FiveG_S_TMSI)) {
-        let Some(events) = amf.ue_by_tmsi(tmsi) else {
-            // Not a UE this AMF knows: it registers again (TS 24.501
-            // §5.6.1.5, cause #9).
-            tracing::info!(peer = %association.peer, tmsi = format!("{tmsi:08x}"), "service request from an unknown UE");
-            reject_service(amf, association, ran_ue_ngap_id);
-            return None;
-        };
+    let returning = returning(amf, &nas, find_ie!(ies, Ie::Id_FiveG_S_TMSI));
+    let known = match returning {
+        Some(Returning::Service(tmsi) | Returning::Registered(tmsi)) => amf.ue_by_tmsi(tmsi).map(|e| (tmsi, e)),
+        None => None,
+    };
+    if let (Some(Returning::Service(tmsi)), None) = (returning, &known) {
+        // Not a UE this AMF knows: it registers again (TS 24.501 §5.6.1.5,
+        // cause #9).
+        tracing::info!(peer = %association.peer, tmsi = format!("{tmsi:08x}"), "service request from an unknown UE");
+        reject_service(amf, association, ran_ue_ngap_id);
+        return None;
+    }
+    // Otherwise a UE this AMF has no context for: a registration update is
+    // handled as a new registration, which asks for its identity.
+    if let Some((tmsi, events)) = known {
         let id = amf.add_ue(events.clone());
-        tracing::debug!(peer = %association.peer, amf_ue_ngap_id = id, ran_ue_ngap_id, "service request");
+        tracing::debug!(peer = %association.peer, amf_ue_ngap_id = id, ran_ue_ngap_id, tmsi = format!("{tmsi:08x}"), "returning UE");
         let reconnect = Reconnect {
             amf_ue_ngap_id: id,
             ran_ue_ngap_id,

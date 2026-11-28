@@ -11,13 +11,15 @@
 //! the new K_gNB and the sessions' N2 information.
 //!
 //! A UE that stays in CM-IDLE past its mobile reachable timer (T3512 plus
-//! four minutes, TS 24.501 §5.3.7) is implicitly deregistered.
+//! four minutes, TS 24.501 §5.3.7) without a periodic registration update
+//! is implicitly deregistered.
 
 use std::time::Duration;
 
 use corus_nas::NasMessage;
 use corus_nas::gmm::{GmmBody, GmmMessage, iei};
 use corus_nas::security::header_type;
+use corus_nas::types::SNssai;
 use corus_sbi::multipart::Multipart;
 use http::Method;
 use serde_json::{Value, json};
@@ -42,7 +44,7 @@ const SERVICE_TYPE_SIGNALLING: u8 = 0;
 /// A bitmap of PDU session IDs 0 to 15 (TS 24.501 §9.11.3.44, §9.11.3.57):
 /// the first octet has PSI 0 in bit 1 to PSI 7 in bit 8, the second PSI 8
 /// to 15.
-fn psi_bitmap(v: &[u8]) -> Vec<u8> {
+pub(super) fn psi_bitmap(v: &[u8]) -> Vec<u8> {
     (1u8..16)
         .filter(|psi| {
             let (octet, bit) = (usize::from(psi / 8), psi % 8);
@@ -51,7 +53,7 @@ fn psi_bitmap(v: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-fn to_psi_bitmap(psis: impl IntoIterator<Item = u8>) -> Vec<u8> {
+pub(super) fn to_psi_bitmap(psis: impl IntoIterator<Item = u8>) -> Vec<u8> {
     let mut out = vec![0u8; 2];
     for psi in psis.into_iter().filter(|p| *p < 16) {
         out[usize::from(psi / 8)] |= 1 << (psi % 8);
@@ -59,7 +61,68 @@ fn to_psi_bitmap(psis: impl IntoIterator<Item = u8>) -> Vec<u8> {
     out
 }
 
+/// How a new connection from a UE in CM-IDLE ends.
+pub(super) enum Resumed {
+    /// The UE is in CM-CONNECTED.
+    Connected,
+    /// Back in CM-IDLE: the request was rejected, or the connection lost.
+    Idle,
+    /// Back in CM-IDLE after a registration update: reachable afresh.
+    Updated,
+    /// The UE's registration was rejected: it is deregistered.
+    Deregistered,
+}
+
 impl Ue {
+    /// Handle the initial NAS message of a new connection: a SERVICE
+    /// REQUEST, a REGISTRATION REQUEST for an update ([`super::update`]), or
+    /// a DEREGISTRATION REQUEST. `paged`: the AMF is paging the UE.
+    pub(super) async fn resume(&mut self, paged: bool) -> Resumed {
+        let nas = std::mem::take(&mut self.pending_nas);
+        let outcome = match super::update::cleartext(&nas).map(|m| m.body) {
+            Some(GmmBody::RegistrationRequest { .. }) => self.registration_update(&nas, paged).await,
+            Some(GmmBody::DeregistrationRequestUeOriginating { .. }) => self.idle_deregistration(&nas).await,
+            _ => self
+                .service_request(&nas)
+                .await
+                .map(|connected| if connected { Resumed::Connected } else { Resumed::Idle }),
+        };
+        let resumed = match outcome {
+            Ok(resumed) => resumed,
+            Err(Abort::Gone) => Resumed::Idle,
+            Err(Abort::Release(cause)) => {
+                let _ = self.release(cause).await;
+                Resumed::Idle
+            }
+        };
+        if !matches!(resumed, Resumed::Connected) {
+            self.amf.remove_ue(self.amf_ue_ngap_id);
+        }
+        resumed
+    }
+
+    /// UE-initiated deregistration from CM-IDLE (TS 24.501 §5.5.2.2): the
+    /// UE's sessions are released and its context removed.
+    async fn idle_deregistration(&mut self, nas: &[u8]) -> Step<Resumed> {
+        let Some(GmmMessage {
+            body: GmmBody::DeregistrationRequestUeOriginating {
+                deregistration_type, ..
+            },
+            ..
+        }) = self.uplink(nas)
+        else {
+            tracing::warn!(supi = ?self.supi, "deregistration request not verified; ignored");
+            self.release(cause::normal_release()).await?;
+            return Ok(Resumed::Idle);
+        };
+        match self.deregister(deregistration_type).await {
+            Ok(()) => {}
+            Err(Abort::Release(cause)) => self.release(cause).await?,
+            Err(Abort::Gone) => {}
+        }
+        Ok(Resumed::Deregistered)
+    }
+
     /// Take on a new N2 connection.
     pub(super) fn connect(&mut self, r: Reconnect) {
         self.amf_ue_ngap_id = r.amf_ue_ngap_id;
@@ -78,7 +141,7 @@ impl Ue {
         self.amf.remove_ue(self.amf_ue_ngap_id);
         tracing::info!(supi = ?self.supi, sessions = self.sessions.len(), "CM-IDLE");
         let reachable = Duration::from_secs(self.amf.config.timers.t3512) + MOBILE_REACHABLE_MARGIN;
-        let deadline = tokio::time::Instant::now() + reachable;
+        let mut deadline = tokio::time::Instant::now() + reachable;
         // While paging: when to page again, and how many more times.
         let mut paging: Option<(tokio::time::Instant, u8)> = None;
         loop {
@@ -110,20 +173,14 @@ impl Ue {
             match event {
                 UeEvent::Reconnect(r) => {
                     self.connect(r);
-                    let nas = std::mem::take(&mut self.pending_nas);
-                    match self.service_request(&nas).await {
-                        Ok(true) => return Ok(()),
-                        // Rejected: the UE stays in CM-IDLE.
-                        Ok(false) => {
-                            self.amf.remove_ue(self.amf_ue_ngap_id);
+                    match self.resume(paging.is_some()).await {
+                        Resumed::Connected => return Ok(()),
+                        Resumed::Idle => {}
+                        Resumed::Updated => {
+                            deadline = tokio::time::Instant::now() + reachable;
+                            paging = None;
                         }
-                        Err(Abort::Gone) => {
-                            self.amf.remove_ue(self.amf_ue_ngap_id);
-                        }
-                        Err(Abort::Release(cause)) => {
-                            let _ = self.release(cause).await;
-                            self.amf.remove_ue(self.amf_ue_ngap_id);
-                        }
+                        Resumed::Deregistered => return Err(Abort::Gone),
                     }
                 }
                 UeEvent::N1N2(mut transfer) => {
@@ -230,32 +287,14 @@ impl Ue {
         }
         tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, service_type, "service request");
 
-        // Sessions the UE no longer has are released (TS 24.501 §5.6.1.4).
-        if let Some(status) = ies.get(iei::PDU_SESSION_STATUS) {
-            let ue_has = psi_bitmap(status);
-            let gone: Vec<u8> = self.sessions.keys().copied().filter(|p| !ue_has.contains(p)).collect();
-            for psi in gone {
-                if let Some(session) = self.sessions.remove(&psi) {
-                    let url = format!("{}/release", session.context);
-                    if let Err(e) = self.amf.client.post::<_, Value>(&url, &json!({})).await {
-                        tracing::warn!(supi = ?self.supi, psi, error = %e, "ReleaseSMContext failed");
-                    }
-                }
-            }
-        }
+        self.sync_sessions(ies.get(iei::PDU_SESSION_STATUS)).await;
         // The sessions with uplink data, or all of them for data service.
         let wanted: Vec<u8> = match ies.get(iei::UPLINK_DATA_STATUS) {
             Some(status) => psi_bitmap(status),
             None if service_type == SERVICE_TYPE_SIGNALLING => Vec::new(),
             None => self.sessions.keys().copied().collect(),
         };
-        let mut setup = Vec::new();
-        for psi in wanted {
-            if let Some(transfer) = self.activate_session(psi).await {
-                let s_nssai = self.sessions[&psi].s_nssai;
-                setup.push((psi, s_nssai, transfer));
-            }
-        }
+        let (setup, _) = self.activate_sessions(wanted).await;
 
         let mut accept = GmmMessage::new(GmmBody::ServiceAccept);
         accept
@@ -264,7 +303,46 @@ impl Ue {
             .expect("defined");
         let accept = accept.encode().expect("encodes");
         let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
-        let context = self.security.as_ref().expect("checked above");
+        self.context_setup(nas, setup).await?;
+        Ok(true)
+    }
+
+    /// Release the sessions the UE no longer has: those missing from its
+    /// PDU session status (TS 24.501 §5.6.1.4, §5.5.1.3.4).
+    pub(super) async fn sync_sessions(&mut self, status: Option<&[u8]>) {
+        let Some(status) = status else { return };
+        let ue_has = psi_bitmap(status);
+        let gone: Vec<u8> = self.sessions.keys().copied().filter(|p| !ue_has.contains(p)).collect();
+        for psi in gone {
+            if let Some(session) = self.sessions.remove(&psi) {
+                tracing::info!(supi = ?self.supi, psi, "session the UE no longer has; released");
+                let url = format!("{}/release", session.context);
+                if let Err(e) = self.amf.client.post::<_, Value>(&url, &json!({})).await {
+                    tracing::warn!(supi = ?self.supi, psi, error = %e, "ReleaseSMContext failed");
+                }
+            }
+        }
+    }
+
+    /// Ask the SMF to set these sessions' user plane up: the N2 setup
+    /// information of those it could, and the IDs of those it could not.
+    pub(super) async fn activate_sessions(&mut self, psis: Vec<u8>) -> (Vec<(u8, SNssai, Vec<u8>)>, Vec<u8>) {
+        let mut setup = Vec::new();
+        let mut failed = Vec::new();
+        for psi in psis {
+            match self.activate_session(psi).await {
+                Some(transfer) => setup.push((psi, self.sessions[&psi].s_nssai, transfer)),
+                None => failed.push(psi),
+            }
+        }
+        (setup, failed)
+    }
+
+    /// INITIAL CONTEXT SETUP REQUEST with a NAS message (the accept) and the
+    /// sessions' user plane, then wait for the gNB's answer: the UE is in
+    /// CM-CONNECTED.
+    pub(super) async fn context_setup(&mut self, nas: Vec<u8>, setup: Vec<(u8, SNssai, Vec<u8>)>) -> Step<()> {
+        let context = self.security.as_ref().ok_or(Abort::Release(cause::unspecified()))?;
         let allowed = self.allowed_nssai();
         let ue_ambr = self
             .subscription
@@ -280,7 +358,7 @@ impl Ue {
                 ue_security_capability: self.ue_security_capability.as_ref().expect("registered"),
                 kgnb: context.kgnb(),
                 nas,
-                sessions: setup.iter().map(|(p, s, t)| (*p, *s, t.clone())).collect(),
+                sessions: setup,
                 ue_ambr,
             },
         );
@@ -309,11 +387,10 @@ impl Ue {
                         sessions = setup.len(),
                         "CM-CONNECTED"
                     );
-                    self.session_setup_response(setup, failed).await?;
-                    return Ok(true);
+                    return self.session_setup_response(setup, failed).await;
                 }
                 Ok(Some(other)) => {
-                    tracing::debug!(event = ?std::mem::discriminant(&other), "ignored during service request")
+                    tracing::debug!(event = ?std::mem::discriminant(&other), "ignored during context setup")
                 }
             }
         }

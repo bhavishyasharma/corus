@@ -610,3 +610,295 @@ async fn paging_on_downlink_data() {
     let sessions = find_ie!(ics.protocol_i_es, C::Id_PDUSessionResourceSetupListCxtReq).unwrap();
     assert_eq!(sessions.0[0].pdu_session_id.0, 1);
 }
+
+/// REGISTRATION REQUEST for an update (TS 24.501 §8.2.6) with the UE's
+/// 5G-GUTI, integrity protected, the non-cleartext IEs in a ciphered NAS
+/// message container (§4.4.6).
+fn registration_update(
+    ue: &mut Ue,
+    guti: &corus_nas::types::Guti,
+    kind: u8,
+    follow_on_request: bool,
+    session_status: &[u8],
+    uplink_data: Option<&[u8]>,
+) -> Vec<u8> {
+    use corus_nas::gmm::RegistrationType;
+    let body = GmmBody::RegistrationRequest {
+        registration_type: RegistrationType {
+            follow_on_request,
+            kind,
+        },
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        mobile_identity: MobileIdentity::Guti(guti.clone()),
+    };
+    let capability = ue_security_capability().encode();
+    let mut full = GmmMessage::new(body.clone());
+    full.ies.set(iei::UE_SECURITY_CAPABILITY, capability.clone()).unwrap();
+    full.ies.set(iei::PDU_SESSION_STATUS, session_status.to_vec()).unwrap();
+    if let Some(status) = uplink_data {
+        full.ies.set(iei::UPLINK_DATA_STATUS, status.to_vec()).unwrap();
+    }
+    let mut container = full.encode().unwrap();
+    let keys = ue.keys.as_ref().unwrap();
+    keys.ciphering
+        .apply(&keys.k_nas_enc, ue.ul_count, 1, Direction::Uplink, &mut container)
+        .unwrap();
+    let mut outer = GmmMessage::new(body);
+    outer.ies.set(iei::UE_SECURITY_CAPABILITY, capability).unwrap();
+    outer.ies.set(iei::NAS_MESSAGE_CONTAINER, container).unwrap();
+    ue.protect(header_type::INTEGRITY_PROTECTED, &outer)
+}
+
+const PERIODIC: u8 = 3;
+const MOBILITY: u8 = 2;
+const SESSION_1: [u8; 2] = [0b10, 0];
+
+/// A periodic registration update from CM-IDLE: the AMF keeps the UE's
+/// context and session, accepts without a new 5G-GUTI, and releases the
+/// connection; a later Service Request still finds the UE.
+#[tokio::test]
+async fn periodic_registration_update_keeps_the_context() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, upf).await;
+
+    let nas = registration_update(&mut ue, &guti, PERIODIC, false, &SESSION_1, None);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let dl = gnb.downlink().await;
+    assert!(
+        dl.kgnb.is_none(),
+        "nothing to set up: the accept goes in downlink NAS transport"
+    );
+    let accept = ue.read(&dl.nas);
+    assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
+    assert_eq!(accept.ies.get(iei::GUTI), None, "the 5G-GUTI is kept");
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&SESSION_1[..]));
+    assert!(accept.ies.get(iei::T3512).is_some());
+    assert!(accept.ies.get(iei::TAI_LIST).is_some());
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(dl.amf_ue_ngap_id, RAN_ID + 1).await;
+    assert_eq!(smf.session_count(), 1);
+    assert_eq!(last_far_action(upf), Some(apply_action::BUFF | apply_action::NOCP));
+
+    // Still known: a Service Request brings the session back.
+    let s_tmsi = STmsi {
+        amf_set_id: guti.amf_set_id,
+        amf_pointer: guti.amf_pointer,
+        tmsi: guti.tmsi,
+    };
+    let nas = service_request(&mut ue, s_tmsi, 1);
+    gnb.initial_ue_message(RAN_ID + 2, nas).await;
+    let ics = gnb.downlink().await;
+    assert!(ics.kgnb.is_some());
+    assert_eq!(ue.read(&ics.nas).body, GmmBody::ServiceAccept);
+}
+
+/// A mobility registration update with uplink data: the accept goes in an
+/// INITIAL CONTEXT SETUP REQUEST with the session's user plane, and K_gNB
+/// from the request's uplink COUNT.
+#[tokio::test]
+async fn mobility_registration_update_with_uplink_data() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, upf).await;
+
+    let count = ue.ul_count;
+    let nas = registration_update(&mut ue, &guti, MOBILITY, false, &SESSION_1, Some(&SESSION_1));
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_InitialContextSetup(ics),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected an initial context setup request")
+    };
+    use InitialContextSetupRequestProtocolIEs_EntryValue as C;
+    let kgnb = find_ie!(ics.protocol_i_es, C::Id_SecurityKey)
+        .unwrap()
+        .0
+        .clone()
+        .into_vec();
+    assert_eq!(kgnb, corus_crypto::kdf::kgnb(&ue.kamf.unwrap(), count).to_vec());
+    let accept = ue.read(&find_ie!(ics.protocol_i_es, C::Id_NAS_PDU).unwrap().0);
+    assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&SESSION_1[..]));
+    assert_eq!(
+        accept.ies.get(iei::PDU_SESSION_REACTIVATION_RESULT),
+        None,
+        "the session was set up"
+    );
+    let sessions = find_ie!(ics.protocol_i_es, C::Id_PDUSessionResourceSetupListCxtReq).unwrap();
+    assert_eq!(sessions.0.len(), 1);
+    assert_eq!(sessions.0[0].pdu_session_id.0, 1);
+}
+
+/// A registration update without a session the AMF has: the AMF releases it
+/// at the SMF and tells the UE it has none.
+#[tokio::test]
+async fn registration_update_releases_sessions_the_ue_lost() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, upf).await;
+
+    let nas = registration_update(&mut ue, &guti, PERIODIC, false, &[0, 0], None);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let dl = gnb.downlink().await;
+    let accept = ue.read(&dl.nas);
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&[0u8, 0][..]));
+    gnb.expect_release().await;
+    until("the session released", || smf.session_count() == 0).await;
+}
+
+/// A registration update that does not verify (here, unprotected): the AMF
+/// authenticates the UE again in place, and keeps its session.
+#[tokio::test]
+async fn unverified_registration_update_authenticates_again() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, upf).await;
+
+    let mut request = GmmMessage::new(GmmBody::RegistrationRequest {
+        registration_type: corus_nas::gmm::RegistrationType {
+            follow_on_request: false,
+            kind: PERIODIC,
+        },
+        ngksi: Ngksi::NO_KEY,
+        mobile_identity: MobileIdentity::Guti(guti.clone()),
+    });
+    request
+        .ies
+        .set(iei::UE_SECURITY_CAPABILITY, ue_security_capability().encode())
+        .unwrap();
+    gnb.initial_ue_message(RAN_ID + 1, request.encode().unwrap()).await;
+
+    let dl = gnb.downlink().await;
+    let id = dl.amf_ue_ngap_id;
+    let auth = ue.read(&dl.nas);
+    let GmmBody::AuthenticationRequest { ngksi, .. } = &auth.body else {
+        panic!("expected an authentication request, got {auth:?}")
+    };
+    assert_eq!(ngksi.ksi, 1, "a key set the UE is not using (TS 24.501 §5.4.1.3.2)");
+    let answer = ue.authenticate(&auth);
+    gnb.uplink_nas(id, RAN_ID + 1, answer.encode().unwrap()).await;
+    // A new NAS security context: COUNTs start again.
+    (ue.ul_count, ue.dl_count) = (0, 0);
+    let smc = ue.read(&gnb.downlink().await.nas);
+    let GmmBody::SecurityModeCommand { ngksi, .. } = &smc.body else {
+        panic!("expected a security mode command, got {smc:?}")
+    };
+    assert_eq!(ngksi.ksi, 1);
+    let mut full = request.clone();
+    full.ies.set(iei::PDU_SESSION_STATUS, SESSION_1.to_vec()).unwrap();
+    let mut complete = GmmMessage::new(GmmBody::SecurityModeComplete);
+    complete
+        .ies
+        .set(iei::NAS_MESSAGE_CONTAINER, full.encode().unwrap())
+        .unwrap();
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED_NEW_CONTEXT, &complete);
+    gnb.uplink_nas(id, RAN_ID + 1, nas).await;
+
+    let accept = ue.read(&gnb.downlink().await.nas);
+    assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&SESSION_1[..]));
+    gnb.expect_release().await;
+    assert_eq!(smf.session_count(), 1);
+}
+
+/// A registration update with a 5G-GUTI this AMF does not know: handled as
+/// a new registration, which asks for the UE's identity.
+#[tokio::test]
+async fn registration_update_from_an_unknown_ue() {
+    let core = Core::start_with_smf().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (_, accept) = register(&mut gnb, &mut ue).await;
+    let MobileIdentity::Guti(mut guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    guti.tmsi ^= 0xffff;
+    let request = GmmMessage::new(GmmBody::RegistrationRequest {
+        registration_type: corus_nas::gmm::RegistrationType {
+            follow_on_request: false,
+            kind: MOBILITY,
+        },
+        ngksi: Ngksi::NO_KEY,
+        mobile_identity: MobileIdentity::Guti(guti),
+    });
+    gnb.initial_ue_message(RAN_ID + 1, request.encode().unwrap()).await;
+    let identity = GmmMessage::decode(&gnb.downlink().await.nas).unwrap();
+    assert!(
+        matches!(identity.body, GmmBody::IdentityRequest { identity_type: 1 }),
+        "{identity:?}"
+    );
+}
+
+/// A mobility registration update in CM-CONNECTED (as after a handover):
+/// accepted in downlink NAS transport, with the connection kept.
+#[tokio::test]
+async fn registration_update_in_cm_connected() {
+    let core = Core::start_with_smf().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    let mut request = GmmMessage::new(GmmBody::RegistrationRequest {
+        registration_type: corus_nas::gmm::RegistrationType {
+            follow_on_request: false,
+            kind: MOBILITY,
+        },
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        mobile_identity: MobileIdentity::Guti(guti),
+    });
+    request.ies.set(iei::PDU_SESSION_STATUS, vec![0, 0]).unwrap();
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &request);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    let dl = gnb.downlink().await;
+    assert_eq!(dl.amf_ue_ngap_id, amf_id, "on the same connection");
+    let accept = ue.read(&dl.nas);
+    assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&[0u8, 0][..]));
+}
+
+/// DEREGISTRATION REQUEST from CM-IDLE, the initial NAS message of a new
+/// connection: routed to the UE by its 5G-GUTI, which releases its sessions.
+#[tokio::test]
+async fn deregistration_from_cm_idle() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, upf).await;
+
+    let dereg = GmmMessage::new(GmmBody::DeregistrationRequestUeOriginating {
+        deregistration_type: 0x01,
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        mobile_identity: MobileIdentity::Guti(guti),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED, &dereg);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let accept = ue.read(&gnb.downlink().await.nas);
+    assert_eq!(accept.body, GmmBody::DeregistrationAcceptUeOriginating);
+    gnb.expect_release().await;
+    until("the session released", || smf.session_count() == 0).await;
+}

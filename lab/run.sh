@@ -4,7 +4,9 @@
 # registers, opens a PDU session, pings the data network host through the
 # UPF, goes to CM-IDLE when the gNB releases it, comes back with a Service
 # Request for the next ping, goes idle again and is paged when the data
-# network host pings it, and deregisters.
+# network host pings it, goes idle once more and makes a periodic
+# registration update when T3512 (20 s in lab/conf/amf.toml) expires, pings
+# again with its context kept, and deregisters.
 #   limactl shell corus -- sudo "$PWD/lab/run.sh"
 set -u
 LAB=$(cd "$(dirname "$0")" && pwd)
@@ -79,14 +81,35 @@ if [ -n "${LAB_FLOOD:-}" ]; then
   ip netns exec dn ping -f -c 1000 -s 1400 -W 1 "$UE_IP" 2>&1 | tail -2
 fi
 
+# Periodic registration update: idle again until the UE's T3512 expires.
+# The AMF keeps its context, so the next ping needs only a Service Request.
+# Stray uplink traffic may bring the UE back meanwhile (UERANSIM's gNB has
+# no inactivity timer), so release it again whenever it reconnects.
+release() {
+  UE_ID=$(ip netns exec ran "$U/build/nr-cli" "$GNB" -e ue-list | sed -n 's/.*ue-id: *\([0-9]*\).*/\1/p' | head -1)
+  ip netns exec ran "$U/build/nr-cli" "$GNB" -e "ue-release ${UE_ID:-1}" >> "$RUN/cli.log" 2>&1
+}
+sleep 1; release; CONNECTED=$(grep -c "CM-CONNECTED" "$RUN/amf.log")
+for _ in $(seq 600); do
+  grep -q "registration updated" "$RUN/amf.log" && break
+  if [ "$(grep -c "CM-CONNECTED" "$RUN/amf.log")" -gt "$CONNECTED" ]; then
+    release; CONNECTED=$(grep -c "CM-CONNECTED" "$RUN/amf.log")
+  fi
+  sleep 0.1
+done
+ip netns exec ran ping -I uesimtun0 -c 3 -W 3 10.201.0.2 > "$RUN/ping-updated.log" 2>&1
+PING_UPDATED=$?
+cat "$RUN/ping-updated.log"
+
 ip netns exec ran "$U/build/nr-cli" $SUPI -e "deregister normal" >> "$RUN/cli.log" 2>&1
 sleep 2
 
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
-if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && strip "$RUN/amf.log" | grep -q "paging" \
+if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_UPDATED -eq 0 ] \
+   && strip "$RUN/amf.log" | grep -q "registration updated" && strip "$RUN/amf.log" | grep -q "paging" \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, went idle, came back with a Service Request, pinged again, was paged for downlink data, and deregistered (logs in $LOG)"
+  echo "PASS: the UE registered, pinged the data network through the UPF, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, and deregistered (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

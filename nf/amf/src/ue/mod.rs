@@ -2,7 +2,7 @@
 //! with 5G-AKA through the AUSF (TS 33.501 §6.1.3.2) and NAS security mode
 //! control (TS 24.501 §5.4.2), then the registered UE's NAS messages, until
 //! deregistration. In between, the UE may go to CM-IDLE and come back with a
-//! Service Request ([`idle`]).
+//! Service Request ([`idle`]), and update its registration ([`update`]).
 //!
 //! The procedures read as sequential code: each NAS exchange sends a message
 //! and waits for the answer, retransmitting on T3560 or T3550 expiry.
@@ -11,6 +11,7 @@ mod idle;
 pub mod security;
 mod sessions;
 pub mod subscription;
+mod update;
 
 pub use sessions::N1N2;
 
@@ -203,17 +204,18 @@ impl Ue {
         else {
             unreachable!("checked by initial_registration_request")
         };
+        let kind = registration_type.kind;
         tracing::info!(
             amf_ue_ngap_id = self.amf_ue_ngap_id,
-            registration_type = registration_type.kind,
+            registration_type = kind,
             "registration request"
         );
         self.take_registration_ies(&request);
 
         let suci = match mobile_identity {
             MobileIdentity::Suci(suci) => suci.to_suci_string(),
-            // A 5G-GUTI from an earlier registration: this AMF keeps no
-            // contexts across registrations, so ask for the SUCI.
+            // A 5G-GUTI this AMF has no context for (one it has goes to
+            // that UE's task): ask for the SUCI.
             _ => self.identify().await?,
         };
         if self.ue_security_capability.is_none() {
@@ -222,15 +224,15 @@ impl Ue {
             return Err(Abort::Release(cause::unspecified()));
         }
 
-        let kseaf = self.authenticate(&suci).await?;
-        self.security_mode(kseaf).await?;
+        let (ksi, kseaf) = self.authenticate(&suci).await?;
+        self.security_mode(ksi, kseaf).await?;
         self.fetch_subscription().await?;
         if self.allowed_nssai().is_empty() {
             tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "no subscribed slice is served");
             self.reject_registration(gmm_cause::NO_NETWORK_SLICES_AVAILABLE).await?;
             return Err(Abort::Release(cause::unspecified()));
         }
-        self.accept_registration().await
+        self.accept_registration(kind).await
     }
 
     /// The initial NAS message must be a REGISTRATION REQUEST. One that is
@@ -291,18 +293,20 @@ impl Ue {
         }
     }
 
-    /// 5G-AKA (TS 33.501 §6.1.3.2): returns K_SEAF.
-    async fn authenticate(&mut self, suci: &str) -> Step<[u8; 32]> {
+    /// 5G-AKA (TS 33.501 §6.1.3.2): returns the new key set's ngKSI, one
+    /// the UE is not using (TS 24.501 §5.4.1.3.2), and K_SEAF.
+    async fn authenticate(&mut self, supi_or_suci: &str) -> Step<(u8, [u8; 32])> {
+        let ksi = self.security.as_ref().map_or(0, |c| (c.ngksi + 1) % 7);
         let serving_network_name = self.amf.serving_network_name();
         let mut resync: Option<Value> = None;
         for _ in 0..2 {
-            let ctx = self.amf.ausf_authenticate(suci, &serving_network_name, resync.take()).await.map_err(|e| {
+            let ctx = self.amf.ausf_authenticate(supi_or_suci, &serving_network_name, resync.take()).await.map_err(|e| {
                 tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "authentication at the AUSF failed");
                 Abort::Release(cause::authentication_failure())
             })?;
 
             let mut request = GmmMessage::new(GmmBody::AuthenticationRequest {
-                ngksi: Ngksi { mapped: false, ksi: 0 },
+                ngksi: Ngksi { mapped: false, ksi },
                 abba: kdf::ABBA_INITIAL.to_vec(),
             });
             request.ies.set(iei::RAND, ctx.rand.to_vec()).expect("RAND fits");
@@ -324,7 +328,7 @@ impl Ue {
                             tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, %supi, "authenticated");
                             self.amf.add_supi(&supi, self.events_tx.clone());
                             self.supi = Some(supi);
-                            Ok(kseaf)
+                            Ok((ksi, kseaf))
                         }
                         Err(e) => {
                             tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "AUSF rejected the response");
@@ -367,8 +371,8 @@ impl Ue {
 
     /// NAS security mode control (TS 24.501 §5.4.2): select algorithms,
     /// take the new context into use and, with the UE's SECURITY MODE
-    /// COMPLETE, its full REGISTRATION REQUEST.
-    async fn security_mode(&mut self, kseaf: [u8; 32]) -> Step<()> {
+    /// COMPLETE, its full REGISTRATION REQUEST, which is returned.
+    async fn security_mode(&mut self, ksi: u8, kseaf: [u8; 32]) -> Step<Option<GmmMessage>> {
         let capability = self.ue_security_capability.clone().expect("checked before");
         let Some((integrity, ciphering)) = self.amf.algorithms.select(&capability) else {
             tracing::warn!(
@@ -382,14 +386,14 @@ impl Ue {
         let supi = self.supi.clone().expect("authenticated");
         let supi_digits = supi.strip_prefix("imsi-").unwrap_or(&supi);
         let kamf = kdf::kamf(&kseaf, supi_digits, &kdf::ABBA_INITIAL);
-        self.security = Some(SecurityContext::new(0, kamf, integrity, ciphering));
+        self.security = Some(SecurityContext::new(ksi, kamf, integrity, ciphering));
 
         let mut command = GmmMessage::new(GmmBody::SecurityModeCommand {
             algorithms: NasSecurityAlgorithms {
                 ciphering: ciphering as u8,
                 integrity: integrity as u8,
             },
-            ngksi: Ngksi { mapped: false, ksi: 0 },
+            ngksi: Ngksi { mapped: false, ksi },
             replayed_ue_security_capability: capability,
         });
         command.ies.set(iei::IMEISV_REQUEST, vec![0x01]).expect("defined");
@@ -408,11 +412,13 @@ impl Ue {
             .await?;
         match answer.body {
             GmmBody::SecurityModeComplete => {
-                if let Some(container) = answer.ies.get(iei::NAS_MESSAGE_CONTAINER)
-                    && let Ok(full) = GmmMessage::decode(container)
-                    && matches!(full.body, GmmBody::RegistrationRequest { .. })
-                {
-                    self.take_registration_ies(&full);
+                let full = answer
+                    .ies
+                    .get(iei::NAS_MESSAGE_CONTAINER)
+                    .and_then(|c| GmmMessage::decode(c).ok())
+                    .filter(|m| matches!(m.body, GmmBody::RegistrationRequest { .. }));
+                if let Some(full) = &full {
+                    self.take_registration_ies(full);
                 }
                 tracing::info!(
                     amf_ue_ngap_id = self.amf_ue_ngap_id,
@@ -420,7 +426,7 @@ impl Ue {
                     ?ciphering,
                     "NAS security established"
                 );
-                Ok(())
+                Ok(full)
             }
             GmmBody::SecurityModeReject { cause } => {
                 tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, cause, "security mode rejected");
@@ -432,8 +438,10 @@ impl Ue {
 
     /// REGISTRATION ACCEPT in INITIAL CONTEXT SETUP REQUEST, then wait for
     /// REGISTRATION COMPLETE (the accept carries a new 5G-GUTI), retransmitting
-    /// the accept on T3550 expiry.
-    async fn accept_registration(&mut self) -> Step<()> {
+    /// the accept on T3550 expiry. A UE that asked for a registration
+    /// update (with a 5G-GUTI this AMF had no context for) learns that it
+    /// has no PDU sessions.
+    async fn accept_registration(&mut self, kind: u8) -> Step<()> {
         let amf = self.amf.clone();
         let guti = Guti {
             plmn: amf.config.guami.plmn(),
@@ -444,30 +452,13 @@ impl Ue {
         };
         self.guti = Some(guti.clone());
         let allowed = self.allowed_nssai();
-
-        let mut accept = GmmMessage::new(GmmBody::RegistrationAccept {
-            // 3GPP access, SMS over NAS not allowed (TS 24.501 §9.11.3.6).
-            result: vec![0x01],
-        });
-        accept
-            .ies
-            .set(iei::GUTI, MobileIdentity::Guti(guti.clone()).encode().expect("encodes"))
-            .expect("defined");
-        accept
-            .ies
-            .set(iei::TAI_LIST, self.tai_list().encode().expect("encodes"))
-            .expect("defined");
-        accept
-            .ies
-            .set(iei::ALLOWED_NSSAI, Nssai(allowed.clone()).encode())
-            .expect("defined");
-        accept
-            .ies
-            .set(
-                iei::T3512,
-                vec![corus_nas::types::GprsTimer3::from_seconds(amf.config.timers.t3512).octet()],
-            )
-            .expect("defined");
+        let mut accept = self.registration_accept(Some(&guti));
+        if kind != corus_nas::gmm::RegistrationType::INITIAL {
+            accept
+                .ies
+                .set(iei::PDU_SESSION_STATUS, idle::to_psi_bitmap([]))
+                .expect("defined");
+        }
         let accept = accept.encode().expect("encodes");
 
         let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
@@ -535,6 +526,45 @@ impl Ue {
                 },
             }
         }
+    }
+
+    /// REGISTRATION ACCEPT: a new 5G-GUTI if given, else (for an update)
+    /// the UE's PDU sessions; the TAI list, the Allowed NSSAI and T3512.
+    fn registration_accept(&self, guti: Option<&Guti>) -> GmmMessage {
+        let mut accept = GmmMessage::new(GmmBody::RegistrationAccept {
+            // 3GPP access, SMS over NAS not allowed (TS 24.501 §9.11.3.6).
+            result: vec![0x01],
+        });
+        if let Some(guti) = guti {
+            accept
+                .ies
+                .set(iei::GUTI, MobileIdentity::Guti(guti.clone()).encode().expect("encodes"))
+                .expect("defined");
+        } else {
+            accept
+                .ies
+                .set(
+                    iei::PDU_SESSION_STATUS,
+                    idle::to_psi_bitmap(self.sessions.keys().copied()),
+                )
+                .expect("defined");
+        }
+        accept
+            .ies
+            .set(iei::TAI_LIST, self.tai_list().encode().expect("encodes"))
+            .expect("defined");
+        accept
+            .ies
+            .set(iei::ALLOWED_NSSAI, Nssai(self.allowed_nssai()).encode())
+            .expect("defined");
+        accept
+            .ies
+            .set(
+                iei::T3512,
+                vec![corus_nas::types::GprsTimer3::from_seconds(self.amf.config.timers.t3512).octet()],
+            )
+            .expect("defined");
+        accept
     }
 
     /// The UE's subscription from the UDM. Without a UDM to ask, the AMF
@@ -643,9 +673,10 @@ impl Ue {
                     self.deactivate_sessions().await;
                     self.amf.remove_ue(self.amf_ue_ngap_id);
                     self.connect(r);
-                    let nas = std::mem::take(&mut self.pending_nas);
-                    if !self.service_request(&nas).await? {
-                        return Ok(Leave::Idle);
+                    match self.resume(false).await {
+                        idle::Resumed::Connected => {}
+                        idle::Resumed::Idle | idle::Resumed::Updated => return Ok(Leave::Idle),
+                        idle::Resumed::Deregistered => return Err(Abort::Gone),
                     }
                 }
                 Some(UeEvent::InitialContextSetupResponse { .. } | UeEvent::InitialContextSetupFailure) => {}
@@ -656,6 +687,10 @@ impl Ue {
                 Some(UeEvent::SessionReleaseResponse(released)) => self.session_release_response(released).await?,
                 Some(UeEvent::Uplink(octets)) => {
                     let Some(message) = self.uplink(&octets) else { continue };
+                    if matches!(message.body, GmmBody::RegistrationRequest { .. }) {
+                        self.connected_update(message).await?;
+                        continue;
+                    }
                     match message.body {
                         GmmBody::DeregistrationRequestUeOriginating {
                             deregistration_type, ..

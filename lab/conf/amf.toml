@@ -17,3 +17,7 @@ bind = "10.200.0.1:38412"
 
 [nrf]
 api-root = "http://127.0.0.1:7777"
+
+[timers]
+# Short, so the lab sees the UE's periodic registration update.
+t3512 = 20

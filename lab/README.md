@@ -26,7 +26,10 @@ XDP programs). The UE registers, opens a PDU session, pings 10.201.0.2
 through `uesimtun0` and the UPF, goes to CM-IDLE when the gNB releases it
 (`nr-cli ... ue-release`), comes back with a Service Request when it pings
 again, goes idle again and is paged when the data network host pings it,
-and deregisters. The UPF holds the downlink packets for the idle UE, so
+goes idle once more until its T3512 (20 s in `lab/conf/amf.toml`) expires
+and it makes a periodic registration update, pings again, and deregisters.
+UERANSIM sends that update with ngKSI "no key available", so the AMF
+authenticates it again (with a new ngKSI) and keeps its sessions. The UPF holds the downlink packets for the idle UE, so
 the paged ping loses none; the first uplink ping after idle is lost in
 UERANSIM's UE, which does not send it while it sets up the connection. It prints PASS or FAIL; logs are in
 `lab/out/logs`.

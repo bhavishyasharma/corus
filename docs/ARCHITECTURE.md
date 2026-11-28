@@ -42,7 +42,11 @@ default DNN, Session-AMBR and default QoS), subscriber provisioning through
 sessions, a Service Request brings the user plane back (TS 23.502 §4.2.6,
 §4.2.3.2), and downlink data for an idle UE has the UPF report it, the SMF
 ask the AMF to reach the UE, and the AMF page it (§4.2.3.3), the UPF
-holding the packets until the UE is back. The UPF reports each session's
+holding the packets until the UE is back. Mobility and periodic
+registration updates (TS 23.502 §4.2.2.2.2) go to the UE's existing
+context, keeping its sessions, and a UE whose request does not verify is
+authenticated again in place; a UE that does not update before its mobile
+reachable timer runs out is implicitly deregistered. The UPF reports each session's
 traffic to the SMF (a volume URR, periodically and when the session ends)
 and enforces its Session-AMBR (the QER's MBR).
 
