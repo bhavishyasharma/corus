@@ -11,19 +11,27 @@ brew install lima container
 container system start
 
 lab/vm.sh       # once: create the VM, install PostgreSQL, build UERANSIM
-lab/build.sh    # after each change: build the corus binaries
-limactl shell corus -- "$PWD/lab/run.sh"
+lab/build.sh    # after each change: build corus and the UPF's eBPF programs
+limactl shell corus -- sudo "$PWD/lab/run.sh"
 ```
 
-`run.sh` provisions the UE (UERANSIM's sample key and OPc), starts the NRF,
-UDR (PostgreSQL), UDM, AUSF and AMF, then the gNB and the UE, deregisters the
-UE with `nr-cli`, and stops everything. It prints PASS when the UE registered
-and deregistered; logs are in `lab/out/logs`.
+`build.sh` builds in a builder image (`lab/Containerfile`: stable Rust, a
+pinned nightly and `bpf-linker`), made the first time it runs.
 
-The UE then asks for a PDU session, which the AMF returns with 5GMM cause
-#90 until there is an SMF.
+`run.sh` sets up two network namespaces (`lab/netns.sh`): `ran`, with the
+gNB and the UE at 10.200.0.2, and `dn`, a data network host at 10.201.0.2.
+The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, SMF,
+AMF (N2 on 10.200.0.1) and the UPF (N3 on veth-ran, N6 on veth-dn, with its
+XDP programs). The UE registers, opens a PDU session, pings 10.201.0.2
+through `uesimtun0` and the UPF, and deregisters. It prints PASS or FAIL;
+logs are in `lab/out/logs`.
+
+`limactl shell corus -- sudo "$PWD/lab/upf-datapath.sh"` tests the UPF alone:
+it creates a session over PFCP and sends hand-made GTP-U through it.
 
 On Linux with SCTP, install PostgreSQL and UERANSIM as `vm.sh` does, then
-`cargo build --release` and `CORUS_BIN=target/release lab/run.sh`.
+build the eBPF programs as `lab/build.sh` does, `cargo build --release`,
+and run `CORUS_BIN=target/release lab/run.sh` as root (the UPF's object path
+is in `lab/conf/upf.toml`).
 
 `limactl stop corus` stops the VM; `limactl delete corus` removes it.

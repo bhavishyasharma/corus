@@ -1,1 +1,93 @@
-//! User Plane Function.
+//! User Plane Function (TS 23.501 §6.2.3).
+//!
+//! The control plane ([`n4`], [`session`]) turns the SMF's PFCP sessions
+//! into forwarding rules in a [`datapath::Datapath`]. On Linux the datapath
+//! is a pair of XDP programs ([`ebpf`], built from nf/upf/ebpf): on N3 they
+//! remove GTP-U from uplink packets and hand them to the kernel to route to
+//! N6; on N6 they put GTP-U on downlink packets to UEs and send them to the
+//! gNB. IPv4 PDU sessions with one QoS flow; no QoS enforcement, usage
+//! reporting or buffering yet.
+
+pub mod config;
+pub mod datapath;
+#[cfg(target_os = "linux")]
+pub mod ebpf;
+pub mod n4;
+pub mod session;
+
+use std::future::Future;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use anyhow::Context;
+use corus_pfcp::ies::NodeId;
+use tokio::net::UdpSocket;
+
+pub use config::Config;
+use config::DatapathConfig;
+use datapath::Datapath;
+use session::Sessions;
+
+/// The datapath the configuration asks for.
+pub fn datapath(config: &Config) -> anyhow::Result<Arc<dyn Datapath>> {
+    match &config.datapath {
+        DatapathConfig::None => {
+            tracing::warn!("no datapath: sessions are kept, packets are not forwarded");
+            Ok(Arc::new(datapath::Memory::default()))
+        }
+        #[cfg(target_os = "linux")]
+        DatapathConfig::Ebpf { object, skb_mode } => Ok(Arc::new(ebpf::Ebpf::load(
+            object,
+            &config.n3.interface,
+            &config.n6.interface,
+            *skb_mode,
+        )?)),
+        #[cfg(not(target_os = "linux"))]
+        DatapathConfig::Ebpf { .. } => anyhow::bail!("the eBPF datapath needs Linux"),
+    }
+}
+
+/// Serve N4 on `socket` with `datapath` until `shutdown` completes.
+pub async fn serve<F>(
+    config: &Config,
+    socket: UdpSocket,
+    datapath: Arc<dyn Datapath>,
+    shutdown: F,
+) -> anyhow::Result<Arc<Sessions>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let node_id = match socket.local_addr()?.ip() {
+        IpAddr::V4(a) if !a.is_unspecified() => NodeId::Ipv4(a),
+        _ => NodeId::Ipv4(config.n3.address),
+    };
+    let sessions = Arc::new(Sessions::new(node_id.clone(), config.n3.address, datapath));
+    tracing::info!(addr = %socket.local_addr()?, n3 = %config.n3.address, "UPF serving N4");
+    let server = tokio::spawn(n4::serve(socket, node_id, sessions.clone()));
+    tokio::spawn(async move {
+        shutdown.await;
+        server.abort();
+    });
+    Ok(sessions)
+}
+
+/// Run the UPF until `shutdown` completes.
+pub async fn run<F>(config: Config, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let datapath = datapath(&config)?;
+    let socket = UdpSocket::bind(config.n4.bind)
+        .await
+        .with_context(|| format!("binding {}", config.n4.bind))?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    serve(&config, socket, datapath.clone(), async {
+        let _ = stop_rx.await;
+    })
+    .await?;
+    shutdown.await;
+    let _ = stop_tx.send(());
+    let [ul, dl, dropped] = datapath.counters();
+    tracing::info!(uplink = ul, downlink = dl, dropped, "UPF stopped");
+    Ok(())
+}

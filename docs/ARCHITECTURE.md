@@ -113,28 +113,31 @@ The UPF forwards packets in the kernel with eBPF from the start. There is no
 userspace datapath.
 
 - **Control side (`nf/upf`):** the PFCP server (N4) and the session table. It
-  turns PDRs, FARs, QERs and URRs into entries in eBPF maps, and reads usage
-  counters back for usage reports. It loads and attaches the programs with
-  `aya`.
-- **Datapath (`nf/upf/ebpf`):** eBPF programs written in Rust with
-  `aya-ebpf`.
-  - Uplink: an XDP program on the N3 interface matches GTP-U by TEID, removes
-    the GTP-U/UDP/IP header and redirects the inner packet to N6.
-  - Downlink: an XDP program on the N6 interface matches the UE IP address,
-    adds the GTP-U/UDP/IP header and redirects the packet to N3.
-  - Maps: PDRs keyed by TEID (uplink) and UE IP (downlink), FARs, QERs
-    (token-bucket rate limits), and per-CPU URR counters.
+  turns PDRs, FARs and QERs into entries in eBPF maps, resolves the next hop
+  to each gNB, and loads and attaches the programs with `aya`. See
+  [ADR 0004](adr/0004-upf-datapath.md).
+- **Datapath (`nf/upf/ebpf`):** XDP programs written in Rust with `aya-ebpf`.
+  - Uplink: on the N3 interface, a G-PDU whose TEID has a rule loses its outer
+    IPv4/UDP/GTP-U headers (the inner source must be the UE's address) and
+    goes on to the kernel, which routes it to N6.
+  - Downlink: on the N6 interface, a packet to a UE gets outer IPv4/UDP/GTP-U
+    headers with a PDU session container (the QFI) and is redirected out of
+    the N3 interface to the gNB.
+  - Maps: uplink rules keyed by TEID, downlink rules keyed by UE address, and
+    per-CPU counters. QER rate limits and usage reporting (URRs) are still to
+    come.
 - **Slow path:** anything the programs do not forward is passed to the kernel
-  stack, where the control side handles it on ordinary sockets. That covers
-  GTP-U echo, error indication, end markers, and packets buffered while a UE
-  is idle (FAR action BUFF).
-- **Requirements:** Linux 6.1 or later, with XDP support in the NIC driver
-  (generic XDP works for labs and CI, with lower throughput). Building the
-  eBPF programs needs a nightly toolchain and `bpf-linker`. The `ebpf` crate is
-  outside the main workspace because it builds for the `bpfel-unknown-none`
-  target, and `cargo xtask build-ebpf` builds it.
-- **Testing:** program tests run packets through `BPF_PROG_TEST_RUN`. The
-  end-to-end tests use veth pairs in network namespaces.
+  stack: GTP-U echo and error indication, and later end markers and buffered
+  packets (FAR action BUFF; downlink is dropped until the gNB tunnel is known
+  for now).
+- **Requirements:** Linux with XDP (generic XDP works for labs and CI, with
+  lower throughput). Building the eBPF programs needs a pinned nightly
+  toolchain and `bpf-linker`; the `ebpf` crate is outside the main workspace
+  because it builds for the `bpfel-unknown-none` target (`lab/build.sh`, CI).
+- **Testing:** the control side is tested against the SMF's N4 client with an
+  in-memory datapath. `lab/upf-datapath.sh` loads the programs and runs
+  crafted GTP-U through veth pairs in network namespaces (also in CI), and
+  `lab/run.sh` runs UERANSIM's UE through the whole core to a ping.
 
 The UPF and the SCTP transport for N2 are Linux-only. Everything else builds
 and runs its unit tests on macOS.

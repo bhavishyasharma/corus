@@ -1,0 +1,131 @@
+//! The SMF's N4 client against the UPF's control plane, with the rules
+//! checked in an in-memory datapath.
+
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use corus_pfcp::Message;
+use corus_pfcp::types::message as m;
+use corus_smf::n4::N4;
+use corus_smf::session;
+use corus_upf::config::{Config, N3Config};
+use corus_upf::datapath::Memory;
+use corus_upf_common::{ACTION_DROP, ACTION_FORWARD, be_key};
+use tokio::net::UdpSocket;
+
+const N3: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
+const UE: Ipv4Addr = Ipv4Addr::new(10, 45, 0, 2);
+const GNB: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 2);
+
+async fn start() -> (
+    Arc<Memory>,
+    Arc<corus_upf::session::Sessions>,
+    Arc<N4>,
+    std::net::SocketAddr,
+) {
+    let config = Config {
+        n3: N3Config {
+            address: N3,
+            interface: "lo".into(),
+        },
+        ..Default::default()
+    };
+    let memory = Arc::new(Memory::default());
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upf = socket.local_addr().unwrap();
+    let sessions = corus_upf::serve(&config, socket, memory.clone(), std::future::pending())
+        .await
+        .unwrap();
+    let n4 = N4::start("127.0.0.1:0".parse().unwrap(), upf).await.unwrap();
+    assert!(n4.wait_associated(Duration::from_secs(5)).await, "association");
+    (memory, sessions, n4, upf)
+}
+
+#[tokio::test]
+async fn session_lifecycle_installs_rules() {
+    let (memory, sessions, n4, _) = start().await;
+
+    let established = session::establish(&n4, 0x1001, UE, "internet").await.unwrap();
+    assert_eq!(established.upf_n3.0, N3, "the UPF chose an F-TEID on its N3 address");
+    let teid = established.upf_n3.1;
+    assert_eq!(sessions.count(), 1);
+
+    let uplink = memory
+        .uplink
+        .lock()
+        .unwrap()
+        .get(&be_key(teid.to_be_bytes()))
+        .copied()
+        .unwrap();
+    assert_eq!(uplink.action, ACTION_FORWARD);
+    assert_eq!(uplink.ue_ipv4, be_key(UE.octets()));
+    let downlink = memory
+        .downlink
+        .lock()
+        .unwrap()
+        .get(&be_key(UE.octets()))
+        .copied()
+        .unwrap();
+    assert_eq!(downlink.action, ACTION_DROP, "no gNB tunnel yet");
+
+    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+        .await
+        .unwrap();
+    let downlink = memory
+        .downlink
+        .lock()
+        .unwrap()
+        .get(&be_key(UE.octets()))
+        .copied()
+        .unwrap();
+    assert_eq!(downlink.action, ACTION_FORWARD);
+    assert_eq!(downlink.gnb_ipv4, be_key(GNB.octets()));
+    assert_eq!(downlink.teid, be_key(0x77u32.to_be_bytes()));
+    assert_eq!(downlink.n3_ipv4, be_key(N3.octets()));
+    assert_eq!(downlink.qfi, 1);
+
+    session::delete(&n4, established.upf_seid).await.unwrap();
+    assert_eq!(sessions.count(), 0);
+    assert!(memory.uplink.lock().unwrap().is_empty());
+    assert!(memory.downlink.lock().unwrap().is_empty());
+
+    // An unknown session.
+    let err = session::delete(&n4, established.upf_seid).await.unwrap_err();
+    assert!(err.to_string().contains("65"), "{err}");
+}
+
+#[tokio::test]
+async fn retransmitted_requests_are_not_applied_twice() {
+    let (_, sessions, _, upf) = start().await;
+    // A session establishment request, sent twice with the same sequence number.
+    let smf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let request = Message::new(
+        m::SESSION_ESTABLISHMENT_REQUEST,
+        Some(0),
+        42,
+        vec![
+            corus_pfcp::ies::NodeId::Ipv4(Ipv4Addr::LOCALHOST).to_ie(),
+            corus_pfcp::ies::FSeid {
+                seid: 9,
+                ipv4: Some(Ipv4Addr::LOCALHOST),
+                ipv6: None,
+            }
+            .to_ie(),
+        ],
+    )
+    .encode()
+    .unwrap();
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        smf.send_to(&request, upf).await.unwrap();
+        let mut buf = [0u8; 1500];
+        let n = tokio::time::timeout(Duration::from_secs(2), smf.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        answers.push(buf[..n].to_vec());
+    }
+    assert_eq!(answers[0], answers[1], "the same response");
+    assert_eq!(sessions.count(), 1, "one session");
+}

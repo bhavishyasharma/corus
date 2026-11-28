@@ -1,45 +1,60 @@
 #!/bin/bash
-# In the lab VM: start the corus NFs, a UERANSIM gNB and UE, let the UE
-# register, deregister it, and stop everything. Logs go to lab/out/logs.
-#   limactl shell corus -- /path/to/lab/run.sh
+# In the lab VM, as root: the corus NFs, a UERANSIM gNB and UE in the ran
+# namespace, a data network host in the dn namespace (lab/netns.sh). The UE
+# registers, opens a PDU session, pings the data network host through the
+# UPF, and deregisters.
+#   limactl shell corus -- sudo "$PWD/lab/run.sh"
 set -u
 LAB=$(cd "$(dirname "$0")" && pwd)
-B=${CORUS_BIN:-$LAB/out/bin}; C=$LAB/conf; LOG=$LAB/out/logs; U=~/UERANSIM
+B=${CORUS_BIN:-$LAB/out/bin}; C=$LAB/conf; LOG=$LAB/out/logs; U=/home/$(ls /home | head -1)/UERANSIM
 SUPI=imsi-001010000000001
+[ -x "$U/build/nr-ue" ] || U=$(ls -d /home/*/UERANSIM | head -1)
+RUN=$(mktemp -d)
 mkdir -p "$LOG"; rm -f "$LOG"/*.log
-# UERANSIM's Open5GS sample configuration, for PLMN 001/01 and this AMF.
-sed -e "s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc: '01'/; s/address: 127.0.0.5/address: 127.0.0.1/" \
-  $U/config/open5gs-gnb.yaml > "$LOG/gnb.yaml"
+
+stop() {
+  pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
+  pkill -TERM -f "corus-(amf|smf|ausf|udm|udr) --config" 2>/dev/null; sleep 1
+  pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
+  cp "$RUN"/*.log "$LOG/" 2>/dev/null
+  "$LAB/netns.sh" down
+}
+trap stop EXIT
+"$LAB/netns.sh" down; "$LAB/netns.sh" up
+
+# UERANSIM's Open5GS sample configuration, for PLMN 001/01, in the ran namespace.
+sed -e "s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc: '01'/; s/address: 127.0.0.5/address: 10.200.0.1/" \
+    -e "s/ngapIp: 127.0.0.1/ngapIp: 10.200.0.2/; s/gtpIp: 127.0.0.1/gtpIp: 10.200.0.2/" \
+  "$U/config/open5gs-gnb.yaml" > "$RUN/gnb.yaml"
 sed -e "s/imsi-999700000000001/$SUPI/; s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc: '01'/" \
-  $U/config/open5gs-ue.yaml > "$LOG/ue.yaml"
-sudo modprobe sctp
+  "$U/config/open5gs-ue.yaml" > "$RUN/ue.yaml"
 
 # The UE's credentials: UERANSIM's sample key and OPc.
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI \
   --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA) 2>/dev/null
 
 export RUST_LOG=${RUST_LOG:-info}
-for nf in nrf udr udm ausf; do
-  (cd "$C" && exec "$B/corus-$nf" --config $nf.toml) > "$LOG/$nf.log" 2>&1 &
-  sleep 0.4
-done
-sleep 1
-(cd "$C" && exec "$B/corus-amf" --config amf.toml) > "$LOG/amf.log" 2>&1 &
-sleep 1
-$U/build/nr-gnb -c "$LOG/gnb.yaml" > "$LOG/gnb.log" 2>&1 &
-sleep 1.5
-sudo $U/build/nr-ue -c "$LOG/ue.yaml" > "$LOG/ue.log" 2>&1 &
-sleep ${RUN_SECONDS:-4}
-sudo $U/build/nr-cli $SUPI -e "deregister normal" > "$LOG/cli.log" 2>&1
+start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&1 & }
+wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && return; sleep 0.1; done; echo "no '$2' in $1.log"; }
+start upf; wait_for upf "UPF serving N4"
+for nf in nrf udr udm ausf smf; do start $nf; sleep 0.4; done
+wait_for smf "PFCP association set up"
+start amf; wait_for amf "AMF serving N2"; sleep 1
+ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
+wait_for gnb "NG Setup procedure is successful"
+ip netns exec ran "$U/build/nr-ue" -c "$RUN/ue.yaml" > "$RUN/ue.log" 2>&1 &
+for _ in $(seq 100); do ip netns exec ran ip -4 addr show uesimtun0 2>/dev/null | grep -q inet && break; sleep 0.1; done
+ip netns exec ran ip -4 addr show uesimtun0 2>/dev/null | grep inet
+
+ip netns exec ran ping -I uesimtun0 -c 3 -W 2 10.201.0.2 > "$RUN/ping.log" 2>&1
+PING=$?
+cat "$RUN/ping.log"
+ip netns exec ran "$U/build/nr-cli" $SUPI -e "deregister normal" > "$RUN/cli.log" 2>&1
 sleep 2
 
-sudo pkill -INT -f nr-ue; sleep 1; pkill -INT -f nr-gnb
-pkill -TERM -f "corus-(amf|ausf|udm|udr) --config"; sleep 1; pkill -TERM -f "corus-nrf --config"; sleep 0.5
-
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
-if strip "$LOG/ue.log" | grep -q "Initial Registration is successful" &&
-   strip "$LOG/ue.log" | grep -q "De-registration is successful"; then
-  echo "PASS: the UE registered and deregistered (logs in $LOG)"
+if [ $PING -eq 0 ] && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
+  echo "PASS: the UE registered, pinged the data network through the UPF, and deregistered (logs in $LOG)"
 else
-  echo "FAIL: see $LOG"; strip "$LOG/ue.log" | tail -20; exit 1
+  echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

@@ -1,0 +1,15 @@
+# The image lab/build.sh builds corus in: stable Rust for the NFs, and a
+# pinned nightly with rust-src plus bpf-linker for the UPF's eBPF programs.
+#   container build -t corus-builder:1 -f lab/Containerfile lab
+FROM docker.io/library/rust:1.99-slim-bookworm
+
+ARG NIGHTLY=nightly-2026-11-20
+ARG BPF_LINKER=v0.13.0
+
+RUN rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src \
+ && apt-get update -q && apt-get install -y -q --no-install-recommends curl ca-certificates zstd \
+ && arch="$(uname -m)" \
+ && curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/$BPF_LINKER/bpf-linker-$arch-unknown-linux-musl.tar.zst" \
+    | tar --zstd -x -C /usr/local/bin \
+ && bpf-linker --version \
+ && rm -rf /var/lib/apt/lists/*

@@ -52,6 +52,34 @@ jobs:
           git diff --exit-code -- crates/sbi-models/src/generated crates/ngap/src/generated.rs
           test -z "$(git status --porcelain -- crates/sbi-models/src/generated crates/ngap/src/generated.rs)"
 
+  upf:
+    # The UPF's eBPF programs: built with the pinned nightly and bpf-linker,
+    # loaded through the kernel verifier, and run on crafted GTP-U traffic
+    # (lab/upf-datapath.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Nightly and bpf-linker
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' nf/upf/ebpf/rust-toolchain.toml)" \
+            --profile minimal --component rust-src
+          curl -fsSL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            | tar --zstd -x -C "$HOME/.cargo/bin"
+          bpf-linker --version
+      - name: Build the eBPF programs
+        working-directory: nf/upf/ebpf
+        run: cargo build --release
+      - name: Build the UPF
+        run: cargo build --release -p corus-upf --bins --example pfcp-session
+      - name: Datapath
+        run: |
+          mkdir -p lab/out/bin
+          cp target/release/corus-upf target/release/examples/pfcp-session lab/out/bin/
+          cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
+          sudo lab/upf-datapath.sh
+
   licenses:
     runs-on: ubuntu-latest
     steps:

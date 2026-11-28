@@ -1,0 +1,235 @@
+//! The UPF's XDP programs (TS 29.281 GTP-U, TS 38.415 PDU session container).
+//!
+//! - `upf_n3`, on the N3 interface: a G-PDU to UDP port 2152 whose TEID has an
+//!   uplink rule loses its outer IPv4/UDP/GTP-U headers and goes on to the
+//!   kernel, which routes the UE's packet towards the data network (N6).
+//!   G-PDUs for unknown TEIDs are dropped; anything else passes untouched.
+//! - `upf_n6`, on the N6 interface: an IPv4 packet to a UE with a downlink
+//!   rule gets outer IPv4/UDP/GTP-U headers (with a PDU session container
+//!   holding the QFI) and is redirected out of the N3 interface to the gNB.
+//!
+//! Only helpers that are not GPL-only are used (map lookups,
+//! `bpf_xdp_adjust_head`, `bpf_redirect`), and the object declares its
+//! licence as corus does.
+#![no_std]
+#![no_main]
+
+use core::mem::size_of;
+use core::ptr;
+
+use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS};
+use aya_ebpf::helpers::{bpf_redirect, bpf_xdp_adjust_head};
+use aya_ebpf::macros::{map, xdp};
+use aya_ebpf::maps::{HashMap, PerCpuArray};
+use aya_ebpf::programs::XdpContext;
+use corus_upf_common::{
+    ACTION_FORWARD, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, UplinkRule,
+};
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "license")]
+static LICENSE: [u8; 14] = *b"AGPL-3.0-only\0";
+
+#[map(name = "UPLINK")]
+static UPLINK: HashMap<u32, UplinkRule> = HashMap::with_max_entries(65_536, 0);
+
+#[map(name = "DOWNLINK")]
+static DOWNLINK: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
+
+#[map(name = "COUNTERS")]
+static COUNTERS_MAP: PerCpuArray<u64> = PerCpuArray::with_max_entries(COUNTERS, 0);
+
+const ETH: usize = 14;
+const IPV4: usize = 20;
+const UDP: usize = 8;
+const ETH_P_IPV4: u16 = 0x0800;
+const IPPROTO_UDP: u8 = 17;
+/// GTP-U message type of a G-PDU (TS 29.281 §6.1).
+const G_PDU: u8 = 0xff;
+/// The outer headers added downlink: IPv4, UDP, the GTP-U header (8), its
+/// sequence number, N-PDU number and next extension type (4), and a PDU
+/// session container (4).
+const OUTER: usize = IPV4 + UDP + 16;
+/// PDU Session Container extension header type (TS 29.281 §5.2.1).
+const PDU_SESSION_CONTAINER: u8 = 0x85;
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {}
+}
+
+/// A pointer to `T` at `offset`, if it lies within the packet.
+#[inline(always)]
+fn at<T>(ctx: &XdpContext, offset: usize) -> Result<*mut T, ()> {
+    let start = ctx.data();
+    if start + offset + size_of::<T>() > ctx.data_end() {
+        return Err(());
+    }
+    Ok((start + offset) as *mut T)
+}
+
+#[inline(always)]
+fn byte(ctx: &XdpContext, offset: usize) -> Result<u8, ()> {
+    Ok(unsafe { *at::<u8>(ctx, offset)? })
+}
+
+#[inline(always)]
+fn be16(ctx: &XdpContext, offset: usize) -> Result<u16, ()> {
+    Ok(u16::from_be(unsafe { ptr::read_unaligned(at::<u16>(ctx, offset)?) }))
+}
+
+/// Four octets as they are in the packet (see corus-upf-common).
+#[inline(always)]
+fn raw32(ctx: &XdpContext, offset: usize) -> Result<u32, ()> {
+    Ok(unsafe { ptr::read_unaligned(at::<u32>(ctx, offset)?) })
+}
+
+#[inline(always)]
+fn count(index: u32) {
+    if let Some(c) = COUNTERS_MAP.get_ptr_mut(index) {
+        unsafe { *c += 1 };
+    }
+}
+
+#[xdp]
+pub fn upf_n3(ctx: XdpContext) -> u32 {
+    uplink(&ctx).unwrap_or(XDP_PASS)
+}
+
+fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
+    if be16(ctx, 12)? != ETH_P_IPV4 || byte(ctx, ETH)? != 0x45 || byte(ctx, ETH + 9)? != IPPROTO_UDP {
+        return Ok(XDP_PASS);
+    }
+    if be16(ctx, ETH + IPV4 + 2)? != GTPU_PORT {
+        return Ok(XDP_PASS);
+    }
+    let gtp = ETH + IPV4 + UDP;
+    let flags = byte(ctx, gtp)?;
+    if flags >> 5 != 1 || byte(ctx, gtp + 1)? != G_PDU {
+        // GTP-U signalling (echo, error indication) is for userspace.
+        return Ok(XDP_PASS);
+    }
+    let teid = raw32(ctx, gtp + 4)?;
+
+    // The header: 8 octets, 12 with the optional fields, then extension
+    // headers. Up to two 4-octet extension headers are accepted (a gNB sends
+    // one, the PDU session container); every access is at a fixed offset,
+    // which the verifier can check.
+    let mut header = 8usize;
+    if flags & 0x07 != 0 {
+        header = 12;
+        if flags & 0x04 != 0 && byte(ctx, gtp + 11)? != 0 {
+            if byte(ctx, gtp + 12)? != 1 {
+                count(COUNTER_DROPPED);
+                return Ok(XDP_DROP);
+            }
+            header = 16;
+            if byte(ctx, gtp + 15)? != 0 {
+                if byte(ctx, gtp + 16)? != 1 || byte(ctx, gtp + 19)? != 0 {
+                    count(COUNTER_DROPPED);
+                    return Ok(XDP_DROP);
+                }
+                header = 20;
+            }
+        }
+    }
+
+    let Some(rule) = (unsafe { UPLINK.get(&teid) }) else {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    };
+    if rule.action != ACTION_FORWARD {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    let ue_ipv4 = rule.ue_ipv4;
+
+    // Keep the Ethernet header, drop the outer IPv4/UDP/GTP-U ones; then the
+    // inner packet starts at a fixed offset.
+    let eth: [u8; ETH] = unsafe { ptr::read_unaligned(at::<[u8; ETH]>(ctx, 0)?) };
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, (IPV4 + UDP + header) as i32) } != 0 {
+        return Err(());
+    }
+    unsafe { ptr::write_unaligned(at::<[u8; ETH]>(ctx, 0)?, eth) };
+    // The inner packet must be IPv4 from the UE.
+    if byte(ctx, ETH)? >> 4 != 4 || (ue_ipv4 != 0 && raw32(ctx, ETH + 12)? != ue_ipv4) {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    count(COUNTER_UPLINK);
+    Ok(XDP_PASS)
+}
+
+#[xdp]
+pub fn upf_n6(ctx: XdpContext) -> u32 {
+    downlink(&ctx).unwrap_or(XDP_PASS)
+}
+
+fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
+    if be16(ctx, 12)? != ETH_P_IPV4 || byte(ctx, ETH)? >> 4 != 4 {
+        return Ok(XDP_PASS);
+    }
+    let ue = raw32(ctx, ETH + 16)?;
+    let Some(rule) = (unsafe { DOWNLINK.get(&ue) }) else {
+        return Ok(XDP_PASS);
+    };
+    if rule.action != ACTION_FORWARD || rule.ifindex == 0 {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    let rule = *rule;
+    let inner_len = be16(ctx, ETH + 2)? as usize;
+
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(OUTER as i32)) } != 0 {
+        return Err(());
+    }
+    let p = at::<[u8; ETH + OUTER]>(ctx, 0)?;
+    let mut h = [0u8; ETH + OUTER];
+
+    // Ethernet, to the next hop on N3.
+    h[0..6].copy_from_slice(&rule.dmac);
+    h[6..12].copy_from_slice(&rule.smac);
+    h[12..14].copy_from_slice(&ETH_P_IPV4.to_be_bytes());
+
+    // IPv4.
+    let ip = ETH;
+    h[ip] = 0x45;
+    h[ip + 2..ip + 4].copy_from_slice(&((OUTER + inner_len) as u16).to_be_bytes());
+    h[ip + 8] = 64;
+    h[ip + 9] = IPPROTO_UDP;
+    h[ip + 12..ip + 16].copy_from_slice(&rule.n3_ipv4.to_ne_bytes());
+    h[ip + 16..ip + 20].copy_from_slice(&rule.gnb_ipv4.to_ne_bytes());
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i < IPV4 {
+        sum += u32::from(u16::from_be_bytes([h[ip + i], h[ip + i + 1]]));
+        i += 2;
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    h[ip + 10..ip + 12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+
+    // UDP, without a checksum (allowed for IPv4, TS 29.281 §4.4.2).
+    let udp = ip + IPV4;
+    h[udp..udp + 2].copy_from_slice(&GTPU_PORT.to_be_bytes());
+    h[udp + 2..udp + 4].copy_from_slice(&GTPU_PORT.to_be_bytes());
+    h[udp + 4..udp + 6].copy_from_slice(&((UDP + 16 + inner_len) as u16).to_be_bytes());
+
+    // GTP-U: version 1, PT, E; G-PDU; the length after the first 8 octets.
+    let gtp = udp + UDP;
+    h[gtp] = 0x34;
+    h[gtp + 1] = G_PDU;
+    h[gtp + 2..gtp + 4].copy_from_slice(&((8 + inner_len) as u16).to_be_bytes());
+    h[gtp + 4..gtp + 8].copy_from_slice(&rule.teid.to_ne_bytes());
+    h[gtp + 11] = PDU_SESSION_CONTAINER;
+    // PDU session container: one 4-octet unit, DL PDU session information
+    // (PDU type 0), the QFI, no further extension.
+    h[gtp + 12] = 1;
+    h[gtp + 13] = 0x00;
+    h[gtp + 14] = rule.qfi & 0x3f;
+    h[gtp + 15] = 0;
+
+    unsafe { ptr::write_unaligned(p, h) };
+    count(COUNTER_DOWNLINK);
+    Ok(unsafe { bpf_redirect(rule.ifindex, 0) } as u32)
+}

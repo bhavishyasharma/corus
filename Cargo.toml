@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "nf/*", "xtask"]
+members = ["crates/*", "nf/*", "nf/upf/common", "xtask"]
+# The eBPF programs build for the BPF target with nightly Rust (lab/build.sh).
+exclude = ["nf/upf/ebpf"]
 
 [workspace.package]
 version = "0.0.0"

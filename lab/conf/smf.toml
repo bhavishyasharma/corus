@@ -1,0 +1,19 @@
+[sbi]
+bind = "127.0.0.1:7782"
+
+[nrf]
+api-root = "http://127.0.0.1:7777"
+
+[n4]
+bind = "127.0.0.1:8805"
+
+[upf]
+n4 = "127.0.0.2:8805"
+
+[[dnns]]
+dnn = "internet"
+sst = 1
+pool = "10.45.0.0/16"
+dns = ["8.8.8.8"]
+ambr-uplink-kbps = 1000000
+ambr-downlink-kbps = 1000000

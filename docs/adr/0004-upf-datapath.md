@@ -1,0 +1,38 @@
+# ADR 0004: UPF datapath
+
+- Status: accepted
+- Date: 2026-11-28
+
+## Context
+
+The UPF forwards in the kernel with eBPF (see ARCHITECTURE.md). corus is
+offered under AGPL-3.0-only and under commercial licences (ADR 0003). Some
+kernel eBPF helpers are GPL-only: a program can call them only if its object
+declares a GPL-compatible licence. `bpf_fib_lookup`, the usual way for an XDP
+program to find the next hop's MAC address, is one of them.
+
+## Decision
+
+- Two XDP programs, `upf_n3` and `upf_n6`, in `nf/upf/ebpf`, using only
+  helpers that are not GPL-only: map lookups, `bpf_xdp_adjust_head` and
+  `bpf_redirect`. The object declares its licence as `AGPL-3.0-only`.
+- Uplink removes GTP-U and passes the inner packet to the kernel, which
+  routes it to N6. Downlink adds GTP-U and redirects to the N3 interface.
+- The next hop to the gNB (interface, MAC addresses) is resolved in
+  userspace from the kernel's neighbour table and stored in the downlink
+  rule. If the gNB is not in the table, the UPF sends it a GTP-U Echo Request
+  to prompt ARP and retries; until then the rule drops.
+- Rule values are `repr(C)` structs in `nf/upf/common`. Userspace writes them
+  as octet arrays, so the workspace needs no `unsafe impl` of aya's `Pod`.
+- GTP-U parsing reads at fixed offsets so the verifier can check every
+  access: up to two 4-octet extension headers (a gNB sends one, the PDU
+  session container); other G-PDUs are dropped.
+
+## Consequences
+
+- The gNB must be on the N3 interface's link (or reached through a next hop
+  the UPF would have to be told about); routed N3 needs next-hop resolution
+  through the routing table, still to do.
+- The eBPF programs stay free of GPL-only helpers. Using one later would mean
+  changing their licence string and revisiting ADR 0003.
+- Building needs a pinned nightly and `bpf-linker` (`lab/Containerfile`, CI).

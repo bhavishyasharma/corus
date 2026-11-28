@@ -12,7 +12,8 @@ pointer = 0
 sst = 1
 
 [n2]
-bind = "127.0.0.1:38412"
+# The gNB is in the ran namespace (lab/netns.sh).
+bind = "10.200.0.1:38412"
 
 [nrf]
 api-root = "http://127.0.0.1:7777"

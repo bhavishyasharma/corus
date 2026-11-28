@@ -1,0 +1,29 @@
+[package]
+name = "corus-upf-ebpf"
+description = "The UPF's XDP programs: GTP-U decapsulation on N3, encapsulation on N6."
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.3.0"
+corus-upf-common = { path = "../common" }
+
+[[bin]]
+name = "corus-upf-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 3
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+debug = 2
+
+# Built on its own: `cargo build --release` here, with nightly Rust and
+# bpf-linker (see lab/build.sh). Not part of the corus workspace.
+[workspace]

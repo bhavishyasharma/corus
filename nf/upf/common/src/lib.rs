@@ -1,0 +1,155 @@
+//! The eBPF map keys and values shared by the UPF's XDP programs and its
+//! userspace (`corus-upf`). `no_std`, `repr(C)` and plain old data, so both
+//! sides agree on their layout.
+//!
+//! IPv4 addresses and TEIDs are kept as they are in packets (network byte
+//! order), read as native-endian `u32`s: the eBPF programs compare them
+//! without converting. [`be_key`] makes such a value from octets.
+#![no_std]
+
+/// Map names, as the eBPF programs declare them.
+pub const UPLINK_MAP: &str = "UPLINK";
+pub const DOWNLINK_MAP: &str = "DOWNLINK";
+pub const COUNTERS_MAP: &str = "COUNTERS";
+
+/// Program names.
+pub const N3_PROGRAM: &str = "upf_n3";
+pub const N6_PROGRAM: &str = "upf_n6";
+
+/// The GTP-U UDP port (TS 29.281 §4.4.2.3).
+pub const GTPU_PORT: u16 = 2152;
+
+/// Rule actions.
+pub const ACTION_DROP: u8 = 0;
+pub const ACTION_FORWARD: u8 = 1;
+
+/// Counter indexes.
+pub const COUNTER_UPLINK: u32 = 0;
+pub const COUNTER_DOWNLINK: u32 = 1;
+pub const COUNTER_DROPPED: u32 = 2;
+pub const COUNTERS: u32 = 3;
+
+/// Four octets as they sit in a packet, as a native-endian `u32`.
+pub const fn be_key(octets: [u8; 4]) -> u32 {
+    u32::from_ne_bytes(octets)
+}
+
+// Userspace stores rules as octet arrays (aya implements its `Pod` for
+// those), so no `unsafe impl` is needed outside the eBPF programs. The
+// layouts below match `repr(C)`.
+
+impl UplinkRule {
+    pub const SIZE: usize = 8;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.ue_ipv4.to_ne_bytes());
+        b[4] = self.action;
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        UplinkRule {
+            ue_ipv4: u32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+            action: b[4],
+            _pad: [0; 3],
+        }
+    }
+}
+
+impl DownlinkRule {
+    pub const SIZE: usize = 32;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0] = self.action;
+        b[1] = self.qfi;
+        b[4..8].copy_from_slice(&self.teid.to_ne_bytes());
+        b[8..12].copy_from_slice(&self.gnb_ipv4.to_ne_bytes());
+        b[12..16].copy_from_slice(&self.n3_ipv4.to_ne_bytes());
+        b[16..20].copy_from_slice(&self.ifindex.to_ne_bytes());
+        b[20..26].copy_from_slice(&self.dmac);
+        b[26..32].copy_from_slice(&self.smac);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        let word = |i: usize| u32::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        DownlinkRule {
+            action: b[0],
+            qfi: b[1],
+            _pad: [0; 2],
+            teid: word(4),
+            gnb_ipv4: word(8),
+            n3_ipv4: word(12),
+            ifindex: word(16),
+            dmac: [b[20], b[21], b[22], b[23], b[24], b[25]],
+            smac: [b[26], b[27], b[28], b[29], b[30], b[31]],
+        }
+    }
+}
+
+/// Uplink: what to do with a G-PDU arriving on N3, keyed by its TEID.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UplinkRule {
+    /// The UE's IPv4 address; the inner packet must come from it.
+    pub ue_ipv4: u32,
+    pub action: u8,
+    pub _pad: [u8; 3],
+}
+
+/// Downlink: what to do with a packet to a UE arriving on N6, keyed by the
+/// UE's IPv4 address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownlinkRule {
+    pub action: u8,
+    /// QFI for the PDU session container (TS 38.415).
+    pub qfi: u8,
+    pub _pad: [u8; 2],
+    /// The gNB's TEID, in network byte order (see [`be_key`]).
+    pub teid: u32,
+    /// The gNB's N3 address.
+    pub gnb_ipv4: u32,
+    /// The UPF's N3 address, the outer source.
+    pub n3_ipv4: u32,
+    /// Where to send the encapsulated packet: the N3 interface, and the
+    /// MAC addresses of the next hop and of the interface. Userspace fills
+    /// these (it resolves the neighbour), so the programs need no GPL-only
+    /// helper such as `bpf_fib_lookup`.
+    pub ifindex: u32,
+    pub dmac: [u8; 6],
+    pub smac: [u8; 6],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layouts_match_repr_c() {
+        assert_eq!(core::mem::size_of::<UplinkRule>(), UplinkRule::SIZE);
+        assert_eq!(core::mem::size_of::<DownlinkRule>(), DownlinkRule::SIZE);
+        let up = UplinkRule {
+            ue_ipv4: be_key([10, 45, 0, 2]),
+            action: ACTION_FORWARD,
+            _pad: [0; 3],
+        };
+        assert_eq!(UplinkRule::from_bytes(&up.to_bytes()), up);
+        let down = DownlinkRule {
+            action: ACTION_FORWARD,
+            qfi: 1,
+            _pad: [0; 2],
+            teid: be_key(0x77u32.to_be_bytes()),
+            gnb_ipv4: be_key([10, 200, 0, 2]),
+            n3_ipv4: be_key([10, 200, 0, 1]),
+            ifindex: 3,
+            dmac: [2, 0, 0, 0, 0, 2],
+            smac: [2, 0, 0, 0, 0, 1],
+        };
+        assert_eq!(DownlinkRule::from_bytes(&down.to_bytes()), down);
+        // Field offsets as repr(C) lays them out.
+        assert_eq!(&down.to_bytes()[4..8], &[0, 0, 0, 0x77]);
+    }
+}
