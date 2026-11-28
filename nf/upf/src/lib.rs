@@ -5,8 +5,10 @@
 //! is a pair of XDP programs ([`ebpf`], built from nf/upf/ebpf): on N3 they
 //! remove GTP-U from uplink packets and hand them to the kernel to route to
 //! N6; on N6 they put GTP-U on downlink packets to UEs and send them to the
-//! gNB. IPv4 PDU sessions with one QoS flow; no QoS enforcement, usage
-//! reporting or buffering yet.
+//! gNB. For a UE in CM-IDLE they hand downlink packets to userspace, which
+//! holds them ([`session`]) and sends them to the gNB once the UE is back.
+//! IPv4 PDU sessions with one QoS flow; no QoS enforcement or usage
+//! reporting yet.
 
 pub mod config;
 pub mod datapath;
@@ -39,6 +41,7 @@ pub fn datapath(config: &Config) -> anyhow::Result<Arc<dyn Datapath>> {
         DatapathConfig::Ebpf { object, skb_mode } => Ok(Arc::new(ebpf::Ebpf::load(
             object,
             &config.n3.interface,
+            config.n3.address,
             &config.n6.interface,
             *skb_mode,
         )?)),
@@ -63,8 +66,8 @@ where
     };
     let sessions = Arc::new(Sessions::new(node_id.clone(), config.n3.address, datapath));
     tracing::info!(addr = %socket.local_addr()?, n3 = %config.n3.address, "UPF serving N4");
-    let notifications = sessions.datapath().take_notifications();
-    let server = tokio::spawn(n4::serve(socket, node_id, sessions.clone(), notifications));
+    let buffered = sessions.datapath().take_buffered();
+    let server = tokio::spawn(n4::serve(socket, node_id, sessions.clone(), buffered));
     tokio::spawn(async move {
         shutdown.await;
         server.abort();

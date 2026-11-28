@@ -8,9 +8,12 @@
 //!   rule gets outer IPv4/UDP/GTP-U headers (with a PDU session container
 //!   holding the QFI) and is redirected out of the N3 interface to the gNB.
 //!
+//! - A downlink packet for a UE in CM-IDLE (an `ACTION_BUFFER` rule) is
+//!   copied to a ring buffer for userspace to hold, and dropped.
+//!
 //! Only helpers that are not GPL-only are used (map lookups,
-//! `bpf_xdp_adjust_head`, `bpf_redirect`), and the object declares its
-//! licence as corus does.
+//! `bpf_xdp_adjust_head`, `bpf_redirect`, `bpf_xdp_load_bytes` and the ring
+//! buffer's), and the object declares its licence as corus does.
 #![no_std]
 #![no_main]
 
@@ -18,12 +21,13 @@ use core::mem::size_of;
 use core::ptr;
 
 use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS};
-use aya_ebpf::helpers::{bpf_redirect, bpf_xdp_adjust_head};
+use aya_ebpf::helpers::{bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes};
+use core::ffi::c_void;
 use aya_ebpf::macros::{map, xdp};
 use aya_ebpf::maps::{HashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use corus_upf_common::{
-    ACTION_DROP, ACTION_FORWARD, ACTION_NOTIFY, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, UplinkRule,
+    ACTION_BUFFER, ACTION_FORWARD, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, UplinkRule,
 };
 
 #[unsafe(no_mangle)]
@@ -36,10 +40,10 @@ static UPLINK: HashMap<u32, UplinkRule> = HashMap::with_max_entries(65_536, 0);
 #[map(name = "DOWNLINK")]
 static DOWNLINK: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
 
-/// Downlink data notifications (`EVENTS_MAP`): the UE address of a rule
-/// that was `ACTION_NOTIFY`. Ring buffer helpers are not GPL-only.
-#[map(name = "EVENTS")]
-static EVENTS: RingBuf = RingBuf::with_byte_size(4096, 0);
+/// Downlink packets for `ACTION_BUFFER` rules (`BUFFER_MAP`), for
+/// userspace to hold. Ring buffer helpers are not GPL-only.
+#[map(name = "BUFFERED")]
+static BUFFERED: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
 #[map(name = "COUNTERS")]
 static COUNTERS_MAP: PerCpuArray<u64> = PerCpuArray::with_max_entries(COUNTERS, 0);
@@ -165,6 +169,41 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     Ok(XDP_PASS)
 }
 
+/// Copy the IP packet after the Ethernet header to [`BUFFERED`]: the key,
+/// the length and the packet. Packets that do not fit, or a full ring, are
+/// dropped and counted.
+fn buffer(ctx: &XdpContext, ue: u32) {
+    let Ok(total) = be16(ctx, ETH + 2) else {
+        count(COUNTER_DROPPED);
+        return;
+    };
+    let len = u32::from(total);
+    if len == 0 || len as usize > BUFFERED_MAX {
+        count(COUNTER_DROPPED);
+        return;
+    }
+    // The same length, in a form whose bounds the verifier sees (1 to
+    // BUFFERED_SPACE): LLVM may fold the checks above into one range check
+    // on another register, which the verifier does not carry back.
+    let len = ((len - 1) & (BUFFERED_SPACE as u32 - 1)) + 1;
+    let Some(mut entry) = BUFFERED.reserve::<[u8; BUFFERED_RECORD]>(0) else {
+        count(COUNTER_DROPPED);
+        return;
+    };
+    let record = entry.as_mut_ptr() as *mut u8;
+    unsafe {
+        ptr::write_unaligned(record as *mut u32, ue);
+        ptr::write_unaligned(record.add(4) as *mut u32, len);
+    }
+    let copied = unsafe { bpf_xdp_load_bytes(ctx.ctx, ETH as u32, record.add(8) as *mut c_void, len) };
+    if copied == 0 {
+        entry.submit(0);
+    } else {
+        entry.discard(0);
+        count(COUNTER_DROPPED);
+    }
+}
+
 #[xdp]
 pub fn upf_n6(ctx: XdpContext) -> u32 {
     downlink(&ctx).unwrap_or(XDP_PASS)
@@ -178,13 +217,9 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     let Some(rule) = (unsafe { DOWNLINK.get(&ue) }) else {
         return Ok(XDP_PASS);
     };
-    if rule.action == ACTION_NOTIFY {
-        // The first packet for a UE in CM-IDLE: notify once, then drop.
-        let _ = EVENTS.output(&ue, 0);
-        if let Some(r) = DOWNLINK.get_ptr_mut(&ue) {
-            unsafe { (*r).action = ACTION_DROP };
-        }
-        count(COUNTER_DROPPED);
+    if rule.action == ACTION_BUFFER {
+        // A UE in CM-IDLE: copy the IP packet to userspace, which holds it.
+        buffer(ctx, ue);
         return Ok(XDP_DROP);
     }
     if rule.action != ACTION_FORWARD || rule.ifindex == 0 {

@@ -18,10 +18,11 @@ use aya::programs::{Xdp, XdpMode};
 use tokio::sync::mpsc;
 
 use corus_upf_common::{
-    COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, EVENTS_MAP, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, UPLINK_MAP, UplinkRule,
+    BUFFER_MAP, BUFFERED_RECORD, COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, GTPU_PORT, N3_PROGRAM, N6_PROGRAM,
+    UPLINK_MAP, UplinkRule,
 };
 
-use crate::datapath::Datapath;
+use crate::datapath::{Buffered, Datapath};
 
 #[derive(Debug)]
 struct N3Link {
@@ -39,8 +40,10 @@ pub struct Ebpf {
     n3: Arc<N3Link>,
     /// Downlink rules waiting for the gNB's MAC address.
     unresolved: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
-    /// Downlink data notifications, from the program's ring buffer.
-    notifications: Mutex<Option<mpsc::UnboundedReceiver<u32>>>,
+    /// Downlink packets the program buffered, from its ring buffer.
+    buffered: Mutex<Option<mpsc::UnboundedReceiver<Buffered>>>,
+    /// For sending buffered packets to gNBs, from the N3 address.
+    gtpu: UdpSocket,
 }
 
 impl std::fmt::Debug for Ebpf {
@@ -50,8 +53,9 @@ impl std::fmt::Debug for Ebpf {
 }
 
 impl Ebpf {
-    /// Load the object and attach `upf_n3` to `n3` and `upf_n6` to `n6`.
-    pub fn load(object: &Path, n3: &str, n6: &str, skb_mode: bool) -> anyhow::Result<Self> {
+    /// Load the object and attach `upf_n3` to `n3` (whose address is
+    /// `n3_address`) and `upf_n6` to `n6`.
+    pub fn load(object: &Path, n3: &str, n3_address: Ipv4Addr, n6: &str, skb_mode: bool) -> anyhow::Result<Self> {
         anyhow::ensure!(n3 != n6, "N3 and N6 must be different interfaces");
         let mut ebpf = aya::Ebpf::load_file(object).with_context(|| format!("loading {}", object.display()))?;
         let mode = if skb_mode { XdpMode::Skb } else { XdpMode::Default };
@@ -71,13 +75,16 @@ impl Ebpf {
         let uplink = HashMap::try_from(map(UPLINK_MAP)?)?;
         let downlink = Arc::new(Mutex::new(HashMap::try_from(map(DOWNLINK_MAP)?)?));
         let counters = PerCpuArray::try_from(map(COUNTERS_MAP)?)?;
-        let events = RingBuf::try_from(map(EVENTS_MAP)?)?;
-        let notifications = spawn_events(events)?;
+        let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
+        let buffered = spawn_buffered(ring);
         let n3 = Arc::new(N3Link {
             interface: n3.to_string(),
             ifindex: sysfs(n3, "ifindex")?.trim().parse()?,
             mac: parse_mac(sysfs(n3, "address")?.trim()).context("N3 interface MAC address")?,
         });
+        let gtpu = UdpSocket::bind((n3_address, GTPU_PORT))
+            .or_else(|_| UdpSocket::bind((n3_address, 0)))
+            .context("binding the GTP-U socket on N3")?;
         let unresolved = Arc::new(Mutex::new(StdHashMap::new()));
         spawn_resolver(n3.clone(), downlink.clone(), unresolved.clone());
         Ok(Ebpf {
@@ -87,20 +94,26 @@ impl Ebpf {
             counters,
             n3,
             unresolved,
-            notifications: Mutex::new(Some(notifications)),
+            buffered: Mutex::new(Some(buffered)),
+            gtpu,
         })
     }
 }
 
-/// Read downlink data notifications from the program's ring buffer, every
+/// Read buffered downlink packets from the program's ring buffer, every
 /// 10 ms (registering its descriptor with the async runtime needs `unsafe`).
-fn spawn_events(mut events: RingBuf<MapData>) -> anyhow::Result<mpsc::UnboundedReceiver<u32>> {
+fn spawn_buffered(mut ring: RingBuf<MapData>) -> mpsc::UnboundedReceiver<Buffered> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         loop {
-            while let Some(item) = events.next() {
-                if let Ok(ue) = <[u8; 4]>::try_from(&*item) {
-                    let _ = tx.send(u32::from_ne_bytes(ue));
+            while let Some(item) = ring.next() {
+                if item.len() < 8 || item.len() > BUFFERED_RECORD {
+                    continue;
+                }
+                let ue = u32::from_ne_bytes([item[0], item[1], item[2], item[3]]);
+                let len = u32::from_ne_bytes([item[4], item[5], item[6], item[7]]) as usize;
+                if let Some(packet) = item.get(8..8 + len) {
+                    let _ = tx.send((ue, packet.to_vec()));
                 }
             }
             if tx.is_closed() {
@@ -109,7 +122,7 @@ fn spawn_events(mut events: RingBuf<MapData>) -> anyhow::Result<mpsc::UnboundedR
             std::thread::sleep(Duration::from_millis(10));
         }
     });
-    Ok(rx)
+    rx
 }
 
 impl Datapath for Ebpf {
@@ -149,8 +162,16 @@ impl Datapath for Ebpf {
         Ok(())
     }
 
-    fn take_notifications(&self) -> Option<mpsc::UnboundedReceiver<u32>> {
-        lock(&self.notifications).take()
+    fn take_buffered(&self) -> Option<mpsc::UnboundedReceiver<Buffered>> {
+        lock(&self.buffered).take()
+    }
+
+    fn send_downlink(&self, rule: &DownlinkRule, packet: &[u8]) -> anyhow::Result<()> {
+        let teid = u32::from_be_bytes(rule.teid.to_ne_bytes());
+        let gnb = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
+        let pdu = corus_gtpu::downlink_g_pdu(teid, rule.qfi, packet);
+        self.gtpu.send_to(&pdu, (gnb, GTPU_PORT))?;
+        Ok(())
     }
 
     fn counters(&self) -> [u64; 3] {

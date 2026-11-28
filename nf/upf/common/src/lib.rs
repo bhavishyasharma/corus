@@ -11,9 +11,17 @@
 pub const UPLINK_MAP: &str = "UPLINK";
 pub const DOWNLINK_MAP: &str = "DOWNLINK";
 pub const COUNTERS_MAP: &str = "COUNTERS";
-/// A ring buffer of downlink data notifications: the `u32` key (UE IPv4
-/// address) of a downlink rule that was `ACTION_NOTIFY`.
-pub const EVENTS_MAP: &str = "EVENTS";
+/// A ring buffer of downlink packets for `ACTION_BUFFER` rules: records
+/// of [`BUFFERED_RECORD`] octets, the rule's key (`u32`), the packet's
+/// length (`u32`, native endian) and the IP packet.
+pub const BUFFER_MAP: &str = "BUFFERED";
+/// The largest IP packet the program buffers; longer ones are dropped.
+pub const BUFFERED_MAX: usize = 1500;
+/// The room for the packet in a record: the copy length the verifier can
+/// bound (1 to 2048, from an 11-bit mask), not less than [`BUFFERED_MAX`].
+pub const BUFFERED_SPACE: usize = 2048;
+/// The octets of one buffered packet record.
+pub const BUFFERED_RECORD: usize = 8 + BUFFERED_SPACE;
 
 /// Program names.
 pub const N3_PROGRAM: &str = "upf_n3";
@@ -25,10 +33,9 @@ pub const GTPU_PORT: u16 = 2152;
 /// Rule actions.
 pub const ACTION_DROP: u8 = 0;
 pub const ACTION_FORWARD: u8 = 1;
-/// Downlink for a UE in CM-IDLE: drop, and tell userspace about the first
-/// packet (the program then makes the rule `ACTION_DROP`), so the SMF can
-/// have the UE paged.
-pub const ACTION_NOTIFY: u8 = 2;
+/// Downlink for a UE in CM-IDLE: the program copies each packet to
+/// [`BUFFER_MAP`] for userspace to hold, and drops it.
+pub const ACTION_BUFFER: u8 = 2;
 
 /// Counter indexes.
 pub const COUNTER_UPLINK: u32 = 0;

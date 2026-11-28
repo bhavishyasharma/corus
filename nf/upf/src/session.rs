@@ -8,7 +8,7 @@
 //!   downlink rule keyed by the address;
 //! - a QER whose QFI goes into the downlink PDU session container.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddress, apply_action, cause, interface};
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
-use corus_upf_common::{ACTION_DROP, ACTION_FORWARD, ACTION_NOTIFY, DownlinkRule, UplinkRule, be_key};
+use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, DownlinkRule, UplinkRule, be_key};
 
 use crate::datapath::Datapath;
 
@@ -46,7 +46,23 @@ struct Session {
     /// Rules installed, to remove when they change.
     uplink: Vec<u32>,
     downlink: Vec<u32>,
+    /// The downlink rule while it forwards to the gNB.
+    forwarding: Option<DownlinkRule>,
+    /// Downlink packets held while the UE is in CM-IDLE (a buffering FAR),
+    /// oldest first, at most [`MAX_HELD`].
+    held: VecDeque<Vec<u8>>,
+    /// Whether the next held packet is reported to the SMF (the FAR asks to
+    /// notify the CP function, NOCP); once reported, not again until the
+    /// SMF asks anew.
+    report_armed: bool,
 }
+
+/// Downlink packets held per session; beyond, the oldest are dropped.
+const MAX_HELD: usize = 64;
+
+/// Where to send a downlink data report: the SMF, its SEID for the
+/// session, and the downlink PDR.
+pub type Report = (SocketAddr, u64, u16);
 
 /// A PFCP request that cannot be applied: the cause for the response.
 #[derive(Debug)]
@@ -152,6 +168,9 @@ impl Sessions {
             qfi: 0,
             uplink: Vec::new(),
             downlink: Vec::new(),
+            forwarding: None,
+            held: VecDeque::new(),
+            report_armed: false,
         };
         let mut chosen: Vec<(u16, u32)> = Vec::new();
         let mut choose_ids: HashMap<u8, u32> = HashMap::new();
@@ -272,8 +291,20 @@ impl Sessions {
                 session.fars.remove(&(id as u32));
             }
         }
+        // A FAR that asks to notify the CP function arms a downlink data
+        // report for the next held packet.
+        if request
+            .all(t::CREATE_FAR)
+            .chain(request.all(t::UPDATE_FAR))
+            .filter_map(|f| f.child(t::APPLY_ACTION))
+            .filter_map(|a| ies::read_apply_action(a).ok())
+            .any(|a| a & apply_action::NOCP != 0)
+        {
+            session.report_armed = true;
+        }
         let cp_seid = session.cp_seid;
         self.install(session);
+        self.release_held(session);
         tracing::info!(local_seid = seid, "PFCP session modified");
         Ok(cp_seid)
     }
@@ -333,35 +364,63 @@ impl Sessions {
         ))
     }
 
-    /// The session whose downlink rule has key `ue_ipv4`: where to report
-    /// downlink data for it (TS 29.244 §5.2.4.1), its CP SEID and the PDR.
-    pub fn downlink_data(&self, ue_ipv4: u32) -> Option<(SocketAddr, u64, u16)> {
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.values().find_map(|s| {
-            if !s.downlink.contains(&ue_ipv4) {
-                return None;
+    /// A downlink packet the datapath buffered for the rule with key
+    /// `ue_ipv4`: held for the session (TS 29.244 §5.2.4.1), or sent on if
+    /// the session forwards again by now. Returns where to report it, for
+    /// the first packet after the SMF asked to be notified.
+    pub fn buffered(&self, ue_ipv4: u32, packet: Vec<u8>) -> Option<Report> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let s = sessions.values_mut().find(|s| s.downlink.contains(&ue_ipv4))?;
+        if let Some(rule) = s.forwarding {
+            if let Err(e) = self.datapath.send_downlink(&rule, &packet) {
+                tracing::warn!(error = %e, "sending a held packet failed");
             }
-            let pdr = s
-                .pdrs
-                .iter()
-                .find(|(_, p)| {
-                    p.source_interface == interface::CORE && p.ue_ipv4.map(|a| be_key(a.octets())) == Some(ue_ipv4)
-                })
-                .map(|(id, _)| *id)?;
-            Some((s.peer, s.cp_seid, pdr))
-        })
+            return None;
+        }
+        if s.held.len() >= MAX_HELD {
+            s.held.pop_front();
+        }
+        s.held.push_back(packet);
+        if !s.report_armed {
+            return None;
+        }
+        s.report_armed = false;
+        let pdr = s
+            .pdrs
+            .iter()
+            .find(|(_, p)| {
+                p.source_interface == interface::CORE && p.ue_ipv4.map(|a| be_key(a.octets())) == Some(ue_ipv4)
+            })
+            .map(|(id, _)| *id)?;
+        Some((s.peer, s.cp_seid, pdr))
+    }
+
+    /// Send the held packets down the session's tunnel, now that it
+    /// forwards again.
+    fn release_held(&self, session: &mut Session) {
+        let Some(rule) = session.forwarding else { return };
+        let count = session.held.len();
+        for packet in session.held.drain(..) {
+            if let Err(e) = self.datapath.send_downlink(&rule, &packet) {
+                tracing::warn!(error = %e, "sending a held packet failed");
+            }
+        }
+        if count > 0 {
+            tracing::info!(cp_seid = session.cp_seid, packets = count, "held downlink packets sent");
+        }
     }
 
     /// Make the datapath match the session's rules.
     fn install(&self, session: &mut Session) {
         let mut uplink = Vec::new();
         let mut downlink = Vec::new();
+        let mut forwarding = None;
         for pdr in session.pdrs.values() {
             let far = pdr.far_id.and_then(|id| session.fars.get(&id));
             let forward = far.is_some_and(|f| f.action & apply_action::FORW != 0);
-            // Buffering with notification (a UE in CM-IDLE): the datapath
-            // reports the first downlink packet.
-            let notify = !forward && far.is_some_and(|f| f.action & apply_action::NOCP != 0);
+            // Buffering (a UE in CM-IDLE): the datapath hands downlink
+            // packets to userspace, which holds them.
+            let buffer = !forward && far.is_some_and(|f| f.action & apply_action::BUFF != 0);
             match (pdr.source_interface, pdr.teid, pdr.ue_ipv4) {
                 (interface::ACCESS, Some(teid), ue) => {
                     let key = be_key(teid.to_be_bytes());
@@ -381,8 +440,8 @@ impl Sessions {
                     let rule = DownlinkRule {
                         action: if forward && outer.is_some() {
                             ACTION_FORWARD
-                        } else if notify {
-                            ACTION_NOTIFY
+                        } else if buffer {
+                            ACTION_BUFFER
                         } else {
                             ACTION_DROP
                         },
@@ -396,6 +455,9 @@ impl Sessions {
                         dmac: [0; 6],
                         smac: [0; 6],
                     };
+                    if rule.action == ACTION_FORWARD {
+                        forwarding = Some(rule);
+                    }
                     if let Err(e) = self.datapath.set_downlink(key, rule) {
                         tracing::warn!(error = %e, "installing a downlink rule failed");
                     }
@@ -412,6 +474,7 @@ impl Sessions {
         }
         session.uplink = uplink;
         session.downlink = downlink;
+        session.forwarding = forwarding;
     }
 }
 

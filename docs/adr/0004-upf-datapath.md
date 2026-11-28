@@ -29,11 +29,12 @@ program to find the next hop's MAC address, is one of them.
   session container); other G-PDUs are dropped.
 
 - For a UE in CM-IDLE the SMF sets the downlink FAR to buffer and notify.
-  The program then reports the first downlink packet: it writes the UE's
-  address to a BPF ring buffer (whose helpers are not GPL-only) and makes
-  the rule drop, so one packet makes one PFCP Session Report Request. The
-  SMF re-arms the rule if the UE does not come back. Packets are not held
-  yet: they are dropped while the UE is paged.
+  The program copies each downlink packet (up to 1500 octets) to a BPF ring
+  buffer with `bpf_xdp_load_bytes` and drops it; neither those nor the ring
+  buffer helpers are GPL-only. Userspace holds up to 64 packets per
+  session, sends one PFCP Session Report Request for the first after the
+  SMF asks to be notified, and sends the held packets to the gNB
+  (GTP-U from the N3 address) once the FAR forwards again.
 
 ## Consequences
 

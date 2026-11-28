@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+corus-gtpu = { path = "../../crates/gtpu" }
 corus-pfcp = { path = "../../crates/pfcp" }
 corus-upf-common = { path = "common" }
 serde.workspace = true

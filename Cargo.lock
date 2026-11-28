@@ -771,6 +771,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "aya",
+ "corus-gtpu",
  "corus-pfcp",
  "corus-smf",
  "corus-upf-common",

@@ -2,8 +2,9 @@
 //! SMF, and session requests. A retransmitted request gets the response it
 //! got the first time (TS 29.244 §6.4), so it is not applied twice.
 //!
-//! The UPF also reports downlink data for a UE in CM-IDLE (PFCP Session
-//! Report Request, TS 29.244 §7.5.8), when the datapath notifies it.
+//! The UPF also takes the downlink packets the datapath buffers for a UE in
+//! CM-IDLE, and reports downlink data to the SMF (PFCP Session Report
+//! Request, TS 29.244 §7.5.8).
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -15,7 +16,8 @@ use corus_pfcp::{Ie, Message};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use crate::session::Sessions;
+use crate::datapath::Buffered;
+use crate::session::{Report, Sessions};
 
 /// Responses kept for answering retransmissions.
 const RESPONSE_CACHE: usize = 1024;
@@ -31,7 +33,7 @@ pub async fn serve(
     socket: UdpSocket,
     node_id: NodeId,
     sessions: Arc<Sessions>,
-    mut notifications: Option<mpsc::UnboundedReceiver<u32>>,
+    mut buffered: Option<mpsc::UnboundedReceiver<Buffered>>,
 ) {
     let recovery = ies::ntp_now();
     let mut cache: HashMap<(SocketAddr, u32), Vec<u8>> = HashMap::new();
@@ -41,13 +43,15 @@ pub async fn serve(
     loop {
         let received = tokio::select! {
             r = socket.recv_from(&mut buf) => r,
-            Some(ue) = async {
-                match notifications.as_mut() {
-                    Some(n) => n.recv().await,
+            Some((ue, packet)) = async {
+                match buffered.as_mut() {
+                    Some(b) => b.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
-                report_downlink_data(&socket, &sessions, ue, &mut sequence).await;
+                if let Some(report) = sessions.buffered(ue, packet) {
+                    report_downlink_data(&socket, report, &mut sequence).await;
+                }
                 continue;
             }
         };
@@ -125,13 +129,10 @@ pub async fn serve(
     }
 }
 
-/// PFCP Session Report Request with a Downlink Data Report for the session
-/// whose downlink rule `ue` notified. Not retransmitted: the next downlink
-/// packet after the SMF re-arms the rule notifies again.
-async fn report_downlink_data(socket: &UdpSocket, sessions: &Sessions, ue: u32, sequence: &mut u32) {
-    let Some((peer, cp_seid, pdr)) = sessions.downlink_data(ue) else {
-        return;
-    };
+/// PFCP Session Report Request with a Downlink Data Report. Not
+/// retransmitted: when the SMF asks to be notified again, the next held
+/// packet is reported.
+async fn report_downlink_data(socket: &UdpSocket, (peer, cp_seid, pdr): Report, sequence: &mut u32) {
     let seq = *sequence;
     *sequence = (*sequence + 1) & 0x00ff_ffff;
     let request = Message::new(

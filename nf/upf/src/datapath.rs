@@ -3,8 +3,12 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use corus_upf_common::{ACTION_DROP, ACTION_NOTIFY, DownlinkRule, UplinkRule};
+use corus_upf_common::{ACTION_BUFFER, DownlinkRule, UplinkRule};
 use tokio::sync::mpsc;
+
+/// A downlink packet the datapath buffered: its rule's key (the UE's
+/// address) and the IP packet.
+pub type Buffered = (u32, Vec<u8>);
 
 /// Forwarding rules, keyed as the eBPF maps key them (see corus-upf-common).
 pub trait Datapath: Send + Sync + std::fmt::Debug {
@@ -16,11 +20,14 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     fn counters(&self) -> [u64; 3] {
         [0; 3]
     }
-    /// Downlink data notifications: the key of each `ACTION_NOTIFY` rule a
-    /// packet arrived for. Taken once, by the N4 side.
-    fn take_notifications(&self) -> Option<mpsc::UnboundedReceiver<u32>> {
+    /// The downlink packets that arrive for `ACTION_BUFFER` rules. Taken
+    /// once, by the N4 side.
+    fn take_buffered(&self) -> Option<mpsc::UnboundedReceiver<Buffered>> {
         None
     }
+    /// Send an IP packet to the UE down the GTP-U tunnel of a forwarding
+    /// downlink rule, from userspace (a packet that was buffered).
+    fn send_downlink(&self, rule: &DownlinkRule, packet: &[u8]) -> anyhow::Result<()>;
 }
 
 /// Rules in memory, forwarding nothing.
@@ -28,33 +35,33 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
 pub struct Memory {
     pub uplink: Mutex<HashMap<u32, UplinkRule>>,
     pub downlink: Mutex<HashMap<u32, DownlinkRule>>,
-    notify: mpsc::UnboundedSender<u32>,
-    notifications: Mutex<Option<mpsc::UnboundedReceiver<u32>>>,
+    /// What [`Datapath::send_downlink`] sent: the rule and the packet.
+    pub sent: Mutex<Vec<(DownlinkRule, Vec<u8>)>>,
+    buffer: mpsc::UnboundedSender<Buffered>,
+    buffered: Mutex<Option<mpsc::UnboundedReceiver<Buffered>>>,
 }
 
 impl Default for Memory {
     fn default() -> Self {
-        let (notify, notifications) = mpsc::unbounded_channel();
+        let (buffer, buffered) = mpsc::unbounded_channel();
         Memory {
             uplink: Mutex::default(),
             downlink: Mutex::default(),
-            notify,
-            notifications: Mutex::new(Some(notifications)),
+            sent: Mutex::default(),
+            buffer,
+            buffered: Mutex::new(Some(buffered)),
         }
     }
 }
 
 impl Memory {
     /// What the XDP program does with a downlink packet for `ue_ipv4`, as
-    /// far as notification goes: for an `ACTION_NOTIFY` rule, notify and
-    /// make the rule drop. For tests.
-    pub fn downlink_packet(&self, ue_ipv4: u32) {
-        let mut rules = self.downlink.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rule) = rules.get_mut(&ue_ipv4)
-            && rule.action == ACTION_NOTIFY
-        {
-            rule.action = ACTION_DROP;
-            let _ = self.notify.send(ue_ipv4);
+    /// far as buffering goes: for an `ACTION_BUFFER` rule, hand it to
+    /// userspace. For tests.
+    pub fn downlink_packet(&self, ue_ipv4: u32, packet: &[u8]) {
+        let rules = self.downlink.lock().unwrap_or_else(|e| e.into_inner());
+        if rules.get(&ue_ipv4).is_some_and(|r| r.action == ACTION_BUFFER) {
+            let _ = self.buffer.send((ue_ipv4, packet.to_vec()));
         }
     }
 }
@@ -83,7 +90,15 @@ impl Datapath for Memory {
         Ok(())
     }
 
-    fn take_notifications(&self) -> Option<mpsc::UnboundedReceiver<u32>> {
-        self.notifications.lock().unwrap_or_else(|e| e.into_inner()).take()
+    fn take_buffered(&self) -> Option<mpsc::UnboundedReceiver<Buffered>> {
+        self.buffered.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn send_downlink(&self, rule: &DownlinkRule, packet: &[u8]) -> anyhow::Result<()> {
+        self.sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((*rule, packet.to_vec()));
+        Ok(())
     }
 }
