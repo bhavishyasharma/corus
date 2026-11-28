@@ -22,6 +22,12 @@ cleanup() {
   [ -n "${RUN:-}" ] && cp "$RUN"/*.log "$LOG/" 2>/dev/null || true
   if [ "$status" -ne 0 ] && [ -n "${RUN:-}" ]; then
     echo "FAIL; the UPF's log:"; sed -E 's/\x1b\[[0-9;]*m//g' "$RUN/upf.log" 2>/dev/null | tail -30
+    # In GitHub Actions, also as an annotation (readable without the job log).
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+      summary=$( { cat "$RUN/pfcp-session.out" "$RUN/test.out" 2>/dev/null; sed -E 's/\x1b\[[0-9;]*m//g' "$RUN/upf.log" 2>/dev/null | grep -v "^ *;" | tail -12; } \
+        | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+      echo "::error title=UPF datapath::$summary"
+    fi
   fi
   pkill -f pfcp-session 2>/dev/null || true
   "$LAB/netns.sh" down
@@ -52,7 +58,7 @@ for _ in $(seq 150); do [ -s "$RUN/pfcp-session.out" ] && break; sleep 0.1; done
 UL_TEID=$(head -1 "$RUN/pfcp-session.out")
 echo "uplink TEID $UL_TEID"
 
-ip netns exec ran python3 - "$UL_TEID" "$GNB_TEID" <<'PY'
+ip netns exec ran python3 - "$UL_TEID" "$GNB_TEID" > >(tee "$RUN/test.out") 2>&1 <<'PY'
 import socket, struct, sys
 ul_teid, gnb_teid = int(sys.argv[1], 16), int(sys.argv[2], 16)
 
