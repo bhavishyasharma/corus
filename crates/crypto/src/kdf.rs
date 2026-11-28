@@ -50,6 +50,42 @@ pub fn kseaf(kausf: &[u8; 32], serving_network_name: &str) -> [u8; 32] {
     kdf(kausf, 0x6c, &[serving_network_name.as_bytes()])
 }
 
+/// The ABBA parameter for the initial set of 5GS security features
+/// (TS 33.501 Annex A.7.1).
+pub const ABBA_INITIAL: [u8; 2] = [0x00, 0x00];
+
+/// K_AMF from K_SEAF (TS 33.501 Annex A.7). `supi` is the IMSI digits (for an
+/// IMSI-based SUPI) or the NAI, as a character string.
+pub fn kamf(kseaf: &[u8; 32], supi: &str, abba: &[u8]) -> [u8; 32] {
+    kdf(kseaf, 0x6d, &[supi.as_bytes(), abba])
+}
+
+/// Algorithm type distinguishers (TS 33.501 Annex A.8, Table A.8-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AlgorithmType {
+    NasEnc = 0x01,
+    NasInt = 0x02,
+    RrcEnc = 0x03,
+    RrcInt = 0x04,
+    UpEnc = 0x05,
+    UpInt = 0x06,
+}
+
+/// A 128-bit algorithm key, such as K_NASint from K_AMF: the 128 least
+/// significant bits of the KDF output (TS 33.501 Annex A.8). `algorithm` is
+/// the algorithm identity (2 for 128-NIA2/128-NEA2).
+pub fn algorithm_key(key: &[u8; 32], kind: AlgorithmType, algorithm: u8) -> [u8; 16] {
+    let out = kdf(key, 0x69, &[&[kind as u8], &[algorithm & 0x0f]]);
+    out[16..].try_into().unwrap()
+}
+
+/// K_gNB from K_AMF and the uplink NAS COUNT, for 3GPP access (TS 33.501
+/// Annex A.9).
+pub fn kgnb(kamf: &[u8; 32], uplink_nas_count: u32) -> [u8; 32] {
+    kdf(kamf, 0x6e, &[&uplink_nas_count.to_be_bytes(), &[0x01]])
+}
+
 fn ck_ik(ck: &[u8; 16], ik: &[u8; 16]) -> [u8; 32] {
     let mut key = [0u8; 32];
     key[..16].copy_from_slice(ck);
@@ -93,6 +129,22 @@ mod tests {
             kseaf(&kausf, sn),
             h::<32>("8dff166c02edd5b177950d50cdd3fe93756cc53951856a95cb5ee9aabd35e220")
         );
+    }
+
+    const KAMF: &str = "daae216bc3dc9c6e0db9e56d2b744ea247d67eed51fdf2411847d056ec45a666";
+    const KNASINT: &str = "06c661bdcb505f1690bea90685d939f5";
+    const KNASENC: &str = "d4c73a6303aa6b0cae734c0518134f1e";
+    const KGNB: &str = "d5b4598dcce4a0ce1232001e8ebe0d4d312226c08928239324639f0865d7ea9d";
+
+    /// Likewise from the Python reference, continuing from K_SEAF above.
+    #[test]
+    fn nas_key_hierarchy_matches_a_reference_implementation() {
+        let kseaf = h::<32>("8dff166c02edd5b177950d50cdd3fe93756cc53951856a95cb5ee9aabd35e220");
+        let kamf = kamf(&kseaf, "001010000000001", &ABBA_INITIAL);
+        assert_eq!(kamf, h::<32>(KAMF));
+        assert_eq!(algorithm_key(&kamf, AlgorithmType::NasInt, 2), h::<16>(KNASINT));
+        assert_eq!(algorithm_key(&kamf, AlgorithmType::NasEnc, 2), h::<16>(KNASENC));
+        assert_eq!(kgnb(&kamf, 0), h::<32>(KGNB));
     }
 
     #[test]

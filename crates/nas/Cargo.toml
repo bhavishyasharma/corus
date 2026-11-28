@@ -10,3 +10,12 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+corus-crypto.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+corus-ngap = { path = "../ngap" }
+hex.workspace = true
+regex = "1"

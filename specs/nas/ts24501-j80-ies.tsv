@@ -1,0 +1,670 @@
+clause	message	iei	ie	type	reference	presence	format	length
+8.2.1.1.1	AUTHENTICATION REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.1.1.1	AUTHENTICATION REQUEST		Security header type	Security header type	9.3	M	V	1/2
+8.2.1.1.1	AUTHENTICATION REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.1.1.1	AUTHENTICATION REQUEST		Authentication request message identity	Message type	9.7	M	V	1
+8.2.1.1.1	AUTHENTICATION REQUEST		ngKSI	NAS key set identifier	9.11.3.32	M	V	1/2
+8.2.1.1.1	AUTHENTICATION REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.1.1.1	AUTHENTICATION REQUEST		ABBA	ABBA	9.11.3.10	M	LV	3-n
+8.2.1.1.1	AUTHENTICATION REQUEST	21	Authentication parameter RAND (5G authentication challenge)	Authentication parameter RAND	9.11.3.16	O	TV	17
+8.2.1.1.1	AUTHENTICATION REQUEST	20	Authentication parameter AUTN (5G authentication challenge)	Authentication parameter AUTN	9.11.3.15	O	TLV	18
+8.2.1.1.1	AUTHENTICATION REQUEST	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.2.2.1.1	AUTHENTICATION RESPONSE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.2.1.1	AUTHENTICATION RESPONSE		Security header type	Security header type	9.3	M	V	1/2
+8.2.2.1.1	AUTHENTICATION RESPONSE		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.2.1.1	AUTHENTICATION RESPONSE		Authentication response message identity	Message type	9.7	M	V	1
+8.2.2.1.1	AUTHENTICATION RESPONSE	2D	Authentication response parameter	Authentication response parameter	9.11.3.17	O	TLV	18
+8.2.2.1.1	AUTHENTICATION RESPONSE	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.2.3.1.1	AUTHENTICATION RESULT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.3.1.1	AUTHENTICATION RESULT		Security header type	Security header type	9.3	M	V	1/2
+8.2.3.1.1	AUTHENTICATION RESULT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.3.1.1	AUTHENTICATION RESULT		Authentication result message identity	Message type	9.7	M	V	1
+8.2.3.1.1	AUTHENTICATION RESULT		ngKSI	NAS key set identifier	9.11.3.32	M	V	1/2
+8.2.3.1.1	AUTHENTICATION RESULT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.3.1.1	AUTHENTICATION RESULT		EAP message	EAP message	9.11.2.2	M	LV-E	6-1502
+8.2.3.1.1	AUTHENTICATION RESULT	38	ABBA	ABBA	9.11.3.10	O	TLV	4-n
+8.2.3.1.1	AUTHENTICATION RESULT	55	AUN3 device security key	AUN3 device security key	9.11.3.107	O	TLV	36-n
+8.2.4.1.1	AUTHENTICATION FAILURE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.4.1.1	AUTHENTICATION FAILURE		Security header type	Security header type	9.3	M	V	1/2
+8.2.4.1.1	AUTHENTICATION FAILURE		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.4.1.1	AUTHENTICATION FAILURE		Authentication failure message identity	Message type	9.7	M	V	1
+8.2.4.1.1	AUTHENTICATION FAILURE		5GMM cause	5GMM cause	9.11.3.2	M	V	1
+8.2.4.1.1	AUTHENTICATION FAILURE	30	Authentication failure parameter	Authentication failure parameter	9.11.3.14	O	TLV	16
+8.2.5.1.1	AUTHENTICATION REJECT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.5.1.1	AUTHENTICATION REJECT		Security header type	Security header type	9.3	M	V	1/2
+8.2.5.1.1	AUTHENTICATION REJECT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.5.1.1	AUTHENTICATION REJECT		Authentication reject message identity	Message type	9.7	M	V	1
+8.2.5.1.1	AUTHENTICATION REJECT	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.2.6.1.1	REGISTRATION REQUEST		Extended protocol discriminator	Extended Protocol discriminator	9.2	M	V	1
+8.2.6.1.1	REGISTRATION REQUEST		Security header type	Security header type	9.3	M	V	1/2
+8.2.6.1.1	REGISTRATION REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.6.1.1	REGISTRATION REQUEST		Registration request message identity	Message type	9.7	M	V	1
+8.2.6.1.1	REGISTRATION REQUEST		5GS registration type	5GS registration type	9.11.3.7	M	V	1/2
+8.2.6.1.1	REGISTRATION REQUEST		ngKSI	NAS key set identifier	9.11.3.32	M	V	1/2
+8.2.6.1.1	REGISTRATION REQUEST		5GS mobile identity	5GS mobile identity	9.11.3.4	M	LV-E	6-n
+8.2.6.1.1	REGISTRATION REQUEST	C-	Non-current native NAS key set identifier	NAS key set identifier	9.11.3.32	O	TV	1
+8.2.6.1.1	REGISTRATION REQUEST	10	5GMM capability	5GMM capability	9.11.3.1	O	TLV	3-15
+8.2.6.1.1	REGISTRATION REQUEST	2E	UE security capability	UE security capability	9.11.3.54	O	TLV	4-10
+8.2.6.1.1	REGISTRATION REQUEST	2F	Requested NSSAI	NSSAI	9.11.3.37	O	TLV	4-74
+8.2.6.1.1	REGISTRATION REQUEST	52	Last visited registered TAI	5GS tracking area identity	9.11.3.8	O	TV	7
+8.2.6.1.1	REGISTRATION REQUEST	17	S1 UE network capability	S1 UE network capability	9.11.3.48	O	TLV	4-15
+8.2.6.1.1	REGISTRATION REQUEST	40	Uplink data status	Uplink data status	9.11.3.57	O	TLV	4-34
+8.2.6.1.1	REGISTRATION REQUEST	50	PDU session status	PDU session status	9.11.3.44	O	TLV	4-34
+8.2.6.1.1	REGISTRATION REQUEST	B-	MICO indication	MICO indication	9.11.3.31	O	TV	1
+8.2.6.1.1	REGISTRATION REQUEST	2B	UE status	UE status	9.11.3.56	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	77	Additional GUTI	5GS mobile identity	9.11.3.4	O	TLV-E	14
+8.2.6.1.1	REGISTRATION REQUEST	25	Allowed PDU session status	Allowed PDU session status	9.11.3.13	O	TLV	4-34
+8.2.6.1.1	REGISTRATION REQUEST	18	UE's usage setting	UE's usage setting	9.11.3.55	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	51	Requested DRX parameters	5GS DRX parameters	9.11.3.2A	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	70	EPS NAS message container	EPS NAS message container	9.11.3.24	O	TLV-E	4-n
+8.2.6.1.1	REGISTRATION REQUEST	74	LADN indication	LADN indication	9.11.3.29	O	TLV-E	3-811
+8.2.6.1.1	REGISTRATION REQUEST	8-	Payload container type	Payload container type	9.11.3.40	O	TV	1
+8.2.6.1.1	REGISTRATION REQUEST	7B	Payload container	Payload container	9.11.3.39	O	TLV-E	4-65538
+8.2.6.1.1	REGISTRATION REQUEST	9-	Network slicing indication	Network slicing indication	9.11.3.36	O	TV	1
+8.2.6.1.1	REGISTRATION REQUEST	53	5GS update type	5GS update type	9.11.3.9A	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	41	Mobile station classmark 2	Mobile station classmark 2	9.11.3.31C	O	TLV	5
+8.2.6.1.1	REGISTRATION REQUEST	42	Supported codecs	Supported codec list	9.11.3.51A	O	TLV	5-n
+8.2.6.1.1	REGISTRATION REQUEST	71	NAS message container	NAS message container	9.11.3.33	O	TLV-E	4-n
+8.2.6.1.1	REGISTRATION REQUEST	60	EPS bearer context status	EPS bearer context status	9.11.3.23A	O	TLV	4
+8.2.6.1.1	REGISTRATION REQUEST	6E	Requested extended DRX parameters	Extended DRX parameters	9.11.3.26A	O	TLV	3-4
+8.2.6.1.1	REGISTRATION REQUEST	6A	T3324 value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	67	UE radio capability ID	UE radio capability ID	9.11.3.68	O	TLV	3-n
+8.2.6.1.1	REGISTRATION REQUEST	35	Requested mapped NSSAI	Mapped NSSAI	9.11.3.31B	O	TLV	3-42
+8.2.6.1.1	REGISTRATION REQUEST	48	Additional information requested	Additional information requested	9.11.3.12A	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	1A	Requested WUS assistance information	WUS assistance information	9.11.3.71	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	A-	N5GC indication	N5GC indication	9.11.3.72	O	TV	1
+8.2.6.1.1	REGISTRATION REQUEST	30	Requested NB-N1 mode DRX parameters	NB-N1 mode DRX parameters	9.11.3.73	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	29	UE request type	UE request type	9.11.3.76	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	28	Paging restriction	Paging restriction	9.11.3.77	O	TLV	3-35
+8.2.6.1.1	REGISTRATION REQUEST	72	Service-level-AA container	Service-level-AA container	9.11.2.10	O	TLV-E	4-65538
+8.2.6.1.1	REGISTRATION REQUEST	32	NID	NID	9.11.3.79	O	TLV	8
+8.2.6.1.1	REGISTRATION REQUEST	16	UE determined PLMN with disaster condition	PLMN identity	9.11.3.85	O	TLV	5
+8.2.6.1.1	REGISTRATION REQUEST	2A	Requested PEIPS assistance information	PEIPS assistance information	9.11.3.80	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	3B	Requested T3512 value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	3C	Unavailability information	Unavailability information	9.11.2.20	O	TLV	3-9
+8.2.6.1.1	REGISTRATION REQUEST	3F	Non-3GPP path switching information	Non-3GPP path switching information	9.11.3.102	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	56	AUN3 indication	AUN3 indication	9.11.3.104	O	TLV	3
+8.2.6.1.1	REGISTRATION REQUEST	64	Requested LP-WUSPS assistance information	LP-WUSPS assistance information	9.11.3.111	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.7.1.1	REGISTRATION ACCEPT		Security header type	Security header type	9.3	M	V	1/2
+8.2.7.1.1	REGISTRATION ACCEPT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.7.1.1	REGISTRATION ACCEPT		Registration accept message identity	Message type	9.7	M	V	1
+8.2.7.1.1	REGISTRATION ACCEPT		5GS registration result	5GS registration result	9.11.3.6	M	LV	2
+8.2.7.1.1	REGISTRATION ACCEPT	77	5G-GUTI	5GS mobile identity	9.11.3.4	O	TLV-E	14
+8.2.7.1.1	REGISTRATION ACCEPT	4A	Equivalent PLMNs	PLMN list	9.11.3.45	O	TLV	5-47
+8.2.7.1.1	REGISTRATION ACCEPT	54	TAI list	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.7.1.1	REGISTRATION ACCEPT	15	Allowed NSSAI	NSSAI	9.11.3.37	O	TLV	4-74
+8.2.7.1.1	REGISTRATION ACCEPT	11	Rejected NSSAI	Rejected NSSAI	9.11.3.46	O	TLV	4-42
+8.2.7.1.1	REGISTRATION ACCEPT	31	Configured NSSAI	NSSAI	9.11.3.37	O	TLV	4-146
+8.2.7.1.1	REGISTRATION ACCEPT	21	5GS network feature support	5GS network feature support	9.11.3.5	O	TLV	3-6
+8.2.7.1.1	REGISTRATION ACCEPT	50	PDU session status	PDU session status	9.11.3.44	O	TLV	4-34
+8.2.7.1.1	REGISTRATION ACCEPT	26	PDU session reactivation result	PDU session reactivation result	9.11.3.42	O	TLV	4-34
+8.2.7.1.1	REGISTRATION ACCEPT	72	PDU session reactivation result error cause	PDU session reactivation result error cause	9.11.3.43	O	TLV-E	5-515
+8.2.7.1.1	REGISTRATION ACCEPT	79	LADN information	LADN information	9.11.3.30	O	TLV-E	13-1715
+8.2.7.1.1	REGISTRATION ACCEPT	B-	MICO indication	MICO indication	9.11.3.31	O	TV	1
+8.2.7.1.1	REGISTRATION ACCEPT	9-	Network slicing indication	Network slicing indication	9.11.3.36	O	TV	1
+8.2.7.1.1	REGISTRATION ACCEPT	27	Service area list	Service area list	9.11.3.49	O	TLV	6-114
+8.2.7.1.1	REGISTRATION ACCEPT	5E	T3512 value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	5D	Non-3GPP de-registration timer value	GPRS timer 2	9.11.2.4	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	16	T3502 value	GPRS timer 2	9.11.2.4	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	34	Emergency number list	Emergency number list	9.11.3.23	O	TLV	5-50
+8.2.7.1.1	REGISTRATION ACCEPT	7A	Extended emergency number list	Extended emergency number list	9.11.3.26	O	TLV-E	7-65538
+8.2.7.1.1	REGISTRATION ACCEPT	73	SOR transparent container	SOR transparent container	9.11.3.51	O	TLV-E	20-n
+8.2.7.1.1	REGISTRATION ACCEPT	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.2.7.1.1	REGISTRATION ACCEPT	A-	NSSAI inclusion mode	NSSAI inclusion mode	9.11.3.37A	O	TV	1
+8.2.7.1.1	REGISTRATION ACCEPT	76	Operator-defined access category definitions	Operator-defined access category definitions	9.11.3.38	O	TLV-E	3-8323
+8.2.7.1.1	REGISTRATION ACCEPT	51	Negotiated DRX parameters	5GS DRX parameters	9.11.3.2A	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	D-	Non-3GPP NW policies	Non-3GPP NW provided policies	9.11.3.36A	O	TV	1
+8.2.7.1.1	REGISTRATION ACCEPT	60	EPS bearer context status	EPS bearer context status	9.11.3.23A	O	TLV	4
+8.2.7.1.1	REGISTRATION ACCEPT	6E	Negotiated extended DRX parameters	Extended DRX parameters	9.11.3.26A	O	TLV	3-4
+8.2.7.1.1	REGISTRATION ACCEPT	6C	T3447 value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	6B	T3448 value	GPRS timer 2	9.11.2.4	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	6A	T3324 value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	67	UE radio capability ID	UE radio capability ID	9.11.3.68	O	TLV	3-n
+8.2.7.1.1	REGISTRATION ACCEPT	E-	UE radio capability ID deletion indication	UE radio capability ID deletion indication	9.11.3.69	O	TV	1
+8.2.7.1.1	REGISTRATION ACCEPT	39	Pending NSSAI	NSSAI	9.11.3.37	O	TLV	4-146
+8.2.7.1.1	REGISTRATION ACCEPT	74	Ciphering key data	Ciphering key data	9.11.3.18C	O	TLV-E	34-n
+8.2.7.1.1	REGISTRATION ACCEPT	75	CAG information list	CAG information list	9.11.3.18A	O	TLV-E	3-n
+8.2.7.1.1	REGISTRATION ACCEPT	1B	Truncated 5G-S-TMSI configuration	Truncated 5G-S-TMSI configuration	9.11.3.70	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	1C	Negotiated WUS assistance information	WUS assistance information	9.11.3.71	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	29	Negotiated NB-N1 mode DRX parameters	NB-N1 mode DRX parameters	9.11.3.73	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	68	Extended rejected NSSAI	Extended rejected NSSAI	9.11.3.75	O	TLV	5-90
+8.2.7.1.1	REGISTRATION ACCEPT	7B	Service-level-AA container	Service-level-AA container	9.11.2.10	O	TLV-E	4-65538
+8.2.7.1.1	REGISTRATION ACCEPT	33	Negotiated PEIPS assistance information	PEIPS assistance information	9.11.3.80	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	35	5GS additional request result	5GS additional request result	9.11.3.81	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	70	NSSRG information	NSSRG information	9.11.3.82	O	TLV-E	7-4099
+8.2.7.1.1	REGISTRATION ACCEPT	14	Disaster roaming wait range	Registration wait range	9.11.3.84	O	TLV	4
+8.2.7.1.1	REGISTRATION ACCEPT	2C	Disaster return wait range	Registration wait range	9.11.3.84	O	TLV	4
+8.2.7.1.1	REGISTRATION ACCEPT	13	List of PLMNs to be used in disaster condition	List of PLMNs to be used in disaster condition	9.11.3.83	O	TLV	2-n
+8.2.7.1.1	REGISTRATION ACCEPT	1D	Forbidden TAI(s) for the list of "5GS forbidden tracking areas for roaming"	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.7.1.1	REGISTRATION ACCEPT	1E	Forbidden TAI(s) for the list of "5GS forbidden tracking areas for regional provision of service"	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.7.1.1	REGISTRATION ACCEPT	71	Extended CAG information list	Extended CAG information list	9.11.3.86	O	TLV-E	3-n
+8.2.7.1.1	REGISTRATION ACCEPT	7C	NSAG information	NSAG information	9.11.3.87	O	TLV-E	9-3143
+8.2.7.1.1	REGISTRATION ACCEPT	3D	Equivalent SNPNs	SNPN list	9.11.3.92	O	TLV	11-137
+8.2.7.1.1	REGISTRATION ACCEPT	32	NID	NID	9.11.3.79	O	TLV	8
+8.2.7.1.1	REGISTRATION ACCEPT	7D	Registration accept type 6 IE container	Type 6 IE container	9.11.3.98	O	TLV-E	6-65538
+8.2.7.1.1	REGISTRATION ACCEPT	4B	RAN timing synchronization	RAN timing synchronization	9.11.3.95	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	4C	Alternative NSSAI	Alternative NSSAI	9.11.3.97	O	TLV	2-146
+8.2.7.1.1	REGISTRATION ACCEPT	4F	Discontinuous coverage maximum time offset	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	5B	S-NSSAI time validity information	S-NSSAI time validity information	9.11.3.101	O	TLV	23-257
+8.2.7.1.1	REGISTRATION ACCEPT	3C	Unavailability configuration	Unavailability configuration	9.11.2.21	O	TLV	3-6
+8.2.7.1.1	REGISTRATION ACCEPT	5C	Feature authorization indication	Feature authorization indication	9.11.3.105	O	TLV	3-257
+8.2.7.1.1	REGISTRATION ACCEPT	61	On-demand NSSAI	On-demand NSSAI	9.11.3.108	O	TLV	5-210
+8.2.7.1.1	REGISTRATION ACCEPT	63	Access technology utilization control	Access technology utilization control	9.11.3.110	O	TLV	4-5
+8.2.7.1.1	REGISTRATION ACCEPT	64	Negotiated LP-WUSPS assistance information	LP-WUSPS assistance information	9.11.3.111	O	TLV	3
+8.2.7.1.1	REGISTRATION ACCEPT	8-	LP-WUS status	LP-WUS status	9.11.3.112	O	TV	1
+8.2.8.1.1	REGISTRATION COMPLETE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.8.1.1	REGISTRATION COMPLETE		Security header type	Security header type	9.3	M	V	1/2
+8.2.8.1.1	REGISTRATION COMPLETE		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.8.1.1	REGISTRATION COMPLETE		Registration complete message identity	Message type	9.7	M	V	1
+8.2.8.1.1	REGISTRATION COMPLETE	73	SOR transparent container	SOR transparent container	9.11.3.51	O	TLV-E	20
+8.2.9.1.1	REGISTRATION REJECT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.9.1.1	REGISTRATION REJECT		Security header type	Security header type	9.3	M	V	1/2
+8.2.9.1.1	REGISTRATION REJECT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.9.1.1	REGISTRATION REJECT		Registration reject message identity	Message type	9.7	M	V	1
+8.2.9.1.1	REGISTRATION REJECT		5GMM cause	5GMM cause	9.11.3.2	M	V	1
+8.2.9.1.1	REGISTRATION REJECT	5F	T3346 value	GPRS timer 2	9.11.2.4	O	TLV	3
+8.2.9.1.1	REGISTRATION REJECT	16	T3502 value	GPRS timer 2	9.11.2.4	O	TLV	3
+8.2.9.1.1	REGISTRATION REJECT	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.2.9.1.1	REGISTRATION REJECT	69	Rejected NSSAI	Rejected NSSAI	9.11.3.46	O	TLV	4-42
+8.2.9.1.1	REGISTRATION REJECT	75	CAG information list	CAG information list	9.11.3.18A	O	TLV-E	3-n
+8.2.9.1.1	REGISTRATION REJECT	68	Extended rejected NSSAI	Extended rejected NSSAI	9.11.3.75	O	TLV	5-90
+8.2.9.1.1	REGISTRATION REJECT	2C	Disaster return wait range	Registration wait range	9.11.3.84	O	TLV	4
+8.2.9.1.1	REGISTRATION REJECT	71	Extended CAG information list	Extended CAG information list	9.11.3.86	O	TLV-E	3-n
+8.2.9.1.1	REGISTRATION REJECT	3A	Lower bound timer value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.9.1.1	REGISTRATION REJECT	1D	Forbidden TAI(s) for the list of "5GS forbidden tracking areas for roaming"	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.9.1.1	REGISTRATION REJECT	1E	Forbidden TAI(s) for the list of "5GS forbidden tracking areas for regional provision of service"	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.9.1.1	REGISTRATION REJECT	3E	N3IWF identifier	N3IWF identifier	9.11.3.93	O	TLV	7-n
+8.2.9.1.1	REGISTRATION REJECT	4D	TNAN information	TNAN information	9.11.3.94	O	TLV	3-n
+8.2.9.1.1	REGISTRATION REJECT	62	Extended 5GMM cause	Extended 5GMM cause	9.11.3.109	O	TLV	3
+8.2.9.1.1	REGISTRATION REJECT	63	Access technology utilization control	Access technology utilization control	9.11.3.110	O	TLV	4-5
+8.2.10.1.1	UL NAS TRANSPORT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.10.1.1	UL NAS TRANSPORT		Security header type	Security header type	9.3	M	V	1/2
+8.2.10.1.1	UL NAS TRANSPORT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.10.1.1	UL NAS TRANSPORT		UL NAS TRANSPORT message identity	Message type	9.7	M	V	1
+8.2.10.1.1	UL NAS TRANSPORT		Payload container type	Payload container type	9.11.3.40	M	V	1/2
+8.2.10.1.1	UL NAS TRANSPORT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.10.1.1	UL NAS TRANSPORT		Payload container	Payload container	9.11.3.39	M	LV-E	3-65537
+8.2.10.1.1	UL NAS TRANSPORT	12	PDU session ID	PDU session identity 2	9.11.3.41	C	TV	2
+8.2.10.1.1	UL NAS TRANSPORT	59	Old PDU session ID	PDU session identity 2	9.11.3.41	O	TV	2
+8.2.10.1.1	UL NAS TRANSPORT	8-	Request type	Request type	9.11.3.47	O	TV	1
+8.2.10.1.1	UL NAS TRANSPORT	22	S-NSSAI	S-NSSAI	9.11.2.8	O	TLV	3-10
+8.2.10.1.1	UL NAS TRANSPORT	25	DNN	DNN	9.11.2.1B	O	TLV	3-102
+8.2.10.1.1	UL NAS TRANSPORT	24	Additional information	Additional information	9.11.2.1	O	TLV	3-n
+8.2.10.1.1	UL NAS TRANSPORT	A-	MA PDU session information	MA PDU session information	9.11.3.31A	O	TV	1
+8.2.10.1.1	UL NAS TRANSPORT	F-	Release assistance indication	Release assistance indication	9.11.3.46A	O	TV	1
+8.2.10.1.1	UL NAS TRANSPORT	4E	Non-3GPP access path switching indication	Non-3GPP access path switching indication	9.11.3.99	O	TLV	3
+8.2.10.1.1	UL NAS TRANSPORT	5A	Alternative S-NSSAI	S-NSSAI	9.11.2.8	O	TLV	3-10
+8.2.10.1.1	UL NAS TRANSPORT	9-	Payload container information	Payload container information	9.11.3.106	O	TV	1
+8.2.11.1.1	DL NAS TRANSPORT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.11.1.1	DL NAS TRANSPORT		Security header type	Security header type	9.3	M	V	1/2
+8.2.11.1.1	DL NAS TRANSPORT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.11.1.1	DL NAS TRANSPORT		DL NAS TRANSPORT message identity	Message type	9.7	M	V	1
+8.2.11.1.1	DL NAS TRANSPORT		Payload container type	Payload container type	9.11.3.40	M	V	1/2
+8.2.11.1.1	DL NAS TRANSPORT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.11.1.1	DL NAS TRANSPORT		Payload container	Payload container	9.11.3.39	M	LV-E	3-65537
+8.2.11.1.1	DL NAS TRANSPORT	12	PDU session ID	PDU session identity 2	9.11.3.41	C	TV	2
+8.2.11.1.1	DL NAS TRANSPORT	24	Additional information	Additional information	9.11.2.1	O	TLV	3-n
+8.2.11.1.1	DL NAS TRANSPORT	58	5GMM cause	5GMM cause	9.11.3.2	O	TV	2
+8.2.11.1.1	DL NAS TRANSPORT	37	Back-off timer value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.11.1.1	DL NAS TRANSPORT	3A	Lower bound timer value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.12.1.1	DEREGISTRATION REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.12.1.1	DEREGISTRATION REQUEST		Security header type	Security header type	9.3	M	V	1/2
+8.2.12.1.1	DEREGISTRATION REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.12.1.1	DEREGISTRATION REQUEST		De-registration request message identity	Message type	9.7	M	V	1
+8.2.12.1.1	DEREGISTRATION REQUEST		De-registration type	De-registration type	9.11.3.20	M	V	1/2
+8.2.12.1.1	DEREGISTRATION REQUEST		ngKSI	NAS key set identifier	9.11.3.32	M	V	1/2
+8.2.12.1.1	DEREGISTRATION REQUEST		5GS mobile identity	5GS mobile identity	9.11.3.4	M	LV-E	6-n
+8.2.12.1.1	DEREGISTRATION REQUEST	3C	Unavailability information	Unavailability information	9.11.2.20	O	TLV	3-9
+8.2.12.1.1	DEREGISTRATION REQUEST	71	NAS message container	NAS message container	9.11.3.33	O	TLV-E	4-n
+8.2.13.1.1	DEREGISTRATION ACCEPT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.13.1.1	DEREGISTRATION ACCEPT		Security header type	Security header type	9.3	M	V	1/2
+8.2.13.1.1	DEREGISTRATION ACCEPT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.13.1.1	DEREGISTRATION ACCEPT		De-registration accept message identity	Message type	9.7	M	V	1
+8.2.14.1.1	DEREGISTRATION REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.14.1.1	DEREGISTRATION REQUEST		Security header type	Security header type	9.3	M	V	1/2
+8.2.14.1.1	DEREGISTRATION REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.14.1.1	DEREGISTRATION REQUEST		De-registration request message identity	Message type	9.7	M	V	1
+8.2.14.1.1	DEREGISTRATION REQUEST		De-registration type	De-registration type	9.11.3.20	M	V	1/2
+8.2.14.1.1	DEREGISTRATION REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.14.1.1	DEREGISTRATION REQUEST	58	5GMM cause	5GMM cause	9.11.3.2	O	TV	2
+8.2.14.1.1	DEREGISTRATION REQUEST	5F	T3346 value	GPRS timer 2	9.11.2.4	O	TLV	3
+8.2.14.1.1	DEREGISTRATION REQUEST	6D	Rejected NSSAI	Rejected NSSAI	9.11.3.46	O	TLV	4-42
+8.2.14.1.1	DEREGISTRATION REQUEST	75	CAG information list	CAG information list	9.11.3.18A	O	TLV-E	3-n
+8.2.14.1.1	DEREGISTRATION REQUEST	68	Extended rejected NSSAI	Extended rejected NSSAI	9.11.3.75	O	TLV	5-90
+8.2.14.1.1	DEREGISTRATION REQUEST	2C	Disaster return wait range	Registration wait range	9.11.3.84	O	TLV	4
+8.2.14.1.1	DEREGISTRATION REQUEST	71	Extended CAG information list	Extended CAG information list	9.11.3.86	O	TLV-E	3-n
+8.2.14.1.1	DEREGISTRATION REQUEST	3A	Lower bound timer value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.14.1.1	DEREGISTRATION REQUEST	1D	Forbidden TAI(s) for the list of "5GS forbidden tracking areas for roaming"	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.14.1.1	DEREGISTRATION REQUEST	1E	Forbidden TAI(s) for the list of "5GS forbidden tracking areas for regional provision of service"	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.14.1.1	DEREGISTRATION REQUEST	63	Access technology utilization control	Access technology utilization control	9.11.3.110	O	TLV	4-5
+8.2.15.1.1.1	DEREGISTRATION ACCEPT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.15.1.1.1	DEREGISTRATION ACCEPT		Security header type	Security header type	9.3	M	V	1/2
+8.2.15.1.1.1	DEREGISTRATION ACCEPT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.15.1.1.1	DEREGISTRATION ACCEPT		De-registration accept message identity	Message type	9.7	M	V	1
+8.2.16.1.1	SERVICE REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.16.1.1	SERVICE REQUEST		Security header type	Security header type	9.3	M	V	1/2
+8.2.16.1.1	SERVICE REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.16.1.1	SERVICE REQUEST		Service request message identity	Message type	9.7	M	V	1
+8.2.16.1.1	SERVICE REQUEST		ngKSI	NAS key set identifier	9.11.3.32	M	V	1/2
+8.2.16.1.1	SERVICE REQUEST		Service type	Service type	9.11.3.50	M	V	1/2
+8.2.16.1.1	SERVICE REQUEST		5G-S-TMSI	5GS mobile identity	9.11.3.4	M	LV-E	9
+8.2.16.1.1	SERVICE REQUEST	40	Uplink data status	Uplink data status	9.11.3.57	O	TLV	4-34
+8.2.16.1.1	SERVICE REQUEST	50	PDU session status	PDU session status	9.11.3.44	O	TLV	4-34
+8.2.16.1.1	SERVICE REQUEST	25	Allowed PDU session status	Allowed PDU session status	9.11.3.13	O	TLV	4-34
+8.2.16.1.1	SERVICE REQUEST	71	NAS message container	NAS message container	9.11.3.33	O	TLV-E	4-n
+8.2.16.1.1	SERVICE REQUEST	29	UE request type	UE request type	9.11.3.76	O	TLV	3
+8.2.16.1.1	SERVICE REQUEST	28	Paging restriction	Paging restriction	9.11.3.77	O	TLV	3-35
+8.2.17.1.1	SERVICE ACCEPT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.17.1.1	SERVICE ACCEPT		Security header type	Security header type	9.3	M	V	1/2
+8.2.17.1.1	SERVICE ACCEPT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.17.1.1	SERVICE ACCEPT		Service accept message identity	Message type	9.7	M	V	1
+8.2.17.1.1	SERVICE ACCEPT	50	PDU session status	PDU session status	9.11.3.44	O	TLV	4-34
+8.2.17.1.1	SERVICE ACCEPT	26	PDU session reactivation result	PDU session reactivation result	9.11.3.42	O	TLV	4-34
+8.2.17.1.1	SERVICE ACCEPT	72	PDU session reactivation result error cause	PDU session reactivation result error cause	9.11.3.43	O	TLV-E	5-515
+8.2.17.1.1	SERVICE ACCEPT	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.2.17.1.1	SERVICE ACCEPT	6B	T3448 value	GPRS timer 2	9.11.2.4	O	TLV	3
+8.2.17.1.1	SERVICE ACCEPT	34	5GS additional request result	5GS additional request result	9.11.3.81	O	TLV	3
+8.2.17.1.1	SERVICE ACCEPT	1D	Forbidden TAI(s) for the list of "5GS forbidden tracking areas for roaming"	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.17.1.1	SERVICE ACCEPT	1E	Forbidden TAI(s) for the list of "5GS forbidden tracking areas for regional provision of service"	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.18.1.1	SERVICE REJECT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.18.1.1	SERVICE REJECT		Security header type	Security header type	9.3	M	V	1/2
+8.2.18.1.1	SERVICE REJECT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.18.1.1	SERVICE REJECT		Service reject message identity	Message type	9.7	M	V	1
+8.2.18.1.1	SERVICE REJECT		5GMM cause	5GMM cause	9.11.3.2	M	V	1
+8.2.18.1.1	SERVICE REJECT	50	PDU session status	PDU session status	9.11.3.44	O	TLV	4-34
+8.2.18.1.1	SERVICE REJECT	5F	T3346 value	GPRS timer 2	9.11.2.4	O	TLV	3
+8.2.18.1.1	SERVICE REJECT	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.2.18.1.1	SERVICE REJECT	6B	T3448 value	GPRS timer 2	9.11.2.4	O	TLV	3
+8.2.18.1.1	SERVICE REJECT	75	CAG information list	CAG information list	9.11.3.18A	O	TLV-E	3-n
+8.2.18.1.1	SERVICE REJECT	2C	Disaster return wait range	Registration wait range	9.11.3.84	O	TLV	4
+8.2.18.1.1	SERVICE REJECT	71	Extended CAG information list	Extended CAG information list	9.11.3.86	O	TLV-E	3-n
+8.2.18.1.1	SERVICE REJECT	3A	Lower bound timer value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.18.1.1	SERVICE REJECT	1D	Forbidden TAI(s) for the list of "5GS forbidden tracking areas for roaming"	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.18.1.1	SERVICE REJECT	1E	Forbidden TAI(s) for the list of "5GS forbidden tracking areas for regional provision of service"	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.18.1.1	SERVICE REJECT	63	Access technology utilization control	Access technology utilization control	9.11.3.110	O	TLV	4-5
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND		Security header type	Security header type	9.3	M	V	1/2
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND		Configuration update command message identity	Message type	9.7	M	V	1
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	D-	Configuration update indication	Configuration update indication	9.11.3.18	O	TV	1
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	77	5G-GUTI	5GS mobile identity	9.11.3.4	O	TLV-E	14
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	54	TAI list	5GS tracking area identity list	9.11.3.9	O	TLV	9-114
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	15	Allowed NSSAI	NSSAI	9.11.3.37	O	TLV	4-74
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	27	Service area list	Service area list	9.11.3.49	O	TLV	6-114
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	43	Full name for network	Network name	9.11.3.35	O	TLV	3-n
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	45	Short name for network	Network name	9.11.3.35	O	TLV	3-n
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	46	Local time zone	Time zone	9.11.3.52	O	TV	2
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	47	Universal time and local time zone	Time zone and time	9.11.3.53	O	TV	8
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	49	Network daylight saving time	Daylight saving time	9.11.3.19	O	TLV	3
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	79	LADN information	LADN information	9.11.3.30	O	TLV-E	3-1715
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	B-	MICO indication	MICO indication	9.11.3.31	O	TV	1
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	9-	Network slicing indication	Network slicing indication	9.11.3.36	O	TV	1
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	31	Configured NSSAI	NSSAI	9.11.3.37	O	TLV	4-146
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	11	Rejected NSSAI	Rejected NSSAI	9.11.3.46	O	TLV	4-42
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	76	Operator-defined access category definitions	Operator-defined access category definitions	9.11.3.38	O	TLV-E	3-8323
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	F-	SMS indication	SMS indication	9.11.3.50A	O	TV	1
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	6C	T3447 value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	75	CAG information list	CAG information list	9.11.3.18A	O	TLV-E	3-n
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	67	UE radio capability ID	UE radio capability ID	9.11.3.68	O	TLV	3-n
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	A-	UE radio capability ID deletion indication	UE radio capability ID deletion indication	9.11.3.69	O	TV	1
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	44	5GS registration result	5GS registration result	9.11.3.6	O	TLV	3
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	1B	Truncated 5G-S-TMSI configuration	Truncated 5G-S-TMSI configuration	9.11.3.70	O	TLV	3
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	C-	Additional configuration indication	Additional configuration indication	9.11.3.74	O	TV	1
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	68	Extended rejected NSSAI	Extended rejected NSSAI	9.11.3.75	O	TLV	5-90
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	72	Service-level-AA container	Service-level-AA container	9.11.2.10	O	TLV-E	4-65538
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	70	NSSRG information	NSSRG information	9.11.3.82	O	TLV-E	7-4099
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	14	Disaster roaming wait range	Registration wait range	9.11.3.84	O	TLV	4
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	2C	Disaster return wait range	Registration wait range	9.11.3.84	O	TLV	4
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	13	List of PLMNs to be used in disaster condition	List of PLMNs to be used in disaster condition	9.11.3.83	O	TLV	2-n
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	71	Extended CAG information list	Extended CAG information list	9.11.3.86	O	TLV-E	3-n
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	1F	Updated PEIPS assistance information	PEIPS assistance information	9.11.3.80	O	TLV	3
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	73	NSAG information	NSAG information	9.11.3.87	O	TLV-E	9-3143
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	E-	Priority indicator	Priority indicator	9.11.3.91	O	TV	1
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	4B	RAN timing synchronization	RAN timing synchronization	9.11.3.95	O	TLV	3
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	78	Extended LADN information	Extended LADN information	9.11.3.96	O	TLV-E	3-1787
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	4C	Alternative NSSAI	Alternative NSSAI	9.11.3.97	O	TLV	2-146
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	7B	S-NSSAI location validity information	S-NSSAI location validity information	9.11.3.100	O	TLV-E	17-38611
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	5B	S-NSSAI time validity information	S-NSSAI time validity information	9.11.3.101	O	TLV	23-257
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	4F	Discontinuous coverage maximum time offset	GPRS timer 3	9.11.2.5	O	TLV	3
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	74	Partially allowed NSSAI	Partial NSSAI	9.11.3.103	O	TLV-E	3-808
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	7A	Partially rejected NSSAI	Partial NSSAI	9.11.3.103	O	TLV-E	3-808
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	5C	Feature authorization indication	Feature authorization indication	9.11.3.105	O	TLV	3-257
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	61	On-demand NSSAI	On-demand NSSAI	9.11.3.108	O	TLV	5-210
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	63	Access technology utilization control	Access technology utilization control	9.11.3.110	O	TLV	2-5
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	64	Updated LP-WUSPS assistance information	LP-WUSPS assistance information	9.11.3.111	O	TLV	2-3
+8.2.19.1.1	CONFIGURATION UPDATE COMMAND	8-	LP-WUS status	LP-WUS status	9.11.3.112	O	TV	1
+8.2.20.1.1	CONFIGURATION UPDATE COMPLETE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.20.1.1	CONFIGURATION UPDATE COMPLETE		Security header type	Security header type	9.3	M	V	1/2
+8.2.20.1.1	CONFIGURATION UPDATE COMPLETE		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.20.1.1	CONFIGURATION UPDATE COMPLETE		Configuration update complete message identity	Message type	9.7	M	V	1
+8.2.21.1.1	IDENTITY REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.21.1.1	IDENTITY REQUEST		Security header type	Security header type	9.3	M	V	1/2
+8.2.21.1.1	IDENTITY REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.21.1.1	IDENTITY REQUEST		Identity request message identity	Message type	9.7	M	V	1
+8.2.21.1.1	IDENTITY REQUEST		Identity type	5GS identity type	9.11.3.3	M	V	1/2
+8.2.21.1.1	IDENTITY REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.22.1.1	IDENTITY RESPONSE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.22.1.1	IDENTITY RESPONSE		Security header type	Security header type	9.3	M	V	1/2
+8.2.22.1.1	IDENTITY RESPONSE		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.22.1.1	IDENTITY RESPONSE		Identity response message identity	Message type	9.7	M	V	1
+8.2.22.1.1	IDENTITY RESPONSE		Mobile identity	5GS mobile identity	9.11.3.4	M	LV-E	3-n
+8.2.23.1.1	NOTIFICATION		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.23.1.1	NOTIFICATION		Security header type	Security header type	9.3	M	V	1/2
+8.2.23.1.1	NOTIFICATION		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.23.1.1	NOTIFICATION		Notification message identity	Message type	9.7	M	V	1
+8.2.23.1.1	NOTIFICATION		Access type	Access type	9.11.2.1A	M	V	1/2
+8.2.23.1.1	NOTIFICATION		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.2341.1	NOTIFICATION RESPONSE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.2341.1	NOTIFICATION RESPONSE		Security header type	Security header type	9.3	M	V	1/2
+8.2.2341.1	NOTIFICATION RESPONSE		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.2341.1	NOTIFICATION RESPONSE		Notification response message identity	Message type	9.7	M	V	1
+8.2.2341.1	NOTIFICATION RESPONSE	50	PDU session status	PDU session status	9.11.3.44	O	TLV	4-34
+8.2.25.1.1	SECURITY MODE COMMAND		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.25.1.1	SECURITY MODE COMMAND		Security header type	Security header type	9.3	M	V	1/2
+8.2.25.1.1	SECURITY MODE COMMAND		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.25.1.1	SECURITY MODE COMMAND		Security mode command message identity	Message type	9.7	M	V	1
+8.2.25.1.1	SECURITY MODE COMMAND		Selected NAS security algorithms	NAS security algorithms	9.11.3.34	M	V	1
+8.2.25.1.1	SECURITY MODE COMMAND		ngKSI	NAS key set identifier	9.11.3.32	M	V	1/2
+8.2.25.1.1	SECURITY MODE COMMAND		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.25.1.1	SECURITY MODE COMMAND		Replayed UE security capabilities	UE security capability	9.11.3.54	M	LV	3-9
+8.2.25.1.1	SECURITY MODE COMMAND	E-	IMEISV request	IMEISV request	9.11.3.28	O	TV	1
+8.2.25.1.1	SECURITY MODE COMMAND	57	Selected EPS NAS security algorithms	EPS NAS security algorithms	9.11.3.25	O	TV	2
+8.2.25.1.1	SECURITY MODE COMMAND	36	Additional 5G security information	Additional 5G security information	9.11.3.12	O	TLV	3
+8.2.25.1.1	SECURITY MODE COMMAND	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.2.25.1.1	SECURITY MODE COMMAND	38	ABBA	ABBA	9.11.3.10	O	TLV	4-n
+8.2.25.1.1	SECURITY MODE COMMAND	19	Replayed S1 UE security capabilities	S1 UE security capability	9.11.3.48A	O	TLV	4-7
+8.2.25.1.1	SECURITY MODE COMMAND	55	AUN3 device security key	AUN3 device security key	9.11.3.107	O	TLV	36-257
+8.2.26.1.1	SECURITY MODE COMPLETE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.26.1.1	SECURITY MODE COMPLETE		Security header type	Security header type	9.3	M	V	1/2
+8.2.26.1.1	SECURITY MODE COMPLETE		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.26.1.1	SECURITY MODE COMPLETE		Security mode complete message identity	Message type	9.6	M	V	1
+8.2.26.1.1	SECURITY MODE COMPLETE	77	IMEISV	5GS mobile identity	9.11.3.4	O	TLV-E	12
+8.2.26.1.1	SECURITY MODE COMPLETE	71	NAS message container	NAS message container	9.11.3.33	O	TLV-E	4-n
+8.2.26.1.1	SECURITY MODE COMPLETE	78	non-IMEISV PEI	5GS mobile identity	9.11.3.4	O	TLV-E	7-n
+8.2.27.1.1	SECURITY MODE REJECT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.27.1.1	SECURITY MODE REJECT		Security header type	Security header type	9.3	M	V	1/2
+8.2.27.1.1	SECURITY MODE REJECT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.27.1.1	SECURITY MODE REJECT		Security mode reject message identity	Message type	9.6	M	V	1
+8.2.27.1.1	SECURITY MODE REJECT		5GMM cause	5GMM cause	9.11.3.2	M	V	1
+8.2.28.1.1	SECURITY PROTECTED 5GS NAS MESSAGE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.28.1.1	SECURITY PROTECTED 5GS NAS MESSAGE		Security header type	Security header type	9.3	M	V	1/2
+8.2.28.1.1	SECURITY PROTECTED 5GS NAS MESSAGE		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.28.1.1	SECURITY PROTECTED 5GS NAS MESSAGE		Message authentication code	Message authentication code	9.8	M	V	4
+8.2.28.1.1	SECURITY PROTECTED 5GS NAS MESSAGE		Sequence number	Sequence number	9.10	M	V	1
+8.2.28.1.1	SECURITY PROTECTED 5GS NAS MESSAGE		Plain 5GS NAS message	Plain 5GS NAS message	9.9	M	V	3-n
+8.2.29.1.1	5GMM STATUS		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.29.1.1	5GMM STATUS		Security header type	Security header type	9.3	M	V	1/2
+8.2.29.1.1	5GMM STATUS		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.29.1.1	5GMM STATUS		5GMM STATUS message identity	Message type	9.7	M	V	1
+8.2.29.1.1	5GMM STATUS		5GMM cause	5GMM cause	9.11.3.2	M	V	1
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST		Security header type	Security header type	9.3	M	V	1/2
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST		Control plane service request message identity	Message type	9.7	M	V	1
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST		Control plane service type	Control plane service type	9.11.3.18D	M	V	1/2
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST		ngKSI	NAS key set identifier	9.11.3.32	M	V	1/2
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	6F	CIoT small data container	CIoT small data container	9.11.3.18B	O	TLV	4-257
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	8-	Payload container type	Payload container type	9.11.3.40	O	TV	1
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	7B	Payload container	Payload container	9.11.3.39	O	TLV-E	4-65538
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	12	PDU session ID	PDU session identity 2	9.11.3.41	C	TV	2
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	50	PDU session status	PDU session status	9.11.3.44	O	TLV	4-34
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	F-	Release assistance indication	Release assistance indication	9.11.3.46A	O	TV	1
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	40	Uplink data status	Uplink data status	9.11.3.57	O	TLV	4-34
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	71	NAS message container	NAS message container	9.11.3.33	O	TLV-E	4-n
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	24	Additional information	Additional information	9.11.2.1	O	TLV	3-n
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	25	Allowed PDU session status	Allowed PDU session status	9.11.3.13	O	TLV	4-34
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	29	UE request type	UE request type	9.11.3.76	O	TLV	3
+8.2.30.1.1	CONTROL PLANE SERVICE REQUEST	28	Paging restriction	Paging restriction	9.11.3.77	O	TLV	3-35
+8.2.31.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMMAND		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.31.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMMAND		Security header type	Security header type	9.3	M	V	1/2
+8.2.31.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMMAND		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.31.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMMAND		NETWORK SLICE-SPECIFIC AUTHENTICATION COMMAND message identity	Message type	9.7	M	V	1
+8.2.31.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMMAND		S-NSSAI	S-NSSAI	9.11.2.8	M	LV	2-5
+8.2.31.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMMAND		EAP message	EAP message	9.11.2.2	M	LV-E	6-1502
+8.2.32.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMPLETE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.32.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMPLETE		Security header type	Security header type	9.3	M	V	1/2
+8.2.32.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMPLETE		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.32.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMPLETE		NETWORK SLICE-SPECIFIC AUTHENTICATION COMPLETE message identity	Message type	9.7	M	V	1
+8.2.32.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMPLETE		S-NSSAI	S-NSSAI	9.11.2.8	M	LV	2-5
+8.2.32.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION COMPLETE		EAP message	EAP message	9.11.2.2	M	LV-E	6-1502
+8.2.33.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION RESULT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.33.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION RESULT		Security header type	Security header type	9.3	M	V	1/2
+8.2.33.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION RESULT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.33.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION RESULT		NETWORK SLICE-SPECIFIC AUTHENTICATION RESULT message identity	Message type	9.7	M	V	1
+8.2.33.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION RESULT		S-NSSAI	S-NSSAI	9.11.2.8	M	LV	2-5
+8.2.33.1.1	NETWORK SLICE-SPECIFIC AUTHENTICATION RESULT		EAP message	EAP message	9.11.2.2	M	LV-E	6-1502
+8.2.34.1	RELAY KEY REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.34.1	RELAY KEY REQUEST		Security header type	Security header type	9.3	M	V	1/2
+8.2.34.1	RELAY KEY REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.34.1	RELAY KEY REQUEST		Relay key request message identity	Message type	9.7	M	V	1
+8.2.34.1	RELAY KEY REQUEST		PRTI	ProSe relay transaction identity	9.11.3.88	M	V	1
+8.2.34.1	RELAY KEY REQUEST		Relay key request parameters	Relay key request parameters	9.11.3.89	M	LV	22-65537
+8.2.35.1	RELAY KEY ACCEPT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.35.1	RELAY KEY ACCEPT		Security header type	Security header type	9.3	M	V	1/2
+8.2.35.1	RELAY KEY ACCEPT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.35.1	RELAY KEY ACCEPT		Relay key accept message identity	Message type	9.7	M	V	1
+8.2.35.1	RELAY KEY ACCEPT		PRTI	ProSe relay transaction identity	9.11.3.88	M	V	1
+8.2.35.1	RELAY KEY ACCEPT		Relay key response parameters	Relay key response parameters	9.11.3.90	M	LV-E	51-65537
+8.2.35.1	RELAY KEY ACCEPT	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.2.36.1	RELAY KEY REJECT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.36.1	RELAY KEY REJECT		Security header type	Security header type	9.3	M	V	1/2
+8.2.36.1	RELAY KEY REJECT		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.36.1	RELAY KEY REJECT		Relay key reject message identity	Message type	9.7	M	V	1
+8.2.36.1	RELAY KEY REJECT		PRTI	ProSe relay transaction identity	9.11.3.88	M	V	1
+8.2.36.1	RELAY KEY REJECT	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.2.37.1	RELAY AUTHENTICATION REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.37.1	RELAY AUTHENTICATION REQUEST		Security header type	Security header type	9.3	M	V	1/2
+8.2.37.1	RELAY AUTHENTICATION REQUEST		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.37.1	RELAY AUTHENTICATION REQUEST		Relay authentication request message identity	Message type	9.7	M	V	1
+8.2.37.1	RELAY AUTHENTICATION REQUEST		PRTI	ProSe relay transaction identity	9.11.3.88	M	V	1
+8.2.37.1	RELAY AUTHENTICATION REQUEST		EAP message	EAP message	9.11.2.2	M	LV-E	7-1503
+8.2.38.1	RELAY AUTHENTICATION RESPONSE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.2.38.1	RELAY AUTHENTICATION RESPONSE		Security header type	Security header type	9.3	M	V	1/2
+8.2.38.1	RELAY AUTHENTICATION RESPONSE		Spare half octet	Spare half octet	9.5	M	V	1/2
+8.2.38.1	RELAY AUTHENTICATION RESPONSE		Relay authentication response message identity	Message type	9.7	M	V	1
+8.2.38.1	RELAY AUTHENTICATION RESPONSE		PRTI	ProSe relay transaction identity	9.11.3.88	M	V	1
+8.2.38.1	RELAY AUTHENTICATION RESPONSE		EAP message	EAP message	9.11.2.2	M	LV-E	6-1502
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST		PDU SESSION ESTABLISHMENT REQUEST message identity	Message type	9.7	M	V	1
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST		Integrity protection maximum data rate	Integrity protection maximum data rate	9.11.4.7	M	V	2
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	9-	PDU session type	PDU session type	9.11.4.11	O	TV	1
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	A-	SSC mode	SSC mode	9.11.4.16	O	TV	1
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	28	5GSM capability	5GSM capability	9.11.4.1	O	TLV	3-15
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	55	Maximum number of supported packet filters	Maximum number of supported packet filters	9.11.4.9	O	TV	3
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	B-	Always-on PDU session requested	Always-on PDU session requested	9.11.4.4	O	TV	1
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	39	SM PDU DN request container	SM PDU DN request container	9.11.4.15	O	TLV	3-255
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	66	IP header compression configuration	IP header compression configuration	9.11.4.24	O	TLV	5-257
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	6E	DS-TT Ethernet port MAC address	DS-TT Ethernet port MAC address	9.11.4.25	O	TLV	8
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	6F	UE-DS-TT residence time	UE-DS-TT residence time	9.11.4.26	O	TLV	10
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	74	Port management information container	Port management information container	9.11.4.27	O	TLV-E	8-65538
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	1F	Ethernet header compression configuration	Ethernet header compression configuration	9.11.4.28	O	TLV	3
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	29	Suggested interface identifier	PDU address	9.11.4.10	O	TLV	11
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	72	Service-level-AA container	Service-level-AA container	9.11.2.10	O	TLV-E	4-65538
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	70	Requested MBS container	Requested MBS container	9.11.4.30	O	TLV-E	8-65538
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	34	PDU session pair ID	PDU session pair ID	9.11.4.32	O	TLV	3
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	35	RSN	RSN	9.11.4.33	O	TLV	3
+8.3.1.1.1	PDU SESSION ESTABLISHMENT REQUEST	36	URSP rule enforcement reports	URSP rule enforcement reports	9.11.4.38	O	TLV	4-n
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT		PDU SESSION ESTABLISHMENT ACCEPT message identity	Message type	9.7	M	V	1
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT		Selected PDU session type	PDU session type	9.11.4.11	M	V	1/2
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT		Selected SSC mode	SSC mode	9.11.4.16	M	V	1/2
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT		Authorized QoS rules	QoS rules	9.11.4.13	M	LV-E	6-65538
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT		Session AMBR	Session-AMBR	9.11.4.14	M	LV	7
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	59	5GSM cause	5GSM cause	9.11.4.2	O	TV	2
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	29	PDU address	PDU address	9.11.4.10	O	TLV	7-31
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	56	RQ timer value	GPRS timer	9.11.2.3	O	TV	2
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	22	S-NSSAI	S-NSSAI	9.11.2.8	O	TLV	3-10
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	8-	Always-on PDU session indication	Always-on PDU session indication	9.11.4.3	O	TV	1
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	75	Mapped EPS bearer contexts	Mapped EPS bearer contexts	9.11.4.8	O	TLV-E	7-65538
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	79	Authorized QoS flow descriptions	QoS flow descriptions	9.11.4.12	O	TLV-E	6-65538
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	25	DNN	DNN	9.11.2.1B	O	TLV	3-102
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	17	5GSM network feature support	5GSM network feature support	9.11.4.18	O	TLV	3-15
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	18	Serving PLMN rate control	Serving PLMN rate control	9.11.4.20	O	TLV	4
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	77	ATSSS container	ATSSS container	9.11.4.22	O	TLV-E	3-65538
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	C-	Control plane only indication	Control plane only indication	9.11.4.23	O	TV	1
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	66	IP header compression configuration	IP header compression configuration	9.11.4.24	O	TLV	5-257
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	1F	Ethernet header compression configuration	Ethernet header compression configuration	9.11.4.28	O	TLV	3
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	72	Service-level-AA container	Service-level-AA container	9.11.2.10	O	TLV-E	4-65538
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	71	Received MBS container	Received MBS container	9.11.4.31	O	TLV-E	9-65538
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	70	N3QAI	N3QAI	9.11.4.36	O	TLV-E	9-n
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	73	Protocol description	Protocol description	9.11.4.39	O	TLV-E	6-n
+8.3.2.1.1	PDU SESSION ESTABLISHMENT ACCEPT	38	ECN marking for L4S indication	ECN marking for L4S indication	9.11.4.40	O	TLV	2-257
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT		PDU SESSION ESTABLISHMENT REJECT message identity	Message type	9.7	M	V	1
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT		5GSM cause	5GSM cause	9.11.4.2	M	V	1
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT	37	Back-off timer value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT	F-	Allowed SSC mode	Allowed SSC mode	9.11.4.5	O	TV	1
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT	61	5GSM congestion re-attempt indicator	5GSM congestion re-attempt indicator	9.11.4.21	O	TLV	3
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT	1D	Re-attempt indicator	Re-attempt indicator	9.11.4.17	O	TLV	3
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT	72	Service-level-AA container	Service-level-AA container	9.11.2.10	O	TLV-E	4-65538
+8.3.3.1.1	PDU SESSION ESTABLISHMENT REJECT	77	ATSSS container	ATSSS container	9.11.4.22	O	TLV-E	3-65538
+8.3.4.1.1	PDU SESSION AUTHENTICATION COMMAND		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.4.1.1	PDU SESSION AUTHENTICATION COMMAND		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.4.1.1	PDU SESSION AUTHENTICATION COMMAND		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.4.1.1	PDU SESSION AUTHENTICATION COMMAND		PDU SESSION AUTHENTICATION COMMAND message identity	Message type	9.7	M	V	1
+8.3.4.1.1	PDU SESSION AUTHENTICATION COMMAND		EAP message	EAP message	9.11.2.2	M	LV-E	6-1502
+8.3.4.1.1	PDU SESSION AUTHENTICATION COMMAND	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.5.1.1	PDU SESSION AUTHENTICATION COMPLETE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.5.1.1	PDU SESSION AUTHENTICATION COMPLETE		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.5.1.1	PDU SESSION AUTHENTICATION COMPLETE		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.5.1.1	PDU SESSION AUTHENTICATION COMPLETE		PDU SESSION AUTHENTICATION COMPLETE message identity	Message type	9.7	M	V	1
+8.3.5.1.1	PDU SESSION AUTHENTICATION COMPLETE		EAP message	EAP message	9.11.2.2	M	LV-E	6-1502
+8.3.5.1.1	PDU SESSION AUTHENTICATION COMPLETE	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.6.1.1	PDU SESSION AUTHENTICATION RESULT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.6.1.1	PDU SESSION AUTHENTICATION RESULT		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.6.1.1	PDU SESSION AUTHENTICATION RESULT		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.6.1.1	PDU SESSION AUTHENTICATION RESULT		PDU SESSION AUTHENTICATION RESULT message identity	Message type	9.7	M	V	1
+8.3.6.1.1	PDU SESSION AUTHENTICATION RESULT	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.3.6.1.1	PDU SESSION AUTHENTICATION RESULT	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST		PDU SESSION MODIFICATION REQUEST message identity	Message type	9.7	M	V	1
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	28	5GSM capability	5GSM capability	9.11.4.1	O	TLV	3-15
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	59	5GSM cause	5GSM cause	9.11.4.2	O	TV	2
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	55	Maximum number of supported packet filters	Maximum number of supported packet filters	9.11.4.9	O	TV	3
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	B-	Always-on PDU session requested	Always-on PDU session requested	9.11.4.4	O	TV	1
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	13	Integrity protection maximum data rate	Integrity protection maximum data rate	9.11.4.7	O	TV	3
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	7A	Requested QoS rules	QoS rules	9.11.4.13	O	TLV-E	7-65538
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	79	Requested QoS flow descriptions	QoS flow descriptions	9.11.4.12	O	TLV-E	6-65538
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	75	Mapped EPS bearer contexts	Mapped EPS bearer contexts	9.11.4.8	O	TLV-E	7-65538
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	74	Port management information container	Port management information container	9.11.4.27	O	TLV-E	4-65538
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	66	IP header compression configuration	Header compression configuration	9.11.4.24	O	TLV	5-257
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	1F	Ethernet header compression configuration	Ethernet header compression configuration	9.11.4.28	O	TLV	3
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	70	Requested MBS container	Requested MBS container	9.11.4.30	O	TLV-E	8-65538
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	72	Service-level-AA container	Service-level-AA container	9.11.2.10	O	TLV-E	4-65538
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	73	Non-3GPP delay budget	Non-3GPP delay budget	9.11.4.37	O	TLV-E	6-n
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	36	URSP rule enforcement reports	URSP rule enforcement reports	9.11.4.38	O	TLV	4-n
+8.3.7.1.1	PDU SESSION MODIFICATION REQUEST	7C	Non-3GPP device information	Non-3GPP device information	9.11.4.41	O	TLV-E	7-n
+8.3.8.1.1	PDU SESSION MODIFICATION REJECT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.8.1.1	PDU SESSION MODIFICATION REJECT		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.8.1.1	PDU SESSION MODIFICATION REJECT		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.8.1.1	PDU SESSION MODIFICATION REJECT		PDU SESSION MODIFICATION REJECT message identity	Message type	9.7	M	V	1
+8.3.8.1.1	PDU SESSION MODIFICATION REJECT		5GSM cause	5GSM cause	9.11.4.2	M	V	1
+8.3.8.1.1	PDU SESSION MODIFICATION REJECT	37	Back-off timer value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.3.8.1.1	PDU SESSION MODIFICATION REJECT	61	5GSM congestion re-attempt indicator	5GSM congestion re-attempt indicator	9.11.4.21	O	TLV	3
+8.3.8.1.1	PDU SESSION MODIFICATION REJECT	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.8.1.1	PDU SESSION MODIFICATION REJECT	1D	Re-attempt indicator	Re-attempt indicator	9.11.4.17	O	TLV	3
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND		PDU SESSION MODIFICATION COMMAND message identity	Message type	9.7	M	V	1
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	59	5GSM cause	5GSM cause	9.11.4.2	O	TV	2
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	2A	Session AMBR	Session-AMBR	9.11.4.14	O	TLV	8
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	56	RQ timer value	GPRS timer	9.11.2.3	O	TV	2
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	8-	Always-on PDU session indication	Always-on PDU session indication	9.11.4.3	O	TV	1
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	7A	Authorized QoS rules	QoS rules	9.11.4.13	O	TLV-E	7-65538
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	75	Mapped EPS bearer contexts	Mapped EPS bearer contexts	9.11.4.8	O	TLV-E	7-65538
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	79	Authorized QoS flow descriptions	QoS flow descriptions	9.11.4.12	O	TLV-E	6-65538
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	77	ATSSS container	ATSSS container	9.11.4.22	O	TLV-E	3-65538
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	66	IP header compression configuration	IP header compression configuration	9.11.4.24	O	TLV	5-257
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	74	Port management information container	Port management information container	9.11.4.27	O	TLV-E	4-65538
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	1E	Serving PLMN rate control	Serving PLMN rate control	9.11.4.20	O	TLV	4
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	1F	Ethernet header compression configuration	Ethernet header compression configuration	9.11.4.28	O	TLV	3
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	71	Received MBS container	Received MBS container	9.11.4.31	O	TLV-E	9-65538
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	72	Service-level-AA container	Service-level-AA container	9.11.2.10	O	TLV-E	4-65538
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	5A	Alternative S-NSSAI	S-NSSAI	9.11.2.8	O	TLV	3-10
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	70	N3QAI	N3QAI	9.11.4.36	O	TLV-E	9-n
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	73	Protocol description	Protocol description	9.11.4.39	O	TLV-E	6-n
+8.3.9.1.1	PDU SESSION MODIFICATION COMMAND	38	ECN marking for L4S indication	ECN marking for L4S indication	9.11.4.40	O	TLV	2-257
+8.3.10.1.1	PDU SESSION MODIFICATION COMPLETE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.10.1.1	PDU SESSION MODIFICATION COMPLETE		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.10.1.1	PDU SESSION MODIFICATION COMPLETE		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.10.1.1	PDU SESSION MODIFICATION COMPLETE		PDU SESSION MODIFICATION COMPLETE message identity	Message type	9.7	M	V	1
+8.3.10.1.1	PDU SESSION MODIFICATION COMPLETE	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.10.1.1	PDU SESSION MODIFICATION COMPLETE	74	Port management information container	Port management information container	9.11.4.27	O	TLV-E	4-65538
+8.3.11.1.1	PDU SESSION MODIFICATION COMMAND REJECT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.11.1.1	PDU SESSION MODIFICATION COMMAND REJECT		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.11.1.1	PDU SESSION MODIFICATION COMMAND REJECT		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.11.1.1	PDU SESSION MODIFICATION COMMAND REJECT		PDU SESSION MODIFICATION COMMAND REJECT message identity	Message type	9.7	M	V	1
+8.3.11.1.1	PDU SESSION MODIFICATION COMMAND REJECT		5GSM cause	5GSM cause	9.11.4.2	M	V	1
+8.3.11.1.1	PDU SESSION MODIFICATION COMMAND REJECT	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.12.1.1	PDU SESSION RELEASE REQUEST		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.12.1.1	PDU SESSION RELEASE REQUEST		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.12.1.1	PDU SESSION RELEASE REQUEST		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.12.1.1	PDU SESSION RELEASE REQUEST		PDU SESSION RELEASE REQUEST message identity	Message type	9.7	M	V	1
+8.3.12.1.1	PDU SESSION RELEASE REQUEST	59	5GSM cause	5GSM cause	9.11.4.2	O	TV	2
+8.3.12.1.1	PDU SESSION RELEASE REQUEST	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.13.1.1	PDU SESSION RELEASE REJECT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.13.1.1	PDU SESSION RELEASE REJECT		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.13.1.1	PDU SESSION RELEASE REJECT		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.13.1.1	PDU SESSION RELEASE REJECT		PDU SESSION RELEASE REJECT message identity	Message type	9.7	M	V	1
+8.3.13.1.1	PDU SESSION RELEASE REJECT		5GSM cause	5GSM cause	9.11.4.2	M	V	1
+8.3.13.1.1	PDU SESSION RELEASE REJECT	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.14.1.1	PDU SESSION RELEASE COMMAND		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.14.1.1	PDU SESSION RELEASE COMMAND		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.14.1.1	PDU SESSION RELEASE COMMAND		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.14.1.1	PDU SESSION RELEASE COMMAND		PDU SESSION RELEASE COMMAND message identity	Message type	9.7	M	V	1
+8.3.14.1.1	PDU SESSION RELEASE COMMAND		5GSM cause	5GSM cause	9.11.4.2	M	V	1
+8.3.14.1.1	PDU SESSION RELEASE COMMAND	37	Back-off timer value	GPRS timer 3	9.11.2.5	O	TLV	3
+8.3.14.1.1	PDU SESSION RELEASE COMMAND	78	EAP message	EAP message	9.11.2.2	O	TLV-E	7-1503
+8.3.14.1.1	PDU SESSION RELEASE COMMAND	61	5GSM congestion re-attempt indicator	5GSM congestion re-attempt indicator	9.11.4.21	O	TLV	3
+8.3.14.1.1	PDU SESSION RELEASE COMMAND	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.14.1.1	PDU SESSION RELEASE COMMAND	D-	Access type	Access type	9.11.2.1A	O	TV	1
+8.3.14.1.1	PDU SESSION RELEASE COMMAND	72	Service-level-AA container	Service-level-AA container	9.11.2.10	O	TLV-E	4-65538
+8.3.14.1.1	PDU SESSION RELEASE COMMAND	5A	Alternative S-NSSAI	S-NSSAI	9.11.2.8	O	TLV	3-10
+8.3.15.1.1	PDU SESSION RELEASE COMPLETE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.15.1.1	PDU SESSION RELEASE COMPLETE		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.15.1.1	PDU SESSION RELEASE COMPLETE		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.15.1.1	PDU SESSION RELEASE COMPLETE		PDU SESSION RELEASE COMPLETE message identity	Message type	9.7	M	V	1
+8.3.15.1.1	PDU SESSION RELEASE COMPLETE	59	5GSM cause	5GSM cause	9.11.4.2	O	TV	2
+8.3.15.1.1	PDU SESSION RELEASE COMPLETE	7B	Extended protocol configuration options	Extended protocol configuration options	9.11.4.6	O	TLV-E	4-65538
+8.3.16.1.1	5GSM STATUS		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.16.1.1	5GSM STATUS		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.16.1.1	5GSM STATUS		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.16.1.1	5GSM STATUS		5GSM STATUS message identity	Message type	9.7	M	V	1
+8.3.16.1.1	5GSM STATUS		5GSM cause	5GSM cause	9.11.4.2	M	V	1
+8.3.17.1.1	SERVICE-LEVEL AUTHENTICATION COMMAND		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.17.1.1	SERVICE-LEVEL AUTHENTICATION COMMAND		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.17.1.1	SERVICE-LEVEL AUTHENTICATION COMMAND		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.17.1.1	SERVICE-LEVEL AUTHENTICATION COMMAND		SERVICE-LEVEL AUTHENTICATION COMMAND message identity	Message type	9.7	M	V	1
+8.3.17.1.1	SERVICE-LEVEL AUTHENTICATION COMMAND		Service-level-AA container	Service-level-AA container	9.11.2.10	M	LV-E	5-65538
+8.3.18.1.1	SERVICE-LEVEL AUTHENTICATION COMPLETE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.18.1.1	SERVICE-LEVEL AUTHENTICATION COMPLETE		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.18.1.1	SERVICE-LEVEL AUTHENTICATION COMPLETE		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.18.1.1	SERVICE-LEVEL AUTHENTICATION COMPLETE		SERVICE-LEVEL AUTHENTICATION COMPLETE message identity	Message type	9.7	M	V	1
+8.3.18.1.1	SERVICE-LEVEL AUTHENTICATION COMPLETE		Service-level-AA container	Service-level-AA container	9.11.2.10	M	LV-E	5-65538
+8.3.19.1	REMOTE UE REPORT		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.19.1	REMOTE UE REPORT		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.19.1	REMOTE UE REPORT		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.19.1	REMOTE UE REPORT		Remote UE report message identity	Message type	9.7	M	V	1
+8.3.19.1	REMOTE UE REPORT	76	Remote UE context connected	Remote UE context list	9.11.4.29	O	TLV-E	16-65538
+8.3.19.1	REMOTE UE REPORT	70	Remote UE context disconnected	Remote UE context list	9.11.4.29	O	TLV-E	16-65538
+8.3.20.1	REMOTE UE REPORT RESPONSE		Extended protocol discriminator	Extended protocol discriminator	9.2	M	V	1
+8.3.20.1	REMOTE UE REPORT RESPONSE		PDU session ID	PDU session identity	9.4	M	V	1
+8.3.20.1	REMOTE UE REPORT RESPONSE		PTI	Procedure transaction identity	9.6	M	V	1
+8.3.20.1	REMOTE UE REPORT RESPONSE		Remote UE report response message identity	Message type	9.7	M	V	1
