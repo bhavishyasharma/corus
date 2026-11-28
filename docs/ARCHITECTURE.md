@@ -231,7 +231,7 @@ when the specs are updated.
 
 | Topic | Decision |
 |-------|----------|
-| License | AGPL-3.0-only |
+| License | AGPL-3.0-only, plus commercial licences; contributors accept a CLA ([ADR 0003](adr/0003-licensing.md)) |
 | 3GPP release | Release 19 |
 | Packaging | One binary and container image per NF |
 | Subscriber store | PostgreSQL |

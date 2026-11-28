@@ -40,6 +40,19 @@ in-memory N2; the SCTP test is skipped where the kernel has no SCTP (as in
 Apple container's default kernel) unless `CORUS_REQUIRE_SCTP` is set, as in
 CI.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Contributors accept the
+[Contributor License Agreement](CLA.md) once, on their first pull request.
+
 ## License
 
-corus is licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only).
+corus is dual-licensed:
+
+- under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only),
+  free of charge; or
+- under a commercial licence, for organisations that cannot meet the AGPL's
+  terms, for example to ship corus in a proprietary product or to run a
+  modified version without publishing the changes.
+
+See [COMMERCIAL.md](COMMERCIAL.md) for commercial licensing.
