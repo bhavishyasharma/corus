@@ -7,8 +7,9 @@
 //! N6; on N6 they put GTP-U on downlink packets to UEs and send them to the
 //! gNB. For a UE in CM-IDLE they hand downlink packets to userspace, which
 //! holds them ([`session`]) and sends them to the gNB once the UE is back.
-//! The programs count each UE's traffic for usage reporting (volume URRs).
-//! IPv4 PDU sessions with one QoS flow; no QoS enforcement yet.
+//! The programs count each UE's traffic for usage reporting (volume URRs)
+//! and limit it to the session's MBR (the Session-AMBR). IPv4 PDU sessions
+//! with one QoS flow.
 
 pub mod config;
 pub mod datapath;

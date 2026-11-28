@@ -43,6 +43,14 @@ program to find the next hop's MAC address, is one of them.
   measurement period (PFCP Session Report Request) and when the session is
   deleted (in the Session Deletion Response).
 
+- Session-AMBR: the SMF puts it in the QER's MBR; the UPF gives the
+  programs a token bucket per UE and direction (100 ms of burst, at least
+  16 KiB), refilled from `bpf_ktime_get_ns` (not GPL-only), and packets
+  over the rate are dropped. The bucket is shared by the CPUs without a
+  lock (spin locks in maps need BTF, which these map definitions lack), so
+  packets processed at the same moment on several CPUs may overshoot it
+  slightly.
+
 ## Consequences
 
 - The gNB must be on the N3 interface's link (or reached through a next hop

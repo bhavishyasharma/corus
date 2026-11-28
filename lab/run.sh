@@ -33,7 +33,8 @@ sed -e "s/imsi-999700000000001/$SUPI/; s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc
 
 # The UE's credentials: UERANSIM's sample key and OPc.
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI \
-  --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA) 2>/dev/null
+  --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+  --session-ambr "${LAB_SESSION_AMBR:-1 Gbps}") 2>/dev/null
 
 export RUST_LOG=${RUST_LOG:-info}
 start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&1 & }
@@ -71,6 +72,12 @@ UE_IP=$(ip netns exec ran ip -4 -o addr show uesimtun0 | awk '{print $4}' | cut 
 ip netns exec dn ping -c 5 -W 3 "$UE_IP" > "$RUN/ping-paged.log" 2>&1
 PING_PAGED=$?
 cat "$RUN/ping-paged.log"
+
+# Optional (LAB_FLOOD=1): a flood of 1400-octet pings from the data network
+# host, to see the Session-AMBR (LAB_SESSION_AMBR) at work.
+if [ -n "${LAB_FLOOD:-}" ]; then
+  ip netns exec dn ping -f -c 1000 -s 1400 -W 1 "$UE_IP" 2>&1 | tail -2
+fi
 
 ip netns exec ran "$U/build/nr-cli" $SUPI -e "deregister normal" >> "$RUN/cli.log" 2>&1
 sleep 2

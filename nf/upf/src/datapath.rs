@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use corus_upf_common::{ACTION_BUFFER, DownlinkRule, UplinkRule, Usage};
+use corus_upf_common::{ACTION_BUFFER, DownlinkRule, Policer, UplinkRule, Usage};
 use tokio::sync::mpsc;
 
 /// A downlink packet the datapath buffered: its rule's key (the UE's
@@ -33,6 +33,8 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// The traffic counted for the UE so far.
     fn usage(&self, ue_ipv4: u32) -> Option<Usage>;
     fn untrack_usage(&self, ue_ipv4: u32);
+    /// Limit the UE's traffic to `policer`, or lift the limit (`None`).
+    fn set_policer(&self, ue_ipv4: u32, policer: Option<Policer>) -> anyhow::Result<()>;
 }
 
 /// Rules in memory, forwarding nothing.
@@ -44,6 +46,8 @@ pub struct Memory {
     pub sent: Mutex<Vec<(DownlinkRule, Vec<u8>)>>,
     /// Traffic counts by UE, as the programs would keep them; tests set them.
     pub usage: Mutex<HashMap<u32, Usage>>,
+    /// Rate limits by UE.
+    pub policers: Mutex<HashMap<u32, Policer>>,
     buffer: mpsc::UnboundedSender<Buffered>,
     buffered: Mutex<Option<mpsc::UnboundedReceiver<Buffered>>>,
 }
@@ -56,6 +60,7 @@ impl Default for Memory {
             downlink: Mutex::default(),
             sent: Mutex::default(),
             usage: Mutex::default(),
+            policers: Mutex::default(),
             buffer,
             buffered: Mutex::new(Some(buffered)),
         }
@@ -120,6 +125,15 @@ impl Datapath for Memory {
 
     fn untrack_usage(&self, ue_ipv4: u32) {
         self.usage.lock().unwrap_or_else(|e| e.into_inner()).remove(&ue_ipv4);
+    }
+
+    fn set_policer(&self, ue_ipv4: u32, policer: Option<Policer>) -> anyhow::Result<()> {
+        let mut policers = self.policers.lock().unwrap_or_else(|e| e.into_inner());
+        match policer {
+            Some(p) => policers.insert(ue_ipv4, p),
+            None => policers.remove(&ue_ipv4),
+        };
+        Ok(())
     }
 
     fn send_downlink(&self, rule: &DownlinkRule, packet: &[u8]) -> anyhow::Result<()> {

@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, GTPU_PORT, N3_PROGRAM, N6_PROGRAM,
-    UPLINK_MAP, USAGE_MAP, UplinkRule, Usage,
+    POLICER_MAP, Policer, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage,
 };
 
 use crate::datapath::{Buffered, Datapath};
@@ -38,6 +38,7 @@ pub struct Ebpf {
     downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
     counters: PerCpuArray<MapData, u64>,
     usage: Mutex<PerCpuHashMap<MapData, u32, [u8; Usage::SIZE]>>,
+    policers: Mutex<HashMap<MapData, u32, [u8; Policer::SIZE]>>,
     n3: Arc<N3Link>,
     /// Downlink rules waiting for the gNB's MAC address.
     unresolved: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
@@ -77,6 +78,7 @@ impl Ebpf {
         let downlink = Arc::new(Mutex::new(HashMap::try_from(map(DOWNLINK_MAP)?)?));
         let counters = PerCpuArray::try_from(map(COUNTERS_MAP)?)?;
         let usage = Mutex::new(PerCpuHashMap::try_from(map(USAGE_MAP)?)?);
+        let policers = Mutex::new(HashMap::try_from(map(POLICER_MAP)?)?);
         let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
         let buffered = spawn_buffered(ring);
         let n3 = Arc::new(N3Link {
@@ -95,6 +97,7 @@ impl Ebpf {
             downlink,
             counters,
             usage,
+            policers,
             n3,
             unresolved,
             buffered: Mutex::new(Some(buffered)),
@@ -183,6 +186,16 @@ impl Datapath for Ebpf {
 
     fn untrack_usage(&self, ue_ipv4: u32) {
         let _ = lock(&self.usage).remove(&ue_ipv4);
+    }
+
+    fn set_policer(&self, ue_ipv4: u32, policer: Option<Policer>) -> anyhow::Result<()> {
+        match policer {
+            Some(p) => lock(&self.policers).insert(&ue_ipv4, &p.to_bytes(), 0)?,
+            None => {
+                let _ = lock(&self.policers).remove(&ue_ipv4);
+            }
+        }
+        Ok(())
     }
 
     fn take_buffered(&self) -> Option<mpsc::UnboundedReceiver<Buffered>> {

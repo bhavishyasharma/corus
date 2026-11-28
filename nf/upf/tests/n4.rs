@@ -12,7 +12,7 @@ use corus_smf::n4::{N4, Report};
 use corus_smf::session;
 use corus_upf::config::{Config, N3Config};
 use corus_upf::datapath::Memory;
-use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, Usage, be_key};
+use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, Bucket, Usage, be_key};
 use tokio::net::UdpSocket;
 
 const N3: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
@@ -47,7 +47,9 @@ async fn start() -> (
 async fn session_lifecycle_installs_rules() {
     let (memory, sessions, n4, _) = start().await;
 
-    let established = session::establish(&n4, 0x1001, UE, "internet", 0).await.unwrap();
+    let established = session::establish(&n4, 0x1001, UE, "internet", Default::default())
+        .await
+        .unwrap();
     assert_eq!(established.upf_n3.0, N3, "the UPF chose an F-TEID on its N3 address");
     let teid = established.upf_n3.1;
     assert_eq!(sessions.count(), 1);
@@ -138,7 +140,9 @@ async fn retransmitted_requests_are_not_applied_twice() {
 async fn downlink_data_is_held_and_reported_once() {
     let (memory, _sessions, n4, _) = start().await;
     let mut reports = n4.take_reports().unwrap();
-    let established = session::establish(&n4, 0x2001, UE, "internet", 0).await.unwrap();
+    let established = session::establish(&n4, 0x2001, UE, "internet", Default::default())
+        .await
+        .unwrap();
     session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
         .await
         .unwrap();
@@ -186,7 +190,18 @@ async fn downlink_data_is_held_and_reported_once() {
 async fn usage_is_reported() {
     let (memory, _sessions, n4, _) = start().await;
     let mut reports = n4.take_reports().unwrap();
-    let established = session::establish(&n4, 0x3001, UE, "internet", 1).await.unwrap();
+    let established = session::establish(
+        &n4,
+        0x3001,
+        UE,
+        "internet",
+        session::Rules {
+            usage_period: 1,
+            ambr_kbps: None,
+        },
+    )
+    .await
+    .unwrap();
     let ue = be_key(UE.octets());
     assert_eq!(
         memory.usage.lock().unwrap().get(&ue),
@@ -225,4 +240,21 @@ async fn usage_is_reported() {
     let last = last.unwrap();
     assert!(last.uplink_octets <= 100 && last.downlink_octets <= 500, "{last:?}");
     assert!(memory.usage.lock().unwrap().get(&ue).is_none(), "counting stopped");
+}
+
+/// The QER's MBR (the Session-AMBR) limits the UE's traffic.
+#[tokio::test]
+async fn ambr_is_enforced() {
+    let (memory, _sessions, n4, _) = start().await;
+    let rules = session::Rules {
+        usage_period: 0,
+        ambr_kbps: Some((100_000, 2_000_000)),
+    };
+    let established = session::establish(&n4, 0x4001, UE, "internet", rules).await.unwrap();
+    let ue = be_key(UE.octets());
+    let policer = memory.policers.lock().unwrap()[&ue];
+    assert_eq!(policer.uplink, Bucket::for_rate(100_000_000));
+    assert_eq!(policer.downlink.rate, 2_000_000_000 / 8, "octets per second");
+    session::delete(&n4, established.upf_seid).await.unwrap();
+    assert!(memory.policers.lock().unwrap().is_empty());
 }

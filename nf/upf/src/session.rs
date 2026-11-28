@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddress, apply_action, cause, interface};
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
-use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, DownlinkRule, UplinkRule, Usage, be_key};
+use corus_upf_common::{
+    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, Bucket, DownlinkRule, Policer, UplinkRule, Usage, be_key,
+};
 
 use crate::datapath::Datapath;
 
@@ -62,6 +64,10 @@ struct Session {
     /// Downlink traffic sent from userspace (held packets), which the
     /// datapath's counts do not include.
     sent_held: Usage,
+    /// The QER's MBR (uplink, downlink) in kbit/s: the session's AMBR.
+    mbr: Option<(u64, u64)>,
+    /// The UE whose traffic the datapath limits to the MBR.
+    policed: Option<u32>,
 }
 
 /// A Usage Reporting Rule (TS 29.244 §5.2.2): volume measurement of the
@@ -199,6 +205,8 @@ impl Sessions {
             urrs: BTreeMap::new(),
             usage_key: None,
             sent_held: Usage::default(),
+            mbr: None,
+            policed: None,
         };
         let mut chosen: Vec<(u16, u32)> = Vec::new();
         let mut choose_ids: HashMap<u8, u32> = HashMap::new();
@@ -222,6 +230,9 @@ impl Sessions {
                 if let Some(q) = ie.child(t::QFI).and_then(|q| q.octets()).and_then(|o| o.first()) {
                     session.qfi = q & 0x3f;
                 }
+                if let Some(mbr) = ie.child(t::MBR) {
+                    session.mbr = Some(ies::read_mbr(mbr)?);
+                }
             }
             Ok(())
         })();
@@ -237,6 +248,7 @@ impl Sessions {
         let local_seid = self.next_seid.fetch_add(1, Ordering::Relaxed);
         self.install(&mut session);
         self.track_usage(&mut session);
+        self.police(&mut session);
         tracing::info!(
             local_seid,
             cp_seid = cp.seid,
@@ -356,10 +368,36 @@ impl Sessions {
         if let Some(ue) = session.usage_key.take() {
             self.datapath.untrack_usage(ue);
         }
+        if let Some(ue) = session.policed.take() {
+            let _ = self.datapath.set_policer(ue, None);
+        }
         session.pdrs.clear();
         self.install(&mut session);
         tracing::info!(local_seid = seid, "PFCP session deleted");
         Ok((session.cp_seid, reports))
+    }
+
+    /// Limit the session's traffic to its QER's MBR (the session AMBR), by
+    /// its UE's address.
+    fn police(&self, session: &mut Session) {
+        let Some((uplink_kbps, downlink_kbps)) = session.mbr else {
+            return;
+        };
+        let ue = session
+            .pdrs
+            .values()
+            .find(|p| p.source_interface == interface::CORE)
+            .and_then(|p| p.ue_ipv4);
+        let Some(ue) = ue else { return };
+        let key = be_key(ue.octets());
+        let policer = Policer {
+            uplink: Bucket::for_rate(uplink_kbps.saturating_mul(1000)),
+            downlink: Bucket::for_rate(downlink_kbps.saturating_mul(1000)),
+        };
+        match self.datapath.set_policer(key, Some(policer)) {
+            Ok(()) => session.policed = Some(key),
+            Err(e) => tracing::warn!(error = %e, "limiting the session's rate failed"),
+        }
     }
 
     /// Start counting the session's traffic if it has URRs: by its UE's

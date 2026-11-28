@@ -396,6 +396,25 @@ impl OuterHeaderCreation {
     }
 }
 
+/// MBR (TS 29.244 §8.2.8): uplink and downlink maximum bit rates, in
+/// kbit/s, five octets each.
+pub fn mbr(uplink_kbps: u64, downlink_kbps: u64) -> Ie {
+    let mut v = Vec::with_capacity(10);
+    v.extend_from_slice(&uplink_kbps.min(0xff_ffff_ffff).to_be_bytes()[3..]);
+    v.extend_from_slice(&downlink_kbps.min(0xff_ffff_ffff).to_be_bytes()[3..]);
+    Ie::new(t::MBR, v)
+}
+
+/// Read an MBR: (uplink, downlink) in kbit/s.
+pub fn read_mbr(ie: &Ie) -> Result<(u64, u64), Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    if o.len() < 10 {
+        return Err(Error::Invalid("short MBR"));
+    }
+    let five = |b: &[u8]| b.iter().fold(0u64, |acc, x| acc << 8 | u64::from(*x));
+    Ok((five(&o[0..5]), five(&o[5..10])))
+}
+
 /// Measurement Method (TS 29.244 §8.2.40): VOLUM.
 pub const MEASUREMENT_METHOD_VOLUM: u8 = 0x02;
 
@@ -537,6 +556,13 @@ mod tests {
         let read = VolumeMeasurement::from_ie(&Ie::new(t::VOLUME_MEASUREMENT, only)).unwrap();
         assert_eq!(read.downlink_octets, 7);
         assert_eq!(read.uplink_octets, 0);
+    }
+
+    #[test]
+    fn mbr_round_trip() {
+        let ie = mbr(100_000, 2_000_000);
+        assert_eq!(ie.octets().unwrap().len(), 10);
+        assert_eq!(read_mbr(&ie).unwrap(), (100_000, 2_000_000));
     }
 
     #[test]

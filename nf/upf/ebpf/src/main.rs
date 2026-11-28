@@ -21,13 +21,13 @@ use core::mem::size_of;
 use core::ptr;
 
 use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS};
-use aya_ebpf::helpers::{bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes};
+use aya_ebpf::helpers::{bpf_ktime_get_ns, bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes};
 use core::ffi::c_void;
 use aya_ebpf::macros::{map, xdp};
 use aya_ebpf::maps::{HashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_FORWARD, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, Usage, UplinkRule,
+    ACTION_BUFFER, ACTION_FORWARD, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, Policer, Usage, UplinkRule,
 };
 
 #[unsafe(no_mangle)]
@@ -44,6 +44,10 @@ static DOWNLINK: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 
 /// userspace to hold. Ring buffer helpers are not GPL-only.
 #[map(name = "BUFFERED")]
 static BUFFERED: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+
+/// Rate limits per UE (`POLICER_MAP`): the session's AMBR.
+#[map(name = "POLICERS")]
+static POLICERS: HashMap<u32, Policer> = HashMap::with_max_entries(65_536, 0);
 
 /// Traffic per UE (`USAGE_MAP`), for usage reporting.
 #[map(name = "USAGE")]
@@ -98,6 +102,40 @@ fn raw32(ctx: &XdpContext, offset: usize) -> Result<u32, ()> {
 }
 
 #[inline(always)]
+/// Whether the UE's rate limit in this direction lets a packet of `octets`
+/// through, taking the octets from its token bucket. Without a policer, or
+/// with rate 0, every packet passes. The bucket is shared by the CPUs
+/// without a lock, so concurrent packets may overshoot it slightly.
+fn within_rate(ue: u32, octets: u64, uplink: bool) -> bool {
+    let Some(p) = POLICERS.get_ptr_mut(&ue) else {
+        return true;
+    };
+    let b = unsafe {
+        if uplink {
+            &mut (*p).uplink
+        } else {
+            &mut (*p).downlink
+        }
+    };
+    if b.rate == 0 {
+        return true;
+    }
+    let now = unsafe { bpf_ktime_get_ns() };
+    // At most a second of refill, so the product stays in 64 bits.
+    let elapsed = now.saturating_sub(b.last_ns).min(1_000_000_000);
+    let refill = elapsed * b.rate / 1_000_000_000;
+    if refill > 0 {
+        b.tokens = (b.tokens + refill).min(b.burst);
+        b.last_ns = now;
+    }
+    if b.tokens >= octets {
+        b.tokens -= octets;
+        true
+    } else {
+        false
+    }
+}
+
 /// Add one packet of `octets` to the UE's usage, in its direction. A UE
 /// with no entry (no session asked for usage) is not counted.
 fn add_usage(ue: u32, octets: u64, uplink: bool) {
@@ -186,8 +224,14 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
+    let ue = raw32(ctx, ETH + 12)?;
+    let octets = u64::from(be16(ctx, ETH + 2)?);
+    if !within_rate(ue, octets, true) {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
     count(COUNTER_UPLINK);
-    add_usage(raw32(ctx, ETH + 12)?, u64::from(be16(ctx, ETH + 2)?), true);
+    add_usage(ue, octets, true);
     Ok(XDP_PASS)
 }
 
@@ -250,6 +294,10 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     }
     let rule = *rule;
     let inner_len = be16(ctx, ETH + 2)? as usize;
+    if !within_rate(ue, inner_len as u64, false) {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
 
     if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(OUTER as i32)) } != 0 {
         return Err(());

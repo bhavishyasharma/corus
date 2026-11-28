@@ -48,16 +48,26 @@ pub struct Established {
     pub upf_n3: (Ipv4Addr, u32),
 }
 
+/// What a session's rules carry beyond its addresses.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rules {
+    /// How often the UPF reports usage, in seconds (0: only when the
+    /// session ends).
+    pub usage_period: u32,
+    /// The Session-AMBR (uplink, downlink) in kbit/s, for the QER's MBR.
+    pub ambr_kbps: Option<(u64, u64)>,
+}
+
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
-/// session's volume, reported every `usage_period` seconds (0: only when
-/// the session ends).
+/// session's volume and QER 1 limiting it to the Session-AMBR.
 pub async fn establish(
     n4: &N4,
     local_seid: u64,
     ue_ipv4: Ipv4Addr,
     dnn: &str,
-    usage_period: u32,
+    rules: Rules,
 ) -> Result<Established, N4Error> {
+    let usage_period = rules.usage_period;
     let uplink_pdr = Ie::grouped(
         t::CREATE_PDR,
         vec![
@@ -132,14 +142,15 @@ pub async fn establish(
         t::CREATE_FAR,
         vec![ies::far_id(2), ies::apply_action(apply_action::DROP)],
     );
-    let qer = Ie::grouped(
-        t::CREATE_QER,
-        vec![
-            ies::qer_id(1),
-            Ie::new(t::GATE_STATUS, vec![0]),
-            ies::qfi(crate::gsm::DEFAULT_QFI),
-        ],
-    );
+    let mut qer = vec![
+        ies::qer_id(1),
+        Ie::new(t::GATE_STATUS, vec![0]),
+        ies::qfi(crate::gsm::DEFAULT_QFI),
+    ];
+    if let Some((uplink, downlink)) = rules.ambr_kbps {
+        qer.push(ies::mbr(uplink, downlink));
+    }
+    let qer = Ie::grouped(t::CREATE_QER, qer);
     let smf = match n4.node_id() {
         NodeId::Ipv4(a) => Some(*a),
         _ => None,

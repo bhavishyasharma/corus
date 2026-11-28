@@ -15,6 +15,8 @@ pub const COUNTERS_MAP: &str = "COUNTERS";
 /// reporting. Userspace creates an entry per session; the programs add to
 /// it.
 pub const USAGE_MAP: &str = "USAGE";
+/// Rate limits by UE IPv4 address ([`Policer`]): the session's AMBR.
+pub const POLICER_MAP: &str = "POLICERS";
 /// A ring buffer of downlink packets for `ACTION_BUFFER` rules: records
 /// of [`BUFFERED_RECORD`] octets, the rule's key (`u32`), the packet's
 /// length (`u32`, native endian) and the IP packet.
@@ -233,6 +235,87 @@ impl Usage {
             uplink_packets: self.uplink_packets.wrapping_sub(earlier.uplink_packets),
             downlink_octets: self.downlink_octets.wrapping_sub(earlier.downlink_octets),
             downlink_packets: self.downlink_packets.wrapping_sub(earlier.downlink_packets),
+        }
+    }
+}
+
+/// A token bucket: up to `rate` octets per second, in bursts of up to
+/// `burst` octets. `rate` 0 is no limit. `tokens` and `last_ns` are the
+/// program's state; userspace sets them to a full bucket.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bucket {
+    pub rate: u64,
+    pub burst: u64,
+    pub tokens: u64,
+    pub last_ns: u64,
+}
+
+impl Bucket {
+    /// A full bucket for `bits_per_second`, with a burst of 100 ms of
+    /// traffic, at least 16 KiB.
+    pub fn for_rate(bits_per_second: u64) -> Self {
+        let rate = bits_per_second / 8;
+        let burst = (rate / 10).max(16 * 1024);
+        Bucket {
+            rate,
+            burst,
+            tokens: burst,
+            last_ns: 0,
+        }
+    }
+}
+
+/// A UE's rate limits, per direction.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Policer {
+    pub uplink: Bucket,
+    pub downlink: Bucket,
+}
+
+impl Policer {
+    pub const SIZE: usize = 64;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        for (i, v) in [
+            self.uplink.rate,
+            self.uplink.burst,
+            self.uplink.tokens,
+            self.uplink.last_ns,
+            self.downlink.rate,
+            self.downlink.burst,
+            self.downlink.tokens,
+            self.downlink.last_ns,
+        ]
+        .iter()
+        .enumerate()
+        {
+            b[i * 8..i * 8 + 8].copy_from_slice(&v.to_ne_bytes());
+        }
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        let w = |i: usize| {
+            let mut o = [0u8; 8];
+            o.copy_from_slice(&b[i * 8..i * 8 + 8]);
+            u64::from_ne_bytes(o)
+        };
+        Policer {
+            uplink: Bucket {
+                rate: w(0),
+                burst: w(1),
+                tokens: w(2),
+                last_ns: w(3),
+            },
+            downlink: Bucket {
+                rate: w(4),
+                burst: w(5),
+                tokens: w(6),
+                last_ns: w(7),
+            },
         }
     }
 }

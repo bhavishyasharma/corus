@@ -117,7 +117,10 @@ async fn create(
         local_seid,
         ue_ipv4,
         &dnn.config.dnn,
-        smf.config.usage_report_period,
+        session::Rules {
+            usage_period: smf.config.usage_report_period,
+            ambr_kbps: Some((u64::from(policy.ambr_uplink_kbps), u64::from(policy.ambr_downlink_kbps))),
+        },
     )
     .await
     {

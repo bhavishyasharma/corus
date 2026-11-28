@@ -31,6 +31,11 @@ the paged ping loses none; the first uplink ping after idle is lost in
 UERANSIM's UE, which does not send it while it sets up the connection. It prints PASS or FAIL; logs are in
 `lab/out/logs`.
 
+`LAB_FLOOD=1` adds a flood of 1400-octet pings from the data network host,
+and `LAB_SESSION_AMBR` sets the subscriber's Session-AMBR (default
+`1 Gbps`): with `LAB_SESSION_AMBR="1 Mbps"` the UPF drops what is over the
+rate, and the replies come back at about 1 Mbit/s.
+
 `vm.sh` applies `lab/ueransim/*.patch` to UERANSIM. v3.2.7's gNB selects an
 AMF only from a Registration Request's requested slice, so it would drop a
 Service Request; the patch falls back to a connected AMF.

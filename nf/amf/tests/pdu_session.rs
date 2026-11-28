@@ -294,6 +294,13 @@ async fn session_follows_the_subscription() {
     };
     assert_eq!(d.five_qi.0, 8);
     assert_eq!(qos.allocation_and_retention_priority.priority_level_arp.0, 5);
+
+    // The UPF enforces the Session-AMBR: the QER's MBR, in kbit/s.
+    let upf = core.upf.as_ref().unwrap();
+    let establishment = upf.received(m::SESSION_ESTABLISHMENT_REQUEST);
+    let qer = establishment[0].ie(t::CREATE_QER).unwrap();
+    let mbr = corus_pfcp::ies::read_mbr(qer.child(t::MBR).unwrap()).unwrap();
+    assert_eq!(mbr, (200_000, 200_000));
 }
 
 /// A DNN the SMF serves but the UE is not subscribed to: cause #33.
