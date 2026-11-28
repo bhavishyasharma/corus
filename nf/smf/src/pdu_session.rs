@@ -112,7 +112,15 @@ async fn create(
         ));
     };
     let local_seid = smf.next_seid();
-    let established = match session::establish(&smf.n4, local_seid, ue_ipv4, &dnn.config.dnn).await {
+    let established = match session::establish(
+        &smf.n4,
+        local_seid,
+        ue_ipv4,
+        &dnn.config.dnn,
+        smf.config.usage_report_period,
+    )
+    .await
+    {
         Ok(e) => e,
         Err(e) => {
             tracing::warn!(%supi, error = %e, "PFCP session establishment failed");
@@ -133,6 +141,7 @@ async fn create(
         upf_n3: established.upf_n3,
         gnb_n3: None,
         policy,
+        usage: Default::default(),
     };
     let reference = uuid::Uuid::new_v4().to_string();
     smf.contexts
@@ -364,8 +373,20 @@ impl Smf {
             return;
         };
         self.n4.set_remote_seid(context.local_seid, None);
-        if let Err(e) = session::delete(&self.n4, context.upf_seid).await {
-            tracing::warn!(supi = %context.supi, error = %e, "PFCP session deletion failed");
+        match session::delete(&self.n4, context.upf_seid).await {
+            Ok(last) => {
+                let total = session::add(&context.usage, &last.unwrap_or_default());
+                tracing::info!(
+                    supi = %context.supi,
+                    psi = context.pdu_session_id,
+                    uplink_octets = total.uplink_octets,
+                    downlink_octets = total.downlink_octets,
+                    uplink_packets = total.uplink_packets,
+                    downlink_packets = total.downlink_packets,
+                    "PDU session usage"
+                );
+            }
+            Err(e) => tracing::warn!(supi = %context.supi, error = %e, "PFCP session deletion failed"),
         }
         if let Some(dnn) = self.dnn(Some(&context.dnn)) {
             dnn.pool.release(context.ue_ipv4);
@@ -407,6 +428,21 @@ impl Smf {
             .body
             .and_then(|m| m.json.get("cause").cloned())
             .unwrap_or(Value::Null))
+    }
+
+    /// Add a usage report to the session's totals.
+    pub fn add_usage(&self, local_seid: u64, usage: &corus_pfcp::ies::VolumeMeasurement) {
+        let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = contexts.values_mut().find(|c| c.local_seid == local_seid) {
+            c.usage = session::add(&c.usage, usage);
+            tracing::debug!(
+                supi = %c.supi,
+                psi = c.pdu_session_id,
+                uplink_octets = c.usage.uplink_octets,
+                downlink_octets = c.usage.downlink_octets,
+                "usage report"
+            );
+        }
     }
 
     /// Downlink data for a session whose user plane is down (the UE is in

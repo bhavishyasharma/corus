@@ -10,7 +10,9 @@
 use std::net::Ipv4Addr;
 
 use corus_nas::types::SNssai;
-use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddress, apply_action, interface};
+use corus_pfcp::ies::{
+    self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddress, VolumeMeasurement, apply_action, interface,
+};
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
 
@@ -35,6 +37,8 @@ pub struct SmContext {
     /// The Session-AMBR and default QoS, for setting up the user plane
     /// again after it was deactivated.
     pub policy: crate::subscription::SessionPolicy,
+    /// The traffic the UPF has reported so far.
+    pub usage: VolumeMeasurement,
 }
 
 /// Where the UPF terminates the session.
@@ -44,8 +48,16 @@ pub struct Established {
     pub upf_n3: (Ipv4Addr, u32),
 }
 
-/// PFCP Session Establishment (TS 29.244 §7.5.2).
-pub async fn establish(n4: &N4, local_seid: u64, ue_ipv4: Ipv4Addr, dnn: &str) -> Result<Established, N4Error> {
+/// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
+/// session's volume, reported every `usage_period` seconds (0: only when
+/// the session ends).
+pub async fn establish(
+    n4: &N4,
+    local_seid: u64,
+    ue_ipv4: Ipv4Addr,
+    dnn: &str,
+    usage_period: u32,
+) -> Result<Established, N4Error> {
     let uplink_pdr = Ie::grouped(
         t::CREATE_PDR,
         vec![
@@ -71,6 +83,7 @@ pub async fn establish(n4: &N4, local_seid: u64, ue_ipv4: Ipv4Addr, dnn: &str) -
             ),
             ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
             ies::far_id(1),
+            ies::urr_id(1),
             ies::qer_id(1),
         ],
     );
@@ -92,9 +105,18 @@ pub async fn establish(n4: &N4, local_seid: u64, ue_ipv4: Ipv4Addr, dnn: &str) -
                 ],
             ),
             ies::far_id(2),
+            ies::urr_id(1),
             ies::qer_id(1),
         ],
     );
+    let mut urr = vec![ies::urr_id(1), ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM)];
+    if usage_period > 0 {
+        urr.push(ies::reporting_triggers(ies::report_trigger::PERIO));
+        urr.push(ies::measurement_period(usage_period));
+    } else {
+        urr.push(ies::reporting_triggers(0));
+    }
+    let urr = Ie::grouped(t::CREATE_URR, urr);
     let uplink_far = Ie::grouped(
         t::CREATE_FAR,
         vec![
@@ -138,6 +160,7 @@ pub async fn establish(n4: &N4, local_seid: u64, ue_ipv4: Ipv4Addr, dnn: &str) -
                 downlink_pdr,
                 uplink_far,
                 downlink_far,
+                urr,
                 qer,
             ],
         )
@@ -208,9 +231,29 @@ pub async fn buffer_downlink(n4: &N4, upf_seid: u64) -> Result<(), N4Error> {
         .map(drop)
 }
 
-/// PFCP Session Deletion.
-pub async fn delete(n4: &N4, upf_seid: u64) -> Result<(), N4Error> {
-    n4.request(m::SESSION_DELETION_REQUEST, Some(upf_seid), vec![])
-        .await
-        .map(drop)
+/// PFCP Session Deletion: the traffic since the last usage report, from
+/// the UPF's final usage reports, if it sent any.
+pub async fn delete(n4: &N4, upf_seid: u64) -> Result<Option<VolumeMeasurement>, N4Error> {
+    let response = n4.request(m::SESSION_DELETION_REQUEST, Some(upf_seid), vec![]).await?;
+    Ok(usage(&response, t::USAGE_REPORT_79))
+}
+
+/// The sum of the Volume Measurements in a message's Usage Reports.
+pub fn usage(message: &Message, ie_type: u16) -> Option<VolumeMeasurement> {
+    let mut reports = message
+        .all(ie_type)
+        .filter_map(|r| r.child(t::VOLUME_MEASUREMENT))
+        .filter_map(|v| VolumeMeasurement::from_ie(v).ok())
+        .peekable();
+    reports.peek()?;
+    Some(reports.fold(VolumeMeasurement::default(), |sum, v| add(&sum, &v)))
+}
+
+pub fn add(a: &VolumeMeasurement, b: &VolumeMeasurement) -> VolumeMeasurement {
+    VolumeMeasurement {
+        uplink_octets: a.uplink_octets + b.uplink_octets,
+        downlink_octets: a.downlink_octets + b.downlink_octets,
+        uplink_packets: a.uplink_packets + b.uplink_packets,
+        downlink_packets: a.downlink_packets + b.downlink_packets,
+    }
 }

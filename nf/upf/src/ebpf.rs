@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
-use aya::maps::{HashMap, MapData, PerCpuArray, RingBuf};
+use aya::maps::{HashMap, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues, RingBuf};
 use aya::programs::{Xdp, XdpMode};
 use tokio::sync::mpsc;
 
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, GTPU_PORT, N3_PROGRAM, N6_PROGRAM,
-    UPLINK_MAP, UplinkRule,
+    UPLINK_MAP, USAGE_MAP, UplinkRule, Usage,
 };
 
 use crate::datapath::{Buffered, Datapath};
@@ -37,6 +37,7 @@ pub struct Ebpf {
     uplink: Mutex<HashMap<MapData, u32, [u8; UplinkRule::SIZE]>>,
     downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
     counters: PerCpuArray<MapData, u64>,
+    usage: Mutex<PerCpuHashMap<MapData, u32, [u8; Usage::SIZE]>>,
     n3: Arc<N3Link>,
     /// Downlink rules waiting for the gNB's MAC address.
     unresolved: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
@@ -75,6 +76,7 @@ impl Ebpf {
         let uplink = HashMap::try_from(map(UPLINK_MAP)?)?;
         let downlink = Arc::new(Mutex::new(HashMap::try_from(map(DOWNLINK_MAP)?)?));
         let counters = PerCpuArray::try_from(map(COUNTERS_MAP)?)?;
+        let usage = Mutex::new(PerCpuHashMap::try_from(map(USAGE_MAP)?)?);
         let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
         let buffered = spawn_buffered(ring);
         let n3 = Arc::new(N3Link {
@@ -92,6 +94,7 @@ impl Ebpf {
             uplink: Mutex::new(uplink),
             downlink,
             counters,
+            usage,
             n3,
             unresolved,
             buffered: Mutex::new(Some(buffered)),
@@ -160,6 +163,26 @@ impl Datapath for Ebpf {
         lock(&self.unresolved).remove(&ue_ipv4);
         let _ = lock(&self.downlink).remove(&ue_ipv4);
         Ok(())
+    }
+
+    fn track_usage(&self, ue_ipv4: u32) -> anyhow::Result<()> {
+        let cpus = aya::util::nr_cpus().map_err(|(_, e)| e)?;
+        let zero = PerCpuValues::try_from(vec![[0u8; Usage::SIZE]; cpus.get() as usize])?;
+        lock(&self.usage).insert(&ue_ipv4, zero, 0)?;
+        Ok(())
+    }
+
+    fn usage(&self, ue_ipv4: u32) -> Option<Usage> {
+        let values = lock(&self.usage).get(&ue_ipv4, 0).ok()?;
+        Some(
+            values
+                .iter()
+                .fold(Usage::default(), |sum, v| sum.plus(&Usage::from_bytes(v))),
+        )
+    }
+
+    fn untrack_usage(&self, ue_ipv4: u32) {
+        let _ = lock(&self.usage).remove(&ue_ipv4);
     }
 
     fn take_buffered(&self) -> Option<mpsc::UnboundedReceiver<Buffered>> {

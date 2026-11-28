@@ -42,7 +42,8 @@ default DNN, Session-AMBR and default QoS), subscriber provisioning through
 sessions, a Service Request brings the user plane back (TS 23.502 §4.2.6,
 §4.2.3.2), and downlink data for an idle UE has the UPF report it, the SMF
 ask the AMF to reach the UE, and the AMF page it (§4.2.3.3), the UPF
-holding the packets until the UE is back.
+holding the packets until the UE is back. The UPF reports each session's
+traffic to the SMF (a volume URR, periodically and when the session ends).
 
 ## System view
 

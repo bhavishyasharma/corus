@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddress, apply_action, cause, interface};
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
-use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, DownlinkRule, UplinkRule, be_key};
+use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, DownlinkRule, UplinkRule, Usage, be_key};
 
 use crate::datapath::Datapath;
 
@@ -55,6 +55,27 @@ struct Session {
     /// notify the CP function, NOCP); once reported, not again until the
     /// SMF asks anew.
     report_armed: bool,
+    /// Usage Reporting Rules, by URR ID.
+    urrs: BTreeMap<u32, Urr>,
+    /// The UE whose traffic the datapath counts for the URRs.
+    usage_key: Option<u32>,
+    /// Downlink traffic sent from userspace (held packets), which the
+    /// datapath's counts do not include.
+    sent_held: Usage,
+}
+
+/// A Usage Reporting Rule (TS 29.244 §5.2.2): volume measurement of the
+/// whole session, reported every `period` and when the session ends.
+#[derive(Debug)]
+struct Urr {
+    period: Option<std::time::Duration>,
+    next_due: Option<std::time::Instant>,
+    /// The next UR-SEQN.
+    seqn: u32,
+    /// The counts at the last report, and when the current measurement
+    /// began (NTP seconds).
+    reported: Usage,
+    since: u32,
 }
 
 /// Downlink packets held per session; beyond, the oldest are dropped.
@@ -115,10 +136,14 @@ impl Sessions {
                 let result = self.modify(seid, request);
                 self.reply(m::SESSION_MODIFICATION_RESPONSE, seid, seq, result)
             }
-            m::SESSION_DELETION_REQUEST => {
-                let result = self.delete(seid);
-                self.reply(m::SESSION_DELETION_RESPONSE, seid, seq, result)
-            }
+            m::SESSION_DELETION_REQUEST => match self.delete(seid) {
+                Ok((cp_seid, reports)) => {
+                    let mut ies = vec![ies::cause(cause::REQUEST_ACCEPTED)];
+                    ies.extend(reports);
+                    Message::new(m::SESSION_DELETION_RESPONSE, Some(cp_seid), seq, ies)
+                }
+                Err(reject) => self.reply(m::SESSION_DELETION_RESPONSE, seid, seq, Err(reject)),
+            },
             other => {
                 tracing::debug!(message_type = other, "session message not handled");
                 Message::new(
@@ -171,6 +196,9 @@ impl Sessions {
             forwarding: None,
             held: VecDeque::new(),
             report_armed: false,
+            urrs: BTreeMap::new(),
+            usage_key: None,
+            sent_held: Usage::default(),
         };
         let mut chosen: Vec<(u16, u32)> = Vec::new();
         let mut choose_ids: HashMap<u8, u32> = HashMap::new();
@@ -185,6 +213,10 @@ impl Sessions {
             for ie in request.all(t::CREATE_FAR) {
                 let (id, far) = parse_far(ie)?;
                 session.fars.insert(id, far);
+            }
+            for ie in request.all(t::CREATE_URR) {
+                let (id, urr) = parse_urr(ie)?;
+                session.urrs.insert(id, urr);
             }
             for ie in request.all(t::CREATE_QER) {
                 if let Some(q) = ie.child(t::QFI).and_then(|q| q.octets()).and_then(|o| o.first()) {
@@ -204,6 +236,7 @@ impl Sessions {
         }
         let local_seid = self.next_seid.fetch_add(1, Ordering::Relaxed);
         self.install(&mut session);
+        self.track_usage(&mut session);
         tracing::info!(
             local_seid,
             cp_seid = cp.seid,
@@ -310,17 +343,107 @@ impl Sessions {
     }
 
     /// PFCP Session Deletion (TS 29.244 §7.5.6).
-    fn delete(&self, seid: u64) -> Result<u64, Reject> {
+    /// PFCP Session Deletion (TS 29.244 §7.5.6), with the final usage
+    /// report of each URR (§5.2.2.3.1).
+    fn delete(&self, seid: u64) -> Result<(u64, Vec<Ie>), Reject> {
         let mut session = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&seid)
             .ok_or(Reject(cause::SESSION_CONTEXT_NOT_FOUND))?;
+        let reports = self.usage_reports(&mut session, t::USAGE_REPORT_79, ies::report_trigger::TERMR, |_| true);
+        if let Some(ue) = session.usage_key.take() {
+            self.datapath.untrack_usage(ue);
+        }
         session.pdrs.clear();
         self.install(&mut session);
         tracing::info!(local_seid = seid, "PFCP session deleted");
-        Ok(session.cp_seid)
+        Ok((session.cp_seid, reports))
+    }
+
+    /// Start counting the session's traffic if it has URRs: by its UE's
+    /// address, from its downlink PDR.
+    fn track_usage(&self, session: &mut Session) {
+        if session.urrs.is_empty() || session.usage_key.is_some() {
+            return;
+        }
+        let ue = session
+            .pdrs
+            .values()
+            .find(|p| p.source_interface == interface::CORE)
+            .and_then(|p| p.ue_ipv4);
+        if let Some(ue) = ue {
+            let key = be_key(ue.octets());
+            match self.datapath.track_usage(key) {
+                Ok(()) => session.usage_key = Some(key),
+                Err(e) => tracing::warn!(error = %e, "counting the session's traffic failed"),
+            }
+        }
+    }
+
+    /// Usage Report IEs (of `ie_type`, by message) for the session's URRs
+    /// that `due` selects: the traffic since each one's last report.
+    fn usage_reports(
+        &self,
+        session: &mut Session,
+        ie_type: u16,
+        trigger: u32,
+        mut due: impl FnMut(&Urr) -> bool,
+    ) -> Vec<Ie> {
+        let Some(counted) = session.usage_key.and_then(|k| self.datapath.usage(k)) else {
+            return Vec::new();
+        };
+        let now = counted.plus(&session.sent_held);
+        let end = ies::ntp_now();
+        let mut out = Vec::new();
+        for (id, urr) in session.urrs.iter_mut().filter(|(_, u)| due(u)) {
+            let delta = now.since(&urr.reported);
+            out.push(Ie::grouped(
+                ie_type,
+                vec![
+                    ies::urr_id(*id),
+                    ies::ur_seqn(urr.seqn),
+                    ies::usage_report_trigger(trigger),
+                    ies::start_time(urr.since),
+                    ies::end_time(end),
+                    ies::VolumeMeasurement {
+                        uplink_octets: delta.uplink_octets,
+                        downlink_octets: delta.downlink_octets,
+                        uplink_packets: delta.uplink_packets,
+                        downlink_packets: delta.downlink_packets,
+                    }
+                    .to_ie(),
+                ],
+            ));
+            urr.seqn = urr.seqn.wrapping_add(1);
+            urr.reported = now;
+            urr.since = end;
+        }
+        out
+    }
+
+    /// Periodic usage reports that are due by `now`: where to send each
+    /// session's, and its Usage Report IEs.
+    pub fn due_usage_reports(&self, now: std::time::Instant) -> Vec<((SocketAddr, u64), Vec<Ie>)> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for session in sessions.values_mut() {
+            let reports = self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::PERIO, |u| {
+                u.next_due.is_some_and(|d| d <= now)
+            });
+            for urr in session.urrs.values_mut() {
+                if let (Some(period), Some(due)) = (urr.period, urr.next_due)
+                    && due <= now
+                {
+                    urr.next_due = Some(now + period);
+                }
+            }
+            if !reports.is_empty() {
+                out.push(((session.peer, session.cp_seid), reports));
+            }
+        }
+        out
     }
 
     fn parse_pdr(&self, ie: &Ie, choose_ids: &mut HashMap<u8, u32>) -> Result<(u16, Pdr, bool), Reject> {
@@ -372,9 +495,7 @@ impl Sessions {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let s = sessions.values_mut().find(|s| s.downlink.contains(&ue_ipv4))?;
         if let Some(rule) = s.forwarding {
-            if let Err(e) = self.datapath.send_downlink(&rule, &packet) {
-                tracing::warn!(error = %e, "sending a held packet failed");
-            }
+            send_held(&*self.datapath, s, &rule, &packet);
             return None;
         }
         if s.held.len() >= MAX_HELD {
@@ -399,11 +520,10 @@ impl Sessions {
     /// forwards again.
     fn release_held(&self, session: &mut Session) {
         let Some(rule) = session.forwarding else { return };
-        let count = session.held.len();
-        for packet in session.held.drain(..) {
-            if let Err(e) = self.datapath.send_downlink(&rule, &packet) {
-                tracing::warn!(error = %e, "sending a held packet failed");
-            }
+        let held: Vec<Vec<u8>> = session.held.drain(..).collect();
+        let count = held.len();
+        for packet in held {
+            send_held(&*self.datapath, session, &rule, &packet);
         }
         if count > 0 {
             tracing::info!(cp_seid = session.cp_seid, packets = count, "held downlink packets sent");
@@ -476,6 +596,52 @@ impl Sessions {
         session.downlink = downlink;
         session.forwarding = forwarding;
     }
+}
+
+/// Send a held packet down the session's tunnel, counting it for usage.
+fn send_held(datapath: &dyn Datapath, session: &mut Session, rule: &DownlinkRule, packet: &[u8]) {
+    match datapath.send_downlink(rule, packet) {
+        Ok(()) => {
+            session.sent_held.downlink_octets += packet.len() as u64;
+            session.sent_held.downlink_packets += 1;
+        }
+        Err(e) => tracing::warn!(error = %e, "sending a held packet failed"),
+    }
+}
+
+/// Create URR: volume measurement, reported periodically if the triggers
+/// ask for it. Other measurement methods are not supported.
+fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
+    let id = ies::read_uint(ie.child(t::URR_ID).ok_or(Reject(cause::MANDATORY_IE_MISSING))?)? as u32;
+    let method = ie
+        .child(t::MEASUREMENT_METHOD)
+        .and_then(|m| m.octets())
+        .and_then(|o| o.first().copied())
+        .ok_or(Reject(cause::MANDATORY_IE_MISSING))?;
+    if method & ies::MEASUREMENT_METHOD_VOLUM == 0 {
+        return Err(Reject(cause::RULE_CREATION_MODIFICATION_FAILURE));
+    }
+    let triggers = ie
+        .child(t::REPORTING_TRIGGERS)
+        .map(ies::read_triggers)
+        .transpose()?
+        .unwrap_or(0);
+    let period = match ie.child(t::MEASUREMENT_PERIOD).map(ies::read_uint).transpose()? {
+        Some(seconds) if triggers & ies::report_trigger::PERIO != 0 && seconds > 0 => {
+            Some(std::time::Duration::from_secs(seconds))
+        }
+        _ => None,
+    };
+    Ok((
+        id,
+        Urr {
+            period,
+            next_due: period.map(|p| std::time::Instant::now() + p),
+            seqn: 0,
+            reported: Usage::default(),
+            since: ies::ntp_now(),
+        },
+    ))
 }
 
 fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {

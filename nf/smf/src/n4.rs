@@ -32,12 +32,22 @@ pub struct N4 {
     associated: watch::Sender<bool>,
     /// The UPF's SEID of each session, by the SMF's.
     remote_seids: Mutex<HashMap<u64, u64>>,
-    reports_tx: mpsc::UnboundedSender<u64>,
-    reports: Mutex<Option<mpsc::UnboundedReceiver<u64>>>,
+    reports_tx: mpsc::UnboundedSender<Report>,
+    reports: Mutex<Option<mpsc::UnboundedReceiver<Report>>>,
 }
 
-/// Report Type DLDR (TS 29.244 §8.2.21).
+/// What the UPF reported about a session, by the SMF's SEID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Report {
+    /// Downlink data for a UE in CM-IDLE.
+    DownlinkData(u64),
+    /// Traffic since the previous usage report.
+    Usage(u64, ies::VolumeMeasurement),
+}
+
+/// Report Type (TS 29.244 §8.2.21): DLDR and USAR.
 const REPORT_TYPE_DLDR: u8 = 0x01;
+const REPORT_TYPE_USAR: u8 = 0x02;
 
 #[derive(Debug, thiserror::Error)]
 pub enum N4Error {
@@ -105,9 +115,8 @@ impl N4 {
         };
     }
 
-    /// Downlink data reports: the SMF's SEID of each session the UPF has
-    /// downlink data for. Taken once.
-    pub fn take_reports(&self) -> Option<mpsc::UnboundedReceiver<u64>> {
+    /// The UPF's reports about sessions. Taken once.
+    pub fn take_reports(&self) -> Option<mpsc::UnboundedReceiver<Report>> {
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -232,7 +241,12 @@ impl N4 {
                     None => cause::SESSION_CONTEXT_NOT_FOUND,
                     Some(_) => {
                         if report_type & REPORT_TYPE_DLDR != 0 {
-                            let _ = self.reports_tx.send(local);
+                            let _ = self.reports_tx.send(Report::DownlinkData(local));
+                        }
+                        if report_type & REPORT_TYPE_USAR != 0
+                            && let Some(usage) = crate::session::usage(request, t::USAGE_REPORT_80)
+                        {
+                            let _ = self.reports_tx.send(Report::Usage(local, usage));
                         }
                         cause::REQUEST_ACCEPTED
                     }

@@ -23,6 +23,9 @@ pub struct Config {
     /// unset, the UDM is discovered through the NRF; without either, the
     /// configured DNNs' AMBR applies to every UE.
     pub udm_api_root: Option<String>,
+    /// How often the UPF reports each session's traffic, in seconds; 0 for
+    /// only the final report when the session ends.
+    pub usage_report_period: u32,
 }
 
 impl Default for Config {
@@ -35,6 +38,7 @@ impl Default for Config {
             dnns: vec![DnnConfig::default()],
             amf_api_root: None,
             udm_api_root: None,
+            usage_report_period: 60,
         }
     }
 }

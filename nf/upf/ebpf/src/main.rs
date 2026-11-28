@@ -24,10 +24,10 @@ use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS};
 use aya_ebpf::helpers::{bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes};
 use core::ffi::c_void;
 use aya_ebpf::macros::{map, xdp};
-use aya_ebpf::maps::{HashMap, PerCpuArray, RingBuf};
+use aya_ebpf::maps::{HashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_FORWARD, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, UplinkRule,
+    ACTION_BUFFER, ACTION_FORWARD, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, Usage, UplinkRule,
 };
 
 #[unsafe(no_mangle)]
@@ -44,6 +44,10 @@ static DOWNLINK: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 
 /// userspace to hold. Ring buffer helpers are not GPL-only.
 #[map(name = "BUFFERED")]
 static BUFFERED: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+
+/// Traffic per UE (`USAGE_MAP`), for usage reporting.
+#[map(name = "USAGE")]
+static USAGE: PerCpuHashMap<u32, Usage> = PerCpuHashMap::with_max_entries(65_536, 0);
 
 #[map(name = "COUNTERS")]
 static COUNTERS_MAP: PerCpuArray<u64> = PerCpuArray::with_max_entries(COUNTERS, 0);
@@ -94,6 +98,23 @@ fn raw32(ctx: &XdpContext, offset: usize) -> Result<u32, ()> {
 }
 
 #[inline(always)]
+/// Add one packet of `octets` to the UE's usage, in its direction. A UE
+/// with no entry (no session asked for usage) is not counted.
+fn add_usage(ue: u32, octets: u64, uplink: bool) {
+    if let Some(u) = USAGE.get_ptr_mut(&ue) {
+        // This CPU's own copy: no other CPU writes it.
+        unsafe {
+            if uplink {
+                (*u).uplink_octets += octets;
+                (*u).uplink_packets += 1;
+            } else {
+                (*u).downlink_octets += octets;
+                (*u).downlink_packets += 1;
+            }
+        }
+    }
+}
+
 fn count(index: u32) {
     if let Some(c) = COUNTERS_MAP.get_ptr_mut(index) {
         unsafe { *c += 1 };
@@ -166,6 +187,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(XDP_DROP);
     }
     count(COUNTER_UPLINK);
+    add_usage(raw32(ctx, ETH + 12)?, u64::from(be16(ctx, ETH + 2)?), true);
     Ok(XDP_PASS)
 }
 
@@ -280,5 +302,6 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
 
     unsafe { ptr::write_unaligned(p, h) };
     count(COUNTER_DOWNLINK);
+    add_usage(ue, inner_len as u64, false);
     Ok(unsafe { bpf_redirect(rule.ifindex, 0) } as u32)
 }

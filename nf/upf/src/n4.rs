@@ -26,8 +26,9 @@ const RESPONSE_CACHE: usize = 1024;
 /// allocates F-TEIDs.
 const UP_FUNCTION_FEATURES: [u8; 2] = [0x10, 0x00];
 
-/// Report Type DLDR (TS 29.244 §8.2.21).
+/// Report Type (TS 29.244 §8.2.21): DLDR and USAR.
 const REPORT_TYPE_DLDR: u8 = 0x01;
+const REPORT_TYPE_USAR: u8 = 0x02;
 
 pub async fn serve(
     socket: UdpSocket,
@@ -40,8 +41,17 @@ pub async fn serve(
     let mut order: VecDeque<(SocketAddr, u32)> = VecDeque::new();
     let mut buf = vec![0u8; 65_535];
     let mut sequence: u32 = 1;
+    let mut usage_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         let received = tokio::select! {
+            _ = usage_tick.tick() => {
+                for ((peer, cp_seid), reports) in sessions.due_usage_reports(std::time::Instant::now()) {
+                    let mut ies = vec![Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_USAR])];
+                    ies.extend(reports);
+                    send_report(&socket, peer, cp_seid, ies, &mut sequence).await;
+                }
+                continue;
+            }
             r = socket.recv_from(&mut buf) => r,
             Some((ue, packet)) = async {
                 match buffered.as_mut() {
@@ -129,24 +139,24 @@ pub async fn serve(
     }
 }
 
-/// PFCP Session Report Request with a Downlink Data Report. Not
+/// A Downlink Data Report. Not
 /// retransmitted: when the SMF asks to be notified again, the next held
 /// packet is reported.
 async fn report_downlink_data(socket: &UdpSocket, (peer, cp_seid, pdr): Report, sequence: &mut u32) {
+    tracing::info!(%peer, cp_seid, pdr, "downlink data for an idle UE; reported");
+    let ies = vec![
+        Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_DLDR]),
+        Ie::grouped(t::DOWNLINK_DATA_REPORT, vec![ies::pdr_id(pdr)]),
+    ];
+    send_report(socket, peer, cp_seid, ies, sequence).await;
+}
+
+/// PFCP Session Report Request (TS 29.244 §7.5.8) to the SMF at `peer`.
+async fn send_report(socket: &UdpSocket, peer: SocketAddr, cp_seid: u64, ies: Vec<Ie>, sequence: &mut u32) {
     let seq = *sequence;
     *sequence = (*sequence + 1) & 0x00ff_ffff;
-    let request = Message::new(
-        m::SESSION_REPORT_REQUEST,
-        Some(cp_seid),
-        seq,
-        vec![
-            Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_DLDR]),
-            Ie::grouped(t::DOWNLINK_DATA_REPORT, vec![ies::pdr_id(pdr)]),
-        ],
-    );
-    match request.encode() {
+    match Message::new(m::SESSION_REPORT_REQUEST, Some(cp_seid), seq, ies).encode() {
         Ok(octets) => {
-            tracing::info!(%peer, cp_seid, pdr, "downlink data for an idle UE; reported");
             let _ = socket.send_to(&octets, peer).await;
         }
         Err(e) => tracing::warn!(error = %e, "encoding a session report failed"),

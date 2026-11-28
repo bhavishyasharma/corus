@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use corus_pfcp::Message;
+use corus_pfcp::ies::VolumeMeasurement;
 use corus_pfcp::types::message as m;
-use corus_smf::n4::N4;
+use corus_smf::n4::{N4, Report};
 use corus_smf::session;
 use corus_upf::config::{Config, N3Config};
 use corus_upf::datapath::Memory;
-use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, be_key};
+use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, Usage, be_key};
 use tokio::net::UdpSocket;
 
 const N3: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
@@ -46,7 +47,7 @@ async fn start() -> (
 async fn session_lifecycle_installs_rules() {
     let (memory, sessions, n4, _) = start().await;
 
-    let established = session::establish(&n4, 0x1001, UE, "internet").await.unwrap();
+    let established = session::establish(&n4, 0x1001, UE, "internet", 0).await.unwrap();
     assert_eq!(established.upf_n3.0, N3, "the UPF chose an F-TEID on its N3 address");
     let teid = established.upf_n3.1;
     assert_eq!(sessions.count(), 1);
@@ -137,7 +138,7 @@ async fn retransmitted_requests_are_not_applied_twice() {
 async fn downlink_data_is_held_and_reported_once() {
     let (memory, _sessions, n4, _) = start().await;
     let mut reports = n4.take_reports().unwrap();
-    let established = session::establish(&n4, 0x2001, UE, "internet").await.unwrap();
+    let established = session::establish(&n4, 0x2001, UE, "internet", 0).await.unwrap();
     session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
         .await
         .unwrap();
@@ -150,7 +151,7 @@ async fn downlink_data_is_held_and_reported_once() {
     let seid = tokio::time::timeout(Duration::from_secs(5), reports.recv())
         .await
         .unwrap();
-    assert_eq!(seid, Some(0x2001), "reported with the SMF's SEID");
+    assert_eq!(seid, Some(Report::DownlinkData(0x2001)), "reported with the SMF's SEID");
     memory.downlink_packet(ue, b"second");
     assert!(
         tokio::time::timeout(Duration::from_millis(300), reports.recv())
@@ -166,7 +167,7 @@ async fn downlink_data_is_held_and_reported_once() {
     let seid = tokio::time::timeout(Duration::from_secs(5), reports.recv())
         .await
         .unwrap();
-    assert_eq!(seid, Some(0x2001));
+    assert_eq!(seid, Some(Report::DownlinkData(0x2001)));
 
     // The UE is back on a new tunnel: the held packets go down it, in order.
     session::forward_downlink(&n4, established.upf_seid, (GNB, 0x88))
@@ -177,4 +178,51 @@ async fn downlink_data_is_held_and_reported_once() {
     let packets: Vec<&[u8]> = sent.iter().map(|(_, p)| p.as_slice()).collect();
     assert_eq!(packets, [&b"first"[..], b"second", b"third"]);
     assert!(sent.iter().all(|(rule, _)| rule.teid == be_key(0x88u32.to_be_bytes())));
+}
+
+/// Usage reporting: periodic reports carry the traffic since the previous
+/// one, and deletion returns what is left.
+#[tokio::test]
+async fn usage_is_reported() {
+    let (memory, _sessions, n4, _) = start().await;
+    let mut reports = n4.take_reports().unwrap();
+    let established = session::establish(&n4, 0x3001, UE, "internet", 1).await.unwrap();
+    let ue = be_key(UE.octets());
+    assert_eq!(
+        memory.usage.lock().unwrap().get(&ue),
+        Some(&Usage::default()),
+        "counting started"
+    );
+
+    let set = |u: Usage| {
+        memory.usage.lock().unwrap().insert(ue, u);
+    };
+    set(Usage {
+        uplink_octets: 1000,
+        uplink_packets: 10,
+        downlink_octets: 5000,
+        downlink_packets: 20,
+    });
+    let report = tokio::time::timeout(Duration::from_secs(5), reports.recv())
+        .await
+        .unwrap();
+    let expected = VolumeMeasurement {
+        uplink_octets: 1000,
+        downlink_octets: 5000,
+        uplink_packets: 10,
+        downlink_packets: 20,
+    };
+    assert_eq!(report, Some(Report::Usage(0x3001, expected)));
+
+    // The final report: only what came after the periodic one.
+    set(Usage {
+        uplink_octets: 1100,
+        uplink_packets: 11,
+        downlink_octets: 5500,
+        downlink_packets: 22,
+    });
+    let last = session::delete(&n4, established.upf_seid).await.unwrap();
+    let last = last.unwrap();
+    assert!(last.uplink_octets <= 100 && last.downlink_octets <= 500, "{last:?}");
+    assert!(memory.usage.lock().unwrap().get(&ue).is_none(), "counting stopped");
 }

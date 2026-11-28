@@ -396,8 +396,158 @@ impl OuterHeaderCreation {
     }
 }
 
+/// Measurement Method (TS 29.244 §8.2.40): VOLUM.
+pub const MEASUREMENT_METHOD_VOLUM: u8 = 0x02;
+
+/// Reporting Triggers (§8.2.19) and Usage Report Trigger (§8.2.41), as a
+/// 24-bit set: octet 5 in the low byte, then octets 6 and 7.
+pub mod report_trigger {
+    pub const PERIO: u32 = 0x00_0001;
+    pub const VOLTH: u32 = 0x00_0002;
+    /// Termination report (Usage Report Trigger octet 6, bit 4).
+    pub const TERMR: u32 = 0x00_0800;
+}
+
+pub fn urr_id(id: u32) -> Ie {
+    uint(t::URR_ID, id.into(), 4)
+}
+
+pub fn measurement_method(flags: u8) -> Ie {
+    Ie::new(t::MEASUREMENT_METHOD, vec![flags])
+}
+
+pub fn reporting_triggers(triggers: u32) -> Ie {
+    Ie::new(t::REPORTING_TRIGGERS, triggers.to_le_bytes()[..3].to_vec())
+}
+
+pub fn usage_report_trigger(triggers: u32) -> Ie {
+    Ie::new(t::USAGE_REPORT_TRIGGER, triggers.to_le_bytes()[..3].to_vec())
+}
+
+/// Read a trigger set (Reporting Triggers or Usage Report Trigger), of 2 or
+/// 3 octets.
+pub fn read_triggers(ie: &Ie) -> Result<u32, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    if o.is_empty() {
+        return Err(Error::Invalid("empty trigger set"));
+    }
+    Ok(o.iter()
+        .take(3)
+        .enumerate()
+        .fold(0, |acc, (i, b)| acc | u32::from(*b) << (8 * i)))
+}
+
+/// Measurement Period (§8.2.42), seconds.
+pub fn measurement_period(seconds: u32) -> Ie {
+    uint(t::MEASUREMENT_PERIOD, seconds.into(), 4)
+}
+
+/// Start Time (§8.2.79) and End Time (§8.2.80): NTP seconds.
+pub fn start_time(ntp_seconds: u32) -> Ie {
+    uint(t::START_TIME, ntp_seconds.into(), 4)
+}
+
+pub fn end_time(ntp_seconds: u32) -> Ie {
+    uint(t::END_TIME, ntp_seconds.into(), 4)
+}
+
+/// UR-SEQN (§8.2.77).
+pub fn ur_seqn(n: u32) -> Ie {
+    uint(t::UR_SEQN, n.into(), 4)
+}
+
+/// Volume Measurement (§8.2.44): octets and packets, total and per
+/// direction. All six are sent; a reader takes what is present.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VolumeMeasurement {
+    pub uplink_octets: u64,
+    pub downlink_octets: u64,
+    pub uplink_packets: u64,
+    pub downlink_packets: u64,
+}
+
+impl VolumeMeasurement {
+    const TOVOL: u8 = 0x01;
+    const ULVOL: u8 = 0x02;
+    const DLVOL: u8 = 0x04;
+    const TONOP: u8 = 0x08;
+    const ULNOP: u8 = 0x10;
+    const DLNOP: u8 = 0x20;
+
+    pub fn to_ie(&self) -> Ie {
+        let mut v = vec![0x3f];
+        for x in [
+            self.uplink_octets + self.downlink_octets,
+            self.uplink_octets,
+            self.downlink_octets,
+            self.uplink_packets + self.downlink_packets,
+            self.uplink_packets,
+            self.downlink_packets,
+        ] {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        Ie::new(t::VOLUME_MEASUREMENT, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let (&flags, mut rest) = o.split_first().ok_or(Error::Invalid("empty Volume Measurement"))?;
+        let mut next = |present: bool| -> Result<Option<u64>, Error> {
+            if !present {
+                return Ok(None);
+            }
+            let (value, tail) = rest
+                .split_at_checked(8)
+                .ok_or(Error::Invalid("short Volume Measurement"))?;
+            rest = tail;
+            Ok(Some(u64::from_be_bytes(value.try_into().expect("8 octets"))))
+        };
+        let _total = next(flags & Self::TOVOL != 0)?;
+        let uplink_octets = next(flags & Self::ULVOL != 0)?.unwrap_or(0);
+        let downlink_octets = next(flags & Self::DLVOL != 0)?.unwrap_or(0);
+        let _total_packets = next(flags & Self::TONOP != 0)?;
+        let uplink_packets = next(flags & Self::ULNOP != 0)?.unwrap_or(0);
+        let downlink_packets = next(flags & Self::DLNOP != 0)?.unwrap_or(0);
+        Ok(VolumeMeasurement {
+            uplink_octets,
+            downlink_octets,
+            uplink_packets,
+            downlink_packets,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn volume_measurement_round_trip() {
+        let v = VolumeMeasurement {
+            uplink_octets: 1000,
+            downlink_octets: 5000,
+            uplink_packets: 10,
+            downlink_packets: 40,
+        };
+        let ie = v.to_ie();
+        assert_eq!(ie.octets().unwrap().len(), 1 + 6 * 8);
+        assert_eq!(VolumeMeasurement::from_ie(&ie).unwrap(), v);
+        // Only DLVOL present.
+        let mut only = vec![0x04];
+        only.extend_from_slice(&7u64.to_be_bytes());
+        let read = VolumeMeasurement::from_ie(&Ie::new(t::VOLUME_MEASUREMENT, only)).unwrap();
+        assert_eq!(read.downlink_octets, 7);
+        assert_eq!(read.uplink_octets, 0);
+    }
+
+    #[test]
+    fn trigger_sets() {
+        let ie = usage_report_trigger(report_trigger::TERMR | report_trigger::PERIO);
+        assert_eq!(ie.octets().unwrap(), &[0x01, 0x08, 0x00]);
+        assert_eq!(
+            read_triggers(&ie).unwrap(),
+            report_trigger::TERMR | report_trigger::PERIO
+        );
+    }
     use super::*;
 
     #[test]

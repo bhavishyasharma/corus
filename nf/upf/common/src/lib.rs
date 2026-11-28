@@ -11,6 +11,10 @@
 pub const UPLINK_MAP: &str = "UPLINK";
 pub const DOWNLINK_MAP: &str = "DOWNLINK";
 pub const COUNTERS_MAP: &str = "COUNTERS";
+/// Per-CPU traffic counts by UE IPv4 address ([`Usage`]), for usage
+/// reporting. Userspace creates an entry per session; the programs add to
+/// it.
+pub const USAGE_MAP: &str = "USAGE";
 /// A ring buffer of downlink packets for `ACTION_BUFFER` rules: records
 /// of [`BUFFERED_RECORD`] octets, the rule's key (`u32`), the packet's
 /// length (`u32`, native endian) and the IP packet.
@@ -165,5 +169,70 @@ mod tests {
         assert_eq!(DownlinkRule::from_bytes(&down.to_bytes()), down);
         // Field offsets as repr(C) lays them out.
         assert_eq!(&down.to_bytes()[4..8], &[0, 0, 0, 0x77]);
+    }
+}
+
+/// Traffic forwarded for one UE: the IP packets' octets and count, per
+/// direction. Per CPU in the map; userspace adds the CPUs' values up.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub uplink_octets: u64,
+    pub uplink_packets: u64,
+    pub downlink_octets: u64,
+    pub downlink_packets: u64,
+}
+
+impl Usage {
+    pub const SIZE: usize = 32;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..8].copy_from_slice(&self.uplink_octets.to_ne_bytes());
+        b[8..16].copy_from_slice(&self.uplink_packets.to_ne_bytes());
+        b[16..24].copy_from_slice(&self.downlink_octets.to_ne_bytes());
+        b[24..32].copy_from_slice(&self.downlink_packets.to_ne_bytes());
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        let word = |i: usize| {
+            u64::from_ne_bytes([
+                b[i],
+                b[i + 1],
+                b[i + 2],
+                b[i + 3],
+                b[i + 4],
+                b[i + 5],
+                b[i + 6],
+                b[i + 7],
+            ])
+        };
+        Usage {
+            uplink_octets: word(0),
+            uplink_packets: word(8),
+            downlink_octets: word(16),
+            downlink_packets: word(24),
+        }
+    }
+
+    /// The sum of two counts (as of CPUs).
+    pub fn plus(&self, other: &Usage) -> Usage {
+        Usage {
+            uplink_octets: self.uplink_octets.wrapping_add(other.uplink_octets),
+            uplink_packets: self.uplink_packets.wrapping_add(other.uplink_packets),
+            downlink_octets: self.downlink_octets.wrapping_add(other.downlink_octets),
+            downlink_packets: self.downlink_packets.wrapping_add(other.downlink_packets),
+        }
+    }
+
+    /// What was counted since `earlier`.
+    pub fn since(&self, earlier: &Usage) -> Usage {
+        Usage {
+            uplink_octets: self.uplink_octets.wrapping_sub(earlier.uplink_octets),
+            uplink_packets: self.uplink_packets.wrapping_sub(earlier.uplink_packets),
+            downlink_octets: self.downlink_octets.wrapping_sub(earlier.downlink_octets),
+            downlink_packets: self.downlink_packets.wrapping_sub(earlier.downlink_packets),
+        }
     }
 }

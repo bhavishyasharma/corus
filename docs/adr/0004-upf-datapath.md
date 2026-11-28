@@ -36,6 +36,13 @@ program to find the next hop's MAC address, is one of them.
   SMF asks to be notified, and sends the held packets to the gNB
   (GTP-U from the N3 address) once the FAR forwards again.
 
+- Usage reporting: the programs add each forwarded packet's IP length to a
+  per-CPU hash map keyed by the UE's address (no atomics needed), for
+  sessions with a URR. Userspace sums the CPUs, adds what it sent itself
+  (held packets), and reports the volume since the last report: every
+  measurement period (PFCP Session Report Request) and when the session is
+  deleted (in the Session Deletion Response).
+
 ## Consequences
 
 - The gNB must be on the N3 interface's link (or reached through a next hop
