@@ -1,0 +1,734 @@
+//! One task per UE: registration (TS 23.502 §4.2.2.2, TS 24.501 §5.5.1),
+//! with 5G-AKA through the AUSF (TS 33.501 §6.1.3.2) and NAS security mode
+//! control (TS 24.501 §5.4.2), then the registered UE's NAS messages, until
+//! deregistration or release.
+//!
+//! The procedures read as sequential code: each NAS exchange sends a message
+//! and waits for the answer, retransmitting on T3560 or T3550 expiry.
+
+pub mod security;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use corus_crypto::kdf;
+use corus_nas::gmm::{GmmBody, GmmMessage, iei, payload_container_type};
+use corus_nas::security::{Protected, header_type};
+use corus_nas::types::{
+    Guti, MobileIdentity, NasSecurityAlgorithms, Ngksi, Nssai, PartialTaiList, SNssai, TaiList, UeSecurityCapability,
+};
+use corus_nas::{NasMessage, decode};
+use serde_json::{Value, json};
+use subtle_ct::ct_eq16;
+use tokio::sync::mpsc;
+
+use crate::ngap::{self, InitialContextSetup, cause};
+use crate::{Amf, N2Out};
+use security::SecurityContext;
+
+/// 5GMM causes the AMF sends (TS 24.501 §9.11.3.2).
+mod gmm_cause {
+    pub const UE_IDENTITY_CANNOT_BE_DERIVED: u8 = 9;
+    pub const UE_SECURITY_CAPABILITIES_MISMATCH: u8 = 23;
+    pub const MAC_FAILURE: u8 = 20;
+    pub const SYNCH_FAILURE: u8 = 21;
+    pub const PROTOCOL_ERROR: u8 = 111;
+    pub const PAYLOAD_NOT_FORWARDED: u8 = 90;
+}
+
+/// Retransmissions before a procedure is aborted (TS 24.501 §10.2: on the
+/// fifth expiry of T3550 or T3560).
+const MAX_RETRANSMISSIONS: usize = 4;
+
+/// What the gNB task passes to a UE task.
+#[derive(Debug)]
+pub enum UeEvent {
+    /// A NAS-PDU from UPLINK NAS TRANSPORT.
+    Uplink(Vec<u8>),
+    InitialContextSetupResponse,
+    InitialContextSetupFailure,
+    /// The gNB asks to release the UE context (UE CONTEXT RELEASE REQUEST).
+    ReleaseRequest,
+    ReleaseComplete,
+    /// The N2 association went away.
+    N2Lost,
+}
+
+/// Why a UE task ended early.
+#[derive(Debug)]
+enum Abort {
+    /// The procedure failed; the UE context is released with this cause.
+    Release(corus_ngap::Cause),
+    /// The association is gone, or the gNB released the UE: nothing to send.
+    Gone,
+}
+
+type Step<T> = Result<T, Abort>;
+
+pub(crate) struct Ue {
+    amf: Arc<Amf>,
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    gnb: mpsc::Sender<N2Out>,
+    events: mpsc::Receiver<UeEvent>,
+    /// The TAI the UE reported (in INITIAL UE MESSAGE).
+    tai: Option<(corus_nas::types::PlmnId, u32)>,
+    supi: Option<String>,
+    ue_security_capability: Option<UeSecurityCapability>,
+    requested_nssai: Option<Nssai>,
+    security: Option<SecurityContext>,
+    guti: Option<Guti>,
+}
+
+impl Ue {
+    pub(crate) fn new(
+        amf: Arc<Amf>,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        gnb: mpsc::Sender<N2Out>,
+        events: mpsc::Receiver<UeEvent>,
+        tai: Option<(corus_nas::types::PlmnId, u32)>,
+    ) -> Self {
+        Ue {
+            amf,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            gnb,
+            events,
+            tai,
+            supi: None,
+            ue_security_capability: None,
+            requested_nssai: None,
+            security: None,
+            guti: None,
+        }
+    }
+
+    /// Run the UE until it deregisters or its context is released.
+    pub(crate) async fn run(mut self, initial_nas: Vec<u8>) {
+        let id = self.amf_ue_ngap_id;
+        let outcome = match self.register(&initial_nas).await {
+            Ok(()) => self.registered().await,
+            Err(abort) => Err(abort),
+        };
+        match outcome {
+            Ok(()) | Err(Abort::Gone) => {}
+            Err(Abort::Release(cause)) => {
+                let _ = self.release(cause).await;
+            }
+        }
+        if let Some(guti) = &self.guti {
+            self.amf.free_tmsi(guti.tmsi);
+        }
+        self.amf.remove_ue(id);
+        tracing::debug!(amf_ue_ngap_id = id, supi = ?self.supi, "UE context removed");
+    }
+
+    // ---- Registration ----------------------------------------------------
+
+    async fn register(&mut self, initial_nas: &[u8]) -> Step<()> {
+        let request = self.initial_registration_request(initial_nas)?;
+        let GmmBody::RegistrationRequest {
+            registration_type,
+            mobile_identity,
+            ..
+        } = &request.body
+        else {
+            unreachable!("checked by initial_registration_request")
+        };
+        tracing::info!(
+            amf_ue_ngap_id = self.amf_ue_ngap_id,
+            registration_type = registration_type.kind,
+            "registration request"
+        );
+        self.take_registration_ies(&request);
+
+        let suci = match mobile_identity {
+            MobileIdentity::Suci(suci) => suci.to_suci_string(),
+            // A 5G-GUTI from an earlier registration: this AMF keeps no
+            // contexts across registrations, so ask for the SUCI.
+            _ => self.identify().await?,
+        };
+        if self.ue_security_capability.is_none() {
+            self.reject_registration(gmm_cause::UE_SECURITY_CAPABILITIES_MISMATCH)
+                .await?;
+            return Err(Abort::Release(cause::unspecified()));
+        }
+
+        let kseaf = self.authenticate(&suci).await?;
+        self.security_mode(kseaf).await?;
+        self.accept_registration().await
+    }
+
+    /// The initial NAS message must be a REGISTRATION REQUEST. One that is
+    /// integrity protected (from a context this AMF does not have) is read
+    /// without checking, and the UE is authenticated anew (TS 24.501
+    /// §4.4.4.3).
+    fn initial_registration_request(&self, octets: &[u8]) -> Step<GmmMessage> {
+        let message = match decode(octets) {
+            Ok(NasMessage::Gmm(m)) => m,
+            Ok(NasMessage::Protected(p)) if !p.is_ciphered() => {
+                GmmMessage::decode(&p.message).map_err(|_| Abort::Release(cause::unspecified()))?
+            }
+            _ => {
+                tracing::warn!(
+                    amf_ue_ngap_id = self.amf_ue_ngap_id,
+                    "initial NAS message not understood"
+                );
+                return Err(Abort::Release(cause::unspecified()));
+            }
+        };
+        if !matches!(message.body, GmmBody::RegistrationRequest { .. }) {
+            tracing::warn!(
+                amf_ue_ngap_id = self.amf_ue_ngap_id,
+                message_type = message.message_type(),
+                "only registration is supported as an initial NAS message"
+            );
+            return Err(Abort::Release(cause::unspecified()));
+        }
+        Ok(message)
+    }
+
+    fn take_registration_ies(&mut self, request: &GmmMessage) {
+        if let Some(cap) = request.ies.get(iei::UE_SECURITY_CAPABILITY)
+            && let Ok(cap) = UeSecurityCapability::decode(cap)
+        {
+            self.ue_security_capability = Some(cap);
+        }
+        if let Some(nssai) = request.ies.get(iei::REQUESTED_NSSAI)
+            && let Ok(nssai) = Nssai::decode(nssai)
+        {
+            self.requested_nssai = Some(nssai);
+        }
+    }
+
+    /// IDENTITY REQUEST for the SUCI (TS 24.501 §5.4.3).
+    async fn identify(&mut self) -> Step<String> {
+        let request = GmmMessage::new(GmmBody::IdentityRequest { identity_type: 1 });
+        let answer = self.exchange_plain(&request).await?;
+        match answer.body {
+            GmmBody::IdentityResponse {
+                mobile_identity: MobileIdentity::Suci(suci),
+            } => Ok(suci.to_suci_string()),
+            _ => {
+                self.reject_registration(gmm_cause::UE_IDENTITY_CANNOT_BE_DERIVED)
+                    .await?;
+                Err(Abort::Release(cause::unspecified()))
+            }
+        }
+    }
+
+    /// 5G-AKA (TS 33.501 §6.1.3.2): returns K_SEAF.
+    async fn authenticate(&mut self, suci: &str) -> Step<[u8; 32]> {
+        let serving_network_name = self.amf.serving_network_name();
+        let mut resync: Option<Value> = None;
+        for _ in 0..2 {
+            let ctx = self.amf.ausf_authenticate(suci, &serving_network_name, resync.take()).await.map_err(|e| {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "authentication at the AUSF failed");
+                Abort::Release(cause::authentication_failure())
+            })?;
+
+            let mut request = GmmMessage::new(GmmBody::AuthenticationRequest {
+                ngksi: Ngksi { mapped: false, ksi: 0 },
+                abba: kdf::ABBA_INITIAL.to_vec(),
+            });
+            request.ies.set(iei::RAND, ctx.rand.to_vec()).expect("RAND fits");
+            request.ies.set(iei::AUTN, ctx.autn.to_vec()).expect("AUTN fits");
+            let answer = self.exchange_plain(&request).await?;
+
+            match answer.body {
+                GmmBody::AuthenticationResponse => {
+                    let Some(res_star) = answer.ies.get(iei::RES).and_then(|r| <[u8; 16]>::try_from(r).ok()) else {
+                        return self.reject_authentication().await;
+                    };
+                    // The SEAF's check (TS 33.501 §6.1.3.2 step 9).
+                    if !ct_eq16(&kdf::hres_star(&ctx.rand, &res_star), &ctx.hxres_star) {
+                        tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "HRES* does not match HXRES*");
+                        return self.reject_authentication().await;
+                    }
+                    return match self.amf.ausf_confirm(&ctx.confirmation, &res_star).await {
+                        Ok((supi, kseaf)) => {
+                            tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, %supi, "authenticated");
+                            self.supi = Some(supi);
+                            Ok(kseaf)
+                        }
+                        Err(e) => {
+                            tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "AUSF rejected the response");
+                            self.reject_authentication().await
+                        }
+                    };
+                }
+                GmmBody::AuthenticationFailure {
+                    cause: gmm_cause::SYNCH_FAILURE,
+                } => {
+                    let Some(auts) = answer.ies.get(iei::AUTS) else {
+                        return self.reject_authentication().await;
+                    };
+                    tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, "synch failure; resynchronising");
+                    resync = Some(json!({ "rand": hex::encode(ctx.rand), "auts": hex::encode(auts) }));
+                }
+                GmmBody::AuthenticationFailure { cause } => {
+                    tracing::warn!(
+                        amf_ue_ngap_id = self.amf_ue_ngap_id,
+                        cause,
+                        "UE rejected authentication"
+                    );
+                    return Err(Abort::Release(ngap::cause::authentication_failure()));
+                }
+                _ => return self.reject_authentication().await,
+            }
+        }
+        self.reject_authentication().await
+    }
+
+    async fn reject_authentication<T>(&mut self) -> Step<T> {
+        self.send_nas(
+            GmmMessage::new(GmmBody::AuthenticationReject)
+                .encode()
+                .expect("encodes"),
+        )
+        .await?;
+        Err(Abort::Release(cause::authentication_failure()))
+    }
+
+    /// NAS security mode control (TS 24.501 §5.4.2): select algorithms,
+    /// take the new context into use and, with the UE's SECURITY MODE
+    /// COMPLETE, its full REGISTRATION REQUEST.
+    async fn security_mode(&mut self, kseaf: [u8; 32]) -> Step<()> {
+        let capability = self.ue_security_capability.clone().expect("checked before");
+        let Some((integrity, ciphering)) = self.amf.algorithms.select(&capability) else {
+            tracing::warn!(
+                amf_ue_ngap_id = self.amf_ue_ngap_id,
+                "no common NAS security algorithms"
+            );
+            self.reject_registration(gmm_cause::UE_SECURITY_CAPABILITIES_MISMATCH)
+                .await?;
+            return Err(Abort::Release(cause::unspecified()));
+        };
+        let supi = self.supi.clone().expect("authenticated");
+        let supi_digits = supi.strip_prefix("imsi-").unwrap_or(&supi);
+        let kamf = kdf::kamf(&kseaf, supi_digits, &kdf::ABBA_INITIAL);
+        self.security = Some(SecurityContext::new(0, kamf, integrity, ciphering));
+
+        let mut command = GmmMessage::new(GmmBody::SecurityModeCommand {
+            algorithms: NasSecurityAlgorithms {
+                ciphering: ciphering as u8,
+                integrity: integrity as u8,
+            },
+            ngksi: Ngksi { mapped: false, ksi: 0 },
+            replayed_ue_security_capability: capability,
+        });
+        command.ies.set(iei::IMEISV_REQUEST, vec![0x01]).expect("defined");
+        // RINMR: ask for the full initial NAS message (TS 24.501 §9.11.3.12).
+        command
+            .ies
+            .set(iei::ADDITIONAL_SECURITY_INFORMATION, vec![0x02])
+            .expect("defined");
+        let command = command.encode().expect("encodes");
+
+        let answer = self
+            .exchange(
+                |ue| ue.protect(header_type::INTEGRITY_PROTECTED_NEW_CONTEXT, &command),
+                self.amf.t3560(),
+            )
+            .await?;
+        match answer.body {
+            GmmBody::SecurityModeComplete => {
+                if let Some(container) = answer.ies.get(iei::NAS_MESSAGE_CONTAINER)
+                    && let Ok(full) = GmmMessage::decode(container)
+                    && matches!(full.body, GmmBody::RegistrationRequest { .. })
+                {
+                    self.take_registration_ies(&full);
+                }
+                tracing::info!(
+                    amf_ue_ngap_id = self.amf_ue_ngap_id,
+                    ?integrity,
+                    ?ciphering,
+                    "NAS security established"
+                );
+                Ok(())
+            }
+            GmmBody::SecurityModeReject { cause } => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, cause, "security mode rejected");
+                Err(Abort::Release(ngap::cause::unspecified()))
+            }
+            _ => Err(Abort::Release(ngap::cause::unspecified())),
+        }
+    }
+
+    /// REGISTRATION ACCEPT in INITIAL CONTEXT SETUP REQUEST, then wait for
+    /// REGISTRATION COMPLETE (the accept carries a new 5G-GUTI), retransmitting
+    /// the accept on T3550 expiry.
+    async fn accept_registration(&mut self) -> Step<()> {
+        let amf = self.amf.clone();
+        let guti = Guti {
+            plmn: amf.config.guami.plmn(),
+            amf_region_id: amf.config.guami.region_id,
+            amf_set_id: amf.config.guami.set_id,
+            amf_pointer: amf.config.guami.pointer,
+            tmsi: amf.allocate_tmsi(),
+        };
+        self.guti = Some(guti.clone());
+        let allowed = self.allowed_nssai();
+
+        let mut accept = GmmMessage::new(GmmBody::RegistrationAccept {
+            // 3GPP access, SMS over NAS not allowed (TS 24.501 §9.11.3.6).
+            result: vec![0x01],
+        });
+        accept
+            .ies
+            .set(iei::GUTI, MobileIdentity::Guti(guti.clone()).encode().expect("encodes"))
+            .expect("defined");
+        accept
+            .ies
+            .set(iei::TAI_LIST, self.tai_list().encode().expect("encodes"))
+            .expect("defined");
+        accept
+            .ies
+            .set(iei::ALLOWED_NSSAI, Nssai(allowed.clone()).encode())
+            .expect("defined");
+        accept
+            .ies
+            .set(
+                iei::T3512,
+                vec![corus_nas::types::GprsTimer3::from_seconds(amf.config.timers.t3512).octet()],
+            )
+            .expect("defined");
+        let accept = accept.encode().expect("encodes");
+
+        let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
+        let context = self.security.as_ref().expect("security established");
+        let pdu = ngap::initial_context_setup_request(
+            &amf.config,
+            InitialContextSetup {
+                amf_ue_ngap_id: self.amf_ue_ngap_id,
+                ran_ue_ngap_id: self.ran_ue_ngap_id,
+                allowed_nssai: &allowed,
+                ue_security_capability: self.ue_security_capability.as_ref().expect("checked"),
+                kgnb: context.kgnb(),
+                nas,
+            },
+        );
+        self.send_ngap(&pdu).await?;
+
+        // Wait for the context setup outcome and REGISTRATION COMPLETE, in
+        // either order.
+        let mut retransmissions = 0;
+        let mut setup_done = false;
+        loop {
+            match tokio::time::timeout(amf.t3550(), self.events.recv()).await {
+                Err(_) => {
+                    retransmissions += 1;
+                    if retransmissions > MAX_RETRANSMISSIONS {
+                        tracing::warn!(
+                            amf_ue_ngap_id = self.amf_ue_ngap_id,
+                            "T3550 expired; registration aborted"
+                        );
+                        return Err(Abort::Release(cause::unspecified()));
+                    }
+                    let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
+                    self.send_nas(nas).await?;
+                }
+                Ok(None) | Ok(Some(UeEvent::N2Lost)) => return Err(Abort::Gone),
+                Ok(Some(UeEvent::InitialContextSetupResponse)) => setup_done = true,
+                Ok(Some(UeEvent::InitialContextSetupFailure)) => {
+                    tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "initial context setup failed");
+                    return Err(Abort::Release(cause::unspecified()));
+                }
+                Ok(Some(UeEvent::ReleaseRequest)) => return Err(Abort::Release(cause::normal_release())),
+                Ok(Some(UeEvent::ReleaseComplete)) => return Err(Abort::Gone),
+                Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
+                    Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
+                        tracing::info!(
+                            amf_ue_ngap_id = self.amf_ue_ngap_id,
+                            supi = self.supi.as_deref().unwrap_or(""),
+                            tmsi = format!("{:08x}", guti.tmsi),
+                            context_setup = setup_done,
+                            "registered"
+                        );
+                        return Ok(());
+                    }
+                    Some(other) => tracing::debug!(message_type = other.message_type(), "ignored during registration"),
+                    None => {}
+                },
+            }
+        }
+    }
+
+    /// The requested slices this AMF serves, or all it serves if the UE
+    /// requested none or none of them is served.
+    fn allowed_nssai(&self) -> Vec<SNssai> {
+        let served = &self.amf.slices;
+        let plain = |s: &SNssai| SNssai::new(s.sst, s.sd);
+        let allowed: Vec<SNssai> = self
+            .requested_nssai
+            .as_ref()
+            .map(|r| r.0.iter().map(plain).filter(|s| served.contains(s)).collect())
+            .unwrap_or_default();
+        if allowed.is_empty() { served.clone() } else { allowed }
+    }
+
+    /// The configured TACs in the GUAMI's PLMN, the UE's current one first.
+    fn tai_list(&self) -> TaiList {
+        let mut tacs: Vec<u32> = self.amf.config.tacs.clone();
+        if let Some((plmn, current)) = &self.tai
+            && *plmn == self.amf.config.guami.plmn()
+            && let Some(at) = tacs.iter().position(|t| t == current)
+        {
+            tacs[..=at].rotate_right(1);
+        }
+        let tacs = tacs
+            .iter()
+            .map(|t| ngap::tac(*t).0.try_into().expect("3 octets"))
+            .collect();
+        TaiList(vec![PartialTaiList::Tacs {
+            plmn: self.amf.config.guami.plmn(),
+            tacs,
+        }])
+    }
+
+    async fn reject_registration(&mut self, cause: u8) -> Step<()> {
+        let reject = GmmMessage::new(GmmBody::RegistrationReject { cause })
+            .encode()
+            .expect("encodes");
+        let nas = match self.security {
+            Some(_) => self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &reject)?,
+            None => reject,
+        };
+        self.send_nas(nas).await
+    }
+
+    // ---- Registered ------------------------------------------------------
+
+    async fn registered(&mut self) -> Step<()> {
+        loop {
+            match self.events.recv().await {
+                None | Some(UeEvent::N2Lost) | Some(UeEvent::ReleaseComplete) => return Err(Abort::Gone),
+                Some(UeEvent::ReleaseRequest) => return Err(Abort::Release(cause::normal_release())),
+                Some(UeEvent::InitialContextSetupResponse | UeEvent::InitialContextSetupFailure) => {}
+                Some(UeEvent::Uplink(octets)) => {
+                    let Some(message) = self.uplink(&octets) else { continue };
+                    match message.body {
+                        GmmBody::DeregistrationRequestUeOriginating {
+                            deregistration_type, ..
+                        } => {
+                            return self.deregister(deregistration_type).await;
+                        }
+                        GmmBody::UlNasTransport {
+                            payload_container_type,
+                            payload_container,
+                        } => {
+                            self.not_forwarded(payload_container_type, payload_container).await?;
+                        }
+                        GmmBody::RegistrationComplete | GmmBody::ConfigurationUpdateComplete => {}
+                        GmmBody::Status { cause } => {
+                            tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, cause, "5GMM status from the UE");
+                        }
+                        other => {
+                            tracing::debug!(message_type = other.message_type(), "not handled yet");
+                            self.status(gmm_cause::PROTOCOL_ERROR).await?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// UE-initiated deregistration (TS 24.501 §5.5.2.2).
+    async fn deregister(&mut self, deregistration_type: u8) -> Step<()> {
+        let switch_off = deregistration_type & 0x08 != 0;
+        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, switch_off, "deregistration");
+        if !switch_off {
+            let accept = GmmMessage::new(GmmBody::DeregistrationAcceptUeOriginating)
+                .encode()
+                .expect("encodes");
+            let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
+            self.send_nas(nas).await?;
+        }
+        Err(Abort::Release(cause::deregister()))
+    }
+
+    /// No SMF yet: return the payload with cause #90 (TS 24.501 §5.4.5.2.5).
+    async fn not_forwarded(&mut self, kind: u8, payload: Vec<u8>) -> Step<()> {
+        tracing::info!(
+            amf_ue_ngap_id = self.amf_ue_ngap_id,
+            kind,
+            "payload not forwarded: no SMF selection yet"
+        );
+        let mut dl = GmmMessage::new(GmmBody::DlNasTransport {
+            payload_container_type: kind,
+            payload_container: payload.clone(),
+        });
+        if kind == payload_container_type::N1_SM
+            && let Ok(NasMessage::Gsm(sm)) = decode(&payload)
+        {
+            dl.ies
+                .set(iei::PDU_SESSION_ID, vec![sm.pdu_session_id])
+                .expect("defined");
+        }
+        dl.ies
+            .set(iei::CAUSE, vec![gmm_cause::PAYLOAD_NOT_FORWARDED])
+            .expect("defined");
+        let nas = self.protect(
+            header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+            &dl.encode().expect("encodes"),
+        )?;
+        self.send_nas(nas).await
+    }
+
+    async fn status(&mut self, cause: u8) -> Step<()> {
+        let status = GmmMessage::new(GmmBody::Status { cause }).encode().expect("encodes");
+        let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &status)?;
+        self.send_nas(nas).await
+    }
+
+    // ---- Plumbing --------------------------------------------------------
+
+    /// Send a plain message and wait for the UE's answer, retransmitting on
+    /// T3560 expiry (TS 24.501 §5.4.1.3.7, §5.4.3.6).
+    async fn exchange_plain(&mut self, message: &GmmMessage) -> Step<GmmMessage> {
+        let octets = message.encode().expect("encodes");
+        self.exchange(|_| Ok(octets.clone()), self.amf.t3560()).await
+    }
+
+    /// Send what `make` builds (again on each timer expiry) and return the
+    /// next 5GMM message from the UE.
+    async fn exchange(
+        &mut self,
+        mut make: impl FnMut(&mut Self) -> Step<Vec<u8>>,
+        timer: Duration,
+    ) -> Step<GmmMessage> {
+        let mut sent = 0;
+        loop {
+            if sent > MAX_RETRANSMISSIONS {
+                tracing::warn!(
+                    amf_ue_ngap_id = self.amf_ue_ngap_id,
+                    "no answer from the UE; procedure aborted"
+                );
+                return Err(Abort::Release(cause::unspecified()));
+            }
+            let nas = make(self)?;
+            self.send_nas(nas).await?;
+            sent += 1;
+            let deadline = tokio::time::Instant::now() + timer;
+            loop {
+                match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                    Err(_) => break,
+                    Ok(None) | Ok(Some(UeEvent::N2Lost)) | Ok(Some(UeEvent::ReleaseComplete)) => {
+                        return Err(Abort::Gone);
+                    }
+                    Ok(Some(UeEvent::ReleaseRequest)) => return Err(Abort::Release(cause::normal_release())),
+                    Ok(Some(UeEvent::Uplink(octets))) => {
+                        if let Some(message) = self.uplink(&octets) {
+                            return Ok(message);
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                }
+            }
+        }
+    }
+
+    /// Read an uplink NAS message: checked and deciphered once a security
+    /// context is in use. Messages that fail are dropped (TS 24.501 §4.4.4.3).
+    fn uplink(&mut self, octets: &[u8]) -> Option<GmmMessage> {
+        let message = match (decode(octets), self.security.as_mut()) {
+            (Ok(NasMessage::Gmm(m)), None) => m,
+            (Ok(NasMessage::Gmm(m)), Some(_)) => {
+                // Without protection, only these are processed once a
+                // context exists (TS 24.501 §4.4.4.3).
+                let allowed = matches!(
+                    m.body,
+                    GmmBody::AuthenticationResponse
+                        | GmmBody::AuthenticationFailure { .. }
+                        | GmmBody::IdentityResponse { .. }
+                        | GmmBody::SecurityModeReject { .. }
+                        | GmmBody::DeregistrationRequestUeOriginating { .. }
+                );
+                if !allowed {
+                    tracing::warn!(
+                        amf_ue_ngap_id = self.amf_ue_ngap_id,
+                        "unprotected NAS message discarded"
+                    );
+                    return None;
+                }
+                m
+            }
+            (Ok(NasMessage::Protected(p)), Some(context)) => match context.unprotect(&p) {
+                Ok(plain) => GmmMessage::decode(&plain).ok()?,
+                Err(e) => {
+                    tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "uplink NAS message discarded");
+                    return None;
+                }
+            },
+            (Ok(NasMessage::Protected(p)), None) => read_unverified(&p)?,
+            (Ok(NasMessage::Gsm(_)), _) | (Err(_), _) => {
+                tracing::warn!(
+                    amf_ue_ngap_id = self.amf_ue_ngap_id,
+                    "uplink NAS message not understood"
+                );
+                return None;
+            }
+        };
+        if matches!(
+            message.body,
+            GmmBody::AuthenticationFailure {
+                cause: gmm_cause::MAC_FAILURE
+            }
+        ) {
+            tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "UE reports MAC failure");
+        }
+        Some(message)
+    }
+
+    fn protect(&mut self, header: u8, plain: &[u8]) -> Step<Vec<u8>> {
+        let context = self.security.as_mut().ok_or(Abort::Release(cause::unspecified()))?;
+        context.protect(header, plain).map_err(|e| {
+            tracing::error!(error = %e, "protecting a NAS message failed");
+            Abort::Release(cause::unspecified())
+        })
+    }
+
+    async fn send_nas(&mut self, nas: Vec<u8>) -> Step<()> {
+        let pdu = ngap::downlink_nas_transport(self.amf_ue_ngap_id, self.ran_ue_ngap_id, nas);
+        self.send_ngap(&pdu).await
+    }
+
+    async fn send_ngap(&mut self, pdu: &corus_ngap::NGAP_PDU) -> Step<()> {
+        let octets = corus_ngap::encode(pdu).map_err(|e| {
+            tracing::error!(error = %e, "encoding NGAP failed");
+            Abort::Gone
+        })?;
+        self.gnb.send(N2Out::ue(octets)).await.map_err(|_| Abort::Gone)
+    }
+
+    /// UE CONTEXT RELEASE COMMAND, then wait (briefly) for the complete.
+    async fn release(&mut self, cause: corus_ngap::Cause) -> Step<()> {
+        let pdu = ngap::ue_context_release_command(self.amf_ue_ngap_id, self.ran_ue_ngap_id, cause);
+        self.send_ngap(&pdu).await?;
+        let wait = async {
+            while let Some(event) = self.events.recv().await {
+                if matches!(event, UeEvent::ReleaseComplete | UeEvent::N2Lost) {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+        Ok(())
+    }
+}
+
+/// An integrity-protected (not ciphered) message before this AMF has a
+/// security context: read, not checked.
+fn read_unverified(p: &Protected) -> Option<GmmMessage> {
+    if p.is_ciphered() {
+        return None;
+    }
+    GmmMessage::decode(&p.message).ok()
+}
+
+mod subtle_ct {
+    pub fn ct_eq16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+        a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+}

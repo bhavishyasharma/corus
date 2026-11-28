@@ -14,3 +14,34 @@ workspace = true
 [[bin]]
 name = "corus-amf"
 path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bitvec.workspace = true
+corus-crypto.workspace = true
+corus-nas = { path = "../../crates/nas" }
+corus-ngap = { path = "../../crates/ngap" }
+corus-sbi.workspace = true
+corus-sbi-models.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+oxirush-sctp = "0.2.0"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+oxirush-sctp = "0.2.0"
+
+[dev-dependencies]
+corus-ausf = { path = "../ausf" }
+corus-nrf = { path = "../nrf" }
+corus-udm = { path = "../udm" }
+corus-udr = { path = "../udr" }

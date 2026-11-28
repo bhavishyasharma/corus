@@ -1,0 +1,170 @@
+//! One task per N2 association: NG Setup (TS 38.413 §8.7.1), and routing
+//! UE-associated messages to UE tasks by AMF UE NGAP ID.
+
+use std::sync::Arc;
+
+use corus_ngap::*;
+use tokio::sync::mpsc;
+
+use crate::ngap::{self, cause, read_plmn, read_tac};
+use crate::ue::{Ue, UeEvent};
+use crate::{Amf, Association, N2Out};
+
+pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
+    let peer = association.peer.clone();
+    let mut set_up = false;
+    let mut ues: Vec<u64> = Vec::new();
+    tracing::info!(%peer, "N2 association up");
+
+    while let Some(octets) = association.rx.recv().await {
+        let pdu = match corus_ngap::decode(&octets) {
+            Ok(pdu) => pdu,
+            Err(e) => {
+                tracing::warn!(%peer, error = %e, "undecodable NGAP PDU");
+                let cause = Cause::Protocol(CauseProtocol(CauseProtocol::TRANSFER_SYNTAX_ERROR));
+                send(
+                    &association.tx,
+                    N2Out::non_ue(&ngap::error_indication(None, None, cause)),
+                )
+                .await;
+                continue;
+            }
+        };
+        match pdu {
+            NGAP_PDU::InitiatingMessage(m) => match m.value {
+                InitiatingMessageValue::Id_NGSetup(request) => {
+                    let response = ng_setup(&amf, &request, &peer);
+                    set_up = matches!(response, NGAP_PDU::SuccessfulOutcome(_));
+                    send(&association.tx, N2Out::non_ue(&response)).await;
+                }
+                _ if !set_up => {
+                    tracing::warn!(%peer, "message before NG Setup");
+                    let pdu = ngap::error_indication(None, None, cause::message_not_compatible());
+                    send(&association.tx, N2Out::non_ue(&pdu)).await;
+                }
+                InitiatingMessageValue::Id_InitialUEMessage(message) => {
+                    if let Some(id) = initial_ue_message(&amf, &association, message) {
+                        ues.push(id);
+                    }
+                }
+                InitiatingMessageValue::Id_UplinkNASTransport(message) => {
+                    use UplinkNASTransportProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    let id = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID).map(|i| i.0);
+                    let nas = find_ie!(ies, Ie::Id_NAS_PDU).map(|n| n.0.clone());
+                    if let (Some(id), Some(nas)) = (id, nas) {
+                        route(&amf, &association, id, UeEvent::Uplink(nas)).await;
+                    }
+                }
+                InitiatingMessageValue::Id_UEContextReleaseRequest(message) => {
+                    use UEContextReleaseRequestProtocolIEs_EntryValue as Ie;
+                    if let Some(id) = find_ie!(message.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
+                        route(&amf, &association, id.0, UeEvent::ReleaseRequest).await;
+                    }
+                }
+                other => {
+                    tracing::debug!(%peer, procedure = ?std::mem::discriminant(&other), "initiating message not handled")
+                }
+            },
+            NGAP_PDU::SuccessfulOutcome(m) => match m.value {
+                SuccessfulOutcomeValue::Id_InitialContextSetup(response) => {
+                    use InitialContextSetupResponseProtocolIEs_EntryValue as Ie;
+                    if let Some(id) = find_ie!(response.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
+                        route(&amf, &association, id.0, UeEvent::InitialContextSetupResponse).await;
+                    }
+                }
+                SuccessfulOutcomeValue::Id_UEContextRelease(complete) => {
+                    use UEContextReleaseCompleteProtocolIEs_EntryValue as Ie;
+                    if let Some(id) = find_ie!(complete.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
+                        route(&amf, &association, id.0, UeEvent::ReleaseComplete).await;
+                    }
+                }
+                _ => tracing::debug!(%peer, "successful outcome not handled"),
+            },
+            NGAP_PDU::UnsuccessfulOutcome(m) => match m.value {
+                UnsuccessfulOutcomeValue::Id_InitialContextSetup(failure) => {
+                    use InitialContextSetupFailureProtocolIEs_EntryValue as Ie;
+                    if let Some(id) = find_ie!(failure.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
+                        route(&amf, &association, id.0, UeEvent::InitialContextSetupFailure).await;
+                    }
+                }
+                _ => tracing::debug!(%peer, "unsuccessful outcome not handled"),
+            },
+        }
+    }
+
+    tracing::info!(%peer, "N2 association down");
+    for id in ues {
+        if let Some(ue) = amf.ue(id) {
+            let _ = ue.send(UeEvent::N2Lost).await;
+        }
+    }
+}
+
+/// Accept the gNB if it broadcasts this AMF's PLMN in a TAC this AMF serves.
+fn ng_setup(amf: &Amf, request: &NGSetupRequest, peer: &str) -> NGAP_PDU {
+    use NGSetupRequestProtocolIEs_EntryValue as Ie;
+    let ies = &request.protocol_i_es;
+    let name = find_ie!(ies, Ie::Id_RANNodeName)
+        .map(|n| n.0.clone())
+        .unwrap_or_default();
+    let plmn = amf.config.guami.plmn();
+    let served = find_ie!(ies, Ie::Id_SupportedTAList).is_some_and(|list| {
+        list.0.iter().any(|ta| {
+            read_tac(&ta.tac).is_some_and(|t| amf.config.tacs.contains(&t))
+                && ta
+                    .broadcast_plmn_list
+                    .0
+                    .iter()
+                    .any(|b| read_plmn(&b.plmn_identity).as_ref() == Some(&plmn))
+        })
+    });
+    if served {
+        tracing::info!(%peer, ran_node_name = %name, "NG Setup accepted");
+        ngap::ng_setup_response(&amf.config, &amf.slices)
+    } else {
+        tracing::warn!(%peer, ran_node_name = %name, "NG Setup rejected: no served PLMN and TAC");
+        ngap::ng_setup_failure(cause::unknown_plmn())
+    }
+}
+
+/// Start a UE task for an INITIAL UE MESSAGE. Returns its AMF UE NGAP ID.
+fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: InitialUEMessage) -> Option<u64> {
+    use InitialUEMessageProtocolIEs_EntryValue as Ie;
+    let ies = &message.protocol_i_es;
+    let ran_ue_ngap_id = find_ie!(ies, Ie::Id_RAN_UE_NGAP_ID)?.0;
+    let nas = find_ie!(ies, Ie::Id_NAS_PDU)?.0.clone();
+    let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(|uli| match uli {
+        UserLocationInformation::UserLocationInformationNR(nr) => {
+            Some((read_plmn(&nr.tai.plmn_identity)?, read_tac(&nr.tai.tac)?))
+        }
+        _ => None,
+    });
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let id = amf.add_ue(events_tx);
+    tracing::debug!(peer = %association.peer, amf_ue_ngap_id = id, ran_ue_ngap_id, "initial UE message");
+    let ue = Ue::new(amf.clone(), id, ran_ue_ngap_id, association.tx.clone(), events_rx, tai);
+    tokio::spawn(ue.run(nas));
+    Some(id)
+}
+
+async fn route(amf: &Amf, association: &Association, amf_ue_ngap_id: u64, event: UeEvent) {
+    match amf.ue(amf_ue_ngap_id) {
+        Some(ue) => {
+            let _ = ue.send(event).await;
+        }
+        None => {
+            tracing::debug!(amf_ue_ngap_id, "message for an unknown UE");
+            if !matches!(event, UeEvent::ReleaseComplete) {
+                let pdu = ngap::error_indication(Some(amf_ue_ngap_id), None, cause::unknown_local_ue_ngap_id());
+                send(&association.tx, N2Out::non_ue(&pdu)).await;
+            }
+        }
+    }
+}
+
+async fn send(tx: &mpsc::Sender<N2Out>, out: Option<N2Out>) {
+    if let Some(out) = out {
+        let _ = tx.send(out).await;
+    }
+}

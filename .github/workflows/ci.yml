@@ -32,6 +32,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Load SCTP (for the AMF's N2 tests)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe sctp
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -40,6 +45,7 @@ jobs:
         run: cargo test --workspace
         env:
           CORUS_TEST_DATABASE_URL: postgres://corus:corus@localhost:5432/corus
+          CORUS_REQUIRE_SCTP: "1"
       - name: Generated code is up to date
         run: |
           cargo xtask codegen

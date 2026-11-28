@@ -1,0 +1,198 @@
+//! AMF configuration, read from a TOML file.
+
+use std::net::SocketAddr;
+
+use corus_nas::types::{PlmnId, SNssai};
+use corus_sbi::nrf::NrfConfig;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Config {
+    /// The AMF name sent to gNBs in NG Setup.
+    pub amf_name: String,
+    pub guami: GuamiConfig,
+    /// Tracking area codes this AMF serves, in the GUAMI's PLMN.
+    pub tacs: Vec<u32>,
+    /// Network slices this AMF serves.
+    pub slices: Vec<SliceConfig>,
+    pub n2: N2Config,
+    pub sbi: SbiConfig,
+    pub nrf: Option<NrfConfig>,
+    pub ausf: AusfConfig,
+    pub security: SecurityConfig,
+    pub timers: TimerConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            amf_name: "corus-amf".into(),
+            guami: GuamiConfig::default(),
+            tacs: vec![1],
+            slices: vec![SliceConfig { sst: 1, sd: None }],
+            n2: N2Config::default(),
+            sbi: SbiConfig::default(),
+            nrf: None,
+            ausf: AusfConfig::default(),
+            security: SecurityConfig::default(),
+            timers: TimerConfig::default(),
+        }
+    }
+}
+
+/// This AMF's GUAMI (TS 23.003 §2.10.1).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct GuamiConfig {
+    pub mcc: String,
+    pub mnc: String,
+    pub region_id: u8,
+    /// 10 bits.
+    pub set_id: u16,
+    /// 6 bits.
+    pub pointer: u8,
+}
+
+impl Default for GuamiConfig {
+    fn default() -> Self {
+        GuamiConfig {
+            mcc: "001".into(),
+            mnc: "01".into(),
+            region_id: 1,
+            set_id: 1,
+            pointer: 0,
+        }
+    }
+}
+
+impl GuamiConfig {
+    pub fn plmn(&self) -> PlmnId {
+        PlmnId::new(&self.mcc, &self.mnc)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SliceConfig {
+    pub sst: u8,
+    /// Slice differentiator, 6 hex digits.
+    pub sd: Option<String>,
+}
+
+impl SliceConfig {
+    pub fn s_nssai(&self) -> anyhow::Result<SNssai> {
+        let sd = match &self.sd {
+            Some(sd) => Some(
+                hex::decode(sd)
+                    .ok()
+                    .and_then(|v| <[u8; 3]>::try_from(v).ok())
+                    .ok_or_else(|| anyhow::anyhow!("slice differentiator {sd:?} is not 6 hex digits"))?,
+            ),
+            None => None,
+        };
+        Ok(SNssai::new(self.sst, sd))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct N2Config {
+    /// SCTP address gNBs connect to (Linux only).
+    pub bind: SocketAddr,
+}
+
+impl Default for N2Config {
+    fn default() -> Self {
+        N2Config {
+            bind: SocketAddr::from(([127, 0, 0, 1], 38412)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SbiConfig {
+    pub bind: SocketAddr,
+}
+
+impl Default for SbiConfig {
+    fn default() -> Self {
+        SbiConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 7781)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AusfConfig {
+    /// A fixed AUSF apiRoot. If unset, the AUSF is discovered through the NRF.
+    pub api_root: Option<String>,
+}
+
+/// NAS security algorithms the AMF may select, most preferred first
+/// (TS 33.501 §5.11.1). Names are `NIA0`–`NIA3` and `NEA0`–`NEA3`; only
+/// NIA2/NEA2 and the null algorithms are implemented.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SecurityConfig {
+    pub integrity: Vec<String>,
+    pub ciphering: Vec<String>,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        SecurityConfig {
+            integrity: vec!["NIA2".into()],
+            ciphering: vec!["NEA2".into(), "NEA0".into()],
+        }
+    }
+}
+
+/// Timer values, in seconds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct TimerConfig {
+    /// Periodic registration update timer (TS 24.501 §10.2), default 54 min.
+    pub t3512: u64,
+    /// Retransmission of REGISTRATION ACCEPT (TS 24.501 §10.2), default 6 s.
+    pub t3550: u64,
+    /// Retransmission of AUTHENTICATION REQUEST and SECURITY MODE COMMAND,
+    /// default 6 s.
+    pub t3560: u64,
+}
+
+impl Default for TimerConfig {
+    fn default() -> Self {
+        TimerConfig {
+            t3512: 3240,
+            t3550: 6,
+            t3560: 6,
+        }
+    }
+}
+
+impl Config {
+    pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(text)
+    }
+
+    /// Check what serde cannot.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.guami
+            .plmn()
+            .encode()
+            .map_err(|e| anyhow::anyhow!("GUAMI PLMN: {e}"))?;
+        anyhow::ensure!(self.guami.set_id < 1024, "AMF set ID must fit 10 bits");
+        anyhow::ensure!(self.guami.pointer < 64, "AMF pointer must fit 6 bits");
+        anyhow::ensure!(!self.tacs.is_empty(), "configure at least one TAC");
+        anyhow::ensure!(self.tacs.iter().all(|t| *t < 1 << 24), "TACs must fit 24 bits");
+        anyhow::ensure!(!self.slices.is_empty(), "configure at least one slice");
+        for s in &self.slices {
+            s.s_nssai()?;
+        }
+        crate::ue::security::algorithms(&self.security)?;
+        Ok(())
+    }
+}

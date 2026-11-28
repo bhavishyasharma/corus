@@ -34,6 +34,12 @@ CORUS_TEST_DATABASE_URL=postgres://corus:corus@127.0.0.1:55432/corus cargo test 
 
 Any reachable PostgreSQL works the same way. Tests and CI use PostgreSQL 17.
 
+The AMF's N2 runs over SCTP, which needs Linux with the `sctp` kernel module
+(`sudo modprobe sctp`). Its registration tests run on any OS over an
+in-memory N2; the SCTP test is skipped where the kernel has no SCTP (as in
+Apple container's default kernel) unless `CORUS_REQUIRE_SCTP` is set, as in
+CI.
+
 ## License
 
 corus is licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only).
