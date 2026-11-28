@@ -80,10 +80,44 @@ jobs:
           cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
           sudo lab/upf-datapath.sh
 
+  gui:
+    # The console's web GUI: gpui-kit on wasm32, outside the workspace, with
+    # the nightly in console/gui/rust-toolchain.toml (rustup installs it).
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: console/gui
+    env:
+      # RUSTFLAGS replaces the flags in console/gui/.cargo/config.toml, so
+      # repeat its stack size here.
+      RUSTFLAGS: -D warnings -C link-arg=-zstack-size=8388608
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: console/gui
+          cache-all-crates: true
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy
+      - name: Build
+        run: ./build.sh
+      - name: Bundle
+        run: |
+          test -s dist/index.html
+          test -s dist/wasm/corus_console_gui_bg.wasm.gz
+          ls -l dist/wasm
+
   licenses:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
+          command: check licenses
+      - name: Web GUI (wasm32 build)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: console/gui/Cargo.toml
           command: check licenses
