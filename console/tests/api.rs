@@ -1,0 +1,256 @@
+//! The console's API over HTTP, against each subscriber store, and the UDR
+//! serving what it wrote.
+//!
+//! Runs against PostgreSQL too when `CORUS_TEST_DATABASE_URL` is set.
+
+use corus_console::config::Operator;
+use corus_console::{Config, Console};
+use corus_sbi::client::SbiClient;
+use corus_subscriber_store::{Key, SubscriberStore};
+use http::StatusCode;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+async fn stores() -> Vec<(&'static str, SubscriberStore)> {
+    let mut stores = vec![("memory", SubscriberStore::memory())];
+    if let Ok(url) = std::env::var("CORUS_TEST_DATABASE_URL") {
+        stores.push(("postgres", SubscriberStore::postgres(&url, 4).await.unwrap()));
+    }
+    stores
+}
+
+struct Api {
+    base: String,
+    token: String,
+    http: reqwest::Client,
+    store: SubscriberStore,
+}
+
+impl Api {
+    async fn start(store: SubscriberStore) -> Self {
+        let (token, hash) = corus_console::auth::new_token().unwrap();
+        let config = Config {
+            operators: vec![Operator {
+                name: "test".into(),
+                token_sha256: hash,
+            }],
+            ..Config::default()
+        };
+        let console = Console::with_store(&config, store.clone()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        tokio::spawn(corus_console::serve(listener, console, std::future::pending()));
+        Api {
+            base,
+            token,
+            http: reqwest::Client::new(),
+            store,
+        }
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, Value) {
+        let r = self.request(reqwest::Method::GET, path).send().await.unwrap();
+        let status = StatusCode::from_u16(r.status().as_u16()).unwrap();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn send(&self, method: reqwest::Method, path: &str, body: &Value) -> (StatusCode, Value) {
+        let r = self.request(method, path).json(body).send().await.unwrap();
+        let status = StatusCode::from_u16(r.status().as_u16()).unwrap();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+fn supi() -> String {
+    let n = uuid::Uuid::new_v4().as_u128() % 10_000_000_000;
+    format!("imsi-00101{n:010}")
+}
+
+fn new_subscriber(supi: &str) -> Value {
+    json!({
+        "supi": supi,
+        "k": "465b5ce8b199b49faa5f0a2ee238a6bc",
+        "opc": "cd63cb71954a9f4e48a5994e37a02baf",
+        "slices": ["1", "1:00000a"],
+        "dnns": ["internet", "ims"],
+        "sessionAmbr": "200 Mbps",
+    })
+}
+
+#[tokio::test]
+async fn needs_a_token() {
+    let api = Api::start(SubscriberStore::memory()).await;
+    let r = api.http.get(format!("{}/resources", api.base)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    assert_eq!(r.headers()["www-authenticate"], "Bearer");
+    let r = api
+        .http
+        .get(format!("{}/resources", api.base))
+        .bearer_auth("not-the-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn resources_and_schemas() {
+    let api = Api::start(SubscriberStore::memory()).await;
+    let (status, body) = api.get("/resources").await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<&str> = body["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "am-data",
+            "authentication-subscription",
+            "sm-data",
+            "smf-selection-subscription-data"
+        ]
+    );
+    assert!(!body["ts29505Version"].as_str().unwrap().is_empty());
+    let (status, schema) = api.get("/resources/am-data/schema").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(schema["$schema"], "https://json-schema.org/draft/2020-12/schema");
+    assert!(schema["$defs"].as_object().unwrap().len() > 10);
+    assert_eq!(api.get("/resources/trace-data/schema").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn subscriber_lifecycle() {
+    for (name, store) in stores().await {
+        let api = Api::start(store).await;
+        let ue = supi();
+        let (status, _) = api
+            .send(reqwest::Method::POST, "/subscribers", &new_subscriber(&ue))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{name}");
+        let (status, _) = api
+            .send(reqwest::Method::POST, "/subscribers", &new_subscriber(&ue))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{name}");
+
+        // Keys are never returned.
+        let (status, all) = api.get(&format!("/subscribers/{ue}")).await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        let auth = &all["authentication-subscription"];
+        assert_eq!(auth["authenticationMethod"], "5G_AKA");
+        assert!(
+            auth.get("encPermanentKey").is_none() && auth.get("encOpcKey").is_none(),
+            "{name}"
+        );
+        assert_eq!(
+            all["sm-data"][0]["dnnConfigurations"]["ims"]["sessionAmbr"]["uplink"],
+            "200 Mbps"
+        );
+
+        let (_, listed) = api.get("/subscribers?limit=1000").await;
+        assert!(listed["subscribers"].as_array().unwrap().contains(&json!(ue)), "{name}");
+
+        // An update without the keys keeps them.
+        let mut auth = auth.clone();
+        auth["sequenceNumber"]["sqn"] = json!("000000000100");
+        let path = format!("/subscribers/{ue}/authentication-subscription");
+        assert_eq!(
+            api.send(reqwest::Method::PUT, &path, &auth).await.0,
+            StatusCode::NO_CONTENT,
+            "{name}"
+        );
+        let stored = api
+            .store
+            .get(&Key::new(&ue, "authentication-subscription"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["encPermanentKey"], "465b5ce8b199b49faa5f0a2ee238a6bc", "{name}");
+        assert_eq!(stored["sequenceNumber"]["sqn"], "000000000100");
+
+        // Not the model.
+        let (status, problem) = api
+            .send(
+                reqwest::Method::PUT,
+                &format!("/subscribers/{ue}/am-data"),
+                &json!({ "subscribedUeAmbr": { "uplink": "fast", "downlink": "1 Gbps" } }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+        assert!(
+            problem["invalidParams"][0]["param"]
+                .as_str()
+                .unwrap()
+                .starts_with("/subscribedUeAmbr")
+        );
+
+        // A slice the subscriber does not have.
+        let (status, problem) = api
+            .send(
+                reqwest::Method::PUT,
+                &format!("/subscribers/{ue}/sm-data"),
+                &json!([{ "singleNssai": { "sst": 2 }, "dnnConfigurations": {} }]),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{name}");
+        assert_eq!(problem["invalidParams"][0]["param"], "sm-data/0/singleNssai");
+
+        // A valid change.
+        let am = json!({
+            "nssai": { "defaultSingleNssais": [{ "sst": 1 }, { "sst": 1, "sd": "00000a" }] },
+            "subscribedUeAmbr": { "uplink": "500 Mbps", "downlink": "2 Gbps" },
+        });
+        let path = format!("/subscribers/{ue}/am-data");
+        assert_eq!(
+            api.send(reqwest::Method::PUT, &path, &am).await.0,
+            StatusCode::NO_CONTENT,
+            "{name}"
+        );
+
+        // The UDR serves what the console wrote.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udr = format!("http://{}/nudr-dr/v2", listener.local_addr().unwrap());
+        tokio::spawn(corus_udr::serve(listener, api.store.clone(), std::future::pending()));
+        let served: Value = SbiClient::new()
+            .unwrap()
+            .get(&format!("{udr}/subscription-data/{ue}/00101/provisioned-data/am-data"))
+            .await
+            .unwrap()
+            .body
+            .unwrap();
+        assert_eq!(served["subscribedUeAmbr"]["downlink"], "2 Gbps", "{name}");
+
+        let path = format!("/subscribers/{ue}");
+        assert_eq!(
+            api.request(reqwest::Method::DELETE, &path)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            204
+        );
+        assert_eq!(api.get(&path).await.0, StatusCode::NOT_FOUND, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn bad_input() {
+    let api = Api::start(SubscriberStore::memory()).await;
+    let (status, _) = api.get("/subscribers/not-a-supi").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut bad = new_subscriber(&supi());
+    bad["k"] = json!("1234");
+    let (status, _) = api.send(reqwest::Method::POST, "/subscribers", &bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = api.get(&format!("/subscribers/{}/trace-data", supi())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

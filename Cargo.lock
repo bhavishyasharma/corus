@@ -535,6 +535,34 @@ name = "corus-config"
 version = "0.0.0"
 
 [[package]]
+name = "corus-console"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "corus-sbi",
+ "corus-sbi-models",
+ "corus-subscriber-store",
+ "corus-udr",
+ "getrandom 0.3.4",
+ "hex",
+ "http",
+ "jsonschema",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "subtle",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "corus-crypto"
 version = "0.0.0"
 dependencies = [
@@ -665,6 +693,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-subscriber-store"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "corus-sbi",
+ "corus-sbi-models",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "corus-telemetry"
 version = "0.0.0"
 
@@ -704,10 +746,10 @@ dependencies = [
  "clap",
  "corus-sbi",
  "corus-sbi-models",
+ "corus-subscriber-store",
  "http",
  "serde",
  "serde_json",
- "sqlx",
  "tokio",
  "toml",
  "tracing",

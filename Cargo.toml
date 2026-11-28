@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "nf/*", "nf/upf/common", "xtask"]
+members = ["crates/*", "nf/*", "nf/upf/common", "console", "xtask"]
 # The eBPF programs build for the BPF target with nightly Rust (lab/build.sh).
 exclude = ["nf/upf/ebpf"]
 
@@ -16,6 +16,7 @@ publish = false
 corus-crypto = { path = "crates/crypto" }
 corus-sbi = { path = "crates/sbi" }
 corus-sbi-models = { path = "crates/sbi-models" }
+corus-subscriber-store = { path = "crates/subscriber-store" }
 aes = "0.8"
 anyhow = "1"
 asn1-codecs = "0.7.2"
@@ -34,9 +35,11 @@ getrandom = "0.3"
 http = "1"
 log = "0.4"
 json-patch = "4"
+jsonschema = { version = "0.61", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["http2", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_norway = "0.9"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio"] }
 subtle = "2"

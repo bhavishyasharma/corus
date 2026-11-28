@@ -15,16 +15,13 @@ use http::StatusCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::store::{Key, SubscriberStore};
+use corus_subscriber_store::resource::{
+    AM_DATA, AUTHENTICATION_STATUS, AUTHENTICATION_SUBSCRIPTION, SM_DATA, SMF_SELECTION_DATA,
+};
+use corus_subscriber_store::{Key, SubscriberStore};
 
 /// API name and version in request paths.
 pub const BASE_PATH: &str = "/nudr-dr/v2";
-
-const AUTHENTICATION_SUBSCRIPTION: &str = "authentication-subscription";
-const AUTHENTICATION_STATUS: &str = "authentication-status";
-pub(crate) const AM_DATA: &str = "am-data";
-pub(crate) const SMF_SELECTION_DATA: &str = "smf-selection-subscription-data";
-pub(crate) const SM_DATA: &str = "sm-data";
 
 pub fn router(store: SubscriberStore) -> Router {
     let auth = format!("{BASE_PATH}/subscription-data/{{ueId}}/authentication-data");

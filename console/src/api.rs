@@ -1,0 +1,335 @@
+//! The console's API, under `/api/v1`. It is corus's own management API
+//! for operators and their GUI, not a 3GPP service: documents are the
+//! TS 29.505 data models, checked against the loaded spec, against what
+//! this build's UDR reads, and against each other.
+//!
+//! - `GET /api/v1/resources`: the provisionable resources.
+//! - `GET /api/v1/resources/{resource}/schema`: a resource's JSON Schema.
+//! - `GET /api/v1/subscribers?after=&limit=`: subscribers, in order.
+//! - `POST /api/v1/subscribers`: create a subscriber from credentials and a
+//!   service profile.
+//! - `GET`, `DELETE /api/v1/subscribers/{supi}`: all of a subscriber's
+//!   documents; remove the subscriber.
+//! - `GET`, `PUT`, `DELETE /api/v1/subscribers/{supi}/{resource}`: one
+//!   document. A `PUT` may leave out write-only fields (the keys) to keep
+//!   the stored ones.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Json, Router, middleware};
+use corus_sbi::SbiError;
+use corus_subscriber_store::provision::{self, Credentials, Profile};
+use corus_subscriber_store::{Key, resource};
+use http::{StatusCode, header};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::auth::{self, OperatorName};
+use crate::spec::{Resource, write_only};
+use crate::{Console, consistency};
+
+pub fn router(console: Arc<Console>) -> Router {
+    Router::new()
+        .route("/api/v1/resources", get(resources))
+        .route("/api/v1/resources/{resource}/schema", get(schema))
+        .route("/api/v1/subscribers", get(list).post(create))
+        .route("/api/v1/subscribers/{supi}", get(show).delete(remove))
+        .route(
+            "/api/v1/subscribers/{supi}/{resource}",
+            get(get_document).put(put_document).delete(delete_document),
+        )
+        .route_layer(middleware::from_fn_with_state(console.clone(), auth::require))
+        .with_state(console)
+}
+
+fn problem(status: StatusCode, detail: impl Into<String>) -> SbiError {
+    SbiError::without_cause(status, detail)
+}
+
+fn check_supi(supi: &str) -> Result<(), SbiError> {
+    let ok = match supi.split_once('-') {
+        Some(("imsi", digits)) => (5..=15).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()),
+        Some(("nai", nai)) => !nai.is_empty() && nai.len() <= 250,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(problem(
+            StatusCode::BAD_REQUEST,
+            format!("{supi:?} is not a SUPI (imsi-… or nai-…)"),
+        )
+        .with_invalid_param("supi", "not a SUPI"))
+    }
+}
+
+fn lookup<'a>(console: &'a Console, name: &str) -> Result<&'a Resource, SbiError> {
+    console
+        .catalogue
+        .get(name)
+        .ok_or_else(|| problem(StatusCode::NOT_FOUND, format!("{name} is not a provisionable resource")))
+}
+
+/// Without the write-only fields.
+fn redact(name: &str, mut doc: Value) -> Value {
+    if let Some(obj) = doc.as_object_mut() {
+        for field in write_only(name) {
+            obj.remove(*field);
+        }
+    }
+    doc
+}
+
+/// The subscriber's provisionable documents, by resource.
+async fn documents(console: &Console, supi: &str) -> Result<BTreeMap<String, Value>, SbiError> {
+    Ok(console
+        .store
+        .all(supi)
+        .await?
+        .into_iter()
+        .filter(|(k, _)| k.key.is_empty() && console.catalogue.get(&k.resource).is_some())
+        .map(|(k, v)| (k.resource.into_owned(), v))
+        .collect())
+}
+
+async fn resources(State(console): State<Arc<Console>>) -> Json<Value> {
+    let list: Vec<Value> = console
+        .catalogue
+        .resources
+        .values()
+        .map(|r| {
+            json!({
+                "name": r.name,
+                "model": r.model,
+                "servedByUdr": resource::SERVED.contains(&r.name.as_str()),
+                "writeOnly": write_only(&r.name),
+            })
+        })
+        .collect();
+    Json(json!({ "ts29505Version": console.catalogue.version, "resources": list }))
+}
+
+async fn schema(State(console): State<Arc<Console>>, Path(name): Path<String>) -> Result<Json<Value>, SbiError> {
+    Ok(Json(lookup(&console, &name)?.schema.clone()))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list(State(console): State<Arc<Console>>, Query(q): Query<ListQuery>) -> Result<Json<Value>, SbiError> {
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let ids = console.store.ue_ids(q.after.as_deref(), limit).await?;
+    let next = (ids.len() == limit).then(|| ids.last().cloned()).flatten();
+    Ok(Json(json!({ "subscribers": ids, "next": next })))
+}
+
+/// A new subscriber: 5G-AKA credentials and the services they get.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NewSubscriber {
+    supi: String,
+    k: String,
+    opc: String,
+    #[serde(default = "default_amf")]
+    amf: String,
+    #[serde(default = "default_sqn")]
+    sqn: String,
+    #[serde(default)]
+    slices: Vec<String>,
+    #[serde(default)]
+    dnns: Vec<String>,
+    ue_ambr: Option<String>,
+    session_ambr: Option<String>,
+    five_qi: Option<u8>,
+    arp_priority: Option<u8>,
+}
+
+fn default_amf() -> String {
+    "8000".into()
+}
+
+fn default_sqn() -> String {
+    "000000000000".into()
+}
+
+async fn create(
+    State(console): State<Arc<Console>>,
+    Extension(op): Extension<OperatorName>,
+    Json(new): Json<NewSubscriber>,
+) -> Result<Response, SbiError> {
+    check_supi(&new.supi)?;
+    if !console.store.all(&new.supi).await?.is_empty() {
+        return Err(problem(StatusCode::CONFLICT, format!("{} exists", new.supi)));
+    }
+    let defaults = Profile::default();
+    let profile = Profile {
+        slices: if new.slices.is_empty() {
+            defaults.slices.clone()
+        } else {
+            new.slices
+        },
+        dnns: if new.dnns.is_empty() {
+            defaults.dnns.clone()
+        } else {
+            new.dnns
+        },
+        ue_ambr: new.ue_ambr.unwrap_or(defaults.ue_ambr.clone()),
+        session_ambr: new.session_ambr.unwrap_or(defaults.session_ambr.clone()),
+        five_qi: new.five_qi.unwrap_or(defaults.five_qi),
+        arp_priority: new.arp_priority.unwrap_or(defaults.arp_priority),
+    };
+    let credentials = Credentials {
+        supi: new.supi.clone(),
+        k: new.k,
+        opc: new.opc,
+        amf: new.amf,
+        sqn: new.sqn,
+    };
+    // Check everything before writing anything.
+    let staging = corus_subscriber_store::SubscriberStore::memory();
+    let bad = |e: anyhow::Error| problem(StatusCode::BAD_REQUEST, e.to_string());
+    provision::add(&staging, &credentials).await.map_err(bad)?;
+    provision::set_profile(&staging, &new.supi, &profile)
+        .await
+        .map_err(bad)?;
+    let staged = staging.all(&new.supi).await?;
+    for (key, doc) in &staged {
+        if let Some(r) = console.catalogue.get(&key.resource) {
+            invalid(r, doc)?;
+        }
+    }
+    for (key, doc) in staged {
+        console.store.put(&key, doc).await?;
+    }
+    tracing::info!(operator = %op.0, supi = %new.supi, "subscriber created");
+    let location = format!("/api/v1/subscribers/{}", new.supi);
+    Ok((StatusCode::CREATED, [(header::LOCATION, location)]).into_response())
+}
+
+async fn show(State(console): State<Arc<Console>>, Path(supi): Path<String>) -> Result<Json<Value>, SbiError> {
+    check_supi(&supi)?;
+    let docs = documents(&console, &supi).await?;
+    if docs.is_empty() {
+        return Err(problem(StatusCode::NOT_FOUND, format!("no subscriber {supi}")));
+    }
+    let out: Map<String, Value> = docs
+        .into_iter()
+        .map(|(name, doc)| (name.clone(), redact(&name, doc)))
+        .collect();
+    Ok(Json(Value::Object(out)))
+}
+
+async fn remove(
+    State(console): State<Arc<Console>>,
+    Extension(op): Extension<OperatorName>,
+    Path(supi): Path<String>,
+) -> Result<StatusCode, SbiError> {
+    check_supi(&supi)?;
+    if console.store.delete_all(&supi).await? == 0 {
+        return Err(problem(StatusCode::NOT_FOUND, format!("no subscriber {supi}")));
+    }
+    tracing::info!(operator = %op.0, %supi, "subscriber deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_document(
+    State(console): State<Arc<Console>>,
+    Path((supi, name)): Path<(String, String)>,
+) -> Result<Json<Value>, SbiError> {
+    check_supi(&supi)?;
+    lookup(&console, &name)?;
+    match console.store.get(&Key::new(&supi, name.clone())).await? {
+        Some(doc) => Ok(Json(redact(&name, doc))),
+        None => Err(problem(StatusCode::NOT_FOUND, format!("no {name} for {supi}"))),
+    }
+}
+
+/// 400 if `doc` does not fit the resource's model, in the loaded spec or
+/// in this build.
+fn invalid(r: &Resource, doc: &Value) -> Result<(), SbiError> {
+    let violations = r.violations(doc, 20);
+    if !violations.is_empty() {
+        let mut e = problem(
+            StatusCode::BAD_REQUEST,
+            format!("the document does not match {}", r.model),
+        );
+        for (pointer, reason) in violations {
+            e = e.with_invalid_param(pointer, reason);
+        }
+        return Err(e);
+    }
+    if let Some(Err(reason)) = resource::check(&r.name, doc) {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            format!("the document matches the loaded spec, but this build of corus cannot read it: {reason}"),
+        ));
+    }
+    Ok(())
+}
+
+async fn put_document(
+    State(console): State<Arc<Console>>,
+    Extension(op): Extension<OperatorName>,
+    Path((supi, name)): Path<(String, String)>,
+    Json(mut doc): Json<Value>,
+) -> Result<Response, SbiError> {
+    check_supi(&supi)?;
+    let r = lookup(&console, &name)?;
+    let key = Key::new(&supi, name.clone());
+    // Write-only fields left out keep their stored values.
+    let fields = write_only(&name);
+    if !fields.is_empty()
+        && let (Some(current), Some(obj)) = (console.store.get(&key).await?, doc.as_object_mut())
+    {
+        for field in fields {
+            if !obj.contains_key(*field)
+                && let Some(v) = current.get(*field)
+            {
+                obj.insert(field.to_string(), v.clone());
+            }
+        }
+    }
+    invalid(r, &doc)?;
+    let mut docs = documents(&console, &supi).await?;
+    docs.insert(name.clone(), doc.clone());
+    let problems = consistency::check(&docs);
+    if !problems.is_empty() {
+        let mut e = problem(
+            StatusCode::CONFLICT,
+            "the subscriber's documents would not agree with each other",
+        );
+        for (pointer, reason) in problems {
+            e = e.with_invalid_param(pointer, reason);
+        }
+        return Err(e);
+    }
+    let created = console.store.put(&key, doc).await?;
+    tracing::info!(operator = %op.0, %supi, resource = %name, created, "document written");
+    Ok(if created {
+        let location = format!("/api/v1/subscribers/{supi}/{name}");
+        (StatusCode::CREATED, [(header::LOCATION, location)]).into_response()
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    })
+}
+
+async fn delete_document(
+    State(console): State<Arc<Console>>,
+    Extension(op): Extension<OperatorName>,
+    Path((supi, name)): Path<(String, String)>,
+) -> Result<StatusCode, SbiError> {
+    check_supi(&supi)?;
+    lookup(&console, &name)?;
+    if !console.store.delete(&Key::new(&supi, name.clone())).await? {
+        return Err(problem(StatusCode::NOT_FOUND, format!("no {name} for {supi}")));
+    }
+    tracing::info!(operator = %op.0, %supi, resource = %name, "document deleted");
+    Ok(StatusCode::NO_CONTENT)
+}

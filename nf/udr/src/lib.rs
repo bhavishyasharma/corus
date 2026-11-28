@@ -6,8 +6,6 @@
 
 pub mod api;
 pub mod config;
-pub mod provision;
-pub mod store;
 
 use std::future::Future;
 
@@ -18,7 +16,7 @@ use tokio::net::TcpListener;
 
 pub use config::Config;
 use config::StoreConfig;
-pub use store::SubscriberStore;
+pub use corus_subscriber_store::{SubscriberStore, provision, store};
 
 /// The services this UDR offers.
 pub const SERVICES: &[Service] = &[Service {
@@ -29,12 +27,7 @@ pub const SERVICES: &[Service] = &[Service {
 
 /// Open the configured subscriber store.
 pub async fn open_store(config: &StoreConfig) -> anyhow::Result<SubscriberStore> {
-    match config {
-        StoreConfig::Memory => Ok(SubscriberStore::memory()),
-        StoreConfig::Postgres { url, max_connections } => SubscriberStore::postgres(url, *max_connections)
-            .await
-            .context("opening the PostgreSQL subscriber store"),
-    }
+    corus_subscriber_store::open(config).await
 }
 
 /// Open the configured store, bind the configured address and serve until

@@ -5,6 +5,8 @@ use std::net::SocketAddr;
 use corus_sbi::nrf::NrfConfig;
 use serde::Deserialize;
 
+pub use corus_subscriber_store::StoreConfig;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
@@ -27,27 +29,6 @@ impl Default for SbiConfig {
             bind: SocketAddr::from(([127, 0, 0, 1], 7780)),
         }
     }
-}
-
-/// Where subscription data is kept.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum StoreConfig {
-    /// In memory: lost on restart. For tests and labs.
-    #[default]
-    Memory,
-    /// PostgreSQL. The schema is created or migrated on start.
-    #[serde(rename_all = "kebab-case")]
-    Postgres {
-        /// Such as `postgres://corus:secret@localhost/corus`.
-        url: String,
-        #[serde(default = "default_max_connections")]
-        max_connections: u32,
-    },
-}
-
-fn default_max_connections() -> u32 {
-    10
 }
 
 impl Config {

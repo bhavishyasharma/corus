@@ -1,4 +1,4 @@
-//! Provisioning subscribers directly in the store, for labs and tests.
+//! Provisioning subscribers directly in the store.
 //!
 //! TS 29.505 gives no operation for creating authentication data (an
 //! operator's provisioning system writes the UDR's store), so this writes the
@@ -160,12 +160,12 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
         .map_err(|e| anyhow::anyhow!("SMF selection data: {e}"))?;
     serde_json::from_value::<Vec<SessionManagementSubscriptionData>>(serde_json::Value::Array(sm.clone()))
         .map_err(|e| anyhow::anyhow!("session management data: {e}"))?;
-    store.put(&Key::new(supi, crate::api::AM_DATA), am).await?;
+    store.put(&Key::new(supi, crate::resource::AM_DATA), am).await?;
     store
-        .put(&Key::new(supi, crate::api::SMF_SELECTION_DATA), smf_selection)
+        .put(&Key::new(supi, crate::resource::SMF_SELECTION_DATA), smf_selection)
         .await?;
     store
-        .put(&Key::new(supi, crate::api::SM_DATA), serde_json::Value::Array(sm))
+        .put(&Key::new(supi, crate::resource::SM_DATA), serde_json::Value::Array(sm))
         .await?;
     Ok(())
 }
@@ -180,9 +180,9 @@ pub async fn show_all(store: &SubscriberStore, supi: &str) -> anyhow::Result<ser
     let mut out = serde_json::Map::new();
     for resource in [
         "authentication-subscription",
-        crate::api::AM_DATA,
-        crate::api::SMF_SELECTION_DATA,
-        crate::api::SM_DATA,
+        crate::resource::AM_DATA,
+        crate::resource::SMF_SELECTION_DATA,
+        crate::resource::SM_DATA,
     ] {
         if let Some(doc) = store.get(&Key::new(supi, resource)).await? {
             out.insert(resource.to_string(), doc);
@@ -191,19 +191,9 @@ pub async fn show_all(store: &SubscriberStore, supi: &str) -> anyhow::Result<ser
     Ok(out)
 }
 
-/// Remove a subscriber's data. Returns whether there was any.
+/// Remove all of a subscriber's data. Returns whether there was any.
 pub async fn delete(store: &SubscriberStore, supi: &str) -> anyhow::Result<bool> {
-    let mut any = false;
-    for resource in [
-        "authentication-subscription",
-        "authentication-status",
-        crate::api::AM_DATA,
-        crate::api::SMF_SELECTION_DATA,
-        crate::api::SM_DATA,
-    ] {
-        any |= store.delete(&Key::new(supi, resource)).await?;
-    }
-    Ok(any)
+    Ok(store.delete_all(supi).await? > 0)
 }
 
 #[cfg(test)]

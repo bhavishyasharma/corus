@@ -105,7 +105,12 @@ nf/amf/src/
   lives in the UDR's `SubscriberStore`: PostgreSQL in production and an
   in-memory store for tests and labs. Each resource is stored as the JSON of
   its TS 29.505 data type, checked against the generated model on every
-  write, so the 3GPP models are the schema.
+  write, so the 3GPP models are the schema. The store is the
+  `corus-subscriber-store` crate, shared by the UDR and the provisioning
+  tools.
+- **Spec-defined APIs only.** An NF that 3GPP defines exposes only the APIs
+  its specifications define. Anything else, such as subscriber
+  provisioning, lives outside the NFs.
 
 ## User plane (UPF)
 
@@ -162,6 +167,10 @@ config files:
 - **Consumers are out of scope:** corus only produces management services.
   The operator brings the consumer (OSS, domain manager or orchestrator),
   which talks to each NF over the standard interfaces.
+- **Subscribers** are not managed objects of any NRM. They are provisioned
+  by `corus-console`, which is not an NF: it writes the subscriber store in
+  the TS 29.505 models, loaded at start from the 3GPP OpenAPI files, and
+  serves an API and the web GUI for operators ([ADR 0005](adr/0005-subscriber-provisioning.md)).
 - The TOML file supplies bootstrap settings (addresses, PLMN, NRF URI).
   Everything that the NRM defines can be changed at runtime through the
   provisioning MnS.
@@ -198,12 +207,14 @@ corus/
 │   ├── gtpu/               corus-gtpu
 │   ├── sbi-models/         corus-sbi-models (generated)
 │   ├── sbi/                corus-sbi: HTTP/2 server and client, NRF client, OAuth2
+│   ├── subscriber-store/   corus-subscriber-store: TS 29.505 data in PostgreSQL, provisioning
 │   ├── config/             corus-config
 │   └── telemetry/          corus-telemetry
 ├── nf/                     one crate and one binary per network function
 │   │                       (nf/upf/ebpf: the UPF's eBPF programs, outside the workspace)
 │   ├── nrf/  amf/  smf/  upf/  ausf/
 │   └── udm/  udr/  pcf/  nssf/
+├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 ├── xtask/                  codegen and dev tasks: `cargo xtask codegen`
 ├── specs/                  vendored 3GPP OpenAPI YAML and ASN.1, with release tags
 ├── config/                 example configs (e.g. `corus.example.toml`)
@@ -240,6 +251,8 @@ when the specs are updated.
 | Subscriber store | PostgreSQL |
 | UPF datapath | eBPF (XDP) with `aya`, no userspace datapath |
 | Management | SA5 NRMs and provisioning MnS (TS 28.532), served by each NF |
+| NF APIs | Only what the 3GPP specifications define |
+| Subscriber provisioning | `corus-console`, writing the store in TS 29.505 models ([ADR 0005](adr/0005-subscriber-provisioning.md)) |
 | SBI and management models | Generated with `typify` ([ADR 0002](adr/0002-sbi-and-management-models.md)) |
 | NGAP codec | Generated with `hampi` ([ADR 0001](adr/0001-ngap-codec.md)) |
 

@@ -1,9 +1,10 @@
-//! Where the UDR keeps subscription data: PostgreSQL, or memory for tests and
+//! Where subscription data is kept: PostgreSQL, or memory for tests and
 //! labs.
 //!
 //! Resources are JSON documents addressed by a [`Key`]. The store does not
-//! know the 3GPP data types; the API layer checks documents against them.
+//! know the 3GPP data types; writers check documents against them.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -17,16 +18,16 @@ use tokio::sync::Mutex;
 pub struct Key {
     pub ue_id: String,
     /// The resource type, such as `authentication-subscription`.
-    pub resource: &'static str,
+    pub resource: Cow<'static, str>,
     /// Distinguishes resources of one type for one UE; empty if there is one.
     pub key: String,
 }
 
 impl Key {
-    pub fn new(ue_id: impl Into<String>, resource: &'static str) -> Self {
+    pub fn new(ue_id: impl Into<String>, resource: impl Into<Cow<'static, str>>) -> Self {
         Key {
             ue_id: ue_id.into(),
-            resource,
+            resource: resource.into(),
             key: String::new(),
         }
     }
@@ -65,7 +66,7 @@ impl SubscriberStore {
             SubscriberStore::Postgres(pool) => {
                 sqlx::query_scalar("SELECT data FROM subscription_data WHERE ue_id = $1 AND resource = $2 AND key = $3")
                     .bind(&key.ue_id)
-                    .bind(key.resource)
+                    .bind(key.resource.as_ref())
                     .bind(&key.key)
                     .fetch_optional(pool)
                     .await
@@ -86,7 +87,7 @@ impl SubscriberStore {
                      RETURNING (xmax = 0)",
                 )
                 .bind(&key.ue_id)
-                .bind(key.resource)
+                .bind(key.resource.as_ref())
                 .bind(&key.key)
                 .bind(&data)
                 .fetch_one(pool)
@@ -119,7 +120,7 @@ impl SubscriberStore {
                     "SELECT data FROM subscription_data WHERE ue_id = $1 AND resource = $2 AND key = $3 FOR UPDATE",
                 )
                 .bind(&key.ue_id)
-                .bind(key.resource)
+                .bind(key.resource.as_ref())
                 .bind(&key.key)
                 .fetch_optional(&mut *tx)
                 .await
@@ -133,7 +134,7 @@ impl SubscriberStore {
                      WHERE ue_id = $1 AND resource = $2 AND key = $3",
                 )
                 .bind(&key.ue_id)
-                .bind(key.resource)
+                .bind(key.resource.as_ref())
                 .bind(&key.key)
                 .bind(&new)
                 .execute(&mut *tx)
@@ -153,13 +154,87 @@ impl SubscriberStore {
                 let result =
                     sqlx::query("DELETE FROM subscription_data WHERE ue_id = $1 AND resource = $2 AND key = $3")
                         .bind(&key.ue_id)
-                        .bind(key.resource)
+                        .bind(key.resource.as_ref())
                         .bind(&key.key)
                         .execute(pool)
                         .await
                         .map_err(db_error)?;
                 Ok(result.rows_affected() > 0)
             }
+        }
+    }
+}
+
+impl SubscriberStore {
+    /// UE IDs with any data, in order, after `after`, at most `limit`.
+    pub async fn ue_ids(&self, after: Option<&str>, limit: usize) -> Result<Vec<String>, SbiError> {
+        match self {
+            SubscriberStore::Memory(map) => {
+                let map = map.lock().await;
+                let mut ids: Vec<String> = Vec::new();
+                for key in map.keys() {
+                    if after.is_some_and(|a| key.ue_id.as_str() <= a) || ids.last() == Some(&key.ue_id) {
+                        continue;
+                    }
+                    if ids.len() == limit {
+                        break;
+                    }
+                    ids.push(key.ue_id.clone());
+                }
+                Ok(ids)
+            }
+            SubscriberStore::Postgres(pool) => sqlx::query_scalar(
+                "SELECT DISTINCT ue_id FROM subscription_data WHERE ue_id > $1 ORDER BY ue_id LIMIT $2",
+            )
+            .bind(after.unwrap_or(""))
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(pool)
+            .await
+            .map_err(db_error),
+        }
+    }
+
+    /// Every resource of one UE, in key order.
+    pub async fn all(&self, ue_id: &str) -> Result<Vec<(Key, Value)>, SbiError> {
+        match self {
+            SubscriberStore::Memory(map) => Ok(map
+                .lock()
+                .await
+                .iter()
+                .filter(|(k, _)| k.ue_id == ue_id)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()),
+            SubscriberStore::Postgres(pool) => {
+                let rows: Vec<(String, String, Value)> = sqlx::query_as(
+                    "SELECT resource, key, data FROM subscription_data WHERE ue_id = $1 ORDER BY resource, key",
+                )
+                .bind(ue_id)
+                .fetch_all(pool)
+                .await
+                .map_err(db_error)?;
+                Ok(rows
+                    .into_iter()
+                    .map(|(resource, key, data)| (Key::new(ue_id, resource).with_key(key), data))
+                    .collect())
+            }
+        }
+    }
+
+    /// Delete every resource of one UE. Returns how many there were.
+    pub async fn delete_all(&self, ue_id: &str) -> Result<u64, SbiError> {
+        match self {
+            SubscriberStore::Memory(map) => {
+                let mut map = map.lock().await;
+                let before = map.len();
+                map.retain(|k, _| k.ue_id != ue_id);
+                Ok((before - map.len()) as u64)
+            }
+            SubscriberStore::Postgres(pool) => Ok(sqlx::query("DELETE FROM subscription_data WHERE ue_id = $1")
+                .bind(ue_id)
+                .execute(pool)
+                .await
+                .map_err(db_error)?
+                .rows_affected()),
         }
     }
 }
