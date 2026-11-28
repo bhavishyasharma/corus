@@ -7,7 +7,10 @@
 # An ICMP echo request from the UE (10.45.0.2) to the DN host goes up as a
 # G-PDU; the UPF removes GTP-U and the kernel routes it to dn. The reply to
 # the UE comes back to the UPF on N6, gets GTP-U, and goes to the "gNB" in
-# ran, where it is checked.
+# ran, where it is checked. Then, as in an N2 handover with indirect data
+# forwarding to a target gNB (10.200.0.3): a G-PDU the gNB forwards to the
+# UPF's forwarding tunnel is relayed to the target's, and when the downlink
+# moves to the target the gNB gets an End Marker.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -15,6 +18,8 @@ B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
 # file's size can show before its contents do.
 RUN=$(mktemp -d)
 GNB_TEID=0x77
+FORWARDING_TEID=0x88
+TARGET_TEID=0x99
 
 cleanup() {
   status=$?
@@ -53,14 +58,17 @@ CONF
 RUST_LOG=info "$B/corus-upf" --config "$LOG/upf-datapath.toml" > "$RUN/upf.log" 2>&1 &
 # Loading the eBPF object takes a moment; wait until N4 is up.
 for _ in $(seq 100); do grep -q "UPF serving N4" "$RUN/upf.log" && break; sleep 0.1; done
-"$B/pfcp-session" 127.0.0.2:8805 10.45.0.2 10.200.0.2 $GNB_TEID > "$RUN/pfcp-session.out" 2>&1 &
-for _ in $(seq 150); do [ -s "$RUN/pfcp-session.out" ] && break; sleep 0.1; done
-UL_TEID=$(head -1 "$RUN/pfcp-session.out")
-echo "uplink TEID $UL_TEID"
+"$B/pfcp-session" 127.0.0.2:8805 10.45.0.2 10.200.0.2 $GNB_TEID \
+  10.200.0.3 $FORWARDING_TEID $TARGET_TEID "$RUN/switch" > "$RUN/pfcp-session.out" 2>&1 &
+for _ in $(seq 150); do [ "$(wc -l < "$RUN/pfcp-session.out")" -ge 2 ] && break; sleep 0.1; done
+UL_TEID=$(sed -n 1p "$RUN/pfcp-session.out")
+RELAY_TEID=$(sed -n 2p "$RUN/pfcp-session.out")
+echo "uplink TEID $UL_TEID, forwarding TEID $RELAY_TEID"
 
-ip netns exec ran python3 - "$UL_TEID" "$GNB_TEID" > >(tee "$RUN/test.out") 2>&1 <<'PY'
+ip netns exec ran python3 - "$UL_TEID" "$GNB_TEID" "$RELAY_TEID" "$FORWARDING_TEID" "$RUN/switch" > >(tee "$RUN/test.out") 2>&1 <<'PY'
 import socket, struct, sys
 ul_teid, gnb_teid = int(sys.argv[1], 16), int(sys.argv[2], 16)
+relay_teid, forwarding_teid, trigger = int(sys.argv[3], 16), int(sys.argv[4], 16), sys.argv[5]
 
 def csum(b):
     if len(b) % 2: b += b"\0"
@@ -108,4 +116,43 @@ assert (src, dst) == ("10.201.0.2", "10.45.0.2"), (src, dst)
 assert inner[20] == 0 and inner[24:28] == struct.pack("!HH", 0x1234, 1), "ICMP echo reply"
 assert csum(inner[:20]) == 0, "inner IPv4 checksum"
 print(f"PASS: echo reply from {src} to {dst}, GTP-U TEID {teid:#x}, QFI 1")
+
+# Indirect data forwarding: the gNB (as the source) forwards a downlink
+# packet to the UPF's forwarding tunnel; the target gets it on its own.
+target = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+target.bind(("10.200.0.3", 2152))
+target.settimeout(1)
+packet = ipv4("10.201.0.2", "10.45.0.2", 1, icmp)
+forwarded = struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(packet), relay_teid, 0, 0, 0x85) + bytes([1, 0x00, 1, 0]) + packet
+relayed = None
+for attempt in range(3):
+    s.sendto(forwarded, ("10.200.0.1", 2152))
+    try:
+        while True:
+            relayed, frm = target.recvfrom(2048)
+            if relayed[1] == 0xff:
+                break
+    except socket.timeout:
+        relayed = None
+        print(f"nothing relayed for attempt {attempt + 1}")
+    if relayed:
+        break
+assert relayed is not None, "the UPF relayed nothing to the target"
+assert frm[0] == "10.200.0.1", frm
+flags, mtype, length, teid = struct.unpack("!BBHI", relayed[:8])
+assert teid == forwarding_teid, hex(teid)
+assert relayed[11] == 0x85 and relayed[14] & 0x3f == 1, "PDU session container, QFI 1"
+assert relayed[16:] == packet, "the packet as forwarded"
+print(f"PASS: forwarded packet relayed to the target, GTP-U TEID {teid:#x}")
+
+# The downlink moves to the target: an End Marker to the gNB.
+open(trigger, "w").close()
+s.settimeout(5)
+while True:
+    data, frm = s.recvfrom(2048)
+    flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+    if mtype == 0xfe:
+        break
+assert frm[0] == "10.200.0.1" and teid == gnb_teid and length == 0, (frm, hex(teid), length)
+print(f"PASS: End Marker to the gNB, GTP-U TEID {teid:#x}")
 PY

@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, GTPU_PORT, N3_PROGRAM, N6_PROGRAM,
-    POLICER_MAP, Policer, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage,
+    POLICER_MAP, Policer, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Buffered, Datapath};
@@ -44,8 +44,11 @@ pub struct Ebpf {
     unresolved: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
     /// Downlink packets the program buffered, from its ring buffer.
     buffered: Mutex<Option<mpsc::UnboundedReceiver<Buffered>>>,
-    /// For sending buffered packets to gNBs, from the N3 address.
+    /// For sending buffered packets to gNBs, from the N3 address; it also
+    /// receives the G-PDUs the program passes up for relaying.
     gtpu: UdpSocket,
+    /// Indirect data forwarding: the target tunnel by TEID key.
+    relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
 }
 
 impl std::fmt::Debug for Ebpf {
@@ -91,6 +94,8 @@ impl Ebpf {
             .context("binding the GTP-U socket on N3")?;
         let unresolved = Arc::new(Mutex::new(StdHashMap::new()));
         spawn_resolver(n3.clone(), downlink.clone(), unresolved.clone());
+        let relays = Arc::new(Mutex::new(StdHashMap::new()));
+        spawn_relay(gtpu.try_clone().context("cloning the GTP-U socket")?, relays.clone());
         Ok(Ebpf {
             _ebpf: Mutex::new(ebpf),
             uplink: Mutex::new(uplink),
@@ -102,6 +107,7 @@ impl Ebpf {
             unresolved,
             buffered: Mutex::new(Some(buffered)),
             gtpu,
+            relays,
         })
     }
 }
@@ -210,6 +216,20 @@ impl Datapath for Ebpf {
         Ok(())
     }
 
+    fn set_relay(&self, teid: u32, target: Option<DownlinkRule>) -> anyhow::Result<()> {
+        let mut relays = lock(&self.relays);
+        match target {
+            Some(rule) => relays.insert(teid, rule),
+            None => relays.remove(&teid),
+        };
+        Ok(())
+    }
+
+    fn send_end_marker(&self, teid: u32, gnb: Ipv4Addr) -> anyhow::Result<()> {
+        self.gtpu.send_to(&corus_gtpu::end_marker(teid), (gnb, GTPU_PORT))?;
+        Ok(())
+    }
+
     fn counters(&self) -> [u64; 3] {
         let mut out = [0u64; 3];
         for (i, slot) in out.iter_mut().enumerate() {
@@ -219,6 +239,29 @@ impl Datapath for Ebpf {
         }
         out
     }
+}
+
+/// Relay the G-PDUs the program passed up for `ACTION_RELAY` rules to their
+/// target tunnels, re-encapsulated from the N3 address. Others (GTP-U
+/// signalling, unknown TEIDs) are ignored.
+fn spawn_relay(socket: UdpSocket, relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>) {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 65_535];
+        while let Ok((n, _)) = socket.recv_from(&mut buf) {
+            let Some(pdu) = corus_gtpu::parse_g_pdu(&buf[..n]) else {
+                continue;
+            };
+            let Some(rule) = lock(&relays).get(&be_key(pdu.teid.to_be_bytes())).copied() else {
+                continue;
+            };
+            let teid = u32::from_be_bytes(rule.teid.to_ne_bytes());
+            let target = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
+            let out = corus_gtpu::downlink_g_pdu(teid, pdu.qfi.unwrap_or(rule.qfi), pdu.payload);
+            if let Err(e) = socket.send_to(&out, (target, GTPU_PORT)) {
+                tracing::warn!(error = %e, "relaying a forwarded packet failed");
+            }
+        }
+    });
 }
 
 /// Retry unresolved next hops every 200 ms.

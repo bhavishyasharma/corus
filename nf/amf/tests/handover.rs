@@ -26,6 +26,8 @@ const TARGET_TEID: u32 = 0xaa;
 const SOURCE_GNB: u32 = 1;
 const TARGET_GNB: u32 = 2;
 const TARGET_RAN_ID: u32 = 20;
+/// The target's tunnel for data forwarded from the source.
+const FORWARDING_TEID: u32 = 0xbb;
 
 fn gtp_tunnel(address: Ipv4Addr, teid: u32) -> UPTransportLayerInformation {
     UPTransportLayerInformation::GTPTunnel(GTPTunnel {
@@ -106,8 +108,37 @@ fn downlink_teid(upf: &FakeUpf) -> Option<u32> {
         })
 }
 
+/// Whether the UPF got a modification with an IE of type `ie`.
+fn received_ie(upf: &FakeUpf, ie: u16) -> bool {
+    upf.received(m::SESSION_MODIFICATION_REQUEST)
+        .iter()
+        .any(|m| m.ie(ie).is_some())
+}
+
+/// Whether a FAR update asked the UPF for End Markers (SNDEM).
+fn end_marker_requested(upf: &FakeUpf) -> bool {
+    upf.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|m| {
+        m.ie(t::UPDATE_FAR)
+            .and_then(|f| f.child(t::UPDATE_FORWARDING_PARAMETERS))
+            .and_then(|p| p.child(t::PFCPSMREQ_FLAGS))
+            .and_then(|f| f.octets())
+            .is_some_and(|o| o.first().is_some_and(|f| f & 0x02 != 0))
+    })
+}
+
+/// The tunnel a FAR created on the UPF forwards to.
+fn created_far_tunnel(upf: &FakeUpf) -> Option<(u32, Ipv4Addr)> {
+    upf.received(m::SESSION_MODIFICATION_REQUEST).iter().find_map(|m| {
+        m.ie(t::CREATE_FAR)?
+            .child(t::FORWARDING_PARAMETERS)?
+            .child(t::OUTER_HEADER_CREATION)
+            .and_then(|o| OuterHeaderCreation::from_ie(o).ok())
+            .map(|o| (o.teid, o.ipv4))
+    })
+}
+
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..500 {
         if done() {
             return;
         }
@@ -262,13 +293,15 @@ async fn xn_handover() {
     assert_eq!(switched.0.len(), 1);
     assert_eq!(switched.0[0].pdu_session_id.0, 1);
     until("the downlink to the target", || downlink_teid(upf) == Some(TARGET_TEID)).await;
+    assert!(end_marker_requested(upf), "End Marker down the source's tunnel");
 
     // NAS now goes through the target.
     deregister_through(&mut target, &mut ue, amf_id, TARGET_RAN_ID, guti).await;
 }
 
-/// HANDOVER REQUIRED from the source, naming gNB `target_gnb`.
-fn handover_required(amf_id: u64, target_gnb: u32) -> NGAP_PDU {
+/// HANDOVER REQUIRED from the source, naming gNB `target_gnb`; `direct`:
+/// the source can forward data to it directly.
+fn handover_required(amf_id: u64, target_gnb: u32, direct: bool) -> NGAP_PDU {
     use HandoverRequiredProtocolIEs_EntryValue as V;
     let target = TargetID::TargetRANNodeID(TargetRANNodeID {
         global_ran_node_id: global_gnb_id(target_gnb),
@@ -280,7 +313,9 @@ fn handover_required(amf_id: u64, target_gnb: u32) -> NGAP_PDU {
         ie_extensions: None,
     });
     let transfer = HandoverRequiredTransfer {
-        direct_forwarding_path_availability: None,
+        direct_forwarding_path_availability: direct.then_some(DirectForwardingPathAvailability(
+            DirectForwardingPathAvailability::DIRECT_PATH_AVAILABLE,
+        )),
         ie_extensions: None,
     };
     let item = PDUSessionResourceItemHORqd {
@@ -338,16 +373,17 @@ async fn expect_handover_request(target: &mut Gnb, ue: &Ue) -> u64 {
     find_ie!(ies, R::Id_AMF_UE_NGAP_ID).unwrap().0
 }
 
-/// HANDOVER REQUEST ACKNOWLEDGE from the target, admitting session 1.
+/// HANDOVER REQUEST ACKNOWLEDGE from the target, admitting session 1 and
+/// accepting forwarded data for its QoS flow.
 fn handover_request_acknowledge(target_id: u64) -> NGAP_PDU {
     use HandoverRequestAcknowledgeProtocolIEs_EntryValue as V;
     let transfer = HandoverRequestAcknowledgeTransfer {
         dl_ngu_up_tnl_information: gtp_tunnel(TARGET_N3, TARGET_TEID),
-        dl_forwarding_up_tnl_information: None,
+        dl_forwarding_up_tnl_information: Some(gtp_tunnel(TARGET_N3, FORWARDING_TEID)),
         security_result: None,
         qos_flow_setup_response_list: QosFlowListWithDataForwarding(vec![QosFlowItemWithDataForwarding {
             qos_flow_identifier: QosFlowIdentifier(1),
-            data_forwarding_accepted: None,
+            data_forwarding_accepted: Some(DataForwardingAccepted(DataForwardingAccepted::DATA_FORWARDING_ACCEPTED)),
             ie_extensions: None,
         }]),
         qos_flow_failed_to_setup_list: None,
@@ -374,8 +410,9 @@ fn handover_request_acknowledge(target_id: u64) -> NGAP_PDU {
     })
 }
 
-/// The HANDOVER COMMAND at the source.
-async fn expect_handover_command(source: &mut Gnb, amf_id: u64) {
+/// The HANDOVER COMMAND at the source: where it is to forward data, and
+/// for which QoS flows.
+async fn expect_handover_command(source: &mut Gnb, amf_id: u64) -> Option<((Ipv4Addr, u32), Vec<u8>)> {
     let NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
         value: SuccessfulOutcomeValue::Id_HandoverPreparation(command),
         ..
@@ -392,10 +429,23 @@ async fn expect_handover_command(source: &mut Gnb, amf_id: u64) {
     );
     let sessions = find_ie!(ies, C::Id_PDUSessionResourceHandoverList).unwrap();
     assert_eq!(sessions.0[0].pdu_session_id.0, 1);
+    let transfer: HandoverCommandTransfer = decode_value(&sessions.0[0].handover_command_transfer.0).unwrap();
+    let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) = transfer.dl_forwarding_up_tnl_information else {
+        return None;
+    };
+    let address: [u8; 4] = tunnel.transport_layer_address.0.into_vec().try_into().unwrap();
+    let teid = u32::from_be_bytes(tunnel.gtp_teid.0.try_into().unwrap());
+    let flows = transfer
+        .qos_flow_to_be_forwarded_list
+        .map(|l| l.0.iter().map(|f| f.qos_flow_identifier.0).collect())
+        .unwrap_or_default();
+    Some(((Ipv4Addr::from(address), teid), flows))
 }
 
-/// N2 handover: preparation through the SMF, execution, the downlink moved
-/// to the target, the source's context released.
+/// N2 handover: preparation through the SMF, with indirect data forwarding
+/// through the UPF; execution, the downlink moved to the target with an End
+/// Marker to the source, the source's context released, and the forwarding
+/// removed.
 #[tokio::test]
 async fn n2_handover() {
     let Setup {
@@ -408,11 +458,20 @@ async fn n2_handover() {
     } = connected_with_session().await;
     let upf = core.upf.as_ref().unwrap();
 
-    source.send(handover_required(amf_id, TARGET_GNB)).await;
+    source.send(handover_required(amf_id, TARGET_GNB, false)).await;
     let target_id = expect_handover_request(&mut target, &ue).await;
     assert_ne!(target_id, amf_id, "a new AMF UE NGAP ID at the target");
     target.send(handover_request_acknowledge(target_id)).await;
-    expect_handover_command(&mut source, amf_id).await;
+    let (relay, flows) = expect_handover_command(&mut source, amf_id)
+        .await
+        .expect("data forwarding");
+    assert_eq!(relay.0, UPF_N3, "the source forwards to the UPF");
+    assert_eq!(flows, vec![1]);
+    assert_eq!(
+        created_far_tunnel(upf),
+        Some((FORWARDING_TEID, TARGET_N3)),
+        "the UPF relays to the target's forwarding tunnel"
+    );
     assert_eq!(
         downlink_teid(upf),
         Some(SOURCE_TEID),
@@ -432,13 +491,40 @@ async fn n2_handover() {
         ))
         .await;
     until("the downlink to the target", || downlink_teid(upf) == Some(TARGET_TEID)).await;
+    assert!(end_marker_requested(upf), "End Marker down the source's tunnel");
     let release = source.expect_release().await;
     assert_eq!(
         release,
         Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::SUCCESSFUL_HANDOVER))
     );
+    until("indirect forwarding removed", || received_ie(upf, t::REMOVE_PDR)).await;
 
     deregister_through(&mut target, &mut ue, target_id, TARGET_RAN_ID, guti).await;
+}
+
+/// With a direct forwarding path, the source forwards straight to the
+/// target: the UPF relays nothing.
+#[tokio::test]
+async fn n2_handover_with_direct_forwarding() {
+    let Setup {
+        core,
+        mut source,
+        mut target,
+        ue,
+        amf_id,
+        ..
+    } = connected_with_session().await;
+    let upf = core.upf.as_ref().unwrap();
+
+    source.send(handover_required(amf_id, TARGET_GNB, true)).await;
+    let target_id = expect_handover_request(&mut target, &ue).await;
+    target.send(handover_request_acknowledge(target_id)).await;
+    let (tunnel, flows) = expect_handover_command(&mut source, amf_id)
+        .await
+        .expect("data forwarding");
+    assert_eq!(tunnel, (TARGET_N3, FORWARDING_TEID));
+    assert_eq!(flows, vec![1]);
+    assert!(!received_ie(upf, t::CREATE_PDR), "no relay at the UPF");
 }
 
 /// The target cannot take the UE: HANDOVER PREPARATION FAILURE to the
@@ -455,7 +541,7 @@ async fn n2_handover_refused_by_the_target() {
     } = connected_with_session().await;
     let upf = core.upf.as_ref().unwrap();
 
-    source.send(handover_required(amf_id, TARGET_GNB)).await;
+    source.send(handover_required(amf_id, TARGET_GNB, false)).await;
     let target_id = expect_handover_request(&mut target, &ue).await;
     use HandoverFailureProtocolIEs_EntryValue as V;
     let ies = ies!(HandoverFailureProtocolIEs, HandoverFailureProtocolIEs_Entry, V;
@@ -483,7 +569,7 @@ async fn n2_handover_refused_by_the_target() {
 #[tokio::test]
 async fn n2_handover_to_an_unknown_target() {
     let Setup { mut source, amf_id, .. } = connected_with_session().await;
-    source.send(handover_required(amf_id, 3)).await;
+    source.send(handover_required(amf_id, 3, false)).await;
     let NGAP_PDU::UnsuccessfulOutcome(UnsuccessfulOutcome {
         value: UnsuccessfulOutcomeValue::Id_HandoverPreparation(failure),
         ..
@@ -514,7 +600,7 @@ async fn n2_handover_cancelled() {
     } = connected_with_session().await;
     let upf = core.upf.as_ref().unwrap();
 
-    source.send(handover_required(amf_id, TARGET_GNB)).await;
+    source.send(handover_required(amf_id, TARGET_GNB, false)).await;
     let target_id = expect_handover_request(&mut target, &ue).await;
     target.send(handover_request_acknowledge(target_id)).await;
     expect_handover_command(&mut source, amf_id).await;
@@ -540,6 +626,7 @@ async fn n2_handover_cancelled() {
     };
     target.expect_release().await;
     assert_eq!(downlink_teid(upf), Some(SOURCE_TEID));
+    until("indirect forwarding removed", || received_ie(upf, t::REMOVE_PDR)).await;
 
     deregister_through(&mut source, &mut ue, amf_id, RAN_ID, guti).await;
 }

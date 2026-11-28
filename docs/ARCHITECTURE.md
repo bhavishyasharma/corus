@@ -49,8 +49,10 @@ authenticated again in place; a UE that does not update before its mobile
 reachable timer runs out is implicitly deregistered. Handover in
 CM-CONNECTED, within the AMF and UPF: over Xn (the target's PATH SWITCH
 REQUEST, TS 23.502 §4.9.1.2) and over N2 (HANDOVER REQUIRED to HANDOVER
-NOTIFY, §4.9.1.3, without data forwarding), the SMF moving the downlink and
-the AMF giving the target a fresh {NH, NCC} (TS 33.501 §6.9.2.3). The UPF reports each session's
+NOTIFY, §4.9.1.3), the SMF moving the downlink with an End Marker to the
+source and the AMF giving the target a fresh {NH, NCC} (TS 33.501
+§6.9.2.3). In N2 handover the source forwards downlink data to the target
+directly, or through the UPF (indirect forwarding). The UPF reports each session's
 traffic to the SMF (a volume URR, periodically and when the session ends)
 and enforces its Session-AMBR (the QER's MBR).
 

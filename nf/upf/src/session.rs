@@ -6,7 +6,11 @@
 //! - a PDR from Core with the UE's IPv4 address and a FAR that forwards with
 //!   a GTP-U/UDP/IPv4 outer header (or drops/buffers until it has one): a
 //!   downlink rule keyed by the address;
-//! - a QER whose QFI goes into the downlink PDU session container.
+//! - a QER whose QFI goes into the downlink PDU session container;
+//! - during a handover, a PDR from Access with an F-TEID and a FAR that
+//!   forwards to Access with an outer header: indirect data forwarding,
+//!   relayed in userspace. A FAR update with SNDEM sends an End Marker
+//!   down the tunnel the downlink leaves (TS 29.244 §5.2.2.2.1A).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -17,7 +21,7 @@ use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddre
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, Bucket, DownlinkRule, Policer, UplinkRule, Usage, be_key,
+    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_RELAY, Bucket, DownlinkRule, Policer, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::Datapath;
@@ -33,8 +37,13 @@ struct Pdr {
 #[derive(Debug, Clone)]
 struct Far {
     action: u16,
+    /// The destination interface of its forwarding parameters.
+    destination: Option<u8>,
     outer_header: Option<OuterHeaderCreation>,
 }
+
+/// PFCPSMReq-Flags (TS 29.244 §8.2.59): send End Marker packets.
+const SNDEM: u8 = 0x02;
 
 #[derive(Debug)]
 struct Session {
@@ -48,6 +57,7 @@ struct Session {
     /// Rules installed, to remove when they change.
     uplink: Vec<u32>,
     downlink: Vec<u32>,
+    relays: Vec<u32>,
     /// The downlink rule while it forwards to the gNB.
     forwarding: Option<DownlinkRule>,
     /// Downlink packets held while the UE is in CM-IDLE (a buffering FAR),
@@ -138,10 +148,14 @@ impl Sessions {
         let seid = request.header.seid.unwrap_or(0);
         match request.message_type() {
             m::SESSION_ESTABLISHMENT_REQUEST => self.establish(request, from),
-            m::SESSION_MODIFICATION_REQUEST => {
-                let result = self.modify(seid, request);
-                self.reply(m::SESSION_MODIFICATION_RESPONSE, seid, seq, result)
-            }
+            m::SESSION_MODIFICATION_REQUEST => match self.modify(seid, request) {
+                Ok((cp_seid, created)) => {
+                    let mut ies = vec![ies::cause(cause::REQUEST_ACCEPTED)];
+                    ies.extend(created);
+                    Message::new(m::SESSION_MODIFICATION_RESPONSE, Some(cp_seid), seq, ies)
+                }
+                Err(reject) => self.reply(m::SESSION_MODIFICATION_RESPONSE, seid, seq, Err(reject)),
+            },
             m::SESSION_DELETION_REQUEST => match self.delete(seid) {
                 Ok((cp_seid, reports)) => {
                     let mut ies = vec![ies::cause(cause::REQUEST_ACCEPTED)];
@@ -199,6 +213,7 @@ impl Sessions {
             qfi: 0,
             uplink: Vec::new(),
             downlink: Vec::new(),
+            relays: Vec::new(),
             forwarding: None,
             held: VecDeque::new(),
             report_armed: false,
@@ -273,35 +288,50 @@ impl Sessions {
             }
             .to_ie(),
         ];
-        for (id, teid) in chosen {
-            ies.push(Ie::grouped(
-                t::CREATED_PDR,
-                vec![
-                    ies::pdr_id(id),
-                    FTeid::Assigned {
-                        teid,
-                        ipv4: Some(self.n3),
-                        ipv6: None,
-                    }
-                    .to_ie(),
-                ],
-            ));
-        }
+        ies.extend(self.created_pdrs(chosen));
         Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(cp.seid), seq, ies)
     }
 
+    /// Created PDR IEs for the F-TEIDs the UPF chose.
+    fn created_pdrs(&self, chosen: Vec<(u16, u32)>) -> Vec<Ie> {
+        chosen
+            .into_iter()
+            .map(|(id, teid)| {
+                Ie::grouped(
+                    t::CREATED_PDR,
+                    vec![
+                        ies::pdr_id(id),
+                        FTeid::Assigned {
+                            teid,
+                            ipv4: Some(self.n3),
+                            ipv6: None,
+                        }
+                        .to_ie(),
+                    ],
+                )
+            })
+            .collect()
+    }
+
     /// PFCP Session Modification (TS 29.244 §7.5.4): FARs updated, PDRs and
-    /// FARs created or removed.
-    fn modify(&self, seid: u64, request: &Message) -> Result<u64, Reject> {
+    /// FARs created or removed. Returns the SMF's SEID and Created PDR IEs.
+    fn modify(&self, seid: u64, request: &Message) -> Result<(u64, Vec<Ie>), Reject> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = sessions
             .get_mut(&seid)
             .ok_or(Reject(cause::SESSION_CONTEXT_NOT_FOUND))?;
         let mut choose_ids = HashMap::new();
+        let mut chosen = Vec::new();
         for ie in request.all(t::CREATE_PDR) {
-            let (id, pdr, _) = self.parse_pdr(ie, &mut choose_ids)?;
+            let (id, pdr, choose) = self.parse_pdr(ie, &mut choose_ids)?;
+            if choose {
+                chosen.push((id, pdr.teid.expect("chosen")));
+            }
             session.pdrs.insert(id, pdr);
         }
+        // Tunnels the downlink leaves with SNDEM: an End Marker goes down
+        // each once the new rules are in.
+        let mut end_markers = Vec::new();
         for ie in request.all(t::CREATE_FAR) {
             let (id, far) = parse_far(ie)?;
             session.fars.insert(id, far);
@@ -319,11 +349,26 @@ impl Sessions {
             if let Some(action) = ie.child(t::APPLY_ACTION) {
                 far.action = ies::read_apply_action(action)?;
             }
-            if let Some(ohc) = ie
-                .child(t::UPDATE_FORWARDING_PARAMETERS)
-                .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
-            {
-                far.outer_header = Some(OuterHeaderCreation::from_ie(ohc)?);
+            if let Some(parameters) = ie.child(t::UPDATE_FORWARDING_PARAMETERS) {
+                if let Some(d) = parameters
+                    .child(t::DESTINATION_INTERFACE)
+                    .and_then(|d| d.octets())
+                    .and_then(|o| o.first())
+                {
+                    far.destination = Some(d & 0x0f);
+                }
+                if let Some(ohc) = parameters.child(t::OUTER_HEADER_CREATION) {
+                    let new = OuterHeaderCreation::from_ie(ohc)?;
+                    let sndem = parameters
+                        .child(t::PFCPSMREQ_FLAGS)
+                        .and_then(|f| f.octets())
+                        .and_then(|o| o.first())
+                        .is_some_and(|f| f & SNDEM != 0);
+                    if let Some(old) = far.outer_header.filter(|old| sndem && *old != new) {
+                        end_markers.push(old);
+                    }
+                    far.outer_header = Some(new);
+                }
             }
         }
         for ie in request.all(t::REMOVE_PDR) {
@@ -349,9 +394,15 @@ impl Sessions {
         }
         let cp_seid = session.cp_seid;
         self.install(session);
+        for old in end_markers {
+            match self.datapath.send_end_marker(old.teid, old.ipv4) {
+                Ok(()) => tracing::info!(gnb = %old.ipv4, teid = old.teid, "end marker sent"),
+                Err(e) => tracing::warn!(error = %e, "sending an end marker failed"),
+            }
+        }
         self.release_held(session);
         tracing::info!(local_seid = seid, "PFCP session modified");
-        Ok(cp_seid)
+        Ok((cp_seid, self.created_pdrs(chosen)))
     }
 
     /// PFCP Session Deletion (TS 29.244 §7.5.6).
@@ -572,6 +623,7 @@ impl Sessions {
     fn install(&self, session: &mut Session) {
         let mut uplink = Vec::new();
         let mut downlink = Vec::new();
+        let mut relays = Vec::new();
         let mut forwarding = None;
         for pdr in session.pdrs.values() {
             let far = pdr.far_id.and_then(|id| session.fars.get(&id));
@@ -579,7 +631,40 @@ impl Sessions {
             // Buffering (a UE in CM-IDLE): the datapath hands downlink
             // packets to userspace, which holds them.
             let buffer = !forward && far.is_some_and(|f| f.action & apply_action::BUFF != 0);
+            let relay = far
+                .filter(|f| forward && f.destination == Some(interface::ACCESS))
+                .and_then(|f| f.outer_header);
             match (pdr.source_interface, pdr.teid, pdr.ue_ipv4) {
+                // Indirect data forwarding: from one gNB's tunnel to another.
+                (interface::ACCESS, Some(teid), _) if relay.is_some() => {
+                    let key = be_key(teid.to_be_bytes());
+                    let outer = relay.expect("checked");
+                    let rule = UplinkRule {
+                        ue_ipv4: 0,
+                        action: ACTION_RELAY,
+                        _pad: [0; 3],
+                    };
+                    let target = DownlinkRule {
+                        action: ACTION_FORWARD,
+                        qfi: session.qfi,
+                        _pad: [0; 2],
+                        teid: be_key(outer.teid.to_be_bytes()),
+                        gnb_ipv4: be_key(outer.ipv4.octets()),
+                        n3_ipv4: be_key(self.n3.octets()),
+                        ifindex: 0,
+                        dmac: [0; 6],
+                        smac: [0; 6],
+                    };
+                    if let Err(e) = self
+                        .datapath
+                        .set_uplink(key, rule)
+                        .and_then(|()| self.datapath.set_relay(key, Some(target)))
+                    {
+                        tracing::warn!(error = %e, "installing a relay failed");
+                    }
+                    uplink.push(key);
+                    relays.push(key);
+                }
                 (interface::ACCESS, Some(teid), ue) => {
                     let key = be_key(teid.to_be_bytes());
                     let rule = UplinkRule {
@@ -627,6 +712,10 @@ impl Sessions {
         for gone in session.uplink.iter().filter(|k| !uplink.contains(k)) {
             let _ = self.datapath.remove_uplink(*gone);
         }
+        for gone in session.relays.iter().filter(|k| !relays.contains(k)) {
+            let _ = self.datapath.set_relay(*gone, None);
+        }
+        session.relays = relays;
         for gone in session.downlink.iter().filter(|k| !downlink.contains(k)) {
             let _ = self.datapath.remove_downlink(*gone);
         }
@@ -685,10 +774,22 @@ fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
 fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
     let id = ies::read_uint(ie.child(t::FAR_ID).ok_or(Reject(cause::MANDATORY_IE_MISSING))?)? as u32;
     let action = ies::read_apply_action(ie.child(t::APPLY_ACTION).ok_or(Reject(cause::MANDATORY_IE_MISSING))?)?;
-    let outer_header = ie
-        .child(t::FORWARDING_PARAMETERS)
+    let parameters = ie.child(t::FORWARDING_PARAMETERS);
+    let destination = parameters
+        .and_then(|p| p.child(t::DESTINATION_INTERFACE))
+        .and_then(|d| d.octets())
+        .and_then(|o| o.first())
+        .map(|d| d & 0x0f);
+    let outer_header = parameters
         .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
         .map(OuterHeaderCreation::from_ie)
         .transpose()?;
-    Ok((id, Far { action, outer_header }))
+    Ok((
+        id,
+        Far {
+            action,
+            destination,
+            outer_header,
+        },
+    ))
 }

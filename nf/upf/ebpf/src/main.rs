@@ -27,7 +27,7 @@ use aya_ebpf::macros::{map, xdp};
 use aya_ebpf::maps::{HashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_FORWARD, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, Policer, Usage, UplinkRule,
+    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, Policer, Usage, UplinkRule,
 };
 
 #[unsafe(no_mangle)]
@@ -206,6 +206,9 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     };
+    if rule.action == ACTION_RELAY {
+        return Ok(XDP_PASS);
+    }
     if rule.action != ACTION_FORWARD {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);

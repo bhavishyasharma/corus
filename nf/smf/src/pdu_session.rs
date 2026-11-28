@@ -144,6 +144,8 @@ async fn create(
         upf_n3: established.upf_n3,
         gnb_n3: None,
         handover_target: None,
+        direct_forwarding: false,
+        indirect_forwarding: false,
         policy,
         usage: Default::default(),
     };
@@ -360,38 +362,58 @@ async fn update(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// How long indirect data forwarding stays after a handover completes.
+const FORWARDING_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Smf {
-    /// Forward the session's downlink to a gNB tunnel.
-    async fn switch_downlink(
-        &self,
-        reference: &str,
-        context: &SmContext,
-        gnb: (std::net::Ipv4Addr, u32),
-    ) -> Result<(), SbiError> {
-        session::forward_downlink(&self.n4, context.upf_seid, gnb)
-            .await
-            .map_err(|e| {
-                tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
-                SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
-            })?;
+    fn with_context(&self, reference: &str, f: impl FnOnce(&mut SmContext)) {
         if let Some(c) = self
             .contexts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(reference)
         {
+            f(c);
+        }
+    }
+
+    /// Move the session's downlink to a gNB tunnel at the end of a
+    /// handover, with an End Marker down the old one.
+    async fn switch_downlink(
+        &self,
+        reference: &str,
+        context: &SmContext,
+        gnb: (std::net::Ipv4Addr, u32),
+    ) -> Result<(), SbiError> {
+        session::switch_downlink(&self.n4, context.upf_seid, gnb)
+            .await
+            .map_err(|e| {
+                tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
+                SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
+            })?;
+        self.with_context(reference, |c| {
             c.gnb_n3 = Some(gnb);
             c.handover_target = None;
-        }
+        });
         Ok(())
     }
 
+    /// Remove the UPF's indirect data forwarding.
+    async fn end_forwarding(&self, reference: &str, upf_seid: u64) {
+        match session::remove_forwarding(&self.n4, upf_seid).await {
+            Ok(()) => tracing::info!(reference, "indirect data forwarding removed"),
+            Err(e) => tracing::warn!(reference, error = %e, "removing indirect data forwarding failed"),
+        }
+        self.with_context(reference, |c| c.indirect_forwarding = false);
+    }
+
     /// N2 handover without a UPF change (TS 23.502 §4.9.1.3): the session's
-    /// setup information for the target, the target's tunnel and the
-    /// command for the source, then the switch of the downlink when the UE
-    /// arrives.
+    /// setup information for the target; the target's tunnel, and where the
+    /// source forwards downlink data (straight to the target, or through the
+    /// UPF), in the command for the source; then the switch of the downlink
+    /// when the UE arrives, and the end of forwarding.
     async fn handover(
-        &self,
+        self: &Arc<Self>,
         reference: &str,
         context: &SmContext,
         state: HoStateKnown,
@@ -400,6 +422,8 @@ impl Smf {
         let (psi, supi) = (context.pdu_session_id, &context.supi);
         match state {
             HoStateKnown::Preparing => {
+                let direct = n2.is_some_and(n2::direct_forwarding);
+                self.with_context(reference, |c| c.direct_forwarding = direct);
                 let p = context.policy;
                 let transfer = n2::setup_request_transfer(
                     context.upf_n3.0,
@@ -409,7 +433,7 @@ impl Smf {
                     p.five_qi,
                     p.arp_priority,
                 );
-                tracing::info!(%supi, psi, "handover preparing");
+                tracing::info!(%supi, psi, direct_forwarding = direct, "handover preparing");
                 let body = json!({
                     "hoState": "PREPARING",
                     "n2SmInfo": { "contentId": "n2SmInfo" },
@@ -418,27 +442,47 @@ impl Smf {
                 Ok(Multipart::new(body, vec![Part::new("n2SmInfo", NGAP, transfer)]).into_response())
             }
             HoStateKnown::Prepared => {
-                let target = n2.and_then(n2::handover_acknowledge_tunnel).ok_or_else(|| {
+                let admitted = n2.and_then(n2::handover_acknowledge).ok_or_else(|| {
                     SbiError::new(
                         Cause::MandatoryIeIncorrect,
                         "no target tunnel in the handover request acknowledge transfer",
                     )
                 })?;
-                if let Some(c) = self
-                    .contexts
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(reference)
-                {
-                    c.handover_target = Some(target);
-                }
-                tracing::info!(%supi, psi, target = %target.0, target_teid = target.1, "handover prepared");
+                let target = admitted.tunnel;
+                // Data forwarding (TS 23.502 §4.9.1.3.2), if the target
+                // accepts it: straight to its forwarding tunnel, or through
+                // the UPF.
+                let forwarding = match &admitted.forwarding {
+                    Some((tunnel, flows)) if context.direct_forwarding => Some((*tunnel, flows.as_slice())),
+                    Some((tunnel, flows)) => {
+                        match session::create_forwarding(&self.n4, context.upf_seid, *tunnel).await {
+                            Ok(relay) => {
+                                self.with_context(reference, |c| c.indirect_forwarding = true);
+                                Some((relay, flows.as_slice()))
+                            }
+                            Err(e) => {
+                                tracing::warn!(%supi, psi, error = %e, "indirect data forwarding not set up");
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                self.with_context(reference, |c| c.handover_target = Some(target));
+                tracing::info!(
+                    %supi,
+                    psi,
+                    target = %target.0,
+                    target_teid = target.1,
+                    forwarding = ?forwarding.map(|(t, _)| t),
+                    "handover prepared"
+                );
                 let body = json!({
                     "hoState": "PREPARED",
                     "n2SmInfo": { "contentId": "n2SmInfo" },
                     "n2SmInfoType": info_type::HANDOVER_CMD,
                 });
-                let transfer = n2::handover_command_transfer();
+                let transfer = n2::handover_command_transfer(forwarding);
                 Ok(Multipart::new(body, vec![Part::new("n2SmInfo", NGAP, transfer)]).into_response())
             }
             HoStateKnown::Completed => {
@@ -446,17 +490,23 @@ impl Smf {
                     SbiError::new(Cause::MandatoryIeIncorrect, "no handover prepared for the session")
                 })?;
                 self.switch_downlink(reference, context, target).await?;
+                if context.indirect_forwarding {
+                    // The source may still be forwarding: the relay goes a
+                    // little later (TS 23.502 §4.9.1.3.3).
+                    let smf = self.clone();
+                    let (reference, seid) = (reference.to_string(), context.upf_seid);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(FORWARDING_HOLD).await;
+                        smf.end_forwarding(&reference, seid).await;
+                    });
+                }
                 tracing::info!(%supi, psi, gnb = %target.0, gnb_teid = target.1, "handover completed");
                 Ok(Multipart::new(json!({ "hoState": "COMPLETED" }), vec![]).into_response())
             }
             HoStateKnown::Cancelled => {
-                if let Some(c) = self
-                    .contexts
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(reference)
-                {
-                    c.handover_target = None;
+                self.with_context(reference, |c| c.handover_target = None);
+                if context.indirect_forwarding {
+                    self.end_forwarding(reference, context.upf_seid).await;
                 }
                 tracing::info!(%supi, psi, "handover cancelled");
                 Ok(Multipart::new(json!({ "hoState": "CANCELLED" }), vec![]).into_response())

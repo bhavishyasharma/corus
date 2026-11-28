@@ -42,6 +42,10 @@ pub const ACTION_FORWARD: u8 = 1;
 /// Downlink for a UE in CM-IDLE: the program copies each packet to
 /// [`BUFFER_MAP`] for userspace to hold, and drops it.
 pub const ACTION_BUFFER: u8 = 2;
+/// Uplink: a G-PDU on an indirect data forwarding tunnel (a handover). The
+/// program passes it, still encapsulated, to userspace, which relays it to
+/// the target gNB.
+pub const ACTION_RELAY: u8 = 3;
 
 /// Counter indexes.
 pub const COUNTER_UPLINK: u32 = 0;

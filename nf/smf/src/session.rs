@@ -6,6 +6,9 @@
 //! - PDR 2 (downlink): from Core, to the UE's address; FAR 2 drops until the
 //!   gNB's tunnel is known, then forwards to Access with an outer header.
 //! - QER 1: gate open, QFI 1.
+//! - During an N2 handover with indirect data forwarding, PDR 3 and FAR 3:
+//!   from Access on a new N3 F-TEID, forwarded to the target gNB's
+//!   forwarding tunnel.
 
 use std::net::Ipv4Addr;
 
@@ -37,6 +40,11 @@ pub struct SmContext {
     /// The target gNB's N3 tunnel during an N2 handover, from preparation
     /// until the UE arrives there.
     pub handover_target: Option<(Ipv4Addr, u32)>,
+    /// Whether the handover's source can forward data to the target
+    /// directly (over Xn), rather than through the UPF.
+    pub direct_forwarding: bool,
+    /// Whether the UPF relays forwarded data (indirect forwarding).
+    pub indirect_forwarding: bool,
     /// The Session-AMBR and default QoS, for setting up the user plane
     /// again after it was deactivated.
     pub policy: crate::subscription::SessionPolicy,
@@ -188,44 +196,130 @@ pub async fn establish(
 fn established(response: &Message) -> Result<Established, N4Error> {
     let missing = |what| N4Error::Pfcp(corus_pfcp::Error::Missing(what));
     let upf_seid = FSeid::from_ie(response.ie(t::F_SEID).ok_or(missing("F-SEID"))?)?.seid;
+    Ok(Established {
+        upf_seid,
+        upf_n3: created_f_teid(response, 1)?,
+    })
+}
+
+/// The IPv4 F-TEID the UPF chose for a PDR, from its Created PDR.
+fn created_f_teid(response: &Message, pdr_id: u64) -> Result<(Ipv4Addr, u32), N4Error> {
+    let missing = |what| N4Error::Pfcp(corus_pfcp::Error::Missing(what));
     let created = response
         .all(t::CREATED_PDR)
-        .find(|pdr| pdr.child(t::PDR_ID).and_then(|i| ies::read_uint(i).ok()) == Some(1))
+        .find(|pdr| pdr.child(t::PDR_ID).and_then(|i| ies::read_uint(i).ok()) == Some(pdr_id))
         .ok_or(missing("Created PDR"))?;
     match FTeid::from_ie(created.child(t::F_TEID).ok_or(missing("F-TEID"))?)? {
         FTeid::Assigned {
             teid,
             ipv4: Some(address),
             ..
-        } => Ok(Established {
-            upf_seid,
-            upf_n3: (address, teid),
-        }),
+        } => Ok((address, teid)),
         _ => Err(missing("an assigned IPv4 F-TEID")),
     }
 }
 
 /// Forward downlink traffic to the gNB's tunnel (PFCP Session Modification).
 pub async fn forward_downlink(n4: &N4, upf_seid: u64, gnb: (Ipv4Addr, u32)) -> Result<(), N4Error> {
+    update_downlink(n4, upf_seid, gnb, false).await
+}
+
+/// Move the downlink to another gNB's tunnel, as at the end of a handover:
+/// the UPF sends an End Marker down the old one (SNDEM, TS 23.502
+/// §4.9.1.2.2, TS 29.244 §5.2.2.2.1A).
+pub async fn switch_downlink(n4: &N4, upf_seid: u64, gnb: (Ipv4Addr, u32)) -> Result<(), N4Error> {
+    update_downlink(n4, upf_seid, gnb, true).await
+}
+
+/// PFCPSMReq-Flags (TS 29.244 §8.2.59): SNDEM.
+const SNDEM: u8 = 0x02;
+
+async fn update_downlink(n4: &N4, upf_seid: u64, gnb: (Ipv4Addr, u32), end_marker: bool) -> Result<(), N4Error> {
+    let mut parameters = vec![
+        ies::destination_interface(interface::ACCESS),
+        OuterHeaderCreation {
+            teid: gnb.1,
+            ipv4: gnb.0,
+        }
+        .to_ie(),
+    ];
+    if end_marker {
+        parameters.push(Ie::new(t::PFCPSMREQ_FLAGS, vec![SNDEM]));
+    }
     let update = Ie::grouped(
         t::UPDATE_FAR,
         vec![
             ies::far_id(2),
             ies::apply_action(apply_action::FORW),
+            Ie::grouped(t::UPDATE_FORWARDING_PARAMETERS, parameters),
+        ],
+    );
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
+        .await
+        .map(drop)
+}
+
+/// The PDR and FAR of indirect data forwarding.
+const FORWARDING_PDR: u16 = 3;
+const FORWARDING_FAR: u32 = 3;
+
+/// Indirect data forwarding for an N2 handover (TS 23.502 §4.9.1.3.2): PDR
+/// 3 receives the source gNB's forwarded downlink on an N3 F-TEID the UPF
+/// chooses, and FAR 3 sends it to the target gNB's forwarding tunnel.
+/// Returns that F-TEID, for the source.
+pub async fn create_forwarding(n4: &N4, upf_seid: u64, target: (Ipv4Addr, u32)) -> Result<(Ipv4Addr, u32), N4Error> {
+    let pdr = Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(FORWARDING_PDR),
+            ies::precedence(255),
             Ie::grouped(
-                t::UPDATE_FORWARDING_PARAMETERS,
+                t::PDI,
+                vec![
+                    ies::source_interface(interface::ACCESS),
+                    FTeid::Choose {
+                        ipv4: true,
+                        ipv6: false,
+                        choose_id: None,
+                    }
+                    .to_ie(),
+                ],
+            ),
+            ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+            ies::far_id(FORWARDING_FAR),
+        ],
+    );
+    let far = Ie::grouped(
+        t::CREATE_FAR,
+        vec![
+            ies::far_id(FORWARDING_FAR),
+            ies::apply_action(apply_action::FORW),
+            Ie::grouped(
+                t::FORWARDING_PARAMETERS,
                 vec![
                     ies::destination_interface(interface::ACCESS),
                     OuterHeaderCreation {
-                        teid: gnb.1,
-                        ipv4: gnb.0,
+                        teid: target.1,
+                        ipv4: target.0,
                     }
                     .to_ie(),
                 ],
             ),
         ],
     );
-    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
+    let response = n4
+        .request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![pdr, far])
+        .await?;
+    created_f_teid(&response, u64::from(FORWARDING_PDR))
+}
+
+/// Remove indirect data forwarding.
+pub async fn remove_forwarding(n4: &N4, upf_seid: u64) -> Result<(), N4Error> {
+    let remove = vec![
+        Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(FORWARDING_PDR)]),
+        Ie::grouped(t::REMOVE_FAR, vec![ies::far_id(FORWARDING_FAR)]),
+    ];
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), remove)
         .await
         .map(drop)
 }

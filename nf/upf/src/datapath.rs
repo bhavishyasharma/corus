@@ -35,6 +35,12 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     fn untrack_usage(&self, ue_ipv4: u32);
     /// Limit the UE's traffic to `policer`, or lift the limit (`None`).
     fn set_policer(&self, ue_ipv4: u32, policer: Option<Policer>) -> anyhow::Result<()>;
+    /// Relay G-PDUs arriving on N3 for TEID key `teid` (whose uplink rule
+    /// is `ACTION_RELAY`) down the tunnel of `target`, or stop (`None`):
+    /// indirect data forwarding.
+    fn set_relay(&self, teid: u32, target: Option<DownlinkRule>) -> anyhow::Result<()>;
+    /// Send an End Marker down a tunnel (TS 29.281 §7.3.2).
+    fn send_end_marker(&self, teid: u32, gnb: std::net::Ipv4Addr) -> anyhow::Result<()>;
 }
 
 /// Rules in memory, forwarding nothing.
@@ -48,6 +54,10 @@ pub struct Memory {
     pub usage: Mutex<HashMap<u32, Usage>>,
     /// Rate limits by UE.
     pub policers: Mutex<HashMap<u32, Policer>>,
+    /// Relays by TEID key.
+    pub relays: Mutex<HashMap<u32, DownlinkRule>>,
+    /// End Markers sent: TEID and gNB.
+    pub end_markers: Mutex<Vec<(u32, std::net::Ipv4Addr)>>,
     buffer: mpsc::UnboundedSender<Buffered>,
     buffered: Mutex<Option<mpsc::UnboundedReceiver<Buffered>>>,
 }
@@ -61,6 +71,8 @@ impl Default for Memory {
             sent: Mutex::default(),
             usage: Mutex::default(),
             policers: Mutex::default(),
+            relays: Mutex::default(),
+            end_markers: Mutex::default(),
             buffer,
             buffered: Mutex::new(Some(buffered)),
         }
@@ -68,6 +80,22 @@ impl Default for Memory {
 }
 
 impl Memory {
+    /// What the datapath does with a G-PDU on N3 for TEID key `teid`, as
+    /// far as relaying goes: if there is a relay, the IP packet is sent on
+    /// (to [`Memory::sent`]). For tests.
+    pub fn uplink_g_pdu(&self, teid: u32, packet: &[u8]) -> bool {
+        let relay = self
+            .relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&teid)
+            .copied();
+        match relay {
+            Some(rule) => self.send_downlink(&rule, packet).is_ok(),
+            None => false,
+        }
+    }
+
     /// What the XDP program does with a downlink packet for `ue_ipv4`, as
     /// far as buffering goes: for an `ACTION_BUFFER` rule, hand it to
     /// userspace. For tests.
@@ -133,6 +161,23 @@ impl Datapath for Memory {
             Some(p) => policers.insert(ue_ipv4, p),
             None => policers.remove(&ue_ipv4),
         };
+        Ok(())
+    }
+
+    fn set_relay(&self, teid: u32, target: Option<DownlinkRule>) -> anyhow::Result<()> {
+        let mut relays = self.relays.lock().unwrap_or_else(|e| e.into_inner());
+        match target {
+            Some(rule) => relays.insert(teid, rule),
+            None => relays.remove(&teid),
+        };
+        Ok(())
+    }
+
+    fn send_end_marker(&self, teid: u32, gnb: std::net::Ipv4Addr) -> anyhow::Result<()> {
+        self.end_markers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((teid, gnb));
         Ok(())
     }
 

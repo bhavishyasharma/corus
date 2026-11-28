@@ -51,6 +51,14 @@ program to find the next hop's MAC address, is one of them.
   packets processed at the same moment on several CPUs may overshoot it
   slightly.
 
+- Handover: indirect data forwarding is a PDR from Access on an N3 F-TEID
+  whose FAR forwards back to Access with an outer header. Its uplink rule
+  (`ACTION_RELAY`) has the program pass the G-PDU up unchanged; userspace
+  reads it from the GTP-U socket on the N3 address and sends it, with its
+  QFI, down the target gNB's forwarding tunnel. Forwarding lasts only a
+  handover, so userspace speed is enough. A FAR update with SNDEM sends an
+  End Marker down the tunnel the downlink leaves.
+
 ## Consequences
 
 - The gNB must be on the N3 interface's link (or reached through a next hop

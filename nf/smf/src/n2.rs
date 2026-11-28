@@ -114,11 +114,44 @@ pub fn path_switch_tunnel(octets: &[u8]) -> Option<(Ipv4Addr, u32)> {
     tunnel(transfer.dl_ngu_up_tnl_information)
 }
 
-/// The target gNB's N3 tunnel from a Handover Request Acknowledge Transfer
-/// (TS 38.413 §9.3.4.11).
-pub fn handover_acknowledge_tunnel(octets: &[u8]) -> Option<(Ipv4Addr, u32)> {
+/// Whether the source gNB has a direct forwarding path to the target, from
+/// a Handover Required Transfer (TS 38.413 §9.3.4.14).
+pub fn direct_forwarding(octets: &[u8]) -> bool {
+    decode_value::<HandoverRequiredTransfer>(octets)
+        .ok()
+        .and_then(|t| t.direct_forwarding_path_availability)
+        .is_some()
+}
+
+/// What the target gNB admitted, from a Handover Request Acknowledge
+/// Transfer (TS 38.413 §9.3.4.11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admitted {
+    /// Its N3 tunnel for the session.
+    pub tunnel: (Ipv4Addr, u32),
+    /// Its tunnel for data forwarded from the source, and the QoS flows it
+    /// accepts forwarded data for.
+    pub forwarding: Option<((Ipv4Addr, u32), Vec<u8>)>,
+}
+
+pub fn handover_acknowledge(octets: &[u8]) -> Option<Admitted> {
     let transfer: HandoverRequestAcknowledgeTransfer = decode_value(octets).ok()?;
-    tunnel(transfer.dl_ngu_up_tnl_information)
+    let flows: Vec<u8> = transfer
+        .qos_flow_setup_response_list
+        .0
+        .iter()
+        .filter(|f| f.data_forwarding_accepted.is_some())
+        .map(|f| f.qos_flow_identifier.0)
+        .collect();
+    let forwarding = transfer
+        .dl_forwarding_up_tnl_information
+        .and_then(tunnel)
+        .filter(|_| !flows.is_empty())
+        .map(|t| (t, flows));
+    Some(Admitted {
+        tunnel: tunnel(transfer.dl_ngu_up_tnl_information)?,
+        forwarding,
+    })
 }
 
 /// Path Switch Request Acknowledge Transfer (TS 38.413 §9.3.4.9): the
@@ -132,11 +165,27 @@ pub fn path_switch_acknowledge_transfer(upf: Ipv4Addr, teid: u32) -> Vec<u8> {
     encode_value(&transfer).expect("the transfer encodes")
 }
 
-/// Handover Command Transfer (TS 38.413 §9.3.4.10): no data forwarding.
-pub fn handover_command_transfer() -> Vec<u8> {
+/// Handover Command Transfer (TS 38.413 §9.3.4.10): where the source
+/// forwards downlink data, and for which QoS flows; or no data forwarding.
+pub fn handover_command_transfer(forwarding: Option<((Ipv4Addr, u32), &[u8])>) -> Vec<u8> {
+    let (tunnel, flows) = match forwarding {
+        Some(((address, teid), flows)) => (
+            Some(gtp_tunnel(address, teid)),
+            Some(QosFlowToBeForwardedList(
+                flows
+                    .iter()
+                    .map(|q| QosFlowToBeForwardedItem {
+                        qos_flow_identifier: QosFlowIdentifier(*q),
+                        ie_extensions: None,
+                    })
+                    .collect(),
+            )),
+        ),
+        None => (None, None),
+    };
     let transfer = HandoverCommandTransfer {
-        dl_forwarding_up_tnl_information: None,
-        qos_flow_to_be_forwarded_list: None,
+        dl_forwarding_up_tnl_information: tunnel,
+        qos_flow_to_be_forwarded_list: flows,
         data_forwarding_response_drb_list: None,
         ie_extensions: None,
     };

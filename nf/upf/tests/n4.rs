@@ -12,7 +12,7 @@ use corus_smf::n4::{N4, Report};
 use corus_smf::session;
 use corus_upf::config::{Config, N3Config};
 use corus_upf::datapath::Memory;
-use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, Bucket, Usage, be_key};
+use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_RELAY, Bucket, Usage, be_key};
 use tokio::net::UdpSocket;
 
 const N3: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
@@ -257,4 +257,60 @@ async fn ambr_is_enforced() {
     assert_eq!(policer.downlink.rate, 2_000_000_000 / 8, "octets per second");
     session::delete(&n4, established.upf_seid).await.unwrap();
     assert!(memory.policers.lock().unwrap().is_empty());
+}
+
+/// Indirect data forwarding during an N2 handover: a relay from a new N3
+/// F-TEID to the target's forwarding tunnel, an End Marker down the source's
+/// tunnel when the downlink moves, and the relay gone once removed.
+#[tokio::test]
+async fn indirect_forwarding_and_end_marker() {
+    let (memory, _, n4, _) = start().await;
+    let target = Ipv4Addr::new(10, 200, 0, 3);
+    let established = session::establish(&n4, 0x1004, UE, "internet", Default::default())
+        .await
+        .unwrap();
+    let seid = established.upf_seid;
+    session::forward_downlink(&n4, seid, (GNB, 0x77)).await.unwrap();
+
+    let (address, teid) = session::create_forwarding(&n4, seid, (target, 0x88)).await.unwrap();
+    assert_eq!(address, N3);
+    assert_ne!(teid, established.upf_n3.1, "a tunnel of its own");
+    let key = be_key(teid.to_be_bytes());
+    let rule = memory.uplink.lock().unwrap().get(&key).copied().unwrap();
+    assert_eq!(rule.action, ACTION_RELAY);
+    let packet = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 201, 0, 2, 10, 45, 0, 2];
+    assert!(memory.uplink_g_pdu(key, &packet), "relayed");
+    let (relayed, sent) = memory.sent.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(relayed.gnb_ipv4, be_key(target.octets()));
+    assert_eq!(relayed.teid, be_key(0x88u32.to_be_bytes()));
+    assert_eq!(sent, packet);
+    // The session's downlink still goes to the source meanwhile.
+    let downlink = memory
+        .downlink
+        .lock()
+        .unwrap()
+        .get(&be_key(UE.octets()))
+        .copied()
+        .unwrap();
+    assert_eq!(downlink.gnb_ipv4, be_key(GNB.octets()));
+
+    // The UE arrived: the downlink moves, with an End Marker to the source.
+    session::switch_downlink(&n4, seid, (target, 0x99)).await.unwrap();
+    assert_eq!(*memory.end_markers.lock().unwrap(), vec![(0x77, GNB)]);
+    let downlink = memory
+        .downlink
+        .lock()
+        .unwrap()
+        .get(&be_key(UE.octets()))
+        .copied()
+        .unwrap();
+    assert_eq!(downlink.teid, be_key(0x99u32.to_be_bytes()));
+    // A plain update sends none.
+    session::forward_downlink(&n4, seid, (GNB, 0x77)).await.unwrap();
+    assert_eq!(memory.end_markers.lock().unwrap().len(), 1);
+
+    session::remove_forwarding(&n4, seid).await.unwrap();
+    assert!(memory.relays.lock().unwrap().is_empty());
+    assert!(!memory.uplink.lock().unwrap().contains_key(&key));
+    assert!(!memory.uplink_g_pdu(key, &packet));
 }

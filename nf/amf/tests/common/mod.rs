@@ -296,7 +296,31 @@ impl FakeUpf {
                         )
                     }
                     m::SESSION_MODIFICATION_REQUEST => {
-                        Message::new(m::SESSION_MODIFICATION_RESPONSE, Some(0), seq, vec![accepted])
+                        // An F-TEID for each PDR created with CHOOSE.
+                        let mut ies = vec![accepted];
+                        for pdr in request.all(t::CREATE_PDR) {
+                            let choose = pdr
+                                .child(t::PDI)
+                                .and_then(|p| p.child(t::F_TEID))
+                                .and_then(|f| FTeid::from_ie(f).ok())
+                                .is_some_and(|f| matches!(f, FTeid::Choose { .. }));
+                            if let (true, Some(id)) = (choose, pdr.child(t::PDR_ID)) {
+                                next_teid += 1;
+                                ies.push(Ie::grouped(
+                                    t::CREATED_PDR,
+                                    vec![
+                                        id.clone(),
+                                        FTeid::Assigned {
+                                            teid: next_teid,
+                                            ipv4: Some(UPF_N3),
+                                            ipv6: None,
+                                        }
+                                        .to_ie(),
+                                    ],
+                                ));
+                            }
+                        }
+                        Message::new(m::SESSION_MODIFICATION_RESPONSE, Some(0), seq, ies)
                     }
                     m::SESSION_DELETION_REQUEST => {
                         Message::new(m::SESSION_DELETION_RESPONSE, Some(0), seq, vec![accepted])
