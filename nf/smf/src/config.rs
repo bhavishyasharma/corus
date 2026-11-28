@@ -19,6 +19,10 @@ pub struct Config {
     /// A fixed AMF apiRoot for N1N2 message transfer. If unset, the AMF is
     /// discovered through the NRF by the NF instance ID it gave.
     pub amf_api_root: Option<String>,
+    /// A fixed UDM apiRoot for session management subscription data. If
+    /// unset, the UDM is discovered through the NRF; without either, the
+    /// configured DNNs' AMBR applies to every UE.
+    pub udm_api_root: Option<String>,
 }
 
 impl Default for Config {
@@ -30,6 +34,7 @@ impl Default for Config {
             upf: UpfConfig::default(),
             dnns: vec![DnnConfig::default()],
             amf_api_root: None,
+            udm_api_root: None,
         }
     }
 }

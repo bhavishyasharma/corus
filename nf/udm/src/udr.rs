@@ -94,6 +94,20 @@ impl UdrClient {
         }
     }
 
+    /// A provisioned data set (TS 29.505 `provisioned-data/{resource}`), or
+    /// `None` if the UDR has none. The UDR keeps it for any serving PLMN.
+    pub async fn provisioned(&self, supi: &str, serving_plmn: &str, resource: &str) -> Result<Option<Value>, SbiError> {
+        let url = format!(
+            "{}/{supi}/{serving_plmn}/provisioned-data/{resource}",
+            self.base().await?
+        );
+        match self.client.get::<Value>(&url).await {
+            Ok(response) => Ok(response.body),
+            Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => Ok(None),
+            Err(e) => Err(upstream(e)),
+        }
+    }
+
     pub async fn put_authentication_status(&self, supi: &str, event: &AuthEvent) -> Result<(), SbiError> {
         let url = format!(
             "{}/{supi}/authentication-data/authentication-status",

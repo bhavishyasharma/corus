@@ -1,0 +1,137 @@
+//! The UE's subscription as the AMF uses it (TS 29.503 Nudm_SDM): its
+//! S-NSSAIs and UE-AMBR (access and mobility data), and each slice's default
+//! DNN (SMF selection data).
+
+use corus_nas::types::SNssai;
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subscription {
+    /// Default S-NSSAIs first, then the others.
+    pub default_slices: Vec<SNssai>,
+    pub other_slices: Vec<SNssai>,
+    /// UE-AMBR (uplink, downlink) in bit/s.
+    pub ue_ambr: Option<(u64, u64)>,
+    /// The default DNN of each slice.
+    pub default_dnns: Vec<(SNssai, String)>,
+}
+
+fn snssai(v: &Value) -> Option<SNssai> {
+    let sst = u8::try_from(v["sst"].as_u64()?).ok()?;
+    let sd = match v["sd"].as_str() {
+        Some(sd) => Some(hex::decode(sd).ok()?.try_into().ok()?),
+        None => None,
+    };
+    Some(SNssai::new(sst, sd))
+}
+
+/// An S-NSSAI from an SMF selection data key (`01` or `01-000001`).
+fn snssai_key(key: &str) -> Option<SNssai> {
+    let (sst, sd) = match key.split_once('-') {
+        Some((sst, sd)) => (sst, Some(hex::decode(sd).ok()?.try_into().ok()?)),
+        None => (key, None),
+    };
+    Some(SNssai::new(u8::from_str_radix(sst, 16).ok()?, sd))
+}
+
+impl Subscription {
+    pub fn from_json(am: &Value, smf_selection: Option<&Value>) -> Self {
+        let list = |name: &str| -> Vec<SNssai> {
+            am["nssai"][name]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(snssai)
+                .collect()
+        };
+        let rate = |dir: &str| am["subscribedUeAmbr"][dir].as_str().and_then(corus_sbi::bitrate::parse);
+        let ue_ambr = rate("uplink").zip(rate("downlink"));
+        let default_dnns = smf_selection
+            .and_then(|s| s["subscribedSnssaiInfos"].as_object())
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, info)| {
+                let infos = info["dnnInfos"].as_array()?;
+                let default = infos
+                    .iter()
+                    .find(|d| d["defaultDnnIndicator"] == true)
+                    .or_else(|| infos.first())?;
+                Some((snssai_key(key)?, default["dnn"].as_str()?.to_string()))
+            })
+            .collect();
+        Subscription {
+            default_slices: list("defaultSingleNssais"),
+            other_slices: list("singleNssais"),
+            ue_ambr,
+            default_dnns,
+        }
+    }
+
+    fn subscribed(&self, s: &SNssai) -> bool {
+        self.default_slices.contains(s) || self.other_slices.contains(s)
+    }
+
+    /// The Allowed NSSAI (TS 23.501 §5.15.5.2.1): the requested S-NSSAIs that
+    /// are subscribed and served; if there are none, the default subscribed
+    /// S-NSSAIs that are served.
+    pub fn allowed(&self, requested: &[SNssai], served: &[SNssai]) -> Vec<SNssai> {
+        let allowed: Vec<SNssai> = requested
+            .iter()
+            .filter(|s| self.subscribed(s) && served.contains(s))
+            .copied()
+            .collect();
+        if !allowed.is_empty() {
+            return allowed;
+        }
+        self.default_slices
+            .iter()
+            .filter(|s| served.contains(s))
+            .copied()
+            .collect()
+    }
+
+    pub fn default_dnn(&self, slice: &SNssai) -> Option<&str> {
+        self.default_dnns
+            .iter()
+            .find(|(s, _)| s == slice)
+            .map(|(_, d)| d.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn allowed_nssai_and_defaults() {
+        let am = json!({
+            "nssai": { "defaultSingleNssais": [{ "sst": 1 }], "singleNssais": [{ "sst": 2, "sd": "000001" }] },
+            "subscribedUeAmbr": { "uplink": "100 Mbps", "downlink": "1 Gbps" },
+        });
+        let selection = json!({ "subscribedSnssaiInfos": {
+            "01": { "dnnInfos": [{ "dnn": "ims" }, { "dnn": "internet", "defaultDnnIndicator": true }] },
+        } });
+        let s = Subscription::from_json(&am, Some(&selection));
+        assert_eq!(s.ue_ambr, Some((100_000_000, 1_000_000_000)));
+        assert_eq!(s.default_dnn(&SNssai::new(1, None)), Some("internet"));
+
+        let one = SNssai::new(1, None);
+        let two = SNssai::new(2, Some([0, 0, 1]));
+        let three = SNssai::new(3, None);
+        let served = [one, two, three];
+        assert_eq!(
+            s.allowed(&[two], &served),
+            vec![two],
+            "requested, subscribed and served"
+        );
+        assert_eq!(
+            s.allowed(&[three], &served),
+            vec![one],
+            "not subscribed: the default instead"
+        );
+        assert_eq!(s.allowed(&[], &served), vec![one]);
+        assert!(s.allowed(&[], &[three]).is_empty(), "nothing subscribed is served");
+    }
+}

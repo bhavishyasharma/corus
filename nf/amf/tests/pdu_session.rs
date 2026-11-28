@@ -231,3 +231,92 @@ async fn unknown_dnn_is_rejected() {
             .is_empty()
     );
 }
+
+/// The Session-AMBR, 5QI and ARP come from the UE's subscription, through
+/// the UDM, into the accept and the N2 transfer.
+#[tokio::test]
+async fn session_follows_the_subscription() {
+    let core = Core::start_with_profile(corus_udr::provision::Profile {
+        session_ambr: "200 Mbps".into(),
+        five_qi: 8,
+        arp_priority: 5,
+        ..default_profile()
+    })
+    .await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let item = &items.0[0];
+
+    let dl = ue.read(&item.pdu_session_nas_pdu.as_ref().unwrap().0);
+    let GmmBody::DlNasTransport { payload_container, .. } = &dl.body else {
+        panic!("{dl:?}")
+    };
+    let accept = GsmMessage::decode(payload_container).unwrap();
+    let GsmBody::EstablishmentAccept { session_ambr, .. } = &accept.body else {
+        panic!("{accept:?}")
+    };
+    // 200 000 kbps does not fit 16 bits: unit 1 Mbps (6), value 200.
+    assert_eq!(session_ambr, &[6, 0, 200, 6, 0, 200]);
+    // The authorized QoS flow description ends with its 5QI.
+    let flows = accept.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).unwrap();
+    assert_eq!(flows.last(), Some(&8));
+
+    let transfer: PDUSessionResourceSetupRequestTransfer =
+        decode_value(&item.pdu_session_resource_setup_request_transfer.0).unwrap();
+    use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as T;
+    let ambr = find_ie!(transfer.protocol_i_es, T::Id_PDUSessionAggregateMaximumBitRate).unwrap();
+    assert_eq!(ambr.pdu_session_aggregate_maximum_bit_rate_dl.0, 200_000_000);
+    assert_eq!(ambr.pdu_session_aggregate_maximum_bit_rate_ul.0, 200_000_000);
+    let flows = find_ie!(transfer.protocol_i_es, T::Id_QosFlowSetupRequestList).unwrap();
+    let qos = &flows.0[0].qos_flow_level_qos_parameters;
+    let QosCharacteristics::NonDynamic5QI(d) = &qos.qos_characteristics else {
+        panic!("{qos:?}")
+    };
+    assert_eq!(d.five_qi.0, 8);
+    assert_eq!(qos.allocation_and_retention_priority.priority_level_arp.0, 5);
+}
+
+/// A DNN the SMF serves but the UE is not subscribed to: cause #33.
+#[tokio::test]
+async fn unsubscribed_dnn_is_rejected() {
+    let core = Core::start_with_profile(corus_udr::provision::Profile {
+        dnns: vec!["ims".into()],
+        ..default_profile()
+    })
+    .await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(3));
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    let dl = gnb.downlink().await;
+    let back = ue.read(&dl.nas);
+    let GmmBody::DlNasTransport { payload_container, .. } = &back.body else {
+        panic!("{back:?}")
+    };
+    let reject = GsmMessage::decode(payload_container).unwrap();
+    assert_eq!(reject.body, GsmBody::EstablishmentReject { cause: 33 });
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 0);
+    assert!(
+        core.upf
+            .as_ref()
+            .unwrap()
+            .received(m::SESSION_ESTABLISHMENT_REQUEST)
+            .is_empty()
+    );
+}

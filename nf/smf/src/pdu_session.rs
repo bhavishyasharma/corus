@@ -74,6 +74,35 @@ async fn create(
         tracing::warn!(%supi, dnn = ?dnn_name, "unknown DNN");
         return Ok(create_error(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED"));
     };
+    // The slice the AMF chose, or the DNN's.
+    let s_nssai = serde_json::to_value(&data.s_nssai)
+        .ok()
+        .and_then(|v| {
+            let sst = u8::try_from(v["sst"].as_u64()?).ok()?;
+            let sd = match v["sd"].as_str() {
+                Some(sd) => Some(hex::decode(sd).ok()?.try_into().ok()?),
+                None => None,
+            };
+            Some(SNssai::new(sst, sd))
+        })
+        .unwrap_or(dnn.s_nssai);
+    // The UE must be subscribed to the DNN in the slice (TS 23.502 §4.3.2.2.1).
+    let policy = match smf.session_policy(&supi, &s_nssai, &dnn.config).await {
+        Ok(Some(policy)) => policy,
+        Ok(None) => {
+            tracing::warn!(%supi, dnn = %dnn.config.dnn, "DNN not subscribed");
+            return Ok(create_error(
+                psi,
+                pti,
+                cause::REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED,
+                "DNN_DENIED",
+            ));
+        }
+        Err(e) => {
+            tracing::warn!(%supi, error = %e, "no session subscription data; using the DNN's configuration");
+            crate::subscription::SessionPolicy::configured(&dnn.config)
+        }
+    };
     let Some(ue_ipv4) = dnn.pool.allocate() else {
         return Ok(create_error(
             psi,
@@ -96,7 +125,7 @@ async fn create(
         supi: supi.clone(),
         pdu_session_id: psi,
         dnn: dnn.config.dnn.clone(),
-        s_nssai: dnn.s_nssai,
+        s_nssai,
         ue_ipv4,
         amf_instance_id,
         local_seid,
@@ -116,16 +145,19 @@ async fn create(
         pdu_session_id: psi,
         pti,
         ue_ipv4,
-        s_nssai: dnn.s_nssai,
+        s_nssai,
         dnn: &dnn.config.dnn,
-        ambr: gsm::session_ambr(dnn.config.ambr_uplink_kbps, dnn.config.ambr_downlink_kbps),
+        ambr: gsm::session_ambr(policy.ambr_uplink_kbps, policy.ambr_downlink_kbps),
+        five_qi: policy.five_qi,
         dns: &dnn.config.dns,
     });
     let n2 = n2::setup_request_transfer(
         established.upf_n3.0,
         established.upf_n3.1,
-        u64::from(dnn.config.ambr_uplink_kbps) * 1000,
-        u64::from(dnn.config.ambr_downlink_kbps) * 1000,
+        u64::from(policy.ambr_uplink_kbps) * 1000,
+        u64::from(policy.ambr_downlink_kbps) * 1000,
+        policy.five_qi,
+        policy.arp_priority,
     );
     let smf2 = smf.clone();
     tokio::spawn(async move {
@@ -138,7 +170,7 @@ async fn create(
     });
 
     let location = format!("{}{BASE_PATH}/sm-contexts/{reference}", api_root(&headers, &uri));
-    let body = json!({ "pduSessionId": psi, "sNssai": snssai_json(&dnn.s_nssai), "upCnxState": "ACTIVATING" });
+    let body = json!({ "pduSessionId": psi, "sNssai": snssai_json(&s_nssai), "upCnxState": "ACTIVATING" });
     Ok((
         StatusCode::CREATED,
         [(header::LOCATION, location)],

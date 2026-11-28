@@ -209,3 +209,57 @@ async fn concurrent_updates_are_serialised() {
         assert!(!store.delete(&key).await.unwrap());
     }
 }
+
+/// Provisioned subscription data, as `subscriber add` writes it, through
+/// the UDR's API.
+#[tokio::test]
+async fn provisioned_data() {
+    for (name, store) in stores().await {
+        let udr = Udr::start(store).await;
+        let ue = supi();
+        let profile = corus_udr::provision::Profile {
+            slices: vec!["1".into(), "1:00000A".into()],
+            dnns: vec!["internet".into(), "ims".into()],
+            ..Default::default()
+        };
+        corus_udr::provision::set_profile(&udr.store, &ue, &profile)
+            .await
+            .unwrap();
+        let base = udr.base.clone();
+        let get = |path: &str| {
+            let url = format!("{base}/{ue}/00101/provisioned-data/{path}");
+            let client = udr.client.clone();
+            async move { client.get::<Value>(&url).await.unwrap().body.unwrap() }
+        };
+
+        let am = get("am-data").await;
+        assert_eq!(
+            am["nssai"]["defaultSingleNssais"],
+            json!([{ "sst": 1 }, { "sst": 1, "sd": "00000a" }]),
+            "{name}"
+        );
+        assert_eq!(am["subscribedUeAmbr"]["downlink"], "1 Gbps");
+
+        let selection = get("smf-selection-subscription-data").await;
+        let infos = &selection["subscribedSnssaiInfos"];
+        assert_eq!(
+            infos["01-00000a"]["dnnInfos"][0],
+            json!({ "dnn": "internet", "defaultDnnIndicator": true }),
+            "{name}"
+        );
+        assert_eq!(infos["01"]["dnnInfos"][1]["dnn"], "ims");
+
+        let sm = get("sm-data").await;
+        assert_eq!(sm.as_array().unwrap().len(), 2, "{name}");
+        let internet = &sm[0]["dnnConfigurations"]["internet"];
+        assert_eq!(internet["5gQosProfile"]["5qi"], 9);
+        assert_eq!(internet["sessionAmbr"]["uplink"], "1 Gbps");
+
+        let err = udr
+            .client
+            .get::<Value>(&format!("{base}/{}/00101/provisioned-data/am-data", supi()))
+            .await
+            .unwrap_err();
+        assert_eq!(status(err), StatusCode::NOT_FOUND, "{name}");
+    }
+}

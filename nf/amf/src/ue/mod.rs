@@ -8,6 +8,7 @@
 
 pub mod security;
 mod sessions;
+pub mod subscription;
 
 pub use sessions::N1N2;
 
@@ -33,6 +34,7 @@ use security::SecurityContext;
 mod gmm_cause {
     pub const UE_IDENTITY_CANNOT_BE_DERIVED: u8 = 9;
     pub const UE_SECURITY_CAPABILITIES_MISMATCH: u8 = 23;
+    pub const NO_NETWORK_SLICES_AVAILABLE: u8 = 62;
     pub const MAC_FAILURE: u8 = 20;
     pub const SYNCH_FAILURE: u8 = 21;
     pub const PROTOCOL_ERROR: u8 = 111;
@@ -94,6 +96,8 @@ pub(crate) struct Ue {
     security: Option<SecurityContext>,
     guti: Option<Guti>,
     sessions: std::collections::HashMap<u8, sessions::PduSession>,
+    /// From the UDM; `None` if it could not be fetched.
+    subscription: Option<subscription::Subscription>,
 }
 
 impl Ue {
@@ -120,6 +124,7 @@ impl Ue {
             security: None,
             guti: None,
             sessions: Default::default(),
+            subscription: None,
         }
     }
 
@@ -180,6 +185,12 @@ impl Ue {
 
         let kseaf = self.authenticate(&suci).await?;
         self.security_mode(kseaf).await?;
+        self.fetch_subscription().await?;
+        if self.allowed_nssai().is_empty() {
+            tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "no subscribed slice is served");
+            self.reject_registration(gmm_cause::NO_NETWORK_SLICES_AVAILABLE).await?;
+            return Err(Abort::Release(cause::unspecified()));
+        }
         self.accept_registration().await
     }
 
@@ -482,16 +493,50 @@ impl Ue {
         }
     }
 
-    /// The requested slices this AMF serves, or all it serves if the UE
-    /// requested none or none of them is served.
+    /// The UE's subscription from the UDM. Without a UDM to ask, the AMF
+    /// carries on with the slices it serves; a UE the UDM has no data for is
+    /// rejected (#62) for want of subscribed slices.
+    async fn fetch_subscription(&mut self) -> Step<()> {
+        let supi = self.supi.clone().expect("authenticated");
+        match self.amf.subscription(&supi).await {
+            Ok(Some(s)) => {
+                tracing::info!(
+                    amf_ue_ngap_id = self.amf_ue_ngap_id,
+                    slices = s.default_slices.len() + s.other_slices.len(),
+                    "subscription"
+                );
+                self.subscription = Some(s);
+            }
+            Ok(None) => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, %supi, "no access and mobility data at the UDM");
+                self.subscription = Some(subscription::Subscription {
+                    default_slices: Vec::new(),
+                    other_slices: Vec::new(),
+                    ue_ambr: None,
+                    default_dnns: Vec::new(),
+                });
+            }
+            Err(e) => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "no subscription data; using the served slices");
+            }
+        }
+        Ok(())
+    }
+
+    /// The Allowed NSSAI: from the subscription when there is one, else the
+    /// requested slices this AMF serves, or all it serves.
     fn allowed_nssai(&self) -> Vec<SNssai> {
         let served = &self.amf.slices;
         let plain = |s: &SNssai| SNssai::new(s.sst, s.sd);
-        let allowed: Vec<SNssai> = self
+        let requested: Vec<SNssai> = self
             .requested_nssai
             .as_ref()
-            .map(|r| r.0.iter().map(plain).filter(|s| served.contains(s)).collect())
+            .map(|r| r.0.iter().map(plain).collect())
             .unwrap_or_default();
+        if let Some(subscription) = &self.subscription {
+            return subscription.allowed(&requested, served);
+        }
+        let allowed: Vec<SNssai> = requested.into_iter().filter(|s| served.contains(s)).collect();
         if allowed.is_empty() { served.clone() } else { allowed }
     }
 

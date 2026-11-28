@@ -21,6 +21,7 @@ pub struct Config {
     pub nrf: Option<NrfConfig>,
     pub ausf: AusfConfig,
     pub smf: SmfConfig,
+    pub udm: UdmConfig,
     pub security: SecurityConfig,
     pub timers: TimerConfig,
 }
@@ -37,6 +38,7 @@ impl Default for Config {
             nrf: None,
             ausf: AusfConfig::default(),
             smf: SmfConfig::default(),
+            udm: UdmConfig::default(),
             security: SecurityConfig::default(),
             timers: TimerConfig::default(),
         }
@@ -130,6 +132,14 @@ impl Default for SbiConfig {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct AusfConfig {
     /// A fixed AUSF apiRoot. If unset, the AUSF is discovered through the NRF.
+    pub api_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UdmConfig {
+    /// A fixed UDM apiRoot, for subscription data. If unset, the UDM is
+    /// discovered through the NRF.
     pub api_root: Option<String>,
 }
 

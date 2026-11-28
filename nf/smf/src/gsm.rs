@@ -10,6 +10,7 @@ pub mod cause {
     pub const INSUFFICIENT_RESOURCES: u8 = 26;
     pub const MISSING_OR_UNKNOWN_DNN: u8 = 27;
     pub const UNKNOWN_PDU_SESSION_TYPE: u8 = 28;
+    pub const REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED: u8 = 33;
     pub const REGULAR_DEACTIVATION: u8 = 36;
     pub const NETWORK_FAILURE: u8 = 38;
     pub const PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED: u8 = 50;
@@ -49,14 +50,14 @@ pub fn default_qos_rules() -> Vec<u8> {
 
 /// The default QoS flow description (TS 24.501 §9.11.4.12): QFI 1, "create
 /// new", one parameter: its 5QI.
-pub fn default_qos_flow_descriptions() -> Vec<u8> {
+pub fn default_qos_flow_descriptions(five_qi: u8) -> Vec<u8> {
     vec![
         DEFAULT_QFI & 0x3f,
         0x20, // operation code 001 (create new)
         0x41, // E = 1 (parameters list included), one parameter
         0x01, // parameter: 5QI
         0x01, // length
-        DEFAULT_5QI,
+        five_qi,
     ]
 }
 
@@ -107,6 +108,7 @@ pub struct Accept<'a> {
     pub s_nssai: SNssai,
     pub dnn: &'a str,
     pub ambr: Vec<u8>,
+    pub five_qi: u8,
     pub dns: &'a [Ipv4Addr],
 }
 
@@ -134,7 +136,10 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
     m.ies.set(iei::PDU_ADDRESS, address).expect("defined");
     m.ies.set(iei::S_NSSAI, a.s_nssai.encode()).expect("defined");
     m.ies
-        .set(iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS, default_qos_flow_descriptions())
+        .set(
+            iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS,
+            default_qos_flow_descriptions(a.five_qi),
+        )
         .expect("defined");
     m.ies.set(iei::EXTENDED_PCO, extended_pco_dns(a.dns)).expect("defined");
     m.ies.set(iei::DNN, dnn_labels(a.dnn)).expect("defined");
@@ -166,6 +171,7 @@ mod tests {
             s_nssai: SNssai::new(1, None),
             dnn: "internet",
             ambr: session_ambr(100_000, 2_000_000),
+            five_qi: 9,
             dns: &[Ipv4Addr::new(8, 8, 8, 8)],
         });
         let m = GsmMessage::decode(&octets).unwrap();

@@ -204,8 +204,7 @@ fn ue_security_capabilities(cap: &UeSecurityCapability) -> UESecurityCapabilitie
     }
 }
 
-/// The UE-AMBR the AMF gives gNBs, in bit/s, until it has the UE's
-/// subscription from the UDM.
+/// The UE-AMBR the AMF gives gNBs, in bit/s, when the subscription has none.
 pub const UE_AMBR_BPS: u64 = 1_000_000_000;
 
 /// PDU SESSION RESOURCE SETUP REQUEST (TS 38.413 §9.2.1.1) for one session,
@@ -217,6 +216,7 @@ pub fn pdu_session_resource_setup_request(
     s_nssai: &SNssai,
     nas: Option<Vec<u8>>,
     transfer: Vec<u8>,
+    ue_ambr: (u64, u64),
 ) -> NGAP_PDU {
     use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as V;
     let item = PDUSessionResourceSetupItemSUReq {
@@ -228,8 +228,8 @@ pub fn pdu_session_resource_setup_request(
         ie_extensions: None,
     };
     let ambr = UEAggregateMaximumBitRate {
-        ue_aggregate_maximum_bit_rate_dl: BitRate(UE_AMBR_BPS),
-        ue_aggregate_maximum_bit_rate_ul: BitRate(UE_AMBR_BPS),
+        ue_aggregate_maximum_bit_rate_dl: BitRate(ue_ambr.1),
+        ue_aggregate_maximum_bit_rate_ul: BitRate(ue_ambr.0),
         ie_extensions: None,
     };
     let ies = ies!(PDUSessionResourceSetupRequestProtocolIEs, PDUSessionResourceSetupRequestProtocolIEs_Entry, V;

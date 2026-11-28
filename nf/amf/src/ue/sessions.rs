@@ -64,7 +64,13 @@ impl Ue {
             .get(iei::S_NSSAI)
             .and_then(|v| SNssai::decode(v).ok())
             .unwrap_or_else(|| amf.slices[0]);
-        let dnn = ies.get(iei::DNN).map(dnn_from_labels);
+        // The UE's DNN, or the slice's default one (TS 23.502 §4.3.2.2.1).
+        let dnn = ies.get(iei::DNN).map(dnn_from_labels).or_else(|| {
+            self.subscription
+                .as_ref()
+                .and_then(|s| s.default_dnn(&s_nssai))
+                .map(str::to_string)
+        });
         let smf = match amf.smf_api_root().await {
             Ok(root) => root,
             Err(e) => {
@@ -203,6 +209,10 @@ impl Ue {
                     &s_nssai,
                     nas,
                     n2,
+                    self.subscription
+                        .as_ref()
+                        .and_then(|s| s.ue_ambr)
+                        .unwrap_or((ngap::UE_AMBR_BPS, ngap::UE_AMBR_BPS)),
                 );
                 self.send_ngap(&pdu).await
             }

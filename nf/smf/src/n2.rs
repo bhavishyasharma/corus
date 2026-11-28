@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 use bitvec::prelude::*;
 use corus_ngap::*;
 
-use crate::gsm::{DEFAULT_5QI, DEFAULT_QFI};
+use crate::gsm::DEFAULT_QFI;
 
 /// N2 SM information types (TS 29.502 §6.1.6.3.6).
 pub mod info_type {
@@ -28,7 +28,14 @@ fn gtp_tunnel(address: Ipv4Addr, teid: u32) -> UPTransportLayerInformation {
 
 /// PDU Session Resource Setup Request Transfer (TS 38.413 §9.3.4.1): the
 /// UPF's N3 tunnel, the session type and AMBR, and the default QoS flow.
-pub fn setup_request_transfer(upf: Ipv4Addr, teid: u32, ambr_ul_bps: u64, ambr_dl_bps: u64) -> Vec<u8> {
+pub fn setup_request_transfer(
+    upf: Ipv4Addr,
+    teid: u32,
+    ambr_ul_bps: u64,
+    ambr_dl_bps: u64,
+    five_qi: u8,
+    arp_priority: u8,
+) -> Vec<u8> {
     use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
     let entry = |id, criticality, value| PDUSessionResourceSetupRequestTransferProtocolIEs_Entry {
         id: ProtocolIE_ID(id),
@@ -39,14 +46,14 @@ pub fn setup_request_transfer(upf: Ipv4Addr, teid: u32, ambr_ul_bps: u64, ambr_d
         qos_flow_identifier: QosFlowIdentifier(DEFAULT_QFI),
         qos_flow_level_qos_parameters: QosFlowLevelQosParameters {
             qos_characteristics: QosCharacteristics::NonDynamic5QI(NonDynamic5QIDescriptor {
-                five_qi: FiveQI(DEFAULT_5QI),
+                five_qi: FiveQI(five_qi),
                 priority_level_qos: None,
                 averaging_window: None,
                 maximum_data_burst_volume: None,
                 ie_extensions: None,
             }),
             allocation_and_retention_priority: AllocationAndRetentionPriority {
-                priority_level_arp: PriorityLevelARP(8),
+                priority_level_arp: PriorityLevelARP(arp_priority.clamp(1, 15)),
                 pre_emption_capability: Pre_emptionCapability(Pre_emptionCapability::SHALL_NOT_TRIGGER_PRE_EMPTION),
                 pre_emption_vulnerability: Pre_emptionVulnerability(Pre_emptionVulnerability::NOT_PRE_EMPTABLE),
                 ie_extensions: None,
@@ -120,7 +127,7 @@ mod tests {
 
     #[test]
     fn transfers_round_trip() {
-        let octets = setup_request_transfer(Ipv4Addr::new(10, 0, 0, 2), 0x1234, 1_000_000, 2_000_000);
+        let octets = setup_request_transfer(Ipv4Addr::new(10, 0, 0, 2), 0x1234, 1_000_000, 2_000_000, 9, 8);
         let transfer: PDUSessionResourceSetupRequestTransfer = decode_value(&octets).unwrap();
         use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
         let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) =

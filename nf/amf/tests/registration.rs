@@ -179,3 +179,49 @@ async fn session_requests_are_returned_until_there_is_an_smf() {
     assert_eq!(back.ies.get(iei::CAUSE), Some(&[90u8][..]), "payload was not forwarded");
     assert_eq!(back.ies.get(iei::PDU_SESSION_ID), Some(&[5u8][..]));
 }
+
+#[tokio::test]
+async fn unsubscribed_slices_are_not_allowed() {
+    // Subscribed to SST 1 only; the UE asks for 1/000001, which the AMF serves.
+    let core = Core::start_with_profile(corus_udr::provision::Profile::default()).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (_, accept) = register(&mut gnb, &mut ue).await;
+    let allowed = Nssai::decode(accept.ies.get(iei::ALLOWED_NSSAI).unwrap()).unwrap();
+    assert_eq!(
+        allowed.0,
+        vec![SNssai::new(1, None)],
+        "the default subscribed slice instead"
+    );
+}
+
+#[tokio::test]
+async fn no_served_subscribed_slice_is_rejected() {
+    let profile = corus_udr::provision::Profile {
+        slices: vec!["7".into()],
+        ..Default::default()
+    };
+    let core = Core::start_with_profile(profile).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let request = ue.registration_request();
+    gnb.initial_ue_message(RAN_ID, request.encode().unwrap()).await;
+    let dl = gnb.downlink().await;
+    let auth = ue.read(&dl.nas);
+    let answer = ue.authenticate(&auth);
+    gnb.uplink_nas(dl.amf_ue_ngap_id, RAN_ID, answer.encode().unwrap())
+        .await;
+    let smc = gnb.downlink().await;
+    ue.read(&smc.nas);
+    let mut complete = GmmMessage::new(GmmBody::SecurityModeComplete);
+    complete
+        .ies
+        .set(iei::NAS_MESSAGE_CONTAINER, request.encode().unwrap())
+        .unwrap();
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED_NEW_CONTEXT, &complete);
+    gnb.uplink_nas(dl.amf_ue_ngap_id, RAN_ID, nas).await;
+    let reject = gnb.downlink().await;
+    assert_eq!(ue.read(&reject.nas).body, GmmBody::RegistrationReject { cause: 62 });
+}

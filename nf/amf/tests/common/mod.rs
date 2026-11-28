@@ -18,7 +18,7 @@ use corus_nas::types::{MobileIdentity, Ngksi, Nssai, PlmnId, SNssai, Suci, UeSec
 use corus_ngap::*;
 use corus_sbi::nrf::{NrfClient, NrfConfig};
 use corus_udr::SubscriberStore;
-use corus_udr::provision::{self, Credentials};
+use corus_udr::provision::{self, Credentials, Profile};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
@@ -28,6 +28,14 @@ pub const MSIN: &str = "0000000001";
 pub const SUPI: &str = "imsi-001010000000001";
 
 // ---- The core -----------------------------------------------------------
+
+/// The test subscriber's services: both slices the AMF serves, "internet".
+pub fn default_profile() -> Profile {
+    Profile {
+        slices: vec!["1".into(), "1:000001".into()],
+        ..Default::default()
+    }
+}
 
 pub struct Core {
     pub amf: Arc<Amf>,
@@ -54,15 +62,20 @@ pub async fn listener() -> (TcpListener, String) {
 
 impl Core {
     pub async fn start(sqn: &str, t3560: u64) -> Self {
-        Core::start_full(sqn, t3560, false).await
+        Core::start_full(sqn, t3560, false, default_profile()).await
     }
 
     /// Also an SMF, with a simulated UPF on N4.
     pub async fn start_with_smf() -> Self {
-        Core::start_full("000000000000", 6, true).await
+        Core::start_full("000000000000", 6, true, default_profile()).await
     }
 
-    async fn start_full(sqn: &str, t3560: u64, with_smf: bool) -> Self {
+    /// With the subscriber subscribed to `profile`.
+    pub async fn start_with_profile(profile: Profile) -> Self {
+        Core::start_full("000000000000", 6, true, profile).await
+    }
+
+    async fn start_full(sqn: &str, t3560: u64, with_smf: bool, profile: Profile) -> Self {
         let mut stops = Vec::new();
         let (l, nrf_root) = listener().await;
         tokio::spawn(corus_nrf::serve(l, corus_nrf::Config::default(), stopper(&mut stops)));
@@ -85,6 +98,7 @@ impl Core {
         )
         .await
         .unwrap();
+        provision::set_profile(&store, SUPI, &profile).await.unwrap();
         let (l, _) = listener().await;
         tokio::spawn(corus_udr::serve_registered(
             l,

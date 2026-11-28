@@ -1,12 +1,15 @@
 //! Unified Data Management (TS 23.501 §6.2.7, TS 29.503).
 //!
-//! Implemented so far: the `Nudm_UEAuthentication` service ([`ueau`]):
+//! Implemented so far: `Nudm_SubscriberDataManagement` for access and
+//! mobility, SMF selection and session management data ([`sdm`]), and the
+//! `Nudm_UEAuthentication` service ([`ueau`]):
 //! 5G-AKA authentication vectors with SQN management and resynchronisation,
 //! and authentication result recording. SUCIs with the null protection
 //! scheme are resolved ([`suci`]). Subscription data is read from the UDR
 //! configured in [`config::UdrConfig`].
 
 pub mod config;
+pub mod sdm;
 pub mod suci;
 pub mod udr;
 pub mod ueau;
@@ -24,11 +27,18 @@ use udr::UdrClient;
 use uuid::Uuid;
 
 /// The services this UDM offers.
-pub const SERVICES: &[Service] = &[Service {
-    name: "nudm-ueau",
-    api_version_in_uri: "v1",
-    api_full_version: "1.4.0",
-}];
+pub const SERVICES: &[Service] = &[
+    Service {
+        name: "nudm-ueau",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.0",
+    },
+    Service {
+        name: "nudm-sdm",
+        api_version_in_uri: "v2",
+        api_full_version: "2.4.2",
+    },
+];
 
 /// Number of locks that serialise SQN claims per UE (see [`Udm::ue_lock`]).
 const UE_LOCKS: usize = 256;
@@ -92,7 +102,7 @@ where
 
     let udm = Arc::new(Udm::new(config, udr));
     tracing::info!(addr = %local, "UDM serving SBI");
-    let result = corus_sbi::server::serve(listener, ueau::router(udm), shutdown).await;
+    let result = corus_sbi::server::serve(listener, ueau::router(udm.clone()).merge(sdm::router(udm)), shutdown).await;
     if let Some(registration) = registration {
         registration.stop().await;
     }

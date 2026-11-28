@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use corus_udr::Config;
 use corus_udr::config::StoreConfig;
-use corus_udr::provision::{self, Credentials};
+use corus_udr::provision::{self, Credentials, Profile};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -49,8 +49,20 @@ enum SubscriberCommand {
         /// Last SQN used (12 hex digits).
         #[arg(long, default_value = "000000000000")]
         sqn: String,
+        /// A subscribed S-NSSAI, `sst` or `sst:sd` (repeatable).
+        #[arg(long = "slice", default_values_t = ["1".to_string()])]
+        slices: Vec<String>,
+        /// A subscribed DNN; the first is the default (repeatable).
+        #[arg(long = "dnn", default_values_t = ["internet".to_string()])]
+        dnns: Vec<String>,
+        /// UE-AMBR, both directions, as a TS 29.571 bit rate.
+        #[arg(long, default_value = "1 Gbps")]
+        ue_ambr: String,
+        /// Session-AMBR of each DNN, both directions.
+        #[arg(long, default_value = "1 Gbps")]
+        session_ambr: String,
     },
-    /// Print a subscriber's authentication subscription as JSON.
+    /// Print a subscriber's data as JSON.
     Show {
         #[arg(long)]
         supi: String,
@@ -86,7 +98,17 @@ async fn main() -> anyhow::Result<()> {
             }
             let store = corus_udr::open_store(&config.store).await?;
             match command {
-                SubscriberCommand::Add { supi, k, opc, amf, sqn } => {
+                SubscriberCommand::Add {
+                    supi,
+                    k,
+                    opc,
+                    amf,
+                    sqn,
+                    slices,
+                    dnns,
+                    ue_ambr,
+                    session_ambr,
+                } => {
                     let created = provision::add(
                         &store,
                         &Credentials {
@@ -98,12 +120,23 @@ async fn main() -> anyhow::Result<()> {
                         },
                     )
                     .await?;
+                    let profile = Profile {
+                        slices,
+                        dnns,
+                        ue_ambr,
+                        session_ambr,
+                        ..Default::default()
+                    };
+                    provision::set_profile(&store, &supi, &profile).await?;
                     println!("{} {supi}", if created { "added" } else { "replaced" });
                 }
-                SubscriberCommand::Show { supi } => match provision::show(&store, &supi).await? {
-                    Some(doc) => println!("{}", serde_json::to_string_pretty(&doc)?),
-                    None => bail!("no subscriber {supi}"),
-                },
+                SubscriberCommand::Show { supi } => {
+                    let all = provision::show_all(&store, &supi).await?;
+                    if all.is_empty() {
+                        bail!("no subscriber {supi}");
+                    }
+                    println!("{}", serde_json::to_string_pretty(&all)?);
+                }
                 SubscriberCommand::Delete { supi } => {
                     if !provision::delete(&store, &supi).await? {
                         bail!("no subscriber {supi}");

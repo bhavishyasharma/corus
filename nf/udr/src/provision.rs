@@ -4,7 +4,10 @@
 //! operator's provisioning system writes the UDR's store), so this writes the
 //! store, checking each resource against its TS 29.505 model.
 
-use corus_sbi_models::AuthenticationSubscription;
+use corus_sbi_models::{
+    AuthenticationSubscription, SessionManagementSubscriptionData, SubscriptionDataAccessAndMobilitySubscriptionData,
+    SubscriptionDataSmfSelectionSubscriptionData,
+};
 use serde_json::{Value, json};
 
 use crate::store::{Key, SubscriberStore};
@@ -57,15 +60,149 @@ pub async fn add(store: &SubscriberStore, c: &Credentials) -> anyhow::Result<boo
         .await?)
 }
 
+/// A subscriber's services: what the UDM returns through Nudm_SDM.
+#[derive(Debug, Clone)]
+pub struct Profile {
+    /// Subscribed S-NSSAIs, as `sst` or `sst:sd` (sd in 6 hex digits). All
+    /// are default S-NSSAIs.
+    pub slices: Vec<String>,
+    /// DNNs subscribed in each slice; the first is the default.
+    pub dnns: Vec<String>,
+    /// UE-AMBR and Session-AMBR, as TS 29.571 bit rates such as `1 Gbps`,
+    /// for both directions.
+    pub ue_ambr: String,
+    pub session_ambr: String,
+    /// 5QI and ARP priority level of the default QoS flow.
+    pub five_qi: u8,
+    pub arp_priority: u8,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Profile {
+            slices: vec!["1".into()],
+            dnns: vec!["internet".into()],
+            ue_ambr: "1 Gbps".into(),
+            session_ambr: "1 Gbps".into(),
+            five_qi: 9,
+            arp_priority: 8,
+        }
+    }
+}
+
+/// An S-NSSAI as TS 29.571 JSON, and as the key of SMF selection data
+/// (`01` or `01-000001`, TS 29.503 §6.1.6.2.4).
+fn slice(spec: &str) -> anyhow::Result<(serde_json::Value, String)> {
+    let (sst, sd) = match spec.split_once(':') {
+        Some((sst, sd)) => (sst, Some(sd)),
+        None => (spec, None),
+    };
+    let sst: u8 = sst.parse().map_err(|_| anyhow::anyhow!("SST {sst:?} is not 0-255"))?;
+    match sd {
+        Some(sd) => {
+            anyhow::ensure!(
+                sd.len() == 6 && sd.bytes().all(|b| b.is_ascii_hexdigit()),
+                "SD {sd:?} must be 6 hex digits"
+            );
+            let sd = sd.to_ascii_lowercase();
+            Ok((json!({ "sst": sst, "sd": sd }), format!("{sst:02x}-{sd}")))
+        }
+        None => Ok((json!({ "sst": sst }), format!("{sst:02x}"))),
+    }
+}
+
+/// Create or replace a subscriber's access and mobility, SMF selection and
+/// session management data.
+pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !p.slices.is_empty() && !p.dnns.is_empty(),
+        "subscribe at least one slice and DNN"
+    );
+    let slices = p.slices.iter().map(|s| slice(s)).collect::<anyhow::Result<Vec<_>>>()?;
+    let am = json!({
+        "nssai": { "defaultSingleNssais": slices.iter().map(|(j, _)| j).collect::<Vec<_>>() },
+        "subscribedUeAmbr": { "uplink": p.ue_ambr, "downlink": p.ue_ambr },
+    });
+    let dnn_infos: Vec<serde_json::Value> = p
+        .dnns
+        .iter()
+        .enumerate()
+        .map(|(i, d)| json!({ "dnn": d, "defaultDnnIndicator": i == 0 }))
+        .collect();
+    let smf_selection = json!({
+        "subscribedSnssaiInfos": slices
+            .iter()
+            .map(|(_, key)| (key.clone(), json!({ "dnnInfos": dnn_infos })))
+            .collect::<serde_json::Map<_, _>>(),
+    });
+    let dnn_configuration = json!({
+        "pduSessionTypes": { "defaultSessionType": "IPV4", "allowedSessionTypes": ["IPV4"] },
+        "sscModes": { "defaultSscMode": "SSC_MODE_1", "allowedSscModes": ["SSC_MODE_1"] },
+        "5gQosProfile": {
+            "5qi": p.five_qi,
+            "arp": { "priorityLevel": p.arp_priority, "preemptCap": "NOT_PREEMPT", "preemptVuln": "PREEMPTABLE" },
+        },
+        "sessionAmbr": { "uplink": p.session_ambr, "downlink": p.session_ambr },
+    });
+    let sm: Vec<serde_json::Value> = slices
+        .iter()
+        .map(|(s, _)| {
+            json!({
+                "singleNssai": s,
+                "dnnConfigurations": p.dnns.iter().map(|d| (d.clone(), dnn_configuration.clone())).collect::<serde_json::Map<_, _>>(),
+            })
+        })
+        .collect();
+    // Check against the models before storing.
+    serde_json::from_value::<SubscriptionDataAccessAndMobilitySubscriptionData>(am.clone())
+        .map_err(|e| anyhow::anyhow!("access and mobility data: {e}"))?;
+    serde_json::from_value::<SubscriptionDataSmfSelectionSubscriptionData>(smf_selection.clone())
+        .map_err(|e| anyhow::anyhow!("SMF selection data: {e}"))?;
+    serde_json::from_value::<Vec<SessionManagementSubscriptionData>>(serde_json::Value::Array(sm.clone()))
+        .map_err(|e| anyhow::anyhow!("session management data: {e}"))?;
+    store.put(&Key::new(supi, crate::api::AM_DATA), am).await?;
+    store
+        .put(&Key::new(supi, crate::api::SMF_SELECTION_DATA), smf_selection)
+        .await?;
+    store
+        .put(&Key::new(supi, crate::api::SM_DATA), serde_json::Value::Array(sm))
+        .await?;
+    Ok(())
+}
+
 /// A subscriber's authentication subscription, if provisioned.
 pub async fn show(store: &SubscriberStore, supi: &str) -> anyhow::Result<Option<Value>> {
     Ok(store.get(&Key::new(supi, "authentication-subscription")).await?)
 }
 
-/// Remove a subscriber's authentication data. Returns whether there was any.
+/// A subscriber's provisioned data, by resource.
+pub async fn show_all(store: &SubscriberStore, supi: &str) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    for resource in [
+        "authentication-subscription",
+        crate::api::AM_DATA,
+        crate::api::SMF_SELECTION_DATA,
+        crate::api::SM_DATA,
+    ] {
+        if let Some(doc) = store.get(&Key::new(supi, resource)).await? {
+            out.insert(resource.to_string(), doc);
+        }
+    }
+    Ok(out)
+}
+
+/// Remove a subscriber's data. Returns whether there was any.
 pub async fn delete(store: &SubscriberStore, supi: &str) -> anyhow::Result<bool> {
-    let mut any = store.delete(&Key::new(supi, "authentication-subscription")).await?;
-    any |= store.delete(&Key::new(supi, "authentication-status")).await?;
+    let mut any = false;
+    for resource in [
+        "authentication-subscription",
+        "authentication-status",
+        crate::api::AM_DATA,
+        crate::api::SMF_SELECTION_DATA,
+        crate::api::SM_DATA,
+    ] {
+        any |= store.delete(&Key::new(supi, resource)).await?;
+    }
     Ok(any)
 }
 

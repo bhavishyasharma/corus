@@ -212,6 +212,43 @@ impl Amf {
             .context("no SMF found through the NRF")
     }
 
+    async fn udm_api_root(&self) -> anyhow::Result<String> {
+        if let Some(root) = &self.config.udm.api_root {
+            return Ok(root.trim_end_matches('/').to_string());
+        }
+        let nrf = self.nrf.as_ref().context("no NRF")?;
+        nrf.discover_api_root("UDM", "AMF", "nudm-sdm")
+            .await?
+            .context("no UDM found through the NRF")
+    }
+
+    /// The UE's subscription (Nudm_SDM, TS 29.503 §5.2.2.2): `None` if the UDM
+    /// has no access and mobility data for it.
+    pub(crate) async fn subscription(&self, supi: &str) -> anyhow::Result<Option<ue::subscription::Subscription>> {
+        let root = self.udm_api_root().await?;
+        let g = &self.config.guami;
+        let plmn = format!("{{\"mcc\":\"{}\",\"mnc\":\"{}\"}}", g.mcc, g.mnc);
+        let plmn: String = plmn
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        let get = |data: &str| format!("{root}/nudm-sdm/v2/{supi}/{data}?plmn-id={plmn}");
+        let am: Value = match self.client.get(&get("am-data")).await {
+            Ok(r) => r.body.context("empty access and mobility data")?,
+            Err(ClientError::Problem(p)) if p.status == http::StatusCode::NOT_FOUND => return Ok(None),
+            Err(e) => return Err(describe(e)),
+        };
+        let selection: Option<Value> = match self.client.get(&get("smf-select-data")).await {
+            Ok(r) => r.body,
+            Err(ClientError::Problem(p)) if p.status == http::StatusCode::NOT_FOUND => None,
+            Err(e) => return Err(describe(e)),
+        };
+        Ok(Some(ue::subscription::Subscription::from_json(&am, selection.as_ref())))
+    }
+
     async fn ausf_api_root(&self) -> anyhow::Result<String> {
         if let Some(root) = &self.config.ausf.api_root {
             return Ok(root.trim_end_matches('/').to_string());
