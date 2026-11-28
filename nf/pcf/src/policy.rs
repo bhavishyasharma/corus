@@ -1,0 +1,236 @@
+//! The PCF's decisions (TS 23.503 §6.2.1): what it authorises for a PDU
+//! session and for a UE, from what they are subscribed to and the
+//! operator's rules.
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{AmPolicyConfig, Config, SmPolicyRule};
+
+/// An aggregate bit rate, per direction, in bit/s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ambr {
+    pub uplink: u64,
+    pub downlink: u64,
+}
+
+/// `Ambr` (TS 29.571 §5.5.2) as it travels: bit rate strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbrJson {
+    pub uplink: String,
+    pub downlink: String,
+}
+
+impl Ambr {
+    pub fn from_json(a: &AmbrJson) -> Option<Self> {
+        Some(Ambr {
+            uplink: corus_sbi::bitrate::parse(&a.uplink)?,
+            downlink: corus_sbi::bitrate::parse(&a.downlink)?,
+        })
+    }
+
+    pub fn to_json(self) -> AmbrJson {
+        AmbrJson {
+            uplink: corus_sbi::bitrate::format(self.uplink),
+            downlink: corus_sbi::bitrate::format(self.downlink),
+        }
+    }
+
+    /// Each direction at most `max`'s, where `max` sets one.
+    fn capped(self, uplink: Option<u64>, downlink: Option<u64>) -> Self {
+        Ambr {
+            uplink: uplink.map_or(self.uplink, |m| self.uplink.min(m)),
+            downlink: downlink.map_or(self.downlink, |m| self.downlink.min(m)),
+        }
+    }
+}
+
+fn rate(s: &Option<String>) -> Option<u64> {
+    s.as_deref().and_then(corus_sbi::bitrate::parse)
+}
+
+/// The default QoS flow's 5QI and ARP (TS 29.571 §5.5.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultQos {
+    pub five_qi: u8,
+    pub arp_priority: u8,
+    pub preempt_cap: bool,
+    pub preempt_vuln: bool,
+}
+
+/// What a PDU session is: its DNN, slice, and what it is subscribed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRequest {
+    pub dnn: String,
+    pub sst: u8,
+    pub sd: Option<String>,
+    pub subscribed_ambr: Option<Ambr>,
+    pub subscribed_qos: Option<DefaultQos>,
+}
+
+/// The session rule the PCF authorises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionDecision {
+    pub ambr: Ambr,
+    pub qos: DefaultQos,
+}
+
+impl SmPolicyRule {
+    fn matches(&self, request: &SessionRequest) -> bool {
+        self.dnn.as_deref().is_none_or(|d| d.eq_ignore_ascii_case(&request.dnn))
+            && self.sst.is_none_or(|s| s == request.sst)
+            && self
+                .sd
+                .as_deref()
+                .is_none_or(|sd| request.sd.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(sd)))
+    }
+}
+
+/// The Session-AMBR and default QoS for a PDU session: the subscribed ones
+/// (or the defaults), with the first matching rule's limits and QoS.
+pub fn session(config: &Config, request: &SessionRequest) -> SessionDecision {
+    let d = &config.defaults;
+    let defaults = Ambr {
+        uplink: corus_sbi::bitrate::parse(&d.session_ambr_uplink).unwrap_or(1_000_000_000),
+        downlink: corus_sbi::bitrate::parse(&d.session_ambr_downlink).unwrap_or(1_000_000_000),
+    };
+    let subscribed_qos = request.subscribed_qos.unwrap_or(DefaultQos {
+        five_qi: d.five_qi,
+        arp_priority: d.arp_priority,
+        preempt_cap: false,
+        preempt_vuln: false,
+    });
+    let ambr = request.subscribed_ambr.unwrap_or(defaults);
+    match config.sm_policies.iter().find(|r| r.matches(request)) {
+        Some(rule) => SessionDecision {
+            ambr: ambr.capped(
+                rate(&rule.max_session_ambr_uplink),
+                rate(&rule.max_session_ambr_downlink),
+            ),
+            qos: DefaultQos {
+                five_qi: rule.five_qi.unwrap_or(subscribed_qos.five_qi),
+                arp_priority: rule.arp_priority.unwrap_or(subscribed_qos.arp_priority),
+                ..subscribed_qos
+            },
+        },
+        None => SessionDecision {
+            ambr,
+            qos: subscribed_qos,
+        },
+    }
+}
+
+/// The UE-AMBR the PCF authorises: the subscribed one within the
+/// configured limits; with no subscribed one, the limits alone if both are
+/// set.
+pub fn ue_ambr(config: &AmPolicyConfig, subscribed: Option<Ambr>) -> Option<Ambr> {
+    let (uplink, downlink) = (rate(&config.max_ue_ambr_uplink), rate(&config.max_ue_ambr_downlink));
+    match subscribed {
+        Some(s) => Some(s.capped(uplink, downlink)),
+        None => Some(Ambr {
+            uplink: uplink?,
+            downlink: downlink?,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(rules: &str) -> Config {
+        Config::from_toml(rules).unwrap()
+    }
+
+    fn request(dnn: &str, sd: Option<&str>) -> SessionRequest {
+        SessionRequest {
+            dnn: dnn.into(),
+            sst: 1,
+            sd: sd.map(Into::into),
+            subscribed_ambr: Some(Ambr {
+                uplink: 200_000_000,
+                downlink: 500_000_000,
+            }),
+            subscribed_qos: Some(DefaultQos {
+                five_qi: 9,
+                arp_priority: 8,
+                preempt_cap: false,
+                preempt_vuln: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn without_rules_the_subscription_is_authorised() {
+        let decision = session(&Config::default(), &request("internet", None));
+        assert_eq!(
+            decision.ambr,
+            Ambr {
+                uplink: 200_000_000,
+                downlink: 500_000_000
+            }
+        );
+        assert_eq!(decision.qos.five_qi, 9);
+        assert!(decision.qos.preempt_vuln);
+    }
+
+    #[test]
+    fn the_first_matching_rule_limits_and_sets_qos() {
+        let c = config(
+            r#"
+            [[sm-policies]]
+            dnn = "ims"
+            5qi = 5
+            [[sm-policies]]
+            dnn = "internet"
+            sd = "000001"
+            max-session-ambr-downlink = "100 Mbps"
+            max-session-ambr-uplink = "1 Gbps"
+            5qi = 8
+            [[sm-policies]]
+            max-session-ambr-uplink = "1 Mbps"
+            "#,
+        );
+        let d = session(&c, &request("internet", Some("000001")));
+        assert_eq!(
+            d.ambr,
+            Ambr {
+                uplink: 200_000_000,
+                downlink: 100_000_000
+            },
+            "capped, not raised"
+        );
+        assert_eq!((d.qos.five_qi, d.qos.arp_priority), (8, 8));
+        // Another slice: the catch-all rule.
+        let d = session(&c, &request("internet", None));
+        assert_eq!(d.ambr.uplink, 1_000_000);
+        assert_eq!(d.qos.five_qi, 9);
+    }
+
+    #[test]
+    fn without_a_subscription_the_defaults_apply() {
+        let mut r = request("internet", None);
+        r.subscribed_ambr = None;
+        r.subscribed_qos = None;
+        let d = session(&Config::default(), &r);
+        assert_eq!(d.ambr.uplink, 1_000_000_000);
+        assert_eq!((d.qos.five_qi, d.qos.arp_priority), (9, 8));
+    }
+
+    #[test]
+    fn ue_ambr_is_capped() {
+        let c = config("[am-policy]\nmax-ue-ambr-downlink = \"50 Mbps\"").am_policy;
+        let subscribed = Ambr {
+            uplink: 100_000_000,
+            downlink: 1_000_000_000,
+        };
+        assert_eq!(
+            ue_ambr(&c, Some(subscribed)),
+            Some(Ambr {
+                uplink: 100_000_000,
+                downlink: 50_000_000
+            })
+        );
+        assert_eq!(ue_ambr(&c, None), None, "one direction alone is no UE-AMBR");
+        assert_eq!(ue_ambr(&AmPolicyConfig::default(), Some(subscribed)), Some(subscribed));
+    }
+}

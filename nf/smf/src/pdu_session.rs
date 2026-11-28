@@ -87,8 +87,8 @@ async fn create(
         })
         .unwrap_or(dnn.s_nssai);
     // The UE must be subscribed to the DNN in the slice (TS 23.502 §4.3.2.2.1).
-    let policy = match smf.session_policy(&supi, &s_nssai, &dnn.config).await {
-        Ok(Some(policy)) => policy,
+    let subscribed = match smf.session_policy(&supi, &s_nssai, &dnn.config).await {
+        Ok(Some(policy)) => Some(policy),
         Ok(None) => {
             tracing::warn!(%supi, dnn = %dnn.config.dnn, "DNN not subscribed");
             return Ok(create_error(
@@ -100,10 +100,32 @@ async fn create(
         }
         Err(e) => {
             tracing::warn!(%supi, error = %e, "no session subscription data; using the DNN's configuration");
-            crate::subscription::SessionPolicy::configured(&dnn.config)
+            None
         }
     };
+    // The PCF authorises the session's policy, if there is one (step 7).
+    let reference = uuid::Uuid::new_v4().to_string();
+    let session_info = crate::policy::SessionInfo {
+        supi: &supi,
+        pdu_session_id: psi,
+        dnn: &dnn.config.dnn,
+        slice: s_nssai,
+        notification_uri: format!(
+            "{}/nsmf-callback/v1/sm-policy-notify/{reference}",
+            api_root(&headers, &uri)
+        ),
+    };
+    let (sm_policy, policy) = match smf.create_sm_policy(&session_info, subscribed).await {
+        Some((uri, policy)) => (Some(uri), policy),
+        None => (
+            None,
+            subscribed.unwrap_or_else(|| crate::subscription::SessionPolicy::configured(&dnn.config)),
+        ),
+    };
     let Some(ue_ipv4) = dnn.pool.allocate() else {
+        if let Some(uri) = &sm_policy {
+            smf.delete_sm_policy(uri).await;
+        }
         return Ok(create_error(
             psi,
             pti,
@@ -128,6 +150,9 @@ async fn create(
         Err(e) => {
             tracing::warn!(%supi, error = %e, "PFCP session establishment failed");
             dnn.pool.release(ue_ipv4);
+            if let Some(uri) = &sm_policy {
+                smf.delete_sm_policy(uri).await;
+            }
             return Ok(create_error(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
         }
     };
@@ -146,10 +171,10 @@ async fn create(
         handover_target: None,
         direct_forwarding: false,
         indirect_forwarding: false,
+        sm_policy,
         policy,
         usage: Default::default(),
     };
-    let reference = uuid::Uuid::new_v4().to_string();
     smf.contexts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -569,6 +594,9 @@ impl Smf {
         }
         if let Some(dnn) = self.dnn(Some(&context.dnn)) {
             dnn.pool.release(context.ue_ipv4);
+        }
+        if let Some(uri) = &context.sm_policy {
+            self.delete_sm_policy(uri).await;
         }
     }
 

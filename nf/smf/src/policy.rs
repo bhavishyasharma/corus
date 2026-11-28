@@ -1,0 +1,168 @@
+//! SM policy from the PCF (Npcf_SMPolicyControl, TS 29.512; TS 23.502
+//! §4.3.2.2.1 step 7): the SMF opens an SM policy association for each PDU
+//! session with the subscribed Session-AMBR and default QoS, and applies
+//! the session rule the PCF authorises. Without a PCF (none configured or
+//! found through the NRF), or if it cannot be reached, the SMF applies its
+//! local policy: the subscription (TS 23.503 §6.2.1).
+
+use corus_nas::types::SNssai;
+use serde_json::{Value, json};
+
+use crate::Smf;
+use crate::subscription::SessionPolicy;
+
+const BASE_PATH: &str = "/npcf-smpolicycontrol/v1";
+
+fn bitrate(kbps: u32) -> String {
+    corus_sbi::bitrate::format(u64::from(kbps) * 1000)
+}
+
+fn kbps(rate: &Value) -> Option<u32> {
+    let bps = corus_sbi::bitrate::parse(rate.as_str()?)?;
+    Some(u32::try_from(bps / 1000).unwrap_or(u32::MAX))
+}
+
+/// What a PDU session is, for the PCF.
+#[derive(Debug, Clone)]
+pub struct SessionInfo<'a> {
+    pub supi: &'a str,
+    pub pdu_session_id: u8,
+    pub dnn: &'a str,
+    pub slice: SNssai,
+    /// Where the PCF would notify the SMF of policy changes.
+    pub notification_uri: String,
+}
+
+impl Smf {
+    /// The PCF to use: configured, or else discovered through the NRF.
+    /// `None` if there is none.
+    async fn pcf_api_root(&self) -> Option<String> {
+        if let Some(root) = &self.config.pcf_api_root {
+            return Some(root.trim_end_matches('/').to_string());
+        }
+        match self
+            .nrf
+            .as_ref()?
+            .discover_api_root("PCF", "SMF", "npcf-smpolicycontrol")
+            .await
+        {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!(error = %e, "PCF discovery failed");
+                None
+            }
+        }
+    }
+
+    /// Open an SM policy association: its resource URI and the authorised
+    /// policy, or `None` if the local policy applies (no PCF, or it failed).
+    pub(crate) async fn create_sm_policy(
+        &self,
+        session: &SessionInfo<'_>,
+        subscribed: Option<SessionPolicy>,
+    ) -> Option<(String, SessionPolicy)> {
+        let root = self.pcf_api_root().await?;
+        let mut slice = json!({ "sst": session.slice.sst });
+        if let Some(sd) = session.slice.sd {
+            slice["sd"] = json!(hex::encode(sd));
+        }
+        let mut context = json!({
+            "supi": session.supi,
+            "pduSessionId": session.pdu_session_id,
+            "pduSessionType": "IPV4",
+            "dnn": session.dnn,
+            "notificationUri": session.notification_uri,
+            "sliceInfo": slice,
+            "accessType": "3GPP_ACCESS",
+            "ratType": "NR",
+        });
+        if let Some(s) = subscribed {
+            context["subsSessAmbr"] = json!({
+                "uplink": bitrate(s.ambr_uplink_kbps),
+                "downlink": bitrate(s.ambr_downlink_kbps),
+            });
+            context["subsDefQos"] = json!({
+                "5qi": s.five_qi,
+                "arp": {
+                    "priorityLevel": s.arp_priority,
+                    "preemptCap": "NOT_PREEMPT",
+                    "preemptVuln": "NOT_PREEMPTABLE",
+                },
+            });
+        }
+        let url = format!("{root}{BASE_PATH}/sm-policies");
+        let response = match self.client.post::<_, Value>(&url, &context).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(supi = session.supi, error = %e, "SM policy association failed; local policy applies");
+                return None;
+            }
+        };
+        let Some(location) = response
+            .headers
+            .get(http::header::LOCATION)
+            .and_then(|l| l.to_str().ok())
+            .map(str::to_string)
+        else {
+            tracing::warn!(supi = session.supi, "SM policy association without a Location");
+            return None;
+        };
+        let decision = response.body.unwrap_or_default();
+        let fallback = subscribed.unwrap_or(SessionPolicy {
+            ambr_uplink_kbps: 1_000_000,
+            ambr_downlink_kbps: 1_000_000,
+            five_qi: crate::gsm::DEFAULT_5QI,
+            arp_priority: 8,
+        });
+        // The session rule (TS 29.512 §5.6.2.7); one is expected.
+        let rule = decision["sessRules"]
+            .as_object()
+            .and_then(|rules| rules.values().next())
+            .cloned()
+            .unwrap_or_default();
+        let ambr = &rule["authSessAmbr"];
+        let qos = &rule["authDefQos"];
+        let policy = SessionPolicy {
+            ambr_uplink_kbps: kbps(&ambr["uplink"]).unwrap_or(fallback.ambr_uplink_kbps),
+            ambr_downlink_kbps: kbps(&ambr["downlink"]).unwrap_or(fallback.ambr_downlink_kbps),
+            five_qi: qos["5qi"]
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(fallback.five_qi),
+            arp_priority: qos["arp"]["priorityLevel"]
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(fallback.arp_priority),
+        };
+        tracing::info!(
+            supi = session.supi,
+            psi = session.pdu_session_id,
+            ambr_uplink_kbps = policy.ambr_uplink_kbps,
+            ambr_downlink_kbps = policy.ambr_downlink_kbps,
+            five_qi = policy.five_qi,
+            "SM policy from the PCF"
+        );
+        Some((location, policy))
+    }
+
+    /// Delete an SM policy association (TS 29.512 §4.2.5), as the session
+    /// ends.
+    pub(crate) async fn delete_sm_policy(&self, uri: &str) {
+        let url = format!("{}/delete", uri.trim_end_matches('/'));
+        if let Err(e) = self.client.post::<_, Value>(&url, &json!({})).await {
+            tracing::warn!(%uri, error = %e, "deleting the SM policy association failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bit_rates() {
+        assert_eq!(bitrate(1_000_000), "1 Gbps");
+        assert_eq!(kbps(&json!("100 Mbps")), Some(100_000));
+        assert_eq!(kbps(&json!("fast")), None);
+    }
+}

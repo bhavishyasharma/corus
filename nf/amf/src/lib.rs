@@ -286,6 +286,36 @@ impl Amf {
             .context("no SMF found through the NRF")
     }
 
+    /// The PCF to use: configured, or else discovered through the NRF.
+    /// `None` if there is none.
+    async fn pcf_api_root(&self) -> Option<String> {
+        if let Some(root) = &self.config.pcf.api_root {
+            return Some(root.trim_end_matches('/').to_string());
+        }
+        match self
+            .nrf
+            .as_ref()?
+            .discover_api_root("PCF", "AMF", "npcf-am-policy-control")
+            .await
+        {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!(error = %e, "PCF discovery failed");
+                None
+            }
+        }
+    }
+
+    /// This AMF's own SBI apiRoot, for callbacks.
+    fn sbi_api_root(&self) -> String {
+        let bind = self.config.sbi.bind;
+        let ip = match bind.ip() {
+            ip if ip.is_unspecified() => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            ip => ip,
+        };
+        format!("http://{}", std::net::SocketAddr::new(ip, bind.port()))
+    }
+
     async fn udm_api_root(&self) -> anyhow::Result<String> {
         if let Some(root) = &self.config.udm.api_root {
             return Ok(root.trim_end_matches('/').to_string());

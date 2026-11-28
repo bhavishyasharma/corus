@@ -52,7 +52,11 @@ REQUEST, TS 23.502 §4.9.1.2) and over N2 (HANDOVER REQUIRED to HANDOVER
 NOTIFY, §4.9.1.3), the SMF moving the downlink with an End Marker to the
 source and the AMF giving the target a fresh {NH, NCC} (TS 33.501
 §6.9.2.3). In N2 handover the source forwards downlink data to the target
-directly, or through the UPF (indirect forwarding). The UPF reports each session's
+directly, or through the UPF (indirect forwarding). The PCF (TS 29.512,
+TS 29.507) authorises each PDU session's Session-AMBR and default QoS and
+each UE's UE-AMBR and RFSP index, from the subscription within the
+operator's rules; without a PCF the SMF and AMF apply the subscription
+as is. The UPF reports each session's
 traffic to the SMF (a volume URR, periodically and when the session ends)
 and enforces its Session-AMBR (the QER's MBR).
 

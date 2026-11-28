@@ -9,6 +9,7 @@
 
 mod handover;
 mod idle;
+mod policy;
 pub mod security;
 mod sessions;
 pub mod subscription;
@@ -144,6 +145,8 @@ pub(crate) struct Ue {
     sessions: std::collections::HashMap<u8, sessions::PduSession>,
     /// From the UDM; `None` if it could not be fetched.
     subscription: Option<subscription::Subscription>,
+    /// The AM policy association at the PCF, if there is one.
+    am_policy: Option<policy::AmPolicy>,
     /// The initial NAS message of a reconnection, not yet handled.
     pending_nas: Vec<u8>,
     /// A reconnection that arrived while a release was under way.
@@ -175,6 +178,7 @@ impl Ue {
             guti: None,
             sessions: Default::default(),
             subscription: None,
+            am_policy: None,
             pending_nas: Vec::new(),
             stashed: None,
         }
@@ -204,6 +208,7 @@ impl Ue {
             self.amf.remove_supi(supi, &self.events_tx);
         }
         self.release_sessions().await;
+        self.delete_am_policy().await;
         self.amf.remove_ue(self.amf_ue_ngap_id);
         tracing::debug!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, "UE context removed");
     }
@@ -248,6 +253,7 @@ impl Ue {
             self.reject_registration(gmm_cause::NO_NETWORK_SLICES_AVAILABLE).await?;
             return Err(Abort::Release(cause::unspecified()));
         }
+        self.create_am_policy().await;
         self.accept_registration(kind).await
     }
 
@@ -489,7 +495,8 @@ impl Ue {
                 kgnb,
                 nas,
                 sessions: Vec::new(),
-                ue_ambr: (ngap::UE_AMBR_BPS, ngap::UE_AMBR_BPS),
+                ue_ambr: self.ue_ambr(),
+                rfsp: self.rfsp(),
             },
         );
         self.send_ngap(&pdu).await?;
@@ -637,12 +644,19 @@ impl Ue {
         if allowed.is_empty() { served.clone() } else { allowed }
     }
 
-    /// The UE-AMBR (uplink, downlink) in bit/s: subscribed, or the default.
+    /// The UE-AMBR (uplink, downlink) in bit/s: as the PCF authorised it,
+    /// or subscribed, or the default.
     fn ue_ambr(&self) -> (u64, u64) {
-        self.subscription
+        self.am_policy
             .as_ref()
-            .and_then(|s| s.ue_ambr)
+            .and_then(|p| p.ue_ambr)
+            .or_else(|| self.subscription.as_ref().and_then(|s| s.ue_ambr))
             .unwrap_or((ngap::UE_AMBR_BPS, ngap::UE_AMBR_BPS))
+    }
+
+    /// The RFSP index for the gNB, from the PCF.
+    fn rfsp(&self) -> Option<u16> {
+        self.am_policy.as_ref().and_then(|p| p.rfsp)
     }
 
     /// The configured TACs in the GUAMI's PLMN, the UE's current one first;

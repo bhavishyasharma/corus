@@ -1,1 +1,130 @@
-//! Policy Control Function.
+//! Policy Control Function (TS 23.501 §6.2.4, TS 23.503).
+//!
+//! Implemented so far: `Npcf_SMPolicyControl` ([`smpolicy`], TS 29.512) for
+//! the SMF's PDU sessions and `Npcf_AMPolicyControl` ([`ampolicy`], TS
+//! 29.507) for the AMF's UEs. The PCF authorises the subscribed values the
+//! SMF and AMF pass in, within the operator's rules in its configuration
+//! ([`policy`]). Per-UE policy data from the UDR (TS 29.519) is still to
+//! come. The PCF registers with the NRF when one is configured.
+
+pub mod ampolicy;
+pub mod config;
+pub mod policy;
+pub mod smpolicy;
+
+use std::future::Future;
+use std::sync::Arc;
+
+use anyhow::Context;
+use corus_sbi::client::SbiClient;
+use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
+use corus_sbi::{Cause, SbiError};
+use http::{HeaderMap, Uri, header};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+pub use config::Config;
+
+/// The services this PCF offers.
+pub const SERVICES: &[Service] = &[
+    Service {
+        name: "npcf-smpolicycontrol",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.2",
+    },
+    Service {
+        name: "npcf-am-policy-control",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.2",
+    },
+];
+
+/// The PCF's shared state.
+#[derive(Debug)]
+pub struct Pcf {
+    pub config: Config,
+    pub nf_instance_id: Uuid,
+    pub sm_policies: smpolicy::Associations,
+    pub am_policies: ampolicy::Associations,
+}
+
+/// `http://<authority>` of a request, for the Location of what it creates.
+pub(crate) fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
+    let authority = uri
+        .authority()
+        .map(ToString::to_string)
+        .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
+        .unwrap_or_default();
+    format!("http://{authority}")
+}
+
+/// A request body that does not decode: a missing mandatory IE, or one that
+/// is wrong.
+pub(crate) fn invalid(what: &str, e: &serde_json::Error) -> SbiError {
+    let cause = if e.to_string().starts_with("missing field") {
+        Cause::MandatoryIeMissing
+    } else {
+        Cause::MandatoryIeIncorrect
+    };
+    SbiError::new(cause, format!("{what}: {e}"))
+}
+
+/// Bind the configured address and serve until `shutdown` completes.
+pub async fn run<F>(config: Config, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind(config.sbi.bind)
+        .await
+        .with_context(|| format!("binding {}", config.sbi.bind))?;
+    serve(listener, config, shutdown).await
+}
+
+/// Serve on an already bound listener until `shutdown` completes,
+/// registering with the NRF (if configured) meanwhile.
+pub async fn serve<F>(listener: TcpListener, config: Config, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_with(listener, config, shutdown, |_| {}).await
+}
+
+/// [`serve`], handing the PCF's state to `started` first.
+pub async fn serve_with<F>(
+    listener: TcpListener,
+    config: Config,
+    shutdown: F,
+    started: impl FnOnce(Arc<Pcf>),
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    config.validate()?;
+    let local = listener.local_addr()?;
+    let client = SbiClient::new()?;
+    let nf_instance_id = config
+        .nrf
+        .as_ref()
+        .and_then(|n| n.nf_instance_id)
+        .unwrap_or_else(Uuid::new_v4);
+    let registration = config.nrf.as_ref().map(|nrf_config| {
+        let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
+        let profile = nf_profile(nf_instance_id, "PCF", advertised_addr(nrf_config, local), SERVICES);
+        Registration::start(nrf, profile)
+    });
+
+    let pcf = Arc::new(Pcf {
+        config,
+        nf_instance_id,
+        sm_policies: Default::default(),
+        am_policies: Default::default(),
+    });
+    started(pcf.clone());
+    tracing::info!(addr = %local, %nf_instance_id, "PCF serving SBI");
+    let router = smpolicy::router(pcf.clone()).merge(ampolicy::router(pcf));
+    let result = corus_sbi::server::serve(listener, router, shutdown).await;
+    if let Some(registration) = registration {
+        registration.stop().await;
+    }
+    result.context("serving SBI")
+}

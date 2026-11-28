@@ -12,6 +12,7 @@ pub mod gsm;
 pub mod n2;
 pub mod n4;
 pub mod pdu_session;
+pub mod policy;
 pub mod pool;
 pub mod session;
 pub mod subscription;

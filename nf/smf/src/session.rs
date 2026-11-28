@@ -45,6 +45,8 @@ pub struct SmContext {
     pub direct_forwarding: bool,
     /// Whether the UPF relays forwarded data (indirect forwarding).
     pub indirect_forwarding: bool,
+    /// The SM policy association at the PCF, if there is one.
+    pub sm_policy: Option<String>,
     /// The Session-AMBR and default QoS, for setting up the user plane
     /// again after it was deactivated.
     pub policy: crate::subscription::SessionPolicy,

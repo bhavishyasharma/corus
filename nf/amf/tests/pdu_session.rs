@@ -986,3 +986,79 @@ async fn service_request_in_cm_connected() {
     })
     .await;
 }
+
+/// With a PCF: the AMF opens an AM policy association at registration (its
+/// RFSP index goes to the gNB), the SMF an SM policy association for the
+/// session (its Session-AMBR goes to the UPF, its 5QI to the gNB), and both
+/// end when the UE deregisters.
+#[tokio::test]
+async fn policy_from_the_pcf() {
+    let core = Core::start_with_pcf(
+        r#"
+        [[sm-policies]]
+        dnn = "internet"
+        max-session-ambr-downlink = "100 Mbps"
+        5qi = 8
+        [am-policy]
+        rfsp = 3
+        "#,
+    )
+    .await;
+    let pcf = core.pcf.as_ref().unwrap();
+    let upf = core.upf.as_ref().unwrap();
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(pcf.am_policies.count(), 1);
+    assert_eq!(gnb.last_rfsp, Some(3), "the RFSP index in the initial context setup");
+
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    assert_eq!(pcf.sm_policies.count(), 1);
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let transfer: PDUSessionResourceSetupRequestTransfer =
+        decode_value(&items.0[0].pdu_session_resource_setup_request_transfer.0).unwrap();
+    use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as T;
+    let flows = find_ie!(transfer.protocol_i_es, T::Id_QosFlowSetupRequestList).unwrap();
+    let QosCharacteristics::NonDynamic5QI(qos) = &flows.0[0].qos_flow_level_qos_parameters.qos_characteristics else {
+        panic!()
+    };
+    assert_eq!(qos.five_qi.0, 8, "the PCF's 5QI");
+    let ambr = find_ie!(transfer.protocol_i_es, T::Id_PDUSessionAggregateMaximumBitRate).unwrap();
+    assert_eq!(ambr.pdu_session_aggregate_maximum_bit_rate_dl.0, 100_000_000);
+    let establishment = upf.received(m::SESSION_ESTABLISHMENT_REQUEST);
+    let mbr = establishment[0].ie(t::CREATE_QER).unwrap().child(t::MBR).unwrap();
+    assert_eq!(
+        corus_pfcp::ies::read_mbr(mbr).unwrap().1,
+        100_000,
+        "the UPF limits the downlink to the PCF's Session-AMBR (kbit/s)"
+    );
+
+    let dereg = GmmMessage::new(GmmBody::DeregistrationRequestUeOriginating {
+        deregistration_type: 0x09,
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        mobile_identity: MobileIdentity::Guti(guti),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &dereg);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    until("the session released", || smf.session_count() == 0).await;
+    until("the policy associations deleted", || {
+        pcf.sm_policies.count() == 0 && pcf.am_policies.count() == 0
+    })
+    .await;
+}

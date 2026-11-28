@@ -20,7 +20,7 @@ mkdir -p "$LOG"; rm -f "$LOG"/*.log
 
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
-  pkill -TERM -f "corus-(amf|smf|ausf|udm|udr) --config" 2>/dev/null; sleep 1
+  pkill -TERM -f "corus-(amf|smf|pcf|ausf|udm|udr) --config" 2>/dev/null; sleep 1
   pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
   cp "$RUN"/*.log "$LOG/" 2>/dev/null
   "$LAB/netns.sh" down
@@ -50,7 +50,7 @@ strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
 start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&1 & }
 wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && return; sleep 0.1; done; echo "no '$2' in $1.log"; }
 start upf; wait_for upf "UPF serving N4"
-for nf in nrf udr udm ausf smf; do start $nf; sleep 0.4; done
+for nf in nrf udr udm ausf pcf smf; do start $nf; sleep 0.4; done
 wait_for smf "PFCP association set up"
 start amf; wait_for amf "AMF serving N2"; sleep 1
 ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
@@ -130,6 +130,7 @@ sleep 2
 
 if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_UPDATED -eq 0 ] && [ $PING_MOVED -eq 0 ] \
    && strip "$RUN/amf.log" | grep -q "registration_type=2" \
+   && strip "$RUN/amf.log" | grep -q "AM policy from the PCF" && strip "$RUN/smf.log" | grep -q "SM policy from the PCF" \
    && strip "$RUN/amf.log" | grep -q "registration updated" && strip "$RUN/amf.log" | grep -q "paging" \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then

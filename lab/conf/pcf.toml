@@ -1,0 +1,10 @@
+[sbi]
+bind = "127.0.0.1:7783"
+
+[nrf]
+api-root = "http://127.0.0.1:7777"
+
+# The subscription's Session-AMBR and default QoS are authorised as they
+# are; [[sm-policies]] rules would limit them. The RFSP index goes to the gNB.
+[am-policy]
+rfsp = 1

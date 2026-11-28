@@ -25,9 +25,38 @@ pub fn parse(s: &str) -> Option<u64> {
     Some(bps)
 }
 
+/// A bit rate in bit/s as TS 29.571 writes it, in the largest unit that
+/// keeps it exact, such as `100 Mbps`.
+pub fn format(bps: u64) -> String {
+    let units = [
+        (1_000_000_000_000, "Tbps"),
+        (1_000_000_000, "Gbps"),
+        (1_000_000, "Mbps"),
+        (1_000, "Kbps"),
+    ];
+    for (scale, unit) in units {
+        if bps >= scale && bps.is_multiple_of(scale) {
+            return format!("{} {unit}", bps / scale);
+        }
+    }
+    format!("{bps} bps")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{format, parse};
+
+    #[test]
+    fn formatted_bit_rates() {
+        assert_eq!(format(1_000_000_000), "1 Gbps");
+        assert_eq!(format(1_500_000), "1500 Kbps");
+        assert_eq!(format(64_000), "64 Kbps");
+        assert_eq!(format(250), "250 bps");
+        assert_eq!(format(0), "0 bps");
+        for bps in [1, 999, 1_000, 123_456_000, 5_000_000_000_000] {
+            assert_eq!(parse(&format(bps)), Some(bps));
+        }
+    }
 
     #[test]
     fn bit_rates() {

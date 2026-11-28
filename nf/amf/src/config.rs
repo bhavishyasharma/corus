@@ -26,6 +26,7 @@ pub struct Config {
     pub ausf: AusfConfig,
     pub smf: SmfConfig,
     pub udm: UdmConfig,
+    pub pcf: PcfConfig,
     pub security: SecurityConfig,
     pub timers: TimerConfig,
 }
@@ -44,6 +45,7 @@ impl Default for Config {
             ausf: AusfConfig::default(),
             smf: SmfConfig::default(),
             udm: UdmConfig::default(),
+            pcf: PcfConfig::default(),
             security: SecurityConfig::default(),
             timers: TimerConfig::default(),
         }
@@ -145,6 +147,14 @@ pub struct AusfConfig {
 pub struct UdmConfig {
     /// A fixed UDM apiRoot, for subscription data. If unset, the UDM is
     /// discovered through the NRF.
+    pub api_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PcfConfig {
+    /// A fixed PCF apiRoot, for AM policy. If unset, the PCF is discovered
+    /// through the NRF; without either, the subscription applies as is.
     pub api_root: Option<String>,
 }
 

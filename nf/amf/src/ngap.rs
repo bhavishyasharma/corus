@@ -157,6 +157,8 @@ pub struct InitialContextSetup<'a> {
     pub sessions: Vec<(u8, SNssai, Vec<u8>)>,
     /// UE-AMBR (uplink, downlink) in bit/s, sent with sessions.
     pub ue_ambr: (u64, u64),
+    /// RAT/Frequency Selection Priority index, from the PCF.
+    pub rfsp: Option<u16>,
 }
 
 impl std::fmt::Debug for InitialContextSetup<'_> {
@@ -213,6 +215,13 @@ pub fn initial_context_setup_request(config: &Config, ics: InitialContextSetup<'
             (ID_PDU_SESSION_RESOURCE_SETUP_LIST_CXT_REQ, REJECT, Id_PDUSessionResourceSetupListCxtReq(PDUSessionResourceSetupListCxtReq(items))),
         );
         ies.0.extend(more.0);
+    }
+    if let Some(rfsp) = ics.rfsp {
+        ies.0.push(InitialContextSetupRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_INDEX_TO_RFSP),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_IndexToRFSP(IndexToRFSP(rfsp)),
+        });
     }
     initiating(
         ID_INITIAL_CONTEXT_SETUP,

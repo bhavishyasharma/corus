@@ -43,6 +43,8 @@ pub struct Core {
     /// With [`Core::start_with_smf`]: the SMF and the simulated UPF.
     pub smf: Option<Arc<corus_smf::Smf>>,
     pub upf: Option<FakeUpf>,
+    /// With [`Core::start_with_pcf`]: the PCF.
+    pub pcf: Option<Arc<corus_pcf::Pcf>>,
     pub _stops: Vec<oneshot::Sender<()>>,
 }
 
@@ -62,20 +64,25 @@ pub async fn listener() -> (TcpListener, String) {
 
 impl Core {
     pub async fn start(sqn: &str, t3560: u64) -> Self {
-        Core::start_full(sqn, t3560, false, default_profile()).await
+        Core::start_full(sqn, t3560, false, default_profile(), None).await
     }
 
     /// Also an SMF, with a simulated UPF on N4.
     pub async fn start_with_smf() -> Self {
-        Core::start_full("000000000000", 6, true, default_profile()).await
+        Core::start_full("000000000000", 6, true, default_profile(), None).await
     }
 
     /// With the subscriber subscribed to `profile`.
     pub async fn start_with_profile(profile: Profile) -> Self {
-        Core::start_full("000000000000", 6, true, profile).await
+        Core::start_full("000000000000", 6, true, profile, None).await
     }
 
-    async fn start_full(sqn: &str, t3560: u64, with_smf: bool, profile: Profile) -> Self {
+    /// An SMF and a PCF configured with `pcf` (TOML).
+    pub async fn start_with_pcf(pcf: &str) -> Self {
+        Core::start_full("000000000000", 6, true, default_profile(), Some(pcf)).await
+    }
+
+    async fn start_full(sqn: &str, t3560: u64, with_smf: bool, profile: Profile, pcf: Option<&str>) -> Self {
         let mut stops = Vec::new();
         let (l, nrf_root) = listener().await;
         tokio::spawn(corus_nrf::serve(l, corus_nrf::Config::default(), stopper(&mut stops)));
@@ -118,14 +125,29 @@ impl Core {
             ..Default::default()
         };
         tokio::spawn(corus_ausf::serve(l, ausf, stopper(&mut stops)));
+        let mut pcf_state = None;
+        if let Some(pcf) = pcf {
+            let (l, _) = listener().await;
+            let mut config = corus_pcf::Config::from_toml(pcf).unwrap();
+            config.nrf = Some(nrf.clone());
+            let (started, state) = oneshot::channel();
+            tokio::spawn(corus_pcf::serve_with(l, config, stopper(&mut stops), move |p| {
+                let _ = started.send(p);
+            }));
+            pcf_state = Some(state.await.unwrap());
+        }
 
-        // Wait until the UDR, UDM and AUSF are discoverable.
+        // Wait until the UDR, UDM and AUSF (and PCF) are discoverable.
         let client = NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &nrf_root);
-        for (target, requester, service) in [
+        let mut wanted = vec![
             ("UDR", "UDM", "nudr-dr"),
             ("UDM", "AUSF", "nudm-ueau"),
             ("AUSF", "AMF", "nausf-auth"),
-        ] {
+        ];
+        if pcf.is_some() {
+            wanted.push(("PCF", "AMF", "npcf-am-policy-control"));
+        }
+        for (target, requester, service) in wanted {
             for _ in 0..100 {
                 if client
                     .discover_api_root(target, requester, service)
@@ -192,6 +214,7 @@ impl Core {
             associations,
             smf,
             upf,
+            pcf: pcf_state,
             _stops: stops,
         }
     }
@@ -215,6 +238,7 @@ impl Core {
         Gnb {
             to_amf,
             from_amf,
+            last_rfsp: None,
             gnb_id,
         }
     }
@@ -419,6 +443,8 @@ pub fn initiating(code: u8, value: InitiatingMessageValue) -> NGAP_PDU {
 pub struct Gnb {
     pub to_amf: mpsc::Sender<Vec<u8>>,
     pub from_amf: mpsc::Receiver<N2Out>,
+    /// The Index to RFSP of the last INITIAL CONTEXT SETUP REQUEST.
+    pub last_rfsp: Option<u16>,
     /// The 22-bit gNB ID it sets up with.
     pub gnb_id: u32,
 }
@@ -590,6 +616,7 @@ impl Gnb {
                 ..
             }) => {
                 use InitialContextSetupRequestProtocolIEs_EntryValue as V;
+                self.last_rfsp = find_ie!(m.protocol_i_es, V::Id_IndexToRFSP).map(|r| r.0);
                 Downlink {
                     amf_ue_ngap_id: find_ie!(m.protocol_i_es, V::Id_AMF_UE_NGAP_ID).unwrap().0,
                     nas: find_ie!(m.protocol_i_es, V::Id_NAS_PDU).unwrap().0.clone(),

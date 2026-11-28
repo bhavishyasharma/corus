@@ -415,6 +415,7 @@ impl Ue {
                 nas,
                 sessions: setup,
                 ue_ambr,
+                rfsp: self.rfsp(),
             },
         );
         self.send_ngap(&pdu).await?;
