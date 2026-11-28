@@ -96,8 +96,10 @@ impl Resource {
 /// The provisionable resources.
 #[derive(Debug)]
 pub struct Catalogue {
-    /// TS 29.505's `info.version`, such as `2.4.2`.
-    pub version: String,
+    /// The specification the models come from, such as
+    /// `3GPP TS 29.505 V19.5.0` (from the file's `externalDocs`; its
+    /// `info.version` is `-`).
+    pub spec: String,
     pub resources: BTreeMap<String, Resource>,
 }
 
@@ -108,7 +110,12 @@ impl Catalogue {
             docs: HashMap::new(),
         };
         let root = loader.doc(ROOT)?.clone();
-        let version = root["info"]["version"].as_str().unwrap_or_default().to_string();
+        let spec = root["externalDocs"]["description"]
+            .as_str()
+            .and_then(|d| d.split(';').next())
+            .unwrap_or("3GPP TS 29.505")
+            .trim()
+            .to_string();
         let available = models(&root);
         let mut resources = BTreeMap::new();
         for name in names {
@@ -134,7 +141,7 @@ impl Catalogue {
                 },
             );
         }
-        Ok(Catalogue { version, resources })
+        Ok(Catalogue { spec, resources })
     }
 
     pub fn get(&self, name: &str) -> Option<&Resource> {
@@ -334,7 +341,7 @@ mod tests {
     #[test]
     fn loads_the_served_resources() {
         let c = Catalogue::load(Source::Embedded, &served()).unwrap();
-        assert!(!c.version.is_empty());
+        assert!(c.spec.starts_with("3GPP TS 29.505 V19."), "{}", c.spec);
         let auth = c.get("authentication-subscription").unwrap();
         assert!(auth.model.ends_with("#/components/schemas/AuthenticationSubscription"));
         let def = &auth.schema["$defs"]["TS29505_Subscription_Data.AuthenticationSubscription"];

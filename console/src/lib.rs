@@ -52,7 +52,7 @@ impl Console {
         };
         let catalogue = Catalogue::load(source, &config.resources).context("loading the TS 29.505 data models")?;
         tracing::info!(
-            ts29505 = %catalogue.version,
+            spec = %catalogue.spec,
             resources = ?catalogue.resources.keys().collect::<Vec<_>>(),
             "data models loaded"
         );

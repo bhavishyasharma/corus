@@ -1,0 +1,6 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+# Deep component trees need more than wasm-ld's default 1 MiB stack.
+rustflags = ["-C", "link-arg=-zstack-size=8388608"]

@@ -1,0 +1,35 @@
+# cargo-deny configuration for the web GUI, which is outside the workspace:
+# the root policy, for the wasm32 build only. Run
+# `cargo deny --manifest-path console/gui/Cargo.toml check licenses`.
+#
+# corus is offered under AGPL-3.0-only and under commercial licences (see
+# COMMERCIAL.md). Every dependency must therefore allow use in proprietary
+# software: no GPL, LGPL-only or AGPL dependencies. See docs/adr/0003-licensing.md.
+
+[graph]
+targets = ["wasm32-unknown-unknown"]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.93
+# Permissive licences, plus MPL-2.0 (file-level copyleft: MPL files stay
+# under MPL, the rest of the program does not). 0BSD and CC0-1.0 are
+# public-domain equivalents; the web GUI's dependencies use them.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[licenses.private]
+# The workspace's own crates are AGPL-3.0-only and unpublished.
+ignore = true

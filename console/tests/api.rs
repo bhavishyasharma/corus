@@ -119,7 +119,7 @@ async fn resources_and_schemas() {
             "smf-selection-subscription-data"
         ]
     );
-    assert!(!body["ts29505Version"].as_str().unwrap().is_empty());
+    assert!(body["spec"].as_str().unwrap().starts_with("3GPP TS 29.505"));
     let (status, schema) = api.get("/resources/am-data/schema").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(schema["$schema"], "https://json-schema.org/draft/2020-12/schema");

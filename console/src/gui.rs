@@ -1,5 +1,6 @@
 //! The web GUI's static files, with `index.html` for any other path that
-//! has no file extension (client-side routes).
+//! has no file extension (client-side routes). A file with a `.gz` copy
+//! beside it is sent compressed to clients that accept gzip.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use corus_sbi::SbiError;
-use http::{StatusCode, Uri, header};
+use http::{HeaderMap, StatusCode, Uri, header};
 
 use crate::Console;
 
@@ -31,7 +32,7 @@ fn not_found(uri: &Uri) -> Response {
     SbiError::without_cause(StatusCode::NOT_FOUND, format!("nothing at {}", uri.path())).into_response()
 }
 
-pub async fn serve(State(console): State<Arc<Console>>, uri: Uri) -> Response {
+pub async fn serve(State(console): State<Arc<Console>>, uri: Uri, headers: HeaderMap) -> Response {
     let Some(dir) = &console.gui_dir else {
         return not_found(&uri);
     };
@@ -49,8 +50,34 @@ pub async fn serve(State(console): State<Arc<Console>>, uri: Uri) -> Response {
     if relative.as_os_str().is_empty() || (relative.extension().is_none() && !path.is_file()) {
         path = dir.join("index.html");
     }
+    let gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|e| e.trim().split(';').next() == Some("gzip")));
+    if gzip {
+        let mut gz = path.clone().into_os_string();
+        gz.push(".gz");
+        if let Ok(body) = tokio::fs::read(&gz).await {
+            return (
+                [
+                    (header::CONTENT_TYPE, content_type(&path)),
+                    (header::CONTENT_ENCODING, "gzip"),
+                    (header::VARY, "accept-encoding"),
+                ],
+                body,
+            )
+                .into_response();
+        }
+    }
     match tokio::fs::read(&path).await {
-        Ok(body) => ([(header::CONTENT_TYPE, content_type(&path))], body).into_response(),
+        Ok(body) => (
+            [
+                (header::CONTENT_TYPE, content_type(&path)),
+                (header::VARY, "accept-encoding"),
+            ],
+            body,
+        )
+            .into_response(),
         Err(_) => not_found(&uri),
     }
 }

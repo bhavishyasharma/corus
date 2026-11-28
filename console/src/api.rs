@@ -110,7 +110,7 @@ async fn resources(State(console): State<Arc<Console>>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({ "ts29505Version": console.catalogue.version, "resources": list }))
+    Json(json!({ "spec": console.catalogue.spec, "resources": list }))
 }
 
 async fn schema(State(console): State<Arc<Console>>, Path(name): Path<String>) -> Result<Json<Value>, SbiError> {

@@ -44,6 +44,13 @@ specifications define, with no extra methods, paths or ports.
   their SHA-256. Without operators the console must bind a loopback
   address. TLS is terminated by a proxy in front of the console.
 
+- The web GUI (`console/gui`) is a gpui-kit application compiled to
+  WebAssembly, web only, served by the console from `gui-dir` and calling
+  its API on the same origin. gpui-kit's web target needs nightly Rust, so
+  the GUI is its own crate outside the workspace, pinned to the nightly
+  gpui-kit uses, and built by `console/gui/build.sh`. It keeps the
+  operator's token in memory only.
+
 ## Consequences
 
 - Operator systems integrate against the console's API, which is corus's
@@ -52,3 +59,6 @@ specifications define, with no extra methods, paths or ports.
   change together through `corus-subscriber-store`.
 - A subscriber created through the console is written as several
   documents, not in one transaction.
+- The GUI downloads about 4 MiB (gzip) of WebAssembly, and paints into a
+  canvas: browser accessibility, find-in-page and form autofill do not
+  apply. gpui-kit calls its web target showcase-only.
