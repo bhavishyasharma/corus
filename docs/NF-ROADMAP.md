@@ -1,0 +1,196 @@
+# Network functions still to build
+
+corus has working NRF, AMF, SMF, UPF, AUSF, UDM and UDR. This is the list of
+the other 5GC network functions (TS 23.501 §4.2, §6.2), in the order we
+intend to build them, one at a time. Each entry names its main services and
+what it changes in the NFs corus already has.
+
+When an NF lands, move it to "Done" with the commit, and update
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Order
+
+| # | NF | Specs | Status |
+|---|----|-------|--------|
+| 1 | PCF | TS 23.503, 29.512, 29.507, 29.519 | in progress |
+| 2 | NSSF | TS 29.531 | |
+| 3 | CHF | TS 32.290, 32.291 | |
+| 4 | SMSF | TS 23.502 §4.13, 29.540 | |
+| 5 | 5G-EIR | TS 29.511 | |
+| 6 | BSF | TS 29.521 | |
+| 7 | UDSF | TS 29.598 | |
+| 8 | SCP | TS 23.501 §6.2.19, 29.500 | |
+| 9 | NEF | TS 23.502 §4.15, 29.522, 29.591 | |
+| 10 | NSACF | TS 29.536 | |
+| 11 | NSSAAF | TS 29.526 | |
+| 12 | UCMF | TS 29.673, 29.675 | |
+| 13 | NWDAF | TS 23.288, 29.520 | |
+| 14 | DCCF, MFAF, ADRF | TS 23.288, 29.574, 29.576, 29.575 | |
+| 15 | LMF | TS 23.273, 29.572 | |
+| 16 | GMLC | TS 23.273, 29.515 | |
+| 17 | SEPP | TS 29.573, 33.501 §13 | |
+| 18 | N3IWF | TS 23.502 §4.12, 24.502 | |
+| 19 | TNGF, TWIF | TS 23.502 §4.12a, 4.12b | |
+| 20 | W-AGF | TS 23.316 | |
+| 21 | AAnF | TS 33.535, 29.535 | |
+| 22 | EASDF | TS 23.548, 29.556 | |
+| 23 | MB-SMF, MB-UPF | TS 23.247, 29.532 | |
+| 24 | TSCTSF | TS 23.501 §5.27, 29.565 | |
+| 25 | ProSe NFs (5G DDNMF and others) | TS 23.304 | |
+
+## Policy, slicing and charging
+
+### 1. PCF: Policy Control Function
+
+- **Services:** Npcf_SMPolicyControl (SM policy for each PDU session: the
+  authorised Session-AMBR, default QoS and PCC rules) and
+  Npcf_AMPolicyControl (access and mobility policy: service area
+  restrictions, RFSP). Npcf_UEPolicyControl (URSP) later.
+- **Data:** policy data from the UDR (Nudr_DR policy-data, TS 29.519).
+- **Changes elsewhere:** the SMF asks the PCF for each session's policy
+  instead of using the subscription as is; the AMF opens an AM policy
+  association at registration. Both find the PCF through the NRF.
+- **Today:** `nf/pcf` is a placeholder.
+
+### 2. NSSF: Network Slice Selection Function
+
+- **Services:** Nnssf_NSSelection (Allowed NSSAI and the AMF set for a
+  UE's requested slices) and Nnssf_NSSAIAvailability (which slices each TA
+  supports).
+- **Changes elsewhere:** the AMF asks the NSSF during registration instead
+  of using its own slice config.
+- **Today:** `nf/nssf` is a placeholder.
+
+### 3. CHF: Charging Function
+
+- **Services:** Nchf_ConvergedCharging (charging data from the SMF: the
+  usage the UPF reports), Nchf_SpendingLimitControl (for the PCF).
+- **Changes elsewhere:** the SMF opens a charging session per PDU session
+  and sends its usage reports.
+
+### 4. SMSF: SMS Function
+
+- **Services:** Nsmsf_SMService (SMS over NAS).
+- **Changes elsewhere:** the AMF activates SMS at registration and carries
+  SMS payload containers in UL/DL NAS transport; the UDM serves SMS
+  subscription data.
+
+### 5. 5G-EIR: Equipment Identity Register
+
+- **Services:** N5g-eir_EquipmentIdentityCheck.
+- **Changes elsewhere:** the AMF checks the UE's PEI (IMEI/IMEISV, from
+  security mode complete) at registration.
+
+### 6. BSF: Binding Support Function
+
+- **Services:** Nbsf_Management (which PCF holds a PDU session's policy,
+  for AFs and NEF).
+
+### 10. NSACF: Network Slice Admission Control Function
+
+- **Services:** Nnsacf_NSAC (the number of UEs and PDU sessions a slice
+  admits).
+- **Changes elsewhere:** the AMF and SMF ask it before admitting.
+
+### 11. NSSAAF: Network Slice-Specific Authentication and Authorisation
+
+- **Services:** Nnssaaf_NSSAA (EAP with an external AAA server for slices
+  that need it).
+
+## Services and exposure
+
+### 7. UDSF: Unstructured Data Storage Function
+
+- **Services:** Nudsf_DataRepository (shared storage of NF context), so
+  NFs such as the AMF and SMF can keep state outside the process and scale.
+
+### 9. NEF: Network Exposure Function
+
+- **Services:** Nnef_EventExposure, Nnef_PFDManagement, Nnef_TrafficInfluence
+  and others: northbound APIs for application functions.
+- **Changes elsewhere:** events from the AMF, SMF and UDM; AF requests to
+  the PCF.
+
+### 12. UCMF: UE radio Capability Management Function
+
+- **Services:** Nucmf_Provisioning, Nucmf_UECapabilityManagement (UE radio
+  capability IDs).
+
+## Signalling and roaming
+
+### 8. SCP: Service Communication Proxy
+
+- **Role:** routes SBI requests between NFs (indirect communication),
+  with discovery on their behalf.
+- **Changes elsewhere:** the SBI client can send through an SCP.
+
+### 17. SEPP: Security Edge Protection Proxy
+
+- **Role:** protects SBI between home and visited networks (N32), needed
+  for roaming.
+
+## Analytics
+
+### 13. NWDAF: Network Data Analytics Function
+
+- **Services:** Nnwdaf_AnalyticsInfo, Nnwdaf_EventsSubscription.
+- **Changes elsewhere:** event exposure from the AMF, SMF and others.
+
+### 14. DCCF, MFAF and ADRF
+
+- **Role:** data collection coordination, messaging and storage for
+  analytics.
+
+## Location
+
+### 15. LMF: Location Management Function
+
+- **Services:** Nlmf_Location (positioning, with the AMF and NG-RAN).
+
+### 16. GMLC: Gateway Mobile Location Centre
+
+- **Services:** Ngmlc_Location (location requests from outside the
+  network).
+
+## Other access types
+
+### 18. N3IWF: Non-3GPP InterWorking Function
+
+- **Role:** untrusted non-3GPP access (for example Wi-Fi) over IPsec, with
+  N2 and N3 to the core.
+
+### 19. TNGF and TWIF
+
+- **Role:** trusted non-3GPP access.
+
+### 20. W-AGF: Wireline Access Gateway Function
+
+- **Role:** fixed (wireline) access.
+
+## Specialised features
+
+### 21. AAnF: AKMA Anchor Function
+
+- **Role:** AKMA, letting applications reuse the UE's network
+  authentication.
+
+### 22. EASDF: Edge Application Server Discovery Function
+
+- **Role:** DNS handling for edge application server discovery.
+
+### 23. MB-SMF and MB-UPF
+
+- **Role:** multicast and broadcast services.
+
+### 24. TSCTSF: Time Sensitive Communication and Time Synchronisation Function
+
+- **Role:** time-sensitive communication and time synchronisation.
+
+### 25. ProSe NFs
+
+- **Role:** 5G DDNMF and the other ProSe functions, for direct
+  device-to-device services.
+
+## Done
+
+None yet.
