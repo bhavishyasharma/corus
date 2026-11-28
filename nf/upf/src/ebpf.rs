@@ -101,10 +101,9 @@ impl Datapath for Ebpf {
         rule.smac = self.n3.mac;
         let gnb = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
         if rule.gnb_ipv4 != 0 {
-            match neighbour(gnb, &self.n3.interface) {
+            match neighbour(gnb, &self.n3.interface).or_else(|| resolve_now(gnb, &self.n3.interface)) {
                 Some(mac) => rule.dmac = mac,
                 None => {
-                    prompt_arp(gnb);
                     // Until resolved the rule has no next hop, and the program drops.
                     lock(&self.unresolved).insert(ue_ipv4, rule);
                     rule.ifindex = 0;
@@ -157,6 +156,19 @@ fn spawn_resolver(
             }
         }
     });
+}
+
+/// Prompt ARP for `ip` and wait briefly for the answer, so the first
+/// downlink packets are not dropped (the gNB is normally on the N3 link).
+fn resolve_now(ip: Ipv4Addr, interface: &str) -> Option<[u8; 6]> {
+    prompt_arp(ip);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(10));
+        if let Some(mac) = neighbour(ip, interface) {
+            return Some(mac);
+        }
+    }
+    None
 }
 
 /// The MAC address of `ip` on `interface` in the kernel's neighbour table.

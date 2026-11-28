@@ -81,14 +81,21 @@ gtp = struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner), ul_teid, 0, 0, 0x85) +
 
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("10.200.0.2", 2152))
-s.settimeout(3)
-s.sendto(gtp, ("10.200.0.1", 2152))
-while True:
-    data, frm = s.recvfrom(2048)
-    flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
-    if mtype != 0xff:
-        continue  # an echo request from the UPF (ARP prompt)
-    break
+s.settimeout(1)
+data = None
+for attempt in range(3):  # as ping would, in case one is lost
+    s.sendto(gtp, ("10.200.0.1", 2152))
+    try:
+        while True:
+            data, frm = s.recvfrom(2048)
+            flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+            if mtype == 0xff:
+                break
+            # else an echo request from the UPF (its ARP prompt)
+        break
+    except socket.timeout:
+        print(f"no reply to attempt {attempt + 1}")
+assert data is not None, "no echo reply in 3 attempts"
 assert frm[0] == "10.200.0.1", frm
 assert teid == gnb_teid, hex(teid)
 assert flags & 0x04 and data[11] == 0x85, "PDU session container"
