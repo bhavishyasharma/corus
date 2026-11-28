@@ -18,8 +18,11 @@ aes = "0.8"
 anyhow = "1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "tracing"] }
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 hmac = "0.12"
+futures = "0.3"
+getrandom = "0.3"
 http = "1"
 json-patch = "4"
 reqwest = { version = "0.13.5", default-features = false, features = ["http2", "json"] }

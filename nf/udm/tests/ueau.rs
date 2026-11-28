@@ -1,0 +1,288 @@
+//! UE authentication against a running UDM and UDR over HTTP/2. The test
+//! plays the USIM to check the vectors the UDM generates.
+
+use corus_crypto::aka::{sqn_bytes, sqn_from_bytes};
+use corus_crypto::kdf;
+use corus_crypto::milenage::Milenage;
+use corus_sbi::client::{ClientError, SbiClient};
+use corus_udm::Config;
+use corus_udr::SubscriberStore;
+use corus_udr::store::Key;
+use http::StatusCode;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+const SUPI: &str = "imsi-001010000000001";
+const SUCI: &str = "suci-0-001-01-0000-0-0-0000000001";
+const SN: &str = "5G:mnc001.mcc001.3gppnetwork.org";
+const K: &str = "465b5ce8b199b49faa5f0a2ee238a6bc";
+const OPC: &str = "cd63cb71954a9f4e48a5994e37a02baf";
+
+struct Core {
+    ueau: String,
+    udr_root: String,
+    client: SbiClient,
+    store: SubscriberStore,
+    _stops: Vec<oneshot::Sender<()>>,
+}
+
+impl Core {
+    async fn start() -> Self {
+        let store = SubscriberStore::memory();
+
+        let udr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udr_root = format!("http://{}", udr_listener.local_addr().unwrap());
+        let (udr_stop, udr_stopped) = oneshot::channel();
+        tokio::spawn(corus_udr::serve(udr_listener, store.clone(), async {
+            let _ = udr_stopped.await;
+        }));
+
+        let mut core = Core {
+            ueau: String::new(),
+            udr_root,
+            client: SbiClient::new().unwrap(),
+            store,
+            _stops: vec![udr_stop],
+        };
+        core.ueau = core.start_udm().await;
+        core
+    }
+
+    /// Start a UDM on the shared UDR; returns its UEAU base URL.
+    async fn start_udm(&mut self) -> String {
+        let mut config = Config::default();
+        config.udr.api_root = self.udr_root.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ueau = format!("http://{}/nudm-ueau/v1", listener.local_addr().unwrap());
+        let (stop, stopped) = oneshot::channel();
+        tokio::spawn(corus_udm::serve(listener, config, async {
+            let _ = stopped.await;
+        }));
+        self._stops.push(stop);
+        ueau
+    }
+
+    async fn provision(&self, sqn: Option<&str>) {
+        let mut sub = json!({
+            "authenticationMethod": "5G_AKA",
+            "encPermanentKey": K,
+            "encOpcKey": OPC,
+            "authenticationManagementField": "8000",
+            "algorithmId": "milenage",
+        });
+        if let Some(sqn) = sqn {
+            sub["sequenceNumber"] = json!({ "sqnScheme": "NON_TIME_BASED", "sqn": sqn });
+        }
+        self.store
+            .put(&Key::new(SUPI, "authentication-subscription"), sub)
+            .await
+            .unwrap();
+    }
+
+    async fn stored_sqn(&self) -> u64 {
+        let sub = self
+            .store
+            .get(&Key::new(SUPI, "authentication-subscription"))
+            .await
+            .unwrap()
+            .unwrap();
+        u64::from_str_radix(sub["sequenceNumber"]["sqn"].as_str().unwrap(), 16).unwrap()
+    }
+
+    async fn generate(&self, supi_or_suci: &str, resync: Option<Value>) -> Result<Value, ClientError> {
+        self.generate_at(&self.ueau, supi_or_suci, resync).await
+    }
+
+    async fn generate_at(&self, ueau: &str, supi_or_suci: &str, resync: Option<Value>) -> Result<Value, ClientError> {
+        let mut request = json!({
+            "servingNetworkName": SN,
+            "ausfInstanceId": "4947a69a-f61b-4bc1-b9da-47c9c5d14b64",
+        });
+        if let Some(resync) = resync {
+            request["resynchronizationInfo"] = resync;
+        }
+        let url = format!("{ueau}/{supi_or_suci}/security-information/generate-auth-data");
+        Ok(self.client.post::<_, Value>(&url, &request).await?.body.unwrap())
+    }
+}
+
+fn h<const N: usize>(s: &str) -> [u8; N] {
+    hex::decode(s).unwrap().try_into().unwrap()
+}
+
+fn usim() -> Milenage {
+    Milenage::new(&h(K), &h(OPC))
+}
+
+/// What the USIM and ME do with a 5G HE AV's RAND and AUTN: check MAC-A and
+/// return SQN, RES* and K_AUSF (TS 33.102 §6.3.3, TS 33.501 §6.1.3.2).
+fn ue_side(av: &Value) -> (u64, String, String) {
+    let m = usim();
+    let rand: [u8; 16] = h(av["rand"].as_str().unwrap());
+    let autn: [u8; 16] = h(av["autn"].as_str().unwrap());
+    let out = m.f2345(&rand);
+    let sqn_xor_ak: [u8; 6] = autn[0..6].try_into().unwrap();
+    let sqn: [u8; 6] = std::array::from_fn(|i| sqn_xor_ak[i] ^ out.ak[i]);
+    let (xmac, _) = m.f1(&rand, &sqn, &autn[6..8].try_into().unwrap());
+    assert_eq!(xmac, autn[8..16], "MAC-A verifies");
+    assert_eq!(autn[6..8], [0x80, 0x00], "AMF from the subscription");
+    let res_star = kdf::res_star(&out.ck, &out.ik, SN, &rand, &out.res);
+    let kausf = kdf::kausf(&out.ck, &out.ik, SN, &sqn_xor_ak);
+    (sqn_from_bytes(&sqn), hex::encode(res_star), hex::encode(kausf))
+}
+
+fn problem(err: ClientError) -> corus_sbi::SbiError {
+    match err {
+        ClientError::Problem(p) => p,
+        other => panic!("expected a problem, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn generates_vectors_the_ue_accepts() {
+    let core = Core::start().await;
+    core.provision(Some("000000000020")).await;
+
+    let result = core.generate(SUCI, None).await.unwrap();
+    assert_eq!(result["authType"], "5G_AKA");
+    assert_eq!(result["supi"], SUPI);
+    let av = &result["authenticationVector"];
+    assert_eq!(av["avType"], "5G_HE_AKA");
+
+    let (sqn, res_star, kausf) = ue_side(av);
+    assert_eq!(sqn, 0x40, "SEQ incremented, IND 0");
+    assert_eq!(res_star, av["xresStar"].as_str().unwrap());
+    assert_eq!(kausf, av["kausf"].as_str().unwrap());
+    assert_eq!(core.stored_sqn().await, 0x40, "the UDR holds the SQN used");
+
+    // Each request uses a fresh RAND and the next SQN.
+    let again = core.generate(SUPI, None).await.unwrap();
+    assert_ne!(again["authenticationVector"]["rand"], av["rand"]);
+    assert_eq!(ue_side(&again["authenticationVector"]).0, 0x60);
+}
+
+#[tokio::test]
+async fn first_use_without_a_stored_sqn() {
+    let core = Core::start().await;
+    core.provision(None).await;
+    let result = core.generate(SUPI, None).await.unwrap();
+    assert_eq!(ue_side(&result["authenticationVector"]).0, 0x20);
+    assert_eq!(core.stored_sqn().await, 0x20);
+}
+
+#[tokio::test]
+async fn concurrent_requests_get_distinct_sqns() {
+    let core = Core::start().await;
+    core.provision(Some("000000000000")).await;
+    let requests = (0..10).map(|_| core.generate(SUPI, None));
+    let results = futures::future::join_all(requests).await;
+    let mut sqns: Vec<u64> = results
+        .iter()
+        .map(|r| ue_side(&r.as_ref().unwrap()["authenticationVector"]).0)
+        .collect();
+    sqns.sort();
+    sqns.dedup();
+    assert_eq!(sqns.len(), 10, "no SQN handed out twice");
+    assert_eq!(core.stored_sqn().await, 10 * 32);
+}
+
+/// Two UDMs on one UDR: the UDR's conditional update keeps SQNs unique.
+#[tokio::test]
+async fn concurrent_requests_through_two_udms_get_distinct_sqns() {
+    let mut core = Core::start().await;
+    let second = core.start_udm().await;
+    core.provision(Some("000000000000")).await;
+    let urls = [core.ueau.clone(), second];
+    let requests = (0..10).map(|i| core.generate_at(&urls[i % 2], SUPI, None));
+    let results = futures::future::join_all(requests).await;
+    let mut sqns: Vec<u64> = results
+        .iter()
+        .map(|r| ue_side(&r.as_ref().unwrap()["authenticationVector"]).0)
+        .collect();
+    sqns.sort();
+    sqns.dedup();
+    assert_eq!(sqns.len(), 10, "no SQN handed out twice");
+    assert_eq!(core.stored_sqn().await, 10 * 32);
+}
+
+#[tokio::test]
+async fn resynchronisation() {
+    let core = Core::start().await;
+    core.provision(Some("000000000020")).await;
+    let first = core.generate(SUPI, None).await.unwrap();
+    let rand: [u8; 16] = h(first["authenticationVector"]["rand"].as_str().unwrap());
+
+    // The USIM is ahead (SQN_MS = 0x1000) and rejects the vector with AUTS.
+    let m = usim();
+    let sqn_ms = sqn_bytes(0x1000);
+    let ak_star = m.f5_star(&rand);
+    let (_, mac_s) = m.f1(&rand, &sqn_ms, &[0, 0]);
+    let mut auts = [0u8; 14];
+    for i in 0..6 {
+        auts[i] = sqn_ms[i] ^ ak_star[i];
+    }
+    auts[6..].copy_from_slice(&mac_s);
+    let resync = json!({ "rand": hex::encode(rand), "auts": hex::encode(auts) });
+
+    let result = core.generate(SUPI, Some(resync)).await.unwrap();
+    assert_eq!(ue_side(&result["authenticationVector"]).0, 0x1020);
+    assert_eq!(core.stored_sqn().await, 0x1020);
+
+    // A forged AUTS is rejected.
+    auts[13] ^= 1;
+    let forged = json!({ "rand": hex::encode(rand), "auts": hex::encode(auts) });
+    let err = problem(core.generate(SUPI, Some(forged)).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    assert_eq!(err.cause(), Some("AUTHENTICATION_REJECTED"));
+    assert_eq!(core.stored_sqn().await, 0x1020, "SQN untouched");
+}
+
+#[tokio::test]
+async fn errors() {
+    let core = Core::start().await;
+    let err = problem(core.generate(SUPI, None).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    assert_eq!(err.cause(), Some("USER_NOT_FOUND"));
+
+    let err = problem(
+        core.generate("suci-0-001-01-0000-1-1-abcdef0123", None)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(err.cause(), Some("UNSUPPORTED_PROTECTION_SCHEME"));
+}
+
+#[tokio::test]
+async fn auth_events_are_recorded_and_removed() {
+    let core = Core::start().await;
+    let event = json!({
+        "nfInstanceId": "4947a69a-f61b-4bc1-b9da-47c9c5d14b64",
+        "success": true,
+        "timeStamp": "2026-11-27T10:00:00Z",
+        "authType": "5G_AKA",
+        "servingNetworkName": SN,
+    });
+    let created = core
+        .client
+        .post::<_, Value>(&format!("{}/{SUPI}/auth-events", core.ueau), &event)
+        .await
+        .unwrap();
+    assert_eq!(created.status, StatusCode::CREATED);
+    let location = created.headers["location"].to_str().unwrap().to_string();
+    assert!(location.contains(&format!("/nudm-ueau/v1/{SUPI}/auth-events/")));
+    let status_key = Key::new(SUPI, "authentication-status");
+    assert_eq!(core.store.get(&status_key).await.unwrap().unwrap()["success"], true);
+
+    let mut removal = event.clone();
+    removal["authRemovalInd"] = json!(true);
+    let id = location.rsplit('/').next().unwrap();
+    let removed = core
+        .client
+        .put::<_, Value>(&format!("{}/{SUPI}/auth-events/{id}", core.ueau), &removal)
+        .await
+        .unwrap();
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert!(core.store.get(&status_key).await.unwrap().is_none());
+}

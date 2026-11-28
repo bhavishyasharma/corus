@@ -14,3 +14,24 @@ workspace = true
 [[bin]]
 name = "corus-udm"
 path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+corus-crypto.workspace = true
+corus-sbi.workspace = true
+corus-sbi-models.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+corus-udr = { path = "../udr" }
+futures.workspace = true
