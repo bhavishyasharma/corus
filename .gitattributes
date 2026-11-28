@@ -5,3 +5,4 @@ specs/5g-apis/** linguist-vendored=true
 specs/ngap/** linguist-vendored=true
 crates/ngap/src/generated.rs linguist-generated=true
 crates/nas/src/ie_tables.rs linguist-generated=true
+crates/pfcp/src/types.rs linguist-generated=true

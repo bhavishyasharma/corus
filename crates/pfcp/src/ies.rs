@@ -1,0 +1,449 @@
+//! Values of the IEs the SMF and UPF use (TS 29.244 §8.2). Each type
+//! converts to and from an [`Ie`].
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use crate::types::ie as t;
+use crate::{Error, Ie};
+
+/// Cause values (TS 29.244 §8.2.1).
+pub mod cause {
+    pub const REQUEST_ACCEPTED: u8 = 1;
+    pub const MORE_USAGE_REPORT_TO_SEND: u8 = 2;
+    pub const REQUEST_PARTIALLY_ACCEPTED: u8 = 3;
+    pub const REQUEST_REJECTED: u8 = 64;
+    pub const SESSION_CONTEXT_NOT_FOUND: u8 = 65;
+    pub const MANDATORY_IE_MISSING: u8 = 66;
+    pub const CONDITIONAL_IE_MISSING: u8 = 67;
+    pub const INVALID_LENGTH: u8 = 68;
+    pub const MANDATORY_IE_INCORRECT: u8 = 69;
+    pub const INVALID_FORWARDING_POLICY: u8 = 70;
+    pub const INVALID_F_TEID_ALLOCATION_OPTION: u8 = 71;
+    pub const NO_ESTABLISHED_PFCP_ASSOCIATION: u8 = 72;
+    pub const RULE_CREATION_MODIFICATION_FAILURE: u8 = 73;
+    pub const PFCP_ENTITY_IN_CONGESTION: u8 = 74;
+    pub const NO_RESOURCES_AVAILABLE: u8 = 75;
+    pub const SERVICE_NOT_SUPPORTED: u8 = 76;
+    pub const SYSTEM_FAILURE: u8 = 77;
+}
+
+/// Source and Destination Interface values (TS 29.244 §8.2.2, §8.2.24).
+pub mod interface {
+    pub const ACCESS: u8 = 0;
+    pub const CORE: u8 = 1;
+    pub const N6_LAN: u8 = 2;
+    pub const CP_FUNCTION: u8 = 3;
+    pub const VN_INTERNAL: u8 = 4;
+}
+
+/// Outer Header Removal descriptions (TS 29.244 §8.2.64).
+pub mod outer_header_removal {
+    pub const GTPU_UDP_IPV4: u8 = 0;
+    pub const GTPU_UDP_IPV6: u8 = 1;
+    pub const UDP_IPV4: u8 = 2;
+    pub const UDP_IPV6: u8 = 3;
+    pub const IPV4: u8 = 4;
+    pub const IPV6: u8 = 5;
+    pub const GTPU_UDP_IP: u8 = 6;
+}
+
+/// Apply Action flags (TS 29.244 §8.2.26): octet 5 in the low byte, octet 6
+/// in the high byte.
+pub mod apply_action {
+    pub const DROP: u16 = 0x0001;
+    pub const FORW: u16 = 0x0002;
+    pub const BUFF: u16 = 0x0004;
+    pub const NOCP: u16 = 0x0008;
+    pub const DUPL: u16 = 0x0010;
+}
+
+fn fixed<const N: usize>(ie: &Ie) -> Result<[u8; N], Error> {
+    ie.octets()
+        .and_then(|o| o.get(..N))
+        .and_then(|o| o.try_into().ok())
+        .ok_or(Error::Invalid("IE too short"))
+}
+
+/// An IE holding one unsigned integer of `N` octets, big-endian.
+pub fn uint(ty: u16, value: u64, octets: usize) -> Ie {
+    Ie::new(ty, value.to_be_bytes()[8 - octets..].to_vec())
+}
+
+/// Read an unsigned integer IE of any length up to 8 octets.
+pub fn read_uint(ie: &Ie) -> Result<u64, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    if o.is_empty() || o.len() > 8 {
+        return Err(Error::Invalid("integer IE length"));
+    }
+    Ok(o.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b)))
+}
+
+pub fn cause(value: u8) -> Ie {
+    Ie::new(t::CAUSE, vec![value])
+}
+
+pub fn pdr_id(id: u16) -> Ie {
+    uint(t::PDR_ID, id.into(), 2)
+}
+
+pub fn far_id(id: u32) -> Ie {
+    uint(t::FAR_ID, id.into(), 4)
+}
+
+pub fn qer_id(id: u32) -> Ie {
+    uint(t::QER_ID, id.into(), 4)
+}
+
+pub fn precedence(p: u32) -> Ie {
+    uint(t::PRECEDENCE, p.into(), 4)
+}
+
+pub fn source_interface(i: u8) -> Ie {
+    Ie::new(t::SOURCE_INTERFACE, vec![i & 0x0f])
+}
+
+pub fn destination_interface(i: u8) -> Ie {
+    Ie::new(t::DESTINATION_INTERFACE, vec![i & 0x0f])
+}
+
+pub fn outer_header_removal(description: u8) -> Ie {
+    Ie::new(t::OUTER_HEADER_REMOVAL, vec![description])
+}
+
+pub fn apply_action(flags: u16) -> Ie {
+    Ie::new(t::APPLY_ACTION, vec![flags as u8, (flags >> 8) as u8])
+}
+
+pub fn read_apply_action(ie: &Ie) -> Result<u16, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    match o {
+        [a] => Ok(u16::from(*a)),
+        [a, b, ..] => Ok(u16::from(*a) | u16::from(*b) << 8),
+        [] => Err(Error::Invalid("empty Apply Action")),
+    }
+}
+
+pub fn qfi(q: u8) -> Ie {
+    Ie::new(t::QFI, vec![q & 0x3f])
+}
+
+/// Network Instance (TS 29.244 §8.2.4): an octet string, here the DNN.
+pub fn network_instance(name: &str) -> Ie {
+    Ie::new(t::NETWORK_INSTANCE, name.as_bytes().to_vec())
+}
+
+/// Recovery Time Stamp (TS 29.244 §8.2.65): seconds since 1900 (NTP).
+pub fn recovery_time_stamp(ntp_seconds: u32) -> Ie {
+    uint(t::RECOVERY_TIME_STAMP, ntp_seconds.into(), 4)
+}
+
+/// The current time as NTP seconds (since 1900-01-01).
+pub fn ntp_now() -> u32 {
+    const UNIX_TO_NTP: u64 = 2_208_988_800;
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (unix + UNIX_TO_NTP) as u32
+}
+
+/// Node ID (TS 29.244 §8.2.38).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeId {
+    Ipv4(Ipv4Addr),
+    Ipv6(Ipv6Addr),
+    /// Encoded as DNS labels.
+    Fqdn(String),
+}
+
+impl NodeId {
+    pub fn to_ie(&self) -> Ie {
+        let mut v = Vec::new();
+        match self {
+            NodeId::Ipv4(a) => {
+                v.push(0);
+                v.extend_from_slice(&a.octets());
+            }
+            NodeId::Ipv6(a) => {
+                v.push(1);
+                v.extend_from_slice(&a.octets());
+            }
+            NodeId::Fqdn(name) => {
+                v.push(2);
+                for label in name.split('.').filter(|l| !l.is_empty()) {
+                    v.push(label.len() as u8);
+                    v.extend_from_slice(label.as_bytes());
+                }
+            }
+        }
+        Ie::new(t::NODE_ID, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let (&kind, rest) = o.split_first().ok_or(Error::Invalid("empty Node ID"))?;
+        Ok(match kind & 0x0f {
+            0 => NodeId::Ipv4(
+                <[u8; 4]>::try_from(rest.get(..4).ok_or(Error::Truncated)?)
+                    .expect("4")
+                    .into(),
+            ),
+            1 => NodeId::Ipv6(
+                <[u8; 16]>::try_from(rest.get(..16).ok_or(Error::Truncated)?)
+                    .expect("16")
+                    .into(),
+            ),
+            2 => {
+                let mut labels = Vec::new();
+                let mut r = rest;
+                while let Some((&n, tail)) = r.split_first() {
+                    let label = tail.get(..usize::from(n)).ok_or(Error::Truncated)?;
+                    labels.push(String::from_utf8_lossy(label).into_owned());
+                    r = &tail[usize::from(n)..];
+                }
+                NodeId::Fqdn(labels.join("."))
+            }
+            _ => return Err(Error::Invalid("Node ID type")),
+        })
+    }
+}
+
+/// F-SEID (TS 29.244 §8.2.37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FSeid {
+    pub seid: u64,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl FSeid {
+    pub fn to_ie(&self) -> Ie {
+        let mut v = vec![u8::from(self.ipv6.is_some()) | u8::from(self.ipv4.is_some()) << 1];
+        v.extend_from_slice(&self.seid.to_be_bytes());
+        if let Some(a) = self.ipv4 {
+            v.extend_from_slice(&a.octets());
+        }
+        if let Some(a) = self.ipv6 {
+            v.extend_from_slice(&a.octets());
+        }
+        Ie::new(t::F_SEID, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        let seid = u64::from_be_bytes(o.get(1..9).ok_or(Error::Truncated)?.try_into().expect("8"));
+        let mut at = 9;
+        let mut take = |n: usize| -> Result<&[u8], Error> {
+            let s = o.get(at..at + n).ok_or(Error::Truncated)?;
+            at += n;
+            Ok(s)
+        };
+        let ipv4 = if flags & 0x02 != 0 {
+            Some(<[u8; 4]>::try_from(take(4)?).expect("4").into())
+        } else {
+            None
+        };
+        let ipv6 = if flags & 0x01 != 0 {
+            Some(<[u8; 16]>::try_from(take(16)?).expect("16").into())
+        } else {
+            None
+        };
+        Ok(FSeid { seid, ipv4, ipv6 })
+    }
+}
+
+/// F-TEID (TS 29.244 §8.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FTeid {
+    /// A TEID with its address(es).
+    Assigned {
+        teid: u32,
+        ipv4: Option<Ipv4Addr>,
+        ipv6: Option<Ipv6Addr>,
+    },
+    /// CH: the UP function assigns it, with an IPv4 and/or IPv6 address;
+    /// with `choose_id`, the same one to all PDRs with that ID (CHID).
+    Choose {
+        ipv4: bool,
+        ipv6: bool,
+        choose_id: Option<u8>,
+    },
+}
+
+impl FTeid {
+    pub fn to_ie(&self) -> Ie {
+        let mut v = Vec::new();
+        match *self {
+            FTeid::Assigned { teid, ipv4, ipv6 } => {
+                v.push(u8::from(ipv4.is_some()) | u8::from(ipv6.is_some()) << 1);
+                v.extend_from_slice(&teid.to_be_bytes());
+                if let Some(a) = ipv4 {
+                    v.extend_from_slice(&a.octets());
+                }
+                if let Some(a) = ipv6 {
+                    v.extend_from_slice(&a.octets());
+                }
+            }
+            FTeid::Choose { ipv4, ipv6, choose_id } => {
+                v.push(u8::from(ipv4) | u8::from(ipv6) << 1 | 0x04 | u8::from(choose_id.is_some()) << 3);
+                if let Some(id) = choose_id {
+                    v.push(id);
+                }
+            }
+        }
+        Ie::new(t::F_TEID, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        let (v4, v6, ch, chid) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0);
+        if ch {
+            return Ok(FTeid::Choose {
+                ipv4: v4,
+                ipv6: v6,
+                choose_id: if chid {
+                    Some(*o.get(1).ok_or(Error::Truncated)?)
+                } else {
+                    None
+                },
+            });
+        }
+        let teid = u32::from_be_bytes(o.get(1..5).ok_or(Error::Truncated)?.try_into().expect("4"));
+        let mut at = 5;
+        let ipv4 = if v4 {
+            at += 4;
+            Some(
+                <[u8; 4]>::try_from(o.get(at - 4..at).ok_or(Error::Truncated)?)
+                    .expect("4")
+                    .into(),
+            )
+        } else {
+            None
+        };
+        let ipv6 = if v6 {
+            Some(
+                <[u8; 16]>::try_from(o.get(at..at + 16).ok_or(Error::Truncated)?)
+                    .expect("16")
+                    .into(),
+            )
+        } else {
+            None
+        };
+        Ok(FTeid::Assigned { teid, ipv4, ipv6 })
+    }
+}
+
+/// UE IP Address (TS 29.244 §8.2.62), IPv4 only for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UeIpAddress {
+    pub ipv4: Ipv4Addr,
+    /// S/D: the address is a destination (downlink PDRs) rather than a source.
+    pub destination: bool,
+}
+
+impl UeIpAddress {
+    pub fn to_ie(&self) -> Ie {
+        let mut v = vec![0x02 | u8::from(self.destination) << 2];
+        v.extend_from_slice(&self.ipv4.octets());
+        Ie::new(t::UE_IP_ADDRESS, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        if flags & 0x02 == 0 {
+            return Err(Error::Invalid("UE IP Address without IPv4"));
+        }
+        // V6 (bit 1) would put the IPv6 address after the IPv4 one.
+        Ok(UeIpAddress {
+            ipv4: <[u8; 4]>::try_from(o.get(1..5).ok_or(Error::Truncated)?)
+                .expect("4")
+                .into(),
+            destination: flags & 0x04 != 0,
+        })
+    }
+}
+
+/// Outer Header Creation (TS 29.244 §8.2.56), GTP-U/UDP/IPv4 only for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OuterHeaderCreation {
+    pub teid: u32,
+    pub ipv4: Ipv4Addr,
+}
+
+impl OuterHeaderCreation {
+    /// Description octet 5 bit 1: GTP-U/UDP/IPv4.
+    const GTPU_UDP_IPV4: u8 = 0x01;
+
+    pub fn to_ie(&self) -> Ie {
+        let mut v = vec![Self::GTPU_UDP_IPV4, 0];
+        v.extend_from_slice(&self.teid.to_be_bytes());
+        v.extend_from_slice(&self.ipv4.octets());
+        Ie::new(t::OUTER_HEADER_CREATION, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o: [u8; 10] = fixed(ie)?;
+        if o[0] & Self::GTPU_UDP_IPV4 == 0 {
+            return Err(Error::Invalid("only GTP-U/UDP/IPv4 outer headers are supported"));
+        }
+        Ok(OuterHeaderCreation {
+            teid: u32::from_be_bytes([o[2], o[3], o[4], o[5]]),
+            ipv4: Ipv4Addr::new(o[6], o[7], o[8], o[9]),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_round_trip() {
+        let node = NodeId::Fqdn("upf.corus.example".into());
+        assert_eq!(NodeId::from_ie(&node.to_ie()).unwrap(), node);
+        let node = NodeId::Ipv4(Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(node.to_ie().octets(), Some(&[0, 10, 0, 0, 1][..]));
+
+        let fseid = FSeid {
+            seid: 0x0102_0304_0506_0708,
+            ipv4: Some(Ipv4Addr::LOCALHOST),
+            ipv6: None,
+        };
+        assert_eq!(FSeid::from_ie(&fseid.to_ie()).unwrap(), fseid);
+
+        let choose = FTeid::Choose {
+            ipv4: true,
+            ipv6: false,
+            choose_id: Some(5),
+        };
+        assert_eq!(choose.to_ie().octets(), Some(&[0x0d, 5][..]));
+        assert_eq!(FTeid::from_ie(&choose.to_ie()).unwrap(), choose);
+        let teid = FTeid::Assigned {
+            teid: 0xabcd,
+            ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            ipv6: None,
+        };
+        assert_eq!(FTeid::from_ie(&teid.to_ie()).unwrap(), teid);
+
+        let ue = UeIpAddress {
+            ipv4: Ipv4Addr::new(10, 45, 0, 2),
+            destination: true,
+        };
+        assert_eq!(ue.to_ie().octets(), Some(&[0x06, 10, 45, 0, 2][..]));
+        assert_eq!(UeIpAddress::from_ie(&ue.to_ie()).unwrap(), ue);
+
+        let ohc = OuterHeaderCreation {
+            teid: 7,
+            ipv4: Ipv4Addr::new(192, 0, 2, 9),
+        };
+        assert_eq!(OuterHeaderCreation::from_ie(&ohc.to_ie()).unwrap(), ohc);
+        assert_eq!(
+            read_apply_action(&apply_action(apply_action::FORW)).unwrap(),
+            apply_action::FORW
+        );
+        assert_eq!(read_uint(&pdr_id(513)).unwrap(), 513);
+    }
+}

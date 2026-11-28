@@ -8,6 +8,7 @@ errors in them are fixed during code generation, and each fix is listed in
 |-----------|--------|---------|
 | `5g-apis/` | OpenAPI YAML from the 3GPP Forge repository [`5G_APIs`](https://forge.3gpp.org/rep/all/5G_APIs), branch `REL-19` | commit `e4979d6e1d0d181b5a97cc4732855128a1772e64` (2026-10-03) |
 | `ngap/NGAP-38413-j40.asn` | ASN.1 extracted from TS 38.413 V19.4.0 (`38413-j40.zip`), between the `-- ASN1START` and `-- ASN1STOP` markers | V19.4.0 |
+| `pfcp/ts29244-j60-*.tsv` | The message type and IE type tables of TS 29.244 (`29244-j60.zip`), extracted by `pfcp/extract_types.py` | V19.6.0 |
 | `nas/ts24501-j80-ies.tsv` | The message content tables of TS 24.501 clause 8 (`24501-j80.zip`), extracted by `nas/extract_ie_tables.py` | V19.8.0 |
 
 `5g-apis/` holds every YAML file in the upstream repository, including the
@@ -22,6 +23,9 @@ textutil -convert html -output 24501.html 24501-j80.docx
 python3 specs/nas/extract_ie_tables.py 24501.html > specs/nas/ts24501-j80-ies.tsv
 python3 specs/nas/gen_ie_tables.py specs/nas/ts24501-j80-ies.tsv > crates/nas/src/ie_tables.rs
 ```
+
+`pfcp/` works the same way: `pfcp/gen_types.py` turns its TSVs into
+`crates/pfcp/src/types.rs`.
 
 Test data taken from other specifications lives next to the tests that use
 it: `crates/crypto/tests/data/` holds the MILENAGE test sets of TS 35.208

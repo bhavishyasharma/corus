@@ -1,0 +1,402 @@
+type	name	reference
+1	Create PDR	Extendable / Table 7.5.2.2-1
+2	PDI	Extendable / Table 7.5.2.2-2
+3	Create FAR	Extendable / Table 7.5.2.3-1
+4	Forwarding Parameters	Extendable / Table 7.5.2.3-2
+5	Duplicating Parameters	Extendable / Table 7.5.2.3-3
+6	Create URR	Extendable / Table 7.5.2.4-1
+7	Create QER	Extendable / Table 7.5.2.5-1
+8	Created PDR	Extendable / Table 7.5.3.2-1
+9	Update PDR	Extendable / Table 7.5.4.2-1
+10	Update FAR	Extendable / Table 7.5.4.3-1
+11	Update Forwarding Parameters	Extendable / Table 7.5.4.3-2
+12	Update BAR (PFCP Session Report Response)	Extendable / Table 7.5.9.2-1
+13	Update URR	Extendable / Table 7.5.4.4
+14	Update QER	Extendable / Table 7.5.4.5
+15	Remove PDR	Extendable / Table 7.5.4.6
+16	Remove FAR	Extendable / Table 7.5.4.7
+17	Remove URR	Extendable / Table 7.5.4.8
+18	Remove QER	Extendable / Table 7.5.4.9
+19	Cause	Fixed / Clause 8.2.1
+20	Source Interface	Extendable / Clause 8.2.2
+21	F-TEID	Extendable / Clause 8.2.3
+22	Network Instance	Variable Length / Clause 8.2.4
+23	SDF Filter	Extendable / Clause 8.2.5
+24	Application ID	Variable Length / Clause 8.2.6
+25	Gate Status	Extendable / Clause 8.2.7
+26	MBR	Extendable / Clause 8.2.8
+27	GBR	Extendable / Clause 8.2.9
+28	QER Correlation ID	Extendable / Clause 8.2.10
+29	Precedence	Extendable / Clause 8.2.11
+30	Transport Level Marking	Extendable / Clause 8.2.12
+31	Volume Threshold	Extendable /Clause 8.2.13
+32	Time Threshold	Extendable /Clause 8.2.14
+33	Monitoring Time	Extendable /Clause 8.2.15
+34	Subsequent Volume Threshold	Extendable /Clause 8.2.16
+35	Subsequent Time Threshold	Extendable /Clause 8.2.17
+36	Inactivity Detection Time	Extendable /Clause 8.2.18
+37	Reporting Triggers	Extendable /Clause 8.2.19
+38	Redirect Information	Extendable /Clause 8.2.20
+39	Report Type	Extendable / Clause 8.2.21
+40	Offending IE	Fixed / Clause 8.2.22
+41	Forwarding Policy	Extendable / Clause 8.2.23
+42	Destination Interface	Extendable / Clause 8.2.24
+43	UP Function Features	Extendable / Clause 8.2.25
+44	Apply Action	Extendable / Clause 8.2.26
+45	Downlink Data Service Information	Extendable / Clause 8.2.27
+46	Downlink Data Notification Delay	Extendable / Clause 8.2.28
+47	DL Buffering Duration	Extendable / Clause 8.2.29
+48	DL Buffering Suggested Packet Count	Variable / Clause 8.2.30
+49	PFCPSMReq-Flags	Extendable / Clause 8.2.31
+50	PFCPSRRsp-Flags	Extendable / Clause 8.2.32
+51	Load Control Information	Extendable / Table 7.5.3.3-1
+52	Sequence Number	Fixed Length / Clause 8.2.33
+53	Metric	Fixed Length / Clause 8.2.34
+54	Overload Control Information	Extendable / Table 7.5.3.4-1
+55	Timer	Extendable / Clause 8.2 35
+56	PDR ID	Extendable / Clause 8.2 36
+57	F-SEID	Extendable / Clause 8.2 37
+58	Application ID's PFDs	Extendable / Table 7.4.3.1-2
+59	PFD context	Extendable / Table 7.4.3.1-3
+60	Node ID	Extendable / Clause 8.2.38
+61	PFD contents	Extendable / Clause 8.2.39
+62	Measurement Method	Extendable / Clause 8.2.40
+63	Usage Report Trigger	Extendable / Clause 8.2.41
+64	Measurement Period	Extendable / Clause 8.2.42
+65	FQ-CSID	Extendable / Clause 8.2.43
+66	Volume Measurement	Extendable / Clause 8.2.44
+67	Duration Measurement	Extendable / Clause 8.2.45
+68	Application Detection Information	Extendable / Table 7.5.8.3-2
+69	Time of First Packet	Extendable / Clause 8.2.46
+70	Time of Last Packet	Extendable / Clause 8.2.47
+71	Quota Holding Time	Extendable / Clause 8.2.48
+72	Dropped DL Traffic Threshold	Extendable / Clause 8.2.49
+73	Volume Quota	Extendable / Clause 8.2.50
+74	Time Quota	Extendable / Clause 8.2.51
+75	Start Time	Extendable / Clause 8.2.52
+76	End Time	Extendable / Clause 8.2.53
+77	Query URR	Extendable / Table 7.5.4.10-1
+78	Usage Report (Session Modification Response)	Extendable / Table 7.5.5.2-1
+79	Usage Report (Session Deletion Response)	Extendable / Table 7.5.7.2-1
+80	Usage Report (Session Report Request)	Extendable / Table 7.5.8.3-1
+81	URR ID	Extendable / Clause 8.2.54
+82	Linked URR ID	Extendable / Clause 8.2.55
+83	Downlink Data Report	Extendable / Table 7.5.8.2-1
+84	Outer Header Creation	Extendable / Clause 8.2.56
+85	Create BAR	Extendable / Table 7.5.2.6-1
+86	Update BAR (Session Modification Request)	Extendable / Table 7.5.4.11-1
+87	Remove BAR	Extendable / Table 7.5.4.12-1
+88	BAR ID	Extendable / Clause 8.2.57
+89	CP Function Features	Extendable / Clause 8.2.58
+90	Usage Information	Extendable / Clause 8.2.59
+91	Application Instance ID	Variable Length / Clause 8.2.60
+92	Flow Information	Extendable / Clause 8.2.61
+93	UE IP Address	Extendable / Clause 8.2.62
+94	Packet Rate	Extendable / Clause 8.2.63
+95	Outer Header Removal	Extendable / Clause 8.2.64
+96	Recovery Time Stamp	Extendable / Clause 8.2.65
+97	DL Flow Level Marking	Extendable / Clause 8.2.66
+98	Header Enrichment	Extendable / Clause 8.2.67
+99	Error Indication Report	Extendable / Table 7.5.8.4-1
+100	Measurement Information	Extendable / Clause 8.2.68
+101	Node Report Type	Extendable / Clause 8.2.69
+102	User Plane Path Failure Report	Extendable / Table 7.4.5.1.2-1
+103	Remote GTP-U Peer	Extendable / Clause 8.2.70
+104	UR-SEQN	Fixed Length / Clause 8.2.71
+105	Update Duplicating Parameters	Extendable / Table 7.5.4.3-3
+106	Activate Predefined Rules	Variable Length / Clause 8.2.72
+107	Deactivate Predefined Rules	Variable Length / Clause 8.2.73
+108	FAR ID	Extendable / Clause 8.2.74
+109	QER ID	Extendable / Clause 8.2.75
+110	OCI Flags	Extendable / Clause 8.2.76
+111	PFCP Association Release Request	Extendable / Clause 8.2.77
+112	Graceful Release Period	Extendable / Clause 8.2.78
+113	PDN Type	Extendable / Clause 8.2.79
+114	Failed Rule ID	Extendable / Clause 8.2.80
+115	Time Quota Mechanism	Extendable / Clause 8.2.81
+117	User Plane Inactivity Timer	Extendable /Clause 8.2.83
+118	Aggregated URRs	Extendable / Table 7.5.2.4-2
+119	Multiplier	Fixed / Clause 8.2.84
+120	Aggregated URR ID	Fixed / Clause 8.2.85
+121	Subsequent Volume Quota	Extendable / Clause 8.2.86
+122	Subsequent Time Quota	Extendable / Clause 8.2.87
+123	RQI	Extendable / Clause 8.2.88
+124	QFI	Extendable / Clause 8.2.89
+125	Query URR Reference	Extendable / Clause 8.2.90
+126	Additional Usage Reports Information	Extendable / Clause 8.2.91
+127	Create Traffic Endpoint	Extendable / Table 7.5.2.7
+128	Created Traffic Endpoint	Extendable / Table 7.5.3.5
+129	Update Traffic Endpoint	Extendable / Table 7.5.4.13
+130	Remove Traffic Endpoint	Extendable / Table 7.5.4.14
+131	Traffic Endpoint ID	Extendable / Clause 8.2.92
+132	Ethernet Packet Filter	Extendable / Table 7.5.2.2-3
+133	MAC address	Extendable / Clause 8.2.93
+134	C-TAG	Extendable / Clause 8.2.94
+135	S-TAG	Extendable / Clause 8.2.95
+136	Ethertype	Extendable / Clause 8.2.96
+137	Proxying	Extendable / Clause 8.2.97
+138	Ethernet Filter ID	Extendable / Clause 8.2.98
+139	Ethernet Filter Properties	Extendable / Clause 8.2.99
+140	Suggested Buffering Packets Count	Extendable / Clause 8.2.100
+141	User ID	Extendable / Clause 8.2.101
+142	Ethernet PDU Session Information	Extendable / Clause 8.2.102
+143	Ethernet Traffic Information	Extendable / Table 7.5.8.3-3
+144	MAC Addresses Detected	Extendable / Clause 8.2.103
+145	MAC Addresses Removed	Extendable / Clause 8.2.104
+146	Ethernet Inactivity Timer	Extendable / Clause 8.2.105
+147	Additional Monitoring Time	Extendable / Table 7.5.2.4-3
+148	Event Quota	Extendable / Clause 8.2.112
+149	Event Threshold	Extendable / Clause 8.2.113
+150	Subsequent Event Quota	Extendable / Clause 8.2.106
+151	Subsequent Event Threshold	Extendable / Clause 8.2.107
+152	Trace Information	Extendable / Clause 8.2.108
+153	Framed-Route	Variable Length / Clause 8.2.109
+154	Framed-Routing	Fixed Length / Clause 8.2.110
+155	Framed-IPv6-Route	Variable Length / Clause 8.2.111
+156	Time Stamp	Extendable / Clause 8.2.114
+157	Averaging Window	Extendable /Clause 8.2.115
+158	Paging Policy Indicator	Extendable / Clause 8.2.116
+159	APN/DNN	Variable Length / Clause 8.2.117
+160	3GPP Interface Type	Extendable / Clause 8.2.118
+161	PFCPSRReq-Flags	Extendable / Clause 8.2.119
+162	PFCPAUReq-Flags	Extendable / Clause 8.2.120
+163	Activation Time	Extendable / Clause 8.2.121
+164	Deactivation Time	Extendable / Clause 8.2.122
+165	Create MAR	Extendable / Table 7.5.2.8-1
+166	3GPP Access Forwarding Action Information	Extendable / Table 7.5.2.8-2
+167	Non-3GPP Access Forwarding Action Information	Extendable / Table 7.5.2.8-3
+168	Remove MAR	Extendable / Table 7.5.4.15-1
+169	Update MAR	Extendable / Table 7.5.4.16-1
+170	MAR ID	Extendable / Clause 8.2.123
+171	Steering Functionality	Extendable / Clause 8.2.124
+172	Steering Mode	Extendable / Clause 8.2.125
+173	Weight	Fixed / Clause 8.2.126
+174	Priority	Extendable / Clause 8.2.127
+175	Update 3GPP Access Forwarding Action Information	Extendable / Table 7.5.4.16-2
+176	Update Non 3GPP Access Forwarding Action Information	Extendable / Table 7.5.4.16-3
+177	UE IP address Pool Identity	Extendable / Clause 8.2.128
+178	Alternative SMF IP Address	Extendable / Clause 8.2.129
+179	Packet Replication and Detection Carry-On Information	Extendable / Clause 8.2.130
+180	SMF Set ID	Extendable / Clause 8.2.131
+181	Quota Validity Time	Extendable / Clause 8.2.132
+182	Number of Reports	Fixed / Clause 8.2.133
+183	PFCP Session Retention Information (within PFCP Association Setup Request)	Extendable / Table 7.4.4.1-2
+184	PFCPASRsp-Flags	Extendable / Clause 8.2.134
+185	CP PFCP Entity IP Address	Extendable / Clause 8.2.135
+186	PFCPSEReq-Flags	Extendable / Clause 8.2.136
+187	User Plane Path Recovery Report	Extendable / Table 7.4.5.1.3-1
+188	IP Multicast Addressing Info within PFCP Session Establishment Request	Extendable / Clause 7.5.2.2-4
+189	Join IP Multicast Information IE within Usage Report	Extendable / Table 7.5.8.3-4
+190	Leave IP Multicast Information IE within Usage Report	Extendable / Table 7.5.8.3-5
+191	IP Multicast Address	Extendable / Clause 8.2.137
+192	Source IP Address	Extendable / Clause 8.2.138
+193	Packet Rate Status	Extendable / Clause 8.2.139
+194	Create Bridge/Router Info	Extendable / Clause 8.2.140
+195	Created Bridge/Router Info	Extendable / Table 7.5.3.6-1
+196	Port Number	Fixed Length / Clause 8.2.141
+197	NW-TT Port Number	Fixed Length / Clause 8.2.142
+198	5GS User Plane Node ID	Extendable / Clause 8.2.143
+199	TSC Management Information IE within PFCP Session Modification Request	Extendable / Table 7.5.4.18-1
+200	TSC Management Information IE within PFCP Session Modification Response	Extendable / Table 7.5.5.3-1
+201	TSC Management Information IE within PFCP Session Report Request	Extendable / Table 7.5.8.5-1
+202	Port Management Information Container	Variable Length / Clause 8.2.144
+203	Clock Drift Control Information	Extendable / Table 7.4.4.1.2-1
+204	Requested Clock Drift Information	Extendable / Clause 8.2.145
+205	Clock Drift Report	Extendable / Table 7.4.5.1.4-1
+206	Time Domain Number	Extendable / Clause 8.2.146
+207	Time Offset Threshold	Extendable / Clause 8.2.147
+208	Cumulative rateRatio Threshold	Extendable / Clause 8.2.148
+209	Time Offset Measurement	Extendable / Clause 8.2.149
+210	Cumulative rateRatio Measurement	Extendable / Clause 8.2.150
+211	Remove SRR	Extendable/ Table 7.5.4.19-1
+212	Create SRR	Extendable/ Table 7.5.2.9-1
+213	Update SRR	Extendable/ Table 7.5.4.21-1
+214	Session Report	Extendable / Table 7.5.8.7-1
+215	SRR ID	Extendable / Clause 8.2.151
+216	Access Availability Control Information	Extendable / Table 7.5.2.9-2
+217	Requested Access Availability Information	Extendable / Clause 8.2.152
+218	Access Availability Report	Extendable / Table 7.5.8.6-2
+219	Access Availability Information	Extendable / Clause 8.2.153
+220	Provide ATSSS Control Information	Extendable / Table 7.5.2.10-1
+221	ATSSS Control Parameters	Extendable / Table 7.5.3.7-1
+222	MPTCP Control Information	Extendable / Clause 8.2.154
+223	ATSSS-LL Control Information	Extendable / Clause 8.2.155
+224	PMF Control Information	Extendable / Clause 8.2.156
+225	MPTCP Parameters	Extendable / Table 7.5.3.7-2
+226	ATSSS-LL Parameters	Extendable / Table 7.5.3.7-3
+227	PMF Parameters	Extendable / Table 7.5.3.7-4
+228	MPTCP Address Information	Extendable / Clause 8.2.157
+229	Link-Specific Multipath IP Address	Extendable / Clause 8.2.158
+230	PMF Address Information	Extendable / Clause 8.2.159
+231	ATSSS-LL Information	Extendable / Clause 8.2.160
+232	Data Network Access Identifier	Variable Length / Clause 8.2.161
+233	UE IP address Pool Information	Extendable / Table 7.4.4.1-3
+234	Average Packet Delay	Extendable / Clause 8.2.162
+235	Minimum Packet Delay	Extendable / Clause 8.2.163
+236	Maximum Packet Delay	Extendable / Clause 8.2.164
+237	QoS Report Trigger	Extendable / Clause 8.2.165
+238	GTP-U Path QoS Control Information	Extendable / Table 7.4.4.1.3-1
+239	GTP-U Path QoS Report (PFCP Node Report Request)	Extendable / Table 7.4.5.1.5-1
+240	QoS Information in GTP-U Path QoS Report	Extendable / Table 7.4.5.1.6-1
+241	GTP-U Path Interface Type	Extendable / Clause 8.2.166
+242	QoS Monitoring per QoS flow Control Information	Extendable / Table 7.5.2.9-3
+243	Requested QoS Monitoring	Extendable / Clause 8.2.167
+244	Reporting Frequency	Extendable / Clause 8.2.168
+245	Packet Delay Thresholds	Extendable / Clause 8.2.169
+246	Minimum Wait Time	Extendable / Clause 8.2.170
+247	QoS Monitoring Report	Extendable / Table 7.5.8.6-3
+248	QoS Monitoring Measurement	Extendable / Clause 8.2.171
+249	MT-EDT Control Information	Extendable / Clause 8.2.172
+250	DL Data Packets Size	Extendable / Clause 8.2.173
+251	QER Control Indications	Extendable / Clause 8.2.174
+252	Packet Rate Status Report	Extendable / Table 7.5.7.1-2
+253	NF Instance ID	Fixed / Clause 8.2.175
+254	Ethernet Context Information	Extendable / Table 7.5.4.21-1
+255	Redundant Transmission Parameters	Extendable / Table 7.5.2.2-5, Table 7.5.2.3-4
+256	Updated PDR	Extendable / Table 7.5.5.5-1
+257	S-NSSAI	Fixed Length / Clause 8.2.176
+258	IP version	Extendable / Clause 8.2.177
+259	PFCPASReq-Flags	Extendable / Clause 8.2.178
+260	Data Status	Extendable / Clause 8.2.179
+261	Provide RDS configuration information	Extendable / Table 7.5.2.11-1
+262	RDS configuration information	Extendable / Clause 8.2.180
+263	Query Packet Rate Status IE within PFCP Session Modification Request	Extendable / Table 7.5.4.22-1
+264	Packet Rate Status Report IE within PFCP Session Modification Response	Extendable / Table 7.5.5.4-1
+265	Multipath Applicable Indication	Extendable / Clause 8.2.181
+266	User Plane Node Management Information Container	Variable Length / Clause 8.2.182
+267	UE IP Address Usage Information	Extendable / Table 7.4.4.3.1-1
+268	Number of UE IP Addresses	Extendable / Clause 8.2.183
+269	Validity Timer	Extendable / Clause 8.2.184
+270	Redundant Transmission Forwarding Parameters	Extendable / Table 7.5.2.3-4
+271	Transport Delay Reporting	Extendable / Table 7.5.2.2-6
+272	Partial Failure Information	Extendable / Table 7.5.3.1-2
+274	Offending IE Information	Variable Length / Clause 8.2.185
+275	RAT Type	Extendable / Table 8.2.186
+276	L2TP Tunnel Information	Extendable / Table 7.5.2.1-2
+277	L2TP Session Information	Extendable / Table 7.5.2.1-3
+278	L2TP User Authentication	Extendable / Clause 8.2.187
+279	Created L2TP Session	Extendable / Table 7.5.3.1-3
+280	LNS Address	Extendable / Clause 8.2.188
+281	Tunnel Preference	Fixed Length / Clause 8.2.189
+282	Calling Number	Variable Length / Clause 8.2.190
+283	Called Number	Variable Length / Clause 8.2.191
+284	L2TP Session Indications	Extendable / Clause 8.2.192
+285	DNS Server Address	Extendable / Clause 8.2.193
+286	NBNS Server Address	Extendable / Clause 8.2.194
+287	Maximum Receive Unit	Fixed Length / Clause 8.2.195
+288	Thresholds	Extendable / Clause 8.2.196
+289	Steering Mode Indicator	Extendable / Clause 8.2.197
+290	PFCP Session Change Info	Extendable / Table 7.4.7.1-2
+291	Group ID	Variable Length / Clause 8.2.198
+292	CP IP Address	Variable / Clause 8.2.199
+293	IP Address and Port number Replacement	Extendable / Clause 8.2.200
+294	DNS Query/Response Filter	Extendable / Clause 8.2.201
+295	Direct Reporting Information	Extendable / Table 7.5.2.9-4
+296	Event Notification URI	Variable Length / Clause 8.2.202
+297	Notification Correlation ID	Variable Length / Clause 8.2.203
+298	Reporting Flags	Extendable / Clause 8.2.204
+299	Predefined Rules Name	Variable Length / Clause 8.205
+300	MBS Session N4mb Control Information	Extendable / Table 7.5.2.1-4
+301	MBS Multicast Parameters	Extendable / Table 7.5.2.3-5
+302	Add MBS Unicast Parameters	Extendable / Table 7.5.2.3-6
+303	MBS Session N4mb Information	Extendable / Table 7.5.3.1-4
+304	Remove MBS Unicast Parameters	Extendable / Table 7.5.4.3-4
+305	MBS Session Identifier	Extendable Length / Clause 8.2.206
+306	Multicast Transport Information	Extendable Length / Clause 8.2.207
+307	MBSN4mbReq-Flags	Extendable Length / Clause 8.2.208
+308	Local Ingress Tunnel	Extendable / Clause 8.2.209
+309	MBS Unicast Parameters ID	Extendable / Clause 8.2.210
+310	MBS Session N4 Control Information	Extendable / Table 7.5.2.1-5
+311	MBS Session N4 Information	Extendable / Table 7.5.3.1-5
+312	MBSN4Resp-Flags	Extendable / Clause 8.2.211
+313	Tunnel Password	Variable Length / Clause 8.2.212
+314	Area Session ID	Fixed Length / Clause 8.2.213
+315	Peer UP Restart Report	Extendable / Clause 7.4.5.1.7
+316	DSCP to PPI Control Information	Extendable / Table 7.5.2.1-6
+317	DSCP to PPI Mapping Information	Extendable / Clause 8.2.214
+318	PFCPSDRsp-Flags	Extendable / Clause 8.2.215
+319	QER Indications	Extendable / Clause 8.2.216
+320	Vendor-Specific Node Report Type	Extendable / Clause 8.2.217
+321	Configured Time Domain	Extendable / Clause 8.2.218
+322	Metadata	Variable / Clause 8.2.219
+323	Traffic Parameter Measurement Control Information	Extendable / Table 7.5.2.9-5
+324	Traffic Parameter Measurement Report	Extendable / Table 7.5.8.6-4
+325	Traffic Parameter Threshold	Extendable / Clause 8.2.220
+326	DL Periodicity	Extendable / Clause 8.2.221
+327	N6 Jitter Measurement	Extendable / Clause 8.2.222
+328	Traffic Parameter Measurement Indication	Extendable / Clause 8.2.223
+329	UL Periodicity	Extendable / Clause 8.2.224
+330	MPQUIC Control Information	Extendable / Clause 8.2.225
+331	MPQUIC Parameters	Extendable / Table 7.5.3.7-5
+332	MPQUIC Address Information	Extendable / Clause 8.2.226
+333	Transport Mode	Extendable / Clause 8.2.227
+334	Protocol Description	Extendable / Table 7.5.2.2-7
+335	Reporting Suggestion Info	Extendable / Clause 8.2.229
+336	TL-Container	Variable Length / Clause 8.2.230
+337	Measurement Indication	Extendable / Clause 8.2.231
+338	HPLMN S-NSSAI	Fixed Length / Clause 8.2.232
+339	Media Transport Protocol	Extendable / Clause 8.2.233
+340	RTP Header Extension Information	Extendable / Table 7.5.2.2-8
+341	RTP Payload Information	Extendable / Table 7.5.2.2-9
+342	RTP Header Extension Type	Fixed Length / Clause 8.2.234
+343	RTP Header Extension ID	Fixed Length / Clause 8.2.235
+344	RTP Payload Type	Fixed Length / Clause 8.2.236
+345	RTP Payload Format	Fixed Length / Clause 8.2.237
+346	Extended DL Buffering Notification Policy	Extendable / Clause 8.2.238
+347	MT-SDT Control Information	Extendable / Clause 8.2.239
+348	Reporting Thresholds	Extendable / Clause 8.2.240
+349	RTP Header Extension Additional Information	Extendable / Clause 8.2.241
+350	Mapped N6 IP Address	Extendable / Clause 8.2.242
+351	N6 Routing Information	Extendable / Clause 8.2.243
+352	URI	Variable Length / Clause 8.2.244
+353	UE Level Measurements Configuration	Extendable / Clause 8.2.245
+354	N6 Delay Measurement Protocols	Extendable / Clause 8.2.246
+355	N6 Delay Measurement Control Information	Extendable / Table 7.4.4.1.4-1
+356	N6 Delay Measurement Report (PFCP Node Report Request)	Extendable / Table 7.4.5.1.8-1
+357	N6 Delay Measurement Information	Extendable / Clause 8.2.247
+358	Measurement Endpoint Address	Extendable / Clause 8.2.248
+359	Operator Configurable UPF Capability	Variable / Clause 8.2.249
+360	Packet Inspection functionality	Extendable / Clause 8.2.250
+361	Header Handling Control Rule	Extendable / Table 7.5.2.3-7
+362	Header Handling Reporting Control Info	Extendable / Table 7.5.2.3-8
+363	Header Handling Control information	Extendable / Table 7.5.2.3-9
+364	Header Detection Reference	Variable Length / Clause 8.2.251
+365	Header Detection Support Information	Variable Length / Clause 8.2.252
+366	Reporting Endpoint ID	Fixed / Clause 8.2.253
+367	Header Handling Control Reference	Variable Length / Clause 8.2.254
+368	Header Handling Action	Fixed Length / Clause 8.2.255
+369	Header Information	Variable Length / Clause 8.2.256
+370	Header Value	Variable Length / Clause 8.2.257
+371	Header Handling Condition	Fixed / Clause 8.2.258
+372	Header Handling Control ID	Fixed / Clause 8.2.259
+373	Header Handling Control Rule ID	Fixed / Clause 8.2.260
+374	On-path N6 Connection Information	Extendable / Clause 8.2.261
+375	Measurement Reporting Type	Extendable / Clause 8.2.262
+376	N6 Delay Measurement Failure Information	Extendable / Clause 8.2.263
+377	N6 Delay Measurement Control Information ID	Fixed / Clause 8.2.264
+378	Protocol Specific Configuration Parameters	Extendable / Table 7.4.4.1.4-2
+379	Measurement Endpoint Port Number	Fixed Length / Clause 8.2.265
+380	Header Handling Reporting Indication	Extendable / Clause 8.2.266
+381	Can be used	
+382	SMF Change Reason	Extendable / Clause 8.2.267
+383	Extended Transport Level Marking	Extendable / Table 7.5.2.3-10
+384	PDU Set Importance	Fixed / Clause 8.2.268
+385	MoQ Control Information	Extendable / Clause 8.2.269
+386	MoQ Information	Extendable / Table 7.3.5.1-6
+387	MoQ Relay IP Address	Extendable / Clause 8.2.270
+388	Media Related Information Transfer Info	Extendable / Clause 8.2.271
+389	Reporting Control Information	Extendable / Clause 8.2.272
+390	Security Mode (STAMP)	Fixed / Clause 8.2.273
+391	HMAC Key (STAMP)	Variable Length / Clause 8.2.274
+392	Security Mode (OWAMP or TWAMP)	Fixed / Clause 8.2.275
+393	Key ID and Shared Secret (OWAMP or TWAMP)	Extendable / Clause 8.2.276
+394	Remaining Data Reporting Indication	Extendable / Clause 8.2.277
+395	Expedited Transfer Indication	Fixed / Clause 8.2.278
+396	Session Reflector Mode (STAMP)	Fixed / Clause 8.2.279
+397	PFD Partial Failure Information	Extendable / Table 7.4.3.2-2
+398	Transport Level Marking Indications	Fixed / Clause 8.2.280
+399	Redundant N3/N9 Transmission Information	Extendable / Table 7.5.8.6-5
+400	Local N3/N9 Tunnel Information	Extendable / Table 7.5.8.6-6
+401	Remote N3/N9 Tunnel Information	Extendable / Table 7.5.8.6-7
+402	Binding Indication	Variable / Clause 8.2.281
+403	PDU Set Importance for N6-unmarked PDUs	Fixed / Clause 8.2.282

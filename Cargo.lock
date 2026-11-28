@@ -565,6 +565,10 @@ version = "0.0.0"
 [[package]]
 name = "corus-pfcp"
 version = "0.0.0"
+dependencies = [
+ "hex",
+ "thiserror",
+]
 
 [[package]]
 name = "corus-sbi"
