@@ -7,6 +7,7 @@ use http::{HeaderMap, Method, StatusCode, header};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::multipart::{self, Multipart, Part};
 use crate::{APPLICATION_JSON, APPLICATION_PROBLEM_JSON, SbiError};
 
 /// Default time to wait for a response.
@@ -34,6 +35,10 @@ pub enum ClientError {
     /// The peer answered with an error status.
     #[error("SBI peer returned {0}")]
     Problem(SbiError),
+    /// The peer answered with an error status and binary parts, such as an
+    /// SmContextCreateError with the 5GSM reject for the UE (TS 29.502).
+    #[error("SBI peer returned {problem}")]
+    ProblemWithParts { problem: SbiError, parts: Vec<Part> },
     /// The peer answered with a success status and a body that does not parse.
     #[error("SBI response body from {status} does not parse: {source}")]
     InvalidBody { status: StatusCode, source: SbiError },
@@ -86,6 +91,62 @@ impl SbiClient {
             .await
     }
 
+    /// Send a JSON body with binary parts as multipart/related (JSON alone
+    /// if there are none), and read a JSON or multipart/related answer.
+    pub async fn send_multipart<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        json: &B,
+        parts: &[Part],
+    ) -> Result<SbiResponse<Multipart<T>>, ClientError> {
+        let json = serde_json::to_vec(json).expect("SBI request bodies serialize");
+        let request = self.http.request(method, url);
+        let request = if parts.is_empty() {
+            request.header(header::CONTENT_TYPE, APPLICATION_JSON).body(json)
+        } else {
+            let (content_type, body) = multipart::encode(&json, parts);
+            request.header(header::CONTENT_TYPE, content_type).body(body)
+        };
+        let response = request.send().await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let content_type = content_type_of(&headers);
+        let bytes = response.bytes().await?;
+        let (root, parts) = if multipart::is_multipart(&content_type) {
+            multipart::decode(&content_type, &bytes).map_err(|source| ClientError::InvalidBody { status, source })?
+        } else {
+            (bytes.to_vec(), Vec::new())
+        };
+        if !status.is_success() {
+            // A multipart error's root may wrap the ProblemDetails in "error"
+            // (such as SmContextCreateError, TS 29.502).
+            let value: serde_json::Value = serde_json::from_slice(&root).unwrap_or_default();
+            let problem = serde_json::from_value(value.get("error").cloned().unwrap_or(value)).unwrap_or_else(|_| {
+                ProblemDetails {
+                    status: Some(i64::from(status.as_u16())),
+                    ..Default::default()
+                }
+            });
+            let problem = SbiError {
+                status,
+                problem: Box::new(problem),
+            };
+            return Err(if parts.is_empty() {
+                ClientError::Problem(problem)
+            } else {
+                ClientError::ProblemWithParts { problem, parts }
+            });
+        }
+        let body = if root.is_empty() {
+            None
+        } else {
+            let json = crate::parse_json(&root).map_err(|source| ClientError::InvalidBody { status, source })?;
+            Some(Multipart { json, parts })
+        };
+        Ok(SbiResponse { status, headers, body })
+    }
+
     /// Send a request with an optional JSON body of the given media type.
     pub async fn send<B: Serialize, T: DeserializeOwned>(
         &self,
@@ -101,11 +162,7 @@ impl SbiClient {
         let response = request.send().await?;
         let status = response.status();
         let headers = response.headers().clone();
-        let content_type = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
+        let content_type = content_type_of(&headers);
         let bytes = response.bytes().await?;
 
         if !status.is_success() {
@@ -130,4 +187,12 @@ impl SbiClient {
         };
         Ok(SbiResponse { status, headers, body })
     }
+}
+
+fn content_type_of(headers: &HeaderMap) -> String {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
 }

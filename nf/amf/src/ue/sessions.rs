@@ -1,0 +1,329 @@
+//! PDU sessions as the AMF sees them (TS 23.502 §4.3.2.2.1, §4.3.4.2): 5GSM
+//! messages relayed between the UE and the SMF, and N2 SM information
+//! relayed between the SMF and the gNB.
+
+use corus_nas::gmm::{GmmBody, GmmMessage, iei, payload_container_type};
+use corus_nas::ies::Ies;
+use corus_nas::security::header_type;
+use corus_nas::types::SNssai;
+use corus_sbi::client::ClientError;
+use corus_sbi::multipart::{Multipart, NAS, NGAP, Part};
+use http::Method;
+use serde_json::{Value, json};
+
+use super::{Step, Ue, gmm_cause};
+use crate::ngap;
+
+/// A PDU session with an SM context at an SMF.
+#[derive(Debug, Clone)]
+pub struct PduSession {
+    /// The SM context's URI (`.../sm-contexts/{smContextRef}`).
+    pub context: String,
+    pub s_nssai: SNssai,
+}
+
+/// An N1N2 message transfer from an SMF.
+#[derive(Debug)]
+pub struct N1N2 {
+    pub pdu_session_id: u8,
+    pub n1: Option<Vec<u8>>,
+    /// The NGAP IE type (such as `PDU_RES_SETUP_REQ`) and its octets.
+    pub n2: Option<(String, Vec<u8>)>,
+    pub s_nssai: Option<SNssai>,
+}
+
+/// Request types (TS 24.501 §9.11.3.47).
+const INITIAL_REQUEST: u8 = 1;
+
+impl Ue {
+    /// UL NAS TRANSPORT (TS 24.501 §5.4.5.2): 5GSM to the SMF.
+    pub(super) async fn ul_nas_transport(&mut self, ies: Ies, kind: u8, payload: Vec<u8>) -> Step<()> {
+        if kind != payload_container_type::N1_SM {
+            return self.not_forwarded(kind, payload).await;
+        }
+        let Some(psi) = ies.get(iei::PDU_SESSION_ID).and_then(|v| v.first().copied()) else {
+            return self.not_forwarded(kind, payload).await;
+        };
+        let existing = self.sessions.get(&psi).cloned();
+        let request_type = ies.half(iei::REQUEST_TYPE);
+        match existing {
+            Some(session) if request_type != Some(INITIAL_REQUEST) => {
+                self.update_sm_context(psi, &session, payload).await
+            }
+            _ => self.create_sm_context(psi, &ies, payload).await,
+        }
+    }
+
+    /// Nsmf_PDUSession CreateSMContext (TS 29.502 §5.2.2.2).
+    async fn create_sm_context(&mut self, psi: u8, ies: &Ies, n1: Vec<u8>) -> Step<()> {
+        let amf = self.amf.clone();
+        let Some(supi) = self.supi.clone() else {
+            return self.not_forwarded(payload_container_type::N1_SM, n1).await;
+        };
+        let s_nssai = ies
+            .get(iei::S_NSSAI)
+            .and_then(|v| SNssai::decode(v).ok())
+            .unwrap_or_else(|| amf.slices[0]);
+        let dnn = ies.get(iei::DNN).map(dnn_from_labels);
+        let smf = match amf.smf_api_root().await {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "no SMF");
+                return self.not_forwarded(payload_container_type::N1_SM, n1).await;
+            }
+        };
+        let g = &amf.config.guami;
+        let mut data = json!({
+            "supi": supi,
+            "pduSessionId": psi,
+            "sNssai": snssai_json(&s_nssai),
+            "servingNfId": amf.nf_instance_id,
+            "guami": {
+                "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
+                "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
+            },
+            "servingNetwork": { "mcc": g.mcc, "mnc": g.mnc },
+            "requestType": "INITIAL_REQUEST",
+            "n1SmMsg": { "contentId": "n1SmMsg" },
+            "anType": "3GPP_ACCESS",
+            "ratType": "NR",
+            "smContextStatusUri": format!("http://{}/namf-callback/v1/sm-context-status/{supi}/{psi}", amf.config.sbi.bind),
+        });
+        if let Some(dnn) = dnn {
+            data["dnn"] = json!(dnn);
+        }
+        let url = format!("{smf}/nsmf-pdusession/v1/sm-contexts");
+        let parts = [Part::new("n1SmMsg", NAS, n1.clone())];
+        match amf
+            .client
+            .send_multipart::<_, Value>(Method::POST, &url, &data, &parts)
+            .await
+        {
+            Ok(response) => {
+                let context = response
+                    .headers
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                match context {
+                    Some(context) => {
+                        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, %context, "SM context created");
+                        self.sessions.insert(psi, PduSession { context, s_nssai });
+                        Ok(())
+                    }
+                    None => self.not_forwarded(payload_container_type::N1_SM, n1).await,
+                }
+            }
+            // The SMF's reject goes to the UE (TS 29.502 §5.2.2.2.1).
+            Err(ClientError::ProblemWithParts { problem, parts }) => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, status = %problem.status, cause = ?problem.cause(), "SM context not created");
+                match parts.into_iter().find(|p| p.content_type == NAS) {
+                    Some(reject) => {
+                        let nas = self.dl_nas_transport(psi, reject.body)?;
+                        self.send_nas(nas).await
+                    }
+                    None => self.not_forwarded(payload_container_type::N1_SM, n1).await,
+                }
+            }
+            Err(ClientError::Problem(problem)) => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, status = %problem.status, cause = ?problem.cause(), "SM context not created");
+                self.not_forwarded(payload_container_type::N1_SM, n1).await
+            }
+            Err(e) => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "SMF request failed");
+                self.not_forwarded(payload_container_type::N1_SM, n1).await
+            }
+        }
+    }
+
+    /// Nsmf_PDUSession UpdateSMContext with an N1 SM message (TS 29.502 §5.2.2.3).
+    async fn update_sm_context(&mut self, psi: u8, session: &PduSession, n1: Vec<u8>) -> Step<()> {
+        let data = json!({ "n1SmMsg": { "contentId": "n1SmMsg" } });
+        let parts = vec![Part::new("n1SmMsg", NAS, n1)];
+        self.update(psi, session, data, parts).await
+    }
+
+    /// Send an update to the SMF and act on what it returns: N1 for the UE,
+    /// and N2 for the gNB.
+    async fn update(&mut self, psi: u8, session: &PduSession, data: Value, parts: Vec<Part>) -> Step<()> {
+        let url = format!("{}/modify", session.context);
+        let response = match self
+            .amf
+            .client
+            .send_multipart::<_, Value>(Method::POST, &url, &data, &parts)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, error = %e, "UpdateSMContext failed");
+                return Ok(());
+            }
+        };
+        let Some(Multipart { json, parts }) = response.body else {
+            return Ok(());
+        };
+        let part = |id: &Value| {
+            id.as_str()
+                .and_then(|id| parts.iter().find(|p| p.content_id == id))
+                .map(|p| p.body.clone())
+        };
+        let n1 = part(&json["n1SmMsg"]["contentId"]);
+        let n2 = part(&json["n2SmInfo"]["contentId"])
+            .map(|n2| (json["n2SmInfoType"].as_str().unwrap_or_default().to_string(), n2));
+        if n1.is_some() || n2.is_some() {
+            self.n1n2(N1N2 {
+                pdu_session_id: psi,
+                n1,
+                n2,
+                s_nssai: Some(session.s_nssai),
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Deliver an N1N2 message transfer: an N2 setup or release command (with
+    /// the N1 message inside it), or N1 alone in DL NAS TRANSPORT.
+    pub(super) async fn n1n2(&mut self, transfer: N1N2) -> Step<()> {
+        let psi = transfer.pdu_session_id;
+        let nas = match transfer.n1 {
+            Some(n1) => Some(self.dl_nas_transport(psi, n1)?),
+            None => None,
+        };
+        let s_nssai = transfer
+            .s_nssai
+            .or_else(|| self.sessions.get(&psi).map(|s| s.s_nssai))
+            .unwrap_or(self.amf.slices[0]);
+        match transfer.n2 {
+            Some((kind, n2)) if kind == "PDU_RES_SETUP_REQ" => {
+                let pdu = ngap::pdu_session_resource_setup_request(
+                    self.amf_ue_ngap_id,
+                    self.ran_ue_ngap_id,
+                    psi,
+                    &s_nssai,
+                    nas,
+                    n2,
+                );
+                self.send_ngap(&pdu).await
+            }
+            Some((kind, n2)) if kind == "PDU_RES_REL_CMD" => {
+                let pdu =
+                    ngap::pdu_session_resource_release_command(self.amf_ue_ngap_id, self.ran_ue_ngap_id, psi, nas, n2);
+                self.send_ngap(&pdu).await
+            }
+            Some((kind, _)) => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, %kind, "N2 SM information not handled");
+                Ok(())
+            }
+            None => match nas {
+                Some(nas) => self.send_nas(nas).await,
+                None => Ok(()),
+            },
+        }
+    }
+
+    /// DL NAS TRANSPORT carrying 5GSM, protected.
+    fn dl_nas_transport(&mut self, psi: u8, n1: Vec<u8>) -> Step<Vec<u8>> {
+        let mut dl = GmmMessage::new(GmmBody::DlNasTransport {
+            payload_container_type: payload_container_type::N1_SM,
+            payload_container: n1,
+        });
+        dl.ies.set(iei::PDU_SESSION_ID, vec![psi]).expect("defined");
+        self.protect(
+            header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+            &dl.encode().expect("encodes"),
+        )
+    }
+
+    /// The gNB's answer to PDU SESSION RESOURCE SETUP REQUEST, to the SMF.
+    pub(super) async fn session_setup_response(
+        &mut self,
+        setup: Vec<(u8, Vec<u8>)>,
+        failed: Vec<(u8, Vec<u8>)>,
+    ) -> Step<()> {
+        for (psi, transfer, kind) in setup
+            .into_iter()
+            .map(|(p, t)| (p, t, "PDU_RES_SETUP_RSP"))
+            .chain(failed.into_iter().map(|(p, t)| (p, t, "PDU_RES_SETUP_FAIL")))
+        {
+            let Some(session) = self.sessions.get(&psi).cloned() else {
+                continue;
+            };
+            let data = json!({ "n2SmInfo": { "contentId": "n2SmInfo" }, "n2SmInfoType": kind });
+            self.update(psi, &session, data, vec![Part::new("n2SmInfo", NGAP, transfer)])
+                .await?;
+            if kind == "PDU_RES_SETUP_FAIL" {
+                self.sessions.remove(&psi);
+            }
+        }
+        Ok(())
+    }
+
+    /// The gNB released session resources (PDU SESSION RESOURCE RELEASE RESPONSE).
+    pub(super) async fn session_release_response(&mut self, released: Vec<(u8, Vec<u8>)>) -> Step<()> {
+        for (psi, transfer) in released {
+            let Some(session) = self.sessions.get(&psi).cloned() else {
+                continue;
+            };
+            let data = json!({ "n2SmInfo": { "contentId": "n2SmInfo" }, "n2SmInfoType": "PDU_RES_REL_RSP" });
+            self.update(psi, &session, data, vec![Part::new("n2SmInfo", NGAP, transfer)])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Release every SM context (Nsmf_PDUSession ReleaseSMContext), as when
+    /// the UE deregisters (TS 23.502 §4.2.2.3.2).
+    pub(super) async fn release_sessions(&mut self) {
+        for (psi, session) in std::mem::take(&mut self.sessions) {
+            let url = format!("{}/release", session.context);
+            if let Err(e) = self.amf.client.post::<_, Value>(&url, &json!({})).await {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, error = %e, "ReleaseSMContext failed");
+            }
+        }
+    }
+
+    /// Return a payload the AMF cannot route, with cause #90 (TS 24.501
+    /// §5.4.5.2.5).
+    pub(super) async fn not_forwarded(&mut self, kind: u8, payload: Vec<u8>) -> Step<()> {
+        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, kind, "payload not forwarded");
+        let mut dl = GmmMessage::new(GmmBody::DlNasTransport {
+            payload_container_type: kind,
+            payload_container: payload.clone(),
+        });
+        if kind == payload_container_type::N1_SM
+            && let Ok(corus_nas::NasMessage::Gsm(sm)) = corus_nas::decode(&payload)
+        {
+            dl.ies
+                .set(iei::PDU_SESSION_ID, vec![sm.pdu_session_id])
+                .expect("defined");
+        }
+        dl.ies
+            .set(iei::CAUSE, vec![gmm_cause::PAYLOAD_NOT_FORWARDED])
+            .expect("defined");
+        let nas = self.protect(
+            header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+            &dl.encode().expect("encodes"),
+        )?;
+        self.send_nas(nas).await
+    }
+}
+
+/// A DNN from APN labels (TS 23.003 §9.1).
+fn dnn_from_labels(v: &[u8]) -> String {
+    let mut labels = Vec::new();
+    let mut r = v;
+    while let Some((&n, rest)) = r.split_first() {
+        let n = usize::from(n).min(rest.len());
+        labels.push(String::from_utf8_lossy(&rest[..n]).into_owned());
+        r = &rest[n..];
+    }
+    labels.join(".")
+}
+
+fn snssai_json(s: &SNssai) -> Value {
+    match s.sd {
+        Some(sd) => json!({ "sst": s.sst, "sd": hex::encode(sd) }),
+        None => json!({ "sst": s.sst }),
+    }
+}

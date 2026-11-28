@@ -1,0 +1,113 @@
+//! SMF configuration, read from a TOML file.
+
+use std::net::{Ipv4Addr, SocketAddr};
+
+use corus_sbi::nrf::NrfConfig;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Config {
+    pub sbi: SbiConfig,
+    pub nrf: Option<NrfConfig>,
+    /// The SMF's PFCP (N4) address.
+    pub n4: N4Config,
+    /// The UPF this SMF uses (one for now).
+    pub upf: UpfConfig,
+    /// The data networks this SMF serves.
+    pub dnns: Vec<DnnConfig>,
+    /// A fixed AMF apiRoot for N1N2 message transfer. If unset, the AMF is
+    /// discovered through the NRF by the NF instance ID it gave.
+    pub amf_api_root: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            sbi: SbiConfig::default(),
+            nrf: None,
+            n4: N4Config::default(),
+            upf: UpfConfig::default(),
+            dnns: vec![DnnConfig::default()],
+            amf_api_root: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SbiConfig {
+    pub bind: SocketAddr,
+}
+
+impl Default for SbiConfig {
+    fn default() -> Self {
+        SbiConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 7782)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct N4Config {
+    pub bind: SocketAddr,
+}
+
+impl Default for N4Config {
+    fn default() -> Self {
+        N4Config {
+            bind: SocketAddr::from(([127, 0, 0, 1], corus_pfcp::PORT)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UpfConfig {
+    /// The UPF's PFCP address.
+    pub n4: SocketAddr,
+}
+
+impl Default for UpfConfig {
+    fn default() -> Self {
+        UpfConfig {
+            n4: SocketAddr::from(([127, 0, 0, 2], corus_pfcp::PORT)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct DnnConfig {
+    pub dnn: String,
+    /// The slice the DNN is in.
+    pub sst: u8,
+    pub sd: Option<String>,
+    /// UE IPv4 addresses, as `a.b.c.d/len`.
+    pub pool: String,
+    pub dns: Vec<Ipv4Addr>,
+    /// Session-AMBR, in kbit/s.
+    pub ambr_uplink_kbps: u32,
+    pub ambr_downlink_kbps: u32,
+}
+
+impl Default for DnnConfig {
+    fn default() -> Self {
+        DnnConfig {
+            dnn: "internet".into(),
+            sst: 1,
+            sd: None,
+            pool: "10.45.0.0/16".into(),
+            dns: vec![Ipv4Addr::new(8, 8, 8, 8)],
+            ambr_uplink_kbps: 1_000_000,
+            ambr_downlink_kbps: 1_000_000,
+        }
+    }
+}
+
+impl Config {
+    pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(text)
+    }
+}

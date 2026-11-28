@@ -73,6 +73,62 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &association, id.0, UeEvent::InitialContextSetupResponse).await;
                     }
                 }
+                SuccessfulOutcomeValue::Id_PDUSessionResourceSetup(response) => {
+                    use PDUSessionResourceSetupResponseProtocolIEs_EntryValue as Ie;
+                    let ies = &response.protocol_i_es;
+                    if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
+                        let setup = find_ie!(ies, Ie::Id_PDUSessionResourceSetupListSURes)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| {
+                                        (
+                                            i.pdu_session_id.0,
+                                            i.pdu_session_resource_setup_response_transfer.0.clone(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let failed = find_ie!(ies, Ie::Id_PDUSessionResourceFailedToSetupListSURes)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| {
+                                        (
+                                            i.pdu_session_id.0,
+                                            i.pdu_session_resource_setup_unsuccessful_transfer.0.clone(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        route(
+                            &amf,
+                            &association,
+                            id.0,
+                            UeEvent::SessionSetupResponse { setup, failed },
+                        )
+                        .await;
+                    }
+                }
+                SuccessfulOutcomeValue::Id_PDUSessionResourceRelease(response) => {
+                    use PDUSessionResourceReleaseResponseProtocolIEs_EntryValue as Ie;
+                    let ies = &response.protocol_i_es;
+                    if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
+                        let released = find_ie!(ies, Ie::Id_PDUSessionResourceReleasedListRelRes)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| {
+                                        (
+                                            i.pdu_session_id.0,
+                                            i.pdu_session_resource_release_response_transfer.0.clone(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        route(&amf, &association, id.0, UeEvent::SessionReleaseResponse(released)).await;
+                    }
+                }
                 SuccessfulOutcomeValue::Id_UEContextRelease(complete) => {
                     use UEContextReleaseCompleteProtocolIEs_EntryValue as Ie;
                     if let Some(id) = find_ie!(complete.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
@@ -141,9 +197,16 @@ fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: Initia
         _ => None,
     });
     let (events_tx, events_rx) = mpsc::channel(16);
-    let id = amf.add_ue(events_tx);
+    let id = amf.add_ue(events_tx.clone());
     tracing::debug!(peer = %association.peer, amf_ue_ngap_id = id, ran_ue_ngap_id, "initial UE message");
-    let ue = Ue::new(amf.clone(), id, ran_ue_ngap_id, association.tx.clone(), events_rx, tai);
+    let ue = Ue::new(
+        amf.clone(),
+        id,
+        ran_ue_ngap_id,
+        association.tx.clone(),
+        (events_tx.clone(), events_rx),
+        tai,
+    );
     tokio::spawn(ue.run(nas));
     Some(id)
 }

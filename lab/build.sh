@@ -7,7 +7,7 @@ LAB=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$LAB")
 OUT=$LAB/out
 mkdir -p "$OUT/target" "$OUT/cargo" "$OUT/bin"
-container run --rm -c 6 -m 8G \
+container run --rm -c 4 -m 12G -e CARGO_BUILD_JOBS=3 \
   -v "$ROOT:/src" -v "$OUT/target:/target" -v "$OUT/cargo:/usr/local/cargo/registry" \
   -w /src -e CARGO_TARGET_DIR=/target \
   docker.io/library/rust:1.99-slim-bookworm \

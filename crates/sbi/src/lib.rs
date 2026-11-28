@@ -16,6 +16,7 @@
 pub mod client;
 mod error;
 mod json;
+pub mod multipart;
 pub mod nrf;
 mod patch;
 pub mod server;

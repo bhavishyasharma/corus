@@ -1,1 +1,158 @@
-//! Session Management Function.
+//! Session Management Function (TS 23.501 §6.2.2).
+//!
+//! Implemented so far: IPv4 PDU sessions through the AMF
+//! ([`pdu_session`]): UE address allocation, the PFCP session on the UPF
+//! ([`session`], over [`n4`]), the PDU SESSION ESTABLISHMENT ACCEPT and the
+//! N2 setup transfer for the gNB, the gNB's tunnel, and release by the UE or
+//! the AMF. One UPF, configured DNNs and a default QoS flow; no PCF or UDM
+//! session subscription yet.
+
+pub mod config;
+pub mod gsm;
+pub mod n2;
+pub mod n4;
+pub mod pdu_session;
+pub mod pool;
+pub mod session;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::Context;
+use corus_nas::types::SNssai;
+use corus_sbi::client::SbiClient;
+use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
+use tokio::net::TcpListener;
+
+pub use config::Config;
+use config::DnnConfig;
+use n4::N4;
+use pool::Pool;
+use session::SmContext;
+
+/// The services this SMF offers.
+pub const SERVICES: &[Service] = &[Service {
+    name: "nsmf-pdusession",
+    api_version_in_uri: "v1",
+    api_full_version: "1.4.2",
+}];
+
+/// A data network with its address pool.
+#[derive(Debug)]
+pub struct Dnn {
+    pub config: DnnConfig,
+    pub s_nssai: SNssai,
+    pub pool: Pool,
+}
+
+/// The SMF's shared state.
+#[derive(Debug)]
+pub struct Smf {
+    pub config: Config,
+    pub dnns: Vec<Dnn>,
+    pub n4: Arc<N4>,
+    client: SbiClient,
+    nrf: Option<NrfClient>,
+    contexts: Mutex<HashMap<String, SmContext>>,
+    next_seid: AtomicU64,
+}
+
+impl Smf {
+    /// The requested DNN if served (DNNs compare case-insensitively), else
+    /// the first configured one when none was requested.
+    fn dnn(&self, requested: Option<&str>) -> Option<&Dnn> {
+        match requested {
+            Some(name) => self.dnns.iter().find(|d| d.config.dnn.eq_ignore_ascii_case(name)),
+            None => self.dnns.first(),
+        }
+    }
+
+    fn next_seid(&self) -> u64 {
+        self.next_seid.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The number of PDU sessions.
+    pub fn session_count(&self) -> usize {
+        self.contexts.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Bind the configured addresses and serve until `shutdown` completes.
+pub async fn run<F>(config: Config, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind(config.sbi.bind)
+        .await
+        .with_context(|| format!("binding {}", config.sbi.bind))?;
+    let (smf, serving) = start(listener, config).await?;
+    serving.serve(smf, shutdown).await
+}
+
+/// A started SMF, ready to serve SBI.
+#[derive(Debug)]
+pub struct Serving {
+    listener: TcpListener,
+    registration: Option<Registration>,
+}
+
+/// Start N4 and the NRF registration on an already bound SBI listener.
+pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc<Smf>, Serving)> {
+    let local = listener.local_addr()?;
+    let dnns = config
+        .dnns
+        .iter()
+        .map(|d| {
+            let sd = match &d.sd {
+                Some(sd) => Some(
+                    hex::decode(sd)
+                        .ok()
+                        .and_then(|v| <[u8; 3]>::try_from(v).ok())
+                        .with_context(|| format!("slice differentiator {sd:?}"))?,
+                ),
+                None => None,
+            };
+            Ok(Dnn {
+                config: d.clone(),
+                s_nssai: SNssai::new(d.sst, sd),
+                pool: Pool::parse(&d.pool)?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    anyhow::ensure!(!dnns.is_empty(), "configure at least one DNN");
+    let n4 = N4::start(config.n4.bind, config.upf.n4).await?;
+    let client = SbiClient::new()?;
+    let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
+    let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
+        let id = nrf_config.nf_instance_id.unwrap_or_else(uuid::Uuid::new_v4);
+        Registration::start(nrf, nf_profile(id, "SMF", advertised_addr(nrf_config, local), SERVICES))
+    });
+    let mut seid = [0u8; 4];
+    getrandom::fill(&mut seid).expect("randomness");
+    let smf = Arc::new(Smf {
+        config,
+        dnns,
+        n4,
+        client,
+        nrf,
+        contexts: Mutex::default(),
+        next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
+    });
+    Ok((smf, Serving { listener, registration }))
+}
+
+impl Serving {
+    pub async fn serve<F>(self, smf: Arc<Smf>, shutdown: F) -> anyhow::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        tracing::info!(addr = %self.listener.local_addr()?, "SMF serving SBI");
+        let result = corus_sbi::server::serve(self.listener, pdu_session::router(smf), shutdown).await;
+        if let Some(registration) = self.registration {
+            registration.stop().await;
+        }
+        result.context("serving SBI")
+    }
+}

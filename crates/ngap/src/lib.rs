@@ -32,6 +32,23 @@ pub fn encode(pdu: &NGAP_PDU) -> Result<Vec<u8>, Error> {
     Ok(data.into_bytes())
 }
 
+/// Encode any NGAP type as APER octets, such as a
+/// `PDUSessionResourceSetupRequestTransfer`, which travels as an octet
+/// string inside another message.
+pub fn encode_value<T: AperCodec>(value: &T) -> Result<Vec<u8>, Error> {
+    let mut data = PerCodecData::new_aper();
+    value
+        .aper_encode(&mut data)
+        .map_err(|e| Error(format!("encoding: {e}")))?;
+    Ok(data.into_bytes())
+}
+
+/// Decode any NGAP type from APER octets.
+pub fn decode_value<T: AperCodec<Output = T>>(octets: &[u8]) -> Result<T, Error> {
+    let mut data = PerCodecData::from_slice_aper(octets);
+    T::aper_decode(&mut data).map_err(|e| Error(format!("decoding: {e}")))
+}
+
 /// The first IE of a protocol IE container whose value is a given variant.
 ///
 /// ```

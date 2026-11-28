@@ -155,3 +155,58 @@ async fn graceful_shutdown() {
         Err(ClientError::Transport(_))
     ));
 }
+
+mod multipart_bodies {
+    use super::*;
+    use corus_sbi::multipart::{Multipart, NAS, NGAP, Part};
+    use http::Method;
+
+    /// Echo the JSON and parts back, adding one part.
+    async fn echo(Multipart { json, mut parts }: Multipart<serde_json::Value>) -> Multipart<serde_json::Value> {
+        parts.push(Part::new("added", NGAP, vec![0x00, 0x0e]));
+        Multipart::new(json, parts)
+    }
+
+    #[tokio::test]
+    async fn round_trip_over_http2() {
+        let router = Router::new().route("/sm-contexts", axum::routing::post(echo));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/sm-contexts", listener.local_addr().unwrap());
+        let (_stop, rx) = oneshot::channel::<()>();
+        tokio::spawn(server::serve(listener, router, async {
+            let _ = rx.await;
+        }));
+        let client = SbiClient::new().unwrap();
+
+        let json = serde_json::json!({ "n1SmMsg": { "contentId": "n1" } });
+        let n1 = Part::new("n1", NAS, vec![0x2e, 0x01, 0x01, 0xc1]);
+        let response = client
+            .send_multipart::<_, serde_json::Value>(Method::POST, &url, &json, std::slice::from_ref(&n1))
+            .await
+            .unwrap();
+        let body = response.body.unwrap();
+        assert_eq!(body.json, json);
+        assert_eq!(body.part("n1"), Some(&n1));
+        assert_eq!(body.part("added").unwrap().body, vec![0x00, 0x0e]);
+
+        // JSON alone is accepted, and answered with JSON when there are no parts.
+        let router = Router::new().route(
+            "/plain",
+            axum::routing::post(|Multipart { json, .. }: Multipart<serde_json::Value>| async move {
+                Multipart::new(json, vec![])
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/plain", listener.local_addr().unwrap());
+        let (_stop2, rx) = oneshot::channel::<()>();
+        tokio::spawn(server::serve(listener, router, async {
+            let _ = rx.await;
+        }));
+        let response = client
+            .send_multipart::<_, serde_json::Value>(Method::POST, &url, &json, &[])
+            .await
+            .unwrap();
+        assert_eq!(response.headers["content-type"], "application/json");
+        assert!(response.body.unwrap().parts.is_empty());
+    }
+}

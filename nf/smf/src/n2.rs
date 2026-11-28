@@ -1,0 +1,152 @@
+//! The NGAP content the SMF builds and reads (TS 38.413 §9.3.4): the PDU
+//! session resource transfers that travel through the AMF as N2 SM
+//! information.
+
+use std::net::Ipv4Addr;
+
+use bitvec::prelude::*;
+use corus_ngap::*;
+
+use crate::gsm::{DEFAULT_5QI, DEFAULT_QFI};
+
+/// N2 SM information types (TS 29.502 §6.1.6.3.6).
+pub mod info_type {
+    pub const PDU_RES_SETUP_REQ: &str = "PDU_RES_SETUP_REQ";
+    pub const PDU_RES_SETUP_RSP: &str = "PDU_RES_SETUP_RSP";
+    pub const PDU_RES_SETUP_FAIL: &str = "PDU_RES_SETUP_FAIL";
+    pub const PDU_RES_REL_CMD: &str = "PDU_RES_REL_CMD";
+    pub const PDU_RES_REL_RSP: &str = "PDU_RES_REL_RSP";
+}
+
+fn gtp_tunnel(address: Ipv4Addr, teid: u32) -> UPTransportLayerInformation {
+    UPTransportLayerInformation::GTPTunnel(GTPTunnel {
+        transport_layer_address: TransportLayerAddress(BitVec::from_slice(&address.octets())),
+        gtp_teid: GTP_TEID(teid.to_be_bytes().to_vec()),
+        ie_extensions: None,
+    })
+}
+
+/// PDU Session Resource Setup Request Transfer (TS 38.413 §9.3.4.1): the
+/// UPF's N3 tunnel, the session type and AMBR, and the default QoS flow.
+pub fn setup_request_transfer(upf: Ipv4Addr, teid: u32, ambr_ul_bps: u64, ambr_dl_bps: u64) -> Vec<u8> {
+    use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
+    let entry = |id, criticality, value| PDUSessionResourceSetupRequestTransferProtocolIEs_Entry {
+        id: ProtocolIE_ID(id),
+        criticality: Criticality(criticality),
+        value,
+    };
+    let flow = QosFlowSetupRequestItem {
+        qos_flow_identifier: QosFlowIdentifier(DEFAULT_QFI),
+        qos_flow_level_qos_parameters: QosFlowLevelQosParameters {
+            qos_characteristics: QosCharacteristics::NonDynamic5QI(NonDynamic5QIDescriptor {
+                five_qi: FiveQI(DEFAULT_5QI),
+                priority_level_qos: None,
+                averaging_window: None,
+                maximum_data_burst_volume: None,
+                ie_extensions: None,
+            }),
+            allocation_and_retention_priority: AllocationAndRetentionPriority {
+                priority_level_arp: PriorityLevelARP(8),
+                pre_emption_capability: Pre_emptionCapability(Pre_emptionCapability::SHALL_NOT_TRIGGER_PRE_EMPTION),
+                pre_emption_vulnerability: Pre_emptionVulnerability(Pre_emptionVulnerability::NOT_PRE_EMPTABLE),
+                ie_extensions: None,
+            },
+            gbr_qos_information: None,
+            reflective_qos_attribute: None,
+            additional_qos_flow_information: None,
+            ie_extensions: None,
+        },
+        e_rab_id: None,
+        ie_extensions: None,
+    };
+    let transfer = PDUSessionResourceSetupRequestTransfer {
+        protocol_i_es: PDUSessionResourceSetupRequestTransferProtocolIEs(vec![
+            entry(
+                ID_PDU_SESSION_AGGREGATE_MAXIMUM_BIT_RATE,
+                Criticality::REJECT,
+                V::Id_PDUSessionAggregateMaximumBitRate(PDUSessionAggregateMaximumBitRate {
+                    pdu_session_aggregate_maximum_bit_rate_dl: BitRate(ambr_dl_bps),
+                    pdu_session_aggregate_maximum_bit_rate_ul: BitRate(ambr_ul_bps),
+                    ie_extensions: None,
+                }),
+            ),
+            entry(
+                ID_UL_NGU_UP_TNL_INFORMATION,
+                Criticality::REJECT,
+                V::Id_UL_NGU_UP_TNLInformation(gtp_tunnel(upf, teid)),
+            ),
+            entry(
+                ID_PDU_SESSION_TYPE,
+                Criticality::REJECT,
+                V::Id_PDUSessionType(PDUSessionType(PDUSessionType::IPV4)),
+            ),
+            entry(
+                ID_QOS_FLOW_SETUP_REQUEST_LIST,
+                Criticality::REJECT,
+                V::Id_QosFlowSetupRequestList(QosFlowSetupRequestList(vec![flow])),
+            ),
+        ]),
+    };
+    encode_value(&transfer).expect("the transfer encodes")
+}
+
+/// The gNB's N3 tunnel from a PDU Session Resource Setup Response Transfer
+/// (TS 38.413 §9.3.4.2).
+pub fn setup_response_tunnel(octets: &[u8]) -> Option<(Ipv4Addr, u32)> {
+    let transfer: PDUSessionResourceSetupResponseTransfer = decode_value(octets).ok()?;
+    let UPTransportLayerInformation::GTPTunnel(tunnel) =
+        transfer.dl_qos_flow_per_tnl_information.up_transport_layer_information
+    else {
+        return None;
+    };
+    let address = tunnel.transport_layer_address.0.into_vec();
+    let address: [u8; 4] = address.get(..4)?.try_into().ok()?;
+    let teid: [u8; 4] = tunnel.gtp_teid.0.as_slice().try_into().ok()?;
+    Some((Ipv4Addr::from(address), u32::from_be_bytes(teid)))
+}
+
+/// PDU Session Resource Release Command Transfer (TS 38.413 §9.3.4.12).
+pub fn release_command_transfer() -> Vec<u8> {
+    let transfer = PDUSessionResourceReleaseCommandTransfer {
+        cause: Cause::Nas(CauseNas(CauseNas::NORMAL_RELEASE)),
+        ie_extensions: None,
+    };
+    encode_value(&transfer).expect("the transfer encodes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfers_round_trip() {
+        let octets = setup_request_transfer(Ipv4Addr::new(10, 0, 0, 2), 0x1234, 1_000_000, 2_000_000);
+        let transfer: PDUSessionResourceSetupRequestTransfer = decode_value(&octets).unwrap();
+        use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
+        let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) =
+            find_ie!(transfer.protocol_i_es, V::Id_UL_NGU_UP_TNLInformation)
+        else {
+            panic!()
+        };
+        assert_eq!(tunnel.gtp_teid.0, 0x1234u32.to_be_bytes());
+
+        let response = PDUSessionResourceSetupResponseTransfer {
+            dl_qos_flow_per_tnl_information: QosFlowPerTNLInformation {
+                up_transport_layer_information: gtp_tunnel(Ipv4Addr::new(10, 0, 0, 9), 7),
+                associated_qos_flow_list: AssociatedQosFlowList(vec![AssociatedQosFlowItem {
+                    qos_flow_identifier: QosFlowIdentifier(1),
+                    qos_flow_mapping_indication: None,
+                    ie_extensions: None,
+                }]),
+                ie_extensions: None,
+            },
+            additional_dl_qos_flow_per_tnl_information: None,
+            security_result: None,
+            qos_flow_failed_to_setup_list: None,
+            ie_extensions: None,
+        };
+        let octets = encode_value(&response).unwrap();
+        assert_eq!(setup_response_tunnel(&octets), Some((Ipv4Addr::new(10, 0, 0, 9), 7)));
+        assert!(!release_command_transfer().is_empty());
+    }
+}

@@ -1,0 +1,351 @@
+//! The `Nsmf_PDUSession` service (TS 29.502 §5.2.2, §6.1) for PDU sessions
+//! established, updated and released through the AMF.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use corus_nas::gsm::{GsmBody, GsmMessage};
+use corus_nas::types::SNssai;
+use corus_sbi::multipart::{Multipart, NAS, NGAP, Part};
+use corus_sbi::{Cause, SbiError};
+use corus_sbi_models::{SmContextCreateData, SmContextUpdateData};
+use http::{HeaderMap, Method, StatusCode, Uri, header};
+use serde_json::{Value, json};
+
+use crate::Smf;
+use crate::gsm::{self, cause};
+use crate::n2::{self, info_type};
+use crate::session::{self, SmContext};
+
+pub const BASE_PATH: &str = "/nsmf-pdusession/v1";
+
+pub fn router(smf: Arc<Smf>) -> Router {
+    Router::new()
+        .route(&format!("{BASE_PATH}/sm-contexts"), post(create))
+        .route(
+            &format!("{BASE_PATH}/sm-contexts/{{smContextRef}}/modify"),
+            post(update),
+        )
+        .route(
+            &format!("{BASE_PATH}/sm-contexts/{{smContextRef}}/release"),
+            post(release),
+        )
+        .with_state(smf)
+}
+
+/// `POST /sm-contexts` (TS 29.502 §5.2.2.2): a PDU SESSION ESTABLISHMENT
+/// REQUEST from the UE. On success the SM context is created (201), and
+/// the accept goes to the UE and the gNB with an N1N2 message transfer.
+async fn create(
+    State(smf): State<Arc<Smf>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Multipart { json: data, parts }: Multipart<SmContextCreateData>,
+) -> Result<Response, SbiError> {
+    let n1 = data
+        .n1_sm_msg
+        .as_ref()
+        .and_then(|r| parts.iter().find(|p| p.content_id == r.content_id))
+        .ok_or_else(|| {
+            SbiError::new(Cause::MandatoryIeMissing, "no n1SmMsg part").with_invalid_param("/n1SmMsg", "missing")
+        })?;
+    let request = GsmMessage::decode(&n1.body).map_err(|e| {
+        SbiError::new(Cause::InvalidMsgFormat, format!("n1SmMsg: {e}")).with_invalid_param("/n1SmMsg", "not 5GSM")
+    })?;
+    let (psi, pti) = (request.pdu_session_id, request.pti);
+    if !matches!(request.body, GsmBody::EstablishmentRequest { .. }) {
+        return Err(SbiError::new(
+            Cause::MandatoryIeIncorrect,
+            "n1SmMsg is not a PDU session establishment request",
+        ));
+    }
+    let supi =
+        data.supi.as_ref().map(|s| s.to_string()).ok_or_else(|| {
+            SbiError::new(Cause::MandatoryIeMissing, "no SUPI").with_invalid_param("/supi", "missing")
+        })?;
+    let amf_instance_id = data.serving_nf_id.to_string();
+    let dnn_name = data.dnn.as_ref().map(|d| d.to_string());
+
+    // The DNN: the requested one if served, or the first configured.
+    let Some(dnn) = smf.dnn(dnn_name.as_deref()) else {
+        tracing::warn!(%supi, dnn = ?dnn_name, "unknown DNN");
+        return Ok(create_error(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED"));
+    };
+    let Some(ue_ipv4) = dnn.pool.allocate() else {
+        return Ok(create_error(
+            psi,
+            pti,
+            cause::INSUFFICIENT_RESOURCES,
+            "INSUFFICIENT_RESOURCES",
+        ));
+    };
+    let local_seid = smf.next_seid();
+    let established = match session::establish(&smf.n4, local_seid, ue_ipv4, &dnn.config.dnn).await {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(%supi, error = %e, "PFCP session establishment failed");
+            dnn.pool.release(ue_ipv4);
+            return Ok(create_error(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
+        }
+    };
+
+    let context = SmContext {
+        supi: supi.clone(),
+        pdu_session_id: psi,
+        dnn: dnn.config.dnn.clone(),
+        s_nssai: dnn.s_nssai,
+        ue_ipv4,
+        amf_instance_id,
+        local_seid,
+        upf_seid: established.upf_seid,
+        upf_n3: established.upf_n3,
+        gnb_n3: None,
+    };
+    let reference = uuid::Uuid::new_v4().to_string();
+    smf.contexts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(reference.clone(), context.clone());
+    tracing::info!(%supi, psi, ue = %ue_ipv4, upf_teid = established.upf_n3.1, "PDU session created");
+
+    // Accept to the UE, setup request to the gNB (after answering the AMF).
+    let accept = gsm::establishment_accept(gsm::Accept {
+        pdu_session_id: psi,
+        pti,
+        ue_ipv4,
+        s_nssai: dnn.s_nssai,
+        dnn: &dnn.config.dnn,
+        ambr: gsm::session_ambr(dnn.config.ambr_uplink_kbps, dnn.config.ambr_downlink_kbps),
+        dns: &dnn.config.dns,
+    });
+    let n2 = n2::setup_request_transfer(
+        established.upf_n3.0,
+        established.upf_n3.1,
+        u64::from(dnn.config.ambr_uplink_kbps) * 1000,
+        u64::from(dnn.config.ambr_downlink_kbps) * 1000,
+    );
+    let smf2 = smf.clone();
+    tokio::spawn(async move {
+        if let Err(e) = smf2
+            .n1n2_transfer(&context, accept, Some((info_type::PDU_RES_SETUP_REQ, n2)))
+            .await
+        {
+            tracing::warn!(supi = %context.supi, error = %e, "N1N2 message transfer failed");
+        }
+    });
+
+    let location = format!("{}{BASE_PATH}/sm-contexts/{reference}", api_root(&headers, &uri));
+    let body = json!({ "pduSessionId": psi, "sNssai": snssai_json(&dnn.s_nssai), "upCnxState": "ACTIVATING" });
+    Ok((
+        StatusCode::CREATED,
+        [(header::LOCATION, location)],
+        Multipart::new(body, vec![]),
+    )
+        .into_response())
+}
+
+/// 403 with the PDU SESSION ESTABLISHMENT REJECT (TS 29.502 §5.2.2.2.1).
+fn create_error(psi: u8, pti: u8, gsm_cause: u8, sbi_cause: &str) -> Response {
+    let reject = gsm::establishment_reject(psi, pti, gsm_cause);
+    let body = json!({
+        "error": { "status": 403, "cause": sbi_cause },
+        "n1SmMsg": { "contentId": "n1SmMsg" },
+    });
+    let (content_type, body) = corus_sbi::multipart::encode(
+        &serde_json::to_vec(&body).expect("json"),
+        &[Part::new("n1SmMsg", NAS, reject)],
+    );
+    (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
+/// `POST /sm-contexts/{ref}/modify` (TS 29.502 §5.2.2.3): N2 SM information
+/// from the gNB, or N1 SM messages from the UE.
+async fn update(
+    State(smf): State<Arc<Smf>>,
+    Path(reference): Path<String>,
+    Multipart { json: data, parts }: Multipart<SmContextUpdateData>,
+) -> Result<Response, SbiError> {
+    let context = smf.context(&reference)?;
+    let part = |r: Option<&corus_sbi_models::RefToBinaryData>| {
+        r.and_then(|r| parts.iter().find(|p| p.content_id == r.content_id))
+    };
+
+    if let Some(n2) = part(data.n2_sm_info.as_ref()) {
+        let kind = data.n2_sm_info_type.as_ref().map(|t| t.to_string()).unwrap_or_default();
+        match kind.as_str() {
+            info_type::PDU_RES_SETUP_RSP => {
+                let gnb = n2::setup_response_tunnel(&n2.body).ok_or_else(|| {
+                    SbiError::new(
+                        Cause::MandatoryIeIncorrect,
+                        "no gNB tunnel in the setup response transfer",
+                    )
+                })?;
+                session::forward_downlink(&smf.n4, context.upf_seid, gnb)
+                    .await
+                    .map_err(|e| {
+                        tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
+                        SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
+                    })?;
+                if let Some(c) = smf
+                    .contexts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&reference)
+                {
+                    c.gnb_n3 = Some(gnb);
+                }
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "user plane active");
+                return Ok(Multipart::new(json!({ "upCnxState": "ACTIVATED" }), vec![]).into_response());
+            }
+            info_type::PDU_RES_SETUP_FAIL => {
+                tracing::warn!(supi = %context.supi, "the gNB could not set up the PDU session");
+                smf.remove(&reference).await;
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            info_type::PDU_RES_REL_RSP => return Ok(StatusCode::NO_CONTENT.into_response()),
+            other => {
+                return Err(SbiError::new(
+                    Cause::MandatoryIeIncorrect,
+                    format!("N2 SM information {other:?} not handled"),
+                ));
+            }
+        }
+    }
+
+    if let Some(n1) = part(data.n1_sm_msg.as_ref()) {
+        let message = GsmMessage::decode(&n1.body)
+            .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("n1SmMsg: {e}")))?;
+        match message.body {
+            // UE-requested release (TS 23.502 §4.3.4.2): the command to the
+            // UE and the gNB in the answer.
+            GsmBody::ReleaseRequest => {
+                let command = gsm::release_command(context.pdu_session_id, message.pti, cause::REGULAR_DEACTIVATION);
+                let body = json!({
+                    "n1SmMsg": { "contentId": "n1SmMsg" },
+                    "n2SmInfo": { "contentId": "n2SmInfo" },
+                    "n2SmInfoType": info_type::PDU_RES_REL_CMD,
+                });
+                let parts = vec![
+                    Part::new("n1SmMsg", NAS, command),
+                    Part::new("n2SmInfo", NGAP, n2::release_command_transfer()),
+                ];
+                return Ok(Multipart::new(body, parts).into_response());
+            }
+            GsmBody::ReleaseComplete => {
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session released by the UE");
+                smf.remove(&reference).await;
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            _ => {
+                return Err(SbiError::new(
+                    Cause::MandatoryIeIncorrect,
+                    format!("5GSM message type {:#04x} not handled", message.message_type()),
+                ));
+            }
+        }
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /sm-contexts/{ref}/release` (TS 29.502 §5.2.2.4): the AMF releases
+/// the session, as when the UE deregisters.
+async fn release(State(smf): State<Arc<Smf>>, Path(reference): Path<String>) -> Result<StatusCode, SbiError> {
+    let context = smf.context(&reference)?;
+    tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session released by the AMF");
+    smf.remove(&reference).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+impl Smf {
+    fn context(&self, reference: &str) -> Result<SmContext, SbiError> {
+        self.contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| {
+                SbiError::new(
+                    Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
+                    format!("no SM context {reference}"),
+                )
+            })
+    }
+
+    /// Delete the PFCP session, free the address and forget the context.
+    async fn remove(&self, reference: &str) {
+        let Some(context) = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(reference)
+        else {
+            return;
+        };
+        if let Err(e) = session::delete(&self.n4, context.upf_seid).await {
+            tracing::warn!(supi = %context.supi, error = %e, "PFCP session deletion failed");
+        }
+        if let Some(dnn) = self.dnn(Some(&context.dnn)) {
+            dnn.pool.release(context.ue_ipv4);
+        }
+    }
+
+    /// Namf_Communication N1N2MessageTransfer (TS 29.518 §5.2.2.3.1).
+    async fn n1n2_transfer(&self, context: &SmContext, n1: Vec<u8>, n2: Option<(&str, Vec<u8>)>) -> anyhow::Result<()> {
+        let amf = self.amf_api_root(&context.amf_instance_id).await?;
+        let mut body = json!({
+            "n1MessageContainer": { "n1MessageClass": "SM", "n1MessageContent": { "contentId": "n1" } },
+            "pduSessionId": context.pdu_session_id,
+        });
+        let mut parts = vec![Part::new("n1", NAS, n1)];
+        if let Some((kind, n2)) = n2 {
+            body["n2InfoContainer"] = json!({
+                "n2InformationClass": "SM",
+                "smInfo": {
+                    "pduSessionId": context.pdu_session_id,
+                    "n2InfoContent": { "ngapIeType": kind, "ngapData": { "contentId": "n2" } },
+                    "sNssai": snssai_json(&context.s_nssai),
+                },
+            });
+            parts.push(Part::new("n2", NGAP, n2));
+        }
+        let url = format!("{amf}/namf-comm/v1/ue-contexts/{}/n1-n2-messages", context.supi);
+        self.client
+            .send_multipart::<_, Value>(Method::POST, &url, &body, &parts)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(())
+    }
+
+    async fn amf_api_root(&self, amf_instance_id: &str) -> anyhow::Result<String> {
+        if let Some(root) = &self.config.amf_api_root {
+            return Ok(root.trim_end_matches('/').to_string());
+        }
+        let nrf = self
+            .nrf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no AMF configured and no NRF"))?;
+        nrf.instance_api_root(amf_instance_id, "namf-comm")
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .ok_or_else(|| anyhow::anyhow!("AMF {amf_instance_id} not found through the NRF"))
+    }
+}
+
+fn snssai_json(s: &SNssai) -> Value {
+    match s.sd {
+        Some(sd) => json!({ "sst": s.sst, "sd": hex::encode(sd) }),
+        None => json!({ "sst": s.sst }),
+    }
+}
+
+fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
+    let authority = uri
+        .authority()
+        .map(ToString::to_string)
+        .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
+        .unwrap_or_default();
+    format!("http://{authority}")
+}

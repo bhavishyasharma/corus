@@ -16,6 +16,9 @@ roots = [
     "TS29504_*",
     "TS29505_*",
     "TS29509_*",
+    # SMF (TS 29.502) and AMF (TS 29.518)
+    "TS29502_*",
+    "TS29518_*",
     # Management: provisioning MnS, generic NRM, 5GC NRM (NRFFunction etc.)
     "TS28532_*",
     "TS28623_*",

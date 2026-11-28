@@ -7,12 +7,15 @@
 //! and waits for the answer, retransmitting on T3560 or T3550 expiry.
 
 pub mod security;
+mod sessions;
+
+pub use sessions::N1N2;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use corus_crypto::kdf;
-use corus_nas::gmm::{GmmBody, GmmMessage, iei, payload_container_type};
+use corus_nas::gmm::{GmmBody, GmmMessage, iei};
 use corus_nas::security::{Protected, header_type};
 use corus_nas::types::{
     Guti, MobileIdentity, NasSecurityAlgorithms, Ngksi, Nssai, PartialTaiList, SNssai, TaiList, UeSecurityCapability,
@@ -52,6 +55,16 @@ pub enum UeEvent {
     ReleaseComplete,
     /// The N2 association went away.
     N2Lost,
+    /// An N1N2 message transfer from an SMF.
+    N1N2(N1N2),
+    /// PDU SESSION RESOURCE SETUP RESPONSE: the sessions set up and those
+    /// that failed, each with its transfer octets.
+    SessionSetupResponse {
+        setup: Vec<(u8, Vec<u8>)>,
+        failed: Vec<(u8, Vec<u8>)>,
+    },
+    /// PDU SESSION RESOURCE RELEASE RESPONSE.
+    SessionReleaseResponse(Vec<(u8, Vec<u8>)>),
 }
 
 /// Why a UE task ended early.
@@ -71,6 +84,8 @@ pub(crate) struct Ue {
     ran_ue_ngap_id: u32,
     gnb: mpsc::Sender<N2Out>,
     events: mpsc::Receiver<UeEvent>,
+    /// A sender to this task, for routing by SUPI.
+    events_tx: mpsc::Sender<UeEvent>,
     /// The TAI the UE reported (in INITIAL UE MESSAGE).
     tai: Option<(corus_nas::types::PlmnId, u32)>,
     supi: Option<String>,
@@ -78,6 +93,7 @@ pub(crate) struct Ue {
     requested_nssai: Option<Nssai>,
     security: Option<SecurityContext>,
     guti: Option<Guti>,
+    sessions: std::collections::HashMap<u8, sessions::PduSession>,
 }
 
 impl Ue {
@@ -86,21 +102,24 @@ impl Ue {
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
         gnb: mpsc::Sender<N2Out>,
-        events: mpsc::Receiver<UeEvent>,
+        events: (mpsc::Sender<UeEvent>, mpsc::Receiver<UeEvent>),
         tai: Option<(corus_nas::types::PlmnId, u32)>,
     ) -> Self {
+        let (events_tx, events) = events;
         Ue {
             amf,
             amf_ue_ngap_id,
             ran_ue_ngap_id,
             gnb,
             events,
+            events_tx,
             tai,
             supi: None,
             ue_security_capability: None,
             requested_nssai: None,
             security: None,
             guti: None,
+            sessions: Default::default(),
         }
     }
 
@@ -120,6 +139,10 @@ impl Ue {
         if let Some(guti) = &self.guti {
             self.amf.free_tmsi(guti.tmsi);
         }
+        if let Some(supi) = &self.supi {
+            self.amf.remove_supi(supi);
+        }
+        self.release_sessions().await;
         self.amf.remove_ue(id);
         tracing::debug!(amf_ue_ngap_id = id, supi = ?self.supi, "UE context removed");
     }
@@ -249,6 +272,7 @@ impl Ue {
                     return match self.amf.ausf_confirm(&ctx.confirmation, &res_star).await {
                         Ok((supi, kseaf)) => {
                             tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, %supi, "authenticated");
+                            self.amf.add_supi(&supi, self.events_tx.clone());
                             self.supi = Some(supi);
                             Ok(kseaf)
                         }
@@ -437,6 +461,9 @@ impl Ue {
                 }
                 Ok(Some(UeEvent::ReleaseRequest)) => return Err(Abort::Release(cause::normal_release())),
                 Ok(Some(UeEvent::ReleaseComplete)) => return Err(Abort::Gone),
+                Ok(Some(
+                    UeEvent::N1N2(_) | UeEvent::SessionSetupResponse { .. } | UeEvent::SessionReleaseResponse(_),
+                )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
                         tracing::info!(
@@ -506,6 +533,11 @@ impl Ue {
                 None | Some(UeEvent::N2Lost) | Some(UeEvent::ReleaseComplete) => return Err(Abort::Gone),
                 Some(UeEvent::ReleaseRequest) => return Err(Abort::Release(cause::normal_release())),
                 Some(UeEvent::InitialContextSetupResponse | UeEvent::InitialContextSetupFailure) => {}
+                Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
+                Some(UeEvent::SessionSetupResponse { setup, failed }) => {
+                    self.session_setup_response(setup, failed).await?;
+                }
+                Some(UeEvent::SessionReleaseResponse(released)) => self.session_release_response(released).await?,
                 Some(UeEvent::Uplink(octets)) => {
                     let Some(message) = self.uplink(&octets) else { continue };
                     match message.body {
@@ -518,7 +550,8 @@ impl Ue {
                             payload_container_type,
                             payload_container,
                         } => {
-                            self.not_forwarded(payload_container_type, payload_container).await?;
+                            self.ul_nas_transport(message.ies, payload_container_type, payload_container)
+                                .await?;
                         }
                         GmmBody::RegistrationComplete | GmmBody::ConfigurationUpdateComplete => {}
                         GmmBody::Status { cause } => {
@@ -538,6 +571,7 @@ impl Ue {
     async fn deregister(&mut self, deregistration_type: u8) -> Step<()> {
         let switch_off = deregistration_type & 0x08 != 0;
         tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, switch_off, "deregistration");
+        self.release_sessions().await;
         if !switch_off {
             let accept = GmmMessage::new(GmmBody::DeregistrationAcceptUeOriginating)
                 .encode()
@@ -546,34 +580,6 @@ impl Ue {
             self.send_nas(nas).await?;
         }
         Err(Abort::Release(cause::deregister()))
-    }
-
-    /// No SMF yet: return the payload with cause #90 (TS 24.501 §5.4.5.2.5).
-    async fn not_forwarded(&mut self, kind: u8, payload: Vec<u8>) -> Step<()> {
-        tracing::info!(
-            amf_ue_ngap_id = self.amf_ue_ngap_id,
-            kind,
-            "payload not forwarded: no SMF selection yet"
-        );
-        let mut dl = GmmMessage::new(GmmBody::DlNasTransport {
-            payload_container_type: kind,
-            payload_container: payload.clone(),
-        });
-        if kind == payload_container_type::N1_SM
-            && let Ok(NasMessage::Gsm(sm)) = decode(&payload)
-        {
-            dl.ies
-                .set(iei::PDU_SESSION_ID, vec![sm.pdu_session_id])
-                .expect("defined");
-        }
-        dl.ies
-            .set(iei::CAUSE, vec![gmm_cause::PAYLOAD_NOT_FORWARDED])
-            .expect("defined");
-        let nas = self.protect(
-            header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
-            &dl.encode().expect("encodes"),
-        )?;
-        self.send_nas(nas).await
     }
 
     async fn status(&mut self, cause: u8) -> Step<()> {

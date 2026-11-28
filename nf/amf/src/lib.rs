@@ -9,6 +9,7 @@
 //! On Linux, [`run`] makes them from SCTP connections ([`sctp`]); tests make
 //! them in memory.
 
+mod comm;
 pub mod config;
 mod gnb;
 pub mod ngap;
@@ -25,11 +26,18 @@ use std::time::Duration;
 use anyhow::Context;
 use corus_nas::types::SNssai;
 use corus_sbi::client::{ClientError, SbiClient};
-use corus_sbi::nrf::NrfClient;
+use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 pub use config::Config;
+
+/// The services this AMF offers.
+pub const SERVICES: &[Service] = &[Service {
+    name: "namf-comm",
+    api_version_in_uri: "v1",
+    api_full_version: "1.4.3",
+}];
 use ue::UeEvent;
 use ue::security::Algorithms;
 
@@ -72,12 +80,16 @@ pub struct Association {
 #[derive(Debug)]
 pub struct Amf {
     pub config: Config,
+    /// This AMF's NF instance ID (the SMF's `servingNfId`).
+    pub nf_instance_id: uuid::Uuid,
     slices: Vec<SNssai>,
     algorithms: Algorithms,
     client: SbiClient,
     nrf: Option<NrfClient>,
     next_amf_ue_ngap_id: AtomicU64,
     ues: Mutex<HashMap<u64, mpsc::Sender<UeEvent>>>,
+    /// Registered UEs by SUPI, for N1N2 message transfers.
+    supis: Mutex<HashMap<String, mpsc::Sender<UeEvent>>>,
     tmsis: Mutex<HashSet<u32>>,
 }
 
@@ -106,7 +118,13 @@ impl Amf {
             config.ausf.api_root.is_some() || nrf.is_some(),
             "configure [ausf] api-root or an [nrf] to discover the AUSF through"
         );
+        let nf_instance_id = config
+            .nrf
+            .as_ref()
+            .and_then(|n| n.nf_instance_id)
+            .unwrap_or_else(uuid::Uuid::new_v4);
         Ok(Arc::new(Amf {
+            nf_instance_id,
             config,
             slices,
             algorithms,
@@ -114,6 +132,7 @@ impl Amf {
             nrf,
             next_amf_ue_ngap_id: AtomicU64::new(1),
             ues: Mutex::default(),
+            supis: Mutex::default(),
             tmsis: Mutex::default(),
         }))
     }
@@ -145,6 +164,21 @@ impl Amf {
         self.ues.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     }
 
+    fn add_supi(&self, supi: &str, events: mpsc::Sender<UeEvent>) {
+        self.supis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(supi.to_string(), events);
+    }
+
+    fn remove_supi(&self, supi: &str) {
+        self.supis.lock().unwrap_or_else(|e| e.into_inner()).remove(supi);
+    }
+
+    fn ue_by_supi(&self, supi: &str) -> Option<mpsc::Sender<UeEvent>> {
+        self.supis.lock().unwrap_or_else(|e| e.into_inner()).get(supi).cloned()
+    }
+
     /// The number of UE contexts.
     pub fn ue_count(&self) -> usize {
         self.ues.lock().unwrap_or_else(|e| e.into_inner()).len()
@@ -166,6 +200,16 @@ impl Amf {
 
     fn free_tmsi(&self, tmsi: u32) {
         self.tmsis.lock().unwrap_or_else(|e| e.into_inner()).remove(&tmsi);
+    }
+
+    async fn smf_api_root(&self) -> anyhow::Result<String> {
+        if let Some(root) = &self.config.smf.api_root {
+            return Ok(root.trim_end_matches('/').to_string());
+        }
+        let nrf = self.nrf.as_ref().context("no NRF")?;
+        nrf.discover_api_root("SMF", "AMF", "nsmf-pdusession")
+            .await?
+            .context("no SMF found through the NRF")
     }
 
     async fn ausf_api_root(&self) -> anyhow::Result<String> {
@@ -269,8 +313,27 @@ where
     }
 }
 
-/// Run the AMF: N2 over SCTP on the configured address, until `shutdown`
-/// completes. SCTP needs Linux.
+/// Serve the AMF's SBI services (Namf_Communication) on `listener` until
+/// `shutdown` completes, registered with the NRF if one is configured.
+pub async fn serve_sbi<F>(amf: Arc<Amf>, listener: tokio::net::TcpListener, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let local = listener.local_addr()?;
+    let registration = amf.config.nrf.as_ref().zip(amf.nrf.clone()).map(|(nrf_config, nrf)| {
+        let profile = nf_profile(amf.nf_instance_id, "AMF", advertised_addr(nrf_config, local), SERVICES);
+        Registration::start(nrf, profile)
+    });
+    tracing::info!(addr = %local, nf_instance_id = %amf.nf_instance_id, "AMF serving SBI");
+    let result = corus_sbi::server::serve(listener, comm::router(amf), shutdown).await;
+    if let Some(registration) = registration {
+        registration.stop().await;
+    }
+    result.context("serving SBI")
+}
+
+/// Run the AMF: N2 over SCTP and the SBI on the configured addresses, until
+/// `shutdown` completes. SCTP needs Linux.
 pub async fn run<F>(config: Config, shutdown: F) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -280,7 +343,17 @@ where
     {
         let (addr, associations) = sctp::listen(amf.config.n2.bind).await?;
         tracing::info!(%addr, "AMF serving N2");
+        let sbi = tokio::net::TcpListener::bind(amf.config.sbi.bind)
+            .await
+            .with_context(|| format!("binding {}", amf.config.sbi.bind))?;
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let sbi_task = tokio::spawn(serve_sbi(amf.clone(), sbi, async move {
+            let mut rx = stop_rx;
+            let _ = rx.wait_for(|stop| *stop).await;
+        }));
         serve(amf, associations, shutdown).await;
+        let _ = stop_tx.send(true);
+        sbi_task.await??;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]

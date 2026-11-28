@@ -1,0 +1,202 @@
+//! The SMF's side of N4 (TS 29.244): one PFCP association with the UPF,
+//! and requests matched to responses by sequence number, retransmitted on
+//! T1 expiry (TS 29.244 §6.2).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use corus_pfcp::ies::{self, NodeId, cause};
+use corus_pfcp::types::{ie as t, message as m};
+use corus_pfcp::{Ie, Message};
+use tokio::net::UdpSocket;
+use tokio::sync::{oneshot, watch};
+
+/// T1, the wait for a response before retransmitting.
+const T1: Duration = Duration::from_secs(3);
+/// N1, the number of retransmissions.
+const N1: usize = 3;
+
+#[derive(Debug)]
+pub struct N4 {
+    socket: UdpSocket,
+    upf: SocketAddr,
+    node_id: NodeId,
+    recovery: u32,
+    next_sequence: AtomicU32,
+    pending: Mutex<HashMap<u32, oneshot::Sender<Message>>>,
+    associated: watch::Sender<bool>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum N4Error {
+    #[error("no PFCP response from the UPF")]
+    Timeout,
+    #[error("the UPF answered with cause {0}")]
+    Rejected(u8),
+    #[error("PFCP: {0}")]
+    Pfcp(#[from] corus_pfcp::Error),
+    #[error("N4 socket: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl N4 {
+    /// Bind the N4 socket and start receiving; then keep an association with
+    /// the UPF.
+    pub async fn start(bind: SocketAddr, upf: SocketAddr) -> anyhow::Result<Arc<Self>> {
+        let socket = UdpSocket::bind(bind).await?;
+        let local = socket.local_addr()?;
+        let node_id = match local.ip() {
+            IpAddr::V4(a) if !a.is_unspecified() => NodeId::Ipv4(a),
+            IpAddr::V6(a) if !a.is_unspecified() => NodeId::Ipv6(a),
+            _ => NodeId::Ipv4(std::net::Ipv4Addr::LOCALHOST),
+        };
+        let n4 = Arc::new(N4 {
+            socket,
+            upf,
+            node_id,
+            recovery: ies::ntp_now(),
+            next_sequence: AtomicU32::new(1),
+            pending: Mutex::default(),
+            associated: watch::channel(false).0,
+        });
+        tokio::spawn(n4.clone().receive());
+        tokio::spawn(n4.clone().associate());
+        tracing::info!(addr = %local, upf = %upf, "SMF serving N4");
+        Ok(n4)
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// Wait until the association with the UPF is up.
+    pub async fn wait_associated(&self, timeout: Duration) -> bool {
+        let mut rx = self.associated.subscribe();
+        tokio::time::timeout(timeout, rx.wait_for(|up| *up)).await.is_ok()
+    }
+
+    pub fn is_associated(&self) -> bool {
+        *self.associated.borrow()
+    }
+
+    /// Set up the association (TS 29.244 §6.2.6), retrying until the UPF accepts.
+    async fn associate(self: Arc<Self>) {
+        loop {
+            let ies = vec![self.node_id.to_ie(), ies::recovery_time_stamp(self.recovery)];
+            match self.request(m::ASSOCIATION_SETUP_REQUEST, None, ies).await {
+                Ok(_) => {
+                    tracing::info!(upf = %self.upf, "PFCP association set up");
+                    self.associated.send_replace(true);
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(upf = %self.upf, error = %e, "PFCP association setup failed; retrying");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+
+    /// Send a request and return the response, which must be accepted.
+    pub async fn request(&self, message_type: u8, seid: Option<u64>, ies: Vec<Ie>) -> Result<Message, N4Error> {
+        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) & 0x00ff_ffff;
+        let octets = Message::new(message_type, seid, sequence, ies).encode()?;
+        let (tx, mut rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sequence, tx);
+        let mut answer = None;
+        for _ in 0..=N1 {
+            self.socket.send_to(&octets, self.upf).await?;
+            if let Ok(Ok(response)) = tokio::time::timeout(T1, &mut rx).await {
+                answer = Some(response);
+                break;
+            }
+        }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&sequence);
+        let response = answer.ok_or(N4Error::Timeout)?;
+        // Heartbeat responses carry no Cause.
+        if message_type == m::HEARTBEAT_REQUEST {
+            return Ok(response);
+        }
+        match response
+            .ie(t::CAUSE)
+            .and_then(|c| c.octets())
+            .and_then(|o| o.first().copied())
+        {
+            Some(cause::REQUEST_ACCEPTED) => Ok(response),
+            other => Err(N4Error::Rejected(other.unwrap_or(0))),
+        }
+    }
+
+    async fn receive(self: Arc<Self>) {
+        let mut buf = vec![0u8; 65_535];
+        loop {
+            let (n, from) = match self.socket.recv_from(&mut buf).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(error = %e, "N4 receive failed");
+                    continue;
+                }
+            };
+            let message = match Message::decode(&buf[..n]) {
+                Ok((message, _)) => message,
+                Err(e) => {
+                    tracing::warn!(%from, error = %e, "undecodable PFCP message");
+                    continue;
+                }
+            };
+            if corus_pfcp::is_request(message.message_type()) {
+                self.answer(&message, from).await;
+            } else if let Some(tx) = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&message.header.sequence_number)
+            {
+                let _ = tx.send(message);
+            }
+        }
+    }
+
+    /// Requests from the UPF: heartbeats, and association setup after a UPF restart.
+    async fn answer(&self, request: &Message, from: SocketAddr) {
+        let sequence = request.header.sequence_number;
+        let response = match request.message_type() {
+            m::HEARTBEAT_REQUEST => Message::new(
+                m::HEARTBEAT_RESPONSE,
+                None,
+                sequence,
+                vec![ies::recovery_time_stamp(self.recovery)],
+            ),
+            m::ASSOCIATION_SETUP_REQUEST => {
+                self.associated.send_replace(true);
+                Message::new(
+                    m::ASSOCIATION_SETUP_RESPONSE,
+                    None,
+                    sequence,
+                    vec![
+                        self.node_id.to_ie(),
+                        ies::cause(cause::REQUEST_ACCEPTED),
+                        ies::recovery_time_stamp(self.recovery),
+                    ],
+                )
+            }
+            other => {
+                tracing::debug!(%from, message_type = other, "PFCP request not handled");
+                return;
+            }
+        };
+        if let Ok(octets) = response.encode() {
+            let _ = self.socket.send_to(&octets, from).await;
+        }
+    }
+
+    pub fn node_id(&self) -> &NodeId {
+        &self.node_id
+    }
+}

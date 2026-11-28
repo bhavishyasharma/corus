@@ -158,6 +158,18 @@ impl NrfClient {
         Ok(result)
     }
 
+    /// The apiRoot of `service_name` of a known NF instance, from its profile
+    /// (TS 29.510 §5.2.2.4, NFProfile retrieval).
+    pub async fn instance_api_root(
+        &self,
+        nf_instance_id: &str,
+        service_name: &str,
+    ) -> Result<Option<String>, ClientError> {
+        let url = format!("{}/nnrf-nfm/v1/nf-instances/{nf_instance_id}", self.api_root);
+        let profile = self.client.get::<Value>(&url).await?.body.unwrap_or_default();
+        Ok(service_api_root(&profile, service_name))
+    }
+
     /// The apiRoot of the first discovered NF offering `service_name`.
     pub async fn discover_api_root(
         &self,

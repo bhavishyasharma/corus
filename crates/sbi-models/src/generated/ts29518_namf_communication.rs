@@ -1296,7 +1296,7 @@ pub struct N2InfoContent {
     #[serde(rename = "ngapData")]
     pub ngap_data: RefToBinaryData,
     #[serde(rename = "ngapIeType", skip_serializing_if = "::std::option::Option::is_none")]
-    pub ngap_ie_type: ::std::option::Option<NgapIeType>,
+    pub ngap_ie_type: ::std::option::Option<NamfCommunicationNgapIeType>,
     #[serde(rename = "ngapMessageType", skip_serializing_if = "::std::option::Option::is_none")]
     pub ngap_message_type: ::std::option::Option<Uinteger>,
 }
@@ -1645,6 +1645,128 @@ pub struct NamfCommunicationEcRestrictionDataWb {
     #[serde(rename = "ecModeBRestricted")]
     pub ec_mode_b_restricted: bool,
 }
+#[doc = "Indicates the supported NGAP IE types"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum NamfCommunicationNgapIeType {
+    Known(NamfCommunicationNgapIeTypeKnown),
+    Other(::std::string::String),
+}
+impl ::std::fmt::Display for NamfCommunicationNgapIeType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match self {
+            Self::Known(x) => x.fmt(f),
+            Self::Other(x) => x.fmt(f),
+        }
+    }
+}
+impl ::std::convert::From<NamfCommunicationNgapIeTypeKnown> for NamfCommunicationNgapIeType {
+    fn from(value: NamfCommunicationNgapIeTypeKnown) -> Self {
+        Self::Known(value)
+    }
+}
+#[doc = "`NamfCommunicationNgapIeTypeKnown`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum NamfCommunicationNgapIeTypeKnown {
+    #[serde(rename = "PDU_RES_SETUP_REQ")]
+    PduResSetupReq,
+    #[serde(rename = "PDU_RES_REL_CMD")]
+    PduResRelCmd,
+    #[serde(rename = "PDU_RES_MOD_REQ")]
+    PduResModReq,
+    #[serde(rename = "HANDOVER_CMD")]
+    HandoverCmd,
+    #[serde(rename = "HANDOVER_REQUIRED")]
+    HandoverRequired,
+    #[serde(rename = "HANDOVER_PREP_FAIL")]
+    HandoverPrepFail,
+    #[serde(rename = "SRC_TO_TAR_CONTAINER")]
+    SrcToTarContainer,
+    #[serde(rename = "TAR_TO_SRC_CONTAINER")]
+    TarToSrcContainer,
+    #[serde(rename = "TAR_TO_SRC_FAIL_CONTAINER")]
+    TarToSrcFailContainer,
+    #[serde(rename = "RAN_STATUS_TRANS_CONTAINER")]
+    RanStatusTransContainer,
+    #[serde(rename = "SON_CONFIG_TRANSFER")]
+    SonConfigTransfer,
+    #[serde(rename = "NRPPA_PDU")]
+    NrppaPdu,
+    #[serde(rename = "UE_RADIO_CAPABILITY")]
+    UeRadioCapability,
+    #[serde(rename = "RIM_INFO_TRANSFER")]
+    RimInfoTransfer,
+    #[serde(rename = "SECONDARY_RAT_USAGE")]
+    SecondaryRatUsage,
+    #[serde(rename = "PC5_QOS_PARA")]
+    Pc5QosPara,
+    #[serde(rename = "EARLY_STATUS_TRANS_CONTAINER")]
+    EarlyStatusTransContainer,
+    #[serde(rename = "UE_RADIO_CAPABILITY_FOR_PAGING")]
+    UeRadioCapabilityForPaging,
+}
+impl ::std::fmt::Display for NamfCommunicationNgapIeTypeKnown {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::PduResSetupReq => f.write_str("PDU_RES_SETUP_REQ"),
+            Self::PduResRelCmd => f.write_str("PDU_RES_REL_CMD"),
+            Self::PduResModReq => f.write_str("PDU_RES_MOD_REQ"),
+            Self::HandoverCmd => f.write_str("HANDOVER_CMD"),
+            Self::HandoverRequired => f.write_str("HANDOVER_REQUIRED"),
+            Self::HandoverPrepFail => f.write_str("HANDOVER_PREP_FAIL"),
+            Self::SrcToTarContainer => f.write_str("SRC_TO_TAR_CONTAINER"),
+            Self::TarToSrcContainer => f.write_str("TAR_TO_SRC_CONTAINER"),
+            Self::TarToSrcFailContainer => f.write_str("TAR_TO_SRC_FAIL_CONTAINER"),
+            Self::RanStatusTransContainer => f.write_str("RAN_STATUS_TRANS_CONTAINER"),
+            Self::SonConfigTransfer => f.write_str("SON_CONFIG_TRANSFER"),
+            Self::NrppaPdu => f.write_str("NRPPA_PDU"),
+            Self::UeRadioCapability => f.write_str("UE_RADIO_CAPABILITY"),
+            Self::RimInfoTransfer => f.write_str("RIM_INFO_TRANSFER"),
+            Self::SecondaryRatUsage => f.write_str("SECONDARY_RAT_USAGE"),
+            Self::Pc5QosPara => f.write_str("PC5_QOS_PARA"),
+            Self::EarlyStatusTransContainer => f.write_str("EARLY_STATUS_TRANS_CONTAINER"),
+            Self::UeRadioCapabilityForPaging => f.write_str("UE_RADIO_CAPABILITY_FOR_PAGING"),
+        }
+    }
+}
+impl ::std::str::FromStr for NamfCommunicationNgapIeTypeKnown {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "PDU_RES_SETUP_REQ" => Ok(Self::PduResSetupReq),
+            "PDU_RES_REL_CMD" => Ok(Self::PduResRelCmd),
+            "PDU_RES_MOD_REQ" => Ok(Self::PduResModReq),
+            "HANDOVER_CMD" => Ok(Self::HandoverCmd),
+            "HANDOVER_REQUIRED" => Ok(Self::HandoverRequired),
+            "HANDOVER_PREP_FAIL" => Ok(Self::HandoverPrepFail),
+            "SRC_TO_TAR_CONTAINER" => Ok(Self::SrcToTarContainer),
+            "TAR_TO_SRC_CONTAINER" => Ok(Self::TarToSrcContainer),
+            "TAR_TO_SRC_FAIL_CONTAINER" => Ok(Self::TarToSrcFailContainer),
+            "RAN_STATUS_TRANS_CONTAINER" => Ok(Self::RanStatusTransContainer),
+            "SON_CONFIG_TRANSFER" => Ok(Self::SonConfigTransfer),
+            "NRPPA_PDU" => Ok(Self::NrppaPdu),
+            "UE_RADIO_CAPABILITY" => Ok(Self::UeRadioCapability),
+            "RIM_INFO_TRANSFER" => Ok(Self::RimInfoTransfer),
+            "SECONDARY_RAT_USAGE" => Ok(Self::SecondaryRatUsage),
+            "PC5_QOS_PARA" => Ok(Self::Pc5QosPara),
+            "EARLY_STATUS_TRANS_CONTAINER" => Ok(Self::EarlyStatusTransContainer),
+            "UE_RADIO_CAPABILITY_FOR_PAGING" => Ok(Self::UeRadioCapabilityForPaging),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for NamfCommunicationNgapIeTypeKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for NamfCommunicationNgapIeTypeKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
 #[doc = "Data within an AMF Status Change Subscription request and response"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct NamfCommunicationSubscriptionData {
@@ -1699,128 +1821,6 @@ pub struct NgRanTargetId {
     #[serde(rename = "ranNodeId")]
     pub ran_node_id: GlobalRanNodeId,
     pub tai: Tai,
-}
-#[doc = "Indicates the supported NGAP IE types"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-#[serde(untagged)]
-pub enum NgapIeType {
-    Known(NgapIeTypeKnown),
-    Other(::std::string::String),
-}
-impl ::std::fmt::Display for NgapIeType {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match self {
-            Self::Known(x) => x.fmt(f),
-            Self::Other(x) => x.fmt(f),
-        }
-    }
-}
-impl ::std::convert::From<NgapIeTypeKnown> for NgapIeType {
-    fn from(value: NgapIeTypeKnown) -> Self {
-        Self::Known(value)
-    }
-}
-#[doc = "`NgapIeTypeKnown`"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum NgapIeTypeKnown {
-    #[serde(rename = "PDU_RES_SETUP_REQ")]
-    PduResSetupReq,
-    #[serde(rename = "PDU_RES_REL_CMD")]
-    PduResRelCmd,
-    #[serde(rename = "PDU_RES_MOD_REQ")]
-    PduResModReq,
-    #[serde(rename = "HANDOVER_CMD")]
-    HandoverCmd,
-    #[serde(rename = "HANDOVER_REQUIRED")]
-    HandoverRequired,
-    #[serde(rename = "HANDOVER_PREP_FAIL")]
-    HandoverPrepFail,
-    #[serde(rename = "SRC_TO_TAR_CONTAINER")]
-    SrcToTarContainer,
-    #[serde(rename = "TAR_TO_SRC_CONTAINER")]
-    TarToSrcContainer,
-    #[serde(rename = "TAR_TO_SRC_FAIL_CONTAINER")]
-    TarToSrcFailContainer,
-    #[serde(rename = "RAN_STATUS_TRANS_CONTAINER")]
-    RanStatusTransContainer,
-    #[serde(rename = "SON_CONFIG_TRANSFER")]
-    SonConfigTransfer,
-    #[serde(rename = "NRPPA_PDU")]
-    NrppaPdu,
-    #[serde(rename = "UE_RADIO_CAPABILITY")]
-    UeRadioCapability,
-    #[serde(rename = "RIM_INFO_TRANSFER")]
-    RimInfoTransfer,
-    #[serde(rename = "SECONDARY_RAT_USAGE")]
-    SecondaryRatUsage,
-    #[serde(rename = "PC5_QOS_PARA")]
-    Pc5QosPara,
-    #[serde(rename = "EARLY_STATUS_TRANS_CONTAINER")]
-    EarlyStatusTransContainer,
-    #[serde(rename = "UE_RADIO_CAPABILITY_FOR_PAGING")]
-    UeRadioCapabilityForPaging,
-}
-impl ::std::fmt::Display for NgapIeTypeKnown {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match *self {
-            Self::PduResSetupReq => f.write_str("PDU_RES_SETUP_REQ"),
-            Self::PduResRelCmd => f.write_str("PDU_RES_REL_CMD"),
-            Self::PduResModReq => f.write_str("PDU_RES_MOD_REQ"),
-            Self::HandoverCmd => f.write_str("HANDOVER_CMD"),
-            Self::HandoverRequired => f.write_str("HANDOVER_REQUIRED"),
-            Self::HandoverPrepFail => f.write_str("HANDOVER_PREP_FAIL"),
-            Self::SrcToTarContainer => f.write_str("SRC_TO_TAR_CONTAINER"),
-            Self::TarToSrcContainer => f.write_str("TAR_TO_SRC_CONTAINER"),
-            Self::TarToSrcFailContainer => f.write_str("TAR_TO_SRC_FAIL_CONTAINER"),
-            Self::RanStatusTransContainer => f.write_str("RAN_STATUS_TRANS_CONTAINER"),
-            Self::SonConfigTransfer => f.write_str("SON_CONFIG_TRANSFER"),
-            Self::NrppaPdu => f.write_str("NRPPA_PDU"),
-            Self::UeRadioCapability => f.write_str("UE_RADIO_CAPABILITY"),
-            Self::RimInfoTransfer => f.write_str("RIM_INFO_TRANSFER"),
-            Self::SecondaryRatUsage => f.write_str("SECONDARY_RAT_USAGE"),
-            Self::Pc5QosPara => f.write_str("PC5_QOS_PARA"),
-            Self::EarlyStatusTransContainer => f.write_str("EARLY_STATUS_TRANS_CONTAINER"),
-            Self::UeRadioCapabilityForPaging => f.write_str("UE_RADIO_CAPABILITY_FOR_PAGING"),
-        }
-    }
-}
-impl ::std::str::FromStr for NgapIeTypeKnown {
-    type Err = self::error::ConversionError;
-    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        match value {
-            "PDU_RES_SETUP_REQ" => Ok(Self::PduResSetupReq),
-            "PDU_RES_REL_CMD" => Ok(Self::PduResRelCmd),
-            "PDU_RES_MOD_REQ" => Ok(Self::PduResModReq),
-            "HANDOVER_CMD" => Ok(Self::HandoverCmd),
-            "HANDOVER_REQUIRED" => Ok(Self::HandoverRequired),
-            "HANDOVER_PREP_FAIL" => Ok(Self::HandoverPrepFail),
-            "SRC_TO_TAR_CONTAINER" => Ok(Self::SrcToTarContainer),
-            "TAR_TO_SRC_CONTAINER" => Ok(Self::TarToSrcContainer),
-            "TAR_TO_SRC_FAIL_CONTAINER" => Ok(Self::TarToSrcFailContainer),
-            "RAN_STATUS_TRANS_CONTAINER" => Ok(Self::RanStatusTransContainer),
-            "SON_CONFIG_TRANSFER" => Ok(Self::SonConfigTransfer),
-            "NRPPA_PDU" => Ok(Self::NrppaPdu),
-            "UE_RADIO_CAPABILITY" => Ok(Self::UeRadioCapability),
-            "RIM_INFO_TRANSFER" => Ok(Self::RimInfoTransfer),
-            "SECONDARY_RAT_USAGE" => Ok(Self::SecondaryRatUsage),
-            "PC5_QOS_PARA" => Ok(Self::Pc5QosPara),
-            "EARLY_STATUS_TRANS_CONTAINER" => Ok(Self::EarlyStatusTransContainer),
-            "UE_RADIO_CAPABILITY_FOR_PAGING" => Ok(Self::UeRadioCapabilityForPaging),
-            _ => Err("invalid value".into()),
-        }
-    }
-}
-impl ::std::convert::TryFrom<&str> for NgapIeTypeKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for NgapIeTypeKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
 }
 #[doc = "Indicates a NG-RAN failure event."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]

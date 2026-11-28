@@ -204,6 +204,95 @@ fn ue_security_capabilities(cap: &UeSecurityCapability) -> UESecurityCapabilitie
     }
 }
 
+/// The UE-AMBR the AMF gives gNBs, in bit/s, until it has the UE's
+/// subscription from the UDM.
+pub const UE_AMBR_BPS: u64 = 1_000_000_000;
+
+/// PDU SESSION RESOURCE SETUP REQUEST (TS 38.413 §9.2.1.1) for one session,
+/// with the NAS-PDU for the UE and the SMF's setup request transfer.
+pub fn pdu_session_resource_setup_request(
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    pdu_session_id: u8,
+    s_nssai: &SNssai,
+    nas: Option<Vec<u8>>,
+    transfer: Vec<u8>,
+) -> NGAP_PDU {
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as V;
+    let item = PDUSessionResourceSetupItemSUReq {
+        pdu_session_id: PDUSessionID(pdu_session_id),
+        pdu_session_nas_pdu: nas.map(NAS_PDU),
+        s_nssai: self::s_nssai(s_nssai),
+        pdu_session_resource_setup_request_transfer:
+            PDUSessionResourceSetupItemSUReqPDUSessionResourceSetupRequestTransfer(transfer),
+        ie_extensions: None,
+    };
+    let ambr = UEAggregateMaximumBitRate {
+        ue_aggregate_maximum_bit_rate_dl: BitRate(UE_AMBR_BPS),
+        ue_aggregate_maximum_bit_rate_ul: BitRate(UE_AMBR_BPS),
+        ie_extensions: None,
+    };
+    let ies = ies!(PDUSessionResourceSetupRequestProtocolIEs, PDUSessionResourceSetupRequestProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+        (ID_PDU_SESSION_RESOURCE_SETUP_LIST_SU_REQ, REJECT, Id_PDUSessionResourceSetupListSUReq(PDUSessionResourceSetupListSUReq(vec![item]))),
+        (ID_UE_AGGREGATE_MAXIMUM_BIT_RATE, IGNORE, Id_UEAggregateMaximumBitRate(ambr)),
+    );
+    initiating(
+        ID_PDU_SESSION_RESOURCE_SETUP,
+        Criticality::REJECT,
+        InitiatingMessageValue::Id_PDUSessionResourceSetup(PDUSessionResourceSetupRequest { protocol_i_es: ies }),
+    )
+}
+
+/// PDU SESSION RESOURCE RELEASE COMMAND (TS 38.413 §9.2.1.5) for one session.
+pub fn pdu_session_resource_release_command(
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    pdu_session_id: u8,
+    nas: Option<Vec<u8>>,
+    transfer: Vec<u8>,
+) -> NGAP_PDU {
+    use PDUSessionResourceReleaseCommandProtocolIEs_EntryValue as V;
+    let item = PDUSessionResourceToReleaseItemRelCmd {
+        pdu_session_id: PDUSessionID(pdu_session_id),
+        pdu_session_resource_release_command_transfer:
+            PDUSessionResourceToReleaseItemRelCmdPDUSessionResourceReleaseCommandTransfer(transfer),
+        ie_extensions: None,
+    };
+    let mut entries = vec![
+        PDUSessionResourceReleaseCommandProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_AMF_UE_NGAP_ID),
+            criticality: Criticality(Criticality::REJECT),
+            value: V::Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id)),
+        },
+        PDUSessionResourceReleaseCommandProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_RAN_UE_NGAP_ID),
+            criticality: Criticality(Criticality::REJECT),
+            value: V::Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id)),
+        },
+    ];
+    if let Some(nas) = nas {
+        entries.push(PDUSessionResourceReleaseCommandProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_NAS_PDU),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_NAS_PDU(NAS_PDU(nas)),
+        });
+    }
+    entries.push(PDUSessionResourceReleaseCommandProtocolIEs_Entry {
+        id: ProtocolIE_ID(ID_PDU_SESSION_RESOURCE_TO_RELEASE_LIST_REL_CMD),
+        criticality: Criticality(Criticality::REJECT),
+        value: V::Id_PDUSessionResourceToReleaseListRelCmd(PDUSessionResourceToReleaseListRelCmd(vec![item])),
+    });
+    initiating(
+        ID_PDU_SESSION_RESOURCE_RELEASE,
+        Criticality::REJECT,
+        InitiatingMessageValue::Id_PDUSessionResourceRelease(PDUSessionResourceReleaseCommand {
+            protocol_i_es: PDUSessionResourceReleaseCommandProtocolIEs(entries),
+        }),
+    )
+}
+
 /// UE CONTEXT RELEASE COMMAND (TS 38.413 §9.2.2.5).
 pub fn ue_context_release_command(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, cause: Cause) -> NGAP_PDU {
     use UEContextReleaseCommandProtocolIEs_EntryValue as V;
