@@ -17,11 +17,14 @@ RUN=$(mktemp -d)
 GNB_TEID=0x77
 
 cleanup() {
+  status=$?
   pkill -INT -f "corus-upf --config" 2>/dev/null && sleep 0.5 || true
   [ -n "${RUN:-}" ] && cp "$RUN"/*.log "$LOG/" 2>/dev/null || true
+  if [ "$status" -ne 0 ] && [ -n "${RUN:-}" ]; then
+    echo "FAIL; the UPF's log:"; sed -E 's/\x1b\[[0-9;]*m//g' "$RUN/upf.log" 2>/dev/null | tail -30
+  fi
   pkill -f pfcp-session 2>/dev/null || true
-  ip netns del ran 2>/dev/null || true
-  ip netns del dn 2>/dev/null || true
+  "$LAB/netns.sh" down
 }
 trap cleanup EXIT
 cleanup
