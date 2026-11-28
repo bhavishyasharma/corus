@@ -43,5 +43,7 @@ run the same round-trip test in CI.
 - `hampi`'s last release was in August 2025. If it stops being maintained, we
   may need to fork it or move to `oxirush-ngap`, which already passes the same
   corpus.
-- The generated module is large (27k lines). Keep it in its own crate so it
-  only recompiles when the spec changes.
+- The generated module is large (about 23k lines after rustfmt). Keep it in
+  its own crate so it only recompiles when the spec changes.
+- hampi's output is deterministic (identical across runs), so CI checks it is
+  up to date like the SBI models.

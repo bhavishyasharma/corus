@@ -10,3 +10,13 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+asn1-codecs.workspace = true
+asn1_codecs_derive.workspace = true
+bitvec.workspace = true
+log.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true

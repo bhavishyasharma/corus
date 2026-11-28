@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+asn1-compiler = "0.7.2"
 glob = "0.3"
 schemars = "0.8"
 serde = { version = "1", features = ["derive"] }

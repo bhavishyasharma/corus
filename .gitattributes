@@ -3,3 +3,4 @@ crates/sbi-models/src/generated/** linguist-generated=true
 # Vendored 3GPP specs.
 specs/5g-apis/** linguist-vendored=true
 specs/ngap/** linguist-vendored=true
+crates/ngap/src/generated.rs linguist-generated=true

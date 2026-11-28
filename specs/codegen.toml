@@ -21,3 +21,8 @@ roots = [
     "TS28623_*",
     "TS28541_*",
 ]
+
+# NGAP (TS 38.413), generated with hampi (ADR 0001).
+[ngap]
+inputs = ["specs/ngap/NGAP-38413-j40.asn"]
+output = "crates/ngap/src/generated.rs"

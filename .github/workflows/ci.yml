@@ -43,5 +43,5 @@ jobs:
       - name: Generated code is up to date
         run: |
           cargo xtask codegen
-          git diff --exit-code -- crates/sbi-models/src/generated
-          test -z "$(git status --porcelain -- crates/sbi-models/src/generated)"
+          git diff --exit-code -- crates/sbi-models/src/generated crates/ngap/src/generated.rs
+          test -z "$(git status --porcelain -- crates/sbi-models/src/generated crates/ngap/src/generated.rs)"
