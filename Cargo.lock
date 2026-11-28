@@ -541,6 +541,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "corus-console-form",
  "corus-sbi",
  "corus-sbi-models",
  "corus-subscriber-store",
@@ -560,6 +561,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "corus-console-form"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

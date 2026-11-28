@@ -5,19 +5,24 @@
 //! page's own origin with the operator's bearer token, which it keeps in
 //! memory only.
 //!
-//! This first version lists subscribers, shows a subscriber's documents
-//! (the console never returns the keys), creates subscribers from
-//! credentials and a service profile, and deletes them.
+//! It lists subscribers, creates them from credentials and a service
+//! profile, deletes them, and edits each of a subscriber's documents in a
+//! form built from the document's TS 29.505 schema ([`form`]). The console
+//! never returns the keys.
+
+mod form;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use corus_console_form::Schemas;
 use futures::AsyncReadExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::theme::Theme;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::http_client::{AsyncBody, HttpClient, http};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -180,6 +185,17 @@ enum Pane {
     New,
 }
 
+/// One document being edited.
+struct Editor {
+    resource: String,
+    schema: Value,
+    root: form::Node,
+    /// Whether the subscriber has this document.
+    exists: bool,
+    /// (JSON pointer in the document, problem), from the form or the console.
+    errors: Vec<(String, String)>,
+}
+
 struct ConsoleApp {
     api: String,
     token: Option<String>,
@@ -189,6 +205,13 @@ struct ConsoleApp {
     form: NewForm,
     busy: bool,
     message: Option<(bool, String)>,
+    /// The provisionable resources and their schemas.
+    resources: Vec<String>,
+    schemas: HashMap<String, Value>,
+    editor: Option<Editor>,
+    /// A document to (re)open in the editor at the next render, which has
+    /// the window that building inputs needs.
+    want_editor: Option<String>,
 }
 
 impl ConsoleApp {
@@ -203,6 +226,10 @@ impl ConsoleApp {
             form: NewForm::new(window, cx),
             busy: false,
             message: None,
+            resources: Vec::new(),
+            schemas: HashMap::new(),
+            editor: None,
+            want_editor: None,
         }
     }
 
@@ -248,8 +275,22 @@ impl ConsoleApp {
             cx,
             move |this, reply, cx| {
                 if reply.ok() {
-                    this.token = Some(token);
+                    this.resources = reply.body["resources"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| r["name"].as_str().map(str::to_string))
+                        .collect();
+                    this.token = Some(token.clone());
                     this.message = None;
+                    for name in this.resources.clone() {
+                        let path = format!("/resources/{name}/schema");
+                        this.request("GET", path, token.clone(), None, cx, move |this, reply, _| {
+                            if reply.ok() {
+                                this.schemas.insert(name, reply.body);
+                            }
+                        });
+                    }
                     this.refresh(cx);
                 } else if reply.status == 401 {
                     this.message = Some((true, "the token was not accepted".into()));
@@ -293,11 +334,19 @@ impl ConsoleApp {
             cx,
             move |this, reply, _| {
                 if reply.ok() {
+                    // Reopening the same subscriber (after a save) keeps the
+                    // document open, rebuilt from what the console stored.
+                    let same = matches!(&this.pane, Pane::Subscriber { supi: s, .. } if *s == supi);
                     this.pane = Pane::Subscriber {
                         supi,
                         documents: reply.body,
                     };
-                    this.message = None;
+                    if same {
+                        this.want_editor = this.editor.as_ref().map(|e| e.resource.clone());
+                    } else {
+                        this.editor = None;
+                        this.message = None;
+                    }
                 } else {
                     this.message = Some((true, reply.problem()));
                 }
@@ -339,12 +388,114 @@ impl ConsoleApp {
                 if reply.ok() {
                     this.message = Some((false, format!("deleted {supi}")));
                     this.pane = Pane::Empty;
+                    this.editor = None;
                     this.refresh(cx);
                 } else {
                     this.message = Some((true, reply.problem()));
                 }
             },
         );
+    }
+
+    /// Build the editor for `resource` of the open subscriber.
+    fn build_editor(&mut self, resource: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Pane::Subscriber { documents, .. } = &self.pane else {
+            return;
+        };
+        let Some(schema) = self.schemas.get(&resource).cloned() else {
+            self.message = Some((true, format!("the {resource} schema has not loaded")));
+            return;
+        };
+        let document = documents.get(&resource).cloned();
+        let s = Schemas::new(&schema);
+        let root = form::Node::build(&s, s.root(), document.as_ref(), false, window, cx);
+        self.editor = Some(Editor {
+            resource,
+            exists: document.is_some(),
+            schema,
+            root,
+            errors: Vec::new(),
+        });
+    }
+
+    pub(crate) fn edit_form(
+        &mut self,
+        path: &[form::Step],
+        edit: form::Edit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Editor { schema, root, .. }) = &mut self.editor {
+            let s = Schemas::new(schema);
+            if let Some(node) = root.at_mut(path) {
+                node.apply(edit, &s, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_document(&mut self, cx: &mut Context<Self>) {
+        let (Some(token), Pane::Subscriber { supi, .. }) = (self.token.clone(), &self.pane) else {
+            return;
+        };
+        let supi = supi.clone();
+        let Some(editor) = &mut self.editor else { return };
+        let value = match editor.root.value("", cx) {
+            Ok(v) => v.unwrap_or(Value::Null),
+            Err(problem) => {
+                editor.errors = vec![problem];
+                cx.notify();
+                return;
+            }
+        };
+        let resource = editor.resource.clone();
+        let path = format!("/subscribers/{supi}/{resource}");
+        self.request("PUT", path, token, Some(value), cx, move |this, reply, cx| {
+            if reply.ok() {
+                this.message = Some((false, format!("saved {resource}")));
+                if let Some(e) = &mut this.editor {
+                    e.errors.clear();
+                }
+                this.open(supi, cx);
+            } else {
+                this.message = Some((true, reply.body["detail"].as_str().unwrap_or("not saved").to_string()));
+                let prefix = format!("{resource}/");
+                let errors = reply.body["invalidParams"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| {
+                        let param = p["param"].as_str().unwrap_or_default();
+                        // Rules across documents name the resource first.
+                        let pointer = match param.strip_prefix(&prefix) {
+                            Some(rest) => format!("/{rest}"),
+                            None => param.to_string(),
+                        };
+                        (pointer, p["reason"].as_str().unwrap_or("invalid").to_string())
+                    })
+                    .collect();
+                if let Some(e) = &mut this.editor {
+                    e.errors = errors;
+                }
+            }
+        });
+    }
+
+    fn remove_document(&mut self, cx: &mut Context<Self>) {
+        let (Some(token), Pane::Subscriber { supi, .. }, Some(editor)) = (self.token.clone(), &self.pane, &self.editor)
+        else {
+            return;
+        };
+        let (supi, resource) = (supi.clone(), editor.resource.clone());
+        let path = format!("/subscribers/{supi}/{resource}");
+        self.request("DELETE", path, token, None, cx, move |this, reply, cx| {
+            if reply.ok() {
+                this.message = Some((false, format!("removed {resource}")));
+                this.open(supi, cx);
+            } else {
+                this.message = Some((true, reply.problem()));
+            }
+        });
     }
 
     fn render_message(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -452,40 +603,109 @@ impl ConsoleApp {
     }
 
     fn render_subscriber(&self, supi: &str, documents: &Value, cx: &mut Context<Self>) -> impl IntoElement {
-        let mono = cx.theme().mono_font_family.clone();
-        let text = serde_json::to_string_pretty(documents).unwrap_or_default();
+        let theme = cx.theme().clone();
         let s = supi.to_string();
-        v_flex()
+        let mut tabs = h_flex().gap_1().flex_wrap();
+        for name in &self.resources {
+            let selected = self.editor.as_ref().is_some_and(|e| e.resource == *name);
+            let present = documents.get(name).is_some();
+            let n = name.clone();
+            let mut tab = Button::new(SharedString::from(format!("tab-{name}")))
+                .small()
+                .label(if present {
+                    name.clone()
+                } else {
+                    format!("{name} (none)")
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.want_editor = Some(n.clone());
+                    this.message = None;
+                    cx.notify();
+                }));
+            tab = if selected { tab.primary() } else { tab.ghost() };
+            tabs = tabs.child(tab);
+        }
+        let mut pane = v_flex()
             .gap_3()
             .child(
                 h_flex()
                     .gap_3()
-                    .child(div().text_xl().font_family(mono.clone()).child(supi.to_string()))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_family(theme.mono_font_family.clone())
+                            .child(supi.to_string()),
+                    )
                     .child(
                         Button::new("delete")
                             .danger()
-                            .label("Delete")
+                            .small()
+                            .label("Delete subscriber")
                             .loading(self.busy)
                             .on_click(cx.listener(move |this, _, _, cx| this.delete(s.clone(), cx))),
                     ),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Keys are write-only and are not shown."),
-            )
-            .child(
-                v_flex()
-                    .font_family(mono)
-                    .text_sm()
-                    .children(text.lines().map(|l| div().child(l.replace(' ', "\u{00a0}")))),
-            )
+            .child(tabs);
+        match &self.editor {
+            None => {
+                pane = pane.child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child("Choose a document to edit."),
+                );
+            }
+            Some(editor) => {
+                let unplaced: Vec<String> = editor
+                    .errors
+                    .iter()
+                    .map(|(p, why)| {
+                        if p.is_empty() {
+                            why.clone()
+                        } else {
+                            format!("{p}: {why}")
+                        }
+                    })
+                    .collect();
+                let mut actions = h_flex().gap_2().child(
+                    Button::new("save")
+                        .primary()
+                        .small()
+                        .label(if editor.exists { "Save" } else { "Create" })
+                        .loading(self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_document(cx))),
+                );
+                if editor.exists {
+                    actions = actions.child(
+                        Button::new("remove-document")
+                            .ghost()
+                            .small()
+                            .label("Remove document")
+                            .on_click(cx.listener(|this, _, _, cx| this.remove_document(cx))),
+                    );
+                }
+                let ctx = form::Ctx {
+                    schemas: Schemas::new(&editor.schema),
+                    errors: &editor.errors,
+                };
+                pane = pane
+                    .child(actions)
+                    .children(
+                        unplaced
+                            .into_iter()
+                            .map(|e| div().text_xs().text_color(theme.danger).child(e)),
+                    )
+                    .child(form::render(&editor.root, Vec::new(), String::new(), &ctx, cx));
+            }
+        }
+        pane
     }
 }
 
 impl Render for ConsoleApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(resource) = self.want_editor.take() {
+            self.build_editor(resource, window, cx);
+        }
         let theme = cx.theme().clone();
         let root = div()
             .size_full()

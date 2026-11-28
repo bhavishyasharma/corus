@@ -84,13 +84,44 @@ pub struct Resource {
 
 impl Resource {
     /// Schema violations of `doc`: (JSON pointer, reason), at most `max`.
+    ///
+    /// A document that matches none of a schema's alternatives (`anyOf`,
+    /// `oneOf`, which 3GPP uses for nullable and extensible types) is
+    /// reported through the alternative that got deepest into it, so the
+    /// reason names the field at fault rather than its parent.
     pub fn violations(&self, doc: &Value, max: usize) -> Vec<(String, String)> {
-        self.validator
-            .iter_errors(doc)
-            .take(max)
-            .map(|e| (e.instance_path().to_string(), e.to_string()))
-            .collect()
+        let mut out = Vec::new();
+        for e in self.validator.iter_errors(doc) {
+            explain(&e, &mut out);
+            if out.len() >= max {
+                break;
+            }
+        }
+        out.truncate(max);
+        out
     }
+}
+
+fn explain(e: &jsonschema::ValidationError, out: &mut Vec<(String, String)>) {
+    use jsonschema::error::ValidationErrorKind as K;
+    let deepest = |errors: &[jsonschema::ValidationError]| {
+        errors
+            .iter()
+            .map(|e| e.instance_path().as_str().len())
+            .max()
+            .unwrap_or(0)
+    };
+    if let K::AnyOf { context } | K::OneOfNotValid { context } = e.kind() {
+        let here = e.instance_path().as_str().len();
+        let best = context.iter().max_by_key(|branch| deepest(branch));
+        if let Some(branch) = best.filter(|b| deepest(b) > here) {
+            for inner in branch {
+                explain(inner, out);
+            }
+            return;
+        }
+    }
+    out.push((e.instance_path().to_string(), e.to_string()));
 }
 
 /// The provisionable resources.
@@ -366,7 +397,8 @@ mod tests {
             5,
         );
         assert_eq!(bad.len(), 1, "{bad:?}");
-        assert!(bad[0].0.starts_with("/subscribedUeAmbr"), "{bad:?}");
+        assert_eq!(bad[0].0, "/subscribedUeAmbr/uplink", "{bad:?}");
+        assert!(bad[0].1.contains("does not match"), "{bad:?}");
         let sm = c.get("sm-data").unwrap();
         assert!(sm.violations(&json!([{ "singleNssai": { "sst": 1 } }]), 5).is_empty());
         assert!(!sm.violations(&json!([{ "singleNssai": { "sst": 300 } }]), 5).is_empty());

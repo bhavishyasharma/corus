@@ -50,6 +50,14 @@ specifications define, with no extra methods, paths or ports.
   the GUI is its own crate outside the workspace, pinned to the nightly
   gpui-kit uses, and built by `console/gui/build.sh`. It keeps the
   operator's token in memory only.
+- The GUI edits each document in a form built at run time from the
+  schema the console serves; `corus-console-form` (in the workspace, so
+  it is tested against the real schemas) reads a schema as field shapes.
+  An object shows its required members and the ones the document has,
+  and offers the rest to add, which keeps the large 3GPP models usable.
+  Errors from the console are shown at the field they name; a document
+  that matches none of a schema's alternatives is reported through the
+  alternative that got deepest into it.
 
 ## Consequences
 

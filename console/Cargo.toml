@@ -37,6 +37,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+corus-console-form = { path = "form" }
 corus-sbi-models.workspace = true
 corus-udr = { path = "../nf/udr" }
 reqwest.workspace = true

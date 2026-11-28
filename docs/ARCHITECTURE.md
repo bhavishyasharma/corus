@@ -215,6 +215,7 @@ corus/
 │   ├── nrf/  amf/  smf/  upf/  ausf/
 │   └── udm/  udr/  pcf/  nssf/
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
+│   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)
 ├── xtask/                  codegen and dev tasks: `cargo xtask codegen`
 ├── specs/                  vendored 3GPP OpenAPI YAML and ASN.1, with release tags

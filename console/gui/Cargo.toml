@@ -13,6 +13,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+corus-console-form = { path = "../form" }
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["component"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

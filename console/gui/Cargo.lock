@@ -1016,12 +1016,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-console-form"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "corus-console-gui"
 version = "0.0.0"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
  "console_log",
+ "corus-console-form",
  "futures",
  "gpui-kit",
  "log",

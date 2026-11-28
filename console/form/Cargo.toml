@@ -1,0 +1,15 @@
+[package]
+name = "corus-console-form"
+description = "Reads the console's JSON Schemas (TS 29.505 models) as form shapes for the web GUI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
