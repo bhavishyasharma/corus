@@ -2,12 +2,15 @@
 
 use std::net::SocketAddr;
 
+use corus_sbi::nrf::NrfConfig;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub sbi: SbiConfig,
+    /// The NRF to register with.
+    pub nrf: Option<NrfConfig>,
     pub store: StoreConfig,
 }
 

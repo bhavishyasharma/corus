@@ -7,6 +7,7 @@
 //!   malformed requests.
 //! - [`SbiError`]: an error response carrying `ProblemDetails`.
 //! - [`client::SbiClient`]: call other NFs.
+//! - [`nrf`]: register with the NRF and discover other NFs.
 //!
 //! TLS (rustls) is not wired in yet; servers and clients speak HTTP/2 over
 //! cleartext TCP with prior knowledge (h2c), as TS 29.500 allows inside a
@@ -15,6 +16,7 @@
 pub mod client;
 mod error;
 mod json;
+pub mod nrf;
 mod patch;
 pub mod server;
 

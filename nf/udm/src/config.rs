@@ -2,12 +2,15 @@
 
 use std::net::SocketAddr;
 
+use corus_sbi::nrf::NrfConfig;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub sbi: SbiConfig,
+    /// The NRF to register with and discover the UDR through.
+    pub nrf: Option<NrfConfig>,
     pub udr: UdrConfig,
 }
 
@@ -26,20 +29,12 @@ impl Default for SbiConfig {
     }
 }
 
-/// The UDR this UDM uses. (Discovery through the NRF is still to come.)
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct UdrConfig {
-    /// The UDR's apiRoot, such as `http://127.0.0.1:7780`.
-    pub api_root: String,
-}
-
-impl Default for UdrConfig {
-    fn default() -> Self {
-        UdrConfig {
-            api_root: "http://127.0.0.1:7780".into(),
-        }
-    }
+    /// A fixed UDR apiRoot, such as `http://127.0.0.1:7780`. If unset, the
+    /// UDR is discovered through the NRF.
+    pub api_root: Option<String>,
 }
 
 impl Config {

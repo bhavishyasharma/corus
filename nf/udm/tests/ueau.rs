@@ -52,7 +52,7 @@ impl Core {
     /// Start a UDM on the shared UDR; returns its UEAU base URL.
     async fn start_udm(&mut self) -> String {
         let mut config = Config::default();
-        config.udr.api_root = self.udr_root.clone();
+        config.udr.api_root = Some(self.udr_root.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ueau = format!("http://{}/nudm-ueau/v1", listener.local_addr().unwrap());
         let (stop, stopped) = oneshot::channel();

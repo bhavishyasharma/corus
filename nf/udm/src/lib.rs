@@ -16,10 +16,19 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use corus_sbi::client::SbiClient;
+use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
 use tokio::net::TcpListener;
 
 pub use config::Config;
 use udr::UdrClient;
+use uuid::Uuid;
+
+/// The services this UDM offers.
+pub const SERVICES: &[Service] = &[Service {
+    name: "nudm-ueau",
+    api_version_in_uri: "v1",
+    api_full_version: "1.4.0",
+}];
 
 /// Number of locks that serialise SQN claims per UE (see [`Udm::ue_lock`]).
 const UE_LOCKS: usize = 256;
@@ -68,10 +77,24 @@ pub async fn serve<F>(listener: TcpListener, config: Config, shutdown: F) -> any
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let udr = UdrClient::new(SbiClient::new()?, &config.udr.api_root);
+    let local = listener.local_addr()?;
+    let client = SbiClient::new()?;
+    let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
+    let udr = match (&config.udr.api_root, &nrf) {
+        (Some(root), _) => UdrClient::fixed(client.clone(), root),
+        (None, Some(nrf)) => UdrClient::discovered(client.clone(), nrf.clone()),
+        (None, None) => anyhow::bail!("configure [udr] api-root or an [nrf] to discover the UDR through"),
+    };
+    let registration = config.nrf.as_ref().zip(nrf).map(|(nrf_config, nrf)| {
+        let id = nrf_config.nf_instance_id.unwrap_or_else(Uuid::new_v4);
+        Registration::start(nrf, nf_profile(id, "UDM", advertised_addr(nrf_config, local), SERVICES))
+    });
+
     let udm = Arc::new(Udm::new(config, udr));
-    tracing::info!(addr = %listener.local_addr()?, udr = %udm.config.udr.api_root, "UDM serving SBI");
-    corus_sbi::server::serve(listener, ueau::router(udm), shutdown)
-        .await
-        .context("serving SBI")
+    tracing::info!(addr = %local, "UDM serving SBI");
+    let result = corus_sbi::server::serve(listener, ueau::router(udm), shutdown).await;
+    if let Some(registration) = registration {
+        registration.stop().await;
+    }
+    result.context("serving SBI")
 }

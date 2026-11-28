@@ -14,3 +14,27 @@ workspace = true
 [[bin]]
 name = "corus-ausf"
 path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+corus-crypto.workspace = true
+corus-sbi.workspace = true
+corus-sbi-models.workspace = true
+hex.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+corus-crypto.workspace = true
+corus-nrf = { path = "../nrf" }
+corus-udm = { path = "../udm" }
+corus-udr = { path = "../udr" }

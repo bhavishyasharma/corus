@@ -18,6 +18,7 @@ aes = "0.8"
 anyhow = "1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "tracing"] }
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 hmac = "0.12"

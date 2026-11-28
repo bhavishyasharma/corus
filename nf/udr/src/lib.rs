@@ -12,11 +12,20 @@ pub mod store;
 use std::future::Future;
 
 use anyhow::Context;
+use corus_sbi::client::SbiClient;
+use corus_sbi::nrf::{NrfClient, NrfConfig, Registration, Service, advertised_addr, nf_profile};
 use tokio::net::TcpListener;
 
 pub use config::Config;
 use config::StoreConfig;
 pub use store::SubscriberStore;
+
+/// The services this UDR offers.
+pub const SERVICES: &[Service] = &[Service {
+    name: "nudr-dr",
+    api_version_in_uri: "v2",
+    api_full_version: "2.4.2",
+}];
 
 /// Open the configured subscriber store.
 pub async fn open_store(config: &StoreConfig) -> anyhow::Result<SubscriberStore> {
@@ -41,7 +50,7 @@ where
     let listener = TcpListener::bind(config.sbi.bind)
         .await
         .with_context(|| format!("binding {}", config.sbi.bind))?;
-    serve(listener, store, shutdown).await
+    serve_registered(listener, store, config.nrf, shutdown).await
 }
 
 /// Serve `store` on an already bound listener until `shutdown` completes.
@@ -49,8 +58,33 @@ pub async fn serve<F>(listener: TcpListener, store: SubscriberStore, shutdown: F
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    tracing::info!(addr = %listener.local_addr()?, "UDR serving SBI");
-    corus_sbi::server::serve(listener, api::router(store), shutdown)
-        .await
-        .context("serving SBI")
+    serve_registered(listener, store, None, shutdown).await
+}
+
+/// Like [`serve`], registered with the NRF meanwhile if `nrf` is given.
+pub async fn serve_registered<F>(
+    listener: TcpListener,
+    store: SubscriberStore,
+    nrf: Option<NrfConfig>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let local = listener.local_addr()?;
+    let registration = match nrf {
+        Some(nrf_config) => {
+            let client = NrfClient::new(SbiClient::new()?, &nrf_config.api_root);
+            let id = nrf_config.nf_instance_id.unwrap_or_else(uuid::Uuid::new_v4);
+            let profile = nf_profile(id, "UDR", advertised_addr(&nrf_config, local), SERVICES);
+            Some(Registration::start(client, profile))
+        }
+        None => None,
+    };
+    tracing::info!(addr = %local, "UDR serving SBI");
+    let result = corus_sbi::server::serve(listener, api::router(store), shutdown).await;
+    if let Some(registration) = registration {
+        registration.stop().await;
+    }
+    result.context("serving SBI")
 }

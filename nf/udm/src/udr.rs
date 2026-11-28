@@ -1,6 +1,7 @@
 //! The UDR resources the UDM uses (TS 29.504, TS 29.505).
 
 use corus_sbi::client::{ClientError, SbiClient};
+use corus_sbi::nrf::NrfClient;
 use corus_sbi::{Cause, SbiError};
 use corus_sbi_models::{AuthEvent, AuthenticationSubscription};
 use http::StatusCode;
@@ -9,8 +10,16 @@ use serde_json::Value;
 #[derive(Debug, Clone)]
 pub struct UdrClient {
     client: SbiClient,
-    /// `{apiRoot}/nudr-dr/v2/subscription-data`
-    base: String,
+    location: Location,
+}
+
+/// Where the UDR is.
+#[derive(Debug, Clone)]
+enum Location {
+    /// A configured apiRoot.
+    Fixed(String),
+    /// Discovered through the NRF (which caches results).
+    Discovered(NrfClient),
 }
 
 /// The outcome of a conditional update.
@@ -22,11 +31,33 @@ pub enum Update {
 }
 
 impl UdrClient {
-    pub fn new(client: SbiClient, api_root: &str) -> Self {
+    /// A UDR at a fixed apiRoot.
+    pub fn fixed(client: SbiClient, api_root: &str) -> Self {
         UdrClient {
             client,
-            base: format!("{}/nudr-dr/v2/subscription-data", api_root.trim_end_matches('/')),
+            location: Location::Fixed(api_root.trim_end_matches('/').to_string()),
         }
+    }
+
+    /// A UDR discovered through the NRF.
+    pub fn discovered(client: SbiClient, nrf: NrfClient) -> Self {
+        UdrClient {
+            client,
+            location: Location::Discovered(nrf),
+        }
+    }
+
+    /// `{apiRoot}/nudr-dr/v2/subscription-data`
+    async fn base(&self) -> Result<String, SbiError> {
+        let root = match &self.location {
+            Location::Fixed(root) => root.clone(),
+            Location::Discovered(nrf) => nrf
+                .discover_api_root("UDR", "UDM", "nudr-dr")
+                .await
+                .map_err(upstream)?
+                .ok_or_else(|| SbiError::new(Cause::SystemFailure, "no UDR found through the NRF"))?,
+        };
+        Ok(format!("{root}/nudr-dr/v2/subscription-data"))
     }
 
     /// The UE's authentication subscription, or `None` if the UDR has none.
@@ -34,7 +65,10 @@ impl UdrClient {
         &self,
         supi: &str,
     ) -> Result<Option<AuthenticationSubscription>, SbiError> {
-        let url = format!("{}/{supi}/authentication-data/authentication-subscription", self.base);
+        let url = format!(
+            "{}/{supi}/authentication-data/authentication-subscription",
+            self.base().await?
+        );
         match self.client.get(&url).await {
             Ok(response) => response
                 .body
@@ -48,7 +82,10 @@ impl UdrClient {
     /// Apply a JSON Patch to the authentication subscription. A failed `test`
     /// operation is reported as [`Update::Conflict`].
     pub async fn patch_authentication_subscription(&self, supi: &str, ops: &Value) -> Result<Update, SbiError> {
-        let url = format!("{}/{supi}/authentication-data/authentication-subscription", self.base);
+        let url = format!(
+            "{}/{supi}/authentication-data/authentication-subscription",
+            self.base().await?
+        );
         match self.client.patch::<_, Value>(&url, ops).await {
             Ok(_) => Ok(Update::Applied),
             // The UDR answers a failed `test` with 400 INVALID_MSG_FORMAT.
@@ -58,7 +95,10 @@ impl UdrClient {
     }
 
     pub async fn put_authentication_status(&self, supi: &str, event: &AuthEvent) -> Result<(), SbiError> {
-        let url = format!("{}/{supi}/authentication-data/authentication-status", self.base);
+        let url = format!(
+            "{}/{supi}/authentication-data/authentication-status",
+            self.base().await?
+        );
         self.client
             .put::<_, Value>(&url, event)
             .await
@@ -67,7 +107,10 @@ impl UdrClient {
     }
 
     pub async fn delete_authentication_status(&self, supi: &str) -> Result<(), SbiError> {
-        let url = format!("{}/{supi}/authentication-data/authentication-status", self.base);
+        let url = format!(
+            "{}/{supi}/authentication-data/authentication-status",
+            self.base().await?
+        );
         match self.client.delete::<Value>(&url).await {
             Ok(_) => Ok(()),
             Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => Ok(()),
