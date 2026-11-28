@@ -30,6 +30,8 @@ pub struct N1N2 {
     /// The NGAP IE type (such as `PDU_RES_SETUP_REQ`) and its octets.
     pub n2: Option<(String, Vec<u8>)>,
     pub s_nssai: Option<SNssai>,
+    /// Told whether the UE is reachable now (`true`), or being paged.
+    pub reply: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
 /// Request types (TS 24.501 §9.11.3.47).
@@ -182,6 +184,7 @@ impl Ue {
                 n1,
                 n2,
                 s_nssai: Some(session.s_nssai),
+                reply: None,
             })
             .await?;
         }
@@ -190,7 +193,10 @@ impl Ue {
 
     /// Deliver an N1N2 message transfer: an N2 setup or release command (with
     /// the N1 message inside it), or N1 alone in DL NAS TRANSPORT.
-    pub(super) async fn n1n2(&mut self, transfer: N1N2) -> Step<()> {
+    pub(super) async fn n1n2(&mut self, mut transfer: N1N2) -> Step<()> {
+        if let Some(reply) = transfer.reply.take() {
+            let _ = reply.send(true);
+        }
         let psi = transfer.pdu_session_id;
         let nas = match transfer.n1 {
             Some(n1) => Some(self.dl_nas_transport(psi, n1)?),

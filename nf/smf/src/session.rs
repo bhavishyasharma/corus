@@ -142,7 +142,9 @@ pub async fn establish(n4: &N4, local_seid: u64, ue_ipv4: Ipv4Addr, dnn: &str) -
             ],
         )
         .await?;
-    established(&response)
+    let established = established(&response)?;
+    n4.set_remote_seid(local_seid, Some(established.upf_seid));
+    Ok(established)
 }
 
 /// The UPF's SEID and the N3 F-TEID it chose for PDR 1.

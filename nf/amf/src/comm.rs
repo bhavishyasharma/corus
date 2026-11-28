@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use corus_nas::types::SNssai;
 use corus_sbi::multipart::Multipart;
@@ -27,13 +28,15 @@ pub fn router(amf: Arc<Amf>) -> Router {
         .with_state(amf)
 }
 
-/// `POST /ue-contexts/{ueContextId}/n1-n2-messages`: queue the N1 and N2
-/// messages for the UE's task, which sends them (TS 29.518 §5.2.2.3.1).
+/// `POST /ue-contexts/{ueContextId}/n1-n2-messages`: hand the N1 and N2
+/// messages to the UE's task, which sends them (TS 29.518 §5.2.2.3.1):
+/// 200 `N1_N2_TRANSFER_INITIATED`, or for a UE in CM-IDLE, which the AMF
+/// pages, 202 `ATTEMPTING_TO_REACH_UE`.
 async fn n1n2_message_transfer(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
     Multipart { json: data, parts }: Multipart<Value>,
-) -> Result<Json<Value>, SbiError> {
+) -> Result<Response, SbiError> {
     // Check the body against its model.
     serde_json::from_value::<N1n2MessageTransferReqData>(data.clone())
         .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("N1N2MessageTransferReqData: {e}")))?;
@@ -73,11 +76,13 @@ async fn n1n2_message_transfer(
             format!("no UE context {ue_context_id}"),
         )
     })?;
+    let (reply, reached) = tokio::sync::oneshot::channel();
     let transfer = N1N2 {
         pdu_session_id,
         n1,
         n2,
         s_nssai,
+        reply: Some(reply),
     };
     ue.send(UeEvent::N1N2(transfer)).await.map_err(|_| {
         SbiError::new(
@@ -85,5 +90,14 @@ async fn n1n2_message_transfer(
             format!("UE context {ue_context_id} is gone"),
         )
     })?;
-    Ok(Json(json!({ "cause": "N1_N2_TRANSFER_INITIATED" })))
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(5), reached)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(true);
+    Ok(if reached {
+        Json(json!({ "cause": "N1_N2_TRANSFER_INITIATED" })).into_response()
+    } else {
+        (StatusCode::ACCEPTED, Json(json!({ "cause": "ATTEMPTING_TO_REACH_UE" }))).into_response()
+    })
 }

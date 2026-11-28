@@ -163,7 +163,7 @@ async fn create(
     let smf2 = smf.clone();
     tokio::spawn(async move {
         if let Err(e) = smf2
-            .n1n2_transfer(&context, accept, Some((info_type::PDU_RES_SETUP_REQ, n2)))
+            .n1n2_transfer(&context, Some(accept), Some((info_type::PDU_RES_SETUP_REQ, n2)))
             .await
         {
             tracing::warn!(supi = %context.supi, error = %e, "N1N2 message transfer failed");
@@ -181,6 +181,10 @@ async fn create(
 }
 
 /// 403 with the PDU SESSION ESTABLISHMENT REJECT (TS 29.502 §5.2.2.2.1).
+/// How long the UE has to come back after downlink data before the UPF is
+/// asked to notify again.
+const PAGING_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn create_error(psi: u8, pti: u8, gsm_cause: u8, sbi_cause: &str) -> Response {
     let reject = gsm::establishment_reject(psi, pti, gsm_cause);
     let body = json!({
@@ -349,6 +353,7 @@ impl Smf {
     }
 
     /// Delete the PFCP session, free the address and forget the context.
+    /// (The N4 side forgets the UPF's SEID with it.)
     async fn remove(&self, reference: &str) {
         let Some(context) = self
             .contexts
@@ -358,6 +363,7 @@ impl Smf {
         else {
             return;
         };
+        self.n4.set_remote_seid(context.local_seid, None);
         if let Err(e) = session::delete(&self.n4, context.upf_seid).await {
             tracing::warn!(supi = %context.supi, error = %e, "PFCP session deletion failed");
         }
@@ -367,13 +373,19 @@ impl Smf {
     }
 
     /// Namf_Communication N1N2MessageTransfer (TS 29.518 §5.2.2.3.1).
-    async fn n1n2_transfer(&self, context: &SmContext, n1: Vec<u8>, n2: Option<(&str, Vec<u8>)>) -> anyhow::Result<()> {
+    async fn n1n2_transfer(
+        &self,
+        context: &SmContext,
+        n1: Option<Vec<u8>>,
+        n2: Option<(&str, Vec<u8>)>,
+    ) -> anyhow::Result<Value> {
         let amf = self.amf_api_root(&context.amf_instance_id).await?;
-        let mut body = json!({
-            "n1MessageContainer": { "n1MessageClass": "SM", "n1MessageContent": { "contentId": "n1" } },
-            "pduSessionId": context.pdu_session_id,
-        });
-        let mut parts = vec![Part::new("n1", NAS, n1)];
+        let mut body = json!({ "pduSessionId": context.pdu_session_id });
+        let mut parts = Vec::new();
+        if let Some(n1) = n1 {
+            body["n1MessageContainer"] = json!({ "n1MessageClass": "SM", "n1MessageContent": { "contentId": "n1" } });
+            parts.push(Part::new("n1", NAS, n1));
+        }
         if let Some((kind, n2)) = n2 {
             body["n2InfoContainer"] = json!({
                 "n2InformationClass": "SM",
@@ -386,11 +398,66 @@ impl Smf {
             parts.push(Part::new("n2", NGAP, n2));
         }
         let url = format!("{amf}/namf-comm/v1/ue-contexts/{}/n1-n2-messages", context.supi);
-        self.client
+        let response = self
+            .client
             .send_multipart::<_, Value>(Method::POST, &url, &body, &parts)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(())
+        Ok(response
+            .body
+            .and_then(|m| m.json.get("cause").cloned())
+            .unwrap_or(Value::Null))
+    }
+
+    /// Downlink data for a session whose user plane is down (the UE is in
+    /// CM-IDLE): have the AMF reach the UE with the session's N2
+    /// information (TS 23.502 §4.2.3.3). If the user plane is not back
+    /// within [`PAGING_WAIT`], the UPF is asked to notify again.
+    pub async fn downlink_data(self: &Arc<Self>, local_seid: u64) {
+        let Some(context) = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .find(|c| c.local_seid == local_seid)
+            .cloned()
+        else {
+            return;
+        };
+        if context.gnb_n3.is_some() {
+            return;
+        }
+        let p = context.policy;
+        let transfer = n2::setup_request_transfer(
+            context.upf_n3.0,
+            context.upf_n3.1,
+            u64::from(p.ambr_uplink_kbps) * 1000,
+            u64::from(p.ambr_downlink_kbps) * 1000,
+            p.five_qi,
+            p.arp_priority,
+        );
+        match self
+            .n1n2_transfer(&context, None, Some((info_type::PDU_RES_SETUP_REQ, transfer)))
+            .await
+        {
+            Ok(cause) => {
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, %cause, "downlink data; the AMF is to reach the UE")
+            }
+            Err(e) => tracing::warn!(supi = %context.supi, error = %e, "downlink data; N1N2 transfer failed"),
+        }
+        let smf = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PAGING_WAIT).await;
+            let still_down = smf
+                .contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|c| c.local_seid == local_seid && c.gnb_n3.is_none());
+            if still_down {
+                let _ = session::buffer_downlink(&smf.n4, context.upf_seid).await;
+            }
+        });
     }
 
     async fn amf_api_root(&self, amf_instance_id: &str) -> anyhow::Result<String> {

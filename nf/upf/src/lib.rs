@@ -63,7 +63,8 @@ where
     };
     let sessions = Arc::new(Sessions::new(node_id.clone(), config.n3.address, datapath));
     tracing::info!(addr = %socket.local_addr()?, n3 = %config.n3.address, "UPF serving N4");
-    let server = tokio::spawn(n4::serve(socket, node_id, sessions.clone()));
+    let notifications = sessions.datapath().take_notifications();
+    let server = tokio::spawn(n4::serve(socket, node_id, sessions.clone(), notifications));
     tokio::spawn(async move {
         shutdown.await;
         server.abort();

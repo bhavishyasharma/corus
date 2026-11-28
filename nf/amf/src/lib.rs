@@ -90,6 +90,8 @@ pub struct Amf {
     ues: Mutex<HashMap<u64, mpsc::Sender<UeEvent>>>,
     /// Registered UEs by SUPI, for N1N2 message transfers.
     supis: Mutex<HashMap<String, mpsc::Sender<UeEvent>>>,
+    /// The gNBs set up with this AMF, by peer, for paging.
+    gnbs: Mutex<HashMap<String, mpsc::Sender<N2Out>>>,
     /// UE tasks by the 5G-TMSI of their 5G-GUTI, to find a UE that comes
     /// back from CM-IDLE.
     tmsis: Mutex<HashMap<u32, mpsc::Sender<UeEvent>>>,
@@ -136,6 +138,7 @@ impl Amf {
             ues: Mutex::default(),
             supis: Mutex::default(),
             tmsis: Mutex::default(),
+            gnbs: Mutex::default(),
         }))
     }
 
@@ -150,6 +153,39 @@ impl Amf {
 
     fn t3560(&self) -> Duration {
         Duration::from_secs(self.config.timers.t3560)
+    }
+
+    fn add_gnb(&self, peer: &str, tx: mpsc::Sender<N2Out>) {
+        self.gnbs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer.to_string(), tx);
+    }
+
+    fn remove_gnb(&self, peer: &str) {
+        self.gnbs.lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
+    }
+
+    /// Page the UE with 5G-TMSI `tmsi` through every gNB (TS 23.502
+    /// §4.2.3.3). Returns how many gNBs it went to.
+    fn page(&self, tmsi: u32) -> usize {
+        let Some(out) = N2Out::non_ue(&ngap::paging(&self.config, tmsi)) else {
+            return 0;
+        };
+        let gnbs: Vec<_> = self
+            .gnbs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for gnb in &gnbs {
+            let _ = gnb.try_send(N2Out {
+                stream: out.stream,
+                pdu: out.pdu.clone(),
+            });
+        }
+        gnbs.len()
     }
 
     /// An AMF UE NGAP ID no UE has.

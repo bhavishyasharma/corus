@@ -29,6 +29,10 @@ use crate::ngap::{self, InitialContextSetup, cause};
 /// four minutes more).
 const MOBILE_REACHABLE_MARGIN: Duration = Duration::from_secs(240);
 
+/// Paging (TS 24.501 §5.6.2, T3513): attempts, and the wait between them.
+const PAGING_ATTEMPTS: u8 = 3;
+const T3513: Duration = Duration::from_secs(4);
+
 /// How long the gNB has to answer INITIAL CONTEXT SETUP REQUEST.
 const CONTEXT_SETUP_WAIT: Duration = Duration::from_secs(10);
 
@@ -75,10 +79,26 @@ impl Ue {
         tracing::info!(supi = ?self.supi, sessions = self.sessions.len(), "CM-IDLE");
         let reachable = Duration::from_secs(self.amf.config.timers.t3512) + MOBILE_REACHABLE_MARGIN;
         let deadline = tokio::time::Instant::now() + reachable;
+        // While paging: when to page again, and how many more times.
+        let mut paging: Option<(tokio::time::Instant, u8)> = None;
         loop {
+            let wake = paging.map_or(deadline, |(next, _)| next.min(deadline));
             let event = match self.stashed.take() {
                 Some(r) => UeEvent::Reconnect(r),
-                None => match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                None => match tokio::time::timeout_at(wake, self.events.recv()).await {
+                    Err(_) if tokio::time::Instant::now() < deadline => {
+                        paging = match paging {
+                            Some((_, left)) if left > 0 => {
+                                self.page();
+                                Some((tokio::time::Instant::now() + T3513, left - 1))
+                            }
+                            _ => {
+                                tracing::info!(supi = ?self.supi, "no answer to paging");
+                                None
+                            }
+                        };
+                        continue;
+                    }
                     Err(_) => {
                         tracing::info!(supi = ?self.supi, "mobile reachable timer expired; implicitly deregistered");
                         return Err(Abort::Gone);
@@ -106,19 +126,32 @@ impl Ue {
                         }
                     }
                 }
-                UeEvent::N1N2(transfer) => {
-                    // Paging is not supported yet: the SMF's message is not
-                    // delivered (TS 23.502 §4.2.3.3).
-                    tracing::warn!(
-                        supi = ?self.supi,
-                        psi = transfer.pdu_session_id,
-                        "N1N2 message for a UE in CM-IDLE dropped; paging is not supported"
-                    );
+                UeEvent::N1N2(mut transfer) => {
+                    // Network-triggered service request (TS 23.502
+                    // §4.2.3.3): page the UE. Its Service Request then sets
+                    // up the user plane of its sessions with the SMF.
+                    if let Some(reply) = transfer.reply.take() {
+                        let _ = reply.send(false);
+                    }
+                    if transfer.n1.is_some() {
+                        tracing::warn!(supi = ?self.supi, psi = transfer.pdu_session_id, "N1 message for a UE in CM-IDLE dropped");
+                    }
+                    if paging.is_none() {
+                        self.page();
+                        paging = Some((tokio::time::Instant::now() + T3513, PAGING_ATTEMPTS - 1));
+                    }
                 }
                 // Left over from the released connection.
                 other => tracing::debug!(event = ?std::mem::discriminant(&other), "ignored in CM-IDLE"),
             }
         }
+    }
+
+    /// Page the UE through every gNB.
+    fn page(&self) {
+        let Some(guti) = &self.guti else { return };
+        let gnbs = self.amf.page(guti.tmsi);
+        tracing::info!(supi = ?self.supi, tmsi = format!("{:08x}", guti.tmsi), gnbs, "paging");
     }
 
     /// Tell the SMF that each session's user plane is down

@@ -28,6 +28,13 @@ program to find the next hop's MAC address, is one of them.
   access: up to two 4-octet extension headers (a gNB sends one, the PDU
   session container); other G-PDUs are dropped.
 
+- For a UE in CM-IDLE the SMF sets the downlink FAR to buffer and notify.
+  The program then reports the first downlink packet: it writes the UE's
+  address to a BPF ring buffer (whose helpers are not GPL-only) and makes
+  the rule drop, so one packet makes one PFCP Session Report Request. The
+  SMF re-arms the rule if the UE does not come back. Packets are not held
+  yet: they are dropped while the UE is paged.
+
 ## Consequences
 
 - The gNB must be on the N3 interface's link (or reached through a next hop

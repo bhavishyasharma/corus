@@ -13,10 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
-use aya::maps::{HashMap, MapData, PerCpuArray};
+use aya::maps::{HashMap, MapData, PerCpuArray, RingBuf};
 use aya::programs::{Xdp, XdpMode};
+use tokio::sync::mpsc;
+
 use corus_upf_common::{
-    COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, UPLINK_MAP, UplinkRule,
+    COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, EVENTS_MAP, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, UPLINK_MAP, UplinkRule,
 };
 
 use crate::datapath::Datapath;
@@ -37,6 +39,8 @@ pub struct Ebpf {
     n3: Arc<N3Link>,
     /// Downlink rules waiting for the gNB's MAC address.
     unresolved: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
+    /// Downlink data notifications, from the program's ring buffer.
+    notifications: Mutex<Option<mpsc::UnboundedReceiver<u32>>>,
 }
 
 impl std::fmt::Debug for Ebpf {
@@ -67,6 +71,8 @@ impl Ebpf {
         let uplink = HashMap::try_from(map(UPLINK_MAP)?)?;
         let downlink = Arc::new(Mutex::new(HashMap::try_from(map(DOWNLINK_MAP)?)?));
         let counters = PerCpuArray::try_from(map(COUNTERS_MAP)?)?;
+        let events = RingBuf::try_from(map(EVENTS_MAP)?)?;
+        let notifications = spawn_events(events)?;
         let n3 = Arc::new(N3Link {
             interface: n3.to_string(),
             ifindex: sysfs(n3, "ifindex")?.trim().parse()?,
@@ -81,8 +87,29 @@ impl Ebpf {
             counters,
             n3,
             unresolved,
+            notifications: Mutex::new(Some(notifications)),
         })
     }
+}
+
+/// Read downlink data notifications from the program's ring buffer, every
+/// 10 ms (registering its descriptor with the async runtime needs `unsafe`).
+fn spawn_events(mut events: RingBuf<MapData>) -> anyhow::Result<mpsc::UnboundedReceiver<u32>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        loop {
+            while let Some(item) = events.next() {
+                if let Ok(ue) = <[u8; 4]>::try_from(&*item) {
+                    let _ = tx.send(u32::from_ne_bytes(ue));
+                }
+            }
+            if tx.is_closed() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    Ok(rx)
 }
 
 impl Datapath for Ebpf {
@@ -97,6 +124,8 @@ impl Datapath for Ebpf {
     }
 
     fn set_downlink(&self, ue_ipv4: u32, mut rule: DownlinkRule) -> anyhow::Result<()> {
+        // A newer rule replaces one still waiting for its next hop.
+        lock(&self.unresolved).remove(&ue_ipv4);
         rule.ifindex = self.n3.ifindex;
         rule.smac = self.n3.mac;
         let gnb = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
@@ -118,6 +147,10 @@ impl Datapath for Ebpf {
         lock(&self.unresolved).remove(&ue_ipv4);
         let _ = lock(&self.downlink).remove(&ue_ipv4);
         Ok(())
+    }
+
+    fn take_notifications(&self) -> Option<mpsc::UnboundedReceiver<u32>> {
+        lock(&self.notifications).take()
     }
 
     fn counters(&self) -> [u64; 3] {

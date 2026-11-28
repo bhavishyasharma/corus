@@ -25,8 +25,9 @@ AMF (N2 on 10.200.0.1) and the UPF (N3 on veth-ran, N6 on veth-dn, with its
 XDP programs). The UE registers, opens a PDU session, pings 10.201.0.2
 through `uesimtun0` and the UPF, goes to CM-IDLE when the gNB releases it
 (`nr-cli ... ue-release`), comes back with a Service Request when it pings
-again, and deregisters. The packet that triggers the Service Request is
-lost: nothing buffers it yet. It prints PASS or FAIL; logs are in
+again, goes idle again and is paged when the data network host pings it,
+and deregisters. The first packet of each idle step is lost: nothing
+buffers it yet. It prints PASS or FAIL; logs are in
 `lab/out/logs`.
 
 `vm.sh` applies `lab/ueransim/*.patch` to UERANSIM. v3.2.7's gNB selects an

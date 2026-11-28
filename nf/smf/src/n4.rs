@@ -1,6 +1,8 @@
 //! The SMF's side of N4 (TS 29.244): one PFCP association with the UPF,
 //! and requests matched to responses by sequence number, retransmitted on
-//! T1 expiry (TS 29.244 §6.2).
+//! T1 expiry (TS 29.244 §6.2). Downlink data reports from the UPF (PFCP
+//! Session Report Request, TS 29.244 §7.5.8) are answered and passed on by
+//! the SMF's SEID ([`N4::take_reports`]).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -12,7 +14,7 @@ use corus_pfcp::ies::{self, NodeId, cause};
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
 use tokio::net::UdpSocket;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// T1, the wait for a response before retransmitting.
 const T1: Duration = Duration::from_secs(3);
@@ -28,7 +30,14 @@ pub struct N4 {
     next_sequence: AtomicU32,
     pending: Mutex<HashMap<u32, oneshot::Sender<Message>>>,
     associated: watch::Sender<bool>,
+    /// The UPF's SEID of each session, by the SMF's.
+    remote_seids: Mutex<HashMap<u64, u64>>,
+    reports_tx: mpsc::UnboundedSender<u64>,
+    reports: Mutex<Option<mpsc::UnboundedReceiver<u64>>>,
 }
+
+/// Report Type DLDR (TS 29.244 §8.2.21).
+const REPORT_TYPE_DLDR: u8 = 0x01;
 
 #[derive(Debug, thiserror::Error)]
 pub enum N4Error {
@@ -53,7 +62,11 @@ impl N4 {
             IpAddr::V6(a) if !a.is_unspecified() => NodeId::Ipv6(a),
             _ => NodeId::Ipv4(std::net::Ipv4Addr::LOCALHOST),
         };
+        let (reports_tx, reports) = mpsc::unbounded_channel();
         let n4 = Arc::new(N4 {
+            remote_seids: Mutex::default(),
+            reports_tx,
+            reports: Mutex::new(Some(reports)),
             socket,
             upf,
             node_id,
@@ -80,6 +93,22 @@ impl N4 {
 
     pub fn is_associated(&self) -> bool {
         *self.associated.borrow()
+    }
+
+    /// Remember the UPF's SEID for the SMF's `local` one, for answering the
+    /// UPF's requests about the session; `None` forgets it.
+    pub fn set_remote_seid(&self, local: u64, remote: Option<u64>) {
+        let mut seids = self.remote_seids.lock().unwrap_or_else(|e| e.into_inner());
+        match remote {
+            Some(remote) => seids.insert(local, remote),
+            None => seids.remove(&local),
+        };
+    }
+
+    /// Downlink data reports: the SMF's SEID of each session the UPF has
+    /// downlink data for. Taken once.
+    pub fn take_reports(&self) -> Option<mpsc::UnboundedReceiver<u64>> {
+        self.reports.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Set up the association (TS 29.244 §6.2.6), retrying until the UPF accepts.
@@ -184,6 +213,35 @@ impl N4 {
                         ies::cause(cause::REQUEST_ACCEPTED),
                         ies::recovery_time_stamp(self.recovery),
                     ],
+                )
+            }
+            m::SESSION_REPORT_REQUEST => {
+                let local = request.header.seid.unwrap_or(0);
+                let remote = self
+                    .remote_seids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&local)
+                    .copied();
+                let report_type = request
+                    .ie(t::REPORT_TYPE)
+                    .and_then(|r| r.octets())
+                    .and_then(|o| o.first().copied())
+                    .unwrap_or(0);
+                let result = match remote {
+                    None => cause::SESSION_CONTEXT_NOT_FOUND,
+                    Some(_) => {
+                        if report_type & REPORT_TYPE_DLDR != 0 {
+                            let _ = self.reports_tx.send(local);
+                        }
+                        cause::REQUEST_ACCEPTED
+                    }
+                };
+                Message::new(
+                    m::SESSION_REPORT_RESPONSE,
+                    Some(remote.unwrap_or(0)),
+                    sequence,
+                    vec![ies::cause(result)],
                 )
             }
             other => {

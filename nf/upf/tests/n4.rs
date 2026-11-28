@@ -11,7 +11,7 @@ use corus_smf::n4::N4;
 use corus_smf::session;
 use corus_upf::config::{Config, N3Config};
 use corus_upf::datapath::Memory;
-use corus_upf_common::{ACTION_DROP, ACTION_FORWARD, be_key};
+use corus_upf_common::{ACTION_DROP, ACTION_FORWARD, ACTION_NOTIFY, be_key};
 use tokio::net::UdpSocket;
 
 const N3: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
@@ -128,4 +128,41 @@ async fn retransmitted_requests_are_not_applied_twice() {
     }
     assert_eq!(answers[0], answers[1], "the same response");
     assert_eq!(sessions.count(), 1, "one session");
+}
+
+/// A session whose user plane is down (the UE in CM-IDLE) reports its first
+/// downlink packet to the SMF, once, until the SMF re-arms it.
+#[tokio::test]
+async fn downlink_data_is_reported_once() {
+    let (memory, _sessions, n4, _) = start().await;
+    let mut reports = n4.take_reports().unwrap();
+    let established = session::establish(&n4, 0x2001, UE, "internet").await.unwrap();
+    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+        .await
+        .unwrap();
+    session::buffer_downlink(&n4, established.upf_seid).await.unwrap();
+    let action = |memory: &Memory| memory.downlink.lock().unwrap()[&be_key(UE.octets())].action;
+    assert_eq!(action(&memory), ACTION_NOTIFY);
+
+    memory.downlink_packet(be_key(UE.octets()));
+    let seid = tokio::time::timeout(Duration::from_secs(5), reports.recv())
+        .await
+        .unwrap();
+    assert_eq!(seid, Some(0x2001), "reported with the SMF's SEID");
+    assert_eq!(action(&memory), ACTION_DROP, "one notification");
+    memory.downlink_packet(be_key(UE.octets()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), reports.recv())
+            .await
+            .is_err(),
+        "no second report"
+    );
+
+    // The SMF re-arms notification, as after paging that went unanswered.
+    session::buffer_downlink(&n4, established.upf_seid).await.unwrap();
+    memory.downlink_packet(be_key(UE.octets()));
+    let seid = tokio::time::timeout(Duration::from_secs(5), reports.recv())
+        .await
+        .unwrap();
+    assert_eq!(seid, Some(0x2001));
 }

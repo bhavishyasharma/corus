@@ -141,6 +141,16 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         contexts: Mutex::default(),
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
     });
+    // Downlink data reports from the UPF.
+    if let Some(mut reports) = smf.n4.take_reports() {
+        let weak = Arc::downgrade(&smf);
+        tokio::spawn(async move {
+            while let Some(seid) = reports.recv().await {
+                let Some(smf) = weak.upgrade() else { return };
+                tokio::spawn(async move { smf.downlink_data(seid).await });
+            }
+        });
+    }
     Ok((smf, Serving { listener, registration }))
 }
 

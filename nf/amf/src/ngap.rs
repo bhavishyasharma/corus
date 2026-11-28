@@ -221,6 +221,42 @@ pub fn initial_context_setup_request(config: &Config, ics: InitialContextSetup<'
     )
 }
 
+/// PAGING (TS 38.413 §9.2.4.1) for the UE with 5G-TMSI `tmsi` of this AMF,
+/// in every TAI the AMF serves (the UE's registration area).
+pub fn paging(config: &Config, tmsi: u32) -> NGAP_PDU {
+    use PagingProtocolIEs_EntryValue as V;
+    let g = &config.guami;
+    let identity = UEPagingIdentity::FiveG_S_TMSI(FiveG_S_TMSI {
+        amf_set_id: AMFSetID(bits(u64::from(g.set_id), 10)),
+        amf_pointer: AMFPointer(bits(u64::from(g.pointer), 6)),
+        five_g_tmsi: FiveG_TMSI(tmsi.to_be_bytes().to_vec()),
+        ie_extensions: None,
+    });
+    let tais = TAIListForPaging(
+        config
+            .tacs
+            .iter()
+            .map(|t| TAIListForPagingItem {
+                tai: TAI {
+                    plmn_identity: plmn_identity(&g.plmn()),
+                    tac: tac(*t),
+                    ie_extensions: None,
+                },
+                ie_extensions: None,
+            })
+            .collect(),
+    );
+    let ies = ies!(PagingProtocolIEs, PagingProtocolIEs_Entry, V;
+        (ID_UE_PAGING_IDENTITY, IGNORE, Id_UEPagingIdentity(identity)),
+        (ID_TAI_LIST_FOR_PAGING, IGNORE, Id_TAIListForPaging(tais)),
+    );
+    initiating(
+        ID_PAGING,
+        Criticality::IGNORE,
+        InitiatingMessageValue::Id_Paging(Paging { protocol_i_es: ies }),
+    )
+}
+
 /// The UE's algorithms for the gNB (TS 38.413 §9.3.1.86): 16-bit strings
 /// whose first bit is algorithm 1 (the NAS bitmaps start at algorithm 0).
 fn ue_security_capabilities(cap: &UeSecurityCapability) -> UESecurityCapabilities {

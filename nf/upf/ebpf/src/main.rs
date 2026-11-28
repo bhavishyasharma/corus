@@ -20,10 +20,10 @@ use core::ptr;
 use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS};
 use aya_ebpf::helpers::{bpf_redirect, bpf_xdp_adjust_head};
 use aya_ebpf::macros::{map, xdp};
-use aya_ebpf::maps::{HashMap, PerCpuArray};
+use aya_ebpf::maps::{HashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use corus_upf_common::{
-    ACTION_FORWARD, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, UplinkRule,
+    ACTION_DROP, ACTION_FORWARD, ACTION_NOTIFY, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, UplinkRule,
 };
 
 #[unsafe(no_mangle)]
@@ -35,6 +35,11 @@ static UPLINK: HashMap<u32, UplinkRule> = HashMap::with_max_entries(65_536, 0);
 
 #[map(name = "DOWNLINK")]
 static DOWNLINK: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
+
+/// Downlink data notifications (`EVENTS_MAP`): the UE address of a rule
+/// that was `ACTION_NOTIFY`. Ring buffer helpers are not GPL-only.
+#[map(name = "EVENTS")]
+static EVENTS: RingBuf = RingBuf::with_byte_size(4096, 0);
 
 #[map(name = "COUNTERS")]
 static COUNTERS_MAP: PerCpuArray<u64> = PerCpuArray::with_max_entries(COUNTERS, 0);
@@ -173,6 +178,15 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     let Some(rule) = (unsafe { DOWNLINK.get(&ue) }) else {
         return Ok(XDP_PASS);
     };
+    if rule.action == ACTION_NOTIFY {
+        // The first packet for a UE in CM-IDLE: notify once, then drop.
+        let _ = EVENTS.output(&ue, 0);
+        if let Some(r) = DOWNLINK.get_ptr_mut(&ue) {
+            unsafe { (*r).action = ACTION_DROP };
+        }
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
     if rule.action != ACTION_FORWARD || rule.ifindex == 0 {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);

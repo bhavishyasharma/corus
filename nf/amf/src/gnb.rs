@@ -35,6 +35,9 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                 InitiatingMessageValue::Id_NGSetup(request) => {
                     let response = ng_setup(&amf, &request, &peer);
                     set_up = matches!(response, NGAP_PDU::SuccessfulOutcome(_));
+                    if set_up {
+                        amf.add_gnb(&peer, association.tx.clone());
+                    }
                     send(&association.tx, N2Out::non_ue(&response)).await;
                 }
                 _ if !set_up => {
@@ -181,6 +184,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
     }
 
     tracing::info!(%peer, "N2 association down");
+    amf.remove_gnb(&peer);
     for id in ues {
         if let Some(ue) = amf.ue(id) {
             let _ = ue.send(UeEvent::N2Lost).await;

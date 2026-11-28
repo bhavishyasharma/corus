@@ -11,6 +11,9 @@
 pub const UPLINK_MAP: &str = "UPLINK";
 pub const DOWNLINK_MAP: &str = "DOWNLINK";
 pub const COUNTERS_MAP: &str = "COUNTERS";
+/// A ring buffer of downlink data notifications: the `u32` key (UE IPv4
+/// address) of a downlink rule that was `ACTION_NOTIFY`.
+pub const EVENTS_MAP: &str = "EVENTS";
 
 /// Program names.
 pub const N3_PROGRAM: &str = "upf_n3";
@@ -22,6 +25,10 @@ pub const GTPU_PORT: u16 = 2152;
 /// Rule actions.
 pub const ACTION_DROP: u8 = 0;
 pub const ACTION_FORWARD: u8 = 1;
+/// Downlink for a UE in CM-IDLE: drop, and tell userspace about the first
+/// packet (the program then makes the rule `ACTION_DROP`), so the SMF can
+/// have the UE paged.
+pub const ACTION_NOTIFY: u8 = 2;
 
 /// Counter indexes.
 pub const COUNTER_UPLINK: u32 = 0;

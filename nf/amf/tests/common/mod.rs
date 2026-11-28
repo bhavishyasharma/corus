@@ -218,6 +218,9 @@ impl Core {
 pub struct FakeUpf {
     pub addr: std::net::SocketAddr,
     pub requests: Arc<std::sync::Mutex<Vec<corus_pfcp::Message>>>,
+    socket: Arc<tokio::net::UdpSocket>,
+    /// The SMF's address and SEID of the last session established.
+    last_session: Arc<std::sync::Mutex<Option<(std::net::SocketAddr, u64)>>>,
 }
 
 /// The N3 address the simulated UPF gives.
@@ -228,11 +231,15 @@ impl FakeUpf {
         use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, cause};
         use corus_pfcp::types::{ie as t, message as m};
         use corus_pfcp::{Ie, Message};
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = socket.local_addr().unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = requests.clone();
+        let last_session = Arc::new(std::sync::Mutex::new(None));
+        let last = last_session.clone();
+        let server = socket.clone();
         tokio::spawn(async move {
+            let socket = server;
             let mut buf = vec![0u8; 65535];
             let mut next_teid = 0x100u32;
             let node = NodeId::Ipv4(std::net::Ipv4Addr::LOCALHOST).to_ie();
@@ -253,6 +260,7 @@ impl FakeUpf {
                     }
                     m::SESSION_ESTABLISHMENT_REQUEST => {
                         let smf_seid = FSeid::from_ie(request.ie(t::F_SEID).unwrap()).unwrap().seid;
+                        *last.lock().unwrap() = Some((from, smf_seid));
                         next_teid += 1;
                         let created = Ie::grouped(
                             t::CREATED_PDR,
@@ -284,13 +292,41 @@ impl FakeUpf {
                     m::SESSION_DELETION_REQUEST => {
                         Message::new(m::SESSION_DELETION_RESPONSE, Some(0), seq, vec![accepted])
                     }
+                    // The SMF's answer to a report: kept, not answered.
+                    m::SESSION_REPORT_RESPONSE => {
+                        log.lock().unwrap().push(request);
+                        continue;
+                    }
                     _ => continue,
                 };
                 log.lock().unwrap().push(request);
                 socket.send_to(&response.encode().unwrap(), from).await.unwrap();
             }
         });
-        FakeUpf { addr, requests }
+        FakeUpf {
+            addr,
+            requests,
+            socket,
+            last_session,
+        }
+    }
+
+    /// PFCP Session Report Request with a downlink data report for the last
+    /// session established, as the UPF sends for a UE in CM-IDLE.
+    pub async fn report_downlink_data(&self) {
+        use corus_pfcp::types::{ie as t, message as m};
+        use corus_pfcp::{Ie, Message, ies};
+        let (smf, seid) = self.last_session.lock().unwrap().expect("a session");
+        let request = Message::new(
+            m::SESSION_REPORT_REQUEST,
+            Some(seid),
+            0x77,
+            vec![
+                Ie::new(t::REPORT_TYPE, vec![0x01]),
+                Ie::grouped(t::DOWNLINK_DATA_REPORT, vec![ies::pdr_id(2)]),
+            ],
+        );
+        self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
     }
 
     /// The requests of a message type received so far.

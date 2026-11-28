@@ -9,14 +9,14 @@
 //! - a QER whose QFI goes into the downlink PDU session container.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddress, apply_action, cause, interface};
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
-use corus_upf_common::{ACTION_DROP, ACTION_FORWARD, DownlinkRule, UplinkRule, be_key};
+use corus_upf_common::{ACTION_DROP, ACTION_FORWARD, ACTION_NOTIFY, DownlinkRule, UplinkRule, be_key};
 
 use crate::datapath::Datapath;
 
@@ -38,6 +38,8 @@ struct Far {
 struct Session {
     /// The SMF's SEID, for the header of responses.
     cp_seid: u64,
+    /// Where the SMF sent the establishment from: reports go there.
+    peer: SocketAddr,
     pdrs: BTreeMap<u16, Pdr>,
     fars: BTreeMap<u32, Far>,
     qfi: u8,
@@ -79,16 +81,20 @@ impl Sessions {
         }
     }
 
+    pub fn datapath(&self) -> &Arc<dyn Datapath> {
+        &self.datapath
+    }
+
     pub fn count(&self) -> usize {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Handle a session-related request; returns the response.
-    pub fn handle(&self, request: &Message) -> Message {
+    /// Handle a session-related request from `from`; returns the response.
+    pub fn handle(&self, request: &Message, from: SocketAddr) -> Message {
         let seq = request.header.sequence_number;
         let seid = request.header.seid.unwrap_or(0);
         match request.message_type() {
-            m::SESSION_ESTABLISHMENT_REQUEST => self.establish(request),
+            m::SESSION_ESTABLISHMENT_REQUEST => self.establish(request, from),
             m::SESSION_MODIFICATION_REQUEST => {
                 let result = self.modify(seid, request);
                 self.reply(m::SESSION_MODIFICATION_RESPONSE, seid, seq, result)
@@ -125,7 +131,7 @@ impl Sessions {
     }
 
     /// PFCP Session Establishment (TS 29.244 §7.5.2).
-    fn establish(&self, request: &Message) -> Message {
+    fn establish(&self, request: &Message, from: SocketAddr) -> Message {
         let seq = request.header.sequence_number;
         let cp = match request.ie(t::F_SEID).map(FSeid::from_ie) {
             Some(Ok(f)) => f,
@@ -140,6 +146,7 @@ impl Sessions {
         };
         let mut session = Session {
             cp_seid: cp.seid,
+            peer: from,
             pdrs: BTreeMap::new(),
             fars: BTreeMap::new(),
             qfi: 0,
@@ -326,6 +333,25 @@ impl Sessions {
         ))
     }
 
+    /// The session whose downlink rule has key `ue_ipv4`: where to report
+    /// downlink data for it (TS 29.244 §5.2.4.1), its CP SEID and the PDR.
+    pub fn downlink_data(&self, ue_ipv4: u32) -> Option<(SocketAddr, u64, u16)> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.values().find_map(|s| {
+            if !s.downlink.contains(&ue_ipv4) {
+                return None;
+            }
+            let pdr = s
+                .pdrs
+                .iter()
+                .find(|(_, p)| {
+                    p.source_interface == interface::CORE && p.ue_ipv4.map(|a| be_key(a.octets())) == Some(ue_ipv4)
+                })
+                .map(|(id, _)| *id)?;
+            Some((s.peer, s.cp_seid, pdr))
+        })
+    }
+
     /// Make the datapath match the session's rules.
     fn install(&self, session: &mut Session) {
         let mut uplink = Vec::new();
@@ -333,6 +359,9 @@ impl Sessions {
         for pdr in session.pdrs.values() {
             let far = pdr.far_id.and_then(|id| session.fars.get(&id));
             let forward = far.is_some_and(|f| f.action & apply_action::FORW != 0);
+            // Buffering with notification (a UE in CM-IDLE): the datapath
+            // reports the first downlink packet.
+            let notify = !forward && far.is_some_and(|f| f.action & apply_action::NOCP != 0);
             match (pdr.source_interface, pdr.teid, pdr.ue_ipv4) {
                 (interface::ACCESS, Some(teid), ue) => {
                     let key = be_key(teid.to_be_bytes());
@@ -352,6 +381,8 @@ impl Sessions {
                     let rule = DownlinkRule {
                         action: if forward && outer.is_some() {
                             ACTION_FORWARD
+                        } else if notify {
+                            ACTION_NOTIFY
                         } else {
                             ACTION_DROP
                         },

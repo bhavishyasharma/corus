@@ -3,7 +3,8 @@
 # namespace, a data network host in the dn namespace (lab/netns.sh). The UE
 # registers, opens a PDU session, pings the data network host through the
 # UPF, goes to CM-IDLE when the gNB releases it, comes back with a Service
-# Request for the next ping, and deregisters.
+# Request for the next ping, goes idle again and is paged when the data
+# network host pings it, and deregisters.
 #   limactl shell corus -- sudo "$PWD/lab/run.sh"
 set -u
 LAB=$(cd "$(dirname "$0")" && pwd)
@@ -60,13 +61,25 @@ ip netns exec ran ping -I uesimtun0 -c 3 -W 3 10.201.0.2 > "$RUN/ping-idle.log" 
 PING_IDLE=$?
 cat "$RUN/ping-idle.log"
 
+# Network-triggered: idle again, and the data network host pings the UE. The
+# UPF reports the downlink data, the AMF pages the UE, and its Service
+# Request brings the user plane back.
+UE_ID=$(ip netns exec ran "$U/build/nr-cli" "$GNB" -e ue-list | sed -n 's/.*ue-id: *\([0-9]*\).*/\1/p' | head -1)
+ip netns exec ran "$U/build/nr-cli" "$GNB" -e "ue-release ${UE_ID:-1}" >> "$RUN/cli.log" 2>&1
+for _ in $(seq 100); do [ "$(grep -c "CM-IDLE" "$RUN/amf.log")" -ge 2 ] && break; sleep 0.1; done
+UE_IP=$(ip netns exec ran ip -4 -o addr show uesimtun0 | awk '{print $4}' | cut -d/ -f1)
+ip netns exec dn ping -c 5 -W 3 "$UE_IP" > "$RUN/ping-paged.log" 2>&1
+PING_PAGED=$?
+cat "$RUN/ping-paged.log"
+
 ip netns exec ran "$U/build/nr-cli" $SUPI -e "deregister normal" >> "$RUN/cli.log" 2>&1
 sleep 2
 
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
-if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && strip "$RUN/amf.log" | grep -q "CM-CONNECTED" \
+if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && strip "$RUN/amf.log" | grep -q "paging" \
+   && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, went idle, came back with a Service Request, pinged again, and deregistered (logs in $LOG)"
+  echo "PASS: the UE registered, pinged the data network through the UPF, went idle, came back with a Service Request, pinged again, was paged for downlink data, and deregistered (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

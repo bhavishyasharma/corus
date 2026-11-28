@@ -39,9 +39,10 @@ NFs in scope: **NRF, AMF, SMF, UPF, AUSF, UDM, UDR, PCF** (static policy) and
 Since milestone 1: subscription data from the UDM (allowed NSSAI, UE-AMBR,
 default DNN, Session-AMBR and default QoS), subscriber provisioning through
 `corus-console`, and CM-IDLE: AN release keeps the UE's context and
-sessions with downlink buffered at the UPF, and a Service Request brings the
-user plane back (TS 23.502 §4.2.6, §4.2.3.2). Network-triggered service
-request (paging) is next.
+sessions, a Service Request brings the user plane back (TS 23.502 §4.2.6,
+§4.2.3.2), and downlink data for an idle UE has the UPF report it, the SMF
+ask the AMF to reach the UE, and the AMF page it (§4.2.3.3). The UPF does
+not hold downlink packets while the UE is paged yet.
 
 ## System view
 
