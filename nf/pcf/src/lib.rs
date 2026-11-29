@@ -4,13 +4,15 @@
 //! the SMF's PDU sessions and `Npcf_AMPolicyControl` ([`ampolicy`], TS
 //! 29.507) for the AMF's UEs. The PCF authorises the subscribed values the
 //! SMF and AMF pass in, within the operator's rules in its configuration
-//! ([`policy`]). Per-UE policy data from the UDR (TS 29.519) is still to
-//! come. The PCF registers with the NRF when one is configured.
+//! ([`policy`]), which can match the subscriber categories in the UE's
+//! policy data from the UDR ([`udr`], TS 29.519). The PCF registers with
+//! the NRF when one is configured, and discovers the UDR through it.
 
 pub mod ampolicy;
 pub mod config;
 pub mod policy;
 pub mod smpolicy;
+pub mod udr;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -46,6 +48,8 @@ pub struct Pcf {
     pub nf_instance_id: Uuid,
     pub sm_policies: smpolicy::Associations,
     pub am_policies: ampolicy::Associations,
+    /// Where policy data is read, if anywhere.
+    pub udr: Option<udr::UdrClient>,
 }
 
 /// `http://<authority>` of a request, for the Location of what it creates.
@@ -107,6 +111,17 @@ where
         .as_ref()
         .and_then(|n| n.nf_instance_id)
         .unwrap_or_else(Uuid::new_v4);
+    let udr = match (&config.udr.api_root, &config.nrf) {
+        (Some(root), _) => Some(udr::UdrClient::fixed(client.clone(), root)),
+        (None, Some(nrf)) => Some(udr::UdrClient::discovered(
+            client.clone(),
+            NrfClient::new(client.clone(), &nrf.api_root),
+        )),
+        (None, None) => {
+            tracing::info!("no [udr] api-root or [nrf]: deciding without policy data");
+            None
+        }
+    };
     let registration = config.nrf.as_ref().map(|nrf_config| {
         let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
         let profile = nf_profile(nf_instance_id, "PCF", advertised_addr(nrf_config, local), SERVICES);
@@ -118,6 +133,7 @@ where
         nf_instance_id,
         sm_policies: Default::default(),
         am_policies: Default::default(),
+        udr,
     });
     started(pcf.clone());
     tracing::info!(addr = %local, %nf_instance_id, "PCF serving SBI");

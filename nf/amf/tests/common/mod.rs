@@ -106,6 +106,12 @@ impl Core {
         .await
         .unwrap();
         provision::set_profile(&store, SUPI, &profile).await.unwrap();
+        if pcf.is_some() {
+            // Policy data for the PCF's rules to match.
+            provision::set_policy(&store, SUPI, &profile.slices, &profile.dnns, &["gold".into()])
+                .await
+                .unwrap();
+        }
         let (l, _) = listener().await;
         tokio::spawn(corus_udr::serve_registered(
             l,

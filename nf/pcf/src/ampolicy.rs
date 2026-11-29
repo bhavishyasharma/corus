@@ -1,6 +1,8 @@
 //! `Npcf_AMPolicyControl` (TS 29.507): an AM policy association per
 //! registered UE, created by the AMF at registration and deleted at
-//! deregistration. The policy is the RFSP index and the authorised UE-AMBR.
+//! deregistration. The policy is the RFSP index and the authorised UE-AMBR,
+//! from the rules that match the subscriber categories in the UE's AM
+//! policy data.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -44,6 +46,8 @@ struct PolicyAssociationUpdateRequest {
 #[derive(Debug, Clone)]
 struct Association {
     request: Value,
+    /// The UE's subscriber categories, read at creation.
+    categories: Vec<String>,
     policy: Value,
 }
 
@@ -75,12 +79,13 @@ fn not_found(id: &str) -> SbiError {
 }
 
 /// The policy for a UE: RFSP and UE-AMBR, where the PCF decides them.
-fn policy_fields(pcf: &Pcf, subscribed: Option<Ambr>) -> Value {
+fn policy_fields(pcf: &Pcf, categories: &[String], subscribed: Option<Ambr>) -> Value {
+    let decision = policy::am(&pcf.config, categories, subscribed);
     let mut policy = json!({});
-    if let Some(rfsp) = pcf.config.am_policy.rfsp {
+    if let Some(rfsp) = decision.rfsp {
         policy["rfsp"] = json!(rfsp);
     }
-    if let Some(ambr) = policy::ue_ambr(&pcf.config.am_policy, subscribed) {
+    if let Some(ambr) = decision.ue_ambr {
         policy["ueAmbr"] = serde_json::to_value(ambr.to_json()).expect("serialises");
     }
     policy
@@ -96,16 +101,21 @@ async fn create(
 ) -> Result<Response, SbiError> {
     let data: PolicyAssociationRequest =
         serde_json::from_value(request.clone()).map_err(|e| crate::invalid("PolicyAssociationRequest", &e))?;
-    let mut policy = policy_fields(&pcf, data.ue_ambr.as_ref().and_then(Ambr::from_json));
+    let categories = match &pcf.udr {
+        Some(udr) => udr.am_categories(&data.supi).await,
+        None => Vec::new(),
+    };
+    let mut policy = policy_fields(&pcf, &categories, data.ue_ambr.as_ref().and_then(Ambr::from_json));
     policy["request"] = request.clone();
     // No optional features are supported.
     policy["suppFeat"] = json!("0");
     let id = uuid::Uuid::new_v4().to_string();
-    tracing::info!(supi = %data.supi, rfsp = ?policy.get("rfsp"), ue_ambr = ?policy.get("ueAmbr"), "AM policy association created");
+    tracing::info!(supi = %data.supi, ?categories, rfsp = ?policy.get("rfsp"), ue_ambr = ?policy.get("ueAmbr"), "AM policy association created");
     pcf.am_policies.0.lock().unwrap_or_else(|e| e.into_inner()).insert(
         id.clone(),
         Association {
             request,
+            categories,
             policy: policy.clone(),
         },
     );
@@ -138,7 +148,7 @@ async fn update(
         .get("ueAmbr")
         .and_then(|v| serde_json::from_value::<AmbrJson>(v.clone()).ok())
         .and_then(|j| Ambr::from_json(&j));
-    let update = policy_fields(&pcf, subscribed);
+    let update = policy_fields(&pcf, &a.categories, subscribed);
     for (key, value) in update.as_object().into_iter().flatten() {
         a.policy[key] = value.clone();
     }

@@ -1,6 +1,6 @@
 //! The console's API, under `/api/v1`. It is corus's own management API
 //! for operators and their GUI, not a 3GPP service: documents are the
-//! TS 29.505 data models, checked against the loaded spec, against what
+//! TS 29.505 and TS 29.519 data models, checked against the loaded spec, against what
 //! this build's UDR reads, and against each other.
 //!
 //! - `GET /api/v1/resources`: the provisionable resources.
@@ -152,6 +152,10 @@ struct NewSubscriber {
     session_ambr: Option<String>,
     five_qi: Option<u8>,
     arp_priority: Option<u8>,
+    /// Subscriber categories for the PCF's rules; with any, the subscriber
+    /// gets policy data (TS 29.519).
+    #[serde(default)]
+    subscriber_categories: Vec<String>,
 }
 
 fn default_amf() -> String {
@@ -202,6 +206,17 @@ async fn create(
     provision::set_profile(&staging, &new.supi, &profile)
         .await
         .map_err(bad)?;
+    if !new.subscriber_categories.is_empty() {
+        provision::set_policy(
+            &staging,
+            &new.supi,
+            &profile.slices,
+            &profile.dnns,
+            &new.subscriber_categories,
+        )
+        .await
+        .map_err(bad)?;
+    }
     let staged = staging.all(&new.supi).await?;
     for (key, doc) in &staged {
         if let Some(r) = console.catalogue.get(&key.resource) {

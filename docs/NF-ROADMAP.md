@@ -12,7 +12,7 @@ When an NF lands, move it to "Done" with the commit, and update
 
 | # | NF | Specs | Status |
 |---|----|-------|--------|
-| 1 | PCF | TS 23.503, 29.512, 29.507, 29.519 | SM and AM policy done; UDR policy data next |
+| 1 | PCF | TS 23.503, 29.512, 29.507, 29.519 | SM and AM policy and UDR policy data done; notifications next |
 | 2 | NSSF | TS 29.531 | |
 | 3 | CHF | TS 32.290, 32.291 | |
 | 4 | SMSF | TS 23.502 §4.13, 29.540 | |
@@ -52,10 +52,13 @@ When an NF lands, move it to "Done" with the commit, and update
   association at registration. Both find the PCF through the NRF.
 - **Done:** Npcf_SMPolicyControl and Npcf_AMPolicyControl, deciding from
   the subscribed values the SMF and AMF pass in and the operator's rules in
-  the PCF's configuration (`[[sm-policies]]`, `[am-policy]`). The SMF and
-  AMF use it when there is one, and fall back to the subscription.
-- **Next:** per-UE policy data from the UDR (Nudr_DR policy-data, TS
-  29.519), policy update notifications to the SMF and AMF, PCC rules, and
+  the PCF's configuration (`[[sm-policies]]`, `[[am-policies]]`). The SMF
+  and AMF use it when there is one, and fall back to the subscription.
+  Per-UE policy data: the UDR serves the UE's AM and SM policy data
+  (`policy-data/ues/{ueId}/am-data`, `sm-data`), provisioned with the CLI
+  and the console, and the PCF's rules match its subscriber categories.
+- **Next:** policy update notifications to the SMF and AMF (with the PCF
+  subscribing to policy data changes in the UDR), PCC rules, and
   Npcf_UEPolicyControl.
 
 ### 2. NSSF: Network Slice Selection Function

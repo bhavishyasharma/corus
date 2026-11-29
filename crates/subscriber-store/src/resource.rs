@@ -1,21 +1,31 @@
-//! Resource names of subscription data in the store, as TS 29.505 names the
-//! resources.
+//! Resource names of a subscriber's data in the store: subscription data as
+//! TS 29.505 names the resources, and policy data (TS 29.519
+//! `policy-data/ues/{ueId}/…`) as `policy-` and the TS 29.519 name.
 
 pub const AUTHENTICATION_SUBSCRIPTION: &str = "authentication-subscription";
 pub const AUTHENTICATION_STATUS: &str = "authentication-status";
 pub const AM_DATA: &str = "am-data";
 pub const SMF_SELECTION_DATA: &str = "smf-selection-subscription-data";
 pub const SM_DATA: &str = "sm-data";
+pub const POLICY_AM_DATA: &str = "policy-am-data";
+pub const POLICY_SM_DATA: &str = "policy-sm-data";
 
 use corus_sbi_models::{
-    AuthenticationSubscription, SessionManagementSubscriptionData, SubscriptionDataAccessAndMobilitySubscriptionData,
-    SubscriptionDataSmfSelectionSubscriptionData,
+    AmPolicyData, AuthenticationSubscription, SessionManagementSubscriptionData, SmPolicyData,
+    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 /// The resources the UDR serves to NFs, by store name.
-pub const SERVED: &[&str] = &[AUTHENTICATION_SUBSCRIPTION, AM_DATA, SMF_SELECTION_DATA, SM_DATA];
+pub const SERVED: &[&str] = &[
+    AUTHENTICATION_SUBSCRIPTION,
+    AM_DATA,
+    SMF_SELECTION_DATA,
+    SM_DATA,
+    POLICY_AM_DATA,
+    POLICY_SM_DATA,
+];
 
 /// Check a document against the model this build of corus reads it with.
 /// `None` if this build has no model for `resource`; a writer that validates
@@ -29,6 +39,8 @@ pub fn check(resource: &str, doc: &Value) -> Option<Result<(), String>> {
         AM_DATA => fits::<SubscriptionDataAccessAndMobilitySubscriptionData>(doc),
         SMF_SELECTION_DATA => fits::<SubscriptionDataSmfSelectionSubscriptionData>(doc),
         SM_DATA => fits::<Vec<SessionManagementSubscriptionData>>(doc),
+        POLICY_AM_DATA => fits::<AmPolicyData>(doc),
+        POLICY_SM_DATA => fits::<SmPolicyData>(doc),
         _ => return None,
     })
 }

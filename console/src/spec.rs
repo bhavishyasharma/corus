@@ -1,9 +1,11 @@
-//! The TS 29.505 data models, loaded at run time from the 3GPP OpenAPI
-//! files and turned into self-contained JSON Schemas (draft 2020-12): one
-//! per resource, for the GUI to build forms from and the console to
-//! validate writes with.
+//! The TS 29.505 subscription data and TS 29.519 policy data models,
+//! loaded at run time from the 3GPP OpenAPI files and turned into
+//! self-contained JSON Schemas (draft 2020-12): one per resource, for the
+//! GUI to build forms from and the console to validate writes with.
 //!
-//! A resource's model is what its GET returns in TS 29.505. OpenAPI 3.0
+//! A resource's model is what its GET returns in its spec. Policy data
+//! resources are named `policy-` and their TS 29.519 name
+//! (`policy-am-data`), apart from the subscription data of the same name. OpenAPI 3.0
 //! schemas are not quite JSON Schema, so loading rewrites `$ref`s to
 //! `$defs` and converts `nullable` and boolean `exclusiveMinimum` and
 //! `exclusiveMaximum`.
@@ -17,8 +19,12 @@ use serde_json::{Map, Value, json};
 
 include!(concat!(env!("OUT_DIR"), "/specs.rs"));
 
-const ROOT: &str = "TS29505_Subscription_Data.yaml";
-const UE_PREFIX: &str = "/subscription-data/{ueId}/";
+/// The specs resources come from: (OpenAPI file, the path prefix of a UE's
+/// resources, the prefix of their names).
+const ROOTS: &[(&str, &str, &str)] = &[
+    ("TS29505_Subscription_Data.yaml", "/subscription-data/{ueId}/", ""),
+    ("TS29519_Policy_Data.yaml", "/policy-data/ues/{ueId}/", "policy-"),
+];
 
 /// Fields stored but never returned, by resource: the long-term keys.
 pub const WRITE_ONLY: &[(&str, &[&str])] = &[(
@@ -140,25 +146,34 @@ impl Catalogue {
             source,
             docs: HashMap::new(),
         };
-        let root = loader.doc(ROOT)?.clone();
-        let spec = root["externalDocs"]["description"]
-            .as_str()
-            .and_then(|d| d.split(';').next())
-            .unwrap_or("3GPP TS 29.505")
-            .trim()
-            .to_string();
-        let available = models(&root);
+        let mut specs = Vec::new();
+        let mut available = BTreeMap::new();
+        for (file, ue_prefix, name_prefix) in ROOTS {
+            let root = loader.doc(file)?.clone();
+            specs.push(
+                root["externalDocs"]["description"]
+                    .as_str()
+                    .and_then(|d| d.split(';').next())
+                    .unwrap_or(file)
+                    .trim()
+                    .to_string(),
+            );
+            for (name, schema) in models(&root, ue_prefix) {
+                available.insert(format!("{name_prefix}{name}"), (*file, schema));
+            }
+        }
+        let spec = specs.join(", ");
         let mut resources = BTreeMap::new();
         for name in names {
-            let schema = available
+            let (file, schema) = available
                 .get(name.as_str())
-                .ok_or_else(|| anyhow!("TS 29.505 has no resource {name:?} with a JSON model"))?;
+                .ok_or_else(|| anyhow!("TS 29.505 and TS 29.519 have no UE resource {name:?} with a JSON model"))?;
             let model = match schema["$ref"].as_str() {
-                Some(r) if r.starts_with('#') => format!("{ROOT}{r}"),
+                Some(r) if r.starts_with('#') => format!("{file}{r}"),
                 Some(r) => r.to_string(),
-                None => format!("{ROOT} (inline)"),
+                None => format!("{file} (inline)"),
             };
-            let mut schema = bundle(&mut loader, ROOT, schema).with_context(|| format!("resource {name}"))?;
+            let mut schema = bundle(&mut loader, file, schema).with_context(|| format!("resource {name}"))?;
             mark_write_only(&mut schema, write_only(name));
             let validator = jsonschema::draft202012::new(&schema)
                 .map_err(|e| anyhow!("resource {name}: compiling its schema: {e}"))?;
@@ -180,17 +195,17 @@ impl Catalogue {
     }
 }
 
-/// Per-UE resources of TS 29.505 that have a JSON model on GET, by name:
-/// the last segment of the path (`am-data`, `authentication-subscription`,
+/// Per-UE resources of a spec that have a JSON model on GET, by name: the
+/// last segment of the path (`am-data`, `authentication-subscription`,
 /// `operator-specific-data`), for paths with no parameter but the UE and
-/// serving PLMN.
-fn models(root: &Value) -> BTreeMap<String, Value> {
+/// (in TS 29.505) the serving PLMN.
+fn models(root: &Value, ue_prefix: &str) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     let Some(paths) = root["paths"].as_object() else {
         return out;
     };
     for (path, item) in paths {
-        let Some(rest) = path.strip_prefix(UE_PREFIX) else {
+        let Some(rest) = path.strip_prefix(ue_prefix) else {
             continue;
         };
         let rest = rest
@@ -402,6 +417,31 @@ mod tests {
         let sm = c.get("sm-data").unwrap();
         assert!(sm.violations(&json!([{ "singleNssai": { "sst": 1 } }]), 5).is_empty());
         assert!(!sm.violations(&json!([{ "singleNssai": { "sst": 300 } }]), 5).is_empty());
+    }
+
+    #[test]
+    fn loads_policy_data() {
+        let c = Catalogue::load(Source::Embedded, &served()).unwrap();
+        assert!(c.spec.contains(", 3GPP TS 29.519 V19."), "{}", c.spec);
+        let am = c.get("policy-am-data").unwrap();
+        assert!(
+            am.model
+                .ends_with("TS29519_Policy_Data.yaml#/components/schemas/AmPolicyData")
+        );
+        assert!(am.violations(&json!({ "subscCats": ["gold"] }), 5).is_empty());
+        assert!(!am.violations(&json!({ "subscCats": "gold" }), 5).is_empty());
+        let sm = c.get("policy-sm-data").unwrap();
+        let doc = json!({ "smPolicySnssaiData": { "01": {
+            "snssai": { "sst": 1 },
+            "smPolicyDnnData": { "internet": { "dnn": "internet", "subscCats": ["gold"] } },
+        } } });
+        assert!(sm.violations(&doc, 5).is_empty(), "{:?}", sm.violations(&doc, 5));
+        assert!(
+            !sm.violations(&json!({}), 5).is_empty(),
+            "smPolicySnssaiData is mandatory"
+        );
+        let more = Catalogue::load(Source::Embedded, &["policy-ue-policy-set".into()]).unwrap();
+        assert_eq!(more.resources.len(), 1);
     }
 
     #[test]

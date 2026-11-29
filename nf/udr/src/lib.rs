@@ -2,7 +2,10 @@
 //!
 //! Implemented so far: the authentication data of subscription data
 //! (authentication subscription, with SQN updates by JSON Patch, and
-//! authentication status), kept in PostgreSQL or in memory ([`store`]).
+//! authentication status), the provisioned access and mobility, SMF
+//! selection and session management data (TS 29.505), and the UE's access
+//! and mobility and session management policy data (TS 29.519), kept in
+//! PostgreSQL or in memory ([`store`]).
 
 pub mod api;
 pub mod config;

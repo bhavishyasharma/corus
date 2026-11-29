@@ -990,16 +990,19 @@ async fn service_request_in_cm_connected() {
 /// With a PCF: the AMF opens an AM policy association at registration (its
 /// RFSP index goes to the gNB), the SMF an SM policy association for the
 /// session (its Session-AMBR goes to the UPF, its 5QI to the gNB), and both
-/// end when the UE deregisters.
+/// end when the UE deregisters. The PCF's rules match the subscriber
+/// category in the UE's policy data, read from the UDR it discovers.
 #[tokio::test]
 async fn policy_from_the_pcf() {
     let core = Core::start_with_pcf(
         r#"
         [[sm-policies]]
+        subscriber-category = "gold"
         dnn = "internet"
         max-session-ambr-downlink = "100 Mbps"
         5qi = 8
-        [am-policy]
+        [[am-policies]]
+        subscriber-category = "gold"
         rfsp = 3
         "#,
     )

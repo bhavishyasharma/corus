@@ -34,7 +34,7 @@ dnn = "internet"
 max-session-ambr-downlink = "100 Mbps"
 5qi = 8
 
-[am-policy]
+[[am-policies]]
 rfsp = 3
 max-ue-ambr-uplink = "50 Mbps"
 "#;
@@ -154,4 +154,101 @@ async fn am_policy_association() {
     let deleted = client.delete::<Value>(&location).await.unwrap();
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
     assert_eq!(pcf.am_policies.count(), 0);
+}
+
+/// A UDR with policy data for one UE: subscriber category "gold" for
+/// slice 1 and DNN internet.
+async fn udr() -> (String, oneshot::Sender<()>) {
+    let store = corus_udr::SubscriberStore::memory();
+    corus_udr::provision::set_policy(
+        &store,
+        "imsi-001010000000001",
+        &["1".into()],
+        &["internet".into()],
+        &["gold".into()],
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(corus_udr::serve(listener, store, async {
+        let _ = stopped.await;
+    }));
+    (root, stop)
+}
+
+#[tokio::test]
+async fn rules_match_subscriber_categories_from_the_udr() {
+    let (udr, _udr_stop) = udr().await;
+    let config = format!(
+        r#"
+        [udr]
+        api-root = "{udr}"
+        [[sm-policies]]
+        subscriber-category = "gold"
+        5qi = 6
+        [[sm-policies]]
+        5qi = 8
+        [[am-policies]]
+        subscriber-category = "gold"
+        rfsp = 1
+        [[am-policies]]
+        rfsp = 5
+        "#
+    );
+    let (root, _pcf, _stop) = start(&config).await;
+    let client = SbiClient::new().unwrap();
+    let sm = |context: Value| {
+        let client = client.clone();
+        let url = format!("{root}/npcf-smpolicycontrol/v1/sm-policies");
+        async move { client.post::<_, Value>(&url, &context).await.unwrap().body.unwrap() }
+    };
+    let five_qi = |d: &Value| d["sessRules"]["session-rule-1"]["authDefQos"]["5qi"].clone();
+    assert_eq!(five_qi(&sm(context()).await), 6, "gold for internet in slice 1");
+    let mut other_dnn = context();
+    other_dnn["dnn"] = json!("ims");
+    assert_eq!(five_qi(&sm(other_dnn).await), 8, "no category for ims");
+    let mut other_ue = context();
+    other_ue["supi"] = json!("imsi-001010000000002");
+    assert_eq!(five_qi(&sm(other_ue).await), 8, "no policy data");
+
+    let am = |supi: &str| {
+        let client = client.clone();
+        let url = format!("{root}/npcf-am-policy-control/v1/policies");
+        let request = json!({
+            "notificationUri": "http://127.0.0.1:7781/namf-callback/v1/am-policy/1",
+            "supi": supi,
+            "suppFeat": "",
+        });
+        async move { client.post::<_, Value>(&url, &request).await.unwrap().body.unwrap() }
+    };
+    assert_eq!(am("imsi-001010000000001").await["rfsp"], 1);
+    assert_eq!(am("imsi-001010000000002").await["rfsp"], 5);
+}
+
+#[tokio::test]
+async fn an_unreachable_udr_leaves_the_rules_without_categories() {
+    let config = r#"
+        [udr]
+        api-root = "http://127.0.0.1:1"
+        [[am-policies]]
+        subscriber-category = "gold"
+        rfsp = 1
+        [[am-policies]]
+        rfsp = 5
+        "#;
+    let (root, _pcf, _stop) = start(config).await;
+    let request = json!({
+        "notificationUri": "http://127.0.0.1:7781/namf-callback/v1/am-policy/1",
+        "supi": "imsi-001010000000001",
+        "suppFeat": "",
+    });
+    let created = SbiClient::new()
+        .unwrap()
+        .post::<_, Value>(&format!("{root}/npcf-am-policy-control/v1/policies"), &request)
+        .await
+        .unwrap();
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(created.body.unwrap()["rfsp"], 5);
 }

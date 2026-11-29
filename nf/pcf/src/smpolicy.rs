@@ -80,6 +80,7 @@ impl SmPolicyContextData {
                 preempt_cap: q.arp.preempt_cap.as_deref() == Some("MAY_PREEMPT"),
                 preempt_vuln: q.arp.preempt_vuln.as_deref() == Some("PREEMPTABLE"),
             }),
+            categories: Vec::new(),
         }
     }
 }
@@ -162,7 +163,12 @@ async fn create(
 ) -> Result<Response, SbiError> {
     let data: SmPolicyContextData =
         serde_json::from_value(context.clone()).map_err(|e| crate::invalid("SmPolicyContextData", &e))?;
-    let request = data.request();
+    let mut request = data.request();
+    if let Some(udr) = &pcf.udr {
+        request.categories = udr
+            .sm_categories(&data.supi, request.sst, request.sd.as_deref(), &request.dnn)
+            .await;
+    }
     let d = policy::session(&pcf.config, &request);
     let decision = decision_json(&d, data.supp_feat.is_some());
     let id = uuid::Uuid::new_v4().to_string();
@@ -170,6 +176,7 @@ async fn create(
         supi = %data.supi,
         psi = data.pdu_session_id,
         dnn = %data.dnn,
+        categories = ?request.categories,
         sess_ambr_ul = d.ambr.uplink,
         sess_ambr_dl = d.ambr.downlink,
         five_qi = d.qos.five_qi,

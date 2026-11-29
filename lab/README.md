@@ -35,7 +35,9 @@ reselects the second in CM-IDLE and, as the lab AMF gives a registration
 area of the current TA only (`registration-area = "current"`), makes a
 mobility registration update; the data network host then pings it through
 the second gNB (UERANSIM asks for no user plane itself after the update).
-UERANSIM has no handover, so Xn and N2 handover are tested in process only
+The subscriber is provisioned with the subscriber category "gold" in its
+policy data, which the PCF's AM policy rule in `lab/conf/pcf.toml`
+matches. UERANSIM has no handover, so Xn and N2 handover are tested in process only
 (`nf/amf/tests/handover.rs`). The UPF holds the downlink packets for the idle UE, so
 the paged ping loses none; the first uplink ping after idle is lost in
 UERANSIM's UE, which does not send it while it sets up the connection. It prints PASS or FAIL; logs are in

@@ -134,6 +134,7 @@ struct NewForm {
     dnns: Entity<InputState>,
     ue_ambr: Entity<InputState>,
     session_ambr: Entity<InputState>,
+    categories: Entity<InputState>,
 }
 
 impl NewForm {
@@ -155,6 +156,7 @@ impl NewForm {
             dnns: field("DNNs, the first is the default", "internet", false, window, cx),
             ue_ambr: field("UE-AMBR", "1 Gbps", false, window, cx),
             session_ambr: field("Session-AMBR", "1 Gbps", false, window, cx),
+            categories: field("Subscriber categories, such as gold", "", false, window, cx),
         }
     }
 
@@ -175,6 +177,7 @@ impl NewForm {
             "dnns": list(&self.dnns),
             "ueAmbr": text(&self.ue_ambr),
             "sessionAmbr": text(&self.session_ambr),
+            "subscriberCategories": list(&self.categories),
         })
     }
 }
@@ -695,6 +698,7 @@ impl ConsoleApp {
             .child(row("DNNs (comma-separated; the first is the default)", &f.dnns))
             .child(row("UE-AMBR", &f.ue_ambr))
             .child(row("Session-AMBR", &f.session_ambr))
+            .child(row("Subscriber categories, for policy (comma-separated)", &f.categories))
             .child(
                 h_flex().gap_2().child(
                     Button::new("create")

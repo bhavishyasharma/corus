@@ -80,6 +80,7 @@ fn new_subscriber(supi: &str) -> Value {
         "slices": ["1", "1:00000a"],
         "dnns": ["internet", "ims"],
         "sessionAmbr": "200 Mbps",
+        "subscriberCategories": ["gold"],
     })
 }
 
@@ -115,6 +116,8 @@ async fn resources_and_schemas() {
         [
             "am-data",
             "authentication-subscription",
+            "policy-am-data",
+            "policy-sm-data",
             "sm-data",
             "smf-selection-subscription-data"
         ]
@@ -153,6 +156,11 @@ async fn subscriber_lifecycle() {
         assert_eq!(
             all["sm-data"][0]["dnnConfigurations"]["ims"]["sessionAmbr"]["uplink"],
             "200 Mbps"
+        );
+        assert_eq!(all["policy-am-data"]["subscCats"], json!(["gold"]), "{name}");
+        assert_eq!(
+            all["policy-sm-data"]["smPolicySnssaiData"]["01-00000a"]["smPolicyDnnData"]["ims"]["subscCats"],
+            json!(["gold"])
         );
 
         let (_, listed) = api.get("/subscribers?limit=1000").await;
@@ -249,6 +257,10 @@ async fn bad_input() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let mut bad = new_subscriber(&supi());
     bad["k"] = json!("1234");
+    let (status, _) = api.send(reqwest::Method::POST, "/subscribers", &bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut bad = new_subscriber(&supi());
+    bad["subscriberCategories"] = json!([" "]);
     let (status, _) = api.send(reqwest::Method::POST, "/subscribers", &bad).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = api.get(&format!("/subscribers/{}/trace-data", supi())).await;

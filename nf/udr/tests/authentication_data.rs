@@ -263,3 +263,54 @@ async fn provisioned_data() {
         assert_eq!(status(err), StatusCode::NOT_FOUND, "{name}");
     }
 }
+
+#[tokio::test]
+async fn policy_data() {
+    for (name, store) in stores().await {
+        let udr = Udr::start(store).await;
+        let ue = supi();
+        corus_udr::provision::set_policy(
+            &udr.store,
+            &ue,
+            &["1".into(), "1:00000A".into()],
+            &["internet".into(), "ims".into()],
+            &["gold".into()],
+        )
+        .await
+        .unwrap();
+        let base = udr.base.replace("/subscription-data", "/policy-data/ues");
+        let get = |query: &str| {
+            let url = format!("{base}/{ue}/{query}");
+            let client = udr.client.clone();
+            async move { client.get::<Value>(&url).await.unwrap().body.unwrap() }
+        };
+
+        let am = get("am-data").await;
+        assert_eq!(am, json!({ "subscCats": ["gold"] }), "{name}");
+
+        let all = get("sm-data").await;
+        assert_eq!(all["smPolicySnssaiData"].as_object().unwrap().len(), 2, "{name}");
+        // One slice and one DNN; the S-NSSAI is JSON in the query.
+        let one = get("sm-data?snssai=%7B%22sst%22%3A1%2C%22sd%22%3A%2200000a%22%7D&dnn=IMS").await;
+        let slices = one["smPolicySnssaiData"].as_object().unwrap();
+        assert_eq!(slices.len(), 1, "{name}");
+        let slice = &slices["01-00000a"];
+        assert_eq!(slice["snssai"], json!({ "sst": 1, "sd": "00000a" }));
+        let dnns = slice["smPolicyDnnData"].as_object().unwrap();
+        assert_eq!(dnns.len(), 1);
+        assert_eq!(dnns["ims"]["subscCats"], json!(["gold"]));
+
+        let err = udr
+            .client
+            .get::<Value>(&format!("{base}/{ue}/sm-data?snssai=sst"))
+            .await
+            .unwrap_err();
+        assert_eq!(status(err), StatusCode::BAD_REQUEST, "{name}");
+        let err = udr
+            .client
+            .get::<Value>(&format!("{base}/{}/am-data", supi()))
+            .await
+            .unwrap_err();
+        assert_eq!(status(err), StatusCode::NOT_FOUND, "{name}");
+    }
+}

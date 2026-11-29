@@ -1,18 +1,18 @@
-//! Embed the TS 29.505 OpenAPI file and every file it references, directly
-//! or not, so the console has the spec version this build of corus was
-//! generated from. `spec-dir` in the configuration loads others instead.
+//! Embed the TS 29.505 and TS 29.519 policy data OpenAPI files and every
+//! file they reference, directly or not, so the console has the spec
+//! versions this build of corus was generated from. `spec-dir` in the configuration loads others instead.
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::PathBuf;
 
-const ROOT: &str = "TS29505_Subscription_Data.yaml";
+const ROOTS: &[&str] = &["TS29505_Subscription_Data.yaml", "TS29519_Policy_Data.yaml"];
 
 fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../specs/5g-apis");
     let dir = dir.canonicalize().expect("specs/5g-apis");
     let mut seen = BTreeSet::new();
-    let mut todo = vec![ROOT.to_string()];
+    let mut todo: Vec<String> = ROOTS.iter().map(|r| r.to_string()).collect();
     while let Some(file) = todo.pop() {
         if !seen.insert(file.clone()) {
             continue;

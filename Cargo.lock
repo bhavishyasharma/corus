@@ -642,6 +642,7 @@ dependencies = [
  "axum",
  "corus-nrf",
  "corus-sbi",
+ "corus-udr",
  "http",
  "serde",
  "serde_json",

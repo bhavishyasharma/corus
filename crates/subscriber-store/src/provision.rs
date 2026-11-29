@@ -5,8 +5,8 @@
 //! store, checking each resource against its TS 29.505 model.
 
 use corus_sbi_models::{
-    AuthenticationSubscription, SessionManagementSubscriptionData, SubscriptionDataAccessAndMobilitySubscriptionData,
-    SubscriptionDataSmfSelectionSubscriptionData,
+    AmPolicyData, AuthenticationSubscription, SessionManagementSubscriptionData, SmPolicyData,
+    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
 };
 use serde_json::{Value, json};
 
@@ -170,6 +170,46 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
     Ok(())
 }
 
+/// Create or replace a subscriber's policy data (TS 29.519): the
+/// subscriber categories, for access and mobility and for each slice and
+/// DNN, which the PCF's rules can match.
+pub async fn set_policy(
+    store: &SubscriberStore,
+    supi: &str,
+    slices: &[String],
+    dnns: &[String],
+    categories: &[String],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        categories.iter().all(|c| !c.trim().is_empty()),
+        "a subscriber category cannot be empty"
+    );
+    let slices = slices.iter().map(|s| slice(s)).collect::<anyhow::Result<Vec<_>>>()?;
+    let am = json!({ "subscCats": categories });
+    let sm = json!({
+        "smPolicySnssaiData": slices
+            .iter()
+            .map(|(snssai, key)| {
+                (
+                    key.clone(),
+                    json!({
+                        "snssai": snssai,
+                        "smPolicyDnnData": dnns
+                            .iter()
+                            .map(|d| (d.clone(), json!({ "dnn": d, "subscCats": categories })))
+                            .collect::<serde_json::Map<_, _>>(),
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>(),
+    });
+    serde_json::from_value::<AmPolicyData>(am.clone()).map_err(|e| anyhow::anyhow!("AM policy data: {e}"))?;
+    serde_json::from_value::<SmPolicyData>(sm.clone()).map_err(|e| anyhow::anyhow!("SM policy data: {e}"))?;
+    store.put(&Key::new(supi, crate::resource::POLICY_AM_DATA), am).await?;
+    store.put(&Key::new(supi, crate::resource::POLICY_SM_DATA), sm).await?;
+    Ok(())
+}
+
 /// A subscriber's authentication subscription, if provisioned.
 pub async fn show(store: &SubscriberStore, supi: &str) -> anyhow::Result<Option<Value>> {
     Ok(store.get(&Key::new(supi, "authentication-subscription")).await?)
@@ -183,6 +223,8 @@ pub async fn show_all(store: &SubscriberStore, supi: &str) -> anyhow::Result<ser
         crate::resource::AM_DATA,
         crate::resource::SMF_SELECTION_DATA,
         crate::resource::SM_DATA,
+        crate::resource::POLICY_AM_DATA,
+        crate::resource::POLICY_SM_DATA,
     ] {
         if let Some(doc) = store.get(&Key::new(supi, resource)).await? {
             out.insert(resource.to_string(), doc);
@@ -219,6 +261,26 @@ mod tests {
         assert_eq!(doc["encPermanentKey"], "465b5ce8b199b49faa5f0a2ee238a6bc");
         assert!(delete(&store, "imsi-001010000000001").await.unwrap());
         assert!(show(&store, "imsi-001010000000001").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn policy_data() {
+        let store = SubscriberStore::memory();
+        let supi = "imsi-001010000000001";
+        set_policy(
+            &store,
+            supi,
+            &["1:000001".into()],
+            &["internet".into()],
+            &["gold".into()],
+        )
+        .await
+        .unwrap();
+        let all = show_all(&store, supi).await.unwrap();
+        assert_eq!(all["policy-am-data"]["subscCats"], json!(["gold"]));
+        let dnn = &all["policy-sm-data"]["smPolicySnssaiData"]["01-000001"];
+        assert_eq!(dnn["snssai"], json!({ "sst": 1, "sd": "000001" }));
+        assert_eq!(dnn["smPolicyDnnData"]["internet"]["subscCats"], json!(["gold"]));
     }
 
     #[tokio::test]

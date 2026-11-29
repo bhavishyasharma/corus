@@ -1,22 +1,26 @@
 //! The `Nudr_DataRepository` service (TS 29.504, TS 29.505): subscription
 //! data the UDM reads, namely authentication data (for 5G-AKA) and the
 //! provisioned access and mobility, SMF selection and session management
-//! data (for Nudm_SDM).
+//! data (for Nudm_SDM); and policy data the PCF reads (TS 29.519), namely
+//! the UE's access and mobility and session management policy data.
 
 use axum::Router;
-use axum::extract::{Path, State};
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use corus_sbi::{Cause, Json, SbiError, apply_patch};
 use corus_sbi_models::{
-    AuthEvent, AuthenticationSubscription, PatchItem, SessionManagementSubscriptionData,
-    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
+    AmPolicyData, AuthEvent, AuthenticationSubscription, PatchItem, SessionManagementSubscriptionData, SmPolicyData,
+    Snssai, SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
 };
 use http::StatusCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use corus_subscriber_store::resource::{
-    AM_DATA, AUTHENTICATION_STATUS, AUTHENTICATION_SUBSCRIPTION, SM_DATA, SMF_SELECTION_DATA,
+    AM_DATA, AUTHENTICATION_STATUS, AUTHENTICATION_SUBSCRIPTION, POLICY_AM_DATA, POLICY_SM_DATA, SM_DATA,
+    SMF_SELECTION_DATA,
 };
 use corus_subscriber_store::{Key, SubscriberStore};
 
@@ -55,6 +59,14 @@ pub fn router(store: SubscriberStore) -> Router {
             &format!("{BASE_PATH}/subscription-data/{{ueId}}/{{servingPlmnId}}/provisioned-data/sm-data"),
             get(get_sm_data),
         )
+        .route(
+            &format!("{BASE_PATH}/policy-data/ues/{{ueId}}/am-data"),
+            get(get_am_policy_data),
+        )
+        .route(
+            &format!("{BASE_PATH}/policy-data/ues/{{ueId}}/sm-data"),
+            get(get_sm_policy_data),
+        )
         .with_state(store)
 }
 
@@ -79,6 +91,41 @@ async fn get_sm_data(
     Path((ue_id, _plmn)): Path<(String, String)>,
 ) -> Result<Json<Vec<SessionManagementSubscriptionData>>, SbiError> {
     read(&store, &Key::new(ue_id, SM_DATA)).await.map(Json)
+}
+
+/// `ReadAccessAndMobilityPolicyData` (TS 29.519 §5.2.4).
+async fn get_am_policy_data(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+) -> Result<Json<AmPolicyData>, SbiError> {
+    read(&store, &Key::new(ue_id, POLICY_AM_DATA)).await.map(Json)
+}
+
+/// `ReadSessionManagementPolicyData` (TS 29.519 §5.2.6): the UE's SM policy
+/// data, limited to the S-NSSAI and DNN in the `snssai` (JSON) and `dnn`
+/// query parameters where they are given.
+async fn get_sm_policy_data(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<SmPolicyData>, SbiError> {
+    let snssai: Option<Snssai> = query
+        .get("snssai")
+        .map(|s| serde_json::from_str(s))
+        .transpose()
+        .map_err(|e| SbiError::new(Cause::InvalidQueryParam, format!("snssai: {e}")))?;
+    let mut data: SmPolicyData = read(&store, &Key::new(ue_id, POLICY_SM_DATA)).await?;
+    if let Some(wanted) = &snssai {
+        let sd = |s: &Snssai| s.sd.as_ref().map(|sd| sd.to_ascii_lowercase());
+        data.sm_policy_snssai_data
+            .retain(|_, d| d.snssai.sst == wanted.sst && sd(&d.snssai) == sd(wanted));
+    }
+    if let Some(dnn) = query.get("dnn") {
+        for d in data.sm_policy_snssai_data.values_mut() {
+            d.sm_policy_dnn_data.retain(|_, v| v.dnn.eq_ignore_ascii_case(dnn));
+        }
+    }
+    Ok(Json(data))
 }
 
 async fn get_auth_subscription(

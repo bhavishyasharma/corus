@@ -1,10 +1,10 @@
 //! The PCF's decisions (TS 23.503 §6.2.1): what it authorises for a PDU
-//! session and for a UE, from what they are subscribed to and the
-//! operator's rules.
+//! session and for a UE, from what they are subscribed to, the subscriber
+//! categories in their policy data, and the operator's rules.
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AmPolicyConfig, Config, SmPolicyRule};
+use crate::config::{AmPolicyRule, Config, SmPolicyRule};
 
 /// An aggregate bit rate, per direction, in bit/s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +65,15 @@ pub struct SessionRequest {
     pub sd: Option<String>,
     pub subscribed_ambr: Option<Ambr>,
     pub subscribed_qos: Option<DefaultQos>,
+    /// The subscriber categories in the UE's policy data for this slice and
+    /// DNN.
+    pub categories: Vec<String>,
+}
+
+/// Whether a rule's subscriber category, if it names one, is among the
+/// UE's.
+fn has_category(rule: Option<&str>, categories: &[String]) -> bool {
+    rule.is_none_or(|c| categories.iter().any(|u| u == c))
 }
 
 /// The session rule the PCF authorises.
@@ -76,7 +85,8 @@ pub struct SessionDecision {
 
 impl SmPolicyRule {
     fn matches(&self, request: &SessionRequest) -> bool {
-        self.dnn.as_deref().is_none_or(|d| d.eq_ignore_ascii_case(&request.dnn))
+        has_category(self.subscriber_category.as_deref(), &request.categories)
+            && self.dnn.as_deref().is_none_or(|d| d.eq_ignore_ascii_case(&request.dnn))
             && self.sst.is_none_or(|s| s == request.sst)
             && self
                 .sd
@@ -119,11 +129,35 @@ pub fn session(config: &Config, request: &SessionRequest) -> SessionDecision {
     }
 }
 
-/// The UE-AMBR the PCF authorises: the subscribed one within the
-/// configured limits; with no subscribed one, the limits alone if both are
-/// set.
-pub fn ue_ambr(config: &AmPolicyConfig, subscribed: Option<Ambr>) -> Option<Ambr> {
-    let (uplink, downlink) = (rate(&config.max_ue_ambr_uplink), rate(&config.max_ue_ambr_downlink));
+/// The access and mobility policy for a UE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AmDecision {
+    pub rfsp: Option<u16>,
+    pub ue_ambr: Option<Ambr>,
+}
+
+/// The AM policy for a UE with `categories`: the first matching rule's
+/// RFSP, and the subscribed UE-AMBR within its limits; with no subscribed
+/// UE-AMBR, the limits alone if both are set.
+pub fn am(config: &Config, categories: &[String], subscribed: Option<Ambr>) -> AmDecision {
+    let rule = config
+        .am_policies
+        .iter()
+        .find(|r| has_category(r.subscriber_category.as_deref(), categories));
+    let Some(rule) = rule else {
+        return AmDecision {
+            rfsp: None,
+            ue_ambr: subscribed,
+        };
+    };
+    AmDecision {
+        rfsp: rule.rfsp,
+        ue_ambr: ue_ambr(rule, subscribed),
+    }
+}
+
+fn ue_ambr(rule: &AmPolicyRule, subscribed: Option<Ambr>) -> Option<Ambr> {
+    let (uplink, downlink) = (rate(&rule.max_ue_ambr_uplink), rate(&rule.max_ue_ambr_downlink));
     match subscribed {
         Some(s) => Some(s.capped(uplink, downlink)),
         None => Some(Ambr {
@@ -156,6 +190,7 @@ mod tests {
                 preempt_cap: false,
                 preempt_vuln: true,
             }),
+            categories: Vec::new(),
         }
     }
 
@@ -217,20 +252,62 @@ mod tests {
     }
 
     #[test]
-    fn ue_ambr_is_capped() {
-        let c = config("[am-policy]\nmax-ue-ambr-downlink = \"50 Mbps\"").am_policy;
+    fn rules_can_match_subscriber_categories() {
+        let c = config(
+            r#"
+            [[sm-policies]]
+            subscriber-category = "gold"
+            5qi = 6
+            [[sm-policies]]
+            5qi = 8
+            "#,
+        );
+        let mut r = request("internet", None);
+        assert_eq!(session(&c, &r).qos.five_qi, 8);
+        r.categories = vec!["silver".into(), "gold".into()];
+        assert_eq!(session(&c, &r).qos.five_qi, 6);
+    }
+
+    #[test]
+    fn am_policy() {
+        let c = config(
+            r#"
+            [[am-policies]]
+            subscriber-category = "gold"
+            rfsp = 1
+            [[am-policies]]
+            rfsp = 5
+            max-ue-ambr-downlink = "50 Mbps"
+            "#,
+        );
         let subscribed = Ambr {
             uplink: 100_000_000,
             downlink: 1_000_000_000,
         };
         assert_eq!(
-            ue_ambr(&c, Some(subscribed)),
-            Some(Ambr {
-                uplink: 100_000_000,
-                downlink: 50_000_000
-            })
+            am(&c, &[], Some(subscribed)),
+            AmDecision {
+                rfsp: Some(5),
+                ue_ambr: Some(Ambr {
+                    uplink: 100_000_000,
+                    downlink: 50_000_000
+                })
+            }
         );
-        assert_eq!(ue_ambr(&c, None), None, "one direction alone is no UE-AMBR");
-        assert_eq!(ue_ambr(&AmPolicyConfig::default(), Some(subscribed)), Some(subscribed));
+        assert_eq!(am(&c, &[], None).ue_ambr, None, "one direction alone is no UE-AMBR");
+        assert_eq!(
+            am(&c, &["gold".into()], Some(subscribed)),
+            AmDecision {
+                rfsp: Some(1),
+                ue_ambr: Some(subscribed)
+            }
+        );
+        assert_eq!(
+            am(&Config::default(), &[], Some(subscribed)),
+            AmDecision {
+                rfsp: None,
+                ue_ambr: Some(subscribed)
+            }
+        );
     }
 }

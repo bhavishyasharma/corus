@@ -4,7 +4,7 @@
 //! The console is not a 3GPP network function and exposes no SBI. It
 //! writes the subscriber store that the UDR serves (as a UDC provisioning
 //! system writes the UDR's data store, TS 23.335), with documents in the
-//! TS 29.505 data models. It loads those models from the 3GPP OpenAPI
+//! TS 29.505 subscription data and TS 29.519 policy data models. It loads those models from the 3GPP OpenAPI
 //! files at start ([`spec`]), serves them as JSON Schemas for the GUI to
 //! build forms from, and checks every write against them ([`api`]).
 
@@ -50,7 +50,8 @@ impl Console {
             Some(dir) => Source::Dir(dir.clone()),
             None => Source::Embedded,
         };
-        let catalogue = Catalogue::load(source, &config.resources).context("loading the TS 29.505 data models")?;
+        let catalogue =
+            Catalogue::load(source, &config.resources).context("loading the TS 29.505 and TS 29.519 data models")?;
         tracing::info!(
             spec = %catalogue.spec,
             resources = ?catalogue.resources.keys().collect::<Vec<_>>(),

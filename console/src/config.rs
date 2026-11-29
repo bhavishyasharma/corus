@@ -19,7 +19,8 @@ pub struct Config {
     /// newer spec are still refused if this build's UDR could not read
     /// them.
     pub spec_dir: Option<PathBuf>,
-    /// The TS 29.505 resources operators may provision, by name (such as
+    /// The TS 29.505 and TS 29.519 resources operators may provision, by
+    /// name (such as `am-data`, or `policy-am-data` for TS 29.519's
     /// `am-data`). Defaults to the ones the UDR serves.
     pub resources: Vec<String>,
     /// Static files of the web GUI, served at `/`.
@@ -78,7 +79,7 @@ impl Config {
                 !r.is_empty()
                     && r.bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-                "resource {r:?} is not a TS 29.505 resource name"
+                "resource {r:?} is not a TS 29.505 or TS 29.519 resource name"
             );
         }
         Ok(())
@@ -92,7 +93,7 @@ mod tests {
     #[test]
     fn defaults_and_checks() {
         let c = Config::from_toml("").unwrap();
-        assert_eq!(c.resources.len(), 4);
+        assert_eq!(c.resources.len(), 6);
         assert!(
             Config::from_toml(r#"bind = "0.0.0.0:7790""#).is_err(),
             "no operators, not loopback"

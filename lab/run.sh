@@ -43,7 +43,7 @@ sed -e "s/imsi-999700000000001/$SUPI/; s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc
 # The UE's credentials: UERANSIM's sample key and OPc.
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI \
   --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
-  --session-ambr "${LAB_SESSION_AMBR:-1 Gbps}") 2>/dev/null
+  --session-ambr "${LAB_SESSION_AMBR:-1 Gbps}" --subscriber-category gold) 2>/dev/null
 
 export RUST_LOG=${RUST_LOG:-info}
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
@@ -131,6 +131,8 @@ sleep 2
 if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_UPDATED -eq 0 ] && [ $PING_MOVED -eq 0 ] \
    && strip "$RUN/amf.log" | grep -q "registration_type=2" \
    && strip "$RUN/amf.log" | grep -q "AM policy from the PCF" && strip "$RUN/smf.log" | grep -q "SM policy from the PCF" \
+   && strip "$RUN/pcf.log" | grep "AM policy association created" | grep -q 'categories=\["gold"\]' \
+   && strip "$RUN/pcf.log" | grep "SM policy association created" | grep -q 'categories=\["gold"\]' \
    && strip "$RUN/amf.log" | grep -q "registration updated" && strip "$RUN/amf.log" | grep -q "paging" \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then

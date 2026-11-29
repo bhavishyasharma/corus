@@ -33,35 +33,7 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum SubscriberCommand {
     /// Add or replace a subscriber's 5G-AKA (MILENAGE) credentials.
-    Add {
-        /// SUPI, such as imsi-001010000000001.
-        #[arg(long)]
-        supi: String,
-        /// Long-term key K (32 hex digits).
-        #[arg(long)]
-        k: String,
-        /// OPc (32 hex digits).
-        #[arg(long)]
-        opc: String,
-        /// Authentication management field (4 hex digits).
-        #[arg(long, default_value = "8000")]
-        amf: String,
-        /// Last SQN used (12 hex digits).
-        #[arg(long, default_value = "000000000000")]
-        sqn: String,
-        /// A subscribed S-NSSAI, `sst` or `sst:sd` (repeatable).
-        #[arg(long = "slice", default_values_t = ["1".to_string()])]
-        slices: Vec<String>,
-        /// A subscribed DNN; the first is the default (repeatable).
-        #[arg(long = "dnn", default_values_t = ["internet".to_string()])]
-        dnns: Vec<String>,
-        /// UE-AMBR, both directions, as a TS 29.571 bit rate.
-        #[arg(long, default_value = "1 Gbps")]
-        ue_ambr: String,
-        /// Session-AMBR of each DNN, both directions.
-        #[arg(long, default_value = "1 Gbps")]
-        session_ambr: String,
-    },
+    Add(Box<AddArgs>),
     /// Print a subscriber's data as JSON.
     Show {
         #[arg(long)]
@@ -72,6 +44,41 @@ enum SubscriberCommand {
         #[arg(long)]
         supi: String,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct AddArgs {
+    /// SUPI, such as imsi-001010000000001.
+    #[arg(long)]
+    supi: String,
+    /// Long-term key K (32 hex digits).
+    #[arg(long)]
+    k: String,
+    /// OPc (32 hex digits).
+    #[arg(long)]
+    opc: String,
+    /// Authentication management field (4 hex digits).
+    #[arg(long, default_value = "8000")]
+    amf: String,
+    /// Last SQN used (12 hex digits).
+    #[arg(long, default_value = "000000000000")]
+    sqn: String,
+    /// A subscribed S-NSSAI, `sst` or `sst:sd` (repeatable).
+    #[arg(long = "slice", default_values_t = ["1".to_string()])]
+    slices: Vec<String>,
+    /// A subscribed DNN; the first is the default (repeatable).
+    #[arg(long = "dnn", default_values_t = ["internet".to_string()])]
+    dnns: Vec<String>,
+    /// UE-AMBR, both directions, as a TS 29.571 bit rate.
+    #[arg(long, default_value = "1 Gbps")]
+    ue_ambr: String,
+    /// Session-AMBR of each DNN, both directions.
+    #[arg(long, default_value = "1 Gbps")]
+    session_ambr: String,
+    /// A subscriber category for the PCF's rules (repeatable). With
+    /// any, the subscriber gets policy data (TS 29.519).
+    #[arg(long = "subscriber-category")]
+    categories: Vec<String>,
 }
 
 #[tokio::main]
@@ -98,17 +105,19 @@ async fn main() -> anyhow::Result<()> {
             }
             let store = corus_udr::open_store(&config.store).await?;
             match command {
-                SubscriberCommand::Add {
-                    supi,
-                    k,
-                    opc,
-                    amf,
-                    sqn,
-                    slices,
-                    dnns,
-                    ue_ambr,
-                    session_ambr,
-                } => {
+                SubscriberCommand::Add(args) => {
+                    let AddArgs {
+                        supi,
+                        k,
+                        opc,
+                        amf,
+                        sqn,
+                        slices,
+                        dnns,
+                        ue_ambr,
+                        session_ambr,
+                        categories,
+                    } = *args;
                     let created = provision::add(
                         &store,
                         &Credentials {
@@ -120,6 +129,9 @@ async fn main() -> anyhow::Result<()> {
                         },
                     )
                     .await?;
+                    if !categories.is_empty() {
+                        provision::set_policy(&store, &supi, &slices, &dnns, &categories).await?;
+                    }
                     let profile = Profile {
                         slices,
                         dnns,

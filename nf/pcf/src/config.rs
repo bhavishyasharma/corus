@@ -3,7 +3,8 @@
 //!
 //! The PCF authorises what the UE is subscribed to (the Session-AMBR and
 //! default QoS the SMF reads from the UDM, the UE-AMBR the AMF reads),
-//! limited by these rules.
+//! limited by these rules. Rules can match the subscriber categories in the
+//! UE's policy data in the UDR (TS 29.519).
 
 use std::net::SocketAddr;
 
@@ -14,15 +15,27 @@ use serde::Deserialize;
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub sbi: SbiConfig,
-    /// The NRF to register with.
+    /// The NRF to register with and discover the UDR through.
     pub nrf: Option<NrfConfig>,
+    /// Where to read policy data.
+    pub udr: UdrConfig,
     /// What a session gets when neither the subscription nor a rule says.
     pub defaults: Defaults,
     /// Session management policy rules: the first that matches a PDU
     /// session's DNN and slice applies.
     pub sm_policies: Vec<SmPolicyRule>,
-    /// Access and mobility policy, for every UE.
-    pub am_policy: AmPolicyConfig,
+    /// Access and mobility policy rules: the first that matches a UE
+    /// applies.
+    pub am_policies: Vec<AmPolicyRule>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UdrConfig {
+    /// A fixed UDR apiRoot, such as `http://127.0.0.1:7780`. If unset, the
+    /// UDR is discovered through the NRF; without an NRF either, the PCF
+    /// decides without policy data.
+    pub api_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -67,6 +80,9 @@ impl Default for Defaults {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct SmPolicyRule {
+    /// A subscriber category the UE has for the session's slice and DNN
+    /// (`subscCats` in its SM policy data).
+    pub subscriber_category: Option<String>,
     pub dnn: Option<String>,
     pub sst: Option<u8>,
     /// Slice differentiator, six hex digits.
@@ -80,9 +96,13 @@ pub struct SmPolicyRule {
     pub arp_priority: Option<u8>,
 }
 
+/// An access and mobility policy rule. An unset match field matches
+/// anything.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct AmPolicyConfig {
+pub struct AmPolicyRule {
+    /// A subscriber category the UE has (`subscCats` in its AM policy data).
+    pub subscriber_category: Option<String>,
     /// RAT/Frequency Selection Priority index for the RAN (1 to 256).
     pub rfsp: Option<u16>,
     /// The most UE-AMBR authorised, per direction.
@@ -127,12 +147,13 @@ impl Config {
                 );
             }
         }
-        let am = &self.am_policy;
-        for v in [&am.max_ue_ambr_uplink, &am.max_ue_ambr_downlink].into_iter().flatten() {
-            rate("am-policy", v)?;
-        }
-        if let Some(rfsp) = am.rfsp {
-            anyhow::ensure!((1..=256).contains(&rfsp), "am-policy.rfsp must be 1 to 256");
+        for (i, am) in self.am_policies.iter().enumerate() {
+            for v in [&am.max_ue_ambr_uplink, &am.max_ue_ambr_downlink].into_iter().flatten() {
+                rate(&format!("am-policies[{i}]"), v)?;
+            }
+            if let Some(rfsp) = am.rfsp {
+                anyhow::ensure!((1..=256).contains(&rfsp), "am-policies[{i}].rfsp must be 1 to 256");
+            }
         }
         Ok(())
     }
@@ -151,15 +172,19 @@ mod tests {
             sst = 1
             max-session-ambr-downlink = "100 Mbps"
             5qi = 8
-            [am-policy]
+            [[am-policies]]
+            subscriber-category = "gold"
             rfsp = 3
+            [udr]
+            api-root = "http://127.0.0.1:7780"
             "#,
         )
         .unwrap();
         assert_eq!(config.sm_policies[0].five_qi, Some(8));
-        assert_eq!(config.am_policy.rfsp, Some(3));
+        assert_eq!(config.am_policies[0].rfsp, Some(3));
+        assert_eq!(config.am_policies[0].subscriber_category.as_deref(), Some("gold"));
         assert!(Config::from_toml("[[sm-policies]]\nmax-session-ambr-uplink = \"fast\"").is_err());
         assert!(Config::from_toml("[[sm-policies]]\narp-priority = 16").is_err());
-        assert!(Config::from_toml("[am-policy]\nrfsp = 0").is_err());
+        assert!(Config::from_toml("[[am-policies]]\nrfsp = 0").is_err());
     }
 }
