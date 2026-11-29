@@ -1,0 +1,19 @@
+# The bench's AMF: as the lab's, with default timers and registration area.
+amf-name = "corus-amf"
+tacs = [1, 2]
+
+[guami]
+mcc = "001"
+mnc = "01"
+region-id = 1
+set-id = 1
+pointer = 0
+
+[[slices]]
+sst = 1
+
+[n2]
+bind = "10.200.0.1:38412"
+
+[nrf]
+api-root = "http://127.0.0.1:7777"

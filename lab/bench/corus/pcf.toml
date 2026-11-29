@@ -1,0 +1,7 @@
+# The bench's PCF: no rules, so the subscription applies, as with Open5GS's
+# default PCF.
+[sbi]
+bind = "127.0.0.1:7783"
+
+[nrf]
+api-root = "http://127.0.0.1:7777"

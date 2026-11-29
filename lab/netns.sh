@@ -26,6 +26,11 @@ up)
   # Generic XDP on veth needs GRO off to see packets one by one.
   ethtool -K veth-ran gro off >/dev/null 2>&1 || true
   ethtool -K veth-dn gro off >/dev/null 2>&1 || true
+  # Packets sent on a veth leave their TCP/UDP checksum to be filled in
+  # later (checksum offload); the XDP UPF would tunnel them unfilled, and
+  # the UE drop them. Fill them in when sent, as from a real NIC.
+  ip netns exec dn ethtool -K dn0 tx off >/dev/null 2>&1 || true
+  ip netns exec ran ethtool -K ran0 tx off >/dev/null 2>&1 || true
   ;;
 down)
   if command -v iptables >/dev/null; then
@@ -34,5 +39,13 @@ down)
   fi
   ip netns del ran 2>/dev/null || true
   ip netns del dn 2>/dev/null || true
+  # The veth pairs go once their namespaces have: wait, so that an "up"
+  # right after does not find them still there.
+  for _ in $(seq 50); do
+    ip link show veth-ran >/dev/null 2>&1 || ip link show veth-dn >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+  ip link del veth-ran 2>/dev/null || true
+  ip link del veth-dn 2>/dev/null || true
   ;;
 esac

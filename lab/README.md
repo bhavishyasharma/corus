@@ -67,6 +67,10 @@ Service Request; the patch falls back to a connected AMF.
 `limactl shell corus -- sudo "$PWD/lab/upf-datapath.sh"` tests the UPF alone:
 it creates a session over PFCP and sends hand-made GTP-U through it.
 
+`lab/bench/` compares corus with Open5GS on the same VM (control plane,
+memory, end to end, the UPF alone): see [bench/README.md](bench/README.md)
+and the results in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md).
+
 On Linux with SCTP, install PostgreSQL and UERANSIM as `vm.sh` does, then
 build the eBPF programs as `lab/build.sh` does, `cargo build --release`,
 and run `CORUS_BIN=target/release lab/run.sh` as root (the UPF's object path

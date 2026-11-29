@@ -38,7 +38,10 @@ async fn main() -> anyhow::Result<()> {
              [<target gNB IPv4> <target forwarding TEID> <target TEID> <trigger file>]"
         ),
     };
-    let n4 = N4::start("127.0.0.1:0".parse()?, upf.parse()?).await?;
+    // Where to send from: any port, unless PFCP_SESSION_BIND says (some
+    // UPFs answer port 8805, not the request's).
+    let bind = std::env::var("PFCP_SESSION_BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
+    let n4 = N4::start(bind.parse()?, upf.parse()?).await?;
     anyhow::ensure!(n4.wait_associated(Duration::from_secs(5)).await, "no PFCP association");
     let mut qos = corus_smf::qos::SessionQos::default();
     qos.apply(&serde_json::json!({

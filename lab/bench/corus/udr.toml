@@ -1,0 +1,7 @@
+[sbi]
+bind = "127.0.0.1:7780"
+[nrf]
+api-root = "http://127.0.0.1:7777"
+[store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"
