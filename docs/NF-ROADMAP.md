@@ -14,7 +14,7 @@ When an NF lands, move it to "Done" with the commit, and update
 |---|----|-------|--------|
 | 1 | PCF | TS 23.503, 29.512, 29.507, 29.525, 29.519 | Done |
 | 2 | NSSF | TS 29.531 | Done |
-| 3 | CHF | TS 32.290, 32.291 | Converged charging done; spending limits next |
+| 3 | CHF | TS 32.290, 32.291, 29.594 | Done |
 | 4 | SMSF | TS 23.502 §4.13, 29.540 | |
 | 5 | 5G-EIR | TS 29.511 | |
 | 6 | BSF | TS 29.521 | |
@@ -121,10 +121,18 @@ When an NF lands, move it to "Done" with the commit, and update
   A session the CHF refuses at the start is rejected. Each closed charging
   session leaves a charging record in the CDR file (one JSON object a
   line, the file-based transfer of TS 32.297).
-- **Next:** Nchf_SpendingLimitControl. **Limits:** one rating group per
-  session, volume quotas only (no time quotas), balances in memory and in
-  the configuration (no account management), quota checked by the UPF
-  once a second, and no CHF notifications (re-authorisation, abort).
+  Nchf_SpendingLimitControl (TS 29.594): policy counters
+  (`[[policy-counters]]`) of each subscriber's charged usage, `normal`
+  until a limit and `exceeded` from it; the PCF subscribes, for each SM
+  policy association, to the counters its `[[sm-policies]]` and
+  `[[pcc-rules]]` use (`policy-counter`, `counter-status`), and decides
+  again when the CHF notifies a change, as for a data cap that lowers the
+  Session-AMBR.
+- **Limits:** one rating group per session, volume quotas only (no time
+  quotas), balances and counters in memory (counters never reset), quota
+  checked by the UPF once a second, no CHF notifications to the SMF
+  (re-authorisation, abort), and policy counters for SM policy only (not
+  AM policy).
 
 ### 4. SMSF: SMS Function
 
@@ -255,3 +263,5 @@ When an NF lands, move it to "Done" with the commit, and update
   update notifications, PCC rules and URSP. See its section above.
 - **NSSF** (#2): slice selection at registration and NSSAI availability.
   See its section above.
+- **CHF** (#3): converged charging with volume quotas, charging records,
+  and spending limits for the PCF. See its section above.

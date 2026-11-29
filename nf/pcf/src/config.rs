@@ -21,6 +21,8 @@ pub struct Config {
     pub udr: UdrConfig,
     /// Where to send UE policy.
     pub amf: AmfConfig,
+    /// Where to follow policy counters (spending limits).
+    pub chf: ChfConfig,
     /// What a session gets when neither the subscription nor a rule says.
     pub defaults: Defaults,
     /// Session management policy rules: the first that matches a PDU
@@ -36,6 +38,14 @@ pub struct Config {
     /// traffic in. Every rule that matches a UE goes to it, in one UE
     /// policy section.
     pub ursp_rules: Vec<UrspRuleConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ChfConfig {
+    /// A fixed CHF apiRoot. If unset, the CHF is discovered through the
+    /// NRF; without either, rules with a policy counter never match.
+    pub api_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -113,6 +123,10 @@ pub struct PccRuleConfig {
     /// The PCC rule identifier, unique among the rules.
     pub id: String,
     pub subscriber_category: Option<String>,
+    /// A policy counter and the status it must have, as for SM policy
+    /// rules.
+    pub policy_counter: Option<String>,
+    pub counter_status: Option<String>,
     pub dnn: Option<String>,
     pub sst: Option<u8>,
     pub sd: Option<String>,
@@ -189,6 +203,10 @@ pub struct SmPolicyRule {
     /// A subscriber category the UE has for the session's slice and DNN
     /// (`subscCats` in its SM policy data).
     pub subscriber_category: Option<String>,
+    /// A policy counter at the CHF (spending limits), and the status it
+    /// must have, such as `exceeded`.
+    pub policy_counter: Option<String>,
+    pub counter_status: Option<String>,
     pub dnn: Option<String>,
     pub sst: Option<u8>,
     /// Slice differentiator, six hex digits.
@@ -252,6 +270,17 @@ impl Config {
                     "sm-policies[{i}].sd must be six hex digits"
                 );
             }
+        }
+        let counters = self
+            .sm_policies
+            .iter()
+            .map(|r| (&r.policy_counter, &r.counter_status))
+            .chain(self.pcc_rules.iter().map(|r| (&r.policy_counter, &r.counter_status)));
+        for (counter, status) in counters {
+            anyhow::ensure!(
+                counter.is_some() == status.is_some(),
+                "policy-counter and counter-status go together"
+            );
         }
         let mut ids = std::collections::HashSet::new();
         for (i, r) in self.pcc_rules.iter().enumerate() {

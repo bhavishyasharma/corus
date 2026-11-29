@@ -70,6 +70,8 @@ pub struct SessionRequest {
     /// The subscriber categories in the UE's policy data for this slice and
     /// DNN.
     pub categories: Vec<String>,
+    /// The status of the UE's policy counters at the CHF, by counter.
+    pub counters: std::collections::HashMap<String, String>,
 }
 
 /// Whether a rule's subscriber category, if it names one, is among the
@@ -105,12 +107,18 @@ pub struct PccDecision {
 /// Whether a rule's match fields (unset ones match anything) fit a session.
 fn matches(
     category: Option<&str>,
+    counter: (Option<&str>, Option<&str>),
     dnn: Option<&str>,
     sst: Option<u8>,
     sd: Option<&str>,
     request: &SessionRequest,
 ) -> bool {
-    has_category(category, &request.categories)
+    let counter_matches = match counter {
+        (Some(c), Some(status)) => request.counters.get(c).is_some_and(|s| s == status),
+        _ => true,
+    };
+    counter_matches
+        && has_category(category, &request.categories)
         && dnn.is_none_or(|d| d.eq_ignore_ascii_case(&request.dnn))
         && sst.is_none_or(|s| s == request.sst)
         && sd.is_none_or(|sd| request.sd.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(sd)))
@@ -120,6 +128,7 @@ impl SmPolicyRule {
     fn matches(&self, request: &SessionRequest) -> bool {
         matches(
             self.subscriber_category.as_deref(),
+            (self.policy_counter.as_deref(), self.counter_status.as_deref()),
             self.dnn.as_deref(),
             self.sst,
             self.sd.as_deref(),
@@ -132,6 +141,7 @@ impl PccRuleConfig {
     fn matches(&self, request: &SessionRequest) -> bool {
         matches(
             self.subscriber_category.as_deref(),
+            (self.policy_counter.as_deref(), self.counter_status.as_deref()),
             self.dnn.as_deref(),
             self.sst,
             self.sd.as_deref(),
@@ -352,6 +362,7 @@ mod tests {
                 preempt_vuln: true,
             }),
             categories: Vec::new(),
+            counters: Default::default(),
         }
     }
 
@@ -427,6 +438,24 @@ mod tests {
         assert_eq!(session(&c, &r).qos.five_qi, 8);
         r.categories = vec!["silver".into(), "gold".into()];
         assert_eq!(session(&c, &r).qos.five_qi, 6);
+    }
+
+    #[test]
+    fn rules_can_match_policy_counters() {
+        let c = config(
+            r#"
+            [[sm-policies]]
+            policy-counter = "data-cap"
+            counter-status = "exceeded"
+            max-session-ambr-downlink = "1 Mbps"
+            "#,
+        );
+        let mut r = request("internet", None);
+        assert_eq!(session(&c, &r).ambr.downlink, 500_000_000, "status unknown");
+        r.counters.insert("data-cap".into(), "normal".into());
+        assert_eq!(session(&c, &r).ambr.downlink, 500_000_000);
+        r.counters.insert("data-cap".into(), "exceeded".into());
+        assert_eq!(session(&c, &r).ambr.downlink, 1_000_000);
     }
 
     #[test]

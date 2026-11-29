@@ -42,7 +42,8 @@ DN host. After the first ping, `corus-udr subscriber policy` moves it to
 "silver", which removes that flow. The CHF charges the session online with
 1 KB grants, so the pings use up a few: the UPF drops traffic when one is
 used up until the SMF passes on the next; the session's charging record is
-in `cdrs.jsonl` with the logs. The PCF also sends the UE a URSP rule
+in `cdrs.jsonl` with the logs. After 2 KB the CHF's data cap is exceeded,
+and the PCF, which follows it, lowers the session's downlink to 10 Mbps. The PCF also sends the UE a URSP rule
 through the AMF; UERANSIM logs it as an unhandled payload and carries on.
 After the move to "silver": the UDR notifies the PCF, which sends the AMF a new RFSP index
 (the gNB gets a UE CONTEXT MODIFICATION) and the SMF a lower downlink

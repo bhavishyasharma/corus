@@ -23,6 +23,9 @@ use crate::{CALLBACK, Pcf};
 
 pub const BASE_PATH: &str = "/npcf-smpolicycontrol/v1";
 
+/// Where the CHF notifies changes of policy counter status.
+const SPENDING_CALLBACK: &str = "/npcf-callback/v1/spending-limit";
+
 /// The session rule's ID in every decision.
 const SESSION_RULE: &str = "session-rule-1";
 
@@ -84,6 +87,7 @@ impl SmPolicyContextData {
                 preempt_vuln: q.arp.preempt_vuln.as_deref() == Some("PREEMPTABLE"),
             }),
             categories: Vec::new(),
+            counters: Default::default(),
         }
     }
 }
@@ -109,6 +113,8 @@ struct Association {
     location: String,
     /// The subscription to the UE's SM policy data at the UDR.
     subscription: Option<String>,
+    /// The subscription to the UE's policy counters at the CHF.
+    spending: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -203,6 +209,14 @@ pub fn router(pcf: Arc<Pcf>) -> Router {
         .route(&format!("{BASE_PATH}/sm-policies/{{smPolicyId}}/update"), post(update))
         .route(&format!("{BASE_PATH}/sm-policies/{{smPolicyId}}/delete"), post(delete))
         .route(&format!("{CALLBACK}/sm/{{smPolicyId}}"), post(policy_data_changed))
+        .route(
+            &format!("{SPENDING_CALLBACK}/sm/{{smPolicyId}}/notify"),
+            post(counters_changed),
+        )
+        .route(
+            &format!("{SPENDING_CALLBACK}/sm/{{smPolicyId}}/terminate"),
+            post(counters_terminated),
+        )
         .with_state(pcf)
 }
 
@@ -232,6 +246,15 @@ async fn create(
             .sm_categories(&data.supi, request.sst, request.sd.as_deref(), &request.dnn)
             .await;
     }
+    let mut spending = None;
+    let counters = crate::chf::counters_used(&pcf);
+    if !counters.is_empty() {
+        let notify = format!("{}{SPENDING_CALLBACK}/sm/{id}", pcf.api_root);
+        if let Some((location, statuses)) = crate::chf::subscribe(&pcf, &data.supi, &counters, &notify).await {
+            spending = Some(location);
+            request.counters = statuses;
+        }
+    }
     let d = policy::session(&pcf.config, &request);
     let decision = decision_json(&d, data.supp_feat.is_some());
     tracing::info!(
@@ -239,6 +262,7 @@ async fn create(
         psi = data.pdu_session_id,
         dnn = %data.dnn,
         categories = ?request.categories,
+        counters = ?request.counters,
         sess_ambr_ul = d.ambr.uplink,
         sess_ambr_dl = d.ambr.downlink,
         five_qi = d.qos.five_qi,
@@ -253,6 +277,7 @@ async fn create(
             decision: decision.clone(),
             location: location.clone(),
             subscription,
+            spending,
         },
     );
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(decision)).into_response())
@@ -316,6 +341,44 @@ async fn delete(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<S
     if let (Some(udr), Some(subscription)) = (&pcf.udr, &a.subscription) {
         udr.unsubscribe(subscription).await;
     }
+    if let Some(spending) = &a.spending {
+        crate::chf::unsubscribe(&pcf, spending).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The CHF's `SpendingLimitStatus` notification (TS 29.594 §5.2.2.5): the
+/// counters that changed; decide again, in the background.
+async fn counters_changed(
+    State(pcf): State<Arc<Pcf>>,
+    Path(id): Path<String>,
+    Json(status): Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    let changed = crate::chf::statuses(&status);
+    {
+        let mut associations = pcf.sm_policies.lock();
+        let a = associations.get_mut(&id).ok_or_else(|| not_found(&id))?;
+        tracing::info!(
+            supi = a.context["supi"].as_str().unwrap_or(""),
+            ?changed,
+            "policy counters changed"
+        );
+        a.request.counters.extend(changed);
+    }
+    tokio::spawn(decide_again(pcf, id));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The CHF ended the subscription (TS 29.594 §5.2.2.6): the counters'
+/// statuses are no longer known.
+async fn counters_terminated(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
+    {
+        let mut associations = pcf.sm_policies.lock();
+        let a = associations.get_mut(&id).ok_or_else(|| not_found(&id))?;
+        a.spending = None;
+        a.request.counters.clear();
+    }
+    tokio::spawn(decide_again(pcf, id));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -333,7 +396,6 @@ async fn policy_data_changed(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>
 /// changed, notify the SMF: `SmPolicyNotification` to
 /// `{notificationUri}/update` (TS 29.512 §4.2.3.2).
 async fn decide_again(pcf: Arc<Pcf>, id: String) {
-    let Some(udr) = &pcf.udr else { return };
     let Some((supi, request)) = pcf.sm_policies.lock().get(&id).map(|a| {
         (
             a.context["supi"].as_str().unwrap_or_default().to_string(),
@@ -342,9 +404,13 @@ async fn decide_again(pcf: Arc<Pcf>, id: String) {
     }) else {
         return;
     };
-    let categories = udr
-        .sm_categories(&supi, request.sst, request.sd.as_deref(), &request.dnn)
-        .await;
+    let categories = match &pcf.udr {
+        Some(udr) => {
+            udr.sm_categories(&supi, request.sst, request.sd.as_deref(), &request.dnn)
+                .await
+        }
+        None => request.categories.clone(),
+    };
     let (target, notification) = {
         let mut associations = pcf.sm_policies.lock();
         let Some(a) = associations.get_mut(&id) else { return };
@@ -352,7 +418,7 @@ async fn decide_again(pcf: Arc<Pcf>, id: String) {
         let d = policy::session(&pcf.config, &a.request);
         let decision = decision_json(&d, a.decision.get("suppFeat").is_some());
         if decision == a.decision {
-            tracing::info!(%supi, ?categories, "SM policy data changed; the decision did not");
+            tracing::info!(%supi, ?categories, "decided again; the decision did not change");
             return;
         }
         let changes = removals(&a.decision, decision.clone());

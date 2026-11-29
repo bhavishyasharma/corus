@@ -211,3 +211,107 @@ async fn interim_reports_use_up_the_grant_and_release_returns_the_rest() {
         .unwrap();
     assert_eq!(chf.balance_of(SUPI), Some(21_000_000));
 }
+
+/// A notification endpoint: the path and body of each request.
+async fn listener() -> (String, tokio::sync::mpsc::UnboundedReceiver<(String, Value)>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().fallback(move |uri: http::Uri, axum::Json(body): axum::Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send((uri.path().to_string(), body));
+            StatusCode::NO_CONTENT
+        }
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await });
+    (root, rx)
+}
+
+#[tokio::test]
+async fn spending_limits() {
+    let (root, chf, _stop) = start(
+        r#"
+        [[policy-counters]]
+        id = "data-cap"
+        limit = "5 MB"
+        [[policy-counters]]
+        id = "big-cap"
+        limit = "1 GB"
+        "#,
+    )
+    .await;
+    let spending = root.replace("nchf-convergedcharging/v3", "nchf-spendinglimitcontrol/v1");
+    let client = SbiClient::new().unwrap();
+    let (notify, mut notified) = listener().await;
+    let created = client
+        .post::<_, Value>(
+            &format!("{spending}/subscriptions"),
+            &json!({ "supi": SUPI, "policyCounterIds": ["data-cap"], "notifUri": format!("{notify}/pcf/1"), "notifId": "n1" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status, StatusCode::CREATED);
+    let subscription = created.headers[header::LOCATION].to_str().unwrap().to_string();
+    assert_eq!(
+        created.body.unwrap()["statusInfos"],
+        json!({ "data-cap": { "policyCounterId": "data-cap", "currentStatus": "normal" } })
+    );
+
+    // 6 MB charged: over the data cap.
+    let charging = client
+        .post::<_, Value>(&format!("{root}/chargingdata"), &request(0, None, false))
+        .await
+        .unwrap();
+    let location = charging.headers[header::LOCATION].to_str().unwrap().to_string();
+    client
+        .post::<_, Value>(
+            &format!("{location}/update"),
+            &request(1, Some((1_000_000, 5_000_000)), false),
+        )
+        .await
+        .unwrap();
+    let (path, body) = tokio::time::timeout(std::time::Duration::from_secs(5), notified.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(path, "/pcf/1/notify");
+    assert_eq!(body["supi"], SUPI);
+    assert_eq!(body["notifId"], "n1");
+    assert_eq!(body["statusInfos"]["data-cap"]["currentStatus"], "exceeded");
+    assert_eq!(chf.spent_by(SUPI), 6_000_000);
+    // More usage, no change of status: no notification.
+    client
+        .post::<_, Value>(&format!("{location}/update"), &request(2, Some((0, 1_000)), false))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), notified.recv())
+            .await
+            .is_err()
+    );
+
+    // Another counter for the subscription: its status now.
+    let modified = client
+        .put::<_, Value>(&subscription, &json!({ "supi": SUPI, "policyCounterIds": ["big-cap"] }))
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(modified["statusInfos"]["big-cap"]["currentStatus"], "normal");
+    let Err(ClientError::Problem(p)) = client
+        .post::<_, Value>(
+            &format!("{spending}/subscriptions"),
+            &json!({ "supi": SUPI, "policyCounterIds": ["nope"], "notifUri": notify }),
+        )
+        .await
+    else {
+        panic!("expected 400")
+    };
+    assert_eq!(p.cause(), Some("UNKNOWN_POLICY_COUNTERS"));
+    assert_eq!(
+        client.delete::<Value>(&subscription).await.unwrap().status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(chf.subscription_count(), 0);
+}

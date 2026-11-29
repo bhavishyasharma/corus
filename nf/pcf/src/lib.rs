@@ -13,6 +13,7 @@
 //! is configured, and discovers the UDR through it.
 
 pub mod ampolicy;
+pub mod chf;
 pub mod config;
 pub mod policy;
 pub mod smpolicy;

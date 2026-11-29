@@ -21,6 +21,18 @@ pub struct Config {
     /// Online charging: quota from the subscriber's balance. Without it,
     /// charging is offline: usage is recorded, no quota is granted.
     pub online: Option<OnlineConfig>,
+    /// Policy counters (TS 23.503 §6.1.3.17) the PCF can subscribe to
+    /// (Nchf_SpendingLimitControl): each is `normal` until a subscriber's
+    /// charged usage reaches its limit, then `exceeded`.
+    pub policy_counters: Vec<PolicyCounter>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PolicyCounter {
+    pub id: String,
+    /// The volume of charged usage that exceeds it, as `10 GB`.
+    pub limit: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,6 +104,16 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        let mut ids = std::collections::HashSet::new();
+        for (i, c) in self.policy_counters.iter().enumerate() {
+            anyhow::ensure!(!c.id.is_empty(), "policy-counters[{i}].id is empty");
+            anyhow::ensure!(ids.insert(&c.id), "policy counter {:?} is defined twice", c.id);
+            anyhow::ensure!(
+                volume(&c.limit).is_some(),
+                "policy-counters[{i}].limit: {:?} is not a volume such as \"10 GB\"",
+                c.limit
+            );
+        }
         if let Some(online) = &self.online {
             let check = |name: &str, v: &str| {
                 volume(v)

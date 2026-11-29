@@ -3,11 +3,14 @@
 //! Implemented so far: `Nchf_ConvergedCharging` ([`charging`]) for PDU
 //! sessions: the SMF opens a charging session per PDU session and reports
 //! its usage; online, the CHF grants volume from the subscriber's balance.
-//! Each closed session leaves a charging record in the CDR file. The CHF
-//! registers with the NRF when one is configured.
+//! Each closed session leaves a charging record in the CDR file. And
+//! `Nchf_SpendingLimitControl` ([`spending`]): policy counters of each
+//! subscriber's charged usage, for the PCF. The CHF registers with the NRF
+//! when one is configured.
 
 pub mod charging;
 pub mod config;
+pub mod spending;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -22,11 +25,18 @@ use tokio::net::TcpListener;
 pub use config::Config;
 
 /// The services this CHF offers.
-pub const SERVICES: &[Service] = &[Service {
-    name: "nchf-convergedcharging",
-    api_version_in_uri: "v3",
-    api_full_version: "3.3.2",
-}];
+pub const SERVICES: &[Service] = &[
+    Service {
+        name: "nchf-convergedcharging",
+        api_version_in_uri: "v3",
+        api_full_version: "3.3.2",
+    },
+    Service {
+        name: "nchf-spendinglimitcontrol",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.0",
+    },
+];
 
 /// The CHF's shared state.
 #[derive(Debug)]
@@ -38,6 +48,10 @@ pub struct Chf {
     balances: Mutex<HashMap<String, u64>>,
     /// The charging records written, in order.
     records: Mutex<Vec<Value>>,
+    /// Each subscriber's charged usage so far, in octets.
+    spent: Mutex<HashMap<String, u64>>,
+    subscriptions: Mutex<HashMap<String, spending::Subscription>>,
+    client: SbiClient,
 }
 
 impl Chf {
@@ -57,6 +71,21 @@ impl Chf {
             .unwrap_or_else(|e| e.into_inner())
             .get(supi)
             .copied()
+    }
+
+    /// A subscriber's charged usage so far, in octets.
+    pub fn spent_by(&self, supi: &str) -> u64 {
+        self.spent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(supi)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The number of spending limit subscriptions.
+    pub fn subscription_count(&self) -> usize {
+        self.subscriptions.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// The charging records of the sessions closed so far.
@@ -116,10 +145,14 @@ where
         sessions: Mutex::default(),
         balances: Mutex::default(),
         records: Mutex::default(),
+        spent: Mutex::default(),
+        subscriptions: Mutex::default(),
+        client: SbiClient::new()?,
     });
     started(chf.clone());
     tracing::info!(addr = %local, %nf_instance_id, online = chf.config.online.is_some(), "CHF serving SBI");
-    let result = corus_sbi::server::serve(listener, charging::router(chf), shutdown).await;
+    let router = charging::router(chf.clone()).merge(spending::router(chf));
+    let result = corus_sbi::server::serve(listener, router, shutdown).await;
     if let Some(registration) = registration {
         registration.stop().await;
     }

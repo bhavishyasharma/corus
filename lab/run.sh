@@ -150,6 +150,7 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/amf.log" | grep -q "NSSAI availability reported to the NSSF" \
    && strip "$RUN/smf.log" | grep -q "charging session opened" && strip "$RUN/smf.log" | grep -q "new quota from the CHF" \
    && strip "$RUN/smf.log" | grep -q "charging session closed" && grep -q chargingFunctionRecord /tmp/corus-lab-cdrs.jsonl \
+   && strip "$RUN/pcf.log" | grep -q "policy counters changed" && strip "$RUN/smf.log" | grep -q "ambr_downlink_kbps=10000 " \
    && [ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ] \
    && strip "$RUN/amf.log" | grep -q "registration updated" && strip "$RUN/amf.log" | grep -q "paging" \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \

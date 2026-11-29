@@ -93,6 +93,11 @@ impl Core {
         Core::start_full("000000000000", 6, false, default_profile(), None, Some(nssf), None).await
     }
 
+    /// An SMF, a PCF configured with `pcf` and a CHF with `chf`.
+    pub async fn start_with_pcf_and_chf(pcf: &str, chf: &str) -> Self {
+        Core::start_full("000000000000", 6, true, default_profile(), Some(pcf), None, Some(chf)).await
+    }
+
     /// An SMF and a CHF configured with `chf` (TOML).
     pub async fn start_with_chf(chf: &str) -> Self {
         Core::start_full("000000000000", 6, true, default_profile(), None, None, Some(chf)).await

@@ -7,6 +7,12 @@ api-root = "http://127.0.0.1:7777"
 # The UDR is discovered through the NRF. run.sh provisions the UE's policy
 # data with the subscriber category "gold", then moves it to "silver".
 
+# Over its data cap at the CHF, a UE's downlink is limited to 10 Mbps.
+[[sm-policies]]
+policy-counter = "data-cap"
+counter-status = "exceeded"
+max-session-ambr-downlink = "10 Mbps"
+
 # The subscription's Session-AMBR and default QoS are authorised as they
 # are, but a "silver" UE's downlink is limited.
 [[sm-policies]]

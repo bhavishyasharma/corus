@@ -215,3 +215,68 @@ async fn no_balance_no_session() {
     );
     until("the charging session closed", || chf.session_count() == 0).await;
 }
+
+/// Spending limits: the usage the CHF charges takes the subscriber over its
+/// data cap; the PCF, subscribed to the counter, gets the new status and
+/// lowers the session's Session-AMBR, which the SMF passes to the UPF and
+/// the gNB.
+#[tokio::test]
+async fn over_the_data_cap_the_session_is_throttled() {
+    let pcf = r#"
+        [[sm-policies]]
+        policy-counter = "data-cap"
+        counter-status = "exceeded"
+        max-session-ambr-downlink = "1 Mbps"
+        "#;
+    let chf = "[[policy-counters]]\nid = \"data-cap\"\nlimit = \"5 MB\"";
+    let core = Core::start_with_pcf_and_chf(pcf, chf).await;
+    let (upf, chf) = (core.upf.as_ref().unwrap(), core.chf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let _accept = ue.read(&items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    assert_eq!(chf.subscription_count(), 1, "the PCF follows the data cap");
+    gnb.send(setup_response(amf_id, 1)).await;
+    until("the user plane up", || {
+        !upf.received(m::SESSION_MODIFICATION_REQUEST).is_empty()
+    })
+    .await;
+
+    // 6 MB used and charged: over the cap.
+    upf.report_usage(1_000_000, 5_000_000, false).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceModify(modify),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource modify request")
+    };
+    use PDUSessionResourceModifyRequestProtocolIEs_EntryValue as M;
+    let items = find_ie!(modify.protocol_i_es, M::Id_PDUSessionResourceModifyListModReq).unwrap();
+    let transfer: PDUSessionResourceModifyRequestTransfer =
+        decode_value(&items.0[0].pdu_session_resource_modify_request_transfer.0).unwrap();
+    use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as T;
+    let ambr = find_ie!(transfer.protocol_i_es, T::Id_PDUSessionAggregateMaximumBitRate).unwrap();
+    assert_eq!(ambr.pdu_session_aggregate_maximum_bit_rate_dl.0, 1_000_000);
+    until("the UPF throttled", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .filter_map(|r| r.ie(t::UPDATE_QER))
+            .filter_map(|q| q.child(t::MBR))
+            .any(|mbr| corus_pfcp::ies::read_mbr(mbr).unwrap().1 == 1_000)
+    })
+    .await;
+    assert_eq!(chf.spent_by(SUPI), 6_000_000);
+}

@@ -128,6 +128,14 @@ impl Chf {
             entry.2 += t;
             total += t;
         }
+        if total > 0 {
+            *self
+                .spent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(session.supi.clone())
+                .or_default() += total;
+        }
         if self.config.online.is_none() {
             return;
         }
@@ -257,6 +265,7 @@ async fn create(
         reserved: 0,
     };
     chf.settle(&mut session, &request);
+    chf.counters_changed(&supi);
     let units = chf.grant(&mut session, &request);
     tracing::info!(%supi, %reference, reserved = session.reserved, "charging session opened");
     chf.sessions().insert(reference.clone(), session);
@@ -287,6 +296,7 @@ async fn update(
         .cloned()
         .ok_or_else(|| not_found(&reference))?;
     chf.settle(&mut session, &request);
+    chf.counters_changed(&session.supi);
     let units = chf.grant(&mut session, &request);
     tracing::info!(supi = %session.supi, %reference, reserved = session.reserved, "charging session updated");
     chf.sessions().insert(reference, session);
@@ -302,6 +312,7 @@ async fn release(
     check(&request)?;
     let mut session = chf.sessions().remove(&reference).ok_or_else(|| not_found(&reference))?;
     chf.settle(&mut session, &request);
+    chf.counters_changed(&session.supi);
     chf.unreserve(&mut session);
     chf.record(&reference, &session, "normalRelease");
     Ok(StatusCode::NO_CONTENT)

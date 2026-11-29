@@ -13,3 +13,9 @@ api-root = "http://127.0.0.1:7777"
 [online]
 grant = "1 KB"
 default-balance = "10 GB"
+
+# A data cap the PCF follows (spending limits): exceeded once the lab's
+# pings have used 2 KB.
+[[policy-counters]]
+id = "data-cap"
+limit = "2 KB"
