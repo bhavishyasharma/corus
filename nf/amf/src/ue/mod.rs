@@ -7,6 +7,7 @@
 //! The procedures read as sequential code: each NAS exchange sends a message
 //! and waits for the answer, retransmitting on T3560 or T3550 expiry.
 
+mod equipment;
 mod handover;
 mod idle;
 mod policy;
@@ -42,6 +43,7 @@ use security::SecurityContext;
 
 /// 5GMM causes the AMF sends (TS 24.501 §9.11.3.2).
 mod gmm_cause {
+    pub const PEI_NOT_ACCEPTED: u8 = 5;
     pub const UE_IDENTITY_CANNOT_BE_DERIVED: u8 = 9;
     pub const UE_SECURITY_CAPABILITIES_MISMATCH: u8 = 23;
     pub const NO_NETWORK_SLICES_AVAILABLE: u8 = 62;
@@ -151,6 +153,8 @@ pub(crate) struct Ue {
     /// The TAI the UE reported (in INITIAL UE MESSAGE).
     tai: Option<(corus_nas::types::PlmnId, u32)>,
     supi: Option<String>,
+    /// The UE's PEI (`imeisv-…` or `imei-…`), once it gave it.
+    pei: Option<String>,
     ue_security_capability: Option<UeSecurityCapability>,
     requested_nssai: Option<Nssai>,
     /// The NSSF's selection for this registration, if it was asked.
@@ -197,6 +201,7 @@ impl Ue {
             events_tx,
             tai,
             supi: None,
+            pei: None,
             ue_security_capability: None,
             requested_nssai: None,
             slice_selection: None,
@@ -279,6 +284,7 @@ impl Ue {
 
         let (ksi, kseaf) = self.authenticate(&suci).await?;
         self.security_mode(ksi, kseaf).await?;
+        self.check_equipment().await?;
         self.fetch_subscription().await?;
         self.select_slices().await;
         if self.allowed_nssai().is_empty() {
@@ -472,6 +478,7 @@ impl Ue {
             .await?;
         match answer.body {
             GmmBody::SecurityModeComplete => {
+                self.take_imeisv(&answer);
                 let full = answer
                     .ies
                     .get(iei::NAS_MESSAGE_CONTAINER)

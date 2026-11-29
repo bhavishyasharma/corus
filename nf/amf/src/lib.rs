@@ -355,6 +355,26 @@ impl Amf {
         }
     }
 
+    /// The 5G-EIR: configured, or else discovered through the NRF. `None`
+    /// if there is none.
+    async fn eir_api_root(&self) -> Option<String> {
+        if let Some(root) = &self.config.eir.api_root {
+            return Some(root.trim_end_matches('/').to_string());
+        }
+        match self
+            .nrf
+            .as_ref()?
+            .discover_api_root("5G_EIR", "AMF", "n5g-eir-eic")
+            .await
+        {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!(error = %e, "5G-EIR discovery failed");
+                None
+            }
+        }
+    }
+
     /// The NSSF for `service`: configured, or else discovered through the
     /// NRF. `None` if there is none.
     async fn nssf_api_root(&self, service: &str) -> Option<String> {

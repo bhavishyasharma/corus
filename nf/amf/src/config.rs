@@ -29,6 +29,7 @@ pub struct Config {
     pub pcf: PcfConfig,
     pub nssf: NssfConfig,
     pub smsf: SmsfConfig,
+    pub eir: EirConfig,
     pub security: SecurityConfig,
     pub timers: TimerConfig,
 }
@@ -50,6 +51,7 @@ impl Default for Config {
             pcf: PcfConfig::default(),
             nssf: NssfConfig::default(),
             smsf: SmsfConfig::default(),
+            eir: EirConfig::default(),
             security: SecurityConfig::default(),
             timers: TimerConfig::default(),
         }
@@ -168,6 +170,17 @@ pub struct SmsfConfig {
     /// A fixed SMSF apiRoot. If unset, the SMSF is discovered through the
     /// NRF; without either, SMS over NAS is not offered.
     pub api_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EirConfig {
+    /// A fixed 5G-EIR apiRoot. If unset, the 5G-EIR is discovered through
+    /// the NRF; without either, the UE's equipment is not checked.
+    pub api_root: Option<String>,
+    /// Whether to refuse equipment the 5G-EIR does not know (it answers
+    /// ERROR_EQUIPMENT_UNKNOWN). Blacklisted equipment is always refused.
+    pub reject_unknown: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

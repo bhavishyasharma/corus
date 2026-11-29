@@ -84,6 +84,29 @@ impl Core {
         Core::start_full("000000000000", 6, true, default_profile(), None, None, None, None).await
     }
 
+    /// A 5G-EIR configured with `eir` (TOML), and no SMF.
+    pub async fn start_with_eir(eir: &str) -> Self {
+        let mut core = Core::start("000000000000", 6).await;
+        let nrf = core.amf.config.nrf.clone().unwrap();
+        let (l, _) = listener().await;
+        let mut config = corus_eir::Config::from_toml(eir).unwrap();
+        config.nrf = Some(nrf.clone());
+        tokio::spawn(corus_eir::serve(l, config, stopper(&mut core._stops)));
+        let client = NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &nrf.api_root);
+        for _ in 0..100 {
+            if client
+                .discover_api_root("5G_EIR", "AMF", "n5g-eir-eic")
+                .await
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        core
+    }
+
     /// With the subscriber subscribed to `profile`.
     pub async fn start_with_profile(profile: Profile) -> Self {
         Core::start_full("000000000000", 6, true, profile, None, None, None, None).await
@@ -984,8 +1007,9 @@ impl Ue {
 
 pub const RAN_ID: u32 = 7;
 
-/// Register a UE: returns the AMF UE NGAP ID, the UE, and the Registration Accept.
-pub async fn register(gnb: &mut Gnb, ue: &mut Ue) -> (u64, GmmMessage) {
+/// A UE's registration up to its SECURITY MODE COMPLETE (with the IMEISV):
+/// returns the AMF UE NGAP ID.
+pub async fn authenticate_and_secure(gnb: &mut Gnb, ue: &mut Ue) -> u64 {
     let request = ue.registration_request();
     gnb.initial_ue_message(RAN_ID, request.encode().unwrap()).await;
 
@@ -1022,10 +1046,7 @@ pub async fn register(gnb: &mut Gnb, ue: &mut Ue) -> (u64, GmmMessage) {
     let mut complete = GmmMessage::new(GmmBody::SecurityModeComplete);
     complete
         .ies
-        .set(
-            iei::IMEISV,
-            MobileIdentity::Imeisv("4370816125816151".into()).encode().unwrap(),
-        )
+        .set(iei::IMEISV, MobileIdentity::Imeisv(IMEISV.into()).encode().unwrap())
         .unwrap();
     complete
         .ies
@@ -1033,6 +1054,15 @@ pub async fn register(gnb: &mut Gnb, ue: &mut Ue) -> (u64, GmmMessage) {
         .unwrap();
     let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED_NEW_CONTEXT, &complete);
     gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    amf_id
+}
+
+/// The IMEISV the test UE sends in SECURITY MODE COMPLETE.
+pub const IMEISV: &str = "4370816125816151";
+
+/// Register a UE: returns the AMF UE NGAP ID, the UE, and the Registration Accept.
+pub async fn register(gnb: &mut Gnb, ue: &mut Ue) -> (u64, GmmMessage) {
+    let amf_id = authenticate_and_secure(gnb, ue).await;
 
     // The accept comes in the initial context setup, with K_gNB.
     let ics = gnb.downlink().await;

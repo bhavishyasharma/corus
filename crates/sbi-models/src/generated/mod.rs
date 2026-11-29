@@ -153,6 +153,8 @@ mod ts29510_nnrf_nfdiscovery;
 pub use ts29510_nnrf_nfdiscovery::*;
 mod ts29510_nnrf_nfmanagement;
 pub use ts29510_nnrf_nfmanagement::*;
+mod ts29511_n5g_eir_equipmentidentitycheck;
+pub use ts29511_n5g_eir_equipmentidentitycheck::*;
 mod ts29512_npcf_smpolicycontrol;
 pub use ts29512_npcf_smpolicycontrol::*;
 mod ts29514_npcf_policyauthorization;

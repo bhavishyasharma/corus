@@ -109,6 +109,9 @@ impl Ue {
         if let Some(dnn) = dnn {
             data["dnn"] = json!(dnn);
         }
+        if let Some(pei) = &self.pei {
+            data["pei"] = json!(pei);
+        }
         let url = format!("{smf}/nsmf-pdusession/v1/sm-contexts");
         let parts = [Part::new("n1SmMsg", NAS, n1.clone())];
         match amf

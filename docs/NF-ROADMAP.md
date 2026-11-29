@@ -16,7 +16,7 @@ When an NF lands, move it to "Done" with the commit, and update
 | 2 | NSSF | TS 29.531 | Done |
 | 3 | CHF | TS 32.290, 32.291, 29.594 | Done |
 | 4 | SMSF | TS 23.502 §4.13, 29.540 | Done |
-| 5 | 5G-EIR | TS 29.511 | |
+| 5 | 5G-EIR | TS 29.511 | Done |
 | 6 | BSF | TS 29.521 | |
 | 7 | UDSF | TS 29.598 | |
 | 8 | SCP | TS 23.501 §6.2.19, 29.500 | |
@@ -161,6 +161,14 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Services:** N5g-eir_EquipmentIdentityCheck.
 - **Changes elsewhere:** the AMF checks the UE's PEI (IMEI/IMEISV, from
   security mode complete) at registration.
+- **Done:** N5g-eir_EquipmentIdentityCheck (`GET /equipment-status`):
+  whitelisted, blacklisted or greylisted, from the EIR's configured
+  equipment (`[[equipment]]`, by IMEI or type allocation code), else
+  ERROR_EQUIPMENT_UNKNOWN or a configured status. The AMF keeps the IMEISV
+  from SECURITY MODE COMPLETE (or asks for the IMEI), checks it at initial
+  registration when there is a 5G-EIR, refuses blacklisted equipment (and,
+  with `reject-unknown`, unknown) with 5GMM cause #5, and passes the PEI
+  to the SMF.
 
 ### 6. BSF: Binding Support Function
 

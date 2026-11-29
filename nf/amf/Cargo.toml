@@ -45,6 +45,7 @@ oxirush-sctp = "0.2.0"
 corus-ausf = { path = "../ausf" }
 corus-nrf = { path = "../nrf" }
 corus-pcf = { path = "../pcf" }
+corus-eir = { path = "../eir" }
 corus-nssf = { path = "../nssf" }
 corus-chf = { path = "../chf" }
 corus-smsf = { path = "../smsf" }

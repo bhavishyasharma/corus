@@ -82,6 +82,11 @@ SMS over NAS (TS 23.502 §4.13.3): a UE that asks for it at registration
 and is subscribed gets an SMS context at the SMSF; its SMS goes through the
 AMF to the SMSF, which acts as the service centre and delivers to other
 corus subscribers by MSISDN.
+The ME identity check (TS 23.502 §4.2.2.2.2): at registration the AMF
+asks the 5G-EIR (TS 29.511) about the IMEISV the UE gave in its SECURITY
+MODE COMPLETE, and refuses blacklisted equipment (5GMM cause #5); the
+EIR's equipment lists, by IMEI or type allocation code, are its
+configuration.
 The PCF also sends each UE its URSP rules (TS 23.503 §6.6.2), which
 route its traffic to slices and DNNs: a MANAGE UE POLICY COMMAND (TS
 24.501 Annex D) carried by the AMF, whose answer the AMF passes back. Without a PCF the SMF and AMF apply the
@@ -107,6 +112,7 @@ flowchart LR
     UDR
     PCF
     NSSF
+    EIR["5G-EIR"]
     NRF
   end
 ```
@@ -274,7 +280,7 @@ corus/
 ├── nf/                     one crate and one binary per network function
 │   │                       (nf/upf/ebpf: the UPF's eBPF programs, outside the workspace)
 │   ├── nrf/  amf/  smf/  upf/  ausf/
-│   └── udm/  udr/  pcf/  nssf/
+│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)
