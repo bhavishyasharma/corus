@@ -18,7 +18,7 @@ When an NF lands, move it to "Done" with the commit, and update
 | 4 | SMSF | TS 23.502 §4.13, 29.540 | Done |
 | 5 | 5G-EIR | TS 29.511 | Done |
 | 6 | BSF | TS 29.521 | Done |
-| 7 | UDSF | TS 29.598 | |
+| 7 | UDSF | TS 29.598 | Done |
 | 8 | SCP | TS 23.501 §6.2.19, 29.500 | |
 | 9 | NEF | TS 23.502 §4.15, 29.522, 29.591 | |
 | 10 | NSACF | TS 29.536 | |
@@ -200,6 +200,15 @@ When an NF lands, move it to "Done" with the commit, and update
 
 - **Services:** Nudsf_DataRepository (shared storage of NF context), so
   NFs such as the AMF and SMF can keep state outside the process and scale.
+- **Done:** Nudsf_DataRepository Records (`multipart/mixed`: meta, then
+  Blocks) in Realms and Storages: get, create or replace and delete,
+  conditional on ETags, with `get-previous`; meta get and JSON Patch;
+  Blocks list, get, put and delete; search by tags (AND, OR, NOT of
+  EQ/NEQ/GT/GTE/LT/LTE comparisons, or Record IDs) with counts,
+  references or the Records, and bulk delete; TTL expiry with the
+  `recordExpired` callback. Records are kept in memory. Not yet:
+  PostgreSQL storage, Record PATCH, notification subscriptions, meta
+  schemas, Nudsf_Timer, and NFs (the AMF, SMF) keeping their state here.
 
 ### 9. NEF: Network Exposure Function
 

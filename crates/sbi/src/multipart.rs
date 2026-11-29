@@ -78,6 +78,38 @@ pub fn encode(json: &[u8], parts: &[Part]) -> (String, Vec<u8>) {
     (content_type, out)
 }
 
+/// Encode a `multipart/mixed` body (RFC 2046 §5.1.3) of `parts`, each with
+/// its Content-Type and Content-Id (and, for other than JSON, a binary
+/// Content-Transfer-Encoding), as the UDSF's records are (TS 29.598
+/// §6.1.2.2.2); returns its Content-Type and octets.
+pub fn encode_mixed(parts: &[Part]) -> (String, Vec<u8>) {
+    let boundary = boundary(&[], parts);
+    let mut out = Vec::new();
+    for p in parts {
+        let mut headers = format!("Content-Type: {}\r\nContent-Id: {}\r\n", p.content_type, p.content_id);
+        if !p.content_type.starts_with(APPLICATION_JSON) {
+            headers.push_str("Content-Transfer-Encoding: binary\r\n");
+        }
+        out.extend_from_slice(format!("--{boundary}\r\n{headers}\r\n").as_bytes());
+        out.extend_from_slice(&p.body);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/mixed; boundary={boundary}"), out)
+}
+
+/// Decode a `multipart/mixed` body: all of its parts, in order.
+pub fn decode_mixed(content_type: &str, body: &[u8]) -> Result<Vec<Part>, SbiError> {
+    if !content_type
+        .split(';')
+        .next()
+        .is_some_and(|e| e.trim().eq_ignore_ascii_case("multipart/mixed"))
+    {
+        return Err(invalid("expected multipart/mixed"));
+    }
+    split(content_type, body)
+}
+
 /// A boundary that occurs in none of the parts.
 fn boundary(json: &[u8], parts: &[Part]) -> String {
     let mut n: u64 = 0x0063_6f72_7573;
@@ -105,16 +137,31 @@ pub fn is_multipart(content_type: &str) -> bool {
 /// Decode a multipart/related body: the JSON root part (the first part, or
 /// the one named by the `start` parameter) and the other parts.
 pub fn decode(content_type: &str, body: &[u8]) -> Result<(Vec<u8>, Vec<Part>), SbiError> {
-    let param = |name: &str| {
-        content_type.split(';').skip(1).find_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            k.trim()
-                .eq_ignore_ascii_case(name)
-                .then(|| v.trim().trim_matches('"').to_string())
-        })
-    };
-    let boundary = param("boundary").ok_or_else(|| invalid("multipart/related without a boundary"))?;
-    let start = param("start").map(|s| s.trim_matches(|c| c == '<' || c == '>').to_string());
+    let start = param(content_type, "start").map(|s| s.trim_matches(|c| c == '<' || c == '>').to_string());
+    let mut parts = split(content_type, body)?;
+    let root = match &start {
+        Some(s) => parts.iter().position(|p| p.content_id == *s),
+        None => (!parts.is_empty()).then_some(0),
+    }
+    .ok_or_else(|| invalid("multipart/related without a root part"))?;
+    let root = parts.remove(root).body;
+    Ok((root, parts))
+}
+
+/// A parameter of a Content-Type.
+fn param(content_type: &str, name: &str) -> Option<String> {
+    content_type.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().trim_matches('"').to_string())
+    })
+}
+
+/// Every part of a multipart body, in order, with its Content-Id and
+/// Content-Type.
+fn split(content_type: &str, body: &[u8]) -> Result<Vec<Part>, SbiError> {
+    let boundary = param(content_type, "boundary").ok_or_else(|| invalid("multipart without a boundary"))?;
     let delimiter = format!("--{boundary}");
     let delimiter = delimiter.as_bytes();
 
@@ -138,12 +185,17 @@ pub fn decode(content_type: &str, body: &[u8]) -> Result<(Vec<u8>, Vec<Part>), S
         at = next;
     }
 
-    let mut root = None;
     let mut parts = Vec::new();
-    for (i, section) in sections.iter().enumerate() {
-        let split = find(section, b"\r\n\r\n", 0).ok_or_else(|| invalid("multipart part without headers"))?;
+    for section in sections {
+        // A part without headers starts with the blank line.
+        let (headers, content) = if section.starts_with(b"\r\n") {
+            (&section[..0], &section[2..])
+        } else {
+            let split = find(section, b"\r\n\r\n", 0).ok_or_else(|| invalid("multipart part without headers"))?;
+            (&section[..split], &section[split + 4..])
+        };
         let (mut content_type, mut content_id) = (String::new(), String::new());
-        for line in String::from_utf8_lossy(&section[..split]).split("\r\n") {
+        for line in String::from_utf8_lossy(headers).split("\r\n") {
             if let Some((k, v)) = line.split_once(':') {
                 let v = v.trim();
                 if k.trim().eq_ignore_ascii_case("content-type") {
@@ -153,23 +205,13 @@ pub fn decode(content_type: &str, body: &[u8]) -> Result<(Vec<u8>, Vec<Part>), S
                 }
             }
         }
-        let content = section[split + 4..].to_vec();
-        let is_root = match &start {
-            Some(s) => *s == content_id,
-            None => i == 0,
-        };
-        if is_root {
-            root = Some(content);
-        } else {
-            parts.push(Part {
-                content_id,
-                content_type,
-                body: content,
-            });
-        }
+        parts.push(Part {
+            content_id,
+            content_type,
+            body: content.to_vec(),
+        });
     }
-    let root = root.ok_or_else(|| invalid("multipart/related without a root part"))?;
-    Ok((root, parts))
+    Ok(parts)
 }
 
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -256,6 +298,19 @@ impl<T: Serialize> IntoResponse for Multipart<T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mixed_round_trip() {
+        let parts = vec![
+            Part::new("meta", "application/json", br#"{"tags":{"supi":["imsi-1"]}}"#.to_vec()),
+            Part::new("ctx", "application/octet-stream", vec![0, 1, 2, b'\r', b'\n', 255]),
+        ];
+        let (content_type, body) = encode_mixed(&parts);
+        assert!(content_type.starts_with("multipart/mixed; boundary="));
+        assert!(String::from_utf8_lossy(&body).contains("Content-Transfer-Encoding: binary"));
+        assert_eq!(decode_mixed(&content_type, &body).unwrap(), parts);
+        assert!(decode_mixed("multipart/related; boundary=x", &body).is_err());
+    }
+
     use super::*;
 
     #[test]

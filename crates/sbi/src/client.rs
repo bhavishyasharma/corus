@@ -147,6 +147,28 @@ impl SbiClient {
         Ok(SbiResponse { status, headers, body })
     }
 
+    /// Send a request with a body of any media type, with `headers`, and
+    /// take the answer as it is: status, headers and octets, whatever the
+    /// status. Only a request that does not complete is an error.
+    pub async fn send_raw(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<(&str, Vec<u8>)>,
+        headers: &[(header::HeaderName, String)],
+    ) -> Result<(StatusCode, HeaderMap, Vec<u8>), ClientError> {
+        let mut request = self.http.request(method, url);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        if let Some((content_type, bytes)) = body {
+            request = request.header(header::CONTENT_TYPE, content_type).body(bytes);
+        }
+        let response = request.send().await?;
+        let (status, headers) = (response.status(), response.headers().clone());
+        Ok((status, headers, response.bytes().await?.to_vec()))
+    }
+
     /// Send a request with an optional JSON body of the given media type.
     pub async fn send<B: Serialize, T: DeserializeOwned>(
         &self,

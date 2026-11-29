@@ -878,6 +878,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-udsf"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "chrono",
+ "corus-sbi",
+ "corus-sbi-models",
+ "http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "corus-upf"
 version = "0.0.0"
 dependencies = [

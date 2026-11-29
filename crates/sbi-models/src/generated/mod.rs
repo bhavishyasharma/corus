@@ -263,6 +263,8 @@ mod ts29591_nnef_eventexposure;
 pub use ts29591_nnef_eventexposure::*;
 mod ts29594_nchf_spendinglimitcontrol;
 pub use ts29594_nchf_spendinglimitcontrol::*;
+mod ts29598_nudsf_datarepository;
+pub use ts29598_nudsf_datarepository::*;
 mod ts32291_nchf_convergedcharging;
 pub use ts32291_nchf_convergedcharging::*;
 

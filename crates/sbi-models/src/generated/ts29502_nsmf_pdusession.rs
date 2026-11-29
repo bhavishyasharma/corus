@@ -99,7 +99,7 @@ pub struct AfCoordinationInfo {
         default,
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
-    pub notification_info_list: ::std::vec::Vec<NotificationInfo>,
+    pub notification_info_list: ::std::vec::Vec<NsmfPduSessionNotificationInfo>,
     #[serde(rename = "sourceDnai", skip_serializing_if = "::std::option::Option::is_none")]
     pub source_dnai: ::std::option::Option<Dnai>,
     #[serde(rename = "sourceUeIpv4Addr", skip_serializing_if = "::std::option::Option::is_none")]
@@ -2335,16 +2335,6 @@ impl ::std::convert::TryFrom<::std::string::String> for NotificationCauseKnown {
         value.parse()
     }
 }
-#[doc = "Notification Correlation ID and Notification URI provided by the NF service consumer\n"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct NotificationInfo {
-    #[serde(rename = "notifId")]
-    pub notif_id: ::std::string::String,
-    #[serde(rename = "notifUri")]
-    pub notif_uri: Uri,
-    #[serde(rename = "upBufferInd", skip_serializing_if = "::std::option::Option::is_none")]
-    pub up_buffer_ind: ::std::option::Option<bool>,
-}
 #[doc = "DNAI Information"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct NsmfPduSessionDnaiInformation {
@@ -2462,6 +2452,16 @@ pub struct NsmfPduSessionExtProblemDetails {
     pub title: ::std::option::Option<::std::string::String>,
     #[serde(rename = "type", skip_serializing_if = "::std::option::Option::is_none")]
     pub type_: ::std::option::Option<Uri>,
+}
+#[doc = "Notification Correlation ID and Notification URI provided by the NF service consumer\n"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct NsmfPduSessionNotificationInfo {
+    #[serde(rename = "notifId")]
+    pub notif_id: ::std::string::String,
+    #[serde(rename = "notifUri")]
+    pub notif_uri: Uri,
+    #[serde(rename = "upBufferInd", skip_serializing_if = "::std::option::Option::is_none")]
+    pub up_buffer_ind: ::std::option::Option<bool>,
 }
 #[doc = "TSC Assistance Information"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]

@@ -1,0 +1,6 @@
+# The lab's UDSF: shared storage of NF state (TS 29.598).
+[sbi]
+bind = "127.0.0.1:7789"
+
+[nrf]
+api-root = "http://127.0.0.1:7777"

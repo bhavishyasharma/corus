@@ -23,6 +23,8 @@ roots = [
     "TS29511_*",
     # BSF (TS 29.521)
     "TS29521_*",
+    # UDSF (TS 29.598)
+    "TS29598_Nudsf_DataRepository",
     # Management: provisioning MnS, generic NRM, 5GC NRM (NRFFunction etc.)
     "TS28532_*",
     "TS28623_*",

@@ -802,53 +802,6 @@ impl ::std::convert::From<NpcfPolicyAuthorizationEventsNotification> for EventsS
         Self::Notification(value)
     }
 }
-#[doc = "Extends ProblemDetails to also include the acceptable service info."]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
-pub struct ExtendedProblemDetails {
-    #[serde(
-        rename = "acceptableServInfo",
-        skip_serializing_if = "::std::option::Option::is_none"
-    )]
-    pub acceptable_serv_info: ::std::option::Option<AcceptableServiceInfo>,
-    #[serde(rename = "accessTokenError", skip_serializing_if = "::std::option::Option::is_none")]
-    pub access_token_error: ::std::option::Option<AccessTokenErr>,
-    #[serde(
-        rename = "accessTokenRequest",
-        skip_serializing_if = "::std::option::Option::is_none"
-    )]
-    pub access_token_request: ::std::option::Option<AccessTokenReq>,
-    #[doc = "A machine-readable application error cause specific to this occurrence of the problem.  This IE should be present and provide application-related error information, if available.\n"]
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cause: ::std::option::Option<::std::string::String>,
-    #[doc = "A human-readable explanation specific to this occurrence of the problem."]
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub detail: ::std::option::Option<::std::string::String>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub instance: ::std::option::Option<Uri>,
-    #[serde(rename = "invalidParams", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub invalid_params: ::std::vec::Vec<InvalidParam>,
-    #[serde(
-        rename = "noProfileMatchInfo",
-        skip_serializing_if = "::std::option::Option::is_none"
-    )]
-    pub no_profile_match_info: ::std::option::Option<NoProfileMatchInfo>,
-    #[serde(rename = "nrfId", skip_serializing_if = "::std::option::Option::is_none")]
-    pub nrf_id: ::std::option::Option<Fqdn>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub status: ::std::option::Option<i64>,
-    #[serde(
-        rename = "supportedApiVersions",
-        default,
-        skip_serializing_if = "::std::vec::Vec::is_empty"
-    )]
-    pub supported_api_versions: ::std::vec::Vec<::std::string::String>,
-    #[serde(rename = "supportedFeatures", skip_serializing_if = "::std::option::Option::is_none")]
-    pub supported_features: ::std::option::Option<SupportedFeatures>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub title: ::std::option::Option<::std::string::String>,
-    #[serde(rename = "type", skip_serializing_if = "::std::option::Option::is_none")]
-    pub type_: ::std::option::Option<Uri>,
-}
 #[doc = "Describes whether the IP flow(s) are enabled or disabled."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 #[serde(untagged)]
@@ -2415,6 +2368,53 @@ pub struct NpcfPolicyAuthorizationEventsSubscReqDataRm {
     pub rtt_mon: ::std::option::Option<NpcfPolicyAuthorizationQosMonitoringInformationRm>,
     #[serde(rename = "usgThres", skip_serializing_if = "::std::option::Option::is_none")]
     pub usg_thres: ::std::option::Option<UsageThresholdRm>,
+}
+#[doc = "Extends ProblemDetails to also include the acceptable service info."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct NpcfPolicyAuthorizationExtendedProblemDetails {
+    #[serde(
+        rename = "acceptableServInfo",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub acceptable_serv_info: ::std::option::Option<AcceptableServiceInfo>,
+    #[serde(rename = "accessTokenError", skip_serializing_if = "::std::option::Option::is_none")]
+    pub access_token_error: ::std::option::Option<AccessTokenErr>,
+    #[serde(
+        rename = "accessTokenRequest",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub access_token_request: ::std::option::Option<AccessTokenReq>,
+    #[doc = "A machine-readable application error cause specific to this occurrence of the problem.  This IE should be present and provide application-related error information, if available.\n"]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub cause: ::std::option::Option<::std::string::String>,
+    #[doc = "A human-readable explanation specific to this occurrence of the problem."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub detail: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub instance: ::std::option::Option<Uri>,
+    #[serde(rename = "invalidParams", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub invalid_params: ::std::vec::Vec<InvalidParam>,
+    #[serde(
+        rename = "noProfileMatchInfo",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub no_profile_match_info: ::std::option::Option<NoProfileMatchInfo>,
+    #[serde(rename = "nrfId", skip_serializing_if = "::std::option::Option::is_none")]
+    pub nrf_id: ::std::option::Option<Fqdn>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub status: ::std::option::Option<i64>,
+    #[serde(
+        rename = "supportedApiVersions",
+        default,
+        skip_serializing_if = "::std::vec::Vec::is_empty"
+    )]
+    pub supported_api_versions: ::std::vec::Vec<::std::string::String>,
+    #[serde(rename = "supportedFeatures", skip_serializing_if = "::std::option::Option::is_none")]
+    pub supported_features: ::std::option::Option<SupportedFeatures>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub title: ::std::option::Option<::std::string::String>,
+    #[serde(rename = "type", skip_serializing_if = "::std::option::Option::is_none")]
+    pub type_: ::std::option::Option<Uri>,
 }
 #[doc = "Defines a packet filter of an IP flow."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

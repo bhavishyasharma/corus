@@ -20,7 +20,7 @@ mkdir -p "$LOG"; rm -f "$LOG"/*.log
 
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
-  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|ausf|udm|udr) --config" 2>/dev/null; sleep 1
+  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|ausf|udm|udr) --config" 2>/dev/null; sleep 1
   pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
   cp "$RUN"/*.log "$LOG/" 2>/dev/null
   cp /tmp/corus-lab-cdrs.jsonl "$LOG/cdrs.jsonl" 2>/dev/null
@@ -52,7 +52,7 @@ start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&
 wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && return; sleep 0.1; done; echo "no '$2' in $1.log"; }
 start upf; wait_for upf "UPF serving N4"
 rm -f /tmp/corus-lab-cdrs.jsonl
-for nf in nrf udr udm ausf bsf pcf nssf chf smsf eir smf; do start $nf; sleep 0.4; done
+for nf in nrf udr udm ausf bsf udsf pcf nssf chf smsf eir smf; do start $nf; sleep 0.4; done
 wait_for smf "PFCP association set up"
 start amf; wait_for amf "AMF serving N2"; sleep 1
 ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
@@ -152,6 +152,7 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/smf.log" | grep -q "charging session closed" && grep -q chargingFunctionRecord /tmp/corus-lab-cdrs.jsonl \
    && strip "$RUN/smsf.log" | grep -q "registered with the NRF" \
    && strip "$RUN/amf.log" | grep "equipment checked" | grep -q "check=Whitelisted" \
+   && strip "$RUN/udsf.log" | grep -q "registered with the NRF" \
    && strip "$RUN/pcf.log" | grep -q "session bound at the BSF" && strip "$RUN/bsf.log" | grep -q "PCF binding deregistered" \
    && strip "$RUN/pcf.log" | grep -q "policy counters changed" && strip "$RUN/smf.log" | grep -q "ambr_downlink_kbps=10000 " \
    && [ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ] \
