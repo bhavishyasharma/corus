@@ -11,6 +11,8 @@ pub struct Config {
     pub sbi: SbiConfig,
     /// The NRF to register with.
     pub nrf: Option<NrfConfig>,
+    /// Where Records are kept.
+    pub store: crate::store::StoreConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,5 +45,10 @@ mod tests {
         let c = Config::from_toml("[sbi]\nbind = \"127.0.0.1:7000\"").unwrap();
         assert_eq!(c.sbi.bind.port(), 7000);
         assert!(Config::from_toml("bindings = 1").is_err());
+        let c = Config::from_toml("[store]\nkind = \"postgres\"\nurl = \"postgres://corus@localhost/corus\"").unwrap();
+        assert!(matches!(
+            c.store,
+            crate::store::StoreConfig::Postgres { ref schema, max_connections: 10, .. } if schema == "udsf"
+        ));
     }
 }

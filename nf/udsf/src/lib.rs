@@ -16,7 +16,8 @@
 //! - A Record whose TTL passes is removed, and its callback, if it has one,
 //!   is sent the Record (`recordExpired`).
 //!
-//! Records are kept in memory. The UDSF registers with the NRF when one is
+//! Records are kept in PostgreSQL, which UDSF instances can share, or in
+//! memory ([`store`]). The UDSF registers with the NRF when one is
 //! configured.
 
 pub mod config;
@@ -25,7 +26,7 @@ pub mod store;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -46,7 +47,8 @@ use tokio::net::TcpListener;
 
 pub use config::Config;
 use search::Expression;
-use store::{Block, Put, Record, Store};
+pub use store::Store;
+use store::{Block, Conditions, Key, Put, Record};
 
 pub const PATH: &str = "/nudsf-dr/v1";
 
@@ -64,21 +66,18 @@ const META: &str = "meta";
 const RECORD_NOT_FOUND: &str = "RECORD_NOT_FOUND";
 const BLOCK_NOT_FOUND: &str = "BLOCK_NOT_FOUND";
 
+/// How often expired Records are swept.
+const SWEEP: Duration = Duration::from_millis(500);
+
 /// The UDSF's shared state.
 #[derive(Debug)]
 pub struct Udsf {
     pub config: Config,
     pub nf_instance_id: uuid::Uuid,
-    pub store: Mutex<Store>,
+    pub store: Store,
     /// `http://{address}{PATH}` of this UDSF, for Records' URIs.
     pub api_root: String,
     client: SbiClient,
-}
-
-impl Udsf {
-    pub fn store(&self) -> std::sync::MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(|e| e.into_inner())
-    }
 }
 
 pub fn router(udsf: Arc<Udsf>) -> Router {
@@ -109,25 +108,23 @@ fn record_not_found(id: &str) -> SbiError {
     problem(StatusCode::NOT_FOUND, RECORD_NOT_FOUND, format!("no Record {id}"))
 }
 
+fn block_not_found(id: &str, block: &str) -> SbiError {
+    problem(
+        StatusCode::NOT_FOUND,
+        BLOCK_NOT_FOUND,
+        format!("no Block {block} in Record {id}"),
+    )
+}
+
 fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Whether an `If-Match` or `If-None-Match` value names `etag` (or is `*`
-/// and there is a Record).
-fn names(condition: &str, etag: Option<&str>) -> bool {
-    condition
-        .split(',')
-        .map(str::trim)
-        .any(|c| (c == "*" && etag.is_some()) || Some(c) == etag)
-}
-
-fn precondition_failed() -> SbiError {
-    problem(
-        StatusCode::PRECONDITION_FAILED,
-        "PRECONDITION_FAILED",
-        "the Record's ETag does not satisfy the condition".into(),
-    )
+fn conditions(headers: &HeaderMap) -> Conditions {
+    Conditions {
+        if_match: header_str(headers, header::IF_MATCH).map(str::to_string),
+        if_none_match: header_str(headers, header::IF_NONE_MATCH).map(str::to_string),
+    }
 }
 
 /// The `multipart/mixed` body of a Record: the meta part, then its Blocks.
@@ -226,19 +223,20 @@ async fn get_record(
     Path((realm, storage, id)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, SbiError> {
-    let store = udsf.store();
-    let record = store
-        .get(&realm, &storage, &id, Utc::now())
+    let record = udsf
+        .store
+        .get(&Key::new(&realm, &storage, &id), Utc::now())
+        .await?
         .ok_or_else(|| record_not_found(&id))?;
     if let Some(c) = header_str(&headers, header::IF_NONE_MATCH)
-        && names(c, Some(&record.etag()))
+        && store::names(c, Some(&record.etag()))
     {
         return Ok(with_headers(
             StatusCode::NOT_MODIFIED.into_response(),
             [(header::ETAG, record.etag())],
         ));
     }
-    Ok(record_response(StatusCode::OK, record))
+    Ok(record_response(StatusCode::OK, &record))
 }
 
 /// `PUT /records/{recordId}` (TS 29.598 §5.2.2.2.3): create (`201`) or
@@ -251,34 +249,31 @@ async fn put_record(
     body: Bytes,
 ) -> Result<Response, SbiError> {
     let (meta, blocks) = parse_record(&headers, &body)?;
-    let now = Utc::now();
-    let mut store = udsf.store();
-    let current = store.get(&realm, &storage, &id, now).map(Record::etag);
-    if let Some(c) = header_str(&headers, header::IF_NONE_MATCH)
-        && names(c, current.as_deref())
-    {
-        return Err(precondition_failed());
-    }
-    if let Some(c) = header_str(&headers, header::IF_MATCH)
-        && !names(c, current.as_deref())
-    {
-        return Err(precondition_failed());
-    }
-    let (put, record) = store.put((realm.clone(), storage.clone(), id.clone()), meta, blocks, now);
-    tracing::debug!(%realm, %storage, record = %id, version = record.version, "Record stored");
+    let key = Key::new(&realm, &storage, &id);
+    let put = udsf
+        .store
+        .put(&key, meta, blocks, &conditions(&headers), Utc::now())
+        .await?;
     Ok(match put {
-        Put::Created => {
+        Put::Created(record) => {
+            tracing::debug!(%realm, %storage, record = %id, version = record.version, "Record created");
             let location = format!("{}/{realm}/{storage}/records/{id}", udsf.api_root);
             with_headers(
-                record_response(StatusCode::CREATED, record),
+                record_response(StatusCode::CREATED, &record),
                 [(header::LOCATION, location)],
             )
         }
-        Put::Updated(previous) if flag(&query, "get-previous") => with_headers(
-            multipart_response(StatusCode::OK, &record_parts(&previous)),
-            validators(record),
-        ),
-        Put::Updated(_) => with_headers(StatusCode::NO_CONTENT.into_response(), validators(record)),
+        Put::Updated { record, previous } => {
+            tracing::debug!(%realm, %storage, record = %id, version = record.version, "Record replaced");
+            if flag(&query, "get-previous") {
+                with_headers(
+                    multipart_response(StatusCode::OK, &record_parts(&previous)),
+                    validators(&record),
+                )
+            } else {
+                with_headers(StatusCode::NO_CONTENT.into_response(), validators(&record))
+            }
+        }
     })
 }
 
@@ -290,18 +285,15 @@ async fn delete_record(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Response, SbiError> {
-    let now = Utc::now();
-    let mut store = udsf.store();
-    let etag = store
-        .get(&realm, &storage, &id, now)
-        .map(Record::etag)
+    let conditions = Conditions {
+        if_none_match: None,
+        ..conditions(&headers)
+    };
+    let record = udsf
+        .store
+        .delete(&Key::new(&realm, &storage, &id), &conditions, Utc::now())
+        .await?
         .ok_or_else(|| record_not_found(&id))?;
-    if let Some(c) = header_str(&headers, header::IF_MATCH)
-        && !names(c, Some(&etag))
-    {
-        return Err(precondition_failed());
-    }
-    let record = store.remove(&realm, &storage, &id, now).expect("checked");
     tracing::debug!(%realm, %storage, record = %id, "Record deleted");
     Ok(if flag(&query, "get-previous") {
         record_response(StatusCode::OK, &record)
@@ -317,13 +309,14 @@ async fn get_meta(
     State(udsf): State<Arc<Udsf>>,
     Path((realm, storage, id)): Path<(String, String, String)>,
 ) -> Result<Response, SbiError> {
-    let store = udsf.store();
-    let record = store
-        .get(&realm, &storage, &id, Utc::now())
+    let record = udsf
+        .store
+        .get(&Key::new(&realm, &storage, &id), Utc::now())
+        .await?
         .ok_or_else(|| record_not_found(&id))?;
     Ok(with_headers(
         corus_sbi::Json(record.meta.clone()).into_response(),
-        validators(record),
+        validators(&record),
     ))
 }
 
@@ -344,25 +337,17 @@ async fn patch_meta(
             format!("expected {}, got {c:?}", corus_sbi::APPLICATION_JSON_PATCH),
         ));
     }
-    let mut store = udsf.store();
-    let result = store
-        .modify(
-            &realm,
-            &storage,
-            &id,
-            Utc::now(),
-            |record| match corus_sbi::apply_patch(&record.meta, &ops) {
-                Ok(meta) => {
-                    record.meta = meta;
-                    (true, Ok(()))
-                }
-                Err(e) => (false, Err(e)),
-            },
-        )
+    let record = udsf
+        .store
+        .patch_meta(&Key::new(&realm, &storage, &id), Utc::now(), |meta| {
+            corus_sbi::apply_patch(meta, &ops)
+        })
+        .await?
         .ok_or_else(|| record_not_found(&id))?;
-    result?;
-    let record = store.get(&realm, &storage, &id, Utc::now()).expect("just patched");
-    Ok(with_headers(StatusCode::NO_CONTENT.into_response(), validators(record)))
+    Ok(with_headers(
+        StatusCode::NO_CONTENT.into_response(),
+        validators(&record),
+    ))
 }
 
 // ---- Blocks --------------------------------------------------------------
@@ -373,9 +358,10 @@ async fn get_blocks(
     State(udsf): State<Arc<Udsf>>,
     Path((realm, storage, id)): Path<(String, String, String)>,
 ) -> Result<Response, SbiError> {
-    let store = udsf.store();
-    let record = store
-        .get(&realm, &storage, &id, Utc::now())
+    let record = udsf
+        .store
+        .get(&Key::new(&realm, &storage, &id), Utc::now())
+        .await?
         .ok_or_else(|| record_not_found(&id))?;
     if record.blocks.is_empty() {
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -387,7 +373,7 @@ async fn get_blocks(
         .collect();
     Ok(with_headers(
         multipart_response(StatusCode::OK, &parts),
-        validators(record),
+        validators(&record),
     ))
 }
 
@@ -396,24 +382,19 @@ async fn get_block(
     State(udsf): State<Arc<Udsf>>,
     Path((realm, storage, id, block)): Path<(String, String, String, String)>,
 ) -> Result<Response, SbiError> {
-    let store = udsf.store();
-    let record = store
-        .get(&realm, &storage, &id, Utc::now())
+    let record = udsf
+        .store
+        .get(&Key::new(&realm, &storage, &id), Utc::now())
+        .await?
         .ok_or_else(|| record_not_found(&id))?;
-    let b = record.block(&block).ok_or_else(|| {
-        problem(
-            StatusCode::NOT_FOUND,
-            BLOCK_NOT_FOUND,
-            format!("no Block {block} in Record {id}"),
-        )
-    })?;
+    let b = record.block(&block).ok_or_else(|| block_not_found(&id, &block))?;
     let response = (
         StatusCode::OK,
         [(header::CONTENT_TYPE, b.content_type.clone())],
         b.body.clone(),
     )
         .into_response();
-    Ok(with_headers(response, validators(record)))
+    Ok(with_headers(response, validators(&record)))
 }
 
 /// `PUT /records/{recordId}/blocks/{blockId}` (TS 29.598 §5.2.2.5.3):
@@ -424,39 +405,26 @@ async fn put_block(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, SbiError> {
-    let content_type = header_str(&headers, header::CONTENT_TYPE)
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let mut store = udsf.store();
-    let created = store
-        .modify(&realm, &storage, &id, Utc::now(), |record| {
-            let new = Block {
-                id: block.clone(),
-                content_type,
-                body: body.to_vec(),
-            };
-            let created = match record.blocks.iter_mut().find(|b| b.id == block) {
-                Some(b) => {
-                    *b = new;
-                    false
-                }
-                None => {
-                    record.blocks.push(new);
-                    true
-                }
-            };
-            (true, created)
-        })
+    let new = Block {
+        id: block.clone(),
+        content_type: header_str(&headers, header::CONTENT_TYPE)
+            .unwrap_or("application/octet-stream")
+            .to_string(),
+        body: body.to_vec(),
+    };
+    let (created, record) = udsf
+        .store
+        .put_block(&Key::new(&realm, &storage, &id), new, Utc::now())
+        .await?
         .ok_or_else(|| record_not_found(&id))?;
-    let record = store.get(&realm, &storage, &id, Utc::now()).expect("just modified");
     Ok(if created {
         let location = format!("{}/{realm}/{storage}/records/{id}/blocks/{block}", udsf.api_root);
         with_headers(
             StatusCode::CREATED.into_response(),
-            validators(record).into_iter().chain([(header::LOCATION, location)]),
+            validators(&record).into_iter().chain([(header::LOCATION, location)]),
         )
     } else {
-        with_headers(StatusCode::NO_CONTENT.into_response(), validators(record))
+        with_headers(StatusCode::NO_CONTENT.into_response(), validators(&record))
     })
 }
 
@@ -465,21 +433,13 @@ async fn delete_block(
     State(udsf): State<Arc<Udsf>>,
     Path((realm, storage, id, block)): Path<(String, String, String, String)>,
 ) -> Result<Response, SbiError> {
-    let mut store = udsf.store();
-    let removed = store
-        .modify(&realm, &storage, &id, Utc::now(), |record| {
-            let before = record.blocks.len();
-            record.blocks.retain(|b| b.id != block);
-            let removed = record.blocks.len() < before;
-            (removed, removed)
-        })
+    let removed = udsf
+        .store
+        .delete_block(&Key::new(&realm, &storage, &id), &block, Utc::now())
+        .await?
         .ok_or_else(|| record_not_found(&id))?;
     if !removed {
-        return Err(problem(
-            StatusCode::NOT_FOUND,
-            BLOCK_NOT_FOUND,
-            format!("no Block {block} in Record {id}"),
-        ));
+        return Err(block_not_found(&id, &block));
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -527,17 +487,15 @@ async fn search(
             );
         }
     };
-    let store = udsf.store();
-    let matching: Vec<(&str, &Record)> = store
-        .records(&realm, &storage, Utc::now())
-        .into_iter()
-        .filter(|(id, r)| expression.as_ref().is_none_or(|e| e.matches(id, &r.meta.tags)))
-        .collect();
+    let matching = udsf
+        .store
+        .search(&realm, &storage, expression.as_ref(), Utc::now())
+        .await?;
     if matching.is_empty() {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let mut descriptor = json!({ "count": matching.len() });
-    let shown: Vec<(&str, &Record)> = matching.into_iter().take(limit.unwrap_or(usize::MAX)).collect();
+    let shown: Vec<&(String, Record)> = matching.iter().take(limit.unwrap_or(usize::MAX)).collect();
     if !flag(&query, "count-indicator") && !shown.is_empty() {
         let references: Vec<String> = shown
             .iter()
@@ -553,7 +511,7 @@ async fn search(
         "application/json",
         serde_json::to_vec(&descriptor).expect("serializes"),
     )];
-    for (id, record) in &shown {
+    for (id, record) in shown {
         parts.push(Part::new(
             format!("{id}/{META}"),
             "application/json",
@@ -578,17 +536,10 @@ async fn bulk_delete(
     let expression = filter(&query)?.ok_or_else(|| {
         SbiError::new(Cause::MandatoryQueryParamMissing, "no filter").with_invalid_param("filter", "missing")
     })?;
-    let now = Utc::now();
-    let mut store = udsf.store();
-    let ids: Vec<String> = store
-        .records(&realm, &storage, now)
-        .into_iter()
-        .filter(|(id, r)| expression.matches(id, &r.meta.tags))
-        .map(|(id, _)| id.to_string())
-        .collect();
-    for id in &ids {
-        store.remove(&realm, &storage, id, now);
-    }
+    let ids = udsf
+        .store
+        .delete_matching(&realm, &storage, &expression, Utc::now())
+        .await?;
     tracing::debug!(%realm, %storage, deleted = ids.len(), "Records deleted by filter");
     Ok(if ids.is_empty() {
         StatusCode::NO_CONTENT.into_response()
@@ -603,14 +554,20 @@ async fn bulk_delete(
 /// (`recordExpired`, TS 29.598 §5.2.2.2.3): the Record, with its URI in
 /// Content-Location.
 async fn expire(udsf: &Udsf) {
-    let expired = udsf.store().take_expired(Utc::now());
-    for ((realm, storage, id), record) in expired {
-        tracing::info!(%realm, %storage, record = %id, "Record expired");
+    let expired = match udsf.store.take_expired(Utc::now()).await {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(error = %e, "sweeping expired Records failed");
+            return;
+        }
+    };
+    for (key, record) in expired {
+        tracing::info!(realm = %key.realm, storage = %key.storage, record = %key.id, "Record expired");
         let Some(callback) = record.meta.callback_reference.as_ref().map(ToString::to_string) else {
             continue;
         };
         let (content_type, body) = multipart::encode_mixed(&record_parts(&record));
-        let location = format!("{}/{realm}/{storage}/records/{id}", udsf.api_root);
+        let location = format!("{}/{}/{}/records/{}", udsf.api_root, key.realm, key.storage, key.id);
         let sent = udsf
             .client
             .send_raw(
@@ -658,6 +615,7 @@ pub async fn serve_with<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let store = Store::open(&config.store).await.context("opening the Record store")?;
     let local = listener.local_addr()?;
     let nf_instance_id = config
         .nrf
@@ -674,10 +632,14 @@ where
         "http://{}{PATH}",
         config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
     );
+    let kind = match &config.store {
+        store::StoreConfig::Memory => "memory",
+        store::StoreConfig::Postgres { .. } => "postgres",
+    };
     let udsf = Arc::new(Udsf {
         config,
         nf_instance_id,
-        store: Mutex::default(),
+        store,
         api_root,
         client,
     });
@@ -685,14 +647,14 @@ where
     let sweeper = {
         let udsf = udsf.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            let mut tick = tokio::time::interval(SWEEP);
             loop {
                 tick.tick().await;
                 expire(&udsf).await;
             }
         })
     };
-    tracing::info!(addr = %local, %nf_instance_id, "UDSF serving SBI");
+    tracing::info!(addr = %local, %nf_instance_id, store = kind, "UDSF serving SBI");
     let result = corus_sbi::server::serve(listener, router(udsf), shutdown).await;
     sweeper.abort();
     if let Some(registration) = registration {

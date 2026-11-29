@@ -4,3 +4,8 @@ bind = "127.0.0.1:7789"
 
 [nrf]
 api-root = "http://127.0.0.1:7777"
+
+# Records in the lab's PostgreSQL, beside the UDR's data (schema `udsf`).
+[store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

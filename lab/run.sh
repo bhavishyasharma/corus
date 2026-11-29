@@ -152,7 +152,7 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/smf.log" | grep -q "charging session closed" && grep -q chargingFunctionRecord /tmp/corus-lab-cdrs.jsonl \
    && strip "$RUN/smsf.log" | grep -q "registered with the NRF" \
    && strip "$RUN/amf.log" | grep "equipment checked" | grep -q "check=Whitelisted" \
-   && strip "$RUN/udsf.log" | grep -q "registered with the NRF" \
+   && strip "$RUN/udsf.log" | grep -q "registered with the NRF" && strip "$RUN/udsf.log" | grep -q "store=\"postgres\"" \
    && strip "$RUN/pcf.log" | grep -q "session bound at the BSF" && strip "$RUN/bsf.log" | grep -q "PCF binding deregistered" \
    && strip "$RUN/pcf.log" | grep -q "policy counters changed" && strip "$RUN/smf.log" | grep -q "ambr_downlink_kbps=10000 " \
    && [ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ] \

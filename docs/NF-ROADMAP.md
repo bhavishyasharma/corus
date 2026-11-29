@@ -206,9 +206,12 @@ When an NF lands, move it to "Done" with the commit, and update
   Blocks list, get, put and delete; search by tags (AND, OR, NOT of
   EQ/NEQ/GT/GTE/LT/LTE comparisons, or Record IDs) with counts,
   references or the Records, and bulk delete; TTL expiry with the
-  `recordExpired` callback. Records are kept in memory. Not yet:
-  PostgreSQL storage, Record PATCH, notification subscriptions, meta
-  schemas, Nudsf_Timer, and NFs (the AMF, SMF) keeping their state here.
+  `recordExpired` callback. Records are kept in PostgreSQL (schema
+  `udsf`, beside the UDR's data; UDSF instances can share it: conditional
+  writes are serialized per Record, and expired Records are taken by one
+  instance) or in memory. Not yet: Record PATCH, notification
+  subscriptions, meta schemas, Nudsf_Timer, and NFs (the AMF, SMF)
+  keeping their state here.
 
 ### 9. NEF: Network Exposure Function
 
