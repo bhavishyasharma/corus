@@ -27,6 +27,7 @@ pub struct Config {
     pub smf: SmfConfig,
     pub udm: UdmConfig,
     pub pcf: PcfConfig,
+    pub nssf: NssfConfig,
     pub security: SecurityConfig,
     pub timers: TimerConfig,
 }
@@ -46,6 +47,7 @@ impl Default for Config {
             smf: SmfConfig::default(),
             udm: UdmConfig::default(),
             pcf: PcfConfig::default(),
+            nssf: NssfConfig::default(),
             security: SecurityConfig::default(),
             timers: TimerConfig::default(),
         }
@@ -155,6 +157,14 @@ pub struct UdmConfig {
 pub struct PcfConfig {
     /// A fixed PCF apiRoot, for AM policy. If unset, the PCF is discovered
     /// through the NRF; without either, the subscription applies as is.
+    pub api_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct NssfConfig {
+    /// A fixed NSSF apiRoot. If unset, the NSSF is discovered through the
+    /// NRF; without either, the AMF selects slices itself.
     pub api_root: Option<String>,
 }
 

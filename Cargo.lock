@@ -486,6 +486,7 @@ dependencies = [
  "corus-nas",
  "corus-ngap",
  "corus-nrf",
+ "corus-nssf",
  "corus-pcf",
  "corus-pfcp",
  "corus-sbi",
@@ -633,6 +634,20 @@ dependencies = [
 [[package]]
 name = "corus-nssf"
 version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "corus-sbi",
+ "corus-sbi-models",
+ "http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "corus-pcf"

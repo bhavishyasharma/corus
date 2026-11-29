@@ -108,6 +108,7 @@ impl Ue {
             follow_on = registration_type.follow_on_request,
             "registration update"
         );
+        self.select_slices().await;
         if self.allowed_nssai().is_empty() {
             self.reject_registration(gmm_cause::NO_NETWORK_SLICES_AVAILABLE).await?;
             self.release(cause::normal_release()).await?;
@@ -167,6 +168,7 @@ impl Ue {
             registration_type = registration_type.kind,
             "registration update"
         );
+        self.select_slices().await;
         if self.allowed_nssai().is_empty() {
             self.reject_registration(gmm_cause::NO_NETWORK_SLICES_AVAILABLE).await?;
             return Err(Abort::Release(cause::unspecified()));

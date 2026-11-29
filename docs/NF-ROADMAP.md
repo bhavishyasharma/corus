@@ -13,7 +13,7 @@ When an NF lands, move it to "Done" with the commit, and update
 | # | NF | Specs | Status |
 |---|----|-------|--------|
 | 1 | PCF | TS 23.503, 29.512, 29.507, 29.525, 29.519 | Done |
-| 2 | NSSF | TS 29.531 | |
+| 2 | NSSF | TS 29.531 | Done |
 | 3 | CHF | TS 32.290, 32.291 | |
 | 4 | SMSF | TS 23.502 §4.13, 29.540 | |
 | 5 | 5G-EIR | TS 29.511 | |
@@ -90,7 +90,20 @@ When an NF lands, move it to "Done" with the commit, and update
   supports).
 - **Changes elsewhere:** the AMF asks the NSSF during registration instead
   of using its own slice config.
-- **Today:** `nf/nssf` is a placeholder.
+- **Done:** Nnssf_NSSelection: for a registration, the Allowed NSSAI (the
+  requested S-NSSAIs that are subscribed and offered in the UE's TA, or
+  else the default subscribed ones), the rejected ones (in the PLMN, or in
+  the TA) and the Configured NSSAI; for a PDU session, whether its S-NSSAI
+  is offered there. Nnssf_NSSAIAvailability: AMFs report (PUT) and
+  withdraw (DELETE) the S-NSSAIs they support per TA. What a TA offers is
+  the configured `[[slices]]` (with their TACs) narrowed to what its AMFs
+  support. The AMF reports its slices at start, asks the NSSF at every
+  registration (initial, mobility and periodic), and sends the UE a
+  Rejected NSSAI; without an NSSF it selects slices itself.
+- **Limits:** one PLMN, no AMF re-allocation (`targetAmfSet`,
+  `candidateAmfList`), no NSI selection beyond the one NRF, no NSSAI
+  availability subscriptions or PATCH, and the AMF does not ask the NSSF
+  for PDU sessions.
 
 ### 3. CHF: Charging Function
 
@@ -226,3 +239,5 @@ When an NF lands, move it to "Done" with the commit, and update
 
 - **PCF** (#1): SM, AM and UE policy control, policy data from the UDR,
   update notifications, PCC rules and URSP. See its section above.
+- **NSSF** (#2): slice selection at registration and NSSAI availability.
+  See its section above.

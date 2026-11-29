@@ -47,6 +47,8 @@ pub struct Core {
     pub pcf: Option<Arc<corus_pcf::Pcf>>,
     /// The UDR's subscriber store.
     pub store: SubscriberStore,
+    /// With [`Core::start_with_nssf`]: the NSSF.
+    pub nssf: Option<Arc<corus_nssf::Nssf>>,
     pub _stops: Vec<oneshot::Sender<()>>,
 }
 
@@ -66,25 +68,37 @@ pub async fn listener() -> (TcpListener, String) {
 
 impl Core {
     pub async fn start(sqn: &str, t3560: u64) -> Self {
-        Core::start_full(sqn, t3560, false, default_profile(), None).await
+        Core::start_full(sqn, t3560, false, default_profile(), None, None).await
     }
 
     /// Also an SMF, with a simulated UPF on N4.
     pub async fn start_with_smf() -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), None).await
+        Core::start_full("000000000000", 6, true, default_profile(), None, None).await
     }
 
     /// With the subscriber subscribed to `profile`.
     pub async fn start_with_profile(profile: Profile) -> Self {
-        Core::start_full("000000000000", 6, true, profile, None).await
+        Core::start_full("000000000000", 6, true, profile, None, None).await
     }
 
     /// An SMF and a PCF configured with `pcf` (TOML).
     pub async fn start_with_pcf(pcf: &str) -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), Some(pcf)).await
+        Core::start_full("000000000000", 6, true, default_profile(), Some(pcf), None).await
     }
 
-    async fn start_full(sqn: &str, t3560: u64, with_smf: bool, profile: Profile, pcf: Option<&str>) -> Self {
+    /// An NSSF configured with `nssf` (TOML), and no SMF.
+    pub async fn start_with_nssf(nssf: &str) -> Self {
+        Core::start_full("000000000000", 6, false, default_profile(), None, Some(nssf)).await
+    }
+
+    async fn start_full(
+        sqn: &str,
+        t3560: u64,
+        with_smf: bool,
+        profile: Profile,
+        pcf: Option<&str>,
+        nssf: Option<&str>,
+    ) -> Self {
         let mut stops = Vec::new();
         let (l, nrf_root) = listener().await;
         tokio::spawn(corus_nrf::serve(l, corus_nrf::Config::default(), stopper(&mut stops)));
@@ -145,7 +159,19 @@ impl Core {
             pcf_state = Some(state.await.unwrap());
         }
 
-        // Wait until the UDR, UDM and AUSF (and PCF) are discoverable.
+        let mut nssf_state = None;
+        if let Some(nssf) = nssf {
+            let (l, _) = listener().await;
+            let mut config = corus_nssf::Config::from_toml(nssf).unwrap();
+            config.nrf = Some(nrf.clone());
+            let (started, state) = oneshot::channel();
+            tokio::spawn(corus_nssf::serve_with(l, config, stopper(&mut stops), move |n| {
+                let _ = started.send(n);
+            }));
+            nssf_state = Some(state.await.unwrap());
+        }
+
+        // Wait until the UDR, UDM and AUSF (and PCF, NSSF) are discoverable.
         let client = NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &nrf_root);
         let mut wanted = vec![
             ("UDR", "UDM", "nudr-dr"),
@@ -154,6 +180,9 @@ impl Core {
         ];
         if pcf.is_some() {
             wanted.push(("PCF", "AMF", "npcf-am-policy-control"));
+        }
+        if nssf.is_some() {
+            wanted.push(("NSSF", "AMF", "nnssf-nsselection"));
         }
         for (target, requester, service) in wanted {
             for _ in 0..100 {
@@ -224,6 +253,7 @@ impl Core {
             upf,
             pcf: pcf_state,
             store,
+            nssf: nssf_state,
             _stops: stops,
         }
     }

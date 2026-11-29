@@ -340,6 +340,59 @@ impl Amf {
         }
     }
 
+    /// The NSSF for `service`: configured, or else discovered through the
+    /// NRF. `None` if there is none.
+    async fn nssf_api_root(&self, service: &str) -> Option<String> {
+        if let Some(root) = &self.config.nssf.api_root {
+            return Some(root.trim_end_matches('/').to_string());
+        }
+        match self.nrf.as_ref()?.discover_api_root("NSSF", "AMF", service).await {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!(error = %e, "NSSF discovery failed");
+                None
+            }
+        }
+    }
+
+    /// Tell the NSSF which slices this AMF supports in each of its TAs
+    /// (Nnssf_NSSAIAvailability Update, TS 29.531 §5.3.2.2.2), trying for
+    /// a while if it is not there yet.
+    async fn report_nssai_availability(&self) {
+        let g = &self.config.guami;
+        let slices: Vec<serde_json::Value> = self.slices.iter().map(ue::snssai_json).collect();
+        let data: Vec<serde_json::Value> = self
+            .config
+            .tacs
+            .iter()
+            .map(|tac| {
+                serde_json::json!({
+                    "tai": { "plmnId": { "mcc": g.mcc, "mnc": g.mnc }, "tac": format!("{tac:06x}") },
+                    "supportedSnssaiList": slices,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({ "supportedNssaiAvailabilityData": data });
+        for _ in 0..30 {
+            if let Some(root) = self.nssf_api_root("nnssf-nssaiavailability").await {
+                let url = format!(
+                    "{root}/nnssf-nssaiavailability/v1/nssai-availability/{}",
+                    self.nf_instance_id
+                );
+                match self.client.put::<_, serde_json::Value>(&url, &body).await {
+                    Ok(_) => {
+                        tracing::info!(tacs = data.len(), "NSSAI availability reported to the NSSF");
+                        return;
+                    }
+                    Err(e) => tracing::warn!(error = %e, "reporting NSSAI availability failed"),
+                }
+            } else if self.config.nssf.api_root.is_none() && self.nrf.is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
     /// This AMF's own SBI apiRoot, for callbacks: where it serves, or else
     /// the configured address.
     fn sbi_api_root(&self) -> String {
@@ -500,6 +553,8 @@ where
         Some(nrf_config) => advertised_addr(nrf_config, local),
         None => local,
     });
+    let reporter = amf.clone();
+    let report = tokio::spawn(async move { reporter.report_nssai_availability().await });
     let registration = amf.config.nrf.as_ref().zip(amf.nrf.clone()).map(|(nrf_config, nrf)| {
         let profile = nf_profile(amf.nf_instance_id, "AMF", advertised_addr(nrf_config, local), SERVICES);
         Registration::start(nrf, profile)
@@ -511,6 +566,7 @@ where
         shutdown,
     )
     .await;
+    report.abort();
     if let Some(registration) = registration {
         registration.stop().await;
     }

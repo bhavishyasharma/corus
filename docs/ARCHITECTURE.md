@@ -36,7 +36,12 @@ The first milestone uses UERANSIM as the gNB and UE. It covers:
 NFs in scope: **NRF, AMF, SMF, UPF, AUSF, UDM, UDR, PCF** (static policy) and
 **NSSF** (static config).
 
-Since milestone 1: subscription data from the UDM (allowed NSSAI, UE-AMBR,
+Since milestone 1, the NSSF (TS 29.531) selects each UE's slices: the AMF
+reports the S-NSSAIs it supports in its tracking areas, and at each
+registration asks the NSSF for the Allowed NSSAI (the requested and
+subscribed S-NSSAIs offered in the UE's TA, or else its default ones) and
+the S-NSSAIs to reject, which the UE gets in the Rejected NSSAI; without an
+NSSF the AMF selects them itself. Also: subscription data from the UDM (allowed NSSAI, UE-AMBR,
 default DNN, Session-AMBR and default QoS), subscriber provisioning through
 `corus-console`, and CM-IDLE: AN release keeps the UE's context and
 sessions, a Service Request brings the user plane back (TS 23.502 §4.2.6,

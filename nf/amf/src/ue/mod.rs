@@ -12,12 +12,14 @@ mod idle;
 mod policy;
 pub mod security;
 mod sessions;
+mod slices;
 pub mod subscription;
 mod update;
 
 pub use handover::{Admitted, PathSwitch, Required};
 pub use policy::AmPolicyUpdate;
 pub use sessions::N1N2;
+pub(crate) use sessions::snssai_json;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -150,6 +152,8 @@ pub(crate) struct Ue {
     supi: Option<String>,
     ue_security_capability: Option<UeSecurityCapability>,
     requested_nssai: Option<Nssai>,
+    /// The NSSF's selection for this registration, if it was asked.
+    slice_selection: Option<slices::Selection>,
     security: Option<SecurityContext>,
     guti: Option<Guti>,
     sessions: std::collections::HashMap<u8, sessions::PduSession>,
@@ -189,6 +193,7 @@ impl Ue {
             supi: None,
             ue_security_capability: None,
             requested_nssai: None,
+            slice_selection: None,
             security: None,
             guti: None,
             sessions: Default::default(),
@@ -266,6 +271,7 @@ impl Ue {
         let (ksi, kseaf) = self.authenticate(&suci).await?;
         self.security_mode(ksi, kseaf).await?;
         self.fetch_subscription().await?;
+        self.select_slices().await;
         if self.allowed_nssai().is_empty() {
             tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "no subscribed slice is served");
             self.reject_registration(gmm_cause::NO_NETWORK_SLICES_AVAILABLE).await?;
@@ -609,6 +615,9 @@ impl Ue {
             .ies
             .set(iei::ALLOWED_NSSAI, Nssai(self.allowed_nssai()).encode())
             .expect("defined");
+        if let Some(rejected) = self.slice_selection.as_ref().and_then(slices::Selection::rejected_ie) {
+            accept.ies.set(iei::REJECTED_NSSAI, rejected).expect("defined");
+        }
         accept
             .ies
             .set(
@@ -652,6 +661,9 @@ impl Ue {
     /// The Allowed NSSAI: from the subscription when there is one, else the
     /// requested slices this AMF serves, or all it serves.
     fn allowed_nssai(&self) -> Vec<SNssai> {
+        if let Some(selection) = &self.slice_selection {
+            return selection.allowed.clone();
+        }
         let served = &self.amf.slices;
         let plain = |s: &SNssai| SNssai::new(s.sst, s.sd);
         let requested: Vec<SNssai> = self

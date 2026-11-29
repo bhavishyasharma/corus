@@ -54,6 +54,7 @@ pub mod iei {
     pub const GUTI: u8 = 0x77;
     pub const TAI_LIST: u8 = 0x54;
     pub const ALLOWED_NSSAI: u8 = 0x15;
+    pub const REJECTED_NSSAI: u8 = 0x11;
     pub const T3512: u8 = 0x5e;
     pub const NETWORK_FEATURE_SUPPORT: u8 = 0x21;
     // Authentication

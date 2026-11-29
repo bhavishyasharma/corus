@@ -363,7 +363,7 @@ fn dnn_from_labels(v: &[u8]) -> String {
     labels.join(".")
 }
 
-fn snssai_json(s: &SNssai) -> Value {
+pub(crate) fn snssai_json(s: &SNssai) -> Value {
     match s.sd {
         Some(sd) => json!({ "sst": s.sst, "sd": hex::encode(sd) }),
         None => json!({ "sst": s.sst }),
