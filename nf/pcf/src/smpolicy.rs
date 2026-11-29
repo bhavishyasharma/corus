@@ -115,6 +115,8 @@ struct Association {
     subscription: Option<String>,
     /// The subscription to the UE's policy counters at the CHF.
     spending: Option<String>,
+    /// The session's binding at the BSF.
+    binding: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -268,6 +270,10 @@ async fn create(
         five_qi = d.qos.five_qi,
         "SM policy association created"
     );
+    let binding = match crate::bsf::binding(&pcf, &context) {
+        Some(b) => crate::bsf::register(&pcf, &b).await,
+        None => None,
+    };
     let location = format!("{}{BASE_PATH}/sm-policies/{id}", crate::api_root(&headers, &uri));
     pcf.sm_policies.lock().insert(
         id,
@@ -278,6 +284,7 @@ async fn create(
             location: location.clone(),
             subscription,
             spending,
+            binding,
         },
     );
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(decision)).into_response())
@@ -343,6 +350,9 @@ async fn delete(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<S
     }
     if let Some(spending) = &a.spending {
         crate::chf::unsubscribe(&pcf, spending).await;
+    }
+    if let Some(binding) = &a.binding {
+        crate::bsf::deregister(&pcf, binding).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

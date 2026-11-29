@@ -1162,50 +1162,6 @@ pub struct ExemptionInd {
     )]
     pub snssai_only_congestion: ::std::option::Option<bool>,
 }
-#[doc = "Extended Problem Details"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
-pub struct ExtProblemDetails {
-    #[serde(rename = "accessTokenError", skip_serializing_if = "::std::option::Option::is_none")]
-    pub access_token_error: ::std::option::Option<AccessTokenErr>,
-    #[serde(
-        rename = "accessTokenRequest",
-        skip_serializing_if = "::std::option::Option::is_none"
-    )]
-    pub access_token_request: ::std::option::Option<AccessTokenReq>,
-    #[doc = "A machine-readable application error cause specific to this occurrence of the problem.  This IE should be present and provide application-related error information, if available.\n"]
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cause: ::std::option::Option<::std::string::String>,
-    #[doc = "A human-readable explanation specific to this occurrence of the problem."]
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub detail: ::std::option::Option<::std::string::String>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub instance: ::std::option::Option<Uri>,
-    #[serde(rename = "invalidParams", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub invalid_params: ::std::vec::Vec<InvalidParam>,
-    #[serde(
-        rename = "noProfileMatchInfo",
-        skip_serializing_if = "::std::option::Option::is_none"
-    )]
-    pub no_profile_match_info: ::std::option::Option<NoProfileMatchInfo>,
-    #[serde(rename = "nrfId", skip_serializing_if = "::std::option::Option::is_none")]
-    pub nrf_id: ::std::option::Option<Fqdn>,
-    #[serde(rename = "remoteError", skip_serializing_if = "::std::option::Option::is_none")]
-    pub remote_error: ::std::option::Option<bool>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub status: ::std::option::Option<i64>,
-    #[serde(
-        rename = "supportedApiVersions",
-        default,
-        skip_serializing_if = "::std::vec::Vec::is_empty"
-    )]
-    pub supported_api_versions: ::std::vec::Vec<::std::string::String>,
-    #[serde(rename = "supportedFeatures", skip_serializing_if = "::std::option::Option::is_none")]
-    pub supported_features: ::std::option::Option<SupportedFeatures>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub title: ::std::option::Option<::std::string::String>,
-    #[serde(rename = "type", skip_serializing_if = "::std::option::Option::is_none")]
-    pub type_: ::std::option::Option<Uri>,
-}
 #[doc = "Forwarding Bearer Container"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[serde(transparent)]
@@ -2462,6 +2418,50 @@ impl ::std::convert::TryFrom<::std::string::String> for NsmfPduSessionDnnSelecti
     fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
         value.parse()
     }
+}
+#[doc = "Extended Problem Details"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct NsmfPduSessionExtProblemDetails {
+    #[serde(rename = "accessTokenError", skip_serializing_if = "::std::option::Option::is_none")]
+    pub access_token_error: ::std::option::Option<AccessTokenErr>,
+    #[serde(
+        rename = "accessTokenRequest",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub access_token_request: ::std::option::Option<AccessTokenReq>,
+    #[doc = "A machine-readable application error cause specific to this occurrence of the problem.  This IE should be present and provide application-related error information, if available.\n"]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub cause: ::std::option::Option<::std::string::String>,
+    #[doc = "A human-readable explanation specific to this occurrence of the problem."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub detail: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub instance: ::std::option::Option<Uri>,
+    #[serde(rename = "invalidParams", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub invalid_params: ::std::vec::Vec<InvalidParam>,
+    #[serde(
+        rename = "noProfileMatchInfo",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub no_profile_match_info: ::std::option::Option<NoProfileMatchInfo>,
+    #[serde(rename = "nrfId", skip_serializing_if = "::std::option::Option::is_none")]
+    pub nrf_id: ::std::option::Option<Fqdn>,
+    #[serde(rename = "remoteError", skip_serializing_if = "::std::option::Option::is_none")]
+    pub remote_error: ::std::option::Option<bool>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub status: ::std::option::Option<i64>,
+    #[serde(
+        rename = "supportedApiVersions",
+        default,
+        skip_serializing_if = "::std::vec::Vec::is_empty"
+    )]
+    pub supported_api_versions: ::std::vec::Vec<::std::string::String>,
+    #[serde(rename = "supportedFeatures", skip_serializing_if = "::std::option::Option::is_none")]
+    pub supported_features: ::std::option::Option<SupportedFeatures>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub title: ::std::option::Option<::std::string::String>,
+    #[serde(rename = "type", skip_serializing_if = "::std::option::Option::is_none")]
+    pub type_: ::std::option::Option<Uri>,
 }
 #[doc = "TSC Assistance Information"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
@@ -5030,7 +5030,7 @@ pub struct SmContextCreateData {
 #[doc = "Error within Create SM Context Response"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct SmContextCreateError {
-    pub error: ExtProblemDetails,
+    pub error: NsmfPduSessionExtProblemDetails,
     #[serde(rename = "n1SmMsg", skip_serializing_if = "::std::option::Option::is_none")]
     pub n1_sm_msg: ::std::option::Option<RefToBinaryData>,
     #[serde(rename = "n2SmInfo", skip_serializing_if = "::std::option::Option::is_none")]
@@ -5565,7 +5565,7 @@ pub struct SmContextUpdateData {
 #[doc = "Error within Update SM Context Response"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct SmContextUpdateError {
-    pub error: ExtProblemDetails,
+    pub error: NsmfPduSessionExtProblemDetails,
     #[serde(rename = "n1SmMsg", skip_serializing_if = "::std::option::Option::is_none")]
     pub n1_sm_msg: ::std::option::Option<RefToBinaryData>,
     #[serde(rename = "n2SmInfo", skip_serializing_if = "::std::option::Option::is_none")]
@@ -6277,7 +6277,7 @@ pub struct VsmfUpdateData {
 #[doc = "Error within Update Response from V-SMF, or from I-SMF to SMF"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct VsmfUpdateError {
-    pub error: ExtProblemDetails,
+    pub error: NsmfPduSessionExtProblemDetails,
     #[serde(
         rename = "failedToAssignEbiList",
         default,

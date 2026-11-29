@@ -536,6 +536,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-bsf"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "corus-sbi",
+ "corus-sbi-models",
+ "http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "corus-chf"
 version = "0.0.0"
 dependencies = [
@@ -694,6 +712,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "corus-bsf",
  "corus-nas",
  "corus-nrf",
  "corus-sbi",

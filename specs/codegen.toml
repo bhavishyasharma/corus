@@ -21,6 +21,8 @@ roots = [
     "TS29518_*",
     # 5G-EIR (TS 29.511)
     "TS29511_*",
+    # BSF (TS 29.521)
+    "TS29521_*",
     # Management: provisioning MnS, generic NRM, 5GC NRM (NRFFunction etc.)
     "TS28532_*",
     "TS28623_*",

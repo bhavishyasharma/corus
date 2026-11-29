@@ -108,6 +108,15 @@ async fn create(
             None
         }
     };
+    // The UE's address (step 8), which the PCF learns too.
+    let Some(ue_ipv4) = dnn.pool.allocate() else {
+        return Ok(create_error(
+            psi,
+            pti,
+            cause::INSUFFICIENT_RESOURCES,
+            "INSUFFICIENT_RESOURCES",
+        ));
+    };
     // The PCF authorises the session's policy, if there is one (step 7).
     let reference = uuid::Uuid::new_v4().to_string();
     let session_info = crate::policy::SessionInfo {
@@ -115,6 +124,7 @@ async fn create(
         pdu_session_id: psi,
         dnn: &dnn.config.dnn,
         slice: s_nssai,
+        ue_ipv4,
         notification_uri: format!(
             "{}/nsmf-callback/v1/sm-policy-notify/{reference}",
             api_root(&headers, &uri)
@@ -130,17 +140,6 @@ async fn create(
             None,
             subscribed.unwrap_or_else(|| crate::subscription::SessionPolicy::configured(&dnn.config)),
         ),
-    };
-    let Some(ue_ipv4) = dnn.pool.allocate() else {
-        if let Some(uri) = &sm_policy {
-            smf.delete_sm_policy(uri).await;
-        }
-        return Ok(create_error(
-            psi,
-            pti,
-            cause::INSUFFICIENT_RESOURCES,
-            "INSUFFICIENT_RESOURCES",
-        ));
     };
     let local_seid = smf.next_seid();
     let mut context = SmContext {

@@ -23,6 +23,8 @@ pub struct Config {
     pub amf: AmfConfig,
     /// Where to follow policy counters (spending limits).
     pub chf: ChfConfig,
+    /// Where to bind PDU sessions to this PCF.
+    pub bsf: BsfConfig,
     /// What a session gets when neither the subscription nor a rule says.
     pub defaults: Defaults,
     /// Session management policy rules: the first that matches a PDU
@@ -38,6 +40,14 @@ pub struct Config {
     /// traffic in. Every rule that matches a UE goes to it, in one UE
     /// policy section.
     pub ursp_rules: Vec<UrspRuleConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct BsfConfig {
+    /// A fixed BSF apiRoot. If unset, the BSF is discovered through the
+    /// NRF; without either, sessions are not bound.
+    pub api_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

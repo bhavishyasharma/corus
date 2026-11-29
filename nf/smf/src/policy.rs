@@ -32,6 +32,8 @@ pub struct SessionInfo<'a> {
     pub pdu_session_id: u8,
     pub dnn: &'a str,
     pub slice: SNssai,
+    /// The UE's address, which the PCF binds to itself at the BSF.
+    pub ue_ipv4: std::net::Ipv4Addr,
     /// Where the PCF would notify the SMF of policy changes.
     pub notification_uri: String,
 }
@@ -101,6 +103,7 @@ impl Smf {
             "dnn": session.dnn,
             "notificationUri": session.notification_uri,
             "sliceInfo": slice,
+            "ipv4Address": session.ue_ipv4.to_string(),
             "accessType": "3GPP_ACCESS",
             "ratType": "NR",
         });

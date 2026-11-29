@@ -17,7 +17,7 @@ When an NF lands, move it to "Done" with the commit, and update
 | 3 | CHF | TS 32.290, 32.291, 29.594 | Done |
 | 4 | SMSF | TS 23.502 §4.13, 29.540 | Done |
 | 5 | 5G-EIR | TS 29.511 | Done |
-| 6 | BSF | TS 29.521 | |
+| 6 | BSF | TS 29.521 | Done |
 | 7 | UDSF | TS 29.598 | |
 | 8 | SCP | TS 23.501 §6.2.19, 29.500 | |
 | 9 | NEF | TS 23.502 §4.15, 29.522, 29.591 | |
@@ -174,6 +174,14 @@ When an NF lands, move it to "Done" with the commit, and update
 
 - **Services:** Nbsf_Management (which PCF holds a PDU session's policy,
   for AFs and NEF).
+- **Done:** Nbsf_Management for PDU sessions (`/pcfBindings`): register
+  (a binding for the same UE address replaces the older), discover by UE
+  address (IPv4, IPv6 prefix, MAC), SUPI or GPSI, narrowed by DNN, S-NSSAI
+  and IP domain, update (merge patch) and deregister. Bindings are kept
+  in memory. The SMF gives the PCF the UE's IPv4 address, and the PCF
+  binds each session at the BSF when there is one (`[bsf]`, or the NRF)
+  and unbinds it when the association ends. Not yet: binding
+  subscriptions, and the per-UE and MBS bindings.
 
 ### 10. NSACF: Network Slice Admission Control Function
 

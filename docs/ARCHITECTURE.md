@@ -87,6 +87,10 @@ asks the 5G-EIR (TS 29.511) about the IMEISV the UE gave in its SECURITY
 MODE COMPLETE, and refuses blacklisted equipment (5GMM cause #5); the
 EIR's equipment lists, by IMEI or type allocation code, are its
 configuration.
+Session binding (TS 23.501 §6.3.7.1): the PCF registers each PDU session
+it serves at the BSF (TS 29.521), by the UE's address, DNN and slice, so
+that AFs and the NEF can find the session's PCF; it deregisters when the
+SM policy association ends.
 The PCF also sends each UE its URSP rules (TS 23.503 §6.6.2), which
 route its traffic to slices and DNNs: a MANAGE UE POLICY COMMAND (TS
 24.501 Annex D) carried by the AMF, whose answer the AMF passes back. Without a PCF the SMF and AMF apply the
@@ -113,6 +117,7 @@ flowchart LR
     PCF
     NSSF
     EIR["5G-EIR"]
+    BSF
     NRF
   end
 ```
@@ -280,7 +285,7 @@ corus/
 ├── nf/                     one crate and one binary per network function
 │   │                       (nf/upf/ebpf: the UPF's eBPF programs, outside the workspace)
 │   ├── nrf/  amf/  smf/  upf/  ausf/
-│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/
+│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)

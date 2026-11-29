@@ -193,6 +193,8 @@ mod ts29520_nnwdaf_mlmodelmonitor;
 pub use ts29520_nnwdaf_mlmodelmonitor::*;
 mod ts29520_nnwdaf_mlmodelprovision;
 pub use ts29520_nnwdaf_mlmodelprovision::*;
+mod ts29521_nbsf_management;
+pub use ts29521_nbsf_management::*;
 mod ts29522_5glanparameterprovision;
 pub use ts29522_5glanparameterprovision::*;
 mod ts29522_akma;

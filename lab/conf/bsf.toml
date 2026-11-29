@@ -1,0 +1,6 @@
+# The lab's BSF: the PCF binds each PDU session to itself here.
+[sbi]
+bind = "127.0.0.1:7788"
+
+[nrf]
+api-root = "http://127.0.0.1:7777"
