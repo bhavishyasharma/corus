@@ -1,0 +1,15 @@
+# Charging records, one JSON object a line; run.sh copies the file to the
+# logs.
+cdr-file = "/tmp/corus-lab-cdrs.jsonl"
+
+[sbi]
+bind = "127.0.0.1:7785"
+
+[nrf]
+api-root = "http://127.0.0.1:7777"
+
+# Online charging with small grants, so the lab's pings use up several and
+# the SMF renews them through the UPF.
+[online]
+grant = "1 KB"
+default-balance = "10 GB"

@@ -26,6 +26,10 @@ pub struct Config {
     /// A fixed PCF apiRoot for SM policy. If unset, the PCF is discovered
     /// through the NRF; without either, the subscription applies as is.
     pub pcf_api_root: Option<String>,
+    /// A fixed CHF apiRoot, for converged charging. If unset, the CHF is
+    /// discovered through the NRF; without either, sessions are not
+    /// charged.
+    pub chf_api_root: Option<String>,
     /// How often the UPF reports each session's traffic, in seconds; 0 for
     /// only the final report when the session ends.
     pub usage_report_period: u32,
@@ -42,6 +46,7 @@ impl Default for Config {
             amf_api_root: None,
             udm_api_root: None,
             pcf_api_root: None,
+            chf_api_root: None,
             usage_report_period: 60,
         }
     }

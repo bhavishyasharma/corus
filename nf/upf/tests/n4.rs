@@ -228,7 +228,7 @@ async fn usage_is_reported() {
         uplink_packets: 10,
         downlink_packets: 20,
     };
-    assert_eq!(report, Some(Report::Usage(0x3001, expected)));
+    assert_eq!(report, Some(Report::Usage(0x3001, expected, false)));
 
     // The final report: only what came after the periodic one.
     set(Usage {
@@ -415,4 +415,78 @@ async fn qos_flows() {
     session::delete(&n4, established.upf_seid).await.unwrap();
     assert!(memory.flows.lock().unwrap().is_empty());
     assert!(memory.flow_policers.lock().unwrap().is_empty());
+}
+
+/// A volume quota: once used up, the UPF reports it (VOLQU) and drops the
+/// session's traffic; a new quota lets it through again.
+#[tokio::test]
+async fn volume_quota_is_enforced() {
+    let (memory, _sessions, n4, _) = start().await;
+    let mut reports = n4.take_reports().unwrap();
+    let rules = session::Rules {
+        volume_quota: Some(10_000),
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 0x6001, UE, "internet", rules).await.unwrap();
+    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+        .await
+        .unwrap();
+    let ue = be_key(UE.octets());
+    let set = |up: u64, down: u64| {
+        memory.usage.lock().unwrap().insert(
+            ue,
+            Usage {
+                uplink_octets: up,
+                uplink_packets: 1,
+                downlink_octets: down,
+                downlink_packets: 1,
+            },
+        );
+    };
+    let forwarding = || {
+        let uplink = memory
+            .uplink
+            .lock()
+            .unwrap()
+            .values()
+            .all(|r| r.action == ACTION_FORWARD);
+        let downlink = memory.downlink.lock().unwrap()[&ue].action == ACTION_FORWARD;
+        uplink && downlink
+    };
+    assert!(forwarding());
+    set(3_000, 4_000);
+    // Under the quota: no report (no periodic reporting either).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), reports.recv())
+            .await
+            .is_err()
+    );
+    set(4_000, 7_000);
+    let report = tokio::time::timeout(Duration::from_secs(5), reports.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let Report::Usage(0x6001, usage, true) = report else {
+        panic!("expected a quota report, got {report:?}")
+    };
+    assert_eq!((usage.uplink_octets, usage.downlink_octets), (4_000, 7_000));
+    assert!(!forwarding(), "traffic dropped once the quota is used up");
+    assert_eq!(memory.downlink.lock().unwrap()[&ue].action, ACTION_DROP);
+
+    // A new quota: forwarding again, counted from now.
+    session::update_quota(&n4, established.upf_seid, 5_000).await.unwrap();
+    assert!(forwarding());
+    set(5_000, 9_000);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), reports.recv())
+            .await
+            .is_err()
+    );
+    set(6_000, 11_000);
+    let report = tokio::time::timeout(Duration::from_secs(5), reports.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(report, Report::Usage(0x6001, _, true)), "{report:?}");
+    session::delete(&n4, established.upf_seid).await.unwrap();
 }

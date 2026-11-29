@@ -459,8 +459,32 @@ pub const MEASUREMENT_METHOD_VOLUM: u8 = 0x02;
 pub mod report_trigger {
     pub const PERIO: u32 = 0x00_0001;
     pub const VOLTH: u32 = 0x00_0002;
+    /// Volume quota (Reporting Triggers and Usage Report Trigger, octet 6,
+    /// bit 1).
+    pub const VOLQU: u32 = 0x00_0100;
     /// Termination report (Usage Report Trigger octet 6, bit 4).
     pub const TERMR: u32 = 0x00_0800;
+}
+
+/// Volume Quota (TS 29.244 §8.2.50) with a total volume (TOVOL), in octets.
+pub fn volume_quota(total_octets: u64) -> Ie {
+    let mut v = vec![0x01];
+    v.extend_from_slice(&total_octets.to_be_bytes());
+    Ie::new(t::VOLUME_QUOTA, v)
+}
+
+/// The total volume of a Volume Quota, if it has one.
+pub fn read_volume_quota(ie: &Ie) -> Result<Option<u64>, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    let flags = *o.first().ok_or(Error::Invalid("empty Volume Quota"))?;
+    if flags & 0x01 == 0 {
+        return Ok(None);
+    }
+    let total: [u8; 8] = o
+        .get(1..9)
+        .and_then(|b| b.try_into().ok())
+        .ok_or(Error::Invalid("short Volume Quota"))?;
+    Ok(Some(u64::from_be_bytes(total)))
 }
 
 pub fn urr_id(id: u32) -> Ie {

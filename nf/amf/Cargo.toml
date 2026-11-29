@@ -46,6 +46,7 @@ corus-ausf = { path = "../ausf" }
 corus-nrf = { path = "../nrf" }
 corus-pcf = { path = "../pcf" }
 corus-nssf = { path = "../nssf" }
+corus-chf = { path = "../chf" }
 corus-pfcp = { path = "../../crates/pfcp" }
 corus-smf = { path = "../smf" }
 corus-udm = { path = "../udm" }

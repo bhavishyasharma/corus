@@ -143,6 +143,51 @@ async fn create(
         ));
     };
     let local_seid = smf.next_seid();
+    let mut context = SmContext {
+        supi: supi.clone(),
+        pdu_session_id: psi,
+        dnn: dnn.config.dnn.clone(),
+        s_nssai,
+        ue_ipv4,
+        amf_instance_id,
+        local_seid,
+        upf_seid: 0,
+        upf_n3: (std::net::Ipv4Addr::UNSPECIFIED, 0),
+        gnb_n3: None,
+        handover_target: None,
+        direct_forwarding: false,
+        indirect_forwarding: false,
+        sm_policy,
+        charging: None,
+        policy,
+        qos_at_ue: qos.clone(),
+        policy_at_ue: policy,
+        qos: qos.clone(),
+        usage: Default::default(),
+    };
+    // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
+    let mut volume_quota = None;
+    if let Some((charging, grant)) = smf.open_charging(&context).await {
+        context.charging = Some(charging.clone());
+        match grant {
+            crate::charging::Grant::Volume(v) => volume_quota = Some(v),
+            crate::charging::Grant::Unlimited => {}
+            crate::charging::Grant::Terminate => {
+                tracing::warn!(%supi, psi, "the CHF granted no quota; session refused");
+                smf.close_charging(&context, &charging, &Default::default()).await;
+                dnn.pool.release(ue_ipv4);
+                if let Some(uri) = &context.sm_policy {
+                    smf.delete_sm_policy(uri).await;
+                }
+                return Ok(create_error(
+                    psi,
+                    pti,
+                    cause::INSUFFICIENT_RESOURCES,
+                    "INSUFFICIENT_RESOURCES",
+                ));
+            }
+        }
+    }
     let established = match session::establish(
         &smf.n4,
         local_seid,
@@ -152,6 +197,7 @@ async fn create(
             usage_period: smf.config.usage_report_period,
             ambr_kbps: Some((u64::from(policy.ambr_uplink_kbps), u64::from(policy.ambr_downlink_kbps))),
             qos: qos.clone(),
+            volume_quota,
         },
     )
     .await
@@ -160,34 +206,17 @@ async fn create(
         Err(e) => {
             tracing::warn!(%supi, error = %e, "PFCP session establishment failed");
             dnn.pool.release(ue_ipv4);
-            if let Some(uri) = &sm_policy {
+            if let Some(uri) = &context.sm_policy {
                 smf.delete_sm_policy(uri).await;
+            }
+            if let Some(charging) = &context.charging {
+                smf.close_charging(&context, charging, &Default::default()).await;
             }
             return Ok(create_error(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
         }
     };
-
-    let context = SmContext {
-        supi: supi.clone(),
-        pdu_session_id: psi,
-        dnn: dnn.config.dnn.clone(),
-        s_nssai,
-        ue_ipv4,
-        amf_instance_id,
-        local_seid,
-        upf_seid: established.upf_seid,
-        upf_n3: established.upf_n3,
-        gnb_n3: None,
-        handover_target: None,
-        direct_forwarding: false,
-        indirect_forwarding: false,
-        sm_policy,
-        policy,
-        qos_at_ue: qos.clone(),
-        policy_at_ue: policy,
-        qos,
-        usage: Default::default(),
-    };
+    context.upf_seid = established.upf_seid;
+    context.upf_n3 = established.upf_n3;
     smf.contexts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -727,7 +756,12 @@ impl Smf {
             return;
         };
         self.n4.set_remote_seid(context.local_seid, None);
-        match session::delete(&self.n4, context.upf_seid).await {
+        let last = session::delete(&self.n4, context.upf_seid).await;
+        if let Some(charging) = &context.charging {
+            let unreported = last.as_ref().ok().cloned().flatten().unwrap_or_default();
+            self.close_charging(&context, charging, &unreported).await;
+        }
+        match last {
             Ok(last) => {
                 let total = session::add(&context.usage, &last.unwrap_or_default());
                 tracing::info!(
@@ -747,6 +781,74 @@ impl Smf {
         }
         if let Some(uri) = &context.sm_policy {
             self.delete_sm_policy(uri).await;
+        }
+    }
+
+    /// Usage the UPF reported, to the CHF. A used-up volume quota is
+    /// renewed with what the CHF grants, or, if it grants nothing more, the
+    /// session is released (TS 32.255 §5.2.2.4).
+    pub async fn usage_charged(
+        self: Arc<Self>,
+        local_seid: u64,
+        usage: corus_pfcp::ies::VolumeMeasurement,
+        exhausted: bool,
+    ) {
+        let found = {
+            let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+            contexts
+                .iter_mut()
+                .find(|(_, c)| c.local_seid == local_seid)
+                .and_then(|(r, c)| {
+                    let snapshot = c.clone();
+                    let charging = c.charging.as_mut()?;
+                    let current = charging.clone();
+                    charging.sequence += 1;
+                    Some((r.clone(), snapshot, current))
+                })
+        };
+        let Some((reference, context, charging)) = found else {
+            return;
+        };
+        let (supi, psi) = (&context.supi, context.pdu_session_id);
+        match self.charge(&context, &charging, &usage, exhausted).await {
+            None => {}
+            Some(crate::charging::Grant::Volume(quota)) => {
+                tracing::info!(%supi, psi, quota, "new quota from the CHF");
+                if let Err(e) = session::update_quota(&self.n4, context.upf_seid, quota).await {
+                    tracing::warn!(%supi, error = %e, "PFCP session modification failed");
+                }
+            }
+            Some(crate::charging::Grant::Unlimited) => {
+                // No more quota management: no limit.
+                if let Err(e) = session::update_quota(&self.n4, context.upf_seid, u64::MAX).await {
+                    tracing::warn!(%supi, error = %e, "PFCP session modification failed");
+                }
+            }
+            Some(crate::charging::Grant::Terminate) => {
+                tracing::info!(%supi, psi, "no more quota from the CHF; releasing the session");
+                self.release_by_network(&reference).await;
+            }
+        }
+    }
+
+    /// Network-requested PDU session release (TS 23.502 §4.3.4.2): with the
+    /// user plane up, PDU SESSION RELEASE COMMAND to the UE inside the
+    /// gNB's PDU SESSION RESOURCE RELEASE COMMAND (the UE's RELEASE
+    /// COMPLETE ends it); with it down, at once.
+    async fn release_by_network(&self, reference: &str) {
+        let Ok(context) = self.context(reference) else { return };
+        if context.gnb_n3.is_none() {
+            self.remove(reference).await;
+            return;
+        }
+        let command = gsm::release_command(context.pdu_session_id, 0, cause::REGULAR_DEACTIVATION);
+        let transfer = n2::release_command_transfer();
+        if let Err(e) = self
+            .n1n2_transfer(&context, Some(command), Some((info_type::PDU_RES_REL_CMD, transfer)))
+            .await
+        {
+            tracing::warn!(supi = %context.supi, error = %e, "PDU session release: N1N2 transfer failed; releasing here");
+            self.remove(reference).await;
         }
     }
 

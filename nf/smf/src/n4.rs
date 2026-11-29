@@ -41,8 +41,9 @@ pub struct N4 {
 pub enum Report {
     /// Downlink data for a UE in CM-IDLE.
     DownlinkData(u64),
-    /// Traffic since the previous usage report.
-    Usage(u64, ies::VolumeMeasurement),
+    /// Traffic since the previous usage report, and whether a volume quota
+    /// was used up (the UPF stopped forwarding).
+    Usage(u64, ies::VolumeMeasurement, bool),
 }
 
 /// Report Type (TS 29.244 §8.2.21): DLDR and USAR.
@@ -246,7 +247,12 @@ impl N4 {
                         if report_type & REPORT_TYPE_USAR != 0
                             && let Some(usage) = crate::session::usage(request, t::USAGE_REPORT_80)
                         {
-                            let _ = self.reports_tx.send(Report::Usage(local, usage));
+                            let exhausted = request
+                                .all(t::USAGE_REPORT_80)
+                                .filter_map(|r| r.child(t::USAGE_REPORT_TRIGGER))
+                                .filter_map(|t| ies::read_triggers(t).ok())
+                                .any(|t| t & ies::report_trigger::VOLQU != 0);
+                            let _ = self.reports_tx.send(Report::Usage(local, usage, exhausted));
                         }
                         cause::REQUEST_ACCEPTED
                     }

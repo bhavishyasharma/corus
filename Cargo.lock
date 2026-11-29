@@ -482,6 +482,7 @@ dependencies = [
  "axum",
  "bitvec",
  "corus-ausf",
+ "corus-chf",
  "corus-crypto",
  "corus-nas",
  "corus-ngap",
@@ -525,6 +526,24 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "corus-chf"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "corus-sbi",
+ "http",
+ "serde",
+ "serde_json",
  "tokio",
  "toml",
  "tracing",
@@ -715,6 +734,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bitvec",
+ "chrono",
  "corus-nas",
  "corus-ngap",
  "corus-pfcp",

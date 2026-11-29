@@ -18,10 +18,10 @@ run() {
 # The workspace with the image's stable toolchain (rust-toolchain.toml says
 # "stable", which would download the newest one on every run).
 run 'cd /src && RUSTUP_TOOLCHAIN=1.99 CARGO_TARGET_DIR=/target cargo build --release \
-       -p corus-nrf -p corus-udr -p corus-udm -p corus-ausf -p corus-pcf -p corus-nssf -p corus-amf -p corus-smf -p corus-upf \
+       -p corus-nrf -p corus-udr -p corus-udm -p corus-ausf -p corus-pcf -p corus-nssf -p corus-chf -p corus-amf -p corus-smf -p corus-upf \
        --bins --example pfcp-session \
   && cd /src/nf/upf/ebpf && CARGO_TARGET_DIR=/ebpf-target cargo build --release'
-for nf in nrf udr udm ausf pcf nssf amf smf upf; do cp "$OUT/target/release/corus-$nf" "$OUT/bin/"; done
+for nf in nrf udr udm ausf pcf nssf chf amf smf upf; do cp "$OUT/target/release/corus-$nf" "$OUT/bin/"; done
 cp "$OUT/target/release/examples/pfcp-session" "$OUT/bin/"
 cp "$OUT/ebpf-target/bpfel-unknown-none/release/corus-upf-ebpf" "$OUT/bin/"
 echo "built into $OUT/bin"

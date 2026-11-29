@@ -52,6 +52,8 @@ pub struct SmContext {
     pub indirect_forwarding: bool,
     /// The SM policy association at the PCF, if there is one.
     pub sm_policy: Option<String>,
+    /// The charging session at the CHF, if the session is charged.
+    pub charging: Option<crate::charging::Charging>,
     /// The PCC rules and QoS flows (see [`crate::qos`]).
     pub qos: SessionQos,
     /// What the UE was last told: its QoS rules and flows, and its
@@ -101,6 +103,8 @@ pub struct Rules {
     pub usage_period: u32,
     /// The Session-AMBR (uplink, downlink) in kbit/s, for the QER's MBR.
     pub ambr_kbps: Option<(u64, u64)>,
+    /// A volume quota for URR 1 (octets, both directions), from the CHF.
+    pub volume_quota: Option<u64>,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -165,11 +169,19 @@ pub async fn establish(
         ],
     );
     let mut urr = vec![ies::urr_id(1), ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM)];
+    let mut triggers = 0;
     if usage_period > 0 {
-        urr.push(ies::reporting_triggers(ies::report_trigger::PERIO));
+        triggers |= ies::report_trigger::PERIO;
+    }
+    if rules.volume_quota.is_some() {
+        triggers |= ies::report_trigger::VOLQU;
+    }
+    urr.push(ies::reporting_triggers(triggers));
+    if usage_period > 0 {
         urr.push(ies::measurement_period(usage_period));
-    } else {
-        urr.push(ies::reporting_triggers(0));
+    }
+    if let Some(quota) = rules.volume_quota {
+        urr.push(ies::volume_quota(quota));
     }
     let urr = Ie::grouped(t::CREATE_URR, urr);
     let uplink_far = Ie::grouped(
@@ -453,6 +465,15 @@ async fn update_downlink(n4: &N4, upf_seid: u64, gnb: (Ipv4Addr, u32), end_marke
 /// §4.3.3.2 step 2b), in kbit/s.
 pub async fn update_ambr(n4: &N4, upf_seid: u64, ambr_kbps: (u64, u64)) -> Result<(), N4Error> {
     let update = Ie::grouped(t::UPDATE_QER, vec![ies::qer_id(1), ies::mbr(ambr_kbps.0, ambr_kbps.1)]);
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
+        .await
+        .map(drop)
+}
+
+/// A new volume quota for URR 1 (PFCP Session Modification, Update URR):
+/// the UPF forwards again if the last one was used up.
+pub async fn update_quota(n4: &N4, upf_seid: u64, quota: u64) -> Result<(), N4Error> {
+    let update = Ie::grouped(t::UPDATE_URR, vec![ies::urr_id(1), ies::volume_quota(quota)]);
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
         .await
         .map(drop)

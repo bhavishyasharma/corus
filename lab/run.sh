@@ -20,9 +20,10 @@ mkdir -p "$LOG"; rm -f "$LOG"/*.log
 
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
-  pkill -TERM -f "corus-(amf|smf|pcf|nssf|ausf|udm|udr) --config" 2>/dev/null; sleep 1
+  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|ausf|udm|udr) --config" 2>/dev/null; sleep 1
   pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
   cp "$RUN"/*.log "$LOG/" 2>/dev/null
+  cp /tmp/corus-lab-cdrs.jsonl "$LOG/cdrs.jsonl" 2>/dev/null
   "$LAB/netns.sh" down
 }
 trap stop EXIT
@@ -50,7 +51,8 @@ strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
 start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&1 & }
 wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && return; sleep 0.1; done; echo "no '$2' in $1.log"; }
 start upf; wait_for upf "UPF serving N4"
-for nf in nrf udr udm ausf pcf nssf smf; do start $nf; sleep 0.4; done
+rm -f /tmp/corus-lab-cdrs.jsonl
+for nf in nrf udr udm ausf pcf nssf chf smf; do start $nf; sleep 0.4; done
 wait_for smf "PFCP association set up"
 start amf; wait_for amf "AMF serving N2"; sleep 1
 ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
@@ -146,6 +148,8 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/upf.log" | grep -q "QoS flows installed filters=1" && strip "$RUN/upf.log" | grep -q "QoS flows installed filters=0" \
    && strip "$RUN/pcf.log" | grep -q "UE policy sent" && strip "$RUN/amf.log" | grep -q "UE policy sent to the UE" \
    && strip "$RUN/amf.log" | grep -q "NSSAI availability reported to the NSSF" \
+   && strip "$RUN/smf.log" | grep -q "charging session opened" && strip "$RUN/smf.log" | grep -q "new quota from the CHF" \
+   && strip "$RUN/smf.log" | grep -q "charging session closed" && grep -q chargingFunctionRecord /tmp/corus-lab-cdrs.jsonl \
    && [ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ] \
    && strip "$RUN/amf.log" | grep -q "registration updated" && strip "$RUN/amf.log" | grep -q "paging" \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \

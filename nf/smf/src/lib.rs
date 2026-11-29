@@ -9,6 +9,7 @@
 //! flow, and a QoS flow for each PCC rule ([`qos`]), which policy updates
 //! add and remove by network-requested PDU session modification.
 
+pub mod charging;
 pub mod config;
 pub mod gsm;
 pub mod n2;
@@ -60,6 +61,8 @@ pub struct Smf {
     pub n4: Arc<N4>,
     client: SbiClient,
     nrf: Option<NrfClient>,
+    /// This SMF's NF instance ID.
+    pub nf_instance_id: uuid::Uuid,
     contexts: Mutex<HashMap<String, SmContext>>,
     next_seid: AtomicU64,
 }
@@ -130,9 +133,16 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
     let n4 = N4::start(config.n4.bind, config.upf.n4).await?;
     let client = SbiClient::new()?;
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
+    let nf_instance_id = config
+        .nrf
+        .as_ref()
+        .and_then(|n| n.nf_instance_id)
+        .unwrap_or_else(uuid::Uuid::new_v4);
     let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
-        let id = nrf_config.nf_instance_id.unwrap_or_else(uuid::Uuid::new_v4);
-        Registration::start(nrf, nf_profile(id, "SMF", advertised_addr(nrf_config, local), SERVICES))
+        Registration::start(
+            nrf,
+            nf_profile(nf_instance_id, "SMF", advertised_addr(nrf_config, local), SERVICES),
+        )
     });
     let mut seid = [0u8; 4];
     getrandom::fill(&mut seid).expect("randomness");
@@ -142,6 +152,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         n4,
         client,
         nrf,
+        nf_instance_id,
         contexts: Mutex::default(),
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
     });
@@ -155,7 +166,10 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                     n4::Report::DownlinkData(seid) => {
                         tokio::spawn(async move { smf.downlink_data(seid).await });
                     }
-                    n4::Report::Usage(seid, usage) => smf.add_usage(seid, &usage),
+                    n4::Report::Usage(seid, usage, exhausted) => {
+                        smf.add_usage(seid, &usage);
+                        tokio::spawn(smf.usage_charged(seid, usage, exhausted));
+                    }
                 }
             }
         });

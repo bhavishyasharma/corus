@@ -20,7 +20,7 @@ pinned nightly and `bpf-linker`), made the first time it runs.
 
 `run.sh` sets up two network namespaces (`lab/netns.sh`): `ran`, with the
 gNB and the UE at 10.200.0.2, and `dn`, a data network host at 10.201.0.2.
-The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, SMF,
+The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, CHF, SMF,
 AMF (N2 on 10.200.0.1) and the UPF (N3 on veth-ran, N6 on veth-dn, with its
 XDP programs). The UE registers, opens a PDU session, pings 10.201.0.2
 through `uesimtun0` and the UPF, goes to CM-IDLE when the gNB releases it
@@ -39,7 +39,10 @@ The subscriber is provisioned with the subscriber category "gold" in its
 policy data, which the PCF's AM policy rule in `lab/conf/pcf.toml`
 matches. As "gold" it also gets a PCC rule, a QoS flow (QFI 2) for pings from the
 DN host. After the first ping, `corus-udr subscriber policy` moves it to
-"silver", which removes that flow. The PCF also sends the UE a URSP rule
+"silver", which removes that flow. The CHF charges the session online with
+1 KB grants, so the pings use up a few: the UPF drops traffic when one is
+used up until the SMF passes on the next; the session's charging record is
+in `cdrs.jsonl` with the logs. The PCF also sends the UE a URSP rule
 through the AMF; UERANSIM logs it as an unhandled payload and carries on.
 After the move to "silver": the UDR notifies the PCF, which sends the AMF a new RFSP index
 (the gNB gets a UE CONTEXT MODIFICATION) and the SMF a lower downlink

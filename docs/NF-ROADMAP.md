@@ -14,7 +14,7 @@ When an NF lands, move it to "Done" with the commit, and update
 |---|----|-------|--------|
 | 1 | PCF | TS 23.503, 29.512, 29.507, 29.525, 29.519 | Done |
 | 2 | NSSF | TS 29.531 | Done |
-| 3 | CHF | TS 32.290, 32.291 | |
+| 3 | CHF | TS 32.290, 32.291 | Converged charging done; spending limits next |
 | 4 | SMSF | TS 23.502 §4.13, 29.540 | |
 | 5 | 5G-EIR | TS 29.511 | |
 | 6 | BSF | TS 29.521 | |
@@ -111,6 +111,20 @@ When an NF lands, move it to "Done" with the commit, and update
   usage the UPF reports), Nchf_SpendingLimitControl (for the PCF).
 - **Changes elsewhere:** the SMF opens a charging session per PDU session
   and sends its usage reports.
+- **Done:** Nchf_ConvergedCharging for PDU sessions. Offline, the CHF
+  records the usage the SMF reports (the UPF's periodic and final usage
+  reports); online (`[online]`), it grants volume from each subscriber's
+  balance. The SMF opens charging before the PFCP session, puts the grant
+  on URR 1 as a volume quota, and when the UPF reports the quota used up
+  (it drops the session's traffic meanwhile), asks for more: a new quota,
+  or, with the balance spent, a network-requested release of the session.
+  A session the CHF refuses at the start is rejected. Each closed charging
+  session leaves a charging record in the CDR file (one JSON object a
+  line, the file-based transfer of TS 32.297).
+- **Next:** Nchf_SpendingLimitControl. **Limits:** one rating group per
+  session, volume quotas only (no time quotas), balances in memory and in
+  the configuration (no account management), quota checked by the UPF
+  once a second, and no CHF notifications (re-authorisation, abort).
 
 ### 4. SMSF: SMS Function
 

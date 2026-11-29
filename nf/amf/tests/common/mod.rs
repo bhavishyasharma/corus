@@ -49,6 +49,8 @@ pub struct Core {
     pub store: SubscriberStore,
     /// With [`Core::start_with_nssf`]: the NSSF.
     pub nssf: Option<Arc<corus_nssf::Nssf>>,
+    /// With [`Core::start_with_chf`]: the CHF.
+    pub chf: Option<Arc<corus_chf::Chf>>,
     pub _stops: Vec<oneshot::Sender<()>>,
 }
 
@@ -68,29 +70,35 @@ pub async fn listener() -> (TcpListener, String) {
 
 impl Core {
     pub async fn start(sqn: &str, t3560: u64) -> Self {
-        Core::start_full(sqn, t3560, false, default_profile(), None, None).await
+        Core::start_full(sqn, t3560, false, default_profile(), None, None, None).await
     }
 
     /// Also an SMF, with a simulated UPF on N4.
     pub async fn start_with_smf() -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), None, None).await
+        Core::start_full("000000000000", 6, true, default_profile(), None, None, None).await
     }
 
     /// With the subscriber subscribed to `profile`.
     pub async fn start_with_profile(profile: Profile) -> Self {
-        Core::start_full("000000000000", 6, true, profile, None, None).await
+        Core::start_full("000000000000", 6, true, profile, None, None, None).await
     }
 
     /// An SMF and a PCF configured with `pcf` (TOML).
     pub async fn start_with_pcf(pcf: &str) -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), Some(pcf), None).await
+        Core::start_full("000000000000", 6, true, default_profile(), Some(pcf), None, None).await
     }
 
     /// An NSSF configured with `nssf` (TOML), and no SMF.
     pub async fn start_with_nssf(nssf: &str) -> Self {
-        Core::start_full("000000000000", 6, false, default_profile(), None, Some(nssf)).await
+        Core::start_full("000000000000", 6, false, default_profile(), None, Some(nssf), None).await
     }
 
+    /// An SMF and a CHF configured with `chf` (TOML).
+    pub async fn start_with_chf(chf: &str) -> Self {
+        Core::start_full("000000000000", 6, true, default_profile(), None, None, Some(chf)).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn start_full(
         sqn: &str,
         t3560: u64,
@@ -98,6 +106,7 @@ impl Core {
         profile: Profile,
         pcf: Option<&str>,
         nssf: Option<&str>,
+        chf: Option<&str>,
     ) -> Self {
         let mut stops = Vec::new();
         let (l, nrf_root) = listener().await;
@@ -171,7 +180,20 @@ impl Core {
             nssf_state = Some(state.await.unwrap());
         }
 
-        // Wait until the UDR, UDM and AUSF (and PCF, NSSF) are discoverable.
+        let mut chf_state = None;
+        if let Some(chf) = chf {
+            let (l, _) = listener().await;
+            let mut config = corus_chf::Config::from_toml(chf).unwrap();
+            config.nrf = Some(nrf.clone());
+            let (started, state) = oneshot::channel();
+            tokio::spawn(corus_chf::serve_with(l, config, stopper(&mut stops), move |c| {
+                let _ = started.send(c);
+            }));
+            chf_state = Some(state.await.unwrap());
+        }
+
+        // Wait until the UDR, UDM and AUSF (and PCF, NSSF, CHF) are
+        // discoverable.
         let client = NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &nrf_root);
         let mut wanted = vec![
             ("UDR", "UDM", "nudr-dr"),
@@ -183,6 +205,9 @@ impl Core {
         }
         if nssf.is_some() {
             wanted.push(("NSSF", "AMF", "nnssf-nsselection"));
+        }
+        if chf.is_some() {
+            wanted.push(("CHF", "SMF", "nchf-convergedcharging"));
         }
         for (target, requester, service) in wanted {
             for _ in 0..100 {
@@ -254,6 +279,7 @@ impl Core {
             pcf: pcf_state,
             store,
             nssf: nssf_state,
+            chf: chf_state,
             _stops: stops,
         }
     }
@@ -420,6 +446,43 @@ impl FakeUpf {
             vec![
                 Ie::new(t::REPORT_TYPE, vec![0x01]),
                 Ie::grouped(t::DOWNLINK_DATA_REPORT, vec![ies::pdr_id(2)]),
+            ],
+        );
+        self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
+    }
+
+    /// Report the last session's usage to the SMF (Usage Report, URR 1),
+    /// as for a volume quota used up (VOLQU) or periodically.
+    pub async fn report_usage(&self, uplink: u64, downlink: u64, quota_used_up: bool) {
+        use corus_pfcp::types::{ie as t, message as m};
+        use corus_pfcp::{Ie, Message, ies};
+        let (smf, seid) = self.last_session.lock().unwrap().expect("a session");
+        let trigger = if quota_used_up {
+            ies::report_trigger::VOLQU
+        } else {
+            ies::report_trigger::PERIO
+        };
+        let request = Message::new(
+            m::SESSION_REPORT_REQUEST,
+            Some(seid),
+            0x78,
+            vec![
+                Ie::new(t::REPORT_TYPE, vec![0x02]),
+                Ie::grouped(
+                    t::USAGE_REPORT_80,
+                    vec![
+                        ies::urr_id(1),
+                        ies::ur_seqn(0),
+                        ies::usage_report_trigger(trigger),
+                        ies::VolumeMeasurement {
+                            uplink_octets: uplink,
+                            downlink_octets: downlink,
+                            uplink_packets: 1,
+                            downlink_packets: 1,
+                        }
+                        .to_ie(),
+                    ],
+                ),
             ],
         );
         self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();

@@ -136,6 +136,14 @@ struct Urr {
     /// began (NTP seconds).
     reported: Usage,
     since: u32,
+    /// A volume quota (octets, both directions) from when `quota_base` was
+    /// counted; once used up, the session's traffic is dropped and the SMF
+    /// gets a report (VOLQU) until it gives a new quota.
+    quota: Option<u64>,
+    quota_base: u64,
+    exhausted: bool,
+    /// Exhausted since the last report.
+    quota_hit: bool,
 }
 
 /// Downlink packets held per session; beyond, the oldest are dropped.
@@ -440,6 +448,30 @@ impl Sessions {
                 session.qers.remove(&(id as u32));
             }
         }
+        // A new volume quota for a URR (the CHF granted more).
+        let counted = total(&self.counted(session));
+        for ie in request.all(t::UPDATE_URR) {
+            let id = ie
+                .child(t::URR_ID)
+                .map(ies::read_uint)
+                .transpose()?
+                .ok_or(Reject(cause::MANDATORY_IE_MISSING))? as u32;
+            let urr = session
+                .urrs
+                .get_mut(&id)
+                .ok_or(Reject(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
+            if let Some(quota) = ie
+                .child(t::VOLUME_QUOTA)
+                .map(ies::read_volume_quota)
+                .transpose()?
+                .flatten()
+            {
+                urr.quota = Some(quota);
+                urr.quota_base = counted;
+                urr.exhausted = false;
+                urr.quota_hit = false;
+            }
+        }
         for ie in request.all(t::REMOVE_PDR) {
             if let Some(id) = ie.child(t::PDR_ID).map(ies::read_uint).transpose()? {
                 session.pdrs.remove(&(id as u16));
@@ -588,15 +620,49 @@ impl Sessions {
         out
     }
 
-    /// Periodic usage reports that are due by `now`: where to send each
-    /// session's, and its Usage Report IEs.
+    /// The traffic counted for the session so far, held packets sent from
+    /// userspace included.
+    fn counted(&self, session: &Session) -> Usage {
+        session
+            .usage_key
+            .and_then(|k| self.datapath.usage(k))
+            .unwrap_or_default()
+            .plus(&session.sent_held)
+    }
+
+    /// Usage reports that are due by `now`, periodic and for volume quotas
+    /// used up: where to send each session's, and its Usage Report IEs. A
+    /// session with a quota used up stops forwarding.
     pub fn due_usage_reports(&self, now: std::time::Instant) -> Vec<((SocketAddr, u64), Vec<Ie>)> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for session in sessions.values_mut() {
-            let reports = self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::PERIO, |u| {
-                u.next_due.is_some_and(|d| d <= now)
-            });
+            let counted = total(&self.counted(session));
+            let mut hit = false;
+            for urr in session.urrs.values_mut() {
+                if let Some(quota) = urr.quota
+                    && !urr.exhausted
+                    && counted.saturating_sub(urr.quota_base) >= quota
+                {
+                    urr.exhausted = true;
+                    urr.quota_hit = true;
+                    hit = true;
+                }
+            }
+            let mut reports =
+                self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::VOLQU, |u| u.quota_hit);
+            if hit {
+                for urr in session.urrs.values_mut() {
+                    urr.quota_hit = false;
+                }
+                tracing::info!(cp_seid = session.cp_seid, "volume quota used up; traffic dropped");
+                self.install(session);
+            }
+            reports.extend(
+                self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::PERIO, |u| {
+                    u.next_due.is_some_and(|d| d <= now)
+                }),
+            );
             for urr in session.urrs.values_mut() {
                 if let (Some(period), Some(due)) = (urr.period, urr.next_due)
                     && due <= now
@@ -729,10 +795,12 @@ impl Sessions {
         let mut relays = Vec::new();
         let mut forwarding = None;
         let flows = u8::from(!session.flow_keys.is_empty());
+        // A volume quota used up: nothing is forwarded until a new one.
+        let blocked = session.urrs.values().any(|u| u.exhausted);
         // The PDRs with SDF filters refine the session's own: the flows.
         for pdr in session.pdrs.values().filter(|p| p.sdf.is_empty()) {
             let far = pdr.far_id.and_then(|id| session.fars.get(&id));
-            let forward = far.is_some_and(|f| f.action & apply_action::FORW != 0);
+            let forward = !blocked && far.is_some_and(|f| f.action & apply_action::FORW != 0);
             // Buffering (a UE in CM-IDLE): the datapath hands downlink
             // packets to userspace, which holds them.
             let buffer = !forward && far.is_some_and(|f| f.action & apply_action::BUFF != 0);
@@ -920,6 +988,11 @@ impl Sessions {
     }
 }
 
+/// Octets in both directions.
+fn total(u: &Usage) -> u64 {
+    u.uplink_octets + u.downlink_octets
+}
+
 /// Send a held packet down the session's tunnel, counting it for usage.
 fn send_held(datapath: &dyn Datapath, session: &mut Session, rule: &DownlinkRule, packet: &[u8]) {
     match datapath.send_downlink(rule, packet) {
@@ -948,6 +1021,11 @@ fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
         .map(ies::read_triggers)
         .transpose()?
         .unwrap_or(0);
+    let quota = ie
+        .child(t::VOLUME_QUOTA)
+        .map(ies::read_volume_quota)
+        .transpose()?
+        .flatten();
     let period = match ie.child(t::MEASUREMENT_PERIOD).map(ies::read_uint).transpose()? {
         Some(seconds) if triggers & ies::report_trigger::PERIO != 0 && seconds > 0 => {
             Some(std::time::Duration::from_secs(seconds))
@@ -962,6 +1040,10 @@ fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
             seqn: 0,
             reported: Usage::default(),
             since: ies::ntp_now(),
+            quota,
+            quota_base: 0,
+            exhausted: false,
+            quota_hit: false,
         },
     ))
 }
