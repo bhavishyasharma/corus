@@ -468,3 +468,39 @@ async fn pcc_rules_in_decisions_and_their_removal() {
     assert_eq!(changes["qosDecs"]["qos-voice"], Value::Null);
     assert_eq!(changes["pccRules"]["web"]["pccRuleId"], "web");
 }
+
+#[tokio::test]
+async fn ue_policy_association_needs_its_mandatory_ies() {
+    let (root, pcf, _stop) = start("").await;
+    let client = SbiClient::new().unwrap();
+    let url = format!("{root}/npcf-ue-policy-control/v1/policies");
+    let Err(ClientError::Problem(p)) = client
+        .post::<_, Value>(
+            &url,
+            &json!({ "notificationUri": "http://127.0.0.1:1/n", "suppFeat": "0" }),
+        )
+        .await
+    else {
+        panic!("expected an error")
+    };
+    assert_eq!(p.status, StatusCode::BAD_REQUEST);
+    assert_eq!(p.cause(), Some("MANDATORY_IE_MISSING"));
+    // Without a UDR, an AMF or URSP rules there is nothing to send, but the
+    // association is made.
+    let request = json!({
+        "notificationUri": "http://127.0.0.1:1/n",
+        "suppFeat": "0",
+        "supi": "imsi-001010000000001",
+        "servingPlmn": { "mcc": "001", "mnc": "01" },
+    });
+    let created = client.post::<_, Value>(&url, &request).await.unwrap();
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(created.body.unwrap()["suppFeat"], "0");
+    assert_eq!(pcf.ue_policies.count(), 1);
+    let location = created.headers[header::LOCATION].to_str().unwrap().to_string();
+    assert_eq!(
+        client.delete::<Value>(&location).await.unwrap().status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(pcf.ue_policies.count(), 0);
+}

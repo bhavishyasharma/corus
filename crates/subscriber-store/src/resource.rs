@@ -9,10 +9,11 @@ pub const SMF_SELECTION_DATA: &str = "smf-selection-subscription-data";
 pub const SM_DATA: &str = "sm-data";
 pub const POLICY_AM_DATA: &str = "policy-am-data";
 pub const POLICY_SM_DATA: &str = "policy-sm-data";
+pub const POLICY_UE_POLICY_SET: &str = "policy-ue-policy-set";
 
 use corus_sbi_models::{
     AmPolicyData, AuthenticationSubscription, SessionManagementSubscriptionData, SmPolicyData,
-    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
+    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData, UePolicySet,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -25,6 +26,7 @@ pub const SERVED: &[&str] = &[
     SM_DATA,
     POLICY_AM_DATA,
     POLICY_SM_DATA,
+    POLICY_UE_POLICY_SET,
 ];
 
 /// Check a document against the model this build of corus reads it with.
@@ -41,6 +43,7 @@ pub fn check(resource: &str, doc: &Value) -> Option<Result<(), String>> {
         SM_DATA => fits::<Vec<SessionManagementSubscriptionData>>(doc),
         POLICY_AM_DATA => fits::<AmPolicyData>(doc),
         POLICY_SM_DATA => fits::<SmPolicyData>(doc),
+        POLICY_UE_POLICY_SET => fits::<UePolicySet>(doc),
         _ => return None,
     })
 }

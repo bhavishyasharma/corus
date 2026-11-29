@@ -64,7 +64,10 @@ and, by network-requested PDU session modification, the UE and gNB; TS
 flows QoS of their own: the SMF binds each rule's QoS data to a QoS flow
 and gives the UE QoS rules with packet filters, the gNB the flow (with its
 GBR information), and the UPF PDRs with SDF filters and a QER per flow;
-rules added or removed by a policy update follow the same modification. Without a PCF the SMF and AMF apply the
+rules added or removed by a policy update follow the same modification.
+The PCF also sends each UE its URSP rules (TS 23.503 §6.6.2), which
+route its traffic to slices and DNNs: a MANAGE UE POLICY COMMAND (TS
+24.501 Annex D) carried by the AMF, whose answer the AMF passes back. Without a PCF the SMF and AMF apply the
 subscription as is. The UPF reports each session's
 traffic to the SMF (a volume URR, periodically and when the session ends)
 and enforces its Session-AMBR (the QER's MBR).

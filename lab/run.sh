@@ -144,6 +144,7 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/pcf.log" | grep -q "AM policy update notified" && strip "$RUN/pcf.log" | grep -q "SM policy update notified" \
    && strip "$RUN/amf.log" | grep -q "UE context modified" && strip "$RUN/smf.log" | grep -q "SM policy updated by the PCF" \
    && strip "$RUN/upf.log" | grep -q "QoS flows installed filters=1" && strip "$RUN/upf.log" | grep -q "QoS flows installed filters=0" \
+   && strip "$RUN/pcf.log" | grep -q "UE policy sent" && strip "$RUN/amf.log" | grep -q "UE policy sent to the UE" \
    && strip "$RUN/amf.log" | grep -q "registration updated" && strip "$RUN/amf.log" | grep -q "paging" \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then

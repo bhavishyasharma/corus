@@ -287,6 +287,7 @@ async fn policy_data() {
 
         let am = get("am-data").await;
         assert_eq!(am, json!({ "subscCats": ["gold"] }), "{name}");
+        assert_eq!(get("ue-policy-set").await, json!({ "subscCats": ["gold"] }), "{name}");
 
         let all = get("sm-data").await;
         assert_eq!(all["smPolicySnssaiData"].as_object().unwrap().len(), 2, "{name}");

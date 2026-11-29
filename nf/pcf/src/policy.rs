@@ -205,6 +205,91 @@ pub fn session(config: &Config, request: &SessionRequest) -> SessionDecision {
     }
 }
 
+/// The URSP rules for a UE with `categories` (TS 24.526 §5.2), in their
+/// order in the configuration. The configuration was checked on load.
+pub fn ursp(config: &Config, categories: &[String]) -> Vec<corus_nas::ue_policy::UrspRule> {
+    use corus_nas::types::SNssai;
+    use corus_nas::ue_policy::{Route, RouteSelection, Traffic, UrspRule};
+    config
+        .ursp_rules
+        .iter()
+        .filter(|r| has_category(r.subscriber_category.as_deref(), categories))
+        .map(|r| {
+            let mut traffic = Vec::new();
+            if let Some((os, app)) = r.app.as_deref().and_then(|a| crate::config::parse_app(a).ok()) {
+                traffic.push(Traffic::OsAppId { os, app });
+            }
+            if let Some(dnn) = &r.dnn {
+                traffic.push(Traffic::Dnn(dnn.clone()));
+            }
+            if let Some(f) = r
+                .flow
+                .as_deref()
+                .and_then(|f| f.parse::<corus_types::flow::FlowDescription>().ok())
+            {
+                if let Some((addr, len)) = f.remote {
+                    let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
+                    traffic.push(Traffic::Ipv4Remote {
+                        address: addr.octets(),
+                        mask: mask.to_be_bytes(),
+                    });
+                }
+                if let Some(p) = f.protocol {
+                    traffic.push(Traffic::Protocol(p));
+                }
+                match f.remote_ports {
+                    Some((l, h)) if l == h => traffic.push(Traffic::RemotePort(l)),
+                    Some((l, h)) => traffic.push(Traffic::RemotePortRange(l, h)),
+                    None => {}
+                }
+            }
+            if traffic.is_empty() {
+                traffic.push(Traffic::MatchAll);
+            }
+            let routes = r
+                .routes
+                .iter()
+                .map(|route| {
+                    let mut components = Vec::new();
+                    if let Some(sst) = route.sst {
+                        let sd = route
+                            .sd
+                            .as_deref()
+                            .and_then(|sd| u32::from_str_radix(sd, 16).ok())
+                            .map(|sd| {
+                                let [_, a, b, c] = sd.to_be_bytes();
+                                [a, b, c]
+                            });
+                        components.push(Route::Snssai(SNssai::new(sst, sd)));
+                    }
+                    if let Some(dnn) = &route.dnn {
+                        components.push(Route::Dnn(dnn.clone()));
+                    }
+                    if let Some(m) = route.ssc_mode {
+                        components.push(Route::SscMode(m));
+                    }
+                    if let Some(t) = route
+                        .pdu_session_type
+                        .as_deref()
+                        .and_then(crate::config::pdu_session_type)
+                    {
+                        components.push(Route::PduSessionType(t));
+                    }
+                    RouteSelection {
+                        precedence: route.precedence,
+                        components,
+                    }
+                })
+                .collect();
+            UrspRule {
+                precedence: r.precedence,
+                traffic,
+                routes,
+            }
+        })
+        .collect()
+}
+
 /// The access and mobility policy for a UE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AmDecision {
@@ -380,6 +465,53 @@ mod tests {
             ["voice", "web"]
         );
         assert_eq!(d.pcc[0].gbr.unwrap().downlink, 64_000);
+    }
+
+    #[test]
+    fn ursp_for_categories() {
+        use corus_nas::ue_policy::{Route, Traffic};
+        let c = config(
+            r#"
+            [[ursp-rules]]
+            precedence = 1
+            subscriber-category = "gold"
+            flow = "permit out 17 from 10.201.0.0/24 5000-5010 to assigned"
+            [[ursp-rules.routes]]
+            precedence = 1
+            sst = 1
+            sd = "000001"
+            [[ursp-rules]]
+            precedence = 255
+            [[ursp-rules.routes]]
+            precedence = 1
+            dnn = "internet"
+            pdu-session-type = "IPV4"
+            "#,
+        );
+        let all = ursp(&c, &[]);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].traffic, [Traffic::MatchAll]);
+        assert_eq!(
+            all[0].routes[0].components,
+            [Route::Dnn("internet".into()), Route::PduSessionType(1)]
+        );
+        let gold = ursp(&c, &["gold".into()]);
+        assert_eq!(gold.len(), 2);
+        assert_eq!(
+            gold[0].traffic,
+            [
+                Traffic::Ipv4Remote {
+                    address: [10, 201, 0, 0],
+                    mask: [255, 255, 255, 0]
+                },
+                Traffic::Protocol(17),
+                Traffic::RemotePortRange(5000, 5010),
+            ]
+        );
+        assert_eq!(
+            gold[0].routes[0].components,
+            [Route::Snssai(corus_nas::types::SNssai::new(1, Some([0, 0, 1])))]
+        );
     }
 
     #[test]

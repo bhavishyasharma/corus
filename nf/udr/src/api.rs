@@ -13,14 +13,15 @@ use corus_sbi::{Cause, Json, SbiError, apply_patch};
 use corus_sbi_models::{
     AmPolicyData, AuthEvent, AuthenticationSubscription, PatchItem, SessionManagementSubscriptionData, SmPolicyData,
     Snssai, SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
+    UePolicySet,
 };
 use http::StatusCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use corus_subscriber_store::resource::{
-    AM_DATA, AUTHENTICATION_STATUS, AUTHENTICATION_SUBSCRIPTION, POLICY_AM_DATA, POLICY_SM_DATA, SM_DATA,
-    SMF_SELECTION_DATA,
+    AM_DATA, AUTHENTICATION_STATUS, AUTHENTICATION_SUBSCRIPTION, POLICY_AM_DATA, POLICY_SM_DATA, POLICY_UE_POLICY_SET,
+    SM_DATA, SMF_SELECTION_DATA,
 };
 use corus_subscriber_store::{Key, SubscriberStore};
 
@@ -67,6 +68,10 @@ pub fn router(store: SubscriberStore) -> Router {
             &format!("{BASE_PATH}/policy-data/ues/{{ueId}}/sm-data"),
             get(get_sm_policy_data),
         )
+        .route(
+            &format!("{BASE_PATH}/policy-data/ues/{{ueId}}/ue-policy-set"),
+            get(get_ue_policy_set),
+        )
         .with_state(store)
 }
 
@@ -99,6 +104,14 @@ async fn get_am_policy_data(
     Path(ue_id): Path<String>,
 ) -> Result<Json<AmPolicyData>, SbiError> {
     read(&store, &Key::new(ue_id, POLICY_AM_DATA)).await.map(Json)
+}
+
+/// `ReadUEPolicySet` (TS 29.519 §5.2.5).
+async fn get_ue_policy_set(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+) -> Result<Json<UePolicySet>, SbiError> {
+    read(&store, &Key::new(ue_id, POLICY_UE_POLICY_SET)).await.map(Json)
 }
 
 /// `ReadSessionManagementPolicyData` (TS 29.519 §5.2.6): the UE's SM policy

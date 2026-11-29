@@ -640,6 +640,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "corus-nas",
  "corus-nrf",
  "corus-sbi",
  "corus-types",

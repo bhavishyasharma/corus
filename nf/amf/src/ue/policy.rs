@@ -3,7 +3,16 @@
 //! AM policy association for the UE and applies the authorised UE-AMBR and
 //! RFSP index; the association ends with the UE's context. Without a PCF
 //! the subscription applies as is.
+//!
+//! UE policy (Npcf_UEPolicyControl, TS 29.525; TS 23.502 §4.2.4.3): the
+//! AMF opens a UE policy association too. The PCF sends the UE its policy
+//! through the AMF (N1N2 message transfer, class UPDP), which the AMF puts
+//! in DL NAS TRANSPORT once the UE is reachable; the UE's answer goes back
+//! to the PCF (N1 message notification).
 
+use corus_nas::gmm::{GmmBody, GmmMessage, payload_container_type};
+use corus_nas::security::header_type;
+use corus_sbi::multipart::{NAS, Part};
 use serde_json::{Value, json};
 
 use super::Ue;
@@ -41,7 +50,7 @@ impl Ue {
             return;
         }
         let Some(supi) = self.supi.clone() else { return };
-        let Some(root) = self.amf.pcf_api_root().await else {
+        let Some(root) = self.amf.pcf_api_root("npcf-am-policy-control").await else {
             return;
         };
         let plmn = self.amf.config.guami.plmn();
@@ -116,6 +125,90 @@ impl Ue {
             update.ue_ambr,
         );
         self.send_ngap(&pdu).await
+    }
+
+    /// Open the UE's UE policy association, if there is a PCF and there is
+    /// none yet (TS 29.525 §4.2.2).
+    pub(super) async fn create_ue_policy(&mut self) {
+        if self.ue_policy.is_some() {
+            return;
+        }
+        let Some(supi) = self.supi.clone() else { return };
+        let Some(root) = self.amf.pcf_api_root("npcf-ue-policy-control").await else {
+            return;
+        };
+        let plmn = self.amf.config.guami.plmn();
+        let request = json!({
+            "notificationUri": format!("{}/namf-callback/v1/ue-policy/{supi}", self.amf.sbi_api_root()),
+            "supi": supi,
+            "accessType": "3GPP_ACCESS",
+            "ratType": "NR",
+            "servingPlmn": { "mcc": plmn.mcc, "mnc": plmn.mnc },
+            "suppFeat": "0",
+        });
+        let url = format!("{root}/npcf-ue-policy-control/v1/policies");
+        match self.amf.client.post::<_, Value>(&url, &request).await {
+            Ok(response) => {
+                self.ue_policy = response
+                    .headers
+                    .get(http::header::LOCATION)
+                    .and_then(|l| l.to_str().ok())
+                    .map(str::to_string);
+                tracing::info!(%supi, uri = ?self.ue_policy, "UE policy association created");
+            }
+            Err(e) => tracing::warn!(%supi, error = %e, "UE policy association failed"),
+        }
+    }
+
+    /// Delete the UE's UE policy association (TS 29.525 §4.2.4).
+    pub(super) async fn delete_ue_policy(&mut self) {
+        let Some(uri) = self.ue_policy.take() else { return };
+        if let Err(e) = self.amf.client.delete::<Value>(&uri).await {
+            tracing::warn!(%uri, error = %e, "deleting the UE policy association failed");
+        }
+    }
+
+    /// Send the UE the UE policy containers the PCF sent for it: DL NAS
+    /// TRANSPORT, payload container type UE policy container.
+    pub(super) async fn send_ue_policy(&mut self) -> super::Step<()> {
+        for container in std::mem::take(&mut self.ue_policy_pending) {
+            let dl = GmmMessage::new(GmmBody::DlNasTransport {
+                payload_container_type: payload_container_type::UE_POLICY,
+                payload_container: container,
+            });
+            let nas = self.protect(
+                header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+                &dl.encode().expect("encodes"),
+            )?;
+            tracing::info!(supi = ?self.supi, "UE policy sent to the UE");
+            self.send_nas(nas).await?;
+        }
+        Ok(())
+    }
+
+    /// A UE policy container from the UE (UL NAS TRANSPORT): to the NF
+    /// subscribed to the UE's UE policy messages, the PCF (N1 message
+    /// notification, TS 29.518 §5.2.2.3.5); with none, it is returned.
+    pub(super) async fn ue_policy_from_ue(&mut self, payload: Vec<u8>) -> super::Step<()> {
+        let subscription = self.supi.as_deref().and_then(|s| self.amf.n1_subscription(s));
+        let Some((id, uri)) = subscription else {
+            return self.not_forwarded(payload_container_type::UE_POLICY, payload).await;
+        };
+        let data = json!({
+            "n1NotifySubscriptionId": id,
+            "n1MessageContainer": { "n1MessageClass": "UPDP", "n1MessageContent": { "contentId": "n1" } },
+        });
+        let parts = [Part::new("n1", NAS, payload)];
+        match self
+            .amf
+            .client
+            .send_multipart::<_, Value>(http::Method::POST, &uri, &data, &parts)
+            .await
+        {
+            Ok(_) => tracing::info!(supi = ?self.supi, "UE policy message from the UE notified"),
+            Err(e) => tracing::warn!(supi = ?self.supi, %uri, error = %e, "N1 message notification failed"),
+        }
+        Ok(())
     }
 
     /// Delete the UE's AM policy association (TS 29.507 §4.2.4).

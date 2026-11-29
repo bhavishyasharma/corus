@@ -6,7 +6,7 @@
 
 use corus_sbi_models::{
     AmPolicyData, AuthenticationSubscription, SessionManagementSubscriptionData, SmPolicyData,
-    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
+    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData, UePolicySet,
 };
 use serde_json::{Value, json};
 
@@ -171,8 +171,8 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
 }
 
 /// Create or replace a subscriber's policy data (TS 29.519): the
-/// subscriber categories, for access and mobility and for each slice and
-/// DNN, which the PCF's rules can match.
+/// subscriber categories, for access and mobility, for UE policy, and for
+/// each slice and DNN, which the PCF's rules can match.
 pub async fn set_policy(
     store: &SubscriberStore,
     supi: &str,
@@ -203,10 +203,15 @@ pub async fn set_policy(
             })
             .collect::<serde_json::Map<_, _>>(),
     });
+    let ue = json!({ "subscCats": categories });
     serde_json::from_value::<AmPolicyData>(am.clone()).map_err(|e| anyhow::anyhow!("AM policy data: {e}"))?;
+    serde_json::from_value::<UePolicySet>(ue.clone()).map_err(|e| anyhow::anyhow!("UE policy set: {e}"))?;
     serde_json::from_value::<SmPolicyData>(sm.clone()).map_err(|e| anyhow::anyhow!("SM policy data: {e}"))?;
     store.put(&Key::new(supi, crate::resource::POLICY_AM_DATA), am).await?;
     store.put(&Key::new(supi, crate::resource::POLICY_SM_DATA), sm).await?;
+    store
+        .put(&Key::new(supi, crate::resource::POLICY_UE_POLICY_SET), ue)
+        .await?;
     Ok(())
 }
 
@@ -225,6 +230,7 @@ pub async fn show_all(store: &SubscriberStore, supi: &str) -> anyhow::Result<ser
         crate::resource::SM_DATA,
         crate::resource::POLICY_AM_DATA,
         crate::resource::POLICY_SM_DATA,
+        crate::resource::POLICY_UE_POLICY_SET,
     ] {
         if let Some(doc) = store.get(&Key::new(supi, resource)).await? {
             out.insert(resource.to_string(), doc);
@@ -281,6 +287,7 @@ mod tests {
         let dnn = &all["policy-sm-data"]["smPolicySnssaiData"]["01-000001"];
         assert_eq!(dnn["snssai"], json!({ "sst": 1, "sd": "000001" }));
         assert_eq!(dnn["smPolicyDnnData"]["internet"]["subscCats"], json!(["gold"]));
+        assert_eq!(all["policy-ue-policy-set"]["subscCats"], json!(["gold"]));
     }
 
     #[tokio::test]

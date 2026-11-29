@@ -20,6 +20,7 @@ anyhow.workspace = true
 axum.workspace = true
 corus-sbi.workspace = true
 corus-types = { path = "../../crates/types" }
+corus-nas = { path = "../../crates/nas" }
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true

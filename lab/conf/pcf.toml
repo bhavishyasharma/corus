@@ -29,3 +29,13 @@ rfsp = 1
 
 [[am-policies]]
 rfsp = 2
+
+# URSP: all of the UE's traffic goes in an IPv4 PDU session for "internet".
+# The PCF sends it to the UE through the AMF (UERANSIM ignores it).
+[[ursp-rules]]
+precedence = 255
+
+[[ursp-rules.routes]]
+precedence = 1
+dnn = "internet"
+pdu-session-type = "IPV4"

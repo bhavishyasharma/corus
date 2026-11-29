@@ -19,7 +19,7 @@ use axum::routing::{get, post};
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::PolicyDataSubscription;
 use corus_subscriber_store::Key;
-use corus_subscriber_store::resource::{POLICY_AM_DATA, POLICY_SM_DATA};
+use corus_subscriber_store::resource::{POLICY_AM_DATA, POLICY_SM_DATA, POLICY_UE_POLICY_SET};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -140,6 +140,7 @@ fn policy_resource(resource: &str) -> Option<(&'static str, &'static str)> {
     match resource {
         POLICY_AM_DATA => Some(("am-data", "amPolicyData")),
         POLICY_SM_DATA => Some(("sm-data", "smPolicyData")),
+        POLICY_UE_POLICY_SET => Some(("ue-policy-set", "uePolicySet")),
         _ => None,
     }
 }

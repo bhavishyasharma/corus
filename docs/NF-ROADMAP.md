@@ -12,7 +12,7 @@ When an NF lands, move it to "Done" with the commit, and update
 
 | # | NF | Specs | Status |
 |---|----|-------|--------|
-| 1 | PCF | TS 23.503, 29.512, 29.507, 29.519 | SM and AM policy, UDR policy data, update notifications and PCC rules done; UE policy next |
+| 1 | PCF | TS 23.503, 29.512, 29.507, 29.525, 29.519 | Done |
 | 2 | NSSF | TS 29.531 | |
 | 3 | CHF | TS 32.290, 32.291 | |
 | 4 | SMSF | TS 23.502 §4.13, 29.540 | |
@@ -45,7 +45,7 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Services:** Npcf_SMPolicyControl (SM policy for each PDU session: the
   authorised Session-AMBR, default QoS and PCC rules) and
   Npcf_AMPolicyControl (access and mobility policy: service area
-  restrictions, RFSP). Npcf_UEPolicyControl (URSP) later.
+  restrictions, RFSP) and Npcf_UEPolicyControl (URSP).
 - **Data:** policy data from the UDR (Nudr_DR policy-data, TS 29.519).
 - **Changes elsewhere:** the SMF asks the PCF for each session's policy
   instead of using the subscription as is; the AMF opens an AM policy
@@ -69,11 +69,19 @@ When an NF lands, move it to "Done" with the commit, and update
   each (NAS QoS rules and flow descriptions, N2 QoS flows, PFCP SDF-filter
   PDRs and QERs) and adds and removes them on policy updates; the UPF
   marks downlink packets with their flow's QFI and polices flow MBRs.
-- **Next:** Npcf_UEPolicyControl (URSP). Limits for now: flow descriptions
-  with one remote address (or any), a protocol and one remote port; the
-  UPF matches the most specific filter, not by precedence; GBR is not
-  guaranteed. The UDR keeps policy data subscriptions in memory; durable
-  ones later.
+  UE policy: the AMF opens a UE policy association at registration; the
+  PCF sends the UE its `[[ursp-rules]]` (traffic by DNN, application or
+  flow, routed to a slice, DNN, SSC mode and PDU session type) in one UE
+  policy section, in a MANAGE UE POLICY COMMAND through the AMF (N1N2
+  transfer of class UPDP, held for an idle UE until it is back), and takes
+  the UE's answer from the AMF (N1 message notification). The rules follow
+  the subscriber categories in the UE's UE policy set in the UDR.
+- **Limits:** flow descriptions with one remote address (or any), a
+  protocol and one remote port; the UPF matches the most specific filter,
+  not by precedence; GBR is not guaranteed. The UDR keeps policy data
+  subscriptions in memory. A UE policy command the UE does not answer is
+  not resent (only changed rules are). UERANSIM ignores UE policy and PDU
+  session modification, so those are tested in process.
 
 ### 2. NSSF: Network Slice Selection Function
 
@@ -216,4 +224,5 @@ When an NF lands, move it to "Done" with the commit, and update
 
 ## Done
 
-None yet.
+- **PCF** (#1): SM, AM and UE policy control, policy data from the UDR,
+  update notifications, PCC rules and URSP. See its section above.

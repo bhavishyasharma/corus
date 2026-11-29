@@ -79,6 +79,7 @@ pub mod iei {
 pub mod payload_container_type {
     pub const N1_SM: u8 = 0x01;
     pub const SMS: u8 = 0x02;
+    pub const UE_POLICY: u8 = 0x05;
 }
 
 /// The 5GS registration type (TS 24.501 §9.11.3.7).

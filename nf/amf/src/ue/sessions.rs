@@ -30,6 +30,8 @@ pub struct N1N2 {
     /// The NGAP IE type (such as `PDU_RES_SETUP_REQ`) and its octets.
     pub n2: Option<(String, Vec<u8>)>,
     pub s_nssai: Option<SNssai>,
+    /// UE policy (N1 message class UPDP), for no PDU session.
+    pub ue_policy: bool,
     /// Told whether the UE is reachable now (`true`), or being paged.
     pub reply: Option<tokio::sync::oneshot::Sender<bool>>,
 }
@@ -40,6 +42,9 @@ const INITIAL_REQUEST: u8 = 1;
 impl Ue {
     /// UL NAS TRANSPORT (TS 24.501 §5.4.5.2): 5GSM to the SMF.
     pub(super) async fn ul_nas_transport(&mut self, ies: Ies, kind: u8, payload: Vec<u8>) -> Step<()> {
+        if kind == payload_container_type::UE_POLICY {
+            return self.ue_policy_from_ue(payload).await;
+        }
         if kind != payload_container_type::N1_SM {
             return self.not_forwarded(kind, payload).await;
         }
@@ -184,6 +189,7 @@ impl Ue {
                 n1,
                 n2,
                 s_nssai: Some(session.s_nssai),
+                ue_policy: false,
                 reply: None,
             })
             .await?;

@@ -19,6 +19,8 @@ pub struct Config {
     pub nrf: Option<NrfConfig>,
     /// Where to read policy data.
     pub udr: UdrConfig,
+    /// Where to send UE policy.
+    pub amf: AmfConfig,
     /// What a session gets when neither the subscription nor a rule says.
     pub defaults: Defaults,
     /// Session management policy rules: the first that matches a PDU
@@ -30,6 +32,77 @@ pub struct Config {
     /// PCC rules (TS 23.503 §6.3): QoS for service data flows. Every rule
     /// that matches a PDU session applies to it.
     pub pcc_rules: Vec<PccRuleConfig>,
+    /// URSP rules (TS 23.503 §6.6.2): which PDU session the UE puts its
+    /// traffic in. Every rule that matches a UE goes to it, in one UE
+    /// policy section.
+    pub ursp_rules: Vec<UrspRuleConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AmfConfig {
+    /// A fixed AMF apiRoot. If unset, the AMF is discovered through the
+    /// NRF.
+    pub api_root: Option<String>,
+}
+
+/// A URSP rule: the traffic it covers (all set fields must match; none set
+/// is all traffic) and where that traffic goes.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UrspRuleConfig {
+    /// 0 (first) to 255.
+    pub precedence: u8,
+    /// A subscriber category the UE has (`subscCats` in its UE policy
+    /// set); unset for every UE.
+    pub subscriber_category: Option<String>,
+    /// Traffic for this DNN.
+    pub dnn: Option<String>,
+    /// An application: `<OS UUID>/<OS App Id>`.
+    pub app: Option<String>,
+    /// A flow description (one remote address, a protocol, remote ports).
+    pub flow: Option<String>,
+    /// Route selection descriptors, in their order of precedence.
+    pub routes: Vec<RouteConfig>,
+}
+
+/// A route selection descriptor: the PDU session for the traffic. Unset
+/// fields leave the choice to the UE.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RouteConfig {
+    pub precedence: u8,
+    pub sst: Option<u8>,
+    /// Slice differentiator, six hex digits.
+    pub sd: Option<String>,
+    pub dnn: Option<String>,
+    /// 1 to 3.
+    pub ssc_mode: Option<u8>,
+    /// `IPV4`, `IPV6` or `IPV4V6`.
+    pub pdu_session_type: Option<String>,
+}
+
+/// An `<OS UUID>/<OS App Id>` application.
+pub fn parse_app(s: &str) -> anyhow::Result<([u8; 16], String)> {
+    let (os, app) = s
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("{s:?} is not <OS UUID>/<OS App Id>"))?;
+    let os = uuid::Uuid::parse_str(os).map_err(|e| anyhow::anyhow!("{s:?}: OS Id: {e}"))?;
+    anyhow::ensure!(
+        !app.is_empty() && app.len() <= 255,
+        "{s:?}: the OS App Id must be 1 to 255 octets"
+    );
+    Ok((*os.as_bytes(), app.to_string()))
+}
+
+/// A PDU session type's value (TS 24.501 §9.11.4.11).
+pub fn pdu_session_type(s: &str) -> Option<u8> {
+    match s {
+        "IPV4" => Some(1),
+        "IPV6" => Some(2),
+        "IPV4V6" => Some(3),
+        _ => None,
+    }
 }
 
 /// A PCC rule: which sessions get it, the service data flows it covers,
@@ -232,6 +305,47 @@ impl Config {
                 );
             }
         }
+        for (i, r) in self.ursp_rules.iter().enumerate() {
+            let at = format!("ursp-rules[{i}]");
+            if let Some(app) = &r.app {
+                parse_app(app).map_err(|e| anyhow::anyhow!("{at}.app: {e}"))?;
+            }
+            if let Some(f) = &r.flow {
+                let flow: corus_types::flow::FlowDescription =
+                    f.parse().map_err(|e| anyhow::anyhow!("{at}.flow: {e}"))?;
+                anyhow::ensure!(
+                    flow.local_ports.is_none() && matches!(flow.local, corus_types::flow::Local::Assigned),
+                    "{at}.flow: a URSP flow is to the UE (assigned), without UE ports"
+                );
+            }
+            anyhow::ensure!(!r.routes.is_empty(), "{at} has no routes");
+            for (j, route) in r.routes.iter().enumerate() {
+                let at = format!("{at}.routes[{j}]");
+                anyhow::ensure!(
+                    route.sst.is_some()
+                        || route.dnn.is_some()
+                        || route.ssc_mode.is_some()
+                        || route.pdu_session_type.is_some(),
+                    "{at} says nothing: set sst, dnn, ssc-mode or pdu-session-type"
+                );
+                anyhow::ensure!(route.sd.is_none() || route.sst.is_some(), "{at}: sd needs sst");
+                if let Some(sd) = &route.sd {
+                    anyhow::ensure!(
+                        sd.len() == 6 && sd.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "{at}.sd must be six hex digits"
+                    );
+                }
+                if let Some(m) = route.ssc_mode {
+                    anyhow::ensure!((1..=3).contains(&m), "{at}.ssc-mode must be 1 to 3");
+                }
+                if let Some(t) = &route.pdu_session_type {
+                    anyhow::ensure!(
+                        pdu_session_type(t).is_some(),
+                        "{at}.pdu-session-type must be IPV4, IPV6 or IPV4V6"
+                    );
+                }
+            }
+        }
         for (i, am) in self.am_policies.iter().enumerate() {
             for v in [&am.max_ue_ambr_uplink, &am.max_ue_ambr_downlink].into_iter().flatten() {
                 rate(&format!("am-policies[{i}]"), v)?;
@@ -271,6 +385,38 @@ mod tests {
         assert!(Config::from_toml("[[sm-policies]]\nmax-session-ambr-uplink = \"fast\"").is_err());
         assert!(Config::from_toml("[[sm-policies]]\narp-priority = 16").is_err());
         assert!(Config::from_toml("[[am-policies]]\nrfsp = 0").is_err());
+    }
+
+    #[test]
+    fn ursp_rules() {
+        let ims = r#"
+            [[ursp-rules]]
+            precedence = 1
+            dnn = "ims"
+            [[ursp-rules.routes]]
+            precedence = 1
+            sst = 1
+            sd = "000001"
+            dnn = "ims"
+            ssc-mode = 1
+            pdu-session-type = "IPV4"
+            "#;
+        let c = Config::from_toml(ims).unwrap();
+        assert_eq!(c.ursp_rules[0].routes[0].sd.as_deref(), Some("000001"));
+        let app = "[[ursp-rules]]\nprecedence = 2\napp = \"97a498e3-fc92-5c94-8986-0333d06e4e47/com.example.game\"\n[[ursp-rules.routes]]\nprecedence = 1\ndnn = \"internet\"";
+        assert!(Config::from_toml(app).is_ok());
+        for bad in [
+            ims.replace("ssc-mode = 1", "ssc-mode = 4"),
+            ims.replace("\"IPV4\"", "\"ETHERNET\""),
+            ims.replace("sst = 1\n", ""),
+            app.replace("97a498e3", "nope"),
+            "[[ursp-rules]]\nprecedence = 1".into(),
+            "[[ursp-rules]]\nprecedence = 1\n[[ursp-rules.routes]]\nprecedence = 1".into(),
+            "[[ursp-rules]]\nflow = \"permit out 17 from any to assigned 5000\"\n[[ursp-rules.routes]]\ndnn = \"a\""
+                .into(),
+        ] {
+            assert!(Config::from_toml(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

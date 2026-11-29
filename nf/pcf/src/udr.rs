@@ -103,6 +103,12 @@ impl UdrClient {
         self.categories(supi, "am-data", |doc| doc["subscCats"].clone()).await
     }
 
+    /// `ReadUEPolicySet`: the UE's subscriber categories for UE policy.
+    pub async fn ue_categories(&self, supi: &str) -> Vec<String> {
+        self.categories(supi, "ue-policy-set", |doc| doc["subscCats"].clone())
+            .await
+    }
+
     /// `ReadSessionManagementPolicyData` for one slice and DNN: the UE's
     /// subscriber categories there.
     pub async fn sm_categories(&self, supi: &str, sst: u8, sd: Option<&str>, dnn: &str) -> Vec<String> {

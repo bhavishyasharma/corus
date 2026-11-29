@@ -103,6 +103,9 @@ pub struct Amf {
     tmsis: Mutex<HashMap<u32, mpsc::Sender<UeEvent>>>,
     /// The address the SBI is served on (as advertised), once it is.
     sbi_addr: std::sync::OnceLock<std::net::SocketAddr>,
+    /// Subscriptions to UE policy (UPDP) N1 messages, by UE context ID:
+    /// the subscription ID and where to notify (TS 29.518 §5.2.2.3.3).
+    n1_subscriptions: Mutex<HashMap<String, (String, String)>>,
 }
 
 /// An authentication started at the AUSF (TS 29.509 §5.2.2.2.2).
@@ -147,6 +150,7 @@ impl Amf {
             supis: Mutex::default(),
             tmsis: Mutex::default(),
             sbi_addr: std::sync::OnceLock::new(),
+            n1_subscriptions: Mutex::default(),
             gnbs: Mutex::default(),
         }))
     }
@@ -248,6 +252,37 @@ impl Amf {
         }
     }
 
+    /// Subscribe `uri` to the UE's UE policy N1 messages; the subscription
+    /// ID. A new subscription replaces the UE's previous one.
+    fn subscribe_n1(&self, ue_context_id: &str, uri: &str) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.n1_subscriptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ue_context_id.to_string(), (id.clone(), uri.to_string()));
+        id
+    }
+
+    /// End a UE's N1 message subscription; whether there was one.
+    fn unsubscribe_n1(&self, ue_context_id: &str, id: &str) -> bool {
+        let mut subscriptions = self.n1_subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+        if subscriptions.get(ue_context_id).is_some_and(|(s, _)| s == id) {
+            subscriptions.remove(ue_context_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The UE's UE policy N1 message subscription: its ID and URI.
+    fn n1_subscription(&self, ue_context_id: &str) -> Option<(String, String)> {
+        self.n1_subscriptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ue_context_id)
+            .cloned()
+    }
+
     fn ue_by_supi(&self, supi: &str) -> Option<mpsc::Sender<UeEvent>> {
         self.supis.lock().unwrap_or_else(|e| e.into_inner()).get(supi).cloned()
     }
@@ -290,18 +325,13 @@ impl Amf {
             .context("no SMF found through the NRF")
     }
 
-    /// The PCF to use: configured, or else discovered through the NRF.
-    /// `None` if there is none.
-    async fn pcf_api_root(&self) -> Option<String> {
+    /// The PCF to use for `service`: configured, or else discovered through
+    /// the NRF. `None` if there is none.
+    async fn pcf_api_root(&self, service: &str) -> Option<String> {
         if let Some(root) = &self.config.pcf.api_root {
             return Some(root.trim_end_matches('/').to_string());
         }
-        match self
-            .nrf
-            .as_ref()?
-            .discover_api_root("PCF", "AMF", "npcf-am-policy-control")
-            .await
-        {
+        match self.nrf.as_ref()?.discover_api_root("PCF", "AMF", service).await {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, "PCF discovery failed");

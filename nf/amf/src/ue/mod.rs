@@ -103,6 +103,9 @@ pub enum UeEvent {
     /// A new AM policy from the PCF; already applied when a loop of the
     /// task receives it.
     AmPolicyUpdate(AmPolicyUpdate),
+    /// UE policy from the PCF, queued for the UE when a loop of the task
+    /// receives this.
+    UePolicy,
 }
 
 /// A new N2 connection for a UE in CM-IDLE: its INITIAL UE MESSAGE.
@@ -154,6 +157,11 @@ pub(crate) struct Ue {
     subscription: Option<subscription::Subscription>,
     /// The AM policy association at the PCF, if there is one.
     am_policy: Option<policy::AmPolicy>,
+    /// The UE policy association at the PCF (its URI), if there is one.
+    ue_policy: Option<String>,
+    /// UE policy containers from the PCF not yet sent to the UE: it was
+    /// not reachable, or a procedure was under way.
+    ue_policy_pending: Vec<Vec<u8>>,
     /// The initial NAS message of a reconnection, not yet handled.
     pending_nas: Vec<u8>,
     /// A reconnection that arrived while a release was under way.
@@ -186,6 +194,8 @@ impl Ue {
             sessions: Default::default(),
             subscription: None,
             am_policy: None,
+            ue_policy: None,
+            ue_policy_pending: Vec::new(),
             pending_nas: Vec::new(),
             stashed: None,
         }
@@ -216,6 +226,7 @@ impl Ue {
         }
         self.release_sessions().await;
         self.delete_am_policy().await;
+        self.delete_ue_policy().await;
         self.amf.remove_ue(self.amf_ue_ngap_id);
         tracing::debug!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, "UE context removed");
     }
@@ -261,6 +272,7 @@ impl Ue {
             return Err(Abort::Release(cause::unspecified()));
         }
         self.create_am_policy().await;
+        self.create_ue_policy().await;
         self.accept_registration(kind).await
     }
 
@@ -547,7 +559,8 @@ impl Ue {
                     | UeEvent::HandoverNotify(_)
                     | UeEvent::HandoverCancel
                     | UeEvent::RanStatus(_)
-                    | UeEvent::AmPolicyUpdate(_),
+                    | UeEvent::AmPolicyUpdate(_)
+                    | UeEvent::UePolicy,
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -705,6 +718,7 @@ impl Ue {
     // ---- Registered ------------------------------------------------------
 
     async fn registered(&mut self) -> Step<Leave> {
+        self.send_ue_policy().await?;
         loop {
             match self.recv().await {
                 None | Some(UeEvent::Superseded) => return Err(Abort::Gone),
@@ -755,6 +769,7 @@ impl Ue {
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::AmPolicyUpdate(update)) => self.send_am_policy(update).await?,
+                Some(UeEvent::UePolicy) => self.send_ue_policy().await?,
                 Some(UeEvent::SessionSetupResponse { setup, failed }) => {
                     self.session_setup_response(setup, failed).await?;
                 }
@@ -834,6 +849,14 @@ impl Ue {
                 UeEvent::AmPolicyUpdate(update) => {
                     self.apply_am_policy(update);
                     return Some(UeEvent::AmPolicyUpdate(update));
+                }
+                // Sent once the UE is registered and reachable.
+                UeEvent::N1N2(mut transfer) if transfer.ue_policy => {
+                    if let Some(reply) = transfer.reply.take() {
+                        let _ = reply.send(true);
+                    }
+                    self.ue_policy_pending.extend(transfer.n1);
+                    return Some(UeEvent::UePolicy);
                 }
                 event => return Some(event),
             }

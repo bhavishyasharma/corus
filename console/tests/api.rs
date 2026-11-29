@@ -118,6 +118,7 @@ async fn resources_and_schemas() {
             "authentication-subscription",
             "policy-am-data",
             "policy-sm-data",
+            "policy-ue-policy-set",
             "sm-data",
             "smf-selection-subscription-data"
         ]

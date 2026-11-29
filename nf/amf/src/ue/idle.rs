@@ -198,6 +198,14 @@ impl Ue {
                         paging = Some((tokio::time::Instant::now() + T3513, PAGING_ATTEMPTS - 1));
                     }
                 }
+                // UE policy for the UE: page it; it gets the policy once
+                // it is back.
+                UeEvent::UePolicy => {
+                    if paging.is_none() {
+                        self.page();
+                        paging = Some((tokio::time::Instant::now() + T3513, PAGING_ATTEMPTS - 1));
+                    }
+                }
                 // Left over from the released connection.
                 other => tracing::debug!(event = ?std::mem::discriminant(&other), "ignored in CM-IDLE"),
             }

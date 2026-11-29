@@ -1,17 +1,20 @@
 //! The `Namf_Communication` service (TS 29.518): N1N2 message transfer
-//! (§5.2.2.3.1), which the SMF uses to reach the UE and the gNB.
+//! (§5.2.2.3.1), which the SMF uses to reach the UE and the gNB, and the
+//! PCF to send the UE its UE policy (N1 message class UPDP); and N1N2
+//! message subscriptions (§5.2.2.3.3), through which the PCF gets the UE's
+//! UE policy messages back.
 
 use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{delete, post};
 use corus_nas::types::SNssai;
 use corus_sbi::multipart::Multipart;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::N1n2MessageTransferReqData;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
 use crate::Amf;
@@ -24,6 +27,14 @@ pub fn router(amf: Arc<Amf>) -> Router {
         .route(
             &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}/n1-n2-messages"),
             post(n1n2_message_transfer),
+        )
+        .route(
+            &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}/n1-n2-messages/subscriptions"),
+            post(subscribe),
+        )
+        .route(
+            &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}/n1-n2-messages/subscriptions/{{subscriptionId}}"),
+            delete(unsubscribe),
         )
         .with_state(amf)
 }
@@ -47,6 +58,11 @@ async fn n1n2_message_transfer(
             .map(|p| p.body.clone())
     };
     let n1 = part(&data["n1MessageContainer"]["n1MessageContent"]["contentId"]);
+    let ue_policy = data["n1MessageContainer"]["n1MessageClass"] == "UPDP";
+    if ue_policy && n1.is_none() {
+        return Err(SbiError::new(Cause::MandatoryIeMissing, "no N1 message content")
+            .with_invalid_param("/n1MessageContainer/n1MessageContent", "missing"));
+    }
     let sm = &data["n2InfoContainer"]["smInfo"];
     let n2 = part(&sm["n2InfoContent"]["ngapData"]["contentId"]).map(|octets| {
         let kind = sm["n2InfoContent"]["ngapIeType"]
@@ -55,13 +71,18 @@ async fn n1n2_message_transfer(
             .to_string();
         (kind, octets)
     });
-    let pdu_session_id = data["pduSessionId"]
-        .as_u64()
-        .or_else(|| sm["pduSessionId"].as_u64())
-        .and_then(|p| u8::try_from(p).ok())
-        .ok_or_else(|| {
-            SbiError::new(Cause::MandatoryIeMissing, "no pduSessionId").with_invalid_param("/pduSessionId", "missing")
-        })?;
+    // UE policy is for no PDU session.
+    let pdu_session_id = match ue_policy {
+        true => 0,
+        false => data["pduSessionId"]
+            .as_u64()
+            .or_else(|| sm["pduSessionId"].as_u64())
+            .and_then(|p| u8::try_from(p).ok())
+            .ok_or_else(|| {
+                SbiError::new(Cause::MandatoryIeMissing, "no pduSessionId")
+                    .with_invalid_param("/pduSessionId", "missing")
+            })?,
+    };
     let s_nssai = sm["sNssai"]["sst"].as_u64().map(|sst| {
         let sd = sm["sNssai"]["sd"]
             .as_str()
@@ -82,6 +103,7 @@ async fn n1n2_message_transfer(
         n1,
         n2,
         s_nssai,
+        ue_policy,
         reply: Some(reply),
     };
     ue.send(UeEvent::N1N2(transfer)).await.map_err(|_| {
@@ -100,4 +122,55 @@ async fn n1n2_message_transfer(
     } else {
         (StatusCode::ACCEPTED, Json(json!({ "cause": "ATTEMPTING_TO_REACH_UE" }))).into_response()
     })
+}
+
+/// `POST /ue-contexts/{ueContextId}/n1-n2-messages/subscriptions` (TS
+/// 29.518 §5.2.2.3.3): subscribe to the UE's N1 messages of a class. Only
+/// UE policy (UPDP) messages are offered.
+async fn subscribe(
+    State(amf): State<Arc<Amf>>,
+    Path(ue_context_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(data): Json<Value>,
+) -> Result<Response, SbiError> {
+    let callback = data["n1NotifyCallbackUri"]
+        .as_str()
+        .filter(|_| data["n1MessageClass"] == "UPDP");
+    let Some(callback) = callback else {
+        return Err(SbiError::new(
+            Cause::MandatoryIeIncorrect,
+            "only n1MessageClass UPDP with an n1NotifyCallbackUri is supported",
+        ));
+    };
+    let id = amf.subscribe_n1(&ue_context_id, callback);
+    tracing::info!(%ue_context_id, subscription = %id, "UE policy N1 messages subscribed");
+    let authority = uri
+        .authority()
+        .map(ToString::to_string)
+        .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
+        .unwrap_or_default();
+    let location =
+        format!("http://{authority}{BASE_PATH}/ue-contexts/{ue_context_id}/n1-n2-messages/subscriptions/{id}");
+    Ok((
+        StatusCode::CREATED,
+        [(header::LOCATION, location)],
+        Json(json!({ "n1n2NotifySubscriptionId": id })),
+    )
+        .into_response())
+}
+
+/// `DELETE .../n1-n2-messages/subscriptions/{subscriptionId}`.
+async fn unsubscribe(
+    State(amf): State<Arc<Amf>>,
+    Path((ue_context_id, id)): Path<(String, String)>,
+) -> Result<StatusCode, SbiError> {
+    if amf.unsubscribe_n1(&ue_context_id, &id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "SUBSCRIPTION_NOT_FOUND".into()),
+            format!("no subscription {id}"),
+        ))
+    }
 }
