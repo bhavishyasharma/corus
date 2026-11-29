@@ -102,6 +102,21 @@ pub fn source_interface(i: u8) -> Ie {
     Ie::new(t::SOURCE_INTERFACE, vec![i & 0x0f])
 }
 
+/// 3GPP Interface Type (TS 29.244 §8.2.118): which 3GPP interface a PDI's
+/// source or a FAR's destination is. Optional, yet some UPFs (Open5GS's)
+/// only send uplink to N6 when the uplink FAR says so.
+pub fn interface_type(kind: u8) -> Ie {
+    Ie::new(t::_3GPP_INTERFACE_TYPE, vec![kind & 0x3f])
+}
+
+/// 3GPP Interface Type values (TS 29.244 Table 8.2.118-1).
+pub mod interface_type {
+    pub const N3_3GPP_ACCESS: u8 = 11;
+    pub const N3_DATA_FORWARDING: u8 = 14;
+    pub const N9: u8 = 15;
+    pub const N6: u8 = 17;
+}
+
 pub fn destination_interface(i: u8) -> Ie {
     Ie::new(t::DESTINATION_INTERFACE, vec![i & 0x0f])
 }
@@ -127,9 +142,29 @@ pub fn qfi(q: u8) -> Ie {
     Ie::new(t::QFI, vec![q & 0x3f])
 }
 
-/// Network Instance (TS 29.244 §8.2.4): an octet string, here the DNN.
+/// Network Instance (TS 29.244 §8.2.4): here the DNN, encoded as TS 23.003
+/// §9.1 encodes an APN: each dot-separated label after its length.
 pub fn network_instance(name: &str) -> Ie {
-    Ie::new(t::NETWORK_INSTANCE, name.as_bytes().to_vec())
+    let mut v = Vec::with_capacity(name.len() + 1);
+    for label in name.split('.').filter(|l| !l.is_empty()) {
+        v.push(label.len().min(63) as u8);
+        v.extend_from_slice(&label.as_bytes()[..label.len().min(63)]);
+    }
+    Ie::new(t::NETWORK_INSTANCE, v)
+}
+
+/// PDN Type (TS 29.244 §8.2.79): the type of the PDU session.
+pub fn pdn_type(kind: u8) -> Ie {
+    Ie::new(t::PDN_TYPE, vec![kind & 0x07])
+}
+
+/// PDN Type values (TS 29.244 §8.2.79).
+pub mod pdn_type {
+    pub const IPV4: u8 = 1;
+    pub const IPV6: u8 = 2;
+    pub const IPV4V6: u8 = 3;
+    pub const NON_IP: u8 = 4;
+    pub const ETHERNET: u8 = 5;
 }
 
 /// Recovery Time Stamp (TS 29.244 §8.2.65): seconds since 1900 (NTP).

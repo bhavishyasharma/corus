@@ -5,13 +5,33 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
-use oxirush_sctp::{ConnectedSocket, NotificationOrData, SendOptions, Socket, SocketToAssociation};
+use oxirush_sctp::{
+    ConnectedSocket, NotificationOrData, SackInfo, SendOptions, Socket, SocketOptions, SocketToAssociation,
+};
 use tokio::sync::mpsc;
 
 use crate::{Association, N2Out};
 
 /// The SCTP payload protocol identifier of NGAP (TS 38.412 §7).
 pub const NGAP_PPID: u32 = 60;
+
+/// Send at once and acknowledge at once. NGAP is request and response
+/// with little in flight: with Nagle-like bundling and delayed SACKs, a
+/// gNB's second message in a row (such as the uplink NAS after an INITIAL
+/// CONTEXT SETUP RESPONSE) waits for the AMF's SACK of the first, some
+/// 200 ms (`net.sctp.sack_timeout`).
+fn prompt(options: SocketOptions<'_>, what: &str) {
+    if let Err(e) = options.set_nodelay(true) {
+        tracing::warn!(error = %e, what, "setting SCTP_NODELAY failed");
+    }
+    let sack = SackInfo {
+        frequency: 1,
+        ..Default::default()
+    };
+    if let Err(e) = options.set_sack_info(sack) {
+        tracing::warn!(error = %e, what, "turning delayed SACK off failed");
+    }
+}
 
 /// Listen on `addr` and yield an [`Association`] for each gNB that connects.
 /// Returns the address bound (useful with port 0) and the associations.
@@ -22,6 +42,7 @@ pub async fn listen(addr: SocketAddr) -> anyhow::Result<(SocketAddr, mpsc::Recei
         Socket::new_v6(SocketToAssociation::OneToOne)
     }
     .context("creating an SCTP socket (is the sctp kernel module loaded?)")?;
+    prompt(socket.options(), "listener");
     socket.bind(addr).with_context(|| format!("binding SCTP {addr}"))?;
     let listener = socket.listen(16).context("listening on SCTP")?;
     let local = listener.local_addr()?;
@@ -30,6 +51,7 @@ pub async fn listen(addr: SocketAddr) -> anyhow::Result<(SocketAddr, mpsc::Recei
         loop {
             match listener.accept().await {
                 Ok((connection, peer)) => {
+                    prompt(connection.options(), "association");
                     tokio::spawn(association(Arc::new(connection), peer, tx.clone()));
                 }
                 Err(e) => {

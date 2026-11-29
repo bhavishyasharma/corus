@@ -126,6 +126,7 @@ pub async fn establish(
                 t::PDI,
                 vec![
                     ies::source_interface(interface::ACCESS),
+                    ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
                     FTeid::Choose {
                         ipv4: true,
                         ipv6: false,
@@ -191,7 +192,11 @@ pub async fn establish(
             ies::apply_action(apply_action::FORW),
             Ie::grouped(
                 t::FORWARDING_PARAMETERS,
-                vec![ies::destination_interface(interface::CORE), ies::network_instance(dnn)],
+                vec![
+                    ies::destination_interface(interface::CORE),
+                    ies::network_instance(dnn),
+                    ies::interface_type(ies::interface_type::N6),
+                ],
             ),
         ],
     );
@@ -230,6 +235,8 @@ pub async fn establish(
                     ipv6: None,
                 }
                 .to_ie(),
+                // Conditional: present for a PDU session (§7.5.2.1).
+                ies::pdn_type(ies::pdn_type::IPV4),
                 uplink_pdr,
                 downlink_pdr,
                 uplink_far,
@@ -285,6 +292,7 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: Ipv4Addr, dnn: &str, n3:
         if up {
             let mut pdi = vec![
                 ies::source_interface(interface::ACCESS),
+                ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
                 n3.to_ie(),
                 ies::network_instance(dnn),
                 UeIpAddress {

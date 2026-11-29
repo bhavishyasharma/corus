@@ -3,6 +3,7 @@
 use std::future::Future;
 
 use axum::Router;
+use axum::serve::ListenerExt;
 use http::{StatusCode, Uri};
 use tokio::net::TcpListener;
 
@@ -13,7 +14,8 @@ use crate::{Cause, SbiError};
 ///
 /// Connections may use HTTP/2 with prior knowledge (h2c), which is what SBI
 /// peers send, or HTTP/1.1 for tools like `curl` without `--http2-prior-knowledge`.
-/// Unknown paths and methods get `ProblemDetails` responses.
+/// Unknown paths and methods get `ProblemDetails` responses. Connections
+/// are TCP_NODELAY.
 pub async fn serve<F>(listener: TcpListener, router: Router, shutdown: F) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -21,6 +23,13 @@ where
     let router = router
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed);
+    // Without TCP_NODELAY, small HTTP/2 frames wait on Nagle's algorithm
+    // and the peer's delayed ACK: some 40 ms a request.
+    let listener = listener.tap_io(|tcp| {
+        if let Err(e) = tcp.set_nodelay(true) {
+            tracing::warn!(error = %e, "setting TCP_NODELAY failed");
+        }
+    });
     axum::serve(listener, router).with_graceful_shutdown(shutdown).await
 }
 

@@ -208,3 +208,20 @@ fn bad_input_is_an_error() {
     assert!(!corus_pfcp::is_request(m::SESSION_ESTABLISHMENT_RESPONSE));
     assert!(corus_pfcp::is_request(m::HEARTBEAT_REQUEST));
 }
+
+#[test]
+fn network_instance_pdn_type_and_interface_type_encodings() {
+    // A DNN as TS 23.003 encodes an APN: labels after their lengths (what
+    // other UPFs, such as Open5GS's, expect).
+    let ni = ies::network_instance("internet");
+    assert_eq!(ni.ty, t::NETWORK_INSTANCE);
+    assert_eq!(ni.octets(), Some(&b"\x08internet"[..]));
+    assert_eq!(
+        ies::network_instance("ims.mnc001.mcc001.gprs").octets(),
+        Some(&b"\x03ims\x06mnc001\x06mcc001\x04gprs"[..])
+    );
+    let n6 = ies::interface_type(ies::interface_type::N6);
+    assert_eq!((n6.ty, n6.octets()), (t::_3GPP_INTERFACE_TYPE, Some(&[17u8][..])));
+    let pdn = ies::pdn_type(ies::pdn_type::IPV4);
+    assert_eq!((pdn.ty, pdn.octets()), (t::PDN_TYPE, Some(&[1u8][..])));
+}
