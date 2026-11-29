@@ -168,19 +168,25 @@ impl Ue {
         }
     }
 
-    /// Send the UE the UE policy containers the PCF sent for it: DL NAS
-    /// TRANSPORT, payload container type UE policy container.
-    pub(super) async fn send_ue_policy(&mut self) -> super::Step<()> {
-        for container in std::mem::take(&mut self.ue_policy_pending) {
+    /// Send the UE the N1 messages held for it (UE policy containers from
+    /// the PCF, SMS from the SMSF): DL NAS TRANSPORT, each with its payload
+    /// container type.
+    pub(super) async fn send_n1_pending(&mut self) -> super::Step<()> {
+        for (kind, container) in std::mem::take(&mut self.n1_pending) {
             let dl = GmmMessage::new(GmmBody::DlNasTransport {
-                payload_container_type: payload_container_type::UE_POLICY,
+                payload_container_type: kind,
                 payload_container: container,
             });
             let nas = self.protect(
                 header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
                 &dl.encode().expect("encodes"),
             )?;
-            tracing::info!(supi = ?self.supi, "UE policy sent to the UE");
+            let what = if kind == payload_container_type::SMS {
+                "SMS"
+            } else {
+                "UE policy"
+            };
+            tracing::info!(supi = ?self.supi, "{what} sent to the UE");
             self.send_nas(nas).await?;
         }
         Ok(())

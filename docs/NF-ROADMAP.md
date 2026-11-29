@@ -15,7 +15,7 @@ When an NF lands, move it to "Done" with the commit, and update
 | 1 | PCF | TS 23.503, 29.512, 29.507, 29.525, 29.519 | Done |
 | 2 | NSSF | TS 29.531 | Done |
 | 3 | CHF | TS 32.290, 32.291, 29.594 | Done |
-| 4 | SMSF | TS 23.502 §4.13, 29.540 | |
+| 4 | SMSF | TS 23.502 §4.13, 29.540 | Done |
 | 5 | 5G-EIR | TS 29.511 | |
 | 6 | BSF | TS 29.521 | |
 | 7 | UDSF | TS 29.598 | |
@@ -140,6 +140,21 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Changes elsewhere:** the AMF activates SMS at registration and carries
   SMS payload containers in UL/DL NAS transport; the UDM serves SMS
   subscription data.
+- **Done:** a UE that asks for SMS at registration (5GS update type) and is
+  subscribed (the UDM's `sms-data`, from an MSISDN provisioned with
+  `--msisdn` or in the console) gets an SMS context at the SMSF
+  (Activate), and the registration accept allows SMS over NAS. The AMF
+  passes the UE's SMS to the SMSF (UplinkSMS) and sends the SMSF's (N1N2
+  transfers of class SMS, held for an idle UE as UE policy is). The SMSF
+  handles CP and RP (TS 24.011) and is the service centre itself: an
+  SMS-SUBMIT to an MSISDN registered for SMS becomes an SMS-DELIVER to that
+  UE (TS 23.040); for any other number it is kept and delivered when the
+  number registers. MO and MT are allowed by the UDM's `sms-mng-data`.
+- **Limits:** no external SMS-SC or interworking (SGd, E), no status
+  reports or concatenation handling beyond passing the user data through,
+  kept messages in memory, no retransmission timers (TC1M), no UECM
+  registration of the SMSF at the UDM. UERANSIM sends no SMS: tested in
+  process.
 
 ### 5. 5G-EIR: Equipment Identity Register
 
@@ -265,3 +280,5 @@ When an NF lands, move it to "Done" with the commit, and update
   See its section above.
 - **CHF** (#3): converged charging with volume quotas, charging records,
   and spending limits for the PCF. See its section above.
+- **SMSF** (#4): SMS over NAS between corus subscribers. See its section
+  above.

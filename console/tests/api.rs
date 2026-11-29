@@ -120,7 +120,9 @@ async fn resources_and_schemas() {
             "policy-sm-data",
             "policy-ue-policy-set",
             "sm-data",
-            "smf-selection-subscription-data"
+            "smf-selection-subscription-data",
+            "sms-data",
+            "sms-mng-data"
         ]
     );
     assert!(body["spec"].as_str().unwrap().starts_with("3GPP TS 29.505"));

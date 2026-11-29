@@ -91,6 +91,10 @@ struct AddArgs {
     /// Session-AMBR of each DNN, both directions.
     #[arg(long, default_value = "1 Gbps")]
     session_ambr: String,
+    /// The subscriber's MSISDN (digits, with country code); with one, the
+    /// subscriber has SMS over NAS.
+    #[arg(long)]
+    msisdn: Option<String>,
     /// A subscriber category for the PCF's rules (repeatable). With
     /// any, the subscriber gets policy data (TS 29.519).
     #[arg(long = "subscriber-category")]
@@ -132,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
                         dnns,
                         ue_ambr,
                         session_ambr,
+                        msisdn,
                         categories,
                     } = *args;
                     let created = provision::add(
@@ -153,6 +158,7 @@ async fn main() -> anyhow::Result<()> {
                         dnns,
                         ue_ambr,
                         session_ambr,
+                        msisdn,
                         ..Default::default()
                     };
                     provision::set_profile(&store, &supi, &profile).await?;

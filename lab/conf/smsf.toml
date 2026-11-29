@@ -1,0 +1,8 @@
+# The SMSF is the service centre too: messages come from this address.
+sc-address = "15550000000"
+
+[sbi]
+bind = "127.0.0.1:7786"
+
+[nrf]
+api-root = "http://127.0.0.1:7777"

@@ -14,6 +14,8 @@ pub struct Subscription {
     pub ue_ambr: Option<(u64, u64)>,
     /// The default DNN of each slice.
     pub default_dnns: Vec<(SNssai, String)>,
+    /// The UE's MSISDN, as a GPSI (`msisdn-…`), if it has one.
+    pub msisdn: Option<String>,
 }
 
 fn snssai(v: &Value) -> Option<SNssai> {
@@ -59,11 +61,19 @@ impl Subscription {
                 Some((snssai_key(key)?, default["dnn"].as_str()?.to_string()))
             })
             .collect();
+        let msisdn = am["gpsis"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|g| g.starts_with("msisdn-"))
+            .map(str::to_string);
         Subscription {
             default_slices: list("defaultSingleNssais"),
             other_slices: list("singleNssais"),
             ue_ambr,
             default_dnns,
+            msisdn,
         }
     }
 

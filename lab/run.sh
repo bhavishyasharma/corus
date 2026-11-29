@@ -20,7 +20,7 @@ mkdir -p "$LOG"; rm -f "$LOG"/*.log
 
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
-  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|ausf|udm|udr) --config" 2>/dev/null; sleep 1
+  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|ausf|udm|udr) --config" 2>/dev/null; sleep 1
   pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
   cp "$RUN"/*.log "$LOG/" 2>/dev/null
   cp /tmp/corus-lab-cdrs.jsonl "$LOG/cdrs.jsonl" 2>/dev/null
@@ -44,7 +44,7 @@ sed -e "s/imsi-999700000000001/$SUPI/; s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc
 # The UE's credentials: UERANSIM's sample key and OPc.
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI \
   --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
-  --session-ambr "${LAB_SESSION_AMBR:-1 Gbps}" --subscriber-category gold) 2>/dev/null
+  --session-ambr "${LAB_SESSION_AMBR:-1 Gbps}" --subscriber-category gold --msisdn 15551230001) 2>/dev/null
 
 export RUST_LOG=${RUST_LOG:-info}
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
@@ -52,7 +52,7 @@ start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&
 wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && return; sleep 0.1; done; echo "no '$2' in $1.log"; }
 start upf; wait_for upf "UPF serving N4"
 rm -f /tmp/corus-lab-cdrs.jsonl
-for nf in nrf udr udm ausf pcf nssf chf smf; do start $nf; sleep 0.4; done
+for nf in nrf udr udm ausf pcf nssf chf smsf smf; do start $nf; sleep 0.4; done
 wait_for smf "PFCP association set up"
 start amf; wait_for amf "AMF serving N2"; sleep 1
 ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
@@ -150,6 +150,7 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/amf.log" | grep -q "NSSAI availability reported to the NSSF" \
    && strip "$RUN/smf.log" | grep -q "charging session opened" && strip "$RUN/smf.log" | grep -q "new quota from the CHF" \
    && strip "$RUN/smf.log" | grep -q "charging session closed" && grep -q chargingFunctionRecord /tmp/corus-lab-cdrs.jsonl \
+   && strip "$RUN/smsf.log" | grep -q "registered with the NRF" \
    && strip "$RUN/pcf.log" | grep -q "policy counters changed" && strip "$RUN/smf.log" | grep -q "ambr_downlink_kbps=10000 " \
    && [ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ] \
    && strip "$RUN/amf.log" | grep -q "registration updated" && strip "$RUN/amf.log" | grep -q "paging" \

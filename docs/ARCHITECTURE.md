@@ -78,6 +78,10 @@ CHF writes a charging record of each session to its CDR file. It also
 keeps policy counters of each subscriber's charged usage, which the PCF
 follows (spending limits, TS 29.594): a counter that changes status, such
 as a data cap reached, makes the PCF decide the session's policy again.
+SMS over NAS (TS 23.502 §4.13.3): a UE that asks for it at registration
+and is subscribed gets an SMS context at the SMSF; its SMS goes through the
+AMF to the SMSF, which acts as the service centre and delivers to other
+corus subscribers by MSISDN.
 The PCF also sends each UE its URSP rules (TS 23.503 §6.6.2), which
 route its traffic to slices and DNNs: a MANAGE UE POLICY COMMAND (TS
 24.501 Annex D) carried by the AMF, whose answer the AMF passes back. Without a PCF the SMF and AMF apply the

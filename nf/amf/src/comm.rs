@@ -1,6 +1,7 @@
 //! The `Namf_Communication` service (TS 29.518): N1N2 message transfer
-//! (§5.2.2.3.1), which the SMF uses to reach the UE and the gNB, and the
-//! PCF to send the UE its UE policy (N1 message class UPDP); and N1N2
+//! (§5.2.2.3.1), which the SMF uses to reach the UE and the gNB, the PCF
+//! to send the UE its UE policy (N1 message class UPDP), and the SMSF its
+//! SMS (class SMS); and N1N2
 //! message subscriptions (§5.2.2.3.3), through which the PCF gets the UE's
 //! UE policy messages back.
 
@@ -58,8 +59,14 @@ async fn n1n2_message_transfer(
             .map(|p| p.body.clone())
     };
     let n1 = part(&data["n1MessageContainer"]["n1MessageContent"]["contentId"]);
-    let ue_policy = data["n1MessageContainer"]["n1MessageClass"] == "UPDP";
-    if ue_policy && n1.is_none() {
+    // N1 messages for no PDU session: UE policy and SMS, in DL NAS
+    // TRANSPORT with their payload container type.
+    let container = match data["n1MessageContainer"]["n1MessageClass"].as_str() {
+        Some("UPDP") => Some(corus_nas::gmm::payload_container_type::UE_POLICY),
+        Some("SMS") => Some(corus_nas::gmm::payload_container_type::SMS),
+        _ => None,
+    };
+    if container.is_some() && n1.is_none() {
         return Err(SbiError::new(Cause::MandatoryIeMissing, "no N1 message content")
             .with_invalid_param("/n1MessageContainer/n1MessageContent", "missing"));
     }
@@ -72,7 +79,7 @@ async fn n1n2_message_transfer(
         (kind, octets)
     });
     // UE policy is for no PDU session.
-    let pdu_session_id = match ue_policy {
+    let pdu_session_id = match container.is_some() {
         true => 0,
         false => data["pduSessionId"]
             .as_u64()
@@ -103,7 +110,7 @@ async fn n1n2_message_transfer(
         n1,
         n2,
         s_nssai,
-        ue_policy,
+        container,
         reply: Some(reply),
     };
     ue.send(UeEvent::N1N2(transfer)).await.map_err(|_| {

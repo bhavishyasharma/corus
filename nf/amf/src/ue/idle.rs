@@ -200,7 +200,7 @@ impl Ue {
                 }
                 // UE policy for the UE: page it; it gets the policy once
                 // it is back.
-                UeEvent::UePolicy => {
+                UeEvent::N1Pending => {
                     if paging.is_none() {
                         self.page();
                         paging = Some((tokio::time::Instant::now() + T3513, PAGING_ATTEMPTS - 1));

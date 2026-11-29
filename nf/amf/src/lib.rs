@@ -340,6 +340,21 @@ impl Amf {
         }
     }
 
+    /// The SMSF: configured, or else discovered through the NRF. `None` if
+    /// there is none.
+    async fn smsf_api_root(&self) -> Option<String> {
+        if let Some(root) = &self.config.smsf.api_root {
+            return Some(root.trim_end_matches('/').to_string());
+        }
+        match self.nrf.as_ref()?.discover_api_root("SMSF", "AMF", "nsmsf-sms").await {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!(error = %e, "SMSF discovery failed");
+                None
+            }
+        }
+    }
+
     /// The NSSF for `service`: configured, or else discovered through the
     /// NRF. `None` if there is none.
     async fn nssf_api_root(&self, service: &str) -> Option<String> {

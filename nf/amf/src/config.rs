@@ -28,6 +28,7 @@ pub struct Config {
     pub udm: UdmConfig,
     pub pcf: PcfConfig,
     pub nssf: NssfConfig,
+    pub smsf: SmsfConfig,
     pub security: SecurityConfig,
     pub timers: TimerConfig,
 }
@@ -48,6 +49,7 @@ impl Default for Config {
             udm: UdmConfig::default(),
             pcf: PcfConfig::default(),
             nssf: NssfConfig::default(),
+            smsf: SmsfConfig::default(),
             security: SecurityConfig::default(),
             timers: TimerConfig::default(),
         }
@@ -157,6 +159,14 @@ pub struct UdmConfig {
 pub struct PcfConfig {
     /// A fixed PCF apiRoot, for AM policy. If unset, the PCF is discovered
     /// through the NRF; without either, the subscription applies as is.
+    pub api_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SmsfConfig {
+    /// A fixed SMSF apiRoot. If unset, the SMSF is discovered through the
+    /// NRF; without either, SMS over NAS is not offered.
     pub api_root: Option<String>,
 }
 

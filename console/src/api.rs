@@ -152,6 +152,8 @@ struct NewSubscriber {
     session_ambr: Option<String>,
     five_qi: Option<u8>,
     arp_priority: Option<u8>,
+    /// The subscriber's MSISDN; with one, SMS over NAS.
+    msisdn: Option<String>,
     /// Subscriber categories for the PCF's rules; with any, the subscriber
     /// gets policy data (TS 29.519).
     #[serde(default)]
@@ -191,6 +193,7 @@ async fn create(
         session_ambr: new.session_ambr.unwrap_or(defaults.session_ambr.clone()),
         five_qi: new.five_qi.unwrap_or(defaults.five_qi),
         arp_priority: new.arp_priority.unwrap_or(defaults.arp_priority),
+        msisdn: new.msisdn.filter(|m| !m.is_empty()),
     };
     let credentials = Credentials {
         supi: new.supi.clone(),

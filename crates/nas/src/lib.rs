@@ -17,6 +17,7 @@ pub mod gsm;
 mod ie_tables;
 pub mod ies;
 pub mod security;
+pub mod sms;
 pub mod types;
 pub mod ue_policy;
 

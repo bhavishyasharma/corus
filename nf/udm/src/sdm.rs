@@ -9,7 +9,8 @@ use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
-    NudmSdmAccessAndMobilitySubscriptionData, NudmSdmSmfSelectionSubscriptionData, SessionManagementSubscriptionData,
+    NudmSdmAccessAndMobilitySubscriptionData, NudmSdmSmfSelectionSubscriptionData,
+    NudmSdmSmsManagementSubscriptionData, NudmSdmSmsSubscriptionData, SessionManagementSubscriptionData,
 };
 use http::StatusCode;
 use serde::de::DeserializeOwned;
@@ -24,6 +25,8 @@ pub fn router(udm: Arc<Udm>) -> Router {
         .route(&format!("{BASE_PATH}/{{supi}}/am-data"), get(am_data))
         .route(&format!("{BASE_PATH}/{{supi}}/smf-select-data"), get(smf_select_data))
         .route(&format!("{BASE_PATH}/{{supi}}/sm-data"), get(sm_data))
+        .route(&format!("{BASE_PATH}/{{supi}}/sms-data"), get(sms_data))
+        .route(&format!("{BASE_PATH}/{{supi}}/sms-mng-data"), get(sms_mng_data))
         .with_state(udm)
 }
 
@@ -36,6 +39,26 @@ async fn am_data(
     Query(q): Params,
 ) -> Result<Json<NudmSdmAccessAndMobilitySubscriptionData>, SbiError> {
     let doc = fetch(&udm, &supi, &q, "am-data").await?;
+    typed(doc).map(Json)
+}
+
+/// `GET /{supi}/sms-data` (TS 29.503 §5.2.2.2.11): for the AMF.
+async fn sms_data(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+    Query(q): Params,
+) -> Result<Json<NudmSdmSmsSubscriptionData>, SbiError> {
+    let doc = fetch(&udm, &supi, &q, "sms-data").await?;
+    typed(doc).map(Json)
+}
+
+/// `GET /{supi}/sms-mng-data` (TS 29.503 §5.2.2.2.12): for the SMSF.
+async fn sms_mng_data(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+    Query(q): Params,
+) -> Result<Json<NudmSdmSmsManagementSubscriptionData>, SbiError> {
+    let doc = fetch(&udm, &supi, &q, "sms-mng-data").await?;
     typed(doc).map(Json)
 }
 

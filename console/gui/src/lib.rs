@@ -135,6 +135,7 @@ struct NewForm {
     ue_ambr: Entity<InputState>,
     session_ambr: Entity<InputState>,
     categories: Entity<InputState>,
+    msisdn: Entity<InputState>,
 }
 
 impl NewForm {
@@ -157,6 +158,7 @@ impl NewForm {
             ue_ambr: field("UE-AMBR", "1 Gbps", false, window, cx),
             session_ambr: field("Session-AMBR", "1 Gbps", false, window, cx),
             categories: field("Subscriber categories, such as gold", "", false, window, cx),
+            msisdn: field("MSISDN, such as 15551230001", "", false, window, cx),
         }
     }
 
@@ -178,6 +180,7 @@ impl NewForm {
             "ueAmbr": text(&self.ue_ambr),
             "sessionAmbr": text(&self.session_ambr),
             "subscriberCategories": list(&self.categories),
+            "msisdn": text(&self.msisdn),
         })
     }
 }
@@ -702,6 +705,7 @@ impl ConsoleApp {
                 "Subscriber categories, for policy (comma-separated)",
                 &f.categories,
             ))
+            .child(row("MSISDN (for SMS; optional)", &f.msisdn))
             .child(
                 h_flex().gap_2().child(
                     Button::new("create")

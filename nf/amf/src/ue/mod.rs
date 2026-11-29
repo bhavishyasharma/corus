@@ -13,6 +13,7 @@ mod policy;
 pub mod security;
 mod sessions;
 mod slices;
+mod sms;
 pub mod subscription;
 mod update;
 
@@ -105,9 +106,9 @@ pub enum UeEvent {
     /// A new AM policy from the PCF; already applied when a loop of the
     /// task receives it.
     AmPolicyUpdate(AmPolicyUpdate),
-    /// UE policy from the PCF, queued for the UE when a loop of the task
-    /// receives this.
-    UePolicy,
+    /// An N1 message for no PDU session (UE policy, SMS), queued for the
+    /// UE when a loop of the task receives this.
+    N1Pending,
 }
 
 /// A new N2 connection for a UE in CM-IDLE: its INITIAL UE MESSAGE.
@@ -163,9 +164,14 @@ pub(crate) struct Ue {
     am_policy: Option<policy::AmPolicy>,
     /// The UE policy association at the PCF (its URI), if there is one.
     ue_policy: Option<String>,
-    /// UE policy containers from the PCF not yet sent to the UE: it was
-    /// not reachable, or a procedure was under way.
-    ue_policy_pending: Vec<Vec<u8>>,
+    /// N1 messages for no PDU session (UE policy from the PCF, SMS from the
+    /// SMSF) not yet sent to the UE, with their payload container type:
+    /// it was not reachable, or a procedure was under way.
+    n1_pending: Vec<(u8, Vec<u8>)>,
+    /// Whether the UE asked for SMS over NAS (5GS update type), and the
+    /// SMSF that has its SMS context, once activated.
+    sms_requested: bool,
+    smsf: Option<String>,
     /// The initial NAS message of a reconnection, not yet handled.
     pending_nas: Vec<u8>,
     /// A reconnection that arrived while a release was under way.
@@ -200,7 +206,9 @@ impl Ue {
             subscription: None,
             am_policy: None,
             ue_policy: None,
-            ue_policy_pending: Vec::new(),
+            n1_pending: Vec::new(),
+            sms_requested: false,
+            smsf: None,
             pending_nas: Vec::new(),
             stashed: None,
         }
@@ -232,6 +240,7 @@ impl Ue {
         self.release_sessions().await;
         self.delete_am_policy().await;
         self.delete_ue_policy().await;
+        self.deactivate_sms().await;
         self.amf.remove_ue(self.amf_ue_ngap_id);
         tracing::debug!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, "UE context removed");
     }
@@ -279,6 +288,7 @@ impl Ue {
         }
         self.create_am_policy().await;
         self.create_ue_policy().await;
+        self.activate_sms().await;
         self.accept_registration(kind).await
     }
 
@@ -316,6 +326,9 @@ impl Ue {
             && let Ok(cap) = UeSecurityCapability::decode(cap)
         {
             self.ue_security_capability = Some(cap);
+        }
+        if let Some(update) = request.ies.get(iei::UPDATE_TYPE_5GS) {
+            self.sms_requested = update.first().is_some_and(|o| o & 0x01 != 0);
         }
         if let Some(nssai) = request.ies.get(iei::REQUESTED_NSSAI)
             && let Ok(nssai) = Nssai::decode(nssai)
@@ -566,7 +579,7 @@ impl Ue {
                     | UeEvent::HandoverCancel
                     | UeEvent::RanStatus(_)
                     | UeEvent::AmPolicyUpdate(_)
-                    | UeEvent::UePolicy,
+                    | UeEvent::N1Pending,
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -590,8 +603,9 @@ impl Ue {
     /// the UE's PDU sessions; the TAI list, the Allowed NSSAI and T3512.
     fn registration_accept(&self, guti: Option<&Guti>) -> GmmMessage {
         let mut accept = GmmMessage::new(GmmBody::RegistrationAccept {
-            // 3GPP access, SMS over NAS not allowed (TS 24.501 §9.11.3.6).
-            result: vec![0x01],
+            // 3GPP access; SMS over NAS allowed if it is activated (TS
+            // 24.501 §9.11.3.6).
+            result: vec![0x01 | if self.smsf.is_some() { 0x08 } else { 0 }],
         });
         if let Some(guti) = guti {
             accept
@@ -649,6 +663,7 @@ impl Ue {
                     other_slices: Vec::new(),
                     ue_ambr: None,
                     default_dnns: Vec::new(),
+                    msisdn: None,
                 });
             }
             Err(e) => {
@@ -730,7 +745,7 @@ impl Ue {
     // ---- Registered ------------------------------------------------------
 
     async fn registered(&mut self) -> Step<Leave> {
-        self.send_ue_policy().await?;
+        self.send_n1_pending().await?;
         loop {
             match self.recv().await {
                 None | Some(UeEvent::Superseded) => return Err(Abort::Gone),
@@ -781,7 +796,7 @@ impl Ue {
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::AmPolicyUpdate(update)) => self.send_am_policy(update).await?,
-                Some(UeEvent::UePolicy) => self.send_ue_policy().await?,
+                Some(UeEvent::N1Pending) => self.send_n1_pending().await?,
                 Some(UeEvent::SessionSetupResponse { setup, failed }) => {
                     self.session_setup_response(setup, failed).await?;
                 }
@@ -863,12 +878,13 @@ impl Ue {
                     return Some(UeEvent::AmPolicyUpdate(update));
                 }
                 // Sent once the UE is registered and reachable.
-                UeEvent::N1N2(mut transfer) if transfer.ue_policy => {
+                UeEvent::N1N2(mut transfer) if transfer.container.is_some() => {
                     if let Some(reply) = transfer.reply.take() {
                         let _ = reply.send(true);
                     }
-                    self.ue_policy_pending.extend(transfer.n1);
-                    return Some(UeEvent::UePolicy);
+                    let kind = transfer.container.expect("checked");
+                    self.n1_pending.extend(transfer.n1.map(|n1| (kind, n1)));
+                    return Some(UeEvent::N1Pending);
                 }
                 event => return Some(event),
             }

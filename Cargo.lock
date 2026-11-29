@@ -493,6 +493,7 @@ dependencies = [
  "corus-sbi",
  "corus-sbi-models",
  "corus-smf",
+ "corus-smsf",
  "corus-udm",
  "corus-udr",
  "getrandom 0.3.4",
@@ -747,6 +748,25 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "corus-smsf"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "corus-nas",
+ "corus-sbi",
+ "http",
+ "serde",
+ "serde_json",
  "tokio",
  "toml",
  "tracing",

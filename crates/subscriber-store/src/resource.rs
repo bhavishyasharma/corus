@@ -7,13 +7,16 @@ pub const AUTHENTICATION_STATUS: &str = "authentication-status";
 pub const AM_DATA: &str = "am-data";
 pub const SMF_SELECTION_DATA: &str = "smf-selection-subscription-data";
 pub const SM_DATA: &str = "sm-data";
+pub const SMS_DATA: &str = "sms-data";
+pub const SMS_MNG_DATA: &str = "sms-mng-data";
 pub const POLICY_AM_DATA: &str = "policy-am-data";
 pub const POLICY_SM_DATA: &str = "policy-sm-data";
 pub const POLICY_UE_POLICY_SET: &str = "policy-ue-policy-set";
 
 use corus_sbi_models::{
     AmPolicyData, AuthenticationSubscription, SessionManagementSubscriptionData, SmPolicyData,
-    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData, UePolicySet,
+    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
+    SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, UePolicySet,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -24,6 +27,8 @@ pub const SERVED: &[&str] = &[
     AM_DATA,
     SMF_SELECTION_DATA,
     SM_DATA,
+    SMS_DATA,
+    SMS_MNG_DATA,
     POLICY_AM_DATA,
     POLICY_SM_DATA,
     POLICY_UE_POLICY_SET,
@@ -41,6 +46,8 @@ pub fn check(resource: &str, doc: &Value) -> Option<Result<(), String>> {
         AM_DATA => fits::<SubscriptionDataAccessAndMobilitySubscriptionData>(doc),
         SMF_SELECTION_DATA => fits::<SubscriptionDataSmfSelectionSubscriptionData>(doc),
         SM_DATA => fits::<Vec<SessionManagementSubscriptionData>>(doc),
+        SMS_DATA => fits::<SubscriptionDataSmsSubscriptionData>(doc),
+        SMS_MNG_DATA => fits::<SubscriptionDataSmsManagementSubscriptionData>(doc),
         POLICY_AM_DATA => fits::<AmPolicyData>(doc),
         POLICY_SM_DATA => fits::<SmPolicyData>(doc),
         POLICY_UE_POLICY_SET => fits::<UePolicySet>(doc),

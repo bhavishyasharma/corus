@@ -30,9 +30,13 @@ pub const SUPI: &str = "imsi-001010000000001";
 // ---- The core -----------------------------------------------------------
 
 /// The test subscriber's services: both slices the AMF serves, "internet".
+/// The test subscriber's MSISDN.
+pub const MSISDN: &str = "15551230001";
+
 pub fn default_profile() -> Profile {
     Profile {
         slices: vec!["1".into(), "1:000001".into()],
+        msisdn: Some(MSISDN.into()),
         ..Default::default()
     }
 }
@@ -51,6 +55,8 @@ pub struct Core {
     pub nssf: Option<Arc<corus_nssf::Nssf>>,
     /// With [`Core::start_with_chf`]: the CHF.
     pub chf: Option<Arc<corus_chf::Chf>>,
+    /// With [`Core::start_with_smsf`]: the SMSF.
+    pub smsf: Option<Arc<corus_smsf::Smsf>>,
     pub _stops: Vec<oneshot::Sender<()>>,
 }
 
@@ -70,37 +76,72 @@ pub async fn listener() -> (TcpListener, String) {
 
 impl Core {
     pub async fn start(sqn: &str, t3560: u64) -> Self {
-        Core::start_full(sqn, t3560, false, default_profile(), None, None, None).await
+        Core::start_full(sqn, t3560, false, default_profile(), None, None, None, None).await
     }
 
     /// Also an SMF, with a simulated UPF on N4.
     pub async fn start_with_smf() -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), None, None, None).await
+        Core::start_full("000000000000", 6, true, default_profile(), None, None, None, None).await
     }
 
     /// With the subscriber subscribed to `profile`.
     pub async fn start_with_profile(profile: Profile) -> Self {
-        Core::start_full("000000000000", 6, true, profile, None, None, None).await
+        Core::start_full("000000000000", 6, true, profile, None, None, None, None).await
     }
 
     /// An SMF and a PCF configured with `pcf` (TOML).
     pub async fn start_with_pcf(pcf: &str) -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), Some(pcf), None, None).await
+        Core::start_full("000000000000", 6, true, default_profile(), Some(pcf), None, None, None).await
     }
 
     /// An NSSF configured with `nssf` (TOML), and no SMF.
     pub async fn start_with_nssf(nssf: &str) -> Self {
-        Core::start_full("000000000000", 6, false, default_profile(), None, Some(nssf), None).await
+        Core::start_full(
+            "000000000000",
+            6,
+            false,
+            default_profile(),
+            None,
+            Some(nssf),
+            None,
+            None,
+        )
+        .await
     }
 
     /// An SMF, a PCF configured with `pcf` and a CHF with `chf`.
     pub async fn start_with_pcf_and_chf(pcf: &str, chf: &str) -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), Some(pcf), None, Some(chf)).await
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            Some(pcf),
+            None,
+            Some(chf),
+            None,
+        )
+        .await
+    }
+
+    /// An SMSF configured with `smsf` (TOML), and no SMF.
+    pub async fn start_with_smsf(smsf: &str) -> Self {
+        Core::start_full(
+            "000000000000",
+            6,
+            false,
+            default_profile(),
+            None,
+            None,
+            None,
+            Some(smsf),
+        )
+        .await
     }
 
     /// An SMF and a CHF configured with `chf` (TOML).
     pub async fn start_with_chf(chf: &str) -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), None, None, Some(chf)).await
+        Core::start_full("000000000000", 6, true, default_profile(), None, None, Some(chf), None).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -112,6 +153,7 @@ impl Core {
         pcf: Option<&str>,
         nssf: Option<&str>,
         chf: Option<&str>,
+        smsf: Option<&str>,
     ) -> Self {
         let mut stops = Vec::new();
         let (l, nrf_root) = listener().await;
@@ -197,7 +239,19 @@ impl Core {
             chf_state = Some(state.await.unwrap());
         }
 
-        // Wait until the UDR, UDM and AUSF (and PCF, NSSF, CHF) are
+        let mut smsf_state = None;
+        if let Some(smsf) = smsf {
+            let (l, _) = listener().await;
+            let mut config = corus_smsf::Config::from_toml(smsf).unwrap();
+            config.nrf = Some(nrf.clone());
+            let (started, state) = oneshot::channel();
+            tokio::spawn(corus_smsf::serve_with(l, config, stopper(&mut stops), move |s| {
+                let _ = started.send(s);
+            }));
+            smsf_state = Some(state.await.unwrap());
+        }
+
+        // Wait until the UDR, UDM and AUSF (and PCF, NSSF, CHF, SMSF) are
         // discoverable.
         let client = NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &nrf_root);
         let mut wanted = vec![
@@ -213,6 +267,9 @@ impl Core {
         }
         if chf.is_some() {
             wanted.push(("CHF", "SMF", "nchf-convergedcharging"));
+        }
+        if smsf.is_some() {
+            wanted.push(("SMSF", "AMF", "nsmsf-sms"));
         }
         for (target, requester, service) in wanted {
             for _ in 0..100 {
@@ -285,6 +342,7 @@ impl Core {
             store,
             nssf: nssf_state,
             chf: chf_state,
+            smsf: smsf_state,
             _stops: stops,
         }
     }
@@ -765,6 +823,8 @@ pub struct Ue {
     pub kamf: Option<[u8; 32]>,
     pub ul_count: u32,
     pub dl_count: u32,
+    /// Whether it asks for SMS over NAS at registration.
+    pub sms: bool,
 }
 
 pub fn h<const N: usize>(s: &str) -> [u8; N] {
@@ -785,6 +845,7 @@ impl Ue {
             kamf: None,
             ul_count: 0,
             dl_count: 0,
+            sms: false,
         }
     }
 
@@ -819,6 +880,10 @@ impl Ue {
                 Nssai(vec![SNssai::new(1, Some([0, 0, 1]))]).encode(),
             )
             .unwrap();
+        if self.sms {
+            // 5GS update type: SMS over NAS requested.
+            request.ies.set(iei::UPDATE_TYPE_5GS, vec![0x01]).unwrap();
+        }
         request
     }
 

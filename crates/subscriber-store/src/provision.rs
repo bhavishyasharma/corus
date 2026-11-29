@@ -75,6 +75,9 @@ pub struct Profile {
     /// 5QI and ARP priority level of the default QoS flow.
     pub five_qi: u8,
     pub arp_priority: u8,
+    /// The subscriber's MSISDN (digits, with country code). With one, the
+    /// subscriber has SMS over NAS, sending and receiving.
+    pub msisdn: Option<String>,
 }
 
 impl Default for Profile {
@@ -86,6 +89,7 @@ impl Default for Profile {
             session_ambr: "1 Gbps".into(),
             five_qi: 9,
             arp_priority: 8,
+            msisdn: None,
         }
     }
 }
@@ -119,10 +123,19 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
         "subscribe at least one slice and DNN"
     );
     let slices = p.slices.iter().map(|s| slice(s)).collect::<anyhow::Result<Vec<_>>>()?;
-    let am = json!({
+    if let Some(msisdn) = &p.msisdn {
+        anyhow::ensure!(
+            (5..=15).contains(&msisdn.len()) && msisdn.bytes().all(|b| b.is_ascii_digit()),
+            "MSISDN must be 5 to 15 digits"
+        );
+    }
+    let mut am = json!({
         "nssai": { "defaultSingleNssais": slices.iter().map(|(j, _)| j).collect::<Vec<_>>() },
         "subscribedUeAmbr": { "uplink": p.ue_ambr, "downlink": p.ue_ambr },
     });
+    if let Some(msisdn) = &p.msisdn {
+        am["gpsis"] = json!([format!("msisdn-{msisdn}")]);
+    }
     let dnn_infos: Vec<serde_json::Value> = p
         .dnns
         .iter()
@@ -166,6 +179,20 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
         .await?;
     store
         .put(&Key::new(supi, crate::resource::SM_DATA), serde_json::Value::Array(sm))
+        .await?;
+    // SMS over NAS (TS 29.503 sms-data, sms-mng-data).
+    let sms = p.msisdn.is_some();
+    store
+        .put(
+            &Key::new(supi, crate::resource::SMS_DATA),
+            json!({ "smsSubscribed": sms }),
+        )
+        .await?;
+    store
+        .put(
+            &Key::new(supi, crate::resource::SMS_MNG_DATA),
+            json!({ "moSmsSubscribed": sms, "mtSmsSubscribed": sms }),
+        )
         .await?;
     Ok(())
 }
@@ -228,6 +255,8 @@ pub async fn show_all(store: &SubscriberStore, supi: &str) -> anyhow::Result<ser
         crate::resource::AM_DATA,
         crate::resource::SMF_SELECTION_DATA,
         crate::resource::SM_DATA,
+        crate::resource::SMS_DATA,
+        crate::resource::SMS_MNG_DATA,
         crate::resource::POLICY_AM_DATA,
         crate::resource::POLICY_SM_DATA,
         crate::resource::POLICY_UE_POLICY_SET,

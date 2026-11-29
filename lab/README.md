@@ -20,7 +20,7 @@ pinned nightly and `bpf-linker`), made the first time it runs.
 
 `run.sh` sets up two network namespaces (`lab/netns.sh`): `ran`, with the
 gNB and the UE at 10.200.0.2, and `dn`, a data network host at 10.201.0.2.
-The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, CHF, SMF,
+The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, CHF, SMSF, SMF,
 AMF (N2 on 10.200.0.1) and the UPF (N3 on veth-ran, N6 on veth-dn, with its
 XDP programs). The UE registers, opens a PDU session, pings 10.201.0.2
 through `uesimtun0` and the UPF, goes to CM-IDLE when the gNB releases it
@@ -48,7 +48,8 @@ through the AMF; UERANSIM logs it as an unhandled payload and carries on.
 After the move to "silver": the UDR notifies the PCF, which sends the AMF a new RFSP index
 (the gNB gets a UE CONTEXT MODIFICATION) and the SMF a lower downlink
 Session-AMBR (the UPF gets it; UERANSIM's gNB and UE ignore the PDU
-session modification). UERANSIM has no handover, so Xn and N2 handover are tested in process only
+session modification). UERANSIM does not ask for SMS, so SMS over NAS is tested in process only
+(`nf/amf/tests/sms.rs`). UERANSIM has no handover, so Xn and N2 handover are tested in process only
 (`nf/amf/tests/handover.rs`). The UPF holds the downlink packets for the idle UE, so
 the paged ping loses none; the first uplink ping after idle is lost in
 UERANSIM's UE, which does not send it while it sets up the connection. It prints PASS or FAIL; logs are in

@@ -13,7 +13,7 @@ use corus_sbi::{Cause, Json, SbiError, apply_patch};
 use corus_sbi_models::{
     AmPolicyData, AuthEvent, AuthenticationSubscription, PatchItem, SessionManagementSubscriptionData, SmPolicyData,
     Snssai, SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
-    UePolicySet,
+    SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, UePolicySet,
 };
 use http::StatusCode;
 use serde::Serialize;
@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 
 use corus_subscriber_store::resource::{
     AM_DATA, AUTHENTICATION_STATUS, AUTHENTICATION_SUBSCRIPTION, POLICY_AM_DATA, POLICY_SM_DATA, POLICY_UE_POLICY_SET,
-    SM_DATA, SMF_SELECTION_DATA,
+    SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA,
 };
 use corus_subscriber_store::{Key, SubscriberStore};
 
@@ -59,6 +59,14 @@ pub fn router(store: SubscriberStore) -> Router {
         .route(
             &format!("{BASE_PATH}/subscription-data/{{ueId}}/{{servingPlmnId}}/provisioned-data/sm-data"),
             get(get_sm_data),
+        )
+        .route(
+            &format!("{BASE_PATH}/subscription-data/{{ueId}}/{{servingPlmnId}}/provisioned-data/sms-data"),
+            get(get_sms_data),
+        )
+        .route(
+            &format!("{BASE_PATH}/subscription-data/{{ueId}}/{{servingPlmnId}}/provisioned-data/sms-mng-data"),
+            get(get_sms_mng_data),
         )
         .route(
             &format!("{BASE_PATH}/policy-data/ues/{{ueId}}/am-data"),
@@ -139,6 +147,20 @@ async fn get_sm_policy_data(
         }
     }
     Ok(Json(data))
+}
+
+async fn get_sms_data(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, _plmn)): Path<(String, String)>,
+) -> Result<Json<SubscriptionDataSmsSubscriptionData>, SbiError> {
+    read(&store, &Key::new(ue_id, SMS_DATA)).await.map(Json)
+}
+
+async fn get_sms_mng_data(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, _plmn)): Path<(String, String)>,
+) -> Result<Json<SubscriptionDataSmsManagementSubscriptionData>, SbiError> {
+    read(&store, &Key::new(ue_id, SMS_MNG_DATA)).await.map(Json)
 }
 
 async fn get_auth_subscription(

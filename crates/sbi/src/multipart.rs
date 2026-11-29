@@ -16,6 +16,8 @@ use crate::{APPLICATION_JSON, Cause, SbiError, parse_json};
 pub const NAS: &str = "application/vnd.3gpp.5gnas";
 /// Media type of NGAP binary parts (TS 29.502 §6.1.6.4.3).
 pub const NGAP: &str = "application/vnd.3gpp.ngap";
+/// SMS (TS 29.540 §6.1.2.2.2): CP messages over NAS.
+pub const SMS: &str = "application/vnd.3gpp.sms";
 
 /// A binary part.
 #[derive(Debug, Clone, PartialEq, Eq)]
