@@ -698,7 +698,10 @@ impl ConsoleApp {
             .child(row("DNNs (comma-separated; the first is the default)", &f.dnns))
             .child(row("UE-AMBR", &f.ue_ambr))
             .child(row("Session-AMBR", &f.session_ambr))
-            .child(row("Subscriber categories, for policy (comma-separated)", &f.categories))
+            .child(row(
+                "Subscriber categories, for policy (comma-separated)",
+                &f.categories,
+            ))
             .child(
                 h_flex().gap_2().child(
                     Button::new("create")
