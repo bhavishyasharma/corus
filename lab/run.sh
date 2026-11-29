@@ -82,15 +82,28 @@ ip netns exec ran ping -I uesimtun0 -c 3 -W 3 10.201.0.2 > "$RUN/ping-idle.log" 
 PING_IDLE=$?
 cat "$RUN/ping-idle.log"
 
+# The gNB releases the UE (AN release): it goes to CM-IDLE.
+release() {
+  UE_ID=$(ip netns exec ran "$U/build/nr-cli" "$GNB" -e ue-list | sed -n 's/.*ue-id: *\([0-9]*\).*/\1/p' | head -1)
+  ip netns exec ran "$U/build/nr-cli" "$GNB" -e "ue-release ${UE_ID:-1}" >> "$RUN/cli.log" 2>&1
+}
+pages() { strip "$RUN/amf.log" | grep -c ": paging "; }
+
 # Network-triggered: idle again, and the data network host pings the UE. The
 # UPF reports the downlink data, the AMF pages the UE, and its Service
-# Request brings the user plane back.
-UE_ID=$(ip netns exec ran "$U/build/nr-cli" "$GNB" -e ue-list | sed -n 's/.*ue-id: *\([0-9]*\).*/\1/p' | head -1)
-ip netns exec ran "$U/build/nr-cli" "$GNB" -e "ue-release ${UE_ID:-1}" >> "$RUN/cli.log" 2>&1
-for _ in $(seq 100); do [ "$(grep -c "CM-IDLE" "$RUN/amf.log")" -ge 2 ] && break; sleep 0.1; done
+# Request brings the user plane back. UERANSIM's UE may come back by itself
+# (a Service Request for stray uplink traffic) before the ping, so nothing
+# is paged: then try again.
 UE_IP=$(ip netns exec ran ip -4 -o addr show uesimtun0 | awk '{print $4}' | cut -d/ -f1)
-ip netns exec dn ping -c 5 -W 3 "$UE_IP" > "$RUN/ping-paged.log" 2>&1
-PING_PAGED=$?
+for attempt in 1 2 3; do
+  IDLE=$(grep -c "CM-IDLE" "$RUN/amf.log"); PAGES=$(pages)
+  release
+  for _ in $(seq 100); do [ "$(grep -c "CM-IDLE" "$RUN/amf.log")" -gt "$IDLE" ] && break; sleep 0.1; done
+  ip netns exec dn ping -c 5 -W 3 "$UE_IP" > "$RUN/ping-paged.log" 2>&1
+  PING_PAGED=$?
+  [ "$(pages)" -gt "$PAGES" ] && break
+  echo "the UE came back before it was paged (attempt $attempt); again"
+done
 cat "$RUN/ping-paged.log"
 
 # Optional (LAB_FLOOD=1): a flood of 1400-octet pings from the data network
@@ -103,10 +116,6 @@ fi
 # The AMF keeps its context, so the next ping needs only a Service Request.
 # Stray uplink traffic may bring the UE back meanwhile (UERANSIM's gNB has
 # no inactivity timer), so release it again whenever it reconnects.
-release() {
-  UE_ID=$(ip netns exec ran "$U/build/nr-cli" "$GNB" -e ue-list | sed -n 's/.*ue-id: *\([0-9]*\).*/\1/p' | head -1)
-  ip netns exec ran "$U/build/nr-cli" "$GNB" -e "ue-release ${UE_ID:-1}" >> "$RUN/cli.log" 2>&1
-}
 sleep 1; release; CONNECTED=$(grep -c "CM-CONNECTED" "$RUN/amf.log")
 for _ in $(seq 600); do
   grep -q "registration updated" "$RUN/amf.log" && break
@@ -156,7 +165,7 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/pcf.log" | grep -q "session bound at the BSF" && strip "$RUN/bsf.log" | grep -q "PCF binding deregistered" \
    && strip "$RUN/pcf.log" | grep -q "policy counters changed" && strip "$RUN/smf.log" | grep -q "ambr_downlink_kbps=10000 " \
    && [ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ] \
-   && strip "$RUN/amf.log" | grep -q "registration updated" && strip "$RUN/amf.log" | grep -q "paging" \
+   && strip "$RUN/amf.log" | grep -q "registration updated" && [ "$(pages)" -ge 1 ] \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
   echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered (logs in $LOG)"
