@@ -37,7 +37,11 @@ mobility registration update; the data network host then pings it through
 the second gNB (UERANSIM asks for no user plane itself after the update).
 The subscriber is provisioned with the subscriber category "gold" in its
 policy data, which the PCF's AM policy rule in `lab/conf/pcf.toml`
-matches. UERANSIM has no handover, so Xn and N2 handover are tested in process only
+matches. After the first ping, `corus-udr subscriber policy` moves it to
+"silver": the UDR notifies the PCF, which sends the AMF a new RFSP index
+(the gNB gets a UE CONTEXT MODIFICATION) and the SMF a lower downlink
+Session-AMBR (the UPF gets it; UERANSIM's gNB and UE ignore the PDU
+session modification). UERANSIM has no handover, so Xn and N2 handover are tested in process only
 (`nf/amf/tests/handover.rs`). The UPF holds the downlink packets for the idle UE, so
 the paged ping loses none; the first uplink ping after idle is lost in
 UERANSIM's UE, which does not send it while it sets up the connection. It prints PASS or FAIL; logs are in

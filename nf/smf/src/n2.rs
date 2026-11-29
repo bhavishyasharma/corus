@@ -19,6 +19,8 @@ pub mod info_type {
     pub const PATH_SWITCH_REQ: &str = "PATH_SWITCH_REQ";
     pub const PATH_SWITCH_REQ_ACK: &str = "PATH_SWITCH_REQ_ACK";
     pub const HANDOVER_CMD: &str = "HANDOVER_CMD";
+    pub const PDU_RES_MOD_REQ: &str = "PDU_RES_MOD_REQ";
+    pub const PDU_RES_MOD_RSP: &str = "PDU_RES_MOD_RSP";
 }
 
 fn gtp_tunnel(address: Ipv4Addr, teid: u32) -> UPTransportLayerInformation {
@@ -27,6 +29,64 @@ fn gtp_tunnel(address: Ipv4Addr, teid: u32) -> UPTransportLayerInformation {
         gtp_teid: GTP_TEID(teid.to_be_bytes().to_vec()),
         ie_extensions: None,
     })
+}
+
+/// The default QoS flow's parameters: a non-GBR 5QI and its ARP.
+fn flow_qos(five_qi: u8, arp_priority: u8) -> QosFlowLevelQosParameters {
+    QosFlowLevelQosParameters {
+        qos_characteristics: QosCharacteristics::NonDynamic5QI(NonDynamic5QIDescriptor {
+            five_qi: FiveQI(five_qi),
+            priority_level_qos: None,
+            averaging_window: None,
+            maximum_data_burst_volume: None,
+            ie_extensions: None,
+        }),
+        allocation_and_retention_priority: AllocationAndRetentionPriority {
+            priority_level_arp: PriorityLevelARP(arp_priority.clamp(1, 15)),
+            pre_emption_capability: Pre_emptionCapability(Pre_emptionCapability::SHALL_NOT_TRIGGER_PRE_EMPTION),
+            pre_emption_vulnerability: Pre_emptionVulnerability(Pre_emptionVulnerability::NOT_PRE_EMPTABLE),
+            ie_extensions: None,
+        },
+        gbr_qos_information: None,
+        reflective_qos_attribute: None,
+        additional_qos_flow_information: None,
+        ie_extensions: None,
+    }
+}
+
+/// PDU Session Resource Modify Request Transfer (TS 38.413 §9.3.4.3): a
+/// new Session-AMBR and default QoS flow, as after an SM policy update
+/// (TS 23.502 §4.3.3.2).
+pub fn modify_request_transfer(ambr_ul_bps: u64, ambr_dl_bps: u64, five_qi: u8, arp_priority: u8) -> Vec<u8> {
+    use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as V;
+    let entry = |id, value| PDUSessionResourceModifyRequestTransferProtocolIEs_Entry {
+        id: ProtocolIE_ID(id),
+        criticality: Criticality(Criticality::REJECT),
+        value,
+    };
+    let flow = QosFlowAddOrModifyRequestItem {
+        qos_flow_identifier: QosFlowIdentifier(DEFAULT_QFI),
+        qos_flow_level_qos_parameters: Some(flow_qos(five_qi, arp_priority)),
+        e_rab_id: None,
+        ie_extensions: None,
+    };
+    let transfer = PDUSessionResourceModifyRequestTransfer {
+        protocol_i_es: PDUSessionResourceModifyRequestTransferProtocolIEs(vec![
+            entry(
+                ID_PDU_SESSION_AGGREGATE_MAXIMUM_BIT_RATE,
+                V::Id_PDUSessionAggregateMaximumBitRate(PDUSessionAggregateMaximumBitRate {
+                    pdu_session_aggregate_maximum_bit_rate_dl: BitRate(ambr_dl_bps),
+                    pdu_session_aggregate_maximum_bit_rate_ul: BitRate(ambr_ul_bps),
+                    ie_extensions: None,
+                }),
+            ),
+            entry(
+                ID_QOS_FLOW_ADD_OR_MODIFY_REQUEST_LIST,
+                V::Id_QosFlowAddOrModifyRequestList(QosFlowAddOrModifyRequestList(vec![flow])),
+            ),
+        ]),
+    };
+    encode_value(&transfer).expect("the transfer encodes")
 }
 
 /// PDU Session Resource Setup Request Transfer (TS 38.413 §9.3.4.1): the
@@ -47,25 +107,7 @@ pub fn setup_request_transfer(
     };
     let flow = QosFlowSetupRequestItem {
         qos_flow_identifier: QosFlowIdentifier(DEFAULT_QFI),
-        qos_flow_level_qos_parameters: QosFlowLevelQosParameters {
-            qos_characteristics: QosCharacteristics::NonDynamic5QI(NonDynamic5QIDescriptor {
-                five_qi: FiveQI(five_qi),
-                priority_level_qos: None,
-                averaging_window: None,
-                maximum_data_burst_volume: None,
-                ie_extensions: None,
-            }),
-            allocation_and_retention_priority: AllocationAndRetentionPriority {
-                priority_level_arp: PriorityLevelARP(arp_priority.clamp(1, 15)),
-                pre_emption_capability: Pre_emptionCapability(Pre_emptionCapability::SHALL_NOT_TRIGGER_PRE_EMPTION),
-                pre_emption_vulnerability: Pre_emptionVulnerability(Pre_emptionVulnerability::NOT_PRE_EMPTABLE),
-                ie_extensions: None,
-            },
-            gbr_qos_information: None,
-            reflective_qos_attribute: None,
-            additional_qos_flow_information: None,
-            ie_extensions: None,
-        },
+        qos_flow_level_qos_parameters: flow_qos(five_qi, arp_priority),
         e_rab_id: None,
         ie_extensions: None,
     };
@@ -245,5 +287,11 @@ mod tests {
         let octets = encode_value(&response).unwrap();
         assert_eq!(setup_response_tunnel(&octets), Some((Ipv4Addr::new(10, 0, 0, 9), 7)));
         assert!(!release_command_transfer().is_empty());
+
+        let octets = modify_request_transfer(10_000_000, 20_000_000, 8, 7);
+        let transfer: PDUSessionResourceModifyRequestTransfer = decode_value(&octets).unwrap();
+        use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as M;
+        let ambr = find_ie!(transfer.protocol_i_es, M::Id_PDUSessionAggregateMaximumBitRate).unwrap();
+        assert_eq!(ambr.pdu_session_aggregate_maximum_bit_rate_dl, BitRate(20_000_000));
     }
 }

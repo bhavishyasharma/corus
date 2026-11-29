@@ -1,7 +1,9 @@
 //! `Npcf_SMPolicyControl` (TS 29.512): an SM policy association per PDU
 //! session, created by the SMF at establishment, updated, and deleted at
 //! release. The decision is a session rule (TS 29.512 §5.6.2.7): the
-//! authorised Session-AMBR and default QoS.
+//! authorised Session-AMBR and default QoS. When the UE's SM policy data
+//! changes and the decision with it, the PCF notifies the SMF
+//! (`UpdateNotify`, TS 29.512 §4.2.3).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -15,8 +17,8 @@ use http::{HeaderMap, StatusCode, Uri, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::Pcf;
 use crate::policy::{self, Ambr, AmbrJson, DefaultQos, SessionDecision, SessionRequest};
+use crate::{CALLBACK, Pcf};
 
 pub const BASE_PATH: &str = "/npcf-smpolicycontrol/v1";
 
@@ -102,6 +104,10 @@ struct Association {
     context: Value,
     request: SessionRequest,
     decision: Value,
+    /// The association's URI, for notifications.
+    location: String,
+    /// The subscription to the UE's SM policy data at the UDR.
+    subscription: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -109,7 +115,11 @@ pub struct Associations(Mutex<HashMap<String, Association>>);
 
 impl Associations {
     pub fn count(&self) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.lock().len()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Association>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -144,6 +154,7 @@ pub fn router(pcf: Arc<Pcf>) -> Router {
         .route(&format!("{BASE_PATH}/sm-policies/{{smPolicyId}}"), get(read))
         .route(&format!("{BASE_PATH}/sm-policies/{{smPolicyId}}/update"), post(update))
         .route(&format!("{BASE_PATH}/sm-policies/{{smPolicyId}}/delete"), post(delete))
+        .route(&format!("{CALLBACK}/sm/{{smPolicyId}}"), post(policy_data_changed))
         .with_state(pcf)
 }
 
@@ -164,14 +175,17 @@ async fn create(
     let data: SmPolicyContextData =
         serde_json::from_value(context.clone()).map_err(|e| crate::invalid("SmPolicyContextData", &e))?;
     let mut request = data.request();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut subscription = None;
     if let Some(udr) = &pcf.udr {
+        let notify = format!("{}{CALLBACK}/sm/{id}", pcf.api_root);
+        subscription = udr.subscribe(&data.supi, "sm-data", &notify).await;
         request.categories = udr
             .sm_categories(&data.supi, request.sst, request.sd.as_deref(), &request.dnn)
             .await;
     }
     let d = policy::session(&pcf.config, &request);
     let decision = decision_json(&d, data.supp_feat.is_some());
-    let id = uuid::Uuid::new_v4().to_string();
     tracing::info!(
         supi = %data.supi,
         psi = data.pdu_session_id,
@@ -182,21 +196,23 @@ async fn create(
         five_qi = d.qos.five_qi,
         "SM policy association created"
     );
-    pcf.sm_policies.0.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        id.clone(),
+    let location = format!("{}{BASE_PATH}/sm-policies/{id}", crate::api_root(&headers, &uri));
+    pcf.sm_policies.lock().insert(
+        id,
         Association {
             context,
             request,
             decision: decision.clone(),
+            location: location.clone(),
+            subscription,
         },
     );
-    let location = format!("{}{BASE_PATH}/sm-policies/{id}", crate::api_root(&headers, &uri));
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(decision)).into_response())
 }
 
 /// `GET /sm-policies/{id}`: `SmPolicyControl`, the context and the decision.
 async fn read(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<Json<Value>, SbiError> {
-    let associations = pcf.sm_policies.0.lock().unwrap_or_else(|e| e.into_inner());
+    let associations = pcf.sm_policies.lock();
     let a = associations.get(&id).ok_or_else(|| not_found(&id))?;
     Ok(Json(json!({ "context": a.context, "policy": a.decision })))
 }
@@ -210,7 +226,7 @@ async fn update(
 ) -> Result<Json<Value>, SbiError> {
     let data: SmPolicyUpdateContextData =
         serde_json::from_value(data).map_err(|e| crate::invalid("SmPolicyUpdateContextData", &e))?;
-    let mut associations = pcf.sm_policies.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut associations = pcf.sm_policies.lock();
     let a = associations.get_mut(&id).ok_or_else(|| not_found(&id))?;
     if let Some(ambr) = data.subs_sess_ambr.as_ref().and_then(Ambr::from_json) {
         a.request.subscribed_ambr = Some(ambr);
@@ -230,15 +246,64 @@ async fn update(
 
 /// `POST /sm-policies/{id}/delete` (TS 29.512 §4.2.5).
 async fn delete(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
-    let removed = pcf.sm_policies.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-    match removed {
-        Some(a) => {
-            tracing::info!(
-                supi = a.context["supi"].as_str().unwrap_or(""),
-                "SM policy association deleted"
-            );
-            Ok(StatusCode::NO_CONTENT)
+    let removed = pcf.sm_policies.lock().remove(&id);
+    let a = removed.ok_or_else(|| not_found(&id))?;
+    tracing::info!(
+        supi = a.context["supi"].as_str().unwrap_or(""),
+        "SM policy association deleted"
+    );
+    if let (Some(udr), Some(subscription)) = (&pcf.udr, &a.subscription) {
+        udr.unsubscribe(subscription).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The UE's SM policy data changed (TS 29.519
+/// `PolicyDataChangeNotification`): decide again, in the background.
+async fn policy_data_changed(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
+    if !pcf.sm_policies.lock().contains_key(&id) {
+        return Err(not_found(&id));
+    }
+    tokio::spawn(decide_again(pcf, id));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Decide the session's policy again from the UE's policy data, and if it
+/// changed, notify the SMF: `SmPolicyNotification` to
+/// `{notificationUri}/update` (TS 29.512 §4.2.3.2).
+async fn decide_again(pcf: Arc<Pcf>, id: String) {
+    let Some(udr) = &pcf.udr else { return };
+    let Some((supi, request)) = pcf.sm_policies.lock().get(&id).map(|a| {
+        (
+            a.context["supi"].as_str().unwrap_or_default().to_string(),
+            a.request.clone(),
+        )
+    }) else {
+        return;
+    };
+    let categories = udr
+        .sm_categories(&supi, request.sst, request.sd.as_deref(), &request.dnn)
+        .await;
+    let (target, notification) = {
+        let mut associations = pcf.sm_policies.lock();
+        let Some(a) = associations.get_mut(&id) else { return };
+        a.request.categories = categories.clone();
+        let d = policy::session(&pcf.config, &a.request);
+        let decision = decision_json(&d, a.decision.get("suppFeat").is_some());
+        if decision == a.decision {
+            tracing::info!(%supi, ?categories, "SM policy data changed; the decision did not");
+            return;
         }
-        None => Err(not_found(&id)),
+        a.decision = decision.clone();
+        let target = a.context["notificationUri"].as_str().unwrap_or_default().to_string();
+        (
+            target,
+            json!({ "resourceUri": a.location, "smPolicyDecision": decision }),
+        )
+    };
+    let url = format!("{}/update", target.trim_end_matches('/'));
+    match pcf.client.post::<_, Value>(&url, &notification).await {
+        Ok(_) => tracing::info!(%supi, ?categories, "SM policy update notified"),
+        Err(e) => tracing::warn!(%supi, %url, error = %e, "SM policy update notification failed"),
     }
 }

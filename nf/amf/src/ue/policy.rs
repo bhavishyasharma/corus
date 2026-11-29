@@ -21,6 +21,14 @@ pub struct AmPolicy {
     pub ue_ambr: Option<(u64, u64)>,
 }
 
+/// What changed in the UE's AM policy (a `PolicyUpdate`, TS 29.507
+/// §5.6.2.4).
+#[derive(Debug, Clone, Copy)]
+pub struct AmPolicyUpdate {
+    pub rfsp: Option<u16>,
+    pub ue_ambr: Option<(u64, u64)>,
+}
+
 fn bitrate(rate: &Value) -> Option<u64> {
     corus_sbi::bitrate::parse(rate.as_str()?)
 }
@@ -76,6 +84,38 @@ impl Ue {
         };
         tracing::info!(%supi, rfsp = ?am_policy.rfsp, ue_ambr = ?am_policy.ue_ambr, "AM policy from the PCF");
         self.am_policy = Some(am_policy);
+    }
+
+    /// Apply a policy update from the PCF. Each loop of the UE's task does,
+    /// as it receives one; in CM-CONNECTED the gNB is told too
+    /// ([`Ue::send_am_policy`]), in CM-IDLE the next context setup carries
+    /// it.
+    pub(super) fn apply_am_policy(&mut self, update: AmPolicyUpdate) {
+        let Some(policy) = self.am_policy.as_mut() else {
+            return;
+        };
+        if update.rfsp.is_some() {
+            policy.rfsp = update.rfsp;
+        }
+        if update.ue_ambr.is_some() {
+            policy.ue_ambr = update.ue_ambr;
+        }
+        tracing::info!(supi = ?self.supi, rfsp = ?policy.rfsp, ue_ambr = ?policy.ue_ambr, "AM policy updated by the PCF");
+    }
+
+    /// Give the gNB the UE's new RFSP index and UE-AMBR (UE CONTEXT
+    /// MODIFICATION REQUEST, TS 23.502 §4.16.2.2 step 3).
+    pub(super) async fn send_am_policy(&mut self, update: AmPolicyUpdate) -> super::Step<()> {
+        if update.rfsp.is_none() && update.ue_ambr.is_none() {
+            return Ok(());
+        }
+        let pdu = crate::ngap::ue_context_modification_request(
+            self.amf_ue_ngap_id,
+            self.ran_ue_ngap_id,
+            update.rfsp,
+            update.ue_ambr,
+        );
+        self.send_ngap(&pdu).await
     }
 
     /// Delete the UE's AM policy association (TS 29.507 §4.2.4).

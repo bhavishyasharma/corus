@@ -255,6 +255,13 @@ async fn ambr_is_enforced() {
     let policer = memory.policers.lock().unwrap()[&ue];
     assert_eq!(policer.uplink, Bucket::for_rate(100_000_000));
     assert_eq!(policer.downlink.rate, 2_000_000_000 / 8, "octets per second");
+    // A new Session-AMBR from the PCF.
+    session::update_ambr(&n4, established.upf_seid, (10_000, 20_000))
+        .await
+        .unwrap();
+    let policer = memory.policers.lock().unwrap()[&ue];
+    assert_eq!(policer.uplink, Bucket::for_rate(10_000_000));
+    assert_eq!(policer.downlink, Bucket::for_rate(20_000_000));
     session::delete(&n4, established.upf_seid).await.unwrap();
     assert!(memory.policers.lock().unwrap().is_empty());
 }

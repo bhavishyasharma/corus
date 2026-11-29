@@ -1065,3 +1065,170 @@ async fn policy_from_the_pcf() {
     })
     .await;
 }
+
+/// PDU SESSION RESOURCE MODIFY RESPONSE for one session.
+fn modify_response(amf_ue_ngap_id: u64, psi: u8) -> NGAP_PDU {
+    use PDUSessionResourceModifyResponseProtocolIEs_EntryValue as V;
+    let transfer = PDUSessionResourceModifyResponseTransfer {
+        dl_ngu_up_tnl_information: None,
+        ul_ngu_up_tnl_information: None,
+        qos_flow_add_or_modify_response_list: None,
+        additional_dl_qos_flow_per_tnl_information: None,
+        qos_flow_failed_to_add_or_modify_list: None,
+        ie_extensions: None,
+    };
+    let item = PDUSessionResourceModifyItemModRes {
+        pdu_session_id: PDUSessionID(psi),
+        pdu_session_resource_modify_response_transfer:
+            PDUSessionResourceModifyItemModResPDUSessionResourceModifyResponseTransfer(encode_value(&transfer).unwrap()),
+        ie_extensions: None,
+    };
+    let ies = ies!(PDUSessionResourceModifyResponseProtocolIEs, PDUSessionResourceModifyResponseProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID))),
+        (ID_PDU_SESSION_RESOURCE_MODIFY_LIST_MOD_RES, IGNORE, Id_PDUSessionResourceModifyListModRes(PDUSessionResourceModifyListModRes(vec![item]))),
+    );
+    NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        procedure_code: ProcedureCode(ID_PDU_SESSION_RESOURCE_MODIFY),
+        criticality: Criticality(Criticality::REJECT),
+        value: SuccessfulOutcomeValue::Id_PDUSessionResourceModify(PDUSessionResourceModifyResponse {
+            protocol_i_es: ies,
+        }),
+    })
+}
+
+/// The 5GSM message in a DL NAS TRANSPORT.
+fn gsm_in(ue: &mut Ue, nas: &[u8]) -> GsmMessage {
+    let GmmBody::DlNasTransport { payload_container, .. } = ue.read(nas).body else {
+        panic!("expected DL NAS TRANSPORT")
+    };
+    GsmMessage::decode(&payload_container).unwrap()
+}
+
+/// The operator changes the UE's policy data while it has a session: the
+/// UDR notifies the PCF, which decides again and notifies the AMF (a new
+/// RFSP index, to the gNB in UE CONTEXT MODIFICATION REQUEST) and the SMF
+/// (a new Session-AMBR and 5QI: to the UPF, and to the UE and gNB in a
+/// network-requested PDU session modification, TS 23.502 §4.3.3.2).
+#[tokio::test]
+async fn policy_update_from_the_pcf() {
+    let core = Core::start_with_pcf(
+        r#"
+        [[sm-policies]]
+        subscriber-category = "gold"
+        max-session-ambr-downlink = "100 Mbps"
+        5qi = 8
+        [[am-policies]]
+        subscriber-category = "gold"
+        rfsp = 3
+        [[am-policies]]
+        rfsp = 5
+        "#,
+    )
+    .await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    assert_eq!(gnb.last_rfsp, Some(3));
+
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let accept = gsm_in(&mut ue, &items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    assert!(matches!(accept.body, GsmBody::EstablishmentAccept { .. }));
+    gnb.send(setup_response(amf_id, 1)).await;
+    until("the user plane up", || {
+        !upf.received(m::SESSION_MODIFICATION_REQUEST).is_empty()
+    })
+    .await;
+
+    // The operator moves the UE from gold to silver.
+    let profile = default_profile();
+    corus_udr::provision::set_policy(&core.store, SUPI, &profile.slices, &profile.dnns, &["silver".into()])
+        .await
+        .unwrap();
+
+    let (mut rfsp, mut modify) = (None, None);
+    while rfsp.is_none() || modify.is_none() {
+        match gnb.recv().await {
+            NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_UEContextModification(m),
+                ..
+            }) => {
+                use UEContextModificationRequestProtocolIEs_EntryValue as V;
+                rfsp = find_ie!(m.protocol_i_es, V::Id_IndexToRFSP).map(|r| r.0);
+            }
+            NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_PDUSessionResourceModify(m),
+                ..
+            }) => {
+                use PDUSessionResourceModifyRequestProtocolIEs_EntryValue as V;
+                let items = find_ie!(m.protocol_i_es, V::Id_PDUSessionResourceModifyListModReq).unwrap();
+                modify = Some(items.0[0].clone());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(rfsp, Some(5), "the RFSP index of a UE that is not gold");
+    let item = modify.unwrap();
+    assert_eq!(item.pdu_session_id.0, 1);
+    let transfer: PDUSessionResourceModifyRequestTransfer =
+        decode_value(&item.pdu_session_resource_modify_request_transfer.0).unwrap();
+    use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as T;
+    let ambr = find_ie!(transfer.protocol_i_es, T::Id_PDUSessionAggregateMaximumBitRate).unwrap();
+    assert_eq!(
+        ambr.pdu_session_aggregate_maximum_bit_rate_dl.0, 1_000_000_000,
+        "the subscribed Session-AMBR, no longer limited"
+    );
+    let flows = find_ie!(transfer.protocol_i_es, T::Id_QosFlowAddOrModifyRequestList).unwrap();
+    let QosCharacteristics::NonDynamic5QI(qos) = &flows.0[0]
+        .qos_flow_level_qos_parameters
+        .as_ref()
+        .unwrap()
+        .qos_characteristics
+    else {
+        panic!()
+    };
+    assert_eq!(qos.five_qi.0, 9, "the subscribed 5QI");
+    let command = gsm_in(&mut ue, &item.nas_pdu.unwrap().0);
+    assert_eq!(command.body, GsmBody::ModificationCommand);
+    assert!(command.ies.get(gsm::iei::SESSION_AMBR).is_some());
+    assert!(command.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).is_some());
+
+    // The UPF limits the session to the new Session-AMBR.
+    until("the new MBR on the UPF", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .filter_map(|r| r.ie(t::UPDATE_QER))
+            .filter_map(|q| q.child(t::MBR))
+            .any(|mbr| corus_pfcp::ies::read_mbr(mbr).unwrap() == (1_000_000, 1_000_000))
+    })
+    .await;
+
+    // The gNB and the UE complete the modification.
+    gnb.send(modify_response(amf_id, 1)).await;
+    let complete = GsmMessage::new(1, 0, GsmBody::ModificationComplete);
+    let mut ul = GmmMessage::new(GmmBody::UlNasTransport {
+        payload_container_type: 1,
+        payload_container: complete.encode().unwrap(),
+    });
+    ul.ies.set(iei::PDU_SESSION_ID, vec![1]).unwrap();
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ul);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    // Nothing comes back: no 5GMM STATUS, no payload returned.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), gnb.recv())
+            .await
+            .is_err()
+    );
+}

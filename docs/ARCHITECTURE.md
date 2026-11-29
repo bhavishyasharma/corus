@@ -56,8 +56,12 @@ directly, or through the UPF (indirect forwarding). The PCF (TS 29.512,
 TS 29.507) authorises each PDU session's Session-AMBR and default QoS and
 each UE's UE-AMBR and RFSP index, from the subscription within the
 operator's rules, which can match the subscriber categories in the UE's
-policy data (TS 29.519, read from the UDR); without a PCF the SMF and AMF
-apply the subscription as is. The UPF reports each session's
+policy data (TS 29.519, read from the UDR). The PCF subscribes to that
+data, and when the operator changes it, notifies the AMF (which updates
+the gNB with UE CONTEXT MODIFICATION) and the SMF (which updates the UPF
+and, by network-requested PDU session modification, the UE and gNB; TS
+23.502 §4.3.3.2, §4.16). Without a PCF the SMF and AMF apply the
+subscription as is. The UPF reports each session's
 traffic to the SMF (a volume URR, periodically and when the session ends)
 and enforces its Session-AMBR (the QER's MBR).
 
@@ -131,7 +135,9 @@ nf/amf/src/
   in-memory store for tests and labs. Each resource is stored as the JSON of
   its TS 29.505 (subscription data) or TS 29.519 (policy data) data type,
   checked against the generated model on every write, so the 3GPP models
-  are the schema. The store is the
+  are the schema. Every write is announced on a change feed (PostgreSQL
+  `NOTIFY` from a trigger), which the UDR follows to notify subscribed NFs
+  of changes, whoever made them. The store is the
   `corus-subscriber-store` crate, shared by the UDR and the provisioning
   tools.
 - **Spec-defined APIs only.** An NF that 3GPP defines exposes only the APIs

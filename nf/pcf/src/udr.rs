@@ -5,6 +5,9 @@
 //! A UE without policy data has no categories. If the UDR cannot be
 //! reached, the PCF decides without them and says so in its log, rather
 //! than refusing the UE service.
+//!
+//! The PCF subscribes to changes of the policy data it decided from
+//! (`policy-data/subs-to-notify`), to decide again when they change.
 
 use corus_sbi::client::{ClientError, SbiClient};
 use corus_sbi::nrf::NrfClient;
@@ -43,6 +46,11 @@ impl UdrClient {
 
     /// `{apiRoot}/nudr-dr/v2/policy-data/ues/{supi}`
     async fn base(&self, supi: &str) -> Result<String, String> {
+        Ok(format!("{}/ues/{}", self.policy_data().await?, percent(supi)))
+    }
+
+    /// `{apiRoot}/nudr-dr/v2/policy-data`
+    async fn policy_data(&self) -> Result<String, String> {
         let root = match &self.location {
             Location::Fixed(root) => root.clone(),
             Location::Discovered(nrf) => nrf
@@ -51,7 +59,43 @@ impl UdrClient {
                 .map_err(|e| e.to_string())?
                 .ok_or("no UDR found through the NRF")?,
         };
-        Ok(format!("{root}/nudr-dr/v2/policy-data/ues/{}", percent(supi)))
+        Ok(format!("{root}/nudr-dr/v2/policy-data"))
+    }
+
+    /// Subscribe to changes of the UE's `resource` (`am-data`, `sm-data`):
+    /// the subscription's URI, or `None` if the UDR did not take it.
+    pub async fn subscribe(&self, supi: &str, resource: &str, notification_uri: &str) -> Option<String> {
+        let result = async {
+            let monitored = format!("{}/{resource}", self.base(supi).await?);
+            let url = format!("{}/subs-to-notify", self.policy_data().await?);
+            let body = json!({ "notificationUri": notification_uri, "monitoredResourceUris": [monitored] });
+            let response = self
+                .client
+                .post::<_, Value>(&url, &body)
+                .await
+                .map_err(|e| e.to_string())?;
+            response
+                .headers
+                .get(http::header::LOCATION)
+                .and_then(|l| l.to_str().ok())
+                .map(str::to_string)
+                .ok_or_else(|| "no Location".to_string())
+        }
+        .await;
+        match result {
+            Ok(location) => Some(location),
+            Err(e) => {
+                tracing::warn!(%supi, resource, error = %e, "subscribing to policy data changes failed");
+                None
+            }
+        }
+    }
+
+    /// End a subscription to policy data changes.
+    pub async fn unsubscribe(&self, subscription: &str) {
+        if let Err(e) = self.client.delete::<Value>(subscription).await {
+            tracing::warn!(%subscription, error = %e, "unsubscribing from policy data changes failed");
+        }
     }
 
     /// `ReadAccessAndMobilityPolicyData`: the UE's subscriber categories.

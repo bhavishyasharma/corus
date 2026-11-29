@@ -3,7 +3,10 @@
 //! session with the subscribed Session-AMBR and default QoS, and applies
 //! the session rule the PCF authorises. Without a PCF (none configured or
 //! found through the NRF), or if it cannot be reached, the SMF applies its
-//! local policy: the subscription (TS 23.503 §6.2.1).
+//! local policy: the subscription (TS 23.503 §6.2.1). The PCF can change
+//! the decision later (`UpdateNotify`, TS 29.512 §4.2.3.2), which the SMF
+//! applies with a network-requested PDU session modification
+//! ([`crate::pdu_session`]).
 
 use corus_nas::types::SNssai;
 use serde_json::{Value, json};
@@ -31,6 +34,30 @@ pub struct SessionInfo<'a> {
     pub slice: SNssai,
     /// Where the PCF would notify the SMF of policy changes.
     pub notification_uri: String,
+}
+
+/// The policy in an `SmPolicyDecision`'s session rule (TS 29.512
+/// §5.6.2.7; one is expected), with `current` for what it leaves out.
+pub fn decided(decision: &Value, current: SessionPolicy) -> SessionPolicy {
+    let rule = decision["sessRules"]
+        .as_object()
+        .and_then(|rules| rules.values().next())
+        .cloned()
+        .unwrap_or_default();
+    let ambr = &rule["authSessAmbr"];
+    let qos = &rule["authDefQos"];
+    SessionPolicy {
+        ambr_uplink_kbps: kbps(&ambr["uplink"]).unwrap_or(current.ambr_uplink_kbps),
+        ambr_downlink_kbps: kbps(&ambr["downlink"]).unwrap_or(current.ambr_downlink_kbps),
+        five_qi: qos["5qi"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(current.five_qi),
+        arp_priority: qos["arp"]["priorityLevel"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(current.arp_priority),
+    }
 }
 
 impl Smf {
@@ -114,26 +141,7 @@ impl Smf {
             five_qi: crate::gsm::DEFAULT_5QI,
             arp_priority: 8,
         });
-        // The session rule (TS 29.512 §5.6.2.7); one is expected.
-        let rule = decision["sessRules"]
-            .as_object()
-            .and_then(|rules| rules.values().next())
-            .cloned()
-            .unwrap_or_default();
-        let ambr = &rule["authSessAmbr"];
-        let qos = &rule["authDefQos"];
-        let policy = SessionPolicy {
-            ambr_uplink_kbps: kbps(&ambr["uplink"]).unwrap_or(fallback.ambr_uplink_kbps),
-            ambr_downlink_kbps: kbps(&ambr["downlink"]).unwrap_or(fallback.ambr_downlink_kbps),
-            five_qi: qos["5qi"]
-                .as_u64()
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(fallback.five_qi),
-            arp_priority: qos["arp"]["priorityLevel"]
-                .as_u64()
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(fallback.arp_priority),
-        };
+        let policy = decided(&decision, fallback);
         tracing::info!(
             supi = session.supi,
             psi = session.pdu_session_id,

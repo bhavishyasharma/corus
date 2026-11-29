@@ -16,6 +16,7 @@ pub mod subscription;
 mod update;
 
 pub use handover::{Admitted, PathSwitch, Required};
+pub use policy::AmPolicyUpdate;
 pub use sessions::N1N2;
 
 use std::sync::Arc;
@@ -78,6 +79,9 @@ pub enum UeEvent {
     },
     /// PDU SESSION RESOURCE RELEASE RESPONSE.
     SessionReleaseResponse(Vec<(u8, Vec<u8>)>),
+    /// PDU SESSION RESOURCE MODIFY RESPONSE: the sessions modified, each
+    /// with its transfer octets.
+    SessionModifyResponse(Vec<(u8, Vec<u8>)>),
     /// The UE, in CM-IDLE, is back on a new N2 connection.
     Reconnect(Reconnect),
     /// The UE registered afresh in another task: this one ends.
@@ -96,6 +100,9 @@ pub enum UeEvent {
     HandoverCancel,
     /// UPLINK RAN STATUS TRANSFER from the source gNB, for the target.
     RanStatus(corus_ngap::RANStatusTransfer_TransparentContainer),
+    /// A new AM policy from the PCF; already applied when a loop of the
+    /// task receives it.
+    AmPolicyUpdate(AmPolicyUpdate),
 }
 
 /// A new N2 connection for a UE in CM-IDLE: its INITIAL UE MESSAGE.
@@ -531,6 +538,7 @@ impl Ue {
                     UeEvent::N1N2(_)
                     | UeEvent::SessionSetupResponse { .. }
                     | UeEvent::SessionReleaseResponse(_)
+                    | UeEvent::SessionModifyResponse(_)
                     | UeEvent::Reconnect(_)
                     | UeEvent::PathSwitch(_)
                     | UeEvent::HandoverRequired(_)
@@ -538,7 +546,8 @@ impl Ue {
                     | UeEvent::HandoverFailure
                     | UeEvent::HandoverNotify(_)
                     | UeEvent::HandoverCancel
-                    | UeEvent::RanStatus(_),
+                    | UeEvent::RanStatus(_)
+                    | UeEvent::AmPolicyUpdate(_),
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -745,10 +754,12 @@ impl Ue {
                     | UeEvent::RanStatus(_),
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
+                Some(UeEvent::AmPolicyUpdate(update)) => self.send_am_policy(update).await?,
                 Some(UeEvent::SessionSetupResponse { setup, failed }) => {
                     self.session_setup_response(setup, failed).await?;
                 }
                 Some(UeEvent::SessionReleaseResponse(released)) => self.session_release_response(released).await?,
+                Some(UeEvent::SessionModifyResponse(modified)) => self.session_modify_response(modified).await?,
                 Some(UeEvent::Uplink(octets)) => {
                     let Some(message) = self.uplink(&octets) else { continue };
                     match message.body {
@@ -820,6 +831,10 @@ impl Ue {
         loop {
             match self.events.recv().await? {
                 UeEvent::N2Lost(gnb) if !gnb.same_channel(&self.gnb) => continue,
+                UeEvent::AmPolicyUpdate(update) => {
+                    self.apply_am_policy(update);
+                    return Some(UeEvent::AmPolicyUpdate(update));
+                }
                 event => return Some(event),
             }
         }

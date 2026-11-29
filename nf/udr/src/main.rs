@@ -34,6 +34,22 @@ enum Command {
 enum SubscriberCommand {
     /// Add or replace a subscriber's 5G-AKA (MILENAGE) credentials.
     Add(Box<AddArgs>),
+    /// Set a subscriber's policy data (TS 29.519): its subscriber
+    /// categories, for each slice and DNN. The PCF is notified of the
+    /// change.
+    Policy {
+        #[arg(long)]
+        supi: String,
+        /// A subscribed S-NSSAI, `sst` or `sst:sd` (repeatable).
+        #[arg(long = "slice", default_values_t = ["1".to_string()])]
+        slices: Vec<String>,
+        /// A subscribed DNN (repeatable).
+        #[arg(long = "dnn", default_values_t = ["internet".to_string()])]
+        dnns: Vec<String>,
+        /// A subscriber category (repeatable); none clears them.
+        #[arg(long = "subscriber-category")]
+        categories: Vec<String>,
+    },
     /// Print a subscriber's data as JSON.
     Show {
         #[arg(long)]
@@ -141,6 +157,18 @@ async fn main() -> anyhow::Result<()> {
                     };
                     provision::set_profile(&store, &supi, &profile).await?;
                     println!("{} {supi}", if created { "added" } else { "replaced" });
+                }
+                SubscriberCommand::Policy {
+                    supi,
+                    slices,
+                    dnns,
+                    categories,
+                } => {
+                    if provision::show(&store, &supi).await?.is_none() {
+                        bail!("no subscriber {supi}");
+                    }
+                    provision::set_policy(&store, &supi, &slices, &dnns, &categories).await?;
+                    println!("policy data set for {supi}");
                 }
                 SubscriberCommand::Show { supi } => {
                     let all = provision::show_all(&store, &supi).await?;

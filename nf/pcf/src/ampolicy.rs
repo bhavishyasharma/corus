@@ -2,7 +2,8 @@
 //! registered UE, created by the AMF at registration and deleted at
 //! deregistration. The policy is the RFSP index and the authorised UE-AMBR,
 //! from the rules that match the subscriber categories in the UE's AM
-//! policy data.
+//! policy data. When that data changes and the policy with it, the PCF
+//! notifies the AMF (`PolicyUpdateNotification`, TS 29.507 §4.2.4.2).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -16,8 +17,8 @@ use http::{HeaderMap, StatusCode, Uri, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::Pcf;
 use crate::policy::{self, Ambr, AmbrJson};
+use crate::{CALLBACK, Pcf};
 
 pub const BASE_PATH: &str = "/npcf-am-policy-control/v1";
 
@@ -46,9 +47,23 @@ struct PolicyAssociationUpdateRequest {
 #[derive(Debug, Clone)]
 struct Association {
     request: Value,
-    /// The UE's subscriber categories, read at creation.
+    /// The UE's subscriber categories.
     categories: Vec<String>,
     policy: Value,
+    /// The association's URI, for notifications.
+    location: String,
+    /// The subscription to the UE's AM policy data at the UDR.
+    subscription: Option<String>,
+}
+
+impl Association {
+    /// The subscribed UE-AMBR the AMF last gave.
+    fn subscribed(&self) -> Option<Ambr> {
+        self.request
+            .get("ueAmbr")
+            .and_then(|v| serde_json::from_value::<AmbrJson>(v.clone()).ok())
+            .and_then(|j| Ambr::from_json(&j))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -56,7 +71,11 @@ pub struct Associations(Mutex<HashMap<String, Association>>);
 
 impl Associations {
     pub fn count(&self) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.lock().len()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Association>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -68,6 +87,7 @@ pub fn router(pcf: Arc<Pcf>) -> Router {
             get(read).merge(delete(remove)),
         )
         .route(&format!("{BASE_PATH}/policies/{{polAssoId}}/update"), post(update))
+        .route(&format!("{CALLBACK}/am/{{polAssoId}}"), post(policy_data_changed))
         .with_state(pcf)
 }
 
@@ -91,6 +111,24 @@ fn policy_fields(pcf: &Pcf, categories: &[String], subscribed: Option<Ambr>) -> 
     policy
 }
 
+/// Put `fields` (a new decision) into `policy`; whether that changed it.
+fn apply(policy: &mut Value, fields: &Value) -> bool {
+    let mut changed = false;
+    for key in ["rfsp", "ueAmbr"] {
+        let new = fields.get(key).cloned();
+        if policy.get(key).cloned() != new {
+            changed = true;
+            match new {
+                Some(v) => policy[key] = v,
+                None => {
+                    policy.as_object_mut().map(|o| o.remove(key));
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// `POST /policies` (TS 29.507 §4.2.2): create the association; the
 /// answer is a `PolicyAssociation`.
 async fn create(
@@ -101,30 +139,36 @@ async fn create(
 ) -> Result<Response, SbiError> {
     let data: PolicyAssociationRequest =
         serde_json::from_value(request.clone()).map_err(|e| crate::invalid("PolicyAssociationRequest", &e))?;
-    let categories = match &pcf.udr {
-        Some(udr) => udr.am_categories(&data.supi).await,
-        None => Vec::new(),
+    let id = uuid::Uuid::new_v4().to_string();
+    let (categories, subscription) = match &pcf.udr {
+        Some(udr) => {
+            let notify = format!("{}{CALLBACK}/am/{id}", pcf.api_root);
+            let subscription = udr.subscribe(&data.supi, "am-data", &notify).await;
+            (udr.am_categories(&data.supi).await, subscription)
+        }
+        None => (Vec::new(), None),
     };
     let mut policy = policy_fields(&pcf, &categories, data.ue_ambr.as_ref().and_then(Ambr::from_json));
     policy["request"] = request.clone();
     // No optional features are supported.
     policy["suppFeat"] = json!("0");
-    let id = uuid::Uuid::new_v4().to_string();
     tracing::info!(supi = %data.supi, ?categories, rfsp = ?policy.get("rfsp"), ue_ambr = ?policy.get("ueAmbr"), "AM policy association created");
-    pcf.am_policies.0.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        id.clone(),
+    let location = format!("{}{BASE_PATH}/policies/{id}", crate::api_root(&headers, &uri));
+    pcf.am_policies.lock().insert(
+        id,
         Association {
             request,
             categories,
             policy: policy.clone(),
+            location: location.clone(),
+            subscription,
         },
     );
-    let location = format!("{}{BASE_PATH}/policies/{id}", crate::api_root(&headers, &uri));
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(policy)).into_response())
 }
 
 async fn read(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<Json<Value>, SbiError> {
-    let associations = pcf.am_policies.0.lock().unwrap_or_else(|e| e.into_inner());
+    let associations = pcf.am_policies.lock();
     let a = associations.get(&id).ok_or_else(|| not_found(&id))?;
     Ok(Json(a.policy.clone()))
 }
@@ -138,34 +182,72 @@ async fn update(
 ) -> Result<Json<Value>, SbiError> {
     let data: PolicyAssociationUpdateRequest =
         serde_json::from_value(data).map_err(|e| crate::invalid("PolicyAssociationUpdateRequest", &e))?;
-    let mut associations = pcf.am_policies.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut associations = pcf.am_policies.lock();
     let a = associations.get_mut(&id).ok_or_else(|| not_found(&id))?;
     if let Some(ambr) = &data.ue_ambr {
         a.request["ueAmbr"] = serde_json::to_value(ambr).expect("serialises");
     }
-    let subscribed = a
-        .request
-        .get("ueAmbr")
-        .and_then(|v| serde_json::from_value::<AmbrJson>(v.clone()).ok())
-        .and_then(|j| Ambr::from_json(&j));
-    let update = policy_fields(&pcf, &a.categories, subscribed);
-    for (key, value) in update.as_object().into_iter().flatten() {
-        a.policy[key] = value.clone();
-    }
+    let update = policy_fields(&pcf, &a.categories, a.subscribed());
+    apply(&mut a.policy, &update);
     Ok(Json(update))
 }
 
 /// `DELETE /policies/{id}` (TS 29.507 §4.2.4).
 async fn remove(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
-    let removed = pcf.am_policies.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-    match removed {
-        Some(a) => {
-            tracing::info!(
-                supi = a.request["supi"].as_str().unwrap_or(""),
-                "AM policy association deleted"
-            );
-            Ok(StatusCode::NO_CONTENT)
+    let removed = pcf.am_policies.lock().remove(&id);
+    let a = removed.ok_or_else(|| not_found(&id))?;
+    tracing::info!(
+        supi = a.request["supi"].as_str().unwrap_or(""),
+        "AM policy association deleted"
+    );
+    if let (Some(udr), Some(subscription)) = (&pcf.udr, &a.subscription) {
+        udr.unsubscribe(subscription).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The UE's AM policy data changed (TS 29.519
+/// `PolicyDataChangeNotification`): decide again, in the background.
+async fn policy_data_changed(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
+    if !pcf.am_policies.lock().contains_key(&id) {
+        return Err(not_found(&id));
+    }
+    tokio::spawn(decide_again(pcf, id));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Decide the association's policy again from the UE's policy data, and if
+/// it changed, notify the AMF (`PolicyUpdate`, TS 29.507 §4.2.4.2).
+async fn decide_again(pcf: Arc<Pcf>, id: String) {
+    let Some(udr) = &pcf.udr else { return };
+    let Some(supi) = pcf
+        .am_policies
+        .lock()
+        .get(&id)
+        .and_then(|a| a.request["supi"].as_str().map(str::to_string))
+    else {
+        return;
+    };
+    let categories = udr.am_categories(&supi).await;
+    let (target, update) = {
+        let mut associations = pcf.am_policies.lock();
+        let Some(a) = associations.get_mut(&id) else { return };
+        let fields = policy_fields(&pcf, &categories, a.subscribed());
+        a.categories = categories.clone();
+        if !apply(&mut a.policy, &fields) {
+            tracing::info!(%supi, ?categories, "AM policy data changed; the policy did not");
+            return;
         }
-        None => Err(not_found(&id)),
+        let mut update = fields;
+        update["resourceUri"] = json!(a.location);
+        let target = a.request["notificationUri"].as_str().unwrap_or_default().to_string();
+        (target, update)
+    };
+    let url = format!("{}/update", target.trim_end_matches('/'));
+    match pcf.client.post::<_, Value>(&url, &update).await {
+        Ok(_) => {
+            tracing::info!(%supi, ?categories, rfsp = ?update.get("rfsp"), ue_ambr = ?update.get("ueAmbr"), "AM policy update notified")
+        }
+        Err(e) => tracing::warn!(%supi, %url, error = %e, "AM policy update notification failed"),
     }
 }

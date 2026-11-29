@@ -95,7 +95,7 @@ impl Ue {
             "n1SmMsg": { "contentId": "n1SmMsg" },
             "anType": "3GPP_ACCESS",
             "ratType": "NR",
-            "smContextStatusUri": format!("http://{}/namf-callback/v1/sm-context-status/{supi}/{psi}", amf.config.sbi.bind),
+            "smContextStatusUri": format!("{}/namf-callback/v1/sm-context-status/{supi}/{psi}", amf.sbi_api_root()),
         });
         if let Some(dnn) = dnn {
             data["dnn"] = json!(dnn);
@@ -191,7 +191,7 @@ impl Ue {
         Ok(())
     }
 
-    /// Deliver an N1N2 message transfer: an N2 setup or release command (with
+    /// Deliver an N1N2 message transfer: an N2 setup, modify or release command (with
     /// the N1 message inside it), or N1 alone in DL NAS TRANSPORT.
     pub(super) async fn n1n2(&mut self, mut transfer: N1N2) -> Step<()> {
         if let Some(reply) = transfer.reply.take() {
@@ -221,6 +221,11 @@ impl Ue {
                     None,
                     self.ue_ambr(),
                 );
+                self.send_ngap(&pdu).await
+            }
+            Some((kind, n2)) if kind == "PDU_RES_MOD_REQ" => {
+                let pdu =
+                    ngap::pdu_session_resource_modify_request(self.amf_ue_ngap_id, self.ran_ue_ngap_id, psi, nas, n2);
                 self.send_ngap(&pdu).await
             }
             Some((kind, n2)) if kind == "PDU_RES_REL_CMD" => {
@@ -283,6 +288,20 @@ impl Ue {
                 continue;
             };
             let data = json!({ "n2SmInfo": { "contentId": "n2SmInfo" }, "n2SmInfoType": "PDU_RES_REL_RSP" });
+            self.update(psi, &session, data, vec![Part::new("n2SmInfo", NGAP, transfer)])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The gNB modified session resources (PDU SESSION RESOURCE MODIFY
+    /// RESPONSE), to the SMF.
+    pub(super) async fn session_modify_response(&mut self, modified: Vec<(u8, Vec<u8>)>) -> Step<()> {
+        for (psi, transfer) in modified {
+            let Some(session) = self.sessions.get(&psi).cloned() else {
+                continue;
+            };
+            let data = json!({ "n2SmInfo": { "contentId": "n2SmInfo" }, "n2SmInfoType": "PDU_RES_MOD_RSP" });
             self.update(psi, &session, data, vec![Part::new("n2SmInfo", NGAP, transfer)])
                 .await?;
         }

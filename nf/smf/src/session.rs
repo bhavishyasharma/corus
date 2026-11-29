@@ -261,6 +261,15 @@ async fn update_downlink(n4: &N4, upf_seid: u64, gnb: (Ipv4Addr, u32), end_marke
         .map(drop)
 }
 
+/// A new Session-AMBR for QER 1's MBR (PFCP Session Modification, TS 23.502
+/// §4.3.3.2 step 2b), in kbit/s.
+pub async fn update_ambr(n4: &N4, upf_seid: u64, ambr_kbps: (u64, u64)) -> Result<(), N4Error> {
+    let update = Ie::grouped(t::UPDATE_QER, vec![ies::qer_id(1), ies::mbr(ambr_kbps.0, ambr_kbps.1)]);
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
+        .await
+        .map(drop)
+}
+
 /// The PDR and FAR of indirect data forwarding.
 const FORWARDING_PDR: u16 = 3;
 const FORWARDING_FAR: u32 = 3;

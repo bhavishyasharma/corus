@@ -4,12 +4,19 @@ bind = "127.0.0.1:7783"
 [nrf]
 api-root = "http://127.0.0.1:7777"
 
-# The UDR is discovered through the NRF; the UE's policy data gives it the
-# subscriber category "gold" (run.sh provisions it).
+# The UDR is discovered through the NRF. run.sh provisions the UE's policy
+# data with the subscriber category "gold", then moves it to "silver".
 
 # The subscription's Session-AMBR and default QoS are authorised as they
-# are; [[sm-policies]] rules would limit them. The RFSP index goes to the
-# gNB.
+# are, but a "silver" UE's downlink is limited.
+[[sm-policies]]
+subscriber-category = "silver"
+max-session-ambr-downlink = "500 Mbps"
+
+# The RFSP index goes to the gNB.
 [[am-policies]]
 subscriber-category = "gold"
 rfsp = 1
+
+[[am-policies]]
+rfsp = 2

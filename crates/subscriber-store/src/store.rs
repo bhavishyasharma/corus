@@ -3,6 +3,11 @@
 //!
 //! Resources are JSON documents addressed by a [`Key`]. The store does not
 //! know the 3GPP data types; writers check documents against them.
+//!
+//! Every write is announced on a change feed ([`SubscriberStore::changes`]),
+//! whoever makes it: the UDR, or a provisioning tool writing the store
+//! directly. PostgreSQL announces them with `NOTIFY` (from a trigger), so
+//! a UDR sees the writes of other processes.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -11,7 +16,7 @@ use std::sync::Arc;
 use corus_sbi::{Cause, SbiError};
 use serde_json::Value;
 use sqlx::postgres::{PgPool, PgPoolOptions};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast};
 
 /// The address of one resource.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,13 +46,67 @@ impl Key {
 /// The subscriber store.
 #[derive(Debug, Clone)]
 pub enum SubscriberStore {
-    Memory(Arc<Mutex<BTreeMap<Key, Value>>>),
+    Memory(Arc<MemoryStore>),
     Postgres(PgPool),
 }
 
+/// Resources in memory, and their change feed.
+#[derive(Debug)]
+pub struct MemoryStore {
+    map: Mutex<BTreeMap<Key, Value>>,
+    changes: broadcast::Sender<Key>,
+}
+
+/// The PostgreSQL channel that `0002_changes.sql`'s trigger notifies.
+const CHANNEL: &str = "subscription_data";
+
+/// How many changes a feed's reader may fall behind before it loses some.
+const FEED_DEPTH: usize = 1024;
+
 impl SubscriberStore {
     pub fn memory() -> Self {
-        SubscriberStore::Memory(Arc::default())
+        SubscriberStore::Memory(Arc::new(MemoryStore {
+            map: Mutex::default(),
+            changes: broadcast::channel(FEED_DEPTH).0,
+        }))
+    }
+
+    /// The keys of resources as they are created, replaced or deleted. A
+    /// reader that falls far behind, or a PostgreSQL connection that is
+    /// lost for a while, misses changes (the receiver reports how many
+    /// when it lags).
+    pub async fn changes(&self) -> anyhow::Result<broadcast::Receiver<Key>> {
+        match self {
+            SubscriberStore::Memory(m) => Ok(m.changes.subscribe()),
+            SubscriberStore::Postgres(pool) => {
+                let mut listener = sqlx::postgres::PgListener::connect_with(pool).await?;
+                listener.listen(CHANNEL).await?;
+                let (tx, rx) = broadcast::channel(FEED_DEPTH);
+                tokio::spawn(async move {
+                    loop {
+                        match listener.recv().await {
+                            Ok(n) => match changed_key(n.payload()) {
+                                Some(key) => {
+                                    if tx.send(key).is_err() {
+                                        return;
+                                    }
+                                }
+                                None => tracing::warn!(payload = n.payload(), "unreadable change notification"),
+                            },
+                            Err(e) => {
+                                // The next recv reconnects.
+                                tracing::warn!(error = %e, "subscriber store change feed");
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                if tx.receiver_count() == 0 {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+                Ok(rx)
+            }
+        }
     }
 
     /// Connect to PostgreSQL and bring the schema up to date.
@@ -62,7 +121,7 @@ impl SubscriberStore {
 
     pub async fn get(&self, key: &Key) -> Result<Option<Value>, SbiError> {
         match self {
-            SubscriberStore::Memory(map) => Ok(map.lock().await.get(key).cloned()),
+            SubscriberStore::Memory(m) => Ok(m.map.lock().await.get(key).cloned()),
             SubscriberStore::Postgres(pool) => {
                 sqlx::query_scalar("SELECT data FROM subscription_data WHERE ue_id = $1 AND resource = $2 AND key = $3")
                     .bind(&key.ue_id)
@@ -78,7 +137,11 @@ impl SubscriberStore {
     /// Create or replace a resource. Returns whether it was created.
     pub async fn put(&self, key: &Key, data: Value) -> Result<bool, SbiError> {
         match self {
-            SubscriberStore::Memory(map) => Ok(map.lock().await.insert(key.clone(), data).is_none()),
+            SubscriberStore::Memory(m) => {
+                let created = m.map.lock().await.insert(key.clone(), data).is_none();
+                let _ = m.changes.send(key.clone());
+                Ok(created)
+            }
             SubscriberStore::Postgres(pool) => {
                 // `xmax = 0` holds for a freshly inserted row, not an updated one.
                 sqlx::query_scalar(
@@ -105,13 +168,14 @@ impl SubscriberStore {
         F: FnOnce(Value) -> Result<Value, SbiError>,
     {
         match self {
-            SubscriberStore::Memory(map) => {
-                let mut map = map.lock().await;
+            SubscriberStore::Memory(m) => {
+                let mut map = m.map.lock().await;
                 let Some(current) = map.get(key) else {
                     return Ok(None);
                 };
                 let new = update(current.clone())?;
                 map.insert(key.clone(), new.clone());
+                let _ = m.changes.send(key.clone());
                 Ok(Some(new))
             }
             SubscriberStore::Postgres(pool) => {
@@ -149,7 +213,13 @@ impl SubscriberStore {
     /// Delete a resource. Returns whether it existed.
     pub async fn delete(&self, key: &Key) -> Result<bool, SbiError> {
         match self {
-            SubscriberStore::Memory(map) => Ok(map.lock().await.remove(key).is_some()),
+            SubscriberStore::Memory(m) => {
+                let existed = m.map.lock().await.remove(key).is_some();
+                if existed {
+                    let _ = m.changes.send(key.clone());
+                }
+                Ok(existed)
+            }
             SubscriberStore::Postgres(pool) => {
                 let result =
                     sqlx::query("DELETE FROM subscription_data WHERE ue_id = $1 AND resource = $2 AND key = $3")
@@ -170,8 +240,8 @@ impl SubscriberStore {
     /// `after`, at most `limit`.
     pub async fn ue_ids(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>, SbiError> {
         match self {
-            SubscriberStore::Memory(map) => {
-                let map = map.lock().await;
+            SubscriberStore::Memory(m) => {
+                let map = m.map.lock().await;
                 let mut ids: Vec<String> = Vec::new();
                 for key in map.keys() {
                     if !key.ue_id.starts_with(prefix)
@@ -203,7 +273,8 @@ impl SubscriberStore {
     /// Every resource of one UE, in key order.
     pub async fn all(&self, ue_id: &str) -> Result<Vec<(Key, Value)>, SbiError> {
         match self {
-            SubscriberStore::Memory(map) => Ok(map
+            SubscriberStore::Memory(m) => Ok(m
+                .map
                 .lock()
                 .await
                 .iter()
@@ -229,11 +300,14 @@ impl SubscriberStore {
     /// Delete every resource of one UE. Returns how many there were.
     pub async fn delete_all(&self, ue_id: &str) -> Result<u64, SbiError> {
         match self {
-            SubscriberStore::Memory(map) => {
-                let mut map = map.lock().await;
-                let before = map.len();
-                map.retain(|k, _| k.ue_id != ue_id);
-                Ok((before - map.len()) as u64)
+            SubscriberStore::Memory(m) => {
+                let mut map = m.map.lock().await;
+                let gone: Vec<Key> = map.keys().filter(|k| k.ue_id == ue_id).cloned().collect();
+                for key in &gone {
+                    map.remove(key);
+                    let _ = m.changes.send(key.clone());
+                }
+                Ok(gone.len() as u64)
             }
             SubscriberStore::Postgres(pool) => Ok(sqlx::query("DELETE FROM subscription_data WHERE ue_id = $1")
                 .bind(ue_id)
@@ -245,9 +319,50 @@ impl SubscriberStore {
     }
 }
 
+/// The key in a change notification: `{"ueId", "resource", "key"}`.
+fn changed_key(payload: &str) -> Option<Key> {
+    let v: Value = serde_json::from_str(payload).ok()?;
+    Some(Key::new(v["ueId"].as_str()?.to_string(), v["resource"].as_str()?.to_string()).with_key(v["key"].as_str()?))
+}
+
 /// Database failures are 500 `SYSTEM_FAILURE` to the consumer; the detail
 /// goes to the log, not the response.
 fn db_error(e: sqlx::Error) -> SbiError {
     tracing::error!(error = %e, "subscriber store");
     SbiError::new(Cause::SystemFailure, "subscriber store failure")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn feed(store: &SubscriberStore) {
+        let mut changes = store.changes().await.unwrap();
+        let ue = format!("imsi-00101{:010}", std::process::id());
+        let key = Key::new(ue.clone(), "policy-am-data");
+        store
+            .put(&key, serde_json::json!({ "subscCats": ["gold"] }))
+            .await
+            .unwrap();
+        store.update(&key, Ok).await.unwrap();
+        store.delete(&key).await.unwrap();
+        store.put(&key, serde_json::json!({})).await.unwrap();
+        store.delete_all(&ue).await.unwrap();
+        for _ in 0..5 {
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
+                .await
+                .expect("a change")
+                .unwrap();
+            assert_eq!(got, key);
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_are_announced() {
+        feed(&SubscriberStore::memory()).await;
+        match std::env::var("CORUS_TEST_DATABASE_URL") {
+            Ok(url) => feed(&SubscriberStore::postgres(&url, 2).await.unwrap()).await,
+            Err(_) => eprintln!("CORUS_TEST_DATABASE_URL is not set; testing the in-memory store only"),
+        }
+    }
 }

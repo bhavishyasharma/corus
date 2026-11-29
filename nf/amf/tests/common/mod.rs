@@ -45,6 +45,8 @@ pub struct Core {
     pub upf: Option<FakeUpf>,
     /// With [`Core::start_with_pcf`]: the PCF.
     pub pcf: Option<Arc<corus_pcf::Pcf>>,
+    /// The UDR's subscriber store.
+    pub store: SubscriberStore,
     pub _stops: Vec<oneshot::Sender<()>>,
 }
 
@@ -115,7 +117,7 @@ impl Core {
         let (l, _) = listener().await;
         tokio::spawn(corus_udr::serve_registered(
             l,
-            store,
+            store.clone(),
             Some(nrf.clone()),
             stopper(&mut stops),
         ));
@@ -221,6 +223,7 @@ impl Core {
             smf,
             upf,
             pcf: pcf_state,
+            store,
             _stops: stops,
         }
     }

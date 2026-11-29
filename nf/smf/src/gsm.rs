@@ -146,6 +146,36 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
     m.encode().expect("encodes")
 }
 
+/// The default QoS flow description with a new 5QI (TS 24.501
+/// §9.11.4.12): QFI 1, "modify existing", one parameter.
+pub fn modified_qos_flow_descriptions(five_qi: u8) -> Vec<u8> {
+    vec![
+        DEFAULT_QFI & 0x3f,
+        0x60, // operation code 011 (modify existing)
+        0x41, // E = 1 (parameters list included), one parameter
+        0x01, // parameter: 5QI
+        0x01, // length
+        five_qi,
+    ]
+}
+
+/// PDU SESSION MODIFICATION COMMAND (TS 24.501 §8.3.9), network-requested
+/// (no PTI, §6.3.2.2): the new Session-AMBR and, if it changed, the default
+/// QoS flow's new 5QI.
+pub fn modification_command(pdu_session_id: u8, ambr: Vec<u8>, five_qi: Option<u8>) -> Vec<u8> {
+    let mut m = GsmMessage::new(pdu_session_id, 0, GsmBody::ModificationCommand);
+    m.ies.set(iei::SESSION_AMBR, ambr).expect("defined");
+    if let Some(five_qi) = five_qi {
+        m.ies
+            .set(
+                iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS,
+                modified_qos_flow_descriptions(five_qi),
+            )
+            .expect("defined");
+    }
+    m.encode().expect("encodes")
+}
+
 pub fn establishment_reject(pdu_session_id: u8, pti: u8, cause: u8) -> Vec<u8> {
     GsmMessage::new(pdu_session_id, pti, GsmBody::EstablishmentReject { cause })
         .encode()
@@ -189,5 +219,21 @@ mod tests {
         assert_eq!(m.ies.get(iei::PDU_ADDRESS), Some(&[1, 10, 45, 0, 2][..]));
         assert_eq!(m.ies.get(iei::DNN), Some(&b"\x08internet"[..]));
         assert_eq!(m.ies.unknown().count(), 0);
+    }
+
+    #[test]
+    fn modification_command_decodes() {
+        let octets = modification_command(1, session_ambr(10_000, 20_000), Some(8));
+        let m = GsmMessage::decode(&octets).unwrap();
+        assert_eq!(m.body, GsmBody::ModificationCommand);
+        assert_eq!(m.pti, 0);
+        assert_eq!(
+            m.ies.get(iei::SESSION_AMBR),
+            Some(&[0x01, 0x4e, 0x20, 0x01, 0x27, 0x10][..])
+        );
+        assert_eq!(
+            m.ies.get(iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS),
+            Some(&[0x01, 0x60, 0x41, 0x01, 0x01, 0x08][..])
+        );
     }
 }

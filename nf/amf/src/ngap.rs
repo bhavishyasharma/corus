@@ -635,6 +635,35 @@ pub fn pdu_session_resource_release_command(
     )
 }
 
+/// PDU SESSION RESOURCE MODIFY REQUEST (TS 38.413 §9.2.1.5) for one
+/// session, with the UE's NAS message for it.
+pub fn pdu_session_resource_modify_request(
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    pdu_session_id: u8,
+    nas: Option<Vec<u8>>,
+    transfer: Vec<u8>,
+) -> NGAP_PDU {
+    use PDUSessionResourceModifyRequestProtocolIEs_EntryValue as V;
+    let item = PDUSessionResourceModifyItemModReq {
+        pdu_session_id: PDUSessionID(pdu_session_id),
+        nas_pdu: nas.map(NAS_PDU),
+        pdu_session_resource_modify_request_transfer:
+            PDUSessionResourceModifyItemModReqPDUSessionResourceModifyRequestTransfer(transfer),
+        ie_extensions: None,
+    };
+    let ies = ies!(PDUSessionResourceModifyRequestProtocolIEs, PDUSessionResourceModifyRequestProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+        (ID_PDU_SESSION_RESOURCE_MODIFY_LIST_MOD_REQ, REJECT, Id_PDUSessionResourceModifyListModReq(PDUSessionResourceModifyListModReq(vec![item]))),
+    );
+    initiating(
+        ID_PDU_SESSION_RESOURCE_MODIFY,
+        Criticality::REJECT,
+        InitiatingMessageValue::Id_PDUSessionResourceModify(PDUSessionResourceModifyRequest { protocol_i_es: ies }),
+    )
+}
+
 /// UE CONTEXT RELEASE COMMAND (TS 38.413 §9.2.2.5).
 pub fn ue_context_release_command(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, cause: Cause) -> NGAP_PDU {
     use UEContextReleaseCommandProtocolIEs_EntryValue as V;
@@ -651,6 +680,45 @@ pub fn ue_context_release_command(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, caus
         ID_UE_CONTEXT_RELEASE,
         Criticality::REJECT,
         InitiatingMessageValue::Id_UEContextRelease(UEContextReleaseCommand { protocol_i_es: ies }),
+    )
+}
+
+/// UE CONTEXT MODIFICATION REQUEST (TS 38.413 §9.2.2.7) with a new RFSP
+/// index and UE-AMBR (uplink, downlink, in bit/s), as after an AM policy
+/// update (TS 23.502 §4.16.2.2).
+pub fn ue_context_modification_request(
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    rfsp: Option<u16>,
+    ue_ambr: Option<(u64, u64)>,
+) -> NGAP_PDU {
+    use UEContextModificationRequestProtocolIEs_EntryValue as V;
+    let mut ies = ies!(UEContextModificationRequestProtocolIEs, UEContextModificationRequestProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+    );
+    if let Some(rfsp) = rfsp {
+        ies.0.push(UEContextModificationRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_INDEX_TO_RFSP),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_IndexToRFSP(IndexToRFSP(rfsp)),
+        });
+    }
+    if let Some((uplink, downlink)) = ue_ambr {
+        ies.0.push(UEContextModificationRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_UE_AGGREGATE_MAXIMUM_BIT_RATE),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_UEAggregateMaximumBitRate(UEAggregateMaximumBitRate {
+                ue_aggregate_maximum_bit_rate_dl: BitRate(downlink),
+                ue_aggregate_maximum_bit_rate_ul: BitRate(uplink),
+                ie_extensions: None,
+            }),
+        });
+    }
+    initiating(
+        ID_UE_CONTEXT_MODIFICATION,
+        Criticality::REJECT,
+        InitiatingMessageValue::Id_UEContextModification(UEContextModificationRequest { protocol_i_es: ies }),
     )
 }
 

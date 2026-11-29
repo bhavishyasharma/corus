@@ -9,6 +9,7 @@
 //! On Linux, [`run`] makes them from SCTP connections ([`sctp`]); tests make
 //! them in memory.
 
+mod callback;
 mod comm;
 pub mod config;
 mod gnb;
@@ -100,6 +101,8 @@ pub struct Amf {
     /// UE tasks by the 5G-TMSI of their 5G-GUTI, to find a UE that comes
     /// back from CM-IDLE.
     tmsis: Mutex<HashMap<u32, mpsc::Sender<UeEvent>>>,
+    /// The address the SBI is served on (as advertised), once it is.
+    sbi_addr: std::sync::OnceLock<std::net::SocketAddr>,
 }
 
 /// An authentication started at the AUSF (TS 29.509 §5.2.2.2.2).
@@ -143,6 +146,7 @@ impl Amf {
             ues: Mutex::default(),
             supis: Mutex::default(),
             tmsis: Mutex::default(),
+            sbi_addr: std::sync::OnceLock::new(),
             gnbs: Mutex::default(),
         }))
     }
@@ -306,9 +310,10 @@ impl Amf {
         }
     }
 
-    /// This AMF's own SBI apiRoot, for callbacks.
+    /// This AMF's own SBI apiRoot, for callbacks: where it serves, or else
+    /// the configured address.
     fn sbi_api_root(&self) -> String {
-        let bind = self.config.sbi.bind;
+        let bind = self.sbi_addr.get().copied().unwrap_or(self.config.sbi.bind);
         let ip = match bind.ip() {
             ip if ip.is_unspecified() => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             ip => ip,
@@ -461,12 +466,21 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let local = listener.local_addr()?;
+    let _ = amf.sbi_addr.set(match &amf.config.nrf {
+        Some(nrf_config) => advertised_addr(nrf_config, local),
+        None => local,
+    });
     let registration = amf.config.nrf.as_ref().zip(amf.nrf.clone()).map(|(nrf_config, nrf)| {
         let profile = nf_profile(amf.nf_instance_id, "AMF", advertised_addr(nrf_config, local), SERVICES);
         Registration::start(nrf, profile)
     });
     tracing::info!(addr = %local, nf_instance_id = %amf.nf_instance_id, "AMF serving SBI");
-    let result = corus_sbi::server::serve(listener, comm::router(amf), shutdown).await;
+    let result = corus_sbi::server::serve(
+        listener,
+        comm::router(amf.clone()).merge(callback::router(amf)),
+        shutdown,
+    )
+    .await;
     if let Some(registration) = registration {
         registration.stop().await;
     }

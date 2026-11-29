@@ -313,8 +313,8 @@ impl Sessions {
             .collect()
     }
 
-    /// PFCP Session Modification (TS 29.244 §7.5.4): FARs updated, PDRs and
-    /// FARs created or removed. Returns the SMF's SEID and Created PDR IEs.
+    /// PFCP Session Modification (TS 29.244 §7.5.4): FARs and the QER's MBR
+    /// updated, PDRs and FARs created or removed. Returns the SMF's SEID and Created PDR IEs.
     fn modify(&self, seid: u64, request: &Message) -> Result<(u64, Vec<Ie>), Reject> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = sessions
@@ -371,6 +371,14 @@ impl Sessions {
                 }
             }
         }
+        // A new Session-AMBR (TS 23.502 §4.3.3.2).
+        let mut new_mbr = false;
+        for ie in request.all(t::UPDATE_QER) {
+            if let Some(mbr) = ie.child(t::MBR) {
+                session.mbr = Some(ies::read_mbr(mbr)?);
+                new_mbr = true;
+            }
+        }
         for ie in request.all(t::REMOVE_PDR) {
             if let Some(id) = ie.child(t::PDR_ID).map(ies::read_uint).transpose()? {
                 session.pdrs.remove(&(id as u16));
@@ -394,6 +402,9 @@ impl Sessions {
         }
         let cp_seid = session.cp_seid;
         self.install(session);
+        if new_mbr {
+            self.police(session);
+        }
         for old in end_markers {
             match self.datapath.send_end_marker(old.teid, old.ipv4) {
                 Ok(()) => tracing::info!(gnb = %old.ipv4, teid = old.teid, "end marker sent"),

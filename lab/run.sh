@@ -63,6 +63,14 @@ ip netns exec ran ping -I uesimtun0 -c 3 -W 2 10.201.0.2 > "$RUN/ping.log" 2>&1
 PING=$?
 cat "$RUN/ping.log"
 
+# The operator moves the UE from "gold" to "silver" in the UDR's store. The
+# UDR notifies the PCF, which decides again: the AMF gets a new RFSP index
+# (to the gNB, UE CONTEXT MODIFICATION), the SMF a new Session-AMBR (to the
+# UPF; UERANSIM ignores the PDU session modification that goes with it).
+(cd "$C" && "$B/corus-udr" --config udr.toml subscriber policy --supi $SUPI --subscriber-category silver) 2>/dev/null
+wait_for amf "UE context modified"
+wait_for smf "SM policy updated by the PCF"
+
 # AN release: the gNB releases the UE, which goes to CM-IDLE; the next ping
 # needs a Service Request.
 GNB=$(ip netns exec ran "$U/build/nr-cli" --dump | grep -i gnb | head -1)
@@ -133,10 +141,12 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/amf.log" | grep -q "AM policy from the PCF" && strip "$RUN/smf.log" | grep -q "SM policy from the PCF" \
    && strip "$RUN/pcf.log" | grep "AM policy association created" | grep -q 'categories=\["gold"\]' \
    && strip "$RUN/pcf.log" | grep "SM policy association created" | grep -q 'categories=\["gold"\]' \
+   && strip "$RUN/pcf.log" | grep -q "AM policy update notified" && strip "$RUN/pcf.log" | grep -q "SM policy update notified" \
+   && strip "$RUN/amf.log" | grep -q "UE context modified" && strip "$RUN/smf.log" | grep -q "SM policy updated by the PCF" \
    && strip "$RUN/amf.log" | grep -q "registration updated" && strip "$RUN/amf.log" | grep -q "paging" \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered (logs in $LOG)"
+  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

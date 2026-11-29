@@ -5,12 +5,15 @@
 //! authentication status), the provisioned access and mobility, SMF
 //! selection and session management data (TS 29.505), and the UE's access
 //! and mobility and session management policy data (TS 29.519), kept in
-//! PostgreSQL or in memory ([`store`]).
+//! PostgreSQL or in memory ([`store`]); and subscriptions to policy data
+//! changes ([`subscriptions`]).
 
 pub mod api;
 pub mod config;
+pub mod subscriptions;
 
 use std::future::Future;
+use std::sync::Arc;
 
 use anyhow::Context;
 use corus_sbi::client::SbiClient;
@@ -27,6 +30,14 @@ pub const SERVICES: &[Service] = &[Service {
     api_version_in_uri: "v2",
     api_full_version: "2.4.2",
 }];
+
+/// The UDR's shared state.
+#[derive(Debug)]
+pub struct Udr {
+    pub store: SubscriberStore,
+    pub subscriptions: subscriptions::Subscriptions,
+    client: SbiClient,
+}
 
 /// Open the configured subscriber store.
 pub async fn open_store(config: &StoreConfig) -> anyhow::Result<SubscriberStore> {
@@ -77,8 +88,17 @@ where
         }
         None => None,
     };
+    let udr = Arc::new(Udr {
+        store: store.clone(),
+        subscriptions: Default::default(),
+        client: SbiClient::new()?,
+    });
+    let changes = store.changes().await.context("following the store's changes")?;
+    let notifier = tokio::spawn(subscriptions::notify_changes(udr.clone(), changes));
     tracing::info!(addr = %local, "UDR serving SBI");
-    let result = corus_sbi::server::serve(listener, api::router(store), shutdown).await;
+    let router = api::router(store).merge(subscriptions::router(udr));
+    let result = corus_sbi::server::serve(listener, router, shutdown).await;
+    notifier.abort();
     if let Some(registration) = registration {
         registration.stop().await;
     }

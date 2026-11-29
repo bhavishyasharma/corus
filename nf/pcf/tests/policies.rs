@@ -159,6 +159,11 @@ async fn am_policy_association() {
 /// A UDR with policy data for one UE: subscriber category "gold" for
 /// slice 1 and DNN internet.
 async fn udr() -> (String, oneshot::Sender<()>) {
+    let (root, stop, _) = udr_with_store().await;
+    (root, stop)
+}
+
+async fn udr_with_store() -> (String, oneshot::Sender<()>, corus_udr::SubscriberStore) {
     let store = corus_udr::SubscriberStore::memory();
     corus_udr::provision::set_policy(
         &store,
@@ -172,10 +177,10 @@ async fn udr() -> (String, oneshot::Sender<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let (stop, stopped) = oneshot::channel::<()>();
-    tokio::spawn(corus_udr::serve(listener, store, async {
+    tokio::spawn(corus_udr::serve(listener, store.clone(), async {
         let _ = stopped.await;
     }));
-    (root, stop)
+    (root, stop, store)
 }
 
 #[tokio::test]
@@ -251,4 +256,135 @@ async fn an_unreachable_udr_leaves_the_rules_without_categories() {
         .unwrap();
     assert_eq!(created.status, StatusCode::CREATED);
     assert_eq!(created.body.unwrap()["rfsp"], 5);
+}
+
+/// A notification endpoint: the path and body of each request.
+async fn notifications() -> (String, tokio::sync::mpsc::UnboundedReceiver<(String, Value)>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().fallback(move |uri: http::Uri, axum::Json(body): axum::Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send((uri.path().to_string(), body));
+            StatusCode::NO_CONTENT
+        }
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await });
+    (root, rx)
+}
+
+async fn next(rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Value)>) -> (String, Value) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a notification")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn policy_data_changes_are_notified() {
+    let (udr, _udr_stop, store) = udr_with_store().await;
+    let config = format!(
+        r#"
+        [udr]
+        api-root = "{udr}"
+        [[sm-policies]]
+        subscriber-category = "gold"
+        max-session-ambr-downlink = "100 Mbps"
+        [[am-policies]]
+        subscriber-category = "gold"
+        rfsp = 1
+        [[am-policies]]
+        rfsp = 5
+        "#
+    );
+    let (root, pcf, _stop) = start(&config).await;
+    let (consumer, mut notified) = notifications().await;
+    let client = SbiClient::new().unwrap();
+
+    let mut sm = context();
+    sm["notificationUri"] = json!(format!("{consumer}/smf/1"));
+    let created = client
+        .post::<_, Value>(&format!("{root}/npcf-smpolicycontrol/v1/sm-policies"), &sm)
+        .await
+        .unwrap();
+    let sm_location = created.headers[header::LOCATION].to_str().unwrap().to_string();
+    let rule = &created.body.unwrap()["sessRules"]["session-rule-1"];
+    assert_eq!(rule["authSessAmbr"]["downlink"], "100 Mbps", "gold");
+    let am = json!({
+        "notificationUri": format!("{consumer}/amf/1"),
+        "supi": "imsi-001010000000001",
+        "suppFeat": "",
+    });
+    let created = client
+        .post::<_, Value>(&format!("{root}/npcf-am-policy-control/v1/policies"), &am)
+        .await
+        .unwrap();
+    let am_location = created.headers[header::LOCATION].to_str().unwrap().to_string();
+    assert_eq!(created.body.unwrap()["rfsp"], 1);
+
+    // The operator moves the UE from gold to silver.
+    corus_udr::provision::set_policy(
+        &store,
+        "imsi-001010000000001",
+        &["1".into()],
+        &["internet".into()],
+        &["silver".into()],
+    )
+    .await
+    .unwrap();
+    let mut got = [next(&mut notified).await, next(&mut notified).await];
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    let (path, update) = &got[0];
+    assert_eq!(path, "/amf/1/update");
+    assert_eq!(update["resourceUri"], json!(am_location));
+    assert_eq!(update["rfsp"], 5);
+    let (path, notification) = &got[1];
+    assert_eq!(path, "/smf/1/update");
+    assert_eq!(notification["resourceUri"], json!(sm_location));
+    assert_eq!(
+        notification["smPolicyDecision"]["sessRules"]["session-rule-1"]["authSessAmbr"],
+        json!({ "uplink": "200 Mbps", "downlink": "500 Mbps" }),
+        "the subscription, no longer limited"
+    );
+    let read = client.get::<Value>(&am_location).await.unwrap().body.unwrap();
+    assert_eq!(read["rfsp"], 5);
+
+    // Nothing that alters a decision: no notification.
+    corus_udr::provision::set_policy(
+        &store,
+        "imsi-001010000000001",
+        &["1".into()],
+        &["internet".into()],
+        &["bronze".into()],
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), notified.recv())
+            .await
+            .is_err()
+    );
+
+    // Once the associations end, so do their subscriptions.
+    client.delete::<Value>(&am_location).await.unwrap();
+    client
+        .post::<_, Value>(&format!("{sm_location}/delete"), &json!({}))
+        .await
+        .unwrap();
+    assert_eq!((pcf.am_policies.count(), pcf.sm_policies.count()), (0, 0));
+    corus_udr::provision::set_policy(
+        &store,
+        "imsi-001010000000001",
+        &["1".into()],
+        &["internet".into()],
+        &["gold".into()],
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), notified.recv())
+            .await
+            .is_err()
+    );
 }

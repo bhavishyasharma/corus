@@ -220,6 +220,25 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &association, id.0, UeEvent::SessionReleaseResponse(released)).await;
                     }
                 }
+                SuccessfulOutcomeValue::Id_PDUSessionResourceModify(response) => {
+                    use PDUSessionResourceModifyResponseProtocolIEs_EntryValue as Ie;
+                    let ies = &response.protocol_i_es;
+                    if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
+                        let modified = find_ie!(ies, Ie::Id_PDUSessionResourceModifyListModRes)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| {
+                                        (
+                                            i.pdu_session_id.0,
+                                            i.pdu_session_resource_modify_response_transfer.0.clone(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        route(&amf, &association, id.0, UeEvent::SessionModifyResponse(modified)).await;
+                    }
+                }
                 SuccessfulOutcomeValue::Id_HandoverResourceAllocation(ack) => {
                     use HandoverRequestAcknowledgeProtocolIEs_EntryValue as Ie;
                     let ies = &ack.protocol_i_es;
@@ -252,6 +271,9 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &association, id.0, UeEvent::ReleaseComplete).await;
                     }
                 }
+                SuccessfulOutcomeValue::Id_UEContextModification(_) => {
+                    tracing::info!(%peer, "UE context modified");
+                }
                 _ => tracing::debug!(%peer, "successful outcome not handled"),
             },
             NGAP_PDU::UnsuccessfulOutcome(m) => match m.value {
@@ -266,6 +288,9 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     if let Some(id) = find_ie!(failure.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
                         route(&amf, &association, id.0, UeEvent::HandoverFailure).await;
                     }
+                }
+                UnsuccessfulOutcomeValue::Id_UEContextModification(_) => {
+                    tracing::warn!(%peer, "UE context modification failed");
                 }
                 _ => tracing::debug!(%peer, "unsuccessful outcome not handled"),
             },

@@ -33,6 +33,10 @@ pub fn router(smf: Arc<Smf>) -> Router {
             &format!("{BASE_PATH}/sm-contexts/{{smContextRef}}/release"),
             post(release),
         )
+        .route(
+            "/nsmf-callback/v1/sm-policy-notify/{smContextRef}/update",
+            post(sm_policy_update),
+        )
         .with_state(smf)
 }
 
@@ -329,6 +333,10 @@ async fn update(
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             info_type::PDU_RES_REL_RSP => return Ok(StatusCode::NO_CONTENT.into_response()),
+            info_type::PDU_RES_MOD_RSP => {
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session modified at the gNB");
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
             // Xn handover (TS 23.502 §4.9.1.2.2): the target gNB's tunnel.
             info_type::PATH_SWITCH_REQ => {
                 let gnb = n2::path_switch_tunnel(&n2.body).ok_or_else(|| {
@@ -371,6 +379,14 @@ async fn update(
                 ];
                 return Ok(Multipart::new(body, parts).into_response());
             }
+            GsmBody::ModificationComplete => {
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session modified at the UE");
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            GsmBody::ModificationCommandReject { cause } => {
+                tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, cause, "the UE rejected the PDU session modification");
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
             GsmBody::ReleaseComplete => {
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session released by the UE");
                 smf.remove(&reference).await;
@@ -385,6 +401,23 @@ async fn update(
         }
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `UpdateNotify` from the PCF (TS 29.512 §4.2.3.2): an
+/// `SmPolicyNotification` with the session's new decision. The SMF answers
+/// at once and applies it in the background.
+async fn sm_policy_update(
+    State(smf): State<Arc<Smf>>,
+    Path(reference): Path<String>,
+    corus_sbi::Json(notification): corus_sbi::Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    let context = smf.context(&reference)?;
+    let decision = &notification["smPolicyDecision"];
+    if decision.is_object() {
+        let policy = crate::policy::decided(decision, context.policy);
+        tokio::spawn(smf.clone().apply_policy(reference, policy));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// How long indirect data forwarding stays after a handover completes.
@@ -421,6 +454,58 @@ impl Smf {
             c.handover_target = None;
         });
         Ok(())
+    }
+
+    /// A new policy for the session from the PCF: network-requested PDU
+    /// session modification (TS 23.502 §4.3.3.2). The UPF gets the new
+    /// Session-AMBR; with the user plane up, the UE gets a PDU SESSION
+    /// MODIFICATION COMMAND inside the gNB's PDU SESSION RESOURCE MODIFY
+    /// REQUEST. With it down, the next setup of the user plane carries the
+    /// new policy to the gNB.
+    async fn apply_policy(self: Arc<Self>, reference: String, new: crate::subscription::SessionPolicy) {
+        let Ok(context) = self.context(&reference) else { return };
+        let old = context.policy;
+        if old == new {
+            return;
+        }
+        let (supi, psi) = (&context.supi, context.pdu_session_id);
+        self.with_context(&reference, |c| c.policy = new);
+        tracing::info!(
+            %supi,
+            psi,
+            ambr_uplink_kbps = new.ambr_uplink_kbps,
+            ambr_downlink_kbps = new.ambr_downlink_kbps,
+            five_qi = new.five_qi,
+            "SM policy updated by the PCF"
+        );
+        if (old.ambr_uplink_kbps, old.ambr_downlink_kbps) != (new.ambr_uplink_kbps, new.ambr_downlink_kbps) {
+            let ambr = (u64::from(new.ambr_uplink_kbps), u64::from(new.ambr_downlink_kbps));
+            if let Err(e) = session::update_ambr(&self.n4, context.upf_seid, ambr).await {
+                tracing::warn!(%supi, error = %e, "PFCP session modification failed");
+            }
+        }
+        if context.gnb_n3.is_none() {
+            tracing::info!(%supi, psi, "user plane down; its next setup carries the new policy");
+            return;
+        }
+        let command = gsm::modification_command(
+            psi,
+            gsm::session_ambr(new.ambr_uplink_kbps, new.ambr_downlink_kbps),
+            (new.five_qi != old.five_qi).then_some(new.five_qi),
+        );
+        let transfer = n2::modify_request_transfer(
+            u64::from(new.ambr_uplink_kbps) * 1000,
+            u64::from(new.ambr_downlink_kbps) * 1000,
+            new.five_qi,
+            new.arp_priority,
+        );
+        match self
+            .n1n2_transfer(&context, Some(command), Some((info_type::PDU_RES_MOD_REQ, transfer)))
+            .await
+        {
+            Ok(cause) => tracing::info!(%supi, psi, %cause, "PDU session modification sent"),
+            Err(e) => tracing::warn!(%supi, psi, error = %e, "PDU session modification: N1N2 transfer failed"),
+        }
     }
 
     /// Remove the UPF's indirect data forwarding.

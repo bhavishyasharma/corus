@@ -5,8 +5,10 @@
 //! 29.507) for the AMF's UEs. The PCF authorises the subscribed values the
 //! SMF and AMF pass in, within the operator's rules in its configuration
 //! ([`policy`]), which can match the subscriber categories in the UE's
-//! policy data from the UDR ([`udr`], TS 29.519). The PCF registers with
-//! the NRF when one is configured, and discovers the UDR through it.
+//! policy data from the UDR ([`udr`], TS 29.519). The PCF subscribes to
+//! changes of that data, and when a change alters a decision it notifies
+//! the SMF or AMF of the new one. The PCF registers with the NRF when one
+//! is configured, and discovers the UDR through it.
 
 pub mod ampolicy;
 pub mod config;
@@ -50,7 +52,16 @@ pub struct Pcf {
     pub am_policies: ampolicy::Associations,
     /// Where policy data is read, if anywhere.
     pub udr: Option<udr::UdrClient>,
+    /// Sends policy update notifications.
+    pub client: SbiClient,
+    /// `http://{address}` of this PCF, for its notification URIs.
+    pub api_root: String,
 }
+
+/// Where the UDR notifies the PCF of policy data changes (TS 29.519
+/// `PolicyDataChangeNotification`): `{CALLBACK}/am/{id}` for an AM policy
+/// association, `{CALLBACK}/sm/{id}` for an SM one.
+pub(crate) const CALLBACK: &str = "/npcf-callback/v1/policy-data";
 
 /// `http://<authority>` of a request, for the Location of what it creates.
 pub(crate) fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
@@ -128,12 +139,18 @@ where
         Registration::start(nrf, profile)
     });
 
+    let api_root = format!(
+        "http://{}",
+        config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
+    );
     let pcf = Arc::new(Pcf {
         config,
         nf_instance_id,
         sm_policies: Default::default(),
         am_policies: Default::default(),
         udr,
+        client: client.clone(),
+        api_root,
     });
     started(pcf.clone());
     tracing::info!(addr = %local, %nf_instance_id, "PCF serving SBI");
