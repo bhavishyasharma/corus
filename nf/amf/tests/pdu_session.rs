@@ -1108,8 +1108,9 @@ fn gsm_in(ue: &mut Ue, nas: &[u8]) -> GsmMessage {
 /// The operator changes the UE's policy data while it has a session: the
 /// UDR notifies the PCF, which decides again and notifies the AMF (a new
 /// RFSP index, to the gNB in UE CONTEXT MODIFICATION REQUEST) and the SMF
-/// (a new Session-AMBR and 5QI: to the UPF, and to the UE and gNB in a
-/// network-requested PDU session modification, TS 23.502 §4.3.3.2).
+/// (a new Session-AMBR and 5QI, and a PCC rule gone: to the UPF, and to
+/// the UE and gNB in a network-requested PDU session modification, TS
+/// 23.502 §4.3.3.2). The PCC rule's QoS flow was set up with the session.
 #[tokio::test]
 async fn policy_update_from_the_pcf() {
     let core = Core::start_with_pcf(
@@ -1123,6 +1124,16 @@ async fn policy_update_from_the_pcf() {
         rfsp = 3
         [[am-policies]]
         rfsp = 5
+        [[pcc-rules]]
+        id = "voice"
+        subscriber-category = "gold"
+        precedence = 10
+        flows = ["permit out 17 from 10.201.0.2 5000 to assigned"]
+        5qi = 1
+        max-bitrate-uplink = "128 Kbps"
+        max-bitrate-downlink = "128 Kbps"
+        guaranteed-bitrate-uplink = "64 Kbps"
+        guaranteed-bitrate-downlink = "64 Kbps"
         "#,
     )
     .await;
@@ -1145,7 +1156,33 @@ async fn policy_update_from_the_pcf() {
     use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
     let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
     let accept = gsm_in(&mut ue, &items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
-    assert!(matches!(accept.body, GsmBody::EstablishmentAccept { .. }));
+    let GsmBody::EstablishmentAccept { qos_rules, .. } = &accept.body else {
+        panic!("expected the accept")
+    };
+    // The default rule (ID 1, QFI 1) and the voice rule (ID 2, QFI 2).
+    assert_eq!(&qos_rules[..3], &[0x01, 0x00, 0x06]);
+    assert_eq!(qos_rules[9], 0x02, "the voice rule's ID");
+    assert_eq!(*qos_rules.last().unwrap(), 0x02, "the voice rule's QFI");
+    let flows = accept.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).unwrap();
+    assert_eq!(&flows[6..9], &[0x02, 0x20, 0x45], "QFI 2 created, with 5 parameters");
+    let transfer: PDUSessionResourceSetupRequestTransfer =
+        decode_value(&items.0[0].pdu_session_resource_setup_request_transfer.0).unwrap();
+    use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as ST;
+    let setup_flows = find_ie!(transfer.protocol_i_es, ST::Id_QosFlowSetupRequestList).unwrap();
+    assert_eq!(setup_flows.0.len(), 2);
+    let gbr = setup_flows.0[1]
+        .qos_flow_level_qos_parameters
+        .gbr_qos_information
+        .as_ref()
+        .unwrap();
+    assert_eq!(gbr.guaranteed_flow_bit_rate_dl.0, 64_000);
+    let establishment = &upf.received(m::SESSION_ESTABLISHMENT_REQUEST)[0];
+    assert_eq!(
+        establishment.all(t::CREATE_PDR).count(),
+        4,
+        "the session's two and the voice rule's two"
+    );
+    assert_eq!(establishment.all(t::CREATE_QER).count(), 2);
     gnb.send(setup_response(amf_id, 1)).await;
     until("the user plane up", || {
         !upf.received(m::SESSION_MODIFICATION_REQUEST).is_empty()
@@ -1200,10 +1237,24 @@ async fn policy_update_from_the_pcf() {
         panic!()
     };
     assert_eq!(qos.five_qi.0, 9, "the subscribed 5QI");
+    let released = find_ie!(transfer.protocol_i_es, T::Id_QosFlowToReleaseList).unwrap();
+    assert_eq!(released.0[0].qos_flow_identifier.0, 2, "the voice flow released");
     let command = gsm_in(&mut ue, &item.nas_pdu.unwrap().0);
     assert_eq!(command.body, GsmBody::ModificationCommand);
     assert!(command.ies.get(gsm::iei::SESSION_AMBR).is_some());
-    assert!(command.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).is_some());
+    assert_eq!(
+        command.ies.get(gsm::iei::AUTHORIZED_QOS_RULES),
+        Some(&[0x02, 0x00, 0x01, 0x40][..]),
+        "the voice rule deleted"
+    );
+    let flows = command.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).unwrap();
+    assert!(flows.ends_with(&[0x02, 0x40, 0x00]), "QFI 2 deleted: {flows:02x?}");
+    until("the voice PDRs removed from the UPF", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .any(|r| r.all(t::REMOVE_PDR).count() == 2 && r.all(t::REMOVE_QER).count() == 1)
+    })
+    .await;
 
     // The UPF limits the session to the new Session-AMBR.
     until("the new MBR on the UPF", || {

@@ -81,13 +81,14 @@ impl Smf {
         }
     }
 
-    /// Open an SM policy association: its resource URI and the authorised
-    /// policy, or `None` if the local policy applies (no PCF, or it failed).
+    /// Open an SM policy association: its resource URI, the authorised
+    /// policy and the whole decision (for its PCC rules), or `None` if the
+    /// local policy applies (no PCF, or it failed).
     pub(crate) async fn create_sm_policy(
         &self,
         session: &SessionInfo<'_>,
         subscribed: Option<SessionPolicy>,
-    ) -> Option<(String, SessionPolicy)> {
+    ) -> Option<(String, SessionPolicy, Value)> {
         let root = self.pcf_api_root().await?;
         let mut slice = json!({ "sst": session.slice.sst });
         if let Some(sd) = session.slice.sd {
@@ -150,7 +151,7 @@ impl Smf {
             five_qi = policy.five_qi,
             "SM policy from the PCF"
         );
-        Some((location, policy))
+        Some((location, policy, decision))
     }
 
     /// Delete an SM policy association (TS 29.512 §4.2.5), as the session

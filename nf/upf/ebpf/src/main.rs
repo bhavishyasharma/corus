@@ -10,6 +10,11 @@
 //!
 //! - A downlink packet for a UE in CM-IDLE (an `ACTION_BUFFER` rule) is
 //!   copied to a ring buffer for userspace to hold, and dropped.
+//! - QoS flows: a downlink packet for a UE with flows is looked up in
+//!   `DL_FLOWS` by its source address, protocol and source port, most
+//!   specific key first, for its QFI; a flow with a policer in
+//!   `FLOW_POLICERS` is held to its MBR, downlink by that QFI and uplink by
+//!   the QFI the gNB put in the PDU session container.
 //!
 //! Only helpers that are not GPL-only are used (map lookups,
 //! `bpf_xdp_adjust_head`, `bpf_redirect`, `bpf_xdp_load_bytes` and the ring
@@ -22,12 +27,14 @@ use core::ptr;
 
 use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS};
 use aya_ebpf::helpers::{bpf_ktime_get_ns, bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes};
-use core::ffi::c_void;
 use aya_ebpf::macros::{map, xdp};
 use aya_ebpf::maps::{HashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
+use core::ffi::c_void;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, GTPU_PORT, Policer, Usage, UplinkRule,
+    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, Bucket,
+    COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, GTPU_PORT,
+    Policer, UplinkRule, Usage,
 };
 
 #[unsafe(no_mangle)]
@@ -48,6 +55,14 @@ static BUFFERED: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 /// Rate limits per UE (`POLICER_MAP`): the session's AMBR.
 #[map(name = "POLICERS")]
 static POLICERS: HashMap<u32, Policer> = HashMap::with_max_entries(65_536, 0);
+
+/// QoS flows of downlink packets (`FLOW_MAP`): the QFI by flow key.
+#[map(name = "DL_FLOWS")]
+static DL_FLOWS: HashMap<FlowKey, u8> = HashMap::with_max_entries(65_536, 0);
+
+/// Rate limits per QoS flow (`FLOW_POLICER_MAP`): the flow's MBR.
+#[map(name = "FLOW_POLICERS")]
+static FLOW_POLICERS: HashMap<FlowPolicerKey, Policer> = HashMap::with_max_entries(65_536, 0);
 
 /// Traffic per UE (`USAGE_MAP`), for usage reporting.
 #[map(name = "USAGE")]
@@ -107,16 +122,27 @@ fn raw32(ctx: &XdpContext, offset: usize) -> Result<u32, ()> {
 /// with rate 0, every packet passes. The bucket is shared by the CPUs
 /// without a lock, so concurrent packets may overshoot it slightly.
 fn within_rate(ue: u32, octets: u64, uplink: bool) -> bool {
-    let Some(p) = POLICERS.get_ptr_mut(&ue) else {
-        return true;
-    };
-    let b = unsafe {
-        if uplink {
-            &mut (*p).uplink
-        } else {
-            &mut (*p).downlink
-        }
-    };
+    match POLICERS.get_ptr_mut(&ue) {
+        Some(p) => take(p, octets, uplink),
+        None => true,
+    }
+}
+
+/// [`within_rate`] for the UE's QoS flow `qfi`.
+#[inline(always)]
+fn flow_within_rate(ue: u32, qfi: u8, octets: u64, uplink: bool) -> bool {
+    let key = FlowPolicerKey { ue, qfi, _pad: [0; 3] };
+    match FLOW_POLICERS.get_ptr_mut(&key) {
+        Some(p) => take(p, octets, uplink),
+        None => true,
+    }
+}
+
+/// Take `octets` from the policer's bucket for the direction, if it has
+/// them.
+#[inline(always)]
+fn take(p: *mut Policer, octets: u64, uplink: bool) -> bool {
+    let b: &mut Bucket = unsafe { if uplink { &mut (*p).uplink } else { &mut (*p).downlink } };
     if b.rate == 0 {
         return true;
     }
@@ -184,12 +210,18 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     // one, the PDU session container); every access is at a fixed offset,
     // which the verifier can check.
     let mut header = 8usize;
+    // The QFI the gNB marked, from a PDU session container first in the
+    // chain; 0 if none.
+    let mut qfi = 0u8;
     if flags & 0x07 != 0 {
         header = 12;
         if flags & 0x04 != 0 && byte(ctx, gtp + 11)? != 0 {
             if byte(ctx, gtp + 12)? != 1 {
                 count(COUNTER_DROPPED);
                 return Ok(XDP_DROP);
+            }
+            if byte(ctx, gtp + 11)? == PDU_SESSION_CONTAINER {
+                qfi = byte(ctx, gtp + 14)? & 0x3f;
             }
             header = 16;
             if byte(ctx, gtp + 15)? != 0 {
@@ -229,7 +261,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     }
     let ue = raw32(ctx, ETH + 12)?;
     let octets = u64::from(be16(ctx, ETH + 2)?);
-    if !within_rate(ue, octets, true) {
+    if !within_rate(ue, octets, true) || (qfi != 0 && !flow_within_rate(ue, qfi, octets, true)) {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
@@ -273,6 +305,26 @@ fn buffer(ctx: &XdpContext, ue: u32) {
     }
 }
 
+/// The QFI of a downlink IPv4 packet's QoS flow, if it is in one: looked
+/// up by its source address, protocol and (for TCP, UDP and SCTP without
+/// IP options) source port.
+#[inline(always)]
+fn flow_qfi(ctx: &XdpContext, ue: u32) -> Result<Option<u8>, ()> {
+    let proto = byte(ctx, ETH + 9)?;
+    let remote = raw32(ctx, ETH + 12)?;
+    let port = if byte(ctx, ETH)? == 0x45 && matches!(proto, 6 | 17 | 132) {
+        unsafe { ptr::read_unaligned(at::<u16>(ctx, ETH + IPV4)?) }
+    } else {
+        0
+    };
+    for key in FlowKey::lookups(ue, remote, proto, port).iter() {
+        if let Some(qfi) = unsafe { DL_FLOWS.get(key) } {
+            return Ok(Some(*qfi));
+        }
+    }
+    Ok(None)
+}
+
 #[xdp]
 pub fn upf_n6(ctx: XdpContext) -> u32 {
     downlink(&ctx).unwrap_or(XDP_PASS)
@@ -297,7 +349,13 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     }
     let rule = *rule;
     let inner_len = be16(ctx, ETH + 2)? as usize;
-    if !within_rate(ue, inner_len as u64, false) {
+    let mut qfi = rule.qfi;
+    if rule.flows != 0 {
+        qfi = flow_qfi(ctx, ue)?.unwrap_or(qfi);
+    }
+    if !within_rate(ue, inner_len as u64, false)
+        || (qfi != rule.qfi && !flow_within_rate(ue, qfi, inner_len as u64, false))
+    {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
@@ -348,7 +406,7 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     // (PDU type 0), the QFI, no further extension.
     h[gtp + 12] = 1;
     h[gtp + 13] = 0x00;
-    h[gtp + 14] = rule.qfi & 0x3f;
+    h[gtp + 14] = qfi & 0x3f;
     h[gtp + 15] = 0;
 
     unsafe { ptr::write_unaligned(p, h) };

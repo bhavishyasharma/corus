@@ -99,6 +99,11 @@ impl Ie {
         self.children().iter().find(|ie| ie.ty == ty)
     }
 
+    /// Every child of type `ty`, in order.
+    pub fn all(&self, ty: u16) -> impl Iterator<Item = &Ie> {
+        self.children().iter().filter(move |ie| ie.ty == ty)
+    }
+
     pub fn name(&self) -> Option<&'static str> {
         types::ie_name(self.ty)
     }

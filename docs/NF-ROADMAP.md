@@ -12,7 +12,7 @@ When an NF lands, move it to "Done" with the commit, and update
 
 | # | NF | Specs | Status |
 |---|----|-------|--------|
-| 1 | PCF | TS 23.503, 29.512, 29.507, 29.519 | SM and AM policy, UDR policy data and update notifications done; PCC rules next |
+| 1 | PCF | TS 23.503, 29.512, 29.507, 29.519 | SM and AM policy, UDR policy data, update notifications and PCC rules done; UE policy next |
 | 2 | NSSF | TS 29.531 | |
 | 3 | CHF | TS 32.290, 32.291 | |
 | 4 | SMSF | TS 23.502 §4.13, 29.540 | |
@@ -63,8 +63,17 @@ When an NF lands, move it to "Done" with the commit, and update
   notifies the AMF (new RFSP and UE-AMBR, to the gNB in UE CONTEXT
   MODIFICATION) and the SMF (new Session-AMBR and default QoS, to the UPF
   and, by network-requested PDU session modification, to the UE and gNB).
-- **Next:** PCC rules and Npcf_UEPolicyControl. The UDR keeps policy data
-  subscriptions in memory; durable ones later.
+  PCC rules: `[[pcc-rules]]` (flow descriptions, precedence, 5QI, ARP, and
+  MBR/GBR for GBR 5QIs) matched by subscriber category, DNN and slice, in
+  the decision as `pccRules` and `qosDecs`. The SMF makes a QoS flow of
+  each (NAS QoS rules and flow descriptions, N2 QoS flows, PFCP SDF-filter
+  PDRs and QERs) and adds and removes them on policy updates; the UPF
+  marks downlink packets with their flow's QFI and polices flow MBRs.
+- **Next:** Npcf_UEPolicyControl (URSP). Limits for now: flow descriptions
+  with one remote address (or any), a protocol and one remote port; the
+  UPF matches the most specific filter, not by precedence; GBR is not
+  guaranteed. The UDR keeps policy data subscriptions in memory; durable
+  ones later.
 
 ### 2. NSSF: Network Slice Selection Function
 

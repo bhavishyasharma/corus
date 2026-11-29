@@ -415,6 +415,42 @@ pub fn read_mbr(ie: &Ie) -> Result<(u64, u64), Error> {
     Ok((five(&o[0..5]), five(&o[5..10])))
 }
 
+/// GBR (TS 29.244 §8.2.9): uplink and downlink guaranteed bit rates, in
+/// kbit/s, laid out as an MBR.
+pub fn gbr(uplink_kbps: u64, downlink_kbps: u64) -> Ie {
+    let mut ie = mbr(uplink_kbps, downlink_kbps);
+    ie.ty = t::GBR;
+    ie
+}
+
+/// SDF Filter (TS 29.244 §8.2.5) with a Flow Description (FD) only.
+pub fn sdf_filter(flow_description: &str) -> Ie {
+    let fd = flow_description.as_bytes();
+    let mut v = vec![0x01, 0];
+    v.extend_from_slice(&(fd.len().min(usize::from(u16::MAX)) as u16).to_be_bytes());
+    v.extend_from_slice(fd);
+    Ie::new(t::SDF_FILTER, v)
+}
+
+/// The Flow Description of an SDF Filter, if it has one.
+pub fn read_sdf_filter(ie: &Ie) -> Result<Option<String>, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    if o.len() < 2 {
+        return Err(Error::Invalid("short SDF Filter"));
+    }
+    if o[0] & 0x01 == 0 {
+        return Ok(None);
+    }
+    let len = usize::from(u16::from_be_bytes([
+        *o.get(2).ok_or(Error::Invalid("short SDF Filter"))?,
+        *o.get(3).ok_or(Error::Invalid("short SDF Filter"))?,
+    ]));
+    let fd = o.get(4..4 + len).ok_or(Error::Invalid("short Flow Description"))?;
+    String::from_utf8(fd.to_vec())
+        .map(Some)
+        .map_err(|_| Error::Invalid("Flow Description is not text"))
+}
+
 /// Measurement Method (TS 29.244 §8.2.40): VOLUM.
 pub const MEASUREMENT_METHOD_VOLUM: u8 = 0x02;
 

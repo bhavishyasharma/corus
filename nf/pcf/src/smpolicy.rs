@@ -1,7 +1,8 @@
 //! `Npcf_SMPolicyControl` (TS 29.512): an SM policy association per PDU
 //! session, created by the SMF at establishment, updated, and deleted at
 //! release. The decision is a session rule (TS 29.512 §5.6.2.7): the
-//! authorised Session-AMBR and default QoS. When the UE's SM policy data
+//! authorised Session-AMBR and default QoS; and the PCC rules that apply
+//! (§5.6.2.6), each with its QoS data (§5.6.2.8), `qos-{rule}`. When the UE's SM policy data
 //! changes and the decision with it, the PCF notifies the SMF
 //! (`UpdateNotify`, TS 29.512 §4.2.3).
 
@@ -123,7 +124,21 @@ impl Associations {
     }
 }
 
-/// `SmPolicyDecision` (TS 29.512 §5.6.2.4) with one session rule.
+/// The ID of a PCC rule's QoS data.
+fn qos_id(rule: &str) -> String {
+    format!("qos-{rule}")
+}
+
+fn arp_json(priority: u8, preempt_cap: bool, preempt_vuln: bool) -> Value {
+    json!({
+        "priorityLevel": priority,
+        "preemptCap": if preempt_cap { "MAY_PREEMPT" } else { "NOT_PREEMPT" },
+        "preemptVuln": if preempt_vuln { "PREEMPTABLE" } else { "NOT_PREEMPTABLE" },
+    })
+}
+
+/// `SmPolicyDecision` (TS 29.512 §5.6.2.4) with one session rule and the
+/// PCC rules.
 fn decision_json(d: &SessionDecision, supp_feat: bool) -> Value {
     let mut decision = json!({
         "sessRules": {
@@ -132,15 +147,48 @@ fn decision_json(d: &SessionDecision, supp_feat: bool) -> Value {
                 "authSessAmbr": d.ambr.to_json(),
                 "authDefQos": {
                     "5qi": d.qos.five_qi,
-                    "arp": {
-                        "priorityLevel": d.qos.arp_priority,
-                        "preemptCap": if d.qos.preempt_cap { "MAY_PREEMPT" } else { "NOT_PREEMPT" },
-                        "preemptVuln": if d.qos.preempt_vuln { "PREEMPTABLE" } else { "NOT_PREEMPTABLE" },
-                    },
+                    "arp": arp_json(d.qos.arp_priority, d.qos.preempt_cap, d.qos.preempt_vuln),
                 },
             },
         },
     });
+    if !d.pcc.is_empty() {
+        let mut rules = serde_json::Map::new();
+        let mut qos = serde_json::Map::new();
+        for p in &d.pcc {
+            let qid = qos_id(&p.id);
+            let flows: Vec<Value> = p
+                .flows
+                .iter()
+                .map(|f| json!({ "flowDescription": f, "flowDirection": p.direction.as_str() }))
+                .collect();
+            rules.insert(
+                p.id.clone(),
+                json!({
+                    "pccRuleId": p.id,
+                    "flowInfos": flows,
+                    "precedence": p.precedence,
+                    "refQosData": [qid],
+                }),
+            );
+            let mut q = json!({
+                "qosId": qid,
+                "5qi": p.five_qi,
+                "arp": arp_json(p.arp_priority, false, false),
+            });
+            if let Some(m) = p.mbr {
+                q["maxbrUl"] = json!(corus_sbi::bitrate::format(m.uplink));
+                q["maxbrDl"] = json!(corus_sbi::bitrate::format(m.downlink));
+            }
+            if let Some(g) = p.gbr {
+                q["gbrUl"] = json!(corus_sbi::bitrate::format(g.uplink));
+                q["gbrDl"] = json!(corus_sbi::bitrate::format(g.downlink));
+            }
+            qos.insert(qid, q);
+        }
+        decision["pccRules"] = Value::Object(rules);
+        decision["qosDecs"] = Value::Object(qos);
+    }
     // No optional features are supported (TS 29.512 §5.8).
     if supp_feat {
         decision["suppFeat"] = json!("0");
@@ -244,6 +292,19 @@ async fn update(
     Ok(Json(a.decision.clone()))
 }
 
+/// `new`, with the PCC rules and QoS data of `old` it no longer has set to
+/// `null`: removed (TS 29.512 §4.2.3.2, §5.6.2.4).
+fn removals(old: &Value, mut new: Value) -> Value {
+    for map in ["pccRules", "qosDecs"] {
+        for key in old[map].as_object().into_iter().flat_map(|m| m.keys()) {
+            if new[map].get(key).is_none() {
+                new[map][key] = Value::Null;
+            }
+        }
+    }
+    new
+}
+
 /// `POST /sm-policies/{id}/delete` (TS 29.512 §4.2.5).
 async fn delete(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
     let removed = pcf.sm_policies.lock().remove(&id);
@@ -294,11 +355,12 @@ async fn decide_again(pcf: Arc<Pcf>, id: String) {
             tracing::info!(%supi, ?categories, "SM policy data changed; the decision did not");
             return;
         }
-        a.decision = decision.clone();
+        let changes = removals(&a.decision, decision.clone());
+        a.decision = decision;
         let target = a.context["notificationUri"].as_str().unwrap_or_default().to_string();
         (
             target,
-            json!({ "resourceUri": a.location, "smPolicyDecision": decision }),
+            json!({ "resourceUri": a.location, "smPolicyDecision": changes }),
         )
     };
     let url = format!("{}/update", target.trim_end_matches('/'));

@@ -18,8 +18,9 @@ use aya::programs::{Xdp, XdpMode};
 use tokio::sync::mpsc;
 
 use corus_upf_common::{
-    BUFFER_MAP, BUFFERED_RECORD, COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, GTPU_PORT, N3_PROGRAM, N6_PROGRAM,
-    POLICER_MAP, Policer, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    BUFFER_MAP, BUFFERED_RECORD, COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey,
+    FlowPolicerKey, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, POLICER_MAP, Policer, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage,
+    be_key,
 };
 
 use crate::datapath::{Buffered, Datapath};
@@ -39,6 +40,8 @@ pub struct Ebpf {
     counters: PerCpuArray<MapData, u64>,
     usage: Mutex<PerCpuHashMap<MapData, u32, [u8; Usage::SIZE]>>,
     policers: Mutex<HashMap<MapData, u32, [u8; Policer::SIZE]>>,
+    flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], u8>>,
+    flow_policers: Mutex<HashMap<MapData, [u8; FlowPolicerKey::SIZE], [u8; Policer::SIZE]>>,
     n3: Arc<N3Link>,
     /// Downlink rules waiting for the gNB's MAC address.
     unresolved: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
@@ -82,6 +85,8 @@ impl Ebpf {
         let counters = PerCpuArray::try_from(map(COUNTERS_MAP)?)?;
         let usage = Mutex::new(PerCpuHashMap::try_from(map(USAGE_MAP)?)?);
         let policers = Mutex::new(HashMap::try_from(map(POLICER_MAP)?)?);
+        let flows = Mutex::new(HashMap::try_from(map(FLOW_MAP)?)?);
+        let flow_policers = Mutex::new(HashMap::try_from(map(FLOW_POLICER_MAP)?)?);
         let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
         let buffered = spawn_buffered(ring);
         let n3 = Arc::new(N3Link {
@@ -103,6 +108,8 @@ impl Ebpf {
             counters,
             usage,
             policers,
+            flows,
+            flow_policers,
             n3,
             unresolved,
             buffered: Mutex::new(Some(buffered)),
@@ -199,6 +206,26 @@ impl Datapath for Ebpf {
             Some(p) => lock(&self.policers).insert(&ue_ipv4, &p.to_bytes(), 0)?,
             None => {
                 let _ = lock(&self.policers).remove(&ue_ipv4);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_flow(&self, key: FlowKey, qfi: Option<u8>) -> anyhow::Result<()> {
+        match qfi {
+            Some(q) => lock(&self.flows).insert(&key.to_bytes(), &q, 0)?,
+            None => {
+                let _ = lock(&self.flows).remove(&key.to_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    fn set_flow_policer(&self, key: FlowPolicerKey, policer: Option<Policer>) -> anyhow::Result<()> {
+        match policer {
+            Some(p) => lock(&self.flow_policers).insert(&key.to_bytes(), &p.to_bytes(), 0)?,
+            None => {
+                let _ = lock(&self.flow_policers).remove(&key.to_bytes());
             }
         }
         Ok(())

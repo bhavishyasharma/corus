@@ -198,6 +198,7 @@ async fn usage_is_reported() {
         session::Rules {
             usage_period: 1,
             ambr_kbps: None,
+            ..Default::default()
         },
     )
     .await
@@ -249,6 +250,7 @@ async fn ambr_is_enforced() {
     let rules = session::Rules {
         usage_period: 0,
         ambr_kbps: Some((100_000, 2_000_000)),
+        ..Default::default()
     };
     let established = session::establish(&n4, 0x4001, UE, "internet", rules).await.unwrap();
     let ue = be_key(UE.octets());
@@ -320,4 +322,97 @@ async fn indirect_forwarding_and_end_marker() {
     assert!(memory.relays.lock().unwrap().is_empty());
     assert!(!memory.uplink.lock().unwrap().contains_key(&key));
     assert!(!memory.uplink_g_pdu(key, &packet));
+}
+
+/// PCC rules' QoS flows: downlink packets get their flow's QFI, GBR flows
+/// are held to their MBR, and the flows go when their rules do.
+#[tokio::test]
+async fn qos_flows() {
+    use corus_smf::qos::SessionQos;
+    use corus_upf_common::FlowPolicerKey;
+    let (memory, _sessions, n4, _) = start().await;
+    let decision = serde_json::json!({
+        "pccRules": {
+            "voice": {
+                "flowInfos": [{ "flowDescription": "permit out 17 from 10.201.0.2 5000 to assigned", "flowDirection": "BIDIRECTIONAL" }],
+                "precedence": 10,
+                "refQosData": ["qos-voice"],
+            },
+            "web": {
+                "flowInfos": [{ "flowDescription": "permit out 6 from any 443 to assigned", "flowDirection": "DOWNLINK" }],
+                "precedence": 20,
+                "refQosData": ["qos-web"],
+            },
+        },
+        "qosDecs": {
+            "qos-voice": { "5qi": 1, "maxbrUl": "128 Kbps", "maxbrDl": "256 Kbps", "gbrUl": "64 Kbps", "gbrDl": "64 Kbps" },
+            "qos-web": { "5qi": 6 },
+        },
+    });
+    let mut qos = SessionQos::default();
+    qos.apply(&decision);
+    let rules = session::Rules {
+        qos: qos.clone(),
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 0x5001, UE, "internet", rules).await.unwrap();
+    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+        .await
+        .unwrap();
+    let ue = be_key(UE.octets());
+    let server = be_key([10, 201, 0, 2]);
+    // QFI 2 (voice), 3 (web), 1 (the default flow).
+    assert_eq!(memory.qfi(ue, server, 17, 5000), Some(2));
+    assert_eq!(memory.qfi(ue, be_key([1, 1, 1, 1]), 6, 443), Some(3));
+    assert_eq!(memory.qfi(ue, server, 17, 5001), Some(1));
+    assert_eq!(memory.qfi(ue, server, 1, 0), Some(1));
+    let voice = FlowPolicerKey {
+        ue,
+        qfi: 2,
+        _pad: [0; 3],
+    };
+    let policer = memory.flow_policers.lock().unwrap()[&voice];
+    assert_eq!(policer.downlink, Bucket::for_rate(256_000));
+    assert_eq!(
+        memory.flow_policers.lock().unwrap().len(),
+        1,
+        "the non-GBR flow has no MBR"
+    );
+    // The uplink rule is the session's, whatever the flows.
+    assert_eq!(memory.uplink.lock().unwrap().len(), 1);
+
+    // The voice rule goes.
+    let mut fewer = qos.clone();
+    fewer.apply(&serde_json::json!({ "pccRules": { "voice": null }, "qosDecs": { "qos-voice": null } }));
+    session::update_flows(
+        &n4,
+        established.upf_seid,
+        established.upf_n3,
+        UE,
+        "internet",
+        &qos,
+        &fewer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(memory.qfi(ue, server, 17, 5000), Some(1));
+    assert_eq!(memory.qfi(ue, be_key([1, 1, 1, 1]), 6, 443), Some(3));
+    assert!(memory.flow_policers.lock().unwrap().is_empty());
+    // And comes back.
+    session::update_flows(
+        &n4,
+        established.upf_seid,
+        established.upf_n3,
+        UE,
+        "internet",
+        &fewer,
+        &qos,
+    )
+    .await
+    .unwrap();
+    assert_eq!(memory.qfi(ue, server, 17, 5000), Some(2));
+
+    session::delete(&n4, established.upf_seid).await.unwrap();
+    assert!(memory.flows.lock().unwrap().is_empty());
+    assert!(memory.flow_policers.lock().unwrap().is_empty());
 }

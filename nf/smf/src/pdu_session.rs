@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::Smf;
 use crate::gsm::{self, cause};
 use crate::n2::{self, info_type};
+use crate::qos::SessionQos;
 use crate::session::{self, SmContext};
 
 pub const BASE_PATH: &str = "/nsmf-pdusession/v1";
@@ -119,8 +120,12 @@ async fn create(
             api_root(&headers, &uri)
         ),
     };
+    let mut qos = SessionQos::default();
     let (sm_policy, policy) = match smf.create_sm_policy(&session_info, subscribed).await {
-        Some((uri, policy)) => (Some(uri), policy),
+        Some((uri, policy, decision)) => {
+            qos.apply(&decision);
+            (Some(uri), policy)
+        }
         None => (
             None,
             subscribed.unwrap_or_else(|| crate::subscription::SessionPolicy::configured(&dnn.config)),
@@ -146,6 +151,7 @@ async fn create(
         session::Rules {
             usage_period: smf.config.usage_report_period,
             ambr_kbps: Some((u64::from(policy.ambr_uplink_kbps), u64::from(policy.ambr_downlink_kbps))),
+            qos: qos.clone(),
         },
     )
     .await
@@ -177,6 +183,9 @@ async fn create(
         indirect_forwarding: false,
         sm_policy,
         policy,
+        qos_at_ue: qos.clone(),
+        policy_at_ue: policy,
+        qos,
         usage: Default::default(),
     };
     smf.contexts
@@ -195,15 +204,9 @@ async fn create(
         ambr: gsm::session_ambr(policy.ambr_uplink_kbps, policy.ambr_downlink_kbps),
         five_qi: policy.five_qi,
         dns: &dnn.config.dns,
+        qos: &context.qos,
     });
-    let n2 = n2::setup_request_transfer(
-        established.upf_n3.0,
-        established.upf_n3.1,
-        u64::from(policy.ambr_uplink_kbps) * 1000,
-        u64::from(policy.ambr_downlink_kbps) * 1000,
-        policy.five_qi,
-        policy.arp_priority,
-    );
+    let n2 = context.setup_transfer();
     let smf2 = smf.clone();
     tokio::spawn(async move {
         if let Err(e) = smf2
@@ -280,15 +283,7 @@ async fn update(
             return Ok(Multipart::new(json!({ "upCnxState": "DEACTIVATED" }), vec![]).into_response());
         }
         Some(UpCnxState::Known(UpCnxStateKnown::Activating)) => {
-            let p = context.policy;
-            let transfer = n2::setup_request_transfer(
-                context.upf_n3.0,
-                context.upf_n3.1,
-                u64::from(p.ambr_uplink_kbps) * 1000,
-                u64::from(p.ambr_downlink_kbps) * 1000,
-                p.five_qi,
-                p.arp_priority,
-            );
+            let transfer = context.setup_transfer();
             tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "user plane activating");
             let body = json!({
                 "upCnxState": "ACTIVATING",
@@ -325,6 +320,9 @@ async fn update(
                     c.gnb_n3 = Some(gnb);
                 }
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "user plane active");
+                // A policy change made while the user plane was down.
+                let smf2 = smf.clone();
+                tokio::spawn(async move { smf2.tell_ue(&reference, false).await });
                 return Ok(Multipart::new(json!({ "upCnxState": "ACTIVATED" }), vec![]).into_response());
             }
             info_type::PDU_RES_SETUP_FAIL => {
@@ -415,7 +413,7 @@ async fn sm_policy_update(
     let decision = &notification["smPolicyDecision"];
     if decision.is_object() {
         let policy = crate::policy::decided(decision, context.policy);
-        tokio::spawn(smf.clone().apply_policy(reference, policy));
+        tokio::spawn(smf.clone().apply_policy(reference, policy, decision.clone()));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -456,26 +454,38 @@ impl Smf {
         Ok(())
     }
 
-    /// A new policy for the session from the PCF: network-requested PDU
+    /// A new decision for the session from the PCF: network-requested PDU
     /// session modification (TS 23.502 §4.3.3.2). The UPF gets the new
-    /// Session-AMBR; with the user plane up, the UE gets a PDU SESSION
-    /// MODIFICATION COMMAND inside the gNB's PDU SESSION RESOURCE MODIFY
-    /// REQUEST. With it down, the next setup of the user plane carries the
-    /// new policy to the gNB.
-    async fn apply_policy(self: Arc<Self>, reference: String, new: crate::subscription::SessionPolicy) {
+    /// Session-AMBR and the PCC rules' PDRs and QERs. With the user plane
+    /// up, the UE gets a PDU SESSION MODIFICATION COMMAND inside the gNB's
+    /// PDU SESSION RESOURCE MODIFY REQUEST; with it down, the next setup of
+    /// the user plane carries the new policy to the gNB, and the UE gets the
+    /// command once it is up ([`Smf::tell_ue`]).
+    async fn apply_policy(
+        self: Arc<Self>,
+        reference: String,
+        new: crate::subscription::SessionPolicy,
+        decision: Value,
+    ) {
         let Ok(context) = self.context(&reference) else { return };
+        let mut qos = context.qos.clone();
+        let diff = qos.apply(&decision);
         let old = context.policy;
-        if old == new {
+        if old == new && diff.is_empty() {
             return;
         }
         let (supi, psi) = (&context.supi, context.pdu_session_id);
-        self.with_context(&reference, |c| c.policy = new);
+        self.with_context(&reference, |c| {
+            c.policy = new;
+            c.qos = qos.clone();
+        });
         tracing::info!(
             %supi,
             psi,
             ambr_uplink_kbps = new.ambr_uplink_kbps,
             ambr_downlink_kbps = new.ambr_downlink_kbps,
             five_qi = new.five_qi,
+            qos_flows = qos.flows().len(),
             "SM policy updated by the PCF"
         );
         if (old.ambr_uplink_kbps, old.ambr_downlink_kbps) != (new.ambr_uplink_kbps, new.ambr_downlink_kbps) {
@@ -484,26 +494,89 @@ impl Smf {
                 tracing::warn!(%supi, error = %e, "PFCP session modification failed");
             }
         }
+        if !diff.is_empty()
+            && let Err(e) = session::update_flows(
+                &self.n4,
+                context.upf_seid,
+                context.upf_n3,
+                context.ue_ipv4,
+                &context.dnn,
+                &context.qos,
+                &qos,
+            )
+            .await
+        {
+            tracing::warn!(%supi, error = %e, "updating the QoS flows on the UPF failed");
+        }
         if context.gnb_n3.is_none() {
             tracing::info!(%supi, psi, "user plane down; its next setup carries the new policy");
             return;
         }
-        let command = gsm::modification_command(
-            psi,
-            gsm::session_ambr(new.ambr_uplink_kbps, new.ambr_downlink_kbps),
-            (new.five_qi != old.five_qi).then_some(new.five_qi),
-        );
-        let transfer = n2::modify_request_transfer(
-            u64::from(new.ambr_uplink_kbps) * 1000,
-            u64::from(new.ambr_downlink_kbps) * 1000,
-            new.five_qi,
-            new.arp_priority,
-        );
+        self.tell_ue(&reference, true).await;
+    }
+
+    /// Tell the UE (and with `n2`, the gNB) what changed in the session's
+    /// policy since it was last told: PDU SESSION MODIFICATION COMMAND, in
+    /// PDU SESSION RESOURCE MODIFY REQUEST with `n2`. Without `n2` (the
+    /// gNB had the whole policy in the setup of the user plane), the
+    /// command goes alone.
+    async fn tell_ue(&self, reference: &str, n2: bool) {
+        let Ok(c) = self.context(reference) else { return };
+        let (old, new) = (c.policy_at_ue, c.policy);
+        if old == new && c.qos_at_ue == c.qos {
+            return;
+        }
+        let diff = c.qos_at_ue.diff(&c.qos);
+        let old_rules: Vec<u8> = c.qos_at_ue.rules().iter().map(|r| r.id).collect();
+        let old_flows: Vec<u8> = c.qos_at_ue.flows().iter().map(|f| f.qfi).collect();
+        let replaced: Vec<u8> = diff
+            .rules
+            .iter()
+            .map(|r| r.id)
+            .filter(|id| old_rules.contains(id))
+            .collect();
+        let modified: Vec<u8> = diff
+            .flows
+            .iter()
+            .map(|f| f.qfi)
+            .filter(|q| old_flows.contains(q))
+            .collect();
+        let rules = crate::qos::qos_rules(&diff.rules, &replaced, &diff.removed_rules);
+        let mut flows = if old.five_qi != new.five_qi {
+            gsm::modified_qos_flow_descriptions(new.five_qi)
+        } else {
+            Vec::new()
+        };
+        flows.extend(crate::qos::flow_descriptions(
+            &diff.flows,
+            &modified,
+            &diff.removed_flows,
+        ));
+        let ambr = ((old.ambr_uplink_kbps, old.ambr_downlink_kbps) != (new.ambr_uplink_kbps, new.ambr_downlink_kbps))
+            .then(|| gsm::session_ambr(new.ambr_uplink_kbps, new.ambr_downlink_kbps));
+        let command = gsm::modification_command(c.pdu_session_id, ambr, rules, flows);
+        let transfer = n2.then(|| {
+            n2::modify_request_transfer(
+                u64::from(new.ambr_uplink_kbps) * 1000,
+                u64::from(new.ambr_downlink_kbps) * 1000,
+                new.five_qi,
+                new.arp_priority,
+                &diff.flows,
+                &diff.removed_flows,
+            )
+        });
+        let (supi, psi) = (&c.supi, c.pdu_session_id);
         match self
-            .n1n2_transfer(&context, Some(command), Some((info_type::PDU_RES_MOD_REQ, transfer)))
+            .n1n2_transfer(&c, Some(command), transfer.map(|t| (info_type::PDU_RES_MOD_REQ, t)))
             .await
         {
-            Ok(cause) => tracing::info!(%supi, psi, %cause, "PDU session modification sent"),
+            Ok(cause) => {
+                tracing::info!(%supi, psi, %cause, "PDU session modification sent");
+                self.with_context(reference, |x| {
+                    x.policy_at_ue = new;
+                    x.qos_at_ue = c.qos.clone();
+                });
+            }
             Err(e) => tracing::warn!(%supi, psi, error = %e, "PDU session modification: N1N2 transfer failed"),
         }
     }
@@ -534,15 +607,7 @@ impl Smf {
             HoStateKnown::Preparing => {
                 let direct = n2.is_some_and(n2::direct_forwarding);
                 self.with_context(reference, |c| c.direct_forwarding = direct);
-                let p = context.policy;
-                let transfer = n2::setup_request_transfer(
-                    context.upf_n3.0,
-                    context.upf_n3.1,
-                    u64::from(p.ambr_uplink_kbps) * 1000,
-                    u64::from(p.ambr_downlink_kbps) * 1000,
-                    p.five_qi,
-                    p.arp_priority,
-                );
+                let transfer = context.setup_transfer();
                 tracing::info!(%supi, psi, direct_forwarding = direct, "handover preparing");
                 let body = json!({
                     "hoState": "PREPARING",
@@ -755,15 +820,7 @@ impl Smf {
         if context.gnb_n3.is_some() {
             return;
         }
-        let p = context.policy;
-        let transfer = n2::setup_request_transfer(
-            context.upf_n3.0,
-            context.upf_n3.1,
-            u64::from(p.ambr_uplink_kbps) * 1000,
-            u64::from(p.ambr_downlink_kbps) * 1000,
-            p.five_qi,
-            p.arp_priority,
-        );
+        let transfer = context.setup_transfer();
         match self
             .n1n2_transfer(&context, None, Some((info_type::PDU_RES_SETUP_REQ, transfer)))
             .await

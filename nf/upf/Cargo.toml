@@ -19,6 +19,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 corus-gtpu = { path = "../../crates/gtpu" }
 corus-pfcp = { path = "../../crates/pfcp" }
+corus-types = { path = "../../crates/types" }
 corus-upf-common = { path = "common" }
 serde.workspace = true
 thiserror.workspace = true
@@ -32,3 +33,4 @@ aya = "0.16.0"
 
 [dev-dependencies]
 corus-smf = { path = "../smf" }
+serde_json.workspace = true

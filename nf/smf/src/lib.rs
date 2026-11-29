@@ -4,8 +4,10 @@
 //! ([`pdu_session`]): UE address allocation, the PFCP session on the UPF
 //! ([`session`], over [`n4`]), the PDU SESSION ESTABLISHMENT ACCEPT and the
 //! N2 setup transfer for the gNB, the gNB's tunnel, and release by the UE or
-//! the AMF. One UPF, configured DNNs and a default QoS flow; no PCF or UDM
-//! session subscription yet.
+//! the AMF. One UPF and configured DNNs. Session subscription data from the
+//! UDM, policy from the PCF (when there is one, [`policy`]): a default QoS
+//! flow, and a QoS flow for each PCC rule ([`qos`]), which policy updates
+//! add and remove by network-requested PDU session modification.
 
 pub mod config;
 pub mod gsm;
@@ -14,6 +16,7 @@ pub mod n4;
 pub mod pdu_session;
 pub mod policy;
 pub mod pool;
+pub mod qos;
 pub mod session;
 pub mod subscription;
 

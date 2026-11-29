@@ -5,6 +5,8 @@
 //!         [<target gNB IPv4> <target forwarding TEID> <target TEID> <trigger file>]
 //!
 //! Prints the uplink TEID the UPF chose, then keeps the session until killed.
+//! The session has a QoS flow for a PCC rule: UDP from 10.201.0.2 port
+//! 5000 gets QFI 2 (5QI 1, held to 1 Mbit/s).
 //! With a target, as for an N2 handover with indirect data forwarding, it
 //! also sets up forwarding to the target's forwarding tunnel and prints the
 //! TEID the UPF chose for it; once the trigger file exists, it moves the
@@ -38,7 +40,22 @@ async fn main() -> anyhow::Result<()> {
     };
     let n4 = N4::start("127.0.0.1:0".parse()?, upf.parse()?).await?;
     anyhow::ensure!(n4.wait_associated(Duration::from_secs(5)).await, "no PFCP association");
-    let established = session::establish(&n4, 1, ue.parse()?, "internet", Default::default()).await?;
+    let mut qos = corus_smf::qos::SessionQos::default();
+    qos.apply(&serde_json::json!({
+        "pccRules": { "voice": {
+            "flowInfos": [{ "flowDescription": "permit out 17 from 10.201.0.2 5000 to assigned" }],
+            "precedence": 10,
+            "refQosData": ["qos-voice"],
+        } },
+        "qosDecs": { "qos-voice": {
+            "5qi": 1, "maxbrUl": "1 Mbps", "maxbrDl": "1 Mbps", "gbrUl": "64 Kbps", "gbrDl": "64 Kbps",
+        } },
+    }));
+    let rules = session::Rules {
+        qos,
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 1, ue.parse()?, "internet", rules).await?;
     let seid = established.upf_seid;
     session::forward_downlink(&n4, seid, (gnb.parse()?, gnb_teid)).await?;
     println!("{:#x}", established.upf_n3.1);

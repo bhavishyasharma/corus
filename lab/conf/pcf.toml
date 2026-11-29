@@ -13,6 +13,15 @@ api-root = "http://127.0.0.1:7777"
 subscriber-category = "silver"
 max-session-ambr-downlink = "500 Mbps"
 
+# A "gold" UE's pings from the DN host get a QoS flow of their own (QFI
+# 2); the rule goes when the UE becomes "silver".
+[[pcc-rules]]
+id = "dn-ping"
+subscriber-category = "gold"
+precedence = 10
+flows = ["permit out 1 from 10.201.0.2 to assigned"]
+5qi = 6
+
 # The RFSP index goes to the gNB.
 [[am-policies]]
 subscriber-category = "gold"

@@ -54,37 +54,85 @@ fn flow_qos(five_qi: u8, arp_priority: u8) -> QosFlowLevelQosParameters {
     }
 }
 
-/// PDU Session Resource Modify Request Transfer (TS 38.413 §9.3.4.3): a
-/// new Session-AMBR and default QoS flow, as after an SM policy update
-/// (TS 23.502 §4.3.3.2).
-pub fn modify_request_transfer(ambr_ul_bps: u64, ambr_dl_bps: u64, five_qi: u8, arp_priority: u8) -> Vec<u8> {
+/// A PCC rule's QoS flow's parameters, with its GBR information if it has
+/// a GBR 5QI.
+fn pcc_flow_qos(f: &crate::qos::Flow) -> QosFlowLevelQosParameters {
+    let mut q = flow_qos(f.qos.five_qi, f.qos.arp_priority);
+    if let (Some(m), Some(g)) = (f.qos.mbr, f.qos.gbr) {
+        q.gbr_qos_information = Some(GBR_QosInformation {
+            maximum_flow_bit_rate_dl: BitRate(m.1),
+            maximum_flow_bit_rate_ul: BitRate(m.0),
+            guaranteed_flow_bit_rate_dl: BitRate(g.1),
+            guaranteed_flow_bit_rate_ul: BitRate(g.0),
+            notification_control: None,
+            maximum_packet_loss_rate_dl: None,
+            maximum_packet_loss_rate_ul: None,
+            ie_extensions: None,
+        });
+    }
+    q
+}
+
+/// PDU Session Resource Modify Request Transfer (TS 38.413 §9.3.4.3), as
+/// after an SM policy update (TS 23.502 §4.3.3.2): the Session-AMBR, the
+/// default QoS flow and the PCC rules' flows added or changed, and those
+/// released.
+pub fn modify_request_transfer(
+    ambr_ul_bps: u64,
+    ambr_dl_bps: u64,
+    five_qi: u8,
+    arp_priority: u8,
+    flows: &[crate::qos::Flow],
+    released: &[u8],
+) -> Vec<u8> {
     use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as V;
     let entry = |id, value| PDUSessionResourceModifyRequestTransferProtocolIEs_Entry {
         id: ProtocolIE_ID(id),
         criticality: Criticality(Criticality::REJECT),
         value,
     };
-    let flow = QosFlowAddOrModifyRequestItem {
+    let mut list = vec![QosFlowAddOrModifyRequestItem {
         qos_flow_identifier: QosFlowIdentifier(DEFAULT_QFI),
         qos_flow_level_qos_parameters: Some(flow_qos(five_qi, arp_priority)),
         e_rab_id: None,
         ie_extensions: None,
-    };
+    }];
+    list.extend(flows.iter().map(|f| QosFlowAddOrModifyRequestItem {
+        qos_flow_identifier: QosFlowIdentifier(f.qfi),
+        qos_flow_level_qos_parameters: Some(pcc_flow_qos(f)),
+        e_rab_id: None,
+        ie_extensions: None,
+    }));
+    let mut ies = vec![
+        entry(
+            ID_PDU_SESSION_AGGREGATE_MAXIMUM_BIT_RATE,
+            V::Id_PDUSessionAggregateMaximumBitRate(PDUSessionAggregateMaximumBitRate {
+                pdu_session_aggregate_maximum_bit_rate_dl: BitRate(ambr_dl_bps),
+                pdu_session_aggregate_maximum_bit_rate_ul: BitRate(ambr_ul_bps),
+                ie_extensions: None,
+            }),
+        ),
+        entry(
+            ID_QOS_FLOW_ADD_OR_MODIFY_REQUEST_LIST,
+            V::Id_QosFlowAddOrModifyRequestList(QosFlowAddOrModifyRequestList(list)),
+        ),
+    ];
+    if !released.is_empty() {
+        let items = released
+            .iter()
+            .map(|qfi| QosFlowWithCauseItem {
+                qos_flow_identifier: QosFlowIdentifier(*qfi),
+                cause: Cause::Nas(CauseNas(CauseNas::NORMAL_RELEASE)),
+                ie_extensions: None,
+            })
+            .collect();
+        ies.push(entry(
+            ID_QOS_FLOW_TO_RELEASE_LIST,
+            V::Id_QosFlowToReleaseList(QosFlowListWithCause(items)),
+        ));
+    }
     let transfer = PDUSessionResourceModifyRequestTransfer {
-        protocol_i_es: PDUSessionResourceModifyRequestTransferProtocolIEs(vec![
-            entry(
-                ID_PDU_SESSION_AGGREGATE_MAXIMUM_BIT_RATE,
-                V::Id_PDUSessionAggregateMaximumBitRate(PDUSessionAggregateMaximumBitRate {
-                    pdu_session_aggregate_maximum_bit_rate_dl: BitRate(ambr_dl_bps),
-                    pdu_session_aggregate_maximum_bit_rate_ul: BitRate(ambr_ul_bps),
-                    ie_extensions: None,
-                }),
-            ),
-            entry(
-                ID_QOS_FLOW_ADD_OR_MODIFY_REQUEST_LIST,
-                V::Id_QosFlowAddOrModifyRequestList(QosFlowAddOrModifyRequestList(vec![flow])),
-            ),
-        ]),
+        protocol_i_es: PDUSessionResourceModifyRequestTransferProtocolIEs(ies),
     };
     encode_value(&transfer).expect("the transfer encodes")
 }
@@ -98,6 +146,7 @@ pub fn setup_request_transfer(
     ambr_dl_bps: u64,
     five_qi: u8,
     arp_priority: u8,
+    flows: &[crate::qos::Flow],
 ) -> Vec<u8> {
     use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
     let entry = |id, criticality, value| PDUSessionResourceSetupRequestTransferProtocolIEs_Entry {
@@ -105,12 +154,18 @@ pub fn setup_request_transfer(
         criticality: Criticality(criticality),
         value,
     };
-    let flow = QosFlowSetupRequestItem {
+    let mut list = vec![QosFlowSetupRequestItem {
         qos_flow_identifier: QosFlowIdentifier(DEFAULT_QFI),
         qos_flow_level_qos_parameters: flow_qos(five_qi, arp_priority),
         e_rab_id: None,
         ie_extensions: None,
-    };
+    }];
+    list.extend(flows.iter().map(|f| QosFlowSetupRequestItem {
+        qos_flow_identifier: QosFlowIdentifier(f.qfi),
+        qos_flow_level_qos_parameters: pcc_flow_qos(f),
+        e_rab_id: None,
+        ie_extensions: None,
+    }));
     let transfer = PDUSessionResourceSetupRequestTransfer {
         protocol_i_es: PDUSessionResourceSetupRequestTransferProtocolIEs(vec![
             entry(
@@ -135,7 +190,7 @@ pub fn setup_request_transfer(
             entry(
                 ID_QOS_FLOW_SETUP_REQUEST_LIST,
                 Criticality::REJECT,
-                V::Id_QosFlowSetupRequestList(QosFlowSetupRequestList(vec![flow])),
+                V::Id_QosFlowSetupRequestList(QosFlowSetupRequestList(list)),
             ),
         ]),
     };
@@ -259,7 +314,7 @@ mod tests {
 
     #[test]
     fn transfers_round_trip() {
-        let octets = setup_request_transfer(Ipv4Addr::new(10, 0, 0, 2), 0x1234, 1_000_000, 2_000_000, 9, 8);
+        let octets = setup_request_transfer(Ipv4Addr::new(10, 0, 0, 2), 0x1234, 1_000_000, 2_000_000, 9, 8, &[]);
         let transfer: PDUSessionResourceSetupRequestTransfer = decode_value(&octets).unwrap();
         use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
         let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) =
@@ -288,7 +343,7 @@ mod tests {
         assert_eq!(setup_response_tunnel(&octets), Some((Ipv4Addr::new(10, 0, 0, 9), 7)));
         assert!(!release_command_transfer().is_empty());
 
-        let octets = modify_request_transfer(10_000_000, 20_000_000, 8, 7);
+        let octets = modify_request_transfer(10_000_000, 20_000_000, 8, 7, &[], &[2]);
         let transfer: PDUSessionResourceModifyRequestTransfer = decode_value(&octets).unwrap();
         use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as M;
         let ambr = find_ie!(transfer.protocol_i_es, M::Id_PDUSessionAggregateMaximumBitRate).unwrap();

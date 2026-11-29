@@ -388,3 +388,83 @@ async fn policy_data_changes_are_notified() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn pcc_rules_in_decisions_and_their_removal() {
+    let (udr, _udr_stop, store) = udr_with_store().await;
+    let config = format!(
+        r#"
+        [udr]
+        api-root = "{udr}"
+        [[pcc-rules]]
+        id = "voice"
+        subscriber-category = "gold"
+        precedence = 10
+        flows = ["permit out 17 from 10.201.0.2 5000 to assigned"]
+        5qi = 1
+        arp-priority = 2
+        max-bitrate-uplink = "128 Kbps"
+        max-bitrate-downlink = "128 Kbps"
+        guaranteed-bitrate-uplink = "64 Kbps"
+        guaranteed-bitrate-downlink = "64 Kbps"
+        [[pcc-rules]]
+        id = "web"
+        precedence = 20
+        flows = ["permit out 6 from any 443 to assigned"]
+        flow-direction = "DOWNLINK"
+        5qi = 6
+        "#
+    );
+    let (root, _pcf, _stop) = start(&config).await;
+    let (consumer, mut notified) = notifications().await;
+    let mut sm = context();
+    sm["notificationUri"] = json!(format!("{consumer}/smf/1"));
+    let decision = SbiClient::new()
+        .unwrap()
+        .post::<_, Value>(&format!("{root}/npcf-smpolicycontrol/v1/sm-policies"), &sm)
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(
+        decision["pccRules"]["voice"],
+        json!({
+            "pccRuleId": "voice",
+            "flowInfos": [{ "flowDescription": "permit out 17 from 10.201.0.2 5000 to assigned", "flowDirection": "BIDIRECTIONAL" }],
+            "precedence": 10,
+            "refQosData": ["qos-voice"],
+        })
+    );
+    assert_eq!(
+        decision["qosDecs"]["qos-voice"],
+        json!({
+            "qosId": "qos-voice",
+            "5qi": 1,
+            "arp": { "priorityLevel": 2, "preemptCap": "NOT_PREEMPT", "preemptVuln": "NOT_PREEMPTABLE" },
+            "maxbrUl": "128 Kbps",
+            "maxbrDl": "128 Kbps",
+            "gbrUl": "64 Kbps",
+            "gbrDl": "64 Kbps",
+        })
+    );
+    assert_eq!(decision["pccRules"]["web"]["flowInfos"][0]["flowDirection"], "DOWNLINK");
+    assert!(decision["qosDecs"]["qos-web"].get("maxbrUl").is_none(), "non-GBR");
+
+    // No longer gold: the voice rule is removed, the web one stays.
+    corus_udr::provision::set_policy(
+        &store,
+        "imsi-001010000000001",
+        &["1".into()],
+        &["internet".into()],
+        &["silver".into()],
+    )
+    .await
+    .unwrap();
+    let (path, notification) = next(&mut notified).await;
+    assert_eq!(path, "/smf/1/update");
+    let changes = &notification["smPolicyDecision"];
+    assert_eq!(changes["pccRules"]["voice"], Value::Null);
+    assert!(changes["pccRules"].as_object().unwrap().contains_key("voice"));
+    assert_eq!(changes["qosDecs"]["qos-voice"], Value::Null);
+    assert_eq!(changes["pccRules"]["web"]["pccRuleId"], "web");
+}

@@ -24,6 +24,7 @@ corus-ngap = { path = "../../crates/ngap" }
 corus-pfcp = { path = "../../crates/pfcp" }
 corus-sbi.workspace = true
 corus-sbi-models.workspace = true
+corus-types = { path = "../../crates/types" }
 getrandom.workspace = true
 hex.workspace = true
 http.workspace = true

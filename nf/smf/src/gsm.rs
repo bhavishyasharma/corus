@@ -110,6 +110,8 @@ pub struct Accept<'a> {
     pub ambr: Vec<u8>,
     pub five_qi: u8,
     pub dns: &'a [Ipv4Addr],
+    /// The PCC rules' QoS rules and flows.
+    pub qos: &'a crate::qos::SessionQos,
 }
 
 impl std::fmt::Debug for Accept<'_> {
@@ -127,7 +129,11 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
         GsmBody::EstablishmentAccept {
             pdu_session_type: PDU_SESSION_TYPE_IPV4,
             ssc_mode: SSC_MODE_1,
-            qos_rules: default_qos_rules(),
+            qos_rules: {
+                let mut rules = default_qos_rules();
+                rules.extend(crate::qos::qos_rules(&a.qos.rules(), &[], &[]));
+                rules
+            },
             session_ambr: a.ambr,
         },
     );
@@ -136,10 +142,11 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
     m.ies.set(iei::PDU_ADDRESS, address).expect("defined");
     m.ies.set(iei::S_NSSAI, a.s_nssai.encode()).expect("defined");
     m.ies
-        .set(
-            iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS,
-            default_qos_flow_descriptions(a.five_qi),
-        )
+        .set(iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS, {
+            let mut flows = default_qos_flow_descriptions(a.five_qi);
+            flows.extend(crate::qos::flow_descriptions(&a.qos.flows(), &[], &[]));
+            flows
+        })
         .expect("defined");
     m.ies.set(iei::EXTENDED_PCO, extended_pco_dns(a.dns)).expect("defined");
     m.ies.set(iei::DNN, dnn_labels(a.dnn)).expect("defined");
@@ -160,17 +167,24 @@ pub fn modified_qos_flow_descriptions(five_qi: u8) -> Vec<u8> {
 }
 
 /// PDU SESSION MODIFICATION COMMAND (TS 24.501 §8.3.9), network-requested
-/// (no PTI, §6.3.2.2): the new Session-AMBR and, if it changed, the default
-/// QoS flow's new 5QI.
-pub fn modification_command(pdu_session_id: u8, ambr: Vec<u8>, five_qi: Option<u8>) -> Vec<u8> {
+/// (no PTI, §6.3.2.2): a new Session-AMBR, QoS rules (§9.11.4.13) and QoS
+/// flow descriptions (§9.11.4.12), each only if something changed.
+pub fn modification_command(
+    pdu_session_id: u8,
+    ambr: Option<Vec<u8>>,
+    qos_rules: Vec<u8>,
+    flow_descriptions: Vec<u8>,
+) -> Vec<u8> {
     let mut m = GsmMessage::new(pdu_session_id, 0, GsmBody::ModificationCommand);
-    m.ies.set(iei::SESSION_AMBR, ambr).expect("defined");
-    if let Some(five_qi) = five_qi {
+    if let Some(ambr) = ambr {
+        m.ies.set(iei::SESSION_AMBR, ambr).expect("defined");
+    }
+    if !qos_rules.is_empty() {
+        m.ies.set(iei::AUTHORIZED_QOS_RULES, qos_rules).expect("defined");
+    }
+    if !flow_descriptions.is_empty() {
         m.ies
-            .set(
-                iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS,
-                modified_qos_flow_descriptions(five_qi),
-            )
+            .set(iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS, flow_descriptions)
             .expect("defined");
     }
     m.encode().expect("encodes")
@@ -203,6 +217,7 @@ mod tests {
             ambr: session_ambr(100_000, 2_000_000),
             five_qi: 9,
             dns: &[Ipv4Addr::new(8, 8, 8, 8)],
+            qos: &Default::default(),
         });
         let m = GsmMessage::decode(&octets).unwrap();
         let GsmBody::EstablishmentAccept {
@@ -223,7 +238,12 @@ mod tests {
 
     #[test]
     fn modification_command_decodes() {
-        let octets = modification_command(1, session_ambr(10_000, 20_000), Some(8));
+        let octets = modification_command(
+            1,
+            Some(session_ambr(10_000, 20_000)),
+            vec![],
+            modified_qos_flow_descriptions(8),
+        );
         let m = GsmMessage::decode(&octets).unwrap();
         assert_eq!(m.body, GsmBody::ModificationCommand);
         assert_eq!(m.pti, 0);

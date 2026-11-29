@@ -1,6 +1,6 @@
 [package]
 name = "corus-types"
-description = "Common 5G identifiers: PLMN, SUPI, SUCI, GUTI, TAI, S-NSSAI, DNN."
+description = "Common 5G data shared by the NFs: flow descriptions, QoS."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -37,8 +37,9 @@ mobility registration update; the data network host then pings it through
 the second gNB (UERANSIM asks for no user plane itself after the update).
 The subscriber is provisioned with the subscriber category "gold" in its
 policy data, which the PCF's AM policy rule in `lab/conf/pcf.toml`
-matches. After the first ping, `corus-udr subscriber policy` moves it to
-"silver": the UDR notifies the PCF, which sends the AMF a new RFSP index
+matches. As "gold" it also gets a PCC rule, a QoS flow (QFI 2) for pings from the
+DN host. After the first ping, `corus-udr subscriber policy` moves it to
+"silver", which removes that flow: the UDR notifies the PCF, which sends the AMF a new RFSP index
 (the gNB gets a UE CONTEXT MODIFICATION) and the SMF a lower downlink
 Session-AMBR (the UPF gets it; UERANSIM's gNB and UE ignore the PDU
 session modification). UERANSIM has no handover, so Xn and N2 handover are tested in process only

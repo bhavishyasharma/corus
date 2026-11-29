@@ -4,7 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AmPolicyRule, Config, SmPolicyRule};
+use corus_types::flow::FlowDirection;
+
+use crate::config::{AmPolicyRule, Config, PccRuleConfig, SmPolicyRule};
 
 /// An aggregate bit rate, per direction, in bit/s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,22 +78,88 @@ fn has_category(rule: Option<&str>, categories: &[String]) -> bool {
     rule.is_none_or(|c| categories.iter().any(|u| u == c))
 }
 
-/// The session rule the PCF authorises.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the PCF authorises for a session: its session rule and PCC rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionDecision {
     pub ambr: Ambr,
     pub qos: DefaultQos,
+    pub pcc: Vec<PccDecision>,
+}
+
+/// A PCC rule for a session (TS 29.512 §5.6.2.6) with its QoS data
+/// (§5.6.2.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PccDecision {
+    pub id: String,
+    pub precedence: u8,
+    /// Flow descriptions, as configured (and checked).
+    pub flows: Vec<String>,
+    pub direction: FlowDirection,
+    pub five_qi: u8,
+    pub arp_priority: u8,
+    /// For a GBR flow: its maximum and guaranteed bit rates.
+    pub mbr: Option<Ambr>,
+    pub gbr: Option<Ambr>,
+}
+
+/// Whether a rule's match fields (unset ones match anything) fit a session.
+fn matches(
+    category: Option<&str>,
+    dnn: Option<&str>,
+    sst: Option<u8>,
+    sd: Option<&str>,
+    request: &SessionRequest,
+) -> bool {
+    has_category(category, &request.categories)
+        && dnn.is_none_or(|d| d.eq_ignore_ascii_case(&request.dnn))
+        && sst.is_none_or(|s| s == request.sst)
+        && sd.is_none_or(|sd| request.sd.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(sd)))
 }
 
 impl SmPolicyRule {
     fn matches(&self, request: &SessionRequest) -> bool {
-        has_category(self.subscriber_category.as_deref(), &request.categories)
-            && self.dnn.as_deref().is_none_or(|d| d.eq_ignore_ascii_case(&request.dnn))
-            && self.sst.is_none_or(|s| s == request.sst)
-            && self
-                .sd
+        matches(
+            self.subscriber_category.as_deref(),
+            self.dnn.as_deref(),
+            self.sst,
+            self.sd.as_deref(),
+            request,
+        )
+    }
+}
+
+impl PccRuleConfig {
+    fn matches(&self, request: &SessionRequest) -> bool {
+        matches(
+            self.subscriber_category.as_deref(),
+            self.dnn.as_deref(),
+            self.sst,
+            self.sd.as_deref(),
+            request,
+        )
+    }
+
+    fn decision(&self, default_arp: u8) -> PccDecision {
+        let both = |ul: &Option<String>, dl: &Option<String>| {
+            Some(Ambr {
+                uplink: rate(ul)?,
+                downlink: rate(dl)?,
+            })
+        };
+        PccDecision {
+            id: self.id.clone(),
+            precedence: self.precedence,
+            flows: self.flows.clone(),
+            direction: self
+                .flow_direction
                 .as_deref()
-                .is_none_or(|sd| request.sd.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(sd)))
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(FlowDirection::Bidirectional),
+            five_qi: self.five_qi,
+            arp_priority: self.arp_priority.unwrap_or(default_arp),
+            mbr: both(&self.max_bitrate_uplink, &self.max_bitrate_downlink),
+            gbr: both(&self.guaranteed_bitrate_uplink, &self.guaranteed_bitrate_downlink),
+        }
     }
 }
 
@@ -110,6 +178,12 @@ pub fn session(config: &Config, request: &SessionRequest) -> SessionDecision {
         preempt_vuln: false,
     });
     let ambr = request.subscribed_ambr.unwrap_or(defaults);
+    let pcc: Vec<PccDecision> = config
+        .pcc_rules
+        .iter()
+        .filter(|r| r.matches(request))
+        .map(|r| r.decision(d.arp_priority))
+        .collect();
     match config.sm_policies.iter().find(|r| r.matches(request)) {
         Some(rule) => SessionDecision {
             ambr: ambr.capped(
@@ -121,10 +195,12 @@ pub fn session(config: &Config, request: &SessionRequest) -> SessionDecision {
                 arp_priority: rule.arp_priority.unwrap_or(subscribed_qos.arp_priority),
                 ..subscribed_qos
             },
+            pcc,
         },
         None => SessionDecision {
             ambr,
             qos: subscribed_qos,
+            pcc,
         },
     }
 }
@@ -266,6 +342,44 @@ mod tests {
         assert_eq!(session(&c, &r).qos.five_qi, 8);
         r.categories = vec!["silver".into(), "gold".into()];
         assert_eq!(session(&c, &r).qos.five_qi, 6);
+    }
+
+    #[test]
+    fn pcc_rules_that_match_apply() {
+        let c = config(
+            r#"
+            [[pcc-rules]]
+            id = "voice"
+            subscriber-category = "gold"
+            precedence = 10
+            flows = ["permit out 17 from 10.201.0.2 5000 to assigned"]
+            5qi = 1
+            max-bitrate-uplink = "128 Kbps"
+            max-bitrate-downlink = "128 Kbps"
+            guaranteed-bitrate-uplink = "64 Kbps"
+            guaranteed-bitrate-downlink = "64 Kbps"
+            [[pcc-rules]]
+            id = "web"
+            dnn = "internet"
+            precedence = 20
+            flows = ["permit out 6 from any 443 to assigned"]
+            flow-direction = "DOWNLINK"
+            5qi = 6
+            "#,
+        );
+        let mut r = request("internet", None);
+        let d = session(&c, &r);
+        assert_eq!(d.pcc.len(), 1);
+        assert_eq!(d.pcc[0].id, "web");
+        assert_eq!(d.pcc[0].direction, FlowDirection::Downlink);
+        assert_eq!((d.pcc[0].mbr, d.pcc[0].arp_priority), (None, 8));
+        r.categories = vec!["gold".into()];
+        let d = session(&c, &r);
+        assert_eq!(
+            d.pcc.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["voice", "web"]
+        );
+        assert_eq!(d.pcc[0].gbr.unwrap().downlink, 64_000);
     }
 
     #[test]

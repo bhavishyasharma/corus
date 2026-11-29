@@ -5,7 +5,8 @@
 //! 29.507) for the AMF's UEs. The PCF authorises the subscribed values the
 //! SMF and AMF pass in, within the operator's rules in its configuration
 //! ([`policy`]), which can match the subscriber categories in the UE's
-//! policy data from the UDR ([`udr`], TS 29.519). The PCF subscribes to
+//! policy data from the UDR ([`udr`], TS 29.519); and PCC rules, QoS for
+//! service data flows (TS 23.503 §6.3). The PCF subscribes to
 //! changes of that data, and when a change alters a decision it notifies
 //! the SMF or AMF of the new one. The PCF registers with the NRF when one
 //! is configured, and discovers the UDR through it.

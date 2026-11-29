@@ -36,6 +36,7 @@ pub mod iei {
     pub const DNN: u8 = 0x25;
     // PDU session modification command
     pub const SESSION_AMBR: u8 = 0x2a;
+    pub const AUTHORIZED_QOS_RULES: u8 = 0x7a;
 }
 
 /// The mandatory part of each 5GSM message.

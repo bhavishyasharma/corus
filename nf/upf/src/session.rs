@@ -7,6 +7,13 @@
 //!   a GTP-U/UDP/IPv4 outer header (or drops/buffers until it has one): a
 //!   downlink rule keyed by the address;
 //! - a QER whose QFI goes into the downlink PDU session container;
+//! - for the QoS flows of PCC rules: PDRs with SDF filters (TS 29.244
+//!   §5.2.1A.2A) and a QER of their own with the flow's QFI and MBR.
+//!   Downlink packets that match a filter get the flow's QFI (see
+//!   `corus_upf_common::FlowKey` for how the datapath matches: the most
+//!   specific filter wins, not the PDR precedence), and each flow is held
+//!   to its MBR in both directions, uplink by the QFI the gNB marks. A GBR
+//!   is accepted but not guaranteed: XDP has no scheduler;
 //! - during a handover, a PDR from Access with an F-TEID and a FAR that
 //!   forwards to Access with an outer header: indirect data forwarding,
 //!   relayed in userspace. A FAR update with SNDEM sends an End Marker
@@ -20,8 +27,10 @@ use std::sync::{Arc, Mutex};
 use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddress, apply_action, cause, interface};
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
+use corus_types::flow::FlowDescription;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_RELAY, Bucket, DownlinkRule, Policer, UplinkRule, Usage, be_key,
+    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_RELAY, Bucket, DownlinkRule, FlowKey, FlowPolicerKey, Policer,
+    UplinkRule, Usage, be_key, be_port,
 };
 
 use crate::datapath::Datapath;
@@ -32,6 +41,35 @@ struct Pdr {
     teid: Option<u32>,
     ue_ipv4: Option<Ipv4Addr>,
     far_id: Option<u32>,
+    precedence: u32,
+    /// Its SDF filters' flow descriptions; none for the session's own PDRs.
+    sdf: Vec<FlowDescription>,
+    qer_ids: Vec<u32>,
+}
+
+/// A QER: its QFI and MBR (uplink, downlink, kbit/s).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Qer {
+    qfi: Option<u8>,
+    mbr: Option<(u64, u64)>,
+}
+
+fn parse_qer(ie: &Ie) -> Result<(u32, Qer), Reject> {
+    let id = ies::read_uint(ie.child(t::QER_ID).ok_or(Reject(cause::MANDATORY_IE_MISSING))?)? as u32;
+    let mut qer = Qer::default();
+    update_qer(&mut qer, ie)?;
+    Ok((id, qer))
+}
+
+/// Apply a Create or Update QER's QFI and MBR.
+fn update_qer(qer: &mut Qer, ie: &Ie) -> Result<(), Reject> {
+    if let Some(q) = ie.child(t::QFI).and_then(|q| q.octets()).and_then(|o| o.first()) {
+        qer.qfi = Some(q & 0x3f);
+    }
+    if let Some(mbr) = ie.child(t::MBR) {
+        qer.mbr = Some(ies::read_mbr(mbr)?);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +91,13 @@ struct Session {
     peer: SocketAddr,
     pdrs: BTreeMap<u16, Pdr>,
     fars: BTreeMap<u32, Far>,
+    qers: BTreeMap<u32, Qer>,
+    /// The session's QER (its own PDRs'): the default QFI and the AMBR.
+    session_qer: Option<u32>,
     qfi: u8,
+    /// QoS flow rules installed, to remove when they change.
+    flow_keys: Vec<FlowKey>,
+    flow_policers: Vec<FlowPolicerKey>,
     /// Rules installed, to remove when they change.
     uplink: Vec<u32>,
     downlink: Vec<u32>,
@@ -210,7 +254,11 @@ impl Sessions {
             peer: from,
             pdrs: BTreeMap::new(),
             fars: BTreeMap::new(),
+            qers: BTreeMap::new(),
+            session_qer: None,
             qfi: 0,
+            flow_keys: Vec::new(),
+            flow_policers: Vec::new(),
             uplink: Vec::new(),
             downlink: Vec::new(),
             relays: Vec::new(),
@@ -242,13 +290,10 @@ impl Sessions {
                 session.urrs.insert(id, urr);
             }
             for ie in request.all(t::CREATE_QER) {
-                if let Some(q) = ie.child(t::QFI).and_then(|q| q.octets()).and_then(|o| o.first()) {
-                    session.qfi = q & 0x3f;
-                }
-                if let Some(mbr) = ie.child(t::MBR) {
-                    session.mbr = Some(ies::read_mbr(mbr)?);
-                }
+                let (id, qer) = parse_qer(ie)?;
+                session.qers.insert(id, qer);
             }
+            derive_qos(&mut session);
             Ok(())
         })();
         if let Err(Reject(c)) = result {
@@ -261,6 +306,7 @@ impl Sessions {
             );
         }
         let local_seid = self.next_seid.fetch_add(1, Ordering::Relaxed);
+        self.classify(&mut session);
         self.install(&mut session);
         self.track_usage(&mut session);
         self.police(&mut session);
@@ -371,12 +417,27 @@ impl Sessions {
                 }
             }
         }
-        // A new Session-AMBR (TS 23.502 §4.3.3.2).
-        let mut new_mbr = false;
+        // QERs: a new Session-AMBR (TS 23.502 §4.3.3.2), QoS flows added
+        // and removed.
+        for ie in request.all(t::CREATE_QER) {
+            let (id, qer) = parse_qer(ie)?;
+            session.qers.insert(id, qer);
+        }
         for ie in request.all(t::UPDATE_QER) {
-            if let Some(mbr) = ie.child(t::MBR) {
-                session.mbr = Some(ies::read_mbr(mbr)?);
-                new_mbr = true;
+            let id = ie
+                .child(t::QER_ID)
+                .map(ies::read_uint)
+                .transpose()?
+                .ok_or(Reject(cause::MANDATORY_IE_MISSING))? as u32;
+            let qer = session
+                .qers
+                .get_mut(&id)
+                .ok_or(Reject(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
+            update_qer(qer, ie)?;
+        }
+        for ie in request.all(t::REMOVE_QER) {
+            if let Some(id) = ie.child(t::QER_ID).map(ies::read_uint).transpose()? {
+                session.qers.remove(&(id as u32));
             }
         }
         for ie in request.all(t::REMOVE_PDR) {
@@ -401,8 +462,11 @@ impl Sessions {
             session.report_armed = true;
         }
         let cp_seid = session.cp_seid;
+        let mbr = session.mbr;
+        derive_qos(session);
+        self.classify(session);
         self.install(session);
-        if new_mbr {
+        if session.mbr != mbr {
             self.police(session);
         }
         for old in end_markers {
@@ -434,6 +498,7 @@ impl Sessions {
             let _ = self.datapath.set_policer(ue, None);
         }
         session.pdrs.clear();
+        self.classify(&mut session);
         self.install(&mut session);
         tracing::info!(local_seid = seid, "PFCP session deleted");
         Ok((session.cp_seid, reports))
@@ -575,6 +640,30 @@ impl Sessions {
             .transpose()?
             .map(|u| u.ipv4);
         let far_id = ie.child(t::FAR_ID).map(ies::read_uint).transpose()?.map(|v| v as u32);
+        let precedence = ie
+            .child(t::PRECEDENCE)
+            .map(ies::read_uint)
+            .transpose()?
+            .map_or(u32::MAX, |p| p as u32);
+        let mut sdf = Vec::new();
+        for f in pdi.all(t::SDF_FILTER) {
+            let Some(text) = ies::read_sdf_filter(f)? else {
+                continue;
+            };
+            let flow: FlowDescription = text.parse().map_err(|e| {
+                tracing::warn!(flow = %text, error = %e, "SDF filter not understood");
+                Reject(cause::RULE_CREATION_MODIFICATION_FAILURE)
+            })?;
+            flow.datapath_supported().map_err(|e| {
+                tracing::warn!(flow = %text, error = %e, "SDF filter not supported");
+                Reject(cause::RULE_CREATION_MODIFICATION_FAILURE)
+            })?;
+            sdf.push(flow);
+        }
+        let qer_ids = ie
+            .all(t::QER_ID)
+            .map(|q| ies::read_uint(q).map(|v| v as u32))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok((
             id,
             Pdr {
@@ -582,6 +671,9 @@ impl Sessions {
                 teid,
                 ue_ipv4,
                 far_id,
+                precedence,
+                sdf,
+                qer_ids,
             },
             choose,
         ))
@@ -636,7 +728,9 @@ impl Sessions {
         let mut downlink = Vec::new();
         let mut relays = Vec::new();
         let mut forwarding = None;
-        for pdr in session.pdrs.values() {
+        let flows = u8::from(!session.flow_keys.is_empty());
+        // The PDRs with SDF filters refine the session's own: the flows.
+        for pdr in session.pdrs.values().filter(|p| p.sdf.is_empty()) {
             let far = pdr.far_id.and_then(|id| session.fars.get(&id));
             let forward = far.is_some_and(|f| f.action & apply_action::FORW != 0);
             // Buffering (a UE in CM-IDLE): the datapath hands downlink
@@ -658,7 +752,8 @@ impl Sessions {
                     let target = DownlinkRule {
                         action: ACTION_FORWARD,
                         qfi: session.qfi,
-                        _pad: [0; 2],
+                        flows: 0,
+                        _pad: 0,
                         teid: be_key(outer.teid.to_be_bytes()),
                         gnb_ipv4: be_key(outer.ipv4.octets()),
                         n3_ipv4: be_key(self.n3.octets()),
@@ -700,7 +795,8 @@ impl Sessions {
                             ACTION_DROP
                         },
                         qfi: session.qfi,
-                        _pad: [0; 2],
+                        flows,
+                        _pad: 0,
                         teid: outer.map_or(0, |o| be_key(o.teid.to_be_bytes())),
                         gnb_ipv4: outer.map_or(0, |o| be_key(o.ipv4.octets())),
                         n3_ipv4: be_key(self.n3.octets()),
@@ -733,6 +829,94 @@ impl Sessions {
         session.uplink = uplink;
         session.downlink = downlink;
         session.forwarding = forwarding;
+    }
+}
+
+/// The session's QER (the first of its own downlink or uplink PDRs'), and
+/// from it the default QFI and the Session-AMBR.
+fn derive_qos(session: &mut Session) {
+    session.session_qer = session
+        .pdrs
+        .values()
+        .filter(|p| p.sdf.is_empty())
+        .find_map(|p| p.qer_ids.first().copied());
+    let qer = session.session_qer.and_then(|id| session.qers.get(&id));
+    session.qfi = qer.and_then(|q| q.qfi).unwrap_or(0);
+    session.mbr = qer.and_then(|q| q.mbr);
+}
+
+impl Sessions {
+    /// Install the session's QoS flows: the downlink flow keys of its PDRs
+    /// with SDF filters, each to the QFI of the PDR's own QER (the lowest
+    /// precedence value wins a key two PDRs share), and a policer for each
+    /// flow QER with an MBR.
+    fn classify(&self, session: &mut Session) {
+        let ue = session
+            .pdrs
+            .values()
+            .find(|p| p.source_interface == interface::CORE && p.sdf.is_empty())
+            .and_then(|p| p.ue_ipv4);
+        let mut keys: HashMap<FlowKey, (u32, u8)> = HashMap::new();
+        let mut policers: HashMap<FlowPolicerKey, Policer> = HashMap::new();
+        if let Some(ue) = ue {
+            let ue = be_key(ue.octets());
+            for pdr in session.pdrs.values().filter(|p| !p.sdf.is_empty()) {
+                let flow_qer = pdr
+                    .qer_ids
+                    .iter()
+                    .filter(|id| Some(**id) != session.session_qer)
+                    .find_map(|id| session.qers.get(id));
+                let Some((qfi, qer)) = flow_qer.and_then(|q| Some((q.qfi?, q))) else {
+                    continue;
+                };
+                if pdr.source_interface == interface::CORE {
+                    for f in &pdr.sdf {
+                        let key = FlowKey {
+                            ue,
+                            remote: f.remote.map_or(0, |(a, _)| be_key(a.octets())),
+                            port: f.remote_ports.map_or(0, |(p, _)| be_port(p)),
+                            proto: f.protocol.unwrap_or(0),
+                            _pad: 0,
+                        };
+                        let e = keys.entry(key).or_insert((pdr.precedence, qfi));
+                        if pdr.precedence < e.0 {
+                            *e = (pdr.precedence, qfi);
+                        }
+                    }
+                }
+                if let Some((ul, dl)) = qer.mbr {
+                    policers.insert(
+                        FlowPolicerKey { ue, qfi, _pad: [0; 3] },
+                        Policer {
+                            uplink: Bucket::for_rate(ul.saturating_mul(1000)),
+                            downlink: Bucket::for_rate(dl.saturating_mul(1000)),
+                        },
+                    );
+                }
+            }
+        }
+        for gone in session.flow_keys.iter().filter(|k| !keys.contains_key(k)) {
+            let _ = self.datapath.set_flow(*gone, None);
+        }
+        for (key, (_, qfi)) in &keys {
+            if let Err(e) = self.datapath.set_flow(*key, Some(*qfi)) {
+                tracing::warn!(error = %e, "installing a QoS flow failed");
+            }
+        }
+        for gone in session.flow_policers.iter().filter(|k| !policers.contains_key(k)) {
+            let _ = self.datapath.set_flow_policer(*gone, None);
+        }
+        for (key, policer) in &policers {
+            if let Err(e) = self.datapath.set_flow_policer(*key, Some(*policer)) {
+                tracing::warn!(error = %e, "limiting a QoS flow failed");
+            }
+        }
+        let changed = session.flow_keys.len() != keys.len() || session.flow_keys.iter().any(|k| !keys.contains_key(k));
+        if changed {
+            tracing::info!(filters = keys.len(), policed = policers.len(), "QoS flows installed");
+        }
+        session.flow_keys = keys.into_keys().collect();
+        session.flow_policers = policers.into_keys().collect();
     }
 }
 

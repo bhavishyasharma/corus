@@ -7,7 +7,9 @@
 # An ICMP echo request from the UE (10.45.0.2) to the DN host goes up as a
 # G-PDU; the UPF removes GTP-U and the kernel routes it to dn. The reply to
 # the UE comes back to the UPF on N6, gets GTP-U, and goes to the "gNB" in
-# ran, where it is checked. Then, as in an N2 handover with indirect data
+# ran, where it is checked. UDP from the DN host's port 5000 matches the
+# session's PCC rule and must come with QFI 2; from another port, QFI 1.
+# Then, as in an N2 handover with indirect data
 # forwarding to a target gNB (10.200.0.3): a G-PDU the gNB forwards to the
 # UPF's forwarding tunnel is relayed to the target's, and when the downlink
 # moves to the target the gNB gets an End Marker.
@@ -116,6 +118,31 @@ assert (src, dst) == ("10.201.0.2", "10.45.0.2"), (src, dst)
 assert inner[20] == 0 and inner[24:28] == struct.pack("!HH", 0x1234, 1), "ICMP echo reply"
 assert csum(inner[:20]) == 0, "inner IPv4 checksum"
 print(f"PASS: echo reply from {src} to {dst}, GTP-U TEID {teid:#x}, QFI 1")
+
+# QoS flows: UDP from 10.201.0.2 port 5000 is the PCC rule's flow.
+import subprocess
+def udp_from_dn(sport):
+    code = ("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+            f"s.bind(('10.201.0.2', {sport})); s.sendto(b'corus', ('10.45.0.2', 9))")
+    subprocess.run(["ip", "netns", "exec", "dn", "python3", "-c", code], check=True)
+for sport, want in ((5000, 2), (5001, 1)):
+    got = None
+    for attempt in range(3):
+        udp_from_dn(sport)
+        try:
+            while True:
+                data, frm = s.recvfrom(2048)
+                inner = data[16:]
+                if data[1] == 0xff and inner[9] == 17 and struct.unpack("!H", inner[20:22])[0] == sport:
+                    got = data
+                    break
+        except socket.timeout:
+            print(f"no UDP from port {sport} for attempt {attempt + 1}")
+        if got:
+            break
+    assert got is not None, f"no UDP from port {sport} reached the gNB"
+    assert got[11] == 0x85 and got[14] & 0x3f == want, f"port {sport}: QFI {got[14] & 0x3f}, not {want}"
+    print(f"PASS: UDP from port {sport} with QFI {want}")
 
 # Indirect data forwarding: the gNB (as the source) forwards a downlink
 # packet to the UPF's forwarding tunnel; the target gets it on its own.

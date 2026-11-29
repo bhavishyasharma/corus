@@ -60,7 +60,11 @@ policy data (TS 29.519, read from the UDR). The PCF subscribes to that
 data, and when the operator changes it, notifies the AMF (which updates
 the gNB with UE CONTEXT MODIFICATION) and the SMF (which updates the UPF
 and, by network-requested PDU session modification, the UE and gNB; TS
-23.502 §4.3.3.2, §4.16). Without a PCF the SMF and AMF apply the
+23.502 §4.3.3.2, §4.16). PCC rules (TS 23.503 §6.3) give service data
+flows QoS of their own: the SMF binds each rule's QoS data to a QoS flow
+and gives the UE QoS rules with packet filters, the gNB the flow (with its
+GBR information), and the UPF PDRs with SDF filters and a QER per flow;
+rules added or removed by a policy update follow the same modification. Without a PCF the SMF and AMF apply the
 subscription as is. The UPF reports each session's
 traffic to the SMF (a volume URR, periodically and when the session ends)
 and enforces its Session-AMBR (the QER's MBR).
@@ -160,9 +164,14 @@ userspace datapath.
   - Downlink: on the N6 interface, a packet to a UE gets outer IPv4/UDP/GTP-U
     headers with a PDU session container (the QFI) and is redirected out of
     the N3 interface to the gNB.
-  - Maps: uplink rules keyed by TEID, downlink rules keyed by UE address, and
-    per-CPU counters. QER rate limits and usage reporting (URRs) are still to
-    come.
+  - QoS flows (from PCC rules): a downlink packet is matched to its flow by
+    source address, protocol and source port (the most specific match wins)
+    for its QFI, and each flow with an MBR is held to it, uplink by the QFI
+    the gNB marks. GBRs are signalled but not guaranteed: XDP does not
+    schedule.
+  - Maps: uplink rules keyed by TEID, downlink rules keyed by UE address,
+    QoS flow keys and policers, rate limits (the Session-AMBR), usage
+    counts, and per-CPU counters.
 - **Slow path:** anything the programs do not forward is passed to the kernel
   stack: GTP-U echo and error indication, and later end markers and buffered
   packets (FAR action BUFF; downlink is dropped until the gNB tunnel is known

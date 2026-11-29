@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use corus_upf_common::{ACTION_BUFFER, DownlinkRule, Policer, UplinkRule, Usage};
+use corus_upf_common::{ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, Policer, UplinkRule, Usage};
 use tokio::sync::mpsc;
 
 /// A downlink packet the datapath buffered: its rule's key (the UE's
@@ -35,6 +35,11 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     fn untrack_usage(&self, ue_ipv4: u32);
     /// Limit the UE's traffic to `policer`, or lift the limit (`None`).
     fn set_policer(&self, ue_ipv4: u32, policer: Option<Policer>) -> anyhow::Result<()>;
+    /// Put downlink packets that match `key` in the QoS flow `qfi`, or stop
+    /// (`None`).
+    fn set_flow(&self, key: FlowKey, qfi: Option<u8>) -> anyhow::Result<()>;
+    /// Limit a QoS flow's traffic to `policer`, or lift the limit (`None`).
+    fn set_flow_policer(&self, key: FlowPolicerKey, policer: Option<Policer>) -> anyhow::Result<()>;
     /// Relay G-PDUs arriving on N3 for TEID key `teid` (whose uplink rule
     /// is `ACTION_RELAY`) down the tunnel of `target`, or stop (`None`):
     /// indirect data forwarding.
@@ -54,6 +59,10 @@ pub struct Memory {
     pub usage: Mutex<HashMap<u32, Usage>>,
     /// Rate limits by UE.
     pub policers: Mutex<HashMap<u32, Policer>>,
+    /// Downlink QoS flows: the QFI by flow key.
+    pub flows: Mutex<HashMap<FlowKey, u8>>,
+    /// Rate limits by QoS flow.
+    pub flow_policers: Mutex<HashMap<FlowPolicerKey, Policer>>,
     /// Relays by TEID key.
     pub relays: Mutex<HashMap<u32, DownlinkRule>>,
     /// End Markers sent: TEID and gNB.
@@ -71,6 +80,8 @@ impl Default for Memory {
             sent: Mutex::default(),
             usage: Mutex::default(),
             policers: Mutex::default(),
+            flows: Mutex::default(),
+            flow_policers: Mutex::default(),
             relays: Mutex::default(),
             end_markers: Mutex::default(),
             buffer,
@@ -94,6 +105,22 @@ impl Memory {
             Some(rule) => self.send_downlink(&rule, packet).is_ok(),
             None => false,
         }
+    }
+
+    /// The QFI the XDP program gives a downlink packet to `ue` from
+    /// `remote` (keys as [`corus_upf_common::be_key`] makes them), with
+    /// protocol `proto` and source port `port`: its QoS flow's, or the
+    /// default flow's. For tests.
+    pub fn qfi(&self, ue: u32, remote: u32, proto: u8, port: u16) -> Option<u8> {
+        let rule = *self.downlink.lock().unwrap_or_else(|e| e.into_inner()).get(&ue)?;
+        if rule.flows == 0 {
+            return Some(rule.qfi);
+        }
+        let flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        let found = FlowKey::lookups(ue, remote, proto, corus_upf_common::be_port(port))
+            .iter()
+            .find_map(|k| flows.get(k).copied());
+        Some(found.unwrap_or(rule.qfi))
     }
 
     /// What the XDP program does with a downlink packet for `ue_ipv4`, as
@@ -160,6 +187,24 @@ impl Datapath for Memory {
         match policer {
             Some(p) => policers.insert(ue_ipv4, p),
             None => policers.remove(&ue_ipv4),
+        };
+        Ok(())
+    }
+
+    fn set_flow(&self, key: FlowKey, qfi: Option<u8>) -> anyhow::Result<()> {
+        let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        match qfi {
+            Some(q) => flows.insert(key, q),
+            None => flows.remove(&key),
+        };
+        Ok(())
+    }
+
+    fn set_flow_policer(&self, key: FlowPolicerKey, policer: Option<Policer>) -> anyhow::Result<()> {
+        let mut policers = self.flow_policers.lock().unwrap_or_else(|e| e.into_inner());
+        match policer {
+            Some(p) => policers.insert(key, p),
+            None => policers.remove(&key),
         };
         Ok(())
     }

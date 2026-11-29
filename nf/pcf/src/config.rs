@@ -27,6 +27,39 @@ pub struct Config {
     /// Access and mobility policy rules: the first that matches a UE
     /// applies.
     pub am_policies: Vec<AmPolicyRule>,
+    /// PCC rules (TS 23.503 §6.3): QoS for service data flows. Every rule
+    /// that matches a PDU session applies to it.
+    pub pcc_rules: Vec<PccRuleConfig>,
+}
+
+/// A PCC rule: which sessions get it, the service data flows it covers,
+/// and their QoS. Unset match fields match anything.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PccRuleConfig {
+    /// The PCC rule identifier, unique among the rules.
+    pub id: String,
+    pub subscriber_category: Option<String>,
+    pub dnn: Option<String>,
+    pub sst: Option<u8>,
+    pub sd: Option<String>,
+    /// 1 (first) to 254; the default QoS rule is last (255).
+    pub precedence: u8,
+    /// Flow descriptions (TS 29.214 §5.4.2), such as
+    /// `permit out 17 from 10.201.0.2 5000 to assigned`.
+    pub flows: Vec<String>,
+    /// `BIDIRECTIONAL` (the default), `DOWNLINK` or `UPLINK`.
+    pub flow_direction: Option<String>,
+    #[serde(rename = "5qi")]
+    pub five_qi: u8,
+    /// ARP priority level; the defaults' if unset.
+    pub arp_priority: Option<u8>,
+    /// For a GBR 5QI: the maximum and guaranteed flow bit rates, per
+    /// direction.
+    pub max_bitrate_uplink: Option<String>,
+    pub max_bitrate_downlink: Option<String>,
+    pub guaranteed_bitrate_uplink: Option<String>,
+    pub guaranteed_bitrate_downlink: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -147,6 +180,58 @@ impl Config {
                 );
             }
         }
+        let mut ids = std::collections::HashSet::new();
+        for (i, r) in self.pcc_rules.iter().enumerate() {
+            let at = format!("pcc-rules[{i}]");
+            anyhow::ensure!(
+                !r.id.is_empty()
+                    && r.id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "{at}.id must be letters, digits, - and _"
+            );
+            anyhow::ensure!(ids.insert(&r.id), "{at}: the id {:?} is used twice", r.id);
+            anyhow::ensure!((1..=254).contains(&r.precedence), "{at}.precedence must be 1 to 254");
+            anyhow::ensure!(!r.flows.is_empty(), "{at} has no flows");
+            for f in &r.flows {
+                let flow: corus_types::flow::FlowDescription = f.parse().map_err(|e| anyhow::anyhow!("{at}: {e}"))?;
+                flow.datapath_supported()
+                    .map_err(|e| anyhow::anyhow!("{at}: {f:?}: {e}"))?;
+            }
+            if let Some(d) = &r.flow_direction {
+                d.parse::<corus_types::flow::FlowDirection>()
+                    .map_err(|e| anyhow::anyhow!("{at}.flow-direction: {e}"))?;
+            }
+            qos(r.five_qi, r.arp_priority.unwrap_or(d.arp_priority))?;
+            let rates = [
+                &r.max_bitrate_uplink,
+                &r.max_bitrate_downlink,
+                &r.guaranteed_bitrate_uplink,
+                &r.guaranteed_bitrate_downlink,
+            ];
+            for v in rates.iter().copied().flatten() {
+                rate(&at, v)?;
+            }
+            if corus_types::qos::is_gbr(r.five_qi) {
+                anyhow::ensure!(
+                    rates.iter().all(|r| r.is_some()),
+                    "{at}: 5QI {} is GBR: set max- and guaranteed-bitrate-uplink and -downlink",
+                    r.five_qi
+                );
+                let bps = |v: &Option<String>| v.as_deref().and_then(corus_sbi::bitrate::parse).unwrap_or(0);
+                anyhow::ensure!(
+                    bps(&r.guaranteed_bitrate_uplink) <= bps(&r.max_bitrate_uplink)
+                        && bps(&r.guaranteed_bitrate_downlink) <= bps(&r.max_bitrate_downlink),
+                    "{at}: a guaranteed bit rate is above its maximum"
+                );
+            } else {
+                anyhow::ensure!(
+                    rates.iter().all(|r| r.is_none()),
+                    "{at}: 5QI {} is not GBR: its flow has no maximum or guaranteed bit rate",
+                    r.five_qi
+                );
+            }
+        }
         for (i, am) in self.am_policies.iter().enumerate() {
             for v in [&am.max_ue_ambr_uplink, &am.max_ue_ambr_downlink].into_iter().flatten() {
                 rate(&format!("am-policies[{i}]"), v)?;
@@ -186,5 +271,36 @@ mod tests {
         assert!(Config::from_toml("[[sm-policies]]\nmax-session-ambr-uplink = \"fast\"").is_err());
         assert!(Config::from_toml("[[sm-policies]]\narp-priority = 16").is_err());
         assert!(Config::from_toml("[[am-policies]]\nrfsp = 0").is_err());
+    }
+
+    #[test]
+    fn pcc_rules() {
+        let voice = r#"
+            [[pcc-rules]]
+            id = "voice"
+            precedence = 10
+            flows = ["permit out 17 from 10.201.0.2 5000 to assigned"]
+            5qi = 1
+            max-bitrate-uplink = "128 Kbps"
+            max-bitrate-downlink = "128 Kbps"
+            guaranteed-bitrate-uplink = "64 Kbps"
+            guaranteed-bitrate-downlink = "64 Kbps"
+            "#;
+        let c = Config::from_toml(voice).unwrap();
+        assert_eq!(c.pcc_rules[0].five_qi, 1);
+        let video =
+            "[[pcc-rules]]\nid = \"v\"\nprecedence = 20\nflows = [\"permit out 6 from any 443 to assigned\"]\n5qi = 6";
+        assert!(Config::from_toml(video).is_ok());
+        for bad in [
+            voice.replace("guaranteed-bitrate-uplink = \"64 Kbps\"", ""),
+            voice.replace("64 Kbps", "1 Mbps"),
+            voice.replace("5qi = 1", "5qi = 9"),
+            voice.replace("10.201.0.2 5000", "10.201.0.0/24"),
+            voice.replace("precedence = 10", "precedence = 255"),
+            voice.replace("id = \"voice\"", "id = \"a b\""),
+            format!("{voice}\n{}", voice.replace("precedence = 10", "precedence = 11")),
+        ] {
+            assert!(Config::from_toml(&bad).is_err(), "{bad}");
+        }
     }
 }

@@ -17,6 +17,12 @@ pub const COUNTERS_MAP: &str = "COUNTERS";
 pub const USAGE_MAP: &str = "USAGE";
 /// Rate limits by UE IPv4 address ([`Policer`]): the session's AMBR.
 pub const POLICER_MAP: &str = "POLICERS";
+/// Downlink QoS flows ([`FlowKey`] to QFI), for UEs whose downlink rule
+/// has `flows` set.
+pub const FLOW_MAP: &str = "DL_FLOWS";
+/// Rate limits by QoS flow ([`FlowPolicerKey`] to [`Policer`]): the
+/// flow's MBR.
+pub const FLOW_POLICER_MAP: &str = "FLOW_POLICERS";
 /// A ring buffer of downlink packets for `ACTION_BUFFER` rules: records
 /// of [`BUFFERED_RECORD`] octets, the rule's key (`u32`), the packet's
 /// length (`u32`, native endian) and the IP packet.
@@ -88,6 +94,7 @@ impl DownlinkRule {
         let mut b = [0u8; Self::SIZE];
         b[0] = self.action;
         b[1] = self.qfi;
+        b[2] = self.flows;
         b[4..8].copy_from_slice(&self.teid.to_ne_bytes());
         b[8..12].copy_from_slice(&self.gnb_ipv4.to_ne_bytes());
         b[12..16].copy_from_slice(&self.n3_ipv4.to_ne_bytes());
@@ -102,7 +109,8 @@ impl DownlinkRule {
         DownlinkRule {
             action: b[0],
             qfi: b[1],
-            _pad: [0; 2],
+            flows: b[2],
+            _pad: 0,
             teid: word(4),
             gnb_ipv4: word(8),
             n3_ipv4: word(12),
@@ -129,9 +137,13 @@ pub struct UplinkRule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DownlinkRule {
     pub action: u8,
-    /// QFI for the PDU session container (TS 38.415).
+    /// QFI for the PDU session container (TS 38.415): the default QoS
+    /// flow's.
     pub qfi: u8,
-    pub _pad: [u8; 2],
+    /// Non-zero if the UE has QoS flows of its own: look its packets up in
+    /// `DL_FLOWS` for theirs.
+    pub flows: u8,
+    pub _pad: u8,
     /// The gNB's TEID, in network byte order (see [`be_key`]).
     pub teid: u32,
     /// The gNB's N3 address.
@@ -155,6 +167,16 @@ mod tests {
     fn layouts_match_repr_c() {
         assert_eq!(core::mem::size_of::<UplinkRule>(), UplinkRule::SIZE);
         assert_eq!(core::mem::size_of::<DownlinkRule>(), DownlinkRule::SIZE);
+        assert_eq!(core::mem::size_of::<FlowKey>(), FlowKey::SIZE);
+        assert_eq!(core::mem::size_of::<FlowPolicerKey>(), FlowPolicerKey::SIZE);
+        let key = FlowKey {
+            ue: be_key([10, 45, 0, 2]),
+            remote: be_key([10, 201, 0, 2]),
+            port: be_port(5000),
+            proto: 17,
+            _pad: 0,
+        };
+        assert_eq!(key.to_bytes(), [10, 45, 0, 2, 10, 201, 0, 2, 0x13, 0x88, 17, 0]);
         let up = UplinkRule {
             ue_ipv4: be_key([10, 45, 0, 2]),
             action: ACTION_FORWARD,
@@ -164,7 +186,8 @@ mod tests {
         let down = DownlinkRule {
             action: ACTION_FORWARD,
             qfi: 1,
-            _pad: [0; 2],
+            flows: 1,
+            _pad: 0,
             teid: be_key(0x77u32.to_be_bytes()),
             gnb_ipv4: be_key([10, 200, 0, 2]),
             n3_ipv4: be_key([10, 200, 0, 1]),
@@ -240,6 +263,81 @@ impl Usage {
             downlink_octets: self.downlink_octets.wrapping_sub(earlier.downlink_octets),
             downlink_packets: self.downlink_packets.wrapping_sub(earlier.downlink_packets),
         }
+    }
+}
+
+/// A downlink packet's QoS flow (`DL_FLOWS`): the key of a packet to `ue`
+/// from `remote` port `port` with IP protocol `proto`, 0 for any of them;
+/// the value is the QFI. The program looks a packet up from the most
+/// specific key to the least: remote, protocol and port; remote and
+/// protocol; protocol and port; remote; protocol; any.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FlowKey {
+    /// The UE's address, as [`be_key`] makes it.
+    pub ue: u32,
+    /// The remote address, as [`be_key`] makes it.
+    pub remote: u32,
+    /// The remote port as it is in the packet (see [`be_port`]).
+    pub port: u16,
+    pub proto: u8,
+    pub _pad: u8,
+}
+
+impl FlowKey {
+    pub const SIZE: usize = 12;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.ue.to_ne_bytes());
+        b[4..8].copy_from_slice(&self.remote.to_ne_bytes());
+        b[8..10].copy_from_slice(&self.port.to_ne_bytes());
+        b[10] = self.proto;
+        b
+    }
+
+    /// The keys a packet is looked up by, most specific first.
+    pub fn lookups(ue: u32, remote: u32, proto: u8, port: u16) -> [FlowKey; 6] {
+        let k = |remote, proto, port| FlowKey {
+            ue,
+            remote,
+            port,
+            proto,
+            _pad: 0,
+        };
+        [
+            k(remote, proto, port),
+            k(remote, proto, 0),
+            k(0, proto, port),
+            k(remote, 0, 0),
+            k(0, proto, 0),
+            k(0, 0, 0),
+        ]
+    }
+}
+
+/// A port as the packet holds it, for [`FlowKey::port`].
+pub fn be_port(port: u16) -> u16 {
+    u16::from_ne_bytes(port.to_be_bytes())
+}
+
+/// A QoS flow's rate limit (`FLOW_POLICERS`): the UE and the QFI.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FlowPolicerKey {
+    pub ue: u32,
+    pub qfi: u8,
+    pub _pad: [u8; 3],
+}
+
+impl FlowPolicerKey {
+    pub const SIZE: usize = 8;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.ue.to_ne_bytes());
+        b[4] = self.qfi;
+        b
     }
 }
 
