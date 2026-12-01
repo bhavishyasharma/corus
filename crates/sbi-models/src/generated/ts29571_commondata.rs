@@ -12111,12 +12111,12 @@ impl ::std::convert::TryFrom<::std::string::String> for PresenceStateKnown {
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
 pub struct ProblemDetails {
     #[serde(rename = "accessTokenError", skip_serializing_if = "::std::option::Option::is_none")]
-    pub access_token_error: ::std::option::Option<AccessTokenErr>,
+    pub access_token_error: ::std::option::Option<NnrfAccessTokenAccessTokenErr>,
     #[serde(
         rename = "accessTokenRequest",
         skip_serializing_if = "::std::option::Option::is_none"
     )]
-    pub access_token_request: ::std::option::Option<AccessTokenReq>,
+    pub access_token_request: ::std::option::Option<NnrfAccessTokenAccessTokenReq>,
     #[doc = "A machine-readable application error cause specific to this occurrence of the problem.  This IE should be present and provide application-related error information, if available.\n"]
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub cause: ::std::option::Option<::std::string::String>,

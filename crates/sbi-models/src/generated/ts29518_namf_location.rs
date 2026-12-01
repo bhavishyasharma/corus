@@ -543,12 +543,12 @@ pub struct ProblemDetailsProvidePosInfo {
     )]
     pub accepted_periodic_event_info: ::std::option::Option<PeriodicEventInfo>,
     #[serde(rename = "accessTokenError", skip_serializing_if = "::std::option::Option::is_none")]
-    pub access_token_error: ::std::option::Option<AccessTokenErr>,
+    pub access_token_error: ::std::option::Option<NnrfAccessTokenAccessTokenErr>,
     #[serde(
         rename = "accessTokenRequest",
         skip_serializing_if = "::std::option::Option::is_none"
     )]
-    pub access_token_request: ::std::option::Option<AccessTokenReq>,
+    pub access_token_request: ::std::option::Option<NnrfAccessTokenAccessTokenReq>,
     #[serde(
         rename = "accuracyFulfilmentIndicator",
         skip_serializing_if = "::std::option::Option::is_none"

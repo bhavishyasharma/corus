@@ -19,10 +19,10 @@ run() {
 # name (such as 1.99.1): rust-toolchain.toml says "stable", and even "1.99"
 # makes rustup sync the channel over the network on every run.
 run 'cd /src && RUSTUP_TOOLCHAIN="$(rustup default | cut -d" " -f1)" CARGO_TARGET_DIR=/target cargo build --release \
-       -p corus-nrf -p corus-udr -p corus-udm -p corus-ausf -p corus-pcf -p corus-nssf -p corus-chf -p corus-smsf -p corus-eir -p corus-bsf -p corus-udsf -p corus-scp -p corus-nef -p corus-amf -p corus-smf -p corus-upf \
+       -p corus-nrf -p corus-udr -p corus-udm -p corus-ausf -p corus-pcf -p corus-nssf -p corus-chf -p corus-smsf -p corus-eir -p corus-bsf -p corus-udsf -p corus-scp -p corus-capif -p corus-nef -p corus-amf -p corus-smf -p corus-upf \
        --bins --example pfcp-session --example gtp-load \
   && cd /src/nf/upf/ebpf && CARGO_TARGET_DIR=/ebpf-target cargo build --release'
-for nf in nrf udr udm ausf pcf nssf chf smsf eir bsf udsf scp nef amf smf upf; do cp "$OUT/target/release/corus-$nf" "$OUT/bin/"; done
+for nf in nrf udr udm ausf pcf nssf chf smsf eir bsf udsf scp capif nef amf smf upf; do cp "$OUT/target/release/corus-$nf" "$OUT/bin/"; done
 cp "$OUT/target/release/examples/pfcp-session" "$OUT/target/release/examples/gtp-load" "$OUT/bin/"
 cp "$OUT/ebpf-target/bpfel-unknown-none/release/corus-upf-ebpf" "$OUT/bin/"
 echo "built into $OUT/bin"

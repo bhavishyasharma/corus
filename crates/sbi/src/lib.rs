@@ -21,6 +21,7 @@ pub mod multipart;
 pub mod nrf;
 mod patch;
 pub mod server;
+pub mod token;
 
 pub use error::{Cause, SbiError};
 pub use json::{Json, parse_json};

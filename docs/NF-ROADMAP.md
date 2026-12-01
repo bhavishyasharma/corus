@@ -239,11 +239,21 @@ When an NF lands, move it to "Done" with the commit, and update
   reference (`[[qos-references]]` in the PCF) and flows become a PCC rule
   for the SMF; the AF changes it with PUT or a merge patch (PATCH of the
   application session at the PCF), and is told when the PDU session ends.
+  AFs reach the T8 APIs through CAPIF (TS 23.222, TS 29.222, TS 33.122):
+  corus-capif, the CAPIF core function, takes API provider registrations,
+  published APIs, invoker onboarding (with an operator-issued onboarding
+  credential), discovery, and OAuth security contexts, and issues ES256
+  access tokens (client credentials: invoker ID and onboarding secret).
+  The NEF registers as an API exposing and publishing function, publishes
+  both APIs, and checks each request's token (signature with the CCF's
+  public key, expiry, issuer, and its AEF and the API in the scope).
   Not yet: Nnef_EventExposure (TS 29.591), PFD management and traffic
   influence, IPv6 UE addresses (once the SMF has IPv6 sessions) and MAC
   addresses, alternative QoS and QoS monitoring, other monitoring types
-  (roaming status, …), groups of UEs, CAPIF for AF authentication, and
-  acting on the UDM's deregistration notifications in the AMF.
+  (roaming status, …), groups of UEs, acting on the UDM's deregistration
+  notifications in the AMF; and in CAPIF, TLS and certificates (so the
+  TLS-PSK and PKI methods), events, logging, auditing, and keeping its
+  state across restarts.
 
 ### 12. UCMF: UE radio Capability Management Function
 

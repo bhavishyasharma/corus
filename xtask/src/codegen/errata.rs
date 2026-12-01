@@ -45,6 +45,22 @@ pub fn apply(original: &Map<String, Value>, out: &mut Map<String, Value>, report
         }
     }
 
+    // A schema with properties but no type, such as TS 29.222's
+    // `AccessTokenReq`, which gives `format: x-www-form-urlencoded` (a media
+    // type) instead of `type: object`: an object, as its properties say.
+    if original.get("type").is_none()
+        && original.get("properties").is_some_and(Value::is_object)
+        && !["oneOf", "anyOf", "allOf", "$ref"]
+            .iter()
+            .any(|k| original.contains_key(*k))
+    {
+        out.insert("type".into(), Value::String("object".into()));
+        if out.get("format").and_then(Value::as_str) == Some("x-www-form-urlencoded") {
+            out.remove("format");
+        }
+        report.note("object: added the missing type of a schema with properties");
+    }
+
     // `oneOf`/`anyOf`/`not` branches that only list required properties are
     // validation rules on an object, not alternative types.
     for keyword in ["oneOf", "anyOf"] {

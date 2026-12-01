@@ -25,6 +25,10 @@ roots = [
     "TS29521_*",
     # UDSF (TS 29.598)
     "TS29598_Nudsf_DataRepository",
+    # NEF (TS 29.122, TS 29.522, TS 29.591) and CAPIF (TS 29.222)
+    "TS29122_MonitoringEvent",
+    "TS29122_AsSessionWithQoS",
+    "TS29222_*",
     # Management: provisioning MnS, generic NRM, 5GC NRM (NRFFunction etc.)
     "TS28532_*",
     "TS28623_*",

@@ -1,0 +1,11 @@
+# The lab's CAPIF core function: the NEF registers with it and publishes its
+# T8 APIs; run.sh's AF onboards, and uses the APIs with its access tokens.
+#
+# Lab-only credentials and key (made with `corus-capif keygen`): never use
+# these outside the lab.
+signing-key = "419c65de6ad7a5a2fb33a9a651e4c0567ef271eaf4bc60d63e9e3508dbb400a4"
+onboarding-credentials = ["lab-af-onboarding"]
+provider-secrets = ["lab-nef-registration"]
+
+[sbi]
+bind = "127.0.0.1:7792"

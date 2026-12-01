@@ -14,6 +14,27 @@ pub struct Config {
     pub nrf: Option<NrfConfig>,
     pub udm: UdmConfig,
     pub bsf: BsfConfig,
+    /// The CAPIF core function: with it, AFs need its access tokens for the
+    /// T8 APIs ([`crate::capif`]); without, the APIs are open.
+    pub capif: Option<CapifConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct CapifConfig {
+    /// The CCF's apiRoot, such as `http://127.0.0.1:7792`.
+    pub api_root: String,
+    /// The registration secret (`regSec`) the operator gave this NEF.
+    pub registration_secret: String,
+    /// The CCF's token public key, in hex (`corus-capif keygen`).
+    pub public_key: String,
+    /// The CCF's ID: the issuer of the tokens.
+    #[serde(default = "default_issuer")]
+    pub issuer: String,
+}
+
+fn default_issuer() -> String {
+    "corus-capif".into()
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

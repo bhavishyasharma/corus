@@ -405,18 +405,10 @@ impl ::std::convert::TryFrom<::std::string::String> for ProvMnSPatchOperation {
         value.parse()
     }
 }
-#[doc = "`ProvMnSScope`"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
-pub struct ProvMnSScope {
-    #[serde(rename = "scopeLevel", skip_serializing_if = "::std::option::Option::is_none")]
-    pub scope_level: ::std::option::Option<i64>,
-    #[serde(rename = "scopeType", skip_serializing_if = "::std::option::Option::is_none")]
-    pub scope_type: ::std::option::Option<ScopeType>,
-}
-#[doc = "`Resource`"]
+#[doc = "`ProvMnSResource`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 #[serde(untagged)]
-pub enum Resource {
+pub enum ProvMnSResource {
     Object {
         #[serde(default, skip_serializing_if = "::serde_json::Map::is_empty")]
         attributes: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
@@ -433,10 +425,18 @@ pub enum Resource {
     },
     ResourcesFeature(ResourcesFeature),
 }
-impl ::std::convert::From<ResourcesFeature> for Resource {
+impl ::std::convert::From<ResourcesFeature> for ProvMnSResource {
     fn from(value: ResourcesFeature) -> Self {
         Self::ResourcesFeature(value)
     }
+}
+#[doc = "`ProvMnSScope`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct ProvMnSScope {
+    #[serde(rename = "scopeLevel", skip_serializing_if = "::std::option::Option::is_none")]
+    pub scope_level: ::std::option::Option<i64>,
+    #[serde(rename = "scopeType", skip_serializing_if = "::std::option::Option::is_none")]
+    pub scope_type: ::std::option::Option<ScopeType>,
 }
 #[doc = "`ScopeType`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

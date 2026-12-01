@@ -127,6 +127,8 @@ flowchart LR
     NRF
   end
   AF["AF"] -- "T8 (TS 29.122)" --> NEF
+  AF -- "CAPIF-1/2 (TS 29.222)" --> CCF["CAPIF core function"]
+  NEF -- "CAPIF-3/4" --> CCF
 ```
 
 All control-plane NFs register with the NRF and discover each other through it.
@@ -143,6 +145,9 @@ the AMF the UE is registered with (from Nudm_UECM), and the AMF reports to
 the NEF, which notifies the AF. For QoS on an AF's flows (AsSessionWithQoS),
 the NEF finds the session's PCF at the BSF and asks it through
 Npcf_PolicyAuthorization; the PCF gives the SMF a PCC rule for the flows.
+With CAPIF (corus-capif), an AF onboards at the CAPIF core function and
+gets access tokens there; the NEF registers with it, publishes its APIs and
+accepts only requests with a token for them.
 
 ## Interfaces and protocol crates
 
@@ -302,7 +307,7 @@ corus/
 ├── nf/                     one crate and one binary per network function
 │   │                       (nf/upf/ebpf: the UPF's eBPF programs, outside the workspace)
 │   ├── nrf/  amf/  smf/  upf/  ausf/
-│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/
+│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/  capif/
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)

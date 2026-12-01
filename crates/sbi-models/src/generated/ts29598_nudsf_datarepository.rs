@@ -304,12 +304,12 @@ pub struct NotificationSubscription {
 pub enum NudsfDataRepositoryExtendedProblemDetails {
     Variant0 {
         #[serde(rename = "accessTokenError", skip_serializing_if = "::std::option::Option::is_none")]
-        access_token_error: ::std::option::Option<AccessTokenErr>,
+        access_token_error: ::std::option::Option<NnrfAccessTokenAccessTokenErr>,
         #[serde(
             rename = "accessTokenRequest",
             skip_serializing_if = "::std::option::Option::is_none"
         )]
-        access_token_request: ::std::option::Option<AccessTokenReq>,
+        access_token_request: ::std::option::Option<NnrfAccessTokenAccessTokenReq>,
         #[doc = "list of opaque Block's in this Record"]
         #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
         blocks: ::std::vec::Vec<Block>,
@@ -348,12 +348,12 @@ pub enum NudsfDataRepositoryExtendedProblemDetails {
     },
     Variant1 {
         #[serde(rename = "accessTokenError", skip_serializing_if = "::std::option::Option::is_none")]
-        access_token_error: ::std::option::Option<AccessTokenErr>,
+        access_token_error: ::std::option::Option<NnrfAccessTokenAccessTokenErr>,
         #[serde(
             rename = "accessTokenRequest",
             skip_serializing_if = "::std::option::Option::is_none"
         )]
-        access_token_request: ::std::option::Option<AccessTokenReq>,
+        access_token_request: ::std::option::Option<NnrfAccessTokenAccessTokenReq>,
         #[serde(rename = "callbackReference", skip_serializing_if = "::std::option::Option::is_none")]
         callback_reference: ::std::option::Option<Uri>,
         #[doc = "A machine-readable application error cause specific to this occurrence of the problem.  This IE should be present and provide application-related error information, if available.\n"]

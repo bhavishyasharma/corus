@@ -21,6 +21,7 @@ aes = "0.8"
 anyhow = "1"
 asn1-codecs = "0.7.2"
 asn1_codecs_derive = "0.7.2"
+base64 = "0.22"
 bitvec = "1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "tracing"] }
 bytes = "1"
@@ -34,6 +35,7 @@ futures = "0.3"
 getrandom = "0.3"
 http = "1"
 log = "0.4"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 json-patch = "4"
 jsonschema = { version = "0.61", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["http2", "json"] }

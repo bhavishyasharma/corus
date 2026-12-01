@@ -9,7 +9,7 @@
 # again with its context kept. Last, a second gNB in TA 2 comes up and the
 # first goes away: the UE reselects the second in CM-IDLE, makes a mobility
 # registration update into the new TA, is pinged through it, and deregisters.
-# Meanwhile an AF asks the NEF where the UE is, before and after the move,
+# Meanwhile an AF, admitted through CAPIF, asks the NEF where the UE is, before and after the move,
 # is told each time the UE becomes reachable and when it deregisters, and
 # gets QoS for its flow to the UE until the session ends.
 #   limactl shell corus -- sudo "$PWD/lab/run.sh"
@@ -23,7 +23,7 @@ mkdir -p "$LOG"; rm -f "$LOG"/*.log
 
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
-  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|nef|ausf|udm|udr) --config" 2>/dev/null; sleep 1
+  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|capif|nef|ausf|udm|udr) --config" 2>/dev/null; sleep 1
   pkill -f "$RUN/af.py" 2>/dev/null
   pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
   cp "$RUN"/*.log "$RUN"/*.json "$LOG/" 2>/dev/null
@@ -56,7 +56,7 @@ start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&
 wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && return; sleep 0.1; done; echo "no '$2' in $1.log"; }
 start upf; wait_for upf "UPF serving N4"
 rm -f /tmp/corus-lab-cdrs.jsonl
-for nf in nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef smf; do start $nf; sleep 0.4; done
+for nf in nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir capif nef smf; do start $nf; sleep 0.4; done
 wait_for smf "PFCP association set up"
 start amf; wait_for amf "AMF serving N2"; sleep 1
 ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
@@ -84,8 +84,29 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", 7799), H).serve_forever()
 PY
 python3 "$RUN/af.py" "$RUN/af.log" & sleep 0.5
+# The AF goes through CAPIF first (lab/conf/capif.toml): it onboards with the
+# operator's credential, finds the NEF's exposing function, sets up OAuth
+# with it, and gets an access token for both T8 APIs. Without the token the
+# NEF answers 401.
+CCF=http://127.0.0.1:7792
+json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+NO_TOKEN=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7791/3gpp-monitoring-event/v1/lab-af/subscriptions)
+ONBOARDED=$(curl -s -H 'authorization: Bearer lab-af-onboarding' -H 'content-type: application/json' \
+  -d '{"onboardingInformation":{"apiInvokerPublicKey":"lab-af"},"notificationDestination":"http://127.0.0.1:7799/capif","apiInvokerInformation":"lab AF"}' \
+  "$CCF/api-invoker-management/v1/onboardedInvokers")
+INVOKER=$(echo "$ONBOARDED" | json 'd["apiInvokerId"]')
+SECRET=$(echo "$ONBOARDED" | json 'd["onboardingInformation"]["onboardingSecret"]')
+AEF=$(curl -s "$CCF/service-apis/v1/allServiceAPIs?api-invoker-id=$INVOKER" | json 'd["serviceAPIDescriptions"][0]["aefProfiles"][0]["aefId"]')
+curl -s -o /dev/null -X PUT -H 'content-type: application/json' \
+  -d "{\"securityInfo\":[{\"aefId\":\"$AEF\",\"prefSecurityMethods\":[\"OAUTH\"]}],\"notificationDestination\":\"http://127.0.0.1:7799/capif\"}" \
+  "$CCF/capif-security/v1/trustedInvokers/$INVOKER"
+TOKEN=$(curl -s -H 'content-type: application/x-www-form-urlencoded' \
+  --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$INVOKER" \
+  --data-urlencode "client_secret=$SECRET" --data-urlencode "scope=3gpp#$AEF:3gpp-monitoring-event,3gpp-as-session-with-qos" \
+  "$CCF/capif-security/v1/securities/$INVOKER/token" | json 'd["access_token"]')
+echo "AF: onboarded as $INVOKER, AEF $AEF, $NO_TOKEN without a token"
 T8=http://127.0.0.1:7791/3gpp-monitoring-event/v1/lab-af/subscriptions
-t8() { curl -s -o "$RUN/$1.json" -w '%{http_code}' -H 'content-type: application/json' -d "$2" "$T8"; }
+t8() { curl -s -o "$RUN/$1.json" -w '%{http_code}' -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' -d "$2" "$T8"; }
 LOCATED=$(t8 location1 '{"msisdn":"15551230001","notificationDestination":"http://127.0.0.1:7799/notify","monitoringType":"LOCATION_REPORTING","locationType":"CURRENT_LOCATION","maximumNumberOfReports":1}')
 echo "AF: location $LOCATED $(cat "$RUN/location1.json")"
 SUBSCRIBED=$(t8 reachability '{"msisdn":"15551230001","notificationDestination":"http://127.0.0.1:7799/notify","monitoringType":"UE_REACHABILITY","reachabilityType":"DATA","maximumNumberOfReports":20}')
@@ -97,7 +118,7 @@ echo "AF: loss of connectivity subscription $LOSS"
 # the UPF gets a second filtered QoS flow. When the UE deregisters, the AF
 # is told the session ended.
 UE_ADDR=$(ip netns exec ran ip -4 -o addr show uesimtun0 | awk '{print $4}' | cut -d/ -f1)
-QOS=$(curl -s -o "$RUN/qos.json" -w '%{http_code}' -H 'content-type: application/json' \
+QOS=$(curl -s -o "$RUN/qos.json" -w '%{http_code}' -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d "{\"notificationDestination\":\"http://127.0.0.1:7799/notify\",\"ueIpv4Addr\":\"$UE_ADDR\",\"qosReference\":\"lab-video\",\"flowInfo\":[{\"flowId\":1,\"flowDescriptions\":[\"permit out 17 from 10.201.0.2 to $UE_ADDR\"]}]}" \
   http://127.0.0.1:7791/3gpp-as-session-with-qos/v1/lab-af/subscriptions)
 echo "AF: QoS $QOS"
@@ -204,6 +225,7 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/amf.log" | grep "equipment checked" | grep -q "check=Whitelisted" \
    && strip "$RUN/udsf.log" | grep -q "registered with the NRF" && strip "$RUN/udsf.log" | grep -q "store=\"postgres\"" \
    && [ "$(strip "$RUN/scp.log" | grep -c "first request forwarded")" -ge 5 ] \
+   && [ "$NO_TOKEN" = 401 ] && strip "$RUN/capif.log" | grep -q "access token issued" \
    && [ "$LOCATED" = 200 ] && grep -q '"trackingAreaId":"000001"' "$RUN/location1.json" \
    && grep -q '"cellId":"000000010"' "$RUN/location1.json" \
    && [ "$MOVED" = 200 ] && grep -q '"trackingAreaId":"000002"' "$RUN/location2.json" \
@@ -217,7 +239,7 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/amf.log" | grep -q "registration updated" && [ "$(pages)" -ge 1 ] \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF located it through the NEF in both TAs, was told when it became reachable and when it deregistered, and had QoS for its flow until the session ended (logs in $LOG)"
+  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF, with a CAPIF access token, located it through the NEF in both TAs, was told when it became reachable and when it deregistered, and had QoS for its flow until the session ended (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

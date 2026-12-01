@@ -9,11 +9,16 @@
 //! - QoS for an AF's flows with a UE (`AsSessionWithQoS`, [`as_session`]),
 //!   through the PCF of the UE's PDU session (Npcf_PolicyAuthorization).
 //!
+//! With CAPIF configured ([`capif`]), the NEF registers with the CAPIF core
+//! function, publishes these APIs, and serves only AFs with its access
+//! tokens.
+//!
 //! Subscriptions are kept in memory. Not yet: groups of UEs, IPv6 UE
-//! addresses (the SMF has no IPv6 sessions yet), the other T8 and Nnef
-//! APIs, and CAPIF (AFs are not authenticated).
+//! addresses (the SMF has no IPv6 sessions yet), and the other T8 and Nnef
+//! APIs.
 
 pub mod as_session;
+pub mod capif;
 pub mod config;
 pub mod monitoring;
 
@@ -43,6 +48,8 @@ pub struct Nef {
     api_root: String,
     subscriptions: Mutex<HashMap<String, monitoring::Subscription>>,
     as_sessions: Mutex<HashMap<String, as_session::Session>>,
+    /// The NEF as a CAPIF API provider, if configured.
+    pub capif: Option<capif::Provider>,
 }
 
 impl Nef {
@@ -134,7 +141,12 @@ where
         "http://{}",
         config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
     );
+    let capif = config.capif.clone().map(capif::Provider::new).transpose()?;
+    if capif.is_none() {
+        tracing::warn!("no [capif]: the T8 APIs are open to any AF");
+    }
     let nef = Arc::new(Nef {
+        capif,
         config,
         client,
         af_client: reqwest::Client::builder()
@@ -147,7 +159,10 @@ where
     });
     started(nef.clone());
     tracing::info!(addr = %local, "NEF serving T8 and SBI");
-    let routes = monitoring::router(nef.clone()).merge(as_session::router(nef));
+    tokio::spawn(capif::join(nef.clone()));
+    let routes = monitoring::router(nef.clone())
+        .merge(as_session::router(nef.clone()))
+        .layer(axum::middleware::from_fn_with_state(nef, capif::authorize));
     let result = corus_sbi::server::serve(listener, routes, shutdown).await;
     if let Some(registration) = registration {
         registration.stop().await;

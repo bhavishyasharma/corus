@@ -281,300 +281,6 @@ impl ::std::convert::TryFrom<::std::string::String> for AvailableBitrateRequestK
         value.parse()
     }
 }
-#[doc = "Cause information"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-#[serde(untagged)]
-pub enum Cause {
-    Known(CauseKnown),
-    Other(::std::string::String),
-}
-impl ::std::fmt::Display for Cause {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match self {
-            Self::Known(x) => x.fmt(f),
-            Self::Other(x) => x.fmt(f),
-        }
-    }
-}
-impl ::std::convert::From<CauseKnown> for Cause {
-    fn from(value: CauseKnown) -> Self {
-        Self::Known(value)
-    }
-}
-#[doc = "`CauseKnown`"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum CauseKnown {
-    #[serde(rename = "REL_DUE_TO_HO")]
-    RelDueToHo,
-    #[serde(rename = "EPS_FALLBACK")]
-    EpsFallback,
-    #[serde(rename = "REL_DUE_TO_UP_SEC")]
-    RelDueToUpSec,
-    #[serde(rename = "DNN_CONGESTION")]
-    DnnCongestion,
-    #[serde(rename = "S_NSSAI_CONGESTION")]
-    SNssaiCongestion,
-    #[serde(rename = "REL_DUE_TO_REACTIVATION")]
-    RelDueToReactivation,
-    #[serde(rename = "5G_AN_NOT_RESPONDING")]
-    X5gAnNotResponding,
-    #[serde(rename = "REL_DUE_TO_SLICE_NOT_AVAILABLE")]
-    RelDueToSliceNotAvailable,
-    #[serde(rename = "REL_DUE_TO_DUPLICATE_SESSION_ID")]
-    RelDueToDuplicateSessionId,
-    #[serde(rename = "PDU_SESSION_STATUS_MISMATCH")]
-    PduSessionStatusMismatch,
-    #[serde(rename = "HO_FAILURE")]
-    HoFailure,
-    #[serde(rename = "INSUFFICIENT_UP_RESOURCES")]
-    InsufficientUpResources,
-    #[serde(rename = "PDU_SESSION_HANDED_OVER")]
-    PduSessionHandedOver,
-    #[serde(rename = "PDU_SESSION_RESUMED")]
-    PduSessionResumed,
-    #[serde(rename = "CN_ASSISTED_RAN_PARAMETER_TUNING")]
-    CnAssistedRanParameterTuning,
-    #[serde(rename = "ISMF_CONTEXT_TRANSFER")]
-    IsmfContextTransfer,
-    #[serde(rename = "SMF_CONTEXT_TRANSFER")]
-    SmfContextTransfer,
-    #[serde(rename = "REL_DUE_TO_PS_TO_CS_HO")]
-    RelDueToPsToCsHo,
-    #[serde(rename = "REL_DUE_TO_SUBSCRIPTION_CHANGE")]
-    RelDueToSubscriptionChange,
-    #[serde(rename = "HO_CANCEL")]
-    HoCancel,
-    #[serde(rename = "REL_DUE_TO_SLICE_NOT_AUTHORIZED")]
-    RelDueToSliceNotAuthorized,
-    #[serde(rename = "PDU_SESSION_HAND_OVER_FAILURE")]
-    PduSessionHandOverFailure,
-    #[serde(rename = "DDN_FAILURE_STATUS")]
-    DdnFailureStatus,
-    #[serde(rename = "REL_DUE_TO_CP_ONLY_NOT_APPLICABLE")]
-    RelDueToCpOnlyNotApplicable,
-    #[serde(rename = "NOT_SUPPORTED_WITH_ISMF")]
-    NotSupportedWithIsmf,
-    #[serde(rename = "CHANGED_ANCHOR_SMF")]
-    ChangedAnchorSmf,
-    #[serde(rename = "CHANGED_INTERMEDIATE_SMF")]
-    ChangedIntermediateSmf,
-    #[serde(rename = "TARGET_DNAI_NOTIFICATION")]
-    TargetDnaiNotification,
-    #[serde(rename = "REL_DUE_TO_VPLMN_QOS_FAILURE")]
-    RelDueToVplmnQosFailure,
-    #[serde(rename = "REL_DUE_TO_SMF_NOT_SUPPORT_PSETR")]
-    RelDueToSmfNotSupportPsetr,
-    #[serde(rename = "REL_DUE_TO_SNPN_SNPN_MOBILITY")]
-    RelDueToSnpnSnpnMobility,
-    #[serde(rename = "REL_DUE_TO_NO_HR_AGREEMENT")]
-    RelDueToNoHrAgreement,
-    #[serde(rename = "REL_DUE_TO_UNSPECIFIED_REASON")]
-    RelDueToUnspecifiedReason,
-    #[serde(rename = "REL_DUE_TO_MOB_ACCESS_RESTRICTIONS")]
-    RelDueToMobAccessRestrictions,
-    #[serde(rename = "REL_DUE_TO_SLICE_INACTIVITY")]
-    RelDueToSliceInactivity,
-    #[serde(rename = "REL_DUE_TO_NSI_NOT_AVAILABLE")]
-    RelDueToNsiNotAvailable,
-    #[serde(rename = "REL_DUE_TO_SNSSAI_DENIED")]
-    RelDueToSnssaiDenied,
-    #[serde(rename = "REL_DUE_TO_DNN_DENIED")]
-    RelDueToDnnDenied,
-    #[serde(rename = "REL_DUE_TO_PDUTYPE_DENIED")]
-    RelDueToPdutypeDenied,
-    #[serde(rename = "REL_DUE_TO_SSC_DENIED")]
-    RelDueToSscDenied,
-    #[serde(rename = "REL_DUE_TO_SUBSCRIPTION_DENIED")]
-    RelDueToSubscriptionDenied,
-    #[serde(rename = "REL_DUE_TO_DNN_NOT_SUPPORTED")]
-    RelDueToDnnNotSupported,
-    #[serde(rename = "REL_DUE_TO_PDUTYPE_NOT_SUPPORTED")]
-    RelDueToPdutypeNotSupported,
-    #[serde(rename = "REL_DUE_TO_SSC_NOT_SUPPORTED")]
-    RelDueToSscNotSupported,
-    #[serde(rename = "REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE")]
-    RelDueToInsufficientResourcesSlice,
-    #[serde(rename = "REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE_DNN")]
-    RelDueToInsufficientResourcesSliceDnn,
-    #[serde(rename = "REL_DUE_TO_DNN_CONGESTION")]
-    RelDueToDnnCongestion,
-    #[serde(rename = "REL_DUE_TO_S_NSSAI_CONGESTION")]
-    RelDueToSNssaiCongestion,
-    #[serde(rename = "REL_DUE_TO_PEER_NOT_RESPONDING")]
-    RelDueToPeerNotResponding,
-    #[serde(rename = "REL_DUE_TO_NETWORK_FAILURE")]
-    RelDueToNetworkFailure,
-    #[serde(rename = "REL_DUE_TO_UPF_NOT_RESPONDING")]
-    RelDueToUpfNotResponding,
-    #[serde(rename = "REL_DUE_TO_NO_EPS_5GS_CONTINUITY")]
-    RelDueToNoEps5gsContinuity,
-    #[serde(rename = "REL_DUE_TO_NOT_SUPPORTED_WITH_ISMF")]
-    RelDueToNotSupportedWithIsmf,
-    #[serde(rename = "REL_DUE_TO_EXCEEDED_UE_SLICE_DATA_RATE")]
-    RelDueToExceededUeSliceDataRate,
-    #[serde(rename = "REL_DUE_TO_EXCEEDED_SLICE_DATA_RATE")]
-    RelDueToExceededSliceDataRate,
-    #[serde(rename = "REL_DUE_TO_CONTEXT_NOT_FOUND")]
-    RelDueToContextNotFound,
-    #[serde(rename = "REL_DUE_TO_MBSR_NOT_AUTHORIZED")]
-    RelDueToMbsrNotAuthorized,
-    #[serde(rename = "DEACT_DUE_TO_UE_OUT_OF_SLICE_SUPPORT_AREA")]
-    DeactDueToUeOutOfSliceSupportArea,
-    #[serde(rename = "REJECT_DUE_TO_N1_SM_ERROR")]
-    RejectDueToN1SmError,
-    #[serde(rename = "REL_DUE_TO_DUPLICATE_SESSION_EPDG")]
-    RelDueToDuplicateSessionEpdg,
-    #[serde(rename = "REL_DUE_TO_AF_REQUESTED_SLICE_REPLACEMENT")]
-    RelDueToAfRequestedSliceReplacement,
-}
-impl ::std::fmt::Display for CauseKnown {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match *self {
-            Self::RelDueToHo => f.write_str("REL_DUE_TO_HO"),
-            Self::EpsFallback => f.write_str("EPS_FALLBACK"),
-            Self::RelDueToUpSec => f.write_str("REL_DUE_TO_UP_SEC"),
-            Self::DnnCongestion => f.write_str("DNN_CONGESTION"),
-            Self::SNssaiCongestion => f.write_str("S_NSSAI_CONGESTION"),
-            Self::RelDueToReactivation => f.write_str("REL_DUE_TO_REACTIVATION"),
-            Self::X5gAnNotResponding => f.write_str("5G_AN_NOT_RESPONDING"),
-            Self::RelDueToSliceNotAvailable => f.write_str("REL_DUE_TO_SLICE_NOT_AVAILABLE"),
-            Self::RelDueToDuplicateSessionId => f.write_str("REL_DUE_TO_DUPLICATE_SESSION_ID"),
-            Self::PduSessionStatusMismatch => f.write_str("PDU_SESSION_STATUS_MISMATCH"),
-            Self::HoFailure => f.write_str("HO_FAILURE"),
-            Self::InsufficientUpResources => f.write_str("INSUFFICIENT_UP_RESOURCES"),
-            Self::PduSessionHandedOver => f.write_str("PDU_SESSION_HANDED_OVER"),
-            Self::PduSessionResumed => f.write_str("PDU_SESSION_RESUMED"),
-            Self::CnAssistedRanParameterTuning => f.write_str("CN_ASSISTED_RAN_PARAMETER_TUNING"),
-            Self::IsmfContextTransfer => f.write_str("ISMF_CONTEXT_TRANSFER"),
-            Self::SmfContextTransfer => f.write_str("SMF_CONTEXT_TRANSFER"),
-            Self::RelDueToPsToCsHo => f.write_str("REL_DUE_TO_PS_TO_CS_HO"),
-            Self::RelDueToSubscriptionChange => f.write_str("REL_DUE_TO_SUBSCRIPTION_CHANGE"),
-            Self::HoCancel => f.write_str("HO_CANCEL"),
-            Self::RelDueToSliceNotAuthorized => f.write_str("REL_DUE_TO_SLICE_NOT_AUTHORIZED"),
-            Self::PduSessionHandOverFailure => f.write_str("PDU_SESSION_HAND_OVER_FAILURE"),
-            Self::DdnFailureStatus => f.write_str("DDN_FAILURE_STATUS"),
-            Self::RelDueToCpOnlyNotApplicable => f.write_str("REL_DUE_TO_CP_ONLY_NOT_APPLICABLE"),
-            Self::NotSupportedWithIsmf => f.write_str("NOT_SUPPORTED_WITH_ISMF"),
-            Self::ChangedAnchorSmf => f.write_str("CHANGED_ANCHOR_SMF"),
-            Self::ChangedIntermediateSmf => f.write_str("CHANGED_INTERMEDIATE_SMF"),
-            Self::TargetDnaiNotification => f.write_str("TARGET_DNAI_NOTIFICATION"),
-            Self::RelDueToVplmnQosFailure => f.write_str("REL_DUE_TO_VPLMN_QOS_FAILURE"),
-            Self::RelDueToSmfNotSupportPsetr => f.write_str("REL_DUE_TO_SMF_NOT_SUPPORT_PSETR"),
-            Self::RelDueToSnpnSnpnMobility => f.write_str("REL_DUE_TO_SNPN_SNPN_MOBILITY"),
-            Self::RelDueToNoHrAgreement => f.write_str("REL_DUE_TO_NO_HR_AGREEMENT"),
-            Self::RelDueToUnspecifiedReason => f.write_str("REL_DUE_TO_UNSPECIFIED_REASON"),
-            Self::RelDueToMobAccessRestrictions => f.write_str("REL_DUE_TO_MOB_ACCESS_RESTRICTIONS"),
-            Self::RelDueToSliceInactivity => f.write_str("REL_DUE_TO_SLICE_INACTIVITY"),
-            Self::RelDueToNsiNotAvailable => f.write_str("REL_DUE_TO_NSI_NOT_AVAILABLE"),
-            Self::RelDueToSnssaiDenied => f.write_str("REL_DUE_TO_SNSSAI_DENIED"),
-            Self::RelDueToDnnDenied => f.write_str("REL_DUE_TO_DNN_DENIED"),
-            Self::RelDueToPdutypeDenied => f.write_str("REL_DUE_TO_PDUTYPE_DENIED"),
-            Self::RelDueToSscDenied => f.write_str("REL_DUE_TO_SSC_DENIED"),
-            Self::RelDueToSubscriptionDenied => f.write_str("REL_DUE_TO_SUBSCRIPTION_DENIED"),
-            Self::RelDueToDnnNotSupported => f.write_str("REL_DUE_TO_DNN_NOT_SUPPORTED"),
-            Self::RelDueToPdutypeNotSupported => f.write_str("REL_DUE_TO_PDUTYPE_NOT_SUPPORTED"),
-            Self::RelDueToSscNotSupported => f.write_str("REL_DUE_TO_SSC_NOT_SUPPORTED"),
-            Self::RelDueToInsufficientResourcesSlice => f.write_str("REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE"),
-            Self::RelDueToInsufficientResourcesSliceDnn => f.write_str("REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE_DNN"),
-            Self::RelDueToDnnCongestion => f.write_str("REL_DUE_TO_DNN_CONGESTION"),
-            Self::RelDueToSNssaiCongestion => f.write_str("REL_DUE_TO_S_NSSAI_CONGESTION"),
-            Self::RelDueToPeerNotResponding => f.write_str("REL_DUE_TO_PEER_NOT_RESPONDING"),
-            Self::RelDueToNetworkFailure => f.write_str("REL_DUE_TO_NETWORK_FAILURE"),
-            Self::RelDueToUpfNotResponding => f.write_str("REL_DUE_TO_UPF_NOT_RESPONDING"),
-            Self::RelDueToNoEps5gsContinuity => f.write_str("REL_DUE_TO_NO_EPS_5GS_CONTINUITY"),
-            Self::RelDueToNotSupportedWithIsmf => f.write_str("REL_DUE_TO_NOT_SUPPORTED_WITH_ISMF"),
-            Self::RelDueToExceededUeSliceDataRate => f.write_str("REL_DUE_TO_EXCEEDED_UE_SLICE_DATA_RATE"),
-            Self::RelDueToExceededSliceDataRate => f.write_str("REL_DUE_TO_EXCEEDED_SLICE_DATA_RATE"),
-            Self::RelDueToContextNotFound => f.write_str("REL_DUE_TO_CONTEXT_NOT_FOUND"),
-            Self::RelDueToMbsrNotAuthorized => f.write_str("REL_DUE_TO_MBSR_NOT_AUTHORIZED"),
-            Self::DeactDueToUeOutOfSliceSupportArea => f.write_str("DEACT_DUE_TO_UE_OUT_OF_SLICE_SUPPORT_AREA"),
-            Self::RejectDueToN1SmError => f.write_str("REJECT_DUE_TO_N1_SM_ERROR"),
-            Self::RelDueToDuplicateSessionEpdg => f.write_str("REL_DUE_TO_DUPLICATE_SESSION_EPDG"),
-            Self::RelDueToAfRequestedSliceReplacement => f.write_str("REL_DUE_TO_AF_REQUESTED_SLICE_REPLACEMENT"),
-        }
-    }
-}
-impl ::std::str::FromStr for CauseKnown {
-    type Err = self::error::ConversionError;
-    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        match value {
-            "REL_DUE_TO_HO" => Ok(Self::RelDueToHo),
-            "EPS_FALLBACK" => Ok(Self::EpsFallback),
-            "REL_DUE_TO_UP_SEC" => Ok(Self::RelDueToUpSec),
-            "DNN_CONGESTION" => Ok(Self::DnnCongestion),
-            "S_NSSAI_CONGESTION" => Ok(Self::SNssaiCongestion),
-            "REL_DUE_TO_REACTIVATION" => Ok(Self::RelDueToReactivation),
-            "5G_AN_NOT_RESPONDING" => Ok(Self::X5gAnNotResponding),
-            "REL_DUE_TO_SLICE_NOT_AVAILABLE" => Ok(Self::RelDueToSliceNotAvailable),
-            "REL_DUE_TO_DUPLICATE_SESSION_ID" => Ok(Self::RelDueToDuplicateSessionId),
-            "PDU_SESSION_STATUS_MISMATCH" => Ok(Self::PduSessionStatusMismatch),
-            "HO_FAILURE" => Ok(Self::HoFailure),
-            "INSUFFICIENT_UP_RESOURCES" => Ok(Self::InsufficientUpResources),
-            "PDU_SESSION_HANDED_OVER" => Ok(Self::PduSessionHandedOver),
-            "PDU_SESSION_RESUMED" => Ok(Self::PduSessionResumed),
-            "CN_ASSISTED_RAN_PARAMETER_TUNING" => Ok(Self::CnAssistedRanParameterTuning),
-            "ISMF_CONTEXT_TRANSFER" => Ok(Self::IsmfContextTransfer),
-            "SMF_CONTEXT_TRANSFER" => Ok(Self::SmfContextTransfer),
-            "REL_DUE_TO_PS_TO_CS_HO" => Ok(Self::RelDueToPsToCsHo),
-            "REL_DUE_TO_SUBSCRIPTION_CHANGE" => Ok(Self::RelDueToSubscriptionChange),
-            "HO_CANCEL" => Ok(Self::HoCancel),
-            "REL_DUE_TO_SLICE_NOT_AUTHORIZED" => Ok(Self::RelDueToSliceNotAuthorized),
-            "PDU_SESSION_HAND_OVER_FAILURE" => Ok(Self::PduSessionHandOverFailure),
-            "DDN_FAILURE_STATUS" => Ok(Self::DdnFailureStatus),
-            "REL_DUE_TO_CP_ONLY_NOT_APPLICABLE" => Ok(Self::RelDueToCpOnlyNotApplicable),
-            "NOT_SUPPORTED_WITH_ISMF" => Ok(Self::NotSupportedWithIsmf),
-            "CHANGED_ANCHOR_SMF" => Ok(Self::ChangedAnchorSmf),
-            "CHANGED_INTERMEDIATE_SMF" => Ok(Self::ChangedIntermediateSmf),
-            "TARGET_DNAI_NOTIFICATION" => Ok(Self::TargetDnaiNotification),
-            "REL_DUE_TO_VPLMN_QOS_FAILURE" => Ok(Self::RelDueToVplmnQosFailure),
-            "REL_DUE_TO_SMF_NOT_SUPPORT_PSETR" => Ok(Self::RelDueToSmfNotSupportPsetr),
-            "REL_DUE_TO_SNPN_SNPN_MOBILITY" => Ok(Self::RelDueToSnpnSnpnMobility),
-            "REL_DUE_TO_NO_HR_AGREEMENT" => Ok(Self::RelDueToNoHrAgreement),
-            "REL_DUE_TO_UNSPECIFIED_REASON" => Ok(Self::RelDueToUnspecifiedReason),
-            "REL_DUE_TO_MOB_ACCESS_RESTRICTIONS" => Ok(Self::RelDueToMobAccessRestrictions),
-            "REL_DUE_TO_SLICE_INACTIVITY" => Ok(Self::RelDueToSliceInactivity),
-            "REL_DUE_TO_NSI_NOT_AVAILABLE" => Ok(Self::RelDueToNsiNotAvailable),
-            "REL_DUE_TO_SNSSAI_DENIED" => Ok(Self::RelDueToSnssaiDenied),
-            "REL_DUE_TO_DNN_DENIED" => Ok(Self::RelDueToDnnDenied),
-            "REL_DUE_TO_PDUTYPE_DENIED" => Ok(Self::RelDueToPdutypeDenied),
-            "REL_DUE_TO_SSC_DENIED" => Ok(Self::RelDueToSscDenied),
-            "REL_DUE_TO_SUBSCRIPTION_DENIED" => Ok(Self::RelDueToSubscriptionDenied),
-            "REL_DUE_TO_DNN_NOT_SUPPORTED" => Ok(Self::RelDueToDnnNotSupported),
-            "REL_DUE_TO_PDUTYPE_NOT_SUPPORTED" => Ok(Self::RelDueToPdutypeNotSupported),
-            "REL_DUE_TO_SSC_NOT_SUPPORTED" => Ok(Self::RelDueToSscNotSupported),
-            "REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE" => Ok(Self::RelDueToInsufficientResourcesSlice),
-            "REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE_DNN" => Ok(Self::RelDueToInsufficientResourcesSliceDnn),
-            "REL_DUE_TO_DNN_CONGESTION" => Ok(Self::RelDueToDnnCongestion),
-            "REL_DUE_TO_S_NSSAI_CONGESTION" => Ok(Self::RelDueToSNssaiCongestion),
-            "REL_DUE_TO_PEER_NOT_RESPONDING" => Ok(Self::RelDueToPeerNotResponding),
-            "REL_DUE_TO_NETWORK_FAILURE" => Ok(Self::RelDueToNetworkFailure),
-            "REL_DUE_TO_UPF_NOT_RESPONDING" => Ok(Self::RelDueToUpfNotResponding),
-            "REL_DUE_TO_NO_EPS_5GS_CONTINUITY" => Ok(Self::RelDueToNoEps5gsContinuity),
-            "REL_DUE_TO_NOT_SUPPORTED_WITH_ISMF" => Ok(Self::RelDueToNotSupportedWithIsmf),
-            "REL_DUE_TO_EXCEEDED_UE_SLICE_DATA_RATE" => Ok(Self::RelDueToExceededUeSliceDataRate),
-            "REL_DUE_TO_EXCEEDED_SLICE_DATA_RATE" => Ok(Self::RelDueToExceededSliceDataRate),
-            "REL_DUE_TO_CONTEXT_NOT_FOUND" => Ok(Self::RelDueToContextNotFound),
-            "REL_DUE_TO_MBSR_NOT_AUTHORIZED" => Ok(Self::RelDueToMbsrNotAuthorized),
-            "DEACT_DUE_TO_UE_OUT_OF_SLICE_SUPPORT_AREA" => Ok(Self::DeactDueToUeOutOfSliceSupportArea),
-            "REJECT_DUE_TO_N1_SM_ERROR" => Ok(Self::RejectDueToN1SmError),
-            "REL_DUE_TO_DUPLICATE_SESSION_EPDG" => Ok(Self::RelDueToDuplicateSessionEpdg),
-            "REL_DUE_TO_AF_REQUESTED_SLICE_REPLACEMENT" => Ok(Self::RelDueToAfRequestedSliceReplacement),
-            _ => Err("invalid value".into()),
-        }
-    }
-}
-impl ::std::convert::TryFrom<&str> for CauseKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for CauseKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
 #[doc = "SMF derived CN assisted RAN parameters tuning"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
 pub struct CnAssistedRanPara {
@@ -1398,7 +1104,7 @@ pub struct HsmfUpdateData {
     )]
     pub avail_bit_rate_mon_supported: ::std::option::Option<AvailBitRateMonSupported>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cause: ::std::option::Option<Cause>,
+    pub cause: ::std::option::Option<NsmfPduSessionCause>,
     #[serde(
         rename = "disasterRoamingInd",
         skip_serializing_if = "::std::option::Option::is_none"
@@ -2335,6 +2041,300 @@ impl ::std::convert::TryFrom<::std::string::String> for NotificationCauseKnown {
         value.parse()
     }
 }
+#[doc = "Cause information"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum NsmfPduSessionCause {
+    Known(NsmfPduSessionCauseKnown),
+    Other(::std::string::String),
+}
+impl ::std::fmt::Display for NsmfPduSessionCause {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match self {
+            Self::Known(x) => x.fmt(f),
+            Self::Other(x) => x.fmt(f),
+        }
+    }
+}
+impl ::std::convert::From<NsmfPduSessionCauseKnown> for NsmfPduSessionCause {
+    fn from(value: NsmfPduSessionCauseKnown) -> Self {
+        Self::Known(value)
+    }
+}
+#[doc = "`NsmfPduSessionCauseKnown`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum NsmfPduSessionCauseKnown {
+    #[serde(rename = "REL_DUE_TO_HO")]
+    RelDueToHo,
+    #[serde(rename = "EPS_FALLBACK")]
+    EpsFallback,
+    #[serde(rename = "REL_DUE_TO_UP_SEC")]
+    RelDueToUpSec,
+    #[serde(rename = "DNN_CONGESTION")]
+    DnnCongestion,
+    #[serde(rename = "S_NSSAI_CONGESTION")]
+    SNssaiCongestion,
+    #[serde(rename = "REL_DUE_TO_REACTIVATION")]
+    RelDueToReactivation,
+    #[serde(rename = "5G_AN_NOT_RESPONDING")]
+    X5gAnNotResponding,
+    #[serde(rename = "REL_DUE_TO_SLICE_NOT_AVAILABLE")]
+    RelDueToSliceNotAvailable,
+    #[serde(rename = "REL_DUE_TO_DUPLICATE_SESSION_ID")]
+    RelDueToDuplicateSessionId,
+    #[serde(rename = "PDU_SESSION_STATUS_MISMATCH")]
+    PduSessionStatusMismatch,
+    #[serde(rename = "HO_FAILURE")]
+    HoFailure,
+    #[serde(rename = "INSUFFICIENT_UP_RESOURCES")]
+    InsufficientUpResources,
+    #[serde(rename = "PDU_SESSION_HANDED_OVER")]
+    PduSessionHandedOver,
+    #[serde(rename = "PDU_SESSION_RESUMED")]
+    PduSessionResumed,
+    #[serde(rename = "CN_ASSISTED_RAN_PARAMETER_TUNING")]
+    CnAssistedRanParameterTuning,
+    #[serde(rename = "ISMF_CONTEXT_TRANSFER")]
+    IsmfContextTransfer,
+    #[serde(rename = "SMF_CONTEXT_TRANSFER")]
+    SmfContextTransfer,
+    #[serde(rename = "REL_DUE_TO_PS_TO_CS_HO")]
+    RelDueToPsToCsHo,
+    #[serde(rename = "REL_DUE_TO_SUBSCRIPTION_CHANGE")]
+    RelDueToSubscriptionChange,
+    #[serde(rename = "HO_CANCEL")]
+    HoCancel,
+    #[serde(rename = "REL_DUE_TO_SLICE_NOT_AUTHORIZED")]
+    RelDueToSliceNotAuthorized,
+    #[serde(rename = "PDU_SESSION_HAND_OVER_FAILURE")]
+    PduSessionHandOverFailure,
+    #[serde(rename = "DDN_FAILURE_STATUS")]
+    DdnFailureStatus,
+    #[serde(rename = "REL_DUE_TO_CP_ONLY_NOT_APPLICABLE")]
+    RelDueToCpOnlyNotApplicable,
+    #[serde(rename = "NOT_SUPPORTED_WITH_ISMF")]
+    NotSupportedWithIsmf,
+    #[serde(rename = "CHANGED_ANCHOR_SMF")]
+    ChangedAnchorSmf,
+    #[serde(rename = "CHANGED_INTERMEDIATE_SMF")]
+    ChangedIntermediateSmf,
+    #[serde(rename = "TARGET_DNAI_NOTIFICATION")]
+    TargetDnaiNotification,
+    #[serde(rename = "REL_DUE_TO_VPLMN_QOS_FAILURE")]
+    RelDueToVplmnQosFailure,
+    #[serde(rename = "REL_DUE_TO_SMF_NOT_SUPPORT_PSETR")]
+    RelDueToSmfNotSupportPsetr,
+    #[serde(rename = "REL_DUE_TO_SNPN_SNPN_MOBILITY")]
+    RelDueToSnpnSnpnMobility,
+    #[serde(rename = "REL_DUE_TO_NO_HR_AGREEMENT")]
+    RelDueToNoHrAgreement,
+    #[serde(rename = "REL_DUE_TO_UNSPECIFIED_REASON")]
+    RelDueToUnspecifiedReason,
+    #[serde(rename = "REL_DUE_TO_MOB_ACCESS_RESTRICTIONS")]
+    RelDueToMobAccessRestrictions,
+    #[serde(rename = "REL_DUE_TO_SLICE_INACTIVITY")]
+    RelDueToSliceInactivity,
+    #[serde(rename = "REL_DUE_TO_NSI_NOT_AVAILABLE")]
+    RelDueToNsiNotAvailable,
+    #[serde(rename = "REL_DUE_TO_SNSSAI_DENIED")]
+    RelDueToSnssaiDenied,
+    #[serde(rename = "REL_DUE_TO_DNN_DENIED")]
+    RelDueToDnnDenied,
+    #[serde(rename = "REL_DUE_TO_PDUTYPE_DENIED")]
+    RelDueToPdutypeDenied,
+    #[serde(rename = "REL_DUE_TO_SSC_DENIED")]
+    RelDueToSscDenied,
+    #[serde(rename = "REL_DUE_TO_SUBSCRIPTION_DENIED")]
+    RelDueToSubscriptionDenied,
+    #[serde(rename = "REL_DUE_TO_DNN_NOT_SUPPORTED")]
+    RelDueToDnnNotSupported,
+    #[serde(rename = "REL_DUE_TO_PDUTYPE_NOT_SUPPORTED")]
+    RelDueToPdutypeNotSupported,
+    #[serde(rename = "REL_DUE_TO_SSC_NOT_SUPPORTED")]
+    RelDueToSscNotSupported,
+    #[serde(rename = "REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE")]
+    RelDueToInsufficientResourcesSlice,
+    #[serde(rename = "REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE_DNN")]
+    RelDueToInsufficientResourcesSliceDnn,
+    #[serde(rename = "REL_DUE_TO_DNN_CONGESTION")]
+    RelDueToDnnCongestion,
+    #[serde(rename = "REL_DUE_TO_S_NSSAI_CONGESTION")]
+    RelDueToSNssaiCongestion,
+    #[serde(rename = "REL_DUE_TO_PEER_NOT_RESPONDING")]
+    RelDueToPeerNotResponding,
+    #[serde(rename = "REL_DUE_TO_NETWORK_FAILURE")]
+    RelDueToNetworkFailure,
+    #[serde(rename = "REL_DUE_TO_UPF_NOT_RESPONDING")]
+    RelDueToUpfNotResponding,
+    #[serde(rename = "REL_DUE_TO_NO_EPS_5GS_CONTINUITY")]
+    RelDueToNoEps5gsContinuity,
+    #[serde(rename = "REL_DUE_TO_NOT_SUPPORTED_WITH_ISMF")]
+    RelDueToNotSupportedWithIsmf,
+    #[serde(rename = "REL_DUE_TO_EXCEEDED_UE_SLICE_DATA_RATE")]
+    RelDueToExceededUeSliceDataRate,
+    #[serde(rename = "REL_DUE_TO_EXCEEDED_SLICE_DATA_RATE")]
+    RelDueToExceededSliceDataRate,
+    #[serde(rename = "REL_DUE_TO_CONTEXT_NOT_FOUND")]
+    RelDueToContextNotFound,
+    #[serde(rename = "REL_DUE_TO_MBSR_NOT_AUTHORIZED")]
+    RelDueToMbsrNotAuthorized,
+    #[serde(rename = "DEACT_DUE_TO_UE_OUT_OF_SLICE_SUPPORT_AREA")]
+    DeactDueToUeOutOfSliceSupportArea,
+    #[serde(rename = "REJECT_DUE_TO_N1_SM_ERROR")]
+    RejectDueToN1SmError,
+    #[serde(rename = "REL_DUE_TO_DUPLICATE_SESSION_EPDG")]
+    RelDueToDuplicateSessionEpdg,
+    #[serde(rename = "REL_DUE_TO_AF_REQUESTED_SLICE_REPLACEMENT")]
+    RelDueToAfRequestedSliceReplacement,
+}
+impl ::std::fmt::Display for NsmfPduSessionCauseKnown {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::RelDueToHo => f.write_str("REL_DUE_TO_HO"),
+            Self::EpsFallback => f.write_str("EPS_FALLBACK"),
+            Self::RelDueToUpSec => f.write_str("REL_DUE_TO_UP_SEC"),
+            Self::DnnCongestion => f.write_str("DNN_CONGESTION"),
+            Self::SNssaiCongestion => f.write_str("S_NSSAI_CONGESTION"),
+            Self::RelDueToReactivation => f.write_str("REL_DUE_TO_REACTIVATION"),
+            Self::X5gAnNotResponding => f.write_str("5G_AN_NOT_RESPONDING"),
+            Self::RelDueToSliceNotAvailable => f.write_str("REL_DUE_TO_SLICE_NOT_AVAILABLE"),
+            Self::RelDueToDuplicateSessionId => f.write_str("REL_DUE_TO_DUPLICATE_SESSION_ID"),
+            Self::PduSessionStatusMismatch => f.write_str("PDU_SESSION_STATUS_MISMATCH"),
+            Self::HoFailure => f.write_str("HO_FAILURE"),
+            Self::InsufficientUpResources => f.write_str("INSUFFICIENT_UP_RESOURCES"),
+            Self::PduSessionHandedOver => f.write_str("PDU_SESSION_HANDED_OVER"),
+            Self::PduSessionResumed => f.write_str("PDU_SESSION_RESUMED"),
+            Self::CnAssistedRanParameterTuning => f.write_str("CN_ASSISTED_RAN_PARAMETER_TUNING"),
+            Self::IsmfContextTransfer => f.write_str("ISMF_CONTEXT_TRANSFER"),
+            Self::SmfContextTransfer => f.write_str("SMF_CONTEXT_TRANSFER"),
+            Self::RelDueToPsToCsHo => f.write_str("REL_DUE_TO_PS_TO_CS_HO"),
+            Self::RelDueToSubscriptionChange => f.write_str("REL_DUE_TO_SUBSCRIPTION_CHANGE"),
+            Self::HoCancel => f.write_str("HO_CANCEL"),
+            Self::RelDueToSliceNotAuthorized => f.write_str("REL_DUE_TO_SLICE_NOT_AUTHORIZED"),
+            Self::PduSessionHandOverFailure => f.write_str("PDU_SESSION_HAND_OVER_FAILURE"),
+            Self::DdnFailureStatus => f.write_str("DDN_FAILURE_STATUS"),
+            Self::RelDueToCpOnlyNotApplicable => f.write_str("REL_DUE_TO_CP_ONLY_NOT_APPLICABLE"),
+            Self::NotSupportedWithIsmf => f.write_str("NOT_SUPPORTED_WITH_ISMF"),
+            Self::ChangedAnchorSmf => f.write_str("CHANGED_ANCHOR_SMF"),
+            Self::ChangedIntermediateSmf => f.write_str("CHANGED_INTERMEDIATE_SMF"),
+            Self::TargetDnaiNotification => f.write_str("TARGET_DNAI_NOTIFICATION"),
+            Self::RelDueToVplmnQosFailure => f.write_str("REL_DUE_TO_VPLMN_QOS_FAILURE"),
+            Self::RelDueToSmfNotSupportPsetr => f.write_str("REL_DUE_TO_SMF_NOT_SUPPORT_PSETR"),
+            Self::RelDueToSnpnSnpnMobility => f.write_str("REL_DUE_TO_SNPN_SNPN_MOBILITY"),
+            Self::RelDueToNoHrAgreement => f.write_str("REL_DUE_TO_NO_HR_AGREEMENT"),
+            Self::RelDueToUnspecifiedReason => f.write_str("REL_DUE_TO_UNSPECIFIED_REASON"),
+            Self::RelDueToMobAccessRestrictions => f.write_str("REL_DUE_TO_MOB_ACCESS_RESTRICTIONS"),
+            Self::RelDueToSliceInactivity => f.write_str("REL_DUE_TO_SLICE_INACTIVITY"),
+            Self::RelDueToNsiNotAvailable => f.write_str("REL_DUE_TO_NSI_NOT_AVAILABLE"),
+            Self::RelDueToSnssaiDenied => f.write_str("REL_DUE_TO_SNSSAI_DENIED"),
+            Self::RelDueToDnnDenied => f.write_str("REL_DUE_TO_DNN_DENIED"),
+            Self::RelDueToPdutypeDenied => f.write_str("REL_DUE_TO_PDUTYPE_DENIED"),
+            Self::RelDueToSscDenied => f.write_str("REL_DUE_TO_SSC_DENIED"),
+            Self::RelDueToSubscriptionDenied => f.write_str("REL_DUE_TO_SUBSCRIPTION_DENIED"),
+            Self::RelDueToDnnNotSupported => f.write_str("REL_DUE_TO_DNN_NOT_SUPPORTED"),
+            Self::RelDueToPdutypeNotSupported => f.write_str("REL_DUE_TO_PDUTYPE_NOT_SUPPORTED"),
+            Self::RelDueToSscNotSupported => f.write_str("REL_DUE_TO_SSC_NOT_SUPPORTED"),
+            Self::RelDueToInsufficientResourcesSlice => f.write_str("REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE"),
+            Self::RelDueToInsufficientResourcesSliceDnn => f.write_str("REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE_DNN"),
+            Self::RelDueToDnnCongestion => f.write_str("REL_DUE_TO_DNN_CONGESTION"),
+            Self::RelDueToSNssaiCongestion => f.write_str("REL_DUE_TO_S_NSSAI_CONGESTION"),
+            Self::RelDueToPeerNotResponding => f.write_str("REL_DUE_TO_PEER_NOT_RESPONDING"),
+            Self::RelDueToNetworkFailure => f.write_str("REL_DUE_TO_NETWORK_FAILURE"),
+            Self::RelDueToUpfNotResponding => f.write_str("REL_DUE_TO_UPF_NOT_RESPONDING"),
+            Self::RelDueToNoEps5gsContinuity => f.write_str("REL_DUE_TO_NO_EPS_5GS_CONTINUITY"),
+            Self::RelDueToNotSupportedWithIsmf => f.write_str("REL_DUE_TO_NOT_SUPPORTED_WITH_ISMF"),
+            Self::RelDueToExceededUeSliceDataRate => f.write_str("REL_DUE_TO_EXCEEDED_UE_SLICE_DATA_RATE"),
+            Self::RelDueToExceededSliceDataRate => f.write_str("REL_DUE_TO_EXCEEDED_SLICE_DATA_RATE"),
+            Self::RelDueToContextNotFound => f.write_str("REL_DUE_TO_CONTEXT_NOT_FOUND"),
+            Self::RelDueToMbsrNotAuthorized => f.write_str("REL_DUE_TO_MBSR_NOT_AUTHORIZED"),
+            Self::DeactDueToUeOutOfSliceSupportArea => f.write_str("DEACT_DUE_TO_UE_OUT_OF_SLICE_SUPPORT_AREA"),
+            Self::RejectDueToN1SmError => f.write_str("REJECT_DUE_TO_N1_SM_ERROR"),
+            Self::RelDueToDuplicateSessionEpdg => f.write_str("REL_DUE_TO_DUPLICATE_SESSION_EPDG"),
+            Self::RelDueToAfRequestedSliceReplacement => f.write_str("REL_DUE_TO_AF_REQUESTED_SLICE_REPLACEMENT"),
+        }
+    }
+}
+impl ::std::str::FromStr for NsmfPduSessionCauseKnown {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "REL_DUE_TO_HO" => Ok(Self::RelDueToHo),
+            "EPS_FALLBACK" => Ok(Self::EpsFallback),
+            "REL_DUE_TO_UP_SEC" => Ok(Self::RelDueToUpSec),
+            "DNN_CONGESTION" => Ok(Self::DnnCongestion),
+            "S_NSSAI_CONGESTION" => Ok(Self::SNssaiCongestion),
+            "REL_DUE_TO_REACTIVATION" => Ok(Self::RelDueToReactivation),
+            "5G_AN_NOT_RESPONDING" => Ok(Self::X5gAnNotResponding),
+            "REL_DUE_TO_SLICE_NOT_AVAILABLE" => Ok(Self::RelDueToSliceNotAvailable),
+            "REL_DUE_TO_DUPLICATE_SESSION_ID" => Ok(Self::RelDueToDuplicateSessionId),
+            "PDU_SESSION_STATUS_MISMATCH" => Ok(Self::PduSessionStatusMismatch),
+            "HO_FAILURE" => Ok(Self::HoFailure),
+            "INSUFFICIENT_UP_RESOURCES" => Ok(Self::InsufficientUpResources),
+            "PDU_SESSION_HANDED_OVER" => Ok(Self::PduSessionHandedOver),
+            "PDU_SESSION_RESUMED" => Ok(Self::PduSessionResumed),
+            "CN_ASSISTED_RAN_PARAMETER_TUNING" => Ok(Self::CnAssistedRanParameterTuning),
+            "ISMF_CONTEXT_TRANSFER" => Ok(Self::IsmfContextTransfer),
+            "SMF_CONTEXT_TRANSFER" => Ok(Self::SmfContextTransfer),
+            "REL_DUE_TO_PS_TO_CS_HO" => Ok(Self::RelDueToPsToCsHo),
+            "REL_DUE_TO_SUBSCRIPTION_CHANGE" => Ok(Self::RelDueToSubscriptionChange),
+            "HO_CANCEL" => Ok(Self::HoCancel),
+            "REL_DUE_TO_SLICE_NOT_AUTHORIZED" => Ok(Self::RelDueToSliceNotAuthorized),
+            "PDU_SESSION_HAND_OVER_FAILURE" => Ok(Self::PduSessionHandOverFailure),
+            "DDN_FAILURE_STATUS" => Ok(Self::DdnFailureStatus),
+            "REL_DUE_TO_CP_ONLY_NOT_APPLICABLE" => Ok(Self::RelDueToCpOnlyNotApplicable),
+            "NOT_SUPPORTED_WITH_ISMF" => Ok(Self::NotSupportedWithIsmf),
+            "CHANGED_ANCHOR_SMF" => Ok(Self::ChangedAnchorSmf),
+            "CHANGED_INTERMEDIATE_SMF" => Ok(Self::ChangedIntermediateSmf),
+            "TARGET_DNAI_NOTIFICATION" => Ok(Self::TargetDnaiNotification),
+            "REL_DUE_TO_VPLMN_QOS_FAILURE" => Ok(Self::RelDueToVplmnQosFailure),
+            "REL_DUE_TO_SMF_NOT_SUPPORT_PSETR" => Ok(Self::RelDueToSmfNotSupportPsetr),
+            "REL_DUE_TO_SNPN_SNPN_MOBILITY" => Ok(Self::RelDueToSnpnSnpnMobility),
+            "REL_DUE_TO_NO_HR_AGREEMENT" => Ok(Self::RelDueToNoHrAgreement),
+            "REL_DUE_TO_UNSPECIFIED_REASON" => Ok(Self::RelDueToUnspecifiedReason),
+            "REL_DUE_TO_MOB_ACCESS_RESTRICTIONS" => Ok(Self::RelDueToMobAccessRestrictions),
+            "REL_DUE_TO_SLICE_INACTIVITY" => Ok(Self::RelDueToSliceInactivity),
+            "REL_DUE_TO_NSI_NOT_AVAILABLE" => Ok(Self::RelDueToNsiNotAvailable),
+            "REL_DUE_TO_SNSSAI_DENIED" => Ok(Self::RelDueToSnssaiDenied),
+            "REL_DUE_TO_DNN_DENIED" => Ok(Self::RelDueToDnnDenied),
+            "REL_DUE_TO_PDUTYPE_DENIED" => Ok(Self::RelDueToPdutypeDenied),
+            "REL_DUE_TO_SSC_DENIED" => Ok(Self::RelDueToSscDenied),
+            "REL_DUE_TO_SUBSCRIPTION_DENIED" => Ok(Self::RelDueToSubscriptionDenied),
+            "REL_DUE_TO_DNN_NOT_SUPPORTED" => Ok(Self::RelDueToDnnNotSupported),
+            "REL_DUE_TO_PDUTYPE_NOT_SUPPORTED" => Ok(Self::RelDueToPdutypeNotSupported),
+            "REL_DUE_TO_SSC_NOT_SUPPORTED" => Ok(Self::RelDueToSscNotSupported),
+            "REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE" => Ok(Self::RelDueToInsufficientResourcesSlice),
+            "REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE_DNN" => Ok(Self::RelDueToInsufficientResourcesSliceDnn),
+            "REL_DUE_TO_DNN_CONGESTION" => Ok(Self::RelDueToDnnCongestion),
+            "REL_DUE_TO_S_NSSAI_CONGESTION" => Ok(Self::RelDueToSNssaiCongestion),
+            "REL_DUE_TO_PEER_NOT_RESPONDING" => Ok(Self::RelDueToPeerNotResponding),
+            "REL_DUE_TO_NETWORK_FAILURE" => Ok(Self::RelDueToNetworkFailure),
+            "REL_DUE_TO_UPF_NOT_RESPONDING" => Ok(Self::RelDueToUpfNotResponding),
+            "REL_DUE_TO_NO_EPS_5GS_CONTINUITY" => Ok(Self::RelDueToNoEps5gsContinuity),
+            "REL_DUE_TO_NOT_SUPPORTED_WITH_ISMF" => Ok(Self::RelDueToNotSupportedWithIsmf),
+            "REL_DUE_TO_EXCEEDED_UE_SLICE_DATA_RATE" => Ok(Self::RelDueToExceededUeSliceDataRate),
+            "REL_DUE_TO_EXCEEDED_SLICE_DATA_RATE" => Ok(Self::RelDueToExceededSliceDataRate),
+            "REL_DUE_TO_CONTEXT_NOT_FOUND" => Ok(Self::RelDueToContextNotFound),
+            "REL_DUE_TO_MBSR_NOT_AUTHORIZED" => Ok(Self::RelDueToMbsrNotAuthorized),
+            "DEACT_DUE_TO_UE_OUT_OF_SLICE_SUPPORT_AREA" => Ok(Self::DeactDueToUeOutOfSliceSupportArea),
+            "REJECT_DUE_TO_N1_SM_ERROR" => Ok(Self::RejectDueToN1SmError),
+            "REL_DUE_TO_DUPLICATE_SESSION_EPDG" => Ok(Self::RelDueToDuplicateSessionEpdg),
+            "REL_DUE_TO_AF_REQUESTED_SLICE_REPLACEMENT" => Ok(Self::RelDueToAfRequestedSliceReplacement),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for NsmfPduSessionCauseKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for NsmfPduSessionCauseKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
 #[doc = "DNAI Information"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct NsmfPduSessionDnaiInformation {
@@ -2413,12 +2413,12 @@ impl ::std::convert::TryFrom<::std::string::String> for NsmfPduSessionDnnSelecti
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
 pub struct NsmfPduSessionExtProblemDetails {
     #[serde(rename = "accessTokenError", skip_serializing_if = "::std::option::Option::is_none")]
-    pub access_token_error: ::std::option::Option<AccessTokenErr>,
+    pub access_token_error: ::std::option::Option<NnrfAccessTokenAccessTokenErr>,
     #[serde(
         rename = "accessTokenRequest",
         skip_serializing_if = "::std::option::Option::is_none"
     )]
-    pub access_token_request: ::std::option::Option<AccessTokenReq>,
+    pub access_token_request: ::std::option::Option<NnrfAccessTokenAccessTokenReq>,
     #[doc = "A machine-readable application error cause specific to this occurrence of the problem.  This IE should be present and provide application-related error information, if available.\n"]
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub cause: ::std::option::Option<::std::string::String>,
@@ -3564,7 +3564,7 @@ pub struct QosFlowAddModifyRequestItem {
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct QosFlowItem {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cause: ::std::option::Option<Cause>,
+    pub cause: ::std::option::Option<NsmfPduSessionCause>,
     #[serde(
         rename = "currentQosProfileIndex",
         skip_serializing_if = "::std::option::Option::is_none"
@@ -3958,7 +3958,7 @@ pub struct ReleaseData {
     #[serde(rename = "addUeLocation", skip_serializing_if = "::std::option::Option::is_none")]
     pub add_ue_location: ::std::option::Option<UserLocation>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cause: ::std::option::Option<Cause>,
+    pub cause: ::std::option::Option<NsmfPduSessionCause>,
     #[serde(rename = "n4Info", skip_serializing_if = "::std::option::Option::is_none")]
     pub n4_info: ::std::option::Option<N4Information>,
     #[serde(rename = "n4InfoExt1", skip_serializing_if = "::std::option::Option::is_none")]
@@ -5101,7 +5101,7 @@ pub struct SmContextReleaseData {
     #[serde(rename = "addUeLocation", skip_serializing_if = "::std::option::Option::is_none")]
     pub add_ue_location: ::std::option::Option<UserLocation>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cause: ::std::option::Option<Cause>,
+    pub cause: ::std::option::Option<NsmfPduSessionCause>,
     #[serde(rename = "ismfReleaseOnly", skip_serializing_if = "::std::option::Option::is_none")]
     pub ismf_release_only: ::std::option::Option<bool>,
     #[serde(rename = "n2SmInfo", skip_serializing_if = "::std::option::Option::is_none")]
@@ -5372,7 +5372,7 @@ pub struct SmContextUpdateData {
     #[serde(rename = "backupAmfInfo", skip_serializing_if = "::std::option::Option::is_none")]
     pub backup_amf_info: ::std::option::Option<::std::vec::Vec<BackupAmfInfo>>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cause: ::std::option::Option<Cause>,
+    pub cause: ::std::option::Option<NsmfPduSessionCause>,
     #[serde(rename = "cnBasedMt", skip_serializing_if = "::std::option::Option::is_none")]
     pub cn_based_mt: ::std::option::Option<bool>,
     #[serde(rename = "dataForwarding", skip_serializing_if = "::std::option::Option::is_none")]
@@ -5589,7 +5589,7 @@ pub struct SmContextUpdatedData {
     #[serde(rename = "anchorSmfFeatures", skip_serializing_if = "::std::option::Option::is_none")]
     pub anchor_smf_features: ::std::option::Option<AnchorSmfFeatures>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cause: ::std::option::Option<Cause>,
+    pub cause: ::std::option::Option<NsmfPduSessionCause>,
     #[serde(rename = "dataForwarding", skip_serializing_if = "::std::option::Option::is_none")]
     pub data_forwarding: ::std::option::Option<bool>,
     #[serde(
@@ -5722,7 +5722,7 @@ pub struct StatusInfo {
     #[serde(rename = "anType", skip_serializing_if = "::std::option::Option::is_none")]
     pub an_type: ::std::option::Option<AccessType>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cause: ::std::option::Option<Cause>,
+    pub cause: ::std::option::Option<NsmfPduSessionCause>,
     #[serde(rename = "cnAssistedRanPara", skip_serializing_if = "::std::option::Option::is_none")]
     pub cn_assisted_ran_para: ::std::option::Option<CnAssistedRanPara>,
     #[serde(rename = "remoteError", skip_serializing_if = "::std::option::Option::is_none")]
@@ -5862,12 +5862,12 @@ pub struct TransferMtDataAddInfo {
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
 pub struct TransferMtDataError {
     #[serde(rename = "accessTokenError", skip_serializing_if = "::std::option::Option::is_none")]
-    pub access_token_error: ::std::option::Option<AccessTokenErr>,
+    pub access_token_error: ::std::option::Option<NnrfAccessTokenAccessTokenErr>,
     #[serde(
         rename = "accessTokenRequest",
         skip_serializing_if = "::std::option::Option::is_none"
     )]
-    pub access_token_request: ::std::option::Option<AccessTokenReq>,
+    pub access_token_request: ::std::option::Option<NnrfAccessTokenAccessTokenReq>,
     #[doc = "A machine-readable application error cause specific to this occurrence of the problem.  This IE should be present and provide application-related error information, if available.\n"]
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub cause: ::std::option::Option<::std::string::String>,
@@ -6169,7 +6169,7 @@ pub struct VsmfUpdateData {
     #[serde(rename = "backOffTimer", skip_serializing_if = "::std::option::Option::is_none")]
     pub back_off_timer: ::std::option::Option<DurationSec>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cause: ::std::option::Option<Cause>,
+    pub cause: ::std::option::Option<NsmfPduSessionCause>,
     #[serde(rename = "dnaiList", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
     pub dnai_list: ::std::vec::Vec<Dnai>,
     #[serde(rename = "epsBearerInfo", default, skip_serializing_if = "::std::vec::Vec::is_empty")]

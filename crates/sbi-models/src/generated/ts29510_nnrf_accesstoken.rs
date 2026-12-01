@@ -2,9 +2,17 @@
 
 use super::*;
 
+#[doc = "ML Model Interoperability Indicator per Analytics Id"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct MlModelInterInd {
+    #[serde(rename = "analyticsId")]
+    pub analytics_id: NwdafEvent,
+    #[serde(rename = "vendorList")]
+    pub vendor_list: ::std::vec::Vec<VendorId>,
+}
 #[doc = "The claims data structure for the access token"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct AccessTokenClaims {
+pub struct NnrfAccessTokenAccessTokenClaims {
     #[serde(rename = "afId", skip_serializing_if = "::std::option::Option::is_none")]
     pub af_id: ::std::option::Option<::std::string::String>,
     #[serde(
@@ -19,7 +27,7 @@ pub struct AccessTokenClaims {
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
     pub applicable_resource_content_filters: ::std::vec::Vec<RcfId>,
-    pub aud: AccessTokenClaimsAud,
+    pub aud: NnrfAccessTokenAccessTokenClaimsAud,
     #[serde(rename = "consumerPlmnId", skip_serializing_if = "::std::option::Option::is_none")]
     pub consumer_plmn_id: ::std::option::Option<PlmnId>,
     #[doc = "A map (list of key-value pairs) where a (unique) valid JSON string serves as key"]
@@ -64,7 +72,7 @@ pub struct AccessTokenClaims {
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
     pub producer_snssai_list: ::std::vec::Vec<Snssai>,
-    pub scope: AccessTokenClaimsScope,
+    pub scope: NnrfAccessTokenAccessTokenClaimsScope,
     #[serde(
         rename = "sourceNfInstanceId",
         skip_serializing_if = "::std::option::Option::is_none"
@@ -72,45 +80,45 @@ pub struct AccessTokenClaims {
     pub source_nf_instance_id: ::std::option::Option<NfInstanceId>,
     pub sub: NfInstanceId,
 }
-#[doc = "`AccessTokenClaimsAud`"]
+#[doc = "`NnrfAccessTokenAccessTokenClaimsAud`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 #[serde(untagged)]
-pub enum AccessTokenClaimsAud {
+pub enum NnrfAccessTokenAccessTokenClaimsAud {
     NnrfNfManagementNfType(NnrfNfManagementNfType),
     Array(::std::vec::Vec<NfInstanceId>),
 }
-impl ::std::convert::From<NnrfNfManagementNfType> for AccessTokenClaimsAud {
+impl ::std::convert::From<NnrfNfManagementNfType> for NnrfAccessTokenAccessTokenClaimsAud {
     fn from(value: NnrfNfManagementNfType) -> Self {
         Self::NnrfNfManagementNfType(value)
     }
 }
-impl ::std::convert::From<::std::vec::Vec<NfInstanceId>> for AccessTokenClaimsAud {
+impl ::std::convert::From<::std::vec::Vec<NfInstanceId>> for NnrfAccessTokenAccessTokenClaimsAud {
     fn from(value: ::std::vec::Vec<NfInstanceId>) -> Self {
         Self::Array(value)
     }
 }
-#[doc = "`AccessTokenClaimsScope`"]
+#[doc = "`NnrfAccessTokenAccessTokenClaimsScope`"]
 #[derive(:: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[serde(transparent)]
-pub struct AccessTokenClaimsScope(::std::string::String);
-impl ::std::ops::Deref for AccessTokenClaimsScope {
+pub struct NnrfAccessTokenAccessTokenClaimsScope(::std::string::String);
+impl ::std::ops::Deref for NnrfAccessTokenAccessTokenClaimsScope {
     type Target = ::std::string::String;
     fn deref(&self) -> &::std::string::String {
         &self.0
     }
 }
-impl ::std::convert::From<AccessTokenClaimsScope> for ::std::string::String {
-    fn from(value: AccessTokenClaimsScope) -> Self {
+impl ::std::convert::From<NnrfAccessTokenAccessTokenClaimsScope> for ::std::string::String {
+    fn from(value: NnrfAccessTokenAccessTokenClaimsScope) -> Self {
         value.0
     }
 }
-impl ::std::str::FromStr for AccessTokenClaimsScope {
+impl ::std::str::FromStr for NnrfAccessTokenAccessTokenClaimsScope {
     type Err = self::error::ConversionError;
     fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         ::std::convert::TryFrom::try_from(value)
     }
 }
-impl ::std::convert::TryFrom<&str> for AccessTokenClaimsScope {
+impl ::std::convert::TryFrom<&str> for NnrfAccessTokenAccessTokenClaimsScope {
     type Error = self::error::ConversionError;
     fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         static PATTERN: ::std::sync::LazyLock<::regress::Regex> = ::std::sync::LazyLock::new(|| {
@@ -122,13 +130,13 @@ impl ::std::convert::TryFrom<&str> for AccessTokenClaimsScope {
         Ok(Self(value.to_string()))
     }
 }
-impl ::std::convert::TryFrom<::std::string::String> for AccessTokenClaimsScope {
+impl ::std::convert::TryFrom<::std::string::String> for NnrfAccessTokenAccessTokenClaimsScope {
     type Error = self::error::ConversionError;
     fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
         ::std::convert::TryFrom::try_from(value.as_str())
     }
 }
-impl<'de> ::serde::Deserialize<'de> for AccessTokenClaimsScope {
+impl<'de> ::serde::Deserialize<'de> for NnrfAccessTokenAccessTokenClaimsScope {
     fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
     where
         D: ::serde::Deserializer<'de>,
@@ -139,16 +147,16 @@ impl<'de> ::serde::Deserialize<'de> for AccessTokenClaimsScope {
 }
 #[doc = "Error returned in the access token response message"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct AccessTokenErr {
-    pub error: AccessTokenErrError,
+pub struct NnrfAccessTokenAccessTokenErr {
+    pub error: NnrfAccessTokenAccessTokenErrError,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub error_description: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub error_uri: ::std::option::Option<::std::string::String>,
 }
-#[doc = "`AccessTokenErrError`"]
+#[doc = "`NnrfAccessTokenAccessTokenErrError`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum AccessTokenErrError {
+pub enum NnrfAccessTokenAccessTokenErrError {
     #[serde(rename = "invalid_request")]
     InvalidRequest,
     #[serde(rename = "invalid_client")]
@@ -162,7 +170,7 @@ pub enum AccessTokenErrError {
     #[serde(rename = "invalid_scope")]
     InvalidScope,
 }
-impl ::std::fmt::Display for AccessTokenErrError {
+impl ::std::fmt::Display for NnrfAccessTokenAccessTokenErrError {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
         match *self {
             Self::InvalidRequest => f.write_str("invalid_request"),
@@ -174,7 +182,7 @@ impl ::std::fmt::Display for AccessTokenErrError {
         }
     }
 }
-impl ::std::str::FromStr for AccessTokenErrError {
+impl ::std::str::FromStr for NnrfAccessTokenAccessTokenErrError {
     type Err = self::error::ConversionError;
     fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         match value {
@@ -188,13 +196,13 @@ impl ::std::str::FromStr for AccessTokenErrError {
         }
     }
 }
-impl ::std::convert::TryFrom<&str> for AccessTokenErrError {
+impl ::std::convert::TryFrom<&str> for NnrfAccessTokenAccessTokenErrError {
     type Error = self::error::ConversionError;
     fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         value.parse()
     }
 }
-impl ::std::convert::TryFrom<::std::string::String> for AccessTokenErrError {
+impl ::std::convert::TryFrom<::std::string::String> for NnrfAccessTokenAccessTokenErrError {
     type Error = self::error::ConversionError;
     fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
         value.parse()
@@ -202,12 +210,12 @@ impl ::std::convert::TryFrom<::std::string::String> for AccessTokenErrError {
 }
 #[doc = "Contains information related to the access token request"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct AccessTokenReq {
+pub struct NnrfAccessTokenAccessTokenReq {
     #[serde(rename = "afId", skip_serializing_if = "::std::option::Option::is_none")]
     pub af_id: ::std::option::Option<::std::string::String>,
     #[serde(rename = "analyticsIds", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
     pub analytics_ids: ::std::vec::Vec<NwdafEvent>,
-    pub grant_type: AccessTokenReqGrantType,
+    pub grant_type: NnrfAccessTokenAccessTokenReqGrantType,
     #[serde(
         rename = "hnrfAccessTokenUri",
         skip_serializing_if = "::std::option::Option::is_none"
@@ -245,7 +253,7 @@ pub struct AccessTokenReq {
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
     pub requester_snssai_list: ::std::vec::Vec<Snssai>,
-    pub scope: AccessTokenReqScope,
+    pub scope: NnrfAccessTokenAccessTokenReqScope,
     #[serde(
         rename = "sourceNfInstanceId",
         skip_serializing_if = "::std::option::Option::is_none"
@@ -282,20 +290,20 @@ pub struct AccessTokenReq {
     #[serde(rename = "vendorId", skip_serializing_if = "::std::option::Option::is_none")]
     pub vendor_id: ::std::option::Option<VendorId>,
 }
-#[doc = "`AccessTokenReqGrantType`"]
+#[doc = "`NnrfAccessTokenAccessTokenReqGrantType`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum AccessTokenReqGrantType {
+pub enum NnrfAccessTokenAccessTokenReqGrantType {
     #[serde(rename = "client_credentials")]
     ClientCredentials,
 }
-impl ::std::fmt::Display for AccessTokenReqGrantType {
+impl ::std::fmt::Display for NnrfAccessTokenAccessTokenReqGrantType {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
         match *self {
             Self::ClientCredentials => f.write_str("client_credentials"),
         }
     }
 }
-impl ::std::str::FromStr for AccessTokenReqGrantType {
+impl ::std::str::FromStr for NnrfAccessTokenAccessTokenReqGrantType {
     type Err = self::error::ConversionError;
     fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         match value {
@@ -304,40 +312,40 @@ impl ::std::str::FromStr for AccessTokenReqGrantType {
         }
     }
 }
-impl ::std::convert::TryFrom<&str> for AccessTokenReqGrantType {
+impl ::std::convert::TryFrom<&str> for NnrfAccessTokenAccessTokenReqGrantType {
     type Error = self::error::ConversionError;
     fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         value.parse()
     }
 }
-impl ::std::convert::TryFrom<::std::string::String> for AccessTokenReqGrantType {
+impl ::std::convert::TryFrom<::std::string::String> for NnrfAccessTokenAccessTokenReqGrantType {
     type Error = self::error::ConversionError;
     fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
         value.parse()
     }
 }
-#[doc = "`AccessTokenReqScope`"]
+#[doc = "`NnrfAccessTokenAccessTokenReqScope`"]
 #[derive(:: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[serde(transparent)]
-pub struct AccessTokenReqScope(::std::string::String);
-impl ::std::ops::Deref for AccessTokenReqScope {
+pub struct NnrfAccessTokenAccessTokenReqScope(::std::string::String);
+impl ::std::ops::Deref for NnrfAccessTokenAccessTokenReqScope {
     type Target = ::std::string::String;
     fn deref(&self) -> &::std::string::String {
         &self.0
     }
 }
-impl ::std::convert::From<AccessTokenReqScope> for ::std::string::String {
-    fn from(value: AccessTokenReqScope) -> Self {
+impl ::std::convert::From<NnrfAccessTokenAccessTokenReqScope> for ::std::string::String {
+    fn from(value: NnrfAccessTokenAccessTokenReqScope) -> Self {
         value.0
     }
 }
-impl ::std::str::FromStr for AccessTokenReqScope {
+impl ::std::str::FromStr for NnrfAccessTokenAccessTokenReqScope {
     type Err = self::error::ConversionError;
     fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         ::std::convert::TryFrom::try_from(value)
     }
 }
-impl ::std::convert::TryFrom<&str> for AccessTokenReqScope {
+impl ::std::convert::TryFrom<&str> for NnrfAccessTokenAccessTokenReqScope {
     type Error = self::error::ConversionError;
     fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         static PATTERN: ::std::sync::LazyLock<::regress::Regex> = ::std::sync::LazyLock::new(|| {
@@ -349,13 +357,13 @@ impl ::std::convert::TryFrom<&str> for AccessTokenReqScope {
         Ok(Self(value.to_string()))
     }
 }
-impl ::std::convert::TryFrom<::std::string::String> for AccessTokenReqScope {
+impl ::std::convert::TryFrom<::std::string::String> for NnrfAccessTokenAccessTokenReqScope {
     type Error = self::error::ConversionError;
     fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
         ::std::convert::TryFrom::try_from(value.as_str())
     }
 }
-impl<'de> ::serde::Deserialize<'de> for AccessTokenReqScope {
+impl<'de> ::serde::Deserialize<'de> for NnrfAccessTokenAccessTokenReqScope {
     fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
     where
         D: ::serde::Deserializer<'de>,
@@ -366,37 +374,37 @@ impl<'de> ::serde::Deserialize<'de> for AccessTokenReqScope {
 }
 #[doc = "Contains information related to the access token response"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct AccessTokenRsp {
+pub struct NnrfAccessTokenAccessTokenRsp {
     #[doc = "JWS Compact Serialized representation of JWS signed JSON object (AccessTokenClaims)\n"]
     pub access_token: ::std::string::String,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub expires_in: ::std::option::Option<i64>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub scope: ::std::option::Option<AccessTokenRspScope>,
-    pub token_type: AccessTokenRspTokenType,
+    pub scope: ::std::option::Option<NnrfAccessTokenAccessTokenRspScope>,
+    pub token_type: NnrfAccessTokenAccessTokenRspTokenType,
 }
-#[doc = "`AccessTokenRspScope`"]
+#[doc = "`NnrfAccessTokenAccessTokenRspScope`"]
 #[derive(:: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[serde(transparent)]
-pub struct AccessTokenRspScope(::std::string::String);
-impl ::std::ops::Deref for AccessTokenRspScope {
+pub struct NnrfAccessTokenAccessTokenRspScope(::std::string::String);
+impl ::std::ops::Deref for NnrfAccessTokenAccessTokenRspScope {
     type Target = ::std::string::String;
     fn deref(&self) -> &::std::string::String {
         &self.0
     }
 }
-impl ::std::convert::From<AccessTokenRspScope> for ::std::string::String {
-    fn from(value: AccessTokenRspScope) -> Self {
+impl ::std::convert::From<NnrfAccessTokenAccessTokenRspScope> for ::std::string::String {
+    fn from(value: NnrfAccessTokenAccessTokenRspScope) -> Self {
         value.0
     }
 }
-impl ::std::str::FromStr for AccessTokenRspScope {
+impl ::std::str::FromStr for NnrfAccessTokenAccessTokenRspScope {
     type Err = self::error::ConversionError;
     fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         ::std::convert::TryFrom::try_from(value)
     }
 }
-impl ::std::convert::TryFrom<&str> for AccessTokenRspScope {
+impl ::std::convert::TryFrom<&str> for NnrfAccessTokenAccessTokenRspScope {
     type Error = self::error::ConversionError;
     fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         static PATTERN: ::std::sync::LazyLock<::regress::Regex> = ::std::sync::LazyLock::new(|| {
@@ -408,13 +416,13 @@ impl ::std::convert::TryFrom<&str> for AccessTokenRspScope {
         Ok(Self(value.to_string()))
     }
 }
-impl ::std::convert::TryFrom<::std::string::String> for AccessTokenRspScope {
+impl ::std::convert::TryFrom<::std::string::String> for NnrfAccessTokenAccessTokenRspScope {
     type Error = self::error::ConversionError;
     fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
         ::std::convert::TryFrom::try_from(value.as_str())
     }
 }
-impl<'de> ::serde::Deserialize<'de> for AccessTokenRspScope {
+impl<'de> ::serde::Deserialize<'de> for NnrfAccessTokenAccessTokenRspScope {
     fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
     where
         D: ::serde::Deserializer<'de>,
@@ -423,19 +431,19 @@ impl<'de> ::serde::Deserialize<'de> for AccessTokenRspScope {
             .map_err(|e: self::error::ConversionError| <D::Error as ::serde::de::Error>::custom(e.to_string()))
     }
 }
-#[doc = "`AccessTokenRspTokenType`"]
+#[doc = "`NnrfAccessTokenAccessTokenRspTokenType`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum AccessTokenRspTokenType {
+pub enum NnrfAccessTokenAccessTokenRspTokenType {
     Bearer,
 }
-impl ::std::fmt::Display for AccessTokenRspTokenType {
+impl ::std::fmt::Display for NnrfAccessTokenAccessTokenRspTokenType {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
         match *self {
             Self::Bearer => f.write_str("Bearer"),
         }
     }
 }
-impl ::std::str::FromStr for AccessTokenRspTokenType {
+impl ::std::str::FromStr for NnrfAccessTokenAccessTokenRspTokenType {
     type Err = self::error::ConversionError;
     fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         match value {
@@ -444,25 +452,17 @@ impl ::std::str::FromStr for AccessTokenRspTokenType {
         }
     }
 }
-impl ::std::convert::TryFrom<&str> for AccessTokenRspTokenType {
+impl ::std::convert::TryFrom<&str> for NnrfAccessTokenAccessTokenRspTokenType {
     type Error = self::error::ConversionError;
     fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         value.parse()
     }
 }
-impl ::std::convert::TryFrom<::std::string::String> for AccessTokenRspTokenType {
+impl ::std::convert::TryFrom<::std::string::String> for NnrfAccessTokenAccessTokenRspTokenType {
     type Error = self::error::ConversionError;
     fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
         value.parse()
     }
-}
-#[doc = "ML Model Interoperability Indicator per Analytics Id"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct MlModelInterInd {
-    #[serde(rename = "analyticsId")]
-    pub analytics_id: NwdafEvent,
-    #[serde(rename = "vendorList")]
-    pub vendor_list: ::std::vec::Vec<VendorId>,
 }
 #[doc = "Contain the information to identify the key used to validate the signature of the OAuth2  access token.\n"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]

@@ -13,10 +13,13 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 bytes.workspace = true
 corus-sbi-models.workspace = true
 http.workspace = true
+getrandom.workspace = true
 json-patch.workspace = true
+p256.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
