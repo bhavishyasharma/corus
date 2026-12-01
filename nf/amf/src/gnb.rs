@@ -96,7 +96,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     use HandoverNotifyProtocolIEs_EntryValue as Ie;
                     let ies = &message.protocol_i_es;
                     if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
-                        let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_tai);
+                        let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location);
                         route(&amf, &association, id.0, UeEvent::HandoverNotify(tai)).await;
                     }
                 }
@@ -403,7 +403,7 @@ fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: Initia
     let ies = &message.protocol_i_es;
     let ran_ue_ngap_id = find_ie!(ies, Ie::Id_RAN_UE_NGAP_ID)?.0;
     let nas = find_ie!(ies, Ie::Id_NAS_PDU)?.0.clone();
-    let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_tai);
+    let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location);
     let returning = returning(amf, &nas, find_ie!(ies, Ie::Id_FiveG_S_TMSI));
     let known = match returning {
         Some(Returning::Service(tmsi) | Returning::Registered(tmsi)) => amf.ue_by_tmsi(tmsi).map(|e| (tmsi, e)),
@@ -449,11 +449,20 @@ fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: Initia
     Some(id)
 }
 
-/// The TAI of an NR user location.
-fn uli_tai(uli: &UserLocationInformation) -> Option<(corus_nas::types::PlmnId, u32)> {
+/// The TAI and cell of an NR user location.
+fn uli_location(uli: &UserLocationInformation) -> Option<crate::ue::Location> {
     match uli {
         UserLocationInformation::UserLocationInformationNR(nr) => {
-            Some((read_plmn(&nr.tai.plmn_identity)?, read_tac(&nr.tai.tac)?))
+            let cell = nr
+                .nr_cgi
+                .nr_cell_identity
+                .0
+                .iter()
+                .fold(0u64, |acc, bit| (acc << 1) | u64::from(*bit));
+            Some(crate::ue::Location {
+                tai: (read_plmn(&nr.tai.plmn_identity)?, read_tac(&nr.tai.tac)?),
+                ncgi: (read_plmn(&nr.nr_cgi.plmn_identity)?, cell),
+            })
         }
         _ => None,
     }
@@ -487,7 +496,7 @@ async fn path_switch_request(amf: &Arc<Amf>, association: &Association, message:
     let request = PathSwitch {
         ran_ue_ngap_id,
         gnb: association.tx.clone(),
-        tai: find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_tai),
+        tai: find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location),
         sessions,
         failed,
     };

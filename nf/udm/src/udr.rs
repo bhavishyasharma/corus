@@ -133,6 +133,56 @@ impl UdrClient {
     }
 }
 
+impl UdrClient {
+    /// A resource under `subscription-data/` (such as
+    /// `{supi}/context-data/ee-subscriptions`), or `None` if there is none.
+    pub async fn get(&self, path: &str) -> Result<Option<Value>, SbiError> {
+        let url = format!("{}/{path}", self.base().await?);
+        match self.client.get::<Value>(&url).await {
+            Ok(response) => Ok(response.body),
+            Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => Ok(None),
+            Err(e) => Err(upstream(e)),
+        }
+    }
+
+    /// Create or replace a resource; whether it was created.
+    pub async fn put(&self, path: &str, body: &Value) -> Result<bool, SbiError> {
+        let url = format!("{}/{path}", self.base().await?);
+        match self.client.put::<_, Value>(&url, body).await {
+            Ok(response) => Ok(response.status == StatusCode::CREATED),
+            Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => Err(SbiError::new(
+                Cause::Other(StatusCode::NOT_FOUND, "DATA_NOT_FOUND".into()),
+                path.to_string(),
+            )),
+            Err(e) => Err(upstream(e)),
+        }
+    }
+
+    /// Create a resource in a collection; the ID the UDR gave it (the last
+    /// segment of its Location).
+    pub async fn create(&self, path: &str, body: &Value) -> Result<String, SbiError> {
+        let url = format!("{}/{path}", self.base().await?);
+        let response = self.client.post::<_, Value>(&url, body).await.map_err(upstream)?;
+        response
+            .headers
+            .get(http::header::LOCATION)
+            .and_then(|l| l.to_str().ok())
+            .and_then(|l| l.rsplit('/').next())
+            .map(str::to_string)
+            .ok_or_else(|| upstream("no Location from the UDR"))
+    }
+
+    /// Delete a resource; whether it existed.
+    pub async fn delete(&self, path: &str) -> Result<bool, SbiError> {
+        let url = format!("{}/{path}", self.base().await?);
+        match self.client.delete::<Value>(&url).await {
+            Ok(_) => Ok(true),
+            Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => Ok(false),
+            Err(e) => Err(upstream(e)),
+        }
+    }
+}
+
 /// A UDR failure is a system failure of this UDM towards its consumer; the
 /// detail goes to the log.
 fn upstream(e: impl std::fmt::Display) -> SbiError {

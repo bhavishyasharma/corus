@@ -1,0 +1,218 @@
+//! Monitoring events for an AF, end to end: the AF subscribes at the NEF
+//! (T8 MonitoringEvent), the NEF at the UDM (Nudm_EE), the UDM at the AMF
+//! serving the UE (Namf_EventExposure), which the AMF registered as at the
+//! UDM (Nudm_UECM); the reports come back to the AF.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::routing::post;
+use common::*;
+use corus_sbi::client::{ClientError, SbiClient};
+use corus_subscriber_store::Key;
+use corus_subscriber_store::resource::{CONTEXT_AMF_3GPP_ACCESS, CONTEXT_EE_SUBSCRIPTION};
+use http::StatusCode;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+/// A NEF, and an AF that collects its notifications.
+struct Exposure {
+    nef: String,
+    nef_state: Arc<corus_nef::Nef>,
+    af: String,
+    notifications: mpsc::UnboundedReceiver<Value>,
+}
+
+async fn exposure(core: &mut Core) -> Exposure {
+    let (l, nef) = listener().await;
+    let config = corus_nef::Config {
+        nrf: core.amf.config.nrf.clone(),
+        ..Default::default()
+    };
+    let (started, state) = oneshot::channel();
+    tokio::spawn(corus_nef::serve_with(l, config, stopper(&mut core._stops), move |n| {
+        let _ = started.send(n);
+    }));
+    let nef_state = state.await.unwrap();
+
+    let (tx, notifications) = mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/af/notify",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body);
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let (l, af) = listener().await;
+    tokio::spawn(async move { axum::serve(l, app).await });
+    Exposure {
+        nef,
+        nef_state,
+        af: format!("{af}/af/notify"),
+        notifications,
+    }
+}
+
+impl Exposure {
+    fn subscriptions(&self) -> String {
+        format!("{}/3gpp-monitoring-event/v1/af1/subscriptions", self.nef)
+    }
+
+    async fn next(&mut self) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), self.notifications.recv())
+            .await
+            .expect("a notification in time")
+            .unwrap()
+    }
+}
+
+async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    for _ in 0..300 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn monitoring_events_for_an_af() {
+    let mut core = Core::start("000000000000", 6).await;
+    let mut x = exposure(&mut core).await;
+    let af = SbiClient::new().unwrap();
+
+    // Reachability of a UE not registered yet: nothing to report at once.
+    let reachability = json!({
+        "msisdn": MSISDN,
+        "notificationDestination": x.af,
+        "monitoringType": "UE_REACHABILITY",
+        "reachabilityType": "DATA",
+        "maximumNumberOfReports": 5,
+    });
+    let created = af.post::<_, Value>(&x.subscriptions(), &reachability).await.unwrap();
+    assert_eq!(created.status, StatusCode::CREATED);
+    let link = created.headers[http::header::LOCATION].to_str().unwrap().to_string();
+    assert_eq!(created.body.unwrap()["self"], link.as_str());
+    assert_eq!(x.nef_state.subscription_count(), 1);
+    let stored = core.store.all(SUPI).await.unwrap();
+    assert!(
+        stored.iter().any(|(k, _)| k.resource == CONTEXT_EE_SUBSCRIPTION),
+        "kept in the UDR"
+    );
+
+    // The UE registers: the AMF registers at the UDM, the UDM takes the
+    // subscription to it, and the UE, connected, is reported reachable.
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let notification = x.next().await;
+    assert_eq!(notification["subscription"], link.as_str());
+    let report = &notification["monitoringEventReports"][0];
+    assert_eq!(report["monitoringType"], "UE_REACHABILITY");
+    assert_eq!(report["reachabilityType"], "DATA");
+    assert_eq!(report["msisdn"], MSISDN);
+    let registration = core
+        .store
+        .get(&Key::new(SUPI, CONTEXT_AMF_3GPP_ACCESS))
+        .await
+        .unwrap()
+        .expect("the AMF's UECM registration");
+    assert_eq!(registration["amfInstanceId"], core.amf.nf_instance_id.to_string());
+
+    // The UE's location, once: 200 with the report, no subscription kept.
+    let location = json!({
+        "msisdn": MSISDN,
+        "notificationDestination": x.af,
+        "monitoringType": "LOCATION_REPORTING",
+        "locationType": "CURRENT_LOCATION",
+        "maximumNumberOfReports": 1,
+    });
+    let answer = af.post::<_, Value>(&x.subscriptions(), &location).await.unwrap();
+    assert_eq!(answer.status, StatusCode::OK);
+    let report = answer.body.unwrap();
+    assert_eq!(report["monitoringType"], "LOCATION_REPORTING");
+    let info = &report["locationInfo"];
+    assert_eq!(info["plmnId"], "00101");
+    assert_eq!(info["trackingAreaId"], "000001");
+    assert_eq!(info["cellId"], "000000000");
+    assert_eq!(x.nef_state.subscription_count(), 1);
+
+    // To CM-IDLE: no longer reachable, which UE_REACHABILITY does not report.
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(x.notifications.try_recv().is_err(), "unreachable is not reported");
+
+    // The AF ends the subscription, at the UDM too.
+    let read = af.get::<Value>(&link).await.unwrap();
+    assert_eq!(read.body.unwrap()["monitoringType"], "UE_REACHABILITY");
+    assert_eq!(af.delete::<Value>(&link).await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(x.nef_state.subscription_count(), 0);
+    let store = core.store.clone();
+    until("the EE subscription gone from the UDR", async || {
+        !store
+            .all(SUPI)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k.resource == CONTEXT_EE_SUBSCRIPTION)
+    })
+    .await;
+    assert!(matches!(
+        af.get::<Value>(&link).await,
+        Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND
+    ));
+}
+
+#[tokio::test]
+async fn location_reporting_while_registered() {
+    let mut core = Core::start("000000000000", 6).await;
+    let mut x = exposure(&mut core).await;
+    let af = SbiClient::new().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    register(&mut gnb, &mut ue).await;
+
+    // Subscribed while the UE is registered: the current location comes in
+    // the response, and the subscription stays for more.
+    let location = json!({
+        "externalId": "ue1@corus.example",
+        "notificationDestination": x.af,
+        "monitoringType": "LOCATION_REPORTING",
+        "maximumNumberOfReports": 3,
+    });
+    // The UE has no external ID.
+    assert!(matches!(
+        af.post::<_, Value>(&x.subscriptions(), &location).await,
+        Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND
+    ));
+    let mut location = location;
+    location.as_object_mut().unwrap().remove("externalId");
+    location["msisdn"] = json!(MSISDN);
+    let created = af.post::<_, Value>(&x.subscriptions(), &location).await.unwrap();
+    assert_eq!(created.status, StatusCode::CREATED);
+    let body = created.body.unwrap();
+    assert_eq!(
+        body["monitoringEventReports"][0]["locationInfo"]["trackingAreaId"],
+        "000001"
+    );
+    assert_eq!(x.nef_state.subscription_count(), 1);
+    assert!(x.notifications.try_recv().is_err());
+
+    // Unsupported monitoring.
+    let mut other = location.clone();
+    other["monitoringType"] = json!("ROAMING_STATUS");
+    assert!(matches!(
+        af.post::<_, Value>(&x.subscriptions(), &other).await,
+        Err(ClientError::Problem(p)) if p.status == StatusCode::BAD_REQUEST
+    ));
+}

@@ -1,6 +1,9 @@
 //! Notifications to the AMF from other NFs, at the URIs it gave them:
 //! AM policy updates from the PCF (`PolicyUpdateNotification`, TS 29.507
-//! §4.2.4.2, `{notificationUri}/update`).
+//! §4.2.4.2, `{notificationUri}/update`), and deregistration notifications
+//! from the UDM (`DeregistrationData`, TS 29.503 §5.3.2.3.2, at the
+//! `deregCallbackUri` of the UECM registration), which are acknowledged and
+//! logged: the AMF does not yet deregister the UE for them.
 
 use std::sync::Arc;
 
@@ -17,6 +20,7 @@ use crate::ue::{AmPolicyUpdate, UeEvent};
 pub fn router(amf: Arc<Amf>) -> Router {
     Router::new()
         .route("/namf-callback/v1/am-policy/{supi}/update", post(am_policy_update))
+        .route("/namf-callback/v1/{supi}/dereg-notify", post(dereg_notify))
         .with_state(amf)
 }
 
@@ -49,5 +53,15 @@ async fn am_policy_update(
     ue.send(UeEvent::AmPolicyUpdate(update))
         .await
         .map_err(|_| not_found())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A `DeregistrationData` from the UDM.
+async fn dereg_notify(Path(supi): Path<String>, Json(data): Json<Value>) -> Result<StatusCode, SbiError> {
+    let reason = data["deregReason"].as_str().ok_or_else(|| {
+        SbiError::new(Cause::MandatoryIeMissing, "DeregistrationData: no deregReason")
+            .with_invalid_param("/deregReason", "missing")
+    })?;
+    tracing::info!(%supi, %reason, "deregistration notified by the UDM");
     Ok(StatusCode::NO_CONTENT)
 }

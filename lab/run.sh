@@ -9,6 +9,8 @@
 # again with its context kept. Last, a second gNB in TA 2 comes up and the
 # first goes away: the UE reselects the second in CM-IDLE, makes a mobility
 # registration update into the new TA, is pinged through it, and deregisters.
+# Meanwhile an AF asks the NEF where the UE is, before and after the move,
+# and is told each time the UE becomes reachable.
 #   limactl shell corus -- sudo "$PWD/lab/run.sh"
 set -u
 LAB=$(cd "$(dirname "$0")" && pwd)
@@ -20,9 +22,10 @@ mkdir -p "$LOG"; rm -f "$LOG"/*.log
 
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
-  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|ausf|udm|udr) --config" 2>/dev/null; sleep 1
+  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|nef|ausf|udm|udr) --config" 2>/dev/null; sleep 1
+  pkill -f "$RUN/af.py" 2>/dev/null
   pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
-  cp "$RUN"/*.log "$LOG/" 2>/dev/null
+  cp "$RUN"/*.log "$RUN"/*.json "$LOG/" 2>/dev/null
   cp /tmp/corus-lab-cdrs.jsonl "$LOG/cdrs.jsonl" 2>/dev/null
   "$LAB/netns.sh" down
 }
@@ -52,7 +55,7 @@ start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&
 wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && return; sleep 0.1; done; echo "no '$2' in $1.log"; }
 start upf; wait_for upf "UPF serving N4"
 rm -f /tmp/corus-lab-cdrs.jsonl
-for nf in nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir smf; do start $nf; sleep 0.4; done
+for nf in nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef smf; do start $nf; sleep 0.4; done
 wait_for smf "PFCP association set up"
 start amf; wait_for amf "AMF serving N2"; sleep 1
 ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
@@ -64,6 +67,28 @@ ip netns exec ran ip -4 addr show uesimtun0 2>/dev/null | grep inet
 ip netns exec ran ping -I uesimtun0 -c 3 -W 2 10.201.0.2 > "$RUN/ping.log" 2>&1
 PING=$?
 cat "$RUN/ping.log"
+
+# An AF, through the NEF (T8 MonitoringEvent): it asks for the UE's location
+# once (TA 1, cell 0x10 of gNB 1), and subscribes to the UE's reachability,
+# which is reported each time the UE comes back to CM-CONNECTED. Its
+# notifications go to af.log.
+cat > "$RUN/af.py" <<'PY'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        with open(sys.argv[1], "ab") as f: f.write(body + b"\n")
+        self.send_response(204); self.end_headers()
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", 7799), H).serve_forever()
+PY
+python3 "$RUN/af.py" "$RUN/af.log" & sleep 0.5
+T8=http://127.0.0.1:7791/3gpp-monitoring-event/v1/lab-af/subscriptions
+t8() { curl -s -o "$RUN/$1.json" -w '%{http_code}' -H 'content-type: application/json' -d "$2" "$T8"; }
+LOCATED=$(t8 location1 '{"msisdn":"15551230001","notificationDestination":"http://127.0.0.1:7799/notify","monitoringType":"LOCATION_REPORTING","locationType":"CURRENT_LOCATION","maximumNumberOfReports":1}')
+echo "AF: location $LOCATED $(cat "$RUN/location1.json")"
+SUBSCRIBED=$(t8 reachability '{"msisdn":"15551230001","notificationDestination":"http://127.0.0.1:7799/notify","monitoringType":"UE_REACHABILITY","reachabilityType":"DATA","maximumNumberOfReports":20}')
+echo "AF: reachability subscription $SUBSCRIBED"
 
 # The operator moves the UE from "gold" to "silver" in the UDR's store. The
 # UDR notifies the PCF, which decides again: the AMF gets a new RFSP index
@@ -143,6 +168,9 @@ for _ in $(seq 600); do strip "$RUN/amf.log" | grep -q "registration_type=2" && 
 ip netns exec dn ping -c 3 -W 3 "$UE_IP" > "$RUN/ping-moved.log" 2>&1
 PING_MOVED=$?
 cat "$RUN/ping-moved.log"
+# The AF asks again: the UE is in TA 2 now, in gNB 2's cell.
+MOVED=$(t8 location2 '{"msisdn":"15551230001","notificationDestination":"http://127.0.0.1:7799/notify","monitoringType":"LOCATION_REPORTING","locationType":"CURRENT_LOCATION","maximumNumberOfReports":1}')
+echo "AF: location $MOVED $(cat "$RUN/location2.json")"
 
 ip netns exec ran "$U/build/nr-cli" $SUPI -e "deregister normal" >> "$RUN/cli.log" 2>&1
 sleep 2
@@ -163,13 +191,17 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && strip "$RUN/amf.log" | grep "equipment checked" | grep -q "check=Whitelisted" \
    && strip "$RUN/udsf.log" | grep -q "registered with the NRF" && strip "$RUN/udsf.log" | grep -q "store=\"postgres\"" \
    && [ "$(strip "$RUN/scp.log" | grep -c "first request forwarded")" -ge 5 ] \
+   && [ "$LOCATED" = 200 ] && grep -q '"trackingAreaId":"000001"' "$RUN/location1.json" \
+   && grep -q '"cellId":"000000010"' "$RUN/location1.json" \
+   && [ "$MOVED" = 200 ] && grep -q '"trackingAreaId":"000002"' "$RUN/location2.json" \
+   && [ "$SUBSCRIBED" = 201 ] && [ "$(grep -c UE_REACHABILITY "$RUN/af.log" 2>/dev/null)" -ge 2 ] \
    && strip "$RUN/pcf.log" | grep -q "session bound at the BSF" && strip "$RUN/bsf.log" | grep -q "PCF binding deregistered" \
    && strip "$RUN/pcf.log" | grep -q "policy counters changed" && strip "$RUN/smf.log" | grep -q "ambr_downlink_kbps=10000 " \
    && [ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ] \
    && strip "$RUN/amf.log" | grep -q "registration updated" && [ "$(pages)" -ge 1 ] \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered (logs in $LOG)"
+  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF located it through the NEF in both TAs and was told when it became reachable (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

@@ -19,7 +19,6 @@
 
 use std::time::Duration;
 
-use corus_nas::types::PlmnId;
 use corus_sbi::multipart::{Multipart, NGAP, Part};
 use http::Method;
 use serde_json::{Value, json};
@@ -40,7 +39,7 @@ const TNGRELOCOVERALL: Duration = Duration::from_secs(10);
 pub struct PathSwitch {
     pub ran_ue_ngap_id: u32,
     pub gnb: mpsc::Sender<N2Out>,
-    pub tai: Option<(PlmnId, u32)>,
+    pub tai: Option<super::Location>,
     /// The sessions to switch, with their Path Switch Request Transfers.
     pub sessions: Vec<(u8, Vec<u8>)>,
     /// The sessions the target could not set up.
@@ -122,6 +121,7 @@ impl Ue {
         if request.tai.is_some() {
             self.tai = request.tai;
         }
+        self.report_status(true);
         let next_hop = self
             .security
             .as_mut()
@@ -227,6 +227,7 @@ impl Ue {
         if tai.is_some() {
             self.tai = tai;
         }
+        self.report_status(true);
         for psi in &prepared {
             if handed.contains(psi) {
                 self.session_state(*psi, json!({ "hoState": "COMPLETED" })).await;
@@ -307,7 +308,7 @@ impl Ue {
         target_id: u64,
         target_ran: u32,
         target: &mpsc::Sender<N2Out>,
-    ) -> Step<Outcome<Option<(PlmnId, u32)>>> {
+    ) -> Step<Outcome<Option<super::Location>>> {
         let deadline = tokio::time::Instant::now() + TNGRELOCOVERALL;
         loop {
             let event = match tokio::time::timeout_at(deadline, self.recv()).await {

@@ -481,11 +481,13 @@ dependencies = [
  "anyhow",
  "axum",
  "bitvec",
+ "chrono",
  "corus-ausf",
  "corus-chf",
  "corus-crypto",
  "corus-eir",
  "corus-nas",
+ "corus-nef",
  "corus-ngap",
  "corus-nrf",
  "corus-nssf",
@@ -495,6 +497,7 @@ dependencies = [
  "corus-sbi-models",
  "corus-smf",
  "corus-smsf",
+ "corus-subscriber-store",
  "corus-udm",
  "corus-udr",
  "getrandom 0.3.4",
@@ -655,6 +658,27 @@ dependencies = [
  "hex",
  "regex",
  "thiserror",
+]
+
+[[package]]
+name = "corus-nef"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "corus-nrf",
+ "corus-sbi",
+ "corus-sbi-models",
+ "http",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

@@ -116,7 +116,7 @@ impl Ue {
             self.amf.nf_instance_id,
             percent(&info.to_string())
         );
-        if let Some((plmn, tac)) = &self.tai {
+        if let Some(super::Location { tai: (plmn, tac), .. }) = &self.tai {
             let tai = json!({ "plmnId": { "mcc": plmn.mcc, "mnc": plmn.mnc }, "tac": format!("{tac:06x}") });
             url.push_str(&format!("&tai={}", percent(&tai.to_string())));
         }

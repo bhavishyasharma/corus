@@ -1,0 +1,8 @@
+# The lab's NEF: an AF (lab/run.sh) asks it for the UE's location and
+# reachability (T8 MonitoringEvent); it finds the UDM through the NRF.
+[sbi]
+bind = "127.0.0.1:7791"
+
+[nrf]
+api-root = "http://127.0.0.1:7777"
+scp = "http://127.0.0.1:7790"

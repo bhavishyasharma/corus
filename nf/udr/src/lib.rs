@@ -5,11 +5,13 @@
 //! authentication status), the provisioned access and mobility, SMF
 //! selection and session management data (TS 29.505), and the UE's access
 //! and mobility and session management policy data (TS 29.519), kept in
-//! PostgreSQL or in memory ([`store`]); and subscriptions to policy data
-//! changes ([`subscriptions`]).
+//! PostgreSQL or in memory ([`store`]); identity data and the UE's context
+//! data, which the UDM writes ([`context`]); and subscriptions to policy
+//! data changes ([`subscriptions`]).
 
 pub mod api;
 pub mod config;
+pub mod context;
 pub mod subscriptions;
 
 use std::future::Future;
@@ -96,7 +98,9 @@ where
     let changes = store.changes().await.context("following the store's changes")?;
     let notifier = tokio::spawn(subscriptions::notify_changes(udr.clone(), changes));
     tracing::info!(addr = %local, "UDR serving SBI");
-    let router = api::router(store).merge(subscriptions::router(udr));
+    let router = api::router(store.clone())
+        .merge(context::router(store))
+        .merge(subscriptions::router(udr));
     let result = corus_sbi::server::serve(listener, router, shutdown).await;
     notifier.abort();
     if let Some(registration) = registration {

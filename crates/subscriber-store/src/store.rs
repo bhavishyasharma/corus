@@ -270,6 +270,33 @@ impl SubscriberStore {
         }
     }
 
+    /// The UEs whose access and mobility subscription data lists `gpsi`
+    /// (`msisdn-…` or `extid-…`), in order.
+    pub async fn ue_ids_with_gpsi(&self, gpsi: &str) -> Result<Vec<String>, SbiError> {
+        match self {
+            SubscriberStore::Memory(m) => Ok(m
+                .map
+                .lock()
+                .await
+                .iter()
+                .filter(|(k, v)| {
+                    k.resource == crate::resource::AM_DATA
+                        && v["gpsis"]
+                            .as_array()
+                            .is_some_and(|g| g.iter().any(|g| g.as_str() == Some(gpsi)))
+                })
+                .map(|(k, _)| k.ue_id.clone())
+                .collect()),
+            SubscriberStore::Postgres(pool) => sqlx::query_scalar(
+                "SELECT ue_id FROM subscription_data WHERE resource = 'am-data' AND data -> 'gpsis' ? $1 ORDER BY ue_id",
+            )
+            .bind(gpsi)
+            .fetch_all(pool)
+            .await
+            .map_err(db_error),
+        }
+    }
+
     /// Every resource of one UE, in key order.
     pub async fn all(&self, ue_id: &str) -> Result<Vec<(Key, Value)>, SbiError> {
         match self {

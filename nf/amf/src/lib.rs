@@ -12,6 +12,7 @@
 mod callback;
 mod comm;
 pub mod config;
+mod events;
 mod gnb;
 pub mod ngap;
 #[cfg(target_os = "linux")]
@@ -34,11 +35,18 @@ use tokio::sync::mpsc;
 pub use config::Config;
 
 /// The services this AMF offers.
-pub const SERVICES: &[Service] = &[Service {
-    name: "namf-comm",
-    api_version_in_uri: "v1",
-    api_full_version: "1.4.3",
-}];
+pub const SERVICES: &[Service] = &[
+    Service {
+        name: "namf-comm",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.3",
+    },
+    Service {
+        name: "namf-evts",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.2",
+    },
+];
 use ue::UeEvent;
 use ue::security::Algorithms;
 
@@ -106,6 +114,8 @@ pub struct Amf {
     /// Subscriptions to UE policy (UPDP) N1 messages, by UE context ID:
     /// the subscription ID and where to notify (TS 29.518 §5.2.2.3.3).
     n1_subscriptions: Mutex<HashMap<String, (String, String)>>,
+    /// Event exposure: subscriptions and the status they report.
+    events: events::Events,
 }
 
 /// An authentication started at the AUSF (TS 29.509 §5.2.2.2.2).
@@ -151,6 +161,7 @@ impl Amf {
             tmsis: Mutex::default(),
             sbi_addr: std::sync::OnceLock::new(),
             n1_subscriptions: Mutex::default(),
+            events: events::Events::new(),
             gnbs: Mutex::default(),
         }))
     }
@@ -449,6 +460,44 @@ impl Amf {
             .context("no UDM found through the NRF")
     }
 
+    /// Register as the UE's AMF for 3GPP access at the UDM (Nudm_UECM,
+    /// TS 29.503 §5.3.2.2.2), so that the UDM finds this AMF, as for event
+    /// exposure.
+    pub(crate) async fn register_at_udm(&self, supi: &str, pei: Option<&str>) -> anyhow::Result<()> {
+        let root = match &self.config.udm.api_root {
+            Some(root) => root.trim_end_matches('/').to_string(),
+            None => self
+                .nrf
+                .as_ref()
+                .context("no NRF")?
+                .discover_api_root("UDM", "AMF", "nudm-uecm")
+                .await?
+                .context("no UDM found through the NRF")?,
+        };
+        let g = &self.config.guami;
+        let mut registration = json!({
+            "amfInstanceId": self.nf_instance_id.to_string(),
+            "deregCallbackUri": format!("{}/namf-callback/v1/{supi}/dereg-notify", self.sbi_api_root()),
+            "guami": {
+                "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
+                "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
+            },
+            "ratType": "NR",
+            "initialRegistrationInd": true,
+        });
+        if let Some(pei) = pei {
+            registration["pei"] = json!(pei);
+        }
+        self.client
+            .put::<_, Value>(
+                &format!("{root}/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access"),
+                &registration,
+            )
+            .await
+            .map_err(describe)?;
+        Ok(())
+    }
+
     /// The UE's subscription (Nudm_SDM, TS 29.503 §5.2.2.2): `None` if the UDM
     /// has no access and mobility data for it.
     pub(crate) async fn subscription(&self, supi: &str) -> anyhow::Result<Option<ue::subscription::Subscription>> {
@@ -588,6 +637,7 @@ where
         Some(nrf_config) => advertised_addr(nrf_config, local),
         None => local,
     });
+    events::Events::start(&amf);
     let reporter = amf.clone();
     let report = tokio::spawn(async move { reporter.report_nssai_availability().await });
     let registration = amf.config.nrf.as_ref().zip(amf.nrf.clone()).map(|(nrf_config, nrf)| {
@@ -597,7 +647,9 @@ where
     tracing::info!(addr = %local, nf_instance_id = %amf.nf_instance_id, "AMF serving SBI");
     let result = corus_sbi::server::serve(
         listener,
-        comm::router(amf.clone()).merge(callback::router(amf)),
+        comm::router(amf.clone())
+            .merge(events::router(amf.clone()))
+            .merge(callback::router(amf)),
         shutdown,
     )
     .await;

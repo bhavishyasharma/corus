@@ -100,7 +100,7 @@ pub enum UeEvent {
     /// HANDOVER FAILURE from the target gNB.
     HandoverFailure,
     /// HANDOVER NOTIFY: the UE is at the target, in this TAI.
-    HandoverNotify(Option<(corus_nas::types::PlmnId, u32)>),
+    HandoverNotify(Option<Location>),
     /// HANDOVER CANCEL from the source gNB.
     HandoverCancel,
     /// UPLINK RAN STATUS TRANSFER from the source gNB, for the target.
@@ -113,6 +113,15 @@ pub enum UeEvent {
     N1Pending,
 }
 
+/// Where the UE is: its TAI and NR cell (from User Location Information).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    /// The PLMN and TAC.
+    pub tai: (corus_nas::types::PlmnId, u32),
+    /// The NR cell global ID: its PLMN and 36-bit NR cell identity.
+    pub ncgi: (corus_nas::types::PlmnId, u64),
+}
+
 /// A new N2 connection for a UE in CM-IDLE: its INITIAL UE MESSAGE.
 #[derive(Debug)]
 pub struct Reconnect {
@@ -120,7 +129,7 @@ pub struct Reconnect {
     pub ran_ue_ngap_id: u32,
     pub gnb: mpsc::Sender<N2Out>,
     pub nas: Vec<u8>,
-    pub tai: Option<(corus_nas::types::PlmnId, u32)>,
+    pub tai: Option<Location>,
 }
 
 /// How the registered state ends.
@@ -151,7 +160,7 @@ pub(crate) struct Ue {
     /// A sender to this task, for routing by SUPI.
     events_tx: mpsc::Sender<UeEvent>,
     /// The TAI the UE reported (in INITIAL UE MESSAGE).
-    tai: Option<(corus_nas::types::PlmnId, u32)>,
+    tai: Option<Location>,
     supi: Option<String>,
     /// The UE's PEI (`imeisv-…` or `imei-…`), once it gave it.
     pei: Option<String>,
@@ -189,7 +198,7 @@ impl Ue {
         ran_ue_ngap_id: u32,
         gnb: mpsc::Sender<N2Out>,
         events: (mpsc::Sender<UeEvent>, mpsc::Receiver<UeEvent>),
-        tai: Option<(corus_nas::types::PlmnId, u32)>,
+        tai: Option<Location>,
     ) -> Self {
         let (events_tx, events) = events;
         Ue {
@@ -223,10 +232,17 @@ impl Ue {
     /// unreachable in CM-IDLE.
     pub(crate) async fn run(mut self, initial_nas: Vec<u8>) {
         let mut outcome = self.register(&initial_nas).await;
+        if outcome.is_ok() {
+            self.register_at_udm();
+        }
         while outcome.is_ok() {
+            self.report_status(true);
             outcome = match self.registered().await {
                 Ok(Leave::Deregistered) => break,
-                Ok(Leave::Idle) => self.idle().await,
+                Ok(Leave::Idle) => {
+                    self.report_status(false);
+                    self.idle().await
+                }
                 Err(abort) => Err(abort),
             };
         }
@@ -241,6 +257,10 @@ impl Ue {
         }
         if let Some(supi) = &self.supi {
             self.amf.remove_supi(supi, &self.events_tx);
+            // Deregistered, unless it registered afresh in another task.
+            if self.amf.ue_by_supi(supi).is_none() {
+                self.amf.events.update(&self.amf.nf_instance_id.to_string(), supi, None);
+            }
         }
         self.release_sessions().await;
         self.delete_am_policy().await;
@@ -248,6 +268,39 @@ impl Ue {
         self.deactivate_sms().await;
         self.amf.remove_ue(self.amf_ue_ngap_id);
         tracing::debug!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, "UE context removed");
+    }
+
+    // ---- Event exposure --------------------------------------------------
+
+    /// Tell event exposure the registered UE's status
+    /// ([`crate::events`]): in CM-CONNECTED or not, and where it is.
+    pub(crate) fn report_status(&self, connected: bool) {
+        let Some(supi) = &self.supi else {
+            return;
+        };
+        let status = crate::events::UeStatus {
+            connected,
+            location: self.tai.clone(),
+            gpsi: self.subscription.as_ref().and_then(|s| s.msisdn.clone()),
+        };
+        self.amf
+            .events
+            .update(&self.amf.nf_instance_id.to_string(), supi, Some(status));
+    }
+
+    /// Register this AMF as the UE's at the UDM (Nudm_UECM), in the
+    /// background: a failure is logged, and the registration stands.
+    fn register_at_udm(&self) {
+        let Some(supi) = self.supi.clone() else {
+            return;
+        };
+        let amf = self.amf.clone();
+        let pei = self.pei.clone();
+        tokio::spawn(async move {
+            if let Err(e) = amf.register_at_udm(&supi, pei.as_deref()).await {
+                tracing::warn!(%supi, error = %e, "UECM registration at the UDM failed");
+            }
+        });
     }
 
     // ---- Registration ----------------------------------------------------
@@ -719,7 +772,9 @@ impl Ue {
     /// or only that one, if the registration area is the current TA.
     fn tai_list(&self) -> TaiList {
         let mut tacs: Vec<u32> = self.amf.config.tacs.clone();
-        if let Some((plmn, current)) = &self.tai
+        if let Some(Location {
+            tai: (plmn, current), ..
+        }) = &self.tai
             && *plmn == self.amf.config.guami.plmn()
             && let Some(at) = tacs.iter().position(|t| t == current)
         {
@@ -780,7 +835,7 @@ impl Ue {
                     self.amf.remove_ue(self.amf_ue_ngap_id);
                     self.connect(r);
                     match self.resume(false).await {
-                        idle::Resumed::Connected => {}
+                        idle::Resumed::Connected => self.report_status(true),
                         idle::Resumed::Idle | idle::Resumed::Updated => return Ok(Leave::Idle),
                         idle::Resumed::Deregistered => return Err(Abort::Gone),
                     }

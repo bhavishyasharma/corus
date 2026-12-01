@@ -1,0 +1,288 @@
+//! Identity data and context data (TS 29.505): what the UDM keeps about a
+//! UE while it is served, rather than what is provisioned.
+//!
+//! - `identity-data`: the SUPI of a GPSI (and the GPSIs of a SUPI), from
+//!   the GPSIs of the access and mobility subscription data.
+//! - `context-data/amf-3gpp-access`: the AMF that registered for the UE
+//!   over 3GPP access (Nudm_UECM).
+//! - `context-data/ee-subscriptions`: the UE's event exposure subscriptions
+//!   (Nudm_EE), each with the subscriptions made for it at AMFs
+//!   (`…/{subsId}/amf-subscriptions`).
+
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use corus_sbi::{Cause, Json, SbiError};
+use corus_sbi_models::{
+    AmfSubscriptionInfo, SubscriptionDataAmf3GppAccessRegistration, SubscriptionDataEeSubscription,
+};
+use corus_subscriber_store::resource::{
+    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_EE_AMF_SUBSCRIPTIONS, CONTEXT_EE_SUBSCRIPTION,
+};
+use corus_subscriber_store::{Key, SubscriberStore};
+use http::{HeaderMap, StatusCode, Uri, header};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::api::BASE_PATH;
+
+pub fn router(store: SubscriberStore) -> Router {
+    let ue = format!("{BASE_PATH}/subscription-data/{{ueId}}");
+    Router::new()
+        .route(&format!("{ue}/identity-data"), get(identity_data))
+        .route(
+            &format!("{ue}/context-data/amf-3gpp-access"),
+            get(get_amf_3gpp).put(put_amf_3gpp),
+        )
+        .route(
+            &format!("{ue}/context-data/ee-subscriptions"),
+            get(list_ee).post(create_ee),
+        )
+        .route(
+            &format!("{ue}/context-data/ee-subscriptions/{{subsId}}"),
+            get(get_ee).put(put_ee).delete(delete_ee),
+        )
+        .route(
+            &format!("{ue}/context-data/ee-subscriptions/{{subsId}}/amf-subscriptions"),
+            get(get_amf_subscriptions)
+                .put(put_amf_subscriptions)
+                .delete(delete_amf_subscriptions),
+        )
+        .with_state(store)
+}
+
+/// Check a body against its model.
+fn check<T: DeserializeOwned>(name: &str, body: &Value) -> Result<(), SbiError> {
+    serde_json::from_value::<T>(body.clone()).map(drop).map_err(|e| {
+        let cause = if e.to_string().starts_with("missing field") {
+            Cause::MandatoryIeMissing
+        } else {
+            Cause::MandatoryIeIncorrect
+        };
+        SbiError::new(cause, format!("{name}: {e}"))
+    })
+}
+
+fn not_found(what: &str, ue_id: &str) -> SbiError {
+    SbiError::new(
+        Cause::Other(StatusCode::NOT_FOUND, "DATA_NOT_FOUND".into()),
+        format!("no {what} for {ue_id}"),
+    )
+}
+
+/// `http://{authority}` of the request, for Location.
+fn origin(headers: &HeaderMap, uri: &Uri) -> String {
+    let authority = uri
+        .authority()
+        .map(ToString::to_string)
+        .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
+        .unwrap_or_default();
+    format!("http://{authority}")
+}
+
+/// `GetIdentityData`: for a GPSI, the SUPI whose subscription lists it; for
+/// a SUPI, its GPSIs.
+async fn identity_data(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+) -> Result<Json<Value>, SbiError> {
+    if ue_id.starts_with("msisdn-") || ue_id.starts_with("extid-") {
+        let supis = store.ue_ids_with_gpsi(&ue_id).await?;
+        if supis.is_empty() {
+            return Err(not_found("identity data", &ue_id));
+        }
+        return Ok(Json(json!({ "supiList": supis, "gpsiList": [ue_id] })));
+    }
+    let am = store
+        .get(&Key::new(&ue_id, AM_DATA))
+        .await?
+        .ok_or_else(|| not_found("identity data", &ue_id))?;
+    let gpsis = am["gpsis"].as_array().cloned().unwrap_or_default();
+    Ok(Json(json!({ "supiList": [ue_id], "gpsiList": gpsis })))
+}
+
+/// `QueryAmfContext3gpp`.
+async fn get_amf_3gpp(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+) -> Result<Json<Value>, SbiError> {
+    store
+        .get(&Key::new(&ue_id, CONTEXT_AMF_3GPP_ACCESS))
+        .await?
+        .map(Json)
+        .ok_or_else(|| not_found("AMF registration", &ue_id))
+}
+
+/// `CreateAmfContext3gpp`: 201 with the registration if there was none,
+/// 204 if it replaced one.
+async fn put_amf_3gpp(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Result<Response, SbiError> {
+    check::<SubscriptionDataAmf3GppAccessRegistration>("Amf3GppAccessRegistration", &body)?;
+    if store
+        .put(&Key::new(&ue_id, CONTEXT_AMF_3GPP_ACCESS), body.clone())
+        .await?
+    {
+        let location = format!(
+            "{}{BASE_PATH}/subscription-data/{ue_id}/context-data/amf-3gpp-access",
+            origin(&headers, &uri)
+        );
+        Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
+    } else {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
+}
+
+/// `Queryeesubscriptions`: the UE's subscriptions, each with its AMF
+/// subscriptions (`EeSubscriptionExt`).
+async fn list_ee(State(store): State<SubscriberStore>, Path(ue_id): Path<String>) -> Result<Json<Value>, SbiError> {
+    let all = store.all(&ue_id).await?;
+    let amf = |id: &str| {
+        all.iter()
+            .find(|(k, _)| k.resource == CONTEXT_EE_AMF_SUBSCRIPTIONS && k.key == id)
+            .map(|(_, v)| v.clone())
+    };
+    let list: Vec<Value> = all
+        .iter()
+        .filter(|(k, _)| k.resource == CONTEXT_EE_SUBSCRIPTION)
+        .map(|(k, v)| {
+            let mut ext = v.clone();
+            if let Some(infos) = amf(&k.key) {
+                ext["amfSubscriptionInfoList"] = infos;
+            }
+            ext
+        })
+        .collect();
+    if list.is_empty() {
+        return Err(not_found("EE subscriptions", &ue_id));
+    }
+    Ok(Json(Value::Array(list)))
+}
+
+/// `CreateEeSubscriptions`: stored under an ID the UDR assigns, which it
+/// also sets as the subscription's `subscriptionId`.
+async fn create_ee(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(mut body): Json<Value>,
+) -> Result<Response, SbiError> {
+    check::<SubscriptionDataEeSubscription>("EeSubscription", &body)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    // The subscription carries its ID, for whoever lists it.
+    body["subscriptionId"] = json!(id);
+    store
+        .put(&Key::new(&ue_id, CONTEXT_EE_SUBSCRIPTION).with_key(&id), body.clone())
+        .await?;
+    let location = format!(
+        "{}{BASE_PATH}/subscription-data/{ue_id}/context-data/ee-subscriptions/{id}",
+        origin(&headers, &uri)
+    );
+    Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
+}
+
+/// `QueryeeSubscription`.
+async fn get_ee(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, id)): Path<(String, String)>,
+) -> Result<Json<Value>, SbiError> {
+    store
+        .get(&Key::new(&ue_id, CONTEXT_EE_SUBSCRIPTION).with_key(&id))
+        .await?
+        .map(Json)
+        .ok_or_else(|| not_found("EE subscription", &ue_id))
+}
+
+/// `UpdateEesubscriptions`: replaces a subscription that exists.
+async fn put_ee(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    check::<SubscriptionDataEeSubscription>("EeSubscription", &body)?;
+    let key = Key::new(&ue_id, CONTEXT_EE_SUBSCRIPTION).with_key(&id);
+    match store.update(&key, |_| Ok(body)).await? {
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+        None => Err(not_found("EE subscription", &ue_id)),
+    }
+}
+
+/// `RemoveeeSubscriptions`, with its AMF subscriptions.
+async fn delete_ee(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, id)): Path<(String, String)>,
+) -> Result<StatusCode, SbiError> {
+    store
+        .delete(&Key::new(&ue_id, CONTEXT_EE_AMF_SUBSCRIPTIONS).with_key(&id))
+        .await?;
+    if store
+        .delete(&Key::new(&ue_id, CONTEXT_EE_SUBSCRIPTION).with_key(&id))
+        .await?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(not_found("EE subscription", &ue_id))
+    }
+}
+
+/// `GetAmfSubscriptionInfo`.
+async fn get_amf_subscriptions(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, id)): Path<(String, String)>,
+) -> Result<Json<Value>, SbiError> {
+    store
+        .get(&Key::new(&ue_id, CONTEXT_EE_AMF_SUBSCRIPTIONS).with_key(&id))
+        .await?
+        .map(Json)
+        .ok_or_else(|| not_found("AMF subscriptions", &ue_id))
+}
+
+/// `CreateAMFSubscriptions`: 201 with them if there were none, else 204.
+/// The EE subscription must exist.
+async fn put_amf_subscriptions(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Result<Response, SbiError> {
+    check::<Vec<AmfSubscriptionInfo>>("AmfSubscriptionInfo", &body)?;
+    if store
+        .get(&Key::new(&ue_id, CONTEXT_EE_SUBSCRIPTION).with_key(&id))
+        .await?
+        .is_none()
+    {
+        return Err(not_found("EE subscription", &ue_id));
+    }
+    let key = Key::new(&ue_id, CONTEXT_EE_AMF_SUBSCRIPTIONS).with_key(&id);
+    if store.put(&key, body.clone()).await? {
+        let location = format!(
+            "{}{BASE_PATH}/subscription-data/{ue_id}/context-data/ee-subscriptions/{id}/amf-subscriptions",
+            origin(&headers, &uri)
+        );
+        Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
+    } else {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
+}
+
+/// `RemoveAmfSubscriptionsInfo`.
+async fn delete_amf_subscriptions(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, id)): Path<(String, String)>,
+) -> Result<StatusCode, SbiError> {
+    if store
+        .delete(&Key::new(&ue_id, CONTEXT_EE_AMF_SUBSCRIPTIONS).with_key(&id))
+        .await?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(not_found("AMF subscriptions", &ue_id))
+    }
+}

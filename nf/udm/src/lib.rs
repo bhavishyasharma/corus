@@ -4,15 +4,19 @@
 //! mobility, SMF selection and session management data ([`sdm`]), and the
 //! `Nudm_UEAuthentication` service ([`ueau`]):
 //! 5G-AKA authentication vectors with SQN management and resynchronisation,
-//! and authentication result recording. SUCIs with the null protection
+//! and authentication result recording; `Nudm_UEContextManagement` for the
+//! AMF of 3GPP access ([`uecm`]); and `Nudm_EventExposure` ([`ee`]), which
+//! takes subscriptions to the serving AMF. SUCIs with the null protection
 //! scheme are resolved ([`suci`]). Subscription data is read from the UDR
 //! configured in [`config::UdrConfig`].
 
 pub mod config;
+pub mod ee;
 pub mod sdm;
 pub mod suci;
 pub mod udr;
 pub mod ueau;
+pub mod uecm;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -38,6 +42,16 @@ pub const SERVICES: &[Service] = &[
         api_version_in_uri: "v2",
         api_full_version: "2.4.2",
     },
+    Service {
+        name: "nudm-uecm",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.2",
+    },
+    Service {
+        name: "nudm-ee",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.1",
+    },
 ];
 
 /// Number of locks that serialise SQN claims per UE (see [`Udm::ue_lock`]).
@@ -48,14 +62,29 @@ const UE_LOCKS: usize = 256;
 pub struct Udm {
     pub config: Config,
     pub udr: UdrClient,
+    /// For the AMFs (event exposure) and the subscribers' callbacks.
+    pub client: SbiClient,
+    /// To find AMFs by NF instance ID.
+    pub nrf: Option<NrfClient>,
+    /// This UDM's NF instance ID.
+    pub nf_instance_id: Uuid,
     ue_locks: Vec<tokio::sync::Mutex<()>>,
 }
 
 impl Udm {
-    pub fn new(config: Config, udr: UdrClient) -> Self {
+    pub fn new(
+        config: Config,
+        udr: UdrClient,
+        client: SbiClient,
+        nrf: Option<NrfClient>,
+        nf_instance_id: Uuid,
+    ) -> Self {
         Udm {
             config,
             udr,
+            client,
+            nrf,
+            nf_instance_id,
             ue_locks: (0..UE_LOCKS).map(|_| tokio::sync::Mutex::new(())).collect(),
         }
     }
@@ -95,14 +124,26 @@ where
         (None, Some(nrf)) => UdrClient::discovered(client.clone(), nrf.clone()),
         (None, None) => anyhow::bail!("configure [udr] api-root or an [nrf] to discover the UDR through"),
     };
-    let registration = config.nrf.as_ref().zip(nrf).map(|(nrf_config, nrf)| {
-        let id = nrf_config.nf_instance_id.unwrap_or_else(Uuid::new_v4);
+    let id = config
+        .nrf
+        .as_ref()
+        .and_then(|n| n.nf_instance_id)
+        .unwrap_or_else(Uuid::new_v4);
+    let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
         Registration::start(nrf, nf_profile(id, "UDM", advertised_addr(nrf_config, local), SERVICES))
     });
 
-    let udm = Arc::new(Udm::new(config, udr));
+    let udm = Arc::new(Udm::new(config, udr, client, nrf, id));
     tracing::info!(addr = %local, "UDM serving SBI");
-    let result = corus_sbi::server::serve(listener, ueau::router(udm.clone()).merge(sdm::router(udm)), shutdown).await;
+    let result = corus_sbi::server::serve(
+        listener,
+        ueau::router(udm.clone())
+            .merge(sdm::router(udm.clone()))
+            .merge(uecm::router(udm.clone()))
+            .merge(ee::router(udm)),
+        shutdown,
+    )
+    .await;
     if let Some(registration) = registration {
         registration.stop().await;
     }

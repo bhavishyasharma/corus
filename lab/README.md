@@ -20,7 +20,7 @@ pinned nightly and `bpf-linker`), made the first time it runs.
 
 `run.sh` sets up two network namespaces (`lab/netns.sh`): `ran`, with the
 gNB and the UE at 10.200.0.2, and `dn`, a data network host at 10.201.0.2.
-The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, CHF, SMSF, 5G-EIR, BSF, UDSF, SCP, SMF,
+The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, CHF, SMSF, 5G-EIR, BSF, UDSF, SCP, NEF, SMF,
 AMF (N2 on 10.200.0.1) and the UPF (N3 on veth-ran, N6 on veth-dn, with its
 XDP programs). The NFs send their SBI requests to each other through the
 SCP (`scp` in each NF's `[nrf]` table); without it they send directly. The UE registers, opens a PDU session, pings 10.201.0.2
@@ -29,6 +29,9 @@ through `uesimtun0` and the UPF, goes to CM-IDLE when the gNB releases it
 again, goes idle again and is paged when the data network host pings it,
 goes idle once more until its T3512 (20 s in `lab/conf/amf.toml`) expires
 and it makes a periodic registration update, pings again, and deregisters.
+Meanwhile an AF (a small Python server) asks the NEF for the UE's location
+before and after it moves to TA 2, and subscribes to its reachability,
+which is reported each time the UE comes back to CM-CONNECTED (`af.log`).
 UERANSIM sends that update with ngKSI "no key available", so the AMF
 authenticates it again (with a new ngKSI) and keeps its sessions. Last, a
 second gNB in TA 2 (10.200.0.3) comes up and the first is stopped: the UE

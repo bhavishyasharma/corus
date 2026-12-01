@@ -19,6 +19,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum.workspace = true
 bitvec.workspace = true
+chrono.workspace = true
 corus-crypto.workspace = true
 corus-nas = { path = "../../crates/nas" }
 corus-ngap = { path = "../../crates/ngap" }
@@ -43,6 +44,7 @@ oxirush-sctp = "0.2.0"
 
 [dev-dependencies]
 corus-ausf = { path = "../ausf" }
+corus-nef = { path = "../nef" }
 corus-nrf = { path = "../nrf" }
 corus-pcf = { path = "../pcf" }
 corus-eir = { path = "../eir" }
@@ -53,3 +55,4 @@ corus-pfcp = { path = "../../crates/pfcp" }
 corus-smf = { path = "../smf" }
 corus-udm = { path = "../udm" }
 corus-udr = { path = "../udr" }
+corus-subscriber-store.workspace = true

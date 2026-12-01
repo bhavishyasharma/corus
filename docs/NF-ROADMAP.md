@@ -20,7 +20,7 @@ When an NF lands, move it to "Done" with the commit, and update
 | 6 | BSF | TS 29.521 | Done |
 | 7 | UDSF | TS 29.598 | Done |
 | 8 | SCP | TS 23.501 §6.2.19, 29.500 | Done |
-| 9 | NEF | TS 23.502 §4.15, 29.522, 29.591 | |
+| 9 | NEF | TS 23.502 §4.15, 29.522, 29.591 | Started |
 | 10 | NSACF | TS 29.536 | |
 | 11 | NSSAAF | TS 29.526 | |
 | 12 | UCMF | TS 29.673, 29.675 | |
@@ -219,6 +219,22 @@ When an NF lands, move it to "Done" with the commit, and update
   and others: northbound APIs for application functions.
 - **Changes elsewhere:** events from the AMF, SMF and UDM; AF requests to
   the PCF.
+- **Done:** monitoring events for AFs (TS 23.502 §4.15.3.2.3) through the
+  T8 MonitoringEvent API (TS 29.122): `LOCATION_REPORTING` (one-time,
+  answered 200 with the report, or continuous) and `UE_REACHABILITY` for
+  data, for one UE by MSISDN or external ID. The NEF subscribes at the UDM
+  (Nudm_EE), which keeps the subscription in the UDR (`context-data/
+  ee-subscriptions`, with its AMF subscriptions) and takes it to the AMF
+  serving the UE, and again to the AMF the UE registers with later. The
+  AMF registers with the UDM as the UE's AMF (Nudm_UECM, kept in the UDR as
+  `context-data/amf-3gpp-access`) and offers Namf_EventExposure: location
+  (TAI and NR cell), reachability, connectivity and registration state,
+  with immediate reports. The UDR resolves a GPSI to its SUPI
+  (`identity-data`). Not yet: Nnef_EventExposure (TS 29.591), PFD
+  management and traffic influence, other monitoring types (loss of
+  connectivity, roaming status, …), groups of UEs, PUT and PATCH of
+  subscriptions, CAPIF for AF authentication, and acting on the UDM's
+  deregistration notifications in the AMF.
 
 ### 12. UCMF: UE radio Capability Management Function
 

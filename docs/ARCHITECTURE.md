@@ -123,8 +123,10 @@ flowchart LR
     BSF
     UDSF
     SCP
+    NEF
     NRF
   end
+  AF["AF"] -- "T8 (TS 29.122)" --> NEF
 ```
 
 All control-plane NFs register with the NRF and discover each other through it.
@@ -134,6 +136,11 @@ discovers its peers at the NRF and names the one it wants in
 `3gpp-Sbi-Target-apiRoot` (Model C). The SCP also takes requests with
 `3gpp-Sbi-Discovery-*` headers instead, discovers the producer itself and
 picks one in turn (Model D). NFs reach the NRF directly.
+
+AFs reach the core through the NEF (T8, TS 29.122). For monitoring events,
+the NEF subscribes at the UDM (Nudm_EE); the UDM takes the subscription to
+the AMF the UE is registered with (from Nudm_UECM), and the AMF reports to
+the NEF, which notifies the AF.
 
 ## Interfaces and protocol crates
 
@@ -293,7 +300,7 @@ corus/
 ├── nf/                     one crate and one binary per network function
 │   │                       (nf/upf/ebpf: the UPF's eBPF programs, outside the workspace)
 │   ├── nrf/  amf/  smf/  upf/  ausf/
-│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/
+│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)
