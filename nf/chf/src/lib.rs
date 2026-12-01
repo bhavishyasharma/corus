@@ -139,6 +139,7 @@ where
         }
         None => None,
     };
+    let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let chf = Arc::new(Chf {
         config,
         nf_instance_id,
@@ -147,7 +148,7 @@ where
         records: Mutex::default(),
         spent: Mutex::default(),
         subscriptions: Mutex::default(),
-        client: SbiClient::new()?,
+        client,
     });
     started(chf.clone());
     tracing::info!(addr = %local, %nf_instance_id, online = chf.config.online.is_some(), "CHF serving SBI");

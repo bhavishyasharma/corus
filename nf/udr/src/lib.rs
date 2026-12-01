@@ -79,11 +79,11 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let local = listener.local_addr()?;
-    let registration = match nrf {
+    let registration = match &nrf {
         Some(nrf_config) => {
             let client = NrfClient::new(SbiClient::new()?, &nrf_config.api_root);
             let id = nrf_config.nf_instance_id.unwrap_or_else(uuid::Uuid::new_v4);
-            let profile = nf_profile(id, "UDR", advertised_addr(&nrf_config, local), SERVICES);
+            let profile = nf_profile(id, "UDR", advertised_addr(nrf_config, local), SERVICES);
             Some(Registration::start(client, profile))
         }
         None => None,
@@ -91,7 +91,7 @@ where
     let udr = Arc::new(Udr {
         store: store.clone(),
         subscriptions: Default::default(),
-        client: SbiClient::new()?,
+        client: SbiClient::for_nf(nrf.as_ref())?,
     });
     let changes = store.changes().await.context("following the store's changes")?;
     let notifier = tokio::spawn(subscriptions::notify_changes(udr.clone(), changes));

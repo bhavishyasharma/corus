@@ -58,6 +58,7 @@ impl Core {
             api_root: nrf_root.clone(),
             nf_instance_id: None,
             advertise: None,
+            scp: None,
         };
 
         let store = SubscriberStore::memory();

@@ -7,6 +7,7 @@ bind = "127.0.0.1:7785"
 
 [nrf]
 api-root = "http://127.0.0.1:7777"
+scp = "http://127.0.0.1:7790"
 
 # Online charging with small grants, so the lab's pings use up several and
 # the SMF renews them through the UPF.

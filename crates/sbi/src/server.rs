@@ -23,6 +23,15 @@ where
     let router = router
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed);
+    serve_as_is(listener, router, shutdown).await
+}
+
+/// [`serve`], with `router`'s own fallback: for a proxy (the SCP), which
+/// takes every path.
+pub async fn serve_as_is<F>(listener: TcpListener, router: Router, shutdown: F) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     // Without TCP_NODELAY, small HTTP/2 frames wait on Nagle's algorithm
     // and the peer's delayed ACK: some 40 ms a request.
     let listener = listener.tap_io(|tcp| {

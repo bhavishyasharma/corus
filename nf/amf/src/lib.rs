@@ -127,7 +127,7 @@ impl Amf {
             .map(|s| s.s_nssai())
             .collect::<anyhow::Result<_>>()?;
         let algorithms = ue::security::algorithms(&config.security)?;
-        let client = SbiClient::new()?;
+        let client = SbiClient::for_nf(config.nrf.as_ref())?;
         let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
         anyhow::ensure!(
             config.ausf.api_root.is_some() || nrf.is_some(),

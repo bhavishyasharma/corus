@@ -17,7 +17,13 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 pub struct SbiClient {
     http: reqwest::Client,
+    /// An SCP's apiRoot, to send requests through (Model C).
+    scp: Option<String>,
 }
+
+/// Names the target of a request sent to an SCP: its apiRoot (TS 29.500
+/// §5.2.3.2.4).
+pub const TARGET_API_ROOT: &str = "3gpp-sbi-target-apiroot";
 
 /// A successful response: status, headers, and the decoded body if there was one.
 #[derive(Debug)]
@@ -54,7 +60,56 @@ impl SbiClient {
             .http2_prior_knowledge()
             .timeout(timeout)
             .build()?;
-        Ok(SbiClient { http })
+        Ok(SbiClient { http, scp: None })
+    }
+
+    /// The client an NF uses for its SBI requests: through the SCP if its
+    /// NRF configuration names one.
+    pub fn for_nf(nrf: Option<&crate::nrf::NrfConfig>) -> Result<Self, ClientError> {
+        Ok(Self::new()?.with_scp(nrf.and_then(|n| n.scp.as_deref())))
+    }
+
+    /// Send requests through the SCP at `scp` (its apiRoot), or directly.
+    pub fn with_scp(mut self, scp: Option<&str>) -> Self {
+        self.scp = scp.map(|s| s.trim_end_matches('/').to_string());
+        self
+    }
+
+    /// This client, sending directly (sharing its connections).
+    pub fn direct(&self) -> Self {
+        SbiClient {
+            http: self.http.clone(),
+            scp: None,
+        }
+    }
+
+    /// The SCP requests go through, if any.
+    pub fn scp(&self) -> Option<&str> {
+        self.scp.as_deref()
+    }
+
+    /// A request to `url`: directly, or to the SCP with the target's
+    /// apiRoot in `3gpp-Sbi-Target-apiRoot` and its path and query kept.
+    fn request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
+        if let Some(scp) = &self.scp
+            && let Ok(target) = reqwest::Url::parse(url)
+            && let Some(host) = target.host_str()
+        {
+            let root = match target.port() {
+                Some(port) => format!("{}://{host}:{port}", target.scheme()),
+                None => format!("{}://{host}", target.scheme()),
+            };
+            let mut path = target.path().to_string();
+            if let Some(query) = target.query() {
+                path.push('?');
+                path.push_str(query);
+            }
+            return self
+                .http
+                .request(method, format!("{scp}{path}"))
+                .header(TARGET_API_ROOT, root);
+        }
+        self.http.request(method, url)
     }
 
     pub async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<SbiResponse<T>, ClientError> {
@@ -101,7 +156,7 @@ impl SbiClient {
         parts: &[Part],
     ) -> Result<SbiResponse<Multipart<T>>, ClientError> {
         let json = serde_json::to_vec(json).expect("SBI request bodies serialize");
-        let request = self.http.request(method, url);
+        let request = self.request(method, url);
         let request = if parts.is_empty() {
             request.header(header::CONTENT_TYPE, APPLICATION_JSON).body(json)
         } else {
@@ -157,7 +212,7 @@ impl SbiClient {
         body: Option<(&str, Vec<u8>)>,
         headers: &[(header::HeaderName, String)],
     ) -> Result<(StatusCode, HeaderMap, Vec<u8>), ClientError> {
-        let mut request = self.http.request(method, url);
+        let mut request = self.request(method, url);
         for (name, value) in headers {
             request = request.header(name, value);
         }
@@ -176,7 +231,7 @@ impl SbiClient {
         url: &str,
         body: Option<(&str, &B)>,
     ) -> Result<SbiResponse<T>, ClientError> {
-        let mut request = self.http.request(method, url);
+        let mut request = self.request(method, url);
         if let Some((content_type, body)) = body {
             let bytes = serde_json::to_vec(body).expect("SBI request bodies serialize");
             request = request.header(header::CONTENT_TYPE, content_type).body(bytes);

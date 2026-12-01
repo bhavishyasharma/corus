@@ -122,14 +122,18 @@ flowchart LR
     EIR["5G-EIR"]
     BSF
     UDSF
+    SCP
     NRF
   end
 ```
 
 All control-plane NFs register with the NRF and discover each other through it.
-Indirect communication through an SCP is out of scope for milestone 1, but the
-SBI client goes through one discovery and routing layer so an SCP can be added
-there later.
+With an SCP (`scp` in an NF's `[nrf]` table), the NF's requests to other NFs
+go through it (indirect communication, TS 23.501 §7.1.1): the NF still
+discovers its peers at the NRF and names the one it wants in
+`3gpp-Sbi-Target-apiRoot` (Model C). The SCP also takes requests with
+`3gpp-Sbi-Discovery-*` headers instead, discovers the producer itself and
+picks one in turn (Model D). NFs reach the NRF directly.
 
 ## Interfaces and protocol crates
 
@@ -289,7 +293,7 @@ corus/
 ├── nf/                     one crate and one binary per network function
 │   │                       (nf/upf/ebpf: the UPF's eBPF programs, outside the workspace)
 │   ├── nrf/  amf/  smf/  upf/  ausf/
-│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/
+│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)

@@ -1,0 +1,7 @@
+# The lab's SCP: every NF sends its SBI requests through it (Model C; see
+# `scp` in each NF's [nrf] table).
+[sbi]
+bind = "127.0.0.1:7790"
+
+[nrf]
+api-root = "http://127.0.0.1:7777"

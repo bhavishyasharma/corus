@@ -622,7 +622,7 @@ where
         .as_ref()
         .and_then(|n| n.nf_instance_id)
         .unwrap_or_else(uuid::Uuid::new_v4);
-    let client = SbiClient::new()?;
+    let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let registration = config.nrf.as_ref().map(|nrf_config| {
         let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
         let profile = nf_profile(nf_instance_id, "UDSF", advertised_addr(nrf_config, local), SERVICES);

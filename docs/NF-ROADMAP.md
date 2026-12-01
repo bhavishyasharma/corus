@@ -19,7 +19,7 @@ When an NF lands, move it to "Done" with the commit, and update
 | 5 | 5G-EIR | TS 29.511 | Done |
 | 6 | BSF | TS 29.521 | Done |
 | 7 | UDSF | TS 29.598 | Done |
-| 8 | SCP | TS 23.501 §6.2.19, 29.500 | |
+| 8 | SCP | TS 23.501 §6.2.19, 29.500 | Done |
 | 9 | NEF | TS 23.502 §4.15, 29.522, 29.591 | |
 | 10 | NSACF | TS 29.536 | |
 | 11 | NSSAAF | TS 29.526 | |
@@ -232,6 +232,16 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Role:** routes SBI requests between NFs (indirect communication),
   with discovery on their behalf.
 - **Changes elsewhere:** the SBI client can send through an SCP.
+- **Done:** corus-scp forwards SBI requests: to the producer the consumer
+  names (`3gpp-Sbi-Target-apiRoot`, Model C), or to one it discovers at the
+  NRF from `3gpp-Sbi-Discovery-*` headers (Model D: by priority, in turn,
+  the next if one cannot be reached; `3gpp-Sbi-Producer-Id` in the answer).
+  It adds itself to `Via` and passes the rest, and the answer, through; an
+  unreachable producer is 504 TARGET_NF_NOT_REACHABLE. Every NF's SBI
+  client sends through the SCP named in its `[nrf]` table (Model C); the
+  NRF is reached directly. The lab routes all NFs through it. Not yet:
+  Model D from the NFs' own clients, TLS, OAuth2 token handling at the
+  SCP, and Nscp_EventExposure.
 
 ### 17. SEPP: Security Edge Protection Proxy
 

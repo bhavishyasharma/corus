@@ -767,6 +767,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-scp"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "corus-bsf",
+ "corus-eir",
+ "corus-nrf",
+ "corus-sbi",
+ "corus-sbi-models",
+ "http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "corus-smf"
 version = "0.0.0"
 dependencies = [

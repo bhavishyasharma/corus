@@ -88,7 +88,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let local = listener.local_addr()?;
-    let client = SbiClient::new()?;
+    let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let udr = match (&config.udr.api_root, &nrf) {
         (Some(root), _) => UdrClient::fixed(client.clone(), root),

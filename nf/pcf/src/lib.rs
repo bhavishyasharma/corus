@@ -127,7 +127,7 @@ where
 {
     config.validate()?;
     let local = listener.local_addr()?;
-    let client = SbiClient::new()?;
+    let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let nf_instance_id = config
         .nrf
         .as_ref()

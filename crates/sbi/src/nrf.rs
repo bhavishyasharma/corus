@@ -27,6 +27,11 @@ pub struct NrfConfig {
     /// The IP address other NFs reach this NF at. Defaults to the SBI bind
     /// address, or 127.0.0.1 if that is unspecified (0.0.0.0).
     pub advertise: Option<IpAddr>,
+    /// An SCP's apiRoot: this NF's requests to other NFs then go through it
+    /// (indirect communication, TS 23.501 §7.1.1, Model C). The NRF is
+    /// still reached directly.
+    #[serde(default)]
+    pub scp: Option<String>,
 }
 
 /// One service this NF offers, for its profile.
@@ -87,7 +92,8 @@ pub struct NrfClient {
 impl NrfClient {
     pub fn new(client: SbiClient, api_root: &str) -> Self {
         NrfClient {
-            client,
+            // The NRF directly, not through an SCP.
+            client: client.direct(),
             api_root: api_root.trim_end_matches('/').to_string(),
             cache: Arc::default(),
         }
@@ -307,6 +313,7 @@ mod tests {
             api_root: String::new(),
             nf_instance_id: None,
             advertise: None,
+            scp: None,
         };
         assert_eq!(
             advertised_addr(&config, "0.0.0.0:80".parse().unwrap()).to_string(),

@@ -20,9 +20,10 @@ pinned nightly and `bpf-linker`), made the first time it runs.
 
 `run.sh` sets up two network namespaces (`lab/netns.sh`): `ran`, with the
 gNB and the UE at 10.200.0.2, and `dn`, a data network host at 10.201.0.2.
-The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, CHF, SMSF, 5G-EIR, BSF, UDSF, SMF,
+The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, CHF, SMSF, 5G-EIR, BSF, UDSF, SCP, SMF,
 AMF (N2 on 10.200.0.1) and the UPF (N3 on veth-ran, N6 on veth-dn, with its
-XDP programs). The UE registers, opens a PDU session, pings 10.201.0.2
+XDP programs). The NFs send their SBI requests to each other through the
+SCP (`scp` in each NF's `[nrf]` table); without it they send directly. The UE registers, opens a PDU session, pings 10.201.0.2
 through `uesimtun0` and the UPF, goes to CM-IDLE when the gNB releases it
 (`nr-cli ... ue-release`), comes back with a Service Request when it pings
 again, goes idle again and is paged when the data network host pings it,

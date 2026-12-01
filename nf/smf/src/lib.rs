@@ -131,7 +131,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         .collect::<anyhow::Result<Vec<_>>>()?;
     anyhow::ensure!(!dnns.is_empty(), "configure at least one DNN");
     let n4 = N4::start(config.n4.bind, config.upf.n4).await?;
-    let client = SbiClient::new()?;
+    let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let nf_instance_id = config
         .nrf

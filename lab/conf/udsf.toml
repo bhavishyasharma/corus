@@ -4,6 +4,7 @@ bind = "127.0.0.1:7789"
 
 [nrf]
 api-root = "http://127.0.0.1:7777"
+scp = "http://127.0.0.1:7790"
 
 # Records in the lab's PostgreSQL, beside the UDR's data (schema `udsf`).
 [store]
