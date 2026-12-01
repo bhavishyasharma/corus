@@ -10,9 +10,11 @@
 //! it for the SMF. When the PDU session ends, the PCF tells the NEF, which
 //! tells the AF (`SESSION_TERMINATION`) and drops the subscription.
 //!
+//! The AF changes its flows or QoS reference with PUT, or with a JSON Merge
+//! Patch (PATCH); the NEF patches the application session at the PCF.
+//!
 //! Not yet: IPv6 and MAC addresses, alternative QoS, usage thresholds, QoS
-//! monitoring, events other than `SESSION_TERMINATION`, and updates (PUT,
-//! PATCH).
+//! monitoring, and events other than `SESSION_TERMINATION`.
 
 use std::sync::Arc;
 
@@ -21,8 +23,8 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use corus_sbi::client::ClientError;
-use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::AsSessionWithQoSSubscription;
+use corus_sbi::{Cause, Json, SbiError, apply_merge_patch, without_nulls};
+use corus_sbi_models::{AsSessionWithQoSSubscription, AsSessionWithQoSSubscriptionPatch};
 use http::{StatusCode, header};
 use serde_json::{Value, json};
 
@@ -49,7 +51,7 @@ pub fn router(nef: Arc<Nef>) -> Router {
         )
         .route(
             &format!("{BASE_PATH}/{{scsAsId}}/subscriptions/{{subscriptionId}}"),
-            get(read).delete(remove),
+            get(read).put(replace).patch(modify).delete(remove),
         )
         .route(
             &format!("{CALLBACK_PATH}/{{subscriptionId}}/terminate"),
@@ -179,12 +181,16 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `CreateASSessionWithQoSSubscription` (TS 29.122 §5.14.3.1).
-async fn create(
-    State(nef): State<Arc<Nef>>,
-    Path(scs_as_id): Path<String>,
-    Json(mut body): Json<Value>,
-) -> Result<Response, SbiError> {
+/// What a subscription asks for, checked.
+struct Checked {
+    ipv4: String,
+    qos_reference: String,
+    /// The flows as media subcomponents, by flow ID.
+    subcomponents: serde_json::Map<String, Value>,
+}
+
+/// Check an `AsSessionWithQoSSubscription`: what corus can do, for whom.
+fn check(body: &Value) -> Result<Checked, SbiError> {
     serde_json::from_value::<AsSessionWithQoSSubscription>(body.clone()).map_err(|e| {
         let cause = if e.to_string().starts_with("missing field") {
             Cause::MandatoryIeMissing
@@ -221,6 +227,24 @@ async fn create(
         }
         subcomponents.insert(n.to_string(), json!({ "fNum": n, "fDescs": descriptions }));
     }
+    Ok(Checked {
+        ipv4,
+        qos_reference,
+        subcomponents,
+    })
+}
+
+/// `CreateASSessionWithQoSSubscription` (TS 29.122 §5.14.3.1).
+async fn create(
+    State(nef): State<Arc<Nef>>,
+    Path(scs_as_id): Path<String>,
+    Json(mut body): Json<Value>,
+) -> Result<Response, SbiError> {
+    let Checked {
+        ipv4,
+        qos_reference,
+        subcomponents,
+    } = check(&body)?;
     let dnn = body["dnn"].as_str().map(str::to_string);
     let pcf = pcf_for(&nef, &ipv4, dnn.as_deref())
         .await?
@@ -278,6 +302,87 @@ async fn create(
     Ok((StatusCode::CREATED, [(header::LOCATION, self_link)], Json(body)).into_response())
 }
 
+/// Change a subscription to `body`: the same UE, other flows or another QoS
+/// reference. The application session at the PCF follows (a JSON Merge
+/// Patch of its media component, the flows it no longer has set to `null`).
+async fn change(nef: &Nef, scs_as_id: &str, id: &str, mut body: Value) -> Result<Json<Value>, SbiError> {
+    let current = nef
+        .as_sessions()
+        .get(id)
+        .filter(|s| s.scs_as_id == scs_as_id)
+        .cloned()
+        .ok_or_else(|| not_found(id))?;
+    let checked = check(&body)?;
+    if Some(checked.ipv4.as_str()) != current.body["ueIpv4Addr"].as_str() {
+        return Err(invalid(
+            "/ueIpv4Addr",
+            "the UE cannot change; make another subscription",
+        ));
+    }
+    let mut subcomponents = checked.subcomponents;
+    for (old, _) in current.body["flowInfo"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some((f["flowId"].as_u64()?.to_string(), ())))
+    {
+        subcomponents.entry(old).or_insert(Value::Null);
+    }
+    let patch = json!({
+        "ascReqData": {
+            "medComponents": {
+                "1": { "medCompN": 1, "qosReference": checked.qos_reference, "medSubComps": subcomponents },
+            },
+        },
+    });
+    match nef.client.merge_patch::<_, Value>(&current.app_session, &patch).await {
+        Ok(_) => {}
+        Err(ClientError::Problem(p)) if p.status.is_client_error() || p.status == StatusCode::INTERNAL_SERVER_ERROR => {
+            return Err(p);
+        }
+        Err(e) => return Err(system_failure("the PCF request", e)),
+    }
+    body["self"] = current.body["self"].clone();
+    match nef.as_sessions().get_mut(id) {
+        Some(s) => s.body = body.clone(),
+        None => return Err(not_found(id)),
+    }
+    tracing::info!(subscription = %id, %scs_as_id, qos_reference = %checked.qos_reference, "AS session with QoS changed");
+    Ok(Json(body))
+}
+
+/// `UpdateIndASSessionWithQoSSubscription` (PUT).
+async fn replace(
+    State(nef): State<Arc<Nef>>,
+    Path((scs_as_id, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, SbiError> {
+    change(&nef, &scs_as_id, &id, body).await
+}
+
+/// `ModifyIndASSessionWithQoSSubscription` (PATCH, an
+/// `AsSessionWithQoSSubscriptionPatch` merge patch).
+async fn modify(
+    State(nef): State<Arc<Nef>>,
+    Path((scs_as_id, id)): Path<(String, String)>,
+    Json(patch): Json<Value>,
+) -> Result<Json<Value>, SbiError> {
+    serde_json::from_value::<AsSessionWithQoSSubscriptionPatch>(without_nulls(&patch)).map_err(|e| {
+        SbiError::new(
+            Cause::MandatoryIeIncorrect,
+            format!("AsSessionWithQoSSubscriptionPatch: {e}"),
+        )
+    })?;
+    let current = nef
+        .as_sessions()
+        .get(&id)
+        .filter(|s| s.scs_as_id == scs_as_id)
+        .map(|s| s.body.clone())
+        .ok_or_else(|| not_found(&id))?;
+    let body: Value = apply_merge_patch(&current, &patch)?;
+    change(&nef, &scs_as_id, &id, body).await
+}
+
 /// The PCF ended the application session (`TerminationInfo`): the PDU
 /// session is gone. Tell the AF, and drop the subscription.
 async fn terminate(
@@ -297,14 +402,7 @@ async fn terminate(
         "eventReports": [{ "event": "SESSION_TERMINATION" }],
     });
     let destination = session.body["notificationDestination"].as_str().unwrap_or_default();
-    let sent = nef
-        .af_client
-        .post(destination)
-        .json(&notification)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status);
-    match sent {
+    match nef.notify_af(destination, &notification).await {
         Ok(_) => tracing::info!(subscription = %id, cause = %info["termCause"], "AS session with QoS terminated"),
         Err(e) => tracing::warn!(subscription = %id, error = %e, "notifying the AF failed"),
     }

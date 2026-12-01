@@ -68,8 +68,10 @@ async fn qos_for_an_af() {
     let (l, pcf) = listener().await;
     let config = corus_pcf::Config::from_toml(&format!(
         "[bsf]\napi-root = \"{bsf}\"\n\n[[qos-references]]\nname = \"video\"\n5qi = 2\n\
+         precedence = 7\n\
          max-bitrate-uplink = \"1 Mbps\"\nmax-bitrate-downlink = \"10 Mbps\"\n\
-         guaranteed-bitrate-uplink = \"1 Mbps\"\nguaranteed-bitrate-downlink = \"5 Mbps\""
+         guaranteed-bitrate-uplink = \"1 Mbps\"\nguaranteed-bitrate-downlink = \"5 Mbps\"\n\n\
+         [[qos-references]]\nname = \"bulk\"\n5qi = 9"
     ))
     .unwrap();
     let (started, state) = oneshot::channel();
@@ -156,6 +158,44 @@ async fn qos_for_an_af() {
     assert_eq!(qos["5qi"], 2);
     assert_eq!(qos["gbrDl"], "5 Mbps");
     let rule_id = rule_id.clone();
+
+    // The AF changes it: another QoS reference and another flow (merge
+    // patch), then back (PUT). The PCF changes the rule in place.
+    const OTHER: &str = "permit out 6 from 10.201.0.2 443 to 10.45.0.2";
+    let patch = json!({ "qosReference": "bulk", "flowInfo": [{ "flowId": 2, "flowDescriptions": [OTHER] }] });
+    let changed = c.merge_patch::<_, Value>(&link, &patch).await.unwrap();
+    assert_eq!(changed.status, StatusCode::OK);
+    assert_eq!(changed.body.unwrap()["qosReference"], "bulk");
+    let (_, update) = next(&mut smf_rx).await;
+    let decision = &update["smPolicyDecision"];
+    let rule = &decision["pccRules"][&rule_id];
+    assert_eq!(
+        rule["flowInfos"],
+        json!([{ "flowDescription": OTHER, "flowDirection": "BIDIRECTIONAL" }])
+    );
+    assert_eq!(decision["qosDecs"][rule["refQosData"][0].as_str().unwrap()]["5qi"], 9);
+    // Not to a QoS reference the PCF does not know, nor another UE.
+    assert_eq!(
+        problem(
+            c.merge_patch::<_, Value>(&link, &json!({ "qosReference": "gold-plated" }))
+                .await
+        )
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        c.get::<Value>(&link).await.unwrap().body.unwrap()["qosReference"],
+        "bulk"
+    );
+    assert_eq!(
+        problem(c.put::<_, Value>(&link, &elsewhere).await).0,
+        StatusCode::BAD_REQUEST
+    );
+    let put = c.put::<_, Value>(&link, &request).await.unwrap();
+    assert_eq!(put.body.unwrap()["self"], link.as_str());
+    let (_, update) = next(&mut smf_rx).await;
+    let rule = &update["smPolicyDecision"]["pccRules"][&rule_id];
+    assert_eq!(rule["flowInfos"][0]["flowDescription"], FLOW);
 
     // The AF reads and ends it: the rule goes.
     let read = c.get::<Value>(&link).await.unwrap().body.unwrap();

@@ -221,8 +221,10 @@ When an NF lands, move it to "Done" with the commit, and update
   the PCF.
 - **Done:** monitoring events for AFs (TS 23.502 §4.15.3.2.3) through the
   T8 MonitoringEvent API (TS 29.122): `LOCATION_REPORTING` (one-time,
-  answered 200 with the report, or continuous) and `UE_REACHABILITY` for
-  data, for one UE by MSISDN or external ID. The NEF subscribes at the UDM
+  answered 200 with the report, or continuous), `UE_REACHABILITY` for
+  data and `LOSS_OF_CONNECTIVITY` (on deregistration, or when the mobile
+  reachable timer expires), for one UE by MSISDN or external ID; changed
+  with PUT or a JSON Patch. The NEF subscribes at the UDM
   (Nudm_EE), which keeps the subscription in the UDR (`context-data/
   ee-subscriptions`, with its AMF subscriptions) and takes it to the AMF
   serving the UE, and again to the AMF the UE registers with later. The
@@ -235,13 +237,13 @@ When an NF lands, move it to "Done" with the commit, and update
   the BSF and creates an application session context there
   (Npcf_PolicyAuthorization, TS 29.514, new in the PCF), whose QoS
   reference (`[[qos-references]]` in the PCF) and flows become a PCC rule
-  for the SMF; the AF is told when the PDU session ends. Not yet:
-  Nnef_EventExposure (TS 29.591), PFD management and traffic influence,
-  IPv6 and MAC addresses, alternative QoS and QoS monitoring, other
-  monitoring types (loss of
-  connectivity, roaming status, …), groups of UEs, PUT and PATCH of
-  subscriptions, CAPIF for AF authentication, and acting on the UDM's
-  deregistration notifications in the AMF.
+  for the SMF; the AF changes it with PUT or a merge patch (PATCH of the
+  application session at the PCF), and is told when the PDU session ends.
+  Not yet: Nnef_EventExposure (TS 29.591), PFD management and traffic
+  influence, IPv6 UE addresses (once the SMF has IPv6 sessions) and MAC
+  addresses, alternative QoS and QoS monitoring, other monitoring types
+  (roaming status, …), groups of UEs, CAPIF for AF authentication, and
+  acting on the UDM's deregistration notifications in the AMF.
 
 ### 12. UCMF: UE radio Capability Management Function
 

@@ -189,6 +189,8 @@ pub(crate) struct Ue {
     pending_nas: Vec<u8>,
     /// A reconnection that arrived while a release was under way.
     stashed: Option<Reconnect>,
+    /// The UE's mobile reachable timer expired (for event exposure).
+    implicitly_deregistered: bool,
 }
 
 impl Ue {
@@ -225,6 +227,7 @@ impl Ue {
             smsf: None,
             pending_nas: Vec::new(),
             stashed: None,
+            implicitly_deregistered: false,
         }
     }
 
@@ -259,7 +262,14 @@ impl Ue {
             self.amf.remove_supi(supi, &self.events_tx);
             // Deregistered, unless it registered afresh in another task.
             if self.amf.ue_by_supi(supi).is_none() {
-                self.amf.events.update(&self.amf.nf_instance_id.to_string(), supi, None);
+                let reason = if self.implicitly_deregistered {
+                    "MAX_DETECTION_TIME_EXPIRED"
+                } else {
+                    "DEREGISTERED"
+                };
+                self.amf
+                    .events
+                    .deregistered(&self.amf.nf_instance_id.to_string(), supi, reason);
             }
         }
         self.release_sessions().await;
@@ -285,7 +295,7 @@ impl Ue {
         };
         self.amf
             .events
-            .update(&self.amf.nf_instance_id.to_string(), supi, Some(status));
+            .update(&self.amf.nf_instance_id.to_string(), supi, status);
     }
 
     /// Register this AMF as the UE's at the UDM (Nudm_UECM), in the

@@ -10,9 +10,12 @@
 //! to the SMF; deleting the context takes them away. When the PDU session
 //! ends, the PCF tells the AF (`{notifUri}/terminate`, `TerminationInfo`).
 //!
+//! The AF changes the context with a JSON Merge Patch (PATCH), such as other
+//! flows or another QoS reference; its PCC rules follow.
+//!
 //! Application session contexts are kept in memory. Not yet: IPv6 and MAC
 //! addresses, bandwidth from `marBwUl`/`marBwDl` without a QoS reference,
-//! updates (PATCH), event subscriptions, and media types.
+//! event subscriptions, and media types.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,8 +24,8 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::AppSessionContext;
+use corus_sbi::{Cause, Json, SbiError, apply_merge_patch, without_nulls};
+use corus_sbi_models::{AppSessionContext, AppSessionContextUpdateDataPatch};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
@@ -59,7 +62,10 @@ impl AppSessions {
 pub fn router(pcf: Arc<Pcf>) -> Router {
     Router::new()
         .route(&format!("{BASE_PATH}/app-sessions"), post(create))
-        .route(&format!("{BASE_PATH}/app-sessions/{{appSessionId}}"), get(read))
+        .route(
+            &format!("{BASE_PATH}/app-sessions/{{appSessionId}}"),
+            get(read).patch(modify),
+        )
         .route(
             &format!("{BASE_PATH}/app-sessions/{{appSessionId}}/delete"),
             post(delete),
@@ -194,6 +200,42 @@ async fn read(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<Jso
         .get(&id)
         .map(|s| Json(s.context.clone()))
         .ok_or_else(|| not_found(&id))
+}
+
+/// `PATCH /app-sessions/{id}` (§4.2.3): an `AppSessionContextUpdateDataPatch`,
+/// a JSON Merge Patch of the request data, such as new media components;
+/// the session's PCC rules follow. 200 with the context.
+async fn modify(
+    State(pcf): State<Arc<Pcf>>,
+    Path(id): Path<String>,
+    Json(patch): Json<Value>,
+) -> Result<Json<Value>, SbiError> {
+    serde_json::from_value::<AppSessionContextUpdateDataPatch>(without_nulls(&patch))
+        .map_err(|e| crate::invalid("AppSessionContextUpdateDataPatch", &e))?;
+    let (current, sm_policy) = pcf
+        .app_sessions
+        .lock()
+        .get(&id)
+        .map(|s| (s.context.clone(), s.sm_policy.clone()))
+        .ok_or_else(|| not_found(&id))?;
+    let mut context = current;
+    if let Some(update) = patch.get("ascReqData") {
+        context["ascReqData"] = apply_merge_patch(&context["ascReqData"], update)?;
+    }
+    serde_json::from_value::<AppSessionContext>(context.clone())
+        .map_err(|e| crate::invalid("AppSessionContext", &e))?;
+    let rules = rules(&pcf, &id, &context["ascReqData"])?;
+    match pcf.app_sessions.lock().get_mut(&id) {
+        Some(s) => s.context = context.clone(),
+        None => return Err(not_found(&id)),
+    }
+    tracing::info!(
+        app_session = %id,
+        rules = ?rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        "application session modified"
+    );
+    crate::smpolicy::set_af_rules(&pcf, &sm_policy, &id, Some(rules)).await;
+    Ok(Json(context))
 }
 
 /// `POST /app-sessions/{id}/delete` (§4.2.4): its PCC rules go.

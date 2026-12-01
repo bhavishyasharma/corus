@@ -216,3 +216,83 @@ async fn location_reporting_while_registered() {
         Err(ClientError::Problem(p)) if p.status == StatusCode::BAD_REQUEST
     ));
 }
+
+#[tokio::test]
+async fn loss_of_connectivity_and_changes() {
+    use corus_nas::gmm::{GmmBody, GmmMessage, iei};
+    use corus_nas::security::header_type;
+    use corus_nas::types::{MobileIdentity, Ngksi};
+
+    let mut core = Core::start("000000000000", 6).await;
+    let mut x = exposure(&mut core).await;
+    let af = SbiClient::new().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+
+    // Subscribed to reachability, then changed (PATCH, a JSON Patch) to
+    // location reporting: the answer has the current location.
+    let reachability = json!({
+        "msisdn": MSISDN,
+        "notificationDestination": x.af,
+        "monitoringType": "UE_REACHABILITY",
+        "maximumNumberOfReports": 5,
+    });
+    let created = af.post::<_, Value>(&x.subscriptions(), &reachability).await.unwrap();
+    let link = created.headers[http::header::LOCATION].to_str().unwrap().to_string();
+    let patch = json!([{ "op": "replace", "path": "/monitoringType", "value": "LOCATION_REPORTING" }]);
+    let changed = af.patch::<_, Value>(&link, &patch).await.unwrap();
+    assert_eq!(changed.status, StatusCode::OK);
+    let body = changed.body.unwrap();
+    assert_eq!(body["self"], link.as_str());
+    assert_eq!(
+        body["monitoringEventReports"][0]["locationInfo"]["trackingAreaId"],
+        "000001"
+    );
+    // A change to what corus cannot monitor is refused, and the
+    // subscription stays as it was.
+    let bad = json!([{ "op": "replace", "path": "/monitoringType", "value": "ROAMING_STATUS" }]);
+    assert!(matches!(
+        af.patch::<_, Value>(&link, &bad).await,
+        Err(ClientError::Problem(p)) if p.status == StatusCode::BAD_REQUEST
+    ));
+    assert_eq!(
+        af.get::<Value>(&link).await.unwrap().body.unwrap()["monitoringType"],
+        "LOCATION_REPORTING"
+    );
+
+    // Replaced (PUT) with loss of connectivity: nothing to report yet.
+    let loss = json!({
+        "msisdn": MSISDN,
+        "notificationDestination": x.af,
+        "monitoringType": "LOSS_OF_CONNECTIVITY",
+        "maximumNumberOfReports": 1,
+    });
+    let replaced = af.put::<_, Value>(&link, &loss).await.unwrap();
+    assert_eq!(replaced.status, StatusCode::OK);
+    assert!(replaced.body.unwrap()["monitoringEventReports"].is_null());
+    assert_eq!(x.nef_state.subscription_count(), 1);
+
+    // The UE deregisters: the AF is told, and the subscription is done.
+    let request = GmmMessage::new(GmmBody::DeregistrationRequestUeOriginating {
+        deregistration_type: 0x01,
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        mobile_identity: MobileIdentity::Guti(guti),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &request);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    gnb.downlink().await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    let notification = x.next().await;
+    assert_eq!(notification["subscription"], link.as_str());
+    assert_eq!(notification["cancelInd"], true);
+    let report = &notification["monitoringEventReports"][0];
+    assert_eq!(report["monitoringType"], "LOSS_OF_CONNECTIVITY");
+    assert_eq!(report["lossOfConnectReason"], 6, "detached");
+    assert_eq!(x.nef_state.subscription_count(), 0);
+}

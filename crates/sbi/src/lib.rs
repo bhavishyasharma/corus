@@ -24,7 +24,7 @@ pub mod server;
 
 pub use error::{Cause, SbiError};
 pub use json::{Json, parse_json};
-pub use patch::apply_patch;
+pub use patch::{apply_merge_patch, apply_patch, without_nulls};
 
 /// Media type of JSON bodies (TS 29.500 §5.4).
 pub const APPLICATION_JSON: &str = "application/json";
@@ -32,3 +32,5 @@ pub const APPLICATION_JSON: &str = "application/json";
 pub const APPLICATION_PROBLEM_JSON: &str = "application/problem+json";
 /// Media type of JSON Patch request bodies (RFC 6902).
 pub const APPLICATION_JSON_PATCH: &str = "application/json-patch+json";
+/// Media type of JSON Merge Patch request bodies (RFC 7396).
+pub const APPLICATION_MERGE_PATCH: &str = "application/merge-patch+json";

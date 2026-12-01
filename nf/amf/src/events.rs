@@ -10,6 +10,8 @@
 //!   `UNREACHABLE` when it leaves it or deregisters.
 //! - `CONNECTIVITY_STATE_REPORT`: CM-IDLE or CM-CONNECTED, when it changes.
 //! - `REGISTRATION_STATE_REPORT`: registered or deregistered.
+//! - `LOSS_OF_CONNECTIVITY`: the UE is deregistered: `DEREGISTERED`, or
+//!   `MAX_DETECTION_TIME_EXPIRED` when its mobile reachable timer expired.
 //!
 //! An event with `immediateFlag` (or any, for a `ONE_TIME` subscription) is
 //! reported at once, in the response, where the AMF has a status for the UE.
@@ -41,7 +43,8 @@ const LOCATION: &str = "LOCATION_REPORT";
 const REACHABILITY: &str = "REACHABILITY_REPORT";
 const CONNECTIVITY: &str = "CONNECTIVITY_STATE_REPORT";
 const REGISTRATION: &str = "REGISTRATION_STATE_REPORT";
-const SUPPORTED: &[&str] = &[LOCATION, REACHABILITY, CONNECTIVITY, REGISTRATION];
+const LOSS: &str = "LOSS_OF_CONNECTIVITY";
+const SUPPORTED: &[&str] = &[LOCATION, REACHABILITY, CONNECTIVITY, REGISTRATION, LOSS];
 
 /// What the AMF reports of a registered UE.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -115,7 +118,16 @@ impl Events {
 
     /// The UE's new status, or `None` once it is deregistered: report what
     /// changed to the subscriptions that want it.
-    pub fn update(&self, amf_id: &str, supi: &str, new: Option<UeStatus>) {
+    pub fn update(&self, amf_id: &str, supi: &str, new: UeStatus) {
+        self.change(amf_id, supi, Some(new), None);
+    }
+
+    /// The UE is deregistered, for `reason` (a `LossOfConnectivityReason`).
+    pub fn deregistered(&self, amf_id: &str, supi: &str, reason: &'static str) {
+        self.change(amf_id, supi, None, Some(reason));
+    }
+
+    fn change(&self, amf_id: &str, supi: &str, new: Option<UeStatus>, loss: Option<&'static str>) {
         let old = {
             let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
             match &new {
@@ -129,6 +141,9 @@ impl Events {
         let mut changed = Vec::new();
         if old.is_some() != new.is_some() {
             changed.push(REGISTRATION);
+            if new.is_none() {
+                changed.push(LOSS);
+            }
         }
         let connected = |s: &Option<UeStatus>| s.as_ref().is_some_and(|s| s.connected);
         if connected(&old) != connected(&new) {
@@ -157,7 +172,7 @@ impl Events {
             let remaining = s.count(wanted.len());
             let reports: Vec<Value> = wanted
                 .iter()
-                .filter_map(|kind| report(kind, supi, &shown, registered, remaining))
+                .filter_map(|kind| report(kind, supi, &shown, registered, loss, remaining))
                 .collect();
             tracing::debug!(subscription = %id, %supi, events = ?wanted, "reporting AMF events");
             let notification = json!({
@@ -172,7 +187,14 @@ impl Events {
 }
 
 /// The `AmfEventReport` of one event type for a UE's status.
-fn report(kind: &str, supi: &str, status: &UeStatus, registered: bool, remaining: Option<i64>) -> Option<Value> {
+fn report(
+    kind: &str,
+    supi: &str,
+    status: &UeStatus,
+    registered: bool,
+    loss: Option<&str>,
+    remaining: Option<i64>,
+) -> Option<Value> {
     let access = "3GPP_ACCESS";
     let mut state = json!({ "active": remaining.is_none_or(|r| r > 0) });
     if let Some(r) = remaining {
@@ -204,6 +226,8 @@ fn report(kind: &str, supi: &str, status: &UeStatus, registered: bool, remaining
             };
             report["cmInfoList"] = json!([{ "cmState": cm, "accessType": access }]);
         }
+        // Only a deregistered UE has lost connectivity.
+        LOSS if !registered => report["lossOfConnectReason"] = json!(loss.unwrap_or("DEREGISTERED")),
         REGISTRATION => {
             let rm = if registered { "REGISTERED" } else { "DEREGISTERED" };
             report["rmInfoList"] = json!([{ "rmState": rm, "accessType": access }]);
@@ -304,7 +328,7 @@ async fn subscribe(
             let remaining = subscription.count(immediate.len());
             reports = immediate
                 .iter()
-                .filter_map(|kind| report(kind, supi, status, true, remaining))
+                .filter_map(|kind| report(kind, supi, status, true, None, remaining))
                 .collect();
         }
     }

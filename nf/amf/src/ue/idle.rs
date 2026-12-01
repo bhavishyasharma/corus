@@ -164,6 +164,7 @@ impl Ue {
                     }
                     Err(_) => {
                         tracing::info!(supi = ?self.supi, "mobile reachable timer expired; implicitly deregistered");
+                        self.implicitly_deregistered = true;
                         return Err(Abort::Gone);
                     }
                     Ok(None) | Ok(Some(UeEvent::Superseded)) => return Err(Abort::Gone),

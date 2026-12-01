@@ -10,8 +10,8 @@
 //! subscription there ([`follow_ue`]) and notifies the subscriber of that
 //! AMF's immediate reports (`MonitoringReport`s at the callback).
 //!
-//! Events: `LOCATION_REPORTING`, `UE_REACHABILITY_FOR_DATA` and
-//! `CONNECTIVITY_STATE_REPORT`. Subscriptions for other events fail with
+//! Events: `LOCATION_REPORTING`, `UE_REACHABILITY_FOR_DATA`,
+//! `CONNECTIVITY_STATE_REPORT` and `LOSS_OF_CONNECTIVITY`. Subscriptions for other events fail with
 //! `UNSUPPORTED_MONITORING_EVENT_TYPE`.
 
 use std::collections::BTreeMap;
@@ -47,6 +47,7 @@ fn amf_event(event_type: &str) -> Option<&'static str> {
         "LOCATION_REPORTING" => "LOCATION_REPORT",
         "UE_REACHABILITY_FOR_DATA" => "REACHABILITY_REPORT",
         "CONNECTIVITY_STATE_REPORT" => "CONNECTIVITY_STATE_REPORT",
+        "LOSS_OF_CONNECTIVITY" => "LOSS_OF_CONNECTIVITY",
         _ => return None,
     })
 }
@@ -127,6 +128,9 @@ async fn create(
         body["gpsi"] = json!(ue_identity);
     }
 
+    // One at a time for the UE, with the UE registering at an AMF
+    // ([`follow_ue`]): the subscription is taken to its AMF once.
+    let _ue = udm.ue_lock(&supi).lock().await;
     let id = udm
         .udr
         .create(&format!("{supi}/context-data/ee-subscriptions"), &body)
@@ -282,8 +286,9 @@ async fn unsubscribe_at_amfs(udm: &Udm, supi: &str, id: &str) {
 
 /// The UE registered with `amf`: take each of its EE subscriptions there,
 /// from the AMF that had it, and notify the subscriber of the new AMF's
-/// immediate reports.
+/// immediate reports. A subscription already at `amf` stays as it is.
 pub(crate) async fn follow_ue(udm: Arc<Udm>, supi: String, amf: String) {
+    let _ue = udm.ue_lock(&supi).lock().await;
     let subscriptions = match udm.udr.get(&format!("{supi}/context-data/ee-subscriptions")).await {
         Ok(Some(Value::Array(list))) => list,
         Ok(_) => return,
@@ -296,6 +301,14 @@ pub(crate) async fn follow_ue(udm: Arc<Udm>, supi: String, amf: String) {
         let Some(id) = ee["subscriptionId"].as_str().map(str::to_string) else {
             continue;
         };
+        // Already at this AMF, which keeps it across the UE's registrations
+        // and reports the changes itself.
+        if ee["amfSubscriptionInfoList"]
+            .as_array()
+            .is_some_and(|infos| infos.iter().any(|i| i["amfInstanceId"] == amf.as_str()))
+        {
+            continue;
+        }
         unsubscribe_at_amfs(&udm, &supi, &id).await;
         let mut immediate = ee.clone();
         if let Some(configs) = immediate["monitoringConfigurations"].as_object_mut() {
@@ -347,6 +360,10 @@ fn monitoring_reports(ee: &Value, reports: &[Value], amf: &str) -> Vec<Value> {
                 "CONNECTIVITY_STATE_REPORT" => (
                     "CONNECTIVITY_STATE_REPORT",
                     json!({ "report": { "newCmInfoList": r["cmInfoList"] } }),
+                ),
+                "LOSS_OF_CONNECTIVITY" => (
+                    "LOSS_OF_CONNECTIVITY",
+                    json!({ "report": { "lossOfConnectReason": r["lossOfConnectReason"] } }),
                 ),
                 _ => return None,
             };

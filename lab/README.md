@@ -31,7 +31,8 @@ goes idle once more until its T3512 (20 s in `lab/conf/amf.toml`) expires
 and it makes a periodic registration update, pings again, and deregisters.
 Meanwhile an AF (a small Python server) asks the NEF for the UE's location
 before and after it moves to TA 2, and subscribes to its reachability,
-which is reported each time the UE comes back to CM-CONNECTED (`af.log`).
+which is reported each time the UE comes back to CM-CONNECTED, and to its
+loss of connectivity, reported when it deregisters (`af.log`).
 It also asks for QoS (`lab-video` in `lab/conf/pcf.toml`) for UDP from the
 data network host to the UE: the UPF gets a second filtered QoS flow, and
 the AF is told when the session ends.

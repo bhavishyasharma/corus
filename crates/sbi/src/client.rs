@@ -146,6 +146,16 @@ impl SbiClient {
             .await
     }
 
+    /// PATCH with a JSON Merge Patch (RFC 7396) document.
+    pub async fn merge_patch<B: Serialize, T: DeserializeOwned>(
+        &self,
+        url: &str,
+        patch: &B,
+    ) -> Result<SbiResponse<T>, ClientError> {
+        self.send(Method::PATCH, url, Some((crate::APPLICATION_MERGE_PATCH, patch)))
+            .await
+    }
+
     /// Send a JSON body with binary parts as multipart/related (JSON alone
     /// if there are none), and read a JSON or multipart/related answer.
     pub async fn send_multipart<B: Serialize, T: DeserializeOwned>(
