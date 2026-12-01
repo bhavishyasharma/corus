@@ -1,5 +1,5 @@
 //! NEF configuration, read from a TOML file: where it serves, the NRF it
-//! registers with, and the UDM (or else the NRF finds it).
+//! registers with, and the UDM and BSF (or else the NRF finds them).
 
 use std::net::SocketAddr;
 
@@ -13,6 +13,15 @@ pub struct Config {
     /// The NRF to register with and discover the UDM through.
     pub nrf: Option<NrfConfig>,
     pub udm: UdmConfig,
+    pub bsf: BsfConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct BsfConfig {
+    /// A fixed BSF apiRoot, where the NEF finds a UE's PCF by its address.
+    /// If unset, the BSF is discovered through the NRF.
+    pub api_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

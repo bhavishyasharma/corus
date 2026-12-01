@@ -32,6 +32,9 @@ and it makes a periodic registration update, pings again, and deregisters.
 Meanwhile an AF (a small Python server) asks the NEF for the UE's location
 before and after it moves to TA 2, and subscribes to its reachability,
 which is reported each time the UE comes back to CM-CONNECTED (`af.log`).
+It also asks for QoS (`lab-video` in `lab/conf/pcf.toml`) for UDP from the
+data network host to the UE: the UPF gets a second filtered QoS flow, and
+the AF is told when the session ends.
 UERANSIM sends that update with ngKSI "no key available", so the AMF
 authenticates it again (with a new ngKSI) and keeps its sessions. Last, a
 second gNB in TA 2 (10.200.0.3) comes up and the first is stopped: the UE

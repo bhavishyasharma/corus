@@ -140,7 +140,9 @@ picks one in turn (Model D). NFs reach the NRF directly.
 AFs reach the core through the NEF (T8, TS 29.122). For monitoring events,
 the NEF subscribes at the UDM (Nudm_EE); the UDM takes the subscription to
 the AMF the UE is registered with (from Nudm_UECM), and the AMF reports to
-the NEF, which notifies the AF.
+the NEF, which notifies the AF. For QoS on an AF's flows (AsSessionWithQoS),
+the NEF finds the session's PCF at the BSF and asks it through
+Npcf_PolicyAuthorization; the PCF gives the SMF a PCC rule for the flows.
 
 ## Interfaces and protocol crates
 

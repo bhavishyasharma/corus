@@ -3,7 +3,9 @@
 //! Implemented so far: `Npcf_SMPolicyControl` ([`smpolicy`], TS 29.512) for
 //! the SMF's PDU sessions, `Npcf_AMPolicyControl` ([`ampolicy`], TS 29.507)
 //! for the AMF's UEs, and `Npcf_UEPolicyControl` ([`uepolicy`], TS 29.525):
-//! URSP rules sent to the UE through the AMF. The PCF authorises the subscribed values the
+//! URSP rules sent to the UE through the AMF; and `Npcf_PolicyAuthorization`
+//! ([`authorization`], TS 29.514), through which AFs add PCC rules to a
+//! session. The PCF authorises the subscribed values the
 //! SMF and AMF pass in, within the operator's rules in its configuration
 //! ([`policy`]), which can match the subscriber categories in the UE's
 //! policy data from the UDR ([`udr`], TS 29.519); and PCC rules, QoS for
@@ -13,6 +15,7 @@
 //! is configured, and discovers the UDR through it.
 
 pub mod ampolicy;
+pub mod authorization;
 pub mod bsf;
 pub mod chf;
 pub mod config;
@@ -51,6 +54,11 @@ pub const SERVICES: &[Service] = &[
         api_version_in_uri: "v1",
         api_full_version: "1.4.2",
     },
+    Service {
+        name: "npcf-policyauthorization",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.2",
+    },
 ];
 
 /// The PCF's shared state.
@@ -61,6 +69,7 @@ pub struct Pcf {
     pub sm_policies: smpolicy::Associations,
     pub am_policies: ampolicy::Associations,
     pub ue_policies: uepolicy::Associations,
+    pub app_sessions: authorization::AppSessions,
     /// Where policy data is read, if anywhere.
     pub udr: Option<udr::UdrClient>,
     /// Sends policy update notifications.
@@ -160,6 +169,7 @@ where
         sm_policies: Default::default(),
         am_policies: Default::default(),
         ue_policies: Default::default(),
+        app_sessions: Default::default(),
         udr,
         client: client.clone(),
         api_root,
@@ -168,7 +178,8 @@ where
     tracing::info!(addr = %local, %nf_instance_id, "PCF serving SBI");
     let router = smpolicy::router(pcf.clone())
         .merge(ampolicy::router(pcf.clone()))
-        .merge(uepolicy::router(pcf));
+        .merge(uepolicy::router(pcf.clone()))
+        .merge(authorization::router(pcf));
     let result = corus_sbi::server::serve(listener, router, shutdown).await;
     if let Some(registration) = registration {
         registration.stop().await;

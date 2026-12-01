@@ -10,7 +10,8 @@
 # first goes away: the UE reselects the second in CM-IDLE, makes a mobility
 # registration update into the new TA, is pinged through it, and deregisters.
 # Meanwhile an AF asks the NEF where the UE is, before and after the move,
-# and is told each time the UE becomes reachable.
+# is told each time the UE becomes reachable, and gets QoS for its flow to
+# the UE until the session ends.
 #   limactl shell corus -- sudo "$PWD/lab/run.sh"
 set -u
 LAB=$(cd "$(dirname "$0")" && pwd)
@@ -89,6 +90,16 @@ LOCATED=$(t8 location1 '{"msisdn":"15551230001","notificationDestination":"http:
 echo "AF: location $LOCATED $(cat "$RUN/location1.json")"
 SUBSCRIBED=$(t8 reachability '{"msisdn":"15551230001","notificationDestination":"http://127.0.0.1:7799/notify","monitoringType":"UE_REACHABILITY","reachabilityType":"DATA","maximumNumberOfReports":20}')
 echo "AF: reachability subscription $SUBSCRIBED"
+# QoS for the AF's UDP from the data network host to the UE (AsSessionWithQoS):
+# the NEF finds the session's PCF at the BSF, the PCF adds a PCC rule, and
+# the UPF gets a second filtered QoS flow. When the UE deregisters, the AF
+# is told the session ended.
+UE_ADDR=$(ip netns exec ran ip -4 -o addr show uesimtun0 | awk '{print $4}' | cut -d/ -f1)
+QOS=$(curl -s -o "$RUN/qos.json" -w '%{http_code}' -H 'content-type: application/json' \
+  -d "{\"notificationDestination\":\"http://127.0.0.1:7799/notify\",\"ueIpv4Addr\":\"$UE_ADDR\",\"qosReference\":\"lab-video\",\"flowInfo\":[{\"flowId\":1,\"flowDescriptions\":[\"permit out 17 from 10.201.0.2 to $UE_ADDR\"]}]}" \
+  http://127.0.0.1:7791/3gpp-as-session-with-qos/v1/lab-af/subscriptions)
+echo "AF: QoS $QOS"
+for _ in $(seq 100); do strip "$RUN/upf.log" | grep -q "QoS flows installed filters=2" && break; sleep 0.1; done
 
 # The operator moves the UE from "gold" to "silver" in the UDR's store. The
 # UDR notifies the PCF, which decides again: the AMF gets a new RFSP index
@@ -195,13 +206,15 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && grep -q '"cellId":"000000010"' "$RUN/location1.json" \
    && [ "$MOVED" = 200 ] && grep -q '"trackingAreaId":"000002"' "$RUN/location2.json" \
    && [ "$SUBSCRIBED" = 201 ] && [ "$(grep -c UE_REACHABILITY "$RUN/af.log" 2>/dev/null)" -ge 2 ] \
+   && [ "$QOS" = 201 ] && strip "$RUN/upf.log" | grep -q "QoS flows installed filters=2" \
+   && grep -q SESSION_TERMINATION "$RUN/af.log" \
    && strip "$RUN/pcf.log" | grep -q "session bound at the BSF" && strip "$RUN/bsf.log" | grep -q "PCF binding deregistered" \
    && strip "$RUN/pcf.log" | grep -q "policy counters changed" && strip "$RUN/smf.log" | grep -q "ambr_downlink_kbps=10000 " \
    && [ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ] \
    && strip "$RUN/amf.log" | grep -q "registration updated" && [ "$(pages)" -ge 1 ] \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
    && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF located it through the NEF in both TAs and was told when it became reachable (logs in $LOG)"
+  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF located it through the NEF in both TAs, was told when it became reachable, and had QoS for its flow until the session ended (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

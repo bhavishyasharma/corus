@@ -4,9 +4,10 @@
 //! authorised Session-AMBR and default QoS; and the PCC rules that apply
 //! (§5.6.2.6), each with its QoS data (§5.6.2.8), `qos-{rule}`. When the UE's SM policy data
 //! changes and the decision with it, the PCF notifies the SMF
-//! (`UpdateNotify`, TS 29.512 §4.2.3).
+//! (`UpdateNotify`, TS 29.512 §4.2.3), as it does when an AF adds or
+//! removes PCC rules for the session ([`crate::authorization`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -18,7 +19,7 @@ use http::{HeaderMap, StatusCode, Uri, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::policy::{self, Ambr, AmbrJson, DefaultQos, SessionDecision, SessionRequest};
+use crate::policy::{self, Ambr, AmbrJson, DefaultQos, PccDecision, SessionDecision, SessionRequest};
 use crate::{CALLBACK, Pcf};
 
 pub const BASE_PATH: &str = "/npcf-smpolicycontrol/v1";
@@ -117,6 +118,17 @@ struct Association {
     spending: Option<String>,
     /// The session's binding at the BSF.
     binding: Option<String>,
+    /// PCC rules from AFs, by application session ID.
+    af_rules: BTreeMap<String, Vec<PccDecision>>,
+}
+
+impl Association {
+    /// The decision: the operator's rules, and the AFs' PCC rules.
+    fn decide(&self, pcf: &Pcf) -> Value {
+        let mut d = policy::session(&pcf.config, &self.request);
+        d.pcc.extend(self.af_rules.values().flatten().cloned());
+        decision_json(&d, self.decision.get("suppFeat").is_some())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -285,6 +297,7 @@ async fn create(
             subscription,
             spending,
             binding,
+            af_rules: BTreeMap::new(),
         },
     );
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(decision)).into_response())
@@ -319,8 +332,7 @@ async fn update(
             preempt_vuln: q.arp.preempt_vuln.as_deref() == Some("PREEMPTABLE"),
         });
     }
-    let d = policy::session(&pcf.config, &a.request);
-    a.decision = decision_json(&d, a.decision.get("suppFeat").is_some());
+    a.decision = a.decide(&pcf);
     Ok(Json(a.decision.clone()))
 }
 
@@ -354,6 +366,7 @@ async fn delete(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>) -> Result<S
     if let Some(binding) = &a.binding {
         crate::bsf::deregister(&pcf, binding).await;
     }
+    crate::authorization::terminated(&pcf, a.af_rules.keys()).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -421,27 +434,69 @@ async fn decide_again(pcf: Arc<Pcf>, id: String) {
         }
         None => request.categories.clone(),
     };
-    let (target, notification) = {
+    if !apply(&pcf, &id, |a| a.request.categories = categories).await {
+        tracing::debug!(%supi, "SM policy association gone");
+    }
+}
+
+/// The SM policy association of the PDU session with this UE IPv4 address
+/// (in this DNN, if given): its ID and its `SmPolicyContextData`.
+pub(crate) fn by_ipv4(pcf: &Pcf, ipv4: &str, dnn: Option<&str>) -> Option<(String, Value)> {
+    pcf.sm_policies
+        .lock()
+        .iter()
+        .find(|(_, a)| {
+            a.context["ipv4Address"].as_str() == Some(ipv4)
+                && dnn.is_none_or(|d| a.context["dnn"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(d)))
+        })
+        .map(|(id, a)| (id.clone(), a.context.clone()))
+}
+
+/// Set (or with `None`, remove) an AF application session's PCC rules on
+/// the association, and notify the SMF of the new decision. `false` if
+/// there is no such association.
+pub(crate) async fn set_af_rules(pcf: &Pcf, id: &str, app_session: &str, rules: Option<Vec<PccDecision>>) -> bool {
+    let app_session = app_session.to_string();
+    apply(pcf, id, move |a| match rules {
+        Some(rules) => {
+            a.af_rules.insert(app_session, rules);
+        }
+        None => {
+            a.af_rules.remove(&app_session);
+        }
+    })
+    .await
+}
+
+/// Change the association, decide again, and if the decision changed,
+/// notify the SMF: `SmPolicyNotification` to `{notificationUri}/update`
+/// (TS 29.512 §4.2.3.2). `false` if there is no such association.
+async fn apply(pcf: &Pcf, id: &str, change: impl FnOnce(&mut Association)) -> bool {
+    let (supi, target, notification) = {
         let mut associations = pcf.sm_policies.lock();
-        let Some(a) = associations.get_mut(&id) else { return };
-        a.request.categories = categories.clone();
-        let d = policy::session(&pcf.config, &a.request);
-        let decision = decision_json(&d, a.decision.get("suppFeat").is_some());
+        let Some(a) = associations.get_mut(id) else {
+            return false;
+        };
+        change(a);
+        let supi = a.context["supi"].as_str().unwrap_or_default().to_string();
+        let decision = a.decide(pcf);
         if decision == a.decision {
-            tracing::info!(%supi, ?categories, "decided again; the decision did not change");
-            return;
+            tracing::info!(%supi, categories = ?a.request.categories, "decided again; the decision did not change");
+            return true;
         }
         let changes = removals(&a.decision, decision.clone());
         a.decision = decision;
         let target = a.context["notificationUri"].as_str().unwrap_or_default().to_string();
         (
+            supi,
             target,
             json!({ "resourceUri": a.location, "smPolicyDecision": changes }),
         )
     };
     let url = format!("{}/update", target.trim_end_matches('/'));
     match pcf.client.post::<_, Value>(&url, &notification).await {
-        Ok(_) => tracing::info!(%supi, ?categories, "SM policy update notified"),
+        Ok(_) => tracing::info!(%supi, "SM policy update notified"),
         Err(e) => tracing::warn!(%supi, %url, error = %e, "SM policy update notification failed"),
     }
+    true
 }

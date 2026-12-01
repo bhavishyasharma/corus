@@ -40,6 +40,46 @@ pub struct Config {
     /// traffic in. Every rule that matches a UE goes to it, in one UE
     /// policy section.
     pub ursp_rules: Vec<UrspRuleConfig>,
+    /// QoS references (TS 29.514 `qosReference`): the QoS an AF may ask
+    /// for a service data flow by name, through Npcf_PolicyAuthorization
+    /// (as the NEF does for AsSessionWithQoS).
+    pub qos_references: Vec<QosReferenceConfig>,
+}
+
+/// The QoS behind a QoS reference: as for a PCC rule, without its match
+/// fields and flows, which the AF gives.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct QosReferenceConfig {
+    pub name: String,
+    /// The precedence of the PCC rules made for it, 1 to 254 (default 5:
+    /// before most configured rules).
+    pub precedence: Option<u8>,
+    #[serde(rename = "5qi")]
+    pub five_qi: u8,
+    pub arp_priority: Option<u8>,
+    pub max_bitrate_uplink: Option<String>,
+    pub max_bitrate_downlink: Option<String>,
+    pub guaranteed_bitrate_uplink: Option<String>,
+    pub guaranteed_bitrate_downlink: Option<String>,
+}
+
+impl QosReferenceConfig {
+    /// A PCC rule with this QoS for `flows`.
+    pub fn rule(&self, id: &str, flows: Vec<String>) -> PccRuleConfig {
+        PccRuleConfig {
+            id: id.to_string(),
+            precedence: self.precedence.unwrap_or(5),
+            flows,
+            five_qi: self.five_qi,
+            arp_priority: self.arp_priority,
+            max_bitrate_uplink: self.max_bitrate_uplink.clone(),
+            max_bitrate_downlink: self.max_bitrate_downlink.clone(),
+            guaranteed_bitrate_uplink: self.guaranteed_bitrate_uplink.clone(),
+            guaranteed_bitrate_downlink: self.guaranteed_bitrate_downlink.clone(),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -292,9 +332,38 @@ impl Config {
                 "policy-counter and counter-status go together"
             );
         }
+        let mut names = std::collections::HashSet::new();
+        for (i, q) in self.qos_references.iter().enumerate() {
+            anyhow::ensure!(
+                !q.name.is_empty() && names.insert(&q.name),
+                "qos-references[{i}]: the name must be set, and used once"
+            );
+        }
+        // QoS references are checked as rules for any flow.
+        let references: Vec<(String, PccRuleConfig)> = self
+            .qos_references
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                (
+                    format!("qos-references[{i}]"),
+                    q.rule(
+                        &format!("qos-reference-{i}"),
+                        vec!["permit out ip from any to assigned".into()],
+                    ),
+                )
+            })
+            .collect();
+        let rules = self
+            .pcc_rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (format!("pcc-rules[{i}]"), r.clone()))
+            .chain(references);
         let mut ids = std::collections::HashSet::new();
-        for (i, r) in self.pcc_rules.iter().enumerate() {
-            let at = format!("pcc-rules[{i}]");
+        for (at, r) in rules {
+            let r = &r;
+            let id = r.id.clone();
             anyhow::ensure!(
                 !r.id.is_empty()
                     && r.id
@@ -302,7 +371,7 @@ impl Config {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
                 "{at}.id must be letters, digits, - and _"
             );
-            anyhow::ensure!(ids.insert(&r.id), "{at}: the id {:?} is used twice", r.id);
+            anyhow::ensure!(ids.insert(id), "{at}: the id {:?} is used twice", r.id);
             anyhow::ensure!((1..=254).contains(&r.precedence), "{at}.precedence must be 1 to 254");
             anyhow::ensure!(!r.flows.is_empty(), "{at} has no flows");
             for f in &r.flows {

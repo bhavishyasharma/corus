@@ -46,3 +46,9 @@ precedence = 255
 precedence = 1
 dnn = "internet"
 pdu-session-type = "IPV4"
+
+# QoS an AF can ask for through the NEF (AsSessionWithQoS): run.sh asks
+# for "lab-video" for UDP from the DN host, a QoS flow of its own.
+[[qos-references]]
+name = "lab-video"
+5qi = 7

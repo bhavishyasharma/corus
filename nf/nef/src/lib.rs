@@ -20,10 +20,14 @@
 //! `maximumNumberOfReports` 1 and a report at hand, the answer is 200 with
 //! the report, and no subscription stays.
 //!
+//! QoS for an AF's flows with a UE: the T8 `AsSessionWithQoS` API
+//! ([`as_session`]), through the PCF of the UE's PDU session.
+//!
 //! Subscriptions are kept in memory. Not yet: other monitoring types, groups
 //! of UEs, updates (PUT, PATCH), the other T8 and Nnef APIs, and CAPIF
 //! (AFs are not authenticated).
 
+pub mod as_session;
 pub mod config;
 
 use std::collections::HashMap;
@@ -77,6 +81,7 @@ pub struct Nef {
     /// This NEF's apiRoot, for its callback and self links.
     api_root: String,
     subscriptions: Mutex<HashMap<String, Subscription>>,
+    as_sessions: Mutex<HashMap<String, as_session::Session>>,
 }
 
 impl Nef {
@@ -85,8 +90,17 @@ impl Nef {
         self.lock().len()
     }
 
+    /// The number of AS session with QoS subscriptions.
+    pub fn as_session_count(&self) -> usize {
+        self.as_sessions().len()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Subscription>> {
         self.subscriptions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn as_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, as_session::Session>> {
+        self.as_sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     async fn udm_api_root(&self) -> Result<String, SbiError> {
@@ -500,10 +514,12 @@ where
         nrf,
         api_root,
         subscriptions: Mutex::default(),
+        as_sessions: Mutex::default(),
     });
     started(nef.clone());
     tracing::info!(addr = %local, "NEF serving T8 and SBI");
-    let result = corus_sbi::server::serve(listener, router(nef), shutdown).await;
+    let routes = router(nef.clone()).merge(as_session::router(nef));
+    let result = corus_sbi::server::serve(listener, routes, shutdown).await;
     if let Some(registration) = registration {
         registration.stop().await;
     }

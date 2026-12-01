@@ -230,8 +230,15 @@ When an NF lands, move it to "Done" with the commit, and update
   `context-data/amf-3gpp-access`) and offers Namf_EventExposure: location
   (TAI and NR cell), reachability, connectivity and registration state,
   with immediate reports. The UDR resolves a GPSI to its SUPI
-  (`identity-data`). Not yet: Nnef_EventExposure (TS 29.591), PFD
-  management and traffic influence, other monitoring types (loss of
+  (`identity-data`). And QoS for an AF's flows through the T8
+  AsSessionWithQoS API: the NEF finds the PCF of the UE's PDU session at
+  the BSF and creates an application session context there
+  (Npcf_PolicyAuthorization, TS 29.514, new in the PCF), whose QoS
+  reference (`[[qos-references]]` in the PCF) and flows become a PCC rule
+  for the SMF; the AF is told when the PDU session ends. Not yet:
+  Nnef_EventExposure (TS 29.591), PFD management and traffic influence,
+  IPv6 and MAC addresses, alternative QoS and QoS monitoring, other
+  monitoring types (loss of
   connectivity, roaming status, …), groups of UEs, PUT and PATCH of
   subscriptions, CAPIF for AF authentication, and acting on the UDM's
   deregistration notifications in the AMF.

@@ -19,6 +19,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum.workspace = true
 corus-sbi.workspace = true
+corus-sbi-models.workspace = true
 corus-types = { path = "../../crates/types" }
 corus-nas = { path = "../../crates/nas" }
 http.workspace = true

@@ -149,7 +149,7 @@ impl PccRuleConfig {
         )
     }
 
-    fn decision(&self, default_arp: u8) -> PccDecision {
+    pub(crate) fn decision(&self, default_arp: u8) -> PccDecision {
         let both = |ul: &Option<String>, dl: &Option<String>| {
             Some(Ambr {
                 uplink: rate(ul)?,
