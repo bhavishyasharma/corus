@@ -1,27 +1,11 @@
-amf-name = "corus-amf"
-tacs = [1, 2]
-# Only the UE's current TA: moving to the other gNB's TA (TAC 2) makes the
-# UE update its registration.
-registration-area = "current"
+# corus-amf's bootstrap (ADR 0006 §3): only what it needs before its EM
+# configures it. Its managed objects are in lab/nrm/amf.json; run.sh
+# creates them through its provisioning MnS.
 
-[guami]
-mcc = "001"
-mnc = "01"
-region-id = 1
-set-id = 1
-pointer = 0
+[mns]
+bind = "127.0.0.1:7915"
+store-key = "lab-amf"
 
-[[slices]]
-sst = 1
-
-[n2]
-# The gNB is in the ran namespace (lab/netns.sh).
-bind = "10.200.0.1:38412"
-
-[nrf]
-api-root = "http://127.0.0.1:7777"
-scp = "http://127.0.0.1:7790"
-
-[timers]
-# Short, so the lab sees the UE's periodic registration update.
-t3512 = 20
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

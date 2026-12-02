@@ -1,0 +1,49 @@
+{
+  "id": "udr-0",
+  "attributes": {
+    "userLabel": "corus lab udr"
+  },
+  "UdrFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "pLMNInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7780
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-udr",
+            "vsDataFormatVersion": "corus-udr/1",
+            "vsData": {
+              "scp": "http://127.0.0.1:7790"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

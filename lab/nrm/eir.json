@@ -1,0 +1,50 @@
+{
+  "id": "eir-0",
+  "attributes": {
+    "userLabel": "corus lab eir"
+  },
+  "NgeirFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "plmnIdList": [
+          {
+            "mcc": "001",
+            "mnc": "01"
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7787
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-eir",
+            "vsDataFormatVersion": "corus-eir/1",
+            "vsData": {
+              "equipment": [
+                {
+                  "tac": "43708161",
+                  "status": "whitelisted"
+                }
+              ],
+              "scp": "http://127.0.0.1:7790"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

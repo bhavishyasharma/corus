@@ -16,6 +16,7 @@ name = "corus-ausf"
 path = "src/main.rs"
 
 [dependencies]
+corus-mns.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true

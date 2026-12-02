@@ -1,0 +1,86 @@
+//! The NRF run from its managed objects (ADR 0006): an `NrfFunction`
+//! (TS 28.541) under its `ManagedElement`.
+//!
+//! - PLMNs: `plmnInfoList`.
+//! - SBI: the `sAP` of its `ManagedNFService`s.
+//! - Timers: vendor data `corus-nrf` (`nf-management`, `discovery`).
+
+use corus_mns::host::{self, BoxFuture, Context, Function};
+use corus_mns::{MnsError, attributes, vsdata};
+use corus_sbi_models::PlmnId;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::config::{Config, DiscoveryConfig, NfManagementConfig, SbiConfig};
+
+/// `vsData` of the `corus-nrf` container.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct VsData {
+    pub nf_management: NfManagementConfig,
+    pub discovery: DiscoveryConfig,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Nrf;
+
+/// The PLMN IDs of a `plmnInfoList`.
+pub fn plmns(list: Option<&Value>) -> Result<Vec<PlmnId>, MnsError> {
+    let mut out: Vec<PlmnId> = Vec::new();
+    for info in list.and_then(Value::as_array).into_iter().flatten() {
+        let id: PlmnId =
+            serde_json::from_value(info["plmnId"].clone()).map_err(|e| MnsError::validation(format!("plmnId: {e}")))?;
+        if !out.iter().any(|p| p.mcc == id.mcc && p.mnc == id.mnc) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+impl Function for Nrf {
+    type Config = Config;
+    const CLASS: &'static str = "NrfFunction";
+    const NF: &'static str = "nrf";
+    const USES_NRF: bool = false;
+
+    fn derive(&self, ctx: &Context) -> Result<Config, MnsError> {
+        let vs: VsData = vsdata::read(ctx.function, Self::NF)?;
+        let sap = host::sbi_sap(ctx.function)?;
+        Ok(Config {
+            plmn_list: plmns(attributes(ctx.function).get("plmnInfoList"))?,
+            sbi: SbiConfig {
+                bind: sap,
+                api_root: None,
+            },
+            nf_management: vs.nf_management,
+            discovery: vs.discovery,
+        })
+    }
+
+    fn run(&self, config: Config, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>> {
+        Box::pin(crate::run(config, stop))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lab's seed (lab/nrm/nrf.json) is valid NRM and runs this NF.
+    #[test]
+    fn lab_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/nrf.json")).unwrap();
+        let deployment: toml::Table = toml::from_str(r#""#).unwrap();
+        let config = corus_mns::host::derive_seed(Nrf, &me, &deployment).unwrap();
+        println!("{config:?}");
+    }
+
+    /// The benchmark's seed (lab/bench/corus/nrm/nrf.json) runs this NF.
+    #[test]
+    fn bench_seed() {
+        let me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../lab/bench/corus/nrm/nrf.json")).unwrap();
+        let deployment: toml::Table = toml::from_str(r#""#).unwrap();
+        corus_mns::host::derive_seed(Nrf, &me, &deployment).unwrap();
+    }
+}

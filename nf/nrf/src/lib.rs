@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod disc;
+pub mod managed;
 pub mod nfm;
 pub mod registry;
 

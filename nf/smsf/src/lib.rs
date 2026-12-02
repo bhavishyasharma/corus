@@ -11,6 +11,7 @@
 //! is its SMS management subscription data from the UDM.
 
 pub mod config;
+pub mod managed;
 pub mod relay;
 pub mod service;
 

@@ -11,6 +11,7 @@
 //! The EIR registers with the NRF when one is configured.
 
 pub mod config;
+pub mod managed;
 
 use std::collections::HashMap;
 use std::future::Future;

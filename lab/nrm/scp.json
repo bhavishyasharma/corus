@@ -1,0 +1,37 @@
+{
+  "id": "scp-0",
+  "attributes": {
+    "userLabel": "corus lab scp"
+  },
+  "ScpFunction": [
+    {
+      "id": "1",
+      "attributes": {},
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7790
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-scp",
+            "vsDataFormatVersion": "corus-scp/1",
+            "vsData": {
+              "nrf-api-root": "http://nrf.5gc.mnc001.mcc001.3gppnetwork.org"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

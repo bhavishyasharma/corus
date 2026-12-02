@@ -492,6 +492,7 @@ dependencies = [
  "corus-chf",
  "corus-crypto",
  "corus-eir",
+ "corus-mns",
  "corus-nas",
  "corus-nef",
  "corus-ngap",
@@ -527,6 +528,7 @@ dependencies = [
  "axum",
  "chrono",
  "corus-crypto",
+ "corus-mns",
  "corus-nrf",
  "corus-sbi",
  "corus-sbi-models",
@@ -550,6 +552,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "corus-mns",
  "corus-sbi",
  "corus-sbi-models",
  "http",
@@ -592,6 +595,7 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "corus-mns",
  "corus-sbi",
  "http",
  "serde",
@@ -662,6 +666,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "corus-mns",
  "corus-sbi",
  "corus-sbi-models",
  "http",
@@ -677,6 +682,28 @@ dependencies = [
 [[package]]
 name = "corus-gtpu"
 version = "0.0.0"
+
+[[package]]
+name = "corus-mns"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "corus-sbi",
+ "corus-sbi-models",
+ "http",
+ "json-patch",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "corus-nas"
@@ -697,6 +724,7 @@ dependencies = [
  "axum",
  "chrono",
  "corus-bsf",
+ "corus-mns",
  "corus-nrf",
  "corus-pcf",
  "corus-sbi",
@@ -730,6 +758,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "corus-mns",
  "corus-sbi",
  "corus-sbi-models",
  "http",
@@ -749,6 +778,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "corus-mns",
  "corus-sbi",
  "corus-sbi-models",
  "http",
@@ -768,6 +798,7 @@ dependencies = [
  "anyhow",
  "axum",
  "corus-bsf",
+ "corus-mns",
  "corus-nas",
  "corus-nrf",
  "corus-sbi",
@@ -834,6 +865,7 @@ dependencies = [
  "bytes",
  "corus-bsf",
  "corus-eir",
+ "corus-mns",
  "corus-nrf",
  "corus-sbi",
  "corus-sbi-models",
@@ -855,6 +887,7 @@ dependencies = [
  "axum",
  "bitvec",
  "chrono",
+ "corus-mns",
  "corus-nas",
  "corus-ngap",
  "corus-pfcp",
@@ -881,6 +914,7 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "corus-mns",
  "corus-nas",
  "corus-sbi",
  "http",
@@ -922,6 +956,7 @@ dependencies = [
  "anyhow",
  "axum",
  "corus-crypto",
+ "corus-mns",
  "corus-sbi",
  "corus-sbi-models",
  "corus-udr",
@@ -945,6 +980,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "corus-mns",
  "corus-sbi",
  "corus-sbi-models",
  "corus-subscriber-store",
@@ -966,6 +1002,7 @@ dependencies = [
  "axum",
  "bytes",
  "chrono",
+ "corus-mns",
  "corus-sbi",
  "corus-sbi-models",
  "http",
@@ -986,6 +1023,7 @@ dependencies = [
  "anyhow",
  "aya",
  "corus-gtpu",
+ "corus-mns",
  "corus-pfcp",
  "corus-smf",
  "corus-types",

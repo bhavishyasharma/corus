@@ -16,6 +16,7 @@ name = "corus-udm"
 path = "src/main.rs"
 
 [dependencies]
+corus-mns.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 corus-crypto.workspace = true

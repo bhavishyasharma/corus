@@ -12,6 +12,7 @@
 pub mod api;
 pub mod config;
 pub mod context;
+pub mod managed;
 pub mod subscriptions;
 
 use std::future::Future;

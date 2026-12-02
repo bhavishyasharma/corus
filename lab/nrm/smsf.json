@@ -1,0 +1,45 @@
+{
+  "id": "smsf-0",
+  "attributes": {
+    "userLabel": "corus lab smsf"
+  },
+  "SmsfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "plmnIdList": [
+          {
+            "mcc": "001",
+            "mnc": "01"
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7786
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-smsf",
+            "vsDataFormatVersion": "corus-smsf/1",
+            "vsData": {
+              "sc-address": "15550000000",
+              "scp": "http://127.0.0.1:7790"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

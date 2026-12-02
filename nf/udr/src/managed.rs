@@ -1,0 +1,86 @@
+//! The UDR run from its managed objects (ADR 0006): a `UdrFunction`
+//! (TS 28.541) under its `ManagedElement`.
+//!
+//! - SBI: the `sAP` of its `ManagedNFService`s.
+//! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
+//! - Vendor data `corus-udr`: a serving SCP.
+//! - Where subscriber data is kept is not a managed object but the UDR's
+//!   own deployment: the bootstrap's `[deployment.store]`.
+
+use corus_mns::host::{self, BoxFuture, Context, Function};
+use corus_mns::{MnsError, vsdata};
+use serde::Deserialize;
+
+use crate::config::{Config, SbiConfig, StoreConfig};
+
+/// `vsData` of the `corus-udr` container.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct VsData {
+    /// The serving SCP's API root (TS 23.501 §6.3.16).
+    pub scp: Option<String>,
+}
+
+/// The bootstrap's `[deployment]` table.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Deployment {
+    pub store: StoreConfig,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Udr;
+
+impl Function for Udr {
+    type Config = Config;
+    const CLASS: &'static str = "UdrFunction";
+    const NF: &'static str = "udr";
+
+    fn derive(&self, ctx: &Context) -> Result<Config, MnsError> {
+        let vs: VsData = vsdata::read(ctx.function, Self::NF)?;
+        let deployment: Deployment = ctx.deployment()?;
+        let sap = host::sbi_sap(ctx.function)?;
+        Ok(Config {
+            sbi: SbiConfig { bind: sap },
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            store: deployment.store,
+        })
+    }
+
+    fn run(&self, config: Config, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>> {
+        Box::pin(crate::run(config, stop))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lab's seed (lab/nrm/udr.json) is valid NRM and runs this NF.
+    #[test]
+    fn lab_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/udr.json")).unwrap();
+        let deployment: toml::Table = toml::from_str(
+            r#"[store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus""#,
+        )
+        .unwrap();
+        let config = corus_mns::host::derive_seed(Udr, &me, &deployment).unwrap();
+        println!("{config:?}");
+    }
+
+    /// The benchmark's seed (lab/bench/corus/nrm/udr.json) runs this NF.
+    #[test]
+    fn bench_seed() {
+        let me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../lab/bench/corus/nrm/udr.json")).unwrap();
+        let deployment: toml::Table = toml::from_str(
+            r#"[store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus""#,
+        )
+        .unwrap();
+        corus_mns::host::derive_seed(Udr, &me, &deployment).unwrap();
+    }
+}

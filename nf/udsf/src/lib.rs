@@ -21,6 +21,7 @@
 //! configured.
 
 pub mod config;
+pub mod managed;
 pub mod search;
 pub mod store;
 

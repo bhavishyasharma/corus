@@ -1,0 +1,103 @@
+{
+  "id": "amf-0",
+  "attributes": {
+    "userLabel": "corus lab amf"
+  },
+  "AmfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "pLMNInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ],
+        "amfIdentifier": {
+          "aMFRegionId": 1,
+          "aMFSetId": "1",
+          "amfPointer": 0
+        },
+        "managedNFProfile": {
+          "nfInstanceName": "corus-amf"
+        },
+        "amfInfo": {
+          "amfSetId": "001",
+          "amfRegionId": "01",
+          "guamiList": [
+            {
+              "plmnId": {
+                "mcc": "001",
+                "mnc": "01"
+              },
+              "amfId": "010040"
+            }
+          ],
+          "taiList": [
+            {
+              "plmnId": {
+                "mcc": "001",
+                "mnc": "01"
+              },
+              "tac": "000001"
+            },
+            {
+              "plmnId": {
+                "mcc": "001",
+                "mnc": "01"
+              },
+              "tac": "000002"
+            }
+          ]
+        }
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "NAMF_COMMUNICATION",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7781
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "EP_N2": [
+        {
+          "id": "n2",
+          "attributes": {
+            "localAddress": {
+              "addressWithVlan": {
+                "iPAddress": "10.200.0.1"
+              },
+              "port": 38412
+            }
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-amf",
+            "vsDataFormatVersion": "corus-amf/1",
+            "vsData": {
+              "registration-area": "current",
+              "timers": {
+                "t3512": 20
+              },
+              "scp": "http://127.0.0.1:7790"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

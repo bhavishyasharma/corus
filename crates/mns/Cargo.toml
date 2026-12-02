@@ -1,0 +1,35 @@
+[package]
+name = "corus-mns"
+description = "The provisioning MnS (TS 28.532, TS 32.158) that every corus NF produces for its own managed objects."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+corus-sbi.workspace = true
+corus-sbi-models.workspace = true
+http.workspace = true
+json-patch.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+uuid.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

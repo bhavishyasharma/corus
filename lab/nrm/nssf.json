@@ -1,0 +1,58 @@
+{
+  "id": "nssf-0",
+  "attributes": {
+    "userLabel": "corus lab nssf"
+  },
+  "NssfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "pLMNInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7784
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-nssf",
+            "vsDataFormatVersion": "corus-nssf/1",
+            "vsData": {
+              "slices": [
+                {
+                  "sst": 1,
+                  "tacs": [
+                    1,
+                    2
+                  ]
+                }
+              ],
+              "scp": "http://127.0.0.1:7790"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

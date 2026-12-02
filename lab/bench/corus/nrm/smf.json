@@ -1,0 +1,85 @@
+{
+  "id": "smf-0",
+  "SmfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "pLMNInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ],
+        "SmfInfo": [
+          {
+            "sNssaiSmfInfoList": [
+              {
+                "sNSSAI": {
+                  "sst": 1
+                },
+                "dnnSmfInfoList": [
+                  {
+                    "dnn": "internet"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "NSMF_PDUSESSION",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7782
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "EP_N4": [
+        {
+          "id": "n4",
+          "attributes": {
+            "localAddress": {
+              "addressWithVlan": {
+                "iPAddress": "127.0.0.1"
+              },
+              "port": 8805
+            },
+            "remoteAddress": "127.0.0.2"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-smf",
+            "vsDataFormatVersion": "corus-smf/1",
+            "vsData": {
+              "dnns": {
+                "internet": {
+                  "pool": "10.45.0.0/16",
+                  "dns": [
+                    "8.8.8.8"
+                  ],
+                  "ambr-uplink-kbps": 1000000,
+                  "ambr-downlink-kbps": 1000000
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

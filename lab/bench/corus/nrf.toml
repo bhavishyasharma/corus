@@ -1,2 +1,9 @@
-[sbi]
-bind = "127.0.0.1:7777"
+# corus-nrf's bootstrap for the benchmark: its managed objects are in nrm/nrf.json.
+
+[mns]
+bind = "127.0.0.1:7900"
+store-key = "bench-nrf"
+
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

@@ -18,6 +18,7 @@
 
 pub mod bindings;
 pub mod config;
+pub mod managed;
 
 use std::collections::HashMap;
 use std::future::Future;

@@ -1,0 +1,49 @@
+{
+  "id": "ausf-0",
+  "attributes": {
+    "userLabel": "corus lab ausf"
+  },
+  "AusfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "plmnInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7778
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-ausf",
+            "vsDataFormatVersion": "corus-ausf/1",
+            "vsData": {
+              "scp": "http://127.0.0.1:7790"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

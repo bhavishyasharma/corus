@@ -20,6 +20,7 @@
 //! The SCP registers with the NRF (NF type SCP) when one is configured.
 
 pub mod config;
+pub mod managed;
 
 use std::collections::HashMap;
 use std::future::Future;

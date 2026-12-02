@@ -1,0 +1,59 @@
+{
+  "id": "chf-0",
+  "attributes": {
+    "userLabel": "corus lab chf"
+  },
+  "ChfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "pLMNInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7785
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-chf",
+            "vsDataFormatVersion": "corus-chf/1",
+            "vsData": {
+              "online": {
+                "grant": "1 KB",
+                "default-balance": "10 GB"
+              },
+              "policy-counters": [
+                {
+                  "id": "data-cap",
+                  "limit": "2 KB"
+                }
+              ],
+              "scp": "http://127.0.0.1:7790"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

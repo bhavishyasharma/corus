@@ -5,13 +5,18 @@
 # UPF, goes to CM-IDLE when the gNB releases it, comes back with a Service
 # Request for the next ping, goes idle again and is paged when the data
 # network host pings it, goes idle once more and makes a periodic
-# registration update when T3512 (20 s in lab/conf/amf.toml) expires, pings
+# registration update when T3512 (20 s in lab/nrm/amf.json) expires, pings
 # again with its context kept. Last, a second gNB in TA 2 comes up and the
 # first goes away: the UE reselects the second in CM-IDLE, makes a mobility
 # registration update into the new TA, is pinged through it, and deregisters.
 # Meanwhile an AF, admitted through CAPIF, asks the NEF where the UE is, before and after the move,
 # is told each time the UE becomes reachable and when it deregisters, and
 # gets QoS for its flow to the UE until the session ends.
+#
+# Each NF starts with only its bootstrap (lab/conf/<nf>.toml) and is then
+# configured as an operator's EM would: corus-test-em creates its managed
+# objects (lab/nrm/<nf>.json) through its provisioning MnS (ADR 0006). The
+# NFs find the NRF by its TS 23.003 FQDN, which /etc/hosts points here.
 #   limactl shell corus -- sudo "$PWD/lab/run.sh"
 set -u
 LAB=$(cd "$(dirname "$0")" && pwd)
@@ -45,6 +50,13 @@ sed -e "s/imsi-999700000000001/$SUPI/; s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc
     -e "s/^  - 127.0.0.1$/  - 127.0.0.1\n  - 127.0.0.2/" \
   "$U/config/open5gs-ue.yaml" > "$RUN/ue.yaml"
 
+# The NRF's PLMN-level FQDN (TS 23.003 §28.3.2.3), which the NFs construct
+# from their PLMN; the lab NRF serves on 127.0.0.1:80.
+NRF_FQDN=nrf.5gc.mnc001.mcc001.3gppnetwork.org
+grep -q " $NRF_FQDN\$" /etc/hosts || echo "127.0.0.1 $NRF_FQDN" >> /etc/hosts
+# Each run starts from fresh managed objects: forget the stored ones.
+PGPASSWORD=corus psql -qh 127.0.0.1 -U corus corus -c "DELETE FROM mns_nrm WHERE key LIKE 'lab-%'" 2>/dev/null
+
 # The UE's credentials: UERANSIM's sample key and OPc.
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI \
   --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
@@ -54,11 +66,16 @@ export RUST_LOG=${RUST_LOG:-info}
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
 start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&1 & }
 wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && return; sleep 0.1; done; echo "no '$2' in $1.log"; }
-start upf; wait_for upf "UPF serving N4"
+# The EM: create an NF's managed objects through its provisioning MnS.
+mns() { sed -nE 's/^bind = "(.*)"$/\1/p' "$C/$1.toml" | head -1; }
+em() { "$B/corus-test-em" "http://$(mns "$1")/ProvMnS/v19" "$LAB/nrm/$1.json" >> "$RUN/em.log" 2>&1 || echo "the EM could not configure $1"; }
 rm -f /tmp/corus-lab-cdrs.jsonl
-for nf in nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir capif nef smf; do start $nf; sleep 0.4; done
+for nf in upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir capif nef smf amf; do start $nf; done
+for nf in upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef smf amf; do wait_for $nf "provisioning MnS ready"; done
+em upf; wait_for upf "UPF serving N4"
+for nf in nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef smf; do em $nf; sleep 0.4; done
 wait_for smf "PFCP association set up"
-start amf; wait_for amf "AMF serving N2"; sleep 1
+em amf; wait_for amf "AMF serving N2"; sleep 1
 ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
 wait_for gnb "NG Setup procedure is successful"
 ip netns exec ran "$U/build/nr-ue" -c "$RUN/ue.yaml" > "$RUN/ue.log" 2>&1 &

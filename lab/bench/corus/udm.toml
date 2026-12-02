@@ -1,4 +1,12 @@
-[sbi]
-bind = "127.0.0.1:7779"
-[nrf]
-api-root = "http://127.0.0.1:7777"
+# corus-udm's bootstrap for the benchmark: its managed objects are in nrm/udm.json.
+
+# The NRF is provisioned into the NF (TS 23.003 §28.3.2.3.1), as Open5GS's NFs are configured.
+nrf-api-root = "http://127.0.0.1:7777"
+
+[mns]
+bind = "127.0.0.1:7903"
+store-key = "bench-udm"
+
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

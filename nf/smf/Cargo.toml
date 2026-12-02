@@ -16,6 +16,7 @@ name = "corus-smf"
 path = "src/main.rs"
 
 [dependencies]
+corus-mns.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 axum.workspace = true

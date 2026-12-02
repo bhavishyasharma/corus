@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+corus-mns.workspace = true
 corus-sbi.workspace = true
 corus-sbi-models.workspace = true
 http.workspace = true

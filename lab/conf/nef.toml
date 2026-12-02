@@ -1,14 +1,11 @@
-# The lab's NEF: an AF (lab/run.sh) asks it for the UE's location and
-# reachability (T8 MonitoringEvent); it finds the UDM through the NRF.
-[sbi]
-bind = "127.0.0.1:7791"
+# corus-nef's bootstrap (ADR 0006 §3): only what it needs before its EM
+# configures it. Its managed objects are in lab/nrm/nef.json; run.sh
+# creates them through its provisioning MnS.
 
-[nrf]
-api-root = "http://127.0.0.1:7777"
-scp = "http://127.0.0.1:7790"
+[mns]
+bind = "127.0.0.1:7913"
+store-key = "lab-nef"
 
-# AFs need CAPIF access tokens (lab-only credentials, see capif.toml).
-[capif]
-api-root = "http://127.0.0.1:7792"
-registration-secret = "lab-nef-registration"
-public-key = "04624ff525e881ecd601c4f8a727ec5f5fea77da6072c6ba2b8bbe086369c0dbdc2ed71ee59faa1aada7a4eda3fb36a0c9acc62cbfb1a41c5905b5ac5c6af96600"
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

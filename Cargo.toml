@@ -14,6 +14,7 @@ publish = false
 
 [workspace.dependencies]
 corus-crypto = { path = "crates/crypto" }
+corus-mns = { path = "crates/mns" }
 corus-sbi = { path = "crates/sbi" }
 corus-sbi-models = { path = "crates/sbi-models" }
 corus-subscriber-store = { path = "crates/subscriber-store" }

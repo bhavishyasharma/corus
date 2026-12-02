@@ -62,11 +62,21 @@ corus_subscribers() {
   done
 }
 
+# A corus NF starts with its bootstrap (corus/<nf>.toml); then, as an
+# operator's EM would, corus-test-em creates its managed objects
+# (corus/nrm/<nf>.json) through its provisioning MnS (ADR 0006).
+corus_nf() {
+  (cd "$BENCH/corus" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/corus-$1$2.log" 2>&1 &
+  wait_for "$RUN/corus-$1$2.log" "provisioning MnS ready" || return 1
+  local mns; mns=$(sed -nE 's/^bind = "(.*)"$/\1/p' "$BENCH/corus/$1.toml" | head -1)
+  "$B/corus-test-em" "http://$mns/ProvMnS/v19" "$BENCH/corus/nrm/$1.json" >> "$RUN/corus-em.log" 2>&1
+}
+
 corus_start() {
-  (cd "$BENCH/corus" && exec "$B/corus-upf" --config upf.toml) > "$RUN/corus-upf.log" 2>&1 &
-  wait_for "$RUN/corus-upf.log" "UPF serving N4"
+  PGPASSWORD=corus psql -qh 127.0.0.1 -U corus corus -c "DELETE FROM mns_nrm WHERE key LIKE 'bench-%'" 2>/dev/null
+  corus_nf upf "" && wait_for "$RUN/corus-upf.log" "UPF serving N4"
   for nf in $CORUS_NFS; do
-    (cd "$BENCH/corus" && exec "$B/corus-$nf" --config "$nf.toml") > "$RUN/corus-$nf.log" 2>&1 &
+    corus_nf "$nf" ""
     sleep 0.3
   done
   wait_for "$RUN/corus-smf.log" "PFCP association set up" && wait_for "$RUN/corus-amf.log" "AMF serving N2"
@@ -269,8 +279,8 @@ fi
 
 if part user-plane; then
   echo "== user plane"
-  (cd "$BENCH/corus" && exec "$B/corus-upf" --config upf.toml) > "$RUN/corus-upf-alone.log" 2>&1 &
-  wait_for "$RUN/corus-upf-alone.log" "UPF serving N4" && user_plane corus-upf 127.0.0.2:8805
+  PGPASSWORD=corus psql -qh 127.0.0.1 -U corus corus -c "DELETE FROM mns_nrm WHERE key LIKE 'bench-%'" 2>/dev/null
+  corus_nf upf -alone && wait_for "$RUN/corus-upf-alone.log" "UPF serving N4" && user_plane corus-upf 127.0.0.2:8805
   stop_all
   o5gs_upf_start && user_plane open5gs-upf 127.0.0.7:8805
   stop_all

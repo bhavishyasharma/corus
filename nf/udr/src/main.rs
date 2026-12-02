@@ -1,22 +1,25 @@
 //! Unified Data Repository.
 //!
-//! `corus-udr [--config <file>]` serves the UDR. `corus-udr [--config <file>]
-//! subscriber …` provisions subscribers in the configured store.
+//! `corus-udr --config <bootstrap.toml>` serves the UDR's provisioning MnS
+//! and runs the UDR once its EM has created its `UdrFunction` (ADR 0006).
+//! `corus-udr --config <bootstrap.toml> subscriber …` provisions
+//! subscribers in the store of the bootstrap's `[deployment.store]`.
 //! Set `RUST_LOG` to change logging (default `info`).
 
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use corus_udr::Config;
+use corus_mns::host::Bootstrap;
 use corus_udr::config::StoreConfig;
+use corus_udr::managed::{Deployment, Udr};
 use corus_udr::provision::{self, Credentials, Profile};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(version, about = "corus Unified Data Repository")]
 struct Cli {
-    /// TOML configuration file; defaults apply without one.
+    /// The bootstrap file (TOML). Required.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -109,21 +112,22 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let config = match &cli.config {
-        Some(path) => {
-            let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-            Config::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?
-        }
-        None => Config::default(),
+    let Some(path) = &cli.config else {
+        bail!("usage: corus-udr --config <bootstrap.toml> [subscriber …]");
     };
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let bootstrap = Bootstrap::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let deployment: Deployment = toml::Value::Table(bootstrap.deployment.clone())
+        .try_into()
+        .with_context(|| format!("{}: [deployment]", path.display()))?;
 
     match cli.command {
-        None => corus_udr::run(config, shutdown_signal()).await,
+        None => corus_mns::host::run(Udr, bootstrap, shutdown_signal()).await,
         Some(Command::Subscriber(command)) => {
-            if matches!(config.store, StoreConfig::Memory) {
-                bail!("the configured store is in memory; provisioning needs a [store] of kind \"postgres\"");
+            if matches!(deployment.store, StoreConfig::Memory) {
+                bail!("the store is in memory; provisioning needs a [deployment.store] of kind \"postgres\"");
             }
-            let store = corus_udr::open_store(&config.store).await?;
+            let store = corus_udr::open_store(&deployment.store).await?;
             match command {
                 SubscriberCommand::Add(args) => {
                     let AddArgs {

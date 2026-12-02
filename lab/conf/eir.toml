@@ -1,13 +1,11 @@
-# The lab's 5G-EIR. UERANSIM's UE is of type allocation code 43708161
-# (its IMEISV, 4370816125816151): permitted. Other equipment is unknown,
-# which the AMF accepts unless it has [eir] reject-unknown = true.
-[sbi]
-bind = "127.0.0.1:7787"
+# corus-eir's bootstrap (ADR 0006 §3): only what it needs before its EM
+# configures it. Its managed objects are in lab/nrm/eir.json; run.sh
+# creates them through its provisioning MnS.
 
-[nrf]
-api-root = "http://127.0.0.1:7777"
-scp = "http://127.0.0.1:7790"
+[mns]
+bind = "127.0.0.1:7911"
+store-key = "lab-eir"
 
-[[equipment]]
-tac = "43708161"
-status = "whitelisted"
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

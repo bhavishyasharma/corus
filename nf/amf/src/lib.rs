@@ -14,6 +14,7 @@ mod comm;
 pub mod config;
 mod events;
 mod gnb;
+pub mod managed;
 pub mod ngap;
 #[cfg(target_os = "linux")]
 pub mod sctp;

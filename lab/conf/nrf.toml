@@ -1,2 +1,11 @@
-[sbi]
-bind = "127.0.0.1:7777"
+# corus-nrf's bootstrap (ADR 0006 §3): only what it needs before its EM
+# configures it. Its managed objects are in lab/nrm/nrf.json; run.sh
+# creates them through its provisioning MnS.
+
+[mns]
+bind = "127.0.0.1:7900"
+store-key = "lab-nrf"
+
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

@@ -22,12 +22,20 @@ pinned nightly and `bpf-linker`), made the first time it runs.
 gNB and the UE at 10.200.0.2, and `dn`, a data network host at 10.201.0.2.
 The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, CHF, SMSF, 5G-EIR, BSF, UDSF, SCP, CAPIF core function, NEF, SMF,
 AMF (N2 on 10.200.0.1) and the UPF (N3 on veth-ran, N6 on veth-dn, with its
-XDP programs). The NFs send their SBI requests to each other through the
-SCP (`scp` in each NF's `[nrf]` table); without it they send directly. The UE registers, opens a PDU session, pings 10.201.0.2
+XDP programs). Each NF starts with only its bootstrap (`lab/conf/<nf>.toml`:
+where its provisioning MnS listens and where it keeps its managed objects)
+and is then configured as an operator's EM would do it: `corus-test-em`
+creates its managed objects (`lab/nrm/<nf>.json`: the TS 28.541 function
+MOI and a `corus-<nf>` vendor data container) through its provisioning MnS
+([ADR 0006](../docs/adr/0006-management-architecture.md)). The NFs find the
+NRF by its TS 23.003 FQDN, `nrf.5gc.mnc001.mcc001.3gppnetwork.org`, which
+`run.sh` points at 127.0.0.1 in `/etc/hosts`; the lab NRF serves on port
+80. The NFs send their SBI requests to each other through the SCP (`scp`
+in each NF's vendor data); without it they send directly. The UE registers, opens a PDU session, pings 10.201.0.2
 through `uesimtun0` and the UPF, goes to CM-IDLE when the gNB releases it
 (`nr-cli ... ue-release`), comes back with a Service Request when it pings
 again, goes idle again and is paged when the data network host pings it,
-goes idle once more until its T3512 (20 s in `lab/conf/amf.toml`) expires
+goes idle once more until its T3512 (20 s in `lab/nrm/amf.json`) expires
 and it makes a periodic registration update, pings again, and deregisters.
 Meanwhile an AF (a small Python server) onboards at the CAPIF core
 function, gets an access token for the NEF's APIs (without it the NEF
@@ -35,7 +43,7 @@ answers 401), and asks the NEF for the UE's location
 before and after it moves to TA 2, and subscribes to its reachability,
 which is reported each time the UE comes back to CM-CONNECTED, and to its
 loss of connectivity, reported when it deregisters (`af.log`).
-It also asks for QoS (`lab-video` in `lab/conf/pcf.toml`) for UDP from the
+It also asks for QoS (`lab-video` in `lab/nrm/pcf.json`) for UDP from the
 data network host to the UE: the UPF gets a second filtered QoS flow, and
 the AF is told when the session ends.
 UERANSIM sends that update with ngKSI "no key available", so the AMF
@@ -46,7 +54,7 @@ area of the current TA only (`registration-area = "current"`), makes a
 mobility registration update; the data network host then pings it through
 the second gNB (UERANSIM asks for no user plane itself after the update).
 The subscriber is provisioned with the subscriber category "gold" in its
-policy data, which the PCF's AM policy rule in `lab/conf/pcf.toml`
+policy data, which the PCF's AM policy rule in `lab/nrm/pcf.json`
 matches. As "gold" it also gets a PCC rule, a QoS flow (QFI 2) for pings from the
 DN host. After the first ping, `corus-udr subscriber policy` moves it to
 "silver", which removes that flow. The CHF charges the session online with
@@ -84,6 +92,6 @@ and the results in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md).
 On Linux with SCTP, install PostgreSQL and UERANSIM as `vm.sh` does, then
 build the eBPF programs as `lab/build.sh` does, `cargo build --release`,
 and run `CORUS_BIN=target/release lab/run.sh` as root (the UPF's object path
-is in `lab/conf/upf.toml`).
+is in `lab/nrm/upf.json`).
 
 `limactl stop corus` stops the VM; `limactl delete corus` removes it.

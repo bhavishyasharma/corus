@@ -19,6 +19,7 @@ pub mod authorization;
 pub mod bsf;
 pub mod chf;
 pub mod config;
+pub mod managed;
 pub mod policy;
 pub mod smpolicy;
 pub mod udr;

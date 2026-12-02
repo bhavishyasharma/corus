@@ -12,6 +12,7 @@
 pub mod charging;
 pub mod config;
 pub mod gsm;
+pub mod managed;
 pub mod n2;
 pub mod n4;
 pub mod pdu_session;

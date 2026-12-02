@@ -5,6 +5,7 @@
 //! the AUSF registers with the NRF when one is configured.
 
 pub mod config;
+pub mod managed;
 pub mod ueauth;
 
 use std::future::Future;

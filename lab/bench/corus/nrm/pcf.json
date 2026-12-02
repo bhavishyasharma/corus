@@ -1,0 +1,34 @@
+{
+  "id": "pcf-0",
+  "PcfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "pLMNInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7783
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ]
+    }
+  ]
+}

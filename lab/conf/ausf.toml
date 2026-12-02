@@ -1,5 +1,11 @@
-[sbi]
-bind = "127.0.0.1:7778"
-[nrf]
-api-root = "http://127.0.0.1:7777"
-scp = "http://127.0.0.1:7790"
+# corus-ausf's bootstrap (ADR 0006 §3): only what it needs before its EM
+# configures it. Its managed objects are in lab/nrm/ausf.json; run.sh
+# creates them through its provisioning MnS.
+
+[mns]
+bind = "127.0.0.1:7904"
+store-key = "lab-ausf"
+
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

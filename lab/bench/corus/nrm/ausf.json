@@ -1,0 +1,34 @@
+{
+  "id": "ausf-0",
+  "AusfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "plmnInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7778
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ]
+    }
+  ]
+}

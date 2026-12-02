@@ -10,6 +10,7 @@
 
 pub mod charging;
 pub mod config;
+pub mod managed;
 pub mod spending;
 
 use std::collections::HashMap;

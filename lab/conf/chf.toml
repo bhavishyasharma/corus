@@ -1,22 +1,15 @@
-# Charging records, one JSON object a line; run.sh copies the file to the
-# logs.
+# corus-chf's bootstrap (ADR 0006 §3): only what it needs before its EM
+# configures it. Its managed objects are in lab/nrm/chf.json; run.sh
+# creates them through its provisioning MnS.
+
+[mns]
+bind = "127.0.0.1:7909"
+store-key = "lab-chf"
+
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"
+
+# The NF's own deployment: not managed objects.
+[deployment]
 cdr-file = "/tmp/corus-lab-cdrs.jsonl"
-
-[sbi]
-bind = "127.0.0.1:7785"
-
-[nrf]
-api-root = "http://127.0.0.1:7777"
-scp = "http://127.0.0.1:7790"
-
-# Online charging with small grants, so the lab's pings use up several and
-# the SMF renews them through the UPF.
-[online]
-grant = "1 KB"
-default-balance = "10 GB"
-
-# A data cap the PCF follows (spending limits): exceeded once the lab's
-# pings have used 2 KB.
-[[policy-counters]]
-id = "data-cap"
-limit = "2 KB"

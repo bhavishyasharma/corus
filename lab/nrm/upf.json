@@ -1,0 +1,67 @@
+{
+  "id": "upf-0",
+  "attributes": {
+    "userLabel": "corus lab upf"
+  },
+  "UpfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "pLMNInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ]
+      },
+      "EP_N4": [
+        {
+          "id": "n4",
+          "attributes": {
+            "localAddress": {
+              "addressWithVlan": {
+                "iPAddress": "127.0.0.2"
+              },
+              "port": 8805
+            }
+          }
+        }
+      ],
+      "EP_N3": [
+        {
+          "id": "n3",
+          "attributes": {
+            "localAddress": {
+              "addressWithVlan": {
+                "iPAddress": "10.200.0.1"
+              }
+            }
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-upf",
+            "vsDataFormatVersion": "corus-upf/1",
+            "vsData": {
+              "n3-interface": "veth-ran",
+              "n6-interface": "veth-dn",
+              "datapath": {
+                "kind": "ebpf",
+                "object": "../out/bin/corus-upf-ebpf",
+                "skb-mode": true
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,504 @@
+//! Running an NF from its managed objects (ADR 0006 §4): the NF starts
+//! with only its bootstrap, serves the provisioning MnS, and runs once its
+//! EM has created its `ManagedElement` and function MOI. Its runtime
+//! configuration is derived from those MOIs and nothing else.
+
+use std::fmt::Debug;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use crate::tree::{Ldn, Tree};
+use crate::{ManagedNf, Mns, MnsConfig, MnsError, Store};
+
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// A function MOI with its LDN.
+type Located = (Ldn, Map<String, Value>);
+
+/// An NF's bootstrap file: what it has before its EM configures it. In a
+/// VNF package this comes from day-0 configuration; here from a TOML file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Bootstrap {
+    pub mns: MnsConfig,
+    /// The NRF's API root, provisioned into the NF (TS 23.003 §28.3.2.3.1
+    /// allows this). Without it, the NF self-constructs the PLMN-level NRF
+    /// FQDN from its PLMN.
+    pub nrf_api_root: Option<String>,
+    /// The NF's own deployment settings, which are not managed objects:
+    /// e.g. where the UDR keeps subscriber data. In a VNF package these are
+    /// internal to the VNF (ADR 0006 §6).
+    #[serde(default)]
+    pub deployment: toml::Table,
+}
+
+impl Bootstrap {
+    pub fn from_toml(text: &str) -> anyhow::Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+}
+
+/// What an NF's runtime configuration is derived from.
+#[derive(Debug, Clone)]
+pub struct Context<'a> {
+    /// The function MOI, e.g. `AmfFunction`, and its LDN.
+    pub function: &'a Map<String, Value>,
+    pub ldn: &'a Ldn,
+    /// The NF instance ID: assigned once, kept in the tree as the read-only
+    /// `managedNFProfile.nfInstanceID` (TS 28.541).
+    pub nf_instance_id: Uuid,
+    /// The NRF's API root: provisioned into the NF, or self-constructed
+    /// from the function's PLMN (TS 23.003 §28.3.2.3). `None` if neither.
+    pub nrf_api_root: Option<String>,
+    /// The bootstrap's `[deployment]` table.
+    pub deployment: &'a toml::Table,
+}
+
+impl Context<'_> {
+    /// The `[deployment]` table read as `T`.
+    pub fn deployment<T: serde::de::DeserializeOwned>(&self) -> Result<T, MnsError> {
+        toml::Value::Table(self.deployment.clone())
+            .try_into()
+            .map_err(|e| MnsError::limitation(format!("the bootstrap's [deployment]: {e}")))
+    }
+}
+
+/// One kind of NF, run from its managed objects.
+pub trait Function: Send + Sync + 'static {
+    type Config: Debug + Clone + Send + Sync + 'static;
+    /// The function's class, e.g. `AmfFunction` (TS 28.541).
+    const CLASS: &'static str;
+    /// The NF's short name, e.g. `amf`: its vendor data type is
+    /// `corus-amf`.
+    const NF: &'static str;
+    /// Whether the NF registers with the NRF, so needs to find it.
+    const USES_NRF: bool = true;
+
+    /// The runtime configuration from the managed objects.
+    fn derive(&self, ctx: &Context) -> Result<Self::Config, MnsError>;
+
+    /// Run the NF until `stop` completes.
+    fn run(&self, config: Self::Config, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>>;
+
+    /// Whether a running NF can take `new` without a restart. By default
+    /// only an unchanged configuration is accepted.
+    fn can_update(&self, running: &Self::Config, new: &Self::Config) -> Result<(), MnsError> {
+        if format!("{running:?}") == format!("{new:?}") {
+            Ok(())
+        } else {
+            Err(MnsError::not_allowed(format!(
+                "this {} cannot take the change while running",
+                Self::CLASS
+            )))
+        }
+    }
+
+    /// Apply `new` to the running NF; `can_update` accepted it.
+    fn update(&self, _new: &Self::Config) {}
+}
+
+struct Running<C> {
+    config: C,
+    stop: oneshot::Sender<()>,
+}
+
+/// Hosts a [`Function`] behind its provisioning MnS.
+pub struct Host<F: Function> {
+    function: F,
+    nrf_override: Option<String>,
+    deployment: toml::Table,
+    /// Assigned at the first start; reported into the tree.
+    nf_instance_id: Mutex<Option<Uuid>>,
+    running: Mutex<Option<Running<F::Config>>>,
+    mns: OnceLock<Weak<Mns>>,
+}
+
+impl<F: Function> std::fmt::Debug for Host<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Host").field("class", &F::CLASS).finish_non_exhaustive()
+    }
+}
+
+/// The NRF's API root for a PLMN, self-constructed as TS 23.003
+/// §28.3.2.3.2 specifies: `nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`.
+/// The three-digit MNC is zero-padded.
+///
+/// NOTE: TS 23.003 §28.3.2.3.3 has the "https" scheme on port 443; until
+/// corus has TLS on the SBI (ADR 0006 §5), this uses "http" on port 80.
+pub fn nrf_api_root(mcc: &str, mnc: &str) -> String {
+    format!("http://nrf.5gc.mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org")
+}
+
+/// The PLMN of a function MOI: the first of `pLMNInfoList` (or
+/// `plmnInfoList`, `plmnIdList`), else of `managedNFProfile.plmnList`.
+pub fn plmn(function: &Map<String, Value>) -> Option<(String, String)> {
+    let attrs = crate::attributes(function);
+    let id = attrs
+        .get("pLMNInfoList")
+        .or_else(|| attrs.get("plmnInfoList"))
+        .and_then(|l| l.get(0))
+        .map(|p| &p["plmnId"])
+        .or_else(|| attrs.get("plmnIdList").and_then(|l| l.get(0)))
+        .or_else(|| attrs.get("managedNFProfile").and_then(|p| p["plmnList"].get(0)))?;
+    Some((id["mcc"].as_str()?.to_string(), id["mnc"].as_str()?.to_string()))
+}
+
+impl<F: Function> Host<F> {
+    pub fn new(function: F, nrf_override: Option<String>, deployment: toml::Table) -> Self {
+        Host {
+            function,
+            nrf_override,
+            deployment,
+            nf_instance_id: Mutex::new(None),
+            running: Mutex::new(None),
+            mns: OnceLock::new(),
+        }
+    }
+
+    /// The function MOI, if the tree has one: exactly one `ManagedElement`
+    /// with exactly one function of this class.
+    fn locate(tree: &Tree) -> Result<Option<Located>, MnsError> {
+        let found = crate::find(tree, F::CLASS);
+        match found.as_slice() {
+            [] => Ok(None),
+            [(ldn, node)] if ldn.len() == 2 && ldn[0].class == "ManagedElement" => {
+                Ok(Some((ldn.clone(), (*node).clone())))
+            }
+            [(ldn, _)] => Err(MnsError::tree_mismatch(format!(
+                "{} must be contained by a ManagedElement, not at {}",
+                F::CLASS,
+                crate::tree::dn(ldn)
+            ))),
+            _ => Err(MnsError::tree_mismatch(format!(
+                "this NF runs one {}, not {}",
+                F::CLASS,
+                found.len()
+            ))),
+        }
+    }
+
+    fn reported_id(function: &Map<String, Value>) -> Option<Uuid> {
+        crate::attributes(function)
+            .get("managedNFProfile")
+            .and_then(|p| p["nfInstanceID"].as_str())
+            .and_then(|s| s.parse().ok())
+    }
+
+    fn nf_instance_id(&self, function: &Map<String, Value>) -> Uuid {
+        let mut id = self.nf_instance_id.lock().expect("host lock");
+        *id.get_or_insert_with(|| Self::reported_id(function).unwrap_or_else(Uuid::new_v4))
+    }
+
+    fn derive(&self, ldn: &Ldn, function: &Map<String, Value>) -> Result<F::Config, MnsError> {
+        let nf_instance_id = self.nf_instance_id(function);
+        if let Some(written) = Self::reported_id(function)
+            && written != nf_instance_id
+        {
+            return Err(MnsError::not_allowed("managedNFProfile.nfInstanceID is read-only")
+                .with_reason("ATTRIBUTE_NOT_WRITABLE")
+                .with_bad("badAttributes", vec!["managedNFProfile".into()]));
+        }
+        // An NRF provisioned into the NF, else self-constructed from its
+        // PLMN. Without either, the NF runs without an NRF.
+        let nrf_api_root = match &self.nrf_override {
+            Some(root) => Some(root.clone()),
+            None if F::USES_NRF => plmn(function).map(|(mcc, mnc)| nrf_api_root(&mcc, &mnc)),
+            None => None,
+        };
+        self.function.derive(&Context {
+            function,
+            ldn,
+            nf_instance_id,
+            nrf_api_root,
+            deployment: &self.deployment,
+        })
+    }
+
+    fn report_id(&self, ldn: Ldn) {
+        let Some(mns) = self.mns.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let id = *self.nf_instance_id.lock().expect("host lock");
+        let Some(id) = id else { return };
+        tokio::spawn(async move {
+            let mut profile = mns
+                .tree()
+                .get(&ldn)
+                .and_then(|f| crate::attributes(f).get("managedNFProfile").cloned())
+                .unwrap_or_else(|| json!({}));
+            if profile["nfInstanceID"] == id.to_string().as_str() {
+                return;
+            }
+            profile["nfInstanceID"] = json!(id.to_string());
+            let mut attrs = Map::new();
+            attrs.insert("managedNFProfile".into(), profile);
+            if let Err(e) = mns.report(&ldn, attrs).await {
+                tracing::warn!(error = %e, "reporting the NF instance ID failed");
+            }
+        });
+    }
+}
+
+impl<F: Function> ManagedNf for Host<F> {
+    fn check(&self, _current: &Tree, proposed: &Tree) -> Result<(), MnsError> {
+        let Some((ldn, function)) = Self::locate(proposed)? else {
+            return Ok(());
+        };
+        let config = self.derive(&ldn, &function)?;
+        if let Some(running) = self.running.lock().expect("host lock").as_ref() {
+            self.function.can_update(&running.config, &config)?;
+        }
+        Ok(())
+    }
+
+    fn apply(&self, tree: &Tree) {
+        let located = match Self::locate(tree) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(error = %e, "the stored managed objects cannot run");
+                return;
+            }
+        };
+        let mut running = self.running.lock().expect("host lock");
+        match (located, running.as_mut()) {
+            (None, None) => {}
+            (None, Some(_)) => {
+                tracing::info!(class = F::CLASS, "function deleted: stopping");
+                let r = running.take().expect("running");
+                let _ = r.stop.send(());
+            }
+            (Some((ldn, function)), None) => match self.derive(&ldn, &function) {
+                Ok(config) => {
+                    tracing::info!(class = F::CLASS, dn = %crate::tree::dn(&ldn), "configured: starting");
+                    let (tx, rx) = oneshot::channel::<()>();
+                    let stop: BoxFuture<()> = Box::pin(async move {
+                        let _ = rx.await;
+                    });
+                    let task = self.function.run(config.clone(), stop);
+                    tokio::spawn(async move {
+                        if let Err(e) = task.await {
+                            tracing::error!(error = %e, "the NF stopped with an error");
+                        }
+                    });
+                    *running = Some(Running { config, stop: tx });
+                    drop(running);
+                    self.report_id(ldn);
+                }
+                Err(e) => tracing::error!(error = %e, "the stored managed objects cannot run"),
+            },
+            (Some((ldn, function)), Some(r)) => {
+                if let Ok(config) = self.derive(&ldn, &function)
+                    && format!("{:?}", r.config) != format!("{config:?}")
+                {
+                    self.function.update(&config);
+                    r.config = config;
+                }
+            }
+        }
+    }
+}
+
+/// Run an NF from its bootstrap: serve its provisioning MnS and run the NF
+/// whenever its managed objects say so, until `shutdown`.
+pub async fn run<F, S>(function: F, bootstrap: Bootstrap, shutdown: S) -> anyhow::Result<()>
+where
+    F: Function,
+    S: Future<Output = ()> + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind(bootstrap.mns.bind).await?;
+    let local = listener.local_addr()?;
+    let key = bootstrap.mns.store_key.clone().unwrap_or_else(|| F::NF.to_string());
+    let store = Store::open(&bootstrap.mns.store, &key).await?;
+    serve(
+        function,
+        bootstrap.nrf_api_root,
+        bootstrap.deployment,
+        store,
+        listener,
+        local,
+        shutdown,
+    )
+    .await
+}
+
+/// [`run`] on a bound listener with an open store (for tests).
+pub async fn serve<F, S>(
+    function: F,
+    nrf_api_root: Option<String>,
+    deployment: toml::Table,
+    store: Store,
+    listener: tokio::net::TcpListener,
+    local: std::net::SocketAddr,
+    shutdown: S,
+) -> anyhow::Result<()>
+where
+    F: Function,
+    S: Future<Output = ()> + Send + 'static,
+{
+    let host = Arc::new(Host::new(function, nrf_api_root, deployment));
+    let mns = Mns::start(host.clone(), store, format!("http://{local}{}", crate::BASE_PATH)).await?;
+    let _ = host.mns.set(Arc::downgrade(&mns));
+    // A tree loaded from the store started the NF; report its ID too.
+    if let Ok(Some((ldn, _))) = Host::<F>::locate(&mns.tree()) {
+        host.report_id(ldn);
+    }
+    tracing::info!(class = F::CLASS, %local, "provisioning MnS ready");
+    crate::serve(listener, mns, shutdown).await?;
+    if let Some(r) = host.running.lock().expect("host lock").take() {
+        let _ = r.stop.send(());
+    }
+    Ok(())
+}
+
+/// The socket address of a function's SBI: the service access point
+/// (`sAP`) of its `ManagedNFService`s, which must all be the same (corus
+/// serves all of an NF's services on one SAP). The host must be an IP
+/// address.
+pub fn sbi_sap(function: &Map<String, Value>) -> Result<std::net::SocketAddr, MnsError> {
+    let mut saps = crate::children(function, "ManagedNFService")
+        .into_iter()
+        .map(|s| crate::attributes(s).get("sAP").cloned());
+    let first = saps
+        .next()
+        .flatten()
+        .ok_or_else(|| MnsError::validation("a ManagedNFService with a sAP is needed to serve the SBI"))?;
+    if saps.any(|s| s.as_ref() != Some(&first)) {
+        return Err(MnsError::not_allowed(
+            "all ManagedNFService sAPs of this NF must be the same",
+        ));
+    }
+    let host = first["host"].as_str().unwrap_or_default();
+    let port = first["port"]
+        .as_u64()
+        .filter(|p| *p <= u16::MAX as u64)
+        .ok_or_else(|| MnsError::validation("sAP.port is missing or out of range"))?;
+    let ip: std::net::IpAddr = host
+        .parse()
+        .map_err(|_| MnsError::validation(format!("sAP.host {host:?} must be an IP address")))?;
+    Ok(std::net::SocketAddr::new(ip, port as u16))
+}
+
+/// The `localAddress` of the endpoint MOI `class` (e.g. `EP_N2`) under a
+/// function, if there is one.
+pub fn endpoint(function: &Map<String, Value>, class: &str) -> Result<Option<std::net::SocketAddr>, MnsError> {
+    let eps = crate::children(function, class);
+    let Some(ep) = eps.first() else { return Ok(None) };
+    let addr = &crate::attributes(ep)["localAddress"];
+    let ip = addr["addressWithVlan"]["iPAddress"]
+        .as_str()
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .ok_or_else(|| {
+            MnsError::validation(format!(
+                "{class}.localAddress.addressWithVlan.iPAddress must be an IP address"
+            ))
+        })?;
+    let port = addr["port"].as_u64().filter(|p| *p <= u16::MAX as u64).unwrap_or(0) as u16;
+    Ok(Some(std::net::SocketAddr::new(ip, port)))
+}
+
+/// The `remoteAddress` of the endpoint MOI `class`, if there is one.
+pub fn remote(function: &Map<String, Value>, class: &str) -> Result<Option<std::net::IpAddr>, MnsError> {
+    let eps = crate::children(function, class);
+    let Some(ep) = eps.first() else { return Ok(None) };
+    crate::attributes(ep)
+        .get("remoteAddress")
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| MnsError::validation(format!("{class}.remoteAddress must be an IP address")))
+        })
+        .transpose()
+}
+
+/// The `[nrf]` settings of a function: register at the NRF found from the
+/// context, as this NF instance, reachable at `advertise`; through `scp`
+/// if the NF is configured with a serving SCP (TS 23.501 §6.3.16).
+pub fn nrf_config(
+    ctx: &Context,
+    advertise: std::net::IpAddr,
+    scp: Option<String>,
+) -> Option<corus_sbi::nrf::NrfConfig> {
+    Some(corus_sbi::nrf::NrfConfig {
+        api_root: ctx.nrf_api_root.clone()?,
+        nf_instance_id: Some(ctx.nf_instance_id),
+        advertise: Some(advertise),
+        scp,
+    })
+}
+
+/// An NF's `main`: `corus-<nf> --config <bootstrap.toml>`, logging per
+/// `RUST_LOG` (default `info`), until Ctrl-C or SIGTERM.
+pub async fn main<F: Function>(function: F) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    tracing_subscriber_init();
+    let usage = || anyhow::anyhow!("usage: corus-{} --config <bootstrap.toml>", F::NF);
+    let mut args = std::env::args_os().skip(1);
+    let path: std::path::PathBuf = match (args.next(), args.next(), args.next()) {
+        (Some(flag), Some(path), None) if flag == "--config" => path.into(),
+        _ => return Err(usage()),
+    };
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let bootstrap = Bootstrap::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    run(function, bootstrap, shutdown_signal()).await
+}
+
+fn tracing_subscriber_init() {
+    use tracing_subscriber::EnvFilter;
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .init();
+}
+
+/// Complete on Ctrl-C or SIGTERM.
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = term => {}
+    }
+    tracing::info!("shutting down");
+}
+
+/// Check a `ManagedElement` (as an EM would PUT it) against the NRM and
+/// derive `F`'s configuration from it, as the NF would: for tests of
+/// seeds and mappings.
+pub fn derive_seed<F: Function>(function: F, me: &Value, deployment: &toml::Table) -> Result<F::Config, MnsError> {
+    let id = me["id"]
+        .as_str()
+        .ok_or_else(|| MnsError::validation("the ManagedElement needs an id"))?;
+    let mut tree = Tree::default();
+    let ldn = vec![crate::tree::Rdn {
+        class: "ManagedElement".into(),
+        id: id.into(),
+    }];
+    let node = crate::tree::normalize(me).map_err(MnsError::validation)?;
+    tree.put(&ldn, node)
+        .map_err(|_| MnsError::validation("bad ManagedElement"))?;
+    for (ldn, node) in tree.walk() {
+        let class = &ldn.last().expect("walked MOIs have an LDN").class;
+        crate::validate::check_class(class, &Value::Object(node.clone()))
+            .map_err(|e| MnsError::validation(format!("{}: {e}", crate::tree::dn(&ldn))))?;
+    }
+    let host = Host::new(function, None, deployment.clone());
+    let (ldn, node) = Host::<F>::locate(&tree)?.ok_or_else(|| MnsError::validation(format!("no {}", F::CLASS)))?;
+    host.derive(&ldn, &node)
+}

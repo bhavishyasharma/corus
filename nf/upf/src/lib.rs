@@ -15,6 +15,7 @@ pub mod config;
 pub mod datapath;
 #[cfg(target_os = "linux")]
 pub mod ebpf;
+pub mod managed;
 pub mod n4;
 pub mod session;
 

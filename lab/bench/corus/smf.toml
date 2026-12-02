@@ -1,19 +1,12 @@
-[sbi]
-bind = "127.0.0.1:7782"
+# corus-smf's bootstrap for the benchmark: its managed objects are in nrm/smf.json.
 
-[nrf]
-api-root = "http://127.0.0.1:7777"
+# The NRF is provisioned into the NF (TS 23.003 §28.3.2.3.1), as Open5GS's NFs are configured.
+nrf-api-root = "http://127.0.0.1:7777"
 
-[n4]
-bind = "127.0.0.1:8805"
+[mns]
+bind = "127.0.0.1:7914"
+store-key = "bench-smf"
 
-[upf]
-n4 = "127.0.0.2:8805"
-
-[[dnns]]
-dnn = "internet"
-sst = 1
-pool = "10.45.0.0/16"
-dns = ["8.8.8.8"]
-ambr-uplink-kbps = 1000000
-ambr-downlink-kbps = 1000000
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

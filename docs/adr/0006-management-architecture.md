@@ -1,0 +1,555 @@
+# ADR 0006: Management and deployment of corus NFs
+
+- Status: proposed
+- Date: 2026-12-01
+
+## Context
+
+A customer wants the corus AMF as an ETSI- and 3GPP-compliant VNF package.
+They supply everything around it:
+
+- NFVO, VNFM, CISM or VIM;
+- EM and NM;
+- certificate authority;
+- DNS;
+- other vendors' NFs, such as the NRF.
+
+All we may assume about these is that they comply with the ETSI and 3GPP
+specifications. We may not expect anything from them that a specification
+does not define. That includes formats or conventions that corus documents
+itself.
+
+Today every corus NF reads a TOML file at start and has no management
+interface.
+
+This ADR fixes:
+
+- how a corus NF is packaged and deployed;
+- how it gets its identity, credentials and configuration;
+- how it finds the NRF;
+- how it is reconfigured;
+- what happens on restart and heal.
+
+The AMF is the first NF. The same pattern applies to the others.
+
+**Rules:**
+
+- An NF exposes only APIs that its specifications define.
+- Management follows SBMA (TS 28.533) only.
+- corus does not ship an SMO, NFVO, VNFM or EM.
+- **Every interaction with an external entity is defined by a
+  specification.** Where a specification leaves a choice to the operator,
+  the choice is listed under [Gaps](#gaps-left-by-the-specifications)
+  with how we handle it.
+
+Quotes are verbatim.
+
+### Specifications read
+
+- **3GPP:**
+  - TS 23.003 V19.8.0
+  - TS 23.501 V18.6.0
+  - TS 23.527 V19.5.0
+  - TS 28.314 V19.2.0, TS 28.315 V19.0.0, TS 28.316 V19.1.0
+  - TS 28.319 V20.0.0
+  - TS 28.500 V19.0.0, TS 28.511 V19.0.0, TS 28.526 V19.0.0, TS 28.531 V19.2.0
+  - TS 28.532 V19.4.0, TS 28.533 V20.1.0, TS 28.537 V20.2.0
+  - TS 28.541 V19.8.0, TS 28.622 V19.8.0
+  - TS 32.158 V20.1.0
+  - TS 33.310 V19.5.0, TS 33.501 V19.7.0
+- **ETSI:**
+  - GS NFV-IFA 008 V5.3.1, IFA 011 V5.4.1, IFA 026 V5.4.1, IFA 040 V5.2.1
+  - GS NFV-SOL 001 V5.4.1, SOL 002 V5.4.1, SOL 003 V5.4.1, SOL 004 V5.1.1,
+    SOL 018 V5.4.1
+  - GR NFV-EVE 022 V5.1.1, GR NFV-IFA 046 V5.2.1
+- **O-RAN**, read from a third-party Markdown mirror, not the official PDFs:
+  - WG6 O2dms ETSI NFV profile R004-v09.00
+  - WG6 O2dms Kubernetes profile R004-v06.00
+  - WG6 orchestration use cases R004-v14.00
+  - WG6 O2 GA&P R004-v09.00
+  - WG6 ASD R004-v02.00
+  - WG10 O1 (ETSI TS 104 043 V11.0.0)
+
+## Decision
+
+### 1. Roles
+
+| Spec role | Supplied by |
+|---|---|
+| NM, EM: the 3GPP management system (TS 28.500 §6.1) | customer |
+| NFVO, VNFM, CISM or VIM: NFV-MANO | customer |
+| CMF and CA: certificate management (IFA026; TS 33.310) | customer |
+| NRF and the other NFs | customer, or another vendor |
+| VNF: the AMF, with an embedded MnS producer | corus |
+| VNF package | corus |
+
+TS 28.500 §6.1 says "Application-specific aspects of both VNFs and PNFs …
+shall be managed by 3GPP management system". Virtualisation is managed by
+NFV-MANO.
+
+The AMF embeds a management function that produces the provisioning MnS for
+its own subtree (TS 28.533 §4.5, Annex A.4).
+
+### 2. The VNF package
+
+The package is a CSAR (SOL004 §4.2) containing:
+
+- **`TOSCA-Metadata/TOSCA.meta` and the main VNFD** (SOL001, TOSCA).
+- **A manifest** with the mandatory metadata (SOL004 §4.3.2) and a SHA-256
+  digest for every file.
+- **`ChangeLog.txt`** (mandatory, §4.3.3), plus `Licenses/` (§4.3.5) and
+  `Tests/` (§4.3.4).
+- **A signature and certificate** (SOL004 §5, option 1 or 2).
+- **The AMF's Helm chart** as an MCIOP (`tosca.artifacts.nfv.HelmChart`,
+  SOL001 §6.3.3).
+- **The container image** (`tosca.artifacts.nfv.SwImage`, SOL001 §6.3.1).
+
+The VNFD declares:
+
+- **The VNF and its VNFCs:** `tosca.nodes.nfv.VNF` with one deployment
+  flavour and two VNFCs, each a `Vdu.OsContainerDeployableUnit` with its
+  `Vdu.OsContainer`s, deployed from the `Mciop`:
+  - **AMF workers**, stateless, with one or more replicas;
+  - **the store**, the VNF's only stateful VNFC (§6).
+- **External connection points.** Each is a `VnfExtCp` backed by a
+  `VirtualCp`, i.e. a Kubernetes Service:
+  - N2 (SCTP)
+  - SBI (HTTP/2)
+  - MnS (the 3GPP management interface)
+- **Persistent storage, attached only to the store VNFC** (§6): a
+  `Vdu.VirtualBlockStorage`, which SOL018 §6.2.4 maps to a
+  PersistentVolumeClaim.
+- **An internal virtual link** (`VnfVirtualLink`) between the workers and
+  the store. It is internal to the VNF, so no customer entity uses it.
+- **Certificates** (IFA011 §7.1.19; SOL001 `tosca.nodes.nfv.Certificate`),
+  in **delegation mode** (§3):
+  - a `VNFCI_CERT` for SBI and N2 TLS;
+  - a `VNFOAM_CERT` for the MnS.
+- **No configurable properties** beyond the standard ones.
+- **No VNF indicators and no LCM coordination actions.** The optional
+  SOL002 interfaces therefore stay optional (§8).
+
+### 3. Day 0: identity and credentials only, by delegation-mode certificate management
+
+**Nothing else is needed at day 0.** The AMF needs no configuration file,
+and no address of any management entity:
+
+- The EM always initiates: it creates the managed objects and the
+  subscriptions.
+- The notification target travels in each subscription
+  (`notificationRecipientAddress`, TS 28.532).
+- The NRF is found as in §5.
+
+So the only day-0 inputs are the AMF's certificates.
+
+**Delegation mode.** IFA026 §5.2.3.3 describes it:
+
+> "VNFM acts as a delegate for certificate management operations on behalf
+> of VNFI(s)/VNFCI(s) by … generating VNFI(s)/VNFCI(s)'s public and private
+> key pair(s); … initiating CSR request toward CMF …; and installing the
+> certificates and certificate chains to VNFI(s)/VNFCI(s) by VNF LCM via
+> VIM/CISM".
+
+Support is mandatory on the customer side (IFA026 §5.2.3.1): "VNFM … shall
+support both in the context of a generic VNFM. NFVO, VIM and CISM shall
+support both of the two modes". A VNF "shall support one of the two modes";
+ours supports delegation mode.
+
+**How certificates reach the container.** SOL018 §6.2 maps a Kubernetes
+Secret's `data`, "In delegation-mode", to "certificate data (set of
+'privateKey' generated by VNFM and 'certificateFile' that VNFM obtained from
+CMF or 'keystoreFile' generated by VNFM)". The chart mounts that Secret as
+files.
+
+**The NF Instance ID comes from the certificate.**
+
+- TS 33.310 §6.1.3c.3: SBA certificates "subjectAltName shall … contain a
+  URI-ID with the URI for the NF Instance ID as an URN".
+- IFA011 §7.1.19.4 lets the certificate's `subjectAltName` "be overridden
+  at run-time".
+- IFA008 Ve-Vnfm-em.VnfLcm.028: certificate configuration data is provided
+  when the VNF instance identifier is created.
+- The AMF takes its NF Instance ID from the URN in its own certificate.
+  `managedNFProfile.nfInstanceID` is read-only in the NRM (TS 28.541), so
+  the AMF reports this value there.
+- The operator assigns the identity, and the certificate proves it.
+
+**Why not direct mode.** TS 33.310 §10.2 has the NF enrol itself with
+CMPv2, but its initial trust and the CA's address "shall have been
+configured by OAM". How that reaches the NF is not specified: "The fetching
+procedure of this certificate by the NF is left to implementation".
+Delegation mode has no such step.
+
+**Renewal.** The VNFM renews the certificate and updates the Secret through
+Modify VNF Info (SOL018 §6.2 maps Secret `data` from
+`VnfInfoModificationRequest`). The AMF reloads mounted certificates live.
+Volume-mounted Secrets update in place in a running pod, which is
+Kubernetes behaviour, not a specification. The chart therefore mounts them
+as volumes, never as environment variables.
+
+### 4. Application configuration: the NRM, created by the EM
+
+**Start.** The AMF starts with an empty provisioning MnS. It serves only the
+NRM root `{MnSRoot}/ProvMnS/v19`:
+
+- TS 32.158 §4.6.2: the version segment is "letter 'v' and the 1st field of
+  the version of the MnS definition file".
+- TS 32.158 §4.4.4: the NRM root is "the target resource … for requests to
+  create objects in case there are no managed object instances yet".
+
+It serves no N2 or SBI traffic yet.
+
+**First configuration:**
+
+1. The EM learns of the instance from the VNFM's
+   `VnfLcmOperationOccurrenceNotification` (TS 28.526 §4.2.2.1; TS 28.511
+   §4.4.1 step 1).
+2. The EM finds the MnS address with `QueryVnf`: `extCpInfo[]` →
+   `cpProtocolInfo` → `virtualCpAddress` (TS 28.526 §4.2.2.4; SOL003
+   §5.5.3.17).
+3. The EM creates the managed objects (TS 28.511 §4.4.1 step 2; TS 28.531
+   §7.10 steps 5 and 6), by `createMOI` against the AMF's NRM root:
+   - `ManagedElement`, with `vnfParametersList`;
+   - `AMFFunction`: `pLMNInfoList`, `amfIdentifier`, `managedNFProfile`;
+   - `ManagedNFService`, with `administrativeState`;
+   - `EP_N2`.
+4. The EM creates `NtfSubscriptionControl` and `HeartbeatControl` in the
+   AMF (TS 28.623; TS 28.537 §4).
+5. The AMF applies the configuration and opens each service whose
+   `ManagedNFService` is `UNLOCKED`.
+
+**Runtime changes.**
+
+- The EM sends `modifyMOIAttributes`, by PATCH or PUT (TS 28.532 §11.1.1;
+  TS 32.158 §6.3–6.4; TS 28.511 §4.2).
+- The AMF applies the change live and reports it with
+  `notifyMOIAttributeValueChanges`.
+- It refuses any change it cannot apply live. It never accepts a change and
+  then ignores it.
+
+**Solution set.** The TS 28.532 RESTful HTTP solution set (§12.1.1). See
+Gaps.
+
+**Configuration without an NRM attribute.** Each NF reads the rest of its
+configuration from one `VsDataContainer` (TS 28.622 §4.3.9, "a container
+for vendor specific data") under its function MOI. Examples:
+
+- AMF: timers and the registration-area policy;
+- SMF: UE address pools, DNS servers and Session-AMBR per DNN;
+- PCF: policy rules;
+- CHF: quotas;
+- 5G-EIR: the equipment list.
+
+The container is standard; its content is ours:
+
+- `vsDataType` is `corus-<nf>`;
+- `vsDataFormatVersion` is `corus-<nf>/1`;
+- `vsData` holds the NF's settings.
+
+The EM writes it like any other MOI.
+
+**Deployment settings.** The few settings that are neither managed objects
+nor day-0 sit in the bootstrap's `[deployment]` table. They are internal
+to the VNF:
+
+- where the UDR, UDSF or CHF keep their own data (§6);
+- where the CHF writes charging records.
+
+### 5. The NRF and the other NFs
+
+**Finding the NRF.** TS 23.003 §28.3.2.3.1:
+
+> "The IP address of the PLMN level NRF can be provisioned into the NF, or
+> the NF can be pre-configured with the FQDN of the PLMN level NRF. If the
+> PLMN level NRF addresses and FDQN are not provisioned into the NF, the NF
+> self-constructs the PLMN level NRF FQDN as per the format specified in
+> clause 28.3.2.3.2."
+
+- The NRM has no NRF address to provision. So the AMF constructs
+  `nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org` from the PLMN in its
+  `pLMNInfoList`.
+- It uses the "https" scheme on the default port, with no API prefix, as
+  TS 23.003 §28.3.2.3.3 specifies for an NRF URI. The NRF's API root is a
+  TS 29.501 API root.
+- The operator's DNS resolves the name. TS 23.501 §6.3.26 also allows the
+  NRF bootstrapping service, which the AMF uses once it reaches the NRF.
+
+**Talking to the NRF and peers.**
+
+- Nnrf NFManagement, NFDiscovery and AccessToken (TS 29.510).
+- Mutual TLS with the `VNFCI_CERT`. TS 33.501 §13.1.0: "All network
+  functions shall support mutually authenticated TLS … TLS client and server
+  certificates shall be compliant with the SBA certificate profile".
+- The certificate carries the NF Instance ID and NF type (TS 33.310
+  §6.1.3c; RFC 9310). Issuing certificates in that profile is the operator
+  CA's duty under TS 33.310.
+- Authentication with the NRF follows TS 33.501 §13.3.1.
+- OAuth 2.0 access tokens come from the NRF (TS 33.501 §13.4.1).
+- This holds whoever built the NRF.
+
+**Communication model.**
+
+- By default the AMF uses direct communication with NRF discovery (TS
+  23.501 Annex E, models A and B).
+- TS 23.501 §6.3.16 says "An NF is configured with its serving SCP(s)", but
+  defines no attribute for it. A serving SCP is therefore set in the NF's
+  vendor data (`scp`). See Gaps.
+- The SCP's own NRF:
+  - `ScpFunction` has no PLMN to construct the NRF FQDN from.
+  - So the NRF is provisioned into it, as TS 23.003 §28.3.2.3.1 allows: in
+    the bootstrap, or in vendor data (`nrf-api-root`).
+
+**Until the SBI has TLS:** NFs reach the self-constructed FQDN over "http"
+on port 80, not "https" on 443 (TS 23.003 §28.3.2.3.3).
+
+### 6. Restart and heal: the AMF keeps its managed objects
+
+**The heal post-condition.** TS 28.500 §5.4.1.1 defines healing as
+"corrective actions performed by the NFV-MANO … toward virtualised
+resources". Its post-condition is "The faulty virtualization-specific
+aspect of the VNF is recovered".
+
+- No specification has the EM re-create the application configuration after
+  a heal or restart.
+- TS 28.532 §11.0.2 restarts a notification subscription's `sequenceNo` at
+  zero "when the producer is started/restarted". So subscriptions outlive a
+  restart.
+- TS 28.532 §11.1.1.13 has the consumer "synchronize his copy of the data
+  node tree on the MnS producer". So the producer's tree is the reference.
+
+**So the VNF must keep its managed objects across restarts and heals**,
+while its AMF workers stay stateless.
+
+**What "stateless" means in 3GPP.** It concerns UE contexts, not
+configuration:
+
+- TS 23.501 §4.2.5: "any NF to create/read/update/delete its unstructured
+  data in a UDSF (e.g. UE contexts) … any of the NF instance within this NF
+  set may read/update/delete the unstructured data that was created by this
+  NF".
+- Annex C: "It is up to the Network Function implementation to determine
+  whether the Storage entity is used as a Primary Storage … or … a
+  Secondary Storage".
+- No specification has an NF without configuration of its own.
+
+**Split of state inside the VNF:**
+
+| VNFC | Holds | On restart or heal |
+|---|---|---|
+| AMF workers (N2, SBI, MnS) | nothing persistent | replaced freely, any replica |
+| Store | the managed-object tree, including subscriptions; later, AMF Set data shared by the workers | its storage survives |
+| UDSF (the customer's, or ours) | UE contexts, as TS 23.501 §5.21 intends | outside the VNF |
+
+**The store:**
+
+- Its storage is the VNF's only `Vdu.VirtualBlockStorage`, realised by the
+  CISM as a PersistentVolumeClaim (SOL018 §6.2.4). The claim belongs to the
+  VNF instance and survives pod re-creation.
+- It runs PostgreSQL, in line with the corus storage rule.
+- How the workers use it is internal to the VNF. No customer entity sees
+  it, so it is not an external interaction.
+
+**Writes.** A worker commits each change to the tree in the store before it
+answers the EM. A crash leaves either the old version or the new one. The
+other workers apply the committed change.
+
+**When a worker starts:**
+
+- **Tree in the store** (restart, heal or scale-out): it loads the tree and
+  serves. If contexts were lost, the VNF advances `recoveryTime` in its NRF
+  profile (TS 23.527 §6.2.3).
+- **Store unreachable or tree unreadable:** it serves nothing. Once the
+  store is back, it raises `notifyPotentialFaultyDataNodeTree` and then
+  `notifyDataNodeTreeSyncRecommended` (TS 28.532 §11.1.1.12–13).
+- **No tree:** this is a new instance, configured as in §4.
+
+**Faults and healing.** On the O2dms ETSI profile (Annex A.3.1), the DMS
+reports container faults as alarms and heals. A healed worker loads the
+tree from the store, and a healed store comes back with its volume.
+
+**Scale, terminate and upgrade:**
+
+- VNF lifecycle management by the VNFM, with the EM updating the managed
+  objects (TS 28.511 §4.3, §4.5).
+- Change of VNF package (TS 28.526 §4.2.8).
+- Without LCM coordination (§8), removed pods lose their UE contexts.
+
+### 7. Management-plane access
+
+**Transport.** HTTPS with mutual TLS (TS 28.532 SS; TS 33.210):
+
+- the AMF presents its `VNFOAM_CERT`;
+- it accepts clients whose certificates chain to the trust anchor delivered
+  with that certificate;
+- IFA026 §5.2.4.1: the VNF OAM certificate is "used for securing the
+  connection between VNFCI and NFV-MANO/EM".
+
+**Authorisation.**
+
+- TS 28.533 Annex D allows the explicit model (access tokens) or the
+  implicit model ("MnS Producer enforces access control using local
+  policies").
+- TS 28.319 models identities, roles and access rules. Its classes "are not
+  meant to be provisioned and managed like the NRM classes" and have no name
+  containment.
+- See Gaps.
+
+### 8. Optional SOL002 interfaces: none in the first version
+
+| Interface | Status | Why not yet | When |
+|---|---|---|---|
+| VNF Configuration (§9) | optional | Delegated certificates reach the container through the CISM Secret (§3), and the AMF has no other configurable properties. | Not needed. |
+| VNF Indicator (§8) | mandatory only if the VNFD declares VNF-sourced indicators | Indicators drive VNFM scaling, which needs AMF Sets first. Load KPIs go to the EM as TS 28.552 measurements. | With AMF scaling. |
+| VNF LCM Coordination (§10) | optional, declared in the VNFD | Needs AMF planned removal (TS 23.501 §5.21.2.2) and AMF Sets to have anything to coordinate. | **Planned**: the only standard way to drain UEs before heal, scale-in, upgrade or termination. |
+
+### 9. What corus builds
+
+1. **`corus-mns`**, a shared crate:
+   - a TS 28.532 RESTful provisioning MnS producer (`/ProvMnS/v19`):
+     create, get (scope, filter, attributes, fields), modify (merge patch
+     and JSON Patch, plain and 3GPP variants), delete;
+   - notification subscriptions and heartbeat;
+   - validation against the generated NRM models;
+   - the managed-object tree held in the store VNFC, with recovery and
+     propagation of committed changes to all workers;
+   - mutual TLS with live certificate reload.
+2. **The AMF's NRM mapping:**
+   - configure from the subtree, apply changes live or refuse them, report
+     state through notifications;
+   - the NF Instance ID from the certificate;
+   - the NRF from TS 23.003.
+3. **The AMF's Helm chart:**
+   - the workers as a Deployment;
+   - the store as a StatefulSet with the volume claim;
+   - certificate Secrets mounted as volumes;
+   - Services for N2, SBI and MnS, plus an internal Service for the store.
+4. **A packaging xtask:** it generates the VNFD, manifest and ChangeLog,
+   builds and signs the CSAR, and checks it against SOL004.
+5. **Test-only stand-ins** for the customer's side (§10). These are not
+   product components.
+
+### 10. Verification
+
+The package is tested as a customer would deploy it, in CI, with UERANSIM.
+
+**Infrastructure:**
+
+- A Kubernetes cluster (kind or k3s) on the GitHub runner, with SCTP loaded.
+  CI already runs `modprobe sctp`.
+- A DNS entry for `nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org` pointing at
+  the test NRF.
+- A test CA.
+
+**Stand-ins for the customer's VNFM, CISM and CMF:**
+
+- unpack and check the CSAR (digests, metadata, signature);
+- issue delegation-mode certificates with the NF Instance ID URN;
+- `helm install` (SOL018 §7);
+- report the MnS Service address as `extCpInfo` would.
+
+**Stand-in for the customer's EM:**
+
+- create the managed objects;
+- subscribe to notifications and heartbeat;
+- modify attributes and check the AMF applies them.
+
+**The rest of the core** runs as pods: the NRF and the others, configured as
+today until they have packages, and the UPF privileged for XDP.
+
+**UERANSIM:**
+
+- gNB and UE pods (the UE needs `/dev/net/tun`) register, open a PDU session
+  and ping.
+- **Restart tests:**
+  - Kill a worker pod. It must come back with the tree from the store and
+    serve without the EM doing anything. The UE then registers again.
+  - Kill the store pod. It must come back with its volume, and the workers
+    must resume.
+- **Certificate test:** renew the certificate. The AMF reloads it without
+  restarting.
+
+**Limits:**
+
+- The harness proves our reading of the specifications, not
+  interoperability with an independent VNFM.
+- A periodic job against an open-source ETSI VNFM that handles Helm-based
+  container VNFs, such as OpenStack Tacker, would add that.
+- This job runs on `main` and on demand, not on every pull request.
+
+## Gaps left by the specifications
+
+These are the only points where the specifications leave a choice to the
+operator or implementation. None of them requires the customer's entities
+to do anything a specification does not define.
+
+| Gap | What the specs say | How corus handles it |
+|---|---|---|
+| Management solution set | TS 28.532 defines RESTful HTTP (§12.1.1) and YANG/NETCONF (§12.1.3); neither is mandatory. | REST first. The customer's EM must speak one of the two, and which one is a contract item. NETCONF may be needed per customer. |
+| Management authorisation policy | TS 28.533 Annex D: "local policies"; TS 28.319 classes are not provisionable through the NRM. | Mutual TLS against the VNF OAM certificate's trust anchor. Any client certificate from that chain may manage the AMF. This needs nothing non-standard from the customer. Finer roles wait for a standard way to provision them. |
+| Indirect communication (SCP) | TS 23.501 §6.3.16: "An NF is configured with its serving SCP(s)", with no attribute defined. | Direct communication with NRF discovery by default, which is spec-complete. A serving SCP is set in the NF's `VsDataContainer` (TS 28.622 §4.3.9): the container is standard, its content is ours. |
+| Configuration the NRM has no attribute for | TS 28.622 §4.3.9: `VsDataContainer`, "a container for vendor specific data", e.g. "parameters for … a timer". | One container per NF (`corus-<nf>`, `corus-<nf>/1`). Its content is documented by corus. |
+| The CAPIF core function | No SA5 NRM has a class for it. TS 28.541 has only the NEF's `isCAPIFSup`. | `corus-capif` keeps its TOML configuration. It cannot be provisioned through ProvMnS until an NRM class exists. |
+| Certificate mode | IFA026: a VNF supports one mode; generic MANO supports both. | Delegation mode. Direct mode would need OAM-provided initial trust and CA address, whose delivery TS 33.310 §10.2 leaves to implementation. |
+
+## Alternatives considered
+
+- **No persistence; the EM re-creates the configuration after every
+  restart.** Rejected:
+  - no specification has the EM do this;
+  - the heal post-condition (TS 28.500 §5.4.1.1) and subscription
+    semantics (TS 28.532 §11.0.2) assume the VNF keeps its application
+    state.
+- **Persisting in the UDSF.** Rejected: the UDSF is for unstructured data
+  (TS 23.501 §6.2.12, NOTE 1), and an NRM tree is structured.
+- **A day-0 management-entity property** (`mgmt_entity_interface_info`,
+  IFA011 §7.1.12). Rejected:
+  - the AMF never initiates contact with the EM, so it needs no address;
+  - the property's keys would be ours to define, which the customer could
+    not be expected to fill.
+- **The NRF URI in `commModelConfiguration`** (TS 28.541 §5.3.69). Rejected:
+  - the attribute is a free-form string;
+  - TS 23.003 defines a complete NRF-finding procedure instead.
+- **Direct-mode certificates** (TS 33.310 §10). Rejected for now: the
+  delivery of initial trust and the CA address is left to implementation.
+- **Self-announcement through the MnS Registry** (TS 28.537 §5) **or O-RAN
+  Cloudified NF Registration** (O1 §6.10). Rejected: in the NFV path, the EM
+  learns of instances from VNF lifecycle notifications.
+- **The SOL002 VNF Configuration interface.** Rejected: there is nothing
+  left for it to carry (§8).
+- **The AMF creates its own managed objects with defaults.** Rejected:
+  management creates them (TS 28.511 §4.4.1; TS 28.531 §7.10).
+
+## Consequences
+
+- **The AMF VNF has two VNFCs.** Its workers are stateless. Its store VNFC
+  holds the VNF's only persistent volume. UE contexts belong in the UDSF.
+- **The AMF needs delegation-mode certificates.**
+- **AMF start-up changes:** in the product path it serves nothing until the
+  EM has configured it. TOML stays only for development and lab runs.
+- **ARCHITECTURE.md must be updated** to describe the embedded MnS producer,
+  the VNF package, certificates and this lifecycle.
+- **Every NF needs an NRM mapping.** Each NF follows with its own package,
+  one at a time.
+- **CI gains a Kubernetes end-to-end job** for the package.
+
+## Open questions
+
+**For the customer:**
+
+1. The management solution set: RESTful HTTP or YANG/NETCONF.
+2. Management services beyond provisioning: fault supervision, performance
+   (TS 28.552), file or streaming reporting.
+3. VNFD form and versions: SOL001 or SOL006, and the SOL001/SOL004
+   versions their NFVO accepts.
+4. `vnfm_info`: a generic ETSI VNFM, or their own.
+5. Container images: inside the CSAR, or from their registry.
+6. Package signing: option 1 or 2, and whose CA.
+7. Whether they expect graceful drain (LCM coordination) on heal, scale-in
+   and upgrade.
+
+**For corus:**
+
+- NF Sets and replicas: how the AMF Set maps to `ManagedElement`s and VNF
+  instances. Needs the TS 28.541 set IOCs.
+- The O-RAN texts were read from an unofficial mirror. Check them against
+  the official specifications.

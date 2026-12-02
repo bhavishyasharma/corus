@@ -1,0 +1,55 @@
+//! A stand-in for an operator's EM, for labs and tests only (ADR 0006
+//! §10): it creates an NF's managed objects through the NF's provisioning
+//! MnS, as an EM does after the NF is instantiated (TS 28.511 §4.4.1;
+//! TS 28.531 §7.10).
+//!
+//! `corus-test-em <MnS root> <ManagedElement.json>…` PUTs each
+//! `ManagedElement` (with everything it contains) to
+//! `<MnS root>/ManagedElement=<id>`, waiting up to 10 s for the NF to
+//! listen. The MnS root is such as `http://127.0.0.1:7900/ProvMnS/v19`.
+
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use serde_json::Value;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args().skip(1);
+    let usage = "usage: corus-test-em <MnS root> <ManagedElement.json>…";
+    let root = args.next().context(usage)?;
+    let files: Vec<String> = args.collect();
+    if files.is_empty() {
+        bail!(usage);
+    }
+    let http = reqwest::Client::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?;
+        let me: Value = serde_json::from_str(&text).with_context(|| format!("parsing {file}"))?;
+        let id = me["id"]
+            .as_str()
+            .with_context(|| format!("{file}: the ManagedElement needs an id"))?;
+        let url = format!("{}/ManagedElement={id}", root.trim_end_matches('/'));
+        let mut tries = 0;
+        let response = loop {
+            match http.put(&url).json(&me).send().await {
+                Ok(r) => break r,
+                Err(e) if tries < 100 => {
+                    tries += 1;
+                    if tries == 1 {
+                        eprintln!("waiting for {url}: {e}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return Err(e).with_context(|| format!("PUT {url}")),
+            }
+        };
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("PUT {url}: {status}: {body}");
+        }
+        println!("{status} ManagedElement={id}");
+    }
+    Ok(())
+}

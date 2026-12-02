@@ -1,0 +1,165 @@
+//! The SMF run from its managed objects (ADR 0006): an `SmfFunction`
+//! (TS 28.541) under its `ManagedElement`.
+//!
+//! - DNNs and their slices: `SmfInfo` (`sNssaiSmfInfoList`).
+//! - N4: `EP_N4`, its `localAddress` and, for the UPF, its
+//!   `remoteAddress` (PFCP's port, TS 29.244).
+//! - SBI: the `sAP` of its `ManagedNFService`s.
+//! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
+//! - Vendor data `corus-smf`: a serving SCP; per DNN the UE address pool,
+//!   DNS servers and Session-AMBR (the NRM has no attributes for them);
+//!   peers' addresses; the usage report period.
+
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr};
+
+use corus_mns::host::{self, BoxFuture, Context, Function};
+use corus_mns::{MnsError, attributes, vsdata};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::config::{Config, DnnConfig, N4Config, SbiConfig, UpfConfig};
+
+/// Settings of one DNN, in `vsData`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct DnnSettings {
+    pub pool: String,
+    #[serde(default)]
+    pub dns: Vec<Ipv4Addr>,
+    pub ambr_uplink_kbps: u32,
+    pub ambr_downlink_kbps: u32,
+}
+
+/// `vsData` of the `corus-smf` container.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct VsData {
+    /// The serving SCP's API root (TS 23.501 §6.3.16).
+    pub scp: Option<String>,
+    /// Per DNN of `SmfInfo`.
+    pub dnns: BTreeMap<String, DnnSettings>,
+    pub amf_api_root: Option<String>,
+    pub udm_api_root: Option<String>,
+    pub pcf_api_root: Option<String>,
+    pub chf_api_root: Option<String>,
+    pub usage_report_period: u32,
+}
+
+impl Default for VsData {
+    fn default() -> Self {
+        VsData {
+            scp: None,
+            dnns: BTreeMap::new(),
+            amf_api_root: None,
+            udm_api_root: None,
+            pcf_api_root: None,
+            chf_api_root: None,
+            usage_report_period: Config::default().usage_report_period,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Smf;
+
+fn bad(attribute: &str, why: impl std::fmt::Display) -> MnsError {
+    MnsError::validation(format!("{attribute}: {why}")).with_bad("badAttributes", vec![attribute.to_string()])
+}
+
+impl Function for Smf {
+    type Config = Config;
+    const CLASS: &'static str = "SmfFunction";
+    const NF: &'static str = "smf";
+
+    fn derive(&self, ctx: &Context) -> Result<Config, MnsError> {
+        let vs: VsData = vsdata::read(ctx.function, Self::NF)?;
+        let sap = host::sbi_sap(ctx.function)?;
+        let n4 = host::endpoint(ctx.function, "EP_N4")?.ok_or_else(|| MnsError::validation("an EP_N4 is needed"))?;
+        let upf =
+            host::remote(ctx.function, "EP_N4")?.ok_or_else(|| bad("EP_N4", "remoteAddress (the UPF) is needed"))?;
+        let mut dnns = Vec::new();
+        let infos = attributes(ctx.function)
+            .get("SmfInfo")
+            .and_then(Value::as_array)
+            .ok_or_else(|| bad("SmfInfo", "is needed"))?;
+        for item in infos
+            .iter()
+            .flat_map(|i| i["sNssaiSmfInfoList"].as_array().into_iter().flatten())
+        {
+            let sst = item["sNSSAI"]["sst"]
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or_else(|| bad("SmfInfo", "sNSSAI.sst"))?;
+            let sd = item["sNSSAI"]["sd"].as_str().map(str::to_lowercase);
+            for d in item["dnnSmfInfoList"].as_array().into_iter().flatten() {
+                let dnn = d["dnn"]
+                    .as_str()
+                    .ok_or_else(|| bad("SmfInfo", "dnnSmfInfoList[].dnn"))?;
+                let s = vs.dnns.get(dnn).ok_or_else(|| {
+                    MnsError::validation(format!("vendor data corus-smf has no settings for DNN {dnn:?}"))
+                        .with_bad("badAttributes", vec!["vsData".into()])
+                })?;
+                dnns.push(DnnConfig {
+                    dnn: dnn.to_string(),
+                    sst,
+                    sd: sd.clone(),
+                    pool: s.pool.clone(),
+                    dns: s.dns.clone(),
+                    ambr_uplink_kbps: s.ambr_uplink_kbps,
+                    ambr_downlink_kbps: s.ambr_downlink_kbps,
+                });
+            }
+        }
+        if dnns.is_empty() {
+            return Err(bad("SmfInfo", "names no DNN"));
+        }
+        Ok(Config {
+            sbi: SbiConfig { bind: sap },
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            n4: N4Config {
+                bind: if n4.port() == 0 {
+                    SocketAddr::new(n4.ip(), corus_pfcp::PORT)
+                } else {
+                    n4
+                },
+            },
+            upf: UpfConfig {
+                n4: SocketAddr::new(upf, corus_pfcp::PORT),
+            },
+            dnns,
+            amf_api_root: vs.amf_api_root,
+            udm_api_root: vs.udm_api_root,
+            pcf_api_root: vs.pcf_api_root,
+            chf_api_root: vs.chf_api_root,
+            usage_report_period: vs.usage_report_period,
+        })
+    }
+
+    fn run(&self, config: Config, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>> {
+        Box::pin(crate::run(config, stop))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lab's seed (lab/nrm/smf.json) is valid NRM and runs this NF.
+    #[test]
+    fn lab_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/smf.json")).unwrap();
+        let deployment: toml::Table = toml::from_str(r#""#).unwrap();
+        let config = corus_mns::host::derive_seed(Smf, &me, &deployment).unwrap();
+        println!("{config:?}");
+    }
+
+    /// The benchmark's seed (lab/bench/corus/nrm/smf.json) runs this NF.
+    #[test]
+    fn bench_seed() {
+        let me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../lab/bench/corus/nrm/smf.json")).unwrap();
+        let deployment: toml::Table = toml::from_str(r#""#).unwrap();
+        corus_mns::host::derive_seed(Smf, &me, &deployment).unwrap();
+    }
+}

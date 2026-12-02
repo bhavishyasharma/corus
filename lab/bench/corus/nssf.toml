@@ -1,15 +1,12 @@
-[sbi]
-bind = "127.0.0.1:7784"
+# corus-nssf's bootstrap for the benchmark: its managed objects are in nrm/nssf.json.
 
-[nrf]
-api-root = "http://127.0.0.1:7777"
+# The NRF is provisioned into the NF (TS 23.003 §28.3.2.3.1), as Open5GS's NFs are configured.
+nrf-api-root = "http://127.0.0.1:7777"
 
-[plmn]
-mcc = "001"
-mnc = "01"
+[mns]
+bind = "127.0.0.1:7908"
+store-key = "bench-nssf"
 
-# SST 1 in both of the lab's tracking areas. The AMF finds the NSSF through
-# the NRF and asks it for the UE's slices at each registration.
-[[slices]]
-sst = 1
-tacs = [1, 2]
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

@@ -1,54 +1,11 @@
-[sbi]
-bind = "127.0.0.1:7783"
+# corus-pcf's bootstrap (ADR 0006 §3): only what it needs before its EM
+# configures it. Its managed objects are in lab/nrm/pcf.json; run.sh
+# creates them through its provisioning MnS.
 
-[nrf]
-api-root = "http://127.0.0.1:7777"
-scp = "http://127.0.0.1:7790"
+[mns]
+bind = "127.0.0.1:7907"
+store-key = "lab-pcf"
 
-# The UDR is discovered through the NRF. run.sh provisions the UE's policy
-# data with the subscriber category "gold", then moves it to "silver".
-
-# Over its data cap at the CHF, a UE's downlink is limited to 10 Mbps.
-[[sm-policies]]
-policy-counter = "data-cap"
-counter-status = "exceeded"
-max-session-ambr-downlink = "10 Mbps"
-
-# The subscription's Session-AMBR and default QoS are authorised as they
-# are, but a "silver" UE's downlink is limited.
-[[sm-policies]]
-subscriber-category = "silver"
-max-session-ambr-downlink = "500 Mbps"
-
-# A "gold" UE's pings from the DN host get a QoS flow of their own (QFI
-# 2); the rule goes when the UE becomes "silver".
-[[pcc-rules]]
-id = "dn-ping"
-subscriber-category = "gold"
-precedence = 10
-flows = ["permit out 1 from 10.201.0.2 to assigned"]
-5qi = 6
-
-# The RFSP index goes to the gNB.
-[[am-policies]]
-subscriber-category = "gold"
-rfsp = 1
-
-[[am-policies]]
-rfsp = 2
-
-# URSP: all of the UE's traffic goes in an IPv4 PDU session for "internet".
-# The PCF sends it to the UE through the AMF (UERANSIM ignores it).
-[[ursp-rules]]
-precedence = 255
-
-[[ursp-rules.routes]]
-precedence = 1
-dnn = "internet"
-pdu-session-type = "IPV4"
-
-# QoS an AF can ask for through the NEF (AsSessionWithQoS): run.sh asks
-# for "lab-video" for UDP from the DN host, a QoS flow of its own.
-[[qos-references]]
-name = "lab-video"
-5qi = 7
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

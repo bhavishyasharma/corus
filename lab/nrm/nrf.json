@@ -1,0 +1,38 @@
+{
+  "id": "nrf-0",
+  "attributes": {
+    "userLabel": "corus lab nrf"
+  },
+  "NrfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "plmnInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ],
+        "sBIFqdn": "nrf.5gc.mnc001.mcc001.3gppnetwork.org"
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 80
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ]
+    }
+  ]
+}

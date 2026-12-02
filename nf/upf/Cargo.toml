@@ -16,6 +16,7 @@ name = "corus-upf"
 path = "src/main.rs"
 
 [dependencies]
+corus-mns.workspace = true
 anyhow.workspace = true
 corus-gtpu = { path = "../../crates/gtpu" }
 corus-pfcp = { path = "../../crates/pfcp" }

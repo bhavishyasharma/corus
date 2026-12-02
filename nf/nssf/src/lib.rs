@@ -12,6 +12,7 @@
 //! The NSSF registers with the NRF when one is configured.
 
 pub mod config;
+pub mod managed;
 pub mod selection;
 
 use std::collections::HashMap;

@@ -1,9 +1,11 @@
-# The SMSF is the service centre too: messages come from this address.
-sc-address = "15550000000"
+# corus-smsf's bootstrap (ADR 0006 §3): only what it needs before its EM
+# configures it. Its managed objects are in lab/nrm/smsf.json; run.sh
+# creates them through its provisioning MnS.
 
-[sbi]
-bind = "127.0.0.1:7786"
+[mns]
+bind = "127.0.0.1:7910"
+store-key = "lab-smsf"
 
-[nrf]
-api-root = "http://127.0.0.1:7777"
-scp = "http://127.0.0.1:7790"
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

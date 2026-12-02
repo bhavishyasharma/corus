@@ -1,20 +1,11 @@
-[sbi]
-bind = "127.0.0.1:7782"
+# corus-smf's bootstrap (ADR 0006 §3): only what it needs before its EM
+# configures it. Its managed objects are in lab/nrm/smf.json; run.sh
+# creates them through its provisioning MnS.
 
-[nrf]
-api-root = "http://127.0.0.1:7777"
-scp = "http://127.0.0.1:7790"
+[mns]
+bind = "127.0.0.1:7914"
+store-key = "lab-smf"
 
-[n4]
-bind = "127.0.0.1:8805"
-
-[upf]
-n4 = "127.0.0.2:8805"
-
-[[dnns]]
-dnn = "internet"
-sst = 1
-pool = "10.45.0.0/16"
-dns = ["8.8.8.8"]
-ambr-uplink-kbps = 1000000
-ambr-downlink-kbps = 1000000
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"

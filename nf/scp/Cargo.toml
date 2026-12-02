@@ -16,6 +16,7 @@ name = "corus-scp"
 path = "src/main.rs"
 
 [dependencies]
+corus-mns.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 bytes.workspace = true

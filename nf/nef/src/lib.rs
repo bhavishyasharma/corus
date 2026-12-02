@@ -20,6 +20,7 @@
 pub mod as_session;
 pub mod capif;
 pub mod config;
+pub mod managed;
 pub mod monitoring;
 
 use std::collections::HashMap;

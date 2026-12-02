@@ -1,0 +1,98 @@
+{
+  "id": "pcf-0",
+  "attributes": {
+    "userLabel": "corus lab pcf"
+  },
+  "PcfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "pLMNInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7783
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-pcf",
+            "vsDataFormatVersion": "corus-pcf/1",
+            "vsData": {
+              "sm-policies": [
+                {
+                  "policy-counter": "data-cap",
+                  "counter-status": "exceeded",
+                  "max-session-ambr-downlink": "10 Mbps"
+                },
+                {
+                  "subscriber-category": "silver",
+                  "max-session-ambr-downlink": "500 Mbps"
+                }
+              ],
+              "pcc-rules": [
+                {
+                  "id": "dn-ping",
+                  "subscriber-category": "gold",
+                  "precedence": 10,
+                  "flows": [
+                    "permit out 1 from 10.201.0.2 to assigned"
+                  ],
+                  "5qi": 6
+                }
+              ],
+              "am-policies": [
+                {
+                  "subscriber-category": "gold",
+                  "rfsp": 1
+                },
+                {
+                  "rfsp": 2
+                }
+              ],
+              "ursp-rules": [
+                {
+                  "precedence": 255,
+                  "routes": [
+                    {
+                      "precedence": 1,
+                      "dnn": "internet",
+                      "pdu-session-type": "IPV4"
+                    }
+                  ]
+                }
+              ],
+              "qos-references": [
+                {
+                  "name": "lab-video",
+                  "5qi": 7
+                }
+              ],
+              "scp": "http://127.0.0.1:7790"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

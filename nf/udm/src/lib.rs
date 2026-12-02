@@ -12,6 +12,7 @@
 
 pub mod config;
 pub mod ee;
+pub mod managed;
 pub mod sdm;
 pub mod suci;
 pub mod udr;
