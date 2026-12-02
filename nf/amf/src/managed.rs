@@ -7,6 +7,8 @@
 //! - Tracking areas: `amfInfo.taiList`.
 //! - N2: `EP_N2`'s `localAddress`.
 //! - SBI: the `sAP` of its `ManagedNFService`s.
+//! - In a pod, it listens on all addresses at those ports and advertises
+//!   the managed addresses ([`corus_mns::host::Listen`]).
 //! - The NRF: found from the PLMN (TS 23.003 §28.3.2.3).
 //! - Everything else, from vendor data `corus-amf`: the registration-area
 //!   policy, security algorithms, timers, peers' addresses, a serving SCP.
@@ -139,8 +141,12 @@ impl Function for Amf {
             tacs,
             registration_area: vs.registration_area,
             slices,
-            n2: N2Config { bind: n2 },
-            sbi: SbiConfig { bind: sap },
+            n2: N2Config {
+                bind: ctx.listen("n2", "EP_N2", n2)?,
+            },
+            sbi: SbiConfig {
+                bind: ctx.listen("sbi", "ManagedNFService", sap)?,
+            },
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
             ausf: vs.ausf,
             smf: vs.smf,
@@ -172,6 +178,36 @@ mod tests {
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         let config = corus_mns::host::derive_seed(Amf, &me, &deployment).unwrap();
         println!("{config:?}");
+    }
+
+    /// In its VNF's pod, the AMF listens on all addresses at the ports the
+    /// VNFD declares, advertising the managed SBI address to the NRF; a
+    /// managed port the VNFD doesn't declare is refused.
+    #[test]
+    fn in_a_pod() {
+        use corus_mns::host::{Listen, Settings, derive_seed_with};
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/amf.json")).unwrap();
+        let function = &me["AmfFunction"][0];
+        let sap = corus_mns::host::sbi_sap(function.as_object().unwrap()).unwrap();
+        let n2 = corus_mns::host::endpoint(function.as_object().unwrap(), "EP_N2")
+            .unwrap()
+            .unwrap();
+        let settings = |sbi: u16| Settings {
+            listen: Listen {
+                any: true,
+                ports: [("sbi".to_string(), sbi), ("n2".to_string(), n2.port())].into(),
+            },
+            ..Settings::default()
+        };
+        let config = derive_seed_with(Amf, &me, settings(sap.port())).unwrap();
+        assert!(config.sbi.bind.ip().is_unspecified());
+        assert_eq!(config.sbi.bind.port(), sap.port());
+        assert!(config.n2.bind.ip().is_unspecified());
+        assert_eq!(config.n2.bind.port(), n2.port());
+        assert_eq!(config.nrf.unwrap().advertise, Some(sap.ip()));
+
+        let refused = derive_seed_with(Amf, &me, settings(sap.port() + 1)).unwrap_err();
+        assert!(refused.to_string().contains("ManagedNFService"), "{refused}");
     }
 
     /// The benchmark's seed (lab/bench/corus/nrm/amf.json) runs this NF.

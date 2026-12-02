@@ -122,12 +122,55 @@ The VNFD declares:
 - **An internal virtual link** (`VnfVirtualLink`) between the workers and
   the store. It is internal to the VNF, so no customer entity uses it.
 - **Certificates** (IFA011 §7.1.19; SOL001 `tosca.nodes.nfv.Certificate`),
-  in **delegation mode** (§3):
+  in **delegation mode** (§3), once the AMF has TLS:
   - a `VNFCI_CERT` for SBI and N2 TLS;
   - a `VNFOAM_CERT` for the MnS.
+  Until then the VNFD declares none, so MANO is not asked for certificates
+  the AMF would not use.
 - **No configurable properties** beyond the standard ones.
 - **No VNF indicators and no LCM coordination actions.** The optional
   SOL002 interfaces therefore stay optional (§8).
+
+**How the package is built** (`cargo xtask package`, deploy/README.md):
+
+- **Structure:** a CSAR with a `TOSCA-Metadata` directory (SOL004 §4.1.2).
+  The VNFD is written to SOL001 V5.4.1 (TOSCA Simple Profile YAML 1.3), and
+  the package bundles the ETSI type files it imports, so onboarding needs
+  no network.
+- **Integrity and authenticity: option 1** (SOL004 §5.1):
+  - the manifest holds a SHA-256 digest of every file;
+  - the manifest is signed with CMS, appended in PEM (§5.3);
+  - every artifact has its own detached CMS signature beside it (§5.4);
+  - the provider's certificate is in the package (`ETSI-Entry-Certificate`).
+  The customer's NFVO validates against our root, installed out of band
+  (§5.1).
+- **Images: our registry by default.** Each image is referenced at the
+  corus registry and pinned by digest:
+  - in the VNFD, a `SwImage` whose `file` is the image's OCI manifest URI;
+  - in the manifest, an external artifact with that digest and its
+    signature file (SOL004 §5.4);
+  - in the chart's values, `<registry>/<name>:<tag>@sha256:<digest>`.
+- **A customer's own registry: a separate release.** When a customer asks,
+  we build the package for their registry and sign it separately:
+  - the images are carried in the package, for their NFVO to push to the
+    CIR (IFA040 §5.2.5);
+  - the chart names their registry;
+  - the digests are unchanged, because a pushed archive keeps them;
+  - each release has its own `descriptor_id`.
+- **Names and ports are fixed:**
+  - Kubernetes objects are named `corus-amf…`, so the VDUs'
+    `mcio_identification_data` can name them. The VNFM gives each VNF
+    instance its own namespace.
+  - The VirtualCps declare their ports with `portConfigurable: false`:
+    N2 38412/SCTP, SBI 8000, MnS 8080.
+- **The managed addresses are the Services' addresses.** The EM writes the
+  addresses it learns from `extCpInfo` into the managed objects, so they
+  are not the pod's own:
+  - the AMF listens on all addresses, at the managed ports;
+  - it advertises the managed addresses;
+  - it refuses a managed port the VNFD does not declare.
+- **`vnfm_info`:** `etsivnfm:v5.4.1`, the version we built against. A
+  customer release can name another (Open question 3).
 
 ### 3. Day 0: identity and credentials only, by delegation-mode certificate management
 
@@ -418,13 +461,19 @@ tree from the store, and a healed store comes back with its volume.
      state through notifications;
    - the NF Instance ID from the certificate;
    - the NRF from TS 23.003.
-3. **The AMF's Helm chart:**
-   - the workers as a Deployment;
-   - the store as a StatefulSet with the volume claim;
-   - certificate Secrets mounted as volumes;
+3. **The AMF's Helm chart** (`deploy/charts/corus-amf`):
+   - the workers as a Deployment, one replica until committed changes
+     propagate between workers;
+   - the store (PostgreSQL) as a StatefulSet with the volume claim, reached
+     only by the workers;
+   - certificate Secrets mounted as volumes, once the AMF has TLS;
    - Services for N2, SBI and MnS, plus an internal Service for the store.
-4. **A packaging xtask:** it generates the VNFD, manifest and ChangeLog,
-   builds and signs the CSAR, and checks it against SOL004.
+4. **A packaging xtask:**
+   - `cargo xtask package` fills in the VNFD, the manifest and the chart's
+     image references, then builds and signs the CSAR;
+   - `cargo xtask check-package` checks a CSAR as an NFVO onboards it:
+     SOL004 structure, digests, signatures against a trust root, and the
+     VNFD against the SOL001 types.
 5. **Test-only stand-ins** for the customer's side (§10). These are not
    product components.
 
@@ -490,6 +539,8 @@ to do anything a specification does not define.
 | Configuration the NRM has no attribute for | TS 28.622 §4.3.9: `VsDataContainer`, "a container for vendor specific data", e.g. "parameters for … a timer". | One container per NF (`corus-<nf>`, `corus-<nf>/1`). Its content is documented by corus. |
 | The CAPIF core function | No SA5 NRM has a class for it. TS 28.541 has only the NEF's `isCAPIFSup`. | `corus-capif` keeps its TOML configuration. It cannot be provisioned through ProvMnS until an NRM class exists. |
 | Certificate mode | IFA026: a VNF supports one mode; generic MANO supports both. | Delegation mode. Direct mode would need OAM-provided initial trust and CA address, whose delivery TS 33.310 §10.2 leaves to implementation. |
+| An image in another registry | SOL018 table 6.2.2.1-5: the VNFM builds a container's image reference from the Grant's `cirConnectionInfo` and the `SwImage` name and version. SOL018 §6.2.1.3: run-time inputs reach a Helm chart as `values.yaml` overrides, under keys the chart defines. No specification names the key, and the `HelmParamMappingScript` (SOL001 §6.3.4) does not see the Grant. | The chart's image references default to our registry, pinned by digest, so a VNFM needs to set nothing. A customer who wants their own registry gets a release built and signed for it. A VNFM that rewrites the image anyway can set `amf.image` and `store.image`. |
+| The MnS's own address | The VNF learns no `extCpInfo`. Every notification identifies its object (TS 28.532 §11.0.2); in the RESTful solution set, `href` is the object's URI. | `href` uses the MnS Service's cluster DNS name. An EM outside the cluster identifies objects by `systemDN`, which is exact. |
 
 ## Alternatives considered
 
@@ -540,10 +591,13 @@ to do anything a specification does not define.
 2. Management services beyond provisioning: fault supervision, performance
    (TS 28.552), file or streaming reporting.
 3. VNFD form and versions: SOL001 or SOL006, and the SOL001/SOL004
-   versions their NFVO accepts.
+   versions their NFVO accepts. We build to SOL001 V5.4.1 and SOL004
+   V5.1.1 (`vnfm_info` `etsivnfm:v5.4.1`).
 4. `vnfm_info`: a generic ETSI VNFM, or their own.
-5. Container images: inside the CSAR, or from their registry.
-6. Package signing: option 1 or 2, and whose CA.
+5. Container images: from our registry (the default), or a release for
+   theirs.
+6. Package signing: we use option 1. Their NFVO needs our root
+   certificate, delivered out of band.
 7. Whether they expect graceful drain (LCM coordination) on heal, scale-in
    and upgrade.
 

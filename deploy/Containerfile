@@ -1,0 +1,30 @@
+# The container image of one corus NF, as its VNF package references it
+# (ADR 0006 §2; deploy/README.md). From the repository root:
+#   container build --build-arg NF=amf -t corus-amf:<version> -f deploy/Containerfile .
+#
+# Alpine: the NF is a static musl binary on Alpine, the same release the
+# store's postgres:17-alpine image is built on, so nodes share the layer.
+ARG ALPINE=3.24
+
+FROM docker.io/library/rust:1.99-alpine${ALPINE} AS build
+ARG NF
+# cc for the crates that build C code; musl-dev for linking.
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY . .
+# The image's own stable toolchain, by its installed name: the repository's
+# rust-toolchain.toml says "stable", which makes rustup sync the channel.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    test -n "$NF" \
+ && RUSTUP_TOOLCHAIN="$(rustup default | cut -d' ' -f1)" cargo build --release --locked -p "corus-$NF" --bin "corus-$NF" \
+ && cp "target/release/corus-$NF" /corus-nf
+
+FROM docker.io/library/alpine:${ALPINE}
+ARG NF
+LABEL org.opencontainers.image.source="https://github.com/bhavishyasharma/corus" \
+      org.opencontainers.image.title="corus-${NF}" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
+COPY --from=build /corus-nf /usr/local/bin/corus-nf
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/corus-nf"]

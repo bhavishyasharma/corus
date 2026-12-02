@@ -36,12 +36,55 @@ pub struct Bootstrap {
     /// internal to the VNF (ADR 0006 §6).
     #[serde(default)]
     pub deployment: toml::Table,
+    /// How the NF listens on the addresses its managed objects give it.
+    #[serde(default)]
+    pub listen: Listen,
 }
 
 impl Bootstrap {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         Ok(toml::from_str(text)?)
     }
+
+    /// The settings other than the MnS's own.
+    pub fn settings(&self) -> Settings {
+        Settings {
+            nrf_api_root: self.nrf_api_root.clone(),
+            deployment: self.deployment.clone(),
+            listen: self.listen.clone(),
+        }
+    }
+}
+
+/// How an NF listens on the addresses of its managed objects (an `sAP`, an
+/// `EP_N2`'s `localAddress`).
+///
+/// By default it listens on exactly those addresses. In a VNF's pod they are
+/// its Services' addresses, which the EM learns from the VNF's external
+/// connection points, not the pod's own: there the NF listens on all
+/// addresses at the managed port, and still advertises the managed address
+/// (`any`). The VNFD fixes each Service's port, so the managed objects
+/// must use it (`ports`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Listen {
+    /// Listen on all addresses instead of the managed ones.
+    #[serde(default)]
+    pub any: bool,
+    /// The port of each interface (`sbi`, `n2`, …) as the VNFD declares it.
+    #[serde(default)]
+    pub ports: std::collections::BTreeMap<String, u16>,
+}
+
+/// What a hosted NF has besides its managed objects: its bootstrap without
+/// the MnS's own settings.
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    /// The NRF's API root, provisioned into the NF.
+    pub nrf_api_root: Option<String>,
+    /// The bootstrap's `[deployment]` table.
+    pub deployment: toml::Table,
+    pub listen: Listen,
 }
 
 /// What an NF's runtime configuration is derived from.
@@ -58,9 +101,40 @@ pub struct Context<'a> {
     pub nrf_api_root: Option<String>,
     /// The bootstrap's `[deployment]` table.
     pub deployment: &'a toml::Table,
+    /// How the NF listens on its managed addresses.
+    pub listen: &'a Listen,
 }
 
 impl Context<'_> {
+    /// Where to listen for `interface` (`sbi`, `n2`, …), whose managed
+    /// address is `managed`; see [`Listen`]. `attribute` names the managed
+    /// attribute for errors.
+    pub fn listen(
+        &self,
+        interface: &str,
+        attribute: &str,
+        managed: std::net::SocketAddr,
+    ) -> Result<std::net::SocketAddr, MnsError> {
+        if let Some(&port) = self.listen.ports.get(interface)
+            && managed.port() != port
+        {
+            return Err(MnsError::validation(format!(
+                "{attribute}: the port must be {port}, the {interface} port this VNF's descriptor declares, not {}",
+                managed.port()
+            ))
+            .with_bad("badAttributes", vec![attribute.to_string()]));
+        }
+        Ok(if self.listen.any {
+            let any = match managed {
+                std::net::SocketAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                std::net::SocketAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            };
+            std::net::SocketAddr::new(any, managed.port())
+        } else {
+            managed
+        })
+    }
+
     /// The `[deployment]` table read as `T`.
     pub fn deployment<T: serde::de::DeserializeOwned>(&self) -> Result<T, MnsError> {
         toml::Value::Table(self.deployment.clone())
@@ -111,8 +185,7 @@ struct Running<C> {
 /// Hosts a [`Function`] behind its provisioning MnS.
 pub struct Host<F: Function> {
     function: F,
-    nrf_override: Option<String>,
-    deployment: toml::Table,
+    settings: Settings,
     /// Assigned at the first start; reported into the tree.
     nf_instance_id: Mutex<Option<Uuid>>,
     running: Mutex<Option<Running<F::Config>>>,
@@ -150,11 +223,10 @@ pub fn plmn(function: &Map<String, Value>) -> Option<(String, String)> {
 }
 
 impl<F: Function> Host<F> {
-    pub fn new(function: F, nrf_override: Option<String>, deployment: toml::Table) -> Self {
+    pub fn new(function: F, settings: Settings) -> Self {
         Host {
             function,
-            nrf_override,
-            deployment,
+            settings,
             nf_instance_id: Mutex::new(None),
             running: Mutex::new(None),
             mns: OnceLock::new(),
@@ -206,7 +278,7 @@ impl<F: Function> Host<F> {
         }
         // An NRF provisioned into the NF, else self-constructed from its
         // PLMN. Without either, the NF runs without an NRF.
-        let nrf_api_root = match &self.nrf_override {
+        let nrf_api_root = match &self.settings.nrf_api_root {
             Some(root) => Some(root.clone()),
             None if F::USES_NRF => plmn(function).map(|(mcc, mnc)| nrf_api_root(&mcc, &mnc)),
             None => None,
@@ -216,7 +288,8 @@ impl<F: Function> Host<F> {
             ldn,
             nf_instance_id,
             nrf_api_root,
-            deployment: &self.deployment,
+            deployment: &self.settings.deployment,
+            listen: &self.settings.listen,
         })
     }
 
@@ -312,37 +385,55 @@ where
     S: Future<Output = ()> + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(bootstrap.mns.bind).await?;
-    let local = listener.local_addr()?;
     let key = bootstrap.mns.store_key.clone().unwrap_or_else(|| F::NF.to_string());
-    let store = Store::open(&bootstrap.mns.store, &key).await?;
+    let store = open_store(&bootstrap.mns.store, &key).await;
     serve(
         function,
-        bootstrap.nrf_api_root,
-        bootstrap.deployment,
+        bootstrap.settings(),
         store,
         listener,
-        local,
+        bootstrap.mns.uri.clone(),
         shutdown,
     )
     .await
 }
 
-/// [`run`] on a bound listener with an open store (for tests).
+/// The NF's store, waiting until it can be reached: in a VNF it is
+/// another VNFC, which may start later or be restarting (ADR 0006 §6). The
+/// NF serves nothing until then.
+async fn open_store(config: &crate::StoreConfig, key: &str) -> Store {
+    let mut delay = std::time::Duration::from_millis(500);
+    loop {
+        match Store::open(config, key).await {
+            Ok(store) => return store,
+            Err(e) => {
+                tracing::warn!(error = %e, "the store cannot be reached; retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(10));
+            }
+        }
+    }
+}
+
+/// [`run`] on a bound listener with an open store. `uri` is the MnS root as
+/// consumers reach it, for the `href` of notifications; by default the
+/// listener's address.
 pub async fn serve<F, S>(
     function: F,
-    nrf_api_root: Option<String>,
-    deployment: toml::Table,
+    settings: Settings,
     store: Store,
     listener: tokio::net::TcpListener,
-    local: std::net::SocketAddr,
+    uri: Option<String>,
     shutdown: S,
 ) -> anyhow::Result<()>
 where
     F: Function,
     S: Future<Output = ()> + Send + 'static,
 {
-    let host = Arc::new(Host::new(function, nrf_api_root, deployment));
-    let mns = Mns::start(host.clone(), store, format!("http://{local}{}", crate::BASE_PATH)).await?;
+    let local = listener.local_addr()?;
+    let uri = uri.unwrap_or_else(|| format!("http://{local}{}", crate::BASE_PATH));
+    let host = Arc::new(Host::new(function, settings));
+    let mns = Mns::start(host.clone(), store, uri.trim_end_matches('/').to_string()).await?;
     let _ = host.mns.set(Arc::downgrade(&mns));
     // A tree loaded from the store started the NF; report its ID too.
     if let Ok(Some((ldn, _))) = Host::<F>::locate(&mns.tree()) {
@@ -482,6 +573,18 @@ pub async fn shutdown_signal() {
 /// derive `F`'s configuration from it, as the NF would: for tests of
 /// seeds and mappings.
 pub fn derive_seed<F: Function>(function: F, me: &Value, deployment: &toml::Table) -> Result<F::Config, MnsError> {
+    derive_seed_with(
+        function,
+        me,
+        Settings {
+            deployment: deployment.clone(),
+            ..Settings::default()
+        },
+    )
+}
+
+/// [`derive_seed`] with all of an NF's [`Settings`].
+pub fn derive_seed_with<F: Function>(function: F, me: &Value, settings: Settings) -> Result<F::Config, MnsError> {
     let id = me["id"]
         .as_str()
         .ok_or_else(|| MnsError::validation("the ManagedElement needs an id"))?;
@@ -498,7 +601,7 @@ pub fn derive_seed<F: Function>(function: F, me: &Value, deployment: &toml::Tabl
         crate::validate::check_class(class, &Value::Object(node.clone()))
             .map_err(|e| MnsError::validation(format!("{}: {e}", crate::tree::dn(&ldn))))?;
     }
-    let host = Host::new(function, None, deployment.clone());
+    let host = Host::new(function, settings);
     let (ldn, node) = Host::<F>::locate(&tree)?.ok_or_else(|| MnsError::validation(format!("no {}", F::CLASS)))?;
     host.derive(&ldn, &node)
 }

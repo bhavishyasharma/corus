@@ -1,0 +1,155 @@
+//! The AMF's package, built from test images and a test PKI, checked as an
+//! NFVO checks it.
+
+use std::path::{Path, PathBuf};
+
+use super::*;
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
+    let dir = std::env::temp_dir().join(format!("corus-vnf-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    Scratch(dir)
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+/// Build the AMF's package; returns it and the trust anchor.
+fn amf(dir: &Path, registry: &str, embed_images: bool) -> (PathBuf, PathBuf) {
+    let (signer, trust) = sign::tests::test_pki(dir);
+    let mut images = BTreeMap::new();
+    for (name, tag) in [("corus-amf", "0.1.0"), ("postgres", "17-alpine")] {
+        let path = dir.join(format!("{name}.tar"));
+        std::fs::write(&path, oci::tests::archive(name, tag)).unwrap();
+        images.insert(name.to_string(), path);
+    }
+    let options = Options {
+        nf: "amf".into(),
+        version: "0.1.0".into(),
+        registry: registry.into(),
+        embed_images,
+        vnfm_info: DEFAULT_VNFM_INFO.into(),
+        images,
+        signer,
+        out: Some(dir.join("corus-amf.csar")),
+        released: chrono::DateTime::from_timestamp(1_790_000_000, 0).unwrap(),
+    };
+    (package(&root(), &options).unwrap(), trust)
+}
+
+#[test]
+fn the_amf_package_is_valid() {
+    let dir = scratch("external");
+    let (csar, trust) = amf(&dir.0, DEFAULT_REGISTRY, false);
+    let summary = check_package(&csar, &trust).unwrap();
+    assert!(summary.contains("2 images referenced"), "{summary}");
+
+    let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
+    let manifest = String::from_utf8(files["corus_amf.mf"].clone()).unwrap();
+    assert!(manifest.starts_with("metadata:\nvnfd_id: "), "{manifest}");
+    assert!(manifest.contains("Source: https://ghcr.io/v2/bhavishyasharma/corus-amf/manifests/sha256:"));
+    let chart = csar::read_chart(&files["Artifacts/Charts/corus-amf-0.1.0.tgz"]).unwrap();
+    let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
+    let image = csar::get_value(&values, "amf.image").unwrap();
+    assert!(
+        image.starts_with("ghcr.io/bhavishyasharma/corus-amf:0.1.0@sha256:"),
+        "{image}"
+    );
+    assert!(
+        String::from_utf8(chart["Chart.yaml"].clone())
+            .unwrap()
+            .contains("\nversion: 0.1.0\n")
+    );
+}
+
+#[test]
+fn a_customer_release_names_their_registry_and_carries_the_images() {
+    let dir = scratch("embedded");
+    let (csar, trust) = amf(&dir.0, "registry.customer.example/5gc", true);
+    let summary = check_package(&csar, &trust).unwrap();
+    assert!(summary.contains("3 artifacts' signatures verified"), "{summary}");
+    let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
+    assert!(files.contains_key("Artifacts/Images/corus-amf.tar.sig.cms"));
+    let chart = csar::read_chart(&files["Artifacts/Charts/corus-amf-0.1.0.tgz"]).unwrap();
+    let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
+    assert!(
+        csar::get_value(&values, "store.image")
+            .unwrap()
+            .starts_with("registry.customer.example/5gc/postgres:17-alpine@sha256:")
+    );
+    // A different package: a different descriptor.
+    let default = scratch("default");
+    let (other, _) = amf(&default.0, DEFAULT_REGISTRY, false);
+    let id = |p: &Path| {
+        let files = csar::read_zip(&std::fs::read(p).unwrap()).unwrap();
+        let m = Manifest::parse(
+            Manifest::split(std::str::from_utf8(&files["corus_amf.mf"]).unwrap())
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        m.get("vnfd_id").unwrap().to_string()
+    };
+    assert_ne!(id(&csar), id(&other));
+}
+
+#[test]
+fn the_package_is_reproducible() {
+    let dir = scratch("repro");
+    let (a, _) = amf(&dir.0, DEFAULT_REGISTRY, false);
+    let a = csar::read_zip(&std::fs::read(a).unwrap()).unwrap();
+    let dir2 = scratch("repro2");
+    let (b, _) = amf(&dir2.0, DEFAULT_REGISTRY, false);
+    let b = csar::read_zip(&std::fs::read(b).unwrap()).unwrap();
+    // Everything but the signatures and the certificates (a new PKI).
+    let same = |k: &String| !k.ends_with(".cms") && !k.ends_with(".cert") && !k.ends_with(".mf");
+    assert_eq!(
+        a.iter().filter(|(k, _)| same(k)).collect::<Vec<_>>(),
+        b.iter().filter(|(k, _)| same(k)).collect::<Vec<_>>()
+    );
+}
+
+/// Rewrite one file of a package, keeping the rest.
+fn tamper(csar: &Path, path: &str, edit: impl Fn(&mut Vec<u8>)) -> PathBuf {
+    let mut files = csar::read_zip(&std::fs::read(csar).unwrap()).unwrap();
+    edit(files.get_mut(path).unwrap());
+    let out = csar.with_extension("tampered.csar");
+    let stamp = csar::Stamp(chrono::DateTime::from_timestamp(0, 0).unwrap());
+    std::fs::write(&out, csar::write_zip(&files, stamp).unwrap()).unwrap();
+    out
+}
+
+#[test]
+fn onboarding_refuses_a_tampered_or_untrusted_package() {
+    let dir = scratch("tamper");
+    let (csar, trust) = amf(&dir.0, DEFAULT_REGISTRY, false);
+
+    let changed_chart = tamper(&csar, "Artifacts/Charts/corus-amf-0.1.0.tgz", |d| d.push(0));
+    let err = check_package(&changed_chart, &trust).unwrap_err().to_string();
+    assert!(err.contains("its digest does not match the manifest"), "{err}");
+    assert!(err.contains("signature"), "{err}");
+
+    let changed_manifest = tamper(&csar, "corus_amf.mf", |d| {
+        let text = String::from_utf8(d.clone())
+            .unwrap()
+            .replace("vnf_provider_id: corus", "vnf_provider_id: evil");
+        *d = text.into_bytes();
+    });
+    let err = check_package(&changed_manifest, &trust).unwrap_err().to_string();
+    assert!(err.contains("the manifest's signature"), "{err}");
+
+    let other = scratch("other-ca");
+    let (_, other_trust) = sign::tests::test_pki(&other.0);
+    let err = check_package(&csar, &other_trust).unwrap_err().to_string();
+    assert!(err.contains("the manifest's signature"), "{err}");
+}

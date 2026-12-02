@@ -1,0 +1,115 @@
+# The store VNFC: the VNF's only stateful VNFC, holding the AMF's managed
+# objects on its volume (ADR 0006 §6). VDU "store" in the VNFD.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: corus-amf-store
+  labels:
+    {{- include "corus-amf.labels" . | nindent 4 }}
+    {{- include "corus-amf.selector.store" . | nindent 4 }}
+spec:
+  serviceName: corus-amf-store
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "corus-amf.selector.store" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "corus-amf.labels" . | nindent 8 }}
+        {{- include "corus-amf.selector.store" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+      containers:
+        - name: store
+          image: {{ .Values.store.image | quote }}
+          env:
+            - name: POSTGRES_USER
+              value: corus
+            - name: POSTGRES_DB
+              value: corus
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: corus-amf-store
+                  key: password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: store
+              containerPort: {{ include "corus-amf.port.store" . }}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "corus", "-d", "corus"]
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "corus", "-d", "corus"]
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.store.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "corus-amf.selector.store" . | nindent 10 }}
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.store.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.store.storage | quote }}
+---
+# Internal to the VNF: only the AMF workers reach the store.
+apiVersion: v1
+kind: Service
+metadata:
+  name: corus-amf-store
+  labels:
+    {{- include "corus-amf.labels" . | nindent 4 }}
+    {{- include "corus-amf.selector.store" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "corus-amf.selector.store" . | nindent 4 }}
+  ports:
+    - name: store
+      port: {{ include "corus-amf.port.store" . }}
+      targetPort: store
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: corus-amf-store
+  labels:
+    {{- include "corus-amf.labels" . | nindent 4 }}
+    {{- include "corus-amf.selector.store" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "corus-amf.selector.store" . | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "corus-amf.selector.amf" . | nindent 14 }}
+      ports:
+        - port: {{ include "corus-amf.port.store" . }}

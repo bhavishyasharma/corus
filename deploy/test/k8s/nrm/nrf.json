@@ -1,0 +1,23 @@
+{
+  "id": "nrf-0",
+  "attributes": { "userLabel": "test NRF" },
+  "NrfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "plmnInfoList": [ { "plmnId": { "mcc": "001", "mnc": "01" }, "snssai": { "sst": 1 } } ],
+        "sBIFqdn": "nrf.5gc.mnc001.mcc001.3gppnetwork.org"
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": { "host": "0.0.0.0", "port": 7777 },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ]
+    }
+  ]
+}

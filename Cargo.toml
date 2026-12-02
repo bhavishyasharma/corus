@@ -60,6 +60,14 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# Keep target/ small: every test binary links the generated SBI models,
+# and full debug info made a debug build hundreds of GB. Backtraces keep
+# file and line; dependencies carry no debug info. (`test` inherits `dev`.)
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
 # Crypto is slow unoptimised; tests run it a lot.
 [profile.dev.package.aes]
 opt-level = 3

@@ -10,6 +10,11 @@ errors in them are fixed during code generation, and each fix is listed in
 | `ngap/NGAP-38413-j40.asn` | ASN.1 extracted from TS 38.413 V19.4.0 (`38413-j40.zip`), between the `-- ASN1START` and `-- ASN1STOP` markers | V19.4.0 |
 | `pfcp/ts29244-j60-*.tsv` | The message type and IE type tables of TS 29.244 (`29244-j60.zip`), extracted by `pfcp/extract_types.py` | V19.6.0 |
 | `nas/ts24501-j80-ies.tsv` | The message content tables of TS 24.501 clause 8 (`24501-j80.zip`), extracted by `nas/extract_ie_tables.py` | V19.8.0 |
+| `etsi/sol001/` | The TOSCA type definitions of ETSI GS NFV-SOL 001 from the ETSI Forge repository [`nfv/SOL001`](https://forge.etsi.org/rep/nfv/SOL001), tag `v5.4.1`, under ETSI's BSD 3-Clause licence (`LICENSE`) | V5.4.1 |
+
+`etsi/sol001/` is not an input to `cargo xtask codegen`: `cargo xtask
+package` bundles it into VNF packages, and `cargo xtask check-package`
+checks VNFDs against it.
 
 `5g-apis/` holds every YAML file in the upstream repository, including the
 SA5 management models (TS 28.xxx), not only the SBI APIs.

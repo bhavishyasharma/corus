@@ -1,0 +1,26 @@
+# The VNF's external connection points (VirtualCp in the VNFD): N2 for
+# gNBs, the SBI for other NFs, the provisioning MnS for the EM.
+{{- range $cp, $p := dict "n2" (dict "protocol" "SCTP") "sbi" (dict "protocol" "TCP") "mns" (dict "protocol" "TCP") }}
+{{- $svc := index $.Values.service $cp }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: corus-amf-{{ $cp }}
+  labels:
+    {{- include "corus-amf.labels" $ | nindent 4 }}
+    {{- include "corus-amf.selector.amf" $ | nindent 4 }}
+  {{- with $svc.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $svc.type }}
+  selector:
+    {{- include "corus-amf.selector.amf" $ | nindent 4 }}
+  ports:
+    - name: {{ $cp }}
+      protocol: {{ $p.protocol }}
+      port: {{ include (printf "corus-amf.port.%s" $cp) $ }}
+      targetPort: {{ $cp }}
+{{- end }}

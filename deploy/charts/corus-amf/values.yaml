@@ -1,0 +1,39 @@
+# Run-time inputs of the AMF's MCIOP (ETSI GS NFV-SOL 018 §6.2.1.3). The
+# VNFD (Definitions/corus_amf.yaml) describes the same VNF; keep them in step.
+
+amf:
+  # The AMF image's full reference. `cargo xtask package` sets it to the
+  # image the package's VNFD references, pinned by digest (ADR 0006 §2).
+  image: corus-amf:dev
+  logLevel: info
+  # As the VNFD's Vdu.OsContainer requests.
+  resources:
+    requests: { cpu: 250m, memory: 128Mi }
+    limits: { cpu: "2", memory: 512Mi }
+
+store:
+  # The store VNFC's image (PostgreSQL), set like amf.image.
+  image: postgres:17-alpine
+  # As the VNFD's Vdu.VirtualBlockStorage.
+  storage: 1Gi
+  # The cluster's default storage class if empty.
+  storageClassName: ""
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: "1", memory: 512Mi }
+
+# The VNF's external connection points (VirtualCp, SOL 018 §6.2.3): the
+# Services the EM's managed objects refer to. Their ports are fixed by the
+# VNFD.
+service:
+  n2:
+    type: ClusterIP
+    annotations: {}
+  sbi:
+    type: ClusterIP
+    annotations: {}
+  mns:
+    type: ClusterIP
+    annotations: {}
+
+imagePullSecrets: []

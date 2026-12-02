@@ -288,6 +288,16 @@ services (SBMA, TS 28.533), not through config files
   managed objects, and `corus-test-em`, a stand-in EM for labs and tests.
 - **Consumers are out of scope:** corus produces management services. The
   operator brings the EM and OSS.
+- **Packaging.** NFs ship as ETSI VNF packages (`deploy/`, ADR 0006 §2):
+  - each package is a signed CSAR with a SOL 001 VNFD, the NF's Helm chart
+    and its images;
+  - the NF's managed objects live in a store VNFC with a persistent volume,
+    so its workers stay stateless;
+  - in a pod, an NF listens on all addresses at its managed ports and
+    advertises the managed addresses, which are its Services'.
+
+  `cargo xtask package` builds a package and `cargo xtask check-package`
+  checks one. The AMF has a package so far.
 - **Subscribers** are not managed objects of any NRM. They are provisioned
   by `corus-console`, which is not an NF: it writes the subscriber store in
   the TS 29.505 models and serves an API and the web GUI for operators
@@ -339,10 +349,10 @@ corus/
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)
-├── xtask/                  codegen and dev tasks: `cargo xtask codegen`
-├── specs/                  vendored 3GPP OpenAPI YAML and ASN.1, with release tags
+├── xtask/                  dev tasks: `cargo xtask codegen`, `package`, `check-package`
+├── specs/                  vendored 3GPP OpenAPI YAML and ASN.1, ETSI SOL 001 types, with versions
 ├── config/                 example configs (e.g. `corus.example.toml`)
-├── deploy/                 docker compose and Helm chart
+├── deploy/                 VNF packages: the NF image, Helm charts, VNFDs, the Kubernetes test
 ├── tests/                  end-to-end tests against UERANSIM
 └── docs/                   architecture, ADRs, procedure notes
 ```

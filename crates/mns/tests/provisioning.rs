@@ -86,11 +86,10 @@ async fn start(probe: Probe, store: Store) -> (String, tokio::sync::oneshot::Sen
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(host::serve(
         probe,
-        None,
-        toml::Table::new(),
+        host::Settings::default(),
         store,
         listener,
-        local,
+        None,
         async move {
             let _ = rx.await;
         },

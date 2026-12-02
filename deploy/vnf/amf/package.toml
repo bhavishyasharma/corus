@@ -1,0 +1,19 @@
+# How `cargo xtask package amf` builds the AMF's VNF package (deploy/README.md).
+
+# The VNFD's main definitions file, in this directory.
+vnfd = "corus_amf.yaml"
+# The MCIOP: this chart, packaged.
+chart = "deploy/charts/corus-amf"
+provider = "corus"
+product-name = "corus AMF"
+
+# The software images of the VNFD's OsContainers. `name` is the image's
+# repository name under the registry; `values` is the chart value that
+# holds its reference.
+[[image]]
+name = "corus-amf"
+values = "amf.image"
+
+[[image]]
+name = "postgres"
+values = "store.image"
