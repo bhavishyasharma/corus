@@ -115,6 +115,9 @@ jobs:
         run: |
           export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
           kubectl get pods -A -o wide || true
+          # The pods not running, as an annotation (readable without the log).
+          bad=$(kubectl get pods -A --no-headers 2>/dev/null | awk '$4 != "Running" && $4 != "Completed"' | awk '{printf "%s%%0A", $0}')
+          [ -z "$bad" ] || echo "::error title=Pods not running::$bad"
           for ns in $(kubectl get ns -o name | sed -n 's#namespace/\(vnf-.*\|ran\)#\1#p'); do
             for p in $(kubectl -n "$ns" get pods -o name); do
               echo "::group::$ns $p"; kubectl -n "$ns" logs "$p" --all-containers --tail 200 || true; echo "::endgroup::"

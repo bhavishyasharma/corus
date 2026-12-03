@@ -54,7 +54,11 @@ else
   to_node() { limactl copy "$1" "$VM:$2"; }
 fi
 step() { printf '\n== %s\n' "$*"; }
-fail() { echo "FAIL: $*" >&2; exit 1; }
+# In GitHub Actions, failures are also annotations, readable without the log.
+annotate() { [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=Kubernetes test::$*"; }
+fail() { echo "FAIL: $*" >&2; annotate "$*"; exit 1; }
+set -E
+trap 'annotate "line $LINENO failed: $BASH_COMMAND"' ERR
 export KUBECONFIG="$WORK/kubeconfig"
 vm sudo cat /etc/rancher/k3s/k3s.yaml > "$KUBECONFIG"
 chmod 600 "$KUBECONFIG"
@@ -98,7 +102,12 @@ load() { # <archive> <name:tag> [repo@digest]: import an OCI archive into the no
 # and the digest reference the CRI resolves a pinned image by.
 loaded=" "
 for nf in $NFS; do
-  for ref in $(tar -xzOf "$WORK/$nf"/Artifacts/Charts/*.tgz '*/values.yaml' | sed -n 's/^ *image: "\(.*\)"$/\1/p'); do
+  # The chart's values.yaml, by its exact name (GNU tar takes no pattern by default).
+  tgz=$(ls "$WORK/$nf"/Artifacts/Charts/*.tgz)
+  vfile=$(tar -tzf "$tgz" | awk '/^[^\/]*\/values\.yaml$/ && !n++')
+  refs=$(tar -xzOf "$tgz" "$vfile" | sed -n 's/^ *image: "\(.*\)"$/\1/p')
+  [ -n "$refs" ] || fail "no images in $nf's chart"
+  for ref in $refs; do
     name=${ref%@*}; repo=${name%:*}; base=${repo##*/}
     case "$loaded" in *" $name "*) continue ;; esac
     load "$IMAGES/$base.tar" "$name" "$repo@${ref#*@}"
