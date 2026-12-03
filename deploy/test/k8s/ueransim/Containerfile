@@ -1,0 +1,17 @@
+# UERANSIM (a gNB and a UE) for the Kubernetes test (deploy/test/k8s/run.sh),
+# at the lab's version and with the lab's patches (lab/vm.sh). Built from
+# the repository root:
+#   container build -f deploy/test/k8s/ueransim/Containerfile -t corus-test-ueransim:v3.2.7 .
+FROM docker.io/library/debian:bookworm-slim AS build
+ARG UERANSIM=v3.2.7
+RUN apt-get update -q \
+ && apt-get install -y -q --no-install-recommends ca-certificates git make g++ cmake libsctp-dev \
+ && git clone -q --depth 1 --branch "$UERANSIM" https://github.com/aligungr/UERANSIM /ueransim
+COPY lab/ueransim/*.patch /patches/
+RUN cd /ueransim && for p in /patches/*.patch; do git apply "$p"; done && make -j"$(nproc)"
+
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update -q \
+ && apt-get install -y -q --no-install-recommends libsctp1 iproute2 iputils-ping \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /ueransim/build/nr-gnb /ueransim/build/nr-ue /ueransim/build/nr-cli /usr/local/bin/

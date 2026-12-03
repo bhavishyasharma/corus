@@ -17,17 +17,23 @@
 # registers with the NRF (found at its TS 23.003 FQDN) at its SBI Service's
 # address. The UPF attaches its XDP programs to its N3 and N6 interfaces,
 # routes uplink to N6's gateway, and sets up a PFCP association with the SMF.
+# With every NF, a UE attaches through UERANSIM's gNB, which is on the N3
+# network and reaches the AMF's N2 Service: it registers, opens a PDU
+# session and pings the data network (the node, as N6's gateway), which
+# pings it back through the UPF.
 # The AMF's pod and then its store's are deleted: it comes back with the
 # same managed objects and NF Instance ID, without the EM.
 #
-#   deploy/test/k8s/run.sh <k3s lima vm> <packages dir> <trust.pem> <images dir>
+#   deploy/test/k8s/run.sh <node> <out>
 #
-# <packages dir> holds corus-<nf>-<version>.csar for each NF to test, as
-# `cargo xtask package <nf>` builds them; <images dir> holds the OCI
-# archives they were built from (corus-<nf>.tar, postgres.tar). Needs
-# limactl, kubectl, helm (or $HELM), jq and unzip.
+# <node> is a k3s Lima VM, or "local" for k3s on this Linux machine (CI).
+# <out> is what build.sh made: pkgs/corus-<nf>-<version>.csar for each NF
+# to test, pki/ca.pem that signed them, and images/ the OCI archives they
+# and UERANSIM were built from. Needs kubectl, helm (or $HELM), jq, unzip,
+# and limactl for a VM.
 set -euo pipefail
-VM=${1:?lima vm}; PKGS=${2:?packages dir}; TRUST=${3:?trust.pem}; IMAGES=${4:?images dir}
+VM=${1:?node: a lima vm or local}; OUT=$(cd "${2:?out dir}" && pwd)
+PKGS=$OUT/pkgs; TRUST=$OUT/pki/ca.pem; IMAGES=$OUT/images
 HELM=${HELM:-helm}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
@@ -40,7 +46,13 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
-vm() { limactl shell "$VM" -- "$@"; }
+if [ "$VM" = local ]; then
+  vm() { "$@"; }
+  to_node() { sudo cp "$1" "$2"; }
+else
+  vm() { limactl shell "$VM" -- "$@"; }
+  to_node() { limactl copy "$1" "$VM:$2"; }
+fi
 step() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 export KUBECONFIG="$WORK/kubeconfig"
@@ -52,6 +64,8 @@ k() { kubectl "$@"; }
 ORDER="upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef smf amf"
 # The UPF's addresses on the test's N3 and N6 networks.
 UPF_N3=10.210.3.10; UPF_N6=10.210.6.10; DN_GATEWAY=10.210.6.1
+# The test gNB's address on N3.
+GNB_N3=10.210.3.20
 NFS=""
 for nf in $ORDER; do ls "$PKGS"/corus-"$nf"-*.csar >/dev/null 2>&1 && NFS="$NFS $nf"; done
 [ -n "$NFS" ] || fail "no packages in $PKGS"
@@ -65,24 +79,30 @@ for nf in $NFS; do
   "$ROOT/target/release/xtask" check-package "$csar" --trust "$TRUST" | sed 's#^.*/##'
   mkdir -p "$WORK/$nf" && unzip -q "$csar" -d "$WORK/$nf"
 done
-# Every image a chart references, by name: load its archive under that name.
+load() { # <archive> <name:tag> [repo@digest]: import an OCI archive into the node under these names
+  local digest src
+  digest=$(tar -xOf "$1" index.json | jq -r '.manifests[0].digest')
+  to_node "$1" /tmp/image.tar
+  # --digests names the import by its digest too, whatever its ref.name.
+  vm sudo k3s ctr -n k8s.io images import --all-platforms --digests /tmp/image.tar >/dev/null
+  # (The listing is read whole: a reader that stops early would fail it.)
+  src=$(vm sudo k3s ctr -n k8s.io images ls | awk -v d="$digest" '$3 == d && !n++ { print $1 }')
+  [ -n "$src" ] || fail "importing $1"
+  for name in "${@:2}"; do
+    vm sudo k3s ctr -n k8s.io images tag --force "$src" "$name" >/dev/null
+    vm sudo k3s ctr -n k8s.io images ls -q | grep -xF "$name" >/dev/null || fail "tagging $name"
+  done
+  echo "loaded $2"
+}
+# Every image a chart references, by name: load its archive under that name,
+# and the digest reference the CRI resolves a pinned image by.
 loaded=" "
 for nf in $NFS; do
   for ref in $(tar -xzOf "$WORK/$nf"/Artifacts/Charts/*.tgz '*/values.yaml' | sed -n 's/^ *image: "\(.*\)"$/\1/p'); do
     name=${ref%@*}; repo=${name%:*}; base=${repo##*/}
     case "$loaded" in *" $name "*) continue ;; esac
-    limactl copy "$IMAGES/$base.tar" "$VM:/tmp/image.tar"
-    vm sudo k3s ctr -n k8s.io images import --all-platforms /tmp/image.tar >/dev/null
-    # ctr names the import after the archive's ref.name, normalized.
-    src=$(tar -xOf "$IMAGES/$base.tar" index.json | jq -r '.manifests[0].annotations["org.opencontainers.image.ref.name"]')
-    case "$src" in */*) ;; *) src=docker.io/library/$src ;; esac
-    case "${src%%/*}" in *.*|*:*|localhost) ;; *) src=docker.io/$src ;; esac
-    # The tag, and the digest reference the CRI resolves a pinned image by.
-    vm sudo k3s ctr -n k8s.io images tag --force "$src" "$name" >/dev/null
-    vm sudo k3s ctr -n k8s.io images tag --force "$src" "$repo@${ref#*@}" >/dev/null
-    vm sudo k3s ctr -n k8s.io images ls -q | grep -qxF "$repo@${ref#*@}" || fail "tagging $repo@${ref#*@}"
+    load "$IMAGES/$base.tar" "$name" "$repo@${ref#*@}"
     loaded="$loaded$name "
-    echo "loaded $name"
   done
 done
 
@@ -141,6 +161,12 @@ CRD
     sleep 2
   done
   vm sudo test -f /var/lib/rancher/k3s/agent/etc/cni/net.d/00-multus.conflist || fail "Multus did not take over the node's CNI"
+  # Traffic bridged on N3 and N6 passes the node's iptables FORWARD chain,
+  # which a node with Docker (CI's) drops by default.
+  for br in corus-n3 corus-n6; do
+    vm sudo iptables -C FORWARD -i "$br" -o "$br" -j ACCEPT 2>/dev/null \
+      || vm sudo iptables -I FORWARD -i "$br" -o "$br" -j ACCEPT
+  done
 fi
 
 step "VNFM: instantiate every package (helm install)"
@@ -184,7 +210,7 @@ k -n kube-system rollout status deploy/coredns --timeout 2m >/dev/null
 forward() { # <namespace> <service> <local port> <port>: (re)start a port-forward
   pkill -f "port-forward svc/$2 $3:" 2>/dev/null || true
   k -n "$1" port-forward "svc/$2" "$3:$4" >/dev/null 2>&1 &
-  PIDS+=($!)
+  PIDS+=($!); disown
   for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$3/" && return; sleep 0.2; done
   fail "port-forward to $2"
 }
@@ -256,7 +282,7 @@ for nf in $NFS; do
 done
 
 logged() { # <nf> <text>: the NF's worker logged it
-  k -n "vnf-$1" logs "deploy/corus-$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -q "$2"
+  k -n "vnf-$1" logs "deploy/corus-$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep "$2" >/dev/null
 }
 if has upf; then
   step "The UPF: XDP on N3 and N6, uplink to N6's gateway, the PFCP association"
@@ -268,6 +294,71 @@ if has upf; then
     wait_for "the SMF set up a PFCP association with the UPF" logged smf "PFCP association set up"
     echo "the SMF and the UPF are associated over N4"
   fi
+fi
+
+if has amf && has upf && has smf && has udr; then
+  step "A UE attaches through a gNB, opens a PDU session and pings the data network"
+  # The UE's credentials (UERANSIM's sample key and OPc), as the lab
+  # provisions them, with the UDR's own command in its pod.
+  k -n vnf-udr exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml \
+    subscriber add --supi imsi-001010000000001 \
+    --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+    --session-ambr "1 Gbps" --msisdn 15551230001 >/dev/null 2>&1 || fail "provisioning the subscriber"
+  # The data network is the node: N6's gateway. It reaches the UE pool
+  # (lab/nrm/smf.json) through the UPF's N6 address.
+  vm sudo ip route replace 10.45.0.0/16 via "$UPF_N6"
+  load "$IMAGES/corus-test-ueransim.tar" docker.io/library/corus-test-ueransim:v3.2.7
+  k delete namespace ran --ignore-not-found --wait >/dev/null
+  k create namespace ran >/dev/null
+  k apply -f - >/dev/null <<NAD
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata: { name: n3, namespace: ran }
+spec:
+  config: '{"cniVersion": "0.3.1", "name": "corus-n3", "type": "bridge", "bridge": "corus-n3",
+    "capabilities": {"ips": true}, "ipam": {"type": "host-local", "ranges": [[{"subnet": "10.210.3.0/24"}]]}}'
+NAD
+  k -n ran create configmap ueransim --from-file="$HERE/ueransim/gnb.yaml" --from-file="$HERE/ueransim/ue.yaml" >/dev/null
+  # The gNB and the UE in one pod (the UE finds the gNB at 127.0.0.1); the
+  # gNB's N3 on the N3 network, its N2 from the pod's address.
+  k apply -f - >/dev/null <<POD
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ueransim
+  namespace: ran
+  annotations:
+    k8s.v1.cni.cncf.io/networks: '[{"name": "n3", "interface": "n3", "ips": ["$GNB_N3/24"]}]'
+spec:
+  containers:
+    - name: gnb
+      image: docker.io/library/corus-test-ueransim:v3.2.7
+      imagePullPolicy: Never
+      env:
+        - { name: POD_IP, valueFrom: { fieldRef: { fieldPath: status.podIP } } }
+      command: [sh, -c, 'sed -e "s/@POD_IP@/\$POD_IP/; s/@AMF_N2@/$(svc_ip amf n2)/; s/@GNB_N3@/$GNB_N3/" /config/gnb.yaml > /tmp/gnb.yaml && exec nr-gnb -c /tmp/gnb.yaml']
+      volumeMounts: [{ name: config, mountPath: /config }]
+    - name: ue
+      image: docker.io/library/corus-test-ueransim:v3.2.7
+      imagePullPolicy: Never
+      securityContext: { privileged: true }
+      command: [nr-ue, -c, /config/ue.yaml]
+      volumeMounts: [{ name: config, mountPath: /config }]
+  volumes:
+    - { name: config, configMap: { name: ueransim } }
+POD
+  k -n ran wait --for condition=Ready pod/ueransim --timeout 3m >/dev/null || fail "the UERANSIM pod did not start"
+  ran_logged() { k -n ran logs ueransim -c "$1" 2>/dev/null | grep "$2" >/dev/null; }
+  wait_for "the gNB set up NG with the AMF" ran_logged gnb "NG Setup procedure is successful"
+  echo "the gNB is connected to the AMF over N2"
+  wait_for "the UE registered and has a PDU session" ran_logged ue "TUN interface\[uesimtun0"
+  ue_ip=$(k -n ran exec ueransim -c ue -- ip -4 -o addr show uesimtun0 | awk '{ print $4 }' | cut -d/ -f1)
+  echo "the UE registered and has $ue_ip"
+  k -n ran exec ueransim -c ue -- ping -I uesimtun0 -c 3 -W 2 "$DN_GATEWAY" | tail -2
+  k -n ran exec ueransim -c ue -- ping -I uesimtun0 -c 3 -W 2 "$DN_GATEWAY" >/dev/null || fail "the UE could not ping the data network"
+  vm ping -c 3 -W 2 "$ue_ip" | tail -2
+  vm ping -c 3 -W 2 "$ue_ip" >/dev/null || fail "the data network could not ping the UE"
+  echo "the UE and the data network ping each other through the UPF"
 fi
 
 has amf || { printf '\nPASS\n'; exit 0; }

@@ -117,20 +117,34 @@ This checks the package as an NFVO onboards it:
 
 ### Test on Kubernetes
 
-`test/k8s/run.sh` deploys packages into a k3s Lima VM. The images are
-loaded into the node under the names the packages reference, as if pulled
-from the registry:
+`test/k8s/build.sh` builds what the test needs:
+- every NF's image, PostgreSQL's, and the test's UERANSIM (`test/k8s/ueransim`);
+- a throwaway CA and package signer;
+- every NF's package.
+
+`test/k8s/run.sh` then deploys the packages into k3s, either in a Lima VM
+or on the machine itself (`local`, as CI does). The images are loaded into
+the node under the names the packages reference, as if pulled from the
+registry. Nothing is pushed.
 
 ```sh
 limactl start --name corus-k8s template:k3s
-for nf in nrf scp amf; do deploy/build-image.sh $nf 0.1.0 out/corus-$nf.tar; done
-# … and out/postgres.tar, as above; then a package per NF into pkgs/.
-deploy/test/k8s/run.sh corus-k8s pkgs/ root.pem out/
+deploy/test/k8s/build.sh out/k8s            # this machine's architecture
+deploy/test/k8s/run.sh corus-k8s out/k8s
 ```
+
+On Linux without Apple `container`, the images are built with
+`docker buildx` and saved with `skopeo`.
 
 The test passes when all of these hold:
 - every NF reports its NF Instance ID through its MnS;
-- every NF but the NRF registers with the NRF at its SBI Service's address;
+- every NF but the NRF and the UPF registers with the NRF at its SBI
+  Service's address;
+- the UPF attaches XDP to N3 and N6, routes uplink to N6's gateway, and
+  is associated with the SMF;
+- a UE attaches through UERANSIM's gNB (N2 to the AMF's Service, N3 on the
+  N3 network), gets a PDU session, and pings the data network (the node,
+  N6's gateway), which pings it back;
 - when the AMF's pod is deleted, the replacement serves the same managed
   objects and ID without the EM;
 - when the store's pod is deleted, the store comes back with its volume.

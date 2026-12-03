@@ -80,6 +80,47 @@ jobs:
           cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
           sudo lab/upf-datapath.sh
 
+  k8s:
+    # The VNF packages on Kubernetes (deploy/test/k8s): every NF's image
+    # and signed package, onboarded and instantiated on k3s, configured by
+    # a test EM, and a UE attached through UERANSIM. The images are loaded
+    # into the node under the names the packages reference: nothing is
+    # pushed (images are published only for a release).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - name: SCTP (the AMF's N2)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe sctp
+      - name: k3s
+        run: |
+          curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=v1.37.2+k3s1 sh -s - --write-kubeconfig-mode 644
+          until sudo k3s kubectl get nodes 2>/dev/null | grep -q ' Ready'; do sleep 2; done
+      - name: Images and packages
+        run: deploy/test/k8s/build.sh out amd64
+      - name: Test
+        run: deploy/test/k8s/run.sh local out
+      - name: Cluster state
+        if: failure()
+        run: |
+          export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+          kubectl get pods -A -o wide || true
+          for ns in $(kubectl get ns -o name | sed -n 's#namespace/\(vnf-.*\|ran\)#\1#p'); do
+            for p in $(kubectl -n "$ns" get pods -o name); do
+              echo "::group::$ns $p"; kubectl -n "$ns" logs "$p" --all-containers --tail 200 || true; echo "::endgroup::"
+            done
+          done
+
   gui:
     # The console's web GUI: gpui-kit on wasm32, outside the workspace, with
     # the nightly in console/gui/rust-toolchain.toml (rustup installs it).
