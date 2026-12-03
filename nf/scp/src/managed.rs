@@ -37,7 +37,9 @@ impl Function for Scp {
             ctx.nrf_api_root = vs.nrf_api_root;
         }
         Ok(Config {
-            sbi: SbiConfig { bind: sap },
+            sbi: SbiConfig {
+                bind: ctx.listen("sbi", "ManagedNFService", sap)?,
+            },
             nrf: host::nrf_config(&ctx, sap.ip(), None),
         })
     }

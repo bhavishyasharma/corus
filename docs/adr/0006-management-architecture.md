@@ -157,16 +157,30 @@ The VNFD declares:
   - the chart names their registry;
   - the digests are unchanged, because a pushed archive keeps them;
   - each release has its own `descriptor_id`.
+- **Every NF's VNF has the same shape,** described once per NF in
+  `deploy/vnf/<nf>/package.toml`. The xtask generates both the VNFD and the
+  values of one shared chart from that description, so they cannot
+  disagree:
+  - a worker VDU, a Deployment of one replica, with the NF's own volumes
+    if it keeps data itself (the CHF's charging records);
+  - a store VDU, the PostgreSQL StatefulSet holding the managed objects;
+    the UDR and the UDSF also keep their data there;
+  - a VirtualCp, i.e. a Service, per interface, and one for the MnS.
 - **Names and ports are fixed:**
-  - Kubernetes objects are named `corus-amf…`, so the VDUs'
+  - Kubernetes objects are named `corus-<nf>…`, so the VDUs'
     `mcio_identification_data` can name them. The VNFM gives each VNF
     instance its own namespace.
   - The VirtualCps declare their ports with `portConfigurable: false`:
-    N2 38412/SCTP, SBI 8000, MnS 8080.
+    SBI 80 for every NF (http's default port: the NRF's self-constructed
+    URI has no port, §5), MnS 8080, the AMF's N2 38412/SCTP, the SMF's N4
+    8805/UDP.
+  - The pods allow binding ports below 1024 unprivileged, with the
+    namespaced sysctl `net.ipv4.ip_unprivileged_port_start`, which
+    Kubernetes counts as safe.
 - **The managed addresses are the Services' addresses.** The EM writes the
   addresses it learns from `extCpInfo` into the managed objects, so they
   are not the pod's own:
-  - the AMF listens on all addresses, at the managed ports;
+  - the NF listens on all addresses, at the managed ports;
   - it advertises the managed addresses;
   - it refuses a managed port the VNFD does not declare.
 - **`vnfm_info`:** `etsivnfm:v5.4.1`, the version we built against. A
@@ -461,16 +475,18 @@ tree from the store, and a healed store comes back with its volume.
      state through notifications;
    - the NF Instance ID from the certificate;
    - the NRF from TS 23.003.
-3. **The AMF's Helm chart** (`deploy/charts/corus-amf`):
+3. **One Helm chart for every NF** (`deploy/chart`):
    - the workers as a Deployment, one replica until committed changes
      propagate between workers;
    - the store (PostgreSQL) as a StatefulSet with the volume claim, reached
      only by the workers;
-   - certificate Secrets mounted as volumes, once the AMF has TLS;
-   - Services for N2, SBI and MnS, plus an internal Service for the store.
+   - certificate Secrets mounted as volumes, once the NFs have TLS;
+   - a Service per interface and for the MnS, plus an internal Service for
+     the store.
 4. **A packaging xtask:**
-   - `cargo xtask package` fills in the VNFD, the manifest and the chart's
-     image references, then builds and signs the CSAR;
+   - `cargo xtask package <nf>` generates the VNFD and the chart's values
+     from the NF's description, references the images, then builds and
+     signs the CSAR;
    - `cargo xtask check-package` checks a CSAR as an NFVO onboards it:
      SOL004 structure, digests, signatures against a trust root, and the
      VNFD against the SOL001 types.
@@ -539,7 +555,7 @@ to do anything a specification does not define.
 | Configuration the NRM has no attribute for | TS 28.622 §4.3.9: `VsDataContainer`, "a container for vendor specific data", e.g. "parameters for … a timer". | One container per NF (`corus-<nf>`, `corus-<nf>/1`). Its content is documented by corus. |
 | The CAPIF core function | No SA5 NRM has a class for it. TS 28.541 has only the NEF's `isCAPIFSup`. | `corus-capif` keeps its TOML configuration. It cannot be provisioned through ProvMnS until an NRM class exists. |
 | Certificate mode | IFA026: a VNF supports one mode; generic MANO supports both. | Delegation mode. Direct mode would need OAM-provided initial trust and CA address, whose delivery TS 33.310 §10.2 leaves to implementation. |
-| An image in another registry | SOL018 table 6.2.2.1-5: the VNFM builds a container's image reference from the Grant's `cirConnectionInfo` and the `SwImage` name and version. SOL018 §6.2.1.3: run-time inputs reach a Helm chart as `values.yaml` overrides, under keys the chart defines. No specification names the key, and the `HelmParamMappingScript` (SOL001 §6.3.4) does not see the Grant. | The chart's image references default to our registry, pinned by digest, so a VNFM needs to set nothing. A customer who wants their own registry gets a release built and signed for it. A VNFM that rewrites the image anyway can set `amf.image` and `store.image`. |
+| An image in another registry | SOL018 table 6.2.2.1-5: the VNFM builds a container's image reference from the Grant's `cirConnectionInfo` and the `SwImage` name and version. SOL018 §6.2.1.3: run-time inputs reach a Helm chart as `values.yaml` overrides, under keys the chart defines. No specification names the key, and the `HelmParamMappingScript` (SOL001 §6.3.4) does not see the Grant. | The chart's image references default to our registry, pinned by digest, so a VNFM needs to set nothing. A customer who wants their own registry gets a release built and signed for it. A VNFM that rewrites the image anyway can set `image` and `store.image`. |
 | The MnS's own address | The VNF learns no `extCpInfo`. Every notification identifies its object (TS 28.532 §11.0.2); in the RESTful solution set, `href` is the object's URI. | `href` uses the MnS Service's cluster DNS name. An EM outside the cluster identifies objects by `systemDN`, which is exact. |
 
 ## Alternatives considered

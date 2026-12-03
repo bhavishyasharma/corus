@@ -26,25 +26,47 @@ fn root() -> PathBuf {
 
 /// Build the AMF's package; returns it and the trust anchor.
 fn amf(dir: &Path, registry: &str, embed_images: bool) -> (PathBuf, PathBuf) {
+    build_nf("amf", dir, registry, embed_images)
+}
+
+/// Build an NF's package; returns it and the trust anchor.
+fn build_nf(nf: &str, dir: &Path, registry: &str, embed_images: bool) -> (PathBuf, PathBuf) {
     let (signer, trust) = sign::tests::test_pki(dir);
     let mut images = BTreeMap::new();
-    for (name, tag) in [("corus-amf", "0.1.0"), ("postgres", "17-alpine")] {
+    for (name, tag) in [(format!("corus-{nf}").as_str(), "0.1.0"), ("postgres", "17-alpine")] {
         let path = dir.join(format!("{name}.tar"));
         std::fs::write(&path, oci::tests::archive(name, tag)).unwrap();
         images.insert(name.to_string(), path);
     }
     let options = Options {
-        nf: "amf".into(),
+        nf: nf.into(),
         version: "0.1.0".into(),
         registry: registry.into(),
         embed_images,
         vnfm_info: DEFAULT_VNFM_INFO.into(),
         images,
         signer,
-        out: Some(dir.join("corus-amf.csar")),
+        out: Some(dir.join(format!("corus-{nf}.csar"))),
         released: chrono::DateTime::from_timestamp(1_790_000_000, 0).unwrap(),
     };
     (package(&root(), &options).unwrap(), trust)
+}
+
+/// Every NF with a package description builds a valid package.
+#[test]
+fn every_nf_package_is_valid() {
+    let mut nfs: Vec<String> = std::fs::read_dir(root().join("deploy/vnf"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    nfs.sort();
+    assert!(nfs.len() >= 15, "{nfs:?}");
+    for nf in nfs {
+        let dir = scratch(&format!("nf-{nf}"));
+        let (csar, trust) = build_nf(&nf, &dir.0, DEFAULT_REGISTRY, false);
+        let summary = check_package(&csar, &trust).unwrap_or_else(|e| panic!("{nf}: {e}"));
+        assert!(summary.contains("2 images referenced"), "{nf}: {summary}");
+    }
 }
 
 #[test]
@@ -60,7 +82,7 @@ fn the_amf_package_is_valid() {
     assert!(manifest.contains("Source: https://ghcr.io/v2/bhavishyasharma/corus-amf/manifests/sha256:"));
     let chart = csar::read_chart(&files["Artifacts/Charts/corus-amf-0.1.0.tgz"]).unwrap();
     let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
-    let image = csar::get_value(&values, "amf.image").unwrap();
+    let image = csar::get_value(&values, "image").unwrap();
     assert!(
         image.starts_with("ghcr.io/bhavishyasharma/corus-amf:0.1.0@sha256:"),
         "{image}"

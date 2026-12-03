@@ -7,24 +7,28 @@
 ARG ALPINE=3.24
 
 FROM docker.io/library/rust:1.99-alpine${ALPINE} AS build
-ARG NF
 # cc for the crates that build C code; musl-dev for linking.
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY . .
-# The image's own stable toolchain, by its installed name: the repository's
-# rust-toolchain.toml says "stable", which makes rustup sync the channel.
+# Every NF's binary at once: this stage does not depend on the NF, so one
+# build serves every NF's image. The image's own stable toolchain, by its
+# installed name: the repository's rust-toolchain.toml says "stable", which
+# makes rustup sync the channel.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    test -n "$NF" \
- && RUSTUP_TOOLCHAIN="$(rustup default | cut -d' ' -f1)" cargo build --release --locked -p "corus-$NF" --bin "corus-$NF" \
- && cp "target/release/corus-$NF" /corus-nf
+    RUSTUP_TOOLCHAIN="$(rustup default | cut -d' ' -f1)" cargo build --release --locked \
+      -p corus-nrf -p corus-scp -p corus-udr -p corus-udm -p corus-ausf -p corus-bsf -p corus-udsf \
+      -p corus-pcf -p corus-nssf -p corus-chf -p corus-smsf -p corus-eir -p corus-nef -p corus-smf \
+      -p corus-amf -p corus-upf -p corus-capif --bins \
+ && mkdir /out \
+ && find target/release -maxdepth 1 -type f -name 'corus-*' -perm -u+x -exec cp {} /out/ \;
 
 FROM docker.io/library/alpine:${ALPINE}
 ARG NF
 LABEL org.opencontainers.image.source="https://github.com/bhavishyasharma/corus" \
       org.opencontainers.image.title="corus-${NF}" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
-COPY --from=build /corus-nf /usr/local/bin/corus-nf
+COPY --from=build /out/corus-${NF} /usr/local/bin/corus-nf
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/corus-nf"]

@@ -38,7 +38,9 @@ impl Function for Nssf {
             MnsError::validation("pLMNInfoList is needed").with_bad("badAttributes", vec!["pLMNInfoList".into()])
         })?;
         let config = Config {
-            sbi: SbiConfig { bind: sap },
+            sbi: SbiConfig {
+                bind: ctx.listen("sbi", "ManagedNFService", sap)?,
+            },
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
             plmn: PlmnConfig { mcc, mnc },
             slices: vs.slices,

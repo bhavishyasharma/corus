@@ -1,6 +1,0 @@
-corus AMF {{ .Chart.AppVersion }} is installed in {{ .Release.Namespace }}.
-
-It serves only its provisioning MnS until the EM creates its managed
-objects (TS 28.532): http://corus-amf-mns.{{ .Release.Namespace }}.svc:{{ include "corus-amf.port.mns" . }}/ProvMnS/v19
-
-Its managed addresses must use the Services' ports: SBI {{ include "corus-amf.port.sbi" . }}, N2 {{ include "corus-amf.port.n2" . }}.

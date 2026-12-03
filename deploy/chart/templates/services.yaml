@@ -1,0 +1,28 @@
+{{- $name := include "nf.name" . -}}
+# The VNF's external connection points (VirtualCp in the VNFD): one Service
+# per interface, and the provisioning MnS for the EM.
+{{- $mns := dict "name" "mns" "protocol" "tcp" "port" (include "nf.port.mns" . | int) }}
+{{- range append .Values.nf.interfaces $mns }}
+{{- $svc := index $.Values.service .name | default dict }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-{{ .name }}
+  labels:
+    {{- include "nf.labels" $ | nindent 4 }}
+    {{- include "nf.selector.worker" $ | nindent 4 }}
+  {{- with $svc.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $svc.type | default "ClusterIP" }}
+  selector:
+    {{- include "nf.selector.worker" $ | nindent 4 }}
+  ports:
+    - name: {{ .name }}
+      protocol: {{ .protocol | upper }}
+      port: {{ .port }}
+      targetPort: {{ .name }}
+{{- end }}

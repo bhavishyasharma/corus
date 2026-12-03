@@ -231,40 +231,7 @@ pub fn read_chart(tgz: &[u8]) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
     Ok(out)
 }
 
-/// Set `key` (dotted, two levels: `amf.image`) in a values.yaml, keeping
-/// its comments and layout: the value of the indented `image:` line in the
-/// top-level `amf:` block.
-pub fn set_value(values: &str, key: &str, value: &str) -> anyhow::Result<String> {
-    let (top, leaf) = key
-        .split_once('.')
-        .with_context(|| format!("{key}: not <block>.<key>"))?;
-    let mut out = String::new();
-    let mut in_block = false;
-    let mut done = false;
-    for line in values.lines() {
-        let indent = line.len() - line.trim_start().len();
-        if indent == 0 && !line.trim().is_empty() && !line.starts_with('#') {
-            in_block = line.trim_end() == format!("{top}:");
-        }
-        if in_block && indent > 0 && !done && line.trim_start().starts_with(&format!("{leaf}:")) {
-            out.push_str(&format!(
-                "{}{leaf}: {}\n",
-                &line[..indent],
-                serde_json::to_string(value)?
-            ));
-            done = true;
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    if !done {
-        bail!("values.yaml has no {key}");
-    }
-    Ok(out)
-}
-
-/// The value of `key` (as for [`set_value`]) in a values.yaml.
+/// The value of the dotted `key` in a values.yaml.
 #[cfg(test)]
 pub fn get_value(values: &str, key: &str) -> Option<String> {
     let v: serde_norway::Value = serde_norway::from_str(values).ok()?;
@@ -308,18 +275,6 @@ mod tests {
         assert_eq!(body, text);
         assert!(sig.starts_with(CMS_BEGIN));
         assert!(Manifest::parse("metadata:\nvnfd_id: a\nvnfd_id: b\n").is_err());
-    }
-
-    #[test]
-    fn sets_a_value_keeping_comments() {
-        let values =
-            "# top\namf:\n  # the image\n  image: corus-amf:dev\n  logLevel: info\nstore:\n  image: postgres\n";
-        let out = set_value(values, "store.image", "r/postgres:17@sha256:ab").unwrap();
-        assert!(out.contains("  image: corus-amf:dev\n"));
-        assert!(out.contains("  image: \"r/postgres:17@sha256:ab\"\n"));
-        assert!(out.contains("# the image"));
-        assert_eq!(get_value(&out, "store.image").unwrap(), "r/postgres:17@sha256:ab");
-        assert!(set_value(values, "nope.image", "x").is_err());
     }
 
     #[test]

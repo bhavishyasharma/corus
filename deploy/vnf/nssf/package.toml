@@ -1,0 +1,15 @@
+# corus-nssf's VNF (ADR 0006 §2; deploy/README.md). `cargo xtask package nssf`
+# makes its VNFD and its chart's values from this file.
+product-name = "corus NSSF"
+description = "Network Slice Selection Function"
+class = "NssfFunction"
+
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 80
+description = "The NSSF's SBI (HTTP/2, TS 29.500) for other NFs"

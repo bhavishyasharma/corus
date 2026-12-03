@@ -1,0 +1,21 @@
+# corus-smf's VNF (ADR 0006 §2; deploy/README.md). `cargo xtask package smf`
+# makes its VNFD and its chart's values from this file.
+product-name = "corus SMF"
+description = "Session Management Function"
+class = "SmfFunction"
+
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 80
+description = "The SMF's SBI (HTTP/2, TS 29.500) for other NFs"
+
+[[interface]]
+name = "n4"
+protocol = "udp"
+port = 8805
+description = "N4 (PFCP, TS 29.244) with the UPF"

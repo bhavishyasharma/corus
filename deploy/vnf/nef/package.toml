@@ -1,0 +1,15 @@
+# corus-nef's VNF (ADR 0006 §2; deploy/README.md). `cargo xtask package nef`
+# makes its VNFD and its chart's values from this file.
+product-name = "corus NEF"
+description = "Network Exposure Function"
+class = "NefFunction"
+
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 80
+description = "The NEF's SBI (HTTP/2, TS 29.500) for other NFs"

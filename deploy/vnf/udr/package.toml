@@ -1,0 +1,29 @@
+# corus-udr's VNF (ADR 0006 §2; deploy/README.md). `cargo xtask package udr`
+# makes its VNFD and its chart's values from this file.
+product-name = "corus UDR"
+description = "Unified Data Repository"
+class = "UdrFunction"
+
+# The UDR's data, in the VNF's store.
+deployment = """
+[deployment.store]
+kind = "postgres"
+url = "@STORE_URL@"
+"""
+
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+# The store also holds the UDR's own data.
+[store]
+storage-gib = 10
+cpu = [100, 2000]
+memory-mib = [128, 1024]
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 80
+description = "The UDR's SBI (HTTP/2, TS 29.500) for other NFs"
+

@@ -49,7 +49,9 @@ impl Function for Smsf {
         let vs: VsData = vsdata::read(ctx.function, Self::NF)?;
         let sap = host::sbi_sap(ctx.function)?;
         let config = Config {
-            sbi: SbiConfig { bind: sap },
+            sbi: SbiConfig {
+                bind: ctx.listen("sbi", "ManagedNFService", sap)?,
+            },
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
             sc_address: vs.sc_address,
             udm_api_root: vs.udm_api_root,

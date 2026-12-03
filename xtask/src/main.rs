@@ -11,6 +11,7 @@ fn main() -> anyhow::Result<()> {
         Some("codegen") => codegen::run(&workspace_root()),
         Some("package") => vnf::run_package(&workspace_root(), &args[1..]),
         Some("check-package") => vnf::run_check(&args[1..]),
+        Some("chart") => vnf::run_chart(&workspace_root(), &args[1..]),
         _ => {
             eprintln!("usage: cargo xtask codegen\n{}", vnf::usage());
             std::process::exit(2);

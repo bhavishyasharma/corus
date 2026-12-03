@@ -1,0 +1,15 @@
+# corus-eir's VNF (ADR 0006 §2; deploy/README.md). `cargo xtask package eir`
+# makes its VNFD and its chart's values from this file.
+product-name = "corus 5G-EIR"
+description = "5G Equipment Identity Register"
+class = "NgeirFunction"
+
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 80
+description = "The 5G-EIR's SBI (HTTP/2, TS 29.500) for other NFs"

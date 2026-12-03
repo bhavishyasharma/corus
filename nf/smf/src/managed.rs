@@ -115,14 +115,20 @@ impl Function for Smf {
             return Err(bad("SmfInfo", "names no DNN"));
         }
         Ok(Config {
-            sbi: SbiConfig { bind: sap },
+            sbi: SbiConfig {
+                bind: ctx.listen("sbi", "ManagedNFService", sap)?,
+            },
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
             n4: N4Config {
-                bind: if n4.port() == 0 {
-                    SocketAddr::new(n4.ip(), corus_pfcp::PORT)
-                } else {
-                    n4
-                },
+                bind: ctx.listen(
+                    "n4",
+                    "EP_N4",
+                    if n4.port() == 0 {
+                        SocketAddr::new(n4.ip(), corus_pfcp::PORT)
+                    } else {
+                        n4
+                    },
+                )?,
             },
             upf: UpfConfig {
                 n4: SocketAddr::new(upf, corus_pfcp::PORT),

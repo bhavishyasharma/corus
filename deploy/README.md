@@ -2,20 +2,24 @@
 
 corus NFs are delivered as ETSI NFV VNF packages, deployed by the customer's
 NFV-MANO and configured by their EM through each NF's provisioning MnS
-([ADR 0006](../docs/adr/0006-management-architecture.md)). The AMF is the
-first NF with a package.
+([ADR 0006](../docs/adr/0006-management-architecture.md)).
+
+Every NF has a package but two:
+- **the UPF**, whose N3 and N6 are on secondary networks;
+- **`corus-capif`**, which has no NRM class to be configured through.
 
 | Path | What |
 |---|---|
-| `Containerfile` | The container image of any NF (`--build-arg NF=amf`). |
+| `Containerfile` | The container image of any NF (`--build-arg NF=amf`): a static musl binary on Alpine. |
 | `build-image.sh` | Builds an NF's image with Apple `container` and saves it as an OCI archive. |
-| `charts/corus-amf/` | The AMF's Helm chart: the MCIOP of its package. |
-| `vnf/amf/` | The rest of the AMF's package: the VNFD template, `package.toml`, the change log and the test description. |
-| `test/k8s/` | An end-to-end test of the package on Kubernetes, with test stand-ins for the customer's NFVO, VNFM and EM. |
+| `chart/` | The Helm chart every NF's package carries (its MCIOP), with the NF's values generated from its description. |
+| `vnf/<nf>/package.toml` | The NF's VNF: product name, NRM class, interfaces and ports, resources, store size, deployment settings, volumes. |
+| `vnf/<nf>/ChangeLog.txt` | The package's change history. |
+| `test/k8s/` | An end-to-end test of the packages on Kubernetes, with test stand-ins for the customer's NFVO, VNFM and EM. |
 
-## The AMF's VNF package
+## A VNF package
 
-A CSAR (ETSI GS NFV-SOL 004 V5.1.1) holding:
+A CSAR (ETSI GS NFV-SOL 004 V5.1.1), e.g. the AMF's:
 
 ```
 TOSCA-Metadata/TOSCA.meta
@@ -29,18 +33,19 @@ corus_amf.mf                               the manifest: metadata, a digest of e
 ```
 
 - **Two VNFCs:**
-  - the AMF worker, a Deployment of one replica;
-  - the store, a PostgreSQL StatefulSet with the VNF's only volume, which
-    holds the AMF's managed objects.
-- **Three external connection points,** which are Services:
-  - N2: 38412/SCTP;
-  - SBI: 8000;
-  - provisioning MnS: 8080.
+  - the worker, a Deployment of one replica, with its own volumes if the NF
+    keeps data itself (the CHF's charging records);
+  - the store, a PostgreSQL StatefulSet with a volume, which holds the
+    NF's managed objects and, for the UDR and the UDSF, their data.
+- **External connection points,** which are Services:
+  - SBI: 80 for every NF;
+  - provisioning MnS: 8080;
+  - the AMF's N2: 38412/SCTP;
+  - the SMF's N4: 8805/UDP.
 - **Configuration:**
   - The VNF needs no configuration from NFV-MANO.
-  - Once it is instantiated, the EM creates its managed objects (TS 28.541
-    `AmfFunction`) through the MnS, using the Services' addresses and
-    ports.
+  - Once it is instantiated, the EM creates its managed objects (TS 28.541)
+    through the MnS, using the Services' addresses and ports.
   - The NRF is found at `nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`.
 
 ### Build
@@ -57,8 +62,9 @@ cargo xtask package amf --version 0.1.0 \
   --key provider.key --cert provider.pem [--chain chain.pem]
 ```
 
-The images must be pushed to the registry exactly as archived, so their
-digests are the ones the package pins. For example:
+**Publishing.** Images are pushed to the registry only for a release. They
+must be pushed exactly as archived, so their digests are the ones the
+package pins. For example:
 
 ```sh
 skopeo copy oci-archive:out/corus-amf.tar docker://ghcr.io/bhavishyasharma/corus-amf:0.1.0
@@ -82,6 +88,12 @@ cargo xtask package amf --version 0.1.0 --registry registry.customer.example/5gc
 `SOURCE_DATE_EPOCH` fixes the release date. Everything but the signatures
 is then reproducible.
 
+**The chart on its own,** for `helm lint` or `helm template`:
+
+```sh
+cargo xtask chart amf        # writes target/charts/corus-amf
+```
+
 ### Check
 
 ```sh
@@ -97,18 +109,20 @@ This checks the package as an NFVO onboards it:
 
 ### Test on Kubernetes
 
-`test/k8s/run.sh` deploys a customer release (registry
-`cir.test:5000/corus`, images embedded) into a k3s Lima VM:
+`test/k8s/run.sh` deploys packages into a k3s Lima VM. The images are
+loaded into the node under the names the packages reference, as if pulled
+from the registry:
 
 ```sh
 limactl start --name corus-k8s template:k3s
-deploy/build-image.sh nrf 0.1.0 out/corus-nrf.tar
-deploy/test/k8s/run.sh corus-k8s corus-amf-test.csar root.pem out/corus-nrf.tar
+for nf in nrf scp amf; do deploy/build-image.sh $nf 0.1.0 out/corus-$nf.tar; done
+# … and out/postgres.tar, as above; then a package per NF into pkgs/.
+deploy/test/k8s/run.sh corus-k8s pkgs/ root.pem out/
 ```
 
 The test passes when all of these hold:
-- the AMF reports its NF Instance ID through the MnS;
-- it registers with the NRF at its SBI Service's address;
-- when its pod is deleted, the replacement serves the same managed objects
-  and ID without the EM;
+- every NF reports its NF Instance ID through its MnS;
+- every NF but the NRF registers with the NRF at its SBI Service's address;
+- when the AMF's pod is deleted, the replacement serves the same managed
+  objects and ID without the EM;
 - when the store's pod is deleted, the store comes back with its volume.

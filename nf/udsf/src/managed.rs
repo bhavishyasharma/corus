@@ -42,7 +42,9 @@ impl Function for Udsf {
         let deployment: Deployment = ctx.deployment()?;
         let sap = host::sbi_sap(ctx.function)?;
         Ok(Config {
-            sbi: SbiConfig { bind: sap },
+            sbi: SbiConfig {
+                bind: ctx.listen("sbi", "ManagedNFService", sap)?,
+            },
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
             store: deployment.store,
         })

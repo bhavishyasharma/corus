@@ -1,23 +1,24 @@
-# The store VNFC: the VNF's only stateful VNFC, holding the AMF's managed
+{{- $name := include "nf.name" . -}}
+# The store VNFC: the VNF's only stateful VNFC, holding the NF's managed
 # objects on its volume (ADR 0006 §6). VDU "store" in the VNFD.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: corus-amf-store
+  name: {{ $name }}-store
   labels:
-    {{- include "corus-amf.labels" . | nindent 4 }}
-    {{- include "corus-amf.selector.store" . | nindent 4 }}
+    {{- include "nf.labels" . | nindent 4 }}
+    {{- include "nf.selector.store" . | nindent 4 }}
 spec:
-  serviceName: corus-amf-store
+  serviceName: {{ $name }}-store
   replicas: 1
   selector:
     matchLabels:
-      {{- include "corus-amf.selector.store" . | nindent 6 }}
+      {{- include "nf.selector.store" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "corus-amf.labels" . | nindent 8 }}
-        {{- include "corus-amf.selector.store" . | nindent 8 }}
+        {{- include "nf.labels" . | nindent 8 }}
+        {{- include "nf.selector.store" . | nindent 8 }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -39,13 +40,13 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: corus-amf-store
+                  name: {{ $name }}-store
                   key: password
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
           ports:
             - name: store
-              containerPort: {{ include "corus-amf.port.store" . }}
+              containerPort: {{ include "nf.port.store" . }}
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", "corus", "-d", "corus"]
@@ -68,7 +69,7 @@ spec:
     - metadata:
         name: data
         labels:
-          {{- include "corus-amf.selector.store" . | nindent 10 }}
+          {{- include "nf.selector.store" . | nindent 10 }}
       spec:
         accessModes: ["ReadWriteOnce"]
         {{- with .Values.store.storageClassName }}
@@ -78,38 +79,38 @@ spec:
           requests:
             storage: {{ .Values.store.storage | quote }}
 ---
-# Internal to the VNF: only the AMF workers reach the store.
+# Internal to the VNF: only the NF's workers reach the store.
 apiVersion: v1
 kind: Service
 metadata:
-  name: corus-amf-store
+  name: {{ $name }}-store
   labels:
-    {{- include "corus-amf.labels" . | nindent 4 }}
-    {{- include "corus-amf.selector.store" . | nindent 4 }}
+    {{- include "nf.labels" . | nindent 4 }}
+    {{- include "nf.selector.store" . | nindent 4 }}
 spec:
   selector:
-    {{- include "corus-amf.selector.store" . | nindent 4 }}
+    {{- include "nf.selector.store" . | nindent 4 }}
   ports:
     - name: store
-      port: {{ include "corus-amf.port.store" . }}
+      port: {{ include "nf.port.store" . }}
       targetPort: store
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: corus-amf-store
+  name: {{ $name }}-store
   labels:
-    {{- include "corus-amf.labels" . | nindent 4 }}
-    {{- include "corus-amf.selector.store" . | nindent 4 }}
+    {{- include "nf.labels" . | nindent 4 }}
+    {{- include "nf.selector.store" . | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      {{- include "corus-amf.selector.store" . | nindent 6 }}
+      {{- include "nf.selector.store" . | nindent 6 }}
   policyTypes: ["Ingress"]
   ingress:
     - from:
         - podSelector:
             matchLabels:
-              {{- include "corus-amf.selector.amf" . | nindent 14 }}
+              {{- include "nf.selector.worker" . | nindent 14 }}
       ports:
-        - port: {{ include "corus-amf.port.store" . }}
+        - port: {{ include "nf.port.store" . }}

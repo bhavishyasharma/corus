@@ -1,0 +1,14 @@
+# The MCIOP of one corus NF's VNF package (ETSI GS NFV-SOL 001 §6.3.3,
+# SOL 018 §7). Shared by every NF: `cargo xtask chart <nf>` and `cargo
+# xtask package <nf>` set the name, description and versions, and write
+# values.yaml from deploy/vnf/<nf>/package.toml.
+apiVersion: v2
+name: corus-nf
+description: corus NF
+type: application
+version: 0.0.0
+appVersion: "0.0.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/bhavishyasharma/corus
+sources:
+  - https://github.com/bhavishyasharma/corus

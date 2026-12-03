@@ -384,9 +384,11 @@ where
     F: Function,
     S: Future<Output = ()> + Send + 'static,
 {
-    let listener = tokio::net::TcpListener::bind(bootstrap.mns.bind).await?;
+    // The store first: until it is open the NF serves nothing, and an
+    // unbound MnS port tells probes so.
     let key = bootstrap.mns.store_key.clone().unwrap_or_else(|| F::NF.to_string());
     let store = open_store(&bootstrap.mns.store, &key).await;
+    let listener = tokio::net::TcpListener::bind(bootstrap.mns.bind).await?;
     serve(
         function,
         bootstrap.settings(),

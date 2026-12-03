@@ -49,7 +49,7 @@ impl Function for Nrf {
         Ok(Config {
             plmn_list: plmns(attributes(ctx.function).get("plmnInfoList"))?,
             sbi: SbiConfig {
-                bind: sap,
+                bind: ctx.listen("sbi", "ManagedNFService", sap)?,
                 api_root: None,
             },
             nf_management: vs.nf_management,

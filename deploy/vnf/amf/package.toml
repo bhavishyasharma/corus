@@ -1,19 +1,21 @@
-# How `cargo xtask package amf` builds the AMF's VNF package (deploy/README.md).
-
-# The VNFD's main definitions file, in this directory.
-vnfd = "corus_amf.yaml"
-# The MCIOP: this chart, packaged.
-chart = "deploy/charts/corus-amf"
-provider = "corus"
+# corus-amf's VNF (ADR 0006 §2; deploy/README.md). `cargo xtask package amf`
+# makes its VNFD and its chart's values from this file.
 product-name = "corus AMF"
+description = "Access and Mobility Management Function"
+class = "AmfFunction"
 
-# The software images of the VNFD's OsContainers. `name` is the image's
-# repository name under the registry; `values` is the chart value that
-# holds its reference.
-[[image]]
-name = "corus-amf"
-values = "amf.image"
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
 
-[[image]]
-name = "postgres"
-values = "store.image"
+[[interface]]
+name = "n2"
+protocol = "sctp"
+port = 38412
+description = "N2 (NGAP over SCTP, TS 38.412) for gNBs"
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 80
+description = "The AMF's SBI (HTTP/2, TS 29.500) for other NFs"

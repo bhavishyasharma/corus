@@ -1,0 +1,109 @@
+{{- $name := include "nf.name" . -}}
+# The NF's workers: stateless but for the VDU's volumes, if any (ADR 0006
+# §6). One replica until committed changes propagate between workers;
+# Recreate keeps two from running at once.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nf.labels" . | nindent 4 }}
+    {{- include "nf.selector.worker" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "nf.selector.worker" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "nf.labels" . | nindent 8 }}
+        {{- include "nf.selector.worker" . | nindent 8 }}
+      annotations:
+        corus/bootstrap: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        # The managed ports may be below 1024 (SBI: 80, TS 29.500): a
+        # namespaced sysctl Kubernetes counts as safe.
+        sysctls:
+          - name: net.ipv4.ip_unprivileged_port_start
+            value: "0"
+      containers:
+        - name: {{ .Values.nf.nf }}
+          image: {{ .Values.image | quote }}
+          args: ["--config", "/etc/corus/bootstrap.toml"]
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.logLevel | quote }}
+          ports:
+            {{- range .Values.nf.interfaces }}
+            - name: {{ .name }}
+              containerPort: {{ .port }}
+              protocol: {{ .protocol | upper }}
+            {{- end }}
+            - name: mns
+              containerPort: {{ include "nf.port.mns" . }}
+          readinessProbe:
+            tcpSocket:
+              port: mns
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: mns
+            initialDelaySeconds: 60
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: bootstrap
+              mountPath: /etc/corus
+              readOnly: true
+            {{- range .Values.nf.volumes }}
+            - name: {{ .name }}
+              mountPath: {{ .path }}
+            {{- end }}
+      volumes:
+        - name: bootstrap
+          secret:
+            secretName: {{ $name }}-bootstrap
+        {{- range .Values.nf.volumes }}
+        - name: {{ .name }}
+          persistentVolumeClaim:
+            claimName: {{ $name }}-{{ .name }}
+        {{- end }}
+{{- range .Values.nf.volumes }}
+---
+# A volume of the worker VDU (Vdu.VirtualBlockStorage "{{ .name }}").
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}-{{ .name }}
+  labels:
+    {{- include "nf.labels" $ | nindent 4 }}
+    {{- include "nf.selector.worker" $ | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with $.Values.store.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .size | quote }}
+{{- end }}

@@ -297,7 +297,8 @@ services (SBMA, TS 28.533), not through config files
     advertises the managed addresses, which are its Services'.
 
   `cargo xtask package` builds a package and `cargo xtask check-package`
-  checks one. The AMF has a package so far.
+  checks one. Every NF has a package but the UPF, whose N3 and N6 are on
+  secondary networks, and `corus-capif`, which has no NRM class.
 - **Subscribers** are not managed objects of any NRM. They are provisioned
   by `corus-console`, which is not an NF: it writes the subscriber store in
   the TS 29.505 models and serves an API and the web GUI for operators

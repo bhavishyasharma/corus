@@ -1,0 +1,9 @@
+{{ .Values.nf.name }} {{ .Chart.AppVersion }} is installed in {{ .Release.Namespace }}.
+
+It serves only its provisioning MnS until the EM creates its managed
+objects (TS 28.532): http://{{ .Values.nf.name }}-mns.{{ .Release.Namespace }}.svc:{{ include "nf.port.mns" . }}/ProvMnS/v19
+
+Its managed addresses must be its Services', at their ports:
+{{- range .Values.nf.interfaces }}
+  {{ .name }}: {{ .port }}/{{ .protocol | upper }} (Service {{ $.Values.nf.name }}-{{ .name }})
+{{- end }}

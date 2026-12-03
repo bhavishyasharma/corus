@@ -1,0 +1,27 @@
+# corus-chf's VNF (ADR 0006 §2; deploy/README.md). `cargo xtask package chf`
+# makes its VNFD and its chart's values from this file.
+product-name = "corus CHF"
+description = "Charging Function"
+class = "ChfFunction"
+
+# Charging data records, on the worker's own volume.
+deployment = """
+[deployment]
+cdr-file = "/var/lib/corus/cdrs/cdrs.jsonl"
+"""
+
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 80
+description = "The CHF's SBI (HTTP/2, TS 29.500) for other NFs"
+
+[[volume]]
+name = "cdrs"
+path = "/var/lib/corus/cdrs"
+gib = 1
+description = "The CHF's charging data records"

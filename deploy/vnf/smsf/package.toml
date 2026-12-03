@@ -1,0 +1,15 @@
+# corus-smsf's VNF (ADR 0006 §2; deploy/README.md). `cargo xtask package smsf`
+# makes its VNFD and its chart's values from this file.
+product-name = "corus SMSF"
+description = "SMS Function"
+class = "SmsfFunction"
+
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 80
+description = "The SMSF's SBI (HTTP/2, TS 29.500) for other NFs"

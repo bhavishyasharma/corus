@@ -9,6 +9,7 @@
 
 mod check;
 mod csar;
+mod describe;
 mod oci;
 mod sign;
 mod tosca;
@@ -17,12 +18,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
-use serde::Deserialize;
 
 pub use check::check_package;
 use csar::{Entry, Manifest, Stamp};
+use describe::{Spec, SwImage, VnfdIds};
 use sign::Signer;
 
+/// The provider of corus's packages.
+pub const PROVIDER: &str = "corus";
+/// The image of every NF's store VNFC.
+const STORE_IMAGE: &str = "postgres";
 /// corus's own registry: where the default package's images are.
 pub const DEFAULT_REGISTRY: &str = "ghcr.io/bhavishyasharma";
 /// "Any ETSI NFV compliant VNFM" supporting at least this SOL 002 version
@@ -32,24 +37,6 @@ pub const DEFAULT_VNFM_INFO: &str = "etsivnfm:v5.4.1";
 pub const SOL004_VERSIONS: &str = "5.1.1";
 /// The namespace of descriptor IDs (UUID v5).
 const DESCRIPTOR_NAMESPACE: uuid::Uuid = uuid::uuid!("3c1f0a4e-6b2d-4f7a-9d85-0e1c2b3a4f50");
-
-/// `deploy/vnf/<nf>/package.toml`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct Spec {
-    vnfd: String,
-    chart: String,
-    provider: String,
-    product_name: String,
-    image: Vec<ImageSpec>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ImageSpec {
-    name: String,
-    values: String,
-}
 
 /// `cargo xtask package` options.
 #[derive(Debug)]
@@ -70,7 +57,8 @@ const USAGE: &str = "usage:
   cargo xtask package <nf> --image <name>=<oci.tar>… --key <key.pem> --cert <cert.pem>
       [--chain <chain.pem>] [--version <v>] [--registry <host/path>] [--embed-images]
       [--vnfm-info <etsivnfm:vX.Y.Z,…>] [--out <file.csar>]
-  cargo xtask check-package <file.csar> --trust <root.pem>";
+  cargo xtask check-package <file.csar> --trust <root.pem>
+  cargo xtask chart <nf> [--out <dir>]";
 
 pub fn usage() -> anyhow::Error {
     anyhow::anyhow!(USAGE)
@@ -130,7 +118,8 @@ impl Options {
 
 /// An image as the package references it.
 struct PackagedImage {
-    spec: ImageSpec,
+    /// The image's repository name: `corus-<nf>`, or the store's.
+    name: String,
     image: oci::Image,
     /// `<registry>/<name>:<tag>@sha256:<digest>`.
     reference: String,
@@ -180,33 +169,9 @@ fn sw_image(p: &PackagedImage, embedded: bool) -> String {
         } else {
             p.file.clone()
         }),
-        name = yaml_str(&p.spec.name),
+        name = yaml_str(&p.name),
         version = yaml_str(&p.image.tag),
     )
-}
-
-/// Fill in the VNFD template's `{{…}}` fields.
-fn render_vnfd(template: &str, fields: &BTreeMap<&str, String>) -> anyhow::Result<String> {
-    let mut out = String::new();
-    for line in template.lines() {
-        let t = line.trim();
-        if let Some(name) = t.strip_prefix("{{image:").and_then(|r| r.strip_suffix("}}")) {
-            out.push_str(
-                fields
-                    .get(format!("image:{name}").as_str())
-                    .with_context(|| format!("the VNFD names image {name}, which package.toml doesn't"))?,
-            );
-            continue;
-        }
-        let mut l = line.to_string();
-        for (k, v) in fields {
-            l = l.replace(&format!("{{{{{k}}}}}"), v);
-        }
-        ensure!(!l.contains("{{"), "the VNFD has an unknown field in: {line}");
-        out.push_str(&l);
-        out.push('\n');
-    }
-    Ok(out)
 }
 
 fn read_dir(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> anyhow::Result<()> {
@@ -234,15 +199,12 @@ fn work_dir(what: &str) -> anyhow::Result<PathBuf> {
 /// Build the package; returns its path.
 pub fn package(root: &Path, o: &Options) -> anyhow::Result<PathBuf> {
     let dir = root.join("deploy/vnf").join(&o.nf);
-    let spec: Spec = toml::from_str(
-        &std::fs::read_to_string(dir.join("package.toml"))
-            .with_context(|| format!("{}: no VNF package for {}", dir.display(), o.nf))?,
-    )
-    .context("package.toml")?;
+    let spec = Spec::load(&dir).with_context(|| format!("no VNF package for {}", o.nf))?;
     for name in o.images.keys() {
         ensure!(
-            spec.image.iter().any(|i| &i.name == name),
-            "--image {name}: package.toml has no such image"
+            *name == format!("corus-{}", o.nf) || name == STORE_IMAGE,
+            "--image {name}: the package's images are corus-{} and {STORE_IMAGE}",
+            o.nf
         );
     }
     let work = work_dir("package")?;
@@ -252,27 +214,29 @@ pub fn package(root: &Path, o: &Options) -> anyhow::Result<PathBuf> {
 }
 
 fn build(root: &Path, dir: &Path, spec: Spec, o: &Options, work: &Path) -> anyhow::Result<PathBuf> {
+    let nf = o.nf.as_str();
     let stamp = Stamp(o.released);
-    let stem = spec.vnfd.trim_end_matches(".yaml").to_string();
+    let stem = format!("corus_{nf}");
+    let chart_name = format!("corus-{nf}");
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut external: Vec<Entry> = Vec::new();
 
     // The images.
     let mut images = Vec::new();
-    for s in spec.image {
+    for name in [chart_name.clone(), STORE_IMAGE.to_string()] {
         let path = o
             .images
-            .get(&s.name)
-            .with_context(|| format!("--image {}=<oci.tar> is needed", s.name))?;
+            .get(&name)
+            .with_context(|| format!("--image {name}=<oci.tar> is needed"))?;
         let image = oci::read(path)?;
-        let reference = format!("{}/{}:{}@sha256:{}", o.registry, s.name, image.tag, image.digest);
+        let reference = format!("{}/{name}:{}@sha256:{}", o.registry, image.tag, image.digest);
         let file = if o.embed_images {
-            format!("Artifacts/Images/{}.tar", s.name)
+            format!("Artifacts/Images/{name}.tar")
         } else {
-            manifest_uri(&o.registry, &s.name, &image.digest)
+            manifest_uri(&o.registry, &name, &image.digest)
         };
         images.push(PackagedImage {
-            spec: s,
+            name,
             image,
             reference,
             file,
@@ -280,33 +244,8 @@ fn build(root: &Path, dir: &Path, spec: Spec, o: &Options, work: &Path) -> anyho
     }
 
     // The chart, with this version and these images.
-    let chart_dir = root.join(&spec.chart);
-    let chart_name = chart_dir
-        .file_name()
-        .context("the chart's directory")?
-        .to_string_lossy()
-        .to_string();
-    let mut chart = BTreeMap::new();
-    read_dir(&chart_dir, &chart_dir, &mut chart)?;
-    let chart_yaml = String::from_utf8(chart.remove("Chart.yaml").context("the chart has no Chart.yaml")?)?;
-    let chart_yaml: String = chart_yaml
-        .lines()
-        .map(|l| {
-            if l.starts_with("version:") {
-                format!("version: {}\n", o.version)
-            } else if l.starts_with("appVersion:") {
-                format!("appVersion: {}\n", yaml_str(&o.version))
-            } else {
-                format!("{l}\n")
-            }
-        })
-        .collect();
-    chart.insert("Chart.yaml".into(), chart_yaml.into_bytes());
-    let mut values = String::from_utf8(chart.remove("values.yaml").context("the chart has no values.yaml")?)?;
-    for p in &images {
-        values = csar::set_value(&values, &p.spec.values, &p.reference)?;
-    }
-    chart.insert("values.yaml".into(), values.into_bytes());
+    let values = spec.values(nf, &images[0].reference, &images[1].reference);
+    let chart = describe::chart(root, nf, &spec, &o.version, values)?;
     let chart_file = format!("Artifacts/Charts/{chart_name}-{}.tgz", o.version);
     files.insert(chart_file.clone(), csar::chart_tgz(&chart_name, &chart, stamp)?);
 
@@ -316,42 +255,38 @@ fn build(root: &Path, dir: &Path, spec: Spec, o: &Options, work: &Path) -> anyho
         format!("{}|{}|{}|{}", spec.product_name, o.version, o.registry, o.embed_images).as_bytes(),
     )
     .to_string();
-    let vnfm_info: Vec<&str> = o.vnfm_info.split(',').map(str::trim).collect();
-    let mut fields: BTreeMap<&str, String> = BTreeMap::new();
-    fields.insert("descriptor_id", descriptor_id.clone());
-    fields.insert("descriptor_version", o.version.clone());
-    fields.insert("software_version", o.version.clone());
-    fields.insert("provider", spec.provider.clone());
-    fields.insert("product_name", spec.product_name.clone());
-    fields.insert(
-        "vnfm_info",
-        format!(
-            "[ {} ]",
-            vnfm_info.iter().map(|v| yaml_str(v)).collect::<Vec<_>>().join(", ")
-        ),
+    let ids = VnfdIds {
+        descriptor_id: descriptor_id.clone(),
+        version: o.version.clone(),
+        provider: PROVIDER.into(),
+        vnfm_info: o.vnfm_info.split(',').map(|v| v.trim().to_string()).collect(),
+        chart_file: format!("../{chart_file}"),
+    };
+    let sw_images: BTreeMap<&str, SwImage> = images
+        .iter()
+        .map(|p| {
+            (
+                p.name.as_str(),
+                SwImage {
+                    artifact: sw_image(p, o.embed_images),
+                },
+            )
+        })
+        .collect();
+    files.insert(
+        format!("Definitions/{stem}.yaml"),
+        spec.vnfd(nf, &ids, &sw_images)?.into_bytes(),
     );
-    fields.insert("chart_file", yaml_str(&format!("../{chart_file}")));
-    let image_keys: Vec<String> = images.iter().map(|p| format!("image:{}", p.spec.name)).collect();
-    for (p, key) in images.iter().zip(&image_keys) {
-        fields.insert(key.as_str(), sw_image(p, o.embed_images));
-    }
-    let template = std::fs::read_to_string(dir.join(&spec.vnfd))?;
-    let vnfd = render_vnfd(&template, &fields)?;
-    files.insert(format!("Definitions/{}", spec.vnfd), vnfd.into_bytes());
     for f in ["etsi_nfv_sol001_common_types.yaml", "etsi_nfv_sol001_vnfd_types.yaml"] {
         files.insert(
             format!("Definitions/{f}"),
             std::fs::read(root.join("specs/etsi/sol001").join(f))?,
         );
     }
+    files.insert("Files/Tests/README.txt".into(), spec.tests_readme(nf).into_bytes());
 
     // Change history, tests, licences, the certificate.
     files.insert("Files/ChangeLog.txt".into(), std::fs::read(dir.join("ChangeLog.txt"))?);
-    let mut tests = BTreeMap::new();
-    read_dir(&dir.join("Tests"), &dir.join("Tests"), &mut tests)?;
-    for (k, v) in tests {
-        files.insert(format!("Files/Tests/{k}"), v);
-    }
     files.insert("Files/Licenses/LICENSE".into(), std::fs::read(root.join("LICENSE"))?);
     files.insert(
         "Files/Licenses/etsi-nfv-sol001-types.txt".into(),
@@ -371,7 +306,7 @@ fn build(root: &Path, dir: &Path, spec: Spec, o: &Options, work: &Path) -> anyho
             files.insert(p.file.clone(), std::fs::read(&p.image.path)?);
             artifacts.push(p.file.clone());
         } else {
-            let sig = format!("Artifacts/Images/{}.sig.cms", p.spec.name);
+            let sig = format!("Artifacts/Images/{}.sig.cms", p.name);
             files.insert(sig.clone(), o.signer.sign(work, &p.image.top, false)?);
             external.push(Entry {
                 source: p.file.clone(),
@@ -390,10 +325,9 @@ fn build(root: &Path, dir: &Path, spec: Spec, o: &Options, work: &Path) -> anyho
     files.insert(
         "TOSCA-Metadata/TOSCA.meta".into(),
         format!(
-            "TOSCA-Meta-File-Version: 1.0\nCSAR-Version: 1.1\nCreated-By: {}\nEntry-Definitions: Definitions/{}\n\
+            "TOSCA-Meta-File-Version: 1.0\nCSAR-Version: 1.1\nCreated-By: {PROVIDER}\nEntry-Definitions: Definitions/{stem}.yaml\n\
              ETSI-Entry-Manifest: {manifest_file}\nETSI-Entry-Change-Log: Files/ChangeLog.txt\n\
-             ETSI-Entry-Tests: Files/Tests\nETSI-Entry-Licenses: Files/Licenses\nETSI-Entry-Certificate: {cert_file}\n",
-            spec.provider, spec.vnfd
+             ETSI-Entry-Tests: Files/Tests\nETSI-Entry-Licenses: Files/Licenses\nETSI-Entry-Certificate: {cert_file}\n"
         )
         .into_bytes(),
     );
@@ -402,7 +336,7 @@ fn build(root: &Path, dir: &Path, spec: Spec, o: &Options, work: &Path) -> anyho
     let manifest = Manifest {
         metadata: vec![
             ("vnfd_id".into(), descriptor_id),
-            ("vnf_provider_id".into(), spec.provider.clone()),
+            ("vnf_provider_id".into(), PROVIDER.into()),
             ("vnf_product_name".into(), spec.product_name.clone()),
             (
                 "vnf_release_date_time".into(),
@@ -411,7 +345,7 @@ fn build(root: &Path, dir: &Path, spec: Spec, o: &Options, work: &Path) -> anyho
             ("vnf_software_version".into(), o.version.clone()),
             ("vnf_package_version".into(), o.version.clone()),
             ("compatible_specification_versions".into(), SOL004_VERSIONS.into()),
-            ("vnfm_info".into(), vnfm_info.join(",")),
+            ("vnfm_info".into(), ids.vnfm_info.join(",")),
         ],
         entries: files
             .iter()
@@ -450,7 +384,7 @@ fn licences_readme(images: &[PackagedImage]) -> String {
          (etsi-nfv-sol001-types.txt).\n",
     );
     for p in images {
-        if p.spec.name == "postgres" {
+        if p.name == STORE_IMAGE {
             out.push_str(
                 "- The postgres image: PostgreSQL, under the PostgreSQL License, on Alpine\n  \
                  Linux; its packages carry their own licences.\n",
@@ -464,6 +398,27 @@ fn licences_readme(images: &[PackagedImage]) -> String {
 pub fn run_package(root: &Path, args: &[String]) -> anyhow::Result<()> {
     let options = Options::parse(args)?;
     let out = package(root, &options)?;
+    println!("{}", out.display());
+    Ok(())
+}
+
+/// `cargo xtask chart <nf> [--out <dir>]`: the NF's chart as a directory,
+/// with development images, for `helm lint` and `helm template`.
+pub fn run_chart(root: &Path, args: &[String]) -> anyhow::Result<()> {
+    let (nf, out) = match args {
+        [nf] => (nf, root.join("target/charts").join(format!("corus-{nf}"))),
+        [nf, flag, out] if flag == "--out" => (nf, PathBuf::from(out)),
+        _ => return Err(usage()),
+    };
+    let spec = Spec::load(&root.join("deploy/vnf").join(nf))?;
+    let values = spec.values(nf, &format!("corus-{nf}:dev"), "postgres:17-alpine");
+    let files = describe::chart(root, nf, &spec, env!("CARGO_PKG_VERSION"), values)?;
+    let _ = std::fs::remove_dir_all(&out);
+    for (path, data) in files {
+        let path = out.join(path);
+        std::fs::create_dir_all(path.parent().expect("a file in the chart"))?;
+        std::fs::write(path, data)?;
+    }
     println!("{}", out.display());
     Ok(())
 }

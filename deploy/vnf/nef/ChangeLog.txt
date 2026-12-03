@@ -1,0 +1,7 @@
+corus NEF VNF package - change history (ETSI GS NFV-SOL 004 §4.3.3)
+
+Each package version lists what changed in the package's constituents.
+
+0.1.0
+- First package: the VNFD (SOL 001 V5.4.1), the Helm chart of the NEF
+  workers and the store (PostgreSQL 17), the corus-nef image.
