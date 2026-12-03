@@ -84,11 +84,14 @@ for nf in $NFS; do
   mkdir -p "$WORK/$nf" && unzip -q "$csar" -d "$WORK/$nf"
 done
 load() { # <archive> <name:tag> [repo@digest]: import an OCI archive into the node under these names
-  local digest src
+  local digest refname src base=()
   digest=$(tar -xOf "$1" index.json | jq -r '.manifests[0].digest')
+  refname=$(tar -xOf "$1" index.json | jq -r '.manifests[0].annotations["org.opencontainers.image.ref.name"] // ""')
+  # A bare tag as the ref.name (skopeo's) would name the import a reference
+  # the CRI cannot resolve, and a pod of it fails to start: name it fully.
+  case "$refname" in */*) ;; *) base=(--base-name "docker.io/library/corus-import-$(basename "$1" .tar)") ;; esac
   to_node "$1" /tmp/image.tar
-  # --digests names the import by its digest too, whatever its ref.name.
-  vm sudo k3s ctr -n k8s.io images import --all-platforms --digests /tmp/image.tar >/dev/null
+  vm sudo k3s ctr -n k8s.io images import --all-platforms ${base[@]+"${base[@]}"} /tmp/image.tar >/dev/null
   # (The listing is read whole: a reader that stops early would fail it.)
   src=$(vm sudo k3s ctr -n k8s.io images ls | awk -v d="$digest" '$3 == d && !n++ { print $1 }')
   [ -n "$src" ] || fail "importing $1"
