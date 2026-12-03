@@ -9,3 +9,10 @@ store-key = "lab-upf"
 [mns.store]
 kind = "postgres"
 url = "postgres://corus:corus@127.0.0.1/corus"
+
+# The datapath belongs to this host, not to the managed objects: XDP on
+# the interfaces with EP_N3's and EP_N6's addresses (veth-ran, veth-dn).
+[deployment.datapath]
+kind = "ebpf"
+object = "../out/bin/corus-upf-ebpf"
+skb-mode = true

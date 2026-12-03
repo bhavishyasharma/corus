@@ -16,7 +16,8 @@ trap 'rm -rf "$CTX"' EXIT
 (cd "$ROOT" && git ls-files -co --exclude-standard -z | grep -zv '^console/gui/' | xargs -0 tar -cf - --) | tar -xf - -C "$CTX"
 args=()
 for a in "${ARCHS[@]}"; do args+=(--arch "$a"); done
-container build -c "${BUILD_CPUS:-6}" -m "${BUILD_MEMORY:-12g}" "${args[@]}" --build-arg NF="$NF" -t "corus-$NF:$TAG" -f "$CTX/deploy/Containerfile" "$CTX"
+target=nf; [ "$NF" = upf ] && target=upf
+container build -c "${BUILD_CPUS:-6}" -m "${BUILD_MEMORY:-12g}" --target "$target" "${args[@]}" --build-arg NF="$NF" -t "corus-$NF:$TAG" -f "$CTX/deploy/Containerfile" "$CTX"
 mkdir -p "$(dirname "$OUT")"
 container image save -o "$OUT" "corus-$NF:$TAG"
 echo "saved corus-$NF:$TAG to $OUT"

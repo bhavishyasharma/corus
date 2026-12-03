@@ -30,3 +30,18 @@ app.kubernetes.io/component: store
 {{- randAlphaNum 32 -}}
 {{- end -}}
 {{- end -}}
+
+{{/* The pod's secondary networks (Multus): one entry per VduCp, named as the
+interface in the pod, through the NetworkAttachmentDefinition the VNFM set. */}}
+{{- define "nf.networks" -}}
+{{- $out := list -}}
+{{- range .Values.nf.networks -}}
+{{- $n := index $.Values.networks . -}}
+{{- $nad := required (printf "networks.%s.name: the NetworkAttachmentDefinition of %s is needed" . .) $n.name -}}
+{{- $e := dict "name" $nad "interface" . -}}
+{{- with $n.namespace }}{{ $_ := set $e "namespace" . }}{{ end -}}
+{{- with $n.ips }}{{ $_ := set $e "ips" . }}{{ end -}}
+{{- $out = append $out $e -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}

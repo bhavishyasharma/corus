@@ -17,6 +17,8 @@ pub mod datapath;
 pub mod ebpf;
 pub mod managed;
 pub mod n4;
+#[cfg(target_os = "linux")]
+pub mod routing;
 pub mod session;
 
 use std::future::Future;
@@ -83,6 +85,13 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let datapath = datapath(&config)?;
+    #[cfg(target_os = "linux")]
+    let n6_route = match (&config.datapath, config.n6.gateway) {
+        (DatapathConfig::Ebpf { .. }, Some(gateway)) => {
+            Some(routing::N6Route::install(&config.n3.interface, &config.n6.interface, gateway).await?)
+        }
+        _ => None,
+    };
     let socket = UdpSocket::bind(config.n4.bind)
         .await
         .with_context(|| format!("binding {}", config.n4.bind))?;
@@ -93,6 +102,10 @@ where
     .await?;
     shutdown.await;
     let _ = stop_tx.send(());
+    #[cfg(target_os = "linux")]
+    if let Some(route) = n6_route {
+        route.remove().await;
+    }
     let [ul, dl, dropped] = datapath.counters();
     tracing::info!(uplink = ul, downlink = dl, dropped, "UPF stopped");
     Ok(())

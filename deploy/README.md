@@ -4,13 +4,12 @@ corus NFs are delivered as ETSI NFV VNF packages, deployed by the customer's
 NFV-MANO and configured by their EM through each NF's provisioning MnS
 ([ADR 0006](../docs/adr/0006-management-architecture.md)).
 
-Every NF has a package but two:
-- **the UPF**, whose N3 and N6 are on secondary networks;
-- **`corus-capif`**, which has no NRM class to be configured through.
+Every NF has a package but `corus-capif`, which has no NRM class to be
+configured through.
 
 | Path | What |
 |---|---|
-| `Containerfile` | The container image of any NF (`--build-arg NF=amf`): a static musl binary on Alpine. |
+| `Containerfile` | The container image of any NF (`--target nf --build-arg NF=amf`): a static musl binary on Alpine. The UPF's (`--target upf`) also holds its XDP programs. |
 | `build-image.sh` | Builds an NF's image with Apple `container` and saves it as an OCI archive. |
 | `chart/` | The Helm chart every NF's package carries (its MCIOP), with the NF's values generated from its description. |
 | `vnf/<nf>/package.toml` | The NF's VNF: product name, NRM class, interfaces and ports, resources, store size, deployment settings, volumes. |
@@ -41,7 +40,16 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   - SBI: 80 for every NF;
   - provisioning MnS: 8080;
   - the AMF's N2: 38412/SCTP;
-  - the SMF's N4: 8805/UDP.
+  - the SMF's and the UPF's N4: 8805/UDP.
+- **The UPF's N3 and N6** are its pod's interfaces `n3` and `n6` on
+  secondary networks:
+  - The VNFM attaches them through Multus NetworkAttachmentDefinitions,
+    named in the chart values `networks.n3.name` and `networks.n6.name`.
+  - The UPF finds them by the managed `EP_N3` and `EP_N6` addresses.
+  - It routes uplink to `EP_N6`'s `remoteAddress`.
+  - The cluster must provide Multus, admit the capabilities `BPF`,
+    `NET_ADMIN`, `PERFMON` and `SYS_RESOURCE`, and allow the sysctl
+    `net.ipv4.ip_forward`.
 - **Configuration:**
   - The VNF needs no configuration from NFV-MANO.
   - Once it is instantiated, the EM creates its managed objects (TS 28.541)

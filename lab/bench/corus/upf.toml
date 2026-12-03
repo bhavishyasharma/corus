@@ -7,3 +7,9 @@ store-key = "bench-upf"
 [mns.store]
 kind = "postgres"
 url = "postgres://corus:corus@127.0.0.1/corus"
+
+# The datapath belongs to this host, not to the managed objects.
+[deployment.datapath]
+kind = "ebpf"
+object = "../../out/bin/corus-upf-ebpf"
+skb-mode = true

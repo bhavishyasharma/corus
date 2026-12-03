@@ -1,0 +1,47 @@
+# corus-upf's VNF (ADR 0006 §2; deploy/README.md). `cargo xtask package upf`
+# makes its VNFD and its chart's values from this file.
+#
+# N3 and N6 are the pod's interfaces on secondary networks, where its XDP
+# programs run; N4 is a Service like other NFs' interfaces. The cluster must
+# provide Multus, allow the capabilities below and net.ipv4.ip_forward
+# (ADR 0006: Gaps).
+product-name = "corus UPF"
+description = "User Plane Function"
+class = "UpfFunction"
+
+# The datapath belongs to the image and the node: the eBPF object in the
+# image, attached in the mode the node's interfaces support.
+deployment = """
+[deployment.datapath]
+kind = "ebpf"
+object = "/usr/local/lib/corus/corus-upf-ebpf"
+skb-mode = @xdpSkbMode@
+"""
+
+[[setting]]
+name = "xdpSkbMode"
+default = "true"
+description = "XDP in generic (skb) mode, which every interface supports; false for native mode where the N3 and N6 drivers support it"
+
+[worker]
+cpu = [500, 4000]          # milli-CPU: requested, limit
+memory-mib = [128, 1024]
+
+# Loading and attaching XDP programs, routing uplink to N6, forwarding.
+[privileges]
+capabilities = ["BPF", "NET_ADMIN", "PERFMON", "SYS_RESOURCE"]
+sysctls = { "net.ipv4.ip_forward" = "1" }
+
+[[interface]]
+name = "n4"
+protocol = "udp"
+port = 8805
+description = "N4 (PFCP, TS 29.244) with the SMF"
+
+[[network]]
+name = "n3"
+description = "N3 (GTP-U, TS 29.281) with gNBs"
+
+[[network]]
+name = "n6"
+description = "N6 with the data network"

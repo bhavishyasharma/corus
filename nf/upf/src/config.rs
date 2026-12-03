@@ -52,12 +52,16 @@ impl Default for N3Config {
 pub struct N6Config {
     /// The interface downlink traffic from the data network arrives on.
     pub interface: String,
+    /// The data network's gateway: if set, uplink packets go to it on
+    /// `interface` whatever the host's other routes ([`crate::routing`]).
+    pub gateway: Option<Ipv4Addr>,
 }
 
 impl Default for N6Config {
     fn default() -> Self {
         N6Config {
             interface: "eth0".into(),
+            gateway: None,
         }
     }
 }

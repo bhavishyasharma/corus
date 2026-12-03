@@ -183,6 +183,28 @@ The VNFD declares:
   - the NF listens on all addresses, at the managed ports;
   - it advertises the managed addresses;
   - it refuses a managed port the VNFD does not declare.
+- **The UPF's N3 and N6 are on secondary networks.** Its XDP programs
+  need the interfaces that carry GTP-U and the data network's traffic, so
+  a Service will not do:
+  - IFA011 §7.1.6.4 NOTE 7: a CP of OS containers on a "secondary container
+    cluster external network" shall be described. In the VNFD, N3 and N6
+    are VduCps of the UPF's VDU, exposed as the VNF's external CPs. N4 is a
+    Service like other NFs' interfaces.
+  - SOL018 table 6.2.2.1-3: the pod is attached to them through Multus
+    NetworkAttachmentDefinitions, by a pod annotation. SOL018 writes it
+    `k8s.cni.cncf.io/networks`; the Network Plumbing Working Group's
+    specification, which Multus implements, names it
+    `k8s.v1.cni.cncf.io/networks`, and the chart uses that.
+    The VNFM gets the NADs' identifiers from the `extVirtualLinks` of the
+    instantiate request. The pod names the interfaces `n3` and `n6`.
+  - The UPF finds them from the managed objects: the interface with
+    `EP_N3`'s `localAddress`, and the one with `EP_N6`'s (TS 28.541
+    §5.3.20, §5.3.23). Uplink goes to `EP_N6`'s `remoteAddress`, the data
+    network's gateway, by a policy route for packets from N3. Interface
+    names in vendor data remain only for hosts where no interface has the
+    managed address (the lab's network namespaces).
+  - Where the eBPF object is and how it attaches belong to the image and
+    the node, so they are in the bootstrap, not the managed objects.
 - **`vnfm_info`:** `etsivnfm:v5.4.1`, the version we built against. A
   customer release can name another (Open question 3).
 
@@ -556,6 +578,8 @@ to do anything a specification does not define.
 | The CAPIF core function | No SA5 NRM has a class for it. TS 28.541 has only the NEF's `isCAPIFSup`. | `corus-capif` keeps its TOML configuration. It cannot be provisioned through ProvMnS until an NRM class exists. |
 | Certificate mode | IFA026: a VNF supports one mode; generic MANO supports both. | Delegation mode. Direct mode would need OAM-provided initial trust and CA address, whose delivery TS 33.310 §10.2 leaves to implementation. |
 | An image in another registry | SOL018 table 6.2.2.1-5: the VNFM builds a container's image reference from the Grant's `cirConnectionInfo` and the `SwImage` name and version. SOL018 §6.2.1.3: run-time inputs reach a Helm chart as `values.yaml` overrides, under keys the chart defines. No specification names the key, and the `HelmParamMappingScript` (SOL001 §6.3.4) does not see the Grant. | The chart's image references default to our registry, pinned by digest, so a VNFM needs to set nothing. A customer who wants their own registry gets a release built and signed for it. A VNFM that rewrites the image anyway can set `image` and `store.image`. |
+| The UPF's secondary networks in the chart | SOL018 table 6.2.2.1-3 maps the pod's `k8s.cni.cncf.io/networks` to the `resourceId` of the instantiate request's external virtual links. As for images, the `values.yaml` key a Helm-based VNFM writes it to is not specified. | The chart builds the annotation from `networks.n3.name` and `networks.n6.name` (and optionally their namespace and static addresses), and refuses to install without them. Which keys the customer's VNFM sets is agreed at onboarding. |
+| What the UPF needs of the cluster | Nothing in SOL001 or SOL018 describes a container's privileges or kernel settings. | The UPF's pod runs as root with only `BPF`, `NET_ADMIN`, `PERFMON` and `SYS_RESOURCE`, and sets `net.ipv4.ip_forward`, which Kubernetes counts as unsafe. The cluster must provide Multus, admit those capabilities, and allow the sysctl (kubelet `--allowed-unsafe-sysctls`). Contract items. |
 | The MnS's own address | The VNF learns no `extCpInfo`. Every notification identifies its object (TS 28.532 §11.0.2); in the RESTful solution set, `href` is the object's URI. | `href` uses the MnS Service's cluster DNS name. An EM outside the cluster identifies objects by `systemDN`, which is exact. |
 
 ## Alternatives considered

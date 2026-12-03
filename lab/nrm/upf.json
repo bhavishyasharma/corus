@@ -44,21 +44,16 @@
           }
         }
       ],
-      "VsDataContainer": [
+      "EP_N6": [
         {
-          "id": "corus",
+          "id": "n6",
           "attributes": {
-            "vsDataType": "corus-upf",
-            "vsDataFormatVersion": "corus-upf/1",
-            "vsData": {
-              "n3-interface": "veth-ran",
-              "n6-interface": "veth-dn",
-              "datapath": {
-                "kind": "ebpf",
-                "object": "../out/bin/corus-upf-ebpf",
-                "skb-mode": true
+            "localAddress": {
+              "addressWithVlan": {
+                "iPAddress": "10.201.0.1"
               }
-            }
+            },
+            "remoteAddress": "10.201.0.2"
           }
         }
       ]

@@ -8,7 +8,11 @@
 //! - VDU `store`: a PostgreSQL StatefulSet `corus-<nf>-store` with the
 //!   VNF's volume, holding the managed objects;
 //! - a VirtualCp (Service `corus-<nf>-<name>`) per interface, and `mns`
-//!   for the provisioning MnS.
+//!   for the provisioning MnS;
+//! - a VduCp per secondary network (the UPF's N3 and N6): an interface of
+//!   the worker's pod on a secondary container cluster external network
+//!   (IFA 011 §7.1.6.4 NOTE 7), attached through the NetworkAttachmentDefinition
+//!   the VNFM names (SOL 018 table 6.2.2.1-3).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -38,10 +42,46 @@ pub struct Spec {
     /// Volumes of the worker VDU, for data the NF keeps itself.
     #[serde(default)]
     pub volume: Vec<Volume>,
+    /// The worker's interfaces on secondary networks, named as in the pod.
+    #[serde(default)]
+    pub network: Vec<Network>,
+    /// What the worker needs of the node beyond an unprivileged pod.
+    #[serde(default)]
+    pub privileges: Privileges,
     /// The bootstrap's `[deployment]` settings (TOML); `@STORE_URL@` is the
-    /// store's PostgreSQL URL.
+    /// store's PostgreSQL URL, `@<setting>@` a [`Setting`]'s value.
     #[serde(default)]
     pub deployment: String,
+    /// Deployment settings the chart's values may change.
+    #[serde(default)]
+    pub setting: Vec<Setting>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Network {
+    /// The interface's name in the pod, e.g. `n3`.
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Privileges {
+    /// Linux capabilities, e.g. `BPF`: the worker then runs as root.
+    pub capabilities: Vec<String>,
+    /// Namespaced sysctls Kubernetes counts as unsafe, which the cluster
+    /// must allow (kubelet `--allowed-unsafe-sysctls`).
+    pub sysctls: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Setting {
+    /// The chart value `settings.<name>`, e.g. `xdpSkbMode`.
+    pub name: String,
+    pub default: String,
+    pub description: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,6 +166,26 @@ impl Spec {
         for v in &spec.volume {
             ensure!(is_name(&v.name) && v.path.starts_with('/'), "volume {:?}", v.name);
         }
+        for n in &spec.network {
+            ensure!(
+                is_name(&n.name) && n.name != "mns" && !spec.interface.iter().any(|i| i.name == n.name),
+                "network name {:?}",
+                n.name
+            );
+        }
+        for c in &spec.privileges.capabilities {
+            ensure!(
+                c.chars().all(|c| c.is_ascii_uppercase() || c == '_'),
+                "capability {c:?}"
+            );
+        }
+        for v in &spec.setting {
+            ensure!(
+                v.name.chars().all(|c| c.is_ascii_alphanumeric()),
+                "setting {:?}",
+                v.name
+            );
+        }
         Ok(spec)
     }
 
@@ -183,6 +243,26 @@ impl Spec {
                 out.push_str(&format!("    {l}\n"));
             }
         }
+        let list = |items: Vec<String>| {
+            if items.is_empty() {
+                "[]".to_string()
+            } else {
+                format!("[ {} ]", items.join(", "))
+            }
+        };
+        out.push_str(&format!(
+            "  networks: {}\n  capabilities: {}\n  sysctls:",
+            list(self.network.iter().map(|n| n.name.clone()).collect()),
+            list(self.privileges.capabilities.clone()),
+        ));
+        if self.privileges.sysctls.is_empty() {
+            out.push_str(" {}\n");
+        } else {
+            out.push('\n');
+            for (k, v) in &self.privileges.sysctls {
+                out.push_str(&format!("    {k}: {}\n", q(v)));
+            }
+        }
         out.push_str(&format!(
             "\n# The NF's image: its full reference, pinned by digest in a package.\n\
              image: {image}\nlogLevel: info\n# As the VNFD's Vdu.OsContainer requests.\nresources:\n  \
@@ -205,6 +285,25 @@ impl Spec {
         ));
         for (name, ..) in self.cps() {
             out.push_str(&format!("  {name}:\n    type: ClusterIP\n    annotations: {{}}\n"));
+        }
+        if !self.network.is_empty() {
+            out.push_str(
+                "\n# The worker's secondary networks (VduCps): the NetworkAttachmentDefinition\n\
+                 # each is attached through (SOL 018 table 6.2.2.1-3), set by the VNFM, and\n\
+                 # optionally its namespace and the interface's static addresses.\nnetworks:\n",
+            );
+            for n in &self.network {
+                out.push_str(&format!(
+                    "  # {}\n  {}:\n    name: \"\"\n    namespace: \"\"\n    ips: []\n",
+                    n.description, n.name
+                ));
+            }
+        }
+        if !self.setting.is_empty() {
+            out.push_str("\n# Deployment settings.\nsettings:\n");
+            for v in &self.setting {
+                out.push_str(&format!("  # {}\n  {}: {}\n", v.description, v.name, q(&v.default)));
+            }
         }
         out.push_str("\nimagePullSecrets: []\n");
         out
@@ -256,7 +355,12 @@ impl Spec {
              # Services), connected to NS virtual links by the NSD.\n"
         ));
         let cps = self.cps();
-        for (name, ..) in &cps {
+        let external: Vec<&str> = cps
+            .iter()
+            .map(|(n, ..)| n.as_str())
+            .chain(self.network.iter().map(|n| n.name.as_str()))
+            .collect();
+        for name in &external {
             out.push_str(&format!(
                 "      - {name}:\n          capability: tosca.capabilities.nfv.VirtualLinkable\n          \
                  relationship: tosca.relationships.nfv.VirtualLinksTo\n          occurrences: [ 0, 1 ]\n"
@@ -265,7 +369,7 @@ impl Spec {
         out.push_str(&format!(
             "\ntopology_template:\n  substitution_mappings:\n    node_type: {node_type}\n    requirements:\n"
         ));
-        for (name, ..) in &cps {
+        for name in &external {
             out.push_str(&format!("      {name}: [ {name}, virtual_link ]\n"));
         }
         out.push_str(&format!(
@@ -351,6 +455,21 @@ impl Spec {
                 desc = q(desc),
             ));
         }
+        if !self.network.is_empty() {
+            out.push_str(
+                "    # The worker's interfaces on secondary container cluster external\n    \
+                 # networks (IFA 011 §7.1.6.4 NOTE 7): the managed EP_ addresses are theirs.\n",
+            );
+        }
+        for (i, n) in self.network.iter().enumerate() {
+            out.push_str(&format!(
+                "    {name}:\n      type: tosca.nodes.nfv.VduCp\n      description: {desc}\n      properties:\n        \
+                 layer_protocols: [ ipv4 ]\n        order: {order}\n      requirements:\n        - virtual_binding: {nf}\n\n",
+                name = n.name,
+                desc = q(&n.description),
+                order = i + 1,
+            ));
+        }
         out.push_str(&format!(
             "  policies:\n    - instantiation_levels:\n        type: tosca.policies.nfv.InstantiationLevels\n        \
              properties:\n          levels:\n            default:\n              description: One {nf} worker and its store\n          \
@@ -389,6 +508,12 @@ impl Spec {
             out.push_str(&format!(
                 "   - {}: {}/{} ({})\n",
                 i.name, i.port, i.protocol, i.description
+            ));
+        }
+        for n in &self.network {
+            out.push_str(&format!(
+                "   - {}: the address of the pod's interface {} on its secondary network ({})\n",
+                n.name, n.name, n.description
             ));
         }
         out.push_str(&format!(

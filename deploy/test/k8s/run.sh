@@ -7,11 +7,16 @@
 #     release).
 #   - VNFM: installs each package's Helm chart (SOL 018 §7), one namespace
 #     per VNF instance (vnf-<nf>).
+#   - the cluster (for the UPF): Multus, the sysctl the UPF needs allowed,
+#     and two bridge networks standing for N3 and N6, with
+#     NetworkAttachmentDefinitions the VNFM names in the UPF's chart values;
 #   - EM: creates each NF's managed objects through its provisioning MnS,
 #     with the addresses of its Services, as extCpInfo reports them: the
 #     lab's seeds (lab/nrm), rewritten to those addresses.
-# Then every NF reports its NF Instance ID, and each but the NRF registers
-# with the NRF (found at its TS 23.003 FQDN) at its SBI Service's address.
+# Then every NF reports its NF Instance ID, and each but the NRF and the UPF
+# registers with the NRF (found at its TS 23.003 FQDN) at its SBI Service's
+# address. The UPF attaches its XDP programs to its N3 and N6 interfaces,
+# routes uplink to N6's gateway, and sets up a PFCP association with the SMF.
 # The AMF's pod and then its store's are deleted: it comes back with the
 # same managed objects and NF Instance ID, without the EM.
 #
@@ -44,7 +49,9 @@ chmod 600 "$KUBECONFIG"
 k() { kubectl "$@"; }
 # The NFs in the order the EM configures them: the NRF first, the SCP that
 # the others' requests go through, then the rest (as lab/run.sh does).
-ORDER="nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef smf amf"
+ORDER="upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef smf amf"
+# The UPF's addresses on the test's N3 and N6 networks.
+UPF_N3=10.210.3.10; UPF_N6=10.210.6.10; DN_GATEWAY=10.210.6.1
 NFS=""
 for nf in $ORDER; do ls "$PKGS"/corus-"$nf"-*.csar >/dev/null 2>&1 && NFS="$NFS $nf"; done
 [ -n "$NFS" ] || fail "no packages in $PKGS"
@@ -79,10 +86,85 @@ for nf in $NFS; do
   done
 done
 
+has() { case " $NFS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+if has upf; then
+  step "The cluster's side for the UPF: Multus, the forwarding sysctl, N3 and N6 networks"
+  if ! vm sudo test -f /etc/rancher/k3s/config.yaml.d/corus-upf.yaml; then
+    vm sudo sh -c 'mkdir -p /etc/rancher/k3s/config.yaml.d \
+      && printf "kubelet-arg:\n  - allowed-unsafe-sysctls=net.ipv4.ip_forward\n" > /etc/rancher/k3s/config.yaml.d/corus-upf.yaml \
+      && systemctl restart k3s'
+    until k get nodes >/dev/null 2>&1; do sleep 2; done
+  fi
+  # The NetworkAttachmentDefinition CRD (the Network Plumbing Working
+  # Group's), which the Multus chart leaves to the cluster.
+  k apply -f - >/dev/null <<'CRD'
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: network-attachment-definitions.k8s.cni.cncf.io
+spec:
+  group: k8s.cni.cncf.io
+  scope: Namespaced
+  names:
+    plural: network-attachment-definitions
+    singular: network-attachment-definition
+    kind: NetworkAttachmentDefinition
+    shortNames: [net-attach-def]
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            apiVersion: { type: string }
+            kind: { type: string }
+            metadata: { type: object }
+            spec:
+              type: object
+              properties:
+                config: { type: string }
+CRD
+  k wait --for condition=established crd/network-attachment-definitions.k8s.cni.cncf.io --timeout 1m >/dev/null
+  "$HELM" upgrade --install multus rke2-multus --repo https://rke2-charts.rancher.io --version 4.3.208 \
+    -n kube-system --wait --timeout 5m \
+    --set config.fullnameOverride=multus \
+    --set config.cni_conf.confDir=/var/lib/rancher/k3s/agent/etc/cni/net.d \
+    --set config.cni_conf.multusAutoconfigDir=/var/lib/rancher/k3s/agent/etc/cni/net.d \
+    --set config.cni_conf.binDir=/var/lib/rancher/k3s/data/cni/ \
+    --set config.cni_conf.kubeconfig=/var/lib/rancher/k3s/agent/etc/cni/net.d/multus.d/multus.kubeconfig >/dev/null
+  # Pods get secondary networks once Multus is the node's CNI.
+  for _ in $(seq 60); do
+    vm sudo test -f /var/lib/rancher/k3s/agent/etc/cni/net.d/00-multus.conflist && break
+    sleep 2
+  done
+  vm sudo test -f /var/lib/rancher/k3s/agent/etc/cni/net.d/00-multus.conflist || fail "Multus did not take over the node's CNI"
+fi
+
 step "VNFM: instantiate every package (helm install)"
 for nf in $NFS; do
   k delete namespace "vnf-$nf" --ignore-not-found --wait >/dev/null
-  "$HELM" install "$nf" "$WORK/$nf"/Artifacts/Charts/*.tgz -n "vnf-$nf" --create-namespace >/dev/null
+  values=()
+  if [ "$nf" = upf ]; then
+    k create namespace vnf-upf >/dev/null
+    for net in n3 n6; do
+      subnet=10.210.${net#n}
+      k apply -f - >/dev/null <<NAD
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata: { name: $net, namespace: vnf-upf }
+spec:
+  config: '{"cniVersion": "0.3.1", "name": "corus-$net", "type": "bridge", "bridge": "corus-$net", "isGateway": true,
+    "capabilities": {"ips": true}, "ipam": {"type": "host-local", "ranges": [[{"subnet": "$subnet.0/24", "gateway": "$subnet.1"}]]}}'
+NAD
+    done
+    # The chart values a VNFM sets for the UPF's external virtual links.
+    values=(--set networks.n3.name=n3 --set "networks.n3.ips={$UPF_N3/24}"
+            --set networks.n6.name=n6 --set "networks.n6.ips={$UPF_N6/24}")
+  fi
+  "$HELM" install "$nf" "$WORK/$nf"/Artifacts/Charts/*.tgz -n "vnf-$nf" --create-namespace ${values[@]+"${values[@]}"} >/dev/null
 done
 for nf in $NFS; do
   k -n "vnf-$nf" rollout status "deploy/corus-$nf" --timeout 5m >/dev/null || fail "corus-$nf did not start"
@@ -116,18 +198,24 @@ step "EM: configure every NF through its provisioning MnS"
 (cd "$ROOT" && cargo build -q -p corus-mns --bin corus-test-em)
 EM="$ROOT/target/debug/corus-test-em"
 scp_url="http://$(svc_ip scp sbi)"
+upf_n4=$(has upf && svc_ip upf n4 || echo 192.0.2.1)
 for nf in $NFS; do
-  sbi=$(svc_ip "$nf" sbi)
+  sbi=$( [ "$nf" != upf ] && svc_ip "$nf" sbi || true)
   n2=$( [ "$nf" = amf ] && svc_ip amf n2 || true)
-  n4=$( [ "$nf" = smf ] && svc_ip smf n4 || true)
+  n4=""; if [ "$nf" = smf ] || [ "$nf" = upf ]; then n4=$(svc_ip "$nf" n4); fi
   # The lab's seed at this VNF's addresses: SBI at its Service, port 80; the
   # AMF's N2 and the SMF's N4 at theirs; the others' requests through the
-  # SCP. No UPF in this test: the SMF's N4 peer is a documentation address.
-  # No CAPIF: the NEF runs without it.
-  jq --arg sbi "$sbi" --arg n2 "$n2" --arg n4 "$n4" --arg scp "$scp_url" '
+  # SCP. The SMF's N4 peer is the UPF's N4 Service (a documentation
+  # address without a UPF); the UPF's N3 and N6 are its addresses on the
+  # test's networks. No CAPIF: the NEF runs without it.
+  jq --arg sbi "$sbi" --arg n2 "$n2" --arg n4 "$n4" --arg scp "$scp_url" --arg upf_n4 "$upf_n4" \
+     --arg n3 "$UPF_N3" --arg n6 "$UPF_N6" --arg gw "$DN_GATEWAY" '
     (.. | objects | select(has("sAP")) | .sAP) |= {host: $sbi, port: 80}
     | (.. | objects | select(has("EP_N2")) | .EP_N2[].attributes.localAddress.addressWithVlan.iPAddress) |= $n2
-    | (.. | objects | select(has("EP_N4")) | .EP_N4[].attributes) |= (.localAddress.addressWithVlan.iPAddress = $n4 | .remoteAddress = "192.0.2.1")
+    | (.. | objects | select(has("SmfFunction")) | .SmfFunction[].EP_N4[].attributes.remoteAddress) |= $upf_n4
+    | (.. | objects | select(has("EP_N4")) | .EP_N4[].attributes.localAddress.addressWithVlan.iPAddress) |= $n4
+    | (.. | objects | select(has("EP_N3")) | .EP_N3[].attributes.localAddress.addressWithVlan.iPAddress) |= $n3
+    | (.. | objects | select(has("EP_N6")) | .EP_N6[].attributes) |= (.localAddress.addressWithVlan.iPAddress = $n6 | .remoteAddress = $gw)
     | (.. | objects | select(has("vsData")) | .vsData) |= ((if has("scp") then .scp = $scp else . end) | del(.capif) | del(.["nrf-api-root"]))
     | (.. | objects | select(has("isCAPIFSup")) | .isCAPIFSup) |= false
   ' "$ROOT/lab/nrm/$nf.json" > "$WORK/$nf.json"
@@ -159,7 +247,7 @@ step "Every NF reports its NF Instance ID and registers with the NRF"
 for nf in $NFS; do
   wait_for "$nf reports its NF Instance ID" test -n "$(instance_id "$nf")"
   id=$(instance_id "$nf")
-  if [ "$nf" != nrf ]; then
+  if [ "$nf" != nrf ] && [ "$nf" != upf ]; then
     wait_for "$nf registered with the NRF at $(svc_ip "$nf" sbi)" registered "$nf" "$id"
     echo "$nf: $id, registered at $(svc_ip "$nf" sbi):80"
   else
@@ -167,7 +255,22 @@ for nf in $NFS; do
   fi
 done
 
-case " $NFS " in *" amf "*) ;; *) printf '\nPASS\n'; exit 0 ;; esac
+logged() { # <nf> <text>: the NF's worker logged it
+  k -n "vnf-$1" logs "deploy/corus-$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -q "$2"
+}
+if has upf; then
+  step "The UPF: XDP on N3 and N6, uplink to N6's gateway, the PFCP association"
+  wait_for "the UPF attached XDP to n3" logged upf 'XDP program attached.*interface="n3"'
+  wait_for "the UPF attached XDP to n6" logged upf 'XDP program attached.*interface="n6"'
+  wait_for "the UPF routed uplink to $DN_GATEWAY" logged upf "uplink routed to the data network.*gateway=$DN_GATEWAY"
+  echo "XDP on n3 and n6; uplink via $DN_GATEWAY on n6"
+  if has smf; then
+    wait_for "the SMF set up a PFCP association with the UPF" logged smf "PFCP association set up"
+    echo "the SMF and the UPF are associated over N4"
+  fi
+fi
+
+has amf || { printf '\nPASS\n'; exit 0; }
 id=$(instance_id amf)
 
 step "Heal the AMF worker: delete its pod"

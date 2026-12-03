@@ -1,6 +1,8 @@
 # The container image of one corus NF, as its VNF package references it
 # (ADR 0006 §2; deploy/README.md). From the repository root:
-#   container build --build-arg NF=amf -t corus-amf:<version> -f deploy/Containerfile .
+#   container build --target nf --build-arg NF=amf -t corus-amf:<version> -f deploy/Containerfile .
+#   container build --target upf --build-arg NF=upf -t corus-upf:<version> -f deploy/Containerfile .
+# The UPF's image also holds its XDP programs (nf/upf/ebpf).
 #
 # Alpine: the NF is a static musl binary on Alpine, the same release the
 # store's postgres:17-alpine image is built on, so nodes share the layer.
@@ -24,7 +26,25 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && mkdir /out \
  && find target/release -maxdepth 1 -type f -name 'corus-*' -perm -u+x -exec cp {} /out/ \;
 
-FROM docker.io/library/alpine:${ALPINE}
+# The UPF's XDP programs: a pinned nightly with rust-src and bpf-linker,
+# as lab/Containerfile has them.
+FROM docker.io/library/rust:1.99-alpine${ALPINE} AS ebpf
+ARG NIGHTLY=nightly-2026-11-20
+ARG BPF_LINKER=v0.13.0
+RUN apk add --no-cache musl-dev curl zstd tar \
+ && rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src \
+ && arch="$(uname -m)" \
+ && curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/$BPF_LINKER/bpf-linker-$arch-unknown-linux-musl.tar.zst" \
+    | tar --zstd -x -C /usr/local/bin \
+ && bpf-linker --version
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/ebpf-target \
+    cd nf/upf/ebpf && CARGO_TARGET_DIR=/ebpf-target cargo build --release \
+ && cp /ebpf-target/bpfel-unknown-none/release/corus-upf-ebpf /corus-upf-ebpf
+
+FROM docker.io/library/alpine:${ALPINE} AS nf
 ARG NF
 LABEL org.opencontainers.image.source="https://github.com/bhavishyasharma/corus" \
       org.opencontainers.image.title="corus-${NF}" \
@@ -32,3 +52,6 @@ LABEL org.opencontainers.image.source="https://github.com/bhavishyasharma/corus"
 COPY --from=build /out/corus-${NF} /usr/local/bin/corus-nf
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/corus-nf"]
+
+FROM nf AS upf
+COPY --from=ebpf /corus-upf-ebpf /usr/local/lib/corus/corus-upf-ebpf
