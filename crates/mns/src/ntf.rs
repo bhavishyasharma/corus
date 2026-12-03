@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::store::Outgoing;
 use crate::tree::{Change, Ldn, Scope, Tree, dn, is_child_class, uri_ldn};
 
 /// One subscription, as read from an `NtfSubscriptionControl`.
@@ -86,10 +87,14 @@ struct Inner {
     /// at zero "when the producer is started/restarted" (TS 28.532 §11.0.2).
     queues: Mutex<HashMap<String, (mpsc::UnboundedSender<Value>, u64)>>,
     heartbeats: Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
+    /// Whether this worker sends: the notifier of the NF's workers
+    /// ([`crate::store::Worker::notifier`]). Heartbeats are skipped while
+    /// it is not.
+    active: watch::Receiver<bool>,
 }
 
 impl Notifier {
-    pub fn new(base_uri: String) -> Self {
+    pub fn new(base_uri: String, active: watch::Receiver<bool>) -> Self {
         Notifier {
             inner: Arc::new(Inner {
                 base_uri,
@@ -97,8 +102,14 @@ impl Notifier {
                 next_id: AtomicU64::new(1),
                 queues: Mutex::default(),
                 heartbeats: Mutex::default(),
+                active,
             }),
         }
+    }
+
+    /// Whether this worker is the one that sends.
+    pub fn is_active(&self) -> bool {
+        *self.inner.active.borrow()
     }
 
     fn header(&self, ty: &str, ldn: &[crate::tree::Rdn], sub: &Subscription) -> Map<String, Value> {
@@ -108,10 +119,6 @@ impl Notifier {
             "href".into(),
             json!(format!("{}/{}", self.inner.base_uri, uri_ldn(ldn))),
         );
-        h.insert(
-            "notificationId".into(),
-            json!(self.inner.next_id.fetch_add(1, Ordering::Relaxed)),
-        );
         h.insert("notificationType".into(), json!(ty));
         h.insert("eventTime".into(), json!(chrono::Utc::now().to_rfc3339()));
         h.insert("systemDN".into(), json!(system));
@@ -119,12 +126,28 @@ impl Notifier {
         h
     }
 
-    fn send(&self, sub: &Subscription, mut body: Map<String, Value>) {
+    fn outgoing(sub: &Subscription, body: Map<String, Value>) -> Outgoing {
+        Outgoing {
+            subscription: sub.id.clone(),
+            recipient: sub.recipient.clone(),
+            body: Value::Object(body),
+        }
+    }
+
+    /// Deliver a notification: it gets its `notificationId` and its
+    /// subscription's next `sequenceNo` here, so they follow the order of
+    /// delivery.
+    pub fn deliver(&self, o: Outgoing) {
+        let Value::Object(mut body) = o.body else { return };
+        body.insert(
+            "notificationId".into(),
+            json!(self.inner.next_id.fetch_add(1, Ordering::Relaxed)),
+        );
         let mut queues = self.inner.queues.lock().expect("ntf lock");
-        let (queue, seq) = queues.entry(sub.id.clone()).or_insert_with(|| {
+        let (queue, seq) = queues.entry(o.subscription.clone()).or_insert_with(|| {
             let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
             let client = self.inner.client.clone();
-            let recipient = sub.recipient.clone();
+            let recipient = o.recipient.clone();
             tokio::spawn(async move {
                 while let Some(body) = rx.recv().await {
                     deliver(&client, &recipient, &body).await;
@@ -137,8 +160,10 @@ impl Notifier {
         let _ = queue.send(Value::Object(body));
     }
 
-    /// Notify every subscription whose scope and types cover `changes`.
-    pub fn changed(&self, tree: &Tree, before: &Tree, changes: &[Change]) {
+    /// The notifications for every subscription whose scope and types
+    /// cover `changes`.
+    pub fn changes(&self, tree: &Tree, before: &Tree, changes: &[Change]) -> Vec<Outgoing> {
+        let mut out = Vec::new();
         // A deleted subscription still hears about its own deletion.
         let mut subs = subscriptions(tree);
         for s in subscriptions(before) {
@@ -176,10 +201,10 @@ impl Notifier {
                 if let Value::Object(extra) = extra {
                     body.extend(extra);
                 }
-                self.send(sub, body);
+                out.push(Self::outgoing(sub, body));
             }
         }
-        self.reconcile(tree);
+        out
     }
 
     /// Start, change or stop heartbeats to match the tree, and drop the
@@ -210,26 +235,29 @@ impl Notifier {
                 let mut tick = tokio::time::interval(Duration::from_secs(s.heartbeat));
                 loop {
                     tick.tick().await;
-                    me.heartbeat(&s);
+                    if me.is_active() {
+                        me.deliver(me.heartbeat(&s));
+                    }
                 }
             });
             beats.insert(sub.id.clone(), (sub.heartbeat, task));
         }
     }
 
-    fn heartbeat(&self, sub: &Subscription) {
+    fn heartbeat(&self, sub: &Subscription) -> Outgoing {
         let mut body = self.header("notifyHeartbeat", &sub.base, sub);
         body.insert("heartbeatNtfPeriod".into(), json!(sub.heartbeat));
-        self.send(sub, body);
+        Self::outgoing(sub, body)
     }
 
     /// An immediate heartbeat, for `triggerHeartbeatNtf` (TS 28.537
     /// §4.2.1.2) on the subscription at `subscription`.
-    pub fn trigger(&self, tree: &Tree, subscription: &Ldn) {
+    pub fn trigger(&self, tree: &Tree, subscription: &Ldn) -> Option<Outgoing> {
         let id = dn(subscription);
-        if let Some(sub) = subscriptions(tree).into_iter().find(|s| s.id == id) {
-            self.heartbeat(&sub);
-        }
+        subscriptions(tree)
+            .into_iter()
+            .find(|s| s.id == id)
+            .map(|sub| self.heartbeat(&sub))
     }
 }
 

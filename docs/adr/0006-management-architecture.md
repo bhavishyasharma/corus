@@ -432,6 +432,32 @@ configuration:
 answers the EM. A crash leaves either the old version or the new one. The
 other workers apply the committed change.
 
+**Several workers on one store** (`corus-mns`, `store.rs`):
+
+- **One writer at a time.** A write takes a PostgreSQL advisory lock on
+  the NF's key, and first takes up any newer commit. Each commit gets the
+  next version.
+- **Every worker applies every commit.** A commit is announced with
+  `NOTIFY`. The other workers load it and apply it, as they would an EM's
+  change, without notifying again. They also look every 30 s, in case an
+  announcement was missed.
+- **One notifier.** A commit's notifications go into an outbox in the same
+  transaction. One worker delivers the outbox and sends the heartbeats; it
+  holds an advisory lock, which another worker takes over if it goes. A
+  consumer so sees one producer, with `sequenceNo` in order (TS 28.532
+  §11.0.2), restarting from 0 when the notifier changes, as for a
+  restarted producer.
+- **One NF instance.** The worker that commits the function assigns
+  `managedNFProfile.nfInstanceID` in the same commit, so all workers
+  register as the same NF instance.
+- **Leaving.** Each worker holds a shared advisory lock while it serves. A
+  worker that stops while others hold theirs leaves the NF registered with
+  the NRF; the last one deregisters it.
+
+Whether an NF can run more than one worker depends on its runtime state,
+not its managed objects: the AMF's UE contexts are in its worker's memory
+until they are in the UDSF (TS 23.501 §5.21). See Open questions.
+
 **When a worker starts:**
 
 - **Tree in the store** (restart, heal or scale-out): it loads the tree and
@@ -498,8 +524,8 @@ tree from the store, and a healed store comes back with its volume.
    - the NF Instance ID from the certificate;
    - the NRF from TS 23.003.
 3. **One Helm chart for every NF** (`deploy/chart`):
-   - the workers as a Deployment, one replica until committed changes
-     propagate between workers;
+   - the workers as a Deployment, one replica until an NF's runtime state
+     allows more (§6);
    - the store (PostgreSQL) as a StatefulSet with the volume claim, reached
      only by the workers;
    - certificate Secrets mounted as volumes, once the NFs have TLS;
@@ -645,5 +671,11 @@ to do anything a specification does not define.
 
 - NF Sets and replicas: how the AMF Set maps to `ManagedElement`s and VNF
   instances. Needs the TS 28.541 set IOCs.
+- More than one worker per NF: the management plane allows it (§6), but
+  each NF's runtime state decides it. The 5G-EIR (configuration only) and
+  the SCP (a discovery cache) could scale now; the AMF needs its UE
+  contexts in the UDSF first, and the others their sessions or
+  subscriptions shared. Scaling also needs the VNFD to declare it
+  (`ScalingAspects`, a worker `max_number_of_instances` above 1).
 - The O-RAN texts were read from an unofficial mirror. Check them against
   the official specifications.

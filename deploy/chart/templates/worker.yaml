@@ -1,7 +1,8 @@
 {{- $name := include "nf.name" . -}}
 # The NF's workers: stateless but for the VDU's volumes, if any (ADR 0006
-# §6). One replica until committed changes propagate between workers;
-# Recreate keeps two from running at once.
+# §6). One replica: committed changes propagate between workers, but
+# NFs keep runtime state (the AMF's UE contexts) in their worker until it is
+# shared. Recreate keeps two from running at once.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

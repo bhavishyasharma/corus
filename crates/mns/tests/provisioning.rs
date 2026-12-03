@@ -174,13 +174,15 @@ async fn an_em_configures_a_fresh_nf() {
     assert_eq!(cfg.timer, 5);
     assert_eq!(cfg.nrf.as_deref(), Some("http://nrf.5gc.mnc001.mcc001.3gppnetwork.org"));
 
-    // It reports its instance ID, read-only, into managedNFProfile.
+    // Its instance ID, read-only, is assigned in managedNFProfile as the
+    // function is created, and notified with it.
     let f = format!("{base}/ManagedElement=ausf-0/AusfFunction=1");
     wait_for(|| {
-        ntfs.lock()
-            .unwrap()
-            .iter()
-            .any(|n| n["notificationType"] == "notifyMOIAttributeValueChanges")
+        ntfs.lock().unwrap().iter().any(|n| {
+            n["notificationType"] == "notifyMOICreation"
+                && n["objectClass"] == "AusfFunction"
+                && n["attributeList"]["managedNFProfile"]["nfInstanceID"] == cfg.id.to_string().as_str()
+        })
     })
     .await;
     let read: Value = http.get(&f).send().await.unwrap().json().await.unwrap();
@@ -354,4 +356,135 @@ async fn postgres_store() {
     );
     let other = Store::open(&config, &format!("{key}-other")).await.unwrap();
     assert_eq!(other.load().await.unwrap(), None);
+}
+
+/// Two workers of one NF on one PostgreSQL store (needs
+/// `CORUS_TEST_DATABASE_URL`; skipped without it): each applies what the
+/// other commits, both run as the same NF instance, a consumer gets one
+/// notification per change in sequence whichever worker made it, and
+/// concurrent writes through both are all kept.
+#[tokio::test]
+async fn workers_share_a_store() {
+    let Ok(url) = std::env::var("CORUS_TEST_DATABASE_URL") else {
+        eprintln!("CORUS_TEST_DATABASE_URL is not set: skipped");
+        return;
+    };
+    let config = corus_mns::StoreConfig::Postgres { url };
+    let key = format!("test-{}", uuid::Uuid::new_v4());
+    let (a, b) = (Probe::default(), Probe::default());
+    let (base_a, _stop_a) = start(a.clone(), Store::open(&config, &key).await.unwrap()).await;
+    let (base_b, _stop_b) = start(b.clone(), Store::open(&config, &key).await.unwrap()).await;
+    let http = reqwest::Client::new();
+
+    // Created through one worker, the function runs on both, as one NF instance.
+    let r = http
+        .put(format!("{base_a}/ManagedElement=ausf-0"))
+        .json(&ausf(7000, 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    wait_for(|| a.runs.lock().unwrap().len() == 1 && b.runs.lock().unwrap().len() == 1).await;
+    let id = a.runs.lock().unwrap()[0].id;
+    assert_eq!(b.runs.lock().unwrap()[0].id, id);
+
+    // A consumer subscribes through one worker; changes come through both.
+    let (ntf_url, ntfs) = receiver().await;
+    let r = http
+        .post(format!("{base_b}/ManagedElement=ausf-0"))
+        .json(&json!({
+            "objectClass": "NtfSubscriptionControl",
+            "attributes": { "notificationRecipientAddress": ntf_url, "notificationTypes": ["notifyMOIAttributeValueChanges"] },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    for (n, base) in [&base_a, &base_b, &base_a].into_iter().enumerate() {
+        let r = http
+            .patch(format!("{base}/ManagedElement=ausf-0/AusfFunction=1"))
+            .header("content-type", "application/merge-patch+json")
+            .json(&json!({ "attributes": { "userLabel": format!("ausf {n}") } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 204);
+    }
+    wait_for(|| ntfs.lock().unwrap().len() >= 3).await;
+    // Both workers applied every change.
+    wait_for(|| {
+        [&a, &b]
+            .iter()
+            .all(|p| p.updates.lock().unwrap().last().is_some_and(|c| c.label == "ausf 2"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let seen = ntfs.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "one notification per change: {seen:#?}");
+    let labels: Vec<_> = seen
+        .iter()
+        .map(|n| n["attributeListValueChanges"][0]["userLabel"].clone())
+        .collect();
+    assert_eq!(labels, [json!("ausf 0"), json!("ausf 1"), json!("ausf 2")]);
+    let seqs: Vec<_> = seen.iter().map(|n| n["sequenceNo"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, [0, 1, 2]);
+
+    // Concurrent writes through both workers: none is lost.
+    let writes = (0..20).map(|i| {
+        let (http, base) = (http.clone(), if i % 2 == 0 { base_a.clone() } else { base_b.clone() });
+        tokio::spawn(async move {
+            http.put(format!("{base}/ManagedElement=m{i}"))
+                .json(&json!({ "id": format!("m{i}") }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        })
+    });
+    for w in writes.collect::<Vec<_>>() {
+        assert_eq!(w.await.unwrap(), 201);
+    }
+    let stored = Store::open(&config, &key).await.unwrap().load().await.unwrap().unwrap();
+    assert_eq!(stored["ManagedElement"].as_array().unwrap().len(), 21);
+}
+
+/// Workers on one store count each other, and one of them is the notifier
+/// (needs `CORUS_TEST_DATABASE_URL`; skipped without it).
+#[tokio::test]
+async fn workers_count_each_other() {
+    let Ok(url) = std::env::var("CORUS_TEST_DATABASE_URL") else {
+        eprintln!("CORUS_TEST_DATABASE_URL is not set: skipped");
+        return;
+    };
+    let config = corus_mns::StoreConfig::Postgres { url };
+    let key = format!("test-{}", uuid::Uuid::new_v4());
+    let one = Store::open(&config, &key).await.unwrap().join().await;
+    let two = Store::open(&config, &key).await.unwrap().join().await;
+    for _ in 0..100 {
+        if one.others().await.unwrap() == 1 && two.others().await.unwrap() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(one.others().await.unwrap(), 1);
+    // Exactly one notifier, and the other takes over when it leaves.
+    for _ in 0..100 {
+        if *one.notifier().borrow() != *two.notifier().borrow() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_ne!(*one.notifier().borrow(), *two.notifier().borrow());
+    let (leader, rest) = if *one.notifier().borrow() {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    leader.leave();
+    let mut role = rest.notifier();
+    tokio::time::timeout(Duration::from_secs(10), role.wait_for(|n| *n))
+        .await
+        .expect("the remaining worker becomes the notifier")
+        .unwrap();
+    assert_eq!(rest.others().await.unwrap(), 0);
 }

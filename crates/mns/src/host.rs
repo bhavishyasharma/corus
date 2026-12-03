@@ -319,6 +319,24 @@ impl<F: Function> Host<F> {
 }
 
 impl<F: Function> ManagedNf for Host<F> {
+    /// Assign the NF instance ID in the change that creates the function,
+    /// so every worker of the NF runs as the same NF instance.
+    fn prepare(&self, proposed: &mut Tree) {
+        let Ok(Some((ldn, function))) = Self::locate(proposed) else {
+            return;
+        };
+        if Self::reported_id(&function).is_some() {
+            return;
+        }
+        let id = self.nf_instance_id(&function);
+        let mut node = function;
+        let attrs = node.entry("attributes").or_insert_with(|| json!({}));
+        let mut profile = attrs.get("managedNFProfile").cloned().unwrap_or_else(|| json!({}));
+        profile["nfInstanceID"] = json!(id.to_string());
+        attrs["managedNFProfile"] = profile;
+        let _ = proposed.put(&ldn, node);
+    }
+
     fn check(&self, _current: &Tree, proposed: &Tree) -> Result<(), MnsError> {
         let Some((ldn, function)) = Self::locate(proposed)? else {
             return Ok(());
@@ -442,7 +460,16 @@ where
         host.report_id(ldn);
     }
     tracing::info!(class = F::CLASS, %local, "provisioning MnS ready");
-    crate::serve(listener, mns, shutdown).await?;
+    crate::serve(listener, mns.clone(), shutdown).await?;
+    // Other workers of this NF still serving keep its NRF registration.
+    match mns.other_workers().await {
+        Ok(0) => {}
+        Ok(others) => {
+            tracing::info!(others, "other workers of this NF serve on");
+            corus_sbi::nrf::keep_registered_on_stop();
+        }
+        Err(e) => tracing::warn!(error = %e, "counting the NF's other workers failed"),
+    }
     if let Some(r) = host.running.lock().expect("host lock").take() {
         let _ = r.stop.send(());
     }

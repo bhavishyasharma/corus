@@ -54,8 +54,13 @@ pub trait ManagedNf: Send + Sync + 'static {
     fn check(&self, current: &Tree, proposed: &Tree) -> Result<(), MnsError>;
 
     /// Apply `tree`, already checked and stored. Called once at start with
-    /// the stored tree, if any, and after every change.
+    /// the stored tree, if any, and after every change, whichever of the
+    /// NF's workers committed it.
     fn apply(&self, tree: &Tree);
+
+    /// Complete `proposed` before it is checked and stored, with values
+    /// the NF assigns, so that every worker gets them with the change.
+    fn prepare(&self, _proposed: &mut Tree) {}
 }
 
 /// The bootstrap's `[mns]` table: what an NF needs before its EM can
@@ -76,14 +81,20 @@ pub struct MnsConfig {
     pub uri: Option<String>,
 }
 
-/// One NF's provisioning MnS producer.
+/// One NF's provisioning MnS producer: one worker of the NF. Several
+/// workers may share a store ([`store`]); each applies every commit, and
+/// one of them sends the notifications.
 pub struct Mns {
     nf: Arc<dyn ManagedNf>,
     store: Store,
     notifier: ntf::Notifier,
-    /// Writes are serialised; readers see the last committed tree.
+    worker: store::Worker,
+    /// This worker's writes are serialised; readers see the last tree this
+    /// worker has applied.
     write: AsyncMutex<()>,
     current: watch::Sender<Tree>,
+    /// The version of `current` in the store; 0 before the first commit.
+    version: Mutex<i64>,
     /// Ids for MOIs created with POST.
     next_id: Mutex<u64>,
 }
@@ -96,30 +107,121 @@ impl std::fmt::Debug for Mns {
     }
 }
 
+/// A write to the tree in progress: no other worker writes meanwhile.
+#[derive(Debug)]
+pub struct Writing<'a> {
+    _local: tokio::sync::MutexGuard<'a, ()>,
+    store: store::Write,
+}
+
 impl Mns {
     /// Load the stored tree, apply it, and get ready to serve. `base_uri`
     /// is this producer's `{MnSRoot}/ProvMnS/v19`, for notifications.
     pub async fn start(nf: Arc<dyn ManagedNf>, store: Store, base_uri: String) -> anyhow::Result<Arc<Self>> {
-        let tree = match store.load().await? {
-            Some(value) => {
-                Tree::from_value(value).map_err(|e| anyhow::anyhow!("the stored tree is unreadable: {e}"))?
-            }
-            None => Tree::default(),
+        let stored = store.load_versioned().await?;
+        let (tree, version) = match stored {
+            Some(s) => (
+                Tree::from_value(s.tree).map_err(|e| anyhow::anyhow!("the stored tree is unreadable: {e}"))?,
+                s.version,
+            ),
+            None => (Tree::default(), 0),
         };
+        let worker = store.join().await;
         let mns = Arc::new(Mns {
             nf,
+            notifier: ntf::Notifier::new(base_uri, worker.notifier()),
+            worker,
             store,
-            notifier: ntf::Notifier::new(base_uri),
             write: AsyncMutex::new(()),
             current: watch::channel(tree.clone()).0,
+            version: Mutex::new(version),
             next_id: Mutex::new(1),
         });
         if !tree.is_empty() {
-            tracing::info!("managed objects loaded from the store");
+            tracing::info!(version, "managed objects loaded from the store");
             mns.nf.apply(&tree);
         }
         mns.notifier.reconcile(&tree);
+        mns.follow().await?;
         Ok(mns)
+    }
+
+    /// Follow the other workers: apply what they commit, and, as the
+    /// notifier, deliver the outbox.
+    async fn follow(self: &Arc<Self>) -> anyhow::Result<()> {
+        let mut changes = self.store.changes().await?;
+        let mut notifier = self.worker.notifier();
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            // Announcements can be missed (a lost connection): look anyway
+            // now and then.
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tokio::select! {
+                    r = changes.changed() => if r.is_err() { return },
+                    r = notifier.changed() => if r.is_err() { return },
+                    _ = tick.tick() => {}
+                }
+                let Some(mns) = me.upgrade() else { return };
+                if let Err(e) = mns.sync().await {
+                    tracing::warn!(error = %e, "loading the other workers' changes failed");
+                }
+                mns.drain().await;
+            }
+        });
+        Ok(())
+    }
+
+    /// Take up the latest commit if another worker made it.
+    async fn sync(&self) -> anyhow::Result<()> {
+        let _local = self.write.lock().await;
+        if let Some(stored) = self.store.load_versioned().await? {
+            self.adopt(stored)?;
+        }
+        Ok(())
+    }
+
+    /// Apply a commit newer than this worker's tree; no notifications: the
+    /// committing worker made them.
+    fn adopt(&self, stored: store::Stored) -> anyhow::Result<()> {
+        if stored.version <= *self.version.lock().expect("version lock") {
+            return Ok(());
+        }
+        let tree = Tree::from_value(stored.tree).map_err(|e| anyhow::anyhow!("the stored tree is unreadable: {e}"))?;
+        tracing::info!(version = stored.version, "managed objects changed by another worker");
+        *self.version.lock().expect("version lock") = stored.version;
+        self.current.send_replace(tree.clone());
+        self.nf.apply(&tree);
+        self.notifier.reconcile(&tree);
+        Ok(())
+    }
+
+    /// As the notifier, deliver what the outbox holds.
+    async fn drain(&self) {
+        if !self.store.is_shared() || !self.notifier.is_active() {
+            return;
+        }
+        match self.store.take_outbox().await {
+            Ok(outgoing) => {
+                for o in outgoing {
+                    self.notifier.deliver(o);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "reading the notification outbox failed"),
+        }
+    }
+
+    /// Start a write: wait for other writers, and take up the latest commit.
+    pub async fn begin(&self) -> Result<Writing<'_>, MnsError> {
+        let local = self.write.lock().await;
+        let write = self.store.begin().await.map_err(store_error)?;
+        if let Some(stored) = write.stored().cloned() {
+            self.adopt(stored).map_err(|e| MnsError::limitation(e.to_string()))?;
+        }
+        Ok(Writing {
+            _local: local,
+            store: write,
+        })
     }
 
     /// The committed tree.
@@ -132,8 +234,18 @@ impl Mns {
         self.current.subscribe()
     }
 
+    /// The other workers of this NF serving now.
+    pub async fn other_workers(&self) -> anyhow::Result<i64> {
+        self.worker.others().await
+    }
+
     /// Change the tree: check, store, apply, notify.
-    async fn commit(&self, proposed: Tree, trigger: Option<Ldn>) -> Result<Vec<Change>, MnsError> {
+    async fn commit(
+        &self,
+        writing: Writing<'_>,
+        mut proposed: Tree,
+        trigger: Option<Ldn>,
+    ) -> Result<Vec<Change>, MnsError> {
         let current = self.tree();
         for (ldn, node) in proposed.walk() {
             let class = &ldn.last().expect("walked MOIs have an LDN").class;
@@ -141,25 +253,46 @@ impl Mns {
                 MnsError::validation(format!("{}: {e}", tree::dn(&ldn))).with_bad("badObjects", vec![tree::dn(&ldn)])
             })?;
         }
+        self.nf.prepare(&mut proposed);
         self.nf.check(&current, &proposed)?;
         let changes = tree::diff(&current, &proposed);
-        self.store
-            .save(&proposed.to_value())
-            .await
-            .map_err(|e| MnsError::limitation(format!("storing the managed objects failed: {e}")))?;
-        self.current.send_replace(proposed.clone());
+        let mut outgoing = self.notifier.changes(&proposed, &current, &changes);
+        outgoing.extend(trigger.and_then(|sub| self.notifier.trigger(&proposed, &sub)));
+        self.store_commit(writing, &proposed, &outgoing).await?;
         self.nf.apply(&proposed);
-        self.notifier.changed(&proposed, &current, &changes);
-        if let Some(sub) = trigger {
-            self.notifier.trigger(&proposed, &sub);
-        }
         Ok(changes)
+    }
+
+    /// Store `proposed` with its notifications, and make it current.
+    async fn store_commit(
+        &self,
+        writing: Writing<'_>,
+        proposed: &Tree,
+        outgoing: &[store::Outgoing],
+    ) -> Result<(), MnsError> {
+        let shared = self.store.is_shared();
+        let version = writing
+            .store
+            .commit(&proposed.to_value(), if shared { outgoing } else { &[] })
+            .await
+            .map_err(store_error)?;
+        *self.version.lock().expect("version lock") = version;
+        self.current.send_replace(proposed.clone());
+        self.notifier.reconcile(proposed);
+        if shared {
+            self.drain().await;
+        } else {
+            for o in outgoing {
+                self.notifier.deliver(o.clone());
+            }
+        }
+        Ok(())
     }
 
     /// Set attributes of a MOI from inside the NF, e.g. read-only values
     /// such as `managedNFProfile.nfInstanceID`, or state.
     pub async fn report(&self, ldn: &[Rdn], attributes: Map<String, Value>) -> Result<(), MnsError> {
-        let _guard = self.write.lock().await;
+        let writing = self.begin().await?;
         let mut proposed = self.tree();
         let mut node = proposed
             .get(ldn)
@@ -180,14 +313,13 @@ impl Mns {
         // The NF's own values pass the NF's own check.
         let current = self.tree();
         let changes = tree::diff(&current, &proposed);
-        self.store
-            .save(&proposed.to_value())
-            .await
-            .map_err(|e| MnsError::limitation(format!("storing the managed objects failed: {e}")))?;
-        self.current.send_replace(proposed.clone());
-        self.notifier.changed(&proposed, &current, &changes);
-        Ok(())
+        let outgoing = self.notifier.changes(&proposed, &current, &changes);
+        self.store_commit(writing, &proposed, &outgoing).await
     }
+}
+
+fn store_error(e: anyhow::Error) -> MnsError {
+    MnsError::limitation(format!("storing the managed objects failed: {e}"))
 }
 
 fn put_error(e: tree::PutError) -> MnsError {
@@ -324,11 +456,11 @@ async fn put(State(mns): State<Arc<Mns>>, Path(raw): Path<String>, body: Bytes) 
     let ldn = parse_path(&raw)?;
     let mut node = tree::normalize(&body_json(&body)?).map_err(MnsError::validation)?;
     let triggered = ntf::take_trigger(&mut node);
-    let _guard = mns.write.lock().await;
+    let writing = mns.begin().await?;
     let mut proposed = mns.tree();
     let created = proposed.put(&ldn, node).map_err(put_error)?;
     let trigger = triggered_subscription(&ldn, triggered);
-    mns.commit(proposed, trigger).await?;
+    mns.commit(writing, proposed, trigger).await?;
     let body = tree::to_schema(&Value::Object(mns.tree().get(&ldn).cloned().unwrap_or_default()));
     tracing::info!(dn = %tree::dn(&ldn), created, "managed object written");
     Ok(json_response(
@@ -357,7 +489,7 @@ async fn create_under(mns: Arc<Mns>, parent: Ldn, body: Bytes) -> Result<Respons
     let mut node = tree::normalize(&value).map_err(MnsError::validation)?;
     node.remove("id");
     let triggered = ntf::take_trigger(&mut node);
-    let _guard = mns.write.lock().await;
+    let writing = mns.begin().await?;
     let mut proposed = mns.tree();
     let id = {
         let mut next = mns.next_id.lock().expect("id lock");
@@ -378,7 +510,7 @@ async fn create_under(mns: Arc<Mns>, parent: Ldn, body: Bytes) -> Result<Respons
     ldn.push(Rdn { class, id });
     proposed.put(&ldn, node).map_err(put_error)?;
     let trigger = triggered_subscription(&ldn, triggered);
-    mns.commit(proposed, trigger).await?;
+    mns.commit(writing, proposed, trigger).await?;
     let body = tree::to_schema(&Value::Object(mns.tree().get(&ldn).cloned().unwrap_or_default()));
     tracing::info!(dn = %tree::dn(&ldn), "managed object created");
     Ok((
@@ -406,7 +538,7 @@ async fn patch(
         .map(|v| v.split(';').next().unwrap_or_default().trim().to_string())
         .unwrap_or_default();
     let patch = body_json(&body)?;
-    let _guard = mns.write.lock().await;
+    let writing = mns.begin().await?;
     let mut proposed = mns.tree();
     let current = proposed
         .get(&ldn)
@@ -430,7 +562,7 @@ async fn patch(
     let triggered = ntf::take_trigger(&mut node);
     proposed.put(&ldn, node).map_err(put_error)?;
     let trigger = triggered_subscription(&ldn, triggered);
-    mns.commit(proposed, trigger).await?;
+    mns.commit(writing, proposed, trigger).await?;
     tracing::info!(dn = %tree::dn(&ldn), "managed object modified");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -438,12 +570,12 @@ async fn patch(
 /// deleteMOI (TS 28.532 §12.1.1.1.5).
 async fn delete(State(mns): State<Arc<Mns>>, Path(raw): Path<String>) -> Result<Response, MnsError> {
     let ldn = parse_path(&raw)?;
-    let _guard = mns.write.lock().await;
+    let writing = mns.begin().await?;
     let mut proposed = mns.tree();
     proposed
         .delete(&ldn)
         .ok_or_else(|| MnsError::not_found(tree::dn(&ldn)))?;
-    mns.commit(proposed, None).await?;
+    mns.commit(writing, proposed, None).await?;
     tracing::info!(dn = %tree::dn(&ldn), "managed object deleted");
     Ok(StatusCode::NO_CONTENT.into_response())
 }

@@ -232,6 +232,18 @@ pub struct Registration {
 /// Wait between attempts while the NRF is unreachable.
 const RETRY: Duration = Duration::from_secs(2);
 
+/// Whether this process's registrations stay at the NRF when they stop:
+/// set when other workers of the same NF instance still serve, which keep
+/// the shared profile registered ([`keep_registered_on_stop`]).
+static KEEP_ON_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Leave this process's registrations at the NRF when they stop, instead
+/// of deregistering: other workers of the same NF instance still serve
+/// under the profile.
+pub fn keep_registered_on_stop() {
+    KEEP_ON_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Registration {
     pub fn start(client: NrfClient, profile: NfProfile) -> Self {
         let id = profile.nf_instance_id.0;
@@ -243,9 +255,14 @@ impl Registration {
         self.id
     }
 
-    /// Stop heartbeats and deregister.
+    /// Stop heartbeats and deregister, unless other workers keep the
+    /// profile ([`keep_registered_on_stop`]).
     pub async fn stop(self) {
         self.task.abort();
+        if KEEP_ON_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(nf_instance_id = %self.id, "other workers serve on: left registered with the NRF");
+            return;
+        }
         match self.client.deregister(self.id).await {
             Ok(()) => tracing::info!(nf_instance_id = %self.id, "deregistered from the NRF"),
             Err(e) => tracing::warn!(nf_instance_id = %self.id, error = %e, "deregistering from the NRF failed"),
