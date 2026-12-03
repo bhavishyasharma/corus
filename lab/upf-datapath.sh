@@ -44,20 +44,22 @@ cleanup
 
 "$LAB/netns.sh" up
 
+# The UPF's bootstrap, with its managed objects in memory; then, as its EM
+# would, corus-test-em creates them (lab/nrm/upf.json: N3 and N6 are the
+# interfaces with EP_N3's and EP_N6's addresses, N4 at 127.0.0.2:8805).
 cat > "$LOG/upf-datapath.toml" <<CONF
-[n4]
-bind = "127.0.0.2:8805"
-[n3]
-address = "10.200.0.1"
-interface = "veth-ran"
-[n6]
-interface = "veth-dn"
-[datapath]
+[mns]
+bind = "127.0.0.1:7916"
+[mns.store]
+kind = "memory"
+[deployment.datapath]
 kind = "ebpf"
 object = "$B/corus-upf-ebpf"
 skb-mode = true
 CONF
 RUST_LOG=info "$B/corus-upf" --config "$LOG/upf-datapath.toml" > "$RUN/upf.log" 2>&1 &
+for _ in $(seq 100); do grep -q "provisioning MnS ready" "$RUN/upf.log" && break; sleep 0.1; done
+"$B/corus-test-em" http://127.0.0.1:7916/ProvMnS/v19 "$LAB/nrm/upf.json" > "$RUN/em.log" 2>&1
 # Loading the eBPF object takes a moment; wait until N4 is up.
 for _ in $(seq 100); do grep -q "UPF serving N4" "$RUN/upf.log" && break; sleep 0.1; done
 "$B/pfcp-session" 127.0.0.2:8805 10.45.0.2 10.200.0.2 $GNB_TEID \

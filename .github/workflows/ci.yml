@@ -72,11 +72,11 @@ jobs:
         working-directory: nf/upf/ebpf
         run: cargo build --release
       - name: Build the UPF
-        run: cargo build --release -p corus-upf --bins --example pfcp-session
+        run: cargo build --release -p corus-upf --bins --example pfcp-session -p corus-mns --bin corus-test-em
       - name: Datapath
         run: |
           mkdir -p lab/out/bin
-          cp target/release/corus-upf target/release/examples/pfcp-session lab/out/bin/
+          cp target/release/corus-upf target/release/examples/pfcp-session target/release/corus-test-em lab/out/bin/
           cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
           sudo lab/upf-datapath.sh
 
