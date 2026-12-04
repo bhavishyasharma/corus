@@ -118,7 +118,7 @@ pub(crate) fn origin(headers: &HeaderMap, uri: &Uri) -> String {
         .map(ToString::to_string)
         .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
         .unwrap_or_default();
-    format!("http://{authority}")
+    format!("{}://{authority}", corus_sbi::tls::scheme())
 }
 
 /// Check a body against its model.

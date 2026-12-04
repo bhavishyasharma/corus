@@ -119,11 +119,13 @@ async fn pcf_for(nef: &Nef, ipv4: &str, dnn: Option<&str>) -> Result<Option<Stri
     if let Some(end) = binding["pcfIpEndPoints"].as_array().and_then(|e| e.first())
         && let Some(ip) = end["ipv4Address"].as_str()
     {
-        let port = end["port"].as_u64().unwrap_or(80);
-        return Ok(Some(format!("http://{ip}:{port}")));
+        let port = end["port"]
+            .as_u64()
+            .unwrap_or(if corus_sbi::tls::installed().is_some() { 443 } else { 80 });
+        return Ok(Some(format!("{}://{ip}:{port}", corus_sbi::tls::scheme())));
     }
     if let Some(fqdn) = binding["pcfFqdn"].as_str() {
-        return Ok(Some(format!("http://{fqdn}")));
+        return Ok(Some(format!("{}://{fqdn}", corus_sbi::tls::scheme())));
     }
     match (binding["pcfId"].as_str(), &nef.nrf) {
         (Some(id), Some(nrf)) => nrf

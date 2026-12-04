@@ -30,6 +30,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+corus-sbi = { workspace = true, features = ["test-pki"] }
 toml.workspace = true
 uuid.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

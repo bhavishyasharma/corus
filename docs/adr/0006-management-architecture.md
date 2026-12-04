@@ -380,8 +380,26 @@ to the VNF:
   - So the NRF is provisioned into it, as TS 23.003 §28.3.2.3.1 allows: in
     the bootstrap, or in vendor data (`nrf-api-root`).
 
-**Until the SBI has TLS:** NFs reach the self-constructed FQDN over "http"
-on port 80, not "https" on 443 (TS 23.003 §28.3.2.3.3).
+**TLS on the SBI** (`corus-sbi`, `tls.rs`):
+
+- The bootstrap's `[tls.sbi]` names the certificate (chain), its private
+  key and the trust anchors, as PEM files mounted from the Secret (§3).
+- Servers require a client certificate that chains to the trust anchors;
+  clients present the certificate and check the server's against the same
+  anchors and the address or name they reached. TLS 1.2 or 1.3 (TS 33.210
+  §6.2), HTTP/2 by ALPN.
+- The files are read again every 10 s. A renewed certificate, or new
+  trust anchors, apply to new connections without a restart.
+- With the certificate installed, the NF advertises "https" in its
+  profile, builds its own URIs with it, and reaches the self-constructed
+  NRF FQDN over "https" on 443 (TS 23.003 §28.3.2.3.3).
+- The NF Instance ID is the certificate's URN. A worker without a
+  certificate URN assigns one as before.
+- Without `[tls.sbi]` (the lab, most tests) the SBI stays h2c, and the NRF
+  FQDN is reached over "http" on port 80.
+- Not yet: checking a peer's NF type and NF Instance ID in its certificate
+  against what it claims (TS 33.501 §13.3.1); OAuth 2.0 access tokens
+  (§13.4.1) are separate.
 
 ### 6. Restart and heal: the AMF keeps its managed objects
 

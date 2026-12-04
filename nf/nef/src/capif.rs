@@ -116,7 +116,8 @@ async fn register_and_publish(nef: &Nef, provider: &Provider) -> anyhow::Result<
     // Where the AFs reach the APIs.
     let addr: std::net::SocketAddr = nef
         .api_root
-        .strip_prefix("http://")
+        .split_once("://")
+        .map(|(_, authority)| authority)
         .and_then(|a| a.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("the NEF's address {} is not ip:port", nef.api_root))?;
     let mut interface = json!({ "port": addr.port(), "securityMethods": ["OAUTH"] });

@@ -91,7 +91,7 @@ pub(crate) fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
         .map(ToString::to_string)
         .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
         .unwrap_or_default();
-    format!("http://{authority}")
+    format!("{}://{authority}", corus_sbi::tls::scheme())
 }
 
 /// A request body that does not decode: a missing mandatory IE, or one that
@@ -161,7 +161,8 @@ where
     });
 
     let api_root = format!(
-        "http://{}",
+        "{}://{}",
+        corus_sbi::tls::scheme(),
         config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
     );
     let pcf = Arc::new(Pcf {

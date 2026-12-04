@@ -8,10 +8,11 @@
 //! - [`SbiError`]: an error response carrying `ProblemDetails`.
 //! - [`client::SbiClient`]: call other NFs.
 //! - [`nrf`]: register with the NRF and discover other NFs.
-//!
-//! TLS (rustls) is not wired in yet; servers and clients speak HTTP/2 over
-//! cleartext TCP with prior knowledge (h2c), as TS 29.500 allows inside a
-//! trusted network.
+//! - [`tls`]: mutually authenticated TLS (TS 33.501 §13.1.0), with the
+//!   NF's identity from certificate files reloaded as they are renewed.
+//!   Without an identity, servers and clients speak HTTP/2 over cleartext
+//!   TCP with prior knowledge (h2c), as TS 29.500 allows inside a trusted
+//!   network.
 
 pub mod bitrate;
 pub mod client;
@@ -21,6 +22,7 @@ pub mod multipart;
 pub mod nrf;
 mod patch;
 pub mod server;
+pub mod tls;
 pub mod token;
 
 pub use error::{Cause, SbiError};

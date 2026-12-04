@@ -630,7 +630,8 @@ where
         Registration::start(nrf, profile)
     });
     let api_root = format!(
-        "http://{}{PATH}",
+        "{}://{}{PATH}",
+        corus_sbi::tls::scheme(),
         config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
     );
     let kind = match &config.store {

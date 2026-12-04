@@ -51,6 +51,7 @@ fn profile(timer: u32) -> Profile {
 #[tokio::test]
 async fn requests_use_http2() {
     let (base, _stop) = start().await;
+    corus_sbi::tls::crypto_provider();
     let client = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
     let response = client.get(format!("{base}/version")).send().await.unwrap();
     assert_eq!(response.version(), http::Version::HTTP_2);
@@ -103,6 +104,7 @@ async fn missing_ie_is_rejected_before_the_handler() {
 #[tokio::test]
 async fn wrong_media_type_is_415() {
     let (base, _stop) = start().await;
+    corus_sbi::tls::crypto_provider();
     let client = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
     let response = client
         .put(format!("{base}/nf-instances/1"))

@@ -22,6 +22,7 @@ async fn main() -> anyhow::Result<()> {
     if files.is_empty() {
         bail!(usage);
     }
+    corus_sbi::tls::crypto_provider();
     let http = reqwest::Client::new();
     for file in files {
         let text = std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?;

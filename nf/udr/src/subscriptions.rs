@@ -95,7 +95,10 @@ async fn create(
         .map(ToString::to_string)
         .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
         .unwrap_or_default();
-    let location = format!("http://{authority}{BASE_PATH}/policy-data/subs-to-notify/{id}");
+    let location = format!(
+        "{}://{authority}{BASE_PATH}/policy-data/subs-to-notify/{id}",
+        corus_sbi::tls::scheme()
+    );
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
 }
 

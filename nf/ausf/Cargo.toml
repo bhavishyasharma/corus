@@ -39,3 +39,5 @@ corus-crypto.workspace = true
 corus-nrf = { path = "../nrf" }
 corus-udm = { path = "../udm" }
 corus-udr = { path = "../udr" }
+corus-sbi = { workspace = true, features = ["test-pki"] }
+uuid.workspace = true

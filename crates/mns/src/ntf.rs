@@ -98,7 +98,10 @@ impl Notifier {
         Notifier {
             inner: Arc::new(Inner {
                 base_uri,
-                client: reqwest::Client::new(),
+                client: {
+                    corus_sbi::tls::crypto_provider();
+                    reqwest::Client::new()
+                },
                 next_id: AtomicU64::new(1),
                 queues: Mutex::default(),
                 heartbeats: Mutex::default(),

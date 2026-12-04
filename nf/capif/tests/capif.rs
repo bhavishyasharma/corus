@@ -70,6 +70,7 @@ async fn an_af_through_capif() {
     let aef = nef_state.capif.as_ref().unwrap().aef_id().unwrap().to_string();
     assert_eq!(ccf_state.api_count(), 2);
 
+    corus_sbi::tls::crypto_provider();
     let http = reqwest::Client::new();
     let monitoring = format!("{nef}/3gpp-monitoring-event/v1/af1/subscriptions");
     let qos = format!("{nef}/3gpp-as-session-with-qos/v1/af1/subscriptions");

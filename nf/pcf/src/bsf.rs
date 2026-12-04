@@ -52,10 +52,11 @@ pub fn binding(pcf: &Pcf, context: &Value) -> Option<Value> {
     if let Some(d) = context["ipDomain"].as_str() {
         binding["ipDomain"] = json!(d);
     }
-    // Where this PCF serves (http://host:port).
+    // Where this PCF serves (scheme://host:port).
     if let Some((host, port)) = pcf
         .api_root
-        .strip_prefix("http://")
+        .split_once("://")
+        .map(|(_, authority)| authority)
         .and_then(|a| a.rsplit_once(':'))
         .and_then(|(h, p)| Some((h.parse::<std::net::Ipv4Addr>().ok()?, p.parse::<u16>().ok()?)))
     {

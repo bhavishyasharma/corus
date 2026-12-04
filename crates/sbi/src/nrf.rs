@@ -45,8 +45,9 @@ pub struct Service {
     pub api_full_version: &'static str,
 }
 
-/// Build this NF's profile: `REGISTERED`, reachable over `http` at
-/// `addr` for each of `services`.
+/// Build this NF's profile: `REGISTERED`, reachable at `addr` for each of
+/// `services`, over "https" with this process's TLS identity, else "http"
+/// ([`crate::tls::scheme`]).
 pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, addr: SocketAddr, services: &[Service]) -> NfProfile {
     let ip = addr.ip().to_string();
     let services: Vec<Value> = services
@@ -56,7 +57,7 @@ pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, addr: SocketAddr, service
                 "serviceInstanceId": s.name,
                 "serviceName": s.name,
                 "versions": [{ "apiVersionInUri": s.api_version_in_uri, "apiFullVersion": s.api_full_version }],
-                "scheme": "http",
+                "scheme": crate::tls::scheme(),
                 "nfServiceStatus": "REGISTERED",
                 "ipEndPoints": [{ "ipv4Address": ip, "transport": "TCP", "port": addr.port() }],
             })

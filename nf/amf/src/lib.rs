@@ -490,7 +490,11 @@ impl Amf {
             ip if ip.is_unspecified() => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             ip => ip,
         };
-        format!("http://{}", std::net::SocketAddr::new(ip, bind.port()))
+        format!(
+            "{}://{}",
+            corus_sbi::tls::scheme(),
+            std::net::SocketAddr::new(ip, bind.port())
+        )
     }
 
     async fn udm_api_root(&self) -> anyhow::Result<String> {

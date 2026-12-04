@@ -43,7 +43,10 @@ impl Api {
         Api {
             base,
             token,
-            http: reqwest::Client::new(),
+            http: {
+                corus_sbi::tls::crypto_provider();
+                reqwest::Client::new()
+            },
             store,
         }
     }

@@ -106,7 +106,7 @@ fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
         .map(ToString::to_string)
         .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
         .unwrap_or_default();
-    format!("http://{authority}")
+    format!("{}://{authority}", corus_sbi::tls::scheme())
 }
 
 /// `POST /pcfBindings` (TS 29.521 §5.3.2.3.1): Nbsf_Management_Register.

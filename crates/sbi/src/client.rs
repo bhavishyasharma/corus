@@ -55,12 +55,26 @@ impl SbiClient {
         Self::with_timeout(DEFAULT_TIMEOUT)
     }
 
+    /// A client presenting this process's TLS identity, if one is
+    /// installed ([`crate::tls::install`]).
     pub fn with_timeout(timeout: Duration) -> Result<Self, ClientError> {
-        let http = reqwest::Client::builder()
-            .http2_prior_knowledge()
-            .timeout(timeout)
-            .build()?;
-        Ok(SbiClient { http, scp: None })
+        Self::with_tls(timeout, crate::tls::installed())
+    }
+
+    /// A client presenting `tls` to servers that ask for a client
+    /// certificate, and accepting servers whose certificates chain to its
+    /// trust anchors (TS 33.501 §13.1.0). It still reaches "http" apiRoots
+    /// in cleartext.
+    pub fn with_tls(timeout: Duration, tls: Option<&crate::tls::Tls>) -> Result<Self, ClientError> {
+        crate::tls::crypto_provider();
+        let mut builder = reqwest::Client::builder().http2_prior_knowledge().timeout(timeout);
+        if let Some(tls) = tls {
+            builder = builder.tls_backend_preconfigured(tls.client_config());
+        }
+        Ok(SbiClient {
+            http: builder.build()?,
+            scp: None,
+        })
     }
 
     /// The client an NF uses for its SBI requests: through the SCP if its

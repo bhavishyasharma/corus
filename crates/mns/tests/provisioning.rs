@@ -139,6 +139,7 @@ async fn an_em_configures_a_fresh_nf() {
     let probe = Probe::default();
     let store = Store::memory();
     let (base, stop) = start(probe.clone(), store.clone()).await;
+    corus_sbi::tls::crypto_provider();
     let http = reqwest::Client::new();
 
     // A fresh NF: an empty NRM root, and nothing running.
@@ -278,6 +279,7 @@ async fn an_em_configures_a_fresh_nf() {
 #[tokio::test(start_paused = true)]
 async fn heartbeats() {
     let (base, _stop) = start(Probe::default(), Store::memory()).await;
+    corus_sbi::tls::crypto_provider();
     let http = reqwest::Client::new();
     let (ntf_url, ntfs) = receiver().await;
     http.put(format!("{base}/ManagedElement=x"))
@@ -374,6 +376,7 @@ async fn workers_share_a_store() {
     let (a, b) = (Probe::default(), Probe::default());
     let (base_a, _stop_a) = start(a.clone(), Store::open(&config, &key).await.unwrap()).await;
     let (base_b, _stop_b) = start(b.clone(), Store::open(&config, &key).await.unwrap()).await;
+    corus_sbi::tls::crypto_provider();
     let http = reqwest::Client::new();
 
     // Created through one worker, the function runs on both, as one NF instance.

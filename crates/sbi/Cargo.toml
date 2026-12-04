@@ -21,15 +21,25 @@ getrandom.workspace = true
 json-patch.workspace = true
 p256.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error = "0.1"
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+x509-cert.workspace = true
+rcgen = { workspace = true, optional = true }
+
+[features]
+# A CA issuing SBA certificates, for tests: `tls::test_pki`.
+test-pki = ["dep:rcgen"]
 
 [dev-dependencies]
+rustls.workspace = true
+corus-sbi = { path = ".", features = ["test-pki"] }
 tokio.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true

@@ -143,7 +143,9 @@ pub fn candidates(result: &Value, services: &[&str]) -> Vec<Candidate> {
             continue;
         };
         let api_root = if services.is_empty() {
-            profile["ipv4Addresses"][0].as_str().map(|a| format!("http://{a}"))
+            profile["ipv4Addresses"][0]
+                .as_str()
+                .map(|a| format!("{}://{a}", corus_sbi::tls::scheme()))
         } else {
             services.iter().find_map(|s| service_api_root(profile, s))
         };
@@ -398,7 +400,8 @@ where
         Registration::start(nrf, profile)
     });
     let api_root = format!(
-        "http://{}",
+        "{}://{}",
+        corus_sbi::tls::scheme(),
         config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
     );
     let scp = Arc::new(Scp {

@@ -61,9 +61,13 @@ impl Member {
     pub fn of(config: &crate::Config) -> Member {
         Member {
             n2: config.worker,
-            sbi: config
-                .worker
-                .map(|ip| format!("http://{}", std::net::SocketAddr::new(ip, config.sbi.bind.port()))),
+            sbi: config.worker.map(|ip| {
+                format!(
+                    "{}://{}",
+                    corus_sbi::tls::scheme(),
+                    std::net::SocketAddr::new(ip, config.sbi.bind.port())
+                )
+            }),
         }
     }
 }

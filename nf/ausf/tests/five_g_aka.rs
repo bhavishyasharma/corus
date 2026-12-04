@@ -29,9 +29,14 @@ struct Core {
     _stops: Vec<oneshot::Sender<()>>,
 }
 
+/// Before a core starts. tests/over_tls.rs runs these tests again with every
+/// NF on mutually authenticated TLS, and installs the identity here.
+#[allow(dead_code)]
+fn setup() {}
+
 async fn listener() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let root = format!("http://{}", listener.local_addr().unwrap());
+    let root = format!("{}://{}", corus_sbi::tls::scheme(), listener.local_addr().unwrap());
     (listener, root)
 }
 
@@ -45,6 +50,7 @@ fn stopper(stops: &mut Vec<oneshot::Sender<()>>) -> impl Future<Output = ()> + S
 
 impl Core {
     async fn start() -> Self {
+        crate::setup();
         let mut stops = Vec::new();
         let client = SbiClient::new().unwrap();
 

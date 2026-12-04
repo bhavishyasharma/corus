@@ -50,7 +50,7 @@ impl Nrf {
                     .map(|a| a.to_string())
                     .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
                     .unwrap_or_else(|| self.config.sbi.bind.to_string());
-                format!("http://{authority}")
+                format!("{}://{authority}", corus_sbi::tls::scheme())
             }
         };
         format!("{root}{}", nfm::BASE_PATH)

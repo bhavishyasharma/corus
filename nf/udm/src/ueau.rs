@@ -202,7 +202,10 @@ async fn confirm_auth(
         .map(ToString::to_string)
         .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
         .unwrap_or_default();
-    let location = format!("http://{authority}{BASE_PATH}/{supi}/auth-events/{id}");
+    let location = format!(
+        "{}://{authority}{BASE_PATH}/{supi}/auth-events/{id}",
+        corus_sbi::tls::scheme()
+    );
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(event)).into_response())
 }
 

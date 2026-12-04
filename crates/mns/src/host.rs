@@ -39,6 +39,20 @@ pub struct Bootstrap {
     /// How the NF listens on the addresses its managed objects give it.
     #[serde(default)]
     pub listen: Listen,
+    /// The NF's certificates (ADR 0006 §3).
+    #[serde(default)]
+    pub tls: TlsFiles,
+}
+
+/// Where the NF's certificates are: delegation-mode certificate management
+/// puts them in a Secret, which the chart mounts as files (ADR 0006 §3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct TlsFiles {
+    /// The VNFCI certificate, for mutually authenticated TLS on the SBI
+    /// (TS 33.501 §13.1.0). It names the NF Instance ID (TS 33.310
+    /// §6.1.3c.3). Without it the SBI is cleartext (h2c).
+    pub sbi: Option<corus_sbi::tls::TlsConfig>,
 }
 
 impl Bootstrap {
@@ -52,6 +66,7 @@ impl Bootstrap {
             nrf_api_root: self.nrf_api_root.clone(),
             deployment: self.deployment.clone(),
             listen: self.listen.clone(),
+            nf_instance_id: None,
         }
     }
 }
@@ -90,6 +105,10 @@ pub struct Settings {
     /// The bootstrap's `[deployment]` table.
     pub deployment: toml::Table,
     pub listen: Listen,
+    /// The NF Instance ID its certificate names (TS 33.310 §6.1.3c.3): the
+    /// operator assigns the identity and the certificate proves it. Without
+    /// one, the first worker to start the NF assigns it.
+    pub nf_instance_id: Option<Uuid>,
 }
 
 /// What an NF's runtime configuration is derived from.
@@ -217,10 +236,14 @@ impl<F: Function> std::fmt::Debug for Host<F> {
 /// §28.3.2.3.2 specifies: `nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`.
 /// The three-digit MNC is zero-padded.
 ///
-/// NOTE: TS 23.003 §28.3.2.3.3 has the "https" scheme on port 443; until
-/// corus has TLS on the SBI (ADR 0006 §5), this uses "http" on port 80.
+/// TS 23.003 §28.3.2.3.3 has the "https" scheme on its default port, 443:
+/// so it is with the SBI's TLS identity installed. Without one (a lab or
+/// test core in cleartext) it is "http" on port 80.
 pub fn nrf_api_root(mcc: &str, mnc: &str) -> String {
-    format!("http://nrf.5gc.mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org")
+    format!(
+        "{}://nrf.5gc.mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org",
+        corus_sbi::tls::scheme()
+    )
 }
 
 /// The PLMN of a function MOI: the first of `pLMNInfoList` (or
@@ -278,9 +301,15 @@ impl<F: Function> Host<F> {
             .and_then(|s| s.parse().ok())
     }
 
+    /// The certificate's, else the one in the tree, else a new one.
     fn nf_instance_id(&self, function: &Map<String, Value>) -> Uuid {
         let mut id = self.nf_instance_id.lock().expect("host lock");
-        *id.get_or_insert_with(|| Self::reported_id(function).unwrap_or_else(Uuid::new_v4))
+        *id.get_or_insert_with(|| {
+            self.settings
+                .nf_instance_id
+                .or_else(|| Self::reported_id(function))
+                .unwrap_or_else(Uuid::new_v4)
+        })
     }
 
     fn derive(&self, ldn: &Ldn, function: &Map<String, Value>) -> Result<F::Config, MnsError> {
@@ -421,18 +450,25 @@ where
 {
     // The store first: until it is open the NF serves nothing, and an
     // unbound MnS port tells probes so.
+    let mut settings = bootstrap.settings();
+    if let Some(files) = &bootstrap.tls.sbi {
+        let tls = corus_sbi::tls::Tls::load(files.clone())?;
+        settings.nf_instance_id = tls.nf_instance_id();
+        tracing::info!(
+            certificate = %files.certificate.display(),
+            nf_instance_id = ?settings.nf_instance_id,
+            "the SBI uses mutually authenticated TLS"
+        );
+        match corus_sbi::tls::install(tls) {
+            Ok(()) => {}
+            Err(_) if corus_sbi::tls::installed().map(|t| t.config()) == Some(files) => {}
+            Err(_) => anyhow::bail!("this process already has another SBI certificate"),
+        }
+    }
     let key = bootstrap.mns.store_key.clone().unwrap_or_else(|| F::NF.to_string());
     let store = open_store(&bootstrap.mns.store, &key).await;
     let listener = tokio::net::TcpListener::bind(bootstrap.mns.bind).await?;
-    serve(
-        function,
-        bootstrap.settings(),
-        store,
-        listener,
-        bootstrap.mns.uri.clone(),
-        shutdown,
-    )
-    .await
+    serve(function, settings, store, listener, bootstrap.mns.uri.clone(), shutdown).await
 }
 
 /// The NF's store, waiting until it can be reached: in a VNF it is

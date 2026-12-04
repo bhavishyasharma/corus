@@ -139,7 +139,8 @@ where
         Registration::start(nrf, nf_profile(id, "NEF", advertised_addr(nrf_config, local), &[]))
     });
     let api_root = format!(
-        "http://{}",
+        "{}://{}",
+        corus_sbi::tls::scheme(),
         config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
     );
     let capif = config.capif.clone().map(capif::Provider::new).transpose()?;
@@ -150,9 +151,12 @@ where
         capif,
         config,
         client,
-        af_client: reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()?,
+        af_client: {
+            corus_sbi::tls::crypto_provider();
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()?
+        },
         nrf,
         api_root,
         subscriptions: Mutex::default(),
