@@ -18,8 +18,10 @@ path = "src/main.rs"
 [dependencies]
 corus-mns.workspace = true
 anyhow.workspace = true
+base64.workspace = true
 axum.workspace = true
 bitvec.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 corus-crypto.workspace = true
 corus-nas = { path = "../../crates/nas" }
@@ -56,4 +58,5 @@ corus-pfcp = { path = "../../crates/pfcp" }
 corus-smf = { path = "../smf" }
 corus-udm = { path = "../udm" }
 corus-udr = { path = "../udr" }
+corus-udsf = { path = "../udsf" }
 corus-subscriber-store.workspace = true

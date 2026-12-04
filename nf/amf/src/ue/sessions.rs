@@ -20,6 +20,9 @@ pub struct PduSession {
     /// The SM context's URI (`.../sm-contexts/{smContextRef}`).
     pub context: String,
     pub s_nssai: SNssai,
+    /// The DNN asked for, or the subscription's default; `None` if the SMF
+    /// chose.
+    pub dnn: Option<String>,
 }
 
 /// An N1N2 message transfer from an SMF.
@@ -106,7 +109,7 @@ impl Ue {
             "ratType": "NR",
             "smContextStatusUri": format!("{}/namf-callback/v1/sm-context-status/{supi}/{psi}", amf.sbi_api_root()),
         });
-        if let Some(dnn) = dnn {
+        if let Some(dnn) = &dnn {
             data["dnn"] = json!(dnn);
         }
         if let Some(pei) = &self.pei {
@@ -128,7 +131,7 @@ impl Ue {
                 match context {
                     Some(context) => {
                         tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, %context, "SM context created");
-                        self.sessions.insert(psi, PduSession { context, s_nssai });
+                        self.sessions.insert(psi, PduSession { context, s_nssai, dnn });
                         Ok(())
                     }
                     None => self.not_forwarded(payload_container_type::N1_SM, n1).await,

@@ -7,6 +7,7 @@
 //! The procedures read as sequential code: each NAS exchange sends a message
 //! and waits for the answer, retransmitting on T3560 or T3550 expiry.
 
+pub(crate) mod context;
 mod equipment;
 mod handover;
 mod idle;
@@ -52,6 +53,10 @@ mod gmm_cause {
     pub const PROTOCOL_ERROR: u8 = 111;
     pub const PAYLOAD_NOT_FORWARDED: u8 = 90;
 }
+
+/// The AMF UE NGAP ID of a UE with no N2 connection (restored in CM-IDLE):
+/// above the 40-bit range of real ones (TS 38.413 §9.3.3.1).
+pub(crate) const NO_CONNECTION: u64 = u64::MAX;
 
 /// Retransmissions before a procedure is aborted (TS 24.501 §10.2: on the
 /// fifth expiry of T3550 or T3560).
@@ -191,6 +196,12 @@ pub(crate) struct Ue {
     stashed: Option<Reconnect>,
     /// The UE's mobile reachable timer expired (for event exposure).
     implicitly_deregistered: bool,
+    /// Saves the UE's context in the UDSF ([`context`]), once started.
+    writer: Option<tokio::sync::watch::Sender<context::Keep>>,
+    /// The context last handed to it.
+    last_kept: Option<context::Kept>,
+    /// A restored UE's mobile reachable deadline, from its Record.
+    reachable_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Ue {
@@ -228,16 +239,63 @@ impl Ue {
             pending_nas: Vec::new(),
             stashed: None,
             implicitly_deregistered: false,
+            writer: None,
+            last_kept: None,
+            reachable_until: None,
         }
     }
 
     /// Run the UE until it deregisters, its registration fails, or it stays
     /// unreachable in CM-IDLE.
     pub(crate) async fn run(mut self, initial_nas: Vec<u8>) {
-        let mut outcome = self.register(&initial_nas).await;
+        let outcome = self.register(&initial_nas).await;
         if outcome.is_ok() {
             self.register_at_udm();
+            self.keep(true, false);
         }
+        self.serve(outcome).await;
+    }
+
+    /// Run a UE restored from its kept context ([`context`]): it is in
+    /// CM-IDLE until it comes back. One last saved in CM-CONNECTED has lost
+    /// its N2 connection with the worker that served it: its sessions' user
+    /// plane is deactivated.
+    pub(crate) async fn run_restored(
+        mut self,
+        connected: bool,
+        reachable_until: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        if let Some(supi) = self.supi.clone() {
+            self.amf.add_supi(&supi, self.events_tx.clone());
+        }
+        if let Some(guti) = &self.guti {
+            self.amf.claim_tmsi(guti.tmsi, self.events_tx.clone());
+        }
+        if connected {
+            self.deactivate_sessions().await;
+        }
+        self.reachable_until = reachable_until;
+        self.report_status(false);
+        let outcome = self.idle().await;
+        self.serve(outcome).await;
+    }
+
+    /// A kept context nobody restored expired: the UE is implicitly
+    /// deregistered, its sessions, policy associations and SMS context
+    /// released.
+    pub(crate) async fn expire(mut self) {
+        self.implicitly_deregistered = true;
+        self.last_kept = None;
+        if let Some(supi) = self.supi.clone() {
+            self.amf.add_supi(&supi, self.events_tx.clone());
+        }
+        self.serve(Err(Abort::Gone)).await;
+    }
+
+    /// Serve the registered UE in CM-CONNECTED (after `outcome`, of
+    /// registration or of coming back from CM-IDLE) until it deregisters or
+    /// is lost, then release what it had.
+    async fn serve(mut self, mut outcome: Step<()>) {
         while outcome.is_ok() {
             self.report_status(true);
             outcome = match self.registered().await {
@@ -258,10 +316,12 @@ impl Ue {
         if let Some(guti) = &self.guti {
             self.amf.free_tmsi(guti.tmsi);
         }
-        if let Some(supi) = &self.supi {
+        if let Some(supi) = self.supi.clone() {
+            let supi = &supi;
             self.amf.remove_supi(supi, &self.events_tx);
             // Deregistered, unless it registered afresh in another task.
             if self.amf.ue_by_supi(supi).is_none() {
+                self.forget();
                 let reason = if self.implicitly_deregistered {
                     "MAX_DETECTION_TIME_EXPIRED"
                 } else {
@@ -578,7 +638,7 @@ impl Ue {
             amf_region_id: amf.config.guami.region_id,
             amf_set_id: amf.config.guami.set_id,
             amf_pointer: amf.config.guami.pointer,
-            tmsi: amf.allocate_tmsi(self.events_tx.clone()),
+            tmsi: self.new_tmsi().await,
         };
         self.guti = Some(guti.clone());
         let allowed = self.allowed_nssai();
@@ -818,8 +878,18 @@ impl Ue {
 
     async fn registered(&mut self) -> Step<Leave> {
         self.send_n1_pending().await?;
+        // The UE's kept context is renewed before it would expire.
+        let renew = self.amf.mobile_reachable() / 2;
         loop {
-            match self.recv().await {
+            self.keep(true, false);
+            let event = match tokio::time::timeout(renew, self.recv()).await {
+                Ok(event) => event,
+                Err(_) => {
+                    self.keep(true, true);
+                    continue;
+                }
+            };
+            match event {
                 None | Some(UeEvent::Superseded) => return Err(Abort::Gone),
                 // The gNB lost the UE, or the association went down: the UE
                 // is in CM-IDLE (TS 23.502 §4.2.6).
@@ -938,6 +1008,18 @@ impl Ue {
     }
 
     // ---- Plumbing --------------------------------------------------------
+
+    /// A 5G-TMSI for the UE's new 5G-GUTI, routed to this task: one no UE
+    /// of this worker or kept in the UDSF has.
+    async fn new_tmsi(&self) -> u32 {
+        loop {
+            let tmsi = self.amf.allocate_tmsi(self.events_tx.clone());
+            if !self.amf.keeps_ue_contexts() || !self.amf.tmsi_kept(tmsi).await {
+                return tmsi;
+            }
+            self.amf.free_tmsi(tmsi);
+        }
+    }
 
     /// The next event, without notices of loss from associations the UE
     /// has left (as after a handover).

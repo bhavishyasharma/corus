@@ -48,7 +48,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     send(&association.tx, N2Out::non_ue(&pdu)).await;
                 }
                 InitiatingMessageValue::Id_InitialUEMessage(message) => {
-                    if let Some(id) = initial_ue_message(&amf, &association, message) {
+                    if let Some(id) = initial_ue_message(&amf, &association, message).await {
                         ues.push(id);
                     }
                 }
@@ -397,8 +397,9 @@ fn returning(amf: &Amf, nas: &[u8], s_tmsi: Option<&FiveG_S_TMSI>) -> Option<Ret
 
 /// Start a UE task for an INITIAL UE MESSAGE, or hand a SERVICE REQUEST,
 /// registration update or deregistration to the task of the UE it comes
-/// from. Returns the AMF UE NGAP ID.
-fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: InitialUEMessage) -> Option<u64> {
+/// from: this worker's, or one restored from the UE's context in the UDSF.
+/// Returns the AMF UE NGAP ID.
+async fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: InitialUEMessage) -> Option<u64> {
     use InitialUEMessageProtocolIEs_EntryValue as Ie;
     let ies = &message.protocol_i_es;
     let ran_ue_ngap_id = find_ie!(ies, Ie::Id_RAN_UE_NGAP_ID)?.0;
@@ -406,7 +407,9 @@ fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: Initia
     let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location);
     let returning = returning(amf, &nas, find_ie!(ies, Ie::Id_FiveG_S_TMSI));
     let known = match returning {
-        Some(Returning::Service(tmsi) | Returning::Registered(tmsi)) => amf.ue_by_tmsi(tmsi).map(|e| (tmsi, e)),
+        Some(Returning::Service(tmsi) | Returning::Registered(tmsi)) => {
+            amf.ue_by_tmsi_or_kept(tmsi).await.map(|e| (tmsi, e))
+        }
         None => None,
     };
     if let (Some(Returning::Service(tmsi)), None) = (returning, &known) {

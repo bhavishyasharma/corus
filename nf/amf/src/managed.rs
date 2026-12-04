@@ -36,6 +36,7 @@ pub struct VsData {
     pub nssf: NssfConfig,
     pub smsf: SmsfConfig,
     pub eir: EirConfig,
+    pub udsf: UdsfConfig,
 }
 
 impl Default for VsData {
@@ -53,6 +54,7 @@ impl Default for VsData {
             nssf: c.nssf,
             smsf: c.smsf,
             eir: c.eir,
+            udsf: c.udsf,
         }
     }
 }
@@ -155,6 +157,7 @@ impl Function for Amf {
             nssf: vs.nssf,
             smsf: vs.smsf,
             eir: vs.eir,
+            udsf: vs.udsf,
             security: vs.security,
             timers: vs.timers,
         };

@@ -507,7 +507,9 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bitvec",
+ "bytes",
  "chrono",
  "corus-ausf",
  "corus-chf",
@@ -528,6 +530,7 @@ dependencies = [
  "corus-subscriber-store",
  "corus-udm",
  "corus-udr",
+ "corus-udsf",
  "getrandom 0.3.4",
  "hex",
  "http",

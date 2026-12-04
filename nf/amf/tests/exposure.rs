@@ -28,7 +28,7 @@ struct Exposure {
 async fn exposure(core: &mut Core) -> Exposure {
     let (l, nef) = listener().await;
     let config = corus_nef::Config {
-        nrf: core.amf.config.nrf.clone(),
+        nrf: Some(core.nrf.clone()),
         ..Default::default()
     };
     let (started, state) = oneshot::channel();

@@ -5,6 +5,9 @@
 //! setup; UE-initiated deregistration ([`ue`]). Session management, paging,
 //! service requests, mobility and the AMF's SBI services are still to come.
 //!
+//! Registered UEs' contexts are kept in the UDSF, so that they outlive the
+//! worker serving them ([`ue::context`]).
+//!
 //! The core works on [`Association`]s: NGAP PDUs in and out over channels.
 //! On Linux, [`run`] makes them from SCTP connections ([`sctp`]); tests make
 //! them in memory.
@@ -18,6 +21,7 @@ pub mod managed;
 pub mod ngap;
 #[cfg(target_os = "linux")]
 pub mod sctp;
+mod udsf;
 pub mod ue;
 
 use std::collections::HashMap;
@@ -117,6 +121,11 @@ pub struct Amf {
     n1_subscriptions: Mutex<HashMap<String, (String, String)>>,
     /// Event exposure: subscriptions and the status they report.
     events: events::Events,
+    /// The UDSF that keeps UE contexts, as last discovered.
+    udsf_root: udsf::UdsfRoot,
+    /// Held while a UE is looked up in the UDSF and restored, so that it is
+    /// restored once.
+    restoring: tokio::sync::Mutex<()>,
 }
 
 /// An authentication started at the AUSF (TS 29.509 §5.2.2.2.2).
@@ -164,6 +173,8 @@ impl Amf {
             n1_subscriptions: Mutex::default(),
             events: events::Events::new(),
             gnbs: Mutex::default(),
+            udsf_root: udsf::UdsfRoot::default(),
+            restoring: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -319,6 +330,14 @@ impl Amf {
         }
     }
 
+    /// Route `tmsi`, a restored UE's, to its task.
+    fn claim_tmsi(&self, tmsi: u32, events: mpsc::Sender<UeEvent>) {
+        self.tmsis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tmsi, events);
+    }
+
     fn ue_by_tmsi(&self, tmsi: u32) -> Option<mpsc::Sender<UeEvent>> {
         self.tmsis.lock().unwrap_or_else(|e| e.into_inner()).get(&tmsi).cloned()
     }
@@ -442,7 +461,7 @@ impl Amf {
 
     /// This AMF's own SBI apiRoot, for callbacks: where it serves, or else
     /// the configured address.
-    fn sbi_api_root(&self) -> String {
+    pub(crate) fn sbi_api_root(&self) -> String {
         let bind = self.sbi_addr.get().copied().unwrap_or(self.config.sbi.bind);
         let ip = match bind.ip() {
             ip if ip.is_unspecified() => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),

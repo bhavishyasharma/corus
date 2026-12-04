@@ -457,8 +457,38 @@ other workers apply the committed change.
   the NRF; the last one deregisters it.
 
 Whether an NF can run more than one worker depends on its runtime state,
-not its managed objects: the AMF's UE contexts are in its worker's memory
-until they are in the UDSF (TS 23.501 §5.21). See Open questions.
+not its managed objects. See Open questions.
+
+**The AMF's UE contexts in the UDSF** (`corus-amf`, `ue/context.rs`). A
+registered UE's context outlives the worker serving it (TS 23.501 §5.21.2):
+
+- **The Record.** One per UE, `{SUPI}` in the storage `ue-contexts` of the
+  AMF Set's realm (`amf-set-<region>-<set>`), tagged with the SUPI and the
+  5G-TMSI. Its Blocks:
+  - `ueContext`, a TS 29.518 `UeContext`: identities, the NAS security
+    context, the PDU sessions, the policy associations;
+  - `amf`, what `UeContext` has no field for: the 5G-GUTI, the location,
+    the subscription and slice selection as the AMF uses them, the SMS
+    context.
+- **Saving.** The UE's task saves its context after each change, in the
+  background and the latest only. The Record's TTL is the mobile reachable
+  timer, which a save in CM-CONNECTED renews.
+- **Restoring.** A worker restores a UE it has no task for when the UE
+  comes back with its 5G-TMSI (a Service Request, a registration update)
+  or a request names its SUPI (an N1N2 message transfer, a policy update).
+  The restored UE is in CM-IDLE. If it was last saved in CM-CONNECTED, its
+  N2 connection went with the old worker, so its user plane is deactivated.
+  Its downlink NAS COUNT moves on by 16, past messages sent after the last
+  save.
+- **Expiry.** A Record nobody restores expires at the UDSF, which sends it
+  to the AMF's callback. The AMF then implicitly deregisters the UE: it
+  releases the sessions, policy associations and SMS context.
+- **Without a UDSF** (none configured or discovered), contexts live in the
+  worker, as before.
+
+The AMF still has one worker: each gNB's N2 association ends at one
+worker. Several workers need a TNL association per worker (TS 38.412 §7),
+with the gNB told each worker's address. See Open questions.
 
 **Scaling the workers.** An NF whose workers keep nothing but the managed
 objects and caches (the 5G-EIR, the SCP) declares `max-instances` above 1
@@ -496,7 +526,9 @@ tree from the store, and a healed store comes back with its volume.
 - VNF lifecycle management by the VNFM, with the EM updating the managed
   objects (TS 28.511 §4.3, §4.5).
 - Change of VNF package (TS 28.526 §4.2.8).
-- Without LCM coordination (§8), removed pods lose their UE contexts.
+- Without LCM coordination (§8), a removed AMF pod drops its N2
+  connections. Its UEs' contexts stay in the UDSF and are restored when the
+  UEs come back.
 
 ### 7. Management-plane access
 
@@ -691,7 +723,12 @@ to do anything a specification does not define.
 - NF Sets and replicas: how the AMF Set maps to `ManagedElement`s and VNF
   instances. Needs the TS 28.541 set IOCs.
 - More than one worker for the other NFs: the 5G-EIR and the SCP scale
-  (§6). The AMF needs its UE contexts in the UDSF first, and the others
-  their sessions or subscriptions shared.
+  (§6). The AMF's UE contexts are in the UDSF. It still needs a TNL
+  association per worker with each gNB: the AMF names its workers'
+  addresses in AMF CONFIGURATION UPDATE (AMF TNL Association to Add List, TS 38.413),
+  so each worker needs its own reachable N2 address. The others need their
+  sessions or subscriptions shared.
+- AMF state that is not yet kept: event exposure subscriptions, and UE
+  policy N1 message subscriptions.
 - The O-RAN texts were read from an unofficial mirror. Check them against
   the official specifications.

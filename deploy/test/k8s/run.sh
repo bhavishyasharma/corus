@@ -424,6 +424,7 @@ POD
   vm ping -c 3 -W 2 "$ue_ip" | tail -2
   vm ping -c 3 -W 2 "$ue_ip" >/dev/null || fail "the data network could not ping the UE"
   echo "the UE and the data network ping each other through the UPF"
+  ATTACHED=1
 fi
 
 if [ -n "$SCALED" ]; then
@@ -441,13 +442,31 @@ fi
 has amf || { printf '\nPASS\n'; exit 0; }
 id=$(instance_id amf)
 
+amf_reports() { test "$(instance_id amf)" = "$1"; }
+# The AMF keeps the UE's context in the UDSF (its AMF Set's realm, from
+# lab/nrm/amf.json: region 1, set 1), for the next worker.
+UE_CONTEXTS=/nudsf-dr/v1/amf-set-01-001/ue-contexts/records/imsi-001010000000001
+ue_kept() {
+  curl -sf --http2-prior-knowledge "http://127.0.0.1:18098$UE_CONTEXTS" -o /dev/null
+}
+KEPT=""
+if [ -n "${ATTACHED:-}" ] && has udsf; then
+  forward vnf-udsf corus-udsf-sbi 18098 80
+  wait_for "the AMF kept the UE's context in the UDSF" ue_kept
+  KEPT=1
+fi
+
 step "Heal the AMF worker: delete its pod"
 k -n vnf-amf delete pod -l app.kubernetes.io/component=amf --wait >/dev/null
 k -n vnf-amf rollout status deploy/corus-amf --timeout 3m >/dev/null
 forward vnf-amf corus-amf-mns "$(port amf)" 8080
-wait_for "the new pod serves the same managed objects" test "$(instance_id amf)" = "$id"
+wait_for "the new pod serves the same managed objects" amf_reports "$id"
 wait_for "the new pod registered with the NRF" registered amf "$id"
 echo "the new AMF pod serves with nfInstanceID $id, without the EM"
+if [ -n "$KEPT" ]; then
+  ue_kept || fail "the UE's context was lost with the AMF pod"
+  echo "the UE's context outlived the AMF pod, in the UDSF"
+fi
 
 step "Heal the store: delete its pod"
 k -n vnf-amf delete pod corus-amf-store-0 --wait >/dev/null

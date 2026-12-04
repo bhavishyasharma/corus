@@ -1283,3 +1283,205 @@ async fn policy_update_from_the_pcf() {
             .is_err()
     );
 }
+
+// ---- UE contexts kept in the UDSF ---------------------------------------
+
+/// The AMF's Records of UE contexts in the UDSF.
+async fn kept(core: &Core) -> Vec<(String, corus_udsf::store::Record)> {
+    let realm = format!(
+        "amf-set-{:02x}-{:03x}",
+        core.amf.config.guami.region_id, core.amf.config.guami.set_id
+    );
+    core.udsf
+        .as_ref()
+        .unwrap()
+        .store
+        .search(&realm, "ue-contexts", None, chrono::Utc::now())
+        .await
+        .unwrap()
+}
+
+async fn until_kept(core: &Core, what: &str, done: impl Fn(&[(String, corus_udsf::store::Record)]) -> bool) {
+    for _ in 0..250 {
+        if done(&kept(core).await) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn s_tmsi(guti: &corus_nas::types::Guti) -> STmsi {
+    STmsi {
+        amf_set_id: guti.amf_set_id,
+        amf_pointer: guti.amf_pointer,
+        tmsi: guti.tmsi,
+    }
+}
+
+/// A UE in CM-IDLE outlives the AMF worker that registered it: a new one
+/// restores its context from the UDSF when its SERVICE REQUEST comes, with
+/// its NAS security context and PDU session, and deletes it when the UE
+/// deregisters.
+#[tokio::test]
+async fn an_idle_ue_survives_its_amf() {
+    let mut core = Core::start_with_udsf().await;
+    let upf = core.upf.take().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, &upf).await;
+    until_kept(&core, "the UE context in CM-IDLE", |records| {
+        records.len() == 1 && {
+            let amf = &records[0].1.blocks.iter().find(|b| b.id == "amf").unwrap().body;
+            serde_json::from_slice::<serde_json::Value>(amf).unwrap()["connected"] == false
+        }
+    })
+    .await;
+    let (id, record) = &kept(&core).await[0];
+    assert_eq!(id, SUPI);
+    assert_eq!(record.meta.tags["tmsi"], [format!("{:08x}", guti.tmsi)]);
+    // The UeContext block is TS 29.518's.
+    let context = &record.blocks.iter().find(|b| b.id == "ueContext").unwrap().body;
+    let context: corus_sbi_models::UeContext = serde_json::from_slice(context).unwrap();
+    assert_eq!(context.session_context_list.len(), 1);
+    assert!(context.seaf_data.is_some());
+
+    core.restart_amf().await;
+    assert_eq!(core.amf.ue_count(), 0);
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+
+    let count = ue.ul_count;
+    let nas = service_request(&mut ue, s_tmsi(&guti), 1);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_InitialContextSetup(ics),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected an initial context setup request")
+    };
+    use InitialContextSetupRequestProtocolIEs_EntryValue as C;
+    let new_id = find_ie!(ics.protocol_i_es, C::Id_AMF_UE_NGAP_ID).unwrap().0;
+    let kgnb = find_ie!(ics.protocol_i_es, C::Id_SecurityKey)
+        .unwrap()
+        .0
+        .clone()
+        .into_vec();
+    assert_eq!(kgnb, corus_crypto::kdf::kgnb(&ue.kamf.unwrap(), count).to_vec());
+    let accept = ue.read(&find_ie!(ics.protocol_i_es, C::Id_NAS_PDU).unwrap().0);
+    assert_eq!(accept.body, GmmBody::ServiceAccept);
+    let sessions = find_ie!(ics.protocol_i_es, C::Id_PDUSessionResourceSetupListCxtReq).unwrap();
+    assert_eq!(sessions.0[0].pdu_session_id.0, 1);
+    gnb.initial_context_setup_response(new_id, RAN_ID + 1).await;
+
+    let dereg = GmmMessage::new(GmmBody::DeregistrationRequestUeOriginating {
+        deregistration_type: 0x09,
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        mobile_identity: MobileIdentity::Guti(guti),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &dereg);
+    gnb.uplink_nas(new_id, RAN_ID + 1, nas).await;
+    gnb.expect_release().await;
+    let smf = core.smf.clone().unwrap();
+    until("the session released", || smf.session_count() == 0).await;
+    until_kept(&core, "the UE context deleted", |records| records.is_empty()).await;
+}
+
+/// Downlink data for a UE whose AMF worker went: the SMF's N1N2 message
+/// transfer names its SUPI, and the new worker restores it and pages it.
+#[tokio::test]
+async fn a_kept_ue_is_paged_by_the_next_amf() {
+    let mut core = Core::start_with_udsf().await;
+    let upf = core.upf.take().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, &upf).await;
+    until_kept(&core, "the UE context", |records| records.len() == 1).await;
+
+    core.restart_amf().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    upf.report_downlink_data().await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_Paging(paging),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected paging")
+    };
+    use PagingProtocolIEs_EntryValue as P;
+    let Some(UEPagingIdentity::FiveG_S_TMSI(paged)) = find_ie!(paging.protocol_i_es, P::Id_UEPagingIdentity) else {
+        panic!()
+    };
+    assert_eq!(paged.five_g_tmsi.0, guti.tmsi.to_be_bytes().to_vec());
+}
+
+/// A kept UE context that nobody restored expires at the UDSF, which sends
+/// it to the AMF: the UE is implicitly deregistered, its session released.
+#[tokio::test]
+async fn an_expired_ue_context_deregisters_the_ue() {
+    let mut core = Core::start_with_udsf().await;
+    let upf = core.upf.take().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    idle_with_session(&mut gnb, &mut ue, &upf).await;
+    until_kept(&core, "the UE context", |records| records.len() == 1).await;
+    core.restart_amf().await;
+
+    // As the UDSF does when the Record's TTL passes: delete it and send it
+    // to its callbackReference, at the AMF.
+    let realm = format!(
+        "amf-set-{:02x}-{:03x}",
+        core.amf.config.guami.region_id, core.amf.config.guami.set_id
+    );
+    let key = corus_udsf::store::Key {
+        realm,
+        storage: "ue-contexts".into(),
+        id: SUPI.into(),
+    };
+    let udsf = core.udsf.clone().unwrap();
+    let record = udsf
+        .store
+        .delete(&key, &Default::default(), chrono::Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let callback = record.meta.callback_reference.clone().unwrap().to_string();
+    let path = callback.split_once("/namf-callback").unwrap().1;
+    let nrf = core.amf.config.nrf.clone().unwrap();
+    let root = corus_sbi::nrf::NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &nrf.api_root)
+        .instance_api_root(&core.amf.nf_instance_id.to_string(), "namf-comm")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut parts = vec![corus_sbi::multipart::Part::new(
+        "meta",
+        "application/json",
+        serde_json::to_vec(&record.meta).unwrap(),
+    )];
+    for b in &record.blocks {
+        parts.push(corus_sbi::multipart::Part::new(
+            b.id.clone(),
+            &b.content_type,
+            b.body.clone(),
+        ));
+    }
+    let (content_type, body) = corus_sbi::multipart::encode_mixed(&parts);
+    let (status, _, _) = corus_sbi::client::SbiClient::new()
+        .unwrap()
+        .send_raw(
+            http::Method::POST,
+            &format!("{root}/namf-callback{path}"),
+            Some((&content_type, body)),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, http::StatusCode::NO_CONTENT);
+    let smf = core.smf.clone().unwrap();
+    until("the session released", || smf.session_count() == 0).await;
+}

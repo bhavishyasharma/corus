@@ -3,7 +3,10 @@
 //! §4.2.4.2, `{notificationUri}/update`), and deregistration notifications
 //! from the UDM (`DeregistrationData`, TS 29.503 §5.3.2.3.2, at the
 //! `deregCallbackUri` of the UECM registration), which are acknowledged and
-//! logged: the AMF does not yet deregister the UE for them.
+//! logged: the AMF does not yet deregister the UE for them; and the UDSF's
+//! notice that a kept UE context expired (`RecordNotification` of the
+//! Record's `callbackReference`, TS 29.598 §5.2.2.2.8), which implicitly
+//! deregisters the UE ([`crate::ue::context`]).
 
 use std::sync::Arc;
 
@@ -21,6 +24,7 @@ pub fn router(amf: Arc<Amf>) -> Router {
     Router::new()
         .route("/namf-callback/v1/am-policy/{supi}/update", post(am_policy_update))
         .route("/namf-callback/v1/{supi}/dereg-notify", post(dereg_notify))
+        .route("/namf-callback/v1/ue-contexts/{supi}/expiry", post(ue_context_expired))
         .with_state(amf)
 }
 
@@ -45,7 +49,7 @@ async fn am_policy_update(
             format!("no UE context {supi}"),
         )
     };
-    let ue = amf.ue_by_supi(&supi).ok_or_else(not_found)?;
+    let ue = amf.ue_by_supi_or_kept(&supi).await.ok_or_else(not_found)?;
     let update = AmPolicyUpdate {
         rfsp: update["rfsp"].as_u64().and_then(|r| u16::try_from(r).ok()),
         ue_ambr: bitrate(&update["ueAmbr"]["uplink"]).zip(bitrate(&update["ueAmbr"]["downlink"])),
@@ -53,6 +57,32 @@ async fn am_policy_update(
     ue.send(UeEvent::AmPolicyUpdate(update))
         .await
         .map_err(|_| not_found())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The UDSF's notice that a kept UE context expired: the Record, as
+/// `multipart/mixed` (its meta, then its Blocks).
+async fn ue_context_expired(
+    State(amf): State<Arc<Amf>>,
+    Path(supi): Path<String>,
+    headers: http::HeaderMap,
+    body: bytes::Bytes,
+) -> Result<StatusCode, SbiError> {
+    let content_type = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let parts = corus_sbi::multipart::decode_mixed(content_type, &body)?;
+    let kept = crate::ue::context::Kept::from_parts(&parts, "")
+        .filter(|k| k.supi() == Some(supi.as_str()))
+        .ok_or_else(|| {
+            SbiError::new(
+                Cause::MandatoryIeIncorrect,
+                format!("not the UE context Record of {supi}"),
+            )
+        })?;
+    let amf = amf.clone();
+    tokio::spawn(async move { amf.kept_ue_expired(kept).await });
     Ok(StatusCode::NO_CONTENT)
 }
 

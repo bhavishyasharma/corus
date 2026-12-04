@@ -98,7 +98,7 @@ async fn n1n2_message_transfer(
         SNssai::new(sst as u8, sd)
     });
 
-    let ue = amf.ue_by_supi(&ue_context_id).ok_or_else(|| {
+    let ue = amf.ue_by_supi_or_kept(&ue_context_id).await.ok_or_else(|| {
         SbiError::new(
             Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
             format!("no UE context {ue_context_id}"),

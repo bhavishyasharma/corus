@@ -29,7 +29,7 @@ use crate::ngap::{self, InitialContextSetup, cause};
 
 /// The mobile reachable timer beyond T3512 (TS 24.501 §5.3.7: by default
 /// four minutes more).
-const MOBILE_REACHABLE_MARGIN: Duration = Duration::from_secs(240);
+pub(super) const MOBILE_REACHABLE_MARGIN: Duration = Duration::from_secs(240);
 
 /// Paging (TS 24.501 §5.6.2, T3513): attempts, and the wait between them.
 const PAGING_ATTEMPTS: u8 = 3;
@@ -141,7 +141,13 @@ impl Ue {
         self.amf.remove_ue(self.amf_ue_ngap_id);
         tracing::info!(supi = ?self.supi, sessions = self.sessions.len(), "CM-IDLE");
         let reachable = Duration::from_secs(self.amf.config.timers.t3512) + MOBILE_REACHABLE_MARGIN;
-        let mut deadline = tokio::time::Instant::now() + reachable;
+        // A restored UE has what is left of its timer.
+        let left = match self.reachable_until.take() {
+            Some(until) => (until - chrono::Utc::now()).to_std().unwrap_or_default(),
+            None => reachable,
+        };
+        let mut deadline = tokio::time::Instant::now() + left;
+        self.keep(false, true);
         // While paging: when to page again, and how many more times.
         let mut paging: Option<(tokio::time::Instant, u8)> = None;
         loop {
@@ -176,10 +182,11 @@ impl Ue {
                     self.connect(r);
                     match self.resume(paging.is_some()).await {
                         Resumed::Connected => return Ok(()),
-                        Resumed::Idle => {}
+                        Resumed::Idle => self.keep(false, false),
                         Resumed::Updated => {
                             deadline = tokio::time::Instant::now() + reachable;
                             paging = None;
+                            self.keep(false, true);
                         }
                         Resumed::Deregistered => return Err(Abort::Gone),
                     }

@@ -57,6 +57,13 @@ pub struct Core {
     pub chf: Option<Arc<corus_chf::Chf>>,
     /// With [`Core::start_with_smsf`]: the SMSF.
     pub smsf: Option<Arc<corus_smsf::Smsf>>,
+    /// With [`Core::start_with_udsf`]: the UDSF the AMF keeps UE contexts in.
+    pub udsf: Option<Arc<corus_udsf::Udsf>>,
+    /// The NRF, for other NFs (the AMF's own configuration has its NF
+    /// Instance ID).
+    pub nrf: NrfConfig,
+    /// Stop the AMF ([`Core::restart_amf`]).
+    amf_stops: Vec<oneshot::Sender<()>>,
     pub _stops: Vec<oneshot::Sender<()>>,
 }
 
@@ -76,18 +83,66 @@ pub async fn listener() -> (TcpListener, String) {
 
 impl Core {
     pub async fn start(sqn: &str, t3560: u64) -> Self {
-        Core::start_full(sqn, t3560, false, default_profile(), None, None, None, None).await
+        Core::start_full(sqn, t3560, false, default_profile(), None, None, None, None, false).await
+    }
+
+    /// An SMF with a simulated UPF, and a UDSF that the AMF keeps its UE
+    /// contexts in.
+    pub async fn start_with_udsf() -> Self {
+        Core::start_full("000000000000", 6, true, default_profile(), None, None, None, None, true).await
+    }
+
+    /// Stop the AMF and start another with its configuration and NF
+    /// Instance ID, as a new worker after the last one went: it knows no UE
+    /// but what the UDSF keeps. Its gNBs are to connect again.
+    pub async fn restart_amf(&mut self) {
+        self.amf_stops.clear();
+        // Wait for the old one to deregister from the NRF.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let amf = Amf::new(self.amf.config.clone()).unwrap();
+        let (associations, rx) = mpsc::channel(4);
+        tokio::spawn(corus_amf::serve(amf.clone(), rx, stopper(&mut self.amf_stops)));
+        let (l, _) = listener().await;
+        tokio::spawn(corus_amf::serve_sbi(amf.clone(), l, stopper(&mut self.amf_stops)));
+        let nrf = amf.config.nrf.clone().unwrap();
+        let client = NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &nrf.api_root);
+        let id = amf.nf_instance_id;
+        for _ in 0..100 {
+            if client
+                .instance_api_root(&id.to_string(), "namf-comm")
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.amf = amf;
+        self.associations = associations;
     }
 
     /// Also an SMF, with a simulated UPF on N4.
     pub async fn start_with_smf() -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), None, None, None, None).await
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
     }
 
     /// A 5G-EIR configured with `eir` (TOML), and no SMF.
     pub async fn start_with_eir(eir: &str) -> Self {
         let mut core = Core::start("000000000000", 6).await;
-        let nrf = core.amf.config.nrf.clone().unwrap();
+        let nrf = core.nrf.clone();
         let (l, _) = listener().await;
         let mut config = corus_eir::Config::from_toml(eir).unwrap();
         config.nrf = Some(nrf.clone());
@@ -109,12 +164,23 @@ impl Core {
 
     /// With the subscriber subscribed to `profile`.
     pub async fn start_with_profile(profile: Profile) -> Self {
-        Core::start_full("000000000000", 6, true, profile, None, None, None, None).await
+        Core::start_full("000000000000", 6, true, profile, None, None, None, None, false).await
     }
 
     /// An SMF and a PCF configured with `pcf` (TOML).
     pub async fn start_with_pcf(pcf: &str) -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), Some(pcf), None, None, None).await
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            Some(pcf),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
     }
 
     /// An NSSF configured with `nssf` (TOML), and no SMF.
@@ -128,6 +194,7 @@ impl Core {
             Some(nssf),
             None,
             None,
+            false,
         )
         .await
     }
@@ -143,6 +210,7 @@ impl Core {
             None,
             Some(chf),
             None,
+            false,
         )
         .await
     }
@@ -158,13 +226,25 @@ impl Core {
             None,
             None,
             Some(smsf),
+            false,
         )
         .await
     }
 
     /// An SMF and a CHF configured with `chf` (TOML).
     pub async fn start_with_chf(chf: &str) -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), None, None, Some(chf), None).await
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            Some(chf),
+            None,
+            false,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -177,6 +257,7 @@ impl Core {
         nssf: Option<&str>,
         chf: Option<&str>,
         smsf: Option<&str>,
+        udsf: bool,
     ) -> Self {
         let mut stops = Vec::new();
         let (l, nrf_root) = listener().await;
@@ -275,8 +356,22 @@ impl Core {
             smsf_state = Some(state.await.unwrap());
         }
 
-        // Wait until the UDR, UDM and AUSF (and PCF, NSSF, CHF, SMSF) are
-        // discoverable.
+        let mut udsf_state = None;
+        if udsf {
+            let (l, _) = listener().await;
+            let config = corus_udsf::Config {
+                nrf: Some(nrf.clone()),
+                ..Default::default()
+            };
+            let (started, state) = oneshot::channel();
+            tokio::spawn(corus_udsf::serve_with(l, config, stopper(&mut stops), move |u| {
+                let _ = started.send(u);
+            }));
+            udsf_state = Some(state.await.unwrap());
+        }
+
+        // Wait until the UDR, UDM and AUSF (and PCF, NSSF, CHF, SMSF, UDSF)
+        // are discoverable.
         let client = NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &nrf_root);
         let mut wanted = vec![
             ("UDR", "UDM", "nudr-dr"),
@@ -295,6 +390,9 @@ impl Core {
         if smsf.is_some() {
             wanted.push(("SMSF", "AMF", "nsmsf-sms"));
         }
+        if udsf {
+            wanted.push(("UDSF", "AMF", "nudsf-dr"));
+        }
         for (target, requester, service) in wanted {
             for _ in 0..100 {
                 if client
@@ -309,8 +407,12 @@ impl Core {
             }
         }
 
+        // The AMF's own NF Instance ID, which a restarted AMF keeps.
         let mut config = Config {
-            nrf: Some(nrf),
+            nrf: Some(NrfConfig {
+                nf_instance_id: Some(uuid::Uuid::new_v4()),
+                ..nrf
+            }),
             ..Default::default()
         };
         config.timers.t3560 = t3560;
@@ -319,12 +421,17 @@ impl Core {
             sst: 1,
             sd: Some("000001".into()),
         });
-        let amf_nrf = config.nrf.clone().unwrap();
+        let amf_nrf = NrfConfig {
+            nf_instance_id: None,
+            ..config.nrf.clone().unwrap()
+        };
+        let amf_nrf_shared = amf_nrf.clone();
         let amf = Amf::new(config).unwrap();
+        let mut amf_stops = Vec::new();
         let (associations, rx) = mpsc::channel(4);
-        tokio::spawn(corus_amf::serve(amf.clone(), rx, stopper(&mut stops)));
+        tokio::spawn(corus_amf::serve(amf.clone(), rx, stopper(&mut amf_stops)));
         let (l, _) = listener().await;
-        tokio::spawn(corus_amf::serve_sbi(amf.clone(), l, stopper(&mut stops)));
+        tokio::spawn(corus_amf::serve_sbi(amf.clone(), l, stopper(&mut amf_stops)));
 
         let (mut smf, mut upf) = (None, None);
         if with_smf {
@@ -367,6 +474,9 @@ impl Core {
             nssf: nssf_state,
             chf: chf_state,
             smsf: smsf_state,
+            udsf: udsf_state,
+            nrf: amf_nrf_shared,
+            amf_stops,
             _stops: stops,
         }
     }
@@ -979,9 +1089,16 @@ impl Ue {
                     self.start_security(algorithms.integrity, algorithms.ciphering);
                 }
                 let keys = self.keys.as_ref().expect("security started");
-                let plain = unprotect(keys, self.dl_count, Direction::Downlink, &p)
-                    .unwrap_or_else(|e| panic!("downlink at COUNT {}: {e}", self.dl_count));
-                self.dl_count += 1;
+                // The COUNT from the sequence number and the next expected
+                // (TS 33.501 §6.4.3.1): an AMF may skip some.
+                let sn = u32::from(p.sequence_number);
+                let mut count = (self.dl_count & !0xff) | sn;
+                if count < self.dl_count {
+                    count += 0x100;
+                }
+                let plain = unprotect(keys, count, Direction::Downlink, &p)
+                    .unwrap_or_else(|e| panic!("downlink at COUNT {count}: {e}"));
+                self.dl_count = count + 1;
                 GmmMessage::decode(&plain).unwrap()
             }
             other => panic!("unexpected {other:?}"),

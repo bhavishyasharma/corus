@@ -30,6 +30,7 @@ pub struct Config {
     pub nssf: NssfConfig,
     pub smsf: SmsfConfig,
     pub eir: EirConfig,
+    pub udsf: UdsfConfig,
     pub security: SecurityConfig,
     pub timers: TimerConfig,
 }
@@ -52,6 +53,7 @@ impl Default for Config {
             nssf: NssfConfig::default(),
             smsf: SmsfConfig::default(),
             eir: EirConfig::default(),
+            udsf: UdsfConfig::default(),
             security: SecurityConfig::default(),
             timers: TimerConfig::default(),
         }
@@ -181,6 +183,15 @@ pub struct EirConfig {
     /// Whether to refuse equipment the 5G-EIR does not know (it answers
     /// ERROR_EQUIPMENT_UNKNOWN). Blacklisted equipment is always refused.
     pub reject_unknown: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UdsfConfig {
+    /// A fixed UDSF apiRoot, where the AMF keeps its UE contexts (TS 23.501
+    /// §5.21.2). If unset, the UDSF is discovered through the NRF; without
+    /// either, UE contexts live only as long as the worker that has them.
+    pub api_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
