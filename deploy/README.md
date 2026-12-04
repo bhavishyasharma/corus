@@ -34,9 +34,10 @@ corus_amf.mf                               the manifest: metadata, a digest of e
 - **Two VNFCs:**
   - the worker, a Deployment, with its own volumes if the NF keeps data
     itself (the CHF's charging records). It has one replica, except for
-    an NF whose VNFD has the scaling aspect `workers` (the 5G-EIR and the
-    SCP, up to 4): the VNFM sets the chart value `workers` to 1 + the
-    scale level;
+    an NF whose VNFD has the scaling aspect `workers` (the 5G-EIR, the SCP
+    and the AMF, up to 4): the VNFM sets the chart value `workers` to 1 +
+    the scale level. Each AMF worker has its own TNL association with each
+    gNB, at its pod's address, which the AMF names to the gNBs;
   - the store, a PostgreSQL StatefulSet with a volume, which holds the
     NF's managed objects and, for the UDR and the UDSF, their data.
 - **External connection points,** which are Services:
@@ -148,10 +149,12 @@ The test passes when all of these hold:
 - a UE attaches through UERANSIM's gNB (N2 to the AMF's Service, N3 on the
   N3 network), gets a PDU session, and pings the data network (the node,
   N6's gateway), which pings it back;
-- the SCP and the 5G-EIR, scaled out to two workers, serve the same managed
-  objects and ID from both, and a change made through one reaches the
-  other; the UE's requests go through both SCP workers; scaled in again,
-  they stay registered with the NRF;
+- the SCP, the 5G-EIR and the AMF, scaled out to two workers, serve the
+  same managed objects and ID from both, and a change made through one
+  reaches the other; the UE's requests go through both SCP workers; the
+  gNB, told of the second AMF worker, has an N2 association with each
+  (with the lab's UERANSIM patch, `lab/ueransim`); scaled in again, they
+  stay registered with the NRF;
 - when the AMF's pod is deleted, the replacement serves the same managed
   objects and ID without the EM;
 - when the store's pod is deleted, the store comes back with its volume.

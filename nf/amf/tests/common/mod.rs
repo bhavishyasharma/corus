@@ -485,7 +485,80 @@ impl Core {
         self.connect_gnb("test-gnb", GNB_ID).await
     }
 
+    /// Make the AMF one of several workers on `store`, at its own N2
+    /// address `n2` ([`corus_amf::workers`]).
+    pub async fn join_workers(&self, store: &corus_mns::Store, n2: std::net::IpAddr) {
+        join(&self.amf, store, n2).await;
+    }
+
+    /// Another worker of the AMF on `store`, with its configuration and NF
+    /// Instance ID, at its own N2 address `n2`.
+    pub async fn another_worker(&mut self, store: &corus_mns::Store, n2: std::net::IpAddr) -> Worker {
+        let amf = Amf::new(self.amf.config.clone()).unwrap();
+        let (associations, rx) = mpsc::channel(4);
+        tokio::spawn(corus_amf::serve(amf.clone(), rx, stopper(&mut self.amf_stops)));
+        let (l, _) = listener().await;
+        tokio::spawn(corus_amf::serve_sbi(amf.clone(), l, stopper(&mut self.amf_stops)));
+        // Its SBI address, once it serves.
+        for _ in 0..100 {
+            if !amf
+                .sbi_api_root()
+                .ends_with(&format!(":{}", amf.config.sbi.bind.port()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        join(&amf, store, n2).await;
+        Worker { amf, associations }
+    }
+
     /// A gNB with its own peer name and gNB ID, as for handover.
+    pub async fn connect_gnb(&self, peer: &str, gnb_id: u32) -> Gnb {
+        let (to_amf, rx) = mpsc::channel(32);
+        let (tx, from_amf) = mpsc::channel(32);
+        self.associations
+            .send(Association {
+                peer: peer.into(),
+                rx,
+                tx,
+            })
+            .await
+            .unwrap();
+        Gnb {
+            to_amf,
+            from_amf,
+            last_rfsp: None,
+            gnb_id,
+        }
+    }
+}
+
+/// Join `amf` to the workers on `store`, and wait until it sees itself.
+async fn join(amf: &Arc<Amf>, store: &corus_mns::Store, n2: std::net::IpAddr) {
+    use corus_amf::workers::{Member, SLOTS, member_info};
+    let me = Member {
+        n2: Some(n2),
+        sbi: Some(amf.sbi_api_root()),
+    };
+    let peers = store.peers(member_info(&me), SLOTS).await;
+    let mut members = peers.members();
+    let slot = peers.slot();
+    amf.join(peers);
+    tokio::time::timeout(Duration::from_secs(5), members.wait_for(|m| m.contains_key(&slot)))
+        .await
+        .expect("the worker joins")
+        .unwrap();
+}
+
+/// Another worker of the AMF ([`Core::another_worker`]).
+pub struct Worker {
+    pub amf: Arc<Amf>,
+    pub associations: mpsc::Sender<Association>,
+}
+
+impl Worker {
+    /// A gNB's TNL association with this worker.
     pub async fn connect_gnb(&self, peer: &str, gnb_id: u32) -> Gnb {
         let (to_amf, rx) = mpsc::channel(32);
         let (tx, from_amf) = mpsc::channel(32);

@@ -74,6 +74,11 @@ pub struct Listen {
     /// The port of each interface (`sbi`, `n2`, …) as the VNFD declares it.
     #[serde(default)]
     pub ports: std::collections::BTreeMap<String, u16>,
+    /// This worker's own address, where it is reached alone rather than
+    /// through a Service (the AMF's TNL association per worker). In a pod,
+    /// the pod's address: [`main`] takes it from `CORUS_WORKER_ADDRESS`.
+    #[serde(default)]
+    pub worker: Option<std::net::IpAddr>,
 }
 
 /// What a hosted NF has besides its managed objects: its bootstrap without
@@ -160,6 +165,14 @@ pub trait Function: Send + Sync + 'static {
     /// Run the NF until `stop` completes.
     fn run(&self, config: Self::Config, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>>;
 
+    /// Run the NF until `stop` completes, as one of the workers on `store`
+    /// ([`crate::peers`]). By default [`Function::run`]: the workers share
+    /// nothing but the managed objects.
+    fn run_on(&self, config: Self::Config, stop: BoxFuture<()>, store: Store) -> BoxFuture<anyhow::Result<()>> {
+        let _ = store;
+        self.run(config, stop)
+    }
+
     /// Whether a running NF can take `new` without a restart. By default
     /// only an unchanged configuration is accepted.
     fn can_update(&self, running: &Self::Config, new: &Self::Config) -> Result<(), MnsError> {
@@ -190,6 +203,8 @@ pub struct Host<F: Function> {
     nf_instance_id: Mutex<Option<Uuid>>,
     running: Mutex<Option<Running<F::Config>>>,
     mns: OnceLock<Weak<Mns>>,
+    /// The NF's store, for what its workers share besides the tree.
+    store: OnceLock<Store>,
 }
 
 impl<F: Function> std::fmt::Debug for Host<F> {
@@ -230,6 +245,7 @@ impl<F: Function> Host<F> {
             nf_instance_id: Mutex::new(None),
             running: Mutex::new(None),
             mns: OnceLock::new(),
+            store: OnceLock::new(),
         }
     }
 
@@ -371,7 +387,8 @@ impl<F: Function> ManagedNf for Host<F> {
                     let stop: BoxFuture<()> = Box::pin(async move {
                         let _ = rx.await;
                     });
-                    let task = self.function.run(config.clone(), stop);
+                    let store = self.store.get().cloned().unwrap_or_else(Store::memory);
+                    let task = self.function.run_on(config.clone(), stop, store);
                     tokio::spawn(async move {
                         if let Err(e) = task.await {
                             tracing::error!(error = %e, "the NF stopped with an error");
@@ -453,6 +470,7 @@ where
     let local = listener.local_addr()?;
     let uri = uri.unwrap_or_else(|| format!("http://{local}{}", crate::BASE_PATH));
     let host = Arc::new(Host::new(function, settings));
+    let _ = host.store.set(store.clone());
     let mns = Mns::start(host.clone(), store, uri.trim_end_matches('/').to_string()).await?;
     let _ = host.mns.set(Arc::downgrade(&mns));
     // A tree loaded from the store started the NF; report its ID too.
@@ -564,7 +582,15 @@ pub async fn main<F: Function>(function: F) -> anyhow::Result<()> {
         _ => return Err(usage()),
     };
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let bootstrap = Bootstrap::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let mut bootstrap = Bootstrap::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    if let Some(address) = std::env::var_os("CORUS_WORKER_ADDRESS") {
+        let address = address.to_string_lossy();
+        bootstrap.listen.worker = Some(
+            address
+                .parse()
+                .with_context(|| format!("CORUS_WORKER_ADDRESS: not an IP address: {address}"))?,
+        );
+    }
     run(function, bootstrap, shutdown_signal()).await
 }
 

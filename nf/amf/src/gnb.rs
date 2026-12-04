@@ -1,22 +1,57 @@
 //! One task per N2 association: NG Setup (TS 38.413 §8.7.1), and routing
 //! UE-associated messages to UE tasks by AMF UE NGAP ID.
 
+use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use corus_ngap::*;
 use tokio::sync::mpsc;
 
 use crate::ngap::{self, cause, read_plmn, read_tac};
+use crate::udsf::Located;
 use crate::ue::{Admitted, PathSwitch, Reconnect, Required, Ue, UeEvent};
-use crate::{Amf, Association, N2Out};
+use crate::{Amf, Association, N2Out, workers};
 
 pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
     let peer = association.peer.clone();
     let mut set_up = false;
     let mut ues: Vec<u64> = Vec::new();
+    // PDUs other workers forward from this gNB ([`crate::workers`]).
+    let (inject, mut injected) = mpsc::channel::<Vec<u8>>(64);
+    let mut members = amf.members();
+    // The other workers' N2 addresses this gNB has been told of.
+    let mut announced: BTreeSet<IpAddr> = BTreeSet::new();
     tracing::info!(%peer, "N2 association up");
 
-    while let Some(octets) = association.rx.recv().await {
+    // A gNB that made NG Setup with another worker connects to this one as
+    // that worker told it: it is set up already, and knows the workers.
+    if let Some(key) = amf.recorded_gnb(&peer).await {
+        tracing::info!(%peer, "N2 association with a gNB set up through another worker");
+        set_up = true;
+        amf.add_gnb(&peer, key, association.tx.clone(), inject.clone());
+        announced = others(&amf);
+    }
+
+    loop {
+        let (octets, forwarded) = tokio::select! {
+            octets = association.rx.recv() => match octets {
+                Some(octets) => (octets, false),
+                None => break,
+            },
+            Some(octets) = injected.recv() => (octets, true),
+            _ = workers::changed(&mut members) => {
+                if set_up {
+                    announce(&amf, &association, &mut announced).await;
+                }
+                continue;
+            }
+        };
+        let link = Link {
+            association: &association,
+            octets: &octets,
+            forwarded,
+        };
         let pdu = match corus_ngap::decode(&octets) {
             Ok(pdu) => pdu,
             Err(e) => {
@@ -38,9 +73,15 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     if set_up {
                         use NGSetupRequestProtocolIEs_EntryValue as Ie;
                         let id = find_ie!(request.protocol_i_es, Ie::Id_GlobalRANNodeID).and_then(ngap::ran_node_key);
-                        amf.add_gnb(&peer, id, association.tx.clone());
+                        amf.add_gnb(&peer, id.clone(), association.tx.clone(), inject.clone());
+                        send(&association.tx, N2Out::non_ue(&response)).await;
+                        // The other workers learn of the gNB before it of them.
+                        amf.record_gnb(&peer, id.as_deref()).await;
+                        announced.clear();
+                        announce(&amf, &association, &mut announced).await;
+                    } else {
+                        send(&association.tx, N2Out::non_ue(&response)).await;
                     }
-                    send(&association.tx, N2Out::non_ue(&response)).await;
                 }
                 _ if !set_up => {
                     tracing::warn!(%peer, "message before NG Setup");
@@ -48,7 +89,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     send(&association.tx, N2Out::non_ue(&pdu)).await;
                 }
                 InitiatingMessageValue::Id_InitialUEMessage(message) => {
-                    if let Some(id) = initial_ue_message(&amf, &association, message).await {
+                    if let Some(id) = initial_ue_message(&amf, &link, message).await {
                         ues.push(id);
                     }
                 }
@@ -58,11 +99,11 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     let id = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID).map(|i| i.0);
                     let nas = find_ie!(ies, Ie::Id_NAS_PDU).map(|n| n.0.clone());
                     if let (Some(id), Some(nas)) = (id, nas) {
-                        route(&amf, &association, id, UeEvent::Uplink(nas)).await;
+                        route(&amf, &link, id, UeEvent::Uplink(nas)).await;
                     }
                 }
                 InitiatingMessageValue::Id_PathSwitchRequest(message) => {
-                    if let Some(id) = path_switch_request(&amf, &association, message).await {
+                    if let Some(id) = path_switch_request(&amf, &link, message).await {
                         ues.push(id);
                     }
                 }
@@ -89,7 +130,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                                 .map(|c| c.0.clone())
                                 .unwrap_or_default(),
                         };
-                        route(&amf, &association, id.0, UeEvent::HandoverRequired(required)).await;
+                        route(&amf, &link, id.0, UeEvent::HandoverRequired(required)).await;
                     }
                 }
                 InitiatingMessageValue::Id_HandoverNotification(message) => {
@@ -97,13 +138,13 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     let ies = &message.protocol_i_es;
                     if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
                         let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location);
-                        route(&amf, &association, id.0, UeEvent::HandoverNotify(tai)).await;
+                        route(&amf, &link, id.0, UeEvent::HandoverNotify(tai)).await;
                     }
                 }
                 InitiatingMessageValue::Id_HandoverCancel(message) => {
                     use HandoverCancelProtocolIEs_EntryValue as Ie;
                     if let Some(id) = find_ie!(message.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
-                        route(&amf, &association, id.0, UeEvent::HandoverCancel).await;
+                        route(&amf, &link, id.0, UeEvent::HandoverCancel).await;
                     }
                 }
                 InitiatingMessageValue::Id_UplinkRANStatusTransfer(message) => {
@@ -113,13 +154,13 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID),
                         find_ie!(ies, Ie::Id_RANStatusTransfer_TransparentContainer),
                     ) {
-                        route(&amf, &association, id.0, UeEvent::RanStatus(container.clone())).await;
+                        route(&amf, &link, id.0, UeEvent::RanStatus(container.clone())).await;
                     }
                 }
                 InitiatingMessageValue::Id_UEContextReleaseRequest(message) => {
                     use UEContextReleaseRequestProtocolIEs_EntryValue as Ie;
                     if let Some(id) = find_ie!(message.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
-                        route(&amf, &association, id.0, UeEvent::ReleaseRequest).await;
+                        route(&amf, &link, id.0, UeEvent::ReleaseRequest).await;
                     }
                 }
                 other => {
@@ -157,7 +198,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                             .unwrap_or_default();
                         route(
                             &amf,
-                            &association,
+                            &link,
                             id.0,
                             UeEvent::InitialContextSetupResponse { setup, failed },
                         )
@@ -192,13 +233,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        route(
-                            &amf,
-                            &association,
-                            id.0,
-                            UeEvent::SessionSetupResponse { setup, failed },
-                        )
-                        .await;
+                        route(&amf, &link, id.0, UeEvent::SessionSetupResponse { setup, failed }).await;
                     }
                 }
                 SuccessfulOutcomeValue::Id_PDUSessionResourceRelease(response) => {
@@ -217,7 +252,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        route(&amf, &association, id.0, UeEvent::SessionReleaseResponse(released)).await;
+                        route(&amf, &link, id.0, UeEvent::SessionReleaseResponse(released)).await;
                     }
                 }
                 SuccessfulOutcomeValue::Id_PDUSessionResourceModify(response) => {
@@ -236,7 +271,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        route(&amf, &association, id.0, UeEvent::SessionModifyResponse(modified)).await;
+                        route(&amf, &link, id.0, UeEvent::SessionModifyResponse(modified)).await;
                     }
                 }
                 SuccessfulOutcomeValue::Id_HandoverResourceAllocation(ack) => {
@@ -262,17 +297,27 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         };
                         // The UE's connection at this (target) gNB.
                         ues.push(id.0);
-                        route(&amf, &association, id.0, UeEvent::HandoverRequestAcknowledge(admitted)).await;
+                        route(&amf, &link, id.0, UeEvent::HandoverRequestAcknowledge(admitted)).await;
                     }
                 }
                 SuccessfulOutcomeValue::Id_UEContextRelease(complete) => {
                     use UEContextReleaseCompleteProtocolIEs_EntryValue as Ie;
                     if let Some(id) = find_ie!(complete.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
-                        route(&amf, &association, id.0, UeEvent::ReleaseComplete).await;
+                        route(&amf, &link, id.0, UeEvent::ReleaseComplete).await;
                     }
                 }
                 SuccessfulOutcomeValue::Id_UEContextModification(_) => {
                     tracing::info!(%peer, "UE context modified");
+                }
+                SuccessfulOutcomeValue::Id_AMFConfigurationUpdate(ack) => {
+                    use AMFConfigurationUpdateAcknowledgeProtocolIEs_EntryValue as Ie;
+                    let ies = &ack.protocol_i_es;
+                    let failed = find_ie!(ies, Ie::Id_AMF_TNLAssociationFailedToSetupList).map_or(0, |l| l.0.len());
+                    if failed > 0 {
+                        tracing::warn!(%peer, failed, "the gNB set up TNL associations with some workers only");
+                    } else {
+                        tracing::info!(%peer, "AMF configuration update acknowledged");
+                    }
                 }
                 _ => tracing::debug!(%peer, "successful outcome not handled"),
             },
@@ -280,17 +325,22 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                 UnsuccessfulOutcomeValue::Id_InitialContextSetup(failure) => {
                     use InitialContextSetupFailureProtocolIEs_EntryValue as Ie;
                     if let Some(id) = find_ie!(failure.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
-                        route(&amf, &association, id.0, UeEvent::InitialContextSetupFailure).await;
+                        route(&amf, &link, id.0, UeEvent::InitialContextSetupFailure).await;
                     }
                 }
                 UnsuccessfulOutcomeValue::Id_HandoverResourceAllocation(failure) => {
                     use HandoverFailureProtocolIEs_EntryValue as Ie;
                     if let Some(id) = find_ie!(failure.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
-                        route(&amf, &association, id.0, UeEvent::HandoverFailure).await;
+                        route(&amf, &link, id.0, UeEvent::HandoverFailure).await;
                     }
                 }
                 UnsuccessfulOutcomeValue::Id_UEContextModification(_) => {
                     tracing::warn!(%peer, "UE context modification failed");
+                }
+                UnsuccessfulOutcomeValue::Id_AMFConfigurationUpdate(failure) => {
+                    use AMFConfigurationUpdateFailureProtocolIEs_EntryValue as Ie;
+                    let cause = find_ie!(failure.protocol_i_es, Ie::Id_Cause);
+                    tracing::warn!(%peer, ?cause, "the gNB refused the AMF's workers' TNL associations");
                 }
                 _ => tracing::debug!(%peer, "unsuccessful outcome not handled"),
             },
@@ -399,8 +449,9 @@ fn returning(amf: &Amf, nas: &[u8], s_tmsi: Option<&FiveG_S_TMSI>) -> Option<Ret
 /// registration update or deregistration to the task of the UE it comes
 /// from: this worker's, or one restored from the UE's context in the UDSF.
 /// Returns the AMF UE NGAP ID.
-async fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: InitialUEMessage) -> Option<u64> {
+async fn initial_ue_message(amf: &Arc<Amf>, link: &Link<'_>, message: InitialUEMessage) -> Option<u64> {
     use InitialUEMessageProtocolIEs_EntryValue as Ie;
+    let association = link.association;
     let ies = &message.protocol_i_es;
     let ran_ue_ngap_id = find_ie!(ies, Ie::Id_RAN_UE_NGAP_ID)?.0;
     let nas = find_ie!(ies, Ie::Id_NAS_PDU)?.0.clone();
@@ -408,7 +459,16 @@ async fn initial_ue_message(amf: &Arc<Amf>, association: &Association, message: 
     let returning = returning(amf, &nas, find_ie!(ies, Ie::Id_FiveG_S_TMSI));
     let known = match returning {
         Some(Returning::Service(tmsi) | Returning::Registered(tmsi)) => {
-            amf.ue_by_tmsi_or_kept(tmsi).await.map(|e| (tmsi, e))
+            match amf.ue_by_tmsi_or_kept(tmsi, link.forwarded).await {
+                Located::Here(e) => Some((tmsi, e)),
+                Located::Elsewhere(slot) => {
+                    if amf.forward_n2(slot, &association.peer, link.octets).await {
+                        return None;
+                    }
+                    amf.ue_by_tmsi_or_kept(tmsi, true).await.here().map(|e| (tmsi, e))
+                }
+                Located::Nowhere => None,
+            }
         }
         None => None,
     };
@@ -474,8 +534,9 @@ fn uli_location(uli: &UserLocationInformation) -> Option<crate::ue::Location> {
 /// Hand a PATH SWITCH REQUEST to the UE it names (by its AMF UE NGAP ID at
 /// the source), which takes this association as its own. A UE this AMF does
 /// not know gets PATH SWITCH REQUEST FAILURE. Returns the AMF UE NGAP ID.
-async fn path_switch_request(amf: &Arc<Amf>, association: &Association, message: PathSwitchRequest) -> Option<u64> {
+async fn path_switch_request(amf: &Arc<Amf>, link: &Link<'_>, message: PathSwitchRequest) -> Option<u64> {
     use PathSwitchRequestProtocolIEs_EntryValue as Ie;
+    let association = link.association;
     let ies = &message.protocol_i_es;
     let ran_ue_ngap_id = find_ie!(ies, Ie::Id_RAN_UE_NGAP_ID)?.0;
     let id = find_ie!(ies, Ie::Id_SourceAMF_UE_NGAP_ID)?.0;
@@ -487,6 +548,9 @@ async fn path_switch_request(amf: &Arc<Amf>, association: &Association, message:
         })
         .unwrap_or_default();
     let Some(ue) = amf.ue(id) else {
+        if forward(amf, link, id).await {
+            return None;
+        }
         tracing::info!(peer = %association.peer, amf_ue_ngap_id = id, "path switch for an unknown UE");
         let psis: Vec<u8> = sessions.iter().map(|(p, _)| *p).collect();
         let pdu = ngap::path_switch_request_failure(id, ran_ue_ngap_id, &psis, cause::unknown_local_ue_ngap_id());
@@ -529,11 +593,58 @@ fn reject_service(amf: &Amf, association: &Association, ran_ue_ngap_id: u32) {
     });
 }
 
-async fn route(amf: &Amf, association: &Association, amf_ue_ngap_id: u64, event: UeEvent) {
+/// A PDU as an association's task handles it.
+struct Link<'a> {
+    association: &'a Association,
+    octets: &'a [u8],
+    /// Another worker forwarded it: it is not forwarded again.
+    forwarded: bool,
+}
+
+/// Forward the PDU to the worker that serves the UE with this AMF UE NGAP
+/// ID, if another; whether it was.
+async fn forward(amf: &Amf, link: &Link<'_>, amf_ue_ngap_id: u64) -> bool {
+    if link.forwarded {
+        return false;
+    }
+    match amf.serves_id_elsewhere(amf_ue_ngap_id) {
+        Some(slot) => amf.forward_n2(slot, &link.association.peer, link.octets).await,
+        None => false,
+    }
+}
+
+/// The other workers' N2 addresses.
+fn others(amf: &Amf) -> BTreeSet<IpAddr> {
+    amf.members()
+        .map(|m| Amf::other_n2s(&m.borrow(), amf.slot()))
+        .unwrap_or_default()
+}
+
+/// Tell the gNB of the workers that came and went since it was last told
+/// (AMF CONFIGURATION UPDATE, TS 38.413 §8.7.3).
+async fn announce(amf: &Amf, association: &Association, announced: &mut BTreeSet<IpAddr>) {
+    let now = others(amf);
+    let add: Vec<IpAddr> = now.difference(announced).copied().collect();
+    let remove: Vec<IpAddr> = announced.difference(&now).copied().collect();
+    if add.is_empty() && remove.is_empty() {
+        return;
+    }
+    tracing::info!(peer = %association.peer, ?add, ?remove, "telling the gNB of the AMF's workers");
+    send(
+        &association.tx,
+        N2Out::non_ue(&ngap::amf_configuration_update(&add, &remove)),
+    )
+    .await;
+    *announced = now;
+}
+
+async fn route(amf: &Amf, link: &Link<'_>, amf_ue_ngap_id: u64, event: UeEvent) {
+    let association = link.association;
     match amf.ue(amf_ue_ngap_id) {
         Some(ue) => {
             let _ = ue.send(event).await;
         }
+        None if forward(amf, link, amf_ue_ngap_id).await => {}
         None => {
             tracing::debug!(amf_ue_ngap_id, "message for an unknown UE");
             if !matches!(event, UeEvent::ReleaseComplete) {

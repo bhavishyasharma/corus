@@ -486,13 +486,46 @@ registered UE's context outlives the worker serving it (TS 23.501 §5.21.2):
 - **Without a UDSF** (none configured or discovered), contexts live in the
   worker, as before.
 
-The AMF still has one worker: each gNB's N2 association ends at one
-worker. Several workers need a TNL association per worker (TS 38.412 §7),
-with the gNB told each worker's address. See Open questions.
+**The AMF's workers** (`corus-amf`, `workers.rs`). Each worker has its
+own TNL association with each gNB (TS 38.412 §7), and serves the UEs
+whose signalling the gNBs send on it. What they share goes through the
+store (`corus-mns`, `peers.rs`), inside the VNF:
+
+- **Slots.** Each worker holds a slot, a number no other live worker
+  holds, as an advisory lock on its own store connection: it goes with a
+  worker that dies. The slot is in the AMF UE NGAP IDs and 5G-TMSIs the
+  worker assigns, so none is assigned twice and a UE-associated message
+  names the worker that serves the UE.
+- **Addresses.** Each worker publishes its own N2 and SBI address: its
+  pod's (`CORUS_WORKER_ADDRESS`, from the downward API). The others see the
+  live workers as they come and go.
+- **Telling the gNBs.** A gNB connects to the N2 Service and makes NG
+  Setup with whichever worker it reaches. That worker records the gNB in
+  the store, then names the other workers in AMF CONFIGURATION UPDATE (AMF
+  TNL Association to Add List, TS 38.413 §8.7.3). The gNB connects to each
+  without NG Setup (TS 38.413 §8.7.1 is once per NG-C interface); a worker
+  that finds the gNB recorded serves it as set up. As workers come and
+  go, every worker sends its gNBs the additions and removals. A gNB may so
+  be told of a worker more than once.
+- **Forwarding.** A message for a UE another worker serves goes to that
+  worker as mail through the store: a UE-associated message, by the slot
+  in its AMF UE NGAP ID; an INITIAL UE MESSAGE, by the worker the UE's
+  context names. That worker handles it as if it came on its own
+  association with the gNB, and answers there, so the gNB binds the UE to
+  it (UE-TNLA-binding, TS 38.412 §7).
+- **SBI requests** about a UE another worker serves are redirected there
+  (307 with its own apiRoot, TS 29.500 §6.10.9). The NF profile keeps the
+  Service's address.
+- **A worker that goes** takes its N2 associations with it. Its UEs'
+  contexts name it, so the worker each comes back to restores it.
+
+N2 on a secondary network would need each worker's address on that
+network; the pod's address is on the cluster network.
 
 **Scaling the workers.** An NF whose workers keep nothing but the managed
-objects and caches (the 5G-EIR, the SCP) declares `max-instances` above 1
-in its package description. Its VNFD then has:
+objects and caches (the 5G-EIR, the SCP), or share the rest (the AMF),
+declares `max-instances` above 1 in its package description. Its VNFD then
+has:
 
 - the worker VDU's `max_number_of_instances` at that number;
 - a `ScalingAspects` policy with the aspect `workers`, one worker a step,
@@ -527,8 +560,9 @@ tree from the store, and a healed store comes back with its volume.
   objects (TS 28.511 §4.3, §4.5).
 - Change of VNF package (TS 28.526 §4.2.8).
 - Without LCM coordination (§8), a removed AMF pod drops its N2
-  connections. Its UEs' contexts stay in the UDSF and are restored when the
-  UEs come back.
+  connections. Its UEs' contexts stay in the UDSF and are restored by the
+  worker each UE comes back to. A UE in CM-CONNECTED on it loses its N2
+  connection.
 
 ### 7. Management-plane access
 
@@ -722,13 +756,14 @@ to do anything a specification does not define.
 
 - NF Sets and replicas: how the AMF Set maps to `ManagedElement`s and VNF
   instances. Needs the TS 28.541 set IOCs.
-- More than one worker for the other NFs: the 5G-EIR and the SCP scale
-  (§6). The AMF's UE contexts are in the UDSF. It still needs a TNL
-  association per worker with each gNB: the AMF names its workers'
-  addresses in AMF CONFIGURATION UPDATE (AMF TNL Association to Add List, TS 38.413),
-  so each worker needs its own reachable N2 address. The others need their
-  sessions or subscriptions shared.
-- AMF state that is not yet kept: event exposure subscriptions, and UE
-  policy N1 message subscriptions.
+- More than one worker for the other NFs: the 5G-EIR, the SCP and the AMF
+  scale (§6). The others need their sessions or subscriptions shared.
+- AMF state that is not yet kept or shared: event exposure subscriptions,
+  and UE policy N1 message subscriptions. Each worker holds those made
+  through it.
+- The AMF's N2 on a secondary network: each worker's address there, for
+  its TNL associations.
+- UEs in CM-CONNECTED on an AMF worker that is scaled in: move them first
+  (AMF-initiated UE-TNLA rebinding, or LCM coordination).
 - The O-RAN texts were read from an unofficial mirror. Check them against
   the official specifications.

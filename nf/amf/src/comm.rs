@@ -19,6 +19,7 @@ use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
 use crate::Amf;
+use crate::udsf::ForSbi;
 use crate::ue::{N1N2, UeEvent};
 
 pub const BASE_PATH: &str = "/namf-comm/v1";
@@ -47,6 +48,7 @@ pub fn router(amf: Arc<Amf>) -> Router {
 async fn n1n2_message_transfer(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
+    uri: Uri,
     Multipart { json: data, parts }: Multipart<Value>,
 ) -> Result<Response, SbiError> {
     // Check the body against its model.
@@ -98,12 +100,16 @@ async fn n1n2_message_transfer(
         SNssai::new(sst as u8, sd)
     });
 
-    let ue = amf.ue_by_supi_or_kept(&ue_context_id).await.ok_or_else(|| {
-        SbiError::new(
-            Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
-            format!("no UE context {ue_context_id}"),
-        )
-    })?;
+    let ue = match amf.ue_for_sbi(&ue_context_id, &uri).await {
+        Some(ForSbi::Ue(ue)) => ue,
+        Some(ForSbi::Redirect(redirect)) => return Ok(redirect),
+        None => {
+            return Err(SbiError::new(
+                Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
+                format!("no UE context {ue_context_id}"),
+            ));
+        }
+    };
     let (reply, reached) = tokio::sync::oneshot::channel();
     let transfer = N1N2 {
         pdu_session_id,

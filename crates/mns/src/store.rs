@@ -96,6 +96,8 @@ impl std::fmt::Debug for Store {
 #[derive(Debug)]
 pub struct Memory {
     stored: Mutex<Option<Stored>>,
+    /// The workers' slots, mail and records ([`crate::peers`]).
+    pub(crate) peers: Mutex<crate::peers::MemoryPeers>,
     /// Bumped on every commit, for other workers on the same store.
     changes: watch::Sender<u64>,
 }
@@ -104,6 +106,7 @@ impl Store {
     pub fn memory() -> Self {
         Store::Memory(Arc::new(Memory {
             stored: Mutex::new(None),
+            peers: Mutex::default(),
             changes: watch::channel(0).0,
         }))
     }
@@ -115,7 +118,7 @@ impl Store {
             StoreConfig::Postgres { url } => {
                 let options: PgConnectOptions = url.parse()?;
                 let pool = PgPoolOptions::new()
-                    .max_connections(2)
+                    .max_connections(4)
                     .connect_with(options.clone())
                     .await?;
                 // Workers starting together would race creating the
@@ -138,6 +141,30 @@ impl Store {
                         subscription TEXT NOT NULL,
                         recipient TEXT NOT NULL,
                         body JSONB NOT NULL
+                    )",
+                    // The workers' slots, mail and records (crate::peers).
+                    "CREATE TABLE IF NOT EXISTS mns_workers (
+                        key TEXT NOT NULL,
+                        slot INT NOT NULL,
+                        info JSONB NOT NULL,
+                        joined_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        PRIMARY KEY (key, slot)
+                    )",
+                    "CREATE TABLE IF NOT EXISTS mns_mail (
+                        id BIGSERIAL PRIMARY KEY,
+                        key TEXT NOT NULL,
+                        slot INT NOT NULL,
+                        body BYTEA NOT NULL,
+                        sent_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )",
+                    "CREATE INDEX IF NOT EXISTS mns_mail_to ON mns_mail (key, slot)",
+                    "CREATE TABLE IF NOT EXISTS mns_records (
+                        key TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        id TEXT NOT NULL,
+                        value JSONB NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        PRIMARY KEY (key, kind, id)
                     )",
                 ] {
                     sqlx::query(ddl).execute(&mut *tx).await?;

@@ -747,6 +747,76 @@ pub fn error_indication(amf_ue_ngap_id: Option<u64>, ran_ue_ngap_id: Option<u32>
     )
 }
 
+/// An IP address as a Transport Layer Address (TS 38.414 §5.1: 32 bits for
+/// IPv4, 128 for IPv6).
+pub fn transport_layer_address(ip: std::net::IpAddr) -> TransportLayerAddress {
+    let octets = match ip {
+        std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+        std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    TransportLayerAddress(BitVec::from_vec(octets))
+}
+
+/// The IP address of a Transport Layer Address, if it holds one.
+pub fn read_transport_layer_address(a: &TransportLayerAddress) -> Option<std::net::IpAddr> {
+    let octets = a.0.clone().into_vec();
+    match a.0.len() {
+        32 => <[u8; 4]>::try_from(octets).ok().map(std::net::IpAddr::from),
+        128 => <[u8; 16]>::try_from(octets).ok().map(std::net::IpAddr::from),
+        _ => None,
+    }
+}
+
+/// AMF CONFIGURATION UPDATE (TS 38.413 §8.7.3) that only changes the AMF's
+/// TNL associations: the NG-RAN node sets one up to each address of `add`,
+/// for UE-associated and non-UE-associated signalling alike and with equal
+/// weight, and releases those to `remove`.
+pub fn amf_configuration_update(add: &[std::net::IpAddr], remove: &[std::net::IpAddr]) -> NGAP_PDU {
+    use AMFConfigurationUpdateProtocolIEs_EntryValue as V;
+    let mut entries = Vec::new();
+    if !add.is_empty() {
+        let items = add
+            .iter()
+            .map(|ip| AMF_TNLAssociationToAddItem {
+                amf_tnl_association_address: CPTransportLayerInformation::EndpointIPAddress(transport_layer_address(
+                    *ip,
+                )),
+                tnl_association_usage: Some(TNLAssociationUsage(TNLAssociationUsage::BOTH)),
+                tnl_address_weight_factor: TNLAddressWeightFactor(1),
+                ie_extensions: None,
+            })
+            .collect();
+        entries.push(AMFConfigurationUpdateProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_AMF_TNL_ASSOCIATION_TO_ADD_LIST),
+            criticality: Criticality(Criticality::REJECT),
+            value: V::Id_AMF_TNLAssociationToAddList(AMF_TNLAssociationToAddList(items)),
+        });
+    }
+    if !remove.is_empty() {
+        let items = remove
+            .iter()
+            .map(|ip| AMF_TNLAssociationToRemoveItem {
+                amf_tnl_association_address: CPTransportLayerInformation::EndpointIPAddress(transport_layer_address(
+                    *ip,
+                )),
+                ie_extensions: None,
+            })
+            .collect();
+        entries.push(AMFConfigurationUpdateProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_AMF_TNL_ASSOCIATION_TO_REMOVE_LIST),
+            criticality: Criticality(Criticality::REJECT),
+            value: V::Id_AMF_TNLAssociationToRemoveList(AMF_TNLAssociationToRemoveList(items)),
+        });
+    }
+    initiating(
+        ID_AMF_CONFIGURATION_UPDATE,
+        Criticality::REJECT,
+        InitiatingMessageValue::Id_AMFConfigurationUpdate(AMFConfigurationUpdate {
+            protocol_i_es: AMFConfigurationUpdateProtocolIEs(entries),
+        }),
+    )
+}
+
 /// Causes the AMF sends (TS 38.413 §9.3.1.2).
 pub mod cause {
     use corus_ngap::*;

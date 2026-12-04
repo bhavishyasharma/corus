@@ -69,10 +69,10 @@ fn every_nf_package_is_valid() {
     }
 }
 
-/// The SCP's workers scale (aspect `workers`, one to four); the AMF's do not.
+/// The SCP's and the AMF's workers scale (aspect `workers`, one to four); the SMF's do not.
 #[test]
 fn workers_scale_where_the_nf_allows() {
-    for (nf, max) in [("scp", 4), ("amf", 1)] {
+    for (nf, max) in [("scp", 4), ("amf", 4), ("smf", 1)] {
         let dir = scratch(&format!("scale-{nf}"));
         let (csar, _) = build_nf(nf, &dir.0, DEFAULT_REGISTRY, false);
         let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();

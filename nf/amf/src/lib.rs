@@ -23,6 +23,7 @@ pub mod ngap;
 pub mod sctp;
 mod udsf;
 pub mod ue;
+pub mod workers;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -90,10 +91,18 @@ pub struct Association {
     pub tx: mpsc::Sender<N2Out>,
 }
 
-/// The AMF's shared state.
-/// A gNB's encoded Global RAN Node ID, if it gave one, and its association.
-type GnbEntry = (Option<Vec<u8>>, mpsc::Sender<N2Out>);
+/// A gNB set up with this worker.
+#[derive(Debug)]
+struct Gnb {
+    /// Its encoded Global RAN Node ID, if it gave one.
+    key: Option<Vec<u8>>,
+    /// Its association with this worker.
+    tx: mpsc::Sender<N2Out>,
+    /// PDUs another worker forwards, as if the gNB sent them here.
+    inject: workers::Injector,
+}
 
+/// The AMF's shared state.
 #[derive(Debug)]
 pub struct Amf {
     pub config: Config,
@@ -110,7 +119,7 @@ pub struct Amf {
     /// The gNBs set up with this AMF, by peer: their Global RAN Node ID
     /// (encoded, see [`ngap::ran_node_key`]), for handover, and their
     /// association, for paging.
-    gnbs: Mutex<HashMap<String, GnbEntry>>,
+    gnbs: Mutex<HashMap<String, Gnb>>,
     /// UE tasks by the 5G-TMSI of their 5G-GUTI, to find a UE that comes
     /// back from CM-IDLE.
     tmsis: Mutex<HashMap<u32, mpsc::Sender<UeEvent>>>,
@@ -126,6 +135,8 @@ pub struct Amf {
     /// Held while a UE is looked up in the UDSF and restored, so that it is
     /// restored once.
     restoring: tokio::sync::Mutex<()>,
+    /// This worker among the AMF's workers, once it joins them.
+    workers: std::sync::OnceLock<workers::Workers>,
 }
 
 /// An authentication started at the AUSF (TS 29.509 §5.2.2.2.2).
@@ -175,6 +186,7 @@ impl Amf {
             gnbs: Mutex::default(),
             udsf_root: udsf::UdsfRoot::default(),
             restoring: tokio::sync::Mutex::new(()),
+            workers: std::sync::OnceLock::new(),
         }))
     }
 
@@ -191,11 +203,11 @@ impl Amf {
         Duration::from_secs(self.config.timers.t3560)
     }
 
-    fn add_gnb(&self, peer: &str, id: Option<Vec<u8>>, tx: mpsc::Sender<N2Out>) {
+    fn add_gnb(&self, peer: &str, key: Option<Vec<u8>>, tx: mpsc::Sender<N2Out>, inject: workers::Injector) {
         self.gnbs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(peer.to_string(), (id, tx));
+            .insert(peer.to_string(), Gnb { key, tx, inject });
     }
 
     /// The association of the gNB with this Global RAN Node ID (encoded).
@@ -204,8 +216,18 @@ impl Amf {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .find(|(key, _)| key.as_deref() == Some(id))
-            .map(|(_, tx)| tx.clone())
+            .find(|g| g.key.as_deref() == Some(id))
+            .map(|g| g.tx.clone())
+    }
+
+    /// Where to hand PDUs from the gNB at `ip` that another worker forwards.
+    fn gnb_injector(&self, ip: std::net::IpAddr) -> Option<workers::Injector> {
+        self.gnbs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(peer, _)| workers::peer_ip(peer) == Some(ip))
+            .map(|(_, g)| g.inject.clone())
     }
 
     fn remove_gnb(&self, peer: &str) {
@@ -223,7 +245,7 @@ impl Amf {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .map(|(_, tx)| tx.clone())
+            .map(|g| g.tx.clone())
             .collect();
         for gnb in &gnbs {
             let _ = gnb.try_send(N2Out {
@@ -234,9 +256,10 @@ impl Amf {
         gnbs.len()
     }
 
-    /// An AMF UE NGAP ID no UE has.
+    /// An AMF UE NGAP ID no UE has: this worker's slot, then a count.
     fn next_id(&self) -> u64 {
-        self.next_amf_ue_ngap_id.fetch_add(1, Ordering::Relaxed)
+        let n = self.next_amf_ue_ngap_id.fetch_add(1, Ordering::Relaxed) & ((1 << workers::ID_SHIFT) - 1);
+        (u64::from(self.slot()) << workers::ID_SHIFT) | n
     }
 
     fn add_ue(&self, events: mpsc::Sender<UeEvent>) -> u64 {
@@ -321,7 +344,7 @@ impl Amf {
         loop {
             let mut octets = [0u8; 4];
             getrandom::fill(&mut octets).expect("randomness");
-            let tmsi = u32::from_be_bytes(octets);
+            let tmsi = self.tmsi_with_slot(u32::from_be_bytes(octets));
             // All ones is reserved (TS 23.003 §2.4).
             if tmsi != u32::MAX && !tmsis.contains_key(&tmsi) {
                 tmsis.insert(tmsi, events);
@@ -461,7 +484,7 @@ impl Amf {
 
     /// This AMF's own SBI apiRoot, for callbacks: where it serves, or else
     /// the configured address.
-    pub(crate) fn sbi_api_root(&self) -> String {
+    pub fn sbi_api_root(&self) -> String {
         let bind = self.sbi_addr.get().copied().unwrap_or(self.config.sbi.bind);
         let ip = match bind.ip() {
             ip if ip.is_unspecified() => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -686,7 +709,17 @@ pub async fn run<F>(config: Config, shutdown: F) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    run_on(config, shutdown, corus_mns::Store::memory()).await
+}
+
+/// [`run`], as one of the AMF's workers on `store` ([`workers`]).
+pub async fn run_on<F>(config: Config, shutdown: F, store: corus_mns::Store) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let amf = Amf::new(config)?;
+    let me = workers::member_info(&workers::Member::of(&amf.config));
+    amf.join(store.peers(me, workers::SLOTS).await);
     #[cfg(target_os = "linux")]
     {
         let (addr, associations) = sctp::listen(amf.config.n2.bind).await?;

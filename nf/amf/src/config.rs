@@ -22,6 +22,12 @@ pub struct Config {
     pub slices: Vec<SliceConfig>,
     pub n2: N2Config,
     pub sbi: SbiConfig,
+    /// This worker's own address, where the gNBs and the AMF's other
+    /// workers reach it alone: each worker has its own TNL association with
+    /// each gNB (TS 38.412 §7), at this address and the N2 port, and serves
+    /// the SBI here too, at the SBI port. In a pod, the pod's address.
+    /// Without it, a worker serves the gNBs that connect to it, and no others.
+    pub worker: Option<std::net::IpAddr>,
     pub nrf: Option<NrfConfig>,
     pub ausf: AusfConfig,
     pub smf: SmfConfig,
@@ -45,6 +51,7 @@ impl Default for Config {
             slices: vec![SliceConfig { sst: 1, sd: None }],
             n2: N2Config::default(),
             sbi: SbiConfig::default(),
+            worker: None,
             nrf: None,
             ausf: AusfConfig::default(),
             smf: SmfConfig::default(),

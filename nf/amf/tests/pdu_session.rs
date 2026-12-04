@@ -1485,3 +1485,103 @@ async fn an_expired_ue_context_deregisters_the_ue() {
     let smf = core.smf.clone().unwrap();
     until("the session released", || smf.session_count() == 0).await;
 }
+
+/// Two workers of one AMF ([`corus_amf::workers`]). A gNB sets up with one
+/// and is told the other's address, and connects to it too. A UE served by
+/// the first is reached through either: the SMF's requests, which the NRF
+/// sends to the second, are redirected to the first; and its SERVICE
+/// REQUEST, on the gNB's association with the second, is forwarded to the
+/// first, which answers on its own association with the gNB.
+#[tokio::test]
+async fn two_workers_serve_one_ue() {
+    let mut core = Core::start_with_udsf().await;
+    let upf = core.upf.take().unwrap();
+    let store = corus_mns::Store::memory();
+    let (n2_a, n2_b): (std::net::IpAddr, std::net::IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+    core.join_workers(&store, n2_a).await;
+    let b = core.another_worker(&store, n2_b).await;
+
+    // NG Setup with the first worker, which then names the second.
+    let mut gnb_a = core.connect_gnb("192.0.2.1:40000", GNB_ID).await;
+    assert!(is_ng_setup_response(&gnb_a.ng_setup("001", "01").await));
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_AMFConfigurationUpdate(update),
+        ..
+    }) = gnb_a.recv().await
+    else {
+        panic!("expected an AMF configuration update")
+    };
+    use AMFConfigurationUpdateProtocolIEs_EntryValue as U;
+    let added = find_ie!(update.protocol_i_es, U::Id_AMF_TNLAssociationToAddList).unwrap();
+    let addresses: Vec<_> = added
+        .0
+        .iter()
+        .map(|i| match &i.amf_tnl_association_address {
+            CPTransportLayerInformation::EndpointIPAddress(a) => corus_amf::ngap::read_transport_layer_address(a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(addresses, [Some(n2_b)]);
+
+    // The gNB connects to the second worker, which serves it without NG Setup.
+    let mut gnb_b = b.connect_gnb("192.0.2.1:40001", GNB_ID).await;
+
+    // A UE through the first worker: its AMF UE NGAP ID carries the
+    // worker's slot, and its context names the worker.
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb_a, &mut ue, &upf).await;
+    until_kept(&core, "the UE context in CM-IDLE", |records| {
+        records.len() == 1 && {
+            let amf = &records[0].1.blocks.iter().find(|bl| bl.id == "amf").unwrap().body;
+            serde_json::from_slice::<serde_json::Value>(amf).unwrap()["connected"] == false
+        }
+    })
+    .await;
+    assert_eq!(b.amf.ue_count(), 0);
+
+    // Downlink data: the SMF's request reaches the first worker, which pages.
+    upf.report_downlink_data().await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_Paging(_),
+        ..
+    }) = gnb_a.recv().await
+    else {
+        panic!("expected paging through the first worker")
+    };
+
+    // The UE answers through the gNB's association with the second worker;
+    // the first answers on its own.
+    let nas = service_request(&mut ue, s_tmsi(&guti), 1);
+    gnb_b.initial_ue_message(RAN_ID + 1, nas).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_InitialContextSetup(ics),
+        ..
+    }) = gnb_a.recv().await
+    else {
+        panic!("expected an initial context setup request from the first worker")
+    };
+    use InitialContextSetupRequestProtocolIEs_EntryValue as C;
+    let id = find_ie!(ics.protocol_i_es, C::Id_AMF_UE_NGAP_ID).unwrap().0;
+    assert_eq!(find_ie!(ics.protocol_i_es, C::Id_RAN_UE_NGAP_ID).unwrap().0, RAN_ID + 1);
+    let accept = ue.read(&find_ie!(ics.protocol_i_es, C::Id_NAS_PDU).unwrap().0);
+    assert_eq!(accept.body, GmmBody::ServiceAccept);
+    gnb_a.initial_context_setup_response(id, RAN_ID + 1).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), gnb_b.from_amf.recv())
+            .await
+            .is_err(),
+        "nothing on the second worker's association"
+    );
+    assert_eq!(b.amf.ue_count(), 0);
+
+    // An uplink message on the second worker's association is forwarded too.
+    let dereg = GmmMessage::new(GmmBody::DeregistrationRequestUeOriginating {
+        deregistration_type: 0x09,
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        mobile_identity: MobileIdentity::Guti(guti),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &dereg);
+    gnb_b.uplink_nas(id, RAN_ID + 1, nas).await;
+    gnb_a.expect_release().await;
+    until_kept(&core, "the UE context deleted", |records| records.is_empty()).await;
+}

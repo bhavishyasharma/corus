@@ -7,6 +7,9 @@ class = "AmfFunction"
 [worker]
 cpu = [100, 2000]          # milli-CPU: requested, limit
 memory-mib = [64, 512]
+# Its workers keep UE contexts in the UDSF, and each has its own TNL
+# association with each gNB (ADR 0006 §6): they scale.
+max-instances = 4
 
 [[interface]]
 name = "n2"

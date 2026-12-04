@@ -12,12 +12,14 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use corus_sbi::{Cause, Json, SbiError};
 use http::StatusCode;
 use serde_json::Value;
 
 use crate::Amf;
+use crate::udsf::ForSbi;
 use crate::ue::{AmPolicyUpdate, UeEvent};
 
 pub fn router(amf: Arc<Amf>) -> Router {
@@ -37,8 +39,9 @@ fn bitrate(rate: &Value) -> Option<u64> {
 async fn am_policy_update(
     State(amf): State<Arc<Amf>>,
     Path(supi): Path<String>,
+    uri: http::Uri,
     Json(update): Json<Value>,
-) -> Result<StatusCode, SbiError> {
+) -> Result<Response, SbiError> {
     if update["resourceUri"].as_str().is_none() {
         return Err(SbiError::new(Cause::MandatoryIeMissing, "PolicyUpdate: no resourceUri")
             .with_invalid_param("/resourceUri", "missing"));
@@ -49,7 +52,10 @@ async fn am_policy_update(
             format!("no UE context {supi}"),
         )
     };
-    let ue = amf.ue_by_supi_or_kept(&supi).await.ok_or_else(not_found)?;
+    let ue = match amf.ue_for_sbi(&supi, &uri).await.ok_or_else(not_found)? {
+        ForSbi::Ue(ue) => ue,
+        ForSbi::Redirect(redirect) => return Ok(redirect),
+    };
     let update = AmPolicyUpdate {
         rfsp: update["rfsp"].as_u64().and_then(|r| u16::try_from(r).ok()),
         ue_ambr: bitrate(&update["ueAmbr"]["uplink"]).zip(bitrate(&update["ueAmbr"]["downlink"])),
@@ -57,7 +63,7 @@ async fn am_policy_update(
     ue.send(UeEvent::AmPolicyUpdate(update))
         .await
         .map_err(|_| not_found())?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// The UDSF's notice that a kept UE context expired: the Record, as

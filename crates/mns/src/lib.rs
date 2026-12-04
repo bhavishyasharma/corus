@@ -15,6 +15,7 @@
 pub mod error;
 pub mod host;
 pub mod ntf;
+pub mod peers;
 pub mod store;
 pub mod tree;
 pub mod validate;

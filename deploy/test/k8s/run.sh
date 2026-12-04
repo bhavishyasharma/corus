@@ -15,13 +15,16 @@
 #     lab's seeds (lab/nrm), rewritten to those addresses.
 # Then every NF reports its NF Instance ID, and each but the NRF and the UPF
 # registers with the NRF (found at its TS 23.003 FQDN) at its SBI Service's
-# address. An NF whose VNFD lets its workers scale (the SCP, the 5G-EIR)
-# is scaled out by one step: both workers serve the same managed objects
-# and NF Instance ID, and a change made through one reaches the other. The
+# address. An NF whose VNFD lets its workers scale (the SCP, the 5G-EIR,
+# the AMF) is scaled out by one step: both workers serve the same managed
+# objects and NF Instance ID, and a change made through one reaches the
+# other. The
 # UPF attaches its XDP programs to its N3 and N6 interfaces,
 # routes uplink to N6's gateway, and sets up a PFCP association with the SMF.
 # With every NF, a UE attaches through UERANSIM's gNB, which is on the N3
-# network and reaches the AMF's N2 Service: it registers, opens a PDU
+# network and reaches the AMF's N2 Service; the AMF worker it sets up with
+# names the other, and the gNB connects to it too (a TNL association per
+# worker, with the lab's UERANSIM patch). The UE registers, opens a PDU
 # session and pings the data network (the node, as N6's gateway), which
 # pings it back through the UPF, its requests to other NFs going through
 # the two SCP workers. Scaled in again, those NFs stay registered.
@@ -416,6 +419,18 @@ POD
   ran_logged() { k -n ran logs ueransim -c "$1" 2>/dev/null | grep "$2" >/dev/null; }
   wait_for "the gNB set up NG with the AMF" ran_logged gnb "NG Setup procedure is successful"
   echo "the gNB is connected to the AMF over N2"
+  if [[ " $SCALED " == *" amf "* ]]; then
+    amf_n2_up() { # every AMF worker has an N2 association with the gNB
+      local n=0 p
+      for p in $(workers amf); do
+        k -n vnf-amf logs "$p" 2>/dev/null | grep "N2 association up" >/dev/null && n=$((n + 1))
+      done
+      [ "$n" = "$(workers amf | wc -l | tr -d ' ')" ]
+    }
+    wait_for "the gNB connected to the AMF worker it was told of" ran_logged gnb "TNL association with AMF\\[[0-9]*\\] at .* is up"
+    wait_for "each AMF worker has an N2 association with the gNB" amf_n2_up
+    echo "the gNB has a TNL association with each AMF worker"
+  fi
   wait_for "the UE registered and has a PDU session" ran_logged ue "TUN interface\[uesimtun0"
   ue_ip=$(k -n ran exec ueransim -c ue -- ip -4 -o addr show uesimtun0 | awk '{ print $4 }' | cut -d/ -f1)
   echo "the UE registered and has $ue_ip"

@@ -86,6 +86,11 @@ impl Kept {
         })
     }
 
+    /// The slot of the worker that saved it, which serves the UE.
+    pub(crate) fn worker(&self) -> Option<u16> {
+        self.amf["worker"].as_u64().and_then(|w| u16::try_from(w).ok())
+    }
+
     pub(crate) fn supi(&self) -> Option<&str> {
         self.ue_context["supi"].as_str()
     }
@@ -267,6 +272,7 @@ impl Ue {
         let mut amf = json!({
             "guti": hex::encode(guti_octets),
             "connected": connected,
+            "worker": self.amf.slot(),
             "smsRequested": self.sms_requested,
             "n1Pending": self.n1_pending.iter().map(|(t, m)| json!([t, hex::encode(m)])).collect::<Vec<_>>(),
         });

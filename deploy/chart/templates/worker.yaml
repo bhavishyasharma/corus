@@ -3,8 +3,9 @@
 # §6). They share the store, so committed changes reach every worker; an NF
 # whose VNFD allows more than one worker (nf.maxWorkers) keeps no other
 # state in them, and is scaled by `workers`. One that keeps runtime state in
-# its worker (the AMF's UE contexts) has one, and Recreate keeps a second
-# from running even during an upgrade.
+# its worker has one, and Recreate keeps a second from running even during
+# an upgrade. Each worker knows its own address (CORUS_WORKER_ADDRESS), where
+# it is reached alone: the AMF's TNL association per worker.
 {{- if or (lt (int .Values.workers) 1) (gt (int .Values.workers) (int .Values.nf.maxWorkers)) }}
 {{- fail (printf "workers: %v, but the VNFD allows 1 to %v" .Values.workers .Values.nf.maxWorkers) }}
 {{- end }}
@@ -73,6 +74,10 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
+            - name: CORUS_WORKER_ADDRESS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             {{- range .Values.nf.interfaces }}
             - name: {{ .name }}

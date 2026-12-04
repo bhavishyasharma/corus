@@ -5,3 +5,6 @@ Each package version lists what changed in the package's constituents.
 0.1.0
 - First package: the VNFD (SOL 001 V5.4.1), the Helm chart of the AMF
   workers and the store (PostgreSQL 17), the corus-amf image.
+- The workers scale: aspect "workers", one to four workers (chart value
+  `workers`). Each worker tells the gNBs its own address (its pod's), so
+  that each gNB has a TNL association with every worker.
