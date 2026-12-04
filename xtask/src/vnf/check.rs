@@ -10,6 +10,8 @@
 //!   its signature in the package;
 //! - the VNFD against the SOL 001 types it imports, and its identity
 //!   against the manifest's;
+//! - that its scaling policies agree with its VDUs' instance limits (SOL 001
+//!   §6.10.6–6.10.8: initial delta plus every step at most the maximum);
 //! - that the Helm chart references the images the VNFD declares.
 //!
 //! External artifacts are not fetched: their signatures are present but
@@ -66,6 +68,158 @@ fn str_of<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
         at = at.get(*p)?;
     }
     at.as_str()
+}
+
+/// The VNFD's policies by name: (type, definition).
+fn policies(vnfd: &Value) -> Vec<(String, &Value, &Value)> {
+    vnfd.get("topology_template")
+        .and_then(|t| t.get("policies"))
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_mapping)
+        .flatten()
+        .filter_map(|(name, def)| Some((name.as_str()?.to_string(), def.get("type")?, def)))
+        .collect()
+}
+
+fn int(v: Option<&Value>) -> Option<u64> {
+    v.and_then(Value::as_u64)
+}
+
+/// Horizontal scaling: for each VDU a VduScalingAspectDeltas targets, its
+/// initial delta plus the deltas of every step of the aspect equals its
+/// vdu_profile's max_number_of_instances, and its initial delta is at least
+/// its min; instantiation levels stay within each aspect's levels.
+fn check_scaling(vnfd: &Value, problems: &mut Vec<String>) {
+    let policies = policies(vnfd);
+    let of = |ty: &'static str| {
+        policies
+            .iter()
+            .filter(move |(_, t, _)| t.as_str() == Some(ty))
+            .map(|(n, _, d)| (n.as_str(), *d))
+    };
+    let mut aspects = BTreeMap::new();
+    for (_, def) in of("tosca.policies.nfv.ScalingAspects") {
+        for (id, a) in def
+            .get("properties")
+            .and_then(|p| p.get("aspects"))
+            .and_then(Value::as_mapping)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = id.as_str() {
+                aspects.insert(id.to_string(), a);
+            }
+        }
+    }
+    let targets = |def: &Value| -> Vec<String> {
+        def.get("targets")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect()
+    };
+    let mut initial = BTreeMap::new();
+    for (_, def) in of("tosca.policies.nfv.VduInitialDelta") {
+        let n = int(def
+            .get("properties")
+            .and_then(|p| p.get("initial_delta"))
+            .and_then(|d| d.get("number_of_instances")));
+        for t in targets(def) {
+            initial.insert(t, n.unwrap_or(0));
+        }
+    }
+    let nodes = vnfd.get("topology_template").and_then(|t| t.get("node_templates"));
+    for (name, def) in of("tosca.policies.nfv.VduScalingAspectDeltas") {
+        let props = def.get("properties");
+        let Some(aspect_id) = props.and_then(|p| p.get("aspect")).and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(aspect) = aspects.get(aspect_id) else {
+            problems.push(format!("VNFD: {name}: no scaling aspect {aspect_id}"));
+            continue;
+        };
+        let levels = int(aspect.get("max_scale_level")).unwrap_or(0);
+        let steps: Vec<&str> = aspect
+            .get("step_deltas")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        // One delta for every step, or the one delta repeated (IFA 011
+        // §7.1.10.2: uniform deltas).
+        if !(steps.len() as u64 == levels || steps.len() == 1) {
+            problems.push(format!(
+                "VNFD: aspect {aspect_id}: {} step deltas for {levels} levels",
+                steps.len()
+            ));
+            continue;
+        }
+        let delta = |id: &str| {
+            int(props
+                .and_then(|p| p.get("deltas"))
+                .and_then(|d| d.get(id))
+                .and_then(|d| d.get("number_of_instances")))
+        };
+        let mut added = 0;
+        for level in 0..levels as usize {
+            let id = steps.get(level).or(steps.first()).copied().unwrap_or_default();
+            match delta(id) {
+                Some(n) => added += n,
+                None => problems.push(format!("VNFD: {name}: no delta {id}")),
+            }
+        }
+        for vdu in targets(def) {
+            let profile = nodes
+                .and_then(|n| n.get(vdu.as_str()))
+                .and_then(|n| n.get("properties"))
+                .and_then(|p| p.get("vdu_profile"));
+            let (min, max) = (
+                int(profile.and_then(|p| p.get("min_number_of_instances"))),
+                int(profile.and_then(|p| p.get("max_number_of_instances"))),
+            );
+            let Some(first) = initial.get(&vdu) else {
+                problems.push(format!("VNFD: {vdu} scales but has no VduInitialDelta"));
+                continue;
+            };
+            if Some(first + added) != max {
+                problems.push(format!(
+                    "VNFD: {vdu}: {first} initial and {added} by aspect {aspect_id} make {}, \
+                     but its max_number_of_instances is {max:?}",
+                    first + added
+                ));
+            }
+            if min.is_some_and(|m| *first < m) {
+                problems.push(format!(
+                    "VNFD: {vdu}: initial delta {first} below min_number_of_instances"
+                ));
+            }
+        }
+    }
+    for (name, def) in of("tosca.policies.nfv.InstantiationLevels") {
+        for (level, l) in def
+            .get("properties")
+            .and_then(|p| p.get("levels"))
+            .and_then(Value::as_mapping)
+            .into_iter()
+            .flatten()
+        {
+            for (aspect_id, info) in l.get("scale_info").and_then(Value::as_mapping).into_iter().flatten() {
+                let aspect_id = aspect_id.as_str().unwrap_or("?");
+                let max = aspects.get(aspect_id).and_then(|a| int(a.get("max_scale_level")));
+                let at = int(info.get("scale_level"));
+                if max.is_none() || at > max {
+                    problems.push(format!(
+                        "VNFD: {name}: level {}: aspect {aspect_id} at {at:?} beyond its levels {max:?}",
+                        level.as_str().unwrap_or("?")
+                    ));
+                }
+            }
+        }
+    }
 }
 
 /// Check the package at `path`; `trust` is the root the provider's
@@ -212,6 +366,7 @@ fn check(
     let open = |p: &str| -> anyhow::Result<String> { text(p) };
     let (types, vnfd) = tosca::Types::load(entry, &open)?;
     problems.extend(types.check(&vnfd).0.into_iter().map(|p| format!("VNFD: {p}")));
+    check_scaling(&vnfd, problems);
     let vnf_type = vnfd
         .get("node_types")
         .and_then(Value::as_mapping)
@@ -348,5 +503,54 @@ mod tests {
     fn resolves_relative_paths() {
         assert_eq!(super::resolve("Definitions", "../Artifacts/a.tgz"), "Artifacts/a.tgz");
         assert_eq!(super::resolve("", "Artifacts/./a.tgz"), "Artifacts/a.tgz");
+    }
+
+    const SCALING: &str = "
+topology_template:
+  node_templates:
+    w:
+      properties:
+        vdu_profile: { min_number_of_instances: 1, max_number_of_instances: MAX }
+  policies:
+    - aspects:
+        type: tosca.policies.nfv.ScalingAspects
+        properties:
+          aspects:
+            workers: { name: workers, description: w, max_scale_level: 3, step_deltas: [ one ] }
+    - w_initial:
+        type: tosca.policies.nfv.VduInitialDelta
+        properties: { initial_delta: { number_of_instances: 1 } }
+        targets: [ w ]
+    - w_deltas:
+        type: tosca.policies.nfv.VduScalingAspectDeltas
+        properties: { aspect: workers, deltas: { one: { number_of_instances: 1 } } }
+        targets: [ w ]
+    - levels:
+        type: tosca.policies.nfv.InstantiationLevels
+        properties:
+          levels: { default: { description: d, scale_info: { workers: { scale_level: LEVEL } } } }
+          default_level: default
+";
+
+    fn scaling(max: u32, level: u32) -> Vec<String> {
+        let vnfd = SCALING
+            .replace("MAX", &max.to_string())
+            .replace("LEVEL", &level.to_string());
+        let mut problems = Vec::new();
+        super::check_scaling(&serde_norway::from_str(&vnfd).unwrap(), &mut problems);
+        problems
+    }
+
+    #[test]
+    fn scaling_agrees_with_the_vdu_profile() {
+        assert_eq!(scaling(4, 0), Vec::<String>::new());
+        assert_eq!(
+            scaling(2, 3),
+            ["VNFD: w: 1 initial and 3 by aspect workers make 4, but its max_number_of_instances is Some(2)"]
+        );
+        assert_eq!(
+            scaling(4, 5),
+            ["VNFD: levels: level default: aspect workers at Some(5) beyond its levels Some(3)"]
+        );
     }
 }

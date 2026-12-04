@@ -69,6 +69,23 @@ fn every_nf_package_is_valid() {
     }
 }
 
+/// The SCP's workers scale (aspect `workers`, one to four); the AMF's do not.
+#[test]
+fn workers_scale_where_the_nf_allows() {
+    for (nf, max) in [("scp", 4), ("amf", 1)] {
+        let dir = scratch(&format!("scale-{nf}"));
+        let (csar, _) = build_nf(nf, &dir.0, DEFAULT_REGISTRY, false);
+        let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
+        let vnfd = String::from_utf8(files[&format!("Definitions/corus_{nf}.yaml")].clone()).unwrap();
+        assert!(vnfd.contains(&format!("max_number_of_instances: {max}\n")), "{vnfd}");
+        assert_eq!(vnfd.contains("tosca.policies.nfv.ScalingAspects"), max > 1, "{nf}");
+        let chart = csar::read_chart(&files[&format!("Artifacts/Charts/corus-{nf}-0.1.0.tgz")]).unwrap();
+        let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
+        assert!(values.contains(&format!("  maxWorkers: {max}\n")), "{values}");
+        assert!(values.contains("\nworkers: 1\n"), "{values}");
+    }
+}
+
 #[test]
 fn the_amf_package_is_valid() {
     let dir = scratch("external");

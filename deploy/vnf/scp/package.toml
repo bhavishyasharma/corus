@@ -7,6 +7,8 @@ class = "ScpFunction"
 [worker]
 cpu = [100, 2000]          # milli-CPU: requested, limit
 memory-mib = [64, 512]
+# Its workers keep only a discovery cache: they scale.
+max-instances = 4
 
 [[interface]]
 name = "sbi"

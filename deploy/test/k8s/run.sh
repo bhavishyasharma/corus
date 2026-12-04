@@ -15,12 +15,16 @@
 #     lab's seeds (lab/nrm), rewritten to those addresses.
 # Then every NF reports its NF Instance ID, and each but the NRF and the UPF
 # registers with the NRF (found at its TS 23.003 FQDN) at its SBI Service's
-# address. The UPF attaches its XDP programs to its N3 and N6 interfaces,
+# address. An NF whose VNFD lets its workers scale (the SCP, the 5G-EIR)
+# is scaled out by one step: both workers serve the same managed objects
+# and NF Instance ID, and a change made through one reaches the other. The
+# UPF attaches its XDP programs to its N3 and N6 interfaces,
 # routes uplink to N6's gateway, and sets up a PFCP association with the SMF.
 # With every NF, a UE attaches through UERANSIM's gNB, which is on the N3
 # network and reaches the AMF's N2 Service: it registers, opens a PDU
 # session and pings the data network (the node, as N6's gateway), which
-# pings it back through the UPF.
+# pings it back through the UPF, its requests to other NFs going through
+# the two SCP workers. Scaled in again, those NFs stay registered.
 # The AMF's pod and then its store's are deleted: it comes back with the
 # same managed objects and NF Instance ID, without the EM.
 #
@@ -293,6 +297,55 @@ for nf in $NFS; do
   fi
 done
 
+# NFs whose workers scale: their chart's nf.maxWorkers is above 1.
+SCALED=""
+for nf in $NFS; do
+  tgz=$(ls "$WORK/$nf"/Artifacts/Charts/*.tgz)
+  vfile=$(tar -tzf "$tgz" | awk '/^[^\/]*\/values\.yaml$/ && !n++')
+  max=$(tar -xzOf "$tgz" "$vfile" | sed -n 's/^  maxWorkers: //p')
+  if [ "${max:-1}" -gt 1 ]; then SCALED="$SCALED $nf"; fi
+done
+scale() { # <nf> <workers>: the VNFM's ScaleVnf, to this many workers
+  "$HELM" upgrade "$1" "$WORK/$1"/Artifacts/Charts/*.tgz -n "vnf-$1" --reuse-values --set workers="$2" >/dev/null
+  k -n "vnf-$1" rollout status "deploy/corus-$1" --timeout 3m >/dev/null || fail "corus-$1 did not scale to $2"
+  # Scaling restarts no worker; the MnS's port-forward may have been to one
+  # that scale-in stopped.
+  forward "vnf-$1" "corus-$1-mns" "$(port "$1")" 8080
+}
+workers() { k -n "vnf-$1" get pods -l "app.kubernetes.io/component=$1" -o name; }
+worker_me() { # <nf> <pod> <query>: GET the ManagedElement from one worker's MnS, through the API server
+  k get --raw "/api/v1/namespaces/vnf-$1/pods/${2#pod/}:8080/proxy/ProvMnS/v19/ManagedElement=$(jq -r .id "$WORK/$1.json")?$3" 2>/dev/null
+}
+workers_report() { # <nf> <id> <n>: n workers, each reporting this NF Instance ID
+  local n=0 p
+  for p in $(workers "$1"); do
+    [ "$(worker_me "$1" "$p" scopeType=BASE_ALL | jq -r '[.. | .nfInstanceID? // empty][0] // empty')" = "$2" ] && n=$((n + 1))
+  done
+  [ "$n" = "$3" ] && [ "$(workers "$1" | wc -l | tr -d ' ')" = "$3" ]
+}
+workers_show() { # <nf> <text> <n>: n workers have it in their ManagedElement
+  local n=0 p
+  for p in $(workers "$1"); do
+    worker_me "$1" "$p" scopeType=BASE_ONLY | grep -F "$2" >/dev/null && n=$((n + 1))
+  done
+  [ "$n" = "$3" ]
+}
+if [ -n "$SCALED" ]; then
+  step "VNFM: scale out by one step of the aspect \"workers\":$SCALED"
+  for nf in $SCALED; do
+    id=$(instance_id "$nf")
+    first=$(workers "$nf")
+    scale "$nf" 2
+    workers "$nf" | grep -xF "$first" >/dev/null || fail "scaling $nf out restarted its worker"
+    wait_for "both $nf workers serve nfInstanceID $id" workers_report "$nf" "$id" 2
+    curl -sf -X PATCH -H 'Content-Type: application/merge-patch+json' \
+      -d '{"attributes":{"userLabel":"scaled out"}}' "$(mns "$nf")/ManagedElement=$(jq -r .id "$WORK/$nf.json")" -o /dev/null \
+      || fail "changing $nf's ManagedElement"
+    wait_for "a change reaches both $nf workers" workers_show "$nf" "scaled out" 2
+    echo "$nf: 2 workers serving $id; a change made through one reached both"
+  done
+fi
+
 logged() { # <nf> <text>: the NF's worker logged it
   k -n "vnf-$1" logs "deploy/corus-$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep "$2" >/dev/null
 }
@@ -371,6 +424,18 @@ POD
   vm ping -c 3 -W 2 "$ue_ip" | tail -2
   vm ping -c 3 -W 2 "$ue_ip" >/dev/null || fail "the data network could not ping the UE"
   echo "the UE and the data network ping each other through the UPF"
+fi
+
+if [ -n "$SCALED" ]; then
+  step "VNFM: scale in to one worker:$SCALED"
+  for nf in $SCALED; do
+    id=$(instance_id "$nf")
+    scale "$nf" 1
+    wait_for "one $nf worker left, serving $id" workers_report "$nf" "$id" 1
+    # The stopped worker left the NRF registration to the one still serving.
+    registered "$nf" "$id" || fail "$nf deregistered when a worker stopped"
+    echo "$nf: one worker, still registered as $id"
+  done
 fi
 
 has amf || { printf '\nPASS\n'; exit 0; }

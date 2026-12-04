@@ -91,6 +91,15 @@ pub struct Resources {
     pub cpu: [u32; 2],
     /// Requested and limit, in MiB.
     pub memory_mib: [u32; 2],
+    /// How many workers may serve at once (ADR 0006 §6): above 1 only for
+    /// an NF that keeps no runtime state its workers would have to share.
+    /// The VNFD then has the scaling aspect `workers`, one worker a step.
+    #[serde(default = "one")]
+    pub max_instances: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +175,16 @@ impl Spec {
         for v in &spec.volume {
             ensure!(is_name(&v.name) && v.path.starts_with('/'), "volume {:?}", v.name);
         }
+        ensure!(
+            spec.worker.max_instances >= 1,
+            "worker.max-instances must be at least 1"
+        );
+        // A volume per worker would be one per instance; none of the NFs
+        // that scale has one.
+        ensure!(
+            spec.worker.max_instances == 1 || spec.volume.is_empty(),
+            "a worker with volumes has one instance"
+        );
         for n in &spec.network {
             ensure!(
                 is_name(&n.name) && n.name != "mns" && !spec.interface.iter().any(|i| i.name == n.name),
@@ -187,6 +206,17 @@ impl Spec {
             );
         }
         Ok(spec)
+    }
+
+    fn scales(&self) -> bool {
+        self.worker.max_instances > 1
+    }
+
+    fn flavour(&self, nf: &str) -> String {
+        match self.worker.max_instances {
+            1 => format!("One {nf} worker and its store"),
+            n => format!("One to {n} {nf} workers and their store"),
+        }
     }
 
     /// The interfaces with the MnS last.
@@ -250,6 +280,7 @@ impl Spec {
                 format!("[ {} ]", items.join(", "))
             }
         };
+        out.push_str(&format!("  maxWorkers: {}\n", self.worker.max_instances));
         out.push_str(&format!(
             "  networks: {}\n  capabilities: {}\n  sysctls:",
             list(self.network.iter().map(|n| n.name.clone()).collect()),
@@ -264,7 +295,10 @@ impl Spec {
             }
         }
         out.push_str(&format!(
-            "\n# The NF's image: its full reference, pinned by digest in a package.\n\
+            "\n# The worker VDU's number of instances, which the VNFM sets from the\n\
+             # scale level of the VNFD's aspect \"workers\" (1 + the level), up to {max}.\n\
+             workers: 1\n\n\
+             # The NF's image: its full reference, pinned by digest in a package.\n\
              image: {image}\nlogLevel: info\n# As the VNFD's Vdu.OsContainer requests.\nresources:\n  \
              requests: {{ cpu: {}m, memory: {}Mi }}\n  limits: {{ cpu: {}m, memory: {}Mi }}\n\n\
              store:\n  image: {store_image}\n  # As the VNFD's Vdu.VirtualBlockStorage.\n  storage: {}Gi\n  \
@@ -282,6 +316,7 @@ impl Spec {
             self.store.memory_mib[1],
             image = q(image),
             store_image = q(store_image),
+            max = self.worker.max_instances,
         ));
         for (name, ..) in self.cps() {
             out.push_str(&format!("  {name}:\n    type: ClusterIP\n    annotations: {{}}\n"));
@@ -350,9 +385,10 @@ impl Spec {
             "      vnfm_info:\n        type: list\n        entry_schema:\n          type: string\n        \
              constraints: [ equal: {vnfm} ]\n        default: {vnfm}\n      flavour_id:\n        type: string\n        \
              constraints: [ valid_values: [ default ] ]\n        default: default\n      flavour_description:\n        \
-             type: string\n        default: \"One {nf} worker and its store\"\n    requirements:\n      \
+             type: string\n        default: {flavour}\n    requirements:\n      \
              # The VNF's external connection points (VirtualCps, i.e. Kubernetes\n      \
-             # Services), connected to NS virtual links by the NSD.\n"
+             # Services), connected to NS virtual links by the NSD.\n",
+            flavour = q(&self.flavour(nf)),
         ));
         let cps = self.cps();
         let external: Vec<&str> = cps
@@ -375,17 +411,16 @@ impl Spec {
         out.push_str(&format!(
             "\n  node_templates:\n    VNF:\n      type: {node_type}\n      properties:\n        \
              product_info_name: {product}\n        product_info_description: {info}\n        \
-             flavour_description: \"One {nf} worker and its store\"\n\n    \
+             flavour_description: {flavour}\n\n    \
              # The MCIOP: one Helm chart deploying both VNFCs (SOL 018 §7).\n    \
              mciop:\n      type: tosca.nodes.nfv.Mciop\n      requirements:\n        - associatedVdu: {nf}\n        \
              - associatedVdu: store\n      artifacts:\n        helm_chart:\n          \
              description: Helm chart of the {nf} workers and the store\n          type: tosca.artifacts.nfv.HelmChart\n          \
              file: {chart}\n\n    \
-             # The {nf} workers: stateless (ADR 0006 §6). One instance until committed\n    \
-             # changes propagate between workers.\n    \
+             # The {nf} workers: stateless (ADR 0006 §6). {workers}\n    \
              {nf}:\n      type: tosca.nodes.nfv.Vdu.OsContainerDeployableUnit\n      properties:\n        name: {nf}\n        \
              description: {wdesc}\n        vdu_profile:\n          min_number_of_instances: 1\n          \
-             max_number_of_instances: 1\n        mcio_identification_data:\n          name: corus-{nf}\n          \
+             max_number_of_instances: {max}\n        mcio_identification_data:\n          name: corus-{nf}\n          \
              type: Deployment\n      requirements:\n        - container: {nf}_container\n",
             product = q(&self.product_name),
             info = q(&format!(
@@ -395,6 +430,13 @@ impl Spec {
             )),
             chart = q(&ids.chart_file),
             wdesc = q(&format!("{} worker", self.product_name)),
+            flavour = q(&self.flavour(nf)),
+            max = self.worker.max_instances,
+            workers = if self.scales() {
+                "They share the store; scaled by the\n    # aspect \"workers\"."
+            } else {
+                "One instance: the NF keeps runtime state\n    # in its worker."
+            },
         ));
         for v in &self.volume {
             out.push_str(&format!(
@@ -470,10 +512,31 @@ impl Spec {
                 order = i + 1,
             ));
         }
+        out.push_str("  policies:\n");
+        if self.scales() {
+            out.push_str(&format!(
+                "    # Horizontal scaling (IFA 011 §7.1.10): a step is one more {nf} worker.\n    \
+                 - scaling_aspects:\n        type: tosca.policies.nfv.ScalingAspects\n        properties:\n          \
+                 aspects:\n            workers:\n              name: workers\n              \
+                 description: {nf} workers, sharing the store\n              max_scale_level: {levels}\n              \
+                 step_deltas: [ one_worker ]\n\n    \
+                 - {nf}_initial_delta:\n        type: tosca.policies.nfv.VduInitialDelta\n        properties:\n          \
+                 initial_delta:\n            number_of_instances: 1\n        targets: [ {nf} ]\n\n    \
+                 - {nf}_scaling_aspect_deltas:\n        type: tosca.policies.nfv.VduScalingAspectDeltas\n        \
+                 properties:\n          aspect: workers\n          deltas:\n            one_worker:\n              \
+                 number_of_instances: 1\n        targets: [ {nf} ]\n\n",
+                levels = self.worker.max_instances - 1,
+            ));
+        }
         out.push_str(&format!(
-            "  policies:\n    - instantiation_levels:\n        type: tosca.policies.nfv.InstantiationLevels\n        \
-             properties:\n          levels:\n            default:\n              description: One {nf} worker and its store\n          \
-             default_level: default\n\n"
+            "    - instantiation_levels:\n        type: tosca.policies.nfv.InstantiationLevels\n        \
+             properties:\n          levels:\n            default:\n              description: One {nf} worker and its store\n{scale}          \
+             default_level: default\n\n",
+            scale = if self.scales() {
+                "              scale_info:\n                workers:\n                  scale_level: 0\n"
+            } else {
+                ""
+            },
         ));
         for vdu in [nf, "store"] {
             out.push_str(&format!(
@@ -521,6 +584,14 @@ impl Spec {
              3. After the corus-{nf} pod is deleted, its replacement serves with the same\n   \
              managed objects, without the EM doing anything.\n"
         ));
+        if self.scales() {
+            out.push_str(&format!(
+                "4. Scaled out (aspect \"workers\", up to {max} workers), every worker serves\n   \
+                 the same managed objects and nfInstanceID; a change made through one\n   \
+                 reaches the others. Scaled in, the NF stays registered with the NRF.\n",
+                max = self.worker.max_instances,
+            ));
+        }
         out
     }
 }

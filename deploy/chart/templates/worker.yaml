@@ -1,8 +1,13 @@
 {{- $name := include "nf.name" . -}}
 # The NF's workers: stateless but for the VDU's volumes, if any (ADR 0006
-# §6). One replica: committed changes propagate between workers, but
-# NFs keep runtime state (the AMF's UE contexts) in their worker until it is
-# shared. Recreate keeps two from running at once.
+# §6). They share the store, so committed changes reach every worker; an NF
+# whose VNFD allows more than one worker (nf.maxWorkers) keeps no other
+# state in them, and is scaled by `workers`. One that keeps runtime state in
+# its worker (the AMF's UE contexts) has one, and Recreate keeps a second
+# from running even during an upgrade.
+{{- if or (lt (int .Values.workers) 1) (gt (int .Values.workers) (int .Values.nf.maxWorkers)) }}
+{{- fail (printf "workers: %v, but the VNFD allows 1 to %v" .Values.workers .Values.nf.maxWorkers) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,9 +16,9 @@ metadata:
     {{- include "nf.labels" . | nindent 4 }}
     {{- include "nf.selector.worker" . | nindent 4 }}
 spec:
-  replicas: 1
+  replicas: {{ .Values.workers }}
   strategy:
-    type: Recreate
+    type: {{ if gt (int .Values.nf.maxWorkers) 1 }}RollingUpdate{{ else }}Recreate{{ end }}
   selector:
     matchLabels:
       {{- include "nf.selector.worker" . | nindent 6 }}
@@ -23,7 +28,11 @@ spec:
         {{- include "nf.labels" . | nindent 8 }}
         {{- include "nf.selector.worker" . | nindent 8 }}
       annotations:
-        corus/bootstrap: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+        # Restart the workers when their bootstrap changes: it is made from
+        # these and the store's password, which never changes (a hash of the
+        # rendered Secret would differ between install and upgrade, and
+        # restart every worker when the VNFM only scales).
+        corus/bootstrap: {{ dict "chart" .Chart.Version "nf" .Values.nf "settings" .Values.settings "namespace" .Release.Namespace | toJson | sha256sum }}
         {{- if .Values.nf.networks }}
         # SOL 018 table 6.2.2.1-3 writes "k8s.cni.cncf.io/networks"; the
         # Network Plumbing Working Group's specification, which Multus

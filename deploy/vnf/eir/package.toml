@@ -7,6 +7,8 @@ class = "NgeirFunction"
 [worker]
 cpu = [100, 2000]          # milli-CPU: requested, limit
 memory-mib = [64, 512]
+# Its workers keep only the configuration: they scale.
+max-instances = 4
 
 [[interface]]
 name = "sbi"

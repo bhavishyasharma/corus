@@ -161,8 +161,10 @@ The VNFD declares:
   `deploy/vnf/<nf>/package.toml`. The xtask generates both the VNFD and the
   values of one shared chart from that description, so they cannot
   disagree:
-  - a worker VDU, a Deployment of one replica, with the NF's own volumes
-    if it keeps data itself (the CHF's charging records);
+  - a worker VDU, a Deployment, with the NF's own volumes if it keeps
+    data itself (the CHF's charging records). It has one replica, or up
+    to `max-instances` for an NF that keeps no runtime state in its
+    workers (§6);
   - a store VDU, the PostgreSQL StatefulSet holding the managed objects;
     the UDR and the UDSF also keep their data there;
   - a VirtualCp, i.e. a Service, per interface, and one for the MnS.
@@ -458,6 +460,23 @@ Whether an NF can run more than one worker depends on its runtime state,
 not its managed objects: the AMF's UE contexts are in its worker's memory
 until they are in the UDSF (TS 23.501 §5.21). See Open questions.
 
+**Scaling the workers.** An NF whose workers keep nothing but the managed
+objects and caches (the 5G-EIR, the SCP) declares `max-instances` above 1
+in its package description. Its VNFD then has:
+
+- the worker VDU's `max_number_of_instances` at that number;
+- a `ScalingAspects` policy with the aspect `workers`, one worker a step,
+  up to `max-instances - 1` steps, with its `VduInitialDelta` (one) and
+  `VduScalingAspectDeltas`;
+- the default instantiation level at scale level 0, i.e. one worker.
+
+The VNFM scales by setting the chart value `workers` (1 + the scale
+level); the chart refuses more than the VNFD allows. Onboarding checks
+that the initial delta plus every step equals the VDU's maximum. A worker
+stopped by scale-in leaves the NRF registration to the others. Every
+other NF has one worker, replaced with `Recreate` so that two never run at
+once.
+
 **When a worker starts:**
 
 - **Tree in the store** (restart, heal or scale-out): it loads the tree and
@@ -524,8 +543,8 @@ tree from the store, and a healed store comes back with its volume.
    - the NF Instance ID from the certificate;
    - the NRF from TS 23.003.
 3. **One Helm chart for every NF** (`deploy/chart`):
-   - the workers as a Deployment, one replica until an NF's runtime state
-     allows more (§6);
+   - the workers as a Deployment: one replica, or as many as the VNFM
+     scales them to where the NF's runtime state allows it (§6);
    - the store (PostgreSQL) as a StatefulSet with the volume claim, reached
      only by the workers;
    - certificate Secrets mounted as volumes, once the NFs have TLS;
@@ -671,11 +690,8 @@ to do anything a specification does not define.
 
 - NF Sets and replicas: how the AMF Set maps to `ManagedElement`s and VNF
   instances. Needs the TS 28.541 set IOCs.
-- More than one worker per NF: the management plane allows it (§6), but
-  each NF's runtime state decides it. The 5G-EIR (configuration only) and
-  the SCP (a discovery cache) could scale now; the AMF needs its UE
-  contexts in the UDSF first, and the others their sessions or
-  subscriptions shared. Scaling also needs the VNFD to declare it
-  (`ScalingAspects`, a worker `max_number_of_instances` above 1).
+- More than one worker for the other NFs: the 5G-EIR and the SCP scale
+  (§6). The AMF needs its UE contexts in the UDSF first, and the others
+  their sessions or subscriptions shared.
 - The O-RAN texts were read from an unofficial mirror. Check them against
   the official specifications.
