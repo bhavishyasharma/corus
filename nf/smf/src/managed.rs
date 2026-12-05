@@ -118,7 +118,7 @@ impl Function for Smf {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
-            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             n4: N4Config {
                 bind: ctx.listen(
                     "n4",

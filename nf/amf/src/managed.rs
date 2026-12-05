@@ -151,7 +151,7 @@ impl Function for Amf {
             },
             worker: ctx.listen.worker,
             worker_name: ctx.listen.worker_name.clone(),
-            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             ausf: vs.ausf,
             smf: vs.smf,
             udm: vs.udm,

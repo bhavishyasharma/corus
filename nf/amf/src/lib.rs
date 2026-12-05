@@ -34,7 +34,7 @@ use std::time::Duration;
 use anyhow::Context;
 use corus_nas::types::SNssai;
 use corus_sbi::client::{ClientError, SbiClient};
-use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
+use corus_sbi::nrf::{NrfClient, Registration, Service, advertised, nf_profile};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -124,7 +124,7 @@ pub struct Amf {
     /// back from CM-IDLE.
     tmsis: Mutex<HashMap<u32, mpsc::Sender<UeEvent>>>,
     /// The address the SBI is served on (as advertised), once it is.
-    sbi_addr: std::sync::OnceLock<std::net::SocketAddr>,
+    sbi_addr: std::sync::OnceLock<corus_sbi::nrf::Endpoint>,
     /// Subscriptions to UE policy (UPDP) N1 messages, by UE context ID:
     /// the subscription ID and where to notify (TS 29.518 §5.2.2.3.3).
     n1_subscriptions: Mutex<HashMap<String, (String, String)>>,
@@ -482,19 +482,18 @@ impl Amf {
         }
     }
 
-    /// This AMF's own SBI apiRoot, for callbacks: where it serves, or else
-    /// the configured address.
+    /// This AMF's own SBI apiRoot, for callbacks: where it serves (by its
+    /// FQDN over "https"), or else the configured address.
     pub fn sbi_api_root(&self) -> String {
-        let bind = self.sbi_addr.get().copied().unwrap_or(self.config.sbi.bind);
-        let ip = match bind.ip() {
-            ip if ip.is_unspecified() => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            ip => ip,
-        };
-        format!(
-            "{}://{}",
-            corus_sbi::tls::scheme(),
-            std::net::SocketAddr::new(ip, bind.port())
-        )
+        let mut at = self
+            .sbi_addr
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.config.sbi.bind.into());
+        if at.addr.ip().is_unspecified() {
+            at.addr.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        at.api_root()
     }
 
     async fn udm_api_root(&self) -> anyhow::Result<String> {
@@ -681,14 +680,14 @@ where
 {
     let local = listener.local_addr()?;
     let _ = amf.sbi_addr.set(match &amf.config.nrf {
-        Some(nrf_config) => advertised_addr(nrf_config, local),
-        None => local,
+        Some(nrf_config) => advertised(nrf_config, local),
+        None => local.into(),
     });
     events::Events::start(&amf);
     let reporter = amf.clone();
     let report = tokio::spawn(async move { reporter.report_nssai_availability().await });
     let registration = amf.config.nrf.as_ref().zip(amf.nrf.clone()).map(|(nrf_config, nrf)| {
-        let profile = nf_profile(amf.nf_instance_id, "AMF", advertised_addr(nrf_config, local), SERVICES);
+        let profile = nf_profile(amf.nf_instance_id, "AMF", advertised(nrf_config, local), SERVICES);
         Registration::start(nrf, profile)
     });
     tracing::info!(addr = %local, nf_instance_id = %amf.nf_instance_id, "AMF serving SBI");

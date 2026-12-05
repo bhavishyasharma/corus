@@ -24,7 +24,7 @@ use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, put};
 use corus_sbi::client::SbiClient;
-use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
+use corus_sbi::nrf::{NrfClient, Registration, Service, advertised, nf_profile};
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::NssaiAvailabilityInfo;
 use http::StatusCode;
@@ -243,7 +243,7 @@ where
     let registration = match &config.nrf {
         Some(nrf_config) => {
             let nrf = NrfClient::new(SbiClient::new()?, &nrf_config.api_root);
-            let profile = nf_profile(nf_instance_id, "NSSF", advertised_addr(nrf_config, local), SERVICES);
+            let profile = nf_profile(nf_instance_id, "NSSF", advertised(nrf_config, local), SERVICES);
             Some(Registration::start(nrf, profile))
         }
         None => None,

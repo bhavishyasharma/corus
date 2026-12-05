@@ -52,7 +52,7 @@ impl Function for Smsf {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
-            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             sc_address: vs.sc_address,
             udm_api_root: vs.udm_api_root,
             amf_api_root: vs.amf_api_root,

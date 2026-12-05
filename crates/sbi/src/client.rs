@@ -50,6 +50,48 @@ pub enum ClientError {
     InvalidBody { status: StatusCode, source: SbiError },
 }
 
+/// FQDNs learned from NF profiles, with the address their services listen
+/// on ([`learn`]).
+static LEARNED: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<String, std::net::IpAddr>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Remember that `fqdn` is at `ip`: an NF profile names both, the FQDN for
+/// the target URI and TLS, the address in its `ipEndPoints` (TS 29.510
+/// §6.1.6.2.3). [`SbiClient`]s then connect to the FQDN there; other names
+/// they look up in DNS.
+pub fn learn(fqdn: &str, ip: std::net::IpAddr) {
+    LEARNED
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(fqdn.trim_end_matches('.').to_ascii_lowercase(), ip);
+}
+
+pub(crate) fn learned(name: &str) -> Option<std::net::IpAddr> {
+    LEARNED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&name.trim_end_matches('.').to_ascii_lowercase())
+        .copied()
+}
+
+/// Names learned from NF profiles first ([`learn`]), then DNS.
+struct ProfileResolver;
+
+impl reqwest::dns::Resolve for ProfileResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        if let Some(ip) = learned(name.as_str()) {
+            let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(std::net::SocketAddr::new(ip, 0)));
+            return Box::pin(std::future::ready(Ok(addrs)));
+        }
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 impl SbiClient {
     pub fn new() -> Result<Self, ClientError> {
         Self::with_timeout(DEFAULT_TIMEOUT)
@@ -67,7 +109,10 @@ impl SbiClient {
     /// in cleartext.
     pub fn with_tls(timeout: Duration, tls: Option<&crate::tls::Tls>) -> Result<Self, ClientError> {
         crate::tls::crypto_provider();
-        let mut builder = reqwest::Client::builder().http2_prior_knowledge().timeout(timeout);
+        let mut builder = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .timeout(timeout)
+            .dns_resolver(ProfileResolver);
         if let Some(tls) = tls {
             builder = builder.tls_backend_preconfigured(tls.client_config());
         }

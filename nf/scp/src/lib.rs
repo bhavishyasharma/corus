@@ -35,7 +35,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use corus_sbi::client::{SbiClient, TARGET_API_ROOT};
-use corus_sbi::nrf::{NrfClient, Registration, advertised_addr, nf_profile, service_api_root};
+use corus_sbi::nrf::{Endpoint, NrfClient, Registration, advertised, nf_profile, service_api_root};
 use corus_sbi::{Cause, SbiError};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use serde_json::Value;
@@ -143,9 +143,7 @@ pub fn candidates(result: &Value, services: &[&str]) -> Vec<Candidate> {
             continue;
         };
         let api_root = if services.is_empty() {
-            profile["ipv4Addresses"][0]
-                .as_str()
-                .map(|a| format!("{}://{a}", corus_sbi::tls::scheme()))
+            corus_sbi::nrf::nf_api_root(profile)
         } else {
             services.iter().find_map(|s| service_api_root(profile, s))
         };
@@ -396,14 +394,15 @@ where
     let client = SbiClient::new()?;
     let registration = config.nrf.as_ref().map(|nrf_config| {
         let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
-        let profile = nf_profile(nf_instance_id, "SCP", advertised_addr(nrf_config, local), &[]);
+        let profile = nf_profile(nf_instance_id, "SCP", advertised(nrf_config, local), &[]);
         Registration::start(nrf, profile)
     });
-    let api_root = format!(
-        "{}://{}",
-        corus_sbi::tls::scheme(),
-        config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
-    );
+    // By its FQDN over "https" (TS 33.310 §6.1.3c.3 NOTE 2).
+    let api_root = config
+        .nrf
+        .as_ref()
+        .map_or_else(|| Endpoint::from(local), |n| advertised(n, local))
+        .api_root();
     let scp = Arc::new(Scp {
         config,
         nf_instance_id,

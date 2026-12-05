@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use corus_sbi::client::SbiClient;
-use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
+use corus_sbi::nrf::{NrfClient, Registration, Service, advertised, nf_profile};
 use corus_sbi::{Cause, SbiError};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -86,7 +86,7 @@ where
         .unwrap_or_else(Uuid::new_v4);
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
-        let profile = nf_profile(nf_instance_id, "AUSF", advertised_addr(nrf_config, local), SERVICES);
+        let profile = nf_profile(nf_instance_id, "AUSF", advertised(nrf_config, local), SERVICES);
         Registration::start(nrf, profile)
     });
 

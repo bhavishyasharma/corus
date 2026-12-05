@@ -34,9 +34,17 @@ struct Core {
 #[allow(dead_code)]
 fn setup() {}
 
+/// The NFs' FQDN: none here, the addresses.
+#[allow(dead_code)]
+fn fqdn() -> Option<String> {
+    None
+}
+
 async fn listener() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let root = format!("{}://{}", corus_sbi::tls::scheme(), listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let host = crate::fqdn().unwrap_or_else(|| addr.ip().to_string());
+    let root = format!("{}://{host}:{}", corus_sbi::tls::scheme(), addr.port());
     (listener, root)
 }
 
@@ -65,6 +73,7 @@ impl Core {
             nf_instance_id: None,
             advertise: None,
             scp: None,
+            fqdn: crate::fqdn(),
         };
 
         let store = SubscriberStore::memory();

@@ -225,8 +225,8 @@ impl Spec {
                 "VNFCI_CERT",
                 format!("corus-{nf}-sbi"),
                 format!(
-                    "URI urn:uuid:<the NF Instance ID>; the IP address and FQDNs of the sbi \
-                     Service (TS 33.310 §6.1.3c){workers}"
+                    "URI urn:uuid:<the NF Instance ID>; DNS <the NF's sBIFqdn>; the IP address \
+                     and FQDNs of the sbi Service (TS 33.310 §6.1.3c){workers}"
                 ),
                 "The NF's certificate on the SBI (TS 33.501 §13.1.0), for TLS as \
                  server and client; it gives the NF its NF Instance ID, and its nfTypes \

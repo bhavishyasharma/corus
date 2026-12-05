@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context;
 use corus_nas::types::SNssai;
 use corus_sbi::client::SbiClient;
-use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
+use corus_sbi::nrf::{NrfClient, Registration, Service, advertised, nf_profile};
 use tokio::net::TcpListener;
 
 pub use config::Config;
@@ -142,7 +142,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
     let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
         Registration::start(
             nrf,
-            nf_profile(nf_instance_id, "SMF", advertised_addr(nrf_config, local), SERVICES),
+            nf_profile(nf_instance_id, "SMF", advertised(nrf_config, local), SERVICES),
         )
     });
     let mut seid = [0u8; 4];

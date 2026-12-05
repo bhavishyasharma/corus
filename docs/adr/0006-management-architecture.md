@@ -419,9 +419,19 @@ to the VNF:
 - Other producers grant any NF with a certificate from the trust anchors
   (static authorization, §13.3.0, with no local policy yet). OAuth 2.0
   access tokens (§13.4.1) are separate.
-- The NFs reach each other at IP addresses, which their certificates
-  name. TS 33.310 §6.1.3c.3 NOTE 2 expects FQDNs in "https" URIs, not
-  IP literals: profiles with FQDNs are a later step.
+- **FQDNs.** Over "https" the NFs reach each other by FQDN, not IP
+  literal (TS 33.310 §6.1.3c.3 NOTE 2):
+  - An NF's FQDN is its `sBIFqdn` (the SCP's: its `address`, when that is
+    an FQDN), TS 28.541. The EM provisions it; one that is not an FQDN is
+    refused. Its certificate names it.
+  - The NF's profile has it at NF and service level, with the addresses
+    as before (TS 29.510 §6.1.6.2). Consumers build an "https" target URI
+    with it.
+  - They connect at the address the profile gives with it (its
+    `ipEndPoints`), and look up names they have not learned so in DNS: the
+    NRF's, an SCP's, the targets an SCP is asked to reach.
+  - An NF's own URIs (its callbacks, Locations) name it too. Without an
+    FQDN, or in cleartext, the addresses as before.
 
 ### 6. Restart and heal: the AMF keeps its managed objects
 

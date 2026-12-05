@@ -40,7 +40,7 @@ impl Function for Scp {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
-            nrf: host::nrf_config(&ctx, sap.ip(), None),
+            nrf: host::nrf_config(&ctx, sap.ip(), None)?,
         })
     }
 

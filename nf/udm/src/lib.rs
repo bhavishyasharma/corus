@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use corus_sbi::client::SbiClient;
-use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
+use corus_sbi::nrf::{NrfClient, Registration, Service, advertised, nf_profile};
 use tokio::net::TcpListener;
 
 pub use config::Config;
@@ -131,7 +131,7 @@ where
         .and_then(|n| n.nf_instance_id)
         .unwrap_or_else(Uuid::new_v4);
     let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
-        Registration::start(nrf, nf_profile(id, "UDM", advertised_addr(nrf_config, local), SERVICES))
+        Registration::start(nrf, nf_profile(id, "UDM", advertised(nrf_config, local), SERVICES))
     });
 
     let udm = Arc::new(Udm::new(config, udr, client, nrf, id));

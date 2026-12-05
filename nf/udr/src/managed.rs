@@ -44,7 +44,7 @@ impl Function for Udr {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
-            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             store: deployment.store,
         })
     }

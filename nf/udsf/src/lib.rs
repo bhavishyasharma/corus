@@ -39,7 +39,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use corus_sbi::client::SbiClient;
 use corus_sbi::multipart::{self, Part};
-use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
+use corus_sbi::nrf::{Endpoint, NrfClient, Registration, Service, advertised, nf_profile};
 use corus_sbi::{Cause, SbiError};
 use corus_sbi_models::{PatchItem, RecordMeta};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -626,13 +626,17 @@ where
     let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let registration = config.nrf.as_ref().map(|nrf_config| {
         let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
-        let profile = nf_profile(nf_instance_id, "UDSF", advertised_addr(nrf_config, local), SERVICES);
+        let profile = nf_profile(nf_instance_id, "UDSF", advertised(nrf_config, local), SERVICES);
         Registration::start(nrf, profile)
     });
+    // By its FQDN over "https" (TS 33.310 §6.1.3c.3 NOTE 2).
     let api_root = format!(
-        "{}://{}{PATH}",
-        corus_sbi::tls::scheme(),
-        config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
+        "{}{PATH}",
+        config
+            .nrf
+            .as_ref()
+            .map_or_else(|| Endpoint::from(local), |n| advertised(n, local))
+            .api_root()
     );
     let kind = match &config.store {
         store::StoreConfig::Memory => "memory",

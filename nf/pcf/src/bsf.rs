@@ -52,15 +52,13 @@ pub fn binding(pcf: &Pcf, context: &Value) -> Option<Value> {
     if let Some(d) = context["ipDomain"].as_str() {
         binding["ipDomain"] = json!(d);
     }
-    // Where this PCF serves (scheme://host:port).
-    if let Some((host, port)) = pcf
-        .api_root
-        .split_once("://")
-        .map(|(_, authority)| authority)
-        .and_then(|a| a.rsplit_once(':'))
-        .and_then(|(h, p)| Some((h.parse::<std::net::Ipv4Addr>().ok()?, p.parse::<u16>().ok()?)))
-    {
-        binding["pcfIpEndPoints"] = json!([{ "ipv4Address": host.to_string(), "transport": "TCP", "port": port }]);
+    // Where this PCF serves: its address and, if it has one, its FQDN.
+    if let std::net::IpAddr::V4(ip) = pcf.sbi.addr.ip() {
+        binding["pcfIpEndPoints"] =
+            json!([{ "ipv4Address": ip.to_string(), "transport": "TCP", "port": pcf.sbi.addr.port() }]);
+    }
+    if let Some(fqdn) = &pcf.sbi.fqdn {
+        binding["pcfFqdn"] = json!(fqdn);
     }
     Some(binding)
 }

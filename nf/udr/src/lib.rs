@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use corus_sbi::client::SbiClient;
-use corus_sbi::nrf::{NrfClient, NrfConfig, Registration, Service, advertised_addr, nf_profile};
+use corus_sbi::nrf::{NrfClient, NrfConfig, Registration, Service, advertised, nf_profile};
 use tokio::net::TcpListener;
 
 pub use config::Config;
@@ -86,7 +86,7 @@ where
         Some(nrf_config) => {
             let client = NrfClient::new(SbiClient::new()?, &nrf_config.api_root);
             let id = nrf_config.nf_instance_id.unwrap_or_else(uuid::Uuid::new_v4);
-            let profile = nf_profile(id, "UDR", advertised_addr(nrf_config, local), SERVICES);
+            let profile = nf_profile(id, "UDR", advertised(nrf_config, local), SERVICES);
             Some(Registration::start(client, profile))
         }
         None => None,

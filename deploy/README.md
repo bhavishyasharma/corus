@@ -61,7 +61,8 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   - `sbi` (VNFCI_CERT): the NF's certificate on the SBI, for mutually
     authenticated TLS with other NFs. Its subjectAltName has
     `urn:uuid:<NF Instance ID>`, which becomes the NF's ID (TS 33.310
-    §6.1.3c), and the sbi Service's IP address and FQDN; its `nfTypes`
+    §6.1.3c), the NF's FQDN, which the EM provisions as its `sBIFqdn` and
+    other NFs reach it by, and the sbi Service's IP address and FQDN; its `nfTypes`
     extension (RFC 9310) has the NF's type. The NRF lets an NF register,
     update and deregister only the NF instance and type its certificate
     names, and discover only as one of its types. The NRF's also
@@ -177,7 +178,8 @@ The test passes when all of these hold:
 - every NF reports its NF Instance ID through its MnS, the one its SBI
   certificate names;
 - every NF but the NRF and the UPF registers with the NRF at its SBI
-  Service's address;
+  Service's address and by its FQDN, which the EM provisions and the
+  cluster DNS names, standing in for the operator's;
 - the UPF attaches XDP to N3 and N6, routes uplink to N6's gateway, and
   is associated with the SMF;
 - a UE attaches through UERANSIM's gNB (N2 to the AMF's Service, N3 on the

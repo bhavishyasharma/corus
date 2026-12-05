@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use corus_sbi::client::SbiClient;
-use corus_sbi::nrf::{NrfClient, Registration, advertised_addr, nf_profile};
+use corus_sbi::nrf::{Endpoint, NrfClient, Registration, advertised, nf_profile};
 use corus_sbi::{Cause, SbiError};
 use tokio::net::TcpListener;
 
@@ -137,13 +137,14 @@ where
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
         let id = nrf_config.nf_instance_id.unwrap_or_else(uuid::Uuid::new_v4);
-        Registration::start(nrf, nf_profile(id, "NEF", advertised_addr(nrf_config, local), &[]))
+        Registration::start(nrf, nf_profile(id, "NEF", advertised(nrf_config, local), &[]))
     });
-    let api_root = format!(
-        "{}://{}",
-        corus_sbi::tls::scheme(),
-        config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
-    );
+    // By its FQDN over "https" (TS 33.310 §6.1.3c.3 NOTE 2).
+    let api_root = config
+        .nrf
+        .as_ref()
+        .map_or_else(|| Endpoint::from(local), |n| advertised(n, local))
+        .api_root();
     let capif = config.capif.clone().map(capif::Provider::new).transpose()?;
     if capif.is_none() {
         tracing::warn!("no [capif]: the T8 APIs are open to any AF");

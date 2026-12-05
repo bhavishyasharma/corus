@@ -51,7 +51,7 @@ impl Function for Nef {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
-            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             udm: vs.udm,
             bsf: vs.bsf,
             capif,

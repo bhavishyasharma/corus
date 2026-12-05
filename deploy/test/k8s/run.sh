@@ -251,15 +251,19 @@ NAD
 done
 svc_ip() { k -n "vnf-$1" get svc "corus-$1-$2" -o jsonpath='{.spec.clusterIP}'; }
 svc_dns() { echo "corus-$1-$2.vnf-$1.svc"; }
-NRF_FQDN=nrf.5gc.mnc001.mcc001.3gppnetwork.org
+# The NFs' FQDNs in the PLMN's domain (TS 23.003 §28.3.2): the EM
+# provisions them (sBIFqdn), the operator's DNS (the cluster's, here) names
+# them, and their certificates do. The NRF's is TS 23.003's.
+DOMAIN=5gc.mnc001.mcc001.3gppnetwork.org
+fqdn() { echo "$1.$DOMAIN"; }
+NRF_FQDN=$(fqdn nrf)
 secret() { # <nf> <use> <dir>: the VNF's certificate Secret, created or renewed
   k -n "vnf-$1" create secret generic "corus-$1-$2-certificate" --type kubernetes.io/tls \
     --from-file="$3/tls.crt" --from-file="$3/tls.key" --from-file="$3/ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
 }
-sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID and type and its SBI
-  # Service's addresses; for workers that scale, their names too
-  local san="URI:urn:uuid:$(cat "$WORK/$1.id"),IP:$(svc_ip "$1" sbi),DNS:$(svc_dns "$1" sbi)"
-  [ "$1" = nrf ] && san="$san,DNS:$NRF_FQDN"
+sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID, type and FQDN and
+  # its SBI Service's addresses; for workers that scale, their names too
+  local san="URI:urn:uuid:$(cat "$WORK/$1.id"),DNS:$(fqdn "$1"),IP:$(svc_ip "$1" sbi),DNS:$(svc_dns "$1" sbi)"
   k -n "vnf-$1" get svc "corus-$1-workers" >/dev/null 2>&1 && san="$san,DNS:*.corus-$1-workers.vnf-$1.svc"
   local nf_type; nf_type=$(echo "$1" | tr a-z A-Z); [ "$1" = eir ] && nf_type=5G_EIR
   issue sba "$2" "corus-$1-sbi" "$san" "$nf_type"
@@ -281,10 +285,14 @@ for nf in $NFS; do
 done
 k get pods -A -l app.kubernetes.io/part-of=corus
 
-step "DNS: the NRF of PLMN 001/01 at its TS 23.003 FQDN"
+step "DNS: the NFs of PLMN 001/01 at their FQDNs, the NRF at TS 23.003's"
+hosts=""
+for nf in $NFS; do [ "$nf" = upf ] || hosts="$hosts
+      $(svc_ip "$nf" sbi) $(fqdn "$nf")"; done
 k -n kube-system create configmap coredns-custom --dry-run=client -o yaml \
-  --from-literal=3gppnetwork.server="nrf.5gc.mnc001.mcc001.3gppnetwork.org:53 {
-    hosts { $(svc_ip nrf sbi) $NRF_FQDN }
+  --from-literal=3gppnetwork.server="$DOMAIN:53 {
+    hosts {$hosts
+    }
 }" | k apply -f - >/dev/null
 k -n kube-system rollout restart deploy/coredns >/dev/null
 k -n kube-system rollout status deploy/coredns --timeout 2m >/dev/null
@@ -316,7 +324,7 @@ em() { # <nf> <curl args…>: the EM's request to the NF's MnS, through its port
 step "EM: configure every NF through its provisioning MnS"
 (cd "$ROOT" && cargo build -q -p corus-mns --bin corus-test-em)
 EM="$ROOT/target/debug/corus-test-em"
-scp_url="https://$(svc_ip scp sbi)"
+scp_url="https://$(fqdn scp)"
 upf_n4=$(has upf && svc_ip upf n4 || echo 192.0.2.1)
 for nf in $NFS; do
   sbi=$( [ "$nf" != upf ] && svc_ip "$nf" sbi || true)
@@ -326,10 +334,14 @@ for nf in $NFS; do
   # AMF's N2 and the SMF's N4 at theirs; the others' requests through the
   # SCP. The SMF's N4 peer is the UPF's N4 Service (a documentation
   # address without a UPF); the UPF's N3 and N6 are its addresses on the
-  # test's networks. No CAPIF: the NEF runs without it.
+  # test's networks. No CAPIF: the NEF runs without it. Each NF's FQDN is
+  # its sBIFqdn, the SCP's its address (TS 28.541).
   jq --arg sbi "$sbi" --arg n2 "$n2" --arg n4 "$n4" --arg scp "$scp_url" --arg upf_n4 "$upf_n4" \
-     --arg n3 "$UPF_N3" --arg n6 "$UPF_N6" --arg gw "$DN_GATEWAY" '
-    (.. | objects | select(has("sAP")) | .sAP) |= {host: $sbi, port: 443}
+     --arg n3 "$UPF_N3" --arg n6 "$UPF_N6" --arg gw "$DN_GATEWAY" --arg fqdn "$(fqdn "$nf")" '
+    with_entries(if (.key | test("Function$")) and .key != "UpfFunction" then
+        .key as $class | .value |= map(.attributes += (if $class == "ScpFunction" then {address: $fqdn} else {sBIFqdn: $fqdn} end))
+      else . end)
+    | (.. | objects | select(has("sAP")) | .sAP) |= {host: $sbi, port: 443}
     | (.. | objects | select(has("EP_N2")) | .EP_N2[].attributes.localAddress.addressWithVlan.iPAddress) |= $n2
     | (.. | objects | select(has("SmfFunction")) | .SmfFunction[].EP_N4[].attributes.remoteAddress) |= $upf_n4
     | (.. | objects | select(has("EP_N4")) | .EP_N4[].attributes.localAddress.addressWithVlan.iPAddress) |= $n4
@@ -340,7 +352,7 @@ for nf in $NFS; do
   ' "$ROOT/lab/nrm/$nf.json" > "$WORK/$nf.json"
   # The SCP has no PLMN to find the NRF from: provision it (TS 23.003 §28.3.2.3.1).
   if [ "$nf" = scp ]; then
-    jq '(.. | objects | select(has("vsDataType")) | .vsData) |= . + {"nrf-api-root": "https://nrf.5gc.mnc001.mcc001.3gppnetwork.org"}' \
+    jq --arg nrf "https://$NRF_FQDN" '(.. | objects | select(has("vsDataType")) | .vsData) |= . + {"nrf-api-root": $nrf}' \
       "$WORK/scp.json" > "$WORK/scp2.json" && mv "$WORK/scp2.json" "$WORK/scp.json"
   fi
   forward_mns "$nf"
@@ -356,9 +368,10 @@ instance_id() { # <nf>
   local me; me=$(jq -r .id "$WORK/$1.json")
   em "$1" -sf "$(mns "$1")/ManagedElement=$me?scopeType=BASE_ALL" | jq -r '[.. | .nfInstanceID? // empty][0] // empty'
 }
-registered() { # <nf> <id>: the NRF has its profile, at its SBI Service's address
+registered() { # <nf> <id>: the NRF has its profile, at its SBI Service's address and by its FQDN
   nrf "/nnrf-nfm/v1/nf-instances/$2" -sf \
-    | jq -e --arg ip "$(svc_ip "$1" sbi)" '(.ipv4Addresses // []) + [.nfServices[]?.ipEndPoints[]?.ipv4Address] | index($ip)' >/dev/null
+    | jq -e --arg ip "$(svc_ip "$1" sbi)" --arg fqdn "$(fqdn "$1")" \
+      '((.ipv4Addresses // []) + [.nfServices[]?.ipEndPoints[]?.ipv4Address] | index($ip)) and .fqdn == $fqdn' >/dev/null
 }
 wait_for() { # <what> <command…>
   local what=$1; shift
@@ -375,7 +388,7 @@ for nf in $NFS; do
   fi
   if [ "$nf" != nrf ] && [ "$nf" != upf ]; then
     wait_for "$nf registered with the NRF at $(svc_ip "$nf" sbi)" registered "$nf" "$id"
-    echo "$nf: $id, registered at https://$(svc_ip "$nf" sbi):443"
+    echo "$nf: $id, registered as https://$(fqdn "$nf") at $(svc_ip "$nf" sbi):443"
   else
     echo "$nf: $id"
   fi

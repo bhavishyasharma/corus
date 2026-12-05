@@ -210,11 +210,15 @@ async fn the_nf_runs_on_its_certificates() {
         cfg.nrf.as_deref(),
         Some("https://nrf.5gc.mnc001.mcc001.3gppnetwork.org")
     );
-    // And this NF's profile offers "https".
+    // And this NF's profile offers "https", by its FQDN (TS 33.310
+    // §6.1.3c.3 NOTE 2).
     let profile = corus_sbi::nrf::nf_profile(
         id,
         "AUSF",
-        "127.0.0.1:443".parse().unwrap(),
+        corus_sbi::nrf::Endpoint {
+            addr: "127.0.0.1:443".parse().unwrap(),
+            fqdn: Some("ausf.lab".into()),
+        },
         &[corus_sbi::nrf::Service {
             name: "nausf-auth",
             api_version_in_uri: "v1",
@@ -224,8 +228,10 @@ async fn the_nf_runs_on_its_certificates() {
     let profile = serde_json::to_value(profile).unwrap();
     assert_eq!(
         corus_sbi::nrf::service_api_root(&profile, "nausf-auth").as_deref(),
-        Some("https://127.0.0.1:443")
+        Some("https://ausf.lab:443")
     );
+    assert_eq!(profile["fqdn"], "ausf.lab");
+    assert_eq!(profile["ipv4Addresses"][0], "127.0.0.1");
     let _ = stop.send(());
     let _ = std::fs::remove_dir_all(&dir);
 }

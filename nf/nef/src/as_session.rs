@@ -116,16 +116,23 @@ async fn pcf_for(nef: &Nef, ipv4: &str, dnn: Option<&str>) -> Result<Option<Stri
         Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => return Ok(None),
         Err(e) => return Err(system_failure("the BSF query", e)),
     };
-    if let Some(end) = binding["pcfIpEndPoints"].as_array().and_then(|e| e.first())
-        && let Some(ip) = end["ipv4Address"].as_str()
-    {
-        let port = end["port"]
-            .as_u64()
-            .unwrap_or(if corus_sbi::tls::installed().is_some() { 443 } else { 80 });
-        return Ok(Some(format!("{}://{ip}:{port}", corus_sbi::tls::scheme())));
-    }
-    if let Some(fqdn) = binding["pcfFqdn"].as_str() {
-        return Ok(Some(format!("{}://{fqdn}", corus_sbi::tls::scheme())));
+    // Over "https" by its FQDN, connected to at its address (TS 33.310
+    // §6.1.3c.3 NOTE 2); else at its address.
+    let scheme = corus_sbi::tls::scheme();
+    let end = binding["pcfIpEndPoints"].as_array().and_then(|e| e.first());
+    let ip = end.and_then(|e| e["ipv4Address"].as_str());
+    let port = end
+        .and_then(|e| e["port"].as_u64())
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    match (binding["pcfFqdn"].as_str(), ip) {
+        (Some(fqdn), ip) if scheme == "https" || ip.is_none() => {
+            if let Some(ip) = ip.and_then(|ip| ip.parse().ok()) {
+                corus_sbi::client::learn(fqdn, ip);
+            }
+            return Ok(Some(format!("{scheme}://{fqdn}:{port}")));
+        }
+        (_, Some(ip)) => return Ok(Some(format!("{scheme}://{ip}:{port}"))),
+        _ => {}
     }
     match (binding["pcfId"].as_str(), &nef.nrf) {
         (Some(id), Some(nrf)) => nrf

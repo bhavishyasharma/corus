@@ -42,7 +42,12 @@ async fn registration_lifecycle_and_discovery() {
     let client = SbiClient::new().unwrap();
     let nrf = NrfClient::new(client.clone(), &root);
     let id = Uuid::new_v4();
-    let profile = nf_profile(id, "UDM", "127.0.0.9:7779".parse().unwrap(), &[UEAU]);
+    let profile = nf_profile(
+        id,
+        "UDM",
+        "127.0.0.9:7779".parse::<std::net::SocketAddr>().unwrap(),
+        &[UEAU],
+    );
 
     let registration = Registration::start(nrf.clone(), profile);
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -77,7 +82,12 @@ async fn registers_once_the_nrf_comes_up() {
     let id = Uuid::new_v4();
     let registration = Registration::start(
         NrfClient::new(client.clone(), &root),
-        nf_profile(id, "UDM", "127.0.0.9:7779".parse().unwrap(), &[UEAU]),
+        nf_profile(
+            id,
+            "UDM",
+            "127.0.0.9:7779".parse::<std::net::SocketAddr>().unwrap(),
+            &[UEAU],
+        ),
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
 

@@ -37,7 +37,7 @@ impl Function for Eir {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
-            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             unknown: vs.unknown,
             equipment: vs.equipment,
         };

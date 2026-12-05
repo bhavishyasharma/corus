@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use corus_sbi::client::SbiClient;
-use corus_sbi::nrf::{NrfClient, Registration, Service, advertised_addr, nf_profile};
+use corus_sbi::nrf::{Endpoint, NrfClient, Registration, Service, advertised, nf_profile};
 use corus_sbi::{Cause, SbiError};
 use http::{HeaderMap, Uri, header};
 use tokio::net::TcpListener;
@@ -75,8 +75,11 @@ pub struct Pcf {
     pub udr: Option<udr::UdrClient>,
     /// Sends policy update notifications.
     pub client: SbiClient,
-    /// `http://{address}` of this PCF, for its notification URIs.
+    /// `{scheme}://{host}:{port}` of this PCF, for its notification URIs:
+    /// [`Pcf::sbi`]'s.
     pub api_root: String,
+    /// Where this PCF serves: its address, and its FQDN if it has one.
+    pub sbi: Endpoint,
 }
 
 /// Where the UDR notifies the PCF of policy data changes (TS 29.519
@@ -156,15 +159,16 @@ where
     };
     let registration = config.nrf.as_ref().map(|nrf_config| {
         let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
-        let profile = nf_profile(nf_instance_id, "PCF", advertised_addr(nrf_config, local), SERVICES);
+        let profile = nf_profile(nf_instance_id, "PCF", advertised(nrf_config, local), SERVICES);
         Registration::start(nrf, profile)
     });
 
-    let api_root = format!(
-        "{}://{}",
-        corus_sbi::tls::scheme(),
-        config.nrf.as_ref().map_or(local, |n| advertised_addr(n, local))
-    );
+    // By its FQDN over "https" (TS 33.310 §6.1.3c.3 NOTE 2).
+    let sbi = config
+        .nrf
+        .as_ref()
+        .map_or_else(|| Endpoint::from(local), |n| advertised(n, local));
+    let api_root = sbi.api_root();
     let pcf = Arc::new(Pcf {
         config,
         nf_instance_id,
@@ -175,6 +179,7 @@ where
         udr,
         client: client.clone(),
         api_root,
+        sbi,
     });
     started(pcf.clone());
     tracing::info!(addr = %local, %nf_instance_id, "PCF serving SBI");

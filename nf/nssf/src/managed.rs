@@ -41,7 +41,7 @@ impl Function for Nssf {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
-            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             plmn: PlmnConfig { mcc, mnc },
             slices: vs.slices,
         };

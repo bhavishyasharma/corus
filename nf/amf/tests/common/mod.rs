@@ -267,6 +267,7 @@ impl Core {
             nf_instance_id: None,
             advertise: None,
             scp: None,
+            fqdn: None,
         };
 
         let store = SubscriberStore::memory();

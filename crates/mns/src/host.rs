@@ -623,19 +623,42 @@ pub fn remote(function: &Map<String, Value>, class: &str) -> Result<Option<std::
 }
 
 /// The `[nrf]` settings of a function: register at the NRF found from the
-/// context, as this NF instance, reachable at `advertise`; through `scp`
-/// if the NF is configured with a serving SCP (TS 23.501 §6.3.16).
+/// context, as this NF instance, reachable at `advertise` and by its
+/// `sBIFqdn` (TS 28.541), which must be an FQDN, or the SCP by its
+/// `address` if that is one; through `scp` if the NF is configured with a
+/// serving SCP (TS 23.501 §6.3.16).
 pub fn nrf_config(
     ctx: &Context,
     advertise: std::net::IpAddr,
     scp: Option<String>,
-) -> Option<corus_sbi::nrf::NrfConfig> {
-    Some(corus_sbi::nrf::NrfConfig {
-        api_root: ctx.nrf_api_root.clone()?,
+) -> Result<Option<corus_sbi::nrf::NrfConfig>, MnsError> {
+    let attrs = crate::attributes(ctx.function);
+    let sbi_fqdn = attrs.get("sBIFqdn").and_then(Value::as_str).filter(|f| !f.is_empty());
+    if let Some(fqdn) = sbi_fqdn
+        && !corus_sbi::nrf::is_fqdn(fqdn)
+    {
+        return Err(MnsError::validation(format!("sBIFqdn: {fqdn:?} is not an FQDN"))
+            .with_bad("badAttributes", vec!["sBIFqdn".to_string()]));
+    }
+    // `ScpFunction.address`: an IP address or an FQDN (TS 28.541 Host).
+    let fqdn = sbi_fqdn
+        .or_else(|| {
+            attrs
+                .get("address")
+                .and_then(Value::as_str)
+                .filter(|a| corus_sbi::nrf::is_fqdn(a))
+        })
+        .map(str::to_string);
+    let Some(api_root) = ctx.nrf_api_root.clone() else {
+        return Ok(None);
+    };
+    Ok(Some(corus_sbi::nrf::NrfConfig {
+        api_root,
         nf_instance_id: Some(ctx.nf_instance_id),
         advertise: Some(advertise),
         scp,
-    })
+        fqdn,
+    }))
 }
 
 /// An NF's `main`: `corus-<nf> --config <bootstrap.toml>`, logging per
@@ -750,5 +773,36 @@ mod tests {
             "10-42-0-7.corus-amf-workers.vnf-amf.svc"
         );
         assert_eq!(super::worker_name("fd00::7".parse().unwrap(), "w.svc"), "fd00--7.w.svc");
+    }
+
+    #[test]
+    fn the_fqdn_is_the_sbi_fqdn_or_the_scps_address() {
+        let config = |attributes: serde_json::Value| {
+            let function = serde_json::json!({ "id": "1", "attributes": attributes });
+            let function = function.as_object().unwrap();
+            let listen = super::Listen::default();
+            let ctx = super::Context {
+                function,
+                ldn: &Vec::new(),
+                nf_instance_id: uuid::Uuid::new_v4(),
+                nrf_api_root: Some("https://nrf.example.org".into()),
+                deployment: &toml::Table::new(),
+                listen: &listen,
+            };
+            super::nrf_config(&ctx, "10.0.0.7".parse().unwrap(), None)
+        };
+        let fqdn = |attributes| config(attributes).unwrap().unwrap().fqdn;
+        assert_eq!(
+            fqdn(serde_json::json!({ "sBIFqdn": "udm.5gc.mnc001.mcc001.3gppnetwork.org" })).as_deref(),
+            Some("udm.5gc.mnc001.mcc001.3gppnetwork.org")
+        );
+        assert_eq!(
+            fqdn(serde_json::json!({ "address": "scp.5gc.mnc001.mcc001.3gppnetwork.org" })).as_deref(),
+            Some("scp.5gc.mnc001.mcc001.3gppnetwork.org")
+        );
+        assert_eq!(fqdn(serde_json::json!({ "address": "10.0.0.9" })), None);
+        assert_eq!(fqdn(serde_json::json!({})), None);
+        let refused = config(serde_json::json!({ "sBIFqdn": "udm" })).unwrap_err();
+        assert!(refused.to_string().contains("sBIFqdn"), "{refused}");
     }
 }

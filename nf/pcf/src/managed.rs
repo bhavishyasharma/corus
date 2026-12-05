@@ -50,7 +50,7 @@ impl Function for Pcf {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
-            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             udr: vs.udr,
             amf: vs.amf,
             chf: vs.chf,

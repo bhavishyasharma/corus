@@ -49,7 +49,7 @@ impl Function for Chf {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
-            nrf: host::nrf_config(ctx, sap.ip(), vs.scp),
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             cdr_file: deployment.cdr_file,
             online: vs.online,
             policy_counters: vs.policy_counters,

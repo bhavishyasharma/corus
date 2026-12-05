@@ -32,6 +32,65 @@ pub struct NrfConfig {
     /// still reached directly.
     #[serde(default)]
     pub scp: Option<String>,
+    /// This NF's FQDN (`sBIFqdn`, TS 28.541): in its profile, and over
+    /// "https" in the URIs other NFs reach it by, which name the FQDN
+    /// rather than an address (TS 29.510 §6.1.6.2.2; TS 33.310 §6.1.3c.3
+    /// NOTE 2). Its certificate names it.
+    #[serde(default)]
+    pub fqdn: Option<String>,
+}
+
+/// Whether `name` is an FQDN as TS 29.571 `Fqdn` has it: two or more
+/// labels of letters, digits and inner hyphens, the last of 2 to 63
+/// letters.
+pub fn is_fqdn(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let labels: Vec<&str> = name.split('.').collect();
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    let last = labels.last().copied().unwrap_or("");
+    name.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|l| label(l))
+        && (2..=63).contains(&last.len())
+        && last.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// Where other NFs reach this NF: an address and port, and its FQDN if it
+/// has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub addr: SocketAddr,
+    pub fqdn: Option<String>,
+}
+
+impl From<SocketAddr> for Endpoint {
+    fn from(addr: SocketAddr) -> Self {
+        Endpoint { addr, fqdn: None }
+    }
+}
+
+impl Endpoint {
+    /// The host in this NF's URIs: over "https" its FQDN, if it has one;
+    /// else its address.
+    pub fn host(&self) -> String {
+        match (&self.fqdn, crate::tls::scheme()) {
+            (Some(fqdn), "https") => fqdn.clone(),
+            _ => match self.addr.ip() {
+                IpAddr::V6(ip) => format!("[{ip}]"),
+                ip => ip.to_string(),
+            },
+        }
+    }
+
+    /// `{scheme}://{host}:{port}`: this NF's apiRoot.
+    pub fn api_root(&self) -> String {
+        format!("{}://{}:{}", crate::tls::scheme(), self.host(), self.addr.port())
+    }
 }
 
 /// One service this NF offers, for its profile.
@@ -45,31 +104,47 @@ pub struct Service {
     pub api_full_version: &'static str,
 }
 
-/// Build this NF's profile: `REGISTERED`, reachable at `addr` for each of
+/// Build this NF's profile: `REGISTERED`, reachable at `at` for each of
 /// `services`, over "https" with this process's TLS identity, else "http"
-/// ([`crate::tls::scheme`]).
-pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, addr: SocketAddr, services: &[Service]) -> NfProfile {
+/// ([`crate::tls::scheme`]). With an FQDN, the profile and each service
+/// name it: consumers reach an "https" service by it (TS 29.510
+/// §6.1.6.2.3), at the address of its `ipEndPoints` or by DNS.
+pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, at: impl Into<Endpoint>, services: &[Service]) -> NfProfile {
+    let mut at = at.into();
+    if at.fqdn.as_deref().is_some_and(|f| !is_fqdn(f)) {
+        // A configuration's, unchecked: leave it out rather than fail.
+        tracing::warn!(fqdn = ?at.fqdn, "not an FQDN: the profile has none");
+        at.fqdn = None;
+    }
+    let addr = at.addr;
     let ip = addr.ip().to_string();
     let services: Vec<Value> = services
         .iter()
         .map(|s| {
-            json!({
+            let mut service = json!({
                 "serviceInstanceId": s.name,
                 "serviceName": s.name,
                 "versions": [{ "apiVersionInUri": s.api_version_in_uri, "apiFullVersion": s.api_full_version }],
                 "scheme": crate::tls::scheme(),
                 "nfServiceStatus": "REGISTERED",
                 "ipEndPoints": [{ "ipv4Address": ip, "transport": "TCP", "port": addr.port() }],
-            })
+            });
+            if let Some(fqdn) = &at.fqdn {
+                service["fqdn"] = json!(fqdn);
+            }
+            service
         })
         .collect();
-    let profile = json!({
+    let mut profile = json!({
         "nfInstanceId": nf_instance_id,
         "nfType": nf_type,
         "nfStatus": "REGISTERED",
         "ipv4Addresses": [ip],
         "nfServices": services,
     });
+    if let Some(fqdn) = &at.fqdn {
+        profile["fqdn"] = json!(fqdn);
+    }
     serde_json::from_value(profile).expect("the profile fits the NFProfile model")
 }
 
@@ -80,6 +155,15 @@ pub fn advertised_addr(config: &NrfConfig, bind: SocketAddr) -> SocketAddr {
         ip => ip,
     });
     SocketAddr::new(ip, bind.port())
+}
+
+/// Where other NFs reach an NF bound to `bind`: the advertised address and
+/// the NF's FQDN.
+pub fn advertised(config: &NrfConfig, bind: SocketAddr) -> Endpoint {
+    Endpoint {
+        addr: advertised_addr(config, bind),
+        fqdn: config.fqdn.clone(),
+    }
 }
 
 /// A client of the NRF's NF management and discovery services.
@@ -195,7 +279,10 @@ impl NrfClient {
 }
 
 /// The apiRoot (`{scheme}://{host}:{port}{apiPrefix}`) of a service in an NF
-/// profile (as JSON), from the service's endpoint, FQDN or the NF's addresses.
+/// profile (as JSON). The host: for "https", the service's or else the NF's
+/// FQDN, which the target URI is built with (TS 29.510 §6.1.6.2.3; TS
+/// 33.310 §6.1.3c.3 NOTE 2); otherwise, or without one, the service's
+/// endpoint address, else its or the NF's FQDN, else the NF's address.
 pub fn service_api_root(profile: &Value, service_name: &str) -> Option<String> {
     let services = profile["nfServices"].as_array().into_iter().flatten().chain(
         profile["nfServiceList"]
@@ -206,9 +293,21 @@ pub fn service_api_root(profile: &Value, service_name: &str) -> Option<String> {
     let service = services.into_iter().find(|s| s["serviceName"] == service_name)?;
     let scheme = service["scheme"].as_str().unwrap_or("http");
     let endpoint = &service["ipEndPoints"][0];
-    let host = endpoint["ipv4Address"]
+    let fqdn = service["fqdn"].as_str().or_else(|| profile["fqdn"].as_str());
+    let address = endpoint["ipv4Address"]
         .as_str()
-        .map(str::to_string)
+        .or_else(|| endpoint["ipv6Address"].as_str())
+        .or_else(|| profile["ipv4Addresses"][0].as_str())
+        .and_then(|a| a.parse().ok());
+    let host = fqdn
+        .filter(|_| scheme == "https")
+        .map(|fqdn| {
+            if let Some(ip) = address {
+                crate::client::learn(fqdn, ip);
+            }
+            fqdn.to_string()
+        })
+        .or_else(|| endpoint["ipv4Address"].as_str().map(str::to_string))
         .or_else(|| endpoint["ipv6Address"].as_str().map(|ip| format!("[{ip}]")))
         .or_else(|| service["fqdn"].as_str().map(str::to_string))
         .or_else(|| profile["fqdn"].as_str().map(str::to_string))
@@ -218,6 +317,24 @@ pub fn service_api_root(profile: &Value, service_name: &str) -> Option<String> {
         .unwrap_or(if scheme == "https" { 443 } else { 80 });
     let prefix = service["apiPrefix"].as_str().unwrap_or("");
     Some(format!("{scheme}://{host}:{port}{prefix}"))
+}
+
+/// An NF's apiRoot from its profile (as JSON), for a request to none of its
+/// services: over "https" by its FQDN, if it has one; else its address, on
+/// the scheme's default port.
+pub fn nf_api_root(profile: &Value) -> Option<String> {
+    let scheme = crate::tls::scheme();
+    let address = profile["ipv4Addresses"][0].as_str();
+    let host = match profile["fqdn"].as_str().filter(|_| scheme == "https") {
+        Some(fqdn) => {
+            if let Some(ip) = address.and_then(|a| a.parse().ok()) {
+                crate::client::learn(fqdn, ip);
+            }
+            fqdn
+        }
+        None => address?,
+    };
+    Some(format!("{scheme}://{host}"))
 }
 
 /// Keeps an NF registered: registers, sends heartbeats at the interval the
@@ -305,6 +422,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fqdns_are_checked() {
+        for good in ["amf.5gc.mnc001.mcc001.3gppnetwork.org", "ausf.lab", "a-1.example.org."] {
+            assert!(is_fqdn(good), "{good}");
+        }
+        for bad in [
+            "localhost",
+            "10.0.0.1",
+            "-a.example.org",
+            "a..org",
+            "a.b1",
+            "a_b.org",
+            "",
+        ] {
+            assert!(!is_fqdn(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_profile_has_the_fqdn_and_the_address() {
+        let at = Endpoint {
+            addr: "10.0.0.7:443".parse().unwrap(),
+            fqdn: Some("udm.5gc.mnc001.mcc001.3gppnetwork.org".into()),
+        };
+        let service = Service {
+            name: "nudm-ueau",
+            api_version_in_uri: "v1",
+            api_full_version: "1.0.0",
+        };
+        let profile = serde_json::to_value(nf_profile(Uuid::new_v4(), "UDM", at, &[service])).unwrap();
+        assert_eq!(profile["fqdn"], "udm.5gc.mnc001.mcc001.3gppnetwork.org");
+        assert_eq!(
+            profile["nfServices"][0]["fqdn"],
+            "udm.5gc.mnc001.mcc001.3gppnetwork.org"
+        );
+        assert_eq!(profile["ipv4Addresses"][0], "10.0.0.7");
+        // In cleartext (no TLS identity in this test binary), the address.
+        assert_eq!(
+            service_api_root(&profile, "nudm-ueau").as_deref(),
+            Some("http://10.0.0.7:443")
+        );
+        // Over "https", the FQDN, connected to at the address.
+        let mut https = profile.clone();
+        https["nfServices"][0]["scheme"] = json!("https");
+        assert_eq!(
+            service_api_root(&https, "nudm-ueau").as_deref(),
+            Some("https://udm.5gc.mnc001.mcc001.3gppnetwork.org:443")
+        );
+        assert_eq!(
+            crate::client::learned("udm.5gc.mnc001.mcc001.3gppnetwork.org"),
+            Some("10.0.0.7".parse().unwrap())
+        );
+        // Not an FQDN: left out.
+        let at = Endpoint {
+            addr: "10.0.0.7:443".parse().unwrap(),
+            fqdn: Some("udm".into()),
+        };
+        let profile = serde_json::to_value(nf_profile(Uuid::new_v4(), "UDM", at, &[])).unwrap();
+        assert!(profile.get("fqdn").is_none());
+    }
+
+    #[test]
     fn profile_and_api_root() {
         let addr: SocketAddr = "10.0.0.5:7779".parse().unwrap();
         let profile = nf_profile(
@@ -332,6 +510,7 @@ mod tests {
             nf_instance_id: None,
             advertise: None,
             scp: None,
+            fqdn: None,
         };
         assert_eq!(
             advertised_addr(&config, "0.0.0.0:80".parse().unwrap()).to_string(),
