@@ -260,7 +260,9 @@ pub fn nrf_api_root(mcc: &str, mnc: &str) -> String {
 /// The operator's authorization policy for an NF (TS 33.501 §13.3.0), in
 /// its function's `managedNFProfile` (TS 28.541 `ManagedNFProfile`): the
 /// NF's `allowedNfTypes`, and each service's in `nfServiceList`, by its
-/// `serviceName`. Every type must be a TS 29.510 `NFType`.
+/// `serviceName`, with whether it requires OAuth 2.0 access tokens
+/// (`oauth2Required`, TS 33.501 §13.4.1). Every type must be a TS 29.510
+/// `NFType`.
 pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Policy, MnsError> {
     let bad = |why: String| {
         MnsError::validation(format!("managedNFProfile: {why}"))
@@ -287,12 +289,24 @@ pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Poli
         policy.nf = Some(types("allowedNfTypes", v)?);
     }
     for (key, service) in profile["nfServiceList"].as_object().into_iter().flatten() {
-        let Some(allowed) = service.get("allowedNfTypes") else {
-            continue;
+        let oauth2 = match service.get("oauth2Required") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad(format!("nfServiceList.{key}.oauth2Required must be true or false"))),
         };
+        let allowed = service.get("allowedNfTypes");
+        if allowed.is_none() && !oauth2 {
+            continue;
+        }
         let name = service["serviceName"]
             .as_str()
             .ok_or_else(|| bad(format!("nfServiceList.{key} needs its serviceName")))?;
+        if oauth2 {
+            policy.oauth2.insert(name.to_string());
+        }
+        let Some(allowed) = allowed else {
+            continue;
+        };
         policy.services.insert(
             name.to_string(),
             types(&format!("nfServiceList.{key}.allowedNfTypes"), allowed)?,
@@ -876,10 +890,11 @@ mod tests {
             "allowedNfTypes": ["AMF", "SMF"],
             "nfServiceList": {
                 "ueau": { "serviceInstanceId": "ueau", "serviceName": "nudm-ueau", "allowedNfTypes": ["AUSF"] },
-                "sdm": { "serviceInstanceId": "sdm", "serviceName": "nudm-sdm" },
+                "sdm": { "serviceInstanceId": "sdm", "serviceName": "nudm-sdm", "oauth2Required": true },
             },
         }))
         .unwrap();
+        assert_eq!(p.oauth2.iter().collect::<Vec<_>>(), ["nudm-sdm"]);
         assert_eq!(p.nf, Some(vec!["AMF".to_string(), "SMF".to_string()]));
         assert_eq!(p.services.len(), 1);
         assert_eq!(p.services["nudm-ueau"], ["AUSF"]);

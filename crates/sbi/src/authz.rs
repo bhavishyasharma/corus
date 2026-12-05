@@ -92,6 +92,9 @@ pub struct Policy {
     pub nf: Option<Vec<String>>,
     /// Each service's `allowedNfTypes`, by service name.
     pub services: BTreeMap<String, Vec<String>>,
+    /// The services that require OAuth 2.0 access tokens (`oauth2Required`,
+    /// TS 33.501 §13.4.1).
+    pub oauth2: std::collections::BTreeSet<String>,
 }
 
 impl Policy {
@@ -157,8 +160,15 @@ pub(crate) fn service_allowed_nf_types(service: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Middleware: refuse a request to a restricted service from a client whose
-/// certificate names none of its consumers' NF types.
+/// Middleware, over TLS (in cleartext, NDS/IP or physical security
+/// authenticates, TS 33.501 §13.1):
+///
+/// - Token-based authorization (TS 29.500 §6.7.3): a request with an
+///   access token is served only if the token is valid for the service
+///   ([`crate::oauth::verify`]); one without is refused (401) where the
+///   policy requires tokens (`oauth2Required`).
+/// - Otherwise static authorization: refused (403) unless the client's
+///   certificate names one of the service's consumers' NF types.
 pub(crate) async fn authorize(client: ClientIdentity, request: Request, next: Next) -> Response {
     let service = request
         .uri()
@@ -166,8 +176,38 @@ pub(crate) async fn authorize(client: ClientIdentity, request: Request, next: Ne
         .trim_start_matches('/')
         .split('/')
         .next()
-        .unwrap_or("");
-    let Some(allowed) = consumers(service) else {
+        .unwrap_or("")
+        .to_string();
+    if matches!(client, ClientIdentity::Cleartext) || crate::oauth::producer_nf_type(&service).is_none() {
+        return next.run(request).await;
+    }
+    let token = request
+        .headers()
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| t.trim().to_string());
+    let realm = format!(
+        "{}://{}/{service}",
+        crate::tls::scheme(),
+        request
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .or_else(|| request.uri().authority().map(|a| a.as_str()))
+            .unwrap_or_default()
+    );
+    match token {
+        Some(token) => match crate::oauth::verify(&token, &service, &client).await {
+            Ok(_) => return next.run(request).await,
+            Err(refusal) => return refuse_token(&refusal, &realm, &service),
+        },
+        None if policy().oauth2.contains(&service) => {
+            return refuse_token(&crate::oauth::Refusal::Missing, &realm, &service);
+        }
+        None => {}
+    }
+    let Some(allowed) = consumers(&service) else {
         return next.run(request).await;
     };
     let refused = match &client {
@@ -187,4 +227,20 @@ pub(crate) async fn authorize(client: ClientIdentity, request: Request, next: Ne
             SbiError::without_cause(StatusCode::FORBIDDEN, detail).into_response()
         }
     }
+}
+
+/// 401 or 403 with a `Bearer` challenge (TS 29.500 §6.7.3).
+fn refuse_token(refusal: &crate::oauth::Refusal, realm: &str, service: &str) -> Response {
+    use crate::oauth::Refusal;
+    let (status, detail) = match refusal {
+        Refusal::Missing => (StatusCode::UNAUTHORIZED, format!("{service} requires an access token")),
+        Refusal::Invalid(why) => (StatusCode::UNAUTHORIZED, why.clone()),
+        Refusal::Scope(why) => (StatusCode::FORBIDDEN, why.clone()),
+    };
+    tracing::debug!(%service, %detail, "request refused");
+    let mut response = SbiError::without_cause(status, detail).into_response();
+    if let Ok(value) = http::HeaderValue::from_str(&crate::oauth::challenge(refusal, realm, service)) {
+        response.headers_mut().insert(http::header::WWW_AUTHENTICATE, value);
+    }
+    response
 }

@@ -21,6 +21,7 @@ mod error;
 mod json;
 pub mod multipart;
 pub mod nrf;
+pub mod oauth;
 mod patch;
 pub mod server;
 pub mod tls;

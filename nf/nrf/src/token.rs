@@ -1,0 +1,202 @@
+//! The `Nnrf_AccessToken` service (TS 29.510 §5.4; TS 33.501 §13.4.1): the
+//! NRF as the OAuth 2.0 authorization server, with the client credentials
+//! grant.
+//!
+//! - `POST /oauth2/token` (`Nnrf_AccessToken_Get`): the NRF checks that the
+//!   request's `nfInstanceId` and `nfType` are the client certificate's,
+//!   and that a registered producer of the target type (or the target
+//!   instance) offers each requested service to the consumer's NF type
+//!   (its `allowedNfTypes`); then it issues a token ([`corus_sbi::oauth`]).
+//! - `POST /oauth2/retrieve-key` (`Nnrf_AccessToken_RetrieveKey`, TS 33.501
+//!   §14.3.3): the certificate that signs its tokens, by thumbprint.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Form, Router};
+use corus_sbi::multipart::{self, Part};
+use corus_sbi::oauth::{self, Audience, Grant, THUMBPRINT};
+use corus_sbi::server::ClientIdentity;
+use corus_sbi::{Json, SbiError};
+use http::{StatusCode, header};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::Nrf;
+
+/// How long a token lasts.
+pub const LIFETIME: Duration = Duration::from_secs(3600);
+
+pub fn router(nrf: Arc<Nrf>) -> Router {
+    Router::new()
+        .route(oauth::TOKEN_PATH, post(token))
+        .route(oauth::RETRIEVE_KEY_PATH, post(retrieve_key))
+        .with_state(nrf)
+}
+
+/// An OAuth 2.0 error (RFC 6749 §5.2; TS 29.510 `AccessTokenErr`).
+fn refuse(error: &str, description: impl Into<String>) -> Response {
+    let description = description.into();
+    tracing::info!(%error, %description, "access token refused");
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+        axum::Json(json!({ "error": error, "error_description": description })),
+    )
+        .into_response()
+}
+
+/// Whether `doc` (a profile or a service) admits `nf_type`.
+fn allows(doc: &Value, nf_type: &str) -> bool {
+    match doc["allowedNfTypes"].as_array() {
+        Some(allowed) if !allowed.is_empty() => allowed.iter().any(|t| t == nf_type),
+        _ => true,
+    }
+}
+
+async fn token(
+    State(nrf): State<Arc<Nrf>>,
+    client: ClientIdentity,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    if form.get("grant_type").map(String::as_str) != Some("client_credentials") {
+        return refuse("unsupported_grant_type", "the grant type is client_credentials");
+    }
+    let Some(consumer) = form.get("nfInstanceId").and_then(|i| i.parse::<Uuid>().ok()) else {
+        return refuse("invalid_request", "nfInstanceId is missing or not an NF Instance ID");
+    };
+    let scope: Vec<String> = form
+        .get("scope")
+        .map(|s| s.split(' ').filter(|x| !x.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    if scope.is_empty() {
+        return refuse("invalid_request", "scope is missing");
+    }
+    // The consumer is who its certificate says (TS 33.501 §13.4.1.1.2).
+    let registered = nrf.registry.get(consumer).map(|p| p.nf_type.to_string());
+    let consumer_type = match form.get("nfType").cloned().or(registered) {
+        Some(t) => t,
+        None => {
+            return refuse(
+                "invalid_request",
+                "nfType is missing and the consumer is not registered",
+            );
+        }
+    };
+    match &client {
+        ClientIdentity::Anonymous => return refuse("invalid_client", "the client has no certificate"),
+        ClientIdentity::Certificate(identity) if !identity.is_scp() => {
+            if identity.nf_instance_id != Some(consumer) {
+                return refuse("invalid_client", "nfInstanceId is not the client certificate's");
+            }
+            if !identity.has_type(&consumer_type) {
+                return refuse("invalid_client", "nfType is not the client certificate's");
+            }
+        }
+        _ => {}
+    }
+    // The producers it would use, and whether they offer it each service.
+    let (audience, producers) = match (
+        form.get("targetNfInstanceId").and_then(|i| i.parse::<Uuid>().ok()),
+        form.get("targetNfType"),
+    ) {
+        (Some(id), _) => (
+            Audience::Instances(vec![id]),
+            nrf.registry.get(id).into_iter().collect::<Vec<_>>(),
+        ),
+        (None, Some(t)) => (
+            Audience::NfType(t.clone()),
+            nrf.registry
+                .profiles()
+                .into_iter()
+                .filter(|p| p.nf_type.to_string() == *t)
+                .collect(),
+        ),
+        (None, None) => return refuse("invalid_request", "targetNfType or targetNfInstanceId is needed"),
+    };
+    let producers: Vec<Value> = producers.iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
+    for service in &scope {
+        let offered = producers.iter().any(|p| {
+            allows(p, &consumer_type)
+                && p["nfServices"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(p["nfServiceList"].as_object().into_iter().flat_map(|m| m.values()))
+                    .any(|s| s["serviceName"] == service.as_str() && allows(s, &consumer_type))
+        });
+        if !offered {
+            return refuse(
+                "invalid_scope",
+                format!("no producer offers {service} to {consumer_type}"),
+            );
+        }
+    }
+    let Some(tls) = corus_sbi::tls::installed() else {
+        return SbiError::without_cause(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the NRF has no key to sign tokens with",
+        )
+        .into_response();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let grant = Grant {
+        subject: consumer,
+        audience,
+        scope: scope.clone(),
+        lifetime: LIFETIME,
+    };
+    let Some(access_token) = oauth::issue(tls, &grant, now) else {
+        return SbiError::without_cause(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the NRF's certificate cannot sign tokens (ES256 needs a P-256 key and an NF Instance ID)",
+        )
+        .into_response();
+    };
+    tracing::info!(%consumer, %consumer_type, scope = %scope.join(" "), "access token issued");
+    (
+        [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+        Json(json!({
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": LIFETIME.as_secs(),
+            "scope": scope.join(" "),
+        })),
+    )
+        .into_response()
+}
+
+async fn retrieve_key(Json(request): Json<Value>) -> Response {
+    let not_found = || SbiError::without_cause(StatusCode::NOT_FOUND, "no such key").into_response();
+    let Some(tls) = corus_sbi::tls::installed() else {
+        return not_found();
+    };
+    let issuer = request["issuer"].as_str().and_then(|i| i.parse::<Uuid>().ok());
+    if issuer.is_none() || issuer != tls.nf_instance_id() {
+        return not_found();
+    }
+    let Some(thumb) = request["headerParameters"][THUMBPRINT].as_str() else {
+        return not_found();
+    };
+    let Some((certificate, chain)) = oauth::key_parts(tls, thumb) else {
+        return not_found();
+    };
+    let mut json = json!({ "x509Cert": { "contentId": "x509Cert" } });
+    let mut parts = vec![Part::new("x509Cert", "application/pkix-cert", certificate)];
+    if let Some(chain) = chain {
+        json["certChain"] = json!({ "contentId": "certChain" });
+        parts.push(Part::new(
+            "certChain",
+            "application/pem-certificate-chain",
+            chain.into_bytes(),
+        ));
+    }
+    let (content_type, body) = multipart::encode(json.to_string().as_bytes(), &parts);
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
+}

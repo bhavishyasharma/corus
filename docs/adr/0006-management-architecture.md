@@ -435,7 +435,31 @@ to the VNF:
     it.
   - The UDSF's service ("Any NF"), callbacks, the NRF's services and the
     NEF's T8 APIs have no such restriction.
-  - OAuth 2.0 access tokens (§13.4.1) are separate.
+- **Token-based authorization** (§13.4.1; TS 29.500 §6.7.3), where the
+  EM sets a service's `oauth2Required` in `nfServiceList`; its profile
+  then says so:
+  - The NRF is the authorization server (`Nnrf_AccessToken`, TS 29.510
+    §5.4). It issues a token to a consumer whose request names the client
+    certificate's NF Instance ID and type, for services a registered
+    producer of the target type offers that type. A token is a JWS
+    (ES256) signed with the NRF's SBI certificate key, naming that
+    certificate by thumbprint (`x5t#S256`, TS 33.210 §6.3.3.4), and lasts
+    an hour.
+  - A producer checks any token it gets, and requires one where
+    `oauth2Required`: the certificate the thumbprint names, retrieved
+    from the NRF (`Nnrf_AccessToken_RetrieveKey`, §14.3.3) and kept, must
+    chain to the trust anchors and be the issuing NRF's; then the
+    signature, `exp`, `aud`, `scope`, and `sub` (the client certificate's,
+    unless an SCP relays the request). Refusals are 401 or 403 with a
+    `Bearer` challenge. With a valid token, static authorization does not
+    apply.
+  - A consumer sends a token from the start to a service whose profile
+    requires one, and when a producer challenges it gets a new one and
+    sends the request again, as TS 29.500 §6.7.3 allows. The SBI client
+    follows redirects itself, keeping the token (the AMF's to the worker
+    serving a UE).
+  - Not yet: additional scopes (resource and operation level), tokens
+    for the NRF's own services, and roaming.
 - **FQDNs.** Over "https" the NFs reach each other by FQDN, not IP
   literal (TS 33.310 §6.1.3c.3 NOTE 2):
   - An NF's FQDN is its `sBIFqdn` (the SCP's: its `address`, when that is

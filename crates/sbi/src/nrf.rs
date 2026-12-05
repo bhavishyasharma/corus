@@ -165,6 +165,11 @@ pub fn with_policy(profile: &NfProfile) -> NfProfile {
     let services = doc.get_mut("nfServices").and_then(Value::as_array_mut);
     for service in services.into_iter().flatten() {
         let name = service["serviceName"].as_str().unwrap_or_default().to_string();
+        if crate::authz::policy().oauth2.contains(&name) {
+            service["oauth2Required"] = json!(true);
+        } else if let Some(o) = service.as_object_mut() {
+            o.remove("oauth2Required");
+        }
         match crate::authz::service_allowed_nf_types(&name) {
             Some(types) => service["allowedNfTypes"] = json!(types),
             None => {
@@ -320,6 +325,9 @@ pub fn service_api_root(profile: &Value, service_name: &str) -> Option<String> {
             .flat_map(|m| m.values()),
     );
     let service = services.into_iter().find(|s| s["serviceName"] == service_name)?;
+    if service["oauth2Required"] == true {
+        crate::oauth::learn_required(service_name);
+    }
     let scheme = service["scheme"].as_str().unwrap_or("http");
     let endpoint = &service["ipEndPoints"][0];
     let fqdn = service["fqdn"].as_str().or_else(|| profile["fqdn"].as_str());
@@ -395,6 +403,8 @@ pub fn keep_registered_on_stop() {
 
 impl Registration {
     pub fn start(client: NrfClient, profile: NfProfile) -> Self {
+        // The NRF it registers with issues its tokens (TS 33.501 §13.4.1).
+        crate::oauth::set_authorization_server(&client.api_root);
         let id = profile.nf_instance_id.0;
         let task = tokio::spawn(keep_registered(client.clone(), profile));
         Registration { client, id, task }

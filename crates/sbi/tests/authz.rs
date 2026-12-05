@@ -63,7 +63,7 @@ async fn a_service_serves_its_consumers() {
     assert_eq!(status(nf("ausf2", &["AUSF"]).get(&ueau).await), StatusCode::FORBIDDEN);
     set_policy(Policy {
         nf: Some(vec!["SMF".into()]),
-        services: Default::default(),
+        ..Default::default()
     });
     assert_eq!(status(nf("smf", &["SMF"]).get(&ueau).await), StatusCode::OK);
     assert_eq!(status(nf("ausf3", &["AUSF"]).get(&ueau).await), StatusCode::FORBIDDEN);

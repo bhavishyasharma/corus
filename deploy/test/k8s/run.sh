@@ -335,11 +335,18 @@ for nf in $NFS; do
   # SCP. The SMF's N4 peer is the UPF's N4 Service (a documentation
   # address without a UPF); the UPF's N3 and N6 are its addresses on the
   # test's networks. No CAPIF: the NEF runs without it. Each NF's FQDN is
-  # its sBIFqdn, the SCP's its address (TS 28.541).
+  # its sBIFqdn, the SCP's its address (TS 28.541). The AUSF's, the UDM's
+  # authentication and the AMF's communication services require OAuth 2.0
+  # access tokens from the NRF (oauth2Required, TS 33.501 §13.4.1).
+  case "$nf" in
+    ausf) oauth=nausf-auth ;; udm) oauth=nudm-ueau ;; amf) oauth=namf-comm ;; *) oauth="" ;;
+  esac
   jq --arg sbi "$sbi" --arg n2 "$n2" --arg n4 "$n4" --arg scp "$scp_url" --arg upf_n4 "$upf_n4" \
-     --arg n3 "$UPF_N3" --arg n6 "$UPF_N6" --arg gw "$DN_GATEWAY" --arg fqdn "$(fqdn "$nf")" '
+     --arg n3 "$UPF_N3" --arg n6 "$UPF_N6" --arg gw "$DN_GATEWAY" --arg fqdn "$(fqdn "$nf")" --arg oauth "$oauth" '
     with_entries(if (.key | test("Function$")) and .key != "UpfFunction" then
-        .key as $class | .value |= map(.attributes += (if $class == "ScpFunction" then {address: $fqdn} else {sBIFqdn: $fqdn} end))
+        .key as $class | .value |= map(.attributes += (if $class == "ScpFunction" then {address: $fqdn} else {sBIFqdn: $fqdn} end)
+          | if $oauth != "" then .attributes.managedNFProfile.nfServiceList[$oauth] =
+              {serviceInstanceId: $oauth, serviceName: $oauth, oauth2Required: true} else . end)
       else . end)
     | (.. | objects | select(has("sAP")) | .sAP) |= {host: $sbi, port: 443}
     | (.. | objects | select(has("EP_N2")) | .EP_N2[].attributes.localAddress.addressWithVlan.iPAddress) |= $n2
@@ -389,6 +396,12 @@ for nf in $NFS; do
   if [ "$nf" != nrf ] && [ "$nf" != upf ]; then
     wait_for "$nf registered with the NRF at $(svc_ip "$nf" sbi)" registered "$nf" "$id"
     echo "$nf: $id, registered as https://$(fqdn "$nf") at $(svc_ip "$nf" sbi):443"
+    case "$nf" in ausf) svc=nausf-auth ;; udm) svc=nudm-ueau ;; amf) svc=namf-comm ;; *) svc="" ;; esac
+    if [ -n "$svc" ]; then
+      oauth_required() { nrf "/nnrf-nfm/v1/nf-instances/$2" -sf | jq -e --arg s "$3" '[.nfServices[] | select(.serviceName == $s) | .oauth2Required] == [true]' >/dev/null; }
+      wait_for "$nf's $svc requires access tokens" oauth_required "$nf" "$id" "$svc"
+      echo "$nf: $svc requires OAuth 2.0 access tokens"
+    fi
   else
     echo "$nf: $id"
   fi
@@ -535,6 +548,12 @@ POD
   vm ping -c 3 -W 2 "$ue_ip" | tail -2
   vm ping -c 3 -W 2 "$ue_ip" >/dev/null || fail "the data network could not ping the UE"
   echo "the UE and the data network ping each other through the UPF"
+  # The services that require tokens were reached with the NRF's: the
+  # AMF's to the AUSF, the AUSF's to the UDM, the SMF's to the AMF.
+  for grant in "AMF.*scope=nausf-auth" "AUSF.*scope=nudm-ueau" "SMF.*scope=namf-comm"; do
+    wait_for "the NRF issued a token: $grant" logged nrf "access token issued.*consumer_type=$grant"
+  done
+  echo "the AMF, the AUSF and the SMF used OAuth 2.0 access tokens from the NRF"
   ATTACHED=1
 fi
 

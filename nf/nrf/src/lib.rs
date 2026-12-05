@@ -10,6 +10,7 @@ pub mod disc;
 pub mod managed;
 pub mod nfm;
 pub mod registry;
+pub mod token;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -76,7 +77,14 @@ where
     let nrf = Arc::new(Nrf::new(config));
     tracing::info!(addr = %listener.local_addr()?, "NRF serving SBI");
     let watchdog = tokio::spawn(watch_heartbeats(nrf.clone()));
-    let result = corus_sbi::server::serve(listener, nfm::router(nrf.clone()).merge(disc::router(nrf)), shutdown).await;
+    let result = corus_sbi::server::serve(
+        listener,
+        nfm::router(nrf.clone())
+            .merge(disc::router(nrf.clone()))
+            .merge(token::router(nrf)),
+        shutdown,
+    )
+    .await;
     watchdog.abort();
     result.context("serving SBI")
 }

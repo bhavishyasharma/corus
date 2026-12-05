@@ -115,6 +115,8 @@ struct Loaded {
     peers: Arc<WebPkiServerVerifier>,
     /// Servers chaining to the client trust anchors, if there are any.
     clients_side: Option<Arc<WebPkiServerVerifier>>,
+    /// The trust anchors.
+    roots: Arc<RootCertStore>,
     identity: Identity,
 }
 
@@ -266,7 +268,7 @@ fn load(c: &TlsConfig, provider: &Arc<CryptoProvider>) -> Result<Loaded, TlsErro
     // HTTP/2 (TS 29.500 §5.2.2), or HTTP/1.1 for tools.
     server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-    let peers = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
+    let peers = WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
         .build()
         .map_err(|e| TlsError::Verifier(e.to_string()))?;
     let clients_side = match others {
@@ -283,6 +285,7 @@ fn load(c: &TlsConfig, provider: &Arc<CryptoProvider>) -> Result<Loaded, TlsErro
         server: Arc::new(server),
         peers,
         clients_side,
+        roots,
         identity,
     })
 }
@@ -317,6 +320,47 @@ impl Tls {
     /// What the certificate says of this NF.
     pub fn identity(&self) -> Identity {
         self.0.current().identity.clone()
+    }
+
+    /// The certificate, then the chain up to a trust anchor, as now.
+    pub fn certificate_chain(&self) -> Vec<CertificateDer<'static>> {
+        self.0.current().key.cert.clone()
+    }
+
+    /// An ES256 signature of `message` (RFC 7518 §3.4: r and s, 64 octets)
+    /// with the current key; none unless it is a P-256 key.
+    pub fn sign_es256(&self, message: &[u8]) -> Option<Vec<u8>> {
+        let signer = self
+            .0
+            .current()
+            .key
+            .key
+            .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])?;
+        let der = signer.sign(message).ok()?;
+        let signature = p256::ecdsa::Signature::from_der(&der).ok()?;
+        Some(signature.to_bytes().to_vec())
+    }
+
+    /// Check that `certificate` (DER), with `intermediates`, chains to the
+    /// trust anchors and may authenticate a server, as it would on a TLS
+    /// connection, and say what it says of its NF.
+    pub fn verify_certificate(&self, certificate: &[u8], intermediates: &[Vec<u8>]) -> Result<Identity, String> {
+        let roots = self.0.current().roots.clone();
+        let end_entity = CertificateDer::from(certificate.to_vec());
+        let cert = webpki::EndEntityCert::try_from(&end_entity).map_err(|e| e.to_string())?;
+        let intermediates: Vec<CertificateDer<'_>> =
+            intermediates.iter().map(|c| CertificateDer::from(c.clone())).collect();
+        cert.verify_for_usage(
+            self.0.provider.signature_verification_algorithms.all,
+            &roots.roots,
+            &intermediates,
+            UnixTime::now(),
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Identity::of(certificate))
     }
 
     /// Read the files again. Returns whether they changed; on an error the

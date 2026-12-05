@@ -191,6 +191,9 @@ The test passes when all of these hold:
   gNB, told of the second AMF worker, has an N2 association with each
   (with the lab's UERANSIM patch, `lab/ueransim`); scaled in again, they
   stay registered with the NRF;
+- the AMF, the AUSF and the SMF reach the AUSF's, the UDM's and the AMF's
+  services that require OAuth 2.0 access tokens with tokens from the
+  NRF;
 - the NRF, its certificate renewed in its Secret, serves the new one
   without a restart;
 - when the AMF's pod is deleted, the replacement serves the same managed

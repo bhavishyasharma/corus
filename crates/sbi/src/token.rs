@@ -127,6 +127,22 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Check an ES256 signature (RFC 7518 §3.4: r and s) of `message` with the
+/// public key of `certificate` (DER), a P-256 key.
+pub fn verify_with_certificate(certificate: &[u8], message: &[u8], signature: &[u8]) -> Result<(), String> {
+    use x509_cert::der::Decode;
+    let cert = x509_cert::Certificate::from_der(certificate).map_err(|e| e.to_string())?;
+    let key = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .raw_bytes();
+    let key = VerifyingKey::from_sec1_bytes(key).map_err(|_| "the certificate's key is not P-256".to_string())?;
+    let signature = Signature::from_slice(signature).map_err(|_| "the signature is malformed".to_string())?;
+    key.verify(message, &signature)
+        .map_err(|_| "the token's signature does not verify".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -112,7 +112,10 @@ impl SbiClient {
         let mut builder = reqwest::Client::builder()
             .http2_prior_knowledge()
             .timeout(timeout)
-            .dns_resolver(ProfileResolver);
+            .dns_resolver(ProfileResolver)
+            // Followed here (`exchange`), keeping the access token: reqwest
+            // drops it when the host changes.
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(tls) = tls {
             builder = builder.tls_backend_preconfigured(tls.client_config());
         }
@@ -225,14 +228,12 @@ impl SbiClient {
         parts: &[Part],
     ) -> Result<SbiResponse<Multipart<T>>, ClientError> {
         let json = serde_json::to_vec(json).expect("SBI request bodies serialize");
-        let request = self.request(method, url);
-        let request = if parts.is_empty() {
-            request.header(header::CONTENT_TYPE, APPLICATION_JSON).body(json)
+        let body = if parts.is_empty() {
+            (APPLICATION_JSON.to_string(), json)
         } else {
-            let (content_type, body) = multipart::encode(&json, parts);
-            request.header(header::CONTENT_TYPE, content_type).body(body)
+            multipart::encode(&json, parts)
         };
-        let response = request.send().await?;
+        let response = self.exchange(method, url, Some(body)).await?;
         let status = response.status();
         let headers = response.headers().clone();
         let content_type = content_type_of(&headers);
@@ -300,12 +301,13 @@ impl SbiClient {
         url: &str,
         body: Option<(&str, &B)>,
     ) -> Result<SbiResponse<T>, ClientError> {
-        let mut request = self.request(method, url);
-        if let Some((content_type, body)) = body {
-            let bytes = serde_json::to_vec(body).expect("SBI request bodies serialize");
-            request = request.header(header::CONTENT_TYPE, content_type).body(bytes);
-        }
-        let response = request.send().await?;
+        let body = body.map(|(content_type, body)| {
+            (
+                content_type.to_string(),
+                serde_json::to_vec(body).expect("SBI request bodies serialize"),
+            )
+        });
+        let response = self.exchange(method, url, body).await?;
         let status = response.status();
         let headers = response.headers().clone();
         let content_type = content_type_of(&headers);
@@ -332,6 +334,82 @@ impl SbiClient {
             Some(crate::parse_json(&bytes).map_err(|source| ClientError::InvalidBody { status, source })?)
         };
         Ok(SbiResponse { status, headers, body })
+    }
+}
+
+impl SbiClient {
+    /// Send a request and take its answer:
+    ///
+    /// - with an access token where the producer's profile requires one, and
+    ///   once with a new one if the producer challenges it (401 with
+    ///   `WWW-Authenticate: Bearer`, TS 29.500 §6.7.3);
+    /// - following a redirect (307 or 308, TS 29.500 §6.10.9) with the same
+    ///   request, token and all.
+    async fn exchange(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<(String, Vec<u8>)>,
+    ) -> Result<reqwest::Response, ClientError> {
+        let service = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.path_segments().and_then(|mut s| s.next()).map(str::to_string))
+            .unwrap_or_default();
+        let mut token = if crate::oauth::required(&service) {
+            match crate::oauth::token(&service, false).await {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    tracing::warn!(error = %e, "sending without an access token");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut url = url.to_string();
+        let mut renewed = false;
+        let mut hops = 0;
+        loop {
+            let mut request = self.request(method.clone(), &url);
+            if let Some((content_type, bytes)) = &body {
+                request = request.header(header::CONTENT_TYPE, content_type).body(bytes.clone());
+            }
+            if let Some(token) = &token {
+                request = request.bearer_auth(token);
+            }
+            let response = request.send().await?;
+            let status = response.status();
+            if matches!(status, StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT) && hops < 10 {
+                let next = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|l| l.to_str().ok())
+                    .and_then(|l| reqwest::Url::parse(&url).ok()?.join(l).ok());
+                if let Some(next) = next {
+                    hops += 1;
+                    url = next.to_string();
+                    continue;
+                }
+            }
+            let challenged = status == StatusCode::UNAUTHORIZED
+                && response
+                    .headers()
+                    .get(header::WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("Bearer"));
+            if challenged && !renewed && crate::tls::installed().is_some() {
+                renewed = true;
+                match crate::oauth::token(&service, true).await {
+                    Ok(t) => {
+                        crate::oauth::learn_required(&service);
+                        token = Some(t);
+                        continue;
+                    }
+                    Err(e) => tracing::warn!(error = %e, "the producer wants an access token"),
+                }
+            }
+            return Ok(response);
+        }
     }
 }
 
