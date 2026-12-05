@@ -7,6 +7,10 @@
 //! `ManagedElement` (with everything it contains) to
 //! `<MnS root>/ManagedElement=<id>`, waiting up to 10 s for the NF to
 //! listen. The MnS root is such as `http://127.0.0.1:7900/ProvMnS/v19`.
+//!
+//! `--tls <dir>` first: reach an "https" MnS root with mutually
+//! authenticated TLS, presenting `<dir>/tls.crt` (key `<dir>/tls.key`) and
+//! trusting `<dir>/ca.crt`, the files of a Kubernetes TLS Secret.
 
 use std::time::Duration;
 
@@ -15,15 +19,30 @@ use serde_json::Value;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let usage = "usage: corus-test-em <MnS root> <ManagedElement.json>…";
+    let mut args = std::env::args().skip(1).peekable();
+    let usage = "usage: corus-test-em [--tls <dir>] <MnS root> <ManagedElement.json>…";
+    let tls = if args.peek().map(String::as_str) == Some("--tls") {
+        args.next();
+        let dir = std::path::PathBuf::from(args.next().context(usage)?);
+        Some(corus_sbi::tls::Tls::load(corus_sbi::tls::TlsConfig {
+            certificate: dir.join("tls.crt"),
+            private_key: dir.join("tls.key"),
+            trust_anchors: dir.join("ca.crt"),
+        })?)
+    } else {
+        None
+    };
     let root = args.next().context(usage)?;
     let files: Vec<String> = args.collect();
     if files.is_empty() {
         bail!(usage);
     }
     corus_sbi::tls::crypto_provider();
-    let http = reqwest::Client::new();
+    let mut http = reqwest::Client::builder();
+    if let Some(tls) = &tls {
+        http = http.tls_backend_preconfigured(tls.client_config_any_http());
+    }
+    let http = http.build()?;
     for file in files {
         let text = std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?;
         let me: Value = serde_json::from_str(&text).with_context(|| format!("parsing {file}"))?;

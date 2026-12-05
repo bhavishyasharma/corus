@@ -53,6 +53,10 @@ pub struct TlsFiles {
     /// (TS 33.501 §13.1.0). It names the NF Instance ID (TS 33.310
     /// §6.1.3c.3). Without it the SBI is cleartext (h2c).
     pub sbi: Option<corus_sbi::tls::TlsConfig>,
+    /// The VNF OAM certificate, for mutually authenticated TLS on the
+    /// provisioning MnS and its notifications (ADR 0006 §7; IFA026
+    /// §5.2.4.1). Without it the MnS is cleartext.
+    pub mns: Option<corus_sbi::tls::TlsConfig>,
 }
 
 impl Bootstrap {
@@ -467,8 +471,26 @@ where
     }
     let key = bootstrap.mns.store_key.clone().unwrap_or_else(|| F::NF.to_string());
     let store = open_store(&bootstrap.mns.store, &key).await;
+    let tls = bootstrap.tls.mns.clone().map(corus_sbi::tls::Tls::load).transpose()?;
+    let reload = tls.as_ref().map(|tls| {
+        tracing::info!(certificate = %tls.config().certificate.display(), "the MnS uses mutually authenticated TLS");
+        tls.watch()
+    });
     let listener = tokio::net::TcpListener::bind(bootstrap.mns.bind).await?;
-    serve(function, settings, store, listener, bootstrap.mns.uri.clone(), shutdown).await
+    let result = serve(
+        function,
+        settings,
+        store,
+        listener,
+        bootstrap.mns.uri.clone(),
+        tls,
+        shutdown,
+    )
+    .await;
+    if let Some(reload) = reload {
+        reload.abort();
+    }
+    result
 }
 
 /// The NF's store, waiting until it can be reached: in a VNF it is
@@ -490,13 +512,15 @@ async fn open_store(config: &crate::StoreConfig, key: &str) -> Store {
 
 /// [`run`] on a bound listener with an open store. `uri` is the MnS root as
 /// consumers reach it, for the `href` of notifications; by default the
-/// listener's address.
+/// listener's address. `tls` is the VNF OAM certificate, if the MnS has
+/// one.
 pub async fn serve<F, S>(
     function: F,
     settings: Settings,
     store: Store,
     listener: tokio::net::TcpListener,
     uri: Option<String>,
+    tls: Option<corus_sbi::tls::Tls>,
     shutdown: S,
 ) -> anyhow::Result<()>
 where
@@ -504,17 +528,18 @@ where
     S: Future<Output = ()> + Send + 'static,
 {
     let local = listener.local_addr()?;
-    let uri = uri.unwrap_or_else(|| format!("http://{local}{}", crate::BASE_PATH));
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let uri = uri.unwrap_or_else(|| format!("{scheme}://{local}{}", crate::BASE_PATH));
     let host = Arc::new(Host::new(function, settings));
     let _ = host.store.set(store.clone());
-    let mns = Mns::start(host.clone(), store, uri.trim_end_matches('/').to_string()).await?;
+    let mns = Mns::start(host.clone(), store, uri.trim_end_matches('/').to_string(), tls.clone()).await?;
     let _ = host.mns.set(Arc::downgrade(&mns));
     // A tree loaded from the store started the NF; report its ID too.
     if let Ok(Some((ldn, _))) = Host::<F>::locate(&mns.tree()) {
         host.report_id(ldn);
     }
     tracing::info!(class = F::CLASS, %local, "provisioning MnS ready");
-    crate::serve(listener, mns.clone(), shutdown).await?;
+    crate::serve(listener, mns.clone(), tls, shutdown).await?;
     // Other workers of this NF still serving keep its NRF registration.
     match mns.other_workers().await {
         Ok(0) => {}

@@ -118,7 +118,14 @@ pub struct Writing<'a> {
 impl Mns {
     /// Load the stored tree, apply it, and get ready to serve. `base_uri`
     /// is this producer's `{MnSRoot}/ProvMnS/v19`, for notifications.
-    pub async fn start(nf: Arc<dyn ManagedNf>, store: Store, base_uri: String) -> anyhow::Result<Arc<Self>> {
+    /// `tls`: the VNF OAM certificate, which notifications present to
+    /// their recipients (ADR 0006 §7).
+    pub async fn start(
+        nf: Arc<dyn ManagedNf>,
+        store: Store,
+        base_uri: String,
+        tls: Option<corus_sbi::tls::Tls>,
+    ) -> anyhow::Result<Arc<Self>> {
         let stored = store.load_versioned().await?;
         let (tree, version) = match stored {
             Some(s) => (
@@ -130,7 +137,7 @@ impl Mns {
         let worker = store.join().await;
         let mns = Arc::new(Mns {
             nf,
-            notifier: ntf::Notifier::new(base_uri, worker.notifier()),
+            notifier: ntf::Notifier::new(base_uri, worker.notifier(), tls.as_ref()),
             worker,
             store,
             write: AsyncMutex::new(()),
@@ -343,13 +350,20 @@ pub fn router(mns: Arc<Mns>) -> Router {
 }
 
 /// Serve the provisioning MnS until `shutdown`.
-pub async fn serve<F>(listener: tokio::net::TcpListener, mns: Arc<Mns>, shutdown: F) -> std::io::Result<()>
+///
+/// With `tls`, the VNF OAM certificate, over mutually authenticated TLS
+/// (TS 28.532; TS 33.210): only clients whose certificates chain to its
+/// trust anchors may manage the NF (ADR 0006 §7).
+pub async fn serve<F>(
+    listener: tokio::net::TcpListener,
+    mns: Arc<Mns>,
+    tls: Option<corus_sbi::tls::Tls>,
+    shutdown: F,
+) -> std::io::Result<()>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    axum::serve(listener, router(mns))
-        .with_graceful_shutdown(shutdown)
-        .await
+    corus_sbi::server::serve_with(listener, router(mns), tls, shutdown).await
 }
 
 #[derive(Debug, Default, Deserialize)]

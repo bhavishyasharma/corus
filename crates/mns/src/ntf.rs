@@ -94,13 +94,22 @@ struct Inner {
 }
 
 impl Notifier {
-    pub fn new(base_uri: String, active: watch::Receiver<bool>) -> Self {
+    /// Notifications present `tls`, if given, to recipients that ask for
+    /// a client certificate, and check "https" recipients against its
+    /// trust anchors.
+    pub fn new(base_uri: String, active: watch::Receiver<bool>, tls: Option<&corus_sbi::tls::Tls>) -> Self {
         Notifier {
             inner: Arc::new(Inner {
                 base_uri,
                 client: {
                     corus_sbi::tls::crypto_provider();
-                    reqwest::Client::new()
+                    let builder = reqwest::Client::builder();
+                    match tls {
+                        Some(tls) => builder.tls_backend_preconfigured(tls.client_config_any_http()),
+                        None => builder,
+                    }
+                    .build()
+                    .expect("a notification client")
                 },
                 next_id: AtomicU64::new(1),
                 queues: Mutex::default(),

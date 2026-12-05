@@ -591,6 +591,12 @@ tree from the store, and a healed store comes back with its volume.
   with that certificate;
 - IFA026 §5.2.4.1: the VNF OAM certificate is "used for securing the
   connection between VNFCI and NFV-MANO/EM".
+- In `corus-mns`: the bootstrap's `[tls.mns]` names the certificate, key
+  and trust anchors, reloaded as `[tls.sbi]` is (§5). The MnS then
+  refuses clients without a certificate from those anchors, and its
+  notifications present the certificate to "https" recipients and check
+  theirs against the same anchors. `href` uses "https". Without
+  `[tls.mns]` the MnS is cleartext.
 
 **Authorisation.**
 

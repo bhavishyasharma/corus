@@ -246,6 +246,14 @@ impl Tls {
         config.alpn_protocols = vec![b"h2".to_vec()];
         config
     }
+
+    /// [`Tls::client_config`] for a server that may speak HTTP/2 or
+    /// HTTP/1.1, such as an EM's notification receiver.
+    pub fn client_config_any_http(&self) -> ClientConfig {
+        let mut config = self.client_config();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        config
+    }
 }
 
 /// Delegates to the identity as it is now.
