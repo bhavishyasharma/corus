@@ -1,7 +1,12 @@
 //! Static authorization (TS 33.501 §13.3.0): without access tokens, "the
 //! NF Service Producer shall check authorization of the NF Service Consumer
-//! based on its local policy". The policy here: a service's consumers are
-//! the NF types TS 23.502 §5.2 names as its known or example consumers.
+//! based on its local policy". The policy is the operator's ([`Policy`],
+//! from the NF's `managedNFProfile`, TS 28.541): a service's consumers are
+//!
+//! 1. the `allowedNfTypes` of its entry in the policy's services, if any;
+//! 2. else the NF's `allowedNfTypes`, if set;
+//! 3. else the NF types TS 23.502 §5.2 names as the service's known or
+//!    example consumers.
 //!
 //! - A producer refuses a request to one of its services whose client
 //!   certificate names none of them (403). An SCP's requests pass: they may
@@ -10,8 +15,15 @@
 //!   29.510 §6.1.6.2.3), so the NRF lets only them discover it (§13.3.1.3).
 //! - In cleartext nothing is checked: NDS/IP or physical security
 //!   authenticates (§13.1).
-//! - A service not listed has no restriction: the UDSF's, which "Any NF"
-//!   uses, and those corus does not serve.
+//! - A service with none of these has no restriction: the UDSF's, which
+//!   "Any NF" uses, and those corus does not serve.
+//! - A process runs one NF, so it has one policy ([`set_policy`]), which
+//!   takes effect at once; [`crate::nrf::Registration`] then registers the
+//!   NF's profile again.
+
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::Request;
 use axum::middleware::Next;
@@ -21,8 +33,8 @@ use http::StatusCode;
 use crate::SbiError;
 use crate::server::ClientIdentity;
 
-/// The NF types that may consume each service, by service name (TS 29.510
-/// `ServiceName`).
+/// The NF types TS 23.502 names as each service's consumers, by service
+/// name (TS 29.510 `ServiceName`): the default policy.
 const CONSUMERS: &[(&str, &[&str])] = &[
     // TS 23.502 table 5.2.2.1-1 (the AMF's).
     (
@@ -68,9 +80,81 @@ const CONSUMERS: &[(&str, &[&str])] = &[
     ("nchf-convergedcharging", &["SMF", "AMF", "SMSF", "NEF"]),
 ];
 
-/// The NF types that may consume `service`, if it is restricted.
-pub fn consumers(service: &str) -> Option<&'static [&'static str]> {
+/// The NF types TS 23.502 names as `service`'s consumers, if any.
+pub fn default_consumers(service: &str) -> Option<&'static [&'static str]> {
     CONSUMERS.iter().find(|(s, _)| *s == service).map(|(_, c)| *c)
+}
+
+/// The operator's policy: which NF types may consume this NF's services.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Policy {
+    /// The NF's `allowedNfTypes`: for its services without their own.
+    pub nf: Option<Vec<String>>,
+    /// Each service's `allowedNfTypes`, by service name.
+    pub services: BTreeMap<String, Vec<String>>,
+}
+
+impl Policy {
+    /// Where `service`'s consumers come from, and which they are.
+    fn consumers(&self, service: &str) -> Option<(Source, Vec<String>)> {
+        if let Some(types) = self.services.get(service) {
+            return Some((Source::Service, types.clone()));
+        }
+        if let Some(types) = &self.nf {
+            return Some((Source::Nf, types.clone()));
+        }
+        default_consumers(service).map(|c| (Source::Default, c.iter().map(|t| t.to_string()).collect()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Service,
+    Nf,
+    Default,
+}
+
+static POLICY: RwLock<Option<Policy>> = RwLock::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Make `policy` this process's; returns whether it changed.
+pub fn set_policy(policy: Policy) -> bool {
+    let mut current = POLICY.write().unwrap_or_else(|e| e.into_inner());
+    if current.as_ref().unwrap_or(&Policy::default()) == &policy {
+        return false;
+    }
+    *current = Some(policy);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// This process's policy.
+pub fn policy() -> Policy {
+    POLICY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+/// How many times the policy has changed: a registration compares it.
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
+/// The NF types that may consume `service` under this process's policy, if
+/// it is restricted.
+pub fn consumers(service: &str) -> Option<Vec<String>> {
+    policy().consumers(service).map(|(_, c)| c)
+}
+
+/// A service's `allowedNfTypes` for its NF profile: its own or the
+/// default, not the NF's, which the profile carries itself.
+pub(crate) fn service_allowed_nf_types(service: &str) -> Option<Vec<String>> {
+    match policy().consumers(service)? {
+        (Source::Nf, _) => None,
+        (_, types) => Some(types),
+    }
 }
 
 /// Middleware: refuse a request to a restricted service from a client whose

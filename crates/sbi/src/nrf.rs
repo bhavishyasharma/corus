@@ -129,10 +129,6 @@ pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, at: impl Into<Endpoint>, 
                 "nfServiceStatus": "REGISTERED",
                 "ipEndPoints": [{ "ipv4Address": ip, "transport": "TCP", "port": addr.port() }],
             });
-            // Who may discover and use it (TS 33.501 §13.3.0, §13.3.1.3).
-            if let Some(consumers) = crate::authz::consumers(s.name) {
-                service["allowedNfTypes"] = json!(consumers);
-            }
             if let Some(fqdn) = &at.fqdn {
                 service["fqdn"] = json!(fqdn);
             }
@@ -149,7 +145,36 @@ pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, at: impl Into<Endpoint>, 
     if let Some(fqdn) = &at.fqdn {
         profile["fqdn"] = json!(fqdn);
     }
-    serde_json::from_value(profile).expect("the profile fits the NFProfile model")
+    let profile = serde_json::from_value(profile).expect("the profile fits the NFProfile model");
+    with_policy(&profile)
+}
+
+/// `profile` with the authorization policy as it is now
+/// ([`crate::authz`]): who may discover and use the NF and each service
+/// (`allowedNfTypes`, TS 29.510 §6.1.6.2.2, §6.1.6.2.3).
+pub fn with_policy(profile: &NfProfile) -> NfProfile {
+    let mut doc = serde_json::to_value(profile).expect("a profile serializes");
+    match crate::authz::policy().nf {
+        Some(types) => doc["allowedNfTypes"] = json!(types),
+        None => {
+            if let Some(o) = doc.as_object_mut() {
+                o.remove("allowedNfTypes");
+            }
+        }
+    }
+    let services = doc.get_mut("nfServices").and_then(Value::as_array_mut);
+    for service in services.into_iter().flatten() {
+        let name = service["serviceName"].as_str().unwrap_or_default().to_string();
+        match crate::authz::service_allowed_nf_types(&name) {
+            Some(types) => service["allowedNfTypes"] = json!(types),
+            None => {
+                if let Some(o) = service.as_object_mut() {
+                    o.remove("allowedNfTypes");
+                }
+            }
+        }
+    }
+    serde_json::from_value(doc).expect("the profile fits the NFProfile model")
 }
 
 /// The address to advertise for an NF bound to `bind`.
@@ -353,6 +378,8 @@ pub struct Registration {
 
 /// Wait between attempts while the NRF is unreachable.
 const RETRY: Duration = Duration::from_secs(2);
+/// How often a registration looks for a changed authorization policy.
+const POLICY_CHECK: Duration = Duration::from_secs(1);
 
 /// Whether this process's registrations stay at the NRF when they stop:
 /// set when other workers of the same NF instance still serve, which keep
@@ -392,9 +419,12 @@ impl Registration {
     }
 }
 
-async fn keep_registered(client: NrfClient, profile: NfProfile) {
+async fn keep_registered(client: NrfClient, mut profile: NfProfile) {
     let id = profile.nf_instance_id.0;
     'register: loop {
+        // The authorization policy as it is now (it may have changed).
+        let generation = crate::authz::generation();
+        profile = with_policy(&profile);
         let timer = match client.register(&profile).await {
             Ok(stored) => {
                 let timer = stored.heart_beat_timer.map_or(10, |t| t.get());
@@ -408,7 +438,15 @@ async fn keep_registered(client: NrfClient, profile: NfProfile) {
             }
         };
         loop {
-            tokio::time::sleep(timer).await;
+            // Until the next heartbeat; sooner if the policy changes.
+            let due = Instant::now() + timer;
+            while Instant::now() < due {
+                tokio::time::sleep(POLICY_CHECK.min(due - Instant::now())).await;
+                if crate::authz::generation() != generation {
+                    tracing::info!(nf_instance_id = %id, "the authorization policy changed; registering again");
+                    continue 'register;
+                }
+            }
             match client.heartbeat(id).await {
                 Ok(()) => tracing::trace!(nf_instance_id = %id, "heartbeat"),
                 Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => {
@@ -424,6 +462,20 @@ async fn keep_registered(client: NrfClient, profile: NfProfile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_without_services_takes_the_policy_again() {
+        let at: SocketAddr = "10.0.0.7:443".parse().unwrap();
+        let profile = nf_profile(Uuid::new_v4(), "NEF", at, &[]);
+        // As a registration does, each time it registers.
+        let again = with_policy(&with_policy(&profile));
+        assert!(
+            serde_json::to_value(again)
+                .unwrap()
+                .get("nfServices")
+                .is_none_or(|s| !s.is_null())
+        );
+    }
 
     #[test]
     fn fqdns_are_checked() {

@@ -51,5 +51,39 @@ async fn a_service_serves_its_consumers() {
         status(nf("amf2", &["AMF"]).get(&format!("{base}/nudm-callback/v1/x")).await),
         StatusCode::OK
     );
+
+    // The operator's policy (TS 28.541 managedNFProfile): a service's own
+    // allowedNfTypes first, then the NF's, then TS 23.502's.
+    use corus_sbi::authz::{Policy, set_policy};
+    let mut policy = Policy::default();
+    policy.services.insert("nudm-ueau".into(), vec!["AMF".into()]);
+    assert!(set_policy(policy.clone()));
+    assert!(!set_policy(policy), "unchanged");
+    assert_eq!(status(nf("amf3", &["AMF"]).get(&ueau).await), StatusCode::OK);
+    assert_eq!(status(nf("ausf2", &["AUSF"]).get(&ueau).await), StatusCode::FORBIDDEN);
+    set_policy(Policy {
+        nf: Some(vec!["SMF".into()]),
+        services: Default::default(),
+    });
+    assert_eq!(status(nf("smf", &["SMF"]).get(&ueau).await), StatusCode::OK);
+    assert_eq!(status(nf("ausf3", &["AUSF"]).get(&ueau).await), StatusCode::FORBIDDEN);
+    // A profile follows it: the NF's allowedNfTypes, and no service's.
+    let service = corus_sbi::nrf::Service {
+        name: "nudm-ueau",
+        api_version_in_uri: "v1",
+        api_full_version: "1.0.0",
+    };
+    let at: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let profile =
+        serde_json::to_value(corus_sbi::nrf::nf_profile(uuid::Uuid::new_v4(), "UDM", at, &[service])).unwrap();
+    assert_eq!(profile["allowedNfTypes"], serde_json::json!(["SMF"]));
+    assert!(profile["nfServices"][0].get("allowedNfTypes").is_none());
+    // Back to the default.
+    set_policy(Policy::default());
+    assert_eq!(status(nf("ausf4", &["AUSF"]).get(&ueau).await), StatusCode::OK);
+    let profile =
+        serde_json::to_value(corus_sbi::nrf::nf_profile(uuid::Uuid::new_v4(), "UDM", at, &[service])).unwrap();
+    assert!(profile.get("allowedNfTypes").is_none());
+    assert_eq!(profile["nfServices"][0]["allowedNfTypes"], serde_json::json!(["AUSF"]));
     let _ = std::fs::remove_dir_all(&dir);
 }

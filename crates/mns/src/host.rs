@@ -257,6 +257,50 @@ pub fn nrf_api_root(mcc: &str, mnc: &str) -> String {
     )
 }
 
+/// The operator's authorization policy for an NF (TS 33.501 §13.3.0), in
+/// its function's `managedNFProfile` (TS 28.541 `ManagedNFProfile`): the
+/// NF's `allowedNfTypes`, and each service's in `nfServiceList`, by its
+/// `serviceName`. Every type must be a TS 29.510 `NFType`.
+pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Policy, MnsError> {
+    let bad = |why: String| {
+        MnsError::validation(format!("managedNFProfile: {why}"))
+            .with_bad("badAttributes", vec!["managedNFProfile".to_string()])
+    };
+    let types = |at: &str, v: &Value| -> Result<Vec<String>, MnsError> {
+        let list = v
+            .as_array()
+            .ok_or_else(|| bad(format!("{at} must be a list of NF types")))?;
+        list.iter()
+            .map(|t| {
+                let t = t.as_str().unwrap_or_default();
+                serde_json::from_value::<corus_sbi_models::NnrfNfManagementNfTypeKnown>(json!(t))
+                    .map(|_| t.to_string())
+                    .map_err(|_| bad(format!("{at}: {t:?} is not an NF type")))
+            })
+            .collect()
+    };
+    let mut policy = corus_sbi::authz::Policy::default();
+    let Some(profile) = crate::attributes(function).get("managedNFProfile") else {
+        return Ok(policy);
+    };
+    if let Some(v) = profile.get("allowedNfTypes") {
+        policy.nf = Some(types("allowedNfTypes", v)?);
+    }
+    for (key, service) in profile["nfServiceList"].as_object().into_iter().flatten() {
+        let Some(allowed) = service.get("allowedNfTypes") else {
+            continue;
+        };
+        let name = service["serviceName"]
+            .as_str()
+            .ok_or_else(|| bad(format!("nfServiceList.{key} needs its serviceName")))?;
+        policy.services.insert(
+            name.to_string(),
+            types(&format!("nfServiceList.{key}.allowedNfTypes"), allowed)?,
+        );
+    }
+    Ok(policy)
+}
+
 /// The PLMN of a function MOI: the first of `pLMNInfoList` (or
 /// `plmnInfoList`, `plmnIdList`), else of `managedNFProfile.plmnList`.
 pub fn plmn(function: &Map<String, Value>) -> Option<(String, String)> {
@@ -349,6 +393,17 @@ impl<F: Function> Host<F> {
         })
     }
 
+    fn apply_policy(function: &Map<String, Value>) {
+        match policy_of(function) {
+            Ok(policy) => {
+                if corus_sbi::authz::set_policy(policy.clone()) {
+                    tracing::info!(?policy, "authorization policy");
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "the authorization policy cannot apply"),
+        }
+    }
+
     fn report_id(&self, ldn: Ldn) {
         let Some(mns) = self.mns.get().and_then(Weak::upgrade) else {
             return;
@@ -398,6 +453,7 @@ impl<F: Function> ManagedNf for Host<F> {
             return Ok(());
         };
         let config = self.derive(&ldn, &function)?;
+        policy_of(&function)?;
         if let Some(running) = self.running.lock().expect("host lock").as_ref() {
             self.function.can_update(&running.config, &config)?;
         }
@@ -417,11 +473,13 @@ impl<F: Function> ManagedNf for Host<F> {
             (None, None) => {}
             (None, Some(_)) => {
                 tracing::info!(class = F::CLASS, "function deleted: stopping");
+                corus_sbi::authz::set_policy(Default::default());
                 let r = running.take().expect("running");
                 let _ = r.stop.send(());
             }
             (Some((ldn, function)), None) => match self.derive(&ldn, &function) {
                 Ok(config) => {
+                    Self::apply_policy(&function);
                     tracing::info!(class = F::CLASS, dn = %crate::tree::dn(&ldn), "configured: starting");
                     let (tx, rx) = oneshot::channel::<()>();
                     let stop: BoxFuture<()> = Box::pin(async move {
@@ -441,6 +499,8 @@ impl<F: Function> ManagedNf for Host<F> {
                 Err(e) => tracing::error!(error = %e, "the stored managed objects cannot run"),
             },
             (Some((ldn, function)), Some(r)) => {
+                // The policy applies at once, whatever the NF takes live.
+                Self::apply_policy(&function);
                 if let Ok(config) = self.derive(&ldn, &function)
                     && format!("{:?}", r.config) != format!("{config:?}")
                 {
@@ -804,5 +864,31 @@ mod tests {
         assert_eq!(fqdn(serde_json::json!({})), None);
         let refused = config(serde_json::json!({ "sBIFqdn": "udm" })).unwrap_err();
         assert!(refused.to_string().contains("sBIFqdn"), "{refused}");
+    }
+
+    #[test]
+    fn the_policy_is_the_managed_nf_profiles() {
+        let policy = |profile: serde_json::Value| {
+            let function = serde_json::json!({ "id": "1", "attributes": { "managedNFProfile": profile } });
+            super::policy_of(function.as_object().unwrap())
+        };
+        let p = policy(serde_json::json!({
+            "allowedNfTypes": ["AMF", "SMF"],
+            "nfServiceList": {
+                "ueau": { "serviceInstanceId": "ueau", "serviceName": "nudm-ueau", "allowedNfTypes": ["AUSF"] },
+                "sdm": { "serviceInstanceId": "sdm", "serviceName": "nudm-sdm" },
+            },
+        }))
+        .unwrap();
+        assert_eq!(p.nf, Some(vec!["AMF".to_string(), "SMF".to_string()]));
+        assert_eq!(p.services.len(), 1);
+        assert_eq!(p.services["nudm-ueau"], ["AUSF"]);
+        assert_eq!(
+            policy(serde_json::json!({ "nfInstanceID": "x" })).unwrap(),
+            Default::default()
+        );
+        let refused = policy(serde_json::json!({ "allowedNfTypes": ["AMFF"] })).unwrap_err();
+        assert!(refused.to_string().contains("AMFF"), "{refused}");
+        assert!(policy(serde_json::json!({ "nfServiceList": { "x": { "allowedNfTypes": ["AMF"] } } })).is_err());
     }
 }
