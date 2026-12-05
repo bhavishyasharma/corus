@@ -122,11 +122,12 @@ The VNFD declares:
 - **An internal virtual link** (`VnfVirtualLink`) between the workers and
   the store. It is internal to the VNF, so no customer entity uses it.
 - **Certificates** (IFA011 §7.1.19; SOL001 `tosca.nodes.nfv.Certificate`),
-  in **delegation mode** (§3), once the AMF has TLS:
-  - a `VNFCI_CERT` for SBI and N2 TLS;
-  - a `VNFOAM_CERT` for the MnS.
-  Until then the VNFD declares none, so MANO is not asked for certificates
-  the AMF would not use.
+  in **delegation mode** (§3), required by the worker VDU:
+  - `sbi_certificate`, a `VNFCI_CERT` for SBI TLS (§5), on every NF with
+    an SBI. N2 has none: NDS/IP protects it (TS 33.501 §9.2), which is the
+    operator's;
+  - `oam_certificate`, a `VNFOAM_CERT` for the MnS (§7).
+  The chart value `certificates` names their Secrets.
 - **No configurable properties** beyond the standard ones.
 - **No VNF indicators and no LCM coordination actions.** The optional
   SOL002 interfaces therefore stay optional (§8).
@@ -533,7 +534,10 @@ store (`corus-mns`, `peers.rs`), inside the VNF:
   it (UE-TNLA-binding, TS 38.412 §7).
 - **SBI requests** about a UE another worker serves are redirected there
   (307 with its own apiRoot, TS 29.500 §6.10.9). The NF profile keeps the
-  Service's address.
+  Service's address. The apiRoot names the worker rather than its address:
+  the workers share one SBI certificate, issued before their pods have
+  addresses, which covers each worker's name in the headless Service
+  `corus-amf-workers` (`*.corus-amf-workers.<namespace>.svc`).
 - **A worker that goes** takes its N2 associations with it. Its UEs'
   contexts name it, so the worker each comes back to restores it.
 
@@ -637,7 +641,7 @@ tree from the store, and a healed store comes back with its volume.
      scales them to where the NF's runtime state allows it (§6);
    - the store (PostgreSQL) as a StatefulSet with the volume claim, reached
      only by the workers;
-   - certificate Secrets mounted as volumes, once the NFs have TLS;
+   - certificate Secrets mounted as volumes, which the workers wait for;
    - a Service per interface and for the MnS, plus an internal Service for
      the store.
 4. **A packaging xtask:**

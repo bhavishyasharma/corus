@@ -6,16 +6,22 @@
 #     if pulled from the registry (no push: images are published only for a
 #     release).
 #   - VNFM: installs each package's Helm chart (SOL 018 §7), one namespace
-#     per VNF instance (vnf-<nf>).
+#     per VNF instance (vnf-<nf>), and installs the VNF's certificates (the
+#     VNFD's Certificate nodes, delegation mode) as its Secrets, once its
+#     Services have their addresses;
+#   - the operator's CAs: one for the SBA, which issues each NF's SBI
+#     certificate with its NF Instance ID (TS 33.310 §6.1.3c), and one for
+#     OAM, which issues the VNFs' OAM certificates and the EM's;
 #   - the cluster (for the UPF): Multus, the sysctl the UPF needs allowed,
 #     and two bridge networks standing for N3 and N6, with
 #     NetworkAttachmentDefinitions the VNFM names in the UPF's chart values;
 #   - EM: creates each NF's managed objects through its provisioning MnS,
 #     with the addresses of its Services, as extCpInfo reports them: the
 #     lab's seeds (lab/nrm), rewritten to those addresses.
-# Then every NF reports its NF Instance ID, and each but the NRF and the UPF
-# registers with the NRF (found at its TS 23.003 FQDN) at its SBI Service's
-# address. An NF whose VNFD lets its workers scale (the SCP, the 5G-EIR,
+# Then every NF reports its certificate's NF Instance ID, and each but the
+# NRF and the UPF registers with the NRF (found at its TS 23.003 FQDN, over
+# https) at its SBI Service's address. Every SBI and MnS exchange is over
+# mutually authenticated TLS. An NF whose VNFD lets its workers scale (the SCP, the 5G-EIR,
 # the AMF) is scaled out by one step: both workers serve the same managed
 # objects and NF Instance ID, and a change made through one reaches the
 # other. The
@@ -28,8 +34,10 @@
 # session and pings the data network (the node, as N6's gateway), which
 # pings it back through the UPF, its requests to other NFs going through
 # the two SCP workers. Scaled in again, those NFs stay registered.
-# The AMF's pod and then its store's are deleted: it comes back with the
-# same managed objects and NF Instance ID, without the EM.
+# The NRF's certificate is renewed: it serves the new one without a
+# restart. The AMF's pod and then its store's are deleted: it comes back
+# with the same managed objects and NF Instance ID, without the EM, and
+# registers with the renewed NRF.
 #
 #   deploy/test/k8s/run.sh <node> <out>
 #
@@ -37,7 +45,7 @@
 # <out> is what build.sh made: pkgs/corus-<nf>-<version>.csar for each NF
 # to test, pki/ca.pem that signed them, and images/ the OCI archives they
 # and UERANSIM were built from. Needs kubectl, helm (or $HELM), jq, unzip,
-# and limactl for a VM.
+# openssl, and limactl for a VM.
 set -euo pipefail
 VM=${1:?node: a lima vm or local}; OUT=$(cd "${2:?out dir}" && pwd)
 PKGS=$OUT/pkgs; TRUST=$OUT/pki/ca.pem; IMAGES=$OUT/images
@@ -61,6 +69,34 @@ else
   to_node() { limactl copy "$1" "$VM:$2"; }
 fi
 step() { printf '\n== %s\n' "$*"; }
+# The operator's CAs, for this run only.
+PKI=$WORK/pki; mkdir -p "$PKI"
+new_ca() { # <name>
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+    -keyout "$PKI/$1-ca.key" -out "$PKI/$1-ca.pem" -subj "/CN=corus test $1 CA" \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
+}
+issue() { # <ca> <dir> <common name> <subjectAltName>: a certificate, as a TLS Secret's files
+  mkdir -p "$2"
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$2/tls.key" -out "$2/tls.csr" \
+    -subj "/CN=$3" 2>/dev/null
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=%s\n' \
+    "$4" > "$2/ext"
+  openssl x509 -req -in "$2/tls.csr" -CA "$PKI/$1-ca.pem" -CAkey "$PKI/$1-ca.key" -CAcreateserial -days 2 \
+    -extfile "$2/ext" -out "$2/tls.crt" 2>/dev/null
+  cp "$PKI/$1-ca.pem" "$2/ca.crt"
+}
+new_ca sba; new_ca oam
+# The EM's certificate, and that of an operator's tool reading NFs' SBIs.
+issue oam "$PKI/em" "corus test EM" "DNS:em.test"
+issue sba "$PKI/ops" "corus test operator" "DNS:ops.test"
+em_curl() { curl --cert "$PKI/em/tls.crt" --key "$PKI/em/tls.key" --cacert "$PKI/em/ca.crt" "$@"; }
+# A LibreSSL curl (macOS's) refuses the URN an SBI certificate's
+# subjectAltName has (TS 33.310 §6.1.3c.3) as "invalid name syntax": it
+# then reads the SBIs without checking them. (The NFs do check them.)
+OPS_VERIFY=(--cacert "$PKI/ops/ca.crt")
+curl --version | grep -q LibreSSL && OPS_VERIFY=(--insecure)
+ops_curl() { curl --http2 --cert "$PKI/ops/tls.crt" --key "$PKI/ops/tls.key" "${OPS_VERIFY[@]}" "$@"; }
 # In GitHub Actions, failures are also annotations, readable without the log.
 annotate() { [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=Kubernetes test::$*"; }
 fail() { echo "FAIL: $*" >&2; annotate "$*"; exit 1; }
@@ -211,51 +247,86 @@ NAD
   fi
   "$HELM" install "$nf" "$WORK/$nf"/Artifacts/Charts/*.tgz -n "vnf-$nf" --create-namespace ${values[@]+"${values[@]}"} >/dev/null
 done
+svc_ip() { k -n "vnf-$1" get svc "corus-$1-$2" -o jsonpath='{.spec.clusterIP}'; }
+svc_dns() { echo "corus-$1-$2.vnf-$1.svc"; }
+NRF_FQDN=nrf.5gc.mnc001.mcc001.3gppnetwork.org
+secret() { # <nf> <use> <dir>: the VNF's certificate Secret, created or renewed
+  k -n "vnf-$1" create secret generic "corus-$1-$2-certificate" --type kubernetes.io/tls \
+    --from-file="$3/tls.crt" --from-file="$3/tls.key" --from-file="$3/ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
+}
+sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID and its SBI Service's
+  # addresses; for workers that scale, their names too
+  local san="URI:urn:uuid:$(cat "$WORK/$1.id"),IP:$(svc_ip "$1" sbi),DNS:$(svc_dns "$1" sbi)"
+  [ "$1" = nrf ] && san="$san,DNS:$NRF_FQDN"
+  k -n "vnf-$1" get svc "corus-$1-workers" >/dev/null 2>&1 && san="$san,DNS:*.corus-$1-workers.vnf-$1.svc"
+  issue sba "$2" "corus-$1-sbi" "$san"
+}
+step "VNFM: the VNFs' certificates from the operator's CAs"
+for nf in $NFS; do
+  uuidgen | tr 'A-Z' 'a-z' > "$WORK/$nf.id"
+  if [ "$nf" != upf ]; then
+    sbi_certificate "$nf" "$PKI/$nf-sbi"
+    secret "$nf" sbi "$PKI/$nf-sbi"
+  fi
+  issue oam "$PKI/$nf-oam" "corus-$nf-mns" "IP:$(svc_ip "$nf" mns),DNS:$(svc_dns "$nf" mns)"
+  secret "$nf" oam "$PKI/$nf-oam"
+  echo "$nf: $( [ "$nf" != upf ] && echo "SBI certificate for NF Instance ID $(cat "$WORK/$nf.id"), " )OAM certificate"
+done
 for nf in $NFS; do
   k -n "vnf-$nf" rollout status "deploy/corus-$nf" --timeout 5m >/dev/null || fail "corus-$nf did not start"
   k -n "vnf-$nf" rollout status "statefulset/corus-$nf-store" --timeout 5m >/dev/null || fail "corus-$nf-store did not start"
 done
 k get pods -A -l app.kubernetes.io/part-of=corus
-svc_ip() { k -n "vnf-$1" get svc "corus-$1-$2" -o jsonpath='{.spec.clusterIP}'; }
 
 step "DNS: the NRF of PLMN 001/01 at its TS 23.003 FQDN"
 k -n kube-system create configmap coredns-custom --dry-run=client -o yaml \
   --from-literal=3gppnetwork.server="nrf.5gc.mnc001.mcc001.3gppnetwork.org:53 {
-    hosts { $(svc_ip nrf sbi) nrf.5gc.mnc001.mcc001.3gppnetwork.org }
+    hosts { $(svc_ip nrf sbi) $NRF_FQDN }
 }" | k apply -f - >/dev/null
 k -n kube-system rollout restart deploy/coredns >/dev/null
 k -n kube-system rollout status deploy/coredns --timeout 2m >/dev/null
 
-forward() { # <namespace> <service> <local port> <port>: (re)start a port-forward
-  pkill -f "port-forward svc/$2 $3:" 2>/dev/null || true
-  k -n "$1" port-forward "svc/$2" "$3:$4" >/dev/null 2>&1 &
+try_forward() { # <namespace> <svc/… or pod/…> <local port> <port> <host> <em|ops>: (re)start a
+  # port-forward, reached over TLS as <host>, which the certificate names
+  pkill -f "port-forward [^ ]* $3:" 2>/dev/null || true
+  # kubectl itself, not the function k: its PID is the one to stop.
+  kubectl -n "$1" port-forward "$2" "$3:$4" >/dev/null 2>&1 &
   PIDS+=($!); disown
-  for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$3/" && return; sleep 0.2; done
-  fail "port-forward to $2"
+  for _ in $(seq 50); do
+    "$6_curl" -s -o /dev/null --resolve "$5:$3:127.0.0.1" "https://$5:$3/" && return
+    sleep 0.2
+  done
+  return 1
 }
+forward() { try_forward "$@" || fail "port-forward to $2 as $5"; }
+forward_mns() { forward "vnf-$1" "svc/corus-$1-mns" "$(port "$1")" 8080 "$(svc_dns "$1" mns)" em; }
 port() { # a local port per NF
   local i=0
   for n in $ORDER; do [ "$n" = "$1" ] && echo $((18100 + i)) && return; i=$((i + 1)); done
 }
-mns() { echo "http://127.0.0.1:$(port "$1")/ProvMnS/v19"; }
+mns() { echo "https://$(svc_dns "$1" mns):$(port "$1")/ProvMnS/v19"; }
+em() { # <nf> <curl args…>: the EM's request to the NF's MnS, through its port-forward
+  local nf=$1; shift
+  em_curl --resolve "$(svc_dns "$nf" mns):$(port "$nf"):127.0.0.1" "$@"
+}
 
 step "EM: configure every NF through its provisioning MnS"
 (cd "$ROOT" && cargo build -q -p corus-mns --bin corus-test-em)
 EM="$ROOT/target/debug/corus-test-em"
-scp_url="http://$(svc_ip scp sbi)"
+scp_url="https://$(svc_ip scp sbi)"
 upf_n4=$(has upf && svc_ip upf n4 || echo 192.0.2.1)
 for nf in $NFS; do
   sbi=$( [ "$nf" != upf ] && svc_ip "$nf" sbi || true)
   n2=$( [ "$nf" = amf ] && svc_ip amf n2 || true)
   n4=""; if [ "$nf" = smf ] || [ "$nf" = upf ]; then n4=$(svc_ip "$nf" n4); fi
-  # The lab's seed at this VNF's addresses: SBI at its Service, port 80; the
+  # The lab's seed at this VNF's addresses: SBI at its Service, port 443; the
   # AMF's N2 and the SMF's N4 at theirs; the others' requests through the
   # SCP. The SMF's N4 peer is the UPF's N4 Service (a documentation
   # address without a UPF); the UPF's N3 and N6 are its addresses on the
   # test's networks. No CAPIF: the NEF runs without it.
   jq --arg sbi "$sbi" --arg n2 "$n2" --arg n4 "$n4" --arg scp "$scp_url" --arg upf_n4 "$upf_n4" \
      --arg n3 "$UPF_N3" --arg n6 "$UPF_N6" --arg gw "$DN_GATEWAY" '
-    (.. | objects | select(has("sAP")) | .sAP) |= {host: $sbi, port: 80}
+    (.. | objects | select(has("sAP")) | .sAP) |= {host: $sbi, port: 443}
     | (.. | objects | select(has("EP_N2")) | .EP_N2[].attributes.localAddress.addressWithVlan.iPAddress) |= $n2
     | (.. | objects | select(has("SmfFunction")) | .SmfFunction[].EP_N4[].attributes.remoteAddress) |= $upf_n4
     | (.. | objects | select(has("EP_N4")) | .EP_N4[].attributes.localAddress.addressWithVlan.iPAddress) |= $n4
@@ -266,20 +337,24 @@ for nf in $NFS; do
   ' "$ROOT/lab/nrm/$nf.json" > "$WORK/$nf.json"
   # The SCP has no PLMN to find the NRF from: provision it (TS 23.003 §28.3.2.3.1).
   if [ "$nf" = scp ]; then
-    jq '(.. | objects | select(has("vsDataType")) | .vsData) |= . + {"nrf-api-root": "http://nrf.5gc.mnc001.mcc001.3gppnetwork.org"}' \
+    jq '(.. | objects | select(has("vsDataType")) | .vsData) |= . + {"nrf-api-root": "https://nrf.5gc.mnc001.mcc001.3gppnetwork.org"}' \
       "$WORK/scp.json" > "$WORK/scp2.json" && mv "$WORK/scp2.json" "$WORK/scp.json"
   fi
-  forward "vnf-$nf" "corus-$nf-mns" "$(port "$nf")" 8080
-  "$EM" "$(mns "$nf")" "$WORK/$nf.json" | sed "s/^/$nf: /"
+  forward_mns "$nf"
+  "$EM" --tls "$PKI/em" --resolve "$(svc_dns "$nf" mns)=127.0.0.1" "$(mns "$nf")" "$WORK/$nf.json" | sed "s/^/$nf: /"
 done
 
-forward vnf-nrf corus-nrf-sbi 18099 80
+forward vnf-nrf svc/corus-nrf-sbi 18099 443 "$NRF_FQDN" ops
+nrf() { # <path> <curl args…>: an operator's tool's request to the NRF, at its FQDN
+  local path=$1; shift
+  ops_curl --resolve "$NRF_FQDN:18099:127.0.0.1" "$@" "https://$NRF_FQDN:18099$path"
+}
 instance_id() { # <nf>
   local me; me=$(jq -r .id "$WORK/$1.json")
-  curl -sf "$(mns "$1")/ManagedElement=$me?scopeType=BASE_ALL" | jq -r '[.. | .nfInstanceID? // empty][0] // empty'
+  em "$1" -sf "$(mns "$1")/ManagedElement=$me?scopeType=BASE_ALL" | jq -r '[.. | .nfInstanceID? // empty][0] // empty'
 }
 registered() { # <nf> <id>: the NRF has its profile, at its SBI Service's address
-  curl -sf --http2-prior-knowledge "http://127.0.0.1:18099/nnrf-nfm/v1/nf-instances/$2" \
+  nrf "/nnrf-nfm/v1/nf-instances/$2" -sf \
     | jq -e --arg ip "$(svc_ip "$1" sbi)" '(.ipv4Addresses // []) + [.nfServices[]?.ipEndPoints[]?.ipv4Address] | index($ip)' >/dev/null
 }
 wait_for() { # <what> <command…>
@@ -288,13 +363,16 @@ wait_for() { # <what> <command…>
   fail "$what"
 }
 
-step "Every NF reports its NF Instance ID and registers with the NRF"
+step "Every NF reports its certificate's NF Instance ID and registers with the NRF"
 for nf in $NFS; do
   wait_for "$nf reports its NF Instance ID" test -n "$(instance_id "$nf")"
   id=$(instance_id "$nf")
+  if [ "$nf" != upf ]; then
+    [ "$id" = "$(cat "$WORK/$nf.id")" ] || fail "$nf reports $id, not its certificate's $(cat "$WORK/$nf.id")"
+  fi
   if [ "$nf" != nrf ] && [ "$nf" != upf ]; then
     wait_for "$nf registered with the NRF at $(svc_ip "$nf" sbi)" registered "$nf" "$id"
-    echo "$nf: $id, registered at $(svc_ip "$nf" sbi):80"
+    echo "$nf: $id, registered at https://$(svc_ip "$nf" sbi):443"
   else
     echo "$nf: $id"
   fi
@@ -313,11 +391,13 @@ scale() { # <nf> <workers>: the VNFM's ScaleVnf, to this many workers
   k -n "vnf-$1" rollout status "deploy/corus-$1" --timeout 3m >/dev/null || fail "corus-$1 did not scale to $2"
   # Scaling restarts no worker; the MnS's port-forward may have been to one
   # that scale-in stopped.
-  forward "vnf-$1" "corus-$1-mns" "$(port "$1")" 8080
+  forward_mns "$1"
 }
 workers() { k -n "vnf-$1" get pods -l "app.kubernetes.io/component=$1" -o name; }
-worker_me() { # <nf> <pod> <query>: GET the ManagedElement from one worker's MnS, through the API server
-  k get --raw "/api/v1/namespaces/vnf-$1/pods/${2#pod/}:8080/proxy/ProvMnS/v19/ManagedElement=$(jq -r .id "$WORK/$1.json")?$3" 2>/dev/null
+worker_me() { # <nf> <pod> <query>: GET the ManagedElement from one worker's MnS, through a port-forward to it
+  local host; host=$(svc_dns "$1" mns)
+  try_forward "vnf-$1" "$2" 18190 8080 "$host" em || return 1
+  em_curl -sf --resolve "$host:18190:127.0.0.1" "https://$host:18190/ProvMnS/v19/ManagedElement=$(jq -r .id "$WORK/$1.json")?$3"
 }
 workers_report() { # <nf> <id> <n>: n workers, each reporting this NF Instance ID
   local n=0 p
@@ -341,7 +421,7 @@ if [ -n "$SCALED" ]; then
     scale "$nf" 2
     workers "$nf" | grep -xF "$first" >/dev/null || fail "scaling $nf out restarted its worker"
     wait_for "both $nf workers serve nfInstanceID $id" workers_report "$nf" "$id" 2
-    curl -sf -X PATCH -H 'Content-Type: application/merge-patch+json' \
+    em "$nf" -sf -X PATCH -H 'Content-Type: application/merge-patch+json' \
       -d '{"attributes":{"userLabel":"scaled out"}}' "$(mns "$nf")/ManagedElement=$(jq -r .id "$WORK/$nf.json")" -o /dev/null \
       || fail "changing $nf's ManagedElement"
     wait_for "a change reaches both $nf workers" workers_show "$nf" "scaled out" 2
@@ -462,21 +542,39 @@ amf_reports() { test "$(instance_id amf)" = "$1"; }
 # lab/nrm/amf.json: region 1, set 1), for the next worker.
 UE_CONTEXTS=/nudsf-dr/v1/amf-set-01-001/ue-contexts/records/imsi-001010000000001
 ue_kept() {
-  curl -sf --http2-prior-knowledge "http://127.0.0.1:18098$UE_CONTEXTS" -o /dev/null
+  ops_curl -sf --resolve "$(svc_dns udsf sbi):18098:127.0.0.1" "https://$(svc_dns udsf sbi):18098$UE_CONTEXTS" -o /dev/null
 }
 KEPT=""
 if [ -n "${ATTACHED:-}" ] && has udsf; then
-  forward vnf-udsf corus-udsf-sbi 18098 80
+  forward vnf-udsf svc/corus-udsf-sbi 18098 443 "$(svc_dns udsf sbi)" ops
   wait_for "the AMF kept the UE's context in the UDSF" ue_kept
   KEPT=1
 fi
 
+step "The operator's CA renews the NRF's certificate"
+served_serial() { # the serial number of the certificate the NRF serves
+  openssl s_client -connect 127.0.0.1:18099 -servername "$NRF_FQDN" -cert "$PKI/ops/tls.crt" -key "$PKI/ops/tls.key" \
+    </dev/null 2>/dev/null | openssl x509 -noout -serial 2>/dev/null
+}
+old=$(served_serial)
+[ "$old" = "$(openssl x509 -noout -serial -in "$PKI/nrf-sbi/tls.crt")" ] || fail "the NRF serves another certificate than its Secret's"
+sbi_certificate nrf "$PKI/nrf-renewed"
+secret nrf sbi "$PKI/nrf-renewed"
+new=$(openssl x509 -noout -serial -in "$PKI/nrf-renewed/tls.crt")
+# The kubelet updates the mounted Secret within a minute or so; the NRF
+# reads it within 10 s.
+for _ in $(seq 180); do [ "$(served_serial)" = "$new" ] && break; sleep 1; done
+[ "$(served_serial)" = "$new" ] || fail "the NRF still serves its old certificate ($old)"
+k -n vnf-nrf get pods -l app.kubernetes.io/component=nrf -o jsonpath='{.items[*].status.containerStatuses[*].restartCount}' \
+  | grep -qx 0 || fail "the NRF restarted"
+echo "the NRF serves its renewed certificate ($new), without a restart"
+
 step "Heal the AMF worker: delete its pod"
 k -n vnf-amf delete pod -l app.kubernetes.io/component=amf --wait >/dev/null
 k -n vnf-amf rollout status deploy/corus-amf --timeout 3m >/dev/null
-forward vnf-amf corus-amf-mns "$(port amf)" 8080
+forward_mns amf
 wait_for "the new pod serves the same managed objects" amf_reports "$id"
-wait_for "the new pod registered with the NRF" registered amf "$id"
+wait_for "the new pod registered with the NRF, over its renewed certificate" registered amf "$id"
 echo "the new AMF pod serves with nfInstanceID $id, without the EM"
 if [ -n "$KEPT" ]; then
   ue_kept || fail "the UE's context was lost with the AMF pod"
@@ -487,12 +585,13 @@ step "Heal the store: delete its pod"
 k -n vnf-amf delete pod corus-amf-store-0 --wait >/dev/null
 k -n vnf-amf rollout status statefulset/corus-amf-store --timeout 3m >/dev/null
 wait_for "a change commits to the restarted store" \
-  curl -sf -X PATCH -H 'Content-Type: application/merge-patch+json' \
+  em amf -sf -X PATCH -H 'Content-Type: application/merge-patch+json' \
     -d '{"attributes":{"userLabel":"after the store restarted"}}' "$(mns amf)/ManagedElement=amf-0" -o /dev/null
 k -n vnf-amf delete pod -l app.kubernetes.io/component=amf --wait >/dev/null
 k -n vnf-amf rollout status deploy/corus-amf --timeout 3m >/dev/null
-forward vnf-amf corus-amf-mns "$(port amf)" 8080
-wait_for "the change survived" sh -c "curl -sf '$(mns amf)/ManagedElement=amf-0?scopeType=BASE_ONLY' | grep -q 'after the store restarted'"
+forward_mns amf
+changed() { em amf -sf "$(mns amf)/ManagedElement=amf-0?scopeType=BASE_ONLY" | grep -q 'after the store restarted'; }
+wait_for "the change survived" changed
 test "$(instance_id amf)" = "$id" || fail "the NF Instance ID changed"
 echo "the store kept the managed objects across its restart"
 

@@ -6,6 +6,9 @@
 # its worker has one, and Recreate keeps a second from running even during
 # an upgrade. Each worker knows its own address (CORUS_WORKER_ADDRESS), where
 # it is reached alone: the AMF's TNL association per worker.
+{{- if not (and .Values.certificates .Values.certificates.oam) }}
+{{- fail "certificates.oam: the VNF OAM certificate's Secret is needed" }}
+{{- end }}
 {{- if or (lt (int .Values.workers) 1) (gt (int .Values.workers) (int .Values.nf.maxWorkers)) }}
 {{- fail (printf "workers: %v, but the VNFD allows 1 to %v" .Values.workers .Values.nf.maxWorkers) }}
 {{- end }}
@@ -33,7 +36,7 @@ spec:
         # these and the store's password, which never changes (a hash of the
         # rendered Secret would differ between install and upgrade, and
         # restart every worker when the VNFM only scales).
-        corus/bootstrap: {{ dict "chart" .Chart.Version "nf" .Values.nf "settings" .Values.settings "namespace" .Release.Namespace | toJson | sha256sum }}
+        corus/bootstrap: {{ dict "chart" .Chart.Version "nf" .Values.nf "settings" .Values.settings "certificates" .Values.certificates "namespace" .Release.Namespace | toJson | sha256sum }}
         {{- if .Values.nf.networks }}
         # SOL 018 table 6.2.2.1-3 writes "k8s.cni.cncf.io/networks"; the
         # Network Plumbing Working Group's specification, which Multus
@@ -58,7 +61,7 @@ spec:
         fsGroup: 65532
         {{- end }}
         sysctls:
-          # The managed ports may be below 1024 (SBI: 80): a namespaced
+          # The managed ports may be below 1024 (SBI: 443): a namespaced
           # sysctl Kubernetes counts as safe.
           - name: net.ipv4.ip_unprivileged_port_start
             value: "0"
@@ -78,6 +81,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            {{- if gt (int .Values.nf.maxWorkers) 1 }}
+            # And the domain of its name, which the SBI certificate the
+            # workers share covers: the headless Service's, where the
+            # cluster's DNS names each worker by its address (10-42-0-7.…).
+            - name: CORUS_WORKER_DOMAIN
+              value: "{{ $name }}-workers.{{ .Release.Namespace }}.svc"
+            {{- end }}
           ports:
             {{- range .Values.nf.interfaces }}
             - name: {{ .name }}
@@ -109,6 +119,11 @@ spec:
             - name: bootstrap
               mountPath: /etc/corus
               readOnly: true
+            {{- range $use, $_ := .Values.certificates }}
+            - name: certificate-{{ $use }}
+              mountPath: /etc/corus-tls/{{ $use }}
+              readOnly: true
+            {{- end }}
             {{- range .Values.nf.volumes }}
             - name: {{ .name }}
               mountPath: {{ .path }}
@@ -117,6 +132,14 @@ spec:
         - name: bootstrap
           secret:
             secretName: {{ $name }}-bootstrap
+        {{- range $use, $c := .Values.certificates }}
+        # The VNFD's {{ $use }}_certificate, from the VNFM; the pod waits for it.
+        - name: certificate-{{ $use }}
+          secret:
+            secretName: {{ required (printf "certificates.%s.secretName" $use) $c.secretName | quote }}
+            # The private key: readable by the worker's group only.
+            defaultMode: 0440
+        {{- end }}
         {{- range .Values.nf.volumes }}
         - name: {{ .name }}
           persistentVolumeClaim:

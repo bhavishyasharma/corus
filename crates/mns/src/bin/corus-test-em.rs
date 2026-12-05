@@ -11,6 +11,8 @@
 //! `--tls <dir>` first: reach an "https" MnS root with mutually
 //! authenticated TLS, presenting `<dir>/tls.crt` (key `<dir>/tls.key`) and
 //! trusting `<dir>/ca.crt`, the files of a Kubernetes TLS Secret.
+//! `--resolve <host>=<ip>`: reach `<host>` at `<ip>`, e.g. the MnS's Service
+//! name, which its certificate names, through a port-forward.
 
 use std::time::Duration;
 
@@ -20,18 +22,31 @@ use serde_json::Value;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let usage = "usage: corus-test-em [--tls <dir>] <MnS root> <ManagedElement.json>…";
-    let tls = if args.peek().map(String::as_str) == Some("--tls") {
-        args.next();
-        let dir = std::path::PathBuf::from(args.next().context(usage)?);
-        Some(corus_sbi::tls::Tls::load(corus_sbi::tls::TlsConfig {
-            certificate: dir.join("tls.crt"),
-            private_key: dir.join("tls.key"),
-            trust_anchors: dir.join("ca.crt"),
-        })?)
-    } else {
-        None
-    };
+    let usage = "usage: corus-test-em [--tls <dir>] [--resolve <host>=<ip>]… <MnS root> <ManagedElement.json>…";
+    let mut tls = None;
+    let mut resolve = Vec::new();
+    loop {
+        match args.peek().map(String::as_str) {
+            Some("--tls") => {
+                args.next();
+                let dir = std::path::PathBuf::from(args.next().context(usage)?);
+                tls = Some(corus_sbi::tls::Tls::load(corus_sbi::tls::TlsConfig {
+                    certificate: dir.join("tls.crt"),
+                    private_key: dir.join("tls.key"),
+                    trust_anchors: dir.join("ca.crt"),
+                })?);
+            }
+            Some("--resolve") => {
+                args.next();
+                let arg = args.next().context(usage)?;
+                let (host, ip) = arg.split_once('=').context(usage)?;
+                let ip: std::net::IpAddr = ip.parse().with_context(|| format!("--resolve {arg}"))?;
+                // The port is the URL's.
+                resolve.push((host.to_string(), std::net::SocketAddr::new(ip, 0)));
+            }
+            _ => break,
+        }
+    }
     let root = args.next().context(usage)?;
     let files: Vec<String> = args.collect();
     if files.is_empty() {
@@ -39,6 +54,9 @@ async fn main() -> anyhow::Result<()> {
     }
     corus_sbi::tls::crypto_provider();
     let mut http = reqwest::Client::builder();
+    for (host, addr) in &resolve {
+        http = http.resolve(host, *addr);
+    }
     if let Some(tls) = &tls {
         http = http.tls_backend_preconfigured(tls.client_config_any_http());
     }

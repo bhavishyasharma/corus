@@ -24,6 +24,6 @@ memory-mib = [128, 1024]
 [[interface]]
 name = "sbi"
 protocol = "tcp"
-port = 80
-description = "The UDSF's SBI (HTTP/2, TS 29.500) for other NFs"
+port = 443
+description = "The UDSF's SBI (HTTP/2 over TLS, TS 29.500) for other NFs"
 

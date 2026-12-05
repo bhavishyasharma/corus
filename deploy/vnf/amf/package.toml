@@ -20,5 +20,5 @@ description = "N2 (NGAP over SCTP, TS 38.412) for gNBs"
 [[interface]]
 name = "sbi"
 protocol = "tcp"
-port = 80
-description = "The AMF's SBI (HTTP/2, TS 29.500) for other NFs"
+port = 443
+description = "The AMF's SBI (HTTP/2 over TLS, TS 29.500) for other NFs"

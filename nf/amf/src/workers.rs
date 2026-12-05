@@ -6,10 +6,11 @@
 //! - **Slots.** A worker's slot is in the AMF UE NGAP IDs and 5G-TMSIs it
 //!   assigns, so that no two workers assign the same, and a UE-associated
 //!   message names the worker that serves the UE.
-//! - **Addresses.** Each worker publishes its own N2 and SBI address. Each
-//!   tells its gNBs the others' in AMF CONFIGURATION UPDATE (AMF TNL
-//!   Association to Add List, TS 38.413 §8.7.3), so a gNB connects to every
-//!   worker; and which have gone (to Remove List).
+//! - **Addresses.** Each worker publishes its own N2 and SBI address (the
+//!   SBI by its name, where it has one). Each tells its gNBs the others' in
+//!   AMF CONFIGURATION UPDATE (AMF TNL Association to Add List, TS 38.413
+//!   §8.7.3), so a gNB connects to every worker; and which have gone (to
+//!   Remove List).
 //! - **gNBs.** NG Setup is made once per gNB, on the association it first
 //!   sets up (TS 38.413 §8.7.1), with any worker. That worker records the
 //!   gNB; another that the gNB connects to then serves it as set up.
@@ -61,12 +62,14 @@ impl Member {
     pub fn of(config: &crate::Config) -> Member {
         Member {
             n2: config.worker,
+            // By its name if it has one: the SBI certificate the workers
+            // share names no worker's address.
             sbi: config.worker.map(|ip| {
-                format!(
-                    "{}://{}",
-                    corus_sbi::tls::scheme(),
-                    std::net::SocketAddr::new(ip, config.sbi.bind.port())
-                )
+                let authority = match &config.worker_name {
+                    Some(name) => format!("{name}:{}", config.sbi.bind.port()),
+                    None => std::net::SocketAddr::new(ip, config.sbi.bind.port()).to_string(),
+                };
+                format!("{}://{authority}", corus_sbi::tls::scheme())
             }),
         }
     }

@@ -208,6 +208,41 @@ impl Spec {
         Ok(spec)
     }
 
+    /// The VNF's certificates (ADR 0006 §5, §7), by the names of the VNFD's
+    /// Certificate nodes and of the chart's `certificates`: the VNFCI
+    /// certificate on the SBI, if the NF has one, and the VNF OAM
+    /// certificate on the MnS. (name, certificate_type, subject, SANs, use)
+    fn certificates(&self, nf: &str) -> Vec<(&'static str, &'static str, String, String, &'static str)> {
+        let mut out = Vec::new();
+        if self.interface.iter().any(|i| i.name == "sbi") {
+            let workers = if self.scales() {
+                format!("; DNS *.corus-{nf}-workers.<namespace>.svc, each worker's name")
+            } else {
+                String::new()
+            };
+            out.push((
+                "sbi",
+                "VNFCI_CERT",
+                format!("corus-{nf}-sbi"),
+                format!(
+                    "URI urn:uuid:<the NF Instance ID>; the IP address and FQDNs of the sbi \
+                     Service (TS 33.310 §6.1.3c){workers}"
+                ),
+                "The NF's certificate on the SBI (TS 33.501 §13.1.0), for TLS as \
+                 server and client; it gives the NF its NF Instance ID",
+            ));
+        }
+        out.push((
+            "oam",
+            "VNFOAM_CERT",
+            format!("corus-{nf}-mns"),
+            "the IP address and FQDN of the mns Service".to_string(),
+            "The VNF's certificate on its provisioning MnS, for TLS with the EM; \
+             its trust anchors are the EM's CA",
+        ));
+        out
+    }
+
     fn scales(&self) -> bool {
         self.worker.max_instances > 1
     }
@@ -340,6 +375,17 @@ impl Spec {
                 out.push_str(&format!("  # {}\n  {}: {}\n", v.description, v.name, q(&v.default)));
             }
         }
+        out.push_str(
+            "\n# The VNF's certificates, which the VNFM obtains from the operator's CA for\n\
+             # the VNFD's Certificate nodes (delegation mode): Secrets of type\n\
+             # kubernetes.io/tls, with the CA's certificates as ca.crt. Renewed in\n\
+             # place, they take effect without a restart.\ncertificates:\n",
+        );
+        for (name, ty, _, sans, _) in self.certificates(nf) {
+            out.push_str(&format!(
+                "  # {ty}; subjectAltName: {sans}.\n  {name}:\n    secretName: corus-{nf}-{name}-certificate\n"
+            ));
+        }
         out.push_str("\nimagePullSecrets: []\n");
         out
     }
@@ -444,6 +490,9 @@ impl Spec {
                 v.name.replace('-', "_")
             ));
         }
+        for (name, ..) in self.certificates(nf) {
+            out.push_str(&format!("        - installable_certificate: {name}_certificate\n"));
+        }
         out.push_str(&format!(
             "\n    {nf}_container:\n      type: tosca.nodes.nfv.Vdu.OsContainer\n      properties:\n        \
              name: {nf}\n        description: corus-{nf}\n        requested_cpu_resources: {}   # milli-CPU\n        \
@@ -463,6 +512,35 @@ impl Spec {
                 desc = v.description,
                 id = v.name.replace('-', "_"),
                 gib = v.gib,
+            ));
+        }
+        out.push_str(
+            "    # The VNF's certificates, in delegation mode: the VNFM obtains them\n    \
+             # from the operator's CA and installs them as the chart's Secrets\n    \
+             # (`certificates`), renewing them in place.\n",
+        );
+        for (name, ty, subject, sans, desc) in self.certificates(nf) {
+            out.push_str(&format!(
+                "    {name}_certificate:\n      type: tosca.nodes.nfv.Certificate\n      description: {desc}\n      \
+                 properties:\n        name: {name}\n        certificate_type: {ty}\n        \
+                 certificate_base_profile:\n          id: {name}\n          \
+                 issuer: {issuer}\n          issuer_unique_identifier: {issuer_id}\n          \
+                 subject:\n            common_name: {subject}\n          \
+                 subject_unique_identifier: {subject_id}\n          basic_constraints: \"CA:FALSE\"\n          \
+                 subject_alt_name: {sans}\n\n",
+                desc = q(desc),
+                issuer = q(if ty == "VNFCI_CERT" {
+                    "The operator's CA for the SBA (TS 33.310 §6.1.3c)"
+                } else {
+                    "The operator's CA for OAM"
+                }),
+                issuer_id = q("The operator's: any, if its certificate is among the trust anchors"),
+                subject_id = q(if ty == "VNFCI_CERT" {
+                    "The NF Instance ID"
+                } else {
+                    "None: the subject alternative names identify the VNF"
+                }),
+                sans = q(&sans),
             ));
         }
         out.push_str(&format!(

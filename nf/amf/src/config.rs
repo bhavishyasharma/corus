@@ -28,6 +28,10 @@ pub struct Config {
     /// the SBI here too, at the SBI port. In a pod, the pod's address.
     /// Without it, a worker serves the gNBs that connect to it, and no others.
     pub worker: Option<std::net::IpAddr>,
+    /// This worker's own DNS name, at `worker`: the other workers redirect
+    /// SBI requests to it by this name, which the shared SBI certificate
+    /// covers. Without it, by the address.
+    pub worker_name: Option<String>,
     pub nrf: Option<NrfConfig>,
     pub ausf: AusfConfig,
     pub smf: SmfConfig,
@@ -52,6 +56,7 @@ impl Default for Config {
             n2: N2Config::default(),
             sbi: SbiConfig::default(),
             worker: None,
+            worker_name: None,
             nrf: None,
             ausf: AusfConfig::default(),
             smf: SmfConfig::default(),

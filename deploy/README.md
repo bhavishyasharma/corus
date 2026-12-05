@@ -41,8 +41,8 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   - the store, a PostgreSQL StatefulSet with a volume, which holds the
     NF's managed objects and, for the UDR and the UDSF, their data.
 - **External connection points,** which are Services:
-  - SBI: 80 for every NF;
-  - provisioning MnS: 8080;
+  - SBI: 443 (https) for every NF but the UPF;
+  - provisioning MnS: 8080 (https);
   - the AMF's N2: 38412/SCTP;
   - the SMF's and the UPF's N4: 8805/UDP.
 - **The UPF's N3 and N6** are its pod's interfaces `n3` and `n6` on
@@ -54,6 +54,26 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   - The cluster must provide Multus, admit the capabilities `BPF`,
     `NET_ADMIN`, `PERFMON` and `SYS_RESOURCE`, and allow the sysctl
     `net.ipv4.ip_forward`.
+- **Certificates** (ADR 0006 §5, §7), the VNFD's Certificate nodes in
+  delegation mode: the VNFM obtains them from the operator's CAs and
+  installs them as Secrets of type `kubernetes.io/tls`, with the CA's
+  certificates as `ca.crt`, named in the chart values `certificates`:
+  - `sbi` (VNFCI_CERT): the NF's certificate on the SBI, for mutually
+    authenticated TLS with other NFs. Its subjectAltName has
+    `urn:uuid:<NF Instance ID>`, which becomes the NF's ID (TS 33.310
+    §6.1.3c), and the sbi Service's IP address and FQDN; the NRF's also
+    has `nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`. The workers of an NF
+    that scales share it, and are each named in the headless Service
+    `corus-<nf>-workers` (`10-42-0-7.corus-<nf>-workers.<namespace>.svc`,
+    the cluster DNS's name for its endpoint): the certificate also has
+    `*.corus-<nf>-workers.<namespace>.svc`, for the AMF's redirects to the
+    worker serving a UE.
+  - `oam` (VNFOAM_CERT): the VNF's certificate on its MnS. Its trust
+    anchors are the EM's CA: only an EM with a certificate from it may
+    manage the VNF. The subjectAltName has the mns Service's IP address
+    and FQDN.
+  - The workers wait for both Secrets. Renewed in place, a certificate
+    takes effect within a minute or so, without a restart.
 - **Configuration:**
   - The VNF needs no configuration from NFV-MANO.
   - Once it is instantiated, the EM creates its managed objects (TS 28.541)
@@ -129,7 +149,10 @@ This checks the package as an NFVO onboards it:
 `test/k8s/run.sh` then deploys the packages into k3s, either in a Lima VM
 or on the machine itself (`local`, as CI does). The images are loaded into
 the node under the names the packages reference, as if pulled from the
-registry. Nothing is pushed.
+registry. Nothing is pushed. The test is also the operator's CAs: once a
+VNF's Services have addresses, it issues the VNF's certificates and
+creates their Secrets, as a VNFM would; the EM reaches each MnS with its
+own certificate.
 
 ```sh
 limactl start --name corus-k8s template:k3s
@@ -141,7 +164,8 @@ On Linux without Apple `container`, the images are built with
 `docker buildx` and saved with `skopeo`.
 
 The test passes when all of these hold:
-- every NF reports its NF Instance ID through its MnS;
+- every NF reports its NF Instance ID through its MnS, the one its SBI
+  certificate names;
 - every NF but the NRF and the UPF registers with the NRF at its SBI
   Service's address;
 - the UPF attaches XDP to N3 and N6, routes uplink to N6's gateway, and
@@ -155,6 +179,8 @@ The test passes when all of these hold:
   gNB, told of the second AMF worker, has an N2 association with each
   (with the lab's UERANSIM patch, `lab/ueransim`); scaled in again, they
   stay registered with the NRF;
+- the NRF, its certificate renewed in its Secret, serves the new one
+  without a restart;
 - when the AMF's pod is deleted, the replacement serves the same managed
   objects and ID without the EM;
 - when the store's pod is deleted, the store comes back with its volume.

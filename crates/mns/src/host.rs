@@ -98,6 +98,13 @@ pub struct Listen {
     /// the pod's address: [`main`] takes it from `CORUS_WORKER_ADDRESS`.
     #[serde(default)]
     pub worker: Option<std::net::IpAddr>,
+    /// This worker's own DNS name, which its SBI certificate covers where
+    /// the address is not in it (one certificate for every worker, issued
+    /// before their pods have addresses). In a pod, [`main`] makes it from
+    /// the address and `CORUS_WORKER_DOMAIN`: `10-42-0-7.<domain>`, the
+    /// cluster DNS's name for a headless Service's endpoint.
+    #[serde(default)]
+    pub worker_name: Option<String>,
 }
 
 /// What a hosted NF has besides its managed objects: its bootstrap without
@@ -652,7 +659,19 @@ pub async fn main<F: Function>(function: F) -> anyhow::Result<()> {
                 .with_context(|| format!("CORUS_WORKER_ADDRESS: not an IP address: {address}"))?,
         );
     }
+    if let (Some(address), Ok(domain)) = (bootstrap.listen.worker, std::env::var("CORUS_WORKER_DOMAIN"))
+        && !domain.is_empty()
+    {
+        bootstrap.listen.worker_name = Some(worker_name(address, &domain));
+    }
     run(function, bootstrap, shutdown_signal()).await
+}
+
+/// A worker's name in `domain`, from its address: `10-42-0-7.<domain>`
+/// (`fd00--7.<domain>` for IPv6).
+pub fn worker_name(address: std::net::IpAddr, domain: &str) -> String {
+    let label = address.to_string().replace(['.', ':'], "-");
+    format!("{label}.{domain}")
 }
 
 fn tracing_subscriber_init() {
@@ -720,4 +739,16 @@ pub fn derive_seed_with<F: Function>(function: F, me: &Value, settings: Settings
     let host = Host::new(function, settings);
     let (ldn, node) = Host::<F>::locate(&tree)?.ok_or_else(|| MnsError::validation(format!("no {}", F::CLASS)))?;
     host.derive(&ldn, &node)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_worker_is_named_by_its_address() {
+        assert_eq!(
+            super::worker_name("10.42.0.7".parse().unwrap(), "corus-amf-workers.vnf-amf.svc"),
+            "10-42-0-7.corus-amf-workers.vnf-amf.svc"
+        );
+        assert_eq!(super::worker_name("fd00::7".parse().unwrap(), "w.svc"), "fd00--7.w.svc");
+    }
 }
