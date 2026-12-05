@@ -14,6 +14,7 @@
 //!   TCP with prior knowledge (h2c), as TS 29.500 allows inside a trusted
 //!   network.
 
+pub mod authz;
 pub mod bitrate;
 pub mod client;
 mod error;

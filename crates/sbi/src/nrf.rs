@@ -129,6 +129,10 @@ pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, at: impl Into<Endpoint>, 
                 "nfServiceStatus": "REGISTERED",
                 "ipEndPoints": [{ "ipv4Address": ip, "transport": "TCP", "port": addr.port() }],
             });
+            // Who may discover and use it (TS 33.501 §13.3.0, §13.3.1.3).
+            if let Some(consumers) = crate::authz::consumers(s.name) {
+                service["allowedNfTypes"] = json!(consumers);
+            }
             if let Some(fqdn) = &at.fqdn {
                 service["fqdn"] = json!(fqdn);
             }
@@ -457,6 +461,8 @@ mod tests {
             "udm.5gc.mnc001.mcc001.3gppnetwork.org"
         );
         assert_eq!(profile["ipv4Addresses"][0], "10.0.0.7");
+        // Its consumers, from the local policy (TS 23.502 table 5.2.3.1-1).
+        assert_eq!(profile["nfServices"][0]["allowedNfTypes"], json!(["AUSF"]));
         // In cleartext (no TLS identity in this test binary), the address.
         assert_eq!(
             service_api_root(&profile, "nudm-ueau").as_deref(),

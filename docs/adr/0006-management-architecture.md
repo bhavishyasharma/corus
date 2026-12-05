@@ -416,9 +416,18 @@ to the VNF:
   token, TS 33.122 §6.5.2.3); without CAPIF, an AF needs a certificate.
   Only an NF (a certificate with `nfTypes`) reaches the NEF's callbacks, so
   an AF cannot forge an NF's notification.
-- Other producers grant any NF with a certificate from the trust anchors
-  (static authorization, §13.3.0, with no local policy yet). OAuth 2.0
-  access tokens (§13.4.1) are separate.
+- **Static authorization** (§13.3.0) at every producer, by a local
+  policy in `corus-sbi` (`authz.rs`): a service's consumers are the NF
+  types TS 23.502 §5.2 names as its known or example consumers (the
+  CHF's converged charging: the NFs TS 32.254 to 32.274 charge).
+  - A request to a service from a client whose certificate names none of
+    them gets 403; an SCP's pass, as at the NRF.
+  - Each service's `allowedNfTypes` in the NF profile lists them, so the
+    NRF lets only them discover it.
+  - The UDSF's service ("Any NF"), callbacks, the NRF's services and the
+    NEF's T8 APIs have no such restriction.
+  - The policy is corus's, not yet the operator's to change. OAuth 2.0
+    access tokens (§13.4.1) are separate.
 - **FQDNs.** Over "https" the NFs reach each other by FQDN, not IP
   literal (TS 33.310 §6.1.3c.3 NOTE 2):
   - An NF's FQDN is its `sBIFqdn` (the SCP's: its `address`, when that is

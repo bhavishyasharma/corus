@@ -27,14 +27,17 @@ use crate::{Cause, SbiError};
 /// HTTP/2 with prior knowledge (h2c), which is what SBI peers send, or
 /// HTTP/1.1 for tools like `curl` without `--http2-prior-knowledge`.
 /// Unknown paths and methods get `ProblemDetails` responses. Connections
-/// are TCP_NODELAY.
+/// are TCP_NODELAY. Over TLS, a request to a service is refused unless the
+/// client's certificate names one of its consumers' NF types
+/// ([`crate::authz`]).
 pub async fn serve<F>(listener: TcpListener, router: Router, shutdown: F) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let router = router
         .fallback(not_found)
-        .method_not_allowed_fallback(method_not_allowed);
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(axum::middleware::from_fn(crate::authz::authorize));
     serve_as_is(listener, router, shutdown).await
 }
 
