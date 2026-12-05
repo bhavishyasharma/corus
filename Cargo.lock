@@ -850,6 +850,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "corus-mns",
  "corus-sbi",
  "corus-sbi-models",

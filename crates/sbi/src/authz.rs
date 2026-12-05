@@ -95,6 +95,11 @@ pub struct Policy {
     /// The services that require OAuth 2.0 access tokens (`oauth2Required`,
     /// TS 33.501 §13.4.1).
     pub oauth2: std::collections::BTreeSet<String>,
+    /// The services whose operations are restricted, by service name
+    /// (`allowedOperationsPerNfType` and `allowedOperationsPerNfInstance`,
+    /// TS 29.510): with a token, an operation with additional scopes
+    /// ([`crate::scopes`]) is served only if the token has them.
+    pub operations: BTreeMap<String, crate::scopes::OperationRules>,
 }
 
 impl Policy {
@@ -198,10 +203,19 @@ pub(crate) async fn authorize(client: ClientIdentity, request: Request, next: Ne
             .unwrap_or_default()
     );
     match token {
-        Some(token) => match crate::oauth::verify(&token, &service, &client).await {
-            Ok(_) => return next.run(request).await,
-            Err(refusal) => return refuse_token(&refusal, &realm, &service),
-        },
+        Some(token) => {
+            let claims = match crate::oauth::verify(&token, &service, &client).await {
+                Ok(claims) => claims,
+                Err(refusal) => return refuse_token(&refusal, &realm, &service),
+            };
+            if let Some(needed) =
+                missing_operation_scopes(&service, request.method().as_str(), request.uri().path(), &claims)
+            {
+                let refusal = crate::oauth::Refusal::Scope(format!("the operation needs the scope {needed}"));
+                return refuse_token(&refusal, &realm, &format!("{service} {needed}"));
+            }
+            return next.run(request).await;
+        }
         None if policy().oauth2.contains(&service) => {
             return refuse_token(&crate::oauth::Refusal::Missing, &realm, &service);
         }
@@ -229,17 +243,33 @@ pub(crate) async fn authorize(client: ClientIdentity, request: Request, next: Ne
     }
 }
 
-/// 401 or 403 with a `Bearer` challenge (TS 29.500 §6.7.3).
-fn refuse_token(refusal: &crate::oauth::Refusal, realm: &str, service: &str) -> Response {
+/// Where the policy restricts `service`'s operations: the additional
+/// scopes the operation needs that the token's `claims` lack (the first
+/// alternative's), if any.
+fn missing_operation_scopes(service: &str, method: &str, path: &str, claims: &serde_json::Value) -> Option<String> {
+    if !policy().operations.contains_key(service) {
+        return None;
+    }
+    let alternatives = crate::scopes::required(method, path)?;
+    let held: Vec<&str> = claims["scope"].as_str().unwrap_or_default().split(' ').collect();
+    if alternatives.iter().any(|a| a.iter().all(|s| held.contains(s))) {
+        return None;
+    }
+    alternatives.first().map(|a| a.join(" "))
+}
+
+/// 401 or 403 with a `Bearer` challenge (TS 29.500 §6.7.3); `scope` is
+/// what a 403 says the request needs.
+fn refuse_token(refusal: &crate::oauth::Refusal, realm: &str, scope: &str) -> Response {
     use crate::oauth::Refusal;
     let (status, detail) = match refusal {
-        Refusal::Missing => (StatusCode::UNAUTHORIZED, format!("{service} requires an access token")),
+        Refusal::Missing => (StatusCode::UNAUTHORIZED, format!("{scope} requires an access token")),
         Refusal::Invalid(why) => (StatusCode::UNAUTHORIZED, why.clone()),
         Refusal::Scope(why) => (StatusCode::FORBIDDEN, why.clone()),
     };
-    tracing::debug!(%service, %detail, "request refused");
+    tracing::debug!(%scope, %detail, "request refused");
     let mut response = SbiError::without_cause(status, detail).into_response();
-    if let Ok(value) = http::HeaderValue::from_str(&crate::oauth::challenge(refusal, realm, service)) {
+    if let Ok(value) = http::HeaderValue::from_str(&crate::oauth::challenge(refusal, realm, scope)) {
         response.headers_mut().insert(http::header::WWW_AUTHENTICATE, value);
     }
     response

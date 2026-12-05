@@ -6,7 +6,10 @@
 //!   request's `nfInstanceId` and `nfType` are the client certificate's,
 //!   and that a registered producer of the target type (or the target
 //!   instance) offers each requested service to the consumer's NF type
-//!   (its `allowedNfTypes`); then it issues a token ([`corus_sbi::oauth`]).
+//!   (its `allowedNfTypes`), with the additional scopes its operator allows
+//!   ([`grant_scopes`]); then it issues a token ([`corus_sbi::oauth`]).
+//!   For the NRF's own services (`targetNfType` NRF, or its NF Instance
+//!   ID) the producer is the NRF itself, under its own policy.
 //! - `POST /oauth2/retrieve-key` (`Nnrf_AccessToken_RetrieveKey`, TS 33.501
 //!   §14.3.3): the certificate that signs its tokens, by thumbprint.
 
@@ -48,6 +51,92 @@ fn refuse(error: &str, description: impl Into<String>) -> Response {
         axum::Json(json!({ "error": error, "error_description": description })),
     )
         .into_response()
+}
+
+/// The scopes to grant for `requested`: each service a producer offers the
+/// consumer, with the additional scopes ([`corus_sbi::scopes`]) its
+/// operator allows it. Where a producer restricts a service's operations
+/// (`allowedOperationsPerNfType`, `allowedOperationsPerNfInstance`), an
+/// additional scope must be allowed by every producer the token is for
+/// (TS 33.501 §13.4.1.1.2); a request for the service alone is granted the
+/// additional scopes they all allow.
+fn grant_scopes(
+    requested: &[String],
+    producers: &[Value],
+    consumer_type: &str,
+    consumer: Uuid,
+) -> Result<Vec<String>, String> {
+    use std::collections::BTreeSet;
+    let mut services: Vec<String> = Vec::new();
+    for s in requested {
+        let service = s.split(':').next().unwrap_or_default().to_string();
+        if !services.contains(&service) {
+            services.push(service);
+        }
+    }
+    let mut granted = services.clone();
+    for service in &services {
+        let offering: Vec<&Value> = producers
+            .iter()
+            .filter(|p| allows(p, consumer_type))
+            .filter_map(|p| {
+                p["nfServices"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(p["nfServiceList"].as_object().into_iter().flat_map(|m| m.values()))
+                    .find(|s| s["serviceName"] == service.as_str() && allows(s, consumer_type))
+            })
+            .collect();
+        if offering.is_empty() {
+            return Err(format!("no producer offers {service} to {consumer_type}"));
+        }
+        // What every restricting producer allows; None if none restricts.
+        let mut allowed: Option<BTreeSet<String>> = None;
+        for s in &offering {
+            if let Ok(Some(rules)) = corus_sbi::scopes::OperationRules::from_service(s) {
+                let these = rules.allowed(consumer_type, consumer);
+                allowed = Some(match allowed {
+                    Some(a) => a.intersection(&these).cloned().collect(),
+                    None => these,
+                });
+            }
+        }
+        let known = corus_sbi::scopes::of_service(service);
+        let asked: Vec<&String> = requested
+            .iter()
+            .filter(|s| corus_sbi::scopes::is_additional(service, s))
+            .collect();
+        for s in &asked {
+            if !known.contains(s.as_str()) {
+                return Err(format!("{s} is not a scope of {service}"));
+            }
+            if allowed.as_ref().is_some_and(|a| !a.contains(*s)) {
+                return Err(format!("{s} is not allowed to {consumer_type}"));
+            }
+        }
+        match (asked.is_empty(), allowed) {
+            (false, _) => granted.extend(asked.into_iter().cloned()),
+            (true, Some(allowed)) => granted.extend(allowed),
+            (true, None) => {}
+        }
+    }
+    Ok(granted)
+}
+
+/// The NRF's own profile, as the producer of its services (TS 29.510
+/// §6.1.6.2.2): what its policy allows of them.
+fn own_profile(id: Uuid) -> Value {
+    let mut doc = json!({
+        "nfInstanceId": id,
+        "nfType": "NRF",
+        "nfServices": [
+            { "serviceInstanceId": "nnrf-nfm", "serviceName": "nnrf-nfm" },
+            { "serviceInstanceId": "nnrf-disc", "serviceName": "nnrf-disc" },
+        ],
+    });
+    corus_sbi::nrf::apply_policy(&mut doc);
+    doc
 }
 
 /// Whether `doc` (a profile or a service) admits `nf_type`.
@@ -99,14 +188,23 @@ async fn token(
         }
         _ => {}
     }
-    // The producers it would use, and whether they offer it each service.
-    let (audience, producers) = match (
-        form.get("targetNfInstanceId").and_then(|i| i.parse::<Uuid>().ok()),
-        form.get("targetNfType"),
-    ) {
+    // The producers it would use: registered ones, or the NRF itself for
+    // its own services.
+    let own_id = corus_sbi::tls::installed().and_then(|t| t.nf_instance_id());
+    let target_id = form.get("targetNfInstanceId").and_then(|i| i.parse::<Uuid>().ok());
+    let (audience, producers): (Audience, Vec<Value>) = match (target_id, form.get("targetNfType")) {
+        (Some(id), _) if Some(id) == own_id => (Audience::Instances(vec![id]), vec![own_profile(id)]),
         (Some(id), _) => (
             Audience::Instances(vec![id]),
-            nrf.registry.get(id).into_iter().collect::<Vec<_>>(),
+            nrf.registry
+                .get(id)
+                .iter()
+                .filter_map(|p| serde_json::to_value(p).ok())
+                .collect(),
+        ),
+        (None, Some(t)) if t == "NRF" => (
+            Audience::NfType(t.clone()),
+            own_id.map(own_profile).into_iter().collect(),
         ),
         (None, Some(t)) => (
             Audience::NfType(t.clone()),
@@ -114,28 +212,15 @@ async fn token(
                 .profiles()
                 .into_iter()
                 .filter(|p| p.nf_type.to_string() == *t)
+                .filter_map(|p| serde_json::to_value(&p).ok())
                 .collect(),
         ),
         (None, None) => return refuse("invalid_request", "targetNfType or targetNfInstanceId is needed"),
     };
-    let producers: Vec<Value> = producers.iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
-    for service in &scope {
-        let offered = producers.iter().any(|p| {
-            allows(p, &consumer_type)
-                && p["nfServices"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .chain(p["nfServiceList"].as_object().into_iter().flat_map(|m| m.values()))
-                    .any(|s| s["serviceName"] == service.as_str() && allows(s, &consumer_type))
-        });
-        if !offered {
-            return refuse(
-                "invalid_scope",
-                format!("no producer offers {service} to {consumer_type}"),
-            );
-        }
-    }
+    let scope = match grant_scopes(&scope, &producers, &consumer_type, consumer) {
+        Ok(scope) => scope,
+        Err(why) => return refuse("invalid_scope", why),
+    };
     let Some(tls) = corus_sbi::tls::installed() else {
         return SbiError::without_cause(
             StatusCode::INTERNAL_SERVER_ERROR,

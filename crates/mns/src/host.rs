@@ -262,7 +262,9 @@ pub fn nrf_api_root(mcc: &str, mnc: &str) -> String {
 /// NF's `allowedNfTypes`, and each service's in `nfServiceList`, by its
 /// `serviceName`, with whether it requires OAuth 2.0 access tokens
 /// (`oauth2Required`, TS 33.501 §13.4.1). Every type must be a TS 29.510
-/// `NFType`.
+/// `NFType`; the services' allowed operations
+/// (`allowedOperationsPerNfType`, `allowedOperationsPerNfInstance`) must
+/// name their additional scopes ([`corus_sbi::scopes`]).
 pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Policy, MnsError> {
     let bad = |why: String| {
         MnsError::validation(format!("managedNFProfile: {why}"))
@@ -295,7 +297,9 @@ pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Poli
             Some(_) => return Err(bad(format!("nfServiceList.{key}.oauth2Required must be true or false"))),
         };
         let allowed = service.get("allowedNfTypes");
-        if allowed.is_none() && !oauth2 {
+        let operations = corus_sbi::scopes::OperationRules::from_service(service)
+            .map_err(|e| bad(format!("nfServiceList.{key}: {e}")))?;
+        if allowed.is_none() && !oauth2 && operations.is_none() {
             continue;
         }
         let name = service["serviceName"]
@@ -303,6 +307,29 @@ pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Poli
             .ok_or_else(|| bad(format!("nfServiceList.{key} needs its serviceName")))?;
         if oauth2 {
             policy.oauth2.insert(name.to_string());
+        }
+        if let Some(operations) = operations {
+            for (nf_type, scopes) in &operations.per_nf_type {
+                types(
+                    &format!("nfServiceList.{key}.allowedOperationsPerNfType"),
+                    &json!([nf_type]),
+                )?;
+                if let Some(s) = scopes
+                    .iter()
+                    .find(|s| !corus_sbi::scopes::of_service(name).contains(s.as_str()))
+                {
+                    return Err(bad(format!("nfServiceList.{key}: {s:?} is not one of {name}'s scopes")));
+                }
+            }
+            for scopes in operations.per_nf_instance.values() {
+                if let Some(s) = scopes
+                    .iter()
+                    .find(|s| !corus_sbi::scopes::of_service(name).contains(s.as_str()))
+                {
+                    return Err(bad(format!("nfServiceList.{key}: {s:?} is not one of {name}'s scopes")));
+                }
+            }
+            policy.operations.insert(name.to_string(), operations);
         }
         let Some(allowed) = allowed else {
             continue;
@@ -905,5 +932,22 @@ mod tests {
         let refused = policy(serde_json::json!({ "allowedNfTypes": ["AMFF"] })).unwrap_err();
         assert!(refused.to_string().contains("AMFF"), "{refused}");
         assert!(policy(serde_json::json!({ "nfServiceList": { "x": { "allowedNfTypes": ["AMF"] } } })).is_err());
+        // Allowed operations: scopes of the service's, for NF types.
+        let p = policy(serde_json::json!({ "nfServiceList": { "comm": {
+            "serviceName": "namf-comm",
+            "allowedOperationsPerNfType": { "SMF": ["namf-comm:n1-n2-messages"] },
+        } } }))
+        .unwrap();
+        assert_eq!(p.operations["namf-comm"].allowed("SMF", uuid::Uuid::nil()).len(), 1);
+        for wrong in [
+            serde_json::json!({ "SMF": ["nudm-sdm:x:read"] }),
+            serde_json::json!({ "SMFF": ["namf-comm:n1-n2-messages"] }),
+            serde_json::json!(["namf-comm:n1-n2-messages"]),
+        ] {
+            let refused = policy(serde_json::json!({ "nfServiceList": { "comm": {
+                "serviceName": "namf-comm", "allowedOperationsPerNfType": wrong,
+            } } }));
+            assert!(refused.is_err(), "{refused:?}");
+        }
     }
 }

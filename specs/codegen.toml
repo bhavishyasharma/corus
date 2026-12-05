@@ -39,3 +39,30 @@ roots = [
 [ngap]
 inputs = ["specs/ngap/NGAP-38413-j40.asn"]
 output = "crates/ngap/src/generated.rs"
+
+# The resource and operation level OAuth 2.0 scopes of the service APIs
+# corus serves (TS 29.501 §6.7.3), for token-based authorization.
+[scopes]
+output = "crates/sbi/src/scopes/generated.rs"
+roots = [
+    "TS29510_Nnrf_NFManagement",
+    "TS29510_Nnrf_NFDiscovery",
+    "TS29503_Nudm_*",
+    "TS29504_Nudr_DR",
+    "TS29509_Nausf_*",
+    "TS29502_Nsmf_PDUSession",
+    "TS29518_Namf_*",
+    "TS29511_N5g-eir_EquipmentIdentityCheck",
+    "TS29521_Nbsf_Management",
+    "TS29598_Nudsf_DataRepository",
+    "TS29507_Npcf_AMPolicyControl",
+    "TS29512_Npcf_SMPolicyControl",
+    "TS29514_Npcf_PolicyAuthorization",
+    "TS29525_Npcf_UEPolicyControl",
+    "TS29531_Nnssf_*",
+    "TS29540_Nsmsf_SMService",
+    "TS29594_Nchf_SpendingLimitControl",
+    "TS32291_Nchf_ConvergedCharging",
+    "TS29591_Nnef_*",
+    "TS29522_*",
+]

@@ -391,12 +391,20 @@ impl SbiClient {
                     continue;
                 }
             }
-            let challenged = status == StatusCode::UNAUTHORIZED
-                && response
-                    .headers()
-                    .get(header::WWW_AUTHENTICATE)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.starts_with("Bearer"));
+            // 401 for a missing or invalid token; 403 `insufficient_scope`
+            // for one without the operation's scopes, which a new token
+            // may have (the operator may have changed them) (TS 29.500
+            // §6.7.3).
+            let bearer = response
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| v.starts_with("Bearer"));
+            let challenged = match status {
+                StatusCode::UNAUTHORIZED => bearer.is_some(),
+                StatusCode::FORBIDDEN => token.is_some() && bearer.is_some_and(|v| v.contains("insufficient_scope")),
+                _ => false,
+            };
             if challenged && !renewed && crate::tls::installed().is_some() {
                 renewed = true;
                 match crate::oauth::token(&service, true).await {

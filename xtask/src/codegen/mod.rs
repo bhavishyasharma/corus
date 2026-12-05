@@ -3,6 +3,7 @@
 mod asn1;
 mod errata;
 mod openapi;
+mod scopes;
 mod split;
 
 use std::path::Path;
@@ -15,6 +16,7 @@ struct Config {
     #[serde(rename = "sbi-models")]
     sbi_models: OpenApiTarget,
     ngap: Asn1Target,
+    scopes: OpenApiTarget,
 }
 
 /// One module generated from ASN.1 files.
@@ -49,6 +51,11 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
         let output = root.join(&target.output);
         split::write_modules(&generated, &output)?;
         eprintln!("wrote {}", output.display());
+    }
+
+    if wanted("scopes") {
+        let target = &config.scopes;
+        scopes::generate(&root.join("specs/5g-apis"), &target.roots, &root.join(&target.output))?;
     }
 
     if wanted("ngap") {

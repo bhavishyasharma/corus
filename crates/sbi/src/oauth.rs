@@ -146,6 +146,15 @@ pub fn set_authorization_server(api_root: &str) {
     *AUTHORIZATION_SERVER.write().unwrap_or_else(|e| e.into_inner()) = Some(api_root.trim_end_matches('/').to_string());
 }
 
+/// Use the NRF at `api_root` as the authorization server, unless one is
+/// already: an NF that only discovers asks the NRF it discovers with.
+pub fn default_authorization_server(api_root: &str) {
+    let mut current = AUTHORIZATION_SERVER.write().unwrap_or_else(|e| e.into_inner());
+    if current.is_none() {
+        *current = Some(api_root.trim_end_matches('/').to_string());
+    }
+}
+
 fn authorization_server() -> Option<String> {
     AUTHORIZATION_SERVER.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -232,6 +241,13 @@ async fn signing_certificate(tls: &Tls, issuer: Uuid, thumb: &str) -> Result<(Ve
     if let Some(found) = KEYS.lock().unwrap_or_else(|e| e.into_inner()).get(thumb) {
         return Ok(found.clone());
     }
+    // The NRF's own tokens, for its own services: its own certificate.
+    if tls.nf_instance_id() == Some(issuer)
+        && let Some(own) = tls.certificate_chain().first()
+        && thumbprint(own) == thumb
+    {
+        return Ok((own.to_vec(), tls.identity()));
+    }
     let nrf = authorization_server().ok_or_else(|| invalid("no NRF to retrieve the token's key from".into()))?;
     let client = crate::client::SbiClient::new()
         .map_err(|e| invalid(e.to_string()))?
@@ -271,8 +287,8 @@ async fn signing_certificate(tls: &Tls, issuer: Uuid, thumb: &str) -> Result<(Ve
 }
 
 /// A `WWW-Authenticate` challenge for a refusal at `realm` (the service's
-/// URI, TS 29.500 §6.7.3).
-pub fn challenge(refusal: &Refusal, realm: &str, service: &str) -> String {
+/// URI, TS 29.500 §6.7.3); `scope` is what a 403 says the request needs.
+pub fn challenge(refusal: &Refusal, realm: &str, scope: &str) -> String {
     match refusal {
         Refusal::Missing => format!("Bearer realm=\"{realm}\""),
         Refusal::Invalid(why) => format!(
@@ -280,7 +296,7 @@ pub fn challenge(refusal: &Refusal, realm: &str, service: &str) -> String {
             why.replace('"', "'")
         ),
         Refusal::Scope(why) => format!(
-            "Bearer realm=\"{realm}\", error=\"insufficient_scope\", scope=\"{service}\", error_description=\"{}\"",
+            "Bearer realm=\"{realm}\", error=\"insufficient_scope\", scope=\"{scope}\", error_description=\"{}\"",
             why.replace('"', "'")
         ),
     }

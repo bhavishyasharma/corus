@@ -23,6 +23,7 @@ pub mod multipart;
 pub mod nrf;
 pub mod oauth;
 mod patch;
+pub mod scopes;
 pub mod server;
 pub mod tls;
 pub mod token;

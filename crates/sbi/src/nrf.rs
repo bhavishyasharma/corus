@@ -154,7 +154,16 @@ pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, at: impl Into<Endpoint>, 
 /// (`allowedNfTypes`, TS 29.510 §6.1.6.2.2, §6.1.6.2.3).
 pub fn with_policy(profile: &NfProfile) -> NfProfile {
     let mut doc = serde_json::to_value(profile).expect("a profile serializes");
-    match crate::authz::policy().nf {
+    apply_policy(&mut doc);
+    serde_json::from_value(doc).expect("the profile fits the NFProfile model")
+}
+
+/// Set a profile's (JSON) authorization attributes from this process's
+/// policy: `allowedNfTypes`, and each service's `allowedNfTypes`,
+/// `oauth2Required` and allowed operations.
+pub fn apply_policy(doc: &mut Value) {
+    let policy = crate::authz::policy();
+    match policy.nf {
         Some(types) => doc["allowedNfTypes"] = json!(types),
         None => {
             if let Some(o) = doc.as_object_mut() {
@@ -165,7 +174,11 @@ pub fn with_policy(profile: &NfProfile) -> NfProfile {
     let services = doc.get_mut("nfServices").and_then(Value::as_array_mut);
     for service in services.into_iter().flatten() {
         let name = service["serviceName"].as_str().unwrap_or_default().to_string();
-        if crate::authz::policy().oauth2.contains(&name) {
+        match policy.operations.get(&name) {
+            Some(rules) => rules.to_service(service),
+            None => crate::scopes::OperationRules::default().to_service(service),
+        }
+        if policy.oauth2.contains(&name) {
             service["oauth2Required"] = json!(true);
         } else if let Some(o) = service.as_object_mut() {
             o.remove("oauth2Required");
@@ -179,7 +192,6 @@ pub fn with_policy(profile: &NfProfile) -> NfProfile {
             }
         }
     }
-    serde_json::from_value(doc).expect("the profile fits the NFProfile model")
 }
 
 /// The address to advertise for an NF bound to `bind`.
@@ -210,6 +222,7 @@ pub struct NrfClient {
 
 impl NrfClient {
     pub fn new(client: SbiClient, api_root: &str) -> Self {
+        crate::oauth::default_authorization_server(api_root);
         NrfClient {
             // The NRF directly, not through an SCP.
             client: client.direct(),

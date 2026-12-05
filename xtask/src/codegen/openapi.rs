@@ -87,7 +87,7 @@ pub fn generate(spec_dir: &Path, roots: &[String]) -> anyhow::Result<Generated> 
     Ok(Generated { code, origin })
 }
 
-fn expand_roots(spec_dir: &Path, patterns: &[String]) -> anyhow::Result<Vec<String>> {
+pub(super) fn expand_roots(spec_dir: &Path, patterns: &[String]) -> anyhow::Result<Vec<String>> {
     let mut roots = BTreeSet::new();
     for pattern in patterns {
         let full = spec_dir.join(format!("{pattern}.yaml"));

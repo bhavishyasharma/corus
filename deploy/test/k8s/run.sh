@@ -336,17 +336,25 @@ for nf in $NFS; do
   # address without a UPF); the UPF's N3 and N6 are its addresses on the
   # test's networks. No CAPIF: the NEF runs without it. Each NF's FQDN is
   # its sBIFqdn, the SCP's its address (TS 28.541). The AUSF's, the UDM's
-  # authentication and the AMF's communication services require OAuth 2.0
-  # access tokens from the NRF (oauth2Required, TS 33.501 §13.4.1).
+  # authentication, the AMF's communication and the NRF's discovery
+  # services require OAuth 2.0 access tokens from the NRF (oauth2Required,
+  # TS 33.501 §13.4.1); the first three allow each consumer's NF type only
+  # the operations it uses (allowedOperationsPerNfType, TS 29.510).
+  n1n2='["namf-comm:n1-n2-messages"]'
   case "$nf" in
-    ausf) oauth=nausf-auth ;; udm) oauth=nudm-ueau ;; amf) oauth=namf-comm ;; *) oauth="" ;;
+    ausf) oauth='{"nausf-auth": {"AMF": ["nausf-auth:ue-authentications"]}}' ;;
+    udm) oauth='{"nudm-ueau": {"AUSF": ["nudm-ueau:security-information:generate-auth-data:invoke", "nudm-ueau:auth-events:create"]}}' ;;
+    amf) oauth="{\"namf-comm\": {\"SMF\": $n1n2, \"PCF\": $n1n2, \"SMSF\": $n1n2}}" ;;
+    nrf) oauth='{"nnrf-disc": null}' ;;
+    *) oauth='{}' ;;
   esac
   jq --arg sbi "$sbi" --arg n2 "$n2" --arg n4 "$n4" --arg scp "$scp_url" --arg upf_n4 "$upf_n4" \
-     --arg n3 "$UPF_N3" --arg n6 "$UPF_N6" --arg gw "$DN_GATEWAY" --arg fqdn "$(fqdn "$nf")" --arg oauth "$oauth" '
+     --arg n3 "$UPF_N3" --arg n6 "$UPF_N6" --arg gw "$DN_GATEWAY" --arg fqdn "$(fqdn "$nf")" --argjson oauth "$oauth" '
     with_entries(if (.key | test("Function$")) and .key != "UpfFunction" then
         .key as $class | .value |= map(.attributes += (if $class == "ScpFunction" then {address: $fqdn} else {sBIFqdn: $fqdn} end)
-          | if $oauth != "" then .attributes.managedNFProfile.nfServiceList[$oauth] =
-              {serviceInstanceId: $oauth, serviceName: $oauth, oauth2Required: true} else . end)
+          | reduce ($oauth | to_entries[]) as $s (.; .attributes.managedNFProfile.nfServiceList[$s.key] =
+              ({serviceInstanceId: $s.key, serviceName: $s.key, oauth2Required: true}
+               + if $s.value then {allowedOperationsPerNfType: ($s.value | tojson)} else {} end)))
       else . end)
     | (.. | objects | select(has("sAP")) | .sAP) |= {host: $sbi, port: 443}
     | (.. | objects | select(has("EP_N2")) | .EP_N2[].attributes.localAddress.addressWithVlan.iPAddress) |= $n2
@@ -398,9 +406,9 @@ for nf in $NFS; do
     echo "$nf: $id, registered as https://$(fqdn "$nf") at $(svc_ip "$nf" sbi):443"
     case "$nf" in ausf) svc=nausf-auth ;; udm) svc=nudm-ueau ;; amf) svc=namf-comm ;; *) svc="" ;; esac
     if [ -n "$svc" ]; then
-      oauth_required() { nrf "/nnrf-nfm/v1/nf-instances/$2" -sf | jq -e --arg s "$3" '[.nfServices[] | select(.serviceName == $s) | .oauth2Required] == [true]' >/dev/null; }
-      wait_for "$nf's $svc requires access tokens" oauth_required "$nf" "$id" "$svc"
-      echo "$nf: $svc requires OAuth 2.0 access tokens"
+      oauth_required() { nrf "/nnrf-nfm/v1/nf-instances/$2" -sf | jq -e --arg s "$3" '[.nfServices[] | select(.serviceName == $s) | .oauth2Required and (.allowedOperationsPerNfType | length > 0)] == [true]' >/dev/null; }
+      wait_for "$nf's $svc requires access tokens and restricts its operations" oauth_required "$nf" "$id" "$svc"
+      echo "$nf: $svc requires OAuth 2.0 access tokens, with the operations each NF type may use"
     fi
   else
     echo "$nf: $id"
@@ -548,12 +556,16 @@ POD
   vm ping -c 3 -W 2 "$ue_ip" | tail -2
   vm ping -c 3 -W 2 "$ue_ip" >/dev/null || fail "the data network could not ping the UE"
   echo "the UE and the data network ping each other through the UPF"
-  # The services that require tokens were reached with the NRF's: the
-  # AMF's to the AUSF, the AUSF's to the UDM, the SMF's to the AMF.
-  for grant in "AMF.*scope=nausf-auth" "AUSF.*scope=nudm-ueau" "SMF.*scope=namf-comm"; do
+  # The services that require tokens were reached with the NRF's, for the
+  # operations allowed: the AMF's to the AUSF, the AUSF's to the UDM, the
+  # SMF's to the AMF; and the NRF's own, for discovery.
+  for grant in "AMF.*scope=nausf-auth nausf-auth:ue-authentications" \
+      "AUSF.*scope=nudm-ueau nudm-ueau:auth-events:create nudm-ueau:security-information:generate-auth-data:invoke" \
+      "SMF.*scope=namf-comm namf-comm:n1-n2-messages" ".*scope=nnrf-disc"; do
     wait_for "the NRF issued a token: $grant" logged nrf "access token issued.*consumer_type=$grant"
   done
-  echo "the AMF, the AUSF and the SMF used OAuth 2.0 access tokens from the NRF"
+  echo "the AMF, the AUSF and the SMF used OAuth 2.0 access tokens from the NRF, for the operations they are allowed"
+  echo "NFs discovered with access tokens for the NRF's own Nnrf_NFDiscovery"
   ATTACHED=1
 fi
 

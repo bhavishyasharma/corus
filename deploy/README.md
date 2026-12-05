@@ -193,7 +193,8 @@ The test passes when all of these hold:
   stay registered with the NRF;
 - the AMF, the AUSF and the SMF reach the AUSF's, the UDM's and the AMF's
   services that require OAuth 2.0 access tokens with tokens from the
-  NRF;
+  NRF, scoped to the operations their NF types are allowed; and NFs
+  discover with tokens for the NRF's own discovery service;
 - the NRF, its certificate renewed in its Secret, serves the new one
   without a restart;
 - when the AMF's pod is deleted, the replacement serves the same managed
