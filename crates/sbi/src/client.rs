@@ -233,7 +233,7 @@ impl SbiClient {
         } else {
             multipart::encode(&json, parts)
         };
-        let response = self.exchange(method, url, Some(body)).await?;
+        let response = self.exchange(method, url, Some(body), &[]).await?;
         let status = response.status();
         let headers = response.headers().clone();
         let content_type = content_type_of(&headers);
@@ -294,6 +294,23 @@ impl SbiClient {
         Ok((status, headers, response.bytes().await?.to_vec()))
     }
 
+    /// [`Self::send_raw`] as a consumer of a service: with an access token
+    /// where the service requires one, following redirects (as
+    /// [`Self::send`] does). `send_raw` sends the request as it is, for
+    /// relaying (the SCP) and for the token request itself.
+    pub async fn send_bytes(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<(&str, Vec<u8>)>,
+        headers: &[(header::HeaderName, String)],
+    ) -> Result<(StatusCode, HeaderMap, Vec<u8>), ClientError> {
+        let body = body.map(|(content_type, bytes)| (content_type.to_string(), bytes));
+        let response = self.exchange(method, url, body, headers).await?;
+        let (status, headers) = (response.status(), response.headers().clone());
+        Ok((status, headers, response.bytes().await?.to_vec()))
+    }
+
     /// Send a request with an optional JSON body of the given media type.
     pub async fn send<B: Serialize, T: DeserializeOwned>(
         &self,
@@ -307,7 +324,7 @@ impl SbiClient {
                 serde_json::to_vec(body).expect("SBI request bodies serialize"),
             )
         });
-        let response = self.exchange(method, url, body).await?;
+        let response = self.exchange(method, url, body, &[]).await?;
         let status = response.status();
         let headers = response.headers().clone();
         let content_type = content_type_of(&headers);
@@ -350,6 +367,7 @@ impl SbiClient {
         method: Method,
         url: &str,
         body: Option<(String, Vec<u8>)>,
+        headers: &[(header::HeaderName, String)],
     ) -> Result<reqwest::Response, ClientError> {
         let service = reqwest::Url::parse(url)
             .ok()
@@ -371,6 +389,9 @@ impl SbiClient {
         let mut hops = 0;
         loop {
             let mut request = self.request(method.clone(), &url);
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
             if let Some((content_type, bytes)) = &body {
                 request = request.header(header::CONTENT_TYPE, content_type).body(bytes.clone());
             }

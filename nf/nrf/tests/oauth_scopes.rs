@@ -196,6 +196,26 @@ async fn tokens_carry_the_operations_the_operator_allows() {
             (status, serde_json::from_slice::<Value>(&body).unwrap())
         }
     };
+    let ask_nrf = |scope: &str| {
+        let client = client.clone();
+        let url = format!("{nrf}/oauth2/token");
+        let body = format!(
+            "grant_type=client_credentials&nfInstanceId={id}&nfType=AUSF&targetNfType=NRF&scope={}",
+            corus_sbi::oauth::form_encode(scope)
+        );
+        async move {
+            let (status, _, body) = client
+                .send_raw(
+                    Method::POST,
+                    &url,
+                    Some(("application/x-www-form-urlencoded", body.into_bytes())),
+                    &[],
+                )
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        }
+    };
     for refused in [
         AUTH_EVENTS,
         "nudm-ueau:no-such:thing",
@@ -205,6 +225,28 @@ async fn tokens_carry_the_operations_the_operator_allows() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
         assert_eq!(body["error"], "invalid_scope");
     }
+    // Complete profiles are an SCP's: not granted to the AUSF, and without
+    // the scope its discovery gets none.
+    let (status, body) = ask_nrf(corus_sbi::scopes::READ_COMPLETE_PROFILE).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_scope")),
+        "{body}"
+    );
+    let found: Value = client
+        .get(&format!(
+            "{nrf}/nnrf-disc/v1/nf-instances?target-nf-type=UDM&requester-nf-type=AUSF&complete-profile=true"
+        ))
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert!(found.get("completeNfInstances").is_none(), "{found}");
+    assert!(
+        found["nfInstances"][0]["nfServices"][0]
+            .get("allowedOperationsPerNfType")
+            .is_none()
+    );
     let (status, body) = ask(GENERATE).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["scope"], format!("nudm-ueau {GENERATE}"));

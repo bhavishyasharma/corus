@@ -174,7 +174,7 @@ pub(crate) fn service_allowed_nf_types(service: &str) -> Option<Vec<String>> {
 ///   policy requires tokens (`oauth2Required`).
 /// - Otherwise static authorization: refused (403) unless the client's
 ///   certificate names one of the service's consumers' NF types.
-pub(crate) async fn authorize(client: ClientIdentity, request: Request, next: Next) -> Response {
+pub(crate) async fn authorize(client: ClientIdentity, mut request: Request, next: Next) -> Response {
     let service = request
         .uri()
         .path()
@@ -214,6 +214,7 @@ pub(crate) async fn authorize(client: ClientIdentity, request: Request, next: Ne
                 let refusal = crate::oauth::Refusal::Scope(format!("the operation needs the scope {needed}"));
                 return refuse_token(&refusal, &realm, &format!("{service} {needed}"));
             }
+            request.extensions_mut().insert(crate::oauth::Claims(claims));
             return next.run(request).await;
         }
         None if policy().oauth2.contains(&service) => {

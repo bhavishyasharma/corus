@@ -90,8 +90,12 @@ issue() { # <ca> <dir> <common name> <subjectAltName> [NF type]: a certificate, 
 }
 new_ca sba; new_ca oam
 # The EM's certificate, and that of an operator's tool reading NFs' SBIs.
+# The tool reads the UDSF's records as an AMF does, and so is a consumer
+# of the AMF type with an NF Instance ID of its own (not registered): the
+# NRF then issues it access tokens (TS 33.501 §13.4.1).
 issue oam "$PKI/em" "corus test EM" "DNS:em.test"
-issue sba "$PKI/ops" "corus test operator" "DNS:ops.test"
+OPS_ID=$(uuidgen | tr 'A-Z' 'a-z')
+issue sba "$PKI/ops" "corus test operator" "DNS:ops.test,URI:urn:uuid:$OPS_ID" AMF
 em_curl() { curl --cert "$PKI/em/tls.crt" --key "$PKI/em/tls.key" --cacert "$PKI/em/ca.crt" "$@"; }
 # A LibreSSL curl (macOS's) refuses the URN an SBI certificate's
 # subjectAltName has (TS 33.310 §6.1.3c.3) as "invalid name syntax": it
@@ -336,7 +340,7 @@ for nf in $NFS; do
   # address without a UPF); the UPF's N3 and N6 are its addresses on the
   # test's networks. No CAPIF: the NEF runs without it. Each NF's FQDN is
   # its sBIFqdn, the SCP's its address (TS 28.541). The AUSF's, the UDM's
-  # authentication, the AMF's communication and the NRF's discovery
+  # authentication, the AMF's communication, the UDSF's and the NRF's own
   # services require OAuth 2.0 access tokens from the NRF (oauth2Required,
   # TS 33.501 §13.4.1); the first three allow each consumer's NF type only
   # the operations it uses (allowedOperationsPerNfType, TS 29.510).
@@ -345,7 +349,8 @@ for nf in $NFS; do
     ausf) oauth='{"nausf-auth": {"AMF": ["nausf-auth:ue-authentications"]}}' ;;
     udm) oauth='{"nudm-ueau": {"AUSF": ["nudm-ueau:security-information:generate-auth-data:invoke", "nudm-ueau:auth-events:create"]}}' ;;
     amf) oauth="{\"namf-comm\": {\"SMF\": $n1n2, \"PCF\": $n1n2, \"SMSF\": $n1n2}}" ;;
-    nrf) oauth='{"nnrf-disc": null}' ;;
+    nrf) oauth='{"nnrf-nfm": null, "nnrf-disc": null}' ;;
+    udsf) oauth='{"nudsf-dr": null}' ;;
     *) oauth='{}' ;;
   esac
   jq --arg sbi "$sbi" --arg n2 "$n2" --arg n4 "$n4" --arg scp "$scp_url" --arg upf_n4 "$upf_n4" \
@@ -375,9 +380,26 @@ for nf in $NFS; do
 done
 
 forward vnf-nrf svc/corus-nrf-sbi 18099 443 "$NRF_FQDN" ops
+ops_token() { # <service> <producer NF type>: the tool's access token, from the NRF (kept 30 min)
+  local kept="$WORK/token-$1" form
+  if [ -z "$(find "$kept" -mmin -30 2>/dev/null)" ]; then
+    form="grant_type=client_credentials&nfInstanceId=$OPS_ID&nfType=AMF&targetNfType=$2&scope=$1"
+    ops_curl -sf --resolve "$NRF_FQDN:18099:127.0.0.1" -d "$form" "https://$NRF_FQDN:18099/oauth2/token" \
+      | jq -er .access_token > "$kept.new" && mv "$kept.new" "$kept" || { rm -f "$kept.new"; return 1; }
+  fi
+  cat "$kept"
+}
+with_token() { # <service> <producer NF type> <curl args…>: the tool's request with its token, and
+  # once more with a new one if refused (a token from before the NRF's certificate was renewed)
+  local service=$1 type=$2 token; shift 2
+  token=$(ops_token "$service" "$type") && ops_curl -H "Authorization: Bearer $token" "$@" && return
+  rm -f "$WORK/token-$service"
+  token=$(ops_token "$service" "$type") || return 1
+  ops_curl -H "Authorization: Bearer $token" "$@"
+}
 nrf() { # <path> <curl args…>: an operator's tool's request to the NRF, at its FQDN
   local path=$1; shift
-  ops_curl --resolve "$NRF_FQDN:18099:127.0.0.1" "$@" "https://$NRF_FQDN:18099$path"
+  with_token "$(echo "$path" | cut -d/ -f2)" NRF --resolve "$NRF_FQDN:18099:127.0.0.1" "$@" "https://$NRF_FQDN:18099$path"
 }
 instance_id() { # <nf>
   local me; me=$(jq -r .id "$WORK/$1.json")
@@ -561,11 +583,11 @@ POD
   # SMF's to the AMF; and the NRF's own, for discovery.
   for grant in "AMF.*scope=nausf-auth nausf-auth:ue-authentications" \
       "AUSF.*scope=nudm-ueau nudm-ueau:auth-events:create nudm-ueau:security-information:generate-auth-data:invoke" \
-      "SMF.*scope=namf-comm namf-comm:n1-n2-messages" ".*scope=nnrf-disc"; do
+      "SMF.*scope=namf-comm namf-comm:n1-n2-messages" ".*scope=nnrf-disc" "SMF.*scope=nnrf-nfm"; do
     wait_for "the NRF issued a token: $grant" logged nrf "access token issued.*consumer_type=$grant"
   done
   echo "the AMF, the AUSF and the SMF used OAuth 2.0 access tokens from the NRF, for the operations they are allowed"
-  echo "NFs discovered with access tokens for the NRF's own Nnrf_NFDiscovery"
+  echo "NFs registered and discovered with access tokens for the NRF's own services"
   ATTACHED=1
 fi
 
@@ -589,12 +611,16 @@ amf_reports() { test "$(instance_id amf)" = "$1"; }
 # lab/nrm/amf.json: region 1, set 1), for the next worker.
 UE_CONTEXTS=/nudsf-dr/v1/amf-set-01-001/ue-contexts/records/imsi-001010000000001
 ue_kept() {
-  ops_curl -sf --resolve "$(svc_dns udsf sbi):18098:127.0.0.1" "https://$(svc_dns udsf sbi):18098$UE_CONTEXTS" -o /dev/null
+  with_token nudsf-dr UDSF -sf --resolve "$(svc_dns udsf sbi):18098:127.0.0.1" \
+    "https://$(svc_dns udsf sbi):18098$UE_CONTEXTS" -o /dev/null
 }
 KEPT=""
 if [ -n "${ATTACHED:-}" ] && has udsf; then
   forward vnf-udsf svc/corus-udsf-sbi 18098 443 "$(svc_dns udsf sbi)" ops
   wait_for "the AMF kept the UE's context in the UDSF" ue_kept
+  wait_for "the AMF used an access token for the UDSF" \
+    logged nrf "access token issued consumer=$(cat "$WORK/amf.id") consumer_type=AMF scope=nudsf-dr"
+  echo "the AMF and the test's tool reach the UDSF's records with access tokens"
   KEPT=1
 fi
 

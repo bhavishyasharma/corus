@@ -59,7 +59,9 @@ fn refuse(error: &str, description: impl Into<String>) -> Response {
 /// (`allowedOperationsPerNfType`, `allowedOperationsPerNfInstance`), an
 /// additional scope must be allowed by every producer the token is for
 /// (TS 33.501 §13.4.1.1.2); a request for the service alone is granted the
-/// additional scopes they all allow.
+/// additional scopes they all allow. Where none restricts it, any of the
+/// service's additional scopes is granted, but one that widens an
+/// operation only to an SCP.
 fn grant_scopes(
     requested: &[String],
     producers: &[Value],
@@ -111,7 +113,13 @@ fn grant_scopes(
             if !known.contains(s.as_str()) {
                 return Err(format!("{s} is not a scope of {service}"));
             }
-            if allowed.as_ref().is_some_and(|a| !a.contains(*s)) {
+            // Unrestricted, a scope that widens an operation is the SCP's
+            // (the complete profiles, TS 29.510 §5.3.2.2.2).
+            let refused = match &allowed {
+                Some(a) => !a.contains(*s),
+                None => corus_sbi::scopes::widens(s) && consumer_type != "SCP",
+            };
+            if refused {
                 return Err(format!("{s} is not allowed to {consumer_type}"));
             }
         }
@@ -284,4 +292,32 @@ async fn retrieve_key(Json(request): Json<Value>) -> Response {
     }
     let (content_type, body) = multipart::encode(json.to_string().as_bytes(), &parts);
     ([(header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corus_sbi::scopes::READ_COMPLETE_PROFILE;
+
+    #[test]
+    fn complete_profiles_are_for_scps() {
+        let nrf = json!({ "nfType": "NRF", "nfServices": [{ "serviceName": "nnrf-disc" }] });
+        let asked = ["nnrf-disc".to_string(), READ_COMPLETE_PROFILE.to_string()];
+        let id = Uuid::new_v4();
+        assert_eq!(
+            grant_scopes(&asked, std::slice::from_ref(&nrf), "SCP", id).unwrap(),
+            asked
+        );
+        assert!(grant_scopes(&asked, std::slice::from_ref(&nrf), "AMF", id).is_err());
+        // Asking for the service alone grants no more.
+        assert_eq!(
+            grant_scopes(&asked[..1], std::slice::from_ref(&nrf), "SCP", id).unwrap(),
+            ["nnrf-disc"]
+        );
+        // The operator may allow it to others.
+        let mut restricted = nrf.clone();
+        restricted["nfServices"][0]["allowedOperationsPerNfType"] = json!({ "AMF": [READ_COMPLETE_PROFILE] });
+        assert_eq!(grant_scopes(&asked, &[restricted.clone()], "AMF", id).unwrap(), asked);
+        assert!(grant_scopes(&asked, &[restricted], "SCP", id).is_err());
+    }
 }

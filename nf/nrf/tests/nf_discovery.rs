@@ -202,6 +202,43 @@ async fn allowed_nf_types_and_plmns() {
     );
 }
 
+/// Results carry no authorization attributes; complete profiles, asked for
+/// (here in cleartext, where the requester may), carry them and are not
+/// filtered by them (TS 29.510 §6.2.6.2.2).
+#[tokio::test]
+async fn complete_profiles() {
+    let nrf = Nrf::start().await;
+    let result = nrf.discover("target-nf-type=SMF&requester-nf-type=NEF").await.unwrap();
+    let services = &result["nfInstances"][0]["nfServices"];
+    assert_eq!(services.as_array().unwrap().len(), 2);
+    assert!(services[1].get("allowedNfTypes").is_none(), "{services}");
+    assert!(result.get("completeNfInstances").is_none());
+
+    let result = nrf
+        .discover("target-nf-type=SMF&requester-nf-type=AMF&complete-profile=true")
+        .await
+        .unwrap();
+    let complete = result["completeNfInstances"].as_array().unwrap();
+    assert_eq!(complete.len(), 2);
+    assert_eq!(complete[0]["nfServices"][1]["allowedNfTypes"], json!(["NEF"]));
+    assert_eq!(result["nfInstances"][0]["nfServices"].as_array().unwrap().len(), 1);
+    // The UDM is not for SMFs, but is a complete profile matching the query.
+    let result = nrf
+        .discover("target-nf-type=UDM&requester-nf-type=SMF&complete-profile=true")
+        .await
+        .unwrap();
+    assert!(result["nfInstances"].as_array().unwrap().is_empty());
+    assert_eq!(
+        result["completeNfInstances"][0]["allowedNfTypes"],
+        json!(["AMF", "AUSF"])
+    );
+    assert!(
+        nrf.discover("target-nf-type=UDM&requester-nf-type=SMF&complete-profile=false")
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn limit_and_ignored_params() {
     let nrf = Nrf::start().await;

@@ -117,7 +117,7 @@ impl Amf {
         let (content_type, body) = multipart::encode_mixed(&kept.parts());
         let (status, _, body) = self
             .client
-            .send_raw(
+            .send_bytes(
                 Method::PUT,
                 &format!("{records}/{supi}"),
                 Some((&content_type, body)),
@@ -134,7 +134,7 @@ impl Amf {
         };
         let (status, _, _) = self
             .client
-            .send_raw(Method::DELETE, &format!("{records}/{supi}"), None, &[])
+            .send_bytes(Method::DELETE, &format!("{records}/{supi}"), None, &[])
             .await?;
         anyhow::ensure!(status.is_success() || status == StatusCode::NOT_FOUND, "{status}");
         Ok(())
@@ -147,7 +147,7 @@ impl Amf {
         };
         let (status, headers, body) = self
             .client
-            .send_raw(Method::GET, &format!("{records}/{supi}"), None, &[])
+            .send_bytes(Method::GET, &format!("{records}/{supi}"), None, &[])
             .await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -173,7 +173,7 @@ impl Amf {
             "{records}?filter={}&retrieve-records=META_AND_BLOCKS&limit-range=1",
             percent(&filter)
         );
-        let (status, headers, body) = self.client.send_raw(Method::GET, &url, None, &[]).await?;
+        let (status, headers, body) = self.client.send_bytes(Method::GET, &url, None, &[]).await?;
         if status == StatusCode::NO_CONTENT {
             return Ok(None);
         }

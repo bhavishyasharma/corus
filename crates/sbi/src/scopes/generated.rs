@@ -138,3 +138,8 @@ pub(crate) const OPERATIONS: &[(&str, &str, &str, &[&[&str]])] = &[
     ("nudsf-dr", "PUT", "/{realmId}/{storageId}/records/{recordId}/blocks/{blockId}", &[&["nudsf-dr:block:create"]]),
     ("nudsf-dr", "PUT", "/{realmId}/{storageId}/subs-to-notify/{subscriptionId}", &[&["nudsf-dr:subscription:create"]]),
 ];
+
+/// (API name, an API-wide additional scope).
+pub(crate) const WIDENING: &[(&str, &str)] = &[
+    ("nnrf-disc", "nnrf-disc:nf-instances:read-complete-profile"),
+];

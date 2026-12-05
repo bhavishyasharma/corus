@@ -105,6 +105,13 @@ async fn a_consumer_gets_a_token_when_challenged() {
         .body
         .unwrap();
     assert_eq!(r, "ok");
+    // So does a request with a body of another media type (the AMF's to
+    // the UDSF).
+    let (status, _, body) = client
+        .send_bytes(Method::GET, &format!("{udm}/nudm-ueau/v1/x"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, &b"\"ok\""[..]));
     // Its token is for that service only: another of the producer's is
     // refused for it (403 insufficient_scope).
     let token = corus_sbi::oauth::token("nudm-ueau", false).await.unwrap();

@@ -120,6 +120,20 @@ pub fn issue(tls: &Tls, grant: &Grant, now: i64) -> Option<String> {
     Some(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
 }
 
+/// The claims of the valid access token a request came with: a request
+/// extension, for handlers whose answer depends on its scopes.
+#[derive(Debug, Clone)]
+pub struct Claims(pub Value);
+
+impl Claims {
+    /// Whether the token grants `scope`.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.0["scope"]
+            .as_str()
+            .is_some_and(|s| s.split(' ').any(|x| x == scope))
+    }
+}
+
 /// Why a producer refuses a request (TS 29.500 §6.7.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {

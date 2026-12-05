@@ -49,14 +49,32 @@ fn matches(template: &str, path: &[&str]) -> bool {
             .all(|(t, p)| (t.starts_with('{') && t.ends_with('}')) || t == p)
 }
 
-/// Every additional scope of a service.
+/// Every additional scope of a service: its operations' and its
+/// API-wide ones.
 pub fn of_service(service: &str) -> BTreeSet<&'static str> {
     generated::OPERATIONS
         .iter()
         .filter(|(a, ..)| *a == service)
         .flat_map(|(_, _, _, alternatives)| alternatives.iter().flat_map(|a| a.iter().copied()))
+        .chain(
+            generated::WIDENING
+                .iter()
+                .filter(|(a, _)| *a == service)
+                .map(|(_, s)| *s),
+        )
         .collect()
 }
+
+/// Whether `scope` is API-wide: one that widens what an operation gives
+/// (such as `nnrf-disc:nf-instances:read-complete-profile`), not one an
+/// operation requires.
+pub fn widens(scope: &str) -> bool {
+    generated::WIDENING.iter().any(|(_, s)| *s == scope)
+}
+
+/// The scope that lets an SCP discover complete NF profiles (TS 29.510
+/// §5.3.2.2.2).
+pub const READ_COMPLETE_PROFILE: &str = "nnrf-disc:nf-instances:read-complete-profile";
 
 /// Whether `scope` is an additional scope of `service`'s.
 pub fn is_additional(service: &str, scope: &str) -> bool {
@@ -179,6 +197,8 @@ mod tests {
         assert_eq!(required("GET", "/nnrf-disc/v1/nf-instances"), None);
         assert_eq!(required("GET", "/namf-comm/v1/nowhere"), None);
         assert!(of_service("namf-comm").contains("namf-comm:ue-contexts:mobility"));
+        assert!(of_service("nnrf-disc").contains(READ_COMPLETE_PROFILE));
+        assert!(widens(READ_COMPLETE_PROFILE) && !widens("namf-comm:n1-n2-messages"));
         assert!(is_additional("namf-comm", "namf-comm:n1-n2-messages"));
         assert!(!is_additional("namf-comm", "namf-comm"));
         assert!(!is_additional("namf-comm", "namf-commx:y"));

@@ -3,9 +3,10 @@
 //! that name scopes besides the API's own, as a table for
 //! `corus_sbi::scopes`.
 //!
-//! API-wide `security` is left out: its additional scopes (such as
+//! API-wide `security`'s additional scopes (such as
 //! `nnrf-disc:nf-instances:read-complete-profile`) grant more of an
-//! operation, they are not what an operation requires.
+//! operation, they are not what an operation requires: they are listed
+//! apart, as `WIDENING`.
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -28,6 +29,7 @@ struct Operation {
 
 pub fn generate(spec_dir: &Path, roots: &[String], output: &Path) -> anyhow::Result<()> {
     let mut operations = BTreeSet::new();
+    let mut widening = BTreeSet::new();
     for stem in super::openapi::expand_roots(spec_dir, roots)? {
         let path = spec_dir.join(format!("{stem}.yaml"));
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -41,6 +43,15 @@ pub fn generate(spec_dir: &Path, roots: &[String], output: &Path) -> anyhow::Res
         else {
             continue;
         };
+        for alternative in doc["security"].as_array().into_iter().flatten() {
+            for scopes in alternative.as_object().into_iter().flat_map(|a| a.values()) {
+                for scope in scopes.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if scope.contains(':') {
+                        widening.insert((api.clone(), scope.to_string()));
+                    }
+                }
+            }
+        }
         for (template, item) in doc["paths"].as_object().into_iter().flatten() {
             for method in METHODS {
                 let Some(security) = item[*method]["security"].as_array() else {
@@ -102,8 +113,18 @@ pub fn generate(spec_dir: &Path, roots: &[String], output: &Path) -> anyhow::Res
             alternatives.join(", ")
         )?;
     }
+    code.push_str(
+        "];\n\n/// (API name, an API-wide additional scope).\npub(crate) const WIDENING: &[(&str, &str)] = &[\n",
+    );
+    for (api, scope) in &widening {
+        writeln!(code, "    ({api:?}, {scope:?}),")?;
+    }
     code.push_str("];\n");
     std::fs::write(output, code).with_context(|| format!("writing {}", output.display()))?;
-    eprintln!("scopes: {} operations", operations.len());
+    eprintln!(
+        "scopes: {} operations, {} API-wide scopes",
+        operations.len(),
+        widening.len()
+    );
     Ok(())
 }

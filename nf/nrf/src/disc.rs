@@ -7,6 +7,15 @@
 //!
 //! Query parameters that are not evaluated are listed in the result's
 //! `ignoredQueryParams`, so consumers can tell a filter was not applied.
+//!
+//! The profiles found carry no authorization attributes (the `allowedXXX`
+//! of the profile and its services, TS 29.510 §6.2.6.2.2). An SCP that asks
+//! for them (`complete-profile`, the `Complete-Profile-Discovery` feature)
+//! gets them as well, as `completeNfInstances`, if it may: by its access
+//! token's `nnrf-disc:nf-instances:read-complete-profile` scope, or else by
+//! local policy, its certificate being an SCP's. Those are the profiles
+//! that match the query but for the requester's authorization, which the
+//! SCP checks itself when it serves requests from them (§5.3.2.1).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,6 +47,7 @@ const EVALUATED: &[&str] = &[
     "target-plmn-list",
     "dnn",
     "limit",
+    "complete-profile",
 ];
 
 pub fn router(nrf: Arc<Nrf>) -> Router {
@@ -50,9 +60,15 @@ pub fn router(nrf: Arc<Nrf>) -> Router {
 async fn search(
     State(nrf): State<Arc<Nrf>>,
     client: corus_sbi::server::ClientIdentity,
+    claims: Option<axum::Extension<corus_sbi::oauth::Claims>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<SearchResult>, SbiError> {
     let search = Search::from_query(&query)?;
+    let complete = match query.get("complete-profile").map(String::as_str) {
+        None => false,
+        Some("true") => may_read_complete_profiles(&client, claims.as_ref().map(|c| &c.0)),
+        Some(_) => return Err(invalid("complete-profile", "only true may be given")),
+    };
     // The NRF authorizes discovery by the requester's NF type (TS 33.501
     // §13.3.1.3), which must be one its certificate names: not checked in
     // cleartext, nor for an SCP's requests (see `nfm::may_manage`).
@@ -73,13 +89,21 @@ async fn search(
     let nrf_plmns: Vec<Value> = nrf.config.plmn_list.iter().map(to_json).collect::<Result<_, _>>()?;
 
     let mut found = Vec::new();
+    let mut complete_found = Vec::new();
     for profile in nrf.registry.profiles() {
-        if search.limit.is_some_and(|limit| found.len() >= limit) {
-            break;
+        let doc = to_json(&profile)?;
+        if complete && search.limit.is_none_or(|limit| complete_found.len() < limit) {
+            let mut doc = doc.clone();
+            if search.select(&mut doc, &nrf_plmns, false) {
+                complete_found.push(doc);
+            }
         }
-        let mut doc = to_json(&profile)?;
-        if search.select(&mut doc, &nrf_plmns) {
-            found.push(doc);
+        if search.limit.is_none_or(|limit| found.len() < limit) {
+            let mut doc = doc;
+            if search.select(&mut doc, &nrf_plmns, true) {
+                without_authorization_attributes(&mut doc);
+                found.push(doc);
+            }
         }
     }
     tracing::debug!(
@@ -100,6 +124,9 @@ async fn search(
     });
     if !ignored.is_empty() {
         result["ignoredQueryParams"] = json!(ignored);
+    }
+    if !complete_found.is_empty() {
+        result["completeNfInstances"] = json!(complete_found);
     }
     serde_json::from_value(result)
         .map(Json)
@@ -157,18 +184,19 @@ impl Search {
     }
 
     /// Whether the profile matches. On a match, also drop the services the
-    /// requester may not use or did not ask for.
-    fn select(&self, doc: &mut Value, nrf_plmns: &[Value]) -> bool {
+    /// requester did not ask for, and, if `authorize`, those it may not use
+    /// (with `authorize` false: the complete profiles).
+    fn select(&self, doc: &mut Value, nrf_plmns: &[Value], authorize: bool) -> bool {
         let matches = doc["nfStatus"] == "REGISTERED"
             && doc["nfType"] == self.target_nf_type.as_str()
             && self
                 .target_nf_instance_id
                 .is_none_or(|id| doc["nfInstanceId"] == id.to_string().as_str())
-            && allows(doc, &self.requester_nf_type)
+            && (!authorize || allows(doc, &self.requester_nf_type))
             && self.plmn_matches(doc, nrf_plmns)
             && self.snssai_matches(doc)
             && self.dnn_matches(doc);
-        matches && self.select_services(doc)
+        matches && self.select_services(doc, authorize)
     }
 
     /// An NF without a `plmnList` belongs to the NRF's PLMNs; if neither is
@@ -215,10 +243,10 @@ impl Search {
     /// Keep only the services the requester may use and, if `service-names`
     /// was given, asked for. Returns false if services were asked for and none
     /// is left.
-    fn select_services(&self, doc: &mut Value) -> bool {
+    fn select_services(&self, doc: &mut Value, authorize: bool) -> bool {
         let keep = |service: &Value| {
             service["nfServiceStatus"] == "REGISTERED"
-                && allows(service, &self.requester_nf_type)
+                && (!authorize || allows(service, &self.requester_nf_type))
                 && (self.service_names.is_empty()
                     || service["serviceName"]
                         .as_str()
@@ -242,6 +270,49 @@ impl Search {
             }
         }
         self.service_names.is_empty() || left > 0
+    }
+}
+
+/// Whether the requester may discover complete profiles: by its token, if
+/// it has one; else an SCP's certificate (local policy), or in cleartext,
+/// where NDS/IP or physical security authenticates (TS 33.501 §13.1).
+fn may_read_complete_profiles(
+    client: &corus_sbi::server::ClientIdentity,
+    claims: Option<&corus_sbi::oauth::Claims>,
+) -> bool {
+    use corus_sbi::server::ClientIdentity;
+    match (claims, client) {
+        (Some(claims), _) => claims.has_scope(corus_sbi::scopes::READ_COMPLETE_PROFILE),
+        (None, ClientIdentity::Cleartext) => true,
+        (None, ClientIdentity::Certificate(identity)) => identity.is_scp(),
+        (None, ClientIdentity::Anonymous) => false,
+    }
+}
+
+/// Drop the authorization attributes (`allowedXXX`) of a profile and its
+/// services (TS 29.510 §6.2.6.2.2).
+fn without_authorization_attributes(doc: &mut Value) {
+    fn strip(object: &mut Value) {
+        if let Some(o) = object.as_object_mut() {
+            o.retain(|k, _| !k.starts_with("allowed"));
+        }
+    }
+    strip(doc);
+    for service in doc
+        .get_mut("nfServices")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        strip(service);
+    }
+    for service in doc
+        .get_mut("nfServiceList")
+        .and_then(Value::as_object_mut)
+        .into_iter()
+        .flat_map(|m| m.values_mut())
+    {
+        strip(service);
     }
 }
 

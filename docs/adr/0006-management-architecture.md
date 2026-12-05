@@ -471,8 +471,16 @@ to the VNF:
     codegen`) only if the token has them; else 403 `insufficient_scope`
     naming them, and the consumer tries once with a new token. Without
     the restriction a token for the service is enough, as the OpenAPI
-    allows. API-wide additional scopes, which widen an operation (such as
-    `nnrf-disc:nf-instances:read-complete-profile`), are not granted.
+    allows. An API-wide additional scope widens an operation rather than
+    being required by one: unrestricted, the NRF grants it to an SCP only.
+  - Discovery results carry no authorization attributes (the `allowedXXX`
+    of profiles and services, TS 29.510 §6.2.6.2.2). An SCP may ask for
+    the complete profiles (`complete-profile`), which also come, as
+    `completeNfInstances`, matched without the requester's authorization,
+    if its token has `nnrf-disc:nf-instances:read-complete-profile`, or,
+    without a token, by local policy: its certificate is an SCP's (in
+    cleartext, anyone's). Not yet: the subscription counterpart, as the
+    NRF has no subscriptions yet; and corus's SCP does not ask for them.
   - The NRF's own services (`Nnrf_NFManagement`, `Nnrf_NFDiscovery`) take
     tokens the same way, under the NRF's own `managedNFProfile`: the NRF
     is then the producer as well as the issuer, checking its tokens with
