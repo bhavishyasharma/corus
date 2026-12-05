@@ -76,12 +76,14 @@ new_ca() { # <name>
     -keyout "$PKI/$1-ca.key" -out "$PKI/$1-ca.pem" -subj "/CN=corus test $1 CA" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
 }
-issue() { # <ca> <dir> <common name> <subjectAltName>: a certificate, as a TLS Secret's files
+issue() { # <ca> <dir> <common name> <subjectAltName> [NF type]: a certificate, as a TLS Secret's
+  # files; with an NF type, in an nfTypes extension (RFC 9310; TS 33.310 §6.1.3c.3)
   mkdir -p "$2"
   openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$2/tls.key" -out "$2/tls.csr" \
     -subj "/CN=$3" 2>/dev/null
   printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=%s\n' \
     "$4" > "$2/ext"
+  [ -z "${5:-}" ] || printf '1.3.6.1.5.5.7.1.34=ASN1:SEQUENCE:nf_types\n[nf_types]\nt0=IA5STRING:%s\n' "$5" >> "$2/ext"
   openssl x509 -req -in "$2/tls.csr" -CA "$PKI/$1-ca.pem" -CAkey "$PKI/$1-ca.key" -CAcreateserial -days 2 \
     -extfile "$2/ext" -out "$2/tls.crt" 2>/dev/null
   cp "$PKI/$1-ca.pem" "$2/ca.crt"
@@ -254,12 +256,13 @@ secret() { # <nf> <use> <dir>: the VNF's certificate Secret, created or renewed
   k -n "vnf-$1" create secret generic "corus-$1-$2-certificate" --type kubernetes.io/tls \
     --from-file="$3/tls.crt" --from-file="$3/tls.key" --from-file="$3/ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
 }
-sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID and its SBI Service's
-  # addresses; for workers that scale, their names too
+sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID and type and its SBI
+  # Service's addresses; for workers that scale, their names too
   local san="URI:urn:uuid:$(cat "$WORK/$1.id"),IP:$(svc_ip "$1" sbi),DNS:$(svc_dns "$1" sbi)"
   [ "$1" = nrf ] && san="$san,DNS:$NRF_FQDN"
   k -n "vnf-$1" get svc "corus-$1-workers" >/dev/null 2>&1 && san="$san,DNS:*.corus-$1-workers.vnf-$1.svc"
-  issue sba "$2" "corus-$1-sbi" "$san"
+  local nf_type; nf_type=$(echo "$1" | tr a-z A-Z); [ "$1" = eir ] && nf_type=5G_EIR
+  issue sba "$2" "corus-$1-sbi" "$san" "$nf_type"
 }
 step "VNFM: the VNFs' certificates from the operator's CAs"
 for nf in $NFS; do

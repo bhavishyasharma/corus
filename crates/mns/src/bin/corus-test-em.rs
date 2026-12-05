@@ -30,11 +30,11 @@ async fn main() -> anyhow::Result<()> {
             Some("--tls") => {
                 args.next();
                 let dir = std::path::PathBuf::from(args.next().context(usage)?);
-                tls = Some(corus_sbi::tls::Tls::load(corus_sbi::tls::TlsConfig {
-                    certificate: dir.join("tls.crt"),
-                    private_key: dir.join("tls.key"),
-                    trust_anchors: dir.join("ca.crt"),
-                })?);
+                tls = Some(corus_sbi::tls::Tls::load(corus_sbi::tls::TlsConfig::new(
+                    dir.join("tls.crt"),
+                    dir.join("tls.key"),
+                    dir.join("ca.crt"),
+                ))?);
             }
             Some("--resolve") => {
                 args.next();

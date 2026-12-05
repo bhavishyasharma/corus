@@ -42,7 +42,8 @@ pub struct Nef {
     client: SbiClient,
     /// For notifications to AFs: T8 is not an SBI interface, so these go
     /// directly, over HTTP/1.1 or whatever the AF negotiates, not through
-    /// the SCP with HTTP/2 prior knowledge.
+    /// the SCP with HTTP/2 prior knowledge. With the SBI's client trust
+    /// anchors (the AFs' CAs), over mutually authenticated TLS.
     af_client: reqwest::Client,
     nrf: Option<NrfClient>,
     /// This NEF's apiRoot, for its callback and self links.
@@ -153,9 +154,14 @@ where
         client,
         af_client: {
             corus_sbi::tls::crypto_provider();
-            reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .build()?
+            let builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10));
+            // Over TLS, presenting the NEF's certificate and checking the
+            // AF's against the AFs' CAs (TS 33.501 §12.2).
+            match corus_sbi::tls::installed().and_then(|tls| tls.client_config_toward_clients()) {
+                Some(tls) => builder.tls_backend_preconfigured(tls),
+                None => builder,
+            }
+            .build()?
         },
         nrf,
         api_root,

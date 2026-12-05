@@ -15,6 +15,8 @@ use std::time::Duration;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use corus_sbi::SbiError;
+use corus_sbi::server::ClientIdentity;
 use corus_sbi::token::{TokenSigner, TokenVerifier};
 use http::{StatusCode, header};
 use serde_json::{Value, json};
@@ -169,12 +171,39 @@ fn refuse(status: StatusCode, error: &str, detail: &str) -> Response {
         .into_response()
 }
 
-/// Middleware: a T8 request needs an access token for its API.
-pub(crate) async fn authorize(State(nef): State<Arc<Nef>>, request: Request, next: Next) -> Response {
+/// The NEF's callbacks, which NFs notify (the UDM, the AMF, the PCF).
+const CALLBACKS: &str = "/nnef-callback/";
+
+/// Middleware: who may use what, over TLS (in cleartext, NDS/IP or
+/// physical security authenticates, TS 33.501 §13.1):
+///
+/// - The callbacks: only an NF, whose certificate names its NF types
+///   (TS 33.310 §6.1.3c.3), so that an AF cannot forge an NF's
+///   notification.
+/// - A T8 request: with CAPIF, an access token for its API (TLS with
+///   OAuth token, TS 33.122 §6.5.2.3); without, a client certificate from
+///   the trust anchors or the AFs' (TS 33.501 §12.2).
+pub(crate) async fn authorize(
+    State(nef): State<Arc<Nef>>,
+    client: ClientIdentity,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if path.starts_with(CALLBACKS) {
+        return match &client {
+            ClientIdentity::Certificate(identity) if !identity.nf_types.is_empty() => next.run(request).await,
+            ClientIdentity::Cleartext => next.run(request).await,
+            _ => SbiError::without_cause(StatusCode::FORBIDDEN, "only an NF notifies the NEF").into_response(),
+        };
+    }
     let Some(provider) = &nef.capif else {
+        if matches!(client, ClientIdentity::Anonymous) {
+            return SbiError::without_cause(StatusCode::FORBIDDEN, "without CAPIF, an AF needs a client certificate")
+                .into_response();
+        }
         return next.run(request).await;
     };
-    let path = request.uri().path();
     let Some((api, _, _)) = APIS.iter().find(|(_, base, _)| path.starts_with(&format!("{base}/"))) else {
         return next.run(request).await;
     };

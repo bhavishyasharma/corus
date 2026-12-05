@@ -398,9 +398,30 @@ to the VNF:
   certificate URN assigns one as before.
 - Without `[tls.sbi]` (the lab, most tests) the SBI stays h2c, and the NRF
   FQDN is reached over "http" on port 80.
-- Not yet: checking a peer's NF type and NF Instance ID in its certificate
-  against what it claims (TS 33.501 §13.3.1); OAuth 2.0 access tokens
-  (§13.4.1) are separate.
+- A server knows the client by its certificate: the NF Instance ID and
+  the NF types of its `nfTypes` extension (RFC 9310), which TS 33.310
+  §6.1.3c.3 requires of an NF's certificate.
+- The NRF authorizes by them (TS 33.501 §13.3.1.3). An NF registers,
+  updates and deregisters only the NF instance and type its certificate
+  names, and discovers only as one of its types; otherwise 403, with no
+  cause, since TS 29.500 has none for this. An SCP's requests pass: they
+  may be other NFs' it forwards, which only hop-by-hop authentication
+  covers (§13.3.1.2 NOTE 2). In cleartext nothing is checked.
+- The NEF's SBI also serves AFs (T8). Its `[tls.sbi]` may add
+  `client-trust-anchors`, the AFs' CAs, whose PKI TS 33.501 §12.2 leaves
+  to the operator. AFs with certificates from them reach the T8 APIs, and
+  the NEF reaches their notification receivers with its certificate,
+  checking theirs against those CAs. With CAPIF, `optional-client-
+  certificate` lets an AF come with only an access token (TLS with OAuth
+  token, TS 33.122 §6.5.2.3); without CAPIF, an AF needs a certificate.
+  Only an NF (a certificate with `nfTypes`) reaches the NEF's callbacks, so
+  an AF cannot forge an NF's notification.
+- Other producers grant any NF with a certificate from the trust anchors
+  (static authorization, §13.3.0, with no local policy yet). OAuth 2.0
+  access tokens (§13.4.1) are separate.
+- The NFs reach each other at IP addresses, which their certificates
+  name. TS 33.310 §6.1.3c.3 NOTE 2 expects FQDNs in "https" URIs, not
+  IP literals: profiles with FQDNs are a later step.
 
 ### 6. Restart and heal: the AMF keeps its managed objects
 

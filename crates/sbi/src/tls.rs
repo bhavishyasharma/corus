@@ -11,7 +11,9 @@
 //! - The files are read again every [`RELOAD_EVERY`]: a renewed certificate
 //!   takes effect for new connections without a restart.
 //! - The NF Instance ID is the URN in the certificate's `subjectAltName`
-//!   (TS 33.310 §6.1.3c.3), from [`Tls::nf_instance_id`].
+//!   (TS 33.310 §6.1.3c.3), from [`Tls::nf_instance_id`]; the NF types are
+//!   its `nfTypes` extension (RFC 9310). A peer's are its certificate's
+//!   [`Identity`], which [`crate::server::ClientIdentity`] gives a handler.
 //! - A process runs one NF, so it has one SBI identity: [`install`] it, and
 //!   [`crate::client::SbiClient::new`], [`crate::server::serve`] and
 //!   [`crate::nrf::nf_profile`] use it.
@@ -45,6 +47,42 @@ pub struct TlsConfig {
     pub private_key: PathBuf,
     /// The CA certificates the peers' certificates must chain to.
     pub trust_anchors: PathBuf,
+    /// More CA certificates a client's may chain to instead, as a server,
+    /// and that the parties those clients stand for must chain to, as a
+    /// client: the NEF's AFs (TS 33.501 §12.2), whose PKI is the operator's
+    /// choice.
+    #[serde(default)]
+    pub client_trust_anchors: Option<PathBuf>,
+    /// Whether a client may connect without a certificate, to be authorized
+    /// otherwise: an AF with a CAPIF access token (CAPIF-2e TLS with OAuth
+    /// token, TS 33.122 §6.5.2.3; TS 33.501 §12.5).
+    #[serde(default)]
+    pub optional_client_certificate: bool,
+}
+
+impl TlsConfig {
+    /// The three files of an identity, with nothing else.
+    pub fn new(certificate: PathBuf, private_key: PathBuf, trust_anchors: PathBuf) -> Self {
+        TlsConfig {
+            certificate,
+            private_key,
+            trust_anchors,
+            client_trust_anchors: None,
+            optional_client_certificate: false,
+        }
+    }
+
+    fn read(&self) -> Result<[Vec<u8>; 4], TlsError> {
+        Ok([
+            read(&self.certificate)?,
+            read(&self.private_key)?,
+            read(&self.trust_anchors)?,
+            match &self.client_trust_anchors {
+                Some(path) => read(path)?,
+                None => Vec::new(),
+            },
+        ])
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -71,18 +109,52 @@ struct Inner {
 
 /// One reading of the files.
 struct Loaded {
-    files: [Vec<u8>; 3],
+    files: [Vec<u8>; 4],
     key: Arc<CertifiedKey>,
     server: Arc<ServerConfig>,
     peers: Arc<WebPkiServerVerifier>,
-    nf_instance_id: Option<Uuid>,
+    /// Servers chaining to the client trust anchors, if there are any.
+    clients_side: Option<Arc<WebPkiServerVerifier>>,
+    identity: Identity,
+}
+
+/// What a certificate in the SBA profile says of its NF (TS 33.310
+/// §6.1.3c.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    /// The URN in `subjectAltName`.
+    pub nf_instance_id: Option<Uuid>,
+    /// The `nfTypes` extension (RFC 9310), as TS 29.510's `NFType`s.
+    pub nf_types: Vec<String>,
+}
+
+impl Identity {
+    /// A certificate's, from its DER; nothing of one that does not parse.
+    pub fn of(certificate: &[u8]) -> Identity {
+        Identity {
+            nf_instance_id: nf_instance_id_of(certificate),
+            nf_types: nf_types_of(certificate),
+        }
+    }
+
+    /// Whether it is an SCP's (TS 33.310 §6.1.3c.4): a request on its
+    /// connection may be another NF's, which the SCP forwards (indirect
+    /// communication, TS 33.501 §13.3.2.2).
+    pub fn is_scp(&self) -> bool {
+        self.nf_types.iter().any(|t| t == "SCP")
+    }
+
+    /// Whether it names `nf_type` among its NF types.
+    pub fn has_type(&self, nf_type: &str) -> bool {
+        self.nf_types.iter().any(|t| t == nf_type)
+    }
 }
 
 impl std::fmt::Debug for Tls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tls")
             .field("config", &self.0.config)
-            .field("nf_instance_id", &self.nf_instance_id())
+            .field("identity", &self.identity())
             .finish_non_exhaustive()
     }
 }
@@ -132,8 +204,30 @@ pub fn nf_instance_id_of(certificate: &[u8]) -> Option<Uuid> {
     })
 }
 
+/// The `id-pe-nftypes` extension's OID (RFC 9310 §3).
+pub const NF_TYPES_OID: &str = "1.3.6.1.5.5.7.1.34";
+
+/// The NF types in a certificate's `nfTypes` extension (RFC 9310: a
+/// SEQUENCE OF IA5String), which TS 33.310 §6.1.3c.3 requires of an NF's.
+pub fn nf_types_of(certificate: &[u8]) -> Vec<String> {
+    use x509_cert::der::Decode;
+    use x509_cert::der::asn1::{Ia5String, ObjectIdentifier};
+    let oid = ObjectIdentifier::new_unwrap(NF_TYPES_OID);
+    let Ok(cert) = x509_cert::Certificate::from_der(certificate) else {
+        return Vec::new();
+    };
+    cert.tbs_certificate
+        .extensions
+        .iter()
+        .flatten()
+        .filter(|e| e.extn_id == oid)
+        .find_map(|e| Vec::<Ia5String>::from_der(e.extn_value.as_bytes()).ok())
+        .map(|types| types.into_iter().map(|t| t.to_string()).collect())
+        .unwrap_or_default()
+}
+
 fn load(c: &TlsConfig, provider: &Arc<CryptoProvider>) -> Result<Loaded, TlsError> {
-    let files = [read(&c.certificate)?, read(&c.private_key)?, read(&c.trust_anchors)?];
+    let files = c.read()?;
     let chain = certificates(&c.certificate, &files[0])?;
     let key = PrivateKeyDer::from_pem_slice(&files[1]).map_err(|e| pem_error(&c.private_key, e))?;
     let mut roots = RootCertStore::empty();
@@ -141,11 +235,30 @@ fn load(c: &TlsConfig, provider: &Arc<CryptoProvider>) -> Result<Loaded, TlsErro
         roots.add(anchor).map_err(|e| pem_error(&c.trust_anchors, e))?;
     }
     let roots = Arc::new(roots);
-    let nf_instance_id = nf_instance_id_of(&chain[0]);
+    let identity = Identity::of(&chain[0]);
+    let others = match &c.client_trust_anchors {
+        Some(path) => {
+            let mut others = RootCertStore::empty();
+            for anchor in certificates(path, &files[3])? {
+                others.add(anchor).map_err(|e| pem_error(path, e))?;
+            }
+            Some(Arc::new(others))
+        }
+        None => None,
+    };
 
-    let clients = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
-        .build()
-        .map_err(|e| TlsError::Verifier(e.to_string()))?;
+    let mut client_roots = (*roots).clone();
+    if let Some(others) = &others {
+        client_roots.roots.extend(others.roots.iter().cloned());
+    }
+    let clients = WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone());
+    let clients = if c.optional_client_certificate {
+        clients.allow_unauthenticated()
+    } else {
+        clients
+    }
+    .build()
+    .map_err(|e| TlsError::Verifier(e.to_string()))?;
     let mut server = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(clients)
@@ -156,12 +269,21 @@ fn load(c: &TlsConfig, provider: &Arc<CryptoProvider>) -> Result<Loaded, TlsErro
     let peers = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
         .build()
         .map_err(|e| TlsError::Verifier(e.to_string()))?;
+    let clients_side = match others {
+        Some(others) => Some(
+            WebPkiServerVerifier::builder_with_provider(others, provider.clone())
+                .build()
+                .map_err(|e| TlsError::Verifier(e.to_string()))?,
+        ),
+        None => None,
+    };
     Ok(Loaded {
         files,
         key: Arc::new(CertifiedKey::from_der(chain, key, provider)?),
         server: Arc::new(server),
         peers,
-        nf_instance_id,
+        clients_side,
+        identity,
     })
 }
 
@@ -189,14 +311,19 @@ impl Tls {
 
     /// The NF Instance ID the certificate names, if it names one.
     pub fn nf_instance_id(&self) -> Option<Uuid> {
-        self.0.current().nf_instance_id
+        self.0.current().identity.nf_instance_id
+    }
+
+    /// What the certificate says of this NF.
+    pub fn identity(&self) -> Identity {
+        self.0.current().identity.clone()
     }
 
     /// Read the files again. Returns whether they changed; on an error the
     /// identity in use is kept.
     pub fn reload(&self) -> Result<bool, TlsError> {
         let c = &self.0.config;
-        let files = [read(&c.certificate)?, read(&c.private_key)?, read(&c.trust_anchors)?];
+        let files = c.read()?;
         if files == self.0.current().files {
             return Ok(false);
         }
@@ -241,10 +368,27 @@ impl Tls {
             .with_safe_default_protocol_versions()
             .expect("the ring provider supports TLS 1.2 and 1.3")
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Current(self.clone())))
-            .with_client_cert_resolver(Arc::new(Current(self.clone())));
+            .with_custom_certificate_verifier(Arc::new(Current(self.clone(), Side::Peers)))
+            .with_client_cert_resolver(Arc::new(Current(self.clone(), Side::Peers)));
         config.alpn_protocols = vec![b"h2".to_vec()];
         config
+    }
+
+    /// A client configuration for reaching the parties whose clients chain
+    /// to the client trust anchors (the NEF's AFs' notification
+    /// receivers): it presents the current identity, checks servers
+    /// against the client trust anchors, and speaks HTTP/2 or HTTP/1.1.
+    /// None without client trust anchors.
+    pub fn client_config_toward_clients(&self) -> Option<ClientConfig> {
+        self.0.config.client_trust_anchors.as_ref()?;
+        let mut config = ClientConfig::builder_with_provider(self.0.provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("the ring provider supports TLS 1.2 and 1.3")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Current(self.clone(), Side::Clients)))
+            .with_client_cert_resolver(Arc::new(Current(self.clone(), Side::Clients)));
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Some(config)
     }
 
     /// [`Tls::client_config`] for a server that may speak HTTP/2 or
@@ -256,9 +400,28 @@ impl Tls {
     }
 }
 
-/// Delegates to the identity as it is now.
+/// Delegates to the identity as it is now, checking servers against the
+/// trust anchors or the client trust anchors.
 #[derive(Debug)]
-struct Current(Tls);
+struct Current(Tls, Side);
+
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    Peers,
+    Clients,
+}
+
+impl Current {
+    fn verifier(&self) -> Arc<WebPkiServerVerifier> {
+        let loaded = self.0.0.current();
+        match self.1 {
+            Side::Peers => loaded.peers.clone(),
+            // A configuration with client trust anchors always has them
+            // loaded (`client_config_toward_clients`).
+            Side::Clients => loaded.clients_side.clone().unwrap_or_else(|| loaded.peers.clone()),
+        }
+    }
+}
 
 impl ServerCertVerifier for Current {
     fn verify_server_cert(
@@ -269,10 +432,7 @@ impl ServerCertVerifier for Current {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        self.0
-            .0
-            .current()
-            .peers
+        self.verifier()
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
@@ -282,7 +442,7 @@ impl ServerCertVerifier for Current {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.0.current().peers.verify_tls12_signature(message, cert, dss)
+        self.verifier().verify_tls12_signature(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -291,11 +451,11 @@ impl ServerCertVerifier for Current {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.0.current().peers.verify_tls13_signature(message, cert, dss)
+        self.verifier().verify_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.0.current().peers.supported_verify_schemes()
+        self.verifier().supported_verify_schemes()
     }
 }
 
@@ -390,6 +550,12 @@ pub mod test_pki {
         /// given, the NF Instance ID as a URN (TS 33.310 §6.1.3c.3), for
         /// both server and client authentication.
         pub fn issue(&self, names: &[&str], nf_instance_id: Option<Uuid>) -> Issued {
+            self.issue_for(names, nf_instance_id, &[])
+        }
+
+        /// [`TestCa::issue`], with these NF types in an `nfTypes` extension
+        /// (RFC 9310), if any.
+        pub fn issue_for(&self, names: &[&str], nf_instance_id: Option<Uuid>, nf_types: &[&str]) -> Issued {
             let mut params = CertificateParams::new(Vec::<String>::new()).expect("parameters");
             for name in names {
                 params.subject_alt_names.push(match name.parse::<IpAddr>() {
@@ -401,6 +567,20 @@ pub mod test_pki {
                 params
                     .subject_alt_names
                     .push(SanType::URI(format!("urn:uuid:{id}").try_into().expect("a URI")));
+            }
+            if !nf_types.is_empty() {
+                // SEQUENCE OF IA5String, each short.
+                let mut types = Vec::new();
+                for t in nf_types {
+                    types.extend([0x16, t.len() as u8]);
+                    types.extend(t.as_bytes());
+                }
+                let mut der = vec![0x30, types.len() as u8];
+                der.extend(types);
+                params.custom_extensions.push(rcgen::CustomExtension::from_oid_content(
+                    &[1, 3, 6, 1, 5, 5, 7, 1, 34],
+                    der,
+                ));
             }
             params.extended_key_usages = vec![
                 rcgen::ExtendedKeyUsagePurpose::ServerAuth,
@@ -417,12 +597,19 @@ pub mod test_pki {
         /// [`TestCa::issue`], written to `dir` as `tls.crt`, `tls.key` and
         /// `ca.crt` (this CA's certificate).
         pub fn write(&self, dir: &Path, names: &[&str], nf_instance_id: Option<Uuid>) -> TlsConfig {
-            let issued = self.issue(names, nf_instance_id);
-            let config = TlsConfig {
-                certificate: dir.join("tls.crt"),
-                private_key: dir.join("tls.key"),
-                trust_anchors: dir.join("ca.crt"),
-            };
+            self.write_for(dir, names, nf_instance_id, &[])
+        }
+
+        /// [`TestCa::write`], with these NF types.
+        pub fn write_for(
+            &self,
+            dir: &Path,
+            names: &[&str],
+            nf_instance_id: Option<Uuid>,
+            nf_types: &[&str],
+        ) -> TlsConfig {
+            let issued = self.issue_for(names, nf_instance_id, nf_types);
+            let config = TlsConfig::new(dir.join("tls.crt"), dir.join("tls.key"), dir.join("ca.crt"));
             std::fs::create_dir_all(dir).expect("a directory");
             std::fs::write(&config.certificate, issued.certificate).expect("writing");
             std::fs::write(&config.private_key, issued.private_key).expect("writing");

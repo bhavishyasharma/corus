@@ -229,7 +229,8 @@ impl Spec {
                      Service (TS 33.310 §6.1.3c){workers}"
                 ),
                 "The NF's certificate on the SBI (TS 33.501 §13.1.0), for TLS as \
-                 server and client; it gives the NF its NF Instance ID",
+                 server and client; it gives the NF its NF Instance ID, and its nfTypes \
+                 extension (RFC 9310) the NF's type (TS 33.310 §6.1.3c.3)",
             ));
         }
         out.push((
@@ -385,6 +386,16 @@ impl Spec {
             out.push_str(&format!(
                 "  # {ty}; subjectAltName: {sans}.\n  {name}:\n    secretName: corus-{nf}-{name}-certificate\n"
             ));
+            if name == "sbi" {
+                out.push_str(
+                    "    # More CAs whose clients the SBI accepts, and whose servers it reaches:\n    \
+                     # a Secret with them as ca.crt. The NEF's AFs' (TS 33.501 §12.2).\n    \
+                     clientTrustAnchorsSecret: \"\"\n    \
+                     # Whether a client may come without a certificate: the NEF's AFs with\n    \
+                     # CAPIF access tokens (TS 33.122 §6.5.2.3).\n    \
+                     optionalClientCertificate: false\n",
+                );
+            }
         }
         out.push_str("\nimagePullSecrets: []\n");
         out

@@ -9,7 +9,7 @@ use axum::routing::get;
 use corus_sbi::client::SbiClient;
 use corus_sbi::server;
 use corus_sbi::tls::test_pki::TestCa;
-use corus_sbi::tls::{Tls, TlsConfig, nf_instance_id_of};
+use corus_sbi::tls::{Identity, Tls, TlsConfig, nf_instance_id_of};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tokio::net::TcpListener;
@@ -151,6 +151,50 @@ fn the_nf_instance_id_is_the_urn() {
     assert_eq!(nf_instance_id_of(&der), None);
 }
 
+/// The NF types are the certificate's `nfTypes` extension (RFC 9310).
+#[test]
+fn the_nf_types_are_the_extension() {
+    let ca = TestCa::new("CA");
+    let id = Uuid::new_v4();
+    let pem = ca.issue_for(&["amf.example"], Some(id), &["AMF", "SCP"]).certificate;
+    let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+    let identity = Identity::of(&der);
+    assert_eq!(identity.nf_instance_id, Some(id));
+    assert_eq!(identity.nf_types, ["AMF", "SCP"]);
+    assert!(identity.is_scp() && identity.has_type("AMF") && !identity.has_type("SMF"));
+    let pem = ca.issue(&["amf.example"], None).certificate;
+    let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+    assert_eq!(Identity::of(&der), Identity::default());
+}
+
+/// The server knows the client by its certificate.
+#[tokio::test]
+async fn the_server_knows_the_client() {
+    use corus_sbi::server::ClientIdentity;
+    let dir = scratch("client");
+    let ca = TestCa::new("CA");
+    let server_tls = Tls::load(ca.write(&dir.0.join("server"), &["127.0.0.1"], None)).unwrap();
+    let router = Router::new().route(
+        "/who",
+        get(|client: ClientIdentity| async move {
+            let identity = client.certificate().expect("a client certificate").clone();
+            axum::Json(format!("{:?} {:?}", identity.nf_instance_id, identity.nf_types))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/who", listener.local_addr().unwrap());
+    tokio::spawn(server::serve_with(
+        listener,
+        router,
+        Some(server_tls),
+        std::future::pending(),
+    ));
+    let id = Uuid::new_v4();
+    let client_tls = Tls::load(ca.write_for(&dir.0.join("client"), &["127.0.0.2"], Some(id), &["SMF"])).unwrap();
+    let who: String = client(&client_tls).get(&url).await.unwrap().body.unwrap();
+    assert_eq!(who, format!("Some({id}) [\"SMF\"]"));
+}
+
 #[test]
 fn a_bad_file_is_reported() {
     let dir = scratch("bad");
@@ -159,4 +203,67 @@ fn a_bad_file_is_reported() {
     std::fs::write(&config.private_key, "not a key").unwrap();
     let err = Tls::load(config).unwrap_err().to_string();
     assert!(err.contains("tls.key"), "{err}");
+}
+
+/// With client trust anchors (the NEF's AFs' CA), the server also accepts
+/// their clients, and the identity reaches their servers presenting its
+/// certificate and checking theirs against those anchors. With an optional
+/// client certificate, a client may come without one.
+#[tokio::test]
+async fn client_trust_anchors_and_optional_client_certificates() {
+    use corus_sbi::server::ClientIdentity;
+    let dir = scratch("clients");
+    let sba = TestCa::new("SBA CA");
+    let afs = TestCa::new("AF CA");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let af_anchors = dir.0.join("af-ca.crt");
+    std::fs::write(&af_anchors, afs.certificate()).unwrap();
+    let mut nef = sba.write_for(&dir.0.join("nef"), &["127.0.0.1"], None, &["NEF"]);
+    nef.client_trust_anchors = Some(af_anchors.clone());
+    let nef = Tls::load(nef).unwrap();
+
+    // The AF's server: an AF CA certificate, requiring the SBA CA's of clients.
+    let mut af = afs.write(&dir.0.join("af"), &["127.0.0.1"], None);
+    std::fs::write(&af.trust_anchors, sba.certificate()).unwrap();
+    af.optional_client_certificate = false;
+    let (af_base, _stop) = start(Tls::load(af).unwrap()).await;
+    corus_sbi::tls::crypto_provider();
+    let toward_afs = reqwest::Client::builder()
+        .tls_backend_preconfigured(nef.client_config_toward_clients().expect("client trust anchors"))
+        .build()
+        .unwrap();
+    let r = toward_afs.get(format!("{af_base}/version")).send().await.unwrap();
+    assert!(r.status().is_success());
+    // The SBI's own configuration does not trust the AF's server.
+    assert!(client(&nef).get::<String>(&format!("{af_base}/version")).await.is_err());
+
+    // A server that lets clients come without a certificate.
+    let mut open = sba.write(&dir.0.join("open"), &["127.0.0.1"], None);
+    open.optional_client_certificate = true;
+    let router = Router::new().route(
+        "/who",
+        get(|client: ClientIdentity| async move {
+            axum::Json(match client {
+                ClientIdentity::Anonymous => "anonymous".to_string(),
+                ClientIdentity::Certificate(i) => format!("{:?}", i.nf_types),
+                ClientIdentity::Cleartext => "cleartext".to_string(),
+            })
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/who", listener.local_addr().unwrap());
+    tokio::spawn(server::serve_with(
+        listener,
+        router,
+        Some(Tls::load(open).unwrap()),
+        std::future::pending(),
+    ));
+    let anonymous = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(sba.certificate().as_bytes()).unwrap()])
+        .build()
+        .unwrap();
+    let who: String = anonymous.get(&url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(who, "anonymous");
+    let who: String = client(&nef).get(&url).await.unwrap().body.unwrap();
+    assert_eq!(who, "[\"NEF\"]");
 }

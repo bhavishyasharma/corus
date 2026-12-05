@@ -49,9 +49,27 @@ pub fn router(nrf: Arc<Nrf>) -> Router {
 /// `GET /nf-instances`: find the registered NF instances that match a query.
 async fn search(
     State(nrf): State<Arc<Nrf>>,
+    client: corus_sbi::server::ClientIdentity,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<SearchResult>, SbiError> {
     let search = Search::from_query(&query)?;
+    // The NRF authorizes discovery by the requester's NF type (TS 33.501
+    // §13.3.1.3), which must be one its certificate names: not checked in
+    // cleartext, nor for an SCP's requests (see `nfm::may_manage`).
+    match &client {
+        corus_sbi::server::ClientIdentity::Cleartext => {}
+        corus_sbi::server::ClientIdentity::Anonymous => {
+            return Err(crate::nfm::forbidden("the client has no certificate".to_string()));
+        }
+        corus_sbi::server::ClientIdentity::Certificate(identity) => {
+            if !identity.is_scp() && !identity.has_type(&search.requester_nf_type) {
+                return Err(crate::nfm::forbidden(format!(
+                    "requester-nf-type {} is not among the NF types the client's certificate names, {:?}",
+                    search.requester_nf_type, identity.nf_types
+                )));
+            }
+        }
+    }
     let nrf_plmns: Vec<Value> = nrf.config.plmn_list.iter().map(to_json).collect::<Result<_, _>>()?;
 
     let mut found = Vec::new();

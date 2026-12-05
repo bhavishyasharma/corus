@@ -33,6 +33,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+corus-sbi = { workspace = true, features = ["test-pki"] }
 corus-bsf = { path = "../bsf" }
 corus-nrf = { path = "../nrf" }
 corus-pcf = { path = "../pcf" }

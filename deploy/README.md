@@ -61,13 +61,23 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   - `sbi` (VNFCI_CERT): the NF's certificate on the SBI, for mutually
     authenticated TLS with other NFs. Its subjectAltName has
     `urn:uuid:<NF Instance ID>`, which becomes the NF's ID (TS 33.310
-    §6.1.3c), and the sbi Service's IP address and FQDN; the NRF's also
+    §6.1.3c), and the sbi Service's IP address and FQDN; its `nfTypes`
+    extension (RFC 9310) has the NF's type. The NRF lets an NF register,
+    update and deregister only the NF instance and type its certificate
+    names, and discover only as one of its types. The NRF's also
     has `nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`. The workers of an NF
     that scales share it, and are each named in the headless Service
     `corus-<nf>-workers` (`10-42-0-7.corus-<nf>-workers.<namespace>.svc`,
     the cluster DNS's name for its endpoint): the certificate also has
     `*.corus-<nf>-workers.<namespace>.svc`, for the AMF's redirects to the
     worker serving a UE.
+  - For the NEF, whose SBI also serves AFs (T8): `certificates.sbi.
+    clientTrustAnchorsSecret` names a Secret with the AFs' CAs as `ca.crt`
+    (TS 33.501 §12.2). AFs with certificates from them reach the T8 APIs,
+    and the NEF reaches their notification receivers presenting its
+    certificate. With CAPIF, `optionalClientCertificate: true` lets AFs
+    come with only its access tokens (TS 33.122 §6.5.2.3). Only NFs reach
+    the NEF's callbacks.
   - `oam` (VNFOAM_CERT): the VNF's certificate on its MnS. Its trust
     anchors are the EM's CA: only an EM with a certificate from it may
     manage the VNF. The subjectAltName has the mns Service's IP address

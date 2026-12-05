@@ -119,10 +119,15 @@ spec:
             - name: bootstrap
               mountPath: /etc/corus
               readOnly: true
-            {{- range $use, $_ := .Values.certificates }}
+            {{- range $use, $c := .Values.certificates }}
             - name: certificate-{{ $use }}
               mountPath: /etc/corus-tls/{{ $use }}
               readOnly: true
+            {{- if $c.clientTrustAnchorsSecret }}
+            - name: certificate-{{ $use }}-clients
+              mountPath: /etc/corus-tls/{{ $use }}-clients
+              readOnly: true
+            {{- end }}
             {{- end }}
             {{- range .Values.nf.volumes }}
             - name: {{ .name }}
@@ -139,6 +144,12 @@ spec:
             secretName: {{ required (printf "certificates.%s.secretName" $use) $c.secretName | quote }}
             # The private key: readable by the worker's group only.
             defaultMode: 0440
+        {{- with $c.clientTrustAnchorsSecret }}
+        # More CAs whose clients the {{ $use }} interface accepts.
+        - name: certificate-{{ $use }}-clients
+          secret:
+            secretName: {{ . | quote }}
+        {{- end }}
         {{- end }}
         {{- range .Values.nf.volumes }}
         - name: {{ .name }}

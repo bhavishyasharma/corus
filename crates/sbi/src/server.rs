@@ -1,18 +1,22 @@
 //! Serve an SBI API.
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::serve::ListenerExt;
+use axum::extract::FromRequestParts;
+use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::serve::IncomingStream;
 use http::{StatusCode, Uri};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::tls::Tls;
+use crate::tls::{Identity, Tls};
 use crate::{Cause, SbiError};
 
 /// Serve `router` on `listener` until `shutdown` completes, then finish
@@ -46,19 +50,114 @@ where
 /// Serve `router` as it is on `listener`: over mutually authenticated TLS
 /// with `tls`, which requires a client certificate from its trust anchors
 /// and takes a renewed certificate for new connections; else in cleartext.
+/// Handlers learn the client's certificate from [`ClientIdentity`].
 pub async fn serve_with<F>(listener: TcpListener, router: Router, tls: Option<Tls>, shutdown: F) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let service = router.into_make_service_with_connect_info::<Client>();
     match tls {
         Some(tls) => {
             let listener = TlsListener::start(listener, tls)?;
-            axum::serve(listener, router).with_graceful_shutdown(shutdown).await
+            axum::serve(listener, service).with_graceful_shutdown(shutdown).await
         }
         None => {
-            let listener = listener.tap_io(|tcp| nodelay(tcp));
-            axum::serve(listener, router).with_graceful_shutdown(shutdown).await
+            axum::serve(PlainListener(listener), service)
+                .with_graceful_shutdown(shutdown)
+                .await
         }
+    }
+}
+
+/// A connection's client: its address, whether it came over TLS, and what
+/// its certificate, if it presented one, says of it.
+#[derive(Debug, Clone)]
+pub struct Client {
+    pub addr: SocketAddr,
+    pub tls: bool,
+    pub identity: Option<Arc<Identity>>,
+}
+
+impl Connected<IncomingStream<'_, TlsListener>> for Client {
+    fn connect_info(stream: IncomingStream<'_, TlsListener>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
+
+impl Connected<IncomingStream<'_, PlainListener>> for Client {
+    fn connect_info(stream: IncomingStream<'_, PlainListener>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
+
+/// The client as its connection authenticated it, for a handler that
+/// authorizes by it (TS 33.501 §13.3.0).
+#[derive(Debug, Clone, Default)]
+pub enum ClientIdentity {
+    /// In cleartext, where NDS/IP or physical security authenticates
+    /// (TS 33.501 §13.1), or a request that did not come through
+    /// [`serve_with`].
+    #[default]
+    Cleartext,
+    /// Over TLS without a client certificate (allowed only with
+    /// [`crate::tls::TlsConfig::optional_client_certificate`]).
+    Anonymous,
+    /// Over TLS with this certificate.
+    Certificate(Arc<Identity>),
+}
+
+impl ClientIdentity {
+    /// The certificate's identity, if there is one.
+    pub fn certificate(&self) -> Option<&Identity> {
+        match self {
+            ClientIdentity::Certificate(identity) => Some(identity),
+            _ => None,
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIdentity {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut http::request::Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(match parts.extensions.get::<ConnectInfo<Client>>() {
+            Some(ConnectInfo(Client {
+                tls: true, identity, ..
+            })) => match identity {
+                Some(identity) => ClientIdentity::Certificate(identity.clone()),
+                None => ClientIdentity::Anonymous,
+            },
+            _ => ClientIdentity::Cleartext,
+        })
+    }
+}
+
+/// TCP connections in cleartext, TCP_NODELAY.
+struct PlainListener(TcpListener);
+
+impl axum::serve::Listener for PlainListener {
+    type Io = TcpStream;
+    type Addr = Client;
+
+    async fn accept(&mut self) -> (TcpStream, Client) {
+        let (tcp, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        nodelay(&tcp);
+        (
+            tcp,
+            Client {
+                addr,
+                tls: false,
+                identity: None,
+            },
+        )
+    }
+
+    fn local_addr(&self) -> std::io::Result<Client> {
+        Ok(Client {
+            addr: self.0.local_addr()?,
+            tls: false,
+            identity: None,
+        })
     }
 }
 
@@ -77,7 +176,7 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 /// client holds up nobody else.
 struct TlsListener {
     local: SocketAddr,
-    accepted: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    accepted: mpsc::Receiver<(TlsStream<TcpStream>, Client)>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -101,7 +200,18 @@ impl TlsListener {
                 tokio::spawn(async move {
                     match tokio::time::timeout(HANDSHAKE, acceptor.accept(tcp)).await {
                         Ok(Ok(stream)) => {
-                            let _ = tx.send((stream, peer)).await;
+                            let identity = stream
+                                .get_ref()
+                                .1
+                                .peer_certificates()
+                                .and_then(|chain| chain.first())
+                                .map(|cert| Arc::new(Identity::of(cert)));
+                            let client = Client {
+                                addr: peer,
+                                tls: true,
+                                identity,
+                            };
+                            let _ = tx.send((stream, client)).await;
                         }
                         Ok(Err(e)) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),
                         Err(_) => tracing::debug!(%peer, "TLS handshake timed out"),
@@ -121,7 +231,7 @@ impl Drop for TlsListener {
 
 impl axum::serve::Listener for TlsListener {
     type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
+    type Addr = Client;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.accepted.recv().await {
@@ -131,8 +241,12 @@ impl axum::serve::Listener for TlsListener {
         }
     }
 
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        Ok(self.local)
+    fn local_addr(&self) -> std::io::Result<Client> {
+        Ok(Client {
+            addr: self.local,
+            tls: true,
+            identity: None,
+        })
     }
 }
 

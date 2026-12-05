@@ -9,6 +9,7 @@ use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use corus_sbi::server::ClientIdentity;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{Link, LinksValueSchema, NnrfNfManagementNfProfile as NfProfile, PatchItem, Uri, UriList};
 use http::{HeaderMap, StatusCode, header};
@@ -34,9 +35,52 @@ pub fn router(nrf: Arc<Nrf>) -> Router {
         .with_state(nrf)
 }
 
+/// Whether the client may register, change or deregister the NF `id` (of
+/// type `nf_type`, when known): after TLS authenticates it, the NRF decides
+/// (TS 33.501 §13.3.1.3). An NF manages only itself: the NF Instance ID and
+/// an NF type its certificate names (TS 33.310 §6.1.3c.3).
+///
+/// Not checked: in cleartext, where NDS/IP or physical security
+/// authenticates (TS 33.501 §13.1); and an SCP's requests, which may be
+/// other NFs' it forwards, authenticated hop by hop (§13.3.1.2).
+pub(crate) fn may_manage(client: &ClientIdentity, id: Uuid, nf_type: Option<&str>) -> Result<(), SbiError> {
+    let identity = match client {
+        ClientIdentity::Cleartext => return Ok(()),
+        ClientIdentity::Anonymous => return Err(forbidden("the client has no certificate".to_string())),
+        ClientIdentity::Certificate(identity) => identity,
+    };
+    if identity.is_scp() {
+        return Ok(());
+    }
+    if identity.nf_instance_id != Some(id) {
+        return Err(forbidden(format!(
+            "the client's certificate names {}, not NF instance {id}",
+            identity
+                .nf_instance_id
+                .map_or("no NF Instance ID".to_string(), |i| format!("NF instance {i}"))
+        )));
+    }
+    if let Some(nf_type) = nf_type
+        && !identity.has_type(nf_type)
+    {
+        return Err(forbidden(format!(
+            "the client's certificate names the NF types {:?}, not {nf_type}",
+            identity.nf_types
+        )));
+    }
+    Ok(())
+}
+
+/// 403: TS 29.500 has no application error for a client its peer's local
+/// policy refuses.
+pub(crate) fn forbidden(detail: String) -> SbiError {
+    SbiError::without_cause(StatusCode::FORBIDDEN, detail)
+}
+
 /// `PUT /nf-instances/{nfInstanceID}`: register an NF, or replace its profile.
 async fn register(
     State(nrf): State<Arc<Nrf>>,
+    client: ClientIdentity,
     Path(id): Path<String>,
     headers: HeaderMap,
     uri: http::Uri,
@@ -50,6 +94,7 @@ async fn register(
         )
         .with_invalid_param("/nfInstanceId", "does not match the URI"));
     }
+    may_manage(&client, id, Some(&profile.nf_type.to_string()))?;
     let (outcome, stored) = nrf.registry.put(profile, Instant::now());
     tracing::info!(
         nf_instance_id = %id,
@@ -69,10 +114,13 @@ async fn register(
 /// `PATCH /nf-instances/{nfInstanceID}`: update a profile or send a heartbeat.
 async fn update(
     State(nrf): State<Arc<Nrf>>,
+    client: ClientIdentity,
     Path(id): Path<String>,
     Json(ops): Json<Vec<PatchItem>>,
 ) -> Result<Response, SbiError> {
     let id = parse_id(&id)?;
+    // The type is the registered one: an update may not change it.
+    may_manage(&client, id, None)?;
     let profile = nrf.registry.patch(id, &ops, Instant::now())?;
     let heartbeat = ops.iter().all(|op| HEARTBEAT_PATHS.contains(&op.path.as_str()));
     if heartbeat {
@@ -85,8 +133,13 @@ async fn update(
 }
 
 /// `DELETE /nf-instances/{nfInstanceID}`: deregister an NF.
-async fn deregister(State(nrf): State<Arc<Nrf>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
+async fn deregister(
+    State(nrf): State<Arc<Nrf>>,
+    client: ClientIdentity,
+    Path(id): Path<String>,
+) -> Result<StatusCode, SbiError> {
     let id = parse_id(&id)?;
+    may_manage(&client, id, None)?;
     if nrf.registry.remove(id) {
         tracing::info!(nf_instance_id = %id, "NF deregistered");
         Ok(StatusCode::NO_CONTENT)
