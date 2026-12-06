@@ -210,11 +210,14 @@ struct Urr {
     /// began (NTP seconds).
     reported: Usage,
     since: u32,
-    /// A volume quota (octets, both directions) from when `quota_base` was
+    /// A volume quota, from when `quota_base` was
     /// counted; once used up, the session's traffic is dropped and the SMF
     /// gets a report (VOLQU) until it gives a new quota.
-    quota: Option<u64>,
-    quota_base: u64,
+    quota: Option<ies::Volume>,
+    quota_base: Usage,
+    /// A volume threshold: a report (VOLTH) when the traffic since the last
+    /// report reaches it.
+    threshold: Option<ies::Volume>,
     exhausted: bool,
     /// Exhausted since the last report.
     quota_hit: bool,
@@ -709,11 +712,10 @@ impl Sessions {
         // new period or triggers), and removed with a final report each
         // (TS 29.244 §5.2.2.3.1).
         // A URR measures from its creation.
-        let now = self.counted(session);
-        let counted = total(&now);
+        let counted = self.counted(session);
         for ie in request.all(t::CREATE_URR) {
             let (id, mut urr) = parse_urr(ie)?;
-            urr.reported = now;
+            urr.reported = counted;
             urr.quota_base = counted;
             session.urrs.insert(id, urr);
         }
@@ -925,21 +927,38 @@ impl Sessions {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for session in sessions.values_mut() {
-            let counted = total(&self.counted(session));
+            let counted = self.counted(session);
             let mut hit = false;
-            for urr in session.urrs.values_mut() {
+            let mut thresholds = Vec::new();
+            for (id, urr) in session.urrs.iter_mut() {
+                let used = counted.since(&urr.quota_base);
                 if let Some(quota) = urr.quota
                     && !urr.exhausted
-                    && counted.saturating_sub(urr.quota_base) >= quota
+                    && quota.reached(used.uplink_octets, used.downlink_octets)
                 {
                     urr.exhausted = true;
                     urr.quota_hit = true;
                     hit = true;
                 }
+                let since = counted.since(&urr.reported);
+                if urr.triggers & ies::report_trigger::VOLTH != 0
+                    && urr
+                        .threshold
+                        .is_some_and(|v| v.reached(since.uplink_octets, since.downlink_octets))
+                {
+                    thresholds.push(*id);
+                }
             }
+            // Reported if the SMF asked for it (VOLQU); the traffic stops
+            // either way.
             let mut reports = self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::VOLQU, |_, u| {
-                u.quota_hit
+                u.quota_hit && u.triggers & ies::report_trigger::VOLQU != 0
             });
+            reports.extend(
+                self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::VOLTH, |id, _| {
+                    thresholds.contains(&id)
+                }),
+            );
             if hit {
                 for urr in session.urrs.values_mut() {
                     urr.quota_hit = false;
@@ -1334,11 +1353,6 @@ impl Sessions {
     }
 }
 
-/// Octets in both directions.
-fn total(u: &Usage) -> u64 {
-    u.uplink_octets + u.downlink_octets
-}
-
 /// Send a held packet down the session's tunnel, counting it for usage.
 fn send_held(datapath: &dyn Datapath, session: &mut Session, rule: &DownlinkRule, packet: &[u8]) {
     match datapath.send_downlink(rule, packet) {
@@ -1371,17 +1385,21 @@ fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
         reported: Usage::default(),
         since: ies::ntp_now(),
         quota: None,
-        quota_base: 0,
+        quota_base: Usage::default(),
+        threshold: None,
         exhausted: false,
         quota_hit: false,
     };
-    update_urr(&mut urr, ie, 0)?;
+    update_urr(&mut urr, ie, Usage::default())?;
     Ok((id, urr))
 }
 
-/// Apply a Create or Update URR's triggers, period and volume quota; a new
-/// quota counts from `counted` (octets both ways so far).
-fn update_urr(urr: &mut Urr, ie: &Ie, counted: u64) -> Result<(), Reject> {
+/// Apply a Create or Update URR's triggers, period, volume threshold and
+/// volume quota; a new quota counts from `counted` (the traffic so far).
+fn update_urr(urr: &mut Urr, ie: &Ie, counted: Usage) -> Result<(), Reject> {
+    if let Some(threshold) = ie.child(t::VOLUME_THRESHOLD) {
+        urr.threshold = Some(ies::Volume::from_ie(threshold)?);
+    }
     if let Some(triggers) = ie.child(t::REPORTING_TRIGGERS) {
         urr.triggers = ies::read_triggers(triggers)?;
     }
@@ -1398,13 +1416,8 @@ fn update_urr(urr: &mut Urr, ie: &Ie, counted: u64) -> Result<(), Reject> {
         urr.period = period;
         urr.next_due = period.map(|p| std::time::Instant::now() + p);
     }
-    if let Some(quota) = ie
-        .child(t::VOLUME_QUOTA)
-        .map(ies::read_volume_quota)
-        .transpose()?
-        .flatten()
-    {
-        urr.quota = Some(quota);
+    if let Some(quota) = ie.child(t::VOLUME_QUOTA) {
+        urr.quota = Some(ies::Volume::from_ie(quota)?);
         urr.quota_base = counted;
         urr.exhausted = false;
         urr.quota_hit = false;

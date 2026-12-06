@@ -346,3 +346,82 @@ async fn gates_pdr_updates_and_a_new_cp_seid() {
     let response = smf.modify(seid, vec![]).await;
     assert_eq!(response.header.seid, Some(0x99));
 }
+
+#[tokio::test]
+async fn volume_thresholds_and_quotas_by_direction() {
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    // URR 1: a report when 500 downlink octets have passed (VOLTH). URR 2:
+    // a quota of 100 uplink octets (VOLQU).
+    let threshold = Ie::grouped(
+        t::CREATE_URR,
+        vec![
+            ies::urr_id(1),
+            ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM),
+            ies::reporting_triggers(report_trigger::VOLTH),
+            ies::Volume {
+                downlink: Some(500),
+                ..Default::default()
+            }
+            .to_ie(t::VOLUME_THRESHOLD),
+        ],
+    );
+    let quota = Ie::grouped(
+        t::CREATE_URR,
+        vec![
+            ies::urr_id(2),
+            ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM),
+            ies::reporting_triggers(report_trigger::VOLQU),
+            ies::Volume {
+                uplink: Some(100),
+                ..Default::default()
+            }
+            .to_ie(t::VOLUME_QUOTA),
+        ],
+    );
+    smf.establish_with(0x24, vec![downlink_pdr(UE, None), forwarding_far(), threshold, quota])
+        .await;
+    let key = be_key(UE.octets());
+    let set = |ul, dl| {
+        memory.usage.lock().unwrap().insert(
+            key,
+            Usage {
+                uplink_octets: ul,
+                uplink_packets: 1,
+                downlink_octets: dl,
+                downlink_packets: 1,
+            },
+        )
+    };
+    let report = |m: &corus_pfcp::Message| -> Vec<(u32, u32)> {
+        m.all(t::USAGE_REPORT_80)
+            .map(|r| {
+                (
+                    ies::read_uint(r.child(t::URR_ID).unwrap()).unwrap() as u32,
+                    ies::read_triggers(r.child(t::USAGE_REPORT_TRIGGER).unwrap()).unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    // 600 downlink octets: over the threshold, not the uplink quota.
+    set(50, 600);
+    let r = smf.recv(WAIT).await.expect("a threshold report");
+    assert_eq!(report(&r), vec![(1, report_trigger::VOLTH)]);
+    smf.send(&corus_pfcp::Message::new(
+        corus_pfcp::types::message::SESSION_REPORT_RESPONSE,
+        Some(0),
+        r.header.sequence_number,
+        vec![ies::cause(cause::REQUEST_ACCEPTED)],
+    ))
+    .await;
+    let downlink = || memory.downlink.lock().unwrap().get(&key).unwrap().action;
+    assert_eq!(downlink(), ACTION_FORWARD);
+
+    // 150 uplink octets: the quota is used up and traffic stops.
+    set(150, 700);
+    let r = smf.recv(WAIT).await.expect("a quota report");
+    assert_eq!(report(&r), vec![(2, report_trigger::VOLQU)]);
+    assert_eq!(downlink(), ACTION_DROP);
+}

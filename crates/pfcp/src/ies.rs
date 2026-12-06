@@ -509,6 +509,58 @@ pub mod report_trigger {
     pub const TERMR: u32 = 0x00_0800;
 }
 
+/// A Volume Quota (TS 29.244 §8.2.50) or Volume Threshold (§8.2.13):
+/// octets in total, uplink and downlink, each if given.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Volume {
+    pub total: Option<u64>,
+    pub uplink: Option<u64>,
+    pub downlink: Option<u64>,
+}
+
+impl Volume {
+    /// As an IE of type `ty` (Volume Quota or Volume Threshold).
+    pub fn to_ie(&self, ty: u16) -> Ie {
+        let mut v = vec![0u8];
+        for (bit, value) in [(0x01, self.total), (0x02, self.uplink), (0x04, self.downlink)] {
+            if let Some(x) = value {
+                v[0] |= bit;
+                v.extend_from_slice(&x.to_be_bytes());
+            }
+        }
+        Ie::new(ty, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Invalid("empty volume"))?;
+        let mut at = 1;
+        let mut next = |bit: u8| -> Result<Option<u64>, Error> {
+            if flags & bit == 0 {
+                return Ok(None);
+            }
+            let x: [u8; 8] = o
+                .get(at..at + 8)
+                .and_then(|b| b.try_into().ok())
+                .ok_or(Error::Invalid("short volume"))?;
+            at += 8;
+            Ok(Some(u64::from_be_bytes(x)))
+        };
+        Ok(Volume {
+            total: next(0x01)?,
+            uplink: next(0x02)?,
+            downlink: next(0x04)?,
+        })
+    }
+
+    /// Whether `uplink` and `downlink` octets reach any of its volumes.
+    pub fn reached(&self, uplink: u64, downlink: u64) -> bool {
+        self.total.is_some_and(|t| uplink + downlink >= t)
+            || self.uplink.is_some_and(|u| uplink >= u)
+            || self.downlink.is_some_and(|d| downlink >= d)
+    }
+}
+
 /// Volume Quota (TS 29.244 §8.2.50) with a total volume (TOVOL), in octets.
 pub fn volume_quota(total_octets: u64) -> Ie {
     let mut v = vec![0x01];
