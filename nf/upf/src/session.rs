@@ -85,6 +85,8 @@ const SNDEM: u8 = 0x02;
 
 #[derive(Debug)]
 struct Session {
+    /// The SMF's node, whose association the session belongs to.
+    node: NodeId,
     /// The SMF's SEID, for the header of responses.
     cp_seid: u64,
     /// Where the SMF sent the establishment from: reports go there.
@@ -253,11 +255,28 @@ impl Sessions {
                     m::SESSION_ESTABLISHMENT_RESPONSE,
                     Some(0),
                     seq,
-                    vec![self.node_id.to_ie(), ies::cause(cause::MANDATORY_IE_MISSING)],
+                    vec![
+                        self.node_id.to_ie(),
+                        ies::cause(cause::MANDATORY_IE_MISSING),
+                        ies::offending_ie(t::F_SEID),
+                    ],
                 );
             }
         };
+        let Some(node) = request.ie(t::NODE_ID).and_then(|n| NodeId::from_ie(n).ok()) else {
+            return Message::new(
+                m::SESSION_ESTABLISHMENT_RESPONSE,
+                Some(cp.seid),
+                seq,
+                vec![
+                    self.node_id.to_ie(),
+                    ies::cause(cause::MANDATORY_IE_MISSING),
+                    ies::offending_ie(t::NODE_ID),
+                ],
+            );
+        };
         let mut session = Session {
+            node,
             cp_seid: cp.seid,
             peer: from,
             pdrs: BTreeMap::new(),
@@ -523,6 +542,13 @@ impl Sessions {
             .remove(&seid)
             .ok_or(Reject(cause::SESSION_CONTEXT_NOT_FOUND))?;
         let reports = self.usage_reports(&mut session, t::USAGE_REPORT_79, ies::report_trigger::TERMR, |_| true);
+        self.tear_down(&mut session);
+        tracing::info!(local_seid = seid, "PFCP session deleted");
+        Ok((session.cp_seid, reports))
+    }
+
+    /// Remove a session's rules from the datapath.
+    fn tear_down(&self, session: &mut Session) {
         if let Some(ue) = session.usage_key.take() {
             self.datapath.untrack_usage(ue);
         }
@@ -530,10 +556,35 @@ impl Sessions {
             let _ = self.datapath.set_policer(ue, None);
         }
         session.pdrs.clear();
-        self.classify(&mut session);
-        self.install(&mut session);
-        tracing::info!(local_seid = seid, "PFCP session deleted");
-        Ok((session.cp_seid, reports))
+        self.classify(session);
+        self.install(session);
+    }
+
+    /// Delete the sessions of the SMF `node` without telling it: its
+    /// association was released, or it restarted or cannot be reached
+    /// (TS 29.244 §6.2.6, §6.2.8). Returns how many.
+    pub fn delete_node(&self, node: &NodeId) -> usize {
+        self.delete_where(|s| s.node == *node)
+    }
+
+    /// Delete the session with the SMF's SEID `cp_seid`, of the SMF at
+    /// `peer`, which no longer has it (a Session Report Response with
+    /// Session context not found).
+    pub fn delete_cp(&self, peer: SocketAddr, cp_seid: u64) -> usize {
+        self.delete_where(|s| s.peer == peer && s.cp_seid == cp_seid)
+    }
+
+    fn delete_where(&self, matches: impl Fn(&Session) -> bool) -> usize {
+        let gone: Vec<Session> = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let seids: Vec<u64> = sessions.iter().filter(|(_, s)| matches(s)).map(|(k, _)| *k).collect();
+            seids.iter().filter_map(|k| sessions.remove(k)).collect()
+        };
+        let count = gone.len();
+        for mut session in gone {
+            self.tear_down(&mut session);
+        }
+        count
     }
 
     /// Limit the session's traffic to its QER's MBR (the session AMBR), by
@@ -772,6 +823,22 @@ impl Sessions {
             })
             .map(|(id, _)| *id)?;
         Some((s.peer, s.cp_seid, pdr))
+    }
+
+    /// The sessions with a FAR that sends to tunnel `teid` at `gnb`: where
+    /// to report an Error Indication from that gNB (the SMF, and its SEID).
+    pub fn sending_to(&self, teid: u32, gnb: Ipv4Addr) -> Vec<(SocketAddr, u64)> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions
+            .values()
+            .filter(|s| {
+                s.fars
+                    .values()
+                    .filter_map(|f| f.outer_header)
+                    .any(|o| o.teid == teid && o.ipv4 == gnb)
+            })
+            .map(|s| (s.peer, s.cp_seid))
+            .collect()
     }
 
     /// Send the held packets down the session's tunnel, now that it

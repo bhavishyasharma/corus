@@ -20,10 +20,10 @@ use tokio::sync::mpsc;
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey,
     FlowPolicerKey, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, POLICER_MAP, Policer, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage,
-    be_key,
 };
 
-use crate::datapath::{Buffered, Datapath};
+use crate::datapath::{Datapath, Event};
+use crate::n3::{N3, Received};
 
 #[derive(Debug)]
 struct N3Link {
@@ -45,10 +45,11 @@ pub struct Ebpf {
     n3: Arc<N3Link>,
     /// Downlink rules waiting for the gNB's MAC address.
     unresolved: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
-    /// Downlink packets the program buffered, from its ring buffer.
-    buffered: Mutex<Option<mpsc::UnboundedReceiver<Buffered>>>,
+    /// Downlink packets the program buffered, from its ring buffer, and
+    /// Error Indications from gNBs.
+    events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
     /// For sending buffered packets to gNBs, from the N3 address; it also
-    /// receives the G-PDUs the program passes up for relaying.
+    /// receives the GTP-U messages the program passes up ([`crate::n3`]).
     gtpu: UdpSocket,
     /// Indirect data forwarding: the target tunnel by TEID key.
     relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
@@ -88,7 +89,8 @@ impl Ebpf {
         let flows = Mutex::new(HashMap::try_from(map(FLOW_MAP)?)?);
         let flow_policers = Mutex::new(HashMap::try_from(map(FLOW_POLICER_MAP)?)?);
         let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
-        let buffered = spawn_buffered(ring);
+        let (events_tx, events) = mpsc::unbounded_channel();
+        spawn_buffered(ring, events_tx.clone());
         let n3 = Arc::new(N3Link {
             interface: n3.to_string(),
             ifindex: sysfs(n3, "ifindex")?.trim().parse()?,
@@ -100,7 +102,12 @@ impl Ebpf {
         let unresolved = Arc::new(Mutex::new(StdHashMap::new()));
         spawn_resolver(n3.clone(), downlink.clone(), unresolved.clone());
         let relays = Arc::new(Mutex::new(StdHashMap::new()));
-        spawn_relay(gtpu.try_clone().context("cloning the GTP-U socket")?, relays.clone());
+        spawn_n3(
+            gtpu.try_clone().context("cloning the GTP-U socket")?,
+            N3::new(n3_address),
+            relays.clone(),
+            events_tx,
+        );
         Ok(Ebpf {
             _ebpf: Mutex::new(ebpf),
             uplink: Mutex::new(uplink),
@@ -112,7 +119,7 @@ impl Ebpf {
             flow_policers,
             n3,
             unresolved,
-            buffered: Mutex::new(Some(buffered)),
+            events: Mutex::new(Some(events)),
             gtpu,
             relays,
         })
@@ -121,8 +128,7 @@ impl Ebpf {
 
 /// Read buffered downlink packets from the program's ring buffer, every
 /// 10 ms (registering its descriptor with the async runtime needs `unsafe`).
-fn spawn_buffered(mut ring: RingBuf<MapData>) -> mpsc::UnboundedReceiver<Buffered> {
-    let (tx, rx) = mpsc::unbounded_channel();
+fn spawn_buffered(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>) {
     std::thread::spawn(move || {
         loop {
             while let Some(item) = ring.next() {
@@ -132,7 +138,10 @@ fn spawn_buffered(mut ring: RingBuf<MapData>) -> mpsc::UnboundedReceiver<Buffere
                 let ue = u32::from_ne_bytes([item[0], item[1], item[2], item[3]]);
                 let len = u32::from_ne_bytes([item[4], item[5], item[6], item[7]]) as usize;
                 if let Some(packet) = item.get(8..8 + len) {
-                    let _ = tx.send((ue, packet.to_vec()));
+                    let _ = tx.send(Event::Buffered {
+                        ue,
+                        packet: packet.to_vec(),
+                    });
                 }
             }
             if tx.is_closed() {
@@ -141,7 +150,6 @@ fn spawn_buffered(mut ring: RingBuf<MapData>) -> mpsc::UnboundedReceiver<Buffere
             std::thread::sleep(Duration::from_millis(10));
         }
     });
-    rx
 }
 
 impl Datapath for Ebpf {
@@ -231,8 +239,8 @@ impl Datapath for Ebpf {
         Ok(())
     }
 
-    fn take_buffered(&self) -> Option<mpsc::UnboundedReceiver<Buffered>> {
-        lock(&self.buffered).take()
+    fn take_events(&self) -> Option<mpsc::UnboundedReceiver<Event>> {
+        lock(&self.events).take()
     }
 
     fn send_downlink(&self, rule: &DownlinkRule, packet: &[u8]) -> anyhow::Result<()> {
@@ -268,24 +276,28 @@ impl Datapath for Ebpf {
     }
 }
 
-/// Relay the G-PDUs the program passed up for `ACTION_RELAY` rules to their
-/// target tunnels, re-encapsulated from the N3 address. Others (GTP-U
-/// signalling, unknown TEIDs) are ignored.
-fn spawn_relay(socket: UdpSocket, relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>) {
+/// Read the GTP-U messages the program passes up on N3 (signalling,
+/// G-PDUs on unknown TEIDs, G-PDUs to relay) and do what [`N3`] says:
+/// answer, relay, or hand an event to the N4 side.
+fn spawn_n3(
+    socket: UdpSocket,
+    n3: N3,
+    relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
+    events: mpsc::UnboundedSender<Event>,
+) {
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 65_535];
-        while let Ok((n, _)) = socket.recv_from(&mut buf) {
-            let Some(pdu) = corus_gtpu::parse_g_pdu(&buf[..n]) else {
-                continue;
-            };
-            let Some(rule) = lock(&relays).get(&be_key(pdu.teid.to_be_bytes())).copied() else {
-                continue;
-            };
-            let teid = u32::from_be_bytes(rule.teid.to_ne_bytes());
-            let target = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
-            let out = corus_gtpu::downlink_g_pdu(teid, pdu.qfi.unwrap_or(rule.qfi), pdu.payload);
-            if let Err(e) = socket.send_to(&out, (target, GTPU_PORT)) {
-                tracing::warn!(error = %e, "relaying a forwarded packet failed");
+        while let Ok((n, from)) = socket.recv_from(&mut buf) {
+            match n3.receive(&buf[..n], from, |teid| lock(&relays).get(&teid).copied()) {
+                Received::Send(octets, to) => {
+                    if let Err(e) = socket.send_to(&octets, to) {
+                        tracing::warn!(error = %e, %to, "sending on N3 failed");
+                    }
+                }
+                Received::Event(event) => {
+                    let _ = events.send(event);
+                }
+                Received::Nothing => {}
             }
         }
     });

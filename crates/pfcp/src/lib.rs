@@ -256,12 +256,13 @@ impl Message {
 }
 
 /// Is this message type a request (TS 29.244 Table 7.3-1)? Node messages
-/// (1–49) are requests when odd, session messages (50 on) when even; type 11
-/// (Version Not Supported Response) is a response.
+/// 1–10 are requests when odd; type 11 (Version Not Supported Response)
+/// breaks the pattern, so from Node Report (12) on, node messages are
+/// requests when even, as are session messages (50 on).
 pub fn is_request(message_type: u8) -> bool {
     match message_type {
+        t if t <= 10 => t % 2 == 1,
         types::message::VERSION_NOT_SUPPORTED_RESPONSE => false,
-        t if t >= 50 => t % 2 == 0,
-        t => t % 2 == 1,
+        t => t % 2 == 0,
     }
 }

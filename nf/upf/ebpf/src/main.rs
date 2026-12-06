@@ -3,7 +3,8 @@
 //! - `upf_n3`, on the N3 interface: a G-PDU to UDP port 2152 whose TEID has an
 //!   uplink rule loses its outer IPv4/UDP/GTP-U headers and goes on to the
 //!   kernel, which routes the UE's packet towards the data network (N6).
-//!   G-PDUs for unknown TEIDs are dropped; anything else passes untouched.
+//!   G-PDUs for unknown TEIDs pass to userspace, which answers them with an
+//!   Error Indication; anything else passes untouched.
 //! - `upf_n6`, on the N6 interface: an IPv4 packet to a UE with a downlink
 //!   rule gets outer IPv4/UDP/GTP-U headers (with a PDU session container
 //!   holding the QFI) and is redirected out of the N3 interface to the gNB.
@@ -235,8 +236,10 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     }
 
     let Some(rule) = (unsafe { UPLINK.get(&teid) }) else {
+        // No tunnel: userspace answers with an Error Indication (TS 29.281
+        // §7.3.1), rate limited there.
         count(COUNTER_DROPPED);
-        return Ok(XDP_DROP);
+        return Ok(XDP_PASS);
     };
     if rule.action == ACTION_RELAY {
         return Ok(XDP_PASS);

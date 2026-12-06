@@ -78,6 +78,11 @@ pub fn read_uint(ie: &Ie) -> Result<u64, Error> {
     Ok(o.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b)))
 }
 
+/// Offending IE (TS 29.244 §8.2.22): the type of the IE missing or wrong.
+pub fn offending_ie(ty: u16) -> Ie {
+    Ie::new(t::OFFENDING_IE, ty.to_be_bytes().to_vec())
+}
+
 pub fn cause(value: u8) -> Ie {
     Ie::new(t::CAUSE, vec![value])
 }
@@ -183,7 +188,7 @@ pub fn ntp_now() -> u32 {
 }
 
 /// Node ID (TS 29.244 §8.2.38).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NodeId {
     Ipv4(Ipv4Addr),
     Ipv6(Ipv6Addr),

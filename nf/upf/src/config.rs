@@ -19,12 +19,25 @@ pub struct Config {
 pub struct N4Config {
     /// The PFCP address.
     pub bind: SocketAddr,
+    /// Milliseconds between Heartbeat Requests to each associated SMF
+    /// (TS 29.244 §6.2.2).
+    pub heartbeat_interval_ms: u64,
+    /// T1: milliseconds to wait for the response to a request the UPF
+    /// sends before sending it again (TS 29.244 §6.4).
+    pub t1_ms: u64,
+    /// N1: how many times a request is sent again. A Heartbeat that gets
+    /// no answer after them means the SMF cannot be reached: its
+    /// association and sessions are released.
+    pub n1: u32,
 }
 
 impl Default for N4Config {
     fn default() -> Self {
         N4Config {
             bind: SocketAddr::from(([127, 0, 0, 2], corus_pfcp::PORT)),
+            heartbeat_interval_ms: 10_000,
+            t1_ms: 3_000,
+            n1: 3,
         }
     }
 }

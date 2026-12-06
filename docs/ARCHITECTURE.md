@@ -229,10 +229,12 @@ userspace datapath.
   - Maps: uplink rules keyed by TEID, downlink rules keyed by UE address,
     QoS flow keys and policers, rate limits (the Session-AMBR), usage
     counts, and per-CPU counters.
-- **Slow path:** anything the programs do not forward is passed to the kernel
-  stack: GTP-U echo and error indication, and later end markers and buffered
-  packets (FAR action BUFF; downlink is dropped until the gNB tunnel is known
-  for now).
+- **Slow path:** GTP-U messages the programs do not forward reach userspace
+  on the N3 address (`nf/upf/src/n3.rs`): Echo Requests are answered, G-PDUs
+  on unknown TEIDs get an Error Indication (rate limited), Error
+  Indications from gNBs are reported to the SMF (ERIR), and G-PDUs and End
+  Markers on indirect forwarding tunnels are relayed. Buffered downlink
+  packets (FAR action BUFF) come up through a ring buffer.
 - **Requirements:** Linux with XDP (generic XDP works for labs and CI, with
   lower throughput). Building the eBPF programs needs a pinned nightly
   toolchain and `bpf-linker`; the `ebpf` crate is outside the main workspace

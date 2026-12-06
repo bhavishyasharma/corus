@@ -207,6 +207,14 @@ fn bad_input_is_an_error() {
     assert!(corus_pfcp::is_request(m::SESSION_ESTABLISHMENT_REQUEST));
     assert!(!corus_pfcp::is_request(m::SESSION_ESTABLISHMENT_RESPONSE));
     assert!(corus_pfcp::is_request(m::HEARTBEAT_REQUEST));
+    // Every request and response of Table 7.3-1, by name.
+    for ty in 1..=57u8 {
+        let Some(name) = corus_pfcp::types::message_name(ty) else {
+            continue;
+        };
+        let request = name.ends_with("Request");
+        assert_eq!(corus_pfcp::is_request(ty), request, "{ty} {name}");
+    }
 }
 
 #[test]

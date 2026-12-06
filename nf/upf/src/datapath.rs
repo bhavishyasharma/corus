@@ -6,9 +6,16 @@ use std::sync::Mutex;
 use corus_upf_common::{ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, Policer, UplinkRule, Usage};
 use tokio::sync::mpsc;
 
-/// A downlink packet the datapath buffered: its rule's key (the UE's
-/// address) and the IP packet.
-pub type Buffered = (u32, Vec<u8>);
+/// What the datapath hands the N4 side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A downlink packet buffered for an `ACTION_BUFFER` rule: the rule's
+    /// key (the UE's address) and the IP packet.
+    Buffered { ue: u32, packet: Vec<u8> },
+    /// A GTP-U Error Indication from `gnb` (TS 29.281 §7.3.1): it has no
+    /// tunnel `teid`, which a downlink FAR sends to.
+    ErrorIndication { teid: u32, gnb: std::net::Ipv4Addr },
+}
 
 /// Forwarding rules, keyed as the eBPF maps key them (see corus-upf-common).
 pub trait Datapath: Send + Sync + std::fmt::Debug {
@@ -20,9 +27,10 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     fn counters(&self) -> [u64; 3] {
         [0; 3]
     }
-    /// The downlink packets that arrive for `ACTION_BUFFER` rules. Taken
-    /// once, by the N4 side.
-    fn take_buffered(&self) -> Option<mpsc::UnboundedReceiver<Buffered>> {
+    /// The datapath's events: downlink packets that arrive for
+    /// `ACTION_BUFFER` rules, Error Indications from gNBs. Taken once, by
+    /// the N4 side.
+    fn take_events(&self) -> Option<mpsc::UnboundedReceiver<Event>> {
         None
     }
     /// Send an IP packet to the UE down the GTP-U tunnel of a forwarding
@@ -67,13 +75,13 @@ pub struct Memory {
     pub relays: Mutex<HashMap<u32, DownlinkRule>>,
     /// End Markers sent: TEID and gNB.
     pub end_markers: Mutex<Vec<(u32, std::net::Ipv4Addr)>>,
-    buffer: mpsc::UnboundedSender<Buffered>,
-    buffered: Mutex<Option<mpsc::UnboundedReceiver<Buffered>>>,
+    events_tx: mpsc::UnboundedSender<Event>,
+    events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
 }
 
 impl Default for Memory {
     fn default() -> Self {
-        let (buffer, buffered) = mpsc::unbounded_channel();
+        let (events_tx, events) = mpsc::unbounded_channel();
         Memory {
             uplink: Mutex::default(),
             downlink: Mutex::default(),
@@ -84,8 +92,8 @@ impl Default for Memory {
             flow_policers: Mutex::default(),
             relays: Mutex::default(),
             end_markers: Mutex::default(),
-            buffer,
-            buffered: Mutex::new(Some(buffered)),
+            events_tx,
+            events: Mutex::new(Some(events)),
         }
     }
 }
@@ -123,13 +131,43 @@ impl Memory {
         Some(found.unwrap_or(rule.qfi))
     }
 
+    /// What userspace does with a GTP-U message the XDP program passes up
+    /// on N3 (signalling, a G-PDU on an unknown TEID or a relayed one),
+    /// as [`crate::n3::N3`] decides: the message sent in answer, and where;
+    /// an event goes to [`Datapath::take_events`]. For tests.
+    pub fn n3_message(
+        &self,
+        n3: &crate::n3::N3,
+        message: &[u8],
+        from: std::net::SocketAddr,
+    ) -> Option<(Vec<u8>, std::net::SocketAddr)> {
+        let relays = |teid| {
+            self.relays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&teid)
+                .copied()
+        };
+        match n3.receive(message, from, relays) {
+            crate::n3::Received::Send(octets, to) => Some((octets, to)),
+            crate::n3::Received::Event(event) => {
+                let _ = self.events_tx.send(event);
+                None
+            }
+            crate::n3::Received::Nothing => None,
+        }
+    }
+
     /// What the XDP program does with a downlink packet for `ue_ipv4`, as
     /// far as buffering goes: for an `ACTION_BUFFER` rule, hand it to
     /// userspace. For tests.
     pub fn downlink_packet(&self, ue_ipv4: u32, packet: &[u8]) {
         let rules = self.downlink.lock().unwrap_or_else(|e| e.into_inner());
         if rules.get(&ue_ipv4).is_some_and(|r| r.action == ACTION_BUFFER) {
-            let _ = self.buffer.send((ue_ipv4, packet.to_vec()));
+            let _ = self.events_tx.send(Event::Buffered {
+                ue: ue_ipv4,
+                packet: packet.to_vec(),
+            });
         }
     }
 }
@@ -158,8 +196,8 @@ impl Datapath for Memory {
         Ok(())
     }
 
-    fn take_buffered(&self) -> Option<mpsc::UnboundedReceiver<Buffered>> {
-        self.buffered.lock().unwrap_or_else(|e| e.into_inner()).take()
+    fn take_events(&self) -> Option<mpsc::UnboundedReceiver<Event>> {
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn track_usage(&self, ue_ipv4: u32) -> anyhow::Result<()> {

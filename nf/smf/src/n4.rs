@@ -44,11 +44,15 @@ pub enum Report {
     /// Traffic since the previous usage report, and whether a volume quota
     /// was used up (the UPF stopped forwarding).
     Usage(u64, ies::VolumeMeasurement, bool),
+    /// The gNB has no tunnel for the session's downlink (a GTP-U Error
+    /// Indication, TS 29.244 §5.2.2.3): its TEID and address.
+    ErrorIndication(u64, u32, std::net::Ipv4Addr),
 }
 
-/// Report Type (TS 29.244 §8.2.21): DLDR and USAR.
+/// Report Type (TS 29.244 §8.2.21): DLDR, USAR and ERIR.
 const REPORT_TYPE_DLDR: u8 = 0x01;
 const REPORT_TYPE_USAR: u8 = 0x02;
+const REPORT_TYPE_ERIR: u8 = 0x04;
 
 #[derive(Debug, thiserror::Error)]
 pub enum N4Error {
@@ -253,6 +257,20 @@ impl N4 {
                                 .filter_map(|t| ies::read_triggers(t).ok())
                                 .any(|t| t & ies::report_trigger::VOLQU != 0);
                             let _ = self.reports_tx.send(Report::Usage(local, usage, exhausted));
+                        }
+                        if report_type & REPORT_TYPE_ERIR != 0 {
+                            let remotes = request
+                                .all(t::ERROR_INDICATION_REPORT)
+                                .flat_map(|r| r.all(t::F_TEID))
+                                .filter_map(|f| ies::FTeid::from_ie(f).ok());
+                            for remote in remotes {
+                                if let ies::FTeid::Assigned {
+                                    teid, ipv4: Some(gnb), ..
+                                } = remote
+                                {
+                                    let _ = self.reports_tx.send(Report::ErrorIndication(local, teid, gnb));
+                                }
+                            }
                         }
                         cause::REQUEST_ACCEPTED
                     }

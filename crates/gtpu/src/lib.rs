@@ -3,7 +3,9 @@
 //! What the UPF's userspace sends and reads: downlink G-PDUs with a PDU
 //! session container (TS 38.415), as its XDP program builds them, for the
 //! packets it held while the UE was in CM-IDLE and for those it relays
-//! during a handover (indirect data forwarding); and End Marker.
+//! during a handover (indirect data forwarding); End Marker; and the
+//! signalling it answers on N3: Echo Request and Response, Error
+//! Indication.
 
 /// The GTP-U UDP port (TS 29.281 §4.4.2.3).
 pub const PORT: u16 = 2152;
@@ -25,23 +27,46 @@ pub fn end_marker(teid: u32) -> Vec<u8> {
     out
 }
 
-/// A G-PDU read from the wire.
+/// Message type Echo Request (TS 29.281 §7.2.1).
+pub const ECHO_REQUEST: u8 = 1;
+
+/// Message type Echo Response (TS 29.281 §7.2.2).
+pub const ECHO_RESPONSE: u8 = 2;
+
+/// Message type Error Indication (TS 29.281 §7.3.1).
+pub const ERROR_INDICATION: u8 = 26;
+
+/// Next extension header type: UDP Port (TS 29.281 §5.2.2.1).
+pub const UDP_PORT: u8 = 0x40;
+
+/// IE types (TS 29.281 §8): Recovery and Tunnel Endpoint Identifier Data I
+/// (TV), GTP-U Peer Address (TLV).
+const IE_RECOVERY: u8 = 14;
+const IE_TEID_DATA_I: u8 = 16;
+const IE_GTPU_PEER_ADDRESS: u8 = 133;
+
+/// The parts of a GTP-U message's header (TS 29.281 §5.1, §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GPdu<'a> {
-    pub teid: u32,
-    /// The QFI of its PDU session container, if it has one.
-    pub qfi: Option<u8>,
-    /// The T-PDU: an IP packet.
-    pub payload: &'a [u8],
+struct Header {
+    message_type: u8,
+    teid: u32,
+    /// The sequence number, if the S flag is set.
+    sequence: Option<u16>,
+    /// The QFI of a PDU session container, if there is one.
+    qfi: Option<u8>,
+    /// Where the IEs or the T-PDU start, and where the message ends.
+    body: usize,
+    end: usize,
 }
 
-/// Read a GTP-U G-PDU, with its optional fields and extension headers
-/// (TS 29.281 §5.1, §5.2). `None` for other messages or a malformed one.
-pub fn parse_g_pdu(octets: &[u8]) -> Option<GPdu<'_>> {
+/// Read a GTP-U header (version 1, PT 1), its optional fields and its
+/// extension headers. `None` for anything else or a malformed one.
+fn header(octets: &[u8]) -> Option<Header> {
     let flags = *octets.first()?;
-    if flags >> 5 != 1 || flags & 0x10 == 0 || *octets.get(1)? != G_PDU {
+    if flags >> 5 != 1 || flags & 0x10 == 0 {
         return None;
     }
+    let message_type = *octets.get(1)?;
     let length = usize::from(u16::from_be_bytes([*octets.get(2)?, *octets.get(3)?]));
     let teid = u32::from_be_bytes(octets.get(4..8)?.try_into().ok()?);
     let end = 8 + length;
@@ -50,8 +75,12 @@ pub fn parse_g_pdu(octets: &[u8]) -> Option<GPdu<'_>> {
     }
     let mut at = 8;
     let mut qfi = None;
+    let mut sequence = None;
     if flags & 0x07 != 0 {
         // Sequence number, N-PDU number, next extension header type.
+        if flags & 0x02 != 0 {
+            sequence = Some(u16::from_be_bytes([*octets.get(8)?, *octets.get(9)?]));
+        }
         let mut next = *octets.get(at + 3)?;
         at += 4;
         if flags & 0x04 != 0 {
@@ -69,11 +98,147 @@ pub fn parse_g_pdu(octets: &[u8]) -> Option<GPdu<'_>> {
             }
         }
     }
-    Some(GPdu {
+    if at > end {
+        return None;
+    }
+    Some(Header {
+        message_type,
         teid,
+        sequence,
         qfi,
-        payload: octets.get(at..end)?,
+        body: at,
+        end,
     })
+}
+
+/// A G-PDU read from the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GPdu<'a> {
+    pub teid: u32,
+    /// The QFI of its PDU session container, if it has one.
+    pub qfi: Option<u8>,
+    /// The T-PDU: an IP packet.
+    pub payload: &'a [u8],
+}
+
+/// Read a GTP-U G-PDU, with its optional fields and extension headers
+/// (TS 29.281 §5.1, §5.2). `None` for other messages or a malformed one.
+pub fn parse_g_pdu(octets: &[u8]) -> Option<GPdu<'_>> {
+    let h = header(octets)?;
+    if h.message_type != G_PDU {
+        return None;
+    }
+    Some(GPdu {
+        teid: h.teid,
+        qfi: h.qfi,
+        payload: octets.get(h.body..h.end)?,
+    })
+}
+
+/// A GTP-U message other than a G-PDU, as the UPF reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signalling {
+    /// Echo Request, with its sequence number (0 if it had none).
+    EchoRequest {
+        sequence: u16,
+    },
+    EchoResponse,
+    /// Error Indication: the peer has no tunnel `teid` at `peer` (the
+    /// address of the entity that sent the erroneous G-PDU's tunnel end).
+    ErrorIndication {
+        teid: u32,
+        peer: std::net::IpAddr,
+    },
+    /// End Marker on the tunnel `teid`.
+    EndMarker {
+        teid: u32,
+    },
+    /// Any other message type.
+    Other(u8),
+}
+
+/// Read a GTP-U message that is not a G-PDU (TS 29.281 §7). `None` for a
+/// G-PDU, a malformed message, or an Error Indication without its
+/// mandatory IEs.
+pub fn parse_signalling(octets: &[u8]) -> Option<Signalling> {
+    let h = header(octets)?;
+    Some(match h.message_type {
+        G_PDU => return None,
+        ECHO_REQUEST => Signalling::EchoRequest {
+            sequence: h.sequence.unwrap_or(0),
+        },
+        ECHO_RESPONSE => Signalling::EchoResponse,
+        END_MARKER => Signalling::EndMarker { teid: h.teid },
+        ERROR_INDICATION => {
+            let mut ies = octets.get(h.body..h.end)?;
+            let mut teid = None;
+            let mut peer = None;
+            while let Some(&ty) = ies.first() {
+                // TV IEs (types below 128) have fixed lengths; TLV IEs a
+                // 2-octet length.
+                let (value, rest) = match ty {
+                    IE_RECOVERY => (ies.get(1..2)?, ies.get(2..)?),
+                    IE_TEID_DATA_I => (ies.get(1..5)?, ies.get(5..)?),
+                    t if t >= 128 => {
+                        let len = usize::from(u16::from_be_bytes([*ies.get(1)?, *ies.get(2)?]));
+                        (ies.get(3..3 + len)?, ies.get(3 + len..)?)
+                    }
+                    // A TV IE we do not know the length of: stop.
+                    _ => break,
+                };
+                match ty {
+                    IE_TEID_DATA_I => teid = Some(u32::from_be_bytes(value.try_into().ok()?)),
+                    IE_GTPU_PEER_ADDRESS => {
+                        peer = match value.len() {
+                            4 => Some(std::net::IpAddr::from(<[u8; 4]>::try_from(value).ok()?)),
+                            16 => Some(std::net::IpAddr::from(<[u8; 16]>::try_from(value).ok()?)),
+                            _ => return None,
+                        }
+                    }
+                    _ => {}
+                }
+                ies = rest;
+            }
+            Signalling::ErrorIndication {
+                teid: teid?,
+                peer: peer?,
+            }
+        }
+        other => Signalling::Other(other),
+    })
+}
+
+/// Echo Response to an Echo Request with `sequence` (TS 29.281 §7.2.2):
+/// TEID 0, the request's sequence number, and Recovery 0 (§8.2).
+pub fn echo_response(sequence: u16) -> Vec<u8> {
+    let mut out = vec![0x32, ECHO_RESPONSE, 0, 6, 0, 0, 0, 0];
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out.extend_from_slice(&[0, 0, IE_RECOVERY, 0]);
+    out
+}
+
+/// Error Indication for a G-PDU that arrived for `teid`, which has no
+/// tunnel, at `local` (our address it was sent to) from UDP port
+/// `source_port` (TS 29.281 §7.3.1): TEID 0, the S flag set (§5.1), a UDP
+/// Port extension header with that port (§5.2.2.1), TEID Data I and GTP-U
+/// Peer Address.
+pub fn error_indication(teid: u32, local: std::net::Ipv4Addr, source_port: u16) -> Vec<u8> {
+    // Optional fields (4), UDP Port extension (4), TEID Data I (5), GTP-U
+    // Peer Address (3 + 4).
+    let length: u16 = 4 + 4 + 5 + 7;
+    let mut out = vec![0x36, ERROR_INDICATION];
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&[0, 0, 0, UDP_PORT]);
+    out.push(1);
+    out.extend_from_slice(&source_port.to_be_bytes());
+    out.push(0);
+    out.push(IE_TEID_DATA_I);
+    out.extend_from_slice(&teid.to_be_bytes());
+    out.push(IE_GTPU_PEER_ADDRESS);
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&local.octets());
+    out
 }
 
 /// A downlink G-PDU for `teid` carrying `payload` (an IP packet), with a PDU
@@ -121,6 +286,46 @@ mod tests {
         assert_eq!(parse_g_pdu(&end_marker(5)), None);
         assert_eq!(parse_g_pdu(&pdu[..10]), None, "truncated");
         assert_eq!(end_marker(0x1234), [0x30, 0xfe, 0, 0, 0, 0, 0x12, 0x34]);
+    }
+
+    #[test]
+    fn echo() {
+        let request = [0x32, ECHO_REQUEST, 0, 4, 0, 0, 0, 0, 0x12, 0x34, 0, 0];
+        assert_eq!(
+            parse_signalling(&request),
+            Some(Signalling::EchoRequest { sequence: 0x1234 })
+        );
+        let response = echo_response(0x1234);
+        assert_eq!(response, [0x32, 2, 0, 6, 0, 0, 0, 0, 0x12, 0x34, 0, 0, 14, 0]);
+        assert_eq!(parse_signalling(&response), Some(Signalling::EchoResponse));
+        assert_eq!(parse_signalling(&downlink_g_pdu(1, 1, &[0x45])), None, "a G-PDU");
+    }
+
+    #[test]
+    fn error_indication_layout() {
+        let ei = error_indication(0x0102_0304, std::net::Ipv4Addr::new(10, 200, 0, 1), 0x1234);
+        assert_eq!(
+            ei,
+            [
+                0x36, 26, 0, 20, // flags (S, E), Error Indication, length
+                0, 0, 0, 0, // TEID 0
+                0, 0, 0, 0x40, // sequence, N-PDU, next: UDP Port
+                1, 0x12, 0x34, 0, // UDP Port extension header
+                16, 1, 2, 3, 4, // TEID Data I
+                133, 0, 4, 10, 200, 0, 1, // GTP-U Peer Address
+            ]
+        );
+        assert_eq!(
+            parse_signalling(&ei),
+            Some(Signalling::ErrorIndication {
+                teid: 0x0102_0304,
+                peer: std::net::Ipv4Addr::new(10, 200, 0, 1).into()
+            })
+        );
+        assert_eq!(
+            parse_signalling(&end_marker(7)),
+            Some(Signalling::EndMarker { teid: 7 })
+        );
     }
 
     #[test]

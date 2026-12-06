@@ -490,3 +490,38 @@ async fn volume_quota_is_enforced() {
     assert!(matches!(report, Report::Usage(0x6001, _, true)), "{report:?}");
     session::delete(&n4, established.upf_seid).await.unwrap();
 }
+
+/// GTP-U on N3: an Echo Request is answered, a G-PDU on an unknown TEID
+/// gets an Error Indication, and an Error Indication from the gNB for a
+/// session's downlink tunnel is reported to the SMF (ERIR).
+#[tokio::test]
+async fn gtpu_signalling() {
+    let (memory, _, n4, _) = start().await;
+    let n3 = corus_upf::n3::N3::new(N3);
+    let gnb = std::net::SocketAddr::from((GNB, 2152));
+
+    let echo = [0x32, 1, 0, 4, 0, 0, 0, 0, 0, 7, 0, 0];
+    assert_eq!(
+        memory.n3_message(&n3, &echo, gnb),
+        Some((corus_gtpu::echo_response(7), gnb))
+    );
+    let pdu = corus_gtpu::downlink_g_pdu(0x4242, 1, &[0x45, 0, 0, 20]);
+    assert_eq!(
+        memory.n3_message(&n3, &pdu, gnb),
+        Some((corus_gtpu::error_indication(0x4242, N3, 2152), gnb))
+    );
+
+    let mut reports = n4.take_reports().unwrap();
+    let established = session::establish(&n4, 0x7001, UE, "internet", Default::default())
+        .await
+        .unwrap();
+    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+        .await
+        .unwrap();
+    let ei = corus_gtpu::error_indication(0x77, GNB, 2152);
+    assert_eq!(memory.n3_message(&n3, &ei, gnb), None, "an event, not an answer");
+    let report = tokio::time::timeout(Duration::from_secs(5), reports.recv())
+        .await
+        .unwrap();
+    assert_eq!(report, Some(Report::ErrorIndication(0x7001, 0x77, GNB)));
+}

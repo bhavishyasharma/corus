@@ -157,7 +157,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         contexts: Mutex::default(),
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
     });
-    // Reports from the UPF: downlink data, and usage.
+    // Reports from the UPF: downlink data, usage, and error indications.
     if let Some(mut reports) = smf.n4.take_reports() {
         let weak = Arc::downgrade(&smf);
         tokio::spawn(async move {
@@ -170,6 +170,12 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                     n4::Report::Usage(seid, usage, exhausted) => {
                         smf.add_usage(seid, &usage);
                         tokio::spawn(smf.usage_charged(seid, usage, exhausted));
+                    }
+                    n4::Report::ErrorIndication(seid, teid, gnb) => {
+                        // The SMF should restore or release the user plane
+                        // (TS 23.527); for now it is only logged
+                        // (docs/UPF-COMPLIANCE.md, G4).
+                        tracing::warn!(seid, teid, %gnb, "the gNB has no tunnel for the session's downlink");
                     }
                 }
             }

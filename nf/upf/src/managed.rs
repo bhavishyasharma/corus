@@ -107,6 +107,7 @@ impl Function for Upf {
         Ok(Config {
             n4: N4Config {
                 bind: ctx.listen("n4", "EP_N4", n4)?,
+                ..defaults.n4
             },
             n3: N3Config {
                 address: n3_address,

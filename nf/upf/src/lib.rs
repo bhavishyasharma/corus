@@ -7,6 +7,8 @@
 //! N6; on N6 they put GTP-U on downlink packets to UEs and send them to the
 //! gNB. For a UE in CM-IDLE they hand downlink packets to userspace, which
 //! holds them ([`session`]) and sends them to the gNB once the UE is back.
+//! GTP-U signalling on N3 (echo, error indication) is answered in
+//! userspace ([`n3`]).
 //! The programs count each UE's traffic for usage reporting (volume URRs)
 //! and limit it to the session's MBR (the Session-AMBR). IPv4 PDU sessions
 //! with one QoS flow.
@@ -16,6 +18,7 @@ pub mod datapath;
 #[cfg(target_os = "linux")]
 pub mod ebpf;
 pub mod managed;
+pub mod n3;
 pub mod n4;
 #[cfg(target_os = "linux")]
 pub mod routing;
@@ -70,8 +73,14 @@ where
     };
     let sessions = Arc::new(Sessions::new(node_id.clone(), config.n3.address, datapath));
     tracing::info!(addr = %socket.local_addr()?, n3 = %config.n3.address, "UPF serving N4");
-    let buffered = sessions.datapath().take_buffered();
-    let server = tokio::spawn(n4::serve(socket, node_id, sessions.clone(), buffered));
+    let events = sessions.datapath().take_events();
+    let server = tokio::spawn(n4::serve(
+        socket,
+        node_id,
+        n4::Timers::from(&config.n4),
+        sessions.clone(),
+        events,
+    ));
     tokio::spawn(async move {
         shutdown.await;
         server.abort();
