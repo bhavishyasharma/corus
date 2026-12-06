@@ -62,8 +62,10 @@ item when it lands, with the commit.
   Report Response's cause (context not found: delete the session).
 - [x] **R2** Send reports to the CP F-SEID's address (at the port the SMF
   sends from, PFCP's for a real SMF).
-- [ ] **R3** URRs measure the PDRs that list them (per rating group), not the
-  whole session. Needs per-flow counts in the XDP programs (with D2, D3).
+- [x] **R3** URRs measure the PDRs that list them (per rating group), not the
+  whole session: the XDP programs count by UE and QoS flow, and a URR sums
+  the flows and directions of its PDRs (the whole session if no PDR lists
+  it).
 - [x] **R4a** Reporting triggers: only those the URR asks for (a used-up
   quota still stops traffic); volume threshold (VOLTH).
 - [x] **R4b** Time-based: DURAT measurement (paused after the Inactivity

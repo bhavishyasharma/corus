@@ -77,9 +77,9 @@ static UL_FLOWS: HashMap<FlowKey, FlowValue> = HashMap::with_max_entries(65_536,
 #[map(name = "FLOW_POLICERS")]
 static FLOW_POLICERS: HashMap<FlowPolicerKey, Policer> = HashMap::with_max_entries(65_536, 0);
 
-/// Traffic per UE (`USAGE_MAP`), for usage reporting.
+/// Traffic per UE and QoS flow (`USAGE_MAP`), for usage reporting.
 #[map(name = "USAGE")]
-static USAGE: PerCpuHashMap<u32, Usage> = PerCpuHashMap::with_max_entries(65_536, 0);
+static USAGE: PerCpuHashMap<FlowPolicerKey, Usage> = PerCpuHashMap::with_max_entries(65_536, 0);
 
 /// This UPF's settings (`CONFIG_MAP`).
 #[map(name = "CONFIG")]
@@ -186,10 +186,12 @@ fn take(p: *mut Policer, octets: u64, uplink: bool) -> bool {
     }
 }
 
-/// Add one packet of `octets` to the UE's usage, in its direction. A UE
-/// with no entry (no session asked for usage) is not counted.
-fn add_usage(ue: u32, octets: u64, uplink: bool) {
-    if let Some(u) = USAGE.get_ptr_mut(&ue) {
+/// Add one packet of `octets` to the usage of the UE's QoS flow `qfi`, in
+/// its direction. A flow with no entry (no session asked for usage) is not
+/// counted.
+fn add_usage(ue: u32, qfi: u8, octets: u64, uplink: bool) {
+    let key = FlowPolicerKey { ue, qfi, _pad: [0; 3] };
+    if let Some(u) = USAGE.get_ptr_mut(&key) {
         // This CPU's own copy: no other CPU writes it.
         unsafe {
             if uplink {
@@ -397,7 +399,8 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(XDP_DROP);
     }
     count(COUNTER_UPLINK);
-    add_usage(ue, octets, true);
+    // Counted for the flow the gNB marked, or the default one.
+    add_usage(ue, if qfi != 0 { qfi } else { rule.qfi }, octets, true);
     Ok(XDP_PASS)
 }
 
@@ -530,6 +533,6 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
 
     unsafe { ptr::write_unaligned(p, h) };
     count(COUNTER_DOWNLINK);
-    add_usage(ue, inner_len as u64, false);
+    add_usage(ue, qfi, inner_len as u64, false);
     Ok(unsafe { bpf_redirect(rule.ifindex, 0) } as u32)
 }

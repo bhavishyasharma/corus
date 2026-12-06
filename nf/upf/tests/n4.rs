@@ -203,7 +203,12 @@ async fn usage_is_reported() {
     )
     .await
     .unwrap();
-    let ue = be_key(UE.octets());
+    // Counted by UE and QoS flow: the SMF's default flow is QFI 1.
+    let ue = corus_upf_common::FlowPolicerKey {
+        ue: be_key(UE.octets()),
+        qfi: 1,
+        _pad: [0; 3],
+    };
     assert_eq!(
         memory.usage.lock().unwrap().get(&ue),
         Some(&Usage::default()),
@@ -431,7 +436,11 @@ async fn volume_quota_is_enforced() {
     session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
         .await
         .unwrap();
-    let ue = be_key(UE.octets());
+    let ue = corus_upf_common::FlowPolicerKey {
+        ue: be_key(UE.octets()),
+        qfi: 1,
+        _pad: [0; 3],
+    };
     let set = |up: u64, down: u64| {
         memory.usage.lock().unwrap().insert(
             ue,
@@ -450,7 +459,7 @@ async fn volume_quota_is_enforced() {
             .unwrap()
             .values()
             .all(|r| r.action == ACTION_FORWARD);
-        let downlink = memory.downlink.lock().unwrap()[&ue].action == ACTION_FORWARD;
+        let downlink = memory.downlink.lock().unwrap()[&ue.ue].action == ACTION_FORWARD;
         uplink && downlink
     };
     assert!(forwarding());
@@ -471,7 +480,7 @@ async fn volume_quota_is_enforced() {
     };
     assert_eq!((usage.uplink_octets, usage.downlink_octets), (4_000, 7_000));
     assert!(!forwarding(), "traffic dropped once the quota is used up");
-    assert_eq!(memory.downlink.lock().unwrap()[&ue].action, ACTION_DROP);
+    assert_eq!(memory.downlink.lock().unwrap()[&ue.ue].action, ACTION_DROP);
 
     // A new quota: forwarding again, counted from now.
     session::update_quota(&n4, established.upf_seid, 5_000).await.unwrap();

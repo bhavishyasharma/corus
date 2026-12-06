@@ -259,11 +259,11 @@ struct Session {
     /// Usage Reporting Rules, by URR ID.
     urrs: BTreeMap<u32, Urr>,
     /// The UE whose traffic the datapath counts for the URRs.
-    usage_key: Option<u32>,
+    usage_keys: Vec<FlowPolicerKey>,
     /// Traffic sent from userspace (held packets, downlink packets too long
     /// for N3, reassembled uplink ones), which the datapath's counts do not
     /// include.
-    sent_held: Usage,
+    sent: HashMap<u8, Usage>,
     /// The QER's MBR (uplink, downlink) in kbit/s: the session's AMBR.
     mbr: Option<(u64, u64)>,
     /// The UE whose traffic the datapath limits to the MBR.
@@ -604,8 +604,8 @@ impl Sessions {
             held: VecDeque::new(),
             report_armed: false,
             urrs: BTreeMap::new(),
-            usage_key: None,
-            sent_held: Usage::default(),
+            usage_keys: Vec::new(),
+            sent: HashMap::new(),
             mbr: None,
             policed: None,
         };
@@ -911,9 +911,10 @@ impl Sessions {
         // new period or triggers), and removed with a final report each
         // (TS 29.244 §5.2.2.3.1).
         // A URR measures from its creation.
-        let counted = self.counted(session);
+        let counts = self.counts(session);
         for ie in request.all(t::CREATE_URR) {
             let (id, mut urr) = parse_urr(ie)?;
+            let counted = measured(session, &counts, id);
             urr.reported = counted;
             urr.quota_base = counted;
             urr.last_counted = counted;
@@ -921,6 +922,7 @@ impl Sessions {
         }
         for ie in request.all(t::UPDATE_URR) {
             let id = rule_id(ie, t::URR_ID)?;
+            let counted = measured(session, &counts, id);
             let urr = session.urrs.get_mut(&id).ok_or(Reject::failed(RULE_URR, id))?;
             update_urr(urr, ie, counted)?;
         }
@@ -1000,8 +1002,8 @@ impl Sessions {
     /// Remove a session's rules from the datapath.
     fn tear_down(&self, session: &mut Session) {
         self.release_teids(chosen_teids(session));
-        if let Some(ue) = session.usage_key.take() {
-            self.datapath.untrack_usage(ue);
+        for key in session.usage_keys.drain(..) {
+            self.datapath.untrack_usage(key);
         }
         if let Some(ue) = session.policed.take() {
             let _ = self.datapath.set_policer(ue, None);
@@ -1066,24 +1068,42 @@ impl Sessions {
         }
     }
 
-    /// Start counting the session's traffic if it has URRs: by its UE's
-    /// address, from its downlink PDR.
+    /// Count the session's traffic if it has URRs: by its UE's address
+    /// (from its downlink PDR) and each of its QoS flows.
     fn track_usage(&self, session: &mut Session) {
-        if session.urrs.is_empty() || session.usage_key.is_some() {
-            return;
-        }
         let ue = session
             .pdrs
             .values()
             .find(|p| p.source_interface == interface::CORE)
             .and_then(|p| p.ue_ipv4);
-        if let Some(ue) = ue {
-            let key = be_key(ue.octets());
+        let wanted: Vec<FlowPolicerKey> = match ue {
+            Some(ue) if !session.urrs.is_empty() => {
+                let ue = be_key(ue.octets());
+                let mut qfis: Vec<u8> = session.pdrs.values().map(|p| pdr_qfi(session, p)).collect();
+                qfis.push(session.qfi);
+                qfis.sort_unstable();
+                qfis.dedup();
+                qfis.into_iter()
+                    .map(|qfi| FlowPolicerKey { ue, qfi, _pad: [0; 3] })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        for gone in session.usage_keys.iter().filter(|k| !wanted.contains(k)) {
+            self.datapath.untrack_usage(*gone);
+        }
+        let mut tracked = Vec::new();
+        for key in wanted {
+            if session.usage_keys.contains(&key) {
+                tracked.push(key);
+                continue;
+            }
             match self.datapath.track_usage(key) {
-                Ok(()) => session.usage_key = Some(key),
+                Ok(()) => tracked.push(key),
                 Err(e) => tracing::warn!(error = %e, "counting the session's traffic failed"),
             }
         }
+        session.usage_keys = tracked;
     }
 
     /// Usage Report IEs (of `ie_type`, by message) for the session's URRs
@@ -1106,12 +1126,18 @@ impl Sessions {
         ie_type: u16,
         mut due: impl FnMut(u32, &Urr) -> Option<u32>,
     ) -> Vec<Ie> {
-        let counted = self.counted(session);
+        let counts = self.counts(session);
+        let counted: HashMap<u32, Usage> = session
+            .urrs
+            .keys()
+            .map(|id| (*id, measured(session, &counts, *id)))
+            .collect();
         let now = Instant::now();
         let end = ies::ntp_now();
         let mut out = Vec::new();
         for (id, urr) in session.urrs.iter_mut() {
             let Some(trigger) = due(*id, urr) else { continue };
+            let counted = counted[id];
             urr.update(counted, now);
             let mut report = vec![
                 ies::urr_id(*id),
@@ -1145,14 +1171,19 @@ impl Sessions {
         out
     }
 
-    /// The traffic counted for the session so far, held packets sent from
-    /// userspace included.
-    fn counted(&self, session: &Session) -> Usage {
-        session
-            .usage_key
-            .and_then(|k| self.datapath.usage(k))
-            .unwrap_or_default()
-            .plus(&session.sent_held)
+    /// The traffic of each of the session's QoS flows so far, by QFI, what
+    /// userspace sent included.
+    fn counts(&self, session: &Session) -> HashMap<u8, Usage> {
+        let mut out: HashMap<u8, Usage> = session
+            .usage_keys
+            .iter()
+            .filter_map(|k| Some((k.qfi, self.datapath.usage(*k)?)))
+            .collect();
+        for (qfi, sent) in &session.sent {
+            let e = out.entry(*qfi).or_default();
+            *e = e.plus(sent);
+        }
+        out
     }
 
     /// Usage reports that are due by `now` (TS 29.244 §5.2.2.2): where to
@@ -1163,9 +1194,15 @@ impl Sessions {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for session in sessions.values_mut() {
-            let counted = self.counted(session);
+            let counts = self.counts(session);
+            let counted: HashMap<u32, Usage> = session
+                .urrs
+                .keys()
+                .map(|id| (*id, measured(session, &counts, *id)))
+                .collect();
             let mut used_up = false;
-            for urr in session.urrs.values_mut() {
+            for (id, urr) in session.urrs.iter_mut() {
+                let counted = counted[id];
                 let active = urr.update(counted, now);
                 let asked = |trigger: u32| urr.triggers & trigger != 0;
                 let mut due = 0;
@@ -1447,9 +1484,11 @@ impl Sessions {
     /// Userspace sent an uplink packet from `ue`: counted for usage.
     pub fn sent_uplink(&self, ue: u32, octets: u64) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = sessions.values_mut().find(|s| s.usage_key == Some(ue)) {
-            s.sent_held.uplink_octets += octets;
-            s.sent_held.uplink_packets += 1;
+        // Counted for the default QoS flow: the packet's mark is gone.
+        if let Some(s) = sessions.values_mut().find(|s| s.usage_keys.iter().any(|k| k.ue == ue)) {
+            let sent = s.sent.entry(s.qfi).or_default();
+            sent.uplink_octets += octets;
+            sent.uplink_packets += 1;
         }
     }
 
@@ -1725,6 +1764,48 @@ impl Sessions {
     }
 }
 
+/// The QFI of a PDR's traffic: its flow QER's, or the session's default.
+fn pdr_qfi(session: &Session, pdr: &Pdr) -> u8 {
+    if pdr.sdf.is_empty() {
+        return session.qfi;
+    }
+    pdr.qer_ids
+        .iter()
+        .filter(|id| Some(**id) != session.session_qer)
+        .find_map(|id| session.qers.get(id).and_then(|q| q.qfi))
+        .unwrap_or(session.qfi)
+}
+
+/// What URR `id` measures of the session's `counts` (TS 29.244 §5.2.2):
+/// the traffic of the PDRs that list it, by their QoS flow and direction
+/// (uplink from Access, downlink from the core); all of the session's if
+/// none does.
+fn measured(session: &Session, counts: &HashMap<u8, Usage>, id: u32) -> Usage {
+    let mut parts: Vec<(u8, bool)> = session
+        .pdrs
+        .values()
+        .filter(|p| p.urr_ids.contains(&id))
+        .map(|p| (pdr_qfi(session, p), p.source_interface == interface::ACCESS))
+        .collect();
+    if parts.is_empty() {
+        return counts.values().fold(Usage::default(), |sum, u| sum.plus(u));
+    }
+    parts.sort_unstable();
+    parts.dedup();
+    let mut out = Usage::default();
+    for (qfi, uplink) in parts {
+        let u = counts.get(&qfi).copied().unwrap_or_default();
+        if uplink {
+            out.uplink_octets += u.uplink_octets;
+            out.uplink_packets += u.uplink_packets;
+        } else {
+            out.downlink_octets += u.downlink_octets;
+            out.downlink_packets += u.downlink_packets;
+        }
+    }
+    out
+}
+
 /// The Downlink Data Report for the session's downlink PDR.
 fn downlink_report(s: &Session, qfi: Option<u8>) -> Option<Report> {
     let pdr = s
@@ -1763,8 +1844,9 @@ fn packet_qfi(s: &Session, ue: u32, packet: &[u8]) -> Option<u8> {
 fn send_held(datapath: &dyn Datapath, session: &mut Session, rule: &DownlinkRule, packet: &[u8]) {
     match datapath.send_downlink(rule, packet) {
         Ok(()) => {
-            session.sent_held.downlink_octets += packet.len() as u64;
-            session.sent_held.downlink_packets += 1;
+            let sent = session.sent.entry(rule.qfi).or_default();
+            sent.downlink_octets += packet.len() as u64;
+            sent.downlink_packets += 1;
         }
         Err(e) => tracing::warn!(error = %e, "sending a held packet failed"),
     }

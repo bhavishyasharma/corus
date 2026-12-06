@@ -11,8 +11,9 @@
 pub const UPLINK_MAP: &str = "UPLINK";
 pub const DOWNLINK_MAP: &str = "DOWNLINK";
 pub const COUNTERS_MAP: &str = "COUNTERS";
-/// Per-CPU traffic counts by UE IPv4 address ([`Usage`]), for usage
-/// reporting. Userspace creates an entry per session; the programs add to
+/// Per-CPU traffic counts by UE and QoS flow ([`FlowPolicerKey`] to
+/// [`Usage`]), for usage reporting: each URR measures the flows of the PDRs
+/// that list it. Userspace creates an entry per flow; the programs add to
 /// it.
 pub const USAGE_MAP: &str = "USAGE";
 /// Rate limits by UE IPv4 address ([`Policer`]): the session's AMBR.

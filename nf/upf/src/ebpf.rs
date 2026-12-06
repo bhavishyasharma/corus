@@ -43,7 +43,7 @@ pub struct Ebpf {
     uplink: Arc<Mutex<HashMap<MapData, u32, [u8; UplinkRule::SIZE]>>>,
     downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
     counters: PerCpuArray<MapData, u64>,
-    usage: Mutex<PerCpuHashMap<MapData, u32, [u8; Usage::SIZE]>>,
+    usage: Mutex<PerCpuHashMap<MapData, [u8; FlowPolicerKey::SIZE], [u8; Usage::SIZE]>>,
     policers: Mutex<HashMap<MapData, u32, [u8; Policer::SIZE]>>,
     flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], [u8; FlowValue::SIZE]>>,
     ul_flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], [u8; FlowValue::SIZE]>>,
@@ -208,15 +208,15 @@ impl Datapath for Ebpf {
         Ok(())
     }
 
-    fn track_usage(&self, ue_ipv4: u32) -> anyhow::Result<()> {
+    fn track_usage(&self, key: FlowPolicerKey) -> anyhow::Result<()> {
         let cpus = aya::util::nr_cpus().map_err(|(_, e)| e)?;
         let zero = PerCpuValues::try_from(vec![[0u8; Usage::SIZE]; cpus.get() as usize])?;
-        lock(&self.usage).insert(&ue_ipv4, zero, 0)?;
+        lock(&self.usage).insert(&key.to_bytes(), zero, 0)?;
         Ok(())
     }
 
-    fn usage(&self, ue_ipv4: u32) -> Option<Usage> {
-        let values = lock(&self.usage).get(&ue_ipv4, 0).ok()?;
+    fn usage(&self, key: FlowPolicerKey) -> Option<Usage> {
+        let values = lock(&self.usage).get(&key.to_bytes(), 0).ok()?;
         Some(
             values
                 .iter()
@@ -224,8 +224,8 @@ impl Datapath for Ebpf {
         )
     }
 
-    fn untrack_usage(&self, ue_ipv4: u32) {
-        let _ = lock(&self.usage).remove(&ue_ipv4);
+    fn untrack_usage(&self, key: FlowPolicerKey) {
+        let _ = lock(&self.usage).remove(&key.to_bytes());
     }
 
     fn set_policer(&self, ue_ipv4: u32, policer: Option<Policer>) -> anyhow::Result<()> {

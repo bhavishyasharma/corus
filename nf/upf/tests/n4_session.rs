@@ -16,6 +16,15 @@ use corus_upf_common::{ACTION_DROP, ACTION_FORWARD, Usage, be_key};
 
 const UE: Ipv4Addr = Ipv4Addr::new(10, 45, 0, 9);
 
+/// The usage counter of the UE's QoS flow `qfi`.
+fn flow(qfi: u8) -> corus_upf_common::FlowPolicerKey {
+    corus_upf_common::FlowPolicerKey {
+        ue: be_key(UE.octets()),
+        qfi,
+        _pad: [0; 3],
+    }
+}
+
 /// The Usage Reports (of a Modification Response) by URR ID: trigger and
 /// volume.
 fn reports(response: &corus_pfcp::Message) -> Vec<(u32, u32, VolumeMeasurement)> {
@@ -72,23 +81,22 @@ async fn urrs_created_queried_and_removed() {
         .establish_with(0x21, vec![downlink_pdr(UE, None), forwarding_far()])
         .await;
     let seid = upf_seid(&established);
-    let key = be_key(UE.octets());
     assert!(
-        !memory.usage.lock().unwrap().contains_key(&key),
+        !memory.usage.lock().unwrap().contains_key(&flow(0)),
         "no URR, nothing counted"
     );
 
     // A URR created by a modification is counted.
     let response = smf.modify(seid, vec![urr(1)]).await;
     assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
-    assert!(memory.usage.lock().unwrap().contains_key(&key));
+    assert!(memory.usage.lock().unwrap().contains_key(&flow(0)));
     let traffic = Usage {
         uplink_octets: 100,
         uplink_packets: 1,
         downlink_octets: 1000,
         downlink_packets: 2,
     };
-    memory.usage.lock().unwrap().insert(key, traffic);
+    memory.usage.lock().unwrap().insert(flow(0), traffic);
 
     // Queried: an immediate report.
     let response = smf
@@ -109,7 +117,7 @@ async fn urrs_created_queried_and_removed() {
         downlink_packets: 3,
         ..traffic
     };
-    memory.usage.lock().unwrap().insert(key, more);
+    memory.usage.lock().unwrap().insert(flow(0), more);
     // QAURR: every URR.
     let response = smf.modify(seid, vec![Ie::new(t::PFCPSMREQ_FLAGS, vec![0x04])]).await;
     let since = VolumeMeasurement {
@@ -401,7 +409,7 @@ async fn volume_thresholds_and_quotas_by_direction() {
     let key = be_key(UE.octets());
     let set = |ul, dl| {
         memory.usage.lock().unwrap().insert(
-            key,
+            flow(0),
             Usage {
                 uplink_octets: ul,
                 uplink_packets: 1,
@@ -583,7 +591,7 @@ async fn time_based_reporting() {
             while flowing.load(Ordering::Relaxed) {
                 n += 1;
                 memory.usage.lock().unwrap().insert(
-                    key,
+                    flow(0),
                     Usage {
                         downlink_octets: 100 * n,
                         downlink_packets: n,
@@ -733,4 +741,71 @@ async fn flows_by_precedence_marking_and_gbr() {
             .map(|(p, _)| p.gbr)
     };
     assert_eq!(gbr(4), Some(1), "a GBR flow, not held to the AMBR");
+}
+
+#[tokio::test]
+async fn urrs_measure_their_pdrs() {
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    // URR 1 on the downlink PDR (default flow, QFI 0 here); URR 2 on a
+    // flow's downlink PDR (QFI 4).
+    let with_urr = |pdr: Ie, urr: u32| match pdr.value {
+        corus_pfcp::Value::Grouped(mut ies) => {
+            ies.push(ies::urr_id(urr));
+            Ie::grouped(t::CREATE_PDR, ies)
+        }
+        _ => unreachable!(),
+    };
+    let flow_pdr = Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(4),
+            ies::precedence(5),
+            Ie::grouped(
+                t::PDI,
+                vec![
+                    ies::source_interface(interface::CORE),
+                    ies::sdf_filter("permit out 17 from any 5000 to assigned"),
+                    ies::UeIpAddress {
+                        ipv4: UE,
+                        destination: true,
+                    }
+                    .to_ie(),
+                ],
+            ),
+            ies::far_id(1),
+            ies::qer_id(4),
+        ],
+    );
+    let qfi4 = Ie::grouped(
+        t::CREATE_QER,
+        vec![ies::qer_id(4), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(4)],
+    );
+    let rules = vec![
+        with_urr(downlink_pdr(UE, None), 1),
+        forwarding_far(),
+        with_urr(flow_pdr, 2),
+        qfi4,
+        urr(1),
+        urr(2),
+    ];
+    let established = smf.establish_with(0x28, rules).await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let usage = |ul, dl| Usage {
+        uplink_octets: ul,
+        uplink_packets: 1,
+        downlink_octets: dl,
+        downlink_packets: 1,
+    };
+    memory.usage.lock().unwrap().insert(flow(0), usage(10, 1000));
+    memory.usage.lock().unwrap().insert(flow(4), usage(20, 300));
+    let response = smf.modify(seid, vec![Ie::new(t::PFCPSMREQ_FLAGS, vec![0x04])]).await;
+    let got: Vec<(u32, u64, u64)> = reports(&response)
+        .into_iter()
+        .map(|(id, _, v)| (id, v.uplink_octets, v.downlink_octets))
+        .collect();
+    // Downlink PDRs only: no uplink; each its own flow.
+    assert_eq!(got, vec![(1, 0, 1000), (2, 0, 300)]);
 }
