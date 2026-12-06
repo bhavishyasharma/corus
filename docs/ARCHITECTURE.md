@@ -141,6 +141,9 @@ picks one in turn (Model D), from complete profiles it keeps current by
 subscribing to the producers' status. NFs reach the NRF directly. The NRF also
 notifies subscribers of NFs registering, changing and deregistering
 (NFStatusSubscribe and NFStatusNotify, TS 29.510 §5.2.2.5–§5.2.2.7).
+Every NF subscribes to the status of the NF types it discovers, each
+worker at its own address, so that what it discovered follows the NFs
+rather than only expiring (`corus_sbi::nfstatus`).
 
 AFs reach the core through the NEF (T8, TS 29.122). For monitoring events,
 the NEF subscribes at the UDM (Nudm_EE); the UDM takes the subscription to

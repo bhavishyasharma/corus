@@ -822,6 +822,16 @@ pub async fn main<F: Function>(function: F) -> anyhow::Result<()> {
     {
         bootstrap.listen.worker_name = Some(worker_name(address, &domain));
     }
+    // The NRF's notifications for this worker's subscriptions come to it
+    // (corus_sbi::nfstatus): by its name (which the shared certificate
+    // covers), else in cleartext its address, at the VNFD's SBI port; else
+    // to the NF's apiRoot.
+    if let (Some(address), Some(port)) = (bootstrap.listen.worker, bootstrap.listen.ports.get("sbi")) {
+        corus_sbi::nfstatus::set_worker(
+            bootstrap.listen.worker_name.as_deref(),
+            std::net::SocketAddr::new(address, *port),
+        );
+    }
     run(function, bootstrap, shutdown_signal()).await
 }
 

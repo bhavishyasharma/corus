@@ -117,19 +117,21 @@ fn parse_time(v: &Value) -> Option<SystemTime> {
     Some(t.with_timezone(&chrono::Utc).into())
 }
 
-/// Where this worker is reached alone, else the SCP's apiRoot: the
-/// notifications for its subscriptions are its own, which another worker
-/// would refuse (404), losing them.
+/// Where this worker is reached alone (by its name; in cleartext, by its
+/// address too: a certificate names no addresses), else the SCP's apiRoot:
+/// the notifications for its subscriptions are its own, which another
+/// worker would refuse (404), losing them.
 fn callback_root(scp: &Scp) -> String {
     let Some(ip) = scp.config.worker else {
         return scp.api_root.clone();
     };
+    let scheme = corus_sbi::tls::scheme();
     let port = scp.config.sbi.bind.port();
-    let authority = match &scp.config.worker_name {
-        Some(name) => format!("{name}:{port}"),
-        None => std::net::SocketAddr::new(ip, port).to_string(),
-    };
-    format!("{}://{authority}", corus_sbi::tls::scheme())
+    match &scp.config.worker_name {
+        Some(name) => format!("{scheme}://{name}:{port}"),
+        None if scheme == "http" => format!("{scheme}://{}", std::net::SocketAddr::new(ip, port)),
+        None => scp.api_root.clone(),
+    }
 }
 
 /// Make the subscription to `nf_type` at the NRF (NFStatusSubscribe).

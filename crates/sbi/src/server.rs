@@ -29,16 +29,21 @@ use crate::{Cause, SbiError};
 /// Unknown paths and methods get `ProblemDetails` responses. Connections
 /// are TCP_NODELAY. Over TLS, a request to a service is refused unless the
 /// client's certificate names one of its consumers' NF types
-/// ([`crate::authz`]).
+/// ([`crate::authz`]). Every NF also takes the NRF's NF status
+/// notifications here ([`crate::nfstatus`]).
 pub async fn serve<F>(listener: TcpListener, router: Router, shutdown: F) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    // The NRF's NF status notifications, for what the NF discovered.
     let router = router
+        .merge(crate::nfstatus::router())
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(axum::middleware::from_fn(crate::authz::authorize));
-    serve_as_is(listener, router, shutdown).await
+    let served = serve_as_is(listener, router, shutdown).await;
+    crate::nfstatus::leave().await;
+    served
 }
 
 /// [`serve`], with `router`'s own fallback: for a proxy (the SCP), which
