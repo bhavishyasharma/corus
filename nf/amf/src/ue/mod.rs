@@ -21,8 +21,8 @@ mod update;
 
 pub use handover::{Admitted, PathSwitch, Required};
 pub use policy::AmPolicyUpdate;
-pub use sessions::N1N2;
 pub(crate) use sessions::snssai_json;
+pub use sessions::{N1N2, Reached};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -81,6 +81,9 @@ pub enum UeEvent {
     N2Lost(mpsc::Sender<N2Out>),
     /// An N1N2 message transfer from an SMF.
     N1N2(N1N2),
+    /// The SMF released the SM context of this PDU session
+    /// (SMContextStatusNotify, TS 29.502 §5.2.2.5).
+    SmContextReleased(u8),
     /// PDU SESSION RESOURCE SETUP RESPONSE: the sessions set up and those
     /// that failed, each with its transfer octets.
     SessionSetupResponse {
@@ -709,7 +712,9 @@ impl Ue {
                     | UeEvent::HandoverCancel
                     | UeEvent::RanStatus(_)
                     | UeEvent::AmPolicyUpdate(_)
-                    | UeEvent::N1Pending,
+                    | UeEvent::N1Pending
+                    // Taken by `recv`.
+                    | UeEvent::SmContextReleased(_),
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -934,7 +939,9 @@ impl Ue {
                     | UeEvent::HandoverFailure
                     | UeEvent::HandoverNotify(_)
                     | UeEvent::HandoverCancel
-                    | UeEvent::RanStatus(_),
+                    | UeEvent::RanStatus(_)
+                    // Taken by `recv`.
+                    | UeEvent::SmContextReleased(_),
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::AmPolicyUpdate(update)) => self.send_am_policy(update).await?,
@@ -1027,6 +1034,17 @@ impl Ue {
         loop {
             match self.events.recv().await? {
                 UeEvent::N2Lost(gnb) if !gnb.same_channel(&self.gnb) => continue,
+                // Whatever the UE is doing, the session is gone.
+                UeEvent::SmContextReleased(psi) => {
+                    if self.sessions.remove(&psi).is_some() {
+                        tracing::info!(
+                            amf_ue_ngap_id = self.amf_ue_ngap_id,
+                            psi,
+                            "the SMF released the PDU session"
+                        );
+                    }
+                    continue;
+                }
                 UeEvent::AmPolicyUpdate(update) => {
                     self.apply_am_policy(update);
                     return Some(UeEvent::AmPolicyUpdate(update));
@@ -1034,7 +1052,7 @@ impl Ue {
                 // Sent once the UE is registered and reachable.
                 UeEvent::N1N2(mut transfer) if transfer.container.is_some() => {
                     if let Some(reply) = transfer.reply.take() {
-                        let _ = reply.send(true);
+                        let _ = reply.send(sessions::Reached::Now);
                     }
                     let kind = transfer.container.expect("checked");
                     self.n1_pending.extend(transfer.n1.map(|n1| (kind, n1)));

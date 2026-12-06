@@ -195,8 +195,17 @@ impl Ue {
                     // Network-triggered service request (TS 23.502
                     // §4.2.3.3): page the UE. Its Service Request then sets
                     // up the user plane of its sessions with the SMF.
+                    // With the skip indicator, an N1 SM message (as a
+                    // release command) is not sent, and the UE not paged
+                    // (TS 23.502 §4.3.4.2 step 3b).
+                    if transfer.skip_ind && transfer.n1.is_some() {
+                        if let Some(reply) = transfer.reply.take() {
+                            let _ = reply.send(super::Reached::NotTransferred);
+                        }
+                        continue;
+                    }
                     if let Some(reply) = transfer.reply.take() {
-                        let _ = reply.send(false);
+                        let _ = reply.send(super::Reached::Paging);
                     }
                     if transfer.n1.is_some() {
                         tracing::warn!(supi = ?self.supi, psi = transfer.pdu_session_id, "N1 message for a UE in CM-IDLE dropped");

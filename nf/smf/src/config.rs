@@ -74,6 +74,8 @@ pub struct N4Config {
     /// address of its F-SEIDs, where the UPF sends reports. Needed when
     /// `bind` is the unspecified address; else `bind`'s.
     pub address: Option<Ipv4Addr>,
+    /// Seconds between Heartbeat Requests to the UPF.
+    pub heartbeat_interval: u32,
 }
 
 impl Default for N4Config {
@@ -81,6 +83,7 @@ impl Default for N4Config {
         N4Config {
             bind: SocketAddr::from(([127, 0, 0, 1], corus_pfcp::PORT)),
             address: None,
+            heartbeat_interval: 10,
         }
     }
 }
@@ -90,12 +93,16 @@ impl Default for N4Config {
 pub struct UpfConfig {
     /// The UPF's PFCP address.
     pub n4: SocketAddr,
+    /// The UPF's N3 address, needed only for a UPF that does not allocate
+    /// F-TEIDs itself (no FTUP in its UP Function Features).
+    pub n3: Option<Ipv4Addr>,
 }
 
 impl Default for UpfConfig {
     fn default() -> Self {
         UpfConfig {
             n4: SocketAddr::from(([127, 0, 0, 2], corus_pfcp::PORT)),
+            n3: None,
         }
     }
 }
@@ -113,6 +120,14 @@ pub struct DnnConfig {
     /// Session-AMBR, in kbit/s.
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
+    /// Whether this DNN's settings stand in for the UE's subscription when
+    /// no UDM can be asked. Without it, such a session is rejected (TS
+    /// 23.502 §4.3.2.2.1 step 4).
+    pub local_subscription: bool,
+    /// User plane integrity protection and ciphering (TS 33.501 §6.6.1),
+    /// when the subscription does not say.
+    pub up_integrity: crate::security::Protection,
+    pub up_confidentiality: crate::security::Protection,
 }
 
 impl Default for DnnConfig {
@@ -125,6 +140,9 @@ impl Default for DnnConfig {
             dns: vec![Ipv4Addr::new(8, 8, 8, 8)],
             ambr_uplink_kbps: 1_000_000,
             ambr_downlink_kbps: 1_000_000,
+            local_subscription: false,
+            up_integrity: crate::security::Protection::NotNeeded,
+            up_confidentiality: crate::security::Protection::Preferred,
         }
     }
 }

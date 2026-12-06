@@ -3,6 +3,11 @@
 //! T1 expiry (TS 29.244 §6.2). Downlink data reports from the UPF (PFCP
 //! Session Report Request, TS 29.244 §7.5.8) are answered and passed on by
 //! the SMF's SEID ([`N4::take_reports`]).
+//!
+//! The association is kept with Heartbeats (TS 29.244 §6.2.2). A UPF that
+//! stops answering, or answers with a new Recovery Time Stamp (it
+//! restarted and lost its sessions), is reported ([`Report::UpfLost`]) and
+//! associated with again (TS 23.527 §4.4).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -20,6 +25,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 const T1: Duration = Duration::from_secs(3);
 /// N1, the number of retransmissions.
 const N1: usize = 3;
+/// How long an answered request's response is kept, to answer its
+/// retransmissions alike (TS 29.244 §6.4): the peer's whole retransmission
+/// window, with a margin.
+const ANSWERED_FOR: Duration = Duration::from_secs(3 * (N1 as u64 + 2));
 
 #[derive(Debug)]
 pub struct N4 {
@@ -30,11 +39,33 @@ pub struct N4 {
     next_sequence: AtomicU32,
     pending: Mutex<HashMap<u32, oneshot::Sender<Message>>>,
     associated: watch::Sender<bool>,
+    /// The UPF's Recovery Time Stamp, from the association.
+    upf_recovery: Mutex<Option<u32>>,
+    /// How often the UPF is sent a Heartbeat Request.
+    heartbeat: Duration,
+    /// The UPF's UP Function Features, from the association.
+    up_features: Mutex<Vec<u8>>,
+    /// The UPF's N3 address, for F-TEIDs the SMF allocates (a UPF without
+    /// FTUP).
+    upf_n3: Option<std::net::Ipv4Addr>,
+    /// N3 TEIDs the SMF allocated: the next to try, and those in use.
+    teids: Mutex<(u32, std::collections::HashSet<u32>)>,
+    /// Woken when a request from the UPF ends the association: a Heartbeat
+    /// showing it restarted, or an association release.
+    lost: tokio::sync::Notify,
+    /// The UPF asked the SMF to release the association (SARR).
+    release_asked: std::sync::atomic::AtomicBool,
     /// The UPF's SEID of each session, by the SMF's.
     remote_seids: Mutex<HashMap<u64, u64>>,
     reports_tx: mpsc::UnboundedSender<Report>,
     reports: Mutex<Option<mpsc::UnboundedReceiver<Report>>>,
+    /// Responses to the UPF's requests, by its address and the request's
+    /// sequence number, for retransmissions.
+    answered: Mutex<HashMap<(SocketAddr, u32), Answered>>,
 }
+
+/// A response to a request from the UPF: when it was sent, and its octets.
+type Answered = (std::time::Instant, Vec<u8>);
 
 /// What the UPF reported about a session, by the SMF's SEID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +78,8 @@ pub enum Report {
     /// The gNB has no tunnel for the session's downlink (a GTP-U Error
     /// Indication, TS 29.244 §5.2.2.3): its TEID and address.
     ErrorIndication(u64, u32, std::net::Ipv4Addr),
+    /// The UPF restarted or stopped answering: its sessions are gone.
+    UpfLost,
 }
 
 /// Report Type (TS 29.244 §8.2.21): DLDR, USAR and ERIR.
@@ -64,23 +97,52 @@ pub enum N4Error {
     Pfcp(#[from] corus_pfcp::Error),
     #[error("N4 socket: {0}")]
     Io(#[from] std::io::Error),
+    #[error("the UPF does not allocate F-TEIDs (no FTUP) and no N3 address is configured for it (upf.n3)")]
+    NoN3Address,
+    #[error("no N3 TEID left")]
+    NoTeid,
 }
+
+/// How the SMF runs N4, besides its socket and the UPF's address.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The SMF's Node ID and F-SEID address, where the UPF reaches it
+    /// (needed if the socket is bound to the unspecified address).
+    pub address: Option<std::net::Ipv4Addr>,
+    /// How often the UPF gets a Heartbeat Request.
+    pub heartbeat: Duration,
+    /// The UPF's N3 address, for a UPF that does not allocate F-TEIDs.
+    pub upf_n3: Option<std::net::Ipv4Addr>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            address: None,
+            heartbeat: HEARTBEAT,
+            upf_n3: None,
+        }
+    }
+}
+
+/// UP Function Features (TS 29.244 §8.2.25), octet 5: FTUP, the UPF
+/// allocates F-TEIDs (CHOOSE).
+const FTUP: u8 = 0x10;
 
 impl N4 {
     /// Bind the N4 socket and start receiving; then keep an association with
     /// the UPF.
     pub async fn start(bind: SocketAddr, upf: SocketAddr) -> anyhow::Result<Arc<Self>> {
-        N4::start_as(bind, None, upf).await
+        N4::start_as(bind, upf, Options::default()).await
     }
 
-    /// [`N4::start`], with `address` as the SMF's Node ID and F-SEID
-    /// address, where the UPF reaches it (needed if `bind` is the
-    /// unspecified address).
-    pub async fn start_as(
-        bind: SocketAddr,
-        address: Option<std::net::Ipv4Addr>,
-        upf: SocketAddr,
-    ) -> anyhow::Result<Arc<Self>> {
+    /// [`N4::start`], with [`Options`].
+    pub async fn start_as(bind: SocketAddr, upf: SocketAddr, options: Options) -> anyhow::Result<Arc<Self>> {
+        let Options {
+            address,
+            heartbeat,
+            upf_n3,
+        } = options;
         let socket = UdpSocket::bind(bind).await?;
         let local = socket.local_addr()?;
         let node_id = match (address, local.ip()) {
@@ -101,9 +163,17 @@ impl N4 {
             next_sequence: AtomicU32::new(1),
             pending: Mutex::default(),
             associated: watch::channel(false).0,
+            upf_recovery: Mutex::default(),
+            heartbeat,
+            up_features: Mutex::default(),
+            upf_n3,
+            teids: Mutex::new((1, Default::default())),
+            lost: tokio::sync::Notify::new(),
+            release_asked: std::sync::atomic::AtomicBool::new(false),
+            answered: Mutex::default(),
         });
         tokio::spawn(n4.clone().receive());
-        tokio::spawn(n4.clone().associate());
+        tokio::spawn(n4.clone().keep_association());
         tracing::info!(addr = %local, upf = %upf, "SMF serving N4");
         Ok(n4)
     }
@@ -137,15 +207,40 @@ impl N4 {
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    /// Set up the association (TS 29.244 §6.2.6), retrying until the UPF accepts.
-    async fn associate(self: Arc<Self>) {
+    /// Set up the association, keep it with Heartbeats, and set it up again
+    /// when the UPF is lost.
+    async fn keep_association(self: Arc<Self>) {
         loop {
+            self.associate().await;
+            self.heartbeats().await;
+            self.associated.send_replace(false);
+            let _ = self.reports_tx.send(Report::UpfLost);
+            if self.release_asked.swap(false, Ordering::Relaxed) {
+                // The UPF asked for it: release the
+                // association, which removes the sessions left there.
+                match self
+                    .request(m::ASSOCIATION_RELEASE_REQUEST, None, vec![self.node_id.to_ie()])
+                    .await
+                {
+                    Ok(_) => tracing::info!(upf = %self.upf, "PFCP association released"),
+                    Err(e) => tracing::warn!(upf = %self.upf, error = %e, "PFCP association release failed"),
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+
+    /// Set up the association (TS 29.244 §6.2.6), retrying until the UPF
+    /// accepts (unless it set one up itself meanwhile).
+    async fn associate(&self) {
+        while !self.is_associated() {
             let ies = vec![self.node_id.to_ie(), ies::recovery_time_stamp(self.recovery)];
             match self.request(m::ASSOCIATION_SETUP_REQUEST, None, ies).await {
-                Ok(_) => {
+                Ok(response) => {
                     tracing::info!(upf = %self.upf, "PFCP association set up");
+                    self.upf_restarted(recovery_time_stamp(&response));
+                    self.set_up_features(&response);
                     self.associated.send_replace(true);
-                    return;
                 }
                 Err(e) => {
                     tracing::warn!(upf = %self.upf, error = %e, "PFCP association setup failed; retrying");
@@ -153,6 +248,94 @@ impl N4 {
                 }
             }
         }
+    }
+
+    /// Heartbeats (TS 29.244 §6.2.2) until the UPF does not answer, or
+    /// answers with a new Recovery Time Stamp.
+    async fn heartbeats(&self) {
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(self.heartbeat) => {}
+                () = self.lost.notified() => return,
+            }
+            let ies = vec![ies::recovery_time_stamp(self.recovery)];
+            match self.request(m::HEARTBEAT_REQUEST, None, ies).await {
+                Ok(response) => {
+                    if self.upf_restarted(recovery_time_stamp(&response)) {
+                        tracing::warn!(upf = %self.upf, "the UPF restarted; its sessions are gone");
+                        return;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(upf = %self.upf, error = %e, "no Heartbeat Response; the UPF is lost");
+                    return;
+                }
+            }
+        }
+    }
+
+    fn set_up_features(&self, message: &Message) {
+        let features = message
+            .ie(t::UP_FUNCTION_FEATURES)
+            .and_then(|f| f.octets())
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+        *self.up_features.lock().unwrap_or_else(|e| e.into_inner()) = features;
+    }
+
+    /// Whether the UPF allocates F-TEIDs itself (FTUP).
+    pub fn upf_allocates_teids(&self) -> bool {
+        self.up_features
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first()
+            .is_some_and(|o| o & FTUP != 0)
+    }
+
+    /// An N3 F-TEID for a new PDR: CHOOSE (with `choose_id`, so that PDRs
+    /// can share it) if the UPF allocates them, else one the SMF allocates
+    /// on the UPF's configured N3 address (TS 29.244 §5.5.3).
+    pub fn n3_f_teid(&self, choose_id: Option<u8>) -> Result<ies::FTeid, N4Error> {
+        if self.upf_allocates_teids() {
+            return Ok(ies::FTeid::Choose {
+                ipv4: true,
+                ipv6: false,
+                choose_id,
+            });
+        }
+        let address = self.upf_n3.ok_or(N4Error::NoN3Address)?;
+        let mut teids = self.teids.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, used) = &mut *teids;
+        let start = *next;
+        loop {
+            let teid = *next;
+            *next = next.checked_add(1).unwrap_or(1);
+            if teid != 0 && used.insert(teid) {
+                return Ok(ies::FTeid::Assigned {
+                    teid,
+                    ipv4: Some(address),
+                    ipv6: None,
+                });
+            }
+            if *next == start {
+                return Err(N4Error::NoTeid);
+            }
+        }
+    }
+
+    /// Free an N3 TEID the SMF allocated (no-op for the UPF's own).
+    pub fn release_teid(&self, teid: u32) {
+        self.teids.lock().unwrap_or_else(|e| e.into_inner()).1.remove(&teid);
+    }
+
+    /// Remember the UPF's Recovery Time Stamp: whether it differs from the
+    /// one known (the UPF restarted).
+    fn upf_restarted(&self, stamp: Option<u32>) -> bool {
+        let Some(stamp) = stamp else { return false };
+        let mut known = self.upf_recovery.lock().unwrap_or_else(|e| e.into_inner());
+        let restarted = known.is_some_and(|k| k != stamp);
+        *known = Some(stamp);
+        restarted
     }
 
     /// Send a request and return the response, which must be accepted.
@@ -200,6 +383,20 @@ impl N4 {
             };
             let message = match Message::decode(&buf[..n]) {
                 Ok((message, _)) => message,
+                Err(corus_pfcp::Error::Version(v)) => {
+                    // Version Not Supported Response (TS 29.244 §7.4.4.7),
+                    // with the sequence number where version 1 has it.
+                    tracing::warn!(%from, version = v, "PFCP version not supported");
+                    let at = if buf[0] & 0x01 != 0 { 12 } else { 4 };
+                    if let Some(s) = buf[..n].get(at..at + 3) {
+                        let sequence = u32::from_be_bytes([0, s[0], s[1], s[2]]);
+                        let response = Message::new(m::VERSION_NOT_SUPPORTED_RESPONSE, None, sequence, vec![]);
+                        if let Ok(octets) = response.encode() {
+                            let _ = self.socket.send_to(&octets, from).await;
+                        }
+                    }
+                    continue;
+                }
                 Err(e) => {
                     tracing::warn!(%from, error = %e, "undecodable PFCP message");
                     continue;
@@ -219,16 +416,40 @@ impl N4 {
     }
 
     /// Requests from the UPF: heartbeats, and association setup after a UPF restart.
+    /// A retransmitted request gets the response the first one got, and is
+    /// not acted on again (TS 29.244 §6.4).
     async fn answer(&self, request: &Message, from: SocketAddr) {
         let sequence = request.header.sequence_number;
+        let earlier = {
+            let mut answered = self.answered.lock().unwrap_or_else(|e| e.into_inner());
+            answered.retain(|_, (at, _)| at.elapsed() < ANSWERED_FOR);
+            answered.get(&(from, sequence)).map(|(_, octets)| octets.clone())
+        };
+        if let Some(octets) = earlier {
+            tracing::debug!(%from, sequence, "retransmitted PFCP request; answered again");
+            let _ = self.socket.send_to(&octets, from).await;
+            return;
+        }
         let response = match request.message_type() {
-            m::HEARTBEAT_REQUEST => Message::new(
-                m::HEARTBEAT_RESPONSE,
-                None,
-                sequence,
-                vec![ies::recovery_time_stamp(self.recovery)],
-            ),
+            m::HEARTBEAT_REQUEST => {
+                if self.upf_restarted(recovery_time_stamp(request)) {
+                    tracing::warn!(upf = %from, "the UPF restarted (its Heartbeat says); its sessions are gone");
+                    self.lost.notify_one();
+                }
+                Message::new(
+                    m::HEARTBEAT_RESPONSE,
+                    None,
+                    sequence,
+                    vec![ies::recovery_time_stamp(self.recovery)],
+                )
+            }
             m::ASSOCIATION_SETUP_REQUEST => {
+                // From a UPF that restarted: its sessions are gone.
+                if self.upf_restarted(recovery_time_stamp(request)) {
+                    tracing::warn!(upf = %from, "the UPF restarted and set up the association again; its sessions are gone");
+                    let _ = self.reports_tx.send(Report::UpfLost);
+                }
+                self.set_up_features(request);
                 self.associated.send_replace(true);
                 Message::new(
                     m::ASSOCIATION_SETUP_RESPONSE,
@@ -294,17 +515,376 @@ impl N4 {
                     vec![ies::cause(result)],
                 )
             }
+            // TS 29.244 §6.2.7: accepted; with SARR the UPF asks for the
+            // association to be released (it is about to go away).
+            m::ASSOCIATION_UPDATE_REQUEST => {
+                let sarr = request
+                    .ie(t::ASSOCIATION_RELEASE_REQUEST)
+                    .and_then(|i| i.octets())
+                    .and_then(|o| o.first().copied())
+                    .is_some_and(|f| f & 0x01 != 0);
+                if sarr && self.is_associated() {
+                    tracing::warn!(upf = %from, "the UPF asks for the PFCP association to be released; releasing its sessions");
+                    self.release_asked.store(true, Ordering::Relaxed);
+                    self.lost.notify_one();
+                }
+                Message::new(
+                    m::ASSOCIATION_UPDATE_RESPONSE,
+                    None,
+                    sequence,
+                    vec![self.node_id.to_ie(), ies::cause(cause::REQUEST_ACCEPTED)],
+                )
+            }
+            // TS 29.244 §6.2.8: the UPF releases the association, and with
+            // it the sessions.
+            m::ASSOCIATION_RELEASE_REQUEST => {
+                if self.is_associated() {
+                    tracing::warn!(upf = %from, "the UPF released the PFCP association; its sessions are gone");
+                    self.lost.notify_one();
+                }
+                Message::new(
+                    m::ASSOCIATION_RELEASE_RESPONSE,
+                    None,
+                    sequence,
+                    vec![self.node_id.to_ie(), ies::cause(cause::REQUEST_ACCEPTED)],
+                )
+            }
+            // Node Report: user plane path failure and recovery are
+            // logged; sessions go on (the gNB or the UPF may recover).
+            m::NODE_REPORT_REQUEST => {
+                for (what, report) in [
+                    ("failure", t::USER_PLANE_PATH_FAILURE_REPORT),
+                    ("recovery", t::USER_PLANE_PATH_RECOVERY_REPORT),
+                ] {
+                    for peer in request.all(report).flat_map(|r| r.all(t::REMOTE_GTP_U_PEER)) {
+                        tracing::warn!(upf = %from, peer = ?peer.octets(), "user plane path {what}");
+                    }
+                }
+                Message::new(
+                    m::NODE_REPORT_RESPONSE,
+                    None,
+                    sequence,
+                    vec![self.node_id.to_ie(), ies::cause(cause::REQUEST_ACCEPTED)],
+                )
+            }
+            // Session Set Deletion is by FQ-CSID: the SMF gives none, so no session
+            // is in a set the UPF can name.
+            m::SESSION_SET_DELETION_REQUEST => Message::new(
+                m::SESSION_SET_DELETION_RESPONSE,
+                None,
+                sequence,
+                vec![self.node_id.to_ie(), ies::cause(cause::REQUEST_ACCEPTED)],
+            ),
+            // Unknown and unexpected requests are discarded.
             other => {
                 tracing::debug!(%from, message_type = other, "PFCP request not handled");
                 return;
             }
         };
         if let Ok(octets) = response.encode() {
+            self.answered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((from, sequence), (std::time::Instant::now(), octets.clone()));
             let _ = self.socket.send_to(&octets, from).await;
         }
     }
 
     pub fn node_id(&self) -> &NodeId {
         &self.node_id
+    }
+}
+
+/// How often the UPF gets a Heartbeat Request, by default.
+pub const HEARTBEAT: Duration = Duration::from_secs(10);
+
+fn recovery_time_stamp(message: &Message) -> Option<u32> {
+    let stamp = ies::read_uint(message.ie(t::RECOVERY_TIME_STAMP)?).ok()?;
+    u32::try_from(stamp).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage_report(seid: u64, sequence: u32) -> Vec<u8> {
+        let report = Ie::grouped(
+            t::USAGE_REPORT_80,
+            vec![
+                ies::urr_id(1),
+                ies::ur_seqn(0),
+                ies::usage_report_trigger(ies::report_trigger::PERIO),
+                ies::VolumeMeasurement {
+                    uplink_octets: 100,
+                    downlink_octets: 200,
+                    uplink_packets: 1,
+                    downlink_packets: 2,
+                }
+                .to_ie(),
+            ],
+        );
+        Message::new(
+            m::SESSION_REPORT_REQUEST,
+            Some(seid),
+            sequence,
+            vec![Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_USAR]), report],
+        )
+        .encode()
+        .unwrap()
+    }
+
+    /// A Session Report Request sent again (its response was lost) is
+    /// answered again but reported once; a new one is reported.
+    #[tokio::test]
+    async fn retransmitted_reports_count_once() {
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let n4 = N4::start("127.0.0.1:0".parse().unwrap(), upf.local_addr().unwrap())
+            .await
+            .unwrap();
+        n4.set_remote_seid(7, Some(0x99));
+        let mut reports = n4.take_reports().unwrap();
+        let smf = n4.local_addr().unwrap();
+        let mut buf = vec![0u8; 2048];
+        let mut response = async |sequence| loop {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), upf.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (message, _) = Message::decode(&buf[..n]).unwrap();
+            // The SMF's Association Setup Requests are not answered here.
+            if message.message_type() == m::SESSION_REPORT_RESPONSE {
+                assert_eq!(message.header.sequence_number, sequence);
+                assert_eq!(message.header.seid, Some(0x99));
+                return;
+            }
+        };
+        for _ in 0..2 {
+            upf.send_to(&usage_report(7, 0x42), smf).await.unwrap();
+            response(0x42).await;
+        }
+        upf.send_to(&usage_report(7, 0x43), smf).await.unwrap();
+        response(0x43).await;
+        let mut got = Vec::new();
+        while let Ok(r) = reports.try_recv() {
+            got.push(r);
+        }
+        assert_eq!(got.len(), 2, "{got:?}");
+    }
+
+    /// Without FTUP, the SMF allocates N3 TEIDs on the UPF's N3 address,
+    /// none twice while in use; with it, the UPF chooses.
+    #[tokio::test]
+    async fn n3_f_teids_by_up_function_features() {
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (n4, _) = associated(&upf).await;
+        assert!(!n4.upf_allocates_teids());
+        let n3 = Some(std::net::Ipv4Addr::new(10, 0, 0, 2));
+        let a = n4.n3_f_teid(Some(1)).unwrap();
+        let b = n4.n3_f_teid(Some(1)).unwrap();
+        assert_eq!(
+            a,
+            ies::FTeid::Assigned {
+                teid: 1,
+                ipv4: n3,
+                ipv6: None
+            }
+        );
+        assert_eq!(
+            b,
+            ies::FTeid::Assigned {
+                teid: 2,
+                ipv4: n3,
+                ipv6: None
+            }
+        );
+
+        let ftup = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let n4 = N4::start("127.0.0.1:0".parse().unwrap(), ftup.local_addr().unwrap())
+            .await
+            .unwrap();
+        answer_setup_with(&ftup, Some(&[FTUP, 0])).await;
+        assert!(n4.wait_associated(Duration::from_secs(2)).await);
+        assert!(n4.upf_allocates_teids());
+        assert!(matches!(
+            n4.n3_f_teid(Some(1)).unwrap(),
+            ies::FTeid::Choose { choose_id: Some(1), .. }
+        ));
+    }
+
+    /// Without FTUP and without the UPF's N3 address, no F-TEID.
+    #[tokio::test]
+    async fn no_ftup_needs_the_n3_address() {
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let n4 = N4::start("127.0.0.1:0".parse().unwrap(), upf.local_addr().unwrap())
+            .await
+            .unwrap();
+        answer_setup(&upf).await;
+        assert!(n4.wait_associated(Duration::from_secs(2)).await);
+        assert!(matches!(n4.n3_f_teid(None), Err(N4Error::NoN3Address)));
+    }
+
+    /// A UPF socket the SMF is associated with: the SMF's address.
+    async fn associated(upf: &UdpSocket) -> (Arc<N4>, SocketAddr) {
+        let n4 = N4::start_as(
+            "127.0.0.1:0".parse().unwrap(),
+            upf.local_addr().unwrap(),
+            Options {
+                heartbeat: Duration::from_secs(60),
+                upf_n3: Some(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+                ..Options::default()
+            },
+        )
+        .await
+        .unwrap();
+        answer_setup(upf).await;
+        assert!(n4.wait_associated(Duration::from_secs(2)).await);
+        let smf = n4.local_addr().unwrap();
+        (n4, smf)
+    }
+
+    /// Answer the SMF's next Association Setup Request.
+    async fn answer_setup(upf: &UdpSocket) {
+        answer_setup_with(upf, None).await;
+    }
+
+    /// Answer the SMF's next Association Setup Request, with UP Function
+    /// Features if given.
+    async fn answer_setup_with(upf: &UdpSocket, features: Option<&[u8]>) {
+        let mut buf = vec![0u8; 2048];
+        loop {
+            let (n, from) = upf.recv_from(&mut buf).await.unwrap();
+            let (request, _) = Message::decode(&buf[..n]).unwrap();
+            if request.message_type() == m::ASSOCIATION_SETUP_REQUEST {
+                let response = Message::new(
+                    m::ASSOCIATION_SETUP_RESPONSE,
+                    None,
+                    request.header.sequence_number,
+                    vec![
+                        NodeId::Ipv4(std::net::Ipv4Addr::LOCALHOST).to_ie(),
+                        ies::cause(cause::REQUEST_ACCEPTED),
+                        ies::recovery_time_stamp(1),
+                    ]
+                    .into_iter()
+                    .chain(features.map(|f| Ie::new(t::UP_FUNCTION_FEATURES, f.to_vec())))
+                    .collect(),
+                );
+                upf.send_to(&response.encode().unwrap(), from).await.unwrap();
+                return;
+            }
+        }
+    }
+
+    /// Send a request to the SMF and return its response.
+    async fn ask(upf: &UdpSocket, smf: SocketAddr, message_type: u8, sequence: u32, ies: Vec<Ie>) -> Message {
+        let request = Message::new(message_type, None, sequence, ies);
+        upf.send_to(&request.encode().unwrap(), smf).await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        loop {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), upf.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (message, _) = Message::decode(&buf[..n]).unwrap();
+            if message.header.sequence_number == sequence && !corus_pfcp::is_request(message.message_type()) {
+                return message;
+            }
+        }
+    }
+
+    fn accepted(message: &Message) -> bool {
+        message.ie(t::CAUSE).and_then(|c| c.octets()) == Some(&[cause::REQUEST_ACCEPTED][..])
+    }
+
+    /// Association Update, Node Report and Session Set Deletion are
+    /// answered; the association stays.
+    #[tokio::test]
+    async fn node_requests_are_answered() {
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (n4, smf) = associated(&upf).await;
+        let node = NodeId::Ipv4(std::net::Ipv4Addr::LOCALHOST).to_ie();
+        let r = ask(&upf, smf, m::ASSOCIATION_UPDATE_REQUEST, 1, vec![node.clone()]).await;
+        assert_eq!(r.message_type(), m::ASSOCIATION_UPDATE_RESPONSE);
+        assert!(accepted(&r) && r.ie(t::NODE_ID).is_some());
+        let failure = Ie::grouped(
+            t::USER_PLANE_PATH_FAILURE_REPORT,
+            vec![Ie::new(t::REMOTE_GTP_U_PEER, vec![0x02, 10, 0, 0, 9])],
+        );
+        let r = ask(
+            &upf,
+            smf,
+            m::NODE_REPORT_REQUEST,
+            2,
+            vec![node.clone(), Ie::new(t::NODE_REPORT_TYPE, vec![0x01]), failure],
+        )
+        .await;
+        assert_eq!(r.message_type(), m::NODE_REPORT_RESPONSE);
+        assert!(accepted(&r));
+        let r = ask(&upf, smf, m::SESSION_SET_DELETION_REQUEST, 3, vec![node]).await;
+        assert_eq!(r.message_type(), m::SESSION_SET_DELETION_RESPONSE);
+        assert!(accepted(&r));
+        assert!(n4.is_associated());
+    }
+
+    /// A message of another PFCP version gets Version Not Supported.
+    #[tokio::test]
+    async fn other_versions_are_not_supported() {
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (_n4, smf) = associated(&upf).await;
+        let mut octets = Message::new(m::HEARTBEAT_REQUEST, None, 0x0a0b0c, vec![ies::recovery_time_stamp(1)])
+            .encode()
+            .unwrap();
+        octets[0] = (octets[0] & 0x1f) | 2 << 5;
+        upf.send_to(&octets, smf).await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), upf.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (r, _) = Message::decode(&buf[..n]).unwrap();
+        assert_eq!(r.message_type(), m::VERSION_NOT_SUPPORTED_RESPONSE);
+        assert_eq!(r.header.sequence_number, 0x0a0b0c);
+    }
+
+    /// The UPF releases the association: its sessions are reported lost
+    /// and the SMF sets up a new association.
+    #[tokio::test]
+    async fn association_released_by_the_upf() {
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (n4, smf) = associated(&upf).await;
+        let mut reports = n4.take_reports().unwrap();
+        let node = NodeId::Ipv4(std::net::Ipv4Addr::LOCALHOST).to_ie();
+        let r = ask(&upf, smf, m::ASSOCIATION_RELEASE_REQUEST, 1, vec![node]).await;
+        assert_eq!(r.message_type(), m::ASSOCIATION_RELEASE_RESPONSE);
+        assert!(accepted(&r));
+        let lost = tokio::time::timeout(Duration::from_secs(2), reports.recv())
+            .await
+            .unwrap();
+        assert_eq!(lost, Some(Report::UpfLost));
+        answer_setup(&upf).await;
+        assert!(n4.wait_associated(Duration::from_secs(2)).await);
+    }
+
+    /// With SARR in an Association Update, the SMF releases the
+    /// association itself.
+    #[tokio::test]
+    async fn association_release_asked_by_the_upf() {
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (n4, smf) = associated(&upf).await;
+        let mut reports = n4.take_reports().unwrap();
+        let node = NodeId::Ipv4(std::net::Ipv4Addr::LOCALHOST).to_ie();
+        let sarr = Ie::new(t::ASSOCIATION_RELEASE_REQUEST, vec![0x01]);
+        let r = ask(&upf, smf, m::ASSOCIATION_UPDATE_REQUEST, 1, vec![node, sarr]).await;
+        assert!(accepted(&r));
+        let lost = tokio::time::timeout(Duration::from_secs(2), reports.recv())
+            .await
+            .unwrap();
+        assert_eq!(lost, Some(Report::UpfLost));
+        let mut buf = vec![0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), upf.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (release, _) = Message::decode(&buf[..n]).unwrap();
+        assert_eq!(release.message_type(), m::ASSOCIATION_RELEASE_REQUEST);
     }
 }

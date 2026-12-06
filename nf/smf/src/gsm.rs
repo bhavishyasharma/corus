@@ -10,10 +10,13 @@ pub mod cause {
     pub const INSUFFICIENT_RESOURCES: u8 = 26;
     pub const MISSING_OR_UNKNOWN_DNN: u8 = 27;
     pub const UNKNOWN_PDU_SESSION_TYPE: u8 = 28;
+    pub const REQUEST_REJECTED_UNSPECIFIED: u8 = 31;
     pub const REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED: u8 = 33;
     pub const REGULAR_DEACTIVATION: u8 = 36;
     pub const NETWORK_FAILURE: u8 = 38;
+    pub const REACTIVATION_REQUESTED: u8 = 39;
     pub const PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED: u8 = 50;
+    pub const MISSING_OR_UNKNOWN_DNN_IN_A_SLICE: u8 = 70;
     pub const PROTOCOL_ERROR: u8 = 111;
 }
 

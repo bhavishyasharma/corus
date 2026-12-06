@@ -19,6 +19,7 @@ pub mod pdu_session;
 pub mod policy;
 pub mod pool;
 pub mod qos;
+pub mod security;
 pub mod session;
 pub mod subscription;
 
@@ -46,12 +47,13 @@ pub const SERVICES: &[Service] = &[Service {
     api_full_version: "1.4.2",
 }];
 
-/// A data network with its address pool.
+/// A data network in a slice, with its address pool (shared by the DNN's
+/// entries in other slices with the same pool).
 #[derive(Debug)]
 pub struct Dnn {
     pub config: DnnConfig,
     pub s_nssai: SNssai,
-    pub pool: Pool,
+    pub pool: Arc<Pool>,
 }
 
 /// The SMF's shared state.
@@ -69,13 +71,17 @@ pub struct Smf {
 }
 
 impl Smf {
-    /// The requested DNN if served (DNNs compare case-insensitively), else
-    /// the first configured one when none was requested.
-    fn dnn(&self, requested: Option<&str>) -> Option<&Dnn> {
-        match requested {
-            Some(name) => self.dnns.iter().find(|d| d.config.dnn.eq_ignore_ascii_case(name)),
-            None => self.dnns.first(),
-        }
+    /// The DNN `name` as served in `slice` (DNNs compare
+    /// case-insensitively).
+    fn dnn(&self, name: &str, slice: &SNssai) -> Option<&Dnn> {
+        self.dnns
+            .iter()
+            .find(|d| d.config.dnn.eq_ignore_ascii_case(name) && d.s_nssai == *slice)
+    }
+
+    /// Whether the DNN `name` is served in any slice.
+    fn serves_dnn(&self, name: &str) -> bool {
+        self.dnns.iter().any(|d| d.config.dnn.eq_ignore_ascii_case(name))
     }
 
     fn next_seid(&self) -> u64 {
@@ -110,6 +116,7 @@ pub struct Serving {
 /// Start N4 and the NRF registration on an already bound SBI listener.
 pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc<Smf>, Serving)> {
     let local = listener.local_addr()?;
+    let mut pools: HashMap<String, Arc<Pool>> = HashMap::new();
     let dnns = config
         .dnns
         .iter()
@@ -126,12 +133,28 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
             Ok(Dnn {
                 config: d.clone(),
                 s_nssai: SNssai::new(d.sst, sd),
-                pool: Pool::parse(&d.pool)?,
+                pool: match pools.get(&d.pool) {
+                    Some(p) => p.clone(),
+                    None => {
+                        let p = Arc::new(Pool::parse(&d.pool)?);
+                        pools.insert(d.pool.clone(), p.clone());
+                        p
+                    }
+                },
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     anyhow::ensure!(!dnns.is_empty(), "configure at least one DNN");
-    let n4 = N4::start_as(config.n4.bind, config.n4.address, config.upf.n4).await?;
+    let n4 = N4::start_as(
+        config.n4.bind,
+        config.upf.n4,
+        n4::Options {
+            address: config.n4.address,
+            heartbeat: std::time::Duration::from_secs(config.n4.heartbeat_interval.max(1).into()),
+            upf_n3: config.upf.n3,
+        },
+    )
+    .await?;
     let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let nf_instance_id = config
@@ -171,11 +194,11 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                         smf.add_usage(seid, &usage);
                         tokio::spawn(smf.usage_charged(seid, usage, exhausted));
                     }
+                    n4::Report::UpfLost => {
+                        tokio::spawn(smf.upf_lost());
+                    }
                     n4::Report::ErrorIndication(seid, teid, gnb) => {
-                        // The SMF should restore or release the user plane
-                        // (TS 23.527); for now it is only logged
-                        // (docs/UPF-COMPLIANCE.md, G4).
-                        tracing::warn!(seid, teid, %gnb, "the gNB has no tunnel for the session's downlink");
+                        tokio::spawn(async move { smf.error_indication(seid, (gnb, teid)).await });
                     }
                 }
             }

@@ -13,7 +13,8 @@ item when it lands, with the commit.
   UDP Port extension header, rate limited (§7.3.1, §5.2.2.1).
 - [x] **G3** Error Indication from a gNB: report it to the SMF (Report Type
   ERIR, Error Indication Report with the Remote F-TEID; TS 29.244 §7.5.8).
-- [ ] **G4** The SMF acts on an ERIR (TS 23.527): it only logs it now.
+- [x] **G4** The SMF acts on an ERIR (TS 23.527): see
+  [SMF-COMPLIANCE.md](SMF-COMPLIANCE.md) C12.
 - [x] **G5** End Marker on an indirect forwarding tunnel is relayed to the
   target gNB.
 

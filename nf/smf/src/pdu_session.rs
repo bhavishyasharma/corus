@@ -61,12 +61,15 @@ async fn create(
         SbiError::new(Cause::InvalidMsgFormat, format!("n1SmMsg: {e}")).with_invalid_param("/n1SmMsg", "not 5GSM")
     })?;
     let (psi, pti) = (request.pdu_session_id, request.pti);
-    if !matches!(request.body, GsmBody::EstablishmentRequest { .. }) {
+    let GsmBody::EstablishmentRequest {
+        integrity_protection_max_data_rate,
+    } = request.body
+    else {
         return Err(SbiError::new(
             Cause::MandatoryIeIncorrect,
             "n1SmMsg is not a PDU session establishment request",
         ));
-    }
+    };
     let supi =
         data.supi.as_ref().map(|s| s.to_string()).ok_or_else(|| {
             SbiError::new(Cause::MandatoryIeMissing, "no SUPI").with_invalid_param("/supi", "missing")
@@ -74,23 +77,64 @@ async fn create(
     let amf_instance_id = data.serving_nf_id.to_string();
     let dnn_name = data.dnn.as_ref().map(|d| d.to_string());
 
-    // The DNN: the requested one if served, or the first configured.
-    let Some(dnn) = smf.dnn(dnn_name.as_deref()) else {
-        tracing::warn!(%supi, dnn = ?dnn_name, "unknown DNN");
-        return Ok(create_error(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED"));
+    // An existing SM context for the SUPI and PDU session ID is stale (the
+    // UE asks for the session anew): release it locally first (TS 23.502
+    // §4.3.2.2.1 step 3).
+    let stale: Vec<String> = smf
+        .contexts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, c)| c.supi == supi && c.pdu_session_id == psi)
+        .map(|(r, _)| r.clone())
+        .collect();
+    for reference in stale {
+        tracing::info!(%supi, psi, "a new establishment for the PDU session; the old SM context is released");
+        smf.remove(&reference, false).await;
+    }
+    // The slice the AMF chose; without one, the DNN's first.
+    let requested_slice = serde_json::to_value(&data.s_nssai).ok().and_then(|v| {
+        let sst = u8::try_from(v["sst"].as_u64()?).ok()?;
+        let sd = match v["sd"].as_str() {
+            Some(sd) => Some(hex::decode(sd).ok()?.try_into().ok()?),
+            None => None,
+        };
+        Some(SNssai::new(sst, sd))
+    });
+    // The DNN: the requested one, or the UE's default in the slice (the AMF
+    // normally gives it, TS 23.502 §4.3.2.2.1 step 2).
+    let dnn_name = match (dnn_name, requested_slice) {
+        (Some(name), _) => name,
+        (None, Some(slice)) => match smf.default_dnn(&supi, &slice).await {
+            Ok(Some(name)) => name,
+            Ok(None) | Err(_) => {
+                tracing::warn!(%supi, "no DNN requested and no default DNN");
+                return Ok(create_error(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED"));
+            }
+        },
+        (None, None) => {
+            tracing::warn!(%supi, "no DNN and no slice requested");
+            return Ok(create_error(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED"));
+        }
     };
-    // The slice the AMF chose, or the DNN's.
-    let s_nssai = serde_json::to_value(&data.s_nssai)
-        .ok()
-        .and_then(|v| {
-            let sst = u8::try_from(v["sst"].as_u64()?).ok()?;
-            let sd = match v["sd"].as_str() {
-                Some(sd) => Some(hex::decode(sd).ok()?.try_into().ok()?),
-                None => None,
-            };
-            Some(SNssai::new(sst, sd))
-        })
-        .unwrap_or(dnn.s_nssai);
+    let s_nssai = requested_slice.or_else(|| {
+        smf.dnns
+            .iter()
+            .find(|d| d.config.dnn.eq_ignore_ascii_case(&dnn_name))
+            .map(|d| d.s_nssai)
+    });
+    // Served only in the slices it is configured for.
+    let Some(dnn) = s_nssai.and_then(|s| smf.dnn(&dnn_name, &s)) else {
+        let in_another_slice = smf.serves_dnn(&dnn_name);
+        tracing::warn!(%supi, dnn = %dnn_name, slice = ?s_nssai, in_another_slice, "DNN not served in the slice");
+        let gsm_cause = if in_another_slice {
+            cause::MISSING_OR_UNKNOWN_DNN_IN_A_SLICE
+        } else {
+            cause::MISSING_OR_UNKNOWN_DNN
+        };
+        return Ok(create_error(psi, pti, gsm_cause, "DNN_DENIED"));
+    };
+    let s_nssai = dnn.s_nssai;
     // The UE must be subscribed to the DNN in the slice (TS 23.502 §4.3.2.2.1).
     let subscribed = match smf.session_policy(&supi, &s_nssai, &dnn.config).await {
         Ok(Some(policy)) => Some(policy),
@@ -103,10 +147,28 @@ async fn create(
                 "DNN_DENIED",
             ));
         }
-        Err(e) => {
+        Err(e) if dnn.config.local_subscription => {
             tracing::warn!(%supi, error = %e, "no session subscription data; using the DNN's configuration");
             None
         }
+        Err(e) => {
+            tracing::warn!(%supi, error = %e, "no session subscription data; session rejected");
+            return Ok(create_error(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
+        }
+    };
+    // The user plane security policy, which the UE must be able to meet
+    // (TS 23.501 §5.10.3).
+    let wanted = subscribed
+        .and_then(|p| p.up_security)
+        .unwrap_or((dnn.config.up_integrity, dnn.config.up_confidentiality));
+    let Some(up_security) = crate::security::UpSecurity::for_ue(wanted, integrity_protection_max_data_rate) else {
+        tracing::warn!(%supi, "user plane integrity protection required, and the UE cannot");
+        return Ok(create_error(
+            psi,
+            pti,
+            cause::REQUEST_REJECTED_UNSPECIFIED,
+            "SUBSCRIPTION_DENIED",
+        ));
     };
     // The UE's address (step 8), which the PCF learns too.
     let Some(ue_ipv4) = dnn.pool.allocate() else {
@@ -149,13 +211,14 @@ async fn create(
         s_nssai,
         ue_ipv4,
         amf_instance_id,
+        status_uri: data.sm_context_status_uri.to_string(),
         local_seid,
         upf_seid: 0,
         upf_n3: (std::net::Ipv4Addr::UNSPECIFIED, 0),
         gnb_n3: None,
         handover_target: None,
         direct_forwarding: false,
-        indirect_forwarding: false,
+        indirect_forwarding: None,
         sm_policy,
         charging: None,
         policy,
@@ -163,6 +226,8 @@ async fn create(
         policy_at_ue: policy,
         qos: qos.clone(),
         usage: Default::default(),
+        up_security,
+        upf_lost: false,
     };
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut volume_quota = None;
@@ -280,7 +345,25 @@ async fn update(
     Path(reference): Path<String>,
     Multipart { json: data, parts }: Multipart<SmContextUpdateData>,
 ) -> Result<Response, SbiError> {
-    let context = smf.context(&reference)?;
+    let mut context = smf.context(&reference)?;
+    // Another AMF serves the UE now (TS 29.502 §5.2.2.3.1, as after an AMF
+    // change): N1N2 transfers and status notifications go to it.
+    let new_amf = data.serving_nf_id.as_ref().map(ToString::to_string);
+    let new_status_uri = data.sm_context_status_uri.as_ref().map(ToString::to_string);
+    if new_amf.is_some() || new_status_uri.is_some() {
+        smf.with_context(&reference, |c| {
+            if let Some(amf) = &new_amf
+                && *amf != c.amf_instance_id
+            {
+                tracing::info!(supi = %c.supi, psi = c.pdu_session_id, amf = %amf, "the UE has a new AMF");
+                c.amf_instance_id = amf.clone();
+            }
+            if let Some(uri) = &new_status_uri {
+                c.status_uri = uri.clone();
+            }
+        });
+        context = smf.context(&reference)?;
+    }
     let part = |r: Option<&corus_sbi_models::RefToBinaryData>| {
         r.and_then(|r| parts.iter().find(|p| p.content_id == r.content_id))
     };
@@ -355,7 +438,7 @@ async fn update(
             }
             info_type::PDU_RES_SETUP_FAIL => {
                 tracing::warn!(supi = %context.supi, "the gNB could not set up the PDU session");
-                smf.remove(&reference).await;
+                smf.remove(&reference, true).await;
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             info_type::PDU_RES_REL_RSP => return Ok(StatusCode::NO_CONTENT.into_response()),
@@ -414,8 +497,8 @@ async fn update(
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             GsmBody::ReleaseComplete => {
-                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session released by the UE");
-                smf.remove(&reference).await;
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session released");
+                smf.remove(&reference, true).await;
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             _ => {
@@ -615,7 +698,11 @@ impl Smf {
             Ok(()) => tracing::info!(reference, "indirect data forwarding removed"),
             Err(e) => tracing::warn!(reference, error = %e, "removing indirect data forwarding failed"),
         }
-        self.with_context(reference, |c| c.indirect_forwarding = false);
+        let mut relay = None;
+        self.with_context(reference, |c| relay = c.indirect_forwarding.take());
+        if let Some(teid) = relay {
+            self.n4.release_teid(teid);
+        }
     }
 
     /// N2 handover without a UPF change (TS 23.502 §4.9.1.3): the session's
@@ -660,7 +747,7 @@ impl Smf {
                     Some((tunnel, flows)) => {
                         match session::create_forwarding(&self.n4, context.upf_seid, *tunnel).await {
                             Ok(relay) => {
-                                self.with_context(reference, |c| c.indirect_forwarding = true);
+                                self.with_context(reference, |c| c.indirect_forwarding = Some(relay.1));
                                 Some((relay, flows.as_slice()))
                             }
                             Err(e) => {
@@ -693,7 +780,7 @@ impl Smf {
                     SbiError::new(Cause::MandatoryIeIncorrect, "no handover prepared for the session")
                 })?;
                 self.switch_downlink(reference, context, target).await?;
-                if context.indirect_forwarding {
+                if context.indirect_forwarding.is_some() {
                     // The source may still be forwarding: the relay goes a
                     // little later (TS 23.502 §4.9.1.3.3).
                     let smf = self.clone();
@@ -708,7 +795,7 @@ impl Smf {
             }
             HoStateKnown::Cancelled => {
                 self.with_context(reference, |c| c.handover_target = None);
-                if context.indirect_forwarding {
+                if context.indirect_forwarding.is_some() {
                     self.end_forwarding(reference, context.upf_seid).await;
                 }
                 tracing::info!(%supi, psi, "handover cancelled");
@@ -724,7 +811,7 @@ impl Smf {
 async fn release(State(smf): State<Arc<Smf>>, Path(reference): Path<String>) -> Result<StatusCode, SbiError> {
     let context = smf.context(&reference)?;
     tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session released by the AMF");
-    smf.remove(&reference).await;
+    smf.remove(&reference, false).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -744,8 +831,10 @@ impl Smf {
     }
 
     /// Delete the PFCP session, free the address and forget the context.
-    /// (The N4 side forgets the UPF's SEID with it.)
-    async fn remove(&self, reference: &str) {
+    /// (The N4 side forgets the UPF's SEID with it.) With `tell_amf` (the
+    /// SMF released it, not the AMF), the AMF is notified (TS 29.502
+    /// §5.2.2.5).
+    async fn remove(&self, reference: &str, tell_amf: bool) {
         let Some(context) = self
             .contexts
             .lock()
@@ -755,7 +844,11 @@ impl Smf {
             return;
         };
         self.n4.set_remote_seid(context.local_seid, None);
-        let last = session::delete(&self.n4, context.upf_seid).await;
+        let last = if context.upf_lost {
+            Ok(None)
+        } else {
+            session::delete(&self.n4, context.upf_seid).await
+        };
         if let Some(charging) = &context.charging {
             let unreported = last.as_ref().ok().cloned().flatten().unwrap_or_default();
             self.close_charging(&context, charging, &unreported).await;
@@ -775,11 +868,33 @@ impl Smf {
             }
             Err(e) => tracing::warn!(supi = %context.supi, error = %e, "PFCP session deletion failed"),
         }
-        if let Some(dnn) = self.dnn(Some(&context.dnn)) {
+        if let Some(dnn) = self.dnn(&context.dnn, &context.s_nssai) {
             dnn.pool.release(context.ue_ipv4);
+        }
+        self.n4.release_teid(context.upf_n3.1);
+        if let Some(teid) = context.indirect_forwarding {
+            self.n4.release_teid(teid);
         }
         if let Some(uri) = &context.sm_policy {
             self.delete_sm_policy(uri).await;
+        }
+        if tell_amf {
+            self.notify_released(&context).await;
+        }
+    }
+
+    /// Nsmf_PDUSession_SMContextStatusNotify (TS 29.502 §5.2.2.5): the SM
+    /// context is released.
+    async fn notify_released(&self, context: &SmContext) {
+        if context.status_uri.is_empty() {
+            return;
+        }
+        let body = json!({ "statusInfo": { "resourceStatus": "RELEASED" } });
+        match self.client.post::<_, Value>(&context.status_uri, &body).await {
+            Ok(_) => {
+                tracing::debug!(supi = %context.supi, psi = context.pdu_session_id, "the AMF knows the SM context is released")
+            }
+            Err(e) => tracing::warn!(supi = %context.supi, error = %e, "SM context status notification failed"),
         }
     }
 
@@ -825,29 +940,57 @@ impl Smf {
             }
             Some(crate::charging::Grant::Terminate) => {
                 tracing::info!(%supi, psi, "no more quota from the CHF; releasing the session");
-                self.release_by_network(&reference).await;
+                self.release_by_network(&reference, cause::REGULAR_DEACTIVATION).await;
             }
         }
     }
 
-    /// Network-requested PDU session release (TS 23.502 §4.3.4.2): with the
-    /// user plane up, PDU SESSION RELEASE COMMAND to the UE inside the
-    /// gNB's PDU SESSION RESOURCE RELEASE COMMAND (the UE's RELEASE
-    /// COMPLETE ends it); with it down, at once.
-    async fn release_by_network(&self, reference: &str) {
-        let Ok(context) = self.context(reference) else { return };
-        if context.gnb_n3.is_none() {
-            self.remove(reference).await;
-            return;
+    /// The UPF restarted or failed, and its PDU sessions with it (TS 23.527
+    /// §4.4.2): each is released, with cause #39 so that the UE
+    /// establishes it again.
+    pub async fn upf_lost(self: Arc<Self>) {
+        let references: Vec<String> = {
+            let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+            contexts
+                .iter_mut()
+                .map(|(r, c)| {
+                    c.upf_lost = true;
+                    r.clone()
+                })
+                .collect()
+        };
+        tracing::warn!(sessions = references.len(), "the UPF lost its sessions; releasing them");
+        for reference in references {
+            let smf = self.clone();
+            tokio::spawn(async move { smf.release_by_network(&reference, cause::REACTIVATION_REQUESTED).await });
         }
-        let command = gsm::release_command(context.pdu_session_id, 0, cause::REGULAR_DEACTIVATION);
-        let transfer = n2::release_command_transfer();
-        if let Err(e) = self
-            .n1n2_transfer(&context, Some(command), Some((info_type::PDU_RES_REL_CMD, transfer)))
-            .await
-        {
-            tracing::warn!(supi = %context.supi, error = %e, "PDU session release: N1N2 transfer failed; releasing here");
-            self.remove(reference).await;
+    }
+
+    /// Network-requested PDU session release (TS 23.502 §4.3.4.2): PDU
+    /// SESSION RELEASE COMMAND to the UE, with the user plane up inside the
+    /// gNB's PDU SESSION RESOURCE RELEASE COMMAND, and the UE's RELEASE
+    /// COMPLETE ends it. With the user plane down, the command goes alone
+    /// with the skip indicator (step 3b): a UE in CM-IDLE is not paged, the
+    /// session is released here and the AMF told, and the UE learns it from
+    /// the PDU session status at its next contact. If the AMF cannot take
+    /// the command at all, the session is released here too.
+    async fn release_by_network(&self, reference: &str, gsm_cause: u8) {
+        let Ok(context) = self.context(reference) else { return };
+        let command = gsm::release_command(context.pdu_session_id, 0, gsm_cause);
+        let n2 = context
+            .gnb_n3
+            .map(|_| (info_type::PDU_RES_REL_CMD, n2::release_command_transfer()));
+        let skip_ind = n2.is_none();
+        match self.n1n2_transfer_with(&context, Some(command), n2, skip_ind).await {
+            Ok(cause) if cause == "N1_MSG_NOT_TRANSFERRED" => {
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "UE in CM-IDLE; PDU session released here");
+                self.remove(reference, true).await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(supi = %context.supi, error = %e, "PDU session release: N1N2 transfer failed; releasing here");
+                self.remove(reference, true).await;
+            }
         }
     }
 
@@ -858,8 +1001,24 @@ impl Smf {
         n1: Option<Vec<u8>>,
         n2: Option<(&str, Vec<u8>)>,
     ) -> anyhow::Result<Value> {
+        self.n1n2_transfer_with(context, n1, n2, false).await
+    }
+
+    /// [`Smf::n1n2_transfer`], with the skip indicator if `skip_ind`: the
+    /// AMF does not page a UE in CM-IDLE for the N1 message, and answers
+    /// `N1_MSG_NOT_TRANSFERRED`.
+    async fn n1n2_transfer_with(
+        &self,
+        context: &SmContext,
+        n1: Option<Vec<u8>>,
+        n2: Option<(&str, Vec<u8>)>,
+        skip_ind: bool,
+    ) -> anyhow::Result<Value> {
         let amf = self.amf_api_root(&context.amf_instance_id).await?;
         let mut body = json!({ "pduSessionId": context.pdu_session_id });
+        if skip_ind {
+            body["skipInd"] = json!(true);
+        }
         let mut parts = Vec::new();
         if let Some(n1) = n1 {
             body["n1MessageContainer"] = json!({ "n1MessageClass": "SM", "n1MessageContent": { "contentId": "n1" } });
@@ -901,6 +1060,37 @@ impl Smf {
                 "usage report"
             );
         }
+    }
+
+    /// The gNB has no context for the session's tunnel (GTP-U Error
+    /// Indication, reported by the UPF, TS 29.244 §5.2.2.3): if it is the
+    /// session's current tunnel, the downlink is buffered and the tunnel
+    /// forgotten, so the next downlink data sets the user plane up again
+    /// through the AMF ([`Smf::downlink_data`]), paging the UE if need be.
+    /// A report for an older tunnel (as before a handover) changes nothing.
+    pub async fn error_indication(self: &Arc<Self>, local_seid: u64, tunnel: (std::net::Ipv4Addr, u32)) {
+        let found = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, c)| c.local_seid == local_seid)
+            .map(|(r, c)| (r.clone(), c.clone()));
+        let Some((reference, context)) = found else { return };
+        if context.gnb_n3 != Some(tunnel) {
+            tracing::info!(supi = %context.supi, gnb = %tunnel.0, teid = tunnel.1, "error indication for an old tunnel; ignored");
+            return;
+        }
+        tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, gnb = %tunnel.0, teid = tunnel.1, "the gNB lost the session's tunnel; user plane deactivated");
+        if let Err(e) = session::buffer_downlink(&self.n4, context.upf_seid).await {
+            tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
+            return;
+        }
+        self.with_context(&reference, |c| {
+            if c.gnb_n3 == Some(tunnel) {
+                c.gnb_n3 = None;
+            }
+        });
     }
 
     /// Downlink data for a session whose user plane is down (the UE is in
@@ -975,4 +1165,76 @@ fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
         .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
         .unwrap_or_default();
     format!("{}://{authority}", corus_sbi::tls::scheme())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(amf: &str) -> SmContext {
+        let policy = crate::subscription::SessionPolicy::configured(&crate::config::DnnConfig::default());
+        SmContext {
+            supi: "imsi-001010000000001".into(),
+            pdu_session_id: 1,
+            dnn: "internet".into(),
+            s_nssai: SNssai::new(1, None),
+            ue_ipv4: std::net::Ipv4Addr::new(10, 45, 0, 2),
+            amf_instance_id: amf.into(),
+            status_uri: "http://amf.invalid/status".into(),
+            local_seid: 1,
+            upf_seid: 2,
+            upf_n3: (std::net::Ipv4Addr::new(10, 0, 0, 2), 1),
+            gnb_n3: None,
+            handover_target: None,
+            direct_forwarding: false,
+            indirect_forwarding: None,
+            sm_policy: None,
+            charging: None,
+            qos: Default::default(),
+            qos_at_ue: Default::default(),
+            policy_at_ue: policy,
+            policy,
+            usage: Default::default(),
+            up_security: Default::default(),
+            upf_lost: false,
+        }
+    }
+
+    /// An UpdateSMContext with a new servingNfId and smContextStatusUri:
+    /// the SMF uses the new AMF from then on.
+    #[tokio::test]
+    async fn a_new_amf_takes_over() {
+        let upf = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::Config {
+            n4: crate::config::N4Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            upf: crate::config::UpfConfig {
+                n4: upf.local_addr().unwrap(),
+                n3: None,
+            },
+            ..Default::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (smf, serving) = crate::start(listener, config).await.unwrap();
+        tokio::spawn(serving.serve(smf.clone(), std::future::pending()));
+        let old = "c1a5a2f0-0000-4000-8000-000000000001";
+        let new = "c1a5a2f0-0000-4000-8000-000000000002";
+        smf.contexts.lock().unwrap().insert("ref".into(), context(old));
+
+        let url = format!(
+            "{}://{addr}{BASE_PATH}/sm-contexts/ref/modify",
+            corus_sbi::tls::scheme()
+        );
+        let body = json!({ "servingNfId": new, "smContextStatusUri": "http://new-amf.invalid/status" });
+        smf.client
+            .send_multipart::<_, Value>(Method::POST, &url, &body, &[])
+            .await
+            .unwrap();
+        let c = smf.context("ref").unwrap();
+        assert_eq!(c.amf_instance_id, new);
+        assert_eq!(c.status_uri, "http://new-amf.invalid/status");
+    }
 }

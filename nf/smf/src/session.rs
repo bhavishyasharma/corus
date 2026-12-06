@@ -36,6 +36,9 @@ pub struct SmContext {
     pub ue_ipv4: Ipv4Addr,
     /// The AMF serving the UE (its NF instance ID), for N1N2 transfers.
     pub amf_instance_id: String,
+    /// Where the AMF hears that the SMF released the SM context
+    /// (`smContextStatusUri`, TS 29.502 §5.2.2.5).
+    pub status_uri: String,
     pub local_seid: u64,
     pub upf_seid: u64,
     /// The UPF's N3 tunnel.
@@ -48,8 +51,8 @@ pub struct SmContext {
     /// Whether the handover's source can forward data to the target
     /// directly (over Xn), rather than through the UPF.
     pub direct_forwarding: bool,
-    /// Whether the UPF relays forwarded data (indirect forwarding).
-    pub indirect_forwarding: bool,
+    /// The UPF's TEID that relays forwarded data (indirect forwarding).
+    pub indirect_forwarding: Option<u32>,
     /// The SM policy association at the PCF, if there is one.
     pub sm_policy: Option<String>,
     /// The charging session at the CHF, if the session is charged.
@@ -66,6 +69,11 @@ pub struct SmContext {
     pub policy: crate::subscription::SessionPolicy,
     /// The traffic the UPF has reported so far.
     pub usage: VolumeMeasurement,
+    /// The user plane security policy, for the gNB.
+    pub up_security: crate::security::UpSecurity,
+    /// The UPF lost the PFCP session (it restarted or failed): there is
+    /// none to delete.
+    pub upf_lost: bool,
 }
 
 impl SmContext {
@@ -77,11 +85,14 @@ impl SmContext {
         crate::n2::setup_request_transfer(
             self.upf_n3.0,
             self.upf_n3.1,
-            u64::from(p.ambr_uplink_kbps) * 1000,
-            u64::from(p.ambr_downlink_kbps) * 1000,
+            (
+                u64::from(p.ambr_uplink_kbps) * 1000,
+                u64::from(p.ambr_downlink_kbps) * 1000,
+            ),
             p.five_qi,
             p.arp_priority,
             &self.qos.flows(),
+            &self.up_security,
         )
     }
 }
@@ -117,6 +128,7 @@ pub async fn establish(
     rules: Rules,
 ) -> Result<Established, N4Error> {
     let usage_period = rules.usage_period;
+    let n3 = n4.n3_f_teid(Some(N3_CHOOSE_ID))?;
     let uplink_pdr = Ie::grouped(
         t::CREATE_PDR,
         vec![
@@ -127,12 +139,7 @@ pub async fn establish(
                 vec![
                     ies::source_interface(interface::ACCESS),
                     ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
-                    FTeid::Choose {
-                        ipv4: true,
-                        ipv6: false,
-                        choose_id: Some(N3_CHOOSE_ID),
-                    }
-                    .to_ie(),
+                    n3.to_ie(),
                     ies::network_instance(dnn),
                     UeIpAddress {
                         ipv4: ue_ipv4,
@@ -213,11 +220,6 @@ pub async fn establish(
         qer.push(ies::mbr(uplink, downlink));
     }
     let qer = Ie::grouped(t::CREATE_QER, qer);
-    let n3 = FTeid::Choose {
-        ipv4: true,
-        ipv6: false,
-        choose_id: Some(N3_CHOOSE_ID),
-    };
     let flows = create_flows(&rules.qos, &SessionQos::default(), ue_ipv4, dnn, n3);
     let smf = match n4.node_id() {
         NodeId::Ipv4(a) => Some(*a),
@@ -248,8 +250,15 @@ pub async fn establish(
             .chain(flows)
             .collect(),
         )
-        .await?;
-    let established = established(&response)?;
+        .await;
+    let response = match response {
+        Ok(r) => r,
+        Err(e) => {
+            release_f_teid(n4, &n3);
+            return Err(e);
+        }
+    };
+    let established = established(&response, &n3)?;
     n4.set_remote_seid(local_seid, Some(established.upf_seid));
     Ok(established)
 }
@@ -402,18 +411,34 @@ pub async fn update_flows(
     Ok(())
 }
 
-/// The UPF's SEID and the N3 F-TEID it chose for PDR 1.
-fn established(response: &Message) -> Result<Established, N4Error> {
+/// Free an F-TEID the SMF allocated.
+fn release_f_teid(n4: &N4, f_teid: &FTeid) {
+    if let FTeid::Assigned { teid, .. } = f_teid {
+        n4.release_teid(*teid);
+    }
+}
+
+/// The UPF's SEID and PDR 1's N3 F-TEID.
+fn established(response: &Message, n3: &FTeid) -> Result<Established, N4Error> {
     let missing = |what| N4Error::Pfcp(corus_pfcp::Error::Missing(what));
     let upf_seid = FSeid::from_ie(response.ie(t::F_SEID).ok_or(missing("F-SEID"))?)?.seid;
     Ok(Established {
         upf_seid,
-        upf_n3: created_f_teid(response, 1)?,
+        upf_n3: created_f_teid(response, 1, n3)?,
     })
 }
 
-/// The IPv4 F-TEID the UPF chose for a PDR, from its Created PDR.
-fn created_f_teid(response: &Message, pdr_id: u64) -> Result<(Ipv4Addr, u32), N4Error> {
+/// A PDR's IPv4 F-TEID: the one the SMF gave, or the one the UPF chose, from
+/// its Created PDR.
+fn created_f_teid(response: &Message, pdr_id: u64, given: &FTeid) -> Result<(Ipv4Addr, u32), N4Error> {
+    if let FTeid::Assigned {
+        teid,
+        ipv4: Some(address),
+        ..
+    } = given
+    {
+        return Ok((*address, *teid));
+    }
     let missing = |what| N4Error::Pfcp(corus_pfcp::Error::Missing(what));
     let created = response
         .all(t::CREATED_PDR)
@@ -496,23 +521,13 @@ const FORWARDING_FAR: u32 = 3;
 /// chooses, and FAR 3 sends it to the target gNB's forwarding tunnel.
 /// Returns that F-TEID, for the source.
 pub async fn create_forwarding(n4: &N4, upf_seid: u64, target: (Ipv4Addr, u32)) -> Result<(Ipv4Addr, u32), N4Error> {
+    let relay = n4.n3_f_teid(None)?;
     let pdr = Ie::grouped(
         t::CREATE_PDR,
         vec![
             ies::pdr_id(FORWARDING_PDR),
             ies::precedence(255),
-            Ie::grouped(
-                t::PDI,
-                vec![
-                    ies::source_interface(interface::ACCESS),
-                    FTeid::Choose {
-                        ipv4: true,
-                        ipv6: false,
-                        choose_id: None,
-                    }
-                    .to_ie(),
-                ],
-            ),
+            Ie::grouped(t::PDI, vec![ies::source_interface(interface::ACCESS), relay.to_ie()]),
             ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
             ies::far_id(FORWARDING_FAR),
         ],
@@ -535,10 +550,17 @@ pub async fn create_forwarding(n4: &N4, upf_seid: u64, target: (Ipv4Addr, u32)) 
             ),
         ],
     );
-    let response = n4
+    let response = match n4
         .request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![pdr, far])
-        .await?;
-    created_f_teid(&response, u64::from(FORWARDING_PDR))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            release_f_teid(n4, &relay);
+            return Err(e);
+        }
+    };
+    created_f_teid(&response, u64::from(FORWARDING_PDR), &relay)
 }
 
 /// Remove indirect data forwarding.

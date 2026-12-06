@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::Amf;
 use crate::udsf::ForSbi;
-use crate::ue::{N1N2, UeEvent};
+use crate::ue::{N1N2, Reached, UeEvent};
 
 pub const BASE_PATH: &str = "/namf-comm/v1";
 
@@ -117,6 +117,7 @@ async fn n1n2_message_transfer(
         n2,
         s_nssai,
         container,
+        skip_ind: data["skipInd"].as_bool().unwrap_or(false),
         reply: Some(reply),
     };
     ue.send(UeEvent::N1N2(transfer)).await.map_err(|_| {
@@ -129,11 +130,11 @@ async fn n1n2_message_transfer(
         .await
         .ok()
         .and_then(Result::ok)
-        .unwrap_or(true);
-    Ok(if reached {
-        Json(json!({ "cause": "N1_N2_TRANSFER_INITIATED" })).into_response()
-    } else {
-        (StatusCode::ACCEPTED, Json(json!({ "cause": "ATTEMPTING_TO_REACH_UE" }))).into_response()
+        .unwrap_or(Reached::Now);
+    Ok(match reached {
+        Reached::Now => Json(json!({ "cause": "N1_N2_TRANSFER_INITIATED" })).into_response(),
+        Reached::Paging => (StatusCode::ACCEPTED, Json(json!({ "cause": "ATTEMPTING_TO_REACH_UE" }))).into_response(),
+        Reached::NotTransferred => Json(json!({ "cause": "N1_MSG_NOT_TRANSFERRED" })).into_response(),
     })
 }
 

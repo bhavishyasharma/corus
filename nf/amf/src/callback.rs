@@ -6,7 +6,8 @@
 //! logged: the AMF does not yet deregister the UE for them; and the UDSF's
 //! notice that a kept UE context expired (`RecordNotification` of the
 //! Record's `callbackReference`, TS 29.598 §5.2.2.2.8), which implicitly
-//! deregisters the UE ([`crate::ue::context`]).
+//! deregisters the UE ([`crate::ue::context`]); and the SMF's notice that
+//! it released an SM context (TS 29.502 §5.2.2.5).
 
 use std::sync::Arc;
 
@@ -27,7 +28,45 @@ pub fn router(amf: Arc<Amf>) -> Router {
         .route("/namf-callback/v1/am-policy/{supi}/update", post(am_policy_update))
         .route("/namf-callback/v1/{supi}/dereg-notify", post(dereg_notify))
         .route("/namf-callback/v1/ue-contexts/{supi}/expiry", post(ue_context_expired))
+        .route(
+            "/namf-callback/v1/sm-context-status/{supi}/{psi}",
+            post(sm_context_status),
+        )
         .with_state(amf)
+}
+
+/// `SmContextStatusNotification` from the SMF (TS 29.502 §5.2.2.5, at the
+/// `smContextStatusUri`): a released SM context; the UE's task forgets the
+/// PDU session.
+async fn sm_context_status(
+    State(amf): State<Arc<Amf>>,
+    Path((supi, psi)): Path<(String, u8)>,
+    uri: http::Uri,
+    Json(notification): Json<Value>,
+) -> Result<Response, SbiError> {
+    let Some(status) = notification["statusInfo"]["resourceStatus"].as_str() else {
+        return Err(
+            SbiError::new(Cause::MandatoryIeMissing, "SmContextStatusNotification: no statusInfo")
+                .with_invalid_param("/statusInfo/resourceStatus", "missing"),
+        );
+    };
+    if status != "RELEASED" {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let not_found = || {
+        SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
+            format!("no UE context {supi}"),
+        )
+    };
+    let ue = match amf.ue_for_sbi(&supi, &uri).await.ok_or_else(not_found)? {
+        ForSbi::Ue(ue) => ue,
+        ForSbi::Redirect(redirect) => return Ok(redirect),
+    };
+    ue.send(UeEvent::SmContextReleased(psi))
+        .await
+        .map_err(|_| not_found())?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 fn bitrate(rate: &Value) -> Option<u64> {

@@ -8,7 +8,8 @@
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-smf`: a serving SCP; per DNN the UE address pool,
 //!   DNS servers and Session-AMBR (the NRM has no attributes for them);
-//!   peers' addresses; the usage report period.
+//!   peers' addresses; the usage report period; the UPF's N3 address
+//!   (only for a UPF that does not allocate F-TEIDs).
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -29,6 +30,12 @@ pub struct DnnSettings {
     pub dns: Vec<Ipv4Addr>,
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
+    /// The settings stand in for the subscription when no UDM can be asked.
+    #[serde(default)]
+    pub local_subscription: bool,
+    /// User plane security when the subscription does not say.
+    pub up_integrity: Option<crate::security::Protection>,
+    pub up_confidentiality: Option<crate::security::Protection>,
 }
 
 /// `vsData` of the `corus-smf` container.
@@ -44,6 +51,8 @@ pub struct VsData {
     pub pcf_api_root: Option<String>,
     pub chf_api_root: Option<String>,
     pub usage_report_period: u32,
+    /// The UPF's N3 address, for a UPF that does not allocate F-TEIDs.
+    pub upf_n3: Option<Ipv4Addr>,
 }
 
 impl Default for VsData {
@@ -56,6 +65,7 @@ impl Default for VsData {
             pcf_api_root: None,
             chf_api_root: None,
             usage_report_period: Config::default().usage_report_period,
+            upf_n3: None,
         }
     }
 }
@@ -108,6 +118,9 @@ impl Function for Smf {
                     dns: s.dns.clone(),
                     ambr_uplink_kbps: s.ambr_uplink_kbps,
                     ambr_downlink_kbps: s.ambr_downlink_kbps,
+                    local_subscription: s.local_subscription,
+                    up_integrity: s.up_integrity.unwrap_or(DnnConfig::default().up_integrity),
+                    up_confidentiality: s.up_confidentiality.unwrap_or(DnnConfig::default().up_confidentiality),
                 });
             }
         }
@@ -135,9 +148,11 @@ impl Function for Smf {
                     std::net::IpAddr::V4(a) if !a.is_unspecified() => Some(a),
                     _ => None,
                 },
+                ..N4Config::default()
             },
             upf: UpfConfig {
                 n4: SocketAddr::new(upf, corus_pfcp::PORT),
+                n3: vs.upf_n3,
             },
             dnns,
             amf_api_root: vs.amf_api_root,

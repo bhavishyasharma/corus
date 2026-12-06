@@ -138,15 +138,16 @@ pub fn modify_request_transfer(
 }
 
 /// PDU Session Resource Setup Request Transfer (TS 38.413 §9.3.4.1): the
-/// UPF's N3 tunnel, the session type and AMBR, and the default QoS flow.
+/// UPF's N3 tunnel, the session type and AMBR, the user plane security
+/// policy, and the QoS flows.
 pub fn setup_request_transfer(
     upf: Ipv4Addr,
     teid: u32,
-    ambr_ul_bps: u64,
-    ambr_dl_bps: u64,
+    (ambr_ul_bps, ambr_dl_bps): (u64, u64),
     five_qi: u8,
     arp_priority: u8,
     flows: &[crate::qos::Flow],
+    security: &crate::security::UpSecurity,
 ) -> Vec<u8> {
     use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
     let entry = |id, criticality, value| PDUSessionResourceSetupRequestTransferProtocolIEs_Entry {
@@ -186,6 +187,11 @@ pub fn setup_request_transfer(
                 ID_PDU_SESSION_TYPE,
                 Criticality::REJECT,
                 V::Id_PDUSessionType(PDUSessionType(PDUSessionType::IPV4)),
+            ),
+            entry(
+                ID_SECURITY_INDICATION,
+                Criticality::REJECT,
+                V::Id_SecurityIndication(security.indication()),
             ),
             entry(
                 ID_QOS_FLOW_SETUP_REQUEST_LIST,
@@ -314,7 +320,15 @@ mod tests {
 
     #[test]
     fn transfers_round_trip() {
-        let octets = setup_request_transfer(Ipv4Addr::new(10, 0, 0, 2), 0x1234, 1_000_000, 2_000_000, 9, 8, &[]);
+        let octets = setup_request_transfer(
+            Ipv4Addr::new(10, 0, 0, 2),
+            0x1234,
+            (1_000_000, 2_000_000),
+            9,
+            8,
+            &[],
+            &Default::default(),
+        );
         let transfer: PDUSessionResourceSetupRequestTransfer = decode_value(&octets).unwrap();
         use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
         let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) =

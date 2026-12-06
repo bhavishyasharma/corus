@@ -15,6 +15,8 @@ pub struct SessionPolicy {
     pub ambr_downlink_kbps: u32,
     pub five_qi: u8,
     pub arp_priority: u8,
+    /// The subscription's user plane security, if it says.
+    pub up_security: Option<crate::security::Policy>,
 }
 
 impl SessionPolicy {
@@ -25,6 +27,7 @@ impl SessionPolicy {
             ambr_downlink_kbps: dnn.ambr_downlink_kbps,
             five_qi: crate::gsm::DEFAULT_5QI,
             arp_priority: 8,
+            up_security: None,
         }
     }
 
@@ -48,6 +51,7 @@ impl SessionPolicy {
                 .as_u64()
                 .and_then(|v| u8::try_from(v).ok())
                 .unwrap_or(8),
+            up_security: crate::security::from_subscription(&c["upSecurity"]),
         }
     }
 }
@@ -69,6 +73,21 @@ fn percent(s: &str) -> String {
 }
 
 impl Smf {
+    /// The UDM's apiRoot for Nudm_SDM: configured, or discovered.
+    async fn udm_sdm_api_root(&self) -> anyhow::Result<String> {
+        if let Some(root) = &self.config.udm_api_root {
+            return Ok(root.trim_end_matches('/').to_string());
+        }
+        let nrf = self
+            .nrf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no UDM configured and no NRF"))?;
+        nrf.discover_api_root("UDM", "SMF", "nudm-sdm")
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .ok_or_else(|| anyhow::anyhow!("no UDM found through the NRF"))
+    }
+
     /// The UE's policy for `dnn` in `slice`: `Ok(None)` if it is not
     /// subscribed, an error if the UDM cannot be asked.
     pub(crate) async fn session_policy(
@@ -77,37 +96,54 @@ impl Smf {
         slice: &SNssai,
         dnn: &DnnConfig,
     ) -> anyhow::Result<Option<SessionPolicy>> {
-        let root = match &self.config.udm_api_root {
-            Some(root) => root.trim_end_matches('/').to_string(),
-            None => {
-                let nrf = self
-                    .nrf
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("no UDM configured and no NRF"))?;
-                nrf.discover_api_root("UDM", "SMF", "nudm-sdm")
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
-                    .ok_or_else(|| anyhow::anyhow!("no UDM found through the NRF"))?
-            }
-        };
-        let url = format!(
-            "{root}/nudm-sdm/v2/{supi}/sm-data?single-nssai={}&dnn={}",
-            percent(&snssai_json(slice).to_string()),
-            percent(&dnn.dnn)
+        let config = self
+            .dnn_configurations(supi, slice, Some(&dnn.dnn))
+            .await?
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&dnn.dnn))
+            .map(|(_, c)| c);
+        Ok(config.map(|c| SessionPolicy::from_dnn_configuration(&c, dnn)))
+    }
+
+    /// The UE's default DNN in `slice` (`defaultDnnIndicator`, TS 29.503
+    /// §6.1.6.2.9), for a request without a DNN: `Ok(None)` if it has none.
+    pub(crate) async fn default_dnn(&self, supi: &str, slice: &SNssai) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .dnn_configurations(supi, slice, None)
+            .await?
+            .into_iter()
+            .find(|(_, c)| c["defaultDnnIndicator"] == true)
+            .map(|(name, _)| name))
+    }
+
+    /// The UE's DNN configurations in `slice` (Nudm_SDM sm-data), for `dnn`
+    /// or all.
+    async fn dnn_configurations(
+        &self,
+        supi: &str,
+        slice: &SNssai,
+        dnn: Option<&str>,
+    ) -> anyhow::Result<Vec<(String, Value)>> {
+        let root = self.udm_sdm_api_root().await?;
+        let mut url = format!(
+            "{root}/nudm-sdm/v2/{supi}/sm-data?single-nssai={}",
+            percent(&snssai_json(slice).to_string())
         );
+        if let Some(dnn) = dnn {
+            url.push_str(&format!("&dnn={}", percent(dnn)));
+        }
         let data: Value = match self.client.get(&url).await {
             Ok(r) => r.body.unwrap_or_default(),
-            Err(ClientError::Problem(p)) if p.status == http::StatusCode::NOT_FOUND => return Ok(None),
+            Err(ClientError::Problem(p)) if p.status == http::StatusCode::NOT_FOUND => return Ok(Vec::new()),
             Err(e) => anyhow::bail!("{e}"),
         };
-        let config = data
+        Ok(data
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|e| e["dnnConfigurations"].as_object())
             .flat_map(|c| c.iter())
-            .find(|(name, _)| name.eq_ignore_ascii_case(&dnn.dnn))
-            .map(|(_, c)| c.clone());
-        Ok(config.map(|c| SessionPolicy::from_dnn_configuration(&c, dnn)))
+            .map(|(name, c)| (name.clone(), c.clone()))
+            .collect())
     }
 }

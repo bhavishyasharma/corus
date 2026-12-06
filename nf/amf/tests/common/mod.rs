@@ -83,13 +83,37 @@ pub async fn listener() -> (TcpListener, String) {
 
 impl Core {
     pub async fn start(sqn: &str, t3560: u64) -> Self {
-        Core::start_full(sqn, t3560, false, default_profile(), None, None, None, None, false).await
+        Core::start_full(
+            sqn,
+            t3560,
+            false,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
     }
 
     /// An SMF with a simulated UPF, and a UDSF that the AMF keeps its UE
     /// contexts in.
     pub async fn start_with_udsf() -> Self {
-        Core::start_full("000000000000", 6, true, default_profile(), None, None, None, None, true).await
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
     }
 
     /// Stop the AMF and start another with its configuration and NF
@@ -135,6 +159,24 @@ impl Core {
             None,
             None,
             false,
+            None,
+        )
+        .await
+    }
+
+    /// Also an SMF with its configuration changed by `tweak`.
+    pub async fn start_with_smf_config(tweak: fn(&mut corus_smf::Config)) -> Self {
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(tweak),
         )
         .await
     }
@@ -164,7 +206,7 @@ impl Core {
 
     /// With the subscriber subscribed to `profile`.
     pub async fn start_with_profile(profile: Profile) -> Self {
-        Core::start_full("000000000000", 6, true, profile, None, None, None, None, false).await
+        Core::start_full("000000000000", 6, true, profile, None, None, None, None, false, None).await
     }
 
     /// An SMF and a PCF configured with `pcf` (TOML).
@@ -179,6 +221,7 @@ impl Core {
             None,
             None,
             false,
+            None,
         )
         .await
     }
@@ -195,6 +238,7 @@ impl Core {
             None,
             None,
             false,
+            None,
         )
         .await
     }
@@ -211,6 +255,7 @@ impl Core {
             Some(chf),
             None,
             false,
+            None,
         )
         .await
     }
@@ -227,6 +272,7 @@ impl Core {
             None,
             Some(smsf),
             false,
+            None,
         )
         .await
     }
@@ -243,6 +289,7 @@ impl Core {
             Some(chf),
             None,
             false,
+            None,
         )
         .await
     }
@@ -258,6 +305,7 @@ impl Core {
         chf: Option<&str>,
         smsf: Option<&str>,
         udsf: bool,
+        tweak_smf: Option<fn(&mut corus_smf::Config)>,
     ) -> Self {
         let mut stops = Vec::new();
         let (l, nrf_root) = listener().await;
@@ -437,15 +485,22 @@ impl Core {
         let (mut smf, mut upf) = (None, None);
         if with_smf {
             let fake = FakeUpf::start().await;
-            let config = corus_smf::Config {
+            let mut config = corus_smf::Config {
                 nrf: Some(amf_nrf),
                 n4: corus_smf::config::N4Config {
                     bind: "127.0.0.1:0".parse().unwrap(),
                     address: None,
+                    heartbeat_interval: 1,
                 },
-                upf: corus_smf::config::UpfConfig { n4: fake.addr },
+                upf: corus_smf::config::UpfConfig {
+                    n4: fake.addr,
+                    n3: None,
+                },
                 ..Default::default()
             };
+            if let Some(tweak) = tweak_smf {
+                tweak(&mut config);
+            }
             let (l, _) = listener().await;
             let (s, serving) = corus_smf::start(l, config).await.unwrap();
             assert!(s.n4.wait_associated(Duration::from_secs(5)).await, "PFCP association");
@@ -591,6 +646,11 @@ pub struct FakeUpf {
     socket: Arc<tokio::net::UdpSocket>,
     /// The SMF's address and SEID of the last session established.
     last_session: Arc<std::sync::Mutex<Option<(std::net::SocketAddr, u64)>>>,
+    /// The sequence number of the next request to the SMF: each new one
+    /// differs, or the SMF takes it for a retransmission.
+    next_sequence: std::sync::atomic::AtomicU32,
+    /// Its Recovery Time Stamp: a new one is a restart.
+    recovery: Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// The N3 address the simulated UPF gives.
@@ -608,6 +668,8 @@ impl FakeUpf {
         let last_session = Arc::new(std::sync::Mutex::new(None));
         let last = last_session.clone();
         let server = socket.clone();
+        let recovery = Arc::new(std::sync::atomic::AtomicU32::new(1));
+        let stamp = recovery.clone();
         tokio::spawn(async move {
             let socket = server;
             let mut buf = vec![0u8; 65535];
@@ -618,16 +680,20 @@ impl FakeUpf {
                 let (request, _) = Message::decode(&buf[..n]).unwrap();
                 let seq = request.header.sequence_number;
                 let accepted = ies::cause(cause::REQUEST_ACCEPTED);
+                let recovery = ies::recovery_time_stamp(stamp.load(std::sync::atomic::Ordering::Relaxed));
                 let response = match request.message_type() {
                     m::ASSOCIATION_SETUP_REQUEST => Message::new(
                         m::ASSOCIATION_SETUP_RESPONSE,
                         None,
                         seq,
-                        vec![node.clone(), accepted, ies::recovery_time_stamp(1)],
+                        vec![
+                            node.clone(),
+                            accepted,
+                            recovery,
+                            Ie::new(t::UP_FUNCTION_FEATURES, vec![0x10, 0x00]), // FTUP
+                        ],
                     ),
-                    m::HEARTBEAT_REQUEST => {
-                        Message::new(m::HEARTBEAT_RESPONSE, None, seq, vec![ies::recovery_time_stamp(1)])
-                    }
+                    m::HEARTBEAT_REQUEST => Message::new(m::HEARTBEAT_RESPONSE, None, seq, vec![recovery]),
                     m::SESSION_ESTABLISHMENT_REQUEST => {
                         let smf_seid = FSeid::from_ie(request.ie(t::F_SEID).unwrap()).unwrap().seid;
                         *last.lock().unwrap() = Some((from, smf_seid));
@@ -702,6 +768,8 @@ impl FakeUpf {
             requests,
             socket,
             last_session,
+            next_sequence: std::sync::atomic::AtomicU32::new(0x70),
+            recovery,
         }
     }
 
@@ -714,10 +782,33 @@ impl FakeUpf {
         let request = Message::new(
             m::SESSION_REPORT_REQUEST,
             Some(seid),
-            0x77,
+            self.next_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             vec![
                 Ie::new(t::REPORT_TYPE, vec![0x01]),
                 Ie::grouped(t::DOWNLINK_DATA_REPORT, vec![ies::pdr_id(2)]),
+            ],
+        );
+        self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
+    }
+
+    /// A GTP-U Error Indication from the gNB with this tunnel, reported for
+    /// the last session (Report Type ERIR).
+    pub async fn report_error_indication(&self, gnb: std::net::Ipv4Addr, teid: u32) {
+        use corus_pfcp::types::{ie as t, message as m};
+        use corus_pfcp::{Ie, Message, ies};
+        let (smf, seid) = self.last_session.lock().unwrap().expect("a session");
+        let f_teid = ies::FTeid::Assigned {
+            teid,
+            ipv4: Some(gnb),
+            ipv6: None,
+        };
+        let request = Message::new(
+            m::SESSION_REPORT_REQUEST,
+            Some(seid),
+            self.next_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            vec![
+                Ie::new(t::REPORT_TYPE, vec![0x04]),
+                Ie::grouped(t::ERROR_INDICATION_REPORT, vec![f_teid.to_ie()]),
             ],
         );
         self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
@@ -737,7 +828,7 @@ impl FakeUpf {
         let request = Message::new(
             m::SESSION_REPORT_REQUEST,
             Some(seid),
-            0x78,
+            self.next_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             vec![
                 Ie::new(t::REPORT_TYPE, vec![0x02]),
                 Ie::grouped(
@@ -758,6 +849,28 @@ impl FakeUpf {
             ],
         );
         self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
+    }
+
+    /// Restart: a new Recovery Time Stamp, which its Heartbeat Responses
+    /// carry; with `associate`, it also sets up the association with the
+    /// SMF of the last session, as a restarted UPF does.
+    pub async fn restart(&self, associate: bool) {
+        use corus_pfcp::ies::{self, NodeId};
+        use corus_pfcp::types::message as m;
+        let stamp = self.recovery.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if associate {
+            let (smf, _) = self.last_session.lock().unwrap().expect("a session");
+            let request = corus_pfcp::Message::new(
+                m::ASSOCIATION_SETUP_REQUEST,
+                None,
+                self.next_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                vec![
+                    NodeId::Ipv4(std::net::Ipv4Addr::LOCALHOST).to_ie(),
+                    ies::recovery_time_stamp(stamp),
+                ],
+            );
+            self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
+        }
     }
 
     /// The requests of a message type received so far.

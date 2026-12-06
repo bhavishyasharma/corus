@@ -25,6 +25,11 @@ const GNB_TEID: u32 = 0x77;
 
 /// UL NAS TRANSPORT with a PDU SESSION ESTABLISHMENT REQUEST for "internet".
 fn establishment_request(psi: u8) -> GmmMessage {
+    establishment_request_in(psi, SNssai::new(1, None))
+}
+
+/// [`establishment_request`] in `slice`.
+fn establishment_request_in(psi: u8, slice: SNssai) -> GmmMessage {
     let mut sm = GsmMessage::new(
         psi,
         1,
@@ -39,7 +44,7 @@ fn establishment_request(psi: u8) -> GmmMessage {
     });
     ul.ies.set(iei::PDU_SESSION_ID, vec![psi]).unwrap();
     ul.ies.set(iei::REQUEST_TYPE, vec![1]).unwrap();
-    ul.ies.set(iei::S_NSSAI, SNssai::new(1, None).encode()).unwrap();
+    ul.ies.set(iei::S_NSSAI, slice.encode()).unwrap();
     ul.ies.set(iei::DNN, b"\x08internet".to_vec()).unwrap();
     ul
 }
@@ -1584,4 +1589,373 @@ async fn two_workers_serve_one_ue() {
     gnb_b.uplink_nas(id, RAN_ID + 1, nas).await;
     gnb_a.expect_release().await;
     until_kept(&core, "the UE context deleted", |records| records.is_empty()).await;
+}
+
+/// Establish PDU session `psi` and bring its user plane up.
+async fn active_session(gnb: &mut Gnb, ue: &mut Ue, amf_id: u64, upf: &FakeUpf, psi: u8) {
+    let request = ue.protect(
+        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+        &establishment_request(psi),
+    );
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let _accept = ue.read(&items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    let before = upf.received(m::SESSION_MODIFICATION_REQUEST).len();
+    gnb.send(setup_response(amf_id, psi)).await;
+    until("the user plane up", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST).len() > before
+    })
+    .await;
+}
+
+/// The network releases the session: PDU SESSION RESOURCE RELEASE COMMAND
+/// with the PDU SESSION RELEASE COMMAND, whose 5GSM cause is returned.
+async fn expect_session_release(gnb: &mut Gnb, ue: &mut Ue) -> u8 {
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceRelease(release),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource release command")
+    };
+    use PDUSessionResourceReleaseCommandProtocolIEs_EntryValue as R;
+    let nas = find_ie!(release.protocol_i_es, R::Id_NAS_PDU).unwrap();
+    let GmmBody::DlNasTransport { payload_container, .. } = ue.read(&nas.0).body else {
+        panic!("expected DL NAS TRANSPORT")
+    };
+    match GsmMessage::decode(&payload_container).unwrap().body {
+        GsmBody::ReleaseCommand { cause } => cause,
+        other => panic!("expected a release command, got {other:?}"),
+    }
+}
+
+/// The UE's PDU SESSION RELEASE COMPLETE.
+async fn release_complete(gnb: &Gnb, ue: &mut Ue, amf_id: u64, psi: u8) {
+    let complete = GsmMessage::new(psi, 0, GsmBody::ReleaseComplete);
+    let mut ul = GmmMessage::new(GmmBody::UlNasTransport {
+        payload_container_type: 1,
+        payload_container: complete.encode().unwrap(),
+    });
+    ul.ies.set(iei::PDU_SESSION_ID, vec![psi]).unwrap();
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ul);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+}
+
+/// A UPF that restarts and sets up the association again has lost its
+/// sessions (TS 23.527 §4.4.2): the SMF releases them with cause #39
+/// (reactivation requested), without PFCP deletions.
+#[tokio::test]
+async fn sessions_released_when_the_upf_restarts() {
+    let core = Core::start_with_smf().await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    upf.restart(true).await;
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 39);
+    release_complete(&gnb, &mut ue, amf_id, 1).await;
+    until("the session released", || smf.session_count() == 0).await;
+    assert!(upf.received(m::SESSION_DELETION_REQUEST).is_empty());
+    assert!(smf.n4.is_associated());
+}
+
+/// A restart seen in a Heartbeat Response: the sessions are released and
+/// the SMF sets up the association again.
+#[tokio::test]
+async fn upf_restart_seen_by_heartbeat() {
+    let core = Core::start_with_smf().await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    upf.restart(false).await;
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 39);
+    until("a new association", || {
+        upf.received(m::ASSOCIATION_SETUP_REQUEST).len() == 2
+    })
+    .await;
+    release_complete(&gnb, &mut ue, amf_id, 1).await;
+    until("the session released", || smf.session_count() == 0).await;
+    assert!(upf.received(m::SESSION_DELETION_REQUEST).is_empty());
+}
+
+/// The session's 5GSM answer: the reject cause, or `None` for an accept.
+async fn establishment_answer(gnb: &mut Gnb, ue: &mut Ue, amf_id: u64, psi: u8) -> Option<u8> {
+    establishment_answer_in(gnb, ue, amf_id, psi, SNssai::new(1, None))
+        .await
+        .err()
+}
+
+/// The session's 5GSM answer in `slice`: the accept's PDU address, or the
+/// reject cause.
+async fn establishment_answer_in(
+    gnb: &mut Gnb,
+    ue: &mut Ue,
+    amf_id: u64,
+    psi: u8,
+    slice: SNssai,
+) -> Result<Vec<u8>, u8> {
+    let nas = ue.protect(
+        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+        &establishment_request_in(psi, slice),
+    );
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    let nas = match gnb.recv().await {
+        NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+            ..
+        }) => {
+            use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+            let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+            items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0.clone()
+        }
+        NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_DownlinkNASTransport(dl),
+            ..
+        }) => {
+            use DownlinkNASTransportProtocolIEs_EntryValue as D;
+            find_ie!(dl.protocol_i_es, D::Id_NAS_PDU).unwrap().0.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    let GmmBody::DlNasTransport { payload_container, .. } = ue.read(&nas).body else {
+        panic!("expected DL NAS TRANSPORT")
+    };
+    let m = GsmMessage::decode(&payload_container).unwrap();
+    match m.body {
+        GsmBody::EstablishmentAccept { .. } => Ok(m.ies.get(gsm::iei::PDU_ADDRESS).unwrap().to_vec()),
+        GsmBody::EstablishmentReject { cause } => Err(cause),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Without the UDM, the subscription cannot be checked: the session is
+/// rejected (#38), unless the DNN's settings may stand in for it.
+#[tokio::test]
+async fn no_udm_no_session() {
+    let core = Core::start_with_smf_config(|c| c.udm_api_root = Some("http://127.0.0.1:1".into())).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    assert_eq!(establishment_answer(&mut gnb, &mut ue, amf_id, 1).await, Some(38));
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 0);
+
+    let core = Core::start_with_smf_config(|c| {
+        c.udm_api_root = Some("http://127.0.0.1:1".into());
+        c.dnns[0].local_subscription = true;
+    })
+    .await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    assert_eq!(establishment_answer(&mut gnb, &mut ue, amf_id, 1).await, None);
+}
+
+/// A DNN is served only in the slices it is configured for: "internet" in
+/// slice 1 only is refused in 1:000001 with #70.
+#[tokio::test]
+async fn dnn_only_in_its_slices() {
+    let core = Core::start_with_smf().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let other = SNssai::new(1, Some([0, 0, 1]));
+    assert_eq!(
+        establishment_answer_in(&mut gnb, &mut ue, amf_id, 1, other).await,
+        Err(70)
+    );
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 0);
+}
+
+/// One DNN in two slices with the same pool: one address each, not the
+/// same one twice.
+#[tokio::test]
+async fn one_pool_for_a_dnn_in_two_slices() {
+    let core = Core::start_with_smf_config(|c| {
+        let mut other = c.dnns[0].clone();
+        other.sd = Some("000001".into());
+        c.dnns.push(other);
+    })
+    .await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let a = establishment_answer_in(&mut gnb, &mut ue, amf_id, 1, SNssai::new(1, None)).await;
+    let b = establishment_answer_in(&mut gnb, &mut ue, amf_id, 2, SNssai::new(1, Some([0, 0, 1]))).await;
+    assert_eq!(a, Ok(vec![1, 10, 45, 0, 2]));
+    assert_eq!(b, Ok(vec![1, 10, 45, 0, 3]));
+}
+
+/// A new establishment for a PDU session ID the SMF still has: the old SM
+/// context goes (its PFCP session deleted, its address free again) and the
+/// new one takes its place.
+#[tokio::test]
+async fn new_establishment_replaces_the_old_context() {
+    let core = Core::start_with_smf().await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let again = establishment_answer_in(&mut gnb, &mut ue, amf_id, 1, SNssai::new(1, None)).await;
+    assert_eq!(again, Ok(vec![1, 10, 45, 0, 2]), "the old address, free again");
+    assert_eq!(upf.received(m::SESSION_DELETION_REQUEST).len(), 1);
+    assert_eq!(upf.received(m::SESSION_ESTABLISHMENT_REQUEST).len(), 2);
+    assert_eq!(smf.session_count(), 1);
+}
+
+/// The network releases the session of a UE in CM-IDLE (here because the
+/// UPF restarted): with the skip indicator the AMF does not page; the SMF
+/// releases the session and notifies the AMF (SMContextStatusNotify), so
+/// the UE's next SERVICE ACCEPT shows the session gone.
+#[tokio::test]
+async fn idle_session_released_by_the_network() {
+    let core = Core::start_with_smf().await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, upf).await;
+
+    upf.restart(true).await;
+    until("the session released", || smf.session_count() == 0).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), gnb.recv())
+            .await
+            .is_err(),
+        "no paging"
+    );
+
+    gnb.initial_ue_message(RAN_ID + 1, service_request(&mut ue, s_tmsi(&guti), 1))
+        .await;
+    let nas = match gnb.recv().await {
+        NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_InitialContextSetup(ics),
+            ..
+        }) => {
+            use InitialContextSetupRequestProtocolIEs_EntryValue as C;
+            assert!(find_ie!(ics.protocol_i_es, C::Id_PDUSessionResourceSetupListCxtReq).is_none());
+            find_ie!(ics.protocol_i_es, C::Id_NAS_PDU).unwrap().0.clone()
+        }
+        NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_DownlinkNASTransport(dl),
+            ..
+        }) => {
+            use DownlinkNASTransportProtocolIEs_EntryValue as D;
+            find_ie!(dl.protocol_i_es, D::Id_NAS_PDU).unwrap().0.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    let accept = ue.read(&nas);
+    assert_eq!(accept.body, GmmBody::ServiceAccept);
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&[0u8, 0][..]));
+}
+
+/// The user plane security policy reaches the gNB: here the DNN requires
+/// integrity protection, which the UE does at its full rate.
+#[tokio::test]
+async fn up_security_policy_to_the_gnb() {
+    let core = Core::start_with_smf_config(|c| {
+        c.dnns[0].up_integrity = corus_smf::security::Protection::Required;
+        c.dnns[0].up_confidentiality = corus_smf::security::Protection::NotNeeded;
+    })
+    .await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let transfer: PDUSessionResourceSetupRequestTransfer =
+        decode_value(&items.0[0].pdu_session_resource_setup_request_transfer.0).unwrap();
+    use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as T;
+    let indication = find_ie!(transfer.protocol_i_es, T::Id_SecurityIndication).unwrap();
+    assert_eq!(
+        indication.integrity_protection_indication.0,
+        IntegrityProtectionIndication::REQUIRED
+    );
+    assert_eq!(
+        indication.confidentiality_protection_indication.0,
+        ConfidentialityProtectionIndication::NOT_NEEDED
+    );
+    assert_eq!(
+        indication.maximum_integrity_protected_data_rate_ul,
+        Some(MaximumIntegrityProtectedDataRate(
+            MaximumIntegrityProtectedDataRate::MAXIMUM_UE_RATE
+        ))
+    );
+}
+
+/// The gNB lost the session's tunnel (an Error Indication, which the UPF
+/// reports): the SMF buffers the downlink, and the next downlink data sets
+/// the user plane up again through the AMF. A report for another tunnel
+/// changes nothing.
+#[tokio::test]
+async fn error_indication_restores_the_user_plane() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+    let modifications = upf.received(m::SESSION_MODIFICATION_REQUEST).len();
+
+    upf.report_error_indication(GNB_N3, GNB_TEID + 1).await;
+    until("the SMF's answer", || {
+        upf.received(m::SESSION_REPORT_RESPONSE).len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        upf.received(m::SESSION_MODIFICATION_REQUEST).len(),
+        modifications,
+        "another tunnel"
+    );
+
+    upf.report_error_indication(GNB_N3, GNB_TEID).await;
+    until("buffered downlink", || {
+        last_far_action(upf) == Some(apply_action::BUFF | apply_action::NOCP)
+    })
+    .await;
+    upf.report_downlink_data().await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    assert_eq!(items.0[0].pdu_session_id.0, 1);
 }

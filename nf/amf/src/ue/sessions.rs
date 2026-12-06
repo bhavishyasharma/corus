@@ -36,8 +36,23 @@ pub struct N1N2 {
     /// For an N1 message for no PDU session (UE policy, SMS): the payload
     /// container type it goes in.
     pub container: Option<u8>,
-    /// Told whether the UE is reachable now (`true`), or being paged.
-    pub reply: Option<tokio::sync::oneshot::Sender<bool>>,
+    /// For a UE in CM-IDLE, drop the N1 message rather than page (the
+    /// skip indicator, TS 29.518 §5.2.2.3.1, TS 23.502 §4.3.4.2).
+    pub skip_ind: bool,
+    /// Told what became of the transfer.
+    pub reply: Option<tokio::sync::oneshot::Sender<Reached>>,
+}
+
+/// What became of an N1N2 message transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reached {
+    /// Sent to the UE.
+    Now,
+    /// The UE is in CM-IDLE and being paged.
+    Paging,
+    /// The UE is in CM-IDLE and the SMF asked not to page it (skip
+    /// indicator): the N1 message was not sent.
+    NotTransferred,
 }
 
 /// Request types (TS 24.501 §9.11.3.47).
@@ -200,6 +215,7 @@ impl Ue {
                 n2,
                 s_nssai: Some(session.s_nssai),
                 container: None,
+                skip_ind: false,
                 reply: None,
             })
             .await?;
@@ -211,7 +227,7 @@ impl Ue {
     /// the N1 message inside it), or N1 alone in DL NAS TRANSPORT.
     pub(super) async fn n1n2(&mut self, mut transfer: N1N2) -> Step<()> {
         if let Some(reply) = transfer.reply.take() {
-            let _ = reply.send(true);
+            let _ = reply.send(Reached::Now);
         }
         let psi = transfer.pdu_session_id;
         let nas = match transfer.n1 {
