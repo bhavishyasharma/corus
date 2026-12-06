@@ -105,7 +105,9 @@ item when it lands, with the commit.
 ## P6: Features
 
 - [ ] **F1** IPv6 and IPv4v6 PDU sessions (N3, N6, UE IP Address V6).
-- [ ] **F2** UE IP address allocation by the UPF (CHV4/CHV6).
+- [x] **F2** UE IP address allocation by the UPF (CHV4), from the
+  `ipv4AddressRanges` of `upfInfo`'s DNNs (TS 28.541); UEIP advertised.
+  CHV6 comes with F1.
 - [ ] **F3** N9, uplink classifier and branching point, several PSAs.
 - [ ] **F4** Reflective QoS (RQI) and Paging Policy Indicator.
 - [ ] **F5** GBR enforcement, packet rate, QoS monitoring.

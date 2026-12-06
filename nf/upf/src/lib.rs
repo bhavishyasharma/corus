@@ -99,8 +99,11 @@ where
         _ => anyhow::bail!("N4 is bound to the unspecified address: n4.address must say where SMFs reach it"),
     };
     let networks = config.n6_networks.iter().map(|n| n.network_instances.clone()).collect();
-    let sessions =
-        Arc::new(Sessions::new(node_id.clone(), config.n3.address, datapath).with_networks(networks, routing));
+    let sessions = Arc::new(
+        Sessions::new(node_id.clone(), config.n3.address, datapath)
+            .with_networks(networks, routing)
+            .with_pools(config.ue_pools.clone()),
+    );
     tracing::info!(addr = %socket.local_addr()?, n3 = %config.n3.address, "UPF serving N4");
     let events = sessions.datapath().take_events();
     let server = tokio::spawn(n4::serve(

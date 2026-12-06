@@ -31,9 +31,13 @@ use crate::session::{Report, Sessions};
 /// Responses kept for answering retransmissions.
 const RESPONSE_CACHE: usize = 1024;
 
-/// UP Function Features (TS 29.244 §8.2.25): FTUP, the UP function
-/// allocates F-TEIDs.
-const UP_FUNCTION_FEATURES: [u8; 2] = [0x10, 0x00];
+/// UP Function Features (TS 29.244 §8.2.25): DDND (downlink data
+/// notification delay), DLBD (DL buffering duration) and FTUP (the UP
+/// function allocates F-TEIDs), octet 5; UEIP (it allocates UE addresses),
+/// octet 7 bit 3, if it has pools.
+fn up_function_features(ueip: bool) -> Vec<u8> {
+    vec![0x02 | 0x04 | 0x10, 0x00, if ueip { 0x04 } else { 0x00 }]
+}
 
 /// Report Type (TS 29.244 §8.2.21): DLDR, USAR and ERIR.
 const REPORT_TYPE_DLDR: u8 = 0x01;
@@ -271,7 +275,10 @@ impl N4 {
                     cause::REQUEST_ACCEPTED,
                     vec![
                         ies::recovery_time_stamp(self.recovery),
-                        Ie::new(t::UP_FUNCTION_FEATURES, UP_FUNCTION_FEATURES.to_vec()),
+                        Ie::new(
+                            t::UP_FUNCTION_FEATURES,
+                            up_function_features(self.sessions.allocates_ue_addresses()),
+                        ),
                     ],
                 )
             }

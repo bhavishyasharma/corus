@@ -169,6 +169,7 @@ impl Function for Upf {
                 gateway: gateway.filter(|g| *g != Ipv4Addr::UNSPECIFIED),
             },
             n6_networks,
+            ue_pools: ue_pools(ctx.function)?,
             datapath: deployment.datapath,
         })
     }
@@ -176,6 +177,51 @@ impl Function for Upf {
     fn run(&self, config: Config, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>> {
         Box::pin(crate::run(config, stop))
     }
+}
+
+/// UE address pools: the `ipv4AddressRanges` of each DNN in `upfInfo`
+/// (TS 28.541 UpfInfo, DnnUpfInfoItem).
+fn ue_pools(function: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<crate::config::UePool>, MnsError> {
+    let attrs = corus_mns::attributes(function);
+    let mut pools = Vec::new();
+    let infos = attrs.get("upfInfo").and_then(|v| v.as_array()).into_iter().flatten();
+    for snssai in infos.filter_map(|i| i.get("sNssaiUpfInfoList")?.as_array()).flatten() {
+        for dnn in snssai
+            .get("dnnUpfInfoList")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let ranges = dnn
+                .get("ipv4AddressRanges")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .map(|r| {
+                    let address = |k: &str| {
+                        r.get(k)
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                            .ok_or_else(|| bad("upfInfo", format!("ipv4AddressRanges.{k} must be an IPv4 address")))
+                    };
+                    Ok((address("start")?, address("end")?))
+                })
+                .collect::<Result<Vec<_>, MnsError>>()?;
+            if ranges.is_empty() {
+                continue;
+            }
+            pools.push(crate::config::UePool {
+                dnn: dnn
+                    .get("dnn")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| bad("upfInfo", "dnnUpfInfoList.dnn is needed"))?
+                    .to_string(),
+                network_instance: dnn.get("networkInstance").and_then(|v| v.as_str()).map(str::to_string),
+                ranges,
+            });
+        }
+    }
+    Ok(pools)
 }
 
 #[cfg(test)]
@@ -223,6 +269,29 @@ mod tests {
         assert_eq!(config.n6_networks.len(), 1);
         assert_eq!(config.n6_networks[0].network_instances, ["ims"]);
         assert_eq!(config.n6_networks[0].gateway, Some(Ipv4Addr::new(10, 202, 0, 2)));
+    }
+
+    /// UE address pools from upfInfo's DNNs (TS 28.541 DnnUpfInfoItem).
+    #[test]
+    fn ue_pools_from_upf_info() {
+        let mut me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/upf.json")).unwrap();
+        me["UpfFunction"][0]["attributes"]["upfInfo"] = serde_json::json!([{
+            "sNssaiUpfInfoList": [{
+                "sNssai": { "sst": 1 },
+                "dnnUpfInfoList": [{
+                    "dnn": "internet",
+                    "ipv4AddressRanges": [{ "start": "10.60.0.1", "end": "10.60.0.254" }]
+                }]
+            }]
+        }]);
+        let deployment: toml::Table = toml::from_str("").unwrap();
+        let config = corus_mns::host::derive_seed(Upf, &me, &deployment).unwrap();
+        assert_eq!(config.ue_pools.len(), 1);
+        assert_eq!(config.ue_pools[0].dnn, "internet");
+        assert_eq!(
+            config.ue_pools[0].ranges,
+            [(Ipv4Addr::new(10, 60, 0, 1), Ipv4Addr::new(10, 60, 0, 254))]
+        );
     }
 
     /// The benchmark's seed (lab/bench/corus/nrm/upf.json) runs this NF.

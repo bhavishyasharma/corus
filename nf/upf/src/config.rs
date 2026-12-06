@@ -15,6 +15,9 @@ pub struct Config {
     /// Other data networks, by the Network Instances they serve
     /// ([`crate::networks`]).
     pub n6_networks: Vec<N6Network>,
+    /// Address pools the UPF allocates UEs' addresses from when the SMF
+    /// asks it to (CHV4, TS 29.244 §5.21).
+    pub ue_pools: Vec<UePool>,
     pub datapath: DatapathConfig,
 }
 
@@ -98,6 +101,17 @@ pub struct N6Network {
     pub interface: String,
     /// Its gateway, which uplink packets go to.
     pub gateway: Option<Ipv4Addr>,
+}
+
+/// UE IPv4 addresses for a DNN (TS 28.541 DnnUpfInfoItem).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UePool {
+    pub dnn: String,
+    /// The N6 Network Instance, if not the DNN.
+    pub network_instance: Option<String>,
+    /// First and last addresses.
+    pub ranges: Vec<(Ipv4Addr, Ipv4Addr)>,
 }
 
 /// How packets are forwarded.

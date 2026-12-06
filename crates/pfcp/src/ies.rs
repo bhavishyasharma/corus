@@ -402,6 +402,14 @@ pub struct UeIpAddress {
 }
 
 impl UeIpAddress {
+    /// Whether the IE asks the UP function to choose an IPv4 address
+    /// (CHV4, §8.2.62), and whether it is a destination (S/D).
+    pub fn choose_v4(ie: &Ie) -> Result<Option<bool>, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        Ok((flags & 0x10 != 0).then_some(flags & 0x04 != 0))
+    }
+
     pub fn to_ie(&self) -> Ie {
         let mut v = vec![0x02 | u8::from(self.destination) << 2];
         v.extend_from_slice(&self.ipv4.octets());

@@ -894,3 +894,78 @@ async fn data_networks_by_network_instance() {
     assert_eq!(cause_of(&deleted), cause::REQUEST_ACCEPTED);
     assert!(routes().is_empty(), "gone with the session");
 }
+
+#[tokio::test]
+async fn ue_addresses_chosen_by_the_upf() {
+    use corus_pfcp::types::message as m;
+    let config = corus_upf::config::Config {
+        n3: corus_upf::config::N3Config {
+            address: N3,
+            interface: "lo".into(),
+        },
+        ue_pools: vec![corus_upf::config::UePool {
+            dnn: "internet".into(),
+            network_instance: None,
+            ranges: vec![(Ipv4Addr::new(10, 60, 0, 1), Ipv4Addr::new(10, 60, 0, 2))],
+        }],
+        ..Default::default()
+    };
+    let memory = std::sync::Arc::new(corus_upf::datapath::Memory::default());
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    corus_upf::serve(&config, socket, memory.clone(), std::future::pending())
+        .await
+        .unwrap();
+    let mut smf = Peer::new(addr).await;
+    let setup = smf
+        .request(
+            m::ASSOCIATION_SETUP_REQUEST,
+            None,
+            vec![SMF.to_ie(), ies::recovery_time_stamp(1)],
+        )
+        .await;
+    let features = setup.ie(t::UP_FUNCTION_FEATURES).unwrap().octets().unwrap().to_vec();
+    assert!(features.len() >= 3 && features[2] & 0x04 != 0, "UEIP: {features:02x?}");
+
+    // A downlink PDR asking for a destination address (CHV4, S/D).
+    let chv4 = || {
+        Ie::grouped(
+            t::CREATE_PDR,
+            vec![
+                ies::pdr_id(1),
+                ies::precedence(255),
+                Ie::grouped(
+                    t::PDI,
+                    vec![
+                        ies::source_interface(interface::CORE),
+                        ies::network_instance("internet"),
+                        Ie::new(t::UE_IP_ADDRESS, vec![0x10 | 0x04]),
+                    ],
+                ),
+                ies::far_id(1),
+            ],
+        )
+    };
+    let chosen = |response: &corus_pfcp::Message| {
+        let created = response.ie(t::CREATED_PDR).expect("a created PDR");
+        ies::UeIpAddress::from_ie(created.child(t::UE_IP_ADDRESS).expect("the UE address")).unwrap()
+    };
+    let first = smf.establish_with(0x30, vec![chv4(), forwarding_far()]).await;
+    assert_eq!(cause_of(&first), cause::REQUEST_ACCEPTED);
+    let a = chosen(&first);
+    assert_eq!(a.ipv4, Ipv4Addr::new(10, 60, 0, 1));
+    assert!(a.destination);
+    assert!(memory.downlink.lock().unwrap().contains_key(&be_key(a.ipv4.octets())));
+    let second = smf.establish_with(0x31, vec![chv4(), forwarding_far()]).await;
+    assert_eq!(chosen(&second).ipv4, Ipv4Addr::new(10, 60, 0, 2));
+    let third = smf.establish_with(0x32, vec![chv4(), forwarding_far()]).await;
+    assert_eq!(cause_of(&third), cause::NO_RESOURCES_AVAILABLE, "the pool is used up");
+
+    // Freed with its session.
+    let deleted = smf
+        .request(m::SESSION_DELETION_REQUEST, Some(upf_seid(&first)), vec![])
+        .await;
+    assert_eq!(cause_of(&deleted), cause::REQUEST_ACCEPTED);
+    let again = smf.establish_with(0x33, vec![chv4(), forwarding_far()]).await;
+    assert_eq!(chosen(&again).ipv4, Ipv4Addr::new(10, 60, 0, 1));
+}

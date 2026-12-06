@@ -23,6 +23,7 @@ corus-pfcp = { path = "../../crates/pfcp" }
 corus-types = { path = "../../crates/types" }
 corus-upf-common = { path = "common" }
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
@@ -38,4 +39,3 @@ socket2 = { version = "0.6.5", features = ["all"] }
 
 [dev-dependencies]
 corus-smf = { path = "../smf" }
-serde_json.workspace = true
