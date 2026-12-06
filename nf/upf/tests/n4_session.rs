@@ -969,3 +969,111 @@ async fn ue_addresses_chosen_by_the_upf() {
     let again = smf.establish_with(0x33, vec![chv4(), forwarding_far()]).await;
     assert_eq!(chosen(&again).ipv4, Ipv4Addr::new(10, 60, 0, 1));
 }
+
+#[tokio::test]
+async fn applications_by_their_pfds() {
+    use corus_pfcp::types::message as m;
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let pfds = |flows: &[&str]| {
+        let contents: Vec<Ie> = flows
+            .iter()
+            .map(|f| {
+                let mut v = vec![0x01, 0];
+                v.extend_from_slice(&(f.len() as u16).to_be_bytes());
+                v.extend_from_slice(f.as_bytes());
+                Ie::new(t::PFD_CONTENTS, v)
+            })
+            .collect();
+        let mut entry = vec![Ie::new(t::APPLICATION_ID, b"video".to_vec())];
+        if !contents.is_empty() {
+            entry.push(Ie::grouped(t::PFD_CONTEXT, contents));
+        }
+        vec![Ie::grouped(t::APPLICATION_ID_S_PFDS, entry)]
+    };
+    let provisioned = smf
+        .request(
+            m::PFD_MANAGEMENT_REQUEST,
+            None,
+            pfds(&["permit out 17 from 10.201.0.2 5000 to assigned"]),
+        )
+        .await;
+    assert_eq!(cause_of(&provisioned), cause::REQUEST_ACCEPTED);
+
+    // The application's PDR: QFI 7, URR 2 reporting its start.
+    let app_pdr = Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(7),
+            ies::precedence(5),
+            Ie::grouped(
+                t::PDI,
+                vec![
+                    ies::source_interface(interface::CORE),
+                    Ie::new(t::APPLICATION_ID, b"video".to_vec()),
+                    ies::UeIpAddress {
+                        ipv4: UE,
+                        destination: true,
+                    }
+                    .to_ie(),
+                ],
+            ),
+            ies::far_id(1),
+            ies::qer_id(7),
+            ies::urr_id(2),
+        ],
+    );
+    let qfi7 = Ie::grouped(
+        t::CREATE_QER,
+        vec![ies::qer_id(7), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(7)],
+    );
+    let start = Ie::grouped(
+        t::CREATE_URR,
+        vec![
+            ies::urr_id(2),
+            ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM),
+            ies::reporting_triggers(report_trigger::START),
+        ],
+    );
+    let established = smf
+        .establish_with(
+            0x34,
+            vec![downlink_pdr(UE, None), forwarding_far(), app_pdr, qfi7, start],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let ue = be_key(UE.octets());
+    let remote = be_key([10, 201, 0, 2]);
+    assert_eq!(memory.qfi(ue, remote, 17, 5000), Some(7), "the application's flow");
+    assert_eq!(memory.qfi(ue, remote, 17, 5001), Some(0), "not the application");
+
+    // Its traffic starts: reported with the application.
+    memory.usage.lock().unwrap().insert(
+        flow(7),
+        Usage {
+            downlink_octets: 100,
+            downlink_packets: 1,
+            ..Default::default()
+        },
+    );
+    let report = smf.recv(WAIT).await.expect("a start report");
+    let usage = report.ie(t::USAGE_REPORT_80).unwrap();
+    let detected = usage
+        .child(t::APPLICATION_DETECTION_INFORMATION)
+        .expect("the application");
+    assert_eq!(detected.child(t::APPLICATION_ID).unwrap().octets().unwrap(), b"video");
+
+    // New PFDs: the session follows them; none: the application matches
+    // nothing.
+    smf.request(
+        m::PFD_MANAGEMENT_REQUEST,
+        None,
+        pfds(&["permit out 17 from 10.201.0.2 6000 to assigned"]),
+    )
+    .await;
+    assert_eq!(memory.qfi(ue, remote, 17, 5000), Some(0));
+    assert_eq!(memory.qfi(ue, remote, 17, 6000), Some(7));
+    smf.request(m::PFD_MANAGEMENT_REQUEST, None, vec![]).await;
+    assert_eq!(memory.qfi(ue, remote, 17, 6000), Some(0), "all PFDs removed");
+}

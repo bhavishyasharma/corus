@@ -30,7 +30,7 @@ async fn sessions_need_an_association() {
         .await;
     assert_eq!(cause_of(&set_deletion), cause::REQUEST_ACCEPTED);
     let pfd = smf.request(m::PFD_MANAGEMENT_REQUEST, None, vec![]).await;
-    assert_eq!(cause_of(&pfd), cause::SERVICE_NOT_SUPPORTED);
+    assert_eq!(cause_of(&pfd), cause::REQUEST_ACCEPTED);
 }
 
 #[tokio::test]

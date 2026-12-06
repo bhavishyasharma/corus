@@ -158,6 +158,43 @@ pub fn network_instance(name: &str) -> Ie {
     Ie::new(t::NETWORK_INSTANCE, v)
 }
 
+/// The flow descriptions of a PFD Contents (TS 29.244 §8.2.39): its FD
+/// and its additional ones (AFD). URLs, domain names and custom contents
+/// are skipped.
+pub fn read_pfd_flow_descriptions(ie: &Ie) -> Result<Vec<String>, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    let flags = *o.first().ok_or(Error::Truncated)?;
+    let mut at = 2;
+    let field = |o: &[u8], at: &mut usize| -> Result<Vec<u8>, Error> {
+        let len = usize::from(u16::from_be_bytes([
+            *o.get(*at).ok_or(Error::Truncated)?,
+            *o.get(*at + 1).ok_or(Error::Truncated)?,
+        ]));
+        let value = o.get(*at + 2..*at + 2 + len).ok_or(Error::Truncated)?.to_vec();
+        *at += 2 + len;
+        Ok(value)
+    };
+    let text = |v: Vec<u8>| String::from_utf8(v).map_err(|_| Error::Invalid("flow description is not text"));
+    let mut out = Vec::new();
+    // FD, URL, DN, CP, DNP in that order; then AFD, AURL, ADNP.
+    for bit in [0x01u8, 0x02, 0x04, 0x08, 0x10] {
+        if flags & bit != 0 {
+            let value = field(o, &mut at)?;
+            if bit == 0x01 {
+                out.push(text(value)?);
+            }
+        }
+    }
+    if flags & 0x20 != 0 {
+        let list = field(o, &mut at)?;
+        let mut i = 0;
+        while i < list.len() {
+            out.push(text(field(&list, &mut i)?)?);
+        }
+    }
+    Ok(out)
+}
+
 /// The name in a Network Instance: DNS labels as [`network_instance`]
 /// writes them, read back as a dotted name, or the octets as text if they
 /// are not labels.

@@ -60,6 +60,8 @@ struct Pdr {
     outer_header_removal: Option<u8>,
     /// The Network Instance of its PDI, if any.
     network_instance: Option<String>,
+    /// The Application ID of its PDI: it matches the application's PFDs.
+    application: Option<String>,
     /// The UE address is for the UPF to choose (CHV4): a destination one
     /// if `Some(true)`; cleared once chosen.
     choose_ue: Option<bool>,
@@ -67,6 +69,7 @@ struct Pdr {
 
 /// A PDI's match fields.
 struct Pdi {
+    application: Option<String>,
     /// The UE IP Address asks the UPF to choose an IPv4 address (CHV4),
     /// a destination one if `Some(true)`.
     choose_ue: Option<bool>,
@@ -519,6 +522,9 @@ pub struct Sessions {
     /// UE address pools ([`Sessions::with_pools`]) and the addresses in use.
     pools: Vec<crate::config::UePool>,
     ue_addresses: Mutex<HashSet<Ipv4Addr>>,
+    /// The PFDs of each application (PFD Management, TS 29.244 §5.4.1):
+    /// the flow descriptions PDRs with its Application ID match.
+    pfds: Mutex<HashMap<String, Vec<FlowDescription>>>,
 }
 
 impl Sessions {
@@ -535,6 +541,53 @@ impl Sessions {
             routing: Arc::new(crate::networks::Recorded::default()),
             pools: Vec::new(),
             ue_addresses: Mutex::default(),
+            pfds: Mutex::default(),
+        }
+    }
+
+    /// PFD Management (TS 29.244 §6.2.5): `apps` gives each application
+    /// its PFDs' flow descriptions, replacing those it had; an empty list
+    /// removes them. With `all`, applications not in `apps` lose theirs.
+    /// Sessions whose PDRs name a changed application are classified
+    /// anew. Flow descriptions the datapath cannot match are left out.
+    pub fn set_pfds(&self, apps: Vec<(String, Vec<String>)>, all: bool) {
+        let mut changed: Vec<String> = Vec::new();
+        {
+            let mut pfds = self.pfds.lock().unwrap_or_else(|e| e.into_inner());
+            if all {
+                changed.extend(pfds.keys().cloned());
+                pfds.clear();
+            }
+            for (app, descriptions) in apps {
+                let flows: Vec<FlowDescription> = descriptions
+                    .iter()
+                    .filter_map(|d| match d.parse::<FlowDescription>() {
+                        Ok(f) if f.datapath_supported().is_ok() => Some(f),
+                        _ => {
+                            tracing::warn!(app, flow = %d, "PFD flow description not supported");
+                            None
+                        }
+                    })
+                    .collect();
+                tracing::info!(app, pfds = flows.len(), "PFDs provisioned");
+                if flows.is_empty() {
+                    pfds.remove(&app);
+                } else {
+                    pfds.insert(app.clone(), flows);
+                }
+                changed.push(app);
+            }
+        }
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for session in sessions.values_mut() {
+            if session
+                .pdrs
+                .values()
+                .any(|p| p.application.as_ref().is_some_and(|a| changed.contains(a)))
+            {
+                self.classify(session);
+                self.install(session);
+            }
         }
     }
 
@@ -625,7 +678,7 @@ impl Sessions {
         let ue = session
             .pdrs
             .values()
-            .find(|p| p.source_interface == interface::CORE && p.sdf.is_empty())
+            .find(|p| p.source_interface == interface::CORE && !is_flow(p))
             .and_then(|p| p.ue_ipv4);
         let name = session
             .pdrs
@@ -1016,6 +1069,7 @@ impl Sessions {
                 pdr.sdf = p.sdf;
                 pdr.network_instance = p.network_instance;
                 pdr.choose_ue = p.choose_ue;
+                pdr.application = p.application;
             }
             if let Some(far) = ie.child(t::FAR_ID) {
                 pdr.far_id = Some(ies::read_uint(far)? as u32);
@@ -1323,6 +1377,19 @@ impl Sessions {
             .keys()
             .map(|id| (*id, measured(session, &counts, *id)))
             .collect();
+        // The application a URR's PDRs detect, for start and stop reports.
+        let applications: HashMap<u32, String> = session
+            .urrs
+            .keys()
+            .filter_map(|id| {
+                let app = session
+                    .pdrs
+                    .values()
+                    .filter(|p| p.urr_ids.contains(id))
+                    .find_map(|p| p.application.clone())?;
+                Some((*id, app))
+            })
+            .collect();
         let now = Instant::now();
         let end = ies::ntp_now();
         let mut out = Vec::new();
@@ -1352,6 +1419,15 @@ impl Sessions {
             if urr.method & ies::MEASUREMENT_METHOD_DURAT != 0 {
                 let seconds = (urr.duration - urr.duration_reported).as_secs();
                 report.push(ies::uint(t::DURATION_MEASUREMENT, seconds, 4));
+            }
+            // Start or stop of an application's traffic (§8.2.73).
+            if trigger & (ies::report_trigger::START | ies::report_trigger::STOPT) != 0
+                && let Some(app) = applications.get(id)
+            {
+                report.push(Ie::grouped(
+                    t::APPLICATION_DETECTION_INFORMATION,
+                    vec![Ie::new(t::APPLICATION_ID, app.as_bytes().to_vec())],
+                ));
             }
             out.push(Ie::grouped(ie_type, report));
             urr.seqn = urr.seqn.wrapping_add(1);
@@ -1562,7 +1638,12 @@ impl Sessions {
             .child(t::NETWORK_INSTANCE)
             .map(ies::read_network_instance)
             .transpose()?;
+        let application = pdi
+            .child(t::APPLICATION_ID)
+            .and_then(|a| a.octets())
+            .map(|o| String::from_utf8_lossy(o).into_owned());
         Ok(Pdi {
+            application,
             choose_ue,
             network_instance,
             source_interface,
@@ -1599,6 +1680,7 @@ impl Sessions {
                 outer_header_removal: read_ohr(ie)?,
                 network_instance: pdi.network_instance,
                 choose_ue: pdi.choose_ue,
+                application: pdi.application,
             },
         ))
     }
@@ -1741,7 +1823,7 @@ impl Sessions {
         // A volume quota used up: nothing is forwarded until a new one.
         let blocked = session.urrs.values().any(|u| u.exhausted);
         // The PDRs with SDF filters refine the session's own: the flows.
-        for pdr in session.pdrs.values().filter(|p| p.sdf.is_empty()) {
+        for pdr in session.pdrs.values().filter(|p| !is_flow(p)) {
             let far = pdr.far_id.and_then(|id| session.fars.get(&id));
             // A closed gate of one of its QERs, in the PDR's direction.
             let qers = || pdr.qer_ids.iter().filter_map(|id| session.qers.get(id));
@@ -1860,7 +1942,7 @@ fn derive_qos(session: &mut Session) {
     session.session_qer = session
         .pdrs
         .values()
-        .filter(|p| p.sdf.is_empty())
+        .filter(|p| !is_flow(p))
         .find_map(|p| p.qer_ids.first().copied());
     let qer = session.session_qer.and_then(|id| session.qers.get(&id));
     session.qfi = qer.and_then(|q| q.qfi).unwrap_or(0);
@@ -1876,14 +1958,15 @@ impl Sessions {
         let ue = session
             .pdrs
             .values()
-            .find(|p| p.source_interface == interface::CORE && p.sdf.is_empty())
+            .find(|p| p.source_interface == interface::CORE && !is_flow(p))
             .and_then(|p| p.ue_ipv4);
         let mut keys: HashMap<FlowKey, FlowValue> = HashMap::new();
         let mut ul_keys: HashMap<FlowKey, FlowValue> = HashMap::new();
         let mut policers: HashMap<FlowPolicerKey, Policer> = HashMap::new();
         if let Some(ue) = ue {
             let ue = be_key(ue.octets());
-            for pdr in session.pdrs.values().filter(|p| !p.sdf.is_empty()) {
+            let pfds = self.pfds.lock().unwrap_or_else(|e| e.into_inner());
+            for pdr in session.pdrs.values().filter(|p| is_flow(p)) {
                 let flow_qer = pdr
                     .qer_ids
                     .iter()
@@ -1899,7 +1982,9 @@ impl Sessions {
                 } else {
                     &mut ul_keys
                 };
-                for f in &pdr.sdf {
+                // Its SDF filters, and its application's PFDs.
+                let app_flows = pdr.application.as_ref().and_then(|a| pfds.get(a));
+                for f in pdr.sdf.iter().chain(app_flows.into_iter().flatten()) {
                     let key = FlowKey {
                         ue,
                         remote: f.remote.map_or(0, |(a, _)| be_key(a.octets())),
@@ -1971,9 +2056,15 @@ impl Sessions {
     }
 }
 
+/// Whether a PDR is a QoS flow's (it has SDF filters or an Application
+/// ID), rather than one of the session's own.
+fn is_flow(pdr: &Pdr) -> bool {
+    !pdr.sdf.is_empty() || pdr.application.is_some()
+}
+
 /// The QFI of a PDR's traffic: its flow QER's, or the session's default.
 fn pdr_qfi(session: &Session, pdr: &Pdr) -> u8 {
-    if pdr.sdf.is_empty() {
+    if !is_flow(pdr) {
         return session.qfi;
     }
     pdr.qer_ids
@@ -2018,7 +2109,7 @@ fn downlink_report(s: &Session, qfi: Option<u8>) -> Option<Report> {
     let pdr = s
         .pdrs
         .iter()
-        .find(|(_, p)| p.source_interface == interface::CORE && p.sdf.is_empty() && p.ue_ipv4.is_some())
+        .find(|(_, p)| p.source_interface == interface::CORE && !is_flow(p) && p.ue_ipv4.is_some())
         .map(|(id, _)| *id)?;
     Some(Report {
         peer: s.peer,

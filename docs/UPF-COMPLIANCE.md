@@ -28,8 +28,8 @@ item when it lands, with the commit.
 - [x] **N3** Send Heartbeats to associated SMFs; on a restart (new Recovery
   Time Stamp) or no answer, drop that SMF's sessions (§6.2.2, §6.2.6).
 - [x] **N4** Answer Association Update (§6.2.7) and Session Set Deletion
-  (§6.2.8); answer PFD Management and Session Set Modification with a
-  cause rather than not at all. Also fixed: `corus_pfcp::is_request` took
+  (§6.2.8); answer Session Set Modification with a cause rather than not
+  at all (PFD Management: F6). Also fixed: `corus_pfcp::is_request` took
   Node Report and Session Set requests (12, 14, 16) for responses.
 - [x] **N5** Answer an unsupported PFCP version with Version Not Supported
   Response.
@@ -111,7 +111,10 @@ item when it lands, with the commit.
 - [ ] **F3** N9, uplink classifier and branching point, several PSAs.
 - [ ] **F4** Reflective QoS (RQI) and Paging Policy Indicator.
 - [ ] **F5** GBR enforcement, packet rate, QoS monitoring.
-- [ ] **F6** Application detection: PFD Management, Application ID.
+- [x] **F6** Application detection: PFD Management, Application ID. PDRs
+  with an Application ID match its PFDs' flow descriptions (as SDF filters;
+  URL and domain PFDs need DPI, which XDP does not do, and are left out);
+  start and stop reports carry the Application Detection Information.
 - [ ] **F7** Traffic steering and N6 tunnelling.
 - [ ] **F8** Ethernet and Unstructured PDU sessions.
 - [ ] **F9** Framed Routing.

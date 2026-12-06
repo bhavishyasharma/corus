@@ -32,11 +32,11 @@ use crate::session::{Report, Sessions};
 const RESPONSE_CACHE: usize = 1024;
 
 /// UP Function Features (TS 29.244 §8.2.25): DDND (downlink data
-/// notification delay), DLBD (DL buffering duration) and FTUP (the UP
-/// function allocates F-TEIDs), octet 5; UEIP (it allocates UE addresses),
-/// octet 7 bit 3, if it has pools.
+/// notification delay), DLBD (DL buffering duration), FTUP (the UP
+/// function allocates F-TEIDs) and PFDM (PFD management), octet 5; UEIP
+/// (it allocates UE addresses), octet 7 bit 3, if it has pools.
 fn up_function_features(ueip: bool) -> Vec<u8> {
-    vec![0x02 | 0x04 | 0x10, 0x00, if ueip { 0x04 } else { 0x00 }]
+    vec![0x02 | 0x04 | 0x10 | 0x20, 0x00, if ueip { 0x04 } else { 0x00 }]
 }
 
 /// Report Type (TS 29.244 §8.2.21): DLDR, USAR and ERIR.
@@ -320,12 +320,53 @@ impl N4 {
                 cause::SERVICE_NOT_SUPPORTED,
                 vec![],
             ),
-            m::PFD_MANAGEMENT_REQUEST => Message::new(
-                m::PFD_MANAGEMENT_RESPONSE,
-                None,
-                seq,
-                vec![ies::cause(cause::SERVICE_NOT_SUPPORTED), self.node_id.to_ie()],
-            ),
+            // PFD Management (§6.2.5): each Application ID's PFDs replace
+            // what it had; none removes them; a request with no
+            // application removes every application's.
+            m::PFD_MANAGEMENT_REQUEST => {
+                let mut apps = Vec::new();
+                for entry in request.all(t::APPLICATION_ID_S_PFDS) {
+                    let Some(app) = entry.child(t::APPLICATION_ID).and_then(|a| a.octets()) else {
+                        return Some(Message::new(
+                            m::PFD_MANAGEMENT_RESPONSE,
+                            None,
+                            seq,
+                            vec![
+                                ies::cause(cause::MANDATORY_IE_MISSING),
+                                ies::offending_ie(t::APPLICATION_ID),
+                                self.node_id.to_ie(),
+                            ],
+                        ));
+                    };
+                    let mut flows = Vec::new();
+                    for contents in entry.all(t::PFD_CONTEXT).flat_map(|c| c.all(t::PFD_CONTENTS)) {
+                        match ies::read_pfd_flow_descriptions(contents) {
+                            Ok(f) => flows.extend(f),
+                            Err(_) => {
+                                return Some(Message::new(
+                                    m::PFD_MANAGEMENT_RESPONSE,
+                                    None,
+                                    seq,
+                                    vec![
+                                        ies::cause(cause::MANDATORY_IE_INCORRECT),
+                                        ies::offending_ie(t::PFD_CONTENTS),
+                                        self.node_id.to_ie(),
+                                    ],
+                                ));
+                            }
+                        }
+                    }
+                    apps.push((String::from_utf8_lossy(app).into_owned(), flows));
+                }
+                let all = apps.is_empty();
+                self.sessions.set_pfds(apps, all);
+                Message::new(
+                    m::PFD_MANAGEMENT_RESPONSE,
+                    None,
+                    seq,
+                    vec![ies::cause(cause::REQUEST_ACCEPTED), self.node_id.to_ie()],
+                )
+            }
             m::SESSION_ESTABLISHMENT_REQUEST if node.as_ref().is_some_and(|n| !self.peers.contains_key(n)) => {
                 let cp_seid = request
                     .ie(t::F_SEID)
