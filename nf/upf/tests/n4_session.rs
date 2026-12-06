@@ -161,6 +161,8 @@ async fn a_rejected_modification_changes_nothing() {
     // rejected, with the SMF's SEID.
     let response = smf.modify(seid, vec![far(9), update(99)]).await;
     assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
+    let failed = response.ie(t::FAILED_RULE_ID).unwrap().octets().unwrap().to_vec();
+    assert_eq!(failed, [1, 0, 0, 0, 99], "FAR 99");
     assert_eq!(response.header.seid, Some(0x22), "the SMF's SEID");
     let response = smf.modify(seid, vec![update(9)]).await;
     assert_eq!(

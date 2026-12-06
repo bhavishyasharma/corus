@@ -67,9 +67,11 @@ pub async fn serve<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let node_id = match socket.local_addr()?.ip() {
-        IpAddr::V4(a) if !a.is_unspecified() => NodeId::Ipv4(a),
-        _ => NodeId::Ipv4(config.n3.address),
+    // The Node ID and F-SEID address: where SMFs reach N4.
+    let node_id = match (config.n4.address, socket.local_addr()?.ip()) {
+        (Some(a), _) => NodeId::Ipv4(a),
+        (None, IpAddr::V4(a)) if !a.is_unspecified() => NodeId::Ipv4(a),
+        _ => anyhow::bail!("N4 is bound to the unspecified address: n4.address must say where SMFs reach it"),
     };
     let sessions = Arc::new(Sessions::new(node_id.clone(), config.n3.address, datapath));
     tracing::info!(addr = %socket.local_addr()?, n3 = %config.n3.address, "UPF serving N4");

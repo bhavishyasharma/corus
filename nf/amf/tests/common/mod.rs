@@ -441,6 +441,7 @@ impl Core {
                 nrf: Some(amf_nrf),
                 n4: corus_smf::config::N4Config {
                     bind: "127.0.0.1:0".parse().unwrap(),
+                    address: None,
                 },
                 upf: corus_smf::config::UpfConfig { n4: fake.addr },
                 ..Default::default()

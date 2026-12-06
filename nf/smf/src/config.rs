@@ -70,12 +70,17 @@ impl Default for SbiConfig {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct N4Config {
     pub bind: SocketAddr,
+    /// The address the UPF reaches N4 at: the SMF's Node ID and the
+    /// address of its F-SEIDs, where the UPF sends reports. Needed when
+    /// `bind` is the unspecified address; else `bind`'s.
+    pub address: Option<Ipv4Addr>,
 }
 
 impl Default for N4Config {
     fn default() -> Self {
         N4Config {
             bind: SocketAddr::from(([127, 0, 0, 1], corus_pfcp::PORT)),
+            address: None,
         }
     }
 }

@@ -70,12 +70,24 @@ impl N4 {
     /// Bind the N4 socket and start receiving; then keep an association with
     /// the UPF.
     pub async fn start(bind: SocketAddr, upf: SocketAddr) -> anyhow::Result<Arc<Self>> {
+        N4::start_as(bind, None, upf).await
+    }
+
+    /// [`N4::start`], with `address` as the SMF's Node ID and F-SEID
+    /// address, where the UPF reaches it (needed if `bind` is the
+    /// unspecified address).
+    pub async fn start_as(
+        bind: SocketAddr,
+        address: Option<std::net::Ipv4Addr>,
+        upf: SocketAddr,
+    ) -> anyhow::Result<Arc<Self>> {
         let socket = UdpSocket::bind(bind).await?;
         let local = socket.local_addr()?;
-        let node_id = match local.ip() {
-            IpAddr::V4(a) if !a.is_unspecified() => NodeId::Ipv4(a),
-            IpAddr::V6(a) if !a.is_unspecified() => NodeId::Ipv6(a),
-            _ => NodeId::Ipv4(std::net::Ipv4Addr::LOCALHOST),
+        let node_id = match (address, local.ip()) {
+            (Some(a), _) => NodeId::Ipv4(a),
+            (None, IpAddr::V4(a)) if !a.is_unspecified() => NodeId::Ipv4(a),
+            (None, IpAddr::V6(a)) if !a.is_unspecified() => NodeId::Ipv6(a),
+            _ => anyhow::bail!("N4 is bound to the unspecified address: n4.address must say where the UPF reaches it"),
         };
         let (reports_tx, reports) = mpsc::unbounded_channel();
         let n4 = Arc::new(N4 {

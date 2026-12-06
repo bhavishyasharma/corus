@@ -157,7 +157,7 @@ struct Session {
     node: NodeId,
     /// The SMF's SEID, for the header of responses.
     cp_seid: u64,
-    /// Where the SMF sent the establishment from: reports go there.
+    /// Where reports go: the CP F-SEID's address.
     peer: SocketAddr,
     pdrs: BTreeMap<u16, Pdr>,
     fars: BTreeMap<u32, Far>,
@@ -233,25 +233,62 @@ struct Reject {
     cause: u8,
     /// The IE missing or wrong, for the Offending IE (TS 29.244 §8.2.22).
     offending: Option<u16>,
+    /// The rule that could not be created or modified, for the Failed
+    /// Rule ID (§8.2.80): its type and ID.
+    failed_rule: Option<(u8, u32)>,
 }
+
+/// Rule ID types of the Failed Rule ID (TS 29.244 §8.2.80).
+const RULE_PDR: u8 = 0;
+const RULE_FAR: u8 = 1;
+const RULE_QER: u8 = 2;
+const RULE_URR: u8 = 3;
 
 impl Reject {
     fn new(cause: u8) -> Self {
-        Reject { cause, offending: None }
+        Reject {
+            cause,
+            offending: None,
+            failed_rule: None,
+        }
     }
 
     /// A mandatory IE of type `ty` is missing.
     fn missing(ty: u16) -> Self {
         Reject {
-            cause: cause::MANDATORY_IE_MISSING,
             offending: Some(ty),
+            ..Reject::new(cause::MANDATORY_IE_MISSING)
         }
     }
 
-    /// The Cause IE, and the Offending IE if there is one.
+    /// Rule `id` of type `kind` cannot be created or modified.
+    fn failed(kind: u8, id: u32) -> Self {
+        Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE).rule(kind, id)
+    }
+
+    /// Name the rule, if this is a rule failure that names none yet.
+    fn rule(mut self, kind: u8, id: u32) -> Self {
+        if self.cause == cause::RULE_CREATION_MODIFICATION_FAILURE && self.failed_rule.is_none() {
+            self.failed_rule = Some((kind, id));
+        }
+        self
+    }
+
+    /// The Cause IE, and the Offending IE and Failed Rule ID if there are
+    /// any.
     fn ies(&self) -> Vec<Ie> {
         let mut out = vec![ies::cause(self.cause)];
         out.extend(self.offending.map(ies::offending_ie));
+        if let Some((kind, id)) = self.failed_rule {
+            // A PDR ID has two octets; FAR, QER and URR IDs four.
+            let mut v = vec![kind & 0x1f];
+            if kind == RULE_PDR {
+                v.extend_from_slice(&(id as u16).to_be_bytes());
+            } else {
+                v.extend_from_slice(&id.to_be_bytes());
+            }
+            out.push(Ie::new(t::FAILED_RULE_ID, v));
+        }
         out
     }
 }
@@ -362,7 +399,9 @@ impl Sessions {
         let mut session = Session {
             node,
             cp_seid: cp.seid,
-            peer: from,
+            // Reports go to the CP F-SEID's address (TS 29.244 §7.5.8), at
+            // the port the SMF uses (PFCP's, for a real one).
+            peer: SocketAddr::new(cp.ipv4.map_or(from.ip(), std::net::IpAddr::V4), from.port()),
             pdrs: BTreeMap::new(),
             fars: BTreeMap::new(),
             qers: BTreeMap::new(),
@@ -563,7 +602,7 @@ impl Sessions {
             let f = FSeid::from_ie(f)?;
             session.cp_seid = f.seid;
             if let Some(a) = f.ipv4.filter(|a| std::net::IpAddr::V4(*a) != session.peer.ip()) {
-                session.peer = SocketAddr::from((a, corus_pfcp::PORT));
+                session.peer = SocketAddr::new(std::net::IpAddr::V4(a), session.peer.port());
             }
         }
         let mut choose_ids = HashMap::new();
@@ -587,11 +626,11 @@ impl Sessions {
             {
                 allocated.extend(p.teid);
             }
-            let pdi = pdi?;
+            let pdi = pdi.map_err(|r| r.rule(RULE_PDR, u32::from(id)))?;
             let pdr = session
                 .pdrs
                 .get_mut(&id)
-                .ok_or(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
+                .ok_or(Reject::failed(RULE_PDR, u32::from(id)))?;
             if let Some(p) = pdi {
                 if p.chosen {
                     updated.push((id, p.teid.expect("chosen")));
@@ -626,10 +665,7 @@ impl Sessions {
         }
         for ie in request.all(t::UPDATE_FAR) {
             let id = rule_id(ie, t::FAR_ID)?;
-            let far = session
-                .fars
-                .get_mut(&id)
-                .ok_or(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
+            let far = session.fars.get_mut(&id).ok_or(Reject::failed(RULE_FAR, id))?;
             if let Some(action) = ie.child(t::APPLY_ACTION) {
                 far.action = ies::read_apply_action(action)?;
             }
@@ -663,10 +699,7 @@ impl Sessions {
         }
         for ie in request.all(t::UPDATE_QER) {
             let id = rule_id(ie, t::QER_ID)?;
-            let qer = session
-                .qers
-                .get_mut(&id)
-                .ok_or(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
+            let qer = session.qers.get_mut(&id).ok_or(Reject::failed(RULE_QER, id))?;
             update_qer(qer, ie)?;
         }
         for ie in request.all(t::REMOVE_QER) {
@@ -686,10 +719,7 @@ impl Sessions {
         }
         for ie in request.all(t::UPDATE_URR) {
             let id = rule_id(ie, t::URR_ID)?;
-            let urr = session
-                .urrs
-                .get_mut(&id)
-                .ok_or(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
+            let urr = session.urrs.get_mut(&id).ok_or(Reject::failed(RULE_URR, id))?;
             update_urr(urr, ie, counted)?;
         }
         let removed: Vec<u32> = request
@@ -1006,7 +1036,9 @@ impl Sessions {
 
     fn parse_pdr(&self, ie: &Ie, choose_ids: &mut HashMap<u8, u32>) -> Result<(u16, Pdr), Reject> {
         let id = ies::read_uint(ie.child(t::PDR_ID).ok_or(Reject::missing(t::PDR_ID))?)? as u16;
-        let pdi = self.parse_pdi(ie.child(t::PDI).ok_or(Reject::missing(t::PDI))?, choose_ids)?;
+        let pdi = self
+            .parse_pdi(ie.child(t::PDI).ok_or(Reject::missing(t::PDI))?, choose_ids)
+            .map_err(|r| r.rule(RULE_PDR, u32::from(id)))?;
         let far_id = ie.child(t::FAR_ID).map(ies::read_uint).transpose()?.map(|v| v as u32);
         let precedence = ie
             .child(t::PRECEDENCE)
@@ -1328,7 +1360,7 @@ fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
         .and_then(|o| o.first().copied())
         .ok_or(Reject::missing(t::MEASUREMENT_METHOD))?;
     if method & ies::MEASUREMENT_METHOD_VOLUM == 0 {
-        return Err(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE));
+        return Err(Reject::failed(RULE_URR, id));
     }
     let mut urr = Urr {
         triggers: 0,

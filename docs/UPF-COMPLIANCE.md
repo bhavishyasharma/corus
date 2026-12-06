@@ -32,11 +32,12 @@ item when it lands, with the commit.
   Node Report and Session Set requests (12, 14, 16) for responses.
 - [x] **N5** Answer an unsupported PFCP version with Version Not Supported
   Response.
-- [ ] **N6** Offending IE in responses with Mandatory IE missing/incorrect;
+- [x] **N6** Offending IE in responses with Mandatory IE missing/incorrect;
   Failed Rule ID with Rule creation/modification failure. Done for node
-  messages and for missing IEs in session rules; Failed Rule ID remains.
-- [ ] **N7** The UPF's F-SEID and Node ID carry the N4 address, not N3's,
-  when N4 is bound to the unspecified address.
+  messages and session rules.
+- [x] **N7** The UPF's F-SEID and Node ID carry the N4 address, not N3's,
+  when N4 is bound to the unspecified address (`n4.address`, from
+  `EP_N4` in a VNF).
 
 ## P3: Session correctness
 
@@ -58,7 +59,8 @@ item when it lands, with the commit.
 
 - [x] **R1** Retransmit Session Report Requests (T1/N1, §6.4); act on the
   Report Response's cause (context not found: delete the session).
-- [ ] **R2** Send reports to the CP F-SEID's address on the PFCP port.
+- [x] **R2** Send reports to the CP F-SEID's address (at the port the SMF
+  sends from, PFCP's for a real SMF).
 - [ ] **R3** URRs measure the PDRs that list them (per rating group), not the
   whole session.
 - [ ] **R4** Reporting triggers: only those the URR asks for; VOLTH, then

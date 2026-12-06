@@ -129,6 +129,12 @@ impl Function for Smf {
                         n4
                     },
                 )?,
+                // Bound to any address in a VNF: the managed one is how
+                // the UPF reaches it.
+                address: match n4.ip() {
+                    std::net::IpAddr::V4(a) if !a.is_unspecified() => Some(a),
+                    _ => None,
+                },
             },
             upf: UpfConfig {
                 n4: SocketAddr::new(upf, corus_pfcp::PORT),

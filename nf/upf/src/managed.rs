@@ -107,6 +107,12 @@ impl Function for Upf {
         Ok(Config {
             n4: N4Config {
                 bind: ctx.listen("n4", "EP_N4", n4)?,
+                // Bound to any address in a VNF: the managed one is how
+                // SMFs reach it.
+                address: match n4.ip() {
+                    IpAddr::V4(a) if !a.is_unspecified() => Some(a),
+                    _ => None,
+                },
                 ..defaults.n4
             },
             n3: N3Config {

@@ -19,6 +19,10 @@ pub struct Config {
 pub struct N4Config {
     /// The PFCP address.
     pub bind: SocketAddr,
+    /// The address SMFs reach N4 at: the UPF's Node ID and the address of
+    /// its F-SEIDs. Needed when `bind` is the unspecified address; else
+    /// `bind`'s.
+    pub address: Option<Ipv4Addr>,
     /// Milliseconds between Heartbeat Requests to each associated SMF
     /// (TS 29.244 §6.2.2).
     pub heartbeat_interval_ms: u64,
@@ -35,6 +39,7 @@ impl Default for N4Config {
     fn default() -> Self {
         N4Config {
             bind: SocketAddr::from(([127, 0, 0, 2], corus_pfcp::PORT)),
+            address: None,
             heartbeat_interval_ms: 10_000,
             t1_ms: 3_000,
             n1: 3,
