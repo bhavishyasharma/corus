@@ -205,7 +205,7 @@ async fn usage_is_reported() {
     .unwrap();
     // Counted by UE and QoS flow: the SMF's default flow is QFI 1.
     let ue = corus_upf_common::FlowPolicerKey {
-        ue: be_key(UE.octets()),
+        session: memory.session_of(be_key(UE.octets())),
         qfi: 1,
         _pad: [0; 3],
     };
@@ -259,14 +259,14 @@ async fn ambr_is_enforced() {
     };
     let established = session::establish(&n4, 0x4001, UE, "internet", rules).await.unwrap();
     let ue = be_key(UE.octets());
-    let policer = memory.policers.lock().unwrap()[&ue];
+    let policer = memory.policers.lock().unwrap()[&memory.session_of(ue)];
     assert_eq!(policer.uplink, Bucket::for_rate(100_000_000));
     assert_eq!(policer.downlink.rate, 2_000_000_000 / 8, "octets per second");
     // A new Session-AMBR from the PCF.
     session::update_ambr(&n4, established.upf_seid, (10_000, 20_000))
         .await
         .unwrap();
-    let policer = memory.policers.lock().unwrap()[&ue];
+    let policer = memory.policers.lock().unwrap()[&memory.session_of(ue)];
     assert_eq!(policer.uplink, Bucket::for_rate(10_000_000));
     assert_eq!(policer.downlink, Bucket::for_rate(20_000_000));
     session::delete(&n4, established.upf_seid).await.unwrap();
@@ -373,7 +373,7 @@ async fn qos_flows() {
     assert_eq!(memory.qfi(ue, server, 17, 5001), Some(1));
     assert_eq!(memory.qfi(ue, server, 1, 0), Some(1));
     let voice = FlowPolicerKey {
-        ue,
+        session: memory.session_of(ue),
         qfi: 2,
         _pad: [0; 3],
     };
@@ -438,7 +438,7 @@ async fn volume_quota_is_enforced() {
         .await
         .unwrap();
     let ue = corus_upf_common::FlowPolicerKey {
-        ue: be_key(UE.octets()),
+        session: memory.session_of(be_key(UE.octets())),
         qfi: 1,
         _pad: [0; 3],
     };
@@ -460,7 +460,7 @@ async fn volume_quota_is_enforced() {
             .unwrap()
             .values()
             .all(|r| r.action == ACTION_FORWARD);
-        let downlink = memory.downlink.lock().unwrap()[&ue.ue].action == ACTION_FORWARD;
+        let downlink = memory.downlink.lock().unwrap()[&be_key(UE.octets())].action == ACTION_FORWARD;
         uplink && downlink
     };
     assert!(forwarding());
@@ -481,7 +481,10 @@ async fn volume_quota_is_enforced() {
     };
     assert_eq!((usage.uplink_octets, usage.downlink_octets), (4_000, 7_000));
     assert!(!forwarding(), "traffic dropped once the quota is used up");
-    assert_eq!(memory.downlink.lock().unwrap()[&ue.ue].action, ACTION_DROP);
+    assert_eq!(
+        memory.downlink.lock().unwrap()[&be_key(UE.octets())].action,
+        ACTION_DROP
+    );
 
     // A new quota: forwarding again, counted from now.
     session::update_quota(&n4, established.upf_seid, 5_000).await.unwrap();

@@ -65,7 +65,7 @@ static TUNNELS: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 0
 #[map(name = "BUFFERED")]
 static BUFFERED: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
-/// Rate limits per UE (`POLICER_MAP`): the session's AMBR.
+/// Rate limits per session (`POLICER_MAP`): its AMBR.
 #[map(name = "POLICERS")]
 static POLICERS: HashMap<u32, Policer> = HashMap::with_max_entries(65_536, 0);
 
@@ -148,8 +148,8 @@ fn config(index: u32) -> u32 {
 /// with rate 0, every packet passes. The bucket is shared by the CPUs
 /// without a lock, so concurrent packets may overshoot it slightly.
 #[inline(always)]
-fn within_rate(ue: u32, octets: u64, uplink: bool) -> bool {
-    match POLICERS.get_ptr_mut(&ue) {
+fn within_rate(session: u32, octets: u64, uplink: bool) -> bool {
+    match POLICERS.get_ptr_mut(&session) {
         Some(p) => take(p, octets, uplink),
         None => true,
     }
@@ -158,8 +158,8 @@ fn within_rate(ue: u32, octets: u64, uplink: bool) -> bool {
 /// The policer of the UE's QoS flow `qfi`, if it has one: whether the
 /// packet is within its rate, and whether the flow is GBR.
 #[inline(always)]
-fn flow_policer(ue: u32, qfi: u8, octets: u64, uplink: bool) -> (bool, bool) {
-    let key = FlowPolicerKey { ue, qfi, _pad: [0; 3] };
+fn flow_policer(session: u32, qfi: u8, octets: u64, uplink: bool) -> (bool, bool) {
+    let key = FlowPolicerKey { session, qfi, _pad: [0; 3] };
     match FLOW_POLICERS.get_ptr_mut(&key) {
         Some(p) => (take(p, octets, uplink), unsafe { (*p).gbr } != 0),
         None => (true, false),
@@ -193,8 +193,8 @@ fn take(p: *mut Policer, octets: u64, uplink: bool) -> bool {
 /// Add one packet of `octets` to the usage of the UE's QoS flow `qfi`, in
 /// its direction. A flow with no entry (no session asked for usage) is not
 /// counted.
-fn add_usage(ue: u32, qfi: u8, octets: u64, uplink: bool) {
-    let key = FlowPolicerKey { ue, qfi, _pad: [0; 3] };
+fn add_usage(session: u32, qfi: u8, octets: u64, uplink: bool) {
+    let key = FlowPolicerKey { session, qfi, _pad: [0; 3] };
     if let Some(u) = USAGE.get_ptr_mut(&key) {
         // This CPU's own copy: no other CPU writes it.
         unsafe {
@@ -218,9 +218,9 @@ fn count(index: u32) {
 /// The QoS flow of a packet in `flows`: of the keys for `ue`, `remote`,
 /// `proto` and `port` it matches, the one of the lowest precedence.
 #[inline(always)]
-fn best_flow(flows: &HashMap<FlowKey, FlowValue>, ue: u32, remote: u32, proto: u8, port: u16) -> Option<FlowValue> {
+fn best_flow(flows: &HashMap<FlowKey, FlowValue>, session: u32, remote: u32, proto: u8, port: u16) -> Option<FlowValue> {
     let mut best: Option<FlowValue> = None;
-    for key in FlowKey::lookups(ue, remote, proto, port).iter() {
+    for key in FlowKey::lookups(session, remote, proto, port).iter() {
         if let Some(v) = unsafe { flows.get(key) }
             && best.is_none_or(|b| v.precedence < b.precedence)
         {
@@ -395,7 +395,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     // The uplink flow the packet matches: its QFI, and where it goes.
     let flow = if rule.flows != 0 && !toward_ue {
         let (proto, port) = proto_port(ctx, 2)?;
-        best_flow(&UL_FLOWS, ue, raw32(ctx, ETH + 16)?, proto, port)
+        best_flow(&UL_FLOWS, rule.session, raw32(ctx, ETH + 16)?, proto, port)
     } else {
         None
     };
@@ -407,11 +407,11 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     }
     let octets = u64::from(be16(ctx, ETH + 2)?);
     let (within, gbr) = if qfi != 0 {
-        flow_policer(ue, qfi, octets, !toward_ue)
+        flow_policer(rule.session, qfi, octets, !toward_ue)
     } else {
         (true, false)
     };
-    if !within || (!gbr && !within_rate(ue, octets, !toward_ue)) {
+    if !within || (!gbr && !within_rate(rule.session, octets, !toward_ue)) {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
@@ -424,7 +424,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     };
     if !tunnel {
         count(COUNTER_UPLINK);
-        add_usage(ue, counted_qfi, octets, true);
+        add_usage(rule.session, counted_qfi, octets, true);
         return Ok(XDP_PASS);
     }
     let Some(target) = (unsafe { TUNNELS.get(&teid) }) else {
@@ -438,7 +438,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(XDP_DROP);
     }
     count(if toward_ue { COUNTER_DOWNLINK } else { COUNTER_UPLINK });
-    add_usage(ue, counted_qfi, octets, !toward_ue);
+    add_usage(rule.session, counted_qfi, octets, !toward_ue);
     // The QFI goes with the packet; the container says its direction.
     let out_qfi = if qfi != 0 { qfi } else { target.qfi };
     encapsulate(ctx, &target, out_qfi, !toward_ue, octets as usize)
@@ -506,10 +506,10 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     let mut qfi = rule.qfi;
     if rule.flows != 0 {
         let (proto, port) = proto_port(ctx, 0)?;
-        qfi = best_flow(&DL_FLOWS, ue, raw32(ctx, ETH + 12)?, proto, port).map_or(qfi, |f| f.qfi);
+        qfi = best_flow(&DL_FLOWS, rule.session, raw32(ctx, ETH + 12)?, proto, port).map_or(qfi, |f| f.qfi);
     }
-    let (within, gbr) = flow_policer(ue, qfi, inner_len as u64, false);
-    if !within || (!gbr && !within_rate(ue, inner_len as u64, false)) {
+    let (within, gbr) = flow_policer(rule.session, qfi, inner_len as u64, false);
+    if !within || (!gbr && !within_rate(rule.session, inner_len as u64, false)) {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
@@ -522,7 +522,7 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     }
 
     count(COUNTER_DOWNLINK);
-    add_usage(ue, qfi, inner_len as u64, false);
+    add_usage(rule.session, qfi, inner_len as u64, false);
     encapsulate(ctx, &rule, qfi, false, inner_len)
 }
 

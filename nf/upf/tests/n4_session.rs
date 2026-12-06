@@ -17,9 +17,9 @@ use corus_upf_common::{ACTION_DROP, ACTION_FORWARD, Usage, be_key};
 const UE: Ipv4Addr = Ipv4Addr::new(10, 45, 0, 9);
 
 /// The usage counter of the UE's QoS flow `qfi`.
-fn flow(qfi: u8) -> corus_upf_common::FlowPolicerKey {
+fn flow(memory: &corus_upf::datapath::Memory, qfi: u8) -> corus_upf_common::FlowPolicerKey {
     corus_upf_common::FlowPolicerKey {
-        ue: be_key(UE.octets()),
+        session: memory.session_of(be_key(UE.octets())),
         qfi,
         _pad: [0; 3],
     }
@@ -53,7 +53,7 @@ async fn removing_the_mbr_removes_the_limit() {
         .await;
     let seid = upf_seid(&established);
     let key = be_key(UE.octets());
-    assert!(memory.policers.lock().unwrap().contains_key(&key));
+    assert!(memory.policers.lock().unwrap().contains_key(&memory.session_of(key)));
     let response = smf
         .modify(
             seid,
@@ -62,14 +62,17 @@ async fn removing_the_mbr_removes_the_limit() {
         .await;
     assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
     assert!(
-        memory.policers.lock().unwrap().contains_key(&key),
+        memory.policers.lock().unwrap().contains_key(&memory.session_of(key)),
         "an MBR of 0 is still an MBR"
     );
     let response = smf
         .modify(seid, vec![Ie::grouped(t::REMOVE_QER, vec![ies::qer_id(1)])])
         .await;
     assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
-    assert!(!memory.policers.lock().unwrap().contains_key(&key), "no MBR, no limit");
+    assert!(
+        !memory.policers.lock().unwrap().contains_key(&memory.session_of(key)),
+        "no MBR, no limit"
+    );
 }
 
 #[tokio::test]
@@ -82,21 +85,21 @@ async fn urrs_created_queried_and_removed() {
         .await;
     let seid = upf_seid(&established);
     assert!(
-        !memory.usage.lock().unwrap().contains_key(&flow(0)),
+        !memory.usage.lock().unwrap().contains_key(&flow(&memory, 0)),
         "no URR, nothing counted"
     );
 
     // A URR created by a modification is counted.
     let response = smf.modify(seid, vec![urr(1)]).await;
     assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
-    assert!(memory.usage.lock().unwrap().contains_key(&flow(0)));
+    assert!(memory.usage.lock().unwrap().contains_key(&flow(&memory, 0)));
     let traffic = Usage {
         uplink_octets: 100,
         uplink_packets: 1,
         downlink_octets: 1000,
         downlink_packets: 2,
     };
-    memory.usage.lock().unwrap().insert(flow(0), traffic);
+    memory.usage.lock().unwrap().insert(flow(&memory, 0), traffic);
 
     // Queried: an immediate report.
     let response = smf
@@ -117,7 +120,7 @@ async fn urrs_created_queried_and_removed() {
         downlink_packets: 3,
         ..traffic
     };
-    memory.usage.lock().unwrap().insert(flow(0), more);
+    memory.usage.lock().unwrap().insert(flow(&memory, 0), more);
     // QAURR: every URR.
     let response = smf.modify(seid, vec![Ie::new(t::PFCPSMREQ_FLAGS, vec![0x04])]).await;
     let since = VolumeMeasurement {
@@ -409,7 +412,7 @@ async fn volume_thresholds_and_quotas_by_direction() {
     let key = be_key(UE.octets());
     let set = |ul, dl| {
         memory.usage.lock().unwrap().insert(
-            flow(0),
+            flow(&memory, 0),
             Usage {
                 uplink_octets: ul,
                 uplink_packets: 1,
@@ -591,7 +594,7 @@ async fn time_based_reporting() {
             while flowing.load(Ordering::Relaxed) {
                 n += 1;
                 memory.usage.lock().unwrap().insert(
-                    flow(0),
+                    flow(&memory, 0),
                     Usage {
                         downlink_octets: 100 * n,
                         downlink_packets: n,
@@ -799,8 +802,8 @@ async fn urrs_measure_their_pdrs() {
         downlink_octets: dl,
         downlink_packets: 1,
     };
-    memory.usage.lock().unwrap().insert(flow(0), usage(10, 1000));
-    memory.usage.lock().unwrap().insert(flow(4), usage(20, 300));
+    memory.usage.lock().unwrap().insert(flow(&memory, 0), usage(10, 1000));
+    memory.usage.lock().unwrap().insert(flow(&memory, 4), usage(20, 300));
     let response = smf.modify(seid, vec![Ie::new(t::PFCPSMREQ_FLAGS, vec![0x04])]).await;
     let got: Vec<(u32, u64, u64)> = reports(&response)
         .into_iter()
@@ -1050,7 +1053,7 @@ async fn applications_by_their_pfds() {
 
     // Its traffic starts: reported with the application.
     memory.usage.lock().unwrap().insert(
-        flow(7),
+        flow(&memory, 7),
         Usage {
             downlink_octets: 100,
             downlink_packets: 1,

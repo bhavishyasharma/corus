@@ -22,6 +22,9 @@ program to find the next hop's MAC address, is one of them.
   userspace from the kernel's neighbour table and stored in the downlink
   rule. If the gNB is not in the table, the UPF sends it a GTP-U Echo Request
   to prompt ARP and retries; until then the rule drops.
+- Rules carry the index of their session (assigned by userspace), which
+  rate limits, usage counts and QoS flows are keyed by, so a session's
+  traffic of either IP version counts and is limited together (ADR 0007).
 - Rule values are `repr(C)` structs in `nf/upf/common`. Userspace writes them
   as octet arrays, so the workspace needs no `unsafe impl` of aya's `Pod`.
 - GTP-U parsing reads at fixed offsets so the verifier can check every
@@ -49,14 +52,14 @@ program to find the next hop's MAC address, is one of them.
   (GTP-U from the N3 address) once the FAR forwards again.
 
 - Usage reporting: the programs add each forwarded packet's IP length to a
-  per-CPU hash map keyed by the UE's address (no atomics needed), for
+  per-CPU hash map keyed by the session's index (and QoS flow) (no atomics needed), for
   sessions with a URR. Userspace sums the CPUs, adds what it sent itself
   (held packets), and reports the volume since the last report: every
   measurement period (PFCP Session Report Request) and when the session is
   deleted (in the Session Deletion Response).
 
 - Session-AMBR: the SMF puts it in the QER's MBR; the UPF gives the
-  programs a token bucket per UE and direction (100 ms of burst, at least
+  programs a token bucket per session and direction (100 ms of burst, at least
   16 KiB), refilled from `bpf_ktime_get_ns` (not GPL-only), and packets
   over the rate are dropped. The bucket is shared by the CPUs without a
   lock (spin locks in maps need BTF, which these map definitions lack), so

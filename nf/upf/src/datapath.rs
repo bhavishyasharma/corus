@@ -136,7 +136,7 @@ impl Memory {
             return Some(rule.qfi);
         }
         let flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-        let found = FlowKey::lookups(ue, remote, proto, corus_upf_common::be_port(port))
+        let found = FlowKey::lookups(rule.session, remote, proto, corus_upf_common::be_port(port))
             .iter()
             .filter_map(|k| flows.get(k))
             .min_by_key(|v| v.precedence)
@@ -184,6 +184,17 @@ impl Memory {
             }
             crate::n3::Received::Nothing => None,
         }
+    }
+
+    /// The session index of the downlink rule for `ue` (as
+    /// [`corus_upf_common::be_key`] makes it), which its rate limits, usage
+    /// counts and QoS flows are keyed by. For tests.
+    pub fn session_of(&self, ue: u32) -> u32 {
+        self.downlink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ue)
+            .map_or(0, |r| r.session)
     }
 
     /// What the XDP program does with a downlink packet for `ue_ipv4`, as

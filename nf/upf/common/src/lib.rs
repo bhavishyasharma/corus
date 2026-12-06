@@ -16,7 +16,7 @@ pub const COUNTERS_MAP: &str = "COUNTERS";
 /// that list it. Userspace creates an entry per flow; the programs add to
 /// it.
 pub const USAGE_MAP: &str = "USAGE";
-/// Rate limits by UE IPv4 address ([`Policer`]): the session's AMBR.
+/// Rate limits by session index ([`Policer`]): the session's AMBR.
 pub const POLICER_MAP: &str = "POLICERS";
 /// Downlink QoS flows ([`FlowKey`] to [`FlowValue`]), for UEs whose
 /// downlink rule has `flows` set.
@@ -100,7 +100,7 @@ pub const fn be_key(octets: [u8; 4]) -> u32 {
 // layouts below match `repr(C)`.
 
 impl UplinkRule {
-    pub const SIZE: usize = 8;
+    pub const SIZE: usize = 12;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -109,6 +109,7 @@ impl UplinkRule {
         b[5] = self.qfi;
         b[6] = self.flows;
         b[7] = self.toward_ue;
+        b[8..12].copy_from_slice(&self.session.to_ne_bytes());
         b
     }
 
@@ -119,12 +120,13 @@ impl UplinkRule {
             qfi: b[5],
             flows: b[6],
             toward_ue: b[7],
+            session: u32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
         }
     }
 }
 
 impl DownlinkRule {
-    pub const SIZE: usize = 32;
+    pub const SIZE: usize = 36;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -138,6 +140,7 @@ impl DownlinkRule {
         b[16..20].copy_from_slice(&self.ifindex.to_ne_bytes());
         b[20..26].copy_from_slice(&self.dmac);
         b[26..32].copy_from_slice(&self.smac);
+        b[32..36].copy_from_slice(&self.session.to_ne_bytes());
         b
     }
 
@@ -154,6 +157,7 @@ impl DownlinkRule {
             ifindex: word(16),
             dmac: [b[20], b[21], b[22], b[23], b[24], b[25]],
             smac: [b[26], b[27], b[28], b[29], b[30], b[31]],
+            session: word(32),
         }
     }
 }
@@ -173,6 +177,9 @@ pub struct UplinkRule {
     /// Non-zero if the tunnel's inner packets go to the UE (from a PSA, or
     /// forwarded during a handover): the UE is their destination.
     pub toward_ue: u8,
+    /// The session's index, which its rate limits, usage counts and QoS
+    /// flows are keyed by (userspace assigns it).
+    pub session: u32,
 }
 
 /// Downlink: what to do with a packet to a UE arriving on N6, keyed by the
@@ -203,6 +210,8 @@ pub struct DownlinkRule {
     pub ifindex: u32,
     pub dmac: [u8; 6],
     pub smac: [u8; 6],
+    /// The session's index (see [`UplinkRule::session`]).
+    pub session: u32,
 }
 
 #[cfg(test)]
@@ -218,7 +227,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<FlowValue>(), FlowValue::SIZE);
         assert_eq!(core::mem::size_of::<Policer>(), Policer::SIZE);
         let key = FlowKey {
-            ue: be_key([10, 45, 0, 2]),
+            session: be_key([10, 45, 0, 2]),
             remote: be_key([10, 201, 0, 2]),
             port: be_port(5000),
             proto: 17,
@@ -231,6 +240,7 @@ mod tests {
             qfi: 1,
             flows: 1,
             toward_ue: 1,
+            session: 7,
         };
         assert_eq!(UplinkRule::from_bytes(&up.to_bytes()), up);
         let down = DownlinkRule {
@@ -244,6 +254,7 @@ mod tests {
             ifindex: 3,
             dmac: [2, 0, 0, 0, 0, 2],
             smac: [2, 0, 0, 0, 0, 1],
+            session: 7,
         };
         assert_eq!(DownlinkRule::from_bytes(&down.to_bytes()), down);
         // Field offsets as repr(C) lays them out.
@@ -316,16 +327,16 @@ impl Usage {
     }
 }
 
-/// A downlink packet's QoS flow (`DL_FLOWS`): the key of a packet to `ue`
-/// from `remote` port `port` with IP protocol `proto`, 0 for any of them;
+/// A downlink packet's QoS flow (`DL_FLOWS`): the key of a packet of
+/// session `session` from `remote` port `port` with IP protocol `proto`, 0 for any of them;
 /// the value is the QFI. The program looks a packet up from the most
 /// specific key to the least: remote, protocol and port; remote and
 /// protocol; protocol and port; remote; protocol; any.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FlowKey {
-    /// The UE's address, as [`be_key`] makes it.
-    pub ue: u32,
+    /// The session's index.
+    pub session: u32,
     /// The remote address, as [`be_key`] makes it.
     pub remote: u32,
     /// The remote port as it is in the packet (see [`be_port`]).
@@ -339,7 +350,7 @@ impl FlowKey {
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
-        b[0..4].copy_from_slice(&self.ue.to_ne_bytes());
+        b[0..4].copy_from_slice(&self.session.to_ne_bytes());
         b[4..8].copy_from_slice(&self.remote.to_ne_bytes());
         b[8..10].copy_from_slice(&self.port.to_ne_bytes());
         b[10] = self.proto;
@@ -347,9 +358,9 @@ impl FlowKey {
     }
 
     /// The keys a packet is looked up by, most specific first.
-    pub fn lookups(ue: u32, remote: u32, proto: u8, port: u16) -> [FlowKey; 6] {
+    pub fn lookups(session: u32, remote: u32, proto: u8, port: u16) -> [FlowKey; 6] {
         let k = |remote, proto, port| FlowKey {
-            ue,
+            session,
             remote,
             port,
             proto,
@@ -396,11 +407,12 @@ pub fn be_port(port: u16) -> u16 {
     u16::from_ne_bytes(port.to_be_bytes())
 }
 
-/// A QoS flow's rate limit (`FLOW_POLICERS`): the UE and the QFI.
+/// A QoS flow's rate limit (`FLOW_POLICERS`) and usage count (`USAGE`):
+/// the session's index and the QFI.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FlowPolicerKey {
-    pub ue: u32,
+    pub session: u32,
     pub qfi: u8,
     pub _pad: [u8; 3],
 }
@@ -410,7 +422,7 @@ impl FlowPolicerKey {
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
-        b[0..4].copy_from_slice(&self.ue.to_ne_bytes());
+        b[0..4].copy_from_slice(&self.session.to_ne_bytes());
         b[4] = self.qfi;
         b
     }

@@ -251,6 +251,9 @@ fn rule_id(ie: &Ie, ty: u16) -> Result<u32, Reject> {
 
 #[derive(Debug)]
 struct Session {
+    /// Its index, which the datapath keys its rate limits, usage counts and
+    /// QoS flows by.
+    index: u32,
     /// The SMF's node, whose association the session belongs to.
     node: NodeId,
     /// The SMF's SEID, for the header of responses.
@@ -531,6 +534,7 @@ pub struct Sessions {
     sessions: Mutex<HashMap<u64, Session>>,
     next_seid: AtomicU64,
     next_teid: AtomicU32,
+    next_index: AtomicU32,
     /// TEIDs the UPF chose and still has PDRs for.
     teids: Mutex<HashSet<u32>>,
     /// The Network Instances of each data network other than the default,
@@ -554,6 +558,7 @@ impl Sessions {
             sessions: Mutex::default(),
             next_seid: AtomicU64::new(1),
             next_teid: AtomicU32::new(1),
+            next_index: AtomicU32::new(1),
             teids: Mutex::default(),
             networks: Vec::new(),
             routing: Arc::new(crate::networks::Recorded::default()),
@@ -798,6 +803,7 @@ impl Sessions {
             );
         };
         let mut session = Session {
+            index: self.next_index.fetch_add(1, Ordering::Relaxed),
             node,
             cp_seid: cp.seid,
             // Reports go to the CP F-SEID's address (TS 29.244 §7.5.8), at
@@ -1303,8 +1309,7 @@ impl Sessions {
         count
     }
 
-    /// Limit the session's traffic to its QER's MBR (the session AMBR), by
-    /// its UE's address.
+    /// Limit the session's traffic to its QER's MBR (the session AMBR).
     fn police(&self, session: &mut Session) {
         let Some((uplink_kbps, downlink_kbps)) = session.mbr else {
             // No MBR any more: no limit.
@@ -1313,13 +1318,7 @@ impl Sessions {
             }
             return;
         };
-        let ue = session
-            .pdrs
-            .values()
-            .find(|p| p.source_interface == interface::CORE)
-            .and_then(|p| p.ue_ipv4);
-        let Some(ue) = ue else { return };
-        let key = be_key(ue.octets());
+        let key = session.index;
         let policer = Policer {
             uplink: Bucket::for_rate(uplink_kbps.saturating_mul(1000)),
             downlink: Bucket::for_rate(downlink_kbps.saturating_mul(1000)),
@@ -1331,23 +1330,21 @@ impl Sessions {
         }
     }
 
-    /// Count the session's traffic if it has URRs: by its UE's address
-    /// (from its downlink PDR) and each of its QoS flows.
+    /// Count the session's traffic if it has URRs, for each of its QoS
+    /// flows.
     fn track_usage(&self, session: &mut Session) {
-        let ue = session
-            .pdrs
-            .values()
-            .find(|p| p.source_interface == interface::CORE)
-            .and_then(|p| p.ue_ipv4);
-        let wanted: Vec<FlowPolicerKey> = match ue {
-            Some(ue) if !session.urrs.is_empty() => {
-                let ue = be_key(ue.octets());
+        let wanted: Vec<FlowPolicerKey> = match session.index {
+            index if !session.urrs.is_empty() => {
                 let mut qfis: Vec<u8> = session.pdrs.values().map(|p| pdr_qfi(session, p)).collect();
                 qfis.push(session.qfi);
                 qfis.sort_unstable();
                 qfis.dedup();
                 qfis.into_iter()
-                    .map(|qfi| FlowPolicerKey { ue, qfi, _pad: [0; 3] })
+                    .map(|qfi| FlowPolicerKey {
+                        session: index,
+                        qfi,
+                        _pad: [0; 3],
+                    })
                     .collect()
             }
             _ => Vec::new(),
@@ -1792,7 +1789,12 @@ impl Sessions {
     pub fn sent_uplink(&self, ue: u32, octets: u64) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         // Counted for the default QoS flow: the packet's mark is gone.
-        if let Some(s) = sessions.values_mut().find(|s| s.usage_keys.iter().any(|k| k.ue == ue)) {
+        let from_ue = |s: &Session| {
+            s.pdrs
+                .values()
+                .any(|p| p.ue_ipv4.is_some_and(|a| be_key(a.octets()) == ue))
+        };
+        if let Some(s) = sessions.values_mut().find(|s| from_ue(s)) {
             let sent = s.sent.entry(s.qfi).or_default();
             sent.uplink_octets += octets;
             sent.uplink_packets += 1;
@@ -1881,6 +1883,7 @@ impl Sessions {
                         qfi: session.qfi,
                         flows: u8::from(src == interface::ACCESS && !session.ul_flow_keys.is_empty()),
                         toward_ue: u8::from(toward_ue),
+                        session: session.index,
                     };
                     if let Err(e) = self.datapath.set_uplink(key, rule) {
                         tracing::warn!(error = %e, "installing an uplink rule failed");
@@ -1899,6 +1902,7 @@ impl Sessions {
                             ifindex: 0,
                             dmac: [0; 6],
                             smac: [0; 6],
+                            session: session.index,
                         };
                         if let Err(e) = self.datapath.set_relay(key, Some(tunnel)) {
                             tracing::warn!(error = %e, "installing a tunnel failed");
@@ -1927,6 +1931,7 @@ impl Sessions {
                         ifindex: 0,
                         dmac: [0; 6],
                         smac: [0; 6],
+                        session: session.index,
                     };
                     if rule.action == ACTION_FORWARD {
                         forwarding = Some(rule);
@@ -1994,8 +1999,8 @@ impl Sessions {
         let mut keys: HashMap<FlowKey, FlowValue> = HashMap::new();
         let mut ul_keys: HashMap<FlowKey, FlowValue> = HashMap::new();
         let mut policers: HashMap<FlowPolicerKey, Policer> = HashMap::new();
-        if let Some(ue) = ue {
-            let ue = be_key(ue.octets());
+        if ue.is_some() {
+            let index = session.index;
             let pfds = self.pfds.lock().unwrap_or_else(|e| e.into_inner());
             for pdr in session.pdrs.values().filter(|p| is_flow(p)) {
                 let flow_qer = pdr
@@ -2029,7 +2034,7 @@ impl Sessions {
                 let app_flows = pdr.application.as_ref().and_then(|a| pfds.get(a));
                 for f in pdr.sdf.iter().chain(app_flows.into_iter().flatten()) {
                     let key = FlowKey {
-                        ue,
+                        session: index,
                         remote: f.remote.map_or(0, |(a, _)| be_key(a.octets())),
                         port: f.remote_ports.map_or(0, |(p, _)| be_port(p)),
                         proto: f.protocol.unwrap_or(0),
@@ -2058,7 +2063,11 @@ impl Sessions {
                         (false, None) => Bucket::for_rate(0),
                     };
                     policers.insert(
-                        FlowPolicerKey { ue, qfi, _pad: [0; 3] },
+                        FlowPolicerKey {
+                            session: index,
+                            qfi,
+                            _pad: [0; 3],
+                        },
                         Policer {
                             uplink: bucket(qer.ul_closed, qer.mbr.map(|m| m.0)),
                             downlink: bucket(qer.dl_closed, qer.mbr.map(|m| m.1)),
