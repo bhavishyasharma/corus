@@ -18,8 +18,14 @@
 //!   forwards to Access with an outer header: indirect data forwarding,
 //!   relayed in userspace. A FAR update with SNDEM sends an End Marker
 //!   down the tunnel the downlink leaves (TS 29.244 §5.2.2.2.1A).
+//!
+//! Rules are created, updated (PDRs, FARs, QERs, URRs) and removed by
+//! Session Modification; a modification that fails changes nothing. QER
+//! gates that are closed drop. URRs report when removed, when queried,
+//! periodically, on a volume quota, and at the session's end. TEIDs the
+//! UPF chooses are never 0 and are freed with their PDRs.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,23 +45,39 @@ use crate::datapath::Datapath;
 struct Pdr {
     source_interface: u8,
     teid: Option<u32>,
+    /// Whether the UPF chose `teid` (CHOOSE), so frees it with the PDR.
+    chosen: bool,
     ue_ipv4: Option<Ipv4Addr>,
     far_id: Option<u32>,
     precedence: u32,
     /// Its SDF filters' flow descriptions; none for the session's own PDRs.
     sdf: Vec<FlowDescription>,
     qer_ids: Vec<u32>,
+    urr_ids: Vec<u32>,
 }
 
-/// A QER: its QFI and MBR (uplink, downlink, kbit/s).
+/// A PDI's match fields.
+struct Pdi {
+    source_interface: u8,
+    teid: Option<u32>,
+    chosen: bool,
+    ue_ipv4: Option<Ipv4Addr>,
+    sdf: Vec<FlowDescription>,
+}
+
+/// A QER: its QFI, MBR (uplink, downlink, kbit/s) and gates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Qer {
     qfi: Option<u8>,
     mbr: Option<(u64, u64)>,
+    /// Gate Status (TS 29.244 §8.2.7): closed gates drop.
+    ul_closed: bool,
+    dl_closed: bool,
 }
 
 fn parse_qer(ie: &Ie) -> Result<(u32, Qer), Reject> {
-    let id = ies::read_uint(ie.child(t::QER_ID).ok_or(Reject(cause::MANDATORY_IE_MISSING))?)? as u32;
+    let id = ies::read_uint(ie.child(t::QER_ID).ok_or(Reject::missing(t::QER_ID))?)? as u32;
+    ie.child(t::GATE_STATUS).ok_or(Reject::missing(t::GATE_STATUS))?;
     let mut qer = Qer::default();
     update_qer(&mut qer, ie)?;
     Ok((id, qer))
@@ -69,6 +91,15 @@ fn update_qer(qer: &mut Qer, ie: &Ie) -> Result<(), Reject> {
     if let Some(mbr) = ie.child(t::MBR) {
         qer.mbr = Some(ies::read_mbr(mbr)?);
     }
+    if let Some(gate) = ie.child(t::GATE_STATUS) {
+        let o = *gate
+            .octets()
+            .and_then(|o| o.first())
+            .ok_or(Reject::new(cause::MANDATORY_IE_INCORRECT))?;
+        // UL gate in bits 4-3, DL gate in bits 2-1: 0 open, 1 closed.
+        qer.ul_closed = (o >> 2) & 0x03 == 1;
+        qer.dl_closed = o & 0x03 == 1;
+    }
     Ok(())
 }
 
@@ -80,8 +111,45 @@ struct Far {
     outer_header: Option<OuterHeaderCreation>,
 }
 
-/// PFCPSMReq-Flags (TS 29.244 §8.2.59): send End Marker packets.
+/// PFCPSMReq-Flags (TS 29.244 §8.2.59): send End Marker packets (in
+/// Update Forwarding Parameters); query all URRs (in the message).
 const SNDEM: u8 = 0x02;
+const QAURR: u8 = 0x04;
+
+/// What applying a Session Modification leaves to do.
+struct Modified {
+    /// PDRs with F-TEIDs the UPF chose, created and updated.
+    chosen: Vec<(u16, u32)>,
+    updated: Vec<(u16, u32)>,
+    /// Tunnels the downlink left, for End Markers.
+    end_markers: Vec<OuterHeaderCreation>,
+    /// The final Usage Reports of removed URRs.
+    removed_reports: Vec<Ie>,
+}
+
+/// The rule IDs of type `ty` (QER or URR IDs) in a Create or Update PDR.
+fn ids(ie: &Ie, ty: u16) -> Result<Vec<u32>, Reject> {
+    Ok(ie
+        .all(ty)
+        .map(|q| ies::read_uint(q).map(|v| v as u32))
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The TEIDs the UPF chose for the session's PDRs.
+fn chosen_teids(session: &Session) -> HashSet<u32> {
+    session
+        .pdrs
+        .values()
+        .filter(|p| p.chosen)
+        .filter_map(|p| p.teid)
+        .collect()
+}
+
+/// The rule ID (a FAR, QER or URR ID, of type `ty`) in an Update or Remove
+/// IE.
+fn rule_id(ie: &Ie, ty: u16) -> Result<u32, Reject> {
+    Ok(ies::read_uint(ie.child(ty).ok_or(Reject::missing(ty))?)? as u32)
+}
 
 #[derive(Debug)]
 struct Session {
@@ -128,8 +196,12 @@ struct Session {
 
 /// A Usage Reporting Rule (TS 29.244 §5.2.2): volume measurement of the
 /// whole session, reported every `period` and when the session ends.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Urr {
+    /// Its Reporting Triggers and Measurement Period (seconds), as the SMF
+    /// gave them; `period` is that period if PERIO is among the triggers.
+    triggers: u32,
+    measurement_period: Option<u64>,
     period: Option<std::time::Duration>,
     next_due: Option<std::time::Instant>,
     /// The next UR-SEQN.
@@ -157,11 +229,36 @@ pub type Report = (SocketAddr, u64, u16);
 
 /// A PFCP request that cannot be applied: the cause for the response.
 #[derive(Debug)]
-struct Reject(u8);
+struct Reject {
+    cause: u8,
+    /// The IE missing or wrong, for the Offending IE (TS 29.244 §8.2.22).
+    offending: Option<u16>,
+}
+
+impl Reject {
+    fn new(cause: u8) -> Self {
+        Reject { cause, offending: None }
+    }
+
+    /// A mandatory IE of type `ty` is missing.
+    fn missing(ty: u16) -> Self {
+        Reject {
+            cause: cause::MANDATORY_IE_MISSING,
+            offending: Some(ty),
+        }
+    }
+
+    /// The Cause IE, and the Offending IE if there is one.
+    fn ies(&self) -> Vec<Ie> {
+        let mut out = vec![ies::cause(self.cause)];
+        out.extend(self.offending.map(ies::offending_ie));
+        out
+    }
+}
 
 impl From<corus_pfcp::Error> for Reject {
     fn from(_: corus_pfcp::Error) -> Self {
-        Reject(cause::MANDATORY_IE_INCORRECT)
+        Reject::new(cause::MANDATORY_IE_INCORRECT)
     }
 }
 
@@ -174,6 +271,8 @@ pub struct Sessions {
     sessions: Mutex<HashMap<u64, Session>>,
     next_seid: AtomicU64,
     next_teid: AtomicU32,
+    /// TEIDs the UPF chose and still has PDRs for.
+    teids: Mutex<HashSet<u32>>,
 }
 
 impl Sessions {
@@ -185,6 +284,7 @@ impl Sessions {
             sessions: Mutex::default(),
             next_seid: AtomicU64::new(1),
             next_teid: AtomicU32::new(1),
+            teids: Mutex::default(),
         }
     }
 
@@ -200,24 +300,23 @@ impl Sessions {
     pub fn handle(&self, request: &Message, from: SocketAddr) -> Message {
         let seq = request.header.sequence_number;
         let seid = request.header.seid.unwrap_or(0);
+        let respond = |ty: u8, result: Result<(u64, Vec<Ie>), (u64, Reject)>| match result {
+            Ok((cp_seid, extra)) => {
+                let mut ies = vec![ies::cause(cause::REQUEST_ACCEPTED)];
+                ies.extend(extra);
+                Message::new(ty, Some(cp_seid), seq, ies)
+            }
+            // The SMF's SEID if the session is known, else 0 (TS 29.244
+            // §7.2.2.4.2).
+            Err((cp_seid, reject)) => {
+                tracing::warn!(seid, cause = reject.cause, offending = ?reject.offending, "PFCP session request rejected");
+                Message::new(ty, Some(cp_seid), seq, reject.ies())
+            }
+        };
         match request.message_type() {
             m::SESSION_ESTABLISHMENT_REQUEST => self.establish(request, from),
-            m::SESSION_MODIFICATION_REQUEST => match self.modify(seid, request) {
-                Ok((cp_seid, created)) => {
-                    let mut ies = vec![ies::cause(cause::REQUEST_ACCEPTED)];
-                    ies.extend(created);
-                    Message::new(m::SESSION_MODIFICATION_RESPONSE, Some(cp_seid), seq, ies)
-                }
-                Err(reject) => self.reply(m::SESSION_MODIFICATION_RESPONSE, seid, seq, Err(reject)),
-            },
-            m::SESSION_DELETION_REQUEST => match self.delete(seid) {
-                Ok((cp_seid, reports)) => {
-                    let mut ies = vec![ies::cause(cause::REQUEST_ACCEPTED)];
-                    ies.extend(reports);
-                    Message::new(m::SESSION_DELETION_RESPONSE, Some(cp_seid), seq, ies)
-                }
-                Err(reject) => self.reply(m::SESSION_DELETION_RESPONSE, seid, seq, Err(reject)),
-            },
+            m::SESSION_MODIFICATION_REQUEST => respond(m::SESSION_MODIFICATION_RESPONSE, self.modify(seid, request)),
+            m::SESSION_DELETION_REQUEST => respond(m::SESSION_DELETION_RESPONSE, self.delete(seid).map_err(|r| (0, r))),
             other => {
                 tracing::debug!(message_type = other, "session message not handled");
                 Message::new(
@@ -226,21 +325,6 @@ impl Sessions {
                     seq,
                     vec![ies::cause(cause::SERVICE_NOT_SUPPORTED)],
                 )
-            }
-        }
-    }
-
-    fn reply(&self, message_type: u8, seid: u64, seq: u32, result: Result<u64, Reject>) -> Message {
-        match result {
-            Ok(cp_seid) => Message::new(
-                message_type,
-                Some(cp_seid),
-                seq,
-                vec![ies::cause(cause::REQUEST_ACCEPTED)],
-            ),
-            Err(Reject(c)) => {
-                tracing::warn!(seid, cause = c, "PFCP session request rejected");
-                Message::new(message_type, Some(0), seq, vec![ies::cause(c)])
             }
         }
     }
@@ -302,8 +386,8 @@ impl Sessions {
         let mut choose_ids: HashMap<u8, u32> = HashMap::new();
         let result = (|| -> Result<(), Reject> {
             for ie in request.all(t::CREATE_PDR) {
-                let (id, pdr, choose) = self.parse_pdr(ie, &mut choose_ids)?;
-                if choose {
+                let (id, pdr) = self.parse_pdr(ie, &mut choose_ids)?;
+                if pdr.chosen {
                     chosen.push((id, pdr.teid.expect("chosen")));
                 }
                 session.pdrs.insert(id, pdr);
@@ -323,14 +407,12 @@ impl Sessions {
             derive_qos(&mut session);
             Ok(())
         })();
-        if let Err(Reject(c)) = result {
-            tracing::warn!(cause = c, "PFCP session establishment rejected");
-            return Message::new(
-                m::SESSION_ESTABLISHMENT_RESPONSE,
-                Some(cp.seid),
-                seq,
-                vec![self.node_id.to_ie(), ies::cause(c)],
-            );
+        if let Err(reject) = result {
+            tracing::warn!(cause = reject.cause, offending = ?reject.offending, "PFCP session establishment rejected");
+            self.release_teids(chosen.iter().map(|(_, teid)| *teid));
+            let mut ies = vec![self.node_id.to_ie()];
+            ies.extend(reject.ies());
+            return Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(cp.seid), seq, ies);
         }
         let local_seid = self.next_seid.fetch_add(1, Ordering::Relaxed);
         self.classify(&mut session);
@@ -361,17 +443,17 @@ impl Sessions {
             }
             .to_ie(),
         ];
-        ies.extend(self.created_pdrs(chosen));
+        ies.extend(self.pdr_teids(t::CREATED_PDR, chosen));
         Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(cp.seid), seq, ies)
     }
 
-    /// Created PDR IEs for the F-TEIDs the UPF chose.
-    fn created_pdrs(&self, chosen: Vec<(u16, u32)>) -> Vec<Ie> {
+    /// Created PDR or Updated PDR IEs (`ty`) for the F-TEIDs the UPF chose.
+    fn pdr_teids(&self, ty: u16, chosen: Vec<(u16, u32)>) -> Vec<Ie> {
         chosen
             .into_iter()
             .map(|(id, teid)| {
                 Ie::grouped(
-                    t::CREATED_PDR,
+                    ty,
                     vec![
                         ies::pdr_id(id),
                         FTeid::Assigned {
@@ -386,21 +468,154 @@ impl Sessions {
             .collect()
     }
 
-    /// PFCP Session Modification (TS 29.244 §7.5.4): FARs and the QER's MBR
-    /// updated, PDRs and FARs created or removed. Returns the SMF's SEID and Created PDR IEs.
-    fn modify(&self, seid: u64, request: &Message) -> Result<(u64, Vec<Ie>), Reject> {
+    /// PFCP Session Modification (TS 29.244 §7.5.4). Returns the SMF's
+    /// SEID and the response's IEs (Created PDRs, Usage Reports); a
+    /// rejected request changes nothing, and its rejection carries the SMF's
+    /// SEID if the session is known.
+    fn modify(&self, seid: u64, request: &Message) -> Result<(u64, Vec<Ie>), (u64, Reject)> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = sessions
             .get_mut(&seid)
-            .ok_or(Reject(cause::SESSION_CONTEXT_NOT_FOUND))?;
+            .ok_or((0, Reject::new(cause::SESSION_CONTEXT_NOT_FOUND)))?;
+        let cp_seid = session.cp_seid;
+        let backup = (
+            session.pdrs.clone(),
+            session.fars.clone(),
+            session.qers.clone(),
+            session.urrs.clone(),
+            session.report_armed,
+            session.cp_seid,
+            session.peer,
+        );
+        let teids_before = chosen_teids(session);
+        let mut allocated = Vec::new();
+        let applied = match self.apply_modification(session, request, &mut allocated) {
+            Ok(a) => a,
+            Err(reject) => {
+                (
+                    session.pdrs,
+                    session.fars,
+                    session.qers,
+                    session.urrs,
+                    session.report_armed,
+                    session.cp_seid,
+                    session.peer,
+                ) = backup;
+                self.release_teids(allocated);
+                return Err((cp_seid, reject));
+            }
+        };
+        let teids_after = chosen_teids(session);
+        self.release_teids(teids_before.difference(&teids_after).copied());
+        let cp_seid = session.cp_seid;
+        let mbr = session.mbr;
+        derive_qos(session);
+        self.classify(session);
+        self.install(session);
+        if session.mbr != mbr {
+            self.police(session);
+        }
+        self.track_usage(session);
+        for old in applied.end_markers {
+            match self.datapath.send_end_marker(old.teid, old.ipv4) {
+                Ok(()) => tracing::info!(gnb = %old.ipv4, teid = old.teid, "end marker sent"),
+                Err(e) => tracing::warn!(error = %e, "sending an end marker failed"),
+            }
+        }
+        self.release_held(session);
+        let mut ies = self.pdr_teids(t::CREATED_PDR, applied.chosen);
+        ies.extend(self.pdr_teids(t::UPDATED_PDR, applied.updated));
+        ies.extend(applied.removed_reports);
+        // Usage reports asked for now (Query URR, or QAURR for all).
+        let all = request
+            .ie(t::PFCPSMREQ_FLAGS)
+            .and_then(|f| f.octets())
+            .and_then(|o| o.first())
+            .is_some_and(|f| f & QAURR != 0);
+        let queried: Vec<u32> = request
+            .all(t::QUERY_URR)
+            .filter_map(|q| q.child(t::URR_ID))
+            .filter_map(|u| ies::read_uint(u).ok())
+            .map(|u| u as u32)
+            .collect();
+        if all || !queried.is_empty() {
+            ies.extend(
+                self.usage_reports(session, t::USAGE_REPORT, ies::report_trigger::IMMER, |id, _| {
+                    all || queried.contains(&id)
+                }),
+            );
+        }
+        tracing::info!(local_seid = seid, "PFCP session modified");
+        Ok((cp_seid, ies))
+    }
+
+    /// Apply a Session Modification's rule changes to `session`; on an
+    /// error the caller restores the rules.
+    /// TEIDs it chooses go in `allocated`, to free if it fails.
+    fn apply_modification(
+        &self,
+        session: &mut Session,
+        request: &Message,
+        allocated: &mut Vec<u32>,
+    ) -> Result<Modified, Reject> {
+        // A new CP F-SEID: the SMF moved the session (TS 29.244 §7.5.4.1).
+        if let Some(f) = request.ie(t::F_SEID) {
+            let f = FSeid::from_ie(f)?;
+            session.cp_seid = f.seid;
+            if let Some(a) = f.ipv4.filter(|a| std::net::IpAddr::V4(*a) != session.peer.ip()) {
+                session.peer = SocketAddr::from((a, corus_pfcp::PORT));
+            }
+        }
         let mut choose_ids = HashMap::new();
         let mut chosen = Vec::new();
         for ie in request.all(t::CREATE_PDR) {
-            let (id, pdr, choose) = self.parse_pdr(ie, &mut choose_ids)?;
-            if choose {
-                chosen.push((id, pdr.teid.expect("chosen")));
+            let (id, pdr) = self.parse_pdr(ie, &mut choose_ids)?;
+            if pdr.chosen {
+                let teid = pdr.teid.expect("chosen");
+                chosen.push((id, teid));
+                allocated.push(teid);
             }
             session.pdrs.insert(id, pdr);
+        }
+        let mut updated = Vec::new();
+        for ie in request.all(t::UPDATE_PDR) {
+            let id = ies::read_uint(ie.child(t::PDR_ID).ok_or(Reject::missing(t::PDR_ID))?)? as u16;
+            let pdi = ie.child(t::PDI).map(|p| self.parse_pdi(p, &mut choose_ids)).transpose();
+            // A TEID chosen before the error is known still needs freeing.
+            if let Ok(Some(p)) = &pdi
+                && p.chosen
+            {
+                allocated.extend(p.teid);
+            }
+            let pdi = pdi?;
+            let pdr = session
+                .pdrs
+                .get_mut(&id)
+                .ok_or(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
+            if let Some(p) = pdi {
+                if p.chosen {
+                    updated.push((id, p.teid.expect("chosen")));
+                }
+                pdr.source_interface = p.source_interface;
+                pdr.teid = p.teid;
+                pdr.chosen = p.chosen;
+                pdr.ue_ipv4 = p.ue_ipv4;
+                pdr.sdf = p.sdf;
+            }
+            if let Some(far) = ie.child(t::FAR_ID) {
+                pdr.far_id = Some(ies::read_uint(far)? as u32);
+            }
+            if let Some(p) = ie.child(t::PRECEDENCE) {
+                pdr.precedence = ies::read_uint(p)? as u32;
+            }
+            let qers = ids(ie, t::QER_ID)?;
+            if !qers.is_empty() {
+                pdr.qer_ids = qers;
+            }
+            let urrs = ids(ie, t::URR_ID)?;
+            if !urrs.is_empty() {
+                pdr.urr_ids = urrs;
+            }
         }
         // Tunnels the downlink leaves with SNDEM: an End Marker goes down
         // each once the new rules are in.
@@ -410,15 +625,11 @@ impl Sessions {
             session.fars.insert(id, far);
         }
         for ie in request.all(t::UPDATE_FAR) {
-            let id = ie
-                .child(t::FAR_ID)
-                .map(ies::read_uint)
-                .transpose()?
-                .ok_or(Reject(cause::MANDATORY_IE_MISSING))? as u32;
+            let id = rule_id(ie, t::FAR_ID)?;
             let far = session
                 .fars
                 .get_mut(&id)
-                .ok_or(Reject(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
+                .ok_or(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
             if let Some(action) = ie.child(t::APPLY_ACTION) {
                 far.action = ies::read_apply_action(action)?;
             }
@@ -451,55 +662,56 @@ impl Sessions {
             session.qers.insert(id, qer);
         }
         for ie in request.all(t::UPDATE_QER) {
-            let id = ie
-                .child(t::QER_ID)
-                .map(ies::read_uint)
-                .transpose()?
-                .ok_or(Reject(cause::MANDATORY_IE_MISSING))? as u32;
+            let id = rule_id(ie, t::QER_ID)?;
             let qer = session
                 .qers
                 .get_mut(&id)
-                .ok_or(Reject(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
+                .ok_or(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
             update_qer(qer, ie)?;
         }
         for ie in request.all(t::REMOVE_QER) {
-            if let Some(id) = ie.child(t::QER_ID).map(ies::read_uint).transpose()? {
-                session.qers.remove(&(id as u32));
-            }
+            session.qers.remove(&rule_id(ie, t::QER_ID)?);
         }
-        // A new volume quota for a URR (the CHF granted more).
-        let counted = total(&self.counted(session));
+        // URRs: created, updated (a new quota when the CHF granted more, a
+        // new period or triggers), and removed with a final report each
+        // (TS 29.244 §5.2.2.3.1).
+        // A URR measures from its creation.
+        let now = self.counted(session);
+        let counted = total(&now);
+        for ie in request.all(t::CREATE_URR) {
+            let (id, mut urr) = parse_urr(ie)?;
+            urr.reported = now;
+            urr.quota_base = counted;
+            session.urrs.insert(id, urr);
+        }
         for ie in request.all(t::UPDATE_URR) {
-            let id = ie
-                .child(t::URR_ID)
-                .map(ies::read_uint)
-                .transpose()?
-                .ok_or(Reject(cause::MANDATORY_IE_MISSING))? as u32;
+            let id = rule_id(ie, t::URR_ID)?;
             let urr = session
                 .urrs
                 .get_mut(&id)
-                .ok_or(Reject(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
-            if let Some(quota) = ie
-                .child(t::VOLUME_QUOTA)
-                .map(ies::read_volume_quota)
-                .transpose()?
-                .flatten()
-            {
-                urr.quota = Some(quota);
-                urr.quota_base = counted;
-                urr.exhausted = false;
-                urr.quota_hit = false;
-            }
+                .ok_or(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE))?;
+            update_urr(urr, ie, counted)?;
+        }
+        let removed: Vec<u32> = request
+            .all(t::REMOVE_URR)
+            .map(|ie| rule_id(ie, t::URR_ID))
+            .collect::<Result<_, _>>()?;
+        let removed_reports = if removed.is_empty() {
+            Vec::new()
+        } else {
+            self.usage_reports(session, t::USAGE_REPORT, ies::report_trigger::TERMR, |id, _| {
+                removed.contains(&id)
+            })
+        };
+        for id in &removed {
+            session.urrs.remove(id);
         }
         for ie in request.all(t::REMOVE_PDR) {
-            if let Some(id) = ie.child(t::PDR_ID).map(ies::read_uint).transpose()? {
-                session.pdrs.remove(&(id as u16));
-            }
+            let id = ies::read_uint(ie.child(t::PDR_ID).ok_or(Reject::missing(t::PDR_ID))?)? as u16;
+            session.pdrs.remove(&id);
         }
         for ie in request.all(t::REMOVE_FAR) {
-            if let Some(id) = ie.child(t::FAR_ID).map(ies::read_uint).transpose()? {
-                session.fars.remove(&(id as u32));
-            }
+            session.fars.remove(&rule_id(ie, t::FAR_ID)?);
         }
         // A FAR that asks to notify the CP function arms a downlink data
         // report for the next held packet.
@@ -512,26 +724,14 @@ impl Sessions {
         {
             session.report_armed = true;
         }
-        let cp_seid = session.cp_seid;
-        let mbr = session.mbr;
-        derive_qos(session);
-        self.classify(session);
-        self.install(session);
-        if session.mbr != mbr {
-            self.police(session);
-        }
-        for old in end_markers {
-            match self.datapath.send_end_marker(old.teid, old.ipv4) {
-                Ok(()) => tracing::info!(gnb = %old.ipv4, teid = old.teid, "end marker sent"),
-                Err(e) => tracing::warn!(error = %e, "sending an end marker failed"),
-            }
-        }
-        self.release_held(session);
-        tracing::info!(local_seid = seid, "PFCP session modified");
-        Ok((cp_seid, self.created_pdrs(chosen)))
+        Ok(Modified {
+            chosen,
+            updated,
+            end_markers,
+            removed_reports,
+        })
     }
 
-    /// PFCP Session Deletion (TS 29.244 §7.5.6).
     /// PFCP Session Deletion (TS 29.244 §7.5.6), with the final usage
     /// report of each URR (§5.2.2.3.1).
     fn delete(&self, seid: u64) -> Result<(u64, Vec<Ie>), Reject> {
@@ -540,8 +740,10 @@ impl Sessions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&seid)
-            .ok_or(Reject(cause::SESSION_CONTEXT_NOT_FOUND))?;
-        let reports = self.usage_reports(&mut session, t::USAGE_REPORT_79, ies::report_trigger::TERMR, |_| true);
+            .ok_or(Reject::new(cause::SESSION_CONTEXT_NOT_FOUND))?;
+        let reports = self.usage_reports(&mut session, t::USAGE_REPORT_79, ies::report_trigger::TERMR, |_, _| {
+            true
+        });
         self.tear_down(&mut session);
         tracing::info!(local_seid = seid, "PFCP session deleted");
         Ok((session.cp_seid, reports))
@@ -549,6 +751,7 @@ impl Sessions {
 
     /// Remove a session's rules from the datapath.
     fn tear_down(&self, session: &mut Session) {
+        self.release_teids(chosen_teids(session));
         if let Some(ue) = session.usage_key.take() {
             self.datapath.untrack_usage(ue);
         }
@@ -591,6 +794,10 @@ impl Sessions {
     /// its UE's address.
     fn police(&self, session: &mut Session) {
         let Some((uplink_kbps, downlink_kbps)) = session.mbr else {
+            // No MBR any more: no limit.
+            if let Some(ue) = session.policed.take() {
+                let _ = self.datapath.set_policer(ue, None);
+            }
             return;
         };
         let ue = session
@@ -637,7 +844,7 @@ impl Sessions {
         session: &mut Session,
         ie_type: u16,
         trigger: u32,
-        mut due: impl FnMut(&Urr) -> bool,
+        mut due: impl FnMut(u32, &Urr) -> bool,
     ) -> Vec<Ie> {
         let Some(counted) = session.usage_key.and_then(|k| self.datapath.usage(k)) else {
             return Vec::new();
@@ -645,7 +852,7 @@ impl Sessions {
         let now = counted.plus(&session.sent_held);
         let end = ies::ntp_now();
         let mut out = Vec::new();
-        for (id, urr) in session.urrs.iter_mut().filter(|(_, u)| due(u)) {
+        for (id, urr) in session.urrs.iter_mut().filter(|(id, u)| due(**id, u)) {
             let delta = now.since(&urr.reported);
             out.push(Ie::grouped(
                 ie_type,
@@ -700,8 +907,9 @@ impl Sessions {
                     hit = true;
                 }
             }
-            let mut reports =
-                self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::VOLQU, |u| u.quota_hit);
+            let mut reports = self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::VOLQU, |_, u| {
+                u.quota_hit
+            });
             if hit {
                 for urr in session.urrs.values_mut() {
                     urr.quota_hit = false;
@@ -710,7 +918,7 @@ impl Sessions {
                 self.install(session);
             }
             reports.extend(
-                self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::PERIO, |u| {
+                self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::PERIO, |_, u| {
                     u.next_due.is_some_and(|d| d <= now)
                 }),
             );
@@ -728,25 +936,41 @@ impl Sessions {
         out
     }
 
-    fn parse_pdr(&self, ie: &Ie, choose_ids: &mut HashMap<u8, u32>) -> Result<(u16, Pdr, bool), Reject> {
-        let missing = Reject(cause::MANDATORY_IE_MISSING);
-        let id = ies::read_uint(ie.child(t::PDR_ID).ok_or(Reject(cause::MANDATORY_IE_MISSING))?)? as u16;
-        let pdi = ie.child(t::PDI).ok_or(missing)?;
+    /// A TEID for a CHOOSE F-TEID: not 0 (TS 29.281 §5.1: for signalling)
+    /// and not one in use.
+    fn allocate_teid(&self) -> u32 {
+        let mut teids = self.teids.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let teid = self.next_teid.fetch_add(1, Ordering::Relaxed);
+            if teid != 0 && teids.insert(teid) {
+                return teid;
+            }
+        }
+    }
+
+    /// Free TEIDs the UPF chose.
+    fn release_teids(&self, gone: impl IntoIterator<Item = u32>) {
+        let mut teids = self.teids.lock().unwrap_or_else(|e| e.into_inner());
+        for teid in gone {
+            teids.remove(&teid);
+        }
+    }
+
+    fn parse_pdi(&self, pdi: &Ie, choose_ids: &mut HashMap<u8, u32>) -> Result<Pdi, Reject> {
         let source_interface = pdi
             .child(t::SOURCE_INTERFACE)
             .and_then(|s| s.octets())
             .and_then(|o| o.first())
             .map(|i| i & 0x0f)
-            .ok_or(Reject(cause::MANDATORY_IE_MISSING))?;
-        let mut choose = false;
+            .ok_or(Reject::missing(t::SOURCE_INTERFACE))?;
+        let mut chosen = false;
         let teid = match pdi.child(t::F_TEID).map(FTeid::from_ie).transpose()? {
             Some(FTeid::Assigned { teid, .. }) => Some(teid),
             Some(FTeid::Choose { choose_id, .. }) => {
-                choose = true;
-                let allocate = || self.next_teid.fetch_add(1, Ordering::Relaxed);
+                chosen = true;
                 Some(match choose_id {
-                    Some(c) => *choose_ids.entry(c).or_insert_with(allocate),
-                    None => allocate(),
+                    Some(c) => *choose_ids.entry(c).or_insert_with(|| self.allocate_teid()),
+                    None => self.allocate_teid(),
                 })
             }
             None => None,
@@ -756,12 +980,6 @@ impl Sessions {
             .map(UeIpAddress::from_ie)
             .transpose()?
             .map(|u| u.ipv4);
-        let far_id = ie.child(t::FAR_ID).map(ies::read_uint).transpose()?.map(|v| v as u32);
-        let precedence = ie
-            .child(t::PRECEDENCE)
-            .map(ies::read_uint)
-            .transpose()?
-            .map_or(u32::MAX, |p| p as u32);
         let mut sdf = Vec::new();
         for f in pdi.all(t::SDF_FILTER) {
             let Some(text) = ies::read_sdf_filter(f)? else {
@@ -769,30 +987,45 @@ impl Sessions {
             };
             let flow: FlowDescription = text.parse().map_err(|e| {
                 tracing::warn!(flow = %text, error = %e, "SDF filter not understood");
-                Reject(cause::RULE_CREATION_MODIFICATION_FAILURE)
+                Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE)
             })?;
             flow.datapath_supported().map_err(|e| {
                 tracing::warn!(flow = %text, error = %e, "SDF filter not supported");
-                Reject(cause::RULE_CREATION_MODIFICATION_FAILURE)
+                Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE)
             })?;
             sdf.push(flow);
         }
-        let qer_ids = ie
-            .all(t::QER_ID)
-            .map(|q| ies::read_uint(q).map(|v| v as u32))
-            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Pdi {
+            source_interface,
+            teid,
+            chosen,
+            ue_ipv4,
+            sdf,
+        })
+    }
+
+    fn parse_pdr(&self, ie: &Ie, choose_ids: &mut HashMap<u8, u32>) -> Result<(u16, Pdr), Reject> {
+        let id = ies::read_uint(ie.child(t::PDR_ID).ok_or(Reject::missing(t::PDR_ID))?)? as u16;
+        let pdi = self.parse_pdi(ie.child(t::PDI).ok_or(Reject::missing(t::PDI))?, choose_ids)?;
+        let far_id = ie.child(t::FAR_ID).map(ies::read_uint).transpose()?.map(|v| v as u32);
+        let precedence = ie
+            .child(t::PRECEDENCE)
+            .map(ies::read_uint)
+            .transpose()?
+            .map_or(u32::MAX, |p| p as u32);
         Ok((
             id,
             Pdr {
-                source_interface,
-                teid,
-                ue_ipv4,
+                source_interface: pdi.source_interface,
+                teid: pdi.teid,
+                chosen: pdi.chosen,
+                ue_ipv4: pdi.ue_ipv4,
                 far_id,
                 precedence,
-                sdf,
-                qer_ids,
+                sdf: pdi.sdf,
+                qer_ids: ids(ie, t::QER_ID)?,
+                urr_ids: ids(ie, t::URR_ID)?,
             },
-            choose,
         ))
     }
 
@@ -867,10 +1100,17 @@ impl Sessions {
         // The PDRs with SDF filters refine the session's own: the flows.
         for pdr in session.pdrs.values().filter(|p| p.sdf.is_empty()) {
             let far = pdr.far_id.and_then(|id| session.fars.get(&id));
-            let forward = !blocked && far.is_some_and(|f| f.action & apply_action::FORW != 0);
+            // A closed gate of one of its QERs, in the PDR's direction.
+            let qers = || pdr.qer_ids.iter().filter_map(|id| session.qers.get(id));
+            let closed = if pdr.source_interface == interface::CORE {
+                qers().any(|q| q.dl_closed)
+            } else {
+                qers().any(|q| q.ul_closed)
+            };
+            let forward = !blocked && !closed && far.is_some_and(|f| f.action & apply_action::FORW != 0);
             // Buffering (a UE in CM-IDLE): the datapath hands downlink
             // packets to userspace, which holds them.
-            let buffer = !forward && far.is_some_and(|f| f.action & apply_action::BUFF != 0);
+            let buffer = !forward && !closed && far.is_some_and(|f| f.action & apply_action::BUFF != 0);
             let relay = far
                 .filter(|f| forward && f.destination == Some(interface::ACCESS))
                 .and_then(|f| f.outer_header);
@@ -1019,12 +1259,19 @@ impl Sessions {
                         }
                     }
                 }
-                if let Some((ul, dl)) = qer.mbr {
+                // The flow's MBR, and its gates: a closed one lets nothing
+                // through.
+                if qer.mbr.is_some() || qer.ul_closed || qer.dl_closed {
+                    let bucket = |closed: bool, kbps: Option<u64>| match (closed, kbps) {
+                        (true, _) => Bucket::closed(),
+                        (false, Some(k)) => Bucket::for_rate(k.saturating_mul(1000)),
+                        (false, None) => Bucket::for_rate(0),
+                    };
                     policers.insert(
                         FlowPolicerKey { ue, qfi, _pad: [0; 3] },
                         Policer {
-                            uplink: Bucket::for_rate(ul.saturating_mul(1000)),
-                            downlink: Bucket::for_rate(dl.saturating_mul(1000)),
+                            uplink: bucket(qer.ul_closed, qer.mbr.map(|m| m.0)),
+                            downlink: bucket(qer.dl_closed, qer.mbr.map(|m| m.1)),
                         },
                     );
                 }
@@ -1074,50 +1321,68 @@ fn send_held(datapath: &dyn Datapath, session: &mut Session, rule: &DownlinkRule
 /// Create URR: volume measurement, reported periodically if the triggers
 /// ask for it. Other measurement methods are not supported.
 fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
-    let id = ies::read_uint(ie.child(t::URR_ID).ok_or(Reject(cause::MANDATORY_IE_MISSING))?)? as u32;
+    let id = ies::read_uint(ie.child(t::URR_ID).ok_or(Reject::missing(t::URR_ID))?)? as u32;
     let method = ie
         .child(t::MEASUREMENT_METHOD)
         .and_then(|m| m.octets())
         .and_then(|o| o.first().copied())
-        .ok_or(Reject(cause::MANDATORY_IE_MISSING))?;
+        .ok_or(Reject::missing(t::MEASUREMENT_METHOD))?;
     if method & ies::MEASUREMENT_METHOD_VOLUM == 0 {
-        return Err(Reject(cause::RULE_CREATION_MODIFICATION_FAILURE));
+        return Err(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE));
     }
-    let triggers = ie
-        .child(t::REPORTING_TRIGGERS)
-        .map(ies::read_triggers)
-        .transpose()?
-        .unwrap_or(0);
-    let quota = ie
-        .child(t::VOLUME_QUOTA)
-        .map(ies::read_volume_quota)
-        .transpose()?
-        .flatten();
-    let period = match ie.child(t::MEASUREMENT_PERIOD).map(ies::read_uint).transpose()? {
-        Some(seconds) if triggers & ies::report_trigger::PERIO != 0 && seconds > 0 => {
+    let mut urr = Urr {
+        triggers: 0,
+        measurement_period: None,
+        period: None,
+        next_due: None,
+        seqn: 0,
+        reported: Usage::default(),
+        since: ies::ntp_now(),
+        quota: None,
+        quota_base: 0,
+        exhausted: false,
+        quota_hit: false,
+    };
+    update_urr(&mut urr, ie, 0)?;
+    Ok((id, urr))
+}
+
+/// Apply a Create or Update URR's triggers, period and volume quota; a new
+/// quota counts from `counted` (octets both ways so far).
+fn update_urr(urr: &mut Urr, ie: &Ie, counted: u64) -> Result<(), Reject> {
+    if let Some(triggers) = ie.child(t::REPORTING_TRIGGERS) {
+        urr.triggers = ies::read_triggers(triggers)?;
+    }
+    if let Some(period) = ie.child(t::MEASUREMENT_PERIOD) {
+        urr.measurement_period = Some(ies::read_uint(period)?);
+    }
+    let period = match urr.measurement_period {
+        Some(seconds) if urr.triggers & ies::report_trigger::PERIO != 0 && seconds > 0 => {
             Some(std::time::Duration::from_secs(seconds))
         }
         _ => None,
     };
-    Ok((
-        id,
-        Urr {
-            period,
-            next_due: period.map(|p| std::time::Instant::now() + p),
-            seqn: 0,
-            reported: Usage::default(),
-            since: ies::ntp_now(),
-            quota,
-            quota_base: 0,
-            exhausted: false,
-            quota_hit: false,
-        },
-    ))
+    if period != urr.period {
+        urr.period = period;
+        urr.next_due = period.map(|p| std::time::Instant::now() + p);
+    }
+    if let Some(quota) = ie
+        .child(t::VOLUME_QUOTA)
+        .map(ies::read_volume_quota)
+        .transpose()?
+        .flatten()
+    {
+        urr.quota = Some(quota);
+        urr.quota_base = counted;
+        urr.exhausted = false;
+        urr.quota_hit = false;
+    }
+    Ok(())
 }
 
 fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
-    let id = ies::read_uint(ie.child(t::FAR_ID).ok_or(Reject(cause::MANDATORY_IE_MISSING))?)? as u32;
-    let action = ies::read_apply_action(ie.child(t::APPLY_ACTION).ok_or(Reject(cause::MANDATORY_IE_MISSING))?)?;
+    let id = ies::read_uint(ie.child(t::FAR_ID).ok_or(Reject::missing(t::FAR_ID))?)? as u32;
+    let action = ies::read_apply_action(ie.child(t::APPLY_ACTION).ok_or(Reject::missing(t::APPLY_ACTION))?)?;
     let parameters = ie.child(t::FORWARDING_PARAMETERS);
     let destination = parameters
         .and_then(|p| p.child(t::DESTINATION_INTERFACE))
@@ -1136,4 +1401,26 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
             outer_header,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teids_skip_zero_and_those_in_use() {
+        let sessions = Sessions::new(
+            NodeId::Ipv4(Ipv4Addr::LOCALHOST),
+            Ipv4Addr::LOCALHOST,
+            Arc::new(crate::datapath::Memory::default()),
+        );
+        sessions.next_teid.store(u32::MAX, Ordering::Relaxed);
+        assert_eq!(sessions.allocate_teid(), u32::MAX);
+        assert_eq!(sessions.allocate_teid(), 1, "0 is for signalling");
+        sessions.next_teid.store(1, Ordering::Relaxed);
+        assert_eq!(sessions.allocate_teid(), 2, "1 is in use");
+        sessions.release_teids([1]);
+        sessions.next_teid.store(1, Ordering::Relaxed);
+        assert_eq!(sessions.allocate_teid(), 1, "freed");
+    }
 }

@@ -354,6 +354,17 @@ pub struct Bucket {
 }
 
 impl Bucket {
+    /// A bucket that lets nothing through: a closed gate (TS 29.244
+    /// §8.2.7). It refills at one octet a second into a burst of none.
+    pub const fn closed() -> Self {
+        Bucket {
+            rate: 1,
+            burst: 0,
+            tokens: 0,
+            last_ns: 0,
+        }
+    }
+
     /// A full bucket for `bits_per_second`, with a burst of 100 ms of
     /// traffic, at least 16 KiB.
     pub fn for_rate(bits_per_second: u64) -> Self {

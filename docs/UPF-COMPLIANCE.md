@@ -34,26 +34,25 @@ item when it lands, with the commit.
   Response.
 - [ ] **N6** Offending IE in responses with Mandatory IE missing/incorrect;
   Failed Rule ID with Rule creation/modification failure. Done for node
-  messages and the establishment's Node ID and F-SEID; the session rules
-  remain (with S5).
+  messages and for missing IEs in session rules; Failed Rule ID remains.
 - [ ] **N7** The UPF's F-SEID and Node ID carry the N4 address, not N3's,
   when N4 is bound to the unspecified address.
 
 ## P3: Session correctness
 
-- [ ] **S1** Removing the session MBR removes the datapath policer.
-- [ ] **S2** URRs created by a Session Modification are counted.
-- [ ] **S3** Remove URR, with its final Usage Report in the Modification
+- [x] **S1** Removing the session MBR removes the datapath policer.
+- [x] **S2** URRs created by a Session Modification are counted.
+- [x] **S3** Remove URR, with its final Usage Report in the Modification
   Response (§7.5.5).
-- [ ] **S4** Query URR / QAURR: immediate usage reports in the response.
-- [ ] **S5** A rejected modification changes nothing (validate, then apply).
-- [ ] **S6** Rejections for a known session carry the SMF's SEID.
-- [ ] **S7** Update PDR (PDI, FAR ID, QER IDs, URR IDs, precedence).
-- [ ] **S8** Gate Status (UL/DL) of Create/Update QER; closed gates drop.
-- [ ] **S9** TEID allocation skips 0 and TEIDs in use; freed TEIDs reused.
-- [ ] **S10** Update URR: new period and triggers, not just the quota.
-- [ ] **S11** Session-AMBR limits non-GBR flows only (TS 23.501 §5.7.2.6).
-- [ ] **S12** Change of CP F-SEID in a Session Modification.
+- [x] **S4** Query URR / QAURR: immediate usage reports in the response.
+- [x] **S5** A rejected modification changes nothing (validate, then apply).
+- [x] **S6** Rejections for a known session carry the SMF's SEID.
+- [x] **S7** Update PDR (PDI, FAR ID, QER IDs, URR IDs, precedence).
+- [x] **S8** Gate Status (UL/DL) of Create/Update QER; closed gates drop.
+- [x] **S9** TEID allocation skips 0 and TEIDs in use; freed TEIDs reused.
+- [x] **S10** Update URR: new period and triggers, not just the quota.
+- [ ] **S11** Moved to D11 (it needs the XDP programs to know GBR flows).
+- [x] **S12** Change of CP F-SEID in a Session Modification.
 
 ## P4: Reporting and charging
 
@@ -87,6 +86,7 @@ item when it lands, with the commit.
 - [ ] **D8** Outer Header Removal honoured as given.
 - [ ] **D9** Routed N3: next hop through the routing table.
 - [ ] **D10** Duplicating Parameters (DUPL).
+- [ ] **D11** Session-AMBR limits non-GBR flows only (TS 23.501 §5.7.2.6).
 
 ## P6: Features
 

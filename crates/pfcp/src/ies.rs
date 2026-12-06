@@ -499,6 +499,9 @@ pub const MEASUREMENT_METHOD_VOLUM: u8 = 0x02;
 pub mod report_trigger {
     pub const PERIO: u32 = 0x00_0001;
     pub const VOLTH: u32 = 0x00_0002;
+    /// Immediate report: an answer to a query (Usage Report Trigger octet
+    /// 5, bit 8).
+    pub const IMMER: u32 = 0x00_0080;
     /// Volume quota (Reporting Triggers and Usage Report Trigger, octet 6,
     /// bit 1).
     pub const VOLQU: u32 = 0x00_0100;
