@@ -624,6 +624,33 @@ if [ -n "${ATTACHED:-}" ] && has udsf; then
   KEPT=1
 fi
 
+if has scp; then
+  step "The SCP's delegated discovery: complete profiles, kept current by NF status notifications"
+  # The test's tool asks the SCP for an AMF (Model D); the SCP discovers the
+  # complete profiles, checks the tool's authorization itself and subscribes
+  # to AMFs' status at the NRF (TS 29.510 §5.3.2.1, §5.2.2.5). Then the tool
+  # registers as an AMF and deregisters: the NRF tells the SCP each time.
+  forward vnf-scp svc/corus-scp-sbi 18097 443 "$(fqdn scp)" ops
+  delegated() {
+    ops_curl -s -o /dev/null -D - --resolve "$(fqdn scp):18097:127.0.0.1" \
+      -H "3gpp-Sbi-Discovery-target-nf-type: AMF" -H "3gpp-Sbi-Discovery-requester-nf-type: AMF" \
+      -H "3gpp-Sbi-Discovery-service-names: namf-comm" \
+      "https://$(fqdn scp):18097/namf-comm/v1/ue-contexts/imsi-001010000000001" | grep -qi '^3gpp-sbi-producer-id'
+  }
+  wait_for "the SCP forwarded a delegated discovery request to an AMF" delegated
+  wait_for "the SCP subscribed to AMFs' status" logged scp "subscribed to the status of NFs nf_type=AMF"
+  wait_for "the NRF issued the SCP a token for complete profiles" \
+    logged nrf "access token issued.*consumer_type=SCP scope=nnrf-disc nnrf-disc:nf-instances:read-complete-profile"
+  echo "the SCP discovered complete profiles and subscribed to AMFs' status"
+  fake_amf="{\"nfInstanceId\": \"$OPS_ID\", \"nfType\": \"AMF\", \"nfStatus\": \"REGISTERED\"}"
+  nrf "/nnrf-nfm/v1/nf-instances/$OPS_ID" -sf -o /dev/null -X PUT -H "Content-Type: application/json" -d "$fake_amf" \
+    || fail "the test's tool could not register as an AMF"
+  wait_for "the SCP was notified of the registration" logged scp "NF status notified event=.NF_REGISTERED. nf_instance_id=$OPS_ID"
+  nrf "/nnrf-nfm/v1/nf-instances/$OPS_ID" -sf -o /dev/null -X DELETE || fail "the test's tool could not deregister"
+  wait_for "the SCP was notified of the deregistration" logged scp "NF status notified event=.NF_DEREGISTERED. nf_instance_id=$OPS_ID"
+  echo "the NRF notified the SCP of an AMF registering and deregistering"
+fi
+
 step "The operator's CA renews the NRF's certificate"
 served_serial() { # the serial number of the certificate the NRF serves
   openssl s_client -connect 127.0.0.1:18099 -servername "$NRF_FQDN" -cert "$PKI/ops/tls.crt" -key "$PKI/ops/tls.key" \

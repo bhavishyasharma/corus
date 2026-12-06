@@ -41,6 +41,8 @@ impl Function for Scp {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
             nrf: host::nrf_config(&ctx, sap.ip(), None)?,
+            worker: ctx.listen.worker,
+            worker_name: ctx.listen.worker_name.clone(),
         })
     }
 

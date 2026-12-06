@@ -202,3 +202,86 @@ async fn model_d_delegated_discovery() {
     let (status, _, _) = raw.send_raw(Method::GET, &url, None, &[]).await.unwrap();
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// With complete profiles from the NRF, the SCP authorizes each consumer
+/// itself, from one discovery; and a producer that deregisters is dropped
+/// at once, by the NRF's notification (TS 29.510 §5.3.2.1, §5.2.2.6).
+#[tokio::test]
+async fn complete_profiles_kept_current() {
+    let core = start().await;
+    let raw = SbiClient::new().unwrap();
+    // A UDM whose Nudm_SDM is for AMFs only.
+    let ok = || async { axum::Json("ok".to_string()) };
+    let (l, _) = listener().await;
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(corus_sbi::server::serve(
+        l,
+        axum::Router::new().route("/nudm-sdm/v2/{supi}/nssai", axum::routing::get(ok)),
+        std::future::pending(),
+    ));
+    let udm_id = uuid::Uuid::new_v4();
+    let nrf_root = core.scp_state.config.nrf.as_ref().unwrap().api_root.clone();
+    let instance = format!("{nrf_root}/nnrf-nfm/v1/nf-instances/{udm_id}");
+    raw.put::<_, Value>(
+        &instance,
+        &json!({
+            "nfInstanceId": udm_id,
+            "nfType": "UDM",
+            "nfStatus": "REGISTERED",
+            "nfServices": [{
+                "serviceInstanceId": "sdm",
+                "serviceName": "nudm-sdm",
+                "versions": [{ "apiVersionInUri": "v2", "apiFullVersion": "2.0.0" }],
+                "scheme": "http",
+                "nfServiceStatus": "REGISTERED",
+                "ipEndPoints": [{ "ipv4Address": addr.ip().to_string(), "port": addr.port() }],
+                "allowedNfTypes": ["AMF"],
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    let url = format!("{}/nudm-sdm/v2/imsi-001010000000001/nssai", core.scp);
+    let ask = |requester: &str| {
+        let raw = raw.clone();
+        let url = url.clone();
+        let headers = vec![
+            (
+                header::HeaderName::from_static("3gpp-sbi-discovery-target-nf-type"),
+                "UDM".to_string(),
+            ),
+            (
+                header::HeaderName::from_static("3gpp-sbi-discovery-requester-nf-type"),
+                requester.to_string(),
+            ),
+            (
+                header::HeaderName::from_static("3gpp-sbi-discovery-service-names"),
+                "nudm-sdm".to_string(),
+            ),
+        ];
+        async move { raw.send_raw(Method::GET, &url, None, &headers).await.unwrap().0 }
+    };
+    assert_eq!(ask("AMF").await, StatusCode::OK);
+    // An SMF may not: the SCP says so from the same profiles.
+    assert_eq!(ask("SMF").await, StatusCode::GATEWAY_TIMEOUT);
+
+    // Subscribed to UDMs, it learns the UDM is gone without waiting for
+    // the discovery result to expire (an hour).
+    for _ in 0..100 {
+        if core.scp_state.status.watching() == ["UDM"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(core.scp_state.status.watching(), ["UDM"]);
+    raw.delete::<Value>(&instance).await.unwrap();
+    let mut gone = false;
+    for _ in 0..100 {
+        if ask("AMF").await == StatusCode::GATEWAY_TIMEOUT {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(gone, "the SCP still routes to the deregistered UDM");
+}

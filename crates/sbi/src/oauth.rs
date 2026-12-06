@@ -370,12 +370,24 @@ pub async fn token(service: &str, fresh: bool) -> Result<String, TokenUnavailabl
         .ok_or_else(|| fail("the certificate names no NF type".into()))?;
     let target = producer_nf_type(service).ok_or_else(|| fail("an unknown producer type".into()))?;
     let nrf = authorization_server().ok_or_else(|| fail("no NRF".into()))?;
+    // An SCP asks for what widens the service too: the complete profiles
+    // (TS 29.510 §5.3.2.2.2, §5.2.2.5.2).
+    let mut scope = vec![service.to_string()];
+    if me.is_scp() {
+        scope.extend(
+            crate::scopes::of_service(service)
+                .into_iter()
+                .filter(|s| crate::scopes::widens(s))
+                .map(str::to_string),
+        );
+    }
+    let scope = scope.join(" ");
     let form = [
         ("grant_type", "client_credentials"),
         ("nfInstanceId", &id.to_string()),
         ("nfType", nf_type),
         ("targetNfType", target),
-        ("scope", service),
+        ("scope", &scope),
     ]
     .iter()
     .map(|(k, v)| format!("{k}={}", form_encode(v)))

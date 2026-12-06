@@ -484,8 +484,12 @@ to the VNF:
     `nnrf-nfm:subscriptions:subs-complete-profile`, or by local policy),
     is notified of every NF its condition matches, with the profile as
     `completeNfProfile`; others are notified only of NFs that allow the
-    subscriber, without their authorization attributes. Not yet: corus's
-    SCP does not ask for complete profiles.
+    subscriber, without their authorization attributes. Corus's SCP asks
+    for complete profiles in delegated discovery, keeps them by the query's
+    filters, authorizes each consumer itself (`allowedNfTypes`, against a
+    `requester-nf-type` the consumer's certificate names), and subscribes
+    to the status of those NF types, each worker at its own address, so
+    a change reaches it at once.
   - The NRF's own services (`Nnrf_NFManagement`, `Nnrf_NFDiscovery`) take
     tokens the same way, under the NRF's own `managedNFProfile`: the NRF
     is then the producer as well as the issuer, checking its tokens with

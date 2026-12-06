@@ -274,9 +274,11 @@ When an NF lands, move it to "Done" with the commit, and update
   It adds itself to `Via` and passes the rest, and the answer, through; an
   unreachable producer is 504 TARGET_NF_NOT_REACHABLE. Every NF's SBI
   client sends through the SCP named in its `[nrf]` table (Model C); the
-  NRF is reached directly. The lab routes all NFs through it. Not yet:
-  Model D from the NFs' own clients, TLS, OAuth2 token handling at the
-  SCP, and Nscp_EventExposure.
+  NRF is reached directly. The lab routes all NFs through it. In Model D
+  it uses complete profiles (TS 29.510 §5.3.2.1): kept by the query's
+  filters, each consumer authorized by the SCP itself, and kept current by
+  subscriptions to the producers' status at the NRF. Not yet: Model D from
+  the NFs' own clients, and Nscp_EventExposure.
 
 ### 17. SEPP: Security Edge Protection Proxy
 

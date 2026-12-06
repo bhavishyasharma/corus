@@ -18,6 +18,20 @@
 //! (TARGET_NF_NOT_REACHABLE, TS 29.500 §5.2.7.2).
 //!
 //! The SCP registers with the NRF (NF type SCP) when one is configured.
+//!
+//! **Complete profiles** (TS 29.510 §5.3.2.1, §5.3.2.2.2): the SCP asks the
+//! NRF for the complete profiles of the producers (`complete-profile`),
+//! authorization attributes and all. If it gets them, it keeps them by the
+//! query's filters alone, not by who asked, and checks each consumer's
+//! authorization itself: the profile's and the service's `allowedNfTypes`
+//! against the consumer's `requester-nf-type`, which its certificate must
+//! name. If not (an NRF that does not give them, or does not authorize
+//! this SCP), it keeps the NRF's answer for that query as it is. And it
+//! subscribes to the status of the NF types it keeps profiles of
+//! ([`status`]), so that a producer's change or departure takes effect at
+//! once rather than when the result expires.
+
+pub mod status;
 
 pub mod config;
 pub mod managed;
@@ -76,8 +90,52 @@ pub struct Candidate {
 
 #[derive(Debug)]
 struct Discovered {
-    candidates: Vec<Candidate>,
+    found: Found,
+    /// The target NF type, to drop the result when one of that type changes.
+    nf_type: String,
     until: Instant,
+}
+
+#[derive(Debug, Clone)]
+enum Found {
+    /// The NRF's answer to one requester's query.
+    Producers(Vec<Candidate>),
+    /// Complete profiles, for any requester the SCP authorizes.
+    Complete(Vec<Value>),
+}
+
+/// The discovery query parameters that describe the requester, not the
+/// producers sought (TS 29.510 §6.2.3.2.3.1).
+fn describes_requester(param: &str) -> bool {
+    param.starts_with("requester-")
+}
+
+/// Whether a profile or service's `allowedNfTypes` (if any) admits `nf_type`.
+fn allows(doc: &Value, nf_type: &str) -> bool {
+    match doc["allowedNfTypes"].as_array() {
+        Some(allowed) if !allowed.is_empty() => allowed.iter().any(|t| t == nf_type),
+        _ => true,
+    }
+}
+
+/// The complete profiles a requester of `nf_type` may use, with only the
+/// services it may use: what the NRF would have answered it (TS 29.510
+/// §5.3.2.1).
+pub fn authorized(profiles: &[Value], nf_type: &str) -> Vec<Value> {
+    profiles
+        .iter()
+        .filter(|p| allows(p, nf_type))
+        .map(|p| {
+            let mut p = p.clone();
+            if let Some(list) = p.get_mut("nfServices").and_then(Value::as_array_mut) {
+                list.retain(|s| allows(s, nf_type));
+            }
+            if let Some(map) = p.get_mut("nfServiceList").and_then(Value::as_object_mut) {
+                map.retain(|_, s| allows(s, nf_type));
+            }
+            p
+        })
+        .collect()
 }
 
 /// The SCP's shared state.
@@ -89,8 +147,11 @@ pub struct Scp {
     client: SbiClient,
     /// This SCP's own apiRoot, which no request may target.
     api_root: String,
-    /// Discovery results, by their query.
+    /// Discovery results, by their query (complete profiles: by its
+    /// filters).
     discovered: Mutex<HashMap<String, Discovered>>,
+    /// The SCP's subscriptions to NF status at the NRF.
+    pub status: status::Subscriptions,
     /// Turns through candidates.
     next: AtomicUsize,
     /// Requests forwarded.
@@ -100,7 +161,10 @@ pub struct Scp {
 }
 
 pub fn router(scp: Arc<Scp>) -> Router {
-    Router::new().fallback(forward).with_state(scp)
+    Router::new()
+        .route(status::CALLBACK_PATH, axum::routing::post(status::notified))
+        .fallback(forward)
+        .with_state(scp)
 }
 
 fn unreachable(detail: String) -> SbiError {
@@ -137,8 +201,16 @@ fn percent(s: &str) -> String {
 /// apiRoot of the first of `services` it offers (or of its addresses, if
 /// no service was asked for).
 pub fn candidates(result: &Value, services: &[&str]) -> Vec<Candidate> {
+    candidates_of(
+        result["nfInstances"].as_array().map_or(&[][..], Vec::as_slice),
+        services,
+    )
+}
+
+/// The producers among `profiles`, as [`candidates`].
+pub fn candidates_of(profiles: &[Value], services: &[&str]) -> Vec<Candidate> {
     let mut found: Vec<(i64, Candidate)> = Vec::new();
-    for profile in result["nfInstances"].as_array().into_iter().flatten() {
+    for profile in profiles {
         let Some(id) = profile["nfInstanceId"].as_str() else {
             continue;
         };
@@ -165,43 +237,82 @@ pub fn candidates(result: &Value, services: &[&str]) -> Vec<Candidate> {
 
 impl Scp {
     /// The producers for a discovery query, from the cache or the NRF.
-    async fn discover(&self, query: &[(String, String)]) -> Result<Vec<Candidate>, SbiError> {
-        let key: String = query
-            .iter()
-            .map(|(k, v)| format!("{k}={}", percent(v)))
-            .collect::<Vec<_>>()
-            .join("&");
-        if let Some(d) = self.discovered().get(&key)
-            && d.until > Instant::now()
-        {
-            return Ok(d.candidates.clone());
-        }
-        let Some(nrf) = &self.config.nrf else {
-            return Err(unreachable("delegated discovery without an NRF".into()));
+    async fn discover(self: &Arc<Self>, query: &[(String, String)]) -> Result<Vec<Candidate>, SbiError> {
+        let encode = |q: &mut dyn Iterator<Item = &(String, String)>| {
+            q.map(|(k, v)| format!("{k}={}", percent(v)))
+                .collect::<Vec<_>>()
+                .join("&")
         };
-        let url = format!("{}/nnrf-disc/v1/nf-instances?{key}", nrf.api_root.trim_end_matches('/'));
-        let result = match self.client.get::<Value>(&url).await {
-            Ok(r) => r.body.unwrap_or_default(),
-            Err(e) => return Err(unreachable(format!("discovery at the NRF failed: {e}"))),
-        };
+        let key = encode(&mut query.iter());
+        let filters = encode(&mut query.iter().filter(|(k, _)| !describes_requester(k)));
+        let param = |name: &str| query.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        let requester = param("requester-nf-type").unwrap_or_default();
+        let nf_type = param("target-nf-type").unwrap_or_default();
         let services: Vec<&str> = query
             .iter()
             .filter(|(k, _)| k == "service-names")
             .flat_map(|(_, v)| v.split(','))
             .collect();
-        let candidates = candidates(&result, &services);
-        let validity = result["validityPeriod"]
-            .as_u64()
-            .map(Duration::from_secs)
-            .unwrap_or(DEFAULT_VALIDITY);
-        self.discovered().insert(
-            key,
-            Discovered {
-                candidates: candidates.clone(),
-                until: Instant::now() + validity,
-            },
-        );
-        Ok(candidates)
+        let now = Instant::now();
+        let kept = {
+            let discovered = self.discovered();
+            match discovered.get(&format!("complete:{filters}")).filter(|d| d.until > now) {
+                Some(d) => Some(d.found.clone()),
+                None => discovered.get(&key).filter(|d| d.until > now).map(|d| d.found.clone()),
+            }
+        };
+        let found = match kept {
+            Some(found) => found,
+            None => {
+                let Some(nrf) = &self.config.nrf else {
+                    return Err(unreachable("delegated discovery without an NRF".into()));
+                };
+                let url = format!(
+                    "{}/nnrf-disc/v1/nf-instances?{key}&complete-profile=true",
+                    nrf.api_root.trim_end_matches('/')
+                );
+                let result = match self.client.get::<Value>(&url).await {
+                    Ok(r) => r.body.unwrap_or_default(),
+                    Err(e) => return Err(unreachable(format!("discovery at the NRF failed: {e}"))),
+                };
+                let validity = result["validityPeriod"]
+                    .as_u64()
+                    .map(Duration::from_secs)
+                    .unwrap_or(DEFAULT_VALIDITY);
+                let (cache_key, found) = match result["completeNfInstances"].as_array() {
+                    Some(complete) => {
+                        self.status.watch(self, &nf_type);
+                        (format!("complete:{filters}"), Found::Complete(complete.clone()))
+                    }
+                    None => (key, Found::Producers(candidates(&result, &services))),
+                };
+                self.discovered().insert(
+                    cache_key,
+                    Discovered {
+                        found: found.clone(),
+                        nf_type: nf_type.clone(),
+                        until: now + validity,
+                    },
+                );
+                found
+            }
+        };
+        Ok(match found {
+            Found::Producers(c) => c,
+            Found::Complete(profiles) => candidates_of(&authorized(&profiles, &requester), &services),
+        })
+    }
+
+    /// Forget what was found of NFs of `nf_type`, or including `nf_instance_id`:
+    /// one of them changed.
+    fn forget(&self, nf_type: Option<&str>, nf_instance_id: &str) {
+        self.discovered().retain(|_, d| {
+            let names = match &d.found {
+                Found::Producers(c) => c.iter().any(|c| c.nf_instance_id == nf_instance_id),
+                Found::Complete(p) => p.iter().any(|p| p["nfInstanceId"] == nf_instance_id),
+            };
+            !names && nf_type.is_none_or(|t| d.nf_type != t)
+        });
     }
 
     fn discovered(&self) -> std::sync::MutexGuard<'_, HashMap<String, Discovered>> {
@@ -268,6 +379,7 @@ fn answer(status: StatusCode, headers: HeaderMap, body: Vec<u8>, producer: Optio
 /// discovered for it (Model D).
 async fn forward(
     State(scp): State<Arc<Scp>>,
+    client: corus_sbi::server::ClientIdentity,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -330,6 +442,21 @@ async fn forward(
         return Err(SbiError::new(
             Cause::MandatoryIeMissing,
             "3gpp-Sbi-Discovery-target-nf-type is missing",
+        ));
+    }
+    // The consumer is the requester it says, as its certificate names it:
+    // the SCP authorizes by it (TS 29.510 §5.3.2.1).
+    if let corus_sbi::server::ClientIdentity::Certificate(identity) = &client
+        && !identity.is_scp()
+        && let Some((_, requester)) = discovery.iter().find(|(k, _)| k == "requester-nf-type")
+        && !identity.has_type(requester)
+    {
+        return Err(SbiError::without_cause(
+            StatusCode::FORBIDDEN,
+            format!(
+                "requester-nf-type {requester} is not among the NF types the client's certificate names, {:?}",
+                identity.nf_types
+            ),
         ));
     }
     // Model D: the producers in turn, from the next one.
@@ -409,13 +536,17 @@ where
         client,
         api_root,
         discovered: Mutex::default(),
+        status: status::Subscriptions::default(),
         next: AtomicUsize::new(0),
         forwarded: AtomicUsize::new(0),
         targets: Mutex::default(),
     });
     started(scp.clone());
     tracing::info!(addr = %local, %nf_instance_id, "SCP serving SBI");
-    let result = corus_sbi::server::serve_as_is(listener, router(scp), shutdown).await;
+    let renewal = tokio::spawn(status::keep(scp.clone()));
+    let result = corus_sbi::server::serve_as_is(listener, router(scp.clone()), shutdown).await;
+    renewal.abort();
+    scp.status.remove_all(&scp).await;
     if let Some(registration) = registration {
         registration.stop().await;
     }
