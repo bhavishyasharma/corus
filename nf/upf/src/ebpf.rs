@@ -79,6 +79,7 @@ impl Ebpf {
         object: &Path,
         n3: &str,
         n3_address: Ipv4Addr,
+        n4_address: Option<Ipv4Addr>,
         n6_interfaces: &[String],
         skb_mode: bool,
     ) -> anyhow::Result<Self> {
@@ -152,7 +153,30 @@ impl Ebpf {
             unresolved.clone(),
         );
         let relays = Arc::new(Mutex::new(StdHashMap::new()));
+        // GTP-U from the SMF (CP to UP data forwarding, as its IPv6 Router
+        // Advertisements) comes to the N4 address.
+        let n4 = n4_address
+            .filter(|a| *a != n3_address)
+            .and_then(|a| match UdpSocket::bind((a, GTPU_PORT)) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!(error = %e, address = %a, "no GTP-U socket on the N4 address");
+                    None
+                }
+            });
+        if let Some(n4) = n4 {
+            spawn_n3(
+                n4,
+                gtpu.try_clone().context("cloning the GTP-U socket")?,
+                N3::new(n3_address),
+                relays.clone(),
+                uplink.clone(),
+                None,
+                events_tx.clone(),
+            );
+        }
         spawn_n3(
+            gtpu.try_clone().context("cloning the GTP-U socket")?,
             gtpu.try_clone().context("cloning the GTP-U socket")?,
             N3::new(n3_address),
             relays.clone(),
@@ -376,8 +400,11 @@ impl Datapath for Ebpf {
 /// Read the GTP-U messages the program passes up on N3 (signalling,
 /// G-PDUs on unknown TEIDs, G-PDUs to relay) and do what [`N3`] says:
 /// answer, relay, or hand an event to the N4 side.
+/// `socket` receives and answers; `relay_socket` (the N3 address's) sends
+/// down tunnels.
 fn spawn_n3(
     socket: UdpSocket,
+    relay_socket: UdpSocket,
     n3: N3,
     relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
     uplink: Arc<Mutex<HashMap<MapData, u32, [u8; UplinkRule::SIZE]>>>,
@@ -391,7 +418,12 @@ fn spawn_n3(
             match n3.receive(&buf[..n], from, |teid| lock(&relays).get(&teid).copied(), rule) {
                 Received::Send(octets, to) => {
                     if let Err(e) = socket.send_to(&octets, to) {
-                        tracing::warn!(error = %e, %to, "sending on N3 failed");
+                        tracing::warn!(error = %e, %to, "answering on GTP-U failed");
+                    }
+                }
+                Received::Relay(octets, to) => {
+                    if let Err(e) = relay_socket.send_to(&octets, to) {
+                        tracing::warn!(error = %e, %to, "relaying on N3 failed");
                     }
                 }
                 Received::Forward { ue, packet } => {

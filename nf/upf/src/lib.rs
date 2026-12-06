@@ -50,6 +50,10 @@ pub fn datapath(config: &Config) -> anyhow::Result<Arc<dyn Datapath>> {
             object,
             &config.n3.interface,
             config.n3.address,
+            config.n4.address.or(match config.n4.bind.ip() {
+                IpAddr::V4(a) if !a.is_unspecified() => Some(a),
+                _ => None,
+            }),
             &std::iter::once(config.n6.interface.clone())
                 .chain(config.n6_networks.iter().map(|n| n.interface.clone()))
                 .collect::<Vec<_>>(),

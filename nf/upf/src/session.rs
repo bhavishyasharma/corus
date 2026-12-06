@@ -198,8 +198,10 @@ fn check_headers(session: &Session) -> Result<(), Reject> {
         let tunnel = far.filter(|_| forwarding).and_then(|f| f.outer_header);
         match (pdr.source_interface, pdr.outer_header_removal) {
             // G-PDUs on a TEID of this UPF, from a gNB or a PSA (N9).
-            (interface::ACCESS | interface::CORE, Some(ohr::GTPU_UDP_IPV4 | ohr::GTPU_UDP_IP))
-                if pdr.teid.is_some() => {}
+            (
+                interface::ACCESS | interface::CORE | interface::CP_FUNCTION,
+                Some(ohr::GTPU_UDP_IPV4 | ohr::GTPU_UDP_IP),
+            ) if pdr.teid.is_some() => {}
             (interface::ACCESS, None) if to_core && pdr.teid.is_some() && tunnel.is_none() => {
                 tracing::warn!(
                     pdr = id,
@@ -207,7 +209,7 @@ fn check_headers(session: &Session) -> Result<(), Reject> {
                 );
                 return Err(failed);
             }
-            (interface::CORE, None) if forwarding && pdr.teid.is_some() => {
+            (interface::CORE | interface::CP_FUNCTION, None) if forwarding && pdr.teid.is_some() => {
                 tracing::warn!(pdr = id, "G-PDUs from the core must have their GTP-U header removed");
                 return Err(failed);
             }
@@ -896,6 +898,7 @@ impl Sessions {
             pdrs = session.pdrs.len(),
             "PFCP session established"
         );
+        let from_cp = cp_function_pdrs(&session);
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -914,19 +917,25 @@ impl Sessions {
             }
             .to_ie(),
         ];
-        ies.extend(self.pdr_teids(t::CREATED_PDR, chosen, ue_chosen));
+        ies.extend(self.pdr_teids(t::CREATED_PDR, chosen, ue_chosen, &from_cp));
         Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(cp.seid), seq, ies)
     }
 
     /// Created PDR or Updated PDR IEs (`ty`) for the F-TEIDs and UE
     /// addresses the UPF chose.
-    fn pdr_teids(&self, ty: u16, chosen: Vec<(u16, u32)>, ue: Vec<(u16, Ipv4Addr, bool)>) -> Vec<Ie> {
+    /// F-TEIDs are on the N3 address, but those of PDRs from the CP
+    /// function (`from_cp`), on the N4 one: the SMF sends there.
+    fn pdr_teids(&self, ty: u16, chosen: Vec<(u16, u32)>, ue: Vec<(u16, Ipv4Addr, bool)>, from_cp: &[u16]) -> Vec<Ie> {
+        let n4 = match self.node_id {
+            NodeId::Ipv4(a) => a,
+            _ => self.n3,
+        };
         let mut by_pdr: BTreeMap<u16, Vec<Ie>> = BTreeMap::new();
         for (id, teid) in chosen {
             by_pdr.entry(id).or_default().push(
                 FTeid::Assigned {
                     teid,
-                    ipv4: Some(self.n3),
+                    ipv4: Some(if from_cp.contains(&id) { n4 } else { self.n3 }),
                     ipv6: None,
                 }
                 .to_ie(),
@@ -1020,8 +1029,9 @@ impl Sessions {
             self.release_ue(a);
             session.ue_allocated = None;
         }
-        let mut ies = self.pdr_teids(t::CREATED_PDR, applied.chosen, applied.ue_chosen);
-        ies.extend(self.pdr_teids(t::UPDATED_PDR, applied.updated, Vec::new()));
+        let from_cp = cp_function_pdrs(session);
+        let mut ies = self.pdr_teids(t::CREATED_PDR, applied.chosen, applied.ue_chosen, &from_cp);
+        ies.extend(self.pdr_teids(t::UPDATED_PDR, applied.updated, Vec::new(), &from_cp));
         ies.extend(applied.removed_reports);
         // Usage reports asked for now (Query URR, or QAURR for all).
         let all = request
@@ -1869,7 +1879,7 @@ impl Sessions {
                 // another tunnel, the one its FAR's outer header names (to a
                 // PSA over N9, from a PSA to the gNB, or to a target gNB
                 // in a handover), or a branch's (an uplink classifier).
-                (src @ (interface::ACCESS | interface::CORE), Some(teid), ue) => {
+                (src @ (interface::ACCESS | interface::CORE | interface::CP_FUNCTION), Some(teid), ue) => {
                     let key = be_key(teid.to_be_bytes());
                     let own = far.filter(|f| forward && f.outer_header.is_some());
                     let target = own.or_else(|| {
@@ -1878,7 +1888,7 @@ impl Sessions {
                             .flatten()
                     });
                     let toward_ue =
-                        src == interface::CORE || own.is_some_and(|f| f.destination == Some(interface::ACCESS));
+                        src != interface::ACCESS || own.is_some_and(|f| f.destination == Some(interface::ACCESS));
                     let action = match (forward, own.is_some(), src) {
                         (false, _, _) => ACTION_DROP,
                         (true, true, _) => ACTION_TUNNEL,
@@ -2133,6 +2143,17 @@ impl Sessions {
         session.ul_flow_keys = ul_keys.into_keys().collect();
         session.flow_policers = policers.into_keys().collect();
     }
+}
+
+/// The PDRs from the CP function (CP to UP data forwarding, such as the
+/// SMF's IPv6 Router Advertisements).
+fn cp_function_pdrs(session: &Session) -> Vec<u16> {
+    session
+        .pdrs
+        .iter()
+        .filter(|(_, p)| p.source_interface == interface::CP_FUNCTION)
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// Whether a PDR is a QoS flow's (it has SDF filters or an Application

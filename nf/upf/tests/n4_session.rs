@@ -1244,3 +1244,41 @@ async fn n9_tunnels_and_an_uplink_classifier() {
         .await;
     assert_eq!(cause_of(&two), cause::RULE_CREATION_MODIFICATION_FAILURE);
 }
+
+/// CP to UP data forwarding (ADR 0007's Router Advertisement path): a PDR
+/// from the CP function, on an F-TEID the UPF gives on its N4 address,
+/// whose packets go on down the gNB's tunnel.
+#[tokio::test]
+async fn packets_from_the_cp_function() {
+    use corus_upf_common::ACTION_TUNNEL;
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let established = smf
+        .establish_with(
+            0x50,
+            vec![
+                tunnel_pdr(9, interface::CP_FUNCTION, 9, 9, None),
+                far_to(9, interface::ACCESS, Some((GNB, 0x77))),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let created = established.ie(t::CREATED_PDR).unwrap();
+    let FTeid::Assigned { teid, ipv4, .. } = FTeid::from_ie(created.child(t::F_TEID).unwrap()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(ipv4, Some(Ipv4Addr::LOCALHOST), "the N4 address, not N3's");
+    let key = be_key(teid.to_be_bytes());
+    let rule = memory.uplink.lock().unwrap()[&key];
+    assert_eq!((rule.action, rule.toward_ue), (ACTION_TUNNEL, 1));
+
+    // A packet from the SMF goes down the gNB's tunnel.
+    let n3 = corus_upf::n3::N3::new(N3);
+    let ra = [0x60, 0, 0, 0, 0, 0, 58, 255];
+    let from_smf = corus_gtpu::downlink_g_pdu(teid, 0, &ra);
+    let sent = memory.n3_message(&n3, &from_smf, "127.0.0.1:2152".parse().unwrap());
+    let (octets, to) = sent.expect("relayed");
+    assert_eq!(to, std::net::SocketAddr::from((GNB, 2152)));
+    assert_eq!(corus_gtpu::parse_g_pdu(&octets).unwrap().payload, ra);
+}

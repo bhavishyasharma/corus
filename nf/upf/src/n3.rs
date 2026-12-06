@@ -33,8 +33,11 @@ pub const ERROR_INDICATIONS_PER_SECOND: u32 = 100;
 /// What to do with a message received on N3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Received {
-    /// Send these octets to this address, from the N3 address.
+    /// Answer: send these octets to this address, from where the message
+    /// came to.
     Send(Vec<u8>, SocketAddr),
+    /// Send these octets on down a tunnel, from the N3 address.
+    Relay(Vec<u8>, SocketAddr),
     /// Hand this to the N4 side.
     Event(Event),
     /// Send this uplink IP packet from the UE `ue` (as [`be_key`] makes
@@ -120,7 +123,7 @@ impl N3 {
                 } else {
                     corus_gtpu::downlink_g_pdu(teid, qfi, pdu.payload)
                 };
-                return Received::Send(out, to);
+                return Received::Relay(out, to);
             }
             if !self.error_indication_allowed() {
                 return Received::Nothing;
@@ -143,7 +146,7 @@ impl N3 {
             Some(Signalling::EndMarker { teid }) => match relay(be_key(teid.to_be_bytes())) {
                 Some(rule) => {
                     let (teid, to) = target(&rule);
-                    Received::Send(corus_gtpu::end_marker(teid), to)
+                    Received::Relay(corus_gtpu::end_marker(teid), to)
                 }
                 None => Received::Nothing,
             },
@@ -272,11 +275,11 @@ mod tests {
         let pdu = corus_gtpu::downlink_g_pdu(0x10, 7, &[0x45, 0, 0, 20]);
         assert_eq!(
             n3.receive(&pdu, gnb(GTPU_PORT), relay, |_| None),
-            Received::Send(corus_gtpu::downlink_g_pdu(0x99, 7, &[0x45, 0, 0, 20]), to)
+            Received::Relay(corus_gtpu::downlink_g_pdu(0x99, 7, &[0x45, 0, 0, 20]), to)
         );
         assert_eq!(
             n3.receive(&corus_gtpu::end_marker(0x10), gnb(GTPU_PORT), relay, |_| None),
-            Received::Send(corus_gtpu::end_marker(0x99), to)
+            Received::Relay(corus_gtpu::end_marker(0x99), to)
         );
         assert_eq!(
             n3.receive(&corus_gtpu::end_marker(0x11), gnb(GTPU_PORT), relay, |_| None),

@@ -175,7 +175,7 @@ impl Memory {
                 .copied()
         };
         match n3.receive(message, from, relays, uplink) {
-            crate::n3::Received::Send(octets, to) => Some((octets, to)),
+            crate::n3::Received::Send(octets, to) | crate::n3::Received::Relay(octets, to) => Some((octets, to)),
             crate::n3::Received::Forward { ue, packet } => {
                 let _ = self.events_tx.send(Event::Uplink {
                     ue,
