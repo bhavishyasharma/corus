@@ -73,7 +73,15 @@ impl Ebpf {
     /// Load the object and attach `upf_n3` to `n3` (whose address is
     /// `n3_address`) and `upf_n6` to `n6`.
     pub fn load(object: &Path, n3: &str, n3_address: Ipv4Addr, n6: &str, skb_mode: bool) -> anyhow::Result<Self> {
-        let raw = n6_socket(n6)?;
+        // Without it (no CAP_NET_RAW) the UPF still forwards; only uplink
+        // G-PDUs that arrive in fragments are dropped.
+        let raw = match n6_socket(n6) {
+            Ok(raw) => Some(raw),
+            Err(e) => {
+                tracing::warn!(error = %e, "no raw socket on N6: uplink G-PDUs in fragments will be dropped");
+                None
+            }
+        };
         anyhow::ensure!(n3 != n6, "N3 and N6 must be different interfaces");
         let mut ebpf = aya::Ebpf::load_file(object).with_context(|| format!("loading {}", object.display()))?;
         let mode = if skb_mode { XdpMode::Skb } else { XdpMode::Default };
@@ -313,7 +321,7 @@ fn spawn_n3(
     n3: N3,
     relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
     uplink: Arc<Mutex<HashMap<MapData, u32, [u8; UplinkRule::SIZE]>>>,
-    raw: socket2::Socket,
+    raw: Option<socket2::Socket>,
     events: mpsc::UnboundedSender<Event>,
 ) {
     std::thread::spawn(move || {
@@ -327,7 +335,9 @@ fn spawn_n3(
                     }
                 }
                 Received::Forward { ue, packet } => {
-                    let Some(dst) = packet.get(16..20) else { continue };
+                    let (Some(raw), Some(dst)) = (raw.as_ref(), packet.get(16..20)) else {
+                        continue;
+                    };
                     let dst = std::net::SocketAddrV4::new(Ipv4Addr::new(dst[0], dst[1], dst[2], dst[3]), 0);
                     match raw.send_to(&packet, &dst.into()) {
                         Ok(_) => {
