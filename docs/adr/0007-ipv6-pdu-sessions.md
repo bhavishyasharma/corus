@@ -1,0 +1,70 @@
+# ADR 0007: IPv6 and IPv4v6 PDU sessions
+
+- Status: accepted
+- Date: 2026-12-06
+
+## Context
+
+corus's PDU sessions are IPv4 only: the SMF allocates an IPv4 address
+from a pool per DNN, NAS and NGAP say IPv4, and the UPF's XDP programs
+key everything by the UE's IPv4 address (downlink rules, rate limits,
+usage counts). TS 23.501 §5.8.2.2 also allows IPv6 sessions (a /64 prefix
+per session, the UE forming its addresses by stateless autoconfiguration
+from the Router Advertisements the network sends) and IPv4v6 sessions
+(both). An IPv6 UE learns its prefix only from a Router Advertisement,
+which in 5GC comes from the SMF and reaches the UE over the user plane.
+
+## Decision
+
+- Session types (TS 24.501 §6.4.1): the SMF gives the UE the type it asks
+  for if the DNN has addresses of that family, else the one it has, with
+  cause #50 or #51 (IPv4 only, IPv6 only allowed). IPv4v6 when the DNN has
+  both. NGAP's PDU Session Type follows.
+- IPv6 addresses: a /64 per session from an IPv6 prefix pool per DNN
+  (vendor data `ipv6-pool`, beside `pool`). The NAS PDU address carries
+  the interface identifier (TS 24.501 §9.11.4.10) the UE uses for its
+  link-local address; DNS servers go in the extended PCO (container
+  0x0003) as IPv4 ones do (0x000D).
+- Router Advertisements: the SMF sends them, over a GTP-U tunnel to the
+  UPF (CP to UP data forwarding, TS 29.244): the session gets a PDR whose
+  source interface is the CP function, on an F-TEID the UPF chooses, whose
+  FAR sends the packets on down the gNB's tunnel: the UPF's existing tunnel
+  action (`ACTION_TUNNEL`, toward the UE). The SMF has a GTP-U endpoint on
+  its N4 address. It sends an RA when the user plane comes up (session
+  establishment, service request, handover) and every few minutes while it
+  is up. Router Solicitations are not forwarded to the SMF at first (that
+  needs IPv6 uplink filters in the datapath): UEs get the unsolicited ones.
+- Datapath: maps are keyed by a session index userspace assigns rather
+  than the UE's IPv4 address (rate limits, usage, QoS flows), so one
+  session's IPv4 and IPv6 traffic count and are limited together. Downlink
+  IPv6 packets are matched by their destination's /64 in a map of their
+  own; uplink IPv6 packets must come from the session's /64. The outer
+  transport stays IPv4 (N3 and N9 over IPv6 are a later step). IPv6 SDF
+  filters come after: IPv6 traffic is in the default QoS flow until then.
+- N6: the uplink's routing gets an IPv6 rule and table like the IPv4 one,
+  through EP_N6's IPv6 remoteAddress; the data network routes the UE
+  prefixes to the UPF's N6 address.
+- PFCP: UE IP Address carries the IPv6 address (the prefix's first
+  address, with the prefix length the SMF allocates, /64); CHV6 and pools
+  from upfInfo's `ipv6PrefixRanges` follow F2's IPv4 allocation.
+
+## Steps
+
+Each lands with its tests and passes CI before the next:
+
+1. Datapath maps keyed by session index (no change in behaviour).
+2. UPF: IPv6 UE addresses in PFCP; XDP forwards IPv6 inner packets both
+   ways; IPv6 N6 routing. The CI datapath test sends ICMPv6 through it.
+3. UPF: PDRs from the CP function (the RA path), as tunnels.
+4. SMF and AMF: session types, IPv6 prefix pools, NAS and NGAP, the SMF's
+   GTP-U endpoint and its Router Advertisements; tests in process.
+5. UPF: CHV6 from upfInfo's `ipv6PrefixRanges`.
+6. Later: IPv6 SDF filters and Router Solicitations; N3 and N9 over IPv6.
+
+## Consequences
+
+- UERANSIM, which the Kubernetes test attaches with, has little IPv6
+  support: that test stays IPv4, and IPv6 sessions are tested in process
+  (the AMF's tests drive the SMF) and in the datapath test.
+- Until step 6 an IPv6 UE that only solicits waits for the next periodic
+  Router Advertisement.
