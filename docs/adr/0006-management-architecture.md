@@ -479,8 +479,13 @@ to the VNF:
     `completeNfInstances`, matched without the requester's authorization,
     if its token has `nnrf-disc:nf-instances:read-complete-profile`, or,
     without a token, by local policy: its certificate is an SCP's (in
-    cleartext, anyone's). Not yet: the subscription counterpart, as the
-    NRF has no subscriptions yet; and corus's SCP does not ask for them.
+    cleartext, anyone's). Subscriptions to NF status likewise: one with
+    `completeProfileSubscription`, by an SCP so authorized (its token's
+    `nnrf-nfm:subscriptions:subs-complete-profile`, or by local policy),
+    is notified of every NF its condition matches, with the profile as
+    `completeNfProfile`; others are notified only of NFs that allow the
+    subscriber, without their authorization attributes. Not yet: corus's
+    SCP does not ask for complete profiles.
   - The NRF's own services (`Nnrf_NFManagement`, `Nnrf_NFDiscovery`) take
     tokens the same way, under the NRF's own `managedNFProfile`: the NRF
     is then the producer as well as the issuer, checking its tokens with

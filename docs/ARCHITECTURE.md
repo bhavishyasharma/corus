@@ -137,7 +137,9 @@ go through it (indirect communication, TS 23.501 §7.1.1): the NF still
 discovers its peers at the NRF and names the one it wants in
 `3gpp-Sbi-Target-apiRoot` (Model C). The SCP also takes requests with
 `3gpp-Sbi-Discovery-*` headers instead, discovers the producer itself and
-picks one in turn (Model D). NFs reach the NRF directly.
+picks one in turn (Model D). NFs reach the NRF directly. The NRF also
+notifies subscribers of NFs registering, changing and deregistering
+(NFStatusSubscribe and NFStatusNotify, TS 29.510 §5.2.2.5–§5.2.2.7).
 
 AFs reach the core through the NEF (T8, TS 29.122). For monitoring events,
 the NEF subscribes at the UDM (Nudm_EE); the UDM takes the subscription to

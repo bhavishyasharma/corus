@@ -29,11 +29,21 @@ struct Entry {
     last_seen: Instant,
 }
 
+/// A change to the registry: an NF's profile before and after (None: not
+/// registered).
+#[derive(Debug, Clone)]
+pub struct Change {
+    pub before: Option<NfProfile>,
+    pub after: Option<NfProfile>,
+}
+
 #[derive(Debug)]
 pub struct Registry {
     config: NfManagementConfig,
     /// Keyed by NF instance ID; ordered so that listings and pages are stable.
     nfs: RwLock<BTreeMap<Uuid, Entry>>,
+    /// Where changes go, in the order they are made (sent under the lock).
+    changes: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Change>>,
 }
 
 impl Registry {
@@ -41,6 +51,20 @@ impl Registry {
         Registry {
             config,
             nfs: RwLock::new(BTreeMap::new()),
+            changes: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Changes from now on, in order (NFStatusNotify's source). Only one
+    /// receiver: a second call gets None.
+    pub fn changes(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Change>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.changes.set(tx).ok().map(|()| rx)
+    }
+
+    fn changed(&self, before: Option<NfProfile>, after: Option<NfProfile>) {
+        if let Some(tx) = self.changes.get() {
+            let _ = tx.send(Change { before, after });
         }
     }
 
@@ -49,13 +73,16 @@ impl Registry {
     pub fn put(&self, mut profile: NfProfile, now: Instant) -> (PutOutcome, NfProfile) {
         profile.heart_beat_timer = Some(self.heartbeat_timer(profile.heart_beat_timer));
         let id = profile.nf_instance_id.0;
-        let previous = self.write().insert(
+        let mut nfs = self.write();
+        let previous = nfs.insert(
             id,
             Entry {
                 profile: profile.clone(),
                 last_seen: now,
             },
         );
+        self.changed(previous.as_ref().map(|e| e.profile.clone()), Some(profile.clone()));
+        drop(nfs);
         let outcome = if previous.is_some() {
             PutOutcome::Replaced
         } else {
@@ -86,14 +113,21 @@ impl Registry {
         }
         updated.heart_beat_timer = Some(self.heartbeat_timer(updated.heart_beat_timer));
 
-        entry.profile = updated.clone();
+        let before = std::mem::replace(&mut entry.profile, updated.clone());
         entry.last_seen = now;
+        self.changed(Some(before), Some(updated.clone()));
         Ok(updated)
     }
 
     /// Remove an NF instance. Returns whether it existed.
     pub fn remove(&self, id: Uuid) -> bool {
-        self.write().remove(&id).is_some()
+        let mut nfs = self.write();
+        let removed = nfs.remove(&id);
+        let existed = removed.is_some();
+        if let Some(entry) = removed {
+            self.changed(Some(entry.profile), None);
+        }
+        existed
     }
 
     /// IDs of registered NF instances, optionally only those of one NF type,
@@ -122,8 +156,15 @@ impl Registry {
             }
             let timer = entry.profile.heart_beat_timer.map_or(0, NonZeroU64::get);
             if now.saturating_duration_since(entry.last_seen) > Duration::from_secs(timer) + grace {
+                let before = entry.profile.clone();
                 entry.profile.nf_status = NfStatus::Known(NfStatusKnown::Suspended);
                 suspended.push(*id);
+                if let Some(tx) = self.changes.get() {
+                    let _ = tx.send(Change {
+                        before: Some(before),
+                        after: Some(entry.profile.clone()),
+                    });
+                }
             }
         }
         suspended
@@ -169,6 +210,7 @@ mod tests {
             default_heartbeat_timer: NonZeroU64::new(10).unwrap(),
             min_heartbeat_timer: NonZeroU64::new(5).unwrap(),
             heartbeat_grace: 2,
+            ..Default::default()
         })
     }
 

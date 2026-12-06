@@ -53,7 +53,9 @@ async fn the_nrf_authorizes_by_the_client_certificate() {
     let nrf = Arc::new(Nrf::new(
         Config::from_toml(r#"plmn-list = [{ mcc = "001", mnc = "01" }]"#).unwrap(),
     ));
-    let router = corus_nrf::nfm::router(nrf.clone()).merge(corus_nrf::disc::router(nrf));
+    let router = corus_nrf::nfm::router(nrf.clone())
+        .merge(corus_nrf::subscriptions::router(nrf.clone()))
+        .merge(corus_nrf::disc::router(nrf));
     tokio::spawn(corus_sbi::server::serve_with(
         listener,
         router,
@@ -106,6 +108,27 @@ async fn the_nrf_authorizes_by_the_client_certificate() {
     assert_eq!(status(scp.get::<Value>(&search("PCF")).await), StatusCode::OK);
     let pcf_id = Uuid::new_v4();
     assert_eq!(status(put(&scp, pcf_id, "PCF").await), StatusCode::OK);
+
+    // It subscribes as its certificate names it (TS 29.510 §5.2.2.5.2: else
+    // 400 INVALID_CLIENT), and only it may change or remove its
+    // subscription.
+    let subscriptions = base.replace("/nf-instances", "/subscriptions");
+    let subscribe = |client: &SbiClient, req_type: &str| {
+        let client = client.clone();
+        let url = subscriptions.clone();
+        let body = json!({ "nfStatusNotificationUri": "https://127.0.0.1:1/notify", "reqNfType": req_type });
+        async move { client.post::<_, Value>(&url, &body).await }
+    };
+    match subscribe(&amf, "SMF").await {
+        Err(ClientError::Problem(p)) => {
+            assert_eq!((p.status, p.cause()), (StatusCode::BAD_REQUEST, Some("INVALID_CLIENT")));
+        }
+        other => panic!("{other:?}"),
+    }
+    let created = subscribe(&amf, "AMF").await.unwrap().body.unwrap();
+    let subscription = format!("{subscriptions}/{}", created["subscriptionId"].as_str().unwrap());
+    assert_eq!(status(smf.delete::<Value>(&subscription).await), StatusCode::FORBIDDEN);
+    assert_eq!(status(amf.delete::<Value>(&subscription).await), StatusCode::OK);
 
     // The SMF deregisters itself.
     assert_eq!(

@@ -47,6 +47,10 @@ pub struct NfManagementConfig {
     /// Seconds past the heartbeat timer before an NF is marked `SUSPENDED`,
     /// to absorb network delay.
     pub heartbeat_grace: u64,
+    /// Longest validity, in seconds, of a subscription to NF status
+    /// notifications (TS 29.510 §5.2.2.5): the NRF's when the subscriber
+    /// suggests none or a longer one.
+    pub max_subscription_validity: NonZeroU64,
 }
 
 impl Default for NfManagementConfig {
@@ -55,6 +59,7 @@ impl Default for NfManagementConfig {
             default_heartbeat_timer: NonZeroU64::new(10).unwrap(),
             min_heartbeat_timer: NonZeroU64::new(1).unwrap(),
             heartbeat_grace: 3,
+            max_subscription_validity: NonZeroU64::new(86400).unwrap(),
         }
     }
 }

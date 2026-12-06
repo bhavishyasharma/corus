@@ -101,7 +101,7 @@ async fn search(
         if search.limit.is_none_or(|limit| found.len() < limit) {
             let mut doc = doc;
             if search.select(&mut doc, &nrf_plmns, true) {
-                without_authorization_attributes(&mut doc);
+                crate::subscriptions::without_authorization_attributes(&mut doc);
                 found.push(doc);
             }
         }
@@ -286,33 +286,6 @@ fn may_read_complete_profiles(
         (None, ClientIdentity::Cleartext) => true,
         (None, ClientIdentity::Certificate(identity)) => identity.is_scp(),
         (None, ClientIdentity::Anonymous) => false,
-    }
-}
-
-/// Drop the authorization attributes (`allowedXXX`) of a profile and its
-/// services (TS 29.510 §6.2.6.2.2).
-fn without_authorization_attributes(doc: &mut Value) {
-    fn strip(object: &mut Value) {
-        if let Some(o) = object.as_object_mut() {
-            o.retain(|k, _| !k.starts_with("allowed"));
-        }
-    }
-    strip(doc);
-    for service in doc
-        .get_mut("nfServices")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        strip(service);
-    }
-    for service in doc
-        .get_mut("nfServiceList")
-        .and_then(Value::as_object_mut)
-        .into_iter()
-        .flat_map(|m| m.values_mut())
-    {
-        strip(service);
     }
 }
 

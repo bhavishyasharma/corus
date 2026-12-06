@@ -2,14 +2,17 @@
 //!
 //! Implemented so far: the `Nnrf_NFManagement` service's NF register, update,
 //! heartbeat, deregister and read operations ([`nfm`]), with NFs marked
-//! `SUSPENDED` when their heartbeats stop; and the `Nnrf_NFDiscovery`
-//! service's NF discover operation ([`disc`]). Profiles are held in memory.
+//! `SUSPENDED` when their heartbeats stop, and its NF status subscriptions
+//! and notifications ([`subscriptions`]); the `Nnrf_NFDiscovery` service's
+//! NF discover operation ([`disc`]); and `Nnrf_AccessToken` ([`token`]).
+//! Profiles and subscriptions are held in memory.
 
 pub mod config;
 pub mod disc;
 pub mod managed;
 pub mod nfm;
 pub mod registry;
+pub mod subscriptions;
 pub mod token;
 
 use std::future::Future;
@@ -31,12 +34,17 @@ const HEARTBEAT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 pub struct Nrf {
     pub config: Config,
     pub registry: Registry,
+    pub subscriptions: subscriptions::Subscriptions,
 }
 
 impl Nrf {
     pub fn new(config: Config) -> Self {
         let registry = Registry::new(config.nf_management.clone());
-        Nrf { config, registry }
+        Nrf {
+            config,
+            registry,
+            subscriptions: Default::default(),
+        }
     }
 
     /// The URI prefix of this NRF's NF management API, such as
@@ -77,19 +85,28 @@ where
     let nrf = Arc::new(Nrf::new(config));
     tracing::info!(addr = %listener.local_addr()?, "NRF serving SBI");
     let watchdog = tokio::spawn(watch_heartbeats(nrf.clone()));
+    let notifier = nrf
+        .registry
+        .changes()
+        .map(|changes| tokio::spawn(subscriptions::notify(nrf.clone(), changes)));
     let result = corus_sbi::server::serve(
         listener,
         nfm::router(nrf.clone())
+            .merge(subscriptions::router(nrf.clone()))
             .merge(disc::router(nrf.clone()))
             .merge(token::router(nrf)),
         shutdown,
     )
     .await;
     watchdog.abort();
+    if let Some(notifier) = notifier {
+        notifier.abort();
+    }
     result.context("serving SBI")
 }
 
-/// Mark NFs `SUSPENDED` when their heartbeats are overdue (TS 29.510 §5.2.2.3.2).
+/// Mark NFs `SUSPENDED` when their heartbeats are overdue (TS 29.510
+/// §5.2.2.3.2), and remove expired subscriptions.
 async fn watch_heartbeats(nrf: Arc<Nrf>) {
     let mut tick = tokio::time::interval(HEARTBEAT_CHECK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -97,6 +114,9 @@ async fn watch_heartbeats(nrf: Arc<Nrf>) {
         tick.tick().await;
         for id in nrf.registry.suspend_overdue(Instant::now()) {
             tracing::warn!(nf_instance_id = %id, "heartbeat overdue; NF suspended");
+        }
+        for id in nrf.subscriptions.expire(std::time::SystemTime::now()) {
+            tracing::info!(subscription = %id, "NF status subscription expired");
         }
     }
 }

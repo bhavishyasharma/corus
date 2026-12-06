@@ -34,6 +34,8 @@ pub fn required(method: &str, path: &str) -> Option<&'static [&'static [&'static
         // before `/ue-authentications/{authCtxId}`.
         .max_by_key(|(_, _, template, _)| template.split('/').filter(|s| !s.starts_with('{')).count())
         .map(|(_, _, _, alternatives)| *alternatives)
+        // An operation's scope that widens it is not one it requires.
+        .filter(|alternatives| !alternatives.iter().all(|a| a.iter().all(|s| widens(s))))
 }
 
 fn matches(template: &str, path: &[&str]) -> bool {
@@ -69,8 +71,17 @@ pub fn of_service(service: &str) -> BTreeSet<&'static str> {
 /// (such as `nnrf-disc:nf-instances:read-complete-profile`), not one an
 /// operation requires.
 pub fn widens(scope: &str) -> bool {
-    generated::WIDENING.iter().any(|(_, s)| *s == scope)
+    generated::WIDENING.iter().any(|(_, s)| *s == scope) || WIDENING_OPERATION_SCOPES.contains(&scope)
 }
+
+/// Operation scopes that widen what the operation gives, which the OpenAPI
+/// cannot tell from the scopes an operation requires: a subscription to
+/// complete profiles (TS 29.510 §5.2.2.5.2).
+const WIDENING_OPERATION_SCOPES: &[&str] = &[SUBS_COMPLETE_PROFILE];
+
+/// The scope that lets an SCP subscribe to complete NF profiles (TS 29.510
+/// §5.2.2.5.2).
+pub const SUBS_COMPLETE_PROFILE: &str = "nnrf-nfm:subscriptions:subs-complete-profile";
 
 /// The scope that lets an SCP discover complete NF profiles (TS 29.510
 /// §5.3.2.2.2).
@@ -193,6 +204,10 @@ mod tests {
             required("PUT", "/nnrf-nfm/v1/nf-instances/4947a69a-f61b-4bc1-b9da-47c9c5d14b64"),
             Some(&[&["nnrf-nfm:nf-instance:write"][..]][..])
         );
+        // Subscribing to complete profiles widens a subscription: no
+        // operation requires it.
+        assert_eq!(required("POST", "/nnrf-nfm/v1/subscriptions"), None);
+        assert!(widens(SUBS_COMPLETE_PROFILE));
         // Discovery has none of its own.
         assert_eq!(required("GET", "/nnrf-disc/v1/nf-instances"), None);
         assert_eq!(required("GET", "/namf-comm/v1/nowhere"), None);
