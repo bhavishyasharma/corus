@@ -723,6 +723,29 @@ impl FakeUpf {
         self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
     }
 
+    /// Report an Error Indication from the gNB at `gnb` for tunnel `teid`
+    /// to the SMF (ERIR) for the last session.
+    pub async fn report_error_indication(&self, teid: u32, gnb: std::net::Ipv4Addr) {
+        use corus_pfcp::types::{ie as t, message as m};
+        use corus_pfcp::{Ie, Message, ies};
+        let (smf, seid) = self.last_session.lock().unwrap().expect("a session");
+        let remote = ies::FTeid::Assigned {
+            teid,
+            ipv4: Some(gnb),
+            ipv6: None,
+        };
+        let request = Message::new(
+            m::SESSION_REPORT_REQUEST,
+            Some(seid),
+            0x79,
+            vec![
+                Ie::new(t::REPORT_TYPE, vec![0x04]),
+                Ie::grouped(t::ERROR_INDICATION_REPORT, vec![remote.to_ie()]),
+            ],
+        );
+        self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
+    }
+
     /// Report the last session's usage to the SMF (Usage Report, URR 1),
     /// as for a volume quota used up (VOLQU) or periodically.
     pub async fn report_usage(&self, uplink: u64, downlink: u64, quota_used_up: bool) {

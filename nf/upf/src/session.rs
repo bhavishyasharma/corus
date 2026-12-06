@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddress, apply_action, cause, interface};
 use corus_pfcp::types::{ie as t, message as m};
@@ -166,7 +167,8 @@ struct Session {
     session_qer: Option<u32>,
     qfi: u8,
     /// QoS flow rules installed, to remove when they change.
-    flow_keys: Vec<FlowKey>,
+    /// With their QFIs, for reporting a held packet's.
+    flow_keys: HashMap<FlowKey, u8>,
     flow_policers: Vec<FlowPolicerKey>,
     /// Rules installed, to remove when they change.
     uplink: Vec<u32>,
@@ -177,6 +179,14 @@ struct Session {
     /// Downlink packets held while the UE is in CM-IDLE (a buffering FAR),
     /// oldest first, at most [`MAX_HELD`].
     held: VecDeque<Vec<u8>>,
+    /// The Buffering Action Rule (TS 29.244 §5.2.4.1, §7.5.2.6).
+    bar: Option<Bar>,
+    /// Until when packets are buffered, from the SMF's DL Buffering
+    /// Duration; after, they are dropped.
+    buffer_until: Option<Instant>,
+    /// A Downlink Data Report held back by the BAR's notification delay:
+    /// when it is due, and the QFI of the packet.
+    report_at: Option<(Instant, Option<u8>)>,
     /// Whether the next held packet is reported to the SMF (the FAR asks to
     /// notify the CP function, NOCP); once reported, not again until the
     /// SMF asks anew.
@@ -194,33 +204,78 @@ struct Session {
     policed: Option<u32>,
 }
 
-/// A Usage Reporting Rule (TS 29.244 §5.2.2): volume measurement of the
-/// whole session, reported every `period` and when the session ends.
+/// A Usage Reporting Rule (TS 29.244 §5.2.2): volume and duration of the
+/// session's traffic, reported on the triggers the SMF set.
 #[derive(Debug, Clone)]
 struct Urr {
+    /// Measurement Method: VOLUM and/or DURAT.
+    method: u8,
     /// Its Reporting Triggers and Measurement Period (seconds), as the SMF
     /// gave them; `period` is that period if PERIO is among the triggers.
     triggers: u32,
     measurement_period: Option<u64>,
-    period: Option<std::time::Duration>,
-    next_due: Option<std::time::Instant>,
+    period: Option<Duration>,
+    next_due: Option<Instant>,
     /// The next UR-SEQN.
     seqn: u32,
     /// The counts at the last report, and when the current measurement
     /// began (NTP seconds).
     reported: Usage,
     since: u32,
-    /// A volume quota, from when `quota_base` was
-    /// counted; once used up, the session's traffic is dropped and the SMF
-    /// gets a report (VOLQU) until it gives a new quota.
+    /// A volume quota, from when `quota_base` was counted; once used up
+    /// (or the time quota), the session's traffic is dropped until the SMF
+    /// gives a new quota.
     quota: Option<ies::Volume>,
     quota_base: Usage,
     /// A volume threshold: a report (VOLTH) when the traffic since the last
     /// report reaches it.
     threshold: Option<ies::Volume>,
     exhausted: bool,
-    /// Exhausted since the last report.
-    quota_hit: bool,
+    /// Duration measurement (DURAT): the time measured, and at the last
+    /// report. Measuring pauses while there has been no traffic for the
+    /// Inactivity Detection Time.
+    duration: Duration,
+    duration_reported: Duration,
+    inactivity: Option<Duration>,
+    time_threshold: Option<Duration>,
+    time_quota: Option<Duration>,
+    time_quota_base: Duration,
+    /// Quota Holding Time: with no traffic for this long, a report (QUHTI),
+    /// once until traffic comes again.
+    quota_holding: Option<Duration>,
+    holding_reported: bool,
+    /// Activity: the counts at the last check, when traffic was last seen,
+    /// and whether a start of traffic was reported (START, STOPT).
+    last_counted: Usage,
+    last_check: Option<Instant>,
+    last_traffic: Instant,
+    started: bool,
+    /// URRs whose reports this one goes with (LIUSA).
+    linked: Vec<u32>,
+    /// Usage Report Trigger bits due.
+    pending: u32,
+}
+
+impl Urr {
+    /// Bring activity and the measured duration up to `now`, given the
+    /// session's counts; whether there was traffic since the last check.
+    fn update(&mut self, counted: Usage, now: Instant) -> bool {
+        let active = counted != self.last_counted;
+        self.last_counted = counted;
+        if active {
+            self.last_traffic = now;
+            self.holding_reported = false;
+        }
+        if let Some(prev) = self.last_check
+            && !self
+                .inactivity
+                .is_some_and(|i| now.saturating_duration_since(self.last_traffic) > i)
+        {
+            self.duration += now.saturating_duration_since(prev);
+        }
+        self.last_check = Some(now);
+        active
+    }
 }
 
 /// Downlink packets held per session; beyond, the oldest are dropped.
@@ -228,7 +283,67 @@ const MAX_HELD: usize = 64;
 
 /// Where to send a downlink data report: the SMF, its SEID for the
 /// session, and the downlink PDR.
-pub type Report = (SocketAddr, u64, u16);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+    pub peer: SocketAddr,
+    pub cp_seid: u64,
+    pub pdr: u16,
+    /// The QFI of the packet, for the DL Data Service Information.
+    pub qfi: Option<u8>,
+}
+
+/// A Buffering Action Rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bar {
+    id: u8,
+    /// How long to wait before reporting downlink data.
+    notification_delay: Option<Duration>,
+    /// How many packets to hold.
+    suggested: Option<usize>,
+}
+
+/// Create BAR or Update BAR (Session Modification): its notification delay
+/// and suggested buffering count (TS 29.244 §7.5.2.6, §7.5.4.11).
+fn update_bar(bar: &mut Bar, ie: &Ie) -> Result<(), Reject> {
+    if let Some(d) = ie.child(t::DOWNLINK_DATA_NOTIFICATION_DELAY) {
+        // In units of 50 ms (§8.2.28).
+        bar.notification_delay = Some(Duration::from_millis(50 * ies::read_uint(d)?));
+    }
+    if let Some(c) = ie.child(t::SUGGESTED_BUFFERING_PACKETS_COUNT) {
+        bar.suggested = Some(ies::read_uint(c)? as usize);
+    }
+    Ok(())
+}
+
+fn parse_bar(ie: &Ie) -> Result<Bar, Reject> {
+    let id = ies::read_uint(ie.child(t::BAR_ID).ok_or(Reject::missing(t::BAR_ID))?)? as u8;
+    let mut bar = Bar {
+        id,
+        notification_delay: None,
+        suggested: None,
+    };
+    update_bar(&mut bar, ie)?;
+    Ok(bar)
+}
+
+/// A Timer (TS 29.244 §8.2.33, the DL Buffering Duration): `None` for
+/// infinite.
+fn read_timer(ie: &Ie) -> Result<Option<Duration>, Reject> {
+    let o = *ie
+        .octets()
+        .and_then(|o| o.first())
+        .ok_or(Reject::new(cause::MANDATORY_IE_INCORRECT))?;
+    let unit = match o >> 5 {
+        0 => 2,
+        1 => 60,
+        2 => 600,
+        3 => 3600,
+        4 => 36_000,
+        7 => return Ok(None),
+        _ => 60,
+    };
+    Ok(Some(Duration::from_secs(unit * u64::from(o & 0x1f))))
+}
 
 /// A PFCP request that cannot be applied: the cause for the response.
 #[derive(Debug)]
@@ -410,7 +525,10 @@ impl Sessions {
             qers: BTreeMap::new(),
             session_qer: None,
             qfi: 0,
-            flow_keys: Vec::new(),
+            flow_keys: HashMap::new(),
+            bar: None,
+            buffer_until: None,
+            report_at: None,
             flow_policers: Vec::new(),
             uplink: Vec::new(),
             downlink: Vec::new(),
@@ -446,6 +564,11 @@ impl Sessions {
                 let (id, qer) = parse_qer(ie)?;
                 session.qers.insert(id, qer);
             }
+            if let Some(ie) = request.ie(t::CREATE_BAR) {
+                session.bar = Some(parse_bar(ie)?);
+            }
+            // A FAR that asks to notify the CP function arms a report.
+            session.report_armed = session.fars.values().any(|f| f.action & apply_action::NOCP != 0);
             derive_qos(&mut session);
             Ok(())
         })();
@@ -528,6 +651,7 @@ impl Sessions {
             session.report_armed,
             session.cp_seid,
             session.peer,
+            session.bar,
         );
         let teids_before = chosen_teids(session);
         let mut allocated = Vec::new();
@@ -542,6 +666,7 @@ impl Sessions {
                     session.report_armed,
                     session.cp_seid,
                     session.peer,
+                    session.bar,
                 ) = backup;
                 self.release_teids(allocated);
                 return Err((cp_seid, reject));
@@ -717,6 +842,7 @@ impl Sessions {
             let (id, mut urr) = parse_urr(ie)?;
             urr.reported = counted;
             urr.quota_base = counted;
+            urr.last_counted = counted;
             session.urrs.insert(id, urr);
         }
         for ie in request.all(t::UPDATE_URR) {
@@ -738,6 +864,20 @@ impl Sessions {
         for id in &removed {
             session.urrs.remove(id);
         }
+        // The BAR.
+        if let Some(ie) = request.ie(t::CREATE_BAR) {
+            session.bar = Some(parse_bar(ie)?);
+        }
+        if let Some(ie) = request.ie(t::UPDATE_BAR_86) {
+            let id = ies::read_uint(ie.child(t::BAR_ID).ok_or(Reject::missing(t::BAR_ID))?)? as u8;
+            match session.bar.as_mut() {
+                Some(bar) if bar.id == id => update_bar(bar, ie)?,
+                _ => return Err(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE)),
+            }
+        }
+        if request.ie(t::REMOVE_BAR).is_some() {
+            session.bar = None;
+        }
         for ie in request.all(t::REMOVE_PDR) {
             let id = ies::read_uint(ie.child(t::PDR_ID).ok_or(Reject::missing(t::PDR_ID))?)? as u16;
             session.pdrs.remove(&id);
@@ -755,6 +895,7 @@ impl Sessions {
             .any(|a| a & apply_action::NOCP != 0)
         {
             session.report_armed = true;
+            session.buffer_until = None;
         }
         Ok(Modified {
             chosen,
@@ -870,7 +1011,8 @@ impl Sessions {
     }
 
     /// Usage Report IEs (of `ie_type`, by message) for the session's URRs
-    /// that `due` selects: the traffic since each one's last report.
+    /// that `due` selects, with `trigger`: the traffic since each one's
+    /// last report.
     fn usage_reports(
         &self,
         session: &mut Session,
@@ -878,22 +1020,33 @@ impl Sessions {
         trigger: u32,
         mut due: impl FnMut(u32, &Urr) -> bool,
     ) -> Vec<Ie> {
-        let Some(counted) = session.usage_key.and_then(|k| self.datapath.usage(k)) else {
-            return Vec::new();
-        };
-        let now = counted.plus(&session.sent_held);
+        self.usage_reports_with(session, ie_type, |id, u| due(id, u).then_some(trigger))
+    }
+
+    /// Usage Report IEs for the URRs `due` gives triggers for.
+    fn usage_reports_with(
+        &self,
+        session: &mut Session,
+        ie_type: u16,
+        mut due: impl FnMut(u32, &Urr) -> Option<u32>,
+    ) -> Vec<Ie> {
+        let counted = self.counted(session);
+        let now = Instant::now();
         let end = ies::ntp_now();
         let mut out = Vec::new();
-        for (id, urr) in session.urrs.iter_mut().filter(|(id, u)| due(**id, u)) {
-            let delta = now.since(&urr.reported);
-            out.push(Ie::grouped(
-                ie_type,
-                vec![
-                    ies::urr_id(*id),
-                    ies::ur_seqn(urr.seqn),
-                    ies::usage_report_trigger(trigger),
-                    ies::start_time(urr.since),
-                    ies::end_time(end),
+        for (id, urr) in session.urrs.iter_mut() {
+            let Some(trigger) = due(*id, urr) else { continue };
+            urr.update(counted, now);
+            let mut report = vec![
+                ies::urr_id(*id),
+                ies::ur_seqn(urr.seqn),
+                ies::usage_report_trigger(trigger),
+                ies::start_time(urr.since),
+                ies::end_time(end),
+            ];
+            if urr.method & ies::MEASUREMENT_METHOD_VOLUM != 0 {
+                let delta = counted.since(&urr.reported);
+                report.push(
                     ies::VolumeMeasurement {
                         uplink_octets: delta.uplink_octets,
                         downlink_octets: delta.downlink_octets,
@@ -901,10 +1054,16 @@ impl Sessions {
                         downlink_packets: delta.downlink_packets,
                     }
                     .to_ie(),
-                ],
-            ));
+                );
+            }
+            if urr.method & ies::MEASUREMENT_METHOD_DURAT != 0 {
+                let seconds = (urr.duration - urr.duration_reported).as_secs();
+                report.push(ies::uint(t::DURATION_MEASUREMENT, seconds, 4));
+            }
+            out.push(Ie::grouped(ie_type, report));
             urr.seqn = urr.seqn.wrapping_add(1);
-            urr.reported = now;
+            urr.reported = counted;
+            urr.duration_reported = urr.duration;
             urr.since = end;
         }
         out
@@ -920,63 +1079,106 @@ impl Sessions {
             .plus(&session.sent_held)
     }
 
-    /// Usage reports that are due by `now`, periodic and for volume quotas
-    /// used up: where to send each session's, and its Usage Report IEs. A
-    /// session with a quota used up stops forwarding.
-    pub fn due_usage_reports(&self, now: std::time::Instant) -> Vec<((SocketAddr, u64), Vec<Ie>)> {
+    /// Usage reports that are due by `now` (TS 29.244 §5.2.2.2): where to
+    /// send each session's, and its Usage Report IEs, one per URR with all
+    /// its triggers. A session with a quota used up stops forwarding.
+    pub fn due_usage_reports(&self, now: Instant) -> Vec<((SocketAddr, u64), Vec<Ie>)> {
+        use ies::report_trigger as rt;
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for session in sessions.values_mut() {
             let counted = self.counted(session);
-            let mut hit = false;
-            let mut thresholds = Vec::new();
-            for (id, urr) in session.urrs.iter_mut() {
+            let mut used_up = false;
+            for urr in session.urrs.values_mut() {
+                let active = urr.update(counted, now);
+                let asked = |trigger: u32| urr.triggers & trigger != 0;
+                let mut due = 0;
+                if urr.next_due.is_some_and(|d| d <= now) {
+                    due |= rt::PERIO;
+                    urr.next_due = urr.period.map(|p| now + p);
+                }
+                // Quotas: used up, the traffic stops; reported if asked.
                 let used = counted.since(&urr.quota_base);
-                if let Some(quota) = urr.quota
-                    && !urr.exhausted
-                    && quota.reached(used.uplink_octets, used.downlink_octets)
+                if !urr.exhausted
+                    && urr
+                        .quota
+                        .is_some_and(|q| q.reached(used.uplink_octets, used.downlink_octets))
                 {
                     urr.exhausted = true;
-                    urr.quota_hit = true;
-                    hit = true;
+                    used_up = true;
+                    if asked(rt::VOLQU) {
+                        due |= rt::VOLQU;
+                    }
                 }
+                if !urr.exhausted
+                    && urr
+                        .time_quota
+                        .is_some_and(|q| urr.duration.saturating_sub(urr.time_quota_base) >= q)
+                {
+                    urr.exhausted = true;
+                    used_up = true;
+                    if asked(rt::TIMQU) {
+                        due |= rt::TIMQU;
+                    }
+                }
+                // Thresholds, since the last report.
                 let since = counted.since(&urr.reported);
-                if urr.triggers & ies::report_trigger::VOLTH != 0
+                if asked(rt::VOLTH)
                     && urr
                         .threshold
                         .is_some_and(|v| v.reached(since.uplink_octets, since.downlink_octets))
                 {
-                    thresholds.push(*id);
+                    due |= rt::VOLTH;
                 }
-            }
-            // Reported if the SMF asked for it (VOLQU); the traffic stops
-            // either way.
-            let mut reports = self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::VOLQU, |_, u| {
-                u.quota_hit && u.triggers & ies::report_trigger::VOLQU != 0
-            });
-            reports.extend(
-                self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::VOLTH, |id, _| {
-                    thresholds.contains(&id)
-                }),
-            );
-            if hit {
-                for urr in session.urrs.values_mut() {
-                    urr.quota_hit = false;
-                }
-                tracing::info!(cp_seid = session.cp_seid, "volume quota used up; traffic dropped");
-                self.install(session);
-            }
-            reports.extend(
-                self.usage_reports(session, t::USAGE_REPORT_80, ies::report_trigger::PERIO, |_, u| {
-                    u.next_due.is_some_and(|d| d <= now)
-                }),
-            );
-            for urr in session.urrs.values_mut() {
-                if let (Some(period), Some(due)) = (urr.period, urr.next_due)
-                    && due <= now
+                if asked(rt::TIMTH)
+                    && urr
+                        .time_threshold
+                        .is_some_and(|t| urr.duration.saturating_sub(urr.duration_reported) >= t)
                 {
-                    urr.next_due = Some(now + period);
+                    due |= rt::TIMTH;
                 }
+                let idle = now.saturating_duration_since(urr.last_traffic);
+                if asked(rt::QUHTI) && !urr.holding_reported && urr.quota_holding.is_some_and(|h| idle >= h) {
+                    urr.holding_reported = true;
+                    due |= rt::QUHTI;
+                }
+                // Start of traffic; its stop after the Inactivity Detection
+                // Time.
+                if asked(rt::START) && active && !urr.started {
+                    urr.started = true;
+                    due |= rt::START;
+                }
+                if asked(rt::STOPT) && urr.started && urr.inactivity.is_some_and(|i| idle >= i) {
+                    urr.started = false;
+                    due |= rt::STOPT;
+                }
+                urr.pending |= due;
+            }
+            // Linked usage reporting: a URR reports with those it is linked
+            // to (§5.2.2.4).
+            let reporting: Vec<u32> = session
+                .urrs
+                .iter()
+                .filter(|(_, u)| u.pending != 0)
+                .map(|(id, _)| *id)
+                .collect();
+            for urr in session.urrs.values_mut() {
+                if urr.triggers & rt::LIUSA_REPORTING != 0
+                    && urr.pending == 0
+                    && urr.linked.iter().any(|l| reporting.contains(l))
+                {
+                    urr.pending = rt::LIUSA;
+                }
+            }
+            let reports = self.usage_reports_with(session, t::USAGE_REPORT_80, |_, u| {
+                (u.pending != 0).then_some(u.pending)
+            });
+            for urr in session.urrs.values_mut() {
+                urr.pending = 0;
+            }
+            if used_up {
+                tracing::info!(cp_seid = session.cp_seid, "a quota is used up; traffic dropped");
+                self.install(session);
             }
             if !reports.is_empty() {
                 out.push(((session.peer, session.cp_seid), reports));
@@ -1085,13 +1287,21 @@ impl Sessions {
     /// the session forwards again by now. Returns where to report it, for
     /// the first packet after the SMF asked to be notified.
     pub fn buffered(&self, ue_ipv4: u32, packet: Vec<u8>) -> Option<Report> {
+        let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let s = sessions.values_mut().find(|s| s.downlink.contains(&ue_ipv4))?;
         if let Some(rule) = s.forwarding {
             send_held(&*self.datapath, s, &rule, &packet);
             return None;
         }
-        if s.held.len() >= MAX_HELD {
+        // The SMF's buffering duration is over: drop (TS 29.244 §5.2.4.1).
+        if s.buffer_until.is_some_and(|u| now >= u) {
+            s.held.clear();
+            return None;
+        }
+        let qfi = packet_qfi(s, ue_ipv4, &packet);
+        let room = s.bar.and_then(|b| b.suggested).unwrap_or(MAX_HELD).max(1);
+        while s.held.len() >= room {
             s.held.pop_front();
         }
         s.held.push_back(packet);
@@ -1099,14 +1309,57 @@ impl Sessions {
             return None;
         }
         s.report_armed = false;
-        let pdr = s
-            .pdrs
-            .iter()
-            .find(|(_, p)| {
-                p.source_interface == interface::CORE && p.ue_ipv4.map(|a| be_key(a.octets())) == Some(ue_ipv4)
-            })
-            .map(|(id, _)| *id)?;
-        Some((s.peer, s.cp_seid, pdr))
+        if let Some(delay) = s.bar.and_then(|b| b.notification_delay).filter(|d| !d.is_zero()) {
+            s.report_at = Some((now + delay, qfi));
+            return None;
+        }
+        downlink_report(s, qfi)
+    }
+
+    /// Downlink Data Reports whose notification delay is over, for UEs
+    /// still in CM-IDLE.
+    pub fn due_downlink_reports(&self, now: Instant) -> Vec<Report> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for s in sessions.values_mut() {
+            if let Some((at, qfi)) = s.report_at
+                && at <= now
+            {
+                s.report_at = None;
+                if s.forwarding.is_none() && !s.held.is_empty() {
+                    out.extend(downlink_report(s, qfi));
+                }
+            }
+        }
+        out
+    }
+
+    /// The SMF answered a Session Report Request for its session `cp_seid`:
+    /// an Update BAR (DL Buffering Duration, Suggested Packet Count) and
+    /// DROBU, drop what is buffered (TS 29.244 §7.5.9).
+    pub fn report_answered(&self, peer: SocketAddr, cp_seid: u64, response: &Message) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = sessions.values_mut().find(|s| s.peer == peer && s.cp_seid == cp_seid) else {
+            return;
+        };
+        if let Some(update) = response.ie(t::UPDATE_BAR) {
+            if let Some(Ok(duration)) = update.child(t::DL_BUFFERING_DURATION).map(read_timer) {
+                s.buffer_until = duration.map(|d| Instant::now() + d);
+            }
+            if let Some(Ok(count)) = update.child(t::DL_BUFFERING_SUGGESTED_PACKET_COUNT).map(ies::read_uint)
+                && let Some(bar) = s.bar.as_mut()
+            {
+                bar.suggested = Some(count as usize);
+            }
+        }
+        let drobu = response
+            .ie(t::PFCPSRRSP_FLAGS)
+            .and_then(|f| f.octets())
+            .and_then(|o| o.first())
+            .is_some_and(|f| f & 0x01 != 0);
+        if drobu {
+            s.held.clear();
+        }
     }
 
     /// The sessions with a FAR that sends to tunnel `teid` at `gnb`: where
@@ -1129,6 +1382,8 @@ impl Sessions {
     /// forwards again.
     fn release_held(&self, session: &mut Session) {
         let Some(rule) = session.forwarding else { return };
+        session.buffer_until = None;
+        session.report_at = None;
         let held: Vec<Vec<u8>> = session.held.drain(..).collect();
         let count = held.len();
         for packet in held {
@@ -1328,7 +1583,7 @@ impl Sessions {
                 }
             }
         }
-        for gone in session.flow_keys.iter().filter(|k| !keys.contains_key(k)) {
+        for gone in session.flow_keys.keys().filter(|k| !keys.contains_key(k)) {
             let _ = self.datapath.set_flow(*gone, None);
         }
         for (key, (_, qfi)) in &keys {
@@ -1344,13 +1599,45 @@ impl Sessions {
                 tracing::warn!(error = %e, "limiting a QoS flow failed");
             }
         }
-        let changed = session.flow_keys.len() != keys.len() || session.flow_keys.iter().any(|k| !keys.contains_key(k));
+        let changed = session.flow_keys.len() != keys.len() || session.flow_keys.keys().any(|k| !keys.contains_key(k));
         if changed {
             tracing::info!(filters = keys.len(), policed = policers.len(), "QoS flows installed");
         }
-        session.flow_keys = keys.into_keys().collect();
+        session.flow_keys = keys.into_iter().map(|(k, (_, qfi))| (k, qfi)).collect();
         session.flow_policers = policers.into_keys().collect();
     }
+}
+
+/// The Downlink Data Report for the session's downlink PDR.
+fn downlink_report(s: &Session, qfi: Option<u8>) -> Option<Report> {
+    let pdr = s
+        .pdrs
+        .iter()
+        .find(|(_, p)| p.source_interface == interface::CORE && p.sdf.is_empty() && p.ue_ipv4.is_some())
+        .map(|(id, _)| *id)?;
+    Some(Report {
+        peer: s.peer,
+        cp_seid: s.cp_seid,
+        pdr,
+        qfi,
+    })
+}
+
+/// The QFI a downlink IP packet to `ue` goes with: its QoS flow's, as the
+/// datapath would choose it, or the session's default.
+fn packet_qfi(s: &Session, ue: u32, packet: &[u8]) -> Option<u8> {
+    let (Some(&proto), Some(remote)) = (packet.get(9), packet.get(12..16)) else {
+        return (s.qfi != 0).then_some(s.qfi);
+    };
+    let remote = u32::from_ne_bytes(remote.try_into().expect("4"));
+    let port = match (packet.first(), packet.get(20..22)) {
+        (Some(0x45), Some(p)) if matches!(proto, 6 | 17 | 132) => u16::from_ne_bytes([p[0], p[1]]),
+        _ => 0,
+    };
+    FlowKey::lookups(ue, remote, proto, port)
+        .iter()
+        .find_map(|k| s.flow_keys.get(k).copied())
+        .or((s.qfi != 0).then_some(s.qfi))
 }
 
 /// Send a held packet down the session's tunnel, counting it for usage.
@@ -1364,19 +1651,15 @@ fn send_held(datapath: &dyn Datapath, session: &mut Session, rule: &DownlinkRule
     }
 }
 
-/// Create URR: volume measurement, reported periodically if the triggers
-/// ask for it. Other measurement methods are not supported.
+/// Create URR: volume and/or duration measurement. Event measurement is
+/// not supported.
 fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
     let id = ies::read_uint(ie.child(t::URR_ID).ok_or(Reject::missing(t::URR_ID))?)? as u32;
-    let method = ie
-        .child(t::MEASUREMENT_METHOD)
-        .and_then(|m| m.octets())
-        .and_then(|o| o.first().copied())
+    ie.child(t::MEASUREMENT_METHOD)
         .ok_or(Reject::missing(t::MEASUREMENT_METHOD))?;
-    if method & ies::MEASUREMENT_METHOD_VOLUM == 0 {
-        return Err(Reject::failed(RULE_URR, id));
-    }
+    let now = Instant::now();
     let mut urr = Urr {
+        method: 0,
         triggers: 0,
         measurement_period: None,
         period: None,
@@ -1388,17 +1671,41 @@ fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
         quota_base: Usage::default(),
         threshold: None,
         exhausted: false,
-        quota_hit: false,
+        duration: Duration::ZERO,
+        duration_reported: Duration::ZERO,
+        inactivity: None,
+        time_threshold: None,
+        time_quota: None,
+        time_quota_base: Duration::ZERO,
+        quota_holding: None,
+        holding_reported: false,
+        last_counted: Usage::default(),
+        last_check: Some(now),
+        last_traffic: now,
+        started: false,
+        linked: Vec::new(),
+        pending: 0,
     };
-    update_urr(&mut urr, ie, Usage::default())?;
+    update_urr(&mut urr, ie, Usage::default()).map_err(|r| r.rule(RULE_URR, id))?;
     Ok((id, urr))
 }
 
-/// Apply a Create or Update URR's triggers, period, volume threshold and
-/// volume quota; a new quota counts from `counted` (the traffic so far).
+/// Apply a Create or Update URR (TS 29.244 §7.5.2.4, §7.5.4.4); a new
+/// volume quota counts from `counted` (the traffic so far), a new time
+/// quota from now.
 fn update_urr(urr: &mut Urr, ie: &Ie, counted: Usage) -> Result<(), Reject> {
-    if let Some(threshold) = ie.child(t::VOLUME_THRESHOLD) {
-        urr.threshold = Some(ies::Volume::from_ie(threshold)?);
+    let seconds = |ty: u16| -> Result<Option<Duration>, Reject> {
+        Ok(ie.child(ty).map(ies::read_uint).transpose()?.map(Duration::from_secs))
+    };
+    if let Some(method) = ie.child(t::MEASUREMENT_METHOD) {
+        let method = *method
+            .octets()
+            .and_then(|o| o.first())
+            .ok_or(Reject::new(cause::MANDATORY_IE_INCORRECT))?;
+        if method & (ies::MEASUREMENT_METHOD_VOLUM | ies::MEASUREMENT_METHOD_DURAT) == 0 {
+            return Err(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE));
+        }
+        urr.method = method;
     }
     if let Some(triggers) = ie.child(t::REPORTING_TRIGGERS) {
         urr.triggers = ies::read_triggers(triggers)?;
@@ -1408,19 +1715,39 @@ fn update_urr(urr: &mut Urr, ie: &Ie, counted: Usage) -> Result<(), Reject> {
     }
     let period = match urr.measurement_period {
         Some(seconds) if urr.triggers & ies::report_trigger::PERIO != 0 && seconds > 0 => {
-            Some(std::time::Duration::from_secs(seconds))
+            Some(Duration::from_secs(seconds))
         }
         _ => None,
     };
     if period != urr.period {
         urr.period = period;
-        urr.next_due = period.map(|p| std::time::Instant::now() + p);
+        urr.next_due = period.map(|p| Instant::now() + p);
+    }
+    if let Some(threshold) = ie.child(t::VOLUME_THRESHOLD) {
+        urr.threshold = Some(ies::Volume::from_ie(threshold)?);
     }
     if let Some(quota) = ie.child(t::VOLUME_QUOTA) {
         urr.quota = Some(ies::Volume::from_ie(quota)?);
         urr.quota_base = counted;
         urr.exhausted = false;
-        urr.quota_hit = false;
+    }
+    if let Some(t) = seconds(t::TIME_THRESHOLD)? {
+        urr.time_threshold = Some(t);
+    }
+    if let Some(q) = seconds(t::TIME_QUOTA)? {
+        urr.time_quota = Some(q);
+        urr.time_quota_base = urr.duration;
+        urr.exhausted = false;
+    }
+    if let Some(h) = seconds(t::QUOTA_HOLDING_TIME)? {
+        urr.quota_holding = Some(h);
+    }
+    if let Some(i) = seconds(t::INACTIVITY_DETECTION_TIME)? {
+        urr.inactivity = Some(i);
+    }
+    let linked = ids(ie, t::LINKED_URR_ID)?;
+    if !linked.is_empty() {
+        urr.linked = linked;
     }
     Ok(())
 }

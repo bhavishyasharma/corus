@@ -13,7 +13,8 @@ item when it lands, with the commit.
   UDP Port extension header, rate limited (§7.3.1, §5.2.2.1).
 - [x] **G3** Error Indication from a gNB: report it to the SMF (Report Type
   ERIR, Error Indication Report with the Remote F-TEID; TS 29.244 §7.5.8).
-- [ ] **G4** The SMF acts on an ERIR (TS 23.527): it only logs it now.
+- [x] **G4** The SMF acts on an ERIR (TS 23.527): it deactivates the
+  session's user plane, so the UPF buffers and notifies.
 - [x] **G5** End Marker on an indirect forwarding tunnel is relayed to the
   target gNB.
 
@@ -65,12 +66,13 @@ item when it lands, with the commit.
   whole session. Needs per-flow counts in the XDP programs (with D2, D3).
 - [x] **R4a** Reporting triggers: only those the URR asks for (a used-up
   quota still stops traffic); volume threshold (VOLTH).
-- [ ] **R4b** Time-based: DURAT measurement, TIMTH, TIMQU, QUHTI; Start/Stop
-  of Traffic; linked URRs.
+- [x] **R4b** Time-based: DURAT measurement (paused after the Inactivity
+  Detection Time), TIMTH, TIMQU, QUHTI; Start/Stop of Traffic (stop after
+  the Inactivity Detection Time); linked URRs (LIUSA).
 - [x] **R5** Volume quota and threshold per direction (ULVOL/DLVOL).
-- [ ] **R6** BAR: Create/Update/Remove BAR, DL Buffering Duration, Suggested
+- [x] **R6** BAR: Create/Update/Remove BAR, DL Buffering Duration, Suggested
   Buffering Packets Count, DROBU from the Report Response.
-- [ ] **R7** DL Data Service Information (QFI, PPI) in Downlink Data Reports.
+- [x] **R7** DL Data Service Information (QFI, PPI) in Downlink Data Reports.
 
 ## P5: Datapath
 

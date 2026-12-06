@@ -553,6 +553,41 @@ async fn idle_with_session(gnb: &mut Gnb, ue: &mut Ue, upf: &FakeUpf) -> corus_n
     guti
 }
 
+/// The gNB lost the session's tunnel (a GTP-U Error Indication the UPF
+/// reports): the SMF deactivates the user plane, so the UPF buffers and
+/// notifies. A report for another tunnel changes nothing.
+#[tokio::test]
+async fn error_indication_deactivates_the_user_plane() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let _setup = gnb.recv().await;
+    gnb.send(setup_response(amf_id, 1)).await;
+    until("the downlink to the gNB", || {
+        last_far_action(upf) == Some(apply_action::FORW)
+    })
+    .await;
+
+    upf.report_error_indication(GNB_TEID + 1, GNB_N3).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        last_far_action(upf),
+        Some(apply_action::FORW),
+        "not the session's tunnel"
+    );
+
+    upf.report_error_indication(GNB_TEID, GNB_N3).await;
+    until("buffered downlink", || {
+        last_far_action(upf) == Some(apply_action::BUFF | apply_action::NOCP)
+    })
+    .await;
+}
+
 /// Downlink data for a UE in CM-IDLE: the UPF reports it, the SMF asks the
 /// AMF to reach the UE, the AMF pages it, and the UE's Service Request
 /// (mobile terminated services) sets the session's user plane up again.

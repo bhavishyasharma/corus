@@ -360,7 +360,7 @@ impl N4 {
                 }
             }
             Sent::Report(cp_seid) => match c {
-                Some(cause::REQUEST_ACCEPTED) => {}
+                Some(cause::REQUEST_ACCEPTED) => self.sessions.report_answered(sent.to, cp_seid, response),
                 Some(cause::SESSION_CONTEXT_NOT_FOUND) => {
                     let deleted = self.sessions.delete_cp(sent.to, cp_seid);
                     tracing::warn!(%from, cp_seid, deleted, "the SMF has no such session; deleted");
@@ -370,8 +370,12 @@ impl N4 {
         }
     }
 
-    /// Retransmissions, and Heartbeats that are due.
+    /// Retransmissions, Heartbeats and delayed Downlink Data Reports that
+    /// are due.
     async fn timers(&mut self, now: Instant) {
+        for report in self.sessions.due_downlink_reports(now) {
+            self.report_downlink_data(report).await;
+        }
         let mut resend = Vec::new();
         let mut failed = Vec::new();
         for (seq, o) in &mut self.outstanding {
@@ -448,13 +452,20 @@ impl N4 {
     }
 
     /// A Downlink Data Report: once per notification the SMF asks for.
-    async fn report_downlink_data(&mut self, (peer, cp_seid, pdr): Report) {
-        tracing::info!(%peer, cp_seid, pdr, "downlink data for an idle UE; reported");
+    async fn report_downlink_data(&mut self, r: Report) {
+        tracing::info!(peer = %r.peer, cp_seid = r.cp_seid, pdr = r.pdr, qfi = ?r.qfi, "downlink data for an idle UE; reported");
+        let mut report = vec![ies::pdr_id(r.pdr)];
+        // DL Data Service Information (§8.2.27): QFII and the QFI, for
+        // paging by QoS flow.
+        report.extend(
+            r.qfi
+                .map(|q| Ie::new(t::DOWNLINK_DATA_SERVICE_INFORMATION, vec![0x02, q & 0x3f])),
+        );
         let ies = vec![
             Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_DLDR]),
-            Ie::grouped(t::DOWNLINK_DATA_REPORT, vec![ies::pdr_id(pdr)]),
+            Ie::grouped(t::DOWNLINK_DATA_REPORT, report),
         ];
-        self.send_report(peer, cp_seid, ies).await;
+        self.send_report(r.peer, r.cp_seid, ies).await;
     }
 
     /// An Error Indication Report (TS 29.244 §7.5.8.4): the gNB at `gnb`

@@ -425,3 +425,196 @@ async fn volume_thresholds_and_quotas_by_direction() {
     assert_eq!(report(&r), vec![(2, report_trigger::VOLQU)]);
     assert_eq!(downlink(), ACTION_DROP);
 }
+
+#[tokio::test]
+async fn buffering_by_the_bar() {
+    use corus_pfcp::ies::{OuterHeaderCreation, apply_action};
+    use corus_pfcp::types::message as m;
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    // UE in CM-IDLE: FAR 1 buffers and notifies, after 200 ms (BAR 1),
+    // holding at most 2 packets. The default QoS flow has QFI 5.
+    let buffer = Ie::grouped(
+        t::CREATE_FAR,
+        vec![
+            ies::far_id(1),
+            ies::apply_action(apply_action::BUFF | apply_action::NOCP),
+        ],
+    );
+    let qfi5 = Ie::grouped(
+        t::CREATE_QER,
+        vec![ies::qer_id(1), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(5)],
+    );
+    let bar = Ie::grouped(
+        t::CREATE_BAR,
+        vec![
+            Ie::new(t::BAR_ID, vec![1]),
+            Ie::new(t::DOWNLINK_DATA_NOTIFICATION_DELAY, vec![4]),
+            Ie::new(t::SUGGESTED_BUFFERING_PACKETS_COUNT, vec![2]),
+        ],
+    );
+    let established = smf
+        .establish_with(0x25, vec![downlink_pdr(UE, Some(1)), buffer, qfi5, bar])
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let key = be_key(UE.octets());
+    let mut packet = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 201, 0, 2];
+    packet.extend_from_slice(&UE.octets());
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        memory.downlink_packet(key, &packet);
+    }
+    let report = smf.recv(WAIT).await.expect("a downlink data report");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(200),
+        "notification delay"
+    );
+    assert_eq!(report.message_type(), m::SESSION_REPORT_REQUEST);
+    let dldr = report.ie(t::DOWNLINK_DATA_REPORT).unwrap();
+    let info = dldr.child(t::DOWNLINK_DATA_SERVICE_INFORMATION).unwrap();
+    assert_eq!(info.octets().unwrap(), [0x02, 5], "QFI 5");
+    let answer = |drobu: bool, seq| {
+        let mut ies = vec![ies::cause(cause::REQUEST_ACCEPTED)];
+        if drobu {
+            ies.push(Ie::new(t::PFCPSRRSP_FLAGS, vec![0x01]));
+        }
+        corus_pfcp::Message::new(m::SESSION_REPORT_RESPONSE, Some(0), seq, ies)
+    };
+    smf.send(&answer(false, report.header.sequence_number)).await;
+
+    // The UE is back: the two packets held (of three) go to the gNB.
+    let forward = |action| {
+        Ie::grouped(
+            t::UPDATE_FAR,
+            vec![
+                ies::far_id(1),
+                ies::apply_action(action),
+                Ie::grouped(
+                    t::UPDATE_FORWARDING_PARAMETERS,
+                    vec![OuterHeaderCreation { teid: 0x77, ipv4: GNB }.to_ie()],
+                ),
+            ],
+        )
+    };
+    smf.modify(seid, vec![forward(apply_action::FORW)]).await;
+    assert_eq!(memory.sent.lock().unwrap().len(), 2, "the suggested count");
+
+    // Idle again; the SMF answers the report with DROBU: dropped.
+    smf.modify(seid, vec![forward(apply_action::BUFF | apply_action::NOCP)])
+        .await;
+    memory.downlink_packet(key, &packet);
+    let report = smf.recv(WAIT).await.expect("a downlink data report");
+    smf.send(&answer(true, report.header.sequence_number)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    smf.modify(seid, vec![forward(apply_action::FORW)]).await;
+    assert_eq!(memory.sent.lock().unwrap().len(), 2, "nothing more");
+}
+
+#[tokio::test]
+async fn time_based_reporting() {
+    use corus_pfcp::types::message as m;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let urr = |id: u32, method: u8, triggers: u32, extra: Vec<Ie>| {
+        let mut ies = vec![
+            ies::urr_id(id),
+            ies::measurement_method(method),
+            ies::reporting_triggers(triggers),
+        ];
+        ies.extend(extra);
+        Ie::grouped(t::CREATE_URR, ies)
+    };
+    let seconds = |ty, s| ies::uint(ty, s, 4);
+    // URR 1: duration; start and stop of traffic (inactivity 1 s), and a
+    // time threshold of 2 s. URR 2: volume, linked to URR 1. URR 3: a time
+    // quota of 3 s.
+    let rules = vec![
+        downlink_pdr(UE, None),
+        forwarding_far(),
+        urr(
+            1,
+            ies::MEASUREMENT_METHOD_DURAT,
+            report_trigger::START | report_trigger::STOPT | report_trigger::TIMTH,
+            vec![seconds(t::INACTIVITY_DETECTION_TIME, 1), seconds(t::TIME_THRESHOLD, 2)],
+        ),
+        urr(
+            2,
+            ies::MEASUREMENT_METHOD_VOLUM,
+            report_trigger::LIUSA_REPORTING,
+            vec![ies::uint(t::LINKED_URR_ID, 1, 4)],
+        ),
+        urr(
+            3,
+            ies::MEASUREMENT_METHOD_DURAT,
+            report_trigger::TIMQU,
+            vec![seconds(t::TIME_QUOTA, 3)],
+        ),
+    ];
+    smf.establish_with(0x26, rules).await;
+    let key = be_key(UE.octets());
+
+    // Traffic for about 2.5 s.
+    let flowing = Arc::new(AtomicBool::new(true));
+    let pump = {
+        let memory = memory.clone();
+        let flowing = flowing.clone();
+        tokio::spawn(async move {
+            let mut n = 0u64;
+            while flowing.load(Ordering::Relaxed) {
+                n += 1;
+                memory.usage.lock().unwrap().insert(
+                    key,
+                    Usage {
+                        downlink_octets: 100 * n,
+                        downlink_packets: n,
+                        ..Default::default()
+                    },
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        })
+    };
+    let mut seen: Vec<(u32, u32, Option<u64>)> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        if std::time::Instant::now() + std::time::Duration::from_secs(5) > deadline {
+            flowing.store(false, Ordering::Relaxed);
+        }
+        let Some(r) = smf.recv(std::time::Duration::from_millis(500)).await else {
+            continue;
+        };
+        if r.message_type() != m::SESSION_REPORT_REQUEST {
+            continue;
+        }
+        for u in r.all(t::USAGE_REPORT_80) {
+            let id = ies::read_uint(u.child(t::URR_ID).unwrap()).unwrap() as u32;
+            let trigger = ies::read_triggers(u.child(t::USAGE_REPORT_TRIGGER).unwrap()).unwrap();
+            let duration = u.child(t::DURATION_MEASUREMENT).map(|d| ies::read_uint(d).unwrap());
+            if !seen.iter().any(|(i, t, _)| *i == id && *t == trigger) {
+                seen.push((id, trigger, duration));
+            }
+        }
+        smf.send(&corus_pfcp::Message::new(
+            m::SESSION_REPORT_RESPONSE,
+            Some(0),
+            r.header.sequence_number,
+            vec![ies::cause(cause::REQUEST_ACCEPTED)],
+        ))
+        .await;
+    }
+    pump.abort();
+    let has = |id, trigger| seen.iter().find(|(i, t, _)| *i == id && t & trigger != 0);
+    assert!(has(1, report_trigger::START).is_some(), "{seen:?}");
+    let (_, _, duration) = has(1, report_trigger::TIMTH).expect("a time threshold report");
+    assert!(duration.unwrap() >= 2, "{seen:?}");
+    assert!(has(1, report_trigger::STOPT).is_some(), "{seen:?}");
+    assert!(has(2, report_trigger::LIUSA).is_some(), "linked to URR 1: {seen:?}");
+    assert!(has(3, report_trigger::TIMQU).is_some(), "{seen:?}");
+    let action = memory.downlink.lock().unwrap().get(&key).unwrap().action;
+    assert_eq!(action, ACTION_DROP, "the time quota is used up");
+}

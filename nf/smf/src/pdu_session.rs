@@ -903,6 +903,35 @@ impl Smf {
         }
     }
 
+    /// The gNB has no tunnel for the session's downlink (an Error
+    /// Indication the UPF reported; TS 23.527): its user plane is
+    /// gone. The UPF buffers and notifies, so downlink data brings it back
+    /// through the AMF ([`Smf::downlink_data`]).
+    pub async fn error_indication(self: &Arc<Self>, local_seid: u64, teid: u32, gnb: std::net::Ipv4Addr) {
+        let context = {
+            let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(c) = contexts
+                .values_mut()
+                .find(|c| c.local_seid == local_seid && c.gnb_n3 == Some((gnb, teid)))
+            else {
+                // Not the tunnel the downlink uses now: nothing to undo.
+                return;
+            };
+            c.gnb_n3 = None;
+            c.clone()
+        };
+        match session::buffer_downlink(&self.n4, context.upf_seid).await {
+            Ok(()) => tracing::warn!(
+                supi = %context.supi,
+                psi = context.pdu_session_id,
+                %gnb,
+                teid,
+                "the gNB lost the session's tunnel; user plane deactivated"
+            ),
+            Err(e) => tracing::warn!(supi = %context.supi, error = %e, "deactivating the user plane failed"),
+        }
+    }
+
     /// Downlink data for a session whose user plane is down (the UE is in
     /// CM-IDLE): have the AMF reach the UE with the session's N2
     /// information (TS 23.502 §4.2.3.3). If the user plane is not back

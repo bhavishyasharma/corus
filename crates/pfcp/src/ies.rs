@@ -491,7 +491,8 @@ pub fn read_sdf_filter(ie: &Ie) -> Result<Option<String>, Error> {
         .map_err(|_| Error::Invalid("Flow Description is not text"))
 }
 
-/// Measurement Method (TS 29.244 §8.2.40): VOLUM.
+/// Measurement Method (TS 29.244 §8.2.40): DURAT and VOLUM.
+pub const MEASUREMENT_METHOD_DURAT: u8 = 0x01;
 pub const MEASUREMENT_METHOD_VOLUM: u8 = 0x02;
 
 /// Reporting Triggers (§8.2.19) and Usage Report Trigger (§8.2.41), as a
@@ -499,6 +500,18 @@ pub const MEASUREMENT_METHOD_VOLUM: u8 = 0x02;
 pub mod report_trigger {
     pub const PERIO: u32 = 0x00_0001;
     pub const VOLTH: u32 = 0x00_0002;
+    pub const TIMTH: u32 = 0x00_0004;
+    /// Quota holding time.
+    pub const QUHTI: u32 = 0x00_0008;
+    /// Start and stop of traffic.
+    pub const START: u32 = 0x00_0010;
+    pub const STOPT: u32 = 0x00_0020;
+    /// Linked usage reporting, in Reporting Triggers (octet 5, bit 8); in a
+    /// Usage Report Trigger it is [`LIUSA`].
+    pub const LIUSA_REPORTING: u32 = 0x00_0080;
+    pub const TIMQU: u32 = 0x00_0200;
+    /// Linked usage reporting, in a Usage Report Trigger (octet 6, bit 3).
+    pub const LIUSA: u32 = 0x00_0400;
     /// Immediate report: an answer to a query (Usage Report Trigger octet
     /// 5, bit 8).
     pub const IMMER: u32 = 0x00_0080;

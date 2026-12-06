@@ -172,10 +172,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                         tokio::spawn(smf.usage_charged(seid, usage, exhausted));
                     }
                     n4::Report::ErrorIndication(seid, teid, gnb) => {
-                        // The SMF should restore or release the user plane
-                        // (TS 23.527); for now it is only logged
-                        // (docs/UPF-COMPLIANCE.md, G4).
-                        tracing::warn!(seid, teid, %gnb, "the gNB has no tunnel for the session's downlink");
+                        tokio::spawn(async move { smf.error_indication(seid, teid, gnb).await });
                     }
                 }
             }
