@@ -20,6 +20,7 @@ pub mod ebpf;
 pub mod managed;
 pub mod n3;
 pub mod n4;
+pub mod networks;
 #[cfg(target_os = "linux")]
 pub mod routing;
 pub mod session;
@@ -49,7 +50,9 @@ pub fn datapath(config: &Config) -> anyhow::Result<Arc<dyn Datapath>> {
             object,
             &config.n3.interface,
             config.n3.address,
-            &config.n6.interface,
+            &std::iter::once(config.n6.interface.clone())
+                .chain(config.n6_networks.iter().map(|n| n.interface.clone()))
+                .collect::<Vec<_>>(),
             *skb_mode,
         )?)),
         #[cfg(not(target_os = "linux"))]
@@ -67,13 +70,37 @@ pub async fn serve<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_with(
+        config,
+        socket,
+        datapath,
+        Arc::new(networks::Recorded::default()),
+        shutdown,
+    )
+    .await
+}
+
+/// [`serve`], routing UEs' uplinks to data networks other than the default
+/// with `routing`.
+pub async fn serve_with<F>(
+    config: &Config,
+    socket: UdpSocket,
+    datapath: Arc<dyn Datapath>,
+    routing: Arc<dyn networks::UeRouting>,
+    shutdown: F,
+) -> anyhow::Result<Arc<Sessions>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     // The Node ID and F-SEID address: where SMFs reach N4.
     let node_id = match (config.n4.address, socket.local_addr()?.ip()) {
         (Some(a), _) => NodeId::Ipv4(a),
         (None, IpAddr::V4(a)) if !a.is_unspecified() => NodeId::Ipv4(a),
         _ => anyhow::bail!("N4 is bound to the unspecified address: n4.address must say where SMFs reach it"),
     };
-    let sessions = Arc::new(Sessions::new(node_id.clone(), config.n3.address, datapath));
+    let networks = config.n6_networks.iter().map(|n| n.network_instances.clone()).collect();
+    let sessions =
+        Arc::new(Sessions::new(node_id.clone(), config.n3.address, datapath).with_networks(networks, routing));
     tracing::info!(addr = %socket.local_addr()?, n3 = %config.n3.address, "UPF serving N4");
     let events = sessions.datapath().take_events();
     let server = tokio::spawn(n4::serve(
@@ -103,11 +130,26 @@ where
         }
         _ => None,
     };
+    // Other data networks: their routing, with the eBPF datapath.
+    #[cfg(target_os = "linux")]
+    let networks = match &config.datapath {
+        DatapathConfig::Ebpf { .. } if !config.n6_networks.is_empty() => {
+            Some(routing::Networks::install(&config.n3.interface, &config.n6_networks).await?)
+        }
+        _ => None,
+    };
+    #[cfg(target_os = "linux")]
+    let routing: Arc<dyn networks::UeRouting> = match &networks {
+        Some(n) => Arc::new(n.clone()),
+        None => Arc::new(networks::Recorded::default()),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let routing: Arc<dyn networks::UeRouting> = Arc::new(networks::Recorded::default());
     let socket = UdpSocket::bind(config.n4.bind)
         .await
         .with_context(|| format!("binding {}", config.n4.bind))?;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    serve(&config, socket, datapath.clone(), async {
+    serve_with(&config, socket, datapath.clone(), routing, async {
         let _ = stop_rx.await;
     })
     .await?;
@@ -116,6 +158,10 @@ where
     #[cfg(target_os = "linux")]
     if let Some(route) = n6_route {
         route.remove().await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(networks) = networks {
+        networks.remove().await;
     }
     let [ul, dl, dropped] = datapath.counters();
     tracing::info!(uplink = ul, downlink = dl, dropped, "UPF stopped");

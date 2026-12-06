@@ -219,6 +219,10 @@ fn bad_input_is_an_error() {
 
 #[test]
 fn network_instance_pdn_type_and_interface_type_encodings() {
+    assert_eq!(
+        corus_pfcp::ies::read_network_instance(&corus_pfcp::ies::network_instance("ims.mnc001.mcc001.gprs")).unwrap(),
+        "ims.mnc001.mcc001.gprs"
+    );
     // A DNN as TS 23.003 encodes an APN: labels after their lengths (what
     // other UPFs, such as Open5GS's, expect).
     let ni = ies::network_instance("internet");

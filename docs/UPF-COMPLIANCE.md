@@ -91,10 +91,15 @@ item when it lands, with the commit.
 - [x] **D5** Uplink: outer destination must be the N3 address; outer IPv4
   fragments handled.
 - [x] **D6** Transport Level Marking (outer DSCP) from the FAR.
-- [ ] **D7** Network Instance: several N6 networks / DNNs.
+- [x] **D7** Network Instance: several N6 networks / DNNs. The first
+  `EP_N6` is the default; each other one serves the Network Instances its
+  vendor data lists (`n6-network-instances`; TS 28.541 does not say which
+  data network an `EP_N6` serves). A session's uplink is routed by its
+  FAR's (or downlink PDR's) Network Instance; XDP runs on every N6.
 - [x] **D8** Outer Header Removal honoured as given.
 - [x] **D9** Routed N3: next hop through the routing table.
-- [ ] **D10** Duplicating Parameters (DUPL).
+- [ ] **D10** Duplicating Parameters (DUPL): with lawful interception (F11),
+  which defines where copies go and in what form.
 - [x] **D11** Session-AMBR limits non-GBR flows only (TS 23.501 §5.7.2.6).
 
 ## P6: Features

@@ -37,6 +37,28 @@ pub async fn upf(n4: N4Config) -> (Arc<Memory>, Arc<Sessions>, SocketAddr) {
     (memory, sessions, addr)
 }
 
+/// A UPF with `config`'s data networks, and the routing of UEs to them.
+pub async fn upf_with_networks(
+    networks: Vec<corus_upf::config::N6Network>,
+) -> (Arc<Memory>, Arc<corus_upf::networks::Recorded>, SocketAddr) {
+    let config = Config {
+        n3: N3Config {
+            address: N3,
+            interface: "lo".into(),
+        },
+        n6_networks: networks,
+        ..Default::default()
+    };
+    let memory = Arc::new(Memory::default());
+    let routing = Arc::new(corus_upf::networks::Recorded::default());
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    corus_upf::serve_with(&config, socket, memory.clone(), routing.clone(), std::future::pending())
+        .await
+        .unwrap();
+    (memory, routing, addr)
+}
+
 /// Fast timers: Heartbeats every 100 ms, T1 100 ms, N1 2.
 pub fn fast() -> N4Config {
     N4Config {

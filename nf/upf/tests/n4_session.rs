@@ -809,3 +809,88 @@ async fn urrs_measure_their_pdrs() {
     // Downlink PDRs only: no uplink; each its own flow.
     assert_eq!(got, vec![(1, 0, 1000), (2, 0, 300)]);
 }
+
+#[tokio::test]
+async fn data_networks_by_network_instance() {
+    use corus_pfcp::ies::outer_header_removal as ohr;
+    let ims = corus_upf::config::N6Network {
+        network_instances: vec!["ims".into()],
+        interface: "n6-ims".into(),
+        gateway: None,
+    };
+    let (_, routing, addr) = upf_with_networks(vec![ims]).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let uplink = |network: &str| {
+        Ie::grouped(
+            t::CREATE_FAR,
+            vec![
+                ies::far_id(2),
+                ies::apply_action(ies::apply_action::FORW),
+                Ie::grouped(
+                    t::FORWARDING_PARAMETERS,
+                    vec![
+                        ies::destination_interface(interface::CORE),
+                        ies::network_instance(network),
+                    ],
+                ),
+            ],
+        )
+    };
+    let uplink_pdr = Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(2),
+            ies::precedence(255),
+            Ie::grouped(
+                t::PDI,
+                vec![
+                    ies::source_interface(interface::ACCESS),
+                    FTeid::Choose {
+                        ipv4: true,
+                        ipv6: false,
+                        choose_id: None,
+                    }
+                    .to_ie(),
+                ],
+            ),
+            ies::far_id(2),
+            ies::outer_header_removal(ohr::GTPU_UDP_IPV4),
+        ],
+    );
+    let established = smf
+        .establish_with(
+            0x29,
+            vec![downlink_pdr(UE, None), forwarding_far(), uplink_pdr, uplink("ims")],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let routes = || routing.routes.lock().unwrap().clone();
+    assert_eq!(routes().get(&UE), Some(&0), "routed to the ims network");
+
+    // The default data network: no route of its own.
+    let to_internet = Ie::grouped(
+        t::UPDATE_FAR,
+        vec![
+            ies::far_id(2),
+            Ie::grouped(t::UPDATE_FORWARDING_PARAMETERS, vec![ies::network_instance("internet")]),
+        ],
+    );
+    smf.modify(seid, vec![to_internet]).await;
+    assert!(routes().is_empty());
+    let back = Ie::grouped(
+        t::UPDATE_FAR,
+        vec![
+            ies::far_id(2),
+            Ie::grouped(t::UPDATE_FORWARDING_PARAMETERS, vec![ies::network_instance("ims")]),
+        ],
+    );
+    smf.modify(seid, vec![back]).await;
+    assert_eq!(routes().get(&UE), Some(&0));
+    let deleted = smf
+        .request(corus_pfcp::types::message::SESSION_DELETION_REQUEST, Some(seid), vec![])
+        .await;
+    assert_eq!(cause_of(&deleted), cause::REQUEST_ACCEPTED);
+    assert!(routes().is_empty(), "gone with the session");
+}

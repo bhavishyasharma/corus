@@ -72,7 +72,14 @@ impl std::fmt::Debug for Ebpf {
 impl Ebpf {
     /// Load the object and attach `upf_n3` to `n3` (whose address is
     /// `n3_address`) and `upf_n6` to `n6`.
-    pub fn load(object: &Path, n3: &str, n3_address: Ipv4Addr, n6: &str, skb_mode: bool) -> anyhow::Result<Self> {
+    pub fn load(
+        object: &Path,
+        n3: &str,
+        n3_address: Ipv4Addr,
+        n6_interfaces: &[String],
+        skb_mode: bool,
+    ) -> anyhow::Result<Self> {
+        let n6 = n6_interfaces.first().context("no N6 interface")?.as_str();
         // Without it (no CAP_NET_RAW) the UPF still forwards; only uplink
         // G-PDUs that arrive in fragments are dropped.
         let raw = match n6_socket(n6) {
@@ -82,15 +89,23 @@ impl Ebpf {
                 None
             }
         };
-        anyhow::ensure!(n3 != n6, "N3 and N6 must be different interfaces");
+        anyhow::ensure!(
+            n6_interfaces.iter().all(|i| i != n3),
+            "N3 and N6 must be different interfaces"
+        );
         let mut ebpf = aya::Ebpf::load_file(object).with_context(|| format!("loading {}", object.display()))?;
         let mode = if skb_mode { XdpMode::Skb } else { XdpMode::Default };
-        for (name, interface) in [(N3_PROGRAM, n3), (N6_PROGRAM, n6)] {
+        // upf_n6 on every N6 interface (a data network each).
+        let attachments =
+            std::iter::once((N3_PROGRAM, n3)).chain(n6_interfaces.iter().map(|i| (N6_PROGRAM, i.as_str())));
+        for (name, interface) in attachments {
             let program: &mut Xdp = ebpf
                 .program_mut(name)
                 .with_context(|| format!("no program {name} in the object"))?
                 .try_into()?;
-            program.load().with_context(|| format!("loading {name}"))?;
+            if program.fd().is_err() {
+                program.load().with_context(|| format!("loading {name}"))?;
+            }
             let name_c = std::ffi::CString::new(interface)?;
             program
                 .attach(name_c.as_c_str(), mode)

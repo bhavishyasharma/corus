@@ -10,7 +10,11 @@ use serde::Deserialize;
 pub struct Config {
     pub n4: N4Config,
     pub n3: N3Config,
+    /// The default data network.
     pub n6: N6Config,
+    /// Other data networks, by the Network Instances they serve
+    /// ([`crate::networks`]).
+    pub n6_networks: Vec<N6Network>,
     pub datapath: DatapathConfig,
 }
 
@@ -82,6 +86,18 @@ impl Default for N6Config {
             gateway: None,
         }
     }
+}
+
+/// A data network other than the default one.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct N6Network {
+    /// The Network Instances (DNNs) it serves.
+    pub network_instances: Vec<String>,
+    /// The interface it is on.
+    pub interface: String,
+    /// Its gateway, which uplink packets go to.
+    pub gateway: Option<Ipv4Addr>,
 }
 
 /// How packets are forwarded.

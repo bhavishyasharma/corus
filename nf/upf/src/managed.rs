@@ -6,6 +6,10 @@
 //!   the one with that address.
 //! - N6: the interface with `EP_N6`'s `localAddress`; uplink packets go to
 //!   its `remoteAddress`, the data network's gateway ([`crate::routing`]).
+//!   The first `EP_N6` is the default data network; each other one serves
+//!   the Network Instances (DNNs) vendor data lists for it
+//!   (`n6-network-instances`: TS 28.541 does not say which data network an
+//!   `EP_N6` serves).
 //! - Vendor data `corus-upf`: the N3 or N6 interface by name, only where
 //!   no interface has the managed address (an address on another host, as
 //!   in the lab's network namespaces).
@@ -21,7 +25,7 @@ use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, DatapathConfig, N3Config, N4Config, N6Config};
+use crate::config::{Config, DatapathConfig, N3Config, N4Config, N6Config, N6Network};
 
 /// `vsData` of the `corus-upf` container.
 #[derive(Debug, Default, Deserialize)]
@@ -31,6 +35,12 @@ pub struct VsData {
     pub n3_interface: Option<String>,
     /// The network interface N6 is on, if none has `EP_N6`'s address.
     pub n6_interface: Option<String>,
+    /// The Network Instances each `EP_N6` other than the first serves, by
+    /// its id.
+    pub n6_network_instances: std::collections::BTreeMap<String, Vec<String>>,
+    /// The network interface of each `EP_N6` other than the first, by its
+    /// id, where none has its address.
+    pub n6_interfaces: std::collections::BTreeMap<String, String>,
 }
 
 /// The bootstrap's `[deployment]`.
@@ -99,6 +109,41 @@ impl Function for Upf {
             Some(IpAddr::V4(a)) => Some(a),
             Some(IpAddr::V6(_)) => return Err(bad("EP_N6", "this UPF routes to an IPv4 data network only")),
         };
+        // The other data networks.
+        let mut n6_networks = Vec::new();
+        for (id, local, remote) in host::endpoints(ctx.function, "EP_N6")?.into_iter().skip(1) {
+            let network_instances = vs.n6_network_instances.get(&id).cloned().ok_or_else(|| {
+                bad(
+                    "EP_N6",
+                    format!("EP_N6 {id}: vendor data n6-network-instances must say which Network Instances it serves"),
+                )
+            })?;
+            let interface = match vs
+                .n6_interfaces
+                .get(&id)
+                .cloned()
+                .or_else(|| interface_with(local.ip()))
+            {
+                Some(i) => i,
+                None if forwarding => {
+                    return Err(bad(
+                        "EP_N6",
+                        format!("EP_N6 {id}: no interface of this UPF has the address {}", local.ip()),
+                    ));
+                }
+                None => format!("n6-{id}"),
+            };
+            let gateway = match remote {
+                None => None,
+                Some(IpAddr::V4(a)) => Some(a).filter(|g| !g.is_unspecified()),
+                Some(IpAddr::V6(_)) => return Err(bad("EP_N6", "this UPF routes to IPv4 data networks only")),
+            };
+            n6_networks.push(N6Network {
+                network_instances,
+                interface,
+                gateway,
+            });
+        }
         let n4 = if n4.port() == 0 {
             SocketAddr::new(n4.ip(), corus_pfcp::PORT)
         } else {
@@ -123,6 +168,7 @@ impl Function for Upf {
                 interface: n6_interface,
                 gateway: gateway.filter(|g| *g != Ipv4Addr::UNSPECIFIED),
             },
+            n6_networks,
             datapath: deployment.datapath,
         })
     }
@@ -143,6 +189,40 @@ mod tests {
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         let config = corus_mns::host::derive_seed(Upf, &me, &deployment).unwrap();
         println!("{config:?}");
+    }
+
+    /// A second EP_N6 serves the Network Instances vendor data lists for
+    /// it; without them it is refused.
+    #[test]
+    fn data_networks() {
+        let mut me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/upf.json")).unwrap();
+        me["UpfFunction"][0]["EP_N6"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "ims",
+                "attributes": {
+                    "localAddress": { "addressWithVlan": { "iPAddress": "10.202.0.1" } },
+                    "remoteAddress": "10.202.0.2"
+                }
+            }));
+        let deployment: toml::Table = toml::from_str("").unwrap();
+        assert!(
+            corus_mns::host::derive_seed(Upf, &me, &deployment).is_err(),
+            "not listed"
+        );
+        me["UpfFunction"][0]["VsDataContainer"] = serde_json::json!([{
+            "id": "corus",
+            "attributes": {
+                "vsDataType": "corus-upf",
+                "vsDataFormatVersion": "corus-upf/1",
+                "vsData": { "n6-network-instances": { "ims": ["ims"] } }
+            }
+        }]);
+        let config = corus_mns::host::derive_seed(Upf, &me, &deployment).unwrap();
+        assert_eq!(config.n6_networks.len(), 1);
+        assert_eq!(config.n6_networks[0].network_instances, ["ims"]);
+        assert_eq!(config.n6_networks[0].gateway, Some(Ipv4Addr::new(10, 202, 0, 2)));
     }
 
     /// The benchmark's seed (lab/bench/corus/nrm/upf.json) runs this NF.

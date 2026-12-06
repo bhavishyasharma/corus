@@ -58,10 +58,13 @@ struct Pdr {
     urr_ids: Vec<u32>,
     /// Its Outer Header Removal description (§8.2.64), if any.
     outer_header_removal: Option<u8>,
+    /// The Network Instance of its PDI, if any.
+    network_instance: Option<String>,
 }
 
 /// A PDI's match fields.
 struct Pdi {
+    network_instance: Option<String>,
     source_interface: u8,
     teid: Option<u32>,
     chosen: bool,
@@ -121,6 +124,8 @@ struct Far {
     outer_header: Option<OuterHeaderCreation>,
     /// The outer header's ToS: its Transport Level Marking (§8.2.12).
     tos: u8,
+    /// The Network Instance of its forwarding parameters, if any.
+    network_instance: Option<String>,
 }
 
 /// The ToS of a Transport Level Marking (TS 29.244 §8.2.12): the value
@@ -268,6 +273,9 @@ struct Session {
     mbr: Option<(u64, u64)>,
     /// The UE whose traffic the datapath limits to the MBR.
     policed: Option<u32>,
+    /// The data network the UE's uplink is routed to, other than the
+    /// default ([`crate::networks`]).
+    routed: Option<(Ipv4Addr, usize)>,
 }
 
 /// A Usage Reporting Rule (TS 29.244 §5.2.2): volume and duration of the
@@ -494,6 +502,10 @@ pub struct Sessions {
     next_teid: AtomicU32,
     /// TEIDs the UPF chose and still has PDRs for.
     teids: Mutex<HashSet<u32>>,
+    /// The Network Instances of each data network other than the default,
+    /// and where UEs' uplinks are routed to them.
+    networks: Vec<Vec<String>>,
+    routing: Arc<dyn crate::networks::UeRouting>,
 }
 
 impl Sessions {
@@ -506,7 +518,53 @@ impl Sessions {
             next_seid: AtomicU64::new(1),
             next_teid: AtomicU32::new(1),
             teids: Mutex::default(),
+            networks: Vec::new(),
+            routing: Arc::new(crate::networks::Recorded::default()),
         }
+    }
+
+    /// Data networks other than the default: the Network Instances each
+    /// serves, and how UEs' uplinks are routed to them.
+    pub fn with_networks(mut self, networks: Vec<Vec<String>>, routing: Arc<dyn crate::networks::UeRouting>) -> Self {
+        self.networks = networks;
+        self.routing = routing;
+        self
+    }
+
+    /// Route the session's uplink to the data network its rules name: the
+    /// Network Instance of its FAR to the core, or of its downlink PDR.
+    fn route_uplink(&self, session: &mut Session) {
+        let ue = session
+            .pdrs
+            .values()
+            .find(|p| p.source_interface == interface::CORE && p.sdf.is_empty())
+            .and_then(|p| p.ue_ipv4);
+        let name = session
+            .pdrs
+            .values()
+            .filter(|p| p.source_interface == interface::ACCESS)
+            .filter_map(|p| p.far_id.and_then(|f| session.fars.get(&f)))
+            .find(|f| f.destination == Some(interface::CORE))
+            .and_then(|f| f.network_instance.clone())
+            .or_else(|| {
+                session
+                    .pdrs
+                    .values()
+                    .find(|p| p.source_interface == interface::CORE)
+                    .and_then(|p| p.network_instance.clone())
+            });
+        let wanted = ue.zip(name.and_then(|n| self.networks.iter().position(|names| names.contains(&n))));
+        if wanted == session.routed {
+            return;
+        }
+        if let Some((old, _)) = session.routed {
+            self.routing.route(old, None);
+        }
+        if let Some((ue, network)) = wanted {
+            tracing::info!(%ue, network, "uplink routed to a data network of its own");
+            self.routing.route(ue, Some(network));
+        }
+        session.routed = wanted;
     }
 
     pub fn datapath(&self) -> &Arc<dyn Datapath> {
@@ -608,6 +666,7 @@ impl Sessions {
             sent: HashMap::new(),
             mbr: None,
             policed: None,
+            routed: None,
         };
         let mut chosen: Vec<(u16, u32)> = Vec::new();
         let mut choose_ids: HashMap<u8, u32> = HashMap::new();
@@ -652,6 +711,7 @@ impl Sessions {
         self.install(&mut session);
         self.track_usage(&mut session);
         self.police(&mut session);
+        self.route_uplink(&mut session);
         tracing::info!(
             local_seid,
             cp_seid = cp.seid,
@@ -751,6 +811,7 @@ impl Sessions {
             self.police(session);
         }
         self.track_usage(session);
+        self.route_uplink(session);
         for old in applied.end_markers {
             match self.datapath.send_end_marker(old.teid, old.ipv4) {
                 Ok(()) => tracing::info!(gnb = %old.ipv4, teid = old.teid, "end marker sent"),
@@ -836,6 +897,7 @@ impl Sessions {
                 pdr.chosen = p.chosen;
                 pdr.ue_ipv4 = p.ue_ipv4;
                 pdr.sdf = p.sdf;
+                pdr.network_instance = p.network_instance;
             }
             if let Some(far) = ie.child(t::FAR_ID) {
                 pdr.far_id = Some(ies::read_uint(far)? as u32);
@@ -871,6 +933,9 @@ impl Sessions {
             if let Some(parameters) = ie.child(t::UPDATE_FORWARDING_PARAMETERS) {
                 if let Some(m) = parameters.child(t::TRANSPORT_LEVEL_MARKING) {
                     far.tos = read_tos(m)?;
+                }
+                if let Some(n) = parameters.child(t::NETWORK_INSTANCE) {
+                    far.network_instance = Some(ies::read_network_instance(n)?);
                 }
                 if let Some(d) = parameters
                     .child(t::DESTINATION_INTERFACE)
@@ -1001,6 +1066,9 @@ impl Sessions {
 
     /// Remove a session's rules from the datapath.
     fn tear_down(&self, session: &mut Session) {
+        if let Some((ue, _)) = session.routed.take() {
+            self.routing.route(ue, None);
+        }
         self.release_teids(chosen_teids(session));
         for key in session.usage_keys.drain(..) {
             self.datapath.untrack_usage(key);
@@ -1359,7 +1427,12 @@ impl Sessions {
             })?;
             sdf.push(flow);
         }
+        let network_instance = pdi
+            .child(t::NETWORK_INSTANCE)
+            .map(ies::read_network_instance)
+            .transpose()?;
         Ok(Pdi {
+            network_instance,
             source_interface,
             teid,
             chosen,
@@ -1392,6 +1465,7 @@ impl Sessions {
                 qer_ids: ids(ie, t::QER_ID)?,
                 urr_ids: ids(ie, t::URR_ID)?,
                 outer_header_removal: read_ohr(ie)?,
+                network_instance: pdi.network_instance,
             },
         ))
     }
@@ -1971,6 +2045,10 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
         .map(read_tos)
         .transpose()?
         .unwrap_or(0);
+    let network_instance = parameters
+        .and_then(|p| p.child(t::NETWORK_INSTANCE))
+        .map(ies::read_network_instance)
+        .transpose()?;
     Ok((
         id,
         Far {
@@ -1978,6 +2056,7 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
             destination,
             outer_header,
             tos,
+            network_instance,
         },
     ))
 }

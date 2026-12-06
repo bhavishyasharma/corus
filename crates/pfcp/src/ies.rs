@@ -158,6 +158,24 @@ pub fn network_instance(name: &str) -> Ie {
     Ie::new(t::NETWORK_INSTANCE, v)
 }
 
+/// The name in a Network Instance: DNS labels as [`network_instance`]
+/// writes them, read back as a dotted name, or the octets as text if they
+/// are not labels.
+pub fn read_network_instance(ie: &Ie) -> Result<String, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    let mut labels = Vec::new();
+    let mut at = 0;
+    while at < o.len() {
+        let len = usize::from(o[at]);
+        match o.get(at + 1..at + 1 + len) {
+            Some(label) if len > 0 => labels.push(String::from_utf8_lossy(label).into_owned()),
+            _ => return Ok(String::from_utf8_lossy(o).into_owned()),
+        }
+        at += 1 + len;
+    }
+    Ok(labels.join("."))
+}
+
 /// PDN Type (TS 29.244 §8.2.79): the type of the PDU session.
 pub fn pdn_type(kind: u8) -> Ie {
     Ie::new(t::PDN_TYPE, vec![kind & 0x07])
