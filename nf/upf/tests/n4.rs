@@ -538,3 +538,29 @@ async fn gtpu_signalling() {
         .unwrap();
     assert_eq!(report, Some(Report::ErrorIndication(0x7001, 0x77, GNB)));
 }
+
+/// An IPv4v6 session (ADR 0007): downlink rules for the UE's IPv4 address
+/// and for its /64, one session, and the uplink rule knows both.
+#[tokio::test]
+async fn ipv4v6_sessions() {
+    let (memory, _, n4, _) = start().await;
+    let prefix: std::net::Ipv6Addr = "fd00:45::".parse().unwrap();
+    let rules = session::Rules {
+        ue_ipv6: Some(prefix),
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 0x8001, UE, "internet", rules).await.unwrap();
+    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+        .await
+        .unwrap();
+    let v4 = memory.downlink.lock().unwrap()[&be_key(UE.octets())];
+    let v6 = memory.downlink6.lock().unwrap()[&corus_upf_common::be_key6(prefix.octets())];
+    assert_eq!(v4, v6, "the same rule, the same session");
+    assert_eq!(v6.action, ACTION_FORWARD);
+    let teid = established.upf_n3.1;
+    let uplink = memory.uplink.lock().unwrap()[&be_key(teid.to_be_bytes())];
+    assert_eq!(uplink.ue_ipv6, corus_upf_common::be_key6(prefix.octets()));
+    assert_eq!(uplink.ue_ipv4, be_key(UE.octets()));
+    session::delete(&n4, established.upf_seid).await.unwrap();
+    assert!(memory.downlink6.lock().unwrap().is_empty());
+}

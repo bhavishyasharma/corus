@@ -9,9 +9,9 @@ use tokio::sync::mpsc;
 /// What the datapath hands the N4 side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// A downlink packet buffered for an `ACTION_BUFFER` rule: the rule's
-    /// key (the UE's address) and the IP packet.
-    Buffered { ue: u32, packet: Vec<u8> },
+    /// A downlink packet buffered for an `ACTION_BUFFER` rule (or too long
+    /// for N3): the rule's session index and the IP packet.
+    Buffered { session: u32, packet: Vec<u8> },
     /// A GTP-U Error Indication from `gnb` (TS 29.281 §7.3.1): it has no
     /// tunnel `teid`, which a downlink FAR sends to.
     ErrorIndication { teid: u32, gnb: std::net::Ipv4Addr },
@@ -26,6 +26,10 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     fn remove_uplink(&self, teid: u32) -> anyhow::Result<()>;
     fn set_downlink(&self, ue_ipv4: u32, rule: DownlinkRule) -> anyhow::Result<()>;
     fn remove_downlink(&self, ue_ipv4: u32) -> anyhow::Result<()>;
+    /// The downlink rule for IPv6 packets to the UE's /64 (as
+    /// [`corus_upf_common::be_key6`] makes it).
+    fn set_downlink6(&self, prefix: u64, rule: DownlinkRule) -> anyhow::Result<()>;
+    fn remove_downlink6(&self, prefix: u64) -> anyhow::Result<()>;
     /// Packets forwarded uplink and downlink, and dropped.
     fn counters(&self) -> [u64; 3] {
         [0; 3]
@@ -66,6 +70,7 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
 pub struct Memory {
     pub uplink: Mutex<HashMap<u32, UplinkRule>>,
     pub downlink: Mutex<HashMap<u32, DownlinkRule>>,
+    pub downlink6: Mutex<HashMap<u64, DownlinkRule>>,
     /// What [`Datapath::send_downlink`] sent: the rule and the packet.
     pub sent: Mutex<Vec<(DownlinkRule, Vec<u8>)>>,
     /// Traffic counts by UE, as the programs would keep them; tests set them.
@@ -94,6 +99,7 @@ impl Default for Memory {
         Memory {
             uplink: Mutex::default(),
             downlink: Mutex::default(),
+            downlink6: Mutex::default(),
             sent: Mutex::default(),
             usage: Mutex::default(),
             policers: Mutex::default(),
@@ -202,9 +208,9 @@ impl Memory {
     /// userspace. For tests.
     pub fn downlink_packet(&self, ue_ipv4: u32, packet: &[u8]) {
         let rules = self.downlink.lock().unwrap_or_else(|e| e.into_inner());
-        if rules.get(&ue_ipv4).is_some_and(|r| r.action == ACTION_BUFFER) {
+        if let Some(r) = rules.get(&ue_ipv4).filter(|r| r.action == ACTION_BUFFER) {
             let _ = self.events_tx.send(Event::Buffered {
-                ue: ue_ipv4,
+                session: r.session,
                 packet: packet.to_vec(),
             });
         }
@@ -232,6 +238,19 @@ impl Datapath for Memory {
 
     fn remove_downlink(&self, ue_ipv4: u32) -> anyhow::Result<()> {
         self.downlink.lock().unwrap_or_else(|e| e.into_inner()).remove(&ue_ipv4);
+        Ok(())
+    }
+
+    fn set_downlink6(&self, prefix: u64, rule: DownlinkRule) -> anyhow::Result<()> {
+        self.downlink6
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(prefix, rule);
+        Ok(())
+    }
+
+    fn remove_downlink6(&self, prefix: u64) -> anyhow::Result<()> {
+        self.downlink6.lock().unwrap_or_else(|e| e.into_inner()).remove(&prefix);
         Ok(())
     }
 

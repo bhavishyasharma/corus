@@ -10,6 +10,9 @@
 /// Map names, as the eBPF programs declare them.
 pub const UPLINK_MAP: &str = "UPLINK";
 pub const DOWNLINK_MAP: &str = "DOWNLINK";
+/// Downlink rules for IPv6 packets, keyed by the UE's /64 prefix (as
+/// [`be_key6`] makes it).
+pub const DOWNLINK6_MAP: &str = "DOWNLINK6";
 pub const COUNTERS_MAP: &str = "COUNTERS";
 /// Per-CPU traffic counts by UE and QoS flow ([`FlowPolicerKey`] to
 /// [`Usage`]), for usage reporting: each URR measures the flows of the PDRs
@@ -39,8 +42,8 @@ pub const CONFIG_ENTRIES: u32 = 2;
 /// flow's MBR.
 pub const FLOW_POLICER_MAP: &str = "FLOW_POLICERS";
 /// A ring buffer of downlink packets for `ACTION_BUFFER` rules: records
-/// of [`BUFFERED_RECORD`] octets, the rule's key (`u32`), the packet's
-/// length (`u32`, native endian) and the IP packet.
+/// of [`BUFFERED_RECORD`] octets, the rule's session index (`u32`), the
+/// packet's length (`u32`, native endian) and the IP packet.
 pub const BUFFER_MAP: &str = "BUFFERED";
 /// The largest IP packet the program buffers; longer ones are dropped.
 pub const BUFFERED_MAX: usize = 1500;
@@ -95,12 +98,20 @@ pub const fn be_key(octets: [u8; 4]) -> u32 {
     u32::from_ne_bytes(octets)
 }
 
+/// The first eight octets of an IPv6 address (its /64 prefix) as they sit
+/// in a packet, as a native-endian `u64`.
+pub fn be_key6(octets: [u8; 16]) -> u64 {
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&octets[..8]);
+    u64::from_ne_bytes(prefix)
+}
+
 // Userspace stores rules as octet arrays (aya implements its `Pod` for
 // those), so no `unsafe impl` is needed outside the eBPF programs. The
 // layouts below match `repr(C)`.
 
 impl UplinkRule {
-    pub const SIZE: usize = 12;
+    pub const SIZE: usize = 24;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -110,6 +121,7 @@ impl UplinkRule {
         b[6] = self.flows;
         b[7] = self.toward_ue;
         b[8..12].copy_from_slice(&self.session.to_ne_bytes());
+        b[16..24].copy_from_slice(&self.ue_ipv6.to_ne_bytes());
         b
     }
 
@@ -121,6 +133,8 @@ impl UplinkRule {
             flows: b[6],
             toward_ue: b[7],
             session: u32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
+            _pad: 0,
+            ue_ipv6: u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
         }
     }
 }
@@ -166,7 +180,8 @@ impl DownlinkRule {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UplinkRule {
-    /// The UE's IPv4 address; the inner packet must come from it.
+    /// The UE's IPv4 address; inner IPv4 packets must come from it. 0:
+    /// none.
     pub ue_ipv4: u32,
     pub action: u8,
     /// The default QoS flow's QFI: a G-PDU marked with another must belong
@@ -180,6 +195,10 @@ pub struct UplinkRule {
     /// The session's index, which its rate limits, usage counts and QoS
     /// flows are keyed by (userspace assigns it).
     pub session: u32,
+    pub _pad: u32,
+    /// The UE's IPv6 /64 prefix (as [`be_key6`] makes it); inner IPv6
+    /// packets must come from it. 0: none.
+    pub ue_ipv6: u64,
 }
 
 /// Downlink: what to do with a packet to a UE arriving on N6, keyed by the
@@ -241,6 +260,8 @@ mod tests {
             flows: 1,
             toward_ue: 1,
             session: 7,
+            _pad: 0,
+            ue_ipv6: be_key6([0xfd, 0, 0, 0x45, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
         };
         assert_eq!(UplinkRule::from_bytes(&up.to_bytes()), up);
         let down = DownlinkRule {

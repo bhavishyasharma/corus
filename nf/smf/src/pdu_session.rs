@@ -197,6 +197,8 @@ async fn create(
             ambr_kbps: Some((u64::from(policy.ambr_uplink_kbps), u64::from(policy.ambr_downlink_kbps))),
             qos: qos.clone(),
             volume_quota,
+            // IPv6 sessions come in step 4 of ADR 0007.
+            ue_ipv6: None,
         },
     )
     .await

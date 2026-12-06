@@ -8,9 +8,10 @@
 //!   extension header that must be understood and is not (a Supported
 //!   Extension Headers Notification), or in IPv4 fragments (the kernel
 //!   reassembles them and userspace forwards them); GTP-U signalling.
-//! - `upf_n6`, on the N6 interface: an IPv4 packet to a UE with a downlink
-//!   rule gets outer IPv4/UDP/GTP-U headers (with a PDU session container
-//!   holding the QFI, and the FAR's DSCP) and is redirected out of the N3
+//! - `upf_n6`, on the N6 interface: an IPv4 or IPv6 packet to a UE with a
+//!   downlink rule (by its address, or its /64) gets outer IPv4/UDP/GTP-U
+//!   headers (with a PDU session container holding the QFI, and the FAR's
+//!   DSCP) and is redirected out of the N3
 //!   interface to the gNB. One too long for the N3 MTU once encapsulated
 //!   goes to userspace, which sends it fragmented.
 //!
@@ -56,6 +57,10 @@ static UPLINK: HashMap<u32, UplinkRule> = HashMap::with_max_entries(65_536, 0);
 #[map(name = "DOWNLINK")]
 static DOWNLINK: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
 
+/// Downlink rules for IPv6 packets, by the UE's /64 (`DOWNLINK6_MAP`).
+#[map(name = "DOWNLINK6")]
+static DOWNLINK6: HashMap<u64, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
+
 /// The tunnels of `ACTION_TUNNEL` rules, by TEID (`TUNNEL_MAP`).
 #[map(name = "TUNNELS")]
 static TUNNELS: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
@@ -96,6 +101,8 @@ const ETH: usize = 14;
 const IPV4: usize = 20;
 const UDP: usize = 8;
 const ETH_P_IPV4: u16 = 0x0800;
+const ETH_P_IPV6: u16 = 0x86dd;
+const IPV6: usize = 40;
 const IPPROTO_UDP: u8 = 17;
 /// GTP-U message type of a G-PDU (TS 29.281 §6.1).
 const G_PDU: u8 = 0xff;
@@ -135,6 +142,23 @@ fn be16(ctx: &XdpContext, offset: usize) -> Result<u16, ()> {
 #[inline(always)]
 fn raw32(ctx: &XdpContext, offset: usize) -> Result<u32, ()> {
     Ok(unsafe { ptr::read_unaligned(at::<u32>(ctx, offset)?) })
+}
+
+/// Eight octets as they are in the packet: an IPv6 address's /64.
+#[inline(always)]
+fn raw64(ctx: &XdpContext, offset: usize) -> Result<u64, ()> {
+    Ok(unsafe { ptr::read_unaligned(at::<u64>(ctx, offset)?) })
+}
+
+/// The length of the IP packet after the Ethernet header: IPv4's total
+/// length, or IPv6's payload length and its header.
+#[inline(always)]
+fn ip_len(ctx: &XdpContext, ipv6: bool) -> Result<usize, ()> {
+    Ok(if ipv6 {
+        IPV6 + be16(ctx, ETH + 4)? as usize
+    } else {
+        be16(ctx, ETH + 2)? as usize
+    })
 }
 
 /// A setting from `CONFIG`; 0 if unset.
@@ -380,20 +404,35 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         return Err(());
     }
     unsafe { ptr::write_unaligned(at::<[u8; ETH]>(ctx, 0)?, eth) };
-    // The inner packet must be IPv4 from the UE (to it, for a tunnel
-    // toward the UE).
+    // The inner packet must be IPv4 or IPv6 from the UE (to it, for a
+    // tunnel toward the UE): from its address or its /64, if the rule says
+    // which (a rule with neither, as for indirect forwarding, takes any).
     let toward_ue = rule.toward_ue != 0;
-    if byte(ctx, ETH)? >> 4 != 4 {
+    let ipv6 = match byte(ctx, ETH)? >> 4 {
+        4 => false,
+        6 => true,
+        _ => {
+            count(COUNTER_DROPPED);
+            return Ok(XDP_DROP);
+        }
+    };
+    let checked = rule.ue_ipv4 != 0 || rule.ue_ipv6 != 0;
+    let from_ue = if ipv6 {
+        rule.ue_ipv6 == raw64(ctx, if toward_ue { ETH + 24 } else { ETH + 8 })?
+    } else {
+        rule.ue_ipv4 == raw32(ctx, if toward_ue { ETH + 16 } else { ETH + 12 })?
+    };
+    if checked && !from_ue {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
-    let ue = raw32(ctx, if toward_ue { ETH + 16 } else { ETH + 12 })?;
-    if rule.ue_ipv4 != 0 && ue != rule.ue_ipv4 {
-        count(COUNTER_DROPPED);
-        return Ok(XDP_DROP);
+    if ipv6 {
+        // The outer frame said IPv4.
+        unsafe { ptr::write_unaligned(at::<u16>(ctx, 12)?, ETH_P_IPV6.to_be()) };
     }
-    // The uplink flow the packet matches: its QFI, and where it goes.
-    let flow = if rule.flows != 0 && !toward_ue {
+    // The uplink flow the packet matches (IPv4 filters only, so far): its
+    // QFI, and where it goes.
+    let flow = if rule.flows != 0 && !toward_ue && !ipv6 {
         let (proto, port) = proto_port(ctx, 2)?;
         best_flow(&UL_FLOWS, rule.session, raw32(ctx, ETH + 16)?, proto, port)
     } else {
@@ -405,7 +444,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
-    let octets = u64::from(be16(ctx, ETH + 2)?);
+    let octets = ip_len(ctx, ipv6)? as u64;
     let (within, gbr) = if qfi != 0 {
         flow_policer(rule.session, qfi, octets, !toward_ue)
     } else {
@@ -444,15 +483,11 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     encapsulate(ctx, &target, out_qfi, !toward_ue, octets as usize)
 }
 
-/// Copy the IP packet after the Ethernet header to [`BUFFERED`]: the key,
-/// the length and the packet. Packets that do not fit, or a full ring, are
-/// dropped and counted.
-fn buffer(ctx: &XdpContext, ue: u32) {
-    let Ok(total) = be16(ctx, ETH + 2) else {
-        count(COUNTER_DROPPED);
-        return;
-    };
-    let len = u32::from(total);
+/// Copy the IP packet of `total` octets after the Ethernet header to
+/// [`BUFFERED`]: its session's index, the length and the packet. Packets
+/// that do not fit, or a full ring, are dropped and counted.
+fn buffer(ctx: &XdpContext, session: u32, total: usize) {
+    let len = total as u32;
     if len == 0 || len as usize > BUFFERED_MAX {
         count(COUNTER_DROPPED);
         return;
@@ -467,7 +502,7 @@ fn buffer(ctx: &XdpContext, ue: u32) {
     };
     let record = entry.as_mut_ptr() as *mut u8;
     unsafe {
-        ptr::write_unaligned(record as *mut u32, ue);
+        ptr::write_unaligned(record as *mut u32, session);
         ptr::write_unaligned(record.add(4) as *mut u32, len);
     }
     let copied = unsafe { bpf_xdp_load_bytes(ctx.ctx, ETH as u32, record.add(8) as *mut c_void, len) };
@@ -485,26 +520,34 @@ pub fn upf_n6(ctx: XdpContext) -> u32 {
 }
 
 fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
-    if be16(ctx, 12)? != ETH_P_IPV4 || byte(ctx, ETH)? >> 4 != 4 {
-        return Ok(XDP_PASS);
-    }
-    let ue = raw32(ctx, ETH + 16)?;
-    let Some(rule) = (unsafe { DOWNLINK.get(&ue) }) else {
+    // A packet to a UE: IPv4 by its address, IPv6 by its /64.
+    let ipv6 = match (be16(ctx, 12)?, byte(ctx, ETH)? >> 4) {
+        (ETH_P_IPV4, 4) => false,
+        (ETH_P_IPV6, 6) => true,
+        _ => return Ok(XDP_PASS),
+    };
+    let rule = if ipv6 {
+        unsafe { DOWNLINK6.get(&raw64(ctx, ETH + 24)?) }
+    } else {
+        unsafe { DOWNLINK.get(&raw32(ctx, ETH + 16)?) }
+    };
+    let Some(rule) = rule else {
         return Ok(XDP_PASS);
     };
+    let rule = *rule;
+    let inner_len = ip_len(ctx, ipv6)?;
     if rule.action == ACTION_BUFFER {
         // A UE in CM-IDLE: copy the IP packet to userspace, which holds it.
-        buffer(ctx, ue);
+        buffer(ctx, rule.session, inner_len);
         return Ok(XDP_DROP);
     }
     if rule.action != ACTION_FORWARD || rule.ifindex == 0 {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
-    let rule = *rule;
-    let inner_len = be16(ctx, ETH + 2)? as usize;
     let mut qfi = rule.qfi;
-    if rule.flows != 0 {
+    // IPv4 filters only, so far.
+    if rule.flows != 0 && !ipv6 {
         let (proto, port) = proto_port(ctx, 0)?;
         qfi = best_flow(&DL_FLOWS, rule.session, raw32(ctx, ETH + 12)?, proto, port).map_or(qfi, |f| f.qfi);
     }
@@ -517,7 +560,7 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     // fragments the outer packet.
     let mtu = config(CONFIG_N3_MTU) as usize;
     if mtu != 0 && OUTER + inner_len > mtu {
-        buffer(ctx, ue);
+        buffer(ctx, rule.session, inner_len);
         return Ok(XDP_DROP);
     }
 

@@ -1,8 +1,9 @@
 #!/bin/bash
 # The lab's namespaces (run as root):
 #   netns ran: the gNBs and UE, 10.200.0.2 and .3 on ran0 <-> veth-ran 10.200.0.1 (N2, N3)
-#   netns dn:  a data network host, 10.201.0.2 on dn0 <-> veth-dn 10.201.0.1 (N6)
-# UE addresses (10.45.0.0/16) route back through the UPF.
+#   netns dn:  a data network host, 10.201.0.2 on dn0 <-> veth-dn 10.201.0.1 (N6),
+#              and fd00:201::2 <-> fd00:201::1
+# UE addresses (10.45.0.0/16, fd00:45::/48) route back through the UPF.
 set -euo pipefail
 case "${1:-up}" in
 up)
@@ -16,12 +17,22 @@ up)
   ip addr add 10.201.0.1/24 dev veth-dn && ip link set veth-dn up
   ip -n dn addr add 10.201.0.2/24 dev dn0 && ip -n dn link set dn0 up && ip -n dn link set lo up
   ip -n dn route add 10.45.0.0/16 via 10.201.0.1
+  # IPv6 on N6 (IPv4v6 sessions, ADR 0007); no duplicate address detection,
+  # so the addresses work at once.
+  ip addr add fd00:201::1/64 dev veth-dn nodad
+  ip -n dn addr add fd00:201::2/64 dev dn0 nodad
+  ip -n dn route add fd00:45::/48 via fd00:201::1
   sysctl -q -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.veth-ran.rp_filter=0
+  sysctl -q -w net.ipv6.conf.all.forwarding=1
   # Uplink packets, once the UPF has removed GTP-U, are forwarded by the
   # kernel to N6. Allow that where the FORWARD policy drops (as Docker sets it).
   if command -v iptables >/dev/null; then
     iptables -I FORWARD -s 10.45.0.0/16 -o veth-dn -j ACCEPT
     iptables -I FORWARD -d 10.45.0.0/16 -i veth-dn -j ACCEPT
+  fi
+  if command -v ip6tables >/dev/null; then
+    ip6tables -I FORWARD -s fd00:45::/48 -o veth-dn -j ACCEPT
+    ip6tables -I FORWARD -d fd00:45::/48 -i veth-dn -j ACCEPT
   fi
   # Generic XDP on veth needs GRO off to see packets one by one.
   ethtool -K veth-ran gro off >/dev/null 2>&1 || true
@@ -36,6 +47,10 @@ down)
   if command -v iptables >/dev/null; then
     iptables -D FORWARD -s 10.45.0.0/16 -o veth-dn -j ACCEPT 2>/dev/null || true
     iptables -D FORWARD -d 10.45.0.0/16 -i veth-dn -j ACCEPT 2>/dev/null || true
+  fi
+  if command -v ip6tables >/dev/null; then
+    ip6tables -D FORWARD -s fd00:45::/48 -o veth-dn -j ACCEPT 2>/dev/null || true
+    ip6tables -D FORWARD -d fd00:45::/48 -i veth-dn -j ACCEPT 2>/dev/null || true
   fi
   ip netns del ran 2>/dev/null || true
   ip netns del dn 2>/dev/null || true

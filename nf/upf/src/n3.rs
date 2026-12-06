@@ -223,6 +223,8 @@ mod tests {
             flows: 0,
             toward_ue: 0,
             session: 1,
+            _pad: 0,
+            ue_ipv6: 0,
         };
         let uplink = |k| (k == be_key(0x10u32.to_be_bytes())).then_some(rule);
         let mut inner = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];

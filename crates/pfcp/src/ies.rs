@@ -430,7 +430,56 @@ impl FTeid {
     }
 }
 
-/// UE IP Address (TS 29.244 §8.2.62), IPv4 only for now.
+/// UE IP Address (TS 29.244 §8.2.62) with an IPv4 address, an IPv6 one
+/// (the first of the UE's /64 prefix), or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UeIp {
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+    /// S/D: the addresses are destinations (downlink PDRs).
+    pub destination: bool,
+}
+
+impl UeIp {
+    pub fn to_ie(&self) -> Ie {
+        let mut v =
+            vec![u8::from(self.ipv6.is_some()) | u8::from(self.ipv4.is_some()) << 1 | u8::from(self.destination) << 2];
+        if let Some(a) = self.ipv4 {
+            v.extend_from_slice(&a.octets());
+        }
+        if let Some(a) = self.ipv6 {
+            v.extend_from_slice(&a.octets());
+        }
+        Ie::new(t::UE_IP_ADDRESS, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        let mut at = 1;
+        let ipv4 = if flags & 0x02 != 0 {
+            let a: [u8; 4] = o.get(at..at + 4).ok_or(Error::Truncated)?.try_into().expect("4");
+            at += 4;
+            Some(Ipv4Addr::from(a))
+        } else {
+            None
+        };
+        let ipv6 = if flags & 0x01 != 0 {
+            let a: [u8; 16] = o.get(at..at + 16).ok_or(Error::Truncated)?.try_into().expect("16");
+            Some(Ipv6Addr::from(a))
+        } else {
+            None
+        };
+        Ok(UeIp {
+            ipv4,
+            ipv6,
+            destination: flags & 0x04 != 0,
+        })
+    }
+}
+
+/// UE IP Address (TS 29.244 §8.2.62) with an IPv4 address ([`UeIp`] for
+/// IPv6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UeIpAddress {
     pub ipv4: Ipv4Addr,

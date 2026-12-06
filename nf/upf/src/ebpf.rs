@@ -23,8 +23,8 @@ use tokio::sync::mpsc;
 
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTERS_MAP, DOWNLINK_MAP,
-    DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, N3_PROGRAM, N6_PROGRAM,
-    POLICER_MAP, Policer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, N3_PROGRAM,
+    N6_PROGRAM, POLICER_MAP, Policer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -51,9 +51,9 @@ pub struct Ebpf {
     _config: Array<MapData, u32>,
     flow_policers: Mutex<HashMap<MapData, [u8; FlowPolicerKey::SIZE], [u8; Policer::SIZE]>>,
     n3: Arc<N3Link>,
-    /// Rules waiting for their next hop's MAC address, keyed by the map
-    /// they go to (false: downlink rules, true: tunnels) and their key.
-    unresolved: Arc<Mutex<StdHashMap<(bool, u32), DownlinkRule>>>,
+    /// Rules waiting for their next hop's MAC address, by where they go.
+    unresolved: Arc<Mutex<StdHashMap<RuleKey, DownlinkRule>>>,
+    downlink6: Arc<Mutex<HashMap<MapData, u64, [u8; DownlinkRule::SIZE]>>>,
     /// The tunnels of `ACTION_TUNNEL` rules.
     tunnels: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
     /// Downlink packets the program buffered, from its ring buffer, and
@@ -119,6 +119,7 @@ impl Ebpf {
         let uplink = Arc::new(Mutex::new(HashMap::try_from(map(UPLINK_MAP)?)?));
         let downlink = Arc::new(Mutex::new(HashMap::try_from(map(DOWNLINK_MAP)?)?));
         let tunnels = Arc::new(Mutex::new(HashMap::try_from(map(TUNNEL_MAP)?)?));
+        let downlink6 = Arc::new(Mutex::new(HashMap::try_from(map(DOWNLINK6_MAP)?)?));
         let counters = PerCpuArray::try_from(map(COUNTERS_MAP)?)?;
         let usage = Mutex::new(PerCpuHashMap::try_from(map(USAGE_MAP)?)?);
         let policers = Mutex::new(HashMap::try_from(map(POLICER_MAP)?)?);
@@ -141,7 +142,15 @@ impl Ebpf {
             .or_else(|_| UdpSocket::bind((n3_address, 0)))
             .context("binding the GTP-U socket on N3")?;
         let unresolved = Arc::new(Mutex::new(StdHashMap::new()));
-        spawn_resolver(n3.clone(), downlink.clone(), tunnels.clone(), unresolved.clone());
+        spawn_resolver(
+            n3.clone(),
+            Maps {
+                downlink: downlink.clone(),
+                downlink6: downlink6.clone(),
+                tunnels: tunnels.clone(),
+            },
+            unresolved.clone(),
+        );
         let relays = Arc::new(Mutex::new(StdHashMap::new()));
         spawn_n3(
             gtpu.try_clone().context("cloning the GTP-U socket")?,
@@ -165,6 +174,7 @@ impl Ebpf {
             n3,
             unresolved,
             tunnels,
+            downlink6,
             events: Mutex::new(Some(events)),
             gtpu,
             relays,
@@ -181,11 +191,11 @@ fn spawn_buffered(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>) 
                 if item.len() < 8 || item.len() > BUFFERED_RECORD {
                     continue;
                 }
-                let ue = u32::from_ne_bytes([item[0], item[1], item[2], item[3]]);
+                let session = u32::from_ne_bytes([item[0], item[1], item[2], item[3]]);
                 let len = u32::from_ne_bytes([item[4], item[5], item[6], item[7]]) as usize;
                 if let Some(packet) = item.get(8..8 + len) {
                     let _ = tx.send(Event::Buffered {
-                        ue,
+                        session,
                         packet: packet.to_vec(),
                     });
                 }
@@ -202,7 +212,7 @@ impl Ebpf {
     /// `rule` with its next hop on N3 (interface and MAC addresses), or,
     /// until the far end's is resolved, none: the program drops meanwhile
     /// and the resolver fills it in (`key`: which map, and the key there).
-    fn with_next_hop(&self, key: (bool, u32), mut rule: DownlinkRule) -> DownlinkRule {
+    fn with_next_hop(&self, key: RuleKey, mut rule: DownlinkRule) -> DownlinkRule {
         // A newer rule replaces one still waiting for its next hop.
         lock(&self.unresolved).remove(&key);
         rule.ifindex = self.n3.ifindex;
@@ -234,14 +244,26 @@ impl Datapath for Ebpf {
     }
 
     fn set_downlink(&self, ue_ipv4: u32, rule: DownlinkRule) -> anyhow::Result<()> {
-        let rule = self.with_next_hop((false, ue_ipv4), rule);
+        let rule = self.with_next_hop(RuleKey::Downlink(ue_ipv4), rule);
         lock(&self.downlink).insert(&ue_ipv4, &rule.to_bytes(), 0)?;
         Ok(())
     }
 
     fn remove_downlink(&self, ue_ipv4: u32) -> anyhow::Result<()> {
-        lock(&self.unresolved).remove(&(false, ue_ipv4));
+        lock(&self.unresolved).remove(&RuleKey::Downlink(ue_ipv4));
         let _ = lock(&self.downlink).remove(&ue_ipv4);
+        Ok(())
+    }
+
+    fn set_downlink6(&self, prefix: u64, rule: DownlinkRule) -> anyhow::Result<()> {
+        let rule = self.with_next_hop(RuleKey::Downlink6(prefix), rule);
+        lock(&self.downlink6).insert(&prefix, &rule.to_bytes(), 0)?;
+        Ok(())
+    }
+
+    fn remove_downlink6(&self, prefix: u64) -> anyhow::Result<()> {
+        lock(&self.unresolved).remove(&RuleKey::Downlink6(prefix));
+        let _ = lock(&self.downlink6).remove(&prefix);
         Ok(())
     }
 
@@ -323,12 +345,12 @@ impl Datapath for Ebpf {
         match target {
             Some(rule) => {
                 lock(&self.relays).insert(teid, rule);
-                let rule = self.with_next_hop((true, teid), rule);
+                let rule = self.with_next_hop(RuleKey::Tunnel(teid), rule);
                 lock(&self.tunnels).insert(&teid, &rule.to_bytes(), 0)?;
             }
             None => {
                 lock(&self.relays).remove(&teid);
-                lock(&self.unresolved).remove(&(true, teid));
+                lock(&self.unresolved).remove(&RuleKey::Tunnel(teid));
                 let _ = lock(&self.tunnels).remove(&teid);
             }
         }
@@ -397,24 +419,23 @@ fn spawn_n3(
 }
 
 /// Retry unresolved next hops every 200 ms.
-fn spawn_resolver(
-    n3: Arc<N3Link>,
-    downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
-    tunnels: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
-    unresolved: Arc<Mutex<StdHashMap<(bool, u32), DownlinkRule>>>,
-) {
+fn spawn_resolver(n3: Arc<N3Link>, maps: Maps, unresolved: Arc<Mutex<StdHashMap<RuleKey, DownlinkRule>>>) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(200));
-            let pending: Vec<((bool, u32), DownlinkRule)> = lock(&unresolved).iter().map(|(k, v)| (*k, *v)).collect();
-            for ((tunnel, key), mut rule) in pending {
+            let pending: Vec<(RuleKey, DownlinkRule)> = lock(&unresolved).iter().map(|(k, v)| (*k, *v)).collect();
+            for (key, mut rule) in pending {
                 let far = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
                 match neighbour(next_hop(far, &n3.interface), &n3.interface) {
                     Some(mac) => {
                         rule.dmac = mac;
-                        let map = if tunnel { &tunnels } else { &downlink };
-                        if lock(map).insert(&key, &rule.to_bytes(), 0).is_ok() {
-                            lock(&unresolved).remove(&(tunnel, key));
+                        let placed = match key {
+                            RuleKey::Downlink(k) => lock(&maps.downlink).insert(&k, &rule.to_bytes(), 0),
+                            RuleKey::Downlink6(k) => lock(&maps.downlink6).insert(&k, &rule.to_bytes(), 0),
+                            RuleKey::Tunnel(k) => lock(&maps.tunnels).insert(&k, &rule.to_bytes(), 0),
+                        };
+                        if placed.is_ok() {
+                            lock(&unresolved).remove(&key);
                             tracing::info!(%far, "next hop on N3 resolved");
                         }
                     }
@@ -423,6 +444,22 @@ fn spawn_resolver(
             }
         }
     });
+}
+
+/// Where a rule waiting for its next hop goes: a downlink rule (by UE
+/// IPv4 address or /64) or a tunnel (by TEID).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RuleKey {
+    Downlink(u32),
+    Downlink6(u64),
+    Tunnel(u32),
+}
+
+/// The maps of rules with next hops.
+struct Maps {
+    downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
+    downlink6: Arc<Mutex<HashMap<MapData, u64, [u8; DownlinkRule::SIZE]>>>,
+    tunnels: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
 }
 
 /// Prompt ARP for the next hop `hop` to `gnb` and wait briefly for the

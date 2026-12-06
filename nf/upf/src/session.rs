@@ -41,7 +41,7 @@ use corus_pfcp::{Ie, Message};
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
-    FlowValue, Policer, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_port,
+    FlowValue, Policer, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port,
 };
 
 use crate::datapath::Datapath;
@@ -53,6 +53,8 @@ struct Pdr {
     /// Whether the UPF chose `teid` (CHOOSE), so frees it with the PDR.
     chosen: bool,
     ue_ipv4: Option<Ipv4Addr>,
+    /// The UE's IPv6 /64 prefix (its first address), if any.
+    ue_ipv6: Option<std::net::Ipv6Addr>,
     far_id: Option<u32>,
     precedence: u32,
     /// Its SDF filters' flow descriptions; none for the session's own PDRs.
@@ -81,6 +83,8 @@ struct Pdi {
     teid: Option<u32>,
     chosen: bool,
     ue_ipv4: Option<Ipv4Addr>,
+    /// The UE's IPv6 /64 prefix (its first address), if any.
+    ue_ipv6: Option<std::net::Ipv6Addr>,
     sdf: Vec<FlowDescription>,
 }
 
@@ -275,6 +279,8 @@ struct Session {
     /// Rules installed, to remove when they change.
     uplink: Vec<u32>,
     downlink: Vec<u32>,
+    /// Downlink rules for IPv6, by /64.
+    downlink6: Vec<u64>,
     relays: Vec<u32>,
     /// The downlink rule while it forwards to the gNB.
     forwarding: Option<DownlinkRule>,
@@ -822,6 +828,7 @@ impl Sessions {
             flow_policers: Vec::new(),
             uplink: Vec::new(),
             downlink: Vec::new(),
+            downlink6: Vec::new(),
             relays: Vec::new(),
             forwarding: None,
             held: VecDeque::new(),
@@ -1090,6 +1097,7 @@ impl Sessions {
                 pdr.teid = p.teid;
                 pdr.chosen = p.chosen;
                 pdr.ue_ipv4 = p.ue_ipv4;
+                pdr.ue_ipv6 = p.ue_ipv6;
                 pdr.sdf = p.sdf;
                 pdr.network_instance = p.network_instance;
                 pdr.choose_ue = p.choose_ue;
@@ -1626,14 +1634,11 @@ impl Sessions {
             .map(UeIpAddress::choose_v4)
             .transpose()?
             .flatten();
-        let ue_ipv4 = match choose_ue {
+        let ue = match choose_ue {
             Some(_) => None,
-            None => pdi
-                .child(t::UE_IP_ADDRESS)
-                .map(UeIpAddress::from_ie)
-                .transpose()?
-                .map(|u| u.ipv4),
+            None => pdi.child(t::UE_IP_ADDRESS).map(ies::UeIp::from_ie).transpose()?,
         };
+        let (ue_ipv4, ue_ipv6) = (ue.and_then(|u| u.ipv4), ue.and_then(|u| u.ipv6));
         let mut sdf = Vec::new();
         for f in pdi.all(t::SDF_FILTER) {
             let Some(text) = ies::read_sdf_filter(f)? else {
@@ -1665,6 +1670,7 @@ impl Sessions {
             teid,
             chosen,
             ue_ipv4,
+            ue_ipv6,
             sdf,
         })
     }
@@ -1687,6 +1693,7 @@ impl Sessions {
                 teid: pdi.teid,
                 chosen: pdi.chosen,
                 ue_ipv4: pdi.ue_ipv4,
+                ue_ipv6: pdi.ue_ipv6,
                 far_id,
                 precedence,
                 sdf: pdi.sdf,
@@ -1704,14 +1711,14 @@ impl Sessions {
     /// `ue_ipv4`: held for the session (TS 29.244 §5.2.4.1), or sent on if
     /// the session forwards again by now. Returns where to report it, for
     /// the first packet after the SMF asked to be notified.
-    pub fn buffered(&self, ue_ipv4: u32, packet: Vec<u8>) -> Option<Report> {
+    pub fn buffered(&self, session: u32, packet: Vec<u8>) -> Option<Report> {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let s = sessions.values_mut().find(|s| s.downlink.contains(&ue_ipv4))?;
+        let s = sessions.values_mut().find(|s| s.index == session)?;
         // Forwarding again by now, or too long for the datapath to send:
         // sent from here, with its flow's QFI.
         if let Some(mut rule) = s.forwarding {
-            if let Some(qfi) = packet_qfi(s, ue_ipv4, &packet) {
+            if let Some(qfi) = packet_qfi(s, &packet) {
                 rule.qfi = qfi;
             }
             send_held(&*self.datapath, s, &rule, &packet);
@@ -1722,7 +1729,7 @@ impl Sessions {
             s.held.clear();
             return None;
         }
-        let qfi = packet_qfi(s, ue_ipv4, &packet);
+        let qfi = packet_qfi(s, &packet);
         let room = s.bar.and_then(|b| b.suggested).unwrap_or(MAX_HELD).max(1);
         while s.held.len() >= room {
             s.held.pop_front();
@@ -1837,6 +1844,7 @@ impl Sessions {
     fn install(&self, session: &mut Session) {
         let mut uplink = Vec::new();
         let mut downlink = Vec::new();
+        let mut downlink6 = Vec::new();
         let mut relays = Vec::new();
         let mut forwarding = None;
         let flows = u8::from(!session.flow_keys.is_empty());
@@ -1884,6 +1892,8 @@ impl Sessions {
                         flows: u8::from(src == interface::ACCESS && !session.ul_flow_keys.is_empty()),
                         toward_ue: u8::from(toward_ue),
                         session: session.index,
+                        _pad: 0,
+                        ue_ipv6: pdr.ue_ipv6.map_or(0, |a| be_key6(a.octets())),
                     };
                     if let Err(e) = self.datapath.set_uplink(key, rule) {
                         tracing::warn!(error = %e, "installing an uplink rule failed");
@@ -1910,8 +1920,8 @@ impl Sessions {
                         relays.push(key);
                     }
                 }
-                (interface::CORE, _, Some(ue)) => {
-                    let key = be_key(ue.octets());
+                // Packets to the UE, by its IPv4 address and its IPv6 /64.
+                (interface::CORE, None, ue) if ue.is_some() || pdr.ue_ipv6.is_some() => {
                     let outer = far.and_then(|f| f.outer_header);
                     let rule = DownlinkRule {
                         action: if forward && outer.is_some() {
@@ -1936,10 +1946,20 @@ impl Sessions {
                     if rule.action == ACTION_FORWARD {
                         forwarding = Some(rule);
                     }
-                    if let Err(e) = self.datapath.set_downlink(key, rule) {
-                        tracing::warn!(error = %e, "installing a downlink rule failed");
+                    if let Some(ue) = ue {
+                        let key = be_key(ue.octets());
+                        if let Err(e) = self.datapath.set_downlink(key, rule) {
+                            tracing::warn!(error = %e, "installing a downlink rule failed");
+                        }
+                        downlink.push(key);
                     }
-                    downlink.push(key);
+                    if let Some(prefix) = pdr.ue_ipv6 {
+                        let key = be_key6(prefix.octets());
+                        if let Err(e) = self.datapath.set_downlink6(key, rule) {
+                            tracing::warn!(error = %e, "installing an IPv6 downlink rule failed");
+                        }
+                        downlink6.push(key);
+                    }
                 }
                 _ => {}
             }
@@ -1954,8 +1974,12 @@ impl Sessions {
         for gone in session.downlink.iter().filter(|k| !downlink.contains(k)) {
             let _ = self.datapath.remove_downlink(*gone);
         }
+        for gone in session.downlink6.iter().filter(|k| !downlink6.contains(k)) {
+            let _ = self.datapath.remove_downlink6(*gone);
+        }
         session.uplink = uplink;
         session.downlink = downlink;
+        session.downlink6 = downlink6;
         session.forwarding = forwarding;
     }
 }
@@ -1995,7 +2019,7 @@ impl Sessions {
             .pdrs
             .values()
             .find(|p| p.source_interface == interface::CORE && !is_flow(p))
-            .and_then(|p| p.ue_ipv4);
+            .filter(|p| p.ue_ipv4.is_some() || p.ue_ipv6.is_some());
         let mut keys: HashMap<FlowKey, FlowValue> = HashMap::new();
         let mut ul_keys: HashMap<FlowKey, FlowValue> = HashMap::new();
         let mut policers: HashMap<FlowPolicerKey, Policer> = HashMap::new();
@@ -2164,7 +2188,9 @@ fn downlink_report(s: &Session, qfi: Option<u8>) -> Option<Report> {
     let pdr = s
         .pdrs
         .iter()
-        .find(|(_, p)| p.source_interface == interface::CORE && !is_flow(p) && p.ue_ipv4.is_some())
+        .find(|(_, p)| {
+            p.source_interface == interface::CORE && !is_flow(p) && (p.ue_ipv4.is_some() || p.ue_ipv6.is_some())
+        })
         .map(|(id, _)| *id)?;
     Some(Report {
         peer: s.peer,
@@ -2176,8 +2202,10 @@ fn downlink_report(s: &Session, qfi: Option<u8>) -> Option<Report> {
 
 /// The QFI a downlink IP packet to `ue` goes with: its QoS flow's, as the
 /// datapath would choose it, or the session's default.
-fn packet_qfi(s: &Session, ue: u32, packet: &[u8]) -> Option<u8> {
-    let (Some(&proto), Some(remote)) = (packet.get(9), packet.get(12..16)) else {
+fn packet_qfi(s: &Session, packet: &[u8]) -> Option<u8> {
+    // IPv4 filters only, so far.
+    let ipv4 = packet.first().is_some_and(|v| v >> 4 == 4);
+    let (Some(&proto), Some(remote), true) = (packet.get(9), packet.get(12..16), ipv4) else {
         return (s.qfi != 0).then_some(s.qfi);
     };
     let remote = u32::from_ne_bytes(remote.try_into().expect("4"));
@@ -2185,7 +2213,7 @@ fn packet_qfi(s: &Session, ue: u32, packet: &[u8]) -> Option<u8> {
         (Some(0x45), Some(p)) if matches!(proto, 6 | 17 | 132) => u16::from_ne_bytes([p[0], p[1]]),
         _ => 0,
     };
-    FlowKey::lookups(ue, remote, proto, port)
+    FlowKey::lookups(s.index, remote, proto, port)
         .iter()
         .filter_map(|k| s.flow_keys.get(k))
         .min_by_key(|v| v.precedence)

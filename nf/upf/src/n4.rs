@@ -486,8 +486,8 @@ impl N4 {
 
     async fn event(&mut self, event: Event) {
         match event {
-            Event::Buffered { ue, packet } => {
-                if let Some(report) = self.sessions.buffered(ue, packet) {
+            Event::Buffered { session, packet } => {
+                if let Some(report) = self.sessions.buffered(session, packet) {
                     self.report_downlink_data(report).await;
                 }
             }

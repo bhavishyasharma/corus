@@ -105,6 +105,9 @@ pub struct Rules {
     pub ambr_kbps: Option<(u64, u64)>,
     /// A volume quota for URR 1 (octets, both directions), from the CHF.
     pub volume_quota: Option<u64>,
+    /// The UE's IPv6 /64 prefix (its first address), for an IPv4v6
+    /// session (ADR 0007).
+    pub ue_ipv6: Option<std::net::Ipv6Addr>,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -134,8 +137,9 @@ pub async fn establish(
                     }
                     .to_ie(),
                     ies::network_instance(dnn),
-                    UeIpAddress {
-                        ipv4: ue_ipv4,
+                    ies::UeIp {
+                        ipv4: Some(ue_ipv4),
+                        ipv6: rules.ue_ipv6,
                         destination: false,
                     }
                     .to_ie(),
@@ -157,8 +161,9 @@ pub async fn establish(
                 vec![
                     ies::source_interface(interface::CORE),
                     ies::network_instance(dnn),
-                    UeIpAddress {
-                        ipv4: ue_ipv4,
+                    ies::UeIp {
+                        ipv4: Some(ue_ipv4),
+                        ipv6: rules.ue_ipv6,
                         destination: true,
                     }
                     .to_ie(),

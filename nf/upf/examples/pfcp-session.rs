@@ -11,6 +11,8 @@
 //! also sets up forwarding to the target's forwarding tunnel and prints the
 //! TEID the UPF chose for it; once the trigger file exists, it moves the
 //! downlink to the target's tunnel, which sends an End Marker to the gNB.
+//! With PFCP_SESSION_UE_IPV6 (a /64's first address), the session is
+//! IPv4v6.
 
 use std::time::Duration;
 
@@ -54,8 +56,13 @@ async fn main() -> anyhow::Result<()> {
             "5qi": 1, "maxbrUl": "1 Mbps", "maxbrDl": "1 Mbps", "gbrUl": "64 Kbps", "gbrDl": "64 Kbps",
         } },
     }));
+    let ue_ipv6 = match std::env::var("PFCP_SESSION_UE_IPV6") {
+        Ok(a) => Some(a.parse()?),
+        Err(_) => None,
+    };
     let rules = session::Rules {
         qos,
+        ue_ipv6,
         ..Default::default()
     };
     let established = session::establish(&n4, 1, ue.parse()?, "internet", rules).await?;

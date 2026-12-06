@@ -7,7 +7,8 @@
 # An ICMP echo request from the UE (10.45.0.2) to the DN host goes up as a
 # G-PDU; the UPF removes GTP-U and the kernel routes it to dn. The reply to
 # the UE comes back to the UPF on N6, gets GTP-U, and goes to the "gNB" in
-# ran, where it is checked. UDP from the DN host's port 5000 matches the
+# ran, where it is checked; the same for ICMPv6 (the session is IPv4v6).
+# UDP from the DN host's port 5000 matches the
 # session's PCC rule and must come with QFI 2; from another port, QFI 1.
 # GTP-U signalling is answered (echo, error indication, supported
 # extension headers), and a downlink packet too long for N3 arrives
@@ -64,7 +65,7 @@ for _ in $(seq 100); do grep -q "provisioning MnS ready" "$RUN/upf.log" && break
 "$B/corus-test-em" http://127.0.0.1:7916/ProvMnS/v19 "$LAB/nrm/upf.json" > "$RUN/em.log" 2>&1
 # Loading the eBPF object takes a moment; wait until N4 is up.
 for _ in $(seq 100); do grep -q "UPF serving N4" "$RUN/upf.log" && break; sleep 0.1; done
-"$B/pfcp-session" 127.0.0.2:8805 10.45.0.2 10.200.0.2 $GNB_TEID \
+PFCP_SESSION_UE_IPV6=fd00:45:: "$B/pfcp-session" 127.0.0.2:8805 10.45.0.2 10.200.0.2 $GNB_TEID \
   10.200.0.3 $FORWARDING_TEID $TARGET_TEID "$RUN/switch" > "$RUN/pfcp-session.out" 2>&1 &
 for _ in $(seq 150); do [ "$(wc -l < "$RUN/pfcp-session.out")" -ge 2 ] && break; sleep 0.1; done
 UL_TEID=$(sed -n 1p "$RUN/pfcp-session.out")
@@ -122,6 +123,39 @@ assert (src, dst) == ("10.201.0.2", "10.45.0.2"), (src, dst)
 assert inner[20] == 0 and inner[24:28] == struct.pack("!HH", 0x1234, 1), "ICMP echo reply"
 assert csum(inner[:20]) == 0, "inner IPv4 checksum"
 print(f"PASS: echo reply from {src} to {dst}, GTP-U TEID {teid:#x}, QFI 1")
+
+# IPv6 (the session is IPv4v6): an ICMPv6 echo request from the UE's /64
+# to the DN host, and its reply back down the tunnel.
+def ipv6(src, dst, nh, payload):
+    return struct.pack("!IHBB16s16s", 6 << 28, len(payload), nh, 64,
+                       socket.inet_pton(socket.AF_INET6, src), socket.inet_pton(socket.AF_INET6, dst)) + payload
+def icmpv6(src, dst, body):
+    pseudo = (socket.inet_pton(socket.AF_INET6, src) + socket.inet_pton(socket.AF_INET6, dst)
+              + struct.pack("!I3xB", len(body), 58))
+    return body[:2] + struct.pack("!H", csum(pseudo + body)) + body[4:]
+echo6 = icmpv6("fd00:45::2", "fd00:201::2", struct.pack("!BBHHH", 128, 0, 0, 0x6666, 1) + b"corus6")
+inner6 = ipv6("fd00:45::2", "fd00:201::2", 58, echo6)
+gtp6 = struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner6), ul_teid, 0, 0, 0x85) + bytes([1, 0x10, 1, 0]) + inner6
+got6 = None
+for attempt in range(5):  # the first may go to neighbour discovery
+    s.sendto(gtp6, ("10.200.0.1", 2152))
+    try:
+        while True:
+            data, frm = s.recvfrom(4096)
+            if data[1] == 0xff and data[16] >> 4 == 6 and data[16 + 6] == 58 and data[16 + 40] == 129:
+                got6 = data
+                break
+    except socket.timeout:
+        print(f"no ICMPv6 echo reply for attempt {attempt + 1}")
+    if got6:
+        break
+assert got6 is not None, "no ICMPv6 echo reply came back"
+flags, mtype, length, teid = struct.unpack("!BBHI", got6[:8])
+assert teid == gnb_teid, hex(teid)
+src6 = socket.inet_ntop(socket.AF_INET6, got6[16 + 8:16 + 24])
+dst6 = socket.inet_ntop(socket.AF_INET6, got6[16 + 24:16 + 40])
+assert (src6, dst6) == ("fd00:201::2", "fd00:45::2"), (src6, dst6)
+print(f"PASS: ICMPv6 echo reply from {src6} to {dst6}, GTP-U TEID {teid:#x}")
 
 # QoS flows: UDP from 10.201.0.2 port 5000 is the PCC rule's flow.
 import subprocess
