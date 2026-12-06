@@ -191,6 +191,7 @@ async fn create(
         local_seid,
         upf_seid: 0,
         upf_n3: (std::net::Ipv4Addr::UNSPECIFIED, 0),
+        upf_cp: None,
         gnb_n3: None,
         handover_target: None,
         direct_forwarding: false,
@@ -256,6 +257,7 @@ async fn create(
     };
     context.upf_seid = established.upf_seid;
     context.upf_n3 = established.upf_n3;
+    context.upf_cp = established.upf_cp;
     smf.contexts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -394,6 +396,8 @@ async fn update(
                     c.gnb_n3 = Some(gnb);
                 }
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "user plane active");
+                // An IPv6 UE learns its prefix (ADR 0007).
+                smf.router_advertisement(&context).await;
                 // A policy change made while the user plane was down.
                 let smf2 = smf.clone();
                 tokio::spawn(async move { smf2.tell_ue(&reference, false).await });
@@ -525,6 +529,7 @@ impl Smf {
             c.gnb_n3 = Some(gnb);
             c.handover_target = None;
         });
+        self.router_advertisement(context).await;
         Ok(())
     }
 

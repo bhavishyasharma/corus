@@ -19,6 +19,7 @@ pub mod pdu_session;
 pub mod policy;
 pub mod pool;
 pub mod qos;
+pub mod ra;
 pub mod session;
 pub mod subscription;
 
@@ -67,6 +68,27 @@ pub struct Smf {
     pub nf_instance_id: uuid::Uuid,
     contexts: Mutex<HashMap<String, SmContext>>,
     next_seid: AtomicU64,
+    /// GTP-U to the UPF (CP to UP data forwarding: Router Advertisements),
+    /// from the N4 address.
+    gtpu: Option<tokio::net::UdpSocket>,
+}
+
+impl Smf {
+    /// A Router Advertisement to the UE of an IPv6 session with its user
+    /// plane up (ADR 0007): through the UPF, which sends it down the UE's
+    /// tunnel.
+    pub async fn router_advertisement(&self, context: &SmContext) {
+        let (Some(prefix), Some((upf, teid)), Some(gtpu)) = (context.ue_ipv6, context.upf_cp, self.gtpu.as_ref())
+        else {
+            return;
+        };
+        let ra = ra::router_advertisement(prefix, u32::from(gsm::UE_IPV4_LINK_MTU));
+        let pdu = corus_gtpu::downlink_g_pdu(teid, gsm::DEFAULT_QFI, &ra);
+        match gtpu.send_to(&pdu, (upf, corus_gtpu::PORT)).await {
+            Ok(_) => tracing::debug!(supi = %context.supi, %prefix, "router advertisement sent"),
+            Err(e) => tracing::warn!(supi = %context.supi, error = %e, "sending a router advertisement failed"),
+        }
+    }
 }
 
 impl Smf {
@@ -141,6 +163,14 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         .collect::<anyhow::Result<Vec<_>>>()?;
     anyhow::ensure!(!dnns.is_empty(), "configure at least one DNN");
     let n4 = N4::start_as(config.n4.bind, config.n4.address, config.upf.n4).await?;
+    // Its GTP-U endpoint, on the N4 address (a port of its own: it only
+    // sends, so far).
+    let gtpu = match n4.local_addr() {
+        Ok(a) => tokio::net::UdpSocket::bind(std::net::SocketAddr::new(a.ip(), 0))
+            .await
+            .ok(),
+        Err(_) => None,
+    };
     let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let nf_instance_id = config
@@ -165,7 +195,31 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         nf_instance_id,
         contexts: Mutex::default(),
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
+        gtpu,
     });
+    // Unsolicited Router Advertisements to active IPv6 sessions.
+    {
+        let weak = Arc::downgrade(&smf);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(ra::INTERVAL);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let Some(smf) = weak.upgrade() else { return };
+                let active: Vec<session::SmContext> = smf
+                    .contexts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .filter(|c| c.gnb_n3.is_some() && c.ue_ipv6.is_some())
+                    .cloned()
+                    .collect();
+                for context in &active {
+                    smf.router_advertisement(context).await;
+                }
+            }
+        });
+    }
     // Reports from the UPF: downlink data, usage, and error indications.
     if let Some(mut reports) = smf.n4.take_reports() {
         let weak = Arc::downgrade(&smf);

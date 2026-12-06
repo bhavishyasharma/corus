@@ -38,6 +38,9 @@ pub struct SmContext {
     pub pdu_session_type: u8,
     pub ue_ipv4: Option<Ipv4Addr>,
     pub ue_ipv6: Option<std::net::Ipv6Addr>,
+    /// The UPF's F-TEID for packets from the SMF to the UE ([`CP_PDR`]),
+    /// for an IPv6 session.
+    pub upf_cp: Option<(Ipv4Addr, u32)>,
     /// The AMF serving the UE (its NF instance ID), for N1N2 transfers.
     pub amf_instance_id: String,
     pub local_seid: u64,
@@ -98,6 +101,8 @@ impl SmContext {
 pub struct Established {
     pub upf_seid: u64,
     pub upf_n3: (Ipv4Addr, u32),
+    /// The F-TEID for packets from the SMF ([`CP_PDR`]), for IPv6.
+    pub upf_cp: Option<(Ipv4Addr, u32)>,
 }
 
 /// What a session's rules carry beyond its addresses.
@@ -235,6 +240,32 @@ pub async fn establish(
         Some(ue) => create_flows(&rules.qos, &SessionQos::default(), ue, dnn, n3),
         None => Vec::new(),
     };
+    // IPv6: a PDR for the SMF's Router Advertisements to the UE.
+    let mut flows = flows;
+    if rules.ue_ipv6.is_some() {
+        flows.push(Ie::grouped(
+            t::CREATE_PDR,
+            vec![
+                ies::pdr_id(CP_PDR),
+                ies::precedence(255),
+                Ie::grouped(
+                    t::PDI,
+                    vec![
+                        ies::source_interface(interface::CP_FUNCTION),
+                        FTeid::Choose {
+                            ipv4: true,
+                            ipv6: false,
+                            choose_id: Some(CP_CHOOSE_ID),
+                        }
+                        .to_ie(),
+                        ies::network_instance(dnn),
+                    ],
+                ),
+                ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+                ies::far_id(2),
+            ],
+        ));
+    }
     let smf = match n4.node_id() {
         NodeId::Ipv4(a) => Some(*a),
         _ => None,
@@ -252,7 +283,11 @@ pub async fn establish(
                 }
                 .to_ie(),
                 // Conditional: present for a PDU session (§7.5.2.1).
-                ies::pdn_type(ies::pdn_type::IPV4),
+                ies::pdn_type(match (ue_ipv4, rules.ue_ipv6) {
+                    (Some(_), Some(_)) => ies::pdn_type::IPV4V6,
+                    (None, Some(_)) => ies::pdn_type::IPV6,
+                    _ => ies::pdn_type::IPV4,
+                }),
                 uplink_pdr,
                 downlink_pdr,
                 uplink_far,
@@ -273,6 +308,13 @@ pub async fn establish(
 /// The CHOOSE ID of the session's N3 F-TEID, which the PCC rules' uplink
 /// PDRs share with PDR 1.
 const N3_CHOOSE_ID: u8 = 1;
+
+/// The PDR of packets from the SMF to the UE (CP to UP data forwarding:
+/// IPv6 Router Advertisements, ADR 0007), on an F-TEID the UPF chooses on
+/// its N4 address; its FAR is the downlink's, so they go where downlink
+/// packets go.
+pub const CP_PDR: u16 = 4;
+const CP_CHOOSE_ID: u8 = 2;
 
 /// Create PDR and QER IEs for what `new` has that `old` does not (or has
 /// otherwise): QERs for the QoS flows, PDRs for the PCC rules.
@@ -427,6 +469,7 @@ fn established(response: &Message) -> Result<Established, N4Error> {
     Ok(Established {
         upf_seid,
         upf_n3: created_f_teid(response, 1)?,
+        upf_cp: created_f_teid(response, u64::from(CP_PDR)).ok(),
     })
 }
 

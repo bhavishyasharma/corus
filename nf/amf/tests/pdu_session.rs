@@ -1685,4 +1685,22 @@ async fn ipv6_sessions() {
         .filter(|u| u.ipv6.is_some())
         .count();
     assert!(v6 >= 4, "uplink and downlink PDRs of both sessions: {v6}");
+    // With the user plane up, the SMF sends the UE a Router Advertisement
+    // with its /64, through the UPF's PDR for packets from the CP function.
+    let upf_gtpu = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, corus_gtpu::PORT))
+        .await
+        .unwrap();
+    gnb.send(setup_response(amf_id, 2)).await;
+    let mut buf = [0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), upf_gtpu.recv_from(&mut buf))
+        .await
+        .expect("a router advertisement")
+        .unwrap();
+    let pdu = corus_gtpu::parse_g_pdu(&buf[..n]).unwrap();
+    assert_eq!(pdu.teid, UPF_CP_TEID);
+    let ra = pdu.payload;
+    assert_eq!((ra[0] >> 4, ra[6], ra[7]), (6, 58, 255), "ICMPv6, hop limit 255");
+    assert_eq!(ra[40], 134, "a Router Advertisement");
+    let prefix = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&ra[72..88]).unwrap());
+    assert_eq!(prefix.segments()[..2], [0xfd00, 0x45], "the DNN's prefixes: {prefix}");
 }
