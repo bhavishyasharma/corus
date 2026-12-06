@@ -65,7 +65,7 @@ async fn main() -> anyhow::Result<()> {
         ue_ipv6,
         ..Default::default()
     };
-    let established = session::establish(&n4, 1, ue.parse()?, "internet", rules).await?;
+    let established = session::establish(&n4, 1, Some(ue.parse()?), "internet", rules).await?;
     let seid = established.upf_seid;
     session::forward_downlink(&n4, seid, (gnb.parse()?, gnb_teid)).await?;
     println!("{:#x}", established.upf_n3.1);

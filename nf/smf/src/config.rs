@@ -107,9 +107,13 @@ pub struct DnnConfig {
     /// The slice the DNN is in.
     pub sst: u8,
     pub sd: Option<String>,
-    /// UE IPv4 addresses, as `a.b.c.d/len`.
+    /// UE IPv4 addresses, as `a.b.c.d/len`; empty for none (an IPv6-only
+    /// DNN).
     pub pool: String,
     pub dns: Vec<Ipv4Addr>,
+    /// UE IPv6 /64 prefixes, as `a:b:c::/len` (ADR 0007).
+    pub ipv6_pool: Option<String>,
+    pub dns6: Vec<std::net::Ipv6Addr>,
     /// Session-AMBR, in kbit/s.
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
@@ -123,6 +127,8 @@ impl Default for DnnConfig {
             sd: None,
             pool: "10.45.0.0/16".into(),
             dns: vec![Ipv4Addr::new(8, 8, 8, 8)],
+            ipv6_pool: None,
+            dns6: Vec::new(),
             ambr_uplink_kbps: 1_000_000,
             ambr_downlink_kbps: 1_000_000,
         }

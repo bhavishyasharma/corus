@@ -46,12 +46,13 @@ pub const SERVICES: &[Service] = &[Service {
     api_full_version: "1.4.2",
 }];
 
-/// A data network with its address pool.
+/// A data network with its address pools: IPv4, IPv6, or both.
 #[derive(Debug)]
 pub struct Dnn {
     pub config: DnnConfig,
     pub s_nssai: SNssai,
-    pub pool: Pool,
+    pub pool: Option<Pool>,
+    pub pool6: Option<pool::Pool6>,
 }
 
 /// The SMF's shared state.
@@ -123,10 +124,18 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                 ),
                 None => None,
             };
+            let pool = (!d.pool.is_empty()).then(|| Pool::parse(&d.pool)).transpose()?;
+            let pool6 = d.ipv6_pool.as_deref().map(pool::Pool6::parse).transpose()?;
+            anyhow::ensure!(
+                pool.is_some() || pool6.is_some(),
+                "DNN {}: an IPv4 or IPv6 pool is needed",
+                d.dnn
+            );
             Ok(Dnn {
                 config: d.clone(),
                 s_nssai: SNssai::new(d.sst, sd),
-                pool: Pool::parse(&d.pool)?,
+                pool,
+                pool6,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;

@@ -32,8 +32,12 @@ pub struct SessionInfo<'a> {
     pub pdu_session_id: u8,
     pub dnn: &'a str,
     pub slice: SNssai,
-    /// The UE's address, which the PCF binds to itself at the BSF.
-    pub ue_ipv4: std::net::Ipv4Addr,
+    /// The UE's addresses, which the PCF binds to itself at the BSF.
+    pub ue_ipv4: Option<std::net::Ipv4Addr>,
+    /// Its IPv6 /64 prefix.
+    pub ue_ipv6: Option<std::net::Ipv6Addr>,
+    /// TS 29.571 PduSessionType: IPV4, IPV6 or IPV4V6.
+    pub pdu_session_type: &'static str,
     /// Where the PCF would notify the SMF of policy changes.
     pub notification_uri: String,
 }
@@ -99,14 +103,19 @@ impl Smf {
         let mut context = json!({
             "supi": session.supi,
             "pduSessionId": session.pdu_session_id,
-            "pduSessionType": "IPV4",
+            "pduSessionType": session.pdu_session_type,
             "dnn": session.dnn,
             "notificationUri": session.notification_uri,
             "sliceInfo": slice,
-            "ipv4Address": session.ue_ipv4.to_string(),
             "accessType": "3GPP_ACCESS",
             "ratType": "NR",
         });
+        if let Some(a) = session.ue_ipv4 {
+            context["ipv4Address"] = json!(a.to_string());
+        }
+        if let Some(p) = session.ue_ipv6 {
+            context["ipv6AddressPrefix"] = json!(format!("{p}/64"));
+        }
         if let Some(s) = subscribed {
             context["subsSessAmbr"] = json!({
                 "uplink": bitrate(s.ambr_uplink_kbps),
@@ -164,6 +173,15 @@ impl Smf {
         if let Err(e) = self.client.post::<_, Value>(&url, &json!({})).await {
             tracing::warn!(%uri, error = %e, "deleting the SM policy association failed");
         }
+    }
+}
+
+/// TS 29.571 PduSessionType for a TS 24.501 PDU session type.
+pub fn pdu_session_type_name(t: u8) -> &'static str {
+    match t {
+        crate::gsm::PDU_SESSION_TYPE_IPV6 => "IPV6",
+        crate::gsm::PDU_SESSION_TYPE_IPV4V6 => "IPV4V6",
+        _ => "IPV4",
     }
 }
 

@@ -444,6 +444,12 @@ impl Core {
                     address: None,
                 },
                 upf: corus_smf::config::UpfConfig { n4: fake.addr },
+                // IPv4 and IPv6 (ADR 0007).
+                dnns: vec![corus_smf::config::DnnConfig {
+                    ipv6_pool: Some("fd00:45::/48".into()),
+                    dns6: vec!["fd00::53".parse().unwrap()],
+                    ..Default::default()
+                }],
                 ..Default::default()
             };
             let (l, _) = listener().await;

@@ -47,7 +47,7 @@ async fn start() -> (
 async fn session_lifecycle_installs_rules() {
     let (memory, sessions, n4, _) = start().await;
 
-    let established = session::establish(&n4, 0x1001, UE, "internet", Default::default())
+    let established = session::establish(&n4, 0x1001, Some(UE), "internet", Default::default())
         .await
         .unwrap();
     assert_eq!(established.upf_n3.0, N3, "the UPF chose an F-TEID on its N3 address");
@@ -140,7 +140,7 @@ async fn retransmitted_requests_are_not_applied_twice() {
 async fn downlink_data_is_held_and_reported_once() {
     let (memory, _sessions, n4, _) = start().await;
     let mut reports = n4.take_reports().unwrap();
-    let established = session::establish(&n4, 0x2001, UE, "internet", Default::default())
+    let established = session::establish(&n4, 0x2001, Some(UE), "internet", Default::default())
         .await
         .unwrap();
     session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
@@ -193,7 +193,7 @@ async fn usage_is_reported() {
     let established = session::establish(
         &n4,
         0x3001,
-        UE,
+        Some(UE),
         "internet",
         session::Rules {
             usage_period: 1,
@@ -257,7 +257,9 @@ async fn ambr_is_enforced() {
         ambr_kbps: Some((100_000, 2_000_000)),
         ..Default::default()
     };
-    let established = session::establish(&n4, 0x4001, UE, "internet", rules).await.unwrap();
+    let established = session::establish(&n4, 0x4001, Some(UE), "internet", rules)
+        .await
+        .unwrap();
     let ue = be_key(UE.octets());
     let policer = memory.policers.lock().unwrap()[&memory.session_of(ue)];
     assert_eq!(policer.uplink, Bucket::for_rate(100_000_000));
@@ -280,7 +282,7 @@ async fn ambr_is_enforced() {
 async fn indirect_forwarding_and_end_marker() {
     let (memory, _, n4, _) = start().await;
     let target = Ipv4Addr::new(10, 200, 0, 3);
-    let established = session::establish(&n4, 0x1004, UE, "internet", Default::default())
+    let established = session::establish(&n4, 0x1004, Some(UE), "internet", Default::default())
         .await
         .unwrap();
     let seid = established.upf_seid;
@@ -361,7 +363,9 @@ async fn qos_flows() {
         qos: qos.clone(),
         ..Default::default()
     };
-    let established = session::establish(&n4, 0x5001, UE, "internet", rules).await.unwrap();
+    let established = session::establish(&n4, 0x5001, Some(UE), "internet", rules)
+        .await
+        .unwrap();
     session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
         .await
         .unwrap();
@@ -394,7 +398,7 @@ async fn qos_flows() {
         &n4,
         established.upf_seid,
         established.upf_n3,
-        UE,
+        Some(UE),
         "internet",
         &qos,
         &fewer,
@@ -409,7 +413,7 @@ async fn qos_flows() {
         &n4,
         established.upf_seid,
         established.upf_n3,
-        UE,
+        Some(UE),
         "internet",
         &fewer,
         &qos,
@@ -433,7 +437,9 @@ async fn volume_quota_is_enforced() {
         volume_quota: Some(10_000),
         ..Default::default()
     };
-    let established = session::establish(&n4, 0x6001, UE, "internet", rules).await.unwrap();
+    let established = session::establish(&n4, 0x6001, Some(UE), "internet", rules)
+        .await
+        .unwrap();
     session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
         .await
         .unwrap();
@@ -525,7 +531,7 @@ async fn gtpu_signalling() {
     );
 
     let mut reports = n4.take_reports().unwrap();
-    let established = session::establish(&n4, 0x7001, UE, "internet", Default::default())
+    let established = session::establish(&n4, 0x7001, Some(UE), "internet", Default::default())
         .await
         .unwrap();
     session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
@@ -549,7 +555,9 @@ async fn ipv4v6_sessions() {
         ue_ipv6: Some(prefix),
         ..Default::default()
     };
-    let established = session::establish(&n4, 0x8001, UE, "internet", rules).await.unwrap();
+    let established = session::establish(&n4, 0x8001, Some(UE), "internet", rules)
+        .await
+        .unwrap();
     session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
         .await
         .unwrap();

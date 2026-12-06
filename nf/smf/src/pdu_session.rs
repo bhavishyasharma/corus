@@ -108,15 +108,50 @@ async fn create(
             None
         }
     };
-    // The UE's address (step 8), which the PCF learns too.
-    let Some(ue_ipv4) = dnn.pool.allocate() else {
+    // The PDU session type: what the UE asks for, as the DNN's address
+    // families allow (TS 24.501 §6.4.1).
+    let requested = request
+        .ies
+        .half(corus_nas::gsm::iei::PDU_SESSION_TYPE)
+        .map(|t| t & 0x07);
+    let (pdu_session_type, type_cause) = match gsm::session_type(requested, dnn.pool.is_some(), dnn.pool6.is_some()) {
+        Ok(t) => t,
+        Err(c) => {
+            tracing::warn!(%supi, ?requested, dnn = %dnn.config.dnn, "PDU session type not allowed");
+            return Ok(create_error(psi, pti, c, "PDU_SESSION_TYPE_NOT_ALLOWED"));
+        }
+    };
+    // The UE's addresses (step 8), which the PCF learns too: IPv4, an IPv6
+    // /64 (ADR 0007), or both.
+    let wants_v4 = pdu_session_type != gsm::PDU_SESSION_TYPE_IPV6;
+    let wants_v6 = pdu_session_type != gsm::PDU_SESSION_TYPE_IPV4;
+    let ue_ipv4 = if wants_v4 {
+        dnn.pool.as_ref().and_then(|p| p.allocate())
+    } else {
+        None
+    };
+    let ue_ipv6 = if wants_v6 {
+        dnn.pool6.as_ref().and_then(|p| p.allocate())
+    } else {
+        None
+    };
+    let release = |v4: Option<std::net::Ipv4Addr>, v6: Option<std::net::Ipv6Addr>| {
+        if let (Some(a), Some(p)) = (v4, dnn.pool.as_ref()) {
+            p.release(a);
+        }
+        if let (Some(a), Some(p)) = (v6, dnn.pool6.as_ref()) {
+            p.release(a);
+        }
+    };
+    if (wants_v4 && ue_ipv4.is_none()) || (wants_v6 && ue_ipv6.is_none()) {
+        release(ue_ipv4, ue_ipv6);
         return Ok(create_error(
             psi,
             pti,
             cause::INSUFFICIENT_RESOURCES,
             "INSUFFICIENT_RESOURCES",
         ));
-    };
+    }
     // The PCF authorises the session's policy, if there is one (step 7).
     let reference = uuid::Uuid::new_v4().to_string();
     let session_info = crate::policy::SessionInfo {
@@ -125,6 +160,8 @@ async fn create(
         dnn: &dnn.config.dnn,
         slice: s_nssai,
         ue_ipv4,
+        ue_ipv6,
+        pdu_session_type: crate::policy::pdu_session_type_name(pdu_session_type),
         notification_uri: format!(
             "{}/nsmf-callback/v1/sm-policy-notify/{reference}",
             api_root(&headers, &uri)
@@ -147,7 +184,9 @@ async fn create(
         pdu_session_id: psi,
         dnn: dnn.config.dnn.clone(),
         s_nssai,
+        pdu_session_type,
         ue_ipv4,
+        ue_ipv6,
         amf_instance_id,
         local_seid,
         upf_seid: 0,
@@ -174,7 +213,7 @@ async fn create(
             crate::charging::Grant::Terminate => {
                 tracing::warn!(%supi, psi, "the CHF granted no quota; session refused");
                 smf.close_charging(&context, &charging, &Default::default()).await;
-                dnn.pool.release(ue_ipv4);
+                release(ue_ipv4, ue_ipv6);
                 if let Some(uri) = &context.sm_policy {
                     smf.delete_sm_policy(uri).await;
                 }
@@ -197,8 +236,7 @@ async fn create(
             ambr_kbps: Some((u64::from(policy.ambr_uplink_kbps), u64::from(policy.ambr_downlink_kbps))),
             qos: qos.clone(),
             volume_quota,
-            // IPv6 sessions come in step 4 of ADR 0007.
-            ue_ipv6: None,
+            ue_ipv6,
         },
     )
     .await
@@ -206,7 +244,7 @@ async fn create(
         Ok(e) => e,
         Err(e) => {
             tracing::warn!(%supi, error = %e, "PFCP session establishment failed");
-            dnn.pool.release(ue_ipv4);
+            release(ue_ipv4, ue_ipv6);
             if let Some(uri) = &context.sm_policy {
                 smf.delete_sm_policy(uri).await;
             }
@@ -222,18 +260,24 @@ async fn create(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(reference.clone(), context.clone());
-    tracing::info!(%supi, psi, ue = %ue_ipv4, upf_teid = established.upf_n3.1, "PDU session created");
+    tracing::info!(%supi, psi, ue = ?ue_ipv4, ue_ipv6 = ?ue_ipv6, upf_teid = established.upf_n3.1, "PDU session created");
 
     // Accept to the UE, setup request to the gNB (after answering the AMF).
     let accept = gsm::establishment_accept(gsm::Accept {
         pdu_session_id: psi,
         pti,
+        pdu_session_type,
+        cause: type_cause,
         ue_ipv4,
+        // The interface identifier the UE uses for its link-local address:
+        // any, the link being the session's own; the router's is ::1.
+        ue_ipv6_iid: ue_ipv6.map(|_| (local_seid.max(2)).to_be_bytes()),
         s_nssai,
         dnn: &dnn.config.dnn,
         ambr: gsm::session_ambr(policy.ambr_uplink_kbps, policy.ambr_downlink_kbps),
         five_qi: policy.five_qi,
-        dns: &dnn.config.dns,
+        dns: if ue_ipv4.is_some() { &dnn.config.dns } else { &[] },
+        dns6: if ue_ipv6.is_some() { &dnn.config.dns6 } else { &[] },
         qos: &context.qos,
     });
     let n2 = context.setup_transfer();
@@ -778,7 +822,12 @@ impl Smf {
             Err(e) => tracing::warn!(supi = %context.supi, error = %e, "PFCP session deletion failed"),
         }
         if let Some(dnn) = self.dnn(Some(&context.dnn)) {
-            dnn.pool.release(context.ue_ipv4);
+            if let (Some(a), Some(p)) = (context.ue_ipv4, dnn.pool.as_ref()) {
+                p.release(a);
+            }
+            if let (Some(a), Some(p)) = (context.ue_ipv6, dnn.pool6.as_ref()) {
+                p.release(a);
+            }
         }
         if let Some(uri) = &context.sm_policy {
             self.delete_sm_policy(uri).await;

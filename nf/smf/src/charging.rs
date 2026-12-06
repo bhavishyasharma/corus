@@ -103,9 +103,9 @@ fn request(
                 "pduSessionID": context.pdu_session_id,
                 "networkSlicingInfo": { "sNSSAI": slice },
                 "dnnId": context.dnn,
-                "pduType": "IPV4",
+                "pduType": crate::policy::pdu_session_type_name(context.pdu_session_type),
                 "ratType": "NR",
-                "pduAddress": { "pduIPv4Address": context.ue_ipv4.to_string() },
+                "pduAddress": pdu_address(context),
             },
         },
     })
@@ -195,6 +195,18 @@ impl Smf {
             Err(e) => tracing::warn!(supi = %context.supi, error = %e, "closing the charging session failed"),
         }
     }
+}
+
+/// TS 32.291 PDUAddress: the UE's IPv4 address and IPv6 prefix.
+fn pdu_address(context: &crate::session::SmContext) -> serde_json::Value {
+    let mut out = serde_json::json!({});
+    if let Some(a) = context.ue_ipv4 {
+        out["pduIPv4Address"] = serde_json::json!(a.to_string());
+    }
+    if let Some(p) = context.ue_ipv6 {
+        out["pduIPv6AddresswithPrefix"] = serde_json::json!(format!("{p}/64"));
+    }
+    out
 }
 
 #[cfg(test)]

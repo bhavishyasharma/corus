@@ -25,6 +25,11 @@ const GNB_TEID: u32 = 0x77;
 
 /// UL NAS TRANSPORT with a PDU SESSION ESTABLISHMENT REQUEST for "internet".
 fn establishment_request(psi: u8) -> GmmMessage {
+    establishment_request_of(psi, 1)
+}
+
+/// [`establishment_request`] for a PDU session type (TS 24.501 §9.11.4.11).
+fn establishment_request_of(psi: u8, pdu_session_type: u8) -> GmmMessage {
     let mut sm = GsmMessage::new(
         psi,
         1,
@@ -32,7 +37,7 @@ fn establishment_request(psi: u8) -> GmmMessage {
             integrity_protection_max_data_rate: [0xff, 0xff],
         },
     );
-    sm.ies.set(gsm::iei::PDU_SESSION_TYPE, vec![1]).unwrap();
+    sm.ies.set(gsm::iei::PDU_SESSION_TYPE, vec![pdu_session_type]).unwrap();
     let mut ul = GmmMessage::new(GmmBody::UlNasTransport {
         payload_container_type: 1,
         payload_container: sm.encode().unwrap(),
@@ -1619,4 +1624,65 @@ async fn two_workers_serve_one_ue() {
     gnb_b.uplink_nas(id, RAN_ID + 1, nas).await;
     gnb_a.expect_release().await;
     until_kept(&core, "the UE context deleted", |records| records.is_empty()).await;
+}
+
+/// IPv4v6 and IPv6 sessions (ADR 0007): the type the UE asks for, its PDU
+/// address (the interface identifier, then the IPv4 address), the gNB told
+/// the type, and the UPF the UE's /64.
+#[tokio::test]
+async fn ipv6_sessions() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    for (psi, asked, ngap_type) in [(1, 3, PDUSessionType::IPV4V6), (2, 2, PDUSessionType::IPV6)] {
+        let request = ue.protect(
+            header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+            &establishment_request_of(psi, asked),
+        );
+        gnb.uplink_nas(amf_id, RAN_ID, request).await;
+        let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+            ..
+        }) = gnb.recv().await
+        else {
+            panic!("expected a PDU session resource setup request")
+        };
+        use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+        let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+        let item = &items.0[0];
+        let dl = ue.read(&item.pdu_session_nas_pdu.as_ref().unwrap().0);
+        let GmmBody::DlNasTransport { payload_container, .. } = &dl.body else {
+            panic!("{dl:?}")
+        };
+        let accept = GsmMessage::decode(payload_container).unwrap();
+        let GsmBody::EstablishmentAccept { pdu_session_type, .. } = accept.body else {
+            panic!("{accept:?}")
+        };
+        assert_eq!(pdu_session_type, asked);
+        let address = accept.ies.get(gsm::iei::PDU_ADDRESS).unwrap();
+        assert_eq!(address[0], asked);
+        match asked {
+            3 => assert_eq!(address.len(), 1 + 8 + 4, "identifier and IPv4 address"),
+            _ => assert_eq!(address.len(), 1 + 8, "the identifier"),
+        }
+        assert!(accept.ies.get(gsm::iei::CAUSE).is_none(), "as asked");
+        let transfer: PDUSessionResourceSetupRequestTransfer =
+            decode_value(&item.pdu_session_resource_setup_request_transfer.0).unwrap();
+        use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as T;
+        let session_type = find_ie!(transfer.protocol_i_es, T::Id_PDUSessionType).unwrap();
+        assert_eq!(session_type.0, ngap_type);
+    }
+    // The UPF got the /64s: UE IP Addresses with IPv6.
+    let v6 = upf
+        .received(m::SESSION_ESTABLISHMENT_REQUEST)
+        .iter()
+        .flat_map(|r| r.all(t::CREATE_PDR).cloned().collect::<Vec<_>>())
+        .filter_map(|p| p.child(t::PDI).and_then(|pdi| pdi.child(t::UE_IP_ADDRESS)).cloned())
+        .filter_map(|u| corus_pfcp::ies::UeIp::from_ie(&u).ok())
+        .filter(|u| u.ipv6.is_some())
+        .count();
+    assert!(v6 >= 4, "uplink and downlink PDRs of both sessions: {v6}");
 }

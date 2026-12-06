@@ -142,13 +142,18 @@ pub fn modify_request_transfer(
 pub fn setup_request_transfer(
     upf: Ipv4Addr,
     teid: u32,
-    ambr_ul_bps: u64,
-    ambr_dl_bps: u64,
+    (ambr_ul_bps, ambr_dl_bps): (u64, u64),
     five_qi: u8,
     arp_priority: u8,
     flows: &[crate::qos::Flow],
+    pdu_session_type: u8,
 ) -> Vec<u8> {
     use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
+    let session_type = match pdu_session_type {
+        crate::gsm::PDU_SESSION_TYPE_IPV6 => PDUSessionType::IPV6,
+        crate::gsm::PDU_SESSION_TYPE_IPV4V6 => PDUSessionType::IPV4V6,
+        _ => PDUSessionType::IPV4,
+    };
     let entry = |id, criticality, value| PDUSessionResourceSetupRequestTransferProtocolIEs_Entry {
         id: ProtocolIE_ID(id),
         criticality: Criticality(criticality),
@@ -185,7 +190,7 @@ pub fn setup_request_transfer(
             entry(
                 ID_PDU_SESSION_TYPE,
                 Criticality::REJECT,
-                V::Id_PDUSessionType(PDUSessionType(PDUSessionType::IPV4)),
+                V::Id_PDUSessionType(PDUSessionType(session_type)),
             ),
             entry(
                 ID_QOS_FLOW_SETUP_REQUEST_LIST,
@@ -314,7 +319,7 @@ mod tests {
 
     #[test]
     fn transfers_round_trip() {
-        let octets = setup_request_transfer(Ipv4Addr::new(10, 0, 0, 2), 0x1234, 1_000_000, 2_000_000, 9, 8, &[]);
+        let octets = setup_request_transfer(Ipv4Addr::new(10, 0, 0, 2), 0x1234, (1_000_000, 2_000_000), 9, 8, &[], 1);
         let transfer: PDUSessionResourceSetupRequestTransfer = decode_value(&octets).unwrap();
         use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
         let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) =

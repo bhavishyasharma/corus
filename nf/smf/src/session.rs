@@ -33,7 +33,11 @@ pub struct SmContext {
     pub pdu_session_id: u8,
     pub dnn: String,
     pub s_nssai: SNssai,
-    pub ue_ipv4: Ipv4Addr,
+    /// The PDU session type (TS 24.501 §9.11.4.11) and the UE's addresses:
+    /// IPv4, the first address of its IPv6 /64, or both.
+    pub pdu_session_type: u8,
+    pub ue_ipv4: Option<Ipv4Addr>,
+    pub ue_ipv6: Option<std::net::Ipv6Addr>,
     /// The AMF serving the UE (its NF instance ID), for N1N2 transfers.
     pub amf_instance_id: String,
     pub local_seid: u64,
@@ -77,11 +81,14 @@ impl SmContext {
         crate::n2::setup_request_transfer(
             self.upf_n3.0,
             self.upf_n3.1,
-            u64::from(p.ambr_uplink_kbps) * 1000,
-            u64::from(p.ambr_downlink_kbps) * 1000,
+            (
+                u64::from(p.ambr_uplink_kbps) * 1000,
+                u64::from(p.ambr_downlink_kbps) * 1000,
+            ),
             p.five_qi,
             p.arp_priority,
             &self.qos.flows(),
+            self.pdu_session_type,
         )
     }
 }
@@ -115,7 +122,7 @@ pub struct Rules {
 pub async fn establish(
     n4: &N4,
     local_seid: u64,
-    ue_ipv4: Ipv4Addr,
+    ue_ipv4: Option<Ipv4Addr>,
     dnn: &str,
     rules: Rules,
 ) -> Result<Established, N4Error> {
@@ -138,7 +145,7 @@ pub async fn establish(
                     .to_ie(),
                     ies::network_instance(dnn),
                     ies::UeIp {
-                        ipv4: Some(ue_ipv4),
+                        ipv4: ue_ipv4,
                         ipv6: rules.ue_ipv6,
                         destination: false,
                     }
@@ -162,7 +169,7 @@ pub async fn establish(
                     ies::source_interface(interface::CORE),
                     ies::network_instance(dnn),
                     ies::UeIp {
-                        ipv4: Some(ue_ipv4),
+                        ipv4: ue_ipv4,
                         ipv6: rules.ue_ipv6,
                         destination: true,
                     }
@@ -223,7 +230,11 @@ pub async fn establish(
         ipv6: false,
         choose_id: Some(N3_CHOOSE_ID),
     };
-    let flows = create_flows(&rules.qos, &SessionQos::default(), ue_ipv4, dnn, n3);
+    // QoS flows' filters are IPv4 so far (ADR 0007).
+    let flows = match ue_ipv4 {
+        Some(ue) => create_flows(&rules.qos, &SessionQos::default(), ue, dnn, n3),
+        None => Vec::new(),
+    };
     let smf = match n4.node_id() {
         NodeId::Ipv4(a) => Some(*a),
         _ => None,
@@ -356,11 +367,13 @@ pub async fn update_flows(
     n4: &N4,
     upf_seid: u64,
     upf_n3: (Ipv4Addr, u32),
-    ue: Ipv4Addr,
+    ue: Option<Ipv4Addr>,
     dnn: &str,
     old: &SessionQos,
     new: &SessionQos,
 ) -> Result<(), N4Error> {
+    // QoS flows' filters are IPv4 so far (ADR 0007).
+    let Some(ue) = ue else { return Ok(()) };
     let diff = old.diff(new);
     let mut remove = Vec::new();
     let changed_rules = diff.rules.iter().map(|r| r.id);

@@ -6,7 +6,8 @@
 //!   `remoteAddress` (PFCP's port, TS 29.244).
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
-//! - Vendor data `corus-smf`: a serving SCP; per DNN the UE address pool,
+//! - Vendor data `corus-smf`: a serving SCP; per DNN the UE address pools
+//!   (`pool` for IPv4, `ipv6-pool` for IPv6 /64s, either or both: ADR 0007),
 //!   DNS servers and Session-AMBR (the NRM has no attributes for them);
 //!   peers' addresses; the usage report period.
 
@@ -24,9 +25,16 @@ use crate::config::{Config, DnnConfig, N4Config, SbiConfig, UpfConfig};
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DnnSettings {
+    /// UE IPv4 addresses; none for an IPv6-only DNN.
+    #[serde(default)]
     pub pool: String,
     #[serde(default)]
     pub dns: Vec<Ipv4Addr>,
+    /// UE IPv6 /64 prefixes (ADR 0007).
+    #[serde(default)]
+    pub ipv6_pool: Option<String>,
+    #[serde(default)]
+    pub dns6: Vec<std::net::Ipv6Addr>,
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
 }
@@ -106,6 +114,8 @@ impl Function for Smf {
                     sd: sd.clone(),
                     pool: s.pool.clone(),
                     dns: s.dns.clone(),
+                    ipv6_pool: s.ipv6_pool.clone(),
+                    dns6: s.dns6.clone(),
                     ambr_uplink_kbps: s.ambr_uplink_kbps,
                     ambr_downlink_kbps: s.ambr_downlink_kbps,
                 });
