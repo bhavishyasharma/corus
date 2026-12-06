@@ -65,6 +65,7 @@ pub fn producer_nf_type(service: &str) -> Option<&'static str> {
         ("nnwdaf-", "NWDAF"),
         ("nlmf-", "LMF"),
         ("ngmlc-", "GMLC"),
+        ("nscp-", "SCP"),
     ];
     PREFIXES.iter().find(|(p, _)| service.starts_with(p)).map(|(_, t)| *t)
 }

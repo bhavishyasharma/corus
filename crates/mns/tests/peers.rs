@@ -50,6 +50,13 @@ async fn two_workers(a: Store, b: Store) {
     second.put("gnb", "10.1.1.1", &json!({ "v": 2 })).await.unwrap();
     assert_eq!(first.get("gnb", "10.1.1.1").await.unwrap(), Some(json!({ "v": 2 })));
     assert_eq!(first.get("gnb", "10.1.1.2").await.unwrap(), None);
+    second.put("gnb", "10.1.1.3", &json!({ "v": 3 })).await.unwrap();
+    let all = first.list("gnb").await.unwrap();
+    assert_eq!(all.keys().collect::<Vec<_>>(), ["10.1.1.1", "10.1.1.3"]);
+    assert!(first.list("amf").await.unwrap().is_empty());
+    assert!(first.remove("gnb", "10.1.1.3").await.unwrap());
+    assert!(!second.remove("gnb", "10.1.1.3").await.unwrap());
+    assert_eq!(second.list("gnb").await.unwrap().len(), 1);
 
     // One leaves; the other sees it go, and its slot is free again.
     let gone = second.slot();

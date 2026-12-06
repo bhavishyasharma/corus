@@ -97,10 +97,11 @@ new_ca sba; new_ca oam
 # The tool reads the UDSF's records as an AMF does, and so is a consumer
 # of the AMF type with an NF Instance ID of its own (not registered): the
 # NRF then issues it access tokens (TS 33.501 §13.4.1). It may also stand
-# in for a UDM, to show NFs notified of UDMs' status.
+# in for a UDM, to show NFs notified of UDMs' status, and for an NWDAF, to
+# subscribe to the SCP's statistics.
 issue oam "$PKI/em" "corus test EM" "DNS:em.test"
 OPS_ID=$(uuidgen | tr 'A-Z' 'a-z')
-issue sba "$PKI/ops" "corus test operator" "DNS:ops.test,URI:urn:uuid:$OPS_ID" AMF,UDM
+issue sba "$PKI/ops" "corus test operator" "DNS:ops.test,URI:urn:uuid:$OPS_ID" AMF,UDM,NWDAF
 em_curl() { curl --cert "$PKI/em/tls.crt" --key "$PKI/em/tls.key" --cacert "$PKI/em/ca.crt" "$@"; }
 # A LibreSSL curl (macOS's) refuses the URN an SBI certificate's
 # subjectAltName has (TS 33.310 §6.1.3c.3) as "invalid name syntax": it
@@ -376,8 +377,9 @@ for nf in $NFS; do
     | (.. | objects | select(has("isCAPIFSup")) | .isCAPIFSup) |= false
   ' "$ROOT/lab/nrm/$nf.json" > "$WORK/$nf.json"
   # The SCP has no PLMN to find the NRF from: provision it (TS 23.003 §28.3.2.3.1).
+  # Its event exposure reports every 5 s, for the test.
   if [ "$nf" = scp ]; then
-    jq --arg nrf "https://$NRF_FQDN" '(.. | objects | select(has("vsDataType")) | .vsData) |= . + {"nrf-api-root": $nrf}' \
+    jq --arg nrf "https://$NRF_FQDN" '(.. | objects | select(has("vsDataType")) | .vsData) |= . + {"nrf-api-root": $nrf, "event-report-period": 5}' \
       "$WORK/scp.json" > "$WORK/scp2.json" && mv "$WORK/scp2.json" "$WORK/scp.json"
   fi
   forward_mns "$nf"
@@ -495,6 +497,10 @@ fi
 
 logged() { # <nf> <text>: the NF's worker logged it
   k -n "vnf-$1" logs "deploy/corus-$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep "$2" >/dev/null
+}
+logged_any() { # <nf> <text>: one of the NF's workers logged it
+  k -n "vnf-$1" logs -l "app.kubernetes.io/component=$1" --tail=-1 --max-log-requests 8 2>/dev/null \
+    | sed 's/\x1b\[[0-9;]*m//g' | grep "$2" >/dev/null
 }
 if has upf; then
   step "The UPF: XDP on N3 and N6, uplink to N6's gateway, the PFCP association"
@@ -654,6 +660,35 @@ if has scp; then
   nrf "/nnrf-nfm/v1/nf-instances/$OPS_ID" -sf -o /dev/null -X DELETE || fail "the test's tool could not deregister"
   wait_for "the SCP was notified of the deregistration" logged scp "NF status notified event=.NF_DEREGISTERED. nf_instance_id=$OPS_ID"
   echo "the NRF notified the SCP of an AMF registering and deregistering"
+
+  step "The SCP's event exposure: an NWDAF subscribes to its signalling statistics"
+  # The test's tool, as an NWDAF, subscribes to the SCP's statistics of
+  # AMFs (TS 29.570), sends a request through the SCP, and sees a report
+  # made (to a callback it cannot serve: the SCP's log tells); then renews
+  # and removes the subscription.
+  scp_ee() { # <method> <path> <curl args…>: the tool's request to the SCP's nscp-ee
+    local method=$1 path=$2; shift 2
+    ops_curl -s --resolve "$(fqdn scp):18097:127.0.0.1" -X "$method" "$@" "https://$(fqdn scp):18097$path"
+  }
+  subscription='{"eventList": [{"eventType": "SERVICE_SIGNALLING_CHARACTERISTICS", "filterConfigs": [{"nfType": "AMF"}]}],
+    "eventNotifyUri": "https://nwdaf.invalid/nscp-ee-notify", "notifyCorrelationId": "corus-test"}'
+  created=$(scp_ee POST /nscp-ee/v1/subscriptions -D - -o /dev/null -H "Content-Type: application/json" -d "$subscription")
+  echo "$created" | grep -q '^HTTP/2 201' || fail "the SCP did not create the subscription: $created"
+  location=$(echo "$created" | tr -d '\r' | sed -n 's/^location: //Ip')
+  ee_id=${location##*/}
+  [ -n "$ee_id" ] || fail "the SCP's 201 had no Location"
+  wait_for "the SCP forwarded a request to an AMF" delegated
+  wait_for "the SCP made a report for the subscription" \
+    logged_any scp "SCP event report not delivered subscription=$ee_id"
+  later=$(date -u -v+30M +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+30 min' +%Y-%m-%dT%H:%M:%SZ)
+  status=$(scp_ee PATCH "/nscp-ee/v1/subscriptions/$ee_id" -o /dev/null -w '%{http_code}' \
+    -H "Content-Type: application/json-patch+json" -d "[{\"op\": \"replace\", \"path\": \"/expiry\", \"value\": \"$later\"}]")
+  [ "$status" = 204 ] || fail "renewing the subscription: $status"
+  status=$(scp_ee DELETE "/nscp-ee/v1/subscriptions/$ee_id" -o /dev/null -w '%{http_code}')
+  [ "$status" = 204 ] || fail "removing the subscription: $status"
+  status=$(scp_ee DELETE "/nscp-ee/v1/subscriptions/$ee_id" -o /dev/null -w '%{http_code}')
+  [ "$status" = 404 ] || fail "the removed subscription is still there: $status"
+  echo "the SCP reported its statistics of AMFs to the subscribed NWDAF; renewed and removed"
 fi
 
 if [ -n "${ATTACHED:-}" ]; then

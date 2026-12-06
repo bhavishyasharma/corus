@@ -276,8 +276,13 @@ When an NF lands, move it to "Done" with the commit, and update
   NRF is reached directly. The lab routes all NFs through it. In Model D
   it uses complete profiles (TS 29.510 §5.3.2.1): kept by the query's
   filters, each consumer authorized by the SCP itself, and kept current by
-  subscriptions to the producers' status at the NRF. Not yet: Model D from
-  the NFs' own clients, and Nscp_EventExposure.
+  subscriptions to the producers' status at the NRF. Nscp_EventExposure
+  (TS 29.570): NWDAFs and DCCFs subscribe to its signalling statistics
+  per producer and consumer (requests, answers and failures by cause,
+  reselections, connection status, average response time), filtered and
+  thresholded, reported every period by one of its workers for all.
+  Not yet: Model D from the NFs' own clients; the event's time window and
+  NF set targets; overload control information.
 
 ### 17. SEPP: Security Edge Protection Proxy
 
