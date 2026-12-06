@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use corus_upf_common::{ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, Policer, UplinkRule, Usage};
+use corus_upf_common::{ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, Policer, UplinkRule, Usage};
 use tokio::sync::mpsc;
 
 /// What the datapath hands the N4 side.
@@ -15,6 +15,9 @@ pub enum Event {
     /// A GTP-U Error Indication from `gnb` (TS 29.281 §7.3.1): it has no
     /// tunnel `teid`, which a downlink FAR sends to.
     ErrorIndication { teid: u32, gnb: std::net::Ipv4Addr },
+    /// Userspace sent an uplink packet of `octets` from `ue` to N6 (one the
+    /// kernel reassembled), for usage reporting.
+    Uplink { ue: u32, octets: u64 },
 }
 
 /// Forwarding rules, keyed as the eBPF maps key them (see corus-upf-common).
@@ -45,7 +48,9 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     fn set_policer(&self, ue_ipv4: u32, policer: Option<Policer>) -> anyhow::Result<()>;
     /// Put downlink packets that match `key` in the QoS flow `qfi`, or stop
     /// (`None`).
-    fn set_flow(&self, key: FlowKey, qfi: Option<u8>) -> anyhow::Result<()>;
+    fn set_flow(&self, key: FlowKey, flow: Option<FlowValue>) -> anyhow::Result<()>;
+    /// An uplink QoS flow (`UL_FLOWS`), or none.
+    fn set_ul_flow(&self, key: FlowKey, flow: Option<FlowValue>) -> anyhow::Result<()>;
     /// Limit a QoS flow's traffic to `policer`, or lift the limit (`None`).
     fn set_flow_policer(&self, key: FlowPolicerKey, policer: Option<Policer>) -> anyhow::Result<()>;
     /// Relay G-PDUs arriving on N3 for TEID key `teid` (whose uplink rule
@@ -67,14 +72,18 @@ pub struct Memory {
     pub usage: Mutex<HashMap<u32, Usage>>,
     /// Rate limits by UE.
     pub policers: Mutex<HashMap<u32, Policer>>,
-    /// Downlink QoS flows: the QFI by flow key.
-    pub flows: Mutex<HashMap<FlowKey, u8>>,
+    /// Downlink QoS flows by flow key.
+    pub flows: Mutex<HashMap<FlowKey, FlowValue>>,
+    /// Uplink QoS flows by flow key.
+    pub ul_flows: Mutex<HashMap<FlowKey, FlowValue>>,
     /// Rate limits by QoS flow.
     pub flow_policers: Mutex<HashMap<FlowPolicerKey, Policer>>,
     /// Relays by TEID key.
     pub relays: Mutex<HashMap<u32, DownlinkRule>>,
     /// End Markers sent: TEID and gNB.
     pub end_markers: Mutex<Vec<(u32, std::net::Ipv4Addr)>>,
+    /// Uplink packets userspace sent to N6.
+    pub forwarded: Mutex<Vec<Vec<u8>>>,
     events_tx: mpsc::UnboundedSender<Event>,
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
 }
@@ -89,9 +98,11 @@ impl Default for Memory {
             usage: Mutex::default(),
             policers: Mutex::default(),
             flows: Mutex::default(),
+            ul_flows: Mutex::default(),
             flow_policers: Mutex::default(),
             relays: Mutex::default(),
             end_markers: Mutex::default(),
+            forwarded: Mutex::default(),
             events_tx,
             events: Mutex::new(Some(events)),
         }
@@ -127,7 +138,9 @@ impl Memory {
         let flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
         let found = FlowKey::lookups(ue, remote, proto, corus_upf_common::be_port(port))
             .iter()
-            .find_map(|k| flows.get(k).copied());
+            .filter_map(|k| flows.get(k))
+            .min_by_key(|v| v.precedence)
+            .map(|v| v.qfi);
         Some(found.unwrap_or(rule.qfi))
     }
 
@@ -148,8 +161,23 @@ impl Memory {
                 .get(&teid)
                 .copied()
         };
-        match n3.receive(message, from, relays) {
+        let uplink = |teid| {
+            self.uplink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&teid)
+                .copied()
+        };
+        match n3.receive(message, from, relays, uplink) {
             crate::n3::Received::Send(octets, to) => Some((octets, to)),
+            crate::n3::Received::Forward { ue, packet } => {
+                let _ = self.events_tx.send(Event::Uplink {
+                    ue,
+                    octets: packet.len() as u64,
+                });
+                self.forwarded.lock().unwrap_or_else(|e| e.into_inner()).push(packet);
+                None
+            }
             crate::n3::Received::Event(event) => {
                 let _ = self.events_tx.send(event);
                 None
@@ -229,10 +257,19 @@ impl Datapath for Memory {
         Ok(())
     }
 
-    fn set_flow(&self, key: FlowKey, qfi: Option<u8>) -> anyhow::Result<()> {
+    fn set_flow(&self, key: FlowKey, flow: Option<FlowValue>) -> anyhow::Result<()> {
         let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-        match qfi {
-            Some(q) => flows.insert(key, q),
+        match flow {
+            Some(f) => flows.insert(key, f),
+            None => flows.remove(&key),
+        };
+        Ok(())
+    }
+
+    fn set_ul_flow(&self, key: FlowKey, flow: Option<FlowValue>) -> anyhow::Result<()> {
+        let mut flows = self.ul_flows.lock().unwrap_or_else(|e| e.into_inner());
+        match flow {
+            Some(f) => flows.insert(key, f),
             None => flows.remove(&key),
         };
         Ok(())

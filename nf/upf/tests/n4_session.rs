@@ -194,7 +194,12 @@ async fn a_rejected_modification_changes_nothing() {
 /// An uplink PDR (from Access, on an F-TEID the UPF chooses) with FAR 2
 /// and QER `qer`; FAR 2 forwards to Core.
 fn uplink_rules(qer: u32) -> Vec<Ie> {
-    let pdr = Ie::grouped(
+    uplink_rules_with(qer, true)
+}
+
+/// [`uplink_rules`], with or without Outer Header Removal.
+fn uplink_rules_with(qer: u32, remove_gtpu: bool) -> Vec<Ie> {
+    let mut pdr = Ie::grouped(
         t::CREATE_PDR,
         vec![
             ies::pdr_id(2),
@@ -215,6 +220,9 @@ fn uplink_rules(qer: u32) -> Vec<Ie> {
             ies::qer_id(qer),
         ],
     );
+    if remove_gtpu && let corus_pfcp::Value::Grouped(ies) = &mut pdr.value {
+        ies.push(ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4));
+    }
     let far = Ie::grouped(
         t::CREATE_FAR,
         vec![
@@ -247,6 +255,14 @@ async fn gates_pdr_updates_and_a_new_cp_seid() {
     let closed_up = Ie::grouped(t::CREATE_QER, vec![ies::qer_id(1), Ie::new(t::GATE_STATUS, vec![0x04])]);
     let mut rules = vec![downlink_pdr(UE, Some(1)), forwarding_far(), closed_up];
     rules.extend(uplink_rules(1));
+    // Without Outer Header Removal the UPF would have to forward G-PDUs
+    // to the core as they are: refused, naming the PDR.
+    let mut refused = vec![downlink_pdr(UE, Some(1)), forwarding_far(), qer(1, None)];
+    refused.extend(uplink_rules_with(1, false));
+    let response = smf.establish_with(0x2f, refused).await;
+    assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
+    let failed = response.ie(t::FAILED_RULE_ID).unwrap().octets().unwrap().to_vec();
+    assert_eq!(failed, [0, 0, 2], "PDR 2");
     let established = smf.establish_with(0x23, rules).await;
     assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
     let seid = upf_seid(&established);
@@ -558,7 +574,6 @@ async fn time_based_reporting() {
     smf.establish_with(0x26, rules).await;
     let key = be_key(UE.octets());
 
-    // Traffic for about 2.5 s.
     let flowing = Arc::new(AtomicBool::new(true));
     let pump = {
         let memory = memory.clone();
@@ -580,7 +595,8 @@ async fn time_based_reporting() {
         })
     };
     let mut seen: Vec<(u32, u32, Option<u64>)> = Vec::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    // Traffic for 5 s, then none.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
         if std::time::Instant::now() + std::time::Duration::from_secs(5) > deadline {
             flowing.store(false, Ordering::Relaxed);
@@ -617,4 +633,104 @@ async fn time_based_reporting() {
     assert!(has(3, report_trigger::TIMQU).is_some(), "{seen:?}");
     let action = memory.downlink.lock().unwrap().get(&key).unwrap().action;
     assert_eq!(action, ACTION_DROP, "the time quota is used up");
+}
+
+#[tokio::test]
+async fn flows_by_precedence_marking_and_gbr() {
+    use corus_pfcp::ies::outer_header_removal as ohr;
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let flow_pdr = |id: u16, from: u8, precedence: u32, filter: &str, qer: u32| {
+        let mut pdi = vec![ies::source_interface(from), ies::sdf_filter(filter)];
+        let mut extra = vec![];
+        if from == interface::ACCESS {
+            pdi.push(
+                FTeid::Choose {
+                    ipv4: true,
+                    ipv6: false,
+                    choose_id: Some(1),
+                }
+                .to_ie(),
+            );
+            extra.push(ies::outer_header_removal(ohr::GTPU_UDP_IPV4));
+        } else {
+            pdi.push(
+                ies::UeIpAddress {
+                    ipv4: UE,
+                    destination: true,
+                }
+                .to_ie(),
+            );
+        }
+        let mut ies = vec![
+            ies::pdr_id(id),
+            ies::precedence(precedence),
+            Ie::grouped(t::PDI, pdi),
+            ies::far_id(1),
+            ies::qer_id(qer),
+        ];
+        ies.extend(extra);
+        Ie::grouped(t::CREATE_PDR, ies)
+    };
+    let flow_qer = |id: u32, qfi: u8, gbr: bool| {
+        let mut ies = vec![ies::qer_id(id), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(qfi)];
+        if gbr {
+            ies.push(ies::mbr(2000, 2000));
+            ies.push(ies::gbr(1000, 1000));
+        }
+        Ie::grouped(t::CREATE_QER, ies)
+    };
+    // FAR 1 marks the outer header DSCP EF (ToS 0xb8).
+    let far = Ie::grouped(
+        t::CREATE_FAR,
+        vec![
+            ies::far_id(1),
+            ies::apply_action(ies::apply_action::FORW),
+            Ie::grouped(
+                t::FORWARDING_PARAMETERS,
+                vec![
+                    ies::destination_interface(interface::ACCESS),
+                    corus_pfcp::ies::OuterHeaderCreation { teid: 0x77, ipv4: GNB }.to_ie(),
+                    Ie::new(t::TRANSPORT_LEVEL_MARKING, vec![0xb8, 0xff]),
+                ],
+            ),
+        ],
+    );
+    let rules = vec![
+        downlink_pdr(UE, Some(1)),
+        far,
+        flow_qer(1, 1, false),
+        // UDP from 10.201.0.2 (precedence 10, QFI 3); UDP from port 5000
+        // (precedence 5, QFI 4, GBR); and uplink to port 5000.
+        flow_pdr(3, interface::CORE, 10, "permit out 17 from 10.201.0.2 to assigned", 3),
+        flow_qer(3, 3, false),
+        flow_pdr(4, interface::CORE, 5, "permit out 17 from any 5000 to assigned", 4),
+        flow_qer(4, 4, true),
+        flow_pdr(5, interface::ACCESS, 5, "permit out 17 from any 5000 to assigned", 4),
+    ];
+    let established = smf.establish_with(0x27, rules).await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let ue = be_key(UE.octets());
+    let remote = be_key([10, 201, 0, 2]);
+    // Both match; the lower precedence value wins.
+    assert_eq!(memory.qfi(ue, remote, 17, 5000), Some(4));
+    assert_eq!(memory.qfi(ue, remote, 17, 5001), Some(3));
+    assert_eq!(
+        memory.qfi(ue, be_key([10, 201, 0, 3]), 6, 80),
+        Some(1),
+        "the default flow"
+    );
+    let downlink = *memory.downlink.lock().unwrap().get(&ue).unwrap();
+    assert_eq!(downlink.tos, 0xb8, "the FAR's transport level marking");
+    assert_eq!(memory.ul_flows.lock().unwrap().len(), 1, "the uplink flow");
+    let policers = memory.flow_policers.lock().unwrap();
+    let gbr = |qfi| {
+        policers
+            .values()
+            .zip(policers.keys())
+            .find(|(_, k)| k.qfi == qfi)
+            .map(|(p, _)| p.gbr)
+    };
+    assert_eq!(gbr(4), Some(1), "a GBR flow, not held to the AMBR");
 }

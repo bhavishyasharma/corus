@@ -9,7 +9,9 @@
 # the UE comes back to the UPF on N6, gets GTP-U, and goes to the "gNB" in
 # ran, where it is checked. UDP from the DN host's port 5000 matches the
 # session's PCC rule and must come with QFI 2; from another port, QFI 1.
-# Then, as in an N2 handover with indirect data
+# GTP-U signalling is answered (echo, error indication, supported
+# extension headers), and a downlink packet too long for N3 arrives
+# fragmented. Then, as in an N2 handover with indirect data
 # forwarding to a target gNB (10.200.0.3): a G-PDU the gNB forwards to the
 # UPF's forwarding tunnel is relayed to the target's, and when the downlink
 # moves to the target the gNB gets an End Marker.
@@ -145,6 +147,66 @@ for sport, want in ((5000, 2), (5001, 1)):
     assert got is not None, f"no UDP from port {sport} reached the gNB"
     assert got[11] == 0x85 and got[14] & 0x3f == want, f"port {sport}: QFI {got[14] & 0x3f}, not {want}"
     print(f"PASS: UDP from port {sport} with QFI {want}")
+
+def expect(sock, mtype, what, send=None, tries=3):
+    """The next GTP-U message of `mtype` on `sock`, sending `send` (bytes,
+    address) before each try."""
+    for attempt in range(tries):
+        if send:
+            sock.sendto(*send)
+        try:
+            while True:
+                data, frm = sock.recvfrom(4096)
+                if data[1] == mtype:
+                    return data, frm
+        except socket.timeout:
+            print(f"no {what} for attempt {attempt + 1}")
+    raise AssertionError(f"no {what}")
+
+# GTP-U signalling on N3, answered by the UPF's userspace (TS 29.281):
+# an Echo Request.
+echo = struct.pack("!BBHIHBB", 0x32, 1, 4, 0, 0x1234, 0, 0)
+data, frm = expect(s, 2, "echo response", (echo, ("10.200.0.1", 2152)))
+assert frm == ("10.200.0.1", 2152) and data[8:10] == b"\x12\x34", (frm, data)
+assert data[12] == 14, "a Recovery IE"
+print("PASS: echo response")
+
+# A G-PDU on a TEID the UPF has no tunnel for: an Error Indication with
+# the TEID and the UPF's address.
+unknown = struct.pack("!BBHI", 0x30, 0xff, len(inner), 0xdead) + inner
+data, frm = expect(s, 26, "error indication", (unknown, ("10.200.0.1", 2152)))
+at = 12 + 4 * data[12] if data[0] & 0x04 else 8
+assert data[at] == 16 and struct.unpack("!I", data[at + 1:at + 5])[0] == 0xdead, data.hex()
+assert data[at + 5] == 133 and socket.inet_ntoa(data[at + 8:at + 12]) == "10.200.0.1", data.hex()
+print("PASS: error indication for an unknown TEID")
+
+# An extension header that must be understood and is not (type 0x81).
+odd = struct.pack("!BBHIHBB", 0x36, 0xff, 8 + len(inner), ul_teid, 7, 0, 0x81) + bytes([1, 0, 0, 0]) + inner
+data, frm = expect(s, 31, "supported extension headers notification", (odd, ("10.200.0.1", 2152)))
+assert data[12] == 141 and 0x85 in data[14:14 + data[13]], data.hex()
+print("PASS: supported extension headers notification")
+
+# A downlink packet too long for N3 once encapsulated: userspace sends it,
+# fragmented, and it arrives whole.
+code = ("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+        "s.bind(('10.201.0.2', 6000)); s.sendto(b'x' * 1450, ('10.45.0.2', 9))")
+got = None
+for attempt in range(3):
+    subprocess.run(["ip", "netns", "exec", "dn", "python3", "-c", code], check=True)
+    try:
+        while True:
+            data, frm = s.recvfrom(4096)
+            if data[1] == 0xff and len(data) > 1400:
+                got = data
+                break
+    except socket.timeout:
+        print(f"no long packet for attempt {attempt + 1}")
+    if got:
+        break
+assert got is not None, "the long downlink packet did not reach the gNB"
+flags, mtype, length, teid = struct.unpack("!BBHI", got[:8])
+assert teid == gnb_teid and len(got[16:]) == 20 + 8 + 1450, (hex(teid), len(got))
+print(f"PASS: a {len(got[16:])}-octet downlink packet, sent fragmented")
 
 # Indirect data forwarding: the gNB (as the source) forwards a downlink
 # packet to the UPF's forwarding tunnel; the target gets it on its own.

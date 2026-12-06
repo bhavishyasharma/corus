@@ -222,9 +222,11 @@ userspace datapath.
     headers with a PDU session container (the QFI) and is redirected out of
     the N3 interface to the gNB.
   - QoS flows (from PCC rules): a downlink packet is matched to its flow by
-    source address, protocol and source port (the most specific match wins)
-    for its QFI, and each flow with an MBR is held to it, uplink by the QFI
-    the gNB marks. GBRs are signalled but not guaranteed: XDP does not
+    source address, protocol and source port (of the filters it matches,
+    the PDR with the lowest precedence wins) for its QFI. An uplink packet
+    the gNB marks with a flow's QFI must match that flow's uplink filters.
+    Each flow with an MBR is held to it; closed gates drop; GBR flows are
+    not held to the Session-AMBR. GBRs are not guaranteed: XDP does not
     schedule.
   - Maps: uplink rules keyed by TEID, downlink rules keyed by UE address,
     QoS flow keys and policers, rate limits (the Session-AMBR), usage

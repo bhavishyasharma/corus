@@ -25,8 +25,20 @@ program to find the next hop's MAC address, is one of them.
 - Rule values are `repr(C)` structs in `nf/upf/common`. Userspace writes them
   as octet arrays, so the workspace needs no `unsafe impl` of aya's `Pod`.
 - GTP-U parsing reads at fixed offsets so the verifier can check every
-  access: up to two 4-octet extension headers (a gNB sends one, the PDU
-  session container); other G-PDUs are dropped.
+  access: a first extension header of up to 16 octets (a gNB sends the PDU
+  session container, longer with QoS monitoring) and a second of 4, each
+  length on its own branch; longer chains are dropped. A G-PDU with an
+  extension header that must be understood and is not, or on an unknown
+  TEID, or in outer IPv4 fragments, goes to userspace, which answers it
+  (Supported Extension Headers Notification, Error Indication) or, for the
+  fragments the kernel reassembled, sends the inner packet to N6 on a raw
+  socket bound to the N6 interface.
+- Settings the programs need (the N3 address, to ignore GTP-U for others;
+  the N3 MTU) are in an array map userspace fills at load.
+- A downlink packet too long for N3 once encapsulated goes to userspace
+  through the ring buffer, which sends it on its UDP socket; the kernel
+  fragments the outer packet. The SMF gives UEs an IPv4 link MTU of 1400
+  so this stays rare.
 
 - For a UE in CM-IDLE the SMF sets the downlink FAR to buffer and notify.
   The program copies each downlink packet (up to 1500 octets) to a BPF ring
@@ -61,9 +73,8 @@ program to find the next hop's MAC address, is one of them.
 
 ## Consequences
 
-- The gNB must be on the N3 interface's link (or reached through a next hop
-  the UPF would have to be told about); routed N3 needs next-hop resolution
-  through the routing table, still to do.
+- The next hop to a gNB is the gateway of the most specific route to it on
+  the N3 interface (from `/proc/net/route`), or the gNB itself on the link.
 - The eBPF programs stay free of GPL-only helpers. Using one later would mean
   changing their licence string and revisiting ADR 0003.
 - Building needs a pinned nightly and `bpf-linker` (`lab/Containerfile`, CI).

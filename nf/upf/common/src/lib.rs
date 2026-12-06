@@ -17,9 +17,23 @@ pub const COUNTERS_MAP: &str = "COUNTERS";
 pub const USAGE_MAP: &str = "USAGE";
 /// Rate limits by UE IPv4 address ([`Policer`]): the session's AMBR.
 pub const POLICER_MAP: &str = "POLICERS";
-/// Downlink QoS flows ([`FlowKey`] to QFI), for UEs whose downlink rule
-/// has `flows` set.
+/// Downlink QoS flows ([`FlowKey`] to [`FlowValue`]), for UEs whose
+/// downlink rule has `flows` set.
 pub const FLOW_MAP: &str = "DL_FLOWS";
+/// Uplink QoS flows ([`FlowKey`] to [`FlowValue`], the remote being the
+/// destination), for UEs whose uplink rule has `flows` set: the QFI a
+/// packet the gNB marks with a flow's QFI must match (TS 23.501 §5.7.1.1).
+pub const UL_FLOW_MAP: &str = "UL_FLOWS";
+/// Settings of this UPF ([`CONFIG_N3_ADDRESS`], [`CONFIG_N3_MTU`]): an
+/// array of `u32`.
+pub const CONFIG_MAP: &str = "CONFIG";
+/// The N3 address (as [`be_key`] makes it): uplink G-PDUs to another
+/// address are not this UPF's.
+pub const CONFIG_N3_ADDRESS: u32 = 0;
+/// The N3 interface's MTU: encapsulated downlink packets longer go to
+/// userspace, which sends them fragmented.
+pub const CONFIG_N3_MTU: u32 = 1;
+pub const CONFIG_ENTRIES: u32 = 2;
 /// Rate limits by QoS flow ([`FlowPolicerKey`] to [`Policer`]): the
 /// flow's MBR.
 pub const FLOW_POLICER_MAP: &str = "FLOW_POLICERS";
@@ -75,6 +89,8 @@ impl UplinkRule {
         let mut b = [0u8; Self::SIZE];
         b[0..4].copy_from_slice(&self.ue_ipv4.to_ne_bytes());
         b[4] = self.action;
+        b[5] = self.qfi;
+        b[6] = self.flows;
         b
     }
 
@@ -82,7 +98,9 @@ impl UplinkRule {
         UplinkRule {
             ue_ipv4: u32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
             action: b[4],
-            _pad: [0; 3],
+            qfi: b[5],
+            flows: b[6],
+            _pad: 0,
         }
     }
 }
@@ -95,6 +113,7 @@ impl DownlinkRule {
         b[0] = self.action;
         b[1] = self.qfi;
         b[2] = self.flows;
+        b[3] = self.tos;
         b[4..8].copy_from_slice(&self.teid.to_ne_bytes());
         b[8..12].copy_from_slice(&self.gnb_ipv4.to_ne_bytes());
         b[12..16].copy_from_slice(&self.n3_ipv4.to_ne_bytes());
@@ -110,7 +129,7 @@ impl DownlinkRule {
             action: b[0],
             qfi: b[1],
             flows: b[2],
-            _pad: 0,
+            tos: b[3],
             teid: word(4),
             gnb_ipv4: word(8),
             n3_ipv4: word(12),
@@ -128,7 +147,12 @@ pub struct UplinkRule {
     /// The UE's IPv4 address; the inner packet must come from it.
     pub ue_ipv4: u32,
     pub action: u8,
-    pub _pad: [u8; 3],
+    /// The default QoS flow's QFI: a G-PDU marked with another must belong
+    /// to the flow of that QFI (0: not checked).
+    pub qfi: u8,
+    /// Non-zero if the UE has uplink QoS flows (`UL_FLOWS`).
+    pub flows: u8,
+    pub _pad: u8,
 }
 
 /// Downlink: what to do with a packet to a UE arriving on N6, keyed by the
@@ -143,7 +167,9 @@ pub struct DownlinkRule {
     /// Non-zero if the UE has QoS flows of its own: look its packets up in
     /// `DL_FLOWS` for theirs.
     pub flows: u8,
-    pub _pad: u8,
+    /// The outer IPv4 header's ToS (DSCP and ECN): the FAR's Transport
+    /// Level Marking (TS 29.244 §8.2.12).
+    pub tos: u8,
     /// The gNB's TEID, in network byte order (see [`be_key`]).
     pub teid: u32,
     /// The gNB's N3 address.
@@ -169,6 +195,8 @@ mod tests {
         assert_eq!(core::mem::size_of::<DownlinkRule>(), DownlinkRule::SIZE);
         assert_eq!(core::mem::size_of::<FlowKey>(), FlowKey::SIZE);
         assert_eq!(core::mem::size_of::<FlowPolicerKey>(), FlowPolicerKey::SIZE);
+        assert_eq!(core::mem::size_of::<FlowValue>(), FlowValue::SIZE);
+        assert_eq!(core::mem::size_of::<Policer>(), Policer::SIZE);
         let key = FlowKey {
             ue: be_key([10, 45, 0, 2]),
             remote: be_key([10, 201, 0, 2]),
@@ -180,14 +208,16 @@ mod tests {
         let up = UplinkRule {
             ue_ipv4: be_key([10, 45, 0, 2]),
             action: ACTION_FORWARD,
-            _pad: [0; 3],
+            qfi: 1,
+            flows: 1,
+            _pad: 0,
         };
         assert_eq!(UplinkRule::from_bytes(&up.to_bytes()), up);
         let down = DownlinkRule {
             action: ACTION_FORWARD,
             qfi: 1,
             flows: 1,
-            _pad: 0,
+            tos: 0xb8,
             teid: be_key(0x77u32.to_be_bytes()),
             gnb_ipv4: be_key([10, 200, 0, 2]),
             n3_ipv4: be_key([10, 200, 0, 1]),
@@ -316,6 +346,28 @@ impl FlowKey {
     }
 }
 
+/// The QoS flow a [`FlowKey`] leads to: its QFI and the precedence of the
+/// PDR it is from. Of the keys a packet matches, the one with the lowest
+/// precedence wins (TS 29.244 §5.2.1).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowValue {
+    pub qfi: u8,
+    pub _pad: [u8; 3],
+    pub precedence: u32,
+}
+
+impl FlowValue {
+    pub const SIZE: usize = 8;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0] = self.qfi;
+        b[4..8].copy_from_slice(&self.precedence.to_ne_bytes());
+        b
+    }
+}
+
 /// A port as the packet holds it, for [`FlowKey::port`].
 pub fn be_port(port: u16) -> u16 {
     u16::from_ne_bytes(port.to_be_bytes())
@@ -385,10 +437,13 @@ impl Bucket {
 pub struct Policer {
     pub uplink: Bucket,
     pub downlink: Bucket,
+    /// Non-zero for a GBR QoS flow, whose traffic the session's AMBR does
+    /// not limit (TS 23.501 §5.7.2.6).
+    pub gbr: u64,
 }
 
 impl Policer {
-    pub const SIZE: usize = 64;
+    pub const SIZE: usize = 72;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -407,6 +462,7 @@ impl Policer {
         {
             b[i * 8..i * 8 + 8].copy_from_slice(&v.to_ne_bytes());
         }
+        b[64..72].copy_from_slice(&self.gbr.to_ne_bytes());
         b
     }
 
@@ -429,6 +485,7 @@ impl Policer {
                 tokens: w(6),
                 last_ns: w(7),
             },
+            gbr: w(8),
         }
     }
 }

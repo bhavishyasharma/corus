@@ -2,9 +2,13 @@
 //! and N6 interfaces, and their rule maps.
 //!
 //! Downlink rules carry the next hop to the gNB (interface and MAC
-//! addresses), which this side resolves from the kernel's neighbour table,
-//! prompting ARP with a GTP-U Echo Request when the gNB is not in it yet.
-//! The gNB must be on the N3 interface's link.
+//! addresses), which this side resolves from the kernel's routes on the N3
+//! interface (the gNB itself, or the gateway to it) and neighbour table,
+//! prompting ARP with a GTP-U Echo Request when it is not in it yet.
+//!
+//! Uplink G-PDUs the kernel reassembled from fragments reach userspace
+//! whole; it sends their inner packets to N6 on a raw socket bound to the
+//! N6 interface.
 
 use std::collections::HashMap as StdHashMap;
 use std::net::{Ipv4Addr, UdpSocket};
@@ -13,13 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
-use aya::maps::{HashMap, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues, RingBuf};
+use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues, RingBuf};
 use aya::programs::{Xdp, XdpMode};
 use tokio::sync::mpsc;
 
 use corus_upf_common::{
-    BUFFER_MAP, BUFFERED_RECORD, COUNTERS_MAP, DOWNLINK_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey,
-    FlowPolicerKey, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, POLICER_MAP, Policer, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage,
+    BUFFER_MAP, BUFFERED_RECORD, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTERS_MAP, DOWNLINK_MAP,
+    DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, N3_PROGRAM, N6_PROGRAM,
+    POLICER_MAP, Policer, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -35,12 +40,15 @@ struct N3Link {
 pub struct Ebpf {
     // Keeps the programs attached.
     _ebpf: Mutex<aya::Ebpf>,
-    uplink: Mutex<HashMap<MapData, u32, [u8; UplinkRule::SIZE]>>,
+    uplink: Arc<Mutex<HashMap<MapData, u32, [u8; UplinkRule::SIZE]>>>,
     downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
     counters: PerCpuArray<MapData, u64>,
     usage: Mutex<PerCpuHashMap<MapData, u32, [u8; Usage::SIZE]>>,
     policers: Mutex<HashMap<MapData, u32, [u8; Policer::SIZE]>>,
-    flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], u8>>,
+    flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], [u8; FlowValue::SIZE]>>,
+    ul_flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], [u8; FlowValue::SIZE]>>,
+    /// Its config, kept so the program keeps it.
+    _config: Array<MapData, u32>,
     flow_policers: Mutex<HashMap<MapData, [u8; FlowPolicerKey::SIZE], [u8; Policer::SIZE]>>,
     n3: Arc<N3Link>,
     /// Downlink rules waiting for the gNB's MAC address.
@@ -65,6 +73,7 @@ impl Ebpf {
     /// Load the object and attach `upf_n3` to `n3` (whose address is
     /// `n3_address`) and `upf_n6` to `n6`.
     pub fn load(object: &Path, n3: &str, n3_address: Ipv4Addr, n6: &str, skb_mode: bool) -> anyhow::Result<Self> {
+        let raw = n6_socket(n6)?;
         anyhow::ensure!(n3 != n6, "N3 and N6 must be different interfaces");
         let mut ebpf = aya::Ebpf::load_file(object).with_context(|| format!("loading {}", object.display()))?;
         let mode = if skb_mode { XdpMode::Skb } else { XdpMode::Default };
@@ -81,12 +90,17 @@ impl Ebpf {
             tracing::info!(program = name, interface, ?mode, "XDP program attached");
         }
         let mut map = |name: &str| ebpf.take_map(name).with_context(|| format!("no map {name}"));
-        let uplink = HashMap::try_from(map(UPLINK_MAP)?)?;
+        let uplink = Arc::new(Mutex::new(HashMap::try_from(map(UPLINK_MAP)?)?));
         let downlink = Arc::new(Mutex::new(HashMap::try_from(map(DOWNLINK_MAP)?)?));
         let counters = PerCpuArray::try_from(map(COUNTERS_MAP)?)?;
         let usage = Mutex::new(PerCpuHashMap::try_from(map(USAGE_MAP)?)?);
         let policers = Mutex::new(HashMap::try_from(map(POLICER_MAP)?)?);
         let flows = Mutex::new(HashMap::try_from(map(FLOW_MAP)?)?);
+        let ul_flows = Mutex::new(HashMap::try_from(map(UL_FLOW_MAP)?)?);
+        let mut config: Array<MapData, u32> = Array::try_from(map(CONFIG_MAP)?)?;
+        let mtu: u32 = sysfs(n3, "mtu")?.trim().parse().context("N3 interface MTU")?;
+        config.set(CONFIG_N3_ADDRESS, &be_key(n3_address.octets()), 0)?;
+        config.set(CONFIG_N3_MTU, &mtu, 0)?;
         let flow_policers = Mutex::new(HashMap::try_from(map(FLOW_POLICER_MAP)?)?);
         let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
         let (events_tx, events) = mpsc::unbounded_channel();
@@ -106,16 +120,20 @@ impl Ebpf {
             gtpu.try_clone().context("cloning the GTP-U socket")?,
             N3::new(n3_address),
             relays.clone(),
+            uplink.clone(),
+            raw,
             events_tx,
         );
         Ok(Ebpf {
             _ebpf: Mutex::new(ebpf),
-            uplink: Mutex::new(uplink),
+            uplink,
             downlink,
             counters,
             usage,
             policers,
             flows,
+            ul_flows,
+            _config: config,
             flow_policers,
             n3,
             unresolved,
@@ -170,7 +188,8 @@ impl Datapath for Ebpf {
         rule.smac = self.n3.mac;
         let gnb = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
         if rule.gnb_ipv4 != 0 {
-            match neighbour(gnb, &self.n3.interface).or_else(|| resolve_now(gnb, &self.n3.interface)) {
+            let hop = next_hop(gnb, &self.n3.interface);
+            match neighbour(hop, &self.n3.interface).or_else(|| resolve_now(gnb, hop, &self.n3.interface)) {
                 Some(mac) => rule.dmac = mac,
                 None => {
                     // Until resolved the rule has no next hop, and the program drops.
@@ -219,11 +238,21 @@ impl Datapath for Ebpf {
         Ok(())
     }
 
-    fn set_flow(&self, key: FlowKey, qfi: Option<u8>) -> anyhow::Result<()> {
-        match qfi {
-            Some(q) => lock(&self.flows).insert(&key.to_bytes(), &q, 0)?,
+    fn set_flow(&self, key: FlowKey, flow: Option<FlowValue>) -> anyhow::Result<()> {
+        match flow {
+            Some(f) => lock(&self.flows).insert(&key.to_bytes(), &f.to_bytes(), 0)?,
             None => {
                 let _ = lock(&self.flows).remove(&key.to_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    fn set_ul_flow(&self, key: FlowKey, flow: Option<FlowValue>) -> anyhow::Result<()> {
+        match flow {
+            Some(f) => lock(&self.ul_flows).insert(&key.to_bytes(), &f.to_bytes(), 0)?,
+            None => {
+                let _ = lock(&self.ul_flows).remove(&key.to_bytes());
             }
         }
         Ok(())
@@ -283,15 +312,31 @@ fn spawn_n3(
     socket: UdpSocket,
     n3: N3,
     relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
+    uplink: Arc<Mutex<HashMap<MapData, u32, [u8; UplinkRule::SIZE]>>>,
+    raw: socket2::Socket,
     events: mpsc::UnboundedSender<Event>,
 ) {
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 65_535];
         while let Ok((n, from)) = socket.recv_from(&mut buf) {
-            match n3.receive(&buf[..n], from, |teid| lock(&relays).get(&teid).copied()) {
+            let rule = |teid: u32| lock(&uplink).get(&teid, 0).ok().map(|b| UplinkRule::from_bytes(&b));
+            match n3.receive(&buf[..n], from, |teid| lock(&relays).get(&teid).copied(), rule) {
                 Received::Send(octets, to) => {
                     if let Err(e) = socket.send_to(&octets, to) {
                         tracing::warn!(error = %e, %to, "sending on N3 failed");
+                    }
+                }
+                Received::Forward { ue, packet } => {
+                    let Some(dst) = packet.get(16..20) else { continue };
+                    let dst = std::net::SocketAddrV4::new(Ipv4Addr::new(dst[0], dst[1], dst[2], dst[3]), 0);
+                    match raw.send_to(&packet, &dst.into()) {
+                        Ok(_) => {
+                            let _ = events.send(Event::Uplink {
+                                ue,
+                                octets: packet.len() as u64,
+                            });
+                        }
+                        Err(e) => tracing::warn!(error = %e, "sending a reassembled uplink packet to N6 failed"),
                     }
                 }
                 Received::Event(event) => {
@@ -315,7 +360,7 @@ fn spawn_resolver(
             let pending: Vec<(u32, DownlinkRule)> = lock(&unresolved).iter().map(|(k, v)| (*k, *v)).collect();
             for (ue, mut rule) in pending {
                 let gnb = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
-                match neighbour(gnb, &n3.interface) {
+                match neighbour(next_hop(gnb, &n3.interface), &n3.interface) {
                     Some(mac) => {
                         rule.dmac = mac;
                         if lock(&downlink).insert(&ue, &rule.to_bytes(), 0).is_ok() {
@@ -330,17 +375,64 @@ fn spawn_resolver(
     });
 }
 
-/// Prompt ARP for `ip` and wait briefly for the answer, so the first
-/// downlink packets are not dropped (the gNB is normally on the N3 link).
-fn resolve_now(ip: Ipv4Addr, interface: &str) -> Option<[u8; 6]> {
-    prompt_arp(ip);
+/// Prompt ARP for the next hop `hop` to `gnb` and wait briefly for the
+/// answer, so the first downlink packets are not dropped.
+fn resolve_now(gnb: Ipv4Addr, hop: Ipv4Addr, interface: &str) -> Option<[u8; 6]> {
+    prompt_arp(gnb);
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(10));
-        if let Some(mac) = neighbour(ip, interface) {
+        if let Some(mac) = neighbour(hop, interface) {
             return Some(mac);
         }
     }
     None
+}
+
+/// The next hop to `ip` on `interface`: the gateway of the most specific
+/// route there that has one (from `/proc/net/route`), else `ip` itself.
+fn next_hop(ip: Ipv4Addr, interface: &str) -> Ipv4Addr {
+    let Ok(table) = std::fs::read_to_string("/proc/net/route") else {
+        return ip;
+    };
+    best_route(&table, ip, interface).unwrap_or(ip)
+}
+
+/// From a `/proc/net/route` table: the gateway of the longest prefix route
+/// to `ip` on `interface`; `None` if it is on the link or has no route.
+fn best_route(table: &str, ip: Ipv4Addr, interface: &str) -> Option<Ipv4Addr> {
+    // Iface Destination Gateway Flags RefCnt Use Metric Mask ..., the
+    // addresses in hex as the kernel holds them (network order read as a
+    // host-order integer).
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok().map(|v| Ipv4Addr::from(v.to_le_bytes()));
+    let target = u32::from(ip);
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 8 || f[0] != interface {
+                return None;
+            }
+            let (dest, gateway, mask) = (hex(f[1])?, hex(f[2])?, hex(f[7])?);
+            (target & u32::from(mask) == u32::from(dest)).then_some((u32::from(mask).count_ones(), gateway))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, gateway)| gateway)
+        .filter(|g| !g.is_unspecified())
+}
+
+/// A raw IPv4 socket bound to the N6 interface, for uplink packets sent
+/// from userspace (the IP header is the packet's own).
+fn n6_socket(n6: &str) -> anyhow::Result<socket2::Socket> {
+    let raw = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::RAW,
+        Some(socket2::Protocol::from(255)), // IPPROTO_RAW
+    )
+    .context("a raw socket for N6")?;
+    raw.bind_device(Some(n6.as_bytes()))
+        .with_context(|| format!("binding the raw socket to {n6}"))?;
+    Ok(raw)
 }
 
 /// The MAC address of `ip` on `interface` in the kernel's neighbour table.
@@ -383,4 +475,27 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes() {
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+eth0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0
+n3\t0000C80A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+n3\t0000CA0A\t01C8C80A\t0003\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+        let on_link = Ipv4Addr::new(10, 200, 0, 2);
+        assert_eq!(best_route(table, on_link, "n3"), None, "on the link");
+        let routed = Ipv4Addr::new(10, 202, 0, 7);
+        assert_eq!(best_route(table, routed, "n3"), Some(Ipv4Addr::new(10, 200, 200, 1)));
+        assert_eq!(
+            best_route(table, routed, "eth0"),
+            Some(Ipv4Addr::new(10, 0, 0, 1)),
+            "the default"
+        );
+    }
 }

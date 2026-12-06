@@ -448,6 +448,7 @@ impl N4 {
                     self.report_error_indication(peer, cp_seid, teid, gnb).await;
                 }
             }
+            Event::Uplink { ue, octets } => self.sessions.sent_uplink(ue, octets),
         }
     }
 

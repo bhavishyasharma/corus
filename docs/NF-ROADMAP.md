@@ -77,8 +77,7 @@ When an NF lands, move it to "Done" with the commit, and update
   the UE's answer from the AMF (N1 message notification). The rules follow
   the subscriber categories in the UE's UE policy set in the UDR.
 - **Limits:** flow descriptions with one remote address (or any), a
-  protocol and one remote port; the UPF matches the most specific filter,
-  not by precedence; GBR is not guaranteed. The UDR keeps policy data
+  protocol and one remote port; GBR is not guaranteed. The UDR keeps policy data
   subscriptions in memory. A UE policy command the UE does not answer is
   not resent (only changed rules are). UERANSIM ignores UE policy and PDU
   session modification, so those are tested in process.

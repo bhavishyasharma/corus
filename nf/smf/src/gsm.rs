@@ -79,14 +79,22 @@ pub fn session_ambr(uplink_kbps: u32, downlink_kbps: u32) -> Vec<u8> {
     out
 }
 
+/// The IPv4 link MTU given to UEs: N3's 1500 octets less GTP-U/UDP/IPv4
+/// with a PDU session container (36), rounded down, so their packets need
+/// no fragmenting on N3.
+pub const UE_IPV4_LINK_MTU: u16 = 1400;
+
 /// Extended protocol configuration options with DNS server IPv4 addresses
-/// (TS 24.008 §10.5.6.3, container 0x000D).
+/// (TS 24.008 §10.5.6.3, container 0x000D) and the IPv4 link MTU
+/// (container 0x0010).
 pub fn extended_pco_dns(dns: &[Ipv4Addr]) -> Vec<u8> {
     let mut out = vec![0x80]; // extension, configuration protocol PPP
     for d in dns {
         out.extend_from_slice(&[0x00, 0x0d, 4]);
         out.extend_from_slice(&d.octets());
     }
+    out.extend_from_slice(&[0x00, 0x10, 2]);
+    out.extend_from_slice(&UE_IPV4_LINK_MTU.to_be_bytes());
     out
 }
 

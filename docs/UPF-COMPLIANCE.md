@@ -76,22 +76,24 @@ item when it lands, with the commit.
 
 ## P5: Datapath
 
-- [ ] **D1** Downlink MTU: encapsulated packets must fit N3 (with the SMF's
+- [x] **D1** Downlink MTU: encapsulated packets must fit N3 (with the SMF's
   IPv4 Link MTU to the UE, TS 24.501 PCO).
-- [ ] **D2** PDR precedence, not most-specific filter, for downlink.
-- [ ] **D3** Uplink PDR matching with SDF filters; QFI checked against the
-  session's QoS flows.
-- [ ] **D4** GTP-U extension headers: longer UL PDU Session Information
+- [x] **D2** PDR precedence, not most-specific filter, for downlink.
+- [x] **D3** Uplink PDR matching with SDF filters; QFI checked against the
+  session's QoS flows (a G-PDU marked with a flow's QFI must match that
+  flow's uplink filters; the default QFI is accepted for any traffic, as
+  gNBs that do not apply QoS rules mark).
+- [x] **D4** GTP-U extension headers: longer UL PDU Session Information
   (TS 38.415), comprehension-required bit, Supported Extension Headers
   Notification.
-- [ ] **D5** Uplink: outer destination must be the N3 address; outer IPv4
+- [x] **D5** Uplink: outer destination must be the N3 address; outer IPv4
   fragments handled.
-- [ ] **D6** Transport Level Marking (outer DSCP) from the FAR.
+- [x] **D6** Transport Level Marking (outer DSCP) from the FAR.
 - [ ] **D7** Network Instance: several N6 networks / DNNs.
-- [ ] **D8** Outer Header Removal honoured as given.
-- [ ] **D9** Routed N3: next hop through the routing table.
+- [x] **D8** Outer Header Removal honoured as given.
+- [x] **D9** Routed N3: next hop through the routing table.
 - [ ] **D10** Duplicating Parameters (DUPL).
-- [ ] **D11** Session-AMBR limits non-GBR flows only (TS 23.501 §5.7.2.6).
+- [x] **D11** Session-AMBR limits non-GBR flows only (TS 23.501 §5.7.2.6).
 
 ## P6: Features
 

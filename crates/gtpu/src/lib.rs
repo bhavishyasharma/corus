@@ -36,6 +36,14 @@ pub const ECHO_RESPONSE: u8 = 2;
 /// Message type Error Indication (TS 29.281 §7.3.1).
 pub const ERROR_INDICATION: u8 = 26;
 
+/// Message type Supported Extension Headers Notification (TS 29.281
+/// §7.2.3).
+pub const SUPPORTED_EXTENSION_HEADERS_NOTIFICATION: u8 = 31;
+
+/// The extension headers this UPF understands as a receiver: the PDU
+/// session container.
+pub const SUPPORTED_EXTENSION_HEADERS: [u8; 1] = [PDU_SESSION_CONTAINER];
+
 /// Next extension header type: UDP Port (TS 29.281 §5.2.2.1).
 pub const UDP_PORT: u8 = 0x40;
 
@@ -54,6 +62,9 @@ struct Header {
     sequence: Option<u16>,
     /// The QFI of a PDU session container, if there is one.
     qfi: Option<u8>,
+    /// An extension header the receiver must understand and this one does
+    /// not (§5.2.1: the type's most significant bit).
+    not_understood: bool,
     /// Where the IEs or the T-PDU start, and where the message ends.
     body: usize,
     end: usize,
@@ -76,6 +87,7 @@ fn header(octets: &[u8]) -> Option<Header> {
     let mut at = 8;
     let mut qfi = None;
     let mut sequence = None;
+    let mut not_understood = false;
     if flags & 0x07 != 0 {
         // Sequence number, N-PDU number, next extension header type.
         if flags & 0x02 != 0 {
@@ -85,6 +97,9 @@ fn header(octets: &[u8]) -> Option<Header> {
         at += 4;
         if flags & 0x04 != 0 {
             while next != 0 {
+                if next & 0x80 != 0 && !SUPPORTED_EXTENSION_HEADERS.contains(&next) && next != UDP_PORT {
+                    not_understood = true;
+                }
                 let units = usize::from(*octets.get(at)?);
                 if units == 0 {
                     return None;
@@ -106,6 +121,7 @@ fn header(octets: &[u8]) -> Option<Header> {
         teid,
         sequence,
         qfi,
+        not_understood,
         body: at,
         end,
     })
@@ -117,6 +133,11 @@ pub struct GPdu<'a> {
     pub teid: u32,
     /// The QFI of its PDU session container, if it has one.
     pub qfi: Option<u8>,
+    /// It has an extension header that must be understood and is not: it
+    /// is answered with a Supported Extension Headers Notification.
+    pub not_understood: bool,
+    /// Its sequence number, if it has one.
+    pub sequence: Option<u16>,
     /// The T-PDU: an IP packet.
     pub payload: &'a [u8],
 }
@@ -131,6 +152,8 @@ pub fn parse_g_pdu(octets: &[u8]) -> Option<GPdu<'_>> {
     Some(GPdu {
         teid: h.teid,
         qfi: h.qfi,
+        not_understood: h.not_understood,
+        sequence: h.sequence,
         payload: octets.get(h.body..h.end)?,
     })
 }
@@ -217,6 +240,21 @@ pub fn echo_response(sequence: u16) -> Vec<u8> {
     out
 }
 
+/// Supported Extension Headers Notification (TS 29.281 §7.2.3): TEID 0,
+/// the sequence number of the message it answers, and the Extension
+/// Header Type List (§8.6: a one-octet length, then the types).
+pub fn supported_extension_headers_notification(sequence: u16) -> Vec<u8> {
+    let list = SUPPORTED_EXTENSION_HEADERS;
+    let length = 4 + 2 + list.len();
+    let mut out = vec![0x32, SUPPORTED_EXTENSION_HEADERS_NOTIFICATION];
+    out.extend_from_slice(&(length as u16).to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 141, list.len() as u8]);
+    out.extend_from_slice(&list);
+    out
+}
+
 /// Error Indication for a G-PDU that arrived for `teid`, which has no
 /// tunnel, at `local` (our address it was sent to) from UDP port
 /// `source_port` (TS 29.281 §7.3.1): TEID 0, the S flag set (§5.1), a UDP
@@ -270,6 +308,8 @@ mod tests {
             Some(GPdu {
                 teid: 0x77,
                 qfi: Some(9),
+                not_understood: false,
+                sequence: None,
                 payload: &[0x45, 0, 0, 20]
             })
         );
@@ -280,12 +320,31 @@ mod tests {
             Some(GPdu {
                 teid: 5,
                 qfi: None,
+                not_understood: false,
+                sequence: None,
                 payload: &[0x45, 0]
             })
         );
         assert_eq!(parse_g_pdu(&end_marker(5)), None);
         assert_eq!(parse_g_pdu(&pdu[..10]), None, "truncated");
         assert_eq!(end_marker(0x1234), [0x30, 0xfe, 0, 0, 0, 0, 0x12, 0x34]);
+    }
+
+    #[test]
+    fn extension_headers_not_understood() {
+        // A G-PDU with an extension header of type 0x81 (comprehension
+        // required) before nothing else.
+        let pdu = [0x36, 0xff, 0, 10, 0, 0, 0, 7, 0, 3, 0, 0x81, 1, 0, 0, 0, 0x45, 0];
+        let parsed = parse_g_pdu(&pdu).unwrap();
+        assert!(parsed.not_understood);
+        assert_eq!(parsed.sequence, Some(3));
+        // Type 0x01 need not be understood.
+        let pdu = [0x34, 0xff, 0, 10, 0, 0, 0, 7, 0, 3, 0, 0x01, 1, 0, 0, 0, 0x45, 0];
+        assert!(!parse_g_pdu(&pdu).unwrap().not_understood);
+        assert_eq!(
+            supported_extension_headers_notification(3),
+            [0x32, 31, 0, 7, 0, 0, 0, 0, 0, 3, 0, 0, 141, 1, 0x85]
+        );
     }
 
     #[test]

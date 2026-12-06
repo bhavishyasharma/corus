@@ -11,13 +11,18 @@
 //!   header (§7.3.1, §4.4.2.4), at most [`ERROR_INDICATIONS_PER_SECOND`].
 //! - An Error Indication from a gNB: an [`Event`] for the N4 side, which
 //!   reports it to the SMF (TS 29.244 §5.2.2.3).
+//! - A G-PDU with an extension header it must understand and does not: a
+//!   Supported Extension Headers Notification (§7.2.3).
+//! - A G-PDU on an uplink tunnel that reached userspace whole (the kernel
+//!   reassembled its fragments): the inner packet, for userspace to send
+//!   to N6.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use corus_gtpu::Signalling;
-use corus_upf_common::{DownlinkRule, GTPU_PORT, be_key};
+use corus_upf_common::{ACTION_FORWARD, DownlinkRule, GTPU_PORT, UplinkRule, be_key};
 
 use crate::datapath::Event;
 
@@ -32,6 +37,12 @@ pub enum Received {
     Send(Vec<u8>, SocketAddr),
     /// Hand this to the N4 side.
     Event(Event),
+    /// Send this uplink IP packet from the UE `ue` (as [`be_key`] makes
+    /// it) to N6.
+    Forward {
+        ue: u32,
+        packet: Vec<u8>,
+    },
     Nothing,
 }
 
@@ -56,7 +67,14 @@ impl N3 {
     /// What to do with `message` from `from`. `relay` gives the target
     /// tunnel of an indirect data forwarding TEID (keyed as
     /// [`be_key`] makes it).
-    pub fn receive(&self, message: &[u8], from: SocketAddr, relay: impl Fn(u32) -> Option<DownlinkRule>) -> Received {
+    /// `uplink` gives the uplink rule of a TEID.
+    pub fn receive(
+        &self,
+        message: &[u8],
+        from: SocketAddr,
+        relay: impl Fn(u32) -> Option<DownlinkRule>,
+        uplink: impl Fn(u32) -> Option<UplinkRule>,
+    ) -> Received {
         let target = |rule: &DownlinkRule| {
             (
                 u32::from_be_bytes(rule.teid.to_ne_bytes()),
@@ -64,7 +82,36 @@ impl N3 {
             )
         };
         if let Some(pdu) = corus_gtpu::parse_g_pdu(message) {
-            if let Some(rule) = relay(be_key(pdu.teid.to_be_bytes())) {
+            if pdu.not_understood {
+                return Received::Send(
+                    corus_gtpu::supported_extension_headers_notification(pdu.sequence.unwrap_or(0)),
+                    from,
+                );
+            }
+            let key = be_key(pdu.teid.to_be_bytes());
+            if let Some(rule) = uplink(key) {
+                if rule.action != ACTION_FORWARD {
+                    // A tunnel that drops, or relays (handled below).
+                    if relay(key).is_none() {
+                        return Received::Nothing;
+                    }
+                } else {
+                    // As the XDP program would: IPv4 from the UE.
+                    let source = pdu
+                        .payload
+                        .get(12..16)
+                        .map(|a| u32::from_ne_bytes(a.try_into().expect("4")));
+                    let ipv4 = pdu.payload.first().is_some_and(|v| v >> 4 == 4);
+                    return match source {
+                        Some(ue) if ipv4 && (rule.ue_ipv4 == 0 || ue == rule.ue_ipv4) => Received::Forward {
+                            ue,
+                            packet: pdu.payload.to_vec(),
+                        },
+                        _ => Received::Nothing,
+                    };
+                }
+            }
+            if let Some(rule) = relay(key) {
                 let (teid, to) = target(&rule);
                 let out = corus_gtpu::downlink_g_pdu(teid, pdu.qfi.unwrap_or(rule.qfi), pdu.payload);
                 return Received::Send(out, to);
@@ -129,7 +176,7 @@ mod tests {
         let n3 = N3::new(N3_ADDRESS);
         let request = [0x32, 1, 0, 4, 0, 0, 0, 0, 0, 9, 0, 0];
         assert_eq!(
-            n3.receive(&request, gnb(40000), |_| None),
+            n3.receive(&request, gnb(40000), |_| None, |_| None),
             Received::Send(corus_gtpu::echo_response(9), gnb(40000))
         );
     }
@@ -139,14 +186,14 @@ mod tests {
         let n3 = N3::new(N3_ADDRESS);
         let pdu = corus_gtpu::downlink_g_pdu(0x77, 1, &[0x45, 0, 0, 20]);
         assert_eq!(
-            n3.receive(&pdu, gnb(40000), |_| None),
+            n3.receive(&pdu, gnb(40000), |_| None, |_| None),
             Received::Send(corus_gtpu::error_indication(0x77, N3_ADDRESS, 40000), gnb(GTPU_PORT))
         );
         // Rate limited.
         for _ in 1..ERROR_INDICATIONS_PER_SECOND {
-            assert_ne!(n3.receive(&pdu, gnb(40000), |_| None), Received::Nothing);
+            assert_ne!(n3.receive(&pdu, gnb(40000), |_| None, |_| None), Received::Nothing);
         }
-        assert_eq!(n3.receive(&pdu, gnb(40000), |_| None), Received::Nothing);
+        assert_eq!(n3.receive(&pdu, gnb(40000), |_| None, |_| None), Received::Nothing);
     }
 
     #[test]
@@ -154,8 +201,43 @@ mod tests {
         let n3 = N3::new(N3_ADDRESS);
         let ei = corus_gtpu::error_indication(0x55, GNB, 2152);
         assert_eq!(
-            n3.receive(&ei, gnb(GTPU_PORT), |_| None),
+            n3.receive(&ei, gnb(GTPU_PORT), |_| None, |_| None),
             Received::Event(Event::ErrorIndication { teid: 0x55, gnb: GNB })
+        );
+    }
+
+    #[test]
+    fn whole_g_pdus_and_unknown_extension_headers() {
+        let n3 = N3::new(N3_ADDRESS);
+        let ue = Ipv4Addr::new(10, 45, 0, 2);
+        let rule = UplinkRule {
+            ue_ipv4: be_key(ue.octets()),
+            action: ACTION_FORWARD,
+            qfi: 1,
+            flows: 0,
+            _pad: 0,
+        };
+        let uplink = |k| (k == be_key(0x10u32.to_be_bytes())).then_some(rule);
+        let mut inner = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
+        inner.extend_from_slice(&ue.octets());
+        inner.extend_from_slice(&[10, 201, 0, 2]);
+        let pdu = corus_gtpu::downlink_g_pdu(0x10, 1, &inner);
+        assert_eq!(
+            n3.receive(&pdu, gnb(GTPU_PORT), |_| None, uplink),
+            Received::Forward {
+                ue: be_key(ue.octets()),
+                packet: inner.clone()
+            }
+        );
+        // Spoofed: not from the UE.
+        inner[12] = 99;
+        let pdu = corus_gtpu::downlink_g_pdu(0x10, 1, &inner);
+        assert_eq!(n3.receive(&pdu, gnb(GTPU_PORT), |_| None, uplink), Received::Nothing);
+        // An extension header of type 0x81, which must be understood.
+        let pdu = [0x36, 0xff, 0, 10, 0, 0, 0, 0x10, 0, 3, 0, 0x81, 1, 0, 0, 0, 0x45, 0];
+        assert_eq!(
+            n3.receive(&pdu, gnb(40000), |_| None, uplink),
+            Received::Send(corus_gtpu::supported_extension_headers_notification(3), gnb(40000))
         );
     }
 
@@ -167,7 +249,7 @@ mod tests {
             action: ACTION_FORWARD,
             qfi: 5,
             flows: 0,
-            _pad: 0,
+            tos: 0,
             teid: be_key(0x99u32.to_be_bytes()),
             gnb_ipv4: be_key(target.octets()),
             n3_ipv4: be_key(N3_ADDRESS.octets()),
@@ -179,15 +261,15 @@ mod tests {
         let to = SocketAddr::from((target, GTPU_PORT));
         let pdu = corus_gtpu::downlink_g_pdu(0x10, 7, &[0x45, 0, 0, 20]);
         assert_eq!(
-            n3.receive(&pdu, gnb(GTPU_PORT), relay),
+            n3.receive(&pdu, gnb(GTPU_PORT), relay, |_| None),
             Received::Send(corus_gtpu::downlink_g_pdu(0x99, 7, &[0x45, 0, 0, 20]), to)
         );
         assert_eq!(
-            n3.receive(&corus_gtpu::end_marker(0x10), gnb(GTPU_PORT), relay),
+            n3.receive(&corus_gtpu::end_marker(0x10), gnb(GTPU_PORT), relay, |_| None),
             Received::Send(corus_gtpu::end_marker(0x99), to)
         );
         assert_eq!(
-            n3.receive(&corus_gtpu::end_marker(0x11), gnb(GTPU_PORT), relay),
+            n3.receive(&corus_gtpu::end_marker(0x11), gnb(GTPU_PORT), relay, |_| None),
             Received::Nothing
         );
     }

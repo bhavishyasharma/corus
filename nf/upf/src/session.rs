@@ -9,11 +9,12 @@
 //! - a QER whose QFI goes into the downlink PDU session container;
 //! - for the QoS flows of PCC rules: PDRs with SDF filters (TS 29.244
 //!   §5.2.1A.2A) and a QER of their own with the flow's QFI and MBR.
-//!   Downlink packets that match a filter get the flow's QFI (see
-//!   `corus_upf_common::FlowKey` for how the datapath matches: the most
-//!   specific filter wins, not the PDR precedence), and each flow is held
-//!   to its MBR in both directions, uplink by the QFI the gNB marks. A GBR
-//!   is accepted but not guaranteed: XDP has no scheduler;
+//!   Downlink packets that match a filter get the flow's QFI (of the
+//!   filters a packet matches, the PDR with the lowest precedence wins);
+//!   uplink packets marked with a flow's QFI must match its uplink filters.
+//!   Each flow is held to its MBR in both directions, uplink by the QFI
+//!   the gNB marks; a GBR flow is not held to the Session-AMBR. A GBR is
+//!   not guaranteed: XDP has no scheduler;
 //! - during a handover, a PDR from Access with an F-TEID and a FAR that
 //!   forwards to Access with an outer header: indirect data forwarding,
 //!   relayed in userspace. A FAR update with SNDEM sends an End Marker
@@ -36,8 +37,8 @@ use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_RELAY, Bucket, DownlinkRule, FlowKey, FlowPolicerKey, Policer,
-    UplinkRule, Usage, be_key, be_port,
+    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_RELAY, Bucket, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue,
+    Policer, UplinkRule, Usage, be_key, be_port,
 };
 
 use crate::datapath::Datapath;
@@ -55,6 +56,8 @@ struct Pdr {
     sdf: Vec<FlowDescription>,
     qer_ids: Vec<u32>,
     urr_ids: Vec<u32>,
+    /// Its Outer Header Removal description (§8.2.64), if any.
+    outer_header_removal: Option<u8>,
 }
 
 /// A PDI's match fields.
@@ -74,6 +77,8 @@ struct Qer {
     /// Gate Status (TS 29.244 §8.2.7): closed gates drop.
     ul_closed: bool,
     dl_closed: bool,
+    /// The GBR (uplink, downlink, kbit/s) of a GBR QoS flow.
+    gbr: Option<(u64, u64)>,
 }
 
 fn parse_qer(ie: &Ie) -> Result<(u32, Qer), Reject> {
@@ -91,6 +96,10 @@ fn update_qer(qer: &mut Qer, ie: &Ie) -> Result<(), Reject> {
     }
     if let Some(mbr) = ie.child(t::MBR) {
         qer.mbr = Some(ies::read_mbr(mbr)?);
+    }
+    // Laid out as an MBR.
+    if let Some(gbr) = ie.child(t::GBR) {
+        qer.gbr = Some(ies::read_mbr(gbr)?);
     }
     if let Some(gate) = ie.child(t::GATE_STATUS) {
         let o = *gate
@@ -110,6 +119,17 @@ struct Far {
     /// The destination interface of its forwarding parameters.
     destination: Option<u8>,
     outer_header: Option<OuterHeaderCreation>,
+    /// The outer header's ToS: its Transport Level Marking (§8.2.12).
+    tos: u8,
+}
+
+/// The ToS of a Transport Level Marking (TS 29.244 §8.2.12): the value
+/// under its mask.
+fn read_tos(ie: &Ie) -> Result<u8, Reject> {
+    match ie.octets() {
+        Some([value, mask, ..]) => Ok(value & mask),
+        _ => Err(Reject::new(cause::MANDATORY_IE_INCORRECT)),
+    }
 }
 
 /// PFCPSMReq-Flags (TS 29.244 §8.2.59): send End Marker packets (in
@@ -126,6 +146,49 @@ struct Modified {
     end_markers: Vec<OuterHeaderCreation>,
     /// The final Usage Reports of removed URRs.
     removed_reports: Vec<Ie>,
+}
+
+/// The Outer Header Removal description of a Create or Update PDR.
+fn read_ohr(ie: &Ie) -> Result<Option<u8>, Reject> {
+    Ok(match ie.child(t::OUTER_HEADER_REMOVAL) {
+        Some(o) => Some(
+            *o.octets()
+                .and_then(|o| o.first())
+                .ok_or(Reject::new(cause::MANDATORY_IE_INCORRECT))?,
+        ),
+        None => None,
+    })
+}
+
+/// Whether the datapath can do what the rules ask of headers (TS 29.244
+/// §5.2.1): it removes GTP-U/UDP/IPv4 from what comes from Access, and
+/// removes nothing else. A PDR from Access whose FAR forwards to the core
+/// must say so (Outer Header Removal GTP-U/UDP/IPv4, or GTP-U/UDP/IP).
+fn check_headers(session: &Session) -> Result<(), Reject> {
+    use ies::outer_header_removal as ohr;
+    for (id, pdr) in &session.pdrs {
+        let failed = Reject::failed(RULE_PDR, u32::from(*id));
+        let to_core = pdr
+            .far_id
+            .and_then(|f| session.fars.get(&f))
+            .is_some_and(|f| f.action & apply_action::FORW != 0 && f.destination != Some(interface::ACCESS));
+        match (pdr.source_interface, pdr.outer_header_removal) {
+            (_, Some(ohr::GTPU_UDP_IPV4 | ohr::GTPU_UDP_IP)) if pdr.source_interface == interface::ACCESS => {}
+            (interface::ACCESS, None) if to_core && pdr.teid.is_some() => {
+                tracing::warn!(
+                    pdr = id,
+                    "forwarding G-PDUs to the core with their GTP-U header is not supported"
+                );
+                return Err(failed);
+            }
+            (_, None) => {}
+            (_, Some(other)) => {
+                tracing::warn!(pdr = id, ohr = other, "outer header removal not supported");
+                return Err(failed);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The rule IDs of type `ty` (QER or URR IDs) in a Create or Update PDR.
@@ -168,7 +231,9 @@ struct Session {
     qfi: u8,
     /// QoS flow rules installed, to remove when they change.
     /// With their QFIs, for reporting a held packet's.
-    flow_keys: HashMap<FlowKey, u8>,
+    flow_keys: HashMap<FlowKey, FlowValue>,
+    /// Uplink QoS flow keys installed.
+    ul_flow_keys: Vec<FlowKey>,
     flow_policers: Vec<FlowPolicerKey>,
     /// Rules installed, to remove when they change.
     uplink: Vec<u32>,
@@ -195,8 +260,9 @@ struct Session {
     urrs: BTreeMap<u32, Urr>,
     /// The UE whose traffic the datapath counts for the URRs.
     usage_key: Option<u32>,
-    /// Downlink traffic sent from userspace (held packets), which the
-    /// datapath's counts do not include.
+    /// Traffic sent from userspace (held packets, downlink packets too long
+    /// for N3, reassembled uplink ones), which the datapath's counts do not
+    /// include.
     sent_held: Usage,
     /// The QER's MBR (uplink, downlink) in kbit/s: the session's AMBR.
     mbr: Option<(u64, u64)>,
@@ -526,6 +592,7 @@ impl Sessions {
             session_qer: None,
             qfi: 0,
             flow_keys: HashMap::new(),
+            ul_flow_keys: Vec::new(),
             bar: None,
             buffer_until: None,
             report_at: None,
@@ -569,6 +636,7 @@ impl Sessions {
             }
             // A FAR that asks to notify the CP function arms a report.
             session.report_armed = session.fars.values().any(|f| f.action & apply_action::NOCP != 0);
+            check_headers(&session)?;
             derive_qos(&mut session);
             Ok(())
         })();
@@ -772,6 +840,9 @@ impl Sessions {
             if let Some(far) = ie.child(t::FAR_ID) {
                 pdr.far_id = Some(ies::read_uint(far)? as u32);
             }
+            if let Some(ohr) = read_ohr(ie)? {
+                pdr.outer_header_removal = Some(ohr);
+            }
             if let Some(p) = ie.child(t::PRECEDENCE) {
                 pdr.precedence = ies::read_uint(p)? as u32;
             }
@@ -798,6 +869,9 @@ impl Sessions {
                 far.action = ies::read_apply_action(action)?;
             }
             if let Some(parameters) = ie.child(t::UPDATE_FORWARDING_PARAMETERS) {
+                if let Some(m) = parameters.child(t::TRANSPORT_LEVEL_MARKING) {
+                    far.tos = read_tos(m)?;
+                }
                 if let Some(d) = parameters
                     .child(t::DESTINATION_INTERFACE)
                     .and_then(|d| d.octets())
@@ -897,6 +971,7 @@ impl Sessions {
             session.report_armed = true;
             session.buffer_until = None;
         }
+        check_headers(session)?;
         Ok(Modified {
             chosen,
             updated,
@@ -983,6 +1058,7 @@ impl Sessions {
         let policer = Policer {
             uplink: Bucket::for_rate(uplink_kbps.saturating_mul(1000)),
             downlink: Bucket::for_rate(downlink_kbps.saturating_mul(1000)),
+            gbr: 0,
         };
         match self.datapath.set_policer(key, Some(policer)) {
             Ok(()) => session.policed = Some(key),
@@ -1278,6 +1354,7 @@ impl Sessions {
                 sdf: pdi.sdf,
                 qer_ids: ids(ie, t::QER_ID)?,
                 urr_ids: ids(ie, t::URR_ID)?,
+                outer_header_removal: read_ohr(ie)?,
             },
         ))
     }
@@ -1290,7 +1367,12 @@ impl Sessions {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let s = sessions.values_mut().find(|s| s.downlink.contains(&ue_ipv4))?;
-        if let Some(rule) = s.forwarding {
+        // Forwarding again by now, or too long for the datapath to send:
+        // sent from here, with its flow's QFI.
+        if let Some(mut rule) = s.forwarding {
+            if let Some(qfi) = packet_qfi(s, ue_ipv4, &packet) {
+                rule.qfi = qfi;
+            }
             send_held(&*self.datapath, s, &rule, &packet);
             return None;
         }
@@ -1362,6 +1444,15 @@ impl Sessions {
         }
     }
 
+    /// Userspace sent an uplink packet from `ue`: counted for usage.
+    pub fn sent_uplink(&self, ue: u32, octets: u64) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = sessions.values_mut().find(|s| s.usage_key == Some(ue)) {
+            s.sent_held.uplink_octets += octets;
+            s.sent_held.uplink_packets += 1;
+        }
+    }
+
     /// The sessions with a FAR that sends to tunnel `teid` at `gnb`: where
     /// to report an Error Indication from that gNB (the SMF, and its SEID).
     pub fn sending_to(&self, teid: u32, gnb: Ipv4Addr) -> Vec<(SocketAddr, u64)> {
@@ -1428,13 +1519,15 @@ impl Sessions {
                     let rule = UplinkRule {
                         ue_ipv4: 0,
                         action: ACTION_RELAY,
-                        _pad: [0; 3],
+                        qfi: 0,
+                        flows: 0,
+                        _pad: 0,
                     };
                     let target = DownlinkRule {
                         action: ACTION_FORWARD,
                         qfi: session.qfi,
                         flows: 0,
-                        _pad: 0,
+                        tos: far.map_or(0, |f| f.tos),
                         teid: be_key(outer.teid.to_be_bytes()),
                         gnb_ipv4: be_key(outer.ipv4.octets()),
                         n3_ipv4: be_key(self.n3.octets()),
@@ -1457,7 +1550,9 @@ impl Sessions {
                     let rule = UplinkRule {
                         ue_ipv4: ue.map_or(0, |a| be_key(a.octets())),
                         action: if forward { ACTION_FORWARD } else { ACTION_DROP },
-                        _pad: [0; 3],
+                        qfi: session.qfi,
+                        flows: u8::from(!session.ul_flow_keys.is_empty()),
+                        _pad: 0,
                     };
                     if let Err(e) = self.datapath.set_uplink(key, rule) {
                         tracing::warn!(error = %e, "installing an uplink rule failed");
@@ -1477,7 +1572,7 @@ impl Sessions {
                         },
                         qfi: session.qfi,
                         flows,
-                        _pad: 0,
+                        tos: far.map_or(0, |f| f.tos),
                         teid: outer.map_or(0, |o| be_key(o.teid.to_be_bytes())),
                         gnb_ipv4: outer.map_or(0, |o| be_key(o.ipv4.octets())),
                         n3_ipv4: be_key(self.n3.octets()),
@@ -1537,7 +1632,8 @@ impl Sessions {
             .values()
             .find(|p| p.source_interface == interface::CORE && p.sdf.is_empty())
             .and_then(|p| p.ue_ipv4);
-        let mut keys: HashMap<FlowKey, (u32, u8)> = HashMap::new();
+        let mut keys: HashMap<FlowKey, FlowValue> = HashMap::new();
+        let mut ul_keys: HashMap<FlowKey, FlowValue> = HashMap::new();
         let mut policers: HashMap<FlowPolicerKey, Policer> = HashMap::new();
         if let Some(ue) = ue {
             let ue = be_key(ue.octets());
@@ -1550,24 +1646,35 @@ impl Sessions {
                 let Some((qfi, qer)) = flow_qer.and_then(|q| Some((q.qfi?, q))) else {
                     continue;
                 };
-                if pdr.source_interface == interface::CORE {
-                    for f in &pdr.sdf {
-                        let key = FlowKey {
-                            ue,
-                            remote: f.remote.map_or(0, |(a, _)| be_key(a.octets())),
-                            port: f.remote_ports.map_or(0, |(p, _)| be_port(p)),
-                            proto: f.protocol.unwrap_or(0),
-                            _pad: 0,
-                        };
-                        let e = keys.entry(key).or_insert((pdr.precedence, qfi));
-                        if pdr.precedence < e.0 {
-                            *e = (pdr.precedence, qfi);
-                        }
+                // Downlink filters match the source, uplink ones the
+                // destination: the remote end either way.
+                let keys = if pdr.source_interface == interface::CORE {
+                    &mut keys
+                } else {
+                    &mut ul_keys
+                };
+                for f in &pdr.sdf {
+                    let key = FlowKey {
+                        ue,
+                        remote: f.remote.map_or(0, |(a, _)| be_key(a.octets())),
+                        port: f.remote_ports.map_or(0, |(p, _)| be_port(p)),
+                        proto: f.protocol.unwrap_or(0),
+                        _pad: 0,
+                    };
+                    let value = FlowValue {
+                        qfi,
+                        _pad: [0; 3],
+                        precedence: pdr.precedence,
+                    };
+                    let e = keys.entry(key).or_insert(value);
+                    if pdr.precedence < e.precedence {
+                        *e = value;
                     }
                 }
-                // The flow's MBR, and its gates: a closed one lets nothing
-                // through.
-                if qer.mbr.is_some() || qer.ul_closed || qer.dl_closed {
+                // The flow's MBR, its gates (a closed one lets nothing
+                // through), and whether it is GBR, which the AMBR leaves
+                // alone.
+                if qer.mbr.is_some() || qer.ul_closed || qer.dl_closed || qer.gbr.is_some() {
                     let bucket = |closed: bool, kbps: Option<u64>| match (closed, kbps) {
                         (true, _) => Bucket::closed(),
                         (false, Some(k)) => Bucket::for_rate(k.saturating_mul(1000)),
@@ -1578,6 +1685,7 @@ impl Sessions {
                         Policer {
                             uplink: bucket(qer.ul_closed, qer.mbr.map(|m| m.0)),
                             downlink: bucket(qer.dl_closed, qer.mbr.map(|m| m.1)),
+                            gbr: u64::from(qer.gbr.is_some()),
                         },
                     );
                 }
@@ -1586,9 +1694,17 @@ impl Sessions {
         for gone in session.flow_keys.keys().filter(|k| !keys.contains_key(k)) {
             let _ = self.datapath.set_flow(*gone, None);
         }
-        for (key, (_, qfi)) in &keys {
-            if let Err(e) = self.datapath.set_flow(*key, Some(*qfi)) {
+        for (key, value) in &keys {
+            if let Err(e) = self.datapath.set_flow(*key, Some(*value)) {
                 tracing::warn!(error = %e, "installing a QoS flow failed");
+            }
+        }
+        for gone in session.ul_flow_keys.iter().filter(|k| !ul_keys.contains_key(k)) {
+            let _ = self.datapath.set_ul_flow(*gone, None);
+        }
+        for (key, value) in &ul_keys {
+            if let Err(e) = self.datapath.set_ul_flow(*key, Some(*value)) {
+                tracing::warn!(error = %e, "installing an uplink QoS flow failed");
             }
         }
         for gone in session.flow_policers.iter().filter(|k| !policers.contains_key(k)) {
@@ -1603,7 +1719,8 @@ impl Sessions {
         if changed {
             tracing::info!(filters = keys.len(), policed = policers.len(), "QoS flows installed");
         }
-        session.flow_keys = keys.into_iter().map(|(k, (_, qfi))| (k, qfi)).collect();
+        session.flow_keys = keys;
+        session.ul_flow_keys = ul_keys.into_keys().collect();
         session.flow_policers = policers.into_keys().collect();
     }
 }
@@ -1636,7 +1753,9 @@ fn packet_qfi(s: &Session, ue: u32, packet: &[u8]) -> Option<u8> {
     };
     FlowKey::lookups(ue, remote, proto, port)
         .iter()
-        .find_map(|k| s.flow_keys.get(k).copied())
+        .filter_map(|k| s.flow_keys.get(k))
+        .min_by_key(|v| v.precedence)
+        .map(|v| v.qfi)
         .or((s.qfi != 0).then_some(s.qfi))
 }
 
@@ -1765,12 +1884,18 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
         .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
         .map(OuterHeaderCreation::from_ie)
         .transpose()?;
+    let tos = parameters
+        .and_then(|p| p.child(t::TRANSPORT_LEVEL_MARKING))
+        .map(read_tos)
+        .transpose()?
+        .unwrap_or(0);
     Ok((
         id,
         Far {
             action,
             destination,
             outer_header,
+            tos,
         },
     ))
 }

@@ -1135,6 +1135,7 @@ dependencies = [
  "rtnetlink",
  "serde",
  "serde_json",
+ "socket2",
  "thiserror",
  "tokio",
  "toml",

@@ -34,6 +34,7 @@ if-addrs = "0.15.0"
 aya = "0.16.0"
 futures-util = "0.3.34"
 rtnetlink = "0.24.0"
+socket2 = { version = "0.6.5", features = ["all"] }
 
 [dev-dependencies]
 corus-smf = { path = "../smf" }
