@@ -15,10 +15,13 @@
 //!   Each flow is held to its MBR in both directions, uplink by the QFI
 //!   the gNB marks; a GBR flow is not held to the Session-AMBR. A GBR is
 //!   not guaranteed: XDP has no scheduler;
-//! - during a handover, a PDR from Access with an F-TEID and a FAR that
-//!   forwards to Access with an outer header: indirect data forwarding,
-//!   relayed in userspace. A FAR update with SNDEM sends an End Marker
-//!   down the tunnel the downlink leaves (TS 29.244 §5.2.2.2.1A).
+//! - tunnels: a PDR on an F-TEID whose FAR forwards with an outer header,
+//!   whose G-PDUs the datapath re-encapsulates: uplink to a PSA over N9,
+//!   downlink from a PSA to the gNB (an intermediate UPF), or to a target
+//!   gNB during a handover (indirect data forwarding); an uplink
+//!   classifier's flow PDRs send their packets out locally or on to the
+//!   remote PSA. A FAR update with SNDEM sends an End Marker down the
+//!   tunnel the downlink leaves (TS 29.244 §5.2.2.2.1A).
 //!
 //! Rules are created, updated (PDRs, FARs, QERs, URRs) and removed by
 //! Session Modification; a modification that fails changes nothing. QER
@@ -37,8 +40,8 @@ use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_RELAY, Bucket, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue,
-    Policer, UplinkRule, Usage, be_key, be_port,
+    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
+    FlowValue, Policer, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_port,
 };
 
 use crate::datapath::Datapath;
@@ -182,19 +185,26 @@ fn read_ohr(ie: &Ie) -> Result<Option<u8>, Reject> {
 /// must say so (Outer Header Removal GTP-U/UDP/IPv4, or GTP-U/UDP/IP).
 fn check_headers(session: &Session) -> Result<(), Reject> {
     use ies::outer_header_removal as ohr;
+    let mut tunnels: HashMap<u32, OuterHeaderCreation> = HashMap::new();
     for (id, pdr) in &session.pdrs {
         let failed = Reject::failed(RULE_PDR, u32::from(*id));
-        let to_core = pdr
-            .far_id
-            .and_then(|f| session.fars.get(&f))
-            .is_some_and(|f| f.action & apply_action::FORW != 0 && f.destination != Some(interface::ACCESS));
+        let far = pdr.far_id.and_then(|f| session.fars.get(&f));
+        let forwarding = far.is_some_and(|f| f.action & apply_action::FORW != 0);
+        let to_core = forwarding && far.is_some_and(|f| f.destination != Some(interface::ACCESS));
+        let tunnel = far.filter(|_| forwarding).and_then(|f| f.outer_header);
         match (pdr.source_interface, pdr.outer_header_removal) {
-            (_, Some(ohr::GTPU_UDP_IPV4 | ohr::GTPU_UDP_IP)) if pdr.source_interface == interface::ACCESS => {}
-            (interface::ACCESS, None) if to_core && pdr.teid.is_some() => {
+            // G-PDUs on a TEID of this UPF, from a gNB or a PSA (N9).
+            (interface::ACCESS | interface::CORE, Some(ohr::GTPU_UDP_IPV4 | ohr::GTPU_UDP_IP))
+                if pdr.teid.is_some() => {}
+            (interface::ACCESS, None) if to_core && pdr.teid.is_some() && tunnel.is_none() => {
                 tracing::warn!(
                     pdr = id,
                     "forwarding G-PDUs to the core with their GTP-U header is not supported"
                 );
+                return Err(failed);
+            }
+            (interface::CORE, None) if forwarding && pdr.teid.is_some() => {
+                tracing::warn!(pdr = id, "G-PDUs from the core must have their GTP-U header removed");
                 return Err(failed);
             }
             (_, None) => {}
@@ -202,6 +212,14 @@ fn check_headers(session: &Session) -> Result<(), Reject> {
                 tracing::warn!(pdr = id, ohr = other, "outer header removal not supported");
                 return Err(failed);
             }
+        }
+        // One tunnel per TEID: an uplink classifier with one remote PSA.
+        if let (Some(teid), Some(t)) = (pdr.teid, tunnel)
+            && pdr.source_interface == interface::ACCESS
+            && tunnels.insert(teid, t).is_some_and(|old| old != t)
+        {
+            tracing::warn!(pdr = id, "a second tunnel from one TEID is not supported");
+            return Err(failed);
         }
     }
     Ok(())
@@ -1836,56 +1854,57 @@ impl Sessions {
             // Buffering (a UE in CM-IDLE): the datapath hands downlink
             // packets to userspace, which holds them.
             let buffer = !forward && !closed && far.is_some_and(|f| f.action & apply_action::BUFF != 0);
-            let relay = far
-                .filter(|f| forward && f.destination == Some(interface::ACCESS))
-                .and_then(|f| f.outer_header);
             match (pdr.source_interface, pdr.teid, pdr.ue_ipv4) {
-                // Indirect data forwarding: from one gNB's tunnel to another.
-                (interface::ACCESS, Some(teid), _) if relay.is_some() => {
+                // G-PDUs on a TEID of this UPF: out to N6 (uplink), or on in
+                // another tunnel, the one its FAR's outer header names (to a
+                // PSA over N9, from a PSA to the gNB, or to a target gNB
+                // in a handover), or a branch's (an uplink classifier).
+                (src @ (interface::ACCESS | interface::CORE), Some(teid), ue) => {
                     let key = be_key(teid.to_be_bytes());
-                    let outer = relay.expect("checked");
-                    let rule = UplinkRule {
-                        ue_ipv4: 0,
-                        action: ACTION_RELAY,
-                        qfi: 0,
-                        flows: 0,
-                        _pad: 0,
+                    let own = far.filter(|f| forward && f.outer_header.is_some());
+                    let target = own.or_else(|| {
+                        (src == interface::ACCESS)
+                            .then(|| branch_tunnel(session, teid))
+                            .flatten()
+                    });
+                    let toward_ue =
+                        src == interface::CORE || own.is_some_and(|f| f.destination == Some(interface::ACCESS));
+                    let action = match (forward, own.is_some(), src) {
+                        (false, _, _) => ACTION_DROP,
+                        (true, true, _) => ACTION_TUNNEL,
+                        (true, false, interface::ACCESS) => ACTION_FORWARD,
+                        (true, false, _) => ACTION_DROP,
                     };
-                    let target = DownlinkRule {
-                        action: ACTION_FORWARD,
-                        qfi: session.qfi,
-                        flows: 0,
-                        tos: far.map_or(0, |f| f.tos),
-                        teid: be_key(outer.teid.to_be_bytes()),
-                        gnb_ipv4: be_key(outer.ipv4.octets()),
-                        n3_ipv4: be_key(self.n3.octets()),
-                        ifindex: 0,
-                        dmac: [0; 6],
-                        smac: [0; 6],
-                    };
-                    if let Err(e) = self
-                        .datapath
-                        .set_uplink(key, rule)
-                        .and_then(|()| self.datapath.set_relay(key, Some(target)))
-                    {
-                        tracing::warn!(error = %e, "installing a relay failed");
-                    }
-                    uplink.push(key);
-                    relays.push(key);
-                }
-                (interface::ACCESS, Some(teid), ue) => {
-                    let key = be_key(teid.to_be_bytes());
                     let rule = UplinkRule {
                         ue_ipv4: ue.map_or(0, |a| be_key(a.octets())),
-                        action: if forward { ACTION_FORWARD } else { ACTION_DROP },
+                        action,
                         qfi: session.qfi,
-                        flows: u8::from(!session.ul_flow_keys.is_empty()),
-                        _pad: 0,
+                        flows: u8::from(src == interface::ACCESS && !session.ul_flow_keys.is_empty()),
+                        toward_ue: u8::from(toward_ue),
                     };
                     if let Err(e) = self.datapath.set_uplink(key, rule) {
                         tracing::warn!(error = %e, "installing an uplink rule failed");
                     }
                     uplink.push(key);
+                    if let Some(f) = target {
+                        let outer = f.outer_header.expect("a tunnel");
+                        let tunnel = DownlinkRule {
+                            action: ACTION_FORWARD,
+                            qfi: session.qfi,
+                            flows: 0,
+                            tos: f.tos,
+                            teid: be_key(outer.teid.to_be_bytes()),
+                            gnb_ipv4: be_key(outer.ipv4.octets()),
+                            n3_ipv4: be_key(self.n3.octets()),
+                            ifindex: 0,
+                            dmac: [0; 6],
+                            smac: [0; 6],
+                        };
+                        if let Err(e) = self.datapath.set_relay(key, Some(tunnel)) {
+                            tracing::warn!(error = %e, "installing a tunnel failed");
+                        }
+                        relays.push(key);
+                    }
                 }
                 (interface::CORE, _, Some(ue)) => {
                     let key = be_key(ue.octets());
@@ -1936,6 +1955,18 @@ impl Sessions {
     }
 }
 
+/// The FAR of a flow PDR on uplink TEID `teid` that sends its packets on
+/// in a tunnel: an uplink classifier's branch to a remote PSA, where the
+/// TEID's own traffic goes out locally.
+fn branch_tunnel(session: &Session, teid: u32) -> Option<&Far> {
+    session
+        .pdrs
+        .values()
+        .filter(|p| is_flow(p) && p.source_interface == interface::ACCESS && p.teid == Some(teid))
+        .filter_map(|p| p.far_id.and_then(|f| session.fars.get(&f)))
+        .find(|f| f.action & apply_action::FORW != 0 && f.outer_header.is_some())
+}
+
 /// The session's QER (the first of its own downlink or uplink PDRs'), and
 /// from it the default QFI and the Session-AMBR.
 fn derive_qos(session: &mut Session) {
@@ -1972,8 +2003,20 @@ impl Sessions {
                     .iter()
                     .filter(|id| Some(**id) != session.session_qer)
                     .find_map(|id| session.qers.get(id));
-                let Some((qfi, qer)) = flow_qer.and_then(|q| Some((q.qfi?, q))) else {
-                    continue;
+                let uplink = pdr.source_interface != interface::CORE;
+                // A downlink flow needs its QFI; an uplink one may be only
+                // an uplink classifier's branch, with none of its own.
+                let (qfi, qer) = match flow_qer.and_then(|q| Some((q.qfi?, q))) {
+                    Some((qfi, q)) => (qfi, Some(q)),
+                    None if uplink => (0, None),
+                    None => continue,
+                };
+                // Where an uplink flow's packets go: out to N6 here, or on
+                // in the TEID's tunnel (to a remote PSA).
+                let route = match pdr.far_id.and_then(|f| session.fars.get(&f)) {
+                    Some(f) if uplink && f.action & apply_action::FORW != 0 && f.outer_header.is_some() => ROUTE_TUNNEL,
+                    Some(f) if uplink && f.action & apply_action::FORW != 0 => ROUTE_LOCAL,
+                    _ => ROUTE_DEFAULT,
                 };
                 // Downlink filters match the source, uplink ones the
                 // destination: the remote end either way.
@@ -1994,7 +2037,8 @@ impl Sessions {
                     };
                     let value = FlowValue {
                         qfi,
-                        _pad: [0; 3],
+                        route,
+                        _pad: [0; 2],
                         precedence: pdr.precedence,
                     };
                     let e = keys.entry(key).or_insert(value);
@@ -2005,7 +2049,9 @@ impl Sessions {
                 // The flow's MBR, its gates (a closed one lets nothing
                 // through), and whether it is GBR, which the AMBR leaves
                 // alone.
-                if qer.mbr.is_some() || qer.ul_closed || qer.dl_closed || qer.gbr.is_some() {
+                if let Some(qer) = qer
+                    && (qer.mbr.is_some() || qer.ul_closed || qer.dl_closed || qer.gbr.is_some())
+                {
                     let bucket = |closed: bool, kbps: Option<u64>| match (closed, kbps) {
                         (true, _) => Bucket::closed(),
                         (false, Some(k)) => Bucket::for_rate(k.saturating_mul(1000)),

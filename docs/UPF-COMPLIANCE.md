@@ -108,7 +108,11 @@ item when it lands, with the commit.
 - [x] **F2** UE IP address allocation by the UPF (CHV4), from the
   `ipv4AddressRanges` of `upfInfo`'s DNNs (TS 28.541); UEIP advertised.
   CHV6 comes with F1.
-- [ ] **F3** N9, uplink classifier and branching point, several PSAs.
+- [x] **F3** N9 and the uplink classifier: tunnels re-encapsulated in XDP
+  (to a PSA, from a PSA to the gNB, indirect forwarding); an uplink
+  classifier routes its filters' traffic out locally or to one remote PSA.
+  N9 shares N3's interface and address. The IPv6 branching point comes with
+  F1.
 - [ ] **F4** Reflective QoS (RQI) and Paging Policy Indicator.
 - [ ] **F5** GBR enforcement, packet rate, QoS monitoring.
 - [x] **F6** Application detection: PFD Management, Application ID. PDRs

@@ -63,13 +63,18 @@ program to find the next hop's MAC address, is one of them.
   packets processed at the same moment on several CPUs may overshoot it
   slightly.
 
-- Handover: indirect data forwarding is a PDR from Access on an N3 F-TEID
-  whose FAR forwards back to Access with an outer header. Its uplink rule
-  (`ACTION_RELAY`) has the program pass the G-PDU up unchanged; userspace
-  reads it from the GTP-U socket on the N3 address and sends it, with its
-  QFI, down the target gNB's forwarding tunnel. Forwarding lasts only a
-  handover, so userspace speed is enough. A FAR update with SNDEM sends an
-  End Marker down the tunnel the downlink leaves.
+- Tunnels: a G-PDU on a TEID whose FAR forwards with an outer header
+  (`ACTION_TUNNEL`) loses its GTP-U header and gets the one of its tunnel
+  (`TUNNELS`, by TEID, with its next hop resolved as for downlink rules),
+  keeping its QFI, and is redirected out of N3: uplink to a PSA over N9
+  (an intermediate UPF), downlink from a PSA to the gNB, or to a target
+  gNB during a handover (indirect data forwarding). An uplink classifier's
+  filters (`UL_FLOWS`) route their packets out to N6 here or on in the
+  TEID's tunnel, whichever its default is not; one remote PSA per TEID.
+  N9 shares N3's interface and address. Tunnelled packets too long for N3
+  once re-encapsulated, and End Markers, are relayed by userspace. A FAR
+  update with SNDEM sends an End Marker down the tunnel the downlink
+  leaves.
 
 ## Consequences
 

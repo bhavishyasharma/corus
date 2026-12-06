@@ -279,6 +279,15 @@ pub fn error_indication(teid: u32, local: std::net::Ipv4Addr, source_port: u16) 
     out
 }
 
+/// An uplink G-PDU for `teid` (to a PSA over N9) carrying `payload`, with
+/// a PDU session container: UL PDU session information (PDU type 1) and
+/// `qfi`.
+pub fn uplink_g_pdu(teid: u32, qfi: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = downlink_g_pdu(teid, qfi, payload);
+    out[13] = 0x10;
+    out
+}
+
 /// A downlink G-PDU for `teid` carrying `payload` (an IP packet), with a PDU
 /// session container: DL PDU session information (PDU type 0) and `qfi`.
 pub fn downlink_g_pdu(teid: u32, qfi: u8, payload: &[u8]) -> Vec<u8> {

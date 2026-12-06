@@ -41,7 +41,7 @@ use aya_ebpf::maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use core::ffi::c_void;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, Bucket,
+    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, ROUTE_LOCAL, ROUTE_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, Bucket,
     CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS,
     DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, Policer, UplinkRule, Usage,
 };
@@ -55,6 +55,10 @@ static UPLINK: HashMap<u32, UplinkRule> = HashMap::with_max_entries(65_536, 0);
 
 #[map(name = "DOWNLINK")]
 static DOWNLINK: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
+
+/// The tunnels of `ACTION_TUNNEL` rules, by TEID (`TUNNEL_MAP`).
+#[map(name = "TUNNELS")]
+static TUNNELS: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
 
 /// Downlink packets for `ACTION_BUFFER` rules (`BUFFER_MAP`), and those too
 /// long for N3, for userspace. Ring buffer helpers are not GPL-only.
@@ -212,9 +216,9 @@ fn count(index: u32) {
 }
 
 /// The QoS flow of a packet in `flows`: of the keys for `ue`, `remote`,
-/// `proto` and `port` it matches, the lowest precedence's QFI.
+/// `proto` and `port` it matches, the one of the lowest precedence.
 #[inline(always)]
-fn best_flow(flows: &HashMap<FlowKey, FlowValue>, ue: u32, remote: u32, proto: u8, port: u16) -> Option<u8> {
+fn best_flow(flows: &HashMap<FlowKey, FlowValue>, ue: u32, remote: u32, proto: u8, port: u16) -> Option<FlowValue> {
     let mut best: Option<FlowValue> = None;
     for key in FlowKey::lookups(ue, remote, proto, port).iter() {
         if let Some(v) = unsafe { flows.get(key) }
@@ -223,7 +227,7 @@ fn best_flow(flows: &HashMap<FlowKey, FlowValue>, ue: u32, remote: u32, proto: u
             best = Some(*v);
         }
     }
-    best.map(|b| b.qfi)
+    best
 }
 
 /// The protocol and, for TCP, UDP and SCTP without IP options, the port at
@@ -355,11 +359,19 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     if rule.action == ACTION_RELAY {
         return Ok(XDP_PASS);
     }
-    if rule.action != ACTION_FORWARD {
+    if rule.action != ACTION_FORWARD && rule.action != ACTION_TUNNEL {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
     let rule = *rule;
+    // The inner packet's length, from the outer IPv4 header's.
+    let inner_len = (be16(ctx, ETH + 2)? as usize).saturating_sub(IPV4 + UDP + header);
+    // Into a tunnel, but too long for N3 once encapsulated anew: userspace
+    // relays it, and the kernel fragments the outer packet.
+    let mtu = config(CONFIG_N3_MTU) as usize;
+    if rule.action == ACTION_TUNNEL && mtu != 0 && OUTER + inner_len > mtu {
+        return Ok(XDP_PASS);
+    }
 
     // Keep the Ethernet header, drop the outer IPv4/UDP/GTP-U ones; then the
     // inner packet starts at a fixed offset.
@@ -368,40 +380,68 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         return Err(());
     }
     unsafe { ptr::write_unaligned(at::<[u8; ETH]>(ctx, 0)?, eth) };
-    // The inner packet must be IPv4 from the UE.
-    if byte(ctx, ETH)? >> 4 != 4 || (rule.ue_ipv4 != 0 && raw32(ctx, ETH + 12)? != rule.ue_ipv4) {
+    // The inner packet must be IPv4 from the UE (to it, for a tunnel
+    // toward the UE).
+    let toward_ue = rule.toward_ue != 0;
+    if byte(ctx, ETH)? >> 4 != 4 {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
-    let ue = raw32(ctx, ETH + 12)?;
+    let ue = raw32(ctx, if toward_ue { ETH + 16 } else { ETH + 12 })?;
+    if rule.ue_ipv4 != 0 && ue != rule.ue_ipv4 {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    // The uplink flow the packet matches: its QFI, and where it goes.
+    let flow = if rule.flows != 0 && !toward_ue {
+        let (proto, port) = proto_port(ctx, 2)?;
+        best_flow(&UL_FLOWS, ue, raw32(ctx, ETH + 16)?, proto, port)
+    } else {
+        None
+    };
     // Marked with a QFI other than the default flow's: it must be the QFI
     // of the uplink flow the packet matches (TS 23.501 §5.7.1.1).
-    if qfi != 0 && rule.qfi != 0 && qfi != rule.qfi {
-        let matched = if rule.flows != 0 {
-            let (proto, port) = proto_port(ctx, 2)?;
-            best_flow(&UL_FLOWS, ue, raw32(ctx, ETH + 16)?, proto, port)
-        } else {
-            None
-        };
-        if matched != Some(qfi) {
-            count(COUNTER_DROPPED);
-            return Ok(XDP_DROP);
-        }
+    if !toward_ue && qfi != 0 && rule.qfi != 0 && qfi != rule.qfi && flow.map(|f| f.qfi) != Some(qfi) {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
     }
     let octets = u64::from(be16(ctx, ETH + 2)?);
     let (within, gbr) = if qfi != 0 {
-        flow_policer(ue, qfi, octets, true)
+        flow_policer(ue, qfi, octets, !toward_ue)
     } else {
         (true, false)
     };
-    if !within || (!gbr && !within_rate(ue, octets, true)) {
+    if !within || (!gbr && !within_rate(ue, octets, !toward_ue)) {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
-    count(COUNTER_UPLINK);
-    // Counted for the flow the gNB marked, or the default one.
-    add_usage(ue, if qfi != 0 { qfi } else { rule.qfi }, octets, true);
-    Ok(XDP_PASS)
+    // Counted for the flow the packet was marked with, or the default one.
+    let counted_qfi = if qfi != 0 { qfi } else { rule.qfi };
+    let tunnel = match flow.map(|f| f.route) {
+        Some(ROUTE_LOCAL) => false,
+        Some(ROUTE_TUNNEL) => true,
+        _ => rule.action == ACTION_TUNNEL,
+    };
+    if !tunnel {
+        count(COUNTER_UPLINK);
+        add_usage(ue, counted_qfi, octets, true);
+        return Ok(XDP_PASS);
+    }
+    let Some(target) = (unsafe { TUNNELS.get(&teid) }) else {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    };
+    let target = *target;
+    if target.ifindex == 0 {
+        // Its next hop is not resolved yet.
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    count(if toward_ue { COUNTER_DOWNLINK } else { COUNTER_UPLINK });
+    add_usage(ue, counted_qfi, octets, !toward_ue);
+    // The QFI goes with the packet; the container says its direction.
+    let out_qfi = if qfi != 0 { qfi } else { target.qfi };
+    encapsulate(ctx, &target, out_qfi, !toward_ue, octets as usize)
 }
 
 /// Copy the IP packet after the Ethernet header to [`BUFFERED`]: the key,
@@ -466,7 +506,7 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     let mut qfi = rule.qfi;
     if rule.flows != 0 {
         let (proto, port) = proto_port(ctx, 0)?;
-        qfi = best_flow(&DL_FLOWS, ue, raw32(ctx, ETH + 12)?, proto, port).unwrap_or(qfi);
+        qfi = best_flow(&DL_FLOWS, ue, raw32(ctx, ETH + 12)?, proto, port).map_or(qfi, |f| f.qfi);
     }
     let (within, gbr) = flow_policer(ue, qfi, inner_len as u64, false);
     if !within || (!gbr && !within_rate(ue, inner_len as u64, false)) {
@@ -481,6 +521,18 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(XDP_DROP);
     }
 
+    count(COUNTER_DOWNLINK);
+    add_usage(ue, qfi, inner_len as u64, false);
+    encapsulate(ctx, &rule, qfi, false, inner_len)
+}
+
+/// Put outer IPv4/UDP/GTP-U headers, as `rule` says (the tunnel's TEID and
+/// far end, the outer source and DSCP), on the IP packet of `inner_len`
+/// octets after the Ethernet header, with a PDU session container holding
+/// `qfi` (UL PDU session information if `uplink`), and redirect it to the
+/// rule's next hop.
+#[inline(always)]
+fn encapsulate(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, inner_len: usize) -> Result<u32, ()> {
     if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(OUTER as i32)) } != 0 {
         return Err(());
     }
@@ -524,15 +576,14 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     h[gtp + 2..gtp + 4].copy_from_slice(&((8 + inner_len) as u16).to_be_bytes());
     h[gtp + 4..gtp + 8].copy_from_slice(&rule.teid.to_ne_bytes());
     h[gtp + 11] = PDU_SESSION_CONTAINER;
-    // PDU session container: one 4-octet unit, DL PDU session information
-    // (PDU type 0), the QFI, no further extension.
+    // PDU session container: one 4-octet unit, DL or UL PDU session
+    // information (PDU type 0 or 1, TS 38.415), the QFI, no further
+    // extension.
     h[gtp + 12] = 1;
-    h[gtp + 13] = 0x00;
+    h[gtp + 13] = if uplink { 0x10 } else { 0x00 };
     h[gtp + 14] = qfi & 0x3f;
     h[gtp + 15] = 0;
 
     unsafe { ptr::write_unaligned(p, h) };
-    count(COUNTER_DOWNLINK);
-    add_usage(ue, qfi, inner_len as u64, false);
     Ok(unsafe { bpf_redirect(rule.ifindex, 0) } as u32)
 }

@@ -67,6 +67,22 @@ pub const ACTION_BUFFER: u8 = 2;
 /// program passes it, still encapsulated, to userspace, which relays it to
 /// the target gNB.
 pub const ACTION_RELAY: u8 = 3;
+/// A G-PDU whose inner packet goes on in another GTP-U tunnel, the one in
+/// [`TUNNEL_MAP`] for its TEID: to a PSA over N9 (an intermediate UPF or
+/// uplink classifier), from a PSA to the gNB, or to a target gNB during a
+/// handover (indirect data forwarding).
+pub const ACTION_TUNNEL: u8 = 4;
+
+/// The tunnels of `ACTION_TUNNEL` rules, by TEID ([`DownlinkRule`]: the
+/// outer header to create and where to send it).
+pub const TUNNEL_MAP: &str = "TUNNELS";
+
+/// Where an uplink QoS flow's packets go ([`FlowValue::route`]): as the
+/// TEID's rule says, out to N6 here, or on in the TEID's tunnel (an uplink
+/// classifier's branches, TS 23.501 §5.6.4.2).
+pub const ROUTE_DEFAULT: u8 = 0;
+pub const ROUTE_LOCAL: u8 = 1;
+pub const ROUTE_TUNNEL: u8 = 2;
 
 /// Counter indexes.
 pub const COUNTER_UPLINK: u32 = 0;
@@ -92,6 +108,7 @@ impl UplinkRule {
         b[4] = self.action;
         b[5] = self.qfi;
         b[6] = self.flows;
+        b[7] = self.toward_ue;
         b
     }
 
@@ -101,7 +118,7 @@ impl UplinkRule {
             action: b[4],
             qfi: b[5],
             flows: b[6],
-            _pad: 0,
+            toward_ue: b[7],
         }
     }
 }
@@ -153,7 +170,9 @@ pub struct UplinkRule {
     pub qfi: u8,
     /// Non-zero if the UE has uplink QoS flows (`UL_FLOWS`).
     pub flows: u8,
-    pub _pad: u8,
+    /// Non-zero if the tunnel's inner packets go to the UE (from a PSA, or
+    /// forwarded during a handover): the UE is their destination.
+    pub toward_ue: u8,
 }
 
 /// Downlink: what to do with a packet to a UE arriving on N6, keyed by the
@@ -211,7 +230,7 @@ mod tests {
             action: ACTION_FORWARD,
             qfi: 1,
             flows: 1,
-            _pad: 0,
+            toward_ue: 1,
         };
         assert_eq!(UplinkRule::from_bytes(&up.to_bytes()), up);
         let down = DownlinkRule {
@@ -354,7 +373,9 @@ impl FlowKey {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowValue {
     pub qfi: u8,
-    pub _pad: [u8; 3],
+    /// For uplink flows, where the packets go (`ROUTE_*`).
+    pub route: u8,
+    pub _pad: [u8; 2],
     pub precedence: u32,
 }
 
@@ -364,6 +385,7 @@ impl FlowValue {
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
         b[0] = self.qfi;
+        b[1] = self.route;
         b[4..8].copy_from_slice(&self.precedence.to_ne_bytes());
         b
     }

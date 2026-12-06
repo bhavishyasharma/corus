@@ -113,7 +113,13 @@ impl N3 {
             }
             if let Some(rule) = relay(key) {
                 let (teid, to) = target(&rule);
-                let out = corus_gtpu::downlink_g_pdu(teid, pdu.qfi.unwrap_or(rule.qfi), pdu.payload);
+                let qfi = pdu.qfi.unwrap_or(rule.qfi);
+                // Up to a PSA, or down toward the UE.
+                let out = if uplink(key).is_some_and(|r| r.toward_ue == 0) {
+                    corus_gtpu::uplink_g_pdu(teid, qfi, pdu.payload)
+                } else {
+                    corus_gtpu::downlink_g_pdu(teid, qfi, pdu.payload)
+                };
                 return Received::Send(out, to);
             }
             if !self.error_indication_allowed() {
@@ -215,7 +221,7 @@ mod tests {
             action: ACTION_FORWARD,
             qfi: 1,
             flows: 0,
-            _pad: 0,
+            toward_ue: 0,
         };
         let uplink = |k| (k == be_key(0x10u32.to_be_bytes())).then_some(rule);
         let mut inner = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];

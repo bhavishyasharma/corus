@@ -12,7 +12,7 @@ use corus_smf::n4::{N4, Report};
 use corus_smf::session;
 use corus_upf::config::{Config, N3Config};
 use corus_upf::datapath::Memory;
-use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_RELAY, Bucket, Usage, be_key};
+use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, Usage, be_key};
 use tokio::net::UdpSocket;
 
 const N3: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
@@ -291,7 +291,8 @@ async fn indirect_forwarding_and_end_marker() {
     assert_ne!(teid, established.upf_n3.1, "a tunnel of its own");
     let key = be_key(teid.to_be_bytes());
     let rule = memory.uplink.lock().unwrap().get(&key).copied().unwrap();
-    assert_eq!(rule.action, ACTION_RELAY);
+    assert_eq!(rule.action, ACTION_TUNNEL);
+    assert_eq!(rule.toward_ue, 1, "forwarded packets go to the UE");
     let packet = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 201, 0, 2, 10, 45, 0, 2];
     assert!(memory.uplink_g_pdu(key, &packet), "relayed");
     let (relayed, sent) = memory.sent.lock().unwrap().last().cloned().unwrap();

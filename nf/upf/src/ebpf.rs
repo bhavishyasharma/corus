@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTERS_MAP, DOWNLINK_MAP,
     DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, N3_PROGRAM, N6_PROGRAM,
-    POLICER_MAP, Policer, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    POLICER_MAP, Policer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -51,8 +51,11 @@ pub struct Ebpf {
     _config: Array<MapData, u32>,
     flow_policers: Mutex<HashMap<MapData, [u8; FlowPolicerKey::SIZE], [u8; Policer::SIZE]>>,
     n3: Arc<N3Link>,
-    /// Downlink rules waiting for the gNB's MAC address.
-    unresolved: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
+    /// Rules waiting for their next hop's MAC address, keyed by the map
+    /// they go to (false: downlink rules, true: tunnels) and their key.
+    unresolved: Arc<Mutex<StdHashMap<(bool, u32), DownlinkRule>>>,
+    /// The tunnels of `ACTION_TUNNEL` rules.
+    tunnels: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
     /// Downlink packets the program buffered, from its ring buffer, and
     /// Error Indications from gNBs.
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
@@ -115,6 +118,7 @@ impl Ebpf {
         let mut map = |name: &str| ebpf.take_map(name).with_context(|| format!("no map {name}"));
         let uplink = Arc::new(Mutex::new(HashMap::try_from(map(UPLINK_MAP)?)?));
         let downlink = Arc::new(Mutex::new(HashMap::try_from(map(DOWNLINK_MAP)?)?));
+        let tunnels = Arc::new(Mutex::new(HashMap::try_from(map(TUNNEL_MAP)?)?));
         let counters = PerCpuArray::try_from(map(COUNTERS_MAP)?)?;
         let usage = Mutex::new(PerCpuHashMap::try_from(map(USAGE_MAP)?)?);
         let policers = Mutex::new(HashMap::try_from(map(POLICER_MAP)?)?);
@@ -137,7 +141,7 @@ impl Ebpf {
             .or_else(|_| UdpSocket::bind((n3_address, 0)))
             .context("binding the GTP-U socket on N3")?;
         let unresolved = Arc::new(Mutex::new(StdHashMap::new()));
-        spawn_resolver(n3.clone(), downlink.clone(), unresolved.clone());
+        spawn_resolver(n3.clone(), downlink.clone(), tunnels.clone(), unresolved.clone());
         let relays = Arc::new(Mutex::new(StdHashMap::new()));
         spawn_n3(
             gtpu.try_clone().context("cloning the GTP-U socket")?,
@@ -160,6 +164,7 @@ impl Ebpf {
             flow_policers,
             n3,
             unresolved,
+            tunnels,
             events: Mutex::new(Some(events)),
             gtpu,
             relays,
@@ -193,6 +198,30 @@ fn spawn_buffered(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>) 
     });
 }
 
+impl Ebpf {
+    /// `rule` with its next hop on N3 (interface and MAC addresses), or,
+    /// until the far end's is resolved, none: the program drops meanwhile
+    /// and the resolver fills it in (`key`: which map, and the key there).
+    fn with_next_hop(&self, key: (bool, u32), mut rule: DownlinkRule) -> DownlinkRule {
+        // A newer rule replaces one still waiting for its next hop.
+        lock(&self.unresolved).remove(&key);
+        rule.ifindex = self.n3.ifindex;
+        rule.smac = self.n3.mac;
+        let far = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
+        if rule.gnb_ipv4 != 0 {
+            let hop = next_hop(far, &self.n3.interface);
+            match neighbour(hop, &self.n3.interface).or_else(|| resolve_now(far, hop, &self.n3.interface)) {
+                Some(mac) => rule.dmac = mac,
+                None => {
+                    lock(&self.unresolved).insert(key, rule);
+                    rule.ifindex = 0;
+                }
+            }
+        }
+        rule
+    }
+}
+
 impl Datapath for Ebpf {
     fn set_uplink(&self, teid: u32, rule: UplinkRule) -> anyhow::Result<()> {
         lock(&self.uplink).insert(&teid, &rule.to_bytes(), 0)?;
@@ -204,29 +233,14 @@ impl Datapath for Ebpf {
         Ok(())
     }
 
-    fn set_downlink(&self, ue_ipv4: u32, mut rule: DownlinkRule) -> anyhow::Result<()> {
-        // A newer rule replaces one still waiting for its next hop.
-        lock(&self.unresolved).remove(&ue_ipv4);
-        rule.ifindex = self.n3.ifindex;
-        rule.smac = self.n3.mac;
-        let gnb = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
-        if rule.gnb_ipv4 != 0 {
-            let hop = next_hop(gnb, &self.n3.interface);
-            match neighbour(hop, &self.n3.interface).or_else(|| resolve_now(gnb, hop, &self.n3.interface)) {
-                Some(mac) => rule.dmac = mac,
-                None => {
-                    // Until resolved the rule has no next hop, and the program drops.
-                    lock(&self.unresolved).insert(ue_ipv4, rule);
-                    rule.ifindex = 0;
-                }
-            }
-        }
+    fn set_downlink(&self, ue_ipv4: u32, rule: DownlinkRule) -> anyhow::Result<()> {
+        let rule = self.with_next_hop((false, ue_ipv4), rule);
         lock(&self.downlink).insert(&ue_ipv4, &rule.to_bytes(), 0)?;
         Ok(())
     }
 
     fn remove_downlink(&self, ue_ipv4: u32) -> anyhow::Result<()> {
-        lock(&self.unresolved).remove(&ue_ipv4);
+        lock(&self.unresolved).remove(&(false, ue_ipv4));
         let _ = lock(&self.downlink).remove(&ue_ipv4);
         Ok(())
     }
@@ -304,11 +318,20 @@ impl Datapath for Ebpf {
     }
 
     fn set_relay(&self, teid: u32, target: Option<DownlinkRule>) -> anyhow::Result<()> {
-        let mut relays = lock(&self.relays);
+        // Userspace keeps it too, for End Markers and packets too long to
+        // re-encapsulate in XDP.
         match target {
-            Some(rule) => relays.insert(teid, rule),
-            None => relays.remove(&teid),
-        };
+            Some(rule) => {
+                lock(&self.relays).insert(teid, rule);
+                let rule = self.with_next_hop((true, teid), rule);
+                lock(&self.tunnels).insert(&teid, &rule.to_bytes(), 0)?;
+            }
+            None => {
+                lock(&self.relays).remove(&teid);
+                lock(&self.unresolved).remove(&(true, teid));
+                let _ = lock(&self.tunnels).remove(&teid);
+            }
+        }
         Ok(())
     }
 
@@ -377,23 +400,25 @@ fn spawn_n3(
 fn spawn_resolver(
     n3: Arc<N3Link>,
     downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
-    unresolved: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
+    tunnels: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
+    unresolved: Arc<Mutex<StdHashMap<(bool, u32), DownlinkRule>>>,
 ) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(200));
-            let pending: Vec<(u32, DownlinkRule)> = lock(&unresolved).iter().map(|(k, v)| (*k, *v)).collect();
-            for (ue, mut rule) in pending {
-                let gnb = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
-                match neighbour(next_hop(gnb, &n3.interface), &n3.interface) {
+            let pending: Vec<((bool, u32), DownlinkRule)> = lock(&unresolved).iter().map(|(k, v)| (*k, *v)).collect();
+            for ((tunnel, key), mut rule) in pending {
+                let far = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
+                match neighbour(next_hop(far, &n3.interface), &n3.interface) {
                     Some(mac) => {
                         rule.dmac = mac;
-                        if lock(&downlink).insert(&ue, &rule.to_bytes(), 0).is_ok() {
-                            lock(&unresolved).remove(&ue);
-                            tracing::info!(%gnb, "gNB next hop resolved");
+                        let map = if tunnel { &tunnels } else { &downlink };
+                        if lock(map).insert(&key, &rule.to_bytes(), 0).is_ok() {
+                            lock(&unresolved).remove(&(tunnel, key));
+                            tracing::info!(%far, "next hop on N3 resolved");
                         }
                     }
-                    None => prompt_arp(gnb),
+                    None => prompt_arp(far),
                 }
             }
         }

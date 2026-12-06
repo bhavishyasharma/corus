@@ -1077,3 +1077,167 @@ async fn applications_by_their_pfds() {
     smf.request(m::PFD_MANAGEMENT_REQUEST, None, vec![]).await;
     assert_eq!(memory.qfi(ue, remote, 17, 6000), Some(0), "all PFDs removed");
 }
+
+/// A PDR on an F-TEID the UPF chooses (CHOOSE ID `choose`), from `src`,
+/// removing GTP-U, with FAR `far` and, if any, SDF filter `filter`.
+fn tunnel_pdr(id: u16, src: u8, choose: u8, far: u32, filter: Option<&str>) -> Ie {
+    let mut pdi = vec![
+        ies::source_interface(src),
+        FTeid::Choose {
+            ipv4: true,
+            ipv6: false,
+            choose_id: Some(choose),
+        }
+        .to_ie(),
+    ];
+    if src == interface::CORE {
+        pdi.push(
+            ies::UeIpAddress {
+                ipv4: UE,
+                destination: true,
+            }
+            .to_ie(),
+        );
+    }
+    pdi.extend(filter.map(ies::sdf_filter));
+    Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(id),
+            ies::precedence(if filter.is_some() { 10 } else { 255 }),
+            Ie::grouped(t::PDI, pdi),
+            ies::far_id(far),
+            ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+        ],
+    )
+}
+
+/// FAR `id`, forwarding to `dst`, through a tunnel to `peer` TEID `teid` if
+/// given.
+fn far_to(id: u32, dst: u8, tunnel: Option<(Ipv4Addr, u32)>) -> Ie {
+    let mut parameters = vec![ies::destination_interface(dst)];
+    parameters.extend(tunnel.map(|(ipv4, teid)| corus_pfcp::ies::OuterHeaderCreation { teid, ipv4 }.to_ie()));
+    Ie::grouped(
+        t::CREATE_FAR,
+        vec![
+            ies::far_id(id),
+            ies::apply_action(ies::apply_action::FORW),
+            Ie::grouped(t::FORWARDING_PARAMETERS, parameters),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn n9_tunnels_and_an_uplink_classifier() {
+    use corus_upf_common::{ACTION_TUNNEL, ROUTE_TUNNEL};
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let psa = Ipv4Addr::new(10, 210, 0, 9);
+    let teids = |response: &corus_pfcp::Message| -> Vec<(u16, u32)> {
+        response
+            .all(t::CREATED_PDR)
+            .map(|c| {
+                let id = ies::read_uint(c.child(t::PDR_ID).unwrap()).unwrap() as u16;
+                let FTeid::Assigned { teid, .. } = FTeid::from_ie(c.child(t::F_TEID).unwrap()).unwrap() else {
+                    panic!()
+                };
+                (id, teid)
+            })
+            .collect()
+    };
+    let key = |teid: u32| be_key(teid.to_be_bytes());
+
+    // An intermediate UPF: uplink from the gNB on to the PSA over N9,
+    // downlink from the PSA on to the gNB.
+    let established = smf
+        .establish_with(
+            0x40,
+            vec![
+                tunnel_pdr(1, interface::ACCESS, 1, 1, None),
+                far_to(1, interface::CORE, Some((psa, 0x900))),
+                tunnel_pdr(2, interface::CORE, 2, 2, None),
+                far_to(2, interface::ACCESS, Some((GNB, 0x77))),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let created = teids(&established);
+    let (up, down) = (created[0].1, created[1].1);
+    let rule = |teid: u32| {
+        *memory
+            .uplink
+            .lock()
+            .unwrap()
+            .get(&key(teid))
+            .unwrap_or_else(|| panic!("no uplink rule for TEID {teid:#x}"))
+    };
+    let tunnel = |teid| *memory.relays.lock().unwrap().get(&key(teid)).unwrap();
+    assert_eq!((rule(up).action, rule(up).toward_ue), (ACTION_TUNNEL, 0));
+    assert_eq!(tunnel(up).teid, key(0x900));
+    assert_eq!(tunnel(up).gnb_ipv4, be_key(psa.octets()), "to the PSA");
+    assert_eq!((rule(down).action, rule(down).toward_ue), (ACTION_TUNNEL, 1));
+    assert_eq!(rule(down).ue_ipv4, be_key(UE.octets()), "to the UE only");
+    assert_eq!(tunnel(down).gnb_ipv4, be_key(GNB.octets()), "to the gNB");
+
+    // An uplink classifier: out to N6 here, but traffic to 10.220.0.5 goes
+    // on to the remote PSA.
+    let ulcl = smf
+        .establish_with(
+            0x41,
+            vec![
+                tunnel_pdr(5, interface::ACCESS, 1, 1, None),
+                far_to(1, interface::CORE, None),
+                tunnel_pdr(
+                    3,
+                    interface::ACCESS,
+                    1,
+                    3,
+                    Some("permit out ip from 10.220.0.5 to assigned"),
+                ),
+                far_to(3, interface::CORE, Some((psa, 0x901))),
+                downlink_pdr(UE, None),
+                Ie::grouped(
+                    t::CREATE_FAR,
+                    vec![ies::far_id(9), ies::apply_action(ies::apply_action::DROP)],
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&ulcl), cause::REQUEST_ACCEPTED);
+    let local = teids(&ulcl)[0].1;
+    assert_eq!(
+        rule(local).action,
+        corus_upf_common::ACTION_FORWARD,
+        "the default: N6 here"
+    );
+    assert_ne!(rule(local).flows, 0);
+    assert_eq!(tunnel(local).teid, key(0x901), "the branch's tunnel");
+    let branched = memory
+        .ul_flows
+        .lock()
+        .unwrap()
+        .values()
+        .any(|v| v.route == ROUTE_TUNNEL);
+    assert!(branched, "the branch's filter routes on to the PSA");
+
+    // Two tunnels from one TEID: refused.
+    let two = smf
+        .establish_with(
+            0x42,
+            vec![
+                tunnel_pdr(1, interface::ACCESS, 1, 1, None),
+                far_to(1, interface::CORE, Some((psa, 0x902))),
+                tunnel_pdr(
+                    3,
+                    interface::ACCESS,
+                    1,
+                    3,
+                    Some("permit out ip from 10.220.0.5 to assigned"),
+                ),
+                far_to(3, interface::CORE, Some((Ipv4Addr::new(10, 210, 0, 10), 0x903))),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&two), cause::RULE_CREATION_MODIFICATION_FAILURE);
+}

@@ -234,8 +234,9 @@ userspace datapath.
 - **Slow path:** GTP-U messages the programs do not forward reach userspace
   on the N3 address (`nf/upf/src/n3.rs`): Echo Requests are answered, G-PDUs
   on unknown TEIDs get an Error Indication (rate limited), Error
-  Indications from gNBs are reported to the SMF (ERIR), and G-PDUs and End
-  Markers on indirect forwarding tunnels are relayed. Buffered downlink
+  Indications from gNBs are reported to the SMF (ERIR), and End Markers and
+  G-PDUs too long to re-encapsulate in XDP are relayed down their tunnels
+  (N9, indirect forwarding). Buffered downlink
   packets (FAR action BUFF) come up through a ring buffer.
 - **Requirements:** Linux with XDP (generic XDP works for labs and CI, with
   lower throughput). Building the eBPF programs needs a pinned nightly
