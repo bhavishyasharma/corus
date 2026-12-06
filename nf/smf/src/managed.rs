@@ -28,6 +28,10 @@ pub struct DnnSettings {
     pub pool: String,
     #[serde(default)]
     pub dns: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub p_cscf: Vec<Ipv4Addr>,
+    /// The IPv4 link MTU for UEs that ask (default 1400).
+    pub mtu: Option<u16>,
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
     /// The settings stand in for the subscription when no UDM can be asked.
@@ -116,6 +120,8 @@ impl Function for Smf {
                     sd: sd.clone(),
                     pool: s.pool.clone(),
                     dns: s.dns.clone(),
+                    p_cscf: s.p_cscf.clone(),
+                    mtu: s.mtu.or(DnnConfig::default().mtu),
                     ambr_uplink_kbps: s.ambr_uplink_kbps,
                     ambr_downlink_kbps: s.ambr_downlink_kbps,
                     local_subscription: s.local_subscription,
@@ -160,6 +166,7 @@ impl Function for Smf {
             pcf_api_root: vs.pcf_api_root,
             chf_api_root: vs.chf_api_root,
             usage_report_period: vs.usage_report_period,
+            ..Config::default()
         })
     }
 

@@ -33,6 +33,11 @@ pub struct Config {
     /// How often the UPF reports each session's traffic, in seconds; 0 for
     /// only the final report when the session ends.
     pub usage_report_period: u32,
+    /// T3591 and T3592 (TS 24.501 §10.3): how long, in seconds, the UE has
+    /// to answer a PDU SESSION MODIFICATION COMMAND or RELEASE COMMAND
+    /// before it is sent again.
+    pub t3591: u32,
+    pub t3592: u32,
 }
 
 impl Default for Config {
@@ -48,6 +53,8 @@ impl Default for Config {
             pcf_api_root: None,
             chf_api_root: None,
             usage_report_period: 60,
+            t3591: 16,
+            t3592: 16,
         }
     }
 }
@@ -117,6 +124,10 @@ pub struct DnnConfig {
     /// UE IPv4 addresses, as `a.b.c.d/len`.
     pub pool: String,
     pub dns: Vec<Ipv4Addr>,
+    /// P-CSCF addresses, for UEs that ask (IMS).
+    pub p_cscf: Vec<Ipv4Addr>,
+    /// The IPv4 link MTU for UEs that ask: room left for GTP-U on N3.
+    pub mtu: Option<u16>,
     /// Session-AMBR, in kbit/s.
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
@@ -138,6 +149,8 @@ impl Default for DnnConfig {
             sd: None,
             pool: "10.45.0.0/16".into(),
             dns: vec![Ipv4Addr::new(8, 8, 8, 8)],
+            p_cscf: Vec::new(),
+            mtu: Some(1400),
             ambr_uplink_kbps: 1_000_000,
             ambr_downlink_kbps: 1_000_000,
             local_subscription: false,

@@ -71,9 +71,16 @@ pub struct SmContext {
     pub usage: VolumeMeasurement,
     /// The user plane security policy, for the gNB.
     pub up_security: crate::security::UpSecurity,
-    /// The UPF lost the PFCP session (it restarted or failed): there is
-    /// none to delete.
-    pub upf_lost: bool,
+    /// A network command the UE has not answered yet.
+    pub pending: Option<Pending>,
+    /// There is no PFCP session to delete: the UPF lost it (it restarted
+    /// or failed), or it was released ahead of the context.
+    pub pfcp_released: bool,
+    /// The usage in the PFCP session's last reports, when it went before
+    /// the SM context (for charging when the context goes).
+    pub final_usage: Option<VolumeMeasurement>,
+    /// The UE's address is free again (released before the context).
+    pub address_released: bool,
 }
 
 impl SmContext {
@@ -95,6 +102,28 @@ impl SmContext {
             &self.up_security,
         )
     }
+}
+
+/// A PDU SESSION MODIFICATION COMMAND or RELEASE COMMAND waiting for the
+/// UE's answer, sent again on T3591 or T3592 expiry (TS 24.501 §6.3.2.5,
+/// §6.3.3.5).
+#[derive(Debug, Clone)]
+pub struct Pending {
+    /// Which command this is, so that a timer for an older one stops.
+    pub id: u64,
+    /// The command.
+    pub n1: Vec<u8>,
+    pub kind: PendingKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingKind {
+    /// A modification, with what the UE had before it.
+    Modification {
+        policy: crate::subscription::SessionPolicy,
+        qos: SessionQos,
+    },
+    Release,
 }
 
 /// Where the UPF terminates the session.

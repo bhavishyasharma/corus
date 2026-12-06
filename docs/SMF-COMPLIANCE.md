@@ -69,23 +69,26 @@ Items that need the UPF too name the item in
 
 ## P2: 5GSM (TS 24.501)
 
-- [ ] **M1** Read the requested PDU session type and SSC mode: IPv4v6 is
+- [x] **M1** Read the requested PDU session type and SSC mode: IPv4v6 is
   accepted as IPv4 with cause #50; IPv6 rejected with #50; Ethernet and
   Unstructured with #28; SSC modes other than 1 rejected with #68 (until F1,
   F2, F3).
-- [ ] **M2** UE-requested PDU session modification (§6.4.2, TS 23.502
-  §4.3.3.2): handled, or rejected with PDU SESSION MODIFICATION REJECT;
-  never an SBI error.
-- [ ] **M3** 5GSM STATUS: sent for unknown or unexpected messages (#97,
+- [x] **M2** UE-requested PDU session modification (§6.4.2, TS 23.502
+  §4.3.3.2): what the UE reports (capabilities) is accepted with a
+  MODIFICATION COMMAND; requested QoS is rejected (#32) until the PCF is
+  asked (P2); never an SBI error.
+- [x] **M3** 5GSM STATUS: sent for unknown or unexpected messages (#97,
   #98); a received one acted on (#43 releases the session locally).
-- [ ] **M4** T3591 and T3592: retransmit PDU SESSION MODIFICATION COMMAND
+- [x] **M4** T3591 and T3592: retransmit PDU SESSION MODIFICATION COMMAND
   and RELEASE COMMAND (§6.3.2, §6.3.3), and give up as the spec says.
-- [ ] **M5** PDU SESSION MODIFICATION COMMAND REJECT: undo the change at the
-  UPF and report the failure to the PCF (with P2).
-- [ ] **M6** Extended PCO only with the containers the UE asked for; add
-  IPv4 Link MTU (with UPF D1) and P-CSCF; Always-on PDU session indication
-  when requested (§6.4.1.3).
-- [ ] **M7** UE-requested release: release the N4 session and the address
+- [ ] **M5** PDU SESSION MODIFICATION COMMAND REJECT: the SMF's record of
+  what the UE has is restored (with M4); still to do with P2: report the
+  failure to the PCF (rule reports) and undo at the UPF as it decides.
+- [x] **M6** Extended PCO only with the containers the UE asked for; add
+  IPv4 Link MTU (per DNN, default 1400; with UPF D1) and P-CSCF;
+  Always-on PDU session indication when requested (§6.4.1.3): not
+  allowed, as the AMF does not re-activate always-on sessions.
+- [x] **M7** UE-requested release: release the N4 session and the address
   before sending the RELEASE COMMAND (TS 23.502 §4.3.4.2 step 2).
 
 ## P3: N2 SM information (TS 38.413, TS 29.502)

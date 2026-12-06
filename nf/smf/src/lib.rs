@@ -68,6 +68,8 @@ pub struct Smf {
     pub nf_instance_id: uuid::Uuid,
     contexts: Mutex<HashMap<String, SmContext>>,
     next_seid: AtomicU64,
+    /// Identifies each network command sent to a UE.
+    next_command: AtomicU64,
 }
 
 impl Smf {
@@ -179,6 +181,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         nf_instance_id,
         contexts: Mutex::default(),
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
+        next_command: AtomicU64::new(1),
     });
     // Reports from the UPF: downlink data, usage, and error indications.
     if let Some(mut reports) = smf.n4.take_reports() {

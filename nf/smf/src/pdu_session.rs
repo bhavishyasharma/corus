@@ -19,7 +19,7 @@ use crate::Smf;
 use crate::gsm::{self, cause};
 use crate::n2::{self, info_type};
 use crate::qos::SessionQos;
-use crate::session::{self, SmContext};
+use crate::session::{self, Pending, PendingKind, SmContext};
 
 pub const BASE_PATH: &str = "/nsmf-pdusession/v1";
 
@@ -69,6 +69,19 @@ async fn create(
             Cause::MandatoryIeIncorrect,
             "n1SmMsg is not a PDU session establishment request",
         ));
+    };
+    // IPv4 sessions in SSC mode 1 only, for now.
+    let type_cause = match gsm::session_type(&request) {
+        Ok(cause) => cause,
+        Err(gsm_cause) => {
+            tracing::warn!(psi, gsm_cause, "PDU session type or SSC mode not supported");
+            let sbi_cause = if gsm_cause == cause::NOT_SUPPORTED_SSC_MODE {
+                "SSC_DENIED"
+            } else {
+                "PDUTYPE_DENIED"
+            };
+            return Ok(create_error(psi, pti, gsm_cause, sbi_cause));
+        }
     };
     let supi =
         data.supi.as_ref().map(|s| s.to_string()).ok_or_else(|| {
@@ -227,7 +240,10 @@ async fn create(
         qos: qos.clone(),
         usage: Default::default(),
         up_security,
-        upf_lost: false,
+        pending: None,
+        pfcp_released: false,
+        final_usage: None,
+        address_released: false,
     };
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut volume_quota = None;
@@ -296,8 +312,19 @@ async fn create(
         dnn: &dnn.config.dnn,
         ambr: gsm::session_ambr(policy.ambr_uplink_kbps, policy.ambr_downlink_kbps),
         five_qi: policy.five_qi,
-        dns: &dnn.config.dns,
+        epco: request.ies.get(corus_nas::gsm::iei::EXTENDED_PCO).and_then(|epco| {
+            gsm::extended_pco(
+                &gsm::requested_containers(epco),
+                &gsm::PcoAnswers {
+                    dns: &dnn.config.dns,
+                    p_cscf: &dnn.config.p_cscf,
+                    mtu: dnn.config.mtu,
+                },
+            )
+        }),
+        always_on_requested: gsm::always_on_requested(&request),
         qos: &context.qos,
+        cause: type_cause,
     });
     let n2 = context.setup_transfer();
     let smf2 = smf.clone();
@@ -472,11 +499,14 @@ async fn update(
     if let Some(n1) = part(data.n1_sm_msg.as_ref()) {
         let message = GsmMessage::decode(&n1.body)
             .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("n1SmMsg: {e}")))?;
-        match message.body {
+        match &message.body {
             // UE-requested release (TS 23.502 §4.3.4.2): the command to the
             // UE and the gNB in the answer.
             GsmBody::ReleaseRequest => {
+                smf.release_user_plane(&reference).await;
                 let command = gsm::release_command(context.pdu_session_id, message.pti, cause::REGULAR_DEACTIVATION);
+                let id = smf.expect_answer(&reference, PendingKind::Release, command.clone());
+                smf.watch(&reference, id);
                 let body = json!({
                     "n1SmMsg": { "contentId": "n1SmMsg" },
                     "n2SmInfo": { "contentId": "n2SmInfo" },
@@ -488,12 +518,35 @@ async fn update(
                 ];
                 return Ok(Multipart::new(body, parts).into_response());
             }
+            // UE-requested modification (TS 24.501 §6.4.2, TS 23.502
+            // §4.3.3.2): what the UE only reports is accepted with a
+            // MODIFICATION COMMAND that changes nothing; QoS it asks for
+            // needs the PCF, which is not asked yet: rejected (#32).
+            GsmBody::ModificationRequest => {
+                let (psi, pti) = (context.pdu_session_id, message.pti);
+                let n1 = if gsm::requests_qos(&message) {
+                    tracing::info!(supi = %context.supi, psi, "UE-requested QoS not supported; modification rejected");
+                    gsm::modification_reject(psi, pti, cause::SERVICE_OPTION_NOT_SUPPORTED)
+                } else {
+                    tracing::info!(supi = %context.supi, psi, "UE-requested PDU session modification accepted");
+                    gsm::modification_command(psi, pti, None, Vec::new(), Vec::new())
+                };
+                let body = json!({ "n1SmMsg": { "contentId": "n1SmMsg" } });
+                return Ok(Multipart::new(body, vec![Part::new("n1SmMsg", NAS, n1)]).into_response());
+            }
             GsmBody::ModificationComplete => {
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session modified at the UE");
+                if smf.answered(&reference, false).is_some() {
+                    // Changes made meanwhile.
+                    let (smf, n2) = (smf.clone(), context.gnb_n3.is_some());
+                    tokio::spawn(async move { smf.tell_ue(&reference, n2).await });
+                }
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             GsmBody::ModificationCommandReject { cause } => {
                 tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, cause, "the UE rejected the PDU session modification");
+                // The UE keeps what it had.
+                smf.answered(&reference, true);
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             GsmBody::ReleaseComplete => {
@@ -501,11 +554,27 @@ async fn update(
                 smf.remove(&reference, true).await;
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
-            _ => {
-                return Err(SbiError::new(
-                    Cause::MandatoryIeIncorrect,
-                    format!("5GSM message type {:#04x} not handled", message.message_type()),
-                ));
+            // 5GSM STATUS from the UE (TS 24.501 §6.5.3): #43, it has no
+            // such PDU session, which is then released here.
+            &GsmBody::Status { cause: c } => {
+                tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, cause = c, "5GSM STATUS from the UE");
+                if c == cause::INVALID_PDU_SESSION_IDENTITY {
+                    smf.remove(&reference, true).await;
+                }
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            // Anything else gets 5GSM STATUS (TS 24.501 §7.4): #97 for a
+            // message type unknown, #98 for one the SMF does not expect.
+            other => {
+                let c = if matches!(other, GsmBody::Other { .. }) {
+                    cause::MESSAGE_TYPE_NON_EXISTENT
+                } else {
+                    cause::MESSAGE_TYPE_NOT_COMPATIBLE
+                };
+                tracing::warn!(supi = %context.supi, message_type = message.message_type(), cause = c, "unexpected 5GSM message");
+                let status = gsm::status(context.pdu_session_id, message.pti, c);
+                let body = json!({ "n1SmMsg": { "contentId": "n1SmMsg" } });
+                return Ok(Multipart::new(body, vec![Part::new("n1SmMsg", NAS, status)]).into_response());
             }
         }
     }
@@ -631,10 +700,12 @@ impl Smf {
     /// PDU SESSION RESOURCE MODIFY REQUEST with `n2`. Without `n2` (the
     /// gNB had the whole policy in the setup of the user plane), the
     /// command goes alone.
-    async fn tell_ue(&self, reference: &str, n2: bool) {
+    /// One command at a time: changes made while one is pending go once the
+    /// UE has answered it.
+    async fn tell_ue(self: &Arc<Self>, reference: &str, n2: bool) {
         let Ok(c) = self.context(reference) else { return };
         let (old, new) = (c.policy_at_ue, c.policy);
-        if old == new && c.qos_at_ue == c.qos {
+        if (old == new && c.qos_at_ue == c.qos) || c.pending.is_some() {
             return;
         }
         let diff = c.qos_at_ue.diff(&c.qos);
@@ -665,7 +736,7 @@ impl Smf {
         ));
         let ambr = ((old.ambr_uplink_kbps, old.ambr_downlink_kbps) != (new.ambr_uplink_kbps, new.ambr_downlink_kbps))
             .then(|| gsm::session_ambr(new.ambr_uplink_kbps, new.ambr_downlink_kbps));
-        let command = gsm::modification_command(c.pdu_session_id, ambr, rules, flows);
+        let command = gsm::modification_command(c.pdu_session_id, 0, ambr, rules, flows);
         let transfer = n2.then(|| {
             n2::modify_request_transfer(
                 u64::from(new.ambr_uplink_kbps) * 1000,
@@ -677,19 +748,105 @@ impl Smf {
             )
         });
         let (supi, psi) = (&c.supi, c.pdu_session_id);
+        // What the UE has once it takes the command (and had before).
+        let before = PendingKind::Modification {
+            policy: old,
+            qos: c.qos_at_ue.clone(),
+        };
+        let id = self.expect_answer(reference, before, command.clone());
+        self.with_context(reference, |x| {
+            x.policy_at_ue = new;
+            x.qos_at_ue = c.qos.clone();
+        });
         match self
             .n1n2_transfer(&c, Some(command), transfer.map(|t| (info_type::PDU_RES_MOD_REQ, t)))
             .await
         {
             Ok(cause) => {
                 tracing::info!(%supi, psi, %cause, "PDU session modification sent");
-                self.with_context(reference, |x| {
-                    x.policy_at_ue = new;
-                    x.qos_at_ue = c.qos.clone();
-                });
+                self.watch(reference, id);
             }
-            Err(e) => tracing::warn!(%supi, psi, error = %e, "PDU session modification: N1N2 transfer failed"),
+            Err(e) => {
+                tracing::warn!(%supi, psi, error = %e, "PDU session modification: N1N2 transfer failed");
+                self.answered(reference, true);
+            }
         }
+    }
+
+    /// Remember a command for the UE, which it is to answer: its ID.
+    fn expect_answer(&self, reference: &str, kind: PendingKind, n1: Vec<u8>) -> u64 {
+        let id = self.next_command.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.with_context(reference, |c| c.pending = Some(Pending { id, n1, kind }));
+        id
+    }
+
+    /// The UE answered the pending command (or it is given up): it is
+    /// forgotten, and with `undo`, a modification's change of what the UE
+    /// has is undone. The command, if there was one.
+    fn answered(&self, reference: &str, undo: bool) -> Option<Pending> {
+        let mut pending = None;
+        self.with_context(reference, |c| {
+            pending = c.pending.take();
+            if let (
+                true,
+                Some(Pending {
+                    kind: PendingKind::Modification { policy, qos },
+                    ..
+                }),
+            ) = (undo, &pending)
+            {
+                c.policy_at_ue = *policy;
+                c.qos_at_ue = qos.clone();
+            }
+        });
+        pending
+    }
+
+    /// Send command `id` again each time T3591 or T3592 expires, at most
+    /// four times (TS 24.501 §6.3.2.5, §6.3.3.5); then give up: a
+    /// modification is aborted, a release done here. A UE that went to
+    /// CM-IDLE meanwhile is not paged for it (skip indicator).
+    fn watch(self: &Arc<Self>, reference: &str, id: u64) {
+        const MAX_RETRANSMISSIONS: u32 = 4;
+        let (smf, reference) = (self.clone(), reference.to_string());
+        tokio::spawn(async move {
+            let still = |smf: &Smf| {
+                let c = smf.context(&reference).ok()?;
+                let p = c.pending.clone().filter(|p| p.id == id)?;
+                Some((c, p))
+            };
+            let Some((_, p)) = still(&smf) else { return };
+            let release = matches!(p.kind, PendingKind::Release);
+            let timer = if release { smf.config.t3592 } else { smf.config.t3591 };
+            let timer = std::time::Duration::from_secs(u64::from(timer.max(1)));
+            for sent in 1.. {
+                tokio::time::sleep(timer).await;
+                let Some((c, p)) = still(&smf) else { return };
+                let (supi, psi) = (&c.supi, c.pdu_session_id);
+                let delivered = if sent > MAX_RETRANSMISSIONS {
+                    false
+                } else {
+                    tracing::info!(%supi, psi, sent, release, "no answer from the UE; the command is sent again");
+                    match smf.n1n2_transfer_with(&c, Some(p.n1.clone()), None, true).await {
+                        Ok(cause) => cause != "N1_MSG_NOT_TRANSFERRED",
+                        Err(e) => {
+                            tracing::warn!(%supi, error = %e, "N1N2 transfer failed");
+                            true
+                        }
+                    }
+                };
+                if !delivered {
+                    if release {
+                        tracing::warn!(%supi, psi, "no PDU SESSION RELEASE COMPLETE; released here");
+                        smf.remove(&reference, true).await;
+                    } else {
+                        tracing::warn!(%supi, psi, "no answer to the PDU SESSION MODIFICATION COMMAND; aborted");
+                        smf.answered(&reference, true);
+                    }
+                    return;
+                }
+            }
+        });
     }
 
     /// Remove the UPF's indirect data forwarding.
@@ -830,6 +987,33 @@ impl Smf {
             })
     }
 
+    /// Release the session's user plane and address ahead of its SM
+    /// context, as at a UE-requested release (TS 23.502 §4.3.4.2 step 2):
+    /// the PFCP session is deleted (its last usage kept for charging) and
+    /// the UE's address freed.
+    async fn release_user_plane(&self, reference: &str) {
+        let Ok(context) = self.context(reference) else { return };
+        if context.pfcp_released {
+            return;
+        }
+        self.n4.set_remote_seid(context.local_seid, None);
+        let last = match session::delete(&self.n4, context.upf_seid).await {
+            Ok(last) => last,
+            Err(e) => {
+                tracing::warn!(supi = %context.supi, error = %e, "PFCP session deletion failed");
+                None
+            }
+        };
+        if let Some(dnn) = self.dnn(&context.dnn, &context.s_nssai) {
+            dnn.pool.release(context.ue_ipv4);
+        }
+        self.with_context(reference, |c| {
+            c.pfcp_released = true;
+            c.final_usage = last;
+            c.address_released = true;
+        });
+    }
+
     /// Delete the PFCP session, free the address and forget the context.
     /// (The N4 side forgets the UPF's SEID with it.) With `tell_amf` (the
     /// SMF released it, not the AMF), the AMF is notified (TS 29.502
@@ -844,8 +1028,8 @@ impl Smf {
             return;
         };
         self.n4.set_remote_seid(context.local_seid, None);
-        let last = if context.upf_lost {
-            Ok(None)
+        let last = if context.pfcp_released {
+            Ok(context.final_usage)
         } else {
             session::delete(&self.n4, context.upf_seid).await
         };
@@ -868,7 +1052,9 @@ impl Smf {
             }
             Err(e) => tracing::warn!(supi = %context.supi, error = %e, "PFCP session deletion failed"),
         }
-        if let Some(dnn) = self.dnn(&context.dnn, &context.s_nssai) {
+        if !context.address_released
+            && let Some(dnn) = self.dnn(&context.dnn, &context.s_nssai)
+        {
             dnn.pool.release(context.ue_ipv4);
         }
         self.n4.release_teid(context.upf_n3.1);
@@ -954,7 +1140,7 @@ impl Smf {
             contexts
                 .iter_mut()
                 .map(|(r, c)| {
-                    c.upf_lost = true;
+                    c.pfcp_released = true;
                     r.clone()
                 })
                 .collect()
@@ -974,19 +1160,20 @@ impl Smf {
     /// session is released here and the AMF told, and the UE learns it from
     /// the PDU session status at its next contact. If the AMF cannot take
     /// the command at all, the session is released here too.
-    async fn release_by_network(&self, reference: &str, gsm_cause: u8) {
+    async fn release_by_network(self: &Arc<Self>, reference: &str, gsm_cause: u8) {
         let Ok(context) = self.context(reference) else { return };
         let command = gsm::release_command(context.pdu_session_id, 0, gsm_cause);
         let n2 = context
             .gnb_n3
             .map(|_| (info_type::PDU_RES_REL_CMD, n2::release_command_transfer()));
         let skip_ind = n2.is_none();
+        let id = self.expect_answer(reference, PendingKind::Release, command.clone());
         match self.n1n2_transfer_with(&context, Some(command), n2, skip_ind).await {
             Ok(cause) if cause == "N1_MSG_NOT_TRANSFERRED" => {
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "UE in CM-IDLE; PDU session released here");
                 self.remove(reference, true).await;
             }
-            Ok(_) => {}
+            Ok(_) => self.watch(reference, id),
             Err(e) => {
                 tracing::warn!(supi = %context.supi, error = %e, "PDU session release: N1N2 transfer failed; releasing here");
                 self.remove(reference, true).await;
@@ -1196,7 +1383,10 @@ mod tests {
             policy,
             usage: Default::default(),
             up_security: Default::default(),
-            upf_lost: false,
+            pending: None,
+            pfcp_released: false,
+            final_usage: None,
+            address_released: false,
         }
     }
 

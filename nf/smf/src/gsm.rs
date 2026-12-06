@@ -8,6 +8,7 @@ use corus_nas::types::SNssai;
 /// 5GSM causes (TS 24.501 §9.11.4.2).
 pub mod cause {
     pub const INSUFFICIENT_RESOURCES: u8 = 26;
+    pub const SERVICE_OPTION_NOT_SUPPORTED: u8 = 32;
     pub const MISSING_OR_UNKNOWN_DNN: u8 = 27;
     pub const UNKNOWN_PDU_SESSION_TYPE: u8 = 28;
     pub const REQUEST_REJECTED_UNSPECIFIED: u8 = 31;
@@ -16,14 +17,39 @@ pub mod cause {
     pub const NETWORK_FAILURE: u8 = 38;
     pub const REACTIVATION_REQUESTED: u8 = 39;
     pub const PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED: u8 = 50;
+    pub const NOT_SUPPORTED_SSC_MODE: u8 = 68;
     pub const MISSING_OR_UNKNOWN_DNN_IN_A_SLICE: u8 = 70;
+    pub const INVALID_PDU_SESSION_IDENTITY: u8 = 43;
+    pub const MESSAGE_TYPE_NON_EXISTENT: u8 = 97;
+    pub const MESSAGE_TYPE_NOT_COMPATIBLE: u8 = 98;
     pub const PROTOCOL_ERROR: u8 = 111;
 }
 
 /// PDU session types (TS 24.501 §9.11.4.11).
 pub const PDU_SESSION_TYPE_IPV4: u8 = 1;
+pub const PDU_SESSION_TYPE_IPV6: u8 = 2;
+pub const PDU_SESSION_TYPE_IPV4V6: u8 = 3;
 /// SSC mode 1 (TS 24.501 §9.11.4.16).
 pub const SSC_MODE_1: u8 = 1;
+
+/// What the SMF makes of the UE's requested PDU session type and SSC mode
+/// (TS 24.501 §6.4.1.3, TS 23.501 §5.8.2.2.1): IPv4 sessions in SSC mode
+/// 1, with a 5GSM cause for the accept if the UE asked for IPv4v6; or the
+/// cause to reject with.
+pub fn session_type(request: &GsmMessage) -> Result<Option<u8>, u8> {
+    // Bits 1–3 of each (bit 4 is spare); absent, the network chooses.
+    let ssc = request.ies.half(iei::SSC_MODE).map(|v| v & 0x07);
+    if ssc.is_some_and(|m| m != SSC_MODE_1) {
+        return Err(cause::NOT_SUPPORTED_SSC_MODE);
+    }
+    match request.ies.half(iei::PDU_SESSION_TYPE).map(|v| v & 0x07) {
+        None | Some(PDU_SESSION_TYPE_IPV4) => Ok(None),
+        Some(PDU_SESSION_TYPE_IPV4V6) => Ok(Some(cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED)),
+        Some(PDU_SESSION_TYPE_IPV6) => Err(cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
+        // Unstructured, Ethernet, and reserved values.
+        Some(_) => Err(cause::UNKNOWN_PDU_SESSION_TYPE),
+    }
+}
 
 /// The default QoS flow of every session.
 pub const DEFAULT_QFI: u8 = 1;
@@ -82,15 +108,67 @@ pub fn session_ambr(uplink_kbps: u32, downlink_kbps: u32) -> Vec<u8> {
     out
 }
 
-/// Extended protocol configuration options with DNS server IPv4 addresses
-/// (TS 24.008 §10.5.6.3, container 0x000D).
-pub fn extended_pco_dns(dns: &[Ipv4Addr]) -> Vec<u8> {
-    let mut out = vec![0x80]; // extension, configuration protocol PPP
-    for d in dns {
-        out.extend_from_slice(&[0x00, 0x0d, 4]);
-        out.extend_from_slice(&d.octets());
+/// Protocol configuration options containers (TS 24.008 §10.5.6.3): the
+/// UE's requests, and the network's answers with the same IDs.
+mod container {
+    pub const P_CSCF_IPV4: u16 = 0x000c;
+    pub const DNS_IPV4: u16 = 0x000d;
+    pub const IPV4_LINK_MTU: u16 = 0x0010;
+}
+
+/// What the network gives a UE in protocol configuration options.
+#[derive(Debug, Clone, Copy)]
+pub struct PcoAnswers<'a> {
+    pub dns: &'a [Ipv4Addr],
+    pub p_cscf: &'a [Ipv4Addr],
+    pub mtu: Option<u16>,
+}
+
+/// The container IDs a UE's extended protocol configuration options ask
+/// for (TS 24.008 §10.5.6.3): after the configuration protocol octet, each
+/// container is an ID (2 octets), a length and its contents.
+pub fn requested_containers(epco: &[u8]) -> Vec<u16> {
+    let mut ids = Vec::new();
+    let mut rest = epco.get(1..).unwrap_or_default();
+    while let [h, l, len, tail @ ..] = rest {
+        ids.push(u16::from_be_bytes([*h, *l]));
+        rest = tail.get(usize::from(*len)..).unwrap_or_default();
     }
-    out
+    ids
+}
+
+/// Extended protocol configuration options answering the containers the
+/// UE asked for, or `None` if it asked for none the network can answer.
+pub fn extended_pco(requested: &[u16], answers: &PcoAnswers<'_>) -> Option<Vec<u8>> {
+    let mut out = vec![0x80]; // extension, configuration protocol PPP
+    let mut push = |id: u16, value: &[u8]| {
+        out.extend_from_slice(&id.to_be_bytes());
+        out.push(value.len() as u8);
+        out.extend_from_slice(value);
+    };
+    if requested.contains(&container::DNS_IPV4) {
+        answers.dns.iter().for_each(|d| push(container::DNS_IPV4, &d.octets()));
+    }
+    if requested.contains(&container::P_CSCF_IPV4) {
+        answers
+            .p_cscf
+            .iter()
+            .for_each(|p| push(container::P_CSCF_IPV4, &p.octets()));
+    }
+    if let (true, Some(mtu)) = (requested.contains(&container::IPV4_LINK_MTU), answers.mtu) {
+        push(container::IPV4_LINK_MTU, &mtu.to_be_bytes());
+    }
+    (out.len() > 1).then_some(out)
+}
+
+/// Always-on PDU session requested (TS 24.501 §9.11.4.4, IEI B-) and
+/// indication (§9.11.4.3, IEI 8-).
+const ALWAYS_ON_REQUESTED: u8 = 0xb0;
+const ALWAYS_ON_INDICATION: u8 = 0x80;
+
+/// Whether the UE asked for an always-on PDU session (APSR).
+pub fn always_on_requested(request: &GsmMessage) -> bool {
+    request.ies.half(ALWAYS_ON_REQUESTED).is_some_and(|v| v & 0x01 != 0)
 }
 
 /// A DNN as APN labels (TS 23.003 §9.1).
@@ -112,9 +190,15 @@ pub struct Accept<'a> {
     pub dnn: &'a str,
     pub ambr: Vec<u8>,
     pub five_qi: u8,
-    pub dns: &'a [Ipv4Addr],
+    /// Extended protocol configuration options for the UE, if any.
+    pub epco: Option<Vec<u8>>,
+    /// The UE asked for an always-on PDU session: it is told it is not
+    /// (the network does not re-activate the user plane for it).
+    pub always_on_requested: bool,
     /// The PCC rules' QoS rules and flows.
     pub qos: &'a crate::qos::SessionQos,
+    /// A 5GSM cause for the UE, as #50 for an IPv4v6 request.
+    pub cause: Option<u8>,
 }
 
 impl std::fmt::Debug for Accept<'_> {
@@ -142,6 +226,9 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
     );
     let mut address = vec![PDU_SESSION_TYPE_IPV4];
     address.extend_from_slice(&a.ue_ipv4.octets());
+    if let Some(cause) = a.cause {
+        m.ies.set(iei::CAUSE, vec![cause]).expect("defined");
+    }
     m.ies.set(iei::PDU_ADDRESS, address).expect("defined");
     m.ies.set(iei::S_NSSAI, a.s_nssai.encode()).expect("defined");
     m.ies
@@ -151,7 +238,13 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
             flows
         })
         .expect("defined");
-    m.ies.set(iei::EXTENDED_PCO, extended_pco_dns(a.dns)).expect("defined");
+    if let Some(epco) = a.epco {
+        m.ies.set(iei::EXTENDED_PCO, epco).expect("defined");
+    }
+    if a.always_on_requested {
+        // APSI 0: always-on PDU session not allowed (TS 24.501 §6.4.1.3).
+        m.ies.set(ALWAYS_ON_INDICATION, vec![0]).expect("defined");
+    }
     m.ies.set(iei::DNN, dnn_labels(a.dnn)).expect("defined");
     m.encode().expect("encodes")
 }
@@ -169,16 +262,18 @@ pub fn modified_qos_flow_descriptions(five_qi: u8) -> Vec<u8> {
     ]
 }
 
-/// PDU SESSION MODIFICATION COMMAND (TS 24.501 §8.3.9), network-requested
-/// (no PTI, §6.3.2.2): a new Session-AMBR, QoS rules (§9.11.4.13) and QoS
-/// flow descriptions (§9.11.4.12), each only if something changed.
+/// PDU SESSION MODIFICATION COMMAND (TS 24.501 §8.3.9): a new
+/// Session-AMBR, QoS rules (§9.11.4.13) and QoS flow descriptions
+/// (§9.11.4.12), each only if something changed. `pti` is 0 when the
+/// network asks (§6.3.2.2), the request's when the UE did (§6.4.2.3).
 pub fn modification_command(
     pdu_session_id: u8,
+    pti: u8,
     ambr: Option<Vec<u8>>,
     qos_rules: Vec<u8>,
     flow_descriptions: Vec<u8>,
 ) -> Vec<u8> {
-    let mut m = GsmMessage::new(pdu_session_id, 0, GsmBody::ModificationCommand);
+    let mut m = GsmMessage::new(pdu_session_id, pti, GsmBody::ModificationCommand);
     if let Some(ambr) = ambr {
         m.ies.set(iei::SESSION_AMBR, ambr).expect("defined");
     }
@@ -197,6 +292,32 @@ pub fn establishment_reject(pdu_session_id: u8, pti: u8, cause: u8) -> Vec<u8> {
     GsmMessage::new(pdu_session_id, pti, GsmBody::EstablishmentReject { cause })
         .encode()
         .expect("encodes")
+}
+
+/// 5GSM STATUS (TS 24.501 §8.3.16).
+pub fn status(pdu_session_id: u8, pti: u8, cause: u8) -> Vec<u8> {
+    GsmMessage::new(pdu_session_id, pti, GsmBody::Status { cause })
+        .encode()
+        .expect("encodes")
+}
+
+/// PDU SESSION MODIFICATION REJECT (TS 24.501 §8.3.8).
+pub fn modification_reject(pdu_session_id: u8, pti: u8, cause: u8) -> Vec<u8> {
+    GsmMessage::new(pdu_session_id, pti, GsmBody::ModificationReject { cause })
+        .encode()
+        .expect("encodes")
+}
+
+/// Requested QoS rules and flow descriptions in a PDU SESSION
+/// MODIFICATION REQUEST (TS 24.501 §8.3.7).
+const REQUESTED_QOS_RULES: u8 = 0x7a;
+const REQUESTED_QOS_FLOW_DESCRIPTIONS: u8 = 0x79;
+
+/// Whether a UE's PDU SESSION MODIFICATION REQUEST asks for QoS (which
+/// needs the PCF's authorisation), rather than only telling the network
+/// its capabilities.
+pub fn requests_qos(request: &GsmMessage) -> bool {
+    request.ies.get(REQUESTED_QOS_RULES).is_some() || request.ies.get(REQUESTED_QOS_FLOW_DESCRIPTIONS).is_some()
 }
 
 pub fn release_command(pdu_session_id: u8, pti: u8, cause: u8) -> Vec<u8> {
@@ -219,8 +340,17 @@ mod tests {
             dnn: "internet",
             ambr: session_ambr(100_000, 2_000_000),
             five_qi: 9,
-            dns: &[Ipv4Addr::new(8, 8, 8, 8)],
+            epco: extended_pco(
+                &[container::DNS_IPV4],
+                &PcoAnswers {
+                    dns: &[Ipv4Addr::new(8, 8, 8, 8)],
+                    p_cscf: &[],
+                    mtu: Some(1400),
+                },
+            ),
+            always_on_requested: true,
             qos: &Default::default(),
+            cause: None,
         });
         let m = GsmMessage::decode(&octets).unwrap();
         let GsmBody::EstablishmentAccept {
@@ -237,12 +367,62 @@ mod tests {
         assert_eq!(m.ies.get(iei::PDU_ADDRESS), Some(&[1, 10, 45, 0, 2][..]));
         assert_eq!(m.ies.get(iei::DNN), Some(&b"\x08internet"[..]));
         assert_eq!(m.ies.unknown().count(), 0);
+        assert_eq!(
+            m.ies.get(iei::EXTENDED_PCO),
+            Some(&[0x80, 0x00, 0x0d, 4, 8, 8, 8, 8][..])
+        );
+        assert_eq!(m.ies.half(ALWAYS_ON_INDICATION), Some(0));
+    }
+
+    #[test]
+    fn pco_answers_what_was_asked() {
+        // DNS and MTU requests (empty containers), and an unknown one.
+        let asked = requested_containers(&[0x80, 0x00, 0x0d, 0, 0x00, 0x10, 0, 0x12, 0x34, 1, 0xff]);
+        assert_eq!(asked, [0x000d, 0x0010, 0x1234]);
+        let answers = PcoAnswers {
+            dns: &[Ipv4Addr::new(1, 1, 1, 1)],
+            p_cscf: &[Ipv4Addr::new(10, 0, 0, 5)],
+            mtu: Some(1400),
+        };
+        assert_eq!(
+            extended_pco(&asked, &answers),
+            Some(vec![0x80, 0x00, 0x0d, 4, 1, 1, 1, 1, 0x00, 0x10, 2, 0x05, 0x78])
+        );
+        assert_eq!(extended_pco(&[0x1234], &answers), None);
+    }
+
+    #[test]
+    fn requested_session_types() {
+        let request = |ty: Option<u8>, ssc: Option<u8>| {
+            let mut m = GsmMessage::new(
+                1,
+                1,
+                GsmBody::EstablishmentRequest {
+                    integrity_protection_max_data_rate: [0xff, 0xff],
+                },
+            );
+            if let Some(t) = ty {
+                m.ies.set(iei::PDU_SESSION_TYPE, vec![t]).unwrap();
+            }
+            if let Some(s) = ssc {
+                m.ies.set(iei::SSC_MODE, vec![s]).unwrap();
+            }
+            session_type(&GsmMessage::decode(&m.encode().unwrap()).unwrap())
+        };
+        assert_eq!(request(None, None), Ok(None));
+        assert_eq!(request(Some(1), Some(1)), Ok(None));
+        assert_eq!(request(Some(3), None), Ok(Some(50)), "IPv4v6: IPv4 only");
+        assert_eq!(request(Some(2), None), Err(50), "IPv6");
+        assert_eq!(request(Some(4), None), Err(28), "Unstructured");
+        assert_eq!(request(Some(5), None), Err(28), "Ethernet");
+        assert_eq!(request(Some(1), Some(2)), Err(68), "SSC mode 2");
     }
 
     #[test]
     fn modification_command_decodes() {
         let octets = modification_command(
             1,
+            0,
             Some(session_ambr(10_000, 20_000)),
             vec![],
             modified_qos_flow_descriptions(8),

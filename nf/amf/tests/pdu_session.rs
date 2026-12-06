@@ -1959,3 +1959,228 @@ async fn error_indication_restores_the_user_plane() {
     let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
     assert_eq!(items.0[0].pdu_session_id.0, 1);
 }
+
+/// The 5GSM answer to an establishment request of this PDU session type:
+/// the accept (its 5GSM cause), or the reject cause.
+async fn answer_for_type(gnb: &mut Gnb, ue: &mut Ue, amf_id: u64, psi: u8, ty: u8) -> Result<Option<u8>, u8> {
+    let mut sm = GsmMessage::new(
+        psi,
+        1,
+        GsmBody::EstablishmentRequest {
+            integrity_protection_max_data_rate: [0xff, 0xff],
+        },
+    );
+    sm.ies.set(gsm::iei::PDU_SESSION_TYPE, vec![ty]).unwrap();
+    let mut ul = GmmMessage::new(GmmBody::UlNasTransport {
+        payload_container_type: 1,
+        payload_container: sm.encode().unwrap(),
+    });
+    ul.ies.set(iei::PDU_SESSION_ID, vec![psi]).unwrap();
+    ul.ies.set(iei::REQUEST_TYPE, vec![1]).unwrap();
+    ul.ies.set(iei::S_NSSAI, SNssai::new(1, None).encode()).unwrap();
+    ul.ies.set(iei::DNN, b"\x08internet".to_vec()).unwrap();
+    gnb.uplink_nas(
+        amf_id,
+        RAN_ID,
+        ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ul),
+    )
+    .await;
+    let nas = match gnb.recv().await {
+        NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+            ..
+        }) => {
+            use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+            let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+            items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0.clone()
+        }
+        NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_DownlinkNASTransport(dl),
+            ..
+        }) => {
+            use DownlinkNASTransportProtocolIEs_EntryValue as D;
+            find_ie!(dl.protocol_i_es, D::Id_NAS_PDU).unwrap().0.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    let GmmBody::DlNasTransport { payload_container, .. } = ue.read(&nas).body else {
+        panic!("expected DL NAS TRANSPORT")
+    };
+    let m = GsmMessage::decode(&payload_container).unwrap();
+    match m.body {
+        GsmBody::EstablishmentAccept { pdu_session_type, .. } => {
+            assert_eq!(pdu_session_type, 1, "IPv4");
+            Ok(m.ies.get(gsm::iei::CAUSE).map(|c| c[0]))
+        }
+        GsmBody::EstablishmentReject { cause } => Err(cause),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// IPv4 sessions only: IPv4v6 is accepted as IPv4 with #50, IPv6 rejected
+/// with #50 (TS 24.501 §6.4.1.3).
+#[tokio::test]
+async fn ipv4_only_sessions() {
+    let core = Core::start_with_smf().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    assert_eq!(answer_for_type(&mut gnb, &mut ue, amf_id, 1, 3).await, Ok(Some(50)));
+    assert_eq!(answer_for_type(&mut gnb, &mut ue, amf_id, 2, 2).await, Err(50));
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 1);
+}
+
+/// The UE's PDU SESSION MODIFICATION REQUEST for session 1, with `ies`.
+async fn modification_request(gnb: &Gnb, ue: &mut Ue, amf_id: u64, pti: u8, ies: &[(u8, Vec<u8>)]) {
+    let mut sm = GsmMessage::new(1, pti, GsmBody::ModificationRequest);
+    for (iei, value) in ies {
+        sm.ies.set(*iei, value.clone()).unwrap();
+    }
+    let mut ul = GmmMessage::new(GmmBody::UlNasTransport {
+        payload_container_type: 1,
+        payload_container: sm.encode().unwrap(),
+    });
+    ul.ies.set(iei::PDU_SESSION_ID, vec![1]).unwrap();
+    gnb.uplink_nas(
+        amf_id,
+        RAN_ID,
+        ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ul),
+    )
+    .await;
+}
+
+/// UE-requested PDU session modification: capabilities are accepted with a
+/// MODIFICATION COMMAND carrying the request's PTI; requested QoS is
+/// rejected (#32), as the PCF is not asked yet.
+#[tokio::test]
+async fn ue_requested_modification() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    // 5GSM capability, and the maximum number of packet filters.
+    modification_request(
+        &gnb,
+        &mut ue,
+        amf_id,
+        7,
+        &[(0x28, vec![0x00]), (0x55, vec![0x00, 0x40])],
+    )
+    .await;
+    let answer = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(answer.body, GsmBody::ModificationCommand);
+    assert_eq!(answer.pti, 7);
+
+    // A requested QoS rule (create, one match-all filter, QFI 1).
+    let rule = vec![0x05, 0x00, 0x06, 0x21, 0x31, 0x01, 0x01, 0x10, 0x01];
+    modification_request(&gnb, &mut ue, amf_id, 8, &[(0x7a, rule)]).await;
+    let answer = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(answer.body, GsmBody::ModificationReject { cause: 32 });
+    assert_eq!(answer.pti, 8);
+}
+
+/// A 5GSM message for session 1, from the UE.
+async fn gsm_up(gnb: &Gnb, ue: &mut Ue, amf_id: u64, sm: GsmMessage) {
+    let mut ul = GmmMessage::new(GmmBody::UlNasTransport {
+        payload_container_type: 1,
+        payload_container: sm.encode().unwrap(),
+    });
+    ul.ies.set(iei::PDU_SESSION_ID, vec![sm.pdu_session_id]).unwrap();
+    gnb.uplink_nas(
+        amf_id,
+        RAN_ID,
+        ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ul),
+    )
+    .await;
+}
+
+/// 5GSM STATUS (TS 24.501 §7.4, §6.5.3): an unexpected message gets #98;
+/// the UE's STATUS #43 (no such session) releases the session.
+#[tokio::test]
+async fn gsm_status() {
+    let core = Core::start_with_smf().await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    gsm_up(
+        &gnb,
+        &mut ue,
+        amf_id,
+        GsmMessage::new(1, 5, GsmBody::ReleaseCommand { cause: 36 }),
+    )
+    .await;
+    let answer = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(answer.body, GsmBody::Status { cause: 98 });
+    assert_eq!(answer.pti, 5);
+
+    gsm_up(
+        &gnb,
+        &mut ue,
+        amf_id,
+        GsmMessage::new(1, 0, GsmBody::Status { cause: 43 }),
+    )
+    .await;
+    until("the session released", || smf.session_count() == 0).await;
+    until("the PFCP session deleted", || {
+        !upf.received(m::SESSION_DELETION_REQUEST).is_empty()
+    })
+    .await;
+}
+
+/// T3592 (TS 24.501 §6.3.3.5): a PDU SESSION RELEASE COMMAND the UE does
+/// not answer is sent again four times, then the session is released here.
+#[tokio::test]
+async fn release_command_sent_again_then_given_up() {
+    let core = Core::start_with_smf_config(|c| c.t3592 = 1).await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    upf.restart(true).await;
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 39);
+    for _ in 0..4 {
+        let again = gsm_in(&mut ue, &gnb.downlink().await.nas);
+        assert_eq!(again.body, GsmBody::ReleaseCommand { cause: 39 });
+    }
+    assert_eq!(smf.session_count(), 1, "until the last T3592 expires");
+    for _ in 0..300 {
+        if smf.session_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(smf.session_count(), 0);
+}
+
+/// UE-requested release (TS 23.502 §4.3.4.2): the PFCP session goes before
+/// the RELEASE COMMAND, and once only.
+#[tokio::test]
+async fn ue_requested_release_frees_the_user_plane_first() {
+    let core = Core::start_with_smf().await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    gsm_up(&gnb, &mut ue, amf_id, GsmMessage::new(1, 3, GsmBody::ReleaseRequest)).await;
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 36);
+    assert_eq!(upf.received(m::SESSION_DELETION_REQUEST).len(), 1, "before the command");
+    release_complete(&gnb, &mut ue, amf_id, 1).await;
+    until("the session released", || smf.session_count() == 0).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(upf.received(m::SESSION_DELETION_REQUEST).len(), 1);
+}
