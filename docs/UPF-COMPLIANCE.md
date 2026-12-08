@@ -105,10 +105,12 @@ item when it lands, with the commit.
 ## P6: Features
 
 - [ ] **F1** IPv6 and IPv4v6 PDU sessions (N3, N6, UE IP Address V6): in
-  steps, ADR 0007.
-- [x] **F2** UE IP address allocation by the UPF (CHV4), from the
-  `ipv4AddressRanges` of `upfInfo`'s DNNs (TS 28.541); UEIP advertised.
-  CHV6 comes with F1.
+  steps, ADR 0007. Done: steps 1 to 5 (sessions, datapath, Router
+  Advertisements from the SMF, CHV6). Left: step 6 (IPv6 SDF filters,
+  Router Solicitations, N3 and N9 over IPv6).
+- [x] **F2** UE IP address allocation by the UPF (CHV4, and CHV6 for /64s
+  with F1), from the `ipv4AddressRanges` and `ipv6PrefixRanges` of
+  `upfInfo`'s DNNs (TS 28.541); UEIP advertised.
 - [x] **F3** N9 and the uplink classifier: tunnels re-encapsulated in XDP
   (to a PSA, from a PSA to the gNB, indirect forwarding); an uplink
   classifier routes its filters' traffic out locally or to one remote PSA.

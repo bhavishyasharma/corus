@@ -179,8 +179,9 @@ impl Function for Upf {
     }
 }
 
-/// UE address pools: the `ipv4AddressRanges` of each DNN in `upfInfo`
-/// (TS 28.541 UpfInfo, DnnUpfInfoItem).
+/// UE address pools: the `ipv4AddressRanges` and `ipv6PrefixRanges` of
+/// each DNN in `upfInfo` (TS 28.541 UpfInfo, DnnUpfInfoItem; TS 29.510
+/// Ipv6PrefixRange).
 fn ue_pools(function: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<crate::config::UePool>, MnsError> {
     let attrs = corus_mns::attributes(function);
     let mut pools = Vec::new();
@@ -207,7 +208,27 @@ fn ue_pools(function: &serde_json::Map<String, serde_json::Value>) -> Result<Vec
                     Ok((address("start")?, address("end")?))
                 })
                 .collect::<Result<Vec<_>, MnsError>>()?;
-            if ranges.is_empty() {
+            let ipv6_ranges = dnn
+                .get("ipv6PrefixRanges")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .map(|r| {
+                    let prefix = |k: &str, last: bool| {
+                        r.get(k)
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| first_or_last_64(s, last))
+                            .ok_or_else(|| {
+                                bad(
+                                    "upfInfo",
+                                    format!("ipv6PrefixRanges.{k} must be an IPv6 prefix of /64 or shorter"),
+                                )
+                            })
+                    };
+                    Ok((prefix("start", false)?, prefix("end", true)?))
+                })
+                .collect::<Result<Vec<_>, MnsError>>()?;
+            if ranges.is_empty() && ipv6_ranges.is_empty() {
                 continue;
             }
             pools.push(crate::config::UePool {
@@ -218,10 +239,28 @@ fn ue_pools(function: &serde_json::Map<String, serde_json::Value>) -> Result<Vec
                     .to_string(),
                 network_instance: dnn.get("networkInstance").and_then(|v| v.as_str()).map(str::to_string),
                 ranges,
+                ipv6_ranges,
             });
         }
     }
     Ok(pools)
+}
+
+/// The first or last /64 of an IPv6 prefix (`address/length`, /64 or
+/// shorter; a bare address is its /64).
+fn first_or_last_64(prefix: &str, last: bool) -> Option<std::net::Ipv6Addr> {
+    let (address, length) = match prefix.split_once('/') {
+        Some((a, l)) => (a, l.parse::<u32>().ok().filter(|l| *l <= 64)?),
+        None => (prefix, 64),
+    };
+    let top = (u128::from(address.parse::<std::net::Ipv6Addr>().ok()?) >> 64) as u64;
+    let host = if length == 0 {
+        u64::MAX
+    } else {
+        (1u64 << (64 - length)).wrapping_sub(1)
+    };
+    let top = if last { top | host } else { top & !host };
+    Some(std::net::Ipv6Addr::from(u128::from(top) << 64))
 }
 
 #[cfg(test)]
@@ -280,7 +319,8 @@ mod tests {
                 "sNssai": { "sst": 1 },
                 "dnnUpfInfoList": [{
                     "dnn": "internet",
-                    "ipv4AddressRanges": [{ "start": "10.60.0.1", "end": "10.60.0.254" }]
+                    "ipv4AddressRanges": [{ "start": "10.60.0.1", "end": "10.60.0.254" }],
+                    "ipv6PrefixRanges": [{ "start": "fd00:46::/64", "end": "fd00:46:0:10::/60" }]
                 }]
             }]
         }]);
@@ -291,6 +331,11 @@ mod tests {
         assert_eq!(
             config.ue_pools[0].ranges,
             [(Ipv4Addr::new(10, 60, 0, 1), Ipv4Addr::new(10, 60, 0, 254))]
+        );
+        assert_eq!(
+            config.ue_pools[0].ipv6_ranges,
+            [("fd00:46::".parse().unwrap(), "fd00:46:0:1f::".parse().unwrap())],
+            "the last /64 of the /60"
         );
     }
 

@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddress, apply_action, cause, interface};
+use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, apply_action, cause, interface};
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
 use corus_types::flow::FlowDescription;
@@ -67,17 +67,16 @@ struct Pdr {
     network_instance: Option<String>,
     /// The Application ID of its PDI: it matches the application's PFDs.
     application: Option<String>,
-    /// The UE address is for the UPF to choose (CHV4): a destination one
-    /// if `Some(true)`; cleared once chosen.
-    choose_ue: Option<bool>,
+    /// The UE addresses are for the UPF to choose (CHV4, CHV6); cleared
+    /// once chosen.
+    choose_ue: Option<ies::ChooseUe>,
 }
 
 /// A PDI's match fields.
 struct Pdi {
     application: Option<String>,
-    /// The UE IP Address asks the UPF to choose an IPv4 address (CHV4),
-    /// a destination one if `Some(true)`.
-    choose_ue: Option<bool>,
+    /// The UE IP Address asks the UPF to choose addresses (CHV4, CHV6).
+    choose_ue: Option<ies::ChooseUe>,
     network_instance: Option<String>,
     source_interface: u8,
     teid: Option<u32>,
@@ -163,8 +162,8 @@ struct Modified {
     /// PDRs with F-TEIDs the UPF chose, created and updated.
     chosen: Vec<(u16, u32)>,
     updated: Vec<(u16, u32)>,
-    /// PDRs given a UE address the UPF chose.
-    ue_chosen: Vec<(u16, Ipv4Addr, bool)>,
+    /// PDRs given UE addresses the UPF chose.
+    ue_chosen: Vec<(u16, ies::UeIp)>,
     /// Tunnels the downlink left, for End Markers.
     end_markers: Vec<OuterHeaderCreation>,
     /// The final Usage Reports of removed URRs.
@@ -316,8 +315,16 @@ struct Session {
     /// The data network the UE's uplink is routed to, other than the
     /// default ([`crate::networks`]).
     routed: Option<(Ipv4Addr, usize)>,
-    /// The UE address the UPF chose for the session.
-    ue_allocated: Option<Ipv4Addr>,
+    /// The UE addresses the UPF chose for the session.
+    ue_allocated: UeAllocated,
+}
+
+/// A session's UE addresses the UPF chose (UEIP, TS 29.244 §5.21): an
+/// IPv4 address, an IPv6 /64 (its first address), or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct UeAllocated {
+    v4: Option<Ipv4Addr>,
+    v6: Option<std::net::Ipv6Addr>,
 }
 
 /// A Usage Reporting Rule (TS 29.244 §5.2.2): volume and duration of the
@@ -552,6 +559,8 @@ pub struct Sessions {
     /// UE address pools ([`Sessions::with_pools`]) and the addresses in use.
     pools: Vec<crate::config::UePool>,
     ue_addresses: Mutex<HashSet<Ipv4Addr>>,
+    /// IPv6 /64s in use, by their top 64 bits.
+    ue_prefixes: Mutex<HashSet<u64>>,
     /// The PFDs of each application (PFD Management, TS 29.244 §5.4.1):
     /// the flow descriptions PDRs with its Application ID match.
     pfds: Mutex<HashMap<String, Vec<FlowDescription>>>,
@@ -572,6 +581,7 @@ impl Sessions {
             routing: Arc::new(crate::networks::Recorded::default()),
             pools: Vec::new(),
             ue_addresses: Mutex::default(),
+            ue_prefixes: Mutex::default(),
             pfds: Mutex::default(),
         }
     }
@@ -634,16 +644,26 @@ impl Sessions {
         !self.pools.is_empty()
     }
 
-    /// A free address from the pool of `network` (a DNN or Network
-    /// Instance), or the only pool if it names none or none matches.
-    fn allocate_ue(&self, network: Option<&str>) -> Option<Ipv4Addr> {
-        let pool = network
+    /// The pool of `network` (a DNN or Network Instance) among those with
+    /// addresses of a family (`has`), or the only one if it names none or
+    /// none matches.
+    fn pool(&self, network: Option<&str>, has: fn(&crate::config::UePool) -> bool) -> Option<&crate::config::UePool> {
+        let mut pools = self.pools.iter().filter(|p| has(p));
+        network
             .and_then(|n| {
-                self.pools
-                    .iter()
+                pools
+                    .clone()
                     .find(|p| p.dnn == n || p.network_instance.as_deref() == Some(n))
             })
-            .or_else(|| (self.pools.len() == 1).then(|| &self.pools[0]))?;
+            .or_else(|| match (pools.next(), pools.next()) {
+                (Some(only), None) => Some(only),
+                _ => None,
+            })
+    }
+
+    /// A free IPv4 address from the pool of `network` ([`Self::pool`]).
+    fn allocate_ue(&self, network: Option<&str>) -> Option<Ipv4Addr> {
+        let pool = self.pool(network, |p| !p.ranges.is_empty())?;
         let mut used = self.ue_addresses.lock().unwrap_or_else(|e| e.into_inner());
         for &(first, last) in &pool.ranges {
             for a in u32::from(first)..=u32::from(last) {
@@ -656,17 +676,39 @@ impl Sessions {
         None
     }
 
-    fn release_ue(&self, address: Ipv4Addr) {
-        self.ue_addresses
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&address);
+    /// A free /64 from the pool of `network` ([`Self::pool`]): its first
+    /// address.
+    fn allocate_ue6(&self, network: Option<&str>) -> Option<std::net::Ipv6Addr> {
+        let pool = self.pool(network, |p| !p.ipv6_ranges.is_empty())?;
+        let top = |a: std::net::Ipv6Addr| (u128::from(a) >> 64) as u64;
+        let mut used = self.ue_prefixes.lock().unwrap_or_else(|e| e.into_inner());
+        for &(first, last) in &pool.ipv6_ranges {
+            for p in top(first)..=top(last) {
+                if used.insert(p) {
+                    return Some(std::net::Ipv6Addr::from(u128::from(p) << 64));
+                }
+            }
+        }
+        None
     }
 
-    /// Give the PDRs that ask for one (CHV4) the session's UE address,
-    /// choosing it if the session has none yet. Returns the PDRs given one,
-    /// with the address and whether it is a destination, for the response.
-    fn choose_ue_addresses(&self, session: &mut Session) -> Result<Vec<(u16, Ipv4Addr, bool)>, Reject> {
+    /// Return a session's chosen addresses to their pools.
+    fn release_ue(&self, allocated: UeAllocated) {
+        if let Some(a) = allocated.v4 {
+            self.ue_addresses.lock().unwrap_or_else(|e| e.into_inner()).remove(&a);
+        }
+        if let Some(a) = allocated.v6 {
+            self.ue_prefixes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&((u128::from(a) >> 64) as u64));
+        }
+    }
+
+    /// Give the PDRs that ask for them (CHV4, CHV6) the session's UE
+    /// addresses, choosing them if the session has none yet. Returns the
+    /// PDRs given them, with UE IP Addresses for the response.
+    fn choose_ue_addresses(&self, session: &mut Session) -> Result<Vec<(u16, ies::UeIp)>, Reject> {
         let mut out = Vec::new();
         let ids: Vec<u16> = session
             .pdrs
@@ -675,22 +717,36 @@ impl Sessions {
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
-            let address = match session.ue_allocated {
-                Some(a) => a,
-                None => {
-                    let network = session.pdrs[&id].network_instance.clone();
-                    let a = self
-                        .allocate_ue(network.as_deref())
-                        .ok_or(Reject::new(cause::NO_RESOURCES_AVAILABLE))?;
-                    tracing::info!(ue = %a, ?network, "UE address allocated");
-                    session.ue_allocated = Some(a);
-                    a
-                }
-            };
+            let choose = session.pdrs[&id].choose_ue.expect("listed");
+            let network = session.pdrs[&id].network_instance.clone();
+            if choose.v4 && session.ue_allocated.v4.is_none() {
+                let a = self
+                    .allocate_ue(network.as_deref())
+                    .ok_or(Reject::new(cause::NO_RESOURCES_AVAILABLE))?;
+                tracing::info!(ue = %a, ?network, "UE address allocated");
+                session.ue_allocated.v4 = Some(a);
+            }
+            if choose.v6 && session.ue_allocated.v6.is_none() {
+                let a = self
+                    .allocate_ue6(network.as_deref())
+                    .ok_or(Reject::new(cause::NO_RESOURCES_AVAILABLE))?;
+                tracing::info!(ue = %a, ?network, "UE IPv6 prefix allocated");
+                session.ue_allocated.v6 = Some(a);
+            }
             let pdr = session.pdrs.get_mut(&id).expect("listed");
-            let destination = pdr.choose_ue.take().unwrap_or(false);
-            pdr.ue_ipv4 = Some(address);
-            out.push((id, address, destination));
+            pdr.choose_ue = None;
+            let ue = ies::UeIp {
+                ipv4: session.ue_allocated.v4.filter(|_| choose.v4),
+                ipv6: session.ue_allocated.v6.filter(|_| choose.v6),
+                destination: choose.destination,
+            };
+            if ue.ipv4.is_some() {
+                pdr.ue_ipv4 = ue.ipv4;
+            }
+            if ue.ipv6.is_some() {
+                pdr.ue_ipv6 = ue.ipv6;
+            }
+            out.push((id, ue));
         }
         Ok(out)
     }
@@ -841,7 +897,7 @@ impl Sessions {
             mbr: None,
             policed: None,
             routed: None,
-            ue_allocated: None,
+            ue_allocated: UeAllocated::default(),
         };
         let mut chosen: Vec<(u16, u32)> = Vec::new();
         let mut ue_chosen = Vec::new();
@@ -879,9 +935,7 @@ impl Sessions {
         if let Err(reject) = result {
             tracing::warn!(cause = reject.cause, offending = ?reject.offending, "PFCP session establishment rejected");
             self.release_teids(chosen.iter().map(|(_, teid)| *teid));
-            if let Some(a) = session.ue_allocated {
-                self.release_ue(a);
-            }
+            self.release_ue(session.ue_allocated);
             let mut ies = vec![self.node_id.to_ie()];
             ies.extend(reject.ies());
             return Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(cp.seid), seq, ies);
@@ -925,7 +979,7 @@ impl Sessions {
     /// addresses the UPF chose.
     /// F-TEIDs are on the N3 address, but those of PDRs from the CP
     /// function (`from_cp`), on the N4 one: the SMF sends there.
-    fn pdr_teids(&self, ty: u16, chosen: Vec<(u16, u32)>, ue: Vec<(u16, Ipv4Addr, bool)>, from_cp: &[u16]) -> Vec<Ie> {
+    fn pdr_teids(&self, ty: u16, chosen: Vec<(u16, u32)>, ue: Vec<(u16, ies::UeIp)>, from_cp: &[u16]) -> Vec<Ie> {
         let n4 = match self.node_id {
             NodeId::Ipv4(a) => a,
             _ => self.n3,
@@ -941,11 +995,8 @@ impl Sessions {
                 .to_ie(),
             );
         }
-        for (id, ipv4, destination) in ue {
-            by_pdr
-                .entry(id)
-                .or_default()
-                .push(UeIpAddress { ipv4, destination }.to_ie());
+        for (id, ue) in ue {
+            by_pdr.entry(id).or_default().push(ue.to_ie());
         }
         by_pdr
             .into_iter()
@@ -996,10 +1047,11 @@ impl Sessions {
                     session.ue_allocated,
                 ) = backup;
                 self.release_teids(allocated);
-                // An address chosen for the failed request goes back.
-                if let (None, Some(a)) = (had_ue, failed_ue) {
-                    self.release_ue(a);
-                }
+                // Addresses chosen for the failed request go back.
+                self.release_ue(UeAllocated {
+                    v4: failed_ue.v4.filter(|_| had_ue.v4.is_none()),
+                    v6: failed_ue.v6.filter(|_| had_ue.v6.is_none()),
+                });
                 return Err((cp_seid, reject));
             }
         };
@@ -1022,12 +1074,23 @@ impl Sessions {
             }
         }
         self.release_held(session);
-        // The session's UE address, once no PDR has it.
-        if let Some(a) = session.ue_allocated
-            && !session.pdrs.values().any(|p| p.ue_ipv4 == Some(a))
-        {
-            self.release_ue(a);
-            session.ue_allocated = None;
+        // The session's UE addresses, once no PDR has them.
+        let unused = UeAllocated {
+            v4: session
+                .ue_allocated
+                .v4
+                .filter(|a| !session.pdrs.values().any(|p| p.ue_ipv4 == Some(*a))),
+            v6: session
+                .ue_allocated
+                .v6
+                .filter(|a| !session.pdrs.values().any(|p| p.ue_ipv6 == Some(*a))),
+        };
+        self.release_ue(unused);
+        if unused.v4.is_some() {
+            session.ue_allocated.v4 = None;
+        }
+        if unused.v6.is_some() {
+            session.ue_allocated.v6 = None;
         }
         let from_cp = cp_function_pdrs(session);
         let mut ies = self.pdr_teids(t::CREATED_PDR, applied.chosen, applied.ue_chosen, &from_cp);
@@ -1282,9 +1345,7 @@ impl Sessions {
 
     /// Remove a session's rules from the datapath.
     fn tear_down(&self, session: &mut Session) {
-        if let Some(a) = session.ue_allocated.take() {
-            self.release_ue(a);
-        }
+        self.release_ue(std::mem::take(&mut session.ue_allocated));
         if let Some((ue, _)) = session.routed.take() {
             self.routing.route(ue, None);
         }
@@ -1641,13 +1702,11 @@ impl Sessions {
         };
         let choose_ue = pdi
             .child(t::UE_IP_ADDRESS)
-            .map(UeIpAddress::choose_v4)
+            .map(ies::ChooseUe::from_ie)
             .transpose()?
             .flatten();
-        let ue = match choose_ue {
-            Some(_) => None,
-            None => pdi.child(t::UE_IP_ADDRESS).map(ies::UeIp::from_ie).transpose()?,
-        };
+        // Addresses given beside the ones to choose (V4 or V6 set) count.
+        let ue = pdi.child(t::UE_IP_ADDRESS).map(ies::UeIp::from_ie).transpose()?;
         let (ue_ipv4, ue_ipv6) = (ue.and_then(|u| u.ipv4), ue.and_then(|u| u.ipv6));
         let mut sdf = Vec::new();
         for f in pdi.all(t::SDF_FILTER) {

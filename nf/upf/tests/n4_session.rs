@@ -910,6 +910,7 @@ async fn ue_addresses_chosen_by_the_upf() {
             dnn: "internet".into(),
             network_instance: None,
             ranges: vec![(Ipv4Addr::new(10, 60, 0, 1), Ipv4Addr::new(10, 60, 0, 2))],
+            ipv6_ranges: Vec::new(),
         }],
         ..Default::default()
     };
@@ -1281,4 +1282,107 @@ async fn packets_from_the_cp_function() {
     let (octets, to) = sent.expect("relayed");
     assert_eq!(to, std::net::SocketAddr::from((GNB, 2152)));
     assert_eq!(corus_gtpu::parse_g_pdu(&octets).unwrap().payload, ra);
+}
+
+/// IPv6 /64s chosen by the UPF (CHV6), alone and with an IPv4 address
+/// (ADR 0007).
+#[tokio::test]
+async fn ue_prefixes_chosen_by_the_upf() {
+    use corus_pfcp::types::message as m;
+    use std::net::Ipv6Addr;
+    let config = corus_upf::config::Config {
+        n3: corus_upf::config::N3Config {
+            address: N3,
+            interface: "lo".into(),
+        },
+        ue_pools: vec![corus_upf::config::UePool {
+            dnn: "internet".into(),
+            network_instance: None,
+            ranges: vec![(Ipv4Addr::new(10, 60, 0, 1), Ipv4Addr::new(10, 60, 0, 2))],
+            ipv6_ranges: vec![("fd00:46::".parse().unwrap(), "fd00:46:0:1::".parse().unwrap())],
+        }],
+        ..Default::default()
+    };
+    let memory = std::sync::Arc::new(corus_upf::datapath::Memory::default());
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    corus_upf::serve(&config, socket, memory.clone(), std::future::pending())
+        .await
+        .unwrap();
+    let mut smf = Peer::new(addr).await;
+    smf.request(
+        m::ASSOCIATION_SETUP_REQUEST,
+        None,
+        vec![SMF.to_ie(), ies::recovery_time_stamp(1)],
+    )
+    .await;
+
+    // A downlink PDR asking for addresses (S/D).
+    let choose = |v4: bool| {
+        Ie::grouped(
+            t::CREATE_PDR,
+            vec![
+                ies::pdr_id(1),
+                ies::precedence(255),
+                Ie::grouped(
+                    t::PDI,
+                    vec![
+                        ies::source_interface(interface::CORE),
+                        ies::network_instance("internet"),
+                        ies::ChooseUe {
+                            v4,
+                            v6: true,
+                            destination: true,
+                        }
+                        .to_ie(),
+                    ],
+                ),
+                ies::far_id(1),
+            ],
+        )
+    };
+    let chosen = |response: &corus_pfcp::Message| {
+        let created = response.ie(t::CREATED_PDR).expect("a created PDR");
+        ies::UeIp::from_ie(created.child(t::UE_IP_ADDRESS).expect("the UE addresses")).unwrap()
+    };
+    let prefix = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+    let key6 = |a: Ipv6Addr| u64::from_ne_bytes(a.octets()[..8].try_into().unwrap());
+
+    let both = smf.establish_with(0x40, vec![choose(true), forwarding_far()]).await;
+    assert_eq!(cause_of(&both), cause::REQUEST_ACCEPTED);
+    let ue = chosen(&both);
+    assert_eq!(ue.ipv4, Some(Ipv4Addr::new(10, 60, 0, 1)));
+    assert_eq!(ue.ipv6, Some(prefix("fd00:46::")));
+    assert!(ue.destination);
+    assert!(
+        memory
+            .downlink6
+            .lock()
+            .unwrap()
+            .contains_key(&key6(prefix("fd00:46::")))
+    );
+    assert!(memory.downlink.lock().unwrap().contains_key(&be_key([10, 60, 0, 1])));
+
+    let v6 = smf.establish_with(0x41, vec![choose(false), forwarding_far()]).await;
+    let ue = chosen(&v6);
+    assert_eq!((ue.ipv4, ue.ipv6), (None, Some(prefix("fd00:46:0:1::"))));
+    let used_up = smf.establish_with(0x42, vec![choose(false), forwarding_far()]).await;
+    assert_eq!(
+        cause_of(&used_up),
+        cause::NO_RESOURCES_AVAILABLE,
+        "the /64s are used up"
+    );
+    // Rejected for want of a /64: the IPv4 address it got goes back.
+    let rejected = smf.establish_with(0x43, vec![choose(true), forwarding_far()]).await;
+    assert_eq!(cause_of(&rejected), cause::NO_RESOURCES_AVAILABLE);
+
+    // Freed with its session.
+    let deleted = smf
+        .request(m::SESSION_DELETION_REQUEST, Some(upf_seid(&v6)), vec![])
+        .await;
+    assert_eq!(cause_of(&deleted), cause::REQUEST_ACCEPTED);
+    let again = smf.establish_with(0x44, vec![choose(true), forwarding_far()]).await;
+    let ue = chosen(&again);
+    assert_eq!(ue.ipv4, Some(Ipv4Addr::new(10, 60, 0, 2)));
+    assert_eq!(ue.ipv6, Some(prefix("fd00:46:0:1::")));
 }

@@ -440,6 +440,37 @@ pub struct UeIp {
     pub destination: bool,
 }
 
+/// What a UE IP Address IE asks the UP function to choose (§8.2.62): an
+/// IPv4 address (CHV4), an IPv6 prefix (CHV6), or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChooseUe {
+    pub v4: bool,
+    pub v6: bool,
+    /// S/D: for a destination (downlink PDRs).
+    pub destination: bool,
+}
+
+impl ChooseUe {
+    /// `None` if the IE asks for no choice.
+    pub fn from_ie(ie: &Ie) -> Result<Option<Self>, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        let (v4, v6) = (flags & 0x10 != 0, flags & 0x20 != 0);
+        Ok((v4 || v6).then_some(ChooseUe {
+            v4,
+            v6,
+            destination: flags & 0x04 != 0,
+        }))
+    }
+
+    pub fn to_ie(&self) -> Ie {
+        Ie::new(
+            t::UE_IP_ADDRESS,
+            vec![u8::from(self.v4) << 4 | u8::from(self.v6) << 5 | u8::from(self.destination) << 2],
+        )
+    }
+}
+
 impl UeIp {
     pub fn to_ie(&self) -> Ie {
         let mut v =
@@ -488,14 +519,6 @@ pub struct UeIpAddress {
 }
 
 impl UeIpAddress {
-    /// Whether the IE asks the UP function to choose an IPv4 address
-    /// (CHV4, §8.2.62), and whether it is a destination (S/D).
-    pub fn choose_v4(ie: &Ie) -> Result<Option<bool>, Error> {
-        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
-        let flags = *o.first().ok_or(Error::Truncated)?;
-        Ok((flags & 0x10 != 0).then_some(flags & 0x04 != 0))
-    }
-
     pub fn to_ie(&self) -> Ie {
         let mut v = vec![0x02 | u8::from(self.destination) << 2];
         v.extend_from_slice(&self.ipv4.octets());
@@ -818,6 +841,35 @@ impl VolumeMeasurement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn choose_ue() {
+        use super::ChooseUe;
+        for c in [
+            ChooseUe {
+                v4: true,
+                v6: false,
+                destination: true,
+            },
+            ChooseUe {
+                v4: false,
+                v6: true,
+                destination: false,
+            },
+            ChooseUe {
+                v4: true,
+                v6: true,
+                destination: true,
+            },
+        ] {
+            assert_eq!(ChooseUe::from_ie(&c.to_ie()).unwrap(), Some(c));
+        }
+        let fixed = super::UeIp {
+            ipv4: Some(std::net::Ipv4Addr::LOCALHOST),
+            ipv6: None,
+            destination: false,
+        };
+        assert_eq!(ChooseUe::from_ie(&fixed.to_ie()).unwrap(), None);
+    }
 
     #[test]
     fn volume_measurement_round_trip() {

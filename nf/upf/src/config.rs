@@ -103,7 +103,8 @@ pub struct N6Network {
     pub gateway: Option<Ipv4Addr>,
 }
 
-/// UE IPv4 addresses for a DNN (TS 28.541 DnnUpfInfoItem).
+/// UE addresses for a DNN (TS 28.541 DnnUpfInfoItem): IPv4 addresses and
+/// IPv6 /64 prefixes (ADR 0007).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct UePool {
@@ -112,6 +113,8 @@ pub struct UePool {
     pub network_instance: Option<String>,
     /// First and last addresses.
     pub ranges: Vec<(Ipv4Addr, Ipv4Addr)>,
+    /// First and last /64 prefixes (their first addresses).
+    pub ipv6_ranges: Vec<(std::net::Ipv6Addr, std::net::Ipv6Addr)>,
 }
 
 /// How packets are forwarded.

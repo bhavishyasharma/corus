@@ -58,7 +58,8 @@ Each lands with its tests and passes CI before the next:
 3. UPF: PDRs from the CP function (the RA path), as tunnels.
 4. SMF and AMF: session types, IPv6 prefix pools, NAS and NGAP, the SMF's
    GTP-U endpoint and its Router Advertisements; tests in process.
-5. UPF: CHV6 from upfInfo's `ipv6PrefixRanges`.
+5. UPF: CHV6 from upfInfo's `ipv6PrefixRanges` (a range's start is the
+   first /64 of its start prefix, its end the last /64 of its end prefix).
 6. Later: IPv6 SDF filters and Router Solicitations; N3 and N9 over IPv6.
 
 ## Consequences
