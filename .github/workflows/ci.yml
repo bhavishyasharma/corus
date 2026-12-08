@@ -78,7 +78,7 @@ jobs:
           mkdir -p lab/out/bin
           cp target/release/corus-upf target/release/examples/pfcp-session target/release/corus-test-em lab/out/bin/
           cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
-          sudo lab/upf-datapath.sh
+          sudo --preserve-env=GITHUB_ACTIONS lab/upf-datapath.sh
 
   k8s:
     # The VNF packages on Kubernetes (deploy/test/k8s): every NF's image
