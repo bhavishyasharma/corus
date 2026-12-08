@@ -181,8 +181,7 @@ impl Ebpf {
         if let Some(n4) = n4 {
             spawn_n3(
                 n4,
-                gtpu.try_clone().context("cloning the GTP-U socket")?,
-                relay6()?,
+                (gtpu.try_clone().context("cloning the GTP-U socket")?, relay6()?),
                 N3::new(n3_address),
                 relays.clone(),
                 uplink.clone(),
@@ -193,8 +192,7 @@ impl Ebpf {
         if let (Some(socket), Some(a)) = (gtpu6.as_ref(), n3_address6) {
             spawn_n3(
                 socket.try_clone()?,
-                gtpu.try_clone().context("cloning the GTP-U socket")?,
-                relay6()?,
+                (gtpu.try_clone().context("cloning the GTP-U socket")?, relay6()?),
                 N3::new(a),
                 relays.clone(),
                 uplink.clone(),
@@ -204,8 +202,7 @@ impl Ebpf {
         }
         spawn_n3(
             gtpu.try_clone().context("cloning the GTP-U socket")?,
-            gtpu.try_clone().context("cloning the GTP-U socket")?,
-            relay6()?,
+            (gtpu.try_clone().context("cloning the GTP-U socket")?, relay6()?),
             N3::new(n3_address),
             relays.clone(),
             uplink.clone(),
@@ -451,12 +448,11 @@ impl Datapath for Ebpf {
 /// Read the GTP-U messages the program passes up on N3 (signalling,
 /// G-PDUs on unknown TEIDs, G-PDUs to relay) and do what [`N3`] says:
 /// answer, relay, or hand an event to the N4 side.
-/// `socket` receives and answers; `relay_socket` (the N3 address's) sends
-/// down tunnels.
+/// `socket` receives and answers; `relay_sockets` (the N3 addresses',
+/// IPv4 and IPv6) send down tunnels.
 fn spawn_n3(
     socket: UdpSocket,
-    relay_socket: UdpSocket,
-    relay_socket6: Option<UdpSocket>,
+    (relay_socket, relay_socket6): (UdpSocket, Option<UdpSocket>),
     n3: N3,
     relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
     uplink: Arc<Mutex<HashMap<MapData, u32, [u8; UplinkRule::SIZE]>>>,
