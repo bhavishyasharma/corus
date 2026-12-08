@@ -45,7 +45,7 @@ use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE,
     BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, COUNTER_DOWNLINK,
     COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT,
-    LINK_LOCAL6, Policer, ROUTE_CP, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, remote_v4,
+    LINK_LOCAL6, PPI_PRESENT, Policer, ROUTE_CP, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -112,12 +112,6 @@ const IPV6: usize = 40;
 const IPPROTO_UDP: u8 = 17;
 /// GTP-U message type of a G-PDU (TS 29.281 §6.1).
 const G_PDU: u8 = 0xff;
-/// The outer headers added downlink: IPv4, UDP, the GTP-U header (8), its
-/// sequence number, N-PDU number and next extension type (4), and a PDU
-/// session container (4).
-const OUTER: usize = IPV4 + UDP + 16;
-/// The same over IPv6.
-const OUTER6: usize = IPV6 + UDP + 16;
 /// Octets checksummed at a time, and at most how many times: packets of up
 /// to 4 KiB (an XDP frame is a page).
 const CHUNK: usize = 512;
@@ -459,7 +453,8 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     let mtu = config(CONFIG_N3_MTU) as usize;
     if rule.action == ACTION_TUNNEL
         && mtu != 0
-        && unsafe { TUNNELS.get(&teid) }.is_some_and(|t| outer_len(t) + inner_len > mtu)
+        && unsafe { TUNNELS.get(&teid) }
+            .is_some_and(|t| outer_len(t, ppp((t.rqi, t.ppi), rule.toward_ue == 0)) + inner_len > mtu)
     {
         return Ok(XDP_PASS);
     }
@@ -560,7 +555,14 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     add_usage(rule.session, counted_qfi, octets, !toward_ue);
     // The QFI goes with the packet; the container says its direction.
     let out_qfi = if qfi != 0 { qfi } else { target.qfi };
-    encapsulate(ctx, &target, out_qfi, !toward_ue, octets as usize)
+    encapsulate(
+        ctx,
+        &target,
+        out_qfi,
+        (target.rqi, target.ppi),
+        !toward_ue,
+        octets as usize,
+    )
 }
 
 /// Copy the IP packet of `total` octets after the Ethernet header to
@@ -625,10 +627,14 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
+    // The QoS flow's QFI, RQI and PPI, or the default flow's.
     let mut qfi = rule.qfi;
+    let mut marks = (rule.rqi, rule.ppi);
     if rule.flows != 0 {
         let (proto, port) = proto_port(ctx, ipv6, 0)?;
-        qfi = best_flow(&DL_FLOWS, rule.session, remote(ctx, ipv6, true)?, proto, port).map_or(qfi, |f| f.qfi);
+        if let Some(f) = best_flow(&DL_FLOWS, rule.session, remote(ctx, ipv6, true)?, proto, port) {
+            (qfi, marks) = (f.qfi, (f.rqi, f.ppi));
+        }
     }
     let (within, gbr) = flow_policer(rule.session, qfi, inner_len as u64, false);
     if !within || (!gbr && !within_rate(rule.session, inner_len as u64, false)) {
@@ -638,57 +644,109 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     // Too long for N3 once encapsulated: userspace sends it, and the kernel
     // fragments the outer packet.
     let mtu = config(CONFIG_N3_MTU) as usize;
-    if mtu != 0 && outer_len(&rule) + inner_len > mtu {
+    if mtu != 0 && outer_len(&rule, ppp(marks, false)) + inner_len > mtu {
         buffer(ctx, rule.session, inner_len, 0);
         return Ok(XDP_DROP);
     }
 
     count(COUNTER_DOWNLINK);
     add_usage(rule.session, qfi, inner_len as u64, false);
-    encapsulate(ctx, &rule, qfi, false, inner_len)
+    encapsulate(ctx, &rule, qfi, marks, false, inner_len)
 }
 
-/// The outer headers `rule` puts on a packet: over IPv4 or IPv6.
+/// The GTP-U header's length: 8 octets, the sequence number, N-PDU number
+/// and next extension type (4), and a PDU session container of one
+/// 4-octet unit, or of two when its DL PDU session information carries a
+/// PPI.
+const GTP: usize = 16;
+const GTP_PPI: usize = 20;
+
+/// Whether a packet with `marks` (a rule's or flow's RQI and PPI) carries a
+/// Paging Policy Indicator: downlink only.
 #[inline(always)]
-fn outer_len(rule: &DownlinkRule) -> usize {
-    if rule.outer6 != 0 { OUTER6 } else { OUTER }
+fn ppp(marks: (u8, u8), uplink: bool) -> bool {
+    !uplink && marks.1 & PPI_PRESENT != 0
 }
 
-/// The GTP-U header with a PDU session container holding `qfi` (UL PDU
-/// session information if `uplink`) for a T-PDU of `inner_len` octets.
+/// The outer headers `rule` puts on a packet: over IPv4 or IPv6, with a
+/// PPI (`ppp`) or not.
 #[inline(always)]
-fn gtp_u(h: &mut [u8], teid: u32, qfi: u8, uplink: bool, inner_len: usize) {
+fn outer_len(rule: &DownlinkRule, ppp: bool) -> usize {
+    let ip = if rule.outer6 != 0 { IPV6 } else { IPV4 };
+    ip + UDP + if ppp { GTP_PPI } else { GTP }
+}
+
+/// The GTP-U header (of `G` octets) with a PDU session container for a
+/// T-PDU of `inner_len` octets: UL PDU session information with `qfi` if
+/// `uplink`, else DL PDU session information with `qfi` and `marks` (RQI,
+/// and the PPI if `G` has room for it; TS 38.415 §5.5.2.1).
+#[inline(always)]
+fn gtp_u<const G: usize>(teid: u32, qfi: u8, marks: (u8, u8), uplink: bool, inner_len: usize) -> [u8; G] {
+    let mut h = [0u8; G];
     // GTP-U: version 1, PT, E; G-PDU; the length after the first 8 octets.
     h[0] = 0x34;
     h[1] = G_PDU;
-    h[2..4].copy_from_slice(&((8 + inner_len) as u16).to_be_bytes());
+    h[2..4].copy_from_slice(&((G - 8 + inner_len) as u16).to_be_bytes());
     h[4..8].copy_from_slice(&teid.to_ne_bytes());
-    h[8..11].copy_from_slice(&[0, 0, 0]);
     h[11] = PDU_SESSION_CONTAINER;
-    // PDU session container: one 4-octet unit, DL or UL PDU session
-    // information (PDU type 0 or 1, TS 38.415), the QFI, no further
-    // extension.
-    h[12] = 1;
+    // The container: its length in 4-octet units, the PDU type (0 DL, 1
+    // UL), PPP, RQI and the QFI, the PPI, padding, and no further
+    // extension (the last octet, left 0).
+    h[12] = ((G - 12) / 4) as u8;
     h[13] = if uplink { 0x10 } else { 0x00 };
     h[14] = qfi & 0x3f;
-    h[15] = 0;
+    if !uplink {
+        if marks.0 != 0 {
+            h[14] |= 0x40;
+        }
+        if G == GTP_PPI {
+            h[14] |= 0x80;
+            h[15] = (marks.1 & 0x07) << 5;
+        }
+    }
+    h
 }
 
 /// Put outer IPv4 or IPv6/UDP/GTP-U headers, as `rule` says (the tunnel's
 /// TEID and far end, the outer source and DSCP), on the IP packet of
 /// `inner_len` octets after the Ethernet header, with a PDU session
-/// container holding `qfi` (UL PDU session information if `uplink`), and
-/// redirect it to the rule's next hop.
+/// container holding `qfi` (UL PDU session information if `uplink`; DL
+/// with `marks`, the RQI and PPI, otherwise), and redirect it to the
+/// rule's next hop.
 #[inline(always)]
-fn encapsulate(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, inner_len: usize) -> Result<u32, ()> {
-    if rule.outer6 != 0 {
-        return encapsulate6(ctx, rule, qfi, uplink, inner_len);
+fn encapsulate(
+    ctx: &XdpContext,
+    rule: &DownlinkRule,
+    qfi: u8,
+    marks: (u8, u8),
+    uplink: bool,
+    inner_len: usize,
+) -> Result<u32, ()> {
+    match (rule.outer6 != 0, ppp(marks, uplink)) {
+        (false, false) => encapsulate4::<GTP>(ctx, rule, qfi, marks, uplink, inner_len),
+        (false, true) => encapsulate4::<GTP_PPI>(ctx, rule, qfi, marks, uplink, inner_len),
+        (true, false) => encapsulate6::<GTP>(ctx, rule, qfi, marks, uplink, inner_len),
+        (true, true) => encapsulate6::<GTP_PPI>(ctx, rule, qfi, marks, uplink, inner_len),
     }
-    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(OUTER as i32)) } != 0 {
+}
+
+/// [`encapsulate`] over IPv4, with a GTP-U header of `G` octets.
+#[inline(always)]
+fn encapsulate4<const G: usize>(
+    ctx: &XdpContext,
+    rule: &DownlinkRule,
+    qfi: u8,
+    marks: (u8, u8),
+    uplink: bool,
+    inner_len: usize,
+) -> Result<u32, ()> {
+    let outer = IPV4 + UDP + G;
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(outer as i32)) } != 0 {
         return Err(());
     }
-    let p = at::<[u8; ETH + OUTER]>(ctx, 0)?;
-    let mut h = [0u8; ETH + OUTER];
+    let p = at::<[u8; ETH + IPV4 + UDP]>(ctx, 0)?;
+    let g = at::<[u8; G]>(ctx, ETH + IPV4 + UDP)?;
+    let mut h = [0u8; ETH + IPV4 + UDP];
 
     // Ethernet, to the next hop on N3.
     h[0..6].copy_from_slice(&rule.dmac);
@@ -699,7 +757,7 @@ fn encapsulate(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, inn
     let ip = ETH;
     h[ip] = 0x45;
     h[ip + 1] = rule.tos;
-    h[ip + 2..ip + 4].copy_from_slice(&((OUTER + inner_len) as u16).to_be_bytes());
+    h[ip + 2..ip + 4].copy_from_slice(&((outer + inner_len) as u16).to_be_bytes());
     h[ip + 8] = 64;
     h[ip + 9] = IPPROTO_UDP;
     h[ip + 12..ip + 16].copy_from_slice(&rule.n3_ipv4.to_ne_bytes());
@@ -718,12 +776,12 @@ fn encapsulate(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, inn
     let udp = ip + IPV4;
     h[udp..udp + 2].copy_from_slice(&GTPU_PORT.to_be_bytes());
     h[udp + 2..udp + 4].copy_from_slice(&GTPU_PORT.to_be_bytes());
-    h[udp + 4..udp + 6].copy_from_slice(&((UDP + 16 + inner_len) as u16).to_be_bytes());
+    h[udp + 4..udp + 6].copy_from_slice(&((UDP + G + inner_len) as u16).to_be_bytes());
 
-    let gtp = udp + UDP;
-    gtp_u(&mut h[gtp..gtp + 16], rule.teid, qfi, uplink, inner_len);
-
-    unsafe { ptr::write_unaligned(p, h) };
+    unsafe {
+        ptr::write_unaligned(p, h);
+        ptr::write_unaligned(g, gtp_u::<G>(rule.teid, qfi, marks, uplink, inner_len));
+    }
     Ok(unsafe { bpf_redirect(rule.ifindex, 0) } as u32)
 }
 
@@ -731,11 +789,18 @@ fn encapsulate(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, inn
 /// §8.1): it covers the pseudo-header, the UDP and GTP-U headers and the
 /// whole T-PDU. A packet too long to checksum is dropped.
 #[inline(always)]
-fn encapsulate6(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, inner_len: usize) -> Result<u32, ()> {
-    let udp_len = UDP + 16 + inner_len;
+fn encapsulate6<const G: usize>(
+    ctx: &XdpContext,
+    rule: &DownlinkRule,
+    qfi: u8,
+    marks: (u8, u8),
+    uplink: bool,
+    inner_len: usize,
+) -> Result<u32, ()> {
+    let udp_len = UDP + G + inner_len;
     // The pseudo-header (source, destination, upper-layer length, next
-    // header), then the UDP header (checksum 0) and the GTP-U header.
-    let mut pseudo = [0u8; 64];
+    // header), then the UDP header (checksum 0); then the GTP-U header.
+    let mut pseudo = [0u8; 48];
     pseudo[0..16].copy_from_slice(&rule.n3_ipv6);
     pseudo[16..32].copy_from_slice(&rule.gnb_ipv6);
     pseudo[32..36].copy_from_slice(&(udp_len as u32).to_be_bytes());
@@ -743,12 +808,17 @@ fn encapsulate6(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, in
     pseudo[40..42].copy_from_slice(&GTPU_PORT.to_be_bytes());
     pseudo[42..44].copy_from_slice(&GTPU_PORT.to_be_bytes());
     pseudo[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
-    gtp_u(&mut pseudo[48..64], rule.teid, qfi, uplink, inner_len);
+    let mut gtp = gtp_u::<G>(rule.teid, qfi, marks, uplink, inner_len);
     let Ok(sum) = checksum_packet(ctx, ETH, inner_len) else {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     };
-    let sum = unsafe { bpf_csum_diff(ptr::null_mut(), 0, pseudo.as_mut_ptr() as *mut u32, 64, sum) };
+    let sum = unsafe { bpf_csum_diff(ptr::null_mut(), 0, pseudo.as_mut_ptr() as *mut u32, 48, sum) };
+    let sum = if sum < 0 {
+        sum
+    } else {
+        unsafe { bpf_csum_diff(ptr::null_mut(), 0, gtp.as_mut_ptr() as *mut u32, G as u32, sum as u32) }
+    };
     if sum < 0 {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
@@ -763,11 +833,13 @@ fn encapsulate6(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, in
         c => c,
     };
 
-    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(OUTER6 as i32)) } != 0 {
+    let outer = IPV6 + UDP + G;
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(outer as i32)) } != 0 {
         return Err(());
     }
-    let p = at::<[u8; ETH + OUTER6]>(ctx, 0)?;
-    let mut h = [0u8; ETH + OUTER6];
+    let p = at::<[u8; ETH + IPV6 + UDP]>(ctx, 0)?;
+    let g = at::<[u8; G]>(ctx, ETH + IPV6 + UDP)?;
+    let mut h = [0u8; ETH + IPV6 + UDP];
     h[0..6].copy_from_slice(&rule.dmac);
     h[6..12].copy_from_slice(&rule.smac);
     h[12..14].copy_from_slice(&ETH_P_IPV6.to_be_bytes());
@@ -783,10 +855,13 @@ fn encapsulate6(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, in
     h[ip + 24..ip + 40].copy_from_slice(&rule.gnb_ipv6);
 
     let udp = ip + IPV6;
-    h[udp..udp + UDP + 16].copy_from_slice(&pseudo[40..64]);
+    h[udp..udp + UDP].copy_from_slice(&pseudo[40..48]);
     h[udp + 6..udp + 8].copy_from_slice(&checksum.to_ne_bytes());
 
-    unsafe { ptr::write_unaligned(p, h) };
+    unsafe {
+        ptr::write_unaligned(p, h);
+        ptr::write_unaligned(g, gtp);
+    }
     Ok(unsafe { bpf_redirect(rule.ifindex, 0) } as u32)
 }
 

@@ -41,8 +41,8 @@ use corus_pfcp::{Ie, Message};
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
-    FlowValue, Policer, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6,
-    be_port, remote_v4,
+    FlowValue, PPI_PRESENT, Policer, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, be_key,
+    be_key6, be_port, remote_v4,
 };
 
 use crate::datapath::Datapath;
@@ -101,6 +101,18 @@ struct Qer {
     dl_closed: bool,
     /// The GBR (uplink, downlink, kbit/s) of a GBR QoS flow.
     gbr: Option<(u64, u64)>,
+    /// Reflective QoS (TS 29.244 §8.2.88): the RQI in downlink packets.
+    rqi: bool,
+    /// The Paging Policy Indicator for downlink packets (§8.2.116).
+    ppi: Option<u8>,
+}
+
+impl Qer {
+    /// Its RQI and PPI as the datapath's rules hold them
+    /// ([`corus_upf_common::PPI_PRESENT`]).
+    fn marks(&self) -> (u8, u8) {
+        (u8::from(self.rqi), self.ppi.map_or(0, |p| PPI_PRESENT | p))
+    }
 }
 
 fn parse_qer(ie: &Ie) -> Result<(u32, Qer), Reject> {
@@ -122,6 +134,14 @@ fn update_qer(qer: &mut Qer, ie: &Ie) -> Result<(), Reject> {
     // Laid out as an MBR.
     if let Some(gbr) = ie.child(t::GBR) {
         qer.gbr = Some(ies::read_mbr(gbr)?);
+    }
+    // RQI in bit 1, PPI in bits 3 to 1; an Update QER without them keeps
+    // what it had.
+    if let Some(rqi) = ie.child(t::RQI) {
+        qer.rqi = rqi.octets().and_then(|o| o.first()).is_some_and(|o| o & 0x01 != 0);
+    }
+    if let Some(ppi) = ie.child(t::PAGING_POLICY_INDICATOR) {
+        qer.ppi = ppi.octets().and_then(|o| o.first()).map(|o| o & 0x07);
     }
     if let Some(gate) = ie.child(t::GATE_STATUS) {
         let o = *gate
@@ -286,6 +306,8 @@ struct Session {
     /// The session's QER (its own PDRs'): the default QFI and the AMBR.
     session_qer: Option<u32>,
     qfi: u8,
+    /// The session QER's RQI and PPI (see [`Qer::marks`]).
+    marks: (u8, u8),
     /// QoS flow rules installed, to remove when they change.
     /// With their QFIs, for reporting a held packet's.
     flow_keys: HashMap<FlowKey, FlowValue>,
@@ -921,6 +943,7 @@ impl Sessions {
             qers: BTreeMap::new(),
             session_qer: None,
             qfi: 0,
+            marks: (0, 0),
             flow_keys: HashMap::new(),
             ul_flow_keys: Vec::new(),
             bar: None,
@@ -1845,8 +1868,8 @@ impl Sessions {
         // Forwarding again by now, or too long for the datapath to send:
         // sent from here, with its flow's QFI.
         if let Some(mut rule) = s.forwarding {
-            if let Some(qfi) = packet_qfi(s, &packet) {
-                rule.qfi = qfi;
+            if let Some(flow) = packet_flow(s, &packet) {
+                (rule.qfi, rule.rqi, rule.ppi) = (flow.qfi, flow.rqi, flow.ppi);
             }
             send_held(&*self.datapath, s, &rule, &packet);
             return None;
@@ -2068,6 +2091,8 @@ impl Sessions {
                             DownlinkRule {
                                 action: ACTION_FORWARD,
                                 qfi: session.qfi,
+                                rqi: session.marks.0,
+                                ppi: session.marks.1,
                                 tos: f.tos,
                                 session: session.index,
                                 ..Default::default()
@@ -2092,6 +2117,8 @@ impl Sessions {
                             ACTION_DROP
                         },
                         qfi: session.qfi,
+                        rqi: session.marks.0,
+                        ppi: session.marks.1,
                         flows,
                         tos: far.map_or(0, |f| f.tos),
                         n3_ipv4: be_key(self.n3.octets()),
@@ -2194,6 +2221,7 @@ fn derive_qos(session: &mut Session) {
         .find_map(|p| p.qer_ids.first().copied());
     let qer = session.session_qer.and_then(|id| session.qers.get(&id));
     session.qfi = qer.and_then(|q| q.qfi).unwrap_or(0);
+    session.marks = qer.map_or((0, 0), Qer::marks);
     session.mbr = qer.and_then(|q| q.mbr);
 }
 
@@ -2257,10 +2285,12 @@ impl Sessions {
                         proto: f.protocol.unwrap_or(0),
                         _pad: 0,
                     };
+                    let (rqi, ppi) = qer.map_or((0, 0), Qer::marks);
                     let value = FlowValue {
                         qfi,
                         route,
-                        _pad: [0; 2],
+                        rqi,
+                        ppi,
                         precedence: pdr.precedence,
                     };
                     let e = keys.entry(key).or_insert(value);
@@ -2407,24 +2437,29 @@ fn downlink_report(s: &Session, qfi: Option<u8>) -> Option<Report> {
 /// The QFI a downlink IP packet to `ue` goes with: its QoS flow's, as the
 /// datapath would choose it, or the session's default.
 fn packet_qfi(s: &Session, packet: &[u8]) -> Option<u8> {
-    let default = (s.qfi != 0).then_some(s.qfi);
+    packet_flow(s, packet).map(|f| f.qfi).or((s.qfi != 0).then_some(s.qfi))
+}
+
+/// The QoS flow of the session's a downlink IP packet matches, as the
+/// datapath would choose it.
+fn packet_flow(s: &Session, packet: &[u8]) -> Option<FlowValue> {
     // The protocol (IPv6's next header), the remote (source) address and
     // where the transport header is, as the XDP program reads them.
     let (proto, remote, transport) = match packet.first().map(|v| v >> 4) {
         Some(4) => {
             let (Some(&proto), Some(remote)) = (packet.get(9), packet.get(12..16)) else {
-                return default;
+                return None;
             };
             let transport = (packet[0] == 0x45).then_some(20);
             (proto, remote_v4(remote.try_into().expect("4")), transport)
         }
         Some(6) => {
             let (Some(&proto), Some(remote)) = (packet.get(6), packet.get(8..24)) else {
-                return default;
+                return None;
             };
             (proto, remote.try_into().expect("16"), Some(40))
         }
-        _ => return default,
+        _ => return None,
     };
     let port = match transport.and_then(|t| packet.get(t..t + 2)) {
         Some(p) if matches!(proto, 6 | 17 | 132) => u16::from_ne_bytes([p[0], p[1]]),
@@ -2434,8 +2469,7 @@ fn packet_qfi(s: &Session, packet: &[u8]) -> Option<u8> {
         .iter()
         .filter_map(|k| s.flow_keys.get(k))
         .min_by_key(|v| v.precedence)
-        .map(|v| v.qfi)
-        .or((s.qfi != 0).then_some(s.qfi))
+        .copied()
 }
 
 /// Send a held packet down the session's tunnel, counting it for usage.

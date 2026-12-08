@@ -193,6 +193,10 @@ pub struct Rules {
     /// The SMF's GTP-U tunnel for the session's Router Solicitations: its
     /// address and the TEID.
     pub smf_tunnel: Option<(Ipv4Addr, u32)>,
+    /// For the default QoS flow's downlink: Reflective QoS (the RQI) and a
+    /// Paging Policy Indicator (TS 29.244 §8.2.88, §8.2.116).
+    pub rqi: bool,
+    pub ppi: Option<u8>,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -296,6 +300,12 @@ pub async fn establish(
     ];
     if let Some((uplink, downlink)) = rules.ambr_kbps {
         qer.push(ies::mbr(uplink, downlink));
+    }
+    if rules.rqi {
+        qer.push(Ie::new(t::RQI, vec![0x01]));
+    }
+    if let Some(ppi) = rules.ppi {
+        qer.push(Ie::new(t::PAGING_POLICY_INDICATOR, vec![ppi & 0x07]));
     }
     let qer = Ie::grouped(t::CREATE_QER, qer);
     let n3 = choose_n3(Some(N3_CHOOSE_ID));

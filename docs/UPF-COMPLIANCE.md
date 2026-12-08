@@ -119,7 +119,12 @@ item when it lands, with the commit.
   classifier routes its filters' traffic out locally or to one remote PSA.
   N9 shares N3's interface and address. The IPv6 branching point comes with
   F1.
-- [ ] **F4** Reflective QoS (RQI) and Paging Policy Indicator.
+- [x] **F4** Reflective QoS (RQI) and Paging Policy Indicator: a QER's RQI
+  (TS 29.244 §8.2.88) and PPI (§8.2.116) go into the DL PDU session
+  information of its packets (TS 38.415 §5.5.2.1; a PPI makes the PDU
+  session container two units long), in XDP and from userspace. The SMF
+  can ask for them on the default flow's QER. The CI datapath test checks
+  them over an IPv6 N3.
 - [ ] **F5** GBR enforcement, packet rate, QoS monitoring.
 - [x] **F6** Application detection: PFD Management, Application ID. PDRs
   with an Application ID match its PFDs' flow descriptions (as SDF filters;

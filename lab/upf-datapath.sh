@@ -20,7 +20,7 @@
 # moves to the target the gNB gets an End Marker.
 # Last, N3 over IPv6: a second session (UE 10.45.0.3) whose gNB is
 # fd00:200::2; its echo replies come down an IPv6 tunnel the XDP program
-# builds, UDP checksum and all.
+# builds, UDP checksum and all, with the RQI and a Paging Policy Indicator.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -323,8 +323,10 @@ wait "$RS_LISTENER" || { cat "$RUN/rs.out"; echo "FAIL: no router solicitation r
 cat "$RUN/rs.out" | tee -a "$RUN/test.out"
 
 # N3 over IPv6 (ADR 0007, 6c): a session whose gNB has only an IPv6
-# address, from another SMF Node ID (127.0.0.3).
-PFCP_SESSION_BIND=127.0.0.3:0 "$B/pfcp-session" 127.0.0.2:8805 10.45.0.3 fd00:200::2 $GNB6_TEID \
+# address, from another SMF Node ID (127.0.0.3). Its default flow has
+# Reflective QoS and Paging Policy Indicator 5: the PDU session container
+# grows to two units (TS 38.415 §5.5.2.1).
+PFCP_SESSION_BIND=127.0.0.3:0 PFCP_SESSION_PPI=5 "$B/pfcp-session" 127.0.0.2:8805 10.45.0.3 fd00:200::2 $GNB6_TEID \
   > "$RUN/pfcp-session6.out" 2>&1 &
 for _ in $(seq 150); do [ -s "$RUN/pfcp-session6.out" ] && break; sleep 0.1; done
 UL6_TEID=$(sed -n 1p "$RUN/pfcp-session6.out")
@@ -377,8 +379,11 @@ for size in (5, 1201):
     assert frm[0] == UPF, frm
     flags, mtype, length, teid = struct.unpack("!BBHI", got[:8])
     assert teid == gnb_teid, hex(teid)
-    assert got[11] == 0x85 and got[14] & 0x3f == 1, "PDU session container, QFI 1"
-    reply = got[16:]
+    assert length == len(got) - 8, f"GTP-U length {length}, {len(got)} octets"
+    assert got[11] == 0x85 and got[12] == 2, f"a PDU session container of 2 units: {got[8:20].hex()}"
+    assert got[13] == 0 and got[14] == 0x80 | 0x40 | 1, f"DL, PPP, RQI, QFI 1: {got[13:15].hex()}"
+    assert got[15] == 5 << 5 and got[19] == 0, f"PPI 5, no further extension: {got[15:20].hex()}"
+    reply = got[20:]
     assert len(reply) == 20 + 8 + size and reply[20] == 0, "an ICMP echo reply"
     assert reply[24:28] == struct.pack("!HH", 0x4321, size), "the echo's identifier and sequence"
     udp = None
@@ -388,5 +393,5 @@ for size in (5, 1201):
             udp = d
     pseudo = socket.inet_pton(socket.AF_INET6, UPF) + socket.inet_pton(socket.AF_INET6, GNB) + struct.pack("!I3xB", len(udp), 17)
     assert udp[6:8] != b"\0\0" and csum(pseudo + udp) == 0, f"UDP checksum {udp[6:8].hex()}"
-    print(f"PASS: a {len(reply)}-octet echo reply over an IPv6 N3, GTP-U TEID {teid:#x}, UDP checksum {udp[6:8].hex()}")
+    print(f"PASS: a {len(reply)}-octet echo reply over an IPv6 N3, GTP-U TEID {teid:#x}, RQI and PPI 5, UDP checksum {udp[6:8].hex()}")
 PY

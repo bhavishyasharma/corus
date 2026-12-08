@@ -708,14 +708,27 @@ async fn flows_by_precedence_marking_and_gbr() {
             ),
         ],
     );
+    // Reflective QoS and a Paging Policy Indicator (TS 29.244 §8.2.88,
+    // §8.2.116) on QERs.
+    let marked = |qer: Ie, extra: Vec<Ie>| match qer.value {
+        corus_pfcp::Value::Grouped(mut ies) => {
+            ies.extend(extra);
+            Ie::grouped(t::CREATE_QER, ies)
+        }
+        _ => unreachable!(),
+    };
+    let rqi = || Ie::new(t::RQI, vec![1]);
     let rules = vec![
         downlink_pdr(UE, Some(1)),
         far,
-        flow_qer(1, 1, false),
+        marked(
+            flow_qer(1, 1, false),
+            vec![rqi(), Ie::new(t::PAGING_POLICY_INDICATOR, vec![2])],
+        ),
         // UDP from 10.201.0.2 (precedence 10, QFI 3); UDP from port 5000
         // (precedence 5, QFI 4, GBR); and uplink to port 5000.
         flow_pdr(3, interface::CORE, 10, "permit out 17 from 10.201.0.2 to assigned", 3),
-        flow_qer(3, 3, false),
+        marked(flow_qer(3, 3, false), vec![rqi()]),
         flow_pdr(4, interface::CORE, 5, "permit out 17 from any 5000 to assigned", 4),
         flow_qer(4, 4, true),
         flow_pdr(5, interface::ACCESS, 5, "permit out 17 from any 5000 to assigned", 4),
@@ -734,6 +747,18 @@ async fn flows_by_precedence_marking_and_gbr() {
     );
     let downlink = *memory.downlink.lock().unwrap().get(&ue).unwrap();
     assert_eq!(downlink.tos, 0xb8, "the FAR's transport level marking");
+    assert_eq!(
+        (downlink.rqi, downlink.ppi),
+        (1, corus_upf_common::PPI_PRESENT | 2),
+        "the default flow's RQI and PPI"
+    );
+    let marks = |qfi| {
+        let flows = memory.flows.lock().unwrap();
+        let f = flows.values().find(|f| f.qfi == qfi).copied().unwrap();
+        (f.rqi, f.ppi)
+    };
+    assert_eq!(marks(3), (1, 0), "QFI 3: RQI");
+    assert_eq!(marks(4), (0, 0), "QFI 4: neither");
     assert_eq!(memory.ul_flows.lock().unwrap().len(), 1, "the uplink flow");
     let policers = memory.flow_policers.lock().unwrap();
     let gbr = |qfi| {

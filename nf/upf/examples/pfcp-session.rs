@@ -13,7 +13,9 @@
 //! downlink to the target's tunnel, which sends an End Marker to the gNB.
 //! With PFCP_SESSION_UE_IPV6 (a /64's first address), the session is
 //! IPv4v6, and the UE's Router Solicitations come to GTP-U TEID 0x5e1d on
-//! this program's N4 address, port 2152.
+//! this program's N4 address, port 2152. With PFCP_SESSION_PPI (0 to 7),
+//! the default flow's downlink carries the RQI and that Paging Policy
+//! Indicator.
 
 use std::time::Duration;
 
@@ -68,10 +70,18 @@ async fn main() -> anyhow::Result<()> {
         (Some(_), std::net::IpAddr::V4(a)) => Some((a, 0x5e1d)),
         _ => None,
     };
+    // PFCP_SESSION_PPI: the default flow's downlink carries the RQI and
+    // that Paging Policy Indicator.
+    let ppi = match std::env::var("PFCP_SESSION_PPI") {
+        Ok(p) => Some(p.parse()?),
+        Err(_) => None,
+    };
     let rules = session::Rules {
         qos,
         ue_ipv6,
         smf_tunnel,
+        rqi: ppi.is_some(),
+        ppi,
         ..Default::default()
     };
     let established = session::establish(&n4, 1, Some(ue.parse()?), "internet", rules).await?;

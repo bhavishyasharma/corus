@@ -181,6 +181,8 @@ impl DownlinkRule {
         b[26..32].copy_from_slice(&self.smac);
         b[32..36].copy_from_slice(&self.session.to_ne_bytes());
         b[36] = self.outer6;
+        b[37] = self.rqi;
+        b[38] = self.ppi;
         b[40..56].copy_from_slice(&self.gnb_ipv6);
         b[56..72].copy_from_slice(&self.n3_ipv6);
         b
@@ -201,7 +203,9 @@ impl DownlinkRule {
             smac: [b[26], b[27], b[28], b[29], b[30], b[31]],
             session: word(32),
             outer6: b[36],
-            _pad6: [0; 3],
+            rqi: b[37],
+            ppi: b[38],
+            _pad6: 0,
             gnb_ipv6: b[40..56].try_into().expect("16"),
             n3_ipv6: b[56..72].try_into().expect("16"),
         }
@@ -266,7 +270,11 @@ pub struct DownlinkRule {
     /// Non-zero if the tunnel is over IPv6 (ADR 0007): `gnb_ipv6` and
     /// `n3_ipv6`, not `gnb_ipv4` and `n3_ipv4`, are its ends.
     pub outer6: u8,
-    pub _pad6: [u8; 3],
+    /// The default QoS flow's RQI and PPI, for its DL PDU session
+    /// information (TS 38.415 §5.5.2.1): see [`PPI_PRESENT`].
+    pub rqi: u8,
+    pub ppi: u8,
+    pub _pad6: u8,
     pub gnb_ipv6: [u8; 16],
     pub n3_ipv6: [u8; 16],
 }
@@ -331,7 +339,9 @@ mod tests {
             smac: [2, 0, 0, 0, 0, 1],
             session: 7,
             outer6: 1,
-            _pad6: [0; 3],
+            rqi: 1,
+            ppi: PPI_PRESENT | 5,
+            _pad6: 0,
             gnb_ipv6: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
             n3_ipv6: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         };
@@ -469,9 +479,17 @@ pub struct FlowValue {
     pub qfi: u8,
     /// For uplink flows, where the packets go (`ROUTE_*`).
     pub route: u8,
-    pub _pad: [u8; 2],
+    /// The flow's RQI and PPI (downlink, see [`PPI_PRESENT`]).
+    pub rqi: u8,
+    pub ppi: u8,
     pub precedence: u32,
 }
+
+/// The marks of a downlink packet's DL PDU session information beyond
+/// its QFI (TS 38.415 §5.5.2.1), from its QER: `rqi` (non-zero: Reflective
+/// QoS, TS 29.244 §8.2.88) and `ppi` (this flag and the Paging Policy
+/// Indicator's value in the low 3 bits, §8.2.116; 0: none).
+pub const PPI_PRESENT: u8 = 0x80;
 
 impl FlowValue {
     pub const SIZE: usize = 8;
@@ -480,6 +498,8 @@ impl FlowValue {
         let mut b = [0u8; Self::SIZE];
         b[0] = self.qfi;
         b[1] = self.route;
+        b[2] = self.rqi;
+        b[3] = self.ppi;
         b[4..8].copy_from_slice(&self.precedence.to_ne_bytes());
         b
     }

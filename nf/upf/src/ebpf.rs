@@ -397,7 +397,8 @@ impl Datapath for Ebpf {
     fn send_downlink(&self, rule: &DownlinkRule, packet: &[u8]) -> anyhow::Result<()> {
         let teid = u32::from_be_bytes(rule.teid.to_ne_bytes());
         let gnb = rule.far_end();
-        let pdu = corus_gtpu::downlink_g_pdu(teid, rule.qfi, packet);
+        let ppi = (rule.ppi & corus_upf_common::PPI_PRESENT != 0).then_some(rule.ppi & 0x07);
+        let pdu = corus_gtpu::downlink_g_pdu_marked(teid, rule.qfi, rule.rqi != 0, ppi, packet);
         self.socket_for(gnb)?.send_to(&pdu, (gnb, GTPU_PORT))?;
         Ok(())
     }

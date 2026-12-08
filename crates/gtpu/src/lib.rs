@@ -295,16 +295,31 @@ pub fn uplink_g_pdu(teid: u32, qfi: u8, payload: &[u8]) -> Vec<u8> {
 /// A downlink G-PDU for `teid` carrying `payload` (an IP packet), with a PDU
 /// session container: DL PDU session information (PDU type 0) and `qfi`.
 pub fn downlink_g_pdu(teid: u32, qfi: u8, payload: &[u8]) -> Vec<u8> {
+    downlink_g_pdu_marked(teid, qfi, false, None, payload)
+}
+
+/// [`downlink_g_pdu`], its DL PDU session information also carrying the
+/// RQI and a Paging Policy Indicator (TS 38.415 §5.5.2.1).
+pub fn downlink_g_pdu_marked(teid: u32, qfi: u8, rqi: bool, ppi: Option<u8>, payload: &[u8]) -> Vec<u8> {
+    // The container: its length in 4-octet units, the PDU type (0: DL),
+    // PPP, RQI and the QFI, the PPI and padding if present, and no further
+    // extension.
+    let mut container = vec![1, 0x00, (qfi & 0x3f) | if rqi { 0x40 } else { 0 }];
+    if let Some(ppi) = ppi {
+        container[0] = 2;
+        container[2] |= 0x80;
+        container.extend_from_slice(&[(ppi & 0x07) << 5, 0, 0, 0]);
+    }
+    container.push(0);
     // Version 1, PT 1, E: the header is 8 octets, then sequence number,
-    // N-PDU number and next extension type (4), then the 4-octet container.
-    let length = 4 + 4 + payload.len();
+    // N-PDU number and next extension type (4), then the container.
+    let length = 4 + container.len() + payload.len();
     let mut out = Vec::with_capacity(8 + length);
     out.extend_from_slice(&[0x34, G_PDU]);
     out.extend_from_slice(&(length as u16).to_be_bytes());
     out.extend_from_slice(&teid.to_be_bytes());
     out.extend_from_slice(&[0, 0, 0, PDU_SESSION_CONTAINER]);
-    // One 4-octet unit; PDU type 0 (DL); QFI; no further extension.
-    out.extend_from_slice(&[1, 0x00, qfi & 0x3f, 0]);
+    out.extend_from_slice(&container);
     out.extend_from_slice(payload);
     out
 }
@@ -312,6 +327,18 @@ pub fn downlink_g_pdu(teid: u32, qfi: u8, payload: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marked_g_pdus() {
+        let payload = [0x45, 0, 0, 20];
+        let rqi = downlink_g_pdu_marked(0x77, 9, true, None, &payload);
+        assert_eq!(&rqi[12..16], &[1, 0x00, 0x40 | 9, 0]);
+        let ppi = downlink_g_pdu_marked(0x77, 9, false, Some(5), &payload);
+        assert_eq!(&ppi[12..20], &[2, 0x00, 0x80 | 9, 5 << 5, 0, 0, 0, 0]);
+        assert_eq!(u16::from_be_bytes([ppi[2], ppi[3]]) as usize, ppi.len() - 8);
+        let parsed = parse_g_pdu(&ppi).unwrap();
+        assert_eq!((parsed.qfi, parsed.payload), (Some(9), &payload[..]));
+    }
 
     #[test]
     fn g_pdus_parse() {

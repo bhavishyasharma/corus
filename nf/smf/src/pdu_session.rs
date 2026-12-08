@@ -239,6 +239,7 @@ async fn create(
             volume_quota,
             ue_ipv6,
             smf_tunnel: ue_ipv6.and(smf.gtpu_tunnel(local_seid)),
+            ..Default::default()
         },
     )
     .await
