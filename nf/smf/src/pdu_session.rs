@@ -578,7 +578,7 @@ impl Smf {
                 &self.n4,
                 context.upf_seid,
                 context.upf_n3,
-                context.ue_ipv4,
+                (context.ue_ipv4, context.ue_ipv6),
                 &context.dnn,
                 &context.qos,
                 &qos,

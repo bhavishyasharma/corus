@@ -42,6 +42,7 @@ use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
     FlowValue, Policer, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port,
+    remote_v4,
 };
 
 use crate::datapath::Datapath;
@@ -2128,7 +2129,11 @@ impl Sessions {
                 for f in pdr.sdf.iter().chain(app_flows.into_iter().flatten()) {
                     let key = FlowKey {
                         session: index,
-                        remote: f.remote.map_or(0, |(a, _)| be_key(a.octets())),
+                        remote: match f.remote {
+                            Some((std::net::IpAddr::V4(a), _)) => remote_v4(a.octets()),
+                            Some((std::net::IpAddr::V6(a), _)) => a.octets(),
+                            None => [0; 16],
+                        },
                         port: f.remote_ports.map_or(0, |(p, _)| be_port(p)),
                         proto: f.protocol.unwrap_or(0),
                         _pad: 0,
@@ -2283,14 +2288,27 @@ fn downlink_report(s: &Session, qfi: Option<u8>) -> Option<Report> {
 /// The QFI a downlink IP packet to `ue` goes with: its QoS flow's, as the
 /// datapath would choose it, or the session's default.
 fn packet_qfi(s: &Session, packet: &[u8]) -> Option<u8> {
-    // IPv4 filters only, so far.
-    let ipv4 = packet.first().is_some_and(|v| v >> 4 == 4);
-    let (Some(&proto), Some(remote), true) = (packet.get(9), packet.get(12..16), ipv4) else {
-        return (s.qfi != 0).then_some(s.qfi);
+    let default = (s.qfi != 0).then_some(s.qfi);
+    // The protocol (IPv6's next header), the remote (source) address and
+    // where the transport header is, as the XDP program reads them.
+    let (proto, remote, transport) = match packet.first().map(|v| v >> 4) {
+        Some(4) => {
+            let (Some(&proto), Some(remote)) = (packet.get(9), packet.get(12..16)) else {
+                return default;
+            };
+            let transport = (packet[0] == 0x45).then_some(20);
+            (proto, remote_v4(remote.try_into().expect("4")), transport)
+        }
+        Some(6) => {
+            let (Some(&proto), Some(remote)) = (packet.get(6), packet.get(8..24)) else {
+                return default;
+            };
+            (proto, remote.try_into().expect("16"), Some(40))
+        }
+        _ => return default,
     };
-    let remote = u32::from_ne_bytes(remote.try_into().expect("4"));
-    let port = match (packet.first(), packet.get(20..22)) {
-        (Some(0x45), Some(p)) if matches!(proto, 6 | 17 | 132) => u16::from_ne_bytes([p[0], p[1]]),
+    let port = match transport.and_then(|t| packet.get(t..t + 2)) {
+        Some(p) if matches!(proto, 6 | 17 | 132) => u16::from_ne_bytes([p[0], p[1]]),
         _ => 0,
     };
     FlowKey::lookups(s.index, remote, proto, port)

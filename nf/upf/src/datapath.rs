@@ -138,6 +138,20 @@ impl Memory {
     /// default flow's. For tests.
     pub fn qfi(&self, ue: u32, remote: u32, proto: u8, port: u16) -> Option<u8> {
         let rule = *self.downlink.lock().unwrap_or_else(|e| e.into_inner()).get(&ue)?;
+        self.flow_qfi(rule, corus_upf_common::remote_v4(remote.to_ne_bytes()), proto, port)
+    }
+
+    /// [`Self::qfi`] for an IPv6 packet to the UE's /64 `ue` from `remote`.
+    pub fn qfi6(&self, ue: std::net::Ipv6Addr, remote: std::net::Ipv6Addr, proto: u8, port: u16) -> Option<u8> {
+        let rule = *self
+            .downlink6
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&corus_upf_common::be_key6(ue.octets()))?;
+        self.flow_qfi(rule, remote.octets(), proto, port)
+    }
+
+    fn flow_qfi(&self, rule: DownlinkRule, remote: [u8; 16], proto: u8, port: u16) -> Option<u8> {
         if rule.flows == 0 {
             return Some(rule.qfi);
         }

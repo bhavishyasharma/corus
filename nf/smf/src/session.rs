@@ -17,9 +17,7 @@
 use std::net::Ipv4Addr;
 
 use corus_nas::types::SNssai;
-use corus_pfcp::ies::{
-    self, FSeid, FTeid, NodeId, OuterHeaderCreation, UeIpAddress, VolumeMeasurement, apply_action, interface,
-};
+use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, VolumeMeasurement, apply_action, interface};
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
 
@@ -235,13 +233,8 @@ pub async fn establish(
         ipv6: false,
         choose_id: Some(N3_CHOOSE_ID),
     };
-    // QoS flows' filters are IPv4 so far (ADR 0007).
-    let flows = match ue_ipv4 {
-        Some(ue) => create_flows(&rules.qos, &SessionQos::default(), ue, dnn, n3),
-        None => Vec::new(),
-    };
+    let mut flows = create_flows(&rules.qos, &SessionQos::default(), (ue_ipv4, rules.ue_ipv6), dnn, n3);
     // IPv6: a PDR for the SMF's Router Advertisements to the UE.
-    let mut flows = flows;
     if rules.ue_ipv6.is_some() {
         flows.push(Ie::grouped(
             t::CREATE_PDR,
@@ -318,7 +311,10 @@ const CP_CHOOSE_ID: u8 = 2;
 
 /// Create PDR and QER IEs for what `new` has that `old` does not (or has
 /// otherwise): QERs for the QoS flows, PDRs for the PCC rules.
-fn create_flows(new: &SessionQos, old: &SessionQos, ue: Ipv4Addr, dnn: &str, n3: FTeid) -> Vec<Ie> {
+/// The UE's addresses: IPv4, the IPv6 /64, or both.
+pub type UeAddresses = (Option<Ipv4Addr>, Option<std::net::Ipv6Addr>);
+
+fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, n3: FTeid) -> Vec<Ie> {
     let diff = old.diff(new);
     let mut out = Vec::new();
     for flow in &diff.flows {
@@ -343,7 +339,7 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: Ipv4Addr, dnn: &str, n3:
                     corus_types::flow::FlowDirection::Downlink => downlink,
                     corus_types::flow::FlowDirection::Uplink => !downlink,
                 })
-                .map(|(f, _)| ies::sdf_filter(&qos::for_upf(f, ue)))
+                .map(|(f, _)| ies::sdf_filter(&qos::for_upf(f, ue.0, ue.1)))
                 .collect()
         };
         let (up, down) = rule.directions();
@@ -353,8 +349,9 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: Ipv4Addr, dnn: &str, n3:
                 ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
                 n3.to_ie(),
                 ies::network_instance(dnn),
-                UeIpAddress {
-                    ipv4: ue,
+                ies::UeIp {
+                    ipv4: ue.0,
+                    ipv6: ue.1,
                     destination: false,
                 }
                 .to_ie(),
@@ -378,8 +375,9 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: Ipv4Addr, dnn: &str, n3:
             let mut pdi = vec![
                 ies::source_interface(interface::CORE),
                 ies::network_instance(dnn),
-                UeIpAddress {
-                    ipv4: ue,
+                ies::UeIp {
+                    ipv4: ue.0,
+                    ipv6: ue.1,
                     destination: true,
                 }
                 .to_ie(),
@@ -409,13 +407,11 @@ pub async fn update_flows(
     n4: &N4,
     upf_seid: u64,
     upf_n3: (Ipv4Addr, u32),
-    ue: Option<Ipv4Addr>,
+    ue: UeAddresses,
     dnn: &str,
     old: &SessionQos,
     new: &SessionQos,
 ) -> Result<(), N4Error> {
-    // QoS flows' filters are IPv4 so far (ADR 0007).
-    let Some(ue) = ue else { return Ok(()) };
     let diff = old.diff(new);
     let mut remove = Vec::new();
     let changed_rules = diff.rules.iter().map(|r| r.id);

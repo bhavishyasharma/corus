@@ -48,7 +48,10 @@ async fn main() -> anyhow::Result<()> {
     let mut qos = corus_smf::qos::SessionQos::default();
     qos.apply(&serde_json::json!({
         "pccRules": { "voice": {
-            "flowInfos": [{ "flowDescription": "permit out 17 from 10.201.0.2 5000 to assigned" }],
+            "flowInfos": [
+                { "flowDescription": "permit out 17 from 10.201.0.2 5000 to assigned" },
+                { "flowDescription": "permit out 17 from fd00:201::2 5000 to assigned" },
+            ],
             "precedence": 10,
             "refQosData": ["qos-voice"],
         } },

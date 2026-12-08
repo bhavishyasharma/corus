@@ -60,7 +60,9 @@ Each lands with its tests and passes CI before the next:
    GTP-U endpoint and its Router Advertisements; tests in process.
 5. UPF: CHV6 from upfInfo's `ipv6PrefixRanges` (a range's start is the
    first /64 of its start prefix, its end the last /64 of its end prefix).
-6. Later: IPv6 SDF filters and Router Solicitations; N3 and N9 over IPv6.
+6. IPv6 SDF filters (6a: the flow maps' remote is 16 octets, IPv4 ones
+   IPv4-mapped, so a filter with any remote matches both families), then
+   Router Solicitations (6b), then N3 and N9 over IPv6 (6c).
 
 ## Consequences
 

@@ -7,13 +7,13 @@
 //! ```
 //!
 //! `<proto>` is an IP protocol number or `ip` (any); `<remote>` is `any` or
-//! an IPv4 address with an optional prefix length; ports are one port or a
+//! an IPv4 or IPv6 address with an optional prefix length; ports are one port or a
 //! range `low-high`. The destination is the UE (`assigned`). This subset is
 //! what corus reads; [`FlowDescription::datapath_supported`] says what its
 //! UPF can match on.
 
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::str::FromStr;
 
 /// The direction a flow description's packets go (TS 29.512 §5.6.3.3
@@ -58,7 +58,7 @@ pub enum Local {
     /// The UE's address (`assigned`).
     Assigned,
     Any,
-    Address(Ipv4Addr),
+    Address(IpAddr),
 }
 
 /// A parsed flow description.
@@ -67,7 +67,7 @@ pub struct FlowDescription {
     /// IP protocol number; `None` for any.
     pub protocol: Option<u8>,
     /// The remote (network) address and prefix length; `None` for any.
-    pub remote: Option<(Ipv4Addr, u8)>,
+    pub remote: Option<(IpAddr, u8)>,
     pub remote_ports: Option<Ports>,
     pub local: Local,
     pub local_ports: Option<Ports>,
@@ -78,10 +78,10 @@ impl FlowDescription {
     /// any), a protocol (or any), and a single remote port (or none), with
     /// no UE port.
     pub fn datapath_supported(&self) -> Result<(), String> {
-        if let Some((_, len)) = self.remote
-            && len != 32
+        if let Some((a, len)) = self.remote
+            && len != full_length(a)
         {
-            return Err("the UPF matches a single remote address (/32) or any".into());
+            return Err("the UPF matches a single remote address (/32 or /128) or any".into());
         }
         if let Some((low, high)) = self.remote_ports
             && low != high
@@ -112,18 +112,28 @@ fn is_ports(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_digit() || b == b'-') && ports(s).is_some()
 }
 
-fn address(s: &str) -> Result<Option<(Ipv4Addr, u8)>, String> {
+/// An address's length in bits: a prefix of it is the address alone.
+pub fn full_length(a: IpAddr) -> u8 {
+    match a {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    }
+}
+
+fn address(s: &str) -> Result<Option<(IpAddr, u8)>, String> {
     if s == "any" {
         return Ok(None);
     }
     let (addr, len) = match s.split_once('/') {
-        Some((a, l)) => (a, l.parse::<u8>().map_err(|_| format!("bad prefix length in {s:?}"))?),
-        None => (s, 32),
+        Some((a, l)) => (
+            a,
+            Some(l.parse::<u8>().map_err(|_| format!("bad prefix length in {s:?}"))?),
+        ),
+        None => (s, None),
     };
-    let addr: Ipv4Addr = addr
-        .parse()
-        .map_err(|_| format!("{s:?} is not an IPv4 address or any"))?;
-    if len > 32 {
+    let addr: IpAddr = addr.parse().map_err(|_| format!("{s:?} is not an IP address or any"))?;
+    let len = len.unwrap_or(full_length(addr));
+    if len > full_length(addr) {
         return Err(format!("bad prefix length in {s:?}"));
     }
     Ok(Some((addr, len)))
@@ -169,7 +179,7 @@ impl FromStr for FlowDescription {
             Some("assigned") => Local::Assigned,
             Some(other) => match address(other)? {
                 None => Local::Any,
-                Some((a, 32)) => Local::Address(a),
+                Some((a, len)) if len == full_length(a) => Local::Address(a),
                 Some(_) => return Err(format!("the destination of {s:?} must be one address")),
             },
             None => return Err(format!("no destination in {s:?}")),
@@ -204,7 +214,7 @@ impl fmt::Display for FlowDescription {
             None => write!(f, "ip")?,
         }
         match self.remote {
-            Some((a, 32)) => write!(f, " from {a}")?,
+            Some((a, l)) if l == full_length(a) => write!(f, " from {a}")?,
             Some((a, l)) => write!(f, " from {a}/{l}")?,
             None => write!(f, " from any")?,
         }
@@ -221,6 +231,23 @@ impl fmt::Display for FlowDescription {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn ipv6() {
+        let f: FlowDescription = "permit out 17 from 2001:db8::5 5000 to assigned".parse().unwrap();
+        assert_eq!(f.remote, Some(("2001:db8::5".parse().unwrap(), 128)));
+        assert_eq!(f.to_string(), "permit out 17 from 2001:db8::5 5000 to assigned");
+        assert!(f.datapath_supported().is_ok());
+        let net: FlowDescription = "permit out ip from 2001:db8::/32 to fd00:45:0:1::2".parse().unwrap();
+        assert_eq!(net.to_string(), "permit out ip from 2001:db8::/32 to fd00:45:0:1::2");
+        assert!(net.datapath_supported().is_err());
+        assert!(
+            "permit out ip from 2001:db8::/129 to assigned"
+                .parse::<FlowDescription>()
+                .is_err()
+        );
+    }
 
     #[test]
     fn parses_and_prints() {
@@ -229,7 +256,7 @@ mod tests {
             f,
             FlowDescription {
                 protocol: Some(17),
-                remote: Some((Ipv4Addr::new(10, 201, 0, 2), 32)),
+                remote: Some((Ipv4Addr::new(10, 201, 0, 2).into(), 32)),
                 remote_ports: Some((5000, 5000)),
                 local: Local::Assigned,
                 local_ports: None,
@@ -243,7 +270,7 @@ mod tests {
         assert!(any.datapath_supported().is_ok());
 
         let wide: FlowDescription = "permit out 6 from 10.0.0.0/8 80-90 to assigned 1000".parse().unwrap();
-        assert_eq!(wide.remote, Some((Ipv4Addr::new(10, 0, 0, 0), 8)));
+        assert_eq!(wide.remote, Some((Ipv4Addr::new(10, 0, 0, 0).into(), 8)));
         assert_eq!(wide.remote_ports, Some((80, 90)));
         assert_eq!(wide.local_ports, Some((1000, 1000)));
         assert_eq!(wide.to_string(), "permit out 6 from 10.0.0.0/8 80-90 to assigned 1000");

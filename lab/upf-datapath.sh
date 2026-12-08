@@ -8,7 +8,7 @@
 # G-PDU; the UPF removes GTP-U and the kernel routes it to dn. The reply to
 # the UE comes back to the UPF on N6, gets GTP-U, and goes to the "gNB" in
 # ran, where it is checked; the same for ICMPv6 (the session is IPv4v6).
-# UDP from the DN host's port 5000 matches the
+# UDP from the DN host's port 5000, over IPv4 or IPv6, matches the
 # session's PCC rule and must come with QFI 2; from another port, QFI 1.
 # GTP-U signalling is answered (echo, error indication, supported
 # extension headers), and a downlink packet too long for N3 arrives
@@ -157,30 +157,38 @@ dst6 = socket.inet_ntop(socket.AF_INET6, got6[16 + 24:16 + 40])
 assert (src6, dst6) == ("fd00:201::2", "fd00:45::2"), (src6, dst6)
 print(f"PASS: ICMPv6 echo reply from {src6} to {dst6}, GTP-U TEID {teid:#x}")
 
-# QoS flows: UDP from 10.201.0.2 port 5000 is the PCC rule's flow.
+# QoS flows: UDP from 10.201.0.2 or fd00:201::2 port 5000 is the PCC
+# rule's flow.
 import subprocess
-def udp_from_dn(sport):
-    code = ("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
-            f"s.bind(('10.201.0.2', {sport})); s.sendto(b'corus', ('10.45.0.2', 9))")
+def udp_from_dn(sport, v6):
+    family, src, dst = (("AF_INET6", "fd00:201::2", "fd00:45::2") if v6
+                        else ("AF_INET", "10.201.0.2", "10.45.0.2"))
+    code = (f"import socket; s = socket.socket(socket.{family}, socket.SOCK_DGRAM); "
+            f"s.bind(('{src}', {sport})); s.sendto(b'corus', ('{dst}', 9))")
     subprocess.run(["ip", "netns", "exec", "dn", "python3", "-c", code], check=True)
-for sport, want in ((5000, 2), (5001, 1)):
-    got = None
-    for attempt in range(3):
-        udp_from_dn(sport)
-        try:
-            while True:
-                data, frm = s.recvfrom(2048)
-                inner = data[16:]
-                if data[1] == 0xff and inner[9] == 17 and struct.unpack("!H", inner[20:22])[0] == sport:
-                    got = data
-                    break
-        except socket.timeout:
-            print(f"no UDP from port {sport} for attempt {attempt + 1}")
-        if got:
-            break
-    assert got is not None, f"no UDP from port {sport} reached the gNB"
-    assert got[11] == 0x85 and got[14] & 0x3f == want, f"port {sport}: QFI {got[14] & 0x3f}, not {want}"
-    print(f"PASS: UDP from port {sport} with QFI {want}")
+def is_udp_from(inner, sport, v6):
+    if v6:
+        return inner[0] >> 4 == 6 and inner[6] == 17 and struct.unpack("!H", inner[40:42])[0] == sport
+    return inner[0] >> 4 == 4 and inner[9] == 17 and struct.unpack("!H", inner[20:22])[0] == sport
+for v6 in (False, True):
+    ip = "IPv6" if v6 else "IPv4"
+    for sport, want in ((5000, 2), (5001, 1)):
+        got = None
+        for attempt in range(3):
+            udp_from_dn(sport, v6)
+            try:
+                while True:
+                    data, frm = s.recvfrom(2048)
+                    if data[1] == 0xff and is_udp_from(data[16:], sport, v6):
+                        got = data
+                        break
+            except socket.timeout:
+                print(f"no {ip} UDP from port {sport} for attempt {attempt + 1}")
+            if got:
+                break
+        assert got is not None, f"no {ip} UDP from port {sport} reached the gNB"
+        assert got[11] == 0x85 and got[14] & 0x3f == want, f"{ip} port {sport}: QFI {got[14] & 0x3f}, not {want}"
+        print(f"PASS: {ip} UDP from port {sport} with QFI {want}")
 
 def expect(sock, mtype, what, send=None, tries=3):
     """The next GTP-U message of `mtype` on `sock`, sending `send` (bytes,

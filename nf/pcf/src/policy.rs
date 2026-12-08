@@ -237,12 +237,19 @@ pub fn ursp(config: &Config, categories: &[String]) -> Vec<corus_nas::ue_policy:
                 .as_deref()
                 .and_then(|f| f.parse::<corus_types::flow::FlowDescription>().ok())
             {
-                if let Some((addr, len)) = f.remote {
-                    let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
-                    traffic.push(Traffic::Ipv4Remote {
+                match f.remote {
+                    Some((std::net::IpAddr::V4(addr), len)) => {
+                        let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
+                        traffic.push(Traffic::Ipv4Remote {
+                            address: addr.octets(),
+                            mask: mask.to_be_bytes(),
+                        });
+                    }
+                    Some((std::net::IpAddr::V6(addr), len)) => traffic.push(Traffic::Ipv6Remote {
                         address: addr.octets(),
-                        mask: mask.to_be_bytes(),
-                    });
+                        prefix_length: len,
+                    }),
+                    None => {}
                 }
                 if let Some(p) = f.protocol {
                     traffic.push(Traffic::Protocol(p));

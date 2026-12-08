@@ -10,7 +10,7 @@
 //! session, so a policy update changes only what changed.
 
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use corus_types::flow::{FlowDescription, FlowDirection, Local};
 use serde_json::Value;
@@ -308,16 +308,34 @@ const REPLACE: u8 = 0b100;
 /// the remote address and ports, the protocol, the UE's ports.
 fn packet_filter_contents(f: &FlowDescription) -> Vec<u8> {
     let mut c = Vec::new();
-    if let Some((addr, len)) = f.remote {
-        let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
-        c.push(0x10);
-        c.extend_from_slice(&addr.octets());
-        c.extend_from_slice(&mask.to_be_bytes());
+    // IPv4 remote and local addresses with masks (0x10, 0x11); IPv6 ones
+    // with prefix lengths (0x21, 0x23).
+    match f.remote {
+        Some((IpAddr::V4(addr), len)) => {
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
+            c.push(0x10);
+            c.extend_from_slice(&addr.octets());
+            c.extend_from_slice(&mask.to_be_bytes());
+        }
+        Some((IpAddr::V6(addr), len)) => {
+            c.push(0x21);
+            c.extend_from_slice(&addr.octets());
+            c.push(len);
+        }
+        None => {}
     }
-    if let Local::Address(addr) = f.local {
-        c.push(0x11);
-        c.extend_from_slice(&addr.octets());
-        c.extend_from_slice(&[0xff; 4]);
+    match f.local {
+        Local::Address(IpAddr::V4(addr)) => {
+            c.push(0x11);
+            c.extend_from_slice(&addr.octets());
+            c.extend_from_slice(&[0xff; 4]);
+        }
+        Local::Address(IpAddr::V6(addr)) => {
+            c.push(0x23);
+            c.extend_from_slice(&addr.octets());
+            c.push(128);
+        }
+        _ => {}
     }
     if let Some(p) = f.protocol {
         c.extend_from_slice(&[0x30, p]);
@@ -427,11 +445,20 @@ pub fn flow_descriptions(flows: &[Flow], modified: &[u8], removed: &[u8]) -> Vec
 }
 
 /// The address that stands for `assigned` in a flow description, for the
-/// UPF: the UE's.
-pub fn for_upf(f: &FlowDescription, ue: Ipv4Addr) -> String {
+/// UPF: the UE's of the remote's family, or its only one if the remote is
+/// any. An IPv4v6 UE's filter with any remote stays `assigned`: it is for
+/// both families.
+pub fn for_upf(f: &FlowDescription, ue: Option<Ipv4Addr>, ue6: Option<std::net::Ipv6Addr>) -> String {
     let mut f = *f;
     if f.local == Local::Assigned {
-        f.local = Local::Address(ue);
+        let address = match (f.remote, ue, ue6) {
+            (Some((IpAddr::V4(_), _)), Some(a), _) | (None, Some(a), None) => Some(IpAddr::V4(a)),
+            (Some((IpAddr::V6(_), _)), _, Some(a)) | (None, None, Some(a)) => Some(IpAddr::V6(a)),
+            _ => None,
+        };
+        if let Some(a) = address {
+            f.local = Local::Address(a);
+        }
     }
     f.to_string()
 }
@@ -549,8 +576,34 @@ mod tests {
         );
         let f: FlowDescription = "permit out 17 from 10.201.0.2 5000 to assigned".parse().unwrap();
         assert_eq!(
-            for_upf(&f, Ipv4Addr::new(10, 45, 0, 2)),
+            for_upf(&f, Some(Ipv4Addr::new(10, 45, 0, 2)), None),
             "permit out 17 from 10.201.0.2 5000 to 10.45.0.2"
+        );
+        let ue6: std::net::Ipv6Addr = "fd00:45:0:1::".parse().unwrap();
+        let any: FlowDescription = "permit out 17 from any 5000 to assigned".parse().unwrap();
+        assert_eq!(
+            for_upf(&any, Some(Ipv4Addr::new(10, 45, 0, 2)), Some(ue6)),
+            "permit out 17 from any 5000 to assigned",
+            "for both families"
+        );
+        assert_eq!(
+            for_upf(&any, None, Some(ue6)),
+            "permit out 17 from any 5000 to fd00:45:0:1::"
+        );
+        let v6: FlowDescription = "permit out 17 from 2001:db8::5 to assigned".parse().unwrap();
+        assert_eq!(
+            for_upf(&v6, Some(Ipv4Addr::new(10, 45, 0, 2)), Some(ue6)),
+            "permit out 17 from 2001:db8::5 to fd00:45:0:1::"
+        );
+        assert_eq!(
+            packet_filter_contents(&v6)[..18],
+            [
+                [0x21].as_slice(),
+                &"2001:db8::5".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+                &[128]
+            ]
+            .concat()[..],
+            "IPv6 remote address/prefix length"
         );
     }
 }

@@ -42,9 +42,10 @@ use aya_ebpf::maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use core::ffi::c_void;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, ROUTE_LOCAL, ROUTE_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, Bucket,
+    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, Bucket,
     CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS,
-    DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, Policer, UplinkRule, Usage,
+    DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, Policer, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage,
+    remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -183,7 +184,11 @@ fn within_rate(session: u32, octets: u64, uplink: bool) -> bool {
 /// packet is within its rate, and whether the flow is GBR.
 #[inline(always)]
 fn flow_policer(session: u32, qfi: u8, octets: u64, uplink: bool) -> (bool, bool) {
-    let key = FlowPolicerKey { session, qfi, _pad: [0; 3] };
+    let key = FlowPolicerKey {
+        session,
+        qfi,
+        _pad: [0; 3],
+    };
     match FLOW_POLICERS.get_ptr_mut(&key) {
         Some(p) => (take(p, octets, uplink), unsafe { (*p).gbr } != 0),
         None => (true, false),
@@ -218,7 +223,11 @@ fn take(p: *mut Policer, octets: u64, uplink: bool) -> bool {
 /// its direction. A flow with no entry (no session asked for usage) is not
 /// counted.
 fn add_usage(session: u32, qfi: u8, octets: u64, uplink: bool) {
-    let key = FlowPolicerKey { session, qfi, _pad: [0; 3] };
+    let key = FlowPolicerKey {
+        session,
+        qfi,
+        _pad: [0; 3],
+    };
     if let Some(u) = USAGE.get_ptr_mut(&key) {
         // This CPU's own copy: no other CPU writes it.
         unsafe {
@@ -242,7 +251,13 @@ fn count(index: u32) {
 /// The QoS flow of a packet in `flows`: of the keys for `ue`, `remote`,
 /// `proto` and `port` it matches, the one of the lowest precedence.
 #[inline(always)]
-fn best_flow(flows: &HashMap<FlowKey, FlowValue>, session: u32, remote: u32, proto: u8, port: u16) -> Option<FlowValue> {
+fn best_flow(
+    flows: &HashMap<FlowKey, FlowValue>,
+    session: u32,
+    remote: [u8; 16],
+    proto: u8,
+    port: u16,
+) -> Option<FlowValue> {
     let mut best: Option<FlowValue> = None;
     for key in FlowKey::lookups(session, remote, proto, port).iter() {
         if let Some(v) = unsafe { flows.get(key) }
@@ -254,18 +269,36 @@ fn best_flow(flows: &HashMap<FlowKey, FlowValue>, session: u32, remote: u32, pro
     best
 }
 
-/// The protocol and, for TCP, UDP and SCTP without IP options, the port at
-/// `port_offset` in the transport header (source or destination) of the IP
-/// packet at `ETH`.
+/// The protocol and, for TCP, UDP and SCTP without IPv4 options or IPv6
+/// extension headers, the port at `port_offset` in the transport header
+/// (source or destination) of the IP packet at `ETH`.
 #[inline(always)]
-fn proto_port(ctx: &XdpContext, port_offset: usize) -> Result<(u8, u16), ()> {
-    let proto = byte(ctx, ETH + 9)?;
-    let port = if byte(ctx, ETH)? == 0x45 && matches!(proto, 6 | 17 | 132) {
-        unsafe { ptr::read_unaligned(at::<u16>(ctx, ETH + IPV4 + port_offset)?) }
+fn proto_port(ctx: &XdpContext, ipv6: bool, port_offset: usize) -> Result<(u8, u16), ()> {
+    let (proto, transport) = if ipv6 {
+        (byte(ctx, ETH + 6)?, true)
+    } else {
+        (byte(ctx, ETH + 9)?, byte(ctx, ETH)? == 0x45)
+    };
+    let header = if ipv6 { IPV6 } else { IPV4 };
+    let port = if transport && matches!(proto, 6 | 17 | 132) {
+        unsafe { ptr::read_unaligned(at::<u16>(ctx, ETH + header + port_offset)?) }
     } else {
         0
     };
     Ok((proto, port))
+}
+
+/// The remote address of the IP packet at `ETH` for the flow maps: its
+/// source (`source`) or destination, IPv4 ones mapped as
+/// corus-upf-common's `remote_v4` does.
+#[inline(always)]
+fn remote(ctx: &XdpContext, ipv6: bool, source: bool) -> Result<[u8; 16], ()> {
+    if ipv6 {
+        let offset = if source { ETH + 8 } else { ETH + 24 };
+        return Ok(unsafe { ptr::read_unaligned(at::<[u8; 16]>(ctx, offset)?) });
+    }
+    let a = raw32(ctx, if source { ETH + 12 } else { ETH + 16 })?.to_ne_bytes();
+    Ok(remote_v4(a))
 }
 
 /// The extension headers this UPF understands: the PDU session container.
@@ -430,11 +463,10 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         // The outer frame said IPv4.
         unsafe { ptr::write_unaligned(at::<u16>(ctx, 12)?, ETH_P_IPV6.to_be()) };
     }
-    // The uplink flow the packet matches (IPv4 filters only, so far): its
-    // QFI, and where it goes.
-    let flow = if rule.flows != 0 && !toward_ue && !ipv6 {
-        let (proto, port) = proto_port(ctx, 2)?;
-        best_flow(&UL_FLOWS, rule.session, raw32(ctx, ETH + 16)?, proto, port)
+    // The uplink flow the packet matches: its QFI, and where it goes.
+    let flow = if rule.flows != 0 && !toward_ue {
+        let (proto, port) = proto_port(ctx, ipv6, 2)?;
+        best_flow(&UL_FLOWS, rule.session, remote(ctx, ipv6, false)?, proto, port)
     } else {
         None
     };
@@ -546,10 +578,9 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(XDP_DROP);
     }
     let mut qfi = rule.qfi;
-    // IPv4 filters only, so far.
-    if rule.flows != 0 && !ipv6 {
-        let (proto, port) = proto_port(ctx, 0)?;
-        qfi = best_flow(&DL_FLOWS, rule.session, raw32(ctx, ETH + 12)?, proto, port).map_or(qfi, |f| f.qfi);
+    if rule.flows != 0 {
+        let (proto, port) = proto_port(ctx, ipv6, 0)?;
+        qfi = best_flow(&DL_FLOWS, rule.session, remote(ctx, ipv6, true)?, proto, port).map_or(qfi, |f| f.qfi);
     }
     let (within, gbr) = flow_policer(rule.session, qfi, inner_len as u64, false);
     if !within || (!gbr && !within_rate(rule.session, inner_len as u64, false)) {

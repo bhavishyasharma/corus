@@ -398,7 +398,7 @@ async fn qos_flows() {
         &n4,
         established.upf_seid,
         established.upf_n3,
-        Some(UE),
+        (Some(UE), None),
         "internet",
         &qos,
         &fewer,
@@ -413,7 +413,7 @@ async fn qos_flows() {
         &n4,
         established.upf_seid,
         established.upf_n3,
-        Some(UE),
+        (Some(UE), None),
         "internet",
         &fewer,
         &qos,
@@ -571,4 +571,59 @@ async fn ipv4v6_sessions() {
     assert_eq!(uplink.ue_ipv4, be_key(UE.octets()));
     session::delete(&n4, established.upf_seid).await.unwrap();
     assert!(memory.downlink6.lock().unwrap().is_empty());
+}
+
+/// IPv6 QoS flows (ADR 0007 step 6): an IPv6 remote's filter matches the
+/// UE's IPv6 traffic only; one with any remote matches both families.
+#[tokio::test]
+async fn ipv6_qos_flows() {
+    use corus_smf::qos::SessionQos;
+    let (memory, _, n4, _) = start().await;
+    let decision = serde_json::json!({
+        "pccRules": {
+            "voice": {
+                "flowInfos": [{ "flowDescription": "permit out 17 from 2001:db8::5 5000 to assigned", "flowDirection": "BIDIRECTIONAL" }],
+                "precedence": 10,
+                "refQosData": ["qos-voice"],
+            },
+            "web": {
+                "flowInfos": [{ "flowDescription": "permit out 6 from any 443 to assigned", "flowDirection": "DOWNLINK" }],
+                "precedence": 20,
+                "refQosData": ["qos-web"],
+            },
+        },
+        "qosDecs": {
+            "qos-voice": { "5qi": 1, "maxbrUl": "128 Kbps", "maxbrDl": "256 Kbps", "gbrUl": "64 Kbps", "gbrDl": "64 Kbps" },
+            "qos-web": { "5qi": 6 },
+        },
+    });
+    let mut qos = SessionQos::default();
+    qos.apply(&decision);
+    let prefix: std::net::Ipv6Addr = "fd00:45::".parse().unwrap();
+    let rules = session::Rules {
+        qos,
+        ue_ipv6: Some(prefix),
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 0x8101, Some(UE), "internet", rules)
+        .await
+        .unwrap();
+    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+        .await
+        .unwrap();
+    let server: std::net::Ipv6Addr = "2001:db8::5".parse().unwrap();
+    let other: std::net::Ipv6Addr = "2001:db8::6".parse().unwrap();
+    // QFI 2 (voice), 3 (web), 1 (the default flow).
+    assert_eq!(memory.qfi6(prefix, server, 17, 5000), Some(2));
+    assert_eq!(memory.qfi6(prefix, other, 17, 5000), Some(1));
+    assert_eq!(memory.qfi6(prefix, other, 6, 443), Some(3));
+    let ue = be_key(UE.octets());
+    assert_eq!(memory.qfi(ue, be_key([1, 1, 1, 1]), 6, 443), Some(3), "IPv4 too");
+    assert_eq!(
+        memory.qfi(ue, be_key([32, 1, 13, 184]), 17, 5000),
+        Some(1),
+        "not an IPv4 address that looks like the IPv6 one"
+    );
+    session::delete(&n4, established.upf_seid).await.unwrap();
+    assert!(memory.flows.lock().unwrap().is_empty());
 }

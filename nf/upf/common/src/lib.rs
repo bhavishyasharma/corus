@@ -98,6 +98,14 @@ pub const fn be_key(octets: [u8; 4]) -> u32 {
     u32::from_ne_bytes(octets)
 }
 
+/// An IPv4 address as a flow's remote ([`FlowKey::remote`]): IPv4-mapped
+/// (`::ffff:a.b.c.d`), so IPv4 and IPv6 remotes share the flow maps.
+pub const fn remote_v4(octets: [u8; 4]) -> [u8; 16] {
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, octets[0], octets[1], octets[2], octets[3],
+    ]
+}
+
 /// The first eight octets of an IPv6 address (its /64 prefix) as they sit
 /// in a packet, as a native-endian `u64`.
 pub fn be_key6(octets: [u8; 16]) -> u64 {
@@ -247,12 +255,17 @@ mod tests {
         assert_eq!(core::mem::size_of::<Policer>(), Policer::SIZE);
         let key = FlowKey {
             session: be_key([10, 45, 0, 2]),
-            remote: be_key([10, 201, 0, 2]),
+            remote: remote_v4([10, 201, 0, 2]),
             port: be_port(5000),
             proto: 17,
             _pad: 0,
         };
-        assert_eq!(key.to_bytes(), [10, 45, 0, 2, 10, 201, 0, 2, 0x13, 0x88, 17, 0]);
+        assert_eq!(
+            key.to_bytes(),
+            [
+                10, 45, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 201, 0, 2, 0x13, 0x88, 17, 0
+            ]
+        );
         let up = UplinkRule {
             ue_ipv4: be_key([10, 45, 0, 2]),
             action: ACTION_FORWARD,
@@ -349,7 +362,8 @@ impl Usage {
 }
 
 /// A downlink packet's QoS flow (`DL_FLOWS`): the key of a packet of
-/// session `session` from `remote` port `port` with IP protocol `proto`, 0 for any of them;
+/// session `session` from `remote` port `port` with IP protocol `proto`
+/// (IPv6's next header), 0 (all zero) for any of them;
 /// the value is the QFI. The program looks a packet up from the most
 /// specific key to the least: remote, protocol and port; remote and
 /// protocol; protocol and port; remote; protocol; any.
@@ -358,8 +372,9 @@ impl Usage {
 pub struct FlowKey {
     /// The session's index.
     pub session: u32,
-    /// The remote address, as [`be_key`] makes it.
-    pub remote: u32,
+    /// The remote address as the packet holds it: IPv6, or IPv4 as
+    /// [`remote_v4`] maps it.
+    pub remote: [u8; 16],
     /// The remote port as it is in the packet (see [`be_port`]).
     pub port: u16,
     pub proto: u8,
@@ -367,19 +382,19 @@ pub struct FlowKey {
 }
 
 impl FlowKey {
-    pub const SIZE: usize = 12;
+    pub const SIZE: usize = 24;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
         b[0..4].copy_from_slice(&self.session.to_ne_bytes());
-        b[4..8].copy_from_slice(&self.remote.to_ne_bytes());
-        b[8..10].copy_from_slice(&self.port.to_ne_bytes());
-        b[10] = self.proto;
+        b[4..20].copy_from_slice(&self.remote);
+        b[20..22].copy_from_slice(&self.port.to_ne_bytes());
+        b[22] = self.proto;
         b
     }
 
     /// The keys a packet is looked up by, most specific first.
-    pub fn lookups(session: u32, remote: u32, proto: u8, port: u16) -> [FlowKey; 6] {
+    pub fn lookups(session: u32, remote: [u8; 16], proto: u8, port: u16) -> [FlowKey; 6] {
         let k = |remote, proto, port| FlowKey {
             session,
             remote,
@@ -387,13 +402,14 @@ impl FlowKey {
             proto,
             _pad: 0,
         };
+        let any = [0; 16];
         [
             k(remote, proto, port),
             k(remote, proto, 0),
-            k(0, proto, port),
+            k(any, proto, port),
             k(remote, 0, 0),
-            k(0, proto, 0),
-            k(0, 0, 0),
+            k(any, proto, 0),
+            k(any, 0, 0),
         ]
     }
 }
