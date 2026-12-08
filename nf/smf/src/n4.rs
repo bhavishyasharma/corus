@@ -50,6 +50,8 @@ pub enum Report {
     /// QoS monitoring results (TS 29.244 §5.39.4): SRR, QFI and the
     /// measurement.
     QosMonitoring(u64, Vec<(u8, u8, ies::QosMeasurement)>),
+    /// GTP-U path packet delays (TS 29.244 §5.24.5), from a Node Report.
+    PathQos(Vec<ies::PathQosReport>),
 }
 
 /// Report Type (TS 29.244 §8.2.21): DLDR, USAR and ERIR.
@@ -162,6 +164,18 @@ impl N4 {
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    /// Ask the UPF to measure the packet delay of GTP-U paths (TS 29.244
+    /// §5.24.5), in a PFCP Association Update Request; none stops it. The
+    /// reports come as [`Report::PathQos`].
+    pub async fn monitor_paths(&self, controls: &[ies::PathQosControl]) -> Result<(), N4Error> {
+        let mut ies = vec![self.node_id.to_ie()];
+        if controls.is_empty() {
+            ies.push(Ie::grouped(t::GTP_U_PATH_QOS_CONTROL_INFORMATION, vec![]));
+        }
+        ies.extend(controls.iter().map(ies::PathQosControl::to_ie));
+        self.request(m::ASSOCIATION_UPDATE_REQUEST, None, ies).await.map(|_| ())
+    }
+
     /// Set up the association (TS 29.244 §6.2.6), retrying until the UPF accepts.
     async fn associate(self: Arc<Self>) {
         loop {
@@ -264,6 +278,28 @@ impl N4 {
                         ies::cause(cause::REQUEST_ACCEPTED),
                         ies::recovery_time_stamp(self.recovery),
                     ],
+                )
+            }
+            m::NODE_REPORT_REQUEST => {
+                let flags = request
+                    .ie(t::NODE_REPORT_TYPE)
+                    .and_then(|r| r.octets())
+                    .and_then(|o| o.first().copied())
+                    .unwrap_or(0);
+                if flags & ies::node_report_type::GPQR != 0 {
+                    let reports: Vec<ies::PathQosReport> = request
+                        .all(t::GTP_U_PATH_QOS_REPORT)
+                        .filter_map(|r| ies::PathQosReport::from_ie(r).ok())
+                        .collect();
+                    if !reports.is_empty() {
+                        let _ = self.reports_tx.send(Report::PathQos(reports));
+                    }
+                }
+                Message::new(
+                    m::NODE_REPORT_RESPONSE,
+                    None,
+                    sequence,
+                    vec![self.node_id.to_ie(), ies::cause(cause::REQUEST_ACCEPTED)],
                 )
             }
             m::SESSION_REPORT_REQUEST => {

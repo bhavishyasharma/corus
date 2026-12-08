@@ -1339,6 +1339,356 @@ pub fn qos_monitoring_report(qfi_value: u8, measurement: QosMeasurement, time: u
     Ie::grouped(t::QOS_MONITORING_REPORT, ies)
 }
 
+/// Timer (§8.2.35) of `seconds`, rounded up in the finest unit that
+/// holds it in 5 bits; 0 stops the timer.
+pub fn timer(ty: u16, seconds: u32) -> Ie {
+    let units: [(u8, u32); 5] = [(0, 2), (1, 60), (2, 600), (3, 3600), (4, 36_000)];
+    let octet = units
+        .iter()
+        .find(|(_, unit)| seconds.div_ceil(*unit) <= 31)
+        .map_or(0xff, |(code, unit)| (code << 5) | seconds.div_ceil(*unit) as u8);
+    Ie::new(ty, vec![octet])
+}
+
+/// A Timer's seconds; `None` if it is infinite.
+pub fn read_timer(ie: &Ie) -> Result<Option<u32>, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    let octet = *o.first().ok_or(Error::Truncated)?;
+    let value = u32::from(octet & 0x1f);
+    Ok(match octet >> 5 {
+        0 => Some(value * 2),
+        2 => Some(value * 600),
+        3 => Some(value * 3600),
+        4 => Some(value * 36_000),
+        7 => None,
+        // 1, and the spare codes, are minutes.
+        _ => Some(value * 60),
+    })
+}
+
+/// QoS Report Trigger (§8.2.165): periodic, threshold, immediate.
+pub mod qos_report_trigger {
+    pub const PER: u8 = 0x01;
+    pub const THR: u8 = 0x02;
+    pub const IRE: u8 = 0x04;
+}
+
+/// GTP-U Path Interface Type (§8.2.166).
+pub mod path_interface {
+    pub const N9: u8 = 0x01;
+    pub const N3: u8 = 0x02;
+}
+
+/// Node Report Type (§8.2.69) flags.
+pub mod node_report_type {
+    pub const UPFR: u8 = 0x01;
+    pub const UPRR: u8 = 0x02;
+    pub const CKDR: u8 = 0x04;
+    pub const GPQR: u8 = 0x08;
+}
+
+/// Remote GTP-U Peer (§8.2.70): an address, and the network instance
+/// towards it. A Destination Interface or Recovery Time Stamp in it is
+/// skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RemotePeer {
+    pub address: std::net::IpAddr,
+    pub network_instance: Option<String>,
+}
+
+impl RemotePeer {
+    pub fn new(address: impl Into<std::net::IpAddr>) -> Self {
+        RemotePeer {
+            address: address.into(),
+            network_instance: None,
+        }
+    }
+
+    pub fn to_ie(&self) -> Ie {
+        let mut v = vec![0u8];
+        match self.address {
+            std::net::IpAddr::V4(a) => {
+                v[0] |= 0x02;
+                v.extend_from_slice(&a.octets());
+            }
+            std::net::IpAddr::V6(a) => {
+                v[0] |= 0x01;
+                v.extend_from_slice(&a.octets());
+            }
+        }
+        if let Some(ni) = &self.network_instance {
+            v[0] |= 0x08;
+            let ni = network_instance(ni);
+            let o = ni.octets().unwrap_or_default();
+            v.extend_from_slice(&(o.len() as u16).to_be_bytes());
+            v.extend_from_slice(o);
+        }
+        Ie::new(t::REMOTE_GTP_U_PEER, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        let mut at = 1;
+        let mut v4 = None;
+        let mut v6 = None;
+        if flags & 0x02 != 0 {
+            let a: [u8; 4] = o.get(at..at + 4).ok_or(Error::Truncated)?.try_into().expect("4");
+            v4 = Some(Ipv4Addr::from(a));
+            at += 4;
+        }
+        if flags & 0x01 != 0 {
+            let a: [u8; 16] = o.get(at..at + 16).ok_or(Error::Truncated)?.try_into().expect("16");
+            v6 = Some(Ipv6Addr::from(a));
+            at += 16;
+        }
+        let address = match (v4, v6) {
+            (Some(a), _) => std::net::IpAddr::V4(a),
+            (None, Some(a)) => std::net::IpAddr::V6(a),
+            (None, None) => return Err(Error::Invalid("Remote GTP-U Peer without an address")),
+        };
+        let mut field = || -> Result<&[u8], Error> {
+            let len = take(o, &mut at, 2)? as usize;
+            let value = o.get(at..at + len).ok_or(Error::Truncated)?;
+            at += len;
+            Ok(value)
+        };
+        if flags & 0x04 != 0 {
+            field()?;
+        }
+        let network_instance = if flags & 0x08 != 0 {
+            Some(read_network_instance(&Ie::new(t::NETWORK_INSTANCE, field()?.to_vec()))?)
+        } else {
+            None
+        };
+        Ok(RemotePeer {
+            address,
+            network_instance,
+        })
+    }
+}
+
+/// Transport Level Marking (§8.2.12) of a DSCP: the ToS octet and its
+/// mask.
+pub fn transport_level_marking(dscp: u8) -> Ie {
+    Ie::new(t::TRANSPORT_LEVEL_MARKING, vec![dscp << 2, 0xfc])
+}
+
+/// The DSCP of a Transport Level Marking.
+pub fn read_transport_level_marking(ie: &Ie) -> Result<u8, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    Ok(o.first().ok_or(Error::Truncated)? >> 2)
+}
+
+/// GTP-U Path QoS Control Information (§7.4.4.1.3): which GTP-U paths to
+/// measure the packet delay of, with which DSCPs, and when to report.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathQosControl {
+    pub peers: Vec<RemotePeer>,
+    /// [`path_interface`] flags.
+    pub interfaces: u8,
+    /// [`qos_report_trigger`] flags.
+    pub trigger: u8,
+    pub dscps: Vec<u8>,
+    /// Measurement Period, seconds: the period of periodic reports.
+    pub period: Option<u32>,
+    /// Thresholds in ms: average, minimum and maximum packet delay.
+    pub thresholds: (Option<u32>, Option<u32>, Option<u32>),
+    /// Minimum Waiting Time, seconds.
+    pub minimum_wait: Option<u32>,
+}
+
+impl PathQosControl {
+    pub fn to_ie(&self) -> Ie {
+        let mut ies: Vec<Ie> = self.peers.iter().map(RemotePeer::to_ie).collect();
+        if self.interfaces != 0 {
+            ies.push(Ie::new(t::GTP_U_PATH_INTERFACE_TYPE, vec![self.interfaces]));
+        }
+        ies.push(Ie::new(t::QOS_REPORT_TRIGGER, vec![self.trigger]));
+        ies.extend(self.dscps.iter().map(|d| transport_level_marking(*d)));
+        ies.extend(self.period.map(measurement_period));
+        let (avg, min, max) = self.thresholds;
+        ies.extend(avg.map(|d| uint(t::AVERAGE_PACKET_DELAY, d.into(), 4)));
+        ies.extend(min.map(|d| uint(t::MINIMUM_PACKET_DELAY, d.into(), 4)));
+        ies.extend(max.map(|d| uint(t::MAXIMUM_PACKET_DELAY, d.into(), 4)));
+        ies.extend(self.minimum_wait.map(|w| timer(t::TIMER, w)));
+        Ie::grouped(t::GTP_U_PATH_QOS_CONTROL_INFORMATION, ies)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let flags = |ty: u16| {
+            ie.child(ty)
+                .and_then(Ie::octets)
+                .and_then(|o| o.first().copied())
+                .unwrap_or(0)
+        };
+        let delay = |ty: u16| ie.child(ty).map(|d| read_uint(d).map(|v| v as u32)).transpose();
+        let c = PathQosControl {
+            peers: ie
+                .all(t::REMOTE_GTP_U_PEER)
+                .map(RemotePeer::from_ie)
+                .collect::<Result<_, _>>()?,
+            interfaces: flags(t::GTP_U_PATH_INTERFACE_TYPE) & 0x03,
+            trigger: match ie.child(t::QOS_REPORT_TRIGGER) {
+                Some(_) => flags(t::QOS_REPORT_TRIGGER) & 0x07,
+                None => return Err(Error::Invalid("no QoS Report Trigger")),
+            },
+            dscps: ie
+                .all(t::TRANSPORT_LEVEL_MARKING)
+                .map(read_transport_level_marking)
+                .collect::<Result<_, _>>()?,
+            period: delay(t::MEASUREMENT_PERIOD)?,
+            thresholds: (
+                delay(t::AVERAGE_PACKET_DELAY)?,
+                delay(t::MINIMUM_PACKET_DELAY)?,
+                delay(t::MAXIMUM_PACKET_DELAY)?,
+            ),
+            minimum_wait: ie.child(t::TIMER).map(read_timer).transpose()?.flatten(),
+        };
+        if c.peers.is_empty() && c.interfaces == 0 {
+            return Err(Error::Invalid("no Remote GTP-U Peer or GTP-U Path Interface Type"));
+        }
+        Ok(c)
+    }
+}
+
+/// QoS Information in a GTP-U Path QoS Report (§7.4.5.1.6): packet delays
+/// in ms, with the DSCP the echoes used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PathQosInformation {
+    pub average: u32,
+    pub minimum: Option<u32>,
+    pub maximum: Option<u32>,
+    pub dscp: Option<u8>,
+}
+
+/// GTP-U Path QoS Report (§7.4.5.1.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathQosReport {
+    pub peer: RemotePeer,
+    /// [`path_interface`] flags, if known.
+    pub interface: Option<u8>,
+    /// [`qos_report_trigger`] flags.
+    pub trigger: u8,
+    /// When the report was made, and when its measurement started (NTP
+    /// seconds).
+    pub time: u32,
+    pub start: Option<u32>,
+    pub information: Vec<PathQosInformation>,
+}
+
+impl PathQosReport {
+    pub fn to_ie(&self) -> Ie {
+        let mut ies = vec![self.peer.to_ie()];
+        ies.extend(self.interface.map(|i| Ie::new(t::GTP_U_PATH_INTERFACE_TYPE, vec![i])));
+        ies.push(Ie::new(t::QOS_REPORT_TRIGGER, vec![self.trigger]));
+        ies.push(uint(t::TIME_STAMP, self.time.into(), 4));
+        ies.extend(self.start.map(start_time));
+        for i in &self.information {
+            let mut info = vec![uint(t::AVERAGE_PACKET_DELAY, i.average.into(), 4)];
+            info.extend(i.minimum.map(|d| uint(t::MINIMUM_PACKET_DELAY, d.into(), 4)));
+            info.extend(i.maximum.map(|d| uint(t::MAXIMUM_PACKET_DELAY, d.into(), 4)));
+            info.extend(i.dscp.map(transport_level_marking));
+            ies.push(Ie::grouped(t::QOS_INFORMATION_IN_GTP_U_PATH_QOS_REPORT, info));
+        }
+        Ie::grouped(t::GTP_U_PATH_QOS_REPORT, ies)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let uint32 = |ie: &Ie, ty: u16| ie.child(ty).map(|d| read_uint(d).map(|v| v as u32)).transpose();
+        let peer = RemotePeer::from_ie(
+            ie.child(t::REMOTE_GTP_U_PEER)
+                .ok_or(Error::Invalid("no Remote GTP-U Peer"))?,
+        )?;
+        let first = |ty: u16| ie.child(ty).and_then(Ie::octets).and_then(|o| o.first().copied());
+        let mut information = Vec::new();
+        for i in ie.all(t::QOS_INFORMATION_IN_GTP_U_PATH_QOS_REPORT) {
+            information.push(PathQosInformation {
+                average: uint32(i, t::AVERAGE_PACKET_DELAY)?.ok_or(Error::Invalid("no Average Packet Delay"))?,
+                minimum: uint32(i, t::MINIMUM_PACKET_DELAY)?,
+                maximum: uint32(i, t::MAXIMUM_PACKET_DELAY)?,
+                dscp: i
+                    .child(t::TRANSPORT_LEVEL_MARKING)
+                    .map(read_transport_level_marking)
+                    .transpose()?,
+            });
+        }
+        Ok(PathQosReport {
+            peer,
+            interface: first(t::GTP_U_PATH_INTERFACE_TYPE),
+            trigger: first(t::QOS_REPORT_TRIGGER).ok_or(Error::Invalid("no QoS Report Trigger"))?,
+            time: uint32(ie, t::TIME_STAMP)?.ok_or(Error::Invalid("no Time Stamp"))?,
+            start: uint32(ie, t::START_TIME)?,
+            information,
+        })
+    }
+}
+
+#[cfg(test)]
+mod path_qos_tests {
+    use super::*;
+
+    #[test]
+    fn timers() {
+        for (seconds, octet, back) in [
+            (0, 0x00, 0),
+            (2, 0x01, 2),
+            (61, 0x1f, 62),
+            (63, 0x22, 120),
+            (7200, 0x4c, 7200),
+        ] {
+            let ie = timer(t::TIMER, seconds);
+            assert_eq!(ie.octets().unwrap(), &[octet], "{seconds}");
+            assert_eq!(read_timer(&ie).unwrap(), Some(back));
+        }
+        assert_eq!(read_timer(&Ie::new(t::TIMER, vec![0xe0])).unwrap(), None);
+    }
+
+    #[test]
+    fn controls_and_reports() {
+        let c = PathQosControl {
+            peers: vec![
+                RemotePeer::new(Ipv4Addr::new(10, 200, 0, 2)),
+                RemotePeer {
+                    address: "fd00:200::2".parse().unwrap(),
+                    network_instance: Some("access".into()),
+                },
+            ],
+            interfaces: path_interface::N3,
+            trigger: qos_report_trigger::PER | qos_report_trigger::THR,
+            dscps: vec![46, 0],
+            period: Some(10),
+            thresholds: (Some(5), None, Some(20)),
+            minimum_wait: Some(60),
+        };
+        let ie = c.to_ie();
+        assert_eq!(PathQosControl::from_ie(&ie).unwrap(), c);
+        let marking = ie.child(t::TRANSPORT_LEVEL_MARKING).unwrap().octets().unwrap();
+        assert_eq!(marking, &[0xb8, 0xfc]);
+        // Neither peers nor interface types.
+        let none = Ie::grouped(
+            t::GTP_U_PATH_QOS_CONTROL_INFORMATION,
+            vec![Ie::new(t::QOS_REPORT_TRIGGER, vec![1])],
+        );
+        assert!(PathQosControl::from_ie(&none).is_err());
+
+        let r = PathQosReport {
+            peer: RemotePeer::new(Ipv4Addr::new(10, 200, 0, 2)),
+            interface: Some(path_interface::N3),
+            trigger: qos_report_trigger::PER,
+            time: 3_900_000_000,
+            start: Some(3_899_999_990),
+            information: vec![PathQosInformation {
+                average: 3,
+                minimum: Some(1),
+                maximum: Some(9),
+                dscp: Some(46),
+            }],
+        };
+        assert_eq!(PathQosReport::from_ie(&r.to_ie()).unwrap(), r);
+    }
+}
+
 #[cfg(test)]
 mod qos_monitoring_tests {
     use super::*;

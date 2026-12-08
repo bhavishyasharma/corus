@@ -142,7 +142,14 @@ item when it lands, with the commit.
       the datapath's counts; periodic and event triggered reports (with
       the Minimum Wait Time) in Session Report Requests (SESR); what stops
       is reported, at release in the Deletion Response.
-    - [ ] GTP-U path delay (GPQM).
+    - [x] GTP-U path delay (GPQM): GTP-U Path QoS Control Information in
+      Association Setup and Update (replaced; null length stops it), for
+      named peers or every N3/N9 peer of the sessions' FARs; an Echo
+      Request per path (and DSCP) each second from userspace sockets,
+      delay RTT/2; immediate, periodic and threshold reports (average,
+      minimum, maximum over the last 10 echoes, with the Minimum Waiting
+      Time) in Node Report Requests. The GTPUPM use of path delays
+      (Transport Delay Reporting on UL PDRs) comes with QFQM.
     - [ ] Per flow packet delay with QMP (QFQM).
     - [ ] Congestion, available bitrate, direct and UE level reporting.
 - [x] **F6** Application detection: PFD Management, Application ID. PDRs

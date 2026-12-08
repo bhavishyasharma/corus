@@ -21,6 +21,7 @@ pub mod managed;
 pub mod n3;
 pub mod n4;
 pub mod networks;
+pub mod paths;
 #[cfg(target_os = "linux")]
 pub mod routing;
 pub mod session;

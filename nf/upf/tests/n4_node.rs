@@ -6,9 +6,9 @@ mod common;
 use std::net::SocketAddr;
 
 use common::*;
-use corus_pfcp::Message;
 use corus_pfcp::ies::{self, cause};
 use corus_pfcp::types::{ie as t, message as m};
+use corus_pfcp::{Ie, Message};
 use corus_upf::config::N4Config;
 
 #[tokio::test]
@@ -148,4 +148,106 @@ async fn unsupported_version() {
     let response = smf.recv(WAIT).await.unwrap();
     assert_eq!(response.message_type(), m::VERSION_NOT_SUPPORTED_RESPONSE);
     assert_eq!(response.header.sequence_number, 0x42);
+}
+
+/// GTP-U path QoS monitoring (TS 29.244 §5.24.5): Echo Requests to the
+/// peer the SMF names, an immediate and then periodic reports of their
+/// delay in Node Report Requests, until a null control stops them.
+#[tokio::test]
+async fn gtpu_path_delay_is_reported() {
+    let (_, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    let setup = smf
+        .request(
+            m::ASSOCIATION_SETUP_REQUEST,
+            None,
+            vec![SMF.to_ie(), ies::recovery_time_stamp(100)],
+        )
+        .await;
+    let features = setup.ie(t::UP_FUNCTION_FEATURES).unwrap().octets().unwrap().to_vec();
+    assert!(features.len() >= 5 && features[4] & 0x04 != 0, "GPQM: {features:02x?}");
+
+    // The peer: answers each Echo Request after 4 ms.
+    let peer = tokio::net::UdpSocket::bind(("127.0.0.1", 2152))
+        .await
+        .expect("port 2152 free");
+    let echoes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = echoes.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = peer.recv_from(&mut buf).await {
+            if let Some(corus_gtpu::Signalling::EchoRequest { sequence }) = corus_gtpu::parse_signalling(&buf[..n]) {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(4)).await;
+                let _ = peer.send_to(&corus_gtpu::echo_response(sequence), from).await;
+            }
+        }
+    });
+
+    let control = ies::PathQosControl {
+        peers: vec![ies::RemotePeer::new(std::net::Ipv4Addr::LOCALHOST)],
+        trigger: ies::qos_report_trigger::PER | ies::qos_report_trigger::IRE,
+        dscps: vec![46],
+        period: Some(1),
+        ..Default::default()
+    };
+    // Malformed: neither a peer nor an interface type.
+    let bad = ies::PathQosControl {
+        peers: vec![],
+        ..control.clone()
+    };
+    let update = smf
+        .request(m::ASSOCIATION_UPDATE_REQUEST, None, vec![SMF.to_ie(), bad.to_ie()])
+        .await;
+    assert_eq!(cause_of(&update), cause::MANDATORY_IE_INCORRECT);
+    let update = smf
+        .request(m::ASSOCIATION_UPDATE_REQUEST, None, vec![SMF.to_ie(), control.to_ie()])
+        .await;
+    assert_eq!(cause_of(&update), cause::REQUEST_ACCEPTED);
+
+    let mut triggers = Vec::new();
+    while triggers.len() < 2 {
+        let request = smf.recv(WAIT).await.expect("a node report");
+        if request.message_type() != m::NODE_REPORT_REQUEST {
+            continue;
+        }
+        let flags = request.ie(t::NODE_REPORT_TYPE).unwrap().octets().unwrap()[0];
+        assert_eq!(flags, ies::node_report_type::GPQR);
+        smf.send(&Message::new(
+            m::NODE_REPORT_RESPONSE,
+            None,
+            request.header.sequence_number,
+            vec![SMF.to_ie(), ies::cause(cause::REQUEST_ACCEPTED)],
+        ))
+        .await;
+        for r in request.all(t::GTP_U_PATH_QOS_REPORT) {
+            let r = ies::PathQosReport::from_ie(r).unwrap();
+            assert_eq!(r.peer.address, std::net::Ipv4Addr::LOCALHOST);
+            let info = r.information[0];
+            assert_eq!(info.dscp, Some(46));
+            // Half of a round trip of at least 4 ms.
+            assert!(info.average >= 2 && info.minimum.unwrap() >= 2, "{info:?}");
+            assert_eq!(r.start.is_some(), r.trigger == ies::qos_report_trigger::PER);
+            triggers.push(r.trigger);
+        }
+    }
+    assert_eq!(
+        triggers[..2],
+        [ies::qos_report_trigger::IRE, ies::qos_report_trigger::PER]
+    );
+
+    // A null control: monitoring stops, and so do the echoes.
+    let stop = Ie::grouped(t::GTP_U_PATH_QOS_CONTROL_INFORMATION, vec![]);
+    let update = smf
+        .request(m::ASSOCIATION_UPDATE_REQUEST, None, vec![SMF.to_ie(), stop])
+        .await;
+    assert_eq!(cause_of(&update), cause::REQUEST_ACCEPTED);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let sent = echoes.load(std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+    assert_eq!(
+        echoes.load(std::sync::atomic::Ordering::Relaxed),
+        sent,
+        "echoes after stopping"
+    );
 }

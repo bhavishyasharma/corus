@@ -23,7 +23,9 @@
 # builds, UDP checksum and all, with the RQI and a Paging Policy Indicator.
 # Then a third session (UE 10.45.0.4) held to 3 uplink packets a minute
 # (TS 29.244 §5.4.15): of 5 echoes, 3 come back. Its default flow's data
-# rate is monitored (§5.39), reported each second.
+# rate is monitored (§5.39), reported each second, and so is the packet
+# delay of the GTP-U path to its gNB (§5.24.5), from the UPF's Echo
+# Requests.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -402,7 +404,8 @@ PY
 
 # Small data rate control: a session from Node ID 127.0.0.4 whose uplink
 # is limited to 3 packets a minute; the XDP program drops the rest.
-PFCP_SESSION_BIND=127.0.0.4:0 PFCP_SESSION_UPLINK_RATE=3 PFCP_SESSION_MONITOR_PERIOD=1 "$B/pfcp-session" 127.0.0.2:8805 10.45.0.4 10.200.0.2 $RATED_TEID \
+PFCP_SESSION_BIND=127.0.0.4:0 PFCP_SESSION_UPLINK_RATE=3 PFCP_SESSION_MONITOR_PERIOD=1 PFCP_SESSION_PATH_QOS_PERIOD=1 \
+  "$B/pfcp-session" 127.0.0.2:8805 10.45.0.4 10.200.0.2 $RATED_TEID \
   > "$RUN/pfcp-session-rated.out" 2>&1 &
 for _ in $(seq 150); do [ -s "$RUN/pfcp-session-rated.out" ] && break; sleep 0.1; done
 RATED_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-rated.out")
@@ -454,3 +457,34 @@ grep '^qos' "$RUN/pfcp-session-rated.out" | tail -5 | tee -a "$RUN/test.out"
 awk '$1 == "qos" && $4 > 0 && $6 > 0 { found = 1 } END { exit !found }' "$RUN/pfcp-session-rated.out" \
   || { echo "FAIL: no QoS monitoring report with the echoes' data rate"; exit 1; }
 echo "PASS: QoS monitoring reports the default flow's data rate" | tee -a "$RUN/test.out"
+
+# GTP-U path QoS monitoring: the gNB answers the UPF's Echo Requests (to
+# their own port) for 4 seconds; the SMF gets an immediate report (QoS
+# Report Trigger 4) and periodic ones (1) with the path's delay.
+ip netns exec ran python3 - > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.200.0.2", 2152))
+s.settimeout(0.2)
+answered, end = 0, time.time() + 4
+while time.time() < end:
+    try:
+        data, frm = s.recvfrom(4096)
+    except socket.timeout:
+        continue
+    if len(data) >= 12 and data[1] == 1:
+        seq = struct.unpack("!H", data[8:10])[0]
+        s.sendto(struct.pack("!BBHIHBB", 0x32, 2, 6, 0, seq, 0, 0) + bytes([14, 0]), frm)
+        answered += 1
+assert answered > 0, "no Echo Request from the UPF"
+print(f"answered {answered} Echo Requests from the UPF")
+PY
+for _ in $(seq 20); do
+  grep -q '^path 10.200.0.2 trigger 1 ' "$RUN/pfcp-session-rated.out" && break
+  sleep 0.1
+done
+grep '^path' "$RUN/pfcp-session-rated.out" | tail -5 | tee -a "$RUN/test.out"
+grep -q '^path 10.200.0.2 trigger 4 avg [1-9]' "$RUN/pfcp-session-rated.out" \
+  && grep -q '^path 10.200.0.2 trigger 1 avg [1-9]' "$RUN/pfcp-session-rated.out" \
+  || { echo "FAIL: no immediate and periodic GTP-U path QoS reports"; exit 1; }
+echo "PASS: GTP-U path QoS monitoring reports the gNB path's delay" | tee -a "$RUN/test.out"

@@ -19,7 +19,10 @@
 //! session's uplink is limited to that packet rate. With
 //! PFCP_SESSION_MONITOR_PERIOD (seconds), the default QoS flow's data rate
 //! is monitored, reported each period; each report is printed as
-//! `qos <QFI> ul <kbit/s> dl <kbit/s>`.
+//! `qos <QFI> ul <kbit/s> dl <kbit/s>`. With PFCP_SESSION_PATH_QOS_PERIOD
+//! (seconds), the UPF measures the packet delay of the GTP-U path to the
+//! gNB, reported at once and each period; each report is printed as
+//! `path <peer> trigger <QoS Report Trigger> avg <ms> min <ms> max <ms>`.
 
 use std::time::Duration;
 
@@ -103,18 +106,49 @@ async fn main() -> anyhow::Result<()> {
         }],
         Err(_) => Vec::new(),
     };
-    if !qos_monitoring.is_empty()
+    // PFCP_SESSION_PATH_QOS_PERIOD: the GTP-U path to the gNB's packet
+    // delay, reported at once and periodically.
+    let path_qos = match std::env::var("PFCP_SESSION_PATH_QOS_PERIOD") {
+        Ok(p) => vec![corus_pfcp::ies::PathQosControl {
+            peers: vec![corus_pfcp::ies::RemotePeer::new(gnb.parse::<std::net::IpAddr>()?)],
+            trigger: corus_pfcp::ies::qos_report_trigger::PER | corus_pfcp::ies::qos_report_trigger::IRE,
+            period: Some(p.parse()?),
+            ..Default::default()
+        }],
+        Err(_) => Vec::new(),
+    };
+    if (!qos_monitoring.is_empty() || !path_qos.is_empty())
         && let Some(mut reports) = n4.take_reports()
     {
         tokio::spawn(async move {
             while let Some(report) = reports.recv().await {
-                if let corus_smf::n4::Report::QosMonitoring(_, results) = report {
-                    for (_, qfi, m) in results {
-                        println!("qos {qfi} ul {} dl {}", m.ul_rate.unwrap_or(0), m.dl_rate.unwrap_or(0));
+                match report {
+                    corus_smf::n4::Report::QosMonitoring(_, results) => {
+                        for (_, qfi, m) in results {
+                            println!("qos {qfi} ul {} dl {}", m.ul_rate.unwrap_or(0), m.dl_rate.unwrap_or(0));
+                        }
                     }
+                    corus_smf::n4::Report::PathQos(reports) => {
+                        for r in reports {
+                            for i in r.information {
+                                println!(
+                                    "path {} trigger {} avg {} min {} max {}",
+                                    r.peer.address,
+                                    r.trigger,
+                                    i.average,
+                                    i.minimum.unwrap_or(0),
+                                    i.maximum.unwrap_or(0)
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
+    }
+    if !path_qos.is_empty() {
+        n4.monitor_paths(&path_qos).await?;
     }
     let rules = session::Rules {
         qos,

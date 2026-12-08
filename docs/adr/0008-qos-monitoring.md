@@ -1,6 +1,6 @@
 # ADR 0008: QoS monitoring in the UPF
 
-- Status: accepted (step 1 built)
+- Status: accepted (steps 1 and 2 built)
 - Date: 2026-12-08
 
 ## Context
@@ -71,6 +71,11 @@ complete.
      Wait Time).
    - Tests: the lab's gNB network namespace answers echoes, so this
      works in CI.
+   - As built: the echoes go from sockets of their own on the N3
+     addresses (ephemeral ports, which the XDP program passes up), one
+     per second per path. Threshold checks use the last 10 delays. The
+     UPF's processing time is taken as 0: the XDP datapath adds
+     microseconds, below the reports' millisecond resolution.
 3. **Per QoS flow packet delay (QFQM).**
    - Downlink: user space sends dummy G-PDUs (no T-PDU) with the QMP flag
      and a DL Sending Time Stamp (NTP). They go out each Measurement

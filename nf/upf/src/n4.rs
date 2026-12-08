@@ -8,13 +8,15 @@
 //!   association and its sessions.
 //! - Session requests ([`Sessions`]). A retransmitted request gets the
 //!   response it got the first time (§6.4), so it is not applied twice.
+//! - GTP-U path QoS monitoring ([`crate::paths`]): Echo Requests from
+//!   their own sockets on N3, and Node Report Requests (§7.4.5.1).
 //! - Session Report Requests (§7.5.8): downlink data for a UE in CM-IDLE,
 //!   usage, and Error Indications from gNBs. The UPF's own requests are
 //!   sent again after T1, up to N1 times (§6.4). A report the SMF answers
 //!   with Session context not found deletes the session.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,7 @@ use tokio::sync::mpsc;
 
 use crate::config::N4Config;
 use crate::datapath::Event;
+use crate::paths::Paths;
 use crate::session::{Report, Sessions};
 
 /// Responses kept for answering retransmissions.
@@ -35,14 +38,15 @@ const RESPONSE_CACHE: usize = 1024;
 /// notification delay), DLBD (DL buffering duration), FTUP (the UP
 /// function allocates F-TEIDs) and PFDM (PFD management), octet 5; UEIP
 /// (it allocates UE addresses), octet 7 bit 3, if it has pools; QMDRM
-/// (per QoS flow data rate monitoring), octet 13 bit 3.
+/// (per QoS flow data rate monitoring), octet 13 bit 3; GPQM (per GTP-U
+/// path QoS monitoring), octet 9 bit 3.
 fn up_function_features(ueip: bool) -> Vec<u8> {
     vec![
         0x02 | 0x04 | 0x10 | 0x20,
         0x00,
         if ueip { 0x04 } else { 0x00 },
         0x00,
-        0x00,
+        0x04,
         0x00,
         0x00,
         0x00,
@@ -56,6 +60,25 @@ const REPORT_TYPE_USAR: u8 = 0x02;
 const REPORT_TYPE_ERIR: u8 = 0x04;
 /// SESR: a Session Report (QoS monitoring).
 const REPORT_TYPE_SESR: u8 = 0x20;
+
+/// The GTP-U Path QoS Control Information of an Association Setup or
+/// Update Request (TS 29.244 §7.4.4.1.3): `None` if it has none, none to
+/// stop monitoring (an IE of null length), `Err` if one is malformed.
+fn path_controls(request: &Message) -> Result<Option<Vec<ies::PathQosControl>>, ()> {
+    let mut found = false;
+    let mut controls = Vec::new();
+    for ie in request.all(t::GTP_U_PATH_QOS_CONTROL_INFORMATION) {
+        found = true;
+        let empty = match &ie.value {
+            corus_pfcp::Value::Grouped(v) => v.is_empty(),
+            corus_pfcp::Value::Octets(o) => o.is_empty(),
+        };
+        if !empty {
+            controls.push(ies::PathQosControl::from_ie(ie).map_err(|_| ())?);
+        }
+    }
+    Ok(found.then_some(controls))
+}
 
 /// The PFCP timers (TS 29.244 §6.2.2, §6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +130,78 @@ enum Sent {
     Heartbeat(NodeId),
     /// A Session Report Request with the SMF's SEID.
     Report(u64),
+    /// A Node Report Request to the SMF.
+    NodeReport(NodeId),
+}
+
+/// The sockets GTP-U path monitoring sends Echo Requests from: on the N3
+/// addresses, on ports of their own so the responses reach userspace (the
+/// XDP program takes only port 2152).
+struct Echoes {
+    v4: Option<UdpSocket>,
+    v6: Option<UdpSocket>,
+}
+
+impl Echoes {
+    async fn bind((v4, v6): (Ipv4Addr, Option<Ipv6Addr>)) -> Self {
+        let bind = |a: IpAddr, any: IpAddr| async move {
+            match UdpSocket::bind((a, 0)).await {
+                Ok(s) => Some(s),
+                // Not an address of this host (the Memory datapath's
+                // tests): any.
+                Err(_) => UdpSocket::bind((any, 0)).await.ok(),
+            }
+        };
+        Echoes {
+            v4: bind(v4.into(), Ipv4Addr::UNSPECIFIED.into()).await,
+            v6: match v6 {
+                Some(a) => bind(a.into(), Ipv6Addr::UNSPECIFIED.into()).await,
+                None => None,
+            },
+        }
+    }
+
+    /// An Echo Request to `peer`, with `dscp` in its ToS or Traffic Class.
+    async fn send(&self, sequence: u16, peer: IpAddr, dscp: Option<u8>) {
+        let socket = match peer {
+            IpAddr::V4(_) => self.v4.as_ref(),
+            IpAddr::V6(_) => self.v6.as_ref(),
+        };
+        let Some(socket) = socket else { return };
+        let tos = u32::from(dscp.unwrap_or(0)) << 2;
+        let marked = match peer {
+            IpAddr::V4(_) => socket2::SockRef::from(socket).set_tos_v4(tos),
+            IpAddr::V6(_) => socket2::SockRef::from(socket).set_tclass_v6(tos),
+        };
+        if let Err(e) = marked {
+            tracing::debug!(error = %e, %peer, "marking an Echo Request failed");
+        }
+        let echo = corus_gtpu::echo_request(sequence);
+        if let Err(e) = socket.send_to(&echo, (peer, corus_upf_common::GTPU_PORT)).await {
+            tracing::debug!(error = %e, %peer, "Echo Request not sent");
+        }
+    }
+
+    /// The next Echo Response: its sequence number and sender.
+    async fn response(&self, buf4: &mut [u8], buf6: &mut [u8]) -> (u16, IpAddr) {
+        async fn one(socket: Option<&UdpSocket>, buf: &mut [u8]) -> (u16, IpAddr) {
+            let Some(socket) = socket else {
+                return std::future::pending().await;
+            };
+            loop {
+                if let Ok((n, from)) = socket.recv_from(buf).await
+                    && let Some(corus_gtpu::Signalling::EchoResponse { sequence }) =
+                        corus_gtpu::parse_signalling(&buf[..n])
+                {
+                    return (sequence, from.ip());
+                }
+            }
+        }
+        tokio::select! {
+            r = one(self.v4.as_ref(), buf4) => r,
+            r = one(self.v6.as_ref(), buf6) => r,
+        }
+    }
 }
 
 pub async fn serve(
@@ -127,7 +222,10 @@ pub async fn serve(
         outstanding: HashMap::new(),
         cache: HashMap::new(),
         order: VecDeque::new(),
+        paths: Paths::default(),
     };
+    let echoes = Echoes::bind(n4.sessions.n3_addresses()).await;
+    let (mut echo4, mut echo6) = (vec![0u8; 1500], vec![0u8; 1500]);
     let mut buf = vec![0u8; 65_535];
     let mut usage_tick = tokio::time::interval(Duration::from_secs(1));
     // Retransmissions and Heartbeats: often enough for short test timers.
@@ -145,6 +243,19 @@ pub async fn serve(
                     ies.extend(reports);
                     n4.send_report(peer, cp_seid, ies).await;
                 }
+                if !n4.paths.is_empty() {
+                    let now = Instant::now();
+                    n4.paths.refresh(&n4.sessions.gtpu_peers());
+                    for (sequence, (peer, dscp)) in n4.paths.probes(now) {
+                        echoes.send(sequence, peer, dscp).await;
+                    }
+                    let reports = n4.paths.due(now);
+                    n4.send_node_reports(reports).await;
+                }
+            }
+            (sequence, from) = echoes.response(&mut echo4, &mut echo6) => {
+                let reports = n4.paths.answered(sequence, from, Instant::now());
+                n4.send_node_reports(reports).await;
             }
             _ = timer_tick.tick() => n4.timers(Instant::now()).await,
             r = n4.socket.recv_from(&mut buf) => match r {
@@ -177,6 +288,8 @@ struct N4 {
     outstanding: HashMap<u32, Outstanding>,
     cache: HashMap<(SocketAddr, u32), Vec<u8>>,
     order: VecDeque<(SocketAddr, u32)>,
+    /// GTP-U path QoS monitoring for SMFs.
+    paths: Paths,
 }
 
 impl N4 {
@@ -274,12 +387,21 @@ impl N4 {
                         vec![ies::offending_ie(t::RECOVERY_TIME_STAMP)],
                     ));
                 };
+                let Ok(controls) = path_controls(request) else {
+                    return Some(node_response(
+                        m::ASSOCIATION_SETUP_RESPONSE,
+                        cause::MANDATORY_IE_INCORRECT,
+                        vec![ies::offending_ie(t::GTP_U_PATH_QOS_CONTROL_INFORMATION)],
+                    ));
+                };
                 // Set up again by an SMF that restarted: its old sessions
                 // are gone (§6.2.6.2.2).
                 if self.peers.get(&node).is_some_and(|p| p.recovery != recovery) {
                     self.peer_lost(&node, "restarted");
                 }
                 tracing::info!(%from, ?node, "PFCP association set up");
+                self.paths
+                    .set(node.clone(), controls.unwrap_or_default(), Instant::now());
                 self.peers.insert(
                     node,
                     Peer {
@@ -307,7 +429,21 @@ impl N4 {
                     cause::NO_ESTABLISHED_PFCP_ASSOCIATION,
                     vec![],
                 ),
-                Some(_) => node_response(m::ASSOCIATION_UPDATE_RESPONSE, cause::REQUEST_ACCEPTED, vec![]),
+                // New GTP-U Path QoS Control Information replaces the old;
+                // one of null length stops the monitoring (§7.4.4.3).
+                Some(n) => match path_controls(request) {
+                    Err(()) => node_response(
+                        m::ASSOCIATION_UPDATE_RESPONSE,
+                        cause::MANDATORY_IE_INCORRECT,
+                        vec![ies::offending_ie(t::GTP_U_PATH_QOS_CONTROL_INFORMATION)],
+                    ),
+                    Ok(controls) => {
+                        if let Some(controls) = controls {
+                            self.paths.set(n, controls, Instant::now());
+                        }
+                        node_response(m::ASSOCIATION_UPDATE_RESPONSE, cause::REQUEST_ACCEPTED, vec![])
+                    }
+                },
             },
             m::ASSOCIATION_RELEASE_REQUEST => match node {
                 None => missing_node(m::ASSOCIATION_RELEASE_RESPONSE),
@@ -317,6 +453,7 @@ impl N4 {
                     vec![],
                 ),
                 Some(n) => {
+                    self.paths.remove(&n);
                     let deleted = self.sessions.delete_node(&n);
                     tracing::info!(%from, node = ?n, deleted, "PFCP association released");
                     node_response(m::ASSOCIATION_RELEASE_RESPONSE, cause::REQUEST_ACCEPTED, vec![])
@@ -425,6 +562,11 @@ impl N4 {
                     self.peer_lost(&node, "restarted");
                 }
             }
+            Sent::NodeReport(node) => {
+                if c != Some(cause::REQUEST_ACCEPTED) {
+                    tracing::warn!(%from, ?node, cause = ?c, "node report not accepted");
+                }
+            }
             Sent::Report(cp_seid) => match c {
                 Some(cause::REQUEST_ACCEPTED) => self.sessions.report_answered(sent.to, cp_seid, response),
                 Some(cause::SESSION_CONTEXT_NOT_FOUND) => {
@@ -468,6 +610,9 @@ impl N4 {
                 Sent::Report(cp_seid) => {
                     tracing::warn!(to = %o.to, cp_seid, "session report not answered; given up");
                 }
+                Sent::NodeReport(node) => {
+                    tracing::warn!(to = %o.to, ?node, "node report not answered; given up");
+                }
             }
         }
         let due: Vec<(NodeId, SocketAddr)> = self
@@ -496,6 +641,7 @@ impl N4 {
     /// sessions are released (TS 29.244 §6.2.6; TS 23.527).
     fn peer_lost(&mut self, node: &NodeId, why: &str) {
         self.peers.remove(node);
+        self.paths.remove(node);
         self.outstanding
             .retain(|_, o| !matches!(&o.what, Sent::Heartbeat(n) if n == node));
         let deleted = self.sessions.delete_node(node);
@@ -557,6 +703,28 @@ impl N4 {
             Ie::grouped(t::ERROR_INDICATION_REPORT, vec![remote.to_ie()]),
         ];
         self.send_report(peer, cp_seid, ies).await;
+    }
+
+    /// GTP-U Path QoS Reports, in a PFCP Node Report Request (TS 29.244
+    /// §7.4.5.1) to each SMF.
+    async fn send_node_reports(&mut self, reports: Vec<(NodeId, ies::PathQosReport)>) {
+        let mut by_node: HashMap<NodeId, Vec<Ie>> = HashMap::new();
+        for (node, report) in reports {
+            tracing::debug!(?node, ?report, "GTP-U path QoS report");
+            by_node.entry(node).or_default().push(report.to_ie());
+        }
+        for (node, reports) in by_node {
+            let Some(to) = self.peers.get(&node).map(|p| p.address) else {
+                continue;
+            };
+            let mut ies = vec![
+                self.node_id.to_ie(),
+                Ie::new(t::NODE_REPORT_TYPE, vec![ies::node_report_type::GPQR]),
+            ];
+            ies.extend(reports);
+            self.send(m::NODE_REPORT_REQUEST, None, ies, to, Sent::NodeReport(node))
+                .await;
+        }
     }
 
     /// PFCP Session Report Request (TS 29.244 §7.5.8) to the SMF at `peer`.

@@ -183,6 +183,34 @@ struct Far {
     tos: u8,
     /// The Network Instance of its forwarding parameters, if any.
     network_instance: Option<String>,
+    /// Its Destination Interface Type (3GPP Interface Type, §8.2.118).
+    interface_type: Option<u8>,
+}
+
+impl Far {
+    /// The GTP-U path interface ([`ies::path_interface`]) its tunnel is
+    /// on: from its Destination Interface Type, else its Destination
+    /// Interface (access is N3, core N9).
+    fn path_interface(&self) -> u8 {
+        match (self.interface_type, self.destination) {
+            (Some(11..=14), _) => ies::path_interface::N3,
+            (Some(15 | 21 | 23), _) => ies::path_interface::N9,
+            (Some(_), _) => 0,
+            (None, Some(ies::interface::ACCESS)) => ies::path_interface::N3,
+            (None, Some(ies::interface::CORE)) => ies::path_interface::N9,
+            (None, _) => 0,
+        }
+    }
+}
+
+/// The 3GPP Interface Type value (§8.2.118) of a forwarding parameters'
+/// Destination Interface Type.
+fn interface_type(parameters: &Ie) -> Option<u8> {
+    parameters
+        .child(t::_3GPP_INTERFACE_TYPE)
+        .and_then(|i| i.octets())
+        .and_then(|o| o.first())
+        .map(|i| i & 0x3f)
 }
 
 /// The ToS of a Transport Level Marking (TS 29.244 §8.2.12): the value
@@ -1342,6 +1370,9 @@ impl Sessions {
                 if let Some(n) = parameters.child(t::NETWORK_INSTANCE) {
                     far.network_instance = Some(ies::read_network_instance(n)?);
                 }
+                if let Some(i) = interface_type(parameters) {
+                    far.interface_type = Some(i);
+                }
                 if let Some(d) = parameters
                     .child(t::DESTINATION_INTERFACE)
                     .and_then(|d| d.octets())
@@ -2249,6 +2280,25 @@ impl Sessions {
 
     /// The sessions with a FAR that sends to tunnel `teid` at `gnb`: where
     /// to report an Error Indication from that gNB (the SMF, and its SEID).
+    /// The UPF's N3 addresses: IPv4, and IPv6 if N3 is dual-stack.
+    pub fn n3_addresses(&self) -> (Ipv4Addr, Option<std::net::Ipv6Addr>) {
+        (self.n3, self.n3_v6)
+    }
+
+    /// The remote GTP-U peers sessions' FARs send to, with the path
+    /// interface ([`ies::path_interface`]) of each.
+    pub fn gtpu_peers(&self) -> std::collections::BTreeSet<(std::net::IpAddr, u8)> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut peers = std::collections::BTreeSet::new();
+        for far in sessions.values().flat_map(|s| s.fars.values()) {
+            let Some(o) = far.outer_header else { continue };
+            let interface = far.path_interface();
+            peers.extend(o.ipv4.map(|a| (std::net::IpAddr::V4(a), interface)));
+            peers.extend(o.ipv6.map(|a| (std::net::IpAddr::V6(a), interface)));
+        }
+        peers
+    }
+
     pub fn sending_to(&self, teid: u32, gnb: std::net::IpAddr) -> Vec<(SocketAddr, u64)> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions
@@ -2989,6 +3039,7 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
             outer_header,
             tos,
             network_instance,
+            interface_type: parameters.and_then(interface_type),
         },
     ))
 }
@@ -2996,6 +3047,25 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_interfaces_of_fars() {
+        let far = |interface_type, destination| Far {
+            action: ies::apply_action::FORW,
+            destination,
+            outer_header: None,
+            tos: 0,
+            network_instance: None,
+            interface_type,
+        };
+        use ies::path_interface::{N3, N9};
+        assert_eq!(far(Some(11), Some(ies::interface::CORE)).path_interface(), N3);
+        assert_eq!(far(Some(21), None).path_interface(), N9);
+        assert_eq!(far(Some(17), Some(ies::interface::ACCESS)).path_interface(), 0, "N6");
+        assert_eq!(far(None, Some(ies::interface::ACCESS)).path_interface(), N3);
+        assert_eq!(far(None, Some(ies::interface::CORE)).path_interface(), N9);
+        assert_eq!(far(None, None).path_interface(), 0);
+    }
 
     #[test]
     fn teids_skip_zero_and_those_in_use() {

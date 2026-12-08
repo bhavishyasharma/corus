@@ -162,20 +162,14 @@ pub fn parse_g_pdu(octets: &[u8]) -> Option<GPdu<'_>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signalling {
     /// Echo Request, with its sequence number (0 if it had none).
-    EchoRequest {
-        sequence: u16,
-    },
-    EchoResponse,
+    EchoRequest { sequence: u16 },
+    /// Echo Response, with its sequence number (0 if it had none).
+    EchoResponse { sequence: u16 },
     /// Error Indication: the peer has no tunnel `teid` at `peer` (the
     /// address of the entity that sent the erroneous G-PDU's tunnel end).
-    ErrorIndication {
-        teid: u32,
-        peer: std::net::IpAddr,
-    },
+    ErrorIndication { teid: u32, peer: std::net::IpAddr },
     /// End Marker on the tunnel `teid`.
-    EndMarker {
-        teid: u32,
-    },
+    EndMarker { teid: u32 },
     /// Any other message type.
     Other(u8),
 }
@@ -190,7 +184,9 @@ pub fn parse_signalling(octets: &[u8]) -> Option<Signalling> {
         ECHO_REQUEST => Signalling::EchoRequest {
             sequence: h.sequence.unwrap_or(0),
         },
-        ECHO_RESPONSE => Signalling::EchoResponse,
+        ECHO_RESPONSE => Signalling::EchoResponse {
+            sequence: h.sequence.unwrap_or(0),
+        },
         END_MARKER => Signalling::EndMarker { teid: h.teid },
         ERROR_INDICATION => {
             let mut ies = octets.get(h.body..h.end)?;
@@ -229,6 +225,14 @@ pub fn parse_signalling(octets: &[u8]) -> Option<Signalling> {
         }
         other => Signalling::Other(other),
     })
+}
+
+/// Echo Request (TS 29.281 §7.2.1): TEID 0, with `sequence`.
+pub fn echo_request(sequence: u16) -> Vec<u8> {
+    let mut out = vec![0x32, ECHO_REQUEST, 0, 4, 0, 0, 0, 0];
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out
 }
 
 /// Echo Response to an Echo Request with `sequence` (TS 29.281 §7.2.2):
@@ -396,7 +400,14 @@ mod tests {
         );
         let response = echo_response(0x1234);
         assert_eq!(response, [0x32, 2, 0, 6, 0, 0, 0, 0, 0x12, 0x34, 0, 0, 14, 0]);
-        assert_eq!(parse_signalling(&response), Some(Signalling::EchoResponse));
+        assert_eq!(
+            parse_signalling(&response),
+            Some(Signalling::EchoResponse { sequence: 0x1234 })
+        );
+        assert_eq!(
+            parse_signalling(&echo_request(7)),
+            Some(Signalling::EchoRequest { sequence: 7 })
+        );
         assert_eq!(parse_signalling(&downlink_g_pdu(1, 1, &[0x45])), None, "a G-PDU");
     }
 
