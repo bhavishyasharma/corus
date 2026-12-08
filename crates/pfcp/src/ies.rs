@@ -896,8 +896,258 @@ impl VolumeMeasurement {
     }
 }
 
+/// A time unit of a Packet Rate (TS 29.244 Table 8.2.63.1): minute, 6
+/// minutes, hour, day or week; other values are read as minute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeUnit {
+    Minute = 0,
+    SixMinutes = 1,
+    Hour = 2,
+    Day = 3,
+    Week = 4,
+}
+
+impl TimeUnit {
+    fn from_bits(o: u8) -> TimeUnit {
+        match o & 0x07 {
+            1 => TimeUnit::SixMinutes,
+            2 => TimeUnit::Hour,
+            3 => TimeUnit::Day,
+            4 => TimeUnit::Week,
+            _ => TimeUnit::Minute,
+        }
+    }
+
+    /// Its length in seconds.
+    pub fn seconds(self) -> u64 {
+        match self {
+            TimeUnit::Minute => 60,
+            TimeUnit::SixMinutes => 360,
+            TimeUnit::Hour => 3600,
+            TimeUnit::Day => 86_400,
+            TimeUnit::Week => 604_800,
+        }
+    }
+}
+
+/// A packet rate limit: at most `max` packets per `unit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    pub unit: TimeUnit,
+    pub max: u16,
+}
+
+/// Packet Rate (TS 29.244 §8.2.63): the uplink and downlink packet rates
+/// to enforce, and the additional rates for exception reports (APRC).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PacketRate {
+    pub uplink: Option<Rate>,
+    pub downlink: Option<Rate>,
+    pub additional_uplink: Option<Rate>,
+    pub additional_downlink: Option<Rate>,
+}
+
+impl PacketRate {
+    const ULPR: u8 = 0x01;
+    const DLPR: u8 = 0x02;
+    const APRC: u8 = 0x04;
+
+    pub fn to_ie(&self) -> Ie {
+        let additional = self.additional_uplink.is_some() || self.additional_downlink.is_some();
+        let mut v = vec![
+            if self.uplink.is_some() { Self::ULPR } else { 0 }
+                | if self.downlink.is_some() { Self::DLPR } else { 0 }
+                | if additional { Self::APRC } else { 0 },
+        ];
+        let mut push = |r: Option<Rate>| {
+            if let Some(r) = r {
+                v.push(r.unit as u8);
+                v.extend_from_slice(&r.max.to_be_bytes());
+            }
+        };
+        push(self.uplink);
+        push(self.downlink);
+        if additional {
+            // Present as ULPR and DLPR say: none given is 0 packets more.
+            let none = Rate {
+                unit: TimeUnit::Minute,
+                max: 0,
+            };
+            push(self.uplink.map(|_| self.additional_uplink.unwrap_or(none)));
+            push(self.downlink.map(|_| self.additional_downlink.unwrap_or(none)));
+        }
+        Ie::new(t::PACKET_RATE, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        let mut at = 1;
+        let mut rate = |present: bool| -> Result<Option<Rate>, Error> {
+            if !present {
+                return Ok(None);
+            }
+            let r = o.get(at..at + 3).ok_or(Error::Truncated)?;
+            at += 3;
+            Ok(Some(Rate {
+                unit: TimeUnit::from_bits(r[0]),
+                max: u16::from_be_bytes([r[1], r[2]]),
+            }))
+        };
+        let (ul, dl, aprc) = (
+            flags & Self::ULPR != 0,
+            flags & Self::DLPR != 0,
+            flags & Self::APRC != 0,
+        );
+        Ok(PacketRate {
+            uplink: rate(ul)?,
+            downlink: rate(dl)?,
+            additional_uplink: rate(aprc && ul)?,
+            additional_downlink: rate(aprc && dl)?,
+        })
+    }
+}
+
+/// Packet Rate Status (TS 29.244 §8.2.139): the packets still allowed,
+/// and until when (an NTP timestamp, seconds and a fraction since 1900).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PacketRateStatus {
+    pub uplink: Option<u16>,
+    pub additional_uplink: Option<u16>,
+    pub downlink: Option<u16>,
+    pub additional_downlink: Option<u16>,
+    pub validity_time: u64,
+}
+
+impl PacketRateStatus {
+    const UL: u8 = 0x01;
+    const DL: u8 = 0x02;
+    const APR: u8 = 0x04;
+
+    pub fn to_ie(&self) -> Ie {
+        let additional = self.additional_uplink.is_some() || self.additional_downlink.is_some();
+        let mut v = vec![
+            if self.uplink.is_some() { Self::UL } else { 0 }
+                | if self.downlink.is_some() { Self::DL } else { 0 }
+                | if additional { Self::APR } else { 0 },
+        ];
+        let ul = self.uplink.is_some();
+        let dl = self.downlink.is_some();
+        for (n, present) in [
+            (self.uplink, ul),
+            (self.additional_uplink, ul && additional),
+            (self.downlink, dl),
+            (self.additional_downlink, dl && additional),
+        ] {
+            if present {
+                v.extend_from_slice(&n.unwrap_or(0).to_be_bytes());
+            }
+        }
+        if ul || dl {
+            v.extend_from_slice(&self.validity_time.to_be_bytes());
+        }
+        Ie::new(t::PACKET_RATE_STATUS, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        let (ul, dl, apr) = (flags & Self::UL != 0, flags & Self::DL != 0, flags & Self::APR != 0);
+        let mut at = 1;
+        let mut take = |present: bool| -> Result<Option<u16>, Error> {
+            if !present {
+                return Ok(None);
+            }
+            let n = o.get(at..at + 2).ok_or(Error::Truncated)?;
+            at += 2;
+            Ok(Some(u16::from_be_bytes([n[0], n[1]])))
+        };
+        let uplink = take(ul)?;
+        let additional_uplink = take(ul && apr)?;
+        let downlink = take(dl)?;
+        let additional_downlink = take(dl && apr)?;
+        let validity_time = if ul || dl {
+            let t: [u8; 8] = o.get(at..at + 8).ok_or(Error::Truncated)?.try_into().expect("8");
+            u64::from_be_bytes(t)
+        } else {
+            0
+        };
+        Ok(PacketRateStatus {
+            uplink,
+            additional_uplink,
+            downlink,
+            additional_downlink,
+            validity_time,
+        })
+    }
+}
+
+/// QER Control Indications (TS 29.244 §8.2.174): RCSR, report the rate
+/// control status when the session is released.
+pub fn qer_control_indications(rcsr: bool) -> Ie {
+    Ie::new(t::QER_CONTROL_INDICATIONS, vec![u8::from(rcsr)])
+}
+
+/// Whether QER Control Indications have RCSR.
+pub fn read_rcsr(ie: &Ie) -> bool {
+    ie.octets().and_then(|o| o.first()).is_some_and(|o| o & 0x01 != 0)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packet_rates() {
+        let rate = PacketRate {
+            uplink: Some(Rate {
+                unit: TimeUnit::Minute,
+                max: 10,
+            }),
+            downlink: Some(Rate {
+                unit: TimeUnit::Day,
+                max: 500,
+            }),
+            additional_uplink: Some(Rate {
+                unit: TimeUnit::Minute,
+                max: 2,
+            }),
+            additional_downlink: None,
+        };
+        let ie = rate.to_ie();
+        // Flags, UL (unit, max), DL, additional UL; no additional DL.
+        assert_eq!(
+            ie.octets().unwrap(),
+            &[0x07, 0, 0, 10, 3, 0x01, 0xf4, 0, 0, 2, 0, 0, 0][..]
+        );
+        let back = PacketRate::from_ie(&ie).unwrap();
+        assert_eq!(back.uplink, rate.uplink);
+        assert_eq!(back.additional_uplink, rate.additional_uplink);
+        // A present additional DL of 0 packets, as APRC with DLPR requires.
+        assert_eq!(back.additional_downlink.map(|r| r.max), Some(0));
+        let dl_only = PacketRate {
+            downlink: Some(Rate {
+                unit: TimeUnit::SixMinutes,
+                max: 10,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(PacketRate::from_ie(&dl_only.to_ie()).unwrap(), dl_only);
+        // Unknown time units are minutes.
+        let odd = Ie::new(t::PACKET_RATE, vec![0x01, 7, 0, 1]);
+        assert_eq!(
+            PacketRate::from_ie(&odd).unwrap().uplink.unwrap().unit,
+            TimeUnit::Minute
+        );
+
+        let status = PacketRateStatus {
+            uplink: Some(3),
+            additional_uplink: None,
+            downlink: Some(40),
+            additional_downlink: None,
+            validity_time: 0xe000_0000_8000_0000,
+        };
+        assert_eq!(PacketRateStatus::from_ie(&status.to_ie()).unwrap(), status);
+        assert!(read_rcsr(&qer_control_indications(true)));
+    }
     #[test]
     fn choose_ue() {
         use super::ChooseUe;

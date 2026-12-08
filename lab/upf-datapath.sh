@@ -21,6 +21,8 @@
 # Last, N3 over IPv6: a second session (UE 10.45.0.3) whose gNB is
 # fd00:200::2; its echo replies come down an IPv6 tunnel the XDP program
 # builds, UDP checksum and all, with the RQI and a Paging Policy Indicator.
+# Then a third session (UE 10.45.0.4) held to 3 uplink packets a minute
+# (TS 29.244 §5.4.15): of 5 echoes, 3 come back.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -31,6 +33,7 @@ GNB_TEID=0x77
 FORWARDING_TEID=0x88
 TARGET_TEID=0x99
 GNB6_TEID=0x66
+RATED_TEID=0x55
 
 cleanup() {
   status=$?
@@ -394,4 +397,48 @@ for size in (5, 1201):
     pseudo = socket.inet_pton(socket.AF_INET6, UPF) + socket.inet_pton(socket.AF_INET6, GNB) + struct.pack("!I3xB", len(udp), 17)
     assert udp[6:8] != b"\0\0" and csum(pseudo + udp) == 0, f"UDP checksum {udp[6:8].hex()}"
     print(f"PASS: a {len(reply)}-octet echo reply over an IPv6 N3, GTP-U TEID {teid:#x}, RQI and PPI 5, UDP checksum {udp[6:8].hex()}")
+PY
+
+# Small data rate control: a session from Node ID 127.0.0.4 whose uplink
+# is limited to 3 packets a minute; the XDP program drops the rest.
+PFCP_SESSION_BIND=127.0.0.4:0 PFCP_SESSION_UPLINK_RATE=3 "$B/pfcp-session" 127.0.0.2:8805 10.45.0.4 10.200.0.2 $RATED_TEID \
+  > "$RUN/pfcp-session-rated.out" 2>&1 &
+for _ in $(seq 150); do [ -s "$RUN/pfcp-session-rated.out" ] && break; sleep 0.1; done
+RATED_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-rated.out")
+echo "uplink TEID with a packet rate $RATED_UL_TEID"
+ip netns exec ran python3 - "$RATED_UL_TEID" "$RATED_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, sys
+ul_teid, gnb_teid = int(sys.argv[1], 16), int(sys.argv[2], 16)
+
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+
+def ipv4(src, dst, proto, payload):
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 1, 0, 64, proto, 0,
+                    socket.inet_aton(src), socket.inet_aton(dst))
+    return h[:10] + struct.pack("!H", csum(h)) + h[12:] + payload
+
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.200.0.2", 2152))
+for seq in range(1, 6):
+    icmp = struct.pack("!BBHHH", 8, 0, 0, 0x5150, seq) + b"rate"
+    icmp = icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:]
+    inner = ipv4("10.45.0.4", "10.201.0.2", 1, icmp)
+    gtp = struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner), ul_teid, 0, 0, 0x85) + bytes([1, 0x10, 1, 0]) + inner
+    s.sendto(gtp, ("10.200.0.1", 2152))
+replies = set()
+s.settimeout(2)
+try:
+    while True:
+        data, frm = s.recvfrom(4096)
+        flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+        if mtype == 0xff and teid == gnb_teid:
+            replies.add(struct.unpack("!H", data[16 + 26:16 + 28])[0])
+except socket.timeout:
+    pass
+assert replies == {1, 2, 3}, f"echo replies {sorted(replies)}: 3 packets a minute"
+print("PASS: 3 of 5 echoes within an uplink packet rate of 3 a minute")
 PY

@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use corus_upf_common::{ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, Policer, UplinkRule, Usage};
+use corus_upf_common::{
+    ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, PacketRates, Policer, UplinkRule, Usage,
+};
 use tokio::sync::mpsc;
 
 /// What the datapath hands the N4 side.
@@ -68,6 +70,17 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     fn send_end_marker(&self, teid: u32, gnb: std::net::IpAddr) -> anyhow::Result<()>;
     /// Send a GTP-U message from userspace: a G-PDU to the CP function.
     fn send_g_pdu(&self, octets: &[u8], to: std::net::SocketAddr) -> anyhow::Result<()>;
+    /// Limit the session's packet rates (TS 29.244 §5.4.15), or lift the
+    /// limits (`None`).
+    fn set_packet_rates(&self, session: u32, rates: Option<PacketRates>) -> anyhow::Result<()>;
+    /// The session's packet rate windows as they stand, with their counts.
+    fn packet_rates(&self, session: u32) -> Option<PacketRates>;
+    /// The clock the windows' times are on (the programs' CLOCK_MONOTONIC),
+    /// in nanoseconds.
+    fn clock_ns(&self) -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+    }
 }
 
 /// Rules in memory, forwarding nothing.
@@ -96,6 +109,8 @@ pub struct Memory {
     pub end_markers: Mutex<Vec<(u32, std::net::IpAddr)>>,
     /// Uplink packets userspace sent to N6.
     pub forwarded: Mutex<Vec<Vec<u8>>>,
+    /// Packet rate limits by session index.
+    pub packet_rates: Mutex<HashMap<u32, PacketRates>>,
     events_tx: mpsc::UnboundedSender<Event>,
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
 }
@@ -117,6 +132,7 @@ impl Default for Memory {
             relays: Mutex::default(),
             end_markers: Mutex::default(),
             forwarded: Mutex::default(),
+            packet_rates: Mutex::default(),
             events_tx,
             events: Mutex::new(Some(events)),
         }
@@ -303,6 +319,23 @@ impl Datapath for Memory {
 
     fn untrack_usage(&self, key: FlowPolicerKey) {
         self.usage.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+
+    fn set_packet_rates(&self, session: u32, rates: Option<PacketRates>) -> anyhow::Result<()> {
+        let mut all = self.packet_rates.lock().unwrap_or_else(|e| e.into_inner());
+        match rates {
+            Some(r) => all.insert(session, r),
+            None => all.remove(&session),
+        };
+        Ok(())
+    }
+
+    fn packet_rates(&self, session: u32) -> Option<PacketRates> {
+        self.packet_rates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session)
+            .copied()
     }
 
     fn set_policer(&self, ue_ipv4: u32, policer: Option<Policer>) -> anyhow::Result<()> {

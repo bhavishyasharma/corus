@@ -41,8 +41,8 @@ use corus_pfcp::{Ie, Message};
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
-    FlowValue, PPI_PRESENT, Policer, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, be_key,
-    be_key6, be_port, remote_v4,
+    FlowValue, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL,
+    UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
 };
 
 use crate::datapath::Datapath;
@@ -105,6 +105,11 @@ struct Qer {
     rqi: bool,
     /// The Paging Policy Indicator for downlink packets (§8.2.116).
     ppi: Option<u8>,
+    /// Packet rates to enforce (§5.4.15), the packets still allowed when
+    /// it was given, and whether to report that status at release (RCSR).
+    packet_rate: Option<ies::PacketRate>,
+    rate_status: Option<ies::PacketRateStatus>,
+    rcsr: bool,
 }
 
 impl Qer {
@@ -134,6 +139,16 @@ fn update_qer(qer: &mut Qer, ie: &Ie) -> Result<(), Reject> {
     // Laid out as an MBR.
     if let Some(gbr) = ie.child(t::GBR) {
         qer.gbr = Some(ies::read_mbr(gbr)?);
+    }
+    if let Some(rate) = ie.child(t::PACKET_RATE) {
+        qer.packet_rate = Some(ies::PacketRate::from_ie(rate).map_err(|_| Reject::new(cause::MANDATORY_IE_INCORRECT))?);
+    }
+    if let Some(status) = ie.child(t::PACKET_RATE_STATUS) {
+        qer.rate_status =
+            Some(ies::PacketRateStatus::from_ie(status).map_err(|_| Reject::new(cause::MANDATORY_IE_INCORRECT))?);
+    }
+    if let Some(c) = ie.child(t::QER_CONTROL_INDICATIONS) {
+        qer.rcsr = ies::read_rcsr(c);
     }
     // RQI in bit 1, PPI in bits 3 to 1; an Update QER without them keeps
     // what it had.
@@ -349,6 +364,9 @@ struct Session {
     mbr: Option<(u64, u64)>,
     /// The UE whose traffic the datapath limits to the MBR.
     policed: Option<u32>,
+    /// The packet rate limits installed: which QER each window is for
+    /// (uplink, downlink), and what they were installed from.
+    rates: Option<RateSetup>,
     /// The data network the UE's uplink is routed to, other than the
     /// default ([`crate::networks`]).
     routed: Option<(Ipv4Addr, usize)>,
@@ -962,6 +980,7 @@ impl Sessions {
             sent: HashMap::new(),
             mbr: None,
             policed: None,
+            rates: None,
             routed: None,
             ue_allocated: UeAllocated::default(),
         };
@@ -1011,6 +1030,7 @@ impl Sessions {
         self.install(&mut session);
         self.track_usage(&mut session);
         self.police(&mut session);
+        self.limit_packet_rates(&mut session);
         self.route_uplink(&mut session);
         tracing::info!(
             local_seid,
@@ -1094,6 +1114,20 @@ impl Sessions {
             session.bar,
             session.ue_allocated,
         );
+        // The packet rate status asked for, as it is before this request
+        // changes the QERs (TS 29.244 §5.4.15.3 NOTE 2).
+        let rate_reports: Vec<Ie> = request
+            .all(t::QUERY_PACKET_RATE_STATUS_IE_WITHIN_PFCP_SESSION_MODIFICATION_REQUEST)
+            .filter_map(|q| q.child(t::QER_ID))
+            .filter_map(|q| ies::read_uint(q).ok())
+            .filter_map(|id| {
+                self.rate_status_report(
+                    session,
+                    id as u32,
+                    t::PACKET_RATE_STATUS_REPORT_IE_WITHIN_PFCP_SESSION_MODIFICATION_RESPONSE,
+                )
+            })
+            .collect();
         let teids_before = chosen_teids(session);
         let mut allocated = Vec::new();
         let had_ue = session.ue_allocated;
@@ -1131,6 +1165,7 @@ impl Sessions {
         if session.mbr != mbr {
             self.police(session);
         }
+        self.limit_packet_rates(session);
         self.track_usage(session);
         self.route_uplink(session);
         for old in applied.end_markers {
@@ -1165,6 +1200,7 @@ impl Sessions {
         let mut ies = self.pdr_teids(t::CREATED_PDR, applied.chosen, applied.ue_chosen, &from_cp);
         ies.extend(self.pdr_teids(t::UPDATED_PDR, applied.updated, Vec::new(), &from_cp));
         ies.extend(applied.removed_reports);
+        ies.extend(rate_reports);
         // Usage reports asked for now (Query URR, or QAURR for all).
         let all = request
             .ie(t::PFCPSMREQ_FLAGS)
@@ -1405,9 +1441,16 @@ impl Sessions {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&seid)
             .ok_or(Reject::new(cause::SESSION_CONTEXT_NOT_FOUND))?;
-        let reports = self.usage_reports(&mut session, t::USAGE_REPORT_79, ies::report_trigger::TERMR, |_, _| {
+        let mut reports = self.usage_reports(&mut session, t::USAGE_REPORT_79, ies::report_trigger::TERMR, |_, _| {
             true
         });
+        // The packet rate status of the QERs whose CP function asked for it
+        // (RCSR, TS 29.244 §5.4.15.2).
+        let rcsr: Vec<u32> = session.qers.iter().filter(|(_, q)| q.rcsr).map(|(id, _)| *id).collect();
+        reports.extend(
+            rcsr.into_iter()
+                .filter_map(|id| self.rate_status_report(&session, id, t::PACKET_RATE_STATUS_REPORT)),
+        );
         self.tear_down(&mut session);
         tracing::info!(local_seid = seid, "PFCP session deleted");
         Ok((session.cp_seid, reports))
@@ -1425,6 +1468,9 @@ impl Sessions {
         }
         if let Some(ue) = session.policed.take() {
             let _ = self.datapath.set_policer(ue, None);
+        }
+        if session.rates.take().is_some() {
+            let _ = self.datapath.set_packet_rates(session.index, None);
         }
         session.pdrs.clear();
         self.classify(session);
@@ -1477,6 +1523,122 @@ impl Sessions {
             Ok(()) => session.policed = Some(key),
             Err(e) => tracing::warn!(error = %e, "limiting the session's rate failed"),
         }
+    }
+
+    /// Limit the session's packet rates as its QERs say (TS 29.244
+    /// §5.4.15), installing the windows anew when that changes; a
+    /// Packet Rate Status given applies first, until its validity time:
+    /// once, from the message that gave it.
+    fn limit_packet_rates(&self, session: &mut Session) {
+        let setup = RateSetup::of(session);
+        let given = setup.windows.iter().flatten().flatten().any(|w| w.initial.is_some());
+        for qer in session.qers.values_mut() {
+            qer.rate_status = None;
+        }
+        if !given && session.rates.as_ref().map(RateSetup::limits) == Some(setup.limits()) {
+            return;
+        }
+        if setup.is_empty() {
+            if session.rates.take().is_some() {
+                let _ = self.datapath.set_packet_rates(session.index, None);
+            }
+            return;
+        }
+        let now_ns = self.datapath.clock_ns();
+        let now = std::time::SystemTime::now();
+        let mut rates = PacketRates::default();
+        for (direction, slots) in setup.windows.iter().enumerate() {
+            for (i, slot) in slots.iter().enumerate() {
+                let Some(w) = slot else { continue };
+                let window = if direction == 0 {
+                    &mut rates.uplink[i]
+                } else {
+                    &mut rates.downlink[i]
+                };
+                window.max = w.max;
+                window.unit_ns = w.unit_ns;
+                // The status's packets, until its validity time.
+                if let Some(initial) = w.initial
+                    && let Ok(left) = initial.until.duration_since(now)
+                {
+                    window.initial = initial.packets;
+                    window.initial_end_ns = now_ns + left.as_nanos() as u64;
+                }
+            }
+        }
+        match self.datapath.set_packet_rates(session.index, Some(rates)) {
+            Ok(()) => {
+                tracing::info!(local_seid = session.index, "packet rates limited");
+                session.rates = Some(setup);
+            }
+            Err(e) => tracing::warn!(error = %e, "limiting the session's packet rates failed"),
+        }
+    }
+
+    /// A Packet Rate Status Report (IE type `ty`) for QER `qer_id`: the
+    /// packets its rates still allow, from the datapath's counts, and
+    /// until when.
+    fn rate_status_report(&self, session: &Session, qer_id: u32, ty: u16) -> Option<Ie> {
+        let rate = session.qers.get(&qer_id)?.packet_rate?;
+        let windows = session
+            .rates
+            .as_ref()
+            .and_then(|_| self.datapath.packet_rates(session.index))
+            .unwrap_or_default();
+        let now_ns = self.datapath.clock_ns();
+        let mut status = ies::PacketRateStatus::default();
+        let mut end_ns = u64::MAX;
+        for (direction, (base, additional)) in [
+            (rate.uplink, rate.additional_uplink),
+            (rate.downlink, rate.additional_downlink),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Some(base) = base else { continue };
+            let (max, unit_ns) = window_limit(base, additional);
+            let slot = session.rates.as_ref().and_then(|r| {
+                r.windows[direction]
+                    .iter()
+                    .position(|w| w.is_some_and(|w| w.qer == qer_id))
+            });
+            let w = slot.map(|i| {
+                if direction == 0 {
+                    windows.uplink[i]
+                } else {
+                    windows.downlink[i]
+                }
+            });
+            let initial_extra = slot
+                .and_then(|i| session.rates.as_ref()?.windows[direction][i]?.initial)
+                .map_or(0, |i| i.extra);
+            // The packets left and the additional ones among them (for
+            // exception reports; the last used), and until when.
+            let (left, extra, end) = match w {
+                Some(w) if w.initial_end_ns > now_ns => {
+                    (w.initial.saturating_sub(w.count), initial_extra, w.initial_end_ns)
+                }
+                Some(w) if now_ns.wrapping_sub(w.start_ns) < unit_ns => (
+                    max.saturating_sub(w.count),
+                    max - u64::from(base.max),
+                    w.start_ns + unit_ns,
+                ),
+                _ => (max, max - u64::from(base.max), now_ns + unit_ns),
+            };
+            end_ns = end_ns.min(end);
+            let extra = extra.min(left);
+            let count = |n: u64| Some(n.min(u64::from(u16::MAX)) as u16);
+            if direction == 0 {
+                status.uplink = count(left - extra);
+                status.additional_uplink = additional.and(count(extra));
+            } else {
+                status.downlink = count(left - extra);
+                status.additional_downlink = additional.and(count(extra));
+            }
+        }
+        let until = std::time::SystemTime::now() + std::time::Duration::from_nanos(end_ns.saturating_sub(now_ns));
+        status.validity_time = ntp(until);
+        Some(Ie::grouped(ty, vec![ies::qer_id(qer_id), status.to_ie()]))
     }
 
     /// Count the session's traffic if it has URRs, for each of its QoS
@@ -2209,6 +2371,123 @@ fn uplink_matches(f: &FlowDescription, packet: &[u8]) -> bool {
         _ => return false,
     };
     f.protocol.is_none_or(|p| Some(p) == proto) && f.remote.is_none_or(|(a, _)| Some(a) == remote)
+}
+
+/// A packet rate window as a QER sets it up: its QER, the limit and the
+/// time unit, and a Packet Rate Status's packets and validity time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateSlot {
+    qer: u32,
+    max: u64,
+    unit_ns: u64,
+    initial: Option<Initial>,
+}
+
+/// A Packet Rate Status's packets (`extra` of them additional ones) and its
+/// validity time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Initial {
+    packets: u64,
+    extra: u64,
+    until: std::time::SystemTime,
+}
+
+/// A session's packet rate windows (uplink, downlink): the QERs of its
+/// PDRs with packet rates, by QER ID, up to [`RATE_WINDOWS`] a direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RateSetup {
+    windows: [[Option<RateSlot>; RATE_WINDOWS]; 2],
+}
+
+impl RateSetup {
+    fn of(session: &Session) -> RateSetup {
+        let mut windows = [[None; RATE_WINDOWS]; 2];
+        let used: std::collections::BTreeSet<u32> =
+            session.pdrs.values().flat_map(|p| p.qer_ids.iter().copied()).collect();
+        for id in used {
+            let Some(qer) = session.qers.get(&id) else { continue };
+            let Some(rate) = qer.packet_rate else { continue };
+            let status = qer.rate_status;
+            for (direction, base, additional, left) in [
+                (
+                    0,
+                    rate.uplink,
+                    rate.additional_uplink,
+                    status.and_then(|s| Some((u64::from(s.uplink?), u64::from(s.additional_uplink.unwrap_or(0))))),
+                ),
+                (
+                    1,
+                    rate.downlink,
+                    rate.additional_downlink,
+                    status.and_then(|s| Some((u64::from(s.downlink?), u64::from(s.additional_downlink.unwrap_or(0))))),
+                ),
+            ] {
+                let Some(base) = base else { continue };
+                let (max, unit_ns) = window_limit(base, additional);
+                let initial = left
+                    .zip(status.map(|s| from_ntp(s.validity_time)))
+                    .map(|((packets, extra), until)| Initial {
+                        packets: packets + extra,
+                        extra,
+                        until,
+                    });
+                if let Some(free) = windows[direction].iter_mut().find(|w| w.is_none()) {
+                    *free = Some(RateSlot {
+                        qer: id,
+                        max,
+                        unit_ns,
+                        initial,
+                    });
+                } else {
+                    tracing::warn!(qer = id, "more packet rates in a direction than the datapath enforces");
+                }
+            }
+        }
+        RateSetup { windows }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.windows.iter().flatten().all(Option::is_none)
+    }
+
+    /// The windows' QERs and limits, without the statuses they started
+    /// with.
+    fn limits(&self) -> [[Option<(u32, u64, u64)>; RATE_WINDOWS]; 2] {
+        self.windows.map(|d| d.map(|w| w.map(|w| (w.qer, w.max, w.unit_ns))))
+    }
+}
+
+/// A packet rate's limit and window: its packets plus its additional ones
+/// (TS 29.244 §5.4.15.2: exception reports, which the UPF cannot tell
+/// apart, share the window), the additional rate scaled to the time unit
+/// if its own differs.
+fn window_limit(base: ies::Rate, additional: Option<ies::Rate>) -> (u64, u64) {
+    let unit = base.unit.seconds();
+    let extra = additional.map_or(0, |a| u64::from(a.max) * unit / a.unit.seconds());
+    (u64::from(base.max) + extra, unit * 1_000_000_000)
+}
+
+/// Seconds since 1900 (NTP, TS 29.274 §8.135): 70 years before 1970.
+const NTP_UNIX: u64 = 2_208_988_800;
+
+/// A time as an NTP timestamp: seconds since 1900 in the high 32 bits (era
+/// 0, or era 1 after 2036, wrapping), a fraction in the low 32.
+fn ntp(t: std::time::SystemTime) -> u64 {
+    let since = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let seconds = (since.as_secs() + NTP_UNIX) & 0xffff_ffff;
+    let fraction = (u64::from(since.subsec_nanos()) << 32) / 1_000_000_000;
+    (seconds << 32) | fraction
+}
+
+/// The time of an NTP timestamp; seconds before 1970 are of era 1 (after
+/// 2036).
+fn from_ntp(v: u64) -> std::time::SystemTime {
+    let mut seconds = v >> 32;
+    if seconds < NTP_UNIX {
+        seconds += 1 << 32;
+    }
+    let nanos = ((v & 0xffff_ffff) * 1_000_000_000) >> 32;
+    std::time::UNIX_EPOCH + std::time::Duration::new(seconds - NTP_UNIX, nanos as u32)
 }
 
 /// The session's QER (the first of its own downlink or uplink PDRs'), and

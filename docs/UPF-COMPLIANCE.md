@@ -126,6 +126,15 @@ item when it lands, with the commit.
   can ask for them on the default flow's QER. The CI datapath test checks
   them over an IPv6 N3.
 - [ ] **F5** GBR enforcement, packet rate, QoS monitoring.
+  - [x] Packet rate (§5.4.15): the QER's uplink and downlink rates, the
+    additional rates sharing their window, counted per session in XDP; a
+    Packet Rate Status applies first until its validity time; Query Packet
+    Rate Status answered with the status from before the request's
+    changes; reported at release with RCSR. Up to two rated QERs a
+    direction. The SMF sets it for small data rate control.
+  - [ ] GBR: confirm what the UPF owes beyond MBR policing (scheduling is
+    the RAN's) and note it.
+  - [ ] QoS monitoring (§5.24): design first.
 - [x] **F6** Application detection: PFD Management, Application ID. PDRs
   with an Application ID match its PFDs' flow descriptions (as SDF filters;
   URL and domain PFDs need DPI, which XDP does not do, and are left out);

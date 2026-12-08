@@ -45,7 +45,8 @@ use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE,
     BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, COUNTER_DOWNLINK,
     COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT,
-    LINK_LOCAL6, PPI_PRESENT, Policer, ROUTE_CP, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, remote_v4,
+    LINK_LOCAL6, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_LOCAL, ROUTE_TUNNEL, RateWindow,
+    UplinkRule, Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -82,6 +83,10 @@ static DL_FLOWS: HashMap<FlowKey, FlowValue> = HashMap::with_max_entries(65_536,
 /// QoS flows of uplink packets (`UL_FLOW_MAP`).
 #[map(name = "UL_FLOWS")]
 static UL_FLOWS: HashMap<FlowKey, FlowValue> = HashMap::with_max_entries(65_536, 0);
+
+/// Packet rate limits per session (`PACKET_RATE_MAP`).
+#[map(name = "PACKET_RATES")]
+static PACKET_RATES: HashMap<u32, PacketRates> = HashMap::with_max_entries(65_536, 0);
 
 /// Rate limits per QoS flow (`FLOW_POLICER_MAP`): the flow's MBR and gates.
 #[map(name = "FLOW_POLICERS")]
@@ -183,6 +188,54 @@ fn within_rate(session: u32, octets: u64, uplink: bool) -> bool {
         Some(p) => take(p, octets, uplink),
         None => true,
     }
+}
+
+/// Whether the session's packet rate limits in this direction (TS 29.244
+/// §5.4.15) let one more packet through; if so, it is counted in each.
+/// Shared by the CPUs without a lock, as the policers are.
+#[inline(always)]
+fn within_packet_rate(session: u32, uplink: bool) -> bool {
+    let Some(r) = PACKET_RATES.get_ptr_mut(&session) else {
+        return true;
+    };
+    let now = unsafe { bpf_ktime_get_ns() };
+    let windows = unsafe { if uplink { &mut (*r).uplink } else { &mut (*r).downlink } };
+    let mut open = true;
+    let mut i = 0;
+    while i < RATE_WINDOWS {
+        open &= window_open(&mut windows[i], now);
+        i += 1;
+    }
+    if open {
+        i = 0;
+        while i < RATE_WINDOWS {
+            windows[i].count += 1;
+            i += 1;
+        }
+    }
+    open
+}
+
+/// Whether a packet rate window has room at `now`, starting a new window
+/// once the last is over, or once a Packet Rate Status's validity ends.
+#[inline(always)]
+fn window_open(w: &mut RateWindow, now: u64) -> bool {
+    if w.initial_end_ns != 0 {
+        if now < w.initial_end_ns {
+            return w.count < w.initial;
+        }
+        w.initial_end_ns = 0;
+        w.start_ns = now;
+        w.count = 0;
+    }
+    if w.max == 0 {
+        return true;
+    }
+    if now.wrapping_sub(w.start_ns) >= w.unit_ns {
+        w.start_ns = now;
+        w.count = 0;
+    }
+    w.count < w.max
 }
 
 /// The policer of the UE's QoS flow `qfi`, if it has one: whether the
@@ -529,6 +582,11 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
+    // The session's packet rate (small data rate control).
+    if !within_packet_rate(rule.session, !toward_ue) {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
     // Counted for the flow the packet was marked with, or the default one.
     let counted_qfi = if qfi != 0 { qfi } else { rule.qfi };
     let tunnel = match flow.map(|f| f.route) {
@@ -638,6 +696,12 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     }
     let (within, gbr) = flow_policer(rule.session, qfi, inner_len as u64, false);
     if !within || (!gbr && !within_rate(rule.session, inner_len as u64, false)) {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    // The session's packet rate (small data rate control, serving PLMN
+    // rate control).
+    if !within_packet_rate(rule.session, false) {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }

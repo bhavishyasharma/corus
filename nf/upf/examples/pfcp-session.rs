@@ -15,7 +15,8 @@
 //! IPv4v6, and the UE's Router Solicitations come to GTP-U TEID 0x5e1d on
 //! this program's N4 address, port 2152. With PFCP_SESSION_PPI (0 to 7),
 //! the default flow's downlink carries the RQI and that Paging Policy
-//! Indicator.
+//! Indicator. With PFCP_SESSION_UPLINK_RATE (packets a minute), the
+//! session's uplink is limited to that packet rate.
 
 use std::time::Duration;
 
@@ -76,12 +77,24 @@ async fn main() -> anyhow::Result<()> {
         Ok(p) => Some(p.parse()?),
         Err(_) => None,
     };
+    // PFCP_SESSION_UPLINK_RATE: small data rate control, packets a minute.
+    let packet_rate = match std::env::var("PFCP_SESSION_UPLINK_RATE") {
+        Ok(r) => Some(corus_pfcp::ies::PacketRate {
+            uplink: Some(corus_pfcp::ies::Rate {
+                unit: corus_pfcp::ies::TimeUnit::Minute,
+                max: r.parse()?,
+            }),
+            ..Default::default()
+        }),
+        Err(_) => None,
+    };
     let rules = session::Rules {
         qos,
         ue_ipv6,
         smf_tunnel,
         rqi: ppi.is_some(),
         ppi,
+        packet_rate,
         ..Default::default()
     };
     let established = session::establish(&n4, 1, Some(ue.parse()?), "internet", rules).await?;

@@ -1549,3 +1549,179 @@ async fn n3_over_ipv6() {
         .await;
     assert_eq!(cause_of(&tunnel), cause::RULE_CREATION_MODIFICATION_FAILURE);
 }
+
+/// An NTP timestamp `seconds` from now.
+fn ntp_in(seconds: u64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    (now + seconds + 2_208_988_800) << 32
+}
+
+/// The downlink Packet Rate Status in a report (of IE type `ty`) for QER 1.
+fn rate_status(response: &corus_pfcp::Message, ty: u16) -> ies::PacketRateStatus {
+    let report = response.ie(ty).expect("a Packet Rate Status Report");
+    assert_eq!(ies::read_uint(report.child(t::QER_ID).unwrap()).unwrap(), 1);
+    ies::PacketRateStatus::from_ie(report.child(t::PACKET_RATE_STATUS).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn packet_rates_enforced_queried_and_reported() {
+    use corus_pfcp::types::message as m;
+    use ies::{PacketRate, PacketRateStatus, Rate, TimeUnit};
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let rate = PacketRate {
+        downlink: Some(Rate {
+            unit: TimeUnit::Minute,
+            max: 10,
+        }),
+        additional_downlink: Some(Rate {
+            unit: TimeUnit::Minute,
+            max: 2,
+        }),
+        ..Default::default()
+    };
+    // The packets left of an earlier session's window (§5.4.15.2).
+    let status = PacketRateStatus {
+        downlink: Some(3),
+        additional_downlink: Some(1),
+        validity_time: ntp_in(3600),
+        ..Default::default()
+    };
+    let established = smf
+        .establish_with(
+            0x21,
+            vec![
+                downlink_pdr(UE, Some(1)),
+                forwarding_far(),
+                Ie::grouped(
+                    t::CREATE_QER,
+                    vec![
+                        ies::qer_id(1),
+                        Ie::new(t::GATE_STATUS, vec![0]),
+                        rate.to_ie(),
+                        status.to_ie(),
+                        ies::qer_control_indications(true),
+                    ],
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let session = memory.session_of(be_key(UE.octets()));
+    let window = |memory: &corus_upf::datapath::Memory| memory.packet_rates.lock().unwrap()[&session].downlink[0];
+    let w = window(&memory);
+    assert_eq!((w.max, w.unit_ns, w.initial), (12, 60_000_000_000, 4));
+    assert!(
+        w.initial_end_ns > 3_500_000_000_000,
+        "the status holds for its validity time"
+    );
+    assert_eq!(
+        memory.packet_rates.lock().unwrap()[&session].uplink[0].max,
+        0,
+        "no uplink rate"
+    );
+
+    // Two of the status's packets sent: one left, and the additional one.
+    memory.packet_rates.lock().unwrap().get_mut(&session).unwrap().downlink[0].count = 2;
+    let faster = PacketRate {
+        downlink: Some(Rate {
+            unit: TimeUnit::Hour,
+            max: 100,
+        }),
+        ..Default::default()
+    };
+    let response = smf
+        .modify(
+            seid,
+            vec![
+                Ie::grouped(
+                    t::QUERY_PACKET_RATE_STATUS_IE_WITHIN_PFCP_SESSION_MODIFICATION_REQUEST,
+                    vec![ies::qer_id(1)],
+                ),
+                Ie::grouped(t::UPDATE_QER, vec![ies::qer_id(1), faster.to_ie()]),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let reported = rate_status(
+        &response,
+        t::PACKET_RATE_STATUS_REPORT_IE_WITHIN_PFCP_SESSION_MODIFICATION_RESPONSE,
+    );
+    assert_eq!(
+        (reported.uplink, reported.downlink, reported.additional_downlink),
+        (None, Some(1), Some(1)),
+        "the status before the update (§5.4.15.3 NOTE 2)"
+    );
+    let w = window(&memory);
+    assert_eq!(
+        (w.max, w.unit_ns, w.initial),
+        (100, 3_600_000_000_000, 0),
+        "the new rate installed, the status applied only once"
+    );
+    // Other changes to the QER keep the window and its count.
+    memory.packet_rates.lock().unwrap().get_mut(&session).unwrap().downlink[0].count = 7;
+    let response = smf
+        .modify(
+            seid,
+            vec![Ie::grouped(t::UPDATE_QER, vec![ies::qer_id(1), ies::mbr(1000, 2000)])],
+        )
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert!(
+        response
+            .ie(t::PACKET_RATE_STATUS_REPORT_IE_WITHIN_PFCP_SESSION_MODIFICATION_RESPONSE)
+            .is_none()
+    );
+    assert_eq!(window(&memory).count, 7);
+
+    let response = smf.request(m::SESSION_DELETION_REQUEST, Some(seid), vec![]).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let reported = rate_status(&response, t::PACKET_RATE_STATUS_REPORT);
+    assert!(reported.downlink.is_some(), "RCSR: the status at release");
+    assert!(
+        !memory.packet_rates.lock().unwrap().contains_key(&session),
+        "the limits removed"
+    );
+}
+
+#[tokio::test]
+async fn no_status_report_without_rcsr() {
+    use corus_pfcp::types::message as m;
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let rate = ies::PacketRate {
+        uplink: Some(ies::Rate {
+            unit: ies::TimeUnit::Day,
+            max: 5,
+        }),
+        ..Default::default()
+    };
+    let mut rules = uplink_rules(1);
+    rules.push(Ie::grouped(
+        t::CREATE_QER,
+        vec![ies::qer_id(1), Ie::new(t::GATE_STATUS, vec![0]), rate.to_ie()],
+    ));
+    let established = smf.establish_with(0x22, rules).await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let rates = memory
+        .packet_rates
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .copied()
+        .expect("limits installed");
+    assert_eq!((rates.uplink[0].max, rates.uplink[0].unit_ns), (5, 86_400_000_000_000));
+    let response = smf
+        .request(m::SESSION_DELETION_REQUEST, Some(upf_seid(&established)), vec![])
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert!(response.ie(t::PACKET_RATE_STATUS_REPORT).is_none());
+    assert!(memory.packet_rates.lock().unwrap().is_empty());
+}

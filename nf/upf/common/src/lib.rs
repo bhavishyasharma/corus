@@ -21,6 +21,8 @@ pub const COUNTERS_MAP: &str = "COUNTERS";
 pub const USAGE_MAP: &str = "USAGE";
 /// Rate limits by session index ([`Policer`]): the session's AMBR.
 pub const POLICER_MAP: &str = "POLICERS";
+/// Packet rate limits per session (TS 29.244 §5.4.15), by its index.
+pub const PACKET_RATE_MAP: &str = "PACKET_RATES";
 /// Downlink QoS flows ([`FlowKey`] to [`FlowValue`]), for UEs whose
 /// downlink rule has `flows` set.
 pub const FLOW_MAP: &str = "DL_FLOWS";
@@ -302,6 +304,18 @@ mod tests {
         assert_eq!(core::mem::size_of::<FlowPolicerKey>(), FlowPolicerKey::SIZE);
         assert_eq!(core::mem::size_of::<FlowValue>(), FlowValue::SIZE);
         assert_eq!(core::mem::size_of::<Policer>(), Policer::SIZE);
+        assert_eq!(core::mem::size_of::<PacketRates>(), PacketRates::SIZE);
+        let mut rates = PacketRates::default();
+        rates.downlink[1] = RateWindow {
+            max: 10,
+            unit_ns: 60_000_000_000,
+            start_ns: 5,
+            count: 3,
+            initial: 2,
+            initial_end_ns: 9,
+        };
+        assert_eq!(PacketRates::from_bytes(&rates.to_bytes()), rates);
+        assert_eq!(&rates.to_bytes()[3 * 48..3 * 48 + 8], &10u64.to_ne_bytes());
         let key = FlowKey {
             session: be_key([10, 45, 0, 2]),
             remote: remote_v4([10, 201, 0, 2]),
@@ -565,6 +579,81 @@ impl Bucket {
             burst,
             tokens: burst,
             last_ns: 0,
+        }
+    }
+}
+
+/// A packet rate limit (TS 29.244 §5.4.15): at most `max` packets in a
+/// window of `unit_ns`, the current one started at `start_ns` (the
+/// programs' clock, `bpf_ktime_get_ns`) with `count` packets so far.
+/// Until `initial_end_ns`, if not 0, a Packet Rate Status's limit,
+/// `initial` packets, applies instead (counted in `count` too). With
+/// neither, no limit.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RateWindow {
+    pub max: u64,
+    pub unit_ns: u64,
+    pub start_ns: u64,
+    pub count: u64,
+    pub initial: u64,
+    pub initial_end_ns: u64,
+}
+
+/// How many packet rate limits a session has per direction (a QER for
+/// small data rate control, and one for serving PLMN rate control).
+pub const RATE_WINDOWS: usize = 2;
+
+/// A session's packet rate limits (`PACKET_RATES`): a packet must be
+/// within all of its direction's.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PacketRates {
+    pub uplink: [RateWindow; RATE_WINDOWS],
+    pub downlink: [RateWindow; RATE_WINDOWS],
+}
+
+impl PacketRates {
+    pub const SIZE: usize = 4 * 48;
+
+    fn windows(&self) -> [&RateWindow; 2 * RATE_WINDOWS] {
+        [&self.uplink[0], &self.uplink[1], &self.downlink[0], &self.downlink[1]]
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        for (i, w) in self.windows().into_iter().enumerate() {
+            for (j, v) in [w.max, w.unit_ns, w.start_ns, w.count, w.initial, w.initial_end_ns]
+                .into_iter()
+                .enumerate()
+            {
+                let at = i * 48 + j * 8;
+                b[at..at + 8].copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        let w = |i: usize| {
+            let v = |j: usize| {
+                let at = i * 48 + j * 8;
+                let mut o = [0u8; 8];
+                o.copy_from_slice(&b[at..at + 8]);
+                u64::from_ne_bytes(o)
+            };
+            RateWindow {
+                max: v(0),
+                unit_ns: v(1),
+                start_ns: v(2),
+                count: v(3),
+                initial: v(4),
+                initial_end_ns: v(5),
+            }
+        };
+        PacketRates {
+            uplink: [w(0), w(1)],
+            downlink: [w(2), w(3)],
         }
     }
 }

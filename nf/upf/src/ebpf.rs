@@ -24,8 +24,8 @@ use tokio::sync::mpsc;
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
     COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey,
-    FlowValue, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, POLICER_MAP, Policer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP,
-    UplinkRule, Usage, be_key,
+    FlowValue, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, PACKET_RATE_MAP, POLICER_MAP, PacketRates, Policer, TUNNEL_MAP,
+    UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -46,6 +46,7 @@ pub struct Ebpf {
     counters: PerCpuArray<MapData, u64>,
     usage: Mutex<PerCpuHashMap<MapData, [u8; FlowPolicerKey::SIZE], [u8; Usage::SIZE]>>,
     policers: Mutex<HashMap<MapData, u32, [u8; Policer::SIZE]>>,
+    packet_rates: Mutex<HashMap<MapData, u32, [u8; PacketRates::SIZE]>>,
     flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], [u8; FlowValue::SIZE]>>,
     ul_flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], [u8; FlowValue::SIZE]>>,
     /// Its config, kept so the program keeps it.
@@ -128,6 +129,7 @@ impl Ebpf {
         let counters = PerCpuArray::try_from(map(COUNTERS_MAP)?)?;
         let usage = Mutex::new(PerCpuHashMap::try_from(map(USAGE_MAP)?)?);
         let policers = Mutex::new(HashMap::try_from(map(POLICER_MAP)?)?);
+        let packet_rates = Mutex::new(HashMap::try_from(map(PACKET_RATE_MAP)?)?);
         let flows = Mutex::new(HashMap::try_from(map(FLOW_MAP)?)?);
         let ul_flows = Mutex::new(HashMap::try_from(map(UL_FLOW_MAP)?)?);
         let mut config: Array<MapData, u32> = Array::try_from(map(CONFIG_MAP)?)?;
@@ -216,6 +218,7 @@ impl Ebpf {
             counters,
             usage,
             policers,
+            packet_rates,
             flows,
             ul_flows,
             _config: config,
@@ -348,6 +351,27 @@ impl Datapath for Ebpf {
 
     fn untrack_usage(&self, key: FlowPolicerKey) {
         let _ = lock(&self.usage).remove(&key.to_bytes());
+    }
+
+    fn set_packet_rates(&self, session: u32, rates: Option<PacketRates>) -> anyhow::Result<()> {
+        match rates {
+            Some(r) => lock(&self.packet_rates).insert(&session, &r.to_bytes(), 0)?,
+            None => {
+                let _ = lock(&self.packet_rates).remove(&session);
+            }
+        }
+        Ok(())
+    }
+
+    fn packet_rates(&self, session: u32) -> Option<PacketRates> {
+        let b = lock(&self.packet_rates).get(&session, 0).ok()?;
+        Some(PacketRates::from_bytes(&b))
+    }
+
+    fn clock_ns(&self) -> u64 {
+        // bpf_ktime_get_ns's clock.
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
     }
 
     fn set_policer(&self, ue_ipv4: u32, policer: Option<Policer>) -> anyhow::Result<()> {

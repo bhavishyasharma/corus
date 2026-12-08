@@ -1137,6 +1137,7 @@ dependencies = [
  "if-addrs",
  "netlink-sys",
  "rtnetlink",
+ "rustix",
  "serde",
  "serde_json",
  "socket2",

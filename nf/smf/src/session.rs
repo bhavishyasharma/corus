@@ -197,6 +197,10 @@ pub struct Rules {
     /// Paging Policy Indicator (TS 29.244 §8.2.88, §8.2.116).
     pub rqi: bool,
     pub ppi: Option<u8>,
+    /// Packet rates for small data rate control (TS 23.501 §5.31.14.3),
+    /// with their status reported at release (RCSR) to carry over to the
+    /// UE's next PDU session.
+    pub packet_rate: Option<ies::PacketRate>,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -306,6 +310,10 @@ pub async fn establish(
     }
     if let Some(ppi) = rules.ppi {
         qer.push(Ie::new(t::PAGING_POLICY_INDICATOR, vec![ppi & 0x07]));
+    }
+    if let Some(rate) = rules.packet_rate {
+        qer.push(rate.to_ie());
+        qer.push(ies::qer_control_indications(true));
     }
     let qer = Ie::grouped(t::CREATE_QER, qer);
     let n3 = choose_n3(Some(N3_CHOOSE_ID));
