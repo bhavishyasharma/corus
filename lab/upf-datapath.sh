@@ -434,15 +434,19 @@ for seq in range(1, 6):
     gtp = struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner), ul_teid, 0, 0, 0x85) + bytes([1, 0x10, 1, 0]) + inner
     s.sendto(gtp, ("10.200.0.1", 2152))
 replies = set()
-s.settimeout(2)
-try:
-    while True:
+# Two seconds, however many packets come: the UPF's Echo Requests (path
+# monitoring, below) arrive here every second too.
+import time
+end = time.time() + 2
+while time.time() < end:
+    s.settimeout(max(end - time.time(), 0.01))
+    try:
         data, frm = s.recvfrom(4096)
-        flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
-        if mtype == 0xff and teid == gnb_teid:
-            replies.add(struct.unpack("!H", data[16 + 26:16 + 28])[0])
-except socket.timeout:
-    pass
+    except socket.timeout:
+        break
+    flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+    if mtype == 0xff and teid == gnb_teid:
+        replies.add(struct.unpack("!H", data[16 + 26:16 + 28])[0])
 assert replies == {1, 2, 3}, f"echo replies {sorted(replies)}: 3 packets a minute"
 print("PASS: 3 of 5 echoes within an uplink packet rate of 3 a minute")
 PY
