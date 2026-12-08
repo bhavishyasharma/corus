@@ -1046,6 +1046,7 @@ impl Sessions {
         self.classify(&mut session);
         self.install(&mut session);
         self.track_usage(&mut session);
+        self.start_monitoring(&mut session);
         self.police(&mut session);
         self.limit_packet_rates(&mut session);
         self.route_uplink(&mut session);
@@ -1186,6 +1187,7 @@ impl Sessions {
         }
         self.limit_packet_rates(session);
         self.track_usage(session);
+        self.start_monitoring(session);
         self.route_uplink(session);
         for old in applied.end_markers {
             let Some(gnb) = old.address(true, self.n3_v6.is_some()) else {
@@ -1831,6 +1833,20 @@ impl Sessions {
             *e = e.plus(sent);
         }
         out
+    }
+
+    /// Start measuring the flows of new QoS monitoring from the counts as
+    /// they are now, once the datapath counts them, so that traffic right
+    /// after the SRR is created is not missed.
+    fn start_monitoring(&self, session: &mut Session) {
+        if session.srrs.is_empty() {
+            return;
+        }
+        let counts = self.counts(session);
+        let now = Instant::now();
+        for srr in session.srrs.values_mut() {
+            srr.start(&counts, now);
+        }
     }
 
     /// QoS monitoring reports due by `now` (TS 29.244 §5.39.4), and those of

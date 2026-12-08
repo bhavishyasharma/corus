@@ -55,6 +55,13 @@ impl Srr {
         self.monitors.iter().flat_map(|m| m.reports(counts, now)).collect()
     }
 
+    /// Start measuring the flows not measured yet, from `counts`.
+    pub fn start(&mut self, counts: &HashMap<u8, Usage>, now: Instant) {
+        for m in &mut self.monitors {
+            m.start(counts, now);
+        }
+    }
+
     /// Sample the counts and return the reports due by `now`.
     pub fn due(&mut self, counts: &HashMap<u8, Usage>, now: Instant) -> Vec<Ie> {
         let mut out = Vec::new();
@@ -149,31 +156,35 @@ impl Monitor {
         self.control.requested & (rq::DLDR | rq::ULDR) != 0
     }
 
+    /// Start measuring its flows that are not measured yet.
+    fn start(&mut self, counts: &HashMap<u8, Usage>, now: Instant) {
+        if !self.measures_rate() {
+            return;
+        }
+        for qfi in &self.control.qfis {
+            self.flows.entry(*qfi).or_insert_with(|| FlowRate {
+                window_start: now,
+                base: counts.get(qfi).copied().unwrap_or_default(),
+                rate: None,
+            });
+        }
+    }
+
     /// Count the QoS flows' traffic, closing the averaging window when it
     /// is over.
     fn sample(&mut self, counts: &HashMap<u8, Usage>, now: Instant) {
         if !self.measures_rate() {
             return;
         }
+        self.start(counts, now);
         for qfi in &self.control.qfis {
             let counted = counts.get(qfi).copied().unwrap_or_default();
-            match self.flows.get_mut(qfi) {
-                None => {
-                    self.flows.insert(
-                        *qfi,
-                        FlowRate {
-                            window_start: now,
-                            base: counted,
-                            rate: None,
-                        },
-                    );
-                }
-                Some(f) if now.saturating_duration_since(f.window_start) >= AVERAGING_WINDOW => {
-                    f.rate = Some(f.partial(counted, now));
-                    f.base = counted;
-                    f.window_start = now;
-                }
-                Some(_) => {}
+            if let Some(f) = self.flows.get_mut(qfi)
+                && now.saturating_duration_since(f.window_start) >= AVERAGING_WINDOW
+            {
+                f.rate = Some(f.partial(counted, now));
+                f.base = counted;
+                f.window_start = now;
             }
         }
     }

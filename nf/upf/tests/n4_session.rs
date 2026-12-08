@@ -1874,3 +1874,47 @@ async fn data_rate_monitoring() {
     assert_eq!(last.len(), 1, "{last:?}");
     assert!(last[0].2.dl_rate.is_some());
 }
+
+#[tokio::test]
+async fn data_rate_monitoring_counts_from_creation() {
+    use ies::{QosMonitoringControl, requested_qos as rq};
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let control = QosMonitoringControl {
+        qfis: vec![9],
+        requested: rq::DLDR,
+        periodic: true,
+        measurement_period: Some(1),
+        ..Default::default()
+    };
+    let established = smf
+        .establish_with(
+            0x28,
+            vec![
+                downlink_pdr(UE, Some(1)),
+                forwarding_far(),
+                Ie::grouped(
+                    t::CREATE_QER,
+                    vec![ies::qer_id(1), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(9)],
+                ),
+                Ie::grouped(t::CREATE_SRR, vec![ies::srr_id(1), control.to_ie()]),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    // A burst at once, before the reporting has looked at the counts.
+    memory.usage.lock().unwrap().insert(
+        flow(&memory, 9),
+        Usage {
+            downlink_octets: 50_000,
+            downlink_packets: 40,
+            ..Default::default()
+        },
+    );
+    let reports = session_reports(&mut smf, 3500).await;
+    assert!(
+        reports.iter().any(|(_, _, m)| m.dl_rate.is_some_and(|r| r > 0)),
+        "the burst measured: {reports:?}"
+    );
+}
