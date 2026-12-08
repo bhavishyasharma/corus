@@ -95,8 +95,10 @@ Decided 2026-12-08: dual-stack transport, all in XDP.
 In steps: 6c-1 PFCP, configuration, rule layouts, IPv6 decapsulation and
 the IPv6 GTP-U socket; 6c-2 IPv6 encapsulation with its checksum and IPv6
 next hops; 6c-3 the SMF and NGAP, and the CI datapath test over an IPv6
-N3. Until 6c-2, XDP hands downlink for an IPv6 tunnel to userspace, which
-sends it on the IPv6 GTP-U socket.
+N3. XDP sums the T-PDU for the checksum with `bpf_csum_diff` (not
+GPL-only), 512 octets at a time loaded into a per-CPU buffer, up to 4 KiB;
+IPv6 next hops come from `/proc/net/ipv6_route` and an RTM_GETNEIGH dump,
+prompted by a GTP-U Echo Request as for IPv4.
 
 ## Consequences
 

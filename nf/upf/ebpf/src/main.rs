@@ -1,18 +1,18 @@
 //! The UPF's XDP programs (TS 29.281 GTP-U, TS 38.415 PDU session container).
 //!
-//! - `upf_n3`, on the N3 interface: a G-PDU to this UPF's N3 address and
-//!   UDP port 2152 whose TEID has an uplink rule loses its outer
-//!   IPv4/UDP/GTP-U headers and goes on to the kernel, which routes the UE's
+//! - `upf_n3`, on the N3 interface: a G-PDU to this UPF's N3 address (IPv4
+//!   or IPv6) and UDP port 2152 whose TEID has an uplink rule loses its
+//!   outer IP/UDP/GTP-U headers and goes on to the kernel, which routes the UE's
 //!   packet towards the data network (N6). Passed to userspace instead:
 //!   G-PDUs on unknown TEIDs (it answers with an Error Indication), with an
 //!   extension header that must be understood and is not (a Supported
 //!   Extension Headers Notification), or in IPv4 fragments (the kernel
 //!   reassembles them and userspace forwards them); GTP-U signalling.
 //! - `upf_n6`, on the N6 interface: an IPv4 or IPv6 packet to a UE with a
-//!   downlink rule (by its address, or its /64) gets outer IPv4/UDP/GTP-U
-//!   headers (with a PDU session container holding the QFI, and the FAR's
-//!   DSCP) and is redirected out of the N3
-//!   interface to the gNB. One too long for the N3 MTU once encapsulated
+//!   downlink rule (by its address, or its /64) gets outer IPv4 or
+//!   IPv6/UDP/GTP-U headers, as the gNB's address is (with a PDU session
+//!   container holding the QFI, and the FAR's DSCP; over IPv6, the UDP
+//!   checksum) and is redirected out of the N3 interface to the gNB. One too long for the N3 MTU once encapsulated
 //!   goes to userspace, which sends it fragmented.
 //!
 //! - A downlink packet for a UE in CM-IDLE (an `ACTION_BUFFER` rule) is
@@ -27,7 +27,7 @@
 //!   held to the session's AMBR.
 //!
 //! Only helpers that are not GPL-only are used (map lookups,
-//! `bpf_xdp_adjust_head`, `bpf_redirect`, `bpf_xdp_load_bytes` and the ring
+//! `bpf_xdp_adjust_head`, `bpf_redirect`, `bpf_xdp_load_bytes`, `bpf_csum_diff` and the ring
 //! buffer's), and the object declares its licence as corus does.
 #![no_std]
 #![no_main]
@@ -36,7 +36,7 @@ use core::mem::size_of;
 use core::ptr;
 
 use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS};
-use aya_ebpf::helpers::{bpf_ktime_get_ns, bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes};
+use aya_ebpf::helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes};
 use aya_ebpf::macros::{map, xdp};
 use aya_ebpf::maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
@@ -98,6 +98,11 @@ static CONFIG: Array<u32> = Array::with_max_entries(CONFIG_ENTRIES, 0);
 #[map(name = "COUNTERS")]
 static COUNTERS_MAP: PerCpuArray<u64> = PerCpuArray::with_max_entries(COUNTERS, 0);
 
+/// Room to load packet octets into for checksumming (`bpf_csum_diff` takes
+/// at most 512 octets at a time).
+#[map(name = "SCRATCH")]
+static SCRATCH: PerCpuArray<[u8; CHUNK]> = PerCpuArray::with_max_entries(1, 0);
+
 const ETH: usize = 14;
 const IPV4: usize = 20;
 const UDP: usize = 8;
@@ -111,6 +116,12 @@ const G_PDU: u8 = 0xff;
 /// sequence number, N-PDU number and next extension type (4), and a PDU
 /// session container (4).
 const OUTER: usize = IPV4 + UDP + 16;
+/// The same over IPv6.
+const OUTER6: usize = IPV6 + UDP + 16;
+/// Octets checksummed at a time, and at most how many times: packets of up
+/// to 4 KiB (an XDP frame is a page).
+const CHUNK: usize = 512;
+const CHUNKS: usize = 8;
 /// PDU Session Container extension header type (TS 29.281 §5.2.1).
 const PDU_SESSION_CONTAINER: u8 = 0x85;
 
@@ -443,17 +454,14 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     } else {
         (be16(ctx, ETH + 2)? as usize).saturating_sub(IPV4 + UDP + header)
     };
-    // Into a tunnel, but too long for N3 once encapsulated anew, or over
-    // IPv6 (for now): userspace relays it, and the kernel fragments the
-    // outer packet.
+    // Into a tunnel, but too long for N3 once encapsulated anew: userspace
+    // relays it, and the kernel fragments the outer packet.
     let mtu = config(CONFIG_N3_MTU) as usize;
-    if rule.action == ACTION_TUNNEL {
-        if mtu != 0 && OUTER + inner_len > mtu {
-            return Ok(XDP_PASS);
-        }
-        if unsafe { TUNNELS.get(&teid) }.is_some_and(|t| t.outer6 != 0) {
-            return Ok(XDP_PASS);
-        }
+    if rule.action == ACTION_TUNNEL
+        && mtu != 0
+        && unsafe { TUNNELS.get(&teid) }.is_some_and(|t| outer_len(t) + inner_len > mtu)
+    {
+        return Ok(XDP_PASS);
     }
 
     // Keep the Ethernet header, drop the outer IP/UDP/GTP-U ones; then the
@@ -612,7 +620,7 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
         buffer(ctx, rule.session, inner_len, 0);
         return Ok(XDP_DROP);
     }
-    if rule.action != ACTION_FORWARD || (rule.ifindex == 0 && rule.outer6 == 0) {
+    if rule.action != ACTION_FORWARD || rule.ifindex == 0 {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
@@ -629,14 +637,7 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     // Too long for N3 once encapsulated: userspace sends it, and the kernel
     // fragments the outer packet.
     let mtu = config(CONFIG_N3_MTU) as usize;
-    if mtu != 0 && OUTER + inner_len > mtu {
-        buffer(ctx, rule.session, inner_len, 0);
-        return Ok(XDP_DROP);
-    }
-    // A tunnel over IPv6: userspace encapsulates, for now (ADR 0007, 6c).
-    if rule.outer6 != 0 {
-        count(COUNTER_DOWNLINK);
-        add_usage(rule.session, qfi, inner_len as u64, false);
+    if mtu != 0 && outer_len(&rule) + inner_len > mtu {
         buffer(ctx, rule.session, inner_len, 0);
         return Ok(XDP_DROP);
     }
@@ -646,13 +647,42 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     encapsulate(ctx, &rule, qfi, false, inner_len)
 }
 
-/// Put outer IPv4/UDP/GTP-U headers, as `rule` says (the tunnel's TEID and
-/// far end, the outer source and DSCP), on the IP packet of `inner_len`
-/// octets after the Ethernet header, with a PDU session container holding
-/// `qfi` (UL PDU session information if `uplink`), and redirect it to the
-/// rule's next hop.
+/// The outer headers `rule` puts on a packet: over IPv4 or IPv6.
+#[inline(always)]
+fn outer_len(rule: &DownlinkRule) -> usize {
+    if rule.outer6 != 0 { OUTER6 } else { OUTER }
+}
+
+/// The GTP-U header with a PDU session container holding `qfi` (UL PDU
+/// session information if `uplink`) for a T-PDU of `inner_len` octets.
+#[inline(always)]
+fn gtp_u(h: &mut [u8], teid: u32, qfi: u8, uplink: bool, inner_len: usize) {
+    // GTP-U: version 1, PT, E; G-PDU; the length after the first 8 octets.
+    h[0] = 0x34;
+    h[1] = G_PDU;
+    h[2..4].copy_from_slice(&((8 + inner_len) as u16).to_be_bytes());
+    h[4..8].copy_from_slice(&teid.to_ne_bytes());
+    h[8..11].copy_from_slice(&[0, 0, 0]);
+    h[11] = PDU_SESSION_CONTAINER;
+    // PDU session container: one 4-octet unit, DL or UL PDU session
+    // information (PDU type 0 or 1, TS 38.415), the QFI, no further
+    // extension.
+    h[12] = 1;
+    h[13] = if uplink { 0x10 } else { 0x00 };
+    h[14] = qfi & 0x3f;
+    h[15] = 0;
+}
+
+/// Put outer IPv4 or IPv6/UDP/GTP-U headers, as `rule` says (the tunnel's
+/// TEID and far end, the outer source and DSCP), on the IP packet of
+/// `inner_len` octets after the Ethernet header, with a PDU session
+/// container holding `qfi` (UL PDU session information if `uplink`), and
+/// redirect it to the rule's next hop.
 #[inline(always)]
 fn encapsulate(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, inner_len: usize) -> Result<u32, ()> {
+    if rule.outer6 != 0 {
+        return encapsulate6(ctx, rule, qfi, uplink, inner_len);
+    }
     if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(OUTER as i32)) } != 0 {
         return Err(());
     }
@@ -689,21 +719,124 @@ fn encapsulate(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, inn
     h[udp + 2..udp + 4].copy_from_slice(&GTPU_PORT.to_be_bytes());
     h[udp + 4..udp + 6].copy_from_slice(&((UDP + 16 + inner_len) as u16).to_be_bytes());
 
-    // GTP-U: version 1, PT, E; G-PDU; the length after the first 8 octets.
     let gtp = udp + UDP;
-    h[gtp] = 0x34;
-    h[gtp + 1] = G_PDU;
-    h[gtp + 2..gtp + 4].copy_from_slice(&((8 + inner_len) as u16).to_be_bytes());
-    h[gtp + 4..gtp + 8].copy_from_slice(&rule.teid.to_ne_bytes());
-    h[gtp + 11] = PDU_SESSION_CONTAINER;
-    // PDU session container: one 4-octet unit, DL or UL PDU session
-    // information (PDU type 0 or 1, TS 38.415), the QFI, no further
-    // extension.
-    h[gtp + 12] = 1;
-    h[gtp + 13] = if uplink { 0x10 } else { 0x00 };
-    h[gtp + 14] = qfi & 0x3f;
-    h[gtp + 15] = 0;
+    gtp_u(&mut h[gtp..gtp + 16], rule.teid, qfi, uplink, inner_len);
 
     unsafe { ptr::write_unaligned(p, h) };
     Ok(unsafe { bpf_redirect(rule.ifindex, 0) } as u32)
+}
+
+/// [`encapsulate`] over IPv6, whose UDP checksum is mandatory (RFC 8200
+/// §8.1): it covers the pseudo-header, the UDP and GTP-U headers and the
+/// whole T-PDU. A packet too long to checksum is dropped.
+#[inline(always)]
+fn encapsulate6(ctx: &XdpContext, rule: &DownlinkRule, qfi: u8, uplink: bool, inner_len: usize) -> Result<u32, ()> {
+    let udp_len = UDP + 16 + inner_len;
+    // The pseudo-header (source, destination, upper-layer length, next
+    // header), then the UDP header (checksum 0) and the GTP-U header.
+    let mut pseudo = [0u8; 64];
+    pseudo[0..16].copy_from_slice(&rule.n3_ipv6);
+    pseudo[16..32].copy_from_slice(&rule.gnb_ipv6);
+    pseudo[32..36].copy_from_slice(&(udp_len as u32).to_be_bytes());
+    pseudo[39] = IPPROTO_UDP;
+    pseudo[40..42].copy_from_slice(&GTPU_PORT.to_be_bytes());
+    pseudo[42..44].copy_from_slice(&GTPU_PORT.to_be_bytes());
+    pseudo[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    gtp_u(&mut pseudo[48..64], rule.teid, qfi, uplink, inner_len);
+    let Ok(sum) = checksum_packet(ctx, ETH, inner_len) else {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    };
+    let sum = unsafe { bpf_csum_diff(ptr::null_mut(), 0, pseudo.as_mut_ptr() as *mut u32, 64, sum) };
+    if sum < 0 {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    let mut sum = sum as u32;
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    // Summed as the octets lie in memory: stored the same way. A zero
+    // checksum is sent as all ones.
+    let checksum = match !(sum as u16) {
+        0 => 0xffff,
+        c => c,
+    };
+
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(OUTER6 as i32)) } != 0 {
+        return Err(());
+    }
+    let p = at::<[u8; ETH + OUTER6]>(ctx, 0)?;
+    let mut h = [0u8; ETH + OUTER6];
+    h[0..6].copy_from_slice(&rule.dmac);
+    h[6..12].copy_from_slice(&rule.smac);
+    h[12..14].copy_from_slice(&ETH_P_IPV6.to_be_bytes());
+
+    // IPv6, with the FAR's transport level marking as its traffic class.
+    let ip = ETH;
+    h[ip] = 0x60 | (rule.tos >> 4);
+    h[ip + 1] = rule.tos << 4;
+    h[ip + 4..ip + 6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    h[ip + 6] = IPPROTO_UDP;
+    h[ip + 7] = 64;
+    h[ip + 8..ip + 24].copy_from_slice(&rule.n3_ipv6);
+    h[ip + 24..ip + 40].copy_from_slice(&rule.gnb_ipv6);
+
+    let udp = ip + IPV6;
+    h[udp..udp + UDP + 16].copy_from_slice(&pseudo[40..64]);
+    h[udp + 6..udp + 8].copy_from_slice(&checksum.to_ne_bytes());
+
+    unsafe { ptr::write_unaligned(p, h) };
+    Ok(unsafe { bpf_redirect(rule.ifindex, 0) } as u32)
+}
+
+/// The ones' complement sum (`bpf_csum_diff`'s, not folded) of `len`
+/// octets of the packet from `offset`: loaded [`CHUNK`] octets at a time,
+/// the last word padded with zeros. Longer than [`CHUNKS`] chunks: `Err`.
+#[inline(always)]
+fn checksum_packet(ctx: &XdpContext, offset: usize, len: usize) -> Result<u32, ()> {
+    let buf = SCRATCH.get_ptr_mut(0).ok_or(())? as *mut u8;
+    let mut sum = 0u32;
+    let mut off = offset as u32;
+    let mut left = len as u32;
+    let mut i = 0;
+    while i < CHUNKS {
+        if left < CHUNK as u32 {
+            break;
+        }
+        sum = sum_loaded(ctx, buf, off, CHUNK as u32, CHUNK as u32, sum)?;
+        off += CHUNK as u32;
+        left -= CHUNK as u32;
+        i += 1;
+    }
+    if left >= CHUNK as u32 {
+        return Err(());
+    }
+    let words = left & !3;
+    if words != 0 {
+        // The same length in a form whose bounds the verifier sees (see
+        // `buffer`): 1 to CHUNK, and still `words`.
+        let n = ((words - 1) & (CHUNK as u32 - 1)) + 1;
+        sum = sum_loaded(ctx, buf, off, n, n, sum)?;
+    }
+    let tail = left & 3;
+    if tail != 0 {
+        unsafe { ptr::write_unaligned(buf as *mut u32, 0) };
+        let n = ((tail - 1) & 3) + 1;
+        sum = sum_loaded(ctx, buf, off + words, n, 4, sum)?;
+    }
+    Ok(sum)
+}
+
+/// Load `len` packet octets from `offset` into `buf` and add the sum of
+/// its first `summed` octets (a multiple of 4) to `sum`.
+#[inline(always)]
+fn sum_loaded(ctx: &XdpContext, buf: *mut u8, offset: u32, len: u32, summed: u32, sum: u32) -> Result<u32, ()> {
+    if unsafe { bpf_xdp_load_bytes(ctx.ctx, offset, buf as *mut c_void, len) } != 0 {
+        return Err(());
+    }
+    let s = unsafe { bpf_csum_diff(ptr::null_mut(), 0, buf as *mut u32, summed, sum) };
+    if s < 0 {
+        return Err(());
+    }
+    Ok(s as u32)
 }

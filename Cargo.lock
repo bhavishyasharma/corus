@@ -1135,6 +1135,7 @@ dependencies = [
  "corus-upf-common",
  "futures-util",
  "if-addrs",
+ "netlink-sys",
  "rtnetlink",
  "serde",
  "serde_json",

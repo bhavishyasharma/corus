@@ -108,9 +108,9 @@ item when it lands, with the commit.
   steps, ADR 0007. Done: steps 1 to 5 (sessions, datapath, Router
   Advertisements from the SMF, CHV6), IPv6 SDF filters and Router
   Solicitations to the SMF; for N3 and N9 over IPv6, 6c-1 (dual-stack N3,
-  IPv6 F-TEIDs and Outer Header Creation, IPv6 G-PDUs decapsulated in XDP;
-  downlink over IPv6 sent from userspace meanwhile). Left: 6c-2 (XDP IPv6
-  encapsulation, IPv6 next hops) and 6c-3 (SMF, NGAP, CI over an IPv6 N3).
+  IPv6 F-TEIDs and Outer Header Creation, IPv6 G-PDUs decapsulated in XDP)
+  and 6c-2 (XDP IPv6 encapsulation with the UDP checksum, IPv6 next hops).
+  Left: 6c-3 (SMF, NGAP, CI over an IPv6 N3).
 - [x] **F2** UE IP address allocation by the UPF (CHV4, and CHV6 for /64s
   with F1), from the `ipv4AddressRanges` and `ipv6PrefixRanges` of
   `upfInfo`'s DNNs (TS 28.541); UEIP advertised.

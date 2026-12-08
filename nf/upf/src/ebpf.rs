@@ -11,7 +11,7 @@
 //! N6 interface.
 
 use std::collections::HashMap as StdHashMap;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -277,16 +277,12 @@ impl Ebpf {
     fn with_next_hop(&self, key: RuleKey, mut rule: DownlinkRule) -> DownlinkRule {
         // A newer rule replaces one still waiting for its next hop.
         lock(&self.unresolved).remove(&key);
-        // Over IPv6, userspace sends for now (ADR 0007, 6c): no next hop.
-        if rule.outer6 != 0 {
-            return rule;
-        }
         rule.ifindex = self.n3.ifindex;
         rule.smac = self.n3.mac;
-        let far = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
-        if rule.gnb_ipv4 != 0 {
+        let far = rule.far_end();
+        if !far.is_unspecified() {
             let hop = next_hop(far, &self.n3.interface);
-            match neighbour(hop, &self.n3.interface).or_else(|| resolve_now(far, hop, &self.n3.interface)) {
+            match neighbour(hop, &self.n3).or_else(|| resolve_now(far, hop, &self.n3)) {
                 Some(mac) => rule.dmac = mac,
                 None => {
                     lock(&self.unresolved).insert(key, rule);
@@ -510,8 +506,8 @@ fn spawn_resolver(n3: Arc<N3Link>, maps: Maps, unresolved: Arc<Mutex<StdHashMap<
             std::thread::sleep(Duration::from_millis(200));
             let pending: Vec<(RuleKey, DownlinkRule)> = lock(&unresolved).iter().map(|(k, v)| (*k, *v)).collect();
             for (key, mut rule) in pending {
-                let far = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
-                match neighbour(next_hop(far, &n3.interface), &n3.interface) {
+                let far = rule.far_end();
+                match neighbour(next_hop(far, &n3.interface), &n3) {
                     Some(mac) => {
                         rule.dmac = mac;
                         let placed = match key {
@@ -524,7 +520,7 @@ fn spawn_resolver(n3: Arc<N3Link>, maps: Maps, unresolved: Arc<Mutex<StdHashMap<
                             tracing::info!(%far, "next hop on N3 resolved");
                         }
                     }
-                    None => prompt_arp(far),
+                    None => prompt(far),
                 }
             }
         }
@@ -547,13 +543,14 @@ struct Maps {
     tunnels: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
 }
 
-/// Prompt ARP for the next hop `hop` to `gnb` and wait briefly for the
-/// answer, so the first downlink packets are not dropped.
-fn resolve_now(gnb: Ipv4Addr, hop: Ipv4Addr, interface: &str) -> Option<[u8; 6]> {
-    prompt_arp(gnb);
+/// Prompt ARP or Neighbour Discovery for the next hop `hop` to `gnb` and
+/// wait briefly for the answer, so the first downlink packets are not
+/// dropped.
+fn resolve_now(gnb: IpAddr, hop: IpAddr, n3: &N3Link) -> Option<[u8; 6]> {
+    prompt(gnb);
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(10));
-        if let Some(mac) = neighbour(hop, interface) {
+        if let Some(mac) = neighbour(hop, n3) {
             return Some(mac);
         }
     }
@@ -561,12 +558,45 @@ fn resolve_now(gnb: Ipv4Addr, hop: Ipv4Addr, interface: &str) -> Option<[u8; 6]>
 }
 
 /// The next hop to `ip` on `interface`: the gateway of the most specific
-/// route there that has one (from `/proc/net/route`), else `ip` itself.
-fn next_hop(ip: Ipv4Addr, interface: &str) -> Ipv4Addr {
-    let Ok(table) = std::fs::read_to_string("/proc/net/route") else {
-        return ip;
-    };
-    best_route(&table, ip, interface).unwrap_or(ip)
+/// route there that has one (from `/proc/net/route` or
+/// `/proc/net/ipv6_route`), else `ip` itself.
+fn next_hop(ip: IpAddr, interface: &str) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => std::fs::read_to_string("/proc/net/route")
+            .ok()
+            .and_then(|table| best_route(&table, v4, interface))
+            .map_or(ip, IpAddr::V4),
+        IpAddr::V6(v6) => std::fs::read_to_string("/proc/net/ipv6_route")
+            .ok()
+            .and_then(|table| best_route6(&table, v6, interface))
+            .map_or(ip, IpAddr::V6),
+    }
+}
+
+/// From a `/proc/net/ipv6_route` table: the gateway of the longest prefix
+/// route to `ip` on `interface`; `None` if it is on the link or has no
+/// route.
+fn best_route6(table: &str, ip: Ipv6Addr, interface: &str) -> Option<Ipv6Addr> {
+    // Destination, its prefix length, source, its prefix length, next hop,
+    // metric, reference count, use, flags, device; addresses as 32 hex
+    // digits in network order.
+    let target = u128::from(ip);
+    table
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 10 || f[9] != interface {
+                return None;
+            }
+            let dest = u128::from_str_radix(f[0], 16).ok()?;
+            let len = u32::from_str_radix(f[1], 16).ok().filter(|l| *l <= 128)?;
+            let gateway = u128::from_str_radix(f[4], 16).ok()?;
+            let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
+            (target & mask == dest & mask).then_some((len, Ipv6Addr::from(gateway)))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, gateway)| gateway)
+        .filter(|g| !g.is_unspecified())
 }
 
 /// From a `/proc/net/route` table: the gateway of the longest prefix route
@@ -607,8 +637,18 @@ fn n6_socket(n6: &str) -> anyhow::Result<socket2::Socket> {
     Ok(raw)
 }
 
-/// The MAC address of `ip` on `interface` in the kernel's neighbour table.
-fn neighbour(ip: Ipv4Addr, interface: &str) -> Option<[u8; 6]> {
+/// The MAC address of `ip` on N3 in the kernel's neighbour table.
+fn neighbour(ip: IpAddr, n3: &N3Link) -> Option<[u8; 6]> {
+    match ip {
+        IpAddr::V4(v4) => neighbour4(v4, &n3.interface),
+        IpAddr::V6(v6) => neighbours6(n3.ifindex)
+            .into_iter()
+            .find_map(|(a, mac)| (a == v6).then_some(mac)),
+    }
+}
+
+/// The MAC address of `ip` on `interface` in `/proc/net/arp`.
+fn neighbour4(ip: Ipv4Addr, interface: &str) -> Option<[u8; 6]> {
     let table = std::fs::read_to_string("/proc/net/arp").ok()?;
     table.lines().skip(1).find_map(|line| {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -624,9 +664,106 @@ fn neighbour(ip: Ipv4Addr, interface: &str) -> Option<[u8; 6]> {
     })
 }
 
-/// Make the kernel resolve `ip`: a GTP-U Echo Request (TS 29.281 §7.2.1) to it.
-fn prompt_arp(ip: Ipv4Addr) {
-    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+/// The usable IPv6 neighbours on the interface `ifindex` (an RTM_GETNEIGH
+/// dump over netlink): addresses and MAC addresses.
+fn neighbours6(ifindex: u32) -> Vec<(Ipv6Addr, [u8; 6])> {
+    use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
+    let mut found = Vec::new();
+    let Ok(mut socket) = Socket::new(NETLINK_ROUTE) else {
+        return found;
+    };
+    if socket.bind_auto().is_err() {
+        return found;
+    }
+    // nlmsghdr (length, RTM_GETNEIGH, NLM_F_REQUEST | NLM_F_DUMP, sequence,
+    // port), then ndmsg (AF_INET6, padding, the interface, state, flags,
+    // type).
+    let mut request = Vec::with_capacity(28);
+    request.extend_from_slice(&28u32.to_ne_bytes());
+    request.extend_from_slice(&RTM_GETNEIGH.to_ne_bytes());
+    request.extend_from_slice(&0x0301u16.to_ne_bytes());
+    request.extend_from_slice(&1u32.to_ne_bytes());
+    request.extend_from_slice(&0u32.to_ne_bytes());
+    request.extend_from_slice(&[AF_INET6, 0, 0, 0]);
+    request.extend_from_slice(&ifindex.to_ne_bytes());
+    request.extend_from_slice(&[0; 4]);
+    if socket.send_to(&request, &SocketAddr::new(0, 0), 0).is_err() {
+        return found;
+    }
+    // The kernel ends a dump with NLMSG_DONE.
+    for _ in 0..1024 {
+        let Ok((reply, _)) = socket.recv_from_full() else {
+            break;
+        };
+        if parse_neighbours6(&reply, ifindex, &mut found) {
+            break;
+        }
+    }
+    found
+}
+
+const RTM_GETNEIGH: u16 = 30;
+const RTM_NEWNEIGH: u16 = 28;
+const AF_INET6: u8 = 10;
+
+/// Add the usable IPv6 neighbours on `ifindex` in the netlink messages of
+/// `reply` to `found`: whether the dump is over (done, or an error).
+fn parse_neighbours6(reply: &[u8], ifindex: u32, found: &mut Vec<(Ipv6Addr, [u8; 6])>) -> bool {
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+    const NDA_DST: u16 = 1;
+    const NDA_LLADDR: u16 = 2;
+    // NUD_REACHABLE, STALE, DELAY, PROBE and PERMANENT: an address to send to.
+    const USABLE: u16 = 0x02 | 0x04 | 0x08 | 0x10 | 0x80;
+    let u16_at = |b: &[u8], i: usize| b.get(i..i + 2).map(|o| u16::from_ne_bytes([o[0], o[1]]));
+    let u32_at = |b: &[u8], i: usize| b.get(i..i + 4).map(|o| u32::from_ne_bytes([o[0], o[1], o[2], o[3]]));
+    let mut at = 0;
+    while let (Some(len), Some(ty)) = (u32_at(reply, at), u16_at(reply, at + 4)) {
+        let len = len as usize;
+        if len < 16 || at + len > reply.len() {
+            return true;
+        }
+        match ty {
+            NLMSG_DONE | NLMSG_ERROR => return true,
+            RTM_NEWNEIGH => {
+                let m = &reply[at + 16..at + len];
+                let usable = u16_at(m, 8).is_some_and(|state| state & USABLE != 0);
+                if m.len() >= 12 && m[0] == AF_INET6 && u32_at(m, 4) == Some(ifindex) && usable {
+                    let (mut dst, mut mac) = (None, None);
+                    let mut a = 12;
+                    while let (Some(alen), Some(aty)) = (u16_at(m, a), u16_at(m, a + 2)) {
+                        let alen = alen as usize;
+                        if alen < 4 || a + alen > m.len() {
+                            break;
+                        }
+                        let value = &m[a + 4..a + alen];
+                        match aty {
+                            NDA_DST => dst = <[u8; 16]>::try_from(value).ok().map(Ipv6Addr::from),
+                            NDA_LLADDR => mac = <[u8; 6]>::try_from(value).ok(),
+                            _ => {}
+                        }
+                        a += (alen + 3) & !3;
+                    }
+                    if let (Some(dst), Some(mac)) = (dst, mac) {
+                        found.push((dst, mac));
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += (len + 3) & !3;
+    }
+    false
+}
+
+/// Make the kernel resolve `ip` (ARP or Neighbour Discovery): a GTP-U Echo
+/// Request (TS 29.281 §7.2.1) to it.
+fn prompt(ip: IpAddr) {
+    let any: std::net::SocketAddr = match ip {
+        IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    if let Ok(socket) = UdpSocket::bind(any) {
         let echo = [0x32, 0x01, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0];
         let _ = socket.send_to(&echo, (ip, GTPU_PORT));
     }
@@ -669,5 +806,70 @@ n3\t0000CA0A\t01C8C80A\t0003\t0\t0\t0\t00FFFFFF\t0\t0\t0
             Some(Ipv4Addr::new(10, 0, 0, 1)),
             "the default"
         );
+    }
+
+    #[test]
+    fn routes6() {
+        // ::/0 via fe80::1 on eth0; 2001:db8:200::/64 on n3; 2001:db8:202::/48
+        // via 2001:db8:200::fe on n3.
+        let table = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003     eth0
+20010db8020000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001       n3
+20010db8020200000000000000000000 30 00000000000000000000000000000000 00 20010db80200000000000000000000fe 00000400 00000001 00000000 00000003       n3
+";
+        let on_link: Ipv6Addr = "2001:db8:200::2".parse().unwrap();
+        assert_eq!(best_route6(table, on_link, "n3"), None, "on the link");
+        let routed: Ipv6Addr = "2001:db8:202:5::7".parse().unwrap();
+        assert_eq!(
+            best_route6(table, routed, "n3"),
+            Some("2001:db8:200::fe".parse().unwrap())
+        );
+        assert_eq!(
+            best_route6(table, routed, "eth0"),
+            Some("fe80::1".parse().unwrap()),
+            "the default"
+        );
+    }
+
+    /// A netlink message: its header (`ty`) and payload, padded.
+    fn netlink(ty: u16, payload: &[u8]) -> Vec<u8> {
+        let mut m = Vec::new();
+        m.extend_from_slice(&((16 + payload.len()) as u32).to_ne_bytes());
+        m.extend_from_slice(&ty.to_ne_bytes());
+        m.extend_from_slice(&[0; 10]);
+        m.extend_from_slice(payload);
+        while m.len() % 4 != 0 {
+            m.push(0);
+        }
+        m
+    }
+
+    /// An ndmsg for an IPv6 neighbour, with its address and MAC address.
+    fn neighbour_message(ifindex: u32, state: u16, ip: Ipv6Addr, mac: [u8; 6]) -> Vec<u8> {
+        let mut m = vec![AF_INET6, 0, 0, 0];
+        m.extend_from_slice(&ifindex.to_ne_bytes());
+        m.extend_from_slice(&state.to_ne_bytes());
+        m.extend_from_slice(&[0, 1]);
+        m.extend_from_slice(&20u16.to_ne_bytes());
+        m.extend_from_slice(&1u16.to_ne_bytes());
+        m.extend_from_slice(&ip.octets());
+        m.extend_from_slice(&10u16.to_ne_bytes());
+        m.extend_from_slice(&2u16.to_ne_bytes());
+        m.extend_from_slice(&mac);
+        m.extend_from_slice(&[0, 0]);
+        netlink(RTM_NEWNEIGH, &m)
+    }
+
+    #[test]
+    fn ipv6_neighbours() {
+        let gnb: Ipv6Addr = "2001:db8:200::2".parse().unwrap();
+        let mac = [2, 0, 0, 0, 0, 2];
+        let mut reply = neighbour_message(7, 0x02, gnb, mac);
+        reply.extend(neighbour_message(8, 0x02, "2001:db8:300::2".parse().unwrap(), mac));
+        reply.extend(neighbour_message(7, 0x01, "2001:db8:200::3".parse().unwrap(), mac));
+        let mut found = Vec::new();
+        assert!(!parse_neighbours6(&reply, 7, &mut found), "more to come");
+        assert_eq!(found, vec![(gnb, mac)], "reachable on the interface only");
+        assert!(parse_neighbours6(&netlink(3, &[0; 4]), 7, &mut found), "done");
     }
 }
