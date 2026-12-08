@@ -132,9 +132,14 @@ item when it lands, with the commit.
     Rate Status answered with the status from before the request's
     changes; reported at release with RCSR. Up to two rated QERs a
     direction. The SMF sets it for small data rate control.
-  - [ ] GBR: confirm what the UPF owes beyond MBR policing (scheduling is
-    the RAN's) and note it.
-  - [ ] QoS monitoring (§5.24): design first.
+  - [x] GBR: QoS control enforces the maximum authorized QoS (§5.4.4); a
+    GBR flow's QER is policed to its MBR and kept out of the Session-AMBR,
+    and its GBR guarantee is the RAN's scheduling. Nothing more for the
+    UPF.
+  - [ ] QoS monitoring (§5.24, §5.39): design in ADR 0008, built in steps:
+    SRRs and data rate (QMDRM); GTP-U path delay (GPQM); per flow packet
+    delay with QMP (QFQM); congestion, available bitrate, direct and UE
+    level reporting later.
 - [x] **F6** Application detection: PFD Management, Application ID. PDRs
   with an Application ID match its PFDs' flow descriptions (as SDF filters;
   URL and domain PFDs need DPI, which XDP does not do, and are left out);
