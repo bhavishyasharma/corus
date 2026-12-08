@@ -285,6 +285,7 @@ impl Ebpf {
             match neighbour(hop, &self.n3).or_else(|| resolve_now(far, hop, &self.n3)) {
                 Some(mac) => rule.dmac = mac,
                 None => {
+                    tracing::info!(%far, %hop, "next hop on N3 not resolved yet");
                     lock(&self.unresolved).insert(key, rule);
                     rule.ifindex = 0;
                 }

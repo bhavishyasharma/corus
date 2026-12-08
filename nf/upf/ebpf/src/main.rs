@@ -496,9 +496,10 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
-    if ipv6 {
-        // The outer frame said IPv4.
-        unsafe { ptr::write_unaligned(at::<u16>(ctx, 12)?, ETH_P_IPV6.to_be()) };
+    // The frame's type was the outer header's: now the inner packet's.
+    if ipv6 != outer6 {
+        let ty = if ipv6 { ETH_P_IPV6 } else { ETH_P_IPV4 };
+        unsafe { ptr::write_unaligned(at::<u16>(ctx, 12)?, ty.to_be()) };
     }
     // The uplink flow the packet matches: its QFI, and where it goes.
     let flow = if rule.flows != 0 && !toward_ue {
