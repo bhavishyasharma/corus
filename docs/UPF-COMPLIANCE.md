@@ -137,9 +137,14 @@ item when it lands, with the commit.
     and its GBR guarantee is the RAN's scheduling. Nothing more for the
     UPF.
   - [ ] QoS monitoring (§5.24, §5.39): design in ADR 0008, built in steps:
-    SRRs and data rate (QMDRM); GTP-U path delay (GPQM); per flow packet
-    delay with QMP (QFQM); congestion, available bitrate, direct and UE
-    level reporting later.
+    - [x] SRRs and data rate (QMDRM): Create, Update (the list replaced)
+      and Remove SRR; each flow's rate over a 2 s averaging window from
+      the datapath's counts; periodic and event triggered reports (with
+      the Minimum Wait Time) in Session Report Requests (SESR); what stops
+      is reported, at release in the Deletion Response.
+    - [ ] GTP-U path delay (GPQM).
+    - [ ] Per flow packet delay with QMP (QFQM).
+    - [ ] Congestion, available bitrate, direct and UE level reporting.
 - [x] **F6** Application detection: PFD Management, Application ID. PDRs
   with an Application ID match its PFDs' flow descriptions (as SDF filters;
   URL and domain PFDs need DPI, which XDP does not do, and are left out);

@@ -201,6 +201,8 @@ pub struct Rules {
     /// with their status reported at release (RCSR) to carry over to the
     /// UE's next PDU session.
     pub packet_rate: Option<ies::PacketRate>,
+    /// QoS monitoring (TS 29.244 §5.39) for SRR 1.
+    pub qos_monitoring: Vec<ies::QosMonitoringControl>,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -385,6 +387,11 @@ pub async fn establish(
                 ies::far_id(2),
             ],
         ));
+    }
+    if !rules.qos_monitoring.is_empty() {
+        let mut srr = vec![ies::srr_id(1)];
+        srr.extend(rules.qos_monitoring.iter().map(ies::QosMonitoringControl::to_ie));
+        flows.push(Ie::grouped(t::CREATE_SRR, srr));
     }
     let smf = match n4.node_id() {
         NodeId::Ipv4(a) => Some(*a),

@@ -1725,3 +1725,152 @@ async fn no_status_report_without_rcsr() {
     assert!(response.ie(t::PACKET_RATE_STATUS_REPORT).is_none());
     assert!(memory.packet_rates.lock().unwrap().is_empty());
 }
+
+/// The QoS Monitoring Reports in the Session Report Requests that come
+/// within `for_ms`, answered: SRR, QFI and measurement.
+async fn session_reports(smf: &mut Peer, for_ms: u64) -> Vec<(u8, u8, ies::QosMeasurement)> {
+    use corus_pfcp::types::message as m;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(for_ms);
+    let mut out = Vec::new();
+    while std::time::Instant::now() < deadline {
+        let Some(r) = smf.recv(std::time::Duration::from_millis(200)).await else {
+            continue;
+        };
+        if r.message_type() != m::SESSION_REPORT_REQUEST {
+            continue;
+        }
+        smf.send(&corus_pfcp::Message::new(
+            m::SESSION_REPORT_RESPONSE,
+            Some(0),
+            r.header.sequence_number,
+            vec![ies::cause(cause::REQUEST_ACCEPTED)],
+        ))
+        .await;
+        if r.ie(t::SESSION_REPORT).is_none() {
+            continue;
+        }
+        assert_eq!(r.ie(t::REPORT_TYPE).unwrap().octets().unwrap(), &[0x20], "SESR");
+        out.extend(qos_reports(r.all(t::SESSION_REPORT)));
+    }
+    out
+}
+
+fn qos_reports<'a>(reports: impl Iterator<Item = &'a Ie>) -> Vec<(u8, u8, ies::QosMeasurement)> {
+    let mut out = Vec::new();
+    for s in reports {
+        let srr = ies::read_uint(s.child(t::SRR_ID).unwrap()).unwrap() as u8;
+        for q in s.all(t::QOS_MONITORING_REPORT) {
+            assert!(q.child(t::TIME_STAMP).is_some());
+            out.push((
+                srr,
+                ies::read_uint(q.child(t::QFI).unwrap()).unwrap() as u8,
+                ies::QosMeasurement::from_ie(q.child(t::QOS_MONITORING_MEASUREMENT).unwrap()).unwrap(),
+            ));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn data_rate_monitoring() {
+    use corus_pfcp::types::message as m;
+    use ies::{QosMonitoringControl, requested_qos as rq};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let srr = |ty: u16, id: u8, controls: Vec<QosMonitoringControl>| {
+        let mut ies = vec![ies::srr_id(id)];
+        ies.extend(controls.iter().map(QosMonitoringControl::to_ie));
+        Ie::grouped(ty, ies)
+    };
+    let periodic = QosMonitoringControl {
+        qfis: vec![9],
+        requested: rq::DLDR | rq::ULDR,
+        periodic: true,
+        measurement_period: Some(1),
+        ..Default::default()
+    };
+    let established = smf
+        .establish_with(
+            0x27,
+            vec![
+                downlink_pdr(UE, Some(1)),
+                forwarding_far(),
+                Ie::grouped(
+                    t::CREATE_QER,
+                    vec![ies::qer_id(1), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(9)],
+                ),
+                srr(t::CREATE_SRR, 1, vec![periodic.clone()]),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+
+    // 1 Mbit/s down: 25 000 octets every 200 ms.
+    let flowing = std::sync::Arc::new(AtomicBool::new(true));
+    let pump = {
+        let (memory, flowing) = (memory.clone(), flowing.clone());
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            while flowing.load(Ordering::Relaxed) {
+                let ms = started.elapsed().as_millis() as u64;
+                memory.usage.lock().unwrap().insert(
+                    flow(&memory, 9),
+                    Usage {
+                        downlink_octets: ms * 125,
+                        ..Default::default()
+                    },
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let reports = session_reports(&mut smf, 5000).await;
+    assert!(reports.len() >= 2, "periodic, each second: {reports:?}");
+    let (srr_id, qfi, last) = *reports.last().unwrap();
+    assert_eq!((srr_id, qfi, last.ul_rate), (1, 9, Some(0)));
+    let rate = last.dl_rate.unwrap();
+    assert!((900..=1100).contains(&rate), "about 1000 kbit/s down: {reports:?}");
+
+    // Event triggered instead: over 500 kbit/s; the old monitoring stops
+    // and is reported.
+    let event = QosMonitoringControl {
+        qfis: vec![9],
+        requested: rq::DLDR,
+        event_triggered: true,
+        minimum_wait: Some(60),
+        rate_thresholds: (Some(500), None),
+        ..Default::default()
+    };
+    let response = smf.modify(seid, vec![srr(t::UPDATE_SRR, 1, vec![event])]).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let reports = session_reports(&mut smf, 4500).await;
+    assert_eq!(
+        reports.iter().filter(|(_, _, m)| m.ul_rate.is_some()).count(),
+        1,
+        "the periodic monitoring's last report: {reports:?}"
+    );
+    assert_eq!(
+        reports.iter().filter(|(_, _, m)| m.ul_rate.is_none()).count(),
+        1,
+        "one event, then the Minimum Wait Time: {reports:?}"
+    );
+
+    let response = smf.modify(seid, vec![srr(t::UPDATE_SRR, 7, vec![])]).await;
+    assert_eq!(
+        cause_of(&response),
+        cause::RULE_CREATION_MODIFICATION_FAILURE,
+        "no SRR 7"
+    );
+
+    // Released: the last measurements in the Deletion Response.
+    flowing.store(false, Ordering::Relaxed);
+    pump.await.unwrap();
+    let response = smf.request(m::SESSION_DELETION_REQUEST, Some(seid), vec![]).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let last = qos_reports(response.all(t::SESSION_REPORT));
+    assert_eq!(last.len(), 1, "{last:?}");
+    assert!(last[0].2.dl_rate.is_some());
+}

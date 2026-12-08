@@ -37,7 +37,7 @@ pub struct N4 {
 }
 
 /// What the UPF reported about a session, by the SMF's SEID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
     /// Downlink data for a UE in CM-IDLE.
     DownlinkData(u64),
@@ -47,12 +47,37 @@ pub enum Report {
     /// The gNB has no tunnel for the session's downlink (a GTP-U Error
     /// Indication, TS 29.244 §5.2.2.3): its TEID and address.
     ErrorIndication(u64, u32, std::net::IpAddr),
+    /// QoS monitoring results (TS 29.244 §5.39.4): SRR, QFI and the
+    /// measurement.
+    QosMonitoring(u64, Vec<(u8, u8, ies::QosMeasurement)>),
 }
 
 /// Report Type (TS 29.244 §8.2.21): DLDR, USAR and ERIR.
 const REPORT_TYPE_DLDR: u8 = 0x01;
 const REPORT_TYPE_USAR: u8 = 0x02;
 const REPORT_TYPE_ERIR: u8 = 0x04;
+const REPORT_TYPE_SESR: u8 = 0x20;
+
+/// The QoS Monitoring Reports in Session Report IEs: SRR, QFI and
+/// measurement.
+pub fn qos_monitoring<'a>(reports: impl Iterator<Item = &'a Ie>) -> Vec<(u8, u8, ies::QosMeasurement)> {
+    let mut out = Vec::new();
+    for report in reports {
+        let Some(srr) = report.child(t::SRR_ID).and_then(|i| ies::read_uint(i).ok()) else {
+            continue;
+        };
+        for q in report.all(t::QOS_MONITORING_REPORT) {
+            let qfi = q.child(t::QFI).and_then(|i| ies::read_uint(i).ok());
+            let measurement = q
+                .child(t::QOS_MONITORING_MEASUREMENT)
+                .and_then(|m| ies::QosMeasurement::from_ie(m).ok());
+            if let (Some(qfi), Some(m)) = (qfi, measurement) {
+                out.push((srr as u8, qfi as u8, m));
+            }
+        }
+    }
+    out
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum N4Error {
@@ -282,6 +307,12 @@ impl N4 {
                                         let _ = self.reports_tx.send(Report::ErrorIndication(local, teid, gnb));
                                     }
                                 }
+                            }
+                        }
+                        if report_type & REPORT_TYPE_SESR != 0 {
+                            let results = qos_monitoring(request.all(t::SESSION_REPORT));
+                            if !results.is_empty() {
+                                let _ = self.reports_tx.send(Report::QosMonitoring(local, results));
                             }
                         }
                         cause::REQUEST_ACCEPTED

@@ -292,6 +292,12 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                     n4::Report::ErrorIndication(seid, teid, gnb) => {
                         tokio::spawn(async move { smf.error_indication(seid, teid, gnb).await });
                     }
+                    n4::Report::QosMonitoring(seid, results) => {
+                        // Nothing consumes them yet (Nsmf_EventExposure, ADR 0008).
+                        for (srr, qfi, m) in results {
+                            tracing::info!(seid, srr, qfi, measurement = ?m, "QoS monitoring report");
+                        }
+                    }
                 }
             }
         });

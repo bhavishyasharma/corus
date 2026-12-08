@@ -1,6 +1,6 @@
 # ADR 0008: QoS monitoring in the UPF
 
-- Status: proposed
+- Status: accepted (step 1 built)
 - Date: 2026-12-08
 
 ## Context

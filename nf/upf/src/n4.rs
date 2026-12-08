@@ -34,15 +34,28 @@ const RESPONSE_CACHE: usize = 1024;
 /// UP Function Features (TS 29.244 §8.2.25): DDND (downlink data
 /// notification delay), DLBD (DL buffering duration), FTUP (the UP
 /// function allocates F-TEIDs) and PFDM (PFD management), octet 5; UEIP
-/// (it allocates UE addresses), octet 7 bit 3, if it has pools.
+/// (it allocates UE addresses), octet 7 bit 3, if it has pools; QMDRM
+/// (per QoS flow data rate monitoring), octet 13 bit 3.
 fn up_function_features(ueip: bool) -> Vec<u8> {
-    vec![0x02 | 0x04 | 0x10 | 0x20, 0x00, if ueip { 0x04 } else { 0x00 }]
+    vec![
+        0x02 | 0x04 | 0x10 | 0x20,
+        0x00,
+        if ueip { 0x04 } else { 0x00 },
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x04,
+    ]
 }
 
 /// Report Type (TS 29.244 §8.2.21): DLDR, USAR and ERIR.
 const REPORT_TYPE_DLDR: u8 = 0x01;
 const REPORT_TYPE_USAR: u8 = 0x02;
 const REPORT_TYPE_ERIR: u8 = 0x04;
+/// SESR: a Session Report (QoS monitoring).
+const REPORT_TYPE_SESR: u8 = 0x20;
 
 /// The PFCP timers (TS 29.244 §6.2.2, §6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +137,11 @@ pub async fn serve(
             _ = usage_tick.tick() => {
                 for ((peer, cp_seid), reports) in n4.sessions.due_usage_reports(Instant::now()) {
                     let mut ies = vec![Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_USAR])];
+                    ies.extend(reports);
+                    n4.send_report(peer, cp_seid, ies).await;
+                }
+                for ((peer, cp_seid), reports) in n4.sessions.due_session_reports(Instant::now()) {
+                    let mut ies = vec![Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_SESR])];
                     ies.extend(reports);
                     n4.send_report(peer, cp_seid, ies).await;
                 }

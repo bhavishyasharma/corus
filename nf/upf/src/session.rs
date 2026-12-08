@@ -38,12 +38,15 @@ use std::time::{Duration, Instant};
 use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, apply_action, cause, interface};
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
+
+mod monitoring;
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
     FlowValue, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL,
     UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
 };
+use monitoring::Srr;
 
 use crate::datapath::Datapath;
 
@@ -211,6 +214,9 @@ struct Modified {
     end_markers: Vec<OuterHeaderCreation>,
     /// The final Usage Reports of removed URRs.
     removed_reports: Vec<Ie>,
+    /// Session Reports of QoS monitoring stopped, for a Session Report
+    /// Request (a Modification Response has no place for them).
+    stopped: Vec<Ie>,
 }
 
 /// The Outer Header Removal description of a Create or Update PDR.
@@ -354,8 +360,12 @@ struct Session {
     report_armed: bool,
     /// Usage Reporting Rules, by URR ID.
     urrs: BTreeMap<u32, Urr>,
-    /// The UE whose traffic the datapath counts for the URRs.
+    /// The UE whose traffic the datapath counts for the URRs and SRRs.
     usage_keys: Vec<FlowPolicerKey>,
+    /// Session Reporting Rules (QoS monitoring), by SRR ID, and the
+    /// Session Report IEs of monitoring stopped, to send.
+    srrs: BTreeMap<u8, Srr>,
+    stopped: Vec<Ie>,
     /// Traffic sent from userspace (held packets, downlink packets too long
     /// for N3, reassembled uplink ones), which the datapath's counts do not
     /// include.
@@ -539,6 +549,7 @@ const RULE_PDR: u8 = 0;
 const RULE_FAR: u8 = 1;
 const RULE_QER: u8 = 2;
 const RULE_URR: u8 = 3;
+const RULE_SRR: u8 = 6;
 
 impl Reject {
     fn new(cause: u8) -> Self {
@@ -977,6 +988,8 @@ impl Sessions {
             report_armed: false,
             urrs: BTreeMap::new(),
             usage_keys: Vec::new(),
+            srrs: BTreeMap::new(),
+            stopped: Vec::new(),
             sent: HashMap::new(),
             mbr: None,
             policed: None,
@@ -1006,6 +1019,10 @@ impl Sessions {
             for ie in request.all(t::CREATE_QER) {
                 let (id, qer) = parse_qer(ie)?;
                 session.qers.insert(id, qer);
+            }
+            for ie in request.all(t::CREATE_SRR) {
+                let (id, srr) = Srr::parse(ie, Instant::now())?;
+                session.srrs.insert(id, srr);
             }
             if let Some(ie) = request.ie(t::CREATE_BAR) {
                 session.bar = Some(parse_bar(ie)?);
@@ -1128,6 +1145,7 @@ impl Sessions {
                 )
             })
             .collect();
+        let srrs_before = session.srrs.clone();
         let teids_before = chosen_teids(session);
         let mut allocated = Vec::new();
         let had_ue = session.ue_allocated;
@@ -1146,6 +1164,7 @@ impl Sessions {
                     session.bar,
                     session.ue_allocated,
                 ) = backup;
+                session.srrs = srrs_before;
                 self.release_teids(allocated);
                 // Addresses chosen for the failed request go back.
                 self.release_ue(UeAllocated {
@@ -1200,6 +1219,7 @@ impl Sessions {
         let mut ies = self.pdr_teids(t::CREATED_PDR, applied.chosen, applied.ue_chosen, &from_cp);
         ies.extend(self.pdr_teids(t::UPDATED_PDR, applied.updated, Vec::new(), &from_cp));
         ies.extend(applied.removed_reports);
+        session.stopped.extend(applied.stopped);
         ies.extend(rate_reports);
         // Usage reports asked for now (Query URR, or QAURR for all).
         let all = request
@@ -1388,6 +1408,30 @@ impl Sessions {
         for id in &removed {
             session.urrs.remove(id);
         }
+        // SRRs (QoS monitoring, §5.39.2): what stops is reported.
+        let now = Instant::now();
+        let mut stopped = Vec::new();
+        for ie in request.all(t::CREATE_SRR) {
+            let (id, srr) = Srr::parse(ie, now)?;
+            session.srrs.insert(id, srr);
+        }
+        for ie in request.all(t::UPDATE_SRR) {
+            let id = rule_id(ie, t::SRR_ID)? as u8;
+            let srr = session.srrs.get_mut(&id).ok_or(Reject::failed(RULE_SRR, id.into()))?;
+            let reports = srr.update(ie, &counts, now)?;
+            if !reports.is_empty() {
+                stopped.push(monitoring::session_report(id, reports));
+            }
+        }
+        for ie in request.all(t::REMOVE_SRR) {
+            let id = rule_id(ie, t::SRR_ID)? as u8;
+            if let Some(srr) = session.srrs.remove(&id) {
+                let reports = srr.stop(&counts, now);
+                if !reports.is_empty() {
+                    stopped.push(monitoring::session_report(id, reports));
+                }
+            }
+        }
         // The BAR.
         if let Some(ie) = request.ie(t::CREATE_BAR) {
             session.bar = Some(parse_bar(ie)?);
@@ -1429,6 +1473,7 @@ impl Sessions {
             ue_chosen,
             end_markers,
             removed_reports,
+            stopped,
         })
     }
 
@@ -1451,6 +1496,14 @@ impl Sessions {
             rcsr.into_iter()
                 .filter_map(|id| self.rate_status_report(&session, id, t::PACKET_RATE_STATUS_REPORT)),
         );
+        // QoS monitoring stops: its last measurements (§7.5.7.3).
+        let counts = self.counts(&session);
+        let now = Instant::now();
+        reports.extend(std::mem::take(&mut session.stopped));
+        reports.extend(session.srrs.iter().filter_map(|(id, srr)| {
+            let r = srr.stop(&counts, now);
+            (!r.is_empty()).then(|| monitoring::session_report(*id, r))
+        }));
         self.tear_down(&mut session);
         tracing::info!(local_seid = seid, "PFCP session deleted");
         Ok((session.cp_seid, reports))
@@ -1645,9 +1698,10 @@ impl Sessions {
     /// flows.
     fn track_usage(&self, session: &mut Session) {
         let wanted: Vec<FlowPolicerKey> = match session.index {
-            index if !session.urrs.is_empty() => {
+            index if !session.urrs.is_empty() || !session.srrs.is_empty() => {
                 let mut qfis: Vec<u8> = session.pdrs.values().map(|p| pdr_qfi(session, p)).collect();
                 qfis.push(session.qfi);
+                qfis.extend(session.srrs.values().flat_map(Srr::qfis));
                 qfis.sort_unstable();
                 qfis.dedup();
                 qfis.into_iter()
@@ -1775,6 +1829,31 @@ impl Sessions {
         for (qfi, sent) in &session.sent {
             let e = out.entry(*qfi).or_default();
             *e = e.plus(sent);
+        }
+        out
+    }
+
+    /// QoS monitoring reports due by `now` (TS 29.244 §5.39.4), and those of
+    /// monitoring stopped: where to send each session's, and its Session
+    /// Report IEs, one per SRR.
+    pub fn due_session_reports(&self, now: Instant) -> Vec<((SocketAddr, u64), Vec<Ie>)> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for session in sessions.values_mut() {
+            if session.srrs.is_empty() && session.stopped.is_empty() {
+                continue;
+            }
+            let counts = self.counts(session);
+            let mut reports = std::mem::take(&mut session.stopped);
+            for (id, srr) in session.srrs.iter_mut() {
+                let due = srr.due(&counts, now);
+                if !due.is_empty() {
+                    reports.push(monitoring::session_report(*id, due));
+                }
+            }
+            if !reports.is_empty() {
+                out.push(((session.peer, session.cp_seid), reports));
+            }
         }
         out
     }

@@ -16,7 +16,10 @@
 //! this program's N4 address, port 2152. With PFCP_SESSION_PPI (0 to 7),
 //! the default flow's downlink carries the RQI and that Paging Policy
 //! Indicator. With PFCP_SESSION_UPLINK_RATE (packets a minute), the
-//! session's uplink is limited to that packet rate.
+//! session's uplink is limited to that packet rate. With
+//! PFCP_SESSION_MONITOR_PERIOD (seconds), the default QoS flow's data rate
+//! is monitored, reported each period; each report is printed as
+//! `qos <QFI> ul <kbit/s> dl <kbit/s>`.
 
 use std::time::Duration;
 
@@ -88,6 +91,31 @@ async fn main() -> anyhow::Result<()> {
         }),
         Err(_) => None,
     };
+    // PFCP_SESSION_MONITOR_PERIOD: data rate monitoring of the default
+    // flow, periodic.
+    let qos_monitoring = match std::env::var("PFCP_SESSION_MONITOR_PERIOD") {
+        Ok(p) => vec![corus_pfcp::ies::QosMonitoringControl {
+            qfis: vec![corus_smf::gsm::DEFAULT_QFI],
+            requested: corus_pfcp::ies::requested_qos::DLDR | corus_pfcp::ies::requested_qos::ULDR,
+            periodic: true,
+            measurement_period: Some(p.parse()?),
+            ..Default::default()
+        }],
+        Err(_) => Vec::new(),
+    };
+    if !qos_monitoring.is_empty()
+        && let Some(mut reports) = n4.take_reports()
+    {
+        tokio::spawn(async move {
+            while let Some(report) = reports.recv().await {
+                if let corus_smf::n4::Report::QosMonitoring(_, results) = report {
+                    for (_, qfi, m) in results {
+                        println!("qos {qfi} ul {} dl {}", m.ul_rate.unwrap_or(0), m.dl_rate.unwrap_or(0));
+                    }
+                }
+            }
+        });
+    }
     let rules = session::Rules {
         qos,
         ue_ipv6,
@@ -95,6 +123,7 @@ async fn main() -> anyhow::Result<()> {
         rqi: ppi.is_some(),
         ppi,
         packet_rate,
+        qos_monitoring,
         ..Default::default()
     };
     let established = session::establish(&n4, 1, Some(ue.parse()?), "internet", rules).await?;

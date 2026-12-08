@@ -1093,6 +1093,290 @@ pub fn read_rcsr(ie: &Ie) -> bool {
     ie.octets().and_then(|o| o.first()).is_some_and(|o| o & 0x01 != 0)
 }
 
+/// SRR ID (TS 29.244 §8.2.151).
+pub fn srr_id(id: u8) -> Ie {
+    Ie::new(t::SRR_ID, vec![id])
+}
+
+/// Requested QoS Monitoring (§8.2.167): what to measure, octet 5 and the
+/// available bitrate bits of octet 6 as the high byte.
+pub mod requested_qos {
+    pub const DLPD: u16 = 0x01;
+    pub const ULPD: u16 = 0x02;
+    pub const RPPD: u16 = 0x04;
+    pub const GTPUPM: u16 = 0x08;
+    pub const DLCI: u16 = 0x10;
+    pub const ULCI: u16 = 0x20;
+    pub const DLDR: u16 = 0x40;
+    pub const ULDR: u16 = 0x80;
+    pub const DLAB: u16 = 0x100;
+    pub const ULAB: u16 = 0x200;
+}
+
+/// Five octets of kbit/s, as in an MBR or a data rate field.
+fn rate40(kbps: u64) -> [u8; 5] {
+    let b = kbps.min(0xff_ffff_ffff).to_be_bytes();
+    [b[3], b[4], b[5], b[6], b[7]]
+}
+
+/// Reads `n` octets big-endian at `*at`, moving past them.
+fn take(o: &[u8], at: &mut usize, n: usize) -> Result<u64, Error> {
+    let v = o.get(*at..*at + n).ok_or(Error::Invalid("short IE"))?;
+    *at += n;
+    Ok(v.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b)))
+}
+
+/// QoS Monitoring per QoS flow Control Information (§7.5.2.9-3): the QoS
+/// flows, what to measure, and when to report it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QosMonitoringControl {
+    pub qfis: Vec<u8>,
+    /// [`requested_qos`] flags.
+    pub requested: u16,
+    /// Reporting Frequency (§8.2.168): event triggered, periodic.
+    pub event_triggered: bool,
+    pub periodic: bool,
+    /// Packet Delay Thresholds (§8.2.169), ms: DL, UL, round trip.
+    pub delay_thresholds: (Option<u32>, Option<u32>, Option<u32>),
+    /// Minimum Wait Time (§8.2.170), seconds.
+    pub minimum_wait: Option<u32>,
+    /// Measurement Period (§8.2.42), seconds.
+    pub measurement_period: Option<u32>,
+    /// Reporting Thresholds (§8.2.240) for data rate, kbit/s: DL, UL.
+    pub rate_thresholds: (Option<u64>, Option<u64>),
+    /// Reporting Thresholds for congestion, 0 to 10000: DL, UL.
+    pub congestion_thresholds: (Option<u16>, Option<u16>),
+}
+
+impl QosMonitoringControl {
+    pub fn to_ie(&self) -> Ie {
+        let mut ies: Vec<Ie> = self.qfis.iter().map(|q| qfi(*q)).collect();
+        let r = self.requested.to_le_bytes();
+        ies.push(Ie::new(
+            t::REQUESTED_QOS_MONITORING,
+            if r[1] == 0 { vec![r[0]] } else { vec![r[0], r[1]] },
+        ));
+        ies.push(Ie::new(
+            t::REPORTING_FREQUENCY,
+            vec![u8::from(self.event_triggered) | (u8::from(self.periodic) << 1)],
+        ));
+        let (dl, ul, rp) = self.delay_thresholds;
+        if dl.is_some() || ul.is_some() || rp.is_some() {
+            let mut v = vec![u8::from(dl.is_some()) | (u8::from(ul.is_some()) << 1) | (u8::from(rp.is_some()) << 2)];
+            for d in [dl, ul, rp].into_iter().flatten() {
+                v.extend_from_slice(&d.to_be_bytes());
+            }
+            ies.push(Ie::new(t::PACKET_DELAY_THRESHOLDS, v));
+        }
+        if let Some(w) = self.minimum_wait {
+            ies.push(uint(t::MINIMUM_WAIT_TIME, w.into(), 4));
+        }
+        if let Some(p) = self.measurement_period {
+            ies.push(measurement_period(p));
+        }
+        let (dlci, ulci) = self.congestion_thresholds;
+        let (dldr, uldr) = self.rate_thresholds;
+        if dlci.is_some() || ulci.is_some() || dldr.is_some() || uldr.is_some() {
+            let mut v = vec![
+                u8::from(dlci.is_some())
+                    | (u8::from(ulci.is_some()) << 1)
+                    | (u8::from(dldr.is_some()) << 2)
+                    | (u8::from(uldr.is_some()) << 3),
+            ];
+            for c in [dlci, ulci].into_iter().flatten() {
+                v.extend_from_slice(&c.to_be_bytes());
+            }
+            for r in [dldr, uldr].into_iter().flatten() {
+                v.extend_from_slice(&rate40(r));
+            }
+            ies.push(Ie::new(t::REPORTING_THRESHOLDS, v));
+        }
+        Ie::grouped(t::QOS_MONITORING_PER_QOS_FLOW_CONTROL_INFORMATION, ies)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let octets = |ty: u16| ie.child(ty).and_then(Ie::octets);
+        let mut c = QosMonitoringControl {
+            qfis: ie
+                .all(t::QFI)
+                .map(|q| read_uint(q).map(|v| (v & 0x3f) as u8))
+                .collect::<Result<_, _>>()?,
+            ..Default::default()
+        };
+        let r = octets(t::REQUESTED_QOS_MONITORING).ok_or(Error::Invalid("no Requested QoS Monitoring"))?;
+        c.requested = u16::from(*r.first().ok_or(Error::Invalid("short IE"))?)
+            | (u16::from(r.get(1).copied().unwrap_or(0) & 0x03) << 8);
+        let f = octets(t::REPORTING_FREQUENCY)
+            .and_then(|o| o.first().copied())
+            .unwrap_or(0);
+        c.event_triggered = f & 0x01 != 0;
+        c.periodic = f & 0x02 != 0;
+        if let Some(o) = octets(t::PACKET_DELAY_THRESHOLDS) {
+            let flags = *o.first().ok_or(Error::Invalid("short IE"))?;
+            let mut at = 1;
+            let mut next = |bit: u8| -> Result<Option<u32>, Error> {
+                Ok(if flags & bit != 0 {
+                    Some(take(o, &mut at, 4)? as u32)
+                } else {
+                    None
+                })
+            };
+            c.delay_thresholds = (next(0x01)?, next(0x02)?, next(0x04)?);
+        }
+        if let Some(w) = ie.child(t::MINIMUM_WAIT_TIME) {
+            c.minimum_wait = Some(read_uint(w)? as u32);
+        }
+        if let Some(p) = ie.child(t::MEASUREMENT_PERIOD) {
+            c.measurement_period = Some(read_uint(p)? as u32);
+        }
+        if let Some(o) = octets(t::REPORTING_THRESHOLDS) {
+            let flags = *o.first().ok_or(Error::Invalid("short IE"))?;
+            let mut at = 1;
+            let dlci = if flags & 0x01 != 0 {
+                Some(take(o, &mut at, 2)? as u16)
+            } else {
+                None
+            };
+            let ulci = if flags & 0x02 != 0 {
+                Some(take(o, &mut at, 2)? as u16)
+            } else {
+                None
+            };
+            let dldr = if flags & 0x04 != 0 {
+                Some(take(o, &mut at, 5)?)
+            } else {
+                None
+            };
+            let uldr = if flags & 0x08 != 0 {
+                Some(take(o, &mut at, 5)?)
+            } else {
+                None
+            };
+            c.congestion_thresholds = (dlci, ulci);
+            c.rate_thresholds = (dldr, uldr);
+        }
+        Ok(c)
+    }
+}
+
+/// QoS Monitoring Measurement (§8.2.171): packet delays in ms, a delay
+/// measurement failure, congestion (0 to 10000) and average data rates in
+/// kbit/s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QosMeasurement {
+    pub dl_delay: Option<u32>,
+    pub ul_delay: Option<u32>,
+    pub rt_delay: Option<u32>,
+    pub delay_failure: bool,
+    pub dl_congestion: Option<u16>,
+    pub ul_congestion: Option<u16>,
+    pub dl_rate: Option<u64>,
+    pub ul_rate: Option<u64>,
+}
+
+impl QosMeasurement {
+    pub fn to_ie(&self) -> Ie {
+        let flags = u8::from(self.dl_delay.is_some())
+            | (u8::from(self.ul_delay.is_some()) << 1)
+            | (u8::from(self.rt_delay.is_some()) << 2)
+            | (u8::from(self.delay_failure) << 3)
+            | (u8::from(self.dl_congestion.is_some()) << 4)
+            | (u8::from(self.ul_congestion.is_some()) << 5)
+            | (u8::from(self.dl_rate.is_some()) << 6)
+            | (u8::from(self.ul_rate.is_some()) << 7);
+        let mut v = vec![flags];
+        for d in [self.dl_delay, self.ul_delay, self.rt_delay].into_iter().flatten() {
+            v.extend_from_slice(&d.to_be_bytes());
+        }
+        for c in [self.dl_congestion, self.ul_congestion].into_iter().flatten() {
+            v.extend_from_slice(&c.to_be_bytes());
+        }
+        for r in [self.dl_rate, self.ul_rate].into_iter().flatten() {
+            v.extend_from_slice(&rate40(r));
+        }
+        Ie::new(t::QOS_MONITORING_MEASUREMENT, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Invalid("short IE"))?;
+        let mut at = 1;
+        let mut m = QosMeasurement {
+            delay_failure: flags & 0x08 != 0,
+            ..Default::default()
+        };
+        let on = |bit: u8| flags & bit != 0;
+        if on(0x01) {
+            m.dl_delay = Some(take(o, &mut at, 4)? as u32);
+        }
+        if on(0x02) {
+            m.ul_delay = Some(take(o, &mut at, 4)? as u32);
+        }
+        if on(0x04) {
+            m.rt_delay = Some(take(o, &mut at, 4)? as u32);
+        }
+        if on(0x10) {
+            m.dl_congestion = Some(take(o, &mut at, 2)? as u16);
+        }
+        if on(0x20) {
+            m.ul_congestion = Some(take(o, &mut at, 2)? as u16);
+        }
+        if on(0x40) {
+            m.dl_rate = Some(take(o, &mut at, 5)?);
+        }
+        if on(0x80) {
+            m.ul_rate = Some(take(o, &mut at, 5)?);
+        }
+        Ok(m)
+    }
+}
+
+/// A QoS Monitoring Report (§7.5.8.6-3): the flow, its measurement, when
+/// the report was made and when its measurement started (NTP seconds).
+pub fn qos_monitoring_report(qfi_value: u8, measurement: QosMeasurement, time: u32, start: Option<u32>) -> Ie {
+    let mut ies = vec![qfi(qfi_value), measurement.to_ie(), uint(t::TIME_STAMP, time.into(), 4)];
+    ies.extend(start.map(start_time));
+    Ie::grouped(t::QOS_MONITORING_REPORT, ies)
+}
+
+#[cfg(test)]
+mod qos_monitoring_tests {
+    use super::*;
+
+    #[test]
+    fn controls_and_measurements() {
+        let c = QosMonitoringControl {
+            qfis: vec![1, 5],
+            requested: requested_qos::DLDR | requested_qos::ULDR | requested_qos::ULAB,
+            event_triggered: true,
+            periodic: true,
+            delay_thresholds: (Some(10), None, Some(30)),
+            minimum_wait: Some(5),
+            measurement_period: Some(10),
+            rate_thresholds: (Some(1000), Some(0x12_3456_789a)),
+            congestion_thresholds: (None, Some(9574)),
+        };
+        let ie = c.to_ie();
+        assert_eq!(QosMonitoringControl::from_ie(&ie).unwrap(), c);
+        let thresholds = ie.child(t::REPORTING_THRESHOLDS).unwrap().octets().unwrap();
+        assert_eq!(thresholds[0], 0x0e);
+        assert_eq!(&thresholds[1..3], &9574u16.to_be_bytes());
+        assert_eq!(&thresholds[8..13], &[0x12, 0x34, 0x56, 0x78, 0x9a]);
+
+        let m = QosMeasurement {
+            dl_rate: Some(2048),
+            ul_rate: Some(7),
+            rt_delay: Some(12),
+            ..Default::default()
+        };
+        let ie = m.to_ie();
+        let o = ie.octets().unwrap();
+        assert_eq!(o[0], 0xc4);
+        assert_eq!(o.len(), 1 + 4 + 5 + 5);
+        assert_eq!(QosMeasurement::from_ie(&ie).unwrap(), m);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

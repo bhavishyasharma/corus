@@ -22,7 +22,8 @@
 # fd00:200::2; its echo replies come down an IPv6 tunnel the XDP program
 # builds, UDP checksum and all, with the RQI and a Paging Policy Indicator.
 # Then a third session (UE 10.45.0.4) held to 3 uplink packets a minute
-# (TS 29.244 §5.4.15): of 5 echoes, 3 come back.
+# (TS 29.244 §5.4.15): of 5 echoes, 3 come back. Its default flow's data
+# rate is monitored (§5.39), reported each second.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -401,7 +402,7 @@ PY
 
 # Small data rate control: a session from Node ID 127.0.0.4 whose uplink
 # is limited to 3 packets a minute; the XDP program drops the rest.
-PFCP_SESSION_BIND=127.0.0.4:0 PFCP_SESSION_UPLINK_RATE=3 "$B/pfcp-session" 127.0.0.2:8805 10.45.0.4 10.200.0.2 $RATED_TEID \
+PFCP_SESSION_BIND=127.0.0.4:0 PFCP_SESSION_UPLINK_RATE=3 PFCP_SESSION_MONITOR_PERIOD=1 "$B/pfcp-session" 127.0.0.2:8805 10.45.0.4 10.200.0.2 $RATED_TEID \
   > "$RUN/pfcp-session-rated.out" 2>&1 &
 for _ in $(seq 150); do [ -s "$RUN/pfcp-session-rated.out" ] && break; sleep 0.1; done
 RATED_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-rated.out")
@@ -442,3 +443,14 @@ except socket.timeout:
 assert replies == {1, 2, 3}, f"echo replies {sorted(replies)}: 3 packets a minute"
 print("PASS: 3 of 5 echoes within an uplink packet rate of 3 a minute")
 PY
+
+# The echoes' traffic in the QoS monitoring reports: some window with a
+# rate both ways (3 echoes and their replies, rounded up to 1 kbit/s).
+for _ in $(seq 50); do
+  awk '$1 == "qos" && $4 > 0 && $6 > 0 { found = 1 } END { exit !found }' "$RUN/pfcp-session-rated.out" && break
+  sleep 0.1
+done
+grep '^qos' "$RUN/pfcp-session-rated.out" | tail -5 | tee -a "$RUN/test.out"
+awk '$1 == "qos" && $4 > 0 && $6 > 0 { found = 1 } END { exit !found }' "$RUN/pfcp-session-rated.out" \
+  || { echo "FAIL: no QoS monitoring report with the echoes' data rate"; exit 1; }
+echo "PASS: QoS monitoring reports the default flow's data rate" | tee -a "$RUN/test.out"
