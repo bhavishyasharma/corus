@@ -8,6 +8,8 @@
 # G-PDU; the UPF removes GTP-U and the kernel routes it to dn. The reply to
 # the UE comes back to the UPF on N6, gets GTP-U, and goes to the "gNB" in
 # ran, where it is checked; the same for ICMPv6 (the session is IPv4v6).
+# The UE's Router Solicitation (from its link-local address) goes to the
+# SMF in a GTP-U tunnel (UP to CP data forwarding).
 # UDP from the DN host's port 5000, over IPv4 or IPv6, matches the
 # session's PCC rule and must come with QFI 2; from another port, QFI 1.
 # GTP-U signalling is answered (echo, error indication, supported
@@ -71,6 +73,23 @@ for _ in $(seq 150); do [ "$(wc -l < "$RUN/pfcp-session.out")" -ge 2 ] && break;
 UL_TEID=$(sed -n 1p "$RUN/pfcp-session.out")
 RELAY_TEID=$(sed -n 2p "$RUN/pfcp-session.out")
 echo "uplink TEID $UL_TEID, forwarding TEID $RELAY_TEID"
+
+# The SMF's GTP-U endpoint (pfcp-session's N4 address): the Router
+# Solicitation the UPF forwards.
+python3 - > "$RUN/rs.out" 2>&1 <<'PY' &
+import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 2152))
+s.settimeout(60)
+while True:
+    data, frm = s.recvfrom(4096)
+    teid = struct.unpack("!I", data[4:8])[0]
+    inner = data[16:] if data[0] & 0x04 else data[8:]
+    if teid == 0x5e1d and inner[0] >> 4 == 6 and inner[6] == 58 and inner[40] == 133:
+        print(f"PASS: router solicitation to the SMF, GTP-U TEID {teid:#x}")
+        break
+PY
+RS_LISTENER=$!
 
 ip netns exec ran python3 - "$UL_TEID" "$GNB_TEID" "$RELAY_TEID" "$FORWARDING_TEID" "$RUN/switch" > >(tee "$RUN/test.out") 2>&1 <<'PY'
 import socket, struct, sys
@@ -156,6 +175,13 @@ src6 = socket.inet_ntop(socket.AF_INET6, got6[16 + 8:16 + 24])
 dst6 = socket.inet_ntop(socket.AF_INET6, got6[16 + 24:16 + 40])
 assert (src6, dst6) == ("fd00:201::2", "fd00:45::2"), (src6, dst6)
 print(f"PASS: ICMPv6 echo reply from {src6} to {dst6}, GTP-U TEID {teid:#x}")
+
+# A Router Solicitation from the UE's link-local address to all routers:
+# the UPF forwards it to the SMF (checked outside this namespace).
+rs = icmpv6("fe80::2", "ff02::2", struct.pack("!BBHI", 133, 0, 0, 0))
+inner_rs = ipv6("fe80::2", "ff02::2", 58, rs)
+s.sendto(struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner_rs), ul_teid, 0, 0, 0x85) + bytes([1, 0x10, 1, 0]) + inner_rs,
+         ("10.200.0.1", 2152))
 
 # QoS flows: UDP from 10.201.0.2 or fd00:201::2 port 5000 is the PCC
 # rule's flow.
@@ -289,3 +315,5 @@ while True:
 assert frm[0] == "10.200.0.1" and teid == gnb_teid and length == 0, (frm, hex(teid), length)
 print(f"PASS: End Marker to the gNB, GTP-U TEID {teid:#x}")
 PY
+wait "$RS_LISTENER" || { cat "$RUN/rs.out"; echo "FAIL: no router solicitation reached the SMF"; exit 1; }
+cat "$RUN/rs.out" | tee -a "$RUN/test.out"

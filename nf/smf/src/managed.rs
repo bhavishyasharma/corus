@@ -145,6 +145,8 @@ impl Function for Smf {
                     std::net::IpAddr::V4(a) if !a.is_unspecified() => Some(a),
                     _ => None,
                 },
+
+                gtpu_port: corus_gtpu::PORT,
             },
             upf: UpfConfig {
                 n4: SocketAddr::new(upf, corus_pfcp::PORT),

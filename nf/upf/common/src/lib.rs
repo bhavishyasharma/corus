@@ -43,8 +43,13 @@ pub const CONFIG_ENTRIES: u32 = 2;
 pub const FLOW_POLICER_MAP: &str = "FLOW_POLICERS";
 /// A ring buffer of downlink packets for `ACTION_BUFFER` rules: records
 /// of [`BUFFERED_RECORD`] octets, the rule's session index (`u32`), the
-/// packet's length (`u32`, native endian) and the IP packet.
+/// packet's length (`u32`, native endian) and the IP packet. With
+/// [`BUFFERED_UPLINK`] in the length, an uplink packet for the CP function
+/// ([`ROUTE_CP`]).
 pub const BUFFER_MAP: &str = "BUFFERED";
+/// In a buffered record's length: the packet is an uplink one for the CP
+/// function.
+pub const BUFFERED_UPLINK: u32 = 1 << 31;
 /// The largest IP packet the program buffers; longer ones are dropped.
 pub const BUFFERED_MAX: usize = 1500;
 /// The room for the packet in a record: the copy length the verifier can
@@ -86,6 +91,14 @@ pub const TUNNEL_MAP: &str = "TUNNELS";
 pub const ROUTE_DEFAULT: u8 = 0;
 pub const ROUTE_LOCAL: u8 = 1;
 pub const ROUTE_TUNNEL: u8 = 2;
+/// To the CP function (TS 29.244 §5.3.1, UP to CP data forwarding: IPv6
+/// Router Solicitations to the SMF): the program hands the packet to
+/// userspace ([`BUFFERED_UPLINK`]), which tunnels it there.
+pub const ROUTE_CP: u8 = 3;
+
+/// The /64 of IPv6 link-local addresses (fe80::/64), as [`be_key6`] makes
+/// it: a UE's Router Solicitations come from there.
+pub const LINK_LOCAL6: u64 = u64::from_ne_bytes([0xfe, 0x80, 0, 0, 0, 0, 0, 0]);
 
 /// Counter indexes.
 pub const COUNTER_UPLINK: u32 = 0;

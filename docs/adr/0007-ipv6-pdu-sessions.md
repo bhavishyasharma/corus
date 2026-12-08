@@ -62,12 +62,16 @@ Each lands with its tests and passes CI before the next:
    first /64 of its start prefix, its end the last /64 of its end prefix).
 6. IPv6 SDF filters (6a: the flow maps' remote is 16 octets, IPv4 ones
    IPv4-mapped, so a filter with any remote matches both families), then
-   Router Solicitations (6b), then N3 and N9 over IPv6 (6c).
+   Router Solicitations (6b: an uplink PDR for ICMPv6 to ff02::2 whose FAR
+   goes to the CP function, in a GTP-U tunnel to the SMF's N4 address; the
+   UPF's flow route `ROUTE_CP` hands such packets to userspace, which
+   tunnels them; the SMF answers with an advertisement), then N3 and N9
+   over IPv6 (6c).
 
 ## Consequences
 
 - UERANSIM, which the Kubernetes test attaches with, has little IPv6
   support: that test stays IPv4, and IPv6 sessions are tested in process
   (the AMF's tests drive the SMF) and in the datapath test.
-- Until step 6 an IPv6 UE that only solicits waits for the next periodic
-  Router Advertisement.
+- Until step 6b an IPv6 UE that only solicits waited for the next
+  periodic Router Advertisement.

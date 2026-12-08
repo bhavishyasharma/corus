@@ -1703,4 +1703,55 @@ async fn ipv6_sessions() {
     assert_eq!(ra[40], 134, "a Router Advertisement");
     let prefix = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&ra[72..88]).unwrap());
     assert_eq!(prefix.segments()[..2], [0xfd00, 0x45], "the DNN's prefixes: {prefix}");
+
+    // The UE's Router Solicitations go to the SMF (PDR 5, its FAR 5 to the
+    // CP function), which answers with another advertisement.
+    let request = upf.received(m::SESSION_ESTABLISHMENT_REQUEST).pop().unwrap();
+    let rs_far = request
+        .all(t::CREATE_FAR)
+        .find(|f| f.child(t::FAR_ID) == Some(&corus_pfcp::ies::far_id(5)))
+        .expect("FAR 5")
+        .clone();
+    let outer = OuterHeaderCreation::from_ie(
+        rs_far
+            .child(t::FORWARDING_PARAMETERS)
+            .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
+            .unwrap(),
+    )
+    .unwrap();
+    let rs_pdr = request
+        .all(t::CREATE_PDR)
+        .find(|p| p.child(t::PDR_ID) == Some(&corus_pfcp::ies::pdr_id(5)))
+        .expect("PDR 5");
+    let filter = rs_pdr.child(t::PDI).and_then(|p| p.child(t::SDF_FILTER)).unwrap();
+    assert_eq!(
+        corus_pfcp::ies::read_sdf_filter(filter).unwrap().as_deref(),
+        Some("permit out 58 from ff02::2 to assigned")
+    );
+    let smf = core.smf.as_ref().unwrap();
+    assert_eq!(
+        Some(outer.ipv4),
+        smf.gtpu_address().map(|a| match a.ip() {
+            std::net::IpAddr::V4(a) => a,
+            _ => panic!("IPv4"),
+        })
+    );
+    let mut rs = vec![0x60, 0, 0, 0, 0, 8, 58, 255];
+    rs.extend_from_slice(&"fe80::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    rs.extend_from_slice(&"ff02::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    rs.extend_from_slice(&[133, 0, 0, 0, 0, 0, 0, 0]);
+    let from_upf = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    from_upf
+        .send_to(
+            &corus_gtpu::uplink_g_pdu(outer.teid, 1, &rs),
+            smf.gtpu_address().unwrap(),
+        )
+        .await
+        .unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), upf_gtpu.recv_from(&mut buf))
+        .await
+        .expect("a solicited router advertisement")
+        .unwrap();
+    let pdu = corus_gtpu::parse_g_pdu(&buf[..n]).unwrap();
+    assert_eq!((pdu.teid, pdu.payload[40]), (UPF_CP_TEID, 134));
 }

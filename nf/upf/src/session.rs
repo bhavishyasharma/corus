@@ -41,8 +41,8 @@ use corus_pfcp::{Ie, Message};
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
-    FlowValue, Policer, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port,
-    remote_v4,
+    FlowValue, Policer, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6,
+    be_port, remote_v4,
 };
 
 use crate::datapath::Datapath;
@@ -219,9 +219,11 @@ fn check_headers(session: &Session) -> Result<(), Reject> {
                 return Err(failed);
             }
         }
-        // One tunnel per TEID: an uplink classifier with one remote PSA.
+        // One tunnel per TEID: an uplink classifier with one remote PSA
+        // (the CP function's is apart).
         if let (Some(teid), Some(t)) = (pdr.teid, tunnel)
             && pdr.source_interface == interface::ACCESS
+            && !far.is_some_and(to_cp)
             && tunnels.insert(teid, t).is_some_and(|old| old != t)
         {
             tracing::warn!(pdr = id, "a second tunnel from one TEID is not supported");
@@ -1816,6 +1818,35 @@ impl Sessions {
         downlink_report(s, qfi)
     }
 
+    /// An uplink packet of session `session` for the CP function: in the
+    /// GTP-U tunnel of the FAR of the uplink PDR it matches (UP to CP data
+    /// forwarding, TS 29.244 §5.3.1).
+    pub fn for_cp(&self, session: u32, packet: &[u8]) {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = sessions.values().find(|s| s.index == session) else {
+            return;
+        };
+        let mut pdrs: Vec<&Pdr> = s
+            .pdrs
+            .values()
+            .filter(|p| p.source_interface == interface::ACCESS && !p.sdf.is_empty())
+            .collect();
+        pdrs.sort_by_key(|p| p.precedence);
+        let far = pdrs
+            .into_iter()
+            .filter(|p| p.sdf.iter().any(|f| uplink_matches(f, packet)))
+            .find_map(|p| p.far_id.and_then(|f| s.fars.get(&f)).filter(|f| to_cp(f)));
+        let Some(outer) = far.and_then(|f| f.outer_header) else {
+            return;
+        };
+        let pdu = corus_gtpu::uplink_g_pdu(outer.teid, s.qfi, packet);
+        let to = std::net::SocketAddr::from((outer.ipv4, corus_gtpu::PORT));
+        match self.datapath.send_g_pdu(&pdu, to) {
+            Ok(()) => tracing::debug!(cp_seid = s.cp_seid, %to, "packet forwarded to the CP function"),
+            Err(e) => tracing::warn!(error = %e, "forwarding a packet to the CP function failed"),
+        }
+    }
+
     /// Downlink Data Reports whose notification delay is over, for UEs
     /// still in CM-IDLE.
     pub fn due_downlink_reports(&self, now: Instant) -> Vec<Report> {
@@ -2063,7 +2094,36 @@ fn branch_tunnel(session: &Session, teid: u32) -> Option<&Far> {
         .values()
         .filter(|p| is_flow(p) && p.source_interface == interface::ACCESS && p.teid == Some(teid))
         .filter_map(|p| p.far_id.and_then(|f| session.fars.get(&f)))
-        .find(|f| f.action & apply_action::FORW != 0 && f.outer_header.is_some())
+        .find(|f| f.action & apply_action::FORW != 0 && f.outer_header.is_some() && !to_cp(f))
+}
+
+/// A FAR forwarding to the CP function, in a GTP-U tunnel (UP to CP data
+/// forwarding, TS 29.244 §5.3.1).
+fn to_cp(far: &Far) -> bool {
+    far.action & apply_action::FORW != 0
+        && far.destination == Some(interface::CP_FUNCTION)
+        && far.outer_header.is_some()
+}
+
+/// Whether an uplink IP packet matches a flow description: its protocol
+/// (IPv6's next header) and its destination, the remote.
+fn uplink_matches(f: &FlowDescription, packet: &[u8]) -> bool {
+    let (proto, remote): (Option<u8>, Option<std::net::IpAddr>) = match packet.first().map(|v| v >> 4) {
+        Some(4) => (
+            packet.get(9).copied(),
+            packet
+                .get(16..20)
+                .map(|a| std::net::IpAddr::from(<[u8; 4]>::try_from(a).expect("4"))),
+        ),
+        Some(6) => (
+            packet.get(6).copied(),
+            packet
+                .get(24..40)
+                .map(|a| std::net::IpAddr::from(<[u8; 16]>::try_from(a).expect("16"))),
+        ),
+        _ => return false,
+    };
+    f.protocol.is_none_or(|p| Some(p) == proto) && f.remote.is_none_or(|(a, _)| Some(a) == remote)
 }
 
 /// The session's QER (the first of its own downlink or uplink PDRs'), and
@@ -2113,6 +2173,7 @@ impl Sessions {
                 // Where an uplink flow's packets go: out to N6 here, or on
                 // in the TEID's tunnel (to a remote PSA).
                 let route = match pdr.far_id.and_then(|f| session.fars.get(&f)) {
+                    Some(f) if uplink && to_cp(f) => ROUTE_CP,
                     Some(f) if uplink && f.action & apply_action::FORW != 0 && f.outer_header.is_some() => ROUTE_TUNNEL,
                     Some(f) if uplink && f.action & apply_action::FORW != 0 => ROUTE_LOCAL,
                     _ => ROUTE_DEFAULT,

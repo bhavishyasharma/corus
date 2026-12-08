@@ -68,12 +68,50 @@ pub struct Smf {
     pub nf_instance_id: uuid::Uuid,
     contexts: Mutex<HashMap<String, SmContext>>,
     next_seid: AtomicU64,
-    /// GTP-U to the UPF (CP to UP data forwarding: Router Advertisements),
-    /// from the N4 address.
-    gtpu: Option<tokio::net::UdpSocket>,
+    /// GTP-U with the UPF (CP to UP data forwarding: Router
+    /// Advertisements; UP to CP: Router Solicitations), on the N4 address.
+    gtpu: Option<Arc<tokio::net::UdpSocket>>,
 }
 
 impl Smf {
+    /// The SMF's GTP-U tunnel for a session's packets from the UPF: its
+    /// address and a TEID of the session's (its SEID's low 32 bits).
+    pub fn gtpu_tunnel(&self, local_seid: u64) -> Option<(std::net::Ipv4Addr, u32)> {
+        match self.gtpu.as_ref()?.local_addr().ok()?.ip() {
+            std::net::IpAddr::V4(a) => Some((a, local_seid as u32)),
+            std::net::IpAddr::V6(_) => None,
+        }
+    }
+
+    /// Where the SMF receives GTP-U.
+    pub fn gtpu_address(&self) -> Option<std::net::SocketAddr> {
+        self.gtpu.as_ref()?.local_addr().ok()
+    }
+
+    /// A G-PDU from the UPF: a UE's Router Solicitation (UP to CP data
+    /// forwarding, ADR 0007) is answered with a Router Advertisement.
+    async fn g_pdu_from_upf(&self, message: &[u8]) {
+        let Some(pdu) = corus_gtpu::parse_g_pdu(message) else {
+            return;
+        };
+        let p = pdu.payload;
+        let solicitation = p.first().is_some_and(|v| v >> 4 == 6) && p.get(6) == Some(&58) && p.get(40) == Some(&133);
+        if !solicitation {
+            return;
+        }
+        let context = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .find(|c| c.local_seid as u32 == pdu.teid && c.ue_ipv6.is_some())
+            .cloned();
+        if let Some(context) = context {
+            tracing::debug!(supi = %context.supi, "router solicitation; advertising");
+            self.router_advertisement(&context).await;
+        }
+    }
+
     /// A Router Advertisement to the UE of an IPv6 session with its user
     /// plane up (ADR 0007): through the UPF, which sends it down the UE's
     /// tunnel.
@@ -163,12 +201,18 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         .collect::<anyhow::Result<Vec<_>>>()?;
     anyhow::ensure!(!dnns.is_empty(), "configure at least one DNN");
     let n4 = N4::start_as(config.n4.bind, config.n4.address, config.upf.n4).await?;
-    // Its GTP-U endpoint, on the N4 address (a port of its own: it only
-    // sends, so far).
+    // Its GTP-U endpoint, on the N4 address.
     let gtpu = match n4.local_addr() {
-        Ok(a) => tokio::net::UdpSocket::bind(std::net::SocketAddr::new(a.ip(), 0))
-            .await
-            .ok(),
+        Ok(a) => {
+            let at = std::net::SocketAddr::new(a.ip(), config.n4.gtpu_port);
+            match tokio::net::UdpSocket::bind(at).await {
+                Ok(s) => Some(Arc::new(s)),
+                Err(e) => {
+                    tracing::warn!(%at, error = %e, "no GTP-U endpoint: no Router Advertisements");
+                    None
+                }
+            }
+        }
         Err(_) => None,
     };
     let client = SbiClient::for_nf(config.nrf.as_ref())?;
@@ -197,6 +241,17 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
         gtpu,
     });
+    // G-PDUs from the UPF: Router Solicitations.
+    if let Some(socket) = smf.gtpu.clone() {
+        let weak = Arc::downgrade(&smf);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, _)) = socket.recv_from(&mut buf).await {
+                let Some(smf) = weak.upgrade() else { return };
+                smf.g_pdu_from_upf(&buf[..n]).await;
+            }
+        });
+    }
     // Unsolicited Router Advertisements to active IPv6 sessions.
     {
         let weak = Arc::downgrade(&smf);

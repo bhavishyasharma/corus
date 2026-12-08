@@ -118,6 +118,9 @@ pub struct Rules {
     /// The UE's IPv6 /64 prefix (its first address), for an IPv4v6
     /// session (ADR 0007).
     pub ue_ipv6: Option<std::net::Ipv6Addr>,
+    /// The SMF's GTP-U tunnel for the session's Router Solicitations: its
+    /// address and the TEID.
+    pub smf_tunnel: Option<(Ipv4Addr, u32)>,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -234,6 +237,49 @@ pub async fn establish(
         choose_id: Some(N3_CHOOSE_ID),
     };
     let mut flows = create_flows(&rules.qos, &SessionQos::default(), (ue_ipv4, rules.ue_ipv6), dnn, n3);
+    // IPv6: Router Solicitations to the SMF, on the N3 F-TEID, ahead of
+    // the other uplink PDRs.
+    if let (Some(ue6), Some((smf, teid))) = (rules.ue_ipv6, rules.smf_tunnel) {
+        flows.push(Ie::grouped(
+            t::CREATE_PDR,
+            vec![
+                ies::pdr_id(RS_PDR),
+                ies::precedence(1),
+                Ie::grouped(
+                    t::PDI,
+                    vec![
+                        ies::source_interface(interface::ACCESS),
+                        ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
+                        n3.to_ie(),
+                        ies::network_instance(dnn),
+                        ies::UeIp {
+                            ipv4: None,
+                            ipv6: Some(ue6),
+                            destination: false,
+                        }
+                        .to_ie(),
+                        ies::sdf_filter(ROUTER_SOLICITATIONS),
+                    ],
+                ),
+                ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+                ies::far_id(RS_FAR),
+            ],
+        ));
+        flows.push(Ie::grouped(
+            t::CREATE_FAR,
+            vec![
+                ies::far_id(RS_FAR),
+                ies::apply_action(apply_action::FORW),
+                Ie::grouped(
+                    t::FORWARDING_PARAMETERS,
+                    vec![
+                        ies::destination_interface(interface::CP_FUNCTION),
+                        OuterHeaderCreation { teid, ipv4: smf }.to_ie(),
+                    ],
+                ),
+            ],
+        ));
+    }
     // IPv6: a PDR for the SMF's Router Advertisements to the UE.
     if rules.ue_ipv6.is_some() {
         flows.push(Ie::grouped(
@@ -308,6 +354,13 @@ const N3_CHOOSE_ID: u8 = 1;
 /// packets go.
 pub const CP_PDR: u16 = 4;
 const CP_CHOOSE_ID: u8 = 2;
+
+/// The PDR of the UE's Router Solicitations (ICMPv6 to all routers), and
+/// its FAR, which forwards them to the SMF (UP to CP data forwarding,
+/// ADR 0007).
+const RS_PDR: u16 = 5;
+const RS_FAR: u32 = 5;
+const ROUTER_SOLICITATIONS: &str = "permit out 58 from ff02::2 to assigned";
 
 /// Create PDR and QER IEs for what `new` has that `old` does not (or has
 /// otherwise): QERs for the QoS flows, PDRs for the PCC rules.

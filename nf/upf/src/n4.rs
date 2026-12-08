@@ -497,6 +497,7 @@ impl N4 {
                 }
             }
             Event::Uplink { ue, octets } => self.sessions.sent_uplink(ue, octets),
+            Event::ForCp { session, packet } => self.sessions.for_cp(session, &packet),
         }
     }
 

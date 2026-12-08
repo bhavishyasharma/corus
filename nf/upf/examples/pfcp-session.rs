@@ -12,7 +12,8 @@
 //! TEID the UPF chose for it; once the trigger file exists, it moves the
 //! downlink to the target's tunnel, which sends an End Marker to the gNB.
 //! With PFCP_SESSION_UE_IPV6 (a /64's first address), the session is
-//! IPv4v6.
+//! IPv4v6, and the UE's Router Solicitations come to GTP-U TEID 0x5e1d on
+//! this program's N4 address, port 2152.
 
 use std::time::Duration;
 
@@ -63,9 +64,14 @@ async fn main() -> anyhow::Result<()> {
         Ok(a) => Some(a.parse()?),
         Err(_) => None,
     };
+    let smf_tunnel = match (ue_ipv6, n4.local_addr()?.ip()) {
+        (Some(_), std::net::IpAddr::V4(a)) => Some((a, 0x5e1d)),
+        _ => None,
+    };
     let rules = session::Rules {
         qos,
         ue_ipv6,
+        smf_tunnel,
         ..Default::default()
     };
     let established = session::establish(&n4, 1, Some(ue.parse()?), "internet", rules).await?;

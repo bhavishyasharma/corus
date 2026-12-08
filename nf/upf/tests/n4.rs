@@ -627,3 +627,56 @@ async fn ipv6_qos_flows() {
     session::delete(&n4, established.upf_seid).await.unwrap();
     assert!(memory.flows.lock().unwrap().is_empty());
 }
+
+/// Router Solicitations (ADR 0007): the SMF's PDR for them makes an
+/// uplink flow to the CP function, and a packet the datapath hands up for
+/// it goes to the SMF in the FAR's GTP-U tunnel.
+#[tokio::test]
+async fn router_solicitations_go_to_the_smf() {
+    use corus_upf_common::ROUTE_CP;
+    let (memory, _, n4, _) = start().await;
+    let prefix: std::net::Ipv6Addr = "fd00:45::".parse().unwrap();
+    let smf = (Ipv4Addr::new(127, 0, 0, 9), 0x5e1d);
+    let rules = session::Rules {
+        ue_ipv6: Some(prefix),
+        smf_tunnel: Some(smf),
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 0x8201, None, "internet", rules).await.unwrap();
+    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+        .await
+        .unwrap();
+    let all_routers: std::net::Ipv6Addr = "ff02::2".parse().unwrap();
+    let index = {
+        let ul = memory.ul_flows.lock().unwrap();
+        let (key, value) = ul
+            .iter()
+            .find(|(k, _)| k.remote == all_routers.octets())
+            .expect("an uplink flow for router solicitations");
+        assert_eq!((key.proto, key.port, value.route), (58, 0, ROUTE_CP));
+        key.session
+    };
+    let teid = established.upf_n3.1;
+    let uplink = memory.uplink.lock().unwrap()[&be_key(teid.to_be_bytes())];
+    assert_eq!(uplink.flows, 1, "the datapath looks the flows up");
+    assert_eq!(uplink.session, index);
+
+    let mut rs = vec![0x60, 0, 0, 0, 0, 8, 58, 255];
+    rs.extend_from_slice(&"fe80::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    rs.extend_from_slice(&all_routers.octets());
+    rs.extend_from_slice(&[133, 0, 0, 0, 0, 0, 0, 0]);
+    memory.uplink_for_cp(index, &rs);
+    let mut sent = None;
+    for _ in 0..100 {
+        if let Some(s) = memory.g_pdus.lock().unwrap().first().cloned() {
+            sent = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (octets, to) = sent.expect("the solicitation forwarded to the SMF");
+    assert_eq!(to, std::net::SocketAddr::from((smf.0, 2152)));
+    let pdu = corus_gtpu::parse_g_pdu(&octets).unwrap();
+    assert_eq!(pdu.teid, smf.1);
+    assert_eq!(pdu.payload, &rs[..]);
+}

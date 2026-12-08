@@ -106,8 +106,8 @@ item when it lands, with the commit.
 
 - [ ] **F1** IPv6 and IPv4v6 PDU sessions (N3, N6, UE IP Address V6): in
   steps, ADR 0007. Done: steps 1 to 5 (sessions, datapath, Router
-  Advertisements from the SMF, CHV6) and IPv6 SDF filters. Left: Router
-  Solicitations, N3 and N9 over IPv6.
+  Advertisements from the SMF, CHV6), IPv6 SDF filters and Router
+  Solicitations to the SMF. Left: N3 and N9 over IPv6.
 - [x] **F2** UE IP address allocation by the UPF (CHV4, and CHV6 for /64s
   with F1), from the `ipv4AddressRanges` and `ipv6PrefixRanges` of
   `upfInfo`'s DNNs (TS 28.541); UEIP advertised.

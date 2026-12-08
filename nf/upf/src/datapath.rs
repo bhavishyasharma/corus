@@ -18,6 +18,9 @@ pub enum Event {
     /// Userspace sent an uplink packet of `octets` from `ue` to N6 (one the
     /// kernel reassembled), for usage reporting.
     Uplink { ue: u32, octets: u64 },
+    /// An uplink packet of the session for the CP function (a flow's
+    /// [`corus_upf_common::ROUTE_CP`]): an IPv6 Router Solicitation.
+    ForCp { session: u32, packet: Vec<u8> },
 }
 
 /// Forwarding rules, keyed as the eBPF maps key them (see corus-upf-common).
@@ -63,6 +66,8 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     fn set_relay(&self, teid: u32, target: Option<DownlinkRule>) -> anyhow::Result<()>;
     /// Send an End Marker down a tunnel (TS 29.281 §7.3.2).
     fn send_end_marker(&self, teid: u32, gnb: std::net::Ipv4Addr) -> anyhow::Result<()>;
+    /// Send a GTP-U message from userspace: a G-PDU to the CP function.
+    fn send_g_pdu(&self, octets: &[u8], to: std::net::SocketAddr) -> anyhow::Result<()>;
 }
 
 /// Rules in memory, forwarding nothing.
@@ -73,6 +78,8 @@ pub struct Memory {
     pub downlink6: Mutex<HashMap<u64, DownlinkRule>>,
     /// What [`Datapath::send_downlink`] sent: the rule and the packet.
     pub sent: Mutex<Vec<(DownlinkRule, Vec<u8>)>>,
+    /// What [`Datapath::send_g_pdu`] sent, and where.
+    pub g_pdus: Mutex<Vec<(Vec<u8>, std::net::SocketAddr)>>,
     /// Traffic counts by UE, as the programs would keep them; tests set them.
     pub usage: Mutex<HashMap<FlowPolicerKey, Usage>>,
     /// Rate limits by UE.
@@ -101,6 +108,7 @@ impl Default for Memory {
             downlink: Mutex::default(),
             downlink6: Mutex::default(),
             sent: Mutex::default(),
+            g_pdus: Mutex::default(),
             usage: Mutex::default(),
             policers: Mutex::default(),
             flows: Mutex::default(),
@@ -217,6 +225,15 @@ impl Memory {
             .map_or(0, |r| r.session)
     }
 
+    /// What the XDP program does with an uplink packet of `session` that
+    /// matches a flow to the CP function: hand it to userspace. For tests.
+    pub fn uplink_for_cp(&self, session: u32, packet: &[u8]) {
+        let _ = self.events_tx.send(Event::ForCp {
+            session,
+            packet: packet.to_vec(),
+        });
+    }
+
     /// What the XDP program does with a downlink packet for `ue_ipv4`, as
     /// far as buffering goes: for an `ACTION_BUFFER` rule, hand it to
     /// userspace. For tests.
@@ -330,6 +347,14 @@ impl Datapath for Memory {
             Some(rule) => relays.insert(teid, rule),
             None => relays.remove(&teid),
         };
+        Ok(())
+    }
+
+    fn send_g_pdu(&self, octets: &[u8], to: std::net::SocketAddr) -> anyhow::Result<()> {
+        self.g_pdus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((octets.to_vec(), to));
         Ok(())
     }
 

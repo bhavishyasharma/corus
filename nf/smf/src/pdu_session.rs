@@ -238,6 +238,7 @@ async fn create(
             qos: qos.clone(),
             volume_quota,
             ue_ipv6,
+            smf_tunnel: ue_ipv6.and(smf.gtpu_tunnel(local_seid)),
         },
     )
     .await

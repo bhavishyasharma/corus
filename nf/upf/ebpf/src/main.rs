@@ -42,10 +42,10 @@ use aya_ebpf::maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use core::ffi::c_void;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, Bucket,
-    CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS,
-    DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, Policer, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage,
-    remote_v4,
+    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE,
+    BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTER_DOWNLINK, COUNTER_DROPPED,
+    COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LINK_LOCAL6, Policer,
+    ROUTE_CP, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -455,7 +455,10 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     } else {
         rule.ue_ipv4 == raw32(ctx, if toward_ue { ETH + 16 } else { ETH + 12 })?
     };
-    if checked && !from_ue {
+    // From the UE's link-local address: only for the CP function (a
+    // Router Solicitation), as a flow says below.
+    let link_local = ipv6 && !toward_ue && !from_ue && raw64(ctx, ETH + 8)? == LINK_LOCAL6;
+    if checked && !from_ue && !link_local {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
@@ -470,6 +473,16 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     } else {
         None
     };
+    // For the CP function: userspace tunnels it there.
+    if flow.is_some_and(|f| f.route == ROUTE_CP) {
+        count(COUNTER_UPLINK);
+        buffer(ctx, rule.session, ip_len(ctx, ipv6)?, BUFFERED_UPLINK);
+        return Ok(XDP_DROP);
+    }
+    if link_local {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
     // Marked with a QFI other than the default flow's: it must be the QFI
     // of the uplink flow the packet matches (TS 23.501 §5.7.1.1).
     if !toward_ue && qfi != 0 && rule.qfi != 0 && qfi != rule.qfi && flow.map(|f| f.qfi) != Some(qfi) {
@@ -518,7 +531,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
 /// Copy the IP packet of `total` octets after the Ethernet header to
 /// [`BUFFERED`]: its session's index, the length and the packet. Packets
 /// that do not fit, or a full ring, are dropped and counted.
-fn buffer(ctx: &XdpContext, session: u32, total: usize) {
+fn buffer(ctx: &XdpContext, session: u32, total: usize, flags: u32) {
     let len = total as u32;
     if len == 0 || len as usize > BUFFERED_MAX {
         count(COUNTER_DROPPED);
@@ -535,7 +548,7 @@ fn buffer(ctx: &XdpContext, session: u32, total: usize) {
     let record = entry.as_mut_ptr() as *mut u8;
     unsafe {
         ptr::write_unaligned(record as *mut u32, session);
-        ptr::write_unaligned(record.add(4) as *mut u32, len);
+        ptr::write_unaligned(record.add(4) as *mut u32, len | flags);
     }
     let copied = unsafe { bpf_xdp_load_bytes(ctx.ctx, ETH as u32, record.add(8) as *mut c_void, len) };
     if copied == 0 {
@@ -570,7 +583,7 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     let inner_len = ip_len(ctx, ipv6)?;
     if rule.action == ACTION_BUFFER {
         // A UE in CM-IDLE: copy the IP packet to userspace, which holds it.
-        buffer(ctx, rule.session, inner_len);
+        buffer(ctx, rule.session, inner_len, 0);
         return Ok(XDP_DROP);
     }
     if rule.action != ACTION_FORWARD || rule.ifindex == 0 {
@@ -591,7 +604,7 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     // fragments the outer packet.
     let mtu = config(CONFIG_N3_MTU) as usize;
     if mtu != 0 && OUTER + inner_len > mtu {
-        buffer(ctx, rule.session, inner_len);
+        buffer(ctx, rule.session, inner_len, 0);
         return Ok(XDP_DROP);
     }
 

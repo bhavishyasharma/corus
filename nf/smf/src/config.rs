@@ -74,6 +74,10 @@ pub struct N4Config {
     /// address of its F-SEIDs, where the UPF sends reports. Needed when
     /// `bind` is the unspecified address; else `bind`'s.
     pub address: Option<Ipv4Addr>,
+    /// The port of its GTP-U endpoint on the N4 address, where the UPF
+    /// forwards UEs' Router Solicitations (ADR 0007): GTP-U's, 2152, but
+    /// for tests (0: any).
+    pub gtpu_port: u16,
 }
 
 impl Default for N4Config {
@@ -81,6 +85,7 @@ impl Default for N4Config {
         N4Config {
             bind: SocketAddr::from(([127, 0, 0, 1], corus_pfcp::PORT)),
             address: None,
+            gtpu_port: corus_gtpu::PORT,
         }
     }
 }

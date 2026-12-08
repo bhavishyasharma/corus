@@ -22,9 +22,10 @@ use aya::programs::{Xdp, XdpMode};
 use tokio::sync::mpsc;
 
 use corus_upf_common::{
-    BUFFER_MAP, BUFFERED_RECORD, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTERS_MAP, DOWNLINK_MAP,
-    DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, N3_PROGRAM,
-    N6_PROGRAM, POLICER_MAP, Policer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    BUFFER_MAP, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTERS_MAP,
+    DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue,
+    GTPU_PORT, N3_PROGRAM, N6_PROGRAM, POLICER_MAP, Policer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP,
+    UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -216,11 +217,15 @@ fn spawn_buffered(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>) 
                     continue;
                 }
                 let session = u32::from_ne_bytes([item[0], item[1], item[2], item[3]]);
-                let len = u32::from_ne_bytes([item[4], item[5], item[6], item[7]]) as usize;
+                let len = u32::from_ne_bytes([item[4], item[5], item[6], item[7]]);
+                let uplink = len & BUFFERED_UPLINK != 0;
+                let len = (len & !BUFFERED_UPLINK) as usize;
                 if let Some(packet) = item.get(8..8 + len) {
-                    let _ = tx.send(Event::Buffered {
-                        session,
-                        packet: packet.to_vec(),
+                    let packet = packet.to_vec();
+                    let _ = tx.send(if uplink {
+                        Event::ForCp { session, packet }
+                    } else {
+                        Event::Buffered { session, packet }
                     });
                 }
             }
@@ -378,6 +383,11 @@ impl Datapath for Ebpf {
                 let _ = lock(&self.tunnels).remove(&teid);
             }
         }
+        Ok(())
+    }
+
+    fn send_g_pdu(&self, octets: &[u8], to: std::net::SocketAddr) -> anyhow::Result<()> {
+        self.gtpu.send_to(octets, to)?;
         Ok(())
     }
 

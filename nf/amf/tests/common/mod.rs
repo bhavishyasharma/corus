@@ -442,6 +442,8 @@ impl Core {
                 n4: corus_smf::config::N4Config {
                     bind: "127.0.0.1:0".parse().unwrap(),
                     address: None,
+                    // Tests run side by side: any port.
+                    gtpu_port: 0,
                 },
                 upf: corus_smf::config::UpfConfig { n4: fake.addr },
                 // IPv4 and IPv6 (ADR 0007).
