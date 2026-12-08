@@ -104,13 +104,13 @@ item when it lands, with the commit.
 
 ## P6: Features
 
-- [ ] **F1** IPv6 and IPv4v6 PDU sessions (N3, N6, UE IP Address V6): in
-  steps, ADR 0007. Done: steps 1 to 5 (sessions, datapath, Router
-  Advertisements from the SMF, CHV6), IPv6 SDF filters and Router
-  Solicitations to the SMF; for N3 and N9 over IPv6, 6c-1 (dual-stack N3,
-  IPv6 F-TEIDs and Outer Header Creation, IPv6 G-PDUs decapsulated in XDP)
-  and 6c-2 (XDP IPv6 encapsulation with the UDP checksum, IPv6 next hops).
-  Left: 6c-3 (SMF, NGAP, CI over an IPv6 N3).
+- [x] **F1** IPv6 and IPv4v6 PDU sessions (N3, N6, UE IP Address V6): in
+  steps, ADR 0007: sessions, datapath, Router Advertisements from the SMF,
+  CHV6, IPv6 SDF filters, Router Solicitations to the SMF, and N3 and N9
+  over IPv6 (dual-stack N3, IPv6 F-TEIDs and Outer Header Creation, IPv6
+  tunnels decapsulated and encapsulated in XDP with the UDP checksum, IPv6
+  next hops; the SMF asks for both families and carries 32, 128 or
+  160-bit NGAP Transport Layer Addresses).
 - [x] **F2** UE IP address allocation by the UPF (CHV4, and CHV6 for /64s
   with F1), from the `ipv4AddressRanges` and `ipv6PrefixRanges` of
   `upfInfo`'s DNNs (TS 28.541); UEIP advertised.

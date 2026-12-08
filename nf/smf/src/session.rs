@@ -14,7 +14,7 @@
 //!   from Access on a new N3 F-TEID, forwarded to the target gNB's
 //!   forwarding tunnel.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use corus_nas::types::SNssai;
 use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, VolumeMeasurement, apply_action, interface};
@@ -44,12 +44,12 @@ pub struct SmContext {
     pub local_seid: u64,
     pub upf_seid: u64,
     /// The UPF's N3 tunnel.
-    pub upf_n3: (Ipv4Addr, u32),
+    pub upf_n3: Tunnel,
     /// The gNB's N3 tunnel, while the user plane is active.
-    pub gnb_n3: Option<(Ipv4Addr, u32)>,
+    pub gnb_n3: Option<Tunnel>,
     /// The target gNB's N3 tunnel during an N2 handover, from preparation
     /// until the UE arrives there.
-    pub handover_target: Option<(Ipv4Addr, u32)>,
+    pub handover_target: Option<Tunnel>,
     /// Whether the handover's source can forward data to the target
     /// directly (over Xn), rather than through the UPF.
     pub direct_forwarding: bool,
@@ -80,8 +80,7 @@ impl SmContext {
     pub fn setup_transfer(&self) -> Vec<u8> {
         let p = self.policy;
         crate::n2::setup_request_transfer(
-            self.upf_n3.0,
-            self.upf_n3.1,
+            self.upf_n3,
             (
                 u64::from(p.ambr_uplink_kbps) * 1000,
                 u64::from(p.ambr_downlink_kbps) * 1000,
@@ -94,11 +93,84 @@ impl SmContext {
     }
 }
 
+/// A GTP-U tunnel's end: its TEID and IPv4 and/or IPv6 addresses (as an
+/// NGAP Transport Layer Address of 32, 128 or 160 bits carries them, TS
+/// 38.414 §5.1, and a PFCP F-TEID or Outer Header Creation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tunnel {
+    pub teid: u32,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl Tunnel {
+    pub fn v4(address: Ipv4Addr, teid: u32) -> Tunnel {
+        Tunnel {
+            teid,
+            ipv4: Some(address),
+            ipv6: None,
+        }
+    }
+
+    pub fn v6(address: Ipv6Addr, teid: u32) -> Tunnel {
+        Tunnel {
+            teid,
+            ipv4: None,
+            ipv6: Some(address),
+        }
+    }
+
+    /// For sending to it: the UPF uses the family it has (both given, it
+    /// chooses, TS 29.244 §8.2.56).
+    pub fn outer_header(&self) -> OuterHeaderCreation {
+        OuterHeaderCreation {
+            teid: self.teid,
+            ipv4: self.ipv4,
+            ipv6: self.ipv6,
+        }
+    }
+
+    fn f_teid(&self) -> FTeid {
+        FTeid::Assigned {
+            teid: self.teid,
+            ipv4: self.ipv4,
+            ipv6: self.ipv6,
+        }
+    }
+}
+
+impl std::fmt::Display for Tunnel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#x}@", self.teid)?;
+        match (self.ipv4, self.ipv6) {
+            (Some(a), Some(b)) => write!(f, "{a}/{b}"),
+            (Some(a), None) => write!(f, "{a}"),
+            (None, Some(b)) => write!(f, "{b}"),
+            (None, None) => write!(f, "?"),
+        }
+    }
+}
+
+/// The N3 F-TEIDs the SMF asks the UPF to choose: IPv4, IPv6, or both, as
+/// it has (ADR 0007).
+fn choose_n3(choose_id: Option<u8>) -> FTeid {
+    FTeid::Choose {
+        ipv4: true,
+        ipv6: true,
+        choose_id,
+    }
+}
+
+/// Outer Header Removal on N3: GTP-U/UDP/IP, over either family.
+fn n3_removal() -> Ie {
+    ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IP)
+}
+
 /// Where the UPF terminates the session.
 #[derive(Debug, Clone, Copy)]
 pub struct Established {
     pub upf_seid: u64,
-    pub upf_n3: (Ipv4Addr, u32),
+    pub upf_n3: Tunnel,
     /// The F-TEID for packets from the SMF ([`CP_PDR`]), for IPv6.
     pub upf_cp: Option<(Ipv4Addr, u32)>,
 }
@@ -143,12 +215,7 @@ pub async fn establish(
                 vec![
                     ies::source_interface(interface::ACCESS),
                     ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
-                    FTeid::Choose {
-                        ipv4: true,
-                        ipv6: false,
-                        choose_id: Some(N3_CHOOSE_ID),
-                    }
-                    .to_ie(),
+                    choose_n3(Some(N3_CHOOSE_ID)).to_ie(),
                     ies::network_instance(dnn),
                     ies::UeIp {
                         ipv4: ue_ipv4,
@@ -158,7 +225,7 @@ pub async fn establish(
                     .to_ie(),
                 ],
             ),
-            ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+            n3_removal(),
             ies::far_id(1),
             ies::urr_id(1),
             ies::qer_id(1),
@@ -231,11 +298,7 @@ pub async fn establish(
         qer.push(ies::mbr(uplink, downlink));
     }
     let qer = Ie::grouped(t::CREATE_QER, qer);
-    let n3 = FTeid::Choose {
-        ipv4: true,
-        ipv6: false,
-        choose_id: Some(N3_CHOOSE_ID),
-    };
+    let n3 = choose_n3(Some(N3_CHOOSE_ID));
     let mut flows = create_flows(&rules.qos, &SessionQos::default(), (ue_ipv4, rules.ue_ipv6), dnn, n3);
     // IPv6: Router Solicitations to the SMF, on the N3 F-TEID, ahead of
     // the other uplink PDRs.
@@ -261,7 +324,7 @@ pub async fn establish(
                         ies::sdf_filter(ROUTER_SOLICITATIONS),
                     ],
                 ),
-                ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+                n3_removal(),
                 ies::far_id(RS_FAR),
             ],
         ));
@@ -416,7 +479,7 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, 
                     ies::pdr_id(up_id),
                     ies::precedence(u32::from(rule.precedence)),
                     Ie::grouped(t::PDI, pdi),
-                    ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+                    n3_removal(),
                     ies::far_id(1),
                     ies::urr_id(1),
                     ies::qer_id(1),
@@ -459,7 +522,7 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, 
 pub async fn update_flows(
     n4: &N4,
     upf_seid: u64,
-    upf_n3: (Ipv4Addr, u32),
+    upf_n3: Tunnel,
     ue: UeAddresses,
     dnn: &str,
     old: &SessionQos,
@@ -495,11 +558,7 @@ pub async fn update_flows(
         n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), remove)
             .await?;
     }
-    let n3 = FTeid::Assigned {
-        teid: upf_n3.1,
-        ipv4: Some(upf_n3.0),
-        ipv6: None,
-    };
+    let n3 = upf_n3.f_teid();
     // Against what is left at the UPF: `old` without what was removed.
     let mut kept = old.clone();
     kept.retain_unchanged(new);
@@ -518,46 +577,44 @@ fn established(response: &Message) -> Result<Established, N4Error> {
     Ok(Established {
         upf_seid,
         upf_n3: created_f_teid(response, 1)?,
-        upf_cp: created_f_teid(response, u64::from(CP_PDR)).ok(),
+        upf_cp: created_f_teid(response, u64::from(CP_PDR))
+            .ok()
+            .and_then(|t| Some((t.ipv4?, t.teid))),
     })
 }
 
-/// The IPv4 F-TEID the UPF chose for a PDR, from its Created PDR.
-fn created_f_teid(response: &Message, pdr_id: u64) -> Result<(Ipv4Addr, u32), N4Error> {
+/// The F-TEID the UPF chose for a PDR, from its Created PDR.
+fn created_f_teid(response: &Message, pdr_id: u64) -> Result<Tunnel, N4Error> {
     let missing = |what| N4Error::Pfcp(corus_pfcp::Error::Missing(what));
     let created = response
         .all(t::CREATED_PDR)
         .find(|pdr| pdr.child(t::PDR_ID).and_then(|i| ies::read_uint(i).ok()) == Some(pdr_id))
         .ok_or(missing("Created PDR"))?;
     match FTeid::from_ie(created.child(t::F_TEID).ok_or(missing("F-TEID"))?)? {
-        FTeid::Assigned {
-            teid,
-            ipv4: Some(address),
-            ..
-        } => Ok((address, teid)),
-        _ => Err(missing("an assigned IPv4 F-TEID")),
+        FTeid::Assigned { teid, ipv4, ipv6 } if ipv4.is_some() || ipv6.is_some() => Ok(Tunnel { teid, ipv4, ipv6 }),
+        _ => Err(missing("an assigned F-TEID")),
     }
 }
 
 /// Forward downlink traffic to the gNB's tunnel (PFCP Session Modification).
-pub async fn forward_downlink(n4: &N4, upf_seid: u64, gnb: (Ipv4Addr, u32)) -> Result<(), N4Error> {
+pub async fn forward_downlink(n4: &N4, upf_seid: u64, gnb: Tunnel) -> Result<(), N4Error> {
     update_downlink(n4, upf_seid, gnb, false).await
 }
 
 /// Move the downlink to another gNB's tunnel, as at the end of a handover:
 /// the UPF sends an End Marker down the old one (SNDEM, TS 23.502
 /// §4.9.1.2.2, TS 29.244 §5.2.2.2.1A).
-pub async fn switch_downlink(n4: &N4, upf_seid: u64, gnb: (Ipv4Addr, u32)) -> Result<(), N4Error> {
+pub async fn switch_downlink(n4: &N4, upf_seid: u64, gnb: Tunnel) -> Result<(), N4Error> {
     update_downlink(n4, upf_seid, gnb, true).await
 }
 
 /// PFCPSMReq-Flags (TS 29.244 §8.2.59): SNDEM.
 const SNDEM: u8 = 0x02;
 
-async fn update_downlink(n4: &N4, upf_seid: u64, gnb: (Ipv4Addr, u32), end_marker: bool) -> Result<(), N4Error> {
+async fn update_downlink(n4: &N4, upf_seid: u64, gnb: Tunnel, end_marker: bool) -> Result<(), N4Error> {
     let mut parameters = vec![
         ies::destination_interface(interface::ACCESS),
-        OuterHeaderCreation::v4(gnb.1, gnb.0).to_ie(),
+        gnb.outer_header().to_ie(),
     ];
     if end_marker {
         parameters.push(Ie::new(t::PFCPSMREQ_FLAGS, vec![SNDEM]));
@@ -601,7 +658,7 @@ const FORWARDING_FAR: u32 = 3;
 /// 3 receives the source gNB's forwarded downlink on an N3 F-TEID the UPF
 /// chooses, and FAR 3 sends it to the target gNB's forwarding tunnel.
 /// Returns that F-TEID, for the source.
-pub async fn create_forwarding(n4: &N4, upf_seid: u64, target: (Ipv4Addr, u32)) -> Result<(Ipv4Addr, u32), N4Error> {
+pub async fn create_forwarding(n4: &N4, upf_seid: u64, target: Tunnel) -> Result<Tunnel, N4Error> {
     let pdr = Ie::grouped(
         t::CREATE_PDR,
         vec![
@@ -609,17 +666,9 @@ pub async fn create_forwarding(n4: &N4, upf_seid: u64, target: (Ipv4Addr, u32)) 
             ies::precedence(255),
             Ie::grouped(
                 t::PDI,
-                vec![
-                    ies::source_interface(interface::ACCESS),
-                    FTeid::Choose {
-                        ipv4: true,
-                        ipv6: false,
-                        choose_id: None,
-                    }
-                    .to_ie(),
-                ],
+                vec![ies::source_interface(interface::ACCESS), choose_n3(None).to_ie()],
             ),
-            ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+            n3_removal(),
             ies::far_id(FORWARDING_FAR),
         ],
     );
@@ -632,7 +681,7 @@ pub async fn create_forwarding(n4: &N4, upf_seid: u64, target: (Ipv4Addr, u32)) 
                 t::FORWARDING_PARAMETERS,
                 vec![
                     ies::destination_interface(interface::ACCESS),
-                    OuterHeaderCreation::v4(target.1, target.0).to_ie(),
+                    target.outer_header().to_ie(),
                 ],
             ),
         ],

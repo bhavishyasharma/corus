@@ -1,7 +1,7 @@
 //! Create one PFCP session on a UPF, as the SMF would, for testing its
 //! datapath (lab/upf-datapath.sh):
 //!
-//!     pfcp-session <upf N4 address> <UE IPv4> <gNB IPv4> <gNB TEID>
+//!     pfcp-session <upf N4 address> <UE IPv4> <gNB IPv4 or IPv6> <gNB TEID>
 //!         [<target gNB IPv4> <target forwarding TEID> <target TEID> <trigger file>]
 //!
 //! Prints the uplink TEID the UPF chose, then keeps the session until killed.
@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
             Some((target.parse()?, teid(forwarding)?, teid(target_teid)?, trigger.clone())),
         ),
         _ => anyhow::bail!(
-            "usage: pfcp-session <upf N4 address> <UE IPv4> <gNB IPv4> <gNB TEID> \
+            "usage: pfcp-session <upf N4 address> <UE IPv4> <gNB IPv4 or IPv6> <gNB TEID> \
              [<target gNB IPv4> <target forwarding TEID> <target TEID> <trigger file>]"
         ),
     };
@@ -76,15 +76,19 @@ async fn main() -> anyhow::Result<()> {
     };
     let established = session::establish(&n4, 1, Some(ue.parse()?), "internet", rules).await?;
     let seid = established.upf_seid;
-    session::forward_downlink(&n4, seid, (gnb.parse()?, gnb_teid)).await?;
-    println!("{:#x}", established.upf_n3.1);
+    let gnb = match gnb.parse()? {
+        std::net::IpAddr::V4(a) => session::Tunnel::v4(a, gnb_teid),
+        std::net::IpAddr::V6(a) => session::Tunnel::v6(a, gnb_teid),
+    };
+    session::forward_downlink(&n4, seid, gnb).await?;
+    println!("{:#x}", established.upf_n3.teid);
     if let Some((target, forwarding, target_teid, trigger)) = target {
-        let (_, relay) = session::create_forwarding(&n4, seid, (target, forwarding)).await?;
-        println!("{relay:#x}");
+        let relay = session::create_forwarding(&n4, seid, session::Tunnel::v4(target, forwarding)).await?;
+        println!("{:#x}", relay.teid);
         while !std::path::Path::new(&trigger).exists() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        session::switch_downlink(&n4, seid, (target, target_teid)).await?;
+        session::switch_downlink(&n4, seid, session::Tunnel::v4(target, target_teid)).await?;
         println!("switched");
     }
     std::future::pending::<()>().await;

@@ -2,12 +2,11 @@
 //! session resource transfers that travel through the AMF as N2 SM
 //! information.
 
-use std::net::Ipv4Addr;
-
 use bitvec::prelude::*;
 use corus_ngap::*;
 
 use crate::gsm::DEFAULT_QFI;
+use crate::session::Tunnel;
 
 /// N2 SM information types (TS 29.502 §6.1.6.3.6).
 pub mod info_type {
@@ -23,10 +22,19 @@ pub mod info_type {
     pub const PDU_RES_MOD_RSP: &str = "PDU_RES_MOD_RSP";
 }
 
-fn gtp_tunnel(address: Ipv4Addr, teid: u32) -> UPTransportLayerInformation {
+/// A GTP tunnel: its Transport Layer Address the IPv4 address (32 bits),
+/// the IPv6 one (128) or both, IPv4 first (160; TS 38.414 §5.1).
+fn gtp_tunnel(tunnel: Tunnel) -> UPTransportLayerInformation {
+    let mut address = Vec::with_capacity(20);
+    if let Some(a) = tunnel.ipv4 {
+        address.extend_from_slice(&a.octets());
+    }
+    if let Some(a) = tunnel.ipv6 {
+        address.extend_from_slice(&a.octets());
+    }
     UPTransportLayerInformation::GTPTunnel(GTPTunnel {
-        transport_layer_address: TransportLayerAddress(BitVec::from_slice(&address.octets())),
-        gtp_teid: GTP_TEID(teid.to_be_bytes().to_vec()),
+        transport_layer_address: TransportLayerAddress(BitVec::from_vec(address)),
+        gtp_teid: GTP_TEID(tunnel.teid.to_be_bytes().to_vec()),
         ie_extensions: None,
     })
 }
@@ -140,8 +148,7 @@ pub fn modify_request_transfer(
 /// PDU Session Resource Setup Request Transfer (TS 38.413 §9.3.4.1): the
 /// UPF's N3 tunnel, the session type and AMBR, and the default QoS flow.
 pub fn setup_request_transfer(
-    upf: Ipv4Addr,
-    teid: u32,
+    upf: Tunnel,
     (ambr_ul_bps, ambr_dl_bps): (u64, u64),
     five_qi: u8,
     arp_priority: u8,
@@ -185,7 +192,7 @@ pub fn setup_request_transfer(
             entry(
                 ID_UL_NGU_UP_TNL_INFORMATION,
                 Criticality::REJECT,
-                V::Id_UL_NGU_UP_TNLInformation(gtp_tunnel(upf, teid)),
+                V::Id_UL_NGU_UP_TNLInformation(gtp_tunnel(upf)),
             ),
             entry(
                 ID_PDU_SESSION_TYPE,
@@ -204,14 +211,14 @@ pub fn setup_request_transfer(
 
 /// The gNB's N3 tunnel from a PDU Session Resource Setup Response Transfer
 /// (TS 38.413 §9.3.4.2).
-pub fn setup_response_tunnel(octets: &[u8]) -> Option<(Ipv4Addr, u32)> {
+pub fn setup_response_tunnel(octets: &[u8]) -> Option<Tunnel> {
     let transfer: PDUSessionResourceSetupResponseTransfer = decode_value(octets).ok()?;
     tunnel(transfer.dl_qos_flow_per_tnl_information.up_transport_layer_information)
 }
 
 /// The target gNB's N3 tunnel from a Path Switch Request Transfer (TS
 /// 38.413 §9.3.4.8).
-pub fn path_switch_tunnel(octets: &[u8]) -> Option<(Ipv4Addr, u32)> {
+pub fn path_switch_tunnel(octets: &[u8]) -> Option<Tunnel> {
     let transfer: PathSwitchRequestTransfer = decode_value(octets).ok()?;
     tunnel(transfer.dl_ngu_up_tnl_information)
 }
@@ -230,10 +237,10 @@ pub fn direct_forwarding(octets: &[u8]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admitted {
     /// Its N3 tunnel for the session.
-    pub tunnel: (Ipv4Addr, u32),
+    pub tunnel: Tunnel,
     /// Its tunnel for data forwarded from the source, and the QoS flows it
     /// accepts forwarded data for.
-    pub forwarding: Option<((Ipv4Addr, u32), Vec<u8>)>,
+    pub forwarding: Option<(Tunnel, Vec<u8>)>,
 }
 
 pub fn handover_acknowledge(octets: &[u8]) -> Option<Admitted> {
@@ -258,9 +265,9 @@ pub fn handover_acknowledge(octets: &[u8]) -> Option<Admitted> {
 
 /// Path Switch Request Acknowledge Transfer (TS 38.413 §9.3.4.9): the
 /// UPF's N3 tunnel, unchanged.
-pub fn path_switch_acknowledge_transfer(upf: Ipv4Addr, teid: u32) -> Vec<u8> {
+pub fn path_switch_acknowledge_transfer(upf: Tunnel) -> Vec<u8> {
     let transfer = PathSwitchRequestAcknowledgeTransfer {
-        ul_ngu_up_tnl_information: Some(gtp_tunnel(upf, teid)),
+        ul_ngu_up_tnl_information: Some(gtp_tunnel(upf)),
         security_indication: None,
         ie_extensions: None,
     };
@@ -269,10 +276,10 @@ pub fn path_switch_acknowledge_transfer(upf: Ipv4Addr, teid: u32) -> Vec<u8> {
 
 /// Handover Command Transfer (TS 38.413 §9.3.4.10): where the source
 /// forwards downlink data, and for which QoS flows; or no data forwarding.
-pub fn handover_command_transfer(forwarding: Option<((Ipv4Addr, u32), &[u8])>) -> Vec<u8> {
+pub fn handover_command_transfer(forwarding: Option<(Tunnel, &[u8])>) -> Vec<u8> {
     let (tunnel, flows) = match forwarding {
-        Some(((address, teid), flows)) => (
-            Some(gtp_tunnel(address, teid)),
+        Some((tunnel, flows)) => (
+            Some(gtp_tunnel(tunnel)),
             Some(QosFlowToBeForwardedList(
                 flows
                     .iter()
@@ -294,14 +301,26 @@ pub fn handover_command_transfer(forwarding: Option<((Ipv4Addr, u32), &[u8])>) -
     encode_value(&transfer).expect("the transfer encodes")
 }
 
-fn tunnel(information: UPTransportLayerInformation) -> Option<(Ipv4Addr, u32)> {
+fn tunnel(information: UPTransportLayerInformation) -> Option<Tunnel> {
     let UPTransportLayerInformation::GTPTunnel(tunnel) = information else {
         return None;
     };
+    let bits = tunnel.transport_layer_address.0.len();
     let address = tunnel.transport_layer_address.0.into_vec();
-    let address: [u8; 4] = address.get(..4)?.try_into().ok()?;
+    let v4 = |o: &[u8]| <[u8; 4]>::try_from(o).ok().map(std::net::Ipv4Addr::from);
+    let v6 = |o: &[u8]| <[u8; 16]>::try_from(o).ok().map(std::net::Ipv6Addr::from);
+    let (ipv4, ipv6) = match bits {
+        32 => (v4(address.get(..4)?), None),
+        128 => (None, v6(address.get(..16)?)),
+        160 => (v4(address.get(..4)?), v6(address.get(4..20)?)),
+        _ => return None,
+    };
     let teid: [u8; 4] = tunnel.gtp_teid.0.as_slice().try_into().ok()?;
-    Some((Ipv4Addr::from(address), u32::from_be_bytes(teid)))
+    Some(Tunnel {
+        teid: u32::from_be_bytes(teid),
+        ipv4,
+        ipv6,
+    })
 }
 
 /// PDU Session Resource Release Command Transfer (TS 38.413 §9.3.4.12).
@@ -316,10 +335,42 @@ pub fn release_command_transfer() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// Transport Layer Addresses of 32, 128 and 160 bits (TS 38.414 §5.1).
+    #[test]
+    fn dual_stack_tunnels() {
+        let v4 = Ipv4Addr::new(10, 0, 0, 9);
+        let v6: Ipv6Addr = "2001:db8::9".parse().unwrap();
+        for t in [
+            Tunnel::v4(v4, 7),
+            Tunnel::v6(v6, 8),
+            Tunnel {
+                teid: 9,
+                ipv4: Some(v4),
+                ipv6: Some(v6),
+            },
+        ] {
+            let information = gtp_tunnel(t);
+            let UPTransportLayerInformation::GTPTunnel(g) = &information else {
+                panic!()
+            };
+            let bits = 32 * usize::from(t.ipv4.is_some()) + 128 * usize::from(t.ipv6.is_some());
+            assert_eq!(g.transport_layer_address.0.len(), bits);
+            assert_eq!(tunnel(information), Some(t));
+        }
+    }
 
     #[test]
     fn transfers_round_trip() {
-        let octets = setup_request_transfer(Ipv4Addr::new(10, 0, 0, 2), 0x1234, (1_000_000, 2_000_000), 9, 8, &[], 1);
+        let octets = setup_request_transfer(
+            Tunnel::v4(Ipv4Addr::new(10, 0, 0, 2), 0x1234),
+            (1_000_000, 2_000_000),
+            9,
+            8,
+            &[],
+            1,
+        );
         let transfer: PDUSessionResourceSetupRequestTransfer = decode_value(&octets).unwrap();
         use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
         let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) =
@@ -331,7 +382,7 @@ mod tests {
 
         let response = PDUSessionResourceSetupResponseTransfer {
             dl_qos_flow_per_tnl_information: QosFlowPerTNLInformation {
-                up_transport_layer_information: gtp_tunnel(Ipv4Addr::new(10, 0, 0, 9), 7),
+                up_transport_layer_information: gtp_tunnel(Tunnel::v4(Ipv4Addr::new(10, 0, 0, 9), 7)),
                 associated_qos_flow_list: AssociatedQosFlowList(vec![AssociatedQosFlowItem {
                     qos_flow_identifier: QosFlowIdentifier(1),
                     qos_flow_mapping_indication: None,
@@ -345,7 +396,10 @@ mod tests {
             ie_extensions: None,
         };
         let octets = encode_value(&response).unwrap();
-        assert_eq!(setup_response_tunnel(&octets), Some((Ipv4Addr::new(10, 0, 0, 9), 7)));
+        assert_eq!(
+            setup_response_tunnel(&octets),
+            Some(Tunnel::v4(Ipv4Addr::new(10, 0, 0, 9), 7))
+        );
         assert!(!release_command_transfer().is_empty());
 
         let octets = modify_request_transfer(10_000_000, 20_000_000, 8, 7, &[], &[2]);

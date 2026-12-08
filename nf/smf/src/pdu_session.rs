@@ -190,7 +190,7 @@ async fn create(
         amf_instance_id,
         local_seid,
         upf_seid: 0,
-        upf_n3: (std::net::Ipv4Addr::UNSPECIFIED, 0),
+        upf_n3: session::Tunnel::default(),
         upf_cp: None,
         gnb_n3: None,
         handover_target: None,
@@ -263,7 +263,7 @@ async fn create(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(reference.clone(), context.clone());
-    tracing::info!(%supi, psi, ue = ?ue_ipv4, ue_ipv6 = ?ue_ipv6, upf_teid = established.upf_n3.1, "PDU session created");
+    tracing::info!(%supi, psi, ue = ?ue_ipv4, ue_ipv6 = ?ue_ipv6, upf_n3 = %established.upf_n3, "PDU session created");
 
     // Accept to the UE, setup request to the gNB (after answering the AMF).
     let accept = gsm::establishment_accept(gsm::Accept {
@@ -396,7 +396,7 @@ async fn update(
                 {
                     c.gnb_n3 = Some(gnb);
                 }
-                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "user plane active");
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb, "user plane active");
                 // An IPv6 UE learns its prefix (ADR 0007).
                 smf.router_advertisement(&context).await;
                 // A policy change made while the user plane was down.
@@ -420,12 +420,12 @@ async fn update(
                     SbiError::new(Cause::MandatoryIeIncorrect, "no gNB tunnel in the path switch transfer")
                 })?;
                 smf.switch_downlink(&reference, &context, gnb).await?;
-                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "path switched");
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb, "path switched");
                 let body = json!({
                     "n2SmInfo": { "contentId": "n2SmInfo" },
                     "n2SmInfoType": info_type::PATH_SWITCH_REQ_ACK,
                 });
-                let transfer = n2::path_switch_acknowledge_transfer(context.upf_n3.0, context.upf_n3.1);
+                let transfer = n2::path_switch_acknowledge_transfer(context.upf_n3);
                 return Ok(Multipart::new(body, vec![Part::new("n2SmInfo", NGAP, transfer)]).into_response());
             }
             other => {
@@ -518,7 +518,7 @@ impl Smf {
         &self,
         reference: &str,
         context: &SmContext,
-        gnb: (std::net::Ipv4Addr, u32),
+        gnb: session::Tunnel,
     ) -> Result<(), SbiError> {
         session::switch_downlink(&self.n4, context.upf_seid, gnb)
             .await
@@ -727,9 +727,8 @@ impl Smf {
                 tracing::info!(
                     %supi,
                     psi,
-                    target = %target.0,
-                    target_teid = target.1,
-                    forwarding = ?forwarding.map(|(t, _)| t),
+                    target = %target,
+                    forwarding = ?forwarding.map(|(t, _)| t.to_string()),
                     "handover prepared"
                 );
                 let body = json!({
@@ -755,7 +754,7 @@ impl Smf {
                         smf.end_forwarding(&reference, seid).await;
                     });
                 }
-                tracing::info!(%supi, psi, gnb = %target.0, gnb_teid = target.1, "handover completed");
+                tracing::info!(%supi, psi, gnb = %target, "handover completed");
                 Ok(Multipart::new(json!({ "hoState": "COMPLETED" }), vec![]).into_response())
             }
             HoStateKnown::Cancelled => {
@@ -964,13 +963,15 @@ impl Smf {
     /// Indication the UPF reported; TS 23.527): its user plane is
     /// gone. The UPF buffers and notifies, so downlink data brings it back
     /// through the AMF ([`Smf::downlink_data`]).
-    pub async fn error_indication(self: &Arc<Self>, local_seid: u64, teid: u32, gnb: std::net::Ipv4Addr) {
+    pub async fn error_indication(self: &Arc<Self>, local_seid: u64, teid: u32, gnb: std::net::IpAddr) {
         let context = {
             let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(c) = contexts
-                .values_mut()
-                .find(|c| c.local_seid == local_seid && c.gnb_n3 == Some((gnb, teid)))
-            else {
+            let Some(c) = contexts.values_mut().find(|c| {
+                c.local_seid == local_seid
+                    && c.gnb_n3.is_some_and(|t| {
+                        t.teid == teid && (t.ipv4.map(Into::into) == Some(gnb) || t.ipv6.map(Into::into) == Some(gnb))
+                    })
+            }) else {
                 // Not the tunnel the downlink uses now: nothing to undo.
                 return;
             };

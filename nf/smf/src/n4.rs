@@ -46,7 +46,7 @@ pub enum Report {
     Usage(u64, ies::VolumeMeasurement, bool),
     /// The gNB has no tunnel for the session's downlink (a GTP-U Error
     /// Indication, TS 29.244 §5.2.2.3): its TEID and address.
-    ErrorIndication(u64, u32, std::net::Ipv4Addr),
+    ErrorIndication(u64, u32, std::net::IpAddr),
 }
 
 /// Report Type (TS 29.244 §8.2.21): DLDR, USAR and ERIR.
@@ -276,11 +276,11 @@ impl N4 {
                                 .flat_map(|r| r.all(t::F_TEID))
                                 .filter_map(|f| ies::FTeid::from_ie(f).ok());
                             for remote in remotes {
-                                if let ies::FTeid::Assigned {
-                                    teid, ipv4: Some(gnb), ..
-                                } = remote
-                                {
-                                    let _ = self.reports_tx.send(Report::ErrorIndication(local, teid, gnb));
+                                if let ies::FTeid::Assigned { teid, ipv4, ipv6 } = remote {
+                                    let gnb = ipv4.map(std::net::IpAddr::V4).or(ipv6.map(std::net::IpAddr::V6));
+                                    if let Some(gnb) = gnb {
+                                        let _ = self.reports_tx.send(Report::ErrorIndication(local, teid, gnb));
+                                    }
                                 }
                             }
                         }

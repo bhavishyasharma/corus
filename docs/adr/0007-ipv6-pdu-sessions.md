@@ -88,9 +88,12 @@ Decided 2026-12-08: dual-stack transport, all in XDP.
   table and the neighbour table, the latter over netlink) as it does IPv4
   ones; GTP-U signalling (echo, error indication, end marker) has an IPv6
   socket too.
-- The SMF asks for both families when the UPF has both, gives the gNB both
-  (NGAP Transport Layer Address of 160 bits, TS 38.414 §5.1) and sends
-  downlink to the address family the gNB gave.
+- The SMF asks for an N3 F-TEID of both families (CH with V4 and V6: the
+  UPF assigns those it has), with Outer Header Removal GTP-U/UDP/IP, and
+  gives the gNB what it got: an NGAP Transport Layer Address of 32, 128
+  or 160 bits (TS 38.414 §5.1). It passes the gNB's addresses on to the
+  UPF as they came, in an Outer Header Creation with one or both
+  families; the UPF sends in a family its N3 has, IPv4 first.
 
 In steps: 6c-1 PFCP, configuration, rule layouts, IPv6 decapsulation and
 the IPv6 GTP-U socket; 6c-2 IPv6 encapsulation with its checksum and IPv6
@@ -98,7 +101,9 @@ next hops; 6c-3 the SMF and NGAP, and the CI datapath test over an IPv6
 N3. XDP sums the T-PDU for the checksum with `bpf_csum_diff` (not
 GPL-only), 512 octets at a time loaded into a per-CPU buffer, up to 4 KiB;
 IPv6 next hops come from `/proc/net/ipv6_route` and an RTM_GETNEIGH dump,
-prompted by a GTP-U Echo Request as for IPv4.
+prompted by a GTP-U Echo Request as for IPv4. The CI datapath test
+(lab/upf-datapath.sh) runs a session whose gNB has only an IPv6 address
+and checks the UDP checksums of what the XDP program sends it.
 
 ## Consequences
 

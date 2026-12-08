@@ -18,6 +18,9 @@
 # forwarding to a target gNB (10.200.0.3): a G-PDU the gNB forwards to the
 # UPF's forwarding tunnel is relayed to the target's, and when the downlink
 # moves to the target the gNB gets an End Marker.
+# Last, N3 over IPv6: a second session (UE 10.45.0.3) whose gNB is
+# fd00:200::2; its echo replies come down an IPv6 tunnel the XDP program
+# builds, UDP checksum and all.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -27,6 +30,7 @@ RUN=$(mktemp -d)
 GNB_TEID=0x77
 FORWARDING_TEID=0x88
 TARGET_TEID=0x99
+GNB6_TEID=0x66
 
 cleanup() {
   status=$?
@@ -317,3 +321,72 @@ print(f"PASS: End Marker to the gNB, GTP-U TEID {teid:#x}")
 PY
 wait "$RS_LISTENER" || { cat "$RUN/rs.out"; echo "FAIL: no router solicitation reached the SMF"; exit 1; }
 cat "$RUN/rs.out" | tee -a "$RUN/test.out"
+
+# N3 over IPv6 (ADR 0007, 6c): a session whose gNB has only an IPv6
+# address, from another SMF Node ID (127.0.0.3).
+PFCP_SESSION_BIND=127.0.0.3:0 "$B/pfcp-session" 127.0.0.2:8805 10.45.0.3 fd00:200::2 $GNB6_TEID \
+  > "$RUN/pfcp-session6.out" 2>&1 &
+for _ in $(seq 150); do [ -s "$RUN/pfcp-session6.out" ] && break; sleep 0.1; done
+UL6_TEID=$(sed -n 1p "$RUN/pfcp-session6.out")
+echo "uplink TEID over IPv6 $UL6_TEID"
+ip netns exec ran python3 - "$UL6_TEID" "$GNB6_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, sys
+ul_teid, gnb_teid = int(sys.argv[1], 16), int(sys.argv[2], 16)
+UPF, GNB = "fd00:200::1", "fd00:200::2"
+
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+
+def ipv4(src, dst, proto, payload):
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 1, 0, 64, proto, 0,
+                    socket.inet_aton(src), socket.inet_aton(dst))
+    return h[:10] + struct.pack("!H", csum(h)) + h[12:] + payload
+
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.bind((GNB, 2152))
+s.settimeout(1)
+# The same datagrams with their UDP headers, to check the checksum: veth
+# marks what it delivers as checked, so the kernel would not.
+raw = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_UDP)
+raw.settimeout(1)
+
+# A short echo, and one whose T-PDU (1229 octets, odd) the XDP program
+# sums in two 512-octet chunks, whole words and a last octet.
+for size in (5, 1201):
+    icmp = struct.pack("!BBHHH", 8, 0, 0, 0x4321, size) + b"x" * size
+    icmp = icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:]
+    inner = ipv4("10.45.0.3", "10.201.0.2", 1, icmp)
+    gtp = struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner), ul_teid, 0, 0, 0x85) + bytes([1, 0x10, 1, 0]) + inner
+    got = None
+    for attempt in range(5):  # the first may go to neighbour discovery
+        s.sendto(gtp, (UPF, 2152))
+        try:
+            while True:
+                data, frm = s.recvfrom(4096)
+                if data[1] == 0xff:
+                    got = data
+                    break
+        except socket.timeout:
+            print(f"no echo reply over IPv6 for attempt {attempt + 1}")
+        if got:
+            break
+    assert got is not None, f"no {size}-octet echo reply came back over IPv6"
+    assert frm[0] == UPF, frm
+    flags, mtype, length, teid = struct.unpack("!BBHI", got[:8])
+    assert teid == gnb_teid, hex(teid)
+    assert got[11] == 0x85 and got[14] & 0x3f == 1, "PDU session container, QFI 1"
+    reply = got[16:]
+    assert len(reply) == 20 + 8 + size and reply[20] == 0, "an ICMP echo reply"
+    assert reply[24:28] == struct.pack("!HH", 0x4321, size), "the echo's identifier and sequence"
+    udp = None
+    while udp is None:
+        d, f = raw.recvfrom(4096)
+        if f[0] == UPF and d[8:] == got:
+            udp = d
+    pseudo = socket.inet_pton(socket.AF_INET6, UPF) + socket.inet_pton(socket.AF_INET6, GNB) + struct.pack("!I3xB", len(udp), 17)
+    assert udp[6:8] != b"\0\0" and csum(pseudo + udp) == 0, f"UDP checksum {udp[6:8].hex()}"
+    print(f"PASS: a {len(reply)}-octet echo reply over an IPv6 N3, GTP-U TEID {teid:#x}, UDP checksum {udp[6:8].hex()}")
+PY
