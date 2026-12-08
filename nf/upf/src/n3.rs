@@ -17,7 +17,7 @@
 //!   reassembled its fragments): the inner packet, for userspace to send
 //!   to N6.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -54,15 +54,15 @@ pub enum Received {
 pub struct N3 {
     /// The UPF's N3 address, the GTP-U Peer Address of its Error
     /// Indications.
-    address: Ipv4Addr,
+    address: IpAddr,
     /// Error Indications sent in the current second, and when it began.
     window: Mutex<(Instant, u32)>,
 }
 
 impl N3 {
-    pub fn new(address: Ipv4Addr) -> Self {
+    pub fn new(address: impl Into<IpAddr>) -> Self {
         N3 {
-            address,
+            address: address.into(),
             window: Mutex::new((Instant::now(), 0)),
         }
     }
@@ -81,7 +81,7 @@ impl N3 {
         let target = |rule: &DownlinkRule| {
             (
                 u32::from_be_bytes(rule.teid.to_ne_bytes()),
-                SocketAddr::from((Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes()), GTPU_PORT)),
+                SocketAddr::new(rule.far_end(), GTPU_PORT),
             )
         };
         if let Some(pdu) = corus_gtpu::parse_g_pdu(message) {
@@ -136,10 +136,7 @@ impl N3 {
         }
         match corus_gtpu::parse_signalling(message) {
             Some(Signalling::EchoRequest { sequence }) => Received::Send(corus_gtpu::echo_response(sequence), from),
-            Some(Signalling::ErrorIndication {
-                teid,
-                peer: IpAddr::V4(gnb),
-            }) => {
+            Some(Signalling::ErrorIndication { teid, peer: gnb }) => {
                 tracing::info!(%from, %gnb, teid, "error indication from a gNB");
                 Received::Event(Event::ErrorIndication { teid, gnb })
             }
@@ -172,6 +169,7 @@ impl N3 {
 mod tests {
     use super::*;
     use corus_upf_common::ACTION_FORWARD;
+    use std::net::Ipv4Addr;
 
     const N3_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
     const GNB: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 2);
@@ -211,7 +209,10 @@ mod tests {
         let ei = corus_gtpu::error_indication(0x55, GNB, 2152);
         assert_eq!(
             n3.receive(&ei, gnb(GTPU_PORT), |_| None, |_| None),
-            Received::Event(Event::ErrorIndication { teid: 0x55, gnb: GNB })
+            Received::Event(Event::ErrorIndication {
+                teid: 0x55,
+                gnb: GNB.into()
+            })
         );
     }
 
@@ -260,15 +261,11 @@ mod tests {
         let rule = DownlinkRule {
             action: ACTION_FORWARD,
             qfi: 5,
-            flows: 0,
-            tos: 0,
             teid: be_key(0x99u32.to_be_bytes()),
             gnb_ipv4: be_key(target.octets()),
             n3_ipv4: be_key(N3_ADDRESS.octets()),
-            ifindex: 0,
-            dmac: [0; 6],
-            smac: [0; 6],
             session: 1,
+            ..Default::default()
         };
         let relay = |k| (k == be_key(0x10u32.to_be_bytes())).then_some(rule);
         let to = SocketAddr::from((target, GTPU_PORT));

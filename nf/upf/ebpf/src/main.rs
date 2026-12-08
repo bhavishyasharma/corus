@@ -43,9 +43,9 @@ use aya_ebpf::programs::XdpContext;
 use core::ffi::c_void;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE,
-    BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTER_DOWNLINK, COUNTER_DROPPED,
-    COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LINK_LOCAL6, Policer,
-    ROUTE_CP, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, remote_v4,
+    BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, COUNTER_DOWNLINK,
+    COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT,
+    LINK_LOCAL6, Policer, ROUTE_CP, ROUTE_LOCAL, ROUTE_TUNNEL, UplinkRule, Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -374,23 +374,39 @@ pub fn upf_n3(ctx: XdpContext) -> u32 {
 }
 
 fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
-    if be16(ctx, 12)? != ETH_P_IPV4 || byte(ctx, ETH)? != 0x45 || byte(ctx, ETH + 9)? != IPPROTO_UDP {
-        return Ok(XDP_PASS);
-    }
-    if be16(ctx, ETH + IPV4 + 2)? != GTPU_PORT {
+    // G-PDUs over IPv4 without options, or over IPv6 with UDP right after
+    // the fixed header (extension headers, fragments among them, are for
+    // the kernel and userspace).
+    let outer6 = match be16(ctx, 12)? {
+        ETH_P_IPV4 if byte(ctx, ETH)? == 0x45 && byte(ctx, ETH + 9)? == IPPROTO_UDP => false,
+        ETH_P_IPV6 if byte(ctx, ETH)? >> 4 == 6 && byte(ctx, ETH + 6)? == IPPROTO_UDP => true,
+        _ => return Ok(XDP_PASS),
+    };
+    let outer = if outer6 { IPV6 } else { IPV4 };
+    if be16(ctx, ETH + outer + 2)? != GTPU_PORT {
         return Ok(XDP_PASS);
     }
     // Not to this UPF's N3 address: not its traffic.
-    let n3 = config(CONFIG_N3_ADDRESS);
-    if n3 != 0 && raw32(ctx, ETH + 16)? != n3 {
-        return Ok(XDP_PASS);
+    if outer6 {
+        let mut i = 0;
+        while i < 4 {
+            if raw32(ctx, ETH + 24 + 4 * i as usize)? != config(CONFIG_N3_ADDRESS6 + i) {
+                return Ok(XDP_PASS);
+            }
+            i += 1;
+        }
+    } else {
+        let n3 = config(CONFIG_N3_ADDRESS);
+        if n3 != 0 && raw32(ctx, ETH + 16)? != n3 {
+            return Ok(XDP_PASS);
+        }
+        // A fragment (more fragments, or an offset): the kernel reassembles
+        // the G-PDU and userspace forwards it.
+        if be16(ctx, ETH + 6)? & 0x3fff != 0 {
+            return Ok(XDP_PASS);
+        }
     }
-    // A fragment (more fragments, or an offset): the kernel reassembles
-    // the G-PDU and userspace forwards it.
-    if be16(ctx, ETH + 6)? & 0x3fff != 0 {
-        return Ok(XDP_PASS);
-    }
-    let gtp = ETH + IPV4 + UDP;
+    let gtp = ETH + outer + UDP;
     let flags = byte(ctx, gtp)?;
     if flags >> 5 != 1 || byte(ctx, gtp + 1)? != G_PDU {
         // GTP-U signalling (echo, error indication) is for userspace.
@@ -421,19 +437,29 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(XDP_DROP);
     }
     let rule = *rule;
-    // The inner packet's length, from the outer IPv4 header's.
-    let inner_len = (be16(ctx, ETH + 2)? as usize).saturating_sub(IPV4 + UDP + header);
-    // Into a tunnel, but too long for N3 once encapsulated anew: userspace
-    // relays it, and the kernel fragments the outer packet.
+    // The inner packet's length, from the outer IP header's.
+    let inner_len = if outer6 {
+        (be16(ctx, ETH + 4)? as usize).saturating_sub(UDP + header)
+    } else {
+        (be16(ctx, ETH + 2)? as usize).saturating_sub(IPV4 + UDP + header)
+    };
+    // Into a tunnel, but too long for N3 once encapsulated anew, or over
+    // IPv6 (for now): userspace relays it, and the kernel fragments the
+    // outer packet.
     let mtu = config(CONFIG_N3_MTU) as usize;
-    if rule.action == ACTION_TUNNEL && mtu != 0 && OUTER + inner_len > mtu {
-        return Ok(XDP_PASS);
+    if rule.action == ACTION_TUNNEL {
+        if mtu != 0 && OUTER + inner_len > mtu {
+            return Ok(XDP_PASS);
+        }
+        if unsafe { TUNNELS.get(&teid) }.is_some_and(|t| t.outer6 != 0) {
+            return Ok(XDP_PASS);
+        }
     }
 
-    // Keep the Ethernet header, drop the outer IPv4/UDP/GTP-U ones; then the
+    // Keep the Ethernet header, drop the outer IP/UDP/GTP-U ones; then the
     // inner packet starts at a fixed offset.
     let eth: [u8; ETH] = unsafe { ptr::read_unaligned(at::<[u8; ETH]>(ctx, 0)?) };
-    if unsafe { bpf_xdp_adjust_head(ctx.ctx, (IPV4 + UDP + header) as i32) } != 0 {
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, (outer + UDP + header) as i32) } != 0 {
         return Err(());
     }
     unsafe { ptr::write_unaligned(at::<[u8; ETH]>(ctx, 0)?, eth) };
@@ -586,7 +612,7 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
         buffer(ctx, rule.session, inner_len, 0);
         return Ok(XDP_DROP);
     }
-    if rule.action != ACTION_FORWARD || rule.ifindex == 0 {
+    if rule.action != ACTION_FORWARD || (rule.ifindex == 0 && rule.outer6 == 0) {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
@@ -604,6 +630,13 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     // fragments the outer packet.
     let mtu = config(CONFIG_N3_MTU) as usize;
     if mtu != 0 && OUTER + inner_len > mtu {
+        buffer(ctx, rule.session, inner_len, 0);
+        return Ok(XDP_DROP);
+    }
+    // A tunnel over IPv6: userspace encapsulates, for now (ADR 0007, 6c).
+    if rule.outer6 != 0 {
+        count(COUNTER_DOWNLINK);
+        add_usage(rule.session, qfi, inner_len as u64, false);
         buffer(ctx, rule.session, inner_len, 0);
         return Ok(XDP_DROP);
     }

@@ -274,7 +274,7 @@ pub async fn establish(
                     t::FORWARDING_PARAMETERS,
                     vec![
                         ies::destination_interface(interface::CP_FUNCTION),
-                        OuterHeaderCreation { teid, ipv4: smf }.to_ie(),
+                        OuterHeaderCreation::v4(teid, smf).to_ie(),
                     ],
                 ),
             ],
@@ -557,11 +557,7 @@ const SNDEM: u8 = 0x02;
 async fn update_downlink(n4: &N4, upf_seid: u64, gnb: (Ipv4Addr, u32), end_marker: bool) -> Result<(), N4Error> {
     let mut parameters = vec![
         ies::destination_interface(interface::ACCESS),
-        OuterHeaderCreation {
-            teid: gnb.1,
-            ipv4: gnb.0,
-        }
-        .to_ie(),
+        OuterHeaderCreation::v4(gnb.1, gnb.0).to_ie(),
     ];
     if end_marker {
         parameters.push(Ie::new(t::PFCPSMREQ_FLAGS, vec![SNDEM]));
@@ -636,11 +632,7 @@ pub async fn create_forwarding(n4: &N4, upf_seid: u64, target: (Ipv4Addr, u32)) 
                 t::FORWARDING_PARAMETERS,
                 vec![
                     ies::destination_interface(interface::ACCESS),
-                    OuterHeaderCreation {
-                        teid: target.1,
-                        ipv4: target.0,
-                    }
-                    .to_ie(),
+                    OuterHeaderCreation::v4(target.1, target.0).to_ie(),
                 ],
             ),
         ],

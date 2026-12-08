@@ -50,6 +50,7 @@ pub fn datapath(config: &Config) -> anyhow::Result<Arc<dyn Datapath>> {
             object,
             &config.n3.interface,
             config.n3.address,
+            config.n3.address6,
             config.n4.address.or(match config.n4.bind.ip() {
                 IpAddr::V4(a) if !a.is_unspecified() => Some(a),
                 _ => None,
@@ -105,6 +106,7 @@ where
     let networks = config.n6_networks.iter().map(|n| n.network_instances.clone()).collect();
     let sessions = Arc::new(
         Sessions::new(node_id.clone(), config.n3.address, datapath)
+            .with_n3_ipv6(config.n3.address6)
             .with_networks(networks, routing)
             .with_pools(config.ue_pools.clone()),
     );

@@ -79,10 +79,24 @@ impl Function for Upf {
         // Interfaces matter only to a datapath that forwards packets.
         let forwarding = !matches!(deployment.datapath, DatapathConfig::None);
         let n4 = host::endpoint(ctx.function, "EP_N4")?.ok_or_else(|| MnsError::validation("an EP_N4 is needed"))?;
-        let n3 = host::endpoint(ctx.function, "EP_N3")?.ok_or_else(|| MnsError::validation("an EP_N3 is needed"))?;
+        // N3: an EP_N3 with an IPv4 address, and for a dual-stack N3 one
+        // with an IPv6 address too (ADR 0007).
+        let n3s = host::endpoints(ctx.function, "EP_N3")?;
+        if n3s.is_empty() {
+            return Err(MnsError::validation("an EP_N3 is needed"));
+        }
+        let n3 = n3s
+            .iter()
+            .map(|(_, a, _)| *a)
+            .find(SocketAddr::is_ipv4)
+            .ok_or_else(|| bad("EP_N3", "an IPv4 address is needed (IPv6 beside it, in a second EP_N3)"))?;
         let IpAddr::V4(n3_address) = n3.ip() else {
-            return Err(bad("EP_N3", "this UPF has IPv4 N3 only"));
+            unreachable!("IPv4")
         };
+        let n3_address6 = n3s.iter().find_map(|(_, a, _)| match a.ip() {
+            IpAddr::V6(a) => Some(a),
+            IpAddr::V4(_) => None,
+        });
         let n3_interface = match vs.n3_interface.or_else(|| interface_with(n3.ip())) {
             Some(i) => i,
             None if forwarding => {
@@ -162,6 +176,7 @@ impl Function for Upf {
             },
             n3: N3Config {
                 address: n3_address,
+                address6: n3_address6,
                 interface: n3_interface,
             },
             n6: N6Config {

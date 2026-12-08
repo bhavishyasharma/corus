@@ -22,9 +22,9 @@ use aya::programs::{Xdp, XdpMode};
 use tokio::sync::mpsc;
 
 use corus_upf_common::{
-    BUFFER_MAP, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_MTU, COUNTERS_MAP,
-    DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue,
-    GTPU_PORT, N3_PROGRAM, N6_PROGRAM, POLICER_MAP, Policer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP,
+    BUFFER_MAP, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
+    COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey,
+    FlowValue, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, POLICER_MAP, Policer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP,
     UplinkRule, Usage, be_key,
 };
 
@@ -63,6 +63,8 @@ pub struct Ebpf {
     /// For sending buffered packets to gNBs, from the N3 address; it also
     /// receives the GTP-U messages the program passes up ([`crate::n3`]).
     gtpu: UdpSocket,
+    /// The same on the N3 IPv6 address, if N3 is dual-stack (ADR 0007).
+    gtpu6: Option<UdpSocket>,
     /// Indirect data forwarding: the target tunnel by TEID key.
     relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
 }
@@ -80,6 +82,7 @@ impl Ebpf {
         object: &Path,
         n3: &str,
         n3_address: Ipv4Addr,
+        n3_address6: Option<std::net::Ipv6Addr>,
         n4_address: Option<Ipv4Addr>,
         n6_interfaces: &[String],
         skb_mode: bool,
@@ -131,6 +134,12 @@ impl Ebpf {
         let mtu: u32 = sysfs(n3, "mtu")?.trim().parse().context("N3 interface MTU")?;
         config.set(CONFIG_N3_ADDRESS, &be_key(n3_address.octets()), 0)?;
         config.set(CONFIG_N3_MTU, &mtu, 0)?;
+        if let Some(a) = n3_address6 {
+            for (i, word) in a.octets().chunks(4).enumerate() {
+                let word = u32::from_ne_bytes(word.try_into().expect("4"));
+                config.set(CONFIG_N3_ADDRESS6 + i as u32, &word, 0)?;
+            }
+        }
         let flow_policers = Mutex::new(HashMap::try_from(map(FLOW_POLICER_MAP)?)?);
         let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
         let (events_tx, events) = mpsc::unbounded_channel();
@@ -143,6 +152,10 @@ impl Ebpf {
         let gtpu = UdpSocket::bind((n3_address, GTPU_PORT))
             .or_else(|_| UdpSocket::bind((n3_address, 0)))
             .context("binding the GTP-U socket on N3")?;
+        let gtpu6 = n3_address6
+            .map(|a| UdpSocket::bind((a, GTPU_PORT)).context("binding the IPv6 GTP-U socket on N3"))
+            .transpose()?;
+        let relay6 = || gtpu6.as_ref().map(UdpSocket::try_clone).transpose();
         let unresolved = Arc::new(Mutex::new(StdHashMap::new()));
         spawn_resolver(
             n3.clone(),
@@ -169,7 +182,20 @@ impl Ebpf {
             spawn_n3(
                 n4,
                 gtpu.try_clone().context("cloning the GTP-U socket")?,
+                relay6()?,
                 N3::new(n3_address),
+                relays.clone(),
+                uplink.clone(),
+                None,
+                events_tx.clone(),
+            );
+        }
+        if let (Some(socket), Some(a)) = (gtpu6.as_ref(), n3_address6) {
+            spawn_n3(
+                socket.try_clone()?,
+                gtpu.try_clone().context("cloning the GTP-U socket")?,
+                relay6()?,
+                N3::new(a),
                 relays.clone(),
                 uplink.clone(),
                 None,
@@ -179,6 +205,7 @@ impl Ebpf {
         spawn_n3(
             gtpu.try_clone().context("cloning the GTP-U socket")?,
             gtpu.try_clone().context("cloning the GTP-U socket")?,
+            relay6()?,
             N3::new(n3_address),
             relays.clone(),
             uplink.clone(),
@@ -202,6 +229,7 @@ impl Ebpf {
             downlink6,
             events: Mutex::new(Some(events)),
             gtpu,
+            gtpu6,
             relays,
         })
     }
@@ -238,12 +266,24 @@ fn spawn_buffered(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>) 
 }
 
 impl Ebpf {
+    /// The GTP-U socket for a peer at `ip`: the N3 address of its family.
+    fn socket_for(&self, ip: std::net::IpAddr) -> anyhow::Result<&UdpSocket> {
+        match ip {
+            std::net::IpAddr::V4(_) => Ok(&self.gtpu),
+            std::net::IpAddr::V6(_) => self.gtpu6.as_ref().context("no IPv6 N3 address"),
+        }
+    }
+
     /// `rule` with its next hop on N3 (interface and MAC addresses), or,
     /// until the far end's is resolved, none: the program drops meanwhile
     /// and the resolver fills it in (`key`: which map, and the key there).
     fn with_next_hop(&self, key: RuleKey, mut rule: DownlinkRule) -> DownlinkRule {
         // A newer rule replaces one still waiting for its next hop.
         lock(&self.unresolved).remove(&key);
+        // Over IPv6, userspace sends for now (ADR 0007, 6c): no next hop.
+        if rule.outer6 != 0 {
+            return rule;
+        }
         rule.ifindex = self.n3.ifindex;
         rule.smac = self.n3.mac;
         let far = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
@@ -362,9 +402,9 @@ impl Datapath for Ebpf {
 
     fn send_downlink(&self, rule: &DownlinkRule, packet: &[u8]) -> anyhow::Result<()> {
         let teid = u32::from_be_bytes(rule.teid.to_ne_bytes());
-        let gnb = Ipv4Addr::from(rule.gnb_ipv4.to_ne_bytes());
+        let gnb = rule.far_end();
         let pdu = corus_gtpu::downlink_g_pdu(teid, rule.qfi, packet);
-        self.gtpu.send_to(&pdu, (gnb, GTPU_PORT))?;
+        self.socket_for(gnb)?.send_to(&pdu, (gnb, GTPU_PORT))?;
         Ok(())
     }
 
@@ -387,12 +427,13 @@ impl Datapath for Ebpf {
     }
 
     fn send_g_pdu(&self, octets: &[u8], to: std::net::SocketAddr) -> anyhow::Result<()> {
-        self.gtpu.send_to(octets, to)?;
+        self.socket_for(to.ip())?.send_to(octets, to)?;
         Ok(())
     }
 
-    fn send_end_marker(&self, teid: u32, gnb: Ipv4Addr) -> anyhow::Result<()> {
-        self.gtpu.send_to(&corus_gtpu::end_marker(teid), (gnb, GTPU_PORT))?;
+    fn send_end_marker(&self, teid: u32, gnb: std::net::IpAddr) -> anyhow::Result<()> {
+        self.socket_for(gnb)?
+            .send_to(&corus_gtpu::end_marker(teid), (gnb, GTPU_PORT))?;
         Ok(())
     }
 
@@ -415,6 +456,7 @@ impl Datapath for Ebpf {
 fn spawn_n3(
     socket: UdpSocket,
     relay_socket: UdpSocket,
+    relay_socket6: Option<UdpSocket>,
     n3: N3,
     relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
     uplink: Arc<Mutex<HashMap<MapData, u32, [u8; UplinkRule::SIZE]>>>,
@@ -432,7 +474,12 @@ fn spawn_n3(
                     }
                 }
                 Received::Relay(octets, to) => {
-                    if let Err(e) = relay_socket.send_to(&octets, to) {
+                    let relay = match (to.is_ipv6(), relay_socket6.as_ref()) {
+                        (true, Some(s)) => s,
+                        (true, None) => continue,
+                        (false, _) => &relay_socket,
+                    };
+                    if let Err(e) = relay.send_to(&octets, to) {
                         tracing::warn!(error = %e, %to, "relaying on N3 failed");
                     }
                 }

@@ -53,6 +53,8 @@ struct Pdr {
     teid: Option<u32>,
     /// Whether the UPF chose `teid` (CHOOSE), so frees it with the PDR.
     chosen: bool,
+    /// The addresses asked for with a TEID the UPF chose: IPv4, IPv6.
+    chosen_for: (bool, bool),
     ue_ipv4: Option<Ipv4Addr>,
     /// The UE's IPv6 /64 prefix (its first address), if any.
     ue_ipv6: Option<std::net::Ipv6Addr>,
@@ -82,6 +84,7 @@ struct Pdi {
     source_interface: u8,
     teid: Option<u32>,
     chosen: bool,
+    chosen_for: (bool, bool),
     ue_ipv4: Option<Ipv4Addr>,
     /// The UE's IPv6 /64 prefix (its first address), if any.
     ue_ipv6: Option<std::net::Ipv6Addr>,
@@ -158,11 +161,15 @@ fn read_tos(ie: &Ie) -> Result<u8, Reject> {
 const SNDEM: u8 = 0x02;
 const QAURR: u8 = 0x04;
 
+/// A PDR given a TEID the UPF chose: its id, the TEID, and the addresses
+/// asked for (IPv4, IPv6).
+type Chosen = (u16, u32, (bool, bool));
+
 /// What applying a Session Modification leaves to do.
 struct Modified {
     /// PDRs with F-TEIDs the UPF chose, created and updated.
-    chosen: Vec<(u16, u32)>,
-    updated: Vec<(u16, u32)>,
+    chosen: Vec<Chosen>,
+    updated: Vec<Chosen>,
     /// PDRs given UE addresses the UPF chose.
     ue_chosen: Vec<(u16, ies::UeIp)>,
     /// Tunnels the downlink left, for End Markers.
@@ -187,7 +194,7 @@ fn read_ohr(ie: &Ie) -> Result<Option<u8>, Reject> {
 /// §5.2.1): it removes GTP-U/UDP/IPv4 from what comes from Access, and
 /// removes nothing else. A PDR from Access whose FAR forwards to the core
 /// must say so (Outer Header Removal GTP-U/UDP/IPv4, or GTP-U/UDP/IP).
-fn check_headers(session: &Session) -> Result<(), Reject> {
+fn check_headers(session: &Session, ipv6: bool) -> Result<(), Reject> {
     use ies::outer_header_removal as ohr;
     let mut tunnels: HashMap<u32, OuterHeaderCreation> = HashMap::new();
     for (id, pdr) in &session.pdrs {
@@ -196,11 +203,16 @@ fn check_headers(session: &Session) -> Result<(), Reject> {
         let forwarding = far.is_some_and(|f| f.action & apply_action::FORW != 0);
         let to_core = forwarding && far.is_some_and(|f| f.destination != Some(interface::ACCESS));
         let tunnel = far.filter(|_| forwarding).and_then(|f| f.outer_header);
+        // A tunnel this UPF can send in: IPv6 only with an IPv6 N3.
+        if tunnel.is_some_and(|t| t.address(true, ipv6).is_none()) {
+            tracing::warn!(pdr = id, "a GTP-U/UDP/IPv6 tunnel needs an IPv6 N3 address");
+            return Err(failed);
+        }
         match (pdr.source_interface, pdr.outer_header_removal) {
             // G-PDUs on a TEID of this UPF, from a gNB or a PSA (N9).
             (
                 interface::ACCESS | interface::CORE | interface::CP_FUNCTION,
-                Some(ohr::GTPU_UDP_IPV4 | ohr::GTPU_UDP_IP),
+                Some(ohr::GTPU_UDP_IPV4 | ohr::GTPU_UDP_IPV6 | ohr::GTPU_UDP_IP),
             ) if pdr.teid.is_some() => {}
             (interface::ACCESS, None) if to_core && pdr.teid.is_some() && tunnel.is_none() => {
                 tracing::warn!(
@@ -548,6 +560,8 @@ impl From<corus_pfcp::Error> for Reject {
 pub struct Sessions {
     node_id: NodeId,
     n3: Ipv4Addr,
+    /// The N3 IPv6 address, if N3 is dual-stack (ADR 0007).
+    n3_v6: Option<std::net::Ipv6Addr>,
     datapath: Arc<dyn Datapath>,
     sessions: Mutex<HashMap<u64, Session>>,
     next_seid: AtomicU64,
@@ -580,6 +594,7 @@ impl Sessions {
             next_teid: AtomicU32::new(1),
             next_index: AtomicU32::new(1),
             teids: Mutex::default(),
+            n3_v6: None,
             networks: Vec::new(),
             routing: Arc::new(crate::networks::Recorded::default()),
             pools: Vec::new(),
@@ -633,6 +648,31 @@ impl Sessions {
                 self.install(session);
             }
         }
+    }
+
+    /// The N3 IPv6 address of a dual-stack N3 (ADR 0007): F-TEIDs the UPF
+    /// chooses may have it, and tunnels may be over IPv6.
+    pub fn with_n3_ipv6(mut self, address: Option<std::net::Ipv6Addr>) -> Self {
+        self.n3_v6 = address;
+        self
+    }
+
+    /// The tunnel fields of a downlink rule for `outer`: over IPv4 if the
+    /// far end has an IPv4 address, else over IPv6 (ADR 0007).
+    fn tunnel_rule(&self, outer: &OuterHeaderCreation, mut rule: DownlinkRule) -> DownlinkRule {
+        rule.teid = be_key(outer.teid.to_be_bytes());
+        rule.n3_ipv4 = be_key(self.n3.octets());
+        match outer.address(true, self.n3_v6.is_some()) {
+            Some(std::net::IpAddr::V4(a)) => rule.gnb_ipv4 = be_key(a.octets()),
+            Some(std::net::IpAddr::V6(a)) => {
+                rule.outer6 = 1;
+                rule.gnb_ipv6 = a.octets();
+                rule.n3_ipv6 = self.n3_v6.expect("checked").octets();
+            }
+            // check_headers rejects it.
+            None => {}
+        }
+        rule
     }
 
     /// Pools of UE addresses the UPF allocates from (UEIP, TS 29.244
@@ -902,14 +942,14 @@ impl Sessions {
             routed: None,
             ue_allocated: UeAllocated::default(),
         };
-        let mut chosen: Vec<(u16, u32)> = Vec::new();
+        let mut chosen: Vec<Chosen> = Vec::new();
         let mut ue_chosen = Vec::new();
         let mut choose_ids: HashMap<u8, u32> = HashMap::new();
         let result = (|| -> Result<(), Reject> {
             for ie in request.all(t::CREATE_PDR) {
                 let (id, pdr) = self.parse_pdr(ie, &mut choose_ids)?;
                 if pdr.chosen {
-                    chosen.push((id, pdr.teid.expect("chosen")));
+                    chosen.push((id, pdr.teid.expect("chosen"), pdr.chosen_for));
                 }
                 session.pdrs.insert(id, pdr);
             }
@@ -931,13 +971,13 @@ impl Sessions {
             // A FAR that asks to notify the CP function arms a report.
             session.report_armed = session.fars.values().any(|f| f.action & apply_action::NOCP != 0);
             ue_chosen = self.choose_ue_addresses(&mut session)?;
-            check_headers(&session)?;
+            check_headers(&session, self.n3_v6.is_some())?;
             derive_qos(&mut session);
             Ok(())
         })();
         if let Err(reject) = result {
             tracing::warn!(cause = reject.cause, offending = ?reject.offending, "PFCP session establishment rejected");
-            self.release_teids(chosen.iter().map(|(_, teid)| *teid));
+            self.release_teids(chosen.iter().map(|(_, teid, _)| *teid));
             self.release_ue(session.ue_allocated);
             let mut ies = vec![self.node_id.to_ie()];
             ies.extend(reject.ies());
@@ -982,18 +1022,18 @@ impl Sessions {
     /// addresses the UPF chose.
     /// F-TEIDs are on the N3 address, but those of PDRs from the CP
     /// function (`from_cp`), on the N4 one: the SMF sends there.
-    fn pdr_teids(&self, ty: u16, chosen: Vec<(u16, u32)>, ue: Vec<(u16, ies::UeIp)>, from_cp: &[u16]) -> Vec<Ie> {
+    fn pdr_teids(&self, ty: u16, chosen: Vec<Chosen>, ue: Vec<(u16, ies::UeIp)>, from_cp: &[u16]) -> Vec<Ie> {
         let n4 = match self.node_id {
             NodeId::Ipv4(a) => a,
             _ => self.n3,
         };
         let mut by_pdr: BTreeMap<u16, Vec<Ie>> = BTreeMap::new();
-        for (id, teid) in chosen {
+        for (id, teid, (v4, v6)) in chosen {
             by_pdr.entry(id).or_default().push(
                 FTeid::Assigned {
                     teid,
-                    ipv4: Some(if from_cp.contains(&id) { n4 } else { self.n3 }),
-                    ipv6: None,
+                    ipv4: v4.then_some(if from_cp.contains(&id) { n4 } else { self.n3 }),
+                    ipv6: self.n3_v6.filter(|_| v6),
                 }
                 .to_ie(),
             );
@@ -1071,8 +1111,11 @@ impl Sessions {
         self.track_usage(session);
         self.route_uplink(session);
         for old in applied.end_markers {
-            match self.datapath.send_end_marker(old.teid, old.ipv4) {
-                Ok(()) => tracing::info!(gnb = %old.ipv4, teid = old.teid, "end marker sent"),
+            let Some(gnb) = old.address(true, self.n3_v6.is_some()) else {
+                continue;
+            };
+            match self.datapath.send_end_marker(old.teid, gnb) {
+                Ok(()) => tracing::info!(%gnb, teid = old.teid, "end marker sent"),
                 Err(e) => tracing::warn!(error = %e, "sending an end marker failed"),
             }
         }
@@ -1145,7 +1188,7 @@ impl Sessions {
             let (id, pdr) = self.parse_pdr(ie, &mut choose_ids)?;
             if pdr.chosen {
                 let teid = pdr.teid.expect("chosen");
-                chosen.push((id, teid));
+                chosen.push((id, teid, pdr.chosen_for));
                 allocated.push(teid);
             }
             session.pdrs.insert(id, pdr);
@@ -1167,11 +1210,12 @@ impl Sessions {
                 .ok_or(Reject::failed(RULE_PDR, u32::from(id)))?;
             if let Some(p) = pdi {
                 if p.chosen {
-                    updated.push((id, p.teid.expect("chosen")));
+                    updated.push((id, p.teid.expect("chosen"), p.chosen_for));
                 }
                 pdr.source_interface = p.source_interface;
                 pdr.teid = p.teid;
                 pdr.chosen = p.chosen;
+                pdr.chosen_for = p.chosen_for;
                 pdr.ue_ipv4 = p.ue_ipv4;
                 pdr.ue_ipv6 = p.ue_ipv6;
                 pdr.sdf = p.sdf;
@@ -1319,7 +1363,7 @@ impl Sessions {
             session.buffer_until = None;
         }
         let ue_chosen = self.choose_ue_addresses(session)?;
-        check_headers(session)?;
+        check_headers(session, self.n3_v6.is_some())?;
         Ok(Modified {
             chosen,
             updated,
@@ -1692,9 +1736,18 @@ impl Sessions {
             .map(|i| i & 0x0f)
             .ok_or(Reject::missing(t::SOURCE_INTERFACE))?;
         let mut chosen = false;
+        let mut chosen_for = (false, false);
         let teid = match pdi.child(t::F_TEID).map(FTeid::from_ie).transpose()? {
             Some(FTeid::Assigned { teid, .. }) => Some(teid),
-            Some(FTeid::Choose { choose_id, .. }) => {
+            Some(FTeid::Choose { choose_id, ipv4, ipv6 }) => {
+                // IPv6 from a dual-stack N3 only (ADR 0007); from the CP
+                // function's N4 address, IPv4 only.
+                let n3_v6 = self.n3_v6.is_some() && source_interface != interface::CP_FUNCTION;
+                if !ipv4 && !(ipv6 && n3_v6) {
+                    tracing::warn!(ipv4, ipv6, "no N3 address of the family asked for");
+                    return Err(Reject::new(cause::INVALID_F_TEID_ALLOCATION_OPTION));
+                }
+                chosen_for = (ipv4, ipv6 && n3_v6);
                 chosen = true;
                 Some(match choose_id {
                     Some(c) => *choose_ids.entry(c).or_insert_with(|| self.allocate_teid()),
@@ -1741,6 +1794,7 @@ impl Sessions {
             source_interface,
             teid,
             chosen,
+            chosen_for,
             ue_ipv4,
             ue_ipv6,
             sdf,
@@ -1764,6 +1818,7 @@ impl Sessions {
                 source_interface: pdi.source_interface,
                 teid: pdi.teid,
                 chosen: pdi.chosen,
+                chosen_for: pdi.chosen_for,
                 ue_ipv4: pdi.ue_ipv4,
                 ue_ipv6: pdi.ue_ipv6,
                 far_id,
@@ -1840,7 +1895,10 @@ impl Sessions {
             return;
         };
         let pdu = corus_gtpu::uplink_g_pdu(outer.teid, s.qfi, packet);
-        let to = std::net::SocketAddr::from((outer.ipv4, corus_gtpu::PORT));
+        let Some(address) = outer.address(true, self.n3_v6.is_some()) else {
+            return;
+        };
+        let to = std::net::SocketAddr::new(address, corus_gtpu::PORT);
         match self.datapath.send_g_pdu(&pdu, to) {
             Ok(()) => tracing::debug!(cp_seid = s.cp_seid, %to, "packet forwarded to the CP function"),
             Err(e) => tracing::warn!(error = %e, "forwarding a packet to the CP function failed"),
@@ -1911,15 +1969,18 @@ impl Sessions {
 
     /// The sessions with a FAR that sends to tunnel `teid` at `gnb`: where
     /// to report an Error Indication from that gNB (the SMF, and its SEID).
-    pub fn sending_to(&self, teid: u32, gnb: Ipv4Addr) -> Vec<(SocketAddr, u64)> {
+    pub fn sending_to(&self, teid: u32, gnb: std::net::IpAddr) -> Vec<(SocketAddr, u64)> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions
             .values()
             .filter(|s| {
-                s.fars
-                    .values()
-                    .filter_map(|f| f.outer_header)
-                    .any(|o| o.teid == teid && o.ipv4 == gnb)
+                s.fars.values().filter_map(|f| f.outer_header).any(|o| {
+                    o.teid == teid
+                        && match gnb {
+                            std::net::IpAddr::V4(a) => o.ipv4 == Some(a),
+                            std::net::IpAddr::V6(a) => o.ipv6 == Some(a),
+                        }
+                })
             })
             .map(|s| (s.peer, s.cp_seid))
             .collect()
@@ -2002,19 +2063,16 @@ impl Sessions {
                     uplink.push(key);
                     if let Some(f) = target {
                         let outer = f.outer_header.expect("a tunnel");
-                        let tunnel = DownlinkRule {
-                            action: ACTION_FORWARD,
-                            qfi: session.qfi,
-                            flows: 0,
-                            tos: f.tos,
-                            teid: be_key(outer.teid.to_be_bytes()),
-                            gnb_ipv4: be_key(outer.ipv4.octets()),
-                            n3_ipv4: be_key(self.n3.octets()),
-                            ifindex: 0,
-                            dmac: [0; 6],
-                            smac: [0; 6],
-                            session: session.index,
-                        };
+                        let tunnel = self.tunnel_rule(
+                            &outer,
+                            DownlinkRule {
+                                action: ACTION_FORWARD,
+                                qfi: session.qfi,
+                                tos: f.tos,
+                                session: session.index,
+                                ..Default::default()
+                            },
+                        );
                         if let Err(e) = self.datapath.set_relay(key, Some(tunnel)) {
                             tracing::warn!(error = %e, "installing a tunnel failed");
                         }
@@ -2024,6 +2082,7 @@ impl Sessions {
                 // Packets to the UE, by its IPv4 address and its IPv6 /64.
                 (interface::CORE, None, ue) if ue.is_some() || pdr.ue_ipv6.is_some() => {
                     let outer = far.and_then(|f| f.outer_header);
+                    // The datapath fills in the next hop.
                     let rule = DownlinkRule {
                         action: if forward && outer.is_some() {
                             ACTION_FORWARD
@@ -2035,14 +2094,13 @@ impl Sessions {
                         qfi: session.qfi,
                         flows,
                         tos: far.map_or(0, |f| f.tos),
-                        teid: outer.map_or(0, |o| be_key(o.teid.to_be_bytes())),
-                        gnb_ipv4: outer.map_or(0, |o| be_key(o.ipv4.octets())),
                         n3_ipv4: be_key(self.n3.octets()),
-                        // The datapath fills in the next hop.
-                        ifindex: 0,
-                        dmac: [0; 6],
-                        smac: [0; 6],
                         session: session.index,
+                        ..Default::default()
+                    };
+                    let rule = match &outer {
+                        Some(o) => self.tunnel_rule(o, rule),
+                        None => rule,
                     };
                     if rule.action == ACTION_FORWARD {
                         forwarding = Some(rule);

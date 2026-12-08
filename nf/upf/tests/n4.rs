@@ -28,6 +28,7 @@ async fn start() -> (
     let config = Config {
         n3: N3Config {
             address: N3,
+            address6: None,
             interface: "lo".into(),
         },
         ..Default::default()
@@ -313,7 +314,7 @@ async fn indirect_forwarding_and_end_marker() {
 
     // The UE arrived: the downlink moves, with an End Marker to the source.
     session::switch_downlink(&n4, seid, (target, 0x99)).await.unwrap();
-    assert_eq!(*memory.end_markers.lock().unwrap(), vec![(0x77, GNB)]);
+    assert_eq!(*memory.end_markers.lock().unwrap(), vec![(0x77, GNB.into())]);
     let downlink = memory
         .downlink
         .lock()

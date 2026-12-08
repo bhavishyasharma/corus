@@ -520,7 +520,7 @@ async fn buffering_by_the_bar() {
                 ies::apply_action(action),
                 Ie::grouped(
                     t::UPDATE_FORWARDING_PARAMETERS,
-                    vec![OuterHeaderCreation { teid: 0x77, ipv4: GNB }.to_ie()],
+                    vec![OuterHeaderCreation::v4(0x77, GNB).to_ie()],
                 ),
             ],
         )
@@ -702,7 +702,7 @@ async fn flows_by_precedence_marking_and_gbr() {
                 t::FORWARDING_PARAMETERS,
                 vec![
                     ies::destination_interface(interface::ACCESS),
-                    corus_pfcp::ies::OuterHeaderCreation { teid: 0x77, ipv4: GNB }.to_ie(),
+                    corus_pfcp::ies::OuterHeaderCreation::v4(0x77, GNB).to_ie(),
                     Ie::new(t::TRANSPORT_LEVEL_MARKING, vec![0xb8, 0xff]),
                 ],
             ),
@@ -904,6 +904,7 @@ async fn ue_addresses_chosen_by_the_upf() {
     let config = corus_upf::config::Config {
         n3: corus_upf::config::N3Config {
             address: N3,
+            address6: None,
             interface: "lo".into(),
         },
         ue_pools: vec![corus_upf::config::UePool {
@@ -1120,7 +1121,7 @@ fn tunnel_pdr(id: u16, src: u8, choose: u8, far: u32, filter: Option<&str>) -> I
 /// given.
 fn far_to(id: u32, dst: u8, tunnel: Option<(Ipv4Addr, u32)>) -> Ie {
     let mut parameters = vec![ies::destination_interface(dst)];
-    parameters.extend(tunnel.map(|(ipv4, teid)| corus_pfcp::ies::OuterHeaderCreation { teid, ipv4 }.to_ie()));
+    parameters.extend(tunnel.map(|(ipv4, teid)| corus_pfcp::ies::OuterHeaderCreation::v4(teid, ipv4).to_ie()));
     Ie::grouped(
         t::CREATE_FAR,
         vec![
@@ -1293,6 +1294,7 @@ async fn ue_prefixes_chosen_by_the_upf() {
     let config = corus_upf::config::Config {
         n3: corus_upf::config::N3Config {
             address: N3,
+            address6: None,
             interface: "lo".into(),
         },
         ue_pools: vec![corus_upf::config::UePool {
@@ -1385,4 +1387,140 @@ async fn ue_prefixes_chosen_by_the_upf() {
     let ue = chosen(&again);
     assert_eq!(ue.ipv4, Some(Ipv4Addr::new(10, 60, 0, 2)));
     assert_eq!(ue.ipv6, Some(prefix("fd00:46:0:1::")));
+}
+
+/// A dual-stack N3 (ADR 0007, 6c): F-TEIDs the UPF chooses carry the
+/// addresses asked for, and a tunnel to a gNB with only an IPv6 address
+/// goes over IPv6. Without an IPv6 N3, an IPv6 F-TEID cannot be chosen.
+#[tokio::test]
+async fn n3_over_ipv6() {
+    use corus_pfcp::ies::{OuterHeaderCreation, apply_action};
+    use std::net::Ipv6Addr;
+    let n3_v6: Ipv6Addr = "2001:db8:200::1".parse().unwrap();
+    let gnb_v6: Ipv6Addr = "2001:db8:200::2".parse().unwrap();
+    let start = |address6| async move {
+        let config = corus_upf::config::Config {
+            n3: corus_upf::config::N3Config {
+                address: N3,
+                address6,
+                interface: "lo".into(),
+            },
+            ..Default::default()
+        };
+        let memory = std::sync::Arc::new(corus_upf::datapath::Memory::default());
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        corus_upf::serve(&config, socket, memory.clone(), std::future::pending())
+            .await
+            .unwrap();
+        let mut smf = Peer::new(addr).await;
+        assert_eq!(smf.associate(1).await, cause::REQUEST_ACCEPTED);
+        (memory, smf)
+    };
+    let uplink = |ipv4: bool, ipv6: bool| {
+        Ie::grouped(
+            t::CREATE_PDR,
+            vec![
+                ies::pdr_id(1),
+                ies::precedence(255),
+                Ie::grouped(
+                    t::PDI,
+                    vec![
+                        ies::source_interface(interface::ACCESS),
+                        FTeid::Choose {
+                            ipv4,
+                            ipv6,
+                            choose_id: None,
+                        }
+                        .to_ie(),
+                    ],
+                ),
+                ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV6),
+                ies::far_id(2),
+            ],
+        )
+    };
+    let downlink = Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(2),
+            ies::precedence(255),
+            Ie::grouped(
+                t::PDI,
+                vec![
+                    ies::source_interface(interface::CORE),
+                    ies::UeIpAddress {
+                        ipv4: Ipv4Addr::new(10, 45, 0, 2),
+                        destination: true,
+                    }
+                    .to_ie(),
+                ],
+            ),
+            ies::far_id(1),
+        ],
+    );
+    let to_gnb = Ie::grouped(
+        t::CREATE_FAR,
+        vec![
+            ies::far_id(1),
+            ies::apply_action(apply_action::FORW),
+            Ie::grouped(
+                t::FORWARDING_PARAMETERS,
+                vec![
+                    ies::destination_interface(interface::ACCESS),
+                    OuterHeaderCreation::v6(0x77, gnb_v6).to_ie(),
+                ],
+            ),
+        ],
+    );
+    let to_core = Ie::grouped(
+        t::CREATE_FAR,
+        vec![
+            ies::far_id(2),
+            ies::apply_action(apply_action::FORW),
+            Ie::grouped(
+                t::FORWARDING_PARAMETERS,
+                vec![ies::destination_interface(interface::CORE)],
+            ),
+        ],
+    );
+
+    let (memory, mut smf) = start(Some(n3_v6)).await;
+    let response = smf
+        .establish_with(
+            0x60,
+            vec![uplink(false, true), downlink.clone(), to_gnb.clone(), to_core.clone()],
+        )
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let created = response.ie(t::CREATED_PDR).unwrap();
+    let FTeid::Assigned { ipv4, ipv6, .. } = FTeid::from_ie(created.child(t::F_TEID).unwrap()).unwrap() else {
+        panic!("an assigned F-TEID")
+    };
+    assert_eq!((ipv4, ipv6), (None, Some(n3_v6)), "IPv6 only, as asked");
+    let rule = memory.downlink.lock().unwrap()[&be_key([10, 45, 0, 2])];
+    assert_eq!(rule.outer6, 1);
+    assert_eq!(rule.gnb_ipv6, gnb_v6.octets());
+    assert_eq!(rule.n3_ipv6, n3_v6.octets());
+    assert_eq!(rule.far_end(), std::net::IpAddr::V6(gnb_v6));
+
+    let both = smf
+        .establish_with(0x61, vec![uplink(true, true), to_core.clone()])
+        .await;
+    let created = both.ie(t::CREATED_PDR).unwrap();
+    let FTeid::Assigned { ipv4, ipv6, .. } = FTeid::from_ie(created.child(t::F_TEID).unwrap()).unwrap() else {
+        panic!("an assigned F-TEID")
+    };
+    assert_eq!((ipv4, ipv6), (Some(N3), Some(n3_v6)), "both");
+
+    // An IPv4-only N3: no IPv6 F-TEID, and no tunnel to an IPv6-only gNB.
+    let (_, mut smf) = start(None).await;
+    let v6_only = smf
+        .establish_with(0x62, vec![uplink(false, true), to_core.clone()])
+        .await;
+    assert_eq!(cause_of(&v6_only), cause::INVALID_F_TEID_ALLOCATION_OPTION);
+    let tunnel = smf
+        .establish_with(0x63, vec![uplink(true, false), downlink, to_gnb, to_core])
+        .await;
+    assert_eq!(cause_of(&tunnel), cause::RULE_CREATION_MODIFICATION_FAILURE);
 }

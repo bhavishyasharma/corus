@@ -14,7 +14,7 @@ pub enum Event {
     Buffered { session: u32, packet: Vec<u8> },
     /// A GTP-U Error Indication from `gnb` (TS 29.281 §7.3.1): it has no
     /// tunnel `teid`, which a downlink FAR sends to.
-    ErrorIndication { teid: u32, gnb: std::net::Ipv4Addr },
+    ErrorIndication { teid: u32, gnb: std::net::IpAddr },
     /// Userspace sent an uplink packet of `octets` from `ue` to N6 (one the
     /// kernel reassembled), for usage reporting.
     Uplink { ue: u32, octets: u64 },
@@ -65,7 +65,7 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// indirect data forwarding.
     fn set_relay(&self, teid: u32, target: Option<DownlinkRule>) -> anyhow::Result<()>;
     /// Send an End Marker down a tunnel (TS 29.281 §7.3.2).
-    fn send_end_marker(&self, teid: u32, gnb: std::net::Ipv4Addr) -> anyhow::Result<()>;
+    fn send_end_marker(&self, teid: u32, gnb: std::net::IpAddr) -> anyhow::Result<()>;
     /// Send a GTP-U message from userspace: a G-PDU to the CP function.
     fn send_g_pdu(&self, octets: &[u8], to: std::net::SocketAddr) -> anyhow::Result<()>;
 }
@@ -93,7 +93,7 @@ pub struct Memory {
     /// Relays by TEID key.
     pub relays: Mutex<HashMap<u32, DownlinkRule>>,
     /// End Markers sent: TEID and gNB.
-    pub end_markers: Mutex<Vec<(u32, std::net::Ipv4Addr)>>,
+    pub end_markers: Mutex<Vec<(u32, std::net::IpAddr)>>,
     /// Uplink packets userspace sent to N6.
     pub forwarded: Mutex<Vec<Vec<u8>>>,
     events_tx: mpsc::UnboundedSender<Event>,
@@ -358,7 +358,7 @@ impl Datapath for Memory {
         Ok(())
     }
 
-    fn send_end_marker(&self, teid: u32, gnb: std::net::Ipv4Addr) -> anyhow::Result<()> {
+    fn send_end_marker(&self, teid: u32, gnb: std::net::IpAddr) -> anyhow::Result<()> {
         self.end_markers
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -260,10 +260,14 @@ pub fn supported_extension_headers_notification(sequence: u16) -> Vec<u8> {
 /// `source_port` (TS 29.281 §7.3.1): TEID 0, the S flag set (§5.1), a UDP
 /// Port extension header with that port (§5.2.2.1), TEID Data I and GTP-U
 /// Peer Address.
-pub fn error_indication(teid: u32, local: std::net::Ipv4Addr, source_port: u16) -> Vec<u8> {
+pub fn error_indication(teid: u32, local: impl Into<std::net::IpAddr>, source_port: u16) -> Vec<u8> {
+    let local = match local.into() {
+        std::net::IpAddr::V4(a) => a.octets().to_vec(),
+        std::net::IpAddr::V6(a) => a.octets().to_vec(),
+    };
     // Optional fields (4), UDP Port extension (4), TEID Data I (5), GTP-U
-    // Peer Address (3 + 4).
-    let length: u16 = 4 + 4 + 5 + 7;
+    // Peer Address (3 + 4 or 16).
+    let length = (4 + 4 + 5 + 3 + local.len()) as u16;
     let mut out = vec![0x36, ERROR_INDICATION];
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(&[0, 0, 0, 0]);
@@ -274,8 +278,8 @@ pub fn error_indication(teid: u32, local: std::net::Ipv4Addr, source_port: u16) 
     out.push(IE_TEID_DATA_I);
     out.extend_from_slice(&teid.to_be_bytes());
     out.push(IE_GTPU_PEER_ADDRESS);
-    out.extend_from_slice(&4u16.to_be_bytes());
-    out.extend_from_slice(&local.octets());
+    out.extend_from_slice(&(local.len() as u16).to_be_bytes());
+    out.extend_from_slice(&local);
     out
 }
 
@@ -371,6 +375,14 @@ mod tests {
 
     #[test]
     fn error_indication_layout() {
+        let v6: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        assert_eq!(
+            parse_signalling(&error_indication(9, v6, 2152)),
+            Some(Signalling::ErrorIndication {
+                teid: 9,
+                peer: v6.into()
+            })
+        );
         let ei = error_indication(0x0102_0304, std::net::Ipv4Addr::new(10, 200, 0, 1), 0x1234);
         assert_eq!(
             ei,

@@ -23,6 +23,7 @@ pub async fn upf(n4: N4Config) -> (Arc<Memory>, Arc<Sessions>, SocketAddr) {
     let config = Config {
         n3: N3Config {
             address: N3,
+            address6: None,
             interface: "lo".into(),
         },
         n4,
@@ -44,6 +45,7 @@ pub async fn upf_with_networks(
     let config = Config {
         n3: N3Config {
             address: N3,
+            address6: None,
             interface: "lo".into(),
         },
         n6_networks: networks,
@@ -135,7 +137,7 @@ impl Peer {
                     t::FORWARDING_PARAMETERS,
                     vec![
                         ies::destination_interface(interface::ACCESS),
-                        OuterHeaderCreation { teid: 0x77, ipv4: GNB }.to_ie(),
+                        OuterHeaderCreation::v4(0x77, GNB).to_ie(),
                     ],
                 ),
             ],
@@ -214,7 +216,7 @@ pub fn forwarding_far() -> Ie {
                 t::FORWARDING_PARAMETERS,
                 vec![
                     ies::destination_interface(interface::ACCESS),
-                    OuterHeaderCreation { teid: 0x77, ipv4: GNB }.to_ie(),
+                    OuterHeaderCreation::v4(0x77, GNB).to_ie(),
                 ],
             ),
         ],

@@ -57,13 +57,6 @@ pub mod apply_action {
     pub const DUPL: u16 = 0x0010;
 }
 
-fn fixed<const N: usize>(ie: &Ie) -> Result<[u8; N], Error> {
-    ie.octets()
-        .and_then(|o| o.get(..N))
-        .and_then(|o| o.try_into().ok())
-        .ok_or(Error::Invalid("IE too short"))
-}
-
 /// An IE holding one unsigned integer of `N` octets, big-endian.
 pub fn uint(ty: u16, value: u64, octets: usize) -> Ie {
     Ie::new(ty, value.to_be_bytes()[8 - octets..].to_vec())
@@ -541,32 +534,96 @@ impl UeIpAddress {
     }
 }
 
-/// Outer Header Creation (TS 29.244 §8.2.56), GTP-U/UDP/IPv4 only for now.
+/// Outer Header Creation (TS 29.244 §8.2.56): GTP-U/UDP/IPv4,
+/// GTP-U/UDP/IPv6, or both (the peer is dual-stack; the UP function picks
+/// one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OuterHeaderCreation {
     pub teid: u32,
-    pub ipv4: Ipv4Addr,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
 }
 
 impl OuterHeaderCreation {
-    /// Description octet 5 bit 1: GTP-U/UDP/IPv4.
+    /// Description octet 5 bits 1 and 2: GTP-U/UDP/IPv4, GTP-U/UDP/IPv6.
     const GTPU_UDP_IPV4: u8 = 0x01;
+    const GTPU_UDP_IPV6: u8 = 0x02;
+
+    /// A GTP-U tunnel to `ipv4`.
+    pub fn v4(teid: u32, ipv4: Ipv4Addr) -> Self {
+        OuterHeaderCreation {
+            teid,
+            ipv4: Some(ipv4),
+            ipv6: None,
+        }
+    }
+
+    /// A GTP-U tunnel to `ipv6`.
+    pub fn v6(teid: u32, ipv6: Ipv6Addr) -> Self {
+        OuterHeaderCreation {
+            teid,
+            ipv4: None,
+            ipv6: Some(ipv6),
+        }
+    }
+
+    /// A GTP-U tunnel to `address`.
+    pub fn to(teid: u32, address: std::net::IpAddr) -> Self {
+        match address {
+            std::net::IpAddr::V4(a) => Self::v4(teid, a),
+            std::net::IpAddr::V6(a) => Self::v6(teid, a),
+        }
+    }
+
+    /// The address to send to: IPv4 if there is one and `ipv4_ok`, else
+    /// IPv6 if `ipv6_ok`.
+    pub fn address(&self, ipv4_ok: bool, ipv6_ok: bool) -> Option<std::net::IpAddr> {
+        match (self.ipv4, self.ipv6) {
+            (Some(a), _) if ipv4_ok => Some(a.into()),
+            (_, Some(a)) if ipv6_ok => Some(a.into()),
+            _ => None,
+        }
+    }
 
     pub fn to_ie(&self) -> Ie {
-        let mut v = vec![Self::GTPU_UDP_IPV4, 0];
+        let flags = if self.ipv4.is_some() { Self::GTPU_UDP_IPV4 } else { 0 }
+            | if self.ipv6.is_some() { Self::GTPU_UDP_IPV6 } else { 0 };
+        let mut v = vec![flags, 0];
         v.extend_from_slice(&self.teid.to_be_bytes());
-        v.extend_from_slice(&self.ipv4.octets());
+        if let Some(a) = self.ipv4 {
+            v.extend_from_slice(&a.octets());
+        }
+        if let Some(a) = self.ipv6 {
+            v.extend_from_slice(&a.octets());
+        }
         Ie::new(t::OUTER_HEADER_CREATION, v)
     }
 
     pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
-        let o: [u8; 10] = fixed(ie)?;
-        if o[0] & Self::GTPU_UDP_IPV4 == 0 {
-            return Err(Error::Invalid("only GTP-U/UDP/IPv4 outer headers are supported"));
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        if flags & (Self::GTPU_UDP_IPV4 | Self::GTPU_UDP_IPV6) == 0 {
+            return Err(Error::Invalid("only GTP-U/UDP/IP outer headers are supported"));
         }
+        let teid: [u8; 4] = o.get(2..6).ok_or(Error::Truncated)?.try_into().expect("4");
+        let mut at = 6;
+        let ipv4 = if flags & Self::GTPU_UDP_IPV4 != 0 {
+            let a: [u8; 4] = o.get(at..at + 4).ok_or(Error::Truncated)?.try_into().expect("4");
+            at += 4;
+            Some(Ipv4Addr::from(a))
+        } else {
+            None
+        };
+        let ipv6 = if flags & Self::GTPU_UDP_IPV6 != 0 {
+            let a: [u8; 16] = o.get(at..at + 16).ok_or(Error::Truncated)?.try_into().expect("16");
+            Some(Ipv6Addr::from(a))
+        } else {
+            None
+        };
         Ok(OuterHeaderCreation {
-            teid: u32::from_be_bytes([o[2], o[3], o[4], o[5]]),
-            ipv4: Ipv4Addr::new(o[6], o[7], o[8], o[9]),
+            teid: u32::from_be_bytes(teid),
+            ipv4,
+            ipv6,
         })
     }
 }
@@ -943,11 +1000,23 @@ mod tests {
         assert_eq!(ue.to_ie().octets(), Some(&[0x06, 10, 45, 0, 2][..]));
         assert_eq!(UeIpAddress::from_ie(&ue.to_ie()).unwrap(), ue);
 
-        let ohc = OuterHeaderCreation {
-            teid: 7,
-            ipv4: Ipv4Addr::new(192, 0, 2, 9),
-        };
-        assert_eq!(OuterHeaderCreation::from_ie(&ohc.to_ie()).unwrap(), ohc);
+        let v6: Ipv6Addr = "2001:db8::9".parse().unwrap();
+        for ohc in [
+            OuterHeaderCreation::v4(7, Ipv4Addr::new(192, 0, 2, 9)),
+            OuterHeaderCreation::v6(7, v6),
+            OuterHeaderCreation {
+                teid: 7,
+                ipv4: Some(Ipv4Addr::new(192, 0, 2, 9)),
+                ipv6: Some(v6),
+            },
+        ] {
+            assert_eq!(OuterHeaderCreation::from_ie(&ohc.to_ie()).unwrap(), ohc);
+        }
+        assert_eq!(
+            OuterHeaderCreation::v6(7, v6).to_ie().octets().unwrap()[..6],
+            [0x02, 0, 0, 0, 0, 7],
+            "GTP-U/UDP/IPv6"
+        );
         assert_eq!(
             read_apply_action(&apply_action(apply_action::FORW)).unwrap(),
             apply_action::FORW

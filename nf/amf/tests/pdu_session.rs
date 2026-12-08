@@ -186,10 +186,7 @@ async fn establish_and_release_on_deregistration() {
         .unwrap();
     assert_eq!(
         OuterHeaderCreation::from_ie(ohc).unwrap(),
-        OuterHeaderCreation {
-            teid: GNB_TEID,
-            ipv4: GNB_N3
-        }
+        OuterHeaderCreation::v4(GNB_TEID, GNB_N3)
     );
 
     // Deregistration releases the session at the SMF, which deletes it on the UPF.
@@ -1730,7 +1727,7 @@ async fn ipv6_sessions() {
     );
     let smf = core.smf.as_ref().unwrap();
     assert_eq!(
-        Some(outer.ipv4),
+        outer.ipv4,
         smf.gtpu_address().map(|a| match a.ip() {
             std::net::IpAddr::V4(a) => a,
             _ => panic!("IPv4"),

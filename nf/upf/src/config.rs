@@ -59,6 +59,8 @@ impl Default for N4Config {
 pub struct N3Config {
     /// The N3 address gNBs send GTP-U to, given in the F-TEIDs the UPF chooses.
     pub address: Ipv4Addr,
+    /// Its IPv6 address, if N3 (and N9) is dual-stack (ADR 0007).
+    pub address6: Option<std::net::Ipv6Addr>,
     /// The interface GTP-U arrives on (for the eBPF datapath).
     pub interface: String,
 }
@@ -67,6 +69,7 @@ impl Default for N3Config {
     fn default() -> Self {
         N3Config {
             address: Ipv4Addr::LOCALHOST,
+            address6: None,
             interface: "lo".into(),
         }
     }

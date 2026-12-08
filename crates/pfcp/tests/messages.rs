@@ -104,7 +104,7 @@ fn session_establishment_request() -> Message {
                 t::FORWARDING_PARAMETERS,
                 vec![
                     ies::destination_interface(interface::ACCESS),
-                    OuterHeaderCreation { teid: 0x10, ipv4: GNB }.to_ie(),
+                    OuterHeaderCreation::v4(0x10, GNB).to_ie(),
                 ],
             ),
         ],

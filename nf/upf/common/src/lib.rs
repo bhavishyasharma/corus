@@ -37,7 +37,11 @@ pub const CONFIG_N3_ADDRESS: u32 = 0;
 /// The N3 interface's MTU: encapsulated downlink packets longer go to
 /// userspace, which sends them fragmented.
 pub const CONFIG_N3_MTU: u32 = 1;
-pub const CONFIG_ENTRIES: u32 = 2;
+/// The N3 IPv6 address, if any, in four entries from here (each four of
+/// its octets as [`be_key`] makes them): uplink G-PDUs over IPv6 to
+/// another address are not this UPF's.
+pub const CONFIG_N3_ADDRESS6: u32 = 2;
+pub const CONFIG_ENTRIES: u32 = 6;
 /// Rate limits by QoS flow ([`FlowPolicerKey`] to [`Policer`]): the
 /// flow's MBR.
 pub const FLOW_POLICER_MAP: &str = "FLOW_POLICERS";
@@ -161,7 +165,7 @@ impl UplinkRule {
 }
 
 impl DownlinkRule {
-    pub const SIZE: usize = 36;
+    pub const SIZE: usize = 72;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -176,6 +180,9 @@ impl DownlinkRule {
         b[20..26].copy_from_slice(&self.dmac);
         b[26..32].copy_from_slice(&self.smac);
         b[32..36].copy_from_slice(&self.session.to_ne_bytes());
+        b[36] = self.outer6;
+        b[40..56].copy_from_slice(&self.gnb_ipv6);
+        b[56..72].copy_from_slice(&self.n3_ipv6);
         b
     }
 
@@ -193,6 +200,10 @@ impl DownlinkRule {
             dmac: [b[20], b[21], b[22], b[23], b[24], b[25]],
             smac: [b[26], b[27], b[28], b[29], b[30], b[31]],
             session: word(32),
+            outer6: b[36],
+            _pad6: [0; 3],
+            gnb_ipv6: b[40..56].try_into().expect("16"),
+            n3_ipv6: b[56..72].try_into().expect("16"),
         }
     }
 }
@@ -225,7 +236,7 @@ pub struct UplinkRule {
 /// Downlink: what to do with a packet to a UE arriving on N6, keyed by the
 /// UE's IPv4 address.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DownlinkRule {
     pub action: u8,
     /// QFI for the PDU session container (TS 38.415): the default QoS
@@ -252,6 +263,23 @@ pub struct DownlinkRule {
     pub smac: [u8; 6],
     /// The session's index (see [`UplinkRule::session`]).
     pub session: u32,
+    /// Non-zero if the tunnel is over IPv6 (ADR 0007): `gnb_ipv6` and
+    /// `n3_ipv6`, not `gnb_ipv4` and `n3_ipv4`, are its ends.
+    pub outer6: u8,
+    pub _pad6: [u8; 3],
+    pub gnb_ipv6: [u8; 16],
+    pub n3_ipv6: [u8; 16],
+}
+
+impl DownlinkRule {
+    /// The far end of the tunnel, IPv4 or IPv6 as [`Self::outer6`] says.
+    pub fn far_end(&self) -> core::net::IpAddr {
+        if self.outer6 != 0 {
+            core::net::IpAddr::V6(core::net::Ipv6Addr::from(self.gnb_ipv6))
+        } else {
+            core::net::IpAddr::V4(core::net::Ipv4Addr::from(self.gnb_ipv4.to_ne_bytes()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -302,8 +330,13 @@ mod tests {
             dmac: [2, 0, 0, 0, 0, 2],
             smac: [2, 0, 0, 0, 0, 1],
             session: 7,
+            outer6: 1,
+            _pad6: [0; 3],
+            gnb_ipv6: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            n3_ipv6: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         };
         assert_eq!(DownlinkRule::from_bytes(&down.to_bytes()), down);
+        assert_eq!(down.far_end(), "2001:db8::2".parse::<core::net::IpAddr>().unwrap());
         // Field offsets as repr(C) lays them out.
         assert_eq!(&down.to_bytes()[4..8], &[0, 0, 0, 0x77]);
     }

@@ -520,12 +520,19 @@ impl N4 {
 
     /// An Error Indication Report (TS 29.244 §7.5.8.4): the gNB at `gnb`
     /// has no tunnel `teid`, which the session's downlink sends to.
-    async fn report_error_indication(&mut self, peer: SocketAddr, cp_seid: u64, teid: u32, gnb: std::net::Ipv4Addr) {
+    async fn report_error_indication(&mut self, peer: SocketAddr, cp_seid: u64, teid: u32, gnb: std::net::IpAddr) {
         tracing::info!(%peer, cp_seid, %gnb, teid, "error indication reported");
-        let remote = ies::FTeid::Assigned {
-            teid,
-            ipv4: Some(gnb),
-            ipv6: None,
+        let remote = match gnb {
+            std::net::IpAddr::V4(a) => ies::FTeid::Assigned {
+                teid,
+                ipv4: Some(a),
+                ipv6: None,
+            },
+            std::net::IpAddr::V6(a) => ies::FTeid::Assigned {
+                teid,
+                ipv4: None,
+                ipv6: Some(a),
+            },
         };
         let ies = vec![
             Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_ERIR]),

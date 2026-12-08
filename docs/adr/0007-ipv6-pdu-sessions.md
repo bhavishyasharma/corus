@@ -66,7 +66,37 @@ Each lands with its tests and passes CI before the next:
    goes to the CP function, in a GTP-U tunnel to the SMF's N4 address; the
    UPF's flow route `ROUTE_CP` hands such packets to userspace, which
    tunnels them; the SMF answers with an advertisement), then N3 and N9
-   over IPv6 (6c).
+   over IPv6 (6c, below).
+
+## N3 and N9 over IPv6 (step 6c)
+
+Decided 2026-12-08: dual-stack transport, all in XDP.
+
+- The UPF's N3 (and N9, which shares it) may have an IPv6 address beside
+  its IPv4 one: a second `EP_N3` whose `localAddress` is IPv6. Each tunnel
+  uses its peer's family: an F-TEID the UPF chooses carries the addresses
+  the CP function asks for (V4, V6 or both, TS 29.244 §8.2.3); an Outer
+  Header Creation's GTP-U/UDP/IPv6 (§8.2.56) sends over IPv6; Outer Header
+  Removal takes GTP-U/UDP/IPv6 and GTP-U/UDP/IP.
+- XDP decapsulates G-PDUs with an outer IPv6 header (UDP right after the
+  fixed header; extension headers and fragments go to the kernel and
+  userspace, as IPv4 fragments do) and encapsulates with one, computing
+  the UDP checksum over the whole packet, which IPv6 requires (RFC 8200
+  §8.1): a bounded loop the verifier can follow.
+- Tunnel rules carry IPv6 outer addresses beside the IPv4 ones and say
+  which family to use. Userspace resolves IPv6 next hops (the routing
+  table and the neighbour table, the latter over netlink) as it does IPv4
+  ones; GTP-U signalling (echo, error indication, end marker) has an IPv6
+  socket too.
+- The SMF asks for both families when the UPF has both, gives the gNB both
+  (NGAP Transport Layer Address of 160 bits, TS 38.414 §5.1) and sends
+  downlink to the address family the gNB gave.
+
+In steps: 6c-1 PFCP, configuration, rule layouts, IPv6 decapsulation and
+the IPv6 GTP-U socket; 6c-2 IPv6 encapsulation with its checksum and IPv6
+next hops; 6c-3 the SMF and NGAP, and the CI datapath test over an IPv6
+N3. Until 6c-2, XDP hands downlink for an IPv6 tunnel to userspace, which
+sends it on the IPv6 GTP-U socket.
 
 ## Consequences
 
