@@ -162,7 +162,14 @@ item when it lands, with the commit.
   with an Application ID match its PFDs' flow descriptions (as SDF filters;
   URL and domain PFDs need DPI, which XDP does not do, and are left out);
   start and stop reports carry the Application Detection Information.
-- [ ] **F7** Traffic steering and N6 tunnelling.
+- [ ] **F7** Traffic steering and N6 tunnelling: design in ADR 0009, built
+  in steps:
+  - [ ] Forwarding policies (TRST): steering to N6-LAN by XDP redirect,
+    return traffic from N6-LAN.
+  - [ ] N6 tunnelling: IP-in-IP and UDP/IP Outer Header Creation and
+    Removal on N6.
+  - [ ] Traffic redirection (TREU) to an address.
+  - [ ] IPv6, AFSFC metadata, Header Enrichment.
 - [ ] **F8** Ethernet and Unstructured PDU sessions.
 - [ ] **F9** Framed Routing.
 - [ ] **F10** Node Report (user plane path failure), Session Set
