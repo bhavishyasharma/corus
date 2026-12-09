@@ -52,6 +52,58 @@ impl SessionPolicy {
     }
 }
 
+/// The PDU session types a DnnConfiguration allows (TS 29.503
+/// PduSessionTypes), as TS 24.501 numbers them: its default and the
+/// others. A configuration without them allows any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubscribedTypes {
+    pub default: Option<u8>,
+    pub allowed: Vec<u8>,
+}
+
+impl SubscribedTypes {
+    fn from_dnn_configuration(c: &Value) -> Self {
+        let number = |v: &Value| match v.as_str()? {
+            "IPV4" => Some(crate::gsm::PDU_SESSION_TYPE_IPV4),
+            "IPV6" => Some(crate::gsm::PDU_SESSION_TYPE_IPV6),
+            "IPV4V6" => Some(crate::gsm::PDU_SESSION_TYPE_IPV4V6),
+            "UNSTRUCTURED" => Some(crate::gsm::PDU_SESSION_TYPE_UNSTRUCTURED),
+            "ETHERNET" => Some(crate::gsm::PDU_SESSION_TYPE_ETHERNET),
+            _ => None,
+        };
+        let types = &c["pduSessionTypes"];
+        let default = number(&types["defaultSessionType"]);
+        let mut allowed: Vec<u8> = default.into_iter().collect();
+        allowed.extend(
+            types["allowedSessionTypes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(number),
+        );
+        SubscribedTypes { default, allowed }
+    }
+
+    /// Whether type `t` is allowed.
+    pub fn allows(&self, t: u8) -> bool {
+        self.allowed.is_empty() || self.allowed.contains(&t)
+    }
+
+    /// The types of `dnn` that this allows.
+    pub fn of(&self, dnn: &DnnConfig, ipv4: bool, ipv6: bool) -> crate::gsm::SessionTypes {
+        use crate::gsm::*;
+        let dual = self.allows(PDU_SESSION_TYPE_IPV4V6);
+        crate::gsm::SessionTypes {
+            ipv4: ipv4 && (dual || self.allows(PDU_SESSION_TYPE_IPV4)),
+            ipv6: ipv6 && (dual || self.allows(PDU_SESSION_TYPE_IPV6)),
+            ipv4v6: dual,
+            unstructured: dnn.unstructured && self.allows(PDU_SESSION_TYPE_UNSTRUCTURED),
+            ethernet: dnn.ethernet && self.allows(PDU_SESSION_TYPE_ETHERNET),
+            default: self.default,
+        }
+    }
+}
+
 fn snssai_json(s: &SNssai) -> Value {
     match s.sd {
         Some(sd) => json!({ "sst": s.sst, "sd": hex::encode(sd) }),
@@ -69,14 +121,15 @@ fn percent(s: &str) -> String {
 }
 
 impl Smf {
-    /// The UE's policy for `dnn` in `slice`: `Ok(None)` if it is not
-    /// subscribed, an error if the UDM cannot be asked.
+    /// The UE's policy for `dnn` in `slice`, and the PDU session types it
+    /// may have: `Ok(None)` if it is not subscribed, an error if the UDM
+    /// cannot be asked.
     pub(crate) async fn session_policy(
         &self,
         supi: &str,
         slice: &SNssai,
         dnn: &DnnConfig,
-    ) -> anyhow::Result<Option<SessionPolicy>> {
+    ) -> anyhow::Result<Option<(SessionPolicy, SubscribedTypes)>> {
         let root = match &self.config.udm_api_root {
             Some(root) => root.trim_end_matches('/').to_string(),
             None => {
@@ -108,6 +161,38 @@ impl Smf {
             .flat_map(|c| c.iter())
             .find(|(name, _)| name.eq_ignore_ascii_case(&dnn.dnn))
             .map(|(_, c)| c.clone());
-        Ok(config.map(|c| SessionPolicy::from_dnn_configuration(&c, dnn)))
+        Ok(config.map(|c| {
+            (
+                SessionPolicy::from_dnn_configuration(&c, dnn),
+                SubscribedTypes::from_dnn_configuration(&c),
+            )
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscribed_types() {
+        let types = SubscribedTypes::from_dnn_configuration(&json!({
+            "pduSessionTypes": { "defaultSessionType": "ETHERNET", "allowedSessionTypes": ["IPV4"] }
+        }));
+        assert_eq!(types.default, Some(5));
+        assert!(types.allows(5) && types.allows(1) && !types.allows(3));
+        let dnn = DnnConfig {
+            ethernet: true,
+            ..Default::default()
+        };
+        let allowed = types.of(&dnn, true, true);
+        assert!(allowed.ethernet && allowed.ipv4 && !allowed.ipv6 && !allowed.ipv4v6);
+        // None given: any.
+        let any = SubscribedTypes::from_dnn_configuration(&json!({}));
+        assert!(any.allows(4) && any.default.is_none());
+        assert!(
+            !any.of(&DnnConfig::default(), true, false).ethernet,
+            "not an Ethernet DNN"
+        );
     }
 }

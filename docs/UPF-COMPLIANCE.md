@@ -172,7 +172,8 @@ item when it lands, with the commit.
   - [ ] IPv6, AFSFC metadata, Header Enrichment.
 - [ ] **F8** Ethernet and Unstructured PDU sessions: design in ADR 0010,
   built in steps:
-  - [ ] Session types: SMF accepts Ethernet and Unstructured, N4 PDN Type.
+  - [x] Session types: SMF accepts Ethernet and Unstructured (DNN and
+    subscription), N4 PDN Type; the UPF refuses them until it serves them.
   - [ ] Ethernet unicast datapath: MAC learning, N6 as a layer-2
     interface.
   - [ ] Broadcast and multicast flooding, ARP and Neighbour Discovery

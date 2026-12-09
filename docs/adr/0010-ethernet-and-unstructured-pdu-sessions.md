@@ -1,6 +1,6 @@
 # ADR 0010: Ethernet and Unstructured PDU sessions
 
-- Status: proposed
+- Status: accepted (step 1 built)
 - Date: 2026-12-09
 
 ## Context

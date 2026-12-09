@@ -220,6 +220,17 @@ pub mod pdn_type {
     pub const ETHERNET: u8 = 5;
 }
 
+/// Ethernet PDU Session Information (TS 29.244 §8.2.102) with its ETHI
+/// flag: the PDR matches every Ethernet frame of the session (§5.13.1).
+pub fn ethernet_pdu_session_information() -> Ie {
+    Ie::new(t::ETHERNET_PDU_SESSION_INFORMATION, vec![0x01])
+}
+
+/// Whether an Ethernet PDU Session Information IE has its ETHI flag.
+pub fn ethi(ie: &Ie) -> bool {
+    ie.octets().and_then(|o| o.first()).is_some_and(|f| f & 0x01 != 0)
+}
+
 /// Recovery Time Stamp (TS 29.244 §8.2.65): seconds since 1900 (NTP).
 pub fn recovery_time_stamp(ntp_seconds: u32) -> Ie {
     uint(t::RECOVERY_TIME_STAMP, ntp_seconds.into(), 4)

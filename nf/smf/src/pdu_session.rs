@@ -92,8 +92,8 @@ async fn create(
         })
         .unwrap_or(dnn.s_nssai);
     // The UE must be subscribed to the DNN in the slice (TS 23.502 §4.3.2.2.1).
-    let subscribed = match smf.session_policy(&supi, &s_nssai, &dnn.config).await {
-        Ok(Some(policy)) => Some(policy),
+    let (subscribed, subscribed_types) = match smf.session_policy(&supi, &s_nssai, &dnn.config).await {
+        Ok(Some((policy, types))) => (Some(policy), types),
         Ok(None) => {
             tracing::warn!(%supi, dnn = %dnn.config.dnn, "DNN not subscribed");
             return Ok(create_error(
@@ -105,16 +105,20 @@ async fn create(
         }
         Err(e) => {
             tracing::warn!(%supi, error = %e, "no session subscription data; using the DNN's configuration");
-            None
+            (None, Default::default())
         }
     };
-    // The PDU session type: what the UE asks for, as the DNN's address
-    // families allow (TS 24.501 §6.4.1).
+    // The PDU session type: what the UE asks for, as the DNN (its address
+    // families, Ethernet, Unstructured) and the subscription allow (TS
+    // 24.501 §6.4.1, ADR 0010).
     let requested = request
         .ies
         .half(corus_nas::gsm::iei::PDU_SESSION_TYPE)
         .map(|t| t & 0x07);
-    let (pdu_session_type, type_cause) = match gsm::session_type(requested, dnn.pool.is_some(), dnn.pool6.is_some()) {
+    let (pdu_session_type, type_cause) = match gsm::session_type(
+        requested,
+        subscribed_types.of(&dnn.config, dnn.pool.is_some(), dnn.pool6.is_some()),
+    ) {
         Ok(t) => t,
         Err(c) => {
             tracing::warn!(%supi, ?requested, dnn = %dnn.config.dnn, "PDU session type not allowed");
@@ -123,8 +127,15 @@ async fn create(
     };
     // The UE's addresses (step 8), which the PCF learns too: IPv4, an IPv6
     // /64 (ADR 0007), or both.
-    let wants_v4 = pdu_session_type != gsm::PDU_SESSION_TYPE_IPV6;
-    let wants_v6 = pdu_session_type != gsm::PDU_SESSION_TYPE_IPV4;
+    // Ethernet and Unstructured sessions have none.
+    let wants_v4 = matches!(
+        pdu_session_type,
+        gsm::PDU_SESSION_TYPE_IPV4 | gsm::PDU_SESSION_TYPE_IPV4V6
+    );
+    let wants_v6 = matches!(
+        pdu_session_type,
+        gsm::PDU_SESSION_TYPE_IPV6 | gsm::PDU_SESSION_TYPE_IPV4V6
+    );
     let ue_ipv4 = if wants_v4 {
         dnn.pool.as_ref().and_then(|p| p.allocate())
     } else {
@@ -238,6 +249,7 @@ async fn create(
             qos: qos.clone(),
             volume_quota,
             ue_ipv6,
+            pdn_type: pdu_session_type,
             smf_tunnel: ue_ipv6.and(smf.gtpu_tunnel(local_seid)),
             ..Default::default()
         },

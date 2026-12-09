@@ -2370,3 +2370,46 @@ async fn traffic_redirection() {
     assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
     assert_eq!(routes(), vec![(ROUTE_REDIRECT, 0, 80)], "unchanged");
 }
+
+/// Ethernet and Non-IP (Unstructured) PDU sessions (PDN Type, TS 29.244
+/// §8.2.79) are refused with Service not supported until the datapath
+/// serves them (ADR 0010); an IP one with a PDN Type is accepted.
+#[tokio::test]
+async fn non_ip_sessions_refused() {
+    let (_, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    for (seid, kind) in [(0x71, ies::pdn_type::ETHERNET), (0x72, ies::pdn_type::NON_IP)] {
+        let response = smf
+            .establish_with(
+                seid,
+                vec![
+                    ies::pdn_type(kind),
+                    tunnel_pdr(1, interface::ACCESS, 1, 1, None),
+                    far_to(1, interface::CORE, None),
+                ],
+            )
+            .await;
+        assert_eq!(cause_of(&response), cause::SERVICE_NOT_SUPPORTED, "PDN type {kind}");
+        assert_eq!(
+            response
+                .ie(t::OFFENDING_IE)
+                .and_then(|o| o.octets())
+                .map(<[u8]>::to_vec),
+            Some(t::PDN_TYPE.to_be_bytes().to_vec())
+        );
+    }
+    let response = smf
+        .establish_with(
+            0x73,
+            vec![
+                ies::pdn_type(ies::pdn_type::IPV4),
+                tunnel_pdr(5, interface::ACCESS, 1, 2, None),
+                far_to(2, interface::CORE, None),
+                downlink_pdr(UE, None),
+                forwarding_far(),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+}

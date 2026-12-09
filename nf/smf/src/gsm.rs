@@ -23,29 +23,69 @@ pub const PDU_SESSION_TYPE_IPV4: u8 = 1;
 pub const PDU_SESSION_TYPE_IPV6: u8 = 2;
 pub const PDU_SESSION_TYPE_IPV4V6: u8 = 3;
 
+/// PDU session types (TS 24.501 §9.11.4.11), continued: the types that are
+/// not IP (TS 23.501 §5.6.10, ADR 0010).
+pub const PDU_SESSION_TYPE_UNSTRUCTURED: u8 = 4;
+pub const PDU_SESSION_TYPE_ETHERNET: u8 = 5;
+
+/// The PDU session types a session may have: those the DNN serves (its
+/// address pools, its Ethernet or Unstructured data network) and the
+/// subscription allows (TS 29.503 PduSessionTypes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionTypes {
+    pub ipv4: bool,
+    pub ipv6: bool,
+    /// IPv4v6, when both families are: false if the subscription allows
+    /// only one at a time.
+    pub ipv4v6: bool,
+    pub unstructured: bool,
+    pub ethernet: bool,
+    /// The subscription's default, for a UE that asks for none.
+    pub default: Option<u8>,
+}
+
 /// The PDU session type for a session the UE asks to be `requested` (none:
-/// it did not say), on a DNN with IPv4 and/or IPv6 addresses (TS 24.501
-/// §6.4.1.2, §6.4.1.4.3): the type, and the cause to give with it if it is
-/// narrower than asked; `Err` with the cause to reject with.
-pub fn session_type(requested: Option<u8>, ipv4: bool, ipv6: bool) -> Result<(u8, Option<u8>), u8> {
+/// it did not say), of those `allowed` (TS 24.501 §6.4.1.2, §6.4.1.4.3):
+/// the type, and the cause to give with it if it is narrower than asked;
+/// `Err` with the cause to reject with.
+pub fn session_type(requested: Option<u8>, allowed: SessionTypes) -> Result<(u8, Option<u8>), u8> {
     use cause::*;
-    match (requested.unwrap_or(PDU_SESSION_TYPE_IPV4V6), ipv4, ipv6) {
-        (PDU_SESSION_TYPE_IPV4, true, _) => Ok((PDU_SESSION_TYPE_IPV4, None)),
-        (PDU_SESSION_TYPE_IPV4, false, _) => Err(PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED),
-        (PDU_SESSION_TYPE_IPV6, _, true) => Ok((PDU_SESSION_TYPE_IPV6, None)),
-        (PDU_SESSION_TYPE_IPV6, _, false) => Err(PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
-        (PDU_SESSION_TYPE_IPV4V6, true, true) => Ok((PDU_SESSION_TYPE_IPV4V6, None)),
-        (PDU_SESSION_TYPE_IPV4V6, true, false) => Ok((
+    let SessionTypes {
+        ipv4,
+        ipv6,
+        ipv4v6,
+        unstructured,
+        ethernet,
+        default,
+    } = allowed;
+    match requested.or(default).unwrap_or(PDU_SESSION_TYPE_IPV4V6) {
+        PDU_SESSION_TYPE_IPV4 if ipv4 => Ok((PDU_SESSION_TYPE_IPV4, None)),
+        PDU_SESSION_TYPE_IPV4 if ipv6 => Err(PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED),
+        PDU_SESSION_TYPE_IPV6 if ipv6 => Ok((PDU_SESSION_TYPE_IPV6, None)),
+        PDU_SESSION_TYPE_IPV6 if ipv4 => Err(PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
+        PDU_SESSION_TYPE_IPV4V6 if ipv4 && ipv6 && ipv4v6 => Ok((PDU_SESSION_TYPE_IPV4V6, None)),
+        PDU_SESSION_TYPE_IPV4V6 if ipv4 => Ok((
             PDU_SESSION_TYPE_IPV4,
             requested.map(|_| PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
         )),
-        (PDU_SESSION_TYPE_IPV4V6, false, true) => Ok((
+        PDU_SESSION_TYPE_IPV4V6 if ipv6 => Ok((
             PDU_SESSION_TYPE_IPV6,
             requested.map(|_| PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED),
         )),
+        PDU_SESSION_TYPE_UNSTRUCTURED if unstructured => Ok((PDU_SESSION_TYPE_UNSTRUCTURED, None)),
+        PDU_SESSION_TYPE_ETHERNET if ethernet => Ok((PDU_SESSION_TYPE_ETHERNET, None)),
         _ => Err(UNKNOWN_PDU_SESSION_TYPE),
     }
 }
+
+/// Whether a PDU session of type `t` is IP: IPv4, IPv6 or IPv4v6.
+pub fn is_ip(t: u8) -> bool {
+    matches!(
+        t,
+        PDU_SESSION_TYPE_IPV4 | PDU_SESSION_TYPE_IPV6 | PDU_SESSION_TYPE_IPV4V6
+    )
+}
+
 /// SSC mode 1 (TS 24.501 §9.11.4.16).
 pub const SSC_MODE_1: u8 = 1;
 
@@ -197,7 +237,10 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
     if let Some(c) = a.cause {
         m.ies.set(iei::CAUSE, vec![c]).expect("defined");
     }
-    m.ies.set(iei::PDU_ADDRESS, address).expect("defined");
+    // Only an IP session has one (§8.3.2.1.5).
+    if is_ip(a.pdu_session_type) {
+        m.ies.set(iei::PDU_ADDRESS, address).expect("defined");
+    }
     m.ies.set(iei::S_NSSAI, a.s_nssai.encode()).expect("defined");
     m.ies
         .set(iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS, {
@@ -302,14 +345,54 @@ mod tests {
 
     #[test]
     fn session_types() {
+        let ip = |ipv4, ipv6| SessionTypes {
+            ipv4,
+            ipv6,
+            ipv4v6: true,
+            ..Default::default()
+        };
         // Asked IPv4v6 where only IPv4 is: IPv4, with #50.
-        assert_eq!(session_type(Some(3), true, false), Ok((1, Some(50))));
-        assert_eq!(session_type(Some(3), false, true), Ok((2, Some(51))));
-        assert_eq!(session_type(Some(3), true, true), Ok((3, None)));
-        assert_eq!(session_type(None, true, false), Ok((1, None)), "no cause if none asked");
-        assert_eq!(session_type(Some(2), true, false), Err(50));
-        assert_eq!(session_type(Some(1), false, true), Err(51));
-        assert_eq!(session_type(Some(5), true, true), Err(28), "Ethernet");
+        assert_eq!(session_type(Some(3), ip(true, false)), Ok((1, Some(50))));
+        assert_eq!(session_type(Some(3), ip(false, true)), Ok((2, Some(51))));
+        assert_eq!(session_type(Some(3), ip(true, true)), Ok((3, None)));
+        assert_eq!(
+            session_type(None, ip(true, false)),
+            Ok((1, None)),
+            "no cause if none asked"
+        );
+        assert_eq!(session_type(Some(2), ip(true, false)), Err(50));
+        assert_eq!(session_type(Some(1), ip(false, true)), Err(51));
+        assert_eq!(session_type(Some(5), ip(true, true)), Err(28), "Ethernet not served");
+        assert_eq!(
+            session_type(Some(4), ip(true, true)),
+            Err(28),
+            "Unstructured not served"
+        );
+        // The subscription allows IPv4 and IPv6 but not both at once.
+        let single = SessionTypes {
+            ipv4v6: false,
+            ..ip(true, true)
+        };
+        assert_eq!(session_type(Some(3), single), Ok((1, Some(50))));
+        // Ethernet and Unstructured data networks.
+        let ethernet = SessionTypes {
+            ethernet: true,
+            default: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(session_type(Some(5), ethernet), Ok((5, None)));
+        assert_eq!(
+            session_type(None, ethernet),
+            Ok((5, None)),
+            "the subscription's default"
+        );
+        assert_eq!(session_type(Some(1), ethernet), Err(28));
+        let unstructured = SessionTypes {
+            unstructured: true,
+            ..Default::default()
+        };
+        assert_eq!(session_type(Some(4), unstructured), Ok((4, None)));
+        assert!(!is_ip(4) && !is_ip(5) && is_ip(3));
     }
 
     #[test]

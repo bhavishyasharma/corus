@@ -159,6 +159,8 @@ pub fn setup_request_transfer(
     let session_type = match pdu_session_type {
         crate::gsm::PDU_SESSION_TYPE_IPV6 => PDUSessionType::IPV6,
         crate::gsm::PDU_SESSION_TYPE_IPV4V6 => PDUSessionType::IPV4V6,
+        crate::gsm::PDU_SESSION_TYPE_ETHERNET => PDUSessionType::ETHERNET,
+        crate::gsm::PDU_SESSION_TYPE_UNSTRUCTURED => PDUSessionType::UNSTRUCTURED,
         _ => PDUSessionType::IPV4,
     };
     let entry = |id, criticality, value| PDUSessionResourceSetupRequestTransferProtocolIEs_Entry {

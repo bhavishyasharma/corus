@@ -181,6 +181,8 @@ pub fn pdu_session_type_name(t: u8) -> &'static str {
     match t {
         crate::gsm::PDU_SESSION_TYPE_IPV6 => "IPV6",
         crate::gsm::PDU_SESSION_TYPE_IPV4V6 => "IPV4V6",
+        crate::gsm::PDU_SESSION_TYPE_UNSTRUCTURED => "UNSTRUCTURED",
+        crate::gsm::PDU_SESSION_TYPE_ETHERNET => "ETHERNET",
         _ => "IPV4",
     }
 }

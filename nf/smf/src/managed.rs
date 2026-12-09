@@ -8,7 +8,8 @@
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-smf`: a serving SCP; per DNN the UE address pools
 //!   (`pool` for IPv4, `ipv6-pool` for IPv6 /64s, either or both: ADR 0007),
-//!   DNS servers and Session-AMBR (the NRM has no attributes for them);
+//!   DNS servers, Session-AMBR and whether it takes Ethernet or
+//!   Unstructured sessions (ADR 0010) (the NRM has no attributes for them);
 //!   peers' addresses; the usage report period.
 
 use std::collections::BTreeMap;
@@ -35,6 +36,11 @@ pub struct DnnSettings {
     pub ipv6_pool: Option<String>,
     #[serde(default)]
     pub dns6: Vec<std::net::Ipv6Addr>,
+    /// Ethernet and Unstructured PDU sessions (ADR 0010).
+    #[serde(default)]
+    pub ethernet: bool,
+    #[serde(default)]
+    pub unstructured: bool,
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
 }
@@ -116,6 +122,8 @@ impl Function for Smf {
                     dns: s.dns.clone(),
                     ipv6_pool: s.ipv6_pool.clone(),
                     dns6: s.dns6.clone(),
+                    ethernet: s.ethernet,
+                    unstructured: s.unstructured,
                     ambr_uplink_kbps: s.ambr_uplink_kbps,
                     ambr_downlink_kbps: s.ambr_downlink_kbps,
                 });

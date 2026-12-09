@@ -207,6 +207,9 @@ pub struct Rules {
     /// 23.501 §5.6.7): the session's uplink goes through it, and its
     /// downlink comes back through it.
     pub n6_tunnel: Option<ies::N6Tunnel>,
+    /// The PDU session type, as TS 24.501 numbers it (and PFCP's PDN Type,
+    /// §8.2.79, does too); 0 for the type the UE's addresses give.
+    pub pdn_type: u8,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -219,6 +222,23 @@ pub async fn establish(
     rules: Rules,
 ) -> Result<Established, N4Error> {
     let usage_period = rules.usage_period;
+    let pdn_type = match (rules.pdn_type, ue_ipv4, rules.ue_ipv6) {
+        (0, Some(_), Some(_)) => ies::pdn_type::IPV4V6,
+        (0, None, Some(_)) => ies::pdn_type::IPV6,
+        (0, _, _) => ies::pdn_type::IPV4,
+        (t, _, _) => t,
+    };
+    // The UE's addresses, for an IP session.
+    let ue_ip = |destination| {
+        (ue_ipv4.is_some() || rules.ue_ipv6.is_some()).then(|| {
+            ies::UeIp {
+                ipv4: ue_ipv4,
+                ipv6: rules.ue_ipv6,
+                destination,
+            }
+            .to_ie()
+        })
+    };
     let uplink_pdr = Ie::grouped(
         t::CREATE_PDR,
         vec![
@@ -231,13 +251,10 @@ pub async fn establish(
                     ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
                     choose_n3(Some(N3_CHOOSE_ID)).to_ie(),
                     ies::network_instance(dnn),
-                    ies::UeIp {
-                        ipv4: ue_ipv4,
-                        ipv6: rules.ue_ipv6,
-                        destination: false,
-                    }
-                    .to_ie(),
-                ],
+                ]
+                .into_iter()
+                .chain(ue_ip(false))
+                .collect(),
             ),
             n3_removal(),
             ies::far_id(1),
@@ -252,16 +269,13 @@ pub async fn establish(
             ies::precedence(255),
             Ie::grouped(
                 t::PDI,
-                vec![
-                    ies::source_interface(interface::CORE),
-                    ies::network_instance(dnn),
-                    ies::UeIp {
-                        ipv4: ue_ipv4,
-                        ipv6: rules.ue_ipv6,
-                        destination: true,
-                    }
-                    .to_ie(),
-                ],
+                vec![ies::source_interface(interface::CORE), ies::network_instance(dnn)]
+                    .into_iter()
+                    .chain(ue_ip(true))
+                    // An Ethernet session's downlink: every frame for the
+                    // MAC addresses learned from its uplink (§5.13.1).
+                    .chain((pdn_type == ies::pdn_type::ETHERNET).then(ies::ethernet_pdu_session_information))
+                    .collect(),
             ),
             ies::far_id(2),
             ies::urr_id(1),
@@ -426,11 +440,7 @@ pub async fn establish(
                 }
                 .to_ie(),
                 // Conditional: present for a PDU session (§7.5.2.1).
-                ies::pdn_type(match (ue_ipv4, rules.ue_ipv6) {
-                    (Some(_), Some(_)) => ies::pdn_type::IPV4V6,
-                    (None, Some(_)) => ies::pdn_type::IPV6,
-                    _ => ies::pdn_type::IPV4,
-                }),
+                ies::pdn_type(pdn_type),
                 uplink_pdr,
                 downlink_pdr,
                 uplink_far,

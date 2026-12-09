@@ -119,6 +119,10 @@ pub struct DnnConfig {
     /// UE IPv6 /64 prefixes, as `a:b:c::/len` (ADR 0007).
     pub ipv6_pool: Option<String>,
     pub dns6: Vec<std::net::Ipv6Addr>,
+    /// Whether the data network takes Ethernet PDU sessions, and
+    /// Unstructured ones (ADR 0010); they need no address pool.
+    pub ethernet: bool,
+    pub unstructured: bool,
     /// Session-AMBR, in kbit/s.
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
@@ -134,6 +138,8 @@ impl Default for DnnConfig {
             dns: vec![Ipv4Addr::new(8, 8, 8, 8)],
             ipv6_pool: None,
             dns6: Vec::new(),
+            ethernet: false,
+            unstructured: false,
             ambr_uplink_kbps: 1_000_000,
             ambr_downlink_kbps: 1_000_000,
         }

@@ -1152,6 +1152,17 @@ impl Sessions {
         let mut ue_chosen = Vec::new();
         let mut choose_ids: HashMap<u8, u32> = HashMap::new();
         let result = (|| -> Result<(), Reject> {
+            // Ethernet and Non-IP (Unstructured) PDU sessions are not served
+            // yet (ADR 0010): refused whole, not left matching nothing.
+            let kind = request
+                .ie(t::PDN_TYPE)
+                .and_then(|p| p.octets()?.first().map(|k| k & 0x07));
+            if matches!(kind, Some(ies::pdn_type::ETHERNET | ies::pdn_type::NON_IP)) {
+                return Err(Reject {
+                    offending: Some(t::PDN_TYPE),
+                    ..Reject::new(cause::SERVICE_NOT_SUPPORTED)
+                });
+            }
             for ie in request.all(t::CREATE_PDR) {
                 let (id, pdr) = self.parse_pdr(ie, &mut choose_ids)?;
                 if pdr.chosen {
