@@ -498,6 +498,26 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, 
                 .to_ie(),
             ];
             pdi.extend(filters(false));
+            // A steered uplink gets its own FAR naming the forwarding
+            // policy (TS 29.244 §5.2.1, §8.2.40).
+            if let Some(policy) = &rule.steer_uplink {
+                out.push(Ie::grouped(
+                    t::CREATE_FAR,
+                    vec![
+                        ies::far_id(rule.uplink_far_id()),
+                        ies::apply_action(apply_action::FORW),
+                        Ie::grouped(
+                            t::FORWARDING_PARAMETERS,
+                            vec![
+                                ies::destination_interface(interface::CORE),
+                                ies::network_instance(dnn),
+                                ies::interface_type(ies::interface_type::N6),
+                                ies::forwarding_policy(policy),
+                            ],
+                        ),
+                    ],
+                ));
+            }
             out.push(Ie::grouped(
                 t::CREATE_PDR,
                 vec![
@@ -505,7 +525,7 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, 
                     ies::precedence(u32::from(rule.precedence)),
                     Ie::grouped(t::PDI, pdi),
                     n3_removal(),
-                    ies::far_id(1),
+                    ies::far_id(rule.uplink_far_id()),
                     ies::urr_id(1),
                     ies::qer_id(1),
                     ies::qer_id(qos::qer_id(rule.qfi)),
@@ -563,6 +583,9 @@ pub async fn update_flows(
             let (has_up, has_down) = rule.directions();
             if has_up {
                 remove.push(Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(up)]));
+                if rule.steer_uplink.is_some() {
+                    remove.push(Ie::grouped(t::REMOVE_FAR, vec![ies::far_id(rule.uplink_far_id())]));
+                }
             }
             if has_down {
                 remove.push(Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(down)]));

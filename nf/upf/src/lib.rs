@@ -56,9 +56,16 @@ pub fn datapath(config: &Config) -> anyhow::Result<Arc<dyn Datapath>> {
                 IpAddr::V4(a) if !a.is_unspecified() => Some(a),
                 _ => None,
             }),
-            &std::iter::once(config.n6.interface.clone())
-                .chain(config.n6_networks.iter().map(|n| n.interface.clone()))
-                .collect::<Vec<_>>(),
+            (
+                &std::iter::once(config.n6.interface.clone())
+                    .chain(config.n6_networks.iter().map(|n| n.interface.clone()))
+                    .collect::<Vec<_>>(),
+                &config
+                    .forwarding_policies
+                    .iter()
+                    .map(|p| (p.interface.clone(), p.next_hop))
+                    .collect::<Vec<_>>(),
+            ),
             *skb_mode,
         )?)),
         #[cfg(not(target_os = "linux"))]
@@ -109,7 +116,14 @@ where
         Sessions::new(node_id.clone(), config.n3.address, datapath)
             .with_n3_ipv6(config.n3.address6)
             .with_networks(networks, routing)
-            .with_pools(config.ue_pools.clone()),
+            .with_pools(config.ue_pools.clone())
+            .with_forwarding_policies(
+                config
+                    .forwarding_policies
+                    .iter()
+                    .map(|p| p.identifiers.clone())
+                    .collect(),
+            ),
     );
     tracing::info!(addr = %socket.local_addr()?, n3 = %config.n3.address, "UPF serving N4");
     let events = sessions.datapath().take_events();

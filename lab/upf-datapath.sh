@@ -27,6 +27,10 @@
 # delay of the GTP-U path to its gNB (§5.24.5), from the UPF's Echo
 # Requests, and the flow's packet delay (§5.24.4), from the UPF's QoS
 # monitoring packets, which the scripted gNB answers as TS 38.415 says.
+# Last, traffic steering (ADR 0009): a fourth session (UE 10.45.0.5) whose
+# UDP to the DN host's port 6000 is steered to a service function on an
+# N6-LAN (netns sf, 10.203.0.2) by its Forwarding Policy; the function
+# sees it and answers the UE, through the UPF, to the gNB.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -38,6 +42,7 @@ FORWARDING_TEID=0x88
 TARGET_TEID=0x99
 GNB6_TEID=0x66
 RATED_TEID=0x55
+STEERED_TEID=0x44
 
 cleanup() {
   status=$?
@@ -62,7 +67,20 @@ cleanup
 
 # The UPF's bootstrap, with its managed objects in memory; then, as its EM
 # would, corus-test-em creates them (lab/nrm/upf.json: N3 and N6 are the
-# interfaces with EP_N3's and EP_N6's addresses, N4 at 127.0.0.2:8805).
+# interfaces with EP_N3's and EP_N6's addresses, N4 at 127.0.0.2:8805),
+# with an N6-LAN to the service function in sf: an EP_N6 whose vendor data
+# gives it Forwarding Policy "sfc", its remoteAddress the next hop.
+python3 - "$LAB/nrm/upf.json" > "$LOG/upf-datapath-nrm.json" <<'PY'
+import json, sys
+me = json.load(open(sys.argv[1]))
+upf = me["UpfFunction"][0]
+upf["EP_N6"].append({"id": "sfc", "attributes": {
+    "localAddress": {"addressWithVlan": {"iPAddress": "10.203.0.1"}}, "remoteAddress": "10.203.0.2"}})
+upf.setdefault("VsDataContainer", []).append({"id": "corus", "attributes": {
+    "vsDataType": "corus-upf", "vsDataFormatVersion": "corus-upf/1",
+    "vsData": {"n6-forwarding-policies": {"sfc": ["sfc"]}}}})
+json.dump(me, sys.stdout, indent=1)
+PY
 cat > "$LOG/upf-datapath.toml" <<CONF
 [mns]
 bind = "127.0.0.1:7916"
@@ -75,7 +93,7 @@ skb-mode = true
 CONF
 RUST_LOG=info "$B/corus-upf" --config "$LOG/upf-datapath.toml" > "$RUN/upf.log" 2>&1 &
 for _ in $(seq 100); do grep -q "provisioning MnS ready" "$RUN/upf.log" && break; sleep 0.1; done
-"$B/corus-test-em" http://127.0.0.1:7916/ProvMnS/v19 "$LAB/nrm/upf.json" > "$RUN/em.log" 2>&1
+"$B/corus-test-em" http://127.0.0.1:7916/ProvMnS/v19 "$LOG/upf-datapath-nrm.json" > "$RUN/em.log" 2>&1
 # Loading the eBPF object takes a moment; wait until N4 is up.
 for _ in $(seq 100); do grep -q "UPF serving N4" "$RUN/upf.log" && break; sleep 0.1; done
 PFCP_SESSION_UE_IPV6=fd00:45:: "$B/pfcp-session" 127.0.0.2:8805 10.45.0.2 10.200.0.2 $GNB_TEID \
@@ -517,3 +535,100 @@ grep '^qos' "$RUN/pfcp-session-rated.out" | tail -3 | tee -a "$RUN/test.out"
 awk '$1 == "qos" && $12 == 0 && $8 >= 3 && $9 >= 5 && $10 >= 8 { found = 1 } END { exit !found }' "$RUN/pfcp-session-rated.out" \
   || { echo "FAIL: no QoS monitoring report with the flow's packet delay"; exit 1; }
 echo "PASS: QoS monitoring reports the default flow's packet delay" | tee -a "$RUN/test.out"
+
+# Traffic steering (ADR 0009 step 1): UDP from the UE to 10.201.0.2 port
+# 6000 matches a PCC rule whose traffic control data names Forwarding
+# Policy "sfc"; the XDP program sends it to the N6-LAN's next hop, the
+# service function in sf, which never routes it on to dn. The function
+# answers the UE as the DN host would; that comes back on the N6-LAN and
+# down the session's tunnel to the gNB.
+PFCP_SESSION_BIND=127.0.0.5:0 PFCP_SESSION_STEER=sfc \
+  "$B/pfcp-session" 127.0.0.2:8805 10.45.0.5 10.200.0.2 $STEERED_TEID \
+  > "$RUN/pfcp-session-steered.out" 2>&1 &
+for _ in $(seq 150); do [ -s "$RUN/pfcp-session-steered.out" ] && break; sleep 0.1; done
+STEERED_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-steered.out")
+echo "uplink TEID with traffic steering $STEERED_UL_TEID"
+ip netns exec sf python3 - > "$RUN/sf.out" 2>&1 <<'PY' &
+import socket, struct, time
+# The function: what comes on sf0 for 10.201.0.2:6000 from the UE, seen
+# below IP (it is not this host's address), answered from that address.
+rx = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
+rx.bind(("sf0", 0))
+rx.settimeout(0.5)
+tx = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+seen, end = 0, time.time() + 10
+while time.time() < end:
+    try:
+        ip = rx.recv(4096)
+    except socket.timeout:
+        continue
+    if ip[9] != 17 or ip[12:16] != socket.inet_aton("10.45.0.5") or ip[16:20] != socket.inet_aton("10.201.0.2"):
+        continue
+    hl = (ip[0] & 0x0f) * 4
+    sport, dport = struct.unpack("!HH", ip[hl:hl + 4])
+    if dport != 6000:
+        continue
+    seen += 1
+    payload = b"steered " + ip[hl + 8:]
+    udp = struct.pack("!HHHH", 6000, sport, 8 + len(payload), 0) + payload
+    hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0,
+                      socket.inet_aton("10.201.0.2"), socket.inet_aton("10.45.0.5"))
+    hdr = hdr[:10] + struct.pack("!H", csum(hdr)) + hdr[12:]
+    tx.sendto(hdr + udp, ("10.45.0.5", 0))
+print(f"service function saw {seen} steered datagrams")
+PY
+SF_PID=$!
+ip netns exec ran python3 - "$STEERED_UL_TEID" "$STEERED_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, sys, time
+ul_teid, gnb_teid = int(sys.argv[1], 16), int(sys.argv[2], 16)
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+def udp4(src, dst, sport, dport, payload):
+    udp = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+    hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0,
+                      socket.inet_aton(src), socket.inet_aton(dst))
+    return hdr[:10] + struct.pack("!H", csum(hdr)) + hdr[12:] + udp
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.200.0.2", 2152))
+s.settimeout(1)
+time.sleep(0.5)
+got = None
+for attempt in range(5):
+    inner = udp4("10.45.0.5", "10.201.0.2", 7000, 6000, b"corus")
+    # A G-PDU with a PDU session container (UL, QFI 2).
+    s.sendto(struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner), ul_teid, 0, 0, 0x85)
+             + bytes([1, 0x10, 2, 0]) + inner, ("10.200.0.1", 2152))
+    end = time.time() + 1
+    while got is None and time.time() < end:
+        try:
+            data, frm = s.recvfrom(4096)
+        except socket.timeout:
+            break
+        flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+        if mtype != 0xff or teid != gnb_teid:
+            continue
+        off = 12 if flags & 0x07 else 8
+        while flags & 0x04 and data[off - 1]:
+            off += data[off] * 4
+        ip = data[off:]
+        if len(ip) > 28 and ip[9] == 17 and ip[28:].startswith(b"steered corus"):
+            got = ip
+    if got:
+        break
+    print(f"no answer from the service function for attempt {attempt + 1}")
+assert got is not None, "the steered datagram's answer did not reach the gNB"
+assert struct.unpack("!HH", got[20:24]) == (6000, 7000), "the answer's ports"
+print("PASS: UDP to port 6000 steered to the service function, and its answer reached the gNB")
+PY
+wait $SF_PID || true
+cat "$RUN/sf.out" | tee -a "$RUN/test.out"
+grep -q "saw [1-9]" "$RUN/sf.out" || { echo "FAIL: the service function saw nothing"; exit 1; }
+echo "PASS: traffic steering to an N6-LAN" | tee -a "$RUN/test.out"

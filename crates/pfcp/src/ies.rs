@@ -1339,6 +1339,23 @@ pub fn qos_monitoring_report(qfi_value: u8, measurement: QosMeasurement, time: u
     Ie::grouped(t::QOS_MONITORING_REPORT, ies)
 }
 
+/// Forwarding Policy (§8.2.23): the identifier of a policy configured in
+/// the UP function.
+pub fn forwarding_policy(id: &str) -> Ie {
+    let id = &id.as_bytes()[..id.len().min(255)];
+    let mut v = vec![id.len() as u8];
+    v.extend_from_slice(id);
+    Ie::new(t::FORWARDING_POLICY, v)
+}
+
+/// The identifier of a Forwarding Policy.
+pub fn read_forwarding_policy(ie: &Ie) -> Result<String, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    let len = usize::from(*o.first().ok_or(Error::Truncated)?);
+    let id = o.get(1..1 + len).ok_or(Error::Truncated)?;
+    String::from_utf8(id.to_vec()).map_err(|_| Error::Invalid("Forwarding Policy Identifier is not text"))
+}
+
 /// Timer (§8.2.35) of `seconds`, rounded up in the finest unit that
 /// holds it in 5 bits; 0 stops the timer.
 pub fn timer(ty: u16, seconds: u32) -> Ie {

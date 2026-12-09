@@ -2016,3 +2016,153 @@ async fn packet_delay_monitoring() {
     );
     assert_eq!(dl - 4, ul - 6);
 }
+
+/// Traffic steering (TS 29.244 §5.4.8): a FAR's Forwarding Policy sends
+/// its PDR's uplink flow to the policy's N6-LAN (the datapath's steering
+/// target, by the policy's index); the default uplink PDR's, everything
+/// else; PDRs from the N6-LAN are downlink flows; an unknown policy is a
+/// rule failure.
+#[tokio::test]
+async fn traffic_steering() {
+    use corus_pfcp::types::message as m;
+    use corus_upf::config::{Config, ForwardingPolicy, N3Config};
+    use corus_upf_common::ROUTE_STEER;
+    let config = Config {
+        n3: N3Config {
+            address: N3,
+            address6: None,
+            interface: "lo".into(),
+        },
+        forwarding_policies: vec![
+            ForwardingPolicy {
+                identifiers: vec!["antimalware".into()],
+                interface: "sf0".into(),
+                next_hop: Ipv4Addr::new(10, 203, 0, 2),
+            },
+            ForwardingPolicy {
+                identifiers: vec!["parental".into(), "video".into()],
+                interface: "sf1".into(),
+                next_hop: Ipv4Addr::new(10, 204, 0, 2),
+            },
+        ],
+        ..Default::default()
+    };
+    let memory = std::sync::Arc::new(corus_upf::datapath::Memory::default());
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    corus_upf::serve(&config, socket, memory.clone(), std::future::pending())
+        .await
+        .unwrap();
+    let mut smf = Peer::new(addr).await;
+    let setup = smf
+        .request(
+            m::ASSOCIATION_SETUP_REQUEST,
+            None,
+            vec![SMF.to_ie(), ies::recovery_time_stamp(1)],
+        )
+        .await;
+    let features = setup.ie(t::UP_FUNCTION_FEATURES).unwrap().octets().unwrap().to_vec();
+    assert!(features[0] & 0x08 != 0, "TRST: {features:02x?}");
+
+    let steered_far = |id: u32, policy: &str| {
+        Ie::grouped(
+            t::CREATE_FAR,
+            vec![
+                ies::far_id(id),
+                ies::apply_action(ies::apply_action::FORW),
+                Ie::grouped(
+                    t::FORWARDING_PARAMETERS,
+                    vec![
+                        ies::destination_interface(interface::CORE),
+                        ies::forwarding_policy(policy),
+                    ],
+                ),
+            ],
+        )
+    };
+    // UDP to port 5000 goes to the parental control chain; UDP from port
+    // 6000 coming back from the N6-LAN is downlink, with QFI 5.
+    let from_n6_lan = Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(7),
+            ies::precedence(20),
+            Ie::grouped(
+                t::PDI,
+                vec![
+                    ies::source_interface(interface::N6_LAN),
+                    ies::sdf_filter("permit out 17 from any 6000 to assigned"),
+                    ies::UeIpAddress {
+                        ipv4: UE,
+                        destination: true,
+                    }
+                    .to_ie(),
+                ],
+            ),
+            ies::far_id(9),
+            ies::qer_id(5),
+        ],
+    );
+    let established = smf
+        .establish_with(
+            0x60,
+            vec![
+                tunnel_pdr(5, interface::ACCESS, 1, 1, None),
+                far_to(1, interface::CORE, None),
+                tunnel_pdr(
+                    3,
+                    interface::ACCESS,
+                    1,
+                    3,
+                    Some("permit out 17 from any 5000 to assigned"),
+                ),
+                steered_far(3, "parental"),
+                downlink_pdr(UE, None),
+                from_n6_lan,
+                Ie::grouped(
+                    t::CREATE_QER,
+                    vec![ies::qer_id(5), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(5)],
+                ),
+                far_to(9, interface::ACCESS, Some((GNB, 0x77))),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let routes = || {
+        let mut r: Vec<(u8, u32, u16)> = memory
+            .ul_flows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (v.route, v.steer, u16::from_be(k.port)))
+            .collect();
+        r.sort();
+        r
+    };
+    assert_eq!(routes(), vec![(ROUTE_STEER, 1, 5000)], "to policy 1, port 5000");
+    assert!(
+        memory.flows.lock().unwrap().values().any(|v| v.qfi == 5),
+        "the N6-LAN PDR is a downlink flow"
+    );
+
+    // The default uplink steered to the antimalware chain too, behind
+    // port 5000's.
+    let update = |policy: &str| {
+        Ie::grouped(
+            t::UPDATE_FAR,
+            vec![
+                ies::far_id(1),
+                Ie::grouped(t::UPDATE_FORWARDING_PARAMETERS, vec![ies::forwarding_policy(policy)]),
+            ],
+        )
+    };
+    let response = smf.modify(seid, vec![update("antimalware")]).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert_eq!(routes(), vec![(ROUTE_STEER, 0, 0), (ROUTE_STEER, 1, 5000)]);
+
+    // A policy the UPF does not have.
+    let response = smf.modify(seid, vec![update("nonesuch")]).await;
+    assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
+    assert_eq!(routes(), vec![(ROUTE_STEER, 0, 0), (ROUTE_STEER, 1, 5000)], "unchanged");
+}

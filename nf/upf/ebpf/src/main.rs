@@ -14,7 +14,12 @@
 //!   IPv6/UDP/GTP-U headers, as the gNB's address is (with a PDU session
 //!   container holding the QFI, and the FAR's DSCP; over IPv6, the UDP
 //!   checksum) and is redirected out of the N3 interface to the gNB. One too long for the N3 MTU once encapsulated
-//!   goes to userspace, which sends it fragmented.
+//!   goes to userspace, which sends it fragmented. It is also on each
+//!   N6-LAN's interface (traffic steering): packets coming back from
+//!   there to UEs are downlink like any other.
+//! - Traffic steering: an uplink packet whose flow is `ROUTE_STEER` goes
+//!   straight out of its Forwarding Policy's interface to its next hop
+//!   (`STEERS`).
 //!
 //! - A downlink packet for a UE in CM-IDLE (an `ACTION_BUFFER` rule) is
 //!   copied to a ring buffer for userspace to hold, and dropped.
@@ -46,8 +51,8 @@ use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE,
     BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, COUNTER_DOWNLINK,
     COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT,
-    LINK_LOCAL6, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_LOCAL, ROUTE_TUNNEL, RateWindow,
-    UplinkRule, Usage, remote_v4,
+    LINK_LOCAL6, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_LOCAL, ROUTE_STEER, ROUTE_TUNNEL,
+    RateWindow, STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -98,6 +103,10 @@ static FLOW_POLICERS: HashMap<FlowPolicerKey, Policer> = HashMap::with_max_entri
 static USAGE: PerCpuHashMap<FlowPolicerKey, Usage> = PerCpuHashMap::with_max_entries(65_536, 0);
 
 /// This UPF's settings (`CONFIG_MAP`).
+/// Where steered uplink packets go, by Forwarding Policy index.
+#[map(name = "STEERS")]
+static STEERS: Array<Steer> = Array::with_max_entries(STEER_ENTRIES, 0);
+
 #[map(name = "CONFIG")]
 static CONFIG: Array<u32> = Array::with_max_entries(CONFIG_ENTRIES, 0);
 
@@ -598,8 +607,25 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     }
     // Counted for the flow the packet was marked with, or the default one.
     let counted_qfi = if qfi != 0 { qfi } else { rule.qfi };
+    // Steered to an N6-LAN (a Forwarding Policy): straight out of its
+    // interface to its next hop. Until that is resolved, the kernel routes
+    // the packet as any other.
+    if let Some(f) = flow.filter(|f| f.route == ROUTE_STEER) {
+        if let Some(steer) = STEERS.get(f.steer) {
+            let steer = *steer;
+            if steer.ifindex != 0 {
+                count(COUNTER_UPLINK);
+                add_usage(rule.session, counted_qfi, octets, true);
+                unsafe {
+                    ptr::write_unaligned(at::<[u8; 6]>(ctx, 0)?, steer.dmac);
+                    ptr::write_unaligned(at::<[u8; 6]>(ctx, 6)?, steer.smac);
+                }
+                return Ok(unsafe { bpf_redirect(steer.ifindex, 0) } as u32);
+            }
+        }
+    }
     let tunnel = match flow.map(|f| f.route) {
-        Some(ROUTE_LOCAL) => false,
+        Some(ROUTE_LOCAL | ROUTE_STEER) => false,
         Some(ROUTE_TUNNEL) => true,
         _ => rule.action == ACTION_TUNNEL,
     };

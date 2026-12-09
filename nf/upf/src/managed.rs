@@ -9,7 +9,10 @@
 //!   The first `EP_N6` is the default data network; each other one serves
 //!   the Network Instances (DNNs) vendor data lists for it
 //!   (`n6-network-instances`: TS 28.541 does not say which data network an
-//!   `EP_N6` serves).
+//!   `EP_N6` serves). An `EP_N6` that vendor data lists Forwarding Policy
+//!   Identifiers for (`n6-forwarding-policies`) is an N6-LAN instead
+//!   (traffic steering, ADR 0009): its `remoteAddress` is the next hop
+//!   steered packets go to.
 //! - Vendor data `corus-upf`: the N3 or N6 interface by name, only where
 //!   no interface has the managed address (an address on another host, as
 //!   in the lab's network namespaces).
@@ -25,7 +28,7 @@ use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, DatapathConfig, N3Config, N4Config, N6Config, N6Network};
+use crate::config::{Config, DatapathConfig, ForwardingPolicy, N3Config, N4Config, N6Config, N6Network};
 
 /// `vsData` of the `corus-upf` container.
 #[derive(Debug, Default, Deserialize)]
@@ -38,6 +41,9 @@ pub struct VsData {
     /// The Network Instances each `EP_N6` other than the first serves, by
     /// its id.
     pub n6_network_instances: std::collections::BTreeMap<String, Vec<String>>,
+    /// The Forwarding Policy Identifiers of each `EP_N6` that is an N6-LAN
+    /// for traffic steering, by its id.
+    pub n6_forwarding_policies: std::collections::BTreeMap<String, Vec<String>>,
     /// The network interface of each `EP_N6` other than the first, by its
     /// id, where none has its address.
     pub n6_interfaces: std::collections::BTreeMap<String, String>,
@@ -125,13 +131,18 @@ impl Function for Upf {
         };
         // The other data networks.
         let mut n6_networks = Vec::new();
+        let mut forwarding_policies = Vec::new();
         for (id, local, remote) in host::endpoints(ctx.function, "EP_N6")?.into_iter().skip(1) {
-            let network_instances = vs.n6_network_instances.get(&id).cloned().ok_or_else(|| {
-                bad(
+            let policies = vs.n6_forwarding_policies.get(&id).cloned();
+            let network_instances = vs.n6_network_instances.get(&id).cloned();
+            if policies.is_none() && network_instances.is_none() {
+                return Err(bad(
                     "EP_N6",
-                    format!("EP_N6 {id}: vendor data n6-network-instances must say which Network Instances it serves"),
-                )
-            })?;
+                    format!(
+                        "EP_N6 {id}: vendor data n6-network-instances or n6-forwarding-policies must say what it serves"
+                    ),
+                ));
+            }
             let interface = match vs
                 .n6_interfaces
                 .get(&id)
@@ -152,11 +163,32 @@ impl Function for Upf {
                 Some(IpAddr::V4(a)) => Some(a).filter(|g| !g.is_unspecified()),
                 Some(IpAddr::V6(_)) => return Err(bad("EP_N6", "this UPF routes to IPv4 data networks only")),
             };
-            n6_networks.push(N6Network {
-                network_instances,
-                interface,
-                gateway,
-            });
+            match (policies, network_instances) {
+                (Some(identifiers), None) => {
+                    let next_hop = gateway.ok_or_else(|| {
+                        bad(
+                            "EP_N6",
+                            format!("EP_N6 {id}: an N6-LAN needs its remoteAddress, the next hop"),
+                        )
+                    })?;
+                    forwarding_policies.push(ForwardingPolicy {
+                        identifiers,
+                        interface,
+                        next_hop,
+                    });
+                }
+                (None, Some(network_instances)) => n6_networks.push(N6Network {
+                    network_instances,
+                    interface,
+                    gateway,
+                }),
+                _ => {
+                    return Err(bad(
+                        "EP_N6",
+                        format!("EP_N6 {id}: either a data network or an N6-LAN, not both"),
+                    ));
+                }
+            }
         }
         let n4 = if n4.port() == 0 {
             SocketAddr::new(n4.ip(), corus_pfcp::PORT)
@@ -184,6 +216,7 @@ impl Function for Upf {
                 gateway: gateway.filter(|g| *g != Ipv4Addr::UNSPECIFIED),
             },
             n6_networks,
+            forwarding_policies,
             ue_pools: ue_pools(ctx.function)?,
             datapath: deployment.datapath,
         })
@@ -323,6 +356,43 @@ mod tests {
         assert_eq!(config.n6_networks.len(), 1);
         assert_eq!(config.n6_networks[0].network_instances, ["ims"]);
         assert_eq!(config.n6_networks[0].gateway, Some(Ipv4Addr::new(10, 202, 0, 2)));
+    }
+
+    /// An EP_N6 that vendor data lists Forwarding Policy Identifiers for is
+    /// an N6-LAN, its remoteAddress the next hop.
+    #[test]
+    fn forwarding_policies() {
+        let mut me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/upf.json")).unwrap();
+        me["UpfFunction"][0]["EP_N6"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "sfc",
+                "attributes": {
+                    "localAddress": { "addressWithVlan": { "iPAddress": "10.203.0.1" } },
+                    "remoteAddress": "10.203.0.2"
+                }
+            }));
+        me["UpfFunction"][0]["VsDataContainer"] = serde_json::json!([{
+            "id": "corus",
+            "attributes": {
+                "vsDataType": "corus-upf",
+                "vsDataFormatVersion": "corus-upf/1",
+                "vsData": {
+                    "n6-forwarding-policies": { "sfc": ["parental", "antimalware"] },
+                    "n6-interfaces": { "sfc": "veth-sf" }
+                }
+            }
+        }]);
+        let deployment: toml::Table = toml::from_str("").unwrap();
+        let config = corus_mns::host::derive_seed(Upf, &me, &deployment).unwrap();
+        assert!(config.n6_networks.is_empty());
+        let p = &config.forwarding_policies[0];
+        assert_eq!(p.identifiers, ["parental", "antimalware"]);
+        assert_eq!(
+            (p.interface.as_str(), p.next_hop),
+            ("veth-sf", Ipv4Addr::new(10, 203, 0, 2))
+        );
     }
 
     /// UE address pools from upfInfo's DNNs (TS 28.541 DnnUpfInfoItem).

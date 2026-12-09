@@ -24,8 +24,8 @@ use tokio::sync::mpsc;
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
     COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey,
-    FlowValue, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, PACKET_RATE_MAP, POLICER_MAP, PacketRates, Policer, TUNNEL_MAP,
-    UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    FlowValue, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, PACKET_RATE_MAP, POLICER_MAP, PacketRates, Policer, STEER_MAP,
+    STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -78,16 +78,21 @@ impl std::fmt::Debug for Ebpf {
 
 impl Ebpf {
     /// Load the object and attach `upf_n3` to `n3` (whose address is
-    /// `n3_address`) and `upf_n6` to `n6`.
+    /// `n3_address`) and `upf_n6` to each N6 interface and each Forwarding
+    /// Policy's (`policies`: its interface and next hop, by index).
     pub fn load(
         object: &Path,
         n3: &str,
         n3_address: Ipv4Addr,
         n3_address6: Option<std::net::Ipv6Addr>,
         n4_address: Option<Ipv4Addr>,
-        n6_interfaces: &[String],
+        (n6_interfaces, policies): (&[String], &[(String, Ipv4Addr)]),
         skb_mode: bool,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            policies.len() <= STEERS as usize,
+            "at most {STEERS} Forwarding Policies"
+        );
         let n6 = n6_interfaces.first().context("no N6 interface")?.as_str();
         // Without it (no CAP_NET_RAW) the UPF still forwards; only uplink
         // G-PDUs that arrive in fragments are dropped.
@@ -104,9 +109,15 @@ impl Ebpf {
         );
         let mut ebpf = aya::Ebpf::load_file(object).with_context(|| format!("loading {}", object.display()))?;
         let mode = if skb_mode { XdpMode::Skb } else { XdpMode::Default };
-        // upf_n6 on every N6 interface (a data network each).
-        let attachments =
-            std::iter::once((N3_PROGRAM, n3)).chain(n6_interfaces.iter().map(|i| (N6_PROGRAM, i.as_str())));
+        // upf_n6 on every N6 interface (a data network each) and N6-LAN
+        // (a Forwarding Policy's; several may share one).
+        let mut n6_all: Vec<&str> = n6_interfaces.iter().map(String::as_str).collect();
+        for (i, _) in policies {
+            if !n6_all.contains(&i.as_str()) {
+                n6_all.push(i);
+            }
+        }
+        let attachments = std::iter::once((N3_PROGRAM, n3)).chain(n6_all.into_iter().map(|i| (N6_PROGRAM, i)));
         for (name, interface) in attachments {
             let program: &mut Xdp = ebpf
                 .program_mut(name)
@@ -143,6 +154,10 @@ impl Ebpf {
             }
         }
         let flow_policers = Mutex::new(HashMap::try_from(map(FLOW_POLICER_MAP)?)?);
+        let steers: Array<MapData, [u8; Steer::SIZE]> = Array::try_from(map(STEER_MAP)?)?;
+        if !policies.is_empty() {
+            spawn_steering(steers, policies.to_vec())?;
+        }
         let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
         let (events_tx, events) = mpsc::unbounded_channel();
         spawn_buffered(ring, events_tx.clone());
@@ -529,6 +544,51 @@ fn spawn_n3(
             }
         }
     });
+}
+
+/// Keep each Forwarding Policy's next hop in the program's `STEERS`: its
+/// interface and MAC addresses, resolved from the neighbour table (ARP
+/// prompted while unknown), checked every 200 ms until found and every 10
+/// seconds after, in case it changes.
+fn spawn_steering(
+    mut steers: Array<MapData, [u8; Steer::SIZE]>,
+    policies: Vec<(String, Ipv4Addr)>,
+) -> anyhow::Result<()> {
+    let mut links = Vec::new();
+    for (interface, next_hop) in &policies {
+        let ifindex: u32 = sysfs(interface, "ifindex")?
+            .trim()
+            .parse()
+            .with_context(|| format!("the N6-LAN interface {interface}"))?;
+        let mac = parse_mac(sysfs(interface, "address")?.trim()).context("N6-LAN interface MAC address")?;
+        links.push((interface.clone(), ifindex, mac, *next_hop));
+    }
+    std::thread::spawn(move || {
+        let mut known: Vec<Option<[u8; 6]>> = vec![None; links.len()];
+        loop {
+            for (i, (interface, ifindex, smac, next_hop)) in links.iter().enumerate() {
+                let found = neighbour4(*next_hop, interface);
+                if found.is_none() {
+                    prompt(IpAddr::V4(*next_hop));
+                }
+                if found == known[i] {
+                    continue;
+                }
+                let steer = Steer {
+                    ifindex: if found.is_some() { *ifindex } else { 0 },
+                    smac: *smac,
+                    dmac: found.unwrap_or_default(),
+                };
+                if steers.set(i as u32, &steer.to_bytes(), 0).is_ok() {
+                    known[i] = found;
+                    tracing::info!(%interface, %next_hop, resolved = found.is_some(), "N6-LAN next hop");
+                }
+            }
+            let all = known.iter().all(Option::is_some);
+            std::thread::sleep(Duration::from_millis(if all { 10_000 } else { 200 }));
+        }
+    });
+    Ok(())
 }
 
 /// Retry unresolved next hops every 200 ms.

@@ -101,6 +101,39 @@ pub const ROUTE_TUNNEL: u8 = 2;
 /// Router Solicitations to the SMF): the program hands the packet to
 /// userspace ([`BUFFERED_UPLINK`]), which tunnels it there.
 pub const ROUTE_CP: u8 = 3;
+/// To an N6-LAN by a Forwarding Policy (TS 29.244 §5.4.8, traffic
+/// steering): the program sends the packet straight out of the policy's
+/// interface to its next hop, [`STEER_MAP`] at [`FlowValue::steer`].
+pub const ROUTE_STEER: u8 = 4;
+
+/// Where steered packets go, by the index of their Forwarding Policy
+/// ([`Steer`]).
+pub const STEER_MAP: &str = "STEERS";
+/// How many Forwarding Policies the program holds.
+pub const STEERS: u32 = 64;
+
+/// A Forwarding Policy's next hop: the interface and the MAC addresses of
+/// the frame (`ifindex` 0 until the next hop is resolved: the kernel
+/// routes meanwhile).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Steer {
+    pub ifindex: u32,
+    pub smac: [u8; 6],
+    pub dmac: [u8; 6],
+}
+
+impl Steer {
+    pub const SIZE: usize = 16;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.ifindex.to_ne_bytes());
+        b[4..10].copy_from_slice(&self.smac);
+        b[10..16].copy_from_slice(&self.dmac);
+        b
+    }
+}
 
 /// The /64 of IPv6 link-local addresses (fe80::/64), as [`be_key6`] makes
 /// it: a UE's Router Solicitations come from there.
@@ -303,6 +336,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<FlowKey>(), FlowKey::SIZE);
         assert_eq!(core::mem::size_of::<FlowPolicerKey>(), FlowPolicerKey::SIZE);
         assert_eq!(core::mem::size_of::<FlowValue>(), FlowValue::SIZE);
+        assert_eq!(core::mem::size_of::<Steer>(), Steer::SIZE);
         assert_eq!(core::mem::size_of::<Policer>(), Policer::SIZE);
         assert_eq!(core::mem::size_of::<PacketRates>(), PacketRates::SIZE);
         let mut rates = PacketRates::default();
@@ -497,6 +531,8 @@ pub struct FlowValue {
     pub rqi: u8,
     pub ppi: u8,
     pub precedence: u32,
+    /// For [`ROUTE_STEER`]: the Forwarding Policy's index in [`STEER_MAP`].
+    pub steer: u32,
 }
 
 /// The marks of a downlink packet's DL PDU session information beyond
@@ -506,7 +542,7 @@ pub struct FlowValue {
 pub const PPI_PRESENT: u8 = 0x80;
 
 impl FlowValue {
-    pub const SIZE: usize = 8;
+    pub const SIZE: usize = 12;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -515,6 +551,7 @@ impl FlowValue {
         b[2] = self.rqi;
         b[3] = self.ppi;
         b[4..8].copy_from_slice(&self.precedence.to_ne_bytes());
+        b[8..12].copy_from_slice(&self.steer.to_ne_bytes());
         b
     }
 }

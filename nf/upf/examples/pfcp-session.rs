@@ -25,6 +25,8 @@
 //! (seconds), the UPF measures the packet delay of the GTP-U path to the
 //! gNB, reported at once and each period; each report is printed as
 //! `path <peer> trigger <QoS Report Trigger> avg <ms> min <ms> max <ms>`.
+//! With PFCP_SESSION_STEER (a Forwarding Policy Identifier), UDP to
+//! 10.201.0.2 port 6000 is steered by that policy (traffic steering).
 
 use std::time::Duration;
 
@@ -71,6 +73,19 @@ async fn main() -> anyhow::Result<()> {
             "5qi": 1, "maxbrUl": "1 Mbps", "maxbrDl": "1 Mbps", "gbrUl": "64 Kbps", "gbrDl": "64 Kbps",
         } },
     }));
+    // PFCP_SESSION_STEER: UDP to 10.201.0.2 port 6000 is steered to that
+    // forwarding policy (TS 29.512 traffic control data).
+    if let Ok(policy) = std::env::var("PFCP_SESSION_STEER") {
+        qos.apply(&serde_json::json!({
+            "pccRules": { "steered": {
+                "flowInfos": [{ "flowDescription": "permit out 17 from 10.201.0.2 6000 to assigned" }],
+                "precedence": 20,
+                "refQosData": ["qos-voice"],
+                "refTcData": ["tc-steer"],
+            } },
+            "traffContDecs": { "tc-steer": { "trafficSteeringPolIdUl": policy } },
+        }));
+    }
     let ue_ipv6 = match std::env::var("PFCP_SESSION_UE_IPV6") {
         Ok(a) => Some(a.parse()?),
         Err(_) => None,

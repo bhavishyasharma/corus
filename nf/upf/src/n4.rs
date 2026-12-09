@@ -36,14 +36,15 @@ const RESPONSE_CACHE: usize = 1024;
 
 /// UP Function Features (TS 29.244 §8.2.25): DDND (downlink data
 /// notification delay), DLBD (DL buffering duration), FTUP (the UP
-/// function allocates F-TEIDs) and PFDM (PFD management), octet 5; UEIP
+/// function allocates F-TEIDs), PFDM (PFD management) and, with
+/// Forwarding Policies, TRST (traffic steering), octet 5; UEIP
 /// (it allocates UE addresses), octet 7 bit 3, if it has pools; QMDRM
 /// (per QoS flow data rate monitoring), octet 13 bit 3; GPQM (per GTP-U
 /// path QoS monitoring) and QFQM (per QoS flow packet delay), octet 9
 /// bits 3 and 2.
-fn up_function_features(ueip: bool) -> Vec<u8> {
+fn up_function_features(ueip: bool, trst: bool) -> Vec<u8> {
     vec![
-        0x02 | 0x04 | 0x10 | 0x20,
+        0x02 | 0x04 | 0x10 | 0x20 | if trst { 0x08 } else { 0x00 },
         0x00,
         if ueip { 0x04 } else { 0x00 },
         0x00,
@@ -419,7 +420,10 @@ impl N4 {
                         ies::recovery_time_stamp(self.recovery),
                         Ie::new(
                             t::UP_FUNCTION_FEATURES,
-                            up_function_features(self.sessions.allocates_ue_addresses()),
+                            up_function_features(
+                                self.sessions.allocates_ue_addresses(),
+                                self.sessions.steers_traffic(),
+                            ),
                         ),
                     ],
                 )

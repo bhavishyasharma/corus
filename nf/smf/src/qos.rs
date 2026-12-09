@@ -22,6 +22,8 @@ pub struct PccRule {
     pub filters: Vec<(FlowDescription, FlowDirection)>,
     /// Its QoS data's ID.
     pub qos: String,
+    /// Its traffic control data's ID, if any.
+    pub traffic_control: Option<String>,
 }
 
 /// QoS data (TS 29.512 §5.6.2.8): the QoS of a flow. Bit rates in bit/s.
@@ -48,12 +50,24 @@ pub struct Rule {
     pub precedence: u8,
     pub qfi: u8,
     pub filters: Vec<(FlowDescription, FlowDirection)>,
+    /// The traffic steering policy for its uplink (TS 29.512 §5.6.2.10
+    /// `trafficSteeringPolIdUl`): the UPF's Forwarding Policy.
+    pub steer_uplink: Option<String>,
 }
 
 impl Rule {
     /// The PFCP PDR IDs of its uplink and downlink SDF filters.
     pub fn pdr_ids(&self) -> (u16, u16) {
         (100 + 2 * u16::from(self.id), 101 + 2 * u16::from(self.id))
+    }
+
+    /// The FAR of its uplink when that is steered; others share FAR 1.
+    pub fn uplink_far_id(&self) -> u32 {
+        if self.steer_uplink.is_some() {
+            100 + u32::from(self.id)
+        } else {
+            1
+        }
     }
 
     pub fn directions(&self) -> (bool, bool) {
@@ -73,6 +87,8 @@ pub fn qer_id(qfi: u8) -> u32 {
 pub struct SessionQos {
     rules: BTreeMap<String, PccRule>,
     qos: BTreeMap<String, QosData>,
+    /// Traffic control data: the uplink steering policy of each.
+    traffic_control: BTreeMap<String, Option<String>>,
     qfis: BTreeMap<String, u8>,
     rule_ids: BTreeMap<String, u8>,
 }
@@ -105,6 +121,7 @@ fn pcc_rule(v: &Value) -> Result<PccRule, String> {
         .filter(|p| (1..=254).contains(p))
         .ok_or("precedence must be 1 to 254")?;
     let qos = v["refQosData"][0].as_str().ok_or("no refQosData")?.to_string();
+    let traffic_control = v["refTcData"][0].as_str().map(str::to_string);
     let mut filters = Vec::new();
     for f in v["flowInfos"].as_array().ok_or("no flowInfos")? {
         let description: FlowDescription = f["flowDescription"].as_str().ok_or("no flowDescription")?.parse()?;
@@ -122,6 +139,7 @@ fn pcc_rule(v: &Value) -> Result<PccRule, String> {
         precedence,
         filters,
         qos,
+        traffic_control,
     })
 }
 
@@ -167,6 +185,14 @@ impl SessionQos {
                 }
                 Err(e) => tracing::warn!(qos_id = %id, error = %e, "QoS data not applied"),
             }
+        }
+        for (id, v) in decision["traffContDecs"].as_object().into_iter().flatten() {
+            if v.is_null() {
+                self.traffic_control.remove(id);
+                continue;
+            }
+            let steer = v["trafficSteeringPolIdUl"].as_str().map(str::to_string);
+            self.traffic_control.insert(id.clone(), steer);
         }
         for (id, v) in decision["pccRules"].as_object().into_iter().flatten() {
             if v.is_null() {
@@ -241,6 +267,10 @@ impl SessionQos {
                     precedence: r.precedence,
                     qfi: *self.qfis.get(&r.qos)?,
                     filters: r.filters.clone(),
+                    steer_uplink: r
+                        .traffic_control
+                        .as_ref()
+                        .and_then(|tc| self.traffic_control.get(tc).cloned().flatten()),
                 })
             })
             .collect();
@@ -523,6 +553,25 @@ mod tests {
         // Back: QFI 2 is free again.
         let d = s.apply(&decision(true));
         assert_eq!(d.flows.iter().map(|f| f.qfi).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn traffic_steering() {
+        let mut s = SessionQos::default();
+        let mut d = decision(true);
+        d["pccRules"]["voice"]["refTcData"] = json!(["tc-sfc"]);
+        d["traffContDecs"] = json!({ "tc-sfc": { "tcId": "tc-sfc", "trafficSteeringPolIdUl": "sfc" } });
+        s.apply(&d);
+        let voice = s.rules().into_iter().find(|r| r.qfi == 2).unwrap();
+        assert_eq!(voice.steer_uplink.as_deref(), Some("sfc"));
+        assert_eq!(voice.uplink_far_id(), 100 + u32::from(voice.id));
+        let web = s.rules().into_iter().find(|r| r.qfi == 3).unwrap();
+        assert_eq!((web.uplink_far_id(), web.steer_uplink), (1, None));
+        // The steering goes: the rule changes, nothing else.
+        let d = s.apply(&json!({ "traffContDecs": { "tc-sfc": { "tcId": "tc-sfc" } } }));
+        assert_eq!(d.rules.len(), 1);
+        assert_eq!(d.rules[0].steer_uplink, None);
+        assert!(d.flows.is_empty() && d.removed_rules.is_empty());
     }
 
     #[test]

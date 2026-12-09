@@ -4,6 +4,8 @@
 #              and fd00:200::2 <-> fd00:200::1 (a dual-stack N3)
 #   netns dn:  a data network host, 10.201.0.2 on dn0 <-> veth-dn 10.201.0.1 (N6),
 #              and fd00:201::2 <-> fd00:201::1
+#   netns sf:  a service function on an N6-LAN (traffic steering, ADR 0009),
+#              10.203.0.2 on sf0 <-> veth-sf 10.203.0.1
 # UE addresses (10.45.0.0/16, fd00:45::/48) route back through the UPF.
 set -euo pipefail
 case "${1:-up}" in
@@ -23,9 +25,15 @@ up)
   ip addr add fd00:201::1/64 dev veth-dn nodad
   ip -n dn addr add fd00:201::2/64 dev dn0 nodad
   ip -n dn route add fd00:45::/48 via fd00:201::1
+  ip netns add sf
+  ip link add veth-sf type veth peer name sf0 netns sf
+  ip addr add 10.203.0.1/24 dev veth-sf && ip link set veth-sf up
+  ip -n sf addr add 10.203.0.2/24 dev sf0 && ip -n sf link set sf0 up && ip -n sf link set lo up
+  ip -n sf route add 10.45.0.0/16 via 10.203.0.1
   ip addr add fd00:200::1/64 dev veth-ran nodad
   ip -n ran addr add fd00:200::2/64 dev ran0 nodad
-  sysctl -q -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.veth-ran.rp_filter=0
+  sysctl -q -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.veth-ran.rp_filter=0 \
+    net.ipv4.conf.veth-sf.rp_filter=0
   sysctl -q -w net.ipv6.conf.all.forwarding=1
   # Uplink packets, once the UPF has removed GTP-U, are forwarded by the
   # kernel to N6. Allow that where the FORWARD policy drops (as Docker sets it).
@@ -40,11 +48,13 @@ up)
   # Generic XDP on veth needs GRO off to see packets one by one.
   ethtool -K veth-ran gro off >/dev/null 2>&1 || true
   ethtool -K veth-dn gro off >/dev/null 2>&1 || true
+  ethtool -K veth-sf gro off >/dev/null 2>&1 || true
   # Packets sent on a veth leave their TCP/UDP checksum to be filled in
   # later (checksum offload); the XDP UPF would tunnel them unfilled, and
   # the UE drop them. Fill them in when sent, as from a real NIC.
   ip netns exec dn ethtool -K dn0 tx off >/dev/null 2>&1 || true
   ip netns exec ran ethtool -K ran0 tx off >/dev/null 2>&1 || true
+  ip netns exec sf ethtool -K sf0 tx off >/dev/null 2>&1 || true
   ;;
 down)
   if command -v iptables >/dev/null; then
@@ -57,13 +67,16 @@ down)
   fi
   ip netns del ran 2>/dev/null || true
   ip netns del dn 2>/dev/null || true
+  ip netns del sf 2>/dev/null || true
   # The veth pairs go once their namespaces have: wait, so that an "up"
   # right after does not find them still there.
   for _ in $(seq 50); do
-    ip link show veth-ran >/dev/null 2>&1 || ip link show veth-dn >/dev/null 2>&1 || break
+    ip link show veth-ran >/dev/null 2>&1 || ip link show veth-dn >/dev/null 2>&1 \
+      || ip link show veth-sf >/dev/null 2>&1 || break
     sleep 0.1
   done
   ip link del veth-ran 2>/dev/null || true
   ip link del veth-dn 2>/dev/null || true
+  ip link del veth-sf 2>/dev/null || true
   ;;
 esac

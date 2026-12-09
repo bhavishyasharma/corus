@@ -15,6 +15,9 @@ pub struct Config {
     /// Other data networks, by the Network Instances they serve
     /// ([`crate::networks`]).
     pub n6_networks: Vec<N6Network>,
+    /// Forwarding Policies for traffic steering to N6-LANs (TS 29.244
+    /// §5.4.8, ADR 0009).
+    pub forwarding_policies: Vec<ForwardingPolicy>,
     /// Address pools the UPF allocates UEs' addresses from when the SMF
     /// asks it to (CHV4, TS 29.244 §5.21).
     pub ue_pools: Vec<UePool>,
@@ -104,6 +107,20 @@ pub struct N6Network {
     pub interface: String,
     /// Its gateway, which uplink packets go to.
     pub gateway: Option<Ipv4Addr>,
+}
+
+/// A Forwarding Policy: where the traffic of FARs that name one of its
+/// identifiers goes, the first service function of an N6-LAN.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ForwardingPolicy {
+    /// The Forwarding Policy Identifiers it serves.
+    pub identifiers: Vec<String>,
+    /// The interface the N6-LAN is on; packets from there to UEs are
+    /// downlink traffic back from it.
+    pub interface: String,
+    /// The next hop the steered packets go to.
+    pub next_hop: Ipv4Addr,
 }
 
 /// UE addresses for a DNN (TS 28.541 DnnUpfInfoItem): IPv4 addresses and

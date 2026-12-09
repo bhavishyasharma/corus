@@ -164,7 +164,7 @@ item when it lands, with the commit.
   start and stop reports carry the Application Detection Information.
 - [ ] **F7** Traffic steering and N6 tunnelling: design in ADR 0009, built
   in steps:
-  - [ ] Forwarding policies (TRST): steering to N6-LAN by XDP redirect,
+  - [x] Forwarding policies (TRST): steering to N6-LAN by XDP redirect,
     return traffic from N6-LAN.
   - [ ] N6 tunnelling: IP-in-IP and UDP/IP Outer Header Creation and
     Removal on N6.

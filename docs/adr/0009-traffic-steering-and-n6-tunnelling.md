@@ -1,6 +1,6 @@
 # ADR 0009: Traffic steering and N6 tunnelling in the UPF
 
-- Status: proposed
+- Status: accepted (step 1 built)
 - Date: 2026-12-09
 
 ## Context
@@ -63,6 +63,10 @@ feature only when complete.
      namespace "sf" (a service function) on its own veth. UDP to one port
      is steered there and must arrive. The function sends a reply to the
      UE back through the N6-LAN interface, and it must reach the gNB.
+   - The SMF: a PCC rule's traffic control data (TS 29.512 §5.6.2.10,
+     `refTcData`) with `trafficSteeringPolIdUl` gives the rule's uplink
+     PDR its own FAR, with that Forwarding Policy. Downlink steering
+     (`trafficSteeringPolIdDl`) is left for later.
 2. **N6 tunnelling (Outer Header Creation and Removal on N6).**
    - Uplink: a FAR with Destination Interface Core and Outer Header
      Creation IPv4 (IP-in-IP, protocol 4) or UDP/IPv4 (with its port)

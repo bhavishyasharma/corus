@@ -43,8 +43,8 @@ mod monitoring;
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
-    FlowValue, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_TUNNEL,
-    UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
+    FlowValue, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_STEER,
+    ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
 };
 use monitoring::Srr;
 
@@ -185,6 +185,9 @@ struct Far {
     network_instance: Option<String>,
     /// Its Destination Interface Type (3GPP Interface Type, §8.2.118).
     interface_type: Option<u8>,
+    /// The Forwarding Policy Identifier of its forwarding parameters
+    /// (traffic steering, §5.4.8).
+    forwarding_policy: Option<String>,
 }
 
 impl Far {
@@ -660,6 +663,8 @@ pub struct Sessions {
     /// The PFDs of each application (PFD Management, TS 29.244 §5.4.1):
     /// the flow descriptions PDRs with its Application ID match.
     pfds: Mutex<HashMap<String, Vec<FlowDescription>>>,
+    /// The index of each Forwarding Policy, by its identifier.
+    forwarding_policies: HashMap<String, u32>,
 }
 
 impl Sessions {
@@ -680,6 +685,7 @@ impl Sessions {
             ue_addresses: Mutex::default(),
             ue_prefixes: Mutex::default(),
             pfds: Mutex::default(),
+            forwarding_policies: HashMap::new(),
         }
     }
 
@@ -756,6 +762,37 @@ impl Sessions {
 
     /// Pools of UE addresses the UPF allocates from (UEIP, TS 29.244
     /// §5.21).
+    /// The Forwarding Policies (traffic steering, TS 29.244 §5.4.8): the
+    /// identifiers of each, in the order of the datapath's steering
+    /// targets.
+    pub fn with_forwarding_policies(mut self, policies: Vec<Vec<String>>) -> Self {
+        self.forwarding_policies = policies
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, ids)| ids.into_iter().map(move |id| (id, i as u32)))
+            .collect();
+        self
+    }
+
+    /// Whether the UPF steers traffic (UP Function Feature TRST).
+    pub fn steers_traffic(&self) -> bool {
+        !self.forwarding_policies.is_empty()
+    }
+
+    /// A FAR naming a Forwarding Policy this UPF does not have: rule
+    /// creation/modification failure.
+    fn check_forwarding_policies(&self, session: &Session) -> Result<(), Reject> {
+        for (id, far) in &session.fars {
+            if let Some(p) = &far.forwarding_policy
+                && !self.forwarding_policies.contains_key(p)
+            {
+                tracing::warn!(policy = %p, far = id, "no such Forwarding Policy");
+                return Err(Reject::failed(RULE_FAR, *id));
+            }
+        }
+        Ok(())
+    }
+
     pub fn with_pools(mut self, pools: Vec<crate::config::UePool>) -> Self {
         self.pools = pools;
         self
@@ -1040,6 +1077,7 @@ impl Sessions {
                 let (id, far) = parse_far(ie)?;
                 session.fars.insert(id, far);
             }
+            self.check_forwarding_policies(&session)?;
             for ie in request.all(t::CREATE_URR) {
                 let (id, urr) = parse_urr(ie)?;
                 session.urrs.insert(id, urr);
@@ -1373,6 +1411,9 @@ impl Sessions {
                 if let Some(i) = interface_type(parameters) {
                     far.interface_type = Some(i);
                 }
+                if let Some(p) = parameters.child(t::FORWARDING_POLICY) {
+                    far.forwarding_policy = Some(ies::read_forwarding_policy(p)?);
+                }
                 if let Some(d) = parameters
                     .child(t::DESTINATION_INTERFACE)
                     .and_then(|d| d.octets())
@@ -1394,6 +1435,7 @@ impl Sessions {
                 }
             }
         }
+        self.check_forwarding_policies(session)?;
         // QERs: a new Session-AMBR (TS 23.502 §4.3.3.2), QoS flows added
         // and removed.
         for ie in request.all(t::CREATE_QER) {
@@ -2713,7 +2755,9 @@ impl Sessions {
                     .iter()
                     .filter(|id| Some(**id) != session.session_qer)
                     .find_map(|id| session.qers.get(id));
-                let uplink = pdr.source_interface != interface::CORE;
+                // From the data network, or back from the N6-LAN (traffic
+                // steering): downlink.
+                let uplink = !matches!(pdr.source_interface, interface::CORE | interface::N6_LAN);
                 // A downlink flow needs its QFI; an uplink one may be only
                 // an uplink classifier's branch, with none of its own.
                 let (qfi, qer) = match flow_qer.and_then(|q| Some((q.qfi?, q))) {
@@ -2723,19 +2767,21 @@ impl Sessions {
                 };
                 // Where an uplink flow's packets go: out to N6 here, or on
                 // in the TEID's tunnel (to a remote PSA).
-                let route = match pdr.far_id.and_then(|f| session.fars.get(&f)) {
+                let far = pdr.far_id.and_then(|f| session.fars.get(&f));
+                let steer = far
+                    .and_then(|f| f.forwarding_policy.as_ref())
+                    .and_then(|p| self.forwarding_policies.get(p))
+                    .copied();
+                let route = match far {
                     Some(f) if uplink && to_cp(f) => ROUTE_CP,
+                    Some(f) if uplink && f.action & apply_action::FORW != 0 && steer.is_some() => ROUTE_STEER,
                     Some(f) if uplink && f.action & apply_action::FORW != 0 && f.outer_header.is_some() => ROUTE_TUNNEL,
                     Some(f) if uplink && f.action & apply_action::FORW != 0 => ROUTE_LOCAL,
                     _ => ROUTE_DEFAULT,
                 };
                 // Downlink filters match the source, uplink ones the
                 // destination: the remote end either way.
-                let keys = if pdr.source_interface == interface::CORE {
-                    &mut keys
-                } else {
-                    &mut ul_keys
-                };
+                let keys = if !uplink { &mut keys } else { &mut ul_keys };
                 // Its SDF filters, and its application's PFDs.
                 let app_flows = pdr.application.as_ref().and_then(|a| pfds.get(a));
                 for f in pdr.sdf.iter().chain(app_flows.into_iter().flatten()) {
@@ -2757,6 +2803,7 @@ impl Sessions {
                         rqi,
                         ppi,
                         precedence: pdr.precedence,
+                        steer: steer.unwrap_or(0),
                     };
                     let e = keys.entry(key).or_insert(value);
                     if pdr.precedence < e.precedence {
@@ -2786,6 +2833,40 @@ impl Sessions {
                             gbr: u64::from(qer.gbr.is_some()),
                         },
                     );
+                }
+            }
+            // The default uplink PDR steered by a Forwarding Policy: a flow
+            // matching anything, which SDF flows win by precedence.
+            for pdr in session
+                .pdrs
+                .values()
+                .filter(|p| p.source_interface == interface::ACCESS && !is_flow(p))
+            {
+                let steer = pdr
+                    .far_id
+                    .and_then(|f| session.fars.get(&f))
+                    .filter(|f| f.action & apply_action::FORW != 0)
+                    .and_then(|f| f.forwarding_policy.as_ref())
+                    .and_then(|p| self.forwarding_policies.get(p))
+                    .copied();
+                if let Some(steer) = steer {
+                    let key = FlowKey {
+                        session: index,
+                        remote: [0; 16],
+                        port: 0,
+                        proto: 0,
+                        _pad: 0,
+                    };
+                    let value = FlowValue {
+                        route: ROUTE_STEER,
+                        precedence: pdr.precedence,
+                        steer,
+                        ..Default::default()
+                    };
+                    let e = ul_keys.entry(key).or_insert(value);
+                    if pdr.precedence < e.precedence {
+                        *e = value;
+                    }
                 }
             }
         }
@@ -3081,6 +3162,10 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
             tos,
             network_instance,
             interface_type: parameters.and_then(interface_type),
+            forwarding_policy: parameters
+                .and_then(|p| p.child(t::FORWARDING_POLICY))
+                .map(ies::read_forwarding_policy)
+                .transpose()?,
         },
     ))
 }
@@ -3098,6 +3183,7 @@ mod tests {
             tos: 0,
             network_instance: None,
             interface_type,
+            forwarding_policy: None,
         };
         use ies::path_interface::{N3, N9};
         assert_eq!(far(Some(11), Some(ies::interface::CORE)).path_interface(), N3);
