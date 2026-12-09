@@ -175,6 +175,11 @@ static COUNTERS_MAP: PerCpuArray<u64> = PerCpuArray::with_max_entries(COUNTERS, 
 #[map(name = "SCRATCH")]
 static SCRATCH: PerCpuArray<[u8; CHUNK]> = PerCpuArray::with_max_entries(1, 0);
 
+/// `learn`'s `MACS` key: off its stack, which with `upf_n3`'s is at the
+/// verifier's limit for a call chain.
+#[map(name = "LEARN_KEY")]
+static LEARN_KEY: PerCpuArray<MacKey> = PerCpuArray::with_max_entries(1, 0);
+
 const ETH: usize = 14;
 const IPV4: usize = 20;
 const UDP: usize = 8;
@@ -912,11 +917,14 @@ fn ethernet_uplink(
 #[inline(never)]
 fn learn(ctx: &XdpContext, session: u32, network: u32) -> Result<(), ()> {
     let source: [u8; 6] = unsafe { ptr::read_unaligned(at::<[u8; 6]>(ctx, 6)?) };
-    let key = MacKey {
-        network,
-        vlan: vlan(ctx)?,
-        mac: source,
-    };
+    let key = LEARN_KEY.get_ptr_mut(0).ok_or(())?;
+    unsafe {
+        *key = MacKey {
+            network,
+            vlan: vlan(ctx)?,
+            mac: source,
+        };
+    }
     // The IP address behind it, from ARP and Neighbour Discovery (for
     // proxying), every time: they are few. Where it is, and its family;
     // the record ([`Learned`]) is filled in the ring buffer itself.
@@ -942,30 +950,25 @@ fn learn(ctx: &XdpContext, session: u32, network: u32) -> Result<(), ()> {
         }
         _ => (0, 0),
     };
-    if (family != 0 || unsafe { MACS.get(&key) }.copied() != Some(session))
+    if (family != 0 || unsafe { MACS.get(&*key) }.copied() != Some(session))
         && let Some(mut entry) = LEARNED.reserve::<[u8; LEARNED_RECORD]>(0)
     {
         let record = entry.as_mut_ptr() as *mut u8;
         unsafe {
             ptr::write_bytes(record, 0, LEARNED_RECORD);
             ptr::write_unaligned(record as *mut u32, session);
-            ptr::write_unaligned(record.add(4) as *mut MacKey, key);
+            ptr::copy_nonoverlapping(key as *const u8, record.add(4), MacKey::SIZE);
             ptr::write_unaligned(record.add(16), family);
         }
-        let ip = unsafe { record.add(20) };
+        // Copied by the kernel from the packet into the record: read into
+        // registers, an IPv6 address's octets overflow to the stack.
+        let ip = unsafe { record.add(20) } as *mut c_void;
         let copied = match family {
-            4 => raw32(ctx, from).map(|a| unsafe { ptr::write_unaligned(ip as *mut u32, a) }),
-            6 => raw64(ctx, from).and_then(|hi| {
-                let lo = raw64(ctx, from + 8)?;
-                unsafe {
-                    ptr::write_unaligned(ip as *mut u64, hi);
-                    ptr::write_unaligned(ip.add(8) as *mut u64, lo);
-                }
-                Ok(())
-            }),
-            _ => Ok(()),
+            4 => unsafe { bpf_xdp_load_bytes(ctx.ctx, from as u32, ip, 4) },
+            6 => unsafe { bpf_xdp_load_bytes(ctx.ctx, from as u32, ip, 16) },
+            _ => 0,
         };
-        if copied.is_ok() {
+        if copied == 0 {
             entry.submit(0);
         } else {
             entry.discard(0);
