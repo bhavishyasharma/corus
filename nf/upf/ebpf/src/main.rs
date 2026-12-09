@@ -472,6 +472,14 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(XDP_PASS);
     }
     let teid = raw32(ctx, gtp + 4)?;
+    // A QoS monitoring packet: an UL PDU session container (PDU type 1)
+    // with the QMP flag (TS 38.415 §5.5.2.2). Userspace reads its time
+    // stamps (and forwards its T-PDU, if any); there is one a second per
+    // monitored QoS flow. Checked first: with its time stamps the container
+    // is longer than this program reads.
+    if flags & 0x04 != 0 && byte(ctx, gtp + 11)? == PDU_SESSION_CONTAINER && byte(ctx, gtp + 13)? & 0xf8 == 0x18 {
+        return Ok(XDP_PASS);
+    }
     let (header, qfi) = match gtp_header(ctx, gtp, flags) {
         Ok(Some(h)) => h,
         // Userspace answers with the extension headers it supports.
@@ -481,13 +489,6 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
             return Ok(XDP_DROP);
         }
     };
-    // A QoS monitoring packet: an UL PDU session container (PDU type 1)
-    // with the QMP flag (TS 38.415 §5.5.2.2). Userspace reads its time
-    // stamps (and forwards its T-PDU, if any); there is one a second per
-    // monitored QoS flow.
-    if flags & 0x04 != 0 && byte(ctx, gtp + 11)? == PDU_SESSION_CONTAINER && byte(ctx, gtp + 13)? & 0xf8 == 0x18 {
-        return Ok(XDP_PASS);
-    }
 
     let Some(rule) = (unsafe { UPLINK.get(&teid) }) else {
         // No tunnel: userspace answers with an Error Indication (TS 29.281
