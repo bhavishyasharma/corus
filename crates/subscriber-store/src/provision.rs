@@ -149,7 +149,9 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
             .collect::<serde_json::Map<_, _>>(),
     });
     let dnn_configuration = json!({
-        "pduSessionTypes": { "defaultSessionType": "IPV4", "allowedSessionTypes": ["IPV4"] },
+        // The SMF holds UEs to these (TS 29.503 PduSessionTypes): every IP
+        // type, as the DNN's address pools allow.
+        "pduSessionTypes": { "defaultSessionType": "IPV4V6", "allowedSessionTypes": ["IPV4", "IPV6", "IPV4V6"] },
         "sscModes": { "defaultSscMode": "SSC_MODE_1", "allowedSscModes": ["SSC_MODE_1"] },
         "5gQosProfile": {
             "5qi": p.five_qi,
