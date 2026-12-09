@@ -23,6 +23,14 @@ pub enum Event {
     /// An uplink packet of the session for the CP function (a flow's
     /// [`corus_upf_common::ROUTE_CP`]): an IPv6 Router Solicitation.
     ForCp { session: u32, packet: Vec<u8> },
+    /// The gNB's answer to a QoS monitoring packet (TS 38.415 §5.5.2.2)
+    /// on the uplink tunnel `teid`, received at `received` (64-bit NTP).
+    QosMonitoring {
+        teid: u32,
+        qfi: u8,
+        fields: corus_gtpu::QosMonitoring,
+        received: u64,
+    },
 }
 
 /// Forwarding rules, keyed as the eBPF maps key them (see corus-upf-common).
@@ -212,7 +220,13 @@ impl Memory {
                 .get(&teid)
                 .copied()
         };
-        match n3.receive(message, from, relays, uplink) {
+        let mut received = n3.receive(message, from, relays, uplink);
+        if let crate::n3::Received::Monitored(event, then) = received {
+            let _ = self.events_tx.send(event);
+            received = *then;
+        }
+        match received {
+            crate::n3::Received::Monitored(..) => None,
             crate::n3::Received::Send(octets, to) | crate::n3::Received::Relay(octets, to) => Some((octets, to)),
             crate::n3::Received::Forward { ue, packet } => {
                 let _ = self.events_tx.send(Event::Uplink {

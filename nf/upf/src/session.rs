@@ -1880,6 +1880,47 @@ impl Sessions {
         }
     }
 
+    /// Packet delay measurement (QFQM, TS 29.244 §5.24.4.3): a QoS
+    /// monitoring packet down each measured flow of the sessions that
+    /// forward to a gNB. Each second, from the N4 task.
+    pub fn send_qos_monitoring_packets(&self) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for session in sessions.values_mut() {
+            let Some(rule) = session.forwarding else { continue };
+            let teid = u32::from_be_bytes(rule.teid.to_ne_bytes());
+            let to = SocketAddr::new(rule.far_end(), corus_upf_common::GTPU_PORT);
+            let qfis: std::collections::BTreeSet<u8> = session.srrs.values().flat_map(Srr::delay_qfis).collect();
+            for qfi in qfis {
+                let stamp = corus_gtpu::ntp_timestamp(std::time::SystemTime::now());
+                if let Err(e) = self
+                    .datapath
+                    .send_g_pdu(&corus_gtpu::qos_monitoring_g_pdu(teid, qfi, stamp), to)
+                {
+                    tracing::debug!(error = %e, %to, "QoS monitoring packet not sent");
+                    continue;
+                }
+                for srr in session.srrs.values_mut() {
+                    srr.sent(qfi, stamp);
+                }
+            }
+        }
+    }
+
+    /// The gNB's answer to a QoS monitoring packet: an uplink PDU session
+    /// container with the QMP flag on the tunnel `teid`, received at
+    /// `received` (NTP).
+    pub fn qos_monitoring_answer(&self, teid: u32, qfi: u8, fields: &corus_gtpu::QosMonitoring, received: u64) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = sessions
+            .values_mut()
+            .find(|s| s.pdrs.values().any(|p| p.teid == Some(teid)));
+        if let Some(session) = session {
+            for srr in session.srrs.values_mut() {
+                srr.answered(qfi, fields, received);
+            }
+        }
+    }
+
     /// QoS monitoring reports due by `now` (TS 29.244 §5.39.4), and those of
     /// monitoring stopped: where to send each session's, and its Session
     /// Report IEs, one per SRR.

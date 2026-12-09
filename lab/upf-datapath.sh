@@ -25,7 +25,8 @@
 # (TS 29.244 §5.4.15): of 5 echoes, 3 come back. Its default flow's data
 # rate is monitored (§5.39), reported each second, and so is the packet
 # delay of the GTP-U path to its gNB (§5.24.5), from the UPF's Echo
-# Requests.
+# Requests, and the flow's packet delay (§5.24.4), from the UPF's QoS
+# monitoring packets, which the scripted gNB answers as TS 38.415 says.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -404,7 +405,8 @@ PY
 
 # Small data rate control: a session from Node ID 127.0.0.4 whose uplink
 # is limited to 3 packets a minute; the XDP program drops the rest.
-PFCP_SESSION_BIND=127.0.0.4:0 PFCP_SESSION_UPLINK_RATE=3 PFCP_SESSION_MONITOR_PERIOD=1 PFCP_SESSION_PATH_QOS_PERIOD=1 \
+PFCP_SESSION_BIND=127.0.0.4:0 PFCP_SESSION_UPLINK_RATE=3 PFCP_SESSION_MONITOR_PERIOD=1 PFCP_SESSION_MONITOR_DELAY=1 \
+  PFCP_SESSION_PATH_QOS_PERIOD=1 \
   "$B/pfcp-session" 127.0.0.2:8805 10.45.0.4 10.200.0.2 $RATED_TEID \
   > "$RUN/pfcp-session-rated.out" 2>&1 &
 for _ in $(seq 150); do [ -s "$RUN/pfcp-session-rated.out" ] && break; sleep 0.1; done
@@ -445,7 +447,8 @@ while time.time() < end:
     except socket.timeout:
         break
     flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
-    if mtype == 0xff and teid == gnb_teid:
+    # Echo replies, not the UPF's QoS monitoring packets (no T-PDU).
+    if mtype == 0xff and teid == gnb_teid and len(data) >= 16 + 28:
         replies.add(struct.unpack("!H", data[16 + 26:16 + 28])[0])
 assert replies == {1, 2, 3}, f"echo replies {sorted(replies)}: 3 packets a minute"
 print("PASS: 3 of 5 echoes within an uplink packet rate of 3 a minute")
@@ -464,9 +467,18 @@ echo "PASS: QoS monitoring reports the default flow's data rate" | tee -a "$RUN/
 
 # GTP-U path QoS monitoring: the gNB answers the UPF's Echo Requests (to
 # their own port) for 4 seconds; the SMF gets an immediate report (QoS
-# Report Trigger 4) and periodic ones (1) with the path's delay.
-ip netns exec ran python3 - > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
-import socket, struct, time
+# Report Trigger 4) and periodic ones (1) with the path's delay. And
+# packet delay: it answers each QoS monitoring packet (DL PDU session
+# information with QMP) with UL PDU session information carrying the DL
+# Sending Time Stamp, its own time stamps, and 3 ms DL and 5 ms UL in the
+# RAN, on the session's uplink tunnel.
+ip netns exec ran python3 - "$RATED_UL_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, sys, time
+ul_teid = int(sys.argv[1], 16)
+def ntp():
+    t = time.time() + 2208988800
+    return (int(t) << 32) | int((t % 1) * (1 << 32))
+qmp = 0
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("10.200.0.2", 2152))
 s.settimeout(0.2)
@@ -480,8 +492,16 @@ while time.time() < end:
         seq = struct.unpack("!H", data[8:10])[0]
         s.sendto(struct.pack("!BBHIHBB", 0x32, 2, 6, 0, seq, 0, 0) + bytes([14, 0]), frm)
         answered += 1
+    elif len(data) == 24 and data[1] == 0xff and data[11] == 0x85 and data[13] == 0x08:
+        t2 = ntp()
+        qfi, t1 = data[14], data[15:23]
+        container = bytes([9, 0x10 | 0x08 | 0x04 | 0x02, qfi]) + t1 + struct.pack("!QQII", t2, ntp(), 3, 5) + b"\0"
+        gtp = struct.pack("!BBHIHBB", 0x34, 0xff, 4 + len(container), ul_teid, 0, 0, 0x85) + container
+        s.sendto(gtp, ("10.200.0.1", 2152))
+        qmp += 1
 assert answered > 0, "no Echo Request from the UPF"
-print(f"answered {answered} Echo Requests from the UPF")
+assert qmp > 0, "no QoS monitoring packet from the UPF"
+print(f"answered {answered} Echo Requests and {qmp} QoS monitoring packets from the UPF")
 PY
 for _ in $(seq 20); do
   grep -q '^path 10.200.0.2 trigger 1 ' "$RUN/pfcp-session-rated.out" && break
@@ -492,3 +512,8 @@ grep -q '^path 10.200.0.2 trigger 4 avg [1-9]' "$RUN/pfcp-session-rated.out" \
   && grep -q '^path 10.200.0.2 trigger 1 avg [1-9]' "$RUN/pfcp-session-rated.out" \
   || { echo "FAIL: no immediate and periodic GTP-U path QoS reports"; exit 1; }
 echo "PASS: GTP-U path QoS monitoring reports the gNB path's delay" | tee -a "$RUN/test.out"
+# Packet delay: the RAN's 3 ms DL and 5 ms UL, plus half the N3 round trip.
+grep '^qos' "$RUN/pfcp-session-rated.out" | tail -3 | tee -a "$RUN/test.out"
+awk '$1 == "qos" && $12 == 0 && $8 >= 3 && $9 >= 5 && $10 >= 8 { found = 1 } END { exit !found }' "$RUN/pfcp-session-rated.out" \
+  || { echo "FAIL: no QoS monitoring report with the flow's packet delay"; exit 1; }
+echo "PASS: QoS monitoring reports the default flow's packet delay" | tee -a "$RUN/test.out"

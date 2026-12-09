@@ -39,14 +39,15 @@ const RESPONSE_CACHE: usize = 1024;
 /// function allocates F-TEIDs) and PFDM (PFD management), octet 5; UEIP
 /// (it allocates UE addresses), octet 7 bit 3, if it has pools; QMDRM
 /// (per QoS flow data rate monitoring), octet 13 bit 3; GPQM (per GTP-U
-/// path QoS monitoring), octet 9 bit 3.
+/// path QoS monitoring) and QFQM (per QoS flow packet delay), octet 9
+/// bits 3 and 2.
 fn up_function_features(ueip: bool) -> Vec<u8> {
     vec![
         0x02 | 0x04 | 0x10 | 0x20,
         0x00,
         if ueip { 0x04 } else { 0x00 },
         0x00,
-        0x04,
+        0x04 | 0x02,
         0x00,
         0x00,
         0x00,
@@ -238,6 +239,7 @@ pub async fn serve(
                     ies.extend(reports);
                     n4.send_report(peer, cp_seid, ies).await;
                 }
+                n4.sessions.send_qos_monitoring_packets();
                 for ((peer, cp_seid), reports) in n4.sessions.due_session_reports(Instant::now()) {
                     let mut ies = vec![Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_SESR])];
                     ies.extend(reports);
@@ -662,6 +664,12 @@ impl N4 {
             }
             Event::Uplink { ue, octets } => self.sessions.sent_uplink(ue, octets),
             Event::ForCp { session, packet } => self.sessions.for_cp(session, &packet),
+            Event::QosMonitoring {
+                teid,
+                qfi,
+                fields,
+                received,
+            } => self.sessions.qos_monitoring_answer(teid, qfi, &fields, received),
         }
     }
 

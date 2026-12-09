@@ -150,7 +150,13 @@ item when it lands, with the commit.
       minimum, maximum over the last 10 echoes, with the Minimum Waiting
       Time) in Node Report Requests. The GTPUPM use of path delays
       (Transport Delay Reporting on UL PDRs) comes with QFQM.
-    - [ ] Per flow packet delay with QMP (QFQM).
+    - [x] Per flow packet delay with QMP (QFQM): DL, UL and round trip
+      for SRRs that request them; a dummy G-PDU with QMP and the DL
+      Sending Time Stamp down each measured flow's tunnel each second;
+      the gNB's UL answer (passed up by XDP) gives the N3 round trip
+      without clock synchronisation, plus the RAN's delay results;
+      periodic and threshold reports, and a measurement failure for a
+      period with no answer. GTPUPM is not built.
     - [ ] Congestion, available bitrate, direct and UE level reporting.
 - [x] **F6** Application detection: PFD Management, Application ID. PDRs
   with an Application ID match its PFDs' flow descriptions (as SDF filters;

@@ -1,6 +1,6 @@
 # ADR 0008: QoS monitoring in the UPF
 
-- Status: accepted (steps 1 and 2 built)
+- Status: accepted (steps 1 to 3 built)
 - Date: 2026-12-08
 
 ## Context
@@ -93,6 +93,16 @@ complete.
    - GTPUPM uses the step-2 path delays plus the "N3/N9 Delay Result".
    - Tests: the lab's scripted gNB (Python) answers QMP packets the way
      TS 38.415 describes. UERANSIM cannot.
+   - As built: XDP does not copy the fields into a map. It passes an
+     uplink G-PDU whose UL PDU session container has the QMP flag to
+     userspace (one flag check; at most one such packet per second per
+     monitored flow), which reads the time stamps, stamps T4 on receipt
+     and forwards the T-PDU, if any. The N3 round trip is
+     (T4 - T1) - (T3 - T2), so the gNB's clock need not be synchronised
+     with the UPF's; each direction is half of it, plus the gNB's DL or UL
+     Delay Result. A Measurement Period with no answer is reported as a
+     measurement failure (PLMF). GTPUPM (Transport Delay Reporting, the
+     N3/N9 Delay Result) is not built and not advertised.
 4. **Later, each on demand:** congestion information (QMCON) and
    available bitrate (QMABR), which only relay values the gNB reports;
    direct reporting to an AF or a Local NEF (DRQOS, an SBI client in the

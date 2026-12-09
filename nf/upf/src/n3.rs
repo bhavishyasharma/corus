@@ -16,6 +16,9 @@
 //! - A G-PDU on an uplink tunnel that reached userspace whole (the kernel
 //!   reassembled its fragments): the inner packet, for userspace to send
 //!   to N6.
+//! - A G-PDU whose UL PDU session container has the QMP flag (the XDP
+//!   program passes these up): the gNB's QoS monitoring fields, as an
+//!   [`Event`], and its T-PDU, if any, as above.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
@@ -40,6 +43,8 @@ pub enum Received {
     Relay(Vec<u8>, SocketAddr),
     /// Hand this to the N4 side.
     Event(Event),
+    /// Hand the event (QoS monitoring) to the N4 side, then do the rest.
+    Monitored(Event, Box<Received>),
     /// Send this uplink IP packet from the UE `ue` (as [`be_key`] makes
     /// it) to N6.
     Forward {
@@ -72,6 +77,33 @@ impl N3 {
     /// [`be_key`] makes it).
     /// `uplink` gives the uplink rule of a TEID.
     pub fn receive(
+        &self,
+        message: &[u8],
+        from: SocketAddr,
+        relay: impl Fn(u32) -> Option<DownlinkRule>,
+        uplink: impl Fn(u32) -> Option<UplinkRule>,
+    ) -> Received {
+        let monitoring = corus_gtpu::parse_g_pdu(message).and_then(|p| Some((p.teid, p.qfi?, p.qos_monitoring?)));
+        let Some((teid, qfi, fields)) = monitoring else {
+            return self.receive_message(message, from, relay, uplink);
+        };
+        let received = corus_gtpu::ntp_timestamp(std::time::SystemTime::now());
+        if uplink(be_key(teid.to_be_bytes())).is_none() {
+            return Received::Nothing;
+        }
+        let event = Event::QosMonitoring {
+            teid,
+            qfi,
+            fields,
+            received,
+        };
+        match self.receive_message(message, from, relay, uplink) {
+            Received::Nothing => Received::Event(event),
+            rest => Received::Monitored(event, Box::new(rest)),
+        }
+    }
+
+    fn receive_message(
         &self,
         message: &[u8],
         from: SocketAddr,
@@ -213,6 +245,70 @@ mod tests {
                 teid: 0x55,
                 gnb: GNB.into()
             })
+        );
+    }
+
+    #[test]
+    fn qos_monitoring_answers() {
+        let n3 = N3::new(N3_ADDRESS);
+        let ue = Ipv4Addr::new(10, 45, 0, 2);
+        let rule = UplinkRule {
+            ue_ipv4: be_key(ue.octets()),
+            action: ACTION_FORWARD,
+            qfi: 1,
+            flows: 0,
+            toward_ue: 0,
+            session: 1,
+            _pad: 0,
+            ue_ipv6: 0,
+        };
+        let uplink = |k| (k == be_key(0x10u32.to_be_bytes())).then_some(rule);
+        let fields = corus_gtpu::QosMonitoring {
+            dl_sending: 1,
+            dl_received: 2,
+            ul_sending: 3,
+            ..Default::default()
+        };
+        let answer = |teid: u32, payload: &[u8]| {
+            let mut out = vec![0x34, 0xff, 0, 0];
+            out.extend_from_slice(&teid.to_be_bytes());
+            out.extend_from_slice(&[0, 0, 0, corus_gtpu::PDU_SESSION_CONTAINER]);
+            out.extend(fields.container(1));
+            out.extend_from_slice(payload);
+            let length = (out.len() - 8) as u16;
+            out[2..4].copy_from_slice(&length.to_be_bytes());
+            out
+        };
+        let event = |r: &Received| match r {
+            Received::Event(Event::QosMonitoring {
+                teid, qfi, fields: f, ..
+            })
+            | Received::Monitored(
+                Event::QosMonitoring {
+                    teid, qfi, fields: f, ..
+                },
+                _,
+            ) => {
+                assert_eq!((*teid, *qfi, *f), (0x10, 1, fields));
+                true
+            }
+            _ => false,
+        };
+        // A dummy packet: only the event.
+        let dummy = n3.receive(&answer(0x10, &[]), gnb(GTPU_PORT), |_| None, uplink);
+        assert!(matches!(dummy, Received::Event(_)) && event(&dummy), "{dummy:?}");
+        // With a T-PDU: the event, and the packet forwarded.
+        let mut inner = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
+        inner.extend_from_slice(&ue.octets());
+        inner.extend_from_slice(&[10, 201, 0, 2]);
+        let with = n3.receive(&answer(0x10, &inner), gnb(GTPU_PORT), |_| None, uplink);
+        assert!(event(&with));
+        let Received::Monitored(_, rest) = with else { panic!() };
+        assert!(matches!(*rest, Received::Forward { .. }));
+        // On a TEID with no tunnel: nothing.
+        assert_eq!(
+            n3.receive(&answer(0x11, &[]), gnb(GTPU_PORT), |_| None, uplink),
+            Received::Nothing
         );
     }
 

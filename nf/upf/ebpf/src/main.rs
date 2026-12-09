@@ -7,7 +7,8 @@
 //!   G-PDUs on unknown TEIDs (it answers with an Error Indication), with an
 //!   extension header that must be understood and is not (a Supported
 //!   Extension Headers Notification), or in IPv4 fragments (the kernel
-//!   reassembles them and userspace forwards them); GTP-U signalling.
+//!   reassembles them and userspace forwards them), with an UL PDU session
+//!   container flagged QMP (QoS monitoring time stamps); GTP-U signalling.
 //! - `upf_n6`, on the N6 interface: an IPv4 or IPv6 packet to a UE with a
 //!   downlink rule (by its address, or its /64) gets outer IPv4 or
 //!   IPv6/UDP/GTP-U headers, as the gNB's address is (with a PDU session
@@ -480,6 +481,13 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
             return Ok(XDP_DROP);
         }
     };
+    // A QoS monitoring packet: an UL PDU session container (PDU type 1)
+    // with the QMP flag (TS 38.415 §5.5.2.2). Userspace reads its time
+    // stamps (and forwards its T-PDU, if any); there is one a second per
+    // monitored QoS flow.
+    if flags & 0x04 != 0 && byte(ctx, gtp + 11)? == PDU_SESSION_CONTAINER && byte(ctx, gtp + 13)? & 0xf8 == 0x18 {
+        return Ok(XDP_PASS);
+    }
 
     let Some(rule) = (unsafe { UPLINK.get(&teid) }) else {
         // No tunnel: userspace answers with an Error Indication (TS 29.281

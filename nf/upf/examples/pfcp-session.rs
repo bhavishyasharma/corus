@@ -19,7 +19,9 @@
 //! session's uplink is limited to that packet rate. With
 //! PFCP_SESSION_MONITOR_PERIOD (seconds), the default QoS flow's data rate
 //! is monitored, reported each period; each report is printed as
-//! `qos <QFI> ul <kbit/s> dl <kbit/s>`. With PFCP_SESSION_PATH_QOS_PERIOD
+//! `qos <QFI> ul <kbit/s> dl <kbit/s> delay <DL ms> <UL ms> <round trip
+//! ms> failure <0 or 1>`; with PFCP_SESSION_MONITOR_DELAY too, its packet
+//! delay as well (else the delays are 0). With PFCP_SESSION_PATH_QOS_PERIOD
 //! (seconds), the UPF measures the packet delay of the GTP-U path to the
 //! gNB, reported at once and each period; each report is printed as
 //! `path <peer> trigger <QoS Report Trigger> avg <ms> min <ms> max <ms>`.
@@ -99,7 +101,15 @@ async fn main() -> anyhow::Result<()> {
     let qos_monitoring = match std::env::var("PFCP_SESSION_MONITOR_PERIOD") {
         Ok(p) => vec![corus_pfcp::ies::QosMonitoringControl {
             qfis: vec![corus_smf::gsm::DEFAULT_QFI],
-            requested: corus_pfcp::ies::requested_qos::DLDR | corus_pfcp::ies::requested_qos::ULDR,
+            requested: corus_pfcp::ies::requested_qos::DLDR
+                | corus_pfcp::ies::requested_qos::ULDR
+                | if std::env::var("PFCP_SESSION_MONITOR_DELAY").is_ok() {
+                    corus_pfcp::ies::requested_qos::DLPD
+                        | corus_pfcp::ies::requested_qos::ULPD
+                        | corus_pfcp::ies::requested_qos::RPPD
+                } else {
+                    0
+                },
             periodic: true,
             measurement_period: Some(p.parse()?),
             ..Default::default()
@@ -125,7 +135,15 @@ async fn main() -> anyhow::Result<()> {
                 match report {
                     corus_smf::n4::Report::QosMonitoring(_, results) => {
                         for (_, qfi, m) in results {
-                            println!("qos {qfi} ul {} dl {}", m.ul_rate.unwrap_or(0), m.dl_rate.unwrap_or(0));
+                            println!(
+                                "qos {qfi} ul {} dl {} delay {} {} {} failure {}",
+                                m.ul_rate.unwrap_or(0),
+                                m.dl_rate.unwrap_or(0),
+                                m.dl_delay.unwrap_or(0),
+                                m.ul_delay.unwrap_or(0),
+                                m.rt_delay.unwrap_or(0),
+                                u8::from(m.delay_failure)
+                            );
                         }
                     }
                     corus_smf::n4::Report::PathQos(reports) => {

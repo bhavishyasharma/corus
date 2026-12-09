@@ -62,6 +62,9 @@ struct Header {
     sequence: Option<u16>,
     /// The QFI of a PDU session container, if there is one.
     qfi: Option<u8>,
+    /// The QoS monitoring fields of an UL PDU session information with
+    /// the QMP flag.
+    qos_monitoring: Option<QosMonitoring>,
     /// An extension header the receiver must understand and this one does
     /// not (§5.2.1: the type's most significant bit).
     not_understood: bool,
@@ -86,6 +89,7 @@ fn header(octets: &[u8]) -> Option<Header> {
     }
     let mut at = 8;
     let mut qfi = None;
+    let mut qos_monitoring = None;
     let mut sequence = None;
     let mut not_understood = false;
     if flags & 0x07 != 0 {
@@ -107,6 +111,7 @@ fn header(octets: &[u8]) -> Option<Header> {
                 let header = octets.get(at..at + 4 * units)?;
                 if next == PDU_SESSION_CONTAINER {
                     qfi = header.get(2).map(|q| q & 0x3f);
+                    qos_monitoring = QosMonitoring::of_container(&header[1..4 * units - 1]);
                 }
                 next = header[4 * units - 1];
                 at += 4 * units;
@@ -121,6 +126,7 @@ fn header(octets: &[u8]) -> Option<Header> {
         teid,
         sequence,
         qfi,
+        qos_monitoring,
         not_understood,
         body: at,
         end,
@@ -138,7 +144,10 @@ pub struct GPdu<'a> {
     pub not_understood: bool,
     /// Its sequence number, if it has one.
     pub sequence: Option<u16>,
-    /// The T-PDU: an IP packet.
+    /// The QoS monitoring fields of its UL PDU session information, if it
+    /// has the QMP flag.
+    pub qos_monitoring: Option<QosMonitoring>,
+    /// The T-PDU: an IP packet; empty in a dummy QoS monitoring packet.
     pub payload: &'a [u8],
 }
 
@@ -154,6 +163,7 @@ pub fn parse_g_pdu(octets: &[u8]) -> Option<GPdu<'_>> {
         qfi: h.qfi,
         not_understood: h.not_understood,
         sequence: h.sequence,
+        qos_monitoring: h.qos_monitoring,
         payload: octets.get(h.body..h.end)?,
     })
 }
@@ -296,6 +306,119 @@ pub fn uplink_g_pdu(teid: u32, qfi: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What an UL PDU SESSION INFORMATION frame with the QMP flag carries
+/// (TS 38.415 §5.5.2.2): the time stamps (64-bit NTP, RFC 5905 §6) and the
+/// delay results (ms) the NG-RAN or an I-UPF measured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QosMonitoring {
+    /// The DL Sending Time Stamp of the UPF's QMP packet, repeated.
+    pub dl_sending: u64,
+    /// When the NG-RAN received that packet.
+    pub dl_received: u64,
+    /// When the NG-RAN sent this one.
+    pub ul_sending: u64,
+    pub dl_delay: Option<u32>,
+    pub ul_delay: Option<u32>,
+    pub n3n9_delay: Option<u32>,
+}
+
+impl QosMonitoring {
+    /// From a PDU session container's contents (after its length octet,
+    /// before its next extension type): `None` unless UL PDU session
+    /// information with the QMP flag, or if too short.
+    fn of_container(c: &[u8]) -> Option<Self> {
+        let first = *c.first()?;
+        if first >> 4 != 1 || first & 0x08 == 0 {
+            return None;
+        }
+        let second = *c.get(1)?;
+        let mut at = 2;
+        let mut take = |n: usize| -> Option<u64> {
+            let v = c.get(at..at + n)?.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b));
+            at += n;
+            Some(v)
+        };
+        let mut m = QosMonitoring {
+            dl_sending: take(8)?,
+            dl_received: take(8)?,
+            ul_sending: take(8)?,
+            ..Default::default()
+        };
+        if first & 0x04 != 0 {
+            m.dl_delay = Some(take(4)? as u32);
+        }
+        if first & 0x02 != 0 {
+            m.ul_delay = Some(take(4)? as u32);
+        }
+        if first & 0x01 != 0 {
+            take(3)?;
+        }
+        if second & 0x80 != 0 {
+            m.n3n9_delay = Some(take(4)? as u32);
+        }
+        Some(m)
+    }
+
+    /// The UL PDU session information container (its length octet first,
+    /// the next extension type last) carrying these fields and `qfi`.
+    pub fn container(&self, qfi: u8) -> Vec<u8> {
+        let mut c = vec![
+            0,
+            0x10 | 0x08
+                | if self.dl_delay.is_some() { 0x04 } else { 0 }
+                | if self.ul_delay.is_some() { 0x02 } else { 0 },
+            (qfi & 0x3f) | if self.n3n9_delay.is_some() { 0x80 } else { 0 },
+        ];
+        for t in [self.dl_sending, self.dl_received, self.ul_sending] {
+            c.extend_from_slice(&t.to_be_bytes());
+        }
+        for d in [self.dl_delay, self.ul_delay, self.n3n9_delay].into_iter().flatten() {
+            c.extend_from_slice(&d.to_be_bytes());
+        }
+        // Padding, then the next extension type: a multiple of 4 octets.
+        while (c.len() + 1) % 4 != 0 {
+            c.push(0);
+        }
+        c.push(0);
+        c[0] = (c.len() / 4) as u8;
+        c
+    }
+}
+
+/// A time as a 64-bit NTP time stamp (RFC 5905 §6): seconds since 1900 in
+/// the high 32 bits, the fraction in the low.
+pub fn ntp_timestamp(t: std::time::SystemTime) -> u64 {
+    const UNIX_TO_NTP: u64 = 2_208_988_800;
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let seconds = (d.as_secs() + UNIX_TO_NTP) & 0xffff_ffff;
+    let fraction = (u64::from(d.subsec_nanos()) << 32) / 1_000_000_000;
+    (seconds << 32) | fraction
+}
+
+/// The time between two NTP time stamps, `later` minus `earlier`, in
+/// microseconds; `None` if negative.
+pub fn ntp_micros(later: u64, earlier: u64) -> Option<u64> {
+    let d = later.checked_sub(earlier)?;
+    Some(((u128::from(d) * 1_000_000) >> 32) as u64)
+}
+
+/// A downlink QoS monitoring packet (TS 29.244 §5.24.4.3, TS 38.415
+/// §5.5.2.1): a G-PDU with no T-PDU, whose DL PDU session information has
+/// the QMP flag and the DL Sending Time Stamp `sending`.
+pub fn qos_monitoring_g_pdu(teid: u32, qfi: u8, sending: u64) -> Vec<u8> {
+    let mut container = vec![3, 0x08, qfi & 0x3f];
+    container.extend_from_slice(&sending.to_be_bytes());
+    container.push(0);
+    let length = 4 + container.len();
+    let mut out = Vec::with_capacity(8 + length);
+    out.extend_from_slice(&[0x34, G_PDU]);
+    out.extend_from_slice(&(length as u16).to_be_bytes());
+    out.extend_from_slice(&teid.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, PDU_SESSION_CONTAINER]);
+    out.extend_from_slice(&container);
+    out
+}
+
 /// A downlink G-PDU for `teid` carrying `payload` (an IP packet), with a PDU
 /// session container: DL PDU session information (PDU type 0) and `qfi`.
 pub fn downlink_g_pdu(teid: u32, qfi: u8, payload: &[u8]) -> Vec<u8> {
@@ -354,6 +477,7 @@ mod tests {
                 qfi: Some(9),
                 not_understood: false,
                 sequence: None,
+                qos_monitoring: None,
                 payload: &[0x45, 0, 0, 20]
             })
         );
@@ -366,10 +490,39 @@ mod tests {
                 qfi: None,
                 not_understood: false,
                 sequence: None,
+                qos_monitoring: None,
                 payload: &[0x45, 0]
             })
         );
         assert_eq!(parse_g_pdu(&end_marker(5)), None);
+
+        // QoS monitoring: the UPF's DL packet, and the gNB's UL answer
+        // with a DL delay result, on a G-PDU with a T-PDU.
+        let dl = qos_monitoring_g_pdu(0x77, 1, 0x1122_3344_5566_7788);
+        assert_eq!(dl.len(), 8 + 4 + 12);
+        assert_eq!(&dl[12..15], &[3, 0x08, 1]);
+        let qmp = QosMonitoring {
+            dl_sending: 1,
+            dl_received: 2,
+            ul_sending: 3,
+            dl_delay: Some(7),
+            ..Default::default()
+        };
+        let mut ul = vec![0x34, G_PDU, 0, 0, 0, 0, 0, 0x55, 0, 0, 0, PDU_SESSION_CONTAINER];
+        ul.extend(qmp.container(5));
+        ul.extend_from_slice(&[0x45, 0]);
+        let length = (ul.len() - 8) as u16;
+        ul[2..4].copy_from_slice(&length.to_be_bytes());
+        let parsed = parse_g_pdu(&ul).unwrap();
+        assert_eq!(
+            (parsed.qfi, parsed.qos_monitoring, parsed.payload),
+            (Some(5), Some(qmp), &[0x45, 0][..])
+        );
+        assert_eq!(parse_g_pdu(&uplink_g_pdu(5, 1, &[0x45])).unwrap().qos_monitoring, None);
+        let t = ntp_timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1500));
+        assert_eq!(t >> 32, 2_208_988_801);
+        assert_eq!(ntp_micros(t + (1 << 31), t), Some(500_000));
+        assert_eq!(ntp_micros(t, t + 1), None);
         assert_eq!(parse_g_pdu(&pdu[..10]), None, "truncated");
         assert_eq!(end_marker(0x1234), [0x30, 0xfe, 0, 0, 0, 0, 0x12, 0x34]);
     }

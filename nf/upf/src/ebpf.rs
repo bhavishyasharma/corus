@@ -485,7 +485,13 @@ fn spawn_n3(
         let mut buf = vec![0u8; 65_535];
         while let Ok((n, from)) = socket.recv_from(&mut buf) {
             let rule = |teid: u32| lock(&uplink).get(&teid, 0).ok().map(|b| UplinkRule::from_bytes(&b));
-            match n3.receive(&buf[..n], from, |teid| lock(&relays).get(&teid).copied(), rule) {
+            let mut received = n3.receive(&buf[..n], from, |teid| lock(&relays).get(&teid).copied(), rule);
+            if let Received::Monitored(event, then) = received {
+                let _ = events.send(event);
+                received = *then;
+            }
+            match received {
+                Received::Monitored(..) => {}
                 Received::Send(octets, to) => {
                     if let Err(e) = socket.send_to(&octets, to) {
                         tracing::warn!(error = %e, %to, "answering on GTP-U failed");

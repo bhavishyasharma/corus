@@ -1,9 +1,21 @@
-//! Session Reporting Rules for QoS monitoring (TS 29.244 §5.39): the data
-//! rate of QoS flows (QMDRM, §5.39.3.4), from the datapath's per flow
-//! counts. Other QoS parameters (packet delay, congestion, available
-//! bitrate) are not measured, and the UPF does not advertise them.
+//! Session Reporting Rules for QoS monitoring (TS 29.244 §5.39):
+//! - the data rate of QoS flows (QMDRM, §5.39.3.4), from the datapath's
+//!   per flow counts;
+//! - their packet delay (QFQM, §5.24.4): DL, UL and round trip, UE to
+//!   PSA. Each second the UPF sends a dummy G-PDU with the QMP flag and a
+//!   DL Sending Time Stamp (T1) down each measured flow's tunnel; the gNB
+//!   answers in an UL PDU session container with that stamp, when it got
+//!   it (T2), when it answered (T3) and its own DL and UL delay results
+//!   (radio and RAN). With T4 when the answer came, the N3 round trip is
+//!   (T4 - T1) - (T3 - T2), which needs no clock synchronisation between
+//!   the UPF and the gNB; each direction is taken as half of it
+//!   (TS 23.501 §5.33.3.2). A period without an answer is a measurement
+//!   failure.
+//!
+//! Congestion, available bitrate and GTP-U path based delay (GTPUPM) are
+//! not measured, and the UPF does not advertise them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use corus_pfcp::Ie;
@@ -69,12 +81,52 @@ impl Srr {
             m.sample(counts, now);
             if m.due(now) {
                 out.extend(m.reports(counts, now));
+                for d in m.delays.values_mut() {
+                    d.measured = false;
+                }
             }
         }
         out
     }
 
-    /// The QoS flows it measures.
+    /// The QoS flows whose packet delay it measures.
+    pub fn delay_qfis(&self) -> BTreeSet<u8> {
+        self.monitors
+            .iter()
+            .filter(|m| m.measures_delay())
+            .flat_map(|m| m.control.qfis.iter().copied())
+            .collect()
+    }
+
+    /// A QoS monitoring packet with DL Sending Time Stamp `stamp` went down
+    /// the flow `qfi`'s tunnel.
+    pub fn sent(&mut self, qfi: u8, stamp: u64) {
+        for m in self.monitors.iter_mut().filter(|m| m.measures_delay()) {
+            if let Some(d) = m.delays.get_mut(&qfi) {
+                d.sent.push_back(stamp);
+                while d.sent.len() > SENT_KEPT {
+                    d.sent.pop_front();
+                }
+            }
+        }
+    }
+
+    /// The gNB's answer on the flow `qfi`, received at `received` (NTP).
+    pub fn answered(&mut self, qfi: u8, fields: &corus_gtpu::QosMonitoring, received: u64) {
+        for m in self.monitors.iter_mut().filter(|m| m.measures_delay()) {
+            if let Some(d) = m.delays.get_mut(&qfi)
+                && let Some(i) = d.sent.iter().position(|s| *s == fields.dl_sending)
+            {
+                d.sent.drain(..=i);
+                if let Some(delays) = Delays::of(fields, received) {
+                    d.last = Some(delays);
+                    d.measured = true;
+                }
+            }
+        }
+    }
+
+    /// The QoS flows whose data rate it measures.
     pub fn qfis(&self) -> impl Iterator<Item = u8> + '_ {
         self.monitors
             .iter()
@@ -96,6 +148,45 @@ pub(super) fn session_report(id: u8, reports: Vec<Ie>) -> Ie {
     Ie::grouped(t::SESSION_REPORT, ies)
 }
 
+/// The DL Sending Time Stamps kept per flow, to match the gNB's answers.
+const SENT_KEPT: usize = 4;
+
+/// A flow's packet delays, ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Delays {
+    dl: u32,
+    ul: u32,
+    rt: u32,
+}
+
+impl Delays {
+    /// From the gNB's answer, received at `t4` (NTP): `None` if its time
+    /// stamps do not add up.
+    fn of(f: &corus_gtpu::QosMonitoring, t4: u64) -> Option<Delays> {
+        let upf = corus_gtpu::ntp_micros(t4, f.dl_sending)?;
+        let gnb = corus_gtpu::ntp_micros(f.ul_sending, f.dl_received)?;
+        let n3 = upf.saturating_sub(gnb);
+        let ms = |us: u64| us.div_ceil(1000).min(u64::from(u32::MAX)) as u32;
+        let (dl_ran, ul_ran) = (f.dl_delay.unwrap_or(0), f.ul_delay.unwrap_or(0));
+        Some(Delays {
+            dl: dl_ran.saturating_add(ms(n3 / 2)),
+            ul: ul_ran.saturating_add(ms(n3 / 2)),
+            rt: dl_ran.saturating_add(ul_ran).saturating_add(ms(n3)),
+        })
+    }
+}
+
+/// A QoS flow's packet delay measurement.
+#[derive(Debug, Clone, Default)]
+struct FlowDelay {
+    /// DL Sending Time Stamps of the QMP packets not answered yet.
+    sent: VecDeque<u64>,
+    /// The last delays measured.
+    last: Option<Delays>,
+    /// Whether one was measured since the last report.
+    measured: bool,
+}
+
 /// One QoS Monitoring per QoS flow Control Information's measurements.
 #[derive(Debug, Clone)]
 pub(super) struct Monitor {
@@ -103,6 +194,7 @@ pub(super) struct Monitor {
     /// When it started (NTP seconds), for the reports' Start Time.
     since: u32,
     flows: BTreeMap<u8, FlowRate>,
+    delays: BTreeMap<u8, FlowDelay>,
     next_periodic: Option<Instant>,
     /// When the last event triggered report went, for the Minimum Wait
     /// Time.
@@ -143,10 +235,16 @@ impl Monitor {
             .measurement_period
             .filter(|_| control.periodic)
             .map(|p| now + Duration::from_secs(p.max(1).into()));
+        let delays = if control.requested & (rq::DLPD | rq::ULPD | rq::RPPD) != 0 {
+            control.qfis.iter().map(|q| (*q, FlowDelay::default())).collect()
+        } else {
+            BTreeMap::new()
+        };
         Monitor {
             control,
             since: ies::ntp_now(),
             flows: BTreeMap::new(),
+            delays,
             next_periodic,
             last_event: None,
         }
@@ -154,6 +252,10 @@ impl Monitor {
 
     fn measures_rate(&self) -> bool {
         self.control.requested & (rq::DLDR | rq::ULDR) != 0
+    }
+
+    fn measures_delay(&self) -> bool {
+        !self.delays.is_empty()
     }
 
     /// Start measuring its flows that are not measured yet.
@@ -193,7 +295,7 @@ impl Monitor {
     /// or a rate reached its threshold, no sooner than the Minimum Wait
     /// Time after the last (event triggered).
     fn due(&mut self, now: Instant) -> bool {
-        if !self.measures_rate() {
+        if !self.measures_rate() && !self.measures_delay() {
             return false;
         }
         let mut due = false;
@@ -211,6 +313,18 @@ impl Monitor {
                 (requested & rq::DLDR != 0 && dl.is_some_and(|t| down >= t))
                     || (requested & rq::ULDR != 0 && ul.is_some_and(|t| up >= t))
             });
+            let (t_dl, t_ul, t_rt) = self.control.delay_thresholds;
+            let slow = self
+                .delays
+                .values()
+                .filter(|d| d.measured)
+                .filter_map(|d| d.last)
+                .any(|d| {
+                    (requested & rq::DLPD != 0 && t_dl.is_some_and(|t| d.dl >= t))
+                        || (requested & rq::ULPD != 0 && t_ul.is_some_and(|t| d.ul >= t))
+                        || (requested & rq::RPPD != 0 && t_rt.is_some_and(|t| d.rt >= t))
+                });
+            let over = over || slow;
             let wait = Duration::from_secs(self.control.minimum_wait.unwrap_or(0).into());
             if over && self.last_event.is_none_or(|l| now.saturating_duration_since(l) >= wait) {
                 self.last_event = Some(now);
@@ -223,9 +337,10 @@ impl Monitor {
     /// QoS Monitoring Reports for its flows: the last window's rates, or
     /// the current window's before there is one.
     fn reports(&self, counts: &HashMap<u8, Usage>, now: Instant) -> Vec<Ie> {
-        if !self.measures_rate() {
+        if !self.measures_rate() && !self.measures_delay() {
             return Vec::new();
         }
+        let requested = self.control.requested;
         let time = ies::ntp_now();
         self.control
             .qfis
@@ -236,11 +351,23 @@ impl Monitor {
                     Some(f) => f.rate.unwrap_or_else(|| f.partial(counted, now)),
                     None => (0, 0),
                 };
-                let measurement = QosMeasurement {
-                    dl_rate: (self.control.requested & rq::DLDR != 0).then_some(down),
-                    ul_rate: (self.control.requested & rq::ULDR != 0).then_some(up),
+                let mut measurement = QosMeasurement {
+                    dl_rate: (requested & rq::DLDR != 0).then_some(down),
+                    ul_rate: (requested & rq::ULDR != 0).then_some(up),
                     ..Default::default()
                 };
+                // The delays measured since the last report; none is a
+                // measurement failure (PLMF).
+                if let Some(d) = self.delays.get(qfi) {
+                    match d.last.filter(|_| d.measured) {
+                        Some(l) => {
+                            measurement.dl_delay = (requested & rq::DLPD != 0).then_some(l.dl);
+                            measurement.ul_delay = (requested & rq::ULPD != 0).then_some(l.ul);
+                            measurement.rt_delay = (requested & rq::RPPD != 0).then_some(l.rt);
+                        }
+                        None => measurement.delay_failure = true,
+                    }
+                }
                 ies::qos_monitoring_report(*qfi, measurement, time, Some(self.since))
             })
             .collect()
@@ -324,6 +451,85 @@ mod tests {
             srr.due(&counts, s(14)).len(),
             1,
             "the Minimum Wait Time over, still above"
+        );
+    }
+
+    /// DL, UL and round trip delays, and the failure flag.
+    type Measured = (Option<u32>, Option<u32>, Option<u32>, bool);
+
+    fn delays(reports: &[Ie]) -> Vec<Measured> {
+        reports
+            .iter()
+            .map(|r| {
+                let m = QosMeasurement::from_ie(r.child(t::QOS_MONITORING_MEASUREMENT).unwrap()).unwrap();
+                (m.dl_delay, m.ul_delay, m.rt_delay, m.delay_failure)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn packet_delays_from_the_gnbs_answers() {
+        let t0 = Instant::now();
+        let s = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut srr = Srr::from_controls(
+            vec![QosMonitoringControl {
+                qfis: vec![1],
+                requested: rq::DLPD | rq::ULPD | rq::RPPD,
+                periodic: true,
+                event_triggered: true,
+                measurement_period: Some(2),
+                delay_thresholds: (None, None, Some(50)),
+                minimum_wait: Some(10),
+                ..Default::default()
+            }],
+            t0,
+        );
+        let counts = HashMap::new();
+        assert_eq!(srr.delay_qfis(), BTreeSet::from([1]));
+        let ms = |n: u64| (n << 32) / 1000;
+        let t1 = 1u64 << 40;
+        srr.sent(1, t1);
+        // The gNB: got it after its clock says T2, answered 3 ms later,
+        // with 4 ms DL and 6 ms UL in the RAN. The UPF got the answer 7 ms
+        // after sending: 4 ms on N3 both ways.
+        let answer = corus_gtpu::QosMonitoring {
+            dl_sending: t1,
+            dl_received: 5 << 40,
+            ul_sending: (5 << 40) + ms(3),
+            dl_delay: Some(4),
+            ul_delay: Some(6),
+            n3n9_delay: None,
+        };
+        // An answer to a packet not sent: ignored.
+        srr.answered(
+            1,
+            &corus_gtpu::QosMonitoring {
+                dl_sending: 9,
+                ..answer
+            },
+            t1 + ms(7),
+        );
+        assert!(srr.due(&counts, s(1)).is_empty());
+        srr.answered(1, &answer, t1 + ms(7));
+        assert_eq!(
+            delays(&srr.due(&counts, s(2))),
+            vec![(Some(6), Some(8), Some(14), false)]
+        );
+        // Nothing measured in the next period: a failure.
+        srr.sent(1, t1 + ms(2000));
+        assert_eq!(delays(&srr.due(&counts, s(4))), vec![(None, None, None, true)]);
+        // A round trip at the threshold: reported at once.
+        srr.sent(1, t1 + ms(4000));
+        let slow = corus_gtpu::QosMonitoring {
+            dl_sending: t1 + ms(4000),
+            dl_delay: Some(20),
+            ul_delay: Some(26),
+            ..answer
+        };
+        srr.answered(1, &slow, t1 + ms(4007));
+        assert_eq!(
+            delays(&srr.due(&counts, s(5))),
+            vec![(Some(22), Some(28), Some(50), false)]
         );
     }
 

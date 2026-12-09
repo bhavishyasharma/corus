@@ -1918,3 +1918,101 @@ async fn data_rate_monitoring_counts_from_creation() {
         "the burst measured: {reports:?}"
     );
 }
+
+/// Per QoS flow packet delay (TS 29.244 §5.24.4.3, QFQM): the UPF sends
+/// QoS monitoring packets down the flow's tunnel; the gNB's answers, with
+/// its time stamps and RAN delays, give the DL, UL and round trip delays
+/// in the reports; a period without an answer is a measurement failure.
+#[tokio::test]
+async fn packet_delay_monitoring() {
+    use ies::{QosMonitoringControl, requested_qos as rq};
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let control = QosMonitoringControl {
+        qfis: vec![9],
+        requested: rq::DLPD | rq::ULPD | rq::RPPD,
+        periodic: true,
+        measurement_period: Some(1),
+        ..Default::default()
+    };
+    let established = smf
+        .establish_with(
+            0x28,
+            vec![
+                downlink_pdr(UE, Some(1)),
+                forwarding_far(),
+                tunnel_pdr(2, interface::ACCESS, 1, 2, None),
+                far_to(2, interface::CORE, None),
+                Ie::grouped(
+                    t::CREATE_QER,
+                    vec![ies::qer_id(1), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(9)],
+                ),
+                Ie::grouped(t::CREATE_SRR, vec![ies::srr_id(1), control.to_ie()]),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let created = established.ie(t::CREATED_PDR).unwrap();
+    let FTeid::Assigned { teid: uplink, .. } = FTeid::from_ie(created.child(t::F_TEID).unwrap()).unwrap() else {
+        panic!()
+    };
+
+    // No answer within the first period: a failure.
+    let reports = session_reports(&mut smf, 2500).await;
+    assert!(
+        !reports.is_empty() && reports.iter().all(|(_, _, m)| m.delay_failure && m.dl_delay.is_none()),
+        "{reports:?}"
+    );
+
+    // The QoS monitoring packet: no T-PDU, the DL container with QMP and
+    // the DL Sending Time Stamp, to the gNB's tunnel.
+    let (packet, to) = memory
+        .g_pdus
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(o, _)| o.len() == 24 && o[13] == 0x08)
+        .cloned()
+        .expect("a QoS monitoring packet");
+    assert_eq!(to, std::net::SocketAddr::from((GNB, 2152)));
+    assert_eq!(
+        (u32::from_be_bytes(packet[4..8].try_into().unwrap()), packet[14]),
+        (0x77, 9)
+    );
+    let stamp = u64::from_be_bytes(packet[15..23].try_into().unwrap());
+
+    // The gNB answers 1 ms after it got the packet (on its own clock), with
+    // 4 ms DL and 6 ms UL in the RAN.
+    let gnb_clock = 77u64 << 32;
+    let fields = corus_gtpu::QosMonitoring {
+        dl_sending: stamp,
+        dl_received: gnb_clock,
+        ul_sending: gnb_clock + (1u64 << 32) / 1000,
+        dl_delay: Some(4),
+        ul_delay: Some(6),
+        n3n9_delay: None,
+    };
+    let mut answer = vec![0x34, 0xff, 0, 0];
+    answer.extend_from_slice(&uplink.to_be_bytes());
+    answer.extend_from_slice(&[0, 0, 0, corus_gtpu::PDU_SESSION_CONTAINER]);
+    answer.extend(fields.container(9));
+    let length = (answer.len() - 8) as u16;
+    answer[2..4].copy_from_slice(&length.to_be_bytes());
+    let n3 = corus_upf::n3::N3::new(N3);
+    assert_eq!(memory.n3_message(&n3, &answer, (GNB, 2152).into()), None);
+
+    let reports = session_reports(&mut smf, 2500).await;
+    let measured: Vec<_> = reports.iter().filter(|(_, _, m)| !m.delay_failure).collect();
+    assert_eq!(measured.len(), 1, "{reports:?}");
+    let (srr, qfi, m) = measured[0];
+    assert_eq!((*srr, *qfi), (1, 9));
+    // The RAN's part, plus half the N3 round trip (well under a second).
+    let (dl, ul, rt) = (m.dl_delay.unwrap(), m.ul_delay.unwrap(), m.rt_delay.unwrap());
+    assert!(
+        (4..1004).contains(&dl) && (6..1006).contains(&ul) && (10..2010).contains(&rt),
+        "{m:?}"
+    );
+    assert_eq!(dl - 4, ul - 6);
+}
