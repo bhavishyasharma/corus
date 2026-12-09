@@ -43,7 +43,10 @@ pub const CONFIG_N3_MTU: u32 = 1;
 /// its octets as [`be_key`] makes them): uplink G-PDUs over IPv6 to
 /// another address are not this UPF's.
 pub const CONFIG_N3_ADDRESS6: u32 = 2;
-pub const CONFIG_ENTRIES: u32 = 6;
+/// Non-zero once any flow is redirected: the N6 program then looks for
+/// the original destination of downlink packets ([`REDIRECTED_MAP`]).
+pub const CONFIG_REDIRECTING: u32 = 6;
+pub const CONFIG_ENTRIES: u32 = 7;
 /// Rate limits by QoS flow ([`FlowPolicerKey`] to [`Policer`]): the
 /// flow's MBR.
 pub const FLOW_POLICER_MAP: &str = "FLOW_POLICERS";
@@ -140,6 +143,40 @@ impl Steer {
 /// endpoint and sends the packet out of N6 to its next hop,
 /// [`N6_TUNNEL_MAP`] at [`FlowValue::index`].
 pub const ROUTE_N6_TUNNEL: u8 = 5;
+
+/// Redirected (traffic redirection, TS 29.244 §5.4.7): the program puts
+/// the redirect address, [`REDIRECT_MAP`] at [`FlowValue::index`], in the
+/// packet's destination and remembers the original in
+/// [`REDIRECTED_MAP`]; the kernel routes the packet as any other.
+pub const ROUTE_REDIRECT: u8 = 6;
+
+/// Redirect addresses (`u32`, as [`be_key`] makes them), by index.
+pub const REDIRECT_MAP: &str = "REDIRECTS";
+/// How many redirect addresses the program holds.
+pub const REDIRECTS: u32 = 256;
+/// The original destinations of redirected connections
+/// ([`RedirectKey`] to the address, as [`be_key`] makes it), for the
+/// N6 program to put back as the source of their downlink packets.
+pub const REDIRECTED_MAP: &str = "REDIRECTED";
+
+/// A redirected connection, as its downlink packets show it: the UE's
+/// address and port, the redirect server's, the protocol. Addresses as
+/// [`be_key`] makes them, ports in host order (0 for protocols without,
+/// and for fragments).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RedirectKey {
+    pub ue: u32,
+    pub server: u32,
+    pub ue_port: u16,
+    pub server_port: u16,
+    pub proto: u8,
+    pub _pad: [u8; 3],
+}
+
+impl RedirectKey {
+    pub const SIZE: usize = 16;
+}
 
 /// N6 tunnels, by index ([`N6Tunnel`]).
 pub const N6_TUNNEL_MAP: &str = "N6_TUNNELS";
@@ -405,6 +442,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<Steer>(), Steer::SIZE);
         assert_eq!(core::mem::size_of::<N6Tunnel>(), N6Tunnel::SIZE);
         assert_eq!(core::mem::size_of::<N6Endpoint>(), N6Endpoint::SIZE);
+        assert_eq!(core::mem::size_of::<RedirectKey>(), RedirectKey::SIZE);
         assert_eq!(core::mem::size_of::<Policer>(), Policer::SIZE);
         assert_eq!(core::mem::size_of::<PacketRates>(), PacketRates::SIZE);
         let mut rates = PacketRates::default();
@@ -600,7 +638,8 @@ pub struct FlowValue {
     pub ppi: u8,
     pub precedence: u32,
     /// For [`ROUTE_STEER`]: the Forwarding Policy's index in [`STEER_MAP`];
-    /// for [`ROUTE_N6_TUNNEL`], the tunnel's in [`N6_TUNNEL_MAP`].
+    /// for [`ROUTE_N6_TUNNEL`], the tunnel's in [`N6_TUNNEL_MAP`]; for
+    /// [`ROUTE_REDIRECT`], the address's in [`REDIRECT_MAP`].
     pub index: u32,
 }
 

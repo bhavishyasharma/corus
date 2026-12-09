@@ -23,10 +23,10 @@ use tokio::sync::mpsc;
 
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
-    COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey,
-    FlowValue, GTPU_PORT, N3_PROGRAM, N6_ENDPOINT_MAP, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Tunnel,
-    PACKET_RATE_MAP, POLICER_MAP, PacketRates, Policer, STEER_MAP, STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP,
-    USAGE_MAP, UplinkRule, Usage, be_key,
+    CONFIG_REDIRECTING, COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey,
+    FlowPolicerKey, FlowValue, GTPU_PORT, N3_PROGRAM, N6_ENDPOINT_MAP, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS,
+    N6Endpoint, N6Tunnel, PACKET_RATE_MAP, POLICER_MAP, PacketRates, Policer, REDIRECT_MAP, REDIRECTS, STEER_MAP,
+    STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -50,8 +50,10 @@ pub struct Ebpf {
     packet_rates: Mutex<HashMap<MapData, u32, [u8; PacketRates::SIZE]>>,
     flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], [u8; FlowValue::SIZE]>>,
     ul_flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], [u8; FlowValue::SIZE]>>,
-    /// Its config, kept so the program keeps it.
-    _config: Array<MapData, u32>,
+    /// Its config (kept so the program keeps it).
+    config: Mutex<Array<MapData, u32>>,
+    /// Redirect addresses, by index.
+    redirects: Mutex<Array<MapData, u32>>,
     flow_policers: Mutex<HashMap<MapData, [u8; FlowPolicerKey::SIZE], [u8; Policer::SIZE]>>,
     n3: Arc<N3Link>,
     /// Rules waiting for their next hop's MAC address, by where they go.
@@ -163,6 +165,7 @@ impl Ebpf {
         if !policies.is_empty() {
             spawn_steering(steers, policies.to_vec())?;
         }
+        let redirects = Mutex::new(Array::try_from(map(REDIRECT_MAP)?)?);
         let n6_endpoints = Mutex::new(HashMap::try_from(map(N6_ENDPOINT_MAP)?)?);
         let n6_tunnels = Arc::new(Mutex::new(StdHashMap::new()));
         spawn_n6_tunnels(
@@ -248,7 +251,8 @@ impl Ebpf {
             packet_rates,
             flows,
             ul_flows,
-            _config: config,
+            config: Mutex::new(config),
+            redirects,
             flow_policers,
             n3,
             unresolved,
@@ -494,6 +498,13 @@ impl Datapath for Ebpf {
         };
         lock(&self.n6_endpoints).insert(&endpoint.to_bytes(), &1, 0)?;
         lock(&self.n6_tunnels).insert(index, tunnel);
+        Ok(())
+    }
+
+    fn set_redirect(&self, index: u32, address: Ipv4Addr) -> anyhow::Result<()> {
+        anyhow::ensure!(index < REDIRECTS, "at most {REDIRECTS} redirect addresses");
+        lock(&self.redirects).set(index, &be_key(address.octets()), 0)?;
+        lock(&self.config).set(CONFIG_REDIRECTING, &1, 0)?;
         Ok(())
     }
 

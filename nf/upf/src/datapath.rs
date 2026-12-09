@@ -87,6 +87,9 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// for uplink flows' [`corus_upf_common::ROUTE_N6_TUNNEL`]; packets
     /// from its endpoint lose their outer header on N6.
     fn set_n6_tunnel(&self, index: u32, tunnel: corus_pfcp::ies::N6Tunnel) -> anyhow::Result<()>;
+    /// A redirect address (traffic redirection, TS 29.244 §5.4.7) at
+    /// `index`, for uplink flows' [`corus_upf_common::ROUTE_REDIRECT`].
+    fn set_redirect(&self, index: u32, address: std::net::Ipv4Addr) -> anyhow::Result<()>;
     /// The clock the windows' times are on (the programs' CLOCK_MONOTONIC),
     /// in nanoseconds.
     fn clock_ns(&self) -> u64 {
@@ -125,6 +128,8 @@ pub struct Memory {
     pub packet_rates: Mutex<HashMap<u32, PacketRates>>,
     /// N6 tunnels by index.
     pub n6_tunnels: Mutex<HashMap<u32, corus_pfcp::ies::N6Tunnel>>,
+    /// Redirect addresses by index.
+    pub redirects: Mutex<HashMap<u32, std::net::Ipv4Addr>>,
     events_tx: mpsc::UnboundedSender<Event>,
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
 }
@@ -148,6 +153,7 @@ impl Default for Memory {
             forwarded: Mutex::default(),
             packet_rates: Mutex::default(),
             n6_tunnels: Mutex::default(),
+            redirects: Mutex::default(),
             events_tx,
             events: Mutex::new(Some(events)),
         }
@@ -347,6 +353,14 @@ impl Datapath for Memory {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(index, tunnel);
+        Ok(())
+    }
+
+    fn set_redirect(&self, index: u32, address: std::net::Ipv4Addr) -> anyhow::Result<()> {
+        self.redirects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(index, address);
         Ok(())
     }
 

@@ -514,23 +514,23 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, 
                 .to_ie(),
             ];
             pdi.extend(filters(false));
-            // A steered uplink gets its own FAR naming the forwarding
-            // policy (TS 29.244 §5.2.1, §8.2.40).
-            if let Some(policy) = &rule.steer_uplink {
+            // A steered or redirected uplink gets its own FAR naming the
+            // forwarding policy or the redirect destination (TS 29.244
+            // §5.4.7, §5.4.8).
+            if rule.own_uplink_far() {
+                let mut parameters = vec![
+                    ies::destination_interface(interface::CORE),
+                    ies::network_instance(dnn),
+                    ies::interface_type(ies::interface_type::N6),
+                ];
+                parameters.extend(rule.steer_uplink.as_deref().map(ies::forwarding_policy));
+                parameters.extend(rule.redirect.as_ref().map(|r| r.to_ie()));
                 out.push(Ie::grouped(
                     t::CREATE_FAR,
                     vec![
                         ies::far_id(rule.uplink_far_id()),
                         ies::apply_action(apply_action::FORW),
-                        Ie::grouped(
-                            t::FORWARDING_PARAMETERS,
-                            vec![
-                                ies::destination_interface(interface::CORE),
-                                ies::network_instance(dnn),
-                                ies::interface_type(ies::interface_type::N6),
-                                ies::forwarding_policy(policy),
-                            ],
-                        ),
+                        Ie::grouped(t::FORWARDING_PARAMETERS, parameters),
                     ],
                 ));
             }
@@ -599,7 +599,7 @@ pub async fn update_flows(
             let (has_up, has_down) = rule.directions();
             if has_up {
                 remove.push(Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(up)]));
-                if rule.steer_uplink.is_some() {
+                if rule.own_uplink_far() {
                     remove.push(Ie::grouped(t::REMOVE_FAR, vec![ies::far_id(rule.uplink_far_id())]));
                 }
             }

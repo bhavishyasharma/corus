@@ -27,6 +27,8 @@
 //! `path <peer> trigger <QoS Report Trigger> avg <ms> min <ms> max <ms>`.
 //! With PFCP_SESSION_STEER (a Forwarding Policy Identifier), UDP to
 //! 10.201.0.2 port 6000 is steered by that policy (traffic steering).
+//! With PFCP_SESSION_REDIRECT (an IPv4 address), UDP to 10.201.0.99 port
+//! 8000 is redirected to that address (traffic redirection).
 //! With PFCP_SESSION_N6_TUNNEL (`<IPv4>` for IP-in-IP, `<IPv4>:<port>`
 //! for UDP), the session's traffic goes through that N6 tunnel.
 
@@ -86,6 +88,21 @@ async fn main() -> anyhow::Result<()> {
                 "refTcData": ["tc-steer"],
             } },
             "traffContDecs": { "tc-steer": { "trafficSteeringPolIdUl": policy } },
+        }));
+    }
+    // PFCP_SESSION_REDIRECT: UDP to 10.201.0.99 port 8000 is redirected
+    // there (TS 29.512 traffic control data's redirectInfo).
+    if let Ok(server) = std::env::var("PFCP_SESSION_REDIRECT") {
+        qos.apply(&serde_json::json!({
+            "pccRules": { "redirected": {
+                "flowInfos": [{ "flowDescription": "permit out 17 from 10.201.0.99 8000 to assigned" }],
+                "precedence": 30,
+                "refQosData": ["qos-voice"],
+                "refTcData": ["tc-redirect"],
+            } },
+            "traffContDecs": { "tc-redirect": { "redirectInfo": {
+                "redirectEnabled": true, "redirectAddressType": "IPV4_ADDR", "redirectServerAddress": server,
+            } } },
         }));
     }
     let ue_ipv6 = match std::env::var("PFCP_SESSION_UE_IPV6") {

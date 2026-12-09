@@ -53,6 +53,39 @@ pub struct Rule {
     /// The traffic steering policy for its uplink (TS 29.512 §5.6.2.10
     /// `trafficSteeringPolIdUl`): the UPF's Forwarding Policy.
     pub steer_uplink: Option<String>,
+    /// Where its uplink is redirected (`redirectInfo`, TS 29.512
+    /// §5.6.2.13), if redirection is enabled.
+    pub redirect: Option<corus_pfcp::ies::RedirectInformation>,
+}
+
+/// Traffic control data (TS 29.512 §5.6.2.10), as far as the UPF's
+/// forwarding goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TrafficControl {
+    steer_uplink: Option<String>,
+    redirect: Option<corus_pfcp::ies::RedirectInformation>,
+}
+
+/// A `RedirectInformation` (TS 29.512 §5.6.2.13) that is enabled, as
+/// PFCP's.
+fn redirect_info(v: &Value) -> Option<corus_pfcp::ies::RedirectInformation> {
+    use corus_pfcp::ies::redirect_address_type as ty;
+    if v["redirectEnabled"].as_bool() != Some(true) {
+        return None;
+    }
+    let address_type = match v["redirectAddressType"].as_str()? {
+        "IPV4_ADDR" => ty::IPV4,
+        "IPV6_ADDR" => ty::IPV6,
+        "URL" => ty::URL,
+        "SIP_URI" => ty::SIP_URI,
+        _ => return None,
+    };
+    Some(corus_pfcp::ies::RedirectInformation {
+        address_type,
+        address: v["redirectServerAddress"].as_str()?.to_string(),
+        other: None,
+        port: None,
+    })
 }
 
 impl Rule {
@@ -61,9 +94,14 @@ impl Rule {
         (100 + 2 * u16::from(self.id), 101 + 2 * u16::from(self.id))
     }
 
-    /// The FAR of its uplink when that is steered; others share FAR 1.
+    /// Whether its uplink needs a FAR of its own (steered or redirected).
+    pub fn own_uplink_far(&self) -> bool {
+        self.steer_uplink.is_some() || self.redirect.is_some()
+    }
+
+    /// The FAR of its uplink when it has its own; others share FAR 1.
     pub fn uplink_far_id(&self) -> u32 {
-        if self.steer_uplink.is_some() {
+        if self.own_uplink_far() {
             100 + u32::from(self.id)
         } else {
             1
@@ -87,8 +125,8 @@ pub fn qer_id(qfi: u8) -> u32 {
 pub struct SessionQos {
     rules: BTreeMap<String, PccRule>,
     qos: BTreeMap<String, QosData>,
-    /// Traffic control data: the uplink steering policy of each.
-    traffic_control: BTreeMap<String, Option<String>>,
+    /// Traffic control data, by its ID.
+    traffic_control: BTreeMap<String, TrafficControl>,
     qfis: BTreeMap<String, u8>,
     rule_ids: BTreeMap<String, u8>,
 }
@@ -191,8 +229,11 @@ impl SessionQos {
                 self.traffic_control.remove(id);
                 continue;
             }
-            let steer = v["trafficSteeringPolIdUl"].as_str().map(str::to_string);
-            self.traffic_control.insert(id.clone(), steer);
+            let tc = TrafficControl {
+                steer_uplink: v["trafficSteeringPolIdUl"].as_str().map(str::to_string),
+                redirect: redirect_info(&v["redirectInfo"]),
+            };
+            self.traffic_control.insert(id.clone(), tc);
         }
         for (id, v) in decision["pccRules"].as_object().into_iter().flatten() {
             if v.is_null() {
@@ -240,6 +281,11 @@ impl SessionQos {
         before.diff(self)
     }
 
+    /// A PCC rule's traffic control data.
+    fn traffic_control_of(&self, rule: &PccRule) -> Option<&TrafficControl> {
+        self.traffic_control.get(rule.traffic_control.as_ref()?)
+    }
+
     /// The QoS flows besides the default one, by QFI.
     pub fn flows(&self) -> Vec<Flow> {
         let mut flows: Vec<Flow> = self
@@ -267,10 +313,8 @@ impl SessionQos {
                     precedence: r.precedence,
                     qfi: *self.qfis.get(&r.qos)?,
                     filters: r.filters.clone(),
-                    steer_uplink: r
-                        .traffic_control
-                        .as_ref()
-                        .and_then(|tc| self.traffic_control.get(tc).cloned().flatten()),
+                    steer_uplink: self.traffic_control_of(r).and_then(|tc| tc.steer_uplink.clone()),
+                    redirect: self.traffic_control_of(r).and_then(|tc| tc.redirect.clone()),
                 })
             })
             .collect();
@@ -571,7 +615,24 @@ mod tests {
         let d = s.apply(&json!({ "traffContDecs": { "tc-sfc": { "tcId": "tc-sfc" } } }));
         assert_eq!(d.rules.len(), 1);
         assert_eq!(d.rules[0].steer_uplink, None);
+        assert!(!d.rules[0].own_uplink_far());
         assert!(d.flows.is_empty() && d.removed_rules.is_empty());
+        // Redirected instead (TS 29.512 redirectInfo): its own FAR again.
+        let d = s.apply(
+            &json!({ "traffContDecs": { "tc-sfc": { "tcId": "tc-sfc", "redirectInfo": {
+            "redirectEnabled": true, "redirectAddressType": "IPV4_ADDR", "redirectServerAddress": "10.201.0.80",
+        } } } }),
+        );
+        let redirect = d.rules[0].redirect.as_ref().unwrap();
+        assert_eq!((redirect.address_type, redirect.address.as_str()), (0, "10.201.0.80"));
+        assert_eq!(d.rules[0].uplink_far_id(), 100 + u32::from(d.rules[0].id));
+        // Disabled: none.
+        let d = s.apply(
+            &json!({ "traffContDecs": { "tc-sfc": { "tcId": "tc-sfc", "redirectInfo": {
+            "redirectEnabled": false, "redirectAddressType": "IPV4_ADDR", "redirectServerAddress": "10.201.0.80",
+        } } } }),
+        );
+        assert_eq!(d.rules[0].redirect, None);
     }
 
     #[test]

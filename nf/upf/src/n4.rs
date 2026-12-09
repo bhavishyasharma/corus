@@ -44,7 +44,8 @@ const RESPONSE_CACHE: usize = 1024;
 /// bits 3 and 2.
 fn up_function_features(ueip: bool, trst: bool) -> Vec<u8> {
     vec![
-        0x02 | 0x04 | 0x10 | 0x20 | if trst { 0x08 } else { 0x00 },
+        // TREU (traffic redirection to an IPv4 address).
+        0x02 | 0x04 | 0x10 | 0x20 | 0x80 | if trst { 0x08 } else { 0x00 },
         0x00,
         if ueip { 0x04 } else { 0x00 },
         0x00,

@@ -2282,3 +2282,91 @@ async fn n6_tunnelling() {
     assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
     assert_eq!(routes(), want, "unchanged");
 }
+
+/// Traffic redirection (TS 29.244 §5.4.7): a FAR to the core with Redirect
+/// Information (an IPv4 address) redirects its PDR's uplink flow to that
+/// address (the datapath's redirect address, by index; one per address,
+/// shared). The UPF announces TREU. A URL is a rule failure: redirecting
+/// to it takes an HTTP answer from the UPF.
+#[tokio::test]
+async fn traffic_redirection() {
+    use corus_pfcp::ies::{RedirectInformation, redirect_address_type};
+    use corus_upf_common::ROUTE_REDIRECT;
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    let setup = smf
+        .request(
+            corus_pfcp::types::message::ASSOCIATION_SETUP_REQUEST,
+            None,
+            vec![SMF.to_ie(), ies::recovery_time_stamp(1)],
+        )
+        .await;
+    let features = setup.ie(t::UP_FUNCTION_FEATURES).unwrap().octets().unwrap().to_vec();
+    assert!(features[0] & 0x80 != 0, "TREU: {features:02x?}");
+    let to = |address_type: u8, address: &str| RedirectInformation {
+        address_type,
+        address: address.into(),
+        other: None,
+        port: None,
+    };
+    let redirect_far = |id: u32, r: RedirectInformation| {
+        Ie::grouped(
+            t::CREATE_FAR,
+            vec![
+                ies::far_id(id),
+                ies::apply_action(ies::apply_action::FORW),
+                Ie::grouped(
+                    t::FORWARDING_PARAMETERS,
+                    vec![ies::destination_interface(interface::CORE), r.to_ie()],
+                ),
+            ],
+        )
+    };
+    let portal = to(redirect_address_type::IPV4, "10.201.0.80");
+    let established = smf
+        .establish_with(
+            0x62,
+            vec![
+                tunnel_pdr(5, interface::ACCESS, 1, 2, None),
+                far_to(2, interface::CORE, None),
+                tunnel_pdr(3, interface::ACCESS, 1, 3, Some("permit out 6 from any 80 to assigned")),
+                redirect_far(3, portal.clone()),
+                downlink_pdr(UE, None),
+                forwarding_far(),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let routes = || {
+        let mut r: Vec<(u8, u32, u16)> = memory
+            .ul_flows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (v.route, v.index, u16::from_be(k.port)))
+            .collect();
+        r.sort();
+        r
+    };
+    assert_eq!(routes(), vec![(ROUTE_REDIRECT, 0, 80)]);
+    assert_eq!(
+        memory.redirects.lock().unwrap().get(&0),
+        Some(&Ipv4Addr::new(10, 201, 0, 80))
+    );
+
+    // Redirected to a URL: not supported, and nothing changes.
+    let url = Ie::grouped(
+        t::UPDATE_FAR,
+        vec![
+            ies::far_id(3),
+            Ie::grouped(
+                t::UPDATE_FORWARDING_PARAMETERS,
+                vec![to(redirect_address_type::URL, "http://portal.example/").to_ie()],
+            ),
+        ],
+    );
+    let response = smf.modify(seid, vec![url]).await;
+    assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
+    assert_eq!(routes(), vec![(ROUTE_REDIRECT, 0, 80)], "unchanged");
+}

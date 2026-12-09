@@ -44,7 +44,7 @@ use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
     FlowValue, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_N6_TUNNEL,
-    ROUTE_STEER, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
+    ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
 };
 use monitoring::Srr;
 
@@ -191,6 +191,8 @@ struct Far {
     /// An N6 tunnel its Outer Header Creation asks for (IP-in-IP or
     /// UDP/IPv4, §8.2.56 NOTE 5), instead of a GTP-U one.
     n6_tunnel: Option<ies::N6Tunnel>,
+    /// Its Redirect Information (traffic redirection, §5.4.7).
+    redirect: Option<ies::RedirectInformation>,
 }
 
 impl Far {
@@ -674,6 +676,8 @@ pub struct Sessions {
     forwarding_policies: HashMap<String, u32>,
     /// The index of each N6 tunnel FARs have asked for.
     n6_tunnels: Mutex<HashMap<ies::N6Tunnel, u32>>,
+    /// The index of each redirect address FARs have asked for.
+    redirects: Mutex<HashMap<Ipv4Addr, u32>>,
 }
 
 impl Sessions {
@@ -696,6 +700,7 @@ impl Sessions {
             pfds: Mutex::default(),
             forwarding_policies: HashMap::new(),
             n6_tunnels: Mutex::default(),
+            redirects: Mutex::default(),
         }
     }
 
@@ -803,6 +808,15 @@ impl Sessions {
         {
             return Some((ROUTE_STEER, *i));
         }
+        if let Some(i) = far.redirect.as_ref().and_then(redirect_address).and_then(|a| {
+            self.redirects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&a)
+                .copied()
+        }) {
+            return Some((ROUTE_REDIRECT, i));
+        }
         let tunnels = self.n6_tunnels.lock().unwrap_or_else(|e| e.into_inner());
         far.n6_tunnel
             .and_then(|t| tunnels.get(&t))
@@ -810,12 +824,34 @@ impl Sessions {
     }
 
     /// The FARs' targets on N6: a FAR naming a Forwarding Policy this UPF
-    /// does not have, or an N6 tunnel it has no room for, is a rule
-    /// creation/modification failure. N6 tunnels are given their index
-    /// (and the datapath their endpoint) the first time a FAR asks for
+    /// does not have, an N6 tunnel it has no room for, or a redirection it
+    /// cannot do (to a URL or SIP URI, which takes an answer from the UPF,
+    /// or to IPv6 or a port) is a rule creation/modification failure. N6
+    /// tunnels and redirect addresses are given their index (and the
+    /// datapath their endpoint or address) the first time a FAR asks for
     /// them, and keep it: a deployment has few.
     fn check_far_targets(&self, session: &Session) -> Result<(), Reject> {
         for (id, far) in &session.fars {
+            if let Some(r) = &far.redirect {
+                let Some(address) = redirect_address(r) else {
+                    tracing::warn!(far = id, redirect = ?r, "traffic redirection not supported");
+                    return Err(Reject::failed(RULE_FAR, *id));
+                };
+                let mut redirects = self.redirects.lock().unwrap_or_else(|e| e.into_inner());
+                if !redirects.contains_key(&address) {
+                    let index = redirects.len() as u32;
+                    if index >= corus_upf_common::REDIRECTS {
+                        tracing::warn!(far = id, %address, "no room for another redirect address");
+                        return Err(Reject::failed(RULE_FAR, *id));
+                    }
+                    if let Err(e) = self.datapath.set_redirect(index, address) {
+                        tracing::warn!(far = id, error = %e, "setting up a redirect address failed");
+                        return Err(Reject::failed(RULE_FAR, *id));
+                    }
+                    tracing::info!(%address, index, "redirect address");
+                    redirects.insert(address, index);
+                }
+            }
             if let Some(p) = &far.forwarding_policy
                 && !self.forwarding_policies.contains_key(p)
             {
@@ -1463,6 +1499,9 @@ impl Sessions {
                 }
                 if let Some(p) = parameters.child(t::FORWARDING_POLICY) {
                     far.forwarding_policy = Some(ies::read_forwarding_policy(p)?);
+                }
+                if let Some(r) = parameters.child(t::REDIRECT_INFORMATION) {
+                    far.redirect = Some(ies::RedirectInformation::from_ie(r)?);
                 }
                 if let Some(d) = parameters
                     .child(t::DESTINATION_INTERFACE)
@@ -3218,8 +3257,20 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
                 .map(ies::read_forwarding_policy)
                 .transpose()?,
             n6_tunnel,
+            redirect: parameters
+                .and_then(|p| p.child(t::REDIRECT_INFORMATION))
+                .map(ies::RedirectInformation::from_ie)
+                .transpose()?,
         },
     ))
+}
+
+/// The IPv4 address traffic is redirected to: the datapath redirects to
+/// an IPv4 address (Redirect Address Type IPv4), nothing else.
+fn redirect_address(r: &ies::RedirectInformation) -> Option<Ipv4Addr> {
+    (r.address_type == ies::redirect_address_type::IPV4)
+        .then(|| r.address.parse().ok())
+        .flatten()
 }
 
 /// An Outer Header Creation: GTP-U, or an N6 tunnel. One the UPF cannot
@@ -3250,6 +3301,7 @@ mod tests {
             interface_type,
             forwarding_policy: None,
             n6_tunnel: None,
+            redirect: None,
         };
         use ies::path_interface::{N3, N9};
         assert_eq!(far(Some(11), Some(ies::interface::CORE)).path_interface(), N3);

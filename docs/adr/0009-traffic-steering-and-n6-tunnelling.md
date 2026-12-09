@@ -1,6 +1,6 @@
 # ADR 0009: Traffic steering and N6 tunnelling in the UPF
 
-- Status: accepted (steps 1 and 2 built)
+- Status: accepted (steps 1 to 3 built)
 - Date: 2026-12-09
 
 ## Context
@@ -92,15 +92,29 @@ feature only when complete.
    - Tests: n4_session (routes and indexes, a shared endpoint, IPv6
      refused). In the lab, the DN namespace terminates an IP-in-IP and a
      UDP tunnel (Python raw and UDP sockets) and answers through them.
-3. **Traffic redirection (TREU), IPv4 and IPv6 addresses.**
-   - The redirect address replaces the destination of matching uplink
-     packets, and the original address replaces the source of their
-     replies (XDP, with incremental checksum updates and a flow map for
-     the reverse direction). URL and SIP URI redirection need an HTTP or
-     SIP answer from the UPF. Those are left out, and the SMF is told
-     with cause Rule creation/modification Failure, as for other FARs
-     the UPF cannot apply.
-4. **Later, on demand:** IPv6 for each step; Metadata for service
+3. **Traffic redirection (TREU) to an IPv4 address.**
+   - A FAR to the core with Redirect Information (Redirect Address Type
+     IPv4) gives its PDRs' uplink flows `ROUTE_REDIRECT` and the
+     address's index. XDP puts the redirect address in the destination
+     of matching uplink IPv4 packets, updating the IPv4, TCP and UDP
+     checksums incrementally (RFC 1624), and records the original
+     destination in an LRU map keyed by the connection (UE address and
+     port, server address and port, protocol). The kernel routes the
+     packet as any other. The N6 program, once any redirect exists, looks
+     downlink IPv4 packets up in that map and puts the original address
+     back as their source.
+   - URL and SIP URI redirection need an HTTP or SIP answer from the
+     UPF; IPv6 and port redirection (RATP) are not built. Those FARs are
+     rejected with cause Rule creation/modification Failure, as other
+     FARs the UPF cannot apply. The UPF announces TREU.
+   - The SMF: a PCC rule's traffic control data with `redirectInfo`
+     (TS 29.512 §5.6.2.13, enabled) gives its uplink PDR its own FAR
+     with that Redirect Information.
+   - Tests: n4_session (routes, the address's index, a URL refused);
+     in the lab, UDP to an address no host has is redirected to the DN
+     host, whose answer must reach the gNB from the original address,
+     with good checksums.
+4. **Later, on demand:** IPv6 for each step (and port redirection); Metadata for service
    function chaining (AFSFC); Header Enrichment (HTTP).
 
 ## Consequences

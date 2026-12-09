@@ -33,7 +33,9 @@
 # sees it and answers the UE, through the UPF, to the gNB. Then N6
 # tunnelling: two sessions (UEs 10.45.0.6 and .7) whose traffic goes to
 # the DN host through an IP-in-IP and a UDP tunnel; the host answers
-# through them, and the answers reach the gNB.
+# through them, and the answers reach the gNB. Last, traffic redirection:
+# a session (UE 10.45.0.8) whose UDP to 10.201.0.99 port 8000 goes to the
+# DN host instead, whose answer reaches the gNB from 10.201.0.99.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -48,6 +50,7 @@ RATED_TEID=0x55
 STEERED_TEID=0x44
 IPIP_TEID=0x33
 UDP_TUNNEL_TEID=0x22
+REDIRECTED_TEID=0x11
 
 cleanup() {
   status=$?
@@ -749,3 +752,87 @@ tee -a "$RUN/test.out" < "$RUN/n6-tunnels.out"
 grep -q "answered [1-9][0-9]* IP-in-IP and [1-9]" "$RUN/n6-tunnels.out" \
   || { echo "FAIL: the DN host did not get both tunnels' datagrams"; exit 1; }
 echo "PASS: N6 tunnelling, IP-in-IP and UDP" | tee -a "$RUN/test.out"
+
+# Traffic redirection (ADR 0009 step 3): UDP from the UE to 10.201.0.99
+# port 8000 matches a PCC rule whose traffic control data redirects it to
+# 10.201.0.2. The XDP program rewrites the destination (checksums too: the
+# DN host's kernel checks the UDP one), the DN host answers, and the N6
+# program puts 10.201.0.99 back as the answer's source, checksums
+# updated, on its way to the gNB.
+PFCP_SESSION_BIND=127.0.0.8:0 PFCP_SESSION_REDIRECT=10.201.0.2 \
+  "$B/pfcp-session" 127.0.0.2:8805 10.45.0.8 10.200.0.2 $REDIRECTED_TEID \
+  > "$RUN/pfcp-session-redirected.out" 2>&1 &
+for _ in $(seq 150); do [ -s "$RUN/pfcp-session-redirected.out" ] && break; sleep 0.1; done
+REDIRECTED_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-redirected.out")
+echo "uplink TEID with traffic redirection $REDIRECTED_UL_TEID"
+ip netns exec dn python3 - > "$RUN/redirect-server.out" 2>&1 <<'PY' &
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.201.0.2", 8000))
+s.settimeout(0.5)
+seen, end = 0, time.time() + 10
+while time.time() < end:
+    try:
+        data, frm = s.recvfrom(4096)
+    except socket.timeout:
+        continue
+    seen += 1
+    s.sendto(b"redirected " + data, frm)
+print(f"redirect server answered {seen} datagrams")
+PY
+SERVER_PID=$!
+ip netns exec ran python3 - "$REDIRECTED_UL_TEID" "$REDIRECTED_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, sys, time
+ul_teid, gnb_teid = int(sys.argv[1], 16), int(sys.argv[2], 16)
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+UE, PORTAL = "10.45.0.8", "10.201.0.99"
+def udp4(src, dst, sport, dport, payload):
+    u = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+    pseudo = socket.inet_aton(src) + socket.inet_aton(dst) + struct.pack("!BBH", 0, 17, len(u))
+    u = u[:6] + struct.pack("!H", csum(pseudo + u) or 0xffff) + u[8:]
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(u), 0, 0, 64, 17, 0,
+                    socket.inet_aton(src), socket.inet_aton(dst))
+    return h[:10] + struct.pack("!H", csum(h)) + h[12:] + u
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.200.0.2", 2152))
+s.settimeout(1)
+time.sleep(0.5)
+got = None
+for attempt in range(5):
+    inner = udp4(UE, PORTAL, 7000, 8000, b"corus")
+    s.sendto(struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner), ul_teid, 0, 0, 0x85)
+             + bytes([1, 0x10, 2, 0]) + inner, ("10.200.0.1", 2152))
+    end = time.time() + 1
+    while got is None and time.time() < end:
+        try:
+            data, frm = s.recvfrom(4096)
+        except socket.timeout:
+            break
+        flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+        if mtype != 0xff or teid != gnb_teid:
+            continue
+        off = 12 if flags & 0x07 else 8
+        while flags & 0x04 and data[off - 1]:
+            off += data[off] * 4
+        ip = data[off:]
+        if len(ip) > 28 and ip[9] == 17 and ip[28:].startswith(b"redirected corus"):
+            got = ip
+    if got:
+        break
+    print(f"no answer from the redirect server for attempt {attempt + 1}")
+assert got is not None, "the redirected datagram's answer did not reach the gNB"
+assert got[12:16] == socket.inet_aton(PORTAL), f"the answer is from {socket.inet_ntoa(got[12:16])}, not {PORTAL}"
+assert csum(got[:20]) == 0, "the answer's IPv4 header checksum"
+udp = got[20:struct.unpack("!H", got[2:4])[0]]
+pseudo = got[12:20] + struct.pack("!BBH", 0, 17, len(udp))
+assert udp[6:8] == b"\0\0" or csum(pseudo + udp) == 0, f"the answer's UDP checksum {udp[6:8].hex()}"
+print(f"PASS: UDP to {PORTAL} redirected to the DN host, its answer from {PORTAL} with good checksums")
+PY
+wait $SERVER_PID || true
+tee -a "$RUN/test.out" < "$RUN/redirect-server.out"
+grep -q "answered [1-9]" "$RUN/redirect-server.out" || { echo "FAIL: the redirect server got nothing"; exit 1; }
+echo "PASS: traffic redirection" | tee -a "$RUN/test.out"

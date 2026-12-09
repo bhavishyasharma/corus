@@ -168,7 +168,7 @@ item when it lands, with the commit.
     return traffic from N6-LAN.
   - [x] N6 tunnelling: IP-in-IP and UDP/IP Outer Header Creation and
     Removal on N6.
-  - [ ] Traffic redirection (TREU) to an address.
+  - [x] Traffic redirection (TREU) to an IPv4 address.
   - [ ] IPv6, AFSFC metadata, Header Enrichment.
 - [ ] **F8** Ethernet and Unstructured PDU sessions.
 - [ ] **F9** Framed Routing.

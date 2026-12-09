@@ -25,6 +25,11 @@
 //!   an outer IPv4 or UDP/IPv4 header for the tunnel's endpoint and goes
 //!   out of N6 to its next hop (`N6_TUNNELS`). On N6, a packet from a
 //!   known endpoint (`N6_ENDPOINTS`) loses its outer header first.
+//! - Traffic redirection: an uplink IPv4 packet whose flow is
+//!   `ROUTE_REDIRECT` gets the redirect address (`REDIRECTS`) as its
+//!   destination, checksums updated, and the original goes in
+//!   `REDIRECTED` by connection; a downlink packet of that connection gets
+//!   it back as its source.
 //!
 //! - A downlink packet for a UE in CM-IDLE (an `ACTION_BUFFER` rule) is
 //!   copied to a ring buffer for userspace to hold, and dropped.
@@ -49,16 +54,16 @@ use core::ptr;
 use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS};
 use aya_ebpf::helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes};
 use aya_ebpf::macros::{map, xdp};
-use aya_ebpf::maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf};
+use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use core::ffi::c_void;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE,
-    BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, COUNTER_DOWNLINK,
-    COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT,
-    LINK_LOCAL6, N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Tunnel, PPI_PRESENT, PacketRates, Policer,
-    RATE_WINDOWS, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_STEER, ROUTE_TUNNEL, RateWindow,
-    STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
+    BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_REDIRECTING,
+    COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue,
+    GTPU_PORT, LINK_LOCAL6, N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Tunnel, PPI_PRESENT, PacketRates, Policer,
+    RATE_WINDOWS, REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER,
+    ROUTE_TUNNEL, RateWindow, RedirectKey, STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -119,6 +124,12 @@ static N6_TUNNELS: Array<N6Tunnel> = Array::with_max_entries(N6_TUNNEL_ENTRIES, 
 #[map(name = "N6_ENDPOINTS")]
 static N6_ENDPOINTS: HashMap<N6Endpoint, u32> = HashMap::with_max_entries(N6_TUNNEL_ENTRIES, 0);
 
+#[map(name = "REDIRECTS")]
+static REDIRECTS: Array<u32> = Array::with_max_entries(REDIRECT_ENTRIES, 0);
+
+#[map(name = "REDIRECTED")]
+static REDIRECTED: LruHashMap<RedirectKey, u32> = LruHashMap::with_max_entries(65_536, 0);
+
 #[map(name = "CONFIG")]
 static CONFIG: Array<u32> = Array::with_max_entries(CONFIG_ENTRIES, 0);
 
@@ -137,6 +148,7 @@ const ETH_P_IPV4: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 const IPV6: usize = 40;
 const IPPROTO_UDP: u8 = 17;
+const IPPROTO_TCP: u8 = 6;
 const IPPROTO_IPIP: u8 = 4;
 const IPPROTO_IPV6: u8 = 41;
 /// GTP-U message type of a G-PDU (TS 29.281 §6.1).
@@ -659,8 +671,29 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
             n6_tunnel::<{ ETH + IPV4 + UDP }>(ctx, &t, octets as usize, ipv6)
         };
     }
+    // Redirected: to the redirect address, for the kernel to route there.
+    if let Some(f) = flow.filter(|f| f.route == ROUTE_REDIRECT)
+        && !ipv6
+        && let Some(server) = REDIRECTS.get(f.index)
+    {
+        let server = *server;
+        let original = raw32(ctx, ETH + 16)?;
+        if server != 0 && server != original {
+            let (proto, ue_port, server_port) = ports4(ctx)?;
+            readdress4(ctx, ETH + 16, original, server, proto)?;
+            let key = RedirectKey {
+                ue: raw32(ctx, ETH + 12)?,
+                server,
+                ue_port,
+                server_port,
+                proto,
+                _pad: [0; 3],
+            };
+            let _ = REDIRECTED.insert(&key, &original, 0);
+        }
+    }
     let tunnel = match flow.map(|f| f.route) {
-        Some(ROUTE_LOCAL | ROUTE_STEER | ROUTE_N6_TUNNEL) => false,
+        Some(ROUTE_LOCAL | ROUTE_STEER | ROUTE_N6_TUNNEL | ROUTE_REDIRECT) => false,
         Some(ROUTE_TUNNEL) => true,
         _ => rule.action == ACTION_TUNNEL,
     };
@@ -764,6 +797,23 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
             }
         }
     }
+    // From a redirect server, on a redirected connection: from the
+    // original destination again.
+    if config(CONFIG_REDIRECTING) != 0 && be16(ctx, 12)? == ETH_P_IPV4 && byte(ctx, ETH)? >> 4 == 4 {
+        let (proto, server_port, ue_port) = ports4(ctx)?;
+        let key = RedirectKey {
+            ue: raw32(ctx, ETH + 16)?,
+            server: raw32(ctx, ETH + 12)?,
+            ue_port,
+            server_port,
+            proto,
+            _pad: [0; 3],
+        };
+        if let Some(original) = unsafe { REDIRECTED.get(&key) } {
+            let original = *original;
+            readdress4(ctx, ETH + 12, key.server, original, proto)?;
+        }
+    }
     // A packet to a UE: IPv4 by its address, IPv6 by its /64.
     let ipv6 = match (be16(ctx, 12)?, byte(ctx, ETH)? >> 4) {
         (ETH_P_IPV4, 4) => false,
@@ -820,6 +870,57 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     count(COUNTER_DOWNLINK);
     add_usage(rule.session, qfi, inner_len as u64, false);
     encapsulate(ctx, &rule, qfi, marks, false, inner_len)
+}
+
+/// The protocol and the source and destination ports (host order) of the
+/// IPv4 packet after the Ethernet header: ports only for TCP and UDP,
+/// with no IP options and not in a later fragment, else 0.
+fn ports4(ctx: &XdpContext) -> Result<(u8, u16, u16), ()> {
+    let proto = byte(ctx, ETH + 9)?;
+    let plain = byte(ctx, ETH)? == 0x45 && be16(ctx, ETH + 6)? & 0x1fff == 0;
+    if plain && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
+        Ok((proto, be16(ctx, ETH + IPV4)?, be16(ctx, ETH + IPV4 + 2)?))
+    } else {
+        Ok((proto, 0, 0))
+    }
+}
+
+/// Replace the IPv4 address at `offset` (the source's or destination's)
+/// `from` with `to` (both as the packet holds them), updating the IPv4
+/// header checksum and, for TCP and UDP not in a later fragment, theirs
+/// (whose pseudo-header holds it), incrementally (RFC 1624).
+fn readdress4(ctx: &XdpContext, offset: usize, from: u32, to: u32, proto: u8) -> Result<(), ()> {
+    unsafe { ptr::write_unaligned(at::<u32>(ctx, offset)?, to) };
+    replace_sum(ctx, ETH + 10, from, to, false)?;
+    let plain = byte(ctx, ETH)? == 0x45 && be16(ctx, ETH + 6)? & 0x1fff == 0;
+    match proto {
+        IPPROTO_TCP if plain => replace_sum(ctx, ETH + IPV4 + 16, from, to, false),
+        IPPROTO_UDP if plain => replace_sum(ctx, ETH + IPV4 + 6, from, to, true),
+        _ => Ok(()),
+    }
+}
+
+/// Update the checksum at `offset` for a 32-bit word changed from `from`
+/// to `to` (RFC 1624 eqn. 3). A UDP checksum of 0 (none) stays 0, and a
+/// computed 0 is sent as all ones.
+fn replace_sum(ctx: &XdpContext, offset: usize, from: u32, to: u32, udp: bool) -> Result<(), ()> {
+    let p = at::<[u8; 2]>(ctx, offset)?;
+    let old = u16::from_be_bytes(unsafe { ptr::read_unaligned(p) });
+    if udp && old == 0 {
+        return Ok(());
+    }
+    let (f, t) = (from.to_ne_bytes(), to.to_ne_bytes());
+    let mut sum = u32::from(!old);
+    sum += u32::from(!u16::from_be_bytes([f[0], f[1]])) + u32::from(!u16::from_be_bytes([f[2], f[3]]));
+    sum += u32::from(u16::from_be_bytes([t[0], t[1]])) + u32::from(u16::from_be_bytes([t[2], t[3]]));
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    let mut new = !(sum as u16);
+    if udp && new == 0 {
+        new = 0xffff;
+    }
+    unsafe { ptr::write_unaligned(p, new.to_be_bytes()) };
+    Ok(())
 }
 
 /// Put the IP packet of `inner_len` octets after the Ethernet header (IPv6

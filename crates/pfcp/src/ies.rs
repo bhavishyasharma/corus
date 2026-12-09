@@ -1397,6 +1397,80 @@ pub fn qos_monitoring_report(qfi_value: u8, measurement: QosMeasurement, time: u
     Ie::grouped(t::QOS_MONITORING_REPORT, ies)
 }
 
+/// Redirect Address Types (TS 29.244 §8.2.20).
+pub mod redirect_address_type {
+    pub const IPV4: u8 = 0;
+    pub const IPV6: u8 = 1;
+    pub const URL: u8 = 2;
+    pub const SIP_URI: u8 = 3;
+    pub const IPV4_AND_IPV6: u8 = 4;
+    pub const PORT: u8 = 5;
+    pub const IPV4_AND_PORT: u8 = 6;
+    pub const IPV6_AND_PORT: u8 = 7;
+    pub const IPV4_AND_IPV6_AND_PORT: u8 = 8;
+}
+
+/// Redirect Information (TS 29.244 §8.2.20): where traffic is redirected
+/// (traffic redirection, §5.4.7). Addresses as UTF-8 strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectInformation {
+    pub address_type: u8,
+    pub address: String,
+    /// The IPv6 address of "IPv4 and IPv6 addresses".
+    pub other: Option<String>,
+    pub port: Option<u16>,
+}
+
+impl RedirectInformation {
+    pub fn to_ie(&self) -> Ie {
+        let mut v = vec![self.address_type & 0x0f];
+        let address = &self.address.as_bytes()[..self.address.len().min(0xffff)];
+        v.extend_from_slice(&(address.len() as u16).to_be_bytes());
+        v.extend_from_slice(address);
+        if let Some(o) = &self.other {
+            let o = &o.as_bytes()[..o.len().min(0xffff)];
+            v.extend_from_slice(&(o.len() as u16).to_be_bytes());
+            v.extend_from_slice(o);
+        }
+        if let Some(p) = self.port {
+            v.extend_from_slice(&p.to_be_bytes());
+        }
+        Ie::new(t::REDIRECT_INFORMATION, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        use redirect_address_type as ty;
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let address_type = *o.first().ok_or(Error::Truncated)? & 0x0f;
+        let mut at = 1;
+        let string = |at: &mut usize| -> Result<String, Error> {
+            let len: [u8; 2] = o.get(*at..*at + 2).ok_or(Error::Truncated)?.try_into().expect("2");
+            let len = usize::from(u16::from_be_bytes(len));
+            let s = o.get(*at + 2..*at + 2 + len).ok_or(Error::Truncated)?;
+            *at += 2 + len;
+            String::from_utf8(s.to_vec()).map_err(|_| Error::Invalid("redirect address not UTF-8"))
+        };
+        let address = string(&mut at)?;
+        let other = match address_type {
+            ty::IPV4_AND_IPV6 | ty::IPV4_AND_IPV6_AND_PORT => Some(string(&mut at)?),
+            _ => None,
+        };
+        let port = match address_type {
+            ty::PORT | ty::IPV4_AND_PORT | ty::IPV6_AND_PORT | ty::IPV4_AND_IPV6_AND_PORT => {
+                let p: [u8; 2] = o.get(at..at + 2).ok_or(Error::Truncated)?.try_into().expect("2");
+                Some(u16::from_be_bytes(p))
+            }
+            _ => None,
+        };
+        Ok(RedirectInformation {
+            address_type,
+            address,
+            other,
+            port,
+        })
+    }
+}
+
 /// Forwarding Policy (§8.2.23): the identifier of a policy configured in
 /// the UP function.
 pub fn forwarding_policy(id: &str) -> Ie {
@@ -1999,6 +2073,34 @@ mod tests {
             None
         );
         assert!(N6Tunnel::from_ie(&Ie::new(t::OUTER_HEADER_CREATION, vec![0x20, 0])).is_err());
+        // Redirect Information: an address, two, an address and a port.
+        for redirect in [
+            RedirectInformation {
+                address_type: redirect_address_type::IPV4,
+                address: "192.0.2.80".into(),
+                other: None,
+                port: None,
+            },
+            RedirectInformation {
+                address_type: redirect_address_type::IPV4_AND_IPV6_AND_PORT,
+                address: "192.0.2.80".into(),
+                other: Some("2001:db8::80".into()),
+                port: Some(8080),
+            },
+        ] {
+            assert_eq!(RedirectInformation::from_ie(&redirect.to_ie()).unwrap(), redirect);
+        }
+        assert_eq!(
+            RedirectInformation {
+                address_type: redirect_address_type::IPV4,
+                address: "1.2.3.4".into(),
+                other: None,
+                port: None,
+            }
+            .to_ie()
+            .octets(),
+            Some(&b"\x00\x00\x071.2.3.4"[..])
+        );
         assert_eq!(
             OuterHeaderCreation::v6(7, v6).to_ie().octets().unwrap()[..6],
             [0x02, 0, 0, 0, 0, 7],
