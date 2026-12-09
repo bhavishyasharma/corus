@@ -41,6 +41,9 @@ pub struct DnnSettings {
     pub ethernet: bool,
     #[serde(default)]
     pub unstructured: bool,
+    /// Proxying for Ethernet sessions' UEs.
+    #[serde(default)]
+    pub proxying: bool,
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
 }
@@ -124,6 +127,7 @@ impl Function for Smf {
                     dns6: s.dns6.clone(),
                     ethernet: s.ethernet,
                     unstructured: s.unstructured,
+                    proxying: s.proxying,
                     ambr_uplink_kbps: s.ambr_uplink_kbps,
                     ambr_downlink_kbps: s.ambr_downlink_kbps,
                 });

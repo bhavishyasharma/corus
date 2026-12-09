@@ -43,7 +43,7 @@ mod monitoring;
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
-    FlowValue, MacKey, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL,
+    FlowValue, MacKey, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL,
     ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
 };
 use monitoring::Srr;
@@ -79,6 +79,8 @@ struct Pdr {
     /// Ethernet PDU Session Information's ETHI (§8.2.102): it matches
     /// every frame to the session's MAC addresses (ADR 0010).
     ethi: bool,
+    /// Proxying flags in its PDI (see [`Far::proxying`]).
+    proxying: u8,
 }
 
 /// A PDI's match fields.
@@ -96,6 +98,7 @@ struct Pdi {
     ue_ipv6: Option<std::net::Ipv6Addr>,
     sdf: Vec<FlowDescription>,
     ethi: bool,
+    proxying: u8,
 }
 
 /// A QER: its QFI, MBR (uplink, downlink, kbit/s) and gates.
@@ -197,6 +200,9 @@ struct Far {
     n6_tunnel: Option<ies::N6Tunnel>,
     /// Its Redirect Information (traffic redirection, §5.4.7).
     redirect: Option<ies::RedirectInformation>,
+    /// Its Proxying flags (§8.2.97, [`ies::proxying`]): answer ARP and
+    /// Neighbour Solicitation for an Ethernet session's UE (ADR 0010).
+    proxying: u8,
 }
 
 impl Far {
@@ -433,6 +439,8 @@ struct Session {
     macs: Vec<MacKey>,
     /// Whether its Ethernet downlink rule is installed.
     ethernet_downlink: bool,
+    /// The addresses proxied for its UE.
+    proxies: Vec<ProxyKey>,
 }
 
 /// At most how many MAC addresses the UPF learns behind one Ethernet PDU
@@ -698,6 +706,8 @@ pub struct Sessions {
     ethernet_networks: HashMap<String, u32>,
     /// The session (by index) each learned MAC address is behind.
     macs: Mutex<HashMap<MacKey, u32>>,
+    /// The session (by index) each proxied-for address is behind.
+    proxies: Mutex<HashMap<ProxyKey, u32>>,
 }
 
 impl Sessions {
@@ -723,6 +733,7 @@ impl Sessions {
             redirects: Mutex::default(),
             ethernet_networks: HashMap::new(),
             macs: Mutex::default(),
+            proxies: Mutex::default(),
         }
     }
 
@@ -1183,6 +1194,7 @@ impl Sessions {
             ethernet: 0,
             macs: Vec::new(),
             ethernet_downlink: false,
+            proxies: Vec::new(),
         };
         let mut chosen: Vec<Chosen> = Vec::new();
         let mut ue_chosen = Vec::new();
@@ -1754,6 +1766,15 @@ impl Sessions {
         }
         if session.rates.take().is_some() {
             let _ = self.datapath.set_packet_rates(session.index, None);
+        }
+        if !session.proxies.is_empty() {
+            let mut owners = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+            for key in session.proxies.drain(..) {
+                if owners.get(&key) == Some(&session.index) {
+                    owners.remove(&key);
+                    let _ = self.datapath.set_proxy(key, None);
+                }
+            }
         }
         if !session.macs.is_empty() {
             let mut owners = self.macs.lock().unwrap_or_else(|e| e.into_inner());
@@ -2346,7 +2367,9 @@ impl Sessions {
             .and_then(|a| a.octets())
             .map(|o| String::from_utf8_lossy(o).into_owned());
         let ethi = pdi.child(t::ETHERNET_PDU_SESSION_INFORMATION).is_some_and(ies::ethi);
+        let proxying = pdi.child(t::PROXYING).map_or(0, ies::read_proxying);
         Ok(Pdi {
+            proxying,
             ethi,
             application,
             choose_ue,
@@ -2389,6 +2412,7 @@ impl Sessions {
                 outer_header_removal: read_ohr(ie)?,
                 network_instance: pdi.network_instance,
                 ethi: pdi.ethi,
+                proxying: pdi.proxying,
                 choose_ue: pdi.choose_ue,
                 application: pdi.application,
             },
@@ -2402,30 +2426,89 @@ impl Sessions {
     /// An Ethernet PDU session's uplink came from the MAC address of `key`
     /// (ADR 0010): frames to it go to the session from now on, up to
     /// [`MAX_MACS`] addresses a session. An address seen behind another
-    /// UE moves to this one.
-    pub fn learned(&self, session: u32, key: MacKey) {
+    /// UE moves to this one. With `ip`, from an ARP or Neighbour Discovery
+    /// frame, and proxying asked for that family, the datapath answers ARP
+    /// requests or Neighbour Solicitations for `ip` with the MAC address.
+    pub fn learned(&self, session: u32, key: MacKey, ip: Option<std::net::IpAddr>) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut owners = self.macs.lock().unwrap_or_else(|e| e.into_inner());
-        if owners.get(&key) == Some(&session) {
-            return;
-        }
         let Some(s) = sessions.values_mut().find(|s| s.index == session && s.ethernet != 0) else {
             return;
         };
-        if s.macs.len() >= MAX_MACS {
-            tracing::debug!(session, mac = ?key.mac, "too many MAC addresses behind the UE; not learned");
-            return;
+        let proxying =
+            s.pdrs.values().fold(0, |f, p| f | p.proxying) | s.fars.values().fold(0, |f, far| f | far.proxying);
+        let mut moved = None;
+        if owners.get(&key) != Some(&session) {
+            if s.macs.len() >= MAX_MACS {
+                tracing::debug!(session, mac = ?key.mac, "too many MAC addresses behind the UE; not learned");
+                return;
+            }
+            s.macs.push(key);
+            moved = owners.insert(key, session);
+            if let Err(e) = self.datapath.set_mac(key, Some(session)) {
+                tracing::warn!(error = %e, "installing a learned MAC address failed");
+            }
+            tracing::debug!(session, mac = ?key.mac, vlan = key.vlan, "MAC address learned");
         }
-        s.macs.push(key);
-        if let Some(previous) = owners.insert(key, session)
+        let proxy = ip.and_then(|ip| {
+            let (family, flag, octets) = match ip {
+                std::net::IpAddr::V4(a) => {
+                    let mut o = [0u8; 16];
+                    o[..4].copy_from_slice(&a.octets());
+                    (4, ies::proxying::ARP, o)
+                }
+                std::net::IpAddr::V6(a) => (6, ies::proxying::INS, a.octets()),
+            };
+            (proxying & flag != 0).then_some(ProxyKey {
+                network: key.network,
+                vlan: key.vlan,
+                family,
+                _pad: 0,
+                ip: octets,
+            })
+        });
+        let mut proxy_moved = None;
+        if let Some(p) = proxy
+            && !s.proxies.contains(&p)
+            && s.proxies.len() < MAX_MACS
+        {
+            s.proxies.push(p);
+            proxy_moved = self
+                .proxies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p, session)
+                .filter(|o| *o != session);
+            if let Err(e) = self.datapath.set_proxy(p, Some(key.mac)) {
+                tracing::warn!(error = %e, "installing a proxied address failed");
+            }
+            tracing::debug!(session, ip = ?ip, "answering ARP and Neighbour Solicitation for the UE");
+        }
+        // Gone from the session it was behind before.
+        if let Some(previous) = moved.filter(|p| *p != session)
             && let Some(p) = sessions.values_mut().find(|s| s.index == previous)
         {
             p.macs.retain(|k| *k != key);
         }
-        if let Err(e) = self.datapath.set_mac(key, Some(session)) {
-            tracing::warn!(error = %e, "installing a learned MAC address failed");
+        if let (Some(previous), Some(k)) = (proxy_moved, proxy)
+            && let Some(p) = sessions.values_mut().find(|s| s.index == previous)
+        {
+            p.proxies.retain(|x| *x != k);
         }
-        tracing::debug!(session, mac = ?key.mac, vlan = key.vlan, "MAC address learned");
+    }
+
+    /// A group-addressed frame on Ethernet data network `network` that the
+    /// datapath did not answer (ADR 0010): a copy to each of its sessions
+    /// whose downlink forwards. Idle UEs are not paged for it.
+    pub fn flood(&self, network: u32, frame: &[u8]) {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for s in sessions.values().filter(|s| s.ethernet == network) {
+            if let Some(rule) = s.forwarding
+                && let Err(e) = self.datapath.send_downlink(&rule, frame)
+            {
+                tracing::debug!(error = %e, "flooding a frame to a session failed");
+            }
+        }
     }
 
     pub fn buffered(&self, session: u32, packet: Vec<u8>) -> Option<Report> {
@@ -3398,6 +3481,9 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
                 .and_then(|p| p.child(t::REDIRECT_INFORMATION))
                 .map(ies::RedirectInformation::from_ie)
                 .transpose()?,
+            proxying: parameters
+                .and_then(|p| p.child(t::PROXYING))
+                .map_or(0, ies::read_proxying),
         },
     ))
 }
@@ -3439,6 +3525,7 @@ mod tests {
             forwarding_policy: None,
             n6_tunnel: None,
             redirect: None,
+            proxying: 0,
         };
         use ies::path_interface::{N3, N9};
         assert_eq!(far(Some(11), Some(ies::interface::CORE)).path_interface(), N3);

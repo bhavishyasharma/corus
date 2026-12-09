@@ -59,6 +59,13 @@ pub const BUFFER_MAP: &str = "BUFFERED";
 /// In a buffered record's length: the packet is an uplink one for the CP
 /// function.
 pub const BUFFERED_UPLINK: u32 = 1 << 31;
+/// In a [`BUFFER_MAP`] record's length: a group-addressed frame on an
+/// Ethernet data network (ADR 0010), whose interface (ifindex) is in the
+/// record's session field, for userspace to send to each of its
+/// sessions.
+pub const BUFFERED_FLOOD: u32 = 1 << 30;
+/// The flags of a [`BUFFER_MAP`] record's length.
+pub const BUFFERED_FLAGS: u32 = BUFFERED_UPLINK | BUFFERED_FLOOD;
 /// The largest IP packet the program buffers; longer ones are dropped.
 pub const BUFFERED_MAX: usize = 1500;
 /// The room for the packet in a record: the copy length the verifier can
@@ -253,9 +260,69 @@ pub const ETHERNET_DOWNLINK_MAP: &str = "ETHERNET_DOWNLINK";
 /// [`MAC_MAP`]: records of the session's index (`u32`) and the
 /// [`MacKey`], for userspace to learn.
 pub const LEARNED_MAP: &str = "LEARNED";
-pub const LEARNED_RECORD: usize = 4 + MacKey::SIZE;
+pub const LEARNED_RECORD: usize = Learned::SIZE;
+/// Addresses to answer ARP requests and Neighbour Solicitations for on
+/// Ethernet data networks (proxying, ADR 0010): [`ProxyKey`] to the MAC
+/// address (`[u8; 8]`, the last two octets unused).
+pub const PROXY_MAP: &str = "PROXIES";
 /// The program attached to Ethernet data networks' interfaces.
 pub const N6_ETHERNET_PROGRAM: &str = "upf_n6_ethernet";
+
+/// What the uplink of an Ethernet PDU session showed userspace: the
+/// session, the source MAC address and, from an ARP or Neighbour
+/// Discovery frame, the IP address behind it (`family` 4 or 6, 0 for
+/// none; an IPv4 address in the first four octets).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Learned {
+    pub session: u32,
+    pub key: MacKey,
+    pub family: u8,
+    pub _pad: [u8; 3],
+    pub ip: [u8; 16],
+}
+
+impl Learned {
+    pub const SIZE: usize = 36;
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        let mut ip = [0u8; 16];
+        ip.copy_from_slice(&b[20..36]);
+        Learned {
+            session: u32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+            key: MacKey::from_bytes(b[4..16].try_into().expect("12 octets")),
+            family: b[16],
+            _pad: [0; 3],
+            ip,
+        }
+    }
+}
+
+/// An IP address on an Ethernet data network (interface, VLAN ID), whose
+/// ARP requests (`family` 4, the address in the first four octets) or
+/// Neighbour Solicitations (6) the program answers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ProxyKey {
+    pub network: u32,
+    pub vlan: u16,
+    pub family: u8,
+    pub _pad: u8,
+    pub ip: [u8; 16],
+}
+
+impl ProxyKey {
+    pub const SIZE: usize = 24;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.network.to_ne_bytes());
+        b[4..6].copy_from_slice(&self.vlan.to_ne_bytes());
+        b[6] = self.family;
+        b[8..24].copy_from_slice(&self.ip);
+        b
+    }
+}
 
 /// A MAC address on an Ethernet data network: the network's interface
 /// (ifindex), the frame's VLAN ID (0: untagged) and the address.

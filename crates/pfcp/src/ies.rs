@@ -231,6 +231,23 @@ pub fn ethi(ie: &Ie) -> bool {
     ie.octets().and_then(|o| o.first()).is_some_and(|f| f & 0x01 != 0)
 }
 
+/// Proxying (TS 29.244 §8.2.97) flags: answer ARP requests (ARP) and
+/// IPv6 Neighbour Solicitations (INS) for the UE's addresses.
+pub mod proxying {
+    pub const ARP: u8 = 0x01;
+    pub const INS: u8 = 0x02;
+}
+
+/// Proxying (TS 29.244 §8.2.97) with `flags` ([`proxying`]).
+pub fn proxying(flags: u8) -> Ie {
+    Ie::new(t::PROXYING, vec![flags & 0x03])
+}
+
+/// The flags of a Proxying IE.
+pub fn read_proxying(ie: &Ie) -> u8 {
+    ie.octets().and_then(|o| o.first()).map_or(0, |f| f & 0x03)
+}
+
 /// Recovery Time Stamp (TS 29.244 §8.2.65): seconds since 1900 (NTP).
 pub fn recovery_time_stamp(ntp_seconds: u32) -> Ie {
     uint(t::RECOVERY_TIME_STAMP, ntp_seconds.into(), 4)

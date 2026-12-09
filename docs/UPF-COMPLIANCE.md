@@ -176,7 +176,7 @@ item when it lands, with the commit.
     subscription), N4 PDN Type; the UPF refuses them until it serves them.
   - [x] Ethernet unicast datapath: MAC learning, N6 as a layer-2
     interface (`upf_n6_ethernet`).
-  - [ ] Broadcast and multicast flooding, ARP and Neighbour Discovery
+  - [x] Broadcast and multicast flooding, ARP and Neighbour Discovery
     proxying.
   - [ ] MAC address reporting (MACAR), Ethernet Context Information.
   - [ ] Ethernet Packet Filters.

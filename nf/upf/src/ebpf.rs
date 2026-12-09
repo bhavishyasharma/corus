@@ -22,12 +22,13 @@ use aya::programs::{Xdp, XdpMode};
 use tokio::sync::mpsc;
 
 use corus_upf_common::{
-    BUFFER_MAP, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
-    CONFIG_REDIRECTING, COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, ETHERNET_DOWNLINK_MAP, ETHERNET_MAP,
-    ETHERNET_NETWORKS, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_MAP,
-    LEARNED_RECORD, MAC_MAP, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP, N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP,
-    N6_TUNNELS, N6Endpoint, N6Tunnel, PACKET_RATE_MAP, POLICER_MAP, PacketRates, Policer, REDIRECT_MAP, REDIRECTS,
-    STEER_MAP, STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    BUFFER_MAP, BUFFERED_FLAGS, BUFFERED_FLOOD, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS,
+    CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_REDIRECTING, COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule,
+    ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey,
+    FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP,
+    N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Tunnel, PACKET_RATE_MAP, POLICER_MAP,
+    PROXY_MAP, PacketRates, Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, STEER_MAP, STEERS, Steer, TUNNEL_MAP,
+    UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -80,6 +81,8 @@ pub struct Ebpf {
     ethernet_downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
     /// MAC addresses behind Ethernet PDU sessions' UEs.
     macs: Mutex<HashMap<MapData, [u8; MacKey::SIZE], u32>>,
+    /// Addresses proxied for on Ethernet data networks.
+    proxies: Mutex<HashMap<MapData, [u8; ProxyKey::SIZE], [u8; 8]>>,
 }
 
 impl std::fmt::Debug for Ebpf {
@@ -193,7 +196,16 @@ impl Ebpf {
         );
         let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
         let (events_tx, events) = mpsc::unbounded_channel();
-        spawn_buffered(ring, events_tx.clone());
+        let ethernet_ifindexes = ethernet
+            .iter()
+            .map(|i| {
+                sysfs(i, "ifindex")
+                    .ok()
+                    .and_then(|x| x.trim().parse().ok())
+                    .unwrap_or(0)
+            })
+            .collect();
+        spawn_buffered(ring, events_tx.clone(), ethernet_ifindexes);
         // Ethernet data networks (ADR 0010): their interfaces by index, from
         // 1; frames to UEs' MAC addresses are for them, so they listen to
         // every address.
@@ -217,6 +229,7 @@ impl Ebpf {
         }
         let ethernet_downlink = Arc::new(Mutex::new(HashMap::try_from(map(ETHERNET_DOWNLINK_MAP)?)?));
         let macs = Mutex::new(HashMap::try_from(map(MAC_MAP)?)?);
+        let proxies = Mutex::new(HashMap::try_from(map(PROXY_MAP)?)?);
         spawn_learned(RingBuf::try_from(map(LEARNED_MAP)?)?, events_tx.clone());
         let n3 = Arc::new(N3Link {
             interface: n3.to_string(),
@@ -309,6 +322,7 @@ impl Ebpf {
             n6_tunnels,
             ethernet_downlink,
             macs,
+            proxies,
         })
     }
 }
@@ -322,9 +336,17 @@ fn spawn_learned(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>) {
                 let Some(record) = item.get(..LEARNED_RECORD) else {
                     continue;
                 };
-                let session = u32::from_ne_bytes([record[0], record[1], record[2], record[3]]);
-                let key = MacKey::from_bytes(record[4..].try_into().expect("a MacKey"));
-                let _ = tx.send(Event::Learned { session, key });
+                let l = Learned::from_bytes(record.try_into().expect("a record"));
+                let ip = match l.family {
+                    4 => Some(IpAddr::from([l.ip[0], l.ip[1], l.ip[2], l.ip[3]])),
+                    6 => Some(IpAddr::from(l.ip)),
+                    _ => None,
+                };
+                let _ = tx.send(Event::Learned {
+                    session: l.session,
+                    key: l.key,
+                    ip,
+                });
             }
             if tx.is_closed() {
                 return;
@@ -336,7 +358,9 @@ fn spawn_learned(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>) {
 
 /// Read buffered downlink packets from the program's ring buffer, every
 /// 10 ms (registering its descriptor with the async runtime needs `unsafe`).
-fn spawn_buffered(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>) {
+/// A flooded frame's record names its Ethernet data network by ifindex:
+/// `ethernet` gives their indexes (from 1).
+fn spawn_buffered(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>, ethernet: Vec<u32>) {
     std::thread::spawn(move || {
         loop {
             while let Some(item) = ring.next() {
@@ -346,10 +370,19 @@ fn spawn_buffered(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>) 
                 let session = u32::from_ne_bytes([item[0], item[1], item[2], item[3]]);
                 let len = u32::from_ne_bytes([item[4], item[5], item[6], item[7]]);
                 let uplink = len & BUFFERED_UPLINK != 0;
-                let len = (len & !BUFFERED_UPLINK) as usize;
+                let flood = len & BUFFERED_FLOOD != 0;
+                let len = (len & !BUFFERED_FLAGS) as usize;
                 if let Some(packet) = item.get(8..8 + len) {
                     let packet = packet.to_vec();
-                    let _ = tx.send(if uplink {
+                    let _ = tx.send(if flood {
+                        let Some(i) = ethernet.iter().position(|i| *i == session) else {
+                            continue;
+                        };
+                        Event::Flood {
+                            network: i as u32 + 1,
+                            frame: packet,
+                        }
+                    } else if uplink {
                         Event::ForCp { session, packet }
                     } else {
                         Event::Buffered { session, packet }
@@ -441,6 +474,20 @@ impl Datapath for Ebpf {
             None => {
                 lock(&self.unresolved).remove(&RuleKey::Ethernet(session));
                 let _ = lock(&self.ethernet_downlink).remove(&session);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_proxy(&self, key: ProxyKey, mac: Option<[u8; 6]>) -> anyhow::Result<()> {
+        match mac {
+            Some(m) => {
+                let mut value = [0u8; 8];
+                value[..6].copy_from_slice(&m);
+                lock(&self.proxies).insert(&key.to_bytes(), &value, 0)?;
+            }
+            None => {
+                let _ = lock(&self.proxies).remove(&key.to_bytes());
             }
         }
         Ok(())

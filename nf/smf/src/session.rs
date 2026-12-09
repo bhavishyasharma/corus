@@ -210,6 +210,9 @@ pub struct Rules {
     /// The PDU session type, as TS 24.501 numbers it (and PFCP's PDN Type,
     /// §8.2.79, does too); 0 for the type the UE's addresses give.
     pub pdn_type: u8,
+    /// For an Ethernet session: the UPF answers ARP and Neighbour
+    /// Solicitation for the UE (Proxying, §8.2.97, in the uplink FAR).
+    pub proxying: bool,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -321,6 +324,10 @@ pub async fn establish(
                 ]
                 .into_iter()
                 .chain(rules.n6_tunnel.map(|t| t.to_ie()))
+                .chain(
+                    (pdn_type == ies::pdn_type::ETHERNET && rules.proxying)
+                        .then(|| ies::proxying(ies::proxying::ARP | ies::proxying::INS)),
+                )
                 .collect(),
             ),
         ],

@@ -123,6 +123,9 @@ pub struct DnnConfig {
     /// Unstructured ones (ADR 0010); they need no address pool.
     pub ethernet: bool,
     pub unstructured: bool,
+    /// For Ethernet sessions: the UPF answers ARP requests and Neighbour
+    /// Solicitations for UEs' addresses (proxying, TS 23.501 §5.6.10.2).
+    pub proxying: bool,
     /// Session-AMBR, in kbit/s.
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
@@ -140,6 +143,7 @@ impl Default for DnnConfig {
             dns6: Vec::new(),
             ethernet: false,
             unstructured: false,
+            proxying: false,
             ambr_uplink_kbps: 1_000_000,
             ambr_downlink_kbps: 1_000_000,
         }

@@ -33,7 +33,7 @@
 //! for UDP), the session's traffic goes through that N6 tunnel.
 //! With PFCP_SESSION_ETHERNET (a Network Instance), the session is an
 //! Ethernet PDU session there (ADR 0010): no UE address (give `-`), no
-//! PCC rule.
+//! PCC rule, and the UPF proxies ARP and Neighbour Solicitation for it.
 
 use std::time::Duration;
 
@@ -229,6 +229,7 @@ async fn main() -> anyhow::Result<()> {
     let rules = session::Rules {
         qos,
         pdn_type,
+        proxying: ethernet.is_some(),
         ue_ipv6,
         smf_tunnel,
         rqi: ppi.is_some(),

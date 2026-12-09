@@ -36,7 +36,12 @@
 //!   MAC address reported (`LEARNED`) unless it is the session's in
 //!   `MACS`. `upf_n6_ethernet`, on those interfaces, sends a unicast frame
 //!   to a MAC address in `MACS` whole in its session's tunnel
-//!   (`ETHERNET_DOWNLINK`).
+//!   (`ETHERNET_DOWNLINK`). It answers ARP requests and Neighbour
+//!   Solicitations for addresses in `PROXIES` itself (`XDP_TX`), and
+//!   copies other group-addressed frames to userspace (the `BUFFERED`
+//!   ring, flagged `BUFFERED_FLOOD`), which sends them to the network's
+//!   sessions. The uplink reports the IP addresses in UEs' ARP and
+//!   Neighbour Discovery frames too, for userspace to proxy for.
 //!
 //! - A downlink packet for a UE in CM-IDLE (an `ACTION_BUFFER` rule) is
 //!   copied to a ring buffer for userspace to hold, and dropped.
@@ -58,20 +63,20 @@
 use core::mem::size_of;
 use core::ptr;
 
-use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS};
+use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS, XDP_TX};
 use aya_ebpf::helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes};
 use aya_ebpf::macros::{map, xdp};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use core::ffi::c_void;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE,
-    BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_REDIRECTING,
-    COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, ETHERNET_NETWORKS, FlowKey,
-    FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, MacKey, N6_TUNNELS as N6_TUNNEL_ENTRIES,
-    N6Endpoint, N6Tunnel, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP,
-    ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, RateWindow, RedirectKey,
-    STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
+    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_FLOOD, BUFFERED_MAX, BUFFERED_RECORD,
+    BUFFERED_SPACE, BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
+    CONFIG_REDIRECTING, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, ETHERNET_NETWORKS,
+    FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, Learned, MacKey,
+    N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Tunnel, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS,
+    REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL,
+    RateWindow, RedirectKey, STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -150,6 +155,11 @@ static MACS: HashMap<MacKey, u32> = HashMap::with_max_entries(65_536, 0);
 #[map(name = "ETHERNET_DOWNLINK")]
 static ETHERNET_DOWNLINK: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
 
+/// Addresses whose ARP requests and Neighbour Solicitations the program
+/// answers, to the MAC address to answer with.
+#[map(name = "PROXIES")]
+static PROXIES: HashMap<ProxyKey, [u8; 8]> = HashMap::with_max_entries(65_536, 0);
+
 /// Source MAC addresses for userspace to learn.
 #[map(name = "LEARNED")]
 static LEARNED: RingBuf = RingBuf::with_byte_size(16 * 1024, 0);
@@ -173,6 +183,13 @@ const ETH_P_IPV6: u16 = 0x86dd;
 /// VLAN tags: 802.1Q (a C-TAG) and 802.1ad (an S-TAG).
 const ETH_P_8021Q: u16 = 0x8100;
 const ETH_P_8021AD: u16 = 0x88a8;
+const ETH_P_ARP: u16 = 0x0806;
+const IPPROTO_ICMPV6: u8 = 58;
+/// ICMPv6 Neighbour Discovery types (RFC 4861): Router Solicitation to
+/// Neighbour Advertisement.
+const ND_ROUTER_SOLICITATION: u8 = 133;
+const ND_NEIGHBOUR_SOLICITATION: u8 = 135;
+const ND_NEIGHBOUR_ADVERTISEMENT: u8 = 136;
 const IPV6: usize = 40;
 const IPPROTO_UDP: u8 = 17;
 const IPPROTO_TCP: u8 = 6;
@@ -884,13 +901,42 @@ fn ethernet_uplink(
         vlan: vlan(ctx)?,
         mac: source,
     };
-    if unsafe { MACS.get(&key) }.copied() != Some(rule.session) {
-        if let Some(mut entry) = LEARNED.reserve::<[u8; LEARNED_RECORD]>(0) {
-            let record = entry.as_mut_ptr() as *mut u8;
-            unsafe {
-                ptr::write_unaligned(record as *mut u32, rule.session);
-                ptr::write_unaligned(record.add(4) as *mut MacKey, key);
+    // The IP address behind it, from ARP and Neighbour Discovery (for
+    // proxying), every time: they are few.
+    let l2 = l2_len(ctx)?;
+    let mut learned = Learned {
+        session: rule.session,
+        key,
+        family: 0,
+        _pad: [0; 3],
+        ip: [0; 16],
+    };
+    match be16(ctx, l2 - 2)? {
+        ETH_P_ARP => {
+            learned.family = 4;
+            let sender = raw32(ctx, l2 + 14)?;
+            learned.ip[..4].copy_from_slice(&sender.to_ne_bytes());
+        }
+        ETH_P_IPV6
+            if byte(ctx, l2 + 6)? == IPPROTO_ICMPV6
+                && (ND_ROUTER_SOLICITATION..=ND_NEIGHBOUR_ADVERTISEMENT).contains(&byte(ctx, l2 + 40)?) =>
+        {
+            // An advertisement's target, else the sender's own address.
+            let from = if byte(ctx, l2 + 40)? == ND_NEIGHBOUR_ADVERTISEMENT {
+                l2 + 48
+            } else {
+                l2 + 8
+            };
+            learned.ip = unsafe { ptr::read_unaligned(at::<[u8; 16]>(ctx, from)?) };
+            if learned.ip != [0; 16] {
+                learned.family = 6;
             }
+        }
+        _ => {}
+    }
+    if learned.family != 0 || unsafe { MACS.get(&key) }.copied() != Some(rule.session) {
+        if let Some(mut entry) = LEARNED.reserve::<[u8; LEARNED_RECORD]>(0) {
+            unsafe { ptr::write_unaligned(entry.as_mut_ptr() as *mut Learned, learned) };
             entry.submit(0);
         }
     }
@@ -910,11 +956,12 @@ pub fn upf_n6_ethernet(ctx: XdpContext) -> u32 {
 
 fn ethernet_downlink(ctx: &XdpContext) -> Result<u32, ()> {
     let destination: [u8; 6] = unsafe { ptr::read_unaligned(at::<[u8; 6]>(ctx, 0)?) };
+    let network = unsafe { (*ctx.ctx).ingress_ifindex };
     if destination[0] & 0x01 != 0 {
-        return Ok(XDP_PASS);
+        return ethernet_group(ctx, network);
     }
     let key = MacKey {
-        network: unsafe { (*ctx.ctx).ingress_ifindex },
+        network,
         vlan: vlan(ctx)?,
         mac: destination,
     };
@@ -954,6 +1001,116 @@ fn ethernet_downlink(ctx: &XdpContext) -> Result<u32, ()> {
         return Err(());
     }
     encapsulate(ctx, &rule, qfi, marks, false, len)
+}
+
+/// The length of the frame's Ethernet header: 14, or 18 with a VLAN tag.
+#[inline(always)]
+fn l2_len(ctx: &XdpContext) -> Result<usize, ()> {
+    Ok(match be16(ctx, 12)? {
+        ETH_P_8021Q | ETH_P_8021AD => ETH + 4,
+        _ => ETH,
+    })
+}
+
+/// A group-addressed frame on an Ethernet data network (`network`, its
+/// ifindex): an ARP request or Neighbour Solicitation for an address in
+/// `PROXIES` is answered here, out of the interface it came in on
+/// (`XDP_TX`); others are copied to userspace to send to each of the
+/// network's sessions, and go on to the kernel.
+#[inline(always)]
+fn ethernet_group(ctx: &XdpContext, network: u32) -> Result<u32, ()> {
+    let l2 = l2_len(ctx)?;
+    let len = ctx.data_end() - ctx.data();
+    let vlan = vlan(ctx)?;
+    let mut key = ProxyKey {
+        network,
+        vlan,
+        family: 0,
+        _pad: 0,
+        ip: [0; 16],
+    };
+    match be16(ctx, l2 - 2)? {
+        // An ARP request (Ethernet, IPv4): its target address.
+        ETH_P_ARP if be16(ctx, l2 + 6)? == 1 && byte(ctx, l2 + 4)? == 6 && byte(ctx, l2 + 5)? == 4 => {
+            let target = raw32(ctx, l2 + 24)?;
+            key.family = 4;
+            key.ip[..4].copy_from_slice(&target.to_ne_bytes());
+            if let Some(mac) = unsafe { PROXIES.get(&key) } {
+                let mac: [u8; 6] = [mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]];
+                let requester: [u8; 6] = unsafe { ptr::read_unaligned(at::<[u8; 6]>(ctx, l2 + 8)?) };
+                let requester_ip = raw32(ctx, l2 + 14)?;
+                unsafe {
+                    ptr::write_unaligned(at::<[u8; 6]>(ctx, 0)?, requester);
+                    ptr::write_unaligned(at::<[u8; 6]>(ctx, 6)?, mac);
+                    ptr::write_unaligned(at::<u16>(ctx, l2 + 6)?, 2u16.to_be());
+                    ptr::write_unaligned(at::<[u8; 6]>(ctx, l2 + 8)?, mac);
+                    ptr::write_unaligned(at::<u32>(ctx, l2 + 14)?, target);
+                    ptr::write_unaligned(at::<[u8; 6]>(ctx, l2 + 18)?, requester);
+                    ptr::write_unaligned(at::<u32>(ctx, l2 + 24)?, requester_ip);
+                }
+                return Ok(XDP_TX);
+            }
+        }
+        // A Neighbour Solicitation from an address (not duplicate address
+        // detection's ::) with its source link-layer address option, the
+        // size its advertisement will be.
+        ETH_P_IPV6
+            if byte(ctx, l2 + 6)? == IPPROTO_ICMPV6
+                && byte(ctx, l2 + 40)? == ND_NEIGHBOUR_SOLICITATION
+                && len == l2 + IPV6 + 32 =>
+        {
+            let source: [u8; 16] = unsafe { ptr::read_unaligned(at::<[u8; 16]>(ctx, l2 + 8)?) };
+            let target: [u8; 16] = unsafe { ptr::read_unaligned(at::<[u8; 16]>(ctx, l2 + 48)?) };
+            key.family = 6;
+            key.ip = target;
+            if source != [0; 16]
+                && let Some(mac) = unsafe { PROXIES.get(&key) }
+            {
+                let mac: [u8; 6] = [mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]];
+                let requester: [u8; 6] = unsafe { ptr::read_unaligned(at::<[u8; 6]>(ctx, 6)?) };
+                // The ICMPv6 checksum: the pseudo-header (source, the
+                // target; destination, the solicitor; length 32; next header
+                // 58) and the advertisement (type 136, flags S and O, the
+                // target, a target link-layer address option).
+                let mut sum: u32 = 32 + u32::from(IPPROTO_ICMPV6) + 0x8800 + 0x6000 + 0x0201;
+                let mut i = 0;
+                while i < 16 {
+                    sum += 2 * u32::from(u16::from_be_bytes([target[i], target[i + 1]]));
+                    sum += u32::from(u16::from_be_bytes([source[i], source[i + 1]]));
+                    i += 2;
+                }
+                let mut i = 0;
+                while i < 6 {
+                    sum += u32::from(u16::from_be_bytes([mac[i], mac[i + 1]]));
+                    i += 2;
+                }
+                sum = (sum & 0xffff) + (sum >> 16);
+                sum = (sum & 0xffff) + (sum >> 16);
+                let checksum = !(sum as u16);
+                let mut icmp = [0u8; 32];
+                icmp[0] = ND_NEIGHBOUR_ADVERTISEMENT;
+                icmp[2..4].copy_from_slice(&checksum.to_be_bytes());
+                icmp[4] = 0x60;
+                icmp[8..24].copy_from_slice(&target);
+                icmp[24] = 2;
+                icmp[25] = 1;
+                icmp[26..32].copy_from_slice(&mac);
+                unsafe {
+                    ptr::write_unaligned(at::<[u8; 6]>(ctx, 0)?, requester);
+                    ptr::write_unaligned(at::<[u8; 6]>(ctx, 6)?, mac);
+                    ptr::write_unaligned(at::<u16>(ctx, l2 + 4)?, 32u16.to_be());
+                    ptr::write_unaligned(at::<u8>(ctx, l2 + 7)?, 255);
+                    ptr::write_unaligned(at::<[u8; 16]>(ctx, l2 + 8)?, target);
+                    ptr::write_unaligned(at::<[u8; 16]>(ctx, l2 + 24)?, source);
+                    ptr::write_unaligned(at::<[u8; 32]>(ctx, l2 + IPV6)?, icmp);
+                }
+                return Ok(XDP_TX);
+            }
+        }
+        _ => {}
+    }
+    buffer_at(ctx, network, 0, len, BUFFERED_FLOOD);
+    Ok(XDP_PASS)
 }
 
 #[xdp]

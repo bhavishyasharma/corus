@@ -1,6 +1,6 @@
 # ADR 0010: Ethernet and Unstructured PDU sessions
 
-- Status: accepted (steps 1 and 2 built)
+- Status: accepted (steps 1 to 3 built)
 - Date: 2026-12-09
 
 ## Context
@@ -111,19 +111,27 @@ Build Ethernet first, then Unstructured. Build it in these steps:
    - This step announces no UP feature flag. Any flag for an Ethernet
      procedure (§8.2.25) is announced with the step that builds it.
 3. **Broadcast, multicast and proxying.**
-   - XDP passes broadcast and multicast frames on an Ethernet data
-     network's interface to the kernel. Userspace reads them from a packet
-     socket and sends a copy to each session of that data network, through
-     the GTP-U socket that buffering already uses. These frames are mostly
-     ARP, Neighbour Discovery and DHCP, so their rate is low. XDP cannot
-     copy a frame.
+   - Flooding: `upf_n6_ethernet` copies a group-addressed frame it does
+     not answer into the `BUFFERED` ring, flagged `BUFFERED_FLOOD`, with
+     its interface in place of a session. Userspace sends a copy down the
+     tunnel of each session of that data network whose downlink
+     forwards. It does not page idle UEs for flooded frames. These frames
+     are mostly ARP, Neighbour Discovery and DHCP, so their rate is low,
+     and XDP cannot copy a frame. This needs no packet socket: binding
+     one to an interface needs `unsafe` (`sockaddr_ll`).
    - Uplink broadcast and multicast frames go out of the data network's
      interface, as unicast ones do.
-   - Proxying: with the Proxying IE's ARP or INS flag, userspace answers
-     an ARP request or a Neighbour Solicitation for a UE's IP address with
-     the UE's MAC address, instead of sending it to the UE. Userspace
-     learns the UE's IP addresses from its uplink ARP and Neighbour
-     Advertisement frames.
+   - Proxying (TS 23.501 §5.6.10.2): the SMF sets Proxying (§8.2.97),
+     ARP and INS, in an Ethernet session's uplink FAR when the DNN's
+     `proxying` setting asks for it. The UPF also takes it in the
+     ETHI PDR's PDI. The uplink program reports the IP address in each
+     ARP frame (the sender's) and Neighbour Discovery frame (an
+     advertisement's target, else the source) from a UE. Userspace puts
+     it in `PROXIES` with the UE's MAC address. `upf_n6_ethernet` turns
+     an ARP request, or a Neighbour Solicitation with a source link-layer
+     address option, for such an address into the reply in place and
+     sends it back out (`XDP_TX`), with the ICMPv6 checksum. Other
+     solicitations are flooded.
 4. **MAC address reporting.**
    - MACAR URRs: report addresses as they are learned (MAC Addresses
      Detected) and as they expire after the Ethernet Inactivity Timer (MAC

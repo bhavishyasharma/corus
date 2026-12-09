@@ -848,17 +848,19 @@ echo "PASS: traffic redirection" | tee -a "$RUN/test.out"
 
 # An Ethernet PDU session (ADR 0010) on "lan": frames go out of veth-lan as
 # they are, and frames to the UE's MAC address (learned from its uplink)
-# come back whole. The host there knows the UE's address by a static
-# neighbour entry: broadcasts (ARP) are not flooded to sessions yet.
+# come back whole. The UE's ARP request is broadcast on lan, and the host's
+# reply comes back; the host's broadcasts are flooded to the session; and
+# once the UE's ARP and Neighbour Advertisement have shown its addresses,
+# the UPF answers the host's ARP requests and Neighbour Solicitations for
+# them itself (proxying), so the host's pings reach the UE.
 PFCP_SESSION_BIND=127.0.0.9:0 PFCP_SESSION_ETHERNET=lan \
   "$B/pfcp-session" 127.0.0.2:8805 - 10.200.0.2 $ETHERNET_TEID \
   > "$RUN/pfcp-session-ethernet.out" 2>&1 &
 for _ in $(seq 150); do [ -s "$RUN/pfcp-session-ethernet.out" ] && break; sleep 0.1; done
 ETHERNET_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-ethernet.out")
 echo "uplink TEID of the Ethernet session $ETHERNET_UL_TEID"
-ip -n lan neigh replace 10.205.0.10 lladdr 02:00:00:00:05:10 dev lan0
 ip netns exec ran python3 - "$ETHERNET_UL_TEID" "$ETHERNET_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
-import socket, struct, sys, time
+import socket, struct, subprocess, sys, time
 ul_teid, gnb_teid = int(sys.argv[1], 16), int(sys.argv[2], 16)
 def csum(b):
     if len(b) % 2: b += b"\0"
@@ -867,44 +869,101 @@ def csum(b):
     return ~s & 0xffff
 UE_MAC, HOST_MAC = bytes.fromhex("020000000510"), bytes.fromhex("020000000502")
 UE, HOST = "10.205.0.10", "10.205.0.2"
+UE6 = socket.inet_pton(socket.AF_INET6, "fd00:205::10")
+def eth(dst, ty, payload):
+    return dst + UE_MAC + struct.pack("!H", ty) + payload
+def arp_request():
+    return eth(b"\xff" * 6, 0x0806, struct.pack("!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, 1, UE_MAC,
+               socket.inet_aton(UE), b"\0" * 6, socket.inet_aton(HOST)))
 def echo(seq):
     icmp = struct.pack("!BBHHH", 8, 0, 0, 0x5e5e, seq) + b"corus ethernet"
     icmp = icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:]
     h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp), 0, 0, 64, 1, 0,
                     socket.inet_aton(UE), socket.inet_aton(HOST))
-    ip = h[:10] + struct.pack("!H", csum(h)) + h[12:] + icmp
-    return HOST_MAC + UE_MAC + struct.pack("!H", 0x0800) + ip
+    return eth(HOST_MAC, 0x0800, h[:10] + struct.pack("!H", csum(h)) + h[12:] + icmp)
+def advertisement():
+    # Unsolicited, to all nodes: flags O, the target UE6, its MAC.
+    all_nodes = socket.inet_pton(socket.AF_INET6, "ff02::1")
+    icmp = struct.pack("!BBHI16sBB6s", 136, 0, 0, 0x20000000, UE6, 2, 1, UE_MAC)
+    pseudo = UE6 + all_nodes + struct.pack("!IxxxB", len(icmp), 58)
+    icmp = icmp[:2] + struct.pack("!H", csum(pseudo + icmp)) + icmp[4:]
+    ip6 = struct.pack("!IHBB16s16s", 0x60000000, len(icmp), 58, 255, UE6, all_nodes)
+    return eth(bytes.fromhex("333300000001"), 0x86dd, ip6 + icmp)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("10.200.0.2", 2152))
-s.settimeout(1)
-time.sleep(0.5)
-got = None
-for attempt in range(5):
-    frame = echo(attempt + 1)
+s.settimeout(0.2)
+def send(frame):
     s.sendto(struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(frame), ul_teid, 0, 0, 0x85)
              + bytes([1, 0x10, 1, 0]) + frame, ("10.200.0.1", 2152))
-    end = time.time() + 1
-    while got is None and time.time() < end:
+def frames(seconds):
+    end = time.time() + seconds
+    while time.time() < end:
         try:
             data, frm = s.recvfrom(4096)
         except socket.timeout:
-            break
+            continue
         flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
         if mtype != 0xff or teid != gnb_teid:
             continue
         off = 12 if flags & 0x07 else 8
         while flags & 0x04 and data[off - 1]:
             off += data[off] * 4
-        f = data[off:]
-        if len(f) > 34 and f[12:14] == b"\x08\x00" and f[23] == 1 and f[34] == 0:
-            got = f
-    if got:
-        break
-    print(f"no echo reply frame for attempt {attempt + 1}")
-assert got is not None, "the host's echo reply frame did not reach the gNB"
-assert got[0:6] == UE_MAC and got[6:12] == HOST_MAC, f"frame {got[:12].hex()}: not host to UE"
-assert got[26:30] == socket.inet_aton(HOST) and got[30:34] == socket.inet_aton(UE)
-assert got[42:].startswith(b"corus ethernet"), "the echo reply's data"
-print("PASS: an Ethernet PDU session's frame out to the data network, the answer frame back to the gNB")
+        yield data[off:]
+def until(what, frame, check, attempts=5):
+    for attempt in range(attempts):
+        if frame is not None:
+            send(frame)
+        for f in frames(1):
+            if check(f):
+                return f
+        print(f"no {what} for attempt {attempt + 1}")
+    raise AssertionError(f"no {what} reached the gNB")
+time.sleep(0.5)
+# Broadcast up, the host's ARP reply down to the UE's MAC address.
+until("ARP reply", arp_request(),
+      lambda f: f[:6] == UE_MAC and f[12:14] == b"\x08\x06" and f[20:22] == b"\x00\x02"
+      and f[28:32] == socket.inet_aton(HOST))
+print("PASS: the UE's ARP request out to the data network, the host's reply back")
+until("echo reply", echo(1),
+      lambda f: f[:6] == UE_MAC and f[12:14] == b"\x08\x00" and f[23] == 1 and f[34] == 0
+      and f[42:].startswith(b"corus ethernet"))
+print("PASS: an Ethernet PDU session's echo request out, the host's reply frame back to the gNB")
+# Its IPv6 address, from an unsolicited advertisement; then the host,
+# with its neighbours forgotten, pings the UE over IPv4 and IPv6: the UPF
+# answers its ARP request and Neighbour Solicitation.
+for _ in range(3):
+    send(advertisement())
+time.sleep(0.5)
+subprocess.run(["ip", "-n", "lan", "neigh", "flush", "dev", "lan0"], check=True)
+pings = [subprocess.Popen(["ip", "netns", "exec", "lan", "ping", "-c", "4", "-i", "0.5", "-W", "1", ip],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+         for ip in (UE, "fd00:205::10")]
+seen = set()
+for f in frames(4):
+    if f[:6] != UE_MAC or f[6:12] != HOST_MAC:
+        continue
+    if f[12:14] == b"\x08\x00" and f[23] == 1 and f[34] == 8:
+        seen.add(4)
+    if f[12:14] == b"\x86\xdd" and f[20] == 58 and f[54] == 128:
+        seen.add(6)
+for p in pings:
+    p.wait()
+neigh = subprocess.run(["ip", "-n", "lan", "neigh", "show", "dev", "lan0"], capture_output=True, text=True).stdout
+print(neigh.strip())
+assert 4 in seen, "the host's IPv4 echo request did not reach the gNB: its ARP request was not answered"
+assert 6 in seen, "the host's IPv6 echo request did not reach the gNB: its Neighbour Solicitation was not answered"
+print("PASS: the UPF answered the host's ARP request and Neighbour Solicitation for the UE")
+# A broadcast from the host (a local experimental Ethertype): flooded.
+flood = subprocess.Popen(["ip", "netns", "exec", "lan", "python3", "-c",
+    "import socket, time\n"
+    "s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)\n"
+    "s.bind(('lan0', 0))\n"
+    "for _ in range(5):\n"
+    "    s.send(b'\\xff' * 6 + bytes.fromhex('020000000502') + b'\\x88\\xb5' + b'corus flood')\n"
+    "    time.sleep(0.3)\n"])
+until("flooded broadcast", None, lambda f: f[:6] == b"\xff" * 6 and f[12:14] == b"\x88\xb5"
+      and f[14:].startswith(b"corus flood"), attempts=3)
+flood.wait()
+print("PASS: a broadcast on the data network flooded to the session")
 PY
 echo "PASS: Ethernet PDU sessions" | tee -a "$RUN/test.out"

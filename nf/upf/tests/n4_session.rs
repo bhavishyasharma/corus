@@ -2376,8 +2376,11 @@ async fn traffic_redirection() {
 /// Ethernet data network gets an uplink rule that sends its frames there
 /// and a downlink rule by session (its PDR has ETHI); the MAC addresses
 /// its uplink comes from are learned, a limited number, and forgotten
-/// with it. One on another Network Instance, or a Non-IP one, is refused
-/// with Service not supported.
+/// with it. With Proxying in its uplink FAR, the IP addresses its ARP and
+/// Neighbour Discovery frames show are answered for. A group-addressed
+/// frame on its data network is sent down its tunnel. One on another
+/// Network Instance, or a Non-IP one, is refused with Service not
+/// supported.
 #[tokio::test]
 async fn ethernet_sessions() {
     use corus_upf::config::{Config, EthernetNetwork, N3Config};
@@ -2426,7 +2429,20 @@ async fn ethernet_sessions() {
                     ies::far_id(1),
                 ],
             ),
-            far_to(1, interface::CORE, None),
+            Ie::grouped(
+                t::CREATE_FAR,
+                vec![
+                    ies::far_id(1),
+                    ies::apply_action(ies::apply_action::FORW),
+                    Ie::grouped(
+                        t::FORWARDING_PARAMETERS,
+                        vec![
+                            ies::destination_interface(interface::CORE),
+                            ies::proxying(ies::proxying::ARP | ies::proxying::INS),
+                        ],
+                    ),
+                ],
+            ),
             Ie::grouped(
                 t::CREATE_PDR,
                 vec![
@@ -2495,6 +2511,52 @@ async fn ethernet_sessions() {
     assert_eq!(learned(), corus_upf::session::MAX_MACS);
     assert_eq!(memory.macs.lock().unwrap().get(&key(0)), Some(&session));
 
+    // An ARP frame from the UE shows its IPv4 address; an advertisement,
+    // its IPv6 one: both answered for with its MAC address.
+    let ue4: std::net::IpAddr = "10.205.0.10".parse().unwrap();
+    let ue6: std::net::IpAddr = "fd00:205::10".parse().unwrap();
+    memory.uplink_neighbour(session, key(0), ue4);
+    memory.uplink_neighbour(session, key(0), ue6);
+    let proxied = || memory.proxies.lock().unwrap().clone();
+    for _ in 0..100 {
+        if proxied().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut ip4 = [0u8; 16];
+    ip4[..4].copy_from_slice(&[10, 205, 0, 10]);
+    let proxy4 = corus_upf_common::ProxyKey {
+        network: 7,
+        vlan: 0,
+        family: 4,
+        _pad: 0,
+        ip: ip4,
+    };
+    assert_eq!(proxied().get(&proxy4), Some(&key(0).mac));
+    assert_eq!(proxied().len(), 2);
+
+    // A broadcast on its data network (index 1): down its tunnel, whole.
+    let broadcast = [[0xffu8; 6].as_slice(), &[0x02, 0, 0, 0, 5, 2], &[0x88, 0xb5], b"hello"].concat();
+    memory.group_frame(1, &broadcast);
+    let flooded = || {
+        memory
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, f)| u32::from_be(r.teid) == 0x88 && *f == broadcast)
+            .count()
+    };
+    for _ in 0..100 {
+        if flooded() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(flooded(), 1);
+    memory.group_frame(2, &broadcast);
+
     // Deleted: its rules and addresses go.
     let deleted = smf
         .request(corus_pfcp::types::message::SESSION_DELETION_REQUEST, Some(seid), vec![])
@@ -2502,4 +2564,6 @@ async fn ethernet_sessions() {
     assert_eq!(cause_of(&deleted), cause::REQUEST_ACCEPTED);
     assert!(memory.ethernet_downlink.lock().unwrap().is_empty());
     assert_eq!(learned(), 0);
+    assert!(proxied().is_empty());
+    assert_eq!(flooded(), 1, "not to another data network's sessions");
 }

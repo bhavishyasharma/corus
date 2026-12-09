@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use corus_upf_common::{
-    ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, MacKey, PacketRates, Policer, UplinkRule, Usage,
+    ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, MacKey, PacketRates, Policer, ProxyKey,
+    UplinkRule, Usage,
 };
 use tokio::sync::mpsc;
 
@@ -32,8 +33,16 @@ pub enum Event {
         received: u64,
     },
     /// An Ethernet PDU session's uplink frame came from a MAC address that
-    /// is not the session's (ADR 0010): userspace learns it.
-    Learned { session: u32, key: MacKey },
+    /// is not the session's, or was an ARP or Neighbour Discovery frame
+    /// showing the IP address behind it (ADR 0010): userspace learns them.
+    Learned {
+        session: u32,
+        key: MacKey,
+        ip: Option<std::net::IpAddr>,
+    },
+    /// A group-addressed frame on Ethernet data network `network` (by
+    /// index, from 1), for each of its sessions.
+    Flood { network: u32, frame: Vec<u8> },
 }
 
 /// Forwarding rules, keyed as the eBPF maps key them (see corus-upf-common).
@@ -99,6 +108,10 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// A MAC address behind an Ethernet PDU session's UE: frames to it go
     /// to the session `session`; `None` forgets it.
     fn set_mac(&self, key: MacKey, session: Option<u32>) -> anyhow::Result<()>;
+    /// An IP address on an Ethernet data network whose ARP requests or
+    /// Neighbour Solicitations the datapath answers with `mac`; `None`
+    /// stops.
+    fn set_proxy(&self, key: ProxyKey, mac: Option<[u8; 6]>) -> anyhow::Result<()>;
     /// The clock the windows' times are on (the programs' CLOCK_MONOTONIC),
     /// in nanoseconds.
     fn clock_ns(&self) -> u64 {
@@ -143,6 +156,8 @@ pub struct Memory {
     pub ethernet_downlink: Mutex<HashMap<u32, DownlinkRule>>,
     /// Learned MAC addresses, to their sessions.
     pub macs: Mutex<HashMap<MacKey, u32>>,
+    /// Addresses answered for (proxying), to the MAC address.
+    pub proxies: Mutex<HashMap<ProxyKey, [u8; 6]>>,
     events_tx: mpsc::UnboundedSender<Event>,
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
 }
@@ -169,6 +184,7 @@ impl Default for Memory {
             redirects: Mutex::default(),
             ethernet_downlink: Mutex::default(),
             macs: Mutex::default(),
+            proxies: Mutex::default(),
             events_tx,
             events: Mutex::new(Some(events)),
         }
@@ -298,8 +314,28 @@ impl Memory {
     pub fn uplink_frame(&self, session: u32, key: MacKey) {
         let known = self.macs.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&session);
         if !known {
-            let _ = self.events_tx.send(Event::Learned { session, key });
+            let _ = self.events_tx.send(Event::Learned { session, key, ip: None });
         }
+    }
+
+    /// The same for an uplink ARP or Neighbour Discovery frame showing
+    /// `ip` behind `key`'s address: always reported. For tests.
+    pub fn uplink_neighbour(&self, session: u32, key: MacKey, ip: std::net::IpAddr) {
+        let _ = self.events_tx.send(Event::Learned {
+            session,
+            key,
+            ip: Some(ip),
+        });
+    }
+
+    /// What the XDP program does with a group-addressed frame on Ethernet
+    /// data network `network` that it does not answer: hand it to
+    /// userspace. For tests.
+    pub fn group_frame(&self, network: u32, frame: &[u8]) {
+        let _ = self.events_tx.send(Event::Flood {
+            network,
+            frame: frame.to_vec(),
+        });
     }
 
     /// What the XDP program does with a downlink packet for `ue_ipv4`, as
@@ -403,6 +439,15 @@ impl Datapath for Memory {
         match session {
             Some(s) => macs.insert(key, s),
             None => macs.remove(&key),
+        };
+        Ok(())
+    }
+
+    fn set_proxy(&self, key: ProxyKey, mac: Option<[u8; 6]>) -> anyhow::Result<()> {
+        let mut proxies = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+        match mac {
+            Some(m) => proxies.insert(key, m),
+            None => proxies.remove(&key),
         };
         Ok(())
     }

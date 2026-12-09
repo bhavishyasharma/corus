@@ -7,7 +7,7 @@
 #   netns sf:  a service function on an N6-LAN (traffic steering, ADR 0009),
 #              10.203.0.2 on sf0 <-> veth-sf 10.203.0.1
 #   netns lan: an Ethernet data network's host (Ethernet PDU sessions, ADR
-#              0010), 10.205.0.2 and MAC 02:00:00:00:05:02 on lan0 <-> veth-lan,
+#              0010), 10.205.0.2, fd00:205::2 and MAC 02:00:00:00:05:02 on lan0 <-> veth-lan,
 #              a layer-2 interface of the UPF (no address, promiscuous)
 # UE addresses (10.45.0.0/16, fd00:45::/48) route back through the UPF.
 set -euo pipefail
@@ -38,6 +38,7 @@ up)
   ip link set veth-lan promisc on && ip link set veth-lan up
   ip -n lan link set lan0 address 02:00:00:00:05:02
   ip -n lan addr add 10.205.0.2/24 dev lan0 && ip -n lan link set lan0 up && ip -n lan link set lo up
+  ip -n lan addr add fd00:205::2/64 dev lan0 nodad
   ip addr add fd00:200::1/64 dev veth-ran nodad
   ip -n ran addr add fd00:200::2/64 dev ran0 nodad
   sysctl -q -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.veth-ran.rp_filter=0 \
