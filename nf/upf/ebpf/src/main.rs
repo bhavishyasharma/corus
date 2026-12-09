@@ -1085,11 +1085,13 @@ fn ethernet_group(ctx: &XdpContext, network: u32) -> Result<u32, ()> {
         }
         // A Neighbour Solicitation from an address (not duplicate address
         // detection's ::) with its source link-layer address option, the
-        // size its advertisement will be.
+        // size its advertisement will be. Its IPv6 payload length, not the
+        // frame's: from that, the compiler would drop the reads' bounds
+        // checks, which the verifier needs.
         ETH_P_IPV6
             if byte(ctx, l2 + 6)? == IPPROTO_ICMPV6
                 && byte(ctx, l2 + 40)? == ND_NEIGHBOUR_SOLICITATION
-                && len == l2 + IPV6 + 32 =>
+                && be16(ctx, l2 + 4)? == 32 =>
         {
             let source: [u8; 16] = unsafe { ptr::read_unaligned(at::<[u8; 16]>(ctx, l2 + 8)?) };
             let target: [u8; 16] = unsafe { ptr::read_unaligned(at::<[u8; 16]>(ctx, l2 + 48)?) };
