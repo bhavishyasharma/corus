@@ -73,7 +73,7 @@ use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_FLOOD, BUFFERED_MAX, BUFFERED_RECORD,
     BUFFERED_SPACE, BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
     CONFIG_REDIRECTING, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, ETHERNET_NETWORKS,
-    FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, Learned, MacKey,
+    FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, MacKey,
     N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Tunnel, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS,
     REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL,
     RateWindow, RedirectKey, STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
@@ -902,42 +902,58 @@ fn ethernet_uplink(
         mac: source,
     };
     // The IP address behind it, from ARP and Neighbour Discovery (for
-    // proxying), every time: they are few.
+    // proxying), every time: they are few. Where it is, and its family;
+    // the record ([`Learned`]) is filled in the ring buffer itself, as
+    // this program's stack is nearly full.
     let l2 = l2_len(ctx)?;
-    let mut learned = Learned {
-        session: rule.session,
-        key,
-        family: 0,
-        _pad: [0; 3],
-        ip: [0; 16],
-    };
-    match be16(ctx, l2 - 2)? {
-        ETH_P_ARP => {
-            learned.family = 4;
-            let sender = raw32(ctx, l2 + 14)?;
-            learned.ip[..4].copy_from_slice(&sender.to_ne_bytes());
-        }
+    let (family, from) = match be16(ctx, l2 - 2)? {
+        ETH_P_ARP => (4u8, l2 + 14),
         ETH_P_IPV6
             if byte(ctx, l2 + 6)? == IPPROTO_ICMPV6
                 && (ND_ROUTER_SOLICITATION..=ND_NEIGHBOUR_ADVERTISEMENT).contains(&byte(ctx, l2 + 40)?) =>
         {
-            // An advertisement's target, else the sender's own address.
+            // An advertisement's target, else the sender's own address
+            // (none: ::, as in duplicate address detection).
             let from = if byte(ctx, l2 + 40)? == ND_NEIGHBOUR_ADVERTISEMENT {
                 l2 + 48
             } else {
                 l2 + 8
             };
-            learned.ip = unsafe { ptr::read_unaligned(at::<[u8; 16]>(ctx, from)?) };
-            if learned.ip != [0; 16] {
-                learned.family = 6;
+            if raw64(ctx, from)? | raw64(ctx, from + 8)? != 0 {
+                (6, from)
+            } else {
+                (0, 0)
             }
         }
-        _ => {}
-    }
-    if learned.family != 0 || unsafe { MACS.get(&key) }.copied() != Some(rule.session) {
-        if let Some(mut entry) = LEARNED.reserve::<[u8; LEARNED_RECORD]>(0) {
-            unsafe { ptr::write_unaligned(entry.as_mut_ptr() as *mut Learned, learned) };
+        _ => (0, 0),
+    };
+    if (family != 0 || unsafe { MACS.get(&key) }.copied() != Some(rule.session))
+        && let Some(mut entry) = LEARNED.reserve::<[u8; LEARNED_RECORD]>(0)
+    {
+        let record = entry.as_mut_ptr() as *mut u8;
+        unsafe {
+            ptr::write_bytes(record, 0, LEARNED_RECORD);
+            ptr::write_unaligned(record as *mut u32, rule.session);
+            ptr::write_unaligned(record.add(4) as *mut MacKey, key);
+            ptr::write_unaligned(record.add(16), family);
+        }
+        let ip = unsafe { record.add(20) };
+        let copied = match family {
+            4 => raw32(ctx, from).map(|a| unsafe { ptr::write_unaligned(ip as *mut u32, a) }),
+            6 => raw64(ctx, from).and_then(|hi| {
+                let lo = raw64(ctx, from + 8)?;
+                unsafe {
+                    ptr::write_unaligned(ip as *mut u64, hi);
+                    ptr::write_unaligned(ip.add(8) as *mut u64, lo);
+                }
+                Ok(())
+            }),
+            _ => Ok(()),
+        };
+        if copied.is_ok() {
             entry.submit(0);
+        } else {
+            entry.discard(0);
         }
     }
     count(COUNTER_UPLINK);
