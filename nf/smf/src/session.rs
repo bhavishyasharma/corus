@@ -203,6 +203,10 @@ pub struct Rules {
     pub packet_rate: Option<ies::PacketRate>,
     /// QoS monitoring (TS 29.244 §5.39) for SRR 1.
     pub qos_monitoring: Vec<ies::QosMonitoringControl>,
+    /// An N6 tunnel to the data network (explicit N6 traffic routing, TS
+    /// 23.501 §5.6.7): the session's uplink goes through it, and its
+    /// downlink comes back through it.
+    pub n6_tunnel: Option<ies::N6Tunnel>,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -262,7 +266,16 @@ pub async fn establish(
             ies::far_id(2),
             ies::urr_id(1),
             ies::qer_id(1),
-        ],
+        ]
+        .into_iter()
+        .chain(rules.n6_tunnel.map(|t| {
+            ies::outer_header_removal(if t.port.is_some() {
+                ies::outer_header_removal::UDP_IPV4
+            } else {
+                ies::outer_header_removal::IPV4
+            })
+        }))
+        .collect(),
     );
     let mut urr = vec![ies::urr_id(1), ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM)];
     let mut triggers = 0;
@@ -287,11 +300,14 @@ pub async fn establish(
             ies::apply_action(apply_action::FORW),
             Ie::grouped(
                 t::FORWARDING_PARAMETERS,
-                vec![
+                [
                     ies::destination_interface(interface::CORE),
                     ies::network_instance(dnn),
                     ies::interface_type(ies::interface_type::N6),
-                ],
+                ]
+                .into_iter()
+                .chain(rules.n6_tunnel.map(|t| t.to_ie()))
+                .collect(),
             ),
         ],
     );

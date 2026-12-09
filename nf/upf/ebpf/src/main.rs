@@ -13,13 +13,18 @@
 //!   downlink rule (by its address, or its /64) gets outer IPv4 or
 //!   IPv6/UDP/GTP-U headers, as the gNB's address is (with a PDU session
 //!   container holding the QFI, and the FAR's DSCP; over IPv6, the UDP
-//!   checksum) and is redirected out of the N3 interface to the gNB. One too long for the N3 MTU once encapsulated
-//!   goes to userspace, which sends it fragmented. It is also on each
+//!   checksum) and is redirected out of the N3 interface to the gNB. One
+//!   too long for the N3 MTU once encapsulated goes to userspace, which
+//!   sends it fragmented. It is also on each
 //!   N6-LAN's interface (traffic steering): packets coming back from
 //!   there to UEs are downlink like any other.
 //! - Traffic steering: an uplink packet whose flow is `ROUTE_STEER` goes
 //!   straight out of its Forwarding Policy's interface to its next hop
 //!   (`STEERS`).
+//! - N6 tunnelling: an uplink packet whose flow is `ROUTE_N6_TUNNEL` gets
+//!   an outer IPv4 or UDP/IPv4 header for the tunnel's endpoint and goes
+//!   out of N6 to its next hop (`N6_TUNNELS`). On N6, a packet from a
+//!   known endpoint (`N6_ENDPOINTS`) loses its outer header first.
 //!
 //! - A downlink packet for a UE in CM-IDLE (an `ACTION_BUFFER` rule) is
 //!   copied to a ring buffer for userspace to hold, and dropped.
@@ -51,8 +56,9 @@ use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE,
     BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, COUNTER_DOWNLINK,
     COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT,
-    LINK_LOCAL6, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_LOCAL, ROUTE_STEER, ROUTE_TUNNEL,
-    RateWindow, STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
+    LINK_LOCAL6, N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Tunnel, PPI_PRESENT, PacketRates, Policer,
+    RATE_WINDOWS, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_STEER, ROUTE_TUNNEL, RateWindow,
+    STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -107,6 +113,12 @@ static USAGE: PerCpuHashMap<FlowPolicerKey, Usage> = PerCpuHashMap::with_max_ent
 #[map(name = "STEERS")]
 static STEERS: Array<Steer> = Array::with_max_entries(STEER_ENTRIES, 0);
 
+#[map(name = "N6_TUNNELS")]
+static N6_TUNNELS: Array<N6Tunnel> = Array::with_max_entries(N6_TUNNEL_ENTRIES, 0);
+
+#[map(name = "N6_ENDPOINTS")]
+static N6_ENDPOINTS: HashMap<N6Endpoint, u32> = HashMap::with_max_entries(N6_TUNNEL_ENTRIES, 0);
+
 #[map(name = "CONFIG")]
 static CONFIG: Array<u32> = Array::with_max_entries(CONFIG_ENTRIES, 0);
 
@@ -125,6 +137,8 @@ const ETH_P_IPV4: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 const IPV6: usize = 40;
 const IPPROTO_UDP: u8 = 17;
+const IPPROTO_IPIP: u8 = 4;
+const IPPROTO_IPV6: u8 = 41;
 /// GTP-U message type of a G-PDU (TS 29.281 §6.1).
 const G_PDU: u8 = 0xff;
 /// Octets checksummed at a time, and at most how many times: packets of up
@@ -611,7 +625,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     // interface to its next hop. Until that is resolved, the kernel routes
     // the packet as any other.
     if let Some(f) = flow.filter(|f| f.route == ROUTE_STEER) {
-        if let Some(steer) = STEERS.get(f.steer) {
+        if let Some(steer) = STEERS.get(f.index) {
             let steer = *steer;
             if steer.ifindex != 0 {
                 count(COUNTER_UPLINK);
@@ -624,8 +638,29 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
             }
         }
     }
+    // Through an N6 tunnel: an outer IPv4 (or UDP/IPv4) header for its
+    // endpoint, straight out of N6 to the next hop.
+    if let Some(f) = flow.filter(|f| f.route == ROUTE_N6_TUNNEL) {
+        let Some(t) = N6_TUNNELS.get(f.index) else {
+            count(COUNTER_DROPPED);
+            return Ok(XDP_DROP);
+        };
+        let t = *t;
+        if t.ifindex == 0 {
+            // Its next hop is not resolved yet.
+            count(COUNTER_DROPPED);
+            return Ok(XDP_DROP);
+        }
+        count(COUNTER_UPLINK);
+        add_usage(rule.session, counted_qfi, octets, true);
+        return if t.port == 0 {
+            n6_tunnel::<{ ETH + IPV4 }>(ctx, &t, octets as usize, ipv6)
+        } else {
+            n6_tunnel::<{ ETH + IPV4 + UDP }>(ctx, &t, octets as usize, ipv6)
+        };
+    }
     let tunnel = match flow.map(|f| f.route) {
-        Some(ROUTE_LOCAL | ROUTE_STEER) => false,
+        Some(ROUTE_LOCAL | ROUTE_STEER | ROUTE_N6_TUNNEL) => false,
         Some(ROUTE_TUNNEL) => true,
         _ => rule.action == ACTION_TUNNEL,
     };
@@ -695,6 +730,40 @@ pub fn upf_n6(ctx: XdpContext) -> u32 {
 }
 
 fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
+    // From an N6 tunnel's endpoint (IP-in-IP, or UDP from its port): the
+    // inner packet, without the outer header, is the downlink packet.
+    if be16(ctx, 12)? == ETH_P_IPV4 && byte(ctx, ETH)? == 0x45 {
+        let (port, outer) = match byte(ctx, ETH + 9)? {
+            IPPROTO_IPIP | IPPROTO_IPV6 => (0, IPV4),
+            IPPROTO_UDP => (be16(ctx, ETH + IPV4)?, IPV4 + UDP),
+            _ => (0, 0),
+        };
+        if outer != 0 {
+            let key = N6Endpoint {
+                address: raw32(ctx, ETH + 12)?,
+                port,
+                _pad: 0,
+            };
+            if unsafe { N6_ENDPOINTS.get(&key) }.is_some() {
+                let macs = unsafe { ptr::read_unaligned(at::<[u8; 12]>(ctx, 0)?) };
+                if unsafe { bpf_xdp_adjust_head(ctx.ctx, outer as i32) } != 0 {
+                    return Err(());
+                }
+                let ty = match byte(ctx, ETH)? >> 4 {
+                    4 => ETH_P_IPV4,
+                    6 => ETH_P_IPV6,
+                    _ => {
+                        count(COUNTER_DROPPED);
+                        return Ok(XDP_DROP);
+                    }
+                };
+                unsafe {
+                    ptr::write_unaligned(at::<[u8; 12]>(ctx, 0)?, macs);
+                    ptr::write_unaligned(at::<u16>(ctx, 12)?, ty.to_be());
+                }
+            }
+        }
+    }
     // A packet to a UE: IPv4 by its address, IPv6 by its /64.
     let ipv6 = match (be16(ctx, 12)?, byte(ctx, ETH)? >> 4) {
         (ETH_P_IPV4, 4) => false,
@@ -751,6 +820,52 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     count(COUNTER_DOWNLINK);
     add_usage(rule.session, qfi, inner_len as u64, false);
     encapsulate(ctx, &rule, qfi, marks, false, inner_len)
+}
+
+/// Put the IP packet of `inner_len` octets after the Ethernet header (IPv6
+/// if `inner6`) in an N6 tunnel: new headers of `H` octets, Ethernet and
+/// an outer IPv4 header with UDP after it (without a checksum) or none
+/// (IP-in-IP, protocol 4 or 41), and redirect it to the tunnel's next hop.
+#[inline(always)]
+fn n6_tunnel<const H: usize>(ctx: &XdpContext, t: &N6Tunnel, inner_len: usize, inner6: bool) -> Result<u32, ()> {
+    const { assert!(H == ETH + IPV4 || H == ETH + IPV4 + UDP) };
+    let outer = H - ETH;
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(outer as i32)) } != 0 {
+        return Err(());
+    }
+    let p = at::<[u8; H]>(ctx, 0)?;
+    let mut h = [0u8; H];
+    h[0..6].copy_from_slice(&t.dmac);
+    h[6..12].copy_from_slice(&t.smac);
+    h[12..14].copy_from_slice(&ETH_P_IPV4.to_be_bytes());
+    let ip = ETH;
+    h[ip] = 0x45;
+    h[ip + 2..ip + 4].copy_from_slice(&((outer + inner_len) as u16).to_be_bytes());
+    h[ip + 8] = 64;
+    h[ip + 9] = match (outer > IPV4, inner6) {
+        (true, _) => IPPROTO_UDP,
+        (false, false) => IPPROTO_IPIP,
+        (false, true) => IPPROTO_IPV6,
+    };
+    h[ip + 12..ip + 16].copy_from_slice(&t.source.to_ne_bytes());
+    h[ip + 16..ip + 20].copy_from_slice(&t.destination.to_ne_bytes());
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i < IPV4 {
+        sum += u32::from(u16::from_be_bytes([h[ip + i], h[ip + i + 1]]));
+        i += 2;
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    h[ip + 10..ip + 12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    if outer > IPV4 {
+        let udp = ip + IPV4;
+        h[udp..udp + 2].copy_from_slice(&t.port.to_be_bytes());
+        h[udp + 2..udp + 4].copy_from_slice(&t.port.to_be_bytes());
+        h[udp + 4..udp + 6].copy_from_slice(&((UDP + inner_len) as u16).to_be_bytes());
+    }
+    unsafe { ptr::write_unaligned(p, h) };
+    Ok(unsafe { bpf_redirect(t.ifindex, 0) } as u32)
 }
 
 /// The GTP-U header's length: 8 octets, the sequence number, N-PDU number

@@ -166,7 +166,7 @@ item when it lands, with the commit.
   in steps:
   - [x] Forwarding policies (TRST): steering to N6-LAN by XDP redirect,
     return traffic from N6-LAN.
-  - [ ] N6 tunnelling: IP-in-IP and UDP/IP Outer Header Creation and
+  - [x] N6 tunnelling: IP-in-IP and UDP/IP Outer Header Creation and
     Removal on N6.
   - [ ] Traffic redirection (TREU) to an address.
   - [ ] IPv6, AFSFC metadata, Header Enrichment.

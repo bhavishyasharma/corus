@@ -24,8 +24,9 @@ use tokio::sync::mpsc;
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
     COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey,
-    FlowValue, GTPU_PORT, N3_PROGRAM, N6_PROGRAM, PACKET_RATE_MAP, POLICER_MAP, PacketRates, Policer, STEER_MAP,
-    STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    FlowValue, GTPU_PORT, N3_PROGRAM, N6_ENDPOINT_MAP, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Tunnel,
+    PACKET_RATE_MAP, POLICER_MAP, PacketRates, Policer, STEER_MAP, STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP,
+    USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -68,6 +69,10 @@ pub struct Ebpf {
     gtpu6: Option<UdpSocket>,
     /// Indirect data forwarding: the target tunnel by TEID key.
     relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
+    /// N6 tunnels' endpoints, whose packets lose their outer header.
+    n6_endpoints: Mutex<HashMap<MapData, [u8; N6Endpoint::SIZE], u32>>,
+    /// N6 tunnels by index, for their next hops to be resolved.
+    n6_tunnels: Arc<Mutex<StdHashMap<u32, corus_pfcp::ies::N6Tunnel>>>,
 }
 
 impl std::fmt::Debug for Ebpf {
@@ -158,6 +163,13 @@ impl Ebpf {
         if !policies.is_empty() {
             spawn_steering(steers, policies.to_vec())?;
         }
+        let n6_endpoints = Mutex::new(HashMap::try_from(map(N6_ENDPOINT_MAP)?)?);
+        let n6_tunnels = Arc::new(Mutex::new(StdHashMap::new()));
+        spawn_n6_tunnels(
+            Array::try_from(map(N6_TUNNEL_MAP)?)?,
+            n6_interfaces.to_vec(),
+            n6_tunnels.clone(),
+        );
         let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
         let (events_tx, events) = mpsc::unbounded_channel();
         spawn_buffered(ring, events_tx.clone());
@@ -246,6 +258,8 @@ impl Ebpf {
             gtpu,
             gtpu6,
             relays,
+            n6_endpoints,
+            n6_tunnels,
         })
     }
 }
@@ -471,6 +485,18 @@ impl Datapath for Ebpf {
         Ok(())
     }
 
+    fn set_n6_tunnel(&self, index: u32, tunnel: corus_pfcp::ies::N6Tunnel) -> anyhow::Result<()> {
+        anyhow::ensure!(index < N6_TUNNELS, "at most {N6_TUNNELS} N6 tunnels");
+        let endpoint = N6Endpoint {
+            address: be_key(tunnel.address.octets()),
+            port: tunnel.port.unwrap_or(0),
+            _pad: 0,
+        };
+        lock(&self.n6_endpoints).insert(&endpoint.to_bytes(), &1, 0)?;
+        lock(&self.n6_tunnels).insert(index, tunnel);
+        Ok(())
+    }
+
     fn counters(&self) -> [u64; 3] {
         let mut out = [0u64; 3];
         for (i, slot) in out.iter_mut().enumerate() {
@@ -589,6 +615,94 @@ fn spawn_steering(
         }
     });
     Ok(())
+}
+
+/// Keep each N6 tunnel's next hop in the program's `N6_TUNNELS`: the N6
+/// interface with the most specific route to its endpoint, the gateway
+/// there or the endpoint itself, its MAC address from the neighbour table
+/// (ARP prompted while unknown), and the UPF's address toward it. Checked
+/// every 200 ms while one is unresolved, and every 10 seconds after.
+fn spawn_n6_tunnels(
+    mut map: Array<MapData, [u8; N6Tunnel::SIZE]>,
+    interfaces: Vec<String>,
+    tunnels: Arc<Mutex<StdHashMap<u32, corus_pfcp::ies::N6Tunnel>>>,
+) {
+    std::thread::spawn(move || {
+        let mut known: StdHashMap<u32, N6Tunnel> = StdHashMap::new();
+        let mut tick = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            tick += 1;
+            let all: Vec<(u32, corus_pfcp::ies::N6Tunnel)> = lock(&tunnels).iter().map(|(i, t)| (*i, *t)).collect();
+            let pending = all.iter().any(|(i, _)| known.get(i).is_none_or(|k| k.ifindex == 0));
+            if !pending && !tick.is_multiple_of(50) {
+                continue;
+            }
+            let table = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+            for (index, tunnel) in all {
+                let resolved = resolve_n6_tunnel(&table, &interfaces, tunnel);
+                let entry = resolved.unwrap_or(N6Tunnel {
+                    destination: be_key(tunnel.address.octets()),
+                    port: tunnel.port.unwrap_or(0),
+                    ..Default::default()
+                });
+                if known.get(&index) == Some(&entry) {
+                    continue;
+                }
+                if map.set(index, &entry.to_bytes(), 0).is_ok() {
+                    known.insert(index, entry);
+                    tracing::info!(endpoint = %tunnel.address, port = ?tunnel.port, resolved = resolved.is_some(), "N6 tunnel next hop");
+                }
+            }
+        }
+    });
+}
+
+/// An N6 tunnel's entry, once its next hop's MAC address is known.
+fn resolve_n6_tunnel(table: &str, interfaces: &[String], tunnel: corus_pfcp::ies::N6Tunnel) -> Option<N6Tunnel> {
+    let endpoint = tunnel.address;
+    let (interface, gateway) = route_among(table, endpoint, interfaces)?;
+    let hop = gateway.unwrap_or(endpoint);
+    let Some(dmac) = neighbour4(hop, &interface) else {
+        prompt(IpAddr::V4(hop));
+        return None;
+    };
+    // The source address the kernel would use toward the endpoint.
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((endpoint, tunnel.port.unwrap_or(GTPU_PORT))).ok()?;
+    let IpAddr::V4(source) = socket.local_addr().ok()?.ip() else {
+        return None;
+    };
+    Some(N6Tunnel {
+        ifindex: sysfs(&interface, "ifindex").ok()?.trim().parse().ok()?,
+        smac: parse_mac(sysfs(&interface, "address").ok()?.trim())?,
+        dmac,
+        source: be_key(source.octets()),
+        destination: be_key(endpoint.octets()),
+        port: tunnel.port.unwrap_or(0),
+        _pad: 0,
+    })
+}
+
+/// From a `/proc/net/route` table: of `interfaces`, the one with the
+/// longest prefix route to `ip`, and the route's gateway (`None` on the
+/// link).
+fn route_among(table: &str, ip: Ipv4Addr, interfaces: &[String]) -> Option<(String, Option<Ipv4Addr>)> {
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok().map(|v| Ipv4Addr::from(v.to_le_bytes()));
+    let target = u32::from(ip);
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 8 || !interfaces.iter().any(|i| i == f[0]) {
+                return None;
+            }
+            let (dest, gateway, mask) = (hex(f[1])?, hex(f[2])?, hex(f[7])?);
+            (target & u32::from(mask) == u32::from(dest)).then_some((u32::from(mask).count_ones(), f[0], gateway))
+        })
+        .max_by_key(|(len, _, _)| *len)
+        .map(|(_, interface, gateway)| (interface.to_string(), Some(gateway).filter(|g| !g.is_unspecified())))
 }
 
 /// Retry unresolved next hops every 200 ms.
@@ -898,6 +1012,18 @@ n3\t0000CA0A\t01C8C80A\t0003\t0\t0\t0\t00FFFFFF\t0\t0\t0
             Some(Ipv4Addr::new(10, 0, 0, 1)),
             "the default"
         );
+        // Among interfaces: the most specific route's, with its gateway.
+        let both = ["eth0".to_string(), "n3".to_string()];
+        assert_eq!(
+            route_among(table, routed, &both),
+            Some(("n3".into(), Some(Ipv4Addr::new(10, 200, 200, 1))))
+        );
+        assert_eq!(route_among(table, on_link, &both), Some(("n3".into(), None)));
+        assert_eq!(
+            route_among(table, on_link, &both[..1]),
+            Some(("eth0".into(), Some(Ipv4Addr::new(10, 0, 0, 1))))
+        );
+        assert_eq!(route_among(table, on_link, &[]), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # ADR 0009: Traffic steering and N6 tunnelling in the UPF
 
-- Status: accepted (step 1 built)
+- Status: accepted (steps 1 and 2 built)
 - Date: 2026-12-09
 
 ## Context
@@ -69,17 +69,29 @@ feature only when complete.
      (`trafficSteeringPolIdDl`) is left for later.
 2. **N6 tunnelling (Outer Header Creation and Removal on N6).**
    - Uplink: a FAR with Destination Interface Core and Outer Header
-     Creation IPv4 (IP-in-IP, protocol 4) or UDP/IPv4 (with its port)
-     gives the flow `ROUTE_N6_TUNNEL` and the tunnel's index. XDP adds
-     the outer header, with the UPF's N6 address as the source, and hands
-     the packet to the kernel, which routes the outer packet to the
-     endpoint.
+     Creation IPv4 (IP-in-IP, protocol 4, or 41 for an IPv6 inner packet)
+     or UDP/IPv4 (with its port, used as the source port too) gives the
+     flow `ROUTE_N6_TUNNEL` and the tunnel's index. XDP adds the outer
+     header and redirects the packet to the next hop, as for steering.
+     (Handing it to the kernel does not work: a received packet with a
+     local source address is a martian.) Userspace resolves the tunnel:
+     the N6 interface with the most specific route to the endpoint, the
+     gateway there or the endpoint itself, its MAC address, and the
+     source address the kernel would choose toward the endpoint. Until
+     then the tunnel's packets are dropped. Tunnels get their index the
+     first time a FAR names them and keep it (a deployment has few, and
+     the map holds 256).
    - Downlink: a PDR from Core with Outer Header Removal IPv4 or UDP/IPv4
-     and the endpoint's address. The N6 XDP program removes the outer
-     header of packets from known endpoints (a small map keyed by
-     endpoint and port), then handles the inner packet as downlink.
-   - Tests: the lab's DN namespace terminates an IP-in-IP and a UDP
-     tunnel (Linux `ipip` and a Python socket) and answers through them.
+     is accepted. The N6 XDP program removes the outer header of packets
+     from the endpoints of the FARs' tunnels (a map keyed by endpoint
+     address and UDP source port, 0 for IP-in-IP), then handles the
+     inner packet as downlink.
+   - The SMF: `Rules::n6_tunnel` (explicit N6 traffic routing, TS 23.501
+     §5.6.7) puts the Outer Header Creation on the uplink FAR and the
+     Outer Header Removal on the downlink PDR.
+   - Tests: n4_session (routes and indexes, a shared endpoint, IPv6
+     refused). In the lab, the DN namespace terminates an IP-in-IP and a
+     UDP tunnel (Python raw and UDP sockets) and answers through them.
 3. **Traffic redirection (TREU), IPv4 and IPv6 addresses.**
    - The redirect address replaces the destination of matching uplink
      packets, and the original address replaces the source of their

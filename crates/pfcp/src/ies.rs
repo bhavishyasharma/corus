@@ -628,6 +628,64 @@ impl OuterHeaderCreation {
     }
 }
 
+/// An Outer Header Creation for N6 tunnelling (TS 29.244 §8.2.56 NOTE 5,
+/// TS 23.501 §5.6.7): an IPv4 header (IP-in-IP) to the tunnel's endpoint
+/// in the data network, or UDP/IPv4 to its `port`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct N6Tunnel {
+    pub address: Ipv4Addr,
+    pub port: Option<u16>,
+}
+
+impl N6Tunnel {
+    /// Description octet 5 bits 3 to 6: UDP/IPv4, UDP/IPv6, IPv4, IPv6.
+    const UDP_IPV4: u8 = 0x04;
+    const UDP_IPV6: u8 = 0x08;
+    const IPV4: u8 = 0x10;
+    const IPV6: u8 = 0x20;
+
+    pub fn to_ie(&self) -> Ie {
+        let flags = if self.port.is_some() {
+            Self::UDP_IPV4
+        } else {
+            Self::IPV4
+        };
+        let mut v = vec![flags, 0];
+        v.extend_from_slice(&self.address.octets());
+        if let Some(p) = self.port {
+            v.extend_from_slice(&p.to_be_bytes());
+        }
+        Ie::new(t::OUTER_HEADER_CREATION, v)
+    }
+
+    /// The N6 tunnel an Outer Header Creation asks for; `None` if it asks
+    /// for GTP-U ([`OuterHeaderCreation`]). Over IPv6 is not supported.
+    pub fn from_ie(ie: &Ie) -> Result<Option<Self>, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Truncated)?;
+        if flags & (OuterHeaderCreation::GTPU_UDP_IPV4 | OuterHeaderCreation::GTPU_UDP_IPV6) != 0 {
+            return Ok(None);
+        }
+        if flags & (Self::UDP_IPV6 | Self::IPV6) != 0 {
+            return Err(Error::Invalid("N6 tunnels over IPv6 are not supported"));
+        }
+        if flags & (Self::UDP_IPV4 | Self::IPV4) == 0 {
+            return Err(Error::Invalid("an outer header this UP function cannot create"));
+        }
+        let a: [u8; 4] = o.get(2..6).ok_or(Error::Truncated)?.try_into().expect("4");
+        let port = if flags & Self::UDP_IPV4 != 0 {
+            let p: [u8; 2] = o.get(6..8).ok_or(Error::Truncated)?.try_into().expect("2");
+            Some(u16::from_be_bytes(p))
+        } else {
+            None
+        };
+        Ok(Some(N6Tunnel {
+            address: Ipv4Addr::from(a),
+            port,
+        }))
+    }
+}
+
 /// MBR (TS 29.244 §8.2.8): uplink and downlink maximum bit rates, in
 /// kbit/s, five octets each.
 pub fn mbr(uplink_kbps: u64, downlink_kbps: u64) -> Ie {
@@ -1913,6 +1971,34 @@ mod tests {
         ] {
             assert_eq!(OuterHeaderCreation::from_ie(&ohc.to_ie()).unwrap(), ohc);
         }
+        // N6 tunnels: IP-in-IP, UDP/IPv4; GTP-U is not one, IPv6 not supported.
+        let endpoint = Ipv4Addr::new(192, 0, 2, 7);
+        for n6 in [
+            N6Tunnel {
+                address: endpoint,
+                port: None,
+            },
+            N6Tunnel {
+                address: endpoint,
+                port: Some(7777),
+            },
+        ] {
+            assert_eq!(N6Tunnel::from_ie(&n6.to_ie()).unwrap(), Some(n6));
+        }
+        assert_eq!(
+            N6Tunnel {
+                address: endpoint,
+                port: Some(7777)
+            }
+            .to_ie()
+            .octets(),
+            Some(&[0x04, 0, 192, 0, 2, 7, 0x1e, 0x61][..])
+        );
+        assert_eq!(
+            N6Tunnel::from_ie(&OuterHeaderCreation::v4(7, endpoint).to_ie()).unwrap(),
+            None
+        );
+        assert!(N6Tunnel::from_ie(&Ie::new(t::OUTER_HEADER_CREATION, vec![0x20, 0])).is_err());
         assert_eq!(
             OuterHeaderCreation::v6(7, v6).to_ie().octets().unwrap()[..6],
             [0x02, 0, 0, 0, 0, 7],

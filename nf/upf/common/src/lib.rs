@@ -103,7 +103,7 @@ pub const ROUTE_TUNNEL: u8 = 2;
 pub const ROUTE_CP: u8 = 3;
 /// To an N6-LAN by a Forwarding Policy (TS 29.244 §5.4.8, traffic
 /// steering): the program sends the packet straight out of the policy's
-/// interface to its next hop, [`STEER_MAP`] at [`FlowValue::steer`].
+/// interface to its next hop, [`STEER_MAP`] at [`FlowValue::index`].
 pub const ROUTE_STEER: u8 = 4;
 
 /// Where steered packets go, by the index of their Forwarding Policy
@@ -131,6 +131,72 @@ impl Steer {
         b[0..4].copy_from_slice(&self.ifindex.to_ne_bytes());
         b[4..10].copy_from_slice(&self.smac);
         b[10..16].copy_from_slice(&self.dmac);
+        b
+    }
+}
+
+/// Through an N6 tunnel (TS 29.244 §8.2.56 NOTE 5, N6 tunnelling): the
+/// program adds an IPv4 header (IP-in-IP) or UDP/IPv4 for the tunnel's
+/// endpoint and sends the packet out of N6 to its next hop,
+/// [`N6_TUNNEL_MAP`] at [`FlowValue::index`].
+pub const ROUTE_N6_TUNNEL: u8 = 5;
+
+/// N6 tunnels, by index ([`N6Tunnel`]).
+pub const N6_TUNNEL_MAP: &str = "N6_TUNNELS";
+/// How many N6 tunnel endpoints the program holds.
+pub const N6_TUNNELS: u32 = 256;
+/// The N6 tunnel endpoints whose packets to this UPF lose their outer
+/// header on N6 ([`N6Endpoint`]; the value is unused).
+pub const N6_ENDPOINT_MAP: &str = "N6_ENDPOINTS";
+
+/// An N6 tunnel: its endpoint (and UDP port, 0 for IP-in-IP), the UPF's
+/// address for it, and the next hop's interface and MAC addresses
+/// (`ifindex` 0 until resolved: packets are dropped meanwhile). Addresses
+/// as [`be_key`] makes them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct N6Tunnel {
+    pub ifindex: u32,
+    pub smac: [u8; 6],
+    pub dmac: [u8; 6],
+    pub source: u32,
+    pub destination: u32,
+    pub port: u16,
+    pub _pad: u16,
+}
+
+impl N6Tunnel {
+    pub const SIZE: usize = 28;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.ifindex.to_ne_bytes());
+        b[4..10].copy_from_slice(&self.smac);
+        b[10..16].copy_from_slice(&self.dmac);
+        b[16..20].copy_from_slice(&self.source.to_ne_bytes());
+        b[20..24].copy_from_slice(&self.destination.to_ne_bytes());
+        b[24..26].copy_from_slice(&self.port.to_ne_bytes());
+        b
+    }
+}
+
+/// An N6 tunnel's far end as its packets come: their source address (as
+/// [`be_key`] makes it) and UDP source port (0: IP-in-IP).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct N6Endpoint {
+    pub address: u32,
+    pub port: u16,
+    pub _pad: u16,
+}
+
+impl N6Endpoint {
+    pub const SIZE: usize = 8;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.address.to_ne_bytes());
+        b[4..6].copy_from_slice(&self.port.to_ne_bytes());
         b
     }
 }
@@ -337,6 +403,8 @@ mod tests {
         assert_eq!(core::mem::size_of::<FlowPolicerKey>(), FlowPolicerKey::SIZE);
         assert_eq!(core::mem::size_of::<FlowValue>(), FlowValue::SIZE);
         assert_eq!(core::mem::size_of::<Steer>(), Steer::SIZE);
+        assert_eq!(core::mem::size_of::<N6Tunnel>(), N6Tunnel::SIZE);
+        assert_eq!(core::mem::size_of::<N6Endpoint>(), N6Endpoint::SIZE);
         assert_eq!(core::mem::size_of::<Policer>(), Policer::SIZE);
         assert_eq!(core::mem::size_of::<PacketRates>(), PacketRates::SIZE);
         let mut rates = PacketRates::default();
@@ -531,8 +599,9 @@ pub struct FlowValue {
     pub rqi: u8,
     pub ppi: u8,
     pub precedence: u32,
-    /// For [`ROUTE_STEER`]: the Forwarding Policy's index in [`STEER_MAP`].
-    pub steer: u32,
+    /// For [`ROUTE_STEER`]: the Forwarding Policy's index in [`STEER_MAP`];
+    /// for [`ROUTE_N6_TUNNEL`], the tunnel's in [`N6_TUNNEL_MAP`].
+    pub index: u32,
 }
 
 /// The marks of a downlink packet's DL PDU session information beyond
@@ -551,7 +620,7 @@ impl FlowValue {
         b[2] = self.rqi;
         b[3] = self.ppi;
         b[4..8].copy_from_slice(&self.precedence.to_ne_bytes());
-        b[8..12].copy_from_slice(&self.steer.to_ne_bytes());
+        b[8..12].copy_from_slice(&self.index.to_ne_bytes());
         b
     }
 }

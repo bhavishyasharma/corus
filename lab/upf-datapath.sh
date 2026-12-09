@@ -30,7 +30,10 @@
 # Last, traffic steering (ADR 0009): a fourth session (UE 10.45.0.5) whose
 # UDP to the DN host's port 6000 is steered to a service function on an
 # N6-LAN (netns sf, 10.203.0.2) by its Forwarding Policy; the function
-# sees it and answers the UE, through the UPF, to the gNB.
+# sees it and answers the UE, through the UPF, to the gNB. Then N6
+# tunnelling: two sessions (UEs 10.45.0.6 and .7) whose traffic goes to
+# the DN host through an IP-in-IP and a UDP tunnel; the host answers
+# through them, and the answers reach the gNB.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -43,6 +46,8 @@ TARGET_TEID=0x99
 GNB6_TEID=0x66
 RATED_TEID=0x55
 STEERED_TEID=0x44
+IPIP_TEID=0x33
+UDP_TUNNEL_TEID=0x22
 
 cleanup() {
   status=$?
@@ -632,3 +637,115 @@ wait $SF_PID || true
 cat "$RUN/sf.out" | tee -a "$RUN/test.out"
 grep -q "saw [1-9]" "$RUN/sf.out" || { echo "FAIL: the service function saw nothing"; exit 1; }
 echo "PASS: traffic steering to an N6-LAN" | tee -a "$RUN/test.out"
+
+# N6 tunnelling (ADR 0009 step 2): sessions whose uplink FAR has an
+# Outer Header Creation IPv4 (IP-in-IP) or UDP/IPv4 (port 7777) to the DN
+# host, and whose downlink PDR removes it. The XDP program adds the outer
+# header and sends the packet to the DN host, which answers the inner
+# packet through the same tunnel; the N6 program removes the outer header
+# and the answer goes down to the gNB.
+PFCP_SESSION_BIND=127.0.0.6:0 PFCP_SESSION_N6_TUNNEL=10.201.0.2 \
+  "$B/pfcp-session" 127.0.0.2:8805 10.45.0.6 10.200.0.2 $IPIP_TEID \
+  > "$RUN/pfcp-session-ipip.out" 2>&1 &
+PFCP_SESSION_BIND=127.0.0.7:0 PFCP_SESSION_N6_TUNNEL=10.201.0.2:7777 \
+  "$B/pfcp-session" 127.0.0.2:8805 10.45.0.7 10.200.0.2 $UDP_TUNNEL_TEID \
+  > "$RUN/pfcp-session-udp.out" 2>&1 &
+for _ in $(seq 150); do
+  [ -s "$RUN/pfcp-session-ipip.out" ] && [ -s "$RUN/pfcp-session-udp.out" ] && break
+  sleep 0.1
+done
+IPIP_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-ipip.out")
+UDP_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-udp.out")
+echo "uplink TEIDs with N6 tunnels: IP-in-IP $IPIP_UL_TEID, UDP $UDP_UL_TEID"
+ip netns exec dn python3 - > "$RUN/n6-tunnels.out" 2>&1 <<'PY' &
+import select, socket, struct, time
+# The tunnels' far end: IP-in-IP (protocol 4) and UDP port 7777. Each
+# inner UDP datagram is answered, ports swapped, through its tunnel.
+ipip = socket.socket(socket.AF_INET, socket.SOCK_RAW, 4)
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp.bind(("10.201.0.2", 7777))
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+def answer(inner, how):
+    if len(inner) < 28 or inner[0] != 0x45 or inner[9] != 17:
+        return None
+    src, dst = inner[12:16], inner[16:20]
+    sport, dport = struct.unpack("!HH", inner[20:24])
+    payload = f"{how} ".encode() + inner[28:]
+    u = struct.pack("!HHHH", dport, sport, 8 + len(payload), 0) + payload
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(u), 0, 0, 64, 17, 0, dst, src)
+    return h[:10] + struct.pack("!H", csum(h)) + h[12:] + u
+seen = {"ipip": 0, "udp": 0}
+end = time.time() + 10
+while time.time() < end:
+    ready, _, _ = select.select([ipip, udp], [], [], 0.5)
+    for sock in ready:
+        data, frm = sock.recvfrom(4096)
+        if sock is ipip:
+            outer = (data[0] & 0x0f) * 4
+            reply = answer(data[outer:], "ipip")
+            if reply:
+                seen["ipip"] += 1
+                ipip.sendto(reply, (frm[0], 0))
+        else:
+            reply = answer(data, "udp")
+            if reply:
+                seen["udp"] += 1
+                udp.sendto(reply, frm)
+print(f"DN host answered {seen['ipip']} IP-in-IP and {seen['udp']} UDP tunnelled datagrams")
+PY
+DN_PID=$!
+ip netns exec ran python3 - "$IPIP_UL_TEID" "$IPIP_TEID" "$UDP_UL_TEID" "$UDP_TUNNEL_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, sys, time
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+def udp4(src, dst, sport, dport, payload):
+    u = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(u), 0, 0, 64, 17, 0,
+                    socket.inet_aton(src), socket.inet_aton(dst))
+    return h[:10] + struct.pack("!H", csum(h)) + h[12:] + u
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.200.0.2", 2152))
+s.settimeout(1)
+time.sleep(0.5)
+for how, ue, ul_teid, gnb_teid in (("ipip", "10.45.0.6", sys.argv[1], sys.argv[2]),
+                                   ("udp", "10.45.0.7", sys.argv[3], sys.argv[4])):
+    ul_teid, gnb_teid = int(ul_teid, 16), int(gnb_teid, 16)
+    got = None
+    for attempt in range(5):
+        inner = udp4(ue, "10.204.0.1", 7000, 9000, b"corus")
+        s.sendto(struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner), ul_teid, 0, 0, 0x85)
+                 + bytes([1, 0x10, 1, 0]) + inner, ("10.200.0.1", 2152))
+        end = time.time() + 1
+        while got is None and time.time() < end:
+            try:
+                data, frm = s.recvfrom(4096)
+            except socket.timeout:
+                break
+            flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+            if mtype != 0xff or teid != gnb_teid:
+                continue
+            off = 12 if flags & 0x07 else 8
+            while flags & 0x04 and data[off - 1]:
+                off += data[off] * 4
+            ip = data[off:]
+            if len(ip) > 28 and ip[9] == 17 and ip[28:].startswith(f"{how} corus".encode()):
+                got = ip
+        if got:
+            break
+        print(f"no {how} tunnel answer for attempt {attempt + 1}")
+    assert got is not None, f"the DN host's answer through the {how} tunnel did not reach the gNB"
+    assert got[12:16] == socket.inet_aton("10.204.0.1") and struct.unpack("!HH", got[20:24]) == (9000, 7000)
+    print(f"PASS: through an N6 {how} tunnel to the DN host and back to the gNB")
+PY
+wait $DN_PID || true
+tee -a "$RUN/test.out" < "$RUN/n6-tunnels.out"
+grep -q "answered [1-9][0-9]* IP-in-IP and [1-9]" "$RUN/n6-tunnels.out" \
+  || { echo "FAIL: the DN host did not get both tunnels' datagrams"; exit 1; }
+echo "PASS: N6 tunnelling, IP-in-IP and UDP" | tee -a "$RUN/test.out"

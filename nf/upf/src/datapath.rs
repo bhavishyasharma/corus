@@ -83,6 +83,10 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     fn set_packet_rates(&self, session: u32, rates: Option<PacketRates>) -> anyhow::Result<()>;
     /// The session's packet rate windows as they stand, with their counts.
     fn packet_rates(&self, session: u32) -> Option<PacketRates>;
+    /// An N6 tunnel (N6 tunnelling, TS 29.244 §8.2.56 NOTE 5) at `index`,
+    /// for uplink flows' [`corus_upf_common::ROUTE_N6_TUNNEL`]; packets
+    /// from its endpoint lose their outer header on N6.
+    fn set_n6_tunnel(&self, index: u32, tunnel: corus_pfcp::ies::N6Tunnel) -> anyhow::Result<()>;
     /// The clock the windows' times are on (the programs' CLOCK_MONOTONIC),
     /// in nanoseconds.
     fn clock_ns(&self) -> u64 {
@@ -119,6 +123,8 @@ pub struct Memory {
     pub forwarded: Mutex<Vec<Vec<u8>>>,
     /// Packet rate limits by session index.
     pub packet_rates: Mutex<HashMap<u32, PacketRates>>,
+    /// N6 tunnels by index.
+    pub n6_tunnels: Mutex<HashMap<u32, corus_pfcp::ies::N6Tunnel>>,
     events_tx: mpsc::UnboundedSender<Event>,
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
 }
@@ -141,6 +147,7 @@ impl Default for Memory {
             end_markers: Mutex::default(),
             forwarded: Mutex::default(),
             packet_rates: Mutex::default(),
+            n6_tunnels: Mutex::default(),
             events_tx,
             events: Mutex::new(Some(events)),
         }
@@ -333,6 +340,14 @@ impl Datapath for Memory {
 
     fn untrack_usage(&self, key: FlowPolicerKey) {
         self.usage.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+
+    fn set_n6_tunnel(&self, index: u32, tunnel: corus_pfcp::ies::N6Tunnel) -> anyhow::Result<()> {
+        self.n6_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(index, tunnel);
+        Ok(())
     }
 
     fn set_packet_rates(&self, session: u32, rates: Option<PacketRates>) -> anyhow::Result<()> {

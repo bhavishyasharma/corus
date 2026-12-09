@@ -27,6 +27,8 @@
 //! `path <peer> trigger <QoS Report Trigger> avg <ms> min <ms> max <ms>`.
 //! With PFCP_SESSION_STEER (a Forwarding Policy Identifier), UDP to
 //! 10.201.0.2 port 6000 is steered by that policy (traffic steering).
+//! With PFCP_SESSION_N6_TUNNEL (`<IPv4>` for IP-in-IP, `<IPv4>:<port>`
+//! for UDP), the session's traffic goes through that N6 tunnel.
 
 use std::time::Duration;
 
@@ -183,6 +185,20 @@ async fn main() -> anyhow::Result<()> {
     if !path_qos.is_empty() {
         n4.monitor_paths(&path_qos).await?;
     }
+    // PFCP_SESSION_N6_TUNNEL: N6 tunnelling, IP-in-IP or UDP.
+    let n6_tunnel = match std::env::var("PFCP_SESSION_N6_TUNNEL") {
+        Ok(t) => Some(match t.parse::<std::net::SocketAddrV4>() {
+            Ok(a) => corus_pfcp::ies::N6Tunnel {
+                address: *a.ip(),
+                port: Some(a.port()),
+            },
+            Err(_) => corus_pfcp::ies::N6Tunnel {
+                address: t.parse()?,
+                port: None,
+            },
+        }),
+        Err(_) => None,
+    };
     let rules = session::Rules {
         qos,
         ue_ipv6,
@@ -191,6 +207,7 @@ async fn main() -> anyhow::Result<()> {
         ppi,
         packet_rate,
         qos_monitoring,
+        n6_tunnel,
         ..Default::default()
     };
     let established = session::establish(&n4, 1, Some(ue.parse()?), "internet", rules).await?;

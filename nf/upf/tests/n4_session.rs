@@ -2135,7 +2135,7 @@ async fn traffic_steering() {
             .lock()
             .unwrap()
             .iter()
-            .map(|(k, v)| (v.route, v.steer, u16::from_be(k.port)))
+            .map(|(k, v)| (v.route, v.index, u16::from_be(k.port)))
             .collect();
         r.sort();
         r
@@ -2165,4 +2165,120 @@ async fn traffic_steering() {
     let response = smf.modify(seid, vec![update("nonesuch")]).await;
     assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
     assert_eq!(routes(), vec![(ROUTE_STEER, 0, 0), (ROUTE_STEER, 1, 5000)], "unchanged");
+}
+
+/// N6 tunnelling (TS 29.244 §8.2.56 NOTE 5, TS 23.501 §5.6.7): a FAR to
+/// the core with an IP-in-IP or UDP/IPv4 Outer Header Creation sends its
+/// PDR's uplink flow through that tunnel (the datapath's N6 tunnel, by
+/// index; one per endpoint, shared); a downlink PDR with Outer Header
+/// Removal IPv4 or UDP/IPv4 is accepted; one over IPv6 is a rule failure.
+#[tokio::test]
+async fn n6_tunnelling() {
+    use corus_pfcp::ies::N6Tunnel;
+    use corus_upf_common::ROUTE_N6_TUNNEL;
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let ipip = N6Tunnel {
+        address: Ipv4Addr::new(10, 201, 0, 2),
+        port: None,
+    };
+    let udp = N6Tunnel {
+        address: Ipv4Addr::new(10, 201, 0, 2),
+        port: Some(7777),
+    };
+    let tunnel_far = |id: u32, t: N6Tunnel| {
+        Ie::grouped(
+            t::CREATE_FAR,
+            vec![
+                ies::far_id(id),
+                ies::apply_action(ies::apply_action::FORW),
+                Ie::grouped(
+                    t::FORWARDING_PARAMETERS,
+                    vec![ies::destination_interface(interface::CORE), t.to_ie()],
+                ),
+            ],
+        )
+    };
+    let from_tunnel = Ie::grouped(
+        t::CREATE_PDR,
+        [
+            downlink_pdr(UE, None).children().to_vec(),
+            vec![ies::outer_header_removal(ies::outer_header_removal::IPV4)],
+        ]
+        .concat(),
+    );
+    let established = smf
+        .establish_with(
+            0x61,
+            vec![
+                tunnel_pdr(5, interface::ACCESS, 1, 2, None),
+                tunnel_far(2, ipip),
+                tunnel_pdr(
+                    3,
+                    interface::ACCESS,
+                    1,
+                    3,
+                    Some("permit out 17 from any 5000 to assigned"),
+                ),
+                tunnel_far(3, udp),
+                from_tunnel,
+                forwarding_far(),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let routes = || {
+        let mut r: Vec<(u8, u32, u16)> = memory
+            .ul_flows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (v.route, v.index, u16::from_be(k.port)))
+            .collect();
+        r.sort();
+        r
+    };
+    let tunnels = |m: &corus_upf::datapath::Memory| {
+        let mut t: Vec<(u32, N6Tunnel)> = m.n6_tunnels.lock().unwrap().iter().map(|(i, t)| (*i, *t)).collect();
+        t.sort_by_key(|(i, _)| *i);
+        t.into_iter().map(|(_, t)| t).collect::<Vec<_>>()
+    };
+    let all = tunnels(&memory);
+    assert_eq!(all.len(), 2);
+    let index = |t: N6Tunnel| all.iter().position(|x| *x == t).unwrap() as u32;
+    let mut want = vec![(ROUTE_N6_TUNNEL, index(ipip), 0), (ROUTE_N6_TUNNEL, index(udp), 5000)];
+    want.sort();
+    assert_eq!(routes(), want);
+
+    // Port 5000's flow moves to the IP-in-IP tunnel: no new one.
+    let update = Ie::grouped(
+        t::UPDATE_FAR,
+        vec![
+            ies::far_id(3),
+            Ie::grouped(t::UPDATE_FORWARDING_PARAMETERS, vec![ipip.to_ie()]),
+        ],
+    );
+    let response = smf.modify(seid, vec![update]).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert_eq!(tunnels(&memory).len(), 2);
+    want = vec![(ROUTE_N6_TUNNEL, index(ipip), 0), (ROUTE_N6_TUNNEL, index(ipip), 5000)];
+    want.sort();
+    assert_eq!(routes(), want);
+
+    // Over IPv6: not supported.
+    let v6 = Ie::grouped(
+        t::UPDATE_FAR,
+        vec![
+            ies::far_id(3),
+            Ie::grouped(
+                t::UPDATE_FORWARDING_PARAMETERS,
+                vec![Ie::new(t::OUTER_HEADER_CREATION, [vec![0x20, 0], vec![0; 16]].concat())],
+            ),
+        ],
+    );
+    let response = smf.modify(seid, vec![v6]).await;
+    assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
+    assert_eq!(routes(), want, "unchanged");
 }

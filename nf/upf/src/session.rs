@@ -43,8 +43,8 @@ mod monitoring;
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
-    FlowValue, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_STEER,
-    ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
+    FlowValue, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_N6_TUNNEL,
+    ROUTE_STEER, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
 };
 use monitoring::Srr;
 
@@ -188,6 +188,9 @@ struct Far {
     /// The Forwarding Policy Identifier of its forwarding parameters
     /// (traffic steering, §5.4.8).
     forwarding_policy: Option<String>,
+    /// An N6 tunnel its Outer Header Creation asks for (IP-in-IP or
+    /// UDP/IPv4, §8.2.56 NOTE 5), instead of a GTP-U one.
+    n6_tunnel: Option<ies::N6Tunnel>,
 }
 
 impl Far {
@@ -286,6 +289,10 @@ fn check_headers(session: &Session, ipv6: bool) -> Result<(), Reject> {
                 interface::ACCESS | interface::CORE | interface::CP_FUNCTION,
                 Some(ohr::GTPU_UDP_IPV4 | ohr::GTPU_UDP_IPV6 | ohr::GTPU_UDP_IP),
             ) if pdr.teid.is_some() => {}
+            // From an N6 tunnel's endpoint: the N6 program removes the
+            // outer header of what comes from the endpoints of the FARs'
+            // N6 tunnels.
+            (interface::CORE, Some(ohr::UDP_IPV4 | ohr::IPV4)) if pdr.teid.is_none() => {}
             (interface::ACCESS, None) if to_core && pdr.teid.is_some() && tunnel.is_none() => {
                 tracing::warn!(
                     pdr = id,
@@ -665,6 +672,8 @@ pub struct Sessions {
     pfds: Mutex<HashMap<String, Vec<FlowDescription>>>,
     /// The index of each Forwarding Policy, by its identifier.
     forwarding_policies: HashMap<String, u32>,
+    /// The index of each N6 tunnel FARs have asked for.
+    n6_tunnels: Mutex<HashMap<ies::N6Tunnel, u32>>,
 }
 
 impl Sessions {
@@ -686,6 +695,7 @@ impl Sessions {
             ue_prefixes: Mutex::default(),
             pfds: Mutex::default(),
             forwarding_policies: HashMap::new(),
+            n6_tunnels: Mutex::default(),
         }
     }
 
@@ -779,15 +789,55 @@ impl Sessions {
         !self.forwarding_policies.is_empty()
     }
 
-    /// A FAR naming a Forwarding Policy this UPF does not have: rule
-    /// creation/modification failure.
-    fn check_forwarding_policies(&self, session: &Session) -> Result<(), Reject> {
+    /// Where a forwarding FAR sends uplink packets on N6 other than by
+    /// routing: its Forwarding Policy's N6-LAN ([`ROUTE_STEER`]) or its N6
+    /// tunnel ([`ROUTE_N6_TUNNEL`]), with the target's index.
+    fn n6_target(&self, far: &Far) -> Option<(u8, u32)> {
+        if far.action & apply_action::FORW == 0 {
+            return None;
+        }
+        if let Some(i) = far
+            .forwarding_policy
+            .as_ref()
+            .and_then(|p| self.forwarding_policies.get(p))
+        {
+            return Some((ROUTE_STEER, *i));
+        }
+        let tunnels = self.n6_tunnels.lock().unwrap_or_else(|e| e.into_inner());
+        far.n6_tunnel
+            .and_then(|t| tunnels.get(&t))
+            .map(|i| (ROUTE_N6_TUNNEL, *i))
+    }
+
+    /// The FARs' targets on N6: a FAR naming a Forwarding Policy this UPF
+    /// does not have, or an N6 tunnel it has no room for, is a rule
+    /// creation/modification failure. N6 tunnels are given their index
+    /// (and the datapath their endpoint) the first time a FAR asks for
+    /// them, and keep it: a deployment has few.
+    fn check_far_targets(&self, session: &Session) -> Result<(), Reject> {
         for (id, far) in &session.fars {
             if let Some(p) = &far.forwarding_policy
                 && !self.forwarding_policies.contains_key(p)
             {
                 tracing::warn!(policy = %p, far = id, "no such Forwarding Policy");
                 return Err(Reject::failed(RULE_FAR, *id));
+            }
+            if let Some(tunnel) = far.n6_tunnel {
+                let mut tunnels = self.n6_tunnels.lock().unwrap_or_else(|e| e.into_inner());
+                if tunnels.contains_key(&tunnel) {
+                    continue;
+                }
+                let index = tunnels.len() as u32;
+                if index >= corus_upf_common::N6_TUNNELS {
+                    tracing::warn!(far = id, endpoint = %tunnel.address, "no room for another N6 tunnel");
+                    return Err(Reject::failed(RULE_FAR, *id));
+                }
+                if let Err(e) = self.datapath.set_n6_tunnel(index, tunnel) {
+                    tracing::warn!(far = id, error = %e, "setting up an N6 tunnel failed");
+                    return Err(Reject::failed(RULE_FAR, *id));
+                }
+                tracing::info!(endpoint = %tunnel.address, port = ?tunnel.port, index, "N6 tunnel");
+                tunnels.insert(tunnel, index);
             }
         }
         Ok(())
@@ -1077,7 +1127,7 @@ impl Sessions {
                 let (id, far) = parse_far(ie)?;
                 session.fars.insert(id, far);
             }
-            self.check_forwarding_policies(&session)?;
+            self.check_far_targets(&session)?;
             for ie in request.all(t::CREATE_URR) {
                 let (id, urr) = parse_urr(ie)?;
                 session.urrs.insert(id, urr);
@@ -1421,8 +1471,14 @@ impl Sessions {
                 {
                     far.destination = Some(d & 0x0f);
                 }
-                if let Some(ohc) = parameters.child(t::OUTER_HEADER_CREATION) {
+                if let Some(ohc) = parameters.child(t::OUTER_HEADER_CREATION)
+                    && let (_, Some(n6)) = read_ohc(ohc, id)?
+                {
+                    far.n6_tunnel = Some(n6);
+                    far.outer_header = None;
+                } else if let Some(ohc) = parameters.child(t::OUTER_HEADER_CREATION) {
                     let new = OuterHeaderCreation::from_ie(ohc)?;
+                    far.n6_tunnel = None;
                     let sndem = parameters
                         .child(t::PFCPSMREQ_FLAGS)
                         .and_then(|f| f.octets())
@@ -1435,7 +1491,7 @@ impl Sessions {
                 }
             }
         }
-        self.check_forwarding_policies(session)?;
+        self.check_far_targets(session)?;
         // QERs: a new Session-AMBR (TS 23.502 §4.3.3.2), QoS flows added
         // and removed.
         for ie in request.all(t::CREATE_QER) {
@@ -2768,13 +2824,10 @@ impl Sessions {
                 // Where an uplink flow's packets go: out to N6 here, or on
                 // in the TEID's tunnel (to a remote PSA).
                 let far = pdr.far_id.and_then(|f| session.fars.get(&f));
-                let steer = far
-                    .and_then(|f| f.forwarding_policy.as_ref())
-                    .and_then(|p| self.forwarding_policies.get(p))
-                    .copied();
+                let target = far.and_then(|f| self.n6_target(f));
                 let route = match far {
                     Some(f) if uplink && to_cp(f) => ROUTE_CP,
-                    Some(f) if uplink && f.action & apply_action::FORW != 0 && steer.is_some() => ROUTE_STEER,
+                    Some(_) if uplink && target.is_some() => target.map_or(ROUTE_DEFAULT, |t| t.0),
                     Some(f) if uplink && f.action & apply_action::FORW != 0 && f.outer_header.is_some() => ROUTE_TUNNEL,
                     Some(f) if uplink && f.action & apply_action::FORW != 0 => ROUTE_LOCAL,
                     _ => ROUTE_DEFAULT,
@@ -2803,7 +2856,7 @@ impl Sessions {
                         rqi,
                         ppi,
                         precedence: pdr.precedence,
-                        steer: steer.unwrap_or(0),
+                        index: target.map_or(0, |t| t.1),
                     };
                     let e = keys.entry(key).or_insert(value);
                     if pdr.precedence < e.precedence {
@@ -2835,21 +2888,19 @@ impl Sessions {
                     );
                 }
             }
-            // The default uplink PDR steered by a Forwarding Policy: a flow
-            // matching anything, which SDF flows win by precedence.
+            // The default uplink PDR steered by a Forwarding Policy or
+            // through an N6 tunnel: a flow matching anything, which SDF
+            // flows win by precedence.
             for pdr in session
                 .pdrs
                 .values()
                 .filter(|p| p.source_interface == interface::ACCESS && !is_flow(p))
             {
-                let steer = pdr
+                let target = pdr
                     .far_id
                     .and_then(|f| session.fars.get(&f))
-                    .filter(|f| f.action & apply_action::FORW != 0)
-                    .and_then(|f| f.forwarding_policy.as_ref())
-                    .and_then(|p| self.forwarding_policies.get(p))
-                    .copied();
-                if let Some(steer) = steer {
+                    .and_then(|f| self.n6_target(f));
+                if let Some((route, target)) = target {
                     let key = FlowKey {
                         session: index,
                         remote: [0; 16],
@@ -2858,9 +2909,9 @@ impl Sessions {
                         _pad: 0,
                     };
                     let value = FlowValue {
-                        route: ROUTE_STEER,
+                        route,
                         precedence: pdr.precedence,
-                        steer,
+                        index: target,
                         ..Default::default()
                     };
                     let e = ul_keys.entry(key).or_insert(value);
@@ -3140,10 +3191,10 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
         .and_then(|d| d.octets())
         .and_then(|o| o.first())
         .map(|d| d & 0x0f);
-    let outer_header = parameters
-        .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
-        .map(OuterHeaderCreation::from_ie)
-        .transpose()?;
+    let (outer_header, n6_tunnel) = match parameters.and_then(|p| p.child(t::OUTER_HEADER_CREATION)) {
+        Some(ohc) => read_ohc(ohc, id)?,
+        None => (None, None),
+    };
     let tos = parameters
         .and_then(|p| p.child(t::TRANSPORT_LEVEL_MARKING))
         .map(read_tos)
@@ -3166,8 +3217,22 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
                 .and_then(|p| p.child(t::FORWARDING_POLICY))
                 .map(ies::read_forwarding_policy)
                 .transpose()?,
+            n6_tunnel,
         },
     ))
+}
+
+/// An Outer Header Creation: GTP-U, or an N6 tunnel. One the UPF cannot
+/// create fails FAR `id`.
+fn read_ohc(ohc: &Ie, id: u32) -> Result<(Option<OuterHeaderCreation>, Option<ies::N6Tunnel>), Reject> {
+    match ies::N6Tunnel::from_ie(ohc) {
+        Ok(Some(n6)) => Ok((None, Some(n6))),
+        Ok(None) => Ok((Some(OuterHeaderCreation::from_ie(ohc)?), None)),
+        Err(e) => {
+            tracing::warn!(far = id, error = %e, "outer header creation not supported");
+            Err(Reject::failed(RULE_FAR, id))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3184,6 +3249,7 @@ mod tests {
             network_instance: None,
             interface_type,
             forwarding_policy: None,
+            n6_tunnel: None,
         };
         use ies::path_interface::{N3, N9};
         assert_eq!(far(Some(11), Some(ies::interface::CORE)).path_interface(), N3);
