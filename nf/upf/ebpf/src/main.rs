@@ -896,15 +896,30 @@ fn ethernet_uplink(
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
+    // Learning is a subprogram of its own: inlined, it overflows this
+    // program's stack.
+    let _ = learn(ctx, rule.session, ifindex);
+    count(COUNTER_UPLINK);
+    add_usage(rule.session, counted_qfi, octets, true);
+    Ok(unsafe { bpf_redirect(ifindex, 0) } as u32)
+}
+
+/// Reports an Ethernet session's uplink frame's source MAC address (on
+/// the data network whose interface is `network`) to userspace to learn,
+/// unless it is the session's in `MACS`, and with the IP address its ARP
+/// or Neighbour Discovery message gives, if any. The frame is at the
+/// start of the packet.
+#[inline(never)]
+fn learn(ctx: &XdpContext, session: u32, network: u32) -> Result<(), ()> {
+    let source: [u8; 6] = unsafe { ptr::read_unaligned(at::<[u8; 6]>(ctx, 6)?) };
     let key = MacKey {
-        network: ifindex,
+        network,
         vlan: vlan(ctx)?,
         mac: source,
     };
     // The IP address behind it, from ARP and Neighbour Discovery (for
     // proxying), every time: they are few. Where it is, and its family;
-    // the record ([`Learned`]) is filled in the ring buffer itself, as
-    // this program's stack is nearly full.
+    // the record ([`Learned`]) is filled in the ring buffer itself.
     let l2 = l2_len(ctx)?;
     let (family, from) = match be16(ctx, l2 - 2)? {
         ETH_P_ARP => (4u8, l2 + 14),
@@ -927,13 +942,13 @@ fn ethernet_uplink(
         }
         _ => (0, 0),
     };
-    if (family != 0 || unsafe { MACS.get(&key) }.copied() != Some(rule.session))
+    if (family != 0 || unsafe { MACS.get(&key) }.copied() != Some(session))
         && let Some(mut entry) = LEARNED.reserve::<[u8; LEARNED_RECORD]>(0)
     {
         let record = entry.as_mut_ptr() as *mut u8;
         unsafe {
             ptr::write_bytes(record, 0, LEARNED_RECORD);
-            ptr::write_unaligned(record as *mut u32, rule.session);
+            ptr::write_unaligned(record as *mut u32, session);
             ptr::write_unaligned(record.add(4) as *mut MacKey, key);
             ptr::write_unaligned(record.add(16), family);
         }
@@ -956,9 +971,7 @@ fn ethernet_uplink(
             entry.discard(0);
         }
     }
-    count(COUNTER_UPLINK);
-    add_usage(rule.session, counted_qfi, octets, true);
-    Ok(unsafe { bpf_redirect(ifindex, 0) } as u32)
+    Ok(())
 }
 
 /// On an Ethernet data network's interface (ADR 0010): a unicast frame to
