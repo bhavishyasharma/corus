@@ -170,7 +170,16 @@ item when it lands, with the commit.
     Removal on N6.
   - [x] Traffic redirection (TREU) to an IPv4 address.
   - [ ] IPv6, AFSFC metadata, Header Enrichment.
-- [ ] **F8** Ethernet and Unstructured PDU sessions.
+- [ ] **F8** Ethernet and Unstructured PDU sessions: design in ADR 0010,
+  built in steps:
+  - [ ] Session types: SMF accepts Ethernet and Unstructured, N4 PDN Type.
+  - [ ] Ethernet unicast datapath: MAC learning, N6 as a layer-2
+    interface.
+  - [ ] Broadcast and multicast flooding, ARP and Neighbour Discovery
+    proxying.
+  - [ ] MAC address reporting (MACAR), Ethernet Context Information.
+  - [ ] Ethernet Packet Filters.
+  - [ ] Unstructured sessions over UDP/IPv6 N6 tunnels.
 - [ ] **F9** Framed Routing.
 - [ ] **F10** Node Report (user plane path failure), Session Set
   Modification, load and overload control.
