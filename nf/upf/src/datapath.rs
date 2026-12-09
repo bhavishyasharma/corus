@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use corus_upf_common::{
-    ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, PacketRates, Policer, UplinkRule, Usage,
+    ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, MacKey, PacketRates, Policer, UplinkRule, Usage,
 };
 use tokio::sync::mpsc;
 
@@ -31,6 +31,9 @@ pub enum Event {
         fields: corus_gtpu::QosMonitoring,
         received: u64,
     },
+    /// An Ethernet PDU session's uplink frame came from a MAC address that
+    /// is not the session's (ADR 0010): userspace learns it.
+    Learned { session: u32, key: MacKey },
 }
 
 /// Forwarding rules, keyed as the eBPF maps key them (see corus-upf-common).
@@ -90,6 +93,12 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// A redirect address (traffic redirection, TS 29.244 §5.4.7) at
     /// `index`, for uplink flows' [`corus_upf_common::ROUTE_REDIRECT`].
     fn set_redirect(&self, index: u32, address: std::net::Ipv4Addr) -> anyhow::Result<()>;
+    /// An Ethernet PDU session's downlink rule (ADR 0010), by its index;
+    /// `None` removes it.
+    fn set_ethernet_downlink(&self, session: u32, rule: Option<DownlinkRule>) -> anyhow::Result<()>;
+    /// A MAC address behind an Ethernet PDU session's UE: frames to it go
+    /// to the session `session`; `None` forgets it.
+    fn set_mac(&self, key: MacKey, session: Option<u32>) -> anyhow::Result<()>;
     /// The clock the windows' times are on (the programs' CLOCK_MONOTONIC),
     /// in nanoseconds.
     fn clock_ns(&self) -> u64 {
@@ -130,6 +139,10 @@ pub struct Memory {
     pub n6_tunnels: Mutex<HashMap<u32, corus_pfcp::ies::N6Tunnel>>,
     /// Redirect addresses by index.
     pub redirects: Mutex<HashMap<u32, std::net::Ipv4Addr>>,
+    /// Ethernet PDU sessions' downlink rules by session index.
+    pub ethernet_downlink: Mutex<HashMap<u32, DownlinkRule>>,
+    /// Learned MAC addresses, to their sessions.
+    pub macs: Mutex<HashMap<MacKey, u32>>,
     events_tx: mpsc::UnboundedSender<Event>,
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
 }
@@ -154,6 +167,8 @@ impl Default for Memory {
             packet_rates: Mutex::default(),
             n6_tunnels: Mutex::default(),
             redirects: Mutex::default(),
+            ethernet_downlink: Mutex::default(),
+            macs: Mutex::default(),
             events_tx,
             events: Mutex::new(Some(events)),
         }
@@ -277,6 +292,16 @@ impl Memory {
         });
     }
 
+    /// What the XDP program does with an Ethernet PDU session's uplink
+    /// frame from `key`'s address: report it to learn, unless it is the
+    /// session's already. For tests.
+    pub fn uplink_frame(&self, session: u32, key: MacKey) {
+        let known = self.macs.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&session);
+        if !known {
+            let _ = self.events_tx.send(Event::Learned { session, key });
+        }
+    }
+
     /// What the XDP program does with a downlink packet for `ue_ipv4`, as
     /// far as buffering goes: for an `ACTION_BUFFER` rule, hand it to
     /// userspace. For tests.
@@ -361,6 +386,24 @@ impl Datapath for Memory {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(index, address);
+        Ok(())
+    }
+
+    fn set_ethernet_downlink(&self, session: u32, rule: Option<DownlinkRule>) -> anyhow::Result<()> {
+        let mut rules = self.ethernet_downlink.lock().unwrap_or_else(|e| e.into_inner());
+        match rule {
+            Some(r) => rules.insert(session, r),
+            None => rules.remove(&session),
+        };
+        Ok(())
+    }
+
+    fn set_mac(&self, key: MacKey, session: Option<u32>) -> anyhow::Result<()> {
+        let mut macs = self.macs.lock().unwrap_or_else(|e| e.into_inner());
+        match session {
+            Some(s) => macs.insert(key, s),
+            None => macs.remove(&key),
+        };
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 # ADR 0010: Ethernet and Unstructured PDU sessions
 
-- Status: accepted (step 1 built)
+- Status: accepted (steps 1 and 2 built)
 - Date: 2026-12-09
 
 ## Context
@@ -80,29 +80,36 @@ Build Ethernet first, then Unstructured. Build it in these steps:
      Until step 2 is built, that is every such session.
 2. **Ethernet unicast datapath.**
    - Configuration: an Ethernet data network is an `EP_N6`, as in ADR
-     0004 / D7, with vendor data `n6-ethernet: true`. Its interface (or a
-     VLAN interface on top of it) carries the data network's frames as
-     they are. It is put in promiscuous mode, because downlink frames are
-     addressed to UE-side MAC addresses, not to the interface's own.
-   - Uplink: `UplinkRule` gets a flag for Ethernet sessions and the data
-     network's interface. After removing GTP-U, XDP checks that the
-     frame's source MAC is in `MACS`. If so, it redirects the frame, as
-     it is, out of the data network's interface (`bpf_redirect`). If not,
-     it reports the address to userspace (ring buffer) and passes the
-     frame to userspace, which learns the address and sends the frame on.
-     Learning is limited to a configured number of addresses per session
-     (TS 23.501 §5.6.10.2 lets the UPF bound this). The SDF-based uplink
-     routes of ADR 0009 do not apply to Ethernet sessions.
-   - Downlink: the N6 XDP program is also attached to each Ethernet data
-     network's interface. On it, the key is (data network, VLAN ID,
-     destination MAC) in `MACS`. A hit gives the session's index. The
-     program then encapsulates the frame in GTP-U with the session's
-     `DownlinkRule`, just as it does an IP packet. A frame for an unknown
-     unicast address is dropped.
+     0004 / D7, that vendor data lists the Network Instances of as
+     `n6-ethernet-networks` (as `n6-network-instances` does for IP data
+     networks). Its interface (or a VLAN interface on top of it) carries
+     the data network's frames as they are. It should be in promiscuous
+     mode, because downlink frames are addressed to UE-side MAC
+     addresses, not to the interface's own; the UPF warns if it is not.
+     Without `unsafe`, the UPF does not set the mode itself.
+   - Uplink: `UplinkRule.ethernet` (the old padding) gives the data
+     network's index in `ETHERNET_NETWORKS`, which holds its ifindex.
+     After removing all the outer headers, XDP redirects the frame, as it
+     is, out of that interface (`bpf_redirect`). If the frame's source MAC
+     is not the session's in `MACS`, XDP also reports it to userspace
+     (the `LEARNED` ring buffer). The frame is not held: the first frame
+     from a new address (often an ARP request) is not lost. Userspace
+     learns up to 64 addresses per session (TS 23.501 §5.6.10.2 lets the
+     UPF bound this). An address that turns up behind another UE moves to
+     it. The SDF-based uplink routes of ADR 0009 do not apply to Ethernet
+     sessions.
+   - Downlink: a new program, `upf_n6_ethernet`, is attached to each
+     Ethernet data network's interface. It looks up (interface, VLAN ID,
+     destination MAC) in `MACS`. A hit gives the session's index, and
+     `ETHERNET_DOWNLINK` gives its `DownlinkRule`. The program then
+     encapsulates the whole frame in GTP-U, as it does an IP packet. It
+     passes group addresses (for step 3) and unknown unicast addresses to
+     the kernel, which drops a frame that is not for this host.
    - Usage counting, the session AMBR, gating and buffering work as they
-     do for IP sessions, by the session's index.
-   - The UP feature flag for Ethernet support (§8.2.25) is advertised from
-     here.
+     do for IP sessions, by the session's index. Buffered frames are held
+     and sent on whole.
+   - This step announces no UP feature flag. Any flag for an Ethernet
+     procedure (§8.2.25) is announced with the step that builds it.
 3. **Broadcast, multicast and proxying.**
    - XDP passes broadcast and multicast frames on an Ethernet data
      network's interface to the kernel. Userspace reads them from a packet

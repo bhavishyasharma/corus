@@ -23,10 +23,11 @@ use tokio::sync::mpsc;
 
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
-    CONFIG_REDIRECTING, COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, FLOW_MAP, FLOW_POLICER_MAP, FlowKey,
-    FlowPolicerKey, FlowValue, GTPU_PORT, N3_PROGRAM, N6_ENDPOINT_MAP, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS,
-    N6Endpoint, N6Tunnel, PACKET_RATE_MAP, POLICER_MAP, PacketRates, Policer, REDIRECT_MAP, REDIRECTS, STEER_MAP,
-    STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    CONFIG_REDIRECTING, COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, ETHERNET_DOWNLINK_MAP, ETHERNET_MAP,
+    ETHERNET_NETWORKS, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_MAP,
+    LEARNED_RECORD, MAC_MAP, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP, N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP,
+    N6_TUNNELS, N6Endpoint, N6Tunnel, PACKET_RATE_MAP, POLICER_MAP, PacketRates, Policer, REDIRECT_MAP, REDIRECTS,
+    STEER_MAP, STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -75,6 +76,10 @@ pub struct Ebpf {
     n6_endpoints: Mutex<HashMap<MapData, [u8; N6Endpoint::SIZE], u32>>,
     /// N6 tunnels by index, for their next hops to be resolved.
     n6_tunnels: Arc<Mutex<StdHashMap<u32, corus_pfcp::ies::N6Tunnel>>>,
+    /// Ethernet PDU sessions' downlink rules, by session (ADR 0010).
+    ethernet_downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
+    /// MAC addresses behind Ethernet PDU sessions' UEs.
+    macs: Mutex<HashMap<MapData, [u8; MacKey::SIZE], u32>>,
 }
 
 impl std::fmt::Debug for Ebpf {
@@ -85,17 +90,28 @@ impl std::fmt::Debug for Ebpf {
 
 impl Ebpf {
     /// Load the object and attach `upf_n3` to `n3` (whose address is
-    /// `n3_address`) and `upf_n6` to each N6 interface and each Forwarding
-    /// Policy's (`policies`: its interface and next hop, by index).
+    /// `n3_address`), `upf_n6` to each N6 interface and each Forwarding
+    /// Policy's (`policies`: its interface and next hop, by index), and
+    /// `upf_n6_ethernet` to each Ethernet data network's (`ethernet`, by
+    /// index from 1, ADR 0010).
     pub fn load(
         object: &Path,
         n3: &str,
         n3_address: Ipv4Addr,
         n3_address6: Option<std::net::Ipv6Addr>,
         n4_address: Option<Ipv4Addr>,
-        (n6_interfaces, policies): (&[String], &[(String, Ipv4Addr)]),
+        (n6_interfaces, policies, ethernet): (&[String], &[(String, Ipv4Addr)], &[String]),
         skb_mode: bool,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            ethernet.len() < ETHERNET_NETWORKS as usize,
+            "at most {} Ethernet data networks",
+            ETHERNET_NETWORKS - 1
+        );
+        anyhow::ensure!(
+            ethernet.iter().all(|e| e != n3 && !n6_interfaces.contains(e)),
+            "an Ethernet data network's interface must be its own"
+        );
         anyhow::ensure!(
             policies.len() <= STEERS as usize,
             "at most {STEERS} Forwarding Policies"
@@ -124,7 +140,9 @@ impl Ebpf {
                 n6_all.push(i);
             }
         }
-        let attachments = std::iter::once((N3_PROGRAM, n3)).chain(n6_all.into_iter().map(|i| (N6_PROGRAM, i)));
+        let attachments = std::iter::once((N3_PROGRAM, n3))
+            .chain(n6_all.into_iter().map(|i| (N6_PROGRAM, i)))
+            .chain(ethernet.iter().map(|i| (N6_ETHERNET_PROGRAM, i.as_str())));
         for (name, interface) in attachments {
             let program: &mut Xdp = ebpf
                 .program_mut(name)
@@ -176,6 +194,30 @@ impl Ebpf {
         let ring = RingBuf::try_from(map(BUFFER_MAP)?)?;
         let (events_tx, events) = mpsc::unbounded_channel();
         spawn_buffered(ring, events_tx.clone());
+        // Ethernet data networks (ADR 0010): their interfaces by index, from
+        // 1; frames to UEs' MAC addresses are for them, so they listen to
+        // every address.
+        let mut ethernet_networks: Array<MapData, u32> = Array::try_from(map(ETHERNET_MAP)?)?;
+        for (i, interface) in ethernet.iter().enumerate() {
+            let ifindex: u32 = sysfs(interface, "ifindex")?
+                .trim()
+                .parse()
+                .with_context(|| format!("the Ethernet data network interface {interface}"))?;
+            ethernet_networks.set(i as u32 + 1, &ifindex, 0)?;
+            if sysfs(interface, "flags")
+                .ok()
+                .and_then(|f| u32::from_str_radix(f.trim().trim_start_matches("0x"), 16).ok())
+                .is_some_and(|f| f & 0x100 == 0)
+            {
+                tracing::warn!(
+                    interface,
+                    "an Ethernet data network's interface should be in promiscuous mode"
+                );
+            }
+        }
+        let ethernet_downlink = Arc::new(Mutex::new(HashMap::try_from(map(ETHERNET_DOWNLINK_MAP)?)?));
+        let macs = Mutex::new(HashMap::try_from(map(MAC_MAP)?)?);
+        spawn_learned(RingBuf::try_from(map(LEARNED_MAP)?)?, events_tx.clone());
         let n3 = Arc::new(N3Link {
             interface: n3.to_string(),
             ifindex: sysfs(n3, "ifindex")?.trim().parse()?,
@@ -195,6 +237,7 @@ impl Ebpf {
                 downlink: downlink.clone(),
                 downlink6: downlink6.clone(),
                 tunnels: tunnels.clone(),
+                ethernet_downlink: ethernet_downlink.clone(),
             },
             unresolved.clone(),
         );
@@ -264,8 +307,31 @@ impl Ebpf {
             relays,
             n6_endpoints,
             n6_tunnels,
+            ethernet_downlink,
+            macs,
         })
     }
+}
+
+/// Read the MAC addresses for userspace to learn from the program's ring
+/// buffer, every 10 ms, as [`spawn_buffered`] does.
+fn spawn_learned(mut ring: RingBuf<MapData>, tx: mpsc::UnboundedSender<Event>) {
+    std::thread::spawn(move || {
+        loop {
+            while let Some(item) = ring.next() {
+                let Some(record) = item.get(..LEARNED_RECORD) else {
+                    continue;
+                };
+                let session = u32::from_ne_bytes([record[0], record[1], record[2], record[3]]);
+                let key = MacKey::from_bytes(record[4..].try_into().expect("a MacKey"));
+                let _ = tx.send(Event::Learned { session, key });
+            }
+            if tx.is_closed() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
 }
 
 /// Read buffered downlink packets from the program's ring buffer, every
@@ -363,6 +429,30 @@ impl Datapath for Ebpf {
     fn remove_downlink6(&self, prefix: u64) -> anyhow::Result<()> {
         lock(&self.unresolved).remove(&RuleKey::Downlink6(prefix));
         let _ = lock(&self.downlink6).remove(&prefix);
+        Ok(())
+    }
+
+    fn set_ethernet_downlink(&self, session: u32, rule: Option<DownlinkRule>) -> anyhow::Result<()> {
+        match rule {
+            Some(rule) => {
+                let rule = self.with_next_hop(RuleKey::Ethernet(session), rule);
+                lock(&self.ethernet_downlink).insert(&session, &rule.to_bytes(), 0)?;
+            }
+            None => {
+                lock(&self.unresolved).remove(&RuleKey::Ethernet(session));
+                let _ = lock(&self.ethernet_downlink).remove(&session);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_mac(&self, key: MacKey, session: Option<u32>) -> anyhow::Result<()> {
+        match session {
+            Some(s) => lock(&self.macs).insert(&key.to_bytes(), &s, 0)?,
+            None => {
+                let _ = lock(&self.macs).remove(&key.to_bytes());
+            }
+        }
         Ok(())
     }
 
@@ -731,6 +821,7 @@ fn spawn_resolver(n3: Arc<N3Link>, maps: Maps, unresolved: Arc<Mutex<StdHashMap<
                             RuleKey::Downlink(k) => lock(&maps.downlink).insert(&k, &rule.to_bytes(), 0),
                             RuleKey::Downlink6(k) => lock(&maps.downlink6).insert(&k, &rule.to_bytes(), 0),
                             RuleKey::Tunnel(k) => lock(&maps.tunnels).insert(&k, &rule.to_bytes(), 0),
+                            RuleKey::Ethernet(k) => lock(&maps.ethernet_downlink).insert(&k, &rule.to_bytes(), 0),
                         };
                         if placed.is_ok() {
                             lock(&unresolved).remove(&key);
@@ -751,6 +842,8 @@ enum RuleKey {
     Downlink(u32),
     Downlink6(u64),
     Tunnel(u32),
+    /// An Ethernet PDU session's downlink rule, by session.
+    Ethernet(u32),
 }
 
 /// The maps of rules with next hops.
@@ -758,6 +851,7 @@ struct Maps {
     downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
     downlink6: Arc<Mutex<HashMap<MapData, u64, [u8; DownlinkRule::SIZE]>>>,
     tunnels: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
+    ethernet_downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
 }
 
 /// Prompt ARP or Neighbour Discovery for the next hop `hop` to `gnb` and

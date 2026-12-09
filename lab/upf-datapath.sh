@@ -35,7 +35,11 @@
 # the DN host through an IP-in-IP and a UDP tunnel; the host answers
 # through them, and the answers reach the gNB. Last, traffic redirection:
 # a session (UE 10.45.0.8) whose UDP to 10.201.0.99 port 8000 goes to the
-# DN host instead, whose answer reaches the gNB from 10.201.0.99.
+# DN host instead, whose answer reaches the gNB from 10.201.0.99. Then an
+# Ethernet PDU session (ADR 0010) on data network "lan": the UE's frame
+# (from its MAC address, an ICMP echo request inside) goes out of veth-lan
+# as it is; the host in lan answers to the UE's MAC address, which the UPF
+# learned, and the answer reaches the gNB as a whole frame.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -51,6 +55,7 @@ STEERED_TEID=0x44
 IPIP_TEID=0x33
 UDP_TUNNEL_TEID=0x22
 REDIRECTED_TEID=0x11
+ETHERNET_TEID=0x12
 
 cleanup() {
   status=$?
@@ -77,16 +82,20 @@ cleanup
 # would, corus-test-em creates them (lab/nrm/upf.json: N3 and N6 are the
 # interfaces with EP_N3's and EP_N6's addresses, N4 at 127.0.0.2:8805),
 # with an N6-LAN to the service function in sf: an EP_N6 whose vendor data
-# gives it Forwarding Policy "sfc", its remoteAddress the next hop.
+# gives it Forwarding Policy "sfc", its remoteAddress the next hop; and an
+# Ethernet data network "lan" on veth-lan (ADR 0010).
 python3 - "$LAB/nrm/upf.json" > "$LOG/upf-datapath-nrm.json" <<'PY'
 import json, sys
 me = json.load(open(sys.argv[1]))
 upf = me["UpfFunction"][0]
 upf["EP_N6"].append({"id": "sfc", "attributes": {
     "localAddress": {"addressWithVlan": {"iPAddress": "10.203.0.1"}}, "remoteAddress": "10.203.0.2"}})
+upf["EP_N6"].append({"id": "lan", "attributes": {
+    "localAddress": {"addressWithVlan": {"iPAddress": "10.205.0.1"}}}})
 upf.setdefault("VsDataContainer", []).append({"id": "corus", "attributes": {
     "vsDataType": "corus-upf", "vsDataFormatVersion": "corus-upf/1",
-    "vsData": {"n6-forwarding-policies": {"sfc": ["sfc"]}}}})
+    "vsData": {"n6-forwarding-policies": {"sfc": ["sfc"]},
+               "n6-ethernet-networks": {"lan": ["lan"]}, "n6-interfaces": {"lan": "veth-lan"}}}})
 json.dump(me, sys.stdout, indent=1)
 PY
 cat > "$LOG/upf-datapath.toml" <<CONF
@@ -836,3 +845,66 @@ wait $SERVER_PID || true
 tee -a "$RUN/test.out" < "$RUN/redirect-server.out"
 grep -q "answered [1-9]" "$RUN/redirect-server.out" || { echo "FAIL: the redirect server got nothing"; exit 1; }
 echo "PASS: traffic redirection" | tee -a "$RUN/test.out"
+
+# An Ethernet PDU session (ADR 0010) on "lan": frames go out of veth-lan as
+# they are, and frames to the UE's MAC address (learned from its uplink)
+# come back whole. The host there knows the UE's address by a static
+# neighbour entry: broadcasts (ARP) are not flooded to sessions yet.
+PFCP_SESSION_BIND=127.0.0.9:0 PFCP_SESSION_ETHERNET=lan \
+  "$B/pfcp-session" 127.0.0.2:8805 - 10.200.0.2 $ETHERNET_TEID \
+  > "$RUN/pfcp-session-ethernet.out" 2>&1 &
+for _ in $(seq 150); do [ -s "$RUN/pfcp-session-ethernet.out" ] && break; sleep 0.1; done
+ETHERNET_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-ethernet.out")
+echo "uplink TEID of the Ethernet session $ETHERNET_UL_TEID"
+ip -n lan neigh replace 10.205.0.10 lladdr 02:00:00:00:05:10 dev lan0
+ip netns exec ran python3 - "$ETHERNET_UL_TEID" "$ETHERNET_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, sys, time
+ul_teid, gnb_teid = int(sys.argv[1], 16), int(sys.argv[2], 16)
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+UE_MAC, HOST_MAC = bytes.fromhex("020000000510"), bytes.fromhex("020000000502")
+UE, HOST = "10.205.0.10", "10.205.0.2"
+def echo(seq):
+    icmp = struct.pack("!BBHHH", 8, 0, 0, 0x5e5e, seq) + b"corus ethernet"
+    icmp = icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:]
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp), 0, 0, 64, 1, 0,
+                    socket.inet_aton(UE), socket.inet_aton(HOST))
+    ip = h[:10] + struct.pack("!H", csum(h)) + h[12:] + icmp
+    return HOST_MAC + UE_MAC + struct.pack("!H", 0x0800) + ip
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.200.0.2", 2152))
+s.settimeout(1)
+time.sleep(0.5)
+got = None
+for attempt in range(5):
+    frame = echo(attempt + 1)
+    s.sendto(struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(frame), ul_teid, 0, 0, 0x85)
+             + bytes([1, 0x10, 1, 0]) + frame, ("10.200.0.1", 2152))
+    end = time.time() + 1
+    while got is None and time.time() < end:
+        try:
+            data, frm = s.recvfrom(4096)
+        except socket.timeout:
+            break
+        flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+        if mtype != 0xff or teid != gnb_teid:
+            continue
+        off = 12 if flags & 0x07 else 8
+        while flags & 0x04 and data[off - 1]:
+            off += data[off] * 4
+        f = data[off:]
+        if len(f) > 34 and f[12:14] == b"\x08\x00" and f[23] == 1 and f[34] == 0:
+            got = f
+    if got:
+        break
+    print(f"no echo reply frame for attempt {attempt + 1}")
+assert got is not None, "the host's echo reply frame did not reach the gNB"
+assert got[0:6] == UE_MAC and got[6:12] == HOST_MAC, f"frame {got[:12].hex()}: not host to UE"
+assert got[26:30] == socket.inet_aton(HOST) and got[30:34] == socket.inet_aton(UE)
+assert got[42:].startswith(b"corus ethernet"), "the echo reply's data"
+print("PASS: an Ethernet PDU session's frame out to the data network, the answer frame back to the gNB")
+PY
+echo "PASS: Ethernet PDU sessions" | tee -a "$RUN/test.out"

@@ -18,6 +18,8 @@ pub struct Config {
     /// Forwarding Policies for traffic steering to N6-LANs (TS 29.244
     /// §5.4.8, ADR 0009).
     pub forwarding_policies: Vec<ForwardingPolicy>,
+    /// Ethernet data networks, for Ethernet PDU sessions (ADR 0010).
+    pub ethernet_networks: Vec<EthernetNetwork>,
     /// Address pools the UPF allocates UEs' addresses from when the SMF
     /// asks it to (CHV4, TS 29.244 §5.21).
     pub ue_pools: Vec<UePool>,
@@ -107,6 +109,19 @@ pub struct N6Network {
     pub interface: String,
     /// Its gateway, which uplink packets go to.
     pub gateway: Option<Ipv4Addr>,
+}
+
+/// An Ethernet data network (ADR 0010): a layer-2 interface that
+/// Ethernet PDU sessions' frames go out of as they are, and frames to the
+/// MAC addresses behind their UEs come in on. It should be in promiscuous
+/// mode.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EthernetNetwork {
+    /// The Network Instances (DNNs) it serves.
+    pub network_instances: Vec<String>,
+    /// The interface it is on.
+    pub interface: String,
 }
 
 /// A Forwarding Policy: where the traffic of FARs that name one of its

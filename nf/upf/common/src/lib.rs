@@ -238,6 +238,55 @@ impl N6Endpoint {
     }
 }
 
+/// Ethernet data networks' interfaces (`u32` ifindex), by index (ADR
+/// 0010); index 0 is unused, as [`UplinkRule::ethernet`] 0 means none.
+pub const ETHERNET_MAP: &str = "ETHERNET_NETWORKS";
+/// How many Ethernet data networks the program holds (and one unused).
+pub const ETHERNET_NETWORKS: u32 = 64;
+/// MAC addresses learned behind Ethernet PDU sessions' UEs ([`MacKey`] to
+/// the session's index).
+pub const MAC_MAP: &str = "MACS";
+/// Ethernet PDU sessions' downlink rules ([`DownlinkRule`]), by the
+/// session's index: what a frame to one of its MAC addresses gets.
+pub const ETHERNET_DOWNLINK_MAP: &str = "ETHERNET_DOWNLINK";
+/// MAC addresses the uplink saw that are not (or not yet) the session's in
+/// [`MAC_MAP`]: records of the session's index (`u32`) and the
+/// [`MacKey`], for userspace to learn.
+pub const LEARNED_MAP: &str = "LEARNED";
+pub const LEARNED_RECORD: usize = 4 + MacKey::SIZE;
+/// The program attached to Ethernet data networks' interfaces.
+pub const N6_ETHERNET_PROGRAM: &str = "upf_n6_ethernet";
+
+/// A MAC address on an Ethernet data network: the network's interface
+/// (ifindex), the frame's VLAN ID (0: untagged) and the address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MacKey {
+    pub network: u32,
+    pub vlan: u16,
+    pub mac: [u8; 6],
+}
+
+impl MacKey {
+    pub const SIZE: usize = 12;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.network.to_ne_bytes());
+        b[4..6].copy_from_slice(&self.vlan.to_ne_bytes());
+        b[6..12].copy_from_slice(&self.mac);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        MacKey {
+            network: u32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+            vlan: u16::from_ne_bytes([b[4], b[5]]),
+            mac: [b[6], b[7], b[8], b[9], b[10], b[11]],
+        }
+    }
+}
+
 /// The /64 of IPv6 link-local addresses (fe80::/64), as [`be_key6`] makes
 /// it: a UE's Router Solicitations come from there.
 pub const LINK_LOCAL6: u64 = u64::from_ne_bytes([0xfe, 0x80, 0, 0, 0, 0, 0, 0]);
@@ -284,6 +333,7 @@ impl UplinkRule {
         b[6] = self.flows;
         b[7] = self.toward_ue;
         b[8..12].copy_from_slice(&self.session.to_ne_bytes());
+        b[12..16].copy_from_slice(&self.ethernet.to_ne_bytes());
         b[16..24].copy_from_slice(&self.ue_ipv6.to_ne_bytes());
         b
     }
@@ -296,7 +346,7 @@ impl UplinkRule {
             flows: b[6],
             toward_ue: b[7],
             session: u32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
-            _pad: 0,
+            ethernet: u32::from_ne_bytes([b[12], b[13], b[14], b[15]]),
             ue_ipv6: u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
         }
     }
@@ -369,7 +419,10 @@ pub struct UplinkRule {
     /// The session's index, which its rate limits, usage counts and QoS
     /// flows are keyed by (userspace assigns it).
     pub session: u32,
-    pub _pad: u32,
+    /// For an Ethernet PDU session (ADR 0010): its data network's index
+    /// in [`ETHERNET_MAP`], 1 or more; its inner frames go out there as
+    /// they are. 0: an IP session.
+    pub ethernet: u32,
     /// The UE's IPv6 /64 prefix (as [`be_key6`] makes it); inner IPv6
     /// packets must come from it. 0: none.
     pub ue_ipv6: u64,
@@ -476,7 +529,7 @@ mod tests {
             flows: 1,
             toward_ue: 1,
             session: 7,
-            _pad: 0,
+            ethernet: 0,
             ue_ipv6: be_key6([0xfd, 0, 0, 0x45, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
         };
         assert_eq!(UplinkRule::from_bytes(&up.to_bytes()), up);

@@ -43,8 +43,8 @@ mod monitoring;
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
-    FlowValue, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_N6_TUNNEL,
-    ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
+    FlowValue, MacKey, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL,
+    ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
 };
 use monitoring::Srr;
 
@@ -76,6 +76,9 @@ struct Pdr {
     /// The UE addresses are for the UPF to choose (CHV4, CHV6); cleared
     /// once chosen.
     choose_ue: Option<ies::ChooseUe>,
+    /// Ethernet PDU Session Information's ETHI (§8.2.102): it matches
+    /// every frame to the session's MAC addresses (ADR 0010).
+    ethi: bool,
 }
 
 /// A PDI's match fields.
@@ -92,6 +95,7 @@ struct Pdi {
     /// The UE's IPv6 /64 prefix (its first address), if any.
     ue_ipv6: Option<std::net::Ipv6Addr>,
     sdf: Vec<FlowDescription>,
+    ethi: bool,
 }
 
 /// A QER: its QFI, MBR (uplink, downlink, kbit/s) and gates.
@@ -422,7 +426,18 @@ struct Session {
     routed: Option<(Ipv4Addr, usize)>,
     /// The UE addresses the UPF chose for the session.
     ue_allocated: UeAllocated,
+    /// An Ethernet PDU session's data network, by index from 1 (ADR
+    /// 0010); 0 for an IP session.
+    ethernet: u32,
+    /// The MAC addresses learned behind its UE.
+    macs: Vec<MacKey>,
+    /// Whether its Ethernet downlink rule is installed.
+    ethernet_downlink: bool,
 }
+
+/// At most how many MAC addresses the UPF learns behind one Ethernet PDU
+/// session's UE (TS 23.501 §5.6.10.2 lets it limit them).
+pub const MAX_MACS: usize = 64;
 
 /// A session's UE addresses the UPF chose (UEIP, TS 29.244 §5.21): an
 /// IPv4 address, an IPv6 /64 (its first address), or both.
@@ -678,6 +693,11 @@ pub struct Sessions {
     n6_tunnels: Mutex<HashMap<ies::N6Tunnel, u32>>,
     /// The index of each redirect address FARs have asked for.
     redirects: Mutex<HashMap<Ipv4Addr, u32>>,
+    /// The index (from 1) of each Ethernet data network, by the Network
+    /// Instances it serves (ADR 0010).
+    ethernet_networks: HashMap<String, u32>,
+    /// The session (by index) each learned MAC address is behind.
+    macs: Mutex<HashMap<MacKey, u32>>,
 }
 
 impl Sessions {
@@ -701,6 +721,8 @@ impl Sessions {
             forwarding_policies: HashMap::new(),
             n6_tunnels: Mutex::default(),
             redirects: Mutex::default(),
+            ethernet_networks: HashMap::new(),
+            macs: Mutex::default(),
         }
     }
 
@@ -785,6 +807,17 @@ impl Sessions {
             .into_iter()
             .enumerate()
             .flat_map(|(i, ids)| ids.into_iter().map(move |id| (id, i as u32)))
+            .collect();
+        self
+    }
+
+    /// Ethernet data networks (ADR 0010), in the datapath's order: the
+    /// Network Instances each serves.
+    pub fn with_ethernet_networks(mut self, networks: Vec<Vec<String>>) -> Self {
+        self.ethernet_networks = networks
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, names)| names.into_iter().map(move |n| (n, i as u32 + 1)))
             .collect();
         self
     }
@@ -1147,6 +1180,9 @@ impl Sessions {
             rates: None,
             routed: None,
             ue_allocated: UeAllocated::default(),
+            ethernet: 0,
+            macs: Vec::new(),
+            ethernet_downlink: false,
         };
         let mut chosen: Vec<Chosen> = Vec::new();
         let mut ue_chosen = Vec::new();
@@ -1157,18 +1193,31 @@ impl Sessions {
             let kind = request
                 .ie(t::PDN_TYPE)
                 .and_then(|p| p.octets()?.first().map(|k| k & 0x07));
-            if matches!(kind, Some(ies::pdn_type::ETHERNET | ies::pdn_type::NON_IP)) {
-                return Err(Reject {
-                    offending: Some(t::PDN_TYPE),
-                    ..Reject::new(cause::SERVICE_NOT_SUPPORTED)
-                });
-            }
             for ie in request.all(t::CREATE_PDR) {
                 let (id, pdr) = self.parse_pdr(ie, &mut choose_ids)?;
                 if pdr.chosen {
                     chosen.push((id, pdr.teid.expect("chosen"), pdr.chosen_for));
                 }
                 session.pdrs.insert(id, pdr);
+            }
+            // An Ethernet PDU session needs an Ethernet data network for its
+            // Network Instance (ADR 0010); Non-IP (Unstructured) ones are
+            // not served yet.
+            let unserved = Reject {
+                offending: Some(t::PDN_TYPE),
+                ..Reject::new(cause::SERVICE_NOT_SUPPORTED)
+            };
+            match kind {
+                Some(ies::pdn_type::ETHERNET) => {
+                    session.ethernet = session
+                        .pdrs
+                        .values()
+                        .filter_map(|p| p.network_instance.as_ref())
+                        .find_map(|n| self.ethernet_networks.get(n).copied())
+                        .ok_or(unserved)?;
+                }
+                Some(ies::pdn_type::NON_IP) => return Err(unserved),
+                _ => {}
             }
             for ie in request.all(t::CREATE_FAR) {
                 let (id, far) = parse_far(ie)?;
@@ -1705,6 +1754,15 @@ impl Sessions {
         }
         if session.rates.take().is_some() {
             let _ = self.datapath.set_packet_rates(session.index, None);
+        }
+        if !session.macs.is_empty() {
+            let mut owners = self.macs.lock().unwrap_or_else(|e| e.into_inner());
+            for key in session.macs.drain(..) {
+                if owners.get(&key) == Some(&session.index) {
+                    owners.remove(&key);
+                    let _ = self.datapath.set_mac(key, None);
+                }
+            }
         }
         session.pdrs.clear();
         self.classify(session);
@@ -2287,7 +2345,9 @@ impl Sessions {
             .child(t::APPLICATION_ID)
             .and_then(|a| a.octets())
             .map(|o| String::from_utf8_lossy(o).into_owned());
+        let ethi = pdi.child(t::ETHERNET_PDU_SESSION_INFORMATION).is_some_and(ies::ethi);
         Ok(Pdi {
+            ethi,
             application,
             choose_ue,
             network_instance,
@@ -2328,6 +2388,7 @@ impl Sessions {
                 urr_ids: ids(ie, t::URR_ID)?,
                 outer_header_removal: read_ohr(ie)?,
                 network_instance: pdi.network_instance,
+                ethi: pdi.ethi,
                 choose_ue: pdi.choose_ue,
                 application: pdi.application,
             },
@@ -2338,6 +2399,35 @@ impl Sessions {
     /// `ue_ipv4`: held for the session (TS 29.244 §5.2.4.1), or sent on if
     /// the session forwards again by now. Returns where to report it, for
     /// the first packet after the SMF asked to be notified.
+    /// An Ethernet PDU session's uplink came from the MAC address of `key`
+    /// (ADR 0010): frames to it go to the session from now on, up to
+    /// [`MAX_MACS`] addresses a session. An address seen behind another
+    /// UE moves to this one.
+    pub fn learned(&self, session: u32, key: MacKey) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut owners = self.macs.lock().unwrap_or_else(|e| e.into_inner());
+        if owners.get(&key) == Some(&session) {
+            return;
+        }
+        let Some(s) = sessions.values_mut().find(|s| s.index == session && s.ethernet != 0) else {
+            return;
+        };
+        if s.macs.len() >= MAX_MACS {
+            tracing::debug!(session, mac = ?key.mac, "too many MAC addresses behind the UE; not learned");
+            return;
+        }
+        s.macs.push(key);
+        if let Some(previous) = owners.insert(key, session)
+            && let Some(p) = sessions.values_mut().find(|s| s.index == previous)
+        {
+            p.macs.retain(|k| *k != key);
+        }
+        if let Err(e) = self.datapath.set_mac(key, Some(session)) {
+            tracing::warn!(error = %e, "installing a learned MAC address failed");
+        }
+        tracing::debug!(session, mac = ?key.mac, vlan = key.vlan, "MAC address learned");
+    }
+
     pub fn buffered(&self, session: u32, packet: Vec<u8>) -> Option<Report> {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -2528,6 +2618,7 @@ impl Sessions {
         let mut downlink6 = Vec::new();
         let mut relays = Vec::new();
         let mut forwarding = None;
+        let mut ethernet_downlink = false;
         let flows = u8::from(!session.flow_keys.is_empty());
         // A volume quota used up: nothing is forwarded until a new one.
         let blocked = session.urrs.values().any(|u| u.exhausted);
@@ -2573,7 +2664,7 @@ impl Sessions {
                         flows: u8::from(src == interface::ACCESS && !session.ul_flow_keys.is_empty()),
                         toward_ue: u8::from(toward_ue),
                         session: session.index,
-                        _pad: 0,
+                        ethernet: session.ethernet,
                         ue_ipv6: pdr.ue_ipv6.map_or(0, |a| be_key6(a.octets())),
                     };
                     if let Err(e) = self.datapath.set_uplink(key, rule) {
@@ -2599,6 +2690,37 @@ impl Sessions {
                         }
                         relays.push(key);
                     }
+                }
+                // An Ethernet session's frames to its MAC addresses.
+                (interface::CORE, None, None) if session.ethernet != 0 && pdr.ethi => {
+                    let outer = far.and_then(|f| f.outer_header);
+                    let rule = DownlinkRule {
+                        action: if forward && outer.is_some() {
+                            ACTION_FORWARD
+                        } else if buffer {
+                            ACTION_BUFFER
+                        } else {
+                            ACTION_DROP
+                        },
+                        qfi: session.qfi,
+                        rqi: session.marks.0,
+                        ppi: session.marks.1,
+                        tos: far.map_or(0, |f| f.tos),
+                        n3_ipv4: be_key(self.n3.octets()),
+                        session: session.index,
+                        ..Default::default()
+                    };
+                    let rule = match &outer {
+                        Some(o) => self.tunnel_rule(o, rule),
+                        None => rule,
+                    };
+                    if rule.action == ACTION_FORWARD {
+                        forwarding = Some(rule);
+                    }
+                    if let Err(e) = self.datapath.set_ethernet_downlink(session.index, Some(rule)) {
+                        tracing::warn!(error = %e, "installing an Ethernet downlink rule failed");
+                    }
+                    ethernet_downlink = true;
                 }
                 // Packets to the UE, by its IPv4 address and its IPv6 /64.
                 (interface::CORE, None, ue) if ue.is_some() || pdr.ue_ipv6.is_some() => {
@@ -2659,6 +2781,10 @@ impl Sessions {
         for gone in session.downlink6.iter().filter(|k| !downlink6.contains(k)) {
             let _ = self.datapath.remove_downlink6(*gone);
         }
+        if session.ethernet_downlink && !ethernet_downlink {
+            let _ = self.datapath.set_ethernet_downlink(session.index, None);
+        }
+        session.ethernet_downlink = ethernet_downlink;
         session.uplink = uplink;
         session.downlink = downlink;
         session.downlink6 = downlink6;

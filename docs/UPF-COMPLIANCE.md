@@ -174,8 +174,8 @@ item when it lands, with the commit.
   built in steps:
   - [x] Session types: SMF accepts Ethernet and Unstructured (DNN and
     subscription), N4 PDN Type; the UPF refuses them until it serves them.
-  - [ ] Ethernet unicast datapath: MAC learning, N6 as a layer-2
-    interface.
+  - [x] Ethernet unicast datapath: MAC learning, N6 as a layer-2
+    interface (`upf_n6_ethernet`).
   - [ ] Broadcast and multicast flooding, ARP and Neighbour Discovery
     proxying.
   - [ ] MAC address reporting (MACAR), Ethernet Context Information.

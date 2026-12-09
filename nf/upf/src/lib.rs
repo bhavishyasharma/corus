@@ -65,6 +65,11 @@ pub fn datapath(config: &Config) -> anyhow::Result<Arc<dyn Datapath>> {
                     .iter()
                     .map(|p| (p.interface.clone(), p.next_hop))
                     .collect::<Vec<_>>(),
+                &config
+                    .ethernet_networks
+                    .iter()
+                    .map(|e| e.interface.clone())
+                    .collect::<Vec<_>>(),
             ),
             *skb_mode,
         )?)),
@@ -122,6 +127,13 @@ where
                     .forwarding_policies
                     .iter()
                     .map(|p| p.identifiers.clone())
+                    .collect(),
+            )
+            .with_ethernet_networks(
+                config
+                    .ethernet_networks
+                    .iter()
+                    .map(|e| e.network_instances.clone())
                     .collect(),
             ),
     );

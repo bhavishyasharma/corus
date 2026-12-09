@@ -2372,44 +2372,134 @@ async fn traffic_redirection() {
 }
 
 /// Ethernet and Non-IP (Unstructured) PDU sessions (PDN Type, TS 29.244
-/// §8.2.79) are refused with Service not supported until the datapath
-/// serves them (ADR 0010); an IP one with a PDN Type is accepted.
+/// §8.2.79, ADR 0010). An Ethernet session on a Network Instance with an
+/// Ethernet data network gets an uplink rule that sends its frames there
+/// and a downlink rule by session (its PDR has ETHI); the MAC addresses
+/// its uplink comes from are learned, a limited number, and forgotten
+/// with it. One on another Network Instance, or a Non-IP one, is refused
+/// with Service not supported.
 #[tokio::test]
-async fn non_ip_sessions_refused() {
-    let (_, _, addr) = upf(N4Config::default()).await;
+async fn ethernet_sessions() {
+    use corus_upf::config::{Config, EthernetNetwork, N3Config};
+    use corus_upf_common::MacKey;
+    let config = Config {
+        n3: N3Config {
+            address: N3,
+            address6: None,
+            interface: "lo".into(),
+        },
+        ethernet_networks: vec![EthernetNetwork {
+            network_instances: vec!["factory".into()],
+            interface: "veth-lan".into(),
+        }],
+        ..Default::default()
+    };
+    let memory = std::sync::Arc::new(corus_upf::datapath::Memory::default());
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    corus_upf::serve(&config, socket, memory.clone(), std::future::pending())
+        .await
+        .unwrap();
     let mut smf = Peer::new(addr).await;
     smf.associate(1).await;
-    for (seid, kind) in [(0x71, ies::pdn_type::ETHERNET), (0x72, ies::pdn_type::NON_IP)] {
-        let response = smf
-            .establish_with(
-                seid,
+    let rules = |dnn: &str| {
+        vec![
+            Ie::grouped(
+                t::CREATE_PDR,
                 vec![
-                    ies::pdn_type(kind),
-                    tunnel_pdr(1, interface::ACCESS, 1, 1, None),
-                    far_to(1, interface::CORE, None),
+                    ies::pdr_id(1),
+                    ies::precedence(255),
+                    Ie::grouped(
+                        t::PDI,
+                        vec![
+                            ies::source_interface(interface::ACCESS),
+                            FTeid::Choose {
+                                ipv4: true,
+                                ipv6: false,
+                                choose_id: Some(1),
+                            }
+                            .to_ie(),
+                            ies::network_instance(dnn),
+                        ],
+                    ),
+                    ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+                    ies::far_id(1),
                 ],
-            )
-            .await;
-        assert_eq!(cause_of(&response), cause::SERVICE_NOT_SUPPORTED, "PDN type {kind}");
-        assert_eq!(
-            response
-                .ie(t::OFFENDING_IE)
-                .and_then(|o| o.octets())
-                .map(<[u8]>::to_vec),
-            Some(t::PDN_TYPE.to_be_bytes().to_vec())
-        );
+            ),
+            far_to(1, interface::CORE, None),
+            Ie::grouped(
+                t::CREATE_PDR,
+                vec![
+                    ies::pdr_id(2),
+                    ies::precedence(255),
+                    Ie::grouped(
+                        t::PDI,
+                        vec![
+                            ies::source_interface(interface::CORE),
+                            ies::network_instance(dnn),
+                            ies::ethernet_pdu_session_information(),
+                        ],
+                    ),
+                    ies::far_id(2),
+                ],
+            ),
+            far_to(2, interface::ACCESS, Some((GNB, 0x88))),
+        ]
+    };
+    let refused = |r: &corus_pfcp::Message| {
+        cause_of(r) == cause::SERVICE_NOT_SUPPORTED
+            && r.ie(t::OFFENDING_IE).and_then(|o| o.octets()) == Some(&t::PDN_TYPE.to_be_bytes()[..])
+    };
+    let mut other = rules("internet");
+    other.insert(0, ies::pdn_type(ies::pdn_type::ETHERNET));
+    assert!(
+        refused(&smf.establish_with(0x71, other).await),
+        "no Ethernet data network"
+    );
+    let mut non_ip = rules("factory");
+    non_ip.insert(0, ies::pdn_type(ies::pdn_type::NON_IP));
+    assert!(refused(&smf.establish_with(0x72, non_ip).await), "Non-IP");
+
+    let mut ethernet = rules("factory");
+    ethernet.insert(0, ies::pdn_type(ies::pdn_type::ETHERNET));
+    let established = smf.establish_with(0x73, ethernet).await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let uplink: Vec<_> = memory.uplink.lock().unwrap().values().copied().collect();
+    assert_eq!(uplink.len(), 1);
+    assert_eq!(
+        (uplink[0].ethernet, uplink[0].ue_ipv4, uplink[0].action),
+        (1, 0, ACTION_FORWARD)
+    );
+    let session = uplink[0].session;
+    let downlink = memory.ethernet_downlink.lock().unwrap().get(&session).copied().unwrap();
+    assert_eq!((downlink.action, u32::from_be(downlink.teid)), (ACTION_FORWARD, 0x88));
+    assert!(memory.downlink.lock().unwrap().is_empty(), "no rule by IP address");
+
+    // Learned from the uplink, up to the limit.
+    let key = |i: usize| MacKey {
+        network: 7,
+        vlan: 0,
+        mac: [0x02, 0, 0, 0, (i >> 8) as u8, i as u8],
+    };
+    for i in 0..corus_upf::session::MAX_MACS + 2 {
+        memory.uplink_frame(session, key(i));
     }
-    let response = smf
-        .establish_with(
-            0x73,
-            vec![
-                ies::pdn_type(ies::pdn_type::IPV4),
-                tunnel_pdr(5, interface::ACCESS, 1, 2, None),
-                far_to(2, interface::CORE, None),
-                downlink_pdr(UE, None),
-                forwarding_far(),
-            ],
-        )
+    let learned = || memory.macs.lock().unwrap().len();
+    for _ in 0..100 {
+        if learned() == corus_upf::session::MAX_MACS {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(learned(), corus_upf::session::MAX_MACS);
+    assert_eq!(memory.macs.lock().unwrap().get(&key(0)), Some(&session));
+
+    // Deleted: its rules and addresses go.
+    let deleted = smf
+        .request(corus_pfcp::types::message::SESSION_DELETION_REQUEST, Some(seid), vec![])
         .await;
-    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert_eq!(cause_of(&deleted), cause::REQUEST_ACCEPTED);
+    assert!(memory.ethernet_downlink.lock().unwrap().is_empty());
+    assert_eq!(learned(), 0);
 }

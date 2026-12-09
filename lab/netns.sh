@@ -6,6 +6,9 @@
 #              and fd00:201::2 <-> fd00:201::1
 #   netns sf:  a service function on an N6-LAN (traffic steering, ADR 0009),
 #              10.203.0.2 on sf0 <-> veth-sf 10.203.0.1
+#   netns lan: an Ethernet data network's host (Ethernet PDU sessions, ADR
+#              0010), 10.205.0.2 and MAC 02:00:00:00:05:02 on lan0 <-> veth-lan,
+#              a layer-2 interface of the UPF (no address, promiscuous)
 # UE addresses (10.45.0.0/16, fd00:45::/48) route back through the UPF.
 set -euo pipefail
 case "${1:-up}" in
@@ -30,6 +33,11 @@ up)
   ip addr add 10.203.0.1/24 dev veth-sf && ip link set veth-sf up
   ip -n sf addr add 10.203.0.2/24 dev sf0 && ip -n sf link set sf0 up && ip -n sf link set lo up
   ip -n sf route add 10.45.0.0/16 via 10.203.0.1
+  ip netns add lan
+  ip link add veth-lan type veth peer name lan0 netns lan
+  ip link set veth-lan promisc on && ip link set veth-lan up
+  ip -n lan link set lan0 address 02:00:00:00:05:02
+  ip -n lan addr add 10.205.0.2/24 dev lan0 && ip -n lan link set lan0 up && ip -n lan link set lo up
   ip addr add fd00:200::1/64 dev veth-ran nodad
   ip -n ran addr add fd00:200::2/64 dev ran0 nodad
   sysctl -q -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.veth-ran.rp_filter=0 \
@@ -49,12 +57,14 @@ up)
   ethtool -K veth-ran gro off >/dev/null 2>&1 || true
   ethtool -K veth-dn gro off >/dev/null 2>&1 || true
   ethtool -K veth-sf gro off >/dev/null 2>&1 || true
+  ethtool -K veth-lan gro off >/dev/null 2>&1 || true
   # Packets sent on a veth leave their TCP/UDP checksum to be filled in
   # later (checksum offload); the XDP UPF would tunnel them unfilled, and
   # the UE drop them. Fill them in when sent, as from a real NIC.
   ip netns exec dn ethtool -K dn0 tx off >/dev/null 2>&1 || true
   ip netns exec ran ethtool -K ran0 tx off >/dev/null 2>&1 || true
   ip netns exec sf ethtool -K sf0 tx off >/dev/null 2>&1 || true
+  ip netns exec lan ethtool -K lan0 tx off >/dev/null 2>&1 || true
   ;;
 down)
   if command -v iptables >/dev/null; then
@@ -68,15 +78,17 @@ down)
   ip netns del ran 2>/dev/null || true
   ip netns del dn 2>/dev/null || true
   ip netns del sf 2>/dev/null || true
+  ip netns del lan 2>/dev/null || true
   # The veth pairs go once their namespaces have: wait, so that an "up"
   # right after does not find them still there.
   for _ in $(seq 50); do
     ip link show veth-ran >/dev/null 2>&1 || ip link show veth-dn >/dev/null 2>&1 \
-      || ip link show veth-sf >/dev/null 2>&1 || break
+      || ip link show veth-sf >/dev/null 2>&1 || ip link show veth-lan >/dev/null 2>&1 || break
     sleep 0.1
   done
   ip link del veth-ran 2>/dev/null || true
   ip link del veth-dn 2>/dev/null || true
   ip link del veth-sf 2>/dev/null || true
+  ip link del veth-lan 2>/dev/null || true
   ;;
 esac

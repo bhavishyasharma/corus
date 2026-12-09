@@ -31,6 +31,9 @@
 //! 8000 is redirected to that address (traffic redirection).
 //! With PFCP_SESSION_N6_TUNNEL (`<IPv4>` for IP-in-IP, `<IPv4>:<port>`
 //! for UDP), the session's traffic goes through that N6 tunnel.
+//! With PFCP_SESSION_ETHERNET (a Network Instance), the session is an
+//! Ethernet PDU session there (ADR 0010): no UE address (give `-`), no
+//! PCC rule.
 
 use std::time::Duration;
 
@@ -216,8 +219,16 @@ async fn main() -> anyhow::Result<()> {
         }),
         Err(_) => None,
     };
+    // PFCP_SESSION_ETHERNET: an Ethernet PDU session on that Network
+    // Instance, without the PCC rule's IP flows.
+    let ethernet = std::env::var("PFCP_SESSION_ETHERNET").ok();
+    let (qos, pdn_type) = match ethernet {
+        Some(_) => (Default::default(), corus_pfcp::ies::pdn_type::ETHERNET),
+        None => (qos, 0),
+    };
     let rules = session::Rules {
         qos,
+        pdn_type,
         ue_ipv6,
         smf_tunnel,
         rqi: ppi.is_some(),
@@ -227,7 +238,11 @@ async fn main() -> anyhow::Result<()> {
         n6_tunnel,
         ..Default::default()
     };
-    let established = session::establish(&n4, 1, Some(ue.parse()?), "internet", rules).await?;
+    let (ue, dnn) = match &ethernet {
+        Some(dnn) => (None, dnn.as_str()),
+        None => (Some(ue.parse()?), "internet"),
+    };
+    let established = session::establish(&n4, 1, ue, dnn, rules).await?;
     let seid = established.upf_seid;
     let gnb = match gnb.parse()? {
         std::net::IpAddr::V4(a) => session::Tunnel::v4(a, gnb_teid),

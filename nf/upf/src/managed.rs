@@ -12,7 +12,10 @@
 //!   `EP_N6` serves). An `EP_N6` that vendor data lists Forwarding Policy
 //!   Identifiers for (`n6-forwarding-policies`) is an N6-LAN instead
 //!   (traffic steering, ADR 0009): its `remoteAddress` is the next hop
-//!   steered packets go to.
+//!   steered packets go to. One that vendor data lists Network Instances
+//!   for as `n6-ethernet-networks` is an Ethernet data network (ADR 0010):
+//!   the interface with its `localAddress` carries Ethernet PDU sessions'
+//!   frames as they are.
 //! - Vendor data `corus-upf`: the N3 or N6 interface by name, only where
 //!   no interface has the managed address (an address on another host, as
 //!   in the lab's network namespaces).
@@ -28,7 +31,9 @@ use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, DatapathConfig, ForwardingPolicy, N3Config, N4Config, N6Config, N6Network};
+use crate::config::{
+    Config, DatapathConfig, EthernetNetwork, ForwardingPolicy, N3Config, N4Config, N6Config, N6Network,
+};
 
 /// `vsData` of the `corus-upf` container.
 #[derive(Debug, Default, Deserialize)]
@@ -44,6 +49,9 @@ pub struct VsData {
     /// The Forwarding Policy Identifiers of each `EP_N6` that is an N6-LAN
     /// for traffic steering, by its id.
     pub n6_forwarding_policies: std::collections::BTreeMap<String, Vec<String>>,
+    /// The Network Instances of each `EP_N6` that is an Ethernet data
+    /// network (ADR 0010), by its id.
+    pub n6_ethernet_networks: std::collections::BTreeMap<String, Vec<String>>,
     /// The network interface of each `EP_N6` other than the first, by its
     /// id, where none has its address.
     pub n6_interfaces: std::collections::BTreeMap<String, String>,
@@ -132,14 +140,22 @@ impl Function for Upf {
         // The other data networks.
         let mut n6_networks = Vec::new();
         let mut forwarding_policies = Vec::new();
+        let mut ethernet_networks = Vec::new();
         for (id, local, remote) in host::endpoints(ctx.function, "EP_N6")?.into_iter().skip(1) {
             let policies = vs.n6_forwarding_policies.get(&id).cloned();
             let network_instances = vs.n6_network_instances.get(&id).cloned();
-            if policies.is_none() && network_instances.is_none() {
+            let ethernet = vs.n6_ethernet_networks.get(&id).cloned();
+            if [policies.is_some(), network_instances.is_some(), ethernet.is_some()]
+                .iter()
+                .filter(|s| **s)
+                .count()
+                != 1
+            {
                 return Err(bad(
                     "EP_N6",
                     format!(
-                        "EP_N6 {id}: vendor data n6-network-instances or n6-forwarding-policies must say what it serves"
+                        "EP_N6 {id}: vendor data must say what it serves, once: n6-network-instances, \
+                         n6-forwarding-policies or n6-ethernet-networks"
                     ),
                 ));
             }
@@ -158,6 +174,14 @@ impl Function for Upf {
                 }
                 None => format!("n6-{id}"),
             };
+            // Layer 2: no gateway, frames go out as they are.
+            if let Some(network_instances) = ethernet {
+                ethernet_networks.push(EthernetNetwork {
+                    network_instances,
+                    interface,
+                });
+                continue;
+            }
             let gateway = match remote {
                 None => None,
                 Some(IpAddr::V4(a)) => Some(a).filter(|g| !g.is_unspecified()),
@@ -217,6 +241,7 @@ impl Function for Upf {
             },
             n6_networks,
             forwarding_policies,
+            ethernet_networks,
             ue_pools: ue_pools(ctx.function)?,
             datapath: deployment.datapath,
         })
@@ -393,6 +418,42 @@ mod tests {
             (p.interface.as_str(), p.next_hop),
             ("veth-sf", Ipv4Addr::new(10, 203, 0, 2))
         );
+    }
+
+    /// An EP_N6 that vendor data lists as an Ethernet data network serves
+    /// those Network Instances on its interface (ADR 0010); vendor data
+    /// that names it twice is refused.
+    #[test]
+    fn ethernet_networks() {
+        let mut me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/upf.json")).unwrap();
+        me["UpfFunction"][0]["EP_N6"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "lan",
+                "attributes": { "localAddress": { "addressWithVlan": { "iPAddress": "10.204.0.1" } } }
+            }));
+        let vs = |data: serde_json::Value| {
+            serde_json::json!([{
+                "id": "corus",
+                "attributes": { "vsDataType": "corus-upf", "vsDataFormatVersion": "corus-upf/1", "vsData": data }
+            }])
+        };
+        me["UpfFunction"][0]["VsDataContainer"] = vs(serde_json::json!({
+            "n6-ethernet-networks": { "lan": ["factory"] },
+            "n6-interfaces": { "lan": "veth-lan" }
+        }));
+        let deployment: toml::Table = toml::from_str("").unwrap();
+        let config = corus_mns::host::derive_seed(Upf, &me, &deployment).unwrap();
+        assert!(config.n6_networks.is_empty());
+        assert_eq!(config.ethernet_networks.len(), 1);
+        assert_eq!(config.ethernet_networks[0].network_instances, ["factory"]);
+        assert_eq!(config.ethernet_networks[0].interface, "veth-lan");
+        me["UpfFunction"][0]["VsDataContainer"] = vs(serde_json::json!({
+            "n6-ethernet-networks": { "lan": ["factory"] },
+            "n6-network-instances": { "lan": ["factory"] }
+        }));
+        assert!(corus_mns::host::derive_seed(Upf, &me, &deployment).is_err(), "both");
     }
 
     /// UE address pools from upfInfo's DNNs (TS 28.541 DnnUpfInfoItem).

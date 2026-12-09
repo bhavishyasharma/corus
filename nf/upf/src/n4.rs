@@ -675,6 +675,7 @@ impl N4 {
                 fields,
                 received,
             } => self.sessions.qos_monitoring_answer(teid, qfi, &fields, received),
+            Event::Learned { session, key } => self.sessions.learned(session, key),
         }
     }
 

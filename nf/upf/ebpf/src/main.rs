@@ -31,6 +31,13 @@
 //!   `REDIRECTED` by connection; a downlink packet of that connection gets
 //!   it back as its source.
 //!
+//! - Ethernet PDU sessions (ADR 0010): an uplink frame goes out of its
+//!   data network's interface as it is (`ETHERNET_NETWORKS`), its source
+//!   MAC address reported (`LEARNED`) unless it is the session's in
+//!   `MACS`. `upf_n6_ethernet`, on those interfaces, sends a unicast frame
+//!   to a MAC address in `MACS` whole in its session's tunnel
+//!   (`ETHERNET_DOWNLINK`).
+//!
 //! - A downlink packet for a UE in CM-IDLE (an `ACTION_BUFFER` rule) is
 //!   copied to a ring buffer for userspace to hold, and dropped.
 //! - QoS flows: a downlink packet for a UE with flows is looked up in
@@ -60,10 +67,11 @@ use core::ffi::c_void;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE,
     BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_REDIRECTING,
-    COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue,
-    GTPU_PORT, LINK_LOCAL6, N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Tunnel, PPI_PRESENT, PacketRates, Policer,
-    RATE_WINDOWS, REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER,
-    ROUTE_TUNNEL, RateWindow, RedirectKey, STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
+    COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, ETHERNET_NETWORKS, FlowKey,
+    FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, MacKey, N6_TUNNELS as N6_TUNNEL_ENTRIES,
+    N6Endpoint, N6Tunnel, PPI_PRESENT, PacketRates, Policer, RATE_WINDOWS, REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP,
+    ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, RateWindow, RedirectKey,
+    STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -130,6 +138,22 @@ static REDIRECTS: Array<u32> = Array::with_max_entries(REDIRECT_ENTRIES, 0);
 #[map(name = "REDIRECTED")]
 static REDIRECTED: LruHashMap<RedirectKey, u32> = LruHashMap::with_max_entries(65_536, 0);
 
+/// Ethernet data networks' interfaces, by index (ADR 0010).
+#[map(name = "ETHERNET_NETWORKS")]
+static ETHERNET_NETWORKS_MAP: Array<u32> = Array::with_max_entries(ETHERNET_NETWORKS, 0);
+
+/// MAC addresses behind Ethernet PDU sessions' UEs, to the session.
+#[map(name = "MACS")]
+static MACS: HashMap<MacKey, u32> = HashMap::with_max_entries(65_536, 0);
+
+/// Ethernet PDU sessions' downlink rules, by session.
+#[map(name = "ETHERNET_DOWNLINK")]
+static ETHERNET_DOWNLINK: HashMap<u32, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
+
+/// Source MAC addresses for userspace to learn.
+#[map(name = "LEARNED")]
+static LEARNED: RingBuf = RingBuf::with_byte_size(16 * 1024, 0);
+
 #[map(name = "CONFIG")]
 static CONFIG: Array<u32> = Array::with_max_entries(CONFIG_ENTRIES, 0);
 
@@ -146,6 +170,9 @@ const IPV4: usize = 20;
 const UDP: usize = 8;
 const ETH_P_IPV4: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
+/// VLAN tags: 802.1Q (a C-TAG) and 802.1ad (an S-TAG).
+const ETH_P_8021Q: u16 = 0x8100;
+const ETH_P_8021AD: u16 = 0x88a8;
 const IPV6: usize = 40;
 const IPPROTO_UDP: u8 = 17;
 const IPPROTO_TCP: u8 = 6;
@@ -545,6 +572,10 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     } else {
         (be16(ctx, ETH + 2)? as usize).saturating_sub(IPV4 + UDP + header)
     };
+    // An Ethernet PDU session's frame (ADR 0010).
+    if rule.ethernet != 0 {
+        return ethernet_uplink(ctx, &rule, teid, outer + UDP + header, inner_len, qfi);
+    }
     // Into a tunnel, but too long for N3 once encapsulated anew: userspace
     // relays it, and the kernel fragments the outer packet.
     let mtu = config(CONFIG_N3_MTU) as usize;
@@ -730,6 +761,13 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
 /// [`BUFFERED`]: its session's index, the length and the packet. Packets
 /// that do not fit, or a full ring, are dropped and counted.
 fn buffer(ctx: &XdpContext, session: u32, total: usize, flags: u32) {
+    buffer_at(ctx, session, ETH, total, flags)
+}
+
+/// [`buffer`] for the `total` octets from `from`: an Ethernet PDU
+/// session's frame, from 0.
+#[inline(always)]
+fn buffer_at(ctx: &XdpContext, session: u32, from: usize, total: usize, flags: u32) {
     let len = total as u32;
     if len == 0 || len as usize > BUFFERED_MAX {
         count(COUNTER_DROPPED);
@@ -748,13 +786,174 @@ fn buffer(ctx: &XdpContext, session: u32, total: usize, flags: u32) {
         ptr::write_unaligned(record as *mut u32, session);
         ptr::write_unaligned(record.add(4) as *mut u32, len | flags);
     }
-    let copied = unsafe { bpf_xdp_load_bytes(ctx.ctx, ETH as u32, record.add(8) as *mut c_void, len) };
+    let copied = unsafe { bpf_xdp_load_bytes(ctx.ctx, from as u32, record.add(8) as *mut c_void, len) };
     if copied == 0 {
         entry.submit(0);
     } else {
         entry.discard(0);
         count(COUNTER_DROPPED);
     }
+}
+
+/// The VLAN ID of the frame at the start of the packet: its outer tag's,
+/// 0 if untagged.
+#[inline(always)]
+fn vlan(ctx: &XdpContext) -> Result<u16, ()> {
+    Ok(match be16(ctx, 12)? {
+        ETH_P_8021Q | ETH_P_8021AD => be16(ctx, 14)? & 0x0fff,
+        _ => 0,
+    })
+}
+
+/// An Ethernet PDU session's uplink G-PDU (ADR 0010), its GTP-U header
+/// `strip` octets after the outer Ethernet header's and its frame
+/// `inner_len` long: the frame goes out of the data network's interface as
+/// it is (or on in a tunnel, as an IP packet does). A source MAC address
+/// that is not the session's goes to userspace to learn.
+#[inline(always)]
+fn ethernet_uplink(
+    ctx: &XdpContext,
+    rule: &UplinkRule,
+    teid: u32,
+    strip: usize,
+    inner_len: usize,
+    qfi: u8,
+) -> Result<u32, ()> {
+    let toward_ue = rule.toward_ue != 0;
+    let octets = inner_len as u64;
+    // An Ethernet session has no uplink flows: only the default QFI.
+    if !toward_ue && qfi != 0 && rule.qfi != 0 && qfi != rule.qfi {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    let (within, gbr) = if qfi != 0 {
+        flow_policer(rule.session, qfi, octets, !toward_ue)
+    } else {
+        (true, false)
+    };
+    if !within
+        || (!gbr && !within_rate(rule.session, octets, !toward_ue))
+        || !within_packet_rate(rule.session, !toward_ue)
+    {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    let counted_qfi = if qfi != 0 { qfi } else { rule.qfi };
+    if rule.action == ACTION_TUNNEL {
+        let Some(target) = (unsafe { TUNNELS.get(&teid) }) else {
+            count(COUNTER_DROPPED);
+            return Ok(XDP_DROP);
+        };
+        let target = *target;
+        if target.ifindex == 0 {
+            count(COUNTER_DROPPED);
+            return Ok(XDP_DROP);
+        }
+        // The frame after the outer Ethernet header, as an IP packet is.
+        let eth: [u8; ETH] = unsafe { ptr::read_unaligned(at::<[u8; ETH]>(ctx, 0)?) };
+        if unsafe { bpf_xdp_adjust_head(ctx.ctx, strip as i32) } != 0 {
+            return Err(());
+        }
+        unsafe { ptr::write_unaligned(at::<[u8; ETH]>(ctx, 0)?, eth) };
+        count(if toward_ue { COUNTER_DOWNLINK } else { COUNTER_UPLINK });
+        add_usage(rule.session, counted_qfi, octets, !toward_ue);
+        let out_qfi = if qfi != 0 { qfi } else { target.qfi };
+        return encapsulate(ctx, &target, out_qfi, (target.rqi, target.ppi), !toward_ue, inner_len);
+    }
+    let Some(ifindex) = ETHERNET_NETWORKS_MAP.get(rule.ethernet) else {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    };
+    let ifindex = *ifindex;
+    if ifindex == 0 || toward_ue {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    // The frame alone.
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, (ETH + strip) as i32) } != 0 {
+        return Err(());
+    }
+    let source: [u8; 6] = unsafe { ptr::read_unaligned(at::<[u8; 6]>(ctx, 6)?) };
+    // A group address is never a source.
+    if source[0] & 0x01 != 0 {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    let key = MacKey {
+        network: ifindex,
+        vlan: vlan(ctx)?,
+        mac: source,
+    };
+    if unsafe { MACS.get(&key) }.copied() != Some(rule.session) {
+        if let Some(mut entry) = LEARNED.reserve::<[u8; LEARNED_RECORD]>(0) {
+            let record = entry.as_mut_ptr() as *mut u8;
+            unsafe {
+                ptr::write_unaligned(record as *mut u32, rule.session);
+                ptr::write_unaligned(record.add(4) as *mut MacKey, key);
+            }
+            entry.submit(0);
+        }
+    }
+    count(COUNTER_UPLINK);
+    add_usage(rule.session, counted_qfi, octets, true);
+    Ok(unsafe { bpf_redirect(ifindex, 0) } as u32)
+}
+
+/// On an Ethernet data network's interface (ADR 0010): a unicast frame to
+/// a MAC address learned behind a UE goes to it whole, in its session's
+/// tunnel. Others (group addresses, and frames for this host) are for the
+/// kernel.
+#[xdp]
+pub fn upf_n6_ethernet(ctx: XdpContext) -> u32 {
+    ethernet_downlink(&ctx).unwrap_or(XDP_PASS)
+}
+
+fn ethernet_downlink(ctx: &XdpContext) -> Result<u32, ()> {
+    let destination: [u8; 6] = unsafe { ptr::read_unaligned(at::<[u8; 6]>(ctx, 0)?) };
+    if destination[0] & 0x01 != 0 {
+        return Ok(XDP_PASS);
+    }
+    let key = MacKey {
+        network: unsafe { (*ctx.ctx).ingress_ifindex },
+        vlan: vlan(ctx)?,
+        mac: destination,
+    };
+    let Some(session) = (unsafe { MACS.get(&key) }) else {
+        return Ok(XDP_PASS);
+    };
+    let session = *session;
+    let Some(rule) = (unsafe { ETHERNET_DOWNLINK.get(&session) }) else {
+        return Ok(XDP_PASS);
+    };
+    let rule = *rule;
+    let len = ctx.data_end() - ctx.data();
+    if rule.action == ACTION_BUFFER {
+        buffer_at(ctx, rule.session, 0, len, 0);
+        return Ok(XDP_DROP);
+    }
+    if rule.action != ACTION_FORWARD || rule.ifindex == 0 {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    let (qfi, marks) = (rule.qfi, (rule.rqi, rule.ppi));
+    let (within, gbr) = flow_policer(rule.session, qfi, len as u64, false);
+    if !within || (!gbr && !within_rate(rule.session, len as u64, false)) || !within_packet_rate(rule.session, false) {
+        count(COUNTER_DROPPED);
+        return Ok(XDP_DROP);
+    }
+    let mtu = config(CONFIG_N3_MTU) as usize;
+    if mtu != 0 && outer_len(&rule, ppp(marks, false)) + len > mtu {
+        buffer_at(ctx, rule.session, 0, len, 0);
+        return Ok(XDP_DROP);
+    }
+    count(COUNTER_DOWNLINK);
+    add_usage(rule.session, qfi, len as u64, false);
+    // Room for an outer Ethernet header: the frame is then where an IP
+    // packet would be.
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(ETH as i32)) } != 0 {
+        return Err(());
+    }
+    encapsulate(ctx, &rule, qfi, marks, false, len)
 }
 
 #[xdp]
