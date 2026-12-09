@@ -530,7 +530,7 @@ impl<F: Function> ManagedNf for Host<F> {
                     let task = self.function.run_on(config.clone(), stop, store);
                     tokio::spawn(async move {
                         if let Err(e) = task.await {
-                            tracing::error!(error = %e, "the NF stopped with an error");
+                            tracing::error!(error = %format_args!("{e:#}"), "the NF stopped with an error");
                         }
                     });
                     *running = Some(Running { config, stop: tx });
