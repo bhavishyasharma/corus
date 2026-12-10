@@ -73,7 +73,7 @@ jobs:
         # RUSTFLAGS replaces the flags in nf/upf/ebpf/.cargo/config.toml, so
         # BPF CPU v3 (atomics, ADR 0013) is given here too.
         env:
-          RUSTFLAGS: -D warnings -C target-cpu=v3
+          RUSTFLAGS: -D warnings
         run: cargo build --release
       - name: Build the UPF
         run: cargo build --release -p corus-upf --bins --example pfcp-session -p corus-mns --bin corus-test-em

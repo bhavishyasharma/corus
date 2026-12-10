@@ -65,7 +65,8 @@ pub const CONFIG_ENTRIES: u32 = 10;
 pub const REDUNDANT_MAP: &str = "REDUNDANT";
 /// The uplink QoS flows whose duplicates are eliminated, by
 /// [`redundancy_key`]: a window of [`ELIMINATION_WINDOW`] slots, each the
-/// last UL QFI Sequence Number seen there with [`SEEN`] set.
+/// last UL QFI Sequence Number seen there with [`SEEN`] set, in a 64-bit
+/// word (the program swaps them with 64-bit compare-and-swap).
 pub const ELIMINATE_MAP: &str = "ELIMINATE";
 pub const ELIMINATION_WINDOW: usize = 1024;
 pub const SEEN: u32 = 1 << 31;
@@ -89,6 +90,8 @@ pub const fn redundancy_key(session: u32, qfi: u8) -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Redundant {
     /// The next DL QFI Sequence Number (TS 38.415 §5.5.3.18), 24 bits.
+    /// The program counts it with compare-and-swap on the 64-bit word it
+    /// and `teid` make, first in the value (which is 8-octet aligned).
     pub sequence: u32,
     pub teid: u32,
     pub gnb_ipv4: u32,

@@ -86,8 +86,8 @@ this on the authorized 5QI, operator policy, and whether the gNB accepts.
 - **Uplink elimination in XDP.**
   - Each redundant (session, QFI) gets a window of 1024 slots in a hash
     map, keyed by the session index and QFI. The slot for a packet is its
-    sequence number mod 1024. The slot holds the last sequence number
-    seen there, plus a "seen" bit.
+    sequence number mod 1024. The slot is a 64-bit word that holds the
+    last sequence number seen there, plus a "seen" bit.
   - A packet whose number is already in its slot is a duplicate and is
     dropped. Otherwise the program writes the number with an atomic
     compare-and-swap. If the swap finds that another CPU wrote the same
@@ -107,8 +107,9 @@ this on the authorized 5QI, operator policy, and whether the gNB accepts.
     index and QFI, and its value holds the flow's counter. A lookup
     happens only once a redundant flow exists (`CONFIG_REDUNDANT`).
   - The program takes the flow's next sequence number with a bounded
-    compare-and-swap loop. The BPF backend compiled fetch-and-add without
-    returning the old value. It writes the number into the PDU Session
+    compare-and-swap loop on the 64-bit word that holds the counter and
+    the TEID. The swap changes only the counter. The BPF backend compiled
+    fetch-and-add without returning the old value. It writes the number into the PDU Session
     Container with SNP set. The container is then two units, as with a
     PPI.
   - It sends the primary copy from XDP as today. It copies the packet,
@@ -124,10 +125,13 @@ this on the authorized 5QI, operator policy, and whether the gNB accepts.
     are low-rate URLLC traffic, so this cost is acceptable. A kernel
     clone (TC `bpf_clone_redirect`) would need a second program type. It
     stays an option if the rate matters.
-- **Atomics.** The eBPF object is built for BPF CPU v3, which has atomic
-  fetch-and-add and compare-and-swap. These need Linux 5.12. The UPF
-  already needs 5.18, for `bpf_xdp_load_bytes`. Neither is a helper call,
-  so the licence rules of ADR 0004 are unaffected.
+- **Atomics.** Both use 64-bit compare-and-swap, which LLVM emits for the
+  default BPF CPU. It needs Linux 5.12; the UPF already needs 5.18, for
+  `bpf_xdp_load_bytes`. It is not a helper call, so the licence rules of
+  ADR 0004 are unaffected. The 32-bit atomics need ALU32 code (BPF CPU
+  v3). With ALU32, LLVM spilled a register that a helper call had just
+  clobbered, in `upf_n3`, and the verifier rejected the program. So the
+  object stays on the default CPU.
 - **Usage.** URRs count only the primary uplink copy that is forwarded
   and the primary downlink copy, so the flow is counted once.
 - **Removal.** Null-length IE 255 and IE 270 are handled, and so is
@@ -173,13 +177,13 @@ this on the authorized 5QI, operator policy, and whether the gNB accepts.
    Created PDR's second F-TEID.
 2. UPF: session model and N4 handling for the second tunnel, with N4
    tests.
-3. UPF eBPF: CPU v3, uplink elimination, downlink sequence numbers, and
+3. UPF eBPF: uplink elimination, downlink sequence numbers, and
    the ring buffer copy to userspace for the second tunnel; the lab test.
 4. SMF: `redundant-5qis`, PFCP and N2.
 
 ## Consequences
 
-- The eBPF object needs BPF CPU v3, so kernels older than 5.12 cannot
+- The eBPF object uses BPF atomics, so kernels older than 5.12 cannot
   load it. They are already unsupported.
 - The second downlink copy goes through userspace. It is slower than the
   primary and costs CPU per packet. It still reaches the gNB, which

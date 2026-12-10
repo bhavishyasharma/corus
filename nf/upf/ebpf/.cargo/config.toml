@@ -1,11 +1,5 @@
 [build]
 target = "bpfel-unknown-none"
 
-# BPF CPU v3: atomic fetch-and-add and compare-and-swap (redundant
-# transmission, ADR 0013), Linux 5.12 and later. rustc passes the CPU on
-# to bpf-linker.
-[target.bpfel-unknown-none]
-rustflags = ["-C", "target-cpu=v3"]
-
 [unstable]
 build-std = ["core"]

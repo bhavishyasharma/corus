@@ -100,7 +100,7 @@ pub struct Ebpf {
     /// Redundant QoS flows' second downlink tunnels, and the uplink flows
     /// whose duplicates are eliminated (ADR 0013).
     redundant: Mutex<HashMap<MapData, u64, [u8; Redundant::SIZE]>>,
-    eliminate: Mutex<HashMap<MapData, u64, [u32; ELIMINATION_WINDOW]>>,
+    eliminate: Mutex<HashMap<MapData, u64, [u64; ELIMINATION_WINDOW]>>,
 }
 
 impl std::fmt::Debug for Ebpf {
@@ -828,7 +828,7 @@ impl Datapath for Ebpf {
         let mut map = lock(&self.eliminate);
         if on {
             if map.get(&key, 0).is_err() {
-                map.insert(&key, &[0u32; ELIMINATION_WINDOW], 0)?;
+                map.insert(&key, &[0u64; ELIMINATION_WINDOW], 0)?;
             }
             lock(&self.config).set(CONFIG_REDUNDANT, &1, 0)?;
         } else {

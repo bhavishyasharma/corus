@@ -60,7 +60,7 @@
 //!   flow's second tunnel, to `REDUNDANT_COPIES` for userspace to send
 //!   down that tunnel. An uplink G-PDU of a flow in `ELIMINATE` whose UL
 //!   QFI Sequence Number was already seen (on either tunnel, on any CPU)
-//!   is dropped. Both use atomic instructions (BPF CPU v3), not helpers.
+//!   is dropped. Both use 64-bit compare-and-swap (BPF_ATOMIC, Linux 5.12), not helpers.
 //!
 //! Only helpers that are not GPL-only are used (map lookups,
 //! `bpf_xdp_adjust_head`, `bpf_redirect`, `bpf_xdp_load_bytes`, `bpf_csum_diff` and the ring
@@ -239,7 +239,7 @@ static REDUNDANT: HashMap<u64, Redundant> = HashMap::with_max_entries(65_536, 0)
 /// The windows of UL QFI Sequence Numbers seen, by uplink QoS flow
 /// (`ELIMINATE_MAP`); allocated as flows are added.
 #[map(name = "ELIMINATE")]
-static ELIMINATE: HashMap<u64, [u32; ELIMINATION_WINDOW]> = HashMap::with_max_entries(16_384, BPF_F_NO_PREALLOC);
+static ELIMINATE: HashMap<u64, [u64; ELIMINATION_WINDOW]> = HashMap::with_max_entries(16_384, BPF_F_NO_PREALLOC);
 
 /// Downlink packets for userspace to send down their flow's second
 /// tunnel (`REDUNDANT_COPIES_MAP`).
@@ -1860,7 +1860,7 @@ fn redundant_copy(ctx: &XdpContext, key: u64, len: u32) -> u32 {
         return 0;
     };
     // Numbered by whichever CPU gets there first.
-    let sequence = take_number(unsafe { ptr::addr_of_mut!((*r).sequence) });
+    let sequence = take_number(r as *mut u64);
     if len == 0 || len as usize > BUFFERED_MAX {
         count(COUNTER_DROPPED);
         return sequence | NUMBERED;
@@ -1887,28 +1887,29 @@ fn redundant_copy(ctx: &XdpContext, key: u64, len: u32) -> u32 {
     sequence | NUMBERED
 }
 
-/// The next number of a counter, taken with compare-and-swap (the BPF
-/// backend's fetch-and-add does not reliably return the old value): a few
-/// tries, then, if other CPUs keep winning, the number it saw.
+/// The next number of a [`Redundant`]'s counter, its `sequence`, taken
+/// with compare-and-swap on the 64-bit word it shares with `teid` (the low
+/// half: little-endian), which the swap leaves as it was. 64 bits because
+/// the 32-bit atomics need ALU32 codegen (BPF CPU v3), with which LLVM
+/// spills registers a helper call has clobbered and the verifier rejects
+/// the program; and the BPF backend's fetch-and-add does not reliably
+/// return the old value. A few tries, then, if other CPUs keep winning,
+/// the number it saw.
 #[inline(always)]
-fn take_number(counter: *mut u32) -> u32 {
-    let mut seen = unsafe { ptr::read_volatile(counter) };
+fn take_number(word: *mut u64) -> u32 {
+    let mut seen = unsafe { ptr::read_volatile(word) };
     let mut tries = 0;
     while tries < 4 {
-        let (now, swapped) = unsafe {
-            atomic_cxchg::<u32, { AtomicOrdering::Relaxed }, { AtomicOrdering::Relaxed }>(
-                counter,
-                seen,
-                seen.wrapping_add(1),
-            )
-        };
+        let next = seen & !0xffff_ffff | u64::from((seen as u32).wrapping_add(1));
+        let (now, swapped) =
+            unsafe { atomic_cxchg::<u64, { AtomicOrdering::Relaxed }, { AtomicOrdering::Relaxed }>(word, seen, next) };
         if swapped {
             break;
         }
         seen = now;
         tries += 1;
     }
-    seen & 0x00ff_ffff
+    seen as u32 & 0x00ff_ffff
 }
 
 /// Redundant transmission (TS 29.244 §5.24.2.4): whether an uplink packet
@@ -1923,15 +1924,15 @@ fn duplicate(key: u64, sequence: u32) -> bool {
         return false;
     };
     let slot = sequence as usize & (ELIMINATION_WINDOW - 1);
-    let seen = sequence | SEEN;
-    let cell = unsafe { (window as *mut u32).add(slot) };
+    let seen = u64::from(sequence | SEEN);
+    let cell = unsafe { (window as *mut u64).add(slot) };
     // A plain load (BPF has no atomic one); the swap decides.
     let old = unsafe { ptr::read_volatile(cell) };
     if old == seen {
         return true;
     }
     let (now, swapped) =
-        unsafe { atomic_cxchg::<u32, { AtomicOrdering::Relaxed }, { AtomicOrdering::Relaxed }>(cell, old, seen) };
+        unsafe { atomic_cxchg::<u64, { AtomicOrdering::Relaxed }, { AtomicOrdering::Relaxed }>(cell, old, seen) };
     !swapped && now == seen
 }
 
