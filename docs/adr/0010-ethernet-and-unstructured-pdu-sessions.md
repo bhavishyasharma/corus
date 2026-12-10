@@ -230,7 +230,7 @@ Build Ethernet first, then Unstructured. Build it in these steps:
        built in a per-CPU map, to leave stack for the new paths.
      - Tests: n4_session `non_ip_sessions`; SMF `unstructured_takes_no_pcc_rules`;
        in the lab, a payload that is not IP goes to the DN host from
-       `fd00:45:9::1` and the answer comes back to the gNB bare.
+       `fd00:45:0:9::1` and the answer comes back to the gNB bare.
 
 ## Consequences
 

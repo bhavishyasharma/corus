@@ -42,7 +42,7 @@
 # learned, and the answer reaches the gNB as a whole frame. Last, N6
 # tunnels over IPv6: a session (UE 10.45.0.10) whose traffic goes to the
 # DN host in UDP/IPv6, port 7778, and an Unstructured session (ADR 0010
-# step 6, N6 address fd00:45:9::1) whose payloads go to the DN host's
+# step 6, N6 address fd00:45:0:9::1) whose payloads go to the DN host's
 # port 7779 in UDP/IPv6; the host answers both, and the answers reach the
 # gNB (the Unstructured one as the bare payload).
 set -euo pipefail
@@ -984,7 +984,7 @@ echo "PASS: Ethernet PDU sessions" | tee -a "$RUN/test.out"
 PFCP_SESSION_BIND=127.0.0.10:0 PFCP_SESSION_N6_TUNNEL='[fd00:201::2]:7778' \
   "$B/pfcp-session" 127.0.0.2:8805 10.45.0.10 10.200.0.2 $UDP6_TUNNEL_TEID \
   > "$RUN/pfcp-session-udp6.out" 2>&1 &
-PFCP_SESSION_BIND=127.0.0.11:0 PFCP_SESSION_NON_IP=1 PFCP_SESSION_UE_IPV6=fd00:45:9::1 \
+PFCP_SESSION_BIND=127.0.0.11:0 PFCP_SESSION_NON_IP=1 PFCP_SESSION_UE_IPV6=fd00:45:0:9::1 \
   PFCP_SESSION_N6_TUNNEL='[fd00:201::2]:7779' \
   "$B/pfcp-session" 127.0.0.2:8805 - 10.200.0.2 $NON_IP_TEID \
   > "$RUN/pfcp-session-non-ip.out" 2>&1 &
@@ -1104,7 +1104,7 @@ then RAN_OK=1; else RAN_OK=0; fi
 wait $DN_PID || true
 tee -a "$RUN/test.out" < "$RUN/n6-tunnels6.out"
 [ "$RAN_OK" = 1 ] || { echo "FAIL: an answer through an IPv6 N6 tunnel did not reach the gNB"; exit 1; }
-grep -q "unstructured payload from fd00:45:9::1 port 7779" "$RUN/n6-tunnels6.out" \
+grep -q "unstructured payload from fd00:45:0:9::1 port 7779" "$RUN/n6-tunnels6.out" \
   || { echo "FAIL: the Unstructured payload did not come from the session's N6 address and the server's port"; exit 1; }
 grep -q "answered [1-9][0-9]* UDP/IPv6 tunnelled datagrams and [1-9]" "$RUN/n6-tunnels6.out" \
   || { echo "FAIL: the DN host did not get both sessions' datagrams"; exit 1; }
