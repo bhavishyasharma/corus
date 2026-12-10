@@ -1018,13 +1018,32 @@ tunnel = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
 tunnel.bind(("fd00:201::2", 7778))
 unstructured = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
 unstructured.bind(("fd00:201::2", 7779))
+# Every UDP/IPv6 frame on dn0 to or from port 7779, both ways, with its
+# checksum checked: where an Unstructured payload stops, if it does.
+sniff = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x86dd))
+sniff.bind(("dn0", 0))
+def frame(f, pkttype):
+    ip = f[14:]
+    if len(ip) < 48 or ip[6] != 17:
+        return
+    sport, dport, length = struct.unpack("!HHH", ip[40:46])
+    if 7779 not in (sport, dport):
+        return
+    udp = ip[40:40 + length]
+    pseudo = ip[8:40] + struct.pack("!IxxxB", length, 17)
+    good = csum(pseudo + udp) == 0
+    print(f"dn0 {'out' if pkttype == 4 else 'in'}: {socket.inet_ntop(socket.AF_INET6, ip[8:24])} port {sport}"
+          f" to {socket.inet_ntop(socket.AF_INET6, ip[24:40])} port {dport}, {length - 8} octets,"
+          f" checksum {'good' if good else 'bad'}, payload {udp[8:24]!r}")
 seen = {"udp6": 0, "unstructured": 0}
 end = time.time() + 10
 while time.time() < end:
-    ready, _, _ = select.select([tunnel, unstructured], [], [], 0.5)
+    ready, _, _ = select.select([tunnel, unstructured, sniff], [], [], 0.5)
     for sock in ready:
         data, frm = sock.recvfrom(4096)
-        if sock is tunnel:
+        if sock is sniff:
+            frame(data, frm[2])
+        elif sock is tunnel:
             reply = answer(data)
             if reply:
                 seen["udp6"] += 1
@@ -1036,7 +1055,7 @@ while time.time() < end:
 print(f"DN host answered {seen['udp6']} UDP/IPv6 tunnelled datagrams and {seen['unstructured']} Unstructured payloads")
 PY
 DN_PID=$!
-ip netns exec ran python3 - "$UDP6_UL_TEID" "$UDP6_TUNNEL_TEID" "$NON_IP_UL_TEID" "$NON_IP_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+if ip netns exec ran python3 - "$UDP6_UL_TEID" "$UDP6_TUNNEL_TEID" "$NON_IP_UL_TEID" "$NON_IP_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
 import socket, struct, sys, time
 def csum(b):
     if len(b) % 2: b += b"\0"
@@ -1081,8 +1100,10 @@ through("UDP/IPv6", sys.argv[1], sys.argv[2], udp4("10.45.0.10", "10.204.0.1", 7
 through("Unstructured", sys.argv[3], sys.argv[4], b"\x00corus unstructured",
         lambda p: p == b"unstructured \x00corus unstructured")
 PY
+then RAN_OK=1; else RAN_OK=0; fi
 wait $DN_PID || true
 tee -a "$RUN/test.out" < "$RUN/n6-tunnels6.out"
+[ "$RAN_OK" = 1 ] || { echo "FAIL: an answer through an IPv6 N6 tunnel did not reach the gNB"; exit 1; }
 grep -q "unstructured payload from fd00:45:9::1 port 7779" "$RUN/n6-tunnels6.out" \
   || { echo "FAIL: the Unstructured payload did not come from the session's N6 address and the server's port"; exit 1; }
 grep -q "answered [1-9][0-9]* UDP/IPv6 tunnelled datagrams and [1-9]" "$RUN/n6-tunnels6.out" \
