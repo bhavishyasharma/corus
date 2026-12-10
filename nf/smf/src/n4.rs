@@ -34,6 +34,20 @@ pub struct N4 {
     remote_seids: Mutex<HashMap<u64, u64>>,
     reports_tx: mpsc::UnboundedSender<Report>,
     reports: Mutex<Option<mpsc::UnboundedReceiver<Report>>>,
+    /// The UPF's newest load and overload information (TS 29.244 §6.2.8,
+    /// §6.2.9; ADR 0012), the overload with when it ends (`None`: never).
+    load: Mutex<Option<ies::LoadControl>>,
+    overload: Mutex<Option<(ies::OverloadControl, Option<std::time::Instant>)>>,
+    /// New sessions asked for, for shedding a share of them.
+    asked: AtomicU32,
+}
+
+/// The CP Function Features this SMF has (§8.2.58): LOAD and OVRL.
+fn cp_function_features() -> Ie {
+    Ie::new(
+        t::CP_FUNCTION_FEATURES,
+        vec![ies::cp_function_features::LOAD | ies::cp_function_features::OVRL],
+    )
 }
 
 /// What the UPF reported about a session, by the SMF's SEID.
@@ -52,6 +66,10 @@ pub enum Report {
     QosMonitoring(u64, Vec<(u8, u8, ies::QosMeasurement)>),
     /// GTP-U path packet delays (TS 29.244 §5.24.5), from a Node Report.
     PathQos(Vec<ies::PathQosReport>),
+    /// User plane paths that failed (`true`) or recovered (`false`): the
+    /// remote GTP-U peers of a Node Report's User Plane Path Failure or
+    /// Recovery Report (TS 29.244 §5.12).
+    UserPlanePaths(Vec<std::net::IpAddr>, bool),
     /// MAC addresses behind an Ethernet session's UE, detected and removed
     /// (TS 29.244 §5.13.5).
     MacAddresses(u64, MacReport),
@@ -156,11 +174,64 @@ impl N4 {
             next_sequence: AtomicU32::new(1),
             pending: Mutex::default(),
             associated: watch::channel(false).0,
+            load: Mutex::default(),
+            overload: Mutex::default(),
+            asked: AtomicU32::new(0),
         });
         tokio::spawn(n4.clone().receive());
         tokio::spawn(n4.clone().associate());
         tracing::info!(addr = %local, upf = %upf, "SMF serving N4");
         Ok(n4)
+    }
+
+    /// Keep the UPF's load and overload information in `message`, if newer
+    /// than what is kept (by sequence number).
+    fn note_load(&self, message: &Message) {
+        if let Some(l) = message
+            .ie(t::LOAD_CONTROL_INFORMATION)
+            .and_then(|i| ies::LoadControl::from_ie(i).ok())
+        {
+            let mut kept = self.load.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.is_none_or(|k| l.sequence > k.sequence) {
+                if kept.is_none_or(|k| k.metric != l.metric) {
+                    tracing::info!(upf = %self.upf, load = l.metric, "UPF load");
+                }
+                *kept = Some(l);
+            }
+        }
+        if let Some(o) = message
+            .ie(t::OVERLOAD_CONTROL_INFORMATION)
+            .and_then(|i| ies::OverloadControl::from_ie(i).ok())
+        {
+            let mut kept = self.overload.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.is_none_or(|(k, _)| o.sequence > k.sequence) {
+                if o.metric > 0 {
+                    tracing::warn!(upf = %self.upf, reduction = o.metric, period = ?o.period, "UPF overloaded: shedding new sessions");
+                } else if kept.is_some_and(|(k, _)| k.metric > 0) {
+                    tracing::info!(upf = %self.upf, "UPF no longer overloaded");
+                }
+                let until = o
+                    .period
+                    .map(|s| std::time::Instant::now() + Duration::from_secs(u64::from(s)));
+                *kept = Some((o, until));
+            }
+        }
+    }
+
+    /// Whether to take one more new session: while the UPF's overload
+    /// holds, its reduction metric is the percentage turned away (TS
+    /// 29.244 §6.2.9), spread evenly.
+    pub fn admits_session(&self) -> bool {
+        let reduction = match *self.overload.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some((o, until)) if until.is_none_or(|u| std::time::Instant::now() < u) => u32::from(o.metric),
+            _ => 0,
+        };
+        if reduction == 0 {
+            return true;
+        }
+        let n = self.asked.fetch_add(1, Ordering::Relaxed);
+        // Of each 100 sessions asked for, `reduction` are turned away.
+        (n % 100) * reduction / 100 == ((n % 100) + 1) * reduction / 100
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -207,7 +278,11 @@ impl N4 {
     /// Set up the association (TS 29.244 §6.2.6), retrying until the UPF accepts.
     async fn associate(self: Arc<Self>) {
         loop {
-            let ies = vec![self.node_id.to_ie(), ies::recovery_time_stamp(self.recovery)];
+            let ies = vec![
+                self.node_id.to_ie(),
+                ies::recovery_time_stamp(self.recovery),
+                cp_function_features(),
+            ];
             match self.request(m::ASSOCIATION_SETUP_REQUEST, None, ies).await {
                 Ok(_) => {
                     tracing::info!(upf = %self.upf, "PFCP association set up");
@@ -272,6 +347,7 @@ impl N4 {
                     continue;
                 }
             };
+            self.note_load(&message);
             if corus_pfcp::is_request(message.message_type()) {
                 self.answer(&message, from).await;
             } else if let Some(tx) = self
@@ -305,6 +381,7 @@ impl N4 {
                         self.node_id.to_ie(),
                         ies::cause(cause::REQUEST_ACCEPTED),
                         ies::recovery_time_stamp(self.recovery),
+                        cp_function_features(),
                     ],
                 )
             }
@@ -314,6 +391,23 @@ impl N4 {
                     .and_then(|r| r.octets())
                     .and_then(|o| o.first().copied())
                     .unwrap_or(0);
+                for (flag, report, failed) in [
+                    (ies::node_report_type::UPFR, t::USER_PLANE_PATH_FAILURE_REPORT, true),
+                    (ies::node_report_type::UPRR, t::USER_PLANE_PATH_RECOVERY_REPORT, false),
+                ] {
+                    if flags & flag == 0 {
+                        continue;
+                    }
+                    let peers: Vec<std::net::IpAddr> = request
+                        .all(report)
+                        .flat_map(|r| r.all(t::REMOTE_GTP_U_PEER))
+                        .filter_map(|p| ies::RemotePeer::from_ie(p).ok())
+                        .map(|p| p.address)
+                        .collect();
+                    if !peers.is_empty() {
+                        let _ = self.reports_tx.send(Report::UserPlanePaths(peers, failed));
+                    }
+                }
                 if flags & ies::node_report_type::GPQR != 0 {
                     let reports: Vec<ies::PathQosReport> = request
                         .all(t::GTP_U_PATH_QOS_REPORT)
@@ -412,6 +506,55 @@ impl N4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The UPF's overload sheds its reduction metric's share of new
+    /// sessions while it holds; older information is ignored, and a
+    /// metric of 0 ends it.
+    #[tokio::test]
+    async fn overload_sheds_sessions() {
+        let n4 = N4::start("127.0.0.1:0".parse().unwrap(), "127.0.0.1:9".parse().unwrap())
+            .await
+            .unwrap();
+        let with = |o: ies::OverloadControl| {
+            Message::new(
+                m::SESSION_ESTABLISHMENT_RESPONSE,
+                Some(1),
+                1,
+                vec![ies::cause(cause::REQUEST_ACCEPTED), o.to_ie()],
+            )
+        };
+        let admitted = |n4: &N4| (0..100).filter(|_| n4.admits_session()).count();
+        assert_eq!(admitted(&n4), 100);
+        let overload = ies::OverloadControl {
+            sequence: 10,
+            metric: 30,
+            period: Some(60),
+            aoci: true,
+        };
+        n4.note_load(&with(overload));
+        assert_eq!(admitted(&n4), 70);
+        // Older: ignored.
+        n4.note_load(&with(ies::OverloadControl {
+            sequence: 9,
+            metric: 0,
+            ..overload
+        }));
+        assert_eq!(admitted(&n4), 70);
+        n4.note_load(&with(ies::OverloadControl {
+            sequence: 11,
+            metric: 0,
+            period: Some(0),
+            ..overload
+        }));
+        assert_eq!(admitted(&n4), 100);
+        // Ran out: a period of 0 with a metric.
+        n4.note_load(&with(ies::OverloadControl {
+            sequence: 12,
+            period: Some(0),
+            ..overload
+        }));
+        assert_eq!(admitted(&n4), 100);
+    }
 
     #[test]
     fn mac_reports() {

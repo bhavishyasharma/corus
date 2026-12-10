@@ -191,7 +191,12 @@ item when it lands, with the commit.
   Framed-IPv6-Route (FRRT) from the subscription through the SMF;
   longest-prefix downlink to the session, and the uplink source check;
   the PCF's BSF binding carries them.
-- [ ] **F10** Node Report (user plane path failure), Session Set
-  Modification, load and overload control.
+- [x] **F10** Node-level PFCP: design in ADR 0012. GTP-U path
+  supervision by Echo Request (vsData `gtpu-echo-interval-ms`,
+  `gtpu-t3-ms`, `gtpu-n3`), reported per SMF with Node Report UPFR and
+  UPRR; Session Set Modification moves sessions to an alternative SMF;
+  load and overload control (LOAD, OVRL) from `max-sessions` and
+  `overload-threshold`, and the SMF sheds that share of new PDU sessions
+  with 5GSM cause #26.
 - [ ] **F11** Redundant transmission (URLLC), ATSSS, TSN, 5G LAN, MBS,
   lawful interception: each its own design first.

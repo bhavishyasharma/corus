@@ -306,6 +306,18 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                     n4::Report::MacAddresses(seid, macs) => {
                         tokio::spawn(smf.mac_addresses(seid, macs));
                     }
+                    // Logged: what to do about the sessions on a failed
+                    // path is left for later (ADR 0012).
+                    n4::Report::UserPlanePaths(peers, true) => {
+                        for peer in peers {
+                            tracing::warn!(%peer, "the UPF reports a user plane path failure");
+                        }
+                    }
+                    n4::Report::UserPlanePaths(peers, false) => {
+                        for peer in peers {
+                            tracing::info!(%peer, "the UPF reports a user plane path recovered");
+                        }
+                    }
                     n4::Report::PathQos(reports) => {
                         for r in reports {
                             tracing::info!(peer = %r.peer.address, trigger = r.trigger, information = ?r.information, "GTP-U path QoS report");

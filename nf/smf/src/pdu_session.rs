@@ -79,6 +79,17 @@ async fn create(
         tracing::warn!(%supi, dnn = ?dnn_name, "unknown DNN");
         return Ok(create_error(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED"));
     };
+    // An overloaded UPF asks for fewer new sessions (TS 29.244 §6.2.9,
+    // ADR 0012).
+    if !smf.n4.admits_session() {
+        tracing::warn!(%supi, "PDU session refused: the UPF is overloaded");
+        return Ok(create_error(
+            psi,
+            pti,
+            cause::INSUFFICIENT_RESOURCES,
+            "INSUFFICIENT_RESOURCES_SLICE_DNN",
+        ));
+    }
     // The slice the AMF chose, or the DNN's.
     let s_nssai = serde_json::to_value(&data.s_nssai)
         .ok()
