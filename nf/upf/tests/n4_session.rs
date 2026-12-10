@@ -2371,6 +2371,66 @@ async fn traffic_redirection() {
     assert_eq!(routes(), vec![(ROUTE_REDIRECT, 0, 80)], "unchanged");
 }
 
+/// An Ethernet PDU session's rules on Network Instance `dnn`: its uplink
+/// to N6, with proxying, and its downlink (ETHI) to TEID 0x88.
+fn ethernet_rules(dnn: &str) -> Vec<Ie> {
+    vec![
+        Ie::grouped(
+            t::CREATE_PDR,
+            vec![
+                ies::pdr_id(1),
+                ies::precedence(255),
+                Ie::grouped(
+                    t::PDI,
+                    vec![
+                        ies::source_interface(interface::ACCESS),
+                        FTeid::Choose {
+                            ipv4: true,
+                            ipv6: false,
+                            choose_id: Some(1),
+                        }
+                        .to_ie(),
+                        ies::network_instance(dnn),
+                    ],
+                ),
+                ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+                ies::far_id(1),
+            ],
+        ),
+        Ie::grouped(
+            t::CREATE_FAR,
+            vec![
+                ies::far_id(1),
+                ies::apply_action(ies::apply_action::FORW),
+                Ie::grouped(
+                    t::FORWARDING_PARAMETERS,
+                    vec![
+                        ies::destination_interface(interface::CORE),
+                        ies::proxying(ies::proxying::ARP | ies::proxying::INS),
+                    ],
+                ),
+            ],
+        ),
+        Ie::grouped(
+            t::CREATE_PDR,
+            vec![
+                ies::pdr_id(2),
+                ies::precedence(255),
+                Ie::grouped(
+                    t::PDI,
+                    vec![
+                        ies::source_interface(interface::CORE),
+                        ies::network_instance(dnn),
+                        ies::ethernet_pdu_session_information(),
+                    ],
+                ),
+                ies::far_id(2),
+            ],
+        ),
+        far_to(2, interface::ACCESS, Some((GNB, 0x88))),
+    ]
+}
+
 /// Ethernet and Non-IP (Unstructured) PDU sessions (PDN Type, TS 29.244
 /// §8.2.79, ADR 0010). An Ethernet session on a Network Instance with an
 /// Ethernet data network gets an uplink rule that sends its frames there
@@ -2405,78 +2465,21 @@ async fn ethernet_sessions() {
         .unwrap();
     let mut smf = Peer::new(addr).await;
     smf.associate(1).await;
-    let rules = |dnn: &str| {
-        vec![
-            Ie::grouped(
-                t::CREATE_PDR,
-                vec![
-                    ies::pdr_id(1),
-                    ies::precedence(255),
-                    Ie::grouped(
-                        t::PDI,
-                        vec![
-                            ies::source_interface(interface::ACCESS),
-                            FTeid::Choose {
-                                ipv4: true,
-                                ipv6: false,
-                                choose_id: Some(1),
-                            }
-                            .to_ie(),
-                            ies::network_instance(dnn),
-                        ],
-                    ),
-                    ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
-                    ies::far_id(1),
-                ],
-            ),
-            Ie::grouped(
-                t::CREATE_FAR,
-                vec![
-                    ies::far_id(1),
-                    ies::apply_action(ies::apply_action::FORW),
-                    Ie::grouped(
-                        t::FORWARDING_PARAMETERS,
-                        vec![
-                            ies::destination_interface(interface::CORE),
-                            ies::proxying(ies::proxying::ARP | ies::proxying::INS),
-                        ],
-                    ),
-                ],
-            ),
-            Ie::grouped(
-                t::CREATE_PDR,
-                vec![
-                    ies::pdr_id(2),
-                    ies::precedence(255),
-                    Ie::grouped(
-                        t::PDI,
-                        vec![
-                            ies::source_interface(interface::CORE),
-                            ies::network_instance(dnn),
-                            ies::ethernet_pdu_session_information(),
-                        ],
-                    ),
-                    ies::far_id(2),
-                ],
-            ),
-            far_to(2, interface::ACCESS, Some((GNB, 0x88))),
-        ]
-    };
     let refused = |r: &corus_pfcp::Message| {
         cause_of(r) == cause::SERVICE_NOT_SUPPORTED
             && r.ie(t::OFFENDING_IE).and_then(|o| o.octets()) == Some(&t::PDN_TYPE.to_be_bytes()[..])
     };
-    let mut other = rules("internet");
+    let mut other = ethernet_rules("internet");
     other.insert(0, ies::pdn_type(ies::pdn_type::ETHERNET));
     assert!(
         refused(&smf.establish_with(0x71, other).await),
         "no Ethernet data network"
     );
-    let mut non_ip = rules("factory");
+    let mut non_ip = ethernet_rules("factory");
     non_ip.insert(0, ies::pdn_type(ies::pdn_type::NON_IP));
     assert!(refused(&smf.establish_with(0x72, non_ip).await), "Non-IP");
 
-    let mut ethernet = rules("factory");
+    let mut ethernet = ethernet_rules("factory");
     ethernet.insert(0, ies::pdn_type(ies::pdn_type::ETHERNET));
     let established = smf.establish_with(0x73, ethernet).await;
     assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
@@ -2566,4 +2569,147 @@ async fn ethernet_sessions() {
     assert_eq!(learned(), 0);
     assert!(proxied().is_empty());
     assert_eq!(flooded(), 1, "not to another data network's sessions");
+}
+
+/// MAC address reporting (TS 29.244 §5.13.5): a URR with MACAR reports
+/// the addresses learned behind the UE, and those quiet for its Ethernet
+/// Inactivity Timer, which are forgotten. Ethernet Context Information
+/// (§5.13.6) puts addresses behind the UE without reporting them.
+#[tokio::test]
+async fn mac_address_reporting() {
+    use corus_pfcp::types::message as m;
+    use corus_upf::config::{Config, EthernetNetwork, N3Config};
+    use corus_upf_common::MacKey;
+    use report_trigger as rt;
+    let config = Config {
+        n3: N3Config {
+            address: N3,
+            address6: None,
+            interface: "lo".into(),
+        },
+        ethernet_networks: vec![EthernetNetwork {
+            network_instances: vec!["factory".into()],
+            interface: "veth-lan".into(),
+        }],
+        ..Default::default()
+    };
+    let memory = std::sync::Arc::new(corus_upf::datapath::Memory::default());
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    corus_upf::serve(&config, socket, memory.clone(), std::future::pending())
+        .await
+        .unwrap();
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let mut rules = ethernet_rules("factory");
+    if let corus_pfcp::Value::Grouped(pdr) = &mut rules[0].value {
+        pdr.push(ies::urr_id(1));
+    }
+    rules.insert(0, ies::pdn_type(ies::pdn_type::ETHERNET));
+    rules.push(Ie::grouped(
+        t::CREATE_URR,
+        vec![
+            ies::urr_id(1),
+            ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM),
+            ies::reporting_triggers(rt::MACAR_REPORTING),
+            ies::ethernet_inactivity_timer(2),
+        ],
+    ));
+    let established = smf.establish_with(0x74, rules).await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let session = memory.uplink.lock().unwrap().values().next().unwrap().session;
+    let a = MacKey {
+        network: 1,
+        vlan: 0,
+        mac: [0x02, 0, 0, 0, 0, 0x0a],
+    };
+    let b = MacKey {
+        network: 1,
+        vlan: 5,
+        mac: [0x02, 0, 0, 0, 0, 0x0b],
+    };
+    memory.uplink_frame(session, a);
+
+    // The MAC address lists in Session Report Requests for `for_ms`.
+    let lists = async |smf: &mut Peer, for_ms: u64| {
+        let mut out: Vec<(u16, ies::MacAddresses)> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(for_ms);
+        while std::time::Instant::now() < deadline {
+            let Some(r) = smf.recv(std::time::Duration::from_millis(200)).await else {
+                continue;
+            };
+            if r.message_type() != m::SESSION_REPORT_REQUEST {
+                continue;
+            }
+            for u in r.all(t::USAGE_REPORT_80) {
+                let trigger = ies::read_triggers(u.child(t::USAGE_REPORT_TRIGGER).unwrap()).unwrap();
+                assert_eq!(trigger, rt::MACAR);
+                assert!(
+                    u.child(t::VOLUME_MEASUREMENT).is_none(),
+                    "no measurement with MACAR alone"
+                );
+                let info = u
+                    .child(t::ETHERNET_TRAFFIC_INFORMATION)
+                    .expect("Ethernet Traffic Information");
+                for l in info.children() {
+                    out.push((l.ty, ies::MacAddresses::from_ie(l).unwrap()));
+                }
+            }
+            smf.send(&corus_pfcp::Message::new(
+                m::SESSION_REPORT_RESPONSE,
+                Some(0),
+                r.header.sequence_number,
+                vec![ies::cause(cause::REQUEST_ACCEPTED)],
+            ))
+            .await;
+        }
+        out
+    };
+    // Learned: reported. Frames from it keep it.
+    let first = lists(&mut smf, 1500).await;
+    assert_eq!(
+        first,
+        vec![(
+            t::MAC_ADDRESSES_DETECTED,
+            ies::MacAddresses {
+                macs: vec![a.mac],
+                ..Default::default()
+            }
+        )]
+    );
+    for _ in 0..3 {
+        memory.uplink_frame(session, a);
+        assert!(lists(&mut smf, 1000).await.is_empty());
+    }
+    assert!(memory.macs.lock().unwrap().contains_key(&a));
+
+    // From the previous anchor: behind the UE, not reported.
+    let context = ies::MacAddresses {
+        macs: vec![b.mac],
+        c_vid: Some(5),
+        s_vid: None,
+    };
+    let response = smf
+        .modify(
+            seid,
+            vec![Ie::grouped(
+                t::ETHERNET_CONTEXT_INFORMATION,
+                vec![context.to_ie(t::MAC_ADDRESSES_DETECTED)],
+            )],
+        )
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert_eq!(memory.macs.lock().unwrap().get(&b), Some(&session));
+
+    // Quiet for the timer: both forgotten and reported removed.
+    let removed = lists(&mut smf, 4000).await;
+    let mut gone: Vec<(Option<u16>, [u8; 6])> = removed
+        .iter()
+        .inspect(|(ty, _)| assert_eq!(*ty, t::MAC_ADDRESSES_REMOVED))
+        .flat_map(|(_, l)| l.macs.iter().map(|m| (l.c_vid, *m)))
+        .collect();
+    gone.sort();
+    assert_eq!(gone, vec![(None, a.mac), (Some(5), b.mac)]);
+    assert!(memory.macs.lock().unwrap().is_empty());
 }

@@ -112,6 +112,13 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// Neighbour Solicitations the datapath answers with `mac`; `None`
     /// stops.
     fn set_proxy(&self, key: ProxyKey, mac: Option<[u8; 6]>) -> anyhow::Result<()>;
+    /// When the uplink last had a frame from a learned MAC address, on
+    /// [`Datapath::clock_ns`]'s clock (0: not since it was learned); `None`
+    /// if it is not learned.
+    fn mac_seen(&self, key: MacKey) -> Option<u64>;
+    /// The interface (ifindex) of Ethernet data network `network` (its
+    /// index from 1), which [`MacKey`]s name.
+    fn ethernet_interface(&self, network: u32) -> Option<u32>;
     /// The clock the windows' times are on (the programs' CLOCK_MONOTONIC),
     /// in nanoseconds.
     fn clock_ns(&self) -> u64 {
@@ -154,8 +161,10 @@ pub struct Memory {
     pub redirects: Mutex<HashMap<u32, std::net::Ipv4Addr>>,
     /// Ethernet PDU sessions' downlink rules by session index.
     pub ethernet_downlink: Mutex<HashMap<u32, DownlinkRule>>,
-    /// Learned MAC addresses, to their sessions.
+    /// Learned MAC addresses, to their sessions, and when frames from
+    /// them were last seen.
     pub macs: Mutex<HashMap<MacKey, u32>>,
+    pub mac_seen: Mutex<HashMap<MacKey, u64>>,
     /// Addresses answered for (proxying), to the MAC address.
     pub proxies: Mutex<HashMap<ProxyKey, [u8; 6]>>,
     events_tx: mpsc::UnboundedSender<Event>,
@@ -184,6 +193,7 @@ impl Default for Memory {
             redirects: Mutex::default(),
             ethernet_downlink: Mutex::default(),
             macs: Mutex::default(),
+            mac_seen: Mutex::default(),
             proxies: Mutex::default(),
             events_tx,
             events: Mutex::new(Some(events)),
@@ -310,10 +320,15 @@ impl Memory {
 
     /// What the XDP program does with an Ethernet PDU session's uplink
     /// frame from `key`'s address: report it to learn, unless it is the
-    /// session's already. For tests.
+    /// session's already, in which case it is seen now. For tests. The
+    /// MAC addresses' Ethernet data networks are their own interfaces
+    /// here ([`Datapath::ethernet_interface`]).
     pub fn uplink_frame(&self, session: u32, key: MacKey) {
         let known = self.macs.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&session);
-        if !known {
+        if known {
+            let now = self.clock_ns();
+            self.mac_seen.lock().unwrap_or_else(|e| e.into_inner()).insert(key, now);
+        } else {
             let _ = self.events_tx.send(Event::Learned { session, key, ip: None });
         }
     }
@@ -436,11 +451,28 @@ impl Datapath for Memory {
 
     fn set_mac(&self, key: MacKey, session: Option<u32>) -> anyhow::Result<()> {
         let mut macs = self.macs.lock().unwrap_or_else(|e| e.into_inner());
+        self.mac_seen.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         match session {
             Some(s) => macs.insert(key, s),
             None => macs.remove(&key),
         };
         Ok(())
+    }
+
+    fn mac_seen(&self, key: MacKey) -> Option<u64> {
+        self.macs.lock().unwrap_or_else(|e| e.into_inner()).get(&key)?;
+        Some(
+            self.mac_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .copied()
+                .unwrap_or(0),
+        )
+    }
+
+    fn ethernet_interface(&self, network: u32) -> Option<u32> {
+        Some(network)
     }
 
     fn set_proxy(&self, key: ProxyKey, mac: Option<[u8; 6]>) -> anyhow::Result<()> {

@@ -73,7 +73,7 @@ use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_FLOOD, BUFFERED_MAX, BUFFERED_RECORD,
     BUFFERED_SPACE, BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
     CONFIG_REDIRECTING, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, ETHERNET_NETWORKS,
-    FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, MacKey,
+    FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, MacEntry, MacKey,
     N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Tunnel, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS,
     REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL,
     RateWindow, RedirectKey, STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
@@ -149,7 +149,7 @@ static ETHERNET_NETWORKS_MAP: Array<u32> = Array::with_max_entries(ETHERNET_NETW
 
 /// MAC addresses behind Ethernet PDU sessions' UEs, to the session.
 #[map(name = "MACS")]
-static MACS: HashMap<MacKey, u32> = HashMap::with_max_entries(65_536, 0);
+static MACS: HashMap<MacKey, MacEntry> = HashMap::with_max_entries(65_536, 0);
 
 /// Ethernet PDU sessions' downlink rules, by session.
 #[map(name = "ETHERNET_DOWNLINK")]
@@ -950,7 +950,16 @@ fn learn(ctx: &XdpContext, session: u32, network: u32) -> Result<(), ()> {
         }
         _ => (0, 0),
     };
-    if (family != 0 || unsafe { MACS.get(&*key) }.copied() != Some(session))
+    // The session's already: when it was last seen, for userspace to
+    // forget it once quiet for the Ethernet Inactivity Timer.
+    let known = match MACS.get_ptr_mut(unsafe { &*key }) {
+        Some(e) if unsafe { (*e).session } == session => {
+            unsafe { (*e).seen = bpf_ktime_get_ns() };
+            true
+        }
+        _ => false,
+    };
+    if (family != 0 || !known)
         && let Some(mut entry) = LEARNED.reserve::<[u8; LEARNED_RECORD]>(0)
     {
         let record = entry.as_mut_ptr() as *mut u8;
@@ -997,10 +1006,10 @@ fn ethernet_downlink(ctx: &XdpContext) -> Result<u32, ()> {
         vlan: vlan(ctx)?,
         mac: destination,
     };
-    let Some(session) = (unsafe { MACS.get(&key) }) else {
+    let Some(entry) = (unsafe { MACS.get(&key) }) else {
         return Ok(XDP_PASS);
     };
-    let session = *session;
+    let session = entry.session;
     let Some(rule) = (unsafe { ETHERNET_DOWNLINK.get(&session) }) else {
         return Ok(XDP_PASS);
     };

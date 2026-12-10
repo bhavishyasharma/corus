@@ -251,7 +251,7 @@ pub const ETHERNET_MAP: &str = "ETHERNET_NETWORKS";
 /// How many Ethernet data networks the program holds (and one unused).
 pub const ETHERNET_NETWORKS: u32 = 64;
 /// MAC addresses learned behind Ethernet PDU sessions' UEs ([`MacKey`] to
-/// the session's index).
+/// a [`MacEntry`]).
 pub const MAC_MAP: &str = "MACS";
 /// Ethernet PDU sessions' downlink rules ([`DownlinkRule`]), by the
 /// session's index: what a frame to one of its MAC addresses gets.
@@ -350,6 +350,37 @@ impl MacKey {
             network: u32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
             vlan: u16::from_ne_bytes([b[4], b[5]]),
             mac: [b[6], b[7], b[8], b[9], b[10], b[11]],
+        }
+    }
+}
+
+/// A learned MAC address's session (its index), and when the uplink last
+/// had a frame from it (the program's clock, nanoseconds; 0 for not since
+/// it was learned): userspace forgets addresses gone quiet for the
+/// Ethernet Inactivity Timer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MacEntry {
+    pub session: u32,
+    pub _pad: u32,
+    pub seen: u64,
+}
+
+impl MacEntry {
+    pub const SIZE: usize = 16;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.session.to_ne_bytes());
+        b[8..16].copy_from_slice(&self.seen.to_ne_bytes());
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        MacEntry {
+            session: u32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+            _pad: 0,
+            seen: u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
         }
     }
 }

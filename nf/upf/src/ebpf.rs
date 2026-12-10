@@ -25,7 +25,7 @@ use corus_upf_common::{
     BUFFER_MAP, BUFFERED_FLAGS, BUFFERED_FLOOD, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS,
     CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_REDIRECTING, COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule,
     ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey,
-    FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP,
+    FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP, MacEntry, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP,
     N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Tunnel, PACKET_RATE_MAP, POLICER_MAP,
     PROXY_MAP, PacketRates, Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, STEER_MAP, STEERS, Steer, TUNNEL_MAP,
     UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
@@ -80,7 +80,9 @@ pub struct Ebpf {
     /// Ethernet PDU sessions' downlink rules, by session (ADR 0010).
     ethernet_downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
     /// MAC addresses behind Ethernet PDU sessions' UEs.
-    macs: Mutex<HashMap<MapData, [u8; MacKey::SIZE], u32>>,
+    macs: Mutex<HashMap<MapData, [u8; MacKey::SIZE], [u8; MacEntry::SIZE]>>,
+    /// Ethernet data networks' interfaces (ifindex), by index from 1.
+    ethernet_ifindexes: Vec<u32>,
     /// Addresses proxied for on Ethernet data networks.
     proxies: Mutex<HashMap<MapData, [u8; ProxyKey::SIZE], [u8; 8]>>,
 }
@@ -204,8 +206,8 @@ impl Ebpf {
                     .and_then(|x| x.trim().parse().ok())
                     .unwrap_or(0)
             })
-            .collect();
-        spawn_buffered(ring, events_tx.clone(), ethernet_ifindexes);
+            .collect::<Vec<u32>>();
+        spawn_buffered(ring, events_tx.clone(), ethernet_ifindexes.clone());
         // Ethernet data networks (ADR 0010): their interfaces by index, from
         // 1; frames to UEs' MAC addresses are for them, so they listen to
         // every address.
@@ -322,6 +324,7 @@ impl Ebpf {
             n6_tunnels,
             ethernet_downlink,
             macs,
+            ethernet_ifindexes,
             proxies,
         })
     }
@@ -495,7 +498,13 @@ impl Datapath for Ebpf {
 
     fn set_mac(&self, key: MacKey, session: Option<u32>) -> anyhow::Result<()> {
         match session {
-            Some(s) => lock(&self.macs).insert(&key.to_bytes(), &s, 0)?,
+            Some(s) => {
+                let entry = MacEntry {
+                    session: s,
+                    ..Default::default()
+                };
+                lock(&self.macs).insert(&key.to_bytes(), &entry.to_bytes(), 0)?
+            }
             None => {
                 let _ = lock(&self.macs).remove(&key.to_bytes());
             }
@@ -536,6 +545,16 @@ impl Datapath for Ebpf {
     fn packet_rates(&self, session: u32) -> Option<PacketRates> {
         let b = lock(&self.packet_rates).get(&session, 0).ok()?;
         Some(PacketRates::from_bytes(&b))
+    }
+
+    fn mac_seen(&self, key: MacKey) -> Option<u64> {
+        let entry = lock(&self.macs).get(&key.to_bytes(), 0).ok()?;
+        Some(MacEntry::from_bytes(&entry).seen)
+    }
+
+    fn ethernet_interface(&self, network: u32) -> Option<u32> {
+        let i = usize::try_from(network).ok()?.checked_sub(1)?;
+        self.ethernet_ifindexes.get(i).copied().filter(|x| *x != 0)
     }
 
     fn clock_ns(&self) -> u64 {

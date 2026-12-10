@@ -248,6 +248,67 @@ pub fn read_proxying(ie: &Ie) -> u8 {
     ie.octets().and_then(|o| o.first()).map_or(0, |f| f & 0x03)
 }
 
+/// A list of MAC addresses with their VLAN tag, the content of MAC
+/// Addresses Detected (TS 29.244 §8.2.103) and MAC Addresses Removed
+/// (§8.2.104): a VLAN ID (12 bits), if any, as a C-TAG or an S-TAG.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MacAddresses {
+    pub macs: Vec<[u8; 6]>,
+    pub c_vid: Option<u16>,
+    pub s_vid: Option<u16>,
+}
+
+impl MacAddresses {
+    /// As an IE of type `ty` (MAC Addresses Detected or Removed); up to
+    /// 255 addresses.
+    pub fn to_ie(&self, ty: u16) -> Ie {
+        let macs = &self.macs[..self.macs.len().min(255)];
+        let mut v = vec![macs.len() as u8];
+        for m in macs {
+            v.extend_from_slice(m);
+        }
+        // A C-TAG or S-TAG (§8.2.94, §8.2.95) without its type and length:
+        // the VID flag, then the VID in the low 4 bits of the second octet's
+        // high half and the third.
+        let tag = |v: &mut Vec<u8>, vid: Option<u16>| match vid {
+            Some(vid) => v.extend_from_slice(&[3, 0x04, ((vid >> 8) as u8 & 0x0f) << 4, vid as u8]),
+            None => v.push(0),
+        };
+        tag(&mut v, self.c_vid);
+        tag(&mut v, self.s_vid);
+        Ie::new(ty, v)
+    }
+
+    /// From a MAC Addresses Detected or Removed IE; the tags are optional.
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let k = usize::from(*o.first().ok_or(Error::Invalid("empty MAC address list"))?);
+        let end = 1 + 6 * k;
+        let list = o.get(1..end).ok_or(Error::Invalid("short MAC address list"))?;
+        let macs = list.chunks(6).map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]]).collect();
+        let mut rest = &o[end..];
+        let mut tag = || -> Result<Option<u16>, Error> {
+            let Some((&len, after)) = rest.split_first() else {
+                return Ok(None);
+            };
+            let field = after.get(..usize::from(len)).ok_or(Error::Invalid("short VLAN tag"))?;
+            rest = &after[usize::from(len)..];
+            Ok(match field {
+                [flags, hi, lo, ..] if flags & 0x04 != 0 => Some(u16::from(hi >> 4) << 8 | u16::from(*lo)),
+                _ => None,
+            })
+        };
+        let c_vid = tag()?;
+        let s_vid = tag()?;
+        Ok(MacAddresses { macs, c_vid, s_vid })
+    }
+}
+
+/// Ethernet Inactivity Timer (TS 29.244 §8.2.105), seconds.
+pub fn ethernet_inactivity_timer(seconds: u32) -> Ie {
+    uint(t::ETHERNET_INACTIVITY_TIMER, seconds.into(), 4)
+}
+
 /// Recovery Time Stamp (TS 29.244 §8.2.65): seconds since 1900 (NTP).
 pub fn recovery_time_stamp(ntp_seconds: u32) -> Ie {
     uint(t::RECOVERY_TIME_STAMP, ntp_seconds.into(), 4)
@@ -798,6 +859,11 @@ pub mod report_trigger {
     pub const VOLQU: u32 = 0x00_0100;
     /// Termination report (Usage Report Trigger octet 6, bit 4).
     pub const TERMR: u32 = 0x00_0800;
+    /// MAC addresses reporting, in Reporting Triggers (octet 6, bit 4); in
+    /// a Usage Report Trigger it is [`MACAR`].
+    pub const MACAR_REPORTING: u32 = 0x00_0800;
+    /// MAC addresses reporting, in a Usage Report Trigger (octet 6, bit 7).
+    pub const MACAR: u32 = 0x00_4000;
 }
 
 /// A Volume Quota (TS 29.244 §8.2.50) or Volume Threshold (§8.2.13):
@@ -1906,6 +1972,30 @@ mod qos_monitoring_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mac_addresses() {
+        use super::{MacAddresses, t};
+        let none = MacAddresses {
+            macs: vec![[2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]],
+            ..Default::default()
+        };
+        let ie = none.to_ie(t::MAC_ADDRESSES_DETECTED);
+        assert_eq!(ie.octets().unwrap().len(), 1 + 12 + 2);
+        assert_eq!(MacAddresses::from_ie(&ie).unwrap(), none);
+        let tagged = MacAddresses {
+            macs: vec![[2, 0, 0, 0, 0, 3]],
+            c_vid: Some(0x123),
+            s_vid: None,
+        };
+        let ie = tagged.to_ie(t::MAC_ADDRESSES_REMOVED);
+        assert_eq!(&ie.octets().unwrap()[7..], &[3, 0x04, 0x10, 0x23, 0]);
+        assert_eq!(MacAddresses::from_ie(&ie).unwrap(), tagged);
+        // Without the (Rel-16) tag fields at all.
+        let bare = super::Ie::new(t::MAC_ADDRESSES_DETECTED, vec![1, 2, 0, 0, 0, 0, 4]);
+        assert_eq!(MacAddresses::from_ie(&bare).unwrap().macs, vec![[2, 0, 0, 0, 0, 4]]);
+        assert!(MacAddresses::from_ie(&super::Ie::new(t::MAC_ADDRESSES_DETECTED, vec![2, 1])).is_err());
+    }
+
     #[test]
     fn packet_rates() {
         let rate = PacketRate {

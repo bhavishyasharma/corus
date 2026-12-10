@@ -439,8 +439,18 @@ struct Session {
     macs: Vec<MacKey>,
     /// Whether its Ethernet downlink rule is installed.
     ethernet_downlink: bool,
-    /// The addresses proxied for its UE.
-    proxies: Vec<ProxyKey>,
+    /// The addresses proxied for its UE, with the MAC address answered
+    /// with.
+    proxies: Vec<(ProxyKey, [u8; 6])>,
+    /// MAC address reporting (MACAR, TS 29.244 §5.13.5): whether a URR
+    /// asks for it, and the addresses detected and removed since the last
+    /// report.
+    macar: bool,
+    macs_detected: Vec<MacKey>,
+    macs_removed: Vec<MacKey>,
+    /// When each learned address was last active: the datapath's time for
+    /// it, and when that last changed (for the Ethernet Inactivity Timer).
+    mac_activity: HashMap<MacKey, (u64, Instant)>,
 }
 
 /// At most how many MAC addresses the UPF learns behind one Ethernet PDU
@@ -503,6 +513,9 @@ struct Urr {
     started: bool,
     /// URRs whose reports this one goes with (LIUSA).
     linked: Vec<u32>,
+    /// Ethernet Inactivity Timer: a MAC address with no uplink frames for
+    /// this long is removed from the session (and reported, MACAR).
+    ethernet_inactivity: Option<Duration>,
     /// Usage Report Trigger bits due.
     pending: u32,
 }
@@ -1111,7 +1124,13 @@ impl Sessions {
         };
         match request.message_type() {
             m::SESSION_ESTABLISHMENT_REQUEST => self.establish(request, from),
-            m::SESSION_MODIFICATION_REQUEST => respond(m::SESSION_MODIFICATION_RESPONSE, self.modify(seid, request)),
+            m::SESSION_MODIFICATION_REQUEST => {
+                let modified = self.modify(seid, request);
+                if modified.is_ok() {
+                    self.ethernet_context(seid, request);
+                }
+                respond(m::SESSION_MODIFICATION_RESPONSE, modified)
+            }
             m::SESSION_DELETION_REQUEST => respond(m::SESSION_DELETION_RESPONSE, self.delete(seid).map_err(|r| (0, r))),
             other => {
                 tracing::debug!(message_type = other, "session message not handled");
@@ -1195,6 +1214,10 @@ impl Sessions {
             macs: Vec::new(),
             ethernet_downlink: false,
             proxies: Vec::new(),
+            macar: false,
+            macs_detected: Vec::new(),
+            macs_removed: Vec::new(),
+            mac_activity: HashMap::new(),
         };
         let mut chosen: Vec<Chosen> = Vec::new();
         let mut ue_chosen = Vec::new();
@@ -1271,6 +1294,7 @@ impl Sessions {
         self.install(&mut session);
         self.track_usage(&mut session);
         self.start_monitoring(&mut session);
+        start_mac_reporting(&mut session);
         self.police(&mut session);
         self.limit_packet_rates(&mut session);
         self.route_uplink(&mut session);
@@ -1412,6 +1436,7 @@ impl Sessions {
         self.limit_packet_rates(session);
         self.track_usage(session);
         self.start_monitoring(session);
+        start_mac_reporting(session);
         self.route_uplink(session);
         for old in applied.end_markers {
             let Some(gnb) = old.address(true, self.n3_v6.is_some()) else {
@@ -1769,7 +1794,7 @@ impl Sessions {
         }
         if !session.proxies.is_empty() {
             let mut owners = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
-            for key in session.proxies.drain(..) {
+            for (key, _) in session.proxies.drain(..) {
                 if owners.get(&key) == Some(&session.index) {
                     owners.remove(&key);
                     let _ = self.datapath.set_proxy(key, None);
@@ -2033,6 +2058,7 @@ impl Sessions {
         let now = Instant::now();
         let end = ies::ntp_now();
         let mut out = Vec::new();
+        let mut macs_reported = false;
         for (id, urr) in session.urrs.iter_mut() {
             let Some(trigger) = due(*id, urr) else { continue };
             let counted = counted[id];
@@ -2044,6 +2070,21 @@ impl Sessions {
                 ies::start_time(urr.since),
                 ies::end_time(end),
             ];
+            // A report of MAC addresses alone has no measurements, and the
+            // measurement goes on (§5.2.2.3.1).
+            let macs_only = trigger == ies::report_trigger::MACAR;
+            if trigger & ies::report_trigger::MACAR != 0 {
+                report.push(ethernet_traffic_information(
+                    &session.macs_detected,
+                    &session.macs_removed,
+                ));
+                macs_reported = true;
+            }
+            if macs_only {
+                out.push(Ie::grouped(ie_type, report));
+                urr.seqn = urr.seqn.wrapping_add(1);
+                continue;
+            }
             if urr.method & ies::MEASUREMENT_METHOD_VOLUM != 0 {
                 let delta = counted.since(&urr.reported);
                 report.push(
@@ -2074,6 +2115,10 @@ impl Sessions {
             urr.reported = counted;
             urr.duration_reported = urr.duration;
             urr.since = end;
+        }
+        if macs_reported {
+            session.macs_detected.clear();
+            session.macs_removed.clear();
         }
         out
     }
@@ -2181,6 +2226,8 @@ impl Sessions {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for session in sessions.values_mut() {
+            self.age_macs(session, now);
+            let macs_changed = !session.macs_detected.is_empty() || !session.macs_removed.is_empty();
             let counts = self.counts(session);
             let counted: HashMap<u32, Usage> = session
                 .urrs
@@ -2251,6 +2298,10 @@ impl Sessions {
                 if asked(rt::STOPT) && urr.started && urr.inactivity.is_some_and(|i| idle >= i) {
                     urr.started = false;
                     due |= rt::STOPT;
+                }
+                // MAC addresses detected or removed (§5.13.5).
+                if asked(rt::MACAR_REPORTING) && macs_changed {
+                    due |= rt::MACAR;
                 }
                 urr.pending |= due;
             }
@@ -2419,10 +2470,6 @@ impl Sessions {
         ))
     }
 
-    /// A downlink packet the datapath buffered for the rule with key
-    /// `ue_ipv4`: held for the session (TS 29.244 §5.2.4.1), or sent on if
-    /// the session forwards again by now. Returns where to report it, for
-    /// the first packet after the SMF asked to be notified.
     /// An Ethernet PDU session's uplink came from the MAC address of `key`
     /// (ADR 0010): frames to it go to the session from now on, up to
     /// [`MAX_MACS`] addresses a session. An address seen behind another
@@ -2430,6 +2477,12 @@ impl Sessions {
     /// frame, and proxying asked for that family, the datapath answers ARP
     /// requests or Neighbour Solicitations for `ip` with the MAC address.
     pub fn learned(&self, session: u32, key: MacKey, ip: Option<std::net::IpAddr>) {
+        self.learn(session, key, ip, true);
+    }
+
+    /// [`Sessions::learned`]; a new address is reported to the SMF (MACAR)
+    /// if `report`.
+    fn learn(&self, session: u32, key: MacKey, ip: Option<std::net::IpAddr>, report: bool) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut owners = self.macs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = sessions.values_mut().find(|s| s.index == session && s.ethernet != 0) else {
@@ -2444,6 +2497,10 @@ impl Sessions {
                 return;
             }
             s.macs.push(key);
+            s.mac_activity.insert(key, (0, Instant::now()));
+            if s.macar && report {
+                s.macs_detected.push(key);
+            }
             moved = owners.insert(key, session);
             if let Err(e) = self.datapath.set_mac(key, Some(session)) {
                 tracing::warn!(error = %e, "installing a learned MAC address failed");
@@ -2469,10 +2526,11 @@ impl Sessions {
         });
         let mut proxy_moved = None;
         if let Some(p) = proxy
-            && !s.proxies.contains(&p)
-            && s.proxies.len() < MAX_MACS
+            && !s.proxies.contains(&(p, key.mac))
+            && (s.proxies.iter().any(|(k, _)| *k == p) || s.proxies.len() < MAX_MACS)
         {
-            s.proxies.push(p);
+            s.proxies.retain(|(k, _)| *k != p);
+            s.proxies.push((p, key.mac));
             proxy_moved = self
                 .proxies
                 .lock()
@@ -2489,11 +2547,115 @@ impl Sessions {
             && let Some(p) = sessions.values_mut().find(|s| s.index == previous)
         {
             p.macs.retain(|k| *k != key);
+            p.mac_activity.remove(&key);
+            if p.macar {
+                p.macs_removed.push(key);
+            }
         }
         if let (Some(previous), Some(k)) = (proxy_moved, proxy)
             && let Some(p) = sessions.values_mut().find(|s| s.index == previous)
         {
-            p.proxies.retain(|x| *x != k);
+            p.proxies.retain(|(x, _)| *x != k);
+        }
+    }
+
+    /// Forget an Ethernet PDU session's MAC addresses with no uplink frames
+    /// for the Ethernet Inactivity Timer of a URR reporting them (TS 29.244
+    /// §5.13.5), and the addresses proxied with them.
+    fn age_macs(&self, session: &mut Session, now: Instant) {
+        if session.ethernet == 0 {
+            return;
+        }
+        let Some(timer) = session
+            .urrs
+            .values()
+            .filter(|u| u.triggers & ies::report_trigger::MACAR_REPORTING != 0)
+            .filter_map(|u| u.ethernet_inactivity)
+            .min()
+        else {
+            return;
+        };
+        let mut expired = Vec::new();
+        for key in &session.macs {
+            let seen = self.datapath.mac_seen(*key).unwrap_or(0);
+            let activity = session.mac_activity.entry(*key).or_insert((seen, now));
+            if activity.0 != seen {
+                *activity = (seen, now);
+            } else if now.saturating_duration_since(activity.1) >= timer {
+                expired.push(*key);
+            }
+        }
+        if expired.is_empty() {
+            return;
+        }
+        let mut owners = self.macs.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &expired {
+            session.macs.retain(|k| k != key);
+            session.mac_activity.remove(key);
+            if owners.get(key) == Some(&session.index) {
+                owners.remove(key);
+                let _ = self.datapath.set_mac(*key, None);
+            }
+            if session.macar {
+                session.macs_removed.push(*key);
+            }
+            tracing::debug!(session = session.index, mac = ?key.mac, vlan = key.vlan, "MAC address inactive; forgotten");
+        }
+        drop(owners);
+        let gone: Vec<ProxyKey> = session
+            .proxies
+            .iter()
+            .filter(|(p, mac)| {
+                expired
+                    .iter()
+                    .any(|k| k.mac == *mac && k.network == p.network && k.vlan == p.vlan)
+            })
+            .map(|(p, _)| *p)
+            .collect();
+        if !gone.is_empty() {
+            let mut owners = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+            for p in gone {
+                session.proxies.retain(|(x, _)| *x != p);
+                if owners.get(&p) == Some(&session.index) {
+                    owners.remove(&p);
+                    let _ = self.datapath.set_proxy(p, None);
+                }
+            }
+        }
+    }
+
+    /// Ethernet Context Information in a Session Modification Request
+    /// (TS 29.244 §5.13.6, §7.5.4.21): MAC addresses (from the session's
+    /// previous anchor) that are behind the UE, learned as if seen.
+    fn ethernet_context(&self, seid: u64, request: &Message) {
+        let Some(context) = request.ie(t::ETHERNET_CONTEXT_INFORMATION) else {
+            return;
+        };
+        let (index, network) = {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            match sessions.get(&seid) {
+                Some(s) if s.ethernet != 0 => (s.index, s.ethernet),
+                _ => return,
+            }
+        };
+        let Some(interface) = self.datapath.ethernet_interface(network) else {
+            return;
+        };
+        for list in context.all(t::MAC_ADDRESSES_DETECTED) {
+            let Ok(list) = ies::MacAddresses::from_ie(list) else {
+                tracing::debug!("an Ethernet Context Information MAC address list is malformed");
+                continue;
+            };
+            // The outer tag's VLAN ID, as the datapath keys addresses.
+            let vlan = list.s_vid.or(list.c_vid).unwrap_or(0);
+            for mac in list.macs {
+                let key = MacKey {
+                    network: interface,
+                    vlan,
+                    mac,
+                };
+                self.learn(index, key, None, false);
+            }
         }
     }
 
@@ -2511,6 +2673,10 @@ impl Sessions {
         }
     }
 
+    /// A downlink packet the datapath buffered for the rule with key
+    /// `ue_ipv4`: held for the session (TS 29.244 §5.2.4.1), or sent on if
+    /// the session forwards again by now. Returns where to report it, for
+    /// the first packet after the SMF asked to be notified.
     pub fn buffered(&self, session: u32, packet: Vec<u8>) -> Option<Report> {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -3328,6 +3494,51 @@ fn packet_flow(s: &Session, packet: &[u8]) -> Option<FlowValue> {
         .copied()
 }
 
+/// MAC address reporting (TS 29.244 §5.13.5) starts when a URR asks for
+/// it, with the addresses already learned, and stops with the last one.
+fn start_mac_reporting(session: &mut Session) {
+    let on = session.ethernet != 0
+        && session
+            .urrs
+            .values()
+            .any(|u| u.triggers & ies::report_trigger::MACAR_REPORTING != 0);
+    if on && !session.macar {
+        session.macs_detected = session.macs.clone();
+    }
+    if !on {
+        session.macs_detected.clear();
+        session.macs_removed.clear();
+    }
+    session.macar = on;
+}
+
+/// Ethernet Traffic Information (TS 29.244 Table 7.5.8.3-3): the MAC
+/// addresses detected and removed, a list for each VLAN ID (a C-TAG; the
+/// datapath does not tell C-TAGs and S-TAGs apart).
+fn ethernet_traffic_information(detected: &[MacKey], removed: &[MacKey]) -> Ie {
+    let mut lists = Vec::new();
+    for (ty, keys) in [
+        (t::MAC_ADDRESSES_DETECTED, detected),
+        (t::MAC_ADDRESSES_REMOVED, removed),
+    ] {
+        let mut vlans: Vec<u16> = keys.iter().map(|k| k.vlan).collect();
+        vlans.sort_unstable();
+        vlans.dedup();
+        for vlan in vlans {
+            let macs: Vec<[u8; 6]> = keys.iter().filter(|k| k.vlan == vlan).map(|k| k.mac).collect();
+            for chunk in macs.chunks(255) {
+                let list = ies::MacAddresses {
+                    macs: chunk.to_vec(),
+                    c_vid: (vlan != 0).then_some(vlan),
+                    s_vid: None,
+                };
+                lists.push(list.to_ie(ty));
+            }
+        }
+    }
+    Ie::grouped(t::ETHERNET_TRAFFIC_INFORMATION, lists)
+}
+
 /// Send a held packet down the session's tunnel, counting it for usage.
 fn send_held(datapath: &dyn Datapath, session: &mut Session, rule: &DownlinkRule, packet: &[u8]) {
     match datapath.send_downlink(rule, packet) {
@@ -3373,6 +3584,7 @@ fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
         last_traffic: now,
         started: false,
         linked: Vec::new(),
+        ethernet_inactivity: None,
         pending: 0,
     };
     update_urr(&mut urr, ie, Usage::default()).map_err(|r| r.rule(RULE_URR, id))?;
@@ -3433,6 +3645,9 @@ fn update_urr(urr: &mut Urr, ie: &Ie, counted: Usage) -> Result<(), Reject> {
     }
     if let Some(i) = seconds(t::INACTIVITY_DETECTION_TIME)? {
         urr.inactivity = Some(i);
+    }
+    if let Some(i) = seconds(t::ETHERNET_INACTIVITY_TIMER)? {
+        urr.ethernet_inactivity = Some(i).filter(|i| !i.is_zero());
     }
     let linked = ids(ie, t::LINKED_URR_ID)?;
     if !linked.is_empty() {

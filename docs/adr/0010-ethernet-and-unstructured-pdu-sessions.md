@@ -1,6 +1,6 @@
 # ADR 0010: Ethernet and Unstructured PDU sessions
 
-- Status: accepted (steps 1 to 3 built)
+- Status: accepted (steps 1 to 3 built; step 4's UPF part built)
 - Date: 2026-12-09
 
 ## Context
@@ -136,9 +136,22 @@ Build Ethernet first, then Unstructured. Build it in these steps:
    - MACAR URRs: report addresses as they are learned (MAC Addresses
      Detected) and as they expire after the Ethernet Inactivity Timer (MAC
      Addresses Removed), in Session Report Requests.
-   - Ethernet Context Information pre-loads `MACS` on a new UPF.
+     - Built in the UPF. The addresses already learned are reported when a
+       URR first asks. Reports come with the usage report tick (each
+       second), so several addresses go in one report (§5.13.5 NOTE). A
+       report of addresses alone has no measurements (§5.2.2.3.1).
+     - Activity: a `MACS` entry is a `MacEntry`, the session and when the
+       uplink last had a frame from the address (`bpf_ktime_get_ns`).
+       Userspace forgets an address whose time has not changed for the
+       timer, with the addresses proxied with it.
+     - A VLAN ID is reported as a C-TAG: the datapath keys addresses by the
+       outer tag's VLAN ID and does not tell C-TAGs from S-TAGs.
+   - Ethernet Context Information pre-loads `MACS` on a new UPF. Built: in
+     a Session Modification Request, its addresses are learned for the
+     session (not reported back).
    - The SMF passes the reports on as TS 29.512 events if the PCF asks
-     for them. Otherwise it only logs them.
+     for them (`UE_MAC_CH`, with `ueMac` and `relUeMac`). Otherwise it only
+     logs them. Not built yet.
 5. **Ethernet Packet Filters.**
    - Downlink PDRs with Ethernet Packet Filters classify frames into QoS
      flows. A new map, `ETH_FLOWS`, is keyed by (session, Ethertype, VLAN
