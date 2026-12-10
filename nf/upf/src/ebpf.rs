@@ -23,12 +23,13 @@ use tokio::sync::mpsc;
 
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_FLAGS, BUFFERED_FLOOD, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS,
-    CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_REDIRECTING, COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule,
-    ETH_FLOW_MAP, ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS, EthFlowKey, FLOW_MAP, FLOW_POLICER_MAP,
-    FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP, MacEntry, MacKey,
-    N3_PROGRAM, N6_ENDPOINT_MAP, N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Tunnel,
-    PACKET_RATE_MAP, POLICER_MAP, PROXY_MAP, PacketRates, Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, STEER_MAP,
-    STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_N6_TUNNELS6, CONFIG_REDIRECTING, COUNTERS_MAP, DOWNLINK_MAP,
+    DOWNLINK6_MAP, DownlinkRule, ETH_FLOW_MAP, ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS, EthFlowKey,
+    FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned,
+    MAC_MAP, MacEntry, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP, N6_ENDPOINT6_MAP, N6_ETHERNET_PROGRAM, N6_PROGRAM,
+    N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Endpoint6, N6Tunnel, NON_IP_MAP, PACKET_RATE_MAP, POLICER_MAP, PROXY_MAP,
+    PacketRates, Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, STEER_MAP, STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP,
+    UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -77,6 +78,10 @@ pub struct Ebpf {
     relays: Arc<Mutex<StdHashMap<u32, DownlinkRule>>>,
     /// N6 tunnels' endpoints, whose packets lose their outer header.
     n6_endpoints: Mutex<HashMap<MapData, [u8; N6Endpoint::SIZE], u32>>,
+    /// The same over IPv6.
+    n6_endpoints6: Mutex<HashMap<MapData, [u8; N6Endpoint6::SIZE], u32>>,
+    /// Non-IP sessions' IPv6 addresses, by session (ADR 0010).
+    non_ip: Mutex<HashMap<MapData, u32, [u8; 16]>>,
     /// N6 tunnels by index, for their next hops to be resolved.
     n6_tunnels: Arc<Mutex<StdHashMap<u32, corus_pfcp::ies::N6Tunnel>>>,
     /// Ethernet PDU sessions' downlink rules, by session (ADR 0010).
@@ -193,6 +198,8 @@ impl Ebpf {
         }
         let redirects = Mutex::new(Array::try_from(map(REDIRECT_MAP)?)?);
         let n6_endpoints = Mutex::new(HashMap::try_from(map(N6_ENDPOINT_MAP)?)?);
+        let n6_endpoints6 = Mutex::new(HashMap::try_from(map(N6_ENDPOINT6_MAP)?)?);
+        let non_ip = Mutex::new(HashMap::try_from(map(NON_IP_MAP)?)?);
         let n6_tunnels = Arc::new(Mutex::new(StdHashMap::new()));
         spawn_n6_tunnels(
             Array::try_from(map(N6_TUNNEL_MAP)?)?,
@@ -325,6 +332,8 @@ impl Ebpf {
             gtpu6,
             relays,
             n6_endpoints,
+            n6_endpoints6,
+            non_ip,
             n6_tunnels,
             ethernet_downlink,
             macs,
@@ -661,13 +670,37 @@ impl Datapath for Ebpf {
 
     fn set_n6_tunnel(&self, index: u32, tunnel: corus_pfcp::ies::N6Tunnel) -> anyhow::Result<()> {
         anyhow::ensure!(index < N6_TUNNELS, "at most {N6_TUNNELS} N6 tunnels");
-        let endpoint = N6Endpoint {
-            address: be_key(tunnel.address.octets()),
-            port: tunnel.port.unwrap_or(0),
-            _pad: 0,
-        };
-        lock(&self.n6_endpoints).insert(&endpoint.to_bytes(), &1, 0)?;
+        match tunnel.address {
+            IpAddr::V4(a) => {
+                let endpoint = N6Endpoint {
+                    address: be_key(a.octets()),
+                    port: tunnel.port.unwrap_or(0),
+                    _pad: 0,
+                };
+                lock(&self.n6_endpoints).insert(&endpoint.to_bytes(), &1, 0)?;
+            }
+            IpAddr::V6(a) => {
+                let endpoint = N6Endpoint6 {
+                    address: a.octets(),
+                    port: tunnel.port.unwrap_or(0),
+                    _pad: 0,
+                };
+                lock(&self.n6_endpoints6).insert(&endpoint.to_bytes(), &1, 0)?;
+                lock(&self.config).set(CONFIG_N6_TUNNELS6, &1, 0)?;
+            }
+        }
         lock(&self.n6_tunnels).insert(index, tunnel);
+        Ok(())
+    }
+
+    fn set_non_ip(&self, session: u32, address: Option<Ipv6Addr>) -> anyhow::Result<()> {
+        let mut all = lock(&self.non_ip);
+        match address {
+            Some(a) => all.insert(&session, &a.octets(), 0)?,
+            None => {
+                let _ = all.remove(&session);
+            }
+        }
         Ok(())
     }
 
@@ -820,13 +853,13 @@ fn spawn_n6_tunnels(
                 continue;
             }
             let table = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+            let table6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
             for (index, tunnel) in all {
-                let resolved = resolve_n6_tunnel(&table, &interfaces, tunnel);
-                let entry = resolved.unwrap_or(N6Tunnel {
-                    destination: be_key(tunnel.address.octets()),
-                    port: tunnel.port.unwrap_or(0),
-                    ..Default::default()
-                });
+                let resolved = match tunnel.address {
+                    IpAddr::V4(_) => resolve_n6_tunnel(&table, &interfaces, tunnel),
+                    IpAddr::V6(_) => resolve_n6_tunnel6(&table6, &interfaces, tunnel),
+                };
+                let entry = resolved.unwrap_or_else(|| unresolved_n6_tunnel(tunnel));
                 if known.get(&index) == Some(&entry) {
                     continue;
                 }
@@ -839,9 +872,85 @@ fn spawn_n6_tunnels(
     });
 }
 
+/// An N6 tunnel's entry while its next hop is unknown: its endpoint, no
+/// interface.
+fn unresolved_n6_tunnel(tunnel: corus_pfcp::ies::N6Tunnel) -> N6Tunnel {
+    let mut entry = N6Tunnel {
+        port: tunnel.port.unwrap_or(0),
+        ..Default::default()
+    };
+    match tunnel.address {
+        IpAddr::V4(a) => entry.destination = be_key(a.octets()),
+        IpAddr::V6(a) => {
+            entry.ipv6 = 1;
+            entry.destination6 = a.octets();
+        }
+    }
+    entry
+}
+
+/// An IPv6 N6 tunnel's entry, once its next hop's MAC address is known:
+/// as [`resolve_n6_tunnel`], from `/proc/net/ipv6_route` and the
+/// neighbour table.
+fn resolve_n6_tunnel6(table: &str, interfaces: &[String], tunnel: corus_pfcp::ies::N6Tunnel) -> Option<N6Tunnel> {
+    let IpAddr::V6(endpoint) = tunnel.address else {
+        return None;
+    };
+    let (interface, gateway) = route_among6(table, endpoint, interfaces)?;
+    let hop = gateway.unwrap_or(endpoint);
+    let ifindex: u32 = sysfs(&interface, "ifindex").ok()?.trim().parse().ok()?;
+    let Some(dmac) = neighbours6(ifindex)
+        .into_iter()
+        .find_map(|(a, mac)| (a == hop).then_some(mac))
+    else {
+        prompt(IpAddr::V6(hop));
+        return None;
+    };
+    // The source address the kernel would use toward the endpoint.
+    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((endpoint, tunnel.port.unwrap_or(GTPU_PORT))).ok()?;
+    let IpAddr::V6(source) = socket.local_addr().ok()?.ip() else {
+        return None;
+    };
+    Some(N6Tunnel {
+        ifindex,
+        smac: parse_mac(sysfs(&interface, "address").ok()?.trim())?,
+        dmac,
+        port: tunnel.port.unwrap_or(0),
+        ipv6: 1,
+        source6: source.octets(),
+        destination6: endpoint.octets(),
+        ..Default::default()
+    })
+}
+
+/// From a `/proc/net/ipv6_route` table: of `interfaces`, the one with the
+/// longest prefix route to `ip`, and the route's gateway (`None` on the
+/// link).
+fn route_among6(table: &str, ip: Ipv6Addr, interfaces: &[String]) -> Option<(String, Option<Ipv6Addr>)> {
+    let target = u128::from(ip);
+    table
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 10 || !interfaces.iter().any(|i| i == f[9]) {
+                return None;
+            }
+            let dest = u128::from_str_radix(f[0], 16).ok()?;
+            let len = u32::from_str_radix(f[1], 16).ok().filter(|l| *l <= 128)?;
+            let gateway = Ipv6Addr::from(u128::from_str_radix(f[4], 16).ok()?);
+            let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
+            (target & mask == dest & mask).then_some((len, f[9], gateway))
+        })
+        .max_by_key(|(len, _, _)| *len)
+        .map(|(_, interface, gateway)| (interface.to_string(), Some(gateway).filter(|g| !g.is_unspecified())))
+}
+
 /// An N6 tunnel's entry, once its next hop's MAC address is known.
 fn resolve_n6_tunnel(table: &str, interfaces: &[String], tunnel: corus_pfcp::ies::N6Tunnel) -> Option<N6Tunnel> {
-    let endpoint = tunnel.address;
+    let IpAddr::V4(endpoint) = tunnel.address else {
+        return None;
+    };
     let (interface, gateway) = route_among(table, endpoint, interfaces)?;
     let hop = gateway.unwrap_or(endpoint);
     let Some(dmac) = neighbour4(hop, &interface) else {
@@ -861,7 +970,7 @@ fn resolve_n6_tunnel(table: &str, interfaces: &[String], tunnel: corus_pfcp::ies
         source: be_key(source.octets()),
         destination: be_key(endpoint.octets()),
         port: tunnel.port.unwrap_or(0),
-        _pad: 0,
+        ..Default::default()
     })
 }
 

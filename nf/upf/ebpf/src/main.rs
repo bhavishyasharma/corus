@@ -64,7 +64,9 @@ use core::mem::size_of;
 use core::ptr;
 
 use aya_ebpf::bindings::xdp_action::{XDP_DROP, XDP_PASS, XDP_TX};
-use aya_ebpf::helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes};
+use aya_ebpf::helpers::{
+    bpf_csum_diff, bpf_ktime_get_ns, bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes, bpf_xdp_store_bytes,
+};
 use aya_ebpf::macros::{map, xdp};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
@@ -72,11 +74,12 @@ use core::ffi::c_void;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_FLOOD, BUFFERED_MAX, BUFFERED_RECORD,
     BUFFERED_SPACE, BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
-    CONFIG_REDIRECTING, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, ETHERNET_NETWORKS,
-    EthFlowKey, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, MacEntry, MacKey,
-    N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Tunnel, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS,
-    REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL,
-    RateWindow, RedirectKey, STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
+    CONFIG_N6_TUNNELS6, CONFIG_REDIRECTING, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule,
+    ETHERNET_NETWORKS, EthFlowKey, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6,
+    MacEntry, MacKey, N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Endpoint6, N6Tunnel, PPI_PRESENT, PacketRates,
+    Policer, ProxyKey, RATE_WINDOWS, REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL,
+    ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, RateWindow, RedirectKey, STEERS as STEER_ENTRIES, Steer, UplinkRule,
+    Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -136,6 +139,26 @@ static N6_TUNNELS: Array<N6Tunnel> = Array::with_max_entries(N6_TUNNEL_ENTRIES, 
 
 #[map(name = "N6_ENDPOINTS")]
 static N6_ENDPOINTS: HashMap<N6Endpoint, u32> = HashMap::with_max_entries(N6_TUNNEL_ENTRIES, 0);
+
+/// N6 tunnel endpoints over IPv6.
+#[map(name = "N6_ENDPOINTS6")]
+static N6_ENDPOINTS6: HashMap<N6Endpoint6, u32> = HashMap::with_max_entries(N6_TUNNEL_ENTRIES, 0);
+
+/// The `N6_ENDPOINTS6` key of a downlink packet, off the stack.
+#[map(name = "ENDPOINT6_KEY")]
+static ENDPOINT6_KEY: PerCpuArray<N6Endpoint6> = PerCpuArray::with_max_entries(1, 0);
+
+/// Non-IP sessions' IPv6 addresses, by session (`NON_IP_MAP`, ADR 0010).
+#[map(name = "NON_IP_SOURCES")]
+static NON_IP_SOURCES: HashMap<u32, [u8; 16]> = HashMap::with_max_entries(65_536, 0);
+
+/// Where outer headers over IPv6 are built, off the stack: Ethernet, IPv6
+/// and UDP (62 octets), then GTP-U, if any; from [`HEADERS_PSEUDO`], the
+/// pseudo-header and UDP header their checksum covers.
+#[map(name = "HEADERS")]
+static HEADERS: PerCpuArray<[u8; HEADERS_PSEUDO + 48]> = PerCpuArray::with_max_entries(1, 0);
+const HEADERS_GTP: usize = ETH + IPV6 + UDP;
+const HEADERS_PSEUDO: usize = 88;
 
 #[map(name = "REDIRECTS")]
 static REDIRECTS: Array<u32> = Array::with_max_entries(REDIRECT_ENTRIES, 0);
@@ -380,6 +403,13 @@ fn take(p: *mut Policer, octets: u64, uplink: bool) -> bool {
 /// its direction. A flow with no entry (no session asked for usage) is not
 /// counted.
 fn add_usage(session: u32, qfi: u8, octets: u64, uplink: bool) {
+    usage(session, qfi, octets, uplink)
+}
+
+/// [`add_usage`], inlined: for a function a call deeper would take the
+/// call chain over the verifier's stack limit.
+#[inline(always)]
+fn usage(session: u32, qfi: u8, octets: u64, uplink: bool) {
     let key = FlowPolicerKey {
         session,
         qfi,
@@ -612,6 +642,23 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     if rule.ethernet != 0 {
         return ethernet_uplink(ctx, &rule, teid, outer + UDP + header, inner_len, qfi);
     }
+    // A Non-IP (Unstructured) session's payload (ADR 0010) is not parsed:
+    // it goes in UDP/IPv6 from the session's address to its N6 tunnel's
+    // endpoint, below.
+    if rule.n6_tunnel != 0 {
+        // The payload now starts where an inner packet would, after room
+        // for the Ethernet header the tunnel's replaces.
+        if unsafe { bpf_xdp_adjust_head(ctx.ctx, (outer + UDP + header) as i32) } != 0 {
+            return Err(());
+        }
+        let qfi = if qfi != 0 { qfi } else { rule.qfi };
+        let tunnel = u64::from(rule.n6_tunnel - 1) | (inner_len as u64) << 32;
+        return Ok(non_ip_uplink(
+            ctx,
+            tunnel,
+            u64::from(rule.session) | u64::from(qfi) << 32,
+        ));
+    }
     // Into a tunnel, but too long for N3 once encapsulated anew: userspace
     // relays it, and the kernel fragments the outer packet.
     let mtu = config(CONFIG_N3_MTU) as usize;
@@ -724,7 +771,6 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
             count(COUNTER_DROPPED);
             return Ok(XDP_DROP);
         };
-        let t = *t;
         if t.ifindex == 0 {
             // Its next hop is not resolved yet.
             count(COUNTER_DROPPED);
@@ -732,10 +778,12 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         }
         count(COUNTER_UPLINK);
         add_usage(rule.session, counted_qfi, octets, true);
-        return if t.port == 0 {
-            n6_tunnel::<{ ETH + IPV4 }>(ctx, &t, octets as usize, ipv6)
+        return if t.ipv6 != 0 {
+            Ok(n6_tunnel6(ctx, f.index, octets as u32, 0, false))
+        } else if t.port == 0 {
+            n6_tunnel::<{ ETH + IPV4 }>(ctx, t, octets as usize, ipv6)
         } else {
-            n6_tunnel::<{ ETH + IPV4 + UDP }>(ctx, &t, octets as usize, ipv6)
+            n6_tunnel::<{ ETH + IPV4 + UDP }>(ctx, t, octets as usize, ipv6)
         };
     }
     // Redirected: to the redirect address, for the kernel to route there.
@@ -1297,6 +1345,32 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
             }
         }
     }
+    // From an N6 tunnel's endpoint over IPv6 (UDP from its port), to this
+    // UPF rather than to a Non-IP session's address: likewise.
+    if config(CONFIG_N6_TUNNELS6) != 0
+        && be16(ctx, 12)? == ETH_P_IPV6
+        && byte(ctx, ETH)? >> 4 == 6
+        && byte(ctx, ETH + 6)? == IPPROTO_UDP
+        && unsafe { DOWNLINK6.get(&raw64(ctx, ETH + 24)?) }.is_none()
+        && from_endpoint6(ctx)?
+    {
+        let macs = unsafe { ptr::read_unaligned(at::<[u8; 12]>(ctx, 0)?) };
+        if unsafe { bpf_xdp_adjust_head(ctx.ctx, (IPV6 + UDP) as i32) } != 0 {
+            return Err(());
+        }
+        let ty = match byte(ctx, ETH)? >> 4 {
+            4 => ETH_P_IPV4,
+            6 => ETH_P_IPV6,
+            _ => {
+                count(COUNTER_DROPPED);
+                return Ok(XDP_DROP);
+            }
+        };
+        unsafe {
+            ptr::write_unaligned(at::<[u8; 12]>(ctx, 0)?, macs);
+            ptr::write_unaligned(at::<u16>(ctx, 12)?, ty.to_be());
+        }
+    }
     // From a redirect server, on a redirected connection: from the
     // original destination again.
     if config(CONFIG_REDIRECTING) != 0 && be16(ctx, 12)? == ETH_P_IPV4 && byte(ctx, ETH)? >> 4 == 4 {
@@ -1329,7 +1403,21 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(XDP_PASS);
     };
     let rule = *rule;
-    let inner_len = ip_len(ctx, ipv6)?;
+    let inner_len = if rule.non_ip != 0 {
+        // A Non-IP (Unstructured) session's (ADR 0010): only the UDP
+        // payload goes to the UE. Its rule has no flows to look up.
+        if byte(ctx, ETH + 6)? != IPPROTO_UDP {
+            count(COUNTER_DROPPED);
+            return Ok(XDP_DROP);
+        }
+        let len = (be16(ctx, ETH + IPV6 + 4)? as usize).saturating_sub(UDP);
+        if unsafe { bpf_xdp_adjust_head(ctx.ctx, (IPV6 + UDP) as i32) } != 0 {
+            return Err(());
+        }
+        len
+    } else {
+        ip_len(ctx, ipv6)?
+    };
     if rule.action == ACTION_BUFFER {
         // A UE in CM-IDLE: copy the IP packet to userspace, which holds it.
         buffer(ctx, rule.session, inner_len, 0);
@@ -1469,6 +1557,113 @@ fn n6_tunnel<const H: usize>(ctx: &XdpContext, t: &N6Tunnel, inner_len: usize, i
     Ok(unsafe { bpf_redirect(t.ifindex, 0) } as u32)
 }
 
+/// A Non-IP session's uplink payload of `len` octets after the Ethernet
+/// header, in its session's rate limits, into its N6 tunnel `index`
+/// (`tunnel`: `index | len << 32`; `flow`: `session | qfi << 32`). Not
+/// inlined, with its arguments packed: `upf_n3`'s stack leaves it little.
+#[inline(never)]
+fn non_ip_uplink(ctx: &XdpContext, tunnel: u64, flow: u64) -> u32 {
+    let (session, len) = (flow as u32, (tunnel >> 32) as u32);
+    if !within_rate(session, u64::from(len), true) || !within_packet_rate(session, true) {
+        count(COUNTER_DROPPED);
+        return XDP_DROP;
+    }
+    match tunnel6(ctx, tunnel as u32, len as usize, session, true) {
+        Ok(action) => {
+            count(COUNTER_UPLINK);
+            add_usage(flow as u32, (flow >> 32) as u8, tunnel >> 32, true);
+            action
+        }
+        Err(()) => {
+            count(COUNTER_DROPPED);
+            XDP_DROP
+        }
+    }
+}
+
+/// Whether the IPv6 UDP packet after the Ethernet header comes from an
+/// N6 tunnel's endpoint (`N6_ENDPOINTS6`), its key built off the stack.
+#[inline(always)]
+fn from_endpoint6(ctx: &XdpContext) -> Result<bool, ()> {
+    let key = ENDPOINT6_KEY.get_ptr_mut(0).ok_or(())?;
+    if unsafe { bpf_xdp_load_bytes(ctx.ctx, (ETH + 8) as u32, key as *mut c_void, 16) } != 0 {
+        return Err(());
+    }
+    unsafe {
+        (*key).port = be16(ctx, ETH + IPV6)?;
+        (*key)._pad = 0;
+        Ok(N6_ENDPOINTS6.get(&*key).is_some())
+    }
+}
+
+/// Put the `len` octets after the Ethernet header in UDP/IPv6 to N6
+/// tunnel `index`'s endpoint and port (also the source port), from the
+/// tunnel's source address or, for a Non-IP session, the session's
+/// (`NON_IP_SOURCES`), and redirect it to the tunnel's next hop. The UDP
+/// checksum is mandatory over IPv6: a packet too long to checksum, or a
+/// tunnel not resolved, is dropped. Not inlined, and its headers built in
+/// `TUNNEL6`: `upf_n3`'s stack leaves a callee little.
+#[inline(never)]
+fn n6_tunnel6(ctx: &XdpContext, index: u32, len: u32, session: u32, non_ip: bool) -> u32 {
+    match tunnel6(ctx, index, len as usize, session, non_ip) {
+        Ok(action) => action,
+        Err(()) => {
+            count(COUNTER_DROPPED);
+            XDP_DROP
+        }
+    }
+}
+
+#[inline(always)]
+fn tunnel6(ctx: &XdpContext, index: u32, len: usize, session: u32, non_ip: bool) -> Result<u32, ()> {
+    let t = N6_TUNNELS.get(index).ok_or(())?;
+    if t.ifindex == 0 || t.ipv6 == 0 {
+        return Err(());
+    }
+    let source: *const u8 = if non_ip {
+        unsafe { NON_IP_SOURCES.get(&session) }.ok_or(())?.as_ptr()
+    } else {
+        t.source6.as_ptr()
+    };
+    let b = HEADERS.get_ptr_mut(0).ok_or(())? as *mut u8;
+    let udp_len = (UDP + len) as u16;
+    let port = t.port.to_be_bytes();
+    unsafe {
+        let put2 = |at: usize, v: [u8; 2]| ptr::write_unaligned(b.add(at) as *mut [u8; 2], v);
+        // Ethernet, to the next hop.
+        ptr::copy_nonoverlapping(t.dmac.as_ptr(), b, 6);
+        ptr::copy_nonoverlapping(t.smac.as_ptr(), b.add(6), 6);
+        put2(12, ETH_P_IPV6.to_be_bytes());
+        // IPv6: version, no traffic class or flow label; payload length,
+        // UDP, hop limit; source, destination.
+        put2(14, [0x60, 0]);
+        put2(16, [0, 0]);
+        put2(18, udp_len.to_be_bytes());
+        put2(20, [IPPROTO_UDP, 64]);
+        ptr::copy_nonoverlapping(source, b.add(22), 16);
+        ptr::copy_nonoverlapping(t.destination6.as_ptr(), b.add(38), 16);
+        // UDP, its checksum 0 while summed.
+        put2(54, port);
+        put2(56, port);
+        put2(58, udp_len.to_be_bytes());
+        put2(60, [0, 0]);
+        pseudo6(b, udp_len);
+    }
+    let sum = checksum_packet(ctx, ETH, len)?;
+    let sum = unsafe { bpf_csum_diff(ptr::null_mut(), 0, b.add(HEADERS_PSEUDO) as *mut u32, 48, sum) };
+    if sum < 0 {
+        return Err(());
+    }
+    unsafe { ptr::write_unaligned(b.add(60) as *mut [u8; 2], fold_udp6(sum as u32)) };
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -((IPV6 + UDP) as i32)) } != 0 {
+        return Err(());
+    }
+    if unsafe { bpf_xdp_store_bytes(ctx.ctx, 0, b as *mut c_void, (ETH + IPV6 + UDP) as u32) } != 0 {
+        return Err(());
+    }
+    Ok(unsafe { bpf_redirect(t.ifindex, 0) } as u32)
+}
+
 /// The GTP-U header's length: 8 octets, the sequence number, N-PDU number
 /// and next extension type (4), and a PDU session container of one
 /// 4-octet unit, or of two when its DL PDU session information carries a
@@ -1491,37 +1686,6 @@ fn outer_len(rule: &DownlinkRule, ppp: bool) -> usize {
     ip + UDP + if ppp { GTP_PPI } else { GTP }
 }
 
-/// The GTP-U header (of `G` octets) with a PDU session container for a
-/// T-PDU of `inner_len` octets: UL PDU session information with `qfi` if
-/// `uplink`, else DL PDU session information with `qfi` and `marks` (RQI,
-/// and the PPI if `G` has room for it; TS 38.415 §5.5.2.1).
-#[inline(always)]
-fn gtp_u<const G: usize>(teid: u32, qfi: u8, marks: (u8, u8), uplink: bool, inner_len: usize) -> [u8; G] {
-    let mut h = [0u8; G];
-    // GTP-U: version 1, PT, E; G-PDU; the length after the first 8 octets.
-    h[0] = 0x34;
-    h[1] = G_PDU;
-    h[2..4].copy_from_slice(&((G - 8 + inner_len) as u16).to_be_bytes());
-    h[4..8].copy_from_slice(&teid.to_ne_bytes());
-    h[11] = PDU_SESSION_CONTAINER;
-    // The container: its length in 4-octet units, the PDU type (0 DL, 1
-    // UL), PPP, RQI and the QFI, the PPI, padding, and no further
-    // extension (the last octet, left 0).
-    h[12] = ((G - 12) / 4) as u8;
-    h[13] = if uplink { 0x10 } else { 0x00 };
-    h[14] = qfi & 0x3f;
-    if !uplink {
-        if marks.0 != 0 {
-            h[14] |= 0x40;
-        }
-        if G == GTP_PPI {
-            h[14] |= 0x80;
-            h[15] = (marks.1 & 0x07) << 5;
-        }
-    }
-    h
-}
-
 /// Put outer IPv4 or IPv6/UDP/GTP-U headers, as `rule` says (the tunnel's
 /// TEID and far end, the outer source and DSCP), on the IP packet of
 /// `inner_len` octets after the Ethernet header, with a PDU session
@@ -1537,147 +1701,191 @@ fn encapsulate(
     uplink: bool,
     inner_len: usize,
 ) -> Result<u32, ()> {
-    match (rule.outer6 != 0, ppp(marks, uplink)) {
-        (false, false) => encapsulate4::<GTP>(ctx, rule, qfi, marks, uplink, inner_len),
-        (false, true) => encapsulate4::<GTP_PPI>(ctx, rule, qfi, marks, uplink, inner_len),
-        (true, false) => encapsulate6::<GTP>(ctx, rule, qfi, marks, uplink, inner_len),
-        (true, true) => encapsulate6::<GTP_PPI>(ctx, rule, qfi, marks, uplink, inner_len),
+    let mark = u32::from(qfi) | u32::from(marks.0) << 8 | u32::from(marks.1) << 16 | u32::from(uplink) << 24;
+    Ok(encapsulate_out(ctx, rule, mark, inner_len as u32))
+}
+
+/// [`encapsulate`]: not inlined, and its headers built in `HEADERS` and
+/// stored at once, so that they are on no stack (its callers' are near
+/// the verifier's limit). `mark` is the QFI, RQI, PPI and direction in its
+/// four octets. An error drops the packet.
+#[inline(never)]
+fn encapsulate_out(ctx: &XdpContext, rule: &DownlinkRule, mark: u32, inner_len: u32) -> u32 {
+    let marks = ((mark >> 8) as u8, (mark >> 16) as u8);
+    let g = if ppp(marks, mark >> 24 != 0) { GTP_PPI } else { GTP };
+    let inner_len = inner_len as usize;
+    let sent = match HEADERS.get_ptr_mut(0) {
+        Some(b) => {
+            let b = b as *mut u8;
+            let ip = if rule.outer6 != 0 { IPV6 } else { IPV4 };
+            unsafe { gtp_into(b.add(ETH + ip + UDP), g, rule.teid, mark, inner_len) };
+            if rule.outer6 != 0 {
+                encapsulate6(ctx, b, rule, g, inner_len)
+            } else {
+                encapsulate4(ctx, b, rule, g, inner_len)
+            }
+        }
+        None => Err(()),
+    };
+    match sent {
+        Ok(action) => action,
+        Err(()) => {
+            count(COUNTER_DROPPED);
+            XDP_DROP
+        }
     }
 }
 
-/// [`encapsulate`] over IPv4, with a GTP-U header of `G` octets.
+/// Write a GTP-U header of `g` octets ([`GTP`] or [`GTP_PPI`]) at `h`:
+/// version 1, PT, E; G-PDU; the length after the first 8 octets; the
+/// TEID; then a PDU session container: its length in 4-octet units, the
+/// PDU type (0 DL, 1 UL), PPP, RQI and the QFI, the PPI, padding, and no
+/// further extension. `mark` as for [`encapsulate_out`].
 #[inline(always)]
-fn encapsulate4<const G: usize>(
-    ctx: &XdpContext,
-    rule: &DownlinkRule,
-    qfi: u8,
-    marks: (u8, u8),
-    uplink: bool,
-    inner_len: usize,
-) -> Result<u32, ()> {
-    let outer = IPV4 + UDP + G;
-    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(outer as i32)) } != 0 {
-        return Err(());
+unsafe fn gtp_into(h: *mut u8, g: usize, teid: u32, mark: u32, inner_len: usize) {
+    let (qfi, rqi, ppi, uplink) = (mark as u8, (mark >> 8) as u8, (mark >> 16) as u8, mark >> 24 != 0);
+    let mut flags = qfi & 0x3f;
+    let mut ppi_octet = 0;
+    if !uplink {
+        if rqi != 0 {
+            flags |= 0x40;
+        }
+        if g == GTP_PPI {
+            flags |= 0x80;
+            ppi_octet = (ppi & 0x07) << 5;
+        }
     }
-    let p = at::<[u8; ETH + IPV4 + UDP]>(ctx, 0)?;
-    let g = at::<[u8; G]>(ctx, ETH + IPV4 + UDP)?;
-    let mut h = [0u8; ETH + IPV4 + UDP];
-
-    // Ethernet, to the next hop on N3.
-    h[0..6].copy_from_slice(&rule.dmac);
-    h[6..12].copy_from_slice(&rule.smac);
-    h[12..14].copy_from_slice(&ETH_P_IPV4.to_be_bytes());
-
-    // IPv4, with the FAR's transport level marking.
-    let ip = ETH;
-    h[ip] = 0x45;
-    h[ip + 1] = rule.tos;
-    h[ip + 2..ip + 4].copy_from_slice(&((outer + inner_len) as u16).to_be_bytes());
-    h[ip + 8] = 64;
-    h[ip + 9] = IPPROTO_UDP;
-    h[ip + 12..ip + 16].copy_from_slice(&rule.n3_ipv4.to_ne_bytes());
-    h[ip + 16..ip + 20].copy_from_slice(&rule.gnb_ipv4.to_ne_bytes());
-    let mut sum = 0u32;
-    let mut i = 0;
-    while i < IPV4 {
-        sum += u32::from(u16::from_be_bytes([h[ip + i], h[ip + i + 1]]));
-        i += 2;
-    }
-    sum = (sum & 0xffff) + (sum >> 16);
-    sum = (sum & 0xffff) + (sum >> 16);
-    h[ip + 10..ip + 12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-
-    // UDP, without a checksum (allowed for IPv4, TS 29.281 §4.4.2).
-    let udp = ip + IPV4;
-    h[udp..udp + 2].copy_from_slice(&GTPU_PORT.to_be_bytes());
-    h[udp + 2..udp + 4].copy_from_slice(&GTPU_PORT.to_be_bytes());
-    h[udp + 4..udp + 6].copy_from_slice(&((UDP + G + inner_len) as u16).to_be_bytes());
-
     unsafe {
-        ptr::write_unaligned(p, h);
-        ptr::write_unaligned(g, gtp_u::<G>(rule.teid, qfi, marks, uplink, inner_len));
+        ptr::write_unaligned(h as *mut [u8; GTP_PPI], [0; GTP_PPI]);
+        ptr::write_unaligned(h as *mut [u8; 2], [0x34, G_PDU]);
+        ptr::write_unaligned(h.add(2) as *mut [u8; 2], ((g - 8 + inner_len) as u16).to_be_bytes());
+        ptr::write_unaligned(h.add(4) as *mut [u8; 4], teid.to_ne_bytes());
+        *h.add(11) = PDU_SESSION_CONTAINER;
+        *h.add(12) = ((g - 12) / 4) as u8;
+        *h.add(13) = if uplink { 0x10 } else { 0x00 };
+        *h.add(14) = flags;
+        *h.add(15) = ppi_octet;
     }
-    Ok(unsafe { bpf_redirect(rule.ifindex, 0) } as u32)
 }
 
-/// [`encapsulate`] over IPv6, whose UDP checksum is mandatory (RFC 8200
-/// §8.1): it covers the pseudo-header, the UDP and GTP-U headers and the
-/// whole T-PDU. A packet too long to checksum is dropped.
+/// [`encapsulate_out`] over IPv4, the GTP-U header of `g` octets already
+/// in `b` after room for the Ethernet, IPv4 and UDP headers.
 #[inline(always)]
-fn encapsulate6<const G: usize>(
-    ctx: &XdpContext,
-    rule: &DownlinkRule,
-    qfi: u8,
-    marks: (u8, u8),
-    uplink: bool,
-    inner_len: usize,
-) -> Result<u32, ()> {
-    let udp_len = UDP + G + inner_len;
-    // The pseudo-header (source, destination, upper-layer length, next
-    // header), then the UDP header (checksum 0); then the GTP-U header.
-    let mut pseudo = [0u8; 48];
-    pseudo[0..16].copy_from_slice(&rule.n3_ipv6);
-    pseudo[16..32].copy_from_slice(&rule.gnb_ipv6);
-    pseudo[32..36].copy_from_slice(&(udp_len as u32).to_be_bytes());
-    pseudo[39] = IPPROTO_UDP;
-    pseudo[40..42].copy_from_slice(&GTPU_PORT.to_be_bytes());
-    pseudo[42..44].copy_from_slice(&GTPU_PORT.to_be_bytes());
-    pseudo[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
-    let mut gtp = gtp_u::<G>(rule.teid, qfi, marks, uplink, inner_len);
-    let Ok(sum) = checksum_packet(ctx, ETH, inner_len) else {
-        count(COUNTER_DROPPED);
-        return Ok(XDP_DROP);
-    };
-    let sum = unsafe { bpf_csum_diff(ptr::null_mut(), 0, pseudo.as_mut_ptr() as *mut u32, 48, sum) };
-    let sum = if sum < 0 {
-        sum
-    } else {
-        unsafe { bpf_csum_diff(ptr::null_mut(), 0, gtp.as_mut_ptr() as *mut u32, G as u32, sum as u32) }
-    };
+fn encapsulate4(ctx: &XdpContext, b: *mut u8, rule: &DownlinkRule, g: usize, inner_len: usize) -> Result<u32, ()> {
+    let outer = IPV4 + UDP + g;
+    let gtpu = GTPU_PORT.to_be_bytes();
+    unsafe {
+        let put2 = |at: usize, v: [u8; 2]| ptr::write_unaligned(b.add(at) as *mut [u8; 2], v);
+        // Ethernet, to the next hop on N3.
+        ptr::copy_nonoverlapping(rule.dmac.as_ptr(), b, 6);
+        ptr::copy_nonoverlapping(rule.smac.as_ptr(), b.add(6), 6);
+        put2(12, ETH_P_IPV4.to_be_bytes());
+        // IPv4, with the FAR's transport level marking.
+        put2(14, [0x45, rule.tos]);
+        put2(16, ((outer + inner_len) as u16).to_be_bytes());
+        put2(18, [0, 0]);
+        put2(20, [0, 0]);
+        put2(22, [64, IPPROTO_UDP]);
+        put2(24, [0, 0]);
+        ptr::write_unaligned(b.add(26) as *mut [u8; 4], rule.n3_ipv4.to_ne_bytes());
+        ptr::write_unaligned(b.add(30) as *mut [u8; 4], rule.gnb_ipv4.to_ne_bytes());
+        // UDP, without a checksum (allowed for IPv4, TS 29.281 §4.4.2).
+        put2(34, gtpu);
+        put2(36, gtpu);
+        put2(38, ((UDP + g + inner_len) as u16).to_be_bytes());
+        put2(40, [0, 0]);
+    }
+    let sum = unsafe { bpf_csum_diff(ptr::null_mut(), 0, b.add(ETH) as *mut u32, IPV4 as u32, 0) };
     if sum < 0 {
-        count(COUNTER_DROPPED);
-        return Ok(XDP_DROP);
+        return Err(());
     }
     let mut sum = sum as u32;
     sum = (sum & 0xffff) + (sum >> 16);
     sum = (sum & 0xffff) + (sum >> 16);
-    // Summed as the octets lie in memory: stored the same way. A zero
-    // checksum is sent as all ones.
-    let checksum = match !(sum as u16) {
-        0 => 0xffff,
-        c => c,
-    };
+    unsafe { ptr::write_unaligned(b.add(ETH + 10) as *mut [u8; 2], (!(sum as u16)).to_ne_bytes()) };
+    store_headers(ctx, b, outer, rule.ifindex)
+}
 
-    let outer = IPV6 + UDP + G;
+/// [`encapsulate_out`] over IPv6, whose UDP checksum is mandatory (RFC 8200
+/// §8.1): it covers the pseudo-header, the UDP and GTP-U headers and the
+/// whole T-PDU. A packet too long to checksum is dropped.
+#[inline(always)]
+fn encapsulate6(ctx: &XdpContext, b: *mut u8, rule: &DownlinkRule, g: usize, inner_len: usize) -> Result<u32, ()> {
+    let udp_len = (UDP + g + inner_len) as u16;
+    let gtpu = GTPU_PORT.to_be_bytes();
+    unsafe {
+        let put2 = |at: usize, v: [u8; 2]| ptr::write_unaligned(b.add(at) as *mut [u8; 2], v);
+        ptr::copy_nonoverlapping(rule.dmac.as_ptr(), b, 6);
+        ptr::copy_nonoverlapping(rule.smac.as_ptr(), b.add(6), 6);
+        put2(12, ETH_P_IPV6.to_be_bytes());
+        // IPv6, with the FAR's transport level marking as its traffic
+        // class.
+        put2(14, [0x60 | (rule.tos >> 4), rule.tos << 4]);
+        put2(16, [0, 0]);
+        put2(18, udp_len.to_be_bytes());
+        put2(20, [IPPROTO_UDP, 64]);
+        ptr::copy_nonoverlapping(rule.n3_ipv6.as_ptr(), b.add(22), 16);
+        ptr::copy_nonoverlapping(rule.gnb_ipv6.as_ptr(), b.add(38), 16);
+        // UDP, its checksum 0 while summed.
+        put2(54, gtpu);
+        put2(56, gtpu);
+        put2(58, udp_len.to_be_bytes());
+        put2(60, [0, 0]);
+        pseudo6(b, udp_len);
+    }
+    let sum = checksum_packet(ctx, ETH, inner_len)?;
+    let sum = unsafe { bpf_csum_diff(ptr::null_mut(), 0, b.add(HEADERS_PSEUDO) as *mut u32, 48, sum) };
+    if sum < 0 {
+        return Err(());
+    }
+    let gtp = if g == GTP_PPI { GTP_PPI as u32 } else { GTP as u32 };
+    let sum = unsafe { bpf_csum_diff(ptr::null_mut(), 0, b.add(HEADERS_GTP) as *mut u32, gtp, sum as u32) };
+    if sum < 0 {
+        return Err(());
+    }
+    unsafe { ptr::write_unaligned(b.add(60) as *mut [u8; 2], fold_udp6(sum as u32)) };
+    store_headers(ctx, b, IPV6 + UDP + g, rule.ifindex)
+}
+
+/// Make room for `outer` octets of headers before the Ethernet header's
+/// place, store the Ethernet header and them from `b`, and redirect the
+/// packet out of `ifindex`.
+#[inline(always)]
+fn store_headers(ctx: &XdpContext, b: *mut u8, outer: usize, ifindex: u32) -> Result<u32, ()> {
     if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(outer as i32)) } != 0 {
         return Err(());
     }
-    let p = at::<[u8; ETH + IPV6 + UDP]>(ctx, 0)?;
-    let g = at::<[u8; G]>(ctx, ETH + IPV6 + UDP)?;
-    let mut h = [0u8; ETH + IPV6 + UDP];
-    h[0..6].copy_from_slice(&rule.dmac);
-    h[6..12].copy_from_slice(&rule.smac);
-    h[12..14].copy_from_slice(&ETH_P_IPV6.to_be_bytes());
-
-    // IPv6, with the FAR's transport level marking as its traffic class.
-    let ip = ETH;
-    h[ip] = 0x60 | (rule.tos >> 4);
-    h[ip + 1] = rule.tos << 4;
-    h[ip + 4..ip + 6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-    h[ip + 6] = IPPROTO_UDP;
-    h[ip + 7] = 64;
-    h[ip + 8..ip + 24].copy_from_slice(&rule.n3_ipv6);
-    h[ip + 24..ip + 40].copy_from_slice(&rule.gnb_ipv6);
-
-    let udp = ip + IPV6;
-    h[udp..udp + UDP].copy_from_slice(&pseudo[40..48]);
-    h[udp + 6..udp + 8].copy_from_slice(&checksum.to_ne_bytes());
-
-    unsafe {
-        ptr::write_unaligned(p, h);
-        ptr::write_unaligned(g, gtp);
+    if unsafe { bpf_xdp_store_bytes(ctx.ctx, 0, b as *mut c_void, (ETH + outer) as u32) } != 0 {
+        return Err(());
     }
-    Ok(unsafe { bpf_redirect(rule.ifindex, 0) } as u32)
+    Ok(unsafe { bpf_redirect(ifindex, 0) } as u32)
+}
+
+/// In `HEADERS`: the IPv6 pseudo-header of the IPv6 and UDP headers there
+/// (source, destination, upper-layer length `udp_len`, next header UDP),
+/// then a copy of the UDP header.
+#[inline(always)]
+unsafe fn pseudo6(b: *mut u8, udp_len: u16) {
+    unsafe {
+        let p = b.add(HEADERS_PSEUDO);
+        ptr::copy_nonoverlapping(b.add(22), p, 32);
+        ptr::write_unaligned(p.add(32) as *mut [u8; 4], (udp_len as u32).to_be_bytes());
+        ptr::write_unaligned(p.add(36) as *mut [u8; 4], [0, 0, 0, IPPROTO_UDP]);
+        ptr::copy_nonoverlapping(b.add(54), p.add(40), 8);
+    }
+}
+
+/// A UDP checksum from `bpf_csum_diff`'s sum: folded and complemented, as
+/// the octets lie in memory; a zero checksum is sent as all ones.
+#[inline(always)]
+fn fold_udp6(mut sum: u32) -> [u8; 2] {
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    match !(sum as u16) {
+        0 => 0xffff,
+        c => c,
+    }
+    .to_ne_bytes()
 }
 
 /// The ones' complement sum (`bpf_csum_diff`'s, not folded) of `len`

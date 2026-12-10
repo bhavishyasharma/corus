@@ -308,7 +308,7 @@ fn check_headers(session: &Session, ipv6: bool) -> Result<(), Reject> {
             // From an N6 tunnel's endpoint: the N6 program removes the
             // outer header of what comes from the endpoints of the FARs'
             // N6 tunnels.
-            (interface::CORE, Some(ohr::UDP_IPV4 | ohr::IPV4)) if pdr.teid.is_none() => {}
+            (interface::CORE, Some(ohr::UDP_IPV4 | ohr::UDP_IPV6 | ohr::IPV4)) if pdr.teid.is_none() => {}
             (interface::ACCESS, None) if to_core && pdr.teid.is_some() && tunnel.is_none() => {
                 tracing::warn!(
                     pdr = id,
@@ -335,6 +335,36 @@ fn check_headers(session: &Session, ipv6: bool) -> Result<(), Reject> {
         {
             tracing::warn!(pdr = id, "a second tunnel from one TEID is not supported");
             return Err(failed);
+        }
+    }
+    Ok(())
+}
+
+/// A Non-IP (Unstructured) PDU session (TS 23.501 §5.6.10.3, ADR 0010)
+/// goes to its data network by point-to-point N6 tunnelling over
+/// UDP/IPv6, from an IPv6 address the SMF gives it: it needs that address
+/// in a PDR, and each FAR forwarding its uplink to the core an N6 tunnel
+/// over IPv6 (the payload is not IP, so it cannot be routed).
+fn check_non_ip(session: &Session) -> Result<(), Reject> {
+    if !session.pdrs.values().any(|p| p.ue_ipv6.is_some()) {
+        tracing::warn!("a Non-IP PDU session needs an IPv6 address in its PDRs");
+        return Err(Reject {
+            offending: Some(t::PDN_TYPE),
+            ..Reject::new(cause::SERVICE_NOT_SUPPORTED)
+        });
+    }
+    for pdr in session
+        .pdrs
+        .values()
+        .filter(|p| p.source_interface == interface::ACCESS)
+    {
+        let Some((id, far)) = pdr.far_id.and_then(|id| Some((id, session.fars.get(&id)?))) else {
+            continue;
+        };
+        let to_core = far.action & apply_action::FORW != 0 && far.destination != Some(interface::ACCESS);
+        if to_core && !far.n6_tunnel.is_some_and(|t| t.address.is_ipv6() && t.port.is_some()) {
+            tracing::warn!(far = id, "a Non-IP PDU session's uplink needs a UDP/IPv6 N6 tunnel");
+            return Err(Reject::failed(RULE_FAR, id));
         }
     }
     Ok(())
@@ -441,6 +471,10 @@ struct Session {
     /// An Ethernet PDU session's data network, by index from 1 (ADR
     /// 0010); 0 for an IP session.
     ethernet: u32,
+    /// Whether it is a Non-IP (Unstructured) PDU session (ADR 0010), and
+    /// its IPv6 address as the datapath has it.
+    non_ip: bool,
+    non_ip_address: Option<std::net::Ipv6Addr>,
     /// The MAC addresses learned behind its UE.
     macs: Vec<MacKey>,
     /// Whether its Ethernet downlink rule is installed.
@@ -1218,6 +1252,8 @@ impl Sessions {
             routed: None,
             ue_allocated: UeAllocated::default(),
             ethernet: 0,
+            non_ip: false,
+            non_ip_address: None,
             macs: Vec::new(),
             ethernet_downlink: false,
             proxies: Vec::new(),
@@ -1243,8 +1279,7 @@ impl Sessions {
                 session.pdrs.insert(id, pdr);
             }
             // An Ethernet PDU session needs an Ethernet data network for its
-            // Network Instance (ADR 0010); Non-IP (Unstructured) ones are
-            // not served yet.
+            // Network Instance (ADR 0010).
             let unserved = Reject {
                 offending: Some(t::PDN_TYPE),
                 ..Reject::new(cause::SERVICE_NOT_SUPPORTED)
@@ -1258,7 +1293,7 @@ impl Sessions {
                         .find_map(|n| self.ethernet_networks.get(n).copied())
                         .ok_or(unserved)?;
                 }
-                Some(ies::pdn_type::NON_IP) => return Err(unserved),
+                Some(ies::pdn_type::NON_IP) => session.non_ip = true,
                 _ => {}
             }
             for ie in request.all(t::CREATE_FAR) {
@@ -1266,6 +1301,9 @@ impl Sessions {
                 session.fars.insert(id, far);
             }
             self.check_far_targets(&session)?;
+            if session.non_ip {
+                check_non_ip(&session)?;
+            }
             for ie in request.all(t::CREATE_URR) {
                 let (id, urr) = parse_urr(ie)?;
                 session.urrs.insert(id, urr);
@@ -1798,6 +1836,9 @@ impl Sessions {
         }
         if session.rates.take().is_some() {
             let _ = self.datapath.set_packet_rates(session.index, None);
+        }
+        if session.non_ip_address.take().is_some() {
+            let _ = self.datapath.set_non_ip(session.index, None);
         }
         if !session.proxies.is_empty() {
             let mut owners = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
@@ -2949,6 +2990,20 @@ impl Sessions {
                         session: session.index,
                         ethernet: session.ethernet,
                         ue_ipv6: pdr.ue_ipv6.map_or(0, |a| be_key6(a.octets())),
+                        // A Non-IP session's uplink: into its FAR's N6
+                        // tunnel.
+                        n6_tunnel: far
+                            .filter(|_| session.non_ip && forward && src == interface::ACCESS)
+                            .and_then(|f| f.n6_tunnel)
+                            .and_then(|t| {
+                                self.n6_tunnels
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&t)
+                                    .copied()
+                            })
+                            .map_or(0, |i| i + 1),
+                        _pad: 0,
                     };
                     if let Err(e) = self.datapath.set_uplink(key, rule) {
                         tracing::warn!(error = %e, "installing an uplink rule failed");
@@ -3022,6 +3077,7 @@ impl Sessions {
                         rqi: session.marks.0,
                         ppi: session.marks.1,
                         flows,
+                        non_ip: u8::from(session.non_ip),
                         tos: far.map_or(0, |f| f.tos),
                         n3_ipv4: be_key(self.n3.octets()),
                         session: session.index,
@@ -3069,6 +3125,14 @@ impl Sessions {
             let _ = self.datapath.set_ethernet_downlink(session.index, None);
         }
         session.ethernet_downlink = ethernet_downlink;
+        // A Non-IP session's address: the source of its uplink tunnel.
+        let non_ip = session.pdrs.values().find_map(|p| p.ue_ipv6).filter(|_| session.non_ip);
+        if non_ip != session.non_ip_address {
+            if let Err(e) = self.datapath.set_non_ip(session.index, non_ip) {
+                tracing::warn!(error = %e, "installing a Non-IP session's address failed");
+            }
+            session.non_ip_address = non_ip;
+        }
         session.uplink = uplink;
         session.downlink = downlink;
         session.downlink6 = downlink6;

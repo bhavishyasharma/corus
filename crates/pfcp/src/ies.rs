@@ -1,7 +1,7 @@
 //! Values of the IEs the SMF and UPF use (TS 29.244 §8.2). Each type
 //! converts to and from an [`Ie`].
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::types::ie as t;
 use crate::{Error, Ie};
@@ -842,10 +842,11 @@ impl OuterHeaderCreation {
 
 /// An Outer Header Creation for N6 tunnelling (TS 29.244 §8.2.56 NOTE 5,
 /// TS 23.501 §5.6.7): an IPv4 header (IP-in-IP) to the tunnel's endpoint
-/// in the data network, or UDP/IPv4 to its `port`.
+/// in the data network, or UDP/IPv4 or UDP/IPv6 to its `port`. An IPv6
+/// endpoint always has a port: IP-in-IPv6 is not supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct N6Tunnel {
-    pub address: Ipv4Addr,
+    pub address: IpAddr,
     pub port: Option<u16>,
 }
 
@@ -857,13 +858,17 @@ impl N6Tunnel {
     const IPV6: u8 = 0x20;
 
     pub fn to_ie(&self) -> Ie {
-        let flags = if self.port.is_some() {
-            Self::UDP_IPV4
-        } else {
-            Self::IPV4
+        let flags = match (self.address, self.port) {
+            (IpAddr::V4(_), Some(_)) => Self::UDP_IPV4,
+            (IpAddr::V4(_), None) => Self::IPV4,
+            (IpAddr::V6(_), Some(_)) => Self::UDP_IPV6,
+            (IpAddr::V6(_), None) => Self::IPV6,
         };
         let mut v = vec![flags, 0];
-        v.extend_from_slice(&self.address.octets());
+        match self.address {
+            IpAddr::V4(a) => v.extend_from_slice(&a.octets()),
+            IpAddr::V6(a) => v.extend_from_slice(&a.octets()),
+        }
         if let Some(p) = self.port {
             v.extend_from_slice(&p.to_be_bytes());
         }
@@ -871,30 +876,32 @@ impl N6Tunnel {
     }
 
     /// The N6 tunnel an Outer Header Creation asks for; `None` if it asks
-    /// for GTP-U ([`OuterHeaderCreation`]). Over IPv6 is not supported.
+    /// for GTP-U ([`OuterHeaderCreation`]). IP-in-IPv6 is not supported.
     pub fn from_ie(ie: &Ie) -> Result<Option<Self>, Error> {
         let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
         let flags = *o.first().ok_or(Error::Truncated)?;
         if flags & (OuterHeaderCreation::GTPU_UDP_IPV4 | OuterHeaderCreation::GTPU_UDP_IPV6) != 0 {
             return Ok(None);
         }
-        if flags & (Self::UDP_IPV6 | Self::IPV6) != 0 {
-            return Err(Error::Invalid("N6 tunnels over IPv6 are not supported"));
+        if flags & Self::IPV6 != 0 {
+            return Err(Error::Invalid("IP-in-IPv6 N6 tunnels are not supported"));
         }
-        if flags & (Self::UDP_IPV4 | Self::IPV4) == 0 {
+        let (address, at) = if flags & (Self::UDP_IPV4 | Self::IPV4) != 0 {
+            let a: [u8; 4] = o.get(2..6).ok_or(Error::Truncated)?.try_into().expect("4");
+            (IpAddr::V4(Ipv4Addr::from(a)), 6)
+        } else if flags & Self::UDP_IPV6 != 0 {
+            let a: [u8; 16] = o.get(2..18).ok_or(Error::Truncated)?.try_into().expect("16");
+            (IpAddr::V6(Ipv6Addr::from(a)), 18)
+        } else {
             return Err(Error::Invalid("an outer header this UP function cannot create"));
-        }
-        let a: [u8; 4] = o.get(2..6).ok_or(Error::Truncated)?.try_into().expect("4");
-        let port = if flags & Self::UDP_IPV4 != 0 {
-            let p: [u8; 2] = o.get(6..8).ok_or(Error::Truncated)?.try_into().expect("2");
+        };
+        let port = if flags & (Self::UDP_IPV4 | Self::UDP_IPV6) != 0 {
+            let p: [u8; 2] = o.get(at..at + 2).ok_or(Error::Truncated)?.try_into().expect("2");
             Some(u16::from_be_bytes(p))
         } else {
             None
         };
-        Ok(Some(N6Tunnel {
-            address: Ipv4Addr::from(a),
-            port,
-        }))
+        Ok(Some(N6Tunnel { address, port }))
     }
 }
 
@@ -2320,15 +2327,21 @@ mod tests {
         ] {
             assert_eq!(OuterHeaderCreation::from_ie(&ohc.to_ie()).unwrap(), ohc);
         }
-        // N6 tunnels: IP-in-IP, UDP/IPv4; GTP-U is not one, IPv6 not supported.
+        // N6 tunnels: IP-in-IP, UDP/IPv4, UDP/IPv6; GTP-U is not one,
+        // IP-in-IPv6 not supported.
         let endpoint = Ipv4Addr::new(192, 0, 2, 7);
+        let endpoint6: Ipv6Addr = "2001:db8::7".parse().unwrap();
         for n6 in [
             N6Tunnel {
-                address: endpoint,
+                address: endpoint.into(),
                 port: None,
             },
             N6Tunnel {
-                address: endpoint,
+                address: endpoint.into(),
+                port: Some(7777),
+            },
+            N6Tunnel {
+                address: endpoint6.into(),
                 port: Some(7777),
             },
         ] {
@@ -2336,12 +2349,21 @@ mod tests {
         }
         assert_eq!(
             N6Tunnel {
-                address: endpoint,
+                address: endpoint.into(),
                 port: Some(7777)
             }
             .to_ie()
             .octets(),
             Some(&[0x04, 0, 192, 0, 2, 7, 0x1e, 0x61][..])
+        );
+        let udp6 = N6Tunnel {
+            address: endpoint6.into(),
+            port: Some(7777),
+        }
+        .to_ie();
+        assert_eq!(
+            udp6.octets().map(|o| (o[0], o.len(), o[18], o[19])),
+            Some((0x08, 20, 0x1e, 0x61))
         );
         assert_eq!(
             N6Tunnel::from_ie(&OuterHeaderCreation::v4(7, endpoint).to_ie()).unwrap(),

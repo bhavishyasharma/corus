@@ -34,6 +34,9 @@
 //! With PFCP_SESSION_ETHERNET (a Network Instance), the session is an
 //! Ethernet PDU session there (ADR 0010): no UE address (give `-`), no
 //! PCC rule, and the UPF proxies ARP and Neighbour Solicitation for it.
+//! With PFCP_SESSION_NON_IP, the session is an Unstructured one (ADR 0010
+//! step 6): no UE address (give `-`), PFCP_SESSION_UE_IPV6 its N6 address
+//! and PFCP_SESSION_N6_TUNNEL its server (`[IPv6]:port`).
 
 use std::time::Duration;
 
@@ -205,15 +208,16 @@ async fn main() -> anyhow::Result<()> {
     if !path_qos.is_empty() {
         n4.monitor_paths(&path_qos).await?;
     }
-    // PFCP_SESSION_N6_TUNNEL: N6 tunnelling, IP-in-IP or UDP.
+    // PFCP_SESSION_N6_TUNNEL: N6 tunnelling, IP-in-IP (an IPv4 address) or
+    // UDP (an address and port, `[address]:port` over IPv6).
     let n6_tunnel = match std::env::var("PFCP_SESSION_N6_TUNNEL") {
-        Ok(t) => Some(match t.parse::<std::net::SocketAddrV4>() {
+        Ok(t) => Some(match t.parse::<std::net::SocketAddr>() {
             Ok(a) => corus_pfcp::ies::N6Tunnel {
-                address: *a.ip(),
+                address: a.ip(),
                 port: Some(a.port()),
             },
             Err(_) => corus_pfcp::ies::N6Tunnel {
-                address: t.parse()?,
+                address: std::net::IpAddr::V4(t.parse()?),
                 port: None,
             },
         }),
@@ -222,10 +226,15 @@ async fn main() -> anyhow::Result<()> {
     // PFCP_SESSION_ETHERNET: an Ethernet PDU session on that Network
     // Instance, without the PCC rule's IP flows.
     let ethernet = std::env::var("PFCP_SESSION_ETHERNET").ok();
-    let (qos, pdn_type) = match ethernet {
-        Some(_) => (Default::default(), corus_pfcp::ies::pdn_type::ETHERNET),
-        None => (qos, 0),
+    let non_ip = std::env::var("PFCP_SESSION_NON_IP").is_ok();
+    let (qos, pdn_type) = match (&ethernet, non_ip) {
+        (Some(_), _) => (Default::default(), corus_pfcp::ies::pdn_type::ETHERNET),
+        (None, true) => (Default::default(), corus_pfcp::ies::pdn_type::NON_IP),
+        (None, false) => (qos, 0),
     };
+    // An Unstructured session's address is not the UE's: no Router
+    // Advertisements for it.
+    let smf_tunnel = smf_tunnel.filter(|_| !non_ip);
     let rules = session::Rules {
         qos,
         pdn_type,
@@ -241,6 +250,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let (ue, dnn) = match &ethernet {
         Some(dnn) => (None, dnn.as_str()),
+        None if non_ip => (None, "internet"),
         None => (Some(ue.parse()?), "internet"),
     };
     let established = session::establish(&n4, 1, ue, dnn, rules).await?;

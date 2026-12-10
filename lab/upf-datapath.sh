@@ -39,7 +39,12 @@
 # Ethernet PDU session (ADR 0010) on data network "lan": the UE's frame
 # (from its MAC address, an ICMP echo request inside) goes out of veth-lan
 # as it is; the host in lan answers to the UE's MAC address, which the UPF
-# learned, and the answer reaches the gNB as a whole frame.
+# learned, and the answer reaches the gNB as a whole frame. Last, N6
+# tunnels over IPv6: a session (UE 10.45.0.10) whose traffic goes to the
+# DN host in UDP/IPv6, port 7778, and an Unstructured session (ADR 0010
+# step 6, N6 address fd00:45:9::1) whose payloads go to the DN host's
+# port 7779 in UDP/IPv6; the host answers both, and the answers reach the
+# gNB (the Unstructured one as the bare payload).
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -56,6 +61,8 @@ IPIP_TEID=0x33
 UDP_TUNNEL_TEID=0x22
 REDIRECTED_TEID=0x11
 ETHERNET_TEID=0x12
+UDP6_TUNNEL_TEID=0x13
+NON_IP_TEID=0x14
 
 cleanup() {
   status=$?
@@ -967,3 +974,117 @@ flood.wait()
 print("PASS: a broadcast on the data network flooded to the session")
 PY
 echo "PASS: Ethernet PDU sessions" | tee -a "$RUN/test.out"
+
+# N6 tunnels over IPv6 (ADR 0009 step 4, ADR 0010 step 6): an IP session
+# whose uplink FAR has Outer Header Creation UDP/IPv6 to the DN host's
+# port 7778, and an Unstructured session, whose payloads go in UDP/IPv6
+# from its N6 address to port 7779. The DN host answers each through its
+# tunnel; the N6 program removes the outer headers, and the answers reach
+# the gNB.
+PFCP_SESSION_BIND=127.0.0.10:0 PFCP_SESSION_N6_TUNNEL='[fd00:201::2]:7778' \
+  "$B/pfcp-session" 127.0.0.2:8805 10.45.0.10 10.200.0.2 $UDP6_TUNNEL_TEID \
+  > "$RUN/pfcp-session-udp6.out" 2>&1 &
+PFCP_SESSION_BIND=127.0.0.11:0 PFCP_SESSION_NON_IP=1 PFCP_SESSION_UE_IPV6=fd00:45:9::1 \
+  PFCP_SESSION_N6_TUNNEL='[fd00:201::2]:7779' \
+  "$B/pfcp-session" 127.0.0.2:8805 - 10.200.0.2 $NON_IP_TEID \
+  > "$RUN/pfcp-session-non-ip.out" 2>&1 &
+for _ in $(seq 150); do
+  [ -s "$RUN/pfcp-session-udp6.out" ] && [ -s "$RUN/pfcp-session-non-ip.out" ] && break
+  sleep 0.1
+done
+UDP6_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-udp6.out")
+NON_IP_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-non-ip.out")
+echo "uplink TEIDs: UDP/IPv6 tunnel $UDP6_UL_TEID, Unstructured $NON_IP_UL_TEID"
+ip netns exec dn python3 - > "$RUN/n6-tunnels6.out" 2>&1 <<'PY' &
+import select, socket, struct, time
+# Port 7778: an IP session's inner IPv4 UDP datagrams, answered (ports
+# swapped) through the tunnel. Port 7779: an Unstructured session's
+# payloads, answered with "unstructured " and the payload.
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+def answer(inner):
+    if len(inner) < 28 or inner[0] != 0x45 or inner[9] != 17:
+        return None
+    src, dst = inner[12:16], inner[16:20]
+    sport, dport = struct.unpack("!HH", inner[20:24])
+    payload = b"udp6 " + inner[28:]
+    u = struct.pack("!HHHH", dport, sport, 8 + len(payload), 0) + payload
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(u), 0, 0, 64, 17, 0, dst, src)
+    return h[:10] + struct.pack("!H", csum(h)) + h[12:] + u
+tunnel = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+tunnel.bind(("fd00:201::2", 7778))
+unstructured = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+unstructured.bind(("fd00:201::2", 7779))
+seen = {"udp6": 0, "unstructured": 0}
+end = time.time() + 10
+while time.time() < end:
+    ready, _, _ = select.select([tunnel, unstructured], [], [], 0.5)
+    for sock in ready:
+        data, frm = sock.recvfrom(4096)
+        if sock is tunnel:
+            reply = answer(data)
+            if reply:
+                seen["udp6"] += 1
+                tunnel.sendto(reply, frm)
+        else:
+            print(f"unstructured payload from {frm[0]} port {frm[1]}")
+            seen["unstructured"] += 1
+            unstructured.sendto(b"unstructured " + data, frm)
+print(f"DN host answered {seen['udp6']} UDP/IPv6 tunnelled datagrams and {seen['unstructured']} Unstructured payloads")
+PY
+DN_PID=$!
+ip netns exec ran python3 - "$UDP6_UL_TEID" "$UDP6_TUNNEL_TEID" "$NON_IP_UL_TEID" "$NON_IP_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, sys, time
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+def udp4(src, dst, sport, dport, payload):
+    u = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(u), 0, 0, 64, 17, 0,
+                    socket.inet_aton(src), socket.inet_aton(dst))
+    return h[:10] + struct.pack("!H", csum(h)) + h[12:] + u
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.200.0.2", 2152))
+s.settimeout(1)
+time.sleep(0.5)
+def through(how, ul_teid, gnb_teid, payload, check):
+    ul_teid, gnb_teid = int(ul_teid, 16), int(gnb_teid, 16)
+    for attempt in range(5):
+        s.sendto(struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(payload), ul_teid, 0, 0, 0x85)
+                 + bytes([1, 0x10, 1, 0]) + payload, ("10.200.0.1", 2152))
+        end = time.time() + 1
+        while time.time() < end:
+            try:
+                data, frm = s.recvfrom(4096)
+            except socket.timeout:
+                break
+            flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+            if mtype != 0xff or teid != gnb_teid:
+                continue
+            off = 12 if flags & 0x07 else 8
+            while flags & 0x04 and data[off - 1]:
+                off += data[off] * 4
+            if check(data[off:]):
+                print(f"PASS: through an N6 {how} tunnel to the DN host and back to the gNB")
+                return
+        print(f"no {how} answer for attempt {attempt + 1}")
+    raise AssertionError(f"the DN host's {how} answer did not reach the gNB")
+through("UDP/IPv6", sys.argv[1], sys.argv[2], udp4("10.45.0.10", "10.204.0.1", 7000, 9000, b"corus"),
+        lambda ip: len(ip) > 28 and ip[9] == 17 and ip[12:16] == socket.inet_aton("10.204.0.1")
+        and struct.unpack("!HH", ip[20:24]) == (9000, 7000) and ip[28:] == b"udp6 corus")
+# The Unstructured payload is not IP; the answer comes down bare.
+through("Unstructured", sys.argv[3], sys.argv[4], b"\x00corus unstructured",
+        lambda p: p == b"unstructured \x00corus unstructured")
+PY
+wait $DN_PID || true
+tee -a "$RUN/test.out" < "$RUN/n6-tunnels6.out"
+grep -q "unstructured payload from fd00:45:9::1 port 7779" "$RUN/n6-tunnels6.out" \
+  || { echo "FAIL: the Unstructured payload did not come from the session's N6 address and the server's port"; exit 1; }
+grep -q "answered [1-9][0-9]* UDP/IPv6 tunnelled datagrams and [1-9]" "$RUN/n6-tunnels6.out" \
+  || { echo "FAIL: the DN host did not get both sessions' datagrams"; exit 1; }
+echo "PASS: N6 tunnels over IPv6 and Unstructured PDU sessions" | tee -a "$RUN/test.out"

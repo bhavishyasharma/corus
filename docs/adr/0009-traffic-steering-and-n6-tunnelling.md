@@ -116,6 +116,12 @@ feature only when complete.
      with good checksums.
 4. **Later, on demand:** IPv6 for each step (and port redirection); Metadata for service
    function chaining (AFSFC); Header Enrichment (HTTP).
+   - Built: UDP/IPv6 N6 tunnels (Outer Header Creation flag 0x08,
+     Outer Header Removal 3), for ADR 0010's Unstructured sessions and
+     for IP sessions alike. The UPF resolves the endpoint's route and
+     neighbour from `/proc/net/ipv6_route`, like the IPv4 ones; its XDP
+     program builds the outer headers in a per-CPU map and writes them
+     with `bpf_xdp_store_bytes`. IP-in-IPv6 is still refused.
 
 ## Consequences
 

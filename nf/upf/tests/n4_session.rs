@@ -2168,10 +2168,11 @@ async fn traffic_steering() {
 }
 
 /// N6 tunnelling (TS 29.244 §8.2.56 NOTE 5, TS 23.501 §5.6.7): a FAR to
-/// the core with an IP-in-IP or UDP/IPv4 Outer Header Creation sends its
-/// PDR's uplink flow through that tunnel (the datapath's N6 tunnel, by
-/// index; one per endpoint, shared); a downlink PDR with Outer Header
-/// Removal IPv4 or UDP/IPv4 is accepted; one over IPv6 is a rule failure.
+/// the core with an IP-in-IP, UDP/IPv4 or UDP/IPv6 Outer Header Creation
+/// sends its PDR's uplink flow through that tunnel (the datapath's N6
+/// tunnel, by index; one per endpoint, shared); a downlink PDR with Outer
+/// Header Removal IPv4 or UDP/IPv4 is accepted; IP-in-IPv6 is a rule
+/// failure.
 #[tokio::test]
 async fn n6_tunnelling() {
     use corus_pfcp::ies::N6Tunnel;
@@ -2180,11 +2181,11 @@ async fn n6_tunnelling() {
     let mut smf = Peer::new(addr).await;
     smf.associate(1).await;
     let ipip = N6Tunnel {
-        address: Ipv4Addr::new(10, 201, 0, 2),
+        address: Ipv4Addr::new(10, 201, 0, 2).into(),
         port: None,
     };
     let udp = N6Tunnel {
-        address: Ipv4Addr::new(10, 201, 0, 2),
+        address: Ipv4Addr::new(10, 201, 0, 2).into(),
         port: Some(7777),
     };
     let tunnel_far = |id: u32, t: N6Tunnel| {
@@ -2267,7 +2268,27 @@ async fn n6_tunnelling() {
     want.sort();
     assert_eq!(routes(), want);
 
-    // Over IPv6: not supported.
+    // UDP/IPv6: a third tunnel.
+    let udp6 = N6Tunnel {
+        address: "2001:db8:ff::5".parse::<std::net::Ipv6Addr>().unwrap().into(),
+        port: Some(7777),
+    };
+    let update = Ie::grouped(
+        t::UPDATE_FAR,
+        vec![
+            ies::far_id(3),
+            Ie::grouped(t::UPDATE_FORWARDING_PARAMETERS, vec![udp6.to_ie()]),
+        ],
+    );
+    let response = smf.modify(seid, vec![update]).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let all = tunnels(&memory);
+    assert_eq!(all.len(), 3);
+    want = vec![(ROUTE_N6_TUNNEL, index(ipip), 0), (ROUTE_N6_TUNNEL, 2, 5000)];
+    want.sort();
+    assert_eq!(routes(), want);
+
+    // IP-in-IPv6: not supported.
     let v6 = Ie::grouped(
         t::UPDATE_FAR,
         vec![
@@ -2439,8 +2460,8 @@ fn ethernet_rules(dnn: &str) -> Vec<Ie> {
 /// with it. With Proxying in its uplink FAR, the IP addresses its ARP and
 /// Neighbour Discovery frames show are answered for. A group-addressed
 /// frame on its data network is sent down its tunnel. One on another
-/// Network Instance, or a Non-IP one, is refused with Service not
-/// supported.
+/// Network Instance, or a Non-IP one without an IPv6 address, is refused
+/// with Service not supported.
 #[tokio::test]
 async fn ethernet_sessions() {
     use corus_upf::config::{Config, EthernetNetwork, N3Config};
@@ -2825,4 +2846,110 @@ async fn ethernet_packet_filters() {
     assert!(memory.eth_flows.lock().unwrap().is_empty());
     let rule = *memory.ethernet_downlink.lock().unwrap().get(&session).unwrap();
     assert_eq!(rule.flows, 0);
+}
+
+/// Non-IP (Unstructured) PDU sessions (TS 23.501 §5.6.10.3, ADR 0010):
+/// point-to-point N6 tunnelling over UDP/IPv6. The uplink rule sends the
+/// payloads into the uplink FAR's N6 tunnel (by index, plus one), from the
+/// session's IPv6 address; the downlink rule, by its /64, takes only the
+/// UDP payload (Outer Header Removal UDP/IPv6). A FAR to the core without
+/// a UDP/IPv6 tunnel is a rule failure. The address goes with the session.
+#[tokio::test]
+async fn non_ip_sessions() {
+    use corus_pfcp::ies::N6Tunnel;
+    use corus_pfcp::types::message as m;
+    use std::net::Ipv6Addr;
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let address: Ipv6Addr = "2001:db8:45:7::1".parse().unwrap();
+    let server = N6Tunnel {
+        address: "2001:db8:ff::5".parse::<Ipv6Addr>().unwrap().into(),
+        port: Some(7777),
+    };
+    let ue_ip = |destination| {
+        ies::UeIp {
+            ipv4: None,
+            ipv6: Some(address),
+            destination,
+        }
+        .to_ie()
+    };
+    let rules = |tunnel: Option<N6Tunnel>| {
+        let mut parameters = vec![ies::destination_interface(interface::CORE)];
+        parameters.extend(tunnel.map(|t| t.to_ie()));
+        vec![
+            ies::pdn_type(ies::pdn_type::NON_IP),
+            Ie::grouped(
+                t::CREATE_PDR,
+                vec![
+                    ies::pdr_id(1),
+                    ies::precedence(255),
+                    Ie::grouped(
+                        t::PDI,
+                        vec![
+                            ies::source_interface(interface::ACCESS),
+                            FTeid::Choose {
+                                ipv4: true,
+                                ipv6: false,
+                                choose_id: Some(1),
+                            }
+                            .to_ie(),
+                            ue_ip(false),
+                        ],
+                    ),
+                    ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+                    ies::far_id(1),
+                ],
+            ),
+            Ie::grouped(
+                t::CREATE_FAR,
+                vec![
+                    ies::far_id(1),
+                    ies::apply_action(ies::apply_action::FORW),
+                    Ie::grouped(t::FORWARDING_PARAMETERS, parameters),
+                ],
+            ),
+            Ie::grouped(
+                t::CREATE_PDR,
+                vec![
+                    ies::pdr_id(2),
+                    ies::precedence(255),
+                    Ie::grouped(t::PDI, vec![ies::source_interface(interface::CORE), ue_ip(true)]),
+                    ies::outer_header_removal(ies::outer_header_removal::UDP_IPV6),
+                    ies::far_id(2),
+                ],
+            ),
+            far_to(2, interface::ACCESS, Some((GNB, 0x99))),
+        ]
+    };
+    // Routed rather than tunnelled: the payload is not IP.
+    let response = smf.establish_with(0x81, rules(None)).await;
+    assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
+
+    let established = smf.establish_with(0x82, rules(Some(server))).await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let index = *memory
+        .n6_tunnels
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, t)| **t == server)
+        .unwrap()
+        .0;
+    let up = *memory.uplink.lock().unwrap().values().next().unwrap();
+    assert_eq!(up.n6_tunnel, index + 1);
+    let down = *memory
+        .downlink6
+        .lock()
+        .unwrap()
+        .get(&corus_upf_common::be_key6(address.octets()))
+        .unwrap();
+    assert_eq!((down.non_ip, down.action), (1, corus_upf_common::ACTION_FORWARD));
+    assert_eq!(memory.non_ip.lock().unwrap().get(&up.session), Some(&address));
+
+    let response = smf.request(m::SESSION_DELETION_REQUEST, Some(seid), vec![]).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert!(memory.non_ip.lock().unwrap().is_empty());
 }

@@ -46,7 +46,10 @@ pub const CONFIG_N3_ADDRESS6: u32 = 2;
 /// Non-zero once any flow is redirected: the N6 program then looks for
 /// the original destination of downlink packets ([`REDIRECTED_MAP`]).
 pub const CONFIG_REDIRECTING: u32 = 6;
-pub const CONFIG_ENTRIES: u32 = 7;
+/// Non-zero once any N6 tunnel is over IPv6: the N6 program then looks
+/// IPv6 UDP packets up in [`N6_ENDPOINT6_MAP`].
+pub const CONFIG_N6_TUNNELS6: u32 = 7;
+pub const CONFIG_ENTRIES: u32 = 8;
 /// Rate limits by QoS flow ([`FlowPolicerKey`] to [`Policer`]): the
 /// flow's MBR.
 pub const FLOW_POLICER_MAP: &str = "FLOW_POLICERS";
@@ -192,11 +195,17 @@ pub const N6_TUNNELS: u32 = 256;
 /// The N6 tunnel endpoints whose packets to this UPF lose their outer
 /// header on N6 ([`N6Endpoint`]; the value is unused).
 pub const N6_ENDPOINT_MAP: &str = "N6_ENDPOINTS";
+/// The same for endpoints over IPv6 ([`N6Endpoint6`]).
+pub const N6_ENDPOINT6_MAP: &str = "N6_ENDPOINTS6";
+/// Non-IP (Unstructured) PDU sessions' IPv6 addresses (`[u8; 16]`), by
+/// session index: the source of their uplink UDP/IPv6 tunnel (ADR 0010).
+pub const NON_IP_MAP: &str = "NON_IP_SOURCES";
 
 /// An N6 tunnel: its endpoint (and UDP port, 0 for IP-in-IP), the UPF's
 /// address for it, and the next hop's interface and MAC addresses
-/// (`ifindex` 0 until resolved: packets are dropped meanwhile). Addresses
-/// as [`be_key`] makes them.
+/// (`ifindex` 0 until resolved: packets are dropped meanwhile). IPv4
+/// addresses as [`be_key`] makes them; over IPv6 (`ipv6` non-zero, always
+/// UDP), `source6` and `destination6` instead.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct N6Tunnel {
@@ -206,11 +215,14 @@ pub struct N6Tunnel {
     pub source: u32,
     pub destination: u32,
     pub port: u16,
-    pub _pad: u16,
+    pub ipv6: u8,
+    pub _pad: u8,
+    pub source6: [u8; 16],
+    pub destination6: [u8; 16],
 }
 
 impl N6Tunnel {
-    pub const SIZE: usize = 28;
+    pub const SIZE: usize = 60;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -220,6 +232,29 @@ impl N6Tunnel {
         b[16..20].copy_from_slice(&self.source.to_ne_bytes());
         b[20..24].copy_from_slice(&self.destination.to_ne_bytes());
         b[24..26].copy_from_slice(&self.port.to_ne_bytes());
+        b[26] = self.ipv6;
+        b[28..44].copy_from_slice(&self.source6);
+        b[44..60].copy_from_slice(&self.destination6);
+        b
+    }
+}
+
+/// [`N6Endpoint`] over IPv6.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct N6Endpoint6 {
+    pub address: [u8; 16],
+    pub port: u16,
+    pub _pad: u16,
+}
+
+impl N6Endpoint6 {
+    pub const SIZE: usize = 20;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..16].copy_from_slice(&self.address);
+        b[16..18].copy_from_slice(&self.port.to_ne_bytes());
         b
     }
 }
@@ -421,7 +456,7 @@ pub fn be_key6(octets: [u8; 16]) -> u64 {
 // layouts below match `repr(C)`.
 
 impl UplinkRule {
-    pub const SIZE: usize = 24;
+    pub const SIZE: usize = 32;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -433,6 +468,7 @@ impl UplinkRule {
         b[8..12].copy_from_slice(&self.session.to_ne_bytes());
         b[12..16].copy_from_slice(&self.ethernet.to_ne_bytes());
         b[16..24].copy_from_slice(&self.ue_ipv6.to_ne_bytes());
+        b[24..28].copy_from_slice(&self.n6_tunnel.to_ne_bytes());
         b
     }
 
@@ -446,6 +482,8 @@ impl UplinkRule {
             session: u32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
             ethernet: u32::from_ne_bytes([b[12], b[13], b[14], b[15]]),
             ue_ipv6: u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            n6_tunnel: u32::from_ne_bytes([b[24], b[25], b[26], b[27]]),
+            _pad: 0,
         }
     }
 }
@@ -469,6 +507,7 @@ impl DownlinkRule {
         b[36] = self.outer6;
         b[37] = self.rqi;
         b[38] = self.ppi;
+        b[39] = self.non_ip;
         b[40..56].copy_from_slice(&self.gnb_ipv6);
         b[56..72].copy_from_slice(&self.n3_ipv6);
         b
@@ -491,7 +530,7 @@ impl DownlinkRule {
             outer6: b[36],
             rqi: b[37],
             ppi: b[38],
-            _pad6: 0,
+            non_ip: b[39],
             gnb_ipv6: b[40..56].try_into().expect("16"),
             n3_ipv6: b[56..72].try_into().expect("16"),
         }
@@ -524,6 +563,11 @@ pub struct UplinkRule {
     /// The UE's IPv6 /64 prefix (as [`be_key6`] makes it); inner IPv6
     /// packets must come from it. 0: none.
     pub ue_ipv6: u64,
+    /// For a Non-IP (Unstructured) PDU session (ADR 0010): its N6 tunnel's
+    /// index in [`N6_TUNNEL_MAP`] plus one; its payloads go there in
+    /// UDP/IPv6 from its address in [`NON_IP_MAP`]. 0: not one.
+    pub n6_tunnel: u32,
+    pub _pad: u32,
 }
 
 /// Downlink: what to do with a packet to a UE arriving on N6, keyed by the
@@ -563,7 +607,10 @@ pub struct DownlinkRule {
     /// information (TS 38.415 §5.5.2.1): see [`PPI_PRESENT`].
     pub rqi: u8,
     pub ppi: u8,
-    pub _pad6: u8,
+    /// Non-zero for a Non-IP (Unstructured) PDU session (ADR 0010): its
+    /// downlink comes in UDP/IPv6 to its address, and only the UDP payload
+    /// goes to the UE.
+    pub non_ip: u8,
     pub gnb_ipv6: [u8; 16],
     pub n3_ipv6: [u8; 16],
 }
@@ -593,6 +640,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<Steer>(), Steer::SIZE);
         assert_eq!(core::mem::size_of::<N6Tunnel>(), N6Tunnel::SIZE);
         assert_eq!(core::mem::size_of::<N6Endpoint>(), N6Endpoint::SIZE);
+        assert_eq!(core::mem::size_of::<N6Endpoint6>(), N6Endpoint6::SIZE);
         assert_eq!(core::mem::size_of::<RedirectKey>(), RedirectKey::SIZE);
         assert_eq!(core::mem::size_of::<Policer>(), Policer::SIZE);
         assert_eq!(core::mem::size_of::<PacketRates>(), PacketRates::SIZE);
@@ -629,6 +677,8 @@ mod tests {
             session: 7,
             ethernet: 0,
             ue_ipv6: be_key6([0xfd, 0, 0, 0x45, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+            n6_tunnel: 3,
+            _pad: 0,
         };
         assert_eq!(UplinkRule::from_bytes(&up.to_bytes()), up);
         let down = DownlinkRule {
@@ -646,7 +696,7 @@ mod tests {
             outer6: 1,
             rqi: 1,
             ppi: PPI_PRESENT | 5,
-            _pad6: 0,
+            non_ip: 1,
             gnb_ipv6: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
             n3_ipv6: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         };

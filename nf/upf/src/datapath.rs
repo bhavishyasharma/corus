@@ -102,6 +102,9 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// for uplink flows' [`corus_upf_common::ROUTE_N6_TUNNEL`]; packets
     /// from its endpoint lose their outer header on N6.
     fn set_n6_tunnel(&self, index: u32, tunnel: corus_pfcp::ies::N6Tunnel) -> anyhow::Result<()>;
+    /// A Non-IP (Unstructured) PDU session's IPv6 address (ADR 0010), the
+    /// source of its uplink in its N6 tunnel; `None` forgets it.
+    fn set_non_ip(&self, session: u32, address: Option<std::net::Ipv6Addr>) -> anyhow::Result<()>;
     /// A redirect address (traffic redirection, TS 29.244 §5.4.7) at
     /// `index`, for uplink flows' [`corus_upf_common::ROUTE_REDIRECT`].
     fn set_redirect(&self, index: u32, address: std::net::Ipv4Addr) -> anyhow::Result<()>;
@@ -162,6 +165,8 @@ pub struct Memory {
     pub packet_rates: Mutex<HashMap<u32, PacketRates>>,
     /// N6 tunnels by index.
     pub n6_tunnels: Mutex<HashMap<u32, corus_pfcp::ies::N6Tunnel>>,
+    /// Non-IP sessions' IPv6 addresses by session index.
+    pub non_ip: Mutex<HashMap<u32, std::net::Ipv6Addr>>,
     /// Redirect addresses by index.
     pub redirects: Mutex<HashMap<u32, std::net::Ipv4Addr>>,
     /// Ethernet PDU sessions' downlink rules by session index.
@@ -196,6 +201,7 @@ impl Default for Memory {
             forwarded: Mutex::default(),
             packet_rates: Mutex::default(),
             n6_tunnels: Mutex::default(),
+            non_ip: Mutex::default(),
             redirects: Mutex::default(),
             ethernet_downlink: Mutex::default(),
             macs: Mutex::default(),
@@ -435,6 +441,15 @@ impl Datapath for Memory {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(index, tunnel);
+        Ok(())
+    }
+
+    fn set_non_ip(&self, session: u32, address: Option<std::net::Ipv6Addr>) -> anyhow::Result<()> {
+        let mut all = self.non_ip.lock().unwrap_or_else(|e| e.into_inner());
+        match address {
+            Some(a) => all.insert(session, a),
+            None => all.remove(&session),
+        };
         Ok(())
     }
 
