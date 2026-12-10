@@ -17,6 +17,7 @@ pub mod config;
 pub mod datapath;
 #[cfg(target_os = "linux")]
 pub mod ebpf;
+pub mod load;
 pub mod managed;
 pub mod n3;
 pub mod n4;
@@ -25,6 +26,7 @@ pub mod paths;
 #[cfg(target_os = "linux")]
 pub mod routing;
 pub mod session;
+pub mod supervision;
 
 use std::future::Future;
 use std::net::IpAddr;

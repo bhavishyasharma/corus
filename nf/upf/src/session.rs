@@ -2973,6 +2973,43 @@ impl Sessions {
         peers
     }
 
+    /// Session Set Modification (TS 29.244 §7.4.7): the sessions whose CP
+    /// F-SEID has one of `cp_addresses` report to `alternative` from now on
+    /// (its address of the same IP version, else its other one). How many
+    /// moved.
+    pub fn move_cp(&self, cp_addresses: &[std::net::IpAddr], alternative: &[std::net::IpAddr]) -> usize {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut moved = 0;
+        for s in sessions.values_mut().filter(|s| cp_addresses.contains(&s.peer.ip())) {
+            let Some(to) = alternative
+                .iter()
+                .find(|a| a.is_ipv4() == s.peer.is_ipv4())
+                .or(alternative.first())
+            else {
+                continue;
+            };
+            s.peer = SocketAddr::new(*to, s.peer.port());
+            moved += 1;
+        }
+        moved
+    }
+
+    /// The SMFs whose sessions send to the remote GTP-U peer `address`.
+    pub fn nodes_sending_to(&self, address: std::net::IpAddr) -> Vec<NodeId> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for s in sessions.values() {
+            let sends = s.fars.values().filter_map(|f| f.outer_header).any(|o| match address {
+                std::net::IpAddr::V4(a) => o.ipv4 == Some(a),
+                std::net::IpAddr::V6(a) => o.ipv6 == Some(a),
+            });
+            if sends && !nodes.contains(&s.node) {
+                nodes.push(s.node.clone());
+            }
+        }
+        nodes
+    }
+
     pub fn sending_to(&self, teid: u32, gnb: std::net::IpAddr) -> Vec<(SocketAddr, u64)> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions

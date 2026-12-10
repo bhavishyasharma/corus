@@ -252,7 +252,9 @@ impl Paths {
             .retain(|_, (_, sent)| now.duration_since(*sent) < ECHO_TIMEOUT);
         let mut out = Vec::new();
         for path in self.paths() {
-            self.sequence = self.sequence.wrapping_add(1);
+            // The lower half of the sequence numbers: path supervision
+            // has the upper ([`crate::supervision::SEQUENCES`]).
+            self.sequence = self.sequence.wrapping_add(1) % crate::supervision::SEQUENCES;
             self.outstanding.insert(self.sequence, (path, now));
             out.push((self.sequence, path));
         }

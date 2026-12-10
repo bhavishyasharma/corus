@@ -28,8 +28,10 @@ use tokio::sync::mpsc;
 
 use crate::config::N4Config;
 use crate::datapath::Event;
+use crate::load::Load;
 use crate::paths::Paths;
 use crate::session::{Report, Sessions};
+use crate::supervision::{Change, Supervision};
 
 /// Responses kept for answering retransmissions.
 const RESPONSE_CACHE: usize = 1024;
@@ -90,6 +92,13 @@ pub struct Timers {
     pub heartbeat_interval: Duration,
     pub t1: Duration,
     pub n1: u32,
+    /// GTP-U path supervision (ADR 0012): the echo interval, T3 and N3.
+    pub echo_interval: Duration,
+    pub t3: Duration,
+    pub n3: u32,
+    /// Load and overload control (ADR 0012).
+    pub max_sessions: u32,
+    pub overload_threshold: u8,
 }
 
 impl From<&N4Config> for Timers {
@@ -98,6 +107,11 @@ impl From<&N4Config> for Timers {
             heartbeat_interval: Duration::from_millis(c.heartbeat_interval_ms),
             t1: Duration::from_millis(c.t1_ms),
             n1: c.n1,
+            echo_interval: Duration::from_millis(c.gtpu_echo_interval_ms),
+            t3: Duration::from_millis(c.gtpu_t3_ms),
+            n3: c.gtpu_n3,
+            max_sessions: c.max_sessions,
+            overload_threshold: c.overload_threshold,
         }
     }
 }
@@ -114,6 +128,12 @@ struct Peer {
     /// Where its association came from: Heartbeats go there.
     address: SocketAddr,
     recovery: u32,
+    /// Its CP Function Features' first octet (LOAD, OVRL).
+    features: u8,
+    /// The sequence numbers of the load and overload information it last
+    /// got.
+    load_sent: u32,
+    overload_sent: u32,
     /// When the next Heartbeat Request is due.
     heartbeat_due: Instant,
 }
@@ -227,8 +247,17 @@ pub async fn serve(
         cache: HashMap::new(),
         order: VecDeque::new(),
         paths: Paths::default(),
+        supervision: Supervision::new(timers.echo_interval, timers.t3, timers.n3),
+        load: Load::new(
+            timers.max_sessions,
+            timers.overload_threshold,
+            ies::ntp_now(),
+            Instant::now(),
+        ),
     };
     let echoes = Echoes::bind(n4.sessions.n3_addresses()).await;
+    let mut supervision_tick = tokio::time::interval(n4.supervision.granularity());
+    let mut supervised_peers_at: Option<Instant> = None;
     let (mut echo4, mut echo6) = (vec![0u8; 1500], vec![0u8; 1500]);
     let mut buf = vec![0u8; 65_535];
     let mut usage_tick = tokio::time::interval(Duration::from_secs(1));
@@ -258,9 +287,28 @@ pub async fn serve(
                     n4.send_node_reports(reports).await;
                 }
             }
+            _ = supervision_tick.tick(), if n4.supervision.enabled() => {
+                let now = Instant::now();
+                // The peers sessions send to, looked at once a second.
+                if supervised_peers_at.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1)) {
+                    supervised_peers_at = Some(now);
+                    let peers = n4.sessions.gtpu_peers().into_iter().map(|(a, _)| a);
+                    n4.supervision.refresh(peers, now);
+                }
+                let (requests, changes) = n4.supervision.tick(now);
+                for (sequence, peer) in requests {
+                    echoes.send(sequence, peer, None).await;
+                }
+                n4.send_path_reports(changes).await;
+            }
             (sequence, from) = echoes.response(&mut echo4, &mut echo6) => {
-                let reports = n4.paths.answered(sequence, from, Instant::now());
-                n4.send_node_reports(reports).await;
+                if sequence >= crate::supervision::SEQUENCES {
+                    let changes = n4.supervision.answered(sequence, from).into_iter().collect();
+                    n4.send_path_reports(changes).await;
+                } else {
+                    let reports = n4.paths.answered(sequence, from, Instant::now());
+                    n4.send_node_reports(reports).await;
+                }
             }
             _ = timer_tick.tick() => n4.timers(Instant::now()).await,
             r = n4.socket.recv_from(&mut buf) => match r {
@@ -295,6 +343,10 @@ struct N4 {
     order: VecDeque<(SocketAddr, u32)>,
     /// GTP-U path QoS monitoring for SMFs.
     paths: Paths,
+    /// GTP-U path supervision (ADR 0012).
+    supervision: Supervision,
+    /// Load and overload control (ADR 0012).
+    load: Load,
 }
 
 impl N4 {
@@ -407,11 +459,19 @@ impl N4 {
                 tracing::info!(%from, ?node, "PFCP association set up");
                 self.paths
                     .set(node.clone(), controls.unwrap_or_default(), Instant::now());
+                let features = request
+                    .ie(t::CP_FUNCTION_FEATURES)
+                    .and_then(|f| f.octets())
+                    .and_then(|o| o.first().copied())
+                    .unwrap_or(0);
                 self.peers.insert(
                     node,
                     Peer {
                         address: from,
                         recovery,
+                        features,
+                        load_sent: 0,
+                        overload_sent: 0,
                         heartbeat_due: Instant::now() + self.timers.heartbeat_interval,
                     },
                 );
@@ -478,11 +538,49 @@ impl N4 {
                 ),
                 Some(_) => node_response(m::SESSION_SET_DELETION_RESPONSE, cause::REQUEST_ACCEPTED, vec![]),
             },
-            m::SESSION_SET_MODIFICATION_REQUEST => node_response(
-                m::SESSION_SET_MODIFCATION_RESPONSE,
-                cause::SERVICE_NOT_SUPPORTED,
-                vec![],
-            ),
+            // Sessions moved to another SMF of a set (§7.4.7, ADR 0012):
+            // chosen by CP IP Address. This UPF keeps no FQ-CSIDs or Group
+            // Ids, so those choose none.
+            m::SESSION_SET_MODIFICATION_REQUEST => {
+                const RESPONSE: u8 = m::SESSION_SET_MODIFCATION_RESPONSE;
+                let Some(n) = node else {
+                    return Some(missing_node(RESPONSE));
+                };
+                if !self.peers.contains_key(&n) {
+                    return Some(node_response(RESPONSE, cause::NO_ESTABLISHED_PFCP_ASSOCIATION, vec![]));
+                }
+                let incorrect =
+                    |ty: u16| node_response(RESPONSE, cause::MANDATORY_IE_INCORRECT, vec![ies::offending_ie(ty)]);
+                let alternative = match request.ie(t::ALTERNATIVE_SMF_IP_ADDRESS).map(ies::read_addresses) {
+                    None => {
+                        return Some(node_response(
+                            RESPONSE,
+                            cause::MANDATORY_IE_MISSING,
+                            vec![ies::offending_ie(t::ALTERNATIVE_SMF_IP_ADDRESS)],
+                        ));
+                    }
+                    Some(Err(_)) => return Some(incorrect(t::ALTERNATIVE_SMF_IP_ADDRESS)),
+                    Some(Ok(a)) => a,
+                };
+                let mut cp = Vec::new();
+                for ie in request.all(t::CP_IP_ADDRESS) {
+                    match ies::read_addresses(ie) {
+                        Ok(a) => cp.extend(a),
+                        Err(_) => return Some(incorrect(t::CP_IP_ADDRESS)),
+                    }
+                }
+                let selected = !cp.is_empty() || request.ie(t::FQ_CSID).is_some() || request.ie(t::GROUP_ID).is_some();
+                if !selected {
+                    return Some(node_response(
+                        RESPONSE,
+                        cause::CONDITIONAL_IE_MISSING,
+                        vec![ies::offending_ie(t::CP_IP_ADDRESS)],
+                    ));
+                }
+                let moved = self.sessions.move_cp(&cp, &alternative);
+                tracing::info!(%from, node = ?n, ?cp, ?alternative, moved, "PFCP sessions moved to an alternative SMF");
+                node_response(RESPONSE, cause::REQUEST_ACCEPTED, vec![])
+            }
             // PFD Management (§6.2.5): each Application ID's PFDs replace
             // what it had; none removes them; a request with no
             // application removes every application's.
@@ -543,7 +641,33 @@ impl N4 {
                     vec![self.node_id.to_ie(), ies::cause(cause::NO_ESTABLISHED_PFCP_ASSOCIATION)],
                 )
             }
-            ty if ty >= m::SESSION_ESTABLISHMENT_REQUEST => self.sessions.handle(request, from),
+            // Past max-sessions: refused (ADR 0012).
+            m::SESSION_ESTABLISHMENT_REQUEST if self.load.full(self.sessions.count()) => {
+                let cp_seid = request
+                    .ie(t::F_SEID)
+                    .and_then(|f| ies::FSeid::from_ie(f).ok())
+                    .map_or(0, |f| f.seid);
+                tracing::warn!(%from, "session establishment refused: max-sessions reached");
+                let mut response = Message::new(
+                    m::SESSION_ESTABLISHMENT_RESPONSE,
+                    Some(cp_seid),
+                    seq,
+                    vec![self.node_id.to_ie(), ies::cause(cause::NO_RESOURCES_AVAILABLE)],
+                );
+                self.add_load(&mut response.ies, from);
+                response
+            }
+            ty if ty >= m::SESSION_ESTABLISHMENT_REQUEST => {
+                let mut response = self.sessions.handle(request, from);
+                self.load.update(self.sessions.count(), Instant::now());
+                if matches!(
+                    ty,
+                    m::SESSION_ESTABLISHMENT_REQUEST | m::SESSION_MODIFICATION_REQUEST | m::SESSION_DELETION_REQUEST
+                ) {
+                    self.add_load(&mut response.ies, from);
+                }
+                response
+            }
             other => {
                 tracing::debug!(%from, message_type = other, "PFCP request not handled");
                 return None;
@@ -743,8 +867,70 @@ impl N4 {
         }
     }
 
+    /// User plane path failures and recoveries (TS 29.244 §5.12), in Node
+    /// Report Requests (§7.4.5.1) to each SMF with sessions sending to the
+    /// peer: UPFR with a User Plane Path Failure Report, UPRR with a User
+    /// Plane Path Recovery Report.
+    async fn send_path_reports(&mut self, changes: Vec<Change>) {
+        let mut by_node: HashMap<(NodeId, bool), Vec<Ie>> = HashMap::new();
+        for change in changes {
+            let (address, failed) = match change {
+                Change::Failed(a) => (a, true),
+                Change::Recovered(a) => (a, false),
+            };
+            let nodes = self.sessions.nodes_sending_to(address);
+            if failed {
+                tracing::warn!(peer = %address, smfs = nodes.len(), "GTP-U path failed: no Echo Response");
+            } else {
+                tracing::info!(peer = %address, smfs = nodes.len(), "GTP-U path recovered");
+            }
+            for node in nodes {
+                by_node
+                    .entry((node, failed))
+                    .or_default()
+                    .push(ies::RemotePeer::new(address).to_ie());
+            }
+        }
+        for ((node, failed), peers) in by_node {
+            let Some(to) = self.peers.get(&node).map(|p| p.address) else {
+                continue;
+            };
+            let (report_type, report) = if failed {
+                (ies::node_report_type::UPFR, t::USER_PLANE_PATH_FAILURE_REPORT)
+            } else {
+                (ies::node_report_type::UPRR, t::USER_PLANE_PATH_RECOVERY_REPORT)
+            };
+            let ies = vec![
+                self.node_id.to_ie(),
+                Ie::new(t::NODE_REPORT_TYPE, vec![report_type]),
+                Ie::grouped(report, peers),
+            ];
+            self.send(m::NODE_REPORT_REQUEST, None, ies, to, Sent::NodeReport(node))
+                .await;
+        }
+    }
+
+    /// The load and overload information (TS 29.244 §6.2.8, §6.2.9) for a
+    /// message to the SMF at `to`, if it supports them (LOAD, OVRL) and
+    /// has not had the newest yet.
+    fn add_load(&mut self, ies: &mut Vec<Ie>, to: SocketAddr) {
+        let Some(peer) = self.peers.values_mut().find(|p| p.address == to) else {
+            return;
+        };
+        let (load, overload) = (self.load.load(), self.load.overload());
+        if peer.features & ies::cp_function_features::LOAD != 0 && load.sequence != peer.load_sent {
+            peer.load_sent = load.sequence;
+            ies.push(load.to_ie());
+        }
+        if peer.features & ies::cp_function_features::OVRL != 0 && overload.sequence != peer.overload_sent {
+            peer.overload_sent = overload.sequence;
+            ies.push(overload.to_ie());
+        }
+    }
+
     /// PFCP Session Report Request (TS 29.244 §7.5.8) to the SMF at `peer`.
-    async fn send_report(&mut self, peer: SocketAddr, cp_seid: u64, ies: Vec<Ie>) {
+    async fn send_report(&mut self, peer: SocketAddr, cp_seid: u64, mut ies: Vec<Ie>) {
+        self.add_load(&mut ies, peer);
         self.send(
             m::SESSION_REPORT_REQUEST,
             Some(cp_seid),

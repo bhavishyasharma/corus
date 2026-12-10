@@ -45,6 +45,23 @@ pub struct N4Config {
     /// no answer after them means the SMF cannot be reached: its
     /// association and sessions are released.
     pub n1: u32,
+    /// Milliseconds between Echo Requests to each remote GTP-U peer the
+    /// sessions send to (TS 29.281 §7.2.1; ADR 0012): path supervision,
+    /// whose failures and recoveries are reported to the SMFs. 0 turns it
+    /// off.
+    pub gtpu_echo_interval_ms: u64,
+    /// T3-RESPONSE: milliseconds before an unanswered Echo Request is sent
+    /// again.
+    pub gtpu_t3_ms: u64,
+    /// N3-REQUESTS: how many times it is sent again before the path has
+    /// failed.
+    pub gtpu_n3: u32,
+    /// The most sessions the UPF takes; more are refused (No resources
+    /// available). Its load is the share of them in use (TS 29.244 §6.2.8).
+    pub max_sessions: u32,
+    /// The load, in percent, from which the UPF is overloaded and asks
+    /// SMFs to send fewer sessions (TS 29.244 §6.2.9).
+    pub overload_threshold: u8,
 }
 
 impl Default for N4Config {
@@ -55,6 +72,11 @@ impl Default for N4Config {
             heartbeat_interval_ms: 10_000,
             t1_ms: 3_000,
             n1: 3,
+            gtpu_echo_interval_ms: 60_000,
+            gtpu_t3_ms: 3_000,
+            gtpu_n3: 3,
+            max_sessions: 65_536,
+            overload_threshold: 80,
         }
     }
 }

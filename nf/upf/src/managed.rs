@@ -55,6 +55,14 @@ pub struct VsData {
     /// The network interface of each `EP_N6` other than the first, by its
     /// id, where none has its address.
     pub n6_interfaces: std::collections::BTreeMap<String, String>,
+    /// GTP-U path supervision (ADR 0012): Echo Request interval, T3 and N3
+    /// (`[n4]`'s `gtpu-echo-interval-ms`, `gtpu-t3-ms`, `gtpu-n3`).
+    pub gtpu_echo_interval_ms: Option<u64>,
+    pub gtpu_t3_ms: Option<u64>,
+    pub gtpu_n3: Option<u32>,
+    /// Load and overload control (ADR 0012).
+    pub max_sessions: Option<u32>,
+    pub overload_threshold: Option<u8>,
 }
 
 /// The bootstrap's `[deployment]`.
@@ -227,6 +235,19 @@ impl Function for Upf {
                 address: match n4.ip() {
                     IpAddr::V4(a) if !a.is_unspecified() => Some(a),
                     _ => None,
+                },
+                gtpu_echo_interval_ms: vs.gtpu_echo_interval_ms.unwrap_or(defaults.n4.gtpu_echo_interval_ms),
+                gtpu_t3_ms: vs.gtpu_t3_ms.unwrap_or(defaults.n4.gtpu_t3_ms),
+                gtpu_n3: vs.gtpu_n3.unwrap_or(defaults.n4.gtpu_n3),
+                max_sessions: match vs.max_sessions {
+                    Some(0) => return Err(bad("vsData", "max-sessions must be at least 1")),
+                    Some(m) => m,
+                    None => defaults.n4.max_sessions,
+                },
+                overload_threshold: match vs.overload_threshold {
+                    Some(t) if t > 100 => return Err(bad("vsData", "overload-threshold is a percentage")),
+                    Some(t) => t,
+                    None => defaults.n4.overload_threshold,
                 },
                 ..defaults.n4
             },

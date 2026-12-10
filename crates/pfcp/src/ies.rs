@@ -1038,6 +1038,134 @@ impl std::fmt::Display for FramedRoute {
     }
 }
 
+/// CP Function Features (§8.2.58), octet 5: LOAD (load control) and OVRL
+/// (overload control).
+pub mod cp_function_features {
+    pub const LOAD: u8 = 0x01;
+    pub const OVRL: u8 = 0x02;
+}
+
+/// Load Control Information (§7.5.3.3, Table 7.5.3.3-1): a sequence
+/// number, newer for newer information, and the load metric, 0 to 100.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadControl {
+    pub sequence: u32,
+    pub metric: u8,
+}
+
+impl LoadControl {
+    pub fn to_ie(&self) -> Ie {
+        Ie::grouped(
+            t::LOAD_CONTROL_INFORMATION,
+            vec![
+                Ie::new(t::SEQUENCE_NUMBER, self.sequence.to_be_bytes().to_vec()),
+                Ie::new(t::METRIC, vec![self.metric.min(100)]),
+            ],
+        )
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        Ok(LoadControl {
+            sequence: read_uint(
+                ie.child(t::SEQUENCE_NUMBER)
+                    .ok_or(Error::Invalid("no Sequence Number"))?,
+            )? as u32,
+            metric: (read_uint(ie.child(t::METRIC).ok_or(Error::Invalid("no Metric"))?)? as u8).min(100),
+        })
+    }
+}
+
+/// Overload Control Information (§7.5.3.4, Table 7.5.3.4-1): a sequence
+/// number, the reduction metric (the percentage of traffic to shed, 0 to
+/// 100), how long it holds (the Timer, §8.2.35; `None` for ever), and
+/// OCI Flags' AOCI (§8.2.74: it is the sender node's overload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverloadControl {
+    pub sequence: u32,
+    pub metric: u8,
+    pub period: Option<u32>,
+    pub aoci: bool,
+}
+
+impl OverloadControl {
+    pub fn to_ie(&self) -> Ie {
+        let mut ies = vec![
+            Ie::new(t::SEQUENCE_NUMBER, self.sequence.to_be_bytes().to_vec()),
+            Ie::new(t::METRIC, vec![self.metric.min(100)]),
+            match self.period {
+                Some(s) => timer(t::TIMER, s),
+                None => Ie::new(t::TIMER, vec![0xe0]),
+            },
+        ];
+        if self.aoci {
+            ies.push(Ie::new(t::OCI_FLAGS, vec![0x01]));
+        }
+        Ie::grouped(t::OVERLOAD_CONTROL_INFORMATION, ies)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let octet = |ty: u16, what: &'static str| -> Result<u8, Error> {
+            ie.child(ty)
+                .and_then(|c| c.octets())
+                .and_then(|o| o.first().copied())
+                .ok_or(Error::Invalid(what))
+        };
+        Ok(OverloadControl {
+            sequence: read_uint(
+                ie.child(t::SEQUENCE_NUMBER)
+                    .ok_or(Error::Invalid("no Sequence Number"))?,
+            )? as u32,
+            metric: octet(t::METRIC, "no Metric")?.min(100),
+            period: read_timer(ie.child(t::TIMER).ok_or(Error::Invalid("no Timer"))?)?,
+            aoci: octet(t::OCI_FLAGS, "").is_ok_and(|f| f & 0x01 != 0),
+        })
+    }
+}
+
+/// The addresses of an IE with V6 (bit 1) and V4 (bit 2) flags, then the
+/// IPv4 address and the IPv6 address: Alternative SMF IP Address
+/// (§8.2.163), CP IP Address (§8.2.184) and the like.
+pub fn read_addresses(ie: &Ie) -> Result<Vec<IpAddr>, Error> {
+    let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+    let flags = *o.first().ok_or(Error::Truncated)?;
+    let mut out = Vec::new();
+    let mut at = 1;
+    if flags & 0x02 != 0 {
+        let a: [u8; 4] = o.get(at..at + 4).ok_or(Error::Truncated)?.try_into().expect("4");
+        out.push(IpAddr::V4(Ipv4Addr::from(a)));
+        at += 4;
+    }
+    if flags & 0x01 != 0 {
+        let a: [u8; 16] = o.get(at..at + 16).ok_or(Error::Truncated)?.try_into().expect("16");
+        out.push(IpAddr::V6(Ipv6Addr::from(a)));
+    }
+    if out.is_empty() {
+        return Err(Error::Invalid("no address"));
+    }
+    Ok(out)
+}
+
+/// An IE of type `ty` with the V6 and V4 flags and `addresses` (at most
+/// one of each family), as [`read_addresses`] reads it.
+pub fn addresses(ty: u16, addresses: &[IpAddr]) -> Ie {
+    let mut v = vec![0u8];
+    if let Some(a) = addresses.iter().find_map(|a| match a {
+        IpAddr::V4(a) => Some(a),
+        IpAddr::V6(_) => None,
+    }) {
+        v[0] |= 0x02;
+        v.extend_from_slice(&a.octets());
+    }
+    if let Some(a) = addresses.iter().find_map(|a| match a {
+        IpAddr::V6(a) => Some(a),
+        IpAddr::V4(_) => None,
+    }) {
+        v[0] |= 0x01;
+        v.extend_from_slice(&a.octets());
+    }
+    Ie::new(ty, v)
+}
+
 /// Measurement Method (TS 29.244 §8.2.40): DURAT and VOLUM.
 pub const MEASUREMENT_METHOD_DURAT: u8 = 0x01;
 pub const MEASUREMENT_METHOD_VOLUM: u8 = 0x02;
@@ -2180,6 +2308,35 @@ mod qos_monitoring_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn load_and_overload_control() {
+        use super::*;
+        let load = LoadControl {
+            sequence: 7,
+            metric: 42,
+        };
+        assert_eq!(LoadControl::from_ie(&load.to_ie()).unwrap(), load);
+        let overload = OverloadControl {
+            sequence: 8,
+            metric: 25,
+            period: Some(60),
+            aoci: true,
+        };
+        let ie = overload.to_ie();
+        assert_eq!(ie.child(t::TIMER).unwrap().octets().unwrap(), [0x1e], "30 times 2 s");
+        assert_eq!(OverloadControl::from_ie(&ie).unwrap(), overload);
+        let forever = OverloadControl {
+            period: None,
+            ..overload
+        };
+        assert_eq!(OverloadControl::from_ie(&forever.to_ie()).unwrap(), forever);
+        let addresses = vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        assert_eq!(
+            read_addresses(&super::addresses(t::CP_IP_ADDRESS, &addresses)).unwrap(),
+            addresses
+        );
+    }
+
     #[test]
     fn framed_routes() {
         use super::*;

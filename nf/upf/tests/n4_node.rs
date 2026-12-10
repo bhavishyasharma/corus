@@ -251,3 +251,128 @@ async fn gtpu_path_delay_is_reported() {
         "echoes after stopping"
     );
 }
+
+/// Session Set Modification (TS 29.244 §7.4.7, ADR 0012): sessions whose
+/// CP F-SEID has a CP IP Address report to the Alternative SMF IP Address
+/// from then on; the alternative is mandatory, and some selector is too.
+#[tokio::test]
+async fn session_set_modification() {
+    use std::net::{IpAddr, Ipv4Addr};
+    let (_, sessions, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    assert_eq!(smf.associate(1).await, cause::REQUEST_ACCEPTED);
+    assert_eq!(smf.establish(0x61).await, cause::REQUEST_ACCEPTED);
+    let before = sessions.sending_to(0x77, GNB.into());
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].0.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    let alternative = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+    let cp = ies::addresses(t::CP_IP_ADDRESS, &[Ipv4Addr::LOCALHOST.into()]);
+    let set = |ies: Vec<Ie>| {
+        let mut all = vec![SMF.to_ie()];
+        all.extend(ies);
+        all
+    };
+    let response = smf
+        .request(m::SESSION_SET_MODIFICATION_REQUEST, None, set(vec![cp.clone()]))
+        .await;
+    assert_eq!(cause_of(&response), cause::MANDATORY_IE_MISSING);
+    let alt = ies::addresses(t::ALTERNATIVE_SMF_IP_ADDRESS, &[alternative]);
+    let response = smf
+        .request(m::SESSION_SET_MODIFICATION_REQUEST, None, set(vec![alt.clone()]))
+        .await;
+    assert_eq!(cause_of(&response), cause::CONDITIONAL_IE_MISSING);
+    assert_eq!(sessions.sending_to(0x77, GNB.into()), before, "unmoved");
+
+    let response = smf
+        .request(m::SESSION_SET_MODIFICATION_REQUEST, None, set(vec![alt, cp]))
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let after = sessions.sending_to(0x77, GNB.into());
+    assert_eq!(after[0].0, std::net::SocketAddr::new(alternative, before[0].0.port()));
+    assert_eq!(after[0].1, 0x61);
+}
+
+/// Load and overload control (TS 29.244 §6.2.8, §6.2.9, ADR 0012): an SMF
+/// with LOAD and OVRL gets the UPF's newest load and overload information
+/// in session responses; beyond max-sessions, sessions are refused. One
+/// without the features gets none.
+#[tokio::test]
+async fn load_and_overload_control() {
+    use corus_pfcp::ies::{LoadControl, OverloadControl, cp_function_features as cpf};
+    let (_, _, addr) = upf(N4Config {
+        max_sessions: 4,
+        overload_threshold: 50,
+        ..Default::default()
+    })
+    .await;
+    let mut smf = Peer::new(addr).await;
+    let setup = smf
+        .request(
+            m::ASSOCIATION_SETUP_REQUEST,
+            None,
+            vec![
+                SMF.to_ie(),
+                ies::recovery_time_stamp(1),
+                Ie::new(t::CP_FUNCTION_FEATURES, vec![cpf::LOAD | cpf::OVRL]),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&setup), cause::REQUEST_ACCEPTED);
+    let info = |r: &Message| {
+        (
+            r.ie(t::LOAD_CONTROL_INFORMATION)
+                .map(|i| LoadControl::from_ie(i).unwrap()),
+            r.ie(t::OVERLOAD_CONTROL_INFORMATION)
+                .map(|i| OverloadControl::from_ie(i).unwrap()),
+        )
+    };
+    let mut loads = Vec::new();
+    let mut overloads = Vec::new();
+    let mut first = None;
+    for cp_seid in 1..=4u64 {
+        let r = smf.establish_with(cp_seid, vec![]).await;
+        assert_eq!(cause_of(&r), cause::REQUEST_ACCEPTED);
+        first = first.or(Some(upf_seid(&r)));
+        let (load, overload) = info(&r);
+        loads.push(load.expect("a newer load each time").metric);
+        overloads.extend(overload.map(|o| (o.metric, o.period, o.aoci)));
+    }
+    assert_eq!(loads, [25, 50, 75, 100]);
+    // Not overloaded, then from 50%: 1%, half way, all.
+    assert_eq!(
+        overloads,
+        [
+            (0, Some(0), true),
+            (1, Some(60), true),
+            (50, Some(60), true),
+            (100, Some(60), true)
+        ]
+    );
+    let refused = smf.establish_with(5, vec![]).await;
+    assert_eq!(cause_of(&refused), cause::NO_RESOURCES_AVAILABLE);
+    assert_eq!(info(&refused), (None, None), "nothing newer");
+
+    // Another SMF, without LOAD and OVRL: refused too, and told nothing.
+    let mut other = Peer::new(addr).await;
+    let setup = other
+        .request(
+            m::ASSOCIATION_SETUP_REQUEST,
+            None,
+            vec![
+                ies::NodeId::Ipv4(std::net::Ipv4Addr::new(10, 100, 0, 2)).to_ie(),
+                ies::recovery_time_stamp(1),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&setup), cause::REQUEST_ACCEPTED);
+    let refused = other.establish_with(9, vec![]).await;
+    assert_eq!(cause_of(&refused), cause::NO_RESOURCES_AVAILABLE);
+    assert_eq!(info(&refused), (None, None));
+    // One session fewer: 75%, and the overload eases.
+    let deleted = smf.request(m::SESSION_DELETION_REQUEST, first, vec![]).await;
+    assert_eq!(cause_of(&deleted), cause::REQUEST_ACCEPTED);
+    let (load, overload) = info(&deleted);
+    assert_eq!(load.map(|l| l.metric), Some(75));
+    assert_eq!(overload.map(|o| o.metric), Some(50));
+}
