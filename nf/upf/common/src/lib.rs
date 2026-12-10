@@ -52,7 +52,94 @@ pub const CONFIG_N6_TUNNELS6: u32 = 7;
 /// Non-zero once any session has a framed route: the programs then look
 /// addresses that are no UE's up in [`FRAMED4_MAP`] and [`FRAMED6_MAP`].
 pub const CONFIG_FRAMED_ROUTES: u32 = 8;
-pub const CONFIG_ENTRIES: u32 = 9;
+/// Non-zero once any QoS flow has redundant transmission (ADR 0013): the
+/// programs then look flows up in [`REDUNDANT_MAP`] and
+/// [`ELIMINATE_MAP`].
+pub const CONFIG_REDUNDANT: u32 = 9;
+pub const CONFIG_ENTRIES: u32 = 10;
+
+/// Redundant transmission on N3 (TS 29.244 §5.24.2, ADR 0013): the second
+/// downlink tunnel of a QoS flow whose packets are duplicated, by
+/// [`redundancy_key`] ([`Redundant`]). The program numbers the flow's
+/// packets from its `sequence`.
+pub const REDUNDANT_MAP: &str = "REDUNDANT";
+/// The uplink QoS flows whose duplicates are eliminated, by
+/// [`redundancy_key`]: a window of [`ELIMINATION_WINDOW`] slots, each the
+/// last UL QFI Sequence Number seen there with [`SEEN`] set.
+pub const ELIMINATE_MAP: &str = "ELIMINATE";
+pub const ELIMINATION_WINDOW: usize = 1024;
+pub const SEEN: u32 = 1 << 31;
+/// A ring buffer of the downlink packets to send down their flow's second
+/// tunnel: records of [`REDUNDANT_RECORD`] octets, the flow's
+/// [`Redundant`] (its `sequence` the packet's number, with the QFI in the
+/// top octet), the packet's length (`u32`) and the IP packet.
+pub const REDUNDANT_COPIES_MAP: &str = "REDUNDANT_COPIES";
+pub const REDUNDANT_RECORD: usize = Redundant::SIZE + 4 + BUFFERED_SPACE;
+
+/// The key of a session's QoS flow in [`REDUNDANT_MAP`] and
+/// [`ELIMINATE_MAP`].
+pub const fn redundancy_key(session: u32, qfi: u8) -> u64 {
+    (session as u64) << 8 | qfi as u64
+}
+
+/// The second downlink tunnel of a redundant QoS flow ([`REDUNDANT_MAP`]):
+/// its TEID and far end as [`DownlinkRule`] holds them, and the flow's
+/// marks.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Redundant {
+    /// The next DL QFI Sequence Number (TS 38.415 §5.5.3.18), 24 bits.
+    pub sequence: u32,
+    pub teid: u32,
+    pub gnb_ipv4: u32,
+    pub outer6: u8,
+    pub rqi: u8,
+    pub ppi: u8,
+    pub tos: u8,
+    pub gnb_ipv6: [u8; 16],
+}
+
+impl Redundant {
+    pub const SIZE: usize = 32;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.sequence.to_ne_bytes());
+        b[4..8].copy_from_slice(&self.teid.to_ne_bytes());
+        b[8..12].copy_from_slice(&self.gnb_ipv4.to_ne_bytes());
+        b[12] = self.outer6;
+        b[13] = self.rqi;
+        b[14] = self.ppi;
+        b[15] = self.tos;
+        b[16..32].copy_from_slice(&self.gnb_ipv6);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        let word = |i: usize| u32::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let mut gnb_ipv6 = [0u8; 16];
+        gnb_ipv6.copy_from_slice(&b[16..32]);
+        Redundant {
+            sequence: word(0),
+            teid: word(4),
+            gnb_ipv4: word(8),
+            outer6: b[12],
+            rqi: b[13],
+            ppi: b[14],
+            tos: b[15],
+            gnb_ipv6,
+        }
+    }
+
+    /// The far end of the tunnel.
+    pub fn far_end(&self) -> core::net::IpAddr {
+        if self.outer6 != 0 {
+            core::net::IpAddr::V6(core::net::Ipv6Addr::from(self.gnb_ipv6))
+        } else {
+            core::net::IpAddr::V4(core::net::Ipv4Addr::from(self.gnb_ipv4.to_ne_bytes()))
+        }
+    }
+}
 /// Rate limits by QoS flow ([`FlowPolicerKey`] to [`Policer`]): the
 /// flow's MBR.
 pub const FLOW_POLICER_MAP: &str = "FLOW_POLICERS";
@@ -648,6 +735,18 @@ mod tests {
         assert_eq!(core::mem::size_of::<FlowValue>(), FlowValue::SIZE);
         assert_eq!(core::mem::size_of::<Steer>(), Steer::SIZE);
         assert_eq!(core::mem::size_of::<N6Tunnel>(), N6Tunnel::SIZE);
+        assert_eq!(core::mem::size_of::<Redundant>(), Redundant::SIZE);
+        let r = Redundant {
+            sequence: 7,
+            teid: 9,
+            gnb_ipv4: 10,
+            outer6: 1,
+            rqi: 1,
+            ppi: 0x83,
+            tos: 4,
+            gnb_ipv6: [6; 16],
+        };
+        assert_eq!(Redundant::from_bytes(&r.to_bytes()), r);
         assert_eq!(core::mem::size_of::<N6Endpoint>(), N6Endpoint::SIZE);
         assert_eq!(core::mem::size_of::<N6Endpoint6>(), N6Endpoint6::SIZE);
         assert_eq!(core::mem::size_of::<RedirectKey>(), RedirectKey::SIZE);

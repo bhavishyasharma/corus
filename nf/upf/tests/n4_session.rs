@@ -3047,3 +3047,212 @@ async fn framed_routes() {
     let response = smf.establish_with(0x94, rules(other, None, &[v4])).await;
     assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
 }
+
+/// Redundant transmission on N3 (TS 29.244 §5.24.2, ADR 0013): a second
+/// uplink F-TEID the UPF chooses, eliminating the flow's duplicates
+/// (EDRT), and a second downlink tunnel its packets are duplicated to
+/// (DFRT); null-length IEs remove them, and a second F-TEID added later
+/// comes after the first in the Updated PDR.
+#[tokio::test]
+async fn redundant_transmission() {
+    use corus_pfcp::ies::{OuterHeaderCreation, RedundantDetection, RedundantForwarding, apply_action};
+    use corus_pfcp::types::message as m;
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let choose = FTeid::Choose {
+        ipv4: true,
+        ipv6: false,
+        choose_id: None,
+    };
+    let second_gnb = Ipv4Addr::new(10, 200, 0, 9);
+    let uplink_pdi = |first: FTeid, second: Option<Ie>| {
+        let mut pdi = vec![ies::source_interface(interface::ACCESS), first.to_ie()];
+        pdi.extend(second);
+        Ie::grouped(t::PDI, pdi)
+    };
+    let detection = |fteid| {
+        RedundantDetection {
+            fteid,
+            network_instance: None,
+        }
+        .to_ie()
+    };
+    let qer = Ie::grouped(
+        t::CREATE_QER,
+        vec![ies::qer_id(1), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(5)],
+    );
+    let rules = vec![
+        Ie::grouped(
+            t::CREATE_PDR,
+            vec![
+                ies::pdr_id(2),
+                ies::precedence(255),
+                uplink_pdi(choose, Some(detection(choose))),
+                ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+                ies::far_id(2),
+                ies::qer_id(1),
+            ],
+        ),
+        Ie::grouped(
+            t::CREATE_FAR,
+            vec![
+                ies::far_id(2),
+                ies::apply_action(apply_action::FORW | apply_action::EDRT),
+                Ie::grouped(
+                    t::FORWARDING_PARAMETERS,
+                    vec![ies::destination_interface(interface::CORE)],
+                ),
+            ],
+        ),
+        downlink_pdr(UE, Some(1)),
+        Ie::grouped(
+            t::CREATE_FAR,
+            vec![
+                ies::far_id(1),
+                ies::apply_action(apply_action::FORW | apply_action::DFRT),
+                Ie::grouped(
+                    t::FORWARDING_PARAMETERS,
+                    vec![
+                        ies::destination_interface(interface::ACCESS),
+                        OuterHeaderCreation::v4(0x77, GNB).to_ie(),
+                    ],
+                ),
+                RedundantForwarding {
+                    outer_header: OuterHeaderCreation::v4(0xaa, second_gnb),
+                    network_instance: None,
+                }
+                .to_ie(),
+            ],
+        ),
+        qer,
+    ];
+    let response = smf.establish_with(0x51, rules).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&response);
+    let teids = |pdr: &Ie| -> Vec<u32> {
+        pdr.all(t::F_TEID)
+            .map(|f| match FTeid::from_ie(f).unwrap() {
+                FTeid::Assigned { teid, .. } => teid,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let created = teids(response.ie(t::CREATED_PDR).expect("a Created PDR"));
+    assert_eq!(created.len(), 2, "{created:?}");
+    assert_ne!(created[0], created[1]);
+    {
+        let uplink = memory.uplink.lock().unwrap();
+        let (first, second) = (
+            uplink[&be_key(created[0].to_be_bytes())],
+            uplink[&be_key(created[1].to_be_bytes())],
+        );
+        assert_eq!(first, second);
+        let redundant = memory.redundant.lock().unwrap();
+        let tunnel = redundant.values().next().expect("a second tunnel");
+        assert_eq!(redundant.len(), 1);
+        assert_eq!(redundant.keys().next().map(|k| k & 0xff), Some(5));
+        assert_eq!(
+            (tunnel.teid, tunnel.gnb_ipv4),
+            (be_key(0xaau32.to_be_bytes()), be_key(second_gnb.octets()))
+        );
+        let eliminating = memory.eliminating.lock().unwrap();
+        assert_eq!(eliminating.iter().map(|k| k & 0xff).collect::<Vec<_>>(), [5]);
+    }
+
+    // Removed: the second F-TEID by a null length, the second tunnel
+    // likewise, and elimination with EDRT cleared.
+    let null = |ty| Ie::grouped(ty, vec![]);
+    let assigned = FTeid::Assigned {
+        teid: created[0],
+        ipv4: Some(Ipv4Addr::LOCALHOST),
+        ipv6: None,
+    };
+    let response = smf
+        .modify(
+            seid,
+            vec![
+                Ie::grouped(
+                    t::UPDATE_PDR,
+                    vec![
+                        ies::pdr_id(2),
+                        uplink_pdi(assigned, Some(null(t::REDUNDANT_TRANSMISSION_PARAMETERS))),
+                    ],
+                ),
+                Ie::grouped(
+                    t::UPDATE_FAR,
+                    vec![ies::far_id(1), null(t::REDUNDANT_TRANSMISSION_FORWARDING_PARAMETERS)],
+                ),
+                Ie::grouped(
+                    t::UPDATE_FAR,
+                    vec![ies::far_id(2), ies::apply_action(apply_action::FORW)],
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert!(
+        !memory
+            .uplink
+            .lock()
+            .unwrap()
+            .contains_key(&be_key(created[1].to_be_bytes()))
+    );
+    assert!(
+        memory
+            .uplink
+            .lock()
+            .unwrap()
+            .contains_key(&be_key(created[0].to_be_bytes()))
+    );
+    assert!(memory.redundant.lock().unwrap().is_empty());
+    assert!(memory.eliminating.lock().unwrap().is_empty());
+
+    // Added again later: the Updated PDR has the first F-TEID, then the
+    // new second one.
+    let response = smf
+        .modify(
+            seid,
+            vec![Ie::grouped(
+                t::UPDATE_PDR,
+                vec![ies::pdr_id(2), uplink_pdi(assigned, Some(detection(choose)))],
+            )],
+        )
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let updated = teids(response.ie(t::UPDATED_PDR).expect("an Updated PDR"));
+    assert_eq!(updated.len(), 2, "{updated:?}");
+    assert_eq!(updated[0], created[0]);
+    assert!(
+        memory
+            .uplink
+            .lock()
+            .unwrap()
+            .contains_key(&be_key(updated[1].to_be_bytes()))
+    );
+
+    // A second F-TEID needs a first.
+    let response = smf
+        .modify(
+            seid,
+            vec![Ie::grouped(
+                t::CREATE_PDR,
+                vec![
+                    ies::pdr_id(9),
+                    ies::precedence(255),
+                    Ie::grouped(
+                        t::PDI,
+                        vec![ies::source_interface(interface::ACCESS), detection(choose)],
+                    ),
+                    ies::far_id(2),
+                ],
+            )],
+        )
+        .await;
+    assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
+
+    let response = smf.request(m::SESSION_DELETION_REQUEST, Some(seid), vec![]).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert!(memory.uplink.lock().unwrap().is_empty());
+    assert!(memory.redundant.lock().unwrap().is_empty());
+}

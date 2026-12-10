@@ -39,6 +39,9 @@
 //! and PFCP_SESSION_N6_TUNNEL its server (`[IPv6]:port`).
 //! With PFCP_SESSION_FRAMED_ROUTES (`network/len`, comma-separated), the
 //! session has those framed routes: networks behind the UE.
+//! With PFCP_SESSION_REDUNDANT (`<gNB IPv4>:<TEID>`, the gNB's second
+//! tunnel), the session has redundant transmission on N3 (ADR 0013): it
+//! also prints `redundant <TEID>`, the UPF's second uplink TEID.
 
 use std::time::Duration;
 
@@ -245,7 +248,18 @@ async fn main() -> anyhow::Result<()> {
             .collect::<anyhow::Result<Vec<_>>>()?,
         Err(_) => Vec::new(),
     };
+    // PFCP_SESSION_REDUNDANT: the gNB's second tunnel.
+    let redundant_gnb = match std::env::var("PFCP_SESSION_REDUNDANT") {
+        Ok(t) => {
+            let (address, t) = t
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("PFCP_SESSION_REDUNDANT {t:?}"))?;
+            Some(session::Tunnel::v4(address.parse()?, teid(t)?))
+        }
+        Err(_) => None,
+    };
     let rules = session::Rules {
+        redundant: redundant_gnb.is_some(),
         qos,
         pdn_type,
         framed_routes,
@@ -270,15 +284,18 @@ async fn main() -> anyhow::Result<()> {
         std::net::IpAddr::V4(a) => session::Tunnel::v4(a, gnb_teid),
         std::net::IpAddr::V6(a) => session::Tunnel::v6(a, gnb_teid),
     };
-    session::forward_downlink(&n4, seid, gnb).await?;
+    session::forward_downlink(&n4, seid, gnb, redundant_gnb).await?;
     println!("{:#x}", established.upf_n3.teid);
+    if let Some(second) = established.upf_n3_redundant {
+        println!("redundant {:#x}", second.teid);
+    }
     if let Some((target, forwarding, target_teid, trigger)) = target {
         let relay = session::create_forwarding(&n4, seid, session::Tunnel::v4(target, forwarding)).await?;
         println!("{:#x}", relay.teid);
         while !std::path::Path::new(&trigger).exists() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        session::switch_downlink(&n4, seid, session::Tunnel::v4(target, target_teid)).await?;
+        session::switch_downlink(&n4, seid, session::Tunnel::v4(target, target_teid), false).await?;
         println!("switched");
     }
     std::future::pending::<()>().await;

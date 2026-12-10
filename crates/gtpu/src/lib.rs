@@ -451,9 +451,53 @@ pub fn downlink_g_pdu_marked(teid: u32, qfi: u8, rqi: bool, ppi: Option<u8>, pay
     out
 }
 
+/// [`downlink_g_pdu_marked`], its DL PDU session information also
+/// carrying a DL QFI Sequence Number (TS 38.415 §5.5.2.1, SNP): the copy
+/// of a packet of a QoS flow with redundant transmission (TS 29.244
+/// §5.24.2.3), numbered as the other copy is.
+pub fn downlink_g_pdu_sequenced(
+    teid: u32,
+    qfi: u8,
+    rqi: bool,
+    ppi: Option<u8>,
+    sequence: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut container = vec![2, 0x04, (qfi & 0x3f) | if rqi { 0x40 } else { 0 }];
+    if let Some(ppi) = ppi {
+        container[2] |= 0x80;
+        container.push((ppi & 0x07) << 5);
+    }
+    container.extend_from_slice(&sequence.to_be_bytes()[1..]);
+    while container.len() < 7 {
+        container.push(0);
+    }
+    container.push(0);
+    let length = 4 + container.len() + payload.len();
+    let mut out = Vec::with_capacity(8 + length);
+    out.extend_from_slice(&[0x34, G_PDU]);
+    out.extend_from_slice(&(length as u16).to_be_bytes());
+    out.extend_from_slice(&teid.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, PDU_SESSION_CONTAINER]);
+    out.extend_from_slice(&container);
+    out.extend_from_slice(payload);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sequenced_g_pdus() {
+        let payload = [0x45, 0, 0, 20];
+        let plain = downlink_g_pdu_sequenced(9, 5, false, None, 0x0102_0304, &payload);
+        assert_eq!(&plain[12..20], &[2, 0x04, 5, 0x02, 0x03, 0x04, 0, 0]);
+        let marked = downlink_g_pdu_sequenced(9, 5, true, Some(3), 7, &payload);
+        assert_eq!(&marked[12..20], &[2, 0x04, 0xc5, 0x60, 0, 0, 7, 0]);
+        let pdu = parse_g_pdu(&marked).unwrap();
+        assert_eq!((pdu.teid, pdu.qfi, pdu.payload), (9, Some(5), &payload[..]));
+    }
 
     #[test]
     fn marked_g_pdus() {

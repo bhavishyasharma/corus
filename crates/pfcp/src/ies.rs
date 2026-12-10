@@ -55,6 +55,11 @@ pub mod apply_action {
     pub const BUFF: u16 = 0x0004;
     pub const NOCP: u16 = 0x0008;
     pub const DUPL: u16 = 0x0010;
+    /// Duplicate for redundant transmission (octet 5 bit 8, §5.24.2).
+    pub const DFRT: u16 = 0x0080;
+    /// Eliminate duplicate packets for redundant transmission (octet 6
+    /// bit 1).
+    pub const EDRT: u16 = 0x0100;
 }
 
 /// An IE holding one unsigned integer of `N` octets, big-endian.
@@ -2203,6 +2208,71 @@ impl PathQosReport {
     }
 }
 
+/// Redundant Transmission Detection Parameters (TS 29.244 Table
+/// 7.5.2.2-5): the second Local F-TEID of an uplink PDR, for the
+/// redundant N3/N9 tunnel (§5.24.2.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedundantDetection {
+    pub fteid: FTeid,
+    pub network_instance: Option<String>,
+}
+
+impl RedundantDetection {
+    pub fn to_ie(&self) -> Ie {
+        let mut ies = vec![self.fteid.to_ie()];
+        ies.extend(self.network_instance.as_deref().map(network_instance));
+        Ie::grouped(t::REDUNDANT_TRANSMISSION_PARAMETERS, ies)
+    }
+
+    /// `None` for a null-length IE, which removes the redundant tunnel.
+    pub fn from_ie(ie: &Ie) -> Result<Option<Self>, Error> {
+        if ie.children().is_empty() {
+            return Ok(None);
+        }
+        let fteid = FTeid::from_ie(
+            ie.child(t::F_TEID)
+                .ok_or(Error::Invalid("no Local F-TEID for Redundant Transmission"))?,
+        )?;
+        let network_instance = ie.child(t::NETWORK_INSTANCE).map(read_network_instance).transpose()?;
+        Ok(Some(RedundantDetection {
+            fteid,
+            network_instance,
+        }))
+    }
+}
+
+/// Redundant Transmission Forwarding Parameters (TS 29.244 Table
+/// 7.5.2.3-4): the redundant tunnel a FAR with DFRT also sends to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedundantForwarding {
+    pub outer_header: OuterHeaderCreation,
+    pub network_instance: Option<String>,
+}
+
+impl RedundantForwarding {
+    pub fn to_ie(&self) -> Ie {
+        let mut ies = vec![self.outer_header.to_ie()];
+        ies.extend(self.network_instance.as_deref().map(network_instance));
+        Ie::grouped(t::REDUNDANT_TRANSMISSION_FORWARDING_PARAMETERS, ies)
+    }
+
+    /// `None` for a null-length IE, which removes the redundant tunnel.
+    pub fn from_ie(ie: &Ie) -> Result<Option<Self>, Error> {
+        if ie.children().is_empty() {
+            return Ok(None);
+        }
+        let outer_header = OuterHeaderCreation::from_ie(
+            ie.child(t::OUTER_HEADER_CREATION)
+                .ok_or(Error::Invalid("no Outer Header Creation for redundant transmission"))?,
+        )?;
+        let network_instance = ie.child(t::NETWORK_INSTANCE).map(read_network_instance).transpose()?;
+        Ok(Some(RedundantForwarding {
+            outer_header,
+            network_instance,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod path_qos_tests {
     use super::*;
@@ -2308,6 +2378,39 @@ mod qos_monitoring_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redundant_transmission() {
+        use super::*;
+        let detection = RedundantDetection {
+            fteid: FTeid::Choose {
+                ipv4: true,
+                ipv6: false,
+                choose_id: None,
+            },
+            network_instance: Some("backup".into()),
+        };
+        assert_eq!(
+            RedundantDetection::from_ie(&detection.to_ie()).unwrap(),
+            Some(detection)
+        );
+        let forwarding = RedundantForwarding {
+            outer_header: OuterHeaderCreation::v4(0x1234, Ipv4Addr::new(10, 0, 0, 9)),
+            network_instance: None,
+        };
+        assert_eq!(
+            RedundantForwarding::from_ie(&forwarding.to_ie()).unwrap(),
+            Some(forwarding)
+        );
+        // Null length: remove.
+        let empty = Ie::grouped(t::REDUNDANT_TRANSMISSION_PARAMETERS, vec![]);
+        assert_eq!(RedundantDetection::from_ie(&empty).unwrap(), None);
+        let action = Ie::new(t::APPLY_ACTION, vec![0x82, 0x01]);
+        assert_eq!(
+            read_apply_action(&action).unwrap(),
+            apply_action::FORW | apply_action::DFRT | apply_action::EDRT
+        );
+    }
+
     #[test]
     fn load_and_overload_control() {
         use super::*;

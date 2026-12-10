@@ -44,8 +44,8 @@ use corus_types::flow::FlowDescription;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, EthFlowKey, FlowKey,
     FlowPolicerKey, FlowValue, MacKey, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS, ROUTE_CP,
-    ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, UplinkRule, Usage, be_key,
-    be_key6, be_port, remote_v4,
+    ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, Redundant, UplinkRule,
+    Usage, be_key, be_key6, be_port, remote_v4,
 };
 use monitoring::Srr;
 
@@ -87,6 +87,18 @@ struct Pdr {
     /// Framed routes (TS 23.501 §5.6.14): networks behind the UE, whose
     /// packets go to it as to its own address.
     framed: Vec<ies::FramedRoute>,
+    /// Its second Local F-TEID, for redundant transmission (ADR 0013).
+    redundant: Option<RedundantTeid>,
+}
+
+/// The second Local F-TEID of an uplink PDR, on which the gNB sends the
+/// redundant copies of its packets (TS 29.244 §5.24.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RedundantTeid {
+    teid: u32,
+    /// Whether the UPF chose it, and for which addresses (IPv4, IPv6).
+    chosen: bool,
+    chosen_for: (bool, bool),
 }
 
 /// A PDI's match fields.
@@ -107,6 +119,9 @@ struct Pdi {
     ethi: bool,
     proxying: u8,
     framed: Vec<ies::FramedRoute>,
+    /// Its Redundant Transmission Detection Parameters: absent (`None`),
+    /// null length (`Some(None)`: none), or the second F-TEID.
+    redundant: Option<Option<RedundantTeid>>,
 }
 
 /// A QER: its QFI, MBR (uplink, downlink, kbit/s) and gates.
@@ -211,6 +226,9 @@ struct Far {
     /// Its Proxying flags (§8.2.97, [`ies::proxying`]): answer ARP and
     /// Neighbour Solicitation for an Ethernet session's UE (ADR 0010).
     proxying: u8,
+    /// The second tunnel its packets also go down with DFRT (TS 29.244
+    /// §5.24.2.3, ADR 0013).
+    redundant: Option<OuterHeaderCreation>,
 }
 
 impl Far {
@@ -253,9 +271,10 @@ fn read_tos(ie: &Ie) -> Result<u8, Reject> {
 const SNDEM: u8 = 0x02;
 const QAURR: u8 = 0x04;
 
-/// A PDR given a TEID the UPF chose: its id, the TEID, and the addresses
-/// asked for (IPv4, IPv6).
-type Chosen = (u16, u32, (bool, bool));
+/// A PDR given a TEID the UPF chose: its id, the TEID, the addresses
+/// asked for (IPv4, IPv6), and whether it is the PDR's second F-TEID, for
+/// redundant transmission.
+type Chosen = (u16, u32, (bool, bool), bool);
 
 /// What applying a Session Modification leaves to do.
 struct Modified {
@@ -384,12 +403,32 @@ fn ids(ie: &Ie, ty: u16) -> Result<Vec<u32>, Reject> {
 
 /// The TEIDs the UPF chose for the session's PDRs.
 fn chosen_teids(session: &Session) -> HashSet<u32> {
-    session
+    let primary = session.pdrs.values().filter(|p| p.chosen).filter_map(|p| p.teid);
+    let redundant = session
         .pdrs
         .values()
-        .filter(|p| p.chosen)
-        .filter_map(|p| p.teid)
-        .collect()
+        .filter_map(|p| p.redundant)
+        .filter(|r| r.chosen)
+        .map(|r| r.teid);
+    primary.chain(redundant).collect()
+}
+
+/// The F-TEIDs a Create or Update PDR's PDI had the UPF choose.
+fn chosen_of(
+    id: u16,
+    teid: Option<u32>,
+    chosen: bool,
+    chosen_for: (bool, bool),
+    redundant: Option<RedundantTeid>,
+) -> Vec<Chosen> {
+    let mut out = Vec::new();
+    if chosen && let Some(teid) = teid {
+        out.push((id, teid, chosen_for, false));
+    }
+    if let Some(r) = redundant.filter(|r| r.chosen) {
+        out.push((id, r.teid, r.chosen_for, true));
+    }
+    out
 }
 
 /// The rule ID (a FAR, QER or URR ID, of type `ty`) in an Update or Remove
@@ -498,6 +537,11 @@ struct Session {
     /// When each learned address was last active: the datapath's time for
     /// it, and when that last changed (for the Ethernet Inactivity Timer).
     mac_activity: HashMap<MacKey, (u64, Instant)>,
+    /// Redundant transmission as the datapath has it (ADR 0013): the
+    /// second downlink tunnel of each duplicated QoS flow, and the uplink
+    /// flows whose duplicates are eliminated, by QFI.
+    redundant_dl: BTreeMap<u8, Redundant>,
+    eliminating: std::collections::BTreeSet<u8>,
 }
 
 /// At most how many MAC addresses the UPF learns behind one Ethernet PDU
@@ -1296,10 +1340,12 @@ impl Sessions {
             macs_detected: Vec::new(),
             macs_removed: Vec::new(),
             mac_activity: HashMap::new(),
+            redundant_dl: BTreeMap::new(),
+            eliminating: std::collections::BTreeSet::new(),
         };
         let mut chosen: Vec<Chosen> = Vec::new();
         let mut ue_chosen = Vec::new();
-        let mut choose_ids: HashMap<u8, u32> = HashMap::new();
+        let mut choose_ids: HashMap<u16, u32> = HashMap::new();
         let result = (|| -> Result<(), Reject> {
             // Ethernet and Non-IP (Unstructured) PDU sessions are not served
             // yet (ADR 0010): refused whole, not left matching nothing.
@@ -1308,9 +1354,7 @@ impl Sessions {
                 .and_then(|p| p.octets()?.first().map(|k| k & 0x07));
             for ie in request.all(t::CREATE_PDR) {
                 let (id, pdr) = self.parse_pdr(ie, &mut choose_ids)?;
-                if pdr.chosen {
-                    chosen.push((id, pdr.teid.expect("chosen"), pdr.chosen_for));
-                }
+                chosen.extend(chosen_of(id, pdr.teid, pdr.chosen, pdr.chosen_for, pdr.redundant));
                 session.pdrs.insert(id, pdr);
             }
             // An Ethernet PDU session needs an Ethernet data network for its
@@ -1364,7 +1408,7 @@ impl Sessions {
         })();
         if let Err(reject) = result {
             tracing::warn!(cause = reject.cause, offending = ?reject.offending, "PFCP session establishment rejected");
-            self.release_teids(chosen.iter().map(|(_, teid, _)| *teid));
+            self.release_teids(chosen.iter().map(|(_, teid, _, _)| *teid));
             self.release_ue(session.ue_allocated);
             let mut ies = vec![self.node_id.to_ie()];
             ies.extend(reject.ies());
@@ -1386,6 +1430,7 @@ impl Sessions {
             "PFCP session established"
         );
         let from_cp = cp_function_pdrs(&session);
+        let teids = pdr_teid_map(&session);
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1404,7 +1449,7 @@ impl Sessions {
             }
             .to_ie(),
         ];
-        ies.extend(self.pdr_teids(t::CREATED_PDR, chosen, ue_chosen, &from_cp));
+        ies.extend(self.pdr_teids(t::CREATED_PDR, chosen, ue_chosen, &from_cp, &teids));
         Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(cp.seid), seq, ies)
     }
 
@@ -1412,21 +1457,42 @@ impl Sessions {
     /// addresses the UPF chose.
     /// F-TEIDs are on the N3 address, but those of PDRs from the CP
     /// function (`from_cp`), on the N4 one: the SMF sends there.
-    fn pdr_teids(&self, ty: u16, chosen: Vec<Chosen>, ue: Vec<(u16, ies::UeIp)>, from_cp: &[u16]) -> Vec<Ie> {
+    ///
+    /// A second F-TEID for redundant transmission follows the first
+    /// (§7.5.3.2); if only the second was chosen, the first (from `teids`,
+    /// the PDRs' TEIDs) comes before it, so the CP function can tell
+    /// which is which.
+    fn pdr_teids(
+        &self,
+        ty: u16,
+        chosen: Vec<Chosen>,
+        ue: Vec<(u16, ies::UeIp)>,
+        from_cp: &[u16],
+        teids: &BTreeMap<u16, Option<u32>>,
+    ) -> Vec<Ie> {
         let n4 = match self.node_id {
             NodeId::Ipv4(a) => a,
             _ => self.n3,
         };
+        let fteid = |id: u16, teid: u32, (v4, v6): (bool, bool)| {
+            FTeid::Assigned {
+                teid,
+                ipv4: v4.then_some(if from_cp.contains(&id) { n4 } else { self.n3 }),
+                ipv6: self.n3_v6.filter(|_| v6),
+            }
+            .to_ie()
+        };
         let mut by_pdr: BTreeMap<u16, Vec<Ie>> = BTreeMap::new();
-        for (id, teid, (v4, v6)) in chosen {
-            by_pdr.entry(id).or_default().push(
-                FTeid::Assigned {
-                    teid,
-                    ipv4: v4.then_some(if from_cp.contains(&id) { n4 } else { self.n3 }),
-                    ipv6: self.n3_v6.filter(|_| v6),
-                }
-                .to_ie(),
-            );
+        let primaries: HashSet<u16> = chosen.iter().filter(|c| !c.3).map(|c| c.0).collect();
+        for (id, teid, family, redundant) in chosen {
+            let ies = by_pdr.entry(id).or_default();
+            if redundant
+                && !primaries.contains(&id)
+                && let Some(Some(first)) = teids.get(&id)
+            {
+                ies.push(fteid(id, *first, family));
+            }
+            ies.push(fteid(id, teid, family));
         }
         for (id, ue) in ue {
             by_pdr.entry(id).or_default().push(ue.to_ie());
@@ -1548,8 +1614,9 @@ impl Sessions {
             session.ue_allocated.v6 = None;
         }
         let from_cp = cp_function_pdrs(session);
-        let mut ies = self.pdr_teids(t::CREATED_PDR, applied.chosen, applied.ue_chosen, &from_cp);
-        ies.extend(self.pdr_teids(t::UPDATED_PDR, applied.updated, Vec::new(), &from_cp));
+        let teids = pdr_teid_map(session);
+        let mut ies = self.pdr_teids(t::CREATED_PDR, applied.chosen, applied.ue_chosen, &from_cp, &teids);
+        ies.extend(self.pdr_teids(t::UPDATED_PDR, applied.updated, Vec::new(), &from_cp, &teids));
         ies.extend(applied.removed_reports);
         session.stopped.extend(applied.stopped);
         ies.extend(rate_reports);
@@ -1597,11 +1664,9 @@ impl Sessions {
         let mut chosen = Vec::new();
         for ie in request.all(t::CREATE_PDR) {
             let (id, pdr) = self.parse_pdr(ie, &mut choose_ids)?;
-            if pdr.chosen {
-                let teid = pdr.teid.expect("chosen");
-                chosen.push((id, teid, pdr.chosen_for));
-                allocated.push(teid);
-            }
+            let new = chosen_of(id, pdr.teid, pdr.chosen, pdr.chosen_for, pdr.redundant);
+            allocated.extend(new.iter().map(|c| c.1));
+            chosen.extend(new);
             session.pdrs.insert(id, pdr);
         }
         let mut updated = Vec::new();
@@ -1609,10 +1674,9 @@ impl Sessions {
             let id = ies::read_uint(ie.child(t::PDR_ID).ok_or(Reject::missing(t::PDR_ID))?)? as u16;
             let pdi = ie.child(t::PDI).map(|p| self.parse_pdi(p, &mut choose_ids)).transpose();
             // A TEID chosen before the error is known still needs freeing.
-            if let Ok(Some(p)) = &pdi
-                && p.chosen
-            {
-                allocated.extend(p.teid);
+            if let Ok(Some(p)) = &pdi {
+                let new = chosen_of(id, p.teid, p.chosen, p.chosen_for, p.redundant.flatten());
+                allocated.extend(new.iter().map(|c| c.1));
             }
             let pdi = pdi.map_err(|r| r.rule(RULE_PDR, u32::from(id)))?;
             let pdr = session
@@ -1620,8 +1684,11 @@ impl Sessions {
                 .get_mut(&id)
                 .ok_or(Reject::failed(RULE_PDR, u32::from(id)))?;
             if let Some(p) = pdi {
-                if p.chosen {
-                    updated.push((id, p.teid.expect("chosen"), p.chosen_for));
+                updated.extend(chosen_of(id, p.teid, p.chosen, p.chosen_for, p.redundant.flatten()));
+                // Without Redundant Transmission Detection Parameters, the
+                // second F-TEID stays; null length removes it.
+                if let Some(r) = p.redundant {
+                    pdr.redundant = r;
                 }
                 pdr.source_interface = p.source_interface;
                 pdr.teid = p.teid;
@@ -1665,6 +1732,9 @@ impl Sessions {
             let far = session.fars.get_mut(&id).ok_or(Reject::failed(RULE_FAR, id))?;
             if let Some(action) = ie.child(t::APPLY_ACTION) {
                 far.action = ies::read_apply_action(action)?;
+            }
+            if let Some(redundant) = read_redundant_forwarding(ie)? {
+                far.redundant = redundant;
             }
             if let Some(parameters) = ie.child(t::UPDATE_FORWARDING_PARAMETERS) {
                 if let Some(m) = parameters.child(t::TRANSPORT_LEVEL_MARKING) {
@@ -2472,7 +2542,7 @@ impl Sessions {
         }
     }
 
-    fn parse_pdi(&self, pdi: &Ie, choose_ids: &mut HashMap<u8, u32>) -> Result<Pdi, Reject> {
+    fn parse_pdi(&self, pdi: &Ie, choose_ids: &mut HashMap<u16, u32>) -> Result<Pdi, Reject> {
         let source_interface = pdi
             .child(t::SOURCE_INTERFACE)
             .and_then(|s| s.octets())
@@ -2494,7 +2564,7 @@ impl Sessions {
                 chosen_for = (ipv4, ipv6 && n3_v6);
                 chosen = true;
                 Some(match choose_id {
-                    Some(c) => *choose_ids.entry(c).or_insert_with(|| self.allocate_teid()),
+                    Some(c) => *choose_ids.entry(u16::from(c)).or_insert_with(|| self.allocate_teid()),
                     None => self.allocate_teid(),
                 })
             }
@@ -2561,7 +2631,13 @@ impl Sessions {
             .chain(pdi.all(t::FRAMED_IPV6_ROUTE))
             .map(ies::FramedRoute::from_ie)
             .collect::<Result<Vec<_>, _>>()?;
+        // Last, so nothing after it can fail once it has a TEID chosen.
+        let redundant = match pdi.child(t::REDUNDANT_TRANSMISSION_PARAMETERS) {
+            None => None,
+            Some(ie) => Some(self.redundant_teid(ie, source_interface, teid.is_some(), choose_ids)?),
+        };
         Ok(Pdi {
+            redundant,
             framed,
             proxying,
             ethi,
@@ -2579,7 +2655,53 @@ impl Sessions {
         })
     }
 
-    fn parse_pdr(&self, ie: &Ie, choose_ids: &mut HashMap<u8, u32>) -> Result<(u16, Pdr), Reject> {
+    /// Redundant Transmission Detection Parameters (TS 29.244 §5.24.2.2):
+    /// the second Local F-TEID of an uplink PDR with a first, chosen by the
+    /// UPF (CHOOSE) or given; `None` for a null-length IE. CHOOSE IDs
+    /// group second F-TEIDs apart from first ones. Its Network Instance
+    /// is accepted: this UPF has one N3 network.
+    fn redundant_teid(
+        &self,
+        ie: &Ie,
+        source_interface: u8,
+        has_teid: bool,
+        choose_ids: &mut HashMap<u16, u32>,
+    ) -> Result<Option<RedundantTeid>, Reject> {
+        let Some(d) = ies::RedundantDetection::from_ie(ie).map_err(|_| Reject::new(cause::MANDATORY_IE_INCORRECT))?
+        else {
+            return Ok(None);
+        };
+        if !has_teid || !matches!(source_interface, interface::ACCESS | interface::CORE) {
+            tracing::warn!("redundant transmission asked for a PDR with no uplink F-TEID");
+            return Err(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE));
+        }
+        Ok(Some(match d.fteid {
+            FTeid::Assigned { teid, .. } => RedundantTeid {
+                teid,
+                chosen: false,
+                chosen_for: (false, false),
+            },
+            FTeid::Choose { choose_id, ipv4, ipv6 } => {
+                let n3_v6 = self.n3_v6.is_some();
+                if !ipv4 && !(ipv6 && n3_v6) {
+                    return Err(Reject::new(cause::INVALID_F_TEID_ALLOCATION_OPTION));
+                }
+                let teid = match choose_id {
+                    Some(c) => *choose_ids
+                        .entry(0x100 | u16::from(c))
+                        .or_insert_with(|| self.allocate_teid()),
+                    None => self.allocate_teid(),
+                };
+                RedundantTeid {
+                    teid,
+                    chosen: true,
+                    chosen_for: (ipv4, ipv6 && n3_v6),
+                }
+            }
+        }))
+    }
+
+    fn parse_pdr(&self, ie: &Ie, choose_ids: &mut HashMap<u16, u32>) -> Result<(u16, Pdr), Reject> {
         let id = ies::read_uint(ie.child(t::PDR_ID).ok_or(Reject::missing(t::PDR_ID))?)? as u16;
         let pdi = self
             .parse_pdi(ie.child(t::PDI).ok_or(Reject::missing(t::PDI))?, choose_ids)
@@ -2612,6 +2734,7 @@ impl Sessions {
                 framed: pdi.framed,
                 choose_ue: pdi.choose_ue,
                 application: pdi.application,
+                redundant: pdi.redundant.flatten(),
             },
         ))
     }
@@ -2965,10 +3088,11 @@ impl Sessions {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut peers = std::collections::BTreeSet::new();
         for far in sessions.values().flat_map(|s| s.fars.values()) {
-            let Some(o) = far.outer_header else { continue };
             let interface = far.path_interface();
-            peers.extend(o.ipv4.map(|a| (std::net::IpAddr::V4(a), interface)));
-            peers.extend(o.ipv6.map(|a| (std::net::IpAddr::V6(a), interface)));
+            for o in far.outer_header.iter().chain(far.redundant.iter()) {
+                peers.extend(o.ipv4.map(|a| (std::net::IpAddr::V4(a), interface)));
+                peers.extend(o.ipv6.map(|a| (std::net::IpAddr::V6(a), interface)));
+            }
         }
         peers
     }
@@ -2999,10 +3123,14 @@ impl Sessions {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut nodes: Vec<NodeId> = Vec::new();
         for s in sessions.values() {
-            let sends = s.fars.values().filter_map(|f| f.outer_header).any(|o| match address {
-                std::net::IpAddr::V4(a) => o.ipv4 == Some(a),
-                std::net::IpAddr::V6(a) => o.ipv6 == Some(a),
-            });
+            let sends = s
+                .fars
+                .values()
+                .flat_map(|f| f.outer_header.into_iter().chain(f.redundant))
+                .any(|o| match address {
+                    std::net::IpAddr::V4(a) => o.ipv4 == Some(a),
+                    std::net::IpAddr::V6(a) => o.ipv6 == Some(a),
+                });
             if sends && !nodes.contains(&s.node) {
                 nodes.push(s.node.clone());
             }
@@ -3015,13 +3143,16 @@ impl Sessions {
         sessions
             .values()
             .filter(|s| {
-                s.fars.values().filter_map(|f| f.outer_header).any(|o| {
-                    o.teid == teid
-                        && match gnb {
-                            std::net::IpAddr::V4(a) => o.ipv4 == Some(a),
-                            std::net::IpAddr::V6(a) => o.ipv6 == Some(a),
-                        }
-                })
+                s.fars
+                    .values()
+                    .flat_map(|f| f.outer_header.into_iter().chain(f.redundant))
+                    .any(|o| {
+                        o.teid == teid
+                            && match gnb {
+                                std::net::IpAddr::V4(a) => o.ipv4 == Some(a),
+                                std::net::IpAddr::V6(a) => o.ipv6 == Some(a),
+                            }
+                    })
             })
             .map(|s| (s.peer, s.cp_seid))
             .collect()
@@ -3123,6 +3254,14 @@ impl Sessions {
                         tracing::warn!(error = %e, "installing an uplink rule failed");
                     }
                     uplink.push(key);
+                    // The redundant tunnel's copies: the same rule.
+                    if let Some(r) = pdr.redundant {
+                        let key = be_key(r.teid.to_be_bytes());
+                        if let Err(e) = self.datapath.set_uplink(key, rule) {
+                            tracing::warn!(error = %e, "installing a redundant uplink rule failed");
+                        }
+                        uplink.push(key);
+                    }
                     if let Some(f) = target {
                         let outer = f.outer_header.expect("a tunnel");
                         let tunnel = self.tunnel_rule(
@@ -3262,6 +3401,73 @@ impl Sessions {
         session.downlink = downlink;
         session.downlink6 = downlink6;
         session.forwarding = forwarding;
+        self.install_redundancy(session);
+    }
+
+    /// Redundant transmission (TS 29.244 §5.24.2, ADR 0013): the second
+    /// downlink tunnel of each QoS flow whose FAR forwards and duplicates
+    /// (DFRT), and the uplink flows whose FAR eliminates duplicates
+    /// (EDRT).
+    fn install_redundancy(&self, session: &mut Session) {
+        let mut downlink = BTreeMap::new();
+        let mut uplink = std::collections::BTreeSet::new();
+        for pdr in session.pdrs.values() {
+            let Some(far) = pdr.far_id.and_then(|id| session.fars.get(&id)) else {
+                continue;
+            };
+            if far.action & apply_action::FORW == 0 {
+                continue;
+            }
+            let qfi = pdr_qfi(session, pdr);
+            match pdr.source_interface {
+                interface::CORE if pdr.teid.is_none() && far.action & apply_action::DFRT != 0 => {
+                    let Some(o) = far.redundant else { continue };
+                    let Some(gnb) = o.address(true, self.n3_v6.is_some()) else {
+                        continue;
+                    };
+                    let (rqi, ppi) = pdr_marks(session, pdr);
+                    let mut r = Redundant {
+                        teid: be_key(o.teid.to_be_bytes()),
+                        rqi,
+                        ppi,
+                        tos: far.tos,
+                        ..Default::default()
+                    };
+                    match gnb {
+                        std::net::IpAddr::V4(a) => r.gnb_ipv4 = be_key(a.octets()),
+                        std::net::IpAddr::V6(a) => {
+                            r.outer6 = 1;
+                            r.gnb_ipv6 = a.octets();
+                        }
+                    }
+                    downlink.insert(qfi, r);
+                }
+                interface::ACCESS if far.action & apply_action::EDRT != 0 => {
+                    uplink.insert(qfi);
+                }
+                _ => {}
+            }
+        }
+        for qfi in session.redundant_dl.keys().filter(|q| !downlink.contains_key(q)) {
+            let _ = self.datapath.set_redundant(session.index, *qfi, None);
+        }
+        for (qfi, r) in &downlink {
+            if session.redundant_dl.get(qfi) != Some(r)
+                && let Err(e) = self.datapath.set_redundant(session.index, *qfi, Some(*r))
+            {
+                tracing::warn!(error = %e, "installing a redundant tunnel failed");
+            }
+        }
+        for qfi in session.eliminating.difference(&uplink) {
+            let _ = self.datapath.set_eliminate(session.index, *qfi, false);
+        }
+        for qfi in uplink.difference(&session.eliminating) {
+            if let Err(e) = self.datapath.set_eliminate(session.index, *qfi, true) {
+                tracing::warn!(error = %e, "eliminating redundant uplink packets failed");
+            }
+        }
+        session.redundant_dl = downlink;
+        session.eliminating = uplink;
     }
 }
 
@@ -3965,8 +4171,39 @@ fn parse_far(ie: &Ie) -> Result<(u32, Far), Reject> {
             proxying: parameters
                 .and_then(|p| p.child(t::PROXYING))
                 .map_or(0, ies::read_proxying),
+            redundant: read_redundant_forwarding(ie)?.flatten(),
         },
     ))
+}
+
+/// A Create or Update FAR's Redundant Transmission Forwarding Parameters
+/// (TS 29.244 §5.24.2.3): absent (`None`), null length (`Some(None)`),
+/// or the second tunnel's Outer Header Creation. Its Network Instance is
+/// accepted: this UPF has one N3 network.
+fn read_redundant_forwarding(far: &Ie) -> Result<Option<Option<OuterHeaderCreation>>, Reject> {
+    let Some(ie) = far.child(t::REDUNDANT_TRANSMISSION_FORWARDING_PARAMETERS) else {
+        return Ok(None);
+    };
+    let r = ies::RedundantForwarding::from_ie(ie).map_err(|_| Reject::new(cause::MANDATORY_IE_INCORRECT))?;
+    Ok(Some(r.map(|r| r.outer_header)))
+}
+
+/// Each PDR's (first) TEID, by PDR ID.
+fn pdr_teid_map(session: &Session) -> BTreeMap<u16, Option<u32>> {
+    session.pdrs.iter().map(|(id, p)| (*id, p.teid)).collect()
+}
+
+/// The RQI and PPI of a PDR's QoS flow: its flow QER's, or the session's.
+fn pdr_marks(session: &Session, pdr: &Pdr) -> (u8, u8) {
+    if !is_flow(pdr) {
+        return session.marks;
+    }
+    pdr.qer_ids
+        .iter()
+        .filter(|id| Some(**id) != session.session_qer)
+        .filter_map(|id| session.qers.get(id))
+        .find(|q| q.qfi.is_some())
+        .map_or(session.marks, Qer::marks)
 }
 
 /// The IPv4 address traffic is redirected to: the datapath redirects to
@@ -4007,6 +4244,7 @@ mod tests {
             n6_tunnel: None,
             redirect: None,
             proxying: 0,
+            redundant: None,
         };
         use ies::path_interface::{N3, N9};
         assert_eq!(far(Some(11), Some(ies::interface::CORE)).path_interface(), N3);

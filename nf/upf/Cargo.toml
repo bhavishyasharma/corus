@@ -37,7 +37,7 @@ aya = "0.16.0"
 futures-util = "0.3.34"
 netlink-sys = "0.9.0"
 rtnetlink = "0.24.0"
-rustix = { version = "1.1.6", features = ["time"] }
+rustix = { version = "1.1.6", features = ["event", "time"] }
 
 [dev-dependencies]
 corus-smf = { path = "../smf" }

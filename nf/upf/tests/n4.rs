@@ -77,7 +77,7 @@ async fn session_lifecycle_installs_rules() {
         .unwrap();
     assert_eq!(downlink.action, ACTION_DROP, "no gNB tunnel yet");
 
-    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     let downlink = memory
@@ -148,7 +148,7 @@ async fn downlink_data_is_held_and_reported_once() {
     let established = session::establish(&n4, 0x2001, Some(UE), "internet", Default::default())
         .await
         .unwrap();
-    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     session::buffer_downlink(&n4, established.upf_seid).await.unwrap();
@@ -179,7 +179,7 @@ async fn downlink_data_is_held_and_reported_once() {
     assert_eq!(seid, Some(Report::DownlinkData(0x2001)));
 
     // The UE is back on a new tunnel: the held packets go down it, in order.
-    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x88))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x88), None)
         .await
         .unwrap();
     assert_eq!(action(&memory), ACTION_FORWARD);
@@ -291,7 +291,7 @@ async fn indirect_forwarding_and_end_marker() {
         .await
         .unwrap();
     let seid = established.upf_seid;
-    session::forward_downlink(&n4, seid, session::Tunnel::v4(GNB, 0x77))
+    session::forward_downlink(&n4, seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
 
@@ -322,7 +322,7 @@ async fn indirect_forwarding_and_end_marker() {
     assert_eq!(downlink.gnb_ipv4, be_key(GNB.octets()));
 
     // The UE arrived: the downlink moves, with an End Marker to the source.
-    session::switch_downlink(&n4, seid, session::Tunnel::v4(target, 0x99))
+    session::switch_downlink(&n4, seid, session::Tunnel::v4(target, 0x99), false)
         .await
         .unwrap();
     assert_eq!(*memory.end_markers.lock().unwrap(), vec![(0x77, GNB.into())]);
@@ -335,7 +335,7 @@ async fn indirect_forwarding_and_end_marker() {
         .unwrap();
     assert_eq!(downlink.teid, be_key(0x99u32.to_be_bytes()));
     // A plain update sends none.
-    session::forward_downlink(&n4, seid, session::Tunnel::v4(GNB, 0x77))
+    session::forward_downlink(&n4, seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     assert_eq!(memory.end_markers.lock().unwrap().len(), 1);
@@ -380,7 +380,7 @@ async fn qos_flows() {
     let established = session::establish(&n4, 0x5001, Some(UE), "internet", rules)
         .await
         .unwrap();
-    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     let ue = be_key(UE.octets());
@@ -411,7 +411,7 @@ async fn qos_flows() {
     session::update_flows(
         &n4,
         established.upf_seid,
-        established.upf_n3,
+        (established.upf_n3, None),
         (Some(UE), None),
         "internet",
         &qos,
@@ -426,7 +426,7 @@ async fn qos_flows() {
     session::update_flows(
         &n4,
         established.upf_seid,
-        established.upf_n3,
+        (established.upf_n3, None),
         (Some(UE), None),
         "internet",
         &fewer,
@@ -454,7 +454,7 @@ async fn volume_quota_is_enforced() {
     let established = session::establish(&n4, 0x6001, Some(UE), "internet", rules)
         .await
         .unwrap();
-    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     let ue = corus_upf_common::FlowPolicerKey {
@@ -548,7 +548,7 @@ async fn gtpu_signalling() {
     let established = session::establish(&n4, 0x7001, Some(UE), "internet", Default::default())
         .await
         .unwrap();
-    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     let ei = corus_gtpu::error_indication(0x77, GNB, 2152);
@@ -572,7 +572,7 @@ async fn ipv4v6_sessions() {
     let established = session::establish(&n4, 0x8001, Some(UE), "internet", rules)
         .await
         .unwrap();
-    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     let v4 = memory.downlink.lock().unwrap()[&be_key(UE.octets())];
@@ -622,7 +622,7 @@ async fn ipv6_qos_flows() {
     let established = session::establish(&n4, 0x8101, Some(UE), "internet", rules)
         .await
         .unwrap();
-    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     let server: std::net::Ipv6Addr = "2001:db8::5".parse().unwrap();
@@ -657,7 +657,7 @@ async fn router_solicitations_go_to_the_smf() {
         ..Default::default()
     };
     let established = session::establish(&n4, 0x8201, None, "internet", rules).await.unwrap();
-    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     let all_routers: std::net::Ipv6Addr = "ff02::2".parse().unwrap();

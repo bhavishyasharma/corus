@@ -10,7 +10,8 @@
 //!   (`pool` for IPv4, `ipv6-pool` for IPv6 /64s, either or both: ADR 0007),
 //!   DNS servers, Session-AMBR and whether it takes Ethernet or
 //!   Unstructured sessions (ADR 0010) (the NRM has no attributes for them);
-//!   peers' addresses; the usage report period.
+//!   peers' addresses; the usage report period; the 5QIs whose sessions
+//!   get redundant transmission on N3 (ADR 0013).
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -67,6 +68,7 @@ pub struct VsData {
     pub pcf_api_root: Option<String>,
     pub chf_api_root: Option<String>,
     pub usage_report_period: u32,
+    pub redundant_5qis: Vec<u8>,
 }
 
 impl Default for VsData {
@@ -79,6 +81,7 @@ impl Default for VsData {
             pcf_api_root: None,
             chf_api_root: None,
             usage_report_period: Config::default().usage_report_period,
+            redundant_5qis: Vec::new(),
         }
     }
 }
@@ -177,6 +180,7 @@ impl Function for Smf {
             pcf_api_root: vs.pcf_api_root,
             chf_api_root: vs.chf_api_root,
             usage_report_period: vs.usage_report_period,
+            redundant_5qis: vs.redundant_5qis,
         })
     }
 

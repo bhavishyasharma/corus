@@ -223,6 +223,7 @@ async fn create(
         local_seid,
         upf_seid: 0,
         upf_n3: session::Tunnel::default(),
+        upf_n3_redundant: None,
         upf_cp: None,
         gnb_n3: None,
         handover_target: None,
@@ -280,6 +281,7 @@ async fn create(
             proxying: dnn.config.proxying,
             ethernet_inactivity: dnn.config.ethernet_inactivity,
             smf_tunnel: ue_ipv6.filter(|_| !unstructured).and(smf.gtpu_tunnel(local_seid)),
+            redundant: smf.config.redundant_5qis.contains(&policy.five_qi),
             n6_tunnel: dnn
                 .config
                 .unstructured_server
@@ -308,6 +310,7 @@ async fn create(
     };
     context.upf_seid = established.upf_seid;
     context.upf_n3 = established.upf_n3;
+    context.upf_n3_redundant = established.upf_n3_redundant;
     context.upf_cp = established.upf_cp;
     smf.contexts
         .lock()
@@ -438,7 +441,14 @@ async fn update(
                         "no gNB tunnel in the setup response transfer",
                     )
                 })?;
-                session::forward_downlink(&smf.n4, context.upf_seid, gnb)
+                // Redundant transmission: the gNB's second tunnel, if it
+                // gave one; without, the session goes on over one.
+                let second =
+                    n2::setup_response_redundant_tunnel(&n2.body).filter(|_| context.upf_n3_redundant.is_some());
+                if context.upf_n3_redundant.is_some() && second.is_none() {
+                    tracing::info!(supi = %context.supi, "no second gNB tunnel: no redundant transmission");
+                }
+                session::forward_downlink(&smf.n4, context.upf_seid, gnb, second)
                     .await
                     .map_err(|e| {
                         tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
@@ -579,7 +589,7 @@ impl Smf {
         context: &SmContext,
         gnb: session::Tunnel,
     ) -> Result<(), SbiError> {
-        session::switch_downlink(&self.n4, context.upf_seid, gnb)
+        session::switch_downlink(&self.n4, context.upf_seid, gnb, context.upf_n3_redundant.is_some())
             .await
             .map_err(|e| {
                 tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
@@ -637,7 +647,7 @@ impl Smf {
             && let Err(e) = session::update_flows(
                 &self.n4,
                 context.upf_seid,
-                context.upf_n3,
+                (context.upf_n3, context.upf_n3_redundant),
                 (context.ue_ipv4, context.ue_ipv6),
                 &context.dnn,
                 &context.qos,

@@ -47,7 +47,10 @@
 # gNB (the Unstructured one as the bare payload). Last, framed routing:
 # a session (UE 10.45.0.12) with networks behind it, 10.45.200.0/24 and
 # fd00:45:0:f0::/60; echo requests from them reach the DN host, and its
-# replies come back to the gNB.
+# replies come back to the gNB. Last, redundant transmission on N3 (ADR
+# 0013): a session (UE 10.45.0.13) with two tunnels each way; each echo
+# request goes up both, numbered alike, and reaches the DN host once; each
+# reply comes down both, numbered alike.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -67,6 +70,8 @@ ETHERNET_TEID=0x12
 UDP6_TUNNEL_TEID=0x13
 NON_IP_TEID=0x14
 FRAMED_TEID=0x15
+REDUNDANT_TEID=0x16
+REDUNDANT2_TEID=0x17
 
 cleanup() {
   status=$?
@@ -1184,3 +1189,81 @@ reply(echo6("fd00:45:0:f0::7", "fd00:201::2"),
       "an ICMPv6 echo reply to fd00:45:0:f0::7, behind the UE, through its framed route")
 PY
 echo "PASS: framed routing" | tee -a "$RUN/test.out"
+
+# Redundant transmission on N3 (TS 29.244 §5.24.2, ADR 0013): the session
+# has a second uplink F-TEID and a second gNB tunnel (10.200.0.3). The
+# scripted gNB sends each echo request down both uplink tunnels with the
+# same UL QFI Sequence Number: the UPF forwards one, so each is answered
+# once. Each reply reaches the gNB on both tunnels, with the same DL QFI
+# Sequence Number, the numbers going up.
+PFCP_SESSION_BIND=127.0.0.13:0 PFCP_SESSION_REDUNDANT=10.200.0.3:$REDUNDANT2_TEID \
+  "$B/pfcp-session" 127.0.0.2:8805 10.45.0.13 10.200.0.2 $REDUNDANT_TEID \
+  > "$RUN/pfcp-session-redundant.out" 2>&1 &
+for _ in $(seq 150); do grep -q "^redundant" "$RUN/pfcp-session-redundant.out" 2>/dev/null && break; sleep 0.1; done
+REDUNDANT_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-redundant.out")
+REDUNDANT_UL2_TEID=$(sed -n 's/^redundant //p' "$RUN/pfcp-session-redundant.out")
+echo "uplink TEIDs of the redundant session $REDUNDANT_UL_TEID $REDUNDANT_UL2_TEID"
+[ -n "$REDUNDANT_UL2_TEID" ] || { echo "FAIL: no second uplink F-TEID"; cat "$RUN/pfcp-session-redundant.out"; exit 1; }
+ip netns exec ran python3 - "$REDUNDANT_UL_TEID" "$REDUNDANT_UL2_TEID" "$REDUNDANT_TEID" "$REDUNDANT2_TEID" \
+  > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, sys, time
+ul, ul2, dl, dl2 = (int(a, 16) for a in sys.argv[1:5])
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+def echo(seq):
+    icmp = struct.pack("!BBHHH", 8, 0, 0, 0x5252, seq) + b"redundant"
+    icmp = icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:]
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp), seq, 0, 64, 1, 0,
+                    socket.inet_aton("10.45.0.13"), socket.inet_aton("10.201.0.2"))
+    return h[:10] + struct.pack("!H", csum(h)) + h[12:] + icmp
+def g_pdu(teid, number, inner):
+    # UL PDU session information with SNP and the UL QFI Sequence Number
+    # (TS 38.415 §5.5.2.2): two 4-octet units.
+    container = bytes([2, 0x11, 1]) + number.to_bytes(3, "big") + bytes([0, 0])
+    return struct.pack("!BBHIHBB", 0x34, 0xff, 4 + len(container) + len(inner), teid, 0, 0, 0x85) + container + inner
+first = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); first.bind(("10.200.0.2", 2152))
+second = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); second.bind(("10.200.0.3", 2152))
+def receive(sock, teid, until):
+    got = []
+    sock.settimeout(0.05)
+    while time.time() < until:
+        try:
+            data, _ = sock.recvfrom(4096)
+        except socket.timeout:
+            continue
+        flags, mtype, length, t = struct.unpack("!BBHI", data[:8])
+        if mtype != 0xff or t != teid or not flags & 0x04 or data[11] != 0x85:
+            continue
+        units, octet1, octet2 = data[12], data[13], data[14]
+        number = None
+        if octet1 & 0x04:
+            at = 16 if octet2 & 0x80 else 15
+            number = int.from_bytes(data[at:at + 3], "big")
+        inner = data[12 + 4 * units:]
+        if len(inner) >= 28 and inner[9] == 1 and inner[20] == 0:
+            got.append((struct.unpack("!H", inner[26:28])[0], number))
+    return got
+time.sleep(0.5)
+replies, copies = [], []
+for seq in range(1, 6):
+    packet = echo(seq)
+    first.sendto(g_pdu(ul, 100 + seq, packet), ("10.200.0.1", 2152))
+    second.sendto(g_pdu(ul2, 100 + seq, packet), ("10.200.0.1", 2152))
+    end = time.time() + 1
+    replies += receive(first, dl, end)
+    copies += receive(second, dl2, time.time() + 0.2)
+print("replies on the first tunnel", replies)
+print("copies on the second tunnel", copies)
+seqs = [r[0] for r in replies]
+assert len(seqs) >= 3, "too few echo replies"
+assert len(seqs) == len(set(seqs)), "an echo request went up twice: a duplicate was not eliminated"
+assert all(r[1] is not None for r in replies), "a reply without a DL QFI Sequence Number"
+assert sorted(replies) == sorted(copies), "the second tunnel's copies differ from the first's"
+numbers = [r[1] for r in replies]
+assert numbers == sorted(numbers) and len(set(numbers)) == len(numbers), "DL numbers not increasing"
+print("PASS: each echo request forwarded once, each reply down both tunnels numbered alike")
+PY
+echo "PASS: redundant transmission" | tee -a "$RUN/test.out"

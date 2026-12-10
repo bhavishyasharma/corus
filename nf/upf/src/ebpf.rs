@@ -24,13 +24,14 @@ use tokio::sync::mpsc;
 
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_FLAGS, BUFFERED_FLOOD, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_FRAMED_ROUTES, CONFIG_MAP,
-    CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_N6_TUNNELS6, CONFIG_REDIRECTING, COUNTERS_MAP,
-    DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, ETH_FLOW_MAP, ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS,
-    EthFlowKey, FLOW_MAP, FLOW_POLICER_MAP, FRAMED4_MAP, FRAMED6_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT,
-    LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP, MacEntry, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP, N6_ENDPOINT6_MAP,
-    N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Endpoint6, N6Tunnel, NON_IP_MAP,
-    PACKET_RATE_MAP, POLICER_MAP, PROXY_MAP, PacketRates, Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, STEER_MAP,
-    STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_N6_TUNNELS6, CONFIG_REDIRECTING, CONFIG_REDUNDANT,
+    COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, ELIMINATE_MAP, ELIMINATION_WINDOW, ETH_FLOW_MAP,
+    ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS, EthFlowKey, FLOW_MAP, FLOW_POLICER_MAP, FRAMED4_MAP,
+    FRAMED6_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP,
+    MacEntry, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP, N6_ENDPOINT6_MAP, N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP,
+    N6_TUNNELS, N6Endpoint, N6Endpoint6, N6Tunnel, NON_IP_MAP, PACKET_RATE_MAP, POLICER_MAP, PROXY_MAP, PacketRates,
+    Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, REDUNDANT_COPIES_MAP, REDUNDANT_MAP, Redundant, STEER_MAP, STEERS,
+    Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key, redundancy_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -96,6 +97,10 @@ pub struct Ebpf {
     ethernet_ifindexes: Vec<u32>,
     /// Addresses proxied for on Ethernet data networks.
     proxies: Mutex<HashMap<MapData, [u8; ProxyKey::SIZE], [u8; 8]>>,
+    /// Redundant QoS flows' second downlink tunnels, and the uplink flows
+    /// whose duplicates are eliminated (ADR 0013).
+    redundant: Mutex<HashMap<MapData, u64, [u8; Redundant::SIZE]>>,
+    eliminate: Mutex<HashMap<MapData, u64, [u32; ELIMINATION_WINDOW]>>,
 }
 
 impl std::fmt::Debug for Ebpf {
@@ -249,6 +254,9 @@ impl Ebpf {
         let macs = Mutex::new(HashMap::try_from(map(MAC_MAP)?)?);
         let proxies = Mutex::new(HashMap::try_from(map(PROXY_MAP)?)?);
         spawn_learned(RingBuf::try_from(map(LEARNED_MAP)?)?, events_tx.clone());
+        let redundant = Mutex::new(HashMap::try_from(map(REDUNDANT_MAP)?)?);
+        let eliminate = Mutex::new(HashMap::try_from(map(ELIMINATE_MAP)?)?);
+        let copies = RingBuf::try_from(map(REDUNDANT_COPIES_MAP)?)?;
         let n3 = Arc::new(N3Link {
             interface: n3.to_string(),
             ifindex: sysfs(n3, "ifindex")?.trim().parse()?,
@@ -306,6 +314,10 @@ impl Ebpf {
                 events_tx.clone(),
             );
         }
+        spawn_redundant_copies(
+            copies,
+            (gtpu.try_clone().context("cloning the GTP-U socket")?, relay6()?),
+        );
         spawn_n3(
             gtpu.try_clone().context("cloning the GTP-U socket")?,
             (gtpu.try_clone().context("cloning the GTP-U socket")?, relay6()?),
@@ -347,8 +359,58 @@ impl Ebpf {
             macs,
             ethernet_ifindexes,
             proxies,
+            redundant,
+            eliminate,
         })
     }
+}
+
+/// Send the downlink packets the program copied for redundant transmission
+/// (ADR 0013) down their flow's second tunnel, numbered as the program
+/// numbered the first copy. The thread waits on the ring buffer's
+/// descriptor, so a copy leaves at once rather than at the next poll.
+fn spawn_redundant_copies(mut ring: RingBuf<MapData>, (socket, socket6): (UdpSocket, Option<UdpSocket>)) {
+    std::thread::spawn(move || {
+        let timeout = rustix::time::Timespec { tv_sec: 1, tv_nsec: 0 };
+        loop {
+            while let Some(item) = ring.next() {
+                let (Some(head), Some(len)) = (
+                    item.get(..Redundant::SIZE),
+                    item.get(Redundant::SIZE..Redundant::SIZE + 4),
+                ) else {
+                    continue;
+                };
+                let r = Redundant::from_bytes(head.try_into().expect("a record"));
+                let len = u32::from_ne_bytes(len.try_into().expect("4")) as usize;
+                let Some(packet) = item.get(Redundant::SIZE + 4..Redundant::SIZE + 4 + len) else {
+                    continue;
+                };
+                let ppi = (r.ppi & corus_upf_common::PPI_PRESENT != 0).then_some(r.ppi & 0x07);
+                let pdu = corus_gtpu::downlink_g_pdu_sequenced(
+                    u32::from_be_bytes(r.teid.to_ne_bytes()),
+                    (r.sequence >> 24) as u8,
+                    r.rqi != 0,
+                    ppi,
+                    r.sequence & 0x00ff_ffff,
+                    packet,
+                );
+                let gnb = r.far_end();
+                let sent = match (gnb, socket6.as_ref()) {
+                    (IpAddr::V6(_), Some(s)) => s.send_to(&pdu, (gnb, GTPU_PORT)),
+                    (IpAddr::V6(_), None) => continue,
+                    (IpAddr::V4(_), _) => socket.send_to(&pdu, (gnb, GTPU_PORT)),
+                };
+                if let Err(e) = sent {
+                    tracing::debug!(error = %e, %gnb, "sending a redundant copy failed");
+                }
+            }
+            let mut fds = [rustix::event::PollFd::new(&ring, rustix::event::PollFlags::IN)];
+            if let Err(e) = rustix::event::poll(&mut fds, Some(&timeout)) {
+                tracing::warn!(error = %e, "waiting for redundant copies failed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
 }
 
 /// Read the MAC addresses for userspace to learn from the program's ring
@@ -738,6 +800,39 @@ impl Datapath for Ebpf {
         }
         if ue.is_some() {
             lock(&self.config).set(CONFIG_FRAMED_ROUTES, &1, 0)?;
+        }
+        Ok(())
+    }
+
+    fn set_redundant(&self, session: u32, qfi: u8, tunnel: Option<Redundant>) -> anyhow::Result<()> {
+        let key = redundancy_key(session, qfi);
+        let mut map = lock(&self.redundant);
+        match tunnel {
+            Some(mut t) => {
+                // The flow's numbering goes on where it was.
+                if let Ok(old) = map.get(&key, 0) {
+                    t.sequence = Redundant::from_bytes(&old).sequence;
+                }
+                map.insert(&key, &t.to_bytes(), 0)?;
+                lock(&self.config).set(CONFIG_REDUNDANT, &1, 0)?;
+            }
+            None => {
+                let _ = map.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_eliminate(&self, session: u32, qfi: u8, on: bool) -> anyhow::Result<()> {
+        let key = redundancy_key(session, qfi);
+        let mut map = lock(&self.eliminate);
+        if on {
+            if map.get(&key, 0).is_err() {
+                map.insert(&key, &[0u32; ELIMINATION_WINDOW], 0)?;
+            }
+            lock(&self.config).set(CONFIG_REDUNDANT, &1, 0)?;
+        } else {
+            let _ = map.remove(&key);
         }
         Ok(())
     }

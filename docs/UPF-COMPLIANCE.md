@@ -200,3 +200,13 @@ item when it lands, with the commit.
   with 5GSM cause #26.
 - [ ] **F11** Redundant transmission (URLLC), ATSSS, TSN, 5G LAN, MBS,
   lawful interception: each its own design first.
+  - [x] Redundant transmission on N3 (§5.24.2): design in ADR 0013. A
+    second uplink F-TEID, duplicates eliminated by UL QFI Sequence
+    Number in XDP (EDRT); downlink numbered and copied down a second
+    tunnel (DFRT); the SMF sets it up per session for `redundant-5qis`,
+    over N2 too. RTTL (transport layer) is not claimed.
+  - [ ] ATSSS.
+  - [ ] TSN.
+  - [ ] 5G LAN.
+  - [ ] MBS.
+  - [ ] Lawful interception.

@@ -33,6 +33,10 @@ pub struct Config {
     /// How often the UPF reports each session's traffic, in seconds; 0 for
     /// only the final report when the session ends.
     pub usage_report_period: u32,
+    /// The 5QIs whose PDU sessions get redundant transmission on N3 (TS
+    /// 23.501 §5.33.2.2, ADR 0013): two tunnels between the gNB and the
+    /// UPF, each packet sent down both.
+    pub redundant_5qis: Vec<u8>,
 }
 
 impl Default for Config {
@@ -48,6 +52,7 @@ impl Default for Config {
             pcf_api_root: None,
             chf_api_root: None,
             usage_report_period: 60,
+            redundant_5qis: Vec::new(),
         }
     }
 }

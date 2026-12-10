@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use corus_upf_common::{
     ACTION_BUFFER, DownlinkRule, EthFlowKey, FlowKey, FlowPolicerKey, FlowValue, MacKey, PacketRates, Policer,
-    ProxyKey, UplinkRule, Usage,
+    ProxyKey, Redundant, UplinkRule, Usage, redundancy_key,
 };
 use tokio::sync::mpsc;
 
@@ -110,6 +110,13 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// takes it; its /64 for IPv6, as `set_downlink6` does); `None`
     /// removes the route.
     fn set_framed_route(&self, route: corus_pfcp::ies::FramedRoute, ue: Option<u64>) -> anyhow::Result<()>;
+    /// Redundant transmission (TS 29.244 §5.24.2, ADR 0013): the second
+    /// downlink tunnel of the session's QoS flow `qfi`, whose packets are
+    /// then numbered and sent down both; `None` stops.
+    fn set_redundant(&self, session: u32, qfi: u8, tunnel: Option<Redundant>) -> anyhow::Result<()>;
+    /// Eliminate the duplicates among the uplink packets of the session's
+    /// QoS flow `qfi` (by their UL QFI Sequence Number), or stop.
+    fn set_eliminate(&self, session: u32, qfi: u8, on: bool) -> anyhow::Result<()>;
     /// A redirect address (traffic redirection, TS 29.244 §5.4.7) at
     /// `index`, for uplink flows' [`corus_upf_common::ROUTE_REDIRECT`].
     fn set_redirect(&self, index: u32, address: std::net::Ipv4Addr) -> anyhow::Result<()>;
@@ -174,6 +181,11 @@ pub struct Memory {
     pub non_ip: Mutex<HashMap<u32, std::net::Ipv6Addr>>,
     /// Framed routes, to their sessions' downlink rule keys.
     pub framed_routes: Mutex<HashMap<corus_pfcp::ies::FramedRoute, u64>>,
+    /// Redundant QoS flows' second downlink tunnels, and the flows
+    /// whose uplink duplicates are eliminated, by
+    /// [`corus_upf_common::redundancy_key`].
+    pub redundant: Mutex<HashMap<u64, Redundant>>,
+    pub eliminating: Mutex<std::collections::HashSet<u64>>,
     /// Redirect addresses by index.
     pub redirects: Mutex<HashMap<u32, std::net::Ipv4Addr>>,
     /// Ethernet PDU sessions' downlink rules by session index.
@@ -211,6 +223,8 @@ impl Default for Memory {
             non_ip: Mutex::default(),
             framed_routes: Mutex::default(),
             redirects: Mutex::default(),
+            redundant: Mutex::default(),
+            eliminating: Mutex::default(),
             ethernet_downlink: Mutex::default(),
             macs: Mutex::default(),
             mac_seen: Mutex::default(),
@@ -467,6 +481,25 @@ impl Datapath for Memory {
             Some(k) => all.insert(route, k),
             None => all.remove(&route),
         };
+        Ok(())
+    }
+
+    fn set_redundant(&self, session: u32, qfi: u8, tunnel: Option<Redundant>) -> anyhow::Result<()> {
+        let mut all = self.redundant.lock().unwrap_or_else(|e| e.into_inner());
+        match tunnel {
+            Some(t) => all.insert(redundancy_key(session, qfi), t),
+            None => all.remove(&redundancy_key(session, qfi)),
+        };
+        Ok(())
+    }
+
+    fn set_eliminate(&self, session: u32, qfi: u8, on: bool) -> anyhow::Result<()> {
+        let mut all = self.eliminating.lock().unwrap_or_else(|e| e.into_inner());
+        if on {
+            all.insert(redundancy_key(session, qfi));
+        } else {
+            all.remove(&redundancy_key(session, qfi));
+        }
         Ok(())
     }
 

@@ -13,6 +13,10 @@
 //! - During an N2 handover with indirect data forwarding, PDR 3 and FAR 3:
 //!   from Access on a new N3 F-TEID, forwarded to the target gNB's
 //!   forwarding tunnel.
+//! - With redundant transmission on N3 (ADR 0013), for the whole session:
+//!   the uplink PDRs have a second N3 F-TEID the UPF chooses, FAR 1
+//!   eliminates duplicates (EDRT), and once the gNB gives a second tunnel
+//!   FAR 2 duplicates down it (DFRT).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -45,6 +49,8 @@ pub struct SmContext {
     pub upf_seid: u64,
     /// The UPF's N3 tunnel.
     pub upf_n3: Tunnel,
+    /// The UPF's second N3 tunnel, for redundant transmission (ADR 0013).
+    pub upf_n3_redundant: Option<Tunnel>,
     /// The gNB's N3 tunnel, while the user plane is active.
     pub gnb_n3: Option<Tunnel>,
     /// The target gNB's N3 tunnel during an N2 handover, from preparation
@@ -85,6 +91,7 @@ impl SmContext {
         let p = self.policy;
         crate::n2::setup_request_transfer(
             self.upf_n3,
+            self.upf_n3_redundant,
             (
                 u64::from(p.ambr_uplink_kbps) * 1000,
                 u64::from(p.ambr_downlink_kbps) * 1000,
@@ -175,6 +182,8 @@ fn n3_removal() -> Ie {
 pub struct Established {
     pub upf_seid: u64,
     pub upf_n3: Tunnel,
+    /// The second N3 F-TEID, for redundant transmission.
+    pub upf_n3_redundant: Option<Tunnel>,
     /// The F-TEID for packets from the SMF ([`CP_PDR`]), for IPv6.
     pub upf_cp: Option<(Ipv4Addr, u32)>,
 }
@@ -224,7 +233,23 @@ pub struct Rules {
     /// behind the UE (MACAR, §5.13.5), and those without frames for this
     /// many seconds (the Ethernet Inactivity Timer; 0 for none).
     pub ethernet_inactivity: u32,
+    /// Redundant transmission on N3 (TS 23.501 §5.33.2.2, ADR 0013): a
+    /// second N3 F-TEID, and FAR 1 eliminating duplicates.
+    pub redundant: bool,
 }
+
+/// The second N3 F-TEID of an uplink PDR, for redundant transmission
+/// (Redundant Transmission Detection Parameters, TS 29.244 §5.24.2.2).
+fn redundant_n3(fteid: FTeid) -> Ie {
+    ies::RedundantDetection {
+        fteid,
+        network_instance: None,
+    }
+    .to_ie()
+}
+
+/// The CHOOSE ID of the second N3 F-TEID, which the uplink PDRs share.
+const N3_REDUNDANT_CHOOSE_ID: u8 = 3;
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
 /// session's volume and QER 1 limiting it to the Session-AMBR.
@@ -268,6 +293,11 @@ pub async fn establish(
                 ]
                 .into_iter()
                 .chain(ue_ip(false))
+                .chain(
+                    rules
+                        .redundant
+                        .then(|| redundant_n3(choose_n3(Some(N3_REDUNDANT_CHOOSE_ID)))),
+                )
                 .collect(),
             ),
             n3_removal(),
@@ -346,7 +376,11 @@ pub async fn establish(
         t::CREATE_FAR,
         vec![
             ies::far_id(1),
-            ies::apply_action(apply_action::FORW),
+            ies::apply_action(if rules.redundant {
+                apply_action::FORW | apply_action::EDRT
+            } else {
+                apply_action::FORW
+            }),
             Ie::grouped(
                 t::FORWARDING_PARAMETERS,
                 [
@@ -388,7 +422,14 @@ pub async fn establish(
     }
     let qer = Ie::grouped(t::CREATE_QER, qer);
     let n3 = choose_n3(Some(N3_CHOOSE_ID));
-    let mut flows = create_flows(&rules.qos, &SessionQos::default(), (ue_ipv4, rules.ue_ipv6), dnn, n3);
+    let n3_redundant = rules.redundant.then(|| choose_n3(Some(N3_REDUNDANT_CHOOSE_ID)));
+    let mut flows = create_flows(
+        &rules.qos,
+        &SessionQos::default(),
+        (ue_ipv4, rules.ue_ipv6),
+        dnn,
+        (n3, n3_redundant),
+    );
     // IPv6: Router Solicitations to the SMF, on the N3 F-TEID, ahead of
     // the other uplink PDRs.
     if let (Some(ue6), Some((smf, teid))) = (rules.ue_ipv6, rules.smf_tunnel) {
@@ -521,7 +562,13 @@ const ROUTER_SOLICITATIONS: &str = "permit out 58 from ff02::2 to assigned";
 /// The UE's addresses: IPv4, the IPv6 /64, or both.
 pub type UeAddresses = (Option<Ipv4Addr>, Option<std::net::Ipv6Addr>);
 
-fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, n3: FTeid) -> Vec<Ie> {
+fn create_flows(
+    new: &SessionQos,
+    old: &SessionQos,
+    ue: UeAddresses,
+    dnn: &str,
+    (n3, n3_redundant): (FTeid, Option<FTeid>),
+) -> Vec<Ie> {
     let diff = old.diff(new);
     let mut out = Vec::new();
     for flow in &diff.flows {
@@ -589,6 +636,7 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, 
             ];
             pdi.extend(ue_ip(false));
             pdi.extend(filters(false));
+            pdi.extend(n3_redundant.map(redundant_n3));
             // A steered or redirected uplink gets its own FAR naming the
             // forwarding policy or the redirect destination (TS 29.244
             // §5.4.7, §5.4.8).
@@ -651,7 +699,7 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, 
 pub async fn update_flows(
     n4: &N4,
     upf_seid: u64,
-    upf_n3: Tunnel,
+    (upf_n3, upf_n3_redundant): (Tunnel, Option<Tunnel>),
     ue: UeAddresses,
     dnn: &str,
     old: &SessionQos,
@@ -694,7 +742,7 @@ pub async fn update_flows(
     // Against what is left at the UPF: `old` without what was removed.
     let mut kept = old.clone();
     kept.retain_unchanged(new);
-    let create = create_flows(new, &kept, ue, dnn, n3);
+    let create = create_flows(new, &kept, ue, dnn, (n3, upf_n3_redundant.map(|t| t.f_teid())));
     if !create.is_empty() {
         n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), create)
             .await?;
@@ -709,6 +757,7 @@ fn established(response: &Message) -> Result<Established, N4Error> {
     Ok(Established {
         upf_seid,
         upf_n3: created_f_teid(response, 1)?,
+        upf_n3_redundant: created_f_teids(response, 1)?.get(1).copied(),
         upf_cp: created_f_teid(response, u64::from(CP_PDR))
             .ok()
             .and_then(|t| Some((t.ipv4?, t.teid))),
@@ -717,33 +766,56 @@ fn established(response: &Message) -> Result<Established, N4Error> {
 
 /// The F-TEID the UPF chose for a PDR, from its Created PDR.
 fn created_f_teid(response: &Message, pdr_id: u64) -> Result<Tunnel, N4Error> {
+    created_f_teids(response, pdr_id)?
+        .first()
+        .copied()
+        .ok_or(N4Error::Pfcp(corus_pfcp::Error::Missing("F-TEID")))
+}
+
+/// The F-TEIDs the UPF chose for a PDR, from its Created PDR: the first,
+/// then the second for redundant transmission, if any (§7.5.3.2).
+fn created_f_teids(response: &Message, pdr_id: u64) -> Result<Vec<Tunnel>, N4Error> {
     let missing = |what| N4Error::Pfcp(corus_pfcp::Error::Missing(what));
     let created = response
         .all(t::CREATED_PDR)
         .find(|pdr| pdr.child(t::PDR_ID).and_then(|i| ies::read_uint(i).ok()) == Some(pdr_id))
         .ok_or(missing("Created PDR"))?;
-    match FTeid::from_ie(created.child(t::F_TEID).ok_or(missing("F-TEID"))?)? {
-        FTeid::Assigned { teid, ipv4, ipv6 } if ipv4.is_some() || ipv6.is_some() => Ok(Tunnel { teid, ipv4, ipv6 }),
-        _ => Err(missing("an assigned F-TEID")),
-    }
+    created
+        .all(t::F_TEID)
+        .map(|f| match FTeid::from_ie(f)? {
+            FTeid::Assigned { teid, ipv4, ipv6 } if ipv4.is_some() || ipv6.is_some() => Ok(Tunnel { teid, ipv4, ipv6 }),
+            _ => Err(missing("an assigned F-TEID")),
+        })
+        .collect()
 }
 
-/// Forward downlink traffic to the gNB's tunnel (PFCP Session Modification).
-pub async fn forward_downlink(n4: &N4, upf_seid: u64, gnb: Tunnel) -> Result<(), N4Error> {
-    update_downlink(n4, upf_seid, gnb, false).await
+/// Forward downlink traffic to the gNB's tunnel (PFCP Session Modification),
+/// and with `redundant`, its packets duplicated down the gNB's second
+/// tunnel too (DFRT, TS 29.244 §5.24.2.3).
+pub async fn forward_downlink(n4: &N4, upf_seid: u64, gnb: Tunnel, redundant: Option<Tunnel>) -> Result<(), N4Error> {
+    update_downlink(n4, upf_seid, gnb, false, Some(redundant)).await
 }
 
 /// Move the downlink to another gNB's tunnel, as at the end of a handover:
 /// the UPF sends an End Marker down the old one (SNDEM, TS 23.502
-/// §4.9.1.2.2, TS 29.244 §5.2.2.2.1A).
-pub async fn switch_downlink(n4: &N4, upf_seid: u64, gnb: Tunnel) -> Result<(), N4Error> {
-    update_downlink(n4, upf_seid, gnb, true).await
+/// §4.9.1.2.2, TS 29.244 §5.2.2.2.1A). A second tunnel to the old gNB
+/// goes (`redundant`: the session had one).
+pub async fn switch_downlink(n4: &N4, upf_seid: u64, gnb: Tunnel, redundant: bool) -> Result<(), N4Error> {
+    update_downlink(n4, upf_seid, gnb, true, redundant.then_some(None)).await
 }
 
 /// PFCPSMReq-Flags (TS 29.244 §8.2.59): SNDEM.
 const SNDEM: u8 = 0x02;
 
-async fn update_downlink(n4: &N4, upf_seid: u64, gnb: Tunnel, end_marker: bool) -> Result<(), N4Error> {
+/// `redundant`: unchanged (`None`), removed (`Some(None)`, a null-length
+/// IE), or the second tunnel.
+async fn update_downlink(
+    n4: &N4,
+    upf_seid: u64,
+    gnb: Tunnel,
+    end_marker: bool,
+    redundant: Option<Option<Tunnel>>,
+) -> Result<(), N4Error> {
     let mut parameters = vec![
         ies::destination_interface(interface::ACCESS),
         gnb.outer_header().to_ie(),
@@ -751,14 +823,28 @@ async fn update_downlink(n4: &N4, upf_seid: u64, gnb: Tunnel, end_marker: bool) 
     if end_marker {
         parameters.push(Ie::new(t::PFCPSMREQ_FLAGS, vec![SNDEM]));
     }
-    let update = Ie::grouped(
-        t::UPDATE_FAR,
-        vec![
-            ies::far_id(2),
-            ies::apply_action(apply_action::FORW),
-            Ie::grouped(t::UPDATE_FORWARDING_PARAMETERS, parameters),
-        ],
-    );
+    let duplicate = matches!(redundant, Some(Some(_)));
+    let mut update = vec![
+        ies::far_id(2),
+        ies::apply_action(if duplicate {
+            apply_action::FORW | apply_action::DFRT
+        } else {
+            apply_action::FORW
+        }),
+        Ie::grouped(t::UPDATE_FORWARDING_PARAMETERS, parameters),
+    ];
+    match redundant {
+        Some(Some(second)) => update.push(
+            ies::RedundantForwarding {
+                outer_header: second.outer_header(),
+                network_instance: None,
+            }
+            .to_ie(),
+        ),
+        Some(None) => update.push(Ie::grouped(t::REDUNDANT_TRANSMISSION_FORWARDING_PARAMETERS, vec![])),
+        None => {}
+    }
+    let update = Ie::grouped(t::UPDATE_FAR, update);
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
         .await
         .map(drop)
@@ -898,7 +984,7 @@ mod tests {
             &SessionQos::default(),
             (None, None),
             "factory",
-            choose_n3(Some(N3_CHOOSE_ID)),
+            (choose_n3(Some(N3_CHOOSE_ID)), None),
         );
         let pdis: Vec<&Ie> = ies
             .iter()

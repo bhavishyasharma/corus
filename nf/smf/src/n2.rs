@@ -149,6 +149,7 @@ pub fn modify_request_transfer(
 /// UPF's N3 tunnel, the session type and AMBR, and the default QoS flow.
 pub fn setup_request_transfer(
     upf: Tunnel,
+    upf_redundant: Option<Tunnel>,
     (ambr_ul_bps, ambr_dl_bps): (u64, u64),
     five_qi: u8,
     arp_priority: u8,
@@ -168,45 +169,69 @@ pub fn setup_request_transfer(
         criticality: Criticality(criticality),
         value,
     };
+    // Redundant transmission (ADR 0013): every flow of the session, over
+    // both tunnels.
+    let redundant = || {
+        upf_redundant.map(|_| {
+            QosFlowSetupRequestItemIE_Extensions(vec![QosFlowSetupRequestItemIE_Extensions_Entry {
+                id: ProtocolExtensionID(ID_REDUNDANT_QOS_FLOW_INDICATOR),
+                criticality: Criticality(Criticality::IGNORE),
+                extension_value: QosFlowSetupRequestItemIE_Extensions_EntryExtensionValue::Id_RedundantQosFlowIndicator(
+                    RedundantQosFlowIndicator(RedundantQosFlowIndicator::TRUE),
+                ),
+            }])
+        })
+    };
     let mut list = vec![QosFlowSetupRequestItem {
         qos_flow_identifier: QosFlowIdentifier(DEFAULT_QFI),
         qos_flow_level_qos_parameters: flow_qos(five_qi, arp_priority),
         e_rab_id: None,
-        ie_extensions: None,
+        ie_extensions: redundant(),
     }];
     list.extend(flows.iter().map(|f| QosFlowSetupRequestItem {
         qos_flow_identifier: QosFlowIdentifier(f.qfi),
         qos_flow_level_qos_parameters: pcc_flow_qos(f),
         e_rab_id: None,
-        ie_extensions: None,
+        ie_extensions: redundant(),
     }));
+    let mut ies = vec![
+        entry(
+            ID_PDU_SESSION_AGGREGATE_MAXIMUM_BIT_RATE,
+            Criticality::REJECT,
+            V::Id_PDUSessionAggregateMaximumBitRate(PDUSessionAggregateMaximumBitRate {
+                pdu_session_aggregate_maximum_bit_rate_dl: BitRate(ambr_dl_bps),
+                pdu_session_aggregate_maximum_bit_rate_ul: BitRate(ambr_ul_bps),
+                ie_extensions: None,
+            }),
+        ),
+        entry(
+            ID_UL_NGU_UP_TNL_INFORMATION,
+            Criticality::REJECT,
+            V::Id_UL_NGU_UP_TNLInformation(gtp_tunnel(upf)),
+        ),
+        entry(
+            ID_PDU_SESSION_TYPE,
+            Criticality::REJECT,
+            V::Id_PDUSessionType(PDUSessionType(session_type)),
+        ),
+        entry(
+            ID_QOS_FLOW_SETUP_REQUEST_LIST,
+            Criticality::REJECT,
+            V::Id_QosFlowSetupRequestList(QosFlowSetupRequestList(list)),
+        ),
+    ];
+    if let Some(second) = upf_redundant {
+        ies.insert(
+            2,
+            entry(
+                ID_REDUNDANT_UL_NGU_UP_TNL_INFORMATION,
+                Criticality::IGNORE,
+                V::Id_RedundantUL_NGU_UP_TNLInformation(gtp_tunnel(second)),
+            ),
+        );
+    }
     let transfer = PDUSessionResourceSetupRequestTransfer {
-        protocol_i_es: PDUSessionResourceSetupRequestTransferProtocolIEs(vec![
-            entry(
-                ID_PDU_SESSION_AGGREGATE_MAXIMUM_BIT_RATE,
-                Criticality::REJECT,
-                V::Id_PDUSessionAggregateMaximumBitRate(PDUSessionAggregateMaximumBitRate {
-                    pdu_session_aggregate_maximum_bit_rate_dl: BitRate(ambr_dl_bps),
-                    pdu_session_aggregate_maximum_bit_rate_ul: BitRate(ambr_ul_bps),
-                    ie_extensions: None,
-                }),
-            ),
-            entry(
-                ID_UL_NGU_UP_TNL_INFORMATION,
-                Criticality::REJECT,
-                V::Id_UL_NGU_UP_TNLInformation(gtp_tunnel(upf)),
-            ),
-            entry(
-                ID_PDU_SESSION_TYPE,
-                Criticality::REJECT,
-                V::Id_PDUSessionType(PDUSessionType(session_type)),
-            ),
-            entry(
-                ID_QOS_FLOW_SETUP_REQUEST_LIST,
-                Criticality::REJECT,
-                V::Id_QosFlowSetupRequestList(QosFlowSetupRequestList(list)),
-            ),
-        ]),
+        protocol_i_es: PDUSessionResourceSetupRequestTransferProtocolIEs(ies),
     };
     encode_value(&transfer).expect("the transfer encodes")
 }
@@ -216,6 +241,22 @@ pub fn setup_request_transfer(
 pub fn setup_response_tunnel(octets: &[u8]) -> Option<Tunnel> {
     let transfer: PDUSessionResourceSetupResponseTransfer = decode_value(octets).ok()?;
     tunnel(transfer.dl_qos_flow_per_tnl_information.up_transport_layer_information)
+}
+
+/// The gNB's second N3 tunnel for redundant transmission (Redundant DL
+/// QoS Flow per TNL Information) from a PDU Session Resource Setup
+/// Response Transfer, if it gave one.
+pub fn setup_response_redundant_tunnel(octets: &[u8]) -> Option<Tunnel> {
+    use PDUSessionResourceSetupResponseTransferIE_Extensions_EntryExtensionValue as V;
+    let transfer: PDUSessionResourceSetupResponseTransfer = decode_value(octets).ok()?;
+    transfer
+        .ie_extensions?
+        .0
+        .into_iter()
+        .find_map(|e| match e.extension_value {
+            V::Id_RedundantDLQosFlowPerTNLInformation(i) => tunnel(i.up_transport_layer_information),
+            _ => None,
+        })
 }
 
 /// The target gNB's N3 tunnel from a Path Switch Request Transfer (TS
@@ -363,10 +404,75 @@ mod tests {
         }
     }
 
+    /// Redundant transmission (ADR 0013): the UPF's second tunnel and the
+    /// flows' Redundant QoS Flow Indicator go to the gNB; its second
+    /// tunnel comes back.
+    #[test]
+    fn redundant_transfers() {
+        use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as V;
+        let octets = setup_request_transfer(
+            Tunnel::v4(Ipv4Addr::new(10, 0, 0, 2), 0x1234),
+            Some(Tunnel::v4(Ipv4Addr::new(10, 0, 0, 2), 0x5678)),
+            (1_000_000, 2_000_000),
+            82,
+            8,
+            &[],
+            1,
+        );
+        let transfer: PDUSessionResourceSetupRequestTransfer = decode_value(&octets).unwrap();
+        let Some(UPTransportLayerInformation::GTPTunnel(second)) =
+            find_ie!(transfer.protocol_i_es, V::Id_RedundantUL_NGU_UP_TNLInformation)
+        else {
+            panic!("no redundant UL tunnel")
+        };
+        assert_eq!(second.gtp_teid.0, 0x5678u32.to_be_bytes());
+        let Some(QosFlowSetupRequestList(flows)) = find_ie!(transfer.protocol_i_es, V::Id_QosFlowSetupRequestList)
+        else {
+            panic!()
+        };
+        let indicator = &flows[0].ie_extensions.as_ref().expect("an indicator").0[0];
+        assert_eq!(
+            indicator.extension_value,
+            QosFlowSetupRequestItemIE_Extensions_EntryExtensionValue::Id_RedundantQosFlowIndicator(
+                RedundantQosFlowIndicator(RedundantQosFlowIndicator::TRUE)
+            )
+        );
+
+        let per_tnl = |t| QosFlowPerTNLInformation {
+            up_transport_layer_information: gtp_tunnel(t),
+            associated_qos_flow_list: AssociatedQosFlowList(vec![AssociatedQosFlowItem {
+                qos_flow_identifier: QosFlowIdentifier(1),
+                qos_flow_mapping_indication: None,
+                ie_extensions: None,
+            }]),
+            ie_extensions: None,
+        };
+        let second = Tunnel::v4(Ipv4Addr::new(10, 0, 0, 10), 8);
+        let response = PDUSessionResourceSetupResponseTransfer {
+            dl_qos_flow_per_tnl_information: per_tnl(Tunnel::v4(Ipv4Addr::new(10, 0, 0, 9), 7)),
+            additional_dl_qos_flow_per_tnl_information: None,
+            security_result: None,
+            qos_flow_failed_to_setup_list: None,
+            ie_extensions: Some(PDUSessionResourceSetupResponseTransferIE_Extensions(vec![
+                PDUSessionResourceSetupResponseTransferIE_Extensions_Entry {
+                    id: ProtocolExtensionID(ID_REDUNDANT_DL_QOS_FLOW_PER_TNL_INFORMATION),
+                    criticality: Criticality(Criticality::IGNORE),
+                    extension_value:
+                        PDUSessionResourceSetupResponseTransferIE_Extensions_EntryExtensionValue::Id_RedundantDLQosFlowPerTNLInformation(
+                            per_tnl(second),
+                        ),
+                },
+            ])),
+        };
+        let octets = encode_value(&response).unwrap();
+        assert_eq!(setup_response_redundant_tunnel(&octets), Some(second));
+    }
+
     #[test]
     fn transfers_round_trip() {
         let octets = setup_request_transfer(
             Tunnel::v4(Ipv4Addr::new(10, 0, 0, 2), 0x1234),
+            None,
             (1_000_000, 2_000_000),
             9,
             8,
