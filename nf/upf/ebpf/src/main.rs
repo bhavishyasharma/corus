@@ -68,18 +68,19 @@ use aya_ebpf::helpers::{
     bpf_csum_diff, bpf_ktime_get_ns, bpf_redirect, bpf_xdp_adjust_head, bpf_xdp_load_bytes, bpf_xdp_store_bytes,
 };
 use aya_ebpf::macros::{map, xdp};
-use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, PerCpuHashMap, RingBuf};
+use aya_ebpf::maps::lpm_trie::Key as LpmKey;
+use aya_ebpf::maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::XdpContext;
 use core::ffi::c_void;
 use corus_upf_common::{
     ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_FLOOD, BUFFERED_MAX, BUFFERED_RECORD,
-    BUFFERED_SPACE, BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
-    CONFIG_N6_TUNNELS6, CONFIG_REDIRECTING, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule,
-    ETHERNET_NETWORKS, EthFlowKey, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6,
-    MacEntry, MacKey, N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Endpoint6, N6Tunnel, PPI_PRESENT, PacketRates,
-    Policer, ProxyKey, RATE_WINDOWS, REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL,
-    ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, RateWindow, RedirectKey, STEERS as STEER_ENTRIES, Steer, UplinkRule,
-    Usage, remote_v4,
+    BUFFERED_SPACE, BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_FRAMED_ROUTES, CONFIG_N3_ADDRESS,
+    CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_N6_TUNNELS6, CONFIG_REDIRECTING, COUNTER_DOWNLINK, COUNTER_DROPPED,
+    COUNTER_UPLINK, COUNTERS, DownlinkRule, ETHERNET_NETWORKS, EthFlowKey, FlowKey, FlowPolicerKey, FlowValue,
+    GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, MacEntry, MacKey, N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Endpoint6,
+    N6Tunnel, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS, REDIRECTS as REDIRECT_ENTRIES, ROUTE_CP,
+    ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, RateWindow, RedirectKey,
+    STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -151,6 +152,18 @@ static ENDPOINT6_KEY: PerCpuArray<N6Endpoint6> = PerCpuArray::with_max_entries(1
 /// Non-IP sessions' IPv6 addresses, by session (`NON_IP_MAP`, ADR 0010).
 #[map(name = "NON_IP_SOURCES")]
 static NON_IP_SOURCES: HashMap<u32, [u8; 16]> = HashMap::with_max_entries(65_536, 0);
+
+/// Framed routes (TS 23.501 §5.6.14), by longest prefix: to the session's
+/// UE address (`DOWNLINK`'s key) or /64 (`DOWNLINK6`'s).
+#[map(name = "FRAMED4")]
+static FRAMED4: LpmTrie<u32, u32> = LpmTrie::with_max_entries(65_536, 0);
+#[map(name = "FRAMED6")]
+static FRAMED6: LpmTrie<[u8; 16], u64> = LpmTrie::with_max_entries(65_536, 0);
+/// Their lookup keys, off the stack.
+#[map(name = "FRAMED_KEY4")]
+static FRAMED_KEY4: PerCpuArray<LpmKey<u32>> = PerCpuArray::with_max_entries(1, 0);
+#[map(name = "FRAMED_KEY6")]
+static FRAMED_KEY6: PerCpuArray<LpmKey<[u8; 16]>> = PerCpuArray::with_max_entries(1, 0);
 
 /// Where outer headers over IPv6 are built, off the stack: Ethernet, IPv6
 /// and UDP (62 octets), then GTP-U, if any; from [`HEADERS_PSEUDO`], the
@@ -690,11 +703,22 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         }
     };
     let checked = rule.ue_ipv4 != 0 || rule.ue_ipv6 != 0;
-    let from_ue = if ipv6 {
+    let mut from_ue = if ipv6 {
         rule.ue_ipv6 == raw64(ctx, if toward_ue { ETH + 24 } else { ETH + 8 })?
     } else {
         rule.ue_ipv4 == raw32(ctx, if toward_ue { ETH + 16 } else { ETH + 12 })?
     };
+    // Or from a network behind the UE: one of its session's framed routes.
+    if checked && !from_ue && config(CONFIG_FRAMED_ROUTES) != 0 {
+        let at = match (ipv6, toward_ue) {
+            (true, true) => ETH + 24,
+            (true, false) => ETH + 8,
+            (false, true) => ETH + 16,
+            (false, false) => ETH + 12,
+        };
+        let key = framed(ctx, at as u32, u32::from(ipv6));
+        from_ue = key != 0 && key == if ipv6 { rule.ue_ipv6 } else { u64::from(rule.ue_ipv4) };
+    }
     // From the UE's link-local address: only for the CP function (a
     // Router Solicitation), as a flow says below.
     let link_local = ipv6 && !toward_ue && !from_ue && raw64(ctx, ETH + 8)? == LINK_LOCAL6;
@@ -1399,8 +1423,22 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     } else {
         unsafe { DOWNLINK.get(&raw32(ctx, ETH + 16)?) }
     };
-    let Some(rule) = rule else {
-        return Ok(XDP_PASS);
+    // Or to a network behind a UE: its session's, by a framed route.
+    let rule = match rule {
+        Some(r) => r,
+        None if config(CONFIG_FRAMED_ROUTES) != 0 => {
+            let key = framed(ctx, (if ipv6 { ETH + 24 } else { ETH + 16 }) as u32, u32::from(ipv6));
+            let found = match (key, ipv6) {
+                (0, _) => None,
+                (k, true) => unsafe { DOWNLINK6.get(&k) },
+                (k, false) => unsafe { DOWNLINK.get(&(k as u32)) },
+            };
+            let Some(r) = found else {
+                return Ok(XDP_PASS);
+            };
+            r
+        }
+        None => return Ok(XDP_PASS),
     };
     let rule = *rule;
     let inner_len = if rule.non_ip != 0 {
@@ -1577,6 +1615,38 @@ fn non_ip_uplink(ctx: &XdpContext, tunnel: u64, flow: u64) -> u32 {
         Err(()) => {
             count(COUNTER_DROPPED);
             XDP_DROP
+        }
+    }
+}
+
+/// The key of the session whose framed route holds the IPv4 (or, if
+/// `ipv6`, IPv6) address at `offset` in the packet: its UE address as
+/// `DOWNLINK` keys it, or its /64 as `DOWNLINK6` does; 0 if none. Not
+/// inlined, its key in a map: its callers' stacks leave it little.
+#[inline(never)]
+fn framed(ctx: &XdpContext, offset: u32, ipv6: u32) -> u64 {
+    framed_key(ctx, offset, ipv6 != 0).unwrap_or(0)
+}
+
+#[inline(always)]
+fn framed_key(ctx: &XdpContext, offset: u32, ipv6: bool) -> Result<u64, ()> {
+    if ipv6 {
+        let k = FRAMED_KEY6.get_ptr_mut(0).ok_or(())?;
+        unsafe {
+            ptr::addr_of_mut!((*k).prefix_len).write_unaligned(128);
+            if bpf_xdp_load_bytes(ctx.ctx, offset, ptr::addr_of_mut!((*k).data) as *mut c_void, 16) != 0 {
+                return Err(());
+            }
+            Ok(FRAMED6.get(&*k).map_or(0, |v| *v))
+        }
+    } else {
+        let k = FRAMED_KEY4.get_ptr_mut(0).ok_or(())?;
+        unsafe {
+            ptr::addr_of_mut!((*k).prefix_len).write_unaligned(32);
+            if bpf_xdp_load_bytes(ctx.ctx, offset, ptr::addr_of_mut!((*k).data) as *mut c_void, 4) != 0 {
+                return Err(());
+            }
+            Ok(FRAMED4.get(&*k).map_or(0, |v| u64::from(*v)))
         }
     }
 }

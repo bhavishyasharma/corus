@@ -44,7 +44,10 @@
 # DN host in UDP/IPv6, port 7778, and an Unstructured session (ADR 0010
 # step 6, N6 address fd00:45:0:9::1) whose payloads go to the DN host's
 # port 7779 in UDP/IPv6; the host answers both, and the answers reach the
-# gNB (the Unstructured one as the bare payload).
+# gNB (the Unstructured one as the bare payload). Last, framed routing:
+# a session (UE 10.45.0.12) with networks behind it, 10.45.200.0/24 and
+# fd00:45:0:f0::/60; echo requests from them reach the DN host, and its
+# replies come back to the gNB.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -63,6 +66,7 @@ REDIRECTED_TEID=0x11
 ETHERNET_TEID=0x12
 UDP6_TUNNEL_TEID=0x13
 NON_IP_TEID=0x14
+FRAMED_TEID=0x15
 
 cleanup() {
   status=$?
@@ -1109,3 +1113,74 @@ grep -q "unstructured payload from fd00:45:0:9::1 port 7779" "$RUN/n6-tunnels6.o
 grep -q "answered [1-9][0-9]* UDP/IPv6 tunnelled datagrams and [1-9]" "$RUN/n6-tunnels6.out" \
   || { echo "FAIL: the DN host did not get both sessions' datagrams"; exit 1; }
 echo "PASS: N6 tunnels over IPv6 and Unstructured PDU sessions" | tee -a "$RUN/test.out"
+
+# Framed routing (TS 23.501 §5.6.14, F9): the session's downlink PDR has
+# Framed-Route 10.45.200.0/24 and Framed-IPv6-Route fd00:45:0:f0::/60
+# (inside the prefixes the DN host routes through the UPF). Uplink from
+# those networks passes the UPF's source check, and downlink to them goes
+# to the session by longest prefix.
+PFCP_SESSION_BIND=127.0.0.12:0 PFCP_SESSION_UE_IPV6=fd00:45:0:12:: \
+  PFCP_SESSION_FRAMED_ROUTES=10.45.200.0/24,fd00:45:0:f0::/60 \
+  "$B/pfcp-session" 127.0.0.2:8805 10.45.0.12 10.200.0.2 $FRAMED_TEID \
+  > "$RUN/pfcp-session-framed.out" 2>&1 &
+for _ in $(seq 150); do [ -s "$RUN/pfcp-session-framed.out" ] && break; sleep 0.1; done
+FRAMED_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-framed.out")
+echo "uplink TEID of the session with framed routes $FRAMED_UL_TEID"
+ip netns exec ran python3 - "$FRAMED_UL_TEID" "$FRAMED_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, sys, time
+ul_teid, gnb_teid = int(sys.argv[1], 16), int(sys.argv[2], 16)
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+def ipv4(src, dst, proto, payload):
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 1, 0, 64, proto, 0,
+                    socket.inet_aton(src), socket.inet_aton(dst))
+    return h[:10] + struct.pack("!H", csum(h)) + h[12:] + payload
+def ipv6(src, dst, nh, payload):
+    return struct.pack("!IHBB16s16s", 6 << 28, len(payload), nh, 64,
+                       socket.inet_pton(socket.AF_INET6, src), socket.inet_pton(socket.AF_INET6, dst)) + payload
+def echo4(src, dst):
+    icmp = struct.pack("!BBHHH", 8, 0, 0, 0x4646, 1) + b"framed"
+    return ipv4(src, dst, 1, icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:])
+def echo6(src, dst):
+    body = struct.pack("!BBHHH", 128, 0, 0, 0x4646, 1) + b"framed6"
+    pseudo = (socket.inet_pton(socket.AF_INET6, src) + socket.inet_pton(socket.AF_INET6, dst)
+              + struct.pack("!I3xB", len(body), 58))
+    return ipv6(src, dst, 58, body[:2] + struct.pack("!H", csum(pseudo + body)) + body[4:])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.200.0.2", 2152))
+s.settimeout(1)
+time.sleep(0.5)
+def reply(inner, check, what):
+    gtp = struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner), ul_teid, 0, 0, 0x85) + bytes([1, 0x10, 1, 0]) + inner
+    for attempt in range(5):  # the first may go to neighbour discovery
+        s.sendto(gtp, ("10.200.0.1", 2152))
+        end = time.time() + 1
+        while time.time() < end:
+            try:
+                data, frm = s.recvfrom(4096)
+            except socket.timeout:
+                break
+            flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+            if mtype != 0xff or teid != gnb_teid:
+                continue
+            off = 12 if flags & 0x07 else 8
+            while flags & 0x04 and data[off - 1]:
+                off += data[off] * 4
+            if check(data[off:]):
+                print(f"PASS: {what}")
+                return
+        print(f"no reply for attempt {attempt + 1}: {what}")
+    raise AssertionError(f"no reply: {what}")
+reply(echo4("10.45.200.7", "10.201.0.2"),
+      lambda ip: ip[0] >> 4 == 4 and ip[9] == 1 and ip[20] == 0
+      and ip[16:20] == socket.inet_aton("10.45.200.7") and ip[24:26] == b"\x46\x46",
+      "an echo reply to 10.45.200.7, behind the UE, through its framed route")
+reply(echo6("fd00:45:0:f0::7", "fd00:201::2"),
+      lambda ip: ip[0] >> 4 == 6 and ip[6] == 58 and ip[40] == 129
+      and ip[24:40] == socket.inet_pton(socket.AF_INET6, "fd00:45:0:f0::7"),
+      "an ICMPv6 echo reply to fd00:45:0:f0::7, behind the UE, through its framed route")
+PY
+echo "PASS: framed routing" | tee -a "$RUN/test.out"

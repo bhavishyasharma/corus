@@ -37,6 +37,8 @@
 //! With PFCP_SESSION_NON_IP, the session is an Unstructured one (ADR 0010
 //! step 6): no UE address (give `-`), PFCP_SESSION_UE_IPV6 its N6 address
 //! and PFCP_SESSION_N6_TUNNEL its server (`[IPv6]:port`).
+//! With PFCP_SESSION_FRAMED_ROUTES (`network/len`, comma-separated), the
+//! session has those framed routes: networks behind the UE.
 
 use std::time::Duration;
 
@@ -235,9 +237,18 @@ async fn main() -> anyhow::Result<()> {
     // An Unstructured session's address is not the UE's: no Router
     // Advertisements for it.
     let smf_tunnel = smf_tunnel.filter(|_| !non_ip);
+    // PFCP_SESSION_FRAMED_ROUTES: networks behind the UE.
+    let framed_routes = match std::env::var("PFCP_SESSION_FRAMED_ROUTES") {
+        Ok(list) => list
+            .split(',')
+            .map(|r| corus_pfcp::ies::FramedRoute::parse(r.trim()).ok_or_else(|| anyhow::anyhow!("framed route {r:?}")))
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        Err(_) => Vec::new(),
+    };
     let rules = session::Rules {
         qos,
         pdn_type,
+        framed_routes,
         proxying: ethernet.is_some(),
         ue_ipv6,
         smf_tunnel,

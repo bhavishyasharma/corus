@@ -2953,3 +2953,97 @@ async fn non_ip_sessions() {
     assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
     assert!(memory.non_ip.lock().unwrap().is_empty());
 }
+
+/// Framed routes (TS 23.501 §5.6.14, FRRT): a downlink PDR's Framed-Route
+/// and Framed-IPv6-Route go to its session's downlink rules, by the UE's
+/// address and /64; another session cannot have them, nor a session
+/// without a UE address of their IP version; an update without them and
+/// the session's deletion remove them.
+#[tokio::test]
+async fn framed_routes() {
+    use corus_pfcp::ies::FramedRoute;
+    use corus_pfcp::types::message as m;
+    use std::net::Ipv6Addr;
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    let setup = smf
+        .request(
+            m::ASSOCIATION_SETUP_REQUEST,
+            None,
+            vec![SMF.to_ie(), ies::recovery_time_stamp(1)],
+        )
+        .await;
+    let features = setup.ie(t::UP_FUNCTION_FEATURES).unwrap().octets().unwrap().to_vec();
+    assert!(features[1] & 0x20 != 0, "FRRT: {features:02x?}");
+
+    let v4 = FramedRoute::parse("198.51.100.0/24").unwrap();
+    let v6 = FramedRoute::parse("2001:db8:100::/48").unwrap();
+    let ue6: Ipv6Addr = "2001:db8:45::".parse().unwrap();
+    let downlink_pdi = |ue4: Option<Ipv4Addr>, ue6: Option<Ipv6Addr>, routes: &[FramedRoute]| {
+        let mut pdi = vec![
+            ies::source_interface(interface::CORE),
+            ies::UeIp {
+                ipv4: ue4,
+                ipv6: ue6,
+                destination: true,
+            }
+            .to_ie(),
+        ];
+        pdi.extend(routes.iter().map(FramedRoute::to_ie));
+        Ie::grouped(t::PDI, pdi)
+    };
+    let rules = |ue4: Ipv4Addr, ue6: Option<Ipv6Addr>, routes: &[FramedRoute]| {
+        vec![
+            Ie::grouped(
+                t::CREATE_PDR,
+                vec![
+                    ies::pdr_id(2),
+                    ies::precedence(255),
+                    downlink_pdi(Some(ue4), ue6, routes),
+                    ies::far_id(2),
+                ],
+            ),
+            far_to(2, interface::ACCESS, Some((GNB, 0x99))),
+        ]
+    };
+    let ue = Ipv4Addr::new(10, 45, 0, 2);
+    let established = smf.establish_with(0x91, rules(ue, Some(ue6), &[v4, v6])).await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    {
+        let routes = memory.framed_routes.lock().unwrap();
+        assert_eq!(routes.get(&v4), Some(&u64::from(corus_upf_common::be_key(ue.octets()))));
+        assert_eq!(routes.get(&v6), Some(&corus_upf_common::be_key6(ue6.octets())));
+    }
+
+    // Another session's routes; an IPv6 route without an IPv6 address.
+    let other = Ipv4Addr::new(10, 45, 0, 3);
+    let response = smf.establish_with(0x92, rules(other, None, &[v4])).await;
+    assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
+    let response = smf.establish_with(0x93, rules(other, None, &[v6])).await;
+    assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
+
+    // Updated without the IPv6 route: only the IPv4 one stays.
+    let response = smf
+        .request(
+            m::SESSION_MODIFICATION_REQUEST,
+            Some(seid),
+            vec![Ie::grouped(
+                t::UPDATE_PDR,
+                vec![ies::pdr_id(2), downlink_pdi(Some(ue), Some(ue6), &[v4])],
+            )],
+        )
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert_eq!(
+        memory.framed_routes.lock().unwrap().keys().copied().collect::<Vec<_>>(),
+        [v4]
+    );
+
+    let response = smf.request(m::SESSION_DELETION_REQUEST, Some(seid), vec![]).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert!(memory.framed_routes.lock().unwrap().is_empty());
+    // Free again: another session may have it now.
+    let response = smf.establish_with(0x94, rules(other, None, &[v4])).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+}

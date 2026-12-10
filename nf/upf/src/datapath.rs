@@ -105,6 +105,11 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// A Non-IP (Unstructured) PDU session's IPv6 address (ADR 0010), the
     /// source of its uplink in its N6 tunnel; `None` forgets it.
     fn set_non_ip(&self, session: u32, address: Option<std::net::Ipv6Addr>) -> anyhow::Result<()>;
+    /// A framed route (TS 23.501 §5.6.14) to the session whose downlink
+    /// rule has key `ue` (its UE address for IPv4, as `set_downlink`
+    /// takes it; its /64 for IPv6, as `set_downlink6` does); `None`
+    /// removes the route.
+    fn set_framed_route(&self, route: corus_pfcp::ies::FramedRoute, ue: Option<u64>) -> anyhow::Result<()>;
     /// A redirect address (traffic redirection, TS 29.244 §5.4.7) at
     /// `index`, for uplink flows' [`corus_upf_common::ROUTE_REDIRECT`].
     fn set_redirect(&self, index: u32, address: std::net::Ipv4Addr) -> anyhow::Result<()>;
@@ -167,6 +172,8 @@ pub struct Memory {
     pub n6_tunnels: Mutex<HashMap<u32, corus_pfcp::ies::N6Tunnel>>,
     /// Non-IP sessions' IPv6 addresses by session index.
     pub non_ip: Mutex<HashMap<u32, std::net::Ipv6Addr>>,
+    /// Framed routes, to their sessions' downlink rule keys.
+    pub framed_routes: Mutex<HashMap<corus_pfcp::ies::FramedRoute, u64>>,
     /// Redirect addresses by index.
     pub redirects: Mutex<HashMap<u32, std::net::Ipv4Addr>>,
     /// Ethernet PDU sessions' downlink rules by session index.
@@ -202,6 +209,7 @@ impl Default for Memory {
             packet_rates: Mutex::default(),
             n6_tunnels: Mutex::default(),
             non_ip: Mutex::default(),
+            framed_routes: Mutex::default(),
             redirects: Mutex::default(),
             ethernet_downlink: Mutex::default(),
             macs: Mutex::default(),
@@ -449,6 +457,15 @@ impl Datapath for Memory {
         match address {
             Some(a) => all.insert(session, a),
             None => all.remove(&session),
+        };
+        Ok(())
+    }
+
+    fn set_framed_route(&self, route: corus_pfcp::ies::FramedRoute, ue: Option<u64>) -> anyhow::Result<()> {
+        let mut all = self.framed_routes.lock().unwrap_or_else(|e| e.into_inner());
+        match ue {
+            Some(k) => all.insert(route, k),
+            None => all.remove(&route),
         };
         Ok(())
     }

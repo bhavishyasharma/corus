@@ -84,6 +84,9 @@ struct Pdr {
     ethi: bool,
     /// Proxying flags in its PDI (see [`Far::proxying`]).
     proxying: u8,
+    /// Framed routes (TS 23.501 §5.6.14): networks behind the UE, whose
+    /// packets go to it as to its own address.
+    framed: Vec<ies::FramedRoute>,
 }
 
 /// A PDI's match fields.
@@ -103,6 +106,7 @@ struct Pdi {
     eth_filters: Vec<ies::EthernetPacketFilter>,
     ethi: bool,
     proxying: u8,
+    framed: Vec<ies::FramedRoute>,
 }
 
 /// A QER: its QFI, MBR (uplink, downlink, kbit/s) and gates.
@@ -475,6 +479,9 @@ struct Session {
     /// its IPv6 address as the datapath has it.
     non_ip: bool,
     non_ip_address: Option<std::net::Ipv6Addr>,
+    /// Its framed routes as the datapath has them, with their downlink
+    /// rule keys.
+    framed: Vec<(ies::FramedRoute, u64)>,
     /// The MAC addresses learned behind its UE.
     macs: Vec<MacKey>,
     /// Whether its Ethernet downlink rule is installed.
@@ -761,6 +768,8 @@ pub struct Sessions {
     macs: Mutex<HashMap<MacKey, u32>>,
     /// The session (by index) each proxied-for address is behind.
     proxies: Mutex<HashMap<ProxyKey, u32>>,
+    /// The session (by index) each framed route goes to.
+    framed_routes: Mutex<HashMap<ies::FramedRoute, u32>>,
 }
 
 impl Sessions {
@@ -786,6 +795,7 @@ impl Sessions {
             redirects: Mutex::default(),
             ethernet_networks: HashMap::new(),
             macs: Mutex::default(),
+            framed_routes: Mutex::default(),
             proxies: Mutex::default(),
         }
     }
@@ -927,6 +937,30 @@ impl Sessions {
     /// tunnels and redirect addresses are given their index (and the
     /// datapath their endpoint or address) the first time a FAR asks for
     /// them, and keep it: a deployment has few.
+    /// Each framed route goes through a UE address of its family in its
+    /// PDR, and to no other session.
+    fn check_framed_routes(&self, session: &Session) -> Result<(), Reject> {
+        let owners = self.framed_routes.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, pdr) in &session.pdrs {
+            for route in &pdr.framed {
+                let through = if route.network.is_ipv4() {
+                    pdr.ue_ipv4.is_some()
+                } else {
+                    pdr.ue_ipv6.is_some()
+                };
+                if !through {
+                    tracing::warn!(pdr = id, %route, "a framed route without a UE address of its IP version");
+                    return Err(Reject::failed(RULE_PDR, u32::from(*id)));
+                }
+                if owners.get(route).is_some_and(|s| *s != session.index) {
+                    tracing::warn!(pdr = id, %route, "a framed route another session has");
+                    return Err(Reject::failed(RULE_PDR, u32::from(*id)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_far_targets(&self, session: &Session) -> Result<(), Reject> {
         for (id, far) in &session.fars {
             if let Some(r) = &far.redirect {
@@ -1254,6 +1288,7 @@ impl Sessions {
             ethernet: 0,
             non_ip: false,
             non_ip_address: None,
+            framed: Vec::new(),
             macs: Vec::new(),
             ethernet_downlink: false,
             proxies: Vec::new(),
@@ -1301,6 +1336,7 @@ impl Sessions {
                 session.fars.insert(id, far);
             }
             self.check_far_targets(&session)?;
+            self.check_framed_routes(&session)?;
             if session.non_ip {
                 check_non_ip(&session)?;
             }
@@ -1597,6 +1633,7 @@ impl Sessions {
                 pdr.network_instance = p.network_instance;
                 pdr.choose_ue = p.choose_ue;
                 pdr.application = p.application;
+                pdr.framed = p.framed;
             }
             if let Some(far) = ie.child(t::FAR_ID) {
                 pdr.far_id = Some(ies::read_uint(far)? as u32);
@@ -1673,6 +1710,7 @@ impl Sessions {
             }
         }
         self.check_far_targets(session)?;
+        self.check_framed_routes(session)?;
         // QERs: a new Session-AMBR (TS 23.502 §4.3.3.2), QoS flows added
         // and removed.
         for ie in request.all(t::CREATE_QER) {
@@ -1822,6 +1860,33 @@ impl Sessions {
     }
 
     /// Remove a session's rules from the datapath.
+    /// The session's framed routes, to their downlink rule keys, in the
+    /// datapath: those it no longer has removed, new or changed ones set.
+    fn set_framed_routes(&self, session: &mut Session, wanted: Vec<(ies::FramedRoute, u64)>) {
+        if wanted == session.framed {
+            return;
+        }
+        let mut owners = self.framed_routes.lock().unwrap_or_else(|e| e.into_inner());
+        for (route, _) in session
+            .framed
+            .iter()
+            .filter(|(r, _)| !wanted.iter().any(|(w, _)| w == r))
+        {
+            if owners.get(route) == Some(&session.index) {
+                owners.remove(route);
+                let _ = self.datapath.set_framed_route(*route, None);
+            }
+        }
+        for (route, key) in wanted.iter().filter(|w| !session.framed.contains(w)) {
+            tracing::info!(%route, "framed route");
+            owners.insert(*route, session.index);
+            if let Err(e) = self.datapath.set_framed_route(*route, Some(*key)) {
+                tracing::warn!(error = %e, %route, "installing a framed route failed");
+            }
+        }
+        session.framed = wanted;
+    }
+
     fn tear_down(&self, session: &mut Session) {
         self.release_ue(std::mem::take(&mut session.ue_allocated));
         if let Some((ue, _)) = session.routed.take() {
@@ -1840,6 +1905,7 @@ impl Sessions {
         if session.non_ip_address.take().is_some() {
             let _ = self.datapath.set_non_ip(session.index, None);
         }
+        self.set_framed_routes(session, Vec::new());
         if !session.proxies.is_empty() {
             let mut owners = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
             for (key, _) in session.proxies.drain(..) {
@@ -2487,7 +2553,16 @@ impl Sessions {
         }
         let ethi = pdi.child(t::ETHERNET_PDU_SESSION_INFORMATION).is_some_and(ies::ethi);
         let proxying = pdi.child(t::PROXYING).map_or(0, ies::read_proxying);
+        // Framed-Route and Framed-IPv6-Route (§8.2.109, §8.2.111);
+        // Framed-Routing (§8.2.110), the RADIUS routing protocol, is not
+        // spoken: the routes are static.
+        let framed = pdi
+            .all(t::FRAMED_ROUTE)
+            .chain(pdi.all(t::FRAMED_IPV6_ROUTE))
+            .map(ies::FramedRoute::from_ie)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Pdi {
+            framed,
             proxying,
             ethi,
             application,
@@ -2534,6 +2609,7 @@ impl Sessions {
                 network_instance: pdi.network_instance,
                 ethi: pdi.ethi,
                 proxying: pdi.proxying,
+                framed: pdi.framed,
                 choose_ue: pdi.choose_ue,
                 application: pdi.application,
             },
@@ -2935,6 +3011,7 @@ impl Sessions {
         let mut uplink = Vec::new();
         let mut downlink = Vec::new();
         let mut downlink6 = Vec::new();
+        let mut framed = Vec::new();
         let mut relays = Vec::new();
         let mut forwarding = None;
         let mut ethernet_downlink = false;
@@ -3104,6 +3181,14 @@ impl Sessions {
                         }
                         downlink6.push(key);
                     }
+                    // Its framed routes: to the same rule, by its key.
+                    for route in &pdr.framed {
+                        let key = match route.network {
+                            std::net::IpAddr::V4(_) => ue.map(|a| u64::from(be_key(a.octets()))),
+                            std::net::IpAddr::V6(_) => pdr.ue_ipv6.map(|a| be_key6(a.octets())),
+                        };
+                        framed.extend(key.map(|k| (*route, k)));
+                    }
                 }
                 _ => {}
             }
@@ -3125,6 +3210,9 @@ impl Sessions {
             let _ = self.datapath.set_ethernet_downlink(session.index, None);
         }
         session.ethernet_downlink = ethernet_downlink;
+        framed.sort();
+        framed.dedup();
+        self.set_framed_routes(session, framed);
         // A Non-IP session's address: the source of its uplink tunnel.
         let non_ip = session.pdrs.values().find_map(|p| p.ue_ipv6).filter(|_| session.non_ip);
         if non_ip != session.non_ip_address {

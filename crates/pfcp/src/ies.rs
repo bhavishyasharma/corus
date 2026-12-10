@@ -960,6 +960,84 @@ pub fn read_sdf_filter(ie: &Ie) -> Result<Option<String>, Error> {
         .map_err(|_| Error::Invalid("Flow Description is not text"))
 }
 
+/// A framed route (TS 23.501 §5.6.14): a network behind the UE, routed
+/// through the session. Its host bits are zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FramedRoute {
+    pub network: IpAddr,
+    pub len: u8,
+}
+
+impl FramedRoute {
+    /// The route to `address/len`, its host bits cleared; `None` if `len`
+    /// is too long for the family.
+    pub fn new(address: IpAddr, len: u8) -> Option<Self> {
+        let network = match address {
+            IpAddr::V4(a) if len <= 32 => IpAddr::V4(Ipv4Addr::from(
+                u32::from(a) & u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0),
+            )),
+            IpAddr::V6(a) if len <= 128 => IpAddr::V6(Ipv6Addr::from(
+                u128::from(a) & u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0),
+            )),
+            _ => return None,
+        };
+        Some(FramedRoute { network, len })
+    }
+
+    /// `address/len` (TS 29.571 Ipv4AddrMask, Ipv6Prefix); an address
+    /// alone is a host route.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (a, len) = match s.split_once('/') {
+            Some((a, l)) => (a.parse::<IpAddr>().ok()?, l.parse().ok()?),
+            None => {
+                let a: IpAddr = s.parse().ok()?;
+                (a, if a.is_ipv4() { 32 } else { 128 })
+            }
+        };
+        FramedRoute::new(a, len)
+    }
+
+    /// Whether `address` is in the route's network.
+    pub fn contains(&self, address: IpAddr) -> bool {
+        address.is_ipv4() == self.network.is_ipv4()
+            && FramedRoute::new(address, self.len).is_some_and(|r| r.network == self.network)
+    }
+
+    /// Framed-Route (§8.2.109) or Framed-IPv6-Route (§8.2.111): RADIUS's
+    /// text (RFC 2865 §5.22, RFC 3162 §2.5), the prefix, then the gateway
+    /// (unspecified: the UE's own address) and a metric.
+    pub fn to_ie(&self) -> Ie {
+        let (ty, gateway) = match self.network {
+            IpAddr::V4(_) => (t::FRAMED_ROUTE, "0.0.0.0"),
+            IpAddr::V6(_) => (t::FRAMED_IPV6_ROUTE, "::"),
+        };
+        Ie::new(ty, format!("{self} {gateway} 1").into_bytes())
+    }
+
+    /// The route of a Framed-Route or Framed-IPv6-Route IE: its prefix,
+    /// of the family the IE's type says. The gateway and metrics are not
+    /// read: the route goes to the session whatever they are.
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let text = std::str::from_utf8(o).map_err(|_| Error::Invalid("framed route is not text"))?;
+        let route = text
+            .split_ascii_whitespace()
+            .next()
+            .and_then(FramedRoute::parse)
+            .ok_or(Error::Invalid("framed route prefix"))?;
+        if route.network.is_ipv4() != (ie.ty == t::FRAMED_ROUTE) {
+            return Err(Error::Invalid("framed route of the other IP version"));
+        }
+        Ok(route)
+    }
+}
+
+impl std::fmt::Display for FramedRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.network, self.len)
+    }
+}
+
 /// Measurement Method (TS 29.244 §8.2.40): DURAT and VOLUM.
 pub const MEASUREMENT_METHOD_DURAT: u8 = 0x01;
 pub const MEASUREMENT_METHOD_VOLUM: u8 = 0x02;
@@ -2102,6 +2180,30 @@ mod qos_monitoring_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn framed_routes() {
+        use super::*;
+        let r = FramedRoute::parse("198.51.100.7/24").unwrap();
+        assert_eq!(r.to_string(), "198.51.100.0/24");
+        let ie = r.to_ie();
+        assert_eq!(
+            (ie.ty, ie.octets().unwrap()),
+            (t::FRAMED_ROUTE, &b"198.51.100.0/24 0.0.0.0 1"[..])
+        );
+        assert_eq!(FramedRoute::from_ie(&ie).unwrap(), r);
+        assert!(r.contains("198.51.100.200".parse().unwrap()) && !r.contains("198.51.101.1".parse().unwrap()));
+        let r6 = FramedRoute::parse("2001:db8:abcd:12::/56").unwrap();
+        assert_eq!(r6.to_string(), "2001:db8:abcd::/56");
+        assert_eq!(r6.to_ie().octets().unwrap(), b"2001:db8:abcd::/56 :: 1");
+        assert_eq!(FramedRoute::from_ie(&r6.to_ie()).unwrap(), r6);
+        // RADIUS's text with a gateway and several metrics; a host route.
+        let host = FramedRoute::from_ie(&Ie::new(t::FRAMED_ROUTE, b"192.0.2.9 10.45.0.2 1 2".to_vec())).unwrap();
+        assert_eq!(host.to_string(), "192.0.2.9/32");
+        assert!(FramedRoute::from_ie(&Ie::new(t::FRAMED_IPV6_ROUTE, b"192.0.2.0/24 :: 1".to_vec())).is_err());
+        assert!(FramedRoute::parse("192.0.2.0/33").is_none());
+        assert_eq!(FramedRoute::parse("0.0.0.0/0").unwrap().len, 0);
+    }
+
     #[test]
     fn ethernet_packet_filters() {
         use super::{EthernetPacketFilter, MacAddress};

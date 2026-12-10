@@ -49,7 +49,10 @@ pub const CONFIG_REDIRECTING: u32 = 6;
 /// Non-zero once any N6 tunnel is over IPv6: the N6 program then looks
 /// IPv6 UDP packets up in [`N6_ENDPOINT6_MAP`].
 pub const CONFIG_N6_TUNNELS6: u32 = 7;
-pub const CONFIG_ENTRIES: u32 = 8;
+/// Non-zero once any session has a framed route: the programs then look
+/// addresses that are no UE's up in [`FRAMED4_MAP`] and [`FRAMED6_MAP`].
+pub const CONFIG_FRAMED_ROUTES: u32 = 8;
+pub const CONFIG_ENTRIES: u32 = 9;
 /// Rate limits by QoS flow ([`FlowPolicerKey`] to [`Policer`]): the
 /// flow's MBR.
 pub const FLOW_POLICER_MAP: &str = "FLOW_POLICERS";
@@ -200,6 +203,12 @@ pub const N6_ENDPOINT6_MAP: &str = "N6_ENDPOINTS6";
 /// Non-IP (Unstructured) PDU sessions' IPv6 addresses (`[u8; 16]`), by
 /// session index: the source of their uplink UDP/IPv6 tunnel (ADR 0010).
 pub const NON_IP_MAP: &str = "NON_IP_SOURCES";
+/// Framed routes (TS 23.501 §5.6.14): longest-prefix-match tries from an
+/// IPv4 network (as the packet holds it) to the session's UE address
+/// ([`DOWNLINK_MAP`]'s key), and from an IPv6 network to the session's
+/// /64 ([`DOWNLINK6_MAP`]'s key).
+pub const FRAMED4_MAP: &str = "FRAMED4";
+pub const FRAMED6_MAP: &str = "FRAMED6";
 
 /// An N6 tunnel: its endpoint (and UDP port, 0 for IP-in-IP), the UPF's
 /// address for it, and the next hop's interface and MAC addresses

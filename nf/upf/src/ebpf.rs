@@ -17,19 +17,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
+use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
 use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues, RingBuf};
 use aya::programs::{Xdp, XdpMode};
 use tokio::sync::mpsc;
 
 use corus_upf_common::{
-    BUFFER_MAP, BUFFERED_FLAGS, BUFFERED_FLOOD, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS,
-    CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_N6_TUNNELS6, CONFIG_REDIRECTING, COUNTERS_MAP, DOWNLINK_MAP,
-    DOWNLINK6_MAP, DownlinkRule, ETH_FLOW_MAP, ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS, EthFlowKey,
-    FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned,
-    MAC_MAP, MacEntry, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP, N6_ENDPOINT6_MAP, N6_ETHERNET_PROGRAM, N6_PROGRAM,
-    N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Endpoint6, N6Tunnel, NON_IP_MAP, PACKET_RATE_MAP, POLICER_MAP, PROXY_MAP,
-    PacketRates, Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, STEER_MAP, STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP,
-    UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    BUFFER_MAP, BUFFERED_FLAGS, BUFFERED_FLOOD, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_FRAMED_ROUTES, CONFIG_MAP,
+    CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_N6_TUNNELS6, CONFIG_REDIRECTING, COUNTERS_MAP,
+    DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, ETH_FLOW_MAP, ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS,
+    EthFlowKey, FLOW_MAP, FLOW_POLICER_MAP, FRAMED4_MAP, FRAMED6_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT,
+    LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP, MacEntry, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP, N6_ENDPOINT6_MAP,
+    N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Endpoint6, N6Tunnel, NON_IP_MAP,
+    PACKET_RATE_MAP, POLICER_MAP, PROXY_MAP, PacketRates, Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, STEER_MAP,
+    STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -82,6 +83,9 @@ pub struct Ebpf {
     n6_endpoints6: Mutex<HashMap<MapData, [u8; N6Endpoint6::SIZE], u32>>,
     /// Non-IP sessions' IPv6 addresses, by session (ADR 0010).
     non_ip: Mutex<HashMap<MapData, u32, [u8; 16]>>,
+    /// Framed routes, by longest prefix, to their sessions' downlink keys.
+    framed4: Mutex<LpmTrie<MapData, u32, u32>>,
+    framed6: Mutex<LpmTrie<MapData, [u8; 16], u64>>,
     /// N6 tunnels by index, for their next hops to be resolved.
     n6_tunnels: Arc<Mutex<StdHashMap<u32, corus_pfcp::ies::N6Tunnel>>>,
     /// Ethernet PDU sessions' downlink rules, by session (ADR 0010).
@@ -200,6 +204,8 @@ impl Ebpf {
         let n6_endpoints = Mutex::new(HashMap::try_from(map(N6_ENDPOINT_MAP)?)?);
         let n6_endpoints6 = Mutex::new(HashMap::try_from(map(N6_ENDPOINT6_MAP)?)?);
         let non_ip = Mutex::new(HashMap::try_from(map(NON_IP_MAP)?)?);
+        let framed4 = Mutex::new(LpmTrie::try_from(map(FRAMED4_MAP)?)?);
+        let framed6 = Mutex::new(LpmTrie::try_from(map(FRAMED6_MAP)?)?);
         let n6_tunnels = Arc::new(Mutex::new(StdHashMap::new()));
         spawn_n6_tunnels(
             Array::try_from(map(N6_TUNNEL_MAP)?)?,
@@ -334,6 +340,8 @@ impl Ebpf {
             n6_endpoints,
             n6_endpoints6,
             non_ip,
+            framed4,
+            framed6,
             n6_tunnels,
             ethernet_downlink,
             macs,
@@ -700,6 +708,36 @@ impl Datapath for Ebpf {
             None => {
                 let _ = all.remove(&session);
             }
+        }
+        Ok(())
+    }
+
+    fn set_framed_route(&self, route: corus_pfcp::ies::FramedRoute, ue: Option<u64>) -> anyhow::Result<()> {
+        let len = u32::from(route.len);
+        match route.network {
+            std::net::IpAddr::V4(a) => {
+                let key = LpmKey::new(len, be_key(a.octets()));
+                let mut all = lock(&self.framed4);
+                match ue {
+                    Some(k) => all.insert(&key, &u32::try_from(k)?, 0)?,
+                    None => {
+                        let _ = all.remove(&key);
+                    }
+                }
+            }
+            std::net::IpAddr::V6(a) => {
+                let key = LpmKey::new(len, a.octets());
+                let mut all = lock(&self.framed6);
+                match ue {
+                    Some(k) => all.insert(&key, &k, 0)?,
+                    None => {
+                        let _ = all.remove(&key);
+                    }
+                }
+            }
+        }
+        if ue.is_some() {
+            lock(&self.config).set(CONFIG_FRAMED_ROUTES, &1, 0)?;
         }
         Ok(())
     }
