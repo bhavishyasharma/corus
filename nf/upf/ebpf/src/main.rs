@@ -181,9 +181,14 @@ static FRAMED_KEY6: PerCpuArray<LpmKey<[u8; 16]>> = PerCpuArray::with_max_entrie
 
 /// Where outer headers over IPv6 are built, off the stack: Ethernet, IPv6
 /// and UDP (62 octets), then GTP-U, if any; from [`HEADERS_PSEUDO`], the
-/// pseudo-header and UDP header their checksum covers.
+/// pseudo-header and UDP header their checksum covers. At [`TAIL`] after
+/// the GTP-U header's place (beyond the pseudo-header, over IPv4 and over
+/// IPv6 alike), the PDU session container's last five octets with the DL
+/// QFI Sequence Number [`redundant_copy`] took ([`number_image`]): zeros
+/// otherwise.
 #[map(name = "HEADERS")]
-static HEADERS: PerCpuArray<[u8; HEADERS_PSEUDO + 48]> = PerCpuArray::with_max_entries(1, 0);
+static HEADERS: PerCpuArray<[u8; HEADERS_GTP + TAIL + 5]> = PerCpuArray::with_max_entries(1, 0);
+const TAIL: usize = 100;
 const HEADERS_GTP: usize = ETH + IPV6 + UDP;
 const HEADERS_PSEUDO: usize = 88;
 
@@ -909,7 +914,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         (target.rqi, target.ppi),
         !toward_ue,
         octets as usize,
-        0,
+        false,
     )
 }
 
@@ -1022,7 +1027,7 @@ fn ethernet_uplink(
             (target.rqi, target.ppi),
             !toward_ue,
             inner_len,
-            0,
+            false,
         );
     }
     let Some(ifindex) = ETHERNET_NETWORKS_MAP.get(rule.ethernet) else {
@@ -1194,7 +1199,7 @@ fn ethernet_downlink(ctx: &XdpContext) -> Result<u32, ()> {
     if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(ETH as i32)) } != 0 {
         return Err(());
     }
-    encapsulate(ctx, &rule, qfi, marks, false, len, 0)
+    encapsulate(ctx, &rule, qfi, marks, false, len, false)
 }
 
 /// The QoS flow of session `session`'s downlink frame (at the start of the
@@ -1553,15 +1558,17 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     }
     // A redundant QoS flow's (ADR 0013): numbered, and copied for its
     // second tunnel.
-    let sequence = if config(CONFIG_REDUNDANT) != 0 {
-        redundant_copy(ctx, redundancy_key(rule.session, qfi), inner_len as u32)
-    } else {
-        0
-    };
+    let numbered = config(CONFIG_REDUNDANT) != 0
+        && redundant_copy(
+            ctx,
+            redundancy_key(rule.session, qfi),
+            inner_len as u32,
+            u32::from(ppp(marks, false)) | u32::from(rule.outer6 != 0) << 1,
+        );
 
     count(COUNTER_DOWNLINK);
     add_usage(rule.session, qfi, inner_len as u64, false);
-    encapsulate(ctx, &rule, qfi, marks, false, inner_len, sequence)
+    encapsulate(ctx, &rule, qfi, marks, false, inner_len, numbered)
 }
 
 /// The protocol and the source and destination ports (host order) of the
@@ -1827,7 +1834,7 @@ fn outer_len(rule: &DownlinkRule, ppp: bool) -> usize {
 /// `inner_len` octets after the Ethernet header, with a PDU session
 /// container holding `qfi` (UL PDU session information if `uplink`; DL
 /// with `marks`, the RQI and PPI, otherwise, and the DL QFI Sequence
-/// Number in `sequence` if it has [`NUMBERED`]), and redirect it to the
+/// Number [`redundant_copy`] took if `numbered`), and redirect it to the
 /// rule's next hop.
 #[inline(always)]
 fn encapsulate(
@@ -1837,38 +1844,60 @@ fn encapsulate(
     marks: (u8, u8),
     uplink: bool,
     inner_len: usize,
-    sequence: u32,
+    numbered: bool,
 ) -> Result<u32, ()> {
-    let mark = u32::from(qfi) | u32::from(marks.0) << 8 | u32::from(marks.1) << 16 | u32::from(uplink) << 24;
-    Ok(encapsulate_out(ctx, rule, mark, inner_len as u32, sequence))
+    let mut mark = u32::from(qfi) | u32::from(marks.0) << 8 | u32::from(marks.1) << 16;
+    if uplink {
+        mark |= UPLINK_MARK;
+    }
+    if numbered {
+        mark |= NUMBERED;
+    }
+    Ok(encapsulate_out(ctx, rule, mark, inner_len as u32))
 }
 
-/// In a [`redundant_copy`] result: a DL QFI Sequence Number, in the low 24
-/// bits.
-const NUMBERED: u32 = 1 << 31;
+/// In [`encapsulate_out`]'s `mark`: an uplink packet's.
+const UPLINK_MARK: u32 = 1 << 24;
+/// In [`encapsulate_out`]'s `mark`: a downlink packet with the DL QFI
+/// Sequence Number in `HEADERS`. Not an argument of its own:
+/// `encapsulate_out`'s and `upf_n6`'s stacks together are at the
+/// verifier's limit.
+const NUMBERED: u32 = 1 << 25;
 
 /// Redundant transmission (TS 29.244 §5.24.2.3): if the QoS flow `key`
-/// has a second tunnel, its next DL QFI Sequence Number with
-/// [`NUMBERED`], and the IP packet of `len` octets after the Ethernet
-/// header copied, with the number and the tunnel, for userspace to send
-/// down it; else 0. Not inlined, so its copy of the tunnel is on its own
+/// has a second tunnel, true, with its next DL QFI Sequence Number put in
+/// `HEADERS` for [`encapsulate_out`] (`layout`: bit 0 PPP, bit 1 over
+/// IPv6), and the IP packet of `len` octets after the Ethernet header
+/// copied, with the number and the tunnel, for userspace to send down it;
+/// else false. Not inlined, so its copy of the tunnel is on its own
 /// stack. A copy that does not fit, or a full ring, is counted dropped:
 /// the packet still goes down the first tunnel.
 #[inline(never)]
-fn redundant_copy(ctx: &XdpContext, key: u64, len: u32) -> u32 {
+fn redundant_copy(ctx: &XdpContext, key: u64, len: u32, layout: u32) -> bool {
     let Some(r) = REDUNDANT.get_ptr_mut(&key) else {
-        return 0;
+        return false;
+    };
+    let Some(headers) = HEADERS.get_ptr_mut(0) else {
+        return false;
     };
     // Numbered by whichever CPU gets there first.
     let sequence = take_number(r as *mut u64);
+    // Where the GTP-U header goes: after IPv6's or IPv4's.
+    let gtp = if layout & 2 != 0 { HEADERS_GTP } else { ETH + IPV4 + UDP };
+    unsafe {
+        ptr::write_unaligned(
+            (headers as *mut u8).add(gtp + TAIL) as *mut [u8; 5],
+            number_image(sequence, layout & 1 != 0),
+        )
+    };
     if len == 0 || len as usize > BUFFERED_MAX {
         count(COUNTER_DROPPED);
-        return sequence | NUMBERED;
+        return true;
     }
     let len = ((len - 1) & (BUFFERED_SPACE as u32 - 1)) + 1;
     let Some(mut entry) = REDUNDANT_COPIES.reserve::<[u8; REDUNDANT_RECORD]>(0) else {
         count(COUNTER_DROPPED);
-        return sequence | NUMBERED;
+        return true;
     };
     let record = entry.as_mut_ptr() as *mut u8;
     let mut head = unsafe { ptr::read(r) };
@@ -1884,7 +1913,16 @@ fn redundant_copy(ctx: &XdpContext, key: u64, len: u32) -> u32 {
         entry.discard(0);
         count(COUNTER_DROPPED);
     }
-    sequence | NUMBERED
+    true
+}
+
+/// Octets 15 to 19 of a DL PDU session container with DL QFI Sequence
+/// Number `sequence` (TS 38.415 §5.5.2.1): after the PPI's octet (left 0
+/// here) if `ppp`, else right after the QFI's; then padding.
+#[inline(always)]
+fn number_image(sequence: u32, ppp: bool) -> [u8; 5] {
+    let [_, a, b, c] = sequence.to_be_bytes();
+    if ppp { [0, a, b, c, 0] } else { [a, b, c, 0, 0] }
 }
 
 /// The next number of a [`Redundant`]'s counter, its `sequence`, taken
@@ -1938,12 +1976,13 @@ fn duplicate(key: u64, sequence: u32) -> bool {
 
 /// [`encapsulate`]: not inlined, and its headers built in `HEADERS` and
 /// stored at once, so that they are on no stack (its callers' are near
-/// the verifier's limit). `mark` is the QFI, RQI, PPI and direction in its
-/// four octets. An error drops the packet.
+/// the verifier's limit). `mark` is the QFI, RQI and PPI in its first
+/// three octets, and [`UPLINK_MARK`] and [`NUMBERED`]. An error drops the
+/// packet.
 #[inline(never)]
-fn encapsulate_out(ctx: &XdpContext, rule: &DownlinkRule, mark: u32, inner_len: u32, sequence: u32) -> u32 {
+fn encapsulate_out(ctx: &XdpContext, rule: &DownlinkRule, mark: u32, inner_len: u32) -> u32 {
     let marks = ((mark >> 8) as u8, (mark >> 16) as u8);
-    let g = if ppp(marks, mark >> 24 != 0) || sequence & NUMBERED != 0 {
+    let g = if ppp(marks, mark & UPLINK_MARK != 0) || mark & NUMBERED != 0 {
         GTP_PPI
     } else {
         GTP
@@ -1953,7 +1992,7 @@ fn encapsulate_out(ctx: &XdpContext, rule: &DownlinkRule, mark: u32, inner_len: 
         Some(b) => {
             let b = b as *mut u8;
             let ip = if rule.outer6 != 0 { IPV6 } else { IPV4 };
-            unsafe { gtp_into(b.add(ETH + ip + UDP), g, rule.teid, mark, inner_len, sequence) };
+            unsafe { gtp_into(b.add(ETH + ip + UDP), g, rule.teid, mark, inner_len) };
             if rule.outer6 != 0 {
                 encapsulate6(ctx, b, rule, g, inner_len)
             } else {
@@ -1971,31 +2010,39 @@ fn encapsulate_out(ctx: &XdpContext, rule: &DownlinkRule, mark: u32, inner_len: 
     }
 }
 
-/// Write a GTP-U header of `g` octets ([`GTP`] or [`GTP_PPI`]) at `h`:
-/// version 1, PT, E; G-PDU; the length after the first 8 octets; the
+/// Write a GTP-U header of `g` octets ([`GTP`] or [`GTP_PPI`]) at `h`, in
+/// `HEADERS`: version 1, PT, E; G-PDU; the length after the first 8 octets; the
 /// TEID; then a PDU session container: its length in 4-octet units, the
 /// PDU type (0 DL, 1 UL) and SNP, PPP, RQI and the QFI, the PPI, the DL
-/// QFI Sequence Number, padding, and no further extension. `mark` and
-/// `sequence` as for [`encapsulate`].
+/// QFI Sequence Number (from [`TAIL`] after `h`, where [`redundant_copy`]
+/// put it: copied whether or not there is one, as branches here cost
+/// `encapsulate_out` stack), padding, and no further extension. `mark` as
+/// for [`encapsulate_out`].
 #[inline(always)]
-unsafe fn gtp_into(h: *mut u8, g: usize, teid: u32, mark: u32, inner_len: usize, sequence: u32) {
-    let (qfi, rqi, ppi, uplink) = (mark as u8, (mark >> 8) as u8, (mark >> 16) as u8, mark >> 24 != 0);
+unsafe fn gtp_into(h: *mut u8, g: usize, teid: u32, mark: u32, inner_len: usize) {
+    let (qfi, rqi, ppi, uplink) = (
+        mark as u8,
+        (mark >> 8) as u8,
+        (mark >> 16) as u8,
+        mark & UPLINK_MARK != 0,
+    );
     let mut flags = qfi & 0x3f;
     let mut ppi_octet = 0;
-    let ppp = ppp((rqi, ppi), uplink);
-    let numbered = !uplink && sequence & NUMBERED != 0;
+    let numbered = !uplink && mark & NUMBERED != 0;
     if !uplink {
         if rqi != 0 {
             flags |= 0x40;
         }
-        if ppp {
+        if ppp((rqi, ppi), uplink) {
             flags |= 0x80;
             ppi_octet = (ppi & 0x07) << 5;
         }
     }
-    let number = sequence.to_be_bytes();
     unsafe {
-        ptr::write_unaligned(h as *mut [u8; GTP_PPI], [0; GTP_PPI]);
+        let tail: [u8; 5] = ptr::read_unaligned(h.add(TAIL) as *const [u8; 5]);
+        ptr::write_unaligned(h.add(TAIL) as *mut [u8; 5], [0; 5]);
+        ptr::write_unaligned(h as *mut [u8; 15], [0; 15]);
+        ptr::write_unaligned(h.add(15) as *mut [u8; 5], tail);
         ptr::write_unaligned(h as *mut [u8; 2], [0x34, G_PDU]);
         ptr::write_unaligned(h.add(2) as *mut [u8; 2], ((g - 8 + inner_len) as u16).to_be_bytes());
         ptr::write_unaligned(h.add(4) as *mut [u8; 4], teid.to_ne_bytes());
@@ -2009,12 +2056,8 @@ unsafe fn gtp_into(h: *mut u8, g: usize, teid: u32, mark: u32, inner_len: usize,
             0x00
         };
         *h.add(14) = flags;
-        *h.add(15) = ppi_octet;
-        // The DL QFI Sequence Number: after the PPI's octet, if any.
-        if numbered {
-            let at = if ppp { 16 } else { 15 };
-            ptr::write_unaligned(h.add(at) as *mut [u8; 3], [number[1], number[2], number[3]]);
-        }
+        // The PPI's octet: 0 in the tail with PPP.
+        *h.add(15) |= ppi_octet;
     }
 }
 
