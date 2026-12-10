@@ -775,6 +775,39 @@ impl FlowKey {
     }
 }
 
+/// Ethernet PDU sessions' downlink QoS flows (ADR 0010): [`EthFlowKey`]
+/// to a [`FlowValue`].
+pub const ETH_FLOW_MAP: &str = "ETH_FLOWS";
+
+/// A downlink frame's QoS flow on an Ethernet PDU session (Ethernet Packet
+/// Filters, TS 29.244 §5.13.3A): of session `session`, from the peer MAC
+/// address `mac` (the frame's source), with Ethertype `ethertype` and
+/// outer VLAN ID `vlan` (both host order); all zero for any of them.
+/// Every combination is looked up, and the match of the lowest
+/// precedence wins.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EthFlowKey {
+    pub session: u32,
+    pub ethertype: u16,
+    pub vlan: u16,
+    pub mac: [u8; 6],
+    pub _pad: [u8; 2],
+}
+
+impl EthFlowKey {
+    pub const SIZE: usize = 16;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.session.to_ne_bytes());
+        b[4..6].copy_from_slice(&self.ethertype.to_ne_bytes());
+        b[6..8].copy_from_slice(&self.vlan.to_ne_bytes());
+        b[8..14].copy_from_slice(&self.mac);
+        b
+    }
+}
+
 /// The QoS flow a [`FlowKey`] leads to: its QFI and the precedence of the
 /// PDR it is from. Of the keys a packet matches, the one with the lowest
 /// precedence wins (TS 29.244 §5.2.1).

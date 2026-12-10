@@ -2713,3 +2713,116 @@ async fn mac_address_reporting() {
     assert_eq!(gone, vec![(None, a.mac), (Some(5), b.mac)]);
     assert!(memory.macs.lock().unwrap().is_empty());
 }
+
+/// Ethernet Packet Filters (TS 29.244 §5.13.3A, §8.2.85, ADR 0010 step 5):
+/// a downlink PDR of an Ethernet session matching a source MAC address
+/// and an Ethertype gives the frames it matches its QER's QFI; the
+/// session's downlink rule then looks its flows up. Filters the UPF does
+/// not match on (a destination MAC address here) are refused.
+#[tokio::test]
+async fn ethernet_packet_filters() {
+    use corus_upf::config::{Config, EthernetNetwork, N3Config};
+    use corus_upf_common::EthFlowKey;
+    let config = Config {
+        n3: N3Config {
+            address: N3,
+            address6: None,
+            interface: "lo".into(),
+        },
+        ethernet_networks: vec![EthernetNetwork {
+            network_instances: vec!["factory".into()],
+            interface: "veth-lan".into(),
+        }],
+        ..Default::default()
+    };
+    let memory = std::sync::Arc::new(corus_upf::datapath::Memory::default());
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    corus_upf::serve(&config, socket, memory.clone(), std::future::pending())
+        .await
+        .unwrap();
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let server = [0x02, 0, 0, 0, 0, 0x5e];
+    let flow_pdr = |filter: ies::EthernetPacketFilter| {
+        Ie::grouped(
+            t::CREATE_PDR,
+            vec![
+                ies::pdr_id(3),
+                ies::precedence(10),
+                Ie::grouped(
+                    t::PDI,
+                    vec![
+                        ies::source_interface(interface::CORE),
+                        ies::network_instance("factory"),
+                        ies::ethernet_pdu_session_information(),
+                        filter.to_ie(),
+                    ],
+                ),
+                ies::far_id(2),
+                ies::qer_id(1),
+            ],
+        )
+    };
+    let filter = ies::EthernetPacketFilter {
+        id: None,
+        bidirectional: false,
+        macs: vec![ies::MacAddress {
+            source: Some(server),
+            ..Default::default()
+        }],
+        ethertype: Some(0x88b5),
+        c_vid: None,
+        s_vid: Some(7),
+        sdf: Vec::new(),
+    };
+    let qer = Ie::grouped(
+        t::CREATE_QER,
+        vec![ies::qer_id(1), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(6)],
+    );
+
+    // A destination MAC address is not matched on: refused.
+    let mut refused = ethernet_rules("factory");
+    refused.insert(0, ies::pdn_type(ies::pdn_type::ETHERNET));
+    refused.push(flow_pdr(ies::EthernetPacketFilter {
+        macs: vec![ies::MacAddress {
+            destination: Some(server),
+            ..Default::default()
+        }],
+        ..filter.clone()
+    }));
+    refused.push(qer.clone());
+    let response = smf.establish_with(0x75, refused).await;
+    assert_eq!(cause_of(&response), cause::RULE_CREATION_MODIFICATION_FAILURE);
+
+    let mut rules = ethernet_rules("factory");
+    rules.insert(0, ies::pdn_type(ies::pdn_type::ETHERNET));
+    rules.push(flow_pdr(filter));
+    rules.push(qer);
+    let established = smf.establish_with(0x76, rules).await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let session = memory.uplink.lock().unwrap().values().next().unwrap().session;
+    let rule = *memory.ethernet_downlink.lock().unwrap().get(&session).unwrap();
+    assert_eq!(rule.flows, 1);
+    let flows = memory.eth_flows.lock().unwrap().clone();
+    let key = EthFlowKey {
+        session,
+        ethertype: 0x88b5,
+        vlan: 7,
+        mac: server,
+        _pad: [0; 2],
+    };
+    assert_eq!(flows.len(), 1);
+    let value = flows.get(&key).unwrap();
+    assert_eq!((value.qfi, value.precedence), (6, 10));
+
+    // Removing the PDR removes its flow.
+    let response = smf
+        .modify(seid, vec![Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(3)])])
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert!(memory.eth_flows.lock().unwrap().is_empty());
+    let rule = *memory.ethernet_downlink.lock().unwrap().get(&session).unwrap();
+    assert_eq!(rule.flows, 0);
+}

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use corus_upf_common::{
-    ACTION_BUFFER, DownlinkRule, FlowKey, FlowPolicerKey, FlowValue, MacKey, PacketRates, Policer, ProxyKey,
-    UplinkRule, Usage,
+    ACTION_BUFFER, DownlinkRule, EthFlowKey, FlowKey, FlowPolicerKey, FlowValue, MacKey, PacketRates, Policer,
+    ProxyKey, UplinkRule, Usage,
 };
 use tokio::sync::mpsc;
 
@@ -78,6 +78,9 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// Put downlink packets that match `key` in the QoS flow `qfi`, or stop
     /// (`None`).
     fn set_flow(&self, key: FlowKey, flow: Option<FlowValue>) -> anyhow::Result<()>;
+    /// An Ethernet PDU session's downlink QoS flow (`ETH_FLOWS`, ADR
+    /// 0010), or none.
+    fn set_eth_flow(&self, key: EthFlowKey, flow: Option<FlowValue>) -> anyhow::Result<()>;
     /// An uplink QoS flow (`UL_FLOWS`), or none.
     fn set_ul_flow(&self, key: FlowKey, flow: Option<FlowValue>) -> anyhow::Result<()>;
     /// Limit a QoS flow's traffic to `policer`, or lift the limit (`None`).
@@ -143,6 +146,8 @@ pub struct Memory {
     pub policers: Mutex<HashMap<u32, Policer>>,
     /// Downlink QoS flows by flow key.
     pub flows: Mutex<HashMap<FlowKey, FlowValue>>,
+    /// Ethernet PDU sessions' downlink QoS flows.
+    pub eth_flows: Mutex<HashMap<EthFlowKey, FlowValue>>,
     /// Uplink QoS flows by flow key.
     pub ul_flows: Mutex<HashMap<FlowKey, FlowValue>>,
     /// Rate limits by QoS flow.
@@ -183,6 +188,7 @@ impl Default for Memory {
             usage: Mutex::default(),
             policers: Mutex::default(),
             flows: Mutex::default(),
+            eth_flows: Mutex::default(),
             ul_flows: Mutex::default(),
             flow_policers: Mutex::default(),
             relays: Mutex::default(),
@@ -506,6 +512,15 @@ impl Datapath for Memory {
         match policer {
             Some(p) => policers.insert(ue_ipv4, p),
             None => policers.remove(&ue_ipv4),
+        };
+        Ok(())
+    }
+
+    fn set_eth_flow(&self, key: EthFlowKey, flow: Option<FlowValue>) -> anyhow::Result<()> {
+        let mut flows = self.eth_flows.lock().unwrap_or_else(|e| e.into_inner());
+        match flow {
+            Some(f) => flows.insert(key, f),
+            None => flows.remove(&key),
         };
         Ok(())
     }

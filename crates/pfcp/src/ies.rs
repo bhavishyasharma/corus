@@ -304,6 +304,129 @@ impl MacAddresses {
     }
 }
 
+/// An Ethernet Packet Filter (TS 29.244 Table 7.5.2.2-3) in a PDI:
+/// frames matching all of its fields. MAC addresses are as for downlink
+/// flows (§5.13.3A): `source` is the peer's, `destination` the UE side's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EthernetPacketFilter {
+    /// Ethernet Filter ID, and Ethernet Filter Properties' BIDE flag
+    /// (§5.13.4).
+    pub id: Option<u32>,
+    pub bidirectional: bool,
+    /// Its MAC address IEs (§8.2.93), up to 16.
+    pub macs: Vec<MacAddress>,
+    pub ethertype: Option<u16>,
+    /// The VLAN IDs of its C-TAG and S-TAG (§8.2.94, §8.2.95), if they
+    /// have one.
+    pub c_vid: Option<u16>,
+    pub s_vid: Option<u16>,
+    /// Its SDF Filters' flow descriptions, for an IP payload.
+    pub sdf: Vec<String>,
+}
+
+/// A MAC address IE (TS 29.244 §8.2.93): a source and/or destination
+/// address, each possibly the lower end of a range up to `*_upper`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MacAddress {
+    pub source: Option<[u8; 6]>,
+    pub destination: Option<[u8; 6]>,
+    pub source_upper: Option<[u8; 6]>,
+    pub destination_upper: Option<[u8; 6]>,
+}
+
+impl MacAddress {
+    pub fn to_ie(&self) -> Ie {
+        let fields = [self.source, self.destination, self.source_upper, self.destination_upper];
+        let mut v = vec![0u8];
+        for (bit, field) in fields.iter().enumerate() {
+            if let Some(m) = field {
+                v[0] |= 1 << bit;
+                v.extend_from_slice(m);
+            }
+        }
+        Ie::new(t::MAC_ADDRESS, v)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let o = ie.octets().ok_or(Error::Invalid("grouped IE"))?;
+        let flags = *o.first().ok_or(Error::Invalid("empty MAC address"))?;
+        let mut rest = &o[1..];
+        let mut field = |bit: u8| -> Result<Option<[u8; 6]>, Error> {
+            if flags & (1 << bit) == 0 {
+                return Ok(None);
+            }
+            let m = rest.get(..6).ok_or(Error::Invalid("short MAC address"))?;
+            rest = &rest[6..];
+            Ok(Some([m[0], m[1], m[2], m[3], m[4], m[5]]))
+        };
+        Ok(MacAddress {
+            source: field(0)?,
+            destination: field(1)?,
+            source_upper: field(2)?,
+            destination_upper: field(3)?,
+        })
+    }
+}
+
+/// A C-TAG or S-TAG IE (TS 29.244 §8.2.94, §8.2.95) with only a VLAN ID.
+pub fn vlan_tag(ty: u16, vid: u16) -> Ie {
+    Ie::new(ty, vec![0x04, ((vid >> 8) as u8 & 0x0f) << 4, vid as u8])
+}
+
+/// The VLAN ID of a C-TAG or S-TAG IE, if its VID flag is set.
+pub fn read_vlan_tag(ie: &Ie) -> Result<Option<u16>, Error> {
+    match ie.octets().ok_or(Error::Invalid("grouped IE"))? {
+        [flags, hi, lo, ..] => Ok((flags & 0x04 != 0).then_some(u16::from(hi >> 4) << 8 | u16::from(*lo))),
+        _ => Err(Error::Invalid("short VLAN tag")),
+    }
+}
+
+impl EthernetPacketFilter {
+    pub fn to_ie(&self) -> Ie {
+        let mut ies = Vec::new();
+        if let Some(id) = self.id {
+            ies.push(uint(t::ETHERNET_FILTER_ID, id.into(), 4));
+        }
+        if self.bidirectional {
+            ies.push(Ie::new(t::ETHERNET_FILTER_PROPERTIES, vec![0x01]));
+        }
+        ies.extend(self.macs.iter().map(MacAddress::to_ie));
+        if let Some(e) = self.ethertype {
+            ies.push(uint(t::ETHERTYPE, e.into(), 2));
+        }
+        ies.extend(self.c_vid.map(|v| vlan_tag(t::C_TAG, v)));
+        ies.extend(self.s_vid.map(|v| vlan_tag(t::S_TAG, v)));
+        ies.extend(self.sdf.iter().map(|f| sdf_filter(f)));
+        Ie::grouped(t::ETHERNET_PACKET_FILTER, ies)
+    }
+
+    pub fn from_ie(ie: &Ie) -> Result<Self, Error> {
+        let mut sdf = Vec::new();
+        for f in ie.all(t::SDF_FILTER) {
+            sdf.extend(read_sdf_filter(f)?);
+        }
+        Ok(EthernetPacketFilter {
+            id: ie
+                .child(t::ETHERNET_FILTER_ID)
+                .map(read_uint)
+                .transpose()?
+                .map(|v| v as u32),
+            bidirectional: ie
+                .child(t::ETHERNET_FILTER_PROPERTIES)
+                .and_then(|p| p.octets()?.first().copied())
+                .is_some_and(|f| f & 0x01 != 0),
+            macs: ie
+                .all(t::MAC_ADDRESS)
+                .map(MacAddress::from_ie)
+                .collect::<Result<_, _>>()?,
+            ethertype: ie.child(t::ETHERTYPE).map(read_uint).transpose()?.map(|v| v as u16),
+            c_vid: ie.child(t::C_TAG).map(read_vlan_tag).transpose()?.flatten(),
+            s_vid: ie.child(t::S_TAG).map(read_vlan_tag).transpose()?.flatten(),
+            sdf,
+        })
+    }
+}
+
 /// Ethernet Inactivity Timer (TS 29.244 §8.2.105), seconds.
 pub fn ethernet_inactivity_timer(seconds: u32) -> Ie {
     uint(t::ETHERNET_INACTIVITY_TIMER, seconds.into(), 4)
@@ -1972,6 +2095,40 @@ mod qos_monitoring_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ethernet_packet_filters() {
+        use super::{EthernetPacketFilter, MacAddress};
+        let f = EthernetPacketFilter {
+            id: Some(3),
+            bidirectional: true,
+            macs: vec![
+                MacAddress {
+                    source: Some([2, 0, 0, 0, 0, 1]),
+                    ..Default::default()
+                },
+                MacAddress {
+                    destination: Some([2, 0, 0, 0, 0, 2]),
+                    destination_upper: Some([2, 0, 0, 0, 0, 9]),
+                    ..Default::default()
+                },
+            ],
+            ethertype: Some(0x88f7),
+            c_vid: Some(100),
+            s_vid: None,
+            sdf: vec!["permit out 17 from any to assigned".into()],
+        };
+        let ie = f.to_ie();
+        assert_eq!(
+            ie.child(super::t::MAC_ADDRESS).unwrap().octets().unwrap(),
+            &[1, 2, 0, 0, 0, 0, 1]
+        );
+        assert_eq!(EthernetPacketFilter::from_ie(&ie).unwrap(), f);
+        assert_eq!(
+            EthernetPacketFilter::from_ie(&super::Ie::grouped(super::t::ETHERNET_PACKET_FILTER, vec![])).unwrap(),
+            EthernetPacketFilter::default()
+        );
+    }
+
     #[test]
     fn mac_addresses() {
         use super::{MacAddresses, t};

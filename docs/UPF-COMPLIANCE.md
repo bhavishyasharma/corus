@@ -181,7 +181,9 @@ item when it lands, with the commit.
   - [x] MAC address reporting (MACAR, Ethernet Inactivity Timer), Ethernet
     Context Information; the SMF reports addresses to the PCF
     (`UE_MAC_CH`).
-  - [ ] Ethernet Packet Filters.
+  - [ ] Ethernet Packet Filters: built in the UPF (downlink QoS flows by
+    source MAC address, Ethertype and VLAN ID); the SMF does not yet send
+    them.
   - [ ] Unstructured sessions over UDP/IPv6 N6 tunnels.
 - [ ] **F9** Framed Routing.
 - [ ] **F10** Node Report (user plane path failure), Session Set

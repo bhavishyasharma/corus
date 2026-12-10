@@ -24,11 +24,11 @@ use tokio::sync::mpsc;
 use corus_upf_common::{
     BUFFER_MAP, BUFFERED_FLAGS, BUFFERED_FLOOD, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_MAP, CONFIG_N3_ADDRESS,
     CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_REDIRECTING, COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule,
-    ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS, FLOW_MAP, FLOW_POLICER_MAP, FlowKey, FlowPolicerKey,
-    FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP, MacEntry, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP,
-    N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Tunnel, PACKET_RATE_MAP, POLICER_MAP,
-    PROXY_MAP, PacketRates, Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, STEER_MAP, STEERS, Steer, TUNNEL_MAP,
-    UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
+    ETH_FLOW_MAP, ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS, EthFlowKey, FLOW_MAP, FLOW_POLICER_MAP,
+    FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP, MacEntry, MacKey,
+    N3_PROGRAM, N6_ENDPOINT_MAP, N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint, N6Tunnel,
+    PACKET_RATE_MAP, POLICER_MAP, PROXY_MAP, PacketRates, Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, STEER_MAP,
+    STEERS, Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -51,6 +51,8 @@ pub struct Ebpf {
     policers: Mutex<HashMap<MapData, u32, [u8; Policer::SIZE]>>,
     packet_rates: Mutex<HashMap<MapData, u32, [u8; PacketRates::SIZE]>>,
     flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], [u8; FlowValue::SIZE]>>,
+    /// Ethernet PDU sessions' downlink QoS flows (ADR 0010).
+    eth_flows: Mutex<HashMap<MapData, [u8; EthFlowKey::SIZE], [u8; FlowValue::SIZE]>>,
     ul_flows: Mutex<HashMap<MapData, [u8; FlowKey::SIZE], [u8; FlowValue::SIZE]>>,
     /// Its config (kept so the program keeps it).
     config: Mutex<Array<MapData, u32>>,
@@ -172,6 +174,7 @@ impl Ebpf {
         let policers = Mutex::new(HashMap::try_from(map(POLICER_MAP)?)?);
         let packet_rates = Mutex::new(HashMap::try_from(map(PACKET_RATE_MAP)?)?);
         let flows = Mutex::new(HashMap::try_from(map(FLOW_MAP)?)?);
+        let eth_flows = Mutex::new(HashMap::try_from(map(ETH_FLOW_MAP)?)?);
         let ul_flows = Mutex::new(HashMap::try_from(map(UL_FLOW_MAP)?)?);
         let mut config: Array<MapData, u32> = Array::try_from(map(CONFIG_MAP)?)?;
         let mtu: u32 = sysfs(n3, "mtu")?.trim().parse().context("N3 interface MTU")?;
@@ -308,6 +311,7 @@ impl Ebpf {
             policers,
             packet_rates,
             flows,
+            eth_flows,
             ul_flows,
             config: Mutex::new(config),
             redirects,
@@ -568,6 +572,16 @@ impl Datapath for Ebpf {
             Some(p) => lock(&self.policers).insert(&ue_ipv4, &p.to_bytes(), 0)?,
             None => {
                 let _ = lock(&self.policers).remove(&ue_ipv4);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_eth_flow(&self, key: EthFlowKey, flow: Option<FlowValue>) -> anyhow::Result<()> {
+        match flow {
+            Some(f) => lock(&self.eth_flows).insert(&key.to_bytes(), &f.to_bytes(), 0)?,
+            None => {
+                let _ = lock(&self.eth_flows).remove(&key.to_bytes());
             }
         }
         Ok(())

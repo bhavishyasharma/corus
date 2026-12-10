@@ -1,6 +1,6 @@
 # ADR 0010: Ethernet and Unstructured PDU sessions
 
-- Status: accepted (steps 1 to 4 built)
+- Status: accepted (steps 1 to 4 built; step 5 in the UPF)
 - Date: 2026-12-09
 
 ## Context
@@ -169,6 +169,21 @@ Build Ethernet first, then Unstructured. Build it in these steps:
      `DL_FLOWS` on that payload.
    - The SMF builds the filters from the PCC rules' `ethFlowDescription`
      (TS 29.512).
+   - Built in the UPF:
+     - `ETH_FLOWS` maps an `EthFlowKey` (session, Ethertype, VLAN ID, the
+       peer's MAC address) to the same `FlowValue` as `DL_FLOWS`. A
+       filter with several source addresses gets one key per address.
+       Of the keys a frame matches, the lowest precedence wins.
+     - XDP looks it up (`eth_flow`, all eight combinations of the three
+       fields or zero) only when the session's downlink rule says it has
+       flows. A frame matching none keeps the rule's default QFI.
+     - Uplink: a session with Ethernet flows accepts any of its QFIs. The
+       UPF does not check uplink frames against the filters.
+     - Refused with Rule creation/modification failure, naming the PDR:
+       destination MAC addresses, MAC address ranges, SDF filters inside
+       an Ethernet Packet Filter, and a filter given by its ID alone. The
+       VLAN ID is the S-TAG's if there is one, else the C-TAG's, since
+       the datapath keys frames by their outer tag.
 6. **Unstructured sessions.**
    - First, add IPv6 to ADR 0009's N6 tunnels: UDP/IPv6 Outer Header
      Creation and Removal.

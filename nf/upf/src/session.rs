@@ -42,9 +42,10 @@ use corus_pfcp::{Ie, Message};
 mod monitoring;
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, FlowKey, FlowPolicerKey,
-    FlowValue, MacKey, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS, ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL,
-    ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
+    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, EthFlowKey, FlowKey,
+    FlowPolicerKey, FlowValue, MacKey, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS, ROUTE_CP,
+    ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, UplinkRule, Usage, be_key,
+    be_key6, be_port, remote_v4,
 };
 use monitoring::Srr;
 
@@ -65,6 +66,8 @@ struct Pdr {
     precedence: u32,
     /// Its SDF filters' flow descriptions; none for the session's own PDRs.
     sdf: Vec<FlowDescription>,
+    /// Its Ethernet Packet Filters (an Ethernet session's QoS flow).
+    eth_filters: Vec<ies::EthernetPacketFilter>,
     qer_ids: Vec<u32>,
     urr_ids: Vec<u32>,
     /// Its Outer Header Removal description (§8.2.64), if any.
@@ -97,6 +100,7 @@ struct Pdi {
     /// The UE's IPv6 /64 prefix (its first address), if any.
     ue_ipv6: Option<std::net::Ipv6Addr>,
     sdf: Vec<FlowDescription>,
+    eth_filters: Vec<ies::EthernetPacketFilter>,
     ethi: bool,
     proxying: u8,
 }
@@ -384,6 +388,8 @@ struct Session {
     flow_keys: HashMap<FlowKey, FlowValue>,
     /// Uplink QoS flow keys installed.
     ul_flow_keys: Vec<FlowKey>,
+    /// An Ethernet session's downlink flow keys (`ETH_FLOWS`).
+    eth_flow_keys: Vec<EthFlowKey>,
     flow_policers: Vec<FlowPolicerKey>,
     /// Rules installed, to remove when they change.
     uplink: Vec<u32>,
@@ -1189,6 +1195,7 @@ impl Sessions {
             marks: (0, 0),
             flow_keys: HashMap::new(),
             ul_flow_keys: Vec::new(),
+            eth_flow_keys: Vec::new(),
             bar: None,
             buffer_until: None,
             report_at: None,
@@ -2417,6 +2424,26 @@ impl Sessions {
             .child(t::APPLICATION_ID)
             .and_then(|a| a.octets())
             .map(|o| String::from_utf8_lossy(o).into_owned());
+        // Ethernet Packet Filters (ADR 0010): by the peer's (source) MAC
+        // address, Ethertype and VLAN ID. MAC ranges, the UE side's MAC
+        // address, IP filters on the payload and bidirectional filters
+        // named by ID alone are not supported.
+        let mut eth_filters = Vec::new();
+        for f in pdi.all(t::ETHERNET_PACKET_FILTER) {
+            let f = ies::EthernetPacketFilter::from_ie(f)?;
+            let by_reference =
+                f.id.is_some() && f.macs.is_empty() && f.ethertype.is_none() && f.c_vid.is_none() && f.s_vid.is_none();
+            let unsupported = !f.sdf.is_empty()
+                || by_reference
+                || f.macs
+                    .iter()
+                    .any(|m| m.destination.is_some() || m.source_upper.is_some() || m.destination_upper.is_some());
+            if unsupported {
+                tracing::warn!(filter = ?f, "Ethernet Packet Filter not supported");
+                return Err(Reject::new(cause::RULE_CREATION_MODIFICATION_FAILURE));
+            }
+            eth_filters.push(f);
+        }
         let ethi = pdi.child(t::ETHERNET_PDU_SESSION_INFORMATION).is_some_and(ies::ethi);
         let proxying = pdi.child(t::PROXYING).map_or(0, ies::read_proxying);
         Ok(Pdi {
@@ -2432,6 +2459,7 @@ impl Sessions {
             ue_ipv4,
             ue_ipv6,
             sdf,
+            eth_filters,
         })
     }
 
@@ -2458,6 +2486,7 @@ impl Sessions {
                 far_id,
                 precedence,
                 sdf: pdi.sdf,
+                eth_filters: pdi.eth_filters,
                 qer_ids: ids(ie, t::QER_ID)?,
                 urr_ids: ids(ie, t::URR_ID)?,
                 outer_header_removal: read_ohr(ie)?,
@@ -2910,7 +2939,12 @@ impl Sessions {
                         ue_ipv4: ue.map_or(0, |a| be_key(a.octets())),
                         action,
                         qfi: session.qfi,
-                        flows: u8::from(src == interface::ACCESS && !session.ul_flow_keys.is_empty()),
+                        // An Ethernet session's QoS flows: its uplink takes
+                        // their QFIs, not only the default flow's.
+                        flows: u8::from(
+                            src == interface::ACCESS
+                                && (!session.ul_flow_keys.is_empty() || !session.eth_flow_keys.is_empty()),
+                        ),
                         toward_ue: u8::from(toward_ue),
                         session: session.index,
                         ethernet: session.ethernet,
@@ -2952,6 +2986,7 @@ impl Sessions {
                             ACTION_DROP
                         },
                         qfi: session.qfi,
+                        flows: u8::from(!session.eth_flow_keys.is_empty()),
                         rqi: session.marks.0,
                         ppi: session.marks.1,
                         tos: far.map_or(0, |f| f.tos),
@@ -3226,8 +3261,9 @@ impl Sessions {
             .filter(|p| p.ue_ipv4.is_some() || p.ue_ipv6.is_some());
         let mut keys: HashMap<FlowKey, FlowValue> = HashMap::new();
         let mut ul_keys: HashMap<FlowKey, FlowValue> = HashMap::new();
+        let mut eth_keys: HashMap<EthFlowKey, FlowValue> = HashMap::new();
         let mut policers: HashMap<FlowPolicerKey, Policer> = HashMap::new();
-        if ue.is_some() {
+        if ue.is_some() || session.ethernet != 0 {
             let index = session.index;
             let pfds = self.pfds.lock().unwrap_or_else(|e| e.into_inner());
             for pdr in session.pdrs.values().filter(|p| is_flow(p)) {
@@ -3286,6 +3322,38 @@ impl Sessions {
                     let e = keys.entry(key).or_insert(value);
                     if pdr.precedence < e.precedence {
                         *e = value;
+                    }
+                }
+                // An Ethernet session's downlink flow: its Ethernet Packet
+                // Filters, a key for each peer MAC address (or any).
+                if !uplink {
+                    let (rqi, ppi) = qer.map_or((0, 0), Qer::marks);
+                    let value = FlowValue {
+                        qfi,
+                        rqi,
+                        ppi,
+                        precedence: pdr.precedence,
+                        ..Default::default()
+                    };
+                    for f in &pdr.eth_filters {
+                        let mut macs: Vec<[u8; 6]> = f.macs.iter().filter_map(|m| m.source).collect();
+                        if macs.is_empty() {
+                            macs.push([0; 6]);
+                        }
+                        for mac in macs {
+                            let key = EthFlowKey {
+                                session: index,
+                                ethertype: f.ethertype.unwrap_or(0),
+                                // The outer tag's, as the frame is looked up.
+                                vlan: f.s_vid.or(f.c_vid).unwrap_or(0),
+                                mac,
+                                _pad: [0; 2],
+                            };
+                            let e = eth_keys.entry(key).or_insert(value);
+                            if pdr.precedence < e.precedence {
+                                *e = value;
+                            }
+                        }
                     }
                 }
                 // The flow's MBR, its gates (a closed one lets nothing
@@ -3354,6 +3422,14 @@ impl Sessions {
                 tracing::warn!(error = %e, "installing a QoS flow failed");
             }
         }
+        for gone in session.eth_flow_keys.iter().filter(|k| !eth_keys.contains_key(k)) {
+            let _ = self.datapath.set_eth_flow(*gone, None);
+        }
+        for (key, value) in &eth_keys {
+            if let Err(e) = self.datapath.set_eth_flow(*key, Some(*value)) {
+                tracing::warn!(error = %e, "installing an Ethernet QoS flow failed");
+            }
+        }
         for gone in session.ul_flow_keys.iter().filter(|k| !ul_keys.contains_key(k)) {
             let _ = self.datapath.set_ul_flow(*gone, None);
         }
@@ -3376,6 +3452,7 @@ impl Sessions {
         }
         session.flow_keys = keys;
         session.ul_flow_keys = ul_keys.into_keys().collect();
+        session.eth_flow_keys = eth_keys.into_keys().collect();
         session.flow_policers = policers.into_keys().collect();
     }
 }
@@ -3394,7 +3471,7 @@ fn cp_function_pdrs(session: &Session) -> Vec<u16> {
 /// Whether a PDR is a QoS flow's (it has SDF filters or an Application
 /// ID), rather than one of the session's own.
 fn is_flow(pdr: &Pdr) -> bool {
-    !pdr.sdf.is_empty() || pdr.application.is_some()
+    !pdr.sdf.is_empty() || pdr.application.is_some() || !pdr.eth_filters.is_empty()
 }
 
 /// The QFI of a PDR's traffic: its flow QER's, or the session's default.
