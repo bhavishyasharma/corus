@@ -188,7 +188,11 @@ AMF) are later items.
   access 1.
   - Userspace adds the two together for PDR and session URRs.
   - It keeps them apart for the URRs named in a MAR's Access Forwarding
-    Action Information, and for PLR counting.
+    Action Information, and for PLR counting. Such a URR measures that
+    access's traffic of the MAR's QFIs: non-3GPP from access 1, 3GPP as
+    the rest.
+  - Counting runs for every MA PDU session with the PMF, as PLR needs
+    it even without such URRs.
 
 ### PMF and steering (userspace)
 
@@ -217,9 +221,10 @@ AMF) are later items.
 - **Module `pmf`** encodes and decodes PMFP, and runs the procedures:
   - It answers ECHO REQUEST on the access it came from, with the same
     length.
-  - It acknowledges ACCESS REPORT and learns the UE's port and address
-    from it. Then it updates availability, and reports to the SMF when
-    an SRR asks.
+  - It learns the UE's address and port for each PMF port from any
+    message the UE sends there; the UPF's own probes go to them.
+  - It acknowledges ACCESS REPORT, updates availability, and reports to
+    the SMF when an SRR asks (RRCA).
   - It takes part in UE-initiated PLR (counting received uplink packets
     with the per-access counters) and in UAD and UAT.
   - With Smallest Delay, or with an RTT threshold, it starts an RTT
@@ -241,17 +246,28 @@ AMF) are later items.
   - the subscription's DnnConfiguration has `atsssAllowed`;
   - ATSSS is configured (vsData `atsss`, off by default).
 - **PFCP for a multi-access session:**
-  - the UL PDR's Source Interface Type is "N3 3GPP Access";
-  - each non-GBR DL PDR gets a MAR, with ATSSS-LL and the configured
-    mode (`atsss-steering-mode`), and a 3GPP Access Forwarding Action
-    Information carrying the configured weight or priority;
+  - the UL PDR on N3 stays as it is: without a Source Interface Type, the
+    UPF takes it as 3GPP access;
+  - the default DL PDR names MAR 1 instead of FAR 2. MAR 1 has ATSSS-LL,
+    the configured mode (`atsss-steering-mode`), and a 3GPP Access
+    Forwarding Action Information on FAR 2: active (Active-Standby), high
+    (Priority-based), weight 100 (Load Balancing). The PCC rules' DL
+    PDRs keep their FARs, so their flows stay on 3GPP access;
   - there is no non-3GPP Access Forwarding Action Information, because
     the UE has no non-3GPP access;
-  - Provide ATSSS Control Information asks for LLI and, if configured,
-    PMFI.
+  - Provide ATSSS Control Information asks for LLI and, if configured
+    (`atsss-pmf`, on by default), PMFI.
+- **A non-3GPP access.** `add_non_3gpp_access` adds UL PDR 6 (Source
+  Interface Type N3 untrusted or trusted non-3GPP access, on its own
+  chosen F-TEID), FAR 6 down the N3IWF's or TNGF's tunnel, and MAR 1's
+  non-3GPP Access Forwarding Action Information: standby, low, or
+  weight 50 with 3GPP access at 50. `remove_non_3gpp_access` undoes it.
+  Nothing in the SMF calls them yet, as no non-3GPP access reaches it;
+  the lab test and the N4 tests do.
 - **After the response.** The SMF keeps the PMF address and ports from
   ATSSS Control Parameters for the NAS side to send later. It answers
-  the AMF with `maAcceptedInd`.
+  the AMF's update with the gNB's setup response with `maAcceptedInd`
+  (`SmContextCreatedData` has no such attribute).
 - **Off by default.** Until the NAS side exists, the PDU Session
   Establishment Accept has no ATSSS container, so a real UE would not
   treat the session as multi-access. That is why ATSSS stays off unless

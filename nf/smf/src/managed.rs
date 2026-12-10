@@ -11,7 +11,8 @@
 //!   DNS servers, Session-AMBR and whether it takes Ethernet or
 //!   Unstructured sessions (ADR 0010) (the NRM has no attributes for them);
 //!   peers' addresses; the usage report period; the 5QIs whose sessions
-//!   get redundant transmission on N3 (ADR 0013).
+//!   get redundant transmission on N3 (ADR 0013); MA PDU sessions
+//!   (`atsss`, `atsss-steering-mode`, `atsss-pmf`: ADR 0014).
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -69,6 +70,9 @@ pub struct VsData {
     pub chf_api_root: Option<String>,
     pub usage_report_period: u32,
     pub redundant_5qis: Vec<u8>,
+    pub atsss: bool,
+    pub atsss_steering_mode: crate::config::SteeringMode,
+    pub atsss_pmf: bool,
 }
 
 impl Default for VsData {
@@ -82,6 +86,9 @@ impl Default for VsData {
             chf_api_root: None,
             usage_report_period: Config::default().usage_report_period,
             redundant_5qis: Vec::new(),
+            atsss: false,
+            atsss_steering_mode: Default::default(),
+            atsss_pmf: true,
         }
     }
 }
@@ -181,6 +188,9 @@ impl Function for Smf {
             chf_api_root: vs.chf_api_root,
             usage_report_period: vs.usage_report_period,
             redundant_5qis: vs.redundant_5qis,
+            atsss: vs.atsss,
+            atsss_steering_mode: vs.atsss_steering_mode,
+            atsss_pmf: vs.atsss_pmf,
         })
     }
 

@@ -16,6 +16,9 @@ pub struct SessionPolicy {
     pub ambr_downlink_kbps: u32,
     pub five_qi: u8,
     pub arp_priority: u8,
+    /// Whether the UE may have an MA PDU session to the DNN (ATSSS,
+    /// `atsssAllowed`); allowed when there is no subscription to ask.
+    pub atsss_allowed: bool,
 }
 
 impl SessionPolicy {
@@ -26,6 +29,7 @@ impl SessionPolicy {
             ambr_downlink_kbps: dnn.ambr_downlink_kbps,
             five_qi: crate::gsm::DEFAULT_5QI,
             arp_priority: 8,
+            atsss_allowed: true,
         }
     }
 
@@ -49,6 +53,7 @@ impl SessionPolicy {
                 .as_u64()
                 .and_then(|v| u8::try_from(v).ok())
                 .unwrap_or(8),
+            atsss_allowed: c["atsssAllowed"].as_bool().unwrap_or(false),
         }
     }
 }

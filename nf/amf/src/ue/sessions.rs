@@ -42,6 +42,8 @@ pub struct N1N2 {
 
 /// Request types (TS 24.501 §9.11.3.47).
 const INITIAL_REQUEST: u8 = 1;
+/// An MA PDU session (ATSSS, TS 24.501 §9.11.2.14).
+const MA_PDU_REQUEST: u8 = 6;
 
 impl Ue {
     /// UL NAS TRANSPORT (TS 24.501 §5.4.5.2): 5GSM to the SMF.
@@ -114,6 +116,10 @@ impl Ue {
         }
         if let Some(pei) = &self.pei {
             data["pei"] = json!(pei);
+        }
+        // The UE asks for an MA PDU session (TS 23.502 §4.22.2.1).
+        if ies.half(iei::REQUEST_TYPE) == Some(MA_PDU_REQUEST) {
+            data["maRequestInd"] = json!(true);
         }
         let url = format!("{smf}/nsmf-pdusession/v1/sm-contexts");
         let parts = [Part::new("n1SmMsg", NAS, n1.clone())];

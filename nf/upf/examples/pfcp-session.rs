@@ -42,6 +42,12 @@
 //! With PFCP_SESSION_REDUNDANT (`<gNB IPv4>:<TEID>`, the gNB's second
 //! tunnel), the session has redundant transmission on N3 (ADR 0013): it
 //! also prints `redundant <TEID>`, the UPF's second uplink TEID.
+//! With PFCP_SESSION_MULTI_ACCESS (`<N3IWF IPv4>:<TEID>`), the session is
+//! an MA PDU session (ATSSS-LL, ADR 0014) with the PMF, in steering mode
+//! PFCP_SESSION_STEERING_MODE (TS 29.244 §8.2.164; 0, Active-Standby, if
+//! not given), its non-3GPP access through that tunnel: it also prints
+//! `non-3gpp <TEID>`, the UPF's uplink TEID for it, and `pmf <3GPP port>
+//! <non-3GPP port>`, the PMF's UDP ports.
 
 use std::time::Duration;
 
@@ -258,8 +264,23 @@ async fn main() -> anyhow::Result<()> {
         }
         Err(_) => None,
     };
+    // PFCP_SESSION_MULTI_ACCESS: the N3IWF's tunnel.
+    let n3iwf = match std::env::var("PFCP_SESSION_MULTI_ACCESS") {
+        Ok(t) => {
+            let (address, t) = t
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("PFCP_SESSION_MULTI_ACCESS {t:?}"))?;
+            Some(session::Tunnel::v4(address.parse()?, teid(t)?))
+        }
+        Err(_) => None,
+    };
+    let mode: u8 = match std::env::var("PFCP_SESSION_STEERING_MODE") {
+        Ok(m) => m.parse()?,
+        Err(_) => 0,
+    };
     let rules = session::Rules {
         redundant: redundant_gnb.is_some(),
+        multi_access: n3iwf.map(|_| session::MultiAccess { mode, pmf: true }),
         qos,
         pdn_type,
         framed_routes,
@@ -288,6 +309,14 @@ async fn main() -> anyhow::Result<()> {
     println!("{:#x}", established.upf_n3.teid);
     if let Some(second) = established.upf_n3_redundant {
         println!("redundant {:#x}", second.teid);
+    }
+    if let Some(n3iwf) = n3iwf {
+        let ue = (ue, None);
+        let non_3gpp = session::add_non_3gpp_access(&n4, seid, dnn, ue, n3iwf, true, mode).await?;
+        println!("non-3gpp {:#x}", non_3gpp.teid);
+        if let Some((_, pmf)) = established.atsss.as_ref().and_then(|a| a.pmf.first()) {
+            println!("pmf {} {}", pmf.port_3gpp, pmf.port_non_3gpp);
+        }
     }
     if let Some((target, forwarding, target_teid, trigger)) = target {
         let relay = session::create_forwarding(&n4, seid, session::Tunnel::v4(target, forwarding)).await?;

@@ -272,6 +272,7 @@ pub async fn serve(
                     n4.send_report(peer, cp_seid, ies).await;
                 }
                 n4.sessions.send_qos_monitoring_packets();
+                n4.sessions.pmf_tick(Instant::now());
                 for ((peer, cp_seid), reports) in n4.sessions.due_session_reports(Instant::now()) {
                     let mut ies = vec![Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_SESR])];
                     ies.extend(reports);
@@ -802,6 +803,7 @@ impl N4 {
             } => self.sessions.qos_monitoring_answer(teid, qfi, &fields, received),
             Event::Learned { session, key, ip } => self.sessions.learned(session, key, ip),
             Event::Flood { network, frame } => self.sessions.flood(network, &frame),
+            Event::Pmf { teid, qfi, packet } => self.sessions.pmf_message(teid, qfi, &packet),
         }
     }
 

@@ -17,6 +17,11 @@
 //!   the uplink PDRs have a second N3 F-TEID the UPF chooses, FAR 1
 //!   eliminates duplicates (EDRT), and once the gNB gives a second tunnel
 //!   FAR 2 duplicates down it (DFRT).
+//! - For an MA PDU session (ATSSS, ADR 0014): PDR 2 names MAR 1 instead of
+//!   FAR 2. MAR 1 steers with ATSSS-LL, FAR 2 its 3GPP access; the UPF
+//!   is asked for ATSSS-LL and, if wanted, the PMF. A non-3GPP access adds
+//!   PDR 6 (uplink, on its own F-TEID) and FAR 6 (down its tunnel), and
+//!   MAR 1 its non-3GPP access ([`add_non_3gpp_access`]).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -81,6 +86,10 @@ pub struct SmContext {
     pub policy: crate::subscription::SessionPolicy,
     /// The traffic the UPF has reported so far.
     pub usage: VolumeMeasurement,
+    /// An MA PDU session (ATSSS, ADR 0014): its steering, and what the UPF
+    /// answered for it (ATSSS-LL, the PMF's addresses).
+    pub multi_access: Option<MultiAccess>,
+    pub atsss: Option<corus_pfcp::atsss::AtsssParameters>,
 }
 
 impl SmContext {
@@ -178,7 +187,7 @@ fn n3_removal() -> Ie {
 }
 
 /// Where the UPF terminates the session.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Established {
     pub upf_seid: u64,
     pub upf_n3: Tunnel,
@@ -186,6 +195,51 @@ pub struct Established {
     pub upf_n3_redundant: Option<Tunnel>,
     /// The F-TEID for packets from the SMF ([`CP_PDR`]), for IPv6.
     pub upf_cp: Option<(Ipv4Addr, u32)>,
+    /// For an MA PDU session: what the UPF answered to Provide ATSSS
+    /// Control Information (ATSSS-LL, and the PMF's addresses).
+    pub atsss: Option<corus_pfcp::atsss::AtsssParameters>,
+}
+
+/// An MA PDU session's steering (ATSSS, ADR 0014).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiAccess {
+    /// The ATSSS-LL steering mode (TS 29.244 §8.2.164).
+    pub mode: u8,
+    /// Whether the UPF runs the PMF for it.
+    pub pmf: bool,
+}
+
+/// The MAR of an MA PDU session's downlink, and the PDR and FAR of its
+/// non-3GPP access.
+pub const MAR_ID: u16 = 1;
+pub const NON_3GPP_PDR: u16 = 6;
+pub const NON_3GPP_FAR: u32 = 6;
+const NON_3GPP_CHOOSE_ID: u8 = 4;
+
+/// MAR 1 with 3GPP access on FAR 2: active (Active-Standby), high
+/// (Priority-based), all the weight until a non-3GPP access comes.
+fn create_mar(mode: u8) -> Ie {
+    use corus_pfcp::atsss as ma;
+    ma::Mar {
+        id: MAR_ID,
+        functionality: ma::functionality::ATSSS_LL,
+        mode,
+        three_gpp: Some(ma::AccessForwarding {
+            far_id: 2,
+            weight: (mode == ma::mode::LOAD_BALANCING).then_some(100),
+            priority: match mode {
+                ma::mode::ACTIVE_STANDBY => Some(ma::priority::ACTIVE),
+                ma::mode::PRIORITY_BASED => Some(ma::priority::HIGH),
+                _ => None,
+            },
+            urr_ids: Vec::new(),
+            rat_type: None,
+        }),
+        non_three_gpp: None,
+        thresholds: None,
+        indicator: 0,
+    }
+    .to_ie()
 }
 
 /// What a session's rules carry beyond its addresses.
@@ -236,6 +290,8 @@ pub struct Rules {
     /// Redundant transmission on N3 (TS 23.501 §5.33.2.2, ADR 0013): a
     /// second N3 F-TEID, and FAR 1 eliminating duplicates.
     pub redundant: bool,
+    /// An MA PDU session (ATSSS, ADR 0014): its downlink steered by MAR 1.
+    pub multi_access: Option<MultiAccess>,
 }
 
 /// The second N3 F-TEID of an uplink PDR, for redundant transmission
@@ -335,7 +391,11 @@ pub async fn establish(
                     )
                     .collect(),
             ),
-            ies::far_id(2),
+            // An MA PDU session's downlink is steered by its MAR.
+            match rules.multi_access {
+                Some(_) => corus_pfcp::atsss::mar_id(MAR_ID),
+                None => ies::far_id(2),
+            },
             ies::urr_id(1),
             ies::qer_id(1),
         ]
@@ -498,6 +558,17 @@ pub async fn establish(
                 ies::far_id(2),
             ],
         ));
+    }
+    if let Some(ma) = rules.multi_access {
+        flows.push(create_mar(ma.mode));
+        flows.push(
+            corus_pfcp::atsss::AtsssControl {
+                atsss_ll: true,
+                pmf: ma.pmf.then(Default::default),
+                ..Default::default()
+            }
+            .to_ie(),
+        );
     }
     if !rules.qos_monitoring.is_empty() {
         let mut srr = vec![ies::srr_id(1)];
@@ -761,7 +832,117 @@ fn established(response: &Message) -> Result<Established, N4Error> {
         upf_cp: created_f_teid(response, u64::from(CP_PDR))
             .ok()
             .and_then(|t| Some((t.ipv4?, t.teid))),
+        atsss: response
+            .ie(t::ATSSS_CONTROL_PARAMETERS)
+            .map(corus_pfcp::atsss::AtsssParameters::from_ie)
+            .transpose()?,
     })
+}
+
+/// A non-3GPP access for an MA PDU session (ATSSS, ADR 0014; an N3IWF's
+/// or a TNGF's tunnel, `untrusted` or not): PDR 6 takes the uplink on an
+/// N3 F-TEID the UPF chooses, FAR 6 sends downlink down `tunnel`, and
+/// MAR 1 steers over it too, as the standby, low-priority or an equal
+/// share. Returns that F-TEID, for the access network.
+pub async fn add_non_3gpp_access(
+    n4: &N4,
+    upf_seid: u64,
+    dnn: &str,
+    ue: UeAddresses,
+    tunnel: Tunnel,
+    untrusted: bool,
+    mode: u8,
+) -> Result<Tunnel, N4Error> {
+    use corus_pfcp::atsss as ma;
+    let mut pdi = vec![
+        ies::source_interface(interface::ACCESS),
+        ies::interface_type(if untrusted {
+            ies::interface_type::N3_UNTRUSTED_NON_3GPP_ACCESS
+        } else {
+            ies::interface_type::N3_TRUSTED_NON_3GPP_ACCESS
+        }),
+        choose_n3(Some(NON_3GPP_CHOOSE_ID)).to_ie(),
+        ies::network_instance(dnn),
+    ];
+    if ue.0.is_some() || ue.1.is_some() {
+        pdi.push(
+            ies::UeIp {
+                ipv4: ue.0,
+                ipv6: ue.1,
+                destination: false,
+            }
+            .to_ie(),
+        );
+    }
+    let pdr = Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(NON_3GPP_PDR),
+            ies::precedence(255),
+            Ie::grouped(t::PDI, pdi),
+            n3_removal(),
+            ies::far_id(1),
+            ies::urr_id(1),
+            ies::qer_id(1),
+        ],
+    );
+    let far = Ie::grouped(
+        t::CREATE_FAR,
+        vec![
+            ies::far_id(NON_3GPP_FAR),
+            ies::apply_action(apply_action::FORW),
+            Ie::grouped(
+                t::FORWARDING_PARAMETERS,
+                vec![
+                    ies::destination_interface(interface::ACCESS),
+                    tunnel.outer_header().to_ie(),
+                ],
+            ),
+        ],
+    );
+    let access = ma::AccessForwarding {
+        far_id: NON_3GPP_FAR,
+        weight: (mode == ma::mode::LOAD_BALANCING).then_some(50),
+        priority: match mode {
+            ma::mode::ACTIVE_STANDBY => Some(ma::priority::STANDBY),
+            ma::mode::PRIORITY_BASED => Some(ma::priority::LOW),
+            _ => None,
+        },
+        urr_ids: Vec::new(),
+        rat_type: None,
+    };
+    let mut changes = vec![access.to_ie(ma::Access::NonThreeGpp)];
+    if mode == ma::mode::LOAD_BALANCING {
+        changes.push(Ie::grouped(
+            t::UPDATE_3GPP_ACCESS_FORWARDING_ACTION_INFORMATION,
+            vec![Ie::new(t::WEIGHT, vec![50])],
+        ));
+    }
+    let response = n4
+        .request(
+            m::SESSION_MODIFICATION_REQUEST,
+            Some(upf_seid),
+            vec![pdr, far, ma::update_mar(MAR_ID, changes)],
+        )
+        .await?;
+    created_f_teid(&response, u64::from(NON_3GPP_PDR))
+}
+
+/// The UE left the MA PDU session's non-3GPP access: its PDR and FAR go,
+/// and MAR 1 steers over 3GPP access alone.
+pub async fn remove_non_3gpp_access(n4: &N4, upf_seid: u64) -> Result<(), N4Error> {
+    use corus_pfcp::atsss as ma;
+    n4.request(
+        m::SESSION_MODIFICATION_REQUEST,
+        Some(upf_seid),
+        vec![
+            ma::update_mar(MAR_ID, vec![ma::remove_access(ma::Access::NonThreeGpp)]),
+            Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(NON_3GPP_PDR)]),
+            Ie::grouped(t::REMOVE_FAR, vec![ies::far_id(NON_3GPP_FAR)]),
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// The F-TEID the UPF chose for a PDR, from its Created PDR.
@@ -1003,5 +1184,21 @@ mod tests {
             .filter(|pdi| pdi.child(t::ETHERNET_PDU_SESSION_INFORMATION).is_some())
             .count();
         assert_eq!(downlink, 1);
+    }
+
+    /// An MA PDU session's MAR: ATSSS-LL in the configured mode, 3GPP
+    /// access on FAR 2 as the active one, until a non-3GPP access comes.
+    #[test]
+    fn multi_access_rule() {
+        use corus_pfcp::atsss as ma;
+        let mar = ma::Mar::from_ie(&create_mar(ma::mode::ACTIVE_STANDBY)).unwrap();
+        assert_eq!(mar.id, MAR_ID);
+        assert_eq!(mar.functionality, ma::functionality::ATSSS_LL);
+        let access = mar.three_gpp.unwrap();
+        assert_eq!(access.far_id, 2);
+        assert_eq!(access.priority, Some(ma::priority::ACTIVE));
+        assert!(mar.non_three_gpp.is_none());
+        let balanced = ma::Mar::from_ie(&create_mar(ma::mode::LOAD_BALANCING)).unwrap();
+        assert_eq!(balanced.three_gpp.unwrap().weight, Some(100));
     }
 }

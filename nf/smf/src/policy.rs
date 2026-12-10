@@ -83,6 +83,7 @@ pub fn decided(decision: &Value, current: SessionPolicy) -> SessionPolicy {
             .as_u64()
             .and_then(|v| u8::try_from(v).ok())
             .unwrap_or(current.arp_priority),
+        atsss_allowed: current.atsss_allowed,
     }
 }
 
@@ -187,6 +188,7 @@ impl Smf {
             ambr_downlink_kbps: 1_000_000,
             five_qi: crate::gsm::DEFAULT_5QI,
             arp_priority: 8,
+            atsss_allowed: true,
         });
         let policy = decided(&decision, fallback);
         tracing::info!(

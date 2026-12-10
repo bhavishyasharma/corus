@@ -50,7 +50,13 @@
 # replies come back to the gNB. Last, redundant transmission on N3 (ADR
 # 0013): a session (UE 10.45.0.13) with two tunnels each way; each echo
 # request goes up both, numbered alike, and reaches the DN host once; each
-# reply comes down both, numbered alike.
+# reply comes down both, numbered alike. Last, ATSSS (ADR 0014): an MA
+# PDU session (UE 10.45.0.14) with an N3IWF (10.200.0.3) as its non-3GPP
+# access, Active-Standby: the PMF answers the UE's echo over 3GPP access,
+# where the downlink goes; once the UE reports 3GPP access gone, the PMF
+# acknowledges and the downlink moves to the N3IWF. And one (UE
+# 10.45.0.15) balancing its downlink: of 40 flows from the DN host, some
+# reach the gNB and some the N3IWF, each whole.
 set -euo pipefail
 LAB=$(cd "$(dirname "$0")" && pwd)
 B=$LAB/out/bin; LOG=$LAB/out/logs; mkdir -p "$LOG"
@@ -72,6 +78,10 @@ NON_IP_TEID=0x14
 FRAMED_TEID=0x15
 REDUNDANT_TEID=0x16
 REDUNDANT2_TEID=0x17
+MA_TEID=0x18
+MA_N3IWF_TEID=0x19
+BALANCED_TEID=0x1a
+BALANCED_N3IWF_TEID=0x1b
 
 cleanup() {
   status=$?
@@ -111,7 +121,8 @@ upf["EP_N6"].append({"id": "lan", "attributes": {
 upf.setdefault("VsDataContainer", []).append({"id": "corus", "attributes": {
     "vsDataType": "corus-upf", "vsDataFormatVersion": "corus-upf/1",
     "vsData": {"n6-forwarding-policies": {"sfc": ["sfc"]},
-               "n6-ethernet-networks": {"lan": ["lan"]}, "n6-interfaces": {"lan": "veth-lan"}}}})
+               "n6-ethernet-networks": {"lan": ["lan"]}, "n6-interfaces": {"lan": "veth-lan"},
+               "pmf-address": "10.46.0.1"}}})
 json.dump(me, sys.stdout, indent=1)
 PY
 cat > "$LOG/upf-datapath.toml" <<CONF
@@ -1267,3 +1278,160 @@ assert numbers == sorted(numbers) and len(set(numbers)) == len(numbers), "DL num
 print("PASS: each echo request forwarded once, each reply down both tunnels numbered alike")
 PY
 echo "PASS: redundant transmission" | tee -a "$RUN/test.out"
+
+# ATSSS (TS 29.244 §5.20, ADR 0014): an MA PDU session, its non-3GPP
+# access through an N3IWF (10.200.0.3), Active-Standby with 3GPP access
+# active. The scripted UE's PMF echo over 3GPP access is answered there,
+# as its pings are; after its ACCESS REPORT (3GPP access gone) over
+# non-3GPP access, acknowledged there, the replies come from the N3IWF's
+# tunnel.
+PFCP_SESSION_BIND=127.0.0.14:0 PFCP_SESSION_MULTI_ACCESS=10.200.0.3:$MA_N3IWF_TEID \
+  "$B/pfcp-session" 127.0.0.2:8805 10.45.0.14 10.200.0.2 $MA_TEID \
+  > "$RUN/pfcp-session-ma.out" 2>&1 &
+for _ in $(seq 150); do grep -q "^pmf" "$RUN/pfcp-session-ma.out" 2>/dev/null && break; sleep 0.1; done
+MA_UL_TEID=$(sed -n 1p "$RUN/pfcp-session-ma.out")
+MA_UL2_TEID=$(sed -n 's/^non-3gpp //p' "$RUN/pfcp-session-ma.out")
+MA_PMF=$(sed -n 's/^pmf //p' "$RUN/pfcp-session-ma.out")
+echo "MA PDU session: uplink TEIDs $MA_UL_TEID $MA_UL2_TEID, PMF ports $MA_PMF"
+[ -n "$MA_PMF" ] || { echo "FAIL: no MA PDU session"; cat "$RUN/pfcp-session-ma.out"; exit 1; }
+cat > "$RUN/atsss.py" <<'PY'
+import socket, struct, sys, time
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack(f"!{len(b)//2}H", b))
+    s = (s & 0xffff) + (s >> 16); s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+def ipv4(src, dst, proto, payload):
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 1, 0, 64, proto, 0,
+                    socket.inet_aton(src), socket.inet_aton(dst))
+    return h[:10] + struct.pack("!H", csum(h)) + h[12:] + payload
+def udp(src, dst, sport, dport, payload):
+    u = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+    pseudo = socket.inet_aton(src) + socket.inet_aton(dst) + struct.pack("!BBH", 0, 17, len(u))
+    u = u[:6] + struct.pack("!H", csum(pseudo + u) or 0xffff) + u[8:]
+    return ipv4(src, dst, 17, u)
+def g_pdu(teid, inner):
+    return struct.pack("!BBHIHBB", 0x34, 0xff, 8 + len(inner), teid, 0, 0, 0x85) + bytes([1, 0x10, 1, 0]) + inner
+def inner_of(data):
+    # A G-PDU's payload, after any extension headers.
+    flags, mtype, length, teid = struct.unpack("!BBHI", data[:8])
+    if mtype != 0xff:
+        return teid, None
+    at, nxt = 8, 0
+    if flags & 0x07:
+        at, nxt = 12, data[11]
+    while nxt:
+        units = data[at]
+        at += 4 * units
+        nxt = data[at - 1]
+    return teid, data[at:]
+def tunnel(address):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((address, 2152))
+    s.settimeout(0.05)
+    return s
+def receive(sock, want, until):
+    # The first payload `want` accepts, else None by `until`.
+    while time.time() < until:
+        try:
+            data, _ = sock.recvfrom(4096)
+        except socket.timeout:
+            continue
+        teid, inner = inner_of(data)
+        if inner is not None and (got := want(teid, inner)) is not None:
+            return got
+    return None
+PY
+ip netns exec ran python3 - "$RUN/atsss.py" $MA_UL_TEID $MA_UL2_TEID $MA_TEID $MA_N3IWF_TEID $MA_PMF \
+  > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import sys
+exec(open(sys.argv[1]).read())
+ul, ul2, dl, dl2 = (int(a, 16) for a in sys.argv[2:6])
+port, port2 = int(sys.argv[6]), int(sys.argv[7])
+UE, PMF = "10.45.0.14", "10.46.0.1"
+gnb, n3iwf = tunnel("10.200.0.2"), tunnel("10.200.0.3")
+def pmf_message(teid, inner, sport, kind):
+    # A PMFP message of type `kind` from PMF port `sport` to the UE.
+    if inner[9] != 17 or inner[12:16] != socket.inet_aton(PMF) or inner[16:20] != socket.inet_aton(UE):
+        return None
+    if struct.unpack("!HH", inner[20:24]) != (sport, 40000) or inner[28] != kind:
+        return None
+    return teid, inner[28:]
+def ping(sock, teid, seq):
+    icmp = struct.pack("!BBHHH", 8, 0, 0, 0xa7a5, seq) + b"atsss"
+    icmp = icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:]
+    sock.sendto(g_pdu(teid, ipv4(UE, "10.201.0.2", 1, icmp)), ("10.200.0.1", 2152))
+def reply(teid, inner):
+    if inner[9] == 1 and inner[20] == 0 and inner[24:28] == struct.pack("!HH", 0xa7a5, seq):
+        return teid
+    return None
+time.sleep(0.5)
+# The PMF's echo (TS 24.193 §6.2.2.2.1): EPTI 0x0001, RI 7.
+gnb.sendto(g_pdu(ul, udp(UE, PMF, 40000, port, bytes([1, 0, 1, 7]))), ("10.200.0.1", 2152))
+answer = receive(gnb, lambda t, i: pmf_message(t, i, port, 2), time.time() + 2)
+assert answer is not None, "no PMF echo response over 3GPP access"
+assert answer[0] == dl and answer[1][:4] == bytes([2, 0, 1, 7]), answer
+print(f"PASS: PMF echo response over 3GPP access, TEID {answer[0]:#x}")
+seq = 1
+for attempt in range(3):
+    ping(gnb, ul, seq)
+    got = receive(gnb, reply, time.time() + 1)
+    if got is not None:
+        break
+assert got == dl, f"no echo reply over 3GPP access: {got}"
+print("PASS: downlink over 3GPP access, the active one")
+# ACCESS REPORT over non-3GPP access: 3GPP access unavailable.
+n3iwf.sendto(g_pdu(ul2, udp(UE, PMF, 40000, port2, bytes([3, 0, 2, 0x02]))), ("10.200.0.1", 2152))
+ack = receive(n3iwf, lambda t, i: pmf_message(t, i, port2, 4), time.time() + 2)
+assert ack is not None, "no ACK of the ACCESS REPORT over non-3GPP access"
+assert ack[0] == dl2 and ack[1][:3] == bytes([4, 0, 2]), ack
+print(f"PASS: ACCESS REPORT acknowledged over non-3GPP access, TEID {ack[0]:#x}")
+seq = 2
+for attempt in range(3):
+    ping(n3iwf, ul2, seq)
+    got = receive(n3iwf, reply, time.time() + 1)
+    if got is not None:
+        break
+assert got == dl2, f"no echo reply over non-3GPP access: {got}"
+print("PASS: downlink moved to the N3IWF, the standby access, with 3GPP access gone")
+PY
+echo "PASS: ATSSS Active-Standby" | tee -a "$RUN/test.out"
+
+# Load Balancing (steering mode 2): 50% each way. Each of 40 UDP flows from
+# the DN host goes one way, all of its packets alike.
+PFCP_SESSION_BIND=127.0.0.15:0 PFCP_SESSION_MULTI_ACCESS=10.200.0.3:$BALANCED_N3IWF_TEID PFCP_SESSION_STEERING_MODE=2 \
+  "$B/pfcp-session" 127.0.0.2:8805 10.45.0.15 10.200.0.2 $BALANCED_TEID \
+  > "$RUN/pfcp-session-balanced.out" 2>&1 &
+for _ in $(seq 150); do grep -q "^pmf" "$RUN/pfcp-session-balanced.out" 2>/dev/null && break; sleep 0.1; done
+grep -q "^pmf" "$RUN/pfcp-session-balanced.out" || { echo "FAIL: no balanced MA PDU session"; cat "$RUN/pfcp-session-balanced.out"; exit 1; }
+ip netns exec ran python3 - "$RUN/atsss.py" $BALANCED_TEID $BALANCED_N3IWF_TEID \
+  > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import subprocess, sys
+exec(open(sys.argv[1]).read())
+dl, dl2 = (int(a, 16) for a in sys.argv[2:4])
+gnb, n3iwf = tunnel("10.200.0.2"), tunnel("10.200.0.3")
+code = ("import socket, time\n"
+        "for _ in range(2):\n"
+        "    for port in range(21000, 21040):\n"
+        "        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('10.201.0.2', port))\n"
+        "        s.sendto(b'balanced', ('10.45.0.15', 7000)); s.close()\n"
+        "    time.sleep(0.3)\n")
+time.sleep(0.5)
+subprocess.run(["ip", "netns", "exec", "dn", "python3", "-c", code], check=True)
+def flow(teid, inner):
+    if inner[9] == 17 and inner[16:20] == socket.inet_aton("10.45.0.15"):
+        return teid, struct.unpack("!H", inner[20:22])[0]
+    return None
+ways = {}
+for sock in (gnb, n3iwf):
+    while (got := receive(sock, flow, time.time() + 0.3)) is not None:
+        ways.setdefault(got[1], set()).add(got[0])
+by_3gpp = sorted(p for p, t in ways.items() if t == {dl})
+by_non_3gpp = sorted(p for p, t in ways.items() if t == {dl2})
+print(f"flows over 3GPP access: {len(by_3gpp)}, over non-3GPP access: {len(by_non_3gpp)}, of {len(ways)}")
+assert len(ways) >= 35, "flows lost"
+assert all(len(t) == 1 for t in ways.values()), "a flow split between the accesses"
+assert len(by_3gpp) >= 5 and len(by_non_3gpp) >= 5, "not balanced"
+print("PASS: downlink flows balanced between the accesses, each flow one way")
+PY
+echo "PASS: ATSSS Load Balancing" | tee -a "$RUN/test.out"

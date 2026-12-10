@@ -237,7 +237,20 @@ async fn create(
         policy_at_ue: policy,
         qos: qos.clone(),
         usage: Default::default(),
+        // An MA PDU session, if the UE asked, the SMF does ATSSS and the
+        // subscription allows (TS 23.502 §4.22.2.1); else a single-access
+        // one.
+        multi_access: (data.ma_request_ind == Some(true) && smf.config.atsss && policy.atsss_allowed).then(|| {
+            session::MultiAccess {
+                mode: smf.config.atsss_steering_mode.value(),
+                pmf: smf.config.atsss_pmf,
+            }
+        }),
+        atsss: None,
     };
+    if data.ma_request_ind == Some(true) && context.multi_access.is_none() {
+        tracing::info!(%supi, psi, "MA PDU session not allowed: a single-access one instead");
+    }
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut volume_quota = None;
     if let Some((charging, grant)) = smf.open_charging(&context).await {
@@ -282,6 +295,7 @@ async fn create(
             ethernet_inactivity: dnn.config.ethernet_inactivity,
             smf_tunnel: ue_ipv6.filter(|_| !unstructured).and(smf.gtpu_tunnel(local_seid)),
             redundant: smf.config.redundant_5qis.contains(&policy.five_qi),
+            multi_access: context.multi_access,
             n6_tunnel: dnn
                 .config
                 .unstructured_server
@@ -312,6 +326,7 @@ async fn create(
     context.upf_n3 = established.upf_n3;
     context.upf_n3_redundant = established.upf_n3_redundant;
     context.upf_cp = established.upf_cp;
+    context.atsss = established.atsss.clone();
     smf.contexts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -468,7 +483,13 @@ async fn update(
                 // A policy change made while the user plane was down.
                 let smf2 = smf.clone();
                 tokio::spawn(async move { smf2.tell_ue(&reference, false).await });
-                return Ok(Multipart::new(json!({ "upCnxState": "ACTIVATED" }), vec![]).into_response());
+                let mut body = json!({ "upCnxState": "ACTIVATED" });
+                // The network accepted the MA PDU session (TS 29.502
+                // §6.1.6.2.3).
+                if context.multi_access.is_some() {
+                    body["maAcceptedInd"] = json!(true);
+                }
+                return Ok(Multipart::new(body, vec![]).into_response());
             }
             info_type::PDU_RES_SETUP_FAIL => {
                 tracing::warn!(supi = %context.supi, "the gNB could not set up the PDU session");

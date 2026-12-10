@@ -19,13 +19,15 @@
 //! - A G-PDU whose UL PDU session container has the QMP flag (the XDP
 //!   program passes these up): the gNB's QoS monitoring fields, as an
 //!   [`Event`], and its T-PDU, if any, as above.
+//! - A G-PDU on an MA PDU session's uplink tunnel carrying UDP to the PMF
+//!   (ATSSS, ADR 0014): its packet, as an [`Event`].
 
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use corus_gtpu::Signalling;
-use corus_upf_common::{ACTION_FORWARD, DownlinkRule, GTPU_PORT, UplinkRule, be_key};
+use corus_upf_common::{ACCESS_MULTI, ACTION_FORWARD, DownlinkRule, GTPU_PORT, UplinkRule, be_key};
 
 use crate::datapath::Event;
 
@@ -54,6 +56,10 @@ pub enum Received {
     Nothing,
 }
 
+/// The PMF's addresses (ATSSS, ADR 0014), shared with the datapath that
+/// sets them.
+pub type PmfAddresses = Arc<Mutex<(Option<Ipv4Addr>, Option<Ipv6Addr>)>>;
+
 /// The userspace side of N3 GTP-U.
 #[derive(Debug)]
 pub struct N3 {
@@ -62,6 +68,7 @@ pub struct N3 {
     address: IpAddr,
     /// Error Indications sent in the current second, and when it began.
     window: Mutex<(Instant, u32)>,
+    pmf: PmfAddresses,
 }
 
 impl N3 {
@@ -69,6 +76,25 @@ impl N3 {
         N3 {
             address: address.into(),
             window: Mutex::new((Instant::now(), 0)),
+            pmf: PmfAddresses::default(),
+        }
+    }
+
+    /// The PMF's addresses: an MA PDU session's UDP to them is the PMF's.
+    pub fn with_pmf(mut self, pmf: PmfAddresses) -> Self {
+        self.pmf = pmf;
+        self
+    }
+
+    /// Whether IP packet `ip` is UDP to the PMF.
+    fn to_pmf(&self, ip: &[u8]) -> bool {
+        let Some(d) = crate::pmf::Datagram::parse(ip) else {
+            return false;
+        };
+        let (v4, v6) = *self.pmf.lock().unwrap_or_else(|e| e.into_inner());
+        match d.destination {
+            IpAddr::V4(a) => v4 == Some(a),
+            IpAddr::V6(a) => v6 == Some(a),
         }
     }
 
@@ -125,6 +151,13 @@ impl N3 {
             }
             let key = be_key(pdu.teid.to_be_bytes());
             if let Some(rule) = uplink(key) {
+                if rule.access & ACCESS_MULTI != 0 && self.to_pmf(pdu.payload) {
+                    return Received::Event(Event::Pmf {
+                        teid: pdu.teid,
+                        qfi: pdu.qfi.unwrap_or(rule.qfi),
+                        packet: pdu.payload.to_vec(),
+                    });
+                }
                 if rule.action != ACTION_FORWARD {
                     // A tunnel that drops, or relays (handled below).
                     if relay(key).is_none() {

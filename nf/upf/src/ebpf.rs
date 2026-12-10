@@ -106,6 +106,8 @@ pub struct Ebpf {
     /// and their non-3GPP access's tunnel.
     steering: Mutex<HashMap<MapData, u64, u32>>,
     access_rules: Arc<Mutex<HashMap<MapData, u64, [u8; DownlinkRule::SIZE]>>>,
+    /// The PMF's addresses, for the N3 side.
+    pmf: crate::n3::PmfAddresses,
 }
 
 impl std::fmt::Debug for Ebpf {
@@ -289,6 +291,7 @@ impl Ebpf {
             unresolved.clone(),
         );
         let relays = Arc::new(Mutex::new(StdHashMap::new()));
+        let pmf = crate::n3::PmfAddresses::default();
         // GTP-U from the SMF (CP to UP data forwarding, as its IPv6 Router
         // Advertisements) comes to the N4 address.
         let n4 = n4_address
@@ -304,7 +307,7 @@ impl Ebpf {
             spawn_n3(
                 n4,
                 (gtpu.try_clone().context("cloning the GTP-U socket")?, relay6()?),
-                N3::new(n3_address),
+                N3::new(n3_address).with_pmf(pmf.clone()),
                 relays.clone(),
                 uplink.clone(),
                 None,
@@ -315,7 +318,7 @@ impl Ebpf {
             spawn_n3(
                 socket.try_clone()?,
                 (gtpu.try_clone().context("cloning the GTP-U socket")?, relay6()?),
-                N3::new(a),
+                N3::new(a).with_pmf(pmf.clone()),
                 relays.clone(),
                 uplink.clone(),
                 None,
@@ -329,7 +332,7 @@ impl Ebpf {
         spawn_n3(
             gtpu.try_clone().context("cloning the GTP-U socket")?,
             (gtpu.try_clone().context("cloning the GTP-U socket")?, relay6()?),
-            N3::new(n3_address),
+            N3::new(n3_address).with_pmf(pmf.clone()),
             relays.clone(),
             uplink.clone(),
             raw,
@@ -371,6 +374,7 @@ impl Ebpf {
             eliminate,
             steering,
             access_rules,
+            pmf,
         })
     }
 }
@@ -856,6 +860,7 @@ impl Datapath for Ebpf {
     }
 
     fn set_pmf(&self, ipv4: Option<Ipv4Addr>, ipv6: Option<std::net::Ipv6Addr>) -> anyhow::Result<()> {
+        *lock(&self.pmf) = (ipv4, ipv6);
         let mut config = lock(&self.config);
         config.set(CONFIG_PMF_ADDRESS, &ipv4.map_or(0, |a| be_key(a.octets())), 0)?;
         let words = ipv6.map_or([0; 16], |a| a.octets());

@@ -12,8 +12,9 @@ use corus_pfcp::atsss::{
 };
 use corus_pfcp::ies::{self, FTeid, OuterHeaderCreation, apply_action, cause, interface};
 use corus_pfcp::types::{ie as t, message as m};
-use corus_pfcp::{Ie, Message};
+use corus_pfcp::{Ie, Message as Message_};
 use corus_upf::config::{Config, PmfConfig};
+use corus_upf::pmf::Message;
 use corus_upf_common::{ACCESS_MULTI, ACCESS_NON_3GPP, ACTION_DROP, be_key};
 
 const UE: Ipv4Addr = Ipv4Addr::new(10, 45, 0, 7);
@@ -152,7 +153,7 @@ async fn multi_access_upf() -> (std::sync::Arc<corus_upf::datapath::Memory>, std
 }
 
 /// The chosen F-TEID of each Created PDR, by PDR ID.
-fn created_teids(response: &Message) -> Vec<(u16, u32)> {
+fn created_teids(response: &Message_) -> Vec<(u16, u32)> {
     response
         .all(t::CREATED_PDR)
         .map(|c| {
@@ -365,4 +366,327 @@ async fn no_pmf_without_an_address() {
             .all(|r| r.access & ACCESS_MULTI == 0)
     );
     assert_eq!(steering(&memory).map(|s| s.0), Some(100));
+}
+
+/// A PMF message from the UE's port 40000 to the PMF's `port`.
+fn from_ue(port: u16, message: &Message) -> Vec<u8> {
+    corus_upf::pmf::Datagram {
+        source: UE.into(),
+        destination: PMF.into(),
+        source_port: 40000,
+        destination_port: port,
+        payload: message.encode(),
+    }
+    .to_ip()
+    .unwrap()
+}
+
+/// The PMF messages the UPF sent the UE so far, from which port, and down
+/// which tunnel (TEID).
+fn to_ue(memory: &corus_upf::datapath::Memory) -> Vec<(u32, u16, Message)> {
+    memory
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(rule, ip)| {
+            let d = corus_upf::pmf::Datagram::parse(ip)?;
+            assert_eq!(
+                (d.source, d.destination, d.destination_port),
+                (PMF.into(), UE.into(), 40000)
+            );
+            Some((
+                u32::from_be_bytes(rule.teid.to_ne_bytes()),
+                d.source_port,
+                Message::decode(&d.payload)?,
+            ))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn pmf_procedures() {
+    let (memory, sessions, addr) = upf_with_config(Config {
+        pmf: PmfConfig {
+            address: Some(PMF),
+            address6: None,
+            ports: (30000, 30003),
+        },
+        ..Default::default()
+    })
+    .await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let mut rules = multi_access_rules();
+    // Report access availability (RRCA).
+    rules.push(Ie::grouped(
+        t::CREATE_SRR,
+        vec![ies::srr_id(1), ma::access_availability_control()],
+    ));
+    let response = smf.establish_with(0x66, rules).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&response);
+    let teids = created_teids(&response);
+    let teid = |pdr| teids.iter().find(|(p, _)| *p == pdr).unwrap().1;
+    let (gnb, n3iwf) = (0x31, 0x33);
+
+    // The UE reports 3GPP access unavailable, over non-3GPP access: the
+    // acknowledgement comes back down that access, the downlink moves
+    // there, and the SMF hears of it.
+    memory.pmf_g_pdu(
+        teid(3),
+        1,
+        &from_ue(
+            30001,
+            &Message::AccessReport {
+                epti: 1,
+                three_gpp: false,
+                non_three_gpp: true,
+            },
+        ),
+    );
+    assert!(until(|| !to_ue(&memory).is_empty()).await);
+    assert_eq!(to_ue(&memory), [(n3iwf, 30001, Message::Acknowledgement { epti: 1 })]);
+    assert_eq!(steering(&memory).map(|s| s.0), Some(0));
+    let report = loop {
+        let r = smf.recv(WAIT).await.expect("a Session Report Request");
+        if r.message_type() == m::SESSION_REPORT_REQUEST {
+            break r;
+        }
+    };
+    smf.send(&Message_::new(
+        m::SESSION_REPORT_RESPONSE,
+        Some(0),
+        report.header.sequence_number,
+        vec![ies::cause(cause::REQUEST_ACCEPTED)],
+    ))
+    .await;
+    let availability = report
+        .ie(t::SESSION_REPORT)
+        .and_then(|s| s.child(t::ACCESS_AVAILABILITY_REPORT))
+        .and_then(|a| a.child(t::ACCESS_AVAILABILITY_INFORMATION))
+        .map(|i| ma::read_access_availability(i).unwrap());
+    assert_eq!(availability, Some((Access::ThreeGpp, false)));
+
+    // An echo request over 3GPP access: answered down it, as long.
+    memory.pmf_g_pdu(
+        teid(2),
+        1,
+        &from_ue(
+            30000,
+            &Message::EchoRequest {
+                epti: 2,
+                ri: 1,
+                length: 24,
+            },
+        ),
+    );
+    assert!(until(|| to_ue(&memory).len() == 2).await);
+    assert_eq!(
+        to_ue(&memory)[1],
+        (
+            gnb,
+            30000,
+            Message::EchoResponse {
+                epti: 2,
+                ri: 1,
+                length: 24
+            }
+        )
+    );
+
+    // UE-initiated PLR over non-3GPP access: the UPF counts the uplink
+    // packets from the count request to the report request.
+    let rule = memory.uplink.lock().unwrap()[&be_key(teid(3).to_be_bytes())];
+    let key = corus_upf_common::FlowPolicerKey {
+        session: rule.session,
+        qfi: rule.qfi,
+        access: ACCESS_NON_3GPP,
+        _pad: [0; 2],
+    };
+    let set_uplink = |packets| {
+        memory
+            .usage
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .expect("counted per access")
+            .uplink_packets = packets;
+    };
+    set_uplink(10);
+    memory.pmf_g_pdu(
+        teid(3),
+        rule.qfi,
+        &from_ue(30001, &Message::PlrCountRequest { epti: 3 }),
+    );
+    assert!(until(|| to_ue(&memory).len() == 3).await);
+    set_uplink(17);
+    memory.pmf_g_pdu(
+        teid(3),
+        rule.qfi,
+        &from_ue(
+            30001,
+            &Message::PlrReportRequest {
+                epti: 4,
+                restart: false,
+            },
+        ),
+    );
+    assert!(until(|| to_ue(&memory).len() == 4).await);
+    assert_eq!(
+        to_ue(&memory)[2..],
+        [
+            (n3iwf, 30001, Message::PlrCountResponse { epti: 3 }),
+            (
+                n3iwf,
+                30001,
+                Message::PlrReportResponse {
+                    epti: 4,
+                    count: 7,
+                    restart: false
+                }
+            ),
+        ]
+    );
+
+    // UE assistance: with both accesses back, Load Balancing with UEAI
+    // takes the UE's split until it ends it.
+    memory.pmf_g_pdu(
+        teid(3),
+        1,
+        &from_ue(
+            30001,
+            &Message::AccessReport {
+                epti: 5,
+                three_gpp: true,
+                non_three_gpp: true,
+            },
+        ),
+    );
+    let update = ma::update_mar(
+        1,
+        vec![
+            Ie::new(t::STEERING_MODE, vec![ma::mode::LOAD_BALANCING]),
+            Ie::new(t::STEERING_MODE_INDICATOR, vec![ma::indicator::UEAI]),
+        ],
+    );
+    let response = smf.modify(seid, vec![update]).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert_eq!(steering(&memory).map(|s| s.0), Some(50));
+    memory.pmf_g_pdu(
+        teid(2),
+        1,
+        &from_ue(30000, &Message::UadProvisioning { epti: 6, three_gpp: 30 }),
+    );
+    assert!(until(|| steering(&memory).map(|s| s.0) == Some(30)).await);
+    memory.pmf_g_pdu(teid(2), 1, &from_ue(30000, &Message::UatCommand { epti: 7 }));
+    assert!(until(|| steering(&memory).map(|s| s.0) == Some(50)).await);
+    let sent = to_ue(&memory);
+    assert!(sent.contains(&(gnb, 30000, Message::UadProvisioningComplete { epti: 6 })));
+    assert!(sent.contains(&(gnb, 30000, Message::UatComplete { epti: 7 })));
+    drop(sessions);
+}
+
+#[tokio::test]
+async fn smallest_delay_from_the_upfs_rtt_measurements() {
+    let (memory, addr) = multi_access_upf().await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let mut rules = multi_access_rules();
+    rules.retain(|r| r.ty != t::CREATE_MAR);
+    rules.push(
+        Mar {
+            mode: ma::mode::SMALLEST_DELAY,
+            ..active_standby()
+        }
+        .to_ie(),
+    );
+    let response = smf.establish_with(0x67, rules).await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    let teids = created_teids(&response);
+    let teid = |pdr| teids.iter().find(|(p, _)| *p == pdr).unwrap().1;
+    // Until both are measured, 3GPP access.
+    assert_eq!(steering(&memory).map(|s| s.0), Some(100));
+    // The UE's messages over each access tell the UPF where it is.
+    for (pdr, port) in [(2, 30000), (3, 30001)] {
+        let report = Message::AccessReport {
+            epti: 1,
+            three_gpp: true,
+            non_three_gpp: true,
+        };
+        memory.pmf_g_pdu(teid(pdr), 0, &from_ue(port, &report));
+    }
+    // The UPF's echoes on each access: non-3GPP access answers at once,
+    // 3GPP access 300 ms later.
+    let echoes = |port| {
+        to_ue(&memory)
+            .into_iter()
+            .filter(move |(_, p, m)| *p == port && matches!(m, Message::EchoRequest { .. }))
+            .collect::<Vec<_>>()
+    };
+    assert!(until(|| echoes(30000).len() == 3 && echoes(30001).len() == 3).await);
+    let answer = |port: u16, pdr: u16| {
+        for (_, _, m) in echoes(port) {
+            let Message::EchoRequest { epti, ri, length } = m else {
+                unreachable!()
+            };
+            assert!(epti >= corus_upf::pmf::UPF_EPTI);
+            memory.pmf_g_pdu(
+                teid(pdr),
+                0,
+                &from_ue(port, &Message::EchoResponse { epti, ri, length }),
+            );
+        }
+    };
+    answer(30001, 3);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    answer(30000, 2);
+    assert!(until(|| steering(&memory).map(|s| s.0) == Some(0)).await);
+}
+
+/// The SMF's MA PDU session (ADR 0014): MAR 1 with 3GPP access, then the
+/// N3IWF's tunnel as the standby non-3GPP access, then without it again.
+#[tokio::test]
+async fn smf_multi_access_session() {
+    use corus_smf::session;
+    let (memory, addr) = multi_access_upf().await;
+    let n4 = corus_smf::n4::N4::start("127.0.0.1:0".parse().unwrap(), addr)
+        .await
+        .unwrap();
+    assert!(
+        n4.wait_associated(std::time::Duration::from_secs(5)).await,
+        "association"
+    );
+    let rules = session::Rules {
+        multi_access: Some(session::MultiAccess {
+            mode: ma::mode::ACTIVE_STANDBY,
+            pmf: true,
+        }),
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 1, Some(UE), "internet", rules).await.unwrap();
+    let atsss = established.atsss.unwrap();
+    assert!(atsss.atsss_ll);
+    assert_eq!(atsss.pmf.first().and_then(|p| p.1.ipv4), Some(PMF));
+    let seid = established.upf_seid;
+    session::forward_downlink(&n4, seid, session::Tunnel::v4(Ipv4Addr::new(10, 200, 0, 2), 0x77), None)
+        .await
+        .unwrap();
+    // 3GPP access alone: all of it there.
+    assert_eq!(steering(&memory).map(|s| s.0), Some(100));
+    let n3iwf = session::Tunnel::v4(N3IWF, 0x99);
+    let non_3gpp = session::add_non_3gpp_access(&n4, seid, "internet", (Some(UE), None), n3iwf, true, 0)
+        .await
+        .unwrap();
+    assert_ne!(non_3gpp.teid, established.upf_n3.teid);
+    let key = be_key(non_3gpp.teid.to_be_bytes());
+    let rule = memory.uplink.lock().unwrap()[&key];
+    assert_eq!(
+        rule.access & (ACCESS_NON_3GPP | ACCESS_MULTI),
+        ACCESS_NON_3GPP | ACCESS_MULTI
+    );
+    // 3GPP active, the N3IWF's tunnel standing by.
+    assert_eq!(steering(&memory).map(|s| (s.0, s.1)), Some((100, 0x99_u32.to_be())));
+    session::remove_non_3gpp_access(&n4, seid).await.unwrap();
+    assert!(!memory.uplink.lock().unwrap().contains_key(&key));
 }

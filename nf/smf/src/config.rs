@@ -37,6 +37,37 @@ pub struct Config {
     /// 23.501 §5.33.2.2, ADR 0013): two tunnels between the gNB and the
     /// UPF, each packet sent down both.
     pub redundant_5qis: Vec<u8>,
+    /// MA PDU sessions (ATSSS, ADR 0014): the UPF steers their downlink
+    /// with ATSSS-LL in this mode, and runs the PMF if `atsss-pmf`. Off by
+    /// default: until the SMF sends the UE ATSSS rules, a real UE would
+    /// not use the session as multi-access.
+    pub atsss: bool,
+    pub atsss_steering_mode: SteeringMode,
+    pub atsss_pmf: bool,
+}
+
+/// An ATSSS-LL steering mode (TS 24.193 §5.3.1, TS 29.244 §8.2.164).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SteeringMode {
+    #[default]
+    ActiveStandby,
+    SmallestDelay,
+    LoadBalancing,
+    PriorityBased,
+}
+
+impl SteeringMode {
+    /// Its Steering Mode value (TS 29.244 §8.2.164).
+    pub fn value(self) -> u8 {
+        use corus_pfcp::atsss::mode;
+        match self {
+            SteeringMode::ActiveStandby => mode::ACTIVE_STANDBY,
+            SteeringMode::SmallestDelay => mode::SMALLEST_DELAY,
+            SteeringMode::LoadBalancing => mode::LOAD_BALANCING,
+            SteeringMode::PriorityBased => mode::PRIORITY_BASED,
+        }
+    }
 }
 
 impl Default for Config {
@@ -53,6 +84,9 @@ impl Default for Config {
             chf_api_root: None,
             usage_report_period: 60,
             redundant_5qis: Vec::new(),
+            atsss: false,
+            atsss_steering_mode: SteeringMode::default(),
+            atsss_pmf: true,
         }
     }
 }

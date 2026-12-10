@@ -43,6 +43,9 @@ pub enum Event {
     /// A group-addressed frame on Ethernet data network `network` (by
     /// index, from 1), for each of its sessions.
     Flood { network: u32, frame: Vec<u8> },
+    /// A PMF message from an MA PDU session's UE (ATSSS, ADR 0014): the IP
+    /// packet that came up uplink tunnel `teid` on QoS flow `qfi`.
+    Pmf { teid: u32, qfi: u8, packet: Vec<u8> },
 }
 
 /// Forwarding rules, keyed as the eBPF maps key them (see corus-upf-common).
@@ -398,6 +401,17 @@ impl Memory {
         let _ = self.events_tx.send(Event::Flood {
             network,
             frame: frame.to_vec(),
+        });
+    }
+
+    /// What the XDP program and the N3 side do with a G-PDU on an MA PDU
+    /// session's uplink tunnel `teid` carrying a PMF message: hand it to
+    /// the N4 side. For tests.
+    pub fn pmf_g_pdu(&self, teid: u32, qfi: u8, packet: &[u8]) {
+        let _ = self.events_tx.send(Event::Pmf {
+            teid,
+            qfi,
+            packet: packet.to_vec(),
         });
     }
 

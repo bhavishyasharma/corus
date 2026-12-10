@@ -1971,9 +1971,10 @@ impl Sessions {
         // (TS 29.244 §5.2.2.3.1).
         // A URR measures from its creation.
         let counts = self.counts(session);
+        let non_3gpp = self.non_3gpp_counts(session);
         for ie in request.all(t::CREATE_URR) {
             let (id, mut urr) = parse_urr(ie)?;
-            let counted = measured(session, &counts, id);
+            let counted = measured(session, &counts, &non_3gpp, id);
             urr.reported = counted;
             urr.quota_base = counted;
             urr.last_counted = counted;
@@ -1981,7 +1982,7 @@ impl Sessions {
         }
         for ie in request.all(t::UPDATE_URR) {
             let id = rule_id(ie, t::URR_ID)?;
-            let counted = measured(session, &counts, id);
+            let counted = measured(session, &counts, &non_3gpp, id);
             let urr = session.urrs.get_mut(&id).ok_or(Reject::failed(RULE_URR, id))?;
             update_urr(urr, ie, counted)?;
         }
@@ -2363,7 +2364,8 @@ impl Sessions {
     /// flows.
     fn track_usage(&self, session: &mut Session) {
         let wanted: Vec<FlowPolicerKey> = match session.index {
-            index if !session.urrs.is_empty() || !session.srrs.is_empty() => {
+            // PMF measurements count packets too (ADR 0014).
+            index if !session.urrs.is_empty() || !session.srrs.is_empty() || !session.atsss.pmf_ports.is_empty() => {
                 let mut qfis: Vec<u8> = session.pdrs.values().map(|p| pdr_qfi(session, p)).collect();
                 qfis.push(session.qfi);
                 qfis.extend(session.srrs.values().flat_map(Srr::qfis));
@@ -2427,10 +2429,11 @@ impl Sessions {
         mut due: impl FnMut(u32, &Urr) -> Option<u32>,
     ) -> Vec<Ie> {
         let counts = self.counts(session);
+        let non_3gpp = self.non_3gpp_counts(session);
         let counted: HashMap<u32, Usage> = session
             .urrs
             .keys()
-            .map(|id| (*id, measured(session, &counts, *id)))
+            .map(|id| (*id, measured(session, &counts, &non_3gpp, *id)))
             .collect();
         // The application a URR's PDRs detect, for start and stop reports.
         let applications: HashMap<u32, String> = session
@@ -2533,6 +2536,16 @@ impl Sessions {
         out
     }
 
+    /// An MA PDU session's counts over non-3GPP access, by QFI (ADR 0014).
+    fn non_3gpp_counts(&self, session: &Session) -> HashMap<u8, Usage> {
+        session
+            .usage_keys
+            .iter()
+            .filter(|k| k.access == ACCESS_NON_3GPP)
+            .filter_map(|k| Some((k.qfi, self.datapath.usage(*k)?)))
+            .collect()
+    }
+
     /// Start measuring the flows of new QoS monitoring from the counts as
     /// they are now, once the datapath counts them, so that traffic right
     /// after the SRR is created is not missed.
@@ -2624,10 +2637,11 @@ impl Sessions {
             self.age_macs(session, now);
             let macs_changed = !session.macs_detected.is_empty() || !session.macs_removed.is_empty();
             let counts = self.counts(session);
+            let non_3gpp = self.non_3gpp_counts(session);
             let counted: HashMap<u32, Usage> = session
                 .urrs
                 .keys()
-                .map(|id| (*id, measured(session, &counts, *id)))
+                .map(|id| (*id, measured(session, &counts, &non_3gpp, *id)))
                 .collect();
             let mut used_up = false;
             for (id, urr) in session.urrs.iter_mut() {
@@ -4199,7 +4213,42 @@ fn pdr_qfi(session: &Session, pdr: &Pdr) -> u8 {
 /// the traffic of the PDRs that list it, by their QoS flow and direction
 /// (uplink from Access, downlink from the core); all of the session's if
 /// none does.
-fn measured(session: &Session, counts: &HashMap<u8, Usage>, id: u32) -> Usage {
+///
+/// A URR in a MAR's Access Forwarding Action Information (ATSSS, ADR 0014)
+/// measures the traffic of the MAR's QoS flows over that access: from
+/// `non_3gpp`, the counts over non-3GPP access, and the rest of `counts`.
+fn measured(session: &Session, counts: &HashMap<u8, Usage>, non_3gpp: &HashMap<u8, Usage>, id: u32) -> Usage {
+    for mar in session.atsss.mars.values() {
+        for access in [Access::ThreeGpp, Access::NonThreeGpp] {
+            if !MultiAccess::forwarding(mar, access).is_some_and(|f| f.urr_ids.contains(&id)) {
+                continue;
+            }
+            let mut qfis: Vec<u8> = session
+                .pdrs
+                .values()
+                .filter(|p| p.mar_id == Some(mar.id))
+                .map(|p| pdr_qfi(session, p))
+                .collect();
+            qfis.sort_unstable();
+            qfis.dedup();
+            return qfis.iter().fold(Usage::default(), |sum, qfi| {
+                let over = non_3gpp.get(qfi).copied().unwrap_or_default();
+                let part = match access {
+                    Access::NonThreeGpp => over,
+                    Access::ThreeGpp => {
+                        let all = counts.get(qfi).copied().unwrap_or_default();
+                        Usage {
+                            uplink_octets: all.uplink_octets.saturating_sub(over.uplink_octets),
+                            uplink_packets: all.uplink_packets.saturating_sub(over.uplink_packets),
+                            downlink_octets: all.downlink_octets.saturating_sub(over.downlink_octets),
+                            downlink_packets: all.downlink_packets.saturating_sub(over.downlink_packets),
+                        }
+                    }
+                };
+                sum.plus(&part)
+            });
+        }
+    }
     let mut parts: Vec<(u8, bool)> = session
         .pdrs
         .values()

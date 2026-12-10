@@ -205,7 +205,15 @@ item when it lands, with the commit.
     Number in XDP (EDRT); downlink numbered and copied down a second
     tunnel (DFRT); the SMF sets it up per session for `redundant-5qis`,
     over N2 too. RTTL (transport layer) is not claimed.
-  - [ ] ATSSS.
+  - [x] ATSSS (§5.20): design in ADR 0014. ATSSS-LL with every steering
+    mode (Active-Standby, Smallest Delay, Load Balancing, Priority-based;
+    thresholds, UE assistance) applied per downlink flow in XDP; MARs,
+    per-access UL PDRs and usage, ATSSS control parameters; the PMF
+    (echo and RTT, access reports, PLR, UAD/UAT) with SRR access
+    availability reports; the SMF builds MA PDU sessions over N4 for
+    `maRequestInd` when vsData `atsss` and the subscription allow.
+    MPTCP, MPQUIC and Redundant steering are not supported; the NAS
+    ATSSS container is not sent yet.
   - [ ] TSN.
   - [ ] 5G LAN.
   - [ ] MBS.
