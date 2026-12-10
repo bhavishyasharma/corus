@@ -38,6 +38,9 @@ pub struct SessionInfo<'a> {
     pub ue_ipv6: Option<std::net::Ipv6Addr>,
     /// TS 29.571 PduSessionType: IPV4, IPV6 or IPV4V6.
     pub pdu_session_type: &'static str,
+    /// The networks behind the UE (framed routes), which the PCF binds
+    /// too.
+    pub framed_routes: &'a [corus_pfcp::ies::FramedRoute],
     /// Where the PCF would notify the SMF of policy changes.
     pub notification_uri: String,
 }
@@ -132,6 +135,20 @@ impl Smf {
         }
         if let Some(p) = session.ue_ipv6 {
             context["ipv6AddressPrefix"] = json!(format!("{p}/64"));
+        }
+        let routes = |v4: bool| {
+            session
+                .framed_routes
+                .iter()
+                .filter(|r| r.network.is_ipv4() == v4)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        if !routes(true).is_empty() {
+            context["ipv4FrameRouteList"] = json!(routes(true));
+        }
+        if !routes(false).is_empty() {
+            context["ipv6FrameRouteList"] = json!(routes(false));
         }
         if let Some(s) = subscribed {
             context["subsSessAmbr"] = json!({

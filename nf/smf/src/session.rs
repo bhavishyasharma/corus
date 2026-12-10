@@ -211,6 +211,9 @@ pub struct Rules {
     /// 23.501 §5.6.7): the session's uplink goes through it, and its
     /// downlink comes back through it.
     pub n6_tunnel: Option<ies::N6Tunnel>,
+    /// Framed routes (TS 23.501 §5.6.14): networks behind the UE, in the
+    /// downlink PDR (those of an IP version the UE has an address of).
+    pub framed_routes: Vec<ies::FramedRoute>,
     /// The PDU session type, as TS 24.501 numbers it (and PFCP's PDN Type,
     /// §8.2.79, does too); 0 for the type the UE's addresses give.
     pub pdn_type: u8,
@@ -286,6 +289,20 @@ pub async fn establish(
                     // An Ethernet session's downlink: every frame for the
                     // MAC addresses learned from its uplink (§5.13.1).
                     .chain((pdn_type == ies::pdn_type::ETHERNET).then(ies::ethernet_pdu_session_information))
+                    .chain(
+                        rules
+                            .framed_routes
+                            .iter()
+                            .filter(|r| {
+                                pdn_type != ies::pdn_type::NON_IP
+                                    && if r.network.is_ipv4() {
+                                        ue_ipv4.is_some()
+                                    } else {
+                                        rules.ue_ipv6.is_some()
+                                    }
+                            })
+                            .map(ies::FramedRoute::to_ie),
+                    )
                     .collect(),
             ),
             ies::far_id(2),

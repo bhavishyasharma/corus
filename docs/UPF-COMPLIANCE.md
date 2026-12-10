@@ -187,7 +187,10 @@ item when it lands, with the commit.
     (`ethFlowDescription`) through the SMF.
   - [x] Unstructured sessions over UDP/IPv6 N6 tunnels: the SMF's
     `unstructured-server`, payloads unparsed both ways.
-- [ ] **F9** Framed Routing.
+- [x] **F9** Framed Routing: design in ADR 0011. Framed-Route and
+  Framed-IPv6-Route (FRRT) from the subscription through the SMF;
+  longest-prefix downlink to the session, and the uplink source check;
+  the PCF's BSF binding carries them.
 - [ ] **F10** Node Report (user plane path failure), Session Set
   Modification, load and overload control.
 - [ ] **F11** Redundant transmission (URLLC), ATSSS, TSN, 5G LAN, MBS,

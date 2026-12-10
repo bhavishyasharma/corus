@@ -92,8 +92,8 @@ async fn create(
         })
         .unwrap_or(dnn.s_nssai);
     // The UE must be subscribed to the DNN in the slice (TS 23.502 §4.3.2.2.1).
-    let (subscribed, subscribed_types) = match smf.session_policy(&supi, &s_nssai, &dnn.config).await {
-        Ok(Some((policy, types))) => (Some(policy), types),
+    let (subscribed, subscribed_types, framed_routes) = match smf.session_policy(&supi, &s_nssai, &dnn.config).await {
+        Ok(Some((policy, types, routes))) => (Some(policy), types, routes),
         Ok(None) => {
             tracing::warn!(%supi, dnn = %dnn.config.dnn, "DNN not subscribed");
             return Ok(create_error(
@@ -105,7 +105,7 @@ async fn create(
         }
         Err(e) => {
             tracing::warn!(%supi, error = %e, "no session subscription data; using the DNN's configuration");
-            (None, Default::default())
+            (None, Default::default(), Vec::new())
         }
     };
     // The PDU session type: what the UE asks for, as the DNN (its address
@@ -176,6 +176,7 @@ async fn create(
         ue_ipv4,
         ue_ipv6,
         pdu_session_type: crate::policy::pdu_session_type_name(pdu_session_type),
+        framed_routes: &framed_routes,
         notification_uri: format!(
             "{}/nsmf-callback/v1/sm-policy-notify/{reference}",
             api_root(&headers, &uri)
@@ -264,6 +265,7 @@ async fn create(
                 other => other,
             },
             pdn_type: pdu_session_type,
+            framed_routes: framed_routes.clone(),
             proxying: dnn.config.proxying,
             ethernet_inactivity: dnn.config.ethernet_inactivity,
             smf_tunnel: ue_ipv6.filter(|_| !unstructured).and(smf.gtpu_tunnel(local_seid)),

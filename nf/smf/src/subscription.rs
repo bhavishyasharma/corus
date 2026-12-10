@@ -1,6 +1,7 @@
 //! The UE's session management subscription (Nudm_SDM sm-data, TS 29.503
 //! §5.2.2.2.8): whether it may use a DNN in a slice, and the Session-AMBR
-//! and default QoS (5QI, ARP) to give it.
+//! and default QoS (5QI, ARP) to give it, and the networks behind it
+//! (framed routes, TS 23.501 §5.6.14).
 
 use corus_nas::types::SNssai;
 use corus_sbi::client::ClientError;
@@ -104,6 +105,33 @@ impl SubscribedTypes {
     }
 }
 
+/// A DnnConfiguration's framed routes (`ipv4FrameRouteList`,
+/// `ipv6FrameRouteList`: TS 29.503 FrameRouteInfo); unreadable ones are
+/// left out.
+pub fn framed_routes(c: &Value) -> Vec<corus_pfcp::ies::FramedRoute> {
+    let list = |key: &str, field: &str| {
+        c[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r[field].as_str())
+            .filter_map(|s| {
+                let route = corus_pfcp::ies::FramedRoute::parse(s);
+                if route.is_none() {
+                    tracing::warn!(route = s, "unreadable framed route in the subscription");
+                }
+                route
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut routes = list("ipv4FrameRouteList", "ipv4Mask");
+    routes.retain(|r| r.network.is_ipv4());
+    let mut v6 = list("ipv6FrameRouteList", "ipv6Prefix");
+    v6.retain(|r| r.network.is_ipv6());
+    routes.extend(v6);
+    routes
+}
+
 fn snssai_json(s: &SNssai) -> Value {
     match s.sd {
         Some(sd) => json!({ "sst": s.sst, "sd": hex::encode(sd) }),
@@ -129,7 +157,7 @@ impl Smf {
         supi: &str,
         slice: &SNssai,
         dnn: &DnnConfig,
-    ) -> anyhow::Result<Option<(SessionPolicy, SubscribedTypes)>> {
+    ) -> anyhow::Result<Option<(SessionPolicy, SubscribedTypes, Vec<corus_pfcp::ies::FramedRoute>)>> {
         let root = match &self.config.udm_api_root {
             Some(root) => root.trim_end_matches('/').to_string(),
             None => {
@@ -165,6 +193,7 @@ impl Smf {
             (
                 SessionPolicy::from_dnn_configuration(&c, dnn),
                 SubscribedTypes::from_dnn_configuration(&c),
+                framed_routes(&c),
             )
         }))
     }
@@ -173,6 +202,17 @@ impl Smf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscribed_framed_routes() {
+        let routes = framed_routes(&json!({
+            "ipv4FrameRouteList": [{ "ipv4Mask": "198.51.100.0/24" }, { "ipv4Mask": "nonsense" }],
+            "ipv6FrameRouteList": [{ "ipv6Prefix": "2001:db8:100::/48" }, { "ipv6Prefix": "192.0.2.0/24" }],
+        }));
+        let text: Vec<String> = routes.iter().map(ToString::to_string).collect();
+        assert_eq!(text, ["198.51.100.0/24", "2001:db8:100::/48"]);
+        assert!(framed_routes(&json!({})).is_empty());
+    }
 
     #[test]
     fn subscribed_types() {
