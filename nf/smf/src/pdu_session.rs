@@ -178,7 +178,11 @@ async fn create(
             api_root(&headers, &uri)
         ),
     };
-    let mut qos = SessionQos::default();
+    let mut qos = if pdu_session_type == gsm::PDU_SESSION_TYPE_ETHERNET {
+        SessionQos::ethernet()
+    } else {
+        SessionQos::default()
+    };
     let (sm_policy, policy, ue_mac_ch) = match smf.create_sm_policy(&session_info, subscribed).await {
         Some((uri, policy, decision)) => {
             qos.apply(&decision);

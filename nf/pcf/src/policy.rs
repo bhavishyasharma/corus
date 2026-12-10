@@ -72,6 +72,9 @@ pub struct SessionRequest {
     pub categories: Vec<String>,
     /// The status of the UE's policy counters at the CHF, by counter.
     pub counters: std::collections::HashMap<String, String>,
+    /// Whether it is an Ethernet PDU session, which gets the PCC rules with
+    /// Ethernet flows (and IP sessions the others).
+    pub ethernet: bool,
 }
 
 /// Whether a rule's subscriber category, if it names one, is among the
@@ -96,6 +99,7 @@ pub struct PccDecision {
     pub precedence: u8,
     /// Flow descriptions, as configured (and checked).
     pub flows: Vec<String>,
+    pub eth_flows: Vec<crate::config::EthFlowConfig>,
     pub direction: FlowDirection,
     pub five_qi: u8,
     pub arp_priority: u8,
@@ -160,6 +164,7 @@ impl PccRuleConfig {
             id: self.id.clone(),
             precedence: self.precedence,
             flows: self.flows.clone(),
+            eth_flows: self.eth_flows.clone(),
             direction: self
                 .flow_direction
                 .as_deref()
@@ -191,7 +196,7 @@ pub fn session(config: &Config, request: &SessionRequest) -> SessionDecision {
     let pcc: Vec<PccDecision> = config
         .pcc_rules
         .iter()
-        .filter(|r| r.matches(request))
+        .filter(|r| r.matches(request) && r.eth_flows.is_empty() != request.ethernet)
         .map(|r| r.decision(d.arp_priority))
         .collect();
     match config.sm_policies.iter().find(|r| r.matches(request)) {
@@ -370,6 +375,7 @@ mod tests {
             }),
             categories: Vec::new(),
             counters: Default::default(),
+            ethernet: false,
         }
     }
 
@@ -501,6 +507,52 @@ mod tests {
             ["voice", "web"]
         );
         assert_eq!(d.pcc[0].gbr.unwrap().downlink, 64_000);
+    }
+
+    /// PCC rules with Ethernet flows go to Ethernet sessions, the others
+    /// to IP ones; a rule has one kind or the other, and its Ethernet
+    /// flows are checked.
+    #[test]
+    fn ethernet_pcc_rules() {
+        let c = config(
+            r#"
+            [[pcc-rules]]
+            id = "plc"
+            precedence = 10
+            5qi = 82
+            max-bitrate-uplink = "1 Mbps"
+            max-bitrate-downlink = "1 Mbps"
+            guaranteed-bitrate-uplink = "1 Mbps"
+            guaranteed-bitrate-downlink = "1 Mbps"
+            [[pcc-rules.eth-flows]]
+            eth-type = "88B5"
+            peer-mac = "02-00-00-00-00-5e"
+            vlan-id = 7
+            [[pcc-rules]]
+            id = "web"
+            precedence = 20
+            flows = ["permit out 6 from any 443 to assigned"]
+            5qi = 6
+            "#,
+        );
+        let mut r = request("factory", None);
+        assert_eq!(
+            session(&c, &r).pcc.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["web"]
+        );
+        r.ethernet = true;
+        let d = session(&c, &r);
+        assert_eq!(d.pcc.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["plc"]);
+        assert_eq!(d.pcc[0].eth_flows[0].vlan_id, Some(7));
+        for bad in [
+            "flows = [\"permit out 6 from any to assigned\"]\n[[pcc-rules.eth-flows]]\neth-type = \"0800\"",
+            "[[pcc-rules.eth-flows]]\neth-type = \"IPv4\"",
+            "[[pcc-rules.eth-flows]]\neth-type = \"0800\"\npeer-mac = \"02:00:00:00:00:5e\"",
+            "[[pcc-rules.eth-flows]]\neth-type = \"0800\"\nvlan-id = 4095",
+        ] {
+            let toml = format!("[[pcc-rules]]\nid = \"x\"\nprecedence = 5\n5qi = 9\n{bad}");
+            assert!(Config::from_toml(&toml).is_err(), "{bad}");
+        }
     }
 
     #[test]

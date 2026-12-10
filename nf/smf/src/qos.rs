@@ -15,11 +15,32 @@ use std::net::{IpAddr, Ipv4Addr};
 use corus_types::flow::{FlowDescription, FlowDirection, Local};
 use serde_json::Value;
 
+/// An Ethernet flow from a PCC rule's `ethFlowDescription` (TS 29.514
+/// §5.6.2.17), as the UPF matches it: the peer's MAC address, the
+/// Ethertype and a VLAN ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EthFlow {
+    /// The data network side's MAC address: the source of downlink frames,
+    /// the destination of uplink ones.
+    pub remote_mac: Option<[u8; 6]>,
+    pub ethertype: u16,
+    pub c_vid: Option<u16>,
+    pub s_vid: Option<u16>,
+}
+
+/// A PCC rule's packet filter: an IP flow for IP sessions, an Ethernet
+/// flow for Ethernet ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Filter {
+    Ip(FlowDescription),
+    Ethernet(EthFlow),
+}
+
 /// A PCC rule as the SMF applies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PccRule {
     pub precedence: u8,
-    pub filters: Vec<(FlowDescription, FlowDirection)>,
+    pub filters: Vec<(Filter, FlowDirection)>,
     /// Its QoS data's ID.
     pub qos: String,
     /// Its traffic control data's ID, if any.
@@ -49,7 +70,7 @@ pub struct Rule {
     pub id: u8,
     pub precedence: u8,
     pub qfi: u8,
-    pub filters: Vec<(FlowDescription, FlowDirection)>,
+    pub filters: Vec<(Filter, FlowDirection)>,
     /// The traffic steering policy for its uplink (TS 29.512 §5.6.2.10
     /// `trafficSteeringPolIdUl`): the UPF's Forwarding Policy.
     pub steer_uplink: Option<String>,
@@ -123,6 +144,9 @@ pub fn qer_id(qfi: u8) -> u32 {
 /// A session's PCC rules and QoS data, and what the SMF bound them to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionQos {
+    /// Whether the session is an Ethernet one, whose PCC rules have
+    /// Ethernet flows.
+    ethernet: bool,
     rules: BTreeMap<String, PccRule>,
     qos: BTreeMap<String, QosData>,
     /// Traffic control data, by its ID.
@@ -152,7 +176,89 @@ fn bitrate(v: &Value) -> Option<u64> {
     corus_sbi::bitrate::parse(v.as_str()?)
 }
 
-fn pcc_rule(v: &Value) -> Result<PccRule, String> {
+/// A `MacAddr48` (TS 29.571): six pairs of hex digits joined by `-`.
+fn mac_addr48(v: &Value) -> Result<Option<[u8; 6]>, String> {
+    let Some(s) = v.as_str() else { return Ok(None) };
+    let octets: Vec<u8> = s
+        .split('-')
+        .map(|o| {
+            if o.len() == 2 {
+                u8::from_str_radix(o, 16).ok()
+            } else {
+                None
+            }
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| format!("{s:?} is not a MAC address"))?;
+    octets
+        .try_into()
+        .map(Some)
+        .map_err(|_| format!("{s:?} is not a MAC address"))
+}
+
+/// Four hex digits, as a `u16`.
+fn hex16(s: &str) -> Option<u16> {
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    (s.len() == 4).then(|| u16::from_str_radix(s, 16).ok()).flatten()
+}
+
+/// The filters of an `EthFlowDescription` (TS 29.514 §5.6.2.17) with
+/// `direction`, as far as the UPF matches them: the peer's MAC address
+/// (the source of downlink frames, the destination of uplink ones), the
+/// Ethertype and one VLAN tag. A bidirectional flow with the peer's
+/// address becomes a downlink and an uplink filter, so that both the UE
+/// and the UPF see which address field it is. `vlanTags` are taken as
+/// 802.1Q Tag Control Information, four hex digits (PCP, DEI, VID), the
+/// C-TAG first and the S-TAG second.
+fn eth_filters(e: &Value, direction: FlowDirection) -> Result<Vec<(Filter, FlowDirection)>, String> {
+    if !e["fDesc"].is_null() {
+        return Err("the UPF does not match IP flows inside Ethernet flows".into());
+    }
+    if !e["destMacAddrEnd"].is_null() || !e["srcMacAddrEnd"].is_null() {
+        return Err("the UPF does not match MAC address ranges".into());
+    }
+    let ethertype = e["ethType"]
+        .as_str()
+        .and_then(hex16)
+        .ok_or("ethType must be four hex digits")?;
+    let mut vids = Vec::new();
+    for tag in e["vlanTags"].as_array().into_iter().flatten() {
+        let tci = tag
+            .as_str()
+            .and_then(hex16)
+            .ok_or("a VLAN tag must be four hex digits")?;
+        vids.push(tci & 0x0fff);
+    }
+    let (c_vid, s_vid) = match vids[..] {
+        [] => (None, None),
+        [c] => (Some(c), None),
+        _ => return Err("the UPF matches one VLAN tag, not a C-TAG and an S-TAG".into()),
+    };
+    let (source, destination) = (mac_addr48(&e["sourceMacAddr"])?, mac_addr48(&e["destMacAddr"])?);
+    // The UE side's address is not matched on.
+    let (remote, ue_side) = match direction {
+        FlowDirection::Uplink => (destination, source),
+        _ => (source, destination),
+    };
+    if ue_side.is_some() {
+        return Err("the UPF does not match the UE side's MAC address".into());
+    }
+    let flow = EthFlow {
+        remote_mac: remote,
+        ethertype,
+        c_vid,
+        s_vid,
+    };
+    Ok(match (direction, remote) {
+        (FlowDirection::Bidirectional, Some(_)) => vec![
+            (Filter::Ethernet(flow), FlowDirection::Downlink),
+            (Filter::Ethernet(flow), FlowDirection::Uplink),
+        ],
+        _ => vec![(Filter::Ethernet(flow), direction)],
+    })
+}
+
+fn pcc_rule(v: &Value, ethernet: bool) -> Result<PccRule, String> {
     let precedence = v["precedence"]
         .as_u64()
         .and_then(|p| u8::try_from(p).ok())
@@ -162,13 +268,21 @@ fn pcc_rule(v: &Value) -> Result<PccRule, String> {
     let traffic_control = v["refTcData"][0].as_str().map(str::to_string);
     let mut filters = Vec::new();
     for f in v["flowInfos"].as_array().ok_or("no flowInfos")? {
-        let description: FlowDescription = f["flowDescription"].as_str().ok_or("no flowDescription")?.parse()?;
-        description.datapath_supported()?;
-        let direction = match f["flowDirection"].as_str() {
+        let eth = &f["ethFlowDescription"];
+        let direction = match f["flowDirection"].as_str().or(eth["fDir"].as_str()) {
             Some(d) => d.parse()?,
             None => FlowDirection::Bidirectional,
         };
-        filters.push((description, direction));
+        if ethernet {
+            if eth.is_null() {
+                return Err("an Ethernet session's PCC rule needs ethFlowDescription".into());
+            }
+            filters.extend(eth_filters(eth, direction)?);
+            continue;
+        }
+        let description: FlowDescription = f["flowDescription"].as_str().ok_or("no flowDescription")?.parse()?;
+        description.datapath_supported()?;
+        filters.push((Filter::Ip(description), direction));
     }
     if filters.is_empty() || filters.len() > 15 {
         return Err("a PCC rule needs 1 to 15 flows".into());
@@ -206,6 +320,14 @@ fn free(used: impl Iterator<Item = u8>, range: std::ops::RangeInclusive<u8>) -> 
 }
 
 impl SessionQos {
+    /// An Ethernet session's: its PCC rules need Ethernet flows.
+    pub fn ethernet() -> Self {
+        SessionQos {
+            ethernet: true,
+            ..Default::default()
+        }
+    }
+
     /// Apply an `SmPolicyDecision`'s PCC rules and QoS data: all of them at
     /// creation, or the changes of an update, where `null` removes one
     /// (TS 29.512 §4.2.3.2). Rules that cannot be applied, or whose QoS
@@ -240,7 +362,7 @@ impl SessionQos {
                 self.rules.remove(id);
                 continue;
             }
-            match pcc_rule(v) {
+            match pcc_rule(v, self.ethernet) {
                 Ok(r) => {
                     self.rules.insert(id.clone(), r);
                 }
@@ -434,6 +556,26 @@ fn packet_filter_contents(f: &FlowDescription) -> Vec<u8> {
     c
 }
 
+/// A packet filter's contents from an Ethernet flow (TS 24.501 Table
+/// 9.11.4.13.1): the peer's MAC address as the destination of an uplink
+/// filter or the source of a downlink one, the VLAN IDs, the Ethertype.
+fn eth_packet_filter_contents(f: &EthFlow, direction: FlowDirection) -> Vec<u8> {
+    let mut c = Vec::new();
+    if let Some(mac) = f.remote_mac {
+        c.push(if direction == FlowDirection::Uplink { 0x81 } else { 0x82 });
+        c.extend_from_slice(&mac);
+    }
+    for (ty, vid) in [(0x83, f.c_vid), (0x84, f.s_vid)] {
+        if let Some(vid) = vid {
+            c.push(ty);
+            c.extend_from_slice(&(vid & 0x0fff).to_be_bytes());
+        }
+    }
+    c.push(0x87);
+    c.extend_from_slice(&f.ethertype.to_be_bytes());
+    c
+}
+
 fn direction_bits(d: FlowDirection) -> u8 {
     match d {
         FlowDirection::Downlink => 0b01,
@@ -456,7 +598,10 @@ fn qos_rule(rule_id: u8, op: u8, body: &[u8]) -> Vec<u8> {
 fn rule_ie(rule: &Rule, replace: bool) -> Vec<u8> {
     let mut body = vec![(rule.filters.len() as u8) & 0x0f];
     for (i, (f, d)) in rule.filters.iter().enumerate() {
-        let contents = packet_filter_contents(f);
+        let contents = match f {
+            Filter::Ip(f) => packet_filter_contents(f),
+            Filter::Ethernet(f) => eth_packet_filter_contents(f, *d),
+        };
         body.push(direction_bits(*d) << 4 | (i as u8 + 1));
         body.push(contents.len() as u8);
         body.extend_from_slice(&contents);
@@ -646,6 +791,66 @@ mod tests {
             "qosDecs": { "q": { "5qi": 9 } },
         }));
         assert!(s.rules().is_empty() && s.flows().is_empty());
+    }
+
+    /// Ethernet sessions' PCC rules have Ethernet flows (TS 29.514
+    /// `ethFlowDescription`); IP ones are left out, and so are flows the
+    /// UPF does not match on.
+    #[test]
+    fn ethernet_flows() {
+        let mut s = SessionQos::ethernet();
+        let flow =
+            |eth: Value| json!({ "flowInfos": [{ "ethFlowDescription": eth }], "precedence": 7, "refQosData": ["q"] });
+        s.apply(&json!({
+            "pccRules": {
+                "plc": flow(json!({ "ethType": "88B5", "sourceMacAddr": "02-00-00-00-00-5e", "vlanTags": ["2007"] })),
+                "ptp": { "flowInfos": [{ "ethFlowDescription": { "ethType": "88f7" }, "flowDirection": "UPLINK" }], "precedence": 8, "refQosData": ["q"] },
+                "ip": { "flowInfos": [{ "flowDescription": "permit out 6 from any to assigned" }], "precedence": 5, "refQosData": ["q"] },
+                "ue-side": flow(json!({ "ethType": "0800", "destMacAddr": "02-00-00-00-00-0a" })),
+                "range": flow(json!({ "ethType": "0800", "sourceMacAddr": "02-00-00-00-00-01", "srcMacAddrEnd": "02-00-00-00-00-09" })),
+                "two-tags": flow(json!({ "ethType": "0800", "vlanTags": ["0001", "0002"] })),
+            },
+            "qosDecs": { "q": { "5qi": 9 } },
+        }));
+        let rules = s.rules();
+        assert_eq!(rules.len(), 2);
+        let server = [0x02, 0, 0, 0, 0, 0x5e];
+        let plc = EthFlow {
+            remote_mac: Some(server),
+            ethertype: 0x88b5,
+            c_vid: Some(7),
+            s_vid: None,
+        };
+        let plc_rule = rules.iter().find(|r| r.precedence == 7).unwrap();
+        // Bidirectional with the peer's address: a filter each way.
+        assert_eq!(
+            plc_rule.filters,
+            [
+                (Filter::Ethernet(plc), FlowDirection::Downlink),
+                (Filter::Ethernet(plc), FlowDirection::Uplink),
+            ]
+        );
+        let ptp = rules.iter().find(|r| r.precedence == 8).unwrap();
+        assert_eq!(ptp.directions(), (true, false));
+
+        // The UE's packet filters: source MAC (downlink), destination MAC
+        // (uplink), C-TAG VID, Ethertype.
+        let nas = qos_rules(std::slice::from_ref(plc_rule), &[], &[]);
+        let mut contents = vec![0x82, 0x02, 0, 0, 0, 0, 0x5e, 0x83, 0x00, 0x07, 0x87, 0x88, 0xb5];
+        let mut expected = vec![0x01 << 4 | 1, contents.len() as u8];
+        expected.extend_from_slice(&contents);
+        contents[0] = 0x81;
+        expected.extend_from_slice(&[0x02 << 4 | 2, contents.len() as u8]);
+        expected.extend_from_slice(&contents);
+        assert_eq!(&nas[4..4 + expected.len()], expected.as_slice());
+
+        // An IP session takes no Ethernet flows.
+        let mut ip = SessionQos::default();
+        ip.apply(&json!({
+            "pccRules": { "plc": flow(json!({ "ethType": "88B5" })) },
+            "qosDecs": { "q": { "5qi": 9 } },
+        }));
+        assert!(ip.rules().is_empty());
     }
 
     #[test]

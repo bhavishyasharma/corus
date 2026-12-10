@@ -1,6 +1,6 @@
 # ADR 0010: Ethernet and Unstructured PDU sessions
 
-- Status: accepted (steps 1 to 4 built; step 5 in the UPF)
+- Status: accepted (steps 1 to 5 built)
 - Date: 2026-12-09
 
 ## Context
@@ -184,6 +184,26 @@ Build Ethernet first, then Unstructured. Build it in these steps:
        an Ethernet Packet Filter, and a filter given by its ID alone. The
        VLAN ID is the S-TAG's if there is one, else the C-TAG's, since
        the datapath keys frames by their outer tag.
+   - Built in the SMF and PCF:
+     - An Ethernet session's PCC rules take `ethFlowDescription`s only,
+       and an IP session's `flowDescription`s only. Rules the UPF cannot
+       match are left out and logged: the UE side's MAC address, ranges,
+       `fDesc`, both a C-TAG and an S-TAG.
+     - A bidirectional flow with the peer's MAC address becomes a
+       downlink and an uplink filter, so that the UE's packet filter
+       names the right address field.
+     - The UE gets packet filter components (TS 24.501 Table
+       9.11.4.13.1): source MAC address for downlink, destination MAC
+       address for uplink, C-TAG or S-TAG VID, and Ethertype. The UPF gets
+       Ethernet Packet Filters with the peer as the source address. The
+       downlink PDRs have ETHI and no UE IP address.
+     - `vlanTags` are read as 802.1Q Tag Control Information, four hex
+       digits, with the VID in the low 12 bits, the C-TAG first and the
+       S-TAG second. TS 29.514's OpenAPI does not give the encoding.
+     - PCF: `[[pcc-rules.eth-flows]]` (`eth-type`, `peer-mac`, `vlan-id`)
+       in place of `flows`, also in vsData. Such rules go only to
+       Ethernet sessions and the others only to IP sessions. AF requests
+       with `ethfDescs` are not supported.
 6. **Unstructured sessions.**
    - First, add IPv6 to ADR 0009's N6 tunnels: UDP/IPv6 Outer Header
      Creation and Removal.

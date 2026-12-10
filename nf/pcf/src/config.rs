@@ -183,8 +183,10 @@ pub struct PccRuleConfig {
     /// 1 (first) to 254; the default QoS rule is last (255).
     pub precedence: u8,
     /// Flow descriptions (TS 29.214 §5.4.2), such as
-    /// `permit out 17 from 10.201.0.2 5000 to assigned`.
+    /// `permit out 17 from 10.201.0.2 5000 to assigned`, for IP sessions.
     pub flows: Vec<String>,
+    /// Ethernet flows, for Ethernet sessions: a rule has these or `flows`.
+    pub eth_flows: Vec<EthFlowConfig>,
     /// `BIDIRECTIONAL` (the default), `DOWNLINK` or `UPLINK`.
     pub flow_direction: Option<String>,
     #[serde(rename = "5qi")]
@@ -197,6 +199,42 @@ pub struct PccRuleConfig {
     pub max_bitrate_downlink: Option<String>,
     pub guaranteed_bitrate_uplink: Option<String>,
     pub guaranteed_bitrate_downlink: Option<String>,
+}
+
+/// An Ethernet flow of a PCC rule (TS 29.514 §5.6.2.17
+/// `EthFlowDescription`), as far as the UPF matches one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EthFlowConfig {
+    /// The Ethertype, four hex digits such as `88B5`.
+    pub eth_type: String,
+    /// The data network side's MAC address, such as `02-00-00-00-00-5e`:
+    /// the source of downlink frames and the destination of uplink ones.
+    pub peer_mac: Option<String>,
+    /// The VLAN ID of the frames' VLAN tag, 1 to 4094.
+    pub vlan_id: Option<u16>,
+}
+
+impl EthFlowConfig {
+    fn check(&self) -> anyhow::Result<()> {
+        let hex = self.eth_type.strip_prefix("0x").unwrap_or(&self.eth_type);
+        anyhow::ensure!(
+            hex.len() == 4 && u16::from_str_radix(hex, 16).is_ok(),
+            "eth-type must be four hex digits"
+        );
+        if let Some(mac) = &self.peer_mac {
+            let octets: Vec<&str> = mac.split('-').collect();
+            anyhow::ensure!(
+                octets.len() == 6 && octets.iter().all(|o| o.len() == 2 && u8::from_str_radix(o, 16).is_ok()),
+                "peer-mac must be six pairs of hex digits joined by -"
+            );
+        }
+        anyhow::ensure!(
+            self.vlan_id.is_none_or(|v| (1..=4094).contains(&v)),
+            "vlan-id must be 1 to 4094"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -373,7 +411,14 @@ impl Config {
             );
             anyhow::ensure!(ids.insert(id), "{at}: the id {:?} is used twice", r.id);
             anyhow::ensure!((1..=254).contains(&r.precedence), "{at}.precedence must be 1 to 254");
-            anyhow::ensure!(!r.flows.is_empty(), "{at} has no flows");
+            anyhow::ensure!(
+                r.flows.is_empty() != r.eth_flows.is_empty(),
+                "{at} needs flows or eth-flows, not both"
+            );
+            anyhow::ensure!(r.eth_flows.len() <= 7, "{at} has more than 7 eth-flows");
+            for (j, f) in r.eth_flows.iter().enumerate() {
+                f.check().map_err(|e| anyhow::anyhow!("{at}.eth-flows[{j}]: {e}"))?;
+            }
             for f in &r.flows {
                 let flow: corus_types::flow::FlowDescription = f.parse().map_err(|e| anyhow::anyhow!("{at}: {e}"))?;
                 flow.datapath_supported()

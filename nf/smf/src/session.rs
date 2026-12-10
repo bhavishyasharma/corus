@@ -528,9 +528,39 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, 
                     corus_types::flow::FlowDirection::Downlink => downlink,
                     corus_types::flow::FlowDirection::Uplink => !downlink,
                 })
-                .map(|(f, _)| ies::sdf_filter(&qos::for_upf(f, ue.0, ue.1)))
+                .map(|(f, _)| match f {
+                    qos::Filter::Ip(f) => ies::sdf_filter(&qos::for_upf(f, ue.0, ue.1)),
+                    qos::Filter::Ethernet(f) => ies::EthernetPacketFilter {
+                        macs: f
+                            .remote_mac
+                            .map(|m| ies::MacAddress {
+                                source: Some(m),
+                                ..Default::default()
+                            })
+                            .into_iter()
+                            .collect(),
+                        ethertype: Some(f.ethertype),
+                        c_vid: f.c_vid,
+                        s_vid: f.s_vid,
+                        ..Default::default()
+                    }
+                    .to_ie(),
+                })
                 .collect()
         };
+        // Ethernet sessions have no UE address; their downlink PDRs are
+        // for the MAC addresses behind the UE (ETHI, §5.13.1).
+        let ue_ip = |destination| {
+            (ue.0.is_some() || ue.1.is_some()).then(|| {
+                ies::UeIp {
+                    ipv4: ue.0,
+                    ipv6: ue.1,
+                    destination,
+                }
+                .to_ie()
+            })
+        };
+        let ethernet = rule.filters.iter().any(|(f, _)| matches!(f, qos::Filter::Ethernet(_)));
         let (up, down) = rule.directions();
         if up {
             let mut pdi = vec![
@@ -538,13 +568,8 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, 
                 ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
                 n3.to_ie(),
                 ies::network_instance(dnn),
-                ies::UeIp {
-                    ipv4: ue.0,
-                    ipv6: ue.1,
-                    destination: false,
-                }
-                .to_ie(),
             ];
+            pdi.extend(ue_ip(false));
             pdi.extend(filters(false));
             // A steered or redirected uplink gets its own FAR naming the
             // forwarding policy or the redirect destination (TS 29.244
@@ -581,16 +606,9 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: UeAddresses, dnn: &str, 
             ));
         }
         if down {
-            let mut pdi = vec![
-                ies::source_interface(interface::CORE),
-                ies::network_instance(dnn),
-                ies::UeIp {
-                    ipv4: ue.0,
-                    ipv6: ue.1,
-                    destination: true,
-                }
-                .to_ie(),
-            ];
+            let mut pdi = vec![ies::source_interface(interface::CORE), ies::network_instance(dnn)];
+            pdi.extend(ue_ip(true));
+            pdi.extend(ethernet.then(ies::ethernet_pdu_session_information));
             pdi.extend(filters(true));
             out.push(Ie::grouped(
                 t::CREATE_PDR,
@@ -838,5 +856,48 @@ pub fn add(a: &VolumeMeasurement, b: &VolumeMeasurement) -> VolumeMeasurement {
         downlink_octets: a.downlink_octets + b.downlink_octets,
         uplink_packets: a.uplink_packets + b.uplink_packets,
         downlink_packets: a.downlink_packets + b.downlink_packets,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An Ethernet session's PCC rule becomes PDRs with Ethernet Packet
+    /// Filters and no UE IP address; the downlink one has ETHI.
+    #[test]
+    fn ethernet_flow_pdrs() {
+        let mut qos = SessionQos::ethernet();
+        qos.apply(&serde_json::json!({
+            "pccRules": { "plc": {
+                "flowInfos": [{ "ethFlowDescription": { "ethType": "88B5", "sourceMacAddr": "02-00-00-00-00-5e" } }],
+                "precedence": 7, "refQosData": ["q"],
+            } },
+            "qosDecs": { "q": { "5qi": 9 } },
+        }));
+        let ies = create_flows(
+            &qos,
+            &SessionQos::default(),
+            (None, None),
+            "factory",
+            choose_n3(Some(N3_CHOOSE_ID)),
+        );
+        let pdis: Vec<&Ie> = ies
+            .iter()
+            .filter(|ie| ie.ty == t::CREATE_PDR)
+            .filter_map(|pdr| pdr.child(t::PDI))
+            .collect();
+        assert_eq!(pdis.len(), 2);
+        for pdi in &pdis {
+            assert!(pdi.child(t::UE_IP_ADDRESS).is_none());
+            let filter = ies::EthernetPacketFilter::from_ie(pdi.child(t::ETHERNET_PACKET_FILTER).unwrap()).unwrap();
+            assert_eq!(filter.ethertype, Some(0x88b5));
+            assert_eq!(filter.macs[0].source, Some([0x02, 0, 0, 0, 0, 0x5e]));
+        }
+        let downlink = pdis
+            .iter()
+            .filter(|pdi| pdi.child(t::ETHERNET_PDU_SESSION_INFORMATION).is_some())
+            .count();
+        assert_eq!(downlink, 1);
     }
 }

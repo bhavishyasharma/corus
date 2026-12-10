@@ -15,6 +15,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use corus_sbi::{Cause, Json, SbiError};
+use corus_types::flow::FlowDirection;
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -89,6 +90,7 @@ impl SmPolicyContextData {
             }),
             categories: Vec::new(),
             counters: Default::default(),
+            ethernet: self.pdu_session_type == "ETHERNET",
         }
     }
 }
@@ -185,6 +187,25 @@ fn arp_json(priority: u8, preempt_cap: bool, preempt_vuln: bool) -> Value {
     })
 }
 
+/// An `EthFlowDescription` (TS 29.514 §5.6.2.17): the peer's MAC address
+/// is the destination of uplink frames and the source of the others; the
+/// VLAN tag is a C-TAG's Tag Control Information, VID with PCP and DEI 0.
+fn eth_flow_description(f: &crate::config::EthFlowConfig, direction: FlowDirection) -> Value {
+    let mut e = json!({ "ethType": f.eth_type.trim_start_matches("0x").to_ascii_uppercase() });
+    if let Some(mac) = &f.peer_mac {
+        let field = if direction == FlowDirection::Uplink {
+            "destMacAddr"
+        } else {
+            "sourceMacAddr"
+        };
+        e[field] = json!(mac.to_ascii_lowercase());
+    }
+    if let Some(vid) = f.vlan_id {
+        e["vlanTags"] = json!([format!("{vid:04X}")]);
+    }
+    e
+}
+
 /// `SmPolicyDecision` (TS 29.512 §5.6.2.4) with one session rule and the
 /// PCC rules.
 fn decision_json(d: &SessionDecision, supp_feat: bool) -> Value {
@@ -205,11 +226,14 @@ fn decision_json(d: &SessionDecision, supp_feat: bool) -> Value {
         let mut qos = serde_json::Map::new();
         for p in &d.pcc {
             let qid = qos_id(&p.id);
-            let flows: Vec<Value> = p
+            let mut flows: Vec<Value> = p
                 .flows
                 .iter()
                 .map(|f| json!({ "flowDescription": f, "flowDirection": p.direction.as_str() }))
                 .collect();
+            flows.extend(p.eth_flows.iter().map(|f| {
+                json!({ "ethFlowDescription": eth_flow_description(f, p.direction), "flowDirection": p.direction.as_str() })
+            }));
             rules.insert(
                 p.id.clone(),
                 json!({
