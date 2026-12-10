@@ -179,14 +179,16 @@ async fn create(
         ),
     };
     let mut qos = SessionQos::default();
-    let (sm_policy, policy) = match smf.create_sm_policy(&session_info, subscribed).await {
+    let (sm_policy, policy, ue_mac_ch) = match smf.create_sm_policy(&session_info, subscribed).await {
         Some((uri, policy, decision)) => {
             qos.apply(&decision);
-            (Some(uri), policy)
+            let ue_mac_ch = crate::policy::requests(&decision, "UE_MAC_CH").unwrap_or(false);
+            (Some(uri), policy, ue_mac_ch)
         }
         None => (
             None,
             subscribed.unwrap_or_else(|| crate::subscription::SessionPolicy::configured(&dnn.config)),
+            false,
         ),
     };
     let local_seid = smf.next_seid();
@@ -208,6 +210,7 @@ async fn create(
         direct_forwarding: false,
         indirect_forwarding: false,
         sm_policy,
+        ue_mac_ch,
         charging: None,
         policy,
         qos_at_ue: qos.clone(),
@@ -251,6 +254,7 @@ async fn create(
             ue_ipv6,
             pdn_type: pdu_session_type,
             proxying: dnn.config.proxying,
+            ethernet_inactivity: dnn.config.ethernet_inactivity,
             smf_tunnel: ue_ipv6.and(smf.gtpu_tunnel(local_seid)),
             ..Default::default()
         },
@@ -505,6 +509,9 @@ async fn sm_policy_update(
     let context = smf.context(&reference)?;
     let decision = &notification["smPolicyDecision"];
     if decision.is_object() {
+        if let Some(asked) = crate::policy::requests(decision, "UE_MAC_CH") {
+            smf.with_context(&reference, |c| c.ue_mac_ch = asked);
+        }
         let policy = crate::policy::decided(decision, context.policy);
         tokio::spawn(smf.clone().apply_policy(reference, policy, decision.clone()));
     }
@@ -1008,6 +1015,58 @@ impl Smf {
     /// CM-IDLE): have the AMF reach the UE with the session's N2
     /// information (TS 23.502 §4.2.3.3). If the user plane is not back
     /// within [`PAGING_WAIT`], the UPF is asked to notify again.
+    /// MAC addresses detected behind an Ethernet session's UE, or removed
+    /// (TS 29.244 §5.13.5): logged, and reported to the PCF if it asked
+    /// (`UE_MAC_CH`), an address an update (`ueMac`, `relUeMac`; TS 29.512
+    /// §4.2.4.2). The PCF's new decision, if any, is applied.
+    pub async fn mac_addresses(self: Arc<Self>, local_seid: u64, report: crate::n4::MacReport) {
+        let Some((reference, context)) = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, c)| c.local_seid == local_seid)
+            .map(|(r, c)| (r.clone(), c.clone()))
+        else {
+            return;
+        };
+        let (supi, psi) = (&context.supi, context.pdu_session_id);
+        let changes = [("ueMac", &report.detected), ("relUeMac", &report.removed)];
+        for (field, lists) in changes {
+            for list in lists.iter() {
+                for mac in &list.macs {
+                    let mac = crate::policy::mac_addr48(*mac);
+                    let vlan = list.s_vid.or(list.c_vid);
+                    if field == "ueMac" {
+                        tracing::info!(%supi, psi, %mac, ?vlan, "MAC address detected behind the UE");
+                    } else {
+                        tracing::info!(%supi, psi, %mac, ?vlan, "MAC address removed from the UE");
+                    }
+                }
+            }
+        }
+        let Some(uri) = context.sm_policy.as_deref().filter(|_| context.ue_mac_ch) else {
+            return;
+        };
+        for (field, lists) in changes {
+            for mac in lists.iter().flat_map(|l| &l.macs) {
+                let update = json!({
+                    "repPolicyCtrlReqTriggers": ["UE_MAC_CH"],
+                    field: crate::policy::mac_addr48(*mac),
+                });
+                let Some(decision) = self.update_sm_policy(uri, &update).await else {
+                    continue;
+                };
+                if let Some(asked) = crate::policy::requests(&decision, "UE_MAC_CH") {
+                    self.with_context(&reference, |c| c.ue_mac_ch = asked);
+                }
+                let current = self.context(&reference).map(|c| c.policy).unwrap_or(context.policy);
+                let policy = crate::policy::decided(&decision, current);
+                self.clone().apply_policy(reference.clone(), policy, decision).await;
+            }
+        }
+    }
+
     pub async fn downlink_data(self: &Arc<Self>, local_seid: u64) {
         let Some(context) = self
             .contexts

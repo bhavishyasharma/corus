@@ -1,6 +1,6 @@
 # ADR 0010: Ethernet and Unstructured PDU sessions
 
-- Status: accepted (steps 1 to 3 built; step 4's UPF part built)
+- Status: accepted (steps 1 to 4 built)
 - Date: 2026-12-09
 
 ## Context
@@ -151,7 +151,15 @@ Build Ethernet first, then Unstructured. Build it in these steps:
      session (not reported back).
    - The SMF passes the reports on as TS 29.512 events if the PCF asks
      for them (`UE_MAC_CH`, with `ueMac` and `relUeMac`). Otherwise it only
-     logs them. Not built yet.
+     logs them. Built:
+     - The SMF adds MACAR to URR 1 of every Ethernet session, with the
+       DNN's `ethernet-inactivity` (vsData, seconds; 0 or absent for no
+       timer) as the Ethernet Inactivity Timer.
+     - It sends one `SmPolicyUpdateContextData` per address, and applies
+       the decision the PCF answers with.
+     - The PCF asks for `UE_MAC_CH` for every Ethernet session and keeps
+       the addresses reported. It does not yet use them, e.g. for a BSF
+       binding by MAC address.
 5. **Ethernet Packet Filters.**
    - Downlink PDRs with Ethernet Packet Filters classify frames into QoS
      flows. A new map, `ETH_FLOWS`, is keyed by (session, Ethertype, VLAN

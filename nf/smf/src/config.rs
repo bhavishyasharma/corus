@@ -126,6 +126,10 @@ pub struct DnnConfig {
     /// For Ethernet sessions: the UPF answers ARP requests and Neighbour
     /// Solicitations for UEs' addresses (proxying, TS 23.501 §5.6.10.2).
     pub proxying: bool,
+    /// For Ethernet sessions: seconds without frames from a MAC address
+    /// behind a UE before the UPF forgets it and reports it removed (the
+    /// Ethernet Inactivity Timer, TS 29.244 §5.13.5); 0 for never.
+    pub ethernet_inactivity: u32,
     /// Session-AMBR, in kbit/s.
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
@@ -144,6 +148,7 @@ impl Default for DnnConfig {
             ethernet: false,
             unstructured: false,
             proxying: false,
+            ethernet_inactivity: 0,
             ambr_uplink_kbps: 1_000_000,
             ambr_downlink_kbps: 1_000_000,
         }

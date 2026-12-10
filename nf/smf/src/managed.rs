@@ -44,6 +44,9 @@ pub struct DnnSettings {
     /// Proxying for Ethernet sessions' UEs.
     #[serde(default)]
     pub proxying: bool,
+    /// The Ethernet Inactivity Timer, seconds (0: none).
+    #[serde(default)]
+    pub ethernet_inactivity: u32,
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
 }
@@ -128,6 +131,7 @@ impl Function for Smf {
                     ethernet: s.ethernet,
                     unstructured: s.unstructured,
                     proxying: s.proxying,
+                    ethernet_inactivity: s.ethernet_inactivity,
                     ambr_uplink_kbps: s.ambr_uplink_kbps,
                     ambr_downlink_kbps: s.ambr_downlink_kbps,
                 });

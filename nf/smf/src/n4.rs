@@ -52,6 +52,34 @@ pub enum Report {
     QosMonitoring(u64, Vec<(u8, u8, ies::QosMeasurement)>),
     /// GTP-U path packet delays (TS 29.244 §5.24.5), from a Node Report.
     PathQos(Vec<ies::PathQosReport>),
+    /// MAC addresses behind an Ethernet session's UE, detected and removed
+    /// (TS 29.244 §5.13.5).
+    MacAddresses(u64, MacReport),
+}
+
+/// The MAC address lists of a usage report's Ethernet Traffic
+/// Information (TS 29.244 Table 7.5.8.3-3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MacReport {
+    pub detected: Vec<ies::MacAddresses>,
+    pub removed: Vec<ies::MacAddresses>,
+}
+
+impl MacReport {
+    /// From a Session Report Request's usage reports; `None` without MAC
+    /// addresses.
+    pub fn from_message(request: &Message) -> Option<Self> {
+        let mut report = MacReport::default();
+        let info = request
+            .all(t::USAGE_REPORT_80)
+            .filter_map(|u| u.child(t::ETHERNET_TRAFFIC_INFORMATION));
+        for i in info {
+            let lists = |ty| i.all(ty).filter_map(|l| ies::MacAddresses::from_ie(l).ok());
+            report.detected.extend(lists(t::MAC_ADDRESSES_DETECTED));
+            report.removed.extend(lists(t::MAC_ADDRESSES_REMOVED));
+        }
+        (!report.detected.is_empty() || !report.removed.is_empty()).then_some(report)
+    }
 }
 
 /// Report Type (TS 29.244 §8.2.21): DLDR, USAR and ERIR.
@@ -331,6 +359,11 @@ impl N4 {
                                 .any(|t| t & ies::report_trigger::VOLQU != 0);
                             let _ = self.reports_tx.send(Report::Usage(local, usage, exhausted));
                         }
+                        if report_type & REPORT_TYPE_USAR != 0
+                            && let Some(macs) = MacReport::from_message(request)
+                        {
+                            let _ = self.reports_tx.send(Report::MacAddresses(local, macs));
+                        }
                         if report_type & REPORT_TYPE_ERIR != 0 {
                             let remotes = request
                                 .all(t::ERROR_INDICATION_REPORT)
@@ -373,5 +406,49 @@ impl N4 {
 
     pub fn node_id(&self) -> &NodeId {
         &self.node_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_reports() {
+        let list = |macs: Vec<[u8; 6]>, c_vid| ies::MacAddresses {
+            macs,
+            c_vid,
+            s_vid: None,
+        };
+        let detected = list(vec![[2, 0, 0, 0, 0, 1]], None);
+        let removed = list(vec![[2, 0, 0, 0, 0, 2], [2, 0, 0, 0, 0, 3]], Some(7));
+        let usage = |info: Vec<Ie>| {
+            Ie::grouped(
+                t::USAGE_REPORT_80,
+                vec![
+                    ies::urr_id(1),
+                    ies::usage_report_trigger(ies::report_trigger::MACAR),
+                    Ie::grouped(t::ETHERNET_TRAFFIC_INFORMATION, info),
+                ],
+            )
+        };
+        let request = Message::new(
+            m::SESSION_REPORT_REQUEST,
+            Some(1),
+            1,
+            vec![usage(vec![
+                detected.to_ie(t::MAC_ADDRESSES_DETECTED),
+                removed.to_ie(t::MAC_ADDRESSES_REMOVED),
+            ])],
+        );
+        assert_eq!(
+            MacReport::from_message(&request),
+            Some(MacReport {
+                detected: vec![detected],
+                removed: vec![removed],
+            })
+        );
+        let none = Message::new(m::SESSION_REPORT_REQUEST, Some(1), 2, vec![usage(vec![])]);
+        assert_eq!(MacReport::from_message(&none), None);
     }
 }

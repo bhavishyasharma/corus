@@ -42,6 +42,23 @@ pub struct SessionInfo<'a> {
     pub notification_uri: String,
 }
 
+/// Whether an `SmPolicyDecision` asks for policy control request trigger
+/// `trigger` (TS 29.512 §5.6.2.4 `policyCtrlReqTriggers`); `None` if it
+/// leaves the triggers as they were.
+pub fn requests(decision: &Value, trigger: &str) -> Option<bool> {
+    let triggers = decision.get("policyCtrlReqTriggers")?;
+    Some(
+        triggers
+            .as_array()
+            .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(trigger))),
+    )
+}
+
+/// A MAC address as TS 29.571 `MacAddr48` writes it: `02-00-00-00-00-0a`.
+pub fn mac_addr48(mac: [u8; 6]) -> String {
+    mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("-")
+}
+
 /// The policy in an `SmPolicyDecision`'s session rule (TS 29.512
 /// §5.6.2.7; one is expected), with `current` for what it leaves out.
 pub fn decided(decision: &Value, current: SessionPolicy) -> SessionPolicy {
@@ -166,6 +183,20 @@ impl Smf {
         Some((location, policy, decision))
     }
 
+    /// Report to the PCF what its policy control request triggers asked
+    /// for (`SmPolicyUpdateContextData`, TS 29.512 §4.2.4); its new
+    /// decision, if it gave one.
+    pub(crate) async fn update_sm_policy(&self, uri: &str, update: &Value) -> Option<Value> {
+        let url = format!("{}/update", uri.trim_end_matches('/'));
+        match self.client.post::<_, Value>(&url, update).await {
+            Ok(r) => r.body.filter(Value::is_object),
+            Err(e) => {
+                tracing::warn!(%uri, error = %e, "updating the SM policy association failed");
+                None
+            }
+        }
+    }
+
     /// Delete an SM policy association (TS 29.512 §4.2.5), as the session
     /// ends.
     pub(crate) async fn delete_sm_policy(&self, uri: &str) {
@@ -190,6 +221,18 @@ pub fn pdu_session_type_name(t: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triggers_and_macs() {
+        let asked = json!({"policyCtrlReqTriggers": ["PLMN_CH", "UE_MAC_CH"]});
+        assert_eq!(requests(&asked, "UE_MAC_CH"), Some(true));
+        assert_eq!(
+            requests(&json!({"policyCtrlReqTriggers": null}), "UE_MAC_CH"),
+            Some(false)
+        );
+        assert_eq!(requests(&json!({}), "UE_MAC_CH"), None);
+        assert_eq!(mac_addr48([2, 0, 0, 0, 0, 0x0a]), "02-00-00-00-00-0a");
+    }
 
     #[test]
     fn bit_rates() {

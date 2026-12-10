@@ -178,9 +178,9 @@ item when it lands, with the commit.
     interface (`upf_n6_ethernet`).
   - [x] Broadcast and multicast flooding, ARP and Neighbour Discovery
     proxying.
-  - [ ] MAC address reporting (MACAR), Ethernet Context Information. UPF
-    built (MACAR URRs, Ethernet Inactivity Timer, Ethernet Context
-    Information); the SMF's side (URR, `UE_MAC_CH` to the PCF) to come.
+  - [x] MAC address reporting (MACAR, Ethernet Inactivity Timer), Ethernet
+    Context Information; the SMF reports addresses to the PCF
+    (`UE_MAC_CH`).
   - [ ] Ethernet Packet Filters.
   - [ ] Unstructured sessions over UDP/IPv6 N6 tunnels.
 - [ ] **F9** Framed Routing.

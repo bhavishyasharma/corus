@@ -298,6 +298,9 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                             tracing::info!(seid, srr, qfi, measurement = ?m, "QoS monitoring report");
                         }
                     }
+                    n4::Report::MacAddresses(seid, macs) => {
+                        tokio::spawn(smf.mac_addresses(seid, macs));
+                    }
                     n4::Report::PathQos(reports) => {
                         for r in reports {
                             tracing::info!(peer = %r.peer.address, trigger = r.trigger, information = ?r.information, "GTP-U path QoS report");

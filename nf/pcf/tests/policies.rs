@@ -102,6 +102,43 @@ async fn sm_policy_association() {
     assert_eq!(p.status, StatusCode::NOT_FOUND);
 }
 
+/// For an Ethernet session the PCF asks to hear of the MAC addresses
+/// behind the UE (`UE_MAC_CH`, TS 29.512 §4.2.4.2), and keeps them.
+#[tokio::test]
+async fn ethernet_sessions_report_their_mac_addresses() {
+    let (root, pcf, _stop) = start(CONFIG).await;
+    let client = SbiClient::new().unwrap();
+    let url = format!("{root}/npcf-smpolicycontrol/v1/sm-policies");
+    let ip = client.post::<_, Value>(&url, &context()).await.unwrap().body.unwrap();
+    assert!(ip.get("policyCtrlReqTriggers").is_none());
+
+    let mut ethernet = context();
+    ethernet["pduSessionId"] = json!(2);
+    ethernet["pduSessionType"] = json!("ETHERNET");
+    let created = client.post::<_, Value>(&url, &ethernet).await.unwrap();
+    let location = created.headers[header::LOCATION].to_str().unwrap().to_string();
+    let id = location.rsplit('/').next().unwrap().to_string();
+    assert_eq!(created.body.unwrap()["policyCtrlReqTriggers"], json!(["UE_MAC_CH"]));
+
+    let update = |field: &str, mac: &str| json!({ "repPolicyCtrlReqTriggers": ["UE_MAC_CH"], field: mac });
+    for mac in ["02-00-00-00-00-0A", "02-00-00-00-00-0b"] {
+        let r = client
+            .post::<_, Value>(&format!("{location}/update"), &update("ueMac", mac))
+            .await
+            .unwrap();
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body.unwrap()["policyCtrlReqTriggers"], json!(["UE_MAC_CH"]));
+    }
+    client
+        .post::<_, Value>(&format!("{location}/update"), &update("relUeMac", "02-00-00-00-00-0a"))
+        .await
+        .unwrap();
+    assert_eq!(
+        pcf.sm_policies.ue_macs(&id),
+        Some(vec!["02-00-00-00-00-0b".to_string()])
+    );
+}
+
 #[tokio::test]
 async fn sm_policy_needs_its_mandatory_ies() {
     let (root, _pcf, _stop) = start("").await;

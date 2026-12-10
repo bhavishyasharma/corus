@@ -57,6 +57,10 @@ pub struct SmContext {
     pub indirect_forwarding: bool,
     /// The SM policy association at the PCF, if there is one.
     pub sm_policy: Option<String>,
+    /// Whether the PCF asked to hear of MAC addresses detected behind the
+    /// UE, or removed (the `UE_MAC_CH` policy control request trigger, TS
+    /// 29.512 §5.6.3.6), for an Ethernet session.
+    pub ue_mac_ch: bool,
     /// The charging session at the CHF, if the session is charged.
     pub charging: Option<crate::charging::Charging>,
     /// The PCC rules and QoS flows (see [`crate::qos`]).
@@ -213,6 +217,10 @@ pub struct Rules {
     /// For an Ethernet session: the UPF answers ARP and Neighbour
     /// Solicitation for the UE (Proxying, §8.2.97, in the uplink FAR).
     pub proxying: bool,
+    /// For an Ethernet session, URR 1 also reports the MAC addresses
+    /// behind the UE (MACAR, §5.13.5), and those without frames for this
+    /// many seconds (the Ethernet Inactivity Timer; 0 for none).
+    pub ethernet_inactivity: u32,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -302,7 +310,14 @@ pub async fn establish(
     if rules.volume_quota.is_some() {
         triggers |= ies::report_trigger::VOLQU;
     }
+    let ethernet = pdn_type == ies::pdn_type::ETHERNET;
+    if ethernet {
+        triggers |= ies::report_trigger::MACAR_REPORTING;
+    }
     urr.push(ies::reporting_triggers(triggers));
+    if ethernet && rules.ethernet_inactivity > 0 {
+        urr.push(ies::ethernet_inactivity_timer(rules.ethernet_inactivity));
+    }
     if usage_period > 0 {
         urr.push(ies::measurement_period(usage_period));
     }

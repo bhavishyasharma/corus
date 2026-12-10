@@ -7,7 +7,7 @@
 //! (`UpdateNotify`, TS 29.512 §4.2.3), as it does when an AF adds or
 //! removes PCC rules for the session ([`crate::authorization`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -102,6 +102,12 @@ struct SmPolicyUpdateContextData {
     subs_sess_ambr: Option<AmbrJson>,
     #[serde(default)]
     subs_def_qos: Option<SubscribedDefaultQos>,
+    /// A MAC address detected behind the UE of an Ethernet session, or no
+    /// longer used (`UE_MAC_CH`).
+    #[serde(default)]
+    ue_mac: Option<String>,
+    #[serde(default)]
+    rel_ue_mac: Option<String>,
 }
 
 /// An SM policy association.
@@ -120,6 +126,9 @@ struct Association {
     binding: Option<String>,
     /// PCC rules from AFs, by application session ID.
     af_rules: BTreeMap<String, Vec<PccDecision>>,
+    /// For an Ethernet session, the MAC addresses the SMF reported behind
+    /// the UE (`UE_MAC_CH`).
+    ue_macs: BTreeSet<String>,
 }
 
 impl Association {
@@ -127,8 +136,21 @@ impl Association {
     fn decide(&self, pcf: &Pcf) -> Value {
         let mut d = policy::session(&pcf.config, &self.request);
         d.pcc.extend(self.af_rules.values().flatten().cloned());
-        decision_json(&d, self.decision.get("suppFeat").is_some())
+        with_triggers(
+            decision_json(&d, self.decision.get("suppFeat").is_some()),
+            &self.context,
+        )
     }
+}
+
+/// The policy control request triggers (TS 29.512 §5.6.3.6) of a decision
+/// for the session `context` describes: an Ethernet session's MAC
+/// addresses (`UE_MAC_CH`).
+fn with_triggers(mut decision: Value, context: &Value) -> Value {
+    if context["pduSessionType"] == "ETHERNET" {
+        decision["policyCtrlReqTriggers"] = json!(["UE_MAC_CH"]);
+    }
+    decision
 }
 
 #[derive(Debug, Default)]
@@ -137,6 +159,12 @@ pub struct Associations(Mutex<HashMap<String, Association>>);
 impl Associations {
     pub fn count(&self) -> usize {
         self.lock().len()
+    }
+
+    /// The MAC addresses reported behind the UE of association `id`'s
+    /// Ethernet session (`UE_MAC_CH`).
+    pub fn ue_macs(&self, id: &str) -> Option<Vec<String>> {
+        Some(self.lock().get(id)?.ue_macs.iter().cloned().collect())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Association>> {
@@ -270,7 +298,7 @@ async fn create(
         }
     }
     let d = policy::session(&pcf.config, &request);
-    let decision = decision_json(&d, data.supp_feat.is_some());
+    let decision = with_triggers(decision_json(&d, data.supp_feat.is_some()), &context);
     tracing::info!(
         supi = %data.supi,
         psi = data.pdu_session_id,
@@ -298,6 +326,7 @@ async fn create(
             spending,
             binding,
             af_rules: BTreeMap::new(),
+            ue_macs: BTreeSet::new(),
         },
     );
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(decision)).into_response())
@@ -331,6 +360,15 @@ async fn update(
             preempt_cap: q.arp.preempt_cap.as_deref() == Some("MAY_PREEMPT"),
             preempt_vuln: q.arp.preempt_vuln.as_deref() == Some("PREEMPTABLE"),
         });
+    }
+    let supi = a.context["supi"].as_str().unwrap_or_default().to_string();
+    if let Some(mac) = data.ue_mac {
+        tracing::info!(%supi, %mac, "MAC address behind the UE");
+        a.ue_macs.insert(mac.to_lowercase());
+    }
+    if let Some(mac) = data.rel_ue_mac {
+        tracing::info!(%supi, %mac, "MAC address no longer behind the UE");
+        a.ue_macs.remove(&mac.to_lowercase());
     }
     a.decision = a.decide(&pcf);
     Ok(Json(a.decision.clone()))
