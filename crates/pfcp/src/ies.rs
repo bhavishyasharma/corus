@@ -115,6 +115,8 @@ pub fn interface_type(kind: u8) -> Ie {
 /// 3GPP Interface Type values (TS 29.244 Table 8.2.118-1).
 pub mod interface_type {
     pub const N3_3GPP_ACCESS: u8 = 11;
+    pub const N3_TRUSTED_NON_3GPP_ACCESS: u8 = 12;
+    pub const N3_UNTRUSTED_NON_3GPP_ACCESS: u8 = 13;
     pub const N3_DATA_FORWARDING: u8 = 14;
     pub const N9: u8 = 15;
     pub const N6: u8 = 17;

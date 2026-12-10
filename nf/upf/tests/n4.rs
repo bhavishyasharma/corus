@@ -212,7 +212,8 @@ async fn usage_is_reported() {
     let ue = corus_upf_common::FlowPolicerKey {
         session: memory.session_of(be_key(UE.octets())),
         qfi: 1,
-        _pad: [0; 3],
+        access: 0,
+        _pad: [0; 2],
     };
     assert_eq!(
         memory.usage.lock().unwrap().get(&ue),
@@ -393,7 +394,8 @@ async fn qos_flows() {
     let voice = FlowPolicerKey {
         session: memory.session_of(ue),
         qfi: 2,
-        _pad: [0; 3],
+        access: 0,
+        _pad: [0; 2],
     };
     let policer = memory.flow_policers.lock().unwrap()[&voice];
     assert_eq!(policer.downlink, Bucket::for_rate(256_000));
@@ -460,7 +462,8 @@ async fn volume_quota_is_enforced() {
     let ue = corus_upf_common::FlowPolicerKey {
         session: memory.session_of(be_key(UE.octets())),
         qfi: 1,
-        _pad: [0; 3],
+        access: 0,
+        _pad: [0; 2],
     };
     let set = |up: u64, down: u64| {
         memory.usage.lock().unwrap().insert(

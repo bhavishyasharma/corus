@@ -23,15 +23,16 @@ use aya::programs::{Xdp, XdpMode};
 use tokio::sync::mpsc;
 
 use corus_upf_common::{
-    BUFFER_MAP, BUFFERED_FLAGS, BUFFERED_FLOOD, BUFFERED_RECORD, BUFFERED_UPLINK, CONFIG_FRAMED_ROUTES, CONFIG_MAP,
-    CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_N6_TUNNELS6, CONFIG_REDIRECTING, CONFIG_REDUNDANT,
-    COUNTERS_MAP, DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, ELIMINATE_MAP, ELIMINATION_WINDOW, ETH_FLOW_MAP,
-    ETHERNET_DOWNLINK_MAP, ETHERNET_MAP, ETHERNET_NETWORKS, EthFlowKey, FLOW_MAP, FLOW_POLICER_MAP, FRAMED4_MAP,
-    FRAMED6_MAP, FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP,
-    MacEntry, MacKey, N3_PROGRAM, N6_ENDPOINT_MAP, N6_ENDPOINT6_MAP, N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP,
-    N6_TUNNELS, N6Endpoint, N6Endpoint6, N6Tunnel, NON_IP_MAP, PACKET_RATE_MAP, POLICER_MAP, PROXY_MAP, PacketRates,
-    Policer, ProxyKey, REDIRECT_MAP, REDIRECTS, REDUNDANT_COPIES_MAP, REDUNDANT_MAP, Redundant, STEER_MAP, STEERS,
-    Steer, TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key, redundancy_key,
+    ACCESS_RULES_MAP, ACTION_FORWARD, BUFFER_MAP, BUFFERED_FLAGS, BUFFERED_FLOOD, BUFFERED_RECORD, BUFFERED_UPLINK,
+    CONFIG_FRAMED_ROUTES, CONFIG_MAP, CONFIG_MULTI_ACCESS, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU,
+    CONFIG_N6_TUNNELS6, CONFIG_PMF_ADDRESS, CONFIG_PMF_ADDRESS6, CONFIG_REDIRECTING, CONFIG_REDUNDANT, COUNTERS_MAP,
+    DOWNLINK_MAP, DOWNLINK6_MAP, DownlinkRule, ELIMINATE_MAP, ELIMINATION_WINDOW, ETH_FLOW_MAP, ETHERNET_DOWNLINK_MAP,
+    ETHERNET_MAP, ETHERNET_NETWORKS, EthFlowKey, FLOW_MAP, FLOW_POLICER_MAP, FRAMED4_MAP, FRAMED6_MAP, FlowKey,
+    FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_MAP, LEARNED_RECORD, Learned, MAC_MAP, MacEntry, MacKey, N3_PROGRAM,
+    N6_ENDPOINT_MAP, N6_ENDPOINT6_MAP, N6_ETHERNET_PROGRAM, N6_PROGRAM, N6_TUNNEL_MAP, N6_TUNNELS, N6Endpoint,
+    N6Endpoint6, N6Tunnel, NON_IP_MAP, PACKET_RATE_MAP, POLICER_MAP, PROXY_MAP, PacketRates, Policer, ProxyKey,
+    REDIRECT_MAP, REDIRECTS, REDUNDANT_COPIES_MAP, REDUNDANT_MAP, Redundant, STEER_MAP, STEERING_MAP, STEERS, Steer,
+    TUNNEL_MAP, UL_FLOW_MAP, UPLINK_MAP, USAGE_MAP, UplinkRule, Usage, be_key, redundancy_key,
 };
 
 use crate::datapath::{Datapath, Event};
@@ -101,6 +102,10 @@ pub struct Ebpf {
     /// whose duplicates are eliminated (ADR 0013).
     redundant: Mutex<HashMap<MapData, u64, [u8; Redundant::SIZE]>>,
     eliminate: Mutex<HashMap<MapData, u64, [u64; ELIMINATION_WINDOW]>>,
+    /// ATSSS (ADR 0014): multi-access QoS flows' share over 3GPP access,
+    /// and their non-3GPP access's tunnel.
+    steering: Mutex<HashMap<MapData, u64, u32>>,
+    access_rules: Arc<Mutex<HashMap<MapData, u64, [u8; DownlinkRule::SIZE]>>>,
 }
 
 impl std::fmt::Debug for Ebpf {
@@ -257,6 +262,8 @@ impl Ebpf {
         let redundant = Mutex::new(HashMap::try_from(map(REDUNDANT_MAP)?)?);
         let eliminate = Mutex::new(HashMap::try_from(map(ELIMINATE_MAP)?)?);
         let copies = RingBuf::try_from(map(REDUNDANT_COPIES_MAP)?)?;
+        let steering = Mutex::new(HashMap::try_from(map(STEERING_MAP)?)?);
+        let access_rules = Arc::new(Mutex::new(HashMap::try_from(map(ACCESS_RULES_MAP)?)?));
         let n3 = Arc::new(N3Link {
             interface: n3.to_string(),
             ifindex: sysfs(n3, "ifindex")?.trim().parse()?,
@@ -277,6 +284,7 @@ impl Ebpf {
                 downlink6: downlink6.clone(),
                 tunnels: tunnels.clone(),
                 ethernet_downlink: ethernet_downlink.clone(),
+                access_rules: access_rules.clone(),
             },
             unresolved.clone(),
         );
@@ -361,6 +369,8 @@ impl Ebpf {
             proxies,
             redundant,
             eliminate,
+            steering,
+            access_rules,
         })
     }
 }
@@ -823,6 +833,42 @@ impl Datapath for Ebpf {
         Ok(())
     }
 
+    fn set_steering(&self, session: u32, qfi: u8, steering: Option<(u32, DownlinkRule)>) -> anyhow::Result<()> {
+        let key = redundancy_key(session, qfi);
+        lock(&self.unresolved).remove(&RuleKey::Access(key));
+        match steering {
+            Some((share, rule)) => {
+                if rule.action == ACTION_FORWARD {
+                    let rule = self.with_next_hop(RuleKey::Access(key), rule);
+                    lock(&self.access_rules).insert(&key, &rule.to_bytes(), 0)?;
+                } else {
+                    let _ = lock(&self.access_rules).remove(&key);
+                }
+                lock(&self.steering).insert(&key, &share, 0)?;
+                lock(&self.config).set(CONFIG_MULTI_ACCESS, &1, 0)?;
+            }
+            None => {
+                let _ = lock(&self.steering).remove(&key);
+                let _ = lock(&self.access_rules).remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_pmf(&self, ipv4: Option<Ipv4Addr>, ipv6: Option<std::net::Ipv6Addr>) -> anyhow::Result<()> {
+        let mut config = lock(&self.config);
+        config.set(CONFIG_PMF_ADDRESS, &ipv4.map_or(0, |a| be_key(a.octets())), 0)?;
+        let words = ipv6.map_or([0; 16], |a| a.octets());
+        for (i, word) in words.chunks(4).enumerate() {
+            config.set(
+                CONFIG_PMF_ADDRESS6 + i as u32,
+                &u32::from_ne_bytes(word.try_into().expect("4")),
+                0,
+            )?;
+        }
+        Ok(())
+    }
+
     fn set_eliminate(&self, session: u32, qfi: u8, on: bool) -> anyhow::Result<()> {
         let key = redundancy_key(session, qfi);
         let mut map = lock(&self.eliminate);
@@ -1144,6 +1190,7 @@ fn spawn_resolver(n3: Arc<N3Link>, maps: Maps, unresolved: Arc<Mutex<StdHashMap<
                             RuleKey::Downlink6(k) => lock(&maps.downlink6).insert(&k, &rule.to_bytes(), 0),
                             RuleKey::Tunnel(k) => lock(&maps.tunnels).insert(&k, &rule.to_bytes(), 0),
                             RuleKey::Ethernet(k) => lock(&maps.ethernet_downlink).insert(&k, &rule.to_bytes(), 0),
+                            RuleKey::Access(k) => lock(&maps.access_rules).insert(&k, &rule.to_bytes(), 0),
                         };
                         if placed.is_ok() {
                             lock(&unresolved).remove(&key);
@@ -1166,6 +1213,9 @@ enum RuleKey {
     Tunnel(u32),
     /// An Ethernet PDU session's downlink rule, by session.
     Ethernet(u32),
+    /// A multi-access QoS flow's non-3GPP access tunnel (ADR 0014), by
+    /// `redundancy_key`.
+    Access(u64),
 }
 
 /// The maps of rules with next hops.
@@ -1174,6 +1224,7 @@ struct Maps {
     downlink6: Arc<Mutex<HashMap<MapData, u64, [u8; DownlinkRule::SIZE]>>>,
     tunnels: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
     ethernet_downlink: Arc<Mutex<HashMap<MapData, u32, [u8; DownlinkRule::SIZE]>>>,
+    access_rules: Arc<Mutex<HashMap<MapData, u64, [u8; DownlinkRule::SIZE]>>>,
 }
 
 /// Prompt ARP or Neighbour Discovery for the next hop `hop` to `gnb` and

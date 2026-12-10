@@ -44,7 +44,7 @@ const RESPONSE_CACHE: usize = 1024;
 /// (framed routing), octet 6 bit 6; QMDRM
 /// (per QoS flow data rate monitoring), octet 13 bit 3; GPQM (per GTP-U
 /// path QoS monitoring) and QFQM (per QoS flow packet delay), octet 9
-/// bits 3 and 2.
+/// bits 3 and 2; ATSSS-LL (ADR 0014), octet 9 bit 1.
 fn up_function_features(ueip: bool, trst: bool) -> Vec<u8> {
     vec![
         // TREU (traffic redirection to an IPv4 address).
@@ -52,7 +52,7 @@ fn up_function_features(ueip: bool, trst: bool) -> Vec<u8> {
         0x20,
         if ueip { 0x04 } else { 0x00 },
         0x00,
-        0x04 | 0x02,
+        0x04 | 0x02 | 0x01,
         0x00,
         0x00,
         0x00,

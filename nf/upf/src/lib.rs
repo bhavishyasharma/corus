@@ -137,7 +137,8 @@ where
                     .iter()
                     .map(|e| e.network_instances.clone())
                     .collect(),
-            ),
+            )
+            .with_pmf(config.pmf.clone()),
     );
     tracing::info!(addr = %socket.local_addr()?, n3 = %config.n3.address, "UPF serving N4");
     let events = sessions.datapath().take_events();

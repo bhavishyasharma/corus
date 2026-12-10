@@ -21,7 +21,8 @@ fn flow(memory: &corus_upf::datapath::Memory, qfi: u8) -> corus_upf_common::Flow
     corus_upf_common::FlowPolicerKey {
         session: memory.session_of(be_key(UE.octets())),
         qfi,
-        _pad: [0; 3],
+        access: 0,
+        _pad: [0; 2],
     }
 }
 

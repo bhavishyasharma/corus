@@ -262,7 +262,8 @@ mod tests {
             ethernet: 0,
             ue_ipv6: 0,
             n6_tunnel: 0,
-            _pad: 0,
+            access: 0,
+            _pad: [0; 3],
         };
         let uplink = |k| (k == be_key(0x10u32.to_be_bytes())).then_some(rule);
         let fields = corus_gtpu::QosMonitoring {
@@ -328,7 +329,8 @@ mod tests {
             ethernet: 0,
             ue_ipv6: 0,
             n6_tunnel: 0,
-            _pad: 0,
+            access: 0,
+            _pad: [0; 3],
         };
         let uplink = |k| (k == be_key(0x10u32.to_be_bytes())).then_some(rule);
         let mut inner = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];

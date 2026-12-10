@@ -63,6 +63,12 @@ pub struct VsData {
     /// Load and overload control (ADR 0012).
     pub max_sessions: Option<u32>,
     pub overload_threshold: Option<u8>,
+    /// The PMF of MA PDU sessions (ATSSS, ADR 0014): its addresses and the
+    /// UDP ports given to sessions (`[pmf]`'s `address`, `address6`,
+    /// `ports`).
+    pub pmf_address: Option<Ipv4Addr>,
+    pub pmf_address6: Option<std::net::Ipv6Addr>,
+    pub pmf_ports: Option<(u16, u16)>,
 }
 
 /// The bootstrap's `[deployment]`.
@@ -264,6 +270,17 @@ impl Function for Upf {
             forwarding_policies,
             ethernet_networks,
             ue_pools: ue_pools(ctx.function)?,
+            pmf: crate::config::PmfConfig {
+                address: vs.pmf_address,
+                address6: vs.pmf_address6,
+                ports: match vs.pmf_ports {
+                    Some((first, last)) if first > last => {
+                        return Err(bad("vsData", "pmf-ports: the first port is after the last"));
+                    }
+                    Some(p) => p,
+                    None => defaults.pmf.ports,
+                },
+            },
             datapath: deployment.datapath,
         })
     }

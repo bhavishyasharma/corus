@@ -144,15 +144,19 @@ AMF) are later items.
 
 ### Datapath (eBPF)
 
-- **Steering map.** `STEERING` is keyed like `REDUNDANT`, by
-  `redundancy_key(session, qfi)`. Its value holds:
-  - the non-3GPP tunnel as a full `DownlinkRule`: TEID, far end, MACs
-    and ifindex, resolved like the 3GPP one (ADR 0004);
-  - `share`: how much of the flow goes over 3GPP access, as a
-    percentage. 100 means all of it, 0 means none, and 255 means no
-    access is usable.
+- **Steering maps.** Two maps are keyed like `REDUNDANT`, by
+  `redundancy_key(session, qfi)`:
+  - `STEERING` holds `share`: how much of the flow goes over 3GPP
+    access, as a percentage. 100 means all of it, 0 means none, and 255
+    means no access is usable.
+  - `ACCESS_RULES` holds the non-3GPP tunnel as a full `DownlinkRule`:
+    TEID, far end, MACs and ifindex, resolved like the 3GPP one
+    (ADR 0004).
 
-  It is looked up only once some session is multi-access
+  The 3GPP tunnel is the downlink rule's. A downlink PDR with a MAR has
+  no FAR ID, so its downlink rule takes the 3GPP access's FAR while that
+  forwards, else the non-3GPP access's (and `share` is then 0). The maps
+  are looked up only once some session is multi-access
   (`CONFIG_MULTI_ACCESS`).
 - **Userspace decides.** `share` folds mode, availability, measurements,
   weights, UE assistance and thresholds into one number. XDP needs only
@@ -166,8 +170,8 @@ AMF) are later items.
   - The hash runs in a small `#[inline(never)]` subprogram, `access_of`.
     That keeps it out of `upf_n6`'s frame and out of the
     `upf_n6` → `encapsulate_out` chain, which is at the limit (ADR 0013).
-  - For non-3GPP access, `upf_n6` passes the map value's `DownlinkRule`
-    to `encapsulate_out`; nothing is copied to the stack.
+  - For non-3GPP access, `upf_n6` passes the `ACCESS_RULES` value to
+    `encapsulate_out`; nothing is copied to the stack.
   - With `share` 255, the packet is dropped and counted.
   - The N3 MTU check uses the chosen access's tunnel.
 - **Uplink.** The two accesses' TEIDs are two `UPLINK` entries.
@@ -191,8 +195,9 @@ AMF) are later items.
 - **Module `atsss`** holds the MARs and computes `share`. It runs on
   every change: MAR, availability, a new measurement, UE assistance, or
   a session update.
-  - Active-Standby: the active access if available; else the standby
-    access, if there is one; else the active access anyway.
+  - Active-Standby: the active access if available, else the standby
+    access. With Thresholds, the standby access while the active one is
+    over them and the standby one is not.
   - Smallest Delay: the access with the smaller measured RTT. With no
     RTT yet, 3GPP access.
   - Load Balancing:
@@ -205,8 +210,10 @@ AMF) are later items.
   - Priority-based: the high-priority access. When it is over a
     threshold, half the flows spill to the low-priority access. When it
     is unavailable, everything goes to the low-priority access.
-  - In every mode, only the accesses that are present and available
-    count. With none available, `share` is 255.
+  - In every mode, only the accesses that are present, forwarding and
+    available count. When none is available, the present and forwarding
+    ones still do: availability may be stale, and the tunnels are there.
+    With none present, `share` is 255.
 - **Module `pmf`** encodes and decodes PMFP, and runs the procedures:
   - It answers ECHO REQUEST on the access it came from, with the same
     length.
@@ -272,6 +279,8 @@ AMF) are later items.
   PSA.
 - Per-flow splitting follows the weights only approximately, and a
   single large flow can't be split.
+- Downlink packets that userspace sends (held while buffering, or too
+  long for N3) go over the downlink rule's access, not the steered one.
 - PMF messages and RTT and PLR probes go through userspace. They are
   low-rate.
 - An MA PDU session in corus does not yet reach a UE end to end. Doing

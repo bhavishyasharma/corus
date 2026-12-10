@@ -86,15 +86,15 @@ use aya_ebpf::maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, PerCpuHas
 use aya_ebpf::programs::XdpContext;
 use core::ffi::c_void;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_FLOOD, BUFFERED_MAX, BUFFERED_RECORD,
-    BUFFERED_SPACE, BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_FRAMED_ROUTES, CONFIG_N3_ADDRESS,
-    CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_N6_TUNNELS6, CONFIG_REDIRECTING, CONFIG_REDUNDANT, COUNTER_DOWNLINK,
-    COUNTER_DROPPED, COUNTER_UPLINK, COUNTERS, DownlinkRule, ELIMINATION_WINDOW, ETHERNET_NETWORKS, EthFlowKey,
-    FlowKey, FlowPolicerKey, FlowValue, GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, MacEntry, MacKey,
-    N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Endpoint6, N6Tunnel, PPI_PRESENT, PacketRates, Policer, ProxyKey,
-    RATE_WINDOWS, REDIRECTS as REDIRECT_ENTRIES, REDUNDANT_RECORD, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL,
-    ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, RateWindow, RedirectKey, Redundant, SEEN, STEERS as STEER_ENTRIES,
-    Steer, UplinkRule, Usage, redundancy_key, remote_v4,
+    ACCESS_MULTI, ACCESS_NON_3GPP, ACTION_BUFFER, ACTION_FORWARD, ACTION_RELAY, ACTION_TUNNEL, BUFFERED_FLOOD,
+    BUFFERED_MAX, BUFFERED_RECORD, BUFFERED_SPACE, BUFFERED_UPLINK, Bucket, CONFIG_ENTRIES, CONFIG_FRAMED_ROUTES,
+    CONFIG_MULTI_ACCESS, CONFIG_N3_ADDRESS, CONFIG_N3_ADDRESS6, CONFIG_N3_MTU, CONFIG_N6_TUNNELS6, CONFIG_PMF_ADDRESS,
+    CONFIG_PMF_ADDRESS6, CONFIG_REDIRECTING, CONFIG_REDUNDANT, COUNTER_DOWNLINK, COUNTER_DROPPED, COUNTER_UPLINK,
+    COUNTERS, DownlinkRule, ELIMINATION_WINDOW, ETHERNET_NETWORKS, EthFlowKey, FlowKey, FlowPolicerKey, FlowValue,
+    GTPU_PORT, LEARNED_RECORD, LINK_LOCAL6, MacEntry, MacKey, N6_TUNNELS as N6_TUNNEL_ENTRIES, N6Endpoint, N6Endpoint6,
+    N6Tunnel, NO_ACCESS, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS, REDIRECTS as REDIRECT_ENTRIES,
+    REDUNDANT_RECORD, ROUTE_CP, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, RateWindow,
+    RedirectKey, Redundant, SEEN, STEERS as STEER_ENTRIES, Steer, UplinkRule, Usage, redundancy_key, remote_v4,
 };
 
 #[unsafe(no_mangle)]
@@ -245,6 +245,14 @@ static REDUNDANT: HashMap<u64, Redundant> = HashMap::with_max_entries(65_536, 0)
 /// (`ELIMINATE_MAP`); allocated as flows are added.
 #[map(name = "ELIMINATE")]
 static ELIMINATE: HashMap<u64, [u64; ELIMINATION_WINDOW]> = HashMap::with_max_entries(16_384, BPF_F_NO_PREALLOC);
+
+/// ATSSS (ADR 0014): the share over 3GPP access of multi-access QoS
+/// flows' downlink (`STEERING_MAP`), and their non-3GPP access's tunnel
+/// (`ACCESS_RULES_MAP`).
+#[map(name = "STEERING")]
+static STEERING: HashMap<u64, u32> = HashMap::with_max_entries(65_536, 0);
+#[map(name = "ACCESS_RULES")]
+static ACCESS_RULES: HashMap<u64, DownlinkRule> = HashMap::with_max_entries(65_536, 0);
 
 /// Downlink packets for userspace to send down their flow's second
 /// tunnel (`REDUNDANT_COPIES_MAP`).
@@ -414,7 +422,8 @@ fn flow_policer(session: u32, qfi: u8, octets: u64, uplink: bool) -> (bool, bool
     let key = FlowPolicerKey {
         session,
         qfi,
-        _pad: [0; 3],
+        access: 0,
+        _pad: [0; 2],
     };
     match FLOW_POLICERS.get_ptr_mut(&key) {
         Some(p) => (take(p, octets, uplink), unsafe { (*p).gbr } != 0),
@@ -447,20 +456,22 @@ fn take(p: *mut Policer, octets: u64, uplink: bool) -> bool {
 }
 
 /// Add one packet of `octets` to the usage of the UE's QoS flow `qfi`, in
-/// its direction. A flow with no entry (no session asked for usage) is not
-/// counted.
-fn add_usage(session: u32, qfi: u8, octets: u64, uplink: bool) {
-    usage(session, qfi, octets, uplink)
+/// its direction, over `access` (0, or [`ACCESS_NON_3GPP`] for an MA PDU
+/// session's non-3GPP access). A flow with no entry (no session asked for
+/// usage) is not counted.
+fn add_usage(session: u32, qfi: u8, octets: u64, uplink: bool, access: u8) {
+    usage(session, qfi, octets, uplink, access)
 }
 
 /// [`add_usage`], inlined: for a function a call deeper would take the
 /// call chain over the verifier's stack limit.
 #[inline(always)]
-fn usage(session: u32, qfi: u8, octets: u64, uplink: bool) {
+fn usage(session: u32, qfi: u8, octets: u64, uplink: bool, access: u8) {
     let key = FlowPolicerKey {
         session,
         qfi,
-        _pad: [0; 3],
+        access,
+        _pad: [0; 2],
     };
     if let Some(u) = USAGE.get_ptr_mut(&key) {
         // This CPU's own copy: no other CPU writes it.
@@ -724,6 +735,11 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
             u64::from(rule.session) | u64::from(qfi) << 32,
         ));
     }
+    // An MA PDU session's PMF message (ATSSS, ADR 0014): the whole G-PDU
+    // goes to userspace, which answers it over the access it came on.
+    if rule.access & ACCESS_MULTI != 0 && to_pmf(ctx, (ETH + outer + UDP + header) as u32) {
+        return Ok(XDP_PASS);
+    }
     // Into a tunnel, but too long for N3 once encapsulated anew: userspace
     // relays it, and the kernel fragments the outer packet.
     let mtu = config(CONFIG_N3_MTU) as usize;
@@ -831,7 +847,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
             let steer = *steer;
             if steer.ifindex != 0 {
                 count(COUNTER_UPLINK);
-                add_usage(rule.session, counted_qfi, octets, true);
+                add_usage(rule.session, counted_qfi, octets, true, rule.access & ACCESS_NON_3GPP);
                 unsafe {
                     ptr::write_unaligned(at::<[u8; 6]>(ctx, 0)?, steer.dmac);
                     ptr::write_unaligned(at::<[u8; 6]>(ctx, 6)?, steer.smac);
@@ -853,7 +869,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
             return Ok(XDP_DROP);
         }
         count(COUNTER_UPLINK);
-        add_usage(rule.session, counted_qfi, octets, true);
+        add_usage(rule.session, counted_qfi, octets, true, rule.access & ACCESS_NON_3GPP);
         return if t.ipv6 != 0 {
             Ok(n6_tunnel6(ctx, f.index, octets as u32, 0, false))
         } else if t.port == 0 {
@@ -890,7 +906,7 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
     };
     if !tunnel {
         count(COUNTER_UPLINK);
-        add_usage(rule.session, counted_qfi, octets, true);
+        add_usage(rule.session, counted_qfi, octets, true, rule.access & ACCESS_NON_3GPP);
         return Ok(XDP_PASS);
     }
     let Some(target) = (unsafe { TUNNELS.get(&teid) }) else {
@@ -904,7 +920,13 @@ fn uplink(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(XDP_DROP);
     }
     count(if toward_ue { COUNTER_DOWNLINK } else { COUNTER_UPLINK });
-    add_usage(rule.session, counted_qfi, octets, !toward_ue);
+    add_usage(
+        rule.session,
+        counted_qfi,
+        octets,
+        !toward_ue,
+        rule.access & ACCESS_NON_3GPP,
+    );
     // The QFI goes with the packet; the container says its direction.
     let out_qfi = if qfi != 0 { qfi } else { target.qfi };
     encapsulate(
@@ -1018,7 +1040,13 @@ fn ethernet_uplink(
         }
         unsafe { ptr::write_unaligned(at::<[u8; ETH]>(ctx, 0)?, eth) };
         count(if toward_ue { COUNTER_DOWNLINK } else { COUNTER_UPLINK });
-        add_usage(rule.session, counted_qfi, octets, !toward_ue);
+        add_usage(
+            rule.session,
+            counted_qfi,
+            octets,
+            !toward_ue,
+            rule.access & ACCESS_NON_3GPP,
+        );
         let out_qfi = if qfi != 0 { qfi } else { target.qfi };
         return encapsulate(
             ctx,
@@ -1053,7 +1081,7 @@ fn ethernet_uplink(
     // program's stack.
     let _ = learn(ctx, rule.session, ifindex);
     count(COUNTER_UPLINK);
-    add_usage(rule.session, counted_qfi, octets, true);
+    add_usage(rule.session, counted_qfi, octets, true, rule.access & ACCESS_NON_3GPP);
     Ok(unsafe { bpf_redirect(ifindex, 0) } as u32)
 }
 
@@ -1193,7 +1221,7 @@ fn ethernet_downlink(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(XDP_DROP);
     }
     count(COUNTER_DOWNLINK);
-    add_usage(rule.session, qfi, len as u64, false);
+    add_usage(rule.session, qfi, len as u64, false, 0);
     // Room for an outer Ethernet header: the frame is then where an IP
     // packet would be.
     if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(ETH as i32)) } != 0 {
@@ -1550,9 +1578,30 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
     // fragments the outer packet.
     // (With redundant flows about, as if with a DL QFI Sequence Number,
     // which takes the PPI's room.)
+    // ATSSS (ADR 0014): a multi-access QoS flow's packet goes over 3GPP
+    // access, the rule's tunnel, or over non-3GPP access, by its flow.
+    let mut access = 0;
+    if config(CONFIG_MULTI_ACCESS) != 0 {
+        access = access_of(ctx, redundancy_key(rule.session, qfi), u32::from(ipv6));
+        if access > 1 {
+            count(COUNTER_DROPPED);
+            return Ok(XDP_DROP);
+        }
+    }
+    let out = if access == 0 {
+        &rule
+    } else {
+        match unsafe { ACCESS_RULES.get(&redundancy_key(rule.session, qfi)) } {
+            Some(r) if r.ifindex != 0 => r,
+            _ => {
+                count(COUNTER_DROPPED);
+                return Ok(XDP_DROP);
+            }
+        }
+    };
     let mtu = config(CONFIG_N3_MTU) as usize;
     let long = ppp(marks, false) || config(CONFIG_REDUNDANT) != 0;
-    if mtu != 0 && outer_len(&rule, long) + inner_len > mtu {
+    if mtu != 0 && outer_len(out, long) + inner_len > mtu {
         buffer(ctx, rule.session, inner_len, 0);
         return Ok(XDP_DROP);
     }
@@ -1567,8 +1616,81 @@ fn downlink(ctx: &XdpContext) -> Result<u32, ()> {
         );
 
     count(COUNTER_DOWNLINK);
-    add_usage(rule.session, qfi, inner_len as u64, false);
-    encapsulate(ctx, &rule, qfi, marks, false, inner_len, numbered)
+    add_usage(rule.session, qfi, inner_len as u64, false, access as u8);
+    encapsulate(ctx, out, qfi, marks, false, inner_len, numbered)
+}
+
+/// ATSSS steering (ADR 0014): which access the downlink packet after the
+/// Ethernet header (IPv6 if `ipv6`) of multi-access QoS flow `key` goes
+/// over: 0 for 3GPP access, 1 for non-3GPP access, 2 for none (dropped).
+/// A flow that is not multi-access goes over 3GPP access. Between all
+/// and nothing, a hash of the packet's addresses, protocol and ports in
+/// 0–99, against the share over 3GPP access, keeps each flow on one
+/// access. Not inlined: `upf_n6`'s stack is at the limit (ADR 0013).
+#[inline(never)]
+fn access_of(ctx: &XdpContext, key: u64, ipv6: u32) -> u32 {
+    let Some(share) = (unsafe { STEERING.get(&key) }) else {
+        return 0;
+    };
+    match *share {
+        NO_ACCESS => 2,
+        s if s >= 100 => 0,
+        0 => 1,
+        s => match flow_hash(ctx, ipv6 != 0) {
+            Ok(h) if h % 100 < u64::from(s) => 0,
+            Ok(_) => 1,
+            Err(()) => 0,
+        },
+    }
+}
+
+/// A hash of a downlink packet's flow: its addresses, protocol and ports.
+#[inline(always)]
+fn flow_hash(ctx: &XdpContext, ipv6: bool) -> Result<u64, ()> {
+    let (proto, port) = proto_port(ctx, ipv6, 0)?;
+    let ue_port = proto_port(ctx, ipv6, 2)?.1;
+    let mut h = u64::from(proto) | u64::from(port) << 8 | u64::from(ue_port) << 24;
+    if ipv6 {
+        h ^= raw64(ctx, ETH + 8)? ^ raw64(ctx, ETH + 16)?.rotate_left(17) ^ raw64(ctx, ETH + 24)?.rotate_left(31);
+        h ^= raw64(ctx, ETH + 32)?.rotate_left(47);
+    } else {
+        h ^= u64::from(raw32(ctx, ETH + 12)?) << 32 | u64::from(raw32(ctx, ETH + 16)?);
+    }
+    // Fibonacci hashing: the multiplication mixes every bit into the top.
+    Ok(h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32)
+}
+
+/// Whether the inner packet at `offset` (after the outer headers) of an
+/// MA PDU session's G-PDU is UDP to the PMF's address (ADR 0014). Not
+/// inlined; it reads with `bpf_xdp_load_bytes`, as the GTP-U header's
+/// length varies.
+#[inline(never)]
+fn to_pmf(ctx: &XdpContext, offset: u32) -> bool {
+    let mut ip = [0u8; IPV6];
+    let ptr = ip.as_mut_ptr() as *mut c_void;
+    if unsafe { bpf_xdp_load_bytes(ctx.ctx, offset, ptr, IPV4 as u32) } != 0 {
+        return false;
+    }
+    if ip[0] == 0x45 {
+        let pmf = config(CONFIG_PMF_ADDRESS);
+        return ip[9] == IPPROTO_UDP && pmf != 0 && u32::from_ne_bytes([ip[16], ip[17], ip[18], ip[19]]) == pmf;
+    }
+    if ip[0] >> 4 != 6 || ip[6] != IPPROTO_UDP || unsafe { bpf_xdp_load_bytes(ctx.ctx, offset, ptr, IPV6 as u32) } != 0
+    {
+        return false;
+    }
+    let mut i = 0;
+    let mut any = 0;
+    while i < 4 {
+        let word = config(CONFIG_PMF_ADDRESS6 + i as u32);
+        let at = 24 + 4 * i;
+        if u32::from_ne_bytes([ip[at], ip[at + 1], ip[at + 2], ip[at + 3]]) != word {
+            return false;
+        }
+        any |= word;
+        i += 1;
+    }
+    any != 0
 }
 
 /// The protocol and the source and destination ports (host order) of the
@@ -1682,7 +1804,7 @@ fn non_ip_uplink(ctx: &XdpContext, tunnel: u64, flow: u64) -> u32 {
     match tunnel6(ctx, tunnel as u32, len as usize, session, true) {
         Ok(action) => {
             count(COUNTER_UPLINK);
-            add_usage(flow as u32, (flow >> 32) as u8, tunnel >> 32, true);
+            add_usage(flow as u32, (flow >> 32) as u8, tunnel >> 32, true, 0);
             action
         }
         Err(()) => {

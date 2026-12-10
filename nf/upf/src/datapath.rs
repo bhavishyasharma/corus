@@ -117,6 +117,14 @@ pub trait Datapath: Send + Sync + std::fmt::Debug {
     /// Eliminate the duplicates among the uplink packets of the session's
     /// QoS flow `qfi` (by their UL QFI Sequence Number), or stop.
     fn set_eliminate(&self, session: u32, qfi: u8, on: bool) -> anyhow::Result<()>;
+    /// ATSSS (ADR 0014): how the downlink of the session's QoS flow `qfi`
+    /// is split: the share over 3GPP access in percent (the downlink
+    /// rule's tunnel), or [`corus_upf_common::NO_ACCESS`], and the
+    /// non-3GPP access's tunnel; `None` stops.
+    fn set_steering(&self, session: u32, qfi: u8, steering: Option<(u32, DownlinkRule)>) -> anyhow::Result<()>;
+    /// The PMF's addresses: multi-access sessions' uplink UDP packets to
+    /// them go to userspace.
+    fn set_pmf(&self, ipv4: Option<std::net::Ipv4Addr>, ipv6: Option<std::net::Ipv6Addr>) -> anyhow::Result<()>;
     /// A redirect address (traffic redirection, TS 29.244 §5.4.7) at
     /// `index`, for uplink flows' [`corus_upf_common::ROUTE_REDIRECT`].
     fn set_redirect(&self, index: u32, address: std::net::Ipv4Addr) -> anyhow::Result<()>;
@@ -186,6 +194,10 @@ pub struct Memory {
     /// [`corus_upf_common::redundancy_key`].
     pub redundant: Mutex<HashMap<u64, Redundant>>,
     pub eliminating: Mutex<std::collections::HashSet<u64>>,
+    /// ATSSS steering by [`corus_upf_common::redundancy_key`], and the
+    /// PMF's addresses.
+    pub steering: Mutex<HashMap<u64, (u32, DownlinkRule)>>,
+    pub pmf: Mutex<(Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>)>,
     /// Redirect addresses by index.
     pub redirects: Mutex<HashMap<u32, std::net::Ipv4Addr>>,
     /// Ethernet PDU sessions' downlink rules by session index.
@@ -225,6 +237,8 @@ impl Default for Memory {
             redirects: Mutex::default(),
             redundant: Mutex::default(),
             eliminating: Mutex::default(),
+            steering: Mutex::default(),
+            pmf: Mutex::default(),
             ethernet_downlink: Mutex::default(),
             macs: Mutex::default(),
             mac_seen: Mutex::default(),
@@ -500,6 +514,20 @@ impl Datapath for Memory {
         } else {
             all.remove(&redundancy_key(session, qfi));
         }
+        Ok(())
+    }
+
+    fn set_steering(&self, session: u32, qfi: u8, steering: Option<(u32, DownlinkRule)>) -> anyhow::Result<()> {
+        let mut all = self.steering.lock().unwrap_or_else(|e| e.into_inner());
+        match steering {
+            Some(s) => all.insert(redundancy_key(session, qfi), s),
+            None => all.remove(&redundancy_key(session, qfi)),
+        };
+        Ok(())
+    }
+
+    fn set_pmf(&self, ipv4: Option<std::net::Ipv4Addr>, ipv6: Option<std::net::Ipv6Addr>) -> anyhow::Result<()> {
+        *self.pmf.lock().unwrap_or_else(|e| e.into_inner()) = (ipv4, ipv6);
         Ok(())
     }
 

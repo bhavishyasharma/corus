@@ -23,7 +23,34 @@ pub struct Config {
     /// Address pools the UPF allocates UEs' addresses from when the SMF
     /// asks it to (CHV4, TS 29.244 §5.21).
     pub ue_pools: Vec<UePool>,
+    /// The PMF of MA PDU sessions (ATSSS, ADR 0014).
+    pub pmf: PmfConfig,
     pub datapath: DatapathConfig,
+}
+
+/// The Performance Measurement Function of MA PDU sessions (ATSSS,
+/// TS 24.193 §5.4, ADR 0014).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PmfConfig {
+    /// The PMF's addresses, which UEs send PMF messages to over each
+    /// access. The UPF takes them from the sessions' uplink, so they need
+    /// not be routable. With neither, the UPF offers no PMF.
+    pub address: Option<Ipv4Addr>,
+    pub address6: Option<std::net::Ipv6Addr>,
+    /// The UDP ports given to sessions, first and last: two per session
+    /// (one per access), and two more per QoS flow measured on its own.
+    pub ports: (u16, u16),
+}
+
+impl Default for PmfConfig {
+    fn default() -> Self {
+        PmfConfig {
+            address: None,
+            address6: None,
+            ports: (20000, 29999),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

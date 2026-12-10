@@ -33,18 +33,25 @@ pub(super) const AVERAGING_WINDOW: Duration = Duration::from_millis(2000);
 #[derive(Debug, Clone, Default)]
 pub(super) struct Srr {
     pub monitors: Vec<Monitor>,
+    /// Access Availability Control Information with RRCA: report when an
+    /// MA PDU session's access becomes available or unavailable (ATSSS,
+    /// §5.20.2.3).
+    pub availability: bool,
 }
 
 impl Srr {
     /// A Create SRR: its ID and the rule.
     pub fn parse(ie: &Ie, now: Instant) -> Result<(u8, Srr), corus_pfcp::Error> {
         let id = ies::read_uint(ie.child(t::SRR_ID).ok_or(corus_pfcp::Error::Invalid("no SRR ID"))?)? as u8;
-        Ok((id, Srr::from_controls(controls(ie)?, now)))
+        let mut srr = Srr::from_controls(controls(ie)?, now);
+        srr.availability = availability(ie);
+        Ok((id, srr))
     }
 
     fn from_controls(controls: Vec<QosMonitoringControl>, now: Instant) -> Srr {
         Srr {
             monitors: controls.into_iter().map(|c| Monitor::new(c, now)).collect(),
+            availability: false,
         }
     }
 
@@ -52,6 +59,9 @@ impl Srr {
     /// Monitoring that goes on keeps its measurements; what stops is
     /// reported, as QoS Monitoring Reports.
     pub fn update(&mut self, ie: &Ie, counts: &HashMap<u8, Usage>, now: Instant) -> Result<Vec<Ie>, corus_pfcp::Error> {
+        if ie.child(t::ACCESS_AVAILABILITY_CONTROL_INFORMATION).is_some() {
+            self.availability = availability(ie);
+        }
         let mut old = std::mem::take(&mut self.monitors);
         for control in controls(ie)? {
             match old.iter().position(|m| m.control == control) {
@@ -133,6 +143,12 @@ impl Srr {
             .filter(|m| m.measures_rate())
             .flat_map(|m| m.control.qfis.iter().copied())
     }
+}
+
+/// Whether a Create or Update SRR asks for access availability reports.
+fn availability(ie: &Ie) -> bool {
+    ie.child(t::ACCESS_AVAILABILITY_CONTROL_INFORMATION)
+        .is_some_and(corus_pfcp::atsss::reports_access_availability)
 }
 
 fn controls(ie: &Ie) -> Result<Vec<QosMonitoringControl>, corus_pfcp::Error> {

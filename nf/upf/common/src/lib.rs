@@ -56,7 +56,32 @@ pub const CONFIG_FRAMED_ROUTES: u32 = 8;
 /// programs then look flows up in [`REDUNDANT_MAP`] and
 /// [`ELIMINATE_MAP`].
 pub const CONFIG_REDUNDANT: u32 = 9;
-pub const CONFIG_ENTRIES: u32 = 10;
+/// Non-zero once any session is multi-access (ATSSS, ADR 0014): the
+/// programs then look QoS flows up in [`STEERING_MAP`], and the uplink of
+/// multi-access sessions for packets to the PMF.
+pub const CONFIG_MULTI_ACCESS: u32 = 10;
+/// The PMF's IPv4 address (as [`be_key`] makes it), and its IPv6 address
+/// in four entries from [`CONFIG_PMF_ADDRESS6`]: a multi-access session's
+/// uplink UDP packets to it go to userspace (ADR 0014). 0: none.
+pub const CONFIG_PMF_ADDRESS: u32 = 11;
+pub const CONFIG_PMF_ADDRESS6: u32 = 12;
+pub const CONFIG_ENTRIES: u32 = 16;
+
+/// ATSSS (ADR 0014): how a multi-access QoS flow's downlink is split, by
+/// [`redundancy_key`]: a `u32` whose low octet is the share over 3GPP
+/// access in percent (100 all, 0 none), or [`NO_ACCESS`].
+pub const STEERING_MAP: &str = "STEERING";
+/// In [`STEERING_MAP`]: no access is usable; the downlink is dropped.
+pub const NO_ACCESS: u32 = 255;
+/// The non-3GPP access's tunnel of a multi-access QoS flow, by
+/// [`redundancy_key`]: a [`DownlinkRule`].
+pub const ACCESS_RULES_MAP: &str = "ACCESS_RULES";
+/// [`UplinkRule::access`] and [`FlowPolicerKey::access`]: the non-3GPP
+/// access.
+pub const ACCESS_NON_3GPP: u8 = 0x01;
+/// [`UplinkRule::access`]: the session is multi-access, so packets to
+/// the PMF go to userspace.
+pub const ACCESS_MULTI: u8 = 0x02;
 
 /// Redundant transmission on N3 (TS 29.244 §5.24.2, ADR 0013): the second
 /// downlink tunnel of a QoS flow whose packets are duplicated, by
@@ -568,6 +593,7 @@ impl UplinkRule {
         b[12..16].copy_from_slice(&self.ethernet.to_ne_bytes());
         b[16..24].copy_from_slice(&self.ue_ipv6.to_ne_bytes());
         b[24..28].copy_from_slice(&self.n6_tunnel.to_ne_bytes());
+        b[28] = self.access;
         b
     }
 
@@ -582,7 +608,8 @@ impl UplinkRule {
             ethernet: u32::from_ne_bytes([b[12], b[13], b[14], b[15]]),
             ue_ipv6: u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
             n6_tunnel: u32::from_ne_bytes([b[24], b[25], b[26], b[27]]),
-            _pad: 0,
+            access: b[28],
+            _pad: [0; 3],
         }
     }
 }
@@ -666,7 +693,10 @@ pub struct UplinkRule {
     /// index in [`N6_TUNNEL_MAP`] plus one; its payloads go there in
     /// UDP/IPv6 from its address in [`NON_IP_MAP`]. 0: not one.
     pub n6_tunnel: u32,
-    pub _pad: u32,
+    /// For a multi-access session (ATSSS, ADR 0014): [`ACCESS_NON_3GPP`]
+    /// if the tunnel is the non-3GPP access's, and [`ACCESS_MULTI`].
+    pub access: u8,
+    pub _pad: [u8; 3],
 }
 
 /// Downlink: what to do with a packet to a UE arriving on N6, keyed by the
@@ -789,7 +819,8 @@ mod tests {
             ethernet: 0,
             ue_ipv6: be_key6([0xfd, 0, 0, 0x45, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
             n6_tunnel: 3,
-            _pad: 0,
+            access: 0,
+            _pad: [0; 3],
         };
         assert_eq!(UplinkRule::from_bytes(&up.to_bytes()), up);
         let down = DownlinkRule {
@@ -1021,7 +1052,10 @@ pub fn be_port(port: u16) -> u16 {
 pub struct FlowPolicerKey {
     pub session: u32,
     pub qfi: u8,
-    pub _pad: [u8; 3],
+    /// In `USAGE`: the access the traffic went over, 0 or
+    /// [`ACCESS_NON_3GPP`] (ATSSS, ADR 0014); 0 in `FLOW_POLICERS`.
+    pub access: u8,
+    pub _pad: [u8; 2],
 }
 
 impl FlowPolicerKey {
@@ -1031,6 +1065,7 @@ impl FlowPolicerKey {
         let mut b = [0u8; Self::SIZE];
         b[0..4].copy_from_slice(&self.session.to_ne_bytes());
         b[4] = self.qfi;
+        b[5] = self.access;
         b
     }
 }

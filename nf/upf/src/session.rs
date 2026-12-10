@@ -39,13 +39,16 @@ use corus_pfcp::ies::{self, FSeid, FTeid, NodeId, OuterHeaderCreation, apply_act
 use corus_pfcp::types::{ie as t, message as m};
 use corus_pfcp::{Ie, Message};
 
+mod atsss;
 mod monitoring;
+use atsss::MultiAccess;
+use corus_pfcp::atsss::{self as ma, Access};
 use corus_types::flow::FlowDescription;
 use corus_upf_common::{
-    ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule, EthFlowKey, FlowKey,
-    FlowPolicerKey, FlowValue, MacKey, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS, ROUTE_CP,
-    ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, Redundant, UplinkRule,
-    Usage, be_key, be_key6, be_port, remote_v4,
+    ACCESS_MULTI, ACCESS_NON_3GPP, ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, DownlinkRule,
+    EthFlowKey, FlowKey, FlowPolicerKey, FlowValue, MacKey, PPI_PRESENT, PacketRates, Policer, ProxyKey, RATE_WINDOWS,
+    ROUTE_CP, ROUTE_DEFAULT, ROUTE_LOCAL, ROUTE_N6_TUNNEL, ROUTE_REDIRECT, ROUTE_STEER, ROUTE_TUNNEL, Redundant,
+    UplinkRule, Usage, be_key, be_key6, be_port, remote_v4,
 };
 use monitoring::Srr;
 
@@ -89,6 +92,13 @@ struct Pdr {
     framed: Vec<ies::FramedRoute>,
     /// Its second Local F-TEID, for redundant transmission (ADR 0013).
     redundant: Option<RedundantTeid>,
+    /// The access its PDI's Source Interface Type names (an MA PDU
+    /// session's uplink, ADR 0014): non-3GPP for N3 Trusted or Untrusted
+    /// Non-3GPP Access, else 3GPP.
+    access: Access,
+    /// Its MAR (a downlink PDR of an MA PDU session): the FARs of both
+    /// accesses, in place of a FAR ID.
+    mar_id: Option<u16>,
 }
 
 /// The second Local F-TEID of an uplink PDR, on which the gNB sends the
@@ -122,6 +132,7 @@ struct Pdi {
     /// Its Redundant Transmission Detection Parameters: absent (`None`),
     /// null length (`Some(None)`: none), or the second F-TEID.
     redundant: Option<Option<RedundantTeid>>,
+    access: Access,
 }
 
 /// A QER: its QFI, MBR (uplink, downlink, kbit/s) and gates.
@@ -313,7 +324,7 @@ fn check_headers(session: &Session, ipv6: bool) -> Result<(), Reject> {
     let mut tunnels: HashMap<u32, OuterHeaderCreation> = HashMap::new();
     for (id, pdr) in &session.pdrs {
         let failed = Reject::failed(RULE_PDR, u32::from(*id));
-        let far = pdr.far_id.and_then(|f| session.fars.get(&f));
+        let far = far_of(session, pdr);
         let forwarding = far.is_some_and(|f| f.action & apply_action::FORW != 0);
         let to_core = forwarding && far.is_some_and(|f| f.destination != Some(interface::ACCESS));
         let tunnel = far.filter(|_| forwarding).and_then(|f| f.outer_header);
@@ -381,7 +392,7 @@ fn check_non_ip(session: &Session) -> Result<(), Reject> {
         .values()
         .filter(|p| p.source_interface == interface::ACCESS)
     {
-        let Some((id, far)) = pdr.far_id.and_then(|id| Some((id, session.fars.get(&id)?))) else {
+        let Some((id, far)) = far_id_of(session, pdr).and_then(|id| Some((id, session.fars.get(&id)?))) else {
             continue;
         };
         let to_core = far.action & apply_action::FORW != 0 && far.destination != Some(interface::ACCESS);
@@ -542,6 +553,11 @@ struct Session {
     /// flows whose duplicates are eliminated, by QFI.
     redundant_dl: BTreeMap<u8, Redundant>,
     eliminating: std::collections::BTreeSet<u8>,
+    /// ATSSS (ADR 0014): its MARs and the state of its accesses, and the
+    /// steering the datapath has, by QFI: the share over 3GPP access and
+    /// the non-3GPP access's tunnel.
+    atsss: MultiAccess,
+    steering: BTreeMap<u8, (u32, DownlinkRule)>,
 }
 
 /// At most how many MAC addresses the UPF learns behind one Ethernet PDU
@@ -716,6 +732,7 @@ const RULE_PDR: u8 = 0;
 const RULE_FAR: u8 = 1;
 const RULE_QER: u8 = 2;
 const RULE_URR: u8 = 3;
+const RULE_MAR: u8 = 5;
 const RULE_SRR: u8 = 6;
 
 impl Reject {
@@ -754,12 +771,13 @@ impl Reject {
         let mut out = vec![ies::cause(self.cause)];
         out.extend(self.offending.map(ies::offending_ie));
         if let Some((kind, id)) = self.failed_rule {
-            // A PDR ID has two octets; FAR, QER and URR IDs four.
+            // PDR and MAR IDs have two octets, SRR IDs one; FAR, QER and
+            // URR IDs four.
             let mut v = vec![kind & 0x1f];
-            if kind == RULE_PDR {
-                v.extend_from_slice(&(id as u16).to_be_bytes());
-            } else {
-                v.extend_from_slice(&id.to_be_bytes());
+            match kind {
+                RULE_PDR | RULE_MAR => v.extend_from_slice(&(id as u16).to_be_bytes()),
+                RULE_SRR => v.push(id as u8),
+                _ => v.extend_from_slice(&id.to_be_bytes()),
             }
             out.push(Ie::new(t::FAILED_RULE_ID, v));
         }
@@ -814,6 +832,9 @@ pub struct Sessions {
     proxies: Mutex<HashMap<ProxyKey, u32>>,
     /// The session (by index) each framed route goes to.
     framed_routes: Mutex<HashMap<ies::FramedRoute, u32>>,
+    /// The PMF of MA PDU sessions (ADR 0014), and its UDP ports in use.
+    pmf: crate::config::PmfConfig,
+    pmf_ports: Mutex<std::collections::BTreeSet<u16>>,
 }
 
 impl Sessions {
@@ -841,6 +862,37 @@ impl Sessions {
             macs: Mutex::default(),
             framed_routes: Mutex::default(),
             proxies: Mutex::default(),
+            pmf: crate::config::PmfConfig::default(),
+            pmf_ports: Mutex::default(),
+        }
+    }
+
+    /// The PMF of MA PDU sessions (ATSSS, ADR 0014): the datapath hands
+    /// their uplink packets to its addresses to userspace.
+    pub fn with_pmf(mut self, pmf: crate::config::PmfConfig) -> Self {
+        if (pmf.address.is_some() || pmf.address6.is_some())
+            && let Err(e) = self.datapath.set_pmf(pmf.address, pmf.address6)
+        {
+            tracing::warn!(error = %e, "setting the PMF's address failed");
+        }
+        self.pmf = pmf;
+        self
+    }
+
+    /// Two free PMF ports, one per access, if there are.
+    fn allocate_pmf_ports(&self) -> Option<[u16; 2]> {
+        let mut used = self.pmf_ports.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, last) = self.pmf.ports;
+        let mut free = (first..=last).filter(|p| *p != 0 && !used.contains(p));
+        let ports = [free.next()?, free.next()?];
+        used.extend(ports);
+        Some(ports)
+    }
+
+    fn release_pmf_ports(&self, ports: impl IntoIterator<Item = [u16; 2]>) {
+        let mut used = self.pmf_ports.lock().unwrap_or_else(|e| e.into_inner());
+        for p in ports.into_iter().flatten() {
+            used.remove(&p);
         }
     }
 
@@ -1054,6 +1106,105 @@ impl Sessions {
         Ok(())
     }
 
+    /// An MA PDU session's MARs (ATSSS, ADR 0014): ATSSS-LL only, without
+    /// the Redundant steering mode; FARs that exist and forward to the
+    /// access side; one MAR per QoS flow, on downlink PDRs.
+    fn check_mars(&self, session: &Session) -> Result<(), Reject> {
+        let unsupported = Reject {
+            offending: Some(t::CREATE_MAR),
+            ..Reject::new(cause::SERVICE_NOT_SUPPORTED)
+        };
+        // An Ethernet MA PDU session's PMF would use MAC addresses.
+        if !session.atsss.mars.is_empty() && (session.ethernet != 0 || session.non_ip) {
+            tracing::warn!("ATSSS for an Ethernet or Non-IP PDU session is not supported");
+            return Err(unsupported);
+        }
+        for (id, mar) in &session.atsss.mars {
+            if mar.functionality != ma::functionality::ATSSS_LL || mar.mode >= ma::mode::REDUNDANT {
+                tracing::warn!(
+                    mar = id,
+                    functionality = mar.functionality,
+                    mode = mar.mode,
+                    "steering not supported"
+                );
+                return Err(unsupported);
+            }
+            let failed = || Reject::failed(RULE_MAR, u32::from(*id));
+            for access in [&mar.three_gpp, &mar.non_three_gpp].into_iter().flatten() {
+                let far = session.fars.get(&access.far_id).ok_or_else(failed)?;
+                let tunnel_ok = far
+                    .outer_header
+                    .is_none_or(|o| o.address(true, self.n3_v6.is_some()).is_some());
+                if far.destination.is_some_and(|d| d != interface::ACCESS) || !tunnel_ok {
+                    tracing::warn!(mar = id, far = access.far_id, "a MAR's FAR must forward to an access");
+                    return Err(failed());
+                }
+            }
+        }
+        let mut flows: HashMap<u8, u16> = HashMap::new();
+        for (id, pdr) in &session.pdrs {
+            let Some(mar) = pdr.mar_id else { continue };
+            if !session.atsss.mars.contains_key(&mar) || pdr.source_interface != interface::CORE {
+                return Err(Reject::failed(RULE_PDR, u32::from(*id)));
+            }
+            if let Some(other) = flows.insert(pdr_qfi(session, pdr), mar)
+                && other != mar
+            {
+                tracing::warn!(mar, other, "two MARs for one QoS flow");
+                return Err(Reject::failed(RULE_MAR, u32::from(mar)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The answer to Provide ATSSS Control Information in `request`
+    /// (§5.20.2.2), if it has one: ATSSS-LL, and with PMFI the PMF's
+    /// address and two ports for the session, and two more for each QoS
+    /// flow measured on its own (PQPM). Ports the session has keep. With
+    /// no PMF address configured, there are no PMF Parameters.
+    fn provide_atsss(&self, session: &mut Session, request: &Message) -> Option<ma::AtsssParameters> {
+        request.ie(t::PROVIDE_ATSSS_CONTROL_INFORMATION)?;
+        let control = session.atsss.control.clone()?;
+        let has_pmf = self.pmf.address.is_some() || self.pmf.address6.is_some();
+        let wanted: Vec<Option<u8>> = match &control.pmf {
+            Some(p) if has_pmf => std::iter::once(None).chain(p.qfis.iter().map(|q| Some(*q))).collect(),
+            _ => Vec::new(),
+        };
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut session.atsss.pmf_ports)
+            .into_iter()
+            .partition(|(q, _)| wanted.contains(q));
+        self.release_pmf_ports(gone.into_iter().map(|(_, p)| p));
+        session.atsss.pmf_ports = kept;
+        for q in wanted {
+            if session.atsss.pmf_ports.iter().any(|(k, _)| *k == q) {
+                continue;
+            }
+            match self.allocate_pmf_ports() {
+                Some(p) => session.atsss.pmf_ports.push((q, p)),
+                None => tracing::warn!(qfi = ?q, "no PMF ports left"),
+            }
+        }
+        Some(ma::AtsssParameters {
+            atsss_ll: control.atsss_ll,
+            pmf: session
+                .atsss
+                .pmf_ports
+                .iter()
+                .map(|(q, [a, b])| {
+                    (
+                        *q,
+                        ma::PmfAddress {
+                            ipv4: self.pmf.address,
+                            ipv6: self.pmf.address6,
+                            port_3gpp: *a,
+                            port_non_3gpp: *b,
+                        },
+                    )
+                })
+                .collect(),
+        })
+    }
+
     pub fn with_pools(mut self, pools: Vec<crate::config::UePool>) -> Self {
         self.pools = pools;
         self
@@ -1191,7 +1342,7 @@ impl Sessions {
             .pdrs
             .values()
             .filter(|p| p.source_interface == interface::ACCESS)
-            .filter_map(|p| p.far_id.and_then(|f| session.fars.get(&f)))
+            .filter_map(|p| far_of(session, p))
             .find(|f| f.destination == Some(interface::CORE))
             .and_then(|f| f.network_instance.clone())
             .or_else(|| {
@@ -1342,6 +1493,8 @@ impl Sessions {
             mac_activity: HashMap::new(),
             redundant_dl: BTreeMap::new(),
             eliminating: std::collections::BTreeSet::new(),
+            atsss: MultiAccess::default(),
+            steering: BTreeMap::new(),
         };
         let mut chosen: Vec<Chosen> = Vec::new();
         let mut ue_chosen = Vec::new();
@@ -1379,6 +1532,13 @@ impl Sessions {
                 let (id, far) = parse_far(ie)?;
                 session.fars.insert(id, far);
             }
+            for ie in request.all(t::CREATE_MAR) {
+                let mar = ma::Mar::from_ie(ie)?;
+                session.atsss.mars.insert(mar.id, mar);
+            }
+            if let Some(ie) = request.ie(t::PROVIDE_ATSSS_CONTROL_INFORMATION) {
+                session.atsss.control = Some(ma::AtsssControl::from_ie(ie)?);
+            }
             self.check_far_targets(&session)?;
             self.check_framed_routes(&session)?;
             if session.non_ip {
@@ -1404,6 +1564,7 @@ impl Sessions {
             ue_chosen = self.choose_ue_addresses(&mut session)?;
             check_headers(&session, self.n3_v6.is_some())?;
             derive_qos(&mut session);
+            self.check_mars(&session)?;
             Ok(())
         })();
         if let Err(reject) = result {
@@ -1415,6 +1576,7 @@ impl Sessions {
             return Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(cp.seid), seq, ies);
         }
         let local_seid = self.next_seid.fetch_add(1, Ordering::Relaxed);
+        let atsss_parameters = self.provide_atsss(&mut session, request);
         self.classify(&mut session);
         self.install(&mut session);
         self.track_usage(&mut session);
@@ -1450,6 +1612,7 @@ impl Sessions {
             .to_ie(),
         ];
         ies.extend(self.pdr_teids(t::CREATED_PDR, chosen, ue_chosen, &from_cp, &teids));
+        ies.extend(atsss_parameters.map(|p| p.to_ie()));
         Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(cp.seid), seq, ies)
     }
 
@@ -1542,6 +1705,7 @@ impl Sessions {
             })
             .collect();
         let srrs_before = session.srrs.clone();
+        let atsss_before = session.atsss.clone();
         let teids_before = chosen_teids(session);
         let mut allocated = Vec::new();
         let had_ue = session.ue_allocated;
@@ -1561,6 +1725,7 @@ impl Sessions {
                     session.ue_allocated,
                 ) = backup;
                 session.srrs = srrs_before;
+                session.atsss = atsss_before;
                 self.release_teids(allocated);
                 // Addresses chosen for the failed request go back.
                 self.release_ue(UeAllocated {
@@ -1573,6 +1738,7 @@ impl Sessions {
         let teids_after = chosen_teids(session);
         self.release_teids(teids_before.difference(&teids_after).copied());
         let cp_seid = session.cp_seid;
+        let atsss_parameters = self.provide_atsss(session, request);
         let mbr = session.mbr;
         derive_qos(session);
         self.classify(session);
@@ -1618,6 +1784,7 @@ impl Sessions {
         let mut ies = self.pdr_teids(t::CREATED_PDR, applied.chosen, applied.ue_chosen, &from_cp, &teids);
         ies.extend(self.pdr_teids(t::UPDATED_PDR, applied.updated, Vec::new(), &from_cp, &teids));
         ies.extend(applied.removed_reports);
+        ies.extend(atsss_parameters.map(|p| p.to_ie()));
         session.stopped.extend(applied.stopped);
         ies.extend(rate_reports);
         // Usage reports asked for now (Query URR, or QAURR for all).
@@ -1701,9 +1868,13 @@ impl Sessions {
                 pdr.choose_ue = p.choose_ue;
                 pdr.application = p.application;
                 pdr.framed = p.framed;
+                pdr.access = p.access;
             }
             if let Some(far) = ie.child(t::FAR_ID) {
                 pdr.far_id = Some(ies::read_uint(far)? as u32);
+            }
+            if let Some(mar) = ie.child(t::MAR_ID) {
+                pdr.mar_id = Some(ma::read_mar_id(mar)?);
             }
             if let Some(ohr) = read_ohr(ie)? {
                 pdr.outer_header_removal = Some(ohr);
@@ -1873,6 +2044,29 @@ impl Sessions {
         for ie in request.all(t::REMOVE_FAR) {
             session.fars.remove(&rule_id(ie, t::FAR_ID)?);
         }
+        // MARs (ATSSS, ADR 0014), and what the SMF knows of the accesses'
+        // availability (§5.20.2.3).
+        for ie in request.all(t::CREATE_MAR) {
+            let mar = ma::Mar::from_ie(ie)?;
+            session.atsss.mars.insert(mar.id, mar);
+        }
+        for ie in request.all(t::UPDATE_MAR) {
+            let id = ma::read_mar_id(ie.child(t::MAR_ID).ok_or(Reject::missing(t::MAR_ID))?)?;
+            let failed = || Reject::failed(RULE_MAR, u32::from(id));
+            let mar = session.atsss.mars.get_mut(&id).ok_or_else(failed)?;
+            mar.update(ie).map_err(|_| failed())?;
+        }
+        for ie in request.all(t::REMOVE_MAR) {
+            let id = ma::read_mar_id(ie.child(t::MAR_ID).ok_or(Reject::missing(t::MAR_ID))?)?;
+            session.atsss.mars.remove(&id);
+        }
+        for ie in request.all(t::ACCESS_AVAILABILITY_INFORMATION) {
+            let (access, available) = ma::read_access_availability(ie)?;
+            session.atsss.available[atsss::index(access)] = available;
+        }
+        if let Some(ie) = request.ie(t::PROVIDE_ATSSS_CONTROL_INFORMATION) {
+            session.atsss.control = Some(ma::AtsssControl::from_ie(ie)?);
+        }
         // A FAR that asks to notify the CP function arms a downlink data
         // report for the next held packet.
         if request
@@ -1887,6 +2081,7 @@ impl Sessions {
         }
         let ue_chosen = self.choose_ue_addresses(session)?;
         check_headers(session, self.n3_v6.is_some())?;
+        self.check_mars(session)?;
         Ok(Modified {
             chosen,
             updated,
@@ -1959,6 +2154,7 @@ impl Sessions {
 
     fn tear_down(&self, session: &mut Session) {
         self.release_ue(std::mem::take(&mut session.ue_allocated));
+        self.release_pmf_ports(session.atsss.pmf_ports.drain(..).map(|(_, p)| p));
         if let Some((ue, _)) = session.routed.take() {
             self.routing.route(ue, None);
         }
@@ -2173,11 +2369,21 @@ impl Sessions {
                 qfis.extend(session.srrs.values().flat_map(Srr::qfis));
                 qfis.sort_unstable();
                 qfis.dedup();
+                // An MA PDU session's traffic is counted per access (ADR
+                // 0014).
+                let accesses: &[u8] = if session.atsss.is_multi_access(&session.pdrs) {
+                    &[0, ACCESS_NON_3GPP]
+                } else {
+                    &[0]
+                };
                 qfis.into_iter()
-                    .map(|qfi| FlowPolicerKey {
-                        session: index,
-                        qfi,
-                        _pad: [0; 3],
+                    .flat_map(|qfi| {
+                        accesses.iter().map(move |access| FlowPolicerKey {
+                            session: index,
+                            qfi,
+                            access: *access,
+                            _pad: [0; 2],
+                        })
                     })
                     .collect()
             }
@@ -2310,11 +2516,16 @@ impl Sessions {
     /// The traffic of each of the session's QoS flows so far, by QFI, what
     /// userspace sent included.
     fn counts(&self, session: &Session) -> HashMap<u8, Usage> {
-        let mut out: HashMap<u8, Usage> = session
+        // Over both accesses, for an MA PDU session.
+        let mut out: HashMap<u8, Usage> = HashMap::new();
+        for (qfi, usage) in session
             .usage_keys
             .iter()
             .filter_map(|k| Some((k.qfi, self.datapath.usage(*k)?)))
-            .collect();
+        {
+            let e = out.entry(qfi).or_default();
+            *e = e.plus(&usage);
+        }
         for (qfi, sent) in &session.sent {
             let e = out.entry(*qfi).or_default();
             *e = e.plus(sent);
@@ -2636,7 +2847,16 @@ impl Sessions {
             None => None,
             Some(ie) => Some(self.redundant_teid(ie, source_interface, teid.is_some(), choose_ids)?),
         };
+        // Source Interface Type 12 or 13: N3 Trusted or Untrusted
+        // Non-3GPP Access (§8.2.118).
+        let access = match interface_type(pdi) {
+            Some(
+                ies::interface_type::N3_TRUSTED_NON_3GPP_ACCESS | ies::interface_type::N3_UNTRUSTED_NON_3GPP_ACCESS,
+            ) => Access::NonThreeGpp,
+            _ => Access::ThreeGpp,
+        };
         Ok(Pdi {
+            access,
             redundant,
             framed,
             proxying,
@@ -2735,6 +2955,8 @@ impl Sessions {
                 choose_ue: pdi.choose_ue,
                 application: pdi.application,
                 redundant: pdi.redundant.flatten(),
+                access: pdi.access,
+                mar_id: ie.child(t::MAR_ID).map(ma::read_mar_id).transpose()?,
             },
         ))
     }
@@ -2998,7 +3220,7 @@ impl Sessions {
         let far = pdrs
             .into_iter()
             .filter(|p| p.sdf.iter().any(|f| uplink_matches(f, packet)))
-            .find_map(|p| p.far_id.and_then(|f| s.fars.get(&f)).filter(|f| to_cp(f)));
+            .find_map(|p| far_of(s, p).filter(|f| to_cp(f)));
         let Some(outer) = far.and_then(|f| f.outer_header) else {
             return;
         };
@@ -3188,7 +3410,7 @@ impl Sessions {
         let blocked = session.urrs.values().any(|u| u.exhausted);
         // The PDRs with SDF filters refine the session's own: the flows.
         for pdr in session.pdrs.values().filter(|p| !is_flow(p)) {
-            let far = pdr.far_id.and_then(|id| session.fars.get(&id));
+            let far = far_of(session, pdr);
             // A closed gate of one of its QERs, in the PDR's direction.
             let qers = || pdr.qer_ids.iter().filter_map(|id| session.qers.get(id));
             let closed = if pdr.source_interface == interface::CORE {
@@ -3248,7 +3470,19 @@ impl Sessions {
                                     .copied()
                             })
                             .map_or(0, |i| i + 1),
-                        _pad: 0,
+                        // An MA PDU session's (ADR 0014): which access the
+                        // tunnel is, and whether its PMF messages go to
+                        // userspace.
+                        access: if pdr.access == Access::NonThreeGpp {
+                            ACCESS_NON_3GPP
+                        } else {
+                            0
+                        } | if session.atsss.pmf_ports.is_empty() {
+                            0
+                        } else {
+                            ACCESS_MULTI
+                        },
+                        _pad: [0; 3],
                     };
                     if let Err(e) = self.datapath.set_uplink(key, rule) {
                         tracing::warn!(error = %e, "installing an uplink rule failed");
@@ -3402,6 +3636,7 @@ impl Sessions {
         session.downlink6 = downlink6;
         session.forwarding = forwarding;
         self.install_redundancy(session);
+        self.install_steering(session);
     }
 
     /// Redundant transmission (TS 29.244 §5.24.2, ADR 0013): the second
@@ -3412,7 +3647,7 @@ impl Sessions {
         let mut downlink = BTreeMap::new();
         let mut uplink = std::collections::BTreeSet::new();
         for pdr in session.pdrs.values() {
-            let Some(far) = pdr.far_id.and_then(|id| session.fars.get(&id)) else {
+            let Some(far) = far_of(session, pdr) else {
                 continue;
             };
             if far.action & apply_action::FORW == 0 {
@@ -3469,6 +3704,66 @@ impl Sessions {
         session.redundant_dl = downlink;
         session.eliminating = uplink;
     }
+
+    /// ATSSS steering (ADR 0014): for each QoS flow whose downlink PDR has
+    /// a MAR, the share of its downlink over 3GPP access, and the non-3GPP
+    /// access's tunnel. The 3GPP access's tunnel is the downlink rule's.
+    fn install_steering(&self, session: &mut Session) {
+        let mut wanted = BTreeMap::new();
+        for pdr in session.pdrs.values() {
+            if pdr.source_interface != interface::CORE || pdr.teid.is_some() {
+                continue;
+            }
+            let Some(mar) = pdr.mar_id.and_then(|id| session.atsss.mars.get(&id)) else {
+                continue;
+            };
+            let far = |access| {
+                MultiAccess::forwarding(mar, access)
+                    .and_then(|f| session.fars.get(&f.far_id))
+                    .filter(|f| f.action & apply_action::FORW != 0 && f.outer_header.is_some())
+            };
+            let non_3gpp = far(Access::NonThreeGpp);
+            let share = session
+                .atsss
+                .share(mar, [far(Access::ThreeGpp).is_some(), non_3gpp.is_some()]);
+            let qfi = pdr_qfi(session, pdr);
+            let rule = match non_3gpp.and_then(|f| Some((f, f.outer_header?))) {
+                Some((f, outer)) => {
+                    let (rqi, ppi) = pdr_marks(session, pdr);
+                    self.tunnel_rule(
+                        &outer,
+                        DownlinkRule {
+                            action: ACTION_FORWARD,
+                            qfi,
+                            rqi,
+                            ppi,
+                            tos: f.tos,
+                            n3_ipv4: be_key(self.n3.octets()),
+                            session: session.index,
+                            ..Default::default()
+                        },
+                    )
+                }
+                None => DownlinkRule {
+                    action: ACTION_DROP,
+                    session: session.index,
+                    ..Default::default()
+                },
+            };
+            wanted.insert(qfi, (share, rule));
+        }
+        for qfi in session.steering.keys().filter(|q| !wanted.contains_key(q)) {
+            let _ = self.datapath.set_steering(session.index, *qfi, None);
+        }
+        for (qfi, steering) in &wanted {
+            if session.steering.get(qfi) != Some(steering)
+                && let Err(e) = self.datapath.set_steering(session.index, *qfi, Some(*steering))
+            {
+                tracing::warn!(error = %e, "installing ATSSS steering failed");
+            }
+        }
+        session.steering = wanted;
+    }
 }
 
 /// The FAR of a flow PDR on uplink TEID `teid` that sends its packets on
@@ -3479,7 +3774,7 @@ fn branch_tunnel(session: &Session, teid: u32) -> Option<&Far> {
         .pdrs
         .values()
         .filter(|p| is_flow(p) && p.source_interface == interface::ACCESS && p.teid == Some(teid))
-        .filter_map(|p| p.far_id.and_then(|f| session.fars.get(&f)))
+        .filter_map(|p| far_of(session, p))
         .find(|f| f.action & apply_action::FORW != 0 && f.outer_header.is_some() && !to_cp(f))
 }
 
@@ -3679,7 +3974,7 @@ impl Sessions {
                 };
                 // Where an uplink flow's packets go: out to N6 here, or on
                 // in the TEID's tunnel (to a remote PSA).
-                let far = pdr.far_id.and_then(|f| session.fars.get(&f));
+                let far = far_of(session, pdr);
                 let target = far.and_then(|f| self.n6_target(f));
                 let route = match far {
                     Some(f) if uplink && to_cp(f) => ROUTE_CP,
@@ -3766,7 +4061,8 @@ impl Sessions {
                         FlowPolicerKey {
                             session: index,
                             qfi,
-                            _pad: [0; 3],
+                            access: 0,
+                            _pad: [0; 2],
                         },
                         Policer {
                             uplink: bucket(qer.ul_closed, qer.mbr.map(|m| m.0)),
@@ -3784,10 +4080,7 @@ impl Sessions {
                 .values()
                 .filter(|p| p.source_interface == interface::ACCESS && !is_flow(p))
             {
-                let target = pdr
-                    .far_id
-                    .and_then(|f| session.fars.get(&f))
-                    .and_then(|f| self.n6_target(f));
+                let target = far_of(session, pdr).and_then(|f| self.n6_target(f));
                 if let Some((route, target)) = target {
                     let key = FlowKey {
                         session: index,
@@ -3867,6 +4160,27 @@ fn cp_function_pdrs(session: &Session) -> Vec<u16> {
 /// ID), rather than one of the session's own.
 fn is_flow(pdr: &Pdr) -> bool {
     !pdr.sdf.is_empty() || pdr.application.is_some() || !pdr.eth_filters.is_empty()
+}
+
+/// The FAR a PDR's packets follow: its own; for a downlink PDR with a MAR
+/// (ATSSS, ADR 0014), that of the access its downlink rule is for: 3GPP
+/// access while its FAR forwards, else non-3GPP access.
+fn far_id_of(session: &Session, pdr: &Pdr) -> Option<u32> {
+    if pdr.far_id.is_some() {
+        return pdr.far_id;
+    }
+    let mar = session.atsss.mars.get(&pdr.mar_id?)?;
+    let ids = [&mar.three_gpp, &mar.non_three_gpp].map(|f| f.as_ref().map(|f| f.far_id));
+    let forwards = |id: &u32| session.fars.get(id).is_some_and(|f| f.action & apply_action::FORW != 0);
+    ids.iter()
+        .flatten()
+        .find(|id| forwards(id))
+        .or_else(|| ids.iter().flatten().next())
+        .copied()
+}
+
+fn far_of<'a>(session: &'a Session, pdr: &Pdr) -> Option<&'a Far> {
+    far_id_of(session, pdr).and_then(|id| session.fars.get(&id))
 }
 
 /// The QFI of a PDR's traffic: its flow QER's, or the session's default.

@@ -20,14 +20,22 @@ pub const SMF: NodeId = NodeId::Ipv4(Ipv4Addr::new(10, 100, 0, 1));
 pub const WAIT: Duration = Duration::from_secs(5);
 
 pub async fn upf(n4: N4Config) -> (Arc<Memory>, Arc<Sessions>, SocketAddr) {
+    upf_with_config(Config {
+        n4,
+        ..Default::default()
+    })
+    .await
+}
+
+/// A UPF with `config`, its N3 on [`N3`].
+pub async fn upf_with_config(config: Config) -> (Arc<Memory>, Arc<Sessions>, SocketAddr) {
     let config = Config {
         n3: N3Config {
             address: N3,
             address6: None,
             interface: "lo".into(),
         },
-        n4,
-        ..Default::default()
+        ..config
     };
     let memory = Arc::new(Memory::default());
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
