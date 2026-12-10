@@ -7,6 +7,7 @@
 //! - [`types`] holds the message and IE type values of TS 29.244 V19.6.0,
 //!   generated from its tables.
 
+pub mod atsss;
 pub mod ies;
 pub mod types;
 
