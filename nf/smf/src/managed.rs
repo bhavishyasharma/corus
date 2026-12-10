@@ -41,6 +41,9 @@ pub struct DnnSettings {
     pub ethernet: bool,
     #[serde(default)]
     pub unstructured: bool,
+    /// The server for Unstructured sessions, `[address]:port`.
+    #[serde(default)]
+    pub unstructured_server: Option<std::net::SocketAddrV6>,
     /// Proxying for Ethernet sessions' UEs.
     #[serde(default)]
     pub proxying: bool,
@@ -130,6 +133,7 @@ impl Function for Smf {
                     dns6: s.dns6.clone(),
                     ethernet: s.ethernet,
                     unstructured: s.unstructured,
+                    unstructured_server: s.unstructured_server,
                     proxying: s.proxying,
                     ethernet_inactivity: s.ethernet_inactivity,
                     ambr_uplink_kbps: s.ambr_uplink_kbps,

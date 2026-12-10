@@ -132,9 +132,12 @@ async fn create(
         pdu_session_type,
         gsm::PDU_SESSION_TYPE_IPV4 | gsm::PDU_SESSION_TYPE_IPV4V6
     );
+    // An Unstructured session has an IPv6 /64 too, which the UE does not
+    // see: its end of the N6 tunnel to the data network's server.
+    let unstructured = pdu_session_type == gsm::PDU_SESSION_TYPE_UNSTRUCTURED;
     let wants_v6 = matches!(
         pdu_session_type,
-        gsm::PDU_SESSION_TYPE_IPV6 | gsm::PDU_SESSION_TYPE_IPV4V6
+        gsm::PDU_SESSION_TYPE_IPV6 | gsm::PDU_SESSION_TYPE_IPV4V6 | gsm::PDU_SESSION_TYPE_UNSTRUCTURED
     );
     let ue_ipv4 = if wants_v4 {
         dnn.pool.as_ref().and_then(|p| p.allocate())
@@ -178,10 +181,10 @@ async fn create(
             api_root(&headers, &uri)
         ),
     };
-    let mut qos = if pdu_session_type == gsm::PDU_SESSION_TYPE_ETHERNET {
-        SessionQos::ethernet()
-    } else {
-        SessionQos::default()
+    let mut qos = match pdu_session_type {
+        gsm::PDU_SESSION_TYPE_ETHERNET => SessionQos::ethernet(),
+        gsm::PDU_SESSION_TYPE_UNSTRUCTURED => SessionQos::unstructured(),
+        _ => SessionQos::default(),
     };
     let (sm_policy, policy, ue_mac_ch) = match smf.create_sm_policy(&session_info, subscribed).await {
         Some((uri, policy, decision)) => {
@@ -255,11 +258,23 @@ async fn create(
             ambr_kbps: Some((u64::from(policy.ambr_uplink_kbps), u64::from(policy.ambr_downlink_kbps))),
             qos: qos.clone(),
             volume_quota,
-            ue_ipv6,
+            // An Unstructured session's address: its /64's ::1.
+            ue_ipv6: match ue_ipv6 {
+                Some(p) if unstructured => Some(std::net::Ipv6Addr::from(u128::from(p) | 1)),
+                other => other,
+            },
             pdn_type: pdu_session_type,
             proxying: dnn.config.proxying,
             ethernet_inactivity: dnn.config.ethernet_inactivity,
-            smf_tunnel: ue_ipv6.and(smf.gtpu_tunnel(local_seid)),
+            smf_tunnel: ue_ipv6.filter(|_| !unstructured).and(smf.gtpu_tunnel(local_seid)),
+            n6_tunnel: dnn
+                .config
+                .unstructured_server
+                .filter(|_| unstructured)
+                .map(|s| corus_pfcp::ies::N6Tunnel {
+                    address: std::net::IpAddr::V6(*s.ip()),
+                    port: Some(s.port()),
+                }),
             ..Default::default()
         },
     )
@@ -296,13 +311,19 @@ async fn create(
         ue_ipv4,
         // The interface identifier the UE uses for its link-local address:
         // any, the link being the session's own; the router's is ::1.
-        ue_ipv6_iid: ue_ipv6.map(|_| (local_seid.max(2)).to_be_bytes()),
+        ue_ipv6_iid: ue_ipv6
+            .filter(|_| !unstructured)
+            .map(|_| (local_seid.max(2)).to_be_bytes()),
         s_nssai,
         dnn: &dnn.config.dnn,
         ambr: gsm::session_ambr(policy.ambr_uplink_kbps, policy.ambr_downlink_kbps),
         five_qi: policy.five_qi,
         dns: if ue_ipv4.is_some() { &dnn.config.dns } else { &[] },
-        dns6: if ue_ipv6.is_some() { &dnn.config.dns6 } else { &[] },
+        dns6: if ue_ipv6.is_some() && !unstructured {
+            &dnn.config.dns6
+        } else {
+            &[]
+        },
         qos: &context.qos,
     });
     let n2 = context.setup_transfer();

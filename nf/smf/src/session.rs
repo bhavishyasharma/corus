@@ -294,10 +294,10 @@ pub async fn establish(
         ]
         .into_iter()
         .chain(rules.n6_tunnel.map(|t| {
-            ies::outer_header_removal(if t.port.is_some() {
-                ies::outer_header_removal::UDP_IPV4
-            } else {
-                ies::outer_header_removal::IPV4
+            ies::outer_header_removal(match (t.address, t.port) {
+                (std::net::IpAddr::V6(_), _) => ies::outer_header_removal::UDP_IPV6,
+                (_, Some(_)) => ies::outer_header_removal::UDP_IPV4,
+                (_, None) => ies::outer_header_removal::IPV4,
             })
         }))
         .collect(),
@@ -415,8 +415,9 @@ pub async fn establish(
             ],
         ));
     }
-    // IPv6: a PDR for the SMF's Router Advertisements to the UE.
-    if rules.ue_ipv6.is_some() {
+    // IPv6: a PDR for the SMF's Router Advertisements to the UE (not for
+    // an Unstructured session's address, which the UE does not see).
+    if rules.ue_ipv6.is_some() && pdn_type != ies::pdn_type::NON_IP {
         flows.push(Ie::grouped(
             t::CREATE_PDR,
             vec![

@@ -123,6 +123,11 @@ pub struct DnnConfig {
     /// Unstructured ones (ADR 0010); they need no address pool.
     pub ethernet: bool,
     pub unstructured: bool,
+    /// For Unstructured sessions: the data network's server, as
+    /// `[address]:port`. Each session's uplink goes to it in UDP/IPv6 from
+    /// an address of the session's own, from `ipv6-pool`, to which it
+    /// answers (point-to-point N6 tunnelling, TS 23.501 §5.6.10.3).
+    pub unstructured_server: Option<std::net::SocketAddrV6>,
     /// For Ethernet sessions: the UPF answers ARP requests and Neighbour
     /// Solicitations for UEs' addresses (proxying, TS 23.501 §5.6.10.2).
     pub proxying: bool,
@@ -147,6 +152,7 @@ impl Default for DnnConfig {
             dns6: Vec::new(),
             ethernet: false,
             unstructured: false,
+            unstructured_server: None,
             proxying: false,
             ethernet_inactivity: 0,
             ambr_uplink_kbps: 1_000_000,

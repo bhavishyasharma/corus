@@ -169,8 +169,9 @@ item when it lands, with the commit.
   - [x] N6 tunnelling: IP-in-IP and UDP/IP Outer Header Creation and
     Removal on N6.
   - [x] Traffic redirection (TREU) to an IPv4 address.
-  - [ ] IPv6, AFSFC metadata, Header Enrichment.
-- [ ] **F8** Ethernet and Unstructured PDU sessions: design in ADR 0010,
+  - [x] UDP/IPv6 N6 tunnels.
+  - [ ] IP-in-IPv6, IPv6 redirection, AFSFC metadata, Header Enrichment.
+- [x] **F8** Ethernet and Unstructured PDU sessions: design in ADR 0010,
   built in steps:
   - [x] Session types: SMF accepts Ethernet and Unstructured (DNN and
     subscription), N4 PDN Type; the UPF refuses them until it serves them.
@@ -184,7 +185,8 @@ item when it lands, with the commit.
   - [x] Ethernet Packet Filters: downlink QoS flows by the peer's MAC
     address, Ethertype and VLAN ID, from the PCF's PCC rules
     (`ethFlowDescription`) through the SMF.
-  - [ ] Unstructured sessions over UDP/IPv6 N6 tunnels.
+  - [x] Unstructured sessions over UDP/IPv6 N6 tunnels: the SMF's
+    `unstructured-server`, payloads unparsed both ways.
 - [ ] **F9** Framed Routing.
 - [ ] **F10** Node Report (user plane path failure), Session Set
   Modification, load and overload control.

@@ -1,6 +1,6 @@
 # ADR 0010: Ethernet and Unstructured PDU sessions
 
-- Status: accepted (steps 1 to 5 built)
+- Status: accepted (built)
 - Date: 2026-12-09
 
 ## Context
@@ -215,6 +215,22 @@ Build Ethernet first, then Unstructured. Build it in these steps:
      outer headers and then gets GTP-U. Uplink payloads get UDP/IPv6 and
      go out by ADR 0009's tunnel route. Neither direction parses the
      payload. A Non-IP session has one QoS flow, its default.
+   - Built as follows:
+     - The SMF's DNN takes `unstructured-server` (`[address]:port`,
+       also in vsData); Unstructured needs it and an `ipv6-pool`. The
+       session's address is its /64's `::1`. There is no Router
+       Advertisement PDR, no interface identifier or IPv6 DNS server in
+       the Accept, and PCC rules are ignored.
+     - The UPF refuses a Non-IP session without an IPv6 UE address, or
+       whose uplink FAR to the core has no UDP/IPv6 tunnel. Its XDP
+       uplink sends the payload from the session's address, with the
+       server's port as both ports; its N6 program takes UDP/IPv6 to the
+       session's /64, strips the headers and sends the payload down.
+     - The GTP-U encapsulation was moved out of line, with its headers
+       built in a per-CPU map, to leave stack for the new paths.
+     - Tests: n4_session `non_ip_sessions`; SMF `unstructured_takes_no_pcc_rules`;
+       in the lab, a payload that is not IP goes to the DN host from
+       `fd00:45:9::1` and the answer comes back to the gNB bare.
 
 ## Consequences
 

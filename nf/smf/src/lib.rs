@@ -191,6 +191,11 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                 "DNN {}: an IPv4 or IPv6 pool is needed",
                 d.dnn
             );
+            anyhow::ensure!(
+                !d.unstructured || (pool6.is_some() && d.unstructured_server.is_some()),
+                "DNN {}: Unstructured sessions need an ipv6-pool and an unstructured-server",
+                d.dnn
+            );
             Ok(Dnn {
                 config: d.clone(),
                 s_nssai: SNssai::new(d.sst, sd),

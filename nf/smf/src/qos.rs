@@ -145,8 +145,10 @@ pub fn qer_id(qfi: u8) -> u32 {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionQos {
     /// Whether the session is an Ethernet one, whose PCC rules have
-    /// Ethernet flows.
+    /// Ethernet flows, or an Unstructured one, which takes none: it has
+    /// only its default QoS flow.
     ethernet: bool,
+    unstructured: bool,
     rules: BTreeMap<String, PccRule>,
     qos: BTreeMap<String, QosData>,
     /// Traffic control data, by its ID.
@@ -328,6 +330,15 @@ impl SessionQos {
         }
     }
 
+    /// An Unstructured session's: no PCC rules (TS 23.501 §5.6.10.3: a
+    /// single QoS flow, nothing to filter on).
+    pub fn unstructured() -> Self {
+        SessionQos {
+            unstructured: true,
+            ..Default::default()
+        }
+    }
+
     /// Apply an `SmPolicyDecision`'s PCC rules and QoS data: all of them at
     /// creation, or the changes of an update, where `null` removes one
     /// (TS 29.512 §4.2.3.2). Rules that cannot be applied, or whose QoS
@@ -360,6 +371,10 @@ impl SessionQos {
         for (id, v) in decision["pccRules"].as_object().into_iter().flatten() {
             if v.is_null() {
                 self.rules.remove(id);
+                continue;
+            }
+            if self.unstructured {
+                tracing::warn!(pcc_rule = %id, "PCC rules do not apply to Unstructured sessions");
                 continue;
             }
             match pcc_rule(v, self.ethernet) {
@@ -796,6 +811,21 @@ mod tests {
     /// Ethernet sessions' PCC rules have Ethernet flows (TS 29.514
     /// `ethFlowDescription`); IP ones are left out, and so are flows the
     /// UPF does not match on.
+    /// An Unstructured session takes no PCC rules: only its default QoS
+    /// flow carries its traffic.
+    #[test]
+    fn unstructured_takes_no_pcc_rules() {
+        let mut s = SessionQos::unstructured();
+        s.apply(&json!({
+            "pccRules": {
+                "ip": { "flowInfos": [{ "flowDescription": "permit out 6 from any to assigned" }], "precedence": 5, "refQosData": ["q"] },
+                "eth": { "flowInfos": [{ "ethFlowDescription": { "ethType": "88B5" } }], "precedence": 7, "refQosData": ["q"] },
+            },
+            "qosDecs": { "q": { "5qi": 9 } },
+        }));
+        assert!(s.rules().is_empty());
+    }
+
     #[test]
     fn ethernet_flows() {
         let mut s = SessionQos::ethernet();
