@@ -1352,7 +1352,7 @@ UE, PMF = "10.45.0.14", "10.46.0.1"
 gnb, n3iwf = tunnel("10.200.0.2"), tunnel("10.200.0.3")
 def pmf_message(teid, inner, sport, kind):
     # A PMFP message of type `kind` from PMF port `sport` to the UE.
-    if inner[9] != 17 or inner[12:16] != socket.inet_aton(PMF) or inner[16:20] != socket.inet_aton(UE):
+    if len(inner) < 29 or inner[9] != 17 or inner[12:16] != socket.inet_aton(PMF) or inner[16:20] != socket.inet_aton(UE):
         return None
     if struct.unpack("!HH", inner[20:24]) != (sport, 40000) or inner[28] != kind:
         return None
@@ -1362,7 +1362,7 @@ def ping(sock, teid, seq):
     icmp = icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:]
     sock.sendto(g_pdu(teid, ipv4(UE, "10.201.0.2", 1, icmp)), ("10.200.0.1", 2152))
 def reply(teid, inner):
-    if inner[9] == 1 and inner[20] == 0 and inner[24:28] == struct.pack("!HH", 0xa7a5, seq):
+    if len(inner) >= 28 and inner[9] == 1 and inner[20] == 0 and inner[24:28] == struct.pack("!HH", 0xa7a5, seq):
         return teid
     return None
 time.sleep(0.5)
@@ -1419,7 +1419,7 @@ code = ("import socket, time\n"
 time.sleep(0.5)
 subprocess.run(["ip", "netns", "exec", "dn", "python3", "-c", code], check=True)
 def flow(teid, inner):
-    if inner[9] == 17 and inner[16:20] == socket.inet_aton("10.45.0.15"):
+    if len(inner) >= 22 and inner[9] == 17 and inner[16:20] == socket.inet_aton("10.45.0.15"):
         return teid, struct.unpack("!H", inner[20:22])[0]
     return None
 ways = {}
