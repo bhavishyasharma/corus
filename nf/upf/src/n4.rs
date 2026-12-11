@@ -44,14 +44,15 @@ const RESPONSE_CACHE: usize = 1024;
 /// (framed routing), octet 6 bit 6; QMDRM
 /// (per QoS flow data rate monitoring), octet 13 bit 3; GPQM (per GTP-U
 /// path QoS monitoring) and QFQM (per QoS flow packet delay), octet 9
-/// bits 3 and 2; ATSSS-LL (ADR 0014), octet 9 bit 1.
-fn up_function_features(ueip: bool, trst: bool) -> Vec<u8> {
+/// bits 3 and 2; ATSSS-LL (ADR 0014), octet 9 bit 1; with a TSN bridge,
+/// TSN (ADR 0015), octet 8 bit 7.
+fn up_function_features(ueip: bool, trst: bool, tsn: bool) -> Vec<u8> {
     vec![
         // TREU (traffic redirection to an IPv4 address).
         0x02 | 0x04 | 0x10 | 0x20 | 0x80 | if trst { 0x08 } else { 0x00 },
         0x20,
         if ueip { 0x04 } else { 0x00 },
-        0x00,
+        if tsn { 0x40 } else { 0x00 },
         0x04 | 0x02 | 0x01,
         0x00,
         0x00,
@@ -273,6 +274,10 @@ pub async fn serve(
                 }
                 n4.sessions.send_qos_monitoring_packets();
                 n4.sessions.pmf_tick(Instant::now());
+                for ((peer, cp_seid), tsc) in n4.sessions.due_tsc_reports(Instant::now()) {
+                    let ies = vec![Ie::new(t::REPORT_TYPE, vec![corus_pfcp::tsn::REPORT_TYPE_TMIR]), tsc];
+                    n4.send_report(peer, cp_seid, ies).await;
+                }
                 for ((peer, cp_seid), reports) in n4.sessions.due_session_reports(Instant::now()) {
                     let mut ies = vec![Ie::new(t::REPORT_TYPE, vec![REPORT_TYPE_SESR])];
                     ies.extend(reports);
@@ -486,6 +491,7 @@ impl N4 {
                             up_function_features(
                                 self.sessions.allocates_ue_addresses(),
                                 self.sessions.steers_traffic(),
+                                self.sessions.has_bridges(),
                             ),
                         ),
                     ],

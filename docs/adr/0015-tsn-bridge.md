@@ -109,8 +109,8 @@ N4 and the PCF.
 
 ### Configuration (UPF)
 
-- The vsData `tsn-bridges` maps an Ethernet network instance (ADR 0010)
-  to its bridge:
+- The vsData `tsn-bridges` maps an Ethernet data network's `EP_N6` (by
+  its id, as `n6-ethernet-networks` does; ADR 0010) to its bridge:
   - `bridge-id`: Unsigned64;
   - `nw-tt-port`: the NW-TT port number of the network's N6 interface.
     That interface is the bridge's one NW-TT port.
@@ -157,10 +157,12 @@ containers as opaque.
     unavailable (cause 3).
   - **Traffic class table:** read and set. It is stored and reported,
     but has no effect without gate scheduling.
-  - **LLDP local parameters** (0x0040–0x0044, 0x0060–0x0063) and
-    **remote parameters** (0x00A0–0x00A6): read, set where 802.1AB
-    allows it, and subscribe-notify. These come from the LLDP agent
-    below.
+  - **LLDP local parameters** (0x0040–0x0044, 0x0060–0x0061) and
+    **remote parameters** (0x00A0–0x00A4): read, set where 802.1AB
+    allows it (admin status, chassis ID and its subtype, transmit
+    interval and hold), and subscribe-notify. The remote ones come from
+    the LLDP agent below. System capabilities and management addresses
+    (0x0062–0x0063, 0x00A5–0x00A6) are answered "not supported".
   - Every other port parameter is answered "not supported".
 - **Bridge parameters supported:**
   - User plane node Address and User plane node ID;
@@ -185,19 +187,19 @@ containers as opaque.
     interface. That needs `sockaddr_ll`. The workspace forbids `unsafe`,
     so the socket comes from a dependency that wraps it
     (`pnet_datalink`), not from code of ours.
-  - It sends LLDPDUs carrying chassis ID, port ID, TTL, system
-    capabilities (bridge) and management address. They go to
+  - It sends LLDPDUs carrying chassis ID, port ID, TTL and system
+    capabilities (bridge). They go to
     01:80:C2:00:00:0E every `lldpV2MessageTxInterval`, as
     `lldpV2PortConfigAdminStatusV2` allows. The defaults are txAndRx and
     30 seconds.
   - It keeps the neighbour it hears, until that neighbour's TTL runs
     out.
-- **XDP.** `upf_n6_ethernet` passes the reserved link-local group
-  addresses (01:80:C2:00:00:00 to 0F) of a bridged network to the kernel
-  and the LLDP socket, instead of flooding them. 802.1Q bridges do not
-  forward these addresses. Uplink frames to these addresses on a bridged
-  session are dropped. DS-TT neighbour discovery on the UE's behalf is
-  not supported.
+- **XDP.** `upf_n6_ethernet` passes frames to the reserved link-local
+  group addresses (01:80:C2:00:00:00 to 0F) to the kernel and the LLDP
+  socket, instead of flooding them to sessions. Uplink frames to these
+  addresses are dropped. 802.1Q bridges forward none of them, so this
+  holds for every Ethernet data network, bridged or not. DS-TT neighbour
+  discovery on the UE's behalf is not supported.
 
 ### SMF
 

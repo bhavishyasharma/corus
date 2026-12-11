@@ -1072,8 +1072,9 @@ fn ethernet_uplink(
         return Err(());
     }
     let source: [u8; 6] = unsafe { ptr::read_unaligned(at::<[u8; 6]>(ctx, 6)?) };
-    // A group address is never a source.
-    if source[0] & 0x01 != 0 {
+    // A group address is never a source; and a bridge forwards no frame to
+    // a reserved link-local address (IEEE 802.1Q Table 8-1, ADR 0015).
+    if source[0] & 0x01 != 0 || link_local(ctx)? {
         count(COUNTER_DROPPED);
         return Ok(XDP_DROP);
     }
@@ -1162,6 +1163,16 @@ fn learn(ctx: &XdpContext, session: u32, network: u32) -> Result<(), ()> {
     Ok(())
 }
 
+/// Whether the frame at the start of the packet is to a reserved
+/// link-local address, 01-80-C2-00-00-00 to 0F (IEEE 802.1Q Table 8-1):
+/// LLDP, the Spanning Tree, PAUSE and the like, which bridges do not
+/// forward.
+#[inline(always)]
+fn link_local(ctx: &XdpContext) -> Result<bool, ()> {
+    let d: [u8; 6] = unsafe { ptr::read_unaligned(at::<[u8; 6]>(ctx, 0)?) };
+    Ok(d[0] == 0x01 && d[1] == 0x80 && d[2] == 0xc2 && d[3] == 0 && d[4] == 0 && d[5] & 0xf0 == 0)
+}
+
 /// On an Ethernet data network's interface (ADR 0010): a unicast frame to
 /// a MAC address learned behind a UE goes to it whole, in its session's
 /// tunnel. Others (group addresses, and frames for this host) are for the
@@ -1175,6 +1186,11 @@ fn ethernet_downlink(ctx: &XdpContext) -> Result<u32, ()> {
     let destination: [u8; 6] = unsafe { ptr::read_unaligned(at::<[u8; 6]>(ctx, 0)?) };
     let network = unsafe { (*ctx.ctx).ingress_ifindex };
     if destination[0] & 0x01 != 0 {
+        // LLDP and the other reserved link-local addresses are the
+        // kernel's (the NW-TT's LLDP agent, ADR 0015), not the sessions'.
+        if link_local(ctx)? {
+            return Ok(XDP_PASS);
+        }
         return ethernet_group(ctx, network);
     }
     let key = MacKey {

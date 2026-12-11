@@ -15,7 +15,10 @@
 //!   steered packets go to. One that vendor data lists Network Instances
 //!   for as `n6-ethernet-networks` is an Ethernet data network (ADR 0010):
 //!   the interface with its `localAddress` carries Ethernet PDU sessions'
-//!   frames as they are.
+//!   frames as they are. Vendor data `tsn-bridges` makes such a network a
+//!   5GS TSN bridge (ADR 0015): its Bridge ID, the NW-TT port number of
+//!   its interface, the DS-TT port numbers given to sessions and, if not
+//!   the interface's, the bridge's MAC address.
 //! - Vendor data `corus-upf`: the N3 or N6 interface by name, only where
 //!   no interface has the managed address (an address on another host, as
 //!   in the lab's network namespaces).
@@ -69,6 +72,9 @@ pub struct VsData {
     pub pmf_address: Option<Ipv4Addr>,
     pub pmf_address6: Option<std::net::Ipv6Addr>,
     pub pmf_ports: Option<(u16, u16)>,
+    /// The 5GS TSN bridge of each `EP_N6` that is an Ethernet data network
+    /// part of one (ADR 0015), by its id.
+    pub tsn_bridges: std::collections::BTreeMap<String, crate::config::TsnBridge>,
 }
 
 /// The bootstrap's `[deployment]`.
@@ -155,6 +161,16 @@ impl Function for Upf {
         let mut n6_networks = Vec::new();
         let mut forwarding_policies = Vec::new();
         let mut ethernet_networks = Vec::new();
+        if let Some(id) = vs
+            .tsn_bridges
+            .keys()
+            .find(|id| !vs.n6_ethernet_networks.contains_key(*id))
+        {
+            return Err(bad(
+                "vsData",
+                format!("tsn-bridges {id}: not an Ethernet data network (n6-ethernet-networks)"),
+            ));
+        }
         for (id, local, remote) in host::endpoints(ctx.function, "EP_N6")?.into_iter().skip(1) {
             let policies = vs.n6_forwarding_policies.get(&id).cloned();
             let network_instances = vs.n6_network_instances.get(&id).cloned();
@@ -190,9 +206,14 @@ impl Function for Upf {
             };
             // Layer 2: no gateway, frames go out as they are.
             if let Some(network_instances) = ethernet {
+                let tsn = vs.tsn_bridges.get(&id).cloned();
+                if let Some(b) = &tsn {
+                    b.check().map_err(|e| bad("vsData", format!("tsn-bridges {id}: {e}")))?;
+                }
                 ethernet_networks.push(EthernetNetwork {
                     network_instances,
                     interface,
+                    tsn,
                 });
                 continue;
             }
@@ -487,6 +508,31 @@ mod tests {
         assert_eq!(config.ethernet_networks.len(), 1);
         assert_eq!(config.ethernet_networks[0].network_instances, ["factory"]);
         assert_eq!(config.ethernet_networks[0].interface, "veth-lan");
+        assert_eq!(config.ethernet_networks[0].tsn, None);
+        // A TSN bridge (ADR 0015).
+        me["UpfFunction"][0]["VsDataContainer"] = vs(serde_json::json!({
+            "n6-ethernet-networks": { "lan": ["factory"] },
+            "n6-interfaces": { "lan": "veth-lan" },
+            "tsn-bridges": { "lan": { "bridge-id": 7, "nw-tt-port": 1 } }
+        }));
+        let config = corus_mns::host::derive_seed(Upf, &me, &deployment).unwrap();
+        let bridge = config.ethernet_networks[0].tsn.clone().unwrap();
+        assert_eq!(
+            (bridge.bridge_id, bridge.nw_tt_port, bridge.ds_tt_ports),
+            (7, 1, (1000, 65535))
+        );
+        for bad in [
+            serde_json::json!({ "lan": { "bridge-id": 7, "nw-tt-port": 1000 } }),
+            serde_json::json!({ "lan": { "bridge-id": 7, "nw-tt-port": 1, "bridge-address": "nope" } }),
+            serde_json::json!({ "other": { "bridge-id": 7, "nw-tt-port": 1 } }),
+        ] {
+            me["UpfFunction"][0]["VsDataContainer"] = vs(serde_json::json!({
+                "n6-ethernet-networks": { "lan": ["factory"] },
+                "n6-interfaces": { "lan": "veth-lan" },
+                "tsn-bridges": bad.clone()
+            }));
+            assert!(corus_mns::host::derive_seed(Upf, &me, &deployment).is_err(), "{bad}");
+        }
         me["UpfFunction"][0]["VsDataContainer"] = vs(serde_json::json!({
             "n6-ethernet-networks": { "lan": ["factory"] },
             "n6-network-instances": { "lan": ["factory"] }

@@ -2476,6 +2476,7 @@ async fn ethernet_sessions() {
         ethernet_networks: vec![EthernetNetwork {
             network_instances: vec!["factory".into()],
             interface: "veth-lan".into(),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -2612,6 +2613,7 @@ async fn mac_address_reporting() {
         ethernet_networks: vec![EthernetNetwork {
             network_instances: vec!["factory".into()],
             interface: "veth-lan".into(),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -2754,6 +2756,7 @@ async fn ethernet_packet_filters() {
         ethernet_networks: vec![EthernetNetwork {
             network_instances: vec!["factory".into()],
             interface: "veth-lan".into(),
+            ..Default::default()
         }],
         ..Default::default()
     };

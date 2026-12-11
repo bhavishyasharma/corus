@@ -17,11 +17,13 @@ pub mod config;
 pub mod datapath;
 #[cfg(target_os = "linux")]
 pub mod ebpf;
+pub mod lldp;
 pub mod load;
 pub mod managed;
 pub mod n3;
 pub mod n4;
 pub mod networks;
+pub mod nwtt;
 pub mod paths;
 pub mod pmf;
 #[cfg(target_os = "linux")]
@@ -139,7 +141,14 @@ where
                     .map(|e| e.network_instances.clone())
                     .collect(),
             )
-            .with_pmf(config.pmf.clone()),
+            .with_pmf(config.pmf.clone())
+            .with_tsn_bridges(
+                config
+                    .ethernet_networks
+                    .iter()
+                    .map(|e| (e.tsn.clone(), e.interface.clone()))
+                    .collect(),
+            ),
     );
     tracing::info!(addr = %socket.local_addr()?, n3 = %config.n3.address, "UPF serving N4");
     let events = sessions.datapath().take_events();
@@ -189,10 +198,24 @@ where
         .await
         .with_context(|| format!("binding {}", config.n4.bind))?;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    serve_with(&config, socket, datapath.clone(), routing, async {
+    let sessions = serve_with(&config, socket, datapath.clone(), routing, async {
         let _ = stop_rx.await;
     })
     .await?;
+    // The NW-TTs' LLDP agents (ADR 0015), on a datapath that forwards.
+    #[cfg(target_os = "linux")]
+    if matches!(config.datapath, DatapathConfig::Ebpf { .. }) {
+        let bridges = config
+            .ethernet_networks
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.tsn.is_some())
+            .map(|(i, e)| (i as u32 + 1, e.interface.clone()))
+            .collect();
+        lldp::spawn(sessions.clone(), bridges);
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(sessions);
     shutdown.await;
     let _ = stop_tx.send(());
     #[cfg(target_os = "linux")]

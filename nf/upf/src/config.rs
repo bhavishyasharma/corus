@@ -171,6 +171,58 @@ pub struct EthernetNetwork {
     pub network_instances: Vec<String>,
     /// The interface it is on.
     pub interface: String,
+    /// The 5GS bridge it is part of, if any (TSN, ADR 0015): its interface
+    /// is the bridge's NW-TT port.
+    pub tsn: Option<TsnBridge>,
+}
+
+/// A 5GS TSN bridge (TS 23.501 §5.28, ADR 0015).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct TsnBridge {
+    /// The Bridge ID (TS 29.244 §8.2.143).
+    pub bridge_id: u64,
+    /// The NW-TT port number of the data network's interface.
+    pub nw_tt_port: u16,
+    /// The DS-TT port numbers given to PDU sessions, first and last.
+    #[serde(default = "default_ds_tt_ports")]
+    pub ds_tt_ports: (u16, u16),
+    /// The bridge's MAC address (`aa:bb:cc:dd:ee:ff`); the interface's if
+    /// not given.
+    #[serde(default)]
+    pub bridge_address: Option<String>,
+}
+
+fn default_ds_tt_ports() -> (u16, u16) {
+    (1000, 65535)
+}
+
+impl TsnBridge {
+    /// Why it cannot be used, if it cannot.
+    pub fn check(&self) -> Result<(), String> {
+        let (first, last) = self.ds_tt_ports;
+        if first == 0 || first > last {
+            return Err("ds-tt-ports: not a range of port numbers".into());
+        }
+        if (first..=last).contains(&self.nw_tt_port) || self.nw_tt_port == 0 {
+            return Err("nw-tt-port: zero, or among the DS-TT ports".into());
+        }
+        if let Some(a) = &self.bridge_address
+            && parse_mac(a).is_none()
+        {
+            return Err(format!("bridge-address {a:?}: not a MAC address"));
+        }
+        Ok(())
+    }
+}
+
+/// A MAC address written `aa:bb:cc:dd:ee:ff` (or with `-`).
+pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<u8> = s
+        .split([':', '-'])
+        .map(|p| (p.len() == 2).then(|| u8::from_str_radix(p, 16).ok()).flatten())
+        .collect::<Option<_>>()?;
+    parts.try_into().ok()
 }
 
 /// A Forwarding Policy: where the traffic of FARs that name one of its

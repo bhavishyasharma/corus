@@ -41,6 +41,7 @@ use corus_pfcp::{Ie, Message};
 
 mod atsss;
 mod monitoring;
+pub mod tsn;
 use atsss::MultiAccess;
 use corus_pfcp::atsss::{self as ma, Access};
 use corus_types::flow::FlowDescription;
@@ -303,6 +304,49 @@ struct Modified {
     stopped: Vec<Ie>,
 }
 
+/// The TSC Management Information of a Session Modification Request
+/// (TS 29.244 §7.5.4.18, ADR 0015): each container and what it is about.
+/// A malformed one, or one for a session not on a TSN bridge (`bridged`),
+/// is refused.
+fn tsc_containers(request: &Message, bridged: bool) -> Result<Vec<(tsn::Scope, Vec<u8>)>, Reject> {
+    use corus_pfcp::tsn::{TscContainer, tsc_ie};
+    let mut out = Vec::new();
+    for ie in request.all(tsc_ie::REQUEST) {
+        let incorrect = || Reject {
+            offending: Some(tsc_ie::REQUEST),
+            ..Reject::new(cause::MANDATORY_IE_INCORRECT)
+        };
+        for c in TscContainer::from_ie(ie).map_err(|_| incorrect())? {
+            let (scope, container) = match c {
+                TscContainer::Port { port, container } => (tsn::Scope::Port(port), container),
+                TscContainer::Node(container) => (tsn::Scope::Node, container),
+            };
+            if !matches!(
+                crate::nwtt::Message::decode(&container),
+                Some(crate::nwtt::Message::Command(_) | crate::nwtt::Message::NotifyAck)
+            ) {
+                return Err(incorrect());
+            }
+            out.push((scope, container));
+        }
+    }
+    if !out.is_empty() && !bridged {
+        return Err(Reject {
+            offending: Some(tsc_ie::REQUEST),
+            ..Reject::new(cause::SERVICE_NOT_SUPPORTED)
+        });
+    }
+    Ok(out)
+}
+
+/// A NW-TT container for `scope`, for a TSC Management Information IE.
+fn tsn_container(scope: tsn::Scope, container: Vec<u8>) -> corus_pfcp::tsn::TscContainer {
+    match scope {
+        tsn::Scope::Port(port) => corus_pfcp::tsn::TscContainer::Port { port, container },
+        tsn::Scope::Node => corus_pfcp::tsn::TscContainer::Node(container),
+    }
+}
+
 /// The Outer Header Removal description of a Create or Update PDR.
 fn read_ohr(ie: &Ie) -> Result<Option<u8>, Reject> {
     Ok(match ie.child(t::OUTER_HEADER_REMOVAL) {
@@ -557,6 +601,9 @@ struct Session {
     /// steering the datapath has, by QFI: the share over 3GPP access and
     /// the non-3GPP access's tunnel.
     atsss: MultiAccess,
+    /// The session's DS-TT port on its data network's TSN bridge (ADR
+    /// 0015), if the SMF asked for one.
+    bridge_port: Option<u16>,
     steering: BTreeMap<u8, (u32, DownlinkRule)>,
 }
 
@@ -835,6 +882,11 @@ pub struct Sessions {
     /// The PMF of MA PDU sessions (ADR 0014), and its UDP ports in use.
     pmf: crate::config::PmfConfig,
     pmf_ports: Mutex<std::collections::BTreeSet<u16>>,
+    /// The TSN bridges (ADR 0015), by their Ethernet data network's index,
+    /// and the session (by index) each static filtering entry's address
+    /// is behind.
+    bridges: Mutex<BTreeMap<u32, tsn::Bridge>>,
+    statics: Mutex<HashMap<MacKey, u32>>,
 }
 
 impl Sessions {
@@ -864,6 +916,94 @@ impl Sessions {
             proxies: Mutex::default(),
             pmf: crate::config::PmfConfig::default(),
             pmf_ports: Mutex::default(),
+            bridges: Mutex::default(),
+            statics: Mutex::default(),
+        }
+    }
+
+    /// The TSN bridges of the Ethernet data networks (ADR 0015), in the
+    /// datapath's order: each network's bridge, if it is part of one, and
+    /// its interface.
+    pub fn with_tsn_bridges(self, networks: Vec<(Option<crate::config::TsnBridge>, String)>) -> Self {
+        let bridges = networks
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (bridge, interface))| {
+                let bridge = bridge?;
+                let address = bridge
+                    .bridge_address
+                    .as_deref()
+                    .and_then(crate::config::parse_mac)
+                    .or_else(|| tsn::interface_address(&interface))
+                    .unwrap_or_else(|| {
+                        tracing::warn!(%interface, "no MAC address for the TSN bridge; set bridge-address");
+                        [0; 6]
+                    });
+                Some((
+                    i as u32 + 1,
+                    tsn::Bridge::new(i as u32 + 1, &bridge, &interface, address),
+                ))
+            })
+            .collect();
+        *self.bridges.lock().unwrap_or_else(|e| e.into_inner()) = bridges;
+        self
+    }
+
+    /// Whether any Ethernet data network is part of a TSN bridge (UP
+    /// Function Feature TSN).
+    pub fn has_bridges(&self) -> bool {
+        !self.bridges.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Take a TSN bridge's state, as the LLDP agent does (ADR 0015).
+    pub fn with_bridge<T>(&self, network: u32, f: impl FnOnce(&mut tsn::Bridge) -> T) -> Option<T> {
+        self.bridges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&network)
+            .map(f)
+    }
+
+    /// The Ethernet data networks that are TSN bridges, by index.
+    pub fn bridge_networks(&self) -> Vec<u32> {
+        self.bridges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Apply static filtering entries' changes (ADR 0015): their addresses
+    /// are behind the sessions given, by local SEID, and stay there; or no
+    /// longer.
+    fn apply_statics(&self, sessions: &HashMap<u64, Session>, changes: Vec<tsn::StaticChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut owners = self.macs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut statics = self.statics.lock().unwrap_or_else(|e| e.into_inner());
+        for change in changes {
+            match change {
+                tsn::StaticChange::Add(key, seid) => {
+                    let Some(index) = sessions.get(&seid).map(|s| s.index) else {
+                        continue;
+                    };
+                    statics.insert(key, index);
+                    owners.insert(key, index);
+                    if let Err(e) = self.datapath.set_mac(key, Some(index)) {
+                        tracing::warn!(error = %e, "installing a static filtering entry failed");
+                    }
+                }
+                tsn::StaticChange::Remove(key) => {
+                    if let Some(index) = statics.remove(&key)
+                        && owners.get(&key) == Some(&index)
+                    {
+                        owners.remove(&key);
+                        let _ = self.datapath.set_mac(key, None);
+                    }
+                }
+            }
         }
     }
 
@@ -1494,11 +1634,13 @@ impl Sessions {
             redundant_dl: BTreeMap::new(),
             eliminating: std::collections::BTreeSet::new(),
             atsss: MultiAccess::default(),
+            bridge_port: None,
             steering: BTreeMap::new(),
         };
         let mut chosen: Vec<Chosen> = Vec::new();
         let mut ue_chosen = Vec::new();
         let mut choose_ids: HashMap<u16, u32> = HashMap::new();
+        let mut wants_bridge = false;
         let result = (|| -> Result<(), Reject> {
             // Ethernet and Non-IP (Unstructured) PDU sessions are not served
             // yet (ADR 0010): refused whole, not left matching nothing.
@@ -1539,6 +1681,25 @@ impl Sessions {
             if let Some(ie) = request.ie(t::PROVIDE_ATSSS_CONTROL_INFORMATION) {
                 session.atsss.control = Some(ma::AtsssControl::from_ie(ie)?);
             }
+            // A DS-TT port on the session's TSN bridge (ADR 0015): only for
+            // an Ethernet session on a bridged network; DetNet's router
+            // ports are not served.
+            if let Some(ie) = request.ie(t::CREATE_BRIDGE_ROUTER_INFO) {
+                let asked = corus_pfcp::tsn::CreateBridgeInfo::from_ie(ie)?;
+                let bridged = session.ethernet != 0
+                    && self
+                        .bridges
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&session.ethernet);
+                if asked.router || (asked.bridge && !bridged) {
+                    return Err(Reject {
+                        offending: Some(t::CREATE_BRIDGE_ROUTER_INFO),
+                        ..Reject::new(cause::SERVICE_NOT_SUPPORTED)
+                    });
+                }
+                wants_bridge = asked.bridge;
+            }
             self.check_far_targets(&session)?;
             self.check_framed_routes(&session)?;
             if session.non_ip {
@@ -1577,6 +1738,32 @@ impl Sessions {
         }
         let local_seid = self.next_seid.fetch_add(1, Ordering::Relaxed);
         let atsss_parameters = self.provide_atsss(&mut session, request);
+        let bridge_info = if wants_bridge {
+            let created = self.with_bridge(session.ethernet, |b| {
+                Some(corus_pfcp::tsn::CreatedBridgeInfo {
+                    port: b.allocate(local_seid)?,
+                    bridge_id: b.id,
+                })
+            });
+            match created.flatten() {
+                Some(c) => {
+                    session.bridge_port = Some(c.port);
+                    tracing::info!(local_seid, bridge = c.bridge_id, port = c.port, "DS-TT port given");
+                    Some(c)
+                }
+                None => {
+                    tracing::warn!("no DS-TT port free on the TSN bridge");
+                    self.release_teids(chosen.iter().map(|(_, teid, _, _)| *teid));
+                    self.release_ue(session.ue_allocated);
+                    self.release_pmf_ports(session.atsss.pmf_ports.drain(..).map(|(_, p)| p));
+                    let mut ies = vec![self.node_id.to_ie()];
+                    ies.extend(Reject::new(cause::NO_RESOURCES_AVAILABLE).ies());
+                    return Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(cp.seid), seq, ies);
+                }
+            }
+        } else {
+            None
+        };
         self.classify(&mut session);
         self.install(&mut session);
         self.track_usage(&mut session);
@@ -1613,6 +1800,7 @@ impl Sessions {
         ];
         ies.extend(self.pdr_teids(t::CREATED_PDR, chosen, ue_chosen, &from_cp, &teids));
         ies.extend(atsss_parameters.map(|p| p.to_ie()));
+        ies.extend(bridge_info.map(|b| b.to_ie()));
         Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(cp.seid), seq, ies)
     }
 
@@ -1704,6 +1892,9 @@ impl Sessions {
                 )
             })
             .collect();
+        // The TSN AF's management containers for the session's bridge (ADR
+        // 0015), checked before anything changes.
+        let tsc = tsc_containers(request, session.bridge_port.is_some()).map_err(|r| (cp_seid, r))?;
         let srrs_before = session.srrs.clone();
         let atsss_before = session.atsss.clone();
         let teids_before = chosen_teids(session);
@@ -1806,6 +1997,24 @@ impl Sessions {
                 }),
             );
         }
+        // The NW-TT answers the TSN AF in the response.
+        let mut static_changes = Vec::new();
+        if !tsc.is_empty() {
+            let network = session.ethernet;
+            let now = Instant::now();
+            self.with_bridge(network, |b| {
+                for (scope, container) in tsc {
+                    let Some((answer, changes)) = b.handle(scope, &container, seid, now) else {
+                        continue;
+                    };
+                    static_changes.extend(changes);
+                    if let Some(answer) = answer {
+                        ies.push(tsn_container(scope, answer).to_ie(corus_pfcp::tsn::tsc_ie::RESPONSE));
+                    }
+                }
+            });
+        }
+        self.apply_statics(&sessions, static_changes);
         tracing::info!(local_seid = seid, "PFCP session modified");
         Ok((cp_seid, ies))
     }
@@ -2154,6 +2363,13 @@ impl Sessions {
     }
 
     fn tear_down(&self, session: &mut Session) {
+        // Its DS-TT port, and the static filtering entries to it.
+        if let Some(port) = session.bridge_port.take() {
+            let changes = self
+                .with_bridge(session.ethernet, |b| b.release(port))
+                .unwrap_or_default();
+            self.apply_statics(&HashMap::new(), changes);
+        }
         self.release_ue(std::mem::take(&mut session.ue_allocated));
         self.release_pmf_ports(session.atsss.pmf_ports.drain(..).map(|(_, p)| p));
         if let Some((ue, _)) = session.routed.take() {
@@ -2601,6 +2817,25 @@ impl Sessions {
         }
     }
 
+    /// NW-TT notifications due by `now` (TS 24.539 §6.2.2, §6.3.2; ADR
+    /// 0015): where to send each, and its TSC Management Information IE,
+    /// for a Session Report Request with TMIR.
+    pub fn due_tsc_reports(&self, now: Instant) -> Vec<((SocketAddr, u64), Ie)> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bridges = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for bridge in bridges.values_mut() {
+            for (seid, scope, container) in bridge.due(now) {
+                let Some(s) = sessions.get(&seid) else {
+                    continue;
+                };
+                let ie = tsn_container(scope, container).to_ie(corus_pfcp::tsn::tsc_ie::REPORT);
+                out.push(((s.peer, s.cp_seid), ie));
+            }
+        }
+        out
+    }
+
     /// QoS monitoring reports due by `now` (TS 29.244 §5.39.4), and those of
     /// monitoring stopped: where to send each session's, and its Session
     /// Report IEs, one per SRR.
@@ -2996,6 +3231,17 @@ impl Sessions {
         let proxying =
             s.pdrs.values().fold(0, |f, p| f | p.proxying) | s.fars.values().fold(0, |f, far| f | far.proxying);
         let mut moved = None;
+        // A static filtering entry's address stays where the TSN AF put it
+        // (ADR 0015).
+        let pinned = self
+            .statics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|owner| *owner != session);
+        if pinned {
+            return;
+        }
         if owners.get(&key) != Some(&session) {
             if s.macs.len() >= MAX_MACS {
                 tracing::debug!(session, mac = ?key.mac, "too many MAC addresses behind the UE; not learned");
@@ -3094,10 +3340,12 @@ impl Sessions {
             return;
         }
         let mut owners = self.macs.lock().unwrap_or_else(|e| e.into_inner());
+        let statics = self.statics.lock().unwrap_or_else(|e| e.into_inner());
         for key in &expired {
             session.macs.retain(|k| k != key);
             session.mac_activity.remove(key);
-            if owners.get(key) == Some(&session.index) {
+            // A static filtering entry's address stays (ADR 0015).
+            if owners.get(key) == Some(&session.index) && statics.get(key) != Some(&session.index) {
                 owners.remove(key);
                 let _ = self.datapath.set_mac(*key, None);
             }
@@ -3106,6 +3354,7 @@ impl Sessions {
             }
             tracing::debug!(session = session.index, mac = ?key.mac, vlan = key.vlan, "MAC address inactive; forgotten");
         }
+        drop(statics);
         drop(owners);
         let gone: Vec<ProxyKey> = session
             .proxies

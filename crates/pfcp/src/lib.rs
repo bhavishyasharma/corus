@@ -9,6 +9,7 @@
 
 pub mod atsss;
 pub mod ies;
+pub mod tsn;
 pub mod types;
 
 /// The UDP port of PFCP (TS 29.244 §4.2.2).
