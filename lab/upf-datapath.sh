@@ -82,6 +82,7 @@ MA_TEID=0x18
 MA_N3IWF_TEID=0x19
 BALANCED_TEID=0x1a
 BALANCED_N3IWF_TEID=0x1b
+TSN_TEID=0x1c
 
 cleanup() {
   status=$?
@@ -109,7 +110,8 @@ cleanup
 # interfaces with EP_N3's and EP_N6's addresses, N4 at 127.0.0.2:8805),
 # with an N6-LAN to the service function in sf: an EP_N6 whose vendor data
 # gives it Forwarding Policy "sfc", its remoteAddress the next hop; and an
-# Ethernet data network "lan" on veth-lan (ADR 0010).
+# Ethernet data network "lan" on veth-lan (ADR 0010), a TSN bridge (ADR
+# 0015: Bridge ID 7, its NW-TT port 1).
 python3 - "$LAB/nrm/upf.json" > "$LOG/upf-datapath-nrm.json" <<'PY'
 import json, sys
 me = json.load(open(sys.argv[1]))
@@ -122,6 +124,7 @@ upf.setdefault("VsDataContainer", []).append({"id": "corus", "attributes": {
     "vsDataType": "corus-upf", "vsDataFormatVersion": "corus-upf/1",
     "vsData": {"n6-forwarding-policies": {"sfc": ["sfc"]},
                "n6-ethernet-networks": {"lan": ["lan"]}, "n6-interfaces": {"lan": "veth-lan"},
+               "tsn-bridges": {"lan": {"bridge-id": 7, "nw-tt-port": 1}},
                "pmf-address": "10.46.0.1"}}})
 json.dump(me, sys.stdout, indent=1)
 PY
@@ -1435,3 +1438,84 @@ assert len(by_3gpp) >= 5 and len(by_non_3gpp) >= 5, "not balanced"
 print("PASS: downlink flows balanced between the accesses, each flow one way")
 PY
 echo "PASS: ATSSS Load Balancing" | tee -a "$RUN/test.out"
+
+# A 5GS TSN bridge (ADR 0015): an Ethernet session on "lan" asking for the
+# bridge gets a DS-TT port. A static filtering entry from a UMIC sends
+# frames to a MAC address the UE has not sent from to the session. The
+# host's LLDPDU becomes the NW-TT port's neighbour, which a PMIC reads, and
+# the UPF's LLDPDUs reach the host.
+PFCP_SESSION_BIND=127.0.0.16:0 PFCP_SESSION_ETHERNET=lan PFCP_SESSION_TSN=1 PFCP_SESSION_TSN_STATIC=02:00:00:00:05:42 \
+  "$B/pfcp-session" 127.0.0.2:8805 - 10.200.0.2 $TSN_TEID \
+  > "$RUN/pfcp-session-tsn.out" 2>&1 &
+for _ in $(seq 150); do grep -q "^static" "$RUN/pfcp-session-tsn.out" 2>/dev/null && break; sleep 0.1; done
+cat "$RUN/pfcp-session-tsn.out" | tee -a "$RUN/test.out"
+grep -q "^bridge 7 port [0-9]" "$RUN/pfcp-session-tsn.out" || { echo "FAIL: no DS-TT port on bridge 7"; exit 1; }
+grep -q "^static" "$RUN/pfcp-session-tsn.out" || { echo "FAIL: the static filtering entry"; exit 1; }
+echo "PASS: a DS-TT port on the UPF's TSN bridge, and a static filtering entry" | tee -a "$RUN/test.out"
+# The host's LLDPDUs (and a capture of the UPF's, at most one TX interval
+# away), while it sends to the static entry's address.
+ip netns exec lan python3 - > "$RUN/lldp-host.out" 2>&1 <<'PY' &
+import socket, struct, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+s.bind(("lan0", 0))
+s.settimeout(0.5)
+HOST = bytes.fromhex("020000000502")
+def tlv(t, v):
+    return struct.pack("!H", t << 9 | len(v)) + v
+lldpdu = (bytes.fromhex("0180c200000e") + HOST + b"\x88\xcc" + tlv(1, b"\x04" + HOST)
+          + tlv(2, b"\x05lan0") + tlv(3, struct.pack("!H", 120)) + tlv(0, b""))
+end, next_send, upf = time.time() + 35, 0, None
+while time.time() < end and upf is None:
+    if time.time() >= next_send:
+        s.send(lldpdu)
+        next_send = time.time() + 1
+    try:
+        f = s.recv(2048)
+    except socket.timeout:
+        continue
+    if f[12:14] == b"\x88\xcc" and f[6:12] != HOST:
+        upf = f
+print("upf-lldpdu", upf.hex() if upf else "none", flush=True)
+PY
+LLDP_HOST_PID=$!
+ip netns exec ran python3 - "$TSN_TEID" > >(tee -a "$RUN/test.out") 2>&1 <<'PY'
+import socket, struct, subprocess, sys, time
+gnb_teid = int(sys.argv[1], 16)
+STATIC = bytes.fromhex("020000000542")
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.200.0.2", 2152))
+s.settimeout(0.2)
+send = subprocess.Popen(["ip", "netns", "exec", "lan", "python3", "-c",
+    "import socket, time\n"
+    "s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)\n"
+    "s.bind(('lan0', 0))\n"
+    "for _ in range(10):\n"
+    "    s.send(bytes.fromhex('020000000542020000000502') + b'\\x88\\xb5' + b'corus static')\n"
+    "    time.sleep(0.3)\n"])
+got, end = None, time.time() + 4
+while got is None and time.time() < end:
+    try:
+        data, _ = s.recvfrom(4096)
+    except socket.timeout:
+        continue
+    flags, mtype, _, teid = struct.unpack("!BBHI", data[:8])
+    if mtype != 0xff or teid != gnb_teid:
+        continue
+    off = 12 if flags & 0x07 else 8
+    while flags & 0x04 and data[off - 1]:
+        off += data[off] * 4
+    f = data[off:]
+    if f[:6] == STATIC and f[12:14] == b"\x88\xb5" and f[14:].startswith(b"corus static"):
+        got = f
+send.wait()
+assert got is not None, "the frame to the static entry's address did not reach the session"
+print("PASS: a frame to a static filtering entry's address went to its DS-TT port's session")
+PY
+for _ in $(seq 100); do grep -q "^lldp-remote" "$RUN/pfcp-session-tsn.out" 2>/dev/null && break; sleep 0.1; done
+grep "^lldp-remote" "$RUN/pfcp-session-tsn.out" | tee -a "$RUN/test.out"
+grep -q "^lldp-remote 020000000502" "$RUN/pfcp-session-tsn.out" || { echo "FAIL: the host is not the NW-TT port's LLDP neighbour"; cat "$RUN/pfcp-session-tsn.out"; exit 1; }
+echo "PASS: the host's LLDPDU made it the NW-TT port's neighbour, read by a PMIC" | tee -a "$RUN/test.out"
+wait $LLDP_HOST_PID || true
+tee -a "$RUN/test.out" < "$RUN/lldp-host.out"
+grep -q "^upf-lldpdu 0180c200000e" "$RUN/lldp-host.out" || { echo "FAIL: no LLDPDU from the UPF reached the host"; exit 1; }
+echo "PASS: TSN bridge" | tee -a "$RUN/test.out"

@@ -73,6 +73,9 @@ pub enum Report {
     /// MAC addresses behind an Ethernet session's UE, detected and removed
     /// (TS 29.244 §5.13.5).
     MacAddresses(u64, MacReport),
+    /// The NW-TT's TSC management information (TMIR, TS 29.244 §5.26.2):
+    /// its UMIC and PMICs.
+    TscManagement(u64, Vec<corus_pfcp::tsn::TscContainer>),
 }
 
 /// The MAC address lists of a usage report's Ethernet Traffic
@@ -100,11 +103,12 @@ impl MacReport {
     }
 }
 
-/// Report Type (TS 29.244 §8.2.21): DLDR, USAR and ERIR.
+/// Report Type (TS 29.244 §8.2.21): DLDR, USAR, ERIR, TMIR and SESR.
 const REPORT_TYPE_DLDR: u8 = 0x01;
 const REPORT_TYPE_USAR: u8 = 0x02;
 const REPORT_TYPE_ERIR: u8 = 0x04;
 const REPORT_TYPE_SESR: u8 = 0x20;
+const REPORT_TYPE_TMIR: u8 = corus_pfcp::tsn::REPORT_TYPE_TMIR;
 
 /// The QoS Monitoring Reports in Session Report IEs: SRR, QFI and
 /// measurement.
@@ -476,6 +480,16 @@ impl N4 {
                             let results = qos_monitoring(request.all(t::SESSION_REPORT));
                             if !results.is_empty() {
                                 let _ = self.reports_tx.send(Report::QosMonitoring(local, results));
+                            }
+                        }
+                        if report_type & REPORT_TYPE_TMIR != 0 {
+                            let containers: Vec<_> = request
+                                .all(corus_pfcp::tsn::tsc_ie::REPORT)
+                                .filter_map(|ie| corus_pfcp::tsn::TscContainer::from_ie(ie).ok())
+                                .flatten()
+                                .collect();
+                            if !containers.is_empty() {
+                                let _ = self.reports_tx.send(Report::TscManagement(local, containers));
                             }
                         }
                         cause::REQUEST_ACCEPTED

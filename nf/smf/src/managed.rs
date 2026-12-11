@@ -52,6 +52,9 @@ pub struct DnnSettings {
     /// The Ethernet Inactivity Timer, seconds (0: none).
     #[serde(default)]
     pub ethernet_inactivity: u32,
+    /// A TSC DNN: Ethernet sessions get a port of the UPF's TSN bridge.
+    #[serde(default)]
+    pub tsc: bool,
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
 }
@@ -146,6 +149,7 @@ impl Function for Smf {
                     unstructured_server: s.unstructured_server,
                     proxying: s.proxying,
                     ethernet_inactivity: s.ethernet_inactivity,
+                    tsc: s.tsc,
                     ambr_uplink_kbps: s.ambr_uplink_kbps,
                     ambr_downlink_kbps: s.ambr_downlink_kbps,
                 });

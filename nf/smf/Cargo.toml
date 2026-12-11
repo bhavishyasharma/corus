@@ -20,6 +20,7 @@ corus-mns.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 axum.workspace = true
+base64.workspace = true
 bitvec.workspace = true
 corus-gtpu = { path = "../../crates/gtpu" }
 corus-nas = { path = "../../crates/nas" }

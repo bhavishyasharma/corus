@@ -214,7 +214,18 @@ item when it lands, with the commit.
     `maRequestInd` when vsData `atsss` and the subscription allow.
     MPTCP, MPQUIC and Redundant steering are not supported; the NAS
     ATSSS container is not sent yet.
-  - [ ] TSN.
+  - [x] TSN (§5.26): design in ADR 0015. An Ethernet data network can
+    be a 5GS TSN bridge (vsData `tsn-bridges`: Bridge ID, NW-TT port,
+    DS-TT port range); Create Bridge/Router Info gives a session a DS-TT
+    port. The NW-TT answers TS 24.539 port and user plane node
+    management (UMIC, PMIC): capabilities, LLDP (802.1AB agent on the
+    data network's interface, neighbour reads), traffic class table,
+    txPropagationDelay, static filtering entries (to a session's DS-TT
+    port or the NW-TT port), subscriptions with notifications in TMIR
+    reports until acknowledged. The SMF asks for the bridge on `tsc`
+    DNNs and relays the containers to and from the PCF
+    (TSN_BRIDGE_INFO). gPTP, gate control, PSFP and the DS-TT/NAS side
+    are not supported.
   - [ ] 5G LAN.
   - [ ] MBS.
   - [ ] Lawful interception.

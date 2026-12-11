@@ -72,6 +72,9 @@ pub struct SmContext {
     /// UE, or removed (the `UE_MAC_CH` policy control request trigger, TS
     /// 29.512 §5.6.3.6), for an Ethernet session.
     pub ue_mac_ch: bool,
+    /// Whether the PCF asked for the session's TSN bridge information and
+    /// the UPF's management containers (the `TSN_BRIDGE_INFO` trigger).
+    pub tsn_bridge_info: bool,
     /// The charging session at the CHF, if the session is charged.
     pub charging: Option<crate::charging::Charging>,
     /// The PCC rules and QoS flows (see [`crate::qos`]).
@@ -90,6 +93,9 @@ pub struct SmContext {
     /// answered for it (ATSSS-LL, the PMF's addresses).
     pub multi_access: Option<MultiAccess>,
     pub atsss: Option<corus_pfcp::atsss::AtsssParameters>,
+    /// For a session to a TSC DNN: the UPF's TSN bridge and the session's
+    /// DS-TT port (ADR 0015).
+    pub bridge: Option<corus_pfcp::tsn::CreatedBridgeInfo>,
 }
 
 impl SmContext {
@@ -198,6 +204,8 @@ pub struct Established {
     /// For an MA PDU session: what the UPF answered to Provide ATSSS
     /// Control Information (ATSSS-LL, and the PMF's addresses).
     pub atsss: Option<corus_pfcp::atsss::AtsssParameters>,
+    /// The UPF's TSN bridge and the session's DS-TT port (ADR 0015).
+    pub bridge: Option<corus_pfcp::tsn::CreatedBridgeInfo>,
 }
 
 /// An MA PDU session's steering (ATSSS, ADR 0014).
@@ -292,6 +300,9 @@ pub struct Rules {
     pub redundant: bool,
     /// An MA PDU session (ATSSS, ADR 0014): its downlink steered by MAR 1.
     pub multi_access: Option<MultiAccess>,
+    /// For an Ethernet session to a TSC DNN: ask the UPF for its TSN
+    /// bridge and a DS-TT port for the session (BII, ADR 0015).
+    pub tsc: bool,
 }
 
 /// The second N3 F-TEID of an uplink PDR, for redundant transmission
@@ -570,6 +581,15 @@ pub async fn establish(
             .to_ie(),
         );
     }
+    if rules.tsc {
+        flows.push(
+            corus_pfcp::tsn::CreateBridgeInfo {
+                bridge: true,
+                router: false,
+            }
+            .to_ie(),
+        );
+    }
     if !rules.qos_monitoring.is_empty() {
         let mut srr = vec![ies::srr_id(1)];
         srr.extend(rules.qos_monitoring.iter().map(ies::QosMonitoringControl::to_ie));
@@ -836,6 +856,10 @@ fn established(response: &Message) -> Result<Established, N4Error> {
             .ie(t::ATSSS_CONTROL_PARAMETERS)
             .map(corus_pfcp::atsss::AtsssParameters::from_ie)
             .transpose()?,
+        bridge: response
+            .ie(t::CREATED_BRIDGE_ROUTER_INFO)
+            .map(corus_pfcp::tsn::CreatedBridgeInfo::from_ie)
+            .transpose()?,
     })
 }
 
@@ -1047,6 +1071,24 @@ pub async fn update_quota(n4: &N4, upf_seid: u64, quota: u64) -> Result<(), N4Er
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
         .await
         .map(drop)
+}
+
+/// TSC management containers from the PCF (a UMIC, and PMICs of NW-TT
+/// ports) for the UPF's bridge (TS 29.244 §5.26.2, ADR 0015): the UPF's
+/// answers, from the Session Modification Response.
+pub async fn tsc_management(
+    n4: &N4,
+    upf_seid: u64,
+    containers: &[corus_pfcp::tsn::TscContainer],
+) -> Result<Vec<corus_pfcp::tsn::TscContainer>, N4Error> {
+    use corus_pfcp::tsn;
+    let ies = containers.iter().map(|c| c.to_ie(tsn::tsc_ie::REQUEST)).collect();
+    let response = n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), ies).await?;
+    let mut answers = Vec::new();
+    for ie in response.all(tsn::tsc_ie::RESPONSE) {
+        answers.extend(tsn::TscContainer::from_ie(ie)?);
+    }
+    Ok(answers)
 }
 
 /// The PDR and FAR of indirect data forwarding.

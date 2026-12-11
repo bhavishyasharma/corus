@@ -306,6 +306,9 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                     n4::Report::MacAddresses(seid, macs) => {
                         tokio::spawn(smf.mac_addresses(seid, macs));
                     }
+                    n4::Report::TscManagement(seid, containers) => {
+                        tokio::spawn(smf.tsc_report(seid, containers));
+                    }
                     // Logged: what to do about the sessions on a failed
                     // path is left for later (ADR 0012).
                     n4::Report::UserPlanePaths(peers, true) => {

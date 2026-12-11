@@ -198,18 +198,18 @@ async fn create(
         gsm::PDU_SESSION_TYPE_UNSTRUCTURED => SessionQos::unstructured(),
         _ => SessionQos::default(),
     };
-    let (sm_policy, policy, ue_mac_ch) = match smf.create_sm_policy(&session_info, subscribed).await {
+    let (sm_policy, policy, decision) = match smf.create_sm_policy(&session_info, subscribed).await {
         Some((uri, policy, decision)) => {
             qos.apply(&decision);
-            let ue_mac_ch = crate::policy::requests(&decision, "UE_MAC_CH").unwrap_or(false);
-            (Some(uri), policy, ue_mac_ch)
+            (Some(uri), policy, decision)
         }
         None => (
             None,
             subscribed.unwrap_or_else(|| crate::subscription::SessionPolicy::configured(&dnn.config)),
-            false,
+            Value::Null,
         ),
     };
+    let asked = |trigger| crate::policy::requests(&decision, trigger).unwrap_or(false);
     let local_seid = smf.next_seid();
     let mut context = SmContext {
         supi: supi.clone(),
@@ -230,7 +230,8 @@ async fn create(
         direct_forwarding: false,
         indirect_forwarding: false,
         sm_policy,
-        ue_mac_ch,
+        ue_mac_ch: asked("UE_MAC_CH"),
+        tsn_bridge_info: asked("TSN_BRIDGE_INFO"),
         charging: None,
         policy,
         qos_at_ue: qos.clone(),
@@ -247,6 +248,7 @@ async fn create(
             }
         }),
         atsss: None,
+        bridge: None,
     };
     if data.ma_request_ind == Some(true) && context.multi_access.is_none() {
         tracing::info!(%supi, psi, "MA PDU session not allowed: a single-access one instead");
@@ -296,6 +298,7 @@ async fn create(
             smf_tunnel: ue_ipv6.filter(|_| !unstructured).and(smf.gtpu_tunnel(local_seid)),
             redundant: smf.config.redundant_5qis.contains(&policy.five_qi),
             multi_access: context.multi_access,
+            tsc: dnn.config.tsc && pdu_session_type == gsm::PDU_SESSION_TYPE_ETHERNET,
             n6_tunnel: dnn
                 .config
                 .unstructured_server
@@ -327,6 +330,10 @@ async fn create(
     context.upf_n3_redundant = established.upf_n3_redundant;
     context.upf_cp = established.upf_cp;
     context.atsss = established.atsss.clone();
+    context.bridge = established.bridge;
+    if let Some(b) = established.bridge {
+        tracing::info!(%supi, psi, bridge_id = b.bridge_id, ds_tt_port = b.port, "DS-TT port on the UPF's TSN bridge");
+    }
     smf.contexts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -357,6 +364,11 @@ async fn create(
         },
         qos: &context.qos,
     });
+    // The bridge to the PCF, and its containers to the UPF (ADR 0015).
+    if context.sm_policy.is_some() && context.bridge.is_some() {
+        tokio::spawn(smf.clone().tsn_bridge(reference.clone(), decision));
+    }
+
     let n2 = context.setup_transfer();
     let smf2 = smf.clone();
     tokio::spawn(async move {
@@ -580,6 +592,10 @@ async fn sm_policy_update(
     if decision.is_object() {
         if let Some(asked) = crate::policy::requests(decision, "UE_MAC_CH") {
             smf.with_context(&reference, |c| c.ue_mac_ch = asked);
+        }
+        smf.tsn_asked(&reference, decision);
+        if !crate::policy::tsc_containers(decision).is_empty() {
+            tokio::spawn(smf.clone().tsc_relay(reference.clone(), decision.clone()));
         }
         let policy = crate::policy::decided(decision, context.policy);
         tokio::spawn(smf.clone().apply_policy(reference, policy, decision.clone()));
@@ -1129,10 +1145,100 @@ impl Smf {
                 if let Some(asked) = crate::policy::requests(&decision, "UE_MAC_CH") {
                     self.with_context(&reference, |c| c.ue_mac_ch = asked);
                 }
+                self.tsn_asked(&reference, &decision);
                 let current = self.context(&reference).map(|c| c.policy).unwrap_or(context.policy);
                 let policy = crate::policy::decided(&decision, current);
                 self.clone().apply_policy(reference.clone(), policy, decision).await;
             }
+        }
+    }
+
+    /// Whether the PCF's `decision` asks for TSN bridge information
+    /// (`TSN_BRIDGE_INFO`), if it says.
+    fn tsn_asked(&self, reference: &str, decision: &Value) {
+        if let Some(asked) = crate::policy::requests(decision, "TSN_BRIDGE_INFO") {
+            self.with_context(reference, |c| c.tsn_bridge_info = asked);
+        }
+    }
+
+    /// After a session's establishment: its TSN bridge and DS-TT port to
+    /// the PCF, if it asked, then the creation decision's containers to
+    /// the UPF.
+    async fn tsn_bridge(self: Arc<Self>, reference: String, decision: Value) {
+        self.clone().tsn_report(&reference, &[]).await;
+        self.tsc_relay(reference, decision).await;
+    }
+
+    /// The session's bridge information and the UPF's containers, `answers`,
+    /// to the PCF (TSN_BRIDGE_INFO), if it asked and the session has a
+    /// bridge. The PCF's new decision, if any, is applied, its containers
+    /// going to the UPF.
+    async fn tsn_report(self: Arc<Self>, reference: &str, answers: &[corus_pfcp::tsn::TscContainer]) {
+        let Ok(context) = self.context(reference) else { return };
+        let (Some(bridge), Some(uri)) = (context.bridge, context.sm_policy.as_deref()) else {
+            return;
+        };
+        if !context.tsn_bridge_info {
+            if !answers.is_empty() {
+                tracing::info!(supi = %context.supi, "TSN containers from the UPF, but the PCF did not ask; dropped");
+            }
+            return;
+        }
+        let update = crate::policy::tsn_bridge_update(bridge, answers);
+        let Some(decision) = self.update_sm_policy(uri, &update).await else {
+            return;
+        };
+        if let Some(asked) = crate::policy::requests(&decision, "UE_MAC_CH") {
+            self.with_context(reference, |c| c.ue_mac_ch = asked);
+        }
+        self.tsn_asked(reference, &decision);
+        let policy = crate::policy::decided(&decision, context.policy);
+        let containers = crate::policy::tsc_containers(&decision);
+        self.clone().apply_policy(reference.to_string(), policy, decision).await;
+        if !containers.is_empty() {
+            Box::pin(self.relay_to_upf(reference, &context, &containers)).await;
+        }
+    }
+
+    /// The TSN containers in a PCF decision to the UPF, and its answers
+    /// back to the PCF.
+    async fn tsc_relay(self: Arc<Self>, reference: String, decision: Value) {
+        let containers = crate::policy::tsc_containers(&decision);
+        let Ok(context) = self.context(&reference) else { return };
+        if !containers.is_empty() {
+            self.relay_to_upf(&reference, &context, &containers).await;
+        }
+    }
+
+    async fn relay_to_upf(
+        self: Arc<Self>,
+        reference: &str,
+        context: &SmContext,
+        containers: &[corus_pfcp::tsn::TscContainer],
+    ) {
+        if context.bridge.is_none() {
+            tracing::info!(supi = %context.supi, "TSN containers from the PCF for a session without a bridge; dropped");
+            return;
+        }
+        match session::tsc_management(&self.n4, context.upf_seid, containers).await {
+            Ok(answers) if !answers.is_empty() => self.tsn_report(reference, &answers).await,
+            Ok(_) => {}
+            Err(e) => tracing::warn!(supi = %context.supi, error = %e, "TSC management on the UPF failed"),
+        }
+    }
+
+    /// TSC management information the UPF reported (TMIR, TS 29.244
+    /// §5.26.2): its NW-TT's notifications, to the PCF.
+    pub async fn tsc_report(self: Arc<Self>, local_seid: u64, containers: Vec<corus_pfcp::tsn::TscContainer>) {
+        let reference = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, c)| c.local_seid == local_seid)
+            .map(|(r, _)| r.clone());
+        if let Some(reference) = reference {
+            self.tsn_report(&reference, &containers).await;
         }
     }
 

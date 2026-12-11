@@ -48,6 +48,13 @@
 //! not given), its non-3GPP access through that tunnel: it also prints
 //! `non-3gpp <TEID>`, the UPF's uplink TEID for it, and `pmf <3GPP port>
 //! <non-3GPP port>`, the PMF's UDP ports.
+//! With PFCP_SESSION_TSN too (ADR 0015), the Ethernet session asks for the
+//! UPF's TSN bridge: it prints `bridge <Bridge ID> port <DS-TT port>`.
+//! With PFCP_SESSION_TSN_STATIC (a MAC address), a static filtering entry
+//! sends frames to it to the session's DS-TT port; it prints `static
+//! <MAC>` once the UPF took it. It then reads the NW-TT port's LLDP
+//! neighbour each second and prints `lldp-remote <chassis ID, hex>` when
+//! it first has one.
 
 use std::time::Duration;
 
@@ -285,6 +292,7 @@ async fn main() -> anyhow::Result<()> {
         pdn_type,
         framed_routes,
         proxying: ethernet.is_some(),
+        tsc: ethernet.is_some() && std::env::var("PFCP_SESSION_TSN").is_ok(),
         ue_ipv6,
         smf_tunnel,
         rqi: ppi.is_some(),
@@ -318,6 +326,10 @@ async fn main() -> anyhow::Result<()> {
             println!("pmf {} {}", pmf.port_3gpp, pmf.port_non_3gpp);
         }
     }
+    if let Some(bridge) = established.bridge {
+        println!("bridge {} port {}", bridge.bridge_id, bridge.port);
+        tsn(&n4, seid, bridge.port).await?;
+    }
     if let Some((target, forwarding, target_teid, trigger)) = target {
         let relay = session::create_forwarding(&n4, seid, session::Tunnel::v4(target, forwarding)).await?;
         println!("{:#x}", relay.teid);
@@ -329,4 +341,79 @@ async fn main() -> anyhow::Result<()> {
     }
     std::future::pending::<()>().await;
     Ok(())
+}
+
+/// One TS 24.539 command to the UPF's bridge (a UMIC, or a PMIC of NW-TT
+/// `port`), and its MANAGE ... COMPLETE.
+async fn manage(
+    n4: &N4,
+    seid: u64,
+    port: Option<u16>,
+    ops: Vec<corus_upf::nwtt::Operation>,
+) -> anyhow::Result<corus_upf::nwtt::Message> {
+    use corus_pfcp::tsn::TscContainer;
+    let container = corus_upf::nwtt::Message::Command(ops).encode();
+    let container = match port {
+        Some(port) => TscContainer::Port { port, container },
+        None => TscContainer::Node(container),
+    };
+    let answers = session::tsc_management(n4, seid, &[container]).await?;
+    let answer = match answers.first() {
+        Some(TscContainer::Node(c) | TscContainer::Port { container: c, .. }) => c,
+        None => anyhow::bail!("no answer from the NW-TT"),
+    };
+    corus_upf::nwtt::Message::decode(answer).ok_or_else(|| anyhow::anyhow!("answer {answer:02x?}"))
+}
+
+/// PFCP_SESSION_TSN_STATIC's entry, then the NW-TT port's LLDP neighbour.
+async fn tsn(n4: &N4, seid: u64, ds_tt: u16) -> anyhow::Result<()> {
+    use corus_upf::nwtt::{Message, Operation, StaticEntry, node, op, port};
+    if let Ok(mac) = std::env::var("PFCP_SESSION_TSN_STATIC") {
+        let octets: Vec<u8> = mac
+            .split(':')
+            .map(|o| u8::from_str_radix(o, 16))
+            .collect::<Result<_, _>>()?;
+        let mac_octets: [u8; 6] = octets
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("PFCP_SESSION_TSN_STATIC {mac:?}"))?;
+        let entry = StaticEntry {
+            mac: mac_octets,
+            vid: 0,
+            port: ds_tt,
+        };
+        let set = Operation::with_value(
+            op::SET,
+            node::STATIC_FILTERING_ENTRIES,
+            StaticEntry::encode_all(&[entry]),
+        );
+        match manage(n4, seid, None, vec![set]).await? {
+            Message::Complete {
+                update: Some(update), ..
+            } if update.errors.is_empty() => println!("static {mac}"),
+            other => anyhow::bail!("static filtering entry refused: {other:?}"),
+        }
+    }
+    let nw_tt = match manage(n4, seid, None, vec![Operation::new(op::READ, node::NW_TT_PORT_NUMBERS)]).await? {
+        Message::Complete {
+            status: Some(status), ..
+        } => status
+            .values
+            .first()
+            .and_then(|(_, v)| Some(u16::from_be_bytes(v.get(..2)?.try_into().ok()?)))
+            .ok_or_else(|| anyhow::anyhow!("no NW-TT port"))?,
+        other => anyhow::bail!("NW-TT ports: {other:?}"),
+    };
+    loop {
+        let read = vec![Operation::new(op::READ, port::LLDP_REM_CHASSIS_ID)];
+        if let Message::Complete {
+            status: Some(status), ..
+        } = manage(n4, seid, Some(nw_tt), read).await?
+            && let Some((_, chassis)) = status.values.first().filter(|(_, v)| !v.is_empty())
+        {
+            let hex: String = chassis.iter().map(|b| format!("{b:02x}")).collect();
+            println!("lldp-remote {hex}");
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }

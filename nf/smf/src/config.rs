@@ -174,6 +174,9 @@ pub struct DnnConfig {
     /// behind a UE before the UPF forgets it and reports it removed (the
     /// Ethernet Inactivity Timer, TS 29.244 §5.13.5); 0 for never.
     pub ethernet_inactivity: u32,
+    /// For Ethernet sessions: a time-sensitive communication DNN, whose
+    /// sessions get a DS-TT port of the UPF's TSN bridge (ADR 0015).
+    pub tsc: bool,
     /// Session-AMBR, in kbit/s.
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
@@ -194,6 +197,7 @@ impl Default for DnnConfig {
             unstructured_server: None,
             proxying: false,
             ethernet_inactivity: 0,
+            tsc: false,
             ambr_uplink_kbps: 1_000_000,
             ambr_downlink_kbps: 1_000_000,
         }

@@ -438,3 +438,51 @@ async fn notifications_until_acknowledged() {
         }
     }
 }
+
+/// The SMF's side (ADR 0015): an Ethernet session to a TSC DNN asks for
+/// the bridge and gets a DS-TT port; a UMIC from the PCF goes to the UPF,
+/// and the NW-TT's answer comes back.
+#[tokio::test]
+async fn smf_bridged_session() {
+    use corus_smf::session;
+    let (_, _, addr) = bridged_upf().await;
+    let n4 = corus_smf::n4::N4::start("127.0.0.1:0".parse().unwrap(), addr)
+        .await
+        .unwrap();
+    assert!(n4.wait_associated(Duration::from_secs(5)).await, "association");
+    let rules = session::Rules {
+        pdn_type: ies::pdn_type::ETHERNET,
+        tsc: true,
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 1, None, "factory", rules).await.unwrap();
+    assert_eq!(
+        established.bridge,
+        Some(CreatedBridgeInfo {
+            port: 1000,
+            bridge_id: 7
+        })
+    );
+    let command = Mgmt::Command(vec![Operation::new(op::READ, node::ID)]).encode();
+    let answers = session::tsc_management(&n4, established.upf_seid, &[TscContainer::Node(command)])
+        .await
+        .unwrap();
+    let [TscContainer::Node(complete)] = answers.as_slice() else {
+        panic!("{answers:?}");
+    };
+    let Some(Mgmt::Complete {
+        status: Some(status), ..
+    }) = Mgmt::decode(complete)
+    else {
+        panic!("{complete:?}");
+    };
+    assert_eq!(status.values, vec![(node::ID, vec![0, 0, 0, 0, 0, 0, 0, 7])]);
+
+    // Without TSC, no bridge.
+    let rules = session::Rules {
+        pdn_type: ies::pdn_type::ETHERNET,
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 2, None, "factory", rules).await.unwrap();
+    assert_eq!(established.bridge, None);
+}

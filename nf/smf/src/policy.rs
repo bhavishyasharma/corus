@@ -9,6 +9,7 @@
 //! ([`crate::pdu_session`]).
 
 use corus_nas::types::SNssai;
+use corus_pfcp::tsn::{CreatedBridgeInfo, TscContainer};
 use serde_json::{Value, json};
 
 use crate::Smf;
@@ -55,6 +56,66 @@ pub fn requests(decision: &Value, trigger: &str) -> Option<bool> {
             .as_array()
             .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(trigger))),
     )
+}
+
+/// The containers in an `SmPolicyDecision` for the UPF's TSN bridge (TS
+/// 29.512 §4.2.3, ADR 0015): the UMIC (`tsnBridgeManCont`) and the
+/// NW-TT ports' PMICs (`tsnPortManContNwtts`). A DS-TT port's
+/// (`tsnPortManContDstt`) is for the UE; without the NAS side it is logged
+/// and dropped, as are containers that are not base64.
+pub fn tsc_containers(decision: &Value) -> Vec<TscContainer> {
+    use base64::Engine;
+    let decode = |v: &Value| {
+        let decoded = v.as_str().map(|s| base64::engine::general_purpose::STANDARD.decode(s));
+        match decoded {
+            Some(Ok(c)) => Some(c),
+            _ => {
+                tracing::warn!("a TSN management container from the PCF is not base64; dropped");
+                None
+            }
+        }
+    };
+    let mut out = Vec::new();
+    if let Some(c) = decision.get("tsnBridgeManCont").map(|c| &c["bridgeManCont"]) {
+        out.extend(decode(c).map(TscContainer::Node));
+    }
+    for p in decision["tsnPortManContNwtts"].as_array().into_iter().flatten() {
+        let port = p["portNum"].as_u64().and_then(|n| u16::try_from(n).ok());
+        match (port, decode(&p["portManCont"])) {
+            (Some(port), Some(container)) => out.push(TscContainer::Port { port, container }),
+            (None, _) => tracing::warn!(port = %p["portNum"], "a PMIC from the PCF for no NW-TT port; dropped"),
+            _ => {}
+        }
+    }
+    if decision.get("tsnPortManContDstt").is_some() {
+        tracing::info!("a DS-TT port's PMIC from the PCF (for the UE); not supported, dropped");
+    }
+    out
+}
+
+/// An `SmPolicyUpdateContextData` for the TSN_BRIDGE_INFO trigger (TS
+/// 29.512 §4.2.4): the session's bridge and DS-TT port, and the UPF's
+/// containers for the TSN AF, if any.
+pub fn tsn_bridge_update(bridge: CreatedBridgeInfo, containers: &[TscContainer]) -> Value {
+    use base64::Engine;
+    let encode = |c: &[u8]| base64::engine::general_purpose::STANDARD.encode(c);
+    let mut update = json!({
+        "repPolicyCtrlReqTriggers": ["TSN_BRIDGE_INFO"],
+        "tsnBridgeInfo": { "bridgeId": bridge.bridge_id, "dsttPortNum": bridge.port },
+    });
+    let mut ports = Vec::new();
+    for c in containers {
+        match c {
+            TscContainer::Node(c) => update["tsnBridgeManCont"] = json!({ "bridgeManCont": encode(c) }),
+            TscContainer::Port { port, container } => {
+                ports.push(json!({ "portManCont": encode(container), "portNum": port }));
+            }
+        }
+    }
+    if !ports.is_empty() {
+        update["tsnPortManContNwtts"] = Value::Array(ports);
+    }
+    update
 }
 
 /// A MAC address as TS 29.571 `MacAddr48` writes it: `02-00-00-00-00-0a`.
@@ -240,6 +301,48 @@ pub fn pdu_session_type_name(t: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tsn_containers() {
+        let decision = json!({
+            "tsnBridgeManCont": { "bridgeManCont": "AQID" },
+            "tsnPortManContNwtts": [
+                { "portManCont": "BAU=", "portNum": 1 },
+                { "portManCont": "not base64!", "portNum": 2 },
+                { "portManCont": "BAU=", "portNum": 70000 },
+            ],
+            "tsnPortManContDstt": { "portManCont": "BAU=", "portNum": 1000 },
+        });
+        let containers = tsc_containers(&decision);
+        assert_eq!(
+            containers,
+            vec![
+                TscContainer::Node(vec![1, 2, 3]),
+                TscContainer::Port {
+                    port: 1,
+                    container: vec![4, 5]
+                },
+            ]
+        );
+        assert!(tsc_containers(&json!({})).is_empty());
+
+        let bridge = CreatedBridgeInfo {
+            port: 1000,
+            bridge_id: 0x0200_0000_0001,
+        };
+        let update = tsn_bridge_update(bridge, &containers);
+        assert_eq!(
+            update,
+            json!({
+                "repPolicyCtrlReqTriggers": ["TSN_BRIDGE_INFO"],
+                "tsnBridgeInfo": { "bridgeId": 0x0200_0000_0001_u64, "dsttPortNum": 1000 },
+                "tsnBridgeManCont": { "bridgeManCont": "AQID" },
+                "tsnPortManContNwtts": [{ "portManCont": "BAU=", "portNum": 1 }],
+            })
+        );
+        // The PCF's containers, read back from the update, are the same.
+        assert_eq!(tsc_containers(&update), containers);
+    }
 
     #[test]
     fn triggers_and_macs() {
