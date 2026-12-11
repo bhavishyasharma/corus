@@ -93,14 +93,23 @@ Items that need the UPF too name the item in
 
 ## P3: N2 SM information (TS 38.413, TS 29.502)
 
-- [ ] **R1** QoS flows the gNB failed to set up (setup response, path
-  switch, handover acknowledge) are removed from the session, at the UPF and
-  the UE.
-- [ ] **R2** Handle `PDU_RES_MOD_FAIL`, `PDU_RES_NTY` (GBR flow not
-  fulfilled, released), `PDU_RES_MOD_IND` (gNB-initiated modification),
-  `PATH_SWITCH_SETUP_FAIL` and `HANDOVER_RES_ALLOC_FAIL`.
-- [ ] **R3** Additional DL QoS flow per TNL information (dual
-  connectivity): several N3 tunnels for one session.
+- [x] **R1** QoS flows the gNB failed to set up or released (setup
+  response, path switch, handover acknowledge, modify response, notify)
+  are removed with their PCC rules, at the UPF and the UE; without its
+  default QoS flow the session is released. Telling the PCF waits for P2
+  (rule reports).
+- [x] **R2** Handle `PDU_RES_MOD_FAIL`, `PDU_RES_NTY` and `PDU_RES_NTY_REL`
+  (the AMF now forwards PDU Session Resource Notify), `PDU_RES_MOD_IND`
+  (gNB-initiated modification, answered with `PDU_RES_MOD_CFM`; the AMF
+  sends Modify Confirm), `PATH_SWITCH_SETUP_FAIL` and
+  `HANDOVER_RES_ALLOC_FAIL` (the AMF sends them instead of deciding
+  itself; the SMF deactivates the session's user plane). GBR (not)
+  fulfilled is logged until the PCF hears it (P2).
+- [x] **R3** Additional DL QoS flow per TNL information (dual
+  connectivity): a FAR per additional tunnel, with its flows' downlink
+  PDRs on it, from setup response, modify response and modify
+  indication; dropped before the user plane is deactivated or moved by a
+  handover.
 
 ## P4: Policy (TS 29.512, TS 23.503)
 

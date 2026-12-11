@@ -133,6 +133,56 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &link, id.0, UeEvent::HandoverRequired(required)).await;
                     }
                 }
+                // The gNB's notice about sessions' QoS flows, or sessions it
+                // released (TS 38.413 §8.2.4): to their SMFs.
+                InitiatingMessageValue::Id_PDUSessionResourceNotify(message) => {
+                    use PDUSessionResourceNotifyProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
+                        let mut n2: Vec<(u8, &'static str, Vec<u8>)> = Vec::new();
+                        for i in find_ie!(ies, Ie::Id_PDUSessionResourceNotifyList)
+                            .map(|l| l.0.as_slice())
+                            .unwrap_or_default()
+                        {
+                            n2.push((
+                                i.pdu_session_id.0,
+                                "PDU_RES_NTY",
+                                i.pdu_session_resource_notify_transfer.0.clone(),
+                            ));
+                        }
+                        for i in find_ie!(ies, Ie::Id_PDUSessionResourceReleasedListNot)
+                            .map(|l| l.0.as_slice())
+                            .unwrap_or_default()
+                        {
+                            n2.push((
+                                i.pdu_session_id.0,
+                                "PDU_RES_NTY_REL",
+                                i.pdu_session_resource_notify_released_transfer.0.clone(),
+                            ));
+                        }
+                        route(&amf, &link, id.0, UeEvent::SessionN2(n2)).await;
+                    }
+                }
+                // gNB-initiated modification (TS 38.413 §8.2.5).
+                InitiatingMessageValue::Id_PDUSessionResourceModifyIndication(message) => {
+                    use PDUSessionResourceModifyIndicationProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
+                        let sessions = find_ie!(ies, Ie::Id_PDUSessionResourceModifyListModInd)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| {
+                                        (
+                                            i.pdu_session_id.0,
+                                            i.pdu_session_resource_modify_indication_transfer.0.clone(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        route(&amf, &link, id.0, UeEvent::ModifyIndication(sessions)).await;
+                    }
+                }
                 InitiatingMessageValue::Id_HandoverNotification(message) => {
                     use HandoverNotifyProtocolIEs_EntryValue as Ie;
                     let ies = &message.protocol_i_es;
@@ -272,6 +322,24 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                             })
                             .unwrap_or_default();
                         route(&amf, &link, id.0, UeEvent::SessionModifyResponse(modified)).await;
+                        // Sessions the gNB could not modify, to their SMFs.
+                        let failed: Vec<(u8, &'static str, Vec<u8>)> =
+                            find_ie!(ies, Ie::Id_PDUSessionResourceFailedToModifyListModRes)
+                                .map(|l| {
+                                    l.0.iter()
+                                        .map(|i| {
+                                            (
+                                                i.pdu_session_id.0,
+                                                "PDU_RES_MOD_FAIL",
+                                                i.pdu_session_resource_modify_unsuccessful_transfer.0.clone(),
+                                            )
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        if !failed.is_empty() {
+                            route(&amf, &link, id.0, UeEvent::SessionN2(failed)).await;
+                        }
                     }
                 }
                 SuccessfulOutcomeValue::Id_HandoverResourceAllocation(ack) => {
@@ -288,9 +356,22 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let failed = find_ie!(ies, Ie::Id_PDUSessionResourceFailedToSetupListHOAck)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| {
+                                        (
+                                            i.pdu_session_id.0,
+                                            i.handover_resource_allocation_unsuccessful_transfer.0.clone(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         let admitted = Admitted {
                             ran_ue_ngap_id: ran.0,
                             sessions,
+                            failed,
                             container: find_ie!(ies, Ie::Id_TargetToSource_TransparentContainer)
                                 .map(|c| c.0.clone())
                                 .unwrap_or_default(),
@@ -558,7 +639,16 @@ async fn path_switch_request(amf: &Arc<Amf>, link: &Link<'_>, message: PathSwitc
         return None;
     };
     let failed = find_ie!(ies, Ie::Id_PDUSessionResourceFailedToSetupListPSReq)
-        .map(|l| l.0.iter().map(|i| i.pdu_session_id.0).collect())
+        .map(|l| {
+            l.0.iter()
+                .map(|i| {
+                    (
+                        i.pdu_session_id.0,
+                        i.path_switch_request_setup_failed_transfer.0.clone(),
+                    )
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let request = PathSwitch {
         ran_ue_ngap_id,

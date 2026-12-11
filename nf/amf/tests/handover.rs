@@ -630,3 +630,99 @@ async fn n2_handover_cancelled() {
 
     deregister_through(&mut source, &mut ue, amf_id, RAN_ID, guti).await;
 }
+
+/// Xn handover where the target could not set up session 2: its SMF hears
+/// it (PATH_SWITCH_SETUP_FAIL, TS 23.502 §4.9.1.2.2) and deactivates its
+/// user plane; session 1 is switched.
+#[tokio::test]
+async fn xn_handover_with_a_session_the_target_failed() {
+    let Setup {
+        core,
+        mut source,
+        mut target,
+        mut ue,
+        amf_id,
+        ..
+    } = connected_with_session().await;
+    let upf = core.upf.as_ref().unwrap();
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(2));
+    source.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = source.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    ue.read(&items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    let before = upf.received(m::SESSION_MODIFICATION_REQUEST).len();
+    source.send(setup_response(amf_id, 2)).await;
+    until("session 2's downlink", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST).len() > before
+    })
+    .await;
+
+    use PathSwitchRequestProtocolIEs_EntryValue as V;
+    let transfer = PathSwitchRequestTransfer {
+        dl_ngu_up_tnl_information: gtp_tunnel(TARGET_N3, TARGET_TEID),
+        dl_ngu_tnl_information_reused: None,
+        user_plane_security_information: None,
+        qos_flow_accepted_list: QosFlowAcceptedList(vec![QosFlowAcceptedItem {
+            qos_flow_identifier: QosFlowIdentifier(1),
+            ie_extensions: None,
+        }]),
+        ie_extensions: None,
+    };
+    let switched = PDUSessionResourceToBeSwitchedDLItem {
+        pdu_session_id: PDUSessionID(1),
+        path_switch_request_transfer: PDUSessionResourceToBeSwitchedDLItemPathSwitchRequestTransfer(
+            encode_value(&transfer).unwrap(),
+        ),
+        ie_extensions: None,
+    };
+    let failed_transfer = PathSwitchRequestSetupFailedTransfer {
+        cause: Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::UNSPECIFIED)),
+        ie_extensions: None,
+    };
+    let failed = PDUSessionResourceFailedToSetupItemPSReq {
+        pdu_session_id: PDUSessionID(2),
+        path_switch_request_setup_failed_transfer:
+            PDUSessionResourceFailedToSetupItemPSReqPathSwitchRequestSetupFailedTransfer(
+                encode_value(&failed_transfer).unwrap(),
+            ),
+        ie_extensions: None,
+    };
+    let ies = ies!(PathSwitchRequestProtocolIEs, PathSwitchRequestProtocolIEs_Entry, V;
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(TARGET_RAN_ID))),
+        (ID_SOURCE_AMF_UE_NGAP_ID, REJECT, Id_SourceAMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_USER_LOCATION_INFORMATION, IGNORE, Id_UserLocationInformation(uli())),
+        (ID_UE_SECURITY_CAPABILITIES, IGNORE, Id_UESecurityCapabilities(security_capabilities())),
+        (ID_PDU_SESSION_RESOURCE_TO_BE_SWITCHED_DL_LIST, IGNORE, Id_PDUSessionResourceToBeSwitchedDLList(PDUSessionResourceToBeSwitchedDLList(vec![switched]))),
+        (ID_PDU_SESSION_RESOURCE_FAILED_TO_SETUP_LIST_PS_REQ, IGNORE, Id_PDUSessionResourceFailedToSetupListPSReq(PDUSessionResourceFailedToSetupListPSReq(vec![failed]))),
+    );
+    target
+        .send(initiating(
+            ID_PATH_SWITCH_REQUEST,
+            InitiatingMessageValue::Id_PathSwitchRequest(PathSwitchRequest { protocol_i_es: ies }),
+        ))
+        .await;
+    let NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        value: SuccessfulOutcomeValue::Id_PathSwitchRequest(_),
+        ..
+    }) = target.recv().await
+    else {
+        panic!("expected a path switch request acknowledge")
+    };
+    let buffered = corus_pfcp::ies::apply_action::BUFF | corus_pfcp::ies::apply_action::NOCP;
+    until("session 2's downlink buffered", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|r| {
+            r.ie(t::UPDATE_FAR)
+                .and_then(|f| f.child(t::APPLY_ACTION))
+                .and_then(|a| corus_pfcp::ies::read_apply_action(a).ok())
+                == Some(buffered)
+        })
+    })
+    .await;
+}

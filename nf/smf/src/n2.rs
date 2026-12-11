@@ -21,6 +21,14 @@ pub mod info_type {
     pub const HANDOVER_CMD: &str = "HANDOVER_CMD";
     pub const PDU_RES_MOD_REQ: &str = "PDU_RES_MOD_REQ";
     pub const PDU_RES_MOD_RSP: &str = "PDU_RES_MOD_RSP";
+    pub const PDU_RES_MOD_FAIL: &str = "PDU_RES_MOD_FAIL";
+    pub const PDU_RES_NTY: &str = "PDU_RES_NTY";
+    pub const PDU_RES_NTY_REL: &str = "PDU_RES_NTY_REL";
+    pub const PDU_RES_MOD_IND: &str = "PDU_RES_MOD_IND";
+    pub const PDU_RES_MOD_CFM: &str = "PDU_RES_MOD_CFM";
+    pub const PDU_RES_MOD_IND_FAIL: &str = "PDU_RES_MOD_IND_FAIL";
+    pub const PATH_SWITCH_SETUP_FAIL: &str = "PATH_SWITCH_SETUP_FAIL";
+    pub const HANDOVER_RES_ALLOC_FAIL: &str = "HANDOVER_RES_ALLOC_FAIL";
 }
 
 fn gtp_tunnel(address: Ipv4Addr, teid: u32) -> UPTransportLayerInformation {
@@ -210,6 +218,151 @@ pub fn setup_response_tunnel(octets: &[u8]) -> Option<(Ipv4Addr, u32)> {
     tunnel(transfer.dl_qos_flow_per_tnl_information.up_transport_layer_information)
 }
 
+/// Additional downlink tunnels and their QoS flows (dual connectivity).
+fn extra_tunnels(list: Option<QosFlowPerTNLInformationList>) -> Vec<crate::session::Tunnel> {
+    list.map(|l| l.0)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| {
+            let info = i.qos_flow_per_tnl_information;
+            let flows = info
+                .associated_qos_flow_list
+                .0
+                .iter()
+                .map(|f| f.qos_flow_identifier.0)
+                .collect();
+            Some((tunnel(info.up_transport_layer_information)?, flows))
+        })
+        .collect()
+}
+
+/// The additional downlink tunnels in a PDU Session Resource Setup Response
+/// Transfer.
+pub fn setup_response_extra(octets: &[u8]) -> Vec<crate::session::Tunnel> {
+    decode_value::<PDUSessionResourceSetupResponseTransfer>(octets)
+        .map(|t| extra_tunnels(t.additional_dl_qos_flow_per_tnl_information))
+        .unwrap_or_default()
+}
+
+/// The additional downlink tunnels in a PDU Session Resource Modify Response
+/// Transfer, if it has any.
+pub fn modify_response_extra(octets: &[u8]) -> Option<Vec<crate::session::Tunnel>> {
+    decode_value::<PDUSessionResourceModifyResponseTransfer>(octets)
+        .ok()?
+        .additional_dl_qos_flow_per_tnl_information
+        .map(|l| extra_tunnels(Some(l)))
+}
+
+/// The QoS flows the gNB failed to set up, from a PDU Session Resource
+/// Setup Response Transfer.
+pub fn setup_response_failed(octets: &[u8]) -> Vec<u8> {
+    decode_value::<PDUSessionResourceSetupResponseTransfer>(octets)
+        .ok()
+        .and_then(|t| t.qos_flow_failed_to_setup_list)
+        .map(failed_flows)
+        .unwrap_or_default()
+}
+
+/// The QoS flows the gNB failed to add or modify, from a PDU Session
+/// Resource Modify Response Transfer (TS 38.413 §9.3.4.4).
+pub fn modify_response_failed(octets: &[u8]) -> Vec<u8> {
+    decode_value::<PDUSessionResourceModifyResponseTransfer>(octets)
+        .ok()
+        .and_then(|t| t.qos_flow_failed_to_add_or_modify_list)
+        .map(failed_flows)
+        .unwrap_or_default()
+}
+
+/// The QoS flows the target gNB accepted, from a Path Switch Request
+/// Transfer (TS 38.413 §9.3.4.8).
+pub fn path_switch_accepted(octets: &[u8]) -> Vec<u8> {
+    decode_value::<PathSwitchRequestTransfer>(octets)
+        .map(|t| {
+            t.qos_flow_accepted_list
+                .0
+                .iter()
+                .map(|f| f.qos_flow_identifier.0)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What the gNB notifies about a session's QoS flows (PDU Session Resource
+/// Notify Transfer, TS 38.413 §9.3.4.5): those whose GBR is no longer (or
+/// again) fulfilled, and those it released.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Notified {
+    pub not_fulfilled: Vec<u8>,
+    pub fulfilled: Vec<u8>,
+    pub released: Vec<u8>,
+}
+
+pub fn notify(octets: &[u8]) -> Option<Notified> {
+    let transfer: PDUSessionResourceNotifyTransfer = decode_value(octets).ok()?;
+    let mut n = Notified::default();
+    for f in transfer.qos_flow_notify_list.map(|l| l.0).unwrap_or_default() {
+        match f.notification_cause.0 {
+            NotificationCause::NOT_FULFILLED => n.not_fulfilled.push(f.qos_flow_identifier.0),
+            _ => n.fulfilled.push(f.qos_flow_identifier.0),
+        }
+    }
+    n.released = transfer.qos_flow_released_list.map(failed_flows).unwrap_or_default();
+    Some(n)
+}
+
+/// A gNB-initiated modification (PDU Session Resource Modify Indication
+/// Transfer, TS 38.413 §9.3.4.6): the gNB's downlink tunnel and its QoS
+/// flows, and additional tunnels (dual connectivity).
+pub fn modify_indication(octets: &[u8]) -> Option<(crate::session::Tunnel, Vec<crate::session::Tunnel>)> {
+    let transfer: PDUSessionResourceModifyIndicationTransfer = decode_value(octets).ok()?;
+    let info = transfer.dl_qos_flow_per_tnl_information;
+    let flows = info
+        .associated_qos_flow_list
+        .0
+        .iter()
+        .map(|f| f.qos_flow_identifier.0)
+        .collect();
+    Some((
+        (tunnel(info.up_transport_layer_information)?, flows),
+        extra_tunnels(transfer.additional_dl_qos_flow_per_tnl_information),
+    ))
+}
+
+/// PDU Session Resource Modify Confirm Transfer (TS 38.413 §9.3.4.7): the
+/// QoS flows confirmed, and the UPF's tunnel.
+pub fn modify_confirm_transfer(flows: &[u8], upf: (Ipv4Addr, u32)) -> Vec<u8> {
+    let transfer = PDUSessionResourceModifyConfirmTransfer {
+        qos_flow_modify_confirm_list: QosFlowModifyConfirmList(
+            flows
+                .iter()
+                .map(|q| QosFlowModifyConfirmItem {
+                    qos_flow_identifier: QosFlowIdentifier(*q),
+                    ie_extensions: None,
+                })
+                .collect(),
+        ),
+        ulngu_up_tnl_information: gtp_tunnel(upf.0, upf.1),
+        additional_ng_uuptnl_information: None,
+        qos_flow_failed_to_modify_list: None,
+        ie_extensions: None,
+    };
+    encode_value(&transfer).expect("the transfer encodes")
+}
+
+/// PDU Session Resource Modify Indication Unsuccessful Transfer (TS 38.413
+/// §9.3.4.22).
+pub fn modify_indication_unsuccessful_transfer() -> Vec<u8> {
+    let transfer = PDUSessionResourceModifyIndicationUnsuccessfulTransfer {
+        cause: Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::UNSPECIFIED)),
+        ie_extensions: None,
+    };
+    encode_value(&transfer).expect("the transfer encodes")
+}
+
+fn failed_flows(list: QosFlowListWithCause) -> Vec<u8> {
+    list.0.iter().map(|f| f.qos_flow_identifier.0).collect()
+}
+
 /// The target gNB's N3 tunnel from a Path Switch Request Transfer (TS
 /// 38.413 §9.3.4.8).
 pub fn path_switch_tunnel(octets: &[u8]) -> Option<(Ipv4Addr, u32)> {
@@ -235,6 +388,8 @@ pub struct Admitted {
     /// Its tunnel for data forwarded from the source, and the QoS flows it
     /// accepts forwarded data for.
     pub forwarding: Option<((Ipv4Addr, u32), Vec<u8>)>,
+    /// The QoS flows it could not set up.
+    pub failed: Vec<u8>,
 }
 
 pub fn handover_acknowledge(octets: &[u8]) -> Option<Admitted> {
@@ -254,6 +409,10 @@ pub fn handover_acknowledge(octets: &[u8]) -> Option<Admitted> {
     Some(Admitted {
         tunnel: tunnel(transfer.dl_ngu_up_tnl_information)?,
         forwarding,
+        failed: transfer
+            .qos_flow_failed_to_setup_list
+            .map(failed_flows)
+            .unwrap_or_default(),
     })
 }
 

@@ -45,9 +45,15 @@ pub struct SmContext {
     pub upf_n3: (Ipv4Addr, u32),
     /// The gNB's N3 tunnel, while the user plane is active.
     pub gnb_n3: Option<(Ipv4Addr, u32)>,
+    /// Additional downlink tunnels and the QoS flows on each (dual
+    /// connectivity, TS 38.413 §9.3.4.2), while the user plane is active.
+    pub extra_tunnels: Vec<Tunnel>,
     /// The target gNB's N3 tunnel during an N2 handover, from preparation
     /// until the UE arrives there.
     pub handover_target: Option<(Ipv4Addr, u32)>,
+    /// The QoS flows the handover's target could not set up: they go when
+    /// the UE arrives there.
+    pub handover_failed: Vec<u8>,
     /// Whether the handover's source can forward data to the target
     /// directly (over Xn), rather than through the UPF.
     pub direct_forwarding: bool,
@@ -124,6 +130,92 @@ pub enum PendingKind {
         qos: SessionQos,
     },
     Release,
+}
+
+/// A downlink tunnel at the RAN and the QoS flows it carries.
+pub type Tunnel = ((Ipv4Addr, u32), Vec<u8>);
+
+/// The FAR of the `i`th additional downlink tunnel.
+fn extra_far(i: usize) -> u32 {
+    10 + i as u32
+}
+
+/// Point each downlink PDR at its QoS flow's tunnel (dual connectivity):
+/// flows on an additional tunnel to its FAR, the rest to FAR 2 (the
+/// gNB's). FARs for tunnels in `new` are created or updated, then those
+/// only in `old` removed.
+pub async fn set_extra_tunnels(
+    n4: &N4,
+    upf_seid: u64,
+    qos: &SessionQos,
+    old: &[Tunnel],
+    new: &[Tunnel],
+) -> Result<(), N4Error> {
+    if old.is_empty() && new.is_empty() {
+        return Ok(());
+    }
+    let mut ies = Vec::new();
+    for (i, ((address, teid), _)) in new.iter().enumerate() {
+        let forwarding = |kind| {
+            Ie::grouped(
+                kind,
+                vec![
+                    ies::destination_interface(interface::ACCESS),
+                    OuterHeaderCreation {
+                        teid: *teid,
+                        ipv4: *address,
+                    }
+                    .to_ie(),
+                ],
+            )
+        };
+        ies.push(if i < old.len() {
+            Ie::grouped(
+                t::UPDATE_FAR,
+                vec![
+                    ies::far_id(extra_far(i)),
+                    ies::apply_action(apply_action::FORW),
+                    forwarding(t::UPDATE_FORWARDING_PARAMETERS),
+                ],
+            )
+        } else {
+            Ie::grouped(
+                t::CREATE_FAR,
+                vec![
+                    ies::far_id(extra_far(i)),
+                    ies::apply_action(apply_action::FORW),
+                    forwarding(t::FORWARDING_PARAMETERS),
+                ],
+            )
+        });
+    }
+    // The downlink PDRs and their flows: PDR 2 for the default flow, and
+    // each PCC rule's downlink PDR.
+    let downlink = std::iter::once((2u16, crate::gsm::DEFAULT_QFI)).chain(
+        qos.rules()
+            .into_iter()
+            .filter(|r| r.directions().1)
+            .map(|r| (r.pdr_ids().1, r.qfi)),
+    );
+    let on = |tunnels: &[Tunnel], qfi: u8| tunnels.iter().position(|(_, flows)| flows.contains(&qfi));
+    for (pdr, qfi) in downlink {
+        if on(old, qfi).is_none() && on(new, qfi).is_none() {
+            continue;
+        }
+        let far = on(new, qfi).map_or(2, extra_far);
+        ies.push(Ie::grouped(t::UPDATE_PDR, vec![ies::pdr_id(pdr), ies::far_id(far)]));
+    }
+    if !ies.is_empty() {
+        n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), ies).await?;
+    }
+    let remove: Vec<Ie> = (new.len()..old.len())
+        .map(|i| Ie::grouped(t::REMOVE_FAR, vec![ies::far_id(extra_far(i))]))
+        .collect();
+    if !remove.is_empty() {
+        n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), remove)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Where the UPF terminates the session.

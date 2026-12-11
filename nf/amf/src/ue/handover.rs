@@ -42,8 +42,9 @@ pub struct PathSwitch {
     pub tai: Option<super::Location>,
     /// The sessions to switch, with their Path Switch Request Transfers.
     pub sessions: Vec<(u8, Vec<u8>)>,
-    /// The sessions the target could not set up.
-    pub failed: Vec<u8>,
+    /// The sessions the target could not set up, with their Path Switch
+    /// Request Setup Failed Transfers.
+    pub failed: Vec<(u8, Vec<u8>)>,
 }
 
 /// A HANDOVER REQUIRED.
@@ -66,6 +67,9 @@ pub struct Admitted {
     /// The sessions the target set up, with their Handover Request
     /// Acknowledge Transfers.
     pub sessions: Vec<(u8, Vec<u8>)>,
+    /// The sessions it could not, with their Handover Resource Allocation
+    /// Unsuccessful Transfers.
+    pub failed: Vec<(u8, Vec<u8>)>,
     /// The Target to Source Transparent Container.
     pub container: Vec<u8>,
 }
@@ -89,7 +93,7 @@ impl Ue {
             "path switch request"
         );
         let mut switched = Vec::new();
-        let mut failed = request.failed.clone();
+        let mut failed: Vec<u8> = request.failed.iter().map(|(psi, _)| *psi).collect();
         for (psi, transfer) in request.sessions {
             let data = json!({ "toBeSwitched": true });
             match self.session_n2(psi, data, "PATH_SWITCH_REQ", transfer).await {
@@ -97,9 +101,11 @@ impl Ue {
                 _ => failed.push(psi),
             }
         }
-        // Sessions the target could not take have no user plane now.
-        for psi in &request.failed {
-            self.set_up_state(*psi, "DEACTIVATED").await;
+        // Sessions the target could not take: their SMFs decide (TS 23.502
+        // §4.9.1.2.2).
+        for (psi, transfer) in request.failed {
+            self.session_n2(psi, json!({}), "PATH_SWITCH_SETUP_FAIL", transfer)
+                .await;
         }
 
         let amf_ue_ngap_id = self.amf_ue_ngap_id;
@@ -192,7 +198,7 @@ impl Ue {
             },
         );
         send_to(&target, &request).await?;
-        let admitted = match self.await_admission(source_id, target_id).await? {
+        let mut admitted = match self.await_admission(source_id, target_id).await? {
             Outcome::Done(admitted) => admitted,
             Outcome::Cancelled => {
                 self.cancel_handover(&prepared, target_id, None, &target).await;
@@ -201,6 +207,7 @@ impl Ue {
         };
 
         // The target's tunnels to the SMFs, and their commands to the source.
+        let not_admitted = std::mem::take(&mut admitted.failed);
         let mut commands = Vec::new();
         for (psi, transfer) in admitted.sessions {
             let data = json!({ "hoState": "PREPARED" });
@@ -231,8 +238,14 @@ impl Ue {
         for psi in &prepared {
             if handed.contains(psi) {
                 self.session_state(*psi, json!({ "hoState": "COMPLETED" })).await;
+            } else if let Some((_, transfer)) = not_admitted.iter().find(|(p, _)| p == psi) {
+                // Not admitted by the target: its SMF decides (TS 23.502
+                // §4.9.1.3.2).
+                self.session_n2(*psi, json!({}), "HANDOVER_RES_ALLOC_FAIL", transfer.clone())
+                    .await;
             } else {
-                // Not admitted by the target: no user plane there.
+                // Not handed over (its SMF did not prepare it): no user
+                // plane at the target.
                 self.session_state(*psi, json!({ "hoState": "CANCELLED" })).await;
                 self.set_up_state(*psi, "DEACTIVATED").await;
             }
@@ -375,6 +388,31 @@ impl Ue {
         data["n2SmInfo"] = json!({ "contentId": "n2SmInfo" });
         data["n2SmInfoType"] = json!(kind);
         self.smf_update(psi, data, vec![Part::new("n2SmInfo", NGAP, n2)]).await
+    }
+
+    /// gNB-initiated modification (TS 23.502 §4.3.3.2): each session's
+    /// indication to its SMF, and their answers to the gNB in PDU SESSION
+    /// RESOURCE MODIFY CONFIRM.
+    pub(super) async fn modify_indication(&mut self, sessions: Vec<(u8, Vec<u8>)>) -> Step<()> {
+        let (mut confirmed, mut failed) = (Vec::new(), Vec::new());
+        for (psi, transfer) in sessions {
+            match self.session_n2(psi, json!({}), "PDU_RES_MOD_IND", transfer).await {
+                Some((json, Some(n2))) if json["n2SmInfoType"] == "PDU_RES_MOD_CFM" => confirmed.push((psi, n2)),
+                Some((_, Some(n2))) => failed.push((psi, n2)),
+                _ => failed.push((psi, ngap::modify_indication_unsuccessful_transfer())),
+            }
+        }
+        let pdu =
+            ngap::pdu_session_resource_modify_confirm(self.amf_ue_ngap_id, self.ran_ue_ngap_id, confirmed, failed);
+        self.send_ngap(&pdu).await
+    }
+
+    /// N2 SM information from the gNB to each session's SMF, as a
+    /// notification (TS 38.413 §8.2.4) or a failure to modify.
+    pub(super) async fn session_n2_info(&mut self, n2: Vec<(u8, &'static str, Vec<u8>)>) {
+        for (psi, kind, transfer) in n2 {
+            self.session_n2(psi, json!({}), kind, transfer).await;
+        }
     }
 
     async fn session_state(&mut self, psi: u8, data: Value) {

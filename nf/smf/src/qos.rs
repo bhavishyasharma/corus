@@ -248,6 +248,24 @@ impl SessionQos {
         rules
     }
 
+    /// Without the QoS flows `qfis` and the PCC rules bound to them, as
+    /// when the gNB could not set them up.
+    pub fn without_flows(&self, qfis: &[u8]) -> SessionQos {
+        let mut s = self.clone();
+        let gone: std::collections::BTreeSet<String> = s
+            .qfis
+            .iter()
+            .filter(|(_, q)| qfis.contains(q))
+            .map(|(id, _)| id.clone())
+            .collect();
+        s.rules.retain(|_, r| !gone.contains(&r.qos));
+        let rules = &s.rules;
+        s.rule_ids.retain(|id, _| rules.contains_key(id));
+        s.qos.retain(|id, _| !gone.contains(id));
+        s.qfis.retain(|id, _| !gone.contains(id));
+        s
+    }
+
     /// Keep only the rules and flows that `new` has as they are here.
     pub fn retain_unchanged(&mut self, new: &SessionQos) {
         let (new_rules, new_flows) = (new.rules(), new.flows());
@@ -493,6 +511,10 @@ mod tests {
         assert_eq!(s.rules(), std::slice::from_ref(web));
         // Nothing new: no change.
         assert!(s.apply(&json!({ "sessRules": {} })).is_empty());
+        // The gNB could not set up QFI 3: the web rule goes with it.
+        let without = s.without_flows(&[3]);
+        assert!(without.rules().is_empty() && without.flows().is_empty());
+        assert_eq!(s.without_flows(&[9]), s);
         // Back: QFI 2 is free again.
         let d = s.apply(&decision(true));
         assert_eq!(d.flows.iter().map(|f| f.qfi).collect::<Vec<_>>(), [2]);

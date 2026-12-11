@@ -81,6 +81,11 @@ pub enum UeEvent {
     N2Lost(mpsc::Sender<N2Out>),
     /// An N1N2 message transfer from an SMF.
     N1N2(N1N2),
+    /// N2 SM information from the gNB for the sessions' SMFs: PDU Session
+    /// Resource Notify, failures to modify.
+    SessionN2(Vec<(u8, &'static str, Vec<u8>)>),
+    /// PDU SESSION RESOURCE MODIFY INDICATION: each session's transfer.
+    ModifyIndication(Vec<(u8, Vec<u8>)>),
     /// The SMF released the SM context of this PDU session
     /// (SMContextStatusNotify, TS 29.502 §5.2.2.5).
     SmContextReleased(u8),
@@ -713,6 +718,8 @@ impl Ue {
                     | UeEvent::RanStatus(_)
                     | UeEvent::AmPolicyUpdate(_)
                     | UeEvent::N1Pending
+                    | UeEvent::SessionN2(_)
+                    | UeEvent::ModifyIndication(_)
                     // Taken by `recv`.
                     | UeEvent::SmContextReleased(_),
                 )) => {}
@@ -944,6 +951,8 @@ impl Ue {
                     | UeEvent::SmContextReleased(_),
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
+                Some(UeEvent::SessionN2(n2)) => self.session_n2_info(n2).await,
+                Some(UeEvent::ModifyIndication(sessions)) => self.modify_indication(sessions).await?,
                 Some(UeEvent::AmPolicyUpdate(update)) => self.send_am_policy(update).await?,
                 Some(UeEvent::N1Pending) => self.send_n1_pending().await?,
                 Some(UeEvent::SessionSetupResponse { setup, failed }) => {

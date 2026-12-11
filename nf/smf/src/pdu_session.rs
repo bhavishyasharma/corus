@@ -229,7 +229,9 @@ async fn create(
         upf_seid: 0,
         upf_n3: (std::net::Ipv4Addr::UNSPECIFIED, 0),
         gnb_n3: None,
+        extra_tunnels: Vec::new(),
         handover_target: None,
+        handover_failed: Vec::new(),
         direct_forwarding: false,
         indirect_forwarding: None,
         sm_policy,
@@ -405,6 +407,7 @@ async fn update(
     // §4.2.3.2).
     match data.up_cnx_state.as_ref() {
         Some(UpCnxState::Known(UpCnxStateKnown::Deactivated)) => {
+            smf.set_extra_tunnels(&reference, Vec::new()).await;
             session::buffer_downlink(&smf.n4, context.upf_seid).await.map_err(|e| {
                 tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
                 SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
@@ -458,9 +461,19 @@ async fn update(
                     c.gnb_n3 = Some(gnb);
                 }
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "user plane active");
-                // A policy change made while the user plane was down.
+                // QoS flows the gNB could not set up go (TS 23.502
+                // §4.3.2.2.1); then a policy change made while the user
+                // plane was down.
+                smf.set_extra_tunnels(&reference, n2::setup_response_extra(&n2.body))
+                    .await;
+                let failed = n2::setup_response_failed(&n2.body);
                 let smf2 = smf.clone();
-                tokio::spawn(async move { smf2.tell_ue(&reference, false).await });
+                tokio::spawn(async move {
+                    if !failed.is_empty() {
+                        smf2.clone().flows_failed(reference.clone(), failed).await;
+                    }
+                    smf2.tell_ue(&reference, false).await
+                });
                 return Ok(Multipart::new(json!({ "upCnxState": "ACTIVATED" }), vec![]).into_response());
             }
             info_type::PDU_RES_SETUP_FAIL => {
@@ -469,8 +482,102 @@ async fn update(
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             info_type::PDU_RES_REL_RSP => return Ok(StatusCode::NO_CONTENT.into_response()),
+            // The gNB could not apply a modification (TS 23.502 §4.3.3.2):
+            // the UE did not get the command inside it either. The PCF is
+            // to hear of it (rule reports, not yet).
+            info_type::PDU_RES_MOD_FAIL => {
+                tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, "the gNB could not modify the PDU session");
+                smf.answered(&reference, true);
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            // The gNB's notice about QoS flows (TS 23.502 §4.3.3.2, AN
+            // initiated): released flows go; GBR (not) fulfilled is for the
+            // PCF (QoS notification control, not yet).
+            info_type::PDU_RES_NTY => {
+                let notified = n2::notify(&n2.body)
+                    .ok_or_else(|| SbiError::new(Cause::MandatoryIeIncorrect, "the notify transfer does not decode"))?;
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, ?notified, "QoS flows notified by the gNB");
+                if !notified.released.is_empty() {
+                    tokio::spawn(smf.clone().flows_failed(reference, notified.released));
+                }
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            // The gNB released the session's resources (TS 23.502
+            // §4.3.4.2, AN initiated): the session is released.
+            info_type::PDU_RES_NTY_REL => {
+                tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, "the gNB released the PDU session's resources");
+                smf.with_context(&reference, |c| c.gnb_n3 = None);
+                let smf = smf.clone();
+                tokio::spawn(async move { smf.release_by_network(&reference, cause::REGULAR_DEACTIVATION).await });
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            // gNB-initiated modification (TS 23.502 §4.3.3.2, as for dual
+            // connectivity): its new downlink tunnel, confirmed.
+            info_type::PDU_RES_MOD_IND => {
+                let answer = match n2::modify_indication(&n2.body) {
+                    Some(((gnb, flows), extra)) => {
+                        let moved = context.gnb_n3 == Some(gnb)
+                            || match session::switch_downlink(&smf.n4, context.upf_seid, gnb).await {
+                                Ok(()) => {
+                                    smf.with_context(&reference, |c| c.gnb_n3 = Some(gnb));
+                                    tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "downlink moved by the gNB");
+                                    true
+                                }
+                                Err(e) => {
+                                    tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
+                                    false
+                                }
+                            };
+                        let all: Vec<u8> = flows.iter().chain(extra.iter().flat_map(|(_, f)| f)).copied().collect();
+                        if moved {
+                            smf.set_extra_tunnels(&reference, extra).await;
+                        }
+                        moved.then_some(all)
+                    }
+                    None => None,
+                };
+                let (kind, transfer) = match answer {
+                    Some(flows) => (
+                        info_type::PDU_RES_MOD_CFM,
+                        n2::modify_confirm_transfer(&flows, context.upf_n3),
+                    ),
+                    None => (
+                        info_type::PDU_RES_MOD_IND_FAIL,
+                        n2::modify_indication_unsuccessful_transfer(),
+                    ),
+                };
+                let body = json!({ "n2SmInfo": { "contentId": "n2SmInfo" }, "n2SmInfoType": kind });
+                return Ok(Multipart::new(body, vec![Part::new("n2SmInfo", NGAP, transfer)]).into_response());
+            }
+            // The target could not take the session at a handover (TS
+            // 23.502 §4.9.1.2.2, §4.9.1.3.2): it stays, without a user
+            // plane until the UE asks or downlink data comes.
+            info_type::PATH_SWITCH_SETUP_FAIL | info_type::HANDOVER_RES_ALLOC_FAIL => {
+                tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, kind, "the handover's target could not take the session; user plane deactivated");
+                if context.indirect_forwarding.is_some() {
+                    smf.end_forwarding(&reference, context.upf_seid).await;
+                }
+                smf.set_extra_tunnels(&reference, Vec::new()).await;
+                session::buffer_downlink(&smf.n4, context.upf_seid).await.map_err(|e| {
+                    tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
+                    SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
+                })?;
+                smf.with_context(&reference, |c| {
+                    c.gnb_n3 = None;
+                    c.handover_target = None;
+                    c.handover_failed.clear();
+                });
+                return Ok(Multipart::new(json!({ "upCnxState": "DEACTIVATED" }), vec![]).into_response());
+            }
             info_type::PDU_RES_MOD_RSP => {
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session modified at the gNB");
+                if let Some(extra) = n2::modify_response_extra(&n2.body) {
+                    smf.set_extra_tunnels(&reference, extra).await;
+                }
+                let failed = n2::modify_response_failed(&n2.body);
+                if !failed.is_empty() {
+                    tokio::spawn(smf.clone().flows_failed(reference, failed));
+                }
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             // Xn handover (TS 23.502 §4.9.1.2.2): the target gNB's tunnel.
@@ -480,6 +587,15 @@ async fn update(
                 })?;
                 smf.switch_downlink(&reference, &context, gnb).await?;
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "path switched");
+                // The flows the target did not accept go.
+                let accepted = n2::path_switch_accepted(&n2.body);
+                let failed: Vec<u8> = std::iter::once(gsm::DEFAULT_QFI)
+                    .chain(context.qos.flows().iter().map(|f| f.qfi))
+                    .filter(|q| !accepted.contains(q))
+                    .collect();
+                if !failed.is_empty() {
+                    tokio::spawn(smf.clone().flows_failed(reference.clone(), failed));
+                }
                 let body = json!({
                     "n2SmInfo": { "contentId": "n2SmInfo" },
                     "n2SmInfoType": info_type::PATH_SWITCH_REQ_ACK,
@@ -621,6 +737,8 @@ impl Smf {
         context: &SmContext,
         gnb: (std::net::Ipv4Addr, u32),
     ) -> Result<(), SbiError> {
+        // The target has its own tunnels: the source's additional ones go.
+        self.set_extra_tunnels(reference, Vec::new()).await;
         session::switch_downlink(&self.n4, context.upf_seid, gnb)
             .await
             .map_err(|e| {
@@ -688,6 +806,8 @@ impl Smf {
         {
             tracing::warn!(%supi, error = %e, "updating the QoS flows on the UPF failed");
         }
+        // New rules' downlink PDRs to their flows' additional tunnels.
+        self.repoint_extra(&reference).await;
         if context.gnb_n3.is_none() {
             tracing::info!(%supi, psi, "user plane down; its next setup carries the new policy");
             return;
@@ -849,6 +969,61 @@ impl Smf {
         });
     }
 
+    /// The session's additional downlink tunnels are now `extra`: the UPF
+    /// sends each QoS flow down its tunnel.
+    async fn set_extra_tunnels(&self, reference: &str, extra: Vec<session::Tunnel>) {
+        let Ok(c) = self.context(reference) else { return };
+        if c.extra_tunnels == extra {
+            return;
+        }
+        match session::set_extra_tunnels(&self.n4, c.upf_seid, &c.qos, &c.extra_tunnels, &extra).await {
+            Ok(()) => {
+                tracing::info!(supi = %c.supi, psi = c.pdu_session_id, tunnels = extra.len(), "additional downlink tunnels");
+                self.with_context(reference, |x| x.extra_tunnels = extra);
+            }
+            Err(e) => tracing::warn!(supi = %c.supi, error = %e, "PFCP session modification failed"),
+        }
+    }
+
+    /// Point PDRs created since (new PCC rules) at their flows' additional
+    /// tunnels.
+    async fn repoint_extra(&self, reference: &str) {
+        let Ok(c) = self.context(reference) else { return };
+        if c.extra_tunnels.is_empty() {
+            return;
+        }
+        if let Err(e) =
+            session::set_extra_tunnels(&self.n4, c.upf_seid, &c.qos, &c.extra_tunnels, &c.extra_tunnels).await
+        {
+            tracing::warn!(supi = %c.supi, error = %e, "PFCP session modification failed");
+        }
+    }
+
+    /// QoS flows the gNB could not set up or keep (TS 23.502 §4.3.2.2.1,
+    /// §4.3.3.2, §4.9.1): their PCC rules go, from the UPF and, by a
+    /// PDU SESSION MODIFICATION COMMAND, from the UE. Without its default
+    /// QoS flow the session cannot go on and is released.
+    async fn flows_failed(self: Arc<Self>, reference: String, qfis: Vec<u8>) {
+        let Ok(c) = self.context(&reference) else { return };
+        let (supi, psi) = (&c.supi, c.pdu_session_id);
+        if qfis.contains(&gsm::DEFAULT_QFI) {
+            tracing::warn!(%supi, psi, "the gNB could not set up the default QoS flow; session released");
+            self.release_by_network(&reference, cause::INSUFFICIENT_RESOURCES).await;
+            return;
+        }
+        let new = c.qos.without_flows(&qfis);
+        if new == c.qos {
+            return;
+        }
+        tracing::warn!(%supi, psi, ?qfis, "QoS flows the gNB could not set up are removed");
+        if let Err(e) = session::update_flows(&self.n4, c.upf_seid, c.upf_n3, c.ue_ipv4, &c.dnn, &c.qos, &new).await {
+            tracing::warn!(%supi, error = %e, "removing the QoS flows from the UPF failed");
+        }
+        self.with_context(&reference, |x| x.qos = new.clone());
+        self.repoint_extra(&reference).await;
+        self.tell_ue(&reference, false).await;
+    }
+
     /// Remove the UPF's indirect data forwarding.
     async fn end_forwarding(&self, reference: &str, upf_seid: u64) {
         match session::remove_forwarding(&self.n4, upf_seid).await {
@@ -915,7 +1090,10 @@ impl Smf {
                     }
                     None => None,
                 };
-                self.with_context(reference, |c| c.handover_target = Some(target));
+                self.with_context(reference, |c| {
+                    c.handover_target = Some(target);
+                    c.handover_failed = admitted.failed.clone();
+                });
                 tracing::info!(
                     %supi,
                     psi,
@@ -937,6 +1115,12 @@ impl Smf {
                     SbiError::new(Cause::MandatoryIeIncorrect, "no handover prepared for the session")
                 })?;
                 self.switch_downlink(reference, context, target).await?;
+                if !context.handover_failed.is_empty() {
+                    tokio::spawn(
+                        self.clone()
+                            .flows_failed(reference.to_string(), context.handover_failed.clone()),
+                    );
+                }
                 if context.indirect_forwarding.is_some() {
                     // The source may still be forwarding: the relay goes a
                     // little later (TS 23.502 §4.9.1.3.3).
@@ -951,7 +1135,10 @@ impl Smf {
                 Ok(Multipart::new(json!({ "hoState": "COMPLETED" }), vec![]).into_response())
             }
             HoStateKnown::Cancelled => {
-                self.with_context(reference, |c| c.handover_target = None);
+                self.with_context(reference, |c| {
+                    c.handover_target = None;
+                    c.handover_failed.clear();
+                });
                 if context.indirect_forwarding.is_some() {
                     self.end_forwarding(reference, context.upf_seid).await;
                 }
@@ -1269,6 +1456,7 @@ impl Smf {
             return;
         }
         tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, gnb = %tunnel.0, teid = tunnel.1, "the gNB lost the session's tunnel; user plane deactivated");
+        self.set_extra_tunnels(&reference, Vec::new()).await;
         if let Err(e) = session::buffer_downlink(&self.n4, context.upf_seid).await {
             tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
             return;
@@ -1372,7 +1560,9 @@ mod tests {
             upf_seid: 2,
             upf_n3: (std::net::Ipv4Addr::new(10, 0, 0, 2), 1),
             gnb_n3: None,
+            extra_tunnels: Vec::new(),
             handover_target: None,
+            handover_failed: Vec::new(),
             direct_forwarding: false,
             indirect_forwarding: None,
             sm_policy: None,

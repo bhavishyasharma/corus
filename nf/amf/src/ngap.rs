@@ -664,6 +664,73 @@ pub fn pdu_session_resource_modify_request(
     )
 }
 
+/// PDU SESSION RESOURCE MODIFY CONFIRM (TS 38.413 §9.2.1.7): the sessions
+/// whose SMFs confirmed the gNB's modification, and those that did not,
+/// with their transfers.
+pub fn pdu_session_resource_modify_confirm(
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    confirmed: Vec<(u8, Vec<u8>)>,
+    failed: Vec<(u8, Vec<u8>)>,
+) -> NGAP_PDU {
+    use PDUSessionResourceModifyConfirmProtocolIEs_EntryValue as V;
+    let mut ies = ies!(PDUSessionResourceModifyConfirmProtocolIEs, PDUSessionResourceModifyConfirmProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+    );
+    if !confirmed.is_empty() {
+        let items = confirmed
+            .into_iter()
+            .map(|(psi, transfer)| PDUSessionResourceModifyItemModCfm {
+                pdu_session_id: PDUSessionID(psi),
+                pdu_session_resource_modify_confirm_transfer:
+                    PDUSessionResourceModifyItemModCfmPDUSessionResourceModifyConfirmTransfer(transfer),
+                ie_extensions: None,
+            })
+            .collect();
+        ies.0.push(PDUSessionResourceModifyConfirmProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_PDU_SESSION_RESOURCE_MODIFY_LIST_MOD_CFM),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_PDUSessionResourceModifyListModCfm(PDUSessionResourceModifyListModCfm(items)),
+        });
+    }
+    if !failed.is_empty() {
+        let items = failed
+            .into_iter()
+            .map(|(psi, transfer)| PDUSessionResourceFailedToModifyItemModCfm {
+                pdu_session_id: PDUSessionID(psi),
+                pdu_session_resource_modify_indication_unsuccessful_transfer:
+                    PDUSessionResourceFailedToModifyItemModCfmPDUSessionResourceModifyIndicationUnsuccessfulTransfer(
+                        transfer,
+                    ),
+                ie_extensions: None,
+            })
+            .collect();
+        ies.0.push(PDUSessionResourceModifyConfirmProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_PDU_SESSION_RESOURCE_FAILED_TO_MODIFY_LIST_MOD_CFM),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_PDUSessionResourceFailedToModifyListModCfm(PDUSessionResourceFailedToModifyListModCfm(items)),
+        });
+    }
+    successful(
+        ID_PDU_SESSION_RESOURCE_MODIFY_INDICATION,
+        Criticality::REJECT,
+        SuccessfulOutcomeValue::Id_PDUSessionResourceModifyIndication(PDUSessionResourceModifyConfirm {
+            protocol_i_es: ies,
+        }),
+    )
+}
+
+/// PDU Session Resource Modify Indication Unsuccessful Transfer (TS 38.413
+/// §9.3.4.22), for a session whose SMF did not answer.
+pub fn modify_indication_unsuccessful_transfer() -> Vec<u8> {
+    let transfer = PDUSessionResourceModifyIndicationUnsuccessfulTransfer {
+        cause: cause::unspecified(),
+        ie_extensions: None,
+    };
+    encode_value(&transfer).expect("the transfer encodes")
+}
+
 /// UE CONTEXT RELEASE COMMAND (TS 38.413 §9.2.2.5).
 pub fn ue_context_release_command(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, cause: Cause) -> NGAP_PDU {
     use UEContextReleaseCommandProtocolIEs_EntryValue as V;

@@ -2184,3 +2184,403 @@ async fn ue_requested_release_frees_the_user_plane_first() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(upf.received(m::SESSION_DELETION_REQUEST).len(), 1);
 }
+
+/// PDU SESSION RESOURCE SETUP RESPONSE with the gNB's tunnel, and the QoS
+/// flows `failed` it could not set up.
+fn setup_response_failing(amf_ue_ngap_id: u64, psi: u8, failed: &[u8]) -> NGAP_PDU {
+    let mut transfer: PDUSessionResourceSetupResponseTransfer =
+        decode_value(&setup_response_transfer(GNB_TEID)).unwrap();
+    transfer.qos_flow_failed_to_setup_list = Some(QosFlowListWithCause(
+        failed
+            .iter()
+            .map(|q| QosFlowWithCauseItem {
+                qos_flow_identifier: QosFlowIdentifier(*q),
+                cause: Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::UNSPECIFIED)),
+                ie_extensions: None,
+            })
+            .collect(),
+    ));
+    let NGAP_PDU::SuccessfulOutcome(mut outcome) = setup_response(amf_ue_ngap_id, psi) else {
+        unreachable!()
+    };
+    let SuccessfulOutcomeValue::Id_PDUSessionResourceSetup(response) = &mut outcome.value else {
+        unreachable!()
+    };
+    for ie in &mut response.protocol_i_es.0 {
+        if let PDUSessionResourceSetupResponseProtocolIEs_EntryValue::Id_PDUSessionResourceSetupListSURes(list) =
+            &mut ie.value
+        {
+            list.0[0].pdu_session_resource_setup_response_transfer =
+                PDUSessionResourceSetupItemSUResPDUSessionResourceSetupResponseTransfer(
+                    encode_value(&transfer).unwrap(),
+                );
+        }
+    }
+    NGAP_PDU::SuccessfulOutcome(outcome)
+}
+
+/// A QoS flow the gNB could not set up (TS 23.502 §4.3.2.2.1): its PCC
+/// rule goes from the UPF and, by a MODIFICATION COMMAND, from the UE.
+#[tokio::test]
+async fn qos_flows_the_gnb_failed_are_removed() {
+    let core = Core::start_with_pcf(
+        r#"
+        [[sm-policies]]
+        subscriber-category = "gold"
+        5qi = 8
+        [[pcc-rules]]
+        id = "voice"
+        subscriber-category = "gold"
+        precedence = 10
+        flows = ["permit out 17 from 10.201.0.2 5000 to assigned"]
+        5qi = 1
+        max-bitrate-uplink = "128 Kbps"
+        max-bitrate-downlink = "128 Kbps"
+        guaranteed-bitrate-uplink = "64 Kbps"
+        guaranteed-bitrate-downlink = "64 Kbps"
+        "#,
+    )
+    .await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let accept = gsm_in(&mut ue, &items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    assert!(matches!(accept.body, GsmBody::EstablishmentAccept { .. }));
+
+    gnb.send(setup_response_failing(amf_id, 1, &[2])).await;
+    let command = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(command.body, GsmBody::ModificationCommand);
+    let rules = command.ies.get(gsm::iei::AUTHORIZED_QOS_RULES).unwrap();
+    assert_eq!(rules[3] >> 5, 0b010, "the voice rule deleted");
+    let flows = command.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).unwrap();
+    assert_eq!(flows, [2, 0b010 << 5, 0], "QFI 2 deleted");
+    until("the voice PDRs gone from the UPF", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .any(|r| r.ie(t::REMOVE_PDR).is_some() && r.ie(t::REMOVE_QER).is_some())
+    })
+    .await;
+}
+
+/// A GTP tunnel at the gNB's N3 address.
+fn gnb_tunnel(teid: u32) -> UPTransportLayerInformation {
+    UPTransportLayerInformation::GTPTunnel(GTPTunnel {
+        transport_layer_address: TransportLayerAddress(BitVec::from_slice(&GNB_N3.octets())),
+        gtp_teid: GTP_TEID(teid.to_be_bytes().to_vec()),
+        ie_extensions: None,
+    })
+}
+
+/// gNB-initiated modification (TS 23.502 §4.3.3.2): a new downlink tunnel
+/// reaches the UPF, and the SMF's confirm the gNB.
+#[tokio::test]
+async fn modify_indication_from_the_gnb() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let transfer = PDUSessionResourceModifyIndicationTransfer {
+        dl_qos_flow_per_tnl_information: QosFlowPerTNLInformation {
+            up_transport_layer_information: gnb_tunnel(GNB_TEID + 5),
+            associated_qos_flow_list: AssociatedQosFlowList(vec![AssociatedQosFlowItem {
+                qos_flow_identifier: QosFlowIdentifier(1),
+                qos_flow_mapping_indication: None,
+                ie_extensions: None,
+            }]),
+            ie_extensions: None,
+        },
+        additional_dl_qos_flow_per_tnl_information: None,
+        ie_extensions: None,
+    };
+    use PDUSessionResourceModifyIndicationProtocolIEs_EntryValue as I;
+    let item = PDUSessionResourceModifyItemModInd {
+        pdu_session_id: PDUSessionID(1),
+        pdu_session_resource_modify_indication_transfer:
+            PDUSessionResourceModifyItemModIndPDUSessionResourceModifyIndicationTransfer(
+                encode_value(&transfer).unwrap(),
+            ),
+        ie_extensions: None,
+    };
+    let ies = ies!(PDUSessionResourceModifyIndicationProtocolIEs, PDUSessionResourceModifyIndicationProtocolIEs_Entry, I;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID))),
+        (ID_PDU_SESSION_RESOURCE_MODIFY_LIST_MOD_IND, REJECT, Id_PDUSessionResourceModifyListModInd(PDUSessionResourceModifyListModInd(vec![item]))),
+    );
+    gnb.send(initiating(
+        ID_PDU_SESSION_RESOURCE_MODIFY_INDICATION,
+        InitiatingMessageValue::Id_PDUSessionResourceModifyIndication(PDUSessionResourceModifyIndication {
+            protocol_i_es: ies,
+        }),
+    ))
+    .await;
+
+    let NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        value: SuccessfulOutcomeValue::Id_PDUSessionResourceModifyIndication(confirm),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource modify confirm")
+    };
+    use PDUSessionResourceModifyConfirmProtocolIEs_EntryValue as C;
+    let items = find_ie!(confirm.protocol_i_es, C::Id_PDUSessionResourceModifyListModCfm).unwrap();
+    let transfer: PDUSessionResourceModifyConfirmTransfer =
+        decode_value(&items.0[0].pdu_session_resource_modify_confirm_transfer.0).unwrap();
+    assert_eq!(transfer.qos_flow_modify_confirm_list.0[0].qos_flow_identifier.0, 1);
+    let far = upf.received(m::SESSION_MODIFICATION_REQUEST).last().unwrap().clone();
+    let ohc = far
+        .ie(t::UPDATE_FAR)
+        .and_then(|f| f.child(t::UPDATE_FORWARDING_PARAMETERS))
+        .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
+        .unwrap();
+    assert_eq!(OuterHeaderCreation::from_ie(ohc).unwrap().teid, GNB_TEID + 5);
+}
+
+/// PDU SESSION RESOURCE NOTIFY for session 1: flows released, or the
+/// session's resources released.
+fn notify(amf_id: u64, released_flows: &[u8], session_released: bool) -> NGAP_PDU {
+    use PDUSessionResourceNotifyProtocolIEs_EntryValue as N;
+    let mut ies = ies!(PDUSessionResourceNotifyProtocolIEs, PDUSessionResourceNotifyProtocolIEs_Entry, N;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID))),
+    );
+    let cause = || Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::UNSPECIFIED));
+    if session_released {
+        let transfer = PDUSessionResourceNotifyReleasedTransfer {
+            cause: cause(),
+            ie_extensions: None,
+        };
+        ies.0.push(PDUSessionResourceNotifyProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_PDU_SESSION_RESOURCE_RELEASED_LIST_NOT),
+            criticality: Criticality(Criticality::IGNORE),
+            value: N::Id_PDUSessionResourceReleasedListNot(PDUSessionResourceReleasedListNot(vec![
+                PDUSessionResourceReleasedItemNot {
+                    pdu_session_id: PDUSessionID(1),
+                    pdu_session_resource_notify_released_transfer:
+                        PDUSessionResourceReleasedItemNotPDUSessionResourceNotifyReleasedTransfer(
+                            encode_value(&transfer).unwrap(),
+                        ),
+                    ie_extensions: None,
+                },
+            ])),
+        });
+    } else {
+        let transfer = PDUSessionResourceNotifyTransfer {
+            qos_flow_notify_list: None,
+            qos_flow_released_list: Some(QosFlowListWithCause(
+                released_flows
+                    .iter()
+                    .map(|q| QosFlowWithCauseItem {
+                        qos_flow_identifier: QosFlowIdentifier(*q),
+                        cause: cause(),
+                        ie_extensions: None,
+                    })
+                    .collect(),
+            )),
+            ie_extensions: None,
+        };
+        ies.0.push(PDUSessionResourceNotifyProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_PDU_SESSION_RESOURCE_NOTIFY_LIST),
+            criticality: Criticality(Criticality::REJECT),
+            value: N::Id_PDUSessionResourceNotifyList(PDUSessionResourceNotifyList(vec![
+                PDUSessionResourceNotifyItem {
+                    pdu_session_id: PDUSessionID(1),
+                    pdu_session_resource_notify_transfer: PDUSessionResourceNotifyItemPDUSessionResourceNotifyTransfer(
+                        encode_value(&transfer).unwrap(),
+                    ),
+                    ie_extensions: None,
+                },
+            ])),
+        });
+    }
+    initiating(
+        ID_PDU_SESSION_RESOURCE_NOTIFY,
+        InitiatingMessageValue::Id_PDUSessionResourceNotify(PDUSessionResourceNotify { protocol_i_es: ies }),
+    )
+}
+
+/// The gNB released the session's resources (PDU SESSION RESOURCE NOTIFY):
+/// the SMF releases the session towards the UE.
+#[tokio::test]
+async fn session_released_by_the_gnb() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    gnb.send(notify(amf_id, &[], true)).await;
+    let command = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(command.body, GsmBody::ReleaseCommand { cause: 36 });
+}
+
+/// The gNB released a QoS flow (PDU SESSION RESOURCE NOTIFY): its PCC rule
+/// goes, from the UPF and the UE.
+#[tokio::test]
+async fn qos_flow_released_by_the_gnb() {
+    let core = Core::start_with_pcf(
+        r#"
+        [[sm-policies]]
+        subscriber-category = "gold"
+        5qi = 8
+        [[pcc-rules]]
+        id = "voice"
+        subscriber-category = "gold"
+        precedence = 10
+        flows = ["permit out 17 from 10.201.0.2 5000 to assigned"]
+        5qi = 1
+        max-bitrate-uplink = "128 Kbps"
+        max-bitrate-downlink = "128 Kbps"
+        guaranteed-bitrate-uplink = "64 Kbps"
+        guaranteed-bitrate-downlink = "64 Kbps"
+        "#,
+    )
+    .await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    gnb.send(notify(amf_id, &[2], false)).await;
+    let command = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(command.body, GsmBody::ModificationCommand);
+    let flows = command.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).unwrap();
+    assert_eq!(flows, [2, 0b010 << 5, 0], "QFI 2 deleted");
+}
+
+/// PDU SESSION RESOURCE SETUP RESPONSE whose transfer puts QoS flows `qfis`
+/// on an additional downlink tunnel (dual connectivity) with `teid`.
+fn setup_response_dual(amf_ue_ngap_id: u64, psi: u8, teid: u32, qfis: &[u8]) -> NGAP_PDU {
+    let mut transfer: PDUSessionResourceSetupResponseTransfer =
+        decode_value(&setup_response_transfer(GNB_TEID)).unwrap();
+    transfer.additional_dl_qos_flow_per_tnl_information =
+        Some(QosFlowPerTNLInformationList(vec![QosFlowPerTNLInformationItem {
+            qos_flow_per_tnl_information: QosFlowPerTNLInformation {
+                up_transport_layer_information: gnb_tunnel(teid),
+                associated_qos_flow_list: AssociatedQosFlowList(
+                    qfis.iter()
+                        .map(|q| AssociatedQosFlowItem {
+                            qos_flow_identifier: QosFlowIdentifier(*q),
+                            qos_flow_mapping_indication: None,
+                            ie_extensions: None,
+                        })
+                        .collect(),
+                ),
+                ie_extensions: None,
+            },
+            ie_extensions: None,
+        }]));
+    let NGAP_PDU::SuccessfulOutcome(mut outcome) = setup_response(amf_ue_ngap_id, psi) else {
+        unreachable!()
+    };
+    let SuccessfulOutcomeValue::Id_PDUSessionResourceSetup(response) = &mut outcome.value else {
+        unreachable!()
+    };
+    for ie in &mut response.protocol_i_es.0 {
+        if let PDUSessionResourceSetupResponseProtocolIEs_EntryValue::Id_PDUSessionResourceSetupListSURes(list) =
+            &mut ie.value
+        {
+            list.0[0].pdu_session_resource_setup_response_transfer =
+                PDUSessionResourceSetupItemSUResPDUSessionResourceSetupResponseTransfer(
+                    encode_value(&transfer).unwrap(),
+                );
+        }
+    }
+    NGAP_PDU::SuccessfulOutcome(outcome)
+}
+
+/// Whether the UPF got an Update PDR pointing a PDR at FAR `far`.
+fn pdr_to_far(upf: &FakeUpf, far: u64) -> bool {
+    upf.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|r| {
+        r.all(t::UPDATE_PDR)
+            .any(|p| p.child(t::FAR_ID).and_then(|f| corus_pfcp::ies::read_uint(f).ok()) == Some(far))
+    })
+}
+
+/// Dual connectivity (TS 38.413 §9.3.4.2): the voice flow on an additional
+/// tunnel gets its own FAR, which goes when the user plane does.
+#[tokio::test]
+async fn additional_downlink_tunnel() {
+    let core = Core::start_with_pcf(
+        r#"
+        [[sm-policies]]
+        subscriber-category = "gold"
+        5qi = 8
+        [[pcc-rules]]
+        id = "voice"
+        subscriber-category = "gold"
+        precedence = 10
+        flows = ["permit out 17 from 10.201.0.2 5000 to assigned"]
+        5qi = 1
+        max-bitrate-uplink = "128 Kbps"
+        max-bitrate-downlink = "128 Kbps"
+        guaranteed-bitrate-uplink = "64 Kbps"
+        guaranteed-bitrate-downlink = "64 Kbps"
+        "#,
+    )
+    .await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    gsm_in(&mut ue, &items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+
+    gnb.send(setup_response_dual(amf_id, 1, GNB_TEID + 9, &[2])).await;
+    until("a FAR for the additional tunnel", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|r| {
+            r.all(t::CREATE_FAR).any(|f| {
+                f.child(t::FORWARDING_PARAMETERS)
+                    .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
+                    .and_then(|o| OuterHeaderCreation::from_ie(o).ok())
+                    .is_some_and(|o| o.teid == GNB_TEID + 9)
+            })
+        })
+    })
+    .await;
+    assert!(pdr_to_far(upf, 10), "the voice flow's downlink PDR on FAR 10");
+    assert!(!pdr_to_far(upf, 2));
+
+    // AN release: the PDR back on FAR 2, FAR 10 removed.
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    until("the additional FAR removed", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .any(|r| r.ie(t::REMOVE_FAR).is_some())
+    })
+    .await;
+    assert!(pdr_to_far(upf, 2));
+}
