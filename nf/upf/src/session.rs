@@ -981,9 +981,23 @@ impl Sessions {
         if changes.is_empty() {
             return;
         }
+        // The bridge names its data network by index; the datapath's keys
+        // name its interface (as learned addresses do).
+        let datapath_key = |key: MacKey| {
+            let network = self.datapath.ethernet_interface(key.network)?;
+            Some(MacKey { network, ..key })
+        };
         let mut owners = self.macs.lock().unwrap_or_else(|e| e.into_inner());
         let mut statics = self.statics.lock().unwrap_or_else(|e| e.into_inner());
         for change in changes {
+            let change = match change {
+                tsn::StaticChange::Add(key, seid) => datapath_key(key).map(|k| tsn::StaticChange::Add(k, seid)),
+                tsn::StaticChange::Remove(key) => datapath_key(key).map(tsn::StaticChange::Remove),
+            };
+            let Some(change) = change else {
+                tracing::warn!("a static filtering entry for an Ethernet data network without an interface");
+                continue;
+            };
             match change {
                 tsn::StaticChange::Add(key, seid) => {
                     let Some(index) = sessions.get(&seid).map(|s| s.index) else {
