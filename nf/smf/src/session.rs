@@ -61,6 +61,9 @@ pub struct SmContext {
     pub indirect_forwarding: Option<u32>,
     /// The SM policy association at the PCF, if there is one.
     pub sm_policy: Option<String>,
+    /// What the PCF asked for besides the rules (triggers, revalidation,
+    /// conditions).
+    pub control: crate::policy::PolicyControl,
     /// The charging session at the CHF, if the session is charged.
     pub charging: Option<crate::charging::Charging>,
     /// The PCC rules and QoS flows (see [`crate::qos`]).
@@ -103,7 +106,7 @@ impl SmContext {
                 u64::from(p.ambr_downlink_kbps) * 1000,
             ),
             p.five_qi,
-            p.arp_priority,
+            p.arp,
             &self.qos.flows(),
             &self.up_security,
         )
@@ -341,7 +344,7 @@ pub async fn establish(
         qer.push(ies::mbr(uplink, downlink));
     }
     let qer = Ie::grouped(t::CREATE_QER, qer);
-    let flows = create_flows(&rules.qos, &SessionQos::default(), ue_ipv4, dnn, n3);
+    let flows = create_flows(&rules.qos, &SessionQos::default(), ue_ipv4, dnn, n3, false);
     let smf = match n4.node_id() {
         NodeId::Ipv4(a) => Some(*a),
         _ => None,
@@ -388,11 +391,28 @@ pub async fn establish(
 /// PDRs share with PDR 1.
 const N3_CHOOSE_ID: u8 = 1;
 
+/// The QER with both gates closed (TS 29.244 §8.2.7), which the PDRs of a
+/// PCC rule's gated directions point to besides their others: their
+/// traffic is dropped.
+const CLOSED_QER: u32 = 2;
+
+/// Whether any of the PCC rules has a closed gate.
+fn gated(qos: &SessionQos) -> bool {
+    qos.rules().iter().any(|r| r.gate != qos::Gate::OPEN)
+}
+
 /// Create PDR and QER IEs for what `new` has that `old` does not (or has
-/// otherwise): QERs for the QoS flows, PDRs for the PCC rules.
-fn create_flows(new: &SessionQos, old: &SessionQos, ue: Ipv4Addr, dnn: &str, n3: FTeid) -> Vec<Ie> {
+/// otherwise): QERs for the QoS flows, PDRs for the PCC rules, and the
+/// closed QER if they need it and the UPF does not have it yet.
+fn create_flows(new: &SessionQos, old: &SessionQos, ue: Ipv4Addr, dnn: &str, n3: FTeid, closed: bool) -> Vec<Ie> {
     let diff = old.diff(new);
     let mut out = Vec::new();
+    if gated(new) && !closed {
+        out.push(Ie::grouped(
+            t::CREATE_QER,
+            vec![ies::qer_id(CLOSED_QER), Ie::new(t::GATE_STATUS, vec![0b0101])],
+        ));
+    }
     for flow in &diff.flows {
         let mut qer = vec![
             ies::qer_id(qos::qer_id(flow.qfi)),
@@ -432,19 +452,20 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: Ipv4Addr, dnn: &str, n3:
                 .to_ie(),
             ];
             pdi.extend(filters(false));
-            out.push(Ie::grouped(
-                t::CREATE_PDR,
-                vec![
-                    ies::pdr_id(up_id),
-                    ies::precedence(u32::from(rule.precedence)),
-                    Ie::grouped(t::PDI, pdi),
-                    ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
-                    ies::far_id(1),
-                    ies::urr_id(1),
-                    ies::qer_id(1),
-                    ies::qer_id(qos::qer_id(rule.qfi)),
-                ],
-            ));
+            let mut pdr = vec![
+                ies::pdr_id(up_id),
+                ies::precedence(u32::from(rule.precedence)),
+                Ie::grouped(t::PDI, pdi),
+                ies::outer_header_removal(ies::outer_header_removal::GTPU_UDP_IPV4),
+                ies::far_id(1),
+                ies::urr_id(1),
+                ies::qer_id(1),
+                ies::qer_id(qos::qer_id(rule.qfi)),
+            ];
+            if !rule.gate.uplink {
+                pdr.push(ies::qer_id(CLOSED_QER));
+            }
+            out.push(Ie::grouped(t::CREATE_PDR, pdr));
         }
         if down {
             let mut pdi = vec![
@@ -457,18 +478,19 @@ fn create_flows(new: &SessionQos, old: &SessionQos, ue: Ipv4Addr, dnn: &str, n3:
                 .to_ie(),
             ];
             pdi.extend(filters(true));
-            out.push(Ie::grouped(
-                t::CREATE_PDR,
-                vec![
-                    ies::pdr_id(down_id),
-                    ies::precedence(u32::from(rule.precedence)),
-                    Ie::grouped(t::PDI, pdi),
-                    ies::far_id(2),
-                    ies::urr_id(1),
-                    ies::qer_id(1),
-                    ies::qer_id(qos::qer_id(rule.qfi)),
-                ],
-            ));
+            let mut pdr = vec![
+                ies::pdr_id(down_id),
+                ies::precedence(u32::from(rule.precedence)),
+                Ie::grouped(t::PDI, pdi),
+                ies::far_id(2),
+                ies::urr_id(1),
+                ies::qer_id(1),
+                ies::qer_id(qos::qer_id(rule.qfi)),
+            ];
+            if !rule.gate.downlink {
+                pdr.push(ies::qer_id(CLOSED_QER));
+            }
+            out.push(Ie::grouped(t::CREATE_PDR, pdr));
         }
     }
     out
@@ -512,6 +534,9 @@ pub async fn update_flows(
     {
         remove.push(Ie::grouped(t::REMOVE_QER, vec![ies::qer_id(qos::qer_id(qfi))]));
     }
+    if gated(old) && !gated(new) {
+        remove.push(Ie::grouped(t::REMOVE_QER, vec![ies::qer_id(CLOSED_QER)]));
+    }
     if !remove.is_empty() {
         n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), remove)
             .await?;
@@ -524,7 +549,7 @@ pub async fn update_flows(
     // Against what is left at the UPF: `old` without what was removed.
     let mut kept = old.clone();
     kept.retain_unchanged(new);
-    let create = create_flows(new, &kept, ue, dnn, n3);
+    let create = create_flows(new, &kept, ue, dnn, n3, gated(old));
     if !create.is_empty() {
         n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), create)
             .await?;

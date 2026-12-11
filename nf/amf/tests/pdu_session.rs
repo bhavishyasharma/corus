@@ -2584,3 +2584,402 @@ async fn additional_downlink_tunnel() {
     .await;
     assert!(pdr_to_far(upf, 2));
 }
+
+// ---- SM policy (TS 29.512), against a fake PCF ---------------------------
+
+/// A decision: the session rule, and a GBR voice rule with QoS notification
+/// control.
+fn voice_decision() -> serde_json::Value {
+    serde_json::json!({
+        "sessRules": { "s1": {
+            "sessRuleId": "s1",
+            "authSessAmbr": { "uplink": "100 Mbps", "downlink": "100 Mbps" },
+            "authDefQos": { "5qi": 9, "arp": { "priorityLevel": 8, "preemptCap": "MAY_PREEMPT", "preemptVuln": "PREEMPTABLE" } },
+        } },
+        "pccRules": { "voice": {
+            "pccRuleId": "voice",
+            "flowInfos": [{ "flowDescription": "permit out 17 from 10.201.0.2 5000 to assigned", "flowDirection": "BIDIRECTIONAL" }],
+            "precedence": 10,
+            "refQosData": ["qos-voice"],
+        } },
+        "qosDecs": { "qos-voice": {
+            "qosId": "qos-voice", "5qi": 1, "arp": { "priorityLevel": 2 }, "qnc": true,
+            "maxbrUl": "128 Kbps", "maxbrDl": "128 Kbps", "gbrUl": "64 Kbps", "gbrDl": "64 Kbps",
+        } },
+    })
+}
+
+/// A session decision only.
+fn plain_decision() -> serde_json::Value {
+    let mut d = voice_decision();
+    d.as_object_mut().unwrap().remove("pccRules");
+    d.as_object_mut().unwrap().remove("qosDecs");
+    d
+}
+
+/// The gNB's next PDU SESSION RESOURCE MODIFY REQUEST: its item.
+async fn modify_request_item(gnb: &mut Gnb) -> PDUSessionResourceModifyItemModReq {
+    loop {
+        if let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_PDUSessionResourceModify(m),
+            ..
+        }) = gnb.recv().await
+        {
+            use PDUSessionResourceModifyRequestProtocolIEs_EntryValue as V;
+            let items = find_ie!(m.protocol_i_es, V::Id_PDUSessionResourceModifyListModReq).unwrap();
+            return items.0[0].clone();
+        }
+    }
+}
+
+/// PDU SESSION RESOURCE NOTIFY: GBR QoS flow `qfi` is (not) fulfilled.
+fn notify_gbr(amf_id: u64, qfi: u8, fulfilled: bool) -> NGAP_PDU {
+    use PDUSessionResourceNotifyProtocolIEs_EntryValue as N;
+    let mut ies = ies!(PDUSessionResourceNotifyProtocolIEs, PDUSessionResourceNotifyProtocolIEs_Entry, N;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID))),
+    );
+    let transfer = PDUSessionResourceNotifyTransfer {
+        qos_flow_notify_list: Some(QosFlowNotifyList(vec![QosFlowNotifyItem {
+            qos_flow_identifier: QosFlowIdentifier(qfi),
+            notification_cause: NotificationCause(if fulfilled {
+                NotificationCause::FULFILLED
+            } else {
+                NotificationCause::NOT_FULFILLED
+            }),
+            ie_extensions: None,
+        }])),
+        qos_flow_released_list: None,
+        ie_extensions: None,
+    };
+    ies.0.push(PDUSessionResourceNotifyProtocolIEs_Entry {
+        id: ProtocolIE_ID(ID_PDU_SESSION_RESOURCE_NOTIFY_LIST),
+        criticality: Criticality(Criticality::REJECT),
+        value: N::Id_PDUSessionResourceNotifyList(PDUSessionResourceNotifyList(vec![PDUSessionResourceNotifyItem {
+            pdu_session_id: PDUSessionID(1),
+            pdu_session_resource_notify_transfer: PDUSessionResourceNotifyItemPDUSessionResourceNotifyTransfer(
+                encode_value(&transfer).unwrap(),
+            ),
+            ie_extensions: None,
+        }])),
+    });
+    initiating(
+        ID_PDU_SESSION_RESOURCE_NOTIFY,
+        InitiatingMessageValue::Id_PDUSessionResourceNotify(PDUSessionResourceNotify { protocol_i_es: ies }),
+    )
+}
+
+/// The PCF ends the association (TS 29.512 §4.2.3.3): the SMF releases
+/// the session (#36), and deletes the association as it ends.
+#[tokio::test]
+async fn pcf_terminates_the_association() {
+    let pcf = FakePcf::start(plain_decision()).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let (status, _) = pcf
+        .notify(
+            "terminate",
+            serde_json::json!({ "resourceUri": "x", "cause": "UNSPECIFIED" }),
+        )
+        .await;
+    assert_eq!(status, 204);
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 36);
+    release_complete(&gnb, &mut ue, amf_id, 1).await;
+    until("the association deleted", || pcf.deleted() == 1).await;
+    let (status, _) = pcf
+        .notify(
+            "terminate",
+            serde_json::json!({ "resourceUri": "x", "cause": "UNSPECIFIED" }),
+        )
+        .await;
+    assert_eq!(status, 404, "no such session any more");
+}
+
+/// UpdateNotify (TS 29.512 §4.2.3.2): the SMF answers with what it could
+/// not enforce, and enforces the rest.
+#[tokio::test]
+async fn update_notify_reports_rules_not_enforced() {
+    let pcf = FakePcf::start(plain_decision()).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let mut decision = voice_decision();
+    decision["pccRules"]["orphan"] = serde_json::json!({
+        "pccRuleId": "orphan",
+        "flowInfos": [{ "flowDescription": "permit out 6 from any to assigned" }],
+        "precedence": 30,
+        "refQosData": ["missing"],
+    });
+    let (status, body) = pcf.update_notify(decision).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body.unwrap(),
+        serde_json::json!([{
+            "failureCause": "PCC_RULE_EVENT",
+            "ruleReports": [{ "pccRuleIds": ["orphan"], "ruleStatus": "INACTIVE", "failureCode": "NO_QOS_FLOW_BOUND" }],
+        }])
+    );
+    // The voice rule is enforced, and the gNB asked to notify for its flow.
+    let item = modify_request_item(&mut gnb).await;
+    let transfer: PDUSessionResourceModifyRequestTransfer =
+        decode_value(&item.pdu_session_resource_modify_request_transfer.0).unwrap();
+    use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as T;
+    let flows = find_ie!(transfer.protocol_i_es, T::Id_QosFlowAddOrModifyRequestList).unwrap();
+    let voice = flows.0.iter().find(|f| f.qos_flow_identifier.0 == 2).unwrap();
+    let gbr = voice
+        .qos_flow_level_qos_parameters
+        .as_ref()
+        .unwrap()
+        .gbr_qos_information
+        .as_ref()
+        .unwrap();
+    assert!(gbr.notification_control.is_some());
+    // Nothing more to say: 204.
+    let (status, _) = pcf.update_notify(serde_json::json!({ "sessRules": {} })).await;
+    assert_eq!(status, 204);
+}
+
+/// Revalidation (RE_TIMEOUT): at the decision's `revalidationTime` the SMF
+/// asks the PCF again, and enforces what it answers.
+#[tokio::test]
+async fn revalidation_asks_the_pcf_again() {
+    let mut decision = plain_decision();
+    decision["policyCtrlReqTriggers"] = serde_json::json!(["RE_TIMEOUT"]);
+    let at = chrono::Utc::now() + chrono::Duration::milliseconds(1500);
+    decision["revalidationTime"] = serde_json::json!(at.to_rfc3339());
+    let pcf = FakePcf::start(decision).await;
+    pcf.answer_updates(voice_decision());
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    pcf.update_where(|u| u["repPolicyCtrlReqTriggers"] == serde_json::json!(["RE_TIMEOUT"]))
+        .await;
+    let item = modify_request_item(&mut gnb).await;
+    let command = gsm_in(&mut ue, &item.nas_pdu.unwrap().0);
+    assert_eq!(command.body, GsmBody::ModificationCommand);
+    let flows = command.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).unwrap();
+    assert_eq!(&flows[..3], &[0x02, 0x20, 0x45], "the voice flow created");
+}
+
+/// The UE rejects a network-requested modification (M5): the voice rule it
+/// was to get goes from the UPF and the gNB, and the PCF hears it failed.
+#[tokio::test]
+async fn rejected_modification_is_undone() {
+    let pcf = FakePcf::start(plain_decision()).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let (status, _) = pcf.update_notify(voice_decision()).await;
+    assert_eq!(status, 204);
+    let item = modify_request_item(&mut gnb).await;
+    let command = gsm_in(&mut ue, &item.nas_pdu.unwrap().0);
+    assert_eq!(command.body, GsmBody::ModificationCommand);
+    until("the voice PDRs at the UPF", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .any(|r| r.all(t::CREATE_PDR).count() == 2)
+    })
+    .await;
+    gnb.send(modify_response(amf_id, 1)).await;
+    let reject = GsmMessage::new(1, command.pti, GsmBody::ModificationCommandReject { cause: 26 });
+    gsm_up(&gnb, &mut ue, amf_id, reject).await;
+
+    // The gNB releases the voice flow again, without a NAS message.
+    let item = modify_request_item(&mut gnb).await;
+    assert!(item.nas_pdu.is_none());
+    let transfer: PDUSessionResourceModifyRequestTransfer =
+        decode_value(&item.pdu_session_resource_modify_request_transfer.0).unwrap();
+    use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as T;
+    let released = find_ie!(transfer.protocol_i_es, T::Id_QosFlowToReleaseList).unwrap();
+    assert_eq!(released.0[0].qos_flow_identifier.0, 2);
+    until("the voice PDRs gone from the UPF", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .any(|r| r.all(t::REMOVE_PDR).count() == 2 && r.all(t::REMOVE_QER).count() == 1)
+    })
+    .await;
+    let update = pcf.update_where(|u| u.get("ruleReports").is_some()).await;
+    assert_eq!(
+        update["ruleReports"],
+        serde_json::json!([{ "pccRuleIds": ["voice"], "ruleStatus": "INACTIVE", "failureCode": "RES_ALLO_FAIL" }])
+    );
+}
+
+/// A flow the gNB could not set up: the PCF hears its rule failed. One it
+/// asked to hear about once allocated (SUCC_RES_ALLO) is reported when the
+/// user plane is up; GBR not guaranteed is reported (QOS_NOTIF).
+#[tokio::test]
+async fn allocation_and_qos_notification_reported() {
+    let mut decision = voice_decision();
+    decision["pccRules"]["video"] = serde_json::json!({
+        "pccRuleId": "video",
+        "flowInfos": [{ "flowDescription": "permit out 17 from 10.201.0.3 6000 to assigned" }],
+        "precedence": 20,
+        "refQosData": ["qos-video"],
+    });
+    decision["qosDecs"]["qos-video"] = serde_json::json!({ "qosId": "qos-video", "5qi": 7 });
+    decision["policyCtrlReqTriggers"] = serde_json::json!(["SUCC_RES_ALLO", "QOS_NOTIF"]);
+    decision["lastReqRuleData"] =
+        serde_json::json!([{ "refPccRuleIds": ["voice", "video"], "reqData": ["SUCC_RES_ALLO"] }]);
+    let pcf = FakePcf::start(decision).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let _accept = gsm_in(&mut ue, &items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    // The default flow's ARP may pre-empt and be pre-empted.
+    let transfer: PDUSessionResourceSetupRequestTransfer =
+        decode_value(&items.0[0].pdu_session_resource_setup_request_transfer.0).unwrap();
+    use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as ST;
+    let flows = find_ie!(transfer.protocol_i_es, ST::Id_QosFlowSetupRequestList).unwrap();
+    let arp = &flows.0[0]
+        .qos_flow_level_qos_parameters
+        .allocation_and_retention_priority;
+    assert_eq!(
+        arp.pre_emption_capability.0,
+        Pre_emptionCapability::MAY_TRIGGER_PRE_EMPTION
+    );
+    assert_eq!(arp.pre_emption_vulnerability.0, Pre_emptionVulnerability::PRE_EMPTABLE);
+
+    // QFI 2 is video, 3 voice (by QoS data ID); the gNB cannot set up
+    // video.
+    gnb.send(setup_response_failing(amf_id, 1, &[2])).await;
+    let failed = pcf
+        .update_where(|u| u["ruleReports"][0]["ruleStatus"] == "INACTIVE")
+        .await;
+    assert_eq!(failed["ruleReports"][0]["pccRuleIds"], serde_json::json!(["video"]));
+    // The UE takes the video rule's removal; voice is in place.
+    let command = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(command.body, GsmBody::ModificationCommand);
+    gsm_up(
+        &gnb,
+        &mut ue,
+        amf_id,
+        GsmMessage::new(1, command.pti, GsmBody::ModificationComplete),
+    )
+    .await;
+    let allocated = pcf
+        .update_where(|u| u["repPolicyCtrlReqTriggers"] == serde_json::json!(["SUCC_RES_ALLO"]))
+        .await;
+    assert_eq!(
+        allocated["ruleReports"],
+        serde_json::json!([{ "pccRuleIds": ["voice"], "ruleStatus": "ACTIVE" }])
+    );
+
+    gnb.send(notify_gbr(amf_id, 3, false)).await;
+    let notified = pcf
+        .update_where(|u| u["repPolicyCtrlReqTriggers"] == serde_json::json!(["QOS_NOTIF"]))
+        .await;
+    assert_eq!(
+        notified["qncReports"],
+        serde_json::json!([{ "refPccRuleIds": ["voice"], "notifType": "NOT_GUARANTEED" }])
+    );
+}
+
+/// Gating (traffic control data's `flowStatus`): a disabled rule's PDRs
+/// point at the QER whose gates are closed; enabled again, they do not.
+/// A rule whose condition data does not hold yet waits for its time.
+#[tokio::test]
+async fn gating_and_conditions() {
+    let mut decision = voice_decision();
+    decision["pccRules"]["voice"]["refTcData"] = serde_json::json!(["tc-voice"]);
+    decision["traffContDecs"] = serde_json::json!({ "tc-voice": { "tcId": "tc-voice", "flowStatus": "DISABLED" } });
+    let start = chrono::Utc::now() + chrono::Duration::milliseconds(1500);
+    decision["conds"] = serde_json::json!({ "c1": { "condId": "c1", "activationTime": start.to_rfc3339() } });
+    decision["pccRules"]["later"] = serde_json::json!({
+        "pccRuleId": "later",
+        "flowInfos": [{ "flowDescription": "permit out 6 from 10.201.0.9 to assigned", "flowDirection": "DOWNLINK" }],
+        "precedence": 40,
+        "refQosData": ["qos-later"],
+        "refCondData": "c1",
+    });
+    decision["qosDecs"]["qos-later"] = serde_json::json!({ "qosId": "qos-later", "5qi": 8 });
+    let pcf = FakePcf::start(decision).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let establishment = &upf.received(m::SESSION_ESTABLISHMENT_REQUEST)[0];
+    let closed = establishment
+        .all(t::CREATE_QER)
+        .find(|q| q.child(t::QER_ID).and_then(|i| corus_pfcp::ies::read_uint(i).ok()) == Some(2))
+        .expect("the closed QER");
+    assert_eq!(closed.child(t::GATE_STATUS).unwrap().octets(), Some(&[0b0101][..]));
+    let voice_pdrs: Vec<_> = establishment
+        .all(t::CREATE_PDR)
+        .filter(|p| p.child(t::PRECEDENCE).and_then(|v| corus_pfcp::ies::read_uint(v).ok()) == Some(10))
+        .collect();
+    assert_eq!(voice_pdrs.len(), 2);
+    for p in voice_pdrs {
+        let ids: Vec<u64> = p
+            .all(t::QER_ID)
+            .filter_map(|q| corus_pfcp::ies::read_uint(q).ok())
+            .collect();
+        assert!(ids.contains(&2), "gated: {ids:?}");
+    }
+    assert_eq!(establishment.all(t::CREATE_PDR).count(), 4, "not the later rule yet");
+
+    // Its time comes: its PDR is created, and the UE told.
+    until("the later rule at the UPF", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|r| {
+            r.all(t::CREATE_PDR)
+                .any(|p| p.child(t::PRECEDENCE).and_then(|v| corus_pfcp::ies::read_uint(v).ok()) == Some(40))
+        })
+    })
+    .await;
+    let item = modify_request_item(&mut gnb).await;
+    assert!(item.nas_pdu.is_some());
+
+    // The gate opens: the voice PDRs again, without the closed QER, which
+    // goes.
+    let (status, _) = pcf
+        .update_notify(
+            serde_json::json!({ "traffContDecs": { "tc-voice": { "tcId": "tc-voice", "flowStatus": "ENABLED" } } }),
+        )
+        .await;
+    assert_eq!(status, 204);
+    until("the closed QER removed", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|r| {
+            r.all(t::REMOVE_QER)
+                .any(|q| q.child(t::QER_ID).and_then(|i| corus_pfcp::ies::read_uint(i).ok()) == Some(2))
+        })
+    })
+    .await;
+}

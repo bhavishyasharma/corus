@@ -8,6 +8,7 @@ use bitvec::prelude::*;
 use corus_ngap::*;
 
 use crate::gsm::DEFAULT_QFI;
+use crate::qos::Arp;
 
 /// N2 SM information types (TS 29.502 §6.1.6.3.6).
 pub mod info_type {
@@ -40,7 +41,7 @@ fn gtp_tunnel(address: Ipv4Addr, teid: u32) -> UPTransportLayerInformation {
 }
 
 /// The default QoS flow's parameters: a non-GBR 5QI and its ARP.
-fn flow_qos(five_qi: u8, arp_priority: u8) -> QosFlowLevelQosParameters {
+fn flow_qos(five_qi: u8, arp: Arp) -> QosFlowLevelQosParameters {
     QosFlowLevelQosParameters {
         qos_characteristics: QosCharacteristics::NonDynamic5QI(NonDynamic5QIDescriptor {
             five_qi: FiveQI(five_qi),
@@ -50,9 +51,17 @@ fn flow_qos(five_qi: u8, arp_priority: u8) -> QosFlowLevelQosParameters {
             ie_extensions: None,
         }),
         allocation_and_retention_priority: AllocationAndRetentionPriority {
-            priority_level_arp: PriorityLevelARP(arp_priority.clamp(1, 15)),
-            pre_emption_capability: Pre_emptionCapability(Pre_emptionCapability::SHALL_NOT_TRIGGER_PRE_EMPTION),
-            pre_emption_vulnerability: Pre_emptionVulnerability(Pre_emptionVulnerability::NOT_PRE_EMPTABLE),
+            priority_level_arp: PriorityLevelARP(arp.priority.clamp(1, 15)),
+            pre_emption_capability: Pre_emptionCapability(if arp.may_preempt {
+                Pre_emptionCapability::MAY_TRIGGER_PRE_EMPTION
+            } else {
+                Pre_emptionCapability::SHALL_NOT_TRIGGER_PRE_EMPTION
+            }),
+            pre_emption_vulnerability: Pre_emptionVulnerability(if arp.preemptable {
+                Pre_emptionVulnerability::PRE_EMPTABLE
+            } else {
+                Pre_emptionVulnerability::NOT_PRE_EMPTABLE
+            }),
             ie_extensions: None,
         },
         gbr_qos_information: None,
@@ -65,14 +74,18 @@ fn flow_qos(five_qi: u8, arp_priority: u8) -> QosFlowLevelQosParameters {
 /// A PCC rule's QoS flow's parameters, with its GBR information if it has
 /// a GBR 5QI.
 fn pcc_flow_qos(f: &crate::qos::Flow) -> QosFlowLevelQosParameters {
-    let mut q = flow_qos(f.qos.five_qi, f.qos.arp_priority);
+    let mut q = flow_qos(f.qos.five_qi, f.qos.arp);
     if let (Some(m), Some(g)) = (f.qos.mbr, f.qos.gbr) {
         q.gbr_qos_information = Some(GBR_QosInformation {
             maximum_flow_bit_rate_dl: BitRate(m.1),
             maximum_flow_bit_rate_ul: BitRate(m.0),
             guaranteed_flow_bit_rate_dl: BitRate(g.1),
             guaranteed_flow_bit_rate_ul: BitRate(g.0),
-            notification_control: None,
+            // QoS notification control (TS 23.501 §5.7.2.4).
+            notification_control: f
+                .qos
+                .qnc
+                .then_some(NotificationControl(NotificationControl::NOTIFICATION_REQUESTED)),
             maximum_packet_loss_rate_dl: None,
             maximum_packet_loss_rate_ul: None,
             ie_extensions: None,
@@ -89,7 +102,7 @@ pub fn modify_request_transfer(
     ambr_ul_bps: u64,
     ambr_dl_bps: u64,
     five_qi: u8,
-    arp_priority: u8,
+    arp: Arp,
     flows: &[crate::qos::Flow],
     released: &[u8],
 ) -> Vec<u8> {
@@ -101,7 +114,7 @@ pub fn modify_request_transfer(
     };
     let mut list = vec![QosFlowAddOrModifyRequestItem {
         qos_flow_identifier: QosFlowIdentifier(DEFAULT_QFI),
-        qos_flow_level_qos_parameters: Some(flow_qos(five_qi, arp_priority)),
+        qos_flow_level_qos_parameters: Some(flow_qos(five_qi, arp)),
         e_rab_id: None,
         ie_extensions: None,
     }];
@@ -153,7 +166,7 @@ pub fn setup_request_transfer(
     teid: u32,
     (ambr_ul_bps, ambr_dl_bps): (u64, u64),
     five_qi: u8,
-    arp_priority: u8,
+    arp: Arp,
     flows: &[crate::qos::Flow],
     security: &crate::security::UpSecurity,
 ) -> Vec<u8> {
@@ -165,7 +178,7 @@ pub fn setup_request_transfer(
     };
     let mut list = vec![QosFlowSetupRequestItem {
         qos_flow_identifier: QosFlowIdentifier(DEFAULT_QFI),
-        qos_flow_level_qos_parameters: flow_qos(five_qi, arp_priority),
+        qos_flow_level_qos_parameters: flow_qos(five_qi, arp),
         e_rab_id: None,
         ie_extensions: None,
     }];
@@ -484,7 +497,7 @@ mod tests {
             0x1234,
             (1_000_000, 2_000_000),
             9,
-            8,
+            Arp::default(),
             &[],
             &Default::default(),
         );
@@ -516,7 +529,17 @@ mod tests {
         assert_eq!(setup_response_tunnel(&octets), Some((Ipv4Addr::new(10, 0, 0, 9), 7)));
         assert!(!release_command_transfer().is_empty());
 
-        let octets = modify_request_transfer(10_000_000, 20_000_000, 8, 7, &[], &[2]);
+        let octets = modify_request_transfer(
+            10_000_000,
+            20_000_000,
+            8,
+            Arp {
+                priority: 7,
+                ..Arp::default()
+            },
+            &[],
+            &[2],
+        );
         let transfer: PDUSessionResourceModifyRequestTransfer = decode_value(&octets).unwrap();
         use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as M;
         let ambr = find_ie!(transfer.protocol_i_es, M::Id_PDUSessionAggregateMaximumBitRate).unwrap();

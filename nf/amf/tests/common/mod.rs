@@ -33,6 +33,9 @@ pub const SUPI: &str = "imsi-001010000000001";
 /// The test subscriber's MSISDN.
 pub const MSISDN: &str = "15551230001";
 
+/// A change to the SMF's configuration before it starts.
+type SmfTweak = Box<dyn FnOnce(&mut corus_smf::Config) + Send>;
+
 pub fn default_profile() -> Profile {
     Profile {
         slices: vec!["1".into(), "1:000001".into()],
@@ -176,7 +179,25 @@ impl Core {
             None,
             None,
             false,
-            Some(tweak),
+            Some(Box::new(tweak)),
+        )
+        .await
+    }
+
+    /// Also an SMF whose PCF is `pcf`, a fake.
+    pub async fn start_with_fake_pcf(pcf: &FakePcf) -> Self {
+        let root = pcf.root.clone();
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(Box::new(move |c: &mut corus_smf::Config| c.pcf_api_root = Some(root))),
         )
         .await
     }
@@ -305,7 +326,7 @@ impl Core {
         chf: Option<&str>,
         smsf: Option<&str>,
         udsf: bool,
-        tweak_smf: Option<fn(&mut corus_smf::Config)>,
+        tweak_smf: Option<SmfTweak>,
     ) -> Self {
         let mut stops = Vec::new();
         let (l, nrf_root) = listener().await;
@@ -1397,4 +1418,125 @@ pub fn is_ng_setup_response(pdu: &NGAP_PDU) -> bool {
             ..
         })
     )
+}
+
+/// A PCF for the SMF's SM policy associations (Npcf_SMPolicyControl), as
+/// a test drives it: the decision it gives at creation and in answer to
+/// updates, the updates and deletions it gets, and notifications it sends.
+#[derive(Clone)]
+pub struct FakePcf {
+    pub root: String,
+    state: Arc<FakePcfState>,
+}
+
+#[derive(Default)]
+struct FakePcfState {
+    decision: std::sync::Mutex<serde_json::Value>,
+    update_answer: std::sync::Mutex<serde_json::Value>,
+    updates: std::sync::Mutex<Vec<serde_json::Value>>,
+    deleted: std::sync::atomic::AtomicUsize,
+    notification_uri: std::sync::Mutex<Option<String>>,
+}
+
+impl FakePcf {
+    /// A PCF that decides `decision` at creation.
+    pub async fn start(decision: serde_json::Value) -> Self {
+        use axum::extract::State;
+        use axum::routing::post;
+        let (l, root) = listener().await;
+        let state = Arc::new(FakePcfState::default());
+        *state.decision.lock().unwrap() = decision;
+        *state.update_answer.lock().unwrap() = serde_json::json!({});
+        let base = "/npcf-smpolicycontrol/v1/sm-policies";
+        let location = format!("{root}{base}/1");
+        let app = axum::Router::new()
+            .route(
+                base,
+                post(
+                    move |State(s): State<Arc<FakePcfState>>, axum::Json(context): axum::Json<serde_json::Value>| async move {
+                        *s.notification_uri.lock().unwrap() = context["notificationUri"].as_str().map(str::to_string);
+                        let decision = s.decision.lock().unwrap().clone();
+                        (
+                            http::StatusCode::CREATED,
+                            [(http::header::LOCATION, location)],
+                            axum::Json(decision),
+                        )
+                    },
+                ),
+            )
+            .route(
+                &format!("{base}/{{id}}/update"),
+                post(
+                    |State(s): State<Arc<FakePcfState>>, axum::Json(data): axum::Json<serde_json::Value>| async move {
+                        s.updates.lock().unwrap().push(data);
+                        axum::Json(s.update_answer.lock().unwrap().clone())
+                    },
+                ),
+            )
+            .route(
+                &format!("{base}/{{id}}/delete"),
+                post(|State(s): State<Arc<FakePcfState>>| async move {
+                    s.deleted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    http::StatusCode::NO_CONTENT
+                }),
+            )
+            .with_state(state.clone());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        FakePcf { root, state }
+    }
+
+    /// The decision it answers updates with from now on.
+    pub fn answer_updates(&self, decision: serde_json::Value) {
+        *self.state.update_answer.lock().unwrap() = decision;
+    }
+
+    pub fn updates(&self) -> Vec<serde_json::Value> {
+        self.state.updates.lock().unwrap().clone()
+    }
+
+    pub fn deleted(&self) -> usize {
+        self.state.deleted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait for an update for which `f` holds.
+    pub async fn update_where(&self, f: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        for _ in 0..500 {
+            if let Some(u) = self.updates().into_iter().find(|u| f(u)) {
+                return u;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no such SM policy update; got {:?}", self.updates())
+    }
+
+    /// Send the SMF `{notificationUri}/{what}` with `body`: its status and
+    /// body.
+    pub async fn notify(&self, what: &str, body: serde_json::Value) -> (http::StatusCode, Option<serde_json::Value>) {
+        let uri = self
+            .state
+            .notification_uri
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("an association");
+        let client = corus_sbi::client::SbiClient::new().unwrap();
+        match client
+            .post::<_, serde_json::Value>(&format!("{uri}/{what}"), &body)
+            .await
+        {
+            Ok(r) => (r.status, r.body),
+            Err(corus_sbi::client::ClientError::Problem(e)) => (e.status, None),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// UpdateNotify with `decision`.
+    pub async fn update_notify(&self, decision: serde_json::Value) -> (http::StatusCode, Option<serde_json::Value>) {
+        let resource = format!("{}/npcf-smpolicycontrol/v1/sm-policies/1", self.root);
+        self.notify(
+            "update",
+            serde_json::json!({ "resourceUri": resource, "smPolicyDecision": decision }),
+        )
+        .await
+    }
 }

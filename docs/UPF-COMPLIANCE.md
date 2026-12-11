@@ -107,3 +107,5 @@ item when it lands, with the commit.
   Modification, load and overload control.
 - [ ] **F11** Redundant transmission (URLLC), ATSSS, TSN, 5G LAN, MBS,
   lawful interception: each its own design first.
+- [ ] **F12** Redirect Information in the FAR (IPv4/URL redirection), for
+  the PCF's redirection of a PCC rule's traffic (SMF P4).

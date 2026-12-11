@@ -81,9 +81,12 @@ Items that need the UPF too name the item in
   #98); a received one acted on (#43 releases the session locally).
 - [x] **M4** T3591 and T3592: retransmit PDU SESSION MODIFICATION COMMAND
   and RELEASE COMMAND (§6.3.2, §6.3.3), and give up as the spec says.
-- [ ] **M5** PDU SESSION MODIFICATION COMMAND REJECT: the SMF's record of
-  what the UE has is restored (with M4); still to do with P2: report the
-  failure to the PCF (rule reports) and undo at the UPF as it decides.
+- [x] **M5** PDU SESSION MODIFICATION COMMAND REJECT (and no answer, or
+  the gNB's Modify Failure): the UE keeps what it had and so does the
+  session. Rules the command created go, rules it changed go back, at the
+  UPF and (N2 only) at the gNB; removals stay. The PCF gets rule reports
+  (new rules INACTIVE, changed ones ACTIVE, RES_ALLO_FAIL) and a session
+  rule report if the Session-AMBR or default QoS change was refused.
 - [x] **M6** Extended PCO only with the containers the UE asked for; add
   IPv4 Link MTU (per DNN, default 1400; with UPF D1) and P-CSCF;
   Always-on PDU session indication when requested (§6.4.1.3): not
@@ -104,7 +107,7 @@ Items that need the UPF too name the item in
   sends Modify Confirm), `PATH_SWITCH_SETUP_FAIL` and
   `HANDOVER_RES_ALLOC_FAIL` (the AMF sends them instead of deciding
   itself; the SMF deactivates the session's user plane). GBR (not)
-  fulfilled is logged until the PCF hears it (P2).
+  fulfilled goes to the PCF with QOS_NOTIF (P2).
 - [x] **R3** Additional DL QoS flow per TNL information (dual
   connectivity): a FAR per additional tunnel, with its flows' downlink
   PDRs on it, from setup response, modify response and modify
@@ -113,16 +116,32 @@ Items that need the UPF too name the item in
 
 ## P4: Policy (TS 29.512, TS 23.503)
 
-- [ ] **P1** `{notificationUri}/terminate` (§4.2.3.3): the PCF ends the
-  association; the SMF releases the session.
-- [ ] **P2** Npcf_SMPolicyControl_Update (§4.2.4): Policy Control Request
-  Triggers, `revalidationTime`, and rule reports for PCC rules that could
-  not be installed or enforced.
-- [ ] **P3** Answer UpdateNotify with what was enforced: 200 with a partial
-  success report, or an error report (§4.2.3.2).
-- [ ] **P4** The rest of the decision: `traffContDecs` (gating, redirect),
-  `chgDecs`, `umDecs`, `conds`; ARP pre-emption from the subscription and
-  the decision, not fixed.
+- [x] **P1** `{notificationUri}/terminate` (§4.2.3): the PCF ends the
+  association; the SMF releases the session (#36), which deletes the
+  association.
+- [x] **P2** Npcf_SMPolicyControl_Update (§4.2.4), and the decision it
+  answers with enforced. Rule reports for PCC rules not enforced: those
+  the SMF cannot parse or bind at creation, those the gNB failed or
+  released, those the UPF refused. Triggers reported when the PCF
+  subscribed to them: RE_TIMEOUT at `revalidationTime`, SUCC_RES_ALLO for
+  the rules in `lastReqRuleData`, QOS_NOTIF from the gNB's GBR
+  notifications (with notification control asked of the gNB for `qnc`
+  flows), SCNN_CH on an AMF change.
+- [ ] **P2b** RES_MO_RE: UE-requested QoS (requested QoS rules and flow
+  descriptions) to the PCF as `ueInitResReq`, and the UE answered from
+  its decision; today it is rejected (#32). SE_AMBR_CH and DEF_QOS_CH
+  come with U2.
+- [x] **P3** UpdateNotify enforced at the UPF before the answer: 204, or
+  200 with a PartialSuccessReport (PCC_RULE_EVENT) and the rule reports.
+  What the UE and gNB then refuse goes in an update (P2, M5).
+- [x] **P4** The rest of the decision. Traffic control data: gating by
+  `flowStatus` (a closed direction's PDRs also point at a QER with both
+  gates closed); redirection and traffic steering are reported as not
+  enforced, until UPF F12 and UPF F7. Condition data: rules wait for
+  their activation time and go at their deactivation time. ARP
+  pre-emption capability and vulnerability from the subscription and the
+  decision, to the gNB. `chgDecs` and `umDecs` are charging and usage
+  monitoring: H5, H2 and H6.
 
 ## P5: Charging (TS 32.255, TS 32.291)
 
@@ -135,7 +154,7 @@ Items that need the UPF too name the item in
   RETRY_AND_TERMINATE) for the initial and later requests.
 - [ ] **H4** A unique Charging ID per session, not the SEID's low 32 bits.
 - [ ] **H5** Rating groups and online/offline per PCC rule, from the
-  decision's `chgDecs` (UPF R3).
+  decision's `chgDecs` (UPF R3); usage monitoring from `umDecs` (US_RE).
 - [ ] **H6** Time-based usage (UPF R4b) and charging-condition changes (QoS
   and Session-AMBR changes) in the used unit containers.
 
@@ -144,7 +163,8 @@ Items that need the UPF too name the item in
 - [ ] **U1** Nudm_UECM Registration of the SMF for each PDU session, and
   Deregistration at release (TS 23.502 §4.3.2.2.1 step 4, §4.3.4.2).
 - [ ] **U2** Nudm_SDM Subscribe to sm-data changes; a change is applied as
-  for a policy update; Unsubscribe at release.
+  for a policy update, and reported to the PCF (SE_AMBR_CH, DEF_QOS_CH);
+  Unsubscribe at release.
 - [ ] **U3** The rest of the subscription: allowed PDU session types and SSC
   modes, `staticIpAddress`, `upSecurity`, charging characteristics.
 - [ ] **U4** `smfInfo` (S-NSSAIs and DNNs) in the SMF's NF profile (TS

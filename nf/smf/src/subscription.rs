@@ -14,7 +14,7 @@ pub struct SessionPolicy {
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
     pub five_qi: u8,
-    pub arp_priority: u8,
+    pub arp: crate::qos::Arp,
     /// The subscription's user plane security, if it says.
     pub up_security: Option<crate::security::Policy>,
 }
@@ -26,7 +26,7 @@ impl SessionPolicy {
             ambr_uplink_kbps: dnn.ambr_uplink_kbps,
             ambr_downlink_kbps: dnn.ambr_downlink_kbps,
             five_qi: crate::gsm::DEFAULT_5QI,
-            arp_priority: 8,
+            arp: crate::qos::Arp::default(),
             up_security: None,
         }
     }
@@ -47,10 +47,7 @@ impl SessionPolicy {
                 .as_u64()
                 .and_then(|v| u8::try_from(v).ok())
                 .unwrap_or(crate::gsm::DEFAULT_5QI),
-            arp_priority: qos["arp"]["priorityLevel"]
-                .as_u64()
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(8),
+            arp: crate::qos::Arp::from_json(&qos["arp"], crate::qos::Arp::default()),
             up_security: crate::security::from_subscription(&c["upSecurity"]),
         }
     }

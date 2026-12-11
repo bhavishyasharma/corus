@@ -38,6 +38,10 @@ pub fn router(smf: Arc<Smf>) -> Router {
             "/nsmf-callback/v1/sm-policy-notify/{smContextRef}/update",
             post(sm_policy_update),
         )
+        .route(
+            "/nsmf-callback/v1/sm-policy-notify/{smContextRef}/terminate",
+            post(sm_policy_terminate),
+        )
         .with_state(smf)
 }
 
@@ -206,9 +210,12 @@ async fn create(
         ),
     };
     let mut qos = SessionQos::default();
+    let mut control = crate::policy::PolicyControl::default();
+    let mut failures = Vec::new();
     let (sm_policy, policy) = match smf.create_sm_policy(&session_info, subscribed).await {
         Some((uri, policy, decision)) => {
-            qos.apply(&decision);
+            let decision = control.take(&decision, chrono::Utc::now());
+            failures = qos.apply_reporting(&decision).1;
             (Some(uri), policy)
         }
         None => (
@@ -235,6 +242,7 @@ async fn create(
         direct_forwarding: false,
         indirect_forwarding: None,
         sm_policy,
+        control,
         charging: None,
         policy,
         qos_at_ue: qos.clone(),
@@ -304,6 +312,14 @@ async fn create(
         .unwrap_or_else(|e| e.into_inner())
         .insert(reference.clone(), context.clone());
     tracing::info!(%supi, psi, ue = %ue_ipv4, upf_teid = established.upf_n3.1, "PDU session created");
+    // Revalidation and conditions; PCC rules that could not be enforced
+    // are reported (TS 29.512 §4.2.4).
+    smf.schedule(&reference);
+    if !failures.is_empty() {
+        let (smf, reference) = (smf.clone(), reference.clone());
+        let data = json!({ "ruleReports": crate::policy::rule_reports(&failures) });
+        tokio::spawn(async move { smf.update_sm_policy(&reference, data, false).await });
+    }
 
     // Accept to the UE, setup request to the gNB (after answering the AMF).
     let accept = gsm::establishment_accept(gsm::Accept {
@@ -392,6 +408,15 @@ async fn update(
             }
         });
         context = smf.context(&reference)?;
+        // A new serving CN node, if the PCF wants to hear (SCNN_CH).
+        if let Some(amf) = new_amf.filter(|_| context.control.armed("SCNN_CH")) {
+            let data = json!({
+                "repPolicyCtrlReqTriggers": ["SCNN_CH"],
+                "servNfId": { "servNfInstId": amf },
+            });
+            let (smf, reference) = (smf.clone(), reference.clone());
+            tokio::spawn(async move { smf.update_sm_policy(&reference, data, true).await });
+        }
     }
     let part = |r: Option<&corus_sbi_models::RefToBinaryData>| {
         r.and_then(|r| parts.iter().find(|p| p.content_id == r.content_id))
@@ -472,7 +497,8 @@ async fn update(
                     if !failed.is_empty() {
                         smf2.clone().flows_failed(reference.clone(), failed).await;
                     }
-                    smf2.tell_ue(&reference, false).await
+                    smf2.tell_ue(&reference, false).await;
+                    smf2.report_allocated(&reference).await;
                 });
                 return Ok(Multipart::new(json!({ "upCnxState": "ACTIVATED" }), vec![]).into_response());
             }
@@ -483,20 +509,40 @@ async fn update(
             }
             info_type::PDU_RES_REL_RSP => return Ok(StatusCode::NO_CONTENT.into_response()),
             // The gNB could not apply a modification (TS 23.502 §4.3.3.2):
-            // the UE did not get the command inside it either. The PCF is
-            // to hear of it (rule reports, not yet).
+            // the UE did not get the command inside it either. Undone, and
+            // the PCF told (M5).
             info_type::PDU_RES_MOD_FAIL => {
                 tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, "the gNB could not modify the PDU session");
-                smf.answered(&reference, true);
+                let smf = smf.clone();
+                tokio::spawn(async move { smf.modification_refused(&reference, false).await });
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             // The gNB's notice about QoS flows (TS 23.502 §4.3.3.2, AN
-            // initiated): released flows go; GBR (not) fulfilled is for the
-            // PCF (QoS notification control, not yet).
+            // initiated): released flows go; GBR (not) fulfilled goes to
+            // the PCF.
             info_type::PDU_RES_NTY => {
                 let notified = n2::notify(&n2.body)
                     .ok_or_else(|| SbiError::new(Cause::MandatoryIeIncorrect, "the notify transfer does not decode"))?;
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, ?notified, "QoS flows notified by the gNB");
+                // GBR (not) guaranteed, if the PCF wants to hear
+                // (QOS_NOTIF, TS 29.512 §4.2.4).
+                if context.control.armed("QOS_NOTIF") {
+                    let mut reports = Vec::new();
+                    for (qfis, kind) in [
+                        (&notified.not_fulfilled, "NOT_GUARANTEED"),
+                        (&notified.fulfilled, "GUARANTEED"),
+                    ] {
+                        let rules = context.qos.pcc_rules_on(qfis);
+                        if !rules.is_empty() {
+                            reports.push(json!({ "refPccRuleIds": rules, "notifType": kind }));
+                        }
+                    }
+                    if !reports.is_empty() {
+                        let data = json!({ "repPolicyCtrlReqTriggers": ["QOS_NOTIF"], "qncReports": reports });
+                        let (smf, reference) = (smf.clone(), reference.clone());
+                        tokio::spawn(async move { smf.update_sm_policy(&reference, data, true).await });
+                    }
+                }
                 if !notified.released.is_empty() {
                     tokio::spawn(smf.clone().flows_failed(reference, notified.released));
                 }
@@ -653,16 +699,20 @@ async fn update(
             GsmBody::ModificationComplete => {
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session modified at the UE");
                 if smf.answered(&reference, false).is_some() {
-                    // Changes made meanwhile.
+                    // Rules now in place; changes made meanwhile.
                     let (smf, n2) = (smf.clone(), context.gnb_n3.is_some());
-                    tokio::spawn(async move { smf.tell_ue(&reference, n2).await });
+                    tokio::spawn(async move {
+                        smf.report_allocated(&reference).await;
+                        smf.tell_ue(&reference, n2).await;
+                    });
                 }
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             GsmBody::ModificationCommandReject { cause } => {
                 tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, cause, "the UE rejected the PDU session modification");
-                // The UE keeps what it had.
-                smf.answered(&reference, true);
+                // The UE keeps what it had; so does the session.
+                let smf = smf.clone();
+                tokio::spawn(async move { smf.modification_refused(&reference, true).await });
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             GsmBody::ReleaseComplete => {
@@ -698,19 +748,50 @@ async fn update(
 }
 
 /// `UpdateNotify` from the PCF (TS 29.512 §4.2.3.2): an
-/// `SmPolicyNotification` with the session's new decision. The SMF answers
-/// at once and applies it in the background.
+/// `SmPolicyNotification` with the session's new decision. The SMF
+/// enforces it at the UPF and answers with what it could not enforce: 200
+/// with a `PartialSuccessReport` and its rule reports, or 204. The UE and
+/// the gNB hear of it after; what they do not take is reported in an
+/// update (Npcf_SMPolicyControl_Update).
 async fn sm_policy_update(
+    State(smf): State<Arc<Smf>>,
+    Path(reference): Path<String>,
+    corus_sbi::Json(notification): corus_sbi::Json<Value>,
+) -> Result<Response, SbiError> {
+    smf.context(&reference)?;
+    let decision = &notification["smPolicyDecision"];
+    if !decision.is_object() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let failures = smf.enforce(&reference, decision).await;
+    if failures.is_empty() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let report = json!([{
+        "failureCause": "PCC_RULE_EVENT",
+        "ruleReports": crate::policy::rule_reports(&failures),
+    }]);
+    Ok((StatusCode::OK, axum::Json(report)).into_response())
+}
+
+/// The PCF ends the SM policy association (`TerminationNotification`, TS
+/// 29.512 §4.2.3; TS 23.502 §4.3.4.2): the SMF releases the PDU session,
+/// which deletes the association as it ends.
+async fn sm_policy_terminate(
     State(smf): State<Arc<Smf>>,
     Path(reference): Path<String>,
     corus_sbi::Json(notification): corus_sbi::Json<Value>,
 ) -> Result<StatusCode, SbiError> {
     let context = smf.context(&reference)?;
-    let decision = &notification["smPolicyDecision"];
-    if decision.is_object() {
-        let policy = crate::policy::decided(decision, context.policy);
-        tokio::spawn(smf.clone().apply_policy(reference, policy, decision.clone()));
-    }
+    tracing::info!(
+        supi = %context.supi,
+        psi = context.pdu_session_id,
+        cause = %notification["cause"],
+        "the PCF ended the SM policy association; PDU session released"
+    );
+    tokio::spawn(async move {
+        smf.release_by_network(&reference, cause::REGULAR_DEACTIVATION).await;
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -718,7 +799,7 @@ async fn sm_policy_update(
 const FORWARDING_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Smf {
-    fn with_context(&self, reference: &str, f: impl FnOnce(&mut SmContext)) {
+    pub(crate) fn with_context(&self, reference: &str, f: impl FnOnce(&mut SmContext)) {
         if let Some(c) = self
             .contexts
             .lock()
@@ -752,40 +833,30 @@ impl Smf {
         Ok(())
     }
 
-    /// A new decision for the session from the PCF: network-requested PDU
-    /// session modification (TS 23.502 §4.3.3.2). The UPF gets the new
-    /// Session-AMBR and the PCC rules' PDRs and QERs. With the user plane
-    /// up, the UE gets a PDU SESSION MODIFICATION COMMAND inside the gNB's
-    /// PDU SESSION RESOURCE MODIFY REQUEST; with it down, the next setup of
-    /// the user plane carries the new policy to the gNB, and the UE gets the
-    /// command once it is up ([`Smf::tell_ue`]).
-    async fn apply_policy(
-        self: Arc<Self>,
-        reference: String,
-        new: crate::subscription::SessionPolicy,
-        decision: Value,
-    ) {
-        let Ok(context) = self.context(&reference) else { return };
+    /// Enforce a decision from the PCF (all of it, or the changes):
+    /// network-requested PDU session modification (TS 23.502 §4.3.3.2).
+    /// The UPF gets the new Session-AMBR and the PCC rules' PDRs and QERs
+    /// before this returns the PCC rules that cannot be enforced. Then, with
+    /// the user plane up, the UE gets a PDU SESSION MODIFICATION COMMAND
+    /// inside the gNB's PDU SESSION RESOURCE MODIFY REQUEST; with it down,
+    /// the next setup of the user plane carries the new policy to the gNB,
+    /// and the UE gets the command once it is up ([`Smf::tell_ue`]).
+    pub(crate) async fn enforce(self: &Arc<Self>, reference: &str, decision: &Value) -> Vec<crate::qos::Failure> {
+        let Ok(context) = self.context(reference) else {
+            return Vec::new();
+        };
+        let mut control = context.control.clone();
+        let decision = control.take(decision, chrono::Utc::now());
+        let new = crate::policy::decided(&decision, context.policy);
         let mut qos = context.qos.clone();
-        let diff = qos.apply(&decision);
+        let (diff, mut failures) = qos.apply_reporting(&decision);
         let old = context.policy;
-        if old == new && diff.is_empty() {
-            return;
-        }
         let (supi, psi) = (&context.supi, context.pdu_session_id);
-        self.with_context(&reference, |c| {
-            c.policy = new;
-            c.qos = qos.clone();
-        });
-        tracing::info!(
-            %supi,
-            psi,
-            ambr_uplink_kbps = new.ambr_uplink_kbps,
-            ambr_downlink_kbps = new.ambr_downlink_kbps,
-            five_qi = new.five_qi,
-            qos_flows = qos.flows().len(),
-            "SM policy updated by the PCF"
-        );
+        if old == new && diff.is_empty() {
+            self.with_context(reference, |c| c.control = control);
+            self.schedule(reference);
+            return failures;
+        }
         if (old.ambr_uplink_kbps, old.ambr_downlink_kbps) != (new.ambr_uplink_kbps, new.ambr_downlink_kbps) {
             let ambr = (u64::from(new.ambr_uplink_kbps), u64::from(new.ambr_downlink_kbps));
             if let Err(e) = session::update_ambr(&self.n4, context.upf_seid, ambr).await {
@@ -804,15 +875,56 @@ impl Smf {
             )
             .await
         {
+            // The UPF did not take the rules: they are not enforced.
             tracing::warn!(%supi, error = %e, "updating the QoS flows on the UPF failed");
+            failures.extend(
+                qos.pcc_rules_unlike(&context.qos)
+                    .into_iter()
+                    .map(|rule| crate::qos::Failure {
+                        rule,
+                        code: "RES_ALLO_FAIL",
+                        reason: e.to_string(),
+                    }),
+            );
+            let (kept, _) = qos.refuse(&context.qos, &qos);
+            qos = kept;
         }
-        // New rules' downlink PDRs to their flows' additional tunnels.
-        self.repoint_extra(&reference).await;
-        if context.gnb_n3.is_none() {
-            tracing::info!(%supi, psi, "user plane down; its next setup carries the new policy");
-            return;
+        self.with_context(reference, |c| {
+            c.policy = new;
+            c.qos = qos.clone();
+            c.control = control;
+        });
+        self.schedule(reference);
+        tracing::info!(
+            %supi,
+            psi,
+            ambr_uplink_kbps = new.ambr_uplink_kbps,
+            ambr_downlink_kbps = new.ambr_downlink_kbps,
+            five_qi = new.five_qi,
+            qos_flows = qos.flows().len(),
+            "SM policy updated by the PCF"
+        );
+        let (smf, reference, up) = (self.clone(), reference.to_string(), context.gnb_n3.is_some());
+        tokio::spawn(async move {
+            // New rules' downlink PDRs to their flows' additional tunnels.
+            smf.repoint_extra(&reference).await;
+            if up {
+                smf.tell_ue(&reference, true).await;
+            } else {
+                tracing::info!(psi, "user plane down; its next setup carries the new policy");
+            }
+        });
+        failures
+    }
+
+    /// Enforce a decision that no one waits on (a condition's time came):
+    /// what cannot be enforced is reported to the PCF.
+    pub(crate) async fn policy_decided(self: Arc<Self>, reference: String, decision: Value) {
+        let failures = self.enforce(&reference, &decision).await;
+        if !failures.is_empty() {
+            let data = json!({ "ruleReports": crate::policy::rule_reports(&failures) });
+            self.update_sm_policy(&reference, data, false).await;
         }
-        self.tell_ue(&reference, true).await;
     }
 
     /// Tell the UE (and with `n2`, the gNB) what changed in the session's
@@ -862,7 +974,7 @@ impl Smf {
                 u64::from(new.ambr_uplink_kbps) * 1000,
                 u64::from(new.ambr_downlink_kbps) * 1000,
                 new.five_qi,
-                new.arp_priority,
+                new.arp,
                 &diff.flows,
                 &diff.removed_flows,
             )
@@ -888,7 +1000,7 @@ impl Smf {
             }
             Err(e) => {
                 tracing::warn!(%supi, psi, error = %e, "PDU session modification: N1N2 transfer failed");
-                self.answered(reference, true);
+                Box::pin(self.modification_refused(reference, false)).await;
             }
         }
     }
@@ -961,7 +1073,7 @@ impl Smf {
                         smf.remove(&reference, true).await;
                     } else {
                         tracing::warn!(%supi, psi, "no answer to the PDU SESSION MODIFICATION COMMAND; aborted");
-                        smf.answered(&reference, true);
+                        smf.modification_refused(&reference, true).await;
                     }
                     return;
                 }
@@ -1021,7 +1133,139 @@ impl Smf {
         }
         self.with_context(&reference, |x| x.qos = new.clone());
         self.repoint_extra(&reference).await;
+        // The PCF hears which of its rules are gone (TS 29.512 §4.2.4).
+        let gone = c.qos.pcc_rules_on(&qfis);
+        let smf = self.clone();
+        let r = reference.clone();
+        tokio::spawn(async move { smf.report_rules_failed(&r, gone).await });
         self.tell_ue(&reference, false).await;
+    }
+
+    /// The UE or the gNB did not take the pending PDU SESSION MODIFICATION
+    /// (the UE rejected it, did not answer, could not be reached, or the
+    /// gNB could not apply it): the UE keeps what it had, and so does the
+    /// session (M5). The PCC rules it created or changed go back to what
+    /// they were, at the UPF and, if `gnb_applied`, at the gNB (the
+    /// modification having reached it); the PCF hears which rules failed.
+    async fn modification_refused(self: &Arc<Self>, reference: &str, gnb_applied: bool) {
+        let Ok(c) = self.context(reference) else { return };
+        let (sent_qos, sent_policy) = (c.qos_at_ue.clone(), c.policy_at_ue);
+        let Some(Pending {
+            kind:
+                PendingKind::Modification {
+                    policy: old_policy,
+                    qos: old_qos,
+                },
+            ..
+        }) = self.answered(reference, true)
+        else {
+            return;
+        };
+        let (supi, psi) = (&c.supi, c.pdu_session_id);
+        let (qos, undone) = c.qos.refuse(&old_qos, &sent_qos);
+        let policy_refused = sent_policy != old_policy && c.policy == sent_policy;
+        if undone.is_empty() && !policy_refused {
+            return;
+        }
+        tracing::warn!(%supi, psi, rules = ?undone, policy_refused, "modification not taken; undone");
+        let policy = if policy_refused {
+            crate::subscription::SessionPolicy {
+                up_security: c.policy.up_security,
+                ..old_policy
+            }
+        } else {
+            c.policy
+        };
+        if (policy.ambr_uplink_kbps, policy.ambr_downlink_kbps)
+            != (c.policy.ambr_uplink_kbps, c.policy.ambr_downlink_kbps)
+        {
+            let ambr = (u64::from(policy.ambr_uplink_kbps), u64::from(policy.ambr_downlink_kbps));
+            if let Err(e) = session::update_ambr(&self.n4, c.upf_seid, ambr).await {
+                tracing::warn!(%supi, error = %e, "PFCP session modification failed");
+            }
+        }
+        if let Err(e) = session::update_flows(&self.n4, c.upf_seid, c.upf_n3, c.ue_ipv4, &c.dnn, &c.qos, &qos).await {
+            tracing::warn!(%supi, error = %e, "undoing the QoS flows on the UPF failed");
+        }
+        self.with_context(reference, |x| {
+            x.qos = qos.clone();
+            x.policy = policy;
+        });
+        self.repoint_extra(reference).await;
+        // The gNB back to what the UE has.
+        if gnb_applied && c.gnb_n3.is_some() {
+            let diff = sent_qos.diff(&old_qos);
+            let transfer = n2::modify_request_transfer(
+                u64::from(old_policy.ambr_uplink_kbps) * 1000,
+                u64::from(old_policy.ambr_downlink_kbps) * 1000,
+                old_policy.five_qi,
+                old_policy.arp,
+                &diff.flows,
+                &diff.removed_flows,
+            );
+            if let Err(e) = self
+                .n1n2_transfer(&c, None, Some((info_type::PDU_RES_MOD_REQ, transfer)))
+                .await
+            {
+                tracing::warn!(%supi, error = %e, "N1N2 transfer failed");
+            }
+        }
+        // Rules that were new are inactive; changed ones stay as they were.
+        let mut reports = Vec::new();
+        let (new_rules, changed): (Vec<String>, Vec<String>) =
+            undone.into_iter().partition(|id| !old_qos.pcc_rule_ids().contains(id));
+        if !new_rules.is_empty() {
+            reports.push(json!({ "pccRuleIds": new_rules, "ruleStatus": "INACTIVE", "failureCode": "RES_ALLO_FAIL" }));
+        }
+        if !changed.is_empty() {
+            reports.push(json!({ "pccRuleIds": changed, "ruleStatus": "ACTIVE", "failureCode": "RES_ALLO_FAIL" }));
+        }
+        let mut data = json!({});
+        if !reports.is_empty() {
+            data["ruleReports"] = json!(reports);
+        }
+        if policy_refused && let Some(rule) = &c.control.session_rule {
+            let code = if sent_policy.five_qi != old_policy.five_qi || sent_policy.arp != old_policy.arp {
+                "DEFAULT_QOS_MODIFICATION_FAILURE"
+            } else {
+                "SESSION_AMBR_MODIFICATION_FAILURE"
+            };
+            data["sessRuleReports"] = json!([{ "ruleIds": [rule], "sessRuleFailureCode": code }]);
+        }
+        if data.as_object().is_some_and(|d| !d.is_empty()) {
+            let (smf, reference) = (self.clone(), reference.to_string());
+            tokio::spawn(async move { smf.update_sm_policy(&reference, data, true).await });
+        }
+    }
+
+    /// Report to the PCF the PCC rules whose resources the PCF asked to
+    /// hear about once allocated (SUCC_RES_ALLO, `lastReqRuleData`) and
+    /// that now are: enforced, at the UE, with the user plane up.
+    async fn report_allocated(self: &Arc<Self>, reference: &str) {
+        let Ok(c) = self.context(reference) else { return };
+        if !c.control.armed("SUCC_RES_ALLO") || c.gnb_n3.is_none() || c.pending.is_some() {
+            return;
+        }
+        let unlike = c.qos.pcc_rules_unlike(&c.qos_at_ue);
+        let allocated: Vec<String> = c
+            .qos
+            .pcc_rule_ids()
+            .into_iter()
+            .filter(|r| c.control.allocation_wanted.contains(r) && !unlike.contains(r))
+            .collect();
+        if allocated.is_empty() {
+            return;
+        }
+        self.with_context(reference, |x| {
+            for r in &allocated {
+                x.control.allocation_wanted.remove(r);
+            }
+        });
+        let data = json!({
+            "repPolicyCtrlReqTriggers": ["SUCC_RES_ALLO"],
+            "ruleReports": [{ "pccRuleIds": allocated, "ruleStatus": "ACTIVE" }],
+        });
+        self.update_sm_policy(reference, data, true).await;
     }
 
     /// Remove the UPF's indirect data forwarding.
@@ -1160,7 +1404,7 @@ async fn release(State(smf): State<Arc<Smf>>, Path(reference): Path<String>) -> 
 }
 
 impl Smf {
-    fn context(&self, reference: &str) -> Result<SmContext, SbiError> {
+    pub(crate) fn context(&self, reference: &str) -> Result<SmContext, SbiError> {
         self.contexts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1566,6 +1810,7 @@ mod tests {
             direct_forwarding: false,
             indirect_forwarding: None,
             sm_policy: None,
+            control: Default::default(),
             charging: None,
             qos: Default::default(),
             qos_at_ue: Default::default(),
