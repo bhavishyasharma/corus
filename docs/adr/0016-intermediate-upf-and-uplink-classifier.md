@@ -1,6 +1,6 @@
 # ADR 0016: Intermediate UPFs and uplink classifiers in the SMF
 
-- Status: accepted (steps 1 to 4 built; usage and QoS at the classifier to come)
+- Status: accepted (built)
 - Date: 2026-12-13
 
 ## Context
@@ -141,12 +141,23 @@ there is one, else the PSA.
 ### Usage, charging, QoS
 
 Usage is measured at the PSA, and locally broken-out traffic never reaches
-it. Until H5 (URRs per rating group) those flows are not charged. The
-edge's URR for them reports to the SMF, which adds it to the session's
-usage (URR 1 on both UPFs, summed). Session-AMBR and the flows' MBRs are
-enforced at the PSA for what passes it, and at the edge for what breaks
-out: the edge gets the session QER and the flow QERs of locally routed
-rules.
+it. So an uplink classifier gets URR 1 of its own, on all its breakout
+PDRs. Its reports (periodic, as the PSA's) go in the session's usage and
+are charged as the PSA's are. Its count is taken with the PSA's when the
+SMF asks for the usage so far. Its last count comes with the removal of
+its URR or the deletion of its N4 session. Quotas are enforced at the PSA
+only: what breaks out counts toward them once reported, but the classifier
+does not stop at a quota. Charging per rating group is H5.
+
+The classifier enforces QoS for what breaks out:
+- QER 1: the Session-AMBR, with the default QFI. Updated when the AMBR
+  changes.
+- One QER per QoS flow of the routed rules: its QFI, MBR and GBR.
+- Each routed rule's downlink from N6 has its own PDR with the rule's
+  filters and its flow's QER, so it reaches the gNB in its QoS flow. The
+  rest of the downlink from N6 goes in the default QoS flow.
+- A gated rule (`flowStatus` not ENABLED) is not broken out; it stays at
+  the PSA, which gates it.
 
 ### Keeping contexts (F13)
 
@@ -218,8 +229,7 @@ The edge is part of the kept SM context. At restart:
    - After a handover, the breakout is set again where the UE is now.
    - UP_PATH_CH (`LATE`) with the source and target DNAIs, when the
      breakout starts, moves or ends.
-   - To come: the edge's URR in the session's usage, and the session and
-     flow QERs at the edge.
+   - Usage and QoS at the classifier, as above.
 
 ## Consequences
 

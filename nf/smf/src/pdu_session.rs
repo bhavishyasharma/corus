@@ -1445,10 +1445,10 @@ impl Smf {
         }
         self.change_access(reference, context, gnb, new_edge).await?;
         if let Some(old) = context.edge {
-            let smf = self.clone();
+            let (smf, reference) = (self.clone(), reference.to_string());
             tokio::spawn(async move {
                 tokio::time::sleep(FORWARDING_HOLD).await;
-                smf.delete_edge(&old).await;
+                smf.retire_edge(&reference, &old).await;
             });
         }
         let after = self.context(reference)?;
@@ -1535,7 +1535,15 @@ impl Smf {
     /// precedence; a UPF serving it must serve the DNN, the slice and the
     /// UE's tracking area. The current edge is kept if it can.
     fn breakout_wanted(&self, c: &SmContext) -> (Option<Wanted>, Vec<crate::qos::Failure>) {
-        let mut rules: Vec<crate::qos::Rule> = c.qos.rules().into_iter().filter(|r| !r.dnais.is_empty()).collect();
+        // A gated rule, or one without IP filters, stays at the anchor
+        // (which gates it).
+        let mut rules: Vec<crate::qos::Rule> = c
+            .qos
+            .rules()
+            .into_iter()
+            .filter(|r| !r.dnais.is_empty() && r.gate == crate::qos::Gate::OPEN)
+            .filter(|r| r.filters.iter().any(|(f, _)| matches!(f, crate::qos::Filter::Ip(_))))
+            .collect();
         rules.sort_by_key(|r| (r.precedence, r.id));
         let tac = c.tac.as_deref();
         let has = |u: usize, d: &str| self.upfs[u].config.dnais.iter().any(|x| x == d);
@@ -1607,7 +1615,11 @@ impl Smf {
         }
         let (wanted, mut failures) = self.breakout_wanted(&c);
         let before = c.breakout.as_ref().map(|b| b.dnai.clone());
-        let ue = (c.ue_ipv4, c.ue_ipv6);
+        let flows = c.qos.flows();
+        let ambr_kbps = (
+            u64::from(c.policy.ambr_uplink_kbps),
+            u64::from(c.policy.ambr_downlink_kbps),
+        );
         let mut not_routed = |rules: &[crate::qos::Rule], e: &dyn std::fmt::Display| {
             for r in rules {
                 if let Some((id, _)) = c.qos.pcc_rule_of(r.id) {
@@ -1619,16 +1631,29 @@ impl Smf {
                 }
             }
         };
-        let old_rules = c.breakout.as_ref().map(|b| b.rules.clone()).unwrap_or_default();
+        let old = c.breakout.clone().unwrap_or_default();
+        let old_rules = old.rules.clone();
+        macro_rules! breaking {
+            ($rules:expr) => {
+                session::BreakoutRules {
+                    rules: $rules,
+                    flows: &flows,
+                    ambr_kbps,
+                    usage_period: self.config.usage_report_period,
+                    ue: (c.ue_ipv4, c.ue_ipv6),
+                    dnn: &c.dnn,
+                }
+            };
+        }
         match wanted {
             // At the edge's UPF: its rules updated.
             Some((dnai, Some(upf), rules)) if c.edge.is_some_and(|e| e.upf == upf) => {
                 let edge = c.edge.expect("checked");
-                match session::set_breakout(self.n4(upf), &edge, &old_rules, &rules, ue, &c.dnn).await {
-                    Ok(()) => {
-                        let ids = rules.iter().map(|r| r.id).collect();
+                match session::set_breakout(self.n4(upf), &edge, &old, &breaking!(&rules)).await {
+                    Ok((breakout, last)) => {
+                        self.edge_usage(reference, last);
                         self.with_context(reference, |x| {
-                            x.breakout = Some(session::Breakout { dnai, rules: ids });
+                            x.breakout = Some(session::Breakout { dnai, ..breakout });
                         });
                     }
                     Err(e) => {
@@ -1647,19 +1672,23 @@ impl Smf {
                         return failures;
                     }
                 };
-                if let Err(e) = session::set_breakout(self.n4(upf), &edge, &[], &rules, ue, &c.dnn).await {
-                    tracing::warn!(supi = %c.supi, error = %e, "local breakout not set at the uplink classifier");
-                    self.delete_edge(&edge).await;
-                    not_routed(&rules, &e);
-                    return failures;
-                }
-                let ids = rules.iter().map(|r| r.id).collect();
+                let breakout = match session::set_breakout(self.n4(upf), &edge, &Default::default(), &breaking!(&rules))
+                    .await
+                {
+                    Ok((breakout, _)) => breakout,
+                    Err(e) => {
+                        tracing::warn!(supi = %c.supi, error = %e, "local breakout not set at the uplink classifier");
+                        self.delete_edge(&edge).await;
+                        not_routed(&rules, &e);
+                        return failures;
+                    }
+                };
                 if let Err(e) = self
                     .move_access(
                         reference,
                         &c,
                         Some(edge),
-                        Some(session::Breakout { dnai, rules: ids }),
+                        Some(session::Breakout { dnai, ..breakout }),
                         fresh,
                     )
                     .await
@@ -1674,10 +1703,9 @@ impl Smf {
                     let needed = !self.upfs[c.upf].serves(&c.dnn, &c.s_nssai, tac)
                         && self.upfs[edge.upf].serves_access(&c.s_nssai, tac);
                     if needed {
-                        if let Err(e) =
-                            session::set_breakout(self.n4(edge.upf), &edge, &old_rules, &[], ue, &c.dnn).await
-                        {
-                            tracing::warn!(supi = %c.supi, error = %e, "local breakout not removed");
+                        match session::set_breakout(self.n4(edge.upf), &edge, &old, &breaking!(&[])).await {
+                            Ok((_, last)) => self.edge_usage(reference, last),
+                            Err(e) => tracing::warn!(supi = %c.supi, error = %e, "local breakout not removed"),
                         }
                         self.with_context(reference, |x| x.breakout = None);
                     } else if let Err(e) = self.move_access(reference, &c, None, None, fresh).await {
@@ -1779,10 +1807,10 @@ impl Smf {
             }
         }
         if let Some(old) = c.edge {
-            let smf = self.clone();
+            let (smf, reference) = (self.clone(), reference.to_string());
             tokio::spawn(async move {
                 tokio::time::sleep(FORWARDING_HOLD).await;
-                smf.delete_edge(&old).await;
+                smf.retire_edge(&reference, &old).await;
             });
         }
         Ok(())
@@ -1884,6 +1912,12 @@ impl Smf {
             let ambr = (u64::from(new.ambr_uplink_kbps), u64::from(new.ambr_downlink_kbps));
             if let Err(e) = session::update_ambr(self.n4(context.upf), context.upf_seid, ambr).await {
                 tracing::warn!(%supi, error = %e, "PFCP session modification failed");
+            }
+            // An uplink classifier's QER 1 too (ADR 0016).
+            if let (Some(edge), Some(_)) = (context.edge, &context.breakout)
+                && let Err(e) = session::update_ambr(self.n4(edge.upf), edge.upf_seid, ambr).await
+            {
+                tracing::warn!(%supi, error = %e, "PFCP session modification at the classifier failed");
             }
         }
         if !diff.is_empty()
@@ -2488,7 +2522,7 @@ impl Smf {
                             smf.end_forwarding(&reference, upf, seid).await;
                         }
                         if let Some(edge) = old_edge {
-                            smf.delete_edge(&edge).await;
+                            smf.retire_edge(&reference, &edge).await;
                         }
                     });
                 }
@@ -2514,6 +2548,17 @@ impl Smf {
             }
             HoStateKnown::None => Ok(Multipart::new(json!({ "hoState": "NONE" }), vec![]).into_response()),
         }
+    }
+}
+
+/// The sum of two usages, either of which may be missing.
+fn sum_usage(
+    a: Option<corus_pfcp::ies::VolumeMeasurement>,
+    b: Option<corus_pfcp::ies::VolumeMeasurement>,
+) -> Option<corus_pfcp::ies::VolumeMeasurement> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(session::add(&a, &b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -2549,11 +2594,37 @@ impl Smf {
     }
 
     /// Delete an intermediate UPF's PFCP session (ADR 0016).
-    async fn delete_edge(&self, edge: &session::Edge) {
-        if let Err(e) = session::delete(self.n4(edge.upf), edge.upf_seid).await {
-            tracing::warn!(upf = edge.upf, error = %e, "PFCP session deletion at the intermediate UPF failed");
-        }
+    async fn delete_edge(&self, edge: &session::Edge) -> Option<corus_pfcp::ies::VolumeMeasurement> {
+        let last = match session::delete(self.n4(edge.upf), edge.upf_seid).await {
+            Ok(last) => last,
+            Err(e) => {
+                tracing::warn!(upf = edge.upf, error = %e, "PFCP session deletion at the intermediate UPF failed");
+                None
+            }
+        };
         self.forget_edge(edge);
+        last
+    }
+
+    /// Delete an edge the session no longer uses: what it measured last
+    /// (an uplink classifier's breakout) goes in the session's usage.
+    async fn retire_edge(self: &Arc<Self>, reference: &str, edge: &session::Edge) {
+        let last = self.delete_edge(edge).await;
+        self.edge_usage(reference, last);
+    }
+
+    /// Usage an uplink classifier measured (ADR 0016), from its last
+    /// report: in the session's usage, and charged.
+    fn edge_usage(self: &Arc<Self>, reference: &str, usage: Option<corus_pfcp::ies::VolumeMeasurement>) {
+        let Some(usage) = usage.filter(|u| u.uplink_octets + u.downlink_octets > 0) else {
+            return;
+        };
+        let Ok(c) = self.context(reference) else { return };
+        self.add_usage(c.local_seid, &usage);
+        if c.charging.is_some() {
+            let (smf, reference) = (self.clone(), reference.to_string());
+            tokio::spawn(async move { smf.charge_usage(&reference, usage, Charged::Report).await });
+        }
     }
 
     /// Forget an intermediate UPF's PFCP session: its SEID and TEIDs.
@@ -2573,19 +2644,22 @@ impl Smf {
         if context.pfcp_released {
             return;
         }
+        // What an uplink classifier measured last counts too (ADR 0016).
+        let mut at_edges = None;
         for edge in context.edges() {
-            self.delete_edge(&edge).await;
+            at_edges = sum_usage(at_edges, self.delete_edge(&edge).await);
         }
         self.with_context(reference, |c| {
             c.edge = None;
             c.handover_access = None;
+            c.breakout = None;
         });
         self.n4(context.upf).set_remote_seid(context.local_seid, None);
         let last = match session::delete(self.n4(context.upf), context.upf_seid).await {
-            Ok(last) => last,
+            Ok(last) => sum_usage(last, at_edges),
             Err(e) => {
                 tracing::warn!(supi = %context.supi, error = %e, "PFCP session deletion failed");
-                None
+                at_edges
             }
         };
         if let Some(dnn) = self.dnn(&context.dnn, &context.s_nssai) {
@@ -2618,14 +2692,18 @@ impl Smf {
         };
         self.keep(reference);
         self.events.released(&(&context).into());
+        // What an uplink classifier measured last counts too (ADR 0016).
+        let mut at_edges = None;
         for edge in context.edges() {
-            self.delete_edge(&edge).await;
+            at_edges = sum_usage(at_edges, self.delete_edge(&edge).await);
         }
         self.n4(context.upf).set_remote_seid(context.local_seid, None);
         let last = if context.pfcp_released {
             Ok(context.final_usage)
         } else {
-            session::delete(self.n4(context.upf), context.upf_seid).await
+            session::delete(self.n4(context.upf), context.upf_seid)
+                .await
+                .map(|last| sum_usage(last, at_edges))
         };
         if let Some(charging) = &context.charging {
             let unreported = last.as_ref().ok().cloned().flatten().unwrap_or_default();
@@ -2704,7 +2782,7 @@ impl Smf {
             let contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
             contexts
                 .iter()
-                .find(|(_, c)| c.local_seid == local_seid && c.charging.is_some())
+                .find(|(_, c)| c.has_seid(local_seid) && c.charging.is_some())
                 .map(|(r, _)| r.clone())
         };
         let Some(reference) = reference else { return };
@@ -2828,16 +2906,22 @@ impl Smf {
         let Ok(c) = self.context(reference) else {
             return Default::default();
         };
-        match session::query_usage(self.n4(c.upf), c.upf_seid).await {
-            Ok(usage) => {
-                self.add_usage(c.local_seid, &usage);
-                usage
-            }
+        let mut usage = match session::query_usage(self.n4(c.upf), c.upf_seid).await {
+            Ok(usage) => usage,
             Err(e) => {
                 tracing::warn!(supi = %c.supi, error = %e, "querying the usage failed");
                 Default::default()
             }
+        };
+        // An uplink classifier's breakout too (ADR 0016).
+        if let (Some(edge), Some(_)) = (c.edge, &c.breakout) {
+            match session::query_usage(self.n4(edge.upf), edge.upf_seid).await {
+                Ok(more) => usage = session::add(&usage, &more),
+                Err(e) => tracing::warn!(supi = %c.supi, error = %e, "querying the classifier's usage failed"),
+            }
         }
+        self.add_usage(c.local_seid, &usage);
+        usage
     }
 
     /// Report the usage so far and ask the CHF again (validity time,
@@ -3009,7 +3093,8 @@ impl Smf {
     pub fn add_usage(&self, local_seid: u64, usage: &corus_pfcp::ies::VolumeMeasurement) {
         let reference = {
             let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((reference, c)) = contexts.iter_mut().find(|(_, c)| c.local_seid == local_seid) else {
+            // The anchor's, or an uplink classifier's (ADR 0016).
+            let Some((reference, c)) = contexts.iter_mut().find(|(_, c)| c.has_seid(local_seid)) else {
                 return;
             };
             c.usage = session::add(&c.usage, usage);

@@ -472,51 +472,108 @@ pub struct Edge {
 }
 
 /// Local breakout at a session's edge, an uplink classifier (ADR 0016):
-/// the DNAI and the QoS rules whose uplink goes out to N6 there.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// the DNAI, the QoS rules whose traffic goes out to N6 there, and the
+/// QoS flows of their QERs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Breakout {
     pub dnai: String,
     pub rules: Vec<u8>,
+    #[serde(default)]
+    pub qfis: Vec<u8>,
+    /// The rules' PDRs at the edge.
+    #[serde(default)]
+    pub pdrs: Vec<u16>,
 }
 
-/// An uplink classifier's FAR out to N6, and its PDR for the downlink from
-/// N6 (to FAR 2, the gNB).
+/// An uplink classifier's FAR out to N6, and its PDR for the rest of the
+/// downlink from N6 (the default QoS flow's, to FAR 2, the gNB).
 const BREAKOUT_FAR: u32 = 7;
 const BREAKOUT_N6_PDR: u16 = 7;
 
-/// Set the rules that break out at `edge` (an uplink classifier, ADR
-/// 0016): from `old` to `new` (QoS rules, IP only). Each rule's uplink on
-/// the edge's N3 F-TEID goes out to N6 there, ahead of PDR 1 to the
-/// anchor; the downlink from N6 for the UE's addresses goes to the gNB.
-/// Without rules, the edge is a plain I-UPF again.
+/// What breaks out at an uplink classifier: the QoS rules (IP filters,
+/// open gates), their QoS flows, and for the classifier's own QER 1 and
+/// URR 1, the Session-AMBR and the usage reporting period.
+#[derive(Debug)]
+pub struct BreakoutRules<'a> {
+    pub rules: &'a [qos::Rule],
+    pub flows: &'a [qos::Flow],
+    pub ambr_kbps: (u64, u64),
+    pub usage_period: u32,
+    pub ue: UeAddresses,
+    pub dnn: &'a str,
+}
+
+impl BreakoutRules<'_> {
+    /// The rules that break out: those with IP filters whose gates are
+    /// open (a gated one stays at the anchor, which gates it).
+    pub fn breaking_out(&self) -> Vec<&qos::Rule> {
+        self.rules
+            .iter()
+            .filter(|r| r.gate == qos::Gate::OPEN)
+            .filter(|r| r.filters.iter().any(|(f, _)| matches!(f, qos::Filter::Ip(_))))
+            .collect()
+    }
+}
+
+/// Set what breaks out at `edge` (an uplink classifier, ADR 0016), from
+/// `old` to `new`:
+/// - each rule's uplink on the edge's N3 F-TEID out to N6 there, ahead of
+///   PDR 1 to the anchor, and its downlink from N6 to the gNB (FAR 2);
+///   the rest of the downlink from N6 to the gNB in the default QoS flow;
+/// - QER 1 with the Session-AMBR and the default QFI, a QER per QoS flow
+///   (its QFI, MBR and GBR), URR 1 measuring all of it.
+///
+/// Without rules, the edge is a plain I-UPF again: its URR goes, and the
+/// usage it reports last is returned. Returns the new [`Breakout`] (its
+/// DNAI for the caller to set).
 pub async fn set_breakout(
     n4: &N4,
     edge: &Edge,
-    old: &[u8],
-    new: &[qos::Rule],
-    ue: UeAddresses,
-    dnn: &str,
-) -> Result<(), N4Error> {
-    let mut remove: Vec<Ie> = old
-        .iter()
-        .map(|id| {
-            let up = 100 + 2 * u16::from(*id);
-            Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(up)])
-        })
-        .collect();
-    if !old.is_empty() && new.is_empty() {
+    old: &Breakout,
+    new: &BreakoutRules<'_>,
+) -> Result<(Breakout, Option<VolumeMeasurement>), N4Error> {
+    let rules = new.breaking_out();
+    let mut remove = Vec::new();
+    for id in &old.pdrs {
+        remove.push(Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(*id)]));
+    }
+    for qfi in &old.qfis {
+        remove.push(Ie::grouped(t::REMOVE_QER, vec![ies::qer_id(qos::qer_id(*qfi))]));
+    }
+    let (was, is) = (!old.rules.is_empty(), !rules.is_empty());
+    if was && !is {
         remove.push(Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(BREAKOUT_N6_PDR)]));
         remove.push(Ie::grouped(t::REMOVE_FAR, vec![ies::far_id(BREAKOUT_FAR)]));
+        remove.push(Ie::grouped(t::REMOVE_QER, vec![ies::qer_id(1)]));
+        remove.push(Ie::grouped(t::REMOVE_URR, vec![ies::urr_id(1)]));
     }
+    let mut last = None;
     if !remove.is_empty() {
-        n4.request(m::SESSION_MODIFICATION_REQUEST, Some(edge.upf_seid), remove)
+        let response = n4
+            .request(m::SESSION_MODIFICATION_REQUEST, Some(edge.upf_seid), remove)
             .await?;
+        last = usage(&response, t::USAGE_REPORT);
     }
-    if new.is_empty() {
-        return Ok(());
+    if !is {
+        return Ok((Breakout::default(), last));
     }
+    let (ue, dnn) = (new.ue, new.dnn);
+    let ue_ip = |destination| {
+        ies::UeIp {
+            ipv4: ue.0,
+            ipv6: ue.1,
+            destination,
+        }
+        .to_ie()
+    };
     let mut create = Vec::new();
-    if old.is_empty() {
+    let mut pdrs = Vec::new();
+    if was {
+        create.push(Ie::grouped(
+            t::UPDATE_QER,
+            vec![ies::qer_id(1), ies::mbr(new.ambr_kbps.0, new.ambr_kbps.1)],
+        ));
+    } else {
         create.push(Ie::grouped(
             t::CREATE_FAR,
             vec![
@@ -532,59 +589,118 @@ pub async fn set_breakout(
                 ),
             ],
         ));
-        let mut pdi = vec![ies::source_interface(interface::CORE), ies::network_instance(dnn)];
-        pdi.push(
-            ies::UeIp {
-                ipv4: ue.0,
-                ipv6: ue.1,
-                destination: true,
-            }
-            .to_ie(),
-        );
+        create.push(Ie::grouped(
+            t::CREATE_QER,
+            vec![
+                ies::qer_id(1),
+                Ie::new(t::GATE_STATUS, vec![0]),
+                ies::qfi(crate::gsm::DEFAULT_QFI),
+                ies::mbr(new.ambr_kbps.0, new.ambr_kbps.1),
+            ],
+        ));
+        let mut urr = vec![ies::urr_id(1), ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM)];
+        urr.extend(quota_ies(new.usage_period, None, None, false, 0));
+        if new.usage_period > 0 {
+            urr.push(ies::measurement_period(new.usage_period));
+        }
+        create.push(Ie::grouped(t::CREATE_URR, urr));
         create.push(Ie::grouped(
             t::CREATE_PDR,
             vec![
                 ies::pdr_id(BREAKOUT_N6_PDR),
                 ies::precedence(255),
-                Ie::grouped(t::PDI, pdi),
+                Ie::grouped(
+                    t::PDI,
+                    vec![
+                        ies::source_interface(interface::CORE),
+                        ies::network_instance(dnn),
+                        ue_ip(true),
+                    ],
+                ),
                 ies::far_id(2),
+                ies::urr_id(1),
+                ies::qer_id(1),
             ],
         ));
     }
-    for rule in new {
-        let filters: Vec<Ie> = rule
-            .filters
-            .iter()
-            .filter(|(_, d)| *d != corus_types::flow::FlowDirection::Downlink)
-            .filter_map(|(f, _)| match f {
-                qos::Filter::Ip(f) => Some(ies::sdf_filter(&qos::for_upf(f, ue.0, ue.1))),
-                qos::Filter::Ethernet(_) => None,
-            })
-            .collect();
-        if filters.is_empty() {
-            continue;
-        }
-        let mut pdi = vec![
-            ies::source_interface(interface::ACCESS),
-            ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
-            edge.n3.f_teid().to_ie(),
-            ies::network_instance(dnn),
+    let mut qfis: Vec<u8> = rules.iter().map(|r| r.qfi).collect();
+    qfis.sort_unstable();
+    qfis.dedup();
+    for flow in new.flows.iter().filter(|f| qfis.contains(&f.qfi)) {
+        let mut qer = vec![
+            ies::qer_id(qos::qer_id(flow.qfi)),
+            Ie::new(t::GATE_STATUS, vec![0]),
+            ies::qfi(flow.qfi),
         ];
-        pdi.extend(filters);
-        create.push(Ie::grouped(
-            t::CREATE_PDR,
-            vec![
-                ies::pdr_id(rule.pdr_ids().0),
+        if let (Some(m), Some(g)) = (flow.qos.mbr, flow.qos.gbr) {
+            qer.push(ies::mbr(m.0 / 1000, m.1 / 1000));
+            qer.push(ies::gbr(g.0 / 1000, g.1 / 1000));
+        }
+        create.push(Ie::grouped(t::CREATE_QER, qer));
+    }
+    for rule in &rules {
+        let (up_id, down_id) = rule.pdr_ids();
+        let filters = |downlink: bool| -> Vec<Ie> {
+            use corus_types::flow::FlowDirection as D;
+            rule.filters
+                .iter()
+                .filter(|(_, d)| *d == D::Bidirectional || (*d == D::Downlink) == downlink)
+                .filter_map(|(f, _)| match f {
+                    qos::Filter::Ip(f) => Some(ies::sdf_filter(&qos::for_upf(f, ue.0, ue.1))),
+                    qos::Filter::Ethernet(_) => None,
+                })
+                .collect()
+        };
+        let qers = [ies::urr_id(1), ies::qer_id(1), ies::qer_id(qos::qer_id(rule.qfi))];
+        let up = filters(false);
+        if !up.is_empty() {
+            let mut pdi = vec![
+                ies::source_interface(interface::ACCESS),
+                ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
+                edge.n3.f_teid().to_ie(),
+                ies::network_instance(dnn),
+                ue_ip(false),
+            ];
+            pdi.extend(up);
+            let mut pdr = vec![
+                ies::pdr_id(up_id),
                 ies::precedence(u32::from(rule.precedence)),
                 Ie::grouped(t::PDI, pdi),
                 n3_removal(),
                 ies::far_id(BREAKOUT_FAR),
-            ],
-        ));
+            ];
+            pdr.extend(qers.iter().cloned());
+            create.push(Ie::grouped(t::CREATE_PDR, pdr));
+            pdrs.push(up_id);
+        }
+        let down = filters(true);
+        if !down.is_empty() {
+            let mut pdi = vec![
+                ies::source_interface(interface::CORE),
+                ies::network_instance(dnn),
+                ue_ip(true),
+            ];
+            pdi.extend(down);
+            let mut pdr = vec![
+                ies::pdr_id(down_id),
+                ies::precedence(u32::from(rule.precedence)),
+                Ie::grouped(t::PDI, pdi),
+                ies::far_id(2),
+            ];
+            pdr.extend(qers.iter().cloned());
+            create.push(Ie::grouped(t::CREATE_PDR, pdr));
+            pdrs.push(down_id);
+        }
     }
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(edge.upf_seid), create)
         .await?;
-    Ok(())
+    let breakout = Breakout {
+        dnai: String::new(),
+        rules: rules.iter().map(|r| r.id).collect(),
+        qfis,
+        pdrs,
+    };
+    Ok((breakout, last))
 }
 
 /// The CHOOSE ID of an edge's N9 F-TEID (its N3 one is [`N3_CHOOSE_ID`]).

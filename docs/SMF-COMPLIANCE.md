@@ -231,8 +231,8 @@ Items that need the UPF too name the item in
   In the NRM, an `EP_N4` per UPF.
 - [ ] **F4b** UPFs discovered through the NRF (`upfInfo`): waits on the UPF
   registering there (UPF F13).
-- [ ] **F5** Uplink classifier, branching point, I-UPF and N9; handover with
-  a UPF change. Design in ADR 0016; the UPF side is UPF F3. Built in steps:
+- [x] **F5** Uplink classifier, I-UPF and N9; handover with a UPF change.
+  Design in ADR 0016; the UPF side is UPF F3. Built in steps:
   - [x] An intermediate UPF at establishment, when no UPF for the DNN
     serves the UE's tracking area: its own PFCP session relaying N3 and
     N9, the anchor's downlink to it, buffering and downlink data reports
@@ -249,8 +249,13 @@ Items that need the UPF too name the item in
     is; inserted, changed and removed as the policy changes, the gNB
     told the new uplink tunnel; DNAI_STEERING_ERROR for what cannot be
     routed; UP_PATH_CH (`LATE`, source and target DNAI).
-  - [ ] Usage and QoS at the classifier: its URR in the session's usage
-    (and charging), the session and flow QERs for what breaks out.
+  - [x] Usage and QoS at the classifier: its URR in the session's usage
+    and charging (periodic reports, queries, its last count on removal);
+    the Session-AMBR and the routed flows' QERs there, the downlink from
+    N6 marked with its flow's QFI; gated rules stay at the anchor.
+- [ ] **F5b** The IPv6 multi-homing branching point (TS 23.501 §5.6.4.3):
+  needs a branching point in the UPF first (it has none), then the SMF
+  side as ADR 0016's classifier, by source prefix.
 - [ ] **F6** SM context retrieve and `send-mo-data`. Waits on others:
   retrieve answers with the EPS PDN connection (`ueEpsPdnConnection`,
   required) for N26 mobility, which needs F11, and with the SM context

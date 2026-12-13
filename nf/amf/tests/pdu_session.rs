@@ -4810,7 +4810,8 @@ async fn ipv6_sessions() {
 /// voice rule's traffic to a DNAI only a second UPF reaches. That UPF is
 /// put in front of the anchor: the gNB sends to it, the rule's uplink goes
 /// out to N6 there (the rest on to the anchor), and its downlink from N6
-/// goes to the gNB. UP_PATH_CH is reported. The route gone, the
+/// goes to the gNB, with the session's and the flow's QERs; what breaks
+/// out is measured there and charged. UP_PATH_CH is reported. The route gone, the
 /// classifier goes: the gNB is told the anchor's tunnel, and the anchor's
 /// downlink goes straight to the gNB.
 #[tokio::test]
@@ -4820,10 +4821,16 @@ async fn uplink_classifier_for_a_dnai() {
     decision["pccRules"]["voice"]["refTcData"] = json!(["tc-edge"]);
     decision["traffContDecs"] = json!({ "tc-edge": { "tcId": "tc-edge", "routeToLocs": [{ "dnai": "edge-dc" }] } });
     let pcf = FakePcf::start(decision).await;
+    let chf = FakeChf::start(
+        Some(volume_grant(1_000_000, None, None)),
+        Some(volume_grant(1_000_000, None, None)),
+    )
+    .await;
     let edge = FakeUpf::start().await;
-    let (root, a2) = (pcf.root.clone(), edge.addr);
+    let (root, chf_root, a2) = (pcf.root.clone(), chf.root.clone(), edge.addr);
     let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
         c.pcf_api_root = Some(root);
+        c.chf_api_root = Some(chf_root);
         c.upfs.push(corus_smf::config::UpfConfig {
             n4: a2,
             tacs: vec!["000001".into()],
@@ -4884,11 +4891,25 @@ async fn uplink_classifier_for_a_dnai() {
         .find(|r| r.all(t::CREATE_PDR).count() > 0)
         .expect("the breakout rules");
     let pdrs: Vec<_> = breakout.all(t::CREATE_PDR).collect();
-    assert_eq!(pdrs.len(), 2, "the rule's uplink, the downlink from N6");
+    assert_eq!(pdrs.len(), 3, "the rule's uplink and downlink, the rest from N6");
     let far_of = |p: &corus_pfcp::Ie| p.child(t::FAR_ID).and_then(|f| corus_pfcp::ies::read_uint(f).ok());
-    assert!(pdrs.iter().any(|p| far_of(p) == Some(2)));
+    let ids =
+        |p: &corus_pfcp::Ie, ty| -> Vec<u64> { p.all(ty).filter_map(|i| corus_pfcp::ies::read_uint(i).ok()).collect() };
+    assert_eq!(pdrs.iter().filter(|p| far_of(p) == Some(2)).count(), 2);
     let uplink = pdrs.iter().find(|p| far_of(p) != Some(2)).unwrap();
     assert!(uplink.child(t::PDI).unwrap().child(t::SDF_FILTER).is_some());
+    // Usage and QoS there: URR 1 on every PDR; QER 1 (the Session-AMBR,
+    // the default QFI) and the voice flow's QER (its QFI and bit rates).
+    for p in &pdrs {
+        assert_eq!(ids(p, t::URR_ID), vec![1]);
+        assert!(ids(p, t::QER_ID).contains(&1));
+    }
+    assert_eq!(ids(uplink, t::QER_ID).len(), 2, "the session's and the flow's");
+    let qers: Vec<_> = breakout.all(t::CREATE_QER).collect();
+    assert_eq!(qers.len(), 2);
+    let flow_qer = qers.iter().find(|q| ids(q, t::QER_ID) != vec![1]).unwrap();
+    assert!(flow_qer.child(t::GBR).is_some() && flow_qer.child(t::MBR).is_some());
+    assert!(breakout.ie(t::CREATE_URR).is_some());
     let n6 = breakout.ie(t::CREATE_FAR).unwrap();
     assert!(
         n6.child(t::FORWARDING_PARAMETERS)
@@ -4929,6 +4950,15 @@ async fn uplink_classifier_for_a_dnai() {
         last_far_action(&edge) == Some(apply_action::FORW)
     })
     .await;
+
+    // What breaks out is counted, and charged.
+    edge.report_usage(400, 600, false).await;
+    let update = chf.update_for("TIME_LIMIT").await;
+    let used = &update["multipleUnitUsage"][0]["usedUnitContainer"][0];
+    assert_eq!(
+        (used["uplinkVolume"].as_u64(), used["downlinkVolume"].as_u64()),
+        (Some(400), Some(600))
+    );
 
     // The route goes: so does the classifier.
     let (status, _) = pcf
