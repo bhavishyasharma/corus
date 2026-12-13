@@ -44,6 +44,22 @@ pub struct Config {
     /// for a service data flow by name, through Npcf_PolicyAuthorization
     /// (as the NEF does for AsSessionWithQoS).
     pub qos_references: Vec<QosReferenceConfig>,
+    /// QoS a UE may ask for itself in a PDU session modification
+    /// (`RES_MO_RE`, TS 29.512).
+    pub ue_requests: UeRequestConfig,
+}
+
+/// What a UE may ask for itself: service data flows with one of `5qis`
+/// (none: UE requests are not taken). A GBR one gets the bit rates it asks
+/// for, up to `max-guaranteed-bitrate`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UeRequestConfig {
+    #[serde(rename = "5qis")]
+    pub five_qis: Vec<u8>,
+    pub arp_priority: Option<u8>,
+    /// Per direction, as a bit rate string ("10 Mbps").
+    pub max_guaranteed_bitrate: Option<String>,
 }
 
 /// The QoS behind a QoS reference: as for a PCC rule, without its match

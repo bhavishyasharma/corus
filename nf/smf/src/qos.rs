@@ -507,6 +507,12 @@ impl SessionQos {
         flows
     }
 
+    /// The PCC rule behind QoS rule `rule_id`: its ID and filters.
+    pub fn pcc_rule_of(&self, rule_id: u8) -> Option<(&str, &[(FlowDescription, FlowDirection)])> {
+        let (id, _) = self.rule_ids.iter().find(|(_, r)| **r == rule_id)?;
+        Some((id.as_str(), &self.rules.get(id)?.filters))
+    }
+
     /// The QoS rules for the PCC rules, by rule ID.
     pub fn rules(&self) -> Vec<Rule> {
         let mut rules: Vec<Rule> = self

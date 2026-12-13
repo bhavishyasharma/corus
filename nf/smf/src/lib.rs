@@ -26,6 +26,7 @@ pub mod security;
 pub mod session;
 pub mod subscription;
 pub mod udm;
+pub mod ue_qos;
 pub mod upf;
 
 use std::collections::HashMap;

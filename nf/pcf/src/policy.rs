@@ -97,6 +97,9 @@ pub struct PccDecision {
     /// Flow descriptions, as configured (and checked).
     pub flows: Vec<String>,
     pub direction: FlowDirection,
+    /// Each flow's own direction, where they differ (a UE's packet
+    /// filters); empty: `direction` for all.
+    pub flow_directions: Vec<FlowDirection>,
     pub five_qi: u8,
     pub arp_priority: u8,
     /// For a GBR flow: its maximum and guaranteed bit rates.
@@ -165,6 +168,7 @@ impl PccRuleConfig {
                 .as_deref()
                 .and_then(|d| d.parse().ok())
                 .unwrap_or(FlowDirection::Bidirectional),
+            flow_directions: Vec::new(),
             five_qi: self.five_qi,
             arp_priority: self.arp_priority.unwrap_or(default_arp),
             mbr: both(&self.max_bitrate_uplink, &self.max_bitrate_downlink),

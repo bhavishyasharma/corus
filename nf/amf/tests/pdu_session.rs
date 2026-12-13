@@ -2055,7 +2055,7 @@ async fn modification_request(gnb: &Gnb, ue: &mut Ue, amf_id: u64, pti: u8, ies:
 
 /// UE-requested PDU session modification: capabilities are accepted with a
 /// MODIFICATION COMMAND carrying the request's PTI; requested QoS is
-/// rejected (#32), as the PCF is not asked yet.
+/// rejected (#32) without a PCF to ask.
 #[tokio::test]
 async fn ue_requested_modification() {
     let core = Core::start_with_smf().await;
@@ -3753,4 +3753,78 @@ async fn session_released_when_the_gnb_cannot_set_it_up() {
     release_complete(&gnb, &mut ue, amf_id, 1).await;
     until("the session released", || smf.session_count() == 0).await;
     assert_eq!(upf.received(m::SESSION_DELETION_REQUEST).len(), 1);
+}
+
+/// A requested QoS rule creating a rule (ID 0) for UDP to 10.1.2.3 port
+/// 5060, both ways, precedence 10, and its flow (QFI 0) with `five_qi`.
+fn requested_qos(five_qi: u8) -> Vec<(u8, Vec<u8>)> {
+    let contents = [0x10, 10, 1, 2, 3, 255, 255, 255, 255, 0x30, 17, 0x50, 0x13, 0xc4];
+    let mut body = vec![0b001 << 5 | 1, 0x31, contents.len() as u8];
+    body.extend_from_slice(&contents);
+    body.extend_from_slice(&[10, 0]);
+    let mut rule = vec![0, 0, body.len() as u8];
+    rule.extend(body);
+    let flow = vec![0, 0b001 << 5, 0x40 | 1, 0x01, 1, five_qi];
+    vec![(0x7a, rule), (0x79, flow)]
+}
+
+/// QoS the UE asks for goes to the PCF (RES_MO_RE): what it grants comes
+/// back in a MODIFICATION COMMAND with the request's PTI, what it does not
+/// in a MODIFICATION REJECT; the UE can delete the rule it got.
+#[tokio::test]
+async fn ue_requested_qos_from_the_pcf() {
+    let core = Core::start_with_pcf(
+        r#"
+        [ue-requests]
+        5qis = [7]
+        "#,
+    )
+    .await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    // 5QI 7: granted.
+    modification_request(&gnb, &mut ue, amf_id, 9, &requested_qos(7)).await;
+    let item = modify_request_item(&mut gnb).await;
+    let command = gsm_in(&mut ue, &item.nas_pdu.unwrap().0);
+    assert_eq!(command.body, GsmBody::ModificationCommand);
+    assert_eq!(command.pti, 9);
+    let rules = command.ies.get(gsm::iei::AUTHORIZED_QOS_RULES).unwrap().to_vec();
+    assert_eq!(rules[3] >> 5, 0b001, "a rule created");
+    let rule_id = rules[0];
+    let flows = command.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).unwrap();
+    assert_eq!(&flows[3..6], &[0x01, 1, 7], "its flow has 5QI 7");
+    until("the rule's PDRs at the UPF", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .any(|r| r.ie(t::CREATE_PDR).is_some())
+    })
+    .await;
+    gnb.send(modify_response(amf_id, 1)).await;
+    gsm_up(
+        &gnb,
+        &mut ue,
+        amf_id,
+        GsmMessage::new(1, 9, GsmBody::ModificationComplete),
+    )
+    .await;
+
+    // 5QI 8 is not for the UE to ask: refused.
+    modification_request(&gnb, &mut ue, amf_id, 10, &requested_qos(8)).await;
+    let answer = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(answer.body, GsmBody::ModificationReject { cause: 31 });
+    assert_eq!(answer.pti, 10);
+
+    // The UE deletes the rule it got.
+    let delete = vec![rule_id, 0, 1, 0b010 << 5];
+    modification_request(&gnb, &mut ue, amf_id, 11, &[(0x7a, delete)]).await;
+    let item = modify_request_item(&mut gnb).await;
+    let command = gsm_in(&mut ue, &item.nas_pdu.unwrap().0);
+    assert_eq!(command.pti, 11);
+    let rules = command.ies.get(gsm::iei::AUTHORIZED_QOS_RULES).unwrap();
+    assert_eq!((rules[0], rules[3] >> 5), (rule_id, 0b010), "the rule deleted");
 }

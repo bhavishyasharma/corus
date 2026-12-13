@@ -99,6 +99,10 @@ impl SmPolicyContextData {
 #[serde(rename_all = "camelCase")]
 struct SmPolicyUpdateContextData {
     #[serde(default)]
+    rep_policy_ctrl_req_triggers: Vec<String>,
+    #[serde(default)]
+    ue_init_res_req: Option<Value>,
+    #[serde(default)]
     subs_sess_ambr: Option<AmbrJson>,
     #[serde(default)]
     subs_def_qos: Option<SubscribedDefaultQos>,
@@ -120,6 +124,9 @@ struct Association {
     binding: Option<String>,
     /// PCC rules from AFs, by application session ID.
     af_rules: BTreeMap<String, Vec<PccDecision>>,
+    /// PCC rules the UE asked for (RES_MO_RE), by ID.
+    ue_rules: BTreeMap<String, PccDecision>,
+    next_ue_rule: u32,
 }
 
 impl Association {
@@ -127,7 +134,8 @@ impl Association {
     fn decide(&self, pcf: &Pcf) -> Value {
         let mut d = policy::session(&pcf.config, &self.request);
         d.pcc.extend(self.af_rules.values().flatten().cloned());
-        decision_json(&d, self.decision.get("suppFeat").is_some())
+        d.pcc.extend(self.ue_rules.values().cloned());
+        decision_json(&d, self.decision.get("suppFeat").is_some(), &pcf.config)
     }
 }
 
@@ -159,7 +167,7 @@ fn arp_json(priority: u8, preempt_cap: bool, preempt_vuln: bool) -> Value {
 
 /// `SmPolicyDecision` (TS 29.512 §5.6.2.4) with one session rule and the
 /// PCC rules.
-fn decision_json(d: &SessionDecision, supp_feat: bool) -> Value {
+fn decision_json(d: &SessionDecision, supp_feat: bool, config: &crate::config::Config) -> Value {
     let mut decision = json!({
         "sessRules": {
             SESSION_RULE: {
@@ -180,7 +188,11 @@ fn decision_json(d: &SessionDecision, supp_feat: bool) -> Value {
             let flows: Vec<Value> = p
                 .flows
                 .iter()
-                .map(|f| json!({ "flowDescription": f, "flowDirection": p.direction.as_str() }))
+                .enumerate()
+                .map(|(i, f)| {
+                    let direction = p.flow_directions.get(i).copied().unwrap_or(p.direction);
+                    json!({ "flowDescription": f, "flowDirection": direction.as_str() })
+                })
                 .collect();
             rules.insert(
                 p.id.clone(),
@@ -208,6 +220,10 @@ fn decision_json(d: &SessionDecision, supp_feat: bool) -> Value {
         }
         decision["pccRules"] = Value::Object(rules);
         decision["qosDecs"] = Value::Object(qos);
+    }
+    // The UE may ask for QoS (TS 29.512).
+    if !config.ue_requests.five_qis.is_empty() {
+        decision["policyCtrlReqTriggers"] = json!(["RES_MO_RE"]);
     }
     // No optional features are supported (TS 29.512 §5.8).
     if supp_feat {
@@ -270,7 +286,7 @@ async fn create(
         }
     }
     let d = policy::session(&pcf.config, &request);
-    let decision = decision_json(&d, data.supp_feat.is_some());
+    let decision = decision_json(&d, data.supp_feat.is_some(), &pcf.config);
     tracing::info!(
         supi = %data.supi,
         psi = data.pdu_session_id,
@@ -298,6 +314,8 @@ async fn create(
             spending,
             binding,
             af_rules: BTreeMap::new(),
+            ue_rules: BTreeMap::new(),
+            next_ue_rule: 1,
         },
     );
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(decision)).into_response())
@@ -332,8 +350,102 @@ async fn update(
             preempt_vuln: q.arp.preempt_vuln.as_deref() == Some("PREEMPTABLE"),
         });
     }
-    a.decision = a.decide(&pcf);
-    Ok(Json(a.decision.clone()))
+    if data.rep_policy_ctrl_req_triggers.iter().any(|t| t == "RES_MO_RE")
+        && let Some(request) = &data.ue_init_res_req
+    {
+        a.ue_requested(&pcf.config.ue_requests, request);
+    }
+    let new = a.decide(&pcf);
+    let old = std::mem::replace(&mut a.decision, new);
+    Ok(Json(removals(&old, a.decision.clone())))
+}
+
+impl Association {
+    /// A UE's request for QoS (`UeInitiatedResourceRequest`, TS 29.512): a
+    /// new PCC rule for its packet filters, if the 5QI is one a UE may ask
+    /// for (and a GBR one within the limit), or a rule it asked for before
+    /// removed. What is not granted changes nothing.
+    fn ue_requested(&mut self, allowed: &crate::config::UeRequestConfig, request: &Value) {
+        let supi = self.context["supi"].as_str().unwrap_or("").to_string();
+        match request["ruleOp"].as_str() {
+            Some("CREATE_PCC_RULE") => {
+                let five_qi = request["reqQos"]["5qi"].as_u64().and_then(|q| u8::try_from(q).ok());
+                let Some(five_qi) = five_qi.filter(|q| allowed.five_qis.contains(q)) else {
+                    tracing::info!(%supi, qos = %request["reqQos"], "UE-requested QoS not authorised");
+                    return;
+                };
+                let mut flows = Vec::new();
+                let mut directions = Vec::new();
+                for f in request["packFiltInfo"].as_array().into_iter().flatten() {
+                    let Some(content) = f["packFiltCont"].as_str() else {
+                        continue;
+                    };
+                    if content.parse::<corus_types::flow::FlowDescription>().is_err() {
+                        tracing::info!(%supi, %content, "UE-requested packet filter not understood");
+                        return;
+                    }
+                    flows.push(content.to_string());
+                    directions.push(
+                        f["flowDirection"]
+                            .as_str()
+                            .and_then(|d| d.parse().ok())
+                            .unwrap_or(corus_types::flow::FlowDirection::Bidirectional),
+                    );
+                }
+                if flows.is_empty() {
+                    return;
+                }
+                let gbr = if corus_types::qos::is_gbr(five_qi) {
+                    let rate = |k: &str| corus_sbi::bitrate::parse(request["reqQos"][k].as_str()?);
+                    let limit = allowed
+                        .max_guaranteed_bitrate
+                        .as_deref()
+                        .and_then(corus_sbi::bitrate::parse)
+                        .unwrap_or(u64::MAX);
+                    match (rate("gbrUl"), rate("gbrDl")) {
+                        (Some(ul), Some(dl)) if ul <= limit && dl <= limit => Some(Ambr {
+                            uplink: ul,
+                            downlink: dl,
+                        }),
+                        _ => {
+                            tracing::info!(%supi, qos = %request["reqQos"], "UE-requested bit rates not authorised");
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let id = format!("ue-{}", self.next_ue_rule);
+                self.next_ue_rule += 1;
+                tracing::info!(%supi, rule = %id, five_qi, "UE-requested QoS authorised");
+                self.ue_rules.insert(
+                    id.clone(),
+                    PccDecision {
+                        id,
+                        precedence: request["precedence"]
+                            .as_u64()
+                            .and_then(|p| u8::try_from(p).ok())
+                            .filter(|p| (1..=254).contains(p))
+                            .unwrap_or(100),
+                        flows,
+                        direction: corus_types::flow::FlowDirection::Bidirectional,
+                        flow_directions: directions,
+                        five_qi,
+                        arp_priority: allowed.arp_priority.unwrap_or(8),
+                        mbr: gbr,
+                        gbr,
+                    },
+                );
+            }
+            Some("DELETE_PCC_RULE") => {
+                let id = request["pccRuleId"].as_str().unwrap_or_default();
+                if self.ue_rules.remove(id).is_some() {
+                    tracing::info!(%supi, rule = %id, "UE-requested PCC rule removed");
+                }
+            }
+            other => tracing::info!(%supi, op = ?other, "UE-requested rule operation not supported"),
+        }
+    }
 }
 
 /// `new`, with the PCC rules and QoS data of `old` it no longer has set to

@@ -127,10 +127,16 @@ Items that need the UPF too name the item in
   the rules in `lastReqRuleData`, QOS_NOTIF from the gNB's GBR
   notifications (with notification control asked of the gNB for `qnc`
   flows), SCNN_CH on an AMF change.
-- [ ] **P2b** RES_MO_RE: UE-requested QoS (requested QoS rules and flow
-  descriptions) to the PCF as `ueInitResReq`, and the UE answered from
-  its decision; today it is rejected (#32). (SE_AMBR_CH and DEF_QOS_CH
-  came with U2.)
+- [x] **P2b** RES_MO_RE: UE-requested QoS (requested QoS rules and flow
+  descriptions) to the PCF as `ueInitResReq`, when the PCF armed the
+  trigger, and the UE answered from its decision: a MODIFICATION COMMAND
+  with the request's PTI, or a REJECT (#31) if nothing was granted; one
+  rule operation per request, creating a rule or deleting one. The PCF
+  grants the 5QIs configured for UE requests (`ue-requests`), a GBR one up
+  to a bit rate limit. (SE_AMBR_CH and DEF_QOS_CH came with U2.)
+- [ ] **P2c** The other requested rule operations (modify: add, replace or
+  delete packet filters, or without them), several operations in one
+  request, and requested QoS flow descriptions alone.
 - [x] **P3** UpdateNotify enforced at the UPF before the answer: 204, or
   200 with a PartialSuccessReport (PCC_RULE_EVENT) and the rule reports.
   What the UE and gNB then refuse goes in an update (P2, M5).

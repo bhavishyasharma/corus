@@ -117,6 +117,10 @@ pub struct SmContext {
     /// An emergency session (TS 23.501 §5.16.4): not by subscription.
     #[serde(default)]
     pub emergency: bool,
+    /// The PTI of the UE's request for QoS the PCF is deciding on: the
+    /// MODIFICATION COMMAND (or REJECT) answers it.
+    #[serde(skip)]
+    pub requested_pti: Option<u8>,
 }
 
 impl SmContext {

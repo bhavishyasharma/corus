@@ -339,6 +339,7 @@ async fn create(
         gpsi: data.gpsi.as_ref().map(|g| g.to_string()),
         ladn_subscription: None,
         emergency,
+        requested_pti: None,
     };
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut granted = None;
@@ -859,12 +860,14 @@ async fn update(
             // UE-requested modification (TS 24.501 §6.4.2, TS 23.502
             // §4.3.3.2): what the UE only reports is accepted with a
             // MODIFICATION COMMAND that changes nothing; QoS it asks for
-            // needs the PCF, which is not asked yet: rejected (#32).
+            // goes to the PCF ([`crate::ue_qos`]), and is answered later.
             GsmBody::ModificationRequest => {
                 let (psi, pti) = (context.pdu_session_id, message.pti);
                 let n1 = if gsm::requests_qos(&message) {
-                    tracing::info!(supi = %context.supi, psi, "UE-requested QoS not supported; modification rejected");
-                    gsm::modification_reject(psi, pti, cause::SERVICE_OPTION_NOT_SUPPORTED)
+                    match smf.ue_requested_qos(&reference, &message) {
+                        Some(reject) => reject,
+                        None => return Ok(StatusCode::NO_CONTENT.into_response()),
+                    }
                 } else {
                     tracing::info!(supi = %context.supi, psi, "UE-requested PDU session modification accepted");
                     gsm::modification_command(psi, pti, None, Vec::new(), Vec::new())
@@ -1198,7 +1201,9 @@ impl Smf {
         ));
         let ambr = ((old.ambr_uplink_kbps, old.ambr_downlink_kbps) != (new.ambr_uplink_kbps, new.ambr_downlink_kbps))
             .then(|| gsm::session_ambr(new.ambr_uplink_kbps, new.ambr_downlink_kbps));
-        let command = gsm::modification_command(c.pdu_session_id, 0, ambr, rules, flows);
+        // An answer to the UE's own request carries its PTI.
+        let pti = c.requested_pti.unwrap_or(0);
+        let command = gsm::modification_command(c.pdu_session_id, pti, ambr, rules, flows);
         let transfer = n2.then(|| {
             n2::modify_request_transfer(
                 u64::from(new.ambr_uplink_kbps) * 1000,
@@ -1219,6 +1224,7 @@ impl Smf {
         self.with_context(reference, |x| {
             x.policy_at_ue = new;
             x.qos_at_ue = c.qos.clone();
+            x.requested_pti = None;
         });
         match self
             .n1n2_transfer(&c, Some(command), transfer.map(|t| (info_type::PDU_RES_MOD_REQ, t)))
@@ -1980,7 +1986,7 @@ impl Smf {
     }
 
     /// Namf_Communication N1N2MessageTransfer (TS 29.518 §5.2.2.3.1).
-    async fn n1n2_transfer(
+    pub(crate) async fn n1n2_transfer(
         &self,
         context: &SmContext,
         n1: Option<Vec<u8>>,
@@ -2219,6 +2225,7 @@ pub(crate) mod tests {
             gpsi: None,
             ladn_subscription: None,
             emergency: false,
+            requested_pti: None,
         }
     }
 
