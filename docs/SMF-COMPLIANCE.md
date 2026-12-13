@@ -176,8 +176,12 @@ Items that need the UPF too name the item in
   a random start), not the SEID's low 32 bits.
 - [ ] **H5** Rating groups and online/offline per PCC rule, from the
   decision's `chgDecs`, and usage monitoring from `umDecs` (US_RE): a URR
-  per rating group on the rules' PDRs. No longer blocked: UPF R3 (URRs
-  measure only their PDRs) is done.
+  per rating group on the rules' PDRs. Design in ADR 0017. Built in steps:
+  - [ ] Rating groups, offline: a URR per charging key, usage to the CHF
+    per rating group (and service).
+  - [ ] Online per rating group: quotas, thresholds, validity and final
+    units per key.
+  - [ ] Usage monitoring (`umDecs`, US_RE).
 - [x] **H6** Charging-condition changes: a new Session-AMBR
   (SESSION_AMBR_CHANGE) or default QoS (QOS_CHANGE) closes the usage so
   far, taken from the UPF (Query URR) before the change.
