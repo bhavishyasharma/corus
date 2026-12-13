@@ -39,6 +39,8 @@ item when it lands, with the commit.
 - [x] **N7** The UPF's F-SEID and Node ID carry the N4 address, not N3's,
   when N4 is bound to the unspecified address (`n4.address`, from
   `EP_N4` in a VNF).
+- [x] **N8** An SMF that restarted keeps its sessions when its Association
+  Setup Request carries PFCP Session Retention Information (for SMF F13).
 
 ## P3: Session correctness
 

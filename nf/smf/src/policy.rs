@@ -57,7 +57,7 @@ pub struct SessionInfo<'a> {
 /// again (`revalidationTime`), which PCC rules to report once allocated
 /// (`lastReqRuleData`), and the PCC rules held back by their condition data
 /// (`conds`).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PolicyControl {
     pub triggers: BTreeSet<String>,
     pub revalidation: Option<DateTime<Utc>>,

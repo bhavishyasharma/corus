@@ -26,12 +26,13 @@ use corus_pfcp::{Ie, Message};
 use crate::n4::{N4, N4Error};
 use crate::qos::{self, SessionQos};
 
-/// One PDU session.
-#[derive(Debug, Clone)]
+/// One PDU session; kept in the UDSF as JSON ([`crate::kept`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SmContext {
     pub supi: String,
     pub pdu_session_id: u8,
     pub dnn: String,
+    #[serde(with = "crate::kept::snssai")]
     pub s_nssai: SNssai,
     pub ue_ipv4: Ipv4Addr,
     /// The AMF serving the UE (its NF instance ID), for N1N2 transfers.
@@ -77,16 +78,20 @@ pub struct SmContext {
     /// again after it was deactivated.
     pub policy: crate::subscription::SessionPolicy,
     /// The traffic the UPF has reported so far.
+    #[serde(with = "crate::kept::volume")]
     pub usage: VolumeMeasurement,
     /// The user plane security policy, for the gNB.
     pub up_security: crate::security::UpSecurity,
-    /// A network command the UE has not answered yet.
+    /// A network command the UE has not answered yet (not kept: after a
+    /// restart the UE is not waited on).
+    #[serde(skip)]
     pub pending: Option<Pending>,
     /// There is no PFCP session to delete: the UPF lost it (it restarted
     /// or failed), or it was released ahead of the context.
     pub pfcp_released: bool,
     /// The usage in the PFCP session's last reports, when it went before
     /// the SM context (for charging when the context goes).
+    #[serde(with = "crate::kept::opt_volume")]
     pub final_usage: Option<VolumeMeasurement>,
     /// The UE's address is free again (released before the context).
     pub address_released: bool,

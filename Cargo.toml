@@ -26,7 +26,7 @@ base64 = "0.22"
 bitvec = "1"
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "http2", "json", "query", "tokio", "tracing"] }
 bytes = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 cmac = "0.7"
 ctr = "0.9"
 clap = { version = "4", features = ["derive"] }

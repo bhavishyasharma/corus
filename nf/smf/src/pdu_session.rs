@@ -376,6 +376,7 @@ async fn create(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(reference.clone(), context.clone());
+    smf.keep(&reference);
     tracing::info!(%supi, psi, ue = %ue_ipv4, upf_teid = established.upf_n3.1, "PDU session created");
     // At the UDM (step 4).
     {
@@ -550,6 +551,7 @@ async fn update(
             {
                 c.gnb_n3 = None;
             }
+            smf.keep(&reference);
             tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "user plane deactivated");
             return Ok(Multipart::new(json!({ "upCnxState": "DEACTIVATED" }), vec![]).into_response());
         }
@@ -590,6 +592,7 @@ async fn update(
                 {
                     c.gnb_n3 = Some(gnb);
                 }
+                smf.keep(&reference);
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "user plane active");
                 // QoS flows the gNB could not set up go (TS 23.502
                 // §4.3.2.2.1); then a policy change made while the user
@@ -954,6 +957,7 @@ impl Smf {
         {
             f(c);
         }
+        self.keep(reference);
     }
 
     /// Move the session's downlink to a gNB tunnel at the end of a
@@ -1622,6 +1626,7 @@ impl Smf {
         else {
             return;
         };
+        self.keep(reference);
         self.n4(context.upf).set_remote_seid(context.local_seid, None);
         let last = if context.pfcp_released {
             Ok(context.final_usage)
@@ -1732,6 +1737,7 @@ impl Smf {
         let Some((context, charging, quota)) = found else {
             return;
         };
+        self.keep(reference);
         let (supi, psi) = (&context.supi, context.pdu_session_id);
         let (trigger, ask) = match why {
             Charged::Exhausted => ("QUOTA_EXHAUSTED", true),
@@ -1832,7 +1838,7 @@ impl Smf {
 
     /// At the end of grant `generation`'s validity time, report and ask
     /// again, unless another grant came meanwhile.
-    fn watch_validity(self: &Arc<Self>, reference: &str, g: crate::charging::Granted, generation: u64) {
+    pub(crate) fn watch_validity(self: &Arc<Self>, reference: &str, g: crate::charging::Granted, generation: u64) {
         let Some(validity) = g.validity else { return };
         let (smf, reference) = (self.clone(), reference.to_string());
         tokio::spawn(async move {
@@ -1864,6 +1870,9 @@ impl Smf {
                 })
                 .collect()
         };
+        for reference in &references {
+            self.keep(reference);
+        }
         tracing::warn!(upf = %self.n4(upf).upf(), sessions = references.len(), "the UPF lost its sessions; releasing them");
         for reference in references {
             let smf = self.clone();
@@ -1955,8 +1964,11 @@ impl Smf {
 
     /// Add a usage report to the session's totals.
     pub fn add_usage(&self, local_seid: u64, usage: &corus_pfcp::ies::VolumeMeasurement) {
-        let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = contexts.values_mut().find(|c| c.local_seid == local_seid) {
+        let reference = {
+            let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((reference, c)) = contexts.iter_mut().find(|(_, c)| c.local_seid == local_seid) else {
+                return;
+            };
             c.usage = session::add(&c.usage, usage);
             tracing::debug!(
                 supi = %c.supi,
@@ -1965,7 +1977,9 @@ impl Smf {
                 downlink_octets = c.usage.downlink_octets,
                 "usage report"
             );
-        }
+            reference.clone()
+        };
+        self.keep(&reference);
     }
 
     /// The gNB has no context for the session's tunnel (GTP-U Error
@@ -2075,10 +2089,10 @@ fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn context(amf: &str) -> SmContext {
+    pub(crate) fn context(amf: &str) -> SmContext {
         let policy = crate::subscription::SessionPolicy::configured(&crate::config::DnnConfig::default());
         SmContext {
             supi: "imsi-001010000000001".into(),

@@ -16,9 +16,10 @@ use corus_types::flow::{FlowDescription, FlowDirection, Local};
 use serde_json::Value;
 
 /// A PCC rule as the SMF applies it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PccRule {
     pub precedence: u8,
+    #[serde(with = "crate::kept::filters")]
     pub filters: Vec<(FlowDescription, FlowDirection)>,
     /// Its QoS data's ID.
     pub qos: String,
@@ -29,7 +30,7 @@ pub struct PccRule {
 /// Allocation and retention priority (TS 29.571 §5.5.4.1, TS 23.501
 /// §5.7.2.2): the priority level, whether the flow may pre-empt others,
 /// and whether others may pre-empt it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Arp {
     pub priority: u8,
     pub may_preempt: bool,
@@ -74,7 +75,7 @@ impl Arp {
 }
 
 /// QoS data (TS 29.512 §5.6.2.8): the QoS of a flow. Bit rates in bit/s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QosData {
     pub five_qi: u8,
     pub arp: Arp,
@@ -88,7 +89,7 @@ pub struct QosData {
 
 /// Which directions of a PCC rule's traffic pass (traffic control data's
 /// `flowStatus`, TS 29.512): gating.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Gate {
     pub uplink: bool,
     pub downlink: bool,
@@ -147,7 +148,7 @@ pub fn qer_id(qfi: u8) -> u32 {
 
 /// A session's PCC rules, QoS data and traffic control data, and what the
 /// SMF bound them to.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionQos {
     rules: BTreeMap<String, PccRule>,
     qos: BTreeMap<String, QosData>,

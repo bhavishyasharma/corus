@@ -68,6 +68,9 @@ pub struct N4 {
     lost: tokio::sync::Notify,
     /// The UPF asked the SMF to release the association (SARR).
     release_asked: std::sync::atomic::AtomicBool,
+    /// Whether the next Association Setup Request asks the UPF to keep the
+    /// SMF's sessions.
+    retain: std::sync::atomic::AtomicBool,
     /// The UPF's SEID of each session, by the SMF's.
     remote_seids: Mutex<HashMap<u64, u64>>,
     reports_tx: mpsc::UnboundedSender<Report>,
@@ -120,6 +123,10 @@ pub enum N4Error {
 pub struct Peer {
     pub n4: SocketAddr,
     pub n3: Option<std::net::Ipv4Addr>,
+    /// Ask the UPF to keep the SMF's sessions it has (PFCP Session
+    /// Retention Information), at the first association: the SMF restarted
+    /// and restored them.
+    pub retain: bool,
 }
 
 /// How the SMF runs N4, besides its socket and the UPF's address.
@@ -160,6 +167,7 @@ impl N4 {
         let peer = Peer {
             n4: upf,
             n3: options.upf_n3,
+            retain: false,
         };
         let mut all = N4::start_all(bind, options.address, options.heartbeat, &[peer]).await?;
         Ok(all.remove(0))
@@ -208,6 +216,7 @@ impl N4 {
                     teids: Mutex::new((1, Default::default())),
                     lost: tokio::sync::Notify::new(),
                     release_asked: std::sync::atomic::AtomicBool::new(false),
+                    retain: std::sync::atomic::AtomicBool::new(peer.retain),
                 })
             })
             .collect();
@@ -281,9 +290,19 @@ impl N4 {
     /// accepts (unless it set one up itself meanwhile).
     async fn associate(&self) {
         while !self.is_associated() {
-            let ies = vec![self.node_id().to_ie(), ies::recovery_time_stamp(self.endpoint.recovery)];
+            let mut ies = vec![self.node_id().to_ie(), ies::recovery_time_stamp(self.endpoint.recovery)];
+            let retain = self.retain.load(Ordering::Relaxed);
+            if retain {
+                // PFCP Session Retention Information (TS 29.244 §7.4.4.1):
+                // keep the sessions this SMF had before it restarted.
+                ies.push(Ie::grouped(t::SESSION_RETENTION_INFORMATION, vec![]));
+            }
             match self.request(m::ASSOCIATION_SETUP_REQUEST, None, ies).await {
                 Ok(response) => {
+                    if retain {
+                        self.retain.store(false, Ordering::Relaxed);
+                        tracing::info!(upf = %self.upf, "the UPF was asked to keep this SMF's sessions");
+                    }
                     tracing::info!(upf = %self.upf, "PFCP association set up");
                     self.upf_restarted(recovery_time_stamp(&response));
                     self.set_up_features(&response);
@@ -370,6 +389,14 @@ impl N4 {
         }
     }
 
+    /// Mark an N3 TEID in use (one of a restored session), so that the SMF
+    /// does not allocate it again.
+    pub fn claim_teid(&self, teid: u32) {
+        if !self.upf_allocates_teids() {
+            self.teids.lock().unwrap_or_else(|e| e.into_inner()).1.insert(teid);
+        }
+    }
+
     /// Free an N3 TEID the SMF allocated (no-op for the UPF's own).
     pub fn release_teid(&self, teid: u32) {
         self.teids.lock().unwrap_or_else(|e| e.into_inner()).1.remove(&teid);
@@ -427,7 +454,7 @@ impl N4 {
     /// Requests from the UPF: heartbeats, and association setup after a UPF restart.
     /// A retransmitted request gets the response the first one got, and is
     /// not acted on again (TS 29.244 §6.4).
-    async fn answer(&self, request: &Message, from: SocketAddr) {
+    async fn answer(self: &Arc<Self>, request: &Message, from: SocketAddr) {
         let sequence = request.header.sequence_number;
         let earlier = {
             let mut answered = self.endpoint.answered.lock().unwrap_or_else(|e| e.into_inner());
@@ -445,12 +472,27 @@ impl N4 {
                     tracing::warn!(upf = %from, "the UPF restarted (its Heartbeat says); its sessions are gone");
                     self.lost.notify_one();
                 }
-                Message::new(
+                let response = Message::new(
                     m::HEARTBEAT_RESPONSE,
                     None,
                     sequence,
                     vec![ies::recovery_time_stamp(self.endpoint.recovery)],
-                )
+                );
+                if self.retain.load(Ordering::Relaxed) {
+                    // This SMF restarted and is to ask the UPF to keep its
+                    // sessions: the UPF learns the new Recovery Time Stamp
+                    // from the Association Setup Request first, not from
+                    // this answer (which would have it drop them).
+                    let n4 = self.clone();
+                    tokio::spawn(async move {
+                        n4.wait_associated(T1).await;
+                        if let Ok(octets) = response.encode() {
+                            let _ = n4.endpoint.socket.send_to(&octets, from).await;
+                        }
+                    });
+                    return;
+                }
+                response
             }
             m::ASSOCIATION_SETUP_REQUEST => {
                 // From a UPF that restarted: its sessions are gone.

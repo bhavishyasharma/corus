@@ -33,7 +33,7 @@ const RATING_GROUP: u64 = 1;
 const RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A PDU session's charging session at the CHF.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Charging {
     pub uri: String,
     /// The next invocation sequence number.
@@ -46,7 +46,7 @@ pub struct Charging {
 }
 
 /// A volume grant (`MultipleUnitInformation`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Granted {
     pub volume: u64,
     /// Ask for more when this much is left (`volumeQuotaThreshold`).
@@ -64,7 +64,7 @@ impl Granted {
 
 /// The quota in force: what was granted, the traffic since, and whether
 /// the threshold was reported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Quota {
     pub granted: Granted,
     pub used: u64,

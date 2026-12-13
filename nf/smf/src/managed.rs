@@ -55,6 +55,8 @@ pub struct VsData {
     pub udm_api_root: Option<String>,
     pub pcf_api_root: Option<String>,
     pub chf_api_root: Option<String>,
+    /// Where SM contexts are kept (else the UDSF the NRF finds).
+    pub udsf_api_root: Option<String>,
     pub usage_report_period: u32,
     /// The UPFs' N3 address, for UPFs that do not allocate F-TEIDs.
     pub upf_n3: Option<Ipv4Addr>,
@@ -69,6 +71,7 @@ impl Default for VsData {
             udm_api_root: None,
             pcf_api_root: None,
             chf_api_root: None,
+            udsf_api_root: None,
             usage_report_period: Config::default().usage_report_period,
             upf_n3: None,
         }
@@ -175,6 +178,7 @@ impl Function for Smf {
             udm_api_root: vs.udm_api_root,
             pcf_api_root: vs.pcf_api_root,
             chf_api_root: vs.chf_api_root,
+            udsf_api_root: vs.udsf_api_root,
             usage_report_period: vs.usage_report_period,
             ..Config::default()
         })

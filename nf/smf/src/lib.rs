@@ -12,6 +12,7 @@
 pub mod charging;
 pub mod config;
 pub mod gsm;
+pub mod kept;
 pub mod managed;
 pub mod n2;
 pub mod n4;
@@ -65,6 +66,9 @@ pub struct Smf {
     pub dnns: Vec<Dnn>,
     /// The UPFs, by index (a session's `upf`).
     pub upfs: Vec<upf::Upf>,
+    /// Where SM contexts are kept, if they are ([`kept`]).
+    udsf: Option<kept::Udsf>,
+    keeper: kept::Keeper,
     client: SbiClient,
     nrf: Option<NrfClient>,
     /// This SMF's NF instance ID.
@@ -218,15 +222,6 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     anyhow::ensure!(!dnns.is_empty(), "configure at least one DNN");
-    anyhow::ensure!(!config.upfs.is_empty(), "configure at least one UPF");
-    let peers: Vec<n4::Peer> = config.upfs.iter().map(|u| n4::Peer { n4: u.n4, n3: u.n3 }).collect();
-    let heartbeat = std::time::Duration::from_secs(config.n4.heartbeat_interval.max(1).into());
-    let upfs = N4::start_all(config.n4.bind, config.n4.address, heartbeat, &peers)
-        .await?
-        .into_iter()
-        .zip(&config.upfs)
-        .map(|(n4, c)| upf::Upf::new(n4, c.clone()))
-        .collect::<anyhow::Result<Vec<_>>>()?;
     let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let nf_instance_id = config
@@ -234,6 +229,43 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         .as_ref()
         .and_then(|n| n.nf_instance_id)
         .unwrap_or_else(uuid::Uuid::new_v4);
+    // SM contexts kept by an earlier run of this SMF instance.
+    let udsf = config
+        .nrf
+        .as_ref()
+        .and_then(|n| n.nf_instance_id)
+        .filter(|_| config.udsf_api_root.is_some() || nrf.is_some())
+        .map(|id| kept::Udsf {
+            client: client.clone(),
+            api_root: config.udsf_api_root.clone(),
+            nrf: nrf.clone(),
+            nf_instance_id: id,
+        });
+    let restored = match &udsf {
+        Some(u) => u.read_all().await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "reading kept SM contexts failed; none restored");
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
+    anyhow::ensure!(!config.upfs.is_empty(), "configure at least one UPF");
+    let peers: Vec<n4::Peer> = config
+        .upfs
+        .iter()
+        .enumerate()
+        .map(|(i, u)| n4::Peer {
+            n4: u.n4,
+            n3: u.n3,
+            retain: restored.iter().any(|(_, c)| c.upf == i && !c.pfcp_released),
+        })
+        .collect();
+    let heartbeat = std::time::Duration::from_secs(config.n4.heartbeat_interval.max(1).into());
+    let upfs = N4::start_all(config.n4.bind, config.n4.address, heartbeat, &peers)
+        .await?
+        .into_iter()
+        .zip(&config.upfs)
+        .map(|(n4, c)| upf::Upf::new(n4, c.clone()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
         let mut profile = nf_profile(nf_instance_id, "SMF", advertised(nrf_config, local), SERVICES);
         profile.smf_info = Some(smf_info(&dnns));
@@ -245,6 +277,8 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         config,
         dnns,
         upfs,
+        udsf,
+        keeper: kept::Keeper::default(),
         client,
         nrf,
         nf_instance_id,
@@ -253,6 +287,8 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         next_command: AtomicU64::new(1),
         next_charging_id: std::sync::atomic::AtomicU32::new(u32::from_be_bytes(seid) | 1),
     });
+    smf.restore(restored);
+    tokio::spawn(smf.clone().write_contexts());
     // Reports from the UPFs: downlink data, usage, and error indications.
     for (index, upf) in smf.upfs.iter().enumerate() {
         let Some(mut reports) = upf.n4.take_reports() else {

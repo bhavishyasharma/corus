@@ -31,6 +31,10 @@ pub struct Config {
     /// discovered through the NRF; without either, sessions are not
     /// charged.
     pub chf_api_root: Option<String>,
+    /// A fixed UDSF apiRoot, where SM contexts are kept to survive a
+    /// restart. If unset, the UDSF is discovered through the NRF. Kept only
+    /// with a configured NF instance ID (`nrf.nf-instance-id`).
+    pub udsf_api_root: Option<String>,
     /// What to do when the CHF cannot be reached or fails (TS 32.290
     /// §5.2.2.2).
     pub charging_failure_handling: FailureHandling,
@@ -56,6 +60,7 @@ impl Default for Config {
             udm_api_root: None,
             pcf_api_root: None,
             chf_api_root: None,
+            udsf_api_root: None,
             charging_failure_handling: FailureHandling::default(),
             usage_report_period: 60,
             t3591: 16,

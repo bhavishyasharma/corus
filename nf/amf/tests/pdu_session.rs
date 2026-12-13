@@ -3406,3 +3406,65 @@ async fn upf_selection() {
     until("the third UPF's session released", || smf.session_count() == 1).await;
     assert_eq!(smf.sessions_on(1), 1);
 }
+
+/// The SMF's SM contexts, as its UDSF Records keep them.
+async fn kept_sm_contexts(core: &Core, nf_instance_id: uuid::Uuid) -> Vec<serde_json::Value> {
+    core.udsf
+        .as_ref()
+        .unwrap()
+        .store
+        .search(
+            &format!("smf-{nf_instance_id}"),
+            "sm-contexts",
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, r)| serde_json::from_slice(&r.blocks.first()?.body).ok())
+        .collect()
+}
+
+/// SM contexts kept in the UDSF survive the SMF (TS 23.527): another SMF
+/// with the same NF instance ID restores them and asks the UPF to keep
+/// their PFCP sessions.
+#[tokio::test]
+async fn sm_contexts_survive_an_smf_restart() {
+    let id = uuid::Uuid::new_v4();
+    let core = Core::start_with_udsf_and(Box::new(move |c: &mut corus_smf::Config| {
+        c.nrf.as_mut().unwrap().nf_instance_id = Some(id);
+    }))
+    .await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+    for _ in 0..250 {
+        if kept_sm_contexts(&core, id).await.iter().any(|c| c["gnb_n3"].is_array()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let kept = kept_sm_contexts(&core, id).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["supi"], SUPI);
+    assert!(kept[0]["gnb_n3"].is_array(), "the user plane is up: {kept:?}");
+
+    // Another SMF instance like it (as after a restart).
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (smf, _serving) = corus_smf::start(l, core.smf_config.clone().unwrap()).await.unwrap();
+    assert!(smf.n4(0).wait_associated(Duration::from_secs(5)).await);
+    assert_eq!(smf.session_count(), 1);
+    let setups = upf.received(m::ASSOCIATION_SETUP_REQUEST);
+    assert!(
+        setups.last().unwrap().ie(t::SESSION_RETENTION_INFORMATION).is_some(),
+        "the UPF is asked to keep the sessions"
+    );
+    assert!(
+        setups[0].ie(t::SESSION_RETENTION_INFORMATION).is_none(),
+        "not at a first start"
+    );
+}

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// How much a protection is wanted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Protection {
     Required,
@@ -61,7 +61,7 @@ const RATE_NULL: u8 = 0x01;
 const RATE_FULL: u8 = 0xff;
 
 /// A session's user plane security.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UpSecurity {
     pub integrity: Protection,
     pub confidentiality: Protection,

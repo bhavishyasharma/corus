@@ -59,6 +59,36 @@ async fn release_and_restart_delete_sessions() {
     assert_eq!(sessions.count(), 0);
 }
 
+/// An SMF that restarted and restored its sessions asks for them to be
+/// kept: PFCP Session Retention Information in its Association Setup
+/// Request.
+#[tokio::test]
+async fn restarted_smf_keeps_its_sessions_when_it_asks() {
+    let (_, sessions, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(100).await;
+    smf.establish(0x10).await;
+    let response = smf
+        .request(
+            m::ASSOCIATION_SETUP_REQUEST,
+            None,
+            vec![
+                SMF.to_ie(),
+                ies::recovery_time_stamp(200),
+                corus_pfcp::Ie::grouped(t::SESSION_RETENTION_INFORMATION, vec![]),
+            ],
+        )
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    assert_eq!(sessions.count(), 1, "kept");
+    // The new recovery time is the SMF's now: Heartbeats with it keep them.
+    let heartbeat = smf
+        .request(m::HEARTBEAT_REQUEST, None, vec![ies::recovery_time_stamp(200)])
+        .await;
+    assert_eq!(heartbeat.message_type(), m::HEARTBEAT_RESPONSE);
+    assert_eq!(sessions.count(), 1);
+}
+
 #[tokio::test]
 async fn heartbeats_find_a_restarted_or_lost_smf() {
     let (_, sessions, addr) = upf(fast()).await;

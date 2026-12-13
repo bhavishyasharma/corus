@@ -253,9 +253,14 @@ impl N4 {
                     ));
                 };
                 // Set up again by an SMF that restarted: its old sessions
-                // are gone (§6.2.6.2.2).
+                // are gone (§6.2.6.2.2), unless it asks for them to be kept
+                // (PFCP Session Retention Information): it restored them.
                 if self.peers.get(&node).is_some_and(|p| p.recovery != recovery) {
-                    self.peer_lost(&node, "restarted");
+                    if request.ie(t::SESSION_RETENTION_INFORMATION).is_some() {
+                        tracing::info!(%from, ?node, "the SMF restarted and asks for its sessions to be kept");
+                    } else {
+                        self.peer_lost(&node, "restarted");
+                    }
                 }
                 tracing::info!(%from, ?node, "PFCP association set up");
                 self.peers.insert(

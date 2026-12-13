@@ -219,5 +219,9 @@ Items that need the UPF too name the item in
   AUTHENTICATION, TS 23.502 §4.3.2.3).
 - [ ] **F11** EPS interworking (SMF+PGW-C) and I-SMF.
 - [ ] **F12** MA PDU sessions (ATSSS) and redundant PDU sessions (UPF F11).
-- [ ] **F13** SM contexts stored outside the process (UDSF), restored after
-  an SMF restart (TS 23.527).
+- [x] **F13** SM contexts kept in the UDSF (a Record per context in the
+  realm `smf-{nfInstanceId}`, written after each change, deleted with the
+  context) and restored when the SMF starts again with the same NF
+  instance ID: addresses, SEIDs, TEIDs and timers taken up, and the UPF
+  asked to keep the PFCP sessions (PFCP Session Retention Information;
+  UPF N8). A command the UE had not answered is not kept.

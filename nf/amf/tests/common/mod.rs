@@ -50,6 +50,8 @@ pub struct Core {
     /// With [`Core::start_with_smf`]: the SMF and the simulated UPF.
     pub smf: Option<Arc<corus_smf::Smf>>,
     pub upf: Option<FakeUpf>,
+    /// The SMF's configuration, to start another like it.
+    pub smf_config: Option<corus_smf::Config>,
     /// With [`Core::start_with_pcf`]: the PCF.
     pub pcf: Option<Arc<corus_pcf::Pcf>>,
     /// The UDR's subscriber store.
@@ -115,6 +117,24 @@ impl Core {
             None,
             true,
             None,
+        )
+        .await
+    }
+
+    /// Like [`Core::start_with_udsf`], with the SMF's configuration changed
+    /// by `tweak`.
+    pub async fn start_with_udsf_and(tweak: SmfTweak) -> Self {
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(tweak),
         )
         .await
     }
@@ -548,7 +568,7 @@ impl Core {
         let (l, _) = listener().await;
         tokio::spawn(corus_amf::serve_sbi(amf.clone(), l, stopper(&mut amf_stops)));
 
-        let (mut smf, mut upf) = (None, None);
+        let (mut smf, mut upf, mut smf_config) = (None, None, None);
         if with_smf {
             let fake = FakeUpf::start().await;
             let mut config = corus_smf::Config {
@@ -567,6 +587,7 @@ impl Core {
             if let Some(tweak) = tweak_smf {
                 tweak(&mut config);
             }
+            smf_config = Some(config.clone());
             let (l, _) = listener().await;
             let (s, serving) = corus_smf::start(l, config).await.unwrap();
             for u in &s.upfs {
@@ -594,6 +615,7 @@ impl Core {
             associations,
             smf,
             upf,
+            smf_config,
             pcf: pcf_state,
             store,
             nssf: nssf_state,
