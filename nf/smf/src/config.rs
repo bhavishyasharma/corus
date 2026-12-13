@@ -38,6 +38,9 @@ pub struct Config {
     /// What to do when the CHF cannot be reached or fails (TS 32.290
     /// §5.2.2.2).
     pub charging_failure_handling: FailureHandling,
+    /// The rating group of traffic that no PCC rule's charging data puts
+    /// under another (ADR 0017).
+    pub default_rating_group: u32,
     /// How often the UPF reports each session's traffic, in seconds; 0 for
     /// only the final report when the session ends.
     pub usage_report_period: u32,
@@ -104,6 +107,7 @@ impl Default for Config {
             udsf_api_root: None,
             charging_failure_handling: FailureHandling::default(),
             usage_report_period: 60,
+            default_rating_group: 1,
             t3591: 16,
             t3592: 16,
             t3590: 16,

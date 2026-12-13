@@ -127,6 +127,10 @@ pub struct SmContext {
     pub final_usage: Option<VolumeMeasurement>,
     /// The UE's address is free again (released before the context).
     pub address_released: bool,
+    /// The PFCP session has the charging URRs of ADR 0017 (URR 2 and up).
+    /// A context kept from before has none, and is released on restore.
+    #[serde(default)]
+    pub charging_urrs: bool,
     /// The UPF of the session, by index in [`crate::Smf::upfs`].
     pub upf: usize,
     /// The subscribed policy (Nudm_SDM), to tell what a change of the
@@ -483,6 +487,9 @@ pub struct Breakout {
     /// The rules' PDRs at the edge.
     #[serde(default)]
     pub pdrs: Vec<u16>,
+    /// The charging URRs at the edge (ADR 0017).
+    #[serde(default)]
+    pub urrs: Vec<u32>,
 }
 
 /// An uplink classifier's FAR out to N6, and its PDR for the rest of the
@@ -523,19 +530,34 @@ impl BreakoutRules<'_> {
 /// - QER 1 with the Session-AMBR and the default QFI, a QER per QoS flow
 ///   (its QFI, MBR and GBR), URR 1 measuring all of it.
 ///
-/// Without rules, the edge is a plain I-UPF again: its URR goes, and the
-/// usage it reports last is returned. Returns the new [`Breakout`] (its
-/// DNAI for the caller to set).
+/// The rules' charging URRs (ADR 0017) are there too, with the same IDs
+/// as at the anchor, the default rating group's on the rest of the
+/// downlink from N6.
+///
+/// Without rules, the edge is a plain I-UPF again: its URRs go. Returns
+/// the new [`Breakout`] (its DNAI for the caller to set), and the usage of
+/// the URRs removed: URR 1's, and the charging URRs'.
 pub async fn set_breakout(
     n4: &N4,
     edge: &Edge,
     old: &Breakout,
     new: &BreakoutRules<'_>,
-) -> Result<(Breakout, Option<VolumeMeasurement>), N4Error> {
+) -> Result<(Breakout, Option<VolumeMeasurement>, Vec<UrrUsage>), N4Error> {
     let rules = new.breaking_out();
+    let mut urrs: Vec<u32> = std::iter::once(qos::DEFAULT_CHARGING_URR)
+        .chain(rules.iter().map(|r| r.charging_urr))
+        .collect();
+    urrs.sort_unstable();
+    urrs.dedup();
+    if rules.is_empty() {
+        urrs.clear();
+    }
     let mut remove = Vec::new();
     for id in &old.pdrs {
         remove.push(Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(*id)]));
+    }
+    for id in old.urrs.iter().filter(|u| !urrs.contains(u)) {
+        remove.push(Ie::grouped(t::REMOVE_URR, vec![ies::urr_id(*id)]));
     }
     for qfi in &old.qfis {
         remove.push(Ie::grouped(t::REMOVE_QER, vec![ies::qer_id(qos::qer_id(*qfi))]));
@@ -547,15 +569,16 @@ pub async fn set_breakout(
         remove.push(Ie::grouped(t::REMOVE_QER, vec![ies::qer_id(1)]));
         remove.push(Ie::grouped(t::REMOVE_URR, vec![ies::urr_id(1)]));
     }
-    let mut last = None;
+    let (mut last, mut charged) = (None, Vec::new());
     if !remove.is_empty() {
         let response = n4
             .request(m::SESSION_MODIFICATION_REQUEST, Some(edge.upf_seid), remove)
             .await?;
         last = usage(&response, t::USAGE_REPORT);
+        charged = by_urr(&response, t::USAGE_REPORT);
     }
     if !is {
-        return Ok((Breakout::default(), last));
+        return Ok((Breakout::default(), last, charged));
     }
     let (ue, dnn) = (new.ue, new.dnn);
     let ue_ip = |destination| {
@@ -566,7 +589,11 @@ pub async fn set_breakout(
         }
         .to_ie()
     };
-    let mut create = Vec::new();
+    let mut create: Vec<Ie> = urrs
+        .iter()
+        .filter(|u| !old.urrs.contains(u))
+        .map(|u| charging_urr(*u, new.usage_period, None, None))
+        .collect();
     let mut pdrs = Vec::new();
     if was {
         create.push(Ie::grouped(
@@ -619,6 +646,7 @@ pub async fn set_breakout(
                 ),
                 ies::far_id(2),
                 ies::urr_id(1),
+                ies::urr_id(qos::DEFAULT_CHARGING_URR),
                 ies::qer_id(1),
             ],
         ));
@@ -651,7 +679,12 @@ pub async fn set_breakout(
                 })
                 .collect()
         };
-        let qers = [ies::urr_id(1), ies::qer_id(1), ies::qer_id(qos::qer_id(rule.qfi))];
+        let qers = [
+            ies::urr_id(1),
+            ies::urr_id(rule.charging_urr),
+            ies::qer_id(1),
+            ies::qer_id(qos::qer_id(rule.qfi)),
+        ];
         let up = filters(false);
         if !up.is_empty() {
             let mut pdi = vec![
@@ -699,8 +732,9 @@ pub async fn set_breakout(
         rules: rules.iter().map(|r| r.id).collect(),
         qfis,
         pdrs,
+        urrs,
     };
-    Ok((breakout, last))
+    Ok((breakout, last, charged))
 }
 
 /// The CHOOSE ID of an edge's N9 F-TEID (its N3 one is [`N3_CHOOSE_ID`]).
@@ -1000,6 +1034,7 @@ pub async fn establish(
             n3_removal(),
             ies::far_id(1),
             ies::urr_id(1),
+            ies::urr_id(qos::DEFAULT_CHARGING_URR),
             ies::qer_id(1),
         ],
     );
@@ -1038,6 +1073,7 @@ pub async fn establish(
                 None => ies::far_id(2),
             },
             ies::urr_id(1),
+            ies::urr_id(qos::DEFAULT_CHARGING_URR),
             ies::qer_id(1),
         ]
         .into_iter()
@@ -1050,16 +1086,12 @@ pub async fn establish(
         }))
         .collect(),
     );
+    // URR 1: the session's total (ADR 0017), and an Ethernet session's MAC
+    // address reports.
     let mut urr = vec![ies::urr_id(1), ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM)];
     let ethernet = pdn_type == ies::pdn_type::ETHERNET;
     let extra_triggers = extra_triggers(pdn_type);
-    urr.extend(quota_ies(
-        usage_period,
-        rules.volume_quota,
-        rules.volume_threshold,
-        false,
-        extra_triggers,
-    ));
+    urr.extend(quota_ies(usage_period, None, None, false, extra_triggers));
     if ethernet && rules.ethernet_inactivity > 0 {
         urr.push(ies::ethernet_inactivity_timer(rules.ethernet_inactivity));
     }
@@ -1067,6 +1099,17 @@ pub async fn establish(
         urr.push(ies::measurement_period(usage_period));
     }
     let urr = Ie::grouped(t::CREATE_URR, urr);
+    // The charging URRs: the default rating group's with the quota, and
+    // one per other key of the PCC rules.
+    let charging_urrs: Vec<Ie> = rules
+        .qos
+        .charging_urrs()
+        .keys()
+        .map(|id| match *id {
+            qos::DEFAULT_CHARGING_URR => charging_urr(*id, usage_period, rules.volume_quota, rules.volume_threshold),
+            other => charging_urr(other, usage_period, None, None),
+        })
+        .collect();
     let uplink_far = Ie::grouped(
         t::CREATE_FAR,
         vec![
@@ -1249,6 +1292,7 @@ pub async fn establish(
                 qer,
             ]
             .into_iter()
+            .chain(charging_urrs)
             .chain(flows)
             .collect(),
         )
@@ -1408,6 +1452,7 @@ fn create_flows(
                 n3_removal(),
                 ies::far_id(rule.uplink_far_id()),
                 ies::urr_id(1),
+                ies::urr_id(rule.charging_urr),
                 ies::qer_id(1),
                 ies::qer_id(qos::qer_id(rule.qfi)),
             ];
@@ -1427,6 +1472,7 @@ fn create_flows(
                 Ie::grouped(t::PDI, pdi),
                 ies::far_id(2),
                 ies::urr_id(1),
+                ies::urr_id(rule.charging_urr),
                 ies::qer_id(1),
                 ies::qer_id(qos::qer_id(rule.qfi)),
             ];
@@ -1579,6 +1625,7 @@ pub async fn add_non_3gpp_access(
             n3_removal(),
             ies::far_id(1),
             ies::urr_id(1),
+            ies::urr_id(qos::DEFAULT_CHARGING_URR),
             ies::qer_id(1),
         ],
     );
@@ -1801,7 +1848,7 @@ pub async fn set_quota(
     quota: Option<u64>,
     threshold: Option<u64>,
 ) -> Result<(), N4Error> {
-    let mut urr = vec![ies::urr_id(1)];
+    let mut urr = vec![ies::urr_id(qos::DEFAULT_CHARGING_URR)];
     urr.extend(quota_ies(period, quota, threshold, true, extra_triggers));
     let update = Ie::grouped(t::UPDATE_URR, urr);
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
@@ -1809,9 +1856,13 @@ pub async fn set_quota(
         .map(drop)
 }
 
-/// URR 1's volume threshold again: the UPF counts it from its last report.
+/// The default rating group's volume threshold again: the UPF counts it
+/// from its last report.
 pub async fn set_threshold(n4: &N4, upf_seid: u64, threshold: u64) -> Result<(), N4Error> {
-    let update = Ie::grouped(t::UPDATE_URR, vec![ies::urr_id(1), volume_threshold(threshold)]);
+    let update = Ie::grouped(
+        t::UPDATE_URR,
+        vec![ies::urr_id(qos::DEFAULT_CHARGING_URR), volume_threshold(threshold)],
+    );
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
         .await
         .map(drop)
@@ -1921,19 +1972,106 @@ pub async fn buffer_downlink(n4: &N4, upf_seid: u64) -> Result<(), N4Error> {
 /// PFCP Session Deletion: the traffic since the last usage report, from
 /// the UPF's final usage reports, if it sent any.
 pub async fn delete(n4: &N4, upf_seid: u64) -> Result<Option<VolumeMeasurement>, N4Error> {
-    let response = n4.request(m::SESSION_DELETION_REQUEST, Some(upf_seid), vec![]).await?;
-    Ok(usage(&response, t::USAGE_REPORT_79))
+    delete_all(n4, upf_seid).await.map(|(total, _)| total)
 }
 
-/// The sum of the Volume Measurements in a message's Usage Reports.
+/// [`delete`], with the charging URRs' last usage too (ADR 0017).
+pub async fn delete_all(n4: &N4, upf_seid: u64) -> Result<(Option<VolumeMeasurement>, Vec<UrrUsage>), N4Error> {
+    let response = n4.request(m::SESSION_DELETION_REQUEST, Some(upf_seid), vec![]).await?;
+    Ok((
+        usage(&response, t::USAGE_REPORT_79),
+        by_urr(&response, t::USAGE_REPORT_79),
+    ))
+}
+
+/// A URR's usage: its ID and Volume Measurement.
+pub type UrrUsage = (u32, VolumeMeasurement);
+
+/// The URR of a Usage Report (1 if it names none).
+fn report_urr(report: &Ie) -> u32 {
+    report
+        .child(t::URR_ID)
+        .and_then(|u| ies::read_uint(u).ok())
+        .map_or(1, |u| u as u32)
+}
+
+/// The session's total in a message's Usage Reports: URR 1's (ADR 0017),
+/// summed if there are several.
 pub fn usage(message: &Message, ie_type: u16) -> Option<VolumeMeasurement> {
     let mut reports = message
         .all(ie_type)
+        .filter(|r| report_urr(r) == 1)
         .filter_map(|r| r.child(t::VOLUME_MEASUREMENT))
         .filter_map(|v| VolumeMeasurement::from_ie(v).ok())
         .peekable();
     reports.peek()?;
     Some(reports.fold(VolumeMeasurement::default(), |sum, v| add(&sum, &v)))
+}
+
+/// The other URRs' usage in a message's Usage Reports (the charging ones,
+/// ADR 0017), by URR.
+pub fn by_urr(message: &Message, ie_type: u16) -> Vec<UrrUsage> {
+    message
+        .all(ie_type)
+        .filter(|r| report_urr(r) != 1)
+        .filter_map(|r| {
+            let v = VolumeMeasurement::from_ie(r.child(t::VOLUME_MEASUREMENT)?).ok()?;
+            Some((report_urr(r), v))
+        })
+        .collect()
+}
+
+/// A charging URR (ADR 0017): volume, reported periodically, with a quota
+/// and threshold if given.
+fn charging_urr(id: u32, period: u32, quota: Option<u64>, threshold: Option<u64>) -> Ie {
+    let mut urr = vec![ies::urr_id(id), ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM)];
+    urr.extend(quota_ies(period, quota, threshold, false, 0));
+    if period > 0 {
+        urr.push(ies::measurement_period(period));
+    }
+    Ie::grouped(t::CREATE_URR, urr)
+}
+
+/// Create charging URRs `ids` (before PDRs name them).
+pub async fn create_charging_urrs(n4: &N4, upf_seid: u64, ids: &[u32], period: u32) -> Result<(), N4Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let create = ids.iter().map(|id| charging_urr(*id, period, None, None)).collect();
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), create)
+        .await
+        .map(drop)
+}
+
+/// Remove URRs `ids` (once no PDR names them): their last usage.
+pub async fn remove_urrs(n4: &N4, upf_seid: u64, ids: &[u32]) -> Result<Vec<UrrUsage>, N4Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let remove = ids
+        .iter()
+        .map(|id| Ie::grouped(t::REMOVE_URR, vec![ies::urr_id(*id)]))
+        .collect();
+    let response = n4
+        .request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), remove)
+        .await?;
+    Ok(by_urr(&response, t::USAGE_REPORT))
+}
+
+/// The usage since their last reports of URR 1 and charging URRs `ids`,
+/// now (Query URR): the total, and the charging URRs'.
+pub async fn query_all(n4: &N4, upf_seid: u64, ids: &[u32]) -> Result<(VolumeMeasurement, Vec<UrrUsage>), N4Error> {
+    let query = std::iter::once(1)
+        .chain(ids.iter().copied())
+        .map(|id| Ie::grouped(t::QUERY_URR, vec![ies::urr_id(id)]))
+        .collect();
+    let response = n4
+        .request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), query)
+        .await?;
+    Ok((
+        usage(&response, t::USAGE_REPORT).unwrap_or_default(),
+        by_urr(&response, t::USAGE_REPORT),
+    ))
 }
 
 pub fn add(a: &VolumeMeasurement, b: &VolumeMeasurement) -> VolumeMeasurement {

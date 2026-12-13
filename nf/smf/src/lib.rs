@@ -494,9 +494,13 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                     n4::Report::DownlinkData(seid) => {
                         tokio::spawn(async move { smf.downlink_data(seid).await });
                     }
-                    n4::Report::Usage(seid, usage, triggers) => {
-                        smf.add_usage(seid, &usage);
-                        tokio::spawn(smf.usage_charged(seid, usage, triggers));
+                    n4::Report::Usage(seid, total, charged, triggers) => {
+                        if let Some(total) = total {
+                            smf.add_usage(seid, &total);
+                        }
+                        if !charged.is_empty() {
+                            tokio::spawn(smf.usage_charged(seid, charged, triggers));
+                        }
                     }
                     n4::Report::UpfLost => {
                         tokio::spawn(smf.upf_lost(index));

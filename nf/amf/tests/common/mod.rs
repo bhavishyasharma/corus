@@ -1051,7 +1051,8 @@ impl FakeUpf {
         self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
     }
 
-    /// Report the last session's usage to the SMF (Usage Report, URR 1),
+    /// Report the last session's usage to the SMF (Usage Reports, URRs 1
+    /// and 2),
     /// as for a volume quota used up (VOLQU) or periodically.
     pub async fn report_usage(&self, uplink: u64, downlink: u64, quota_used_up: bool) {
         let trigger = if quota_used_up {
@@ -1062,33 +1063,44 @@ impl FakeUpf {
         self.report_usage_for(uplink, downlink, trigger).await;
     }
 
-    /// Report the last session's usage with `trigger` (as VOLTH).
+    /// Report the last session's usage with `trigger` (as VOLTH): all of
+    /// it the default rating group's, so URR 1 (the total) and URR 2 (ADR
+    /// 0017) report the same.
     pub async fn report_usage_for(&self, uplink: u64, downlink: u64, trigger: u32) {
+        self.report_urrs(&[(1, uplink, downlink), (2, uplink, downlink)], trigger)
+            .await;
+    }
+
+    /// Report the last session's usage per URR: `(URR ID, uplink octets,
+    /// downlink octets)`, with `trigger`.
+    pub async fn report_urrs(&self, urrs: &[(u32, u64, u64)], trigger: u32) {
         use corus_pfcp::types::{ie as t, message as m};
         use corus_pfcp::{Ie, Message, ies};
         let (smf, seid) = self.last_session.lock().unwrap().expect("a session");
+        let reports = urrs.iter().map(|&(id, uplink, downlink)| {
+            Ie::grouped(
+                t::USAGE_REPORT_80,
+                vec![
+                    ies::urr_id(id),
+                    ies::ur_seqn(0),
+                    ies::usage_report_trigger(trigger),
+                    ies::VolumeMeasurement {
+                        uplink_octets: uplink,
+                        downlink_octets: downlink,
+                        uplink_packets: 1,
+                        downlink_packets: 1,
+                    }
+                    .to_ie(),
+                ],
+            )
+        });
         let request = Message::new(
             m::SESSION_REPORT_REQUEST,
             Some(seid),
             self.next_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            vec![
-                Ie::new(t::REPORT_TYPE, vec![0x02]),
-                Ie::grouped(
-                    t::USAGE_REPORT_80,
-                    vec![
-                        ies::urr_id(1),
-                        ies::ur_seqn(0),
-                        ies::usage_report_trigger(trigger),
-                        ies::VolumeMeasurement {
-                            uplink_octets: uplink,
-                            downlink_octets: downlink,
-                            uplink_packets: 1,
-                            downlink_packets: 1,
-                        }
-                        .to_ie(),
-                    ],
-                ),
-            ],
+            std::iter::once(Ie::new(t::REPORT_TYPE, vec![0x02]))
+                .chain(reports)
+                .collect(),
         );
         self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
     }

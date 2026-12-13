@@ -11,6 +11,10 @@
 //! quota is used up (the UPF stops forwarding and reports VOLQU), it asks
 //! for more. A CHF that refuses at the start keeps the session from being
 //! established; one that grants nothing more, or aborts, has it released.
+//! Usage is reported per rating group (ADR 0017): the default rating
+//! group's for traffic no PCC rule's charging data puts under another, and
+//! per service where the charging data asks for it. Until quotas per
+//! rating group, the quota is the default rating group's.
 //! Offline charging (the CHF grants no quota): usage is reported, and
 //! changes of the charging conditions (Session-AMBR, default QoS) close
 //! the usage so far. Without a CHF, sessions are not charged. If the CHF
@@ -22,12 +26,18 @@ use serde_json::{Value, json};
 
 use crate::Smf;
 use crate::config::FailureHandling;
+use crate::qos::ChargingKey;
 use crate::session::SmContext;
 
 const BASE_PATH: &str = "/nchf-convergedcharging/v3";
 
-/// The rating group of all of a session's traffic.
-const RATING_GROUP: u64 = 1;
+/// Usage of a charging key (ADR 0017).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Used {
+    pub key: ChargingKey,
+    #[serde(with = "crate::kept::volume")]
+    pub usage: VolumeMeasurement,
+}
 
 /// How long before a request to the CHF is sent again (RETRY_AND_TERMINATE).
 const RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -43,6 +53,10 @@ pub struct Charging {
     /// The volume quota granted last, and the traffic since; none for
     /// offline charging.
     pub quota: Option<Quota>,
+    /// Usage not reported yet: of charging URRs removed, or at an uplink
+    /// classifier that went (ADR 0017). It goes with the next request.
+    #[serde(default)]
+    pub unreported: Vec<Used>,
 }
 
 /// A volume grant (`MultipleUnitInformation`).
@@ -103,12 +117,13 @@ pub enum Opened {
     Refused,
 }
 
-fn grant(response: &Value) -> Grant {
+/// The grant for rating group `rating_group` in a response.
+fn grant(response: &Value, rating_group: u32) -> Grant {
     let unit = response["multipleUnitInformation"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|u| u["ratingGroup"].as_u64() == Some(RATING_GROUP));
+        .find(|u| u["ratingGroup"].as_u64() == Some(u64::from(rating_group)));
     let Some(unit) = unit else { return Grant::Unlimited };
     if let Some(volume) = unit["grantedUnit"]["totalVolume"].as_u64() {
         return Grant::Volume(Granted {
@@ -139,7 +154,8 @@ fn refused(e: &ClientError) -> bool {
 struct Request<'a> {
     charging_id: u32,
     sequence: u64,
-    used: Option<(&'a VolumeMeasurement, &'a str)>,
+    /// Usage per key, and the trigger.
+    used: Option<(&'a [Used], &'a str)>,
     ask: bool,
     notify_uri: Option<&'a str>,
 }
@@ -147,20 +163,55 @@ struct Request<'a> {
 /// A `ChargingDataRequest` for `context`.
 fn request(smf: &Smf, context: &SmContext, r: Request<'_>) -> Value {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut unit = json!({ "ratingGroup": RATING_GROUP });
-    if r.ask {
-        unit["requestedUnit"] = json!({});
+    // One entry per rating group, the default one first and always; per
+    // service within it where reported so.
+    let default = smf.config.default_rating_group;
+    let mut groups: std::collections::BTreeMap<
+        (bool, u32),
+        std::collections::BTreeMap<Option<u32>, VolumeMeasurement>,
+    > = std::collections::BTreeMap::new();
+    groups.entry((false, default)).or_default();
+    for u in r.used.map(|(u, _)| u).unwrap_or_default() {
+        let group = groups
+            .entry((u.key.rating_group != default, u.key.rating_group))
+            .or_default();
+        let sum = group.entry(u.key.service_id).or_default();
+        *sum = crate::session::add(sum, &u.usage);
     }
-    if let Some((u, trigger)) = r.used {
-        unit["usedUnitContainer"] = json!([{
-            "localSequenceNumber": r.sequence,
-            "triggers": [{ "triggerType": trigger, "triggerCategory": "IMMEDIATE_REPORT" }],
-            "triggerTimestamp": now,
-            "uplinkVolume": u.uplink_octets,
-            "downlinkVolume": u.downlink_octets,
-            "totalVolume": u.uplink_octets + u.downlink_octets,
-        }]);
-    }
+    let units: Vec<Value> = groups
+        .into_iter()
+        .map(|((_, rating_group), services)| {
+            let mut unit = json!({ "ratingGroup": rating_group });
+            if r.ask && rating_group == default {
+                unit["requestedUnit"] = json!({});
+            }
+            if let Some((_, trigger)) = r.used {
+                let mut services: Vec<(Option<u32>, VolumeMeasurement)> = services.into_iter().collect();
+                if services.is_empty() {
+                    services.push((None, VolumeMeasurement::default()));
+                }
+                let containers: Vec<Value> = services
+                    .into_iter()
+                    .map(|(service, u)| {
+                        let mut c = json!({
+                            "localSequenceNumber": r.sequence,
+                            "triggers": [{ "triggerType": trigger, "triggerCategory": "IMMEDIATE_REPORT" }],
+                            "triggerTimestamp": now,
+                            "uplinkVolume": u.uplink_octets,
+                            "downlinkVolume": u.downlink_octets,
+                            "totalVolume": u.uplink_octets + u.downlink_octets,
+                        });
+                        if let Some(s) = service {
+                            c["serviceId"] = json!(s);
+                        }
+                        c
+                    })
+                    .collect();
+                unit["usedUnitContainer"] = json!(containers);
+            }
+            unit
+        })
+        .collect();
     let mut slice = json!({ "sst": context.s_nssai.sst });
     if let Some(sd) = context.s_nssai.sd {
         slice["sd"] = json!(hex::encode(sd));
@@ -174,7 +225,7 @@ fn request(smf: &Smf, context: &SmContext, r: Request<'_>) -> Value {
         "invocationTimeStamp": now,
         "invocationSequenceNumber": r.sequence,
         "chargingId": r.charging_id,
-        "multipleUnitUsage": [unit],
+        "multipleUnitUsage": units,
         "pDUSessionChargingInformation": {
             "chargingId": r.charging_id,
             "pduSessionInformation": {
@@ -267,13 +318,14 @@ impl Smf {
                     tracing::warn!(supi = %context.supi, "charging session without a Location");
                     return self.failed_open();
                 };
-                let g = grant(&response.body.unwrap_or_default());
+                let g = grant(&response.body.unwrap_or_default(), self.config.default_rating_group);
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, charging_id = id, grant = ?g, "charging session opened");
                 let charging = Charging {
                     uri,
                     sequence: 1,
                     id,
                     quota: None,
+                    unreported: Vec::new(),
                 };
                 Opened::Charged(charging, g)
             }
@@ -302,7 +354,7 @@ impl Smf {
         &self,
         context: &SmContext,
         charging: &Charging,
-        usage: &VolumeMeasurement,
+        usage: &[Used],
         trigger: &str,
         ask: bool,
     ) -> Option<Grant> {
@@ -318,7 +370,7 @@ impl Smf {
             },
         );
         match self.post_chf(&format!("{}/update", charging.uri), &body).await {
-            Ok(response) => ask.then(|| grant(&response.body.unwrap_or_default())),
+            Ok(response) => ask.then(|| grant(&response.body.unwrap_or_default(), self.config.default_rating_group)),
             Err(e) if refused(&e) => {
                 tracing::warn!(supi = %context.supi, error = %e, "the CHF refused");
                 Some(Grant::Terminate)
@@ -335,7 +387,7 @@ impl Smf {
     }
 
     /// Close the charging session with the last usage.
-    pub(crate) async fn close_charging(&self, context: &SmContext, charging: &Charging, usage: &VolumeMeasurement) {
+    pub(crate) async fn close_charging(&self, context: &SmContext, charging: &Charging, usage: &[Used]) {
         let body = request(
             self,
             context,
@@ -374,10 +426,14 @@ fn pdu_address(context: &crate::session::SmContext) -> serde_json::Value {
 mod tests {
     use super::*;
 
+    fn grant_1(v: &Value) -> Grant {
+        grant(v, 1)
+    }
+
     #[test]
     fn grants() {
         assert_eq!(
-            grant(&json!({ "multipleUnitInformation": [{ "ratingGroup": 1, "grantedUnit": { "totalVolume": 5 } }] })),
+            grant_1(&json!({ "multipleUnitInformation": [{ "ratingGroup": 1, "grantedUnit": { "totalVolume": 5 } }] })),
             Grant::Volume(Granted {
                 volume: 5,
                 threshold: None,
@@ -385,7 +441,7 @@ mod tests {
             })
         );
         assert_eq!(
-            grant(&json!({ "multipleUnitInformation": [{
+            grant_1(&json!({ "multipleUnitInformation": [{
                 "ratingGroup": 1, "grantedUnit": { "totalVolume": 100 },
                 "volumeQuotaThreshold": 20, "validityTime": 60,
             }] })),
@@ -396,16 +452,16 @@ mod tests {
             })
         );
         assert_eq!(
-            grant(&json!({ "multipleUnitInformation": [{ "ratingGroup": 1, "resultCode": "QUOTA_LIMIT_REACHED" }] })),
+            grant_1(&json!({ "multipleUnitInformation": [{ "ratingGroup": 1, "resultCode": "QUOTA_LIMIT_REACHED" }] })),
             Grant::Terminate
         );
         assert_eq!(
-            grant(
+            grant_1(
                 &json!({ "multipleUnitInformation": [{ "ratingGroup": 1, "resultCode": "QUOTA_MANAGEMENT_NOT_APPLICABLE" }] })
             ),
             Grant::Unlimited
         );
-        assert_eq!(grant(&json!({})), Grant::Unlimited);
+        assert_eq!(grant_1(&json!({})), Grant::Unlimited);
     }
 
     #[test]

@@ -99,7 +99,8 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// The volume quotas the SMF gave the UPF, in order.
+/// The volume quotas the SMF gave the UPF (on URR 2, the default rating
+/// group's, ADR 0017), in order.
 fn quotas(upf: &FakeUpf) -> Vec<u64> {
     let read = |urr: &corus_pfcp::Ie| {
         urr.child(t::VOLUME_QUOTA)
@@ -108,12 +109,12 @@ fn quotas(upf: &FakeUpf) -> Vec<u64> {
     let established = upf
         .received(m::SESSION_ESTABLISHMENT_REQUEST)
         .iter()
-        .filter_map(|r| r.ie(t::CREATE_URR).and_then(read))
+        .flat_map(|r| r.all(t::CREATE_URR).filter_map(read).collect::<Vec<_>>())
         .collect::<Vec<_>>();
     let updated = upf
         .received(m::SESSION_MODIFICATION_REQUEST)
         .iter()
-        .filter_map(|r| r.ie(t::UPDATE_URR).and_then(read))
+        .flat_map(|r| r.all(t::UPDATE_URR).filter_map(read).collect::<Vec<_>>())
         .collect::<Vec<_>>();
     established.into_iter().chain(updated).collect()
 }

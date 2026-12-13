@@ -49,6 +49,53 @@ pub struct PccRule {
     pub qos: String,
     /// Its traffic control data's ID, if it has one.
     pub tc: Option<String>,
+    /// Its charging data's ID, if it has one (else the default rating
+    /// group, ADR 0017).
+    #[serde(default)]
+    pub chg: Option<String>,
+}
+
+/// What usage is reported to the CHF under (ADR 0017): a rating group, and
+/// a service when the charging data asks for reports per service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ChargingKey {
+    pub rating_group: u32,
+    pub service_id: Option<u32>,
+}
+
+/// Charging data (TS 29.512 `ChargingData`): its key, and whether it is
+/// charged online (with quotas) or offline.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChargingData {
+    pub key: ChargingKey,
+    pub online: bool,
+    pub offline: bool,
+}
+
+/// The URR of the default rating group (URR 1 is the session's total).
+pub const DEFAULT_CHARGING_URR: u32 = 2;
+
+/// Charging data, or why it cannot be used.
+fn charging_data(v: &Value) -> Result<ChargingData, String> {
+    let rating_group = v["ratingGroup"]
+        .as_u64()
+        .and_then(|r| u32::try_from(r).ok())
+        .ok_or("no ratingGroup")?;
+    let service_id = (v["reportingLevel"] == "SER_ID_LEVEL")
+        .then(|| v["serviceId"].as_u64().and_then(|s| u32::try_from(s).ok()))
+        .flatten();
+    if let Some(m) = v["meteringMethod"].as_str().filter(|m| *m != "VOLUME") {
+        tracing::debug!(metering = m, "charged by volume: time-based metering waits for H6b");
+    }
+    let online = v["online"].as_bool().unwrap_or(false);
+    Ok(ChargingData {
+        key: ChargingKey {
+            rating_group,
+            service_id,
+        },
+        online,
+        offline: v["offline"].as_bool().unwrap_or(!online),
+    })
 }
 
 /// Allocation and retention priority (TS 29.571 §5.5.4.1, TS 23.501
@@ -160,6 +207,8 @@ pub struct Rule {
     /// §5.6.2.10), most preferred first: local breakout at an uplink
     /// classifier (ADR 0016).
     pub dnais: Vec<String>,
+    /// The URR its usage is charged under (ADR 0017).
+    pub charging_urr: u32,
 }
 
 /// Traffic control data (TS 29.512 §5.6.2.10), as far as the UPF's
@@ -257,6 +306,16 @@ pub struct SessionQos {
     traffic: BTreeMap<String, TrafficControl>,
     qfis: BTreeMap<String, u8>,
     rule_ids: BTreeMap<String, u8>,
+    /// Charging data, by ID (ADR 0017).
+    #[serde(default)]
+    charging: BTreeMap<String, ChargingData>,
+    /// The charging URRs and their keys, the default rating group's
+    /// ([`DEFAULT_CHARGING_URR`]) among them.
+    #[serde(default)]
+    charging_urrs: BTreeMap<u32, ChargingKey>,
+    /// The default rating group (else 1).
+    #[serde(default)]
+    default_rating_group: Option<u32>,
 }
 
 /// What changed in a session's QoS flows and rules.
@@ -408,6 +467,7 @@ fn pcc_rule(v: &Value, ethernet: bool) -> Result<PccRule, (&'static str, String)
         filters,
         qos,
         tc: v["refTcData"][0].as_str().map(str::to_string),
+        chg: v["refChgData"][0].as_str().map(str::to_string),
     })
 }
 
@@ -554,6 +614,22 @@ impl SessionQos {
                 }
             }
         }
+        let mut bad_chg = std::collections::BTreeMap::new();
+        for (id, v) in decision["chgDecs"].as_object().into_iter().flatten() {
+            if v.is_null() {
+                self.charging.remove(id);
+                continue;
+            }
+            match charging_data(v) {
+                Ok(c) => {
+                    self.charging.insert(id.clone(), c);
+                }
+                Err(e) => {
+                    self.charging.remove(id);
+                    bad_chg.insert(id.clone(), e);
+                }
+            }
+        }
         for (id, v) in decision["pccRules"].as_object().into_iter().flatten() {
             if v.is_null() {
                 self.rules.remove(id);
@@ -579,7 +655,7 @@ impl SessionQos {
         }
         // A rule without its QoS data (or traffic control data) cannot be
         // enforced.
-        let (qos, traffic) = (&self.qos, &self.traffic);
+        let (qos, traffic, charging) = (&self.qos, &self.traffic, &self.charging);
         self.rules.retain(|id, r| {
             let failure = if let Some(e) = bad_qos.get(&r.qos) {
                 Some(("UNSUCC_QOS_VAL", e.clone()))
@@ -596,6 +672,16 @@ impl SessionQos {
             } else {
                 None
             };
+            let failure = failure.or_else(|| {
+                let chg = r.chg.as_ref()?;
+                if let Some(e) = bad_chg.get(chg) {
+                    Some(("RA_GR_ERR", e.clone()))
+                } else if !charging.contains_key(chg) {
+                    Some(("UNKNOWN_REF_ID", format!("no charging data {chg}")))
+                } else {
+                    None
+                }
+            });
             let ok = failure.is_none();
             if let Some((code, reason)) = failure {
                 failed.push(Failure {
@@ -646,10 +732,63 @@ impl SessionQos {
             });
         }
         self.rules.retain(|id, _| bound.contains_key(id));
+        self.bind_charging();
         for f in &failed {
             tracing::warn!(pcc_rule = %f.rule, code = f.code, reason = %f.reason, "PCC rule not enforced");
         }
         (before.diff(self), failed)
+    }
+
+    /// Set the default rating group (ADR 0017).
+    pub fn set_default_rating_group(&mut self, rating_group: u32) {
+        self.default_rating_group = Some(rating_group);
+        self.bind_charging();
+    }
+
+    fn default_key(&self) -> ChargingKey {
+        ChargingKey {
+            rating_group: self.default_rating_group.unwrap_or(1),
+            service_id: None,
+        }
+    }
+
+    /// The key a PCC rule is charged under.
+    fn charging_key_of(&self, rule: &PccRule) -> ChargingKey {
+        rule.chg
+            .as_ref()
+            .and_then(|c| self.charging.get(c))
+            .map_or_else(|| self.default_key(), |c| c.key)
+    }
+
+    /// Give each charging key in use a URR (the default rating group's is
+    /// [`DEFAULT_CHARGING_URR`]); free those of keys no longer used.
+    fn bind_charging(&mut self) {
+        let default = self.default_key();
+        let used: std::collections::BTreeSet<ChargingKey> = std::iter::once(default)
+            .chain(self.rules.values().map(|r| self.charging_key_of(r)))
+            .collect();
+        self.charging_urrs
+            .retain(|id, k| used.contains(k) && (*id == DEFAULT_CHARGING_URR) == (*k == default));
+        self.charging_urrs.insert(DEFAULT_CHARGING_URR, default);
+        for key in used {
+            if !self.charging_urrs.values().any(|k| *k == key) {
+                let id = (3..).find(|i| !self.charging_urrs.contains_key(i)).expect("free");
+                self.charging_urrs.insert(id, key);
+            }
+        }
+    }
+
+    /// The charging URRs and their keys (ADR 0017), the default rating
+    /// group's among them.
+    pub fn charging_urrs(&self) -> BTreeMap<u32, ChargingKey> {
+        let mut urrs = self.charging_urrs.clone();
+        urrs.entry(DEFAULT_CHARGING_URR).or_insert_with(|| self.default_key());
+        urrs
+    }
+
+    /// Whether `key` is charged online.
+    pub fn online(&self, key: &ChargingKey) -> bool {
+        self.charging.values().any(|c| c.key == *key && c.online)
     }
 
     /// The IDs of the PCC rules enforced.
@@ -794,6 +933,13 @@ impl SessionQos {
                         .traffic_control_of(r)
                         .map(|tc| tc.dnais.clone())
                         .unwrap_or_default(),
+                    charging_urr: {
+                        let key = self.charging_key_of(r);
+                        self.charging_urrs
+                            .iter()
+                            .find(|(_, k)| **k == key)
+                            .map_or(DEFAULT_CHARGING_URR, |(id, _)| *id)
+                    },
                 })
             })
             .collect();

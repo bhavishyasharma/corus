@@ -3071,7 +3071,11 @@ async fn quota_threshold_and_validity_time() {
     active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
 
     let establishment = &upf.received(m::SESSION_ESTABLISHMENT_REQUEST)[0];
-    let urr = establishment.ie(t::CREATE_URR).unwrap();
+    // The quota is the default rating group's, on URR 2 (ADR 0017).
+    let urr = establishment
+        .all(t::CREATE_URR)
+        .find(|u| u.child(t::URR_ID) == Some(&corus_pfcp::ies::urr_id(2)))
+        .unwrap();
     assert_eq!(urr_threshold(urr), Some(8_000), "the quota less its threshold");
     assert_ne!(urr_triggers(urr) & corus_pfcp::ies::report_trigger::VOLTH, 0);
     let create = chf.request_where(|op, _| op == "create").await;
@@ -4898,10 +4902,11 @@ async fn uplink_classifier_for_a_dnai() {
     assert_eq!(pdrs.iter().filter(|p| far_of(p) == Some(2)).count(), 2);
     let uplink = pdrs.iter().find(|p| far_of(p) != Some(2)).unwrap();
     assert!(uplink.child(t::PDI).unwrap().child(t::SDF_FILTER).is_some());
-    // Usage and QoS there: URR 1 on every PDR; QER 1 (the Session-AMBR,
+    // Usage and QoS there: URR 1 (the total) and URR 2 (the default
+    // rating group's, ADR 0017) on every PDR; QER 1 (the Session-AMBR,
     // the default QFI) and the voice flow's QER (its QFI and bit rates).
     for p in &pdrs {
-        assert_eq!(ids(p, t::URR_ID), vec![1]);
+        assert_eq!(ids(p, t::URR_ID), vec![1, 2]);
         assert!(ids(p, t::QER_ID).contains(&1));
     }
     assert_eq!(ids(uplink, t::QER_ID).len(), 2, "the session's and the flow's");
@@ -5010,4 +5015,81 @@ async fn unreachable_dnai_is_reported() {
     let reported = pcf.update_where(|u| u["ruleReports"].is_array()).await;
     assert_eq!(reported["ruleReports"][0]["pccRuleIds"], json!(["voice"]));
     assert_eq!(reported["ruleReports"][0]["failureCode"], "DNAI_STEERING_ERROR");
+}
+
+/// Rating groups (ADR 0017): the voice rule's charging data puts it under
+/// rating group 10, reported per service. Its PDRs get a charging URR of
+/// their own (URR 3), the rest of the traffic the default rating group's
+/// (URR 2), and the CHF hears the usage per rating group, the voice
+/// rule's with its service. The rule gone, so is its URR.
+#[tokio::test]
+async fn usage_per_rating_group() {
+    use serde_json::json;
+    let mut decision = voice_decision();
+    decision["pccRules"]["voice"]["refChgData"] = json!(["chg-voice"]);
+    decision["chgDecs"] = json!({ "chg-voice": {
+        "chgId": "chg-voice", "ratingGroup": 10, "serviceId": 7,
+        "reportingLevel": "SER_ID_LEVEL", "offline": true,
+    } });
+    let pcf = FakePcf::start(decision).await;
+    let chf = FakeChf::start(
+        Some(volume_grant(1_000_000, None, None)),
+        Some(volume_grant(1_000_000, None, None)),
+    )
+    .await;
+    let core = Core::start_with_fake_chf(&chf, Some(&pcf), FailureHandling::Continue).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let establishment = &upf.received(m::SESSION_ESTABLISHMENT_REQUEST)[0];
+    let ids = |p: &corus_pfcp::Ie| -> Vec<u64> {
+        p.all(t::URR_ID)
+            .filter_map(|i| corus_pfcp::ies::read_uint(i).ok())
+            .collect()
+    };
+    let urrs: Vec<u64> = establishment.all(t::CREATE_URR).flat_map(&ids).collect();
+    assert_eq!(
+        urrs,
+        [1, 2, 3],
+        "the total, the default rating group's, the voice rule's"
+    );
+    for pdr in establishment.all(t::CREATE_PDR) {
+        let filtered = pdr.child(t::PDI).and_then(|p| p.child(t::SDF_FILTER)).is_some();
+        assert_eq!(ids(pdr), if filtered { [1, 3] } else { [1, 2] });
+    }
+
+    // A report: the default rating group's, and the voice rule's.
+    upf.report_urrs(
+        &[(1, 1_500, 3_500), (2, 1_000, 2_000), (3, 500, 1_500)],
+        corus_pfcp::ies::report_trigger::PERIO,
+    )
+    .await;
+    let update = chf.update_for("TIME_LIMIT").await;
+    let units = update["multipleUnitUsage"].as_array().unwrap();
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0]["ratingGroup"], 1);
+    assert_eq!(units[0]["usedUnitContainer"][0]["totalVolume"], 3_000);
+    assert!(units[0]["usedUnitContainer"][0].get("serviceId").is_none());
+    assert_eq!(units[1]["ratingGroup"], 10);
+    let voice = &units[1]["usedUnitContainer"][0];
+    assert_eq!(voice["serviceId"], 7);
+    assert_eq!(
+        (voice["uplinkVolume"].as_u64(), voice["downlinkVolume"].as_u64()),
+        (Some(500), Some(1_500))
+    );
+
+    // The rule gone: its URR too.
+    let (status, _) = pcf.update_notify(json!({ "pccRules": { "voice": null } })).await;
+    assert_eq!(status, 204);
+    until("URR 3 removed", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|r| {
+            r.all(t::REMOVE_URR)
+                .any(|u| u.child(t::URR_ID) == Some(&corus_pfcp::ies::urr_id(3)))
+        })
+    })
+    .await;
 }

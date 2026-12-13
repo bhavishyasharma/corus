@@ -365,6 +365,16 @@ impl Smf {
             if let Some(q) = context.charging.as_ref().and_then(|c| c.quota) {
                 self.watch_validity(&reference, q.granted, q.generation);
             }
+            // Its UPF has only URR 1 (ADR 0017): released, for the UE to
+            // set up again.
+            if !context.charging_urrs && !context.pfcp_released {
+                tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, "a kept SM context from before charging URRs; released");
+                let smf = self.clone();
+                tokio::spawn(async move {
+                    smf.release_by_network(&reference, crate::gsm::cause::REACTIVATION_REQUESTED)
+                        .await
+                });
+            }
         }
     }
 }

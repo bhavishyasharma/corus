@@ -241,7 +241,14 @@ async fn usage_is_reported() {
     };
     assert_eq!(
         report,
-        Some(Report::Usage(0x3001, expected, ies::report_trigger::PERIO))
+        // URR 1 (the total) and URR 2 (the default rating group's, ADR
+        // 0017) measure the same traffic.
+        Some(Report::Usage(
+            0x3001,
+            Some(expected),
+            vec![(2, expected)],
+            ies::report_trigger::PERIO
+        ))
     );
 
     // The final report: only what came after the periodic one.
@@ -502,9 +509,11 @@ async fn volume_quota_is_enforced() {
         .await
         .unwrap()
         .unwrap();
-    let Report::Usage(0x6001, usage, triggers) = report else {
+    // The quota is URR 2's, the default rating group's (ADR 0017).
+    let Report::Usage(0x6001, _, charged, triggers) = report else {
         panic!("expected a quota report, got {report:?}")
     };
+    let (_, usage) = charged.iter().find(|(id, _)| *id == 2).expect("URR 2's usage");
     assert_ne!(triggers & ies::report_trigger::VOLQU, 0, "a quota report");
     assert_eq!((usage.uplink_octets, usage.downlink_octets), (4_000, 7_000));
     assert!(!forwarding(), "traffic dropped once the quota is used up");
@@ -530,7 +539,7 @@ async fn volume_quota_is_enforced() {
         .unwrap()
         .unwrap();
     assert!(
-        matches!(report, Report::Usage(0x6001, _, t) if t & ies::report_trigger::VOLQU != 0),
+        matches!(report, Report::Usage(0x6001, _, _, t) if t & ies::report_trigger::VOLQU != 0),
         "{report:?}"
     );
     session::delete(&n4, established.upf_seid).await.unwrap();

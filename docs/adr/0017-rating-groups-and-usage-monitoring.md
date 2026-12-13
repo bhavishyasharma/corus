@@ -104,8 +104,10 @@ ADR 0016.
     asks again for every key.
 - **A key no rule uses any more:** its last usage goes in the next
   request, and its URR goes.
-- **A session in place when this is deployed:** its single quota becomes
-  the default rating group's.
+- **A session in place when this is deployed:** no release has carried
+  the single-URR layout, so it is not migrated. A context kept from
+  before has no charging URRs at its UPF; on restore it is released
+  (REACTIVATION_REQUESTED), and the UE sets it up again.
 
 ### Usage monitoring (PCF, TS 29.512)
 
@@ -139,14 +141,14 @@ ADR 0016.
    - The default rating group in the configuration.
    - A key's URR removed when its last rule goes, its last usage
      reported.
-   - Until step 2, online charging keeps its single quota on URR 1, for
-     the whole session.
+   - Until step 2, online charging keeps its single quota, now on URR 2:
+     it is the default rating group's, and traffic of other rating
+     groups is reported but not counted against it.
 2. **Online per rating group.**
    - Units asked for per online key; grants to their URRs.
    - Validity, threshold and exhaustion per key.
    - Final units per key.
    - Re-authorisation for all keys.
-   - The single quota moved to the default rating group.
 3. **Usage monitoring.**
    - Parse usage monitoring data, `refUmData` and `exUsagePccRuleIds`.
    - Monitoring URRs with volume thresholds.

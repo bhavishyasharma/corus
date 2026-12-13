@@ -454,6 +454,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         gsm::PDU_SESSION_TYPE_UNSTRUCTURED => SessionQos::unstructured(),
         _ => SessionQos::default(),
     };
+    qos.set_default_rating_group(smf.config.default_rating_group);
     let mut control = crate::policy::PolicyControl::default();
     let mut failures = Vec::new();
     let (sm_policy, policy, decision) = match smf.create_sm_policy(&session_info, subscribed).await {
@@ -510,6 +511,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         pfcp_released: false,
         final_usage: None,
         address_released: false,
+        charging_urrs: true,
         upf,
         subscribed,
         charging_characteristics: subscription.and_then(|s| s.charging_characteristics),
@@ -558,7 +560,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         crate::charging::Opened::Refused => true,
         crate::charging::Opened::Charged(mut charging, grant) => match grant {
             crate::charging::Grant::Terminate => {
-                smf.close_charging(&context, &charging, &Default::default()).await;
+                smf.close_charging(&context, &charging, &[]).await;
                 true
             }
             g => {
@@ -629,7 +631,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
                 smf.delete_sm_policy(uri).await;
             }
             if let Some(charging) = &context.charging {
-                smf.close_charging(&context, charging, &Default::default()).await;
+                smf.close_charging(&context, charging, &[]).await;
             }
             return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
         }
@@ -662,7 +664,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
                     smf.delete_sm_policy(uri).await;
                 }
                 if let Some(charging) = &context.charging {
-                    smf.close_charging(&context, charging, &Default::default()).await;
+                    smf.close_charging(&context, charging, &[]).await;
                 }
                 return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
             }
@@ -1650,8 +1652,8 @@ impl Smf {
             Some((dnai, Some(upf), rules)) if c.edge.is_some_and(|e| e.upf == upf) => {
                 let edge = c.edge.expect("checked");
                 match session::set_breakout(self.n4(upf), &edge, &old, &breaking!(&rules)).await {
-                    Ok((breakout, last)) => {
-                        self.edge_usage(reference, last);
+                    Ok((breakout, last, charged)) => {
+                        self.edge_usage(reference, last, charged);
                         self.with_context(reference, |x| {
                             x.breakout = Some(session::Breakout { dnai, ..breakout });
                         });
@@ -1675,7 +1677,7 @@ impl Smf {
                 let breakout = match session::set_breakout(self.n4(upf), &edge, &Default::default(), &breaking!(&rules))
                     .await
                 {
-                    Ok((breakout, _)) => breakout,
+                    Ok((breakout, _, _)) => breakout,
                     Err(e) => {
                         tracing::warn!(supi = %c.supi, error = %e, "local breakout not set at the uplink classifier");
                         self.delete_edge(&edge).await;
@@ -1704,7 +1706,7 @@ impl Smf {
                         && self.upfs[edge.upf].serves_access(&c.s_nssai, tac);
                     if needed {
                         match session::set_breakout(self.n4(edge.upf), &edge, &old, &breaking!(&[])).await {
-                            Ok((_, last)) => self.edge_usage(reference, last),
+                            Ok((_, last, charged)) => self.edge_usage(reference, last, charged),
                             Err(e) => tracing::warn!(supi = %c.supi, error = %e, "local breakout not removed"),
                         }
                         self.with_context(reference, |x| x.breakout = None);
@@ -1920,6 +1922,23 @@ impl Smf {
                 tracing::warn!(%supi, error = %e, "PFCP session modification at the classifier failed");
             }
         }
+        // New charging keys' URRs before the PDRs that use them (ADR 0017).
+        let old_urrs = context.qos.charging_urrs();
+        let created: Vec<u32> = qos
+            .charging_urrs()
+            .into_keys()
+            .filter(|id| !old_urrs.contains_key(id))
+            .collect();
+        if let Err(e) = session::create_charging_urrs(
+            self.n4(context.upf),
+            context.upf_seid,
+            &created,
+            self.config.usage_report_period,
+        )
+        .await
+        {
+            tracing::warn!(%supi, error = %e, "creating the charging URRs failed");
+        }
         if !diff.is_empty()
             && let Err(e) = session::update_flows(
                 self.n4(context.upf),
@@ -1946,11 +1965,28 @@ impl Smf {
             let (kept, _) = qos.refuse(&context.qos, &qos);
             qos = kept;
         }
+        // Charging keys no longer used: their URRs go, and what they
+        // measured last waits for the next request to the CHF.
+        let kept_urrs = qos.charging_urrs();
+        let gone: Vec<u32> = old_urrs
+            .keys()
+            .chain(&created)
+            .filter(|id| !kept_urrs.contains_key(id))
+            .copied()
+            .collect();
+        let gone_usage = match session::remove_urrs(self.n4(context.upf), context.upf_seid, &gone).await {
+            Ok(usage) => usage,
+            Err(e) => {
+                tracing::warn!(%supi, error = %e, "removing the charging URRs failed");
+                Vec::new()
+            }
+        };
         self.with_context(reference, |c| {
             c.policy = new;
             c.qos = qos.clone();
             c.control = control;
         });
+        self.hold_charged(reference, &context.qos, &gone_usage);
         self.flows_changed(reference, &context);
         self.schedule(reference);
         if !diff.is_empty() {
@@ -2551,6 +2587,21 @@ impl Smf {
     }
 }
 
+/// Charging URRs' usage under their keys in `qos` (ADR 0017); URRs it no
+/// longer has are left out.
+fn used_of(qos: &SessionQos, charged: &[session::UrrUsage]) -> Vec<crate::charging::Used> {
+    let keys = qos.charging_urrs();
+    charged
+        .iter()
+        .filter_map(|(id, usage)| {
+            Some(crate::charging::Used {
+                key: *keys.get(id)?,
+                usage: *usage,
+            })
+        })
+        .collect()
+}
+
 /// The sum of two usages, either of which may be missing.
 fn sum_usage(
     a: Option<corus_pfcp::ies::VolumeMeasurement>,
@@ -2594,12 +2645,17 @@ impl Smf {
     }
 
     /// Delete an intermediate UPF's PFCP session (ADR 0016).
-    async fn delete_edge(&self, edge: &session::Edge) -> Option<corus_pfcp::ies::VolumeMeasurement> {
-        let last = match session::delete(self.n4(edge.upf), edge.upf_seid).await {
+    /// Delete an intermediate UPF's PFCP session (ADR 0016): what it
+    /// measured last, the total and the charging URRs'.
+    async fn delete_edge(
+        &self,
+        edge: &session::Edge,
+    ) -> (Option<corus_pfcp::ies::VolumeMeasurement>, Vec<session::UrrUsage>) {
+        let last = match session::delete_all(self.n4(edge.upf), edge.upf_seid).await {
             Ok(last) => last,
             Err(e) => {
                 tracing::warn!(upf = edge.upf, error = %e, "PFCP session deletion at the intermediate UPF failed");
-                None
+                (None, Vec::new())
             }
         };
         self.forget_edge(edge);
@@ -2609,22 +2665,44 @@ impl Smf {
     /// Delete an edge the session no longer uses: what it measured last
     /// (an uplink classifier's breakout) goes in the session's usage.
     async fn retire_edge(self: &Arc<Self>, reference: &str, edge: &session::Edge) {
-        let last = self.delete_edge(edge).await;
-        self.edge_usage(reference, last);
+        let (total, charged) = self.delete_edge(edge).await;
+        self.edge_usage(reference, total, charged);
     }
 
     /// Usage an uplink classifier measured (ADR 0016), from its last
-    /// report: in the session's usage, and charged.
-    fn edge_usage(self: &Arc<Self>, reference: &str, usage: Option<corus_pfcp::ies::VolumeMeasurement>) {
-        let Some(usage) = usage.filter(|u| u.uplink_octets + u.downlink_octets > 0) else {
-            return;
-        };
+    /// report: in the session's usage, and charged (ADR 0017).
+    fn edge_usage(
+        self: &Arc<Self>,
+        reference: &str,
+        total: Option<corus_pfcp::ies::VolumeMeasurement>,
+        charged: Vec<session::UrrUsage>,
+    ) {
         let Ok(c) = self.context(reference) else { return };
-        self.add_usage(c.local_seid, &usage);
-        if c.charging.is_some() {
-            let (smf, reference) = (self.clone(), reference.to_string());
-            tokio::spawn(async move { smf.charge_usage(&reference, usage, Charged::Report).await });
+        if let Some(total) = total.filter(|u| u.uplink_octets + u.downlink_octets > 0) {
+            self.add_usage(c.local_seid, &total);
         }
+        let charged: Vec<session::UrrUsage> = charged
+            .into_iter()
+            .filter(|(_, u)| u.uplink_octets + u.downlink_octets > 0)
+            .collect();
+        if c.charging.is_some() && !charged.is_empty() {
+            let (smf, reference) = (self.clone(), reference.to_string());
+            tokio::spawn(async move { smf.charge_usage(&reference, charged, Charged::Report).await });
+        }
+    }
+
+    /// Hold charging URRs' last usage (of URRs removed) for the next
+    /// request to the CHF (ADR 0017), under their keys in `qos`.
+    fn hold_charged(&self, reference: &str, qos: &SessionQos, charged: &[session::UrrUsage]) {
+        let used = used_of(qos, charged);
+        if used.is_empty() {
+            return;
+        }
+        self.with_context(reference, |c| {
+            if let Some(ch) = c.charging.as_mut() {
+                ch.unreported.extend(used);
+            }
+        });
     }
 
     /// Forget an intermediate UPF's PFCP session: its SEID and TEIDs.
@@ -2645,9 +2723,11 @@ impl Smf {
             return;
         }
         // What an uplink classifier measured last counts too (ADR 0016).
-        let mut at_edges = None;
+        let (mut at_edges, mut charged) = (None, Vec::new());
         for edge in context.edges() {
-            at_edges = sum_usage(at_edges, self.delete_edge(&edge).await);
+            let (total, more) = self.delete_edge(&edge).await;
+            at_edges = sum_usage(at_edges, total);
+            charged.extend(more);
         }
         self.with_context(reference, |c| {
             c.edge = None;
@@ -2655,13 +2735,18 @@ impl Smf {
             c.breakout = None;
         });
         self.n4(context.upf).set_remote_seid(context.local_seid, None);
-        let last = match session::delete(self.n4(context.upf), context.upf_seid).await {
-            Ok(last) => sum_usage(last, at_edges),
+        let last = match session::delete_all(self.n4(context.upf), context.upf_seid).await {
+            Ok((last, more)) => {
+                charged.extend(more);
+                sum_usage(last, at_edges)
+            }
             Err(e) => {
                 tracing::warn!(supi = %context.supi, error = %e, "PFCP session deletion failed");
                 at_edges
             }
         };
+        // The charging URRs' last usage, for when the context goes.
+        self.hold_charged(reference, &context.qos, &charged);
         if let Some(dnn) = self.dnn(&context.dnn, &context.s_nssai) {
             if let (Some(a), Some(p)) = (context.ue_ipv4, self.pool(context.upf, dnn)) {
                 p.release(a);
@@ -2693,21 +2778,28 @@ impl Smf {
         self.keep(reference);
         self.events.released(&(&context).into());
         // What an uplink classifier measured last counts too (ADR 0016).
-        let mut at_edges = None;
+        let (mut at_edges, mut charged) = (None, Vec::new());
         for edge in context.edges() {
-            at_edges = sum_usage(at_edges, self.delete_edge(&edge).await);
+            let (total, more) = self.delete_edge(&edge).await;
+            at_edges = sum_usage(at_edges, total);
+            charged.extend(more);
         }
         self.n4(context.upf).set_remote_seid(context.local_seid, None);
         let last = if context.pfcp_released {
             Ok(context.final_usage)
         } else {
-            session::delete(self.n4(context.upf), context.upf_seid)
+            session::delete_all(self.n4(context.upf), context.upf_seid)
                 .await
-                .map(|last| sum_usage(last, at_edges))
+                .map(|(last, more)| {
+                    charged.extend(more);
+                    sum_usage(last, at_edges)
+                })
         };
         if let Some(charging) = &context.charging {
-            let unreported = last.as_ref().ok().cloned().flatten().unwrap_or_default();
-            self.close_charging(&context, charging, &unreported).await;
+            // Per charging key (ADR 0017), with what was held.
+            let mut used = charging.unreported.clone();
+            used.extend(used_of(&context.qos, &charged));
+            self.close_charging(&context, charging, &used).await;
         }
         let total = match &last {
             Ok(last) => session::add(&context.usage, &last.unwrap_or_default()),
@@ -2772,12 +2864,7 @@ impl Smf {
     }
 
     /// A usage report from the UPF for a charged session: to the CHF.
-    pub async fn usage_charged(
-        self: Arc<Self>,
-        local_seid: u64,
-        usage: corus_pfcp::ies::VolumeMeasurement,
-        triggers: u32,
-    ) {
+    pub async fn usage_charged(self: Arc<Self>, local_seid: u64, usage: Vec<session::UrrUsage>, triggers: u32) {
         let reference = {
             let contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
             contexts
@@ -2799,14 +2886,24 @@ impl Smf {
     /// UPF, no quota, or the session's end. A report that does not ask for
     /// more re-arms the threshold, which the UPF counts from its last
     /// report.
-    async fn charge_usage(self: &Arc<Self>, reference: &str, usage: corus_pfcp::ies::VolumeMeasurement, why: Charged) {
-        let total = usage.uplink_octets + usage.downlink_octets;
+    async fn charge_usage(self: &Arc<Self>, reference: &str, usage: Vec<session::UrrUsage>, why: Charged) {
+        // The quota is the default rating group's (ADR 0017).
+        let total: u64 = usage
+            .iter()
+            .filter(|(id, _)| *id == crate::qos::DEFAULT_CHARGING_URR)
+            .map(|(_, u)| u.uplink_octets + u.downlink_octets)
+            .sum();
         let mut threshold_reached = false;
+        let mut used = Vec::new();
         let found = {
             let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
             contexts.get_mut(reference).and_then(|c| {
                 let snapshot = c.clone();
+                let qos = c.qos.clone();
                 let charging = c.charging.as_mut()?;
+                // What was held goes now, with this.
+                used = std::mem::take(&mut charging.unreported);
+                used.extend(used_of(&qos, &usage));
                 let current = charging.clone();
                 charging.sequence += 1;
                 if let Some(q) = charging.quota.as_mut() {
@@ -2833,7 +2930,7 @@ impl Smf {
             Charged::Report if threshold_reached => ("QUOTA_THRESHOLD", true),
             Charged::Report => ("TIME_LIMIT", false),
         };
-        match self.charge(&context, &charging, &usage, trigger, ask).await {
+        match self.charge(&context, &charging, &used, trigger, ask).await {
             None => {
                 if let Some(left) = quota.and_then(|q| q.to_threshold())
                     && let Err(e) = session::set_threshold(self.n4(context.upf), context.upf_seid, left).await
@@ -2900,13 +2997,15 @@ impl Smf {
         }
     }
 
-    /// The traffic since the UPF's last report, now (Query URR), counted
-    /// in the session's usage.
-    async fn usage_now(&self, reference: &str) -> corus_pfcp::ies::VolumeMeasurement {
+    /// The traffic since the UPF's last reports, now (Query URR): the
+    /// total counted in the session's usage, and the charging URRs' (ADR
+    /// 0017) returned.
+    async fn usage_now(&self, reference: &str) -> Vec<session::UrrUsage> {
         let Ok(c) = self.context(reference) else {
-            return Default::default();
+            return Vec::new();
         };
-        let mut usage = match session::query_usage(self.n4(c.upf), c.upf_seid).await {
+        let ids: Vec<u32> = c.qos.charging_urrs().keys().copied().collect();
+        let (mut total, mut charged) = match session::query_all(self.n4(c.upf), c.upf_seid, &ids).await {
             Ok(usage) => usage,
             Err(e) => {
                 tracing::warn!(supi = %c.supi, error = %e, "querying the usage failed");
@@ -2914,14 +3013,17 @@ impl Smf {
             }
         };
         // An uplink classifier's breakout too (ADR 0016).
-        if let (Some(edge), Some(_)) = (c.edge, &c.breakout) {
-            match session::query_usage(self.n4(edge.upf), edge.upf_seid).await {
-                Ok(more) => usage = session::add(&usage, &more),
+        if let (Some(edge), Some(b)) = (c.edge, &c.breakout) {
+            match session::query_all(self.n4(edge.upf), edge.upf_seid, &b.urrs).await {
+                Ok((more, more_charged)) => {
+                    total = session::add(&total, &more);
+                    charged.extend(more_charged);
+                }
                 Err(e) => tracing::warn!(supi = %c.supi, error = %e, "querying the classifier's usage failed"),
             }
         }
-        self.add_usage(c.local_seid, &usage);
-        usage
+        self.add_usage(c.local_seid, &total);
+        charged
     }
 
     /// Report the usage so far and ask the CHF again (validity time,
@@ -3456,6 +3558,7 @@ pub(crate) mod tests {
             pfcp_released: false,
             final_usage: None,
             address_released: false,
+            charging_urrs: true,
             upf: 0,
             subscribed: None,
             charging_characteristics: None,
