@@ -3689,3 +3689,68 @@ async fn emergency_session() {
     assert_eq!(registration["emergencyServices"], true);
     assert_eq!(smf.sdm_subscription_count(), 0);
 }
+
+/// The gNB cannot set up the session (TS 38.413 §8.2.1): the UE may have
+/// got the ACCEPT, so the SMF releases the session with it (#26) rather
+/// than forgetting it, and both the SMF and the AMF keep it until the UE
+/// completes the release.
+#[tokio::test]
+async fn session_released_when_the_gnb_cannot_set_it_up() {
+    let core = Core::start_with_smf().await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(_),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+
+    use PDUSessionResourceSetupResponseProtocolIEs_EntryValue as V;
+    let unsuccessful = PDUSessionResourceSetupUnsuccessfulTransfer {
+        cause: corus_ngap::Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::RADIO_RESOURCES_NOT_AVAILABLE)),
+        criticality_diagnostics: None,
+        ie_extensions: None,
+    };
+    let item = PDUSessionResourceFailedToSetupItemSURes {
+        pdu_session_id: PDUSessionID(1),
+        pdu_session_resource_setup_unsuccessful_transfer:
+            PDUSessionResourceFailedToSetupItemSUResPDUSessionResourceSetupUnsuccessfulTransfer(
+                encode_value(&unsuccessful).unwrap(),
+            ),
+        ie_extensions: None,
+    };
+    let ies = ies!(PDUSessionResourceSetupResponseProtocolIEs, PDUSessionResourceSetupResponseProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID))),
+        (ID_PDU_SESSION_RESOURCE_FAILED_TO_SETUP_LIST_SU_RES, IGNORE, Id_PDUSessionResourceFailedToSetupListSURes(PDUSessionResourceFailedToSetupListSURes(vec![item]))),
+    );
+    gnb.send(NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        procedure_code: ProcedureCode(ID_PDU_SESSION_RESOURCE_SETUP),
+        criticality: Criticality(Criticality::REJECT),
+        value: SuccessfulOutcomeValue::Id_PDUSessionResourceSetup(PDUSessionResourceSetupResponse {
+            protocol_i_es: ies,
+        }),
+    }))
+    .await;
+
+    // The release command, as NAS alone: there are no resources at the gNB.
+    let dl = gnb.downlink().await;
+    let GmmBody::DlNasTransport { payload_container, .. } = ue.read(&dl.nas).body else {
+        panic!("expected DL NAS TRANSPORT")
+    };
+    assert_eq!(
+        GsmMessage::decode(&payload_container).unwrap().body,
+        GsmBody::ReleaseCommand { cause: 26 }
+    );
+    assert_eq!(smf.session_count(), 1, "kept until the UE answers");
+    release_complete(&gnb, &mut ue, amf_id, 1).await;
+    until("the session released", || smf.session_count() == 0).await;
+    assert_eq!(upf.received(m::SESSION_DELETION_REQUEST).len(), 1);
+}

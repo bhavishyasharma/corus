@@ -671,9 +671,14 @@ async fn update(
                 });
                 return Ok(Multipart::new(json!({ "upCnxState": "ACTIVATED" }), vec![]).into_response());
             }
+            // The gNB could not set the session up, and the UE may have
+            // got the ACCEPT all the same: the session is released towards
+            // the UE (a UE without it completes the release too), and goes
+            // once it answers.
             info_type::PDU_RES_SETUP_FAIL => {
-                tracing::warn!(supi = %context.supi, "the gNB could not set up the PDU session");
-                smf.remove(&reference, true).await;
+                tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, "the gNB could not set up the PDU session; releasing it");
+                let smf = smf.clone();
+                tokio::spawn(async move { smf.release_by_network(&reference, cause::INSUFFICIENT_RESOURCES).await });
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             info_type::PDU_RES_REL_RSP => return Ok(StatusCode::NO_CONTENT.into_response()),

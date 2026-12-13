@@ -61,11 +61,11 @@ Items that need the UPF too name the item in
   next downlink data sets the user plane up again through the AMF (paging
   if need be); reports for older tunnels are ignored. (UPF side: UPF G3;
   this is UPF G4.)
-- [ ] **C13** A failed PDU Session Resource Setup (`PDU_RES_SETUP_FAIL`):
-  check TS 38.413 §8.2.1 and TS 23.502 §4.3.2.2.1 on whether the UE got the
-  ACCEPT; if it may have, release the session towards the UE, with the AMF
-  keeping the session until then. Today both the SMF and the AMF release it
-  locally (the SMF now notifies the AMF).
+- [x] **C13** A failed PDU Session Resource Setup (`PDU_RES_SETUP_FAIL`):
+  the UE may have got the ACCEPT, so the SMF releases the session towards
+  it (RELEASE COMMAND, #26, as NAS alone; a UE without the session
+  completes the release too) and removes it on the answer; the AMF keeps
+  the session until the SMF's SM context status says it is released.
 
 ## P2: 5GSM (TS 24.501)
 

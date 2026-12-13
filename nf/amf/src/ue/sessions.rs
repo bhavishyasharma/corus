@@ -323,11 +323,10 @@ impl Ue {
                 continue;
             };
             let data = json!({ "n2SmInfo": { "contentId": "n2SmInfo" }, "n2SmInfoType": kind });
+            // A session that failed stays until the SMF has released it
+            // with the UE (its SM context status).
             self.update(psi, &session, data, vec![Part::new("n2SmInfo", NGAP, transfer)])
                 .await?;
-            if kind == "PDU_RES_SETUP_FAIL" {
-                self.sessions.remove(&psi);
-            }
         }
         Ok(())
     }
