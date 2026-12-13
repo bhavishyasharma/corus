@@ -11,6 +11,7 @@
 
 pub mod charging;
 pub mod config;
+pub mod events;
 pub mod gsm;
 pub mod kept;
 pub mod managed;
@@ -44,11 +45,18 @@ use pool::Pool;
 use session::SmContext;
 
 /// The services this SMF offers.
-pub const SERVICES: &[Service] = &[Service {
-    name: "nsmf-pdusession",
-    api_version_in_uri: "v1",
-    api_full_version: "1.4.2",
-}];
+pub const SERVICES: &[Service] = &[
+    Service {
+        name: "nsmf-pdusession",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.2",
+    },
+    Service {
+        name: "nsmf-event-exposure",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.2",
+    },
+];
 
 /// A data network in a slice, with its address pool (shared by the DNN's
 /// entries in other slices with the same pool).
@@ -69,6 +77,8 @@ pub struct Smf {
     /// Where SM contexts are kept, if they are ([`kept`]).
     udsf: Option<kept::Udsf>,
     keeper: kept::Keeper,
+    /// Event subscriptions (Nsmf_EventExposure).
+    events: events::Events,
     client: SbiClient,
     nrf: Option<NrfClient>,
     /// This SMF's NF instance ID.
@@ -132,6 +142,11 @@ impl Smf {
     /// The number of PDU sessions.
     pub fn session_count(&self) -> usize {
         self.contexts.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The number of event subscriptions (Nsmf_EventExposure).
+    pub fn event_subscription_count(&self) -> usize {
+        self.events.count()
     }
 
     /// The number of PDU sessions whose subscription data the SMF follows
@@ -279,6 +294,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         upfs,
         udsf,
         keeper: kept::Keeper::default(),
+        events: events::Events::default(),
         client,
         nrf,
         nf_instance_id,
@@ -287,6 +303,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         next_command: AtomicU64::new(1),
         next_charging_id: std::sync::atomic::AtomicU32::new(u32::from_be_bytes(seid) | 1),
     });
+    events::Events::start(&smf);
     smf.restore(restored);
     tokio::spawn(smf.clone().write_contexts());
     // Reports from the UPFs: downlink data, usage, and error indications.
@@ -325,7 +342,12 @@ impl Serving {
         F: Future<Output = ()> + Send + 'static,
     {
         tracing::info!(addr = %self.listener.local_addr()?, "SMF serving SBI");
-        let result = corus_sbi::server::serve(self.listener, pdu_session::router(smf), shutdown).await;
+        let result = corus_sbi::server::serve(
+            self.listener,
+            pdu_session::router(smf.clone()).merge(events::router(smf)),
+            shutdown,
+        )
+        .await;
         if let Some(registration) = self.registration {
             registration.stop().await;
         }

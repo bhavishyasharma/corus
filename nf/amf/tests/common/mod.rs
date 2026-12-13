@@ -52,6 +52,8 @@ pub struct Core {
     pub upf: Option<FakeUpf>,
     /// The SMF's configuration, to start another like it.
     pub smf_config: Option<corus_smf::Config>,
+    /// The SMF's SBI API root.
+    pub smf_api: Option<String>,
     /// With [`Core::start_with_pcf`]: the PCF.
     pub pcf: Option<Arc<corus_pcf::Pcf>>,
     /// The UDR's subscriber store.
@@ -568,7 +570,7 @@ impl Core {
         let (l, _) = listener().await;
         tokio::spawn(corus_amf::serve_sbi(amf.clone(), l, stopper(&mut amf_stops)));
 
-        let (mut smf, mut upf, mut smf_config) = (None, None, None);
+        let (mut smf, mut upf, mut smf_config, mut smf_api) = (None, None, None, None);
         if with_smf {
             let fake = FakeUpf::start().await;
             let mut config = corus_smf::Config {
@@ -588,7 +590,8 @@ impl Core {
                 tweak(&mut config);
             }
             smf_config = Some(config.clone());
-            let (l, _) = listener().await;
+            let (l, api) = listener().await;
+            smf_api = Some(api);
             let (s, serving) = corus_smf::start(l, config).await.unwrap();
             for u in &s.upfs {
                 assert!(u.n4.wait_associated(Duration::from_secs(5)).await, "PFCP association");
@@ -616,6 +619,7 @@ impl Core {
             smf,
             upf,
             smf_config,
+            smf_api,
             pcf: pcf_state,
             store,
             nssf: nssf_state,

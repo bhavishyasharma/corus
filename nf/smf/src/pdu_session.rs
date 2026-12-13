@@ -115,14 +115,7 @@ async fn create(
         smf.remove(&reference, false).await;
     }
     // The slice the AMF chose; without one, the DNN's first.
-    let requested_slice = serde_json::to_value(&data.s_nssai).ok().and_then(|v| {
-        let sst = u8::try_from(v["sst"].as_u64()?).ok()?;
-        let sd = match v["sd"].as_str() {
-            Some(sd) => Some(hex::decode(sd).ok()?.try_into().ok()?),
-            None => None,
-        };
-        Some(SNssai::new(sst, sd))
-    });
+    let requested_slice = serde_json::to_value(&data.s_nssai).ok().and_then(|v| snssai_from(&v));
     // The DNN: the requested one, or the UE's default in the slice (the AMF
     // normally gives it, TS 23.502 §4.3.2.2.1 step 2).
     let dnn_name = match (dnn_name, requested_slice) {
@@ -299,6 +292,7 @@ async fn create(
         charging_characteristics: subscription.and_then(|s| s.charging_characteristics),
         sdm_subscription: None,
         udm_registered: false,
+        gpsi: data.gpsi.as_ref().map(|g| g.to_string()),
     };
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut granted = None;
@@ -377,6 +371,7 @@ async fn create(
         .unwrap_or_else(|e| e.into_inner())
         .insert(reference.clone(), context.clone());
     smf.keep(&reference);
+    smf.events.established(&(&context).into());
     tracing::info!(%supi, psi, ue = %ue_ipv4, upf_teid = established.upf_n3.1, "PDU session created");
     // At the UDM (step 4).
     {
@@ -1627,6 +1622,7 @@ impl Smf {
             return;
         };
         self.keep(reference);
+        self.events.released(&(&context).into());
         self.n4(context.upf).set_remote_seid(context.local_seid, None);
         let last = if context.pfcp_released {
             Ok(context.final_usage)
@@ -2072,14 +2068,24 @@ impl Smf {
     }
 }
 
-fn snssai_json(s: &SNssai) -> Value {
+/// A TS 29.571 `Snssai`.
+pub(crate) fn snssai_from(v: &Value) -> Option<SNssai> {
+    let sst = u8::try_from(v["sst"].as_u64()?).ok()?;
+    let sd = match v["sd"].as_str() {
+        Some(sd) => Some(hex::decode(sd).ok()?.try_into().ok()?),
+        None => None,
+    };
+    Some(SNssai::new(sst, sd))
+}
+
+pub(crate) fn snssai_json(s: &SNssai) -> Value {
     match s.sd {
         Some(sd) => json!({ "sst": s.sst, "sd": hex::encode(sd) }),
         None => json!({ "sst": s.sst }),
     }
 }
 
-fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
+pub(crate) fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
     let authority = uri
         .authority()
         .map(ToString::to_string)
@@ -2129,6 +2135,7 @@ pub(crate) mod tests {
             charging_characteristics: None,
             sdm_subscription: None,
             udm_registered: false,
+            gpsi: None,
         }
     }
 

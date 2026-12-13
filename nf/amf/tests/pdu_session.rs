@@ -3468,3 +3468,160 @@ async fn sm_contexts_survive_an_smf_restart() {
         "not at a first start"
     );
 }
+
+/// A collector of notifications: its URI and what reached it.
+async fn notification_sink() -> (String, tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/notify",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body);
+                http::StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let (l, root) = listener().await;
+    tokio::spawn(async move { axum::serve(l, app).await });
+    (format!("{root}/notify"), rx)
+}
+
+async fn next_notification(rx: &mut tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a notification in time")
+        .unwrap()
+}
+
+/// Nsmf_EventExposure (TS 29.508): sessions established and released are
+/// reported to the subscriptions that cover them, the sessions there are
+/// in the response when asked for, and subscriptions are read, replaced
+/// and deleted.
+#[tokio::test]
+async fn session_events_exposed() {
+    use serde_json::json;
+    let core = Core::start_with_smf().await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let subscriptions = format!(
+        "{}/nsmf-event-exposure/v1/subscriptions",
+        core.smf_api.as_ref().unwrap()
+    );
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let status = |e: corus_sbi::client::ClientError| match e {
+        corus_sbi::client::ClientError::Problem(p) => p.status,
+        other => panic!("{other}"),
+    };
+    let (notify, mut notifications) = notification_sink().await;
+
+    // Unsupported events and group subscriptions are refused.
+    for body in [
+        json!({ "anyUeInd": true, "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "DDDS" }] }),
+        json!({ "groupId": "g", "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "PDU_SES_EST" }] }),
+        json!({ "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "PDU_SES_EST" }] }),
+    ] {
+        let e = client
+            .post::<_, serde_json::Value>(&subscriptions, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(status(e), http::StatusCode::BAD_REQUEST);
+    }
+
+    let response = client
+        .post::<_, serde_json::Value>(
+            &subscriptions,
+            &json!({
+                "anyUeInd": true,
+                "dnn": "internet",
+                "notifId": "any",
+                "notifUri": notify,
+                "eventSubs": [{ "event": "PDU_SES_EST" }, { "event": "PDU_SES_REL" }, { "event": "UE_IP_CH" }],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status, http::StatusCode::CREATED);
+    let location = response.headers[http::header::LOCATION].to_str().unwrap().to_string();
+    let created = response.body.unwrap();
+    assert!(location.ends_with(created["subId"].as_str().unwrap()));
+    assert!(created.get("eventNotifs").is_none());
+    assert_eq!(smf.event_subscription_count(), 1);
+
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["notifId"], "any");
+    let reports = n["eventNotifs"].as_array().unwrap();
+    assert_eq!(reports.len(), 2);
+    let established = &reports[0];
+    assert_eq!(established["event"], "PDU_SES_EST");
+    assert_eq!(established["supi"], SUPI);
+    assert_eq!(established["pduSeId"], 1);
+    assert_eq!(established["dnn"], "internet");
+    assert_eq!(established["pduSessType"], "IPV4");
+    let address = established["ipv4Addr"].as_str().unwrap().to_string();
+    assert!(established["timeStamp"].is_string());
+    assert_eq!(reports[1]["event"], "UE_IP_CH");
+    assert_eq!(reports[1]["adIpv4Addr"], address);
+
+    // A subscription for the UE, with the sessions it has now.
+    let response = client
+        .post::<_, serde_json::Value>(
+            &subscriptions,
+            &json!({
+                "supi": SUPI,
+                "immeRep": true,
+                "notifId": "one",
+                "notifUri": notify,
+                "eventSubs": [{ "event": "PDU_SES_EST" }],
+            }),
+        )
+        .await
+        .unwrap();
+    let one = response.headers[http::header::LOCATION].to_str().unwrap().to_string();
+    let created = response.body.unwrap();
+    let immediate = created["eventNotifs"].as_array().unwrap();
+    assert_eq!(immediate.len(), 1);
+    assert_eq!(immediate[0]["ipv4Addr"], address);
+    let read = client.get::<serde_json::Value>(&one).await.unwrap().body.unwrap();
+    assert_eq!(read["supi"], SUPI);
+    // Replaced: it now wants the release.
+    let replaced = client
+        .put::<_, serde_json::Value>(
+            &one,
+            &json!({
+                "supi": SUPI,
+                "notifId": "one",
+                "notifUri": notify,
+                "eventSubs": [{ "event": "PDU_SES_REL" }],
+            }),
+        )
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(replaced["eventSubs"][0]["event"], "PDU_SES_REL");
+
+    upf.restart(true).await;
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 39);
+    release_complete(&gnb, &mut ue, amf_id, 1).await;
+    let mut seen = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let n = next_notification(&mut notifications).await;
+        seen.insert(n["notifId"].as_str().unwrap().to_string(), n["eventNotifs"].clone());
+    }
+    assert_eq!(seen["one"][0]["event"], "PDU_SES_REL");
+    assert_eq!(seen["one"].as_array().unwrap().len(), 1);
+    assert_eq!(seen["any"][0]["event"], "PDU_SES_REL");
+    assert_eq!(seen["any"][1]["reIpv4Addr"], address);
+
+    client.delete::<serde_json::Value>(&location).await.unwrap();
+    client.delete::<serde_json::Value>(&one).await.unwrap();
+    assert_eq!(smf.event_subscription_count(), 0);
+    let e = client.get::<serde_json::Value>(&one).await.unwrap_err();
+    assert_eq!(status(e), http::StatusCode::NOT_FOUND);
+}

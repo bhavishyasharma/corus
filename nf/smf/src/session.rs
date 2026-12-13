@@ -107,6 +107,9 @@ pub struct SmContext {
     /// Whether the SMF is registered at the UDM for the session
     /// (Nudm_UECM).
     pub udm_registered: bool,
+    /// The UE's GPSI, if the AMF gave it (for event reports).
+    #[serde(default)]
+    pub gpsi: Option<String>,
 }
 
 impl SmContext {

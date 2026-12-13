@@ -213,7 +213,13 @@ Items that need the UPF too name the item in
 - [ ] **F6** SM context retrieve (AMF relocation, N26) and `send-mo-data`.
 - [ ] **F7** Home-routed roaming: the `pdu-sessions` resource (H-SMF and
   V-SMF).
-- [ ] **F8** Nsmf_EventExposure (TS 29.508), for the NEF and NWDAF.
+- [x] **F8** Nsmf_EventExposure (TS 29.508), for the NEF and NWDAF:
+  subscriptions created, read, replaced and deleted, for a UE (SUPI or
+  GPSI) or any UE, narrowed by PDU session ID, DNN and S-NSSAI; the
+  events PDU_SES_EST, PDU_SES_REL and UE_IP_CH, with immediate reports,
+  `maxReportNbr`, `ONE_TIME` and `expiry`; the service in the NF profile.
+- [ ] **F8b** The other SMF events (UP_PATH_CH, DDDS, QFI_ALLOC, QOS_MON,
+  COMM_FAIL and the rest) and group subscriptions (`groupId`).
 - [ ] **F9** LADN and emergency PDU sessions.
 - [ ] **F10** Secondary authentication with a DN-AAA (PDU SESSION
   AUTHENTICATION, TS 23.502 §4.3.2.3).
