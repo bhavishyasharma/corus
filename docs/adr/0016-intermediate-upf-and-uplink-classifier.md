@@ -1,6 +1,6 @@
 # ADR 0016: Intermediate UPFs and uplink classifiers in the SMF
 
-- Status: accepted
+- Status: accepted (step 1 built)
 - Date: 2026-12-13
 
 ## Context
@@ -83,12 +83,18 @@ Each N4 session is built with the PFCP rules TS 29.244 gives these roles:
     tunnels to the gNB.
   - For a UL CL, a downlink PDR for the UE's address from N6, to the gNB
     too.
-  - The QoS flows' QFIs are kept, so the edge needs the flows' QERs for
-    their QFIs, not their bit rates.
+  - The QFIs go with the packets (the UPF keeps them when it
+    re-encapsulates), so a plain I-UPF needs no QERs. The edge's FAR 2 and
+    its indirect forwarding (PDR 3, FAR 3) have the PSA's numbers, so
+    what moves the downlink between gNBs (setting it, buffering it, an End
+    Marker, forwarding at a handover) is done on whichever UPF is on the
+    gNB's side.
 - On the PSA:
-  - Its uplink PDRs match on a new F-TEID, its N9 one. Its downlink FARs
-    tunnel to the edge's N9 F-TEID, not to the gNB. Nothing else changes,
-    so the PSA cannot tell an I-UPF from a gNB.
+  - Its uplink PDRs keep their F-TEID, which the edge now tunnels to. FAR
+    2 tunnels to the edge's N9 F-TEID, not to the gNB, and keeps
+    forwarding there while the UE is in CM-IDLE: the edge buffers. Nothing
+    else changes, so the PSA cannot tell an I-UPF from a gNB. Its PDRs
+    still say interface type N3.
   - When the edge goes, the PSA gets its N3 F-TEID back, or a new one,
     and its downlink FARs point at the gNB again.
 
@@ -154,6 +160,10 @@ The edge is part of the kept SM context. At restart:
 - IPv6 multi-homing and the branching point (the UPF has none).
 - Several edges, an I-UPF in front of a UL CL, or a UL CL with a remote
   local PSA.
+- Behind an edge: redundant transmission, MA PDU sessions and additional
+  downlink tunnels per QoS flow (dual connectivity), which need N3
+  tunnels the edge would have to relay per flow. Sessions that need an
+  edge do without them.
 - SSC mode 3's change of PSA (F3).
 - I-SMF (F11).
 - The PCF's side: producing `routeToLocs` from AF requests

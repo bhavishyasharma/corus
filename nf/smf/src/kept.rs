@@ -326,7 +326,7 @@ impl Smf {
                 self.keep(&reference);
                 continue;
             };
-            if context.upf >= self.upfs.len() {
+            if context.upf >= self.upfs.len() || context.edge.is_some_and(|e| e.upf >= self.upfs.len()) {
                 tracing::warn!(reference, "a kept SM context for a UPF no longer configured; dropped");
                 self.keep(&reference);
                 continue;
@@ -344,8 +344,14 @@ impl Smf {
                 n4.set_remote_seid(context.local_seid, Some(context.upf_seid));
             }
             n4.claim_teid(context.upf_n3.teid);
+            if let Some(edge) = context.edge {
+                let n4 = self.n4(edge.upf);
+                n4.set_remote_seid(edge.local_seid, Some(edge.upf_seid));
+                n4.claim_teid(edge.n3.teid);
+                n4.claim_teid(edge.n9.teid);
+            }
             if let Some(teid) = context.indirect_forwarding {
-                n4.claim_teid(teid);
+                self.n4(context.access().0).claim_teid(teid);
             }
             // A command the UE had not answered is not waited on: the
             // QoS it would have brought is told again.

@@ -36,6 +36,14 @@ impl Upf {
     pub fn serves(&self, dnn: &str, slice: &SNssai, tac: Option<&str>) -> bool {
         let c = &self.config;
         let dnn_ok = c.dnns.is_empty() || c.dnns.iter().any(|d| d.eq_ignore_ascii_case(dnn));
+        dnn_ok && self.serves_access(slice, tac)
+    }
+
+    /// Whether it can terminate N3 for a session in `slice` of a UE in
+    /// tracking area `tac` (if known), whatever its DNN: as an intermediate
+    /// UPF.
+    pub fn serves_access(&self, slice: &SNssai, tac: Option<&str>) -> bool {
+        let c = &self.config;
         let slice_ok = c.slices.is_empty()
             || c.slices.iter().any(|s| {
                 let sd = match &s.sd {
@@ -45,7 +53,7 @@ impl Upf {
                 s.sst == slice.sst && sd == slice.sd
             });
         let tac_ok = c.tacs.is_empty() || tac.is_none_or(|tac| c.tacs.iter().any(|t| t.eq_ignore_ascii_case(tac)));
-        dnn_ok && slice_ok && tac_ok
+        slice_ok && tac_ok
     }
 }
 
@@ -62,6 +70,17 @@ pub fn select(
     upfs.iter()
         .enumerate()
         .filter(|(_, u)| u.n4.is_associated() && u.serves(dnn, slice, tac))
+        .min_by_key(|(i, _)| (load(*i), *i))
+        .map(|(i, _)| i)
+}
+
+/// The index of the intermediate UPF for a session in `slice` of a UE in
+/// tracking area `tac`, when no anchor serves that area (ADR 0016): of
+/// those associated that serve the area and the slice, the least loaded.
+pub fn select_edge(upfs: &[Upf], slice: &SNssai, tac: &str, load: impl Fn(usize) -> usize) -> Option<usize> {
+    upfs.iter()
+        .enumerate()
+        .filter(|(_, u)| u.n4.is_associated() && !u.config.tacs.is_empty() && u.serves_access(slice, Some(tac)))
         .min_by_key(|(i, _)| (load(*i), *i))
         .map(|(i, _)| i)
 }

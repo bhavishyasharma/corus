@@ -797,6 +797,8 @@ impl Worker {
 pub struct FakeUpf {
     pub addr: std::net::SocketAddr,
     pub requests: Arc<std::sync::Mutex<Vec<corus_pfcp::Message>>>,
+    /// Its answers, in order.
+    answers: Arc<std::sync::Mutex<Vec<corus_pfcp::Message>>>,
     socket: Arc<tokio::net::UdpSocket>,
     /// The SMF's address and SEID of the last session established.
     last_session: Arc<std::sync::Mutex<Option<(std::net::SocketAddr, u64)>>>,
@@ -822,6 +824,8 @@ impl FakeUpf {
         let addr = socket.local_addr().unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = requests.clone();
+        let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let answered = answers.clone();
         let last_session = Arc::new(std::sync::Mutex::new(None));
         let last = last_session.clone();
         let server = socket.clone();
@@ -873,6 +877,45 @@ impl FakeUpf {
                             ipv6: None,
                         };
                         let mut ies = vec![node.clone(), accepted, upf_seid.to_ie(), created];
+                        // Other PDRs with an F-TEID of their own to choose
+                        // (an intermediate UPF's N9 one); those sharing PDR
+                        // 1's CHOOSE ID get its.
+                        let choose_id = |pdr: &Ie| {
+                            pdr.child(t::PDI)
+                                .and_then(|p| p.child(t::F_TEID))
+                                .and_then(|f| FTeid::from_ie(f).ok())
+                                .and_then(|f| match f {
+                                    FTeid::Choose { choose_id, .. } => Some(choose_id),
+                                    _ => None,
+                                })
+                        };
+                        let first = request
+                            .all(t::CREATE_PDR)
+                            .find(|p| p.child(t::PDR_ID) == Some(&ies::pdr_id(1)))
+                            .and_then(choose_id);
+                        for pdr in request.all(t::CREATE_PDR) {
+                            let id = pdr.child(t::PDR_ID);
+                            if [Some(&ies::pdr_id(1)), Some(&ies::pdr_id(4))].contains(&id) {
+                                continue;
+                            }
+                            if let (Some(choose), Some(id)) = (choose_id(pdr), id)
+                                && (choose.is_none() || Some(choose) != first)
+                            {
+                                next_teid += 1;
+                                ies.push(Ie::grouped(
+                                    t::CREATED_PDR,
+                                    vec![
+                                        id.clone(),
+                                        FTeid::Assigned {
+                                            teid: next_teid,
+                                            ipv4: Some(UPF_N3),
+                                            ipv6: None,
+                                        }
+                                        .to_ie(),
+                                    ],
+                                ));
+                            }
+                        }
                         // The PDR from the SMF, for IPv6 sessions.
                         if request
                             .all(t::CREATE_PDR)
@@ -952,12 +995,14 @@ impl FakeUpf {
                     _ => continue,
                 };
                 log.lock().unwrap().push(request);
+                answered.lock().unwrap().push(response.clone());
                 socket.send_to(&response.encode().unwrap(), from).await.unwrap();
             }
         });
         FakeUpf {
             addr,
             requests,
+            answers,
             socket,
             last_session,
             next_sequence: std::sync::atomic::AtomicU32::new(0x70),
@@ -1068,6 +1113,17 @@ impl FakeUpf {
             );
             self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
         }
+    }
+
+    /// Its answers of a message type so far.
+    pub fn responses(&self, message_type: u8) -> Vec<corus_pfcp::Message> {
+        self.answers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.message_type() == message_type)
+            .cloned()
+            .collect()
     }
 
     /// The requests of a message type received so far.

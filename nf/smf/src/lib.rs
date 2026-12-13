@@ -204,7 +204,7 @@ impl Smf {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|c| c.upf == upf)
+            .filter(|c| c.uses_upf(upf))
             .count()
     }
 
@@ -386,7 +386,9 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         .map(|(i, u)| n4::Peer {
             n4: u.n4,
             n3: u.n3,
-            retain: restored.iter().any(|(_, c)| c.upf == i && !c.pfcp_released),
+            retain: restored
+                .iter()
+                .any(|(_, c)| (c.upf == i && !c.pfcp_released) || c.edge.is_some_and(|e| e.upf == i)),
         })
         .collect();
     let heartbeat = std::time::Duration::from_secs(config.n4.heartbeat_interval.max(1).into());

@@ -22,6 +22,15 @@
 //!   is asked for ATSSS-LL and, if wanted, the PMF. A non-3GPP access adds
 //!   PDR 6 (uplink, on its own F-TEID) and FAR 6 (down its tunnel), and
 //!   MAR 1 its non-3GPP access ([`add_non_3gpp_access`]).
+//!
+//! A session may have an edge UPF in front of this one, its PDU session
+//! anchor (ADR 0016): an intermediate UPF that terminates N3 and relays
+//! over N9 ([`Edge`], [`establish_edge`]). The anchor does not tell it from
+//! a gNB: its uplink PDRs take the edge's G-PDUs on the same F-TEID, and
+//! FAR 2 tunnels the downlink to the edge. The edge's own session has the
+//! same PDR and FAR numbers on the gNB's side (FAR 2 down to the gNB, PDR 3
+//! and FAR 3 for indirect forwarding), so what moves the downlink between
+//! gNBs is done there.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -169,16 +178,42 @@ pub struct SmContext {
     /// DS-TT port (ADR 0015). Not kept in the UDSF.
     #[serde(skip)]
     pub bridge: Option<corus_pfcp::tsn::CreatedBridgeInfo>,
+    /// The intermediate UPF in front of the anchor, if there is one
+    /// (ADR 0016).
+    #[serde(default)]
+    pub edge: Option<Edge>,
 }
 
 impl SmContext {
+    /// The N3 tunnel the gNB sends the uplink to: the edge's, if the
+    /// session has one, else the anchor's.
+    pub fn n3(&self) -> Tunnel {
+        self.edge.map_or(self.upf_n3, |e| e.n3)
+    }
+
+    /// The UPF and its SEID for the session on the gNB's side: where the
+    /// downlink to the gNB is set, buffered and forwarded.
+    pub fn access(&self) -> (usize, u64) {
+        self.edge.map_or((self.upf, self.upf_seid), |e| (e.upf, e.upf_seid))
+    }
+
+    /// Whether `local_seid` is one of the session's N4 sessions.
+    pub fn has_seid(&self, local_seid: u64) -> bool {
+        self.local_seid == local_seid || self.edge.is_some_and(|e| e.local_seid == local_seid)
+    }
+
+    /// Whether the session uses UPF `upf`.
+    pub fn uses_upf(&self, upf: usize) -> bool {
+        self.upf == upf || self.edge.is_some_and(|e| e.upf == upf)
+    }
+
     /// The session's PDU Session Resource Setup Request Transfer: the
     /// UPF's tunnel, the Session-AMBR, the default QoS flow and the PCC
     /// rules' flows.
     pub fn setup_transfer(&self) -> Vec<u8> {
         let p = self.policy;
         crate::n2::setup_request_transfer(
-            (self.upf_n3, self.upf_n3_redundant),
+            (self.n3(), self.upf_n3_redundant.filter(|_| self.edge.is_none())),
             (
                 u64::from(p.ambr_uplink_kbps) * 1000,
                 u64::from(p.ambr_downlink_kbps) * 1000,
@@ -383,6 +418,149 @@ pub struct Established {
     pub atsss: Option<corus_pfcp::atsss::AtsssParameters>,
     /// The UPF's TSN bridge and the session's DS-TT port (ADR 0015).
     pub bridge: Option<corus_pfcp::tsn::CreatedBridgeInfo>,
+}
+
+/// An intermediate UPF in front of the session's anchor (ADR 0016): its
+/// N4 session, its N3 tunnel (for the gNB's uplink) and its N9 tunnel (for
+/// the anchor's downlink).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Edge {
+    /// The UPF, by index in [`crate::Smf::upfs`].
+    pub upf: usize,
+    pub local_seid: u64,
+    pub upf_seid: u64,
+    pub n3: Tunnel,
+    pub n9: Tunnel,
+}
+
+/// The CHOOSE ID of an edge's N9 F-TEID (its N3 one is [`N3_CHOOSE_ID`]).
+const N9_CHOOSE_ID: u8 = 2;
+
+/// Set up an intermediate UPF's session (ADR 0016): PDR 1 takes G-PDUs on
+/// its N3 F-TEID and FAR 1 tunnels them over N9 to `anchor`, the anchor's
+/// N3 F-TEID; PDR 2 takes the anchor's downlink on its N9 F-TEID, and FAR 2
+/// drops it until the gNB's tunnel is known, as at the anchor. The QFIs go
+/// with the packets, so the edge needs no QoS rules of its own.
+pub async fn establish_edge(n4: &N4, upf: usize, local_seid: u64, anchor: Tunnel) -> Result<Edge, N4Error> {
+    let n3 = n4.n3_f_teid(Some(N3_CHOOSE_ID))?;
+    let n9 = match n4.n3_f_teid(Some(N9_CHOOSE_ID)) {
+        Ok(f) => f,
+        Err(e) => {
+            release_f_teid(n4, &n3);
+            return Err(e);
+        }
+    };
+    let uplink_pdr = Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(1),
+            ies::precedence(255),
+            Ie::grouped(
+                t::PDI,
+                vec![
+                    ies::source_interface(interface::ACCESS),
+                    ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
+                    n3.to_ie(),
+                ],
+            ),
+            n3_removal(),
+            ies::far_id(1),
+        ],
+    );
+    let downlink_pdr = Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(2),
+            ies::precedence(255),
+            Ie::grouped(
+                t::PDI,
+                vec![
+                    ies::source_interface(interface::CORE),
+                    ies::interface_type(ies::interface_type::N9),
+                    n9.to_ie(),
+                ],
+            ),
+            n3_removal(),
+            ies::far_id(2),
+        ],
+    );
+    let uplink_far = Ie::grouped(
+        t::CREATE_FAR,
+        vec![
+            ies::far_id(1),
+            ies::apply_action(apply_action::FORW),
+            Ie::grouped(
+                t::FORWARDING_PARAMETERS,
+                vec![
+                    ies::destination_interface(interface::CORE),
+                    ies::interface_type(ies::interface_type::N9),
+                    anchor.outer_header().to_ie(),
+                ],
+            ),
+        ],
+    );
+    let downlink_far = Ie::grouped(
+        t::CREATE_FAR,
+        vec![ies::far_id(2), ies::apply_action(apply_action::DROP)],
+    );
+    let smf = match n4.node_id() {
+        NodeId::Ipv4(a) => Some(*a),
+        _ => None,
+    };
+    let response = n4
+        .request(
+            m::SESSION_ESTABLISHMENT_REQUEST,
+            Some(0),
+            vec![
+                n4.node_id().to_ie(),
+                FSeid {
+                    seid: local_seid,
+                    ipv4: smf,
+                    ipv6: None,
+                }
+                .to_ie(),
+                uplink_pdr,
+                downlink_pdr,
+                uplink_far,
+                downlink_far,
+            ],
+        )
+        .await;
+    let release = || {
+        release_f_teid(n4, &n3);
+        release_f_teid(n4, &n9);
+    };
+    let response = match response {
+        Ok(r) => r,
+        Err(e) => {
+            release();
+            return Err(e);
+        }
+    };
+    let tunnels = (|| {
+        let missing = N4Error::Pfcp(corus_pfcp::Error::Missing("F-SEID"));
+        let upf_seid = FSeid::from_ie(response.ie(t::F_SEID).ok_or(missing)?)?.seid;
+        Ok::<_, N4Error>((
+            upf_seid,
+            created_or_given(&response, 1, &n3)?,
+            created_or_given(&response, 2, &n9)?,
+        ))
+    })();
+    let (upf_seid, n3, n9) = match tunnels {
+        Ok(t) => t,
+        Err(e) => {
+            release();
+            return Err(e);
+        }
+    };
+    n4.set_remote_seid(local_seid, Some(upf_seid));
+    Ok(Edge {
+        upf,
+        local_seid,
+        upf_seid,
+        n3,
+        n9,
+    })
 }
 
 /// An MA PDU session's steering (ATSSS, ADR 0014).

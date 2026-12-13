@@ -371,13 +371,22 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         .map(|s| s.framed_routes.clone())
         .unwrap_or_default();
     // The UPF (step 8): by DNN, slice and the UE's tracking area, then
-    // load.
+    // load. Where no UPF for the DNN serves the tracking area, one for the
+    // DNN anywhere is the anchor, and one serving the area an intermediate
+    // UPF in front of it (ADR 0016).
     let tac = serde_json::to_value(&data.ue_location)
         .ok()
         .and_then(|l| l["nrLocation"]["tai"]["tac"].as_str().map(str::to_string));
-    let Some(upf) = crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, tac.as_deref(), |i| {
-        smf.sessions_on(i)
-    }) else {
+    let load = |i| smf.sessions_on(i);
+    let selected = match crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, tac.as_deref(), load) {
+        Some(upf) => Some((upf, None)),
+        None => tac.as_deref().and_then(|tac| {
+            let edge = crate::upf::select_edge(&smf.upfs, &s_nssai, tac, load)?;
+            let anchor = crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, None, load)?;
+            Some((anchor, Some(edge)))
+        }),
+    };
+    let Some((upf, edge_upf)) = selected else {
         tracing::warn!(%supi, dnn = %dnn.config.dnn, ?tac, "no UPF for the session");
         return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
     };
@@ -521,14 +530,18 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         // An MA PDU session, if the UE asked, the SMF does ATSSS and the
         // subscription allows (TS 23.502 §4.22.2.1); else a single-access
         // one.
-        multi_access: (data.ma_request_ind == Some(true) && smf.config.atsss && policy.atsss_allowed).then(|| {
-            session::MultiAccess {
-                mode: smf.config.atsss_steering_mode.value(),
-                pmf: smf.config.atsss_pmf,
-            }
+        // Not behind an intermediate UPF, which relays one N3 tunnel.
+        multi_access: (data.ma_request_ind == Some(true)
+            && smf.config.atsss
+            && policy.atsss_allowed
+            && edge_upf.is_none())
+        .then(|| session::MultiAccess {
+            mode: smf.config.atsss_steering_mode.value(),
+            pmf: smf.config.atsss_pmf,
         }),
         atsss: None,
         bridge: None,
+        edge: None,
     };
     if data.ma_request_ind == Some(true) && context.multi_access.is_none() {
         tracing::info!(%supi, psi, "MA PDU session not allowed: a single-access one instead");
@@ -588,7 +601,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
             proxying: dnn.config.proxying,
             ethernet_inactivity: dnn.config.ethernet_inactivity,
             smf_tunnel: ue_ipv6.filter(|_| !unstructured).and(smf.gtpu_tunnel(local_seid)),
-            redundant: smf.config.redundant_5qis.contains(&policy.five_qi),
+            redundant: smf.config.redundant_5qis.contains(&policy.five_qi) && edge_upf.is_none(),
             multi_access: context.multi_access,
             tsc: dnn.config.tsc && pdu_session_type == gsm::PDU_SESSION_TYPE_ETHERNET,
             n6_tunnel: dnn
@@ -617,6 +630,40 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
             return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
         }
     };
+    // The intermediate UPF, and the anchor's downlink to it.
+    if let Some(edge_upf) = edge_upf {
+        let edge = match session::establish_edge(smf.n4(edge_upf), edge_upf, smf.next_seid(), established.upf_n3).await
+        {
+            Ok(edge) => match session::forward_downlink(smf.n4(upf), established.upf_seid, edge.n9, None).await {
+                Ok(()) => Ok(edge),
+                Err(e) => {
+                    let _ = session::delete(smf.n4(edge_upf), edge.upf_seid).await;
+                    smf.n4(edge_upf).set_remote_seid(edge.local_seid, None);
+                    Err(e)
+                }
+            },
+            Err(e) => Err(e),
+        };
+        match edge {
+            Ok(edge) => {
+                tracing::info!(%supi, psi, anchor = upf, edge = edge_upf, edge_n3 = %edge.n3, "intermediate UPF in front of the anchor");
+                context.edge = Some(edge);
+            }
+            Err(e) => {
+                tracing::warn!(%supi, error = %e, "PFCP session establishment at the intermediate UPF failed");
+                let _ = session::delete(smf.n4(upf), established.upf_seid).await;
+                smf.n4(upf).set_remote_seid(local_seid, None);
+                release(ue_ipv4, ue_ipv6);
+                if let Some(uri) = &context.sm_policy {
+                    smf.delete_sm_policy(uri).await;
+                }
+                if let Some(charging) = &context.charging {
+                    smf.close_charging(&context, charging, &Default::default()).await;
+                }
+                return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
+            }
+        }
+    }
     context.upf_seid = established.upf_seid;
     context.upf_n3 = established.upf_n3;
     context.upf_n3_redundant = established.upf_n3_redundant;
@@ -859,7 +906,7 @@ async fn update(
     match data.up_cnx_state.as_ref() {
         Some(UpCnxState::Known(UpCnxStateKnown::Deactivated)) => {
             smf.set_extra_tunnels(&reference, Vec::new()).await;
-            session::buffer_downlink(smf.n4(context.upf), context.upf_seid)
+            session::buffer_downlink(smf.n4(context.access().0), context.access().1)
                 .await
                 .map_err(|e| {
                     tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
@@ -923,7 +970,7 @@ async fn update(
                 if context.upf_n3_redundant.is_some() && second.is_none() {
                     tracing::info!(supi = %context.supi, "no second gNB tunnel: no redundant transmission");
                 }
-                session::forward_downlink(smf.n4(context.upf), context.upf_seid, gnb, second)
+                session::forward_downlink(smf.n4(context.access().0), context.access().1, gnb, second)
                     .await
                     .map_err(|e| {
                         tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
@@ -1036,8 +1083,8 @@ async fn update(
                     Some(((gnb, flows), extra)) => {
                         let moved = context.gnb_n3 == Some(gnb)
                             || match session::switch_downlink(
-                                smf.n4(context.upf),
-                                context.upf_seid,
+                                smf.n4(context.access().0),
+                                context.access().1,
                                 gnb,
                                 context.upf_n3_redundant.is_some(),
                             )
@@ -1064,7 +1111,7 @@ async fn update(
                 let (kind, transfer) = match answer {
                     Some(flows) => (
                         info_type::PDU_RES_MOD_CFM,
-                        n2::modify_confirm_transfer(&flows, context.upf_n3),
+                        n2::modify_confirm_transfer(&flows, context.n3()),
                     ),
                     None => (
                         info_type::PDU_RES_MOD_IND_FAIL,
@@ -1080,10 +1127,11 @@ async fn update(
             info_type::PATH_SWITCH_SETUP_FAIL | info_type::HANDOVER_RES_ALLOC_FAIL => {
                 tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, kind, "the handover's target could not take the session; user plane deactivated");
                 if context.indirect_forwarding.is_some() {
-                    smf.end_forwarding(&reference, context.upf, context.upf_seid).await;
+                    smf.end_forwarding(&reference, context.access().0, context.access().1)
+                        .await;
                 }
                 smf.set_extra_tunnels(&reference, Vec::new()).await;
-                session::buffer_downlink(smf.n4(context.upf), context.upf_seid)
+                session::buffer_downlink(smf.n4(context.access().0), context.access().1)
                     .await
                     .map_err(|e| {
                         tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
@@ -1127,7 +1175,7 @@ async fn update(
                     "n2SmInfo": { "contentId": "n2SmInfo" },
                     "n2SmInfoType": info_type::PATH_SWITCH_REQ_ACK,
                 });
-                let transfer = n2::path_switch_acknowledge_transfer(context.upf_n3);
+                let transfer = n2::path_switch_acknowledge_transfer(context.n3());
                 return Ok(Multipart::new(body, vec![Part::new("n2SmInfo", NGAP, transfer)]).into_response());
             }
             other => {
@@ -1351,8 +1399,8 @@ impl Smf {
         // The target has its own tunnels: the source's additional ones go.
         self.set_extra_tunnels(reference, Vec::new()).await;
         session::switch_downlink(
-            self.n4(context.upf),
-            context.upf_seid,
+            self.n4(context.access().0),
+            context.access().1,
             gnb,
             context.upf_n3_redundant.is_some(),
         )
@@ -1645,6 +1693,12 @@ impl Smf {
         if c.extra_tunnels == extra {
             return;
         }
+        // An intermediate UPF relays the downlink in one tunnel, whatever
+        // the QoS flow: the flows stay on the gNB's main tunnel.
+        if c.edge.is_some() {
+            tracing::info!(supi = %c.supi, "additional downlink tunnels not used behind an intermediate UPF");
+            return;
+        }
         match session::set_extra_tunnels(self.n4(c.upf), c.upf_seid, &c.qos, &c.extra_tunnels, &extra).await {
             Ok(()) => {
                 tracing::info!(supi = %c.supi, psi = c.pdu_session_id, tunnels = extra.len(), "additional downlink tunnels");
@@ -1900,7 +1954,8 @@ impl Smf {
                 let forwarding = match &admitted.forwarding {
                     Some((tunnel, flows)) if context.direct_forwarding => Some((*tunnel, flows.as_slice())),
                     Some((tunnel, flows)) => {
-                        match session::create_forwarding(self.n4(context.upf), context.upf_seid, *tunnel).await {
+                        match session::create_forwarding(self.n4(context.access().0), context.access().1, *tunnel).await
+                        {
                             Ok(relay) => {
                                 self.with_context(reference, |c| c.indirect_forwarding = Some(relay.teid));
                                 Some((relay, flows.as_slice()))
@@ -1947,7 +2002,7 @@ impl Smf {
                     // The source may still be forwarding: the relay goes a
                     // little later (TS 23.502 §4.9.1.3.3).
                     let smf = self.clone();
-                    let (reference, upf, seid) = (reference.to_string(), context.upf, context.upf_seid);
+                    let (reference, (upf, seid)) = (reference.to_string(), context.access());
                     tokio::spawn(async move {
                         tokio::time::sleep(FORWARDING_HOLD).await;
                         smf.end_forwarding(&reference, upf, seid).await;
@@ -1962,7 +2017,8 @@ impl Smf {
                     c.handover_failed.clear();
                 });
                 if context.indirect_forwarding.is_some() {
-                    self.end_forwarding(reference, context.upf, context.upf_seid).await;
+                    self.end_forwarding(reference, context.access().0, context.access().1)
+                        .await;
                 }
                 tracing::info!(%supi, psi, "handover cancelled");
                 Ok(Multipart::new(json!({ "hoState": "CANCELLED" }), vec![]).into_response())
@@ -1999,6 +2055,22 @@ impl Smf {
             })
     }
 
+    /// Delete an intermediate UPF's PFCP session (ADR 0016).
+    async fn delete_edge(&self, edge: &session::Edge) {
+        if let Err(e) = session::delete(self.n4(edge.upf), edge.upf_seid).await {
+            tracing::warn!(upf = edge.upf, error = %e, "PFCP session deletion at the intermediate UPF failed");
+        }
+        self.forget_edge(edge);
+    }
+
+    /// Forget an intermediate UPF's PFCP session: its SEID and TEIDs.
+    fn forget_edge(&self, edge: &session::Edge) {
+        let n4 = self.n4(edge.upf);
+        n4.set_remote_seid(edge.local_seid, None);
+        n4.release_teid(edge.n3.teid);
+        n4.release_teid(edge.n9.teid);
+    }
+
     /// Release the session's user plane and address ahead of its SM
     /// context, as at a UE-requested release (TS 23.502 §4.3.4.2 step 2):
     /// the PFCP session is deleted (its last usage kept for charging) and
@@ -2007,6 +2079,10 @@ impl Smf {
         let Ok(context) = self.context(reference) else { return };
         if context.pfcp_released {
             return;
+        }
+        if let Some(edge) = context.edge {
+            self.delete_edge(&edge).await;
+            self.with_context(reference, |c| c.edge = None);
         }
         self.n4(context.upf).set_remote_seid(context.local_seid, None);
         let last = match session::delete(self.n4(context.upf), context.upf_seid).await {
@@ -2046,6 +2122,9 @@ impl Smf {
         };
         self.keep(reference);
         self.events.released(&(&context).into());
+        if let Some(edge) = context.edge {
+            self.delete_edge(&edge).await;
+        }
         self.n4(context.upf).set_remote_seid(context.local_seid, None);
         let last = if context.pfcp_released {
             Ok(context.final_usage)
@@ -2089,7 +2168,7 @@ impl Smf {
         }
         self.n4(context.upf).release_teid(context.upf_n3.teid);
         if let Some(teid) = context.indirect_forwarding {
-            self.n4(context.upf).release_teid(teid);
+            self.n4(context.access().0).release_teid(teid);
         }
         if let Some(uri) = &context.sm_policy {
             self.delete_sm_policy(uri).await;
@@ -2298,17 +2377,27 @@ impl Smf {
     /// §4.4.2): each is released, with cause #39 so that the UE
     /// establishes it again.
     pub async fn upf_lost(self: Arc<Self>, upf: usize) {
+        let mut lost_edges = Vec::new();
         let references: Vec<String> = {
             let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
             contexts
                 .iter_mut()
-                .filter(|(_, c)| c.upf == upf)
+                .filter(|(_, c)| c.uses_upf(upf))
                 .map(|(r, c)| {
-                    c.pfcp_released = true;
+                    if c.upf == upf {
+                        c.pfcp_released = true;
+                    }
+                    // A lost intermediate UPF: nothing there to delete.
+                    if let Some(edge) = c.edge.take_if(|e| e.upf == upf) {
+                        lost_edges.push(edge);
+                    }
                     r.clone()
                 })
                 .collect()
         };
+        for edge in lost_edges {
+            self.forget_edge(&edge);
+        }
         for reference in &references {
             self.keep(reference);
         }
@@ -2446,7 +2535,7 @@ impl Smf {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|(_, c)| c.local_seid == local_seid)
+            .find(|(_, c)| c.has_seid(local_seid))
             .map(|(r, c)| (r.clone(), c.clone()));
         let Some((reference, context)) = found else { return };
         let current = |t: &session::Tunnel| {
@@ -2458,7 +2547,7 @@ impl Smf {
         };
         tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, %gnb, teid, "the gNB lost the session's tunnel; user plane deactivated");
         self.set_extra_tunnels(&reference, Vec::new()).await;
-        if let Err(e) = session::buffer_downlink(self.n4(context.upf), context.upf_seid).await {
+        if let Err(e) = session::buffer_downlink(self.n4(context.access().0), context.access().1).await {
             tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
             return;
         }
@@ -2636,7 +2725,7 @@ impl Smf {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .find(|c| c.local_seid == local_seid)
+            .find(|c| c.has_seid(local_seid))
             .cloned()
         else {
             return;
@@ -2650,7 +2739,7 @@ impl Smf {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter_mut()
-                .find(|(_, c)| c.local_seid == local_seid)
+                .find(|(_, c)| c.has_seid(local_seid))
                 .map(|(r, c)| {
                     c.buffering = true;
                     r.clone()
@@ -2679,9 +2768,9 @@ impl Smf {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .values()
-                .any(|c| c.local_seid == local_seid && c.gnb_n3.is_none());
+                .any(|c| c.has_seid(local_seid) && c.gnb_n3.is_none());
             if still_down {
-                let _ = session::buffer_downlink(smf.n4(context.upf), context.upf_seid).await;
+                let _ = session::buffer_downlink(smf.n4(context.access().0), context.access().1).await;
             }
         });
     }
@@ -2792,6 +2881,7 @@ pub(crate) mod tests {
             multi_access: None,
             atsss: None,
             bridge: None,
+            edge: None,
         }
     }
 

@@ -231,9 +231,15 @@ Items that need the UPF too name the item in
 - [ ] **F4b** UPFs discovered through the NRF (`upfInfo`): waits on the UPF
   registering there (UPF F13).
 - [ ] **F5** Uplink classifier, branching point, I-UPF and N9; handover with
-  a UPF change. The UPF side is done (UPF F3: N9 tunnels and the uplink
-  classifier in XDP); the SMF's part (inserting a ULCL or I-UPF, two N4
-  sessions per PDU session, N9 tunnels between them) is not.
+  a UPF change. Design in ADR 0016; the UPF side is UPF F3. Built in steps:
+  - [x] An intermediate UPF at establishment, when no UPF for the DNN
+    serves the UE's tracking area: its own PFCP session relaying N3 and
+    N9, the anchor's downlink to it, buffering and downlink data reports
+    there; release deletes both, a lost one releases the session, kept
+    contexts restore it.
+  - [ ] I-UPF insertion, relocation and removal at an Xn handover.
+  - [ ] The same at an N2 handover.
+  - [ ] Uplink classifiers for DNAIs (`routeToLocs`), and UP_PATH_CH.
 - [ ] **F6** SM context retrieve and `send-mo-data`. Waits on others:
   retrieve answers with the EPS PDN connection (`ueEpsPdnConnection`,
   required) for N26 mobility, which needs F11, and with the SM context

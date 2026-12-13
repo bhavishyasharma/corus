@@ -17,7 +17,7 @@ use corus_nas::gsm::{self, GsmBody, GsmMessage};
 use corus_nas::security::header_type;
 use corus_nas::types::{MobileIdentity, Ngksi, SNssai, STmsi};
 use corus_ngap::*;
-use corus_pfcp::ies::{OuterHeaderCreation, apply_action, read_apply_action};
+use corus_pfcp::ies::{FTeid, OuterHeaderCreation, apply_action, far_id, pdr_id, read_apply_action};
 use corus_pfcp::types::{ie as t, message as m};
 
 const GNB_N3: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
@@ -3450,6 +3450,176 @@ async fn upf_selection() {
     release_complete(&gnb, &mut ue, amf_id, 2).await;
     until("the third UPF's session released", || smf.session_count() == 1).await;
     assert_eq!(smf.sessions_on(1), 1);
+}
+
+/// An intermediate UPF (ADR 0016): no UPF for the DNN serves the UE's
+/// tracking area, so the anchor is one that serves the DNN elsewhere and a
+/// UPF serving the area is put in front of it. The gNB's tunnel goes to the
+/// intermediate UPF, which tunnels the uplink to the anchor's F-TEID over
+/// N9; the anchor's downlink goes to the intermediate UPF's N9 F-TEID; the
+/// release deletes both PFCP sessions.
+#[tokio::test]
+async fn intermediate_upf_at_establishment() {
+    let edge = FakeUpf::start().await;
+    let a2 = edge.addr;
+    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        // The anchor serves another tracking area than the gNB's (000001);
+        // the second UPF serves the gNB's, but not the DNN.
+        c.upfs[0].tacs = vec!["000099".into()];
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a2,
+            dnns: vec!["edge-only".into()],
+            tacs: vec!["000001".into()],
+            ..Default::default()
+        });
+    }))
+    .await;
+    let (anchor, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+
+    // Two PFCP sessions: the anchor's, then the intermediate UPF's.
+    let at_anchor = anchor.received(m::SESSION_ESTABLISHMENT_REQUEST);
+    let at_edge = edge.received(m::SESSION_ESTABLISHMENT_REQUEST);
+    assert_eq!((at_anchor.len(), at_edge.len()), (1, 1));
+    let teid_of = |r: &corus_pfcp::Message, pdr: u16| -> u32 {
+        let created = r
+            .all(t::CREATED_PDR)
+            .find(|p| p.child(t::PDR_ID) == Some(&pdr_id(pdr)))
+            .unwrap();
+        match FTeid::from_ie(created.child(t::F_TEID).unwrap()).unwrap() {
+            FTeid::Assigned { teid, .. } => teid,
+            other => panic!("{other:?}"),
+        }
+    };
+    let responses = |upf: &FakeUpf| upf.responses(m::SESSION_ESTABLISHMENT_RESPONSE);
+    let (anchor_n3, edge_n3, edge_n9) = (
+        teid_of(&responses(anchor)[0], 1),
+        teid_of(&responses(&edge)[0], 1),
+        teid_of(&responses(&edge)[0], 2),
+    );
+    // The edge's uplink goes on to the anchor's F-TEID.
+    let uplink_far = at_edge[0]
+        .all(t::CREATE_FAR)
+        .find(|f| f.child(t::FAR_ID) == Some(&far_id(1)))
+        .unwrap();
+    let ohc = uplink_far
+        .child(t::FORWARDING_PARAMETERS)
+        .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
+        .unwrap();
+    assert_eq!(
+        OuterHeaderCreation::from_ie(ohc).unwrap(),
+        OuterHeaderCreation::v4(anchor_n3, UPF_N3)
+    );
+    // The anchor's downlink goes to the edge's N9 F-TEID.
+    until("the anchor's downlink to the edge", || {
+        anchor.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|r| {
+            r.ie(t::UPDATE_FAR)
+                .and_then(|f| f.child(t::UPDATE_FORWARDING_PARAMETERS))
+                .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
+                .is_some_and(|o| OuterHeaderCreation::from_ie(o).unwrap() == OuterHeaderCreation::v4(edge_n9, UPF_N3))
+        })
+    })
+    .await;
+    // The gNB sends the uplink to the edge.
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let transfer: PDUSessionResourceSetupRequestTransfer =
+        decode_value(&items.0[0].pdu_session_resource_setup_request_transfer.0).unwrap();
+    use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as T;
+    let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) =
+        find_ie!(transfer.protocol_i_es, T::Id_UL_NGU_UP_TNLInformation)
+    else {
+        panic!()
+    };
+    assert_eq!(tunnel.gtp_teid.0, edge_n3.to_be_bytes().to_vec());
+
+    // The gNB's tunnel goes to the edge, not the anchor.
+    let _accept = ue.read(&items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    let before = anchor.received(m::SESSION_MODIFICATION_REQUEST).len();
+    gnb.send(setup_response(amf_id, 1)).await;
+    until("the edge's downlink to the gNB", || {
+        last_far_action(&edge) == Some(apply_action::FORW)
+    })
+    .await;
+    assert_eq!(anchor.received(m::SESSION_MODIFICATION_REQUEST).len(), before);
+    assert_eq!((smf.sessions_on(0), smf.sessions_on(1)), (1, 1));
+
+    // The UE releases the session: both PFCP sessions go.
+    let release = GsmMessage::new(1, 5, GsmBody::ReleaseRequest);
+    let mut ul = GmmMessage::new(GmmBody::UlNasTransport {
+        payload_container_type: 1,
+        payload_container: release.encode().unwrap(),
+    });
+    ul.ies.set(iei::PDU_SESSION_ID, vec![1]).unwrap();
+    gnb.uplink_nas(
+        amf_id,
+        RAN_ID,
+        ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ul),
+    )
+    .await;
+    until("both PFCP sessions deleted", || {
+        !anchor.received(m::SESSION_DELETION_REQUEST).is_empty()
+            && !edge.received(m::SESSION_DELETION_REQUEST).is_empty()
+    })
+    .await;
+}
+
+/// Behind an intermediate UPF, the UE's CM-IDLE buffers there; its
+/// downlink data report pages the UE. A lost intermediate UPF releases the
+/// session, and the anchor's PFCP session is deleted.
+#[tokio::test]
+async fn intermediate_upf_buffers_pages_and_is_lost() {
+    let edge = FakeUpf::start().await;
+    let a2 = edge.addr;
+    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        c.upfs[0].tacs = vec!["000099".into()];
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a2,
+            dnns: vec!["edge-only".into()],
+            tacs: vec!["000001".into()],
+            ..Default::default()
+        });
+    }))
+    .await;
+    let (anchor, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    idle_with_session(&mut gnb, &mut ue, &edge).await;
+    assert!(
+        anchor.received(m::SESSION_MODIFICATION_REQUEST).iter().all(|r| r
+            .ie(t::UPDATE_FAR)
+            .and_then(|f| f.child(t::APPLY_ACTION))
+            .is_none_or(|a| read_apply_action(a).unwrap() == apply_action::FORW)),
+        "the anchor keeps forwarding to the edge"
+    );
+
+    edge.report_downlink_data().await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_Paging(_),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected paging")
+    };
+
+    // The intermediate UPF restarts: the session is released.
+    edge.restart(true).await;
+    until("the session released", || smf.session_count() == 0).await;
+    assert_eq!(anchor.received(m::SESSION_DELETION_REQUEST).len(), 1);
+    assert!(edge.received(m::SESSION_DELETION_REQUEST).is_empty());
 }
 
 /// The SMF's SM contexts, as its UDSF Records keep them.
