@@ -240,7 +240,9 @@ Items that need the UPF too name the item in
   - [x] I-UPF insertion, relocation and removal at an Xn handover, from
     the UE's new tracking area; the old edge's session deleted after the
     forwarding hold.
-  - [ ] The same at an N2 handover.
+  - [x] The same at an N2 handover, from the target's TAI: the target
+    prepared with the new UPF, forwarding through the source's, the old
+    one deleted after the hold; a cancel drops the prepared one.
   - [ ] Uplink classifiers for DNAIs (`routeToLocs`), and UP_PATH_CH.
 - [ ] **F6** SM context retrieve and `send-mo-data`. Waits on others:
   retrieve answers with the EPS PDN connection (`ueEpsPdnConnection`,

@@ -1,6 +1,6 @@
 # ADR 0016: Intermediate UPFs and uplink classifiers in the SMF
 
-- Status: accepted (steps 1 and 2 built)
+- Status: accepted (steps 1 to 3 built)
 - Date: 2026-12-13
 
 ## Context
@@ -185,9 +185,14 @@ The edge is part of the kept SM context. At restart:
    so packets in flight drain. If the new edge can't be set up, the switch
    goes on with the current UPFs. Multi-access and redundant sessions keep
    their UPFs.
-3. **I-UPF at N2 handover.** As step 2, with the target's tunnel set up at
-   the new edge in preparation. Indirect forwarding goes through the
-   source's gNB-side UPF.
+3. **I-UPF at N2 handover.** As step 2, from the target's TAI in the
+   HANDOVER REQUIRED (the AMF passes `targetId` with `hoState`
+   PREPARING). In preparation, the new edge is set up and the target gets
+   its uplink tunnel; the target's acknowledge sets its downlink.
+   Indirect forwarding goes through the source's gNB-side UPF. When the UE
+   arrives, the PSA's downlink moves to the new edge (or the target). The
+   old edge goes after the forwarding hold. A cancelled handover deletes
+   the prepared edge.
 4. **UL CL for DNAIs.** UPF `dnais`; `routeToLocs` inserts, changes and
    removes the classifier. Local flow PDRs, the downlink from N6, the
    edge's URR in the session's usage. UP_PATH_CH events.

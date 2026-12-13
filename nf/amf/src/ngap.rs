@@ -949,3 +949,27 @@ pub fn read_tac(t: &TAC) -> Option<u32> {
     let [a, b, c] = <[u8; 3]>::try_from(t.0.as_slice()).ok()?;
     Some(u32::from_be_bytes([0, a, b, c]))
 }
+
+/// A HANDOVER REQUIRED's target NG-RAN node as an `NgRanTargetId` (TS
+/// 29.518): its Global gNB ID and the TAI it selected, for the SMFs.
+pub fn target_id(t: &TargetRANNodeID) -> Option<serde_json::Value> {
+    let GlobalRANNodeID::GlobalGNB_ID(gnb) = &t.global_ran_node_id else {
+        return None;
+    };
+    let GNB_ID::GNB_ID(bits) = &gnb.gnb_id else {
+        return None;
+    };
+    let value = bits.0.iter().fold(0u32, |acc, bit| (acc << 1) | u32::from(*bit));
+    let width = if bits.0.len() > 24 { 8 } else { 6 };
+    let plmn = |p: PlmnId| serde_json::json!({ "mcc": p.mcc, "mnc": p.mnc });
+    Some(serde_json::json!({
+        "ranNodeId": {
+            "plmnId": plmn(read_plmn(&gnb.plmn_identity)?),
+            "gNbId": { "bitLength": bits.0.len(), "gNBValue": format!("{value:0width$x}") },
+        },
+        "tai": {
+            "plmnId": plmn(read_plmn(&t.selected_tai.plmn_identity)?),
+            "tac": format!("{:06x}", read_tac(&t.selected_tai.tac)?),
+        },
+    }))
+}

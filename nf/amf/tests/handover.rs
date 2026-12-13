@@ -305,12 +305,17 @@ async fn xn_handover() {
 /// HANDOVER REQUIRED from the source, naming gNB `target_gnb`; `direct`:
 /// the source can forward data to it directly.
 fn handover_required(amf_id: u64, target_gnb: u32, direct: bool) -> NGAP_PDU {
+    handover_required_in(amf_id, target_gnb, direct, 1)
+}
+
+/// [`handover_required`], the target in tracking area `tac`.
+fn handover_required_in(amf_id: u64, target_gnb: u32, direct: bool, tac: u32) -> NGAP_PDU {
     use HandoverRequiredProtocolIEs_EntryValue as V;
     let target = TargetID::TargetRANNodeID(TargetRANNodeID {
         global_ran_node_id: global_gnb_id(target_gnb),
         selected_tai: TAI {
             plmn_identity: plmn(),
-            tac: TAC(vec![0, 0, 1]),
+            tac: TAC(tac.to_be_bytes()[1..].to_vec()),
             ie_extensions: None,
         },
         ie_extensions: None,
@@ -345,6 +350,11 @@ fn handover_required(amf_id: u64, target_gnb: u32, direct: bool) -> NGAP_PDU {
 
 /// The HANDOVER REQUEST at the target: its AMF UE NGAP ID.
 async fn expect_handover_request(target: &mut Gnb, ue: &Ue) -> u64 {
+    expect_handover_request_uplink(target, ue).await.0
+}
+
+/// [`expect_handover_request`], with the session's uplink TEID.
+async fn expect_handover_request_uplink(target: &mut Gnb, ue: &Ue) -> (u64, u32) {
     let NGAP_PDU::InitiatingMessage(InitiatingMessage {
         value: InitiatingMessageValue::Id_HandoverResourceAllocation(request),
         ..
@@ -373,7 +383,8 @@ async fn expect_handover_request(target: &mut Gnb, ue: &Ue) -> u64 {
         panic!()
     };
     assert_eq!(tunnel.transport_layer_address.0.clone().into_vec(), UPF_N3.octets());
-    find_ie!(ies, R::Id_AMF_UE_NGAP_ID).unwrap().0
+    let teid = u32::from_be_bytes(tunnel.gtp_teid.0.clone().try_into().unwrap());
+    (find_ie!(ies, R::Id_AMF_UE_NGAP_ID).unwrap().0, teid)
 }
 
 /// HANDOVER REQUEST ACKNOWLEDGE from the target, admitting session 1 and
@@ -481,18 +492,7 @@ async fn n2_handover() {
         "still to the source until the UE arrives"
     );
 
-    use HandoverNotifyProtocolIEs_EntryValue as V;
-    let ies = ies!(HandoverNotifyProtocolIEs, HandoverNotifyProtocolIEs_Entry, V;
-        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(target_id))),
-        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(TARGET_RAN_ID))),
-        (ID_USER_LOCATION_INFORMATION, IGNORE, Id_UserLocationInformation(uli())),
-    );
-    target
-        .send(initiating(
-            ID_HANDOVER_NOTIFICATION,
-            InitiatingMessageValue::Id_HandoverNotification(HandoverNotify { protocol_i_es: ies }),
-        ))
-        .await;
+    handover_notify(&mut target, target_id).await;
     until("the downlink to the target", || downlink_teid(upf) == Some(TARGET_TEID)).await;
     assert!(end_marker_requested(upf), "End Marker down the source's tunnel");
     let release = source.expect_release().await;
@@ -877,17 +877,6 @@ fn chosen_teid(upf: &FakeUpf, nth: usize, pdr: u16) -> u32 {
 #[tokio::test]
 async fn xn_handover_inserts_and_removes_an_intermediate_upf() {
     let edge = FakeUpf::start().await;
-    let a2 = edge.addr;
-    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
-        c.upfs[0].tacs = vec!["000001".into()];
-        c.upfs.push(corus_smf::config::UpfConfig {
-            n4: a2,
-            dnns: vec!["edge-only".into()],
-            tacs: vec!["000002".into()],
-            ..Default::default()
-        });
-    }))
-    .await;
     let Setup {
         core,
         mut source,
@@ -895,7 +884,7 @@ async fn xn_handover_inserts_and_removes_an_intermediate_upf() {
         ue: _ue,
         amf_id,
         ..
-    } = connected_with_session_on(core).await;
+    } = connected_with_an_edge_for_tac_2(&edge).await;
     let anchor = core.upf.as_ref().unwrap();
     assert!(edge.received(m::SESSION_ESTABLISHMENT_REQUEST).is_empty());
 
@@ -920,4 +909,136 @@ async fn xn_handover_inserts_and_removes_an_intermediate_upf() {
     })
     .await;
     assert_eq!(core.smf.as_ref().unwrap().sessions_on(1), 0);
+}
+
+/// HANDOVER NOTIFY from the target: the UE arrived.
+async fn handover_notify(target: &mut Gnb, target_id: u64) {
+    use HandoverNotifyProtocolIEs_EntryValue as V;
+    let ies = ies!(HandoverNotifyProtocolIEs, HandoverNotifyProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(target_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(TARGET_RAN_ID))),
+        (ID_USER_LOCATION_INFORMATION, IGNORE, Id_UserLocationInformation(uli())),
+    );
+    target
+        .send(initiating(
+            ID_HANDOVER_NOTIFICATION,
+            InitiatingMessageValue::Id_HandoverNotification(HandoverNotify { protocol_i_es: ies }),
+        ))
+        .await;
+}
+
+/// A core whose UPF serves tracking area 1 and an intermediate UPF
+/// (`edge`) tracking area 2, with a session on the first.
+async fn connected_with_an_edge_for_tac_2(edge: &FakeUpf) -> Setup {
+    let a2 = edge.addr;
+    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        c.upfs[0].tacs = vec!["000001".into()];
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a2,
+            dnns: vec!["edge-only".into()],
+            tacs: vec!["000002".into()],
+            ..Default::default()
+        });
+    }))
+    .await;
+    connected_with_session_on(core).await
+}
+
+/// N2 handover into a tracking area only an intermediate UPF serves (ADR
+/// 0016): the target is prepared with the intermediate UPF's uplink tunnel
+/// and its downlink; forwarding goes through the anchor, still the
+/// source's UPF; when the UE arrives, the anchor's downlink moves to the
+/// intermediate UPF, with an End Marker down the old path.
+#[tokio::test]
+async fn n2_handover_inserts_an_intermediate_upf() {
+    let edge = FakeUpf::start().await;
+    let Setup {
+        core,
+        mut source,
+        mut target,
+        ue,
+        amf_id,
+        ..
+    } = connected_with_an_edge_for_tac_2(&edge).await;
+    let anchor = core.upf.as_ref().unwrap();
+
+    source.send(handover_required_in(amf_id, TARGET_GNB, false, 2)).await;
+    let (target_id, uplink) = expect_handover_request_uplink(&mut target, &ue).await;
+    assert_eq!(edge.received(m::SESSION_ESTABLISHMENT_REQUEST).len(), 1);
+    assert_eq!(
+        uplink,
+        chosen_teid(&edge, 0, 1),
+        "the target's uplink to the intermediate UPF"
+    );
+    target.send(handover_request_acknowledge(target_id)).await;
+    let (relay, _) = expect_handover_command(&mut source, amf_id)
+        .await
+        .expect("data forwarding");
+    assert_eq!(relay.0, UPF_N3);
+    assert_eq!(
+        created_far_tunnel(anchor),
+        Some((FORWARDING_TEID, TARGET_N3)),
+        "forwarding through the anchor"
+    );
+    assert_eq!(
+        downlink_teid(&edge),
+        Some(TARGET_TEID),
+        "the intermediate UPF's downlink to the target"
+    );
+    assert_eq!(
+        downlink_teid(anchor),
+        Some(SOURCE_TEID),
+        "still to the source until the UE arrives"
+    );
+
+    handover_notify(&mut target, target_id).await;
+    let n9 = chosen_teid(&edge, 0, 2);
+    until("the anchor's downlink to the intermediate UPF", || {
+        downlink_teid(anchor) == Some(n9)
+    })
+    .await;
+    assert!(end_marker_requested(anchor), "End Marker down the source's tunnel");
+    source.expect_release().await;
+    until("indirect forwarding removed", || received_ie(anchor, t::REMOVE_PDR)).await;
+    assert!(edge.received(m::SESSION_DELETION_REQUEST).is_empty());
+}
+
+/// A cancelled N2 handover into an intermediate UPF's tracking area: the
+/// intermediate UPF it was prepared with goes, and the downlink stays.
+#[tokio::test]
+async fn n2_handover_cancelled_drops_the_prepared_intermediate_upf() {
+    let edge = FakeUpf::start().await;
+    let Setup {
+        core,
+        mut source,
+        mut target,
+        ue,
+        amf_id,
+        ..
+    } = connected_with_an_edge_for_tac_2(&edge).await;
+    let anchor = core.upf.as_ref().unwrap();
+
+    source.send(handover_required_in(amf_id, TARGET_GNB, false, 2)).await;
+    let (target_id, _) = expect_handover_request_uplink(&mut target, &ue).await;
+    target.send(handover_request_acknowledge(target_id)).await;
+    expect_handover_command(&mut source, amf_id).await;
+
+    use HandoverCancelProtocolIEs_EntryValue as V;
+    let ies = ies!(HandoverCancelProtocolIEs, HandoverCancelProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID))),
+        (ID_CAUSE, IGNORE, Id_Cause(Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::HANDOVER_CANCELLED)))),
+    );
+    source
+        .send(initiating(
+            ID_HANDOVER_CANCEL,
+            InitiatingMessageValue::Id_HandoverCancel(HandoverCancel { protocol_i_es: ies }),
+        ))
+        .await;
+    source.recv().await;
+    until("the prepared intermediate UPF's session deleted", || {
+        !edge.received(m::SESSION_DELETION_REQUEST).is_empty()
+    })
+    .await;
+    assert_eq!(downlink_teid(anchor), Some(SOURCE_TEID));
 }

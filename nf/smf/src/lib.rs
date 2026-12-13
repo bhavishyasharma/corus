@@ -388,7 +388,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
             n3: u.n3,
             retain: restored
                 .iter()
-                .any(|(_, c)| (c.upf == i && !c.pfcp_released) || c.edge.is_some_and(|e| e.upf == i)),
+                .any(|(_, c)| (c.upf == i && !c.pfcp_released) || c.edges().any(|e| e.upf == i)),
         })
         .collect();
     let heartbeat = std::time::Duration::from_secs(config.n4.heartbeat_interval.max(1).into());

@@ -326,7 +326,7 @@ impl Smf {
                 self.keep(&reference);
                 continue;
             };
-            if context.upf >= self.upfs.len() || context.edge.is_some_and(|e| e.upf >= self.upfs.len()) {
+            if context.upf >= self.upfs.len() || context.edges().any(|e| e.upf >= self.upfs.len()) {
                 tracing::warn!(reference, "a kept SM context for a UPF no longer configured; dropped");
                 self.keep(&reference);
                 continue;
@@ -344,7 +344,7 @@ impl Smf {
                 n4.set_remote_seid(context.local_seid, Some(context.upf_seid));
             }
             n4.claim_teid(context.upf_n3.teid);
-            if let Some(edge) = context.edge {
+            for edge in context.edges() {
                 let n4 = self.n4(edge.upf);
                 n4.set_remote_seid(edge.local_seid, Some(edge.upf_seid));
                 n4.claim_teid(edge.n3.teid);

@@ -182,6 +182,29 @@ pub struct SmContext {
     /// (ADR 0016).
     #[serde(default)]
     pub edge: Option<Edge>,
+    /// The gNB-side UPF an N2 handover's target is prepared with, if the
+    /// target's tracking area needs a change of it (ADR 0016): it takes
+    /// over when the UE arrives.
+    #[serde(default)]
+    pub handover_access: Option<Access>,
+}
+
+/// The UPF on the gNB's side of a session (ADR 0016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Access {
+    /// The anchor, with no intermediate UPF.
+    Anchor,
+    /// An intermediate UPF.
+    Edge(Edge),
+}
+
+impl Access {
+    pub fn edge(self) -> Option<Edge> {
+        match self {
+            Access::Anchor => None,
+            Access::Edge(e) => Some(e),
+        }
+    }
 }
 
 impl SmContext {
@@ -199,12 +222,18 @@ impl SmContext {
 
     /// Whether `local_seid` is one of the session's N4 sessions.
     pub fn has_seid(&self, local_seid: u64) -> bool {
-        self.local_seid == local_seid || self.edge.is_some_and(|e| e.local_seid == local_seid)
+        self.local_seid == local_seid || self.edges().any(|e| e.local_seid == local_seid)
     }
 
     /// Whether the session uses UPF `upf`.
     pub fn uses_upf(&self, upf: usize) -> bool {
-        self.upf == upf || self.edge.is_some_and(|e| e.upf == upf)
+        self.upf == upf || self.edges().any(|e| e.upf == upf)
+    }
+
+    /// The session's intermediate UPFs: the one in use, and the one an N2
+    /// handover's target is prepared with.
+    pub fn edges(&self) -> impl Iterator<Item = Edge> {
+        self.edge.into_iter().chain(self.handover_access.and_then(Access::edge))
     }
 
     /// The session's PDU Session Resource Setup Request Transfer: the

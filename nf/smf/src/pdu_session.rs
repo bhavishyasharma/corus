@@ -488,6 +488,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         gnb_n3: None,
         extra_tunnels: Vec::new(),
         handover_target: None,
+        handover_access: None,
         handover_failed: Vec::new(),
         direct_forwarding: false,
         indirect_forwarding: None,
@@ -897,7 +898,10 @@ async fn update(
 
     if let Some(HoState::Known(state)) = data.ho_state.as_ref() {
         let n2 = part(data.n2_sm_info.as_ref()).map(|p| p.body.as_slice());
-        return smf.handover(&reference, &context, *state, n2).await;
+        let tac = serde_json::to_value(&data.target_id)
+            .ok()
+            .and_then(|t| t["tai"]["tac"].as_str().map(str::to_string));
+        return smf.handover(&reference, &context, *state, n2, tac.as_deref()).await;
     }
 
     // The AMF deactivates the user plane when the UE leaves CM-CONNECTED,
@@ -1406,55 +1410,25 @@ impl Smf {
         gnb: session::Tunnel,
         tac: Option<&str>,
     ) -> Result<SmContext, SbiError> {
-        let (supi, psi) = (&context.supi, context.pdu_session_id);
+        let supi = &context.supi;
         let failed = |e: crate::n4::N4Error| {
             tracing::warn!(%supi, error = %e, "PFCP session modification failed");
             SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
         };
-        let change = tac.and_then(|tac| self.access_change(context, tac));
-        let new_edge = match change {
+        let new_edge = match self.prepare_access(context, tac).await {
             None => {
                 self.switch_downlink(reference, context, gnb).await?;
                 return self.context(reference);
             }
-            Some(None) => None,
-            Some(Some(upf)) => {
-                match session::establish_edge(self.n4(upf), upf, self.next_seid(), context.upf_n3).await {
-                    Ok(edge) => {
-                        if let Err(e) = session::forward_downlink(self.n4(upf), edge.upf_seid, gnb, None).await {
-                            self.delete_edge(&edge).await;
-                            return Err(failed(e));
-                        }
-                        Some(edge)
-                    }
-                    Err(e) => {
-                        tracing::warn!(%supi, psi, error = %e, "no new intermediate UPF; the UPFs stay");
-                        self.switch_downlink(reference, context, gnb).await?;
-                        return self.context(reference);
-                    }
-                }
-            }
+            Some(access) => access.edge(),
         };
-        self.set_extra_tunnels(reference, Vec::new()).await;
-        // The anchor's downlink: to the new intermediate UPF, or the gNB.
-        let downlink = new_edge.map_or(gnb, |e| e.n9);
-        if let Err(e) = session::switch_downlink(self.n4(context.upf), context.upf_seid, downlink, false).await {
-            if let Some(edge) = &new_edge {
-                self.delete_edge(edge).await;
-            }
+        if let Some(edge) = &new_edge
+            && let Err(e) = session::forward_downlink(self.n4(edge.upf), edge.upf_seid, gnb, None).await
+        {
+            self.delete_edge(edge).await;
             return Err(failed(e));
         }
-        self.with_context(reference, |c| {
-            c.edge = new_edge;
-            c.gnb_n3 = Some(gnb);
-            c.handover_target = None;
-        });
-        match &new_edge {
-            Some(e) => {
-                tracing::info!(%supi, psi, edge = e.upf, edge_n3 = %e.n3, "intermediate UPF for the new tracking area")
-            }
-            None => tracing::info!(%supi, psi, "the anchor serves the new tracking area: no intermediate UPF"),
-        }
+        self.change_access(reference, context, gnb, new_edge).await?;
         if let Some(old) = context.edge {
             let smf = self.clone();
             tokio::spawn(async move {
@@ -1465,6 +1439,65 @@ impl Smf {
         let after = self.context(reference)?;
         self.router_advertisement(&after).await;
         Ok(after)
+    }
+
+    /// The gNB-side UPF a session needs for its UE in tracking area `tac`
+    /// (ADR 0016), a new intermediate UPF set up (its downlink still
+    /// dropped); `None` to keep the current one, also when the new one
+    /// cannot be set up.
+    async fn prepare_access(&self, context: &SmContext, tac: Option<&str>) -> Option<session::Access> {
+        let (supi, psi) = (&context.supi, context.pdu_session_id);
+        match tac.and_then(|tac| self.access_change(context, tac))? {
+            None => Some(session::Access::Anchor),
+            Some(upf) => match session::establish_edge(self.n4(upf), upf, self.next_seid(), context.upf_n3).await {
+                Ok(edge) => Some(session::Access::Edge(edge)),
+                Err(e) => {
+                    tracing::warn!(%supi, psi, error = %e, "no new intermediate UPF; the UPFs stay");
+                    None
+                }
+            },
+        }
+    }
+
+    /// Move the session to a new gNB-side UPF (ADR 0016), the downlink to
+    /// the gNB at `gnb` already set there: the anchor's downlink goes to
+    /// the new intermediate UPF (or the gNB), with an End Marker down the
+    /// old path. The old intermediate UPF stays for the caller to delete,
+    /// a little later, as the source may still be sending through it.
+    async fn change_access(
+        &self,
+        reference: &str,
+        context: &SmContext,
+        gnb: session::Tunnel,
+        new_edge: Option<session::Edge>,
+    ) -> Result<(), SbiError> {
+        let (supi, psi) = (&context.supi, context.pdu_session_id);
+        self.set_extra_tunnels(reference, Vec::new()).await;
+        let downlink = new_edge.map_or(gnb, |e| e.n9);
+        if let Err(e) = session::switch_downlink(self.n4(context.upf), context.upf_seid, downlink, false).await {
+            tracing::warn!(%supi, error = %e, "PFCP session modification failed");
+            if let Some(edge) = &new_edge {
+                self.delete_edge(edge).await;
+            }
+            self.with_context(reference, |c| c.handover_access = None);
+            return Err(SbiError::new(
+                Cause::SystemFailure,
+                "the UPF did not update the session",
+            ));
+        }
+        self.with_context(reference, |c| {
+            c.edge = new_edge;
+            c.gnb_n3 = Some(gnb);
+            c.handover_target = None;
+            c.handover_access = None;
+        });
+        match &new_edge {
+            Some(e) => {
+                tracing::info!(%supi, psi, edge = e.upf, edge_n3 = %e.n3, "intermediate UPF for the new tracking area")
+            }
+            None => tracing::info!(%supi, psi, "the anchor serves the new tracking area: no intermediate UPF"),
+        }
+        Ok(())
     }
 
     /// The change of intermediate UPF a session needs for its UE in
@@ -2018,25 +2051,48 @@ impl Smf {
         }
     }
 
-    /// N2 handover without a UPF change (TS 23.502 §4.9.1.3): the session's
-    /// setup information for the target; the target's tunnel, and where the
-    /// source forwards downlink data (straight to the target, or through the
-    /// UPF), in the command for the source; then the switch of the downlink
-    /// when the UE arrives, and the end of forwarding.
+    /// N2 handover (TS 23.502 §4.9.1.3): the session's setup information
+    /// for the target; the target's tunnel, and where the source forwards
+    /// downlink data (straight to the target, or through the UPF), in the
+    /// command for the source; then the switch of the downlink when the UE
+    /// arrives, and the end of forwarding. If the target's tracking area
+    /// (`tac`) needs another gNB-side UPF (ADR 0016), the target is
+    /// prepared with it, and the anchor's downlink moves to it when the UE
+    /// arrives; forwarding goes through the source's.
     async fn handover(
         self: &Arc<Self>,
         reference: &str,
         context: &SmContext,
         state: HoStateKnown,
         n2: Option<&[u8]>,
+        tac: Option<&str>,
     ) -> Result<Response, SbiError> {
         let (psi, supi) = (context.pdu_session_id, &context.supi);
         match state {
             HoStateKnown::Preparing => {
                 let direct = n2.is_some_and(n2::direct_forwarding);
-                self.with_context(reference, |c| c.direct_forwarding = direct);
-                let transfer = context.setup_transfer();
-                tracing::info!(%supi, psi, direct_forwarding = direct, "handover preparing");
+                // A preparation again: the one before is dropped.
+                if let Some(edge) = context.handover_access.and_then(session::Access::edge) {
+                    self.delete_edge(&edge).await;
+                }
+                let access = self.prepare_access(context, tac).await;
+                self.with_context(reference, |c| {
+                    c.direct_forwarding = direct;
+                    c.handover_access = access;
+                });
+                // The target's uplink goes to the UPF it is prepared with.
+                let mut prepared = context.clone();
+                if let Some(access) = access {
+                    prepared.edge = access.edge();
+                }
+                let transfer = prepared.setup_transfer();
+                tracing::info!(
+                    %supi,
+                    psi,
+                    direct_forwarding = direct,
+                    edge = ?access.map(|a| a.edge().map(|e| e.upf)),
+                    "handover preparing"
+                );
                 let body = json!({
                     "hoState": "PREPARING",
                     "n2SmInfo": { "contentId": "n2SmInfo" },
@@ -2052,6 +2108,16 @@ impl Smf {
                     )
                 })?;
                 let target = admitted.tunnel;
+                // A new intermediate UPF's downlink: to the target.
+                if let Some(edge) = context.handover_access.and_then(session::Access::edge)
+                    && let Err(e) = session::forward_downlink(self.n4(edge.upf), edge.upf_seid, target, None).await
+                {
+                    tracing::warn!(%supi, psi, error = %e, "PFCP session modification failed");
+                    return Err(SbiError::new(
+                        Cause::SystemFailure,
+                        "the UPF did not update the session",
+                    ));
+                }
                 // Data forwarding (TS 23.502 §4.9.1.3.2), if the target
                 // accepts it: straight to its forwarding tunnel, or through
                 // the UPF.
@@ -2095,21 +2161,35 @@ impl Smf {
                 let target = context.handover_target.ok_or_else(|| {
                     SbiError::new(Cause::MandatoryIeIncorrect, "no handover prepared for the session")
                 })?;
-                self.switch_downlink(reference, context, target).await?;
+                match context.handover_access {
+                    None => self.switch_downlink(reference, context, target).await?,
+                    Some(access) => {
+                        self.change_access(reference, context, target, access.edge()).await?;
+                        self.router_advertisement(context).await;
+                    }
+                }
                 if !context.handover_failed.is_empty() {
                     tokio::spawn(
                         self.clone()
                             .flows_failed(reference.to_string(), context.handover_failed.clone()),
                     );
                 }
-                if context.indirect_forwarding.is_some() {
-                    // The source may still be forwarding: the relay goes a
-                    // little later (TS 23.502 §4.9.1.3.3).
+                // The source may still be forwarding, or sending uplink: the
+                // relay, and an intermediate UPF no longer used, go a little
+                // later (TS 23.502 §4.9.1.3.3).
+                let old_edge = context.edge.filter(|_| context.handover_access.is_some());
+                if context.indirect_forwarding.is_some() || old_edge.is_some() {
                     let smf = self.clone();
                     let (reference, (upf, seid)) = (reference.to_string(), context.access());
+                    let relay = context.indirect_forwarding.is_some();
                     tokio::spawn(async move {
                         tokio::time::sleep(FORWARDING_HOLD).await;
-                        smf.end_forwarding(&reference, upf, seid).await;
+                        if relay {
+                            smf.end_forwarding(&reference, upf, seid).await;
+                        }
+                        if let Some(edge) = old_edge {
+                            smf.delete_edge(&edge).await;
+                        }
                     });
                 }
                 tracing::info!(%supi, psi, gnb = %target, "handover completed");
@@ -2119,7 +2199,11 @@ impl Smf {
                 self.with_context(reference, |c| {
                     c.handover_target = None;
                     c.handover_failed.clear();
+                    c.handover_access = None;
                 });
+                if let Some(edge) = context.handover_access.and_then(session::Access::edge) {
+                    self.delete_edge(&edge).await;
+                }
                 if context.indirect_forwarding.is_some() {
                     self.end_forwarding(reference, context.access().0, context.access().1)
                         .await;
@@ -2184,10 +2268,13 @@ impl Smf {
         if context.pfcp_released {
             return;
         }
-        if let Some(edge) = context.edge {
+        for edge in context.edges() {
             self.delete_edge(&edge).await;
-            self.with_context(reference, |c| c.edge = None);
         }
+        self.with_context(reference, |c| {
+            c.edge = None;
+            c.handover_access = None;
+        });
         self.n4(context.upf).set_remote_seid(context.local_seid, None);
         let last = match session::delete(self.n4(context.upf), context.upf_seid).await {
             Ok(last) => last,
@@ -2226,7 +2313,7 @@ impl Smf {
         };
         self.keep(reference);
         self.events.released(&(&context).into());
-        if let Some(edge) = context.edge {
+        for edge in context.edges() {
             self.delete_edge(&edge).await;
         }
         self.n4(context.upf).set_remote_seid(context.local_seid, None);
@@ -2493,6 +2580,12 @@ impl Smf {
                     }
                     // A lost intermediate UPF: nothing there to delete.
                     if let Some(edge) = c.edge.take_if(|e| e.upf == upf) {
+                        lost_edges.push(edge);
+                    }
+                    if let Some(session::Access::Edge(edge)) = c
+                        .handover_access
+                        .take_if(|a| matches!(a, session::Access::Edge(e) if e.upf == upf))
+                    {
                         lost_edges.push(edge);
                     }
                     r.clone()
@@ -2951,6 +3044,7 @@ pub(crate) mod tests {
             gnb_n3: None,
             extra_tunnels: Vec::new(),
             handover_target: None,
+            handover_access: None,
             handover_failed: Vec::new(),
             direct_forwarding: false,
             indirect_forwarding: None,

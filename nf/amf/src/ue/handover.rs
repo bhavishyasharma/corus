@@ -53,6 +53,9 @@ pub struct Required {
     /// The target's Global RAN Node ID ([`ngap::ran_node_key`]), if it is
     /// an NG-RAN node.
     pub target: Option<Vec<u8>>,
+    /// The target as an `NgRanTargetId` (TS 29.518), with the TAI it
+    /// selected, for the SMFs.
+    pub target_id: Option<serde_json::Value>,
     pub cause: corus_ngap::Cause,
     /// The sessions to hand over, with their Handover Required Transfers.
     pub sessions: Vec<(u8, Vec<u8>)>,
@@ -170,7 +173,10 @@ impl Ue {
             let Some(s_nssai) = self.sessions.get(&psi).map(|s| s.s_nssai) else {
                 continue;
             };
-            let data = json!({ "hoState": "PREPARING" });
+            let mut data = json!({ "hoState": "PREPARING" });
+            if let Some(id) = &required.target_id {
+                data["targetId"] = id.clone();
+            }
             if let Some((_, Some(n2))) = self.session_n2(psi, data, "HANDOVER_REQUIRED", transfer).await {
                 setup.push((psi, s_nssai, n2));
             }

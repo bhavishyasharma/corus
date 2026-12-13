@@ -111,9 +111,11 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     use HandoverRequiredProtocolIEs_EntryValue as Ie;
                     let ies = &message.protocol_i_es;
                     if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
-                        let target = match find_ie!(ies, Ie::Id_TargetID) {
-                            Some(TargetID::TargetRANNodeID(t)) => ngap::ran_node_key(&t.global_ran_node_id),
-                            _ => None,
+                        let (target, target_id) = match find_ie!(ies, Ie::Id_TargetID) {
+                            Some(TargetID::TargetRANNodeID(t)) => {
+                                (ngap::ran_node_key(&t.global_ran_node_id), ngap::target_id(t))
+                            }
+                            _ => (None, None),
                         };
                         let sessions = find_ie!(ies, Ie::Id_PDUSessionResourceListHORqd)
                             .map(|l| {
@@ -124,6 +126,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                             .unwrap_or_default();
                         let required = Required {
                             target,
+                            target_id,
                             cause: find_ie!(ies, Ie::Id_Cause).cloned().unwrap_or_else(cause::unspecified),
                             sessions,
                             container: find_ie!(ies, Ie::Id_SourceToTarget_TransparentContainer)
