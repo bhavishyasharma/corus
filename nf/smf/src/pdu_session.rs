@@ -986,36 +986,8 @@ async fn update(
         rat_type: value(data.rat_type.as_ref().and_then(|r| serde_json::to_value(r).ok())),
         plmn: value(data.serving_network.as_ref().and_then(|p| serde_json::to_value(p).ok())),
     };
-    if access != crate::events::Access::default() {
-        let mut happened = Vec::new();
-        smf.with_context(&reference, |c| {
-            let changed = |old: &mut Option<Value>, new: Option<Value>, h| {
-                if let Some(new) = new.filter(|n| old.as_ref() != Some(n)) {
-                    *old = Some(new);
-                    Some(h)
-                } else {
-                    None
-                }
-            };
-            use crate::events::Happened;
-            happened.extend(changed(&mut c.access.plmn, access.plmn.clone(), Happened::Plmn));
-            happened.extend(changed(
-                &mut c.access.an_type,
-                access.an_type.clone(),
-                Happened::AccessType,
-            ));
-            happened.extend(changed(
-                &mut c.access.rat_type,
-                access.rat_type.clone(),
-                Happened::RatType,
-            ));
-        });
-        if !happened.is_empty() {
-            context = smf.context(&reference)?;
-            smf.keep(&reference);
-            tracing::info!(supi = %context.supi, psi = context.pdu_session_id, ?happened, "the UE's access changed");
-            smf.events.happened(&(&context).into(), &happened);
-        }
+    if smf.access_changed(&reference, access) {
+        context = smf.context(&reference)?;
     }
     let part = |r: Option<&corus_sbi_models::RefToBinaryData>| {
         r.and_then(|r| parts.iter().find(|p| p.content_id == r.content_id))
@@ -1332,14 +1304,15 @@ async fn update(
     if let Some(n1) = part(data.n1_sm_msg.as_ref()) {
         let message = GsmMessage::decode(&n1.body)
             .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("n1SmMsg: {e}")))?;
-        match &message.body {
-            // UE-requested release (TS 23.502 §4.3.4.2): the command to the
-            // UE and the gNB in the answer.
-            GsmBody::ReleaseRequest => {
-                smf.release_user_plane(&reference).await;
-                let command = gsm::release_command(context.pdu_session_id, message.pti, cause::REGULAR_DEACTIVATION);
-                let id = smf.expect_answer(&reference, PendingKind::Release, command.clone());
-                smf.watch(&reference, id);
+        return Ok(match ue_message(&smf, reference, &context, message).await {
+            UeAnswer::None => StatusCode::NO_CONTENT.into_response(),
+            UeAnswer::N1(n1) => Multipart::new(
+                json!({ "n1SmMsg": { "contentId": "n1SmMsg" } }),
+                vec![Part::new("n1SmMsg", NAS, n1)],
+            )
+            .into_response(),
+            // With the gNB's part of the release.
+            UeAnswer::Release(command) => {
                 let body = json!({
                     "n1SmMsg": { "contentId": "n1SmMsg" },
                     "n2SmInfo": { "contentId": "n2SmInfo" },
@@ -1349,75 +1322,104 @@ async fn update(
                     Part::new("n1SmMsg", NAS, command),
                     Part::new("n2SmInfo", NGAP, n2::release_command_transfer()),
                 ];
-                return Ok(Multipart::new(body, parts).into_response());
+                Multipart::new(body, parts).into_response()
             }
-            // UE-requested modification (TS 24.501 §6.4.2, TS 23.502
-            // §4.3.3.2): what the UE only reports is accepted with a
-            // MODIFICATION COMMAND that changes nothing; QoS it asks for
-            // goes to the PCF ([`crate::ue_qos`]), and is answered later.
-            GsmBody::ModificationRequest => {
-                let (psi, pti) = (context.pdu_session_id, message.pti);
-                let n1 = if gsm::requests_qos(&message) {
-                    match smf.ue_requested_qos(&reference, &message) {
-                        Some(reject) => reject,
-                        None => return Ok(StatusCode::NO_CONTENT.into_response()),
-                    }
-                } else {
-                    tracing::info!(supi = %context.supi, psi, "UE-requested PDU session modification accepted");
-                    gsm::modification_command(psi, pti, None, Vec::new(), Vec::new())
-                };
-                let body = json!({ "n1SmMsg": { "contentId": "n1SmMsg" } });
-                return Ok(Multipart::new(body, vec![Part::new("n1SmMsg", NAS, n1)]).into_response());
-            }
-            GsmBody::ModificationComplete => {
-                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session modified at the UE");
-                if smf.answered(&reference, false).is_some() {
-                    // Rules now in place; changes made meanwhile.
-                    let (smf, n2) = (smf.clone(), context.gnb_n3.is_some());
-                    tokio::spawn(async move {
-                        smf.report_allocated(&reference).await;
-                        smf.tell_ue(&reference, n2).await;
-                    });
-                }
-                return Ok(StatusCode::NO_CONTENT.into_response());
-            }
-            GsmBody::ModificationCommandReject { cause } => {
-                tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, cause, "the UE rejected the PDU session modification");
-                // The UE keeps what it had; so does the session.
-                let smf = smf.clone();
-                tokio::spawn(async move { smf.modification_refused(&reference, true).await });
-                return Ok(StatusCode::NO_CONTENT.into_response());
-            }
-            GsmBody::ReleaseComplete => {
-                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session released");
-                smf.remove(&reference, true).await;
-                return Ok(StatusCode::NO_CONTENT.into_response());
-            }
-            // 5GSM STATUS from the UE (TS 24.501 §6.5.3): #43, it has no
-            // such PDU session, which is then released here.
-            &GsmBody::Status { cause: c } => {
-                tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, cause = c, "5GSM STATUS from the UE");
-                if c == cause::INVALID_PDU_SESSION_IDENTITY {
-                    smf.remove(&reference, true).await;
-                }
-                return Ok(StatusCode::NO_CONTENT.into_response());
-            }
-            // Anything else gets 5GSM STATUS (TS 24.501 §7.4): #97 for a
-            // message type unknown, #98 for one the SMF does not expect.
-            other => {
-                let c = if matches!(other, GsmBody::Other { .. }) {
-                    cause::MESSAGE_TYPE_NON_EXISTENT
-                } else {
-                    cause::MESSAGE_TYPE_NOT_COMPATIBLE
-                };
-                tracing::warn!(supi = %context.supi, message_type = message.message_type(), cause = c, "unexpected 5GSM message");
-                let status = gsm::status(context.pdu_session_id, message.pti, c);
-                let body = json!({ "n1SmMsg": { "contentId": "n1SmMsg" } });
-                return Ok(Multipart::new(body, vec![Part::new("n1SmMsg", NAS, status)]).into_response());
-            }
-        }
+        });
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// What the SMF answers a 5GSM message from the UE with.
+pub(crate) enum UeAnswer {
+    None,
+    N1(Vec<u8>),
+    /// A PDU SESSION RELEASE COMMAND: the user plane goes too.
+    Release(Vec<u8>),
+}
+
+/// A 5GSM message from the UE for an established session, through the AMF
+/// or a V-SMF (ADR 0019).
+pub(crate) async fn ue_message(
+    smf: &Arc<Smf>,
+    reference: String,
+    context: &SmContext,
+    message: GsmMessage,
+) -> UeAnswer {
+    match &message.body {
+        // UE-requested release (TS 23.502 §4.3.4.2): the command to the
+        // UE and the gNB in the answer.
+        GsmBody::ReleaseRequest => {
+            smf.release_user_plane(&reference).await;
+            let command = gsm::release_command(context.pdu_session_id, message.pti, cause::REGULAR_DEACTIVATION);
+            let id = smf.expect_answer(&reference, PendingKind::Release, command.clone());
+            smf.watch(&reference, id);
+            UeAnswer::Release(command)
+        }
+        // UE-requested modification (TS 24.501 §6.4.2, TS 23.502
+        // §4.3.3.2): what the UE only reports is accepted with a
+        // MODIFICATION COMMAND that changes nothing; QoS it asks for
+        // goes to the PCF ([`crate::ue_qos`]), and is answered later.
+        GsmBody::ModificationRequest => {
+            let (psi, pti) = (context.pdu_session_id, message.pti);
+            let n1 = if gsm::requests_qos(&message) {
+                match smf.ue_requested_qos(&reference, &message) {
+                    Some(reject) => reject,
+                    None => return UeAnswer::None,
+                }
+            } else {
+                tracing::info!(supi = %context.supi, psi, "UE-requested PDU session modification accepted");
+                gsm::modification_command(psi, pti, None, Vec::new(), Vec::new())
+            };
+            UeAnswer::N1(n1)
+        }
+        GsmBody::ModificationComplete => {
+            tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session modified at the UE");
+            if smf.answered(&reference, false).is_some() {
+                // Rules now in place; changes made meanwhile.
+                let (smf, n2) = (smf.clone(), context.gnb_n3.is_some());
+                tokio::spawn(async move {
+                    smf.report_allocated(&reference).await;
+                    smf.tell_ue(&reference, n2).await;
+                });
+            }
+            UeAnswer::None
+        }
+        GsmBody::ModificationCommandReject { cause } => {
+            tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, cause, "the UE rejected the PDU session modification");
+            // The UE keeps what it had; so does the session. A V-SMF
+            // undoes its own access network (ADR 0019).
+            let (smf, gnb_applied) = (smf.clone(), context.home.is_none());
+            tokio::spawn(async move { smf.modification_refused(&reference, gnb_applied).await });
+            UeAnswer::None
+        }
+        GsmBody::ReleaseComplete => {
+            tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session released");
+            // A V-SMF that relayed the complete knows (ADR 0019).
+            smf.remove(&reference, context.home.is_none()).await;
+            UeAnswer::None
+        }
+        // 5GSM STATUS from the UE (TS 24.501 §6.5.3): #43, it has no
+        // such PDU session, which is then released here.
+        &GsmBody::Status { cause: c } => {
+            tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, cause = c, "5GSM STATUS from the UE");
+            if c == cause::INVALID_PDU_SESSION_IDENTITY {
+                smf.remove(&reference, true).await;
+            }
+            UeAnswer::None
+        }
+        // Anything else gets 5GSM STATUS (TS 24.501 §7.4): #97 for a
+        // message type unknown, #98 for one the SMF does not expect.
+        other => {
+            let c = if matches!(other, GsmBody::Other { .. }) {
+                cause::MESSAGE_TYPE_NON_EXISTENT
+            } else {
+                cause::MESSAGE_TYPE_NOT_COMPATIBLE
+            };
+            tracing::warn!(supi = %context.supi, message_type = message.message_type(), cause = c, "unexpected 5GSM message");
+            let status = gsm::status(context.pdu_session_id, message.pti, c);
+            UeAnswer::N1(status)
+        }
+    }
 }
 
 /// `UpdateNotify` from the PCF (TS 29.512 §4.2.3.2): an
@@ -2246,6 +2248,24 @@ impl Smf {
             x.qos_at_ue = c.qos.clone();
             x.requested_pti = None;
         });
+        // A home-routed session's V-SMF builds the N2 from the flows
+        // (ADR 0019), and answers with the UE's answer.
+        if c.home.is_some() {
+            let Ok(now) = self.context(reference) else { return };
+            let request = crate::home::modification_request(&now, old, &diff, &replaced, &modified);
+            match self.to_vsmf(reference, request, command).await {
+                Ok(true) => tracing::info!(%supi, psi, "PDU session modification answered through the V-SMF"),
+                Ok(false) => {
+                    tracing::warn!(%supi, psi, "no answer from the UE through the V-SMF; modification aborted");
+                    Box::pin(self.modification_refused(reference, false)).await;
+                }
+                Err(e) => {
+                    tracing::warn!(%supi, psi, error = %e, "PDU session modification: the V-SMF failed");
+                    Box::pin(self.modification_refused(reference, false)).await;
+                }
+            }
+            return;
+        }
         match self
             .n1n2_transfer(&c, Some(command), transfer.map(|t| (info_type::PDU_RES_MOD_REQ, t)))
             .await
@@ -2296,6 +2316,10 @@ impl Smf {
     /// CM-IDLE meanwhile is not paged for it (skip indicator).
     pub(crate) fn watch(self: &Arc<Self>, reference: &str, id: u64) {
         const MAX_RETRANSMISSIONS: u32 = 4;
+        // A home-routed session's V-SMF sends again (ADR 0019).
+        if self.context(reference).is_ok_and(|c| c.home.is_some()) {
+            return;
+        }
         let (smf, reference) = (self.clone(), reference.to_string());
         tokio::spawn(async move {
             let still = |smf: &Smf| {
@@ -2380,7 +2404,7 @@ impl Smf {
     /// §4.3.3.2, §4.9.1): their PCC rules go, from the UPF and, by a
     /// PDU SESSION MODIFICATION COMMAND, from the UE. Without its default
     /// QoS flow the session cannot go on and is released.
-    async fn flows_failed(self: Arc<Self>, reference: String, qfis: Vec<u8>) {
+    pub(crate) async fn flows_failed(self: Arc<Self>, reference: String, qfis: Vec<u8>) {
         let Ok(c) = self.context(&reference) else { return };
         let (supi, psi) = (&c.supi, c.pdu_session_id);
         if qfis.contains(&gsm::DEFAULT_QFI) {
@@ -2801,6 +2825,47 @@ async fn release(State(smf): State<Arc<Smf>>, Path(reference): Path<String>) -> 
 }
 
 impl Smf {
+    /// Where the UE has the session now (the AMF or V-SMF tells after a
+    /// mobility event): subscribers to PLMN_CH, AC_TY_CH and RAT_TY_CH
+    /// hear. Whether anything changed.
+    pub(crate) fn access_changed(&self, reference: &str, access: crate::events::Access) -> bool {
+        if access == crate::events::Access::default() {
+            return false;
+        }
+        let mut happened = Vec::new();
+        self.with_context(reference, |c| {
+            let changed = |old: &mut Option<Value>, new: Option<Value>, h| {
+                if let Some(new) = new.filter(|n| old.as_ref() != Some(n)) {
+                    *old = Some(new);
+                    Some(h)
+                } else {
+                    None
+                }
+            };
+            use crate::events::Happened;
+            happened.extend(changed(&mut c.access.plmn, access.plmn.clone(), Happened::Plmn));
+            happened.extend(changed(
+                &mut c.access.an_type,
+                access.an_type.clone(),
+                Happened::AccessType,
+            ));
+            happened.extend(changed(
+                &mut c.access.rat_type,
+                access.rat_type.clone(),
+                Happened::RatType,
+            ));
+        });
+        if !happened.is_empty() {
+            let Ok(context) = self.context(reference) else {
+                return false;
+            };
+            self.keep(reference);
+            tracing::info!(supi = %context.supi, psi = context.pdu_session_id, ?happened, "the UE's access changed");
+            self.events.happened(&(&context).into(), &happened);
+        }
+        !happened.is_empty()
+    }
+
     pub(crate) fn context(&self, reference: &str) -> Result<SmContext, SbiError> {
         self.contexts
             .lock()
@@ -3455,6 +3520,27 @@ impl Smf {
             .map(|_| (info_type::PDU_RES_REL_CMD, n2::release_command_transfer()));
         let skip_ind = n2.is_none();
         let id = self.expect_answer(reference, PendingKind::Release, command.clone());
+        // Through a home-routed session's V-SMF (ADR 0019): it answers once
+        // the UE has, and knows the session is gone. If it cannot be
+        // reached, the session goes here and it is told.
+        if context.home.is_some() {
+            let request = json!({
+                "requestIndication": "NW_REQ_PDU_SES_REL",
+                "n1smCause": format!("{gsm_cause:02X}"),
+            });
+            match self.to_vsmf(reference, request, command).await {
+                Ok(_) => {
+                    if self.context(reference).is_ok() {
+                        self.remove(reference, false).await;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(supi = %context.supi, error = %e, "PDU session release: the V-SMF failed; releasing here");
+                    self.remove(reference, true).await;
+                }
+            }
+            return;
+        }
         match self
             .n1n2_transfer_with(&(&context).into(), Some(command), n2, skip_ind)
             .await

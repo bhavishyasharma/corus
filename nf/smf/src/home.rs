@@ -1,5 +1,5 @@
 //! The H-SMF of home-routed sessions (ADR 0019): `Nsmf_PDUSession`'s
-//! `pdu-sessions` resource (TS 29.502 §5.2.2.7 to §5.2.2.9, §6.1.3.5),
+//! `pdu-sessions` resource (TS 29.502),
 //! for V-SMFs.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -18,7 +18,9 @@ use serde_json::{Value, json};
 
 use crate::Smf;
 use crate::gsm;
-use crate::pdu_session::{BASE_PATH, Rejected, admit, api_root, establish};
+use corus_nas::gsm::GsmMessage;
+
+use crate::pdu_session::{BASE_PATH, Rejected, UeAnswer, admit, api_root, establish, ue_message};
 use crate::session::{HomeRouted, SmContext, Tunnel};
 
 pub fn router(smf: Arc<Smf>) -> Router {
@@ -30,7 +32,7 @@ pub fn router(smf: Arc<Smf>) -> Router {
         )
         .route(
             &format!("{BASE_PATH}/pdu-sessions/{{pduSessionRef}}/modify"),
-            post(not_yet),
+            post(modify),
         )
         .route(
             &format!("{BASE_PATH}/pdu-sessions/{{pduSessionRef}}/retrieve"),
@@ -43,7 +45,7 @@ pub fn router(smf: Arc<Smf>) -> Router {
         .with_state(smf)
 }
 
-/// `POST /pdu-sessions` (TS 29.502 §5.2.2.7): a V-SMF creates a
+/// `POST /pdu-sessions` (TS 29.502): a V-SMF creates a
 /// home-routed session, with the UE's PDU SESSION ESTABLISHMENT REQUEST.
 /// It is checked and set up as one from the AMF is; the answer carries the
 /// accept and what the V-SMF needs for the access network.
@@ -106,7 +108,7 @@ async fn create(
         .into_response())
 }
 
-/// `POST /pdu-sessions/{ref}/release` (TS 29.502 §5.2.2.9): the V-SMF
+/// `POST /pdu-sessions/{ref}/release` (TS 29.502): the V-SMF
 /// releases the session. Its last usage goes to the CHF and the PCF, as at
 /// any release.
 async fn release(State(smf): State<Arc<Smf>>, Path(reference): Path<String>) -> Result<StatusCode, SbiError> {
@@ -116,8 +118,221 @@ async fn release(State(smf): State<Arc<Smf>>, Path(reference): Path<String>) -> 
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What ADR 0019's later steps bring: modification (step 2), retrieval
-/// (F11) and mobile-originated data.
+/// `POST /pdu-sessions/{ref}/modify` (TS 29.502): the V-SMF
+/// updates the session (`HsmfUpdateData`). A new V-UPF tunnel moves the
+/// anchor's downlink; a new access is noted; flows the access network
+/// released go; the UE's 5GSM message is handled as one through the AMF
+/// is, and the SMF's answer to it goes back (`HsmfUpdatedData`).
+async fn modify(
+    State(smf): State<Arc<Smf>>,
+    Path(reference): Path<String>,
+    Multipart { json: data, parts }: Multipart<Value>,
+) -> Result<Response, SbiError> {
+    let context = home_context(&smf, &reference)?;
+    let (supi, psi) = (context.supi.clone(), context.pdu_session_id);
+    // The V-UPF changed: an end marker down the old tunnel, then the new one.
+    if let Some(v_upf) = data.get("vcnTunnelInfo").filter(|v| !v.is_null()) {
+        let v_upf = tunnel_from(v_upf).ok_or_else(|| {
+            SbiError::new(Cause::MandatoryIeIncorrect, "vcnTunnelInfo")
+                .with_invalid_param("/vcnTunnelInfo", "not a GTP-U tunnel")
+        })?;
+        if context.home.as_ref().is_some_and(|h| h.v_upf != v_upf) {
+            crate::session::switch_downlink(smf.n4(context.upf), context.upf_seid, v_upf, false)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(%supi, error = %e, "PFCP session modification failed");
+                    SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
+                })?;
+            smf.with_context(&reference, |c| {
+                c.gnb_n3 = Some(v_upf);
+                if let Some(h) = &mut c.home {
+                    h.v_upf = v_upf;
+                }
+            });
+            smf.keep(&reference);
+            tracing::info!(%supi, psi, v_upf = %v_upf, "the downlink moved to another V-UPF");
+        }
+    }
+    let value = |k: &str| data.get(k).filter(|v| !v.is_null()).cloned();
+    smf.access_changed(
+        &reference,
+        crate::events::Access {
+            an_type: value("anType"),
+            rat_type: value("ratType"),
+            plmn: value("servingNetwork"),
+        },
+    );
+    // QoS flows the access network released.
+    let released: Vec<u8> = data["qosFlowsRelNotifyList"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| u8::try_from(f["qfi"].as_u64()?).ok())
+        .collect();
+    if !released.is_empty() {
+        tokio::spawn(smf.clone().flows_failed(reference.clone(), released));
+    }
+    let n1 = data["n1SmInfoFromUe"]["contentId"]
+        .as_str()
+        .and_then(|id| parts.iter().find(|p| p.content_id == id));
+    let Some(n1) = n1 else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let message = GsmMessage::decode(&n1.body).map_err(|e| {
+        SbiError::new(Cause::InvalidMsgFormat, format!("n1SmInfoFromUe: {e}"))
+            .with_invalid_param("/n1SmInfoFromUe", "not 5GSM")
+    })?;
+    let answer = match ue_message(&smf, reference, &context, message).await {
+        UeAnswer::None => return Ok(StatusCode::NO_CONTENT.into_response()),
+        UeAnswer::N1(n1) | UeAnswer::Release(n1) => n1,
+    };
+    let body = json!({ "n1SmInfoToUe": { "contentId": "n1SmInfoToUe" } });
+    Ok((
+        StatusCode::OK,
+        Multipart::new(body, vec![Part::new("n1SmInfoToUe", NAS, answer)]),
+    )
+        .into_response())
+}
+
+impl Smf {
+    /// Network-requested modification or release of a home-routed session
+    /// (TS 29.502): `VsmfUpdateData` with the command for the
+    /// UE to the V-SMF's `/modify`. The V-SMF answers once the UE has; the
+    /// UE's answer in it is handled as one through the AMF is. Whether
+    /// the UE answered.
+    /// Boxed: the UE's answer may lead to another command.
+    pub(crate) fn to_vsmf<'a>(
+        self: &'a Arc<Self>,
+        reference: &'a str,
+        mut body: Value,
+        n1: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            let c = self.context(reference).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let home = c
+                .home
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("not a home-routed session"))?;
+            body["n1SmInfoToUe"] = json!({ "contentId": "n1SmInfoToUe" });
+            let answer = self
+                .client
+                .send_multipart::<_, Value>(
+                    http::Method::POST,
+                    &format!("{}/modify", home.vsmf_uri),
+                    &body,
+                    &[Part::new("n1SmInfoToUe", NAS, n1)],
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let Some(Multipart { json: answer, parts }) = answer.body else {
+                return Ok(false);
+            };
+            // Flows the access network could not set up go.
+            let failed: Vec<u8> = answer["qosFlowsFailedtoAddModList"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| u8::try_from(f["qfi"].as_u64()?).ok())
+                .collect();
+            if !failed.is_empty() {
+                tokio::spawn(self.clone().flows_failed(reference.to_string(), failed));
+            }
+            let Some(n1) = answer["n1SmInfoFromUe"]["contentId"]
+                .as_str()
+                .and_then(|id| parts.iter().find(|p| p.content_id == id))
+            else {
+                return Ok(false);
+            };
+            let message = GsmMessage::decode(&n1.body).map_err(|e| anyhow::anyhow!("n1SmInfoFromUe: {e}"))?;
+            let c = self.context(reference).map_err(|e| anyhow::anyhow!("{e}"))?;
+            ue_message(self, reference.to_string(), &c, message).await;
+            Ok(true)
+        })
+    }
+
+    /// An N1 message alone for the UE: through the V-SMF for a home-routed
+    /// session, else the AMF.
+    pub(crate) async fn n1_to_ue(self: &Arc<Self>, c: &SmContext, reference: &str, n1: Vec<u8>) -> anyhow::Result<()> {
+        if c.home.is_some() {
+            self.to_vsmf(reference, json!({ "requestIndication": "NW_REQ_PDU_SES_MOD" }), n1)
+                .await
+                .map(|_| ())
+        } else {
+            self.n1n2_transfer(c, Some(n1), None).await.map(|_| ())
+        }
+    }
+}
+
+/// `VsmfUpdateData` for a modification (TS 29.502): the
+/// Session-AMBR if it changed, and the flows the access network is to add,
+/// change or release, with what the UE is told of each.
+pub(crate) fn modification_request(
+    c: &SmContext,
+    old: crate::subscription::SessionPolicy,
+    diff: &crate::qos::Diff,
+    replaced: &[u8],
+    modified: &[u8],
+) -> Value {
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let new = c.policy;
+    let mut body = json!({ "requestIndication": "NW_REQ_PDU_SES_MOD" });
+    if (old.ambr_uplink_kbps, old.ambr_downlink_kbps) != (new.ambr_uplink_kbps, new.ambr_downlink_kbps) {
+        body["sessionAmbr"] = ambr(new);
+    }
+    let mut add = Vec::new();
+    if (old.five_qi, old.arp) != (new.five_qi, new.arp) {
+        add.push(json!({
+            "qfi": gsm::DEFAULT_QFI,
+            "qosFlowDescription": b64(&gsm::modified_qos_flow_descriptions(new.five_qi)),
+            "qosFlowProfile": { "5qi": new.five_qi, "arp": new.arp.to_json() },
+        }));
+    }
+    for f in &diff.flows {
+        let rules: Vec<_> = diff.rules.iter().filter(|r| r.qfi == f.qfi).cloned().collect();
+        let mut item = json!({
+            "qfi": f.qfi,
+            "qosFlowDescription": b64(&crate::qos::flow_descriptions(std::slice::from_ref(f), modified, &[])),
+            "qosFlowProfile": profile(&f.qos),
+        });
+        if !rules.is_empty() {
+            item["qosRules"] = json!(b64(&crate::qos::qos_rules(&rules, replaced, &[])));
+        }
+        add.push(item);
+    }
+    if !add.is_empty() {
+        body["qosFlowsAddModRequestList"] = json!(add);
+    }
+    if !diff.removed_flows.is_empty() {
+        body["qosFlowsRelRequestList"] = diff.removed_flows.iter().map(|q| json!({ "qfi": q })).collect();
+    }
+    body
+}
+
+fn ambr(p: crate::subscription::SessionPolicy) -> Value {
+    json!({
+        "uplink": corus_sbi::bitrate::format(u64::from(p.ambr_uplink_kbps) * 1000),
+        "downlink": corus_sbi::bitrate::format(u64::from(p.ambr_downlink_kbps) * 1000),
+    })
+}
+
+/// A `QosFlowProfile` (TS 29.502) for a PCC rule's flow.
+fn profile(q: &crate::qos::QosData) -> Value {
+    let mut profile = json!({ "5qi": q.five_qi, "arp": q.arp.to_json() });
+    if let (Some(g), Some(m)) = (q.gbr, q.mbr) {
+        let rate = corus_sbi::bitrate::format;
+        profile["gbrQosFlowInfo"] = json!({
+            "maxFbrUl": rate(m.0), "maxFbrDl": rate(m.1),
+            "guaFbrUl": rate(g.0), "guaFbrDl": rate(g.1),
+        });
+        if q.qnc {
+            profile["gbrQosFlowInfo"]["notifControl"] = json!("REQUESTED");
+        }
+    }
+    profile
+}
+
+/// What ADR 0019's later steps bring: retrieval (F11) and mobile-originated
+/// data.
 async fn not_yet(State(smf): State<Arc<Smf>>, Path(reference): Path<String>) -> Result<StatusCode, SbiError> {
     home_context(&smf, &reference)?;
     Err(SbiError::new(
@@ -163,7 +378,7 @@ fn sm_context_data(data: &PduSessionCreateData) -> Result<SmContextCreateData, S
     serde_json::from_value(v).map_err(|e| SbiError::new(Cause::InvalidMsgFormat, e.to_string()))
 }
 
-/// `PduSessionCreatedData` (TS 29.502 §6.1.6.2.10) for a session just set
+/// `PduSessionCreatedData` (TS 29.502) for a session just set
 /// up.
 fn created_data(smf: &Smf, c: &SmContext) -> Value {
     let p = c.policy;
@@ -171,10 +386,7 @@ fn created_data(smf: &Smf, c: &SmContext) -> Value {
         "pduSessionType": crate::policy::pdu_session_type_name(c.pdu_session_type),
         "sscMode": gsm::ssc_mode_name(c.ssc_mode),
         "hcnTunnelInfo": tunnel_json(c.upf_n3),
-        "sessionAmbr": {
-            "uplink": corus_sbi::bitrate::format(u64::from(p.ambr_uplink_kbps) * 1000),
-            "downlink": corus_sbi::bitrate::format(u64::from(p.ambr_downlink_kbps) * 1000),
-        },
+        "sessionAmbr": ambr(p),
         "qosFlowsSetupList": qos_flows(c),
         "hSmfInstanceId": smf.nf_instance_id.to_string(),
         "n1SmInfoToUe": { "contentId": "n1SmInfoToUe" },
@@ -195,7 +407,7 @@ fn created_data(smf: &Smf, c: &SmContext) -> Value {
     body
 }
 
-/// The session's QoS flows (`QosFlowSetupItem`, TS 29.502 §6.1.6.2.12):
+/// The session's QoS flows (`QosFlowSetupItem`, TS 29.502):
 /// the default flow, then the PCC rules' flows, each with its QoS rules
 /// and flow description as the UE has them, and its `QosFlowProfile` for
 /// the access network.
@@ -217,28 +429,17 @@ pub(crate) fn qos_flows(c: &SmContext) -> Vec<Value> {
         "defaultQosRuleInd": true,
     })];
     for f in c.qos.flows().into_iter().filter(|f| f.qfi != gsm::DEFAULT_QFI) {
-        let mut profile = json!({ "5qi": f.qos.five_qi, "arp": f.qos.arp.to_json() });
-        if let (Some(g), Some(m)) = (f.qos.gbr, f.qos.mbr) {
-            let rate = corus_sbi::bitrate::format;
-            profile["gbrQosFlowInfo"] = json!({
-                "maxFbrUl": rate(m.0), "maxFbrDl": rate(m.1),
-                "guaFbrUl": rate(g.0), "guaFbrDl": rate(g.1),
-            });
-            if f.qos.qnc {
-                profile["gbrQosFlowInfo"]["notifControl"] = json!("REQUESTED");
-            }
-        }
         flows.push(json!({
             "qfi": f.qfi,
             "qosRules": b64(&rules_of(f.qfi)),
             "qosFlowDescription": b64(&crate::qos::flow_descriptions(std::slice::from_ref(&f), &[], &[])),
-            "qosFlowProfile": profile,
+            "qosFlowProfile": profile(&f.qos),
         }));
     }
     flows
 }
 
-/// A `TunnelInfo` (TS 29.502 §6.1.6.2.3): a GTP-U F-TEID.
+/// A `TunnelInfo` (TS 29.502): a GTP-U F-TEID.
 pub(crate) fn tunnel_json(t: Tunnel) -> Value {
     let mut v = json!({ "gtpTeid": format!("{:08X}", t.teid) });
     if let Some(a) = t.ipv4 {
@@ -257,7 +458,7 @@ pub(crate) fn tunnel_from(v: &Value) -> Option<Tunnel> {
     (ipv4.is_some() || ipv6.is_some()).then_some(Tunnel { teid, ipv4, ipv6 })
 }
 
-/// `PduSessionCreateError` (TS 29.502 §6.1.6.2.11) with the PDU SESSION
+/// `PduSessionCreateError` (TS 29.502) with the PDU SESSION
 /// ESTABLISHMENT REJECT for the V-SMF to pass on.
 fn create_error(psi: u8, pti: u8, gsm_cause: u8, sbi_cause: &str) -> Response {
     let reject = gsm::establishment_reject(psi, pti, gsm_cause);

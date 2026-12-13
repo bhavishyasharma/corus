@@ -203,11 +203,38 @@ Each lands with its tests and passes CI before the next:
   tunnel; N1N2 transfers for such a context fail at once.
 - The anchor is chosen without the tracking area, and with no
   intermediate UPF, ATSSS, redundant tunnels, LADN or local breakout.
-- Until step 2, a release the H-SMF starts sends no RELEASE COMMAND: the
-  session goes, and the V-SMF gets the status notification.
-  Secondary authentication needs the V-SMF's `/modify`, so a DNN with a
-  DN-AAA rejects home-routed sessions for now.
-- `/modify`, `/retrieve` and `transfer-mo-data` answer 501.
+- Secondary authentication needs `NW_REQ_PDU_SES_AUTH`, which is not
+  done, so a DNN with a DN-AAA rejects home-routed sessions.
+- `/retrieve` and `transfer-mo-data` answer 501.
+
+## Step 2 as built
+
+- `/modify` from the V-SMF passes the UE's 5GSM message to the same
+  handler as `sm-contexts` updates (`ue_message`). The answer's N1 goes
+  back as `n1SmInfoToUe`; the V-SMF builds any N2 itself.
+- A changed `vcnTunnelInfo` moves the anchor's downlink with an end
+  marker. `anType`, `ratType` and `servingNetwork` update the session's
+  access for events. Flows in `qosFlowsRelNotifyList` are removed.
+  `ueLocation` is not used yet.
+- A policy change for a home-routed session goes to
+  `{vsmfPduSessionUri}/modify` as `NW_REQ_PDU_SES_MOD`:
+  - the MODIFICATION COMMAND;
+  - `sessionAmbr` if it changed;
+  - `qosFlowsAddModRequestList` (QoS rules, flow description and
+    `QosFlowProfile` per flow);
+  - `qosFlowsRelRequestList`.
+
+  The UE's answer in `VsmfUpdatedData` is handled as the UE's. Flows in
+  `qosFlowsFailedtoAddModList` are removed. No answer from the UE
+  aborts the modification.
+- A release the H-SMF starts goes as `NW_REQ_PDU_SES_REL` with the
+  RELEASE COMMAND and `n1smCause`. The session is released when the
+  V-SMF answers, with no status notification. If the V-SMF cannot be
+  reached, the session is released here and the V-SMF is notified.
+- The V-SMF retransmits commands to the UE (T3591, T3592); the H-SMF
+  does not.
+- A UE-requested QoS change the PCF refuses gets its MODIFICATION REJECT
+  through `NW_REQ_PDU_SES_MOD`, as N1 alone.
 
 ## Not done
 

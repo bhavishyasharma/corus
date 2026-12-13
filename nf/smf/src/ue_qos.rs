@@ -424,7 +424,7 @@ impl Smf {
         let Some(pti) = pti else { return };
         tracing::info!(%supi, psi, "UE-requested QoS not granted; modification rejected");
         let reject = gsm::modification_reject(psi, pti, cause::REQUEST_REJECTED_UNSPECIFIED);
-        if let Err(e) = self.n1n2_transfer(&context, Some(reject), None).await {
+        if let Err(e) = Box::pin(self.n1_to_ue(&context, reference, reject)).await {
             tracing::warn!(%supi, psi, error = %e, "modification reject: N1N2 transfer failed");
         }
     }

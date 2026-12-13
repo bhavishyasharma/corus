@@ -296,10 +296,18 @@ Items that need the UPF too name the item in
     /pdu-sessions` through the same checks and setup as `sm-contexts`,
     the anchor's downlink to `vcnTunnelInfo`, `PduSessionCreatedData`
     with the accept, `PduSessionCreateError` with the reject; `/release`;
-    a status notification to `vsmfPduSessionUri` when the H-SMF releases.
-    Until step 2: such a release sends no RELEASE COMMAND, and a DNN with
-    secondary authentication rejects home-routed sessions.
-  - [ ] H-SMF: modification, both ways.
+    a status notification to `vsmfPduSessionUri` when the V-SMF cannot
+    be reached for a release. A DNN with secondary authentication rejects
+    home-routed sessions (`NW_REQ_PDU_SES_AUTH` is not done).
+  - [x] H-SMF: modification, both ways. `/modify` from the V-SMF: the
+    UE's 5GSM messages (handled as through the AMF, the answer in
+    `HsmfUpdatedData`), a new `vcnTunnelInfo` (the downlink moves, with
+    an end marker), a new access, flows the access network released.
+    To the V-SMF's `/modify`: policy changes (`NW_REQ_PDU_SES_MOD` with
+    the command, `sessionAmbr` and the flows to add, change or release)
+    and releases (`NW_REQ_PDU_SES_REL`); the UE's answer in the V-SMF's
+    answer ends the procedure. The V-SMF retransmits to the UE.
+    `ueLocation` is not used yet.
   - [ ] V-SMF.
   - [ ] The AMF's `hSmfUri`, and an end-to-end test.
 - [x] **F8** Nsmf_EventExposure (TS 29.508), for the NEF and NWDAF:
