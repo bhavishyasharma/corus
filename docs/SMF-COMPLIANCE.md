@@ -216,7 +216,12 @@ Items that need the UPF too name the item in
   registering there (UPF F13).
 - [ ] **F5** Uplink classifier, branching point, I-UPF and N9; handover with
   a UPF change (UPF F3).
-- [ ] **F6** SM context retrieve (AMF relocation, N26) and `send-mo-data`.
+- [ ] **F6** SM context retrieve and `send-mo-data`. Waits on others:
+  retrieve answers with the EPS PDN connection (`ueEpsPdnConnection`,
+  required) for N26 mobility, which needs F11, and with the SM context
+  for an I-SMF or V-SMF change (F11, F7); `send-mo-data` is control plane
+  CIoT data (NAS to the SMF, then the NEF or UPF), which the core does not
+  have.
 - [ ] **F7** Home-routed roaming: the `pdu-sessions` resource (H-SMF and
   V-SMF).
 - [x] **F8** Nsmf_EventExposure (TS 29.508), for the NEF and NWDAF:
