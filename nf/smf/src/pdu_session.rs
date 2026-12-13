@@ -489,6 +489,9 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         extra_tunnels: Vec::new(),
         handover_target: None,
         handover_access: None,
+        tac: tac.clone(),
+        handover_tac: None,
+        breakout: None,
         handover_failed: Vec::new(),
         direct_forwarding: false,
         indirect_forwarding: None,
@@ -700,6 +703,12 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     smf.schedule(&reference);
     if let Some(g) = granted {
         smf.watch_validity(&reference, g, 1);
+    }
+    // Local breakout for traffic routed to a DNAI (ADR 0016): the gNB is
+    // to send to the uplink classifier from the start.
+    failures.extend(smf.steer(&reference, true).await);
+    if let Ok(steered) = smf.context(&reference) {
+        context = steered;
     }
     if !failures.is_empty() {
         let (smf, reference) = (smf.clone(), reference.clone());
@@ -1167,7 +1176,13 @@ async fn update(
                 let tac = serde_json::to_value(&data.ue_location)
                     .ok()
                     .and_then(|l| l["nrLocation"]["tai"]["tac"].as_str().map(str::to_string));
+                if tac.is_some() {
+                    smf.with_context(&reference, |c| c.tac = tac.clone());
+                }
                 let context = smf.switch_path(&reference, &context, gnb, tac.as_deref()).await?;
+                // Local breakout where the UE is now.
+                let (smf2, reference2) = (smf.clone(), reference.clone());
+                tokio::spawn(async move { smf2.steer_and_report(&reference2).await });
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb, "path switched");
                 // The flows the target did not accept go.
                 let accepted = n2::path_switch_accepted(&n2.body);
@@ -1485,17 +1500,290 @@ impl Smf {
                 "the UPF did not update the session",
             ));
         }
+        let mut dnai_gone = None;
         self.with_context(reference, |c| {
+            if c.edge.map(|e| e.upf) != new_edge.map(|e| e.upf) {
+                dnai_gone = c.breakout.take().map(|b| b.dnai);
+            }
             c.edge = new_edge;
             c.gnb_n3 = Some(gnb);
             c.handover_target = None;
             c.handover_access = None;
         });
+        if let Some(dnai) = dnai_gone
+            && let Ok(after) = self.context(reference)
+        {
+            self.events.happened(
+                &crate::events::Session::from(&after).with_dnai_change(Some(dnai), None),
+                &[crate::events::Happened::UpPath],
+            );
+        }
         match &new_edge {
             Some(e) => {
                 tracing::info!(%supi, psi, edge = e.upf, edge_n3 = %e.n3, "intermediate UPF for the new tracking area")
             }
             None => tracing::info!(%supi, psi, "the anchor serves the new tracking area: no intermediate UPF"),
+        }
+        Ok(())
+    }
+
+    /// Where the session's PCC rules route their traffic (ADR 0016): the
+    /// DNAI it breaks out at, with the UPF there (`None`: the anchor, whose
+    /// N6 is already there) and the QoS rules routed to it; and the PCC
+    /// rules whose DNAIs cannot be reached from where the UE is. One DNAI
+    /// at a time, the most preferred of the rule with the highest
+    /// precedence; a UPF serving it must serve the DNN, the slice and the
+    /// UE's tracking area. The current edge is kept if it can.
+    fn breakout_wanted(&self, c: &SmContext) -> (Option<Wanted>, Vec<crate::qos::Failure>) {
+        let mut rules: Vec<crate::qos::Rule> = c.qos.rules().into_iter().filter(|r| !r.dnais.is_empty()).collect();
+        rules.sort_by_key(|r| (r.precedence, r.id));
+        let tac = c.tac.as_deref();
+        let has = |u: usize, d: &str| self.upfs[u].config.dnais.iter().any(|x| x == d);
+        // Behind no edge: redundant transmission and MA PDU sessions.
+        let edges_allowed = c.multi_access.is_none() && c.upf_n3_redundant.is_none();
+        let ip = c.ue_ipv4.is_some() || c.ue_ipv6.is_some();
+        let at = |d: &str| -> Option<Option<usize>> {
+            if has(c.upf, d) {
+                return Some(None);
+            }
+            if !edges_allowed || !ip {
+                return None;
+            }
+            let fits = |u: usize| {
+                u != c.upf
+                    && self.upfs[u].n4.is_associated()
+                    && has(u, d)
+                    && self.upfs[u].serves(&c.dnn, &c.s_nssai, tac)
+            };
+            if let Some(e) = c.edge.filter(|e| fits(e.upf)) {
+                return Some(Some(e.upf));
+            }
+            (0..self.upfs.len())
+                .filter(|u| fits(*u))
+                .min_by_key(|u| (self.sessions_on(*u), *u))
+                .map(Some)
+        };
+        let mut chosen: Option<Wanted> = None;
+        let mut failures = Vec::new();
+        let mut fail = |rule: &crate::qos::Rule, reason: &str| {
+            if let Some((id, _)) = c.qos.pcc_rule_of(rule.id) {
+                failures.push(crate::qos::Failure {
+                    rule: id.to_string(),
+                    code: "DNAI_STEERING_ERROR",
+                    reason: reason.to_string(),
+                });
+            }
+        };
+        for rule in rules {
+            match &mut chosen {
+                Some((d, _, routed)) if rule.dnais.contains(d) => routed.push(rule),
+                Some(_) => fail(&rule, "its traffic is routed to another DNAI"),
+                None => match rule.dnais.iter().find_map(|d| Some((d.clone(), at(d)?))) {
+                    Some((d, upf)) => chosen = Some((d, upf, vec![rule])),
+                    None => fail(&rule, "no UPF reaches its DNAIs where the UE is"),
+                },
+            }
+        }
+        for f in &failures {
+            tracing::warn!(supi = %c.supi, pcc_rule = %f.rule, reason = %f.reason, "traffic not routed to its DNAI");
+        }
+        (chosen, failures)
+    }
+
+    /// Steer the session's traffic to the DNAI its PCC rules route it to
+    /// (ADR 0016): break out at the edge if it is at the DNAI's UPF;
+    /// else put an uplink classifier there in front of the anchor (the
+    /// edge it replaces goes); with no more breakout, the edge goes back
+    /// to a plain intermediate UPF if the UE's tracking area needs one, or
+    /// goes. `fresh`: at establishment, before the user plane was ever
+    /// set up. Returns the PCC rules not routed to their DNAIs.
+    pub(crate) async fn steer(self: &Arc<Self>, reference: &str, fresh: bool) -> Vec<crate::qos::Failure> {
+        let Ok(c) = self.context(reference) else {
+            return Vec::new();
+        };
+        // Not during a handover; after it.
+        if c.pfcp_released || c.handover_target.is_some() || c.handover_access.is_some() {
+            return Vec::new();
+        }
+        let (wanted, mut failures) = self.breakout_wanted(&c);
+        let before = c.breakout.as_ref().map(|b| b.dnai.clone());
+        let ue = (c.ue_ipv4, c.ue_ipv6);
+        let mut not_routed = |rules: &[crate::qos::Rule], e: &dyn std::fmt::Display| {
+            for r in rules {
+                if let Some((id, _)) = c.qos.pcc_rule_of(r.id) {
+                    failures.push(crate::qos::Failure {
+                        rule: id.to_string(),
+                        code: "DNAI_STEERING_ERROR",
+                        reason: format!("local breakout failed: {e}"),
+                    });
+                }
+            }
+        };
+        let old_rules = c.breakout.as_ref().map(|b| b.rules.clone()).unwrap_or_default();
+        match wanted {
+            // At the edge's UPF: its rules updated.
+            Some((dnai, Some(upf), rules)) if c.edge.is_some_and(|e| e.upf == upf) => {
+                let edge = c.edge.expect("checked");
+                match session::set_breakout(self.n4(upf), &edge, &old_rules, &rules, ue, &c.dnn).await {
+                    Ok(()) => {
+                        let ids = rules.iter().map(|r| r.id).collect();
+                        self.with_context(reference, |x| {
+                            x.breakout = Some(session::Breakout { dnai, rules: ids });
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(supi = %c.supi, error = %e, "local breakout not set at the uplink classifier");
+                        not_routed(&rules, &e);
+                    }
+                }
+            }
+            // Elsewhere: a new uplink classifier there.
+            Some((dnai, Some(upf), rules)) => {
+                let edge = match session::establish_edge(self.n4(upf), upf, self.next_seid(), c.upf_n3).await {
+                    Ok(edge) => edge,
+                    Err(e) => {
+                        tracing::warn!(supi = %c.supi, error = %e, "no uplink classifier");
+                        not_routed(&rules, &e);
+                        return failures;
+                    }
+                };
+                if let Err(e) = session::set_breakout(self.n4(upf), &edge, &[], &rules, ue, &c.dnn).await {
+                    tracing::warn!(supi = %c.supi, error = %e, "local breakout not set at the uplink classifier");
+                    self.delete_edge(&edge).await;
+                    not_routed(&rules, &e);
+                    return failures;
+                }
+                let ids = rules.iter().map(|r| r.id).collect();
+                if let Err(e) = self
+                    .move_access(
+                        reference,
+                        &c,
+                        Some(edge),
+                        Some(session::Breakout { dnai, rules: ids }),
+                        fresh,
+                    )
+                    .await
+                {
+                    not_routed(&rules, &e);
+                }
+            }
+            // No breakout at an edge.
+            _ => {
+                if let (Some(edge), false) = (c.edge, old_rules.is_empty()) {
+                    let tac = c.tac.as_deref();
+                    let needed = !self.upfs[c.upf].serves(&c.dnn, &c.s_nssai, tac)
+                        && self.upfs[edge.upf].serves_access(&c.s_nssai, tac);
+                    if needed {
+                        if let Err(e) =
+                            session::set_breakout(self.n4(edge.upf), &edge, &old_rules, &[], ue, &c.dnn).await
+                        {
+                            tracing::warn!(supi = %c.supi, error = %e, "local breakout not removed");
+                        }
+                        self.with_context(reference, |x| x.breakout = None);
+                    } else if let Err(e) = self.move_access(reference, &c, None, None, fresh).await {
+                        tracing::warn!(supi = %c.supi, error = %e, "the uplink classifier stays");
+                    }
+                }
+            }
+        }
+        let after = self.context(reference).ok();
+        let now = after.as_ref().and_then(|a| a.breakout.as_ref().map(|b| b.dnai.clone()));
+        if let Some(after) = after.filter(|_| now != before) {
+            tracing::info!(supi = %after.supi, psi = after.pdu_session_id, from = ?before, to = ?now, "user plane path changed");
+            self.keep(reference);
+            self.events.happened(
+                &crate::events::Session::from(&after).with_dnai_change(before, now),
+                &[crate::events::Happened::UpPath],
+            );
+        }
+        failures
+    }
+
+    /// [`Smf::steer`] after a handover: what cannot be routed is reported
+    /// to the PCF.
+    async fn steer_and_report(self: Arc<Self>, reference: &str) {
+        let failures = self.steer(reference, false).await;
+        if !failures.is_empty() {
+            let data = json!({ "ruleReports": crate::policy::rule_reports(&failures) });
+            self.update_sm_policy(reference, data, false).await;
+        }
+    }
+
+    /// Move the session to a new gNB-side UPF outside a handover (ADR
+    /// 0016): `new_edge` (already set up, with its `breakout`) or the
+    /// anchor. With the user plane up, the new UPF's downlink goes to the
+    /// gNB, the anchor's to it, and the gNB gets the new uplink tunnel in a
+    /// PDU SESSION RESOURCE MODIFY REQUEST; the old edge goes a little
+    /// later, as the gNB may still be sending to it. With the user plane
+    /// down, the new UPF buffers (`fresh`: it drops, as nothing was ever
+    /// set up), and the next setup names it.
+    async fn move_access(
+        self: &Arc<Self>,
+        reference: &str,
+        c: &SmContext,
+        new_edge: Option<session::Edge>,
+        breakout: Option<session::Breakout>,
+        fresh: bool,
+    ) -> Result<(), crate::n4::N4Error> {
+        let (supi, psi) = (&c.supi, c.pdu_session_id);
+        let undo = |e: crate::n4::N4Error| async move {
+            if let Some(edge) = &new_edge {
+                self.delete_edge(edge).await;
+            }
+            Err(e)
+        };
+        let n3 = new_edge.map_or(c.upf_n3, |e| e.n3);
+        match c.gnb_n3 {
+            Some(gnb) => {
+                if let Some(edge) = &new_edge
+                    && let Err(e) = session::forward_downlink(self.n4(edge.upf), edge.upf_seid, gnb, None).await
+                {
+                    return undo(e).await;
+                }
+                let downlink = new_edge.map_or(gnb, |e| e.n9);
+                if let Err(e) = session::switch_downlink(self.n4(c.upf), c.upf_seid, downlink, false).await {
+                    return undo(e).await;
+                }
+            }
+            None => {
+                if let Some(edge) = &new_edge
+                    && !fresh
+                    && let Err(e) = session::buffer_downlink(self.n4(edge.upf), edge.upf_seid).await
+                {
+                    return undo(e).await;
+                }
+                let anchor = match new_edge {
+                    Some(edge) => session::forward_downlink(self.n4(c.upf), c.upf_seid, edge.n9, None).await,
+                    None if fresh => Ok(()),
+                    None => session::buffer_downlink(self.n4(c.upf), c.upf_seid).await,
+                };
+                if let Err(e) = anchor {
+                    return undo(e).await;
+                }
+            }
+        }
+        self.with_context(reference, |x| {
+            x.edge = new_edge;
+            x.breakout = breakout;
+        });
+        self.keep(reference);
+        tracing::info!(%supi, psi, edge = ?new_edge.map(|e| e.upf), uplink = %n3, "the session's gNB-side UPF changed");
+        if let Some(gnb) = c.gnb_n3 {
+            let transfer = n2::uplink_tunnel_transfer(n3, gnb);
+            let after = self.context(reference).unwrap_or_else(|_| c.clone());
+            if let Err(e) = self
+                .n1n2_transfer(&after, None, Some((info_type::PDU_RES_MOD_REQ, transfer)))
+                .await
+            {
+                tracing::warn!(%supi, psi, error = %e, "the gNB's new uplink tunnel: N1N2 transfer failed");
+            }
+        }
+        if let Some(old) = c.edge {
+            let smf = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(FORWARDING_HOLD).await;
+                smf.delete_edge(&old).await;
+            });
         }
         Ok(())
     }
@@ -1631,6 +1919,9 @@ impl Smf {
         });
         self.flows_changed(reference, &context);
         self.schedule(reference);
+        if !diff.is_empty() {
+            failures.extend(self.steer(reference, false).await);
+        }
         tracing::info!(
             %supi,
             psi,
@@ -2079,6 +2370,7 @@ impl Smf {
                 self.with_context(reference, |c| {
                     c.direct_forwarding = direct;
                     c.handover_access = access;
+                    c.handover_tac = tac.map(str::to_string);
                 });
                 // The target's uplink goes to the UPF it is prepared with.
                 let mut prepared = context.clone();
@@ -2168,6 +2460,14 @@ impl Smf {
                         self.router_advertisement(context).await;
                     }
                 }
+                self.with_context(reference, |c| {
+                    if let Some(tac) = c.handover_tac.take() {
+                        c.tac = Some(tac);
+                    }
+                });
+                // Local breakout where the UE is now.
+                let (smf, reference2) = (self.clone(), reference.to_string());
+                tokio::spawn(async move { smf.steer_and_report(&reference2).await });
                 if !context.handover_failed.is_empty() {
                     tokio::spawn(
                         self.clone()
@@ -2200,6 +2500,7 @@ impl Smf {
                     c.handover_target = None;
                     c.handover_failed.clear();
                     c.handover_access = None;
+                    c.handover_tac = None;
                 });
                 if let Some(edge) = context.handover_access.and_then(session::Access::edge) {
                     self.delete_edge(&edge).await;
@@ -2215,6 +2516,10 @@ impl Smf {
         }
     }
 }
+
+/// Where a session's traffic breaks out: the DNAI, its UPF (`None`: the
+/// anchor) and the QoS rules routed there.
+type Wanted = (String, Option<usize>, Vec<crate::qos::Rule>);
 
 /// `POST /sm-contexts/{ref}/release` (TS 29.502 §5.2.2.4): the AMF releases
 /// the session, as when the UE deregisters.
@@ -3045,6 +3350,9 @@ pub(crate) mod tests {
             extra_tunnels: Vec::new(),
             handover_target: None,
             handover_access: None,
+            tac: None,
+            handover_tac: None,
+            breakout: None,
             handover_failed: Vec::new(),
             direct_forwarding: false,
             indirect_forwarding: None,

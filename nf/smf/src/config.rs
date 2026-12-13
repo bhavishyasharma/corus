@@ -189,6 +189,10 @@ pub struct UpfConfig {
     /// UE address pools of its own, by DNN (`a.b.c.d/len`), for a DNN whose
     /// addresses are routed to each UPF on N6; else the DNN's pool.
     pub pools: std::collections::BTreeMap<String, String>,
+    /// The DNAIs it has local access to (TS 23.501 §5.6.7; `upfInfo`'s
+    /// `dnaiList`, TS 29.510): traffic routed to one of them breaks out
+    /// here, at an uplink classifier (ADR 0016).
+    pub dnais: Vec<String>,
 }
 
 impl Default for UpfConfig {
@@ -200,6 +204,7 @@ impl Default for UpfConfig {
             slices: Vec::new(),
             tacs: Vec::new(),
             pools: Default::default(),
+            dnais: Vec::new(),
         }
     }
 }

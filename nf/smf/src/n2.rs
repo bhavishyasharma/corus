@@ -166,6 +166,28 @@ pub fn modify_request_transfer(
     encode_value(&transfer).expect("the transfer encodes")
 }
 
+/// PDU Session Resource Modify Request Transfer (TS 38.413 §9.3.4.3) that
+/// only moves the session's uplink: the UPF tunnel the gNB is to send to
+/// now, with its own downlink tunnel, as when an uplink classifier is
+/// inserted or removed (TS 23.502 §4.3.5.4, §4.3.5.5).
+pub fn uplink_tunnel_transfer(upf: Tunnel, gnb: Tunnel) -> Vec<u8> {
+    use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as V;
+    let transfer = PDUSessionResourceModifyRequestTransfer {
+        protocol_i_es: PDUSessionResourceModifyRequestTransferProtocolIEs(vec![
+            PDUSessionResourceModifyRequestTransferProtocolIEs_Entry {
+                id: ProtocolIE_ID(ID_UL_NGU_UP_TNL_MODIFY_LIST),
+                criticality: Criticality(Criticality::REJECT),
+                value: V::Id_UL_NGU_UP_TNLModifyList(UL_NGU_UP_TNLModifyList(vec![UL_NGU_UP_TNLModifyItem {
+                    ul_ngu_up_tnl_information: gtp_tunnel(upf),
+                    dl_ngu_up_tnl_information: gtp_tunnel(gnb),
+                    ie_extensions: None,
+                }])),
+            },
+        ]),
+    };
+    encode_value(&transfer).expect("the transfer encodes")
+}
+
 /// PDU Session Resource Setup Request Transfer (TS 38.413 §9.3.4.1): the
 /// UPF's N3 tunnel, the session type and AMBR, the user plane security
 /// policy, and the QoS flows.

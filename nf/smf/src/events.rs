@@ -18,6 +18,9 @@
 //! - `DDDS`: downlink data for a UE in CM-IDLE is buffered (`BUFFERED`),
 //!   and goes to the UE once its user plane is back (`TRANSMITTED`);
 //!   `dddStati` narrows which.
+//! - `UP_PATH_CH`: the session's local breakout moves to another DNAI, or
+//!   starts or ends (ADR 0016), with the source and target DNAIs, reported
+//!   once the path has changed (`LATE`).
 //!
 //! With `immeRep`, the sessions there are already are reported in the
 //! response (`PDU_SES_EST`, `UE_IP_CH`, `PLMN_CH`, `AC_TY_CH`,
@@ -27,7 +30,8 @@
 //!
 //! Subscriptions are kept in the SMF's memory. Group subscriptions
 //! (`groupId`) are not supported, nor are the events that need what this
-//! core lacks (UP path change, QoS monitoring and the rest).
+//! core lacks (QoS monitoring and the rest). Early notification of a UP
+//! path change, and its acknowledgement, are not supported.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -59,7 +63,9 @@ const RAT_TYPE: &str = "RAT_TY_CH";
 const QFI_ALLOC: &str = "QFI_ALLOC";
 const QFI_DEALLOC: &str = "QFI_DEALLOCATION";
 const DELIVERY: &str = "DDDS";
+const UP_PATH: &str = "UP_PATH_CH";
 const SUPPORTED: &[&str] = &[
+    UP_PATH,
     ESTABLISHED,
     RELEASED,
     ADDRESS,
@@ -95,6 +101,9 @@ pub(crate) enum Happened {
     QfiDeallocated(u8),
     /// Downlink data delivery status: `BUFFERED` or `TRANSMITTED`.
     Delivery(&'static str),
+    /// The user plane path changed: the session's
+    /// [`Session::with_dnai_change`].
+    UpPath,
 }
 
 impl Happened {
@@ -109,6 +118,7 @@ impl Happened {
             Happened::QfiAllocated(_) => QFI_ALLOC,
             Happened::QfiDeallocated(_) => QFI_DEALLOC,
             Happened::Delivery(_) => DELIVERY,
+            Happened::UpPath => UP_PATH,
         }
     }
 }
@@ -136,9 +146,17 @@ pub(crate) struct Session {
     ue_ipv6: Option<std::net::Ipv6Addr>,
     access: Access,
     qfis: Vec<u8>,
+    /// The DNAIs the session's local breakout moved from and to.
+    dnai_change: Option<(Option<String>, Option<String>)>,
 }
 
 impl Session {
+    /// With its local breakout moved from DNAI `source` to `target`.
+    pub fn with_dnai_change(mut self, source: Option<String>, target: Option<String>) -> Self {
+        self.dnai_change = Some((source, target));
+        self
+    }
+
     /// The QFIs of the session's QoS flows, the default one first.
     pub fn qfis(&self) -> &[u8] {
         &self.qfis
@@ -164,6 +182,7 @@ impl From<&SmContext> for Session {
             qfis: std::iter::once(crate::gsm::DEFAULT_QFI)
                 .chain(c.qos.flows().iter().map(|f| f.qfi))
                 .collect(),
+            dnai_change: None,
         }
     }
 }
@@ -430,6 +449,16 @@ fn report(happened: Happened, session: &Session) -> Option<Value> {
         Happened::RatType => r["ratType"] = access.rat_type.clone()?,
         Happened::QfiAllocated(qfi) | Happened::QfiDeallocated(qfi) => r["qfi"] = json!(qfi),
         Happened::Delivery(status) => r["dddStatus"] = json!(status),
+        Happened::UpPath => {
+            let (source, target) = session.dnai_change.as_ref()?;
+            if let Some(d) = source {
+                r["sourceDnai"] = json!(d);
+            }
+            if let Some(d) = target {
+                r["targetDnai"] = json!(d);
+            }
+            r["dnaiChgType"] = json!("LATE");
+        }
     }
     Some(r)
 }

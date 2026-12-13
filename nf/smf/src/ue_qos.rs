@@ -490,6 +490,7 @@ mod tests {
             filters: vec![(Filter::Ip(f), FlowDirection::Uplink)],
             gate: crate::qos::Gate::OPEN,
             steer_uplink: None,
+            dnais: Vec::new(),
             redirect: None,
         };
         let ie = crate::qos::qos_rules(&[rule], &[], &[]);

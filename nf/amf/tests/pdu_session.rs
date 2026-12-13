@@ -4805,3 +4805,179 @@ async fn ipv6_sessions() {
     let pdu = corus_gtpu::parse_g_pdu(&buf[..n]).unwrap();
     assert_eq!((pdu.teid, pdu.payload[40]), (UPF_CP_TEID, 134));
 }
+
+/// Local breakout at an uplink classifier (ADR 0016): the PCF routes the
+/// voice rule's traffic to a DNAI only a second UPF reaches. That UPF is
+/// put in front of the anchor: the gNB sends to it, the rule's uplink goes
+/// out to N6 there (the rest on to the anchor), and its downlink from N6
+/// goes to the gNB. UP_PATH_CH is reported. The route gone, the
+/// classifier goes: the gNB is told the anchor's tunnel, and the anchor's
+/// downlink goes straight to the gNB.
+#[tokio::test]
+async fn uplink_classifier_for_a_dnai() {
+    use serde_json::json;
+    let mut decision = voice_decision();
+    decision["pccRules"]["voice"]["refTcData"] = json!(["tc-edge"]);
+    decision["traffContDecs"] = json!({ "tc-edge": { "tcId": "tc-edge", "routeToLocs": [{ "dnai": "edge-dc" }] } });
+    let pcf = FakePcf::start(decision).await;
+    let edge = FakeUpf::start().await;
+    let (root, a2) = (pcf.root.clone(), edge.addr);
+    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        c.pcf_api_root = Some(root);
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a2,
+            tacs: vec!["000001".into()],
+            dnais: vec!["edge-dc".into()],
+            ..Default::default()
+        });
+    }))
+    .await;
+    let anchor = core.upf.as_ref().unwrap();
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let (notify, mut notifications) = notification_sink().await;
+    client
+        .post::<_, serde_json::Value>(
+            &format!(
+                "{}/nsmf-event-exposure/v1/subscriptions",
+                core.smf_api.as_ref().unwrap()
+            ),
+            &json!({
+                "anyUeInd": true,
+                "notifId": "path",
+                "notifUri": notify,
+                "eventSubs": [{ "event": "UP_PATH_CH" }],
+            }),
+        )
+        .await
+        .unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    let chosen = |upf: &FakeUpf, pdr: u16| -> u32 {
+        let response = &upf.responses(m::SESSION_ESTABLISHMENT_RESPONSE)[0];
+        let created = response
+            .all(t::CREATED_PDR)
+            .find(|p| p.child(t::PDR_ID) == Some(&pdr_id(pdr)))
+            .unwrap();
+        match FTeid::from_ie(created.child(t::F_TEID).unwrap()).unwrap() {
+            FTeid::Assigned { teid, .. } => teid,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (anchor_n3, edge_n3, edge_n9) = (chosen(anchor, 1), chosen(&edge, 1), chosen(&edge, 2));
+
+    // The classifier: the voice rule's uplink on the edge's N3 F-TEID out
+    // to N6 there, its downlink from N6 to the gNB (FAR 2).
+    let breakout = edge
+        .received(m::SESSION_MODIFICATION_REQUEST)
+        .into_iter()
+        .find(|r| r.all(t::CREATE_PDR).count() > 0)
+        .expect("the breakout rules");
+    let pdrs: Vec<_> = breakout.all(t::CREATE_PDR).collect();
+    assert_eq!(pdrs.len(), 2, "the rule's uplink, the downlink from N6");
+    let far_of = |p: &corus_pfcp::Ie| p.child(t::FAR_ID).and_then(|f| corus_pfcp::ies::read_uint(f).ok());
+    assert!(pdrs.iter().any(|p| far_of(p) == Some(2)));
+    let uplink = pdrs.iter().find(|p| far_of(p) != Some(2)).unwrap();
+    assert!(uplink.child(t::PDI).unwrap().child(t::SDF_FILTER).is_some());
+    let n6 = breakout.ie(t::CREATE_FAR).unwrap();
+    assert!(
+        n6.child(t::FORWARDING_PARAMETERS)
+            .unwrap()
+            .child(t::OUTER_HEADER_CREATION)
+            .is_none(),
+        "out to N6, untunnelled"
+    );
+    // The gNB sends to the classifier; the anchor's downlink goes to it.
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let transfer: PDUSessionResourceSetupRequestTransfer =
+        decode_value(&items.0[0].pdu_session_resource_setup_request_transfer.0).unwrap();
+    use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as T;
+    let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) =
+        find_ie!(transfer.protocol_i_es, T::Id_UL_NGU_UP_TNLInformation)
+    else {
+        panic!()
+    };
+    assert_eq!(tunnel.gtp_teid.0, edge_n3.to_be_bytes().to_vec());
+    let anchor_downlink_to = |teid: u32| {
+        anchor.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|r| {
+            r.ie(t::UPDATE_FAR)
+                .and_then(|f| f.child(t::UPDATE_FORWARDING_PARAMETERS))
+                .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
+                .is_some_and(|o| OuterHeaderCreation::from_ie(o).unwrap().teid == teid)
+        })
+    };
+    assert!(anchor_downlink_to(edge_n9));
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["eventNotifs"][0]["event"], "UP_PATH_CH");
+    assert_eq!(n["eventNotifs"][0]["targetDnai"], "edge-dc");
+    assert!(n["eventNotifs"][0].get("sourceDnai").is_none());
+
+    let _accept = ue.read(&items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    gnb.send(setup_response(amf_id, 1)).await;
+    until("the classifier's downlink to the gNB", || {
+        last_far_action(&edge) == Some(apply_action::FORW)
+    })
+    .await;
+
+    // The route goes: so does the classifier.
+    let (status, _) = pcf
+        .update_notify(json!({ "traffContDecs": { "tc-edge": { "tcId": "tc-edge" } } }))
+        .await;
+    assert_eq!(status, 204);
+    let gnb_told = loop {
+        let item = modify_request_item(&mut gnb).await;
+        let transfer: PDUSessionResourceModifyRequestTransfer =
+            decode_value(&item.pdu_session_resource_modify_request_transfer.0).unwrap();
+        use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as V;
+        if let Some(list) = find_ie!(transfer.protocol_i_es, V::Id_UL_NGU_UP_TNLModifyList) {
+            break list.0[0].clone();
+        }
+    };
+    let UPTransportLayerInformation::GTPTunnel(tunnel) = gnb_told.ul_ngu_up_tnl_information else {
+        panic!()
+    };
+    assert_eq!(
+        tunnel.gtp_teid.0,
+        anchor_n3.to_be_bytes().to_vec(),
+        "the anchor's tunnel"
+    );
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["eventNotifs"][0]["sourceDnai"], "edge-dc");
+    assert!(n["eventNotifs"][0].get("targetDnai").is_none());
+    until("the classifier's session deleted", || {
+        !edge.received(m::SESSION_DELETION_REQUEST).is_empty()
+    })
+    .await;
+}
+
+/// A route to a DNAI no UPF reaches: the rule stays at the anchor, and the
+/// PCF hears it is not routed (DNAI_STEERING_ERROR).
+#[tokio::test]
+async fn unreachable_dnai_is_reported() {
+    use serde_json::json;
+    let mut decision = voice_decision();
+    decision["pccRules"]["voice"]["refTcData"] = json!(["tc-edge"]);
+    decision["traffContDecs"] = json!({ "tc-edge": { "tcId": "tc-edge", "routeToLocs": [{ "dnai": "nowhere" }] } });
+    let pcf = FakePcf::start(decision).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+    let reported = pcf.update_where(|u| u["ruleReports"].is_array()).await;
+    assert_eq!(reported["ruleReports"][0]["pccRuleIds"], json!(["voice"]));
+    assert_eq!(reported["ruleReports"][0]["failureCode"], "DNAI_STEERING_ERROR");
+}

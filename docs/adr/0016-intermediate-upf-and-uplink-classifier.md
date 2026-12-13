@@ -1,6 +1,6 @@
 # ADR 0016: Intermediate UPFs and uplink classifiers in the SMF
 
-- Status: accepted (steps 1 to 3 built)
+- Status: accepted (steps 1 to 4 built; usage and QoS at the classifier to come)
 - Date: 2026-12-13
 
 ## Context
@@ -122,9 +122,9 @@ there is one, else the PSA.
    - A PCC rule whose traffic control data has `routeToLocs` with a DNAI
      served by a UPF in the UE's tracking area makes that UPF the edge as a
      UL CL. The rule's flows break out there.
-   - The rule's route profile or routing information
-     (`routeProfId`, `routeInfo`) is taken as for the PSA's N6 today: a
-     tunnel if `routeInfo` gives one, else the UPF's N6 routing.
+   - The traffic goes out through the UPF's own N6 routing. A route of
+     its own (`routeInfo`) cannot be followed: such traffic control data
+     is refused with DNAI_STEERING_ERROR. `routeProfId` is ignored.
    - When no PCC rule asks for the DNAI any more, the edge becomes a plain
      I-UPF if the location needs one, or goes.
    - A `routeToLocs` DNAI that no suitable UPF serves is reported as not
@@ -194,8 +194,32 @@ The edge is part of the kept SM context. At restart:
    old edge goes after the forwarding hold. A cancelled handover deletes
    the prepared edge.
 4. **UL CL for DNAIs.** UPF `dnais`; `routeToLocs` inserts, changes and
-   removes the classifier. Local flow PDRs, the downlink from N6, the
-   edge's URR in the session's usage. UP_PATH_CH events.
+   removes the classifier. Built:
+   - The DNAI is the most preferred one, reachable from where the UE is,
+     of the routed rule with the highest precedence. Rules routed to
+     another DNAI, or to none reachable, are reported with
+     DNAI_STEERING_ERROR; their traffic goes through the PSA. A DNAI the
+     PSA has is already served there.
+   - At the edge, per routed rule: an uplink PDR on its N3 F-TEID with
+     the rule's filters and precedence, to a FAR out to N6. One downlink
+     PDR from N6 for the UE's addresses, to FAR 2.
+   - If the edge is already at the DNAI's UPF, its rules change in
+     place. Otherwise a classifier is set up there and replaces the edge
+     (or comes in front of the PSA). With the user plane up, the gNB gets
+     the new uplink tunnel in a PDU SESSION RESOURCE MODIFY REQUEST
+     (UL NG-U UP TNL Modify List), and the old edge goes after the
+     forwarding hold. With it down, the classifier buffers, and the next
+     setup names it.
+   - At establishment, the setup request names the classifier from the
+     start.
+   - With no routed rule left, the classifier drops its breakout rules
+     if the UE's tracking area needs an intermediate UPF. Otherwise it
+     goes, and the gNB is told the PSA's tunnel.
+   - After a handover, the breakout is set again where the UE is now.
+   - UP_PATH_CH (`LATE`) with the source and target DNAIs, when the
+     breakout starts, moves or ends.
+   - To come: the edge's URR in the session's usage, and the session and
+     flow QERs at the edge.
 
 ## Consequences
 

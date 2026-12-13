@@ -156,15 +156,22 @@ pub struct Rule {
     /// Where its uplink is redirected (`redirectInfo`, TS 29.512
     /// §5.6.2.13), if redirection is enabled.
     pub redirect: Option<corus_pfcp::ies::RedirectInformation>,
+    /// The DNAIs its traffic is to be routed to (`routeToLocs`, TS 29.512
+    /// §5.6.2.10), most preferred first: local breakout at an uplink
+    /// classifier (ADR 0016).
+    pub dnais: Vec<String>,
 }
 
 /// Traffic control data (TS 29.512 §5.6.2.10), as far as the UPF's
-/// forwarding goes: its gate, uplink steering and redirection.
+/// forwarding goes: its gate, uplink steering, redirection and the DNAIs
+/// its traffic is routed to.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct TrafficControl {
     gate: Gate,
     steer_uplink: Option<String>,
     redirect: Option<Redirect>,
+    #[serde(default)]
+    dnais: Vec<String>,
 }
 
 /// Where traffic is redirected: a PFCP Redirect Address Type and address.
@@ -404,15 +411,37 @@ fn pcc_rule(v: &Value, ethernet: bool) -> Result<PccRule, (&'static str, String)
     })
 }
 
-/// Traffic control data, or why it cannot be applied.
-fn traffic_control(v: &Value) -> Result<TrafficControl, String> {
+/// Traffic control data, or the failure code and why it cannot be
+/// applied.
+fn traffic_control(v: &Value) -> Result<TrafficControl, (&'static str, String)> {
+    traffic_control_unchecked(v).map_err(|e| ("RES_LIM", e)).and_then(|tc| {
+        let mut dnais = Vec::new();
+        // Routes to DNAIs: local breakout through the UPF's own N6, so a
+        // route of its own (`routeInfo`) cannot be followed.
+        for route in v["routeToLocs"].as_array().into_iter().flatten() {
+            if !route["routeInfo"].is_null() {
+                return Err((
+                    "DNAI_STEERING_ERROR",
+                    "routing information for a DNAI is not supported".into(),
+                ));
+            }
+            match route["dnai"].as_str() {
+                Some(d) => dnais.push(d.to_string()),
+                None => return Err(("DNAI_STEERING_ERROR", "a route to a location without a DNAI".into())),
+            }
+        }
+        Ok(TrafficControl { dnais, ..tc })
+    })
+}
+
+fn traffic_control_unchecked(v: &Value) -> Result<TrafficControl, String> {
     if v["redirectInfo"]["redirectEnabled"].as_bool() == Some(true) && redirect_info(&v["redirectInfo"]).is_none() {
         return Err("the redirect address cannot be used".into());
     }
     if v["addRedirectInfo"].as_array().is_some_and(|r| !r.is_empty()) {
         return Err("more than one redirect address is not supported".into());
     }
-    if v.get("routeToLocs").is_some_and(|r| !r.is_null()) || v.get("trafficSteeringPolIdDl").is_some() {
+    if v.get("trafficSteeringPolIdDl").is_some() {
         return Err("only uplink traffic steering is supported".into());
     }
     let gate = match v["flowStatus"].as_str() {
@@ -434,6 +463,7 @@ fn traffic_control(v: &Value) -> Result<TrafficControl, String> {
         gate,
         steer_uplink: v["trafficSteeringPolIdUl"].as_str().map(str::to_string),
         redirect: redirect_info(&v["redirectInfo"]),
+        dnais: Vec::new(),
     })
 }
 
@@ -556,8 +586,8 @@ impl SessionQos {
             } else if !qos.contains_key(&r.qos) {
                 Some(("NO_QOS_FLOW_BOUND", format!("no QoS data {}", r.qos)))
             } else if let Some(tc) = &r.tc {
-                if let Some(e) = bad_tc.get(tc) {
-                    Some(("RES_LIM", e.clone()))
+                if let Some((code, e)) = bad_tc.get(tc) {
+                    Some((*code, e.clone()))
                 } else if !traffic.contains_key(tc) {
                     Some(("INCOR_FLOW_INFO", format!("no traffic control data {tc}")))
                 } else {
@@ -760,6 +790,10 @@ impl SessionQos {
                     redirect: self
                         .traffic_control_of(r)
                         .and_then(|tc| tc.redirect.as_ref().map(Redirect::to_pfcp)),
+                    dnais: self
+                        .traffic_control_of(r)
+                        .map(|tc| tc.dnais.clone())
+                        .unwrap_or_default(),
                 })
             })
             .collect();

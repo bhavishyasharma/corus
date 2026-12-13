@@ -150,7 +150,8 @@ Items that need the UPF too name the item in
   `flowStatus` (a closed direction's PDRs also point at a QER with both
   gates closed); uplink traffic steering (`trafficSteeringPolIdUl`, a
   Forwarding Policy) and redirection, from main (ADR 0009); downlink
-  steering and `routeToLocs` are reported as not enforced. Condition data: rules wait for
+  steering is reported as not enforced; `routeToLocs` is local breakout
+  at an uplink classifier (F5). Condition data: rules wait for
   their activation time and go at their deactivation time. ARP
   pre-emption capability and vulnerability from the subscription and the
   decision, to the gNB. `chgDecs` and `umDecs` are charging and usage
@@ -243,7 +244,13 @@ Items that need the UPF too name the item in
   - [x] The same at an N2 handover, from the target's TAI: the target
     prepared with the new UPF, forwarding through the source's, the old
     one deleted after the hold; a cancel drops the prepared one.
-  - [ ] Uplink classifiers for DNAIs (`routeToLocs`), and UP_PATH_CH.
+  - [x] Uplink classifiers for DNAIs (`routeToLocs`; UPF `dnais`): the
+    routed rules break out to N6 at a UPF reaching the DNAI where the UE
+    is; inserted, changed and removed as the policy changes, the gNB
+    told the new uplink tunnel; DNAI_STEERING_ERROR for what cannot be
+    routed; UP_PATH_CH (`LATE`, source and target DNAI).
+  - [ ] Usage and QoS at the classifier: its URR in the session's usage
+    (and charging), the session and flow QERs for what breaks out.
 - [ ] **F6** SM context retrieve and `send-mo-data`. Waits on others:
   retrieve answers with the EPS PDN connection (`ueEpsPdnConnection`,
   required) for N26 mobility, which needs F11, and with the SM context
@@ -265,8 +272,8 @@ Items that need the UPF too name the item in
   UE refused); DDDS, `BUFFERED` when the UPF reports downlink data for a
   UE in CM-IDLE and `TRANSMITTED` once its user plane is back, narrowed
   by `dddStati`.
-- [ ] **F8c** The SMF events still missing: UP_PATH_CH (needs F5),
-  QOS_MON (needs UPF QoS monitoring), COMM_FAIL, DDDS `DISCARDED` and
+- [ ] **F8c** The SMF events still missing: early UP_PATH_CH
+  notification and its acknowledgement (UP_PATH_CH itself is F5), QOS_MON (needs UPF QoS monitoring), COMM_FAIL, DDDS `DISCARDED` and
   `dddTraDescriptors`, the `qfi` of a DDDS report, the rest of the list
   (SMCC_EXP, DISPERSION, RED_TRANS_EXP, UPF_INFO, UP_STATUS_INFO,
   UPF_EVENT, QOS_FLOW_CHANGE and others), and group subscriptions
