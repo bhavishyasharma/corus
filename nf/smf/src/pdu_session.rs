@@ -42,6 +42,10 @@ pub fn router(smf: Arc<Smf>) -> Router {
             "/nsmf-callback/v1/sm-policy-notify/{smContextRef}/terminate",
             post(sm_policy_terminate),
         )
+        .route(
+            "/nsmf-callback/v1/charging-notify/{smContextRef}",
+            post(charging_notify),
+        )
         .with_state(smf)
 }
 
@@ -256,27 +260,46 @@ async fn create(
         address_released: false,
     };
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
-    let mut volume_quota = None;
-    if let Some((charging, grant)) = smf.open_charging(&context).await {
-        context.charging = Some(charging.clone());
-        match grant {
-            crate::charging::Grant::Volume(v) => volume_quota = Some(v),
-            crate::charging::Grant::Unlimited => {}
+    let mut granted = None;
+    let notify_uri = format!(
+        "{}/nsmf-callback/v1/charging-notify/{reference}",
+        api_root(&headers, &uri)
+    );
+    let refused = match smf.open_charging(&context, &notify_uri).await {
+        crate::charging::Opened::NotCharged => false,
+        crate::charging::Opened::Refused => true,
+        crate::charging::Opened::Charged(mut charging, grant) => match grant {
             crate::charging::Grant::Terminate => {
-                tracing::warn!(%supi, psi, "the CHF granted no quota; session refused");
                 smf.close_charging(&context, &charging, &Default::default()).await;
-                dnn.pool.release(ue_ipv4);
-                if let Some(uri) = &context.sm_policy {
-                    smf.delete_sm_policy(uri).await;
-                }
-                return Ok(create_error(
-                    psi,
-                    pti,
-                    cause::INSUFFICIENT_RESOURCES,
-                    "INSUFFICIENT_RESOURCES",
-                ));
+                true
             }
+            g => {
+                if let crate::charging::Grant::Volume(v) = g {
+                    granted = Some(v);
+                    charging.quota = Some(crate::charging::Quota {
+                        granted: v,
+                        used: 0,
+                        threshold_reported: false,
+                        generation: 1,
+                    });
+                }
+                context.charging = Some(charging);
+                false
+            }
+        },
+    };
+    if refused {
+        tracing::warn!(%supi, psi, "the CHF granted nothing; session refused");
+        dnn.pool.release(ue_ipv4);
+        if let Some(uri) = &context.sm_policy {
+            smf.delete_sm_policy(uri).await;
         }
+        return Ok(create_error(
+            psi,
+            pti,
+            cause::INSUFFICIENT_RESOURCES,
+            "INSUFFICIENT_RESOURCES",
+        ));
     }
     let established = match session::establish(
         &smf.n4,
@@ -287,7 +310,8 @@ async fn create(
             usage_period: smf.config.usage_report_period,
             ambr_kbps: Some((u64::from(policy.ambr_uplink_kbps), u64::from(policy.ambr_downlink_kbps))),
             qos: qos.clone(),
-            volume_quota,
+            volume_quota: granted.map(|g| g.volume),
+            volume_threshold: granted.and_then(|g| g.threshold_at()),
         },
     )
     .await
@@ -315,6 +339,9 @@ async fn create(
     // Revalidation and conditions; PCC rules that could not be enforced
     // are reported (TS 29.512 §4.2.4).
     smf.schedule(&reference);
+    if let Some(g) = granted {
+        smf.watch_validity(&reference, g, 1);
+    }
     if !failures.is_empty() {
         let (smf, reference) = (smf.clone(), reference.clone());
         let data = json!({ "ruleReports": crate::policy::rule_reports(&failures) });
@@ -363,6 +390,23 @@ async fn create(
         Multipart::new(body, vec![]),
     )
         .into_response())
+}
+
+/// Why the SMF reports usage to the CHF (the used unit container's
+/// trigger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Charged {
+    /// The quota is used up (QUOTA_EXHAUSTED).
+    Exhausted,
+    /// A report from the UPF: periodic, or the quota threshold reached.
+    Report,
+    /// The quota's validity time is over (VALIDITY_TIME).
+    Validity,
+    /// The CHF asked (FORCED_REAUTHORISATION).
+    Reauthorization,
+    /// A charging condition changed (as QOS_CHANGE): usage closed, no units
+    /// asked for.
+    Condition(&'static str),
 }
 
 /// 403 with the PDU SESSION ESTABLISHMENT REJECT (TS 29.502 §5.2.2.2.1).
@@ -795,6 +839,45 @@ async fn sm_policy_terminate(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The CHF's `ChargingNotifyRequest` at `notifyUri` (TS 32.291): with
+/// REAUTHORIZATION the SMF reports the usage so far and asks for quota
+/// again; with ABORT_CHARGING the charging session is gone and the PDU
+/// session is released.
+async fn charging_notify(
+    State(smf): State<Arc<Smf>>,
+    Path(reference): Path<String>,
+    corus_sbi::Json(notification): corus_sbi::Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    let context = smf.context(&reference)?;
+    if context.charging.is_none() {
+        return Err(SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
+            "the session is not charged",
+        ));
+    }
+    let kind = notification["notificationType"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    tracing::info!(supi = %context.supi, psi = context.pdu_session_id, %kind, "charging notification");
+    match kind.as_str() {
+        "REAUTHORIZATION" => {
+            tokio::spawn(async move { smf.charge_now(&reference, Charged::Reauthorization).await });
+        }
+        "ABORT_CHARGING" => {
+            smf.with_context(&reference, |c| c.charging = None);
+            tokio::spawn(async move { smf.release_by_network(&reference, cause::REGULAR_DEACTIVATION).await });
+        }
+        _ => {
+            return Err(SbiError::new(
+                Cause::Other(StatusCode::BAD_REQUEST, "INVALID_MSG_FORMAT".into()),
+                format!("notificationType {kind:?}"),
+            ));
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// How long indirect data forwarding stays after a handover completes.
 const FORWARDING_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -857,7 +940,21 @@ impl Smf {
             self.schedule(reference);
             return failures;
         }
-        if (old.ambr_uplink_kbps, old.ambr_downlink_kbps) != (new.ambr_uplink_kbps, new.ambr_downlink_kbps) {
+        let ambr_changed =
+            (old.ambr_uplink_kbps, old.ambr_downlink_kbps) != (new.ambr_uplink_kbps, new.ambr_downlink_kbps);
+        // A charging condition change (TS 32.255): the usage under the old
+        // conditions closes.
+        let condition = if old.five_qi != new.five_qi || old.arp != new.arp {
+            Some("QOS_CHANGE")
+        } else {
+            ambr_changed.then_some("SESSION_AMBR_CHANGE")
+        };
+        if let Some(trigger) = condition.filter(|_| context.charging.is_some()) {
+            let usage = self.usage_now(reference).await;
+            let (smf, reference) = (self.clone(), reference.to_string());
+            tokio::spawn(async move { smf.charge_usage(&reference, usage, Charged::Condition(trigger)).await });
+        }
+        if ambr_changed {
             let ambr = (u64::from(new.ambr_uplink_kbps), u64::from(new.ambr_downlink_kbps));
             if let Err(e) = session::update_ambr(&self.n4, context.upf_seid, ambr).await {
                 tracing::warn!(%supi, error = %e, "PFCP session modification failed");
@@ -1515,51 +1612,167 @@ impl Smf {
         }
     }
 
-    /// Usage the UPF reported, to the CHF. A used-up volume quota is
-    /// renewed with what the CHF grants, or, if it grants nothing more, the
-    /// session is released (TS 32.255 §5.2.2.4).
+    /// A usage report from the UPF for a charged session: to the CHF.
     pub async fn usage_charged(
         self: Arc<Self>,
         local_seid: u64,
         usage: corus_pfcp::ies::VolumeMeasurement,
-        exhausted: bool,
+        triggers: u32,
     ) {
+        let reference = {
+            let contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+            contexts
+                .iter()
+                .find(|(_, c)| c.local_seid == local_seid && c.charging.is_some())
+                .map(|(r, _)| r.clone())
+        };
+        let Some(reference) = reference else { return };
+        let why = if triggers & corus_pfcp::ies::report_trigger::VOLQU != 0 {
+            Charged::Exhausted
+        } else {
+            Charged::Report
+        };
+        self.charge_usage(&reference, usage, why).await;
+    }
+
+    /// Report `usage` (the traffic since the last report) to the CHF, for
+    /// `why`, and act on what it grants: a new quota (and threshold) to the
+    /// UPF, no quota, or the session's end. A report that does not ask for
+    /// more re-arms the threshold, which the UPF counts from its last
+    /// report.
+    async fn charge_usage(self: &Arc<Self>, reference: &str, usage: corus_pfcp::ies::VolumeMeasurement, why: Charged) {
+        let total = usage.uplink_octets + usage.downlink_octets;
+        let mut threshold_reached = false;
         let found = {
             let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
-            contexts
-                .iter_mut()
-                .find(|(_, c)| c.local_seid == local_seid)
-                .and_then(|(r, c)| {
-                    let snapshot = c.clone();
-                    let charging = c.charging.as_mut()?;
-                    let current = charging.clone();
-                    charging.sequence += 1;
-                    Some((r.clone(), snapshot, current))
-                })
+            contexts.get_mut(reference).and_then(|c| {
+                let snapshot = c.clone();
+                let charging = c.charging.as_mut()?;
+                let current = charging.clone();
+                charging.sequence += 1;
+                if let Some(q) = charging.quota.as_mut() {
+                    let ahead = q.to_threshold().is_some();
+                    q.used += total;
+                    if ahead && q.to_threshold().is_none() {
+                        q.threshold_reported = true;
+                        threshold_reached = true;
+                    }
+                }
+                Some((snapshot, current, charging.quota))
+            })
         };
-        let Some((reference, context, charging)) = found else {
+        let Some((context, charging, quota)) = found else {
             return;
         };
         let (supi, psi) = (&context.supi, context.pdu_session_id);
-        match self.charge(&context, &charging, &usage, exhausted).await {
-            None => {}
-            Some(crate::charging::Grant::Volume(quota)) => {
-                tracing::info!(%supi, psi, quota, "new quota from the CHF");
-                if let Err(e) = session::update_quota(&self.n4, context.upf_seid, quota).await {
+        let (trigger, ask) = match why {
+            Charged::Exhausted => ("QUOTA_EXHAUSTED", true),
+            Charged::Validity => ("VALIDITY_TIME", true),
+            Charged::Reauthorization => ("FORCED_REAUTHORISATION", true),
+            Charged::Condition(t) => (t, false),
+            Charged::Report if threshold_reached => ("QUOTA_THRESHOLD", true),
+            Charged::Report => ("TIME_LIMIT", false),
+        };
+        match self.charge(&context, &charging, &usage, trigger, ask).await {
+            None => {
+                if let Some(left) = quota.and_then(|q| q.to_threshold())
+                    && let Err(e) = session::set_threshold(&self.n4, context.upf_seid, left).await
+                {
                     tracing::warn!(%supi, error = %e, "PFCP session modification failed");
                 }
+            }
+            Some(crate::charging::Grant::Volume(g)) => {
+                tracing::info!(%supi, psi, quota = g.volume, threshold = ?g.threshold, validity = ?g.validity, "new quota from the CHF");
+                if let Err(e) = session::set_quota(
+                    &self.n4,
+                    context.upf_seid,
+                    self.config.usage_report_period,
+                    Some(g.volume),
+                    g.threshold_at(),
+                )
+                .await
+                {
+                    tracing::warn!(%supi, error = %e, "PFCP session modification failed");
+                }
+                let mut generation = 0;
+                self.with_context(reference, |c| {
+                    if let Some(ch) = c.charging.as_mut() {
+                        generation = ch.quota.map_or(0, |q| q.generation) + 1;
+                        ch.quota = Some(crate::charging::Quota {
+                            granted: g,
+                            used: 0,
+                            threshold_reported: false,
+                            generation,
+                        });
+                    }
+                });
+                self.watch_validity(reference, g, generation);
             }
             Some(crate::charging::Grant::Unlimited) => {
                 // No more quota management: no limit.
-                if let Err(e) = session::update_quota(&self.n4, context.upf_seid, u64::MAX).await {
+                if let Err(e) =
+                    session::set_quota(&self.n4, context.upf_seid, self.config.usage_report_period, None, None).await
+                {
                     tracing::warn!(%supi, error = %e, "PFCP session modification failed");
                 }
+                self.with_context(reference, |c| {
+                    if let Some(ch) = c.charging.as_mut() {
+                        ch.quota = None;
+                    }
+                });
             }
             Some(crate::charging::Grant::Terminate) => {
                 tracing::info!(%supi, psi, "no more quota from the CHF; releasing the session");
-                self.release_by_network(&reference, cause::REGULAR_DEACTIVATION).await;
+                self.release_by_network(reference, cause::REGULAR_DEACTIVATION).await;
             }
         }
+    }
+
+    /// The traffic since the UPF's last report, now (Query URR), counted
+    /// in the session's usage.
+    async fn usage_now(&self, reference: &str) -> corus_pfcp::ies::VolumeMeasurement {
+        let Ok(c) = self.context(reference) else {
+            return Default::default();
+        };
+        match session::query_usage(&self.n4, c.upf_seid).await {
+            Ok(usage) => {
+                self.add_usage(c.local_seid, &usage);
+                usage
+            }
+            Err(e) => {
+                tracing::warn!(supi = %c.supi, error = %e, "querying the usage failed");
+                Default::default()
+            }
+        }
+    }
+
+    /// Report the usage so far and ask the CHF again (validity time,
+    /// re-authorisation, a charging condition change).
+    pub(crate) async fn charge_now(self: &Arc<Self>, reference: &str, why: Charged) {
+        if !self.context(reference).is_ok_and(|c| c.charging.is_some()) {
+            return;
+        }
+        let usage = self.usage_now(reference).await;
+        self.charge_usage(reference, usage, why).await;
+    }
+
+    /// At the end of grant `generation`'s validity time, report and ask
+    /// again, unless another grant came meanwhile.
+    fn watch_validity(self: &Arc<Self>, reference: &str, g: crate::charging::Granted, generation: u64) {
+        let Some(validity) = g.validity else { return };
+        let (smf, reference) = (self.clone(), reference.to_string());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(u64::from(validity))).await;
+            let current = smf.context(&reference).is_ok_and(|c| {
+                c.charging
+                    .as_ref()
+                    .and_then(|ch| ch.quota)
+                    .is_some_and(|q| q.generation == generation)
+            });
+            if current {
+                smf.charge_now(&reference, Charged::Validity).await;
+            }
+        });
     }
 
     /// The UPF restarted or failed, and its PDU sessions with it (TS 23.527

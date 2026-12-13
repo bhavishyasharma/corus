@@ -70,6 +70,8 @@ pub struct Smf {
     next_seid: AtomicU64,
     /// Identifies each network command sent to a UE.
     next_command: AtomicU64,
+    /// The next Charging ID (TS 32.255): unique among the SMF's sessions.
+    next_charging_id: std::sync::atomic::AtomicU32,
 }
 
 impl Smf {
@@ -182,6 +184,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         contexts: Mutex::default(),
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
         next_command: AtomicU64::new(1),
+        next_charging_id: std::sync::atomic::AtomicU32::new(u32::from_be_bytes(seid) | 1),
     });
     // Reports from the UPF: downlink data, usage, and error indications.
     if let Some(mut reports) = smf.n4.take_reports() {
@@ -193,9 +196,9 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                     n4::Report::DownlinkData(seid) => {
                         tokio::spawn(async move { smf.downlink_data(seid).await });
                     }
-                    n4::Report::Usage(seid, usage, exhausted) => {
+                    n4::Report::Usage(seid, usage, triggers) => {
                         smf.add_usage(seid, &usage);
-                        tokio::spawn(smf.usage_charged(seid, usage, exhausted));
+                        tokio::spawn(smf.usage_charged(seid, usage, triggers));
                     }
                     n4::Report::UpfLost => {
                         tokio::spawn(smf.upf_lost());

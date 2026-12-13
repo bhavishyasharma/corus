@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use corus_pfcp::Message;
-use corus_pfcp::ies::VolumeMeasurement;
+use corus_pfcp::ies::{self, VolumeMeasurement};
 use corus_pfcp::types::message as m;
 use corus_smf::n4::{N4, Report};
 use corus_smf::session;
@@ -228,7 +228,10 @@ async fn usage_is_reported() {
         uplink_packets: 10,
         downlink_packets: 20,
     };
-    assert_eq!(report, Some(Report::Usage(0x3001, expected, false)));
+    assert_eq!(
+        report,
+        Some(Report::Usage(0x3001, expected, ies::report_trigger::PERIO))
+    );
 
     // The final report: only what came after the periodic one.
     set(Usage {
@@ -466,15 +469,18 @@ async fn volume_quota_is_enforced() {
         .await
         .unwrap()
         .unwrap();
-    let Report::Usage(0x6001, usage, true) = report else {
+    let Report::Usage(0x6001, usage, triggers) = report else {
         panic!("expected a quota report, got {report:?}")
     };
+    assert_ne!(triggers & ies::report_trigger::VOLQU, 0, "a quota report");
     assert_eq!((usage.uplink_octets, usage.downlink_octets), (4_000, 7_000));
     assert!(!forwarding(), "traffic dropped once the quota is used up");
     assert_eq!(memory.downlink.lock().unwrap()[&ue].action, ACTION_DROP);
 
     // A new quota: forwarding again, counted from now.
-    session::update_quota(&n4, established.upf_seid, 5_000).await.unwrap();
+    session::set_quota(&n4, established.upf_seid, 0, Some(5_000), None)
+        .await
+        .unwrap();
     assert!(forwarding());
     set(5_000, 9_000);
     assert!(
@@ -487,7 +493,10 @@ async fn volume_quota_is_enforced() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(report, Report::Usage(0x6001, _, true)), "{report:?}");
+    assert!(
+        matches!(report, Report::Usage(0x6001, _, t) if t & ies::report_trigger::VOLQU != 0),
+        "{report:?}"
+    );
     session::delete(&n4, established.upf_seid).await.unwrap();
 }
 

@@ -240,6 +240,10 @@ pub struct Rules {
     pub ambr_kbps: Option<(u64, u64)>,
     /// A volume quota for URR 1 (octets, both directions), from the CHF.
     pub volume_quota: Option<u64>,
+    /// A volume threshold for URR 1: a report when this much more traffic
+    /// has passed (since the last report), so that the CHF is asked for
+    /// more quota before it is used up.
+    pub volume_threshold: Option<u64>,
 }
 
 /// PFCP Session Establishment (TS 29.244 §7.5.2), with URR 1 measuring the
@@ -301,19 +305,14 @@ pub async fn establish(
         ],
     );
     let mut urr = vec![ies::urr_id(1), ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM)];
-    let mut triggers = 0;
-    if usage_period > 0 {
-        triggers |= ies::report_trigger::PERIO;
-    }
-    if rules.volume_quota.is_some() {
-        triggers |= ies::report_trigger::VOLQU;
-    }
-    urr.push(ies::reporting_triggers(triggers));
+    urr.extend(quota_ies(
+        usage_period,
+        rules.volume_quota,
+        rules.volume_threshold,
+        false,
+    ));
     if usage_period > 0 {
         urr.push(ies::measurement_period(usage_period));
-    }
-    if let Some(quota) = rules.volume_quota {
-        urr.push(ies::volume_quota(quota));
     }
     let urr = Ie::grouped(t::CREATE_URR, urr);
     let uplink_far = Ie::grouped(
@@ -649,13 +648,73 @@ pub async fn update_ambr(n4: &N4, upf_seid: u64, ambr_kbps: (u64, u64)) -> Resul
         .map(drop)
 }
 
-/// A new volume quota for URR 1 (PFCP Session Modification, Update URR):
-/// the UPF forwards again if the last one was used up.
-pub async fn update_quota(n4: &N4, upf_seid: u64, quota: u64) -> Result<(), N4Error> {
-    let update = Ie::grouped(t::UPDATE_URR, vec![ies::urr_id(1), ies::volume_quota(quota)]);
+/// URR 1's Reporting Triggers, Volume Quota and Volume Threshold: periodic
+/// reports if `period`, a quota and a threshold if given. Without a quota
+/// but with `replace`, one too large to reach, so that a session stopped on
+/// an earlier one forwards again.
+fn quota_ies(period: u32, quota: Option<u64>, threshold: Option<u64>, replace: bool) -> Vec<Ie> {
+    let mut triggers = 0;
+    if period > 0 {
+        triggers |= ies::report_trigger::PERIO;
+    }
+    if quota.is_some() {
+        triggers |= ies::report_trigger::VOLQU;
+    }
+    if threshold.is_some() {
+        triggers |= ies::report_trigger::VOLTH;
+    }
+    let mut out = vec![ies::reporting_triggers(triggers)];
+    if let Some(q) = quota.or(replace.then_some(u64::MAX)) {
+        out.push(ies::volume_quota(q));
+    }
+    if let Some(t) = threshold {
+        out.push(volume_threshold(t));
+    }
+    out
+}
+
+fn volume_threshold(octets: u64) -> Ie {
+    ies::Volume {
+        total: Some(octets),
+        uplink: None,
+        downlink: None,
+    }
+    .to_ie(t::VOLUME_THRESHOLD)
+}
+
+/// A new quota for URR 1 (PFCP Session Modification, Update URR), with its
+/// threshold, or none: the UPF forwards again if the last one was used up.
+pub async fn set_quota(
+    n4: &N4,
+    upf_seid: u64,
+    period: u32,
+    quota: Option<u64>,
+    threshold: Option<u64>,
+) -> Result<(), N4Error> {
+    let mut urr = vec![ies::urr_id(1)];
+    urr.extend(quota_ies(period, quota, threshold, true));
+    let update = Ie::grouped(t::UPDATE_URR, urr);
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
         .await
         .map(drop)
+}
+
+/// URR 1's volume threshold again: the UPF counts it from its last report.
+pub async fn set_threshold(n4: &N4, upf_seid: u64, threshold: u64) -> Result<(), N4Error> {
+    let update = Ie::grouped(t::UPDATE_URR, vec![ies::urr_id(1), volume_threshold(threshold)]);
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
+        .await
+        .map(drop)
+}
+
+/// The traffic since URR 1's last report, now (Query URR, TS 29.244
+/// §7.5.4): none if the UPF says nothing.
+pub async fn query_usage(n4: &N4, upf_seid: u64) -> Result<VolumeMeasurement, N4Error> {
+    let query = Ie::grouped(t::QUERY_URR, vec![ies::urr_id(1)]);
+    let response = n4
+        .request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![query])
+        .await?;
+    Ok(usage(&response, t::USAGE_REPORT).unwrap_or_default())
 }
 
 /// The PDR and FAR of indirect data forwarding.

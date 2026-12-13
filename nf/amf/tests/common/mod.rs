@@ -184,6 +184,33 @@ impl Core {
         .await
     }
 
+    /// Also an SMF whose CHF is `chf`, a fake (and PCF `pcf`, if given),
+    /// with charging failure handling `handling`.
+    pub async fn start_with_fake_chf(
+        chf: &FakeChf,
+        pcf: Option<&FakePcf>,
+        handling: corus_smf::config::FailureHandling,
+    ) -> Self {
+        let (chf, pcf) = (chf.root.clone(), pcf.map(|p| p.root.clone()));
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(Box::new(move |c: &mut corus_smf::Config| {
+                c.chf_api_root = Some(chf);
+                c.pcf_api_root = pcf;
+                c.charging_failure_handling = handling;
+            })),
+        )
+        .await
+    }
+
     /// Also an SMF whose PCF is `pcf`, a fake.
     pub async fn start_with_fake_pcf(pcf: &FakePcf) -> Self {
         let root = pcf.root.clone();
@@ -768,6 +795,27 @@ impl FakeUpf {
                                 ));
                             }
                         }
+                        // Query URR: 300 octets up and 700 down since the
+                        // last report.
+                        for q in request.all(t::QUERY_URR) {
+                            if let Some(id) = q.child(t::URR_ID) {
+                                ies.push(Ie::grouped(
+                                    t::USAGE_REPORT,
+                                    vec![
+                                        id.clone(),
+                                        corus_pfcp::ies::ur_seqn(0),
+                                        corus_pfcp::ies::usage_report_trigger(corus_pfcp::ies::report_trigger::IMMER),
+                                        corus_pfcp::ies::VolumeMeasurement {
+                                            uplink_octets: 300,
+                                            downlink_octets: 700,
+                                            uplink_packets: 1,
+                                            downlink_packets: 1,
+                                        }
+                                        .to_ie(),
+                                    ],
+                                ));
+                            }
+                        }
                         Message::new(m::SESSION_MODIFICATION_RESPONSE, Some(0), seq, ies)
                     }
                     m::SESSION_DELETION_REQUEST => {
@@ -838,14 +886,19 @@ impl FakeUpf {
     /// Report the last session's usage to the SMF (Usage Report, URR 1),
     /// as for a volume quota used up (VOLQU) or periodically.
     pub async fn report_usage(&self, uplink: u64, downlink: u64, quota_used_up: bool) {
+        let trigger = if quota_used_up {
+            corus_pfcp::ies::report_trigger::VOLQU
+        } else {
+            corus_pfcp::ies::report_trigger::PERIO
+        };
+        self.report_usage_for(uplink, downlink, trigger).await;
+    }
+
+    /// Report the last session's usage with `trigger` (as VOLTH).
+    pub async fn report_usage_for(&self, uplink: u64, downlink: u64, trigger: u32) {
         use corus_pfcp::types::{ie as t, message as m};
         use corus_pfcp::{Ie, Message, ies};
         let (smf, seid) = self.last_session.lock().unwrap().expect("a session");
-        let trigger = if quota_used_up {
-            ies::report_trigger::VOLQU
-        } else {
-            ies::report_trigger::PERIO
-        };
         let request = Message::new(
             m::SESSION_REPORT_REQUEST,
             Some(seid),
@@ -1539,4 +1592,144 @@ impl FakePcf {
         )
         .await
     }
+}
+
+/// A CHF for the SMF's converged charging (Nchf_ConvergedCharging), as a
+/// test drives it: what it answers (or that it fails), the requests it
+/// gets, and notifications it sends.
+#[derive(Clone)]
+pub struct FakeChf {
+    pub root: String,
+    state: Arc<FakeChfState>,
+}
+
+#[derive(Default)]
+struct FakeChfState {
+    /// Answers to the initial request and to updates; `None`: 500.
+    initial: std::sync::Mutex<Option<serde_json::Value>>,
+    update: std::sync::Mutex<Option<serde_json::Value>>,
+    /// Every request: its operation ("create", "update", "release") and
+    /// body.
+    requests: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    notify_uri: std::sync::Mutex<Option<String>>,
+}
+
+impl FakeChf {
+    /// A CHF that answers the initial request with `initial` and updates
+    /// with `update` (`None`: it fails with 500).
+    pub async fn start(initial: Option<serde_json::Value>, update: Option<serde_json::Value>) -> Self {
+        use axum::extract::State;
+        use axum::routing::post;
+        let (l, root) = listener().await;
+        let state = Arc::new(FakeChfState::default());
+        *state.initial.lock().unwrap() = initial;
+        *state.update.lock().unwrap() = update;
+        let base = "/nchf-convergedcharging/v3/chargingdata";
+        let location = format!("{root}{base}/1");
+        let answer = |v: Option<serde_json::Value>, created: Option<String>| -> axum::response::Response {
+            use axum::response::IntoResponse;
+            match (v, created) {
+                (None, _) => http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                (Some(v), Some(l)) => {
+                    (http::StatusCode::CREATED, [(http::header::LOCATION, l)], axum::Json(v)).into_response()
+                }
+                (Some(v), None) => axum::Json(v).into_response(),
+            }
+        };
+        let app = axum::Router::new()
+            .route(
+                base,
+                post(
+                    move |State(s): State<Arc<FakeChfState>>, axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        *s.notify_uri.lock().unwrap() = body["notifyUri"].as_str().map(str::to_string);
+                        s.requests.lock().unwrap().push(("create".into(), body));
+                        answer(s.initial.lock().unwrap().clone(), Some(location))
+                    },
+                ),
+            )
+            .route(
+                &format!("{base}/{{id}}/update"),
+                post(
+                    move |State(s): State<Arc<FakeChfState>>, axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        s.requests.lock().unwrap().push(("update".into(), body));
+                        answer(s.update.lock().unwrap().clone(), None)
+                    },
+                ),
+            )
+            .route(
+                &format!("{base}/{{id}}/release"),
+                post(
+                    |State(s): State<Arc<FakeChfState>>, axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        s.requests.lock().unwrap().push(("release".into(), body));
+                        http::StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .with_state(state.clone());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        FakeChf { root, state }
+    }
+
+    /// What it answers updates with from now on.
+    pub fn answer_updates(&self, update: Option<serde_json::Value>) {
+        *self.state.update.lock().unwrap() = update;
+    }
+
+    pub fn requests(&self) -> Vec<(String, serde_json::Value)> {
+        self.state.requests.lock().unwrap().clone()
+    }
+
+    /// Wait for a request for which `f` holds (its operation and body).
+    pub async fn request_where(&self, f: impl Fn(&str, &serde_json::Value) -> bool) -> serde_json::Value {
+        for _ in 0..500 {
+            if let Some((_, b)) = self.requests().into_iter().find(|(op, b)| f(op, b)) {
+                return b;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no such charging request; got {:?}", self.requests())
+    }
+
+    /// An update whose used unit container has `trigger`.
+    pub async fn update_for(&self, trigger: &str) -> serde_json::Value {
+        let trigger = trigger.to_string();
+        self.request_where(move |op, b| {
+            op == "update"
+                && b["multipleUnitUsage"][0]["usedUnitContainer"][0]["triggers"][0]["triggerType"] == trigger.as_str()
+        })
+        .await
+    }
+
+    /// A `ChargingNotifyRequest` to the SMF: the status.
+    pub async fn notify(&self, kind: &str) -> http::StatusCode {
+        let uri = self
+            .state
+            .notify_uri
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a charging session");
+        let client = corus_sbi::client::SbiClient::new().unwrap();
+        match client
+            .post::<_, serde_json::Value>(&uri, &serde_json::json!({ "notificationType": kind }))
+            .await
+        {
+            Ok(r) => r.status,
+            Err(corus_sbi::client::ClientError::Problem(e)) => e.status,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// A grant of `volume` octets (rating group 1), with a threshold and
+/// validity time if given.
+pub fn volume_grant(volume: u64, threshold: Option<u64>, validity: Option<u32>) -> serde_json::Value {
+    let mut unit = serde_json::json!({ "ratingGroup": 1, "grantedUnit": { "totalVolume": volume } });
+    if let Some(t) = threshold {
+        unit["volumeQuotaThreshold"] = serde_json::json!(t);
+    }
+    if let Some(v) = validity {
+        unit["validityTime"] = serde_json::json!(v);
+    }
+    serde_json::json!({ "multipleUnitInformation": [unit] })
 }

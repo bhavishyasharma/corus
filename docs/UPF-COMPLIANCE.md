@@ -64,10 +64,11 @@ item when it lands, with the commit.
   sends from, PFCP's for a real SMF).
 - [ ] **R3** URRs measure the PDRs that list them (per rating group), not the
   whole session. Needs per-flow counts in the XDP programs (with D2, D3).
+  For SMF H5.
 - [x] **R4a** Reporting triggers: only those the URR asks for (a used-up
   quota still stops traffic); volume threshold (VOLTH).
 - [ ] **R4b** Time-based: DURAT measurement, TIMTH, TIMQU, QUHTI; Start/Stop
-  of Traffic; linked URRs.
+  of Traffic; linked URRs. For SMF H6b.
 - [x] **R5** Volume quota and threshold per direction (ULVOL/DLVOL).
 - [ ] **R6** BAR: Create/Update/Remove BAR, DL Buffering Duration, Suggested
   Buffering Packets Count, DROBU from the Report Response.

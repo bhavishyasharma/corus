@@ -4,17 +4,24 @@
 //! the last usage when the session ends.
 //!
 //! Online charging: the CHF grants volume, which goes to the UPF as URR 1's
-//! volume quota; when the UPF has used it up (it stops forwarding and
-//! reports VOLQU), the SMF reports the usage and asks for more. A CHF that
-//! refuses at the start keeps the session from being established; one that
-//! grants nothing more has it released. Offline charging (the CHF grants
-//! no quota): usage is reported. Without a CHF, sessions are not charged;
-//! if the CHF cannot be reached, the session goes on uncharged.
+//! volume quota. With a quota threshold, the UPF reports when the rest of
+//! the quota is down to it (VOLTH) and the SMF asks for more while traffic
+//! goes on; at the quota's validity time, or when the CHF asks
+//! (re-authorisation, at `notifyUri`), it reports and asks again. When the
+//! quota is used up (the UPF stops forwarding and reports VOLQU), it asks
+//! for more. A CHF that refuses at the start keeps the session from being
+//! established; one that grants nothing more, or aborts, has it released.
+//! Offline charging (the CHF grants no quota): usage is reported, and
+//! changes of the charging conditions (Session-AMBR, default QoS) close
+//! the usage so far. Without a CHF, sessions are not charged. If the CHF
+//! cannot be reached, the failure handling decides (TS 32.290).
 
 use corus_pfcp::ies::VolumeMeasurement;
+use corus_sbi::client::{ClientError, SbiResponse};
 use serde_json::{Value, json};
 
 use crate::Smf;
+use crate::config::FailureHandling;
 use crate::session::SmContext;
 
 const BASE_PATH: &str = "/nchf-convergedcharging/v3";
@@ -22,23 +29,78 @@ const BASE_PATH: &str = "/nchf-convergedcharging/v3";
 /// The rating group of all of a session's traffic.
 const RATING_GROUP: u64 = 1;
 
+/// How long before a request to the CHF is sent again (RETRY_AND_TERMINATE).
+const RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// A PDU session's charging session at the CHF.
 #[derive(Debug, Clone)]
 pub struct Charging {
     pub uri: String,
     /// The next invocation sequence number.
     pub sequence: u64,
+    /// The session's Charging ID, unique among the SMF's sessions.
+    pub id: u32,
+    /// The volume quota granted last, and the traffic since; none for
+    /// offline charging.
+    pub quota: Option<Quota>,
+}
+
+/// A volume grant (`MultipleUnitInformation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Granted {
+    pub volume: u64,
+    /// Ask for more when this much is left (`volumeQuotaThreshold`).
+    pub threshold: Option<u64>,
+    /// Ask again after this many seconds (`validityTime`).
+    pub validity: Option<u32>,
+}
+
+impl Granted {
+    /// When, in traffic since the grant, the threshold is reached.
+    pub fn threshold_at(&self) -> Option<u64> {
+        Some(self.volume - self.threshold?)
+    }
+}
+
+/// The quota in force: what was granted, the traffic since, and whether
+/// the threshold was reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quota {
+    pub granted: Granted,
+    pub used: u64,
+    pub threshold_reported: bool,
+    /// Bumped with each grant, so that the validity timer of an earlier one
+    /// does nothing.
+    pub generation: u64,
+}
+
+impl Quota {
+    /// How much more traffic until the threshold, if it is still ahead.
+    pub fn to_threshold(&self) -> Option<u64> {
+        let at = self.granted.threshold_at()?;
+        (!self.threshold_reported && self.used < at).then(|| at - self.used)
+    }
 }
 
 /// What the CHF granted for the next stretch of usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grant {
-    /// A volume quota, in octets.
-    Volume(u64),
+    /// A volume quota.
+    Volume(Granted),
     /// No quota: offline charging.
     Unlimited,
     /// Nothing more: the session is to end.
     Terminate,
+}
+
+/// How opening the charging session went.
+#[derive(Debug, Clone)]
+pub enum Opened {
+    Charged(Charging, Grant),
+    /// No CHF, or it failed and the session goes on (CONTINUE).
+    NotCharged,
+    /// The CHF refused, or failed and the session may not go on.
+    Refused,
 }
 
 fn grant(response: &Value) -> Grant {
@@ -49,7 +111,14 @@ fn grant(response: &Value) -> Grant {
         .find(|u| u["ratingGroup"].as_u64() == Some(RATING_GROUP));
     let Some(unit) = unit else { return Grant::Unlimited };
     if let Some(volume) = unit["grantedUnit"]["totalVolume"].as_u64() {
-        return Grant::Volume(volume);
+        return Grant::Volume(Granted {
+            volume,
+            threshold: unit["volumeQuotaThreshold"].as_u64().filter(|t| *t > 0 && *t < volume),
+            validity: unit["validityTime"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0),
+        });
     }
     let terminate = unit["finalUnitIndication"]["finalUnitAction"] == "TERMINATE";
     match unit["resultCode"].as_str() {
@@ -59,23 +128,32 @@ fn grant(response: &Value) -> Grant {
     }
 }
 
-/// A `ChargingDataRequest` for `context`: usage used, if any, and whether
-/// units are asked for.
-fn request(
-    smf: &Smf,
-    context: &SmContext,
+/// Whether the CHF answered and refused (as opposed to failing).
+fn refused(e: &ClientError) -> bool {
+    matches!(e, ClientError::Problem(p) if p.status == http::StatusCode::FORBIDDEN)
+}
+
+/// What a request for `context` says: its usage, if any (with the
+/// trigger), whether units are asked for, and at the start, where the CHF
+/// notifies.
+struct Request<'a> {
+    charging_id: u32,
     sequence: u64,
-    used: Option<(&VolumeMeasurement, &str)>,
+    used: Option<(&'a VolumeMeasurement, &'a str)>,
     ask: bool,
-) -> Value {
+    notify_uri: Option<&'a str>,
+}
+
+/// A `ChargingDataRequest` for `context`.
+fn request(smf: &Smf, context: &SmContext, r: Request<'_>) -> Value {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut unit = json!({ "ratingGroup": RATING_GROUP });
-    if ask {
+    if r.ask {
         unit["requestedUnit"] = json!({});
     }
-    if let Some((u, trigger)) = used {
+    if let Some((u, trigger)) = r.used {
         unit["usedUnitContainer"] = json!([{
-            "localSequenceNumber": sequence,
+            "localSequenceNumber": r.sequence,
             "triggers": [{ "triggerType": trigger, "triggerCategory": "IMMEDIATE_REPORT" }],
             "triggerTimestamp": now,
             "uplinkVolume": u.uplink_octets,
@@ -87,18 +165,18 @@ fn request(
     if let Some(sd) = context.s_nssai.sd {
         slice["sd"] = json!(hex::encode(sd));
     }
-    json!({
+    let mut body = json!({
         "subscriberIdentifier": context.supi,
         "nfConsumerIdentification": {
             "nodeFunctionality": "SMF",
             "nFName": smf.nf_instance_id,
         },
         "invocationTimeStamp": now,
-        "invocationSequenceNumber": sequence,
-        "chargingId": context.local_seid as u32,
+        "invocationSequenceNumber": r.sequence,
+        "chargingId": r.charging_id,
         "multipleUnitUsage": [unit],
         "pDUSessionChargingInformation": {
-            "chargingId": context.local_seid as u32,
+            "chargingId": r.charging_id,
             "pduSessionInformation": {
                 "pduSessionID": context.pdu_session_id,
                 "networkSlicingInfo": { "sNSSAI": slice },
@@ -108,7 +186,11 @@ fn request(
                 "pduAddress": { "pduIPv4Address": context.ue_ipv4.to_string() },
             },
         },
-    })
+    });
+    if let Some(uri) = r.notify_uri {
+        body["notifyUri"] = json!(uri);
+    }
+    body
 }
 
 impl Smf {
@@ -131,61 +213,133 @@ impl Smf {
         }
     }
 
-    /// Open the session's charging session: it and the first grant, or
-    /// `None` if the session is not charged (no CHF, or it failed).
-    pub(crate) async fn open_charging(&self, context: &SmContext) -> Option<(Charging, Grant)> {
-        let root = self.chf_api_root().await?;
-        let body = request(self, context, 0, None, true);
-        match self
-            .client
-            .post::<_, Value>(&format!("{root}{BASE_PATH}/chargingdata"), &body)
-            .await
-        {
+    /// POST to the CHF; with RETRY_AND_TERMINATE, once more if it failed
+    /// (not if it refused).
+    async fn post_chf(&self, url: &str, body: &Value) -> Result<SbiResponse<Value>, ClientError> {
+        match self.client.post::<_, Value>(url, body).await {
+            Err(e) if !refused(&e) && self.config.charging_failure_handling == FailureHandling::RetryAndTerminate => {
+                tracing::warn!(%url, error = %e, "CHF request failed; sent again");
+                tokio::time::sleep(RETRY_WAIT).await;
+                self.client.post::<_, Value>(url, body).await
+            }
+            other => other,
+        }
+    }
+
+    /// A new Charging ID.
+    fn charging_id(&self) -> u32 {
+        self.next_charging_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Open the session's charging session, with the CHF to notify at
+    /// `notify_uri`: it and the first grant; or why not.
+    pub(crate) async fn open_charging(&self, context: &SmContext, notify_uri: &str) -> Opened {
+        let Some(root) = self.chf_api_root().await else {
+            return Opened::NotCharged;
+        };
+        let id = self.charging_id();
+        let body = request(
+            self,
+            context,
+            Request {
+                charging_id: id,
+                sequence: 0,
+                used: None,
+                ask: true,
+                notify_uri: Some(notify_uri),
+            },
+        );
+        match self.post_chf(&format!("{root}{BASE_PATH}/chargingdata"), &body).await {
             Ok(response) => {
-                let uri = response
+                let Some(uri) = response
                     .headers
                     .get(http::header::LOCATION)
                     .and_then(|l| l.to_str().ok())
-                    .map(str::to_string)?;
+                    .map(str::to_string)
+                else {
+                    tracing::warn!(supi = %context.supi, "charging session without a Location");
+                    return self.failed_open();
+                };
                 let g = grant(&response.body.unwrap_or_default());
-                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, grant = ?g, "charging session opened");
-                Some((Charging { uri, sequence: 1 }, g))
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, charging_id = id, grant = ?g, "charging session opened");
+                let charging = Charging {
+                    uri,
+                    sequence: 1,
+                    id,
+                    quota: None,
+                };
+                Opened::Charged(charging, g)
+            }
+            Err(e) if refused(&e) => {
+                tracing::warn!(supi = %context.supi, error = %e, "the CHF refused the session");
+                Opened::Refused
             }
             Err(e) => {
-                tracing::warn!(supi = %context.supi, error = %e, "CHF failed; the session is not charged");
-                None
+                tracing::warn!(supi = %context.supi, error = %e, "CHF failed");
+                self.failed_open()
             }
         }
     }
 
-    /// Report usage to the CHF; with `exhausted` (the quota is used up),
-    /// ask for more. What the CHF granted, if it was asked.
+    fn failed_open(&self) -> Opened {
+        match self.config.charging_failure_handling {
+            FailureHandling::Continue => Opened::NotCharged,
+            _ => Opened::Refused,
+        }
+    }
+
+    /// Report usage to the CHF with `trigger`; with `ask`, ask for more.
+    /// What the CHF granted, if it was asked; or Terminate if the session
+    /// is to end (the CHF failed and failure handling says so).
     pub(crate) async fn charge(
         &self,
         context: &SmContext,
         charging: &Charging,
         usage: &VolumeMeasurement,
-        exhausted: bool,
+        trigger: &str,
+        ask: bool,
     ) -> Option<Grant> {
-        let trigger = if exhausted { "QUOTA_EXHAUSTED" } else { "TIME_LIMIT" };
-        let body = request(self, context, charging.sequence, Some((usage, trigger)), exhausted);
-        match self
-            .client
-            .post::<_, Value>(&format!("{}/update", charging.uri), &body)
-            .await
-        {
-            Ok(response) => exhausted.then(|| grant(&response.body.unwrap_or_default())),
+        let body = request(
+            self,
+            context,
+            Request {
+                charging_id: charging.id,
+                sequence: charging.sequence,
+                used: Some((usage, trigger)),
+                ask,
+                notify_uri: None,
+            },
+        );
+        match self.post_chf(&format!("{}/update", charging.uri), &body).await {
+            Ok(response) => ask.then(|| grant(&response.body.unwrap_or_default())),
+            Err(e) if refused(&e) => {
+                tracing::warn!(supi = %context.supi, error = %e, "the CHF refused");
+                Some(Grant::Terminate)
+            }
             Err(e) => {
                 tracing::warn!(supi = %context.supi, error = %e, "charging update failed");
-                // Failure handling: carry on (TS 32.290 §5.2.2.2).
-                exhausted.then_some(Grant::Unlimited)
+                match self.config.charging_failure_handling {
+                    // Carry on without quota management.
+                    FailureHandling::Continue => ask.then_some(Grant::Unlimited),
+                    _ => Some(Grant::Terminate),
+                }
             }
         }
     }
 
     /// Close the charging session with the last usage.
     pub(crate) async fn close_charging(&self, context: &SmContext, charging: &Charging, usage: &VolumeMeasurement) {
-        let body = request(self, context, charging.sequence, Some((usage, "FINAL")), false);
+        let body = request(
+            self,
+            context,
+            Request {
+                charging_id: charging.id,
+                sequence: charging.sequence,
+                used: Some((usage, "FINAL")),
+                ask: false,
+                notify_uri: None,
+            },
+        );
         match self
             .client
             .post::<_, Value>(&format!("{}/release", charging.uri), &body)
@@ -205,7 +359,22 @@ mod tests {
     fn grants() {
         assert_eq!(
             grant(&json!({ "multipleUnitInformation": [{ "ratingGroup": 1, "grantedUnit": { "totalVolume": 5 } }] })),
-            Grant::Volume(5)
+            Grant::Volume(Granted {
+                volume: 5,
+                threshold: None,
+                validity: None
+            })
+        );
+        assert_eq!(
+            grant(&json!({ "multipleUnitInformation": [{
+                "ratingGroup": 1, "grantedUnit": { "totalVolume": 100 },
+                "volumeQuotaThreshold": 20, "validityTime": 60,
+            }] })),
+            Grant::Volume(Granted {
+                volume: 100,
+                threshold: Some(20),
+                validity: Some(60)
+            })
         );
         assert_eq!(
             grant(&json!({ "multipleUnitInformation": [{ "ratingGroup": 1, "resultCode": "QUOTA_LIMIT_REACHED" }] })),
@@ -218,5 +387,26 @@ mod tests {
             Grant::Unlimited
         );
         assert_eq!(grant(&json!({})), Grant::Unlimited);
+    }
+
+    #[test]
+    fn thresholds() {
+        let mut q = Quota {
+            granted: Granted {
+                volume: 100,
+                threshold: Some(20),
+                validity: None,
+            },
+            used: 30,
+            threshold_reported: false,
+            generation: 1,
+        };
+        assert_eq!(q.granted.threshold_at(), Some(80));
+        assert_eq!(q.to_threshold(), Some(50));
+        q.used = 80;
+        assert_eq!(q.to_threshold(), None);
+        q.used = 10;
+        q.threshold_reported = true;
+        assert_eq!(q.to_threshold(), None);
     }
 }

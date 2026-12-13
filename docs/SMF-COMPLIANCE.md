@@ -145,18 +145,31 @@ Items that need the UPF too name the item in
 
 ## P5: Charging (TS 32.255, TS 32.291)
 
-- [ ] **H1** `notifyUri` in ChargingDataRequest and the callback:
-  re-authorisation and abort from the CHF.
-- [ ] **H2** Quota management: volume quota threshold (VOLTH, UPF R4a),
-  validity time and quota holding time (UPF R4b), so quotas renew before
-  traffic stops.
-- [ ] **H3** Failure handling configurable (TS 32.290: CONTINUE, TERMINATE,
-  RETRY_AND_TERMINATE) for the initial and later requests.
-- [ ] **H4** A unique Charging ID per session, not the SEID's low 32 bits.
+- [x] **H1** `notifyUri` in the initial ChargingDataRequest and the
+  callback: REAUTHORIZATION has the SMF take the usage so far (Query URR),
+  report it (FORCED_REAUTHORISATION) and ask for quota; ABORT_CHARGING
+  releases the PDU session, with no release to the CHF.
+- [x] **H2** Quota management: the volume quota threshold goes to the UPF
+  as VOLTH (re-armed after every report, as the UPF counts it from its
+  last report), and reached, the SMF asks for more (QUOTA_THRESHOLD)
+  while traffic goes on. Validity time: at its end the SMF reports the
+  usage so far and asks again (VALIDITY_TIME). Quota holding time waits
+  for the UPF (H6b).
+- [x] **H3** Failure handling configurable (`charging-failure-handling`:
+  CONTINUE, TERMINATE, RETRY_AND_TERMINATE, TS 32.290) for the initial
+  and later requests; a CHF that answers 403 refuses whatever it says.
+- [x] **H4** A Charging ID per session, unique in the SMF (a counter from
+  a random start), not the SEID's low 32 bits.
 - [ ] **H5** Rating groups and online/offline per PCC rule, from the
-  decision's `chgDecs` (UPF R3); usage monitoring from `umDecs` (US_RE).
-- [ ] **H6** Time-based usage (UPF R4b) and charging-condition changes (QoS
-  and Session-AMBR changes) in the used unit containers.
+  decision's `chgDecs`, and usage monitoring from `umDecs` (US_RE): a URR
+  per rating group on the rules' PDRs. Waits on UPF R3 (URRs measure only
+  their PDRs); until then per-rule URRs would each count the whole
+  session.
+- [x] **H6** Charging-condition changes: a new Session-AMBR
+  (SESSION_AMBR_CHANGE) or default QoS (QOS_CHANGE) closes the usage so
+  far, taken from the UPF (Query URR) before the change.
+- [ ] **H6b** Time-based usage and quota holding time (UPF R4b: DURAT,
+  TIMTH, TIMQU, QUHTI), and the QHT trigger.
 
 ## P6: UDM and NRF
 

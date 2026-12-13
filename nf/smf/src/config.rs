@@ -30,6 +30,9 @@ pub struct Config {
     /// discovered through the NRF; without either, sessions are not
     /// charged.
     pub chf_api_root: Option<String>,
+    /// What to do when the CHF cannot be reached or fails (TS 32.290
+    /// §5.2.2.2).
+    pub charging_failure_handling: FailureHandling,
     /// How often the UPF reports each session's traffic, in seconds; 0 for
     /// only the final report when the session ends.
     pub usage_report_period: u32,
@@ -52,11 +55,25 @@ impl Default for Config {
             udm_api_root: None,
             pcf_api_root: None,
             chf_api_root: None,
+            charging_failure_handling: FailureHandling::default(),
             usage_report_period: 60,
             t3591: 16,
             t3592: 16,
         }
     }
+}
+
+/// Charging failure handling (TS 32.290): when the CHF does not answer or
+/// answers with an error, the session goes on uncharged (CONTINUE), is
+/// refused or released (TERMINATE), or the request is sent once more first
+/// (RETRY_AND_TERMINATE).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FailureHandling {
+    #[default]
+    Continue,
+    Terminate,
+    RetryAndTerminate,
 }
 
 #[derive(Debug, Clone, Deserialize)]

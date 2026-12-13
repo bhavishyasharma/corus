@@ -72,9 +72,10 @@ type Answered = (std::time::Instant, Vec<u8>);
 pub enum Report {
     /// Downlink data for a UE in CM-IDLE.
     DownlinkData(u64),
-    /// Traffic since the previous usage report, and whether a volume quota
-    /// was used up (the UPF stopped forwarding).
-    Usage(u64, ies::VolumeMeasurement, bool),
+    /// Traffic since the previous usage report, and the triggers of the
+    /// report (VOLQU: a volume quota used up, the UPF stopped forwarding;
+    /// VOLTH: a volume threshold reached; PERIO).
+    Usage(u64, ies::VolumeMeasurement, u32),
     /// The gNB has no tunnel for the session's downlink (a GTP-U Error
     /// Indication, TS 29.244 §5.2.2.3): its TEID and address.
     ErrorIndication(u64, u32, std::net::Ipv4Addr),
@@ -484,12 +485,12 @@ impl N4 {
                         if report_type & REPORT_TYPE_USAR != 0
                             && let Some(usage) = crate::session::usage(request, t::USAGE_REPORT_80)
                         {
-                            let exhausted = request
+                            let triggers = request
                                 .all(t::USAGE_REPORT_80)
                                 .filter_map(|r| r.child(t::USAGE_REPORT_TRIGGER))
                                 .filter_map(|t| ies::read_triggers(t).ok())
-                                .any(|t| t & ies::report_trigger::VOLQU != 0);
-                            let _ = self.reports_tx.send(Report::Usage(local, usage, exhausted));
+                                .fold(0, |all, t| all | t);
+                            let _ = self.reports_tx.send(Report::Usage(local, usage, triggers));
                         }
                         if report_type & REPORT_TYPE_ERIR != 0 {
                             let remotes = request

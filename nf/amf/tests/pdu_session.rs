@@ -2983,3 +2983,182 @@ async fn gating_and_conditions() {
     })
     .await;
 }
+
+// ---- Converged charging (TS 32.255, TS 32.291), against a fake CHF -------
+
+use corus_smf::config::FailureHandling;
+
+/// URR 1 of the last Session Modification that updates it.
+fn last_urr_update(upf: &FakeUpf) -> Option<corus_pfcp::Ie> {
+    upf.received(m::SESSION_MODIFICATION_REQUEST)
+        .iter()
+        .rev()
+        .find_map(|r| r.ie(t::UPDATE_URR).cloned())
+}
+
+fn urr_threshold(urr: &corus_pfcp::Ie) -> Option<u64> {
+    urr.child(t::VOLUME_THRESHOLD)
+        .and_then(|v| corus_pfcp::ies::Volume::from_ie(v).ok())
+        .and_then(|v| v.total)
+}
+
+fn urr_triggers(urr: &corus_pfcp::Ie) -> u32 {
+    corus_pfcp::ies::read_triggers(urr.child(t::REPORTING_TRIGGERS).unwrap()).unwrap()
+}
+
+/// Quota management (TS 32.255): the grant's threshold goes to the UPF
+/// (VOLTH), counted again after each report; reached, the SMF asks for more
+/// (QUOTA_THRESHOLD) while traffic goes on. At the validity time the SMF
+/// takes the usage so far (Query URR) and asks again (VALIDITY_TIME).
+#[tokio::test]
+async fn quota_threshold_and_validity_time() {
+    let chf = FakeChf::start(
+        Some(volume_grant(10_000, Some(2_000), None)),
+        Some(volume_grant(20_000, None, Some(1))),
+    )
+    .await;
+    let core = Core::start_with_fake_chf(&chf, None, FailureHandling::Continue).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let establishment = &upf.received(m::SESSION_ESTABLISHMENT_REQUEST)[0];
+    let urr = establishment.ie(t::CREATE_URR).unwrap();
+    assert_eq!(urr_threshold(urr), Some(8_000), "the quota less its threshold");
+    assert_ne!(urr_triggers(urr) & corus_pfcp::ies::report_trigger::VOLTH, 0);
+    let create = chf.request_where(|op, _| op == "create").await;
+    assert!(
+        create["notifyUri"]
+            .as_str()
+            .unwrap()
+            .contains("/nsmf-callback/v1/charging-notify/")
+    );
+    assert!(create["chargingId"].as_u64().is_some());
+
+    // A periodic report of 3000: reported; 5000 to go to the threshold.
+    upf.report_usage(1_000, 2_000, false).await;
+    chf.update_for("TIME_LIMIT").await;
+    until("the threshold re-armed", || {
+        last_urr_update(upf).is_some_and(|u| urr_threshold(&u) == Some(5_000))
+    })
+    .await;
+
+    // The threshold: more quota asked for, and put on the UPF without one.
+    upf.report_usage_for(2_000, 3_000, corus_pfcp::ies::report_trigger::VOLTH)
+        .await;
+    let update = chf.update_for("QUOTA_THRESHOLD").await;
+    assert!(update["multipleUnitUsage"][0].get("requestedUnit").is_some());
+    until("the new quota on the UPF", || {
+        last_urr_update(upf).is_some_and(|u| {
+            u.child(t::VOLUME_QUOTA)
+                .and_then(|q| corus_pfcp::ies::read_volume_quota(q).ok().flatten())
+                == Some(20_000)
+                && urr_triggers(&u) & corus_pfcp::ies::report_trigger::VOLTH == 0
+        })
+    })
+    .await;
+
+    // Its validity is a second: the usage so far, asked for again.
+    let update = chf.update_for("VALIDITY_TIME").await;
+    let used = &update["multipleUnitUsage"][0]["usedUnitContainer"][0];
+    assert_eq!(
+        (used["uplinkVolume"].as_u64(), used["downlinkVolume"].as_u64()),
+        (Some(300), Some(700))
+    );
+    assert!(update["multipleUnitUsage"][0].get("requestedUnit").is_some());
+    assert!(
+        !upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .all(|r| r.ie(t::QUERY_URR).is_none())
+    );
+}
+
+/// The CHF's notifications (TS 32.291): re-authorisation has the SMF
+/// report and ask again; abort ends the session, without a release to the
+/// CHF.
+#[tokio::test]
+async fn charging_reauthorization_and_abort() {
+    let chf = FakeChf::start(
+        Some(volume_grant(10_000, None, None)),
+        Some(volume_grant(10_000, None, None)),
+    )
+    .await;
+    let core = Core::start_with_fake_chf(&chf, None, FailureHandling::Continue).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    assert_eq!(chf.notify("REAUTHORIZATION").await, 204);
+    let update = chf.update_for("FORCED_REAUTHORISATION").await;
+    assert!(update["multipleUnitUsage"][0].get("requestedUnit").is_some());
+
+    assert_eq!(chf.notify("ABORT_CHARGING").await, 204);
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 36);
+    release_complete(&gnb, &mut ue, amf_id, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(chf.requests().iter().all(|(op, _)| op != "release"));
+}
+
+/// Failure handling (TS 32.290): with RETRY_AND_TERMINATE a CHF that fails
+/// is asked twice, and the session refused.
+#[tokio::test]
+async fn charging_failure_retry_and_terminate() {
+    let chf = FakeChf::start(None, None).await;
+    let core = Core::start_with_fake_chf(&chf, None, FailureHandling::RetryAndTerminate).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    assert_eq!(establishment_answer(&mut gnb, &mut ue, amf_id, 1).await, Some(26));
+    assert_eq!(chf.requests().iter().filter(|(op, _)| op == "create").count(), 2);
+}
+
+/// With TERMINATE, a CHF that fails on an update ends the session; with
+/// CONTINUE (the default) a failing CHF at the start leaves the session
+/// uncharged.
+#[tokio::test]
+async fn charging_failure_terminate_on_update() {
+    let chf = FakeChf::start(Some(volume_grant(10_000, None, None)), None).await;
+    let core = Core::start_with_fake_chf(&chf, None, FailureHandling::Terminate).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+    upf.report_usage(100, 100, false).await;
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 36);
+}
+
+/// A charging condition change (TS 32.255): when the PCF changes the
+/// Session-AMBR, the usage so far is reported with SESSION_AMBR_CHANGE.
+#[tokio::test]
+async fn charging_condition_change() {
+    let chf = FakeChf::start(Some(serde_json::json!({})), Some(serde_json::json!({}))).await;
+    let pcf = FakePcf::start(plain_decision()).await;
+    let core = Core::start_with_fake_chf(&chf, Some(&pcf), FailureHandling::Continue).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let (status, _) = pcf
+        .update_notify(serde_json::json!({ "sessRules": { "s1": {
+            "sessRuleId": "s1",
+            "authSessAmbr": { "uplink": "50 Mbps", "downlink": "50 Mbps" },
+        } } }))
+        .await;
+    assert_eq!(status, 204);
+    let update = chf.update_for("SESSION_AMBR_CHANGE").await;
+    let unit = &update["multipleUnitUsage"][0];
+    assert!(unit.get("requestedUnit").is_none());
+    assert_eq!(unit["usedUnitContainer"][0]["totalVolume"].as_u64(), Some(1_000));
+}

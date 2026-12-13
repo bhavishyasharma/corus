@@ -278,5 +278,8 @@ async fn over_the_data_cap_the_session_is_throttled() {
             .any(|mbr| corus_pfcp::ies::read_mbr(mbr).unwrap().1 == 1_000)
     })
     .await;
-    assert_eq!(chf.spent_by(SUPI), 6_000_000);
+    // The Session-AMBR change is a charging condition change: the usage
+    // since the last report (1000 octets, as the fake UPF answers Query
+    // URR) is charged too.
+    until("the usage charged", || chf.spent_by(SUPI) == 6_001_000).await;
 }
