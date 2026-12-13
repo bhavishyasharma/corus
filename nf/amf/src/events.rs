@@ -12,6 +12,9 @@
 //! - `REGISTRATION_STATE_REPORT`: registered or deregistered.
 //! - `LOSS_OF_CONNECTIVITY`: the UE is deregistered: `DEREGISTERED`, or
 //!   `MAX_DETECTION_TIME_EXPIRED` when its mobile reachable timer expired.
+//! - `PRESENCE_IN_AOI_REPORT`: the UE enters or leaves an area of interest
+//!   given as an LADN (`ladnInfo`), whose service area this AMF holds: the
+//!   SMF's view of an LADN session (TS 23.501 §5.6.5).
 //!
 //! An event with `immediateFlag` (or any, for a `ONE_TIME` subscription) is
 //! reported at once, in the response, where the AMF has a status for the UE.
@@ -35,6 +38,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::Amf;
+use crate::config::LadnConfig;
 use crate::ue::Location;
 
 pub const BASE_PATH: &str = "/namf-evts/v1";
@@ -44,7 +48,8 @@ const REACHABILITY: &str = "REACHABILITY_REPORT";
 const CONNECTIVITY: &str = "CONNECTIVITY_STATE_REPORT";
 const REGISTRATION: &str = "REGISTRATION_STATE_REPORT";
 const LOSS: &str = "LOSS_OF_CONNECTIVITY";
-const SUPPORTED: &[&str] = &[LOCATION, REACHABILITY, CONNECTIVITY, REGISTRATION, LOSS];
+const AOI: &str = "PRESENCE_IN_AOI_REPORT";
+const SUPPORTED: &[&str] = &[LOCATION, REACHABILITY, CONNECTIVITY, REGISTRATION, LOSS, AOI];
 
 /// What the AMF reports of a registered UE.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,6 +65,8 @@ struct Subscription {
     /// `None` for any UE.
     supi: Option<String>,
     events: Vec<String>,
+    /// The LADNs whose service areas are areas of interest.
+    ladns: Vec<String>,
     notify_uri: String,
     correlation_id: String,
     remaining: Option<i64>,
@@ -86,16 +93,18 @@ impl Subscription {
 pub(crate) struct Events {
     subscriptions: Mutex<HashMap<String, Subscription>>,
     status: Mutex<HashMap<String, UeStatus>>,
+    ladns: Vec<LadnConfig>,
     queue: mpsc::UnboundedSender<(String, Value)>,
     queued: Mutex<Option<mpsc::UnboundedReceiver<(String, Value)>>>,
 }
 
 impl Events {
-    pub fn new() -> Self {
+    pub fn new(ladns: Vec<LadnConfig>) -> Self {
         let (queue, rx) = mpsc::unbounded_channel();
         Events {
             subscriptions: Mutex::default(),
             status: Mutex::default(),
+            ladns,
             queue,
             queued: Mutex::new(Some(rx)),
         }
@@ -114,6 +123,13 @@ impl Events {
                 }
             }
         });
+    }
+
+    /// The UE's presence in the LADN's service area where it is; `None` if
+    /// the LADN is unknown or the UE's location is.
+    fn presence(&self, ladn: &str, location: Option<&Location>) -> Option<&'static str> {
+        let area = self.ladns.iter().find(|l| l.dnn.eq_ignore_ascii_case(ladn))?;
+        location.map(|l| area.presence(Some(l.tai.1)))
     }
 
     /// The UE's new status, or `None` once it is deregistered: report what
@@ -166,14 +182,29 @@ impl Events {
                 .copied()
                 .filter(|kind| s.events.iter().any(|e| e == kind))
                 .collect();
-            if wanted.is_empty() {
+            // The areas of interest the UE entered or left.
+            let moved: Vec<(String, &str)> = s
+                .ladns
+                .iter()
+                .filter_map(|ladn| {
+                    let before = self.presence(ladn, location(&old).as_ref());
+                    let after = self.presence(ladn, location(&new).as_ref())?;
+                    (before != Some(after)).then_some((ladn.clone(), after))
+                })
+                .collect();
+            if wanted.is_empty() && moved.is_empty() {
                 continue;
             }
-            let remaining = s.count(wanted.len());
-            let reports: Vec<Value> = wanted
+            let remaining = s.count(wanted.len() + moved.len());
+            let mut reports: Vec<Value> = wanted
                 .iter()
                 .filter_map(|kind| report(kind, supi, &shown, registered, loss, remaining))
                 .collect();
+            reports.extend(
+                moved
+                    .iter()
+                    .map(|(ladn, presence)| aoi_report(supi, &shown, ladn, presence, remaining)),
+            );
             tracing::debug!(subscription = %id, %supi, events = ?wanted, "reporting AMF events");
             let notification = json!({
                 "notifyCorrelationId": s.correlation_id,
@@ -184,6 +215,13 @@ impl Events {
         }
         subscriptions.retain(|_, s| !s.expired());
     }
+}
+
+/// A `PRESENCE_IN_AOI_REPORT`: the UE's presence in an LADN's service area.
+fn aoi_report(supi: &str, status: &UeStatus, ladn: &str, presence: &str, remaining: Option<i64>) -> Value {
+    let mut report = report(AOI, supi, status, true, None, remaining).unwrap_or_default();
+    report["areaList"] = json!([{ "ladnInfo": { "ladn": ladn, "presence": presence } }]);
+    report
 }
 
 /// The `AmfEventReport` of one event type for a UE's status.
@@ -228,6 +266,7 @@ fn report(
         }
         // Only a deregistered UE has lost connectivity.
         LOSS if !registered => report["lossOfConnectReason"] = json!(loss.unwrap_or("DEREGISTERED")),
+        AOI => {}
         REGISTRATION => {
             let rm = if registered { "REGISTERED" } else { "DEREGISTERED" };
             report["rmInfoList"] = json!([{ "rmState": rm, "accessType": access }]);
@@ -281,6 +320,7 @@ async fn subscribe(
             .with_invalid_param("/subscription/supi", "missing"));
     }
     let events = request["eventList"].as_array().cloned().unwrap_or_default();
+    let mut ladns = Vec::new();
     for (i, event) in events.iter().enumerate() {
         let kind = event["type"].as_str().unwrap_or_default();
         if !SUPPORTED.contains(&kind) {
@@ -289,6 +329,23 @@ async fn subscribe(
                 format!("event type {kind} is not supported"),
             )
             .with_invalid_param(format!("/subscription/eventList/{i}/type"), "not supported"));
+        }
+        // Areas of interest: LADNs this AMF knows.
+        if kind == AOI {
+            let areas = event["areaList"].as_array().cloned().unwrap_or_default();
+            let named: Vec<String> = areas
+                .iter()
+                .filter_map(|a| a["ladnInfo"]["ladn"].as_str().map(str::to_string))
+                .collect();
+            let known = |l: &String| amf.events.ladns.iter().any(|c| c.dnn.eq_ignore_ascii_case(l));
+            if named.is_empty() || named.len() != areas.len() || !named.iter().all(known) {
+                return Err(SbiError::new(
+                    Cause::MandatoryIeIncorrect,
+                    "areas of interest other than this AMF's LADNs are not supported",
+                )
+                .with_invalid_param(format!("/subscription/eventList/{i}/areaList"), "not supported"));
+            }
+            ladns.extend(named);
         }
     }
     let options = &request["options"];
@@ -299,6 +356,7 @@ async fn subscribe(
             .iter()
             .filter_map(|e| e["type"].as_str().map(str::to_string))
             .collect(),
+        ladns,
         notify_uri: request["eventNotifyUri"].as_str().unwrap_or_default().to_string(),
         correlation_id: request["notifyCorrelationId"].as_str().unwrap_or_default().to_string(),
         remaining: options["maxReports"].as_i64().or(one_time.then_some(1)),
@@ -324,12 +382,27 @@ async fn subscribe(
             .filter(|e| one_time || e["immediateFlag"] == true)
             .filter_map(|e| e["type"].as_str())
             .collect();
-        if !immediate.is_empty() {
-            let remaining = subscription.count(immediate.len());
+        let areas: Vec<(String, &str)> = if immediate.contains(&AOI) {
+            subscription
+                .ladns
+                .iter()
+                .filter_map(|l| Some((l.clone(), amf.events.presence(l, status.location.as_ref())?)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let immediate: Vec<&str> = immediate.into_iter().filter(|k| *k != AOI).collect();
+        if !immediate.is_empty() || !areas.is_empty() {
+            let remaining = subscription.count(immediate.len() + areas.len());
             reports = immediate
                 .iter()
                 .filter_map(|kind| report(kind, supi, status, true, None, remaining))
                 .collect();
+            reports.extend(
+                areas
+                    .iter()
+                    .map(|(ladn, presence)| aoi_report(supi, status, ladn, presence, remaining)),
+            );
         }
     }
 

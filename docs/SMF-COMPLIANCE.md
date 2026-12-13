@@ -220,7 +220,14 @@ Items that need the UPF too name the item in
   `maxReportNbr`, `ONE_TIME` and `expiry`; the service in the NF profile.
 - [ ] **F8b** The other SMF events (UP_PATH_CH, DDDS, QFI_ALLOC, QOS_MON,
   COMM_FAIL and the rest) and group subscriptions (`groupId`).
-- [ ] **F9** LADN and emergency PDU sessions.
+- [x] **F9** LADN sessions (TS 23.501 §5.6.5): a DNN configured as an
+  LADN is served only where the AMF says the UE is in its service area
+  (`presenceInLadn`), else #46; the SMF subscribes at the AMF to the UE
+  leaving the area (`PRESENCE_IN_AOI_REPORT` with the LADN as the area of
+  interest, which the AMF now reports) and releases the session with #46
+  when it does; a user plane is not activated out of the area. The AMF
+  does not yet send the UE its LADN Information (Registration Accept).
+- [ ] **F9b** Emergency PDU sessions (`INITIAL_EMERGENCY_REQUEST`).
 - [ ] **F10** Secondary authentication with a DN-AAA (PDU SESSION
   AUTHENTICATION, TS 23.502 §4.3.2.3).
 - [ ] **F11** EPS interworking (SMF+PGW-C) and I-SMF.

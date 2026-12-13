@@ -20,6 +20,9 @@ pub struct Config {
     pub registration_area: RegistrationArea,
     /// Network slices this AMF serves.
     pub slices: Vec<SliceConfig>,
+    /// Local area data networks: each DNN's LADN service area (TS 23.501
+    /// §5.6.5), as TACs in the GUAMI's PLMN.
+    pub ladns: Vec<LadnConfig>,
     pub n2: N2Config,
     pub sbi: SbiConfig,
     /// This worker's own address, where the gNBs and the AMF's other
@@ -53,6 +56,7 @@ impl Default for Config {
             tacs: vec![1],
             registration_area: RegistrationArea::All,
             slices: vec![SliceConfig { sst: 1, sd: None }],
+            ladns: Vec::new(),
             n2: N2Config::default(),
             sbi: SbiConfig::default(),
             worker: None,
@@ -68,6 +72,26 @@ impl Default for Config {
             udsf: UdsfConfig::default(),
             security: SecurityConfig::default(),
             timers: TimerConfig::default(),
+        }
+    }
+}
+
+/// A local area data network and its service area.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LadnConfig {
+    pub dnn: String,
+    pub tacs: Vec<u32>,
+}
+
+impl LadnConfig {
+    /// The UE's presence in the service area, as a TS 29.571
+    /// `PresenceState`, by its TAC.
+    pub fn presence(&self, tac: Option<u32>) -> &'static str {
+        match tac {
+            Some(tac) if self.tacs.contains(&tac) => "IN_AREA",
+            Some(_) => "OUT_OF_AREA",
+            None => "UNKNOWN",
         }
     }
 }

@@ -15,6 +15,7 @@ pub mod cause {
     pub const REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED: u8 = 33;
     pub const REGULAR_DEACTIVATION: u8 = 36;
     pub const NETWORK_FAILURE: u8 = 38;
+    pub const OUT_OF_LADN_SERVICE_AREA: u8 = 46;
     pub const REACTIVATION_REQUESTED: u8 = 39;
     pub const PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED: u8 = 50;
     pub const PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED: u8 = 51;

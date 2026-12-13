@@ -3625,3 +3625,24 @@ async fn session_events_exposed() {
     let e = client.get::<serde_json::Value>(&one).await.unwrap_err();
     assert_eq!(status(e), http::StatusCode::NOT_FOUND);
 }
+
+/// A session to an LADN asked for out of the LADN's service area (the UE is
+/// in tracking area 1, the LADN in 2): cause #46.
+#[tokio::test]
+async fn ladn_session_refused_out_of_the_area() {
+    let core = Core::start_with_ladn("internet", vec![2]).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    let dl = gnb.downlink().await;
+    let back = ue.read(&dl.nas);
+    let GmmBody::DlNasTransport { payload_container, .. } = &back.body else {
+        panic!("{back:?}")
+    };
+    let reject = GsmMessage::decode(payload_container).unwrap();
+    assert_eq!(reject.body, GsmBody::EstablishmentReject { cause: 46 });
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 0);
+}

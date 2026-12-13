@@ -151,6 +151,7 @@ pub(crate) struct AuthContext {
 
 impl Amf {
     pub fn new(config: Config) -> anyhow::Result<Arc<Self>> {
+        let ladns = config.ladns.clone();
         config.validate()?;
         let slices = config
             .slices
@@ -182,7 +183,7 @@ impl Amf {
             tmsis: Mutex::default(),
             sbi_addr: std::sync::OnceLock::new(),
             n1_subscriptions: Mutex::default(),
-            events: events::Events::new(),
+            events: events::Events::new(ladns),
             gnbs: Mutex::default(),
             udsf_root: udsf::UdsfRoot::default(),
             restoring: tokio::sync::Mutex::new(()),

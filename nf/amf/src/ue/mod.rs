@@ -350,6 +350,13 @@ impl Ue {
 
     // ---- Event exposure --------------------------------------------------
 
+    /// The UE's presence in the service area of `dnn`, if it is an LADN.
+    pub(crate) fn ladn_presence(&self, dnn: Option<&str>) -> Option<&'static str> {
+        let dnn = dnn?;
+        let ladn = self.amf.config.ladns.iter().find(|l| l.dnn.eq_ignore_ascii_case(dnn))?;
+        Some(ladn.presence(self.tai.as_ref().map(|l| l.tai.1)))
+    }
+
     /// Tell event exposure the registered UE's status
     /// ([`crate::events`]): in CM-CONNECTED or not, and where it is.
     pub(crate) fn report_status(&self, connected: bool) {

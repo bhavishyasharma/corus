@@ -180,6 +180,9 @@ pub struct DnnConfig {
     /// no UDM can be asked. Without it, such a session is rejected (TS
     /// 23.502 §4.3.2.2.1 step 4).
     pub local_subscription: bool,
+    /// Whether the DNN is a local area data network, served only in the
+    /// service area the AMF holds for it (TS 23.501 §5.6.5).
+    pub ladn: bool,
     /// User plane integrity protection and ciphering (TS 33.501 §6.6.1),
     /// when the subscription does not say.
     pub up_integrity: crate::security::Protection,
@@ -199,6 +202,7 @@ impl Default for DnnConfig {
             ambr_uplink_kbps: 1_000_000,
             ambr_downlink_kbps: 1_000_000,
             local_subscription: false,
+            ladn: false,
             up_integrity: crate::security::Protection::NotNeeded,
             up_confidentiality: crate::security::Protection::Preferred,
         }

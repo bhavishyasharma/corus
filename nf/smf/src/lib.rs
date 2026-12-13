@@ -14,6 +14,7 @@ pub mod config;
 pub mod events;
 pub mod gsm;
 pub mod kept;
+pub mod ladn;
 pub mod managed;
 pub mod n2;
 pub mod n4;
@@ -142,6 +143,16 @@ impl Smf {
     /// The number of PDU sessions.
     pub fn session_count(&self) -> usize {
         self.contexts.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The number of sessions whose LADN area the SMF watches at the AMF.
+    pub fn ladn_watch_count(&self) -> usize {
+        self.contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| c.ladn_subscription.is_some())
+            .count()
     }
 
     /// The number of event subscriptions (Nsmf_EventExposure).

@@ -134,6 +134,11 @@ impl Ue {
         if let Some(location) = &self.tai {
             data["ueLocation"] = crate::events::user_location(location);
         }
+        // Whether the UE is in an LADN's service area (TS 23.502
+        // §4.3.2.2.1 step 3).
+        if let Some(presence) = self.ladn_presence(dnn.as_deref()) {
+            data["presenceInLadn"] = json!(presence);
+        }
         let url = format!("{smf}/nsmf-pdusession/v1/sm-contexts");
         let parts = [Part::new("n1SmMsg", NAS, n1.clone())];
         match amf

@@ -259,7 +259,10 @@ impl Ue {
     async fn activate_session(&mut self, psi: u8) -> Option<Vec<u8>> {
         let session = self.sessions.get(&psi)?.clone();
         let url = format!("{}/modify", session.context);
-        let data = json!({ "upCnxState": "ACTIVATING" });
+        let mut data = json!({ "upCnxState": "ACTIVATING" });
+        if let Some(presence) = self.ladn_presence(session.dnn.as_deref()) {
+            data["presenceInLadn"] = json!(presence);
+        }
         let response = match self
             .amf
             .client

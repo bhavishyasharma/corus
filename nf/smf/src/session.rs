@@ -110,6 +110,10 @@ pub struct SmContext {
     /// The UE's GPSI, if the AMF gave it (for event reports).
     #[serde(default)]
     pub gpsi: Option<String>,
+    /// The subscription at the AMF to the UE's presence in the LADN's
+    /// service area, for a session to an LADN.
+    #[serde(default)]
+    pub ladn_subscription: Option<String>,
 }
 
 impl SmContext {

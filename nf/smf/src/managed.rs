@@ -38,6 +38,9 @@ pub struct DnnSettings {
     /// The settings stand in for the subscription when no UDM can be asked.
     #[serde(default)]
     pub local_subscription: bool,
+    /// Whether the DNN is a local area data network.
+    #[serde(default)]
+    pub ladn: bool,
     /// User plane security when the subscription does not say.
     pub up_integrity: Option<crate::security::Protection>,
     pub up_confidentiality: Option<crate::security::Protection>,
@@ -141,6 +144,7 @@ impl Function for Smf {
                     ambr_uplink_kbps: s.ambr_uplink_kbps,
                     ambr_downlink_kbps: s.ambr_downlink_kbps,
                     local_subscription: s.local_subscription,
+                    ladn: s.ladn,
                     up_integrity: s.up_integrity.unwrap_or(DnnConfig::default().up_integrity),
                     up_confidentiality: s.up_confidentiality.unwrap_or(DnnConfig::default().up_confidentiality),
                 });

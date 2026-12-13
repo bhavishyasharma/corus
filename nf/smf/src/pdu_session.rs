@@ -47,6 +47,10 @@ pub fn router(smf: Arc<Smf>) -> Router {
             post(charging_notify),
         )
         .route("/nsmf-callback/v1/sdm-notify/{smContextRef}", post(sdm_notify))
+        .route(
+            "/nsmf-callback/v1/ladn-notify/{smContextRef}",
+            post(crate::ladn::notify),
+        )
         .with_state(smf)
 }
 
@@ -150,6 +154,16 @@ async fn create(
         return Ok(create_error(psi, pti, gsm_cause, "DNN_DENIED"));
     };
     let s_nssai = dnn.s_nssai;
+    // An LADN only in its service area (TS 23.501 §5.6.5).
+    if dnn.config.ladn && !in_ladn(data.presence_in_ladn.as_ref()) {
+        tracing::warn!(%supi, dnn = %dnn.config.dnn, "the UE is out of the LADN area");
+        return Ok(create_error(
+            psi,
+            pti,
+            cause::OUT_OF_LADN_SERVICE_AREA,
+            "OUT_OF_LADN_SERVICE_AREA",
+        ));
+    }
     // The UE must be subscribed to the DNN in the slice (TS 23.502 §4.3.2.2.1).
     let subscription = match smf.subscription(&supi, &s_nssai, &dnn.config).await {
         Ok(Some(subscription)) => Some(subscription),
@@ -293,6 +307,7 @@ async fn create(
         sdm_subscription: None,
         udm_registered: false,
         gpsi: data.gpsi.as_ref().map(|g| g.to_string()),
+        ladn_subscription: None,
     };
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut granted = None;
@@ -378,6 +393,10 @@ async fn create(
         let (smf, reference, root) = (smf.clone(), reference.clone(), api_root(&headers, &uri));
         let plmn = json!({ "mcc": data.serving_network.mcc, "mnc": data.serving_network.mnc });
         tokio::spawn(async move { smf.join_udm(&reference, &root, plmn).await });
+    }
+    if dnn.config.ladn {
+        let (smf, reference, root) = (smf.clone(), reference.clone(), api_root(&headers, &uri));
+        tokio::spawn(async move { smf.watch_ladn(&reference, &root).await });
     }
     // Revalidation and conditions; PCC rules that could not be enforced
     // are reported (TS 29.512 §4.2.4).
@@ -551,6 +570,22 @@ async fn update(
             return Ok(Multipart::new(json!({ "upCnxState": "DEACTIVATED" }), vec![]).into_response());
         }
         Some(UpCnxState::Known(UpCnxStateKnown::Activating)) => {
+            // Not for an LADN out of its service area: the session goes.
+            if smf.dnn(&context.dnn, &context.s_nssai).is_some_and(|d| d.config.ladn)
+                && data.presence_in_ladn.is_some()
+                && !in_ladn(data.presence_in_ladn.as_ref())
+            {
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "user plane not activated: out of the LADN area");
+                let (smf, reference) = (smf.clone(), reference.clone());
+                tokio::spawn(async move {
+                    smf.release_by_network(&reference, cause::OUT_OF_LADN_SERVICE_AREA)
+                        .await
+                });
+                return Err(SbiError::new(
+                    Cause::Other(StatusCode::FORBIDDEN, "OUT_OF_LADN_SERVICE_AREA".into()),
+                    "the UE is out of the LADN service area",
+                ));
+            }
             let transfer = context.setup_transfer();
             tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "user plane activating");
             let body = json!({
@@ -1661,6 +1696,9 @@ impl Smf {
             self.delete_sm_policy(uri).await;
         }
         self.leave_udm(&context).await;
+        if let Some(subscription) = &context.ladn_subscription {
+            self.unwatch_ladn(subscription).await;
+        }
         if tell_amf {
             self.notify_released(&context).await;
         }
@@ -1925,7 +1963,7 @@ impl Smf {
         n2: Option<(&str, Vec<u8>)>,
         skip_ind: bool,
     ) -> anyhow::Result<Value> {
-        let amf = self.amf_api_root(&context.amf_instance_id).await?;
+        let amf = self.amf_api_root(&context.amf_instance_id, "namf-comm").await?;
         let mut body = json!({ "pduSessionId": context.pdu_session_id });
         if skip_ind {
             body["skipInd"] = json!(true);
@@ -2053,7 +2091,7 @@ impl Smf {
         });
     }
 
-    async fn amf_api_root(&self, amf_instance_id: &str) -> anyhow::Result<String> {
+    pub(crate) async fn amf_api_root(&self, amf_instance_id: &str, service: &str) -> anyhow::Result<String> {
         if let Some(root) = &self.config.amf_api_root {
             return Ok(root.trim_end_matches('/').to_string());
         }
@@ -2061,11 +2099,18 @@ impl Smf {
             .nrf
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no AMF configured and no NRF"))?;
-        nrf.instance_api_root(amf_instance_id, "namf-comm")
+        nrf.instance_api_root(amf_instance_id, service)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("AMF {amf_instance_id} not found through the NRF"))
     }
+}
+
+/// Whether the AMF says the UE is in the LADN's service area.
+fn in_ladn(presence: Option<&corus_sbi_models::PresenceState>) -> bool {
+    presence
+        .and_then(|p| serde_json::to_value(p).ok())
+        .is_some_and(|p| p == "IN_AREA")
 }
 
 /// A TS 29.571 `Snssai`.
@@ -2136,6 +2181,7 @@ pub(crate) mod tests {
             sdm_subscription: None,
             udm_registered: false,
             gpsi: None,
+            ladn_subscription: None,
         }
     }
 

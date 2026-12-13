@@ -25,6 +25,8 @@ use crate::config::*;
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct VsData {
     pub registration_area: RegistrationArea,
+    /// Local area data networks and their service areas.
+    pub ladns: Vec<LadnConfig>,
     pub security: SecurityConfig,
     pub timers: TimerConfig,
     /// The serving SCP's API root (TS 23.501 §6.3.16).
@@ -44,6 +46,7 @@ impl Default for VsData {
         let c = Config::default();
         VsData {
             registration_area: c.registration_area,
+            ladns: c.ladns,
             security: c.security,
             timers: c.timers,
             scp: None,
@@ -143,6 +146,7 @@ impl Function for Amf {
             tacs,
             registration_area: vs.registration_area,
             slices,
+            ladns: vs.ladns,
             n2: N2Config {
                 bind: ctx.listen("n2", "EP_N2", n2)?,
             },

@@ -158,7 +158,10 @@ struct Setup {
 
 /// Two gNBs, and a UE registered on the first with PDU session 1 set up.
 async fn connected_with_session() -> Setup {
-    let core = Core::start_with_smf().await;
+    connected_with_session_on(Core::start_with_smf().await).await
+}
+
+async fn connected_with_session_on(core: Core) -> Setup {
     let mut source = core.connect_gnb("gnb-1", SOURCE_GNB).await;
     assert!(is_ng_setup_response(&source.ng_setup("001", "01").await));
     let mut target = core.connect_gnb("gnb-2", TARGET_GNB).await;
@@ -725,4 +728,77 @@ async fn xn_handover_with_a_session_the_target_failed() {
         })
     })
     .await;
+}
+
+/// A session to an LADN (TS 23.501 §5.6.5): the SMF watches the LADN's
+/// service area at the AMF, and when the UE moves out of it (here over Xn,
+/// to a cell in tracking area 2) releases the session with cause #46.
+#[tokio::test]
+async fn ladn_session_released_out_of_the_area() {
+    let Setup {
+        core,
+        source: _source,
+        mut target,
+        mut ue,
+        amf_id,
+        ..
+    } = connected_with_session_on(Core::start_with_ladn("internet", vec![1]).await).await;
+    let smf = core.smf.as_ref().unwrap();
+    until("the LADN area watched", || smf.ladn_watch_count() == 1).await;
+
+    use PathSwitchRequestProtocolIEs_EntryValue as V;
+    let transfer = PathSwitchRequestTransfer {
+        dl_ngu_up_tnl_information: gtp_tunnel(TARGET_N3, TARGET_TEID),
+        dl_ngu_tnl_information_reused: None,
+        user_plane_security_information: None,
+        qos_flow_accepted_list: QosFlowAcceptedList(vec![QosFlowAcceptedItem {
+            qos_flow_identifier: QosFlowIdentifier(1),
+            ie_extensions: None,
+        }]),
+        ie_extensions: None,
+    };
+    let item = PDUSessionResourceToBeSwitchedDLItem {
+        pdu_session_id: PDUSessionID(1),
+        path_switch_request_transfer: PDUSessionResourceToBeSwitchedDLItemPathSwitchRequestTransfer(
+            encode_value(&transfer).unwrap(),
+        ),
+        ie_extensions: None,
+    };
+    let ies = ies!(PathSwitchRequestProtocolIEs, PathSwitchRequestProtocolIEs_Entry, V;
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(TARGET_RAN_ID))),
+        (ID_SOURCE_AMF_UE_NGAP_ID, REJECT, Id_SourceAMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_USER_LOCATION_INFORMATION, IGNORE, Id_UserLocationInformation(uli_at(2))),
+        (ID_UE_SECURITY_CAPABILITIES, IGNORE, Id_UESecurityCapabilities(security_capabilities())),
+        (ID_PDU_SESSION_RESOURCE_TO_BE_SWITCHED_DL_LIST, IGNORE, Id_PDUSessionResourceToBeSwitchedDLList(PDUSessionResourceToBeSwitchedDLList(vec![item]))),
+    );
+    target
+        .send(initiating(
+            ID_PATH_SWITCH_REQUEST,
+            InitiatingMessageValue::Id_PathSwitchRequest(PathSwitchRequest { protocol_i_es: ies }),
+        ))
+        .await;
+
+    // The acknowledge, then the release, at the target.
+    let release = loop {
+        match target.recv().await {
+            NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+                value: SuccessfulOutcomeValue::Id_PathSwitchRequest(_),
+                ..
+            }) => continue,
+            NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_PDUSessionResourceRelease(release),
+                ..
+            }) => break release,
+            other => panic!("expected a PDU session resource release command, got {other:?}"),
+        }
+    };
+    use PDUSessionResourceReleaseCommandProtocolIEs_EntryValue as R;
+    let nas = find_ie!(release.protocol_i_es, R::Id_NAS_PDU).unwrap();
+    let GmmBody::DlNasTransport { payload_container, .. } = ue.read(&nas.0).body else {
+        panic!("expected DL NAS TRANSPORT")
+    };
+    assert_eq!(
+        GsmMessage::decode(&payload_container).unwrap().body,
+        GsmBody::ReleaseCommand { cause: 46 }
+    );
 }

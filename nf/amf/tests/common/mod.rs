@@ -35,6 +35,8 @@ pub const MSISDN: &str = "15551230001";
 
 /// A change to the SMF's configuration before it starts.
 type SmfTweak = Box<dyn FnOnce(&mut corus_smf::Config) + Send>;
+/// A change to the AMF's configuration.
+type AmfTweak = Box<dyn FnOnce(&mut Config) + Send>;
 
 pub fn default_profile() -> Profile {
     Profile {
@@ -395,6 +397,53 @@ impl Core {
         udsf: bool,
         tweak_smf: Option<SmfTweak>,
     ) -> Self {
+        Core::start_full_with(
+            sqn, t3560, with_smf, profile, pcf, nssf, chf, smsf, udsf, tweak_smf, None,
+        )
+        .await
+    }
+
+    /// Also an SMF, with the AMF serving the LADN `dnn` in tracking areas
+    /// `tacs`, and the SMF's `dnn` an LADN.
+    pub async fn start_with_ladn(dnn: &'static str, tacs: Vec<u32>) -> Self {
+        let amf: AmfTweak = Box::new(move |c: &mut Config| {
+            c.ladns.push(corus_amf::config::LadnConfig { dnn: dnn.into(), tacs });
+        });
+        let smf: SmfTweak = Box::new(move |c: &mut corus_smf::Config| {
+            for d in c.dnns.iter_mut().filter(|d| d.dnn == dnn) {
+                d.ladn = true;
+            }
+        });
+        Core::start_full_with(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(smf),
+            Some(amf),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_full_with(
+        sqn: &str,
+        t3560: u64,
+        with_smf: bool,
+        profile: Profile,
+        pcf: Option<&str>,
+        nssf: Option<&str>,
+        chf: Option<&str>,
+        smsf: Option<&str>,
+        udsf: bool,
+        tweak_smf: Option<SmfTweak>,
+        tweak_amf: Option<AmfTweak>,
+    ) -> Self {
         let mut stops = Vec::new();
         let (l, nrf_root) = listener().await;
         tokio::spawn(corus_nrf::serve(l, corus_nrf::Config::default(), stopper(&mut stops)));
@@ -558,6 +607,9 @@ impl Core {
             sst: 1,
             sd: Some("000001".into()),
         });
+        if let Some(tweak) = tweak_amf {
+            tweak(&mut config);
+        }
         let amf_nrf = NrfConfig {
             nf_instance_id: None,
             ..config.nrf.clone().unwrap()
@@ -1023,6 +1075,11 @@ pub fn plmn() -> PLMNIdentity {
 }
 
 pub fn uli() -> UserLocationInformation {
+    uli_at(1)
+}
+
+/// A location in tracking area `tac`.
+pub fn uli_at(tac: u32) -> UserLocationInformation {
     UserLocationInformation::UserLocationInformationNR(UserLocationInformationNR {
         nr_cgi: NR_CGI {
             plmn_identity: plmn(),
@@ -1031,7 +1088,7 @@ pub fn uli() -> UserLocationInformation {
         },
         tai: TAI {
             plmn_identity: plmn(),
-            tac: TAC(vec![0, 0, 1]),
+            tac: TAC(tac.to_be_bytes()[1..].to_vec()),
             ie_extensions: None,
         },
         time_stamp: None,
