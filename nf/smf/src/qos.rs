@@ -15,6 +15,9 @@ use std::net::Ipv4Addr;
 use corus_types::flow::{FlowDescription, FlowDirection, Local};
 use serde_json::Value;
 
+/// A packet filter and the direction it applies to.
+pub type Filter = (FlowDescription, FlowDirection);
+
 /// A PCC rule as the SMF applies it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PccRule {
@@ -511,6 +514,21 @@ impl SessionQos {
     pub fn pcc_rule_of(&self, rule_id: u8) -> Option<(&str, &[(FlowDescription, FlowDirection)])> {
         let (id, _) = self.rule_ids.iter().find(|(_, r)| **r == rule_id)?;
         Some((id.as_str(), &self.rules.get(id)?.filters))
+    }
+
+    /// The PCC rules bound to QoS flow `qfi`: their IDs, filters and QoS.
+    pub fn pcc_rules_with_qfi(&self, qfi: u8) -> Vec<(&str, &[Filter], Option<&QosData>)> {
+        self.rules
+            .iter()
+            .filter(|(_, r)| self.qfis.get(&r.qos) == Some(&qfi))
+            .map(|(id, r)| (id.as_str(), r.filters.as_slice(), self.qos.get(&r.qos)))
+            .collect()
+    }
+
+    /// The QoS of the PCC rule behind QoS rule `rule_id`.
+    pub fn qos_of_rule(&self, rule_id: u8) -> Option<&QosData> {
+        let (id, _) = self.rule_ids.iter().find(|(_, r)| **r == rule_id)?;
+        self.qos.get(&self.rules.get(id)?.qos)
     }
 
     /// The QoS rules for the PCC rules, by rule ID.

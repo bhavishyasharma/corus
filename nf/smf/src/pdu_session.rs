@@ -444,6 +444,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         ladn_subscription: None,
         emergency,
         requested_pti: None,
+        asking_pcf: false,
         access: crate::events::Access {
             an_type: serde_json::to_value(data.an_type).ok(),
             rat_type: data.rat_type.as_ref().and_then(|r| serde_json::to_value(r).ok()),
@@ -1319,10 +1320,10 @@ impl Smf {
     /// command goes alone.
     /// One command at a time: changes made while one is pending go once the
     /// UE has answered it.
-    async fn tell_ue(self: &Arc<Self>, reference: &str, n2: bool) {
+    pub(crate) async fn tell_ue(self: &Arc<Self>, reference: &str, n2: bool) {
         let Ok(c) = self.context(reference) else { return };
         let (old, new) = (c.policy_at_ue, c.policy);
-        if (old == new && c.qos_at_ue == c.qos) || c.pending.is_some() {
+        if (old == new && c.qos_at_ue == c.qos) || c.pending.is_some() || c.asking_pcf {
             return;
         }
         let diff = c.qos_at_ue.diff(&c.qos);
@@ -2424,6 +2425,7 @@ pub(crate) mod tests {
             ladn_subscription: None,
             emergency: false,
             requested_pti: None,
+            asking_pcf: false,
             access: Default::default(),
             buffering: false,
         }

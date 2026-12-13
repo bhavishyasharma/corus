@@ -1,14 +1,16 @@
 //! QoS the UE asks for (TS 24.501 §6.4.2; TS 23.502 §4.3.3.2, UE
 //! requested): the requested QoS rules and QoS flow descriptions of a PDU
-//! SESSION MODIFICATION REQUEST go to the PCF as a
-//! `UeInitiatedResourceRequest` (RES_MO_RE, TS 29.512), if the PCF asked
-//! for that trigger. What the PCF grants reaches the UE in a MODIFICATION
-//! COMMAND with the request's PTI; if it grants nothing, the UE gets a
-//! MODIFICATION REJECT.
+//! SESSION MODIFICATION REQUEST go to the PCF as `UeInitiatedResourceRequest`s
+//! (RES_MO_RE, TS 29.512), if the PCF asked for that trigger: one for each
+//! operation, in turn. What the PCF grants reaches the UE in one
+//! MODIFICATION COMMAND with the request's PTI; if it grants nothing, the
+//! UE gets a MODIFICATION REJECT.
 //!
-//! One rule operation per request: creating a rule, or deleting one. Other
-//! operations, and packet filters this SMF's UPF cannot match, are
-//! refused.
+//! The rule operations: create a rule, delete one, and modify one (add,
+//! replace or delete packet filters, or keep them: a new precedence or
+//! QoS). A requested QoS flow description without a rule asks to modify
+//! or delete the PCC rules on that flow. Packet filters this SMF's UPF
+//! cannot match are refused.
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -24,8 +26,17 @@ use crate::session::SmContext;
 const REQUESTED_QOS_RULES: u8 = 0x7a;
 const REQUESTED_QOS_FLOW_DESCRIPTIONS: u8 = 0x79;
 
+/// Rule operation codes (TS 24.501 §9.11.4.13).
 const CREATE: u8 = 0b001;
 const DELETE: u8 = 0b010;
+const ADD_FILTERS: u8 = 0b011;
+const REPLACE_FILTERS: u8 = 0b100;
+const DELETE_FILTERS: u8 = 0b101;
+const KEEP_FILTERS: u8 = 0b110;
+
+/// QoS flow description operation codes (TS 24.501 §9.11.4.12).
+const FLOW_DELETE: u8 = 0b010;
+const FLOW_MODIFY: u8 = 0b011;
 
 /// 5GSM causes (TS 24.501 §9.11.4.2).
 const SEMANTIC_ERRORS_IN_PACKET_FILTERS: u8 = 44;
@@ -38,17 +49,19 @@ const SYNTACTICAL_ERROR_IN_THE_QOS_OPERATION: u8 = 84;
 struct RequestedRule {
     id: u8,
     op: u8,
-    /// Packet filter ID, direction and contents.
+    /// Packet filter ID, direction and contents (for deleting filters,
+    /// only the ID: bidirectional, no contents).
     filters: Vec<(u8, FlowDirection, Vec<u8>)>,
     precedence: Option<u8>,
     qfi: Option<u8>,
 }
 
-/// A requested QoS flow description (TS 24.501 §9.11.4.12): its QFI, 5QI
-/// and guaranteed bit rates (uplink, downlink), in bit/s.
+/// A requested QoS flow description (TS 24.501 §9.11.4.12): its QFI,
+/// operation, 5QI and guaranteed bit rates (uplink, downlink), in bit/s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RequestedFlow {
     qfi: u8,
+    op: u8,
     five_qi: Option<u8>,
     gfbr: (Option<u64>, Option<u64>),
 }
@@ -73,14 +86,23 @@ fn rules(mut b: &[u8]) -> Option<Vec<RequestedRule>> {
         let (op, count) = (first >> 5, first & 0x0f);
         let mut rest = &body[1..];
         let mut filters = Vec::new();
-        if op == CREATE {
-            for _ in 0..count {
-                let head = *rest.first()?;
-                let n = usize::from(*rest.get(1)?);
-                let contents = rest.get(2..2 + n)?.to_vec();
-                filters.push((head & 0x0f, direction((head >> 4) & 0x03)?, contents));
-                rest = &rest[2 + n..];
+        match op {
+            CREATE | ADD_FILTERS | REPLACE_FILTERS => {
+                for _ in 0..count {
+                    let head = *rest.first()?;
+                    let n = usize::from(*rest.get(1)?);
+                    let contents = rest.get(2..2 + n)?.to_vec();
+                    filters.push((head & 0x0f, direction((head >> 4) & 0x03)?, contents));
+                    rest = &rest[2 + n..];
+                }
             }
+            DELETE_FILTERS => {
+                for _ in 0..count {
+                    filters.push((rest.first()? & 0x0f, FlowDirection::Bidirectional, Vec::new()));
+                    rest = &rest[1..];
+                }
+            }
+            _ => {}
         }
         let (precedence, qfi) = match rest {
             [p, q, ..] => (Some(*p), Some(q & 0x3f)),
@@ -113,10 +135,12 @@ fn flows(mut b: &[u8]) -> Option<Vec<RequestedFlow>> {
     let mut out = Vec::new();
     while !b.is_empty() {
         let qfi = b.first()? & 0x3f;
+        let op = b.get(1)? >> 5;
         let count = usize::from(b.get(2)? & 0x3f);
         b = &b[3..];
         let mut f = RequestedFlow {
             qfi,
+            op,
             five_qi: None,
             gfbr: (None, None),
         };
@@ -185,9 +209,61 @@ fn packet_filter(mut c: &[u8]) -> Option<FlowDescription> {
     Some(f)
 }
 
-/// The `UeInitiatedResourceRequest` for the UE's request, or the 5GSM
-/// cause to refuse it with.
-fn resource_request(context: &SmContext, request: &GsmMessage) -> Result<Value, u8> {
+/// `PacketFilterInfo`s for the UE's new packet filters.
+fn new_filters(rule: &RequestedRule) -> Result<Vec<Value>, u8> {
+    if rule.filters.is_empty() {
+        return Err(SEMANTIC_ERRORS_IN_PACKET_FILTERS);
+    }
+    let mut infos = Vec::new();
+    for (id, d, contents) in &rule.filters {
+        let f = packet_filter(contents).ok_or(SYNTACTICAL_ERRORS_IN_PACKET_FILTERS)?;
+        f.datapath_supported().map_err(|_| SEMANTIC_ERRORS_IN_PACKET_FILTERS)?;
+        infos.push(filter_info(*id, &f, *d));
+    }
+    Ok(infos)
+}
+
+fn filter_info(id: u8, f: &FlowDescription, d: FlowDirection) -> Value {
+    json!({ "packFiltId": id.to_string(), "packFiltCont": f.to_string(), "flowDirection": d.as_str() })
+}
+
+/// `PacketFilterInfo`s for a rule's filters as the UE has them (packet
+/// filter IDs from 1, as [`crate::qos::qos_rules`] numbers them).
+fn existing_filters(filters: &[(FlowDescription, FlowDirection)]) -> Vec<Value> {
+    filters
+        .iter()
+        .enumerate()
+        .map(|(i, (f, d))| filter_info(i as u8 + 1, f, *d))
+        .collect()
+}
+
+/// The `RequestedQos` of a flow description, the 5QI defaulting to
+/// `five_qi`; GBR bit rates if both are given.
+fn requested_qos(flow: Option<&RequestedFlow>, five_qi: u8) -> Value {
+    let mut qos = json!({ "5qi": flow.and_then(|f| f.five_qi).unwrap_or(five_qi) });
+    if let Some((Some(ul), Some(dl))) = flow.map(|f| f.gfbr) {
+        qos["gbrUl"] = json!(corus_sbi::bitrate::format(ul));
+        qos["gbrDl"] = json!(corus_sbi::bitrate::format(dl));
+    }
+    qos
+}
+
+/// The `RuleOperation` of a rule operation code. (TS 29.512's OpenAPI
+/// spells two of these with a stray space; they are sent without it.)
+fn rule_op(op: u8) -> &'static str {
+    match op {
+        CREATE => "CREATE_PCC_RULE",
+        DELETE => "DELETE_PCC_RULE",
+        ADD_FILTERS => "MODIFY_PCC_RULE_AND_ADD_PACKET_FILTERS",
+        REPLACE_FILTERS => "MODIFY_PCC_RULE_AND_REPLACE_PACKET_FILTERS",
+        DELETE_FILTERS => "MODIFY_PCC_RULE_AND_DELETE_PACKET_FILTERS",
+        _ => "MODIFY_PCC_RULE_WITHOUT_MODIFY_PACKET_FILTERS",
+    }
+}
+
+/// The `UeInitiatedResourceRequest`s for the UE's request, one for each
+/// operation, or the 5GSM cause to refuse it with.
+fn resource_requests(context: &SmContext, request: &GsmMessage) -> Result<Vec<Value>, u8> {
     if context.sm_policy.is_none() || !context.control.armed("RES_MO_RE") {
         return Err(cause::SERVICE_OPTION_NOT_SUPPORTED);
     }
@@ -199,65 +275,82 @@ fn resource_request(context: &SmContext, request: &GsmMessage) -> Result<Value, 
         Some(b) => flows(b).ok_or(SYNTACTICAL_ERROR_IN_THE_QOS_OPERATION)?,
         None => Vec::new(),
     };
-    let [rule] = requested.as_slice() else {
-        return Err(cause::SERVICE_OPTION_NOT_SUPPORTED);
-    };
-    match rule.op {
-        CREATE => {
-            if rule.filters.is_empty() {
-                return Err(SEMANTIC_ERRORS_IN_PACKET_FILTERS);
-            }
-            let mut infos = Vec::new();
-            for (id, d, contents) in &rule.filters {
-                let f = packet_filter(contents).ok_or(SYNTACTICAL_ERRORS_IN_PACKET_FILTERS)?;
-                f.datapath_supported().map_err(|_| SEMANTIC_ERRORS_IN_PACKET_FILTERS)?;
-                infos.push(json!({
-                    "packFiltId": id.to_string(),
-                    "packFiltCont": f.to_string(),
-                    "flowDirection": d.as_str(),
-                }));
-            }
-            let flow = descriptions
-                .iter()
-                .find(|f| Some(f.qfi) == rule.qfi && f.qfi != 0)
-                .or(descriptions.first());
-            let mut qos = json!({
-                "5qi": flow.and_then(|f| f.five_qi).unwrap_or(context.policy.five_qi),
-            });
-            if let Some((Some(ul), Some(dl))) = flow.map(|f| f.gfbr) {
-                qos["gbrUl"] = json!(corus_sbi::bitrate::format(ul));
-                qos["gbrDl"] = json!(corus_sbi::bitrate::format(dl));
-            }
-            let mut r = json!({
-                "ruleOp": "CREATE_PCC_RULE",
-                "packFiltInfo": infos,
-                "reqQos": qos,
-            });
-            if let Some(p) = rule.precedence {
-                r["precedence"] = json!(p);
-            }
-            Ok(r)
-        }
-        DELETE => {
-            let (pcc, filters) = context
-                .qos
-                .pcc_rule_of(rule.id)
-                .ok_or(SEMANTIC_ERROR_IN_THE_QOS_OPERATION)?;
-            let infos: Vec<Value> = filters
-                .iter()
-                .enumerate()
-                .map(|(i, (f, d))| {
-                    json!({
-                        "packFiltId": (i + 1).to_string(),
-                        "packFiltCont": f.to_string(),
-                        "flowDirection": d.as_str(),
-                    })
-                })
-                .collect();
-            Ok(json!({ "ruleOp": "DELETE_PCC_RULE", "pccRuleId": pcc, "packFiltInfo": infos }))
-        }
-        _ => Err(cause::SERVICE_OPTION_NOT_SUPPORTED),
+    if requested.is_empty() && descriptions.is_empty() {
+        return Err(SEMANTIC_ERROR_IN_THE_QOS_OPERATION);
     }
+    let qos = &context.qos;
+    let mut out = Vec::new();
+    for rule in &requested {
+        let flow = descriptions
+            .iter()
+            .find(|f| Some(f.qfi) == rule.qfi && f.qfi != 0)
+            .or(descriptions.first().filter(|_| rule.op == CREATE));
+        let mut r = match rule.op {
+            CREATE => json!({
+                "ruleOp": rule_op(CREATE),
+                "packFiltInfo": new_filters(rule)?,
+                "reqQos": requested_qos(flow, context.policy.five_qi),
+            }),
+            DELETE => {
+                let (pcc, filters) = qos.pcc_rule_of(rule.id).ok_or(SEMANTIC_ERROR_IN_THE_QOS_OPERATION)?;
+                json!({ "ruleOp": rule_op(DELETE), "pccRuleId": pcc, "packFiltInfo": existing_filters(filters) })
+            }
+            ADD_FILTERS | REPLACE_FILTERS | DELETE_FILTERS | KEEP_FILTERS => {
+                let (pcc, filters) = qos.pcc_rule_of(rule.id).ok_or(SEMANTIC_ERROR_IN_THE_QOS_OPERATION)?;
+                let infos = match rule.op {
+                    ADD_FILTERS | REPLACE_FILTERS => new_filters(rule)?,
+                    DELETE_FILTERS => {
+                        // By the IDs the UE has; not all of them.
+                        let mut gone = Vec::new();
+                        for (id, _, _) in &rule.filters {
+                            let i = usize::from(*id)
+                                .checked_sub(1)
+                                .ok_or(SEMANTIC_ERRORS_IN_PACKET_FILTERS)?;
+                            let (f, d) = filters.get(i).ok_or(SEMANTIC_ERRORS_IN_PACKET_FILTERS)?;
+                            gone.push(filter_info(*id, f, *d));
+                        }
+                        if gone.is_empty() || gone.len() >= filters.len() {
+                            return Err(SEMANTIC_ERRORS_IN_PACKET_FILTERS);
+                        }
+                        gone
+                    }
+                    _ => existing_filters(filters),
+                };
+                let mut r = json!({ "ruleOp": rule_op(rule.op), "pccRuleId": pcc, "packFiltInfo": infos });
+                if let Some(flow) = flow {
+                    let current = qos.qos_of_rule(rule.id).map_or(context.policy.five_qi, |q| q.five_qi);
+                    r["reqQos"] = requested_qos(Some(flow), current);
+                }
+                r
+            }
+            _ => return Err(SEMANTIC_ERROR_IN_THE_QOS_OPERATION),
+        };
+        if let Some(p) = rule.precedence.filter(|_| rule.op != DELETE) {
+            r["precedence"] = json!(p);
+        }
+        out.push(r);
+    }
+    // Flow descriptions of their own: for the PCC rules on the flow.
+    for flow in descriptions
+        .iter()
+        .filter(|f| !requested.iter().any(|r| r.qfi == Some(f.qfi)))
+    {
+        let on = qos.pcc_rules_with_qfi(flow.qfi);
+        if on.is_empty() || !matches!(flow.op, FLOW_DELETE | FLOW_MODIFY) {
+            return Err(SEMANTIC_ERROR_IN_THE_QOS_OPERATION);
+        }
+        for (pcc, filters, data) in on {
+            let mut r = json!({ "pccRuleId": pcc, "packFiltInfo": existing_filters(filters) });
+            if flow.op == FLOW_DELETE {
+                r["ruleOp"] = json!(rule_op(DELETE));
+            } else {
+                r["ruleOp"] = json!(rule_op(KEEP_FILTERS));
+                r["reqQos"] = requested_qos(Some(flow), data.map_or(context.policy.five_qi, |q| q.five_qi));
+            }
+            out.push(r);
+        }
+    }
+    Ok(out)
 }
 
 impl Smf {
@@ -266,44 +359,54 @@ impl Smf {
     pub(crate) fn ue_requested_qos(self: &Arc<Self>, reference: &str, request: &GsmMessage) -> Option<Vec<u8>> {
         let context = self.context(reference).ok()?;
         let (psi, pti) = (context.pdu_session_id, request.pti);
-        let resource = match resource_request(&context, request) {
+        let resources = match resource_requests(&context, request) {
             Ok(r) => r,
             Err(cause) => {
                 tracing::info!(supi = %context.supi, psi, cause, "UE-requested QoS refused");
                 return Some(gsm::modification_reject(psi, pti, cause));
             }
         };
-        self.with_context(reference, |c| c.requested_pti = Some(pti));
+        self.with_context(reference, |c| {
+            c.requested_pti = Some(pti);
+            c.asking_pcf = true;
+        });
         let (smf, reference) = (self.clone(), reference.to_string());
-        tokio::spawn(async move { smf.ask_pcf_for_ue(&reference, resource).await });
+        tokio::spawn(async move { smf.ask_pcf_for_ue(&reference, resources).await });
         None
     }
 
-    /// RES_MO_RE to the PCF; what it decides is enforced and told to the
-    /// UE, or if nothing changes, the UE's request is rejected.
-    async fn ask_pcf_for_ue(self: &Arc<Self>, reference: &str, resource: Value) {
+    /// RES_MO_RE to the PCF, for each operation in turn; what it decides is
+    /// enforced, then told to the UE, or if nothing changed, the UE's
+    /// request is rejected.
+    async fn ask_pcf_for_ue(self: &Arc<Self>, reference: &str, resources: Vec<Value>) {
         let Ok(context) = self.context(reference) else { return };
         let (supi, psi) = (&context.supi, context.pdu_session_id);
         let Some(uri) = &context.sm_policy else { return };
         let url = format!("{}/update", uri.trim_end_matches('/'));
-        let data = json!({ "repPolicyCtrlReqTriggers": ["RES_MO_RE"], "ueInitResReq": resource });
-        tracing::info!(%supi, psi, op = %resource["ruleOp"], "UE-requested QoS to the PCF");
-        let decision = match self.client.post::<_, Value>(&url, &data).await {
-            Ok(r) => r.body.unwrap_or_default(),
-            Err(e) => {
-                tracing::warn!(%supi, psi, error = %e, "SM policy update failed");
-                Value::Null
-            }
-        };
-        if decision.is_object() {
-            let failures = self.enforce(reference, &decision).await;
-            if !failures.is_empty() {
-                let report = json!({ "ruleReports": crate::policy::rule_reports(&failures) });
-                self.update_sm_policy(reference, report, false).await;
+        for resource in resources {
+            let data = json!({ "repPolicyCtrlReqTriggers": ["RES_MO_RE"], "ueInitResReq": resource });
+            tracing::info!(%supi, psi, op = %resource["ruleOp"], "UE-requested QoS to the PCF");
+            let decision = match self.client.post::<_, Value>(&url, &data).await {
+                Ok(r) => r.body.unwrap_or_default(),
+                Err(e) => {
+                    tracing::warn!(%supi, psi, error = %e, "SM policy update failed");
+                    Value::Null
+                }
+            };
+            if decision.is_object() {
+                let failures = self.enforce(reference, &decision).await;
+                if !failures.is_empty() {
+                    let report = json!({ "ruleReports": crate::policy::rule_reports(&failures) });
+                    self.update_sm_policy(reference, report, false).await;
+                }
             }
         }
-        let granted = self.context(reference).is_ok_and(|c| c.qos != context.qos);
-        if granted {
+        self.with_context(reference, |c| c.asking_pcf = false);
+        let Ok(now) = self.context(reference) else { return };
+        if now.qos != context.qos || now.policy != context.policy {
+            if now.gnb_n3.is_some() {
+                self.tell_ue(reference, true).await;
+            }
             return;
         }
         let mut pti = None;

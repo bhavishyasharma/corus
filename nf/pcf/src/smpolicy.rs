@@ -363,89 +363,167 @@ async fn update(
 impl Association {
     /// A UE's request for QoS (`UeInitiatedResourceRequest`, TS 29.512): a
     /// new PCC rule for its packet filters, if the 5QI is one a UE may ask
-    /// for (and a GBR one within the limit), or a rule it asked for before
-    /// removed. What is not granted changes nothing.
+    /// for (and a GBR one within the limit); a rule it asked for before
+    /// removed, or modified (packet filters added, replaced or deleted, or
+    /// a new precedence or QoS, authorised alike). What is not granted
+    /// changes nothing.
     fn ue_requested(&mut self, allowed: &crate::config::UeRequestConfig, request: &Value) {
         let supi = self.context["supi"].as_str().unwrap_or("").to_string();
-        match request["ruleOp"].as_str() {
-            Some("CREATE_PCC_RULE") => {
-                let five_qi = request["reqQos"]["5qi"].as_u64().and_then(|q| u8::try_from(q).ok());
-                let Some(five_qi) = five_qi.filter(|q| allowed.five_qis.contains(q)) else {
-                    tracing::info!(%supi, qos = %request["reqQos"], "UE-requested QoS not authorised");
-                    return;
-                };
-                let mut flows = Vec::new();
-                let mut directions = Vec::new();
-                for f in request["packFiltInfo"].as_array().into_iter().flatten() {
-                    let Some(content) = f["packFiltCont"].as_str() else {
-                        continue;
-                    };
-                    if content.parse::<corus_types::flow::FlowDescription>().is_err() {
-                        tracing::info!(%supi, %content, "UE-requested packet filter not understood");
-                        return;
-                    }
-                    flows.push(content.to_string());
-                    directions.push(
-                        f["flowDirection"]
-                            .as_str()
-                            .and_then(|d| d.parse().ok())
-                            .unwrap_or(corus_types::flow::FlowDirection::Bidirectional),
-                    );
-                }
-                if flows.is_empty() {
-                    return;
-                }
-                let gbr = if corus_types::qos::is_gbr(five_qi) {
-                    let rate = |k: &str| corus_sbi::bitrate::parse(request["reqQos"][k].as_str()?);
-                    let limit = allowed
-                        .max_guaranteed_bitrate
-                        .as_deref()
-                        .and_then(corus_sbi::bitrate::parse)
-                        .unwrap_or(u64::MAX);
-                    match (rate("gbrUl"), rate("gbrDl")) {
-                        (Some(ul), Some(dl)) if ul <= limit && dl <= limit => Some(Ambr {
-                            uplink: ul,
-                            downlink: dl,
-                        }),
-                        _ => {
-                            tracing::info!(%supi, qos = %request["reqQos"], "UE-requested bit rates not authorised");
-                            return;
-                        }
-                    }
-                } else {
-                    None
-                };
-                let id = format!("ue-{}", self.next_ue_rule);
-                self.next_ue_rule += 1;
-                tracing::info!(%supi, rule = %id, five_qi, "UE-requested QoS authorised");
-                self.ue_rules.insert(
-                    id.clone(),
-                    PccDecision {
-                        id,
-                        precedence: request["precedence"]
-                            .as_u64()
-                            .and_then(|p| u8::try_from(p).ok())
-                            .filter(|p| (1..=254).contains(p))
-                            .unwrap_or(100),
-                        flows,
-                        direction: corus_types::flow::FlowDirection::Bidirectional,
-                        flow_directions: directions,
-                        five_qi,
-                        arp_priority: allowed.arp_priority.unwrap_or(8),
-                        mbr: gbr,
-                        gbr,
-                    },
-                );
-            }
+        // TS 29.512's OpenAPI spells two operations with a stray space.
+        let op = request["ruleOp"].as_str().map(|o| o.replace(' ', ""));
+        let precedence = request["precedence"]
+            .as_u64()
+            .and_then(|p| u8::try_from(p).ok())
+            .filter(|p| (1..=254).contains(p));
+        if op.as_deref() == Some("CREATE_PCC_RULE") {
+            let Some((five_qi, gbr)) = authorised(&supi, allowed, &request["reqQos"]) else {
+                return;
+            };
+            let Some((flows, directions)) = packet_filters(&supi, request) else {
+                return;
+            };
+            let id = format!("ue-{}", self.next_ue_rule);
+            self.next_ue_rule += 1;
+            tracing::info!(%supi, rule = %id, five_qi, "UE-requested QoS authorised");
+            self.ue_rules.insert(
+                id.clone(),
+                PccDecision {
+                    id,
+                    precedence: precedence.unwrap_or(100),
+                    flows,
+                    direction: corus_types::flow::FlowDirection::Bidirectional,
+                    flow_directions: directions,
+                    five_qi,
+                    arp_priority: allowed.arp_priority.unwrap_or(8),
+                    mbr: gbr,
+                    gbr,
+                },
+            );
+            return;
+        }
+        let id = request["pccRuleId"].as_str().unwrap_or_default();
+        let Some(rule) = self.ue_rules.get(id) else {
+            tracing::info!(%supi, rule = %id, op = ?op, "UE-requested operation on a rule it did not ask for");
+            return;
+        };
+        let mut rule = rule.clone();
+        match op.as_deref() {
             Some("DELETE_PCC_RULE") => {
-                let id = request["pccRuleId"].as_str().unwrap_or_default();
-                if self.ue_rules.remove(id).is_some() {
-                    tracing::info!(%supi, rule = %id, "UE-requested PCC rule removed");
-                }
+                self.ue_rules.remove(id);
+                tracing::info!(%supi, rule = %id, "UE-requested PCC rule removed");
+                return;
             }
-            other => tracing::info!(%supi, op = ?other, "UE-requested rule operation not supported"),
+            Some("MODIFY_PCC_RULE_AND_ADD_PACKET_FILTERS") => {
+                let Some((flows, directions)) = packet_filters(&supi, request) else {
+                    return;
+                };
+                rule.flow_directions = rule.directions();
+                rule.flows.extend(flows);
+                rule.flow_directions.extend(directions);
+            }
+            Some("MODIFY_PCC_RULE_AND_REPLACE_PACKET_FILTERS") => {
+                let Some((flows, directions)) = packet_filters(&supi, request) else {
+                    return;
+                };
+                rule.flows = flows;
+                rule.flow_directions = directions;
+            }
+            Some("MODIFY_PCC_RULE_AND_DELETE_PACKET_FILTERS") => {
+                let Some((gone, _)) = packet_filters(&supi, request) else {
+                    return;
+                };
+                let gone: Vec<corus_types::flow::FlowDescription> =
+                    gone.iter().filter_map(|f| f.parse().ok()).collect();
+                let directions = rule.directions();
+                let (flows, directions): (Vec<String>, Vec<_>) = rule
+                    .flows
+                    .iter()
+                    .cloned()
+                    .zip(directions)
+                    .filter(|(f, _)| f.parse().map_or(true, |f| !gone.contains(&f)))
+                    .unzip();
+                if flows.is_empty() || flows.len() == rule.flows.len() {
+                    tracing::info!(%supi, rule = %id, "UE-requested packet filter deletion refused");
+                    return;
+                }
+                rule.flows = flows;
+                rule.flow_directions = directions;
+            }
+            Some("MODIFY_PCC_RULE_WITHOUT_MODIFY_PACKET_FILTERS") => {}
+            other => {
+                tracing::info!(%supi, op = ?other, "UE-requested rule operation not supported");
+                return;
+            }
+        }
+        if request["reqQos"].is_object() {
+            let Some((five_qi, gbr)) = authorised(&supi, allowed, &request["reqQos"]) else {
+                return;
+            };
+            rule.five_qi = five_qi;
+            rule.mbr = gbr;
+            rule.gbr = gbr;
+        }
+        if let Some(p) = precedence {
+            rule.precedence = p;
+        }
+        tracing::info!(%supi, rule = %id, op = ?op, "UE-requested PCC rule modified");
+        self.ue_rules.insert(id.to_string(), rule);
+    }
+}
+
+/// The 5QI and GBR bit rates of a UE's `RequestedQos`, if it may have
+/// them: a 5QI a UE may ask for, a GBR one with both bit rates within the
+/// limit.
+fn authorised(supi: &str, allowed: &crate::config::UeRequestConfig, qos: &Value) -> Option<(u8, Option<Ambr>)> {
+    let five_qi = qos["5qi"].as_u64().and_then(|q| u8::try_from(q).ok());
+    let Some(five_qi) = five_qi.filter(|q| allowed.five_qis.contains(q)) else {
+        tracing::info!(%supi, %qos, "UE-requested QoS not authorised");
+        return None;
+    };
+    if !corus_types::qos::is_gbr(five_qi) {
+        return Some((five_qi, None));
+    }
+    let rate = |k: &str| corus_sbi::bitrate::parse(qos[k].as_str()?);
+    let limit = allowed
+        .max_guaranteed_bitrate
+        .as_deref()
+        .and_then(corus_sbi::bitrate::parse)
+        .unwrap_or(u64::MAX);
+    match (rate("gbrUl"), rate("gbrDl")) {
+        (Some(ul), Some(dl)) if ul <= limit && dl <= limit => Some((
+            five_qi,
+            Some(Ambr {
+                uplink: ul,
+                downlink: dl,
+            }),
+        )),
+        _ => {
+            tracing::info!(%supi, %qos, "UE-requested bit rates not authorised");
+            None
         }
     }
+}
+
+/// The packet filters of a UE's request (`packFiltInfo`) and their
+/// directions, if there are some and all are understood.
+fn packet_filters(supi: &str, request: &Value) -> Option<(Vec<String>, Vec<corus_types::flow::FlowDirection>)> {
+    let mut flows = Vec::new();
+    let mut directions = Vec::new();
+    for f in request["packFiltInfo"].as_array().into_iter().flatten() {
+        let content = f["packFiltCont"].as_str()?;
+        if content.parse::<corus_types::flow::FlowDescription>().is_err() {
+            tracing::info!(%supi, %content, "UE-requested packet filter not understood");
+            return None;
+        }
+        flows.push(content.to_string());
+        directions.push(
+            f["flowDirection"]
+                .as_str()
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(corus_types::flow::FlowDirection::Bidirectional),
+        );
+    }
+    (!flows.is_empty()).then_some((flows, directions))
 }
 
 /// `new`, with the PCC rules and QoS data of `old` it no longer has set to

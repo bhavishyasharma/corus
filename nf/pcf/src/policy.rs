@@ -107,6 +107,17 @@ pub struct PccDecision {
     pub gbr: Option<Ambr>,
 }
 
+impl PccDecision {
+    /// Each flow's direction.
+    pub fn directions(&self) -> Vec<FlowDirection> {
+        if self.flow_directions.len() == self.flows.len() {
+            self.flow_directions.clone()
+        } else {
+            vec![self.direction; self.flows.len()]
+        }
+    }
+}
+
 /// Whether a rule's match fields (unset ones match anything) fit a session.
 fn matches(
     category: Option<&str>,

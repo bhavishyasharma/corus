@@ -3992,6 +3992,108 @@ async fn ue_requested_qos_from_the_pcf() {
     assert_eq!(n["eventNotifs"][0]["qfi"], qfi);
 }
 
+/// A requested QoS rule (TS 24.501 §9.11.4.13): rule `id`, operation `op`,
+/// packet filters (ID and contents; for deleting filters, IDs alone),
+/// then precedence and QFI if given.
+fn requested_rule(id: u8, op: u8, filters: &[(u8, &[u8])], tail: &[u8]) -> Vec<u8> {
+    let mut body = vec![op << 5 | filters.len() as u8];
+    for (fid, contents) in filters {
+        if op == 0b101 {
+            body.push(*fid);
+        } else {
+            body.push(0x30 | fid);
+            body.push(contents.len() as u8);
+            body.extend_from_slice(contents);
+        }
+    }
+    body.extend_from_slice(tail);
+    let mut rule = vec![id, 0, body.len() as u8];
+    rule.extend(body);
+    rule
+}
+
+/// The UE changes the QoS it asked for, through the PCF: a packet filter
+/// added, then one deleted; its flow's 5QI changed by a flow description
+/// alone; and two operations in one request, answered in one command.
+#[tokio::test]
+async fn ue_modifies_the_qos_it_asked_for() {
+    let core = Core::start_with_pcf(
+        r#"
+        [ue-requests]
+        5qis = [7, 9]
+        "#,
+    )
+    .await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+    let ask = async |ue: &mut Ue, gnb: &mut Gnb, pti: u8, ies: &[(u8, Vec<u8>)]| -> GsmMessage {
+        modification_request(gnb, ue, amf_id, pti, ies).await;
+        let item = modify_request_item(gnb).await;
+        let command = gsm_in(ue, &item.nas_pdu.unwrap().0);
+        assert_eq!(command.body, GsmBody::ModificationCommand);
+        assert_eq!(command.pti, pti);
+        gnb.send(modify_response(amf_id, 1)).await;
+        gsm_up(gnb, ue, amf_id, GsmMessage::new(1, pti, GsmBody::ModificationComplete)).await;
+        command
+    };
+
+    // A rule for 5QI 7, with one packet filter.
+    let command = ask(&mut ue, &mut gnb, 9, &requested_qos(7)).await;
+    let rules = command.ies.get(gsm::iei::AUTHORIZED_QOS_RULES).unwrap().to_vec();
+    let rule_id = rules[0];
+    let qfi = command.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).unwrap()[0] & 0x3f;
+
+    // Another packet filter: the rule is replaced, with both.
+    let second: &[u8] = &[0x10, 10, 1, 2, 4, 255, 255, 255, 255, 0x30, 17, 0x50, 0x13, 0xc5];
+    let add = requested_rule(rule_id, 0b011, &[(2, second)], &[10, qfi]);
+    let command = ask(&mut ue, &mut gnb, 10, &[(0x7a, add)]).await;
+    let rules = command.ies.get(gsm::iei::AUTHORIZED_QOS_RULES).unwrap();
+    assert_eq!(rules[0], rule_id);
+    assert_eq!((rules[3] >> 5, rules[3] & 0x0f), (0b100, 2), "replaced, two filters");
+
+    // The first filter deleted: the second is left.
+    let delete = requested_rule(rule_id, 0b101, &[(1, &[])], &[10, qfi]);
+    let command = ask(&mut ue, &mut gnb, 11, &[(0x7a, delete)]).await;
+    let rules = command.ies.get(gsm::iei::AUTHORIZED_QOS_RULES).unwrap();
+    assert_eq!(rules[3] & 0x0f, 1, "one filter left");
+    assert!(rules.windows(second.len()).any(|w| w == second), "the second one");
+
+    // All its filters deleted: refused at once (#44).
+    let all = requested_rule(rule_id, 0b101, &[(1, &[])], &[10, qfi]);
+    modification_request(&gnb, &mut ue, amf_id, 12, &[(0x7a, all)]).await;
+    let answer = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(answer.body, GsmBody::ModificationReject { cause: 44 });
+
+    // The flow alone, to 5QI 9.
+    let flow = vec![qfi, 0b011 << 5, 0x40 | 1, 0x01, 1, 9];
+    let command = ask(&mut ue, &mut gnb, 13, &[(0x79, flow)]).await;
+    let flows = command.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).unwrap();
+    assert!(flows.windows(3).any(|w| w == [0x01, 1, 9]), "5QI 9: {flows:02x?}");
+
+    // Two operations, one command: a new precedence for the rule, and a
+    // new rule.
+    let keep = requested_rule(rule_id, 0b110, &[], &[20, qfi]);
+    let mut ies = requested_qos(7);
+    let mut both = keep;
+    both.extend(&ies[0].1);
+    ies[0].1 = both;
+    let command = ask(&mut ue, &mut gnb, 14, &ies).await;
+    let rules = command.ies.get(gsm::iei::AUTHORIZED_QOS_RULES).unwrap();
+    let mut ids = Vec::new();
+    let mut b = rules;
+    while b.len() >= 3 {
+        ids.push(b[0]);
+        let n = usize::from(u16::from_be_bytes([b[1], b[2]]));
+        b = &b[3 + n..];
+    }
+    assert_eq!(ids.len(), 2, "both in one command: {ids:?}");
+    assert!(ids.contains(&rule_id));
+}
+
 /// A DN-AAA over RADIUS: it asks the UE one challenge after its identity,
 /// and accepts the answer `expected` (with EAP-Success and a Framed-IP
 /// Address), or rejects anything else (EAP-Failure). It records each

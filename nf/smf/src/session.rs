@@ -121,6 +121,10 @@ pub struct SmContext {
     /// MODIFICATION COMMAND (or REJECT) answers it.
     #[serde(skip)]
     pub requested_pti: Option<u8>,
+    /// The PCF is deciding on the UE's request, one operation after
+    /// another: the UE is told once it has decided them all.
+    #[serde(skip)]
+    pub asking_pcf: bool,
     /// The access type, RAT type and serving PLMN, for event reports.
     #[serde(default)]
     pub access: crate::events::Access,

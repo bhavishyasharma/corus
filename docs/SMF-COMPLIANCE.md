@@ -134,9 +134,15 @@ Items that need the UPF too name the item in
   rule operation per request, creating a rule or deleting one. The PCF
   grants the 5QIs configured for UE requests (`ue-requests`), a GBR one up
   to a bit rate limit. (SE_AMBR_CH and DEF_QOS_CH came with U2.)
-- [ ] **P2c** The other requested rule operations (modify: add, replace or
-  delete packet filters, or without them), several operations in one
-  request, and requested QoS flow descriptions alone.
+- [x] **P2c** The other requested rule operations: modify a rule by
+  adding, replacing or deleting packet filters (by the IDs the UE has;
+  not all of them, else #44), or without them (precedence, QoS); several
+  operations in one request, each a `ueInitResReq` to the PCF in turn,
+  answered in one MODIFICATION COMMAND; a requested QoS flow description
+  alone modifies or deletes the PCC rules on its flow. The PCF authorises
+  these on the rules the UE created, re-checking any QoS asked for. Two
+  `RuleOperation` values carry a stray space in TS 29.512's OpenAPI: the
+  SMF sends them without it, and the PCF takes either.
 - [x] **P3** UpdateNotify enforced at the UPF before the answer: 204, or
   200 with a PartialSuccessReport (PCC_RULE_EVENT) and the rule reports.
   What the UE and gNB then refuse goes in an update (P2, M5).
