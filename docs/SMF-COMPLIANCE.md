@@ -227,7 +227,13 @@ Items that need the UPF too name the item in
   interest, which the AMF now reports) and releases the session with #46
   when it does; a user plane is not activated out of the area. The AMF
   does not yet send the UE its LADN Information (Registration Accept).
-- [ ] **F9b** Emergency PDU sessions (`INITIAL_EMERGENCY_REQUEST`).
+- [x] **F9b** Emergency PDU sessions (TS 23.501 §5.16.4): an
+  `INITIAL_EMERGENCY_REQUEST` (the AMF's for the UE's request type 3) goes
+  to the SMF's emergency DNN, without the subscription; the SMF registers
+  at the UDM with `emergencyServices` (not for an unauthenticated SUPI)
+  and does not subscribe to the subscription data; the emergency DNN
+  serves no other session (#27). Emergency registration at the AMF, and
+  the AMF choosing an SMF by Emergency Configuration Data, are not done.
 - [ ] **F10** Secondary authentication with a DN-AAA (PDU SESSION
   AUTHENTICATION, TS 23.502 §4.3.2.3).
 - [ ] **F11** EPS interworking (SMF+PGW-C) and I-SMF.

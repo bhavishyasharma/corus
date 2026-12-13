@@ -114,6 +114,9 @@ pub struct SmContext {
     /// service area, for a session to an LADN.
     #[serde(default)]
     pub ladn_subscription: Option<String>,
+    /// An emergency session (TS 23.501 §5.16.4): not by subscription.
+    #[serde(default)]
+    pub emergency: bool,
 }
 
 impl SmContext {

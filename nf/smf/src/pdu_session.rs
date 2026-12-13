@@ -120,6 +120,27 @@ async fn create(
     }
     // The slice the AMF chose; without one, the DNN's first.
     let requested_slice = serde_json::to_value(&data.s_nssai).ok().and_then(|v| snssai_from(&v));
+    // An emergency session: to the emergency DNN, whatever the UE asked
+    // for, and not by subscription (TS 23.501 §5.16.4).
+    let emergency = data
+        .request_type
+        .as_ref()
+        .is_some_and(|t| t.to_string() == "INITIAL_EMERGENCY_REQUEST");
+    let (dnn_name, requested_slice) = if emergency {
+        let Some(d) = smf.emergency_dnn(dnn_name.as_deref(), requested_slice) else {
+            tracing::warn!(%supi, "emergency session asked for, and no emergency DNN");
+            return Ok(create_error(
+                psi,
+                pti,
+                cause::SERVICE_OPTION_NOT_SUPPORTED,
+                "DNN_DENIED",
+            ));
+        };
+        tracing::info!(%supi, psi, dnn = %d.config.dnn, "emergency PDU session");
+        (Some(d.config.dnn.clone()), Some(d.s_nssai))
+    } else {
+        (dnn_name, requested_slice)
+    };
     // The DNN: the requested one, or the UE's default in the slice (the AMF
     // normally gives it, TS 23.502 §4.3.2.2.1 step 2).
     let dnn_name = match (dnn_name, requested_slice) {
@@ -154,6 +175,11 @@ async fn create(
         return Ok(create_error(psi, pti, gsm_cause, "DNN_DENIED"));
     };
     let s_nssai = dnn.s_nssai;
+    // The emergency DNN only for emergency sessions.
+    if dnn.config.emergency && !emergency {
+        tracing::warn!(%supi, dnn = %dnn.config.dnn, "the emergency DNN asked for in a session not for emergency");
+        return Ok(create_error(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED"));
+    }
     // An LADN only in its service area (TS 23.501 §5.6.5).
     if dnn.config.ladn && !in_ladn(data.presence_in_ladn.as_ref()) {
         tracing::warn!(%supi, dnn = %dnn.config.dnn, "the UE is out of the LADN area");
@@ -165,24 +191,28 @@ async fn create(
         ));
     }
     // The UE must be subscribed to the DNN in the slice (TS 23.502 §4.3.2.2.1).
-    let subscription = match smf.subscription(&supi, &s_nssai, &dnn.config).await {
-        Ok(Some(subscription)) => Some(subscription),
-        Ok(None) => {
-            tracing::warn!(%supi, dnn = %dnn.config.dnn, "DNN not subscribed");
-            return Ok(create_error(
-                psi,
-                pti,
-                cause::REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED,
-                "DNN_DENIED",
-            ));
-        }
-        Err(e) if dnn.config.local_subscription => {
-            tracing::warn!(%supi, error = %e, "no session subscription data; using the DNN's configuration");
-            None
-        }
-        Err(e) => {
-            tracing::warn!(%supi, error = %e, "no session subscription data; session rejected");
-            return Ok(create_error(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
+    let subscription = if emergency {
+        None
+    } else {
+        match smf.subscription(&supi, &s_nssai, &dnn.config).await {
+            Ok(Some(subscription)) => Some(subscription),
+            Ok(None) => {
+                tracing::warn!(%supi, dnn = %dnn.config.dnn, "DNN not subscribed");
+                return Ok(create_error(
+                    psi,
+                    pti,
+                    cause::REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED,
+                    "DNN_DENIED",
+                ));
+            }
+            Err(e) if dnn.config.local_subscription => {
+                tracing::warn!(%supi, error = %e, "no session subscription data; using the DNN's configuration");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(%supi, error = %e, "no session subscription data; session rejected");
+                return Ok(create_error(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
+            }
         }
     };
     // The PDU session type and SSC mode must be subscribed: an IPv4
@@ -308,6 +338,7 @@ async fn create(
         udm_registered: false,
         gpsi: data.gpsi.as_ref().map(|g| g.to_string()),
         ladn_subscription: None,
+        emergency,
     };
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut granted = None;
@@ -388,8 +419,8 @@ async fn create(
     smf.keep(&reference);
     smf.events.established(&(&context).into());
     tracing::info!(%supi, psi, ue = %ue_ipv4, upf_teid = established.upf_n3.1, "PDU session created");
-    // At the UDM (step 4).
-    {
+    // At the UDM (step 4); not for a UE whose SUPI is not authenticated.
+    if data.unauthenticated_supi != Some(true) {
         let (smf, reference, root) = (smf.clone(), reference.clone(), api_root(&headers, &uri));
         let plmn = json!({ "mcc": data.serving_network.mcc, "mnc": data.serving_network.mnc });
         tokio::spawn(async move { smf.join_udm(&reference, &root, plmn).await });
@@ -2182,6 +2213,7 @@ pub(crate) mod tests {
             udm_registered: false,
             gpsi: None,
             ladn_subscription: None,
+            emergency: false,
         }
     }
 

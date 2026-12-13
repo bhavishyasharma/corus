@@ -183,6 +183,9 @@ pub struct DnnConfig {
     /// Whether the DNN is a local area data network, served only in the
     /// service area the AMF holds for it (TS 23.501 §5.6.5).
     pub ladn: bool,
+    /// Whether the DNN is the emergency DNN, for emergency sessions only
+    /// (TS 23.501 §5.16.4).
+    pub emergency: bool,
     /// User plane integrity protection and ciphering (TS 33.501 §6.6.1),
     /// when the subscription does not say.
     pub up_integrity: crate::security::Protection,
@@ -203,6 +206,7 @@ impl Default for DnnConfig {
             ambr_downlink_kbps: 1_000_000,
             local_subscription: false,
             ladn: false,
+            emergency: false,
             up_integrity: crate::security::Protection::NotNeeded,
             up_confidentiality: crate::security::Protection::Preferred,
         }

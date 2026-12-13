@@ -57,6 +57,7 @@ pub enum Reached {
 
 /// Request types (TS 24.501 §9.11.3.47).
 const INITIAL_REQUEST: u8 = 1;
+const INITIAL_EMERGENCY_REQUEST: u8 = 3;
 
 impl Ue {
     /// UL NAS TRANSPORT (TS 24.501 §5.4.5.2): 5GSM to the SMF.
@@ -76,7 +77,7 @@ impl Ue {
         let existing = self.sessions.get(&psi).cloned();
         let request_type = ies.half(iei::REQUEST_TYPE);
         match existing {
-            Some(session) if request_type != Some(INITIAL_REQUEST) => {
+            Some(session) if !matches!(request_type, Some(INITIAL_REQUEST | INITIAL_EMERGENCY_REQUEST)) => {
                 self.update_sm_context(psi, &session, payload).await
             }
             _ => self.create_sm_context(psi, &ies, payload).await,
@@ -93,13 +94,22 @@ impl Ue {
             .get(iei::S_NSSAI)
             .and_then(|v| SNssai::decode(v).ok())
             .unwrap_or_else(|| amf.slices[0]);
+        // An emergency session: the SMF uses its emergency DNN.
+        let emergency = ies.half(iei::REQUEST_TYPE) == Some(INITIAL_EMERGENCY_REQUEST);
         // The UE's DNN, or the slice's default one (TS 23.502 §4.3.2.2.1).
-        let dnn = ies.get(iei::DNN).map(dnn_from_labels).or_else(|| {
-            self.subscription
-                .as_ref()
-                .and_then(|s| s.default_dnn(&s_nssai))
-                .map(str::to_string)
-        });
+        let dnn = ies
+            .get(iei::DNN)
+            .map(dnn_from_labels)
+            .filter(|_| !emergency)
+            .or_else(|| {
+                if emergency {
+                    return None;
+                }
+                self.subscription
+                    .as_ref()
+                    .and_then(|s| s.default_dnn(&s_nssai))
+                    .map(str::to_string)
+            });
         let smf = match amf.smf_api_root().await {
             Ok(root) => root,
             Err(e) => {
@@ -118,7 +128,7 @@ impl Ue {
                 "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
             },
             "servingNetwork": { "mcc": g.mcc, "mnc": g.mnc },
-            "requestType": "INITIAL_REQUEST",
+            "requestType": if emergency { "INITIAL_EMERGENCY_REQUEST" } else { "INITIAL_REQUEST" },
             "n1SmMsg": { "contentId": "n1SmMsg" },
             "anType": "3GPP_ACCESS",
             "ratType": "NR",

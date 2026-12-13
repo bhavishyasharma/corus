@@ -1709,10 +1709,13 @@ async fn establishment_answer_in(
     psi: u8,
     slice: SNssai,
 ) -> Result<Vec<u8>, u8> {
-    let nas = ue.protect(
-        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
-        &establishment_request_in(psi, slice),
-    );
+    establishment_answer_to(gnb, ue, amf_id, establishment_request_in(psi, slice)).await
+}
+
+/// The 5GSM answer to `request`: the accept's PDU address, or the reject
+/// cause.
+async fn establishment_answer_to(gnb: &mut Gnb, ue: &mut Ue, amf_id: u64, request: GmmMessage) -> Result<Vec<u8>, u8> {
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &request);
     gnb.uplink_nas(amf_id, RAN_ID, nas).await;
     let nas = match gnb.recv().await {
         NGAP_PDU::InitiatingMessage(InitiatingMessage {
@@ -3645,4 +3648,44 @@ async fn ladn_session_refused_out_of_the_area() {
     let reject = GsmMessage::decode(payload_container).unwrap();
     assert_eq!(reject.body, GsmBody::EstablishmentReject { cause: 46 });
     assert_eq!(core.smf.as_ref().unwrap().session_count(), 0);
+}
+
+/// An emergency session (TS 23.501 §5.16.4): the UE asks for one with no
+/// DNN, and gets the SMF's emergency DNN though it is not subscribed to it;
+/// the SMF registers at the UDM for emergency services and does not follow
+/// the subscription. The emergency DNN is not for other sessions (#27).
+#[tokio::test]
+async fn emergency_session() {
+    let core = Core::start_with_smf_config(|c| {
+        c.dnns.push(corus_smf::config::DnnConfig {
+            dnn: "sos".into(),
+            pool: "10.46.0.0/16".into(),
+            emergency: true,
+            ..Default::default()
+        });
+    })
+    .await;
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+
+    let mut sos = establishment_request(2);
+    sos.ies.set(iei::DNN, b"\x03sos".to_vec()).unwrap();
+    assert_eq!(establishment_answer_to(&mut gnb, &mut ue, amf_id, sos).await, Err(27));
+
+    let mut request = establishment_request(1);
+    request.ies.set(iei::REQUEST_TYPE, vec![3]).unwrap();
+    request.ies.remove(iei::DNN);
+    let address = establishment_answer_to(&mut gnb, &mut ue, amf_id, request)
+        .await
+        .unwrap();
+    assert_eq!(&address[1..3], &[10, 46], "an address of the emergency DNN");
+    assert_eq!(smf.session_count(), 1);
+    until_registered(&core, 1, true).await;
+    let registration = smf_registration(&core, 1).await.unwrap();
+    assert_eq!(registration["dnn"], "sos");
+    assert_eq!(registration["emergencyServices"], true);
+    assert_eq!(smf.sdm_subscription_count(), 0);
 }

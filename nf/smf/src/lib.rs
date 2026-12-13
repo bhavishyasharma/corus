@@ -101,6 +101,16 @@ impl Smf {
             .find(|d| d.config.dnn.eq_ignore_ascii_case(name) && d.s_nssai == *slice)
     }
 
+    /// The emergency DNN for a session: `name` in `slice` if that is one,
+    /// else the first in `slice`, else the first.
+    fn emergency_dnn(&self, name: Option<&str>, slice: Option<SNssai>) -> Option<&Dnn> {
+        let emergency = || self.dnns.iter().filter(|d| d.config.emergency);
+        emergency()
+            .find(|d| name.is_some_and(|n| d.config.dnn.eq_ignore_ascii_case(n)) && Some(d.s_nssai) == slice)
+            .or_else(|| emergency().find(|d| Some(d.s_nssai) == slice))
+            .or_else(|| emergency().next())
+    }
+
     /// Whether the DNN `name` is served in any slice.
     fn serves_dnn(&self, name: &str) -> bool {
         self.dnns.iter().any(|d| d.config.dnn.eq_ignore_ascii_case(name))

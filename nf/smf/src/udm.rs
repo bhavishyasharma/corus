@@ -43,7 +43,7 @@ impl Smf {
     /// the session goes on.
     pub(crate) async fn join_udm(self: &Arc<Self>, reference: &str, callback_root: &str, plmn: Value) {
         let Ok(c) = self.context(reference) else { return };
-        if c.subscribed.is_none() {
+        if c.subscribed.is_none() && !c.emergency {
             return;
         }
         let (supi, psi) = (&c.supi, c.pdu_session_id);
@@ -58,6 +58,10 @@ impl Smf {
                     "plmnId": plmn,
                     "registrationTime": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 });
+                let mut body = body;
+                if c.emergency {
+                    body["emergencyServices"] = json!(true);
+                }
                 match self.client.put::<_, Value>(&url, &body).await {
                     Ok(_) => {
                         tracing::info!(%supi, psi, "registered at the UDM");
@@ -67,6 +71,10 @@ impl Smf {
                 }
             }
             Err(e) => tracing::warn!(%supi, psi, error = %e, "no UDM to register at"),
+        }
+        // An emergency session's data is not the subscription's.
+        if c.emergency {
+            return;
         }
         let root = match self.udm_sdm_api_root().await {
             Ok(root) => root,
