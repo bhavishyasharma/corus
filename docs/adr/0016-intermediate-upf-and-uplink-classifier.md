@@ -1,0 +1,188 @@
+# ADR 0016: Intermediate UPFs and uplink classifiers in the SMF
+
+- Status: accepted
+- Date: 2026-12-13
+
+## Context
+
+TS 23.501 §5.6.4 lets one PDU session use more than one UPF:
+
+- An **intermediate UPF** (I-UPF) terminates N3 and sends everything to the
+  PDU session anchor (PSA) over N9. It is inserted when the UE is somewhere
+  the PSA cannot serve directly, for example after a handover out of the
+  PSA's service area. It is relocated or removed when the UE moves again.
+- An **uplink classifier** (UL CL) sends some of the session's uplink flows
+  to a second, local PSA and everything else to the first. This is local
+  breakout to an edge data network. The SMF inserts it when the PCF's
+  traffic control data asks for the traffic to go to a DNAI (`routeToLocs`,
+  TS 29.512 `TrafficControlData`; AF influence on traffic routing,
+  TS 23.501 §5.6.7). It removes it when no PCC rule needs that DNAI any
+  more. When the user plane path changes, the SMF reports UP_PATH_CH to
+  its subscribers (TS 29.508).
+- An **IPv6 branching point** does the same for a multi-homed IPv6
+  session by source prefix.
+
+The UPF already does its part (UPF F3, ADR 0004):
+
+- It re-encapsulates G-PDUs between N3 and N9 in XDP.
+- On a TEID whose default goes on to a remote PSA, its flow PDRs send their
+  packets out to N6 locally.
+- On a TEID whose default goes out locally, its flow PDRs send their
+  packets on to the remote PSA.
+- It allows one remote PSA per TEID.
+
+This is a UL CL with the local PSA in the same UPF. The UPF has no IPv6
+branching point.
+
+The SMF does none of this today:
+
+- A PDU session has one N4 session, on one UPF. That UPF is chosen at
+  establishment from those serving the DNN, the slice and the UE's
+  tracking area (F4).
+- A handover only moves the downlink to the new gNB, whatever the new
+  tracking area.
+- Traffic control data with `routeToLocs` is reported to the PCF as not
+  enforced.
+- UPFs have no DNAIs.
+
+## Decision
+
+### Session model
+
+A PDU session keeps its PSA as it has it now:
+
+- `SmContext.upf`, `upf_seid`, the UE's addresses and their pool.
+- The PSA's N4 session keeps its PDRs, QERs, URRs and FARs.
+- Charging and usage reporting stay on the PSA. It sees all the
+  session's traffic except what breaks out locally; see Usage below.
+
+A session may also have an **edge**: one more UPF in front of the PSA,
+with an N4 session of its own. The edge holds:
+
+- its UPF index, its local and remote SEIDs;
+- its N3 F-TEID, which the gNB uses instead of the PSA's;
+- its N9 F-TEID for the downlink from the PSA;
+- the PSA's N9 F-TEID for the uplink;
+- for a UL CL, the DNAI it breaks out to and the PCC rules routed there.
+
+There is at most one edge, so a session has at most two UPFs. The
+edge is an I-UPF when nothing breaks out locally, and a UL CL with a local
+PSA when something does. This is the UPF's model: one remote PSA per TEID,
+the local PSA in the classifier's UPF.
+
+Each N4 session is built with the PFCP rules TS 29.244 gives these roles:
+
+- On the edge:
+  - An uplink PDR on its N3 F-TEID (Source Interface Access), whose FAR
+    forwards to the PSA over N9: Destination Interface Core, Outer Header
+    Creation to the PSA's N9 F-TEID.
+  - For a UL CL, a flow PDR per locally routed PCC rule on the same TEID,
+    whose FAR forwards out to N6 (Destination Interface Core, Network
+    Instance of the DNN, no outer header).
+  - A downlink PDR on its N9 F-TEID (Source Interface Core), whose FAR
+    tunnels to the gNB.
+  - For a UL CL, a downlink PDR for the UE's address from N6, to the gNB
+    too.
+  - The QoS flows' QFIs are kept, so the edge needs the flows' QERs for
+    their QFIs, not their bit rates.
+- On the PSA:
+  - Its uplink PDRs match on a new F-TEID, its N9 one. Its downlink FARs
+    tunnel to the edge's N9 F-TEID, not to the gNB. Nothing else changes,
+    so the PSA cannot tell an I-UPF from a gNB.
+  - When the edge goes, the PSA gets its N3 F-TEID back, or a new one,
+    and its downlink FARs point at the gNB again.
+
+The N2 SM information always names the UPF the gNB talks to: the edge if
+there is one, else the PSA.
+
+### When an edge is inserted, relocated or removed
+
+1. **I-UPF for the UE's location.** A UPF's `tacs` are where it can serve
+   N3.
+   - At establishment: if no UPF serving the DNN and slice serves the UE's
+     tracking area, the PSA is chosen without regard to the tracking area,
+     and an I-UPF serving the tracking area and the slice is put in front
+     of it.
+   - At a handover (Xn path switch, N2 handover), the SMF compares the new
+     tracking area (`ueLocation`) with the gNB-side UPF's `tacs`:
+     - Still served: nothing changes.
+     - The PSA serves the new area: the edge is removed.
+     - Neither serves it: an I-UPF serving it is inserted or relocated to,
+       and the old edge's N4 session is deleted after the switch.
+   - If no UPF serves the new area, the handover goes on with the current
+     UPFs, as now.
+2. **UL CL for a DNAI.** A UPF gets `dnais`, the DNAIs it has local access
+   to (as `upfInfo`'s `dnaiList` per DNN, TS 29.510).
+   - A PCC rule whose traffic control data has `routeToLocs` with a DNAI
+     served by a UPF in the UE's tracking area makes that UPF the edge as a
+     UL CL. The rule's flows break out there.
+   - The rule's route profile or routing information
+     (`routeProfId`, `routeInfo`) is taken as for the PSA's N6 today: a
+     tunnel if `routeInfo` gives one, else the UPF's N6 routing.
+   - When no PCC rule asks for the DNAI any more, the edge becomes a plain
+     I-UPF if the location needs one, or goes.
+   - A `routeToLocs` DNAI that no suitable UPF serves is reported as not
+     enforced, as now.
+   - UP_PATH_CH (F8c) is reported to event subscribers when the DNAI
+     changes, with the source and target DNAI. Early and late
+     notification via the PCF (`afRoutReq`'s `upPathChgSub`) is left out.
+3. **A lost UPF.**
+   - A lost PSA releases its sessions, as now.
+   - A lost edge releases its sessions too: there is no other path to the
+     UE. It does not fall back to the PSA, which may not serve the
+     tracking area.
+
+### Usage, charging, QoS
+
+Usage is measured at the PSA, and locally broken-out traffic never reaches
+it. Until H5 (URRs per rating group) those flows are not charged. The
+edge's URR for them reports to the SMF, which adds it to the session's
+usage (URR 1 on both UPFs, summed). Session-AMBR and the flows' MBRs are
+enforced at the PSA for what passes it, and at the edge for what breaks
+out: the edge gets the session QER and the flow QERs of locally routed
+rules.
+
+### Keeping contexts (F13)
+
+The edge is part of the kept SM context. At restart:
+- the edge's SEIDs and TEIDs are claimed as the PSA's are;
+- the edge's UPF is asked to keep its PFCP session (Session Retention
+  Information).
+
+### What is left out
+
+- IPv6 multi-homing and the branching point (the UPF has none).
+- Several edges, an I-UPF in front of a UL CL, or a UL CL with a remote
+  local PSA.
+- SSC mode 3's change of PSA (F3).
+- I-SMF (F11).
+- The PCF's side: producing `routeToLocs` from AF requests
+  (Npcf_PolicyAuthorization `afRoutReq`, or traffic influence data in the
+  UDR via the NEF). The SMF's tests use a PCF that gives it.
+
+## Steps
+
+1. **Edge model and I-UPF at establishment.**
+   - `SmContext.edge`, PFCP rules for an I-UPF, and the PSA's N9 F-TEID.
+   - Selection when no PSA serves the tracking area.
+   - Release deletes both N4 sessions; restore claims both.
+   - A lost edge releases its sessions.
+2. **I-UPF at Xn handover.** Insert, relocate and remove on a path switch,
+   from `ueLocation`. The old edge's N4 session is deleted after the
+   switch.
+3. **I-UPF at N2 handover.** As step 2, with the target's tunnel set up at
+   the new edge in preparation. Indirect forwarding goes through the
+   source's gNB-side UPF.
+4. **UL CL for DNAIs.** UPF `dnais`; `routeToLocs` inserts, changes and
+   removes the classifier. Local flow PDRs, the downlink from N6, the
+   edge's URR in the session's usage. UP_PATH_CH events.
+
+## Consequences
+
+- Most of the work is the SMF's N4 bookkeeping. It is a pure function from
+  the session (PSA, edge, flows) to two sets of PFCP rules, so most of it
+  is tested without UPFs.
+- A UE's location now decides UPFs after establishment, so wrong `tacs`
+  show up as extra N9 hops rather than as failed sessions.
+- UPF configuration gets `dnais`. The NRM's `EP_N4` vendor data for each
+  UPF carries them, as it carries `tacs`.
