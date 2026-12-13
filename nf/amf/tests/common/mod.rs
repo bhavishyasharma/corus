@@ -1074,25 +1074,32 @@ impl FakeUpf {
     /// Report the last session's usage per URR: `(URR ID, uplink octets,
     /// downlink octets)`, with `trigger`.
     pub async fn report_urrs(&self, urrs: &[(u32, u64, u64)], trigger: u32) {
+        let urrs: Vec<_> = urrs.iter().map(|&(id, ul, dl)| (id, ul, dl, None, trigger)).collect();
+        self.report_measured(&urrs).await;
+    }
+
+    /// Report the last session's usage per URR, each with its own
+    /// trigger and, if given, its duration: `(URR ID, uplink octets,
+    /// downlink octets, seconds, trigger)`.
+    pub async fn report_measured(&self, urrs: &[(u32, u64, u64, Option<u64>, u32)]) {
         use corus_pfcp::types::{ie as t, message as m};
         use corus_pfcp::{Ie, Message, ies};
         let (smf, seid) = self.last_session.lock().unwrap().expect("a session");
-        let reports = urrs.iter().map(|&(id, uplink, downlink)| {
-            Ie::grouped(
-                t::USAGE_REPORT_80,
-                vec![
-                    ies::urr_id(id),
-                    ies::ur_seqn(0),
-                    ies::usage_report_trigger(trigger),
-                    ies::VolumeMeasurement {
-                        uplink_octets: uplink,
-                        downlink_octets: downlink,
-                        uplink_packets: 1,
-                        downlink_packets: 1,
-                    }
-                    .to_ie(),
-                ],
-            )
+        let reports = urrs.iter().map(|&(id, uplink, downlink, seconds, trigger)| {
+            let mut ies = vec![
+                ies::urr_id(id),
+                ies::ur_seqn(0),
+                ies::usage_report_trigger(trigger),
+                ies::VolumeMeasurement {
+                    uplink_octets: uplink,
+                    downlink_octets: downlink,
+                    uplink_packets: 1,
+                    downlink_packets: 1,
+                }
+                .to_ie(),
+            ];
+            ies.extend(seconds.map(|s| ies::uint(t::DURATION_MEASUREMENT, s, 4)));
+            Ie::grouped(t::USAGE_REPORT_80, ies)
         });
         let request = Message::new(
             m::SESSION_REPORT_REQUEST,

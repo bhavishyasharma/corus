@@ -167,8 +167,7 @@ Items that need the UPF too name the item in
   as VOLTH (re-armed after every report, as the UPF counts it from its
   last report), and reached, the SMF asks for more (QUOTA_THRESHOLD)
   while traffic goes on. Validity time: at its end the SMF reports the
-  usage so far and asks again (VALIDITY_TIME). Quota holding time waits
-  for the UPF (H6b).
+  usage so far and asks again (VALIDITY_TIME). Quota holding time: H6b.
 - [x] **H3** Failure handling configurable (`charging-failure-handling`:
   CONTINUE, TERMINATE, RETRY_AND_TERMINATE, TS 32.290) for the initial
   and later requests; a CHF that answers 403 refuses whatever it says.
@@ -185,8 +184,17 @@ Items that need the UPF too name the item in
 - [x] **H6** Charging-condition changes: a new Session-AMBR
   (SESSION_AMBR_CHANGE) or default QoS (QOS_CHANGE) closes the usage so
   far, taken from the UPF (Query URR) before the change.
-- [ ] **H6b** Time-based usage and quota holding time (DURAT, TIMTH,
-  TIMQU, QUHTI), and the QHT trigger. No longer blocked: UPF R4b is done.
+- [x] **H6b** Time-based usage and quota holding time (DURAT, TIMTH,
+  TIMQU, QUHTI), and the QHT trigger. Charging and monitoring URRs
+  measure duration. A grant of time (`grantedUnit.time`, with
+  `timeQuotaThreshold`) goes to the URR as Time Quota and Time Threshold;
+  the time used goes to the CHF (`time` in the used unit container) for
+  time-metered keys and time quotas. At the quota holding time the UPF
+  reports (QUHTI): the SMF reports QHT, gives the quota back and has the
+  UPF report the start of traffic (START), then asks for units. Usage
+  monitoring by time: `timeThreshold`, `nextTimeThreshold` and
+  `inactivityTime` go to the monitoring URR (TIMTH, Inactivity Detection
+  Time), and reports carry `timeUsage` and `nextTimeUsage`.
 
 ## P6: UDM and NRF
 

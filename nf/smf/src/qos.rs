@@ -58,56 +58,82 @@ pub struct PccRule {
     pub um: Option<String>,
 }
 
-/// A volume limit (TS 29.512 `UsageMonitoringData`): in total, uplink or
-/// downlink, in octets; reached when any is.
+/// A usage limit (TS 29.512 `UsageMonitoringData`): volume in total,
+/// uplink or downlink, in octets, and time, in seconds (H6b); reached
+/// when any is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct VolumeLimit {
+pub struct Limit {
     pub total: Option<u64>,
     pub uplink: Option<u64>,
     pub downlink: Option<u64>,
+    #[serde(default)]
+    pub time: Option<u64>,
 }
 
-impl VolumeLimit {
+impl Limit {
     pub fn is_empty(&self) -> bool {
-        self.total.is_none() && self.uplink.is_none() && self.downlink.is_none()
+        !self.has_volume() && self.time.is_none()
     }
 
-    /// Whether `uplink` and `downlink` octets reach it.
-    pub fn reached(&self, uplink: u64, downlink: u64) -> bool {
+    pub fn has_volume(&self) -> bool {
+        self.total.is_some() || self.uplink.is_some() || self.downlink.is_some()
+    }
+
+    /// Whether `uplink` and `downlink` octets, or `seconds`, reach it.
+    pub fn reached(&self, uplink: u64, downlink: u64, seconds: u64) -> bool {
         self.total.is_some_and(|t| uplink + downlink >= t)
             || self.uplink.is_some_and(|u| uplink >= u)
             || self.downlink.is_some_and(|d| downlink >= d)
+            || self.time.is_some_and(|t| seconds >= t)
     }
 }
 
 /// Usage monitoring data (TS 29.512 `UsageMonitoringData`, ADR 0017): its
-/// volume threshold; a monitoring time, after which the next threshold
-/// applies; and, for a session-level key, the PCC rules left out of it.
-/// Time thresholds wait for time-based measurement (H6b).
+/// volume and time threshold; a monitoring time, after which the next
+/// threshold applies; the inactivity time after which time is not counted
+/// (H6b); and, for a session-level key, the PCC rules left out of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UsageMonitoring {
-    pub threshold: VolumeLimit,
+    pub threshold: Limit,
     pub monitoring_time: Option<chrono::DateTime<chrono::Utc>>,
-    pub next: VolumeLimit,
+    pub next: Limit,
     pub excluded: Vec<String>,
+    #[serde(default)]
+    pub inactivity: Option<u64>,
+}
+
+impl UsageMonitoring {
+    /// Whether it is monitored by time.
+    pub fn timed(&self) -> bool {
+        self.threshold.time.is_some() || self.next.time.is_some()
+    }
 }
 
 fn usage_monitoring(v: &Value) -> UsageMonitoring {
-    let limit = |total: &str, uplink: &str, downlink: &str| VolumeLimit {
+    let limit = |total: &str, uplink: &str, downlink: &str, time: &str| Limit {
         total: v[total].as_u64(),
         uplink: v[uplink].as_u64(),
         downlink: v[downlink].as_u64(),
+        time: v[time].as_u64(),
     };
-    if v["timeThreshold"].is_u64() || v["inactivityTime"].is_u64() {
-        tracing::debug!("usage monitored by volume: time thresholds wait for H6b");
-    }
     UsageMonitoring {
-        threshold: limit("volumeThreshold", "volumeThresholdUplink", "volumeThresholdDownlink"),
+        threshold: limit(
+            "volumeThreshold",
+            "volumeThresholdUplink",
+            "volumeThresholdDownlink",
+            "timeThreshold",
+        ),
         monitoring_time: v["monitoringTime"]
             .as_str()
             .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
             .map(|t| t.with_timezone(&chrono::Utc)),
-        next: limit("nextVolThreshold", "nextVolThresholdUplink", "nextVolThresholdDownlink"),
+        next: limit(
+            "nextVolThreshold",
+            "nextVolThresholdUplink",
+            "nextVolThresholdDownlink",
+            "nextTimeThreshold",
+        ),
+        inactivity: v["inactivityTime"].as_u64().filter(|i| *i > 0),
         excluded: v["exUsagePccRuleIds"]
             .as_array()
             .into_iter()
@@ -162,6 +188,10 @@ pub struct ChargingData {
     pub key: ChargingKey,
     pub online: bool,
     pub offline: bool,
+    /// Charged by time (`meteringMethod` DURATION or DURATION_VOLUME):
+    /// its usage reports carry the time (H6b).
+    #[serde(default)]
+    pub time: bool,
 }
 
 /// The URR of the default rating group (URR 1 is the session's total).
@@ -179,8 +209,9 @@ fn charging_data(v: &Value) -> Result<ChargingData, String> {
     let service_id = (v["reportingLevel"] == "SER_ID_LEVEL" && !online)
         .then(|| v["serviceId"].as_u64().and_then(|s| u32::try_from(s).ok()))
         .flatten();
-    if let Some(m) = v["meteringMethod"].as_str().filter(|m| *m != "VOLUME") {
-        tracing::debug!(metering = m, "charged by volume: time-based metering waits for H6b");
+    let time = matches!(v["meteringMethod"].as_str(), Some("DURATION" | "DURATION_VOLUME"));
+    if v["meteringMethod"] == "EVENT" {
+        tracing::debug!("event metering is not supported; charged by volume");
     }
     Ok(ChargingData {
         key: ChargingKey {
@@ -189,6 +220,7 @@ fn charging_data(v: &Value) -> Result<ChargingData, String> {
         },
         online,
         offline: v["offline"].as_bool().unwrap_or(!online),
+        time,
     })
 }
 
@@ -1001,6 +1033,11 @@ impl SessionQos {
     /// Whether `key` is charged online.
     pub fn online(&self, key: &ChargingKey) -> bool {
         self.charging.values().any(|c| c.key == *key && c.online)
+    }
+
+    /// Whether `key` is charged by time.
+    pub fn time_metered(&self, key: &ChargingKey) -> bool {
+        self.charging.values().any(|c| c.key == *key && c.time)
     }
 
     /// The default rating group.

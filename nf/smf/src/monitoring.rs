@@ -1,13 +1,15 @@
 //! Usage monitoring (TS 29.512, ADR 0017): the PCF's usage monitoring
 //! data (`umDecs`) for the session (its session rule's `refUmData`) and for
 //! PCC rules (theirs). Each key has a monitoring URR on the PDRs it covers,
-//! with its volume threshold.
+//! with its volume and time threshold (time without traffic for the
+//! inactivity time not counted).
 //!
 //! The SMF counts each key's usage since its last report to the PCF, from
 //! the UPF's reports, queries and removals, at the anchor and at an uplink
 //! classifier. When a key's threshold is reached, the SMF reports to the
-//! PCF (US_RE, if the PCF armed it): `accuUsageReports` with the usage, the
-//! usage before and after the monitoring time if it passed. The key is then
+//! PCF (US_RE, if the PCF armed it): `accuUsageReports` with the usage (the
+//! volume, and the time for a key monitored by time), the usage before and
+//! after the monitoring time if it passed. The key is then
 //! disarmed until the PCF provides it again. The PCF may also ask for a
 //! report now (`lastReqUsageData`). A key that goes is reported with its
 //! last usage, and at the end of the session every key's last usage goes in
@@ -26,7 +28,7 @@ use corus_pfcp::ies::VolumeMeasurement;
 use serde_json::{Value, json};
 
 use crate::Smf;
-use crate::qos::{SessionQos, UsageMonitoring, VolumeLimit};
+use crate::qos::{Limit, SessionQos, UsageMonitoring};
 use crate::session::{self, SmContext, UrrUsage};
 
 /// A monitoring key's state.
@@ -39,6 +41,11 @@ pub struct Monitored {
     /// The usage before the monitoring time, once it passed.
     #[serde(default, with = "crate::kept::opt_volume")]
     pub before: Option<VolumeMeasurement>,
+    /// The time counted, in seconds, likewise (H6b).
+    #[serde(default)]
+    pub seconds: u64,
+    #[serde(default)]
+    pub before_seconds: Option<u64>,
     /// Whether its threshold is armed.
     pub armed: bool,
 }
@@ -46,9 +53,9 @@ pub struct Monitored {
 impl Monitored {
     /// The threshold in force: the next one once the monitoring time
     /// passed (if there is one); none if disarmed.
-    fn threshold(&self, m: &UsageMonitoring) -> VolumeLimit {
+    fn threshold(&self, m: &UsageMonitoring) -> Limit {
         match (self.armed, self.before) {
-            (false, _) => VolumeLimit::default(),
+            (false, _) => Limit::default(),
             (true, Some(_)) if !m.next.is_empty() => m.next,
             (true, _) => m.threshold,
         }
@@ -56,11 +63,26 @@ impl Monitored {
 
     fn reached(&self, m: &UsageMonitoring) -> bool {
         let t = self.threshold(m);
-        !t.is_empty() && t.reached(self.used.uplink_octets, self.used.downlink_octets)
+        !t.is_empty() && t.reached(self.used.uplink_octets, self.used.downlink_octets, self.seconds)
     }
 
-    /// Its `AccuUsageReport` (TS 29.512), and the count started again.
-    fn report(&mut self, key: &str) -> Value {
+    /// Count `measured` more.
+    fn count(&mut self, measured: &session::Measured) {
+        self.used = session::add(&self.used, &measured.volume);
+        self.seconds += measured.seconds.unwrap_or(0);
+    }
+
+    /// Keep what was counted apart, at the monitoring time.
+    fn split(&mut self) {
+        self.before = Some(self.used);
+        self.before_seconds = Some(self.seconds);
+        self.used = VolumeMeasurement::default();
+        self.seconds = 0;
+    }
+
+    /// Its `AccuUsageReport` (TS 29.512), with the time if `timed`, and the
+    /// count started again.
+    fn report(&mut self, key: &str, timed: bool) -> Value {
         let volume = |v: &VolumeMeasurement| (v.uplink_octets + v.downlink_octets, v.uplink_octets, v.downlink_octets);
         let mut r = json!({ "refUmIds": key });
         let (now, next) = match self.before.take() {
@@ -77,7 +99,18 @@ impl Monitored {
             r["nextVolUsageUplink"] = json!(ul);
             r["nextVolUsageDownlink"] = json!(dl);
         }
+        if timed {
+            match self.before_seconds.take() {
+                Some(before) => {
+                    r["timeUsage"] = json!(before);
+                    r["nextTimeUsage"] = json!(self.seconds);
+                }
+                None => r["timeUsage"] = json!(self.seconds),
+            }
+        }
+        self.before_seconds = None;
         self.used = VolumeMeasurement::default();
+        self.seconds = 0;
         r
     }
 }
@@ -91,7 +124,7 @@ pub(crate) fn add(c: &mut SmContext, usage: &[UrrUsage]) -> Vec<String> {
             continue;
         };
         let st = c.monitored.entry(key.clone()).or_default();
-        st.used = session::add(&st.used, v);
+        st.count(v);
         if let Some(m) = c.qos.monitoring(&key)
             && st.reached(m)
         {
@@ -109,7 +142,10 @@ pub fn final_reports(c: &SmContext, usage: &[UrrUsage]) -> Vec<Value> {
     add(&mut c, usage);
     let keys: Vec<String> = c.qos.monitoring_urrs().values().cloned().collect();
     keys.iter()
-        .map(|k| c.monitored.entry(k.clone()).or_default().report(k))
+        .map(|k| {
+            let timed = c.qos.monitoring(k).is_some_and(UsageMonitoring::timed);
+            c.monitored.entry(k.clone()).or_default().report(k, timed)
+        })
         .collect()
 }
 
@@ -152,14 +188,15 @@ impl Smf {
         let mut context = None;
         self.with_context(reference, |c| {
             for k in &keys {
-                reports.push(c.monitored.entry(k.clone()).or_default().report(k));
+                let timed = c.qos.monitoring(k).is_some_and(UsageMonitoring::timed);
+                reports.push(c.monitored.entry(k.clone()).or_default().report(k, timed));
             }
             context = Some(c.clone());
         });
         let Some(c) = context else { return };
         if disarm {
             for urr in keys.iter().filter_map(|k| c.qos.monitoring_urr(k)) {
-                if let Err(e) = session::set_monitoring(self.n4(c.upf), c.upf_seid, urr, VolumeLimit::default()).await {
+                if let Err(e) = session::set_monitoring(self.n4(c.upf), c.upf_seid, urr, Limit::default()).await {
                     tracing::warn!(supi = %c.supi, error = %e, "disarming a monitoring URR failed");
                 }
             }
@@ -209,13 +246,13 @@ impl Smf {
             self.with_context(reference, |c| {
                 for (id, v) in gone {
                     if let Some(k) = old.monitoring_urrs().get(id) {
-                        let st = c.monitored.entry(k.clone()).or_default();
-                        st.used = session::add(&st.used, v);
+                        c.monitored.entry(k.clone()).or_default().count(v);
                     }
                 }
                 for k in &went {
                     if let Some(mut st) = c.monitored.remove(k) {
-                        reports.push(st.report(k));
+                        let timed = old.monitoring(k).is_some_and(UsageMonitoring::timed);
+                        reports.push(st.report(k, timed));
                     }
                 }
             });
@@ -230,7 +267,7 @@ impl Smf {
             let (Some(urr), Some(m)) = (c.qos.monitoring_urr(k), c.qos.monitoring(k)) else {
                 continue;
             };
-            let mut threshold = VolumeLimit::default();
+            let mut threshold = Limit::default();
             self.with_context(reference, |c| {
                 let st = c.monitored.entry(k.clone()).or_default();
                 st.armed = true;
@@ -330,14 +367,13 @@ impl Smf {
                 Vec::new()
             }
         };
-        let mut threshold = VolumeLimit::default();
+        let mut threshold = Limit::default();
         self.with_context(reference, |c| {
             let st = c.monitored.entry(key.to_string()).or_default();
             for (_, v) in usage.iter().filter(|(id, _)| *id == urr) {
-                st.used = session::add(&st.used, v);
+                st.count(v);
             }
-            st.before = Some(st.used);
-            st.used = VolumeMeasurement::default();
+            st.split();
             threshold = st.threshold(m);
         });
         tracing::info!(supi = %c.supi, um = key, "monitoring time: the next threshold applies");
@@ -348,11 +384,15 @@ impl Smf {
 }
 
 /// Monitoring URRs whose threshold should be set at creation, from `qos`.
-pub fn thresholds(qos: &SessionQos, ids: &[u32]) -> Vec<(u32, VolumeLimit)> {
+pub fn thresholds(qos: &SessionQos, ids: &[u32]) -> Vec<session::MonitoringUrr> {
     ids.iter()
         .filter_map(|id| {
-            let key = qos.monitoring_urrs().get(id)?;
-            Some((*id, qos.monitoring(key).map(|m| m.threshold).unwrap_or_default()))
+            let m = qos.monitoring(qos.monitoring_urrs().get(id)?);
+            Some((
+                *id,
+                m.map(|m| m.threshold).unwrap_or_default(),
+                m.and_then(|m| m.inactivity),
+            ))
         })
         .collect()
 }

@@ -574,22 +574,20 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
             for (rg, g) in grants {
                 let Some(urr) = qos.quota_urr(rg) else { continue };
                 match g {
-                    crate::charging::Grant::Volume(v) => {
+                    crate::charging::Grant::Units(v) => {
                         granted.push((rg, v));
-                        quotas.insert(urr, (v.volume, v.threshold_at()));
-                        charging.quotas.insert(
-                            rg,
-                            crate::charging::Quota {
-                                granted: v,
-                                used: 0,
-                                threshold_reported: false,
-                                generation: 1,
-                            },
-                        );
+                        quotas.insert(urr, v.at_upf());
+                        charging.quotas.insert(rg, crate::charging::Quota::new(v, 1));
                     }
                     // Nothing for this rating group: its traffic stops.
                     crate::charging::Grant::Terminate => {
-                        quotas.insert(urr, (0, None));
+                        quotas.insert(
+                            urr,
+                            session::UrrQuota {
+                                volume: Some(0),
+                                ..Default::default()
+                            },
+                        );
                         charging.stopped.insert(rg);
                     }
                     crate::charging::Grant::Unlimited => {}
@@ -816,6 +814,9 @@ pub(crate) enum Charged {
     /// The validity time of a rating group's quota is over
     /// (VALIDITY_TIME).
     Validity(u32),
+    /// A quota's holding time passed with no traffic (QHT, H6b): the
+    /// quota goes back.
+    Holding,
     /// The CHF asked (FORCED_REAUTHORISATION).
     Reauthorization,
     /// A charging condition changed (as QOS_CHANGE): usage closed, no units
@@ -2648,15 +2649,26 @@ impl Smf {
 }
 
 /// Charging URRs' usage under their keys in `qos` (ADR 0017); URRs it no
-/// longer has are left out.
-fn used_of(qos: &SessionQos, charged: &[session::UrrUsage]) -> Vec<crate::charging::Used> {
+/// longer has are left out. Its time goes with keys charged by time, or
+/// whose rating group has a time quota in `charging` (H6b).
+fn used_of(
+    qos: &SessionQos,
+    charging: Option<&crate::charging::Charging>,
+    charged: &[session::UrrUsage],
+) -> Vec<crate::charging::Used> {
     let keys = qos.charging_urrs();
     charged
         .iter()
-        .filter_map(|(id, usage)| {
+        .filter_map(|(id, m)| {
+            let key = *keys.get(id)?;
+            let timed = qos.time_metered(&key)
+                || charging
+                    .and_then(|c| c.quotas.get(&key.rating_group))
+                    .is_some_and(|q| q.granted.time.is_some());
             Some(crate::charging::Used {
-                key: *keys.get(id)?,
-                usage: *usage,
+                key,
+                usage: m.volume,
+                seconds: timed.then(|| m.seconds.unwrap_or(0)),
             })
         })
         .collect()
@@ -2742,10 +2754,7 @@ impl Smf {
         if let Some(total) = total.filter(|u| u.uplink_octets + u.downlink_octets > 0) {
             self.add_usage(c.local_seid, &total);
         }
-        let charged: Vec<session::UrrUsage> = charged
-            .into_iter()
-            .filter(|(_, u)| u.uplink_octets + u.downlink_octets > 0)
-            .collect();
+        let charged: Vec<session::UrrUsage> = charged.into_iter().filter(|(_, u)| !u.is_empty()).collect();
         if c.charging.is_some() && !charged.is_empty() {
             let (smf, reference) = (self.clone(), reference.to_string());
             tokio::spawn(async move { smf.charge_usage(&reference, charged, Charged::Report).await });
@@ -2755,12 +2764,12 @@ impl Smf {
     /// Hold charging URRs' last usage (of URRs removed) for the next
     /// request to the CHF (ADR 0017), under their keys in `qos`.
     fn hold_charged(&self, reference: &str, qos: &SessionQos, charged: &[session::UrrUsage]) {
-        let used = used_of(qos, charged);
-        if used.is_empty() {
+        if charged.is_empty() {
             return;
         }
         self.with_context(reference, |c| {
             if let Some(ch) = c.charging.as_mut() {
+                let used = used_of(qos, Some(ch), charged);
                 ch.unreported.extend(used);
             }
         });
@@ -2863,7 +2872,7 @@ impl Smf {
         if let Some(charging) = &context.charging {
             // Per charging key (ADR 0017), with what was held.
             let mut used = charging.unreported.clone();
-            used.extend(used_of(&context.qos, &charged));
+            used.extend(used_of(&context.qos, Some(charging), &charged));
             self.close_charging(&context, charging, &used).await;
         }
         let total = match &last {
@@ -2940,8 +2949,36 @@ impl Smf {
                 .map(|(r, _)| r.clone())
         };
         let Some(reference) = reference else { return };
-        let why = if triggers & corus_pfcp::ies::report_trigger::VOLQU != 0 {
+        use corus_pfcp::ies::report_trigger as rt;
+        // Rating groups whose quota went back at its holding time and whose
+        // traffic started again: units asked for them (H6b).
+        let started: Vec<u32> = self.context(&reference).map_or_else(
+            |_| Vec::new(),
+            |c| {
+                let held = c.charging.map(|ch| ch.held).unwrap_or_default();
+                held.into_iter()
+                    .filter(|rg| {
+                        let urr = c.qos.quota_urr(*rg);
+                        usage
+                            .iter()
+                            .any(|(id, m)| Some(*id) == urr && m.triggers & rt::START != 0)
+                    })
+                    .collect()
+            },
+        );
+        if !started.is_empty() {
+            self.with_context(&reference, |c| {
+                if let Some(ch) = c.charging.as_mut() {
+                    ch.held.retain(|rg| !started.contains(rg));
+                }
+            });
+            let (smf, r) = (self.clone(), reference.clone());
+            tokio::spawn(async move { smf.ask_units(&r, started).await });
+        }
+        let why = if triggers & (rt::VOLQU | rt::TIMQU) != 0 {
             Charged::Exhausted
+        } else if triggers & rt::QUHTI != 0 {
+            Charged::Holding
         } else {
             Charged::Report
         };
@@ -2959,12 +2996,11 @@ impl Smf {
     /// report.
     async fn charge_usage(self: &Arc<Self>, reference: &str, usage: Vec<session::UrrUsage>, why: Charged) {
         use std::collections::BTreeSet;
-        let octets = |urr: u32| -> u64 {
+        let measured = |urr: u32| -> session::Measured {
             usage
                 .iter()
                 .filter(|(id, _)| *id == urr)
-                .map(|(_, u)| u.uplink_octets + u.downlink_octets)
-                .sum()
+                .fold(session::Measured::default(), |sum, (_, m)| sum.add(m))
         };
         let found = {
             let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
@@ -2972,20 +3008,24 @@ impl Smf {
                 let snapshot = c.clone();
                 let qos = c.qos.clone();
                 let charging = c.charging.as_mut()?;
-                // Each quota's traffic since its grant.
-                let (mut crossed, mut exhausted, mut reported) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+                // Each quota's traffic and time since its grant.
+                let (mut crossed, mut exhausted, mut reported, mut holding) =
+                    (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
                 for (rg, q) in charging.quotas.iter_mut() {
-                    let Some(n) = qos.quota_urr(*rg).map(octets).filter(|n| *n > 0) else {
+                    let Some(m) = qos.quota_urr(*rg).map(measured) else {
                         continue;
                     };
+                    if m.triggers & corus_pfcp::ies::report_trigger::QUHTI != 0 {
+                        holding.insert(*rg);
+                    }
+                    if m.is_empty() {
+                        continue;
+                    }
                     reported.insert(*rg);
-                    let ahead = q.to_threshold().is_some();
-                    q.used += n;
-                    if ahead && q.to_threshold().is_none() {
-                        q.threshold_reported = true;
+                    if q.count(m.octets(), m.seconds.unwrap_or(0)) {
                         crossed.insert(*rg);
                     }
-                    if q.used >= q.granted.volume {
+                    if q.exhausted() {
                         exhausted.insert(*rg);
                     }
                 }
@@ -2996,10 +3036,11 @@ impl Smf {
                     Charged::Exhausted => Some(exhausted),
                     Charged::Report if !crossed.is_empty() => Some(crossed.clone()),
                     Charged::Validity(rg) => Some(BTreeSet::from([rg])),
+                    Charged::Holding => Some(holding.clone()),
                     _ => None,
                 };
                 let mut used = std::mem::take(&mut charging.unreported);
-                used.extend(used_of(&qos, &usage));
+                used.extend(used_of(&qos, Some(charging), &usage));
                 if let Some(focus) = &focus {
                     let later;
                     (used, later) = used.into_iter().partition(|u| focus.contains(&u.key.rating_group));
@@ -3010,7 +3051,7 @@ impl Smf {
                         charging.stopped.clear();
                         qos.online_rating_groups().into_iter().collect()
                     }
-                    (Charged::Condition(_) | Charged::Report, None) => Vec::new(),
+                    (Charged::Condition(_) | Charged::Report, None) | (Charged::Holding, _) => Vec::new(),
                     (_, Some(focus)) => focus.difference(&charging.stopped).copied().collect(),
                     (_, None) => Vec::new(),
                 };
@@ -3028,16 +3069,18 @@ impl Smf {
                     ask,
                     !crossed.is_empty(),
                     reported,
+                    holding,
                 )))
             })
         };
-        let Some(Some((context, charging, quotas, used, ask, threshold_reached, reported))) = found else {
+        let Some(Some((context, charging, quotas, used, ask, threshold_reached, reported, holding))) = found else {
             return;
         };
         self.keep(reference);
         let trigger = match why {
             Charged::Exhausted => "QUOTA_EXHAUSTED",
             Charged::Validity(_) => "VALIDITY_TIME",
+            Charged::Holding => "QHT",
             Charged::Reauthorization => "FORCED_REAUTHORISATION",
             Charged::Condition(t) => t,
             Charged::Report if threshold_reached => "QUOTA_THRESHOLD",
@@ -3049,14 +3092,46 @@ impl Smf {
             if !reported.contains(rg) || grants.iter().any(|(g, _)| g == rg) {
                 continue;
             }
-            if let (Some(left), Some(urr)) = (q.to_threshold(), context.qos.quota_urr(*rg))
-                && let Err(e) = session::set_threshold(self.n4(context.upf), context.upf_seid, urr, left).await
+            let (volume, time) = (q.to_threshold(), q.to_time_threshold());
+            if let Some(urr) = context.qos.quota_urr(*rg)
+                && (volume.is_some() || time.is_some())
+                && let Err(e) = session::set_threshold(self.n4(context.upf), context.upf_seid, urr, volume, time).await
             {
                 tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
             }
         }
+        let regranted: Vec<u32> = grants.iter().map(|(rg, _)| *rg).collect();
         for (rg, g) in grants {
             self.granted(reference, &context, rg, g).await;
+        }
+        // Quotas given back at their holding time (unless the CHF granted
+        // anew anyway): none at the UPF, which reports when traffic starts
+        // again, and units are asked then.
+        if matches!(why, Charged::Holding) {
+            for rg in holding.into_iter().filter(|rg| !regranted.contains(rg)) {
+                let Some(urr) = context.qos.quota_urr(rg) else { continue };
+                let quota = session::UrrQuota {
+                    start: true,
+                    ..Default::default()
+                };
+                if let Err(e) = session::set_quota(
+                    self.n4(context.upf),
+                    context.upf_seid,
+                    urr,
+                    self.config.usage_report_period,
+                    &quota,
+                )
+                .await
+                {
+                    tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
+                }
+                self.with_context(reference, |c| {
+                    if let Some(ch) = c.charging.as_mut() {
+                        ch.quotas.remove(&rg);
+                        ch.held.insert(rg);
+                    }
+                });
+            }
         }
     }
 
@@ -3101,10 +3176,13 @@ impl Smf {
             tracing::info!(%supi, rating_group, "a grant for a rating group not in use; ignored");
             return;
         };
-        let (quota, threshold) = match g {
-            crate::charging::Grant::Volume(v) => (Some(v.volume), v.threshold_at()),
-            crate::charging::Grant::Unlimited => (None, None),
-            crate::charging::Grant::Terminate => (Some(0), None),
+        let quota = match g {
+            crate::charging::Grant::Units(v) => v.at_upf(),
+            crate::charging::Grant::Unlimited => session::UrrQuota::default(),
+            crate::charging::Grant::Terminate => session::UrrQuota {
+                volume: Some(0),
+                ..Default::default()
+            },
         };
         tracing::info!(%supi, psi, rating_group, grant = ?g, "from the CHF");
         if let Err(e) = session::set_quota(
@@ -3112,8 +3190,7 @@ impl Smf {
             context.upf_seid,
             urr,
             self.config.usage_report_period,
-            quota,
-            threshold,
+            &quota,
         )
         .await
         {
@@ -3123,17 +3200,10 @@ impl Smf {
         self.with_context(reference, |c| {
             let Some(ch) = c.charging.as_mut() else { return };
             match g {
-                crate::charging::Grant::Volume(v) => {
+                crate::charging::Grant::Units(v) => {
                     generation = ch.quotas.get(&rating_group).map_or(0, |q| q.generation) + 1;
-                    ch.quotas.insert(
-                        rating_group,
-                        crate::charging::Quota {
-                            granted: v,
-                            used: 0,
-                            threshold_reported: false,
-                            generation,
-                        },
-                    );
+                    ch.quotas
+                        .insert(rating_group, crate::charging::Quota::new(v, generation));
                     ch.stopped.remove(&rating_group);
                 }
                 crate::charging::Grant::Unlimited => {
@@ -3146,9 +3216,14 @@ impl Smf {
                 }
             }
         });
-        if let crate::charging::Grant::Volume(v) = g {
+        if let crate::charging::Grant::Units(v) = g {
             self.watch_validity(reference, rating_group, v, generation);
         }
+        self.with_context(reference, |c| {
+            if let Some(ch) = c.charging.as_mut() {
+                ch.held.remove(&rating_group);
+            }
+        });
     }
 
     /// The traffic since the UPF's last reports, now (Query URR): the

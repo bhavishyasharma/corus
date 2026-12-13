@@ -143,9 +143,12 @@ ADR 0016.
 - **A key removed** from the decision, or the session ending: the last
   usage of the key is reported. At the end of the session it goes in the
   SM policy delete request.
-- **Time thresholds** (`timeThreshold`, `inactivityTime`) need time-based
-  measurement: H6b. Until then they are ignored, and the key is monitored
-  by volume only.
+- **Time thresholds** (`timeThreshold`, `nextTimeThreshold`, H6b): the
+  monitoring URR measures duration too, with TIMTH and the Time
+  Threshold, and `inactivityTime` as its Inactivity Detection Time, so
+  that time without traffic is not counted. Reports of a key monitored by
+  time carry `timeUsage` (and `nextTimeUsage` after the monitoring
+  time).
 
 ## Steps
 
@@ -171,6 +174,12 @@ ADR 0016.
    - Monitoring URRs with volume thresholds.
    - US_RE reports to the PCF, monitoring time, and reports on request.
    - Removal, and the report at release.
+4. **Time (H6b).**
+   - Charging and monitoring URRs measure duration.
+   - Time quotas and thresholds, and the time used, per rating group.
+   - The quota holding time: QHT, the quota given back, START, and units
+     asked for again.
+   - Monitoring by time, with the inactivity time.
 
 ## Consequences
 
@@ -179,6 +188,5 @@ ADR 0016.
 - The CHF sees each service's usage, and can grant, limit and stop each
   service on its own.
 - The PCF can manage usage against a subscriber's allowance.
-- Time-based charging and monitoring still wait for H6b.
 - Rating groups at the classifier are measured there but not limited
   there.

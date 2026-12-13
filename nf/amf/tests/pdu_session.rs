@@ -5216,6 +5216,150 @@ async fn online_quota_per_rating_group() {
     .await;
 }
 
+/// A URR's 4-octet IE `ty`, if there.
+fn urr_uint(urr: &corus_pfcp::Ie, ty: u16) -> Option<u64> {
+    urr.child(ty).and_then(|v| corus_pfcp::ies::read_uint(v).ok())
+}
+
+/// Time-based charging (H6b): a grant of time, with a time threshold and
+/// a quota holding time, goes to the URR (Time Quota, Time Threshold,
+/// Quota Holding Time) and the URR measures duration; the time used goes
+/// to the CHF. At the holding time the quota goes back (QHT) and the UPF
+/// is asked to report when traffic starts again (START); then units are
+/// asked for again.
+#[tokio::test]
+async fn time_quota_and_quota_holding_time() {
+    use corus_pfcp::ies::report_trigger as rt;
+    use serde_json::json;
+    let chf = FakeChf::start(
+        Some(json!({ "multipleUnitInformation": [
+            { "ratingGroup": 1, "grantedUnit": { "time": 600, "totalVolume": 50_000 },
+              "timeQuotaThreshold": 60, "quotaHoldingTime": 30 },
+        ] })),
+        Some(json!({})),
+    )
+    .await;
+    let core = Core::start_with_fake_chf(&chf, None, FailureHandling::Continue).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let establishment = &upf.received(m::SESSION_ESTABLISHMENT_REQUEST)[0];
+    let urr = created_urr(establishment, 2).expect("the default rating group's URR");
+    assert_eq!(urr_uint(&urr, t::TIME_QUOTA), Some(600));
+    assert_eq!(
+        urr_uint(&urr, t::TIME_THRESHOLD),
+        Some(540),
+        "60 s before the quota's end"
+    );
+    assert_eq!(urr_uint(&urr, t::QUOTA_HOLDING_TIME), Some(30));
+    let triggers = urr_triggers(&urr);
+    for trigger in [rt::TIMQU, rt::TIMTH, rt::QUHTI, rt::VOLQU] {
+        assert_ne!(triggers & trigger, 0, "{trigger:#x}");
+    }
+    assert_eq!(triggers & rt::START, 0);
+    let method = urr.child(t::MEASUREMENT_METHOD).and_then(|m| m.octets()).unwrap()[0];
+    assert_ne!(
+        method & corus_pfcp::ies::MEASUREMENT_METHOD_DURAT,
+        0,
+        "duration measured"
+    );
+
+    // The time used goes to the CHF.
+    upf.report_measured(&[
+        (1, 1_000, 2_000, None, rt::PERIO),
+        (2, 1_000, 2_000, Some(100), rt::PERIO),
+    ])
+    .await;
+    let update = chf.update_for("TIME_LIMIT").await;
+    let container = &update["multipleUnitUsage"][0]["usedUnitContainer"][0];
+    assert_eq!(
+        (container["totalVolume"].as_u64(), container["time"].as_u64()),
+        (Some(3_000), Some(100))
+    );
+
+    // No traffic for the holding time: the quota goes back.
+    upf.report_measured(&[(1, 0, 0, None, rt::QUHTI), (2, 0, 0, Some(0), rt::QUHTI)])
+        .await;
+    let update = chf.update_for("QHT").await;
+    let units = update["multipleUnitUsage"].as_array().unwrap();
+    assert_eq!(units[0]["ratingGroup"], 1);
+    assert!(
+        units.iter().all(|u| u.get("requestedUnit").is_none()),
+        "nothing asked for"
+    );
+    until("URR 2 waits for traffic", || {
+        last_update_of(upf, 2).is_some_and(|u| urr_triggers(&u) & rt::START != 0)
+    })
+    .await;
+
+    // Traffic again: units asked for, and granted on URR 2.
+    chf.answer_updates(Some(json!({ "multipleUnitInformation": [
+        { "ratingGroup": 1, "grantedUnit": { "time": 300 } },
+    ] })));
+    upf.report_measured(&[(1, 100, 0, None, rt::START), (2, 100, 0, Some(1), rt::START)])
+        .await;
+    let asked = chf
+        .request_where(|op, b| {
+            op == "update"
+                && b["multipleUnitUsage"]
+                    .as_array()
+                    .is_some_and(|u| u.iter().any(|u| u.get("requestedUnit").is_some()))
+        })
+        .await;
+    assert_eq!(asked["multipleUnitUsage"][0]["ratingGroup"], 1);
+    until("the new time quota", || {
+        last_update_of(upf, 2).is_some_and(|u| urr_uint(&u, t::TIME_QUOTA) == Some(300))
+    })
+    .await;
+}
+
+/// Usage monitoring by time (H6b): the key's time threshold and
+/// inactivity time go to its URR (TIMTH, Time Threshold, Inactivity
+/// Detection Time); reached, the time used goes to the PCF.
+#[tokio::test]
+async fn usage_monitoring_by_time() {
+    use corus_pfcp::ies::report_trigger as rt;
+    use serde_json::json;
+    let mut decision = voice_decision();
+    decision["policyCtrlReqTriggers"] = json!(["US_RE"]);
+    decision["sessRules"]["s1"]["refUmData"] = json!("um-session");
+    decision["umDecs"] = json!({
+        "um-session": { "umId": "um-session", "timeThreshold": 3_600, "inactivityTime": 20 },
+    });
+    let pcf = FakePcf::start(decision).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let establishment = &upf.received(m::SESSION_ESTABLISHMENT_REQUEST)[0];
+    let urr = created_urr(establishment, 3).expect("the session's monitoring URR");
+    assert_eq!(urr_triggers(&urr), rt::TIMTH, "by time alone");
+    assert_eq!(urr_uint(&urr, t::TIME_THRESHOLD), Some(3_600));
+    assert_eq!(urr_uint(&urr, t::INACTIVITY_DETECTION_TIME), Some(20));
+    assert!(urr.child(t::VOLUME_THRESHOLD).is_none());
+
+    upf.report_measured(&[
+        (1, 1_000, 1_000, None, rt::TIMTH),
+        (3, 1_000, 1_000, Some(3_600), rt::TIMTH),
+    ])
+    .await;
+    let update = pcf.update_where(|u| u["repPolicyCtrlReqTriggers"][0] == "US_RE").await;
+    let report = &update["accuUsageReports"][0];
+    assert_eq!(report["refUmIds"], "um-session");
+    assert_eq!(
+        (report["timeUsage"].as_u64(), report["volUsage"].as_u64()),
+        (Some(3_600), Some(2_000))
+    );
+}
+
 /// The URR `id` of a PFCP message's Create URRs, if there.
 fn created_urr(message: &corus_pfcp::Message, id: u32) -> Option<corus_pfcp::Ie> {
     message

@@ -239,17 +239,15 @@ async fn usage_is_reported() {
         uplink_packets: 10,
         downlink_packets: 20,
     };
-    assert_eq!(
-        report,
-        // URR 1 (the total) and URR 2 (the default rating group's, ADR
-        // 0017) measure the same traffic.
-        Some(Report::Usage(
-            0x3001,
-            Some(expected),
-            vec![(2, expected)],
-            ies::report_trigger::PERIO
-        ))
-    );
+    // URR 1 (the total) and URR 2 (the default rating group's, ADR 0017)
+    // measure the same traffic; URR 2 its duration too (H6b).
+    let Some(Report::Usage(0x3001, Some(total), charged, triggers)) = report else {
+        panic!("expected a usage report, got {report:?}")
+    };
+    assert_eq!(total, expected);
+    assert_eq!(triggers, ies::report_trigger::PERIO);
+    assert_eq!(charged.len(), 1);
+    assert_eq!((charged[0].0, charged[0].1.volume), (2, expected));
 
     // The final report: only what came after the periodic one.
     set(Usage {
@@ -461,7 +459,14 @@ async fn volume_quota_is_enforced() {
     let mut reports = n4.take_reports().unwrap();
     let rules = session::Rules {
         // On URR 2, the default rating group's (ADR 0017).
-        quotas: [(2, (10_000, None))].into(),
+        quotas: [(
+            2,
+            session::UrrQuota {
+                volume: Some(10_000),
+                ..Default::default()
+            },
+        )]
+        .into(),
         ..Default::default()
     };
     let established = session::establish(&n4, 0x6001, Some(UE), "internet", rules)
@@ -516,7 +521,10 @@ async fn volume_quota_is_enforced() {
     };
     let (_, usage) = charged.iter().find(|(id, _)| *id == 2).expect("URR 2's usage");
     assert_ne!(triggers & ies::report_trigger::VOLQU, 0, "a quota report");
-    assert_eq!((usage.uplink_octets, usage.downlink_octets), (4_000, 7_000));
+    assert_eq!(
+        (usage.volume.uplink_octets, usage.volume.downlink_octets),
+        (4_000, 7_000)
+    );
     assert!(!forwarding(), "traffic dropped once the quota is used up");
     assert_eq!(
         memory.downlink.lock().unwrap()[&be_key(UE.octets())].action,
@@ -524,7 +532,11 @@ async fn volume_quota_is_enforced() {
     );
 
     // A new quota: forwarding again, counted from now.
-    session::set_quota(&n4, established.upf_seid, 2, 0, Some(5_000), None)
+    let quota = session::UrrQuota {
+        volume: Some(5_000),
+        ..Default::default()
+    };
+    session::set_quota(&n4, established.upf_seid, 2, 0, &quota)
         .await
         .unwrap();
     assert!(forwarding());

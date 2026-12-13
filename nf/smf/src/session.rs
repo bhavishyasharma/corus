@@ -603,7 +603,7 @@ pub async fn set_breakout(
     let mut create: Vec<Ie> = urrs
         .iter()
         .filter(|u| !old.urrs.contains(u))
-        .map(|u| charging_urr(*u, new.usage_period, None, None))
+        .map(|u| charging_urr(*u, new.usage_period, &UrrQuota::default()))
         .collect();
     let mut pdrs = Vec::new();
     let n6_urrs = || {
@@ -947,7 +947,7 @@ pub struct Rules {
     /// both directions, and a threshold, a report when this much more
     /// traffic has passed (since the last report), so that the CHF is
     /// asked for more before the quota is used up.
-    pub quotas: std::collections::BTreeMap<u32, (u64, Option<u64>)>,
+    pub quotas: std::collections::BTreeMap<u32, UrrQuota>,
     /// The UE's IPv6 /64 prefix (its first address), for an IPv4v6
     /// session (ADR 0007).
     pub ue_ipv6: Option<std::net::Ipv6Addr>,
@@ -1130,19 +1130,20 @@ pub async fn establish(
     // The charging URRs: the default rating group's, and one per other
     // key of the PCC rules, with their quotas; and the monitoring URRs,
     // with their thresholds.
-    let charging_urrs: Vec<Ie> =
-        rules
-            .qos
-            .charging_urrs()
-            .keys()
-            .map(|id| {
-                let quota = rules.quotas.get(id);
-                charging_urr(*id, usage_period, quota.map(|q| q.0), quota.and_then(|q| q.1))
-            })
-            .chain(rules.qos.monitoring_urrs().iter().map(|(id, key)| {
-                monitoring_urr(*id, rules.qos.monitoring(key).map(|m| m.threshold).unwrap_or_default())
-            }))
-            .collect();
+    let charging_urrs: Vec<Ie> = rules
+        .qos
+        .charging_urrs()
+        .keys()
+        .map(|id| charging_urr(*id, usage_period, &rules.quotas.get(id).copied().unwrap_or_default()))
+        .chain(rules.qos.monitoring_urrs().iter().map(|(id, key)| {
+            let m = rules.qos.monitoring(key);
+            monitoring_urr(
+                *id,
+                m.map(|m| m.threshold).unwrap_or_default(),
+                m.and_then(|m| m.inactivity),
+            )
+        }))
+        .collect();
     let uplink_far = Ie::grouped(
         t::CREATE_FAR,
         vec![
@@ -1875,28 +1876,30 @@ fn volume_threshold(octets: u64) -> Ie {
 }
 
 /// A new quota for charging URR `urr` (PFCP Session Modification, Update
-/// URR), with its threshold, or none: the UPF forwards again if the last
+/// URR), with its thresholds, or none: the UPF forwards again if the last
 /// one was used up.
-pub async fn set_quota(
-    n4: &N4,
-    upf_seid: u64,
-    urr: u32,
-    period: u32,
-    quota: Option<u64>,
-    threshold: Option<u64>,
-) -> Result<(), N4Error> {
+pub async fn set_quota(n4: &N4, upf_seid: u64, urr: u32, period: u32, quota: &UrrQuota) -> Result<(), N4Error> {
     let mut urr = vec![ies::urr_id(urr)];
-    urr.extend(quota_ies(period, quota, threshold, true, 0));
+    urr.extend(charging_ies(period, quota, true));
     let update = Ie::grouped(t::UPDATE_URR, urr);
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
         .await
         .map(drop)
 }
 
-/// Charging URR `urr`'s volume threshold again: the UPF counts it from
-/// its last report.
-pub async fn set_threshold(n4: &N4, upf_seid: u64, urr: u32, threshold: u64) -> Result<(), N4Error> {
-    let update = Ie::grouped(t::UPDATE_URR, vec![ies::urr_id(urr), volume_threshold(threshold)]);
+/// Charging URR `urr`'s volume and time thresholds again (those given):
+/// the UPF counts them from its last report.
+pub async fn set_threshold(
+    n4: &N4,
+    upf_seid: u64,
+    urr: u32,
+    volume: Option<u64>,
+    time: Option<u64>,
+) -> Result<(), N4Error> {
+    let mut ies = vec![ies::urr_id(urr)];
+    ies.extend(volume.map(volume_threshold));
+    ies.extend(time.map(|t| ies::uint(t::TIME_THRESHOLD, t.min(u64::from(u32::MAX)), 4)));
+    let update = Ie::grouped(t::UPDATE_URR, ies);
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
         .await
         .map(drop)
@@ -2019,7 +2022,47 @@ pub async fn delete_all(n4: &N4, upf_seid: u64) -> Result<(Option<VolumeMeasurem
 }
 
 /// A URR's usage: its ID and Volume Measurement.
-pub type UrrUsage = (u32, VolumeMeasurement);
+pub type UrrUsage = (u32, Measured);
+
+/// What a Usage Report says of its URR: the volume, the duration (if
+/// measured, in seconds), and its triggers (H6b).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Measured {
+    pub volume: VolumeMeasurement,
+    pub seconds: Option<u64>,
+    pub triggers: u32,
+}
+
+impl Measured {
+    pub fn octets(&self) -> u64 {
+        self.volume.uplink_octets + self.volume.downlink_octets
+    }
+
+    /// Whether it measured anything.
+    pub fn is_empty(&self) -> bool {
+        self.octets() == 0 && self.seconds.unwrap_or(0) == 0
+    }
+
+    pub fn add(&self, other: &Measured) -> Measured {
+        Measured {
+            volume: add(&self.volume, &other.volume),
+            seconds: match (self.seconds, other.seconds) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            },
+            triggers: self.triggers | other.triggers,
+        }
+    }
+}
+
+impl From<VolumeMeasurement> for Measured {
+    fn from(volume: VolumeMeasurement) -> Self {
+        Measured {
+            volume,
+            ..Default::default()
+        }
+    }
+}
 
 /// The URR of a Usage Report (1 if it names none).
 fn report_urr(report: &Ie) -> u32 {
@@ -2048,64 +2091,147 @@ pub fn by_urr(message: &Message, ie_type: u16) -> Vec<UrrUsage> {
     message
         .all(ie_type)
         .filter(|r| report_urr(r) != 1)
-        .filter_map(|r| {
-            let v = VolumeMeasurement::from_ie(r.child(t::VOLUME_MEASUREMENT)?).ok()?;
-            Some((report_urr(r), v))
+        .map(|r| {
+            let measured = Measured {
+                volume: r
+                    .child(t::VOLUME_MEASUREMENT)
+                    .and_then(|v| VolumeMeasurement::from_ie(v).ok())
+                    .unwrap_or_default(),
+                seconds: r.child(t::DURATION_MEASUREMENT).and_then(|d| ies::read_uint(d).ok()),
+                triggers: r
+                    .child(t::USAGE_REPORT_TRIGGER)
+                    .and_then(|t| ies::read_triggers(t).ok())
+                    .unwrap_or(0),
+            };
+            (report_urr(r), measured)
         })
         .collect()
 }
 
-/// A charging URR (ADR 0017): volume, reported periodically, with a quota
-/// and threshold if given.
-fn charging_urr(id: u32, period: u32, quota: Option<u64>, threshold: Option<u64>) -> Ie {
-    let mut urr = vec![ies::urr_id(id), ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM)];
-    urr.extend(quota_ies(period, quota, threshold, false, 0));
+/// A charging URR's quota from the CHF (ADR 0017, H6b): volume and time,
+/// each with a threshold (a report when this much more has passed since
+/// the last report); a quota holding time (a report after this long
+/// without traffic); and whether to report the start of traffic (for a
+/// rating group whose quota was given back).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UrrQuota {
+    pub volume: Option<u64>,
+    pub volume_threshold: Option<u64>,
+    pub time: Option<u64>,
+    pub time_threshold: Option<u64>,
+    pub holding: Option<u64>,
+    pub start: bool,
+}
+
+/// A charging URR's Reporting Triggers and quota IEs. With `replace`, a
+/// quota not given is one too large to reach, so that traffic stopped on
+/// an earlier one passes again.
+fn charging_ies(period: u32, q: &UrrQuota, replace: bool) -> Vec<Ie> {
+    use ies::report_trigger as rt;
+    let mut triggers = 0;
+    for (on, bit) in [
+        (period > 0, rt::PERIO),
+        (q.volume.is_some(), rt::VOLQU),
+        (q.volume_threshold.is_some(), rt::VOLTH),
+        (q.time.is_some(), rt::TIMQU),
+        (q.time_threshold.is_some(), rt::TIMTH),
+        (q.holding.is_some(), rt::QUHTI),
+        (q.start, rt::START),
+    ] {
+        if on {
+            triggers |= bit;
+        }
+    }
+    let mut out = vec![ies::reporting_triggers(triggers)];
+    if let Some(v) = q.volume.or(replace.then_some(u64::MAX)) {
+        out.push(ies::volume_quota(v));
+    }
+    if let Some(v) = q.volume_threshold {
+        out.push(volume_threshold(v));
+    }
+    if let Some(t) = q.time.or(replace.then_some(u64::from(u32::MAX))) {
+        out.push(ies::uint(t::TIME_QUOTA, t.min(u64::from(u32::MAX)), 4));
+    }
+    if let Some(t) = q.time_threshold {
+        out.push(ies::uint(t::TIME_THRESHOLD, t.min(u64::from(u32::MAX)), 4));
+    }
+    if let Some(h) = q.holding {
+        out.push(ies::uint(t::QUOTA_HOLDING_TIME, h.min(u64::from(u32::MAX)), 4));
+    }
+    out
+}
+
+/// A charging URR (ADR 0017): volume and duration (H6b), reported
+/// periodically, with its quota if given.
+fn charging_urr(id: u32, period: u32, quota: &UrrQuota) -> Ie {
+    let mut urr = vec![
+        ies::urr_id(id),
+        ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM | ies::MEASUREMENT_METHOD_DURAT),
+    ];
+    urr.extend(charging_ies(period, quota, false));
     if period > 0 {
         urr.push(ies::measurement_period(period));
     }
     Ie::grouped(t::CREATE_URR, urr)
 }
 
-/// A monitoring URR (ADR 0017): volume, reported when `threshold` is
-/// reached (if it has one), and when queried or removed; not
-/// periodically, so that the UPF counts the threshold from the last
-/// report to the PCF.
-fn monitoring_urr(id: u32, threshold: qos::VolumeLimit) -> Ie {
-    let mut urr = vec![ies::urr_id(id), ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM)];
+/// A monitoring URR (ADR 0017): volume and duration (H6b), reported when
+/// `threshold` is reached (if it has one), and when queried or removed;
+/// not periodically, so that the UPF counts the threshold from the last
+/// report to the PCF. With `inactivity`, time without traffic for that
+/// many seconds is not counted.
+fn monitoring_urr(id: u32, threshold: qos::Limit, inactivity: Option<u64>) -> Ie {
+    let mut urr = vec![
+        ies::urr_id(id),
+        ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM | ies::MEASUREMENT_METHOD_DURAT),
+    ];
     urr.extend(monitoring_ies(threshold));
+    urr.extend(inactivity.map(|i| ies::uint(t::INACTIVITY_DETECTION_TIME, i.min(u64::from(u32::MAX)), 4)));
     Ie::grouped(t::CREATE_URR, urr)
 }
 
-/// A monitoring URR's Reporting Triggers and Volume Threshold: VOLTH and
-/// the threshold, or none if it is empty (disarmed).
-fn monitoring_ies(threshold: qos::VolumeLimit) -> Vec<Ie> {
-    if threshold.is_empty() {
-        return vec![ies::reporting_triggers(0)];
+/// A monitoring URR's Reporting Triggers and thresholds: VOLTH and the
+/// Volume Threshold, TIMTH and the Time Threshold, as it has them; none if
+/// it is empty (disarmed).
+fn monitoring_ies(threshold: qos::Limit) -> Vec<Ie> {
+    use ies::report_trigger as rt;
+    let mut triggers = 0;
+    let mut out = Vec::new();
+    if threshold.has_volume() {
+        triggers |= rt::VOLTH;
+        out.push(
+            ies::Volume {
+                total: threshold.total,
+                uplink: threshold.uplink,
+                downlink: threshold.downlink,
+            }
+            .to_ie(t::VOLUME_THRESHOLD),
+        );
     }
-    vec![
-        ies::reporting_triggers(ies::report_trigger::VOLTH),
-        ies::Volume {
-            total: threshold.total,
-            uplink: threshold.uplink,
-            downlink: threshold.downlink,
-        }
-        .to_ie(t::VOLUME_THRESHOLD),
-    ]
+    if let Some(time) = threshold.time {
+        triggers |= rt::TIMTH;
+        out.push(ies::uint(t::TIME_THRESHOLD, time.min(u64::from(u32::MAX)), 4));
+    }
+    out.insert(0, ies::reporting_triggers(triggers));
+    out
 }
 
+/// A monitoring URR to create: its ID, threshold and inactivity time.
+pub type MonitoringUrr = (u32, qos::Limit, Option<u64>);
+
 /// Create monitoring URRs (before PDRs name them), with their thresholds.
-pub async fn create_monitoring_urrs(n4: &N4, upf_seid: u64, urrs: &[(u32, qos::VolumeLimit)]) -> Result<(), N4Error> {
+pub async fn create_monitoring_urrs(n4: &N4, upf_seid: u64, urrs: &[MonitoringUrr]) -> Result<(), N4Error> {
     if urrs.is_empty() {
         return Ok(());
     }
-    let create = urrs.iter().map(|(id, t)| monitoring_urr(*id, *t)).collect();
+    let create = urrs.iter().map(|(id, t, i)| monitoring_urr(*id, *t, *i)).collect();
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), create)
         .await
         .map(drop)
 }
 
 /// A monitoring URR's threshold, again or anew; an empty one disarms it.
-pub async fn set_monitoring(n4: &N4, upf_seid: u64, urr: u32, threshold: qos::VolumeLimit) -> Result<(), N4Error> {
+pub async fn set_monitoring(n4: &N4, upf_seid: u64, urr: u32, threshold: qos::Limit) -> Result<(), N4Error> {
     let mut update = vec![ies::urr_id(urr)];
     update.extend(monitoring_ies(threshold));
     n4.request(
@@ -2141,7 +2267,10 @@ pub async fn create_charging_urrs(n4: &N4, upf_seid: u64, ids: &[u32], period: u
     if ids.is_empty() {
         return Ok(());
     }
-    let create = ids.iter().map(|id| charging_urr(*id, period, None, None)).collect();
+    let create = ids
+        .iter()
+        .map(|id| charging_urr(*id, period, &UrrQuota::default()))
+        .collect();
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), create)
         .await
         .map(drop)
