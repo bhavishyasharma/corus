@@ -802,3 +802,122 @@ async fn ladn_session_released_out_of_the_area() {
         GsmBody::ReleaseCommand { cause: 46 }
     );
 }
+
+/// PATH SWITCH REQUEST from `gnb` for session 1, its downlink tunnel
+/// `(n3, teid)`, the UE in tracking area `tac`; returns the uplink TEID in
+/// the acknowledge's transfer.
+async fn path_switch_in(gnb: &mut Gnb, amf_id: u64, ran_id: u32, (n3, teid): (Ipv4Addr, u32), tac: u32) -> u32 {
+    use PathSwitchRequestProtocolIEs_EntryValue as V;
+    let transfer = PathSwitchRequestTransfer {
+        dl_ngu_up_tnl_information: gtp_tunnel(n3, teid),
+        dl_ngu_tnl_information_reused: None,
+        user_plane_security_information: None,
+        qos_flow_accepted_list: QosFlowAcceptedList(vec![QosFlowAcceptedItem {
+            qos_flow_identifier: QosFlowIdentifier(1),
+            ie_extensions: None,
+        }]),
+        ie_extensions: None,
+    };
+    let item = PDUSessionResourceToBeSwitchedDLItem {
+        pdu_session_id: PDUSessionID(1),
+        path_switch_request_transfer: PDUSessionResourceToBeSwitchedDLItemPathSwitchRequestTransfer(
+            encode_value(&transfer).unwrap(),
+        ),
+        ie_extensions: None,
+    };
+    let ies = ies!(PathSwitchRequestProtocolIEs, PathSwitchRequestProtocolIEs_Entry, V;
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_id))),
+        (ID_SOURCE_AMF_UE_NGAP_ID, REJECT, Id_SourceAMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_USER_LOCATION_INFORMATION, IGNORE, Id_UserLocationInformation(uli_at(tac))),
+        (ID_UE_SECURITY_CAPABILITIES, IGNORE, Id_UESecurityCapabilities(security_capabilities())),
+        (ID_PDU_SESSION_RESOURCE_TO_BE_SWITCHED_DL_LIST, IGNORE, Id_PDUSessionResourceToBeSwitchedDLList(PDUSessionResourceToBeSwitchedDLList(vec![item]))),
+    );
+    gnb.send(initiating(
+        ID_PATH_SWITCH_REQUEST,
+        InitiatingMessageValue::Id_PathSwitchRequest(PathSwitchRequest { protocol_i_es: ies }),
+    ))
+    .await;
+    let NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        value: SuccessfulOutcomeValue::Id_PathSwitchRequest(ack),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a path switch request acknowledge")
+    };
+    use PathSwitchRequestAcknowledgeProtocolIEs_EntryValue as A;
+    let switched = find_ie!(ack.protocol_i_es, A::Id_PDUSessionResourceSwitchedList).unwrap();
+    let transfer: PathSwitchRequestAcknowledgeTransfer =
+        decode_value(&switched.0[0].path_switch_request_acknowledge_transfer.0).unwrap();
+    let Some(UPTransportLayerInformation::GTPTunnel(tunnel)) = transfer.ul_ngu_up_tnl_information else {
+        panic!("no uplink tunnel in the acknowledge")
+    };
+    u32::from_be_bytes(tunnel.gtp_teid.0.try_into().unwrap())
+}
+
+/// The F-TEID a UPF chose for PDR `pdr` of the session it established
+/// `nth`.
+fn chosen_teid(upf: &FakeUpf, nth: usize, pdr: u16) -> u32 {
+    let response = &upf.responses(m::SESSION_ESTABLISHMENT_RESPONSE)[nth];
+    let created = response
+        .all(t::CREATED_PDR)
+        .find(|p| p.child(t::PDR_ID) == Some(&corus_pfcp::ies::pdr_id(pdr)))
+        .unwrap();
+    match corus_pfcp::ies::FTeid::from_ie(created.child(t::F_TEID).unwrap()).unwrap() {
+        corus_pfcp::ies::FTeid::Assigned { teid, .. } => teid,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Xn handovers across UPF service areas (ADR 0016): into a tracking area
+/// the anchor does not serve, an intermediate UPF is inserted there (its
+/// downlink to the target, the anchor's to it, with an End Marker down the
+/// old path, and the gNB's uplink to it); back into the anchor's area, it
+/// is removed (the anchor's downlink and uplink to the gNB again), its
+/// PFCP session deleted a little later.
+#[tokio::test]
+async fn xn_handover_inserts_and_removes_an_intermediate_upf() {
+    let edge = FakeUpf::start().await;
+    let a2 = edge.addr;
+    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        c.upfs[0].tacs = vec!["000001".into()];
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a2,
+            dnns: vec!["edge-only".into()],
+            tacs: vec!["000002".into()],
+            ..Default::default()
+        });
+    }))
+    .await;
+    let Setup {
+        core,
+        mut source,
+        mut target,
+        ue: _ue,
+        amf_id,
+        ..
+    } = connected_with_session_on(core).await;
+    let anchor = core.upf.as_ref().unwrap();
+    assert!(edge.received(m::SESSION_ESTABLISHMENT_REQUEST).is_empty());
+
+    // Into tracking area 2: an intermediate UPF.
+    let uplink = path_switch_in(&mut target, amf_id, TARGET_RAN_ID, (TARGET_N3, TARGET_TEID), 2).await;
+    assert_eq!(edge.received(m::SESSION_ESTABLISHMENT_REQUEST).len(), 1);
+    assert_eq!(
+        uplink,
+        chosen_teid(&edge, 0, 1),
+        "the gNB's uplink to the intermediate UPF"
+    );
+    assert_eq!(downlink_teid(&edge), Some(TARGET_TEID));
+    assert_eq!(downlink_teid(anchor), Some(chosen_teid(&edge, 0, 2)));
+    assert!(end_marker_requested(anchor), "End Marker down the old path");
+
+    // Back into tracking area 1: no intermediate UPF.
+    let uplink = path_switch_in(&mut source, amf_id, RAN_ID + 5, (SOURCE_N3, SOURCE_TEID), 1).await;
+    assert_eq!(uplink, chosen_teid(anchor, 0, 1), "the gNB's uplink to the anchor");
+    assert_eq!(downlink_teid(anchor), Some(SOURCE_TEID));
+    until("the intermediate UPF's session deleted", || {
+        !edge.received(m::SESSION_DELETION_REQUEST).is_empty()
+    })
+    .await;
+    assert_eq!(core.smf.as_ref().unwrap().sessions_on(1), 0);
+}

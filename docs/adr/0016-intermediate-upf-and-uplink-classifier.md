@@ -1,6 +1,6 @@
 # ADR 0016: Intermediate UPFs and uplink classifiers in the SMF
 
-- Status: accepted (step 1 built)
+- Status: accepted (steps 1 and 2 built)
 - Date: 2026-12-13
 
 ## Context
@@ -178,8 +178,13 @@ The edge is part of the kept SM context. At restart:
    - Release deletes both N4 sessions; restore claims both.
    - A lost edge releases its sessions.
 2. **I-UPF at Xn handover.** Insert, relocate and remove on a path switch,
-   from `ueLocation`. The old edge's N4 session is deleted after the
-   switch.
+   from `ueLocation` (the AMF passes the PATH SWITCH REQUEST's user
+   location). The new edge's downlink goes to the target gNB, then the
+   PSA's downlink is switched to it with an End Marker down the old path.
+   The old edge's N4 session is deleted after the forwarding hold (2 s),
+   so packets in flight drain. If the new edge can't be set up, the switch
+   goes on with the current UPFs. Multi-access and redundant sessions keep
+   their UPFs.
 3. **I-UPF at N2 handover.** As step 2, with the target's tunnel set up at
    the new edge in preparation. Indirect forwarding goes through the
    source's gNB-side UPF.

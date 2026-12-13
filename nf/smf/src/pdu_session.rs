@@ -1160,7 +1160,10 @@ async fn update(
                 let gnb = n2::path_switch_tunnel(&n2.body).ok_or_else(|| {
                     SbiError::new(Cause::MandatoryIeIncorrect, "no gNB tunnel in the path switch transfer")
                 })?;
-                smf.switch_downlink(&reference, &context, gnb).await?;
+                let tac = serde_json::to_value(&data.ue_location)
+                    .ok()
+                    .and_then(|l| l["nrLocation"]["tai"]["tac"].as_str().map(str::to_string));
+                let context = smf.switch_path(&reference, &context, gnb, tac.as_deref()).await?;
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb, "path switched");
                 // The flows the target did not accept go.
                 let accepted = n2::path_switch_accepted(&n2.body);
@@ -1386,6 +1389,107 @@ impl Smf {
             f(c);
         }
         self.keep(reference);
+    }
+
+    /// An Xn handover (path switch) to a gNB in tracking area `tac`, with
+    /// the intermediate UPF it needs (ADR 0016): none if the UPF on the
+    /// gNB's side serves the area, or the anchor does; else a new one
+    /// serving it, set up with its downlink to the target before the
+    /// anchor's downlink moves to it. The anchor's End Marker goes down the
+    /// old path; an old intermediate UPF goes a little later, as the source
+    /// may still be sending uplink through it. Without a UPF for the area,
+    /// the UPFs stay. Returns the context after.
+    async fn switch_path(
+        self: &Arc<Self>,
+        reference: &str,
+        context: &SmContext,
+        gnb: session::Tunnel,
+        tac: Option<&str>,
+    ) -> Result<SmContext, SbiError> {
+        let (supi, psi) = (&context.supi, context.pdu_session_id);
+        let failed = |e: crate::n4::N4Error| {
+            tracing::warn!(%supi, error = %e, "PFCP session modification failed");
+            SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
+        };
+        let change = tac.and_then(|tac| self.access_change(context, tac));
+        let new_edge = match change {
+            None => {
+                self.switch_downlink(reference, context, gnb).await?;
+                return self.context(reference);
+            }
+            Some(None) => None,
+            Some(Some(upf)) => {
+                match session::establish_edge(self.n4(upf), upf, self.next_seid(), context.upf_n3).await {
+                    Ok(edge) => {
+                        if let Err(e) = session::forward_downlink(self.n4(upf), edge.upf_seid, gnb, None).await {
+                            self.delete_edge(&edge).await;
+                            return Err(failed(e));
+                        }
+                        Some(edge)
+                    }
+                    Err(e) => {
+                        tracing::warn!(%supi, psi, error = %e, "no new intermediate UPF; the UPFs stay");
+                        self.switch_downlink(reference, context, gnb).await?;
+                        return self.context(reference);
+                    }
+                }
+            }
+        };
+        self.set_extra_tunnels(reference, Vec::new()).await;
+        // The anchor's downlink: to the new intermediate UPF, or the gNB.
+        let downlink = new_edge.map_or(gnb, |e| e.n9);
+        if let Err(e) = session::switch_downlink(self.n4(context.upf), context.upf_seid, downlink, false).await {
+            if let Some(edge) = &new_edge {
+                self.delete_edge(edge).await;
+            }
+            return Err(failed(e));
+        }
+        self.with_context(reference, |c| {
+            c.edge = new_edge;
+            c.gnb_n3 = Some(gnb);
+            c.handover_target = None;
+        });
+        match &new_edge {
+            Some(e) => {
+                tracing::info!(%supi, psi, edge = e.upf, edge_n3 = %e.n3, "intermediate UPF for the new tracking area")
+            }
+            None => tracing::info!(%supi, psi, "the anchor serves the new tracking area: no intermediate UPF"),
+        }
+        if let Some(old) = context.edge {
+            let smf = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(FORWARDING_HOLD).await;
+                smf.delete_edge(&old).await;
+            });
+        }
+        let after = self.context(reference)?;
+        self.router_advertisement(&after).await;
+        Ok(after)
+    }
+
+    /// The change of intermediate UPF a session needs for its UE in
+    /// tracking area `tac`: none (`None`) if the UPF on the gNB's side
+    /// serves it; no more intermediate UPF (`Some(None)`) if the anchor
+    /// does; else another serving it, if there is one. A session that
+    /// cannot be behind one (redundant transmission, MA PDU) stays.
+    fn access_change(&self, c: &SmContext, tac: &str) -> Option<Option<usize>> {
+        let anchor_serves = self.upfs[c.upf].serves(&c.dnn, &c.s_nssai, Some(tac));
+        let served = match c.edge {
+            Some(e) => self.upfs[e.upf].serves_access(&c.s_nssai, Some(tac)),
+            None => anchor_serves,
+        };
+        if served {
+            return None;
+        }
+        if anchor_serves {
+            return Some(None);
+        }
+        if c.multi_access.is_some() || c.upf_n3_redundant.is_some() {
+            return None;
+        }
+        crate::upf::select_edge(&self.upfs, &c.s_nssai, tac, |i| self.sessions_on(i))
+            .filter(|u| *u != c.upf && Some(*u) != c.edge.map(|e| e.upf))
+            .map(Some)
     }
 
     /// Move the session's downlink to a gNB tunnel at the end of a

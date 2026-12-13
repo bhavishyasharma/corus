@@ -95,7 +95,12 @@ impl Ue {
         let mut switched = Vec::new();
         let mut failed: Vec<u8> = request.failed.iter().map(|(psi, _)| *psi).collect();
         for (psi, transfer) in request.sessions {
-            let data = json!({ "toBeSwitched": true });
+            let mut data = json!({ "toBeSwitched": true });
+            // Where the UE is now, as the SMF may change UPFs by it (TS
+            // 29.502 SmContextUpdateData).
+            if let Some(location) = &request.tai {
+                data["ueLocation"] = crate::events::user_location(location);
+            }
             match self.session_n2(psi, data, "PATH_SWITCH_REQ", transfer).await {
                 Some((_, Some(ack))) => switched.push((psi, ack)),
                 _ => failed.push(psi),

@@ -237,7 +237,9 @@ Items that need the UPF too name the item in
     N9, the anchor's downlink to it, buffering and downlink data reports
     there; release deletes both, a lost one releases the session, kept
     contexts restore it.
-  - [ ] I-UPF insertion, relocation and removal at an Xn handover.
+  - [x] I-UPF insertion, relocation and removal at an Xn handover, from
+    the UE's new tracking area; the old edge's session deleted after the
+    forwarding hold.
   - [ ] The same at an N2 handover.
   - [ ] Uplink classifiers for DNAIs (`routeToLocs`), and UP_PATH_CH.
 - [ ] **F6** SM context retrieve and `send-mo-data`. Waits on others:
