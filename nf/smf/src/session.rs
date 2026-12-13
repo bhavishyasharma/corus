@@ -216,6 +216,10 @@ pub struct SmContext {
     /// (ADR 0016).
     #[serde(default)]
     pub edge: Option<Edge>,
+    /// A home-routed session's V-SMF (ADR 0019): this SMF is its H-SMF,
+    /// and N1 and N2 go through the V-SMF, not the AMF.
+    #[serde(default)]
+    pub home: Option<HomeRouted>,
     /// The gNB-side UPF an N2 handover's target is prepared with, if the
     /// target's tracking area needs a change of it (ADR 0016): it takes
     /// over when the UE arrives.
@@ -297,6 +301,17 @@ impl SmContext {
             self.pdu_session_type,
         )
     }
+}
+
+/// The V-SMF of a home-routed session (ADR 0019).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HomeRouted {
+    /// Its `vsmfPduSessionUri`: status notifications to it, updates to
+    /// its `/modify`.
+    pub vsmf_uri: String,
+    pub vsmf_id: Option<String>,
+    /// The V-UPF's N9 tunnel (`vcnTunnelInfo`): the anchor's downlink.
+    pub v_upf: Tunnel,
 }
 
 /// A PDU SESSION MODIFICATION COMMAND or RELEASE COMMAND waiting for the

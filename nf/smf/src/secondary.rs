@@ -81,6 +81,7 @@ fn to(e: &Establishing) -> UeSession {
         psi: e.psi,
         amf_instance_id: e.data.serving_nf_id.to_string(),
         s_nssai: e.s_nssai,
+        via_vsmf: e.home.is_some(),
     }
 }
 

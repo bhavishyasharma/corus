@@ -14,6 +14,7 @@ pub mod config;
 pub mod dhcpv6;
 pub mod events;
 pub mod gsm;
+pub mod home;
 pub mod kept;
 pub mod ladn;
 pub mod managed;
@@ -588,7 +589,9 @@ impl Serving {
         tracing::info!(addr = %self.listener.local_addr()?, "SMF serving SBI");
         let result = corus_sbi::server::serve(
             self.listener,
-            pdu_session::router(smf.clone()).merge(events::router(smf)),
+            pdu_session::router(smf.clone())
+                .merge(home::router(smf.clone()))
+                .merge(events::router(smf)),
             shutdown,
         )
         .await;

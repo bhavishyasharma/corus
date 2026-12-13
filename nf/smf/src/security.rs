@@ -32,6 +32,15 @@ impl Protection {
         }
     }
 
+    /// As `UpIntegrity` or `UpConfidentiality` (TS 29.571).
+    pub fn sbi(self) -> &'static str {
+        match self {
+            Protection::Required => "REQUIRED",
+            Protection::Preferred => "PREFERRED",
+            Protection::NotNeeded => "NOT_NEEDED",
+        }
+    }
+
     /// The NGAP enumeration (integrity and confidentiality share it).
     fn ngap(self) -> u8 {
         match self {

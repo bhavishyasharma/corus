@@ -292,7 +292,13 @@ Items that need the UPF too name the item in
   have.
 - [ ] **F7** Home-routed roaming: the `pdu-sessions` resource (H-SMF and
   V-SMF). Design in ADR 0019. Built in steps:
-  - [ ] H-SMF: create and release.
+  - [x] H-SMF: create and release (`nf/smf/src/home.rs`): `POST
+    /pdu-sessions` through the same checks and setup as `sm-contexts`,
+    the anchor's downlink to `vcnTunnelInfo`, `PduSessionCreatedData`
+    with the accept, `PduSessionCreateError` with the reject; `/release`;
+    a status notification to `vsmfPduSessionUri` when the H-SMF releases.
+    Until step 2: such a release sends no RELEASE COMMAND, and a DNN with
+    secondary authentication rejects home-routed sessions.
   - [ ] H-SMF: modification, both ways.
   - [ ] V-SMF.
   - [ ] The AMF's `hSmfUri`, and an end-to-end test.

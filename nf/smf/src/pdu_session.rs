@@ -63,6 +63,40 @@ async fn create(
     uri: Uri,
     Multipart { json: data, parts }: Multipart<SmContextCreateData>,
 ) -> Result<Response, SbiError> {
+    let e = match admit(&smf, api_root(&headers, &uri), data, &parts, None).await? {
+        Ok(e) => e,
+        Err(Rejected(psi, pti, gsm_cause, sbi_cause)) => return Ok(create_error(psi, pti, gsm_cause, sbi_cause)),
+    };
+    let (psi, pti) = (e.psi, e.pti);
+    let answer = created(&e);
+    // Secondary authentication by the DN-AAA first (TS 23.502 §4.3.2.3):
+    // the AMF is answered now, and the session set up once the UE is
+    // authenticated.
+    if let Some(aaa) = smf.dnn(&e.dnn, &e.s_nssai).and_then(|d| d.config.dn_aaa.clone()) {
+        smf.authenticate(e, &aaa);
+        return Ok(answer);
+    }
+    match establish(&smf, e).await {
+        Ok(_) => Ok(answer),
+        Err((gsm_cause, sbi_cause)) => Ok(create_error(psi, pti, gsm_cause, sbi_cause)),
+    }
+}
+
+/// Why a PDU session is rejected: its PDU session ID and PTI, the 5GSM
+/// cause for the UE and the SBI cause.
+pub(crate) struct Rejected(pub u8, pub u8, pub u8, pub &'static str);
+
+/// The checks of a PDU SESSION ESTABLISHMENT REQUEST before the session is
+/// set up (TS 23.502 §4.3.2.2.1 steps 1 to 6): its DNN and slice, the
+/// subscription, the PDU session type, the SSC mode and the user plane
+/// security. From the AMF, or from a V-SMF (`home`, ADR 0019).
+pub(crate) async fn admit(
+    smf: &Arc<Smf>,
+    api_root: String,
+    data: SmContextCreateData,
+    parts: &[Part],
+    home: Option<session::HomeRouted>,
+) -> Result<Result<Establishing, Rejected>, SbiError> {
     let n1 = data
         .n1_sm_msg
         .as_ref()
@@ -115,12 +149,12 @@ async fn create(
     let (dnn_name, requested_slice) = if emergency {
         let Some(d) = smf.emergency_dnn(dnn_name.as_deref(), requested_slice) else {
             tracing::warn!(%supi, "emergency session asked for, and no emergency DNN");
-            return Ok(create_error(
+            return Ok(Err(Rejected(
                 psi,
                 pti,
                 cause::SERVICE_OPTION_NOT_SUPPORTED,
                 "DNN_DENIED",
-            ));
+            )));
         };
         tracing::info!(%supi, psi, dnn = %d.config.dnn, "emergency PDU session");
         (Some(d.config.dnn.clone()), Some(d.s_nssai))
@@ -135,12 +169,12 @@ async fn create(
             Ok(Some(name)) => name,
             Ok(None) | Err(_) => {
                 tracing::warn!(%supi, "no DNN requested and no default DNN");
-                return Ok(create_error(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED"));
+                return Ok(Err(Rejected(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED")));
             }
         },
         (None, None) => {
             tracing::warn!(%supi, "no DNN and no slice requested");
-            return Ok(create_error(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED"));
+            return Ok(Err(Rejected(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED")));
         }
     };
     let s_nssai = requested_slice.or_else(|| {
@@ -158,23 +192,23 @@ async fn create(
         } else {
             cause::MISSING_OR_UNKNOWN_DNN
         };
-        return Ok(create_error(psi, pti, gsm_cause, "DNN_DENIED"));
+        return Ok(Err(Rejected(psi, pti, gsm_cause, "DNN_DENIED")));
     };
     let s_nssai = dnn.s_nssai;
     // The emergency DNN only for emergency sessions.
     if dnn.config.emergency && !emergency {
         tracing::warn!(%supi, dnn = %dnn.config.dnn, "the emergency DNN asked for in a session not for emergency");
-        return Ok(create_error(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED"));
+        return Ok(Err(Rejected(psi, pti, cause::MISSING_OR_UNKNOWN_DNN, "DNN_DENIED")));
     }
     // An LADN only in its service area (TS 23.501 §5.6.5).
     if dnn.config.ladn && !in_ladn(data.presence_in_ladn.as_ref()) {
         tracing::warn!(%supi, dnn = %dnn.config.dnn, "the UE is out of the LADN area");
-        return Ok(create_error(
+        return Ok(Err(Rejected(
             psi,
             pti,
             cause::OUT_OF_LADN_SERVICE_AREA,
             "OUT_OF_LADN_SERVICE_AREA",
-        ));
+        )));
     }
     // The UE must be subscribed to the DNN in the slice (TS 23.502 §4.3.2.2.1).
     let subscription = if emergency {
@@ -184,12 +218,12 @@ async fn create(
             Ok(Some(subscription)) => Some(subscription),
             Ok(None) => {
                 tracing::warn!(%supi, dnn = %dnn.config.dnn, "DNN not subscribed");
-                return Ok(create_error(
+                return Ok(Err(Rejected(
                     psi,
                     pti,
                     cause::REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED,
                     "DNN_DENIED",
-                ));
+                )));
             }
             Err(e) if dnn.config.local_subscription => {
                 tracing::warn!(%supi, error = %e, "no session subscription data; using the DNN's configuration");
@@ -197,7 +231,7 @@ async fn create(
             }
             Err(e) => {
                 tracing::warn!(%supi, error = %e, "no session subscription data; session rejected");
-                return Ok(create_error(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
+                return Ok(Err(Rejected(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE")));
             }
         }
     };
@@ -216,7 +250,7 @@ async fn create(
         Ok(t) => t,
         Err(c) => {
             tracing::warn!(%supi, ?requested, dnn = %dnn.config.dnn, "PDU session type not allowed");
-            return Ok(create_error(psi, pti, c, "PDUTYPE_DENIED"));
+            return Ok(Err(Rejected(psi, pti, c, "PDUTYPE_DENIED")));
         }
     };
     // The SSC mode: the UE's if subscribed, else the subscription's
@@ -234,16 +268,16 @@ async fn create(
         .unwrap_or((dnn.config.up_integrity, dnn.config.up_confidentiality));
     let Some(up_security) = crate::security::UpSecurity::for_ue(wanted, integrity_protection_max_data_rate) else {
         tracing::warn!(%supi, "user plane integrity protection required, and the UE cannot");
-        return Ok(create_error(
+        return Ok(Err(Rejected(
             psi,
             pti,
             cause::REQUEST_REJECTED_UNSPECIFIED,
             "SUBSCRIPTION_DENIED",
-        ));
+        )));
     };
     let e = Establishing {
         reference: uuid::Uuid::new_v4().to_string(),
-        api_root: api_root(&headers, &uri),
+        api_root,
         data,
         request,
         supi,
@@ -260,19 +294,9 @@ async fn create(
         eap: None,
         framed_ip: None,
         aaa_identity: None,
+        home,
     };
-    let answer = created(&e);
-    // Secondary authentication by the DN-AAA first (TS 23.502 §4.3.2.3):
-    // the AMF is answered now, and the session set up once the UE is
-    // authenticated.
-    if let Some(aaa) = dnn.config.dn_aaa.clone() {
-        smf.authenticate(e, &aaa);
-        return Ok(answer);
-    }
-    match establish(&smf, e).await {
-        Ok(()) => Ok(answer),
-        Err((gsm_cause, sbi_cause)) => Ok(create_error(psi, pti, gsm_cause, sbi_cause)),
-    }
+    Ok(Ok(e))
 }
 
 /// Where N1N2 messages for a PDU session go: the UE, its session, and the
@@ -283,6 +307,9 @@ pub(crate) struct UeSession {
     pub psi: u8,
     pub amf_instance_id: String,
     pub s_nssai: SNssai,
+    /// A home-routed session's: no AMF to send to, its V-SMF relays
+    /// (ADR 0019).
+    pub via_vsmf: bool,
 }
 
 impl From<&SmContext> for UeSession {
@@ -292,6 +319,7 @@ impl From<&SmContext> for UeSession {
             psi: c.pdu_session_id,
             amf_instance_id: c.amf_instance_id.clone(),
             s_nssai: c.s_nssai,
+            via_vsmf: c.home.is_some(),
         }
     }
 }
@@ -322,6 +350,8 @@ pub(crate) struct Establishing {
     /// The identity the DN-AAA authenticated, for accounting and its
     /// Disconnect-Requests.
     pub aaa_identity: Option<Vec<u8>>,
+    /// The V-SMF, for a home-routed session (ADR 0019).
+    pub home: Option<session::HomeRouted>,
 }
 
 /// The 201 for a new SM context.
@@ -339,8 +369,9 @@ fn created(e: &Establishing) -> Response {
 /// Set the session up (TS 23.502 §4.3.2.2.1 steps 7 to 11): the UPF, the
 /// UE's address, the PCF, the CHF and the PFCP session; then the accept to
 /// the UE and the setup request to the gNB. Or the 5GSM and SBI causes to
-/// reject it with.
-pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8, &'static str)> {
+/// reject it with. For a home-routed session (ADR 0019) the accept is
+/// returned instead, for the V-SMF.
+pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<Vec<u8>>, (u8, &'static str)> {
     let Establishing {
         reference,
         api_root: root,
@@ -360,6 +391,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         eap,
         framed_ip,
         aaa_identity,
+        home,
     } = e;
     let Some(dnn) = smf.dnn(&dnn_name, &s_nssai) else {
         return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
@@ -377,6 +409,9 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     let tac = serde_json::to_value(&data.ue_location)
         .ok()
         .and_then(|l| l["nrLocation"]["tai"]["tac"].as_str().map(str::to_string));
+    // A home-routed session's tracking area is the visited network's, and
+    // its V-UPF the edge (ADR 0019): any anchor for the DNN.
+    let near = tac.as_deref().filter(|_| home.is_none());
     // A new SSC mode 3 session for an old one (ADR 0018): another anchor
     // than the old one's, if another serves.
     let old_anchor = data.old_pdu_session_id.as_ref().and_then(|old| {
@@ -390,20 +425,19 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     });
     let load = |i| smf.sessions_on(i);
     let elsewhere = old_anchor.and_then(|old| {
-        crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, tac.as_deref(), |i| {
+        crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, near, |i| {
             if i == old { usize::MAX } else { load(i) }
         })
         .filter(|u| *u != old)
     });
-    let selected =
-        match elsewhere.or_else(|| crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, tac.as_deref(), load)) {
-            Some(upf) => Some((upf, None)),
-            None => tac.as_deref().and_then(|tac| {
-                let edge = crate::upf::select_edge(&smf.upfs, &s_nssai, tac, load)?;
-                let anchor = crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, None, load)?;
-                Some((anchor, Some(edge)))
-            }),
-        };
+    let selected = match elsewhere.or_else(|| crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, near, load)) {
+        Some(upf) => Some((upf, None)),
+        None => near.and_then(|tac| {
+            let edge = crate::upf::select_edge(&smf.upfs, &s_nssai, tac, load)?;
+            let anchor = crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, None, load)?;
+            Some((anchor, Some(edge)))
+        }),
+    };
     let Some((upf, edge_upf)) = selected else {
         tracing::warn!(%supi, dnn = %dnn.config.dnn, ?tac, "no UPF for the session");
         return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
@@ -543,6 +577,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         delegated: None,
         ssc_mode,
         relocating: None,
+        home: home.clone(),
         upf,
         subscribed,
         charging_characteristics: subscription.and_then(|s| s.charging_characteristics),
@@ -571,7 +606,8 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         multi_access: (data.ma_request_ind == Some(true)
             && smf.config.atsss
             && policy.atsss_allowed
-            && edge_upf.is_none())
+            && edge_upf.is_none()
+            && home.is_none())
         .then(|| session::MultiAccess {
             mode: smf.config.atsss_steering_mode.value(),
             pmf: smf.config.atsss_pmf,
@@ -655,7 +691,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
             proxying: dnn.config.proxying,
             ethernet_inactivity: dnn.config.ethernet_inactivity,
             smf_tunnel: ue_ipv6.filter(|_| !unstructured).and(smf.gtpu_tunnel(local_seid)),
-            redundant: smf.config.redundant_5qis.contains(&policy.five_qi) && edge_upf.is_none(),
+            redundant: smf.config.redundant_5qis.contains(&policy.five_qi) && edge_upf.is_none() && home.is_none(),
             multi_access: context.multi_access,
             tsc: dnn.config.tsc && pdu_session_type == gsm::PDU_SESSION_TYPE_ETHERNET,
             n6_tunnel: dnn
@@ -718,6 +754,24 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
             }
         }
     }
+    // A home-routed session's downlink: over N9 to the V-UPF (ADR 0019),
+    // which stands where the gNB would.
+    if let Some(home) = &home {
+        if let Err(e) = session::forward_downlink(smf.n4(upf), established.upf_seid, home.v_upf, None).await {
+            tracing::warn!(%supi, error = %e, "the anchor's downlink to the V-UPF failed");
+            let _ = session::delete(smf.n4(upf), established.upf_seid).await;
+            smf.n4(upf).set_remote_seid(local_seid, None);
+            release(ue_ipv4, ue_ipv6);
+            if let Some(uri) = &context.sm_policy {
+                smf.delete_sm_policy(uri, &[]).await;
+            }
+            if let Some(charging) = &context.charging {
+                smf.close_charging(&context, charging, &[]).await;
+            }
+            return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
+        }
+        context.gnb_n3 = Some(home.v_upf);
+    }
     context.upf_seid = established.upf_seid;
     context.upf_n3 = established.upf_n3;
     context.upf_n3_redundant = established.upf_n3_redundant;
@@ -744,7 +798,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         let plmn = json!({ "mcc": data.serving_network.mcc, "mnc": data.serving_network.mnc });
         tokio::spawn(async move { smf.join_udm(&reference, &root, plmn).await });
     }
-    if dnn.config.ladn {
+    if dnn.config.ladn && home.is_none() {
         let (smf, reference, root) = (smf.clone(), reference.clone(), root.clone());
         tokio::spawn(async move { smf.watch_ladn(&reference, &root).await });
     }
@@ -757,7 +811,9 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     smf.monitoring_started(&reference);
     // Local breakout for traffic routed to a DNAI (ADR 0016): the gNB is
     // to send to the uplink classifier from the start.
-    failures.extend(smf.steer(&reference, true).await);
+    if home.is_none() {
+        failures.extend(smf.steer(&reference, true).await);
+    }
     if let Ok(steered) = smf.context(&reference) {
         context = steered;
     }
@@ -807,6 +863,10 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     if context.sm_policy.is_some() && context.bridge.is_some() {
         tokio::spawn(smf.clone().tsn_bridge(reference.clone(), decision));
     }
+    // The V-SMF builds the N2 from the QoS flows in the answer.
+    if home.is_some() {
+        return Ok(Some(accept));
+    }
 
     let n2 = context.setup_transfer();
     let smf2 = smf.clone();
@@ -819,7 +879,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         }
     });
 
-    Ok(())
+    Ok(None)
 }
 
 /// A Nudm_SDM `ModificationNotification`: the session's subscription data
@@ -2882,7 +2942,7 @@ impl Smf {
     /// (The N4 side forgets the UPF's SEID with it.) With `tell_amf` (the
     /// SMF released it, not the AMF), the AMF is notified (TS 29.502
     /// §5.2.2.5).
-    async fn remove(&self, reference: &str, tell_amf: bool) {
+    pub(crate) async fn remove(&self, reference: &str, tell_amf: bool) {
         let Some(context) = self
             .contexts
             .lock()
@@ -3441,6 +3501,9 @@ impl Smf {
         n2: Option<(&str, Vec<u8>)>,
         skip_ind: bool,
     ) -> anyhow::Result<Value> {
+        if context.via_vsmf {
+            anyhow::bail!("a home-routed session: N1 and N2 go through the V-SMF");
+        }
         let amf = self.amf_api_root(&context.amf_instance_id, "namf-comm").await?;
         let mut body = json!({ "pduSessionId": context.psi });
         if skip_ind {
@@ -3847,6 +3910,7 @@ pub(crate) mod tests {
             delegated: None,
             ssc_mode: gsm::SSC_MODE_1,
             relocating: None,
+            home: None,
             upf: 0,
             subscribed: None,
             charging_characteristics: None,

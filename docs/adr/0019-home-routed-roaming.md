@@ -1,6 +1,6 @@
 # ADR 0019: Home-routed roaming in the SMF
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-13
 
 ## Context
@@ -194,6 +194,20 @@ Each lands with its tests and passes CI before the next:
    - `hSmfUri` for home-routed DNNs.
    - An end-to-end test: AMF, a corus V-SMF and a corus H-SMF, with a
      UPF each.
+
+## Step 1 as built
+
+- `home.rs` turns `PduSessionCreateData` into the `SmContextCreateData` the
+  establishment uses, so both resources share the checks and the setup.
+  The SM context's `home` holds the V-SMF's URI and ID and the V-UPF's
+  tunnel; N1N2 transfers for such a context fail at once.
+- The anchor is chosen without the tracking area, and with no
+  intermediate UPF, ATSSS, redundant tunnels, LADN or local breakout.
+- Until step 2, a release the H-SMF starts sends no RELEASE COMMAND: the
+  session goes, and the V-SMF gets the status notification.
+  Secondary authentication needs the V-SMF's `/modify`, so a DNN with a
+  DN-AAA rejects home-routed sessions for now.
+- `/modify`, `/retrieve` and `transfer-mo-data` answer 501.
 
 ## Not done
 
