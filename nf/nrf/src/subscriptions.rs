@@ -596,7 +596,7 @@ pub async fn notify(nrf: Arc<Nrf>, mut changes: tokio::sync::mpsc::UnboundedRece
             .collect();
         for (id, callback, data) in due {
             match client.post::<_, Value>(&callback, &data).await {
-                Ok(_) => tracing::debug!(subscription = %id, event = %data["event"], "NF status notified"),
+                Ok(_) => tracing::info!(subscription = %id, %callback, event = %data["event"], "NF status notified"),
                 Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => {
                     tracing::info!(subscription = %id, "the subscriber does not know the subscription; removed");
                     nrf.subscriptions.lock().remove(&id);

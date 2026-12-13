@@ -52,6 +52,41 @@ pub struct Config {
     /// Where the SMF takes Disconnect-Requests from its DN-AAAs (RADIUS
     /// dynamic authorization, RFC 5176; port 3799 by custom), if anywhere.
     pub radius_disconnect: Option<std::net::SocketAddr>,
+    /// The 5QIs whose PDU sessions get redundant transmission on N3 (TS
+    /// 23.501 §5.33.2.2, ADR 0013): two tunnels between the gNB and the
+    /// UPF, each packet sent down both.
+    pub redundant_5qis: Vec<u8>,
+    /// MA PDU sessions (ATSSS, ADR 0014): the UPF steers their downlink
+    /// with ATSSS-LL in this mode, and runs the PMF if `atsss-pmf`. Off by
+    /// default: until the SMF sends the UE ATSSS rules, a real UE would
+    /// not use the session as multi-access.
+    pub atsss: bool,
+    pub atsss_steering_mode: SteeringMode,
+    pub atsss_pmf: bool,
+}
+
+/// An ATSSS-LL steering mode (TS 24.193 §5.3.1, TS 29.244 §8.2.164).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SteeringMode {
+    #[default]
+    ActiveStandby,
+    SmallestDelay,
+    LoadBalancing,
+    PriorityBased,
+}
+
+impl SteeringMode {
+    /// Its Steering Mode value (TS 29.244 §8.2.164).
+    pub fn value(self) -> u8 {
+        use corus_pfcp::atsss::mode;
+        match self {
+            SteeringMode::ActiveStandby => mode::ACTIVE_STANDBY,
+            SteeringMode::SmallestDelay => mode::SMALLEST_DELAY,
+            SteeringMode::LoadBalancing => mode::LOAD_BALANCING,
+            SteeringMode::PriorityBased => mode::PRIORITY_BASED,
+        }
+    }
 }
 
 impl Default for Config {
@@ -73,6 +108,10 @@ impl Default for Config {
             t3592: 16,
             t3590: 16,
             radius_disconnect: None,
+            redundant_5qis: Vec::new(),
+            atsss: false,
+            atsss_steering_mode: SteeringMode::default(),
+            atsss_pmf: true,
         }
     }
 }
@@ -114,6 +153,10 @@ pub struct N4Config {
     pub address: Option<Ipv4Addr>,
     /// Seconds between Heartbeat Requests to the UPF.
     pub heartbeat_interval: u32,
+    /// The port of its GTP-U endpoint on the N4 address, where the UPF
+    /// forwards UEs' Router Solicitations (ADR 0007): GTP-U's, 2152, but
+    /// for tests (0: any).
+    pub gtpu_port: u16,
 }
 
 impl Default for N4Config {
@@ -122,6 +165,7 @@ impl Default for N4Config {
             bind: SocketAddr::from(([127, 0, 0, 1], corus_pfcp::PORT)),
             address: None,
             heartbeat_interval: 10,
+            gtpu_port: corus_gtpu::PORT,
         }
     }
 }
@@ -174,13 +218,36 @@ pub struct DnnConfig {
     /// The slice the DNN is in.
     pub sst: u8,
     pub sd: Option<String>,
-    /// UE IPv4 addresses, as `a.b.c.d/len`.
+    /// UE IPv4 addresses, as `a.b.c.d/len`; empty for none (an IPv6-only
+    /// DNN).
     pub pool: String,
     pub dns: Vec<Ipv4Addr>,
     /// P-CSCF addresses, for UEs that ask (IMS).
     pub p_cscf: Vec<Ipv4Addr>,
     /// The IPv4 link MTU for UEs that ask: room left for GTP-U on N3.
     pub mtu: Option<u16>,
+    /// UE IPv6 /64 prefixes, as `a:b:c::/len` (ADR 0007).
+    pub ipv6_pool: Option<String>,
+    pub dns6: Vec<std::net::Ipv6Addr>,
+    /// Whether the data network takes Ethernet PDU sessions, and
+    /// Unstructured ones (ADR 0010); they need no address pool.
+    pub ethernet: bool,
+    pub unstructured: bool,
+    /// For Unstructured sessions: the data network's server, as
+    /// `[address]:port`. Each session's uplink goes to it in UDP/IPv6 from
+    /// an address of the session's own, from `ipv6-pool`, to which it
+    /// answers (point-to-point N6 tunnelling, TS 23.501 §5.6.10.3).
+    pub unstructured_server: Option<std::net::SocketAddrV6>,
+    /// For Ethernet sessions: the UPF answers ARP requests and Neighbour
+    /// Solicitations for UEs' addresses (proxying, TS 23.501 §5.6.10.2).
+    pub proxying: bool,
+    /// For Ethernet sessions: seconds without frames from a MAC address
+    /// behind a UE before the UPF forgets it and reports it removed (the
+    /// Ethernet Inactivity Timer, TS 29.244 §5.13.5); 0 for never.
+    pub ethernet_inactivity: u32,
+    /// For Ethernet sessions: a time-sensitive communication DNN, whose
+    /// sessions get a DS-TT port of the UPF's TSN bridge (ADR 0015).
+    pub tsc: bool,
     /// Session-AMBR, in kbit/s.
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
@@ -237,6 +304,14 @@ impl Default for DnnConfig {
             dns: vec![Ipv4Addr::new(8, 8, 8, 8)],
             p_cscf: Vec::new(),
             mtu: Some(1400),
+            ipv6_pool: None,
+            dns6: Vec::new(),
+            ethernet: false,
+            unstructured: false,
+            unstructured_server: None,
+            proxying: false,
+            ethernet_inactivity: 0,
+            tsc: false,
             ambr_uplink_kbps: 1_000_000,
             ambr_downlink_kbps: 1_000_000,
             local_subscription: false,

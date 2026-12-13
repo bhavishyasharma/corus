@@ -18,6 +18,9 @@ pub struct Config {
     /// This worker's own DNS name, at `worker`, which the shared SBI
     /// certificate covers. Without it, by the address.
     pub worker_name: Option<String>,
+    /// How often event exposure reports are sent (TS 29.570), in
+    /// milliseconds; a minute without.
+    pub event_report_period_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -36,6 +39,13 @@ impl Default for SbiConfig {
 }
 
 impl Config {
+    /// How often event exposure reports are sent.
+    pub fn event_report_period(&self) -> std::time::Duration {
+        self.event_report_period_ms
+            .filter(|ms| *ms > 0)
+            .map_or(crate::events::DEFAULT_PERIOD, std::time::Duration::from_millis)
+    }
+
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         Ok(toml::from_str(text)?)
     }

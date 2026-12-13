@@ -631,9 +631,17 @@ impl Core {
                     bind: "127.0.0.1:0".parse().unwrap(),
                     address: None,
                     heartbeat_interval: 1,
+                    // Tests run side by side: any port.
+                    gtpu_port: 0,
                 },
                 upfs: vec![corus_smf::config::UpfConfig {
                     n4: fake.addr,
+                    ..Default::default()
+                }],
+                // IPv4 and IPv6 (ADR 0007).
+                dnns: vec![corus_smf::config::DnnConfig {
+                    ipv6_pool: Some("fd00:45::/48".into()),
+                    dns6: vec!["fd00::53".parse().unwrap()],
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -801,6 +809,9 @@ pub struct FakeUpf {
 
 /// The N3 address the simulated UPF gives.
 pub const UPF_N3: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 0, 2);
+/// The TEID the fake UPF gives a session's PDR from the SMF (IPv6 Router
+/// Advertisements), on its N4 address.
+pub const UPF_CP_TEID: u32 = 0xc0;
 
 impl FakeUpf {
     pub async fn start() -> Self {
@@ -861,12 +872,26 @@ impl FakeUpf {
                             ipv4: Some(std::net::Ipv4Addr::LOCALHOST),
                             ipv6: None,
                         };
-                        Message::new(
-                            m::SESSION_ESTABLISHMENT_RESPONSE,
-                            Some(smf_seid),
-                            seq,
-                            vec![node.clone(), accepted, upf_seid.to_ie(), created],
-                        )
+                        let mut ies = vec![node.clone(), accepted, upf_seid.to_ie(), created];
+                        // The PDR from the SMF, for IPv6 sessions.
+                        if request
+                            .all(t::CREATE_PDR)
+                            .any(|p| p.child(t::PDR_ID) == Some(&ies::pdr_id(4)))
+                        {
+                            ies.push(Ie::grouped(
+                                t::CREATED_PDR,
+                                vec![
+                                    ies::pdr_id(4),
+                                    FTeid::Assigned {
+                                        teid: UPF_CP_TEID,
+                                        ipv4: Some(std::net::Ipv4Addr::LOCALHOST),
+                                        ipv6: None,
+                                    }
+                                    .to_ie(),
+                                ],
+                            ));
+                        }
+                        Message::new(m::SESSION_ESTABLISHMENT_RESPONSE, Some(smf_seid), seq, ies)
                     }
                     m::SESSION_MODIFICATION_REQUEST => {
                         // An F-TEID for each PDR created with CHOOSE.

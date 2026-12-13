@@ -9,7 +9,7 @@
     "common": ["dnnConfigurations", "internalGroupIds", "3gppChargingCharacteristics", "sessInactTimer"]
   },
   "DnnConfiguration": {
-    "common": ["pduSessionTypes", "sscModes", "5gQosProfile", "sessionAmbr", "staticIpAddress", "upSecurity", "iwkEpsInd", "3gppChargingCharacteristics", "secondaryAuth"]
+    "common": ["pduSessionTypes", "sscModes", "5gQosProfile", "sessionAmbr", "staticIpAddress", "upSecurity", "iwkEpsInd", "3gppChargingCharacteristics", "secondaryAuth", "ipv4FrameRouteList", "ipv6FrameRouteList"]
   },
   "SubscribedDefaultQos": { "common": ["priorityLevel"] },
   "PduSessionTypes": { "common": ["allowedSessionTypes"] },

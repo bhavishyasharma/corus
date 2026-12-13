@@ -1,9 +1,8 @@
 //! Using the NRF (TS 29.510): registering this NF and keeping it registered
 //! with heartbeats, and discovering other NFs.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use corus_sbi_models::{NnrfNfManagementNfProfile as NfProfile, SearchResult};
@@ -217,17 +216,20 @@ pub fn advertised(config: &NrfConfig, bind: SocketAddr) -> Endpoint {
 pub struct NrfClient {
     client: SbiClient,
     api_root: String,
-    cache: Arc<Mutex<HashMap<String, (Instant, SearchResult)>>>,
+    cache: Arc<crate::nfstatus::Cache>,
 }
 
 impl NrfClient {
     pub fn new(client: SbiClient, api_root: &str) -> Self {
         crate::oauth::default_authorization_server(api_root);
+        let cache = Arc::default();
+        // Kept current by NF status notifications.
+        crate::nfstatus::track(&cache);
         NrfClient {
             // The NRF directly, not through an SCP.
             client: client.direct(),
             api_root: api_root.trim_end_matches('/').to_string(),
-            cache: Arc::default(),
+            cache,
         }
     }
 
@@ -286,12 +288,15 @@ impl NrfClient {
                 source: crate::SbiError::new(crate::Cause::InvalidMsgFormat, "empty search result"),
             })?;
         let validity = Duration::from_secs(u64::try_from(result.validity_period).unwrap_or(0));
-        // Only non-empty results are cached, so a newly started NF is found soon.
+        // Only non-empty results are cached, so a newly started NF is found
+        // soon; and the NFs of the type are watched, so that a change drops
+        // the result (crate::nfstatus).
         if !result.nf_instances.is_empty() {
             self.cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(query, (Instant::now() + validity, result.clone()));
+            crate::nfstatus::watch(&self.client, &self.api_root, target_nf_type, requester_nf_type);
         }
         Ok(result)
     }
@@ -387,6 +392,20 @@ pub fn nf_api_root(profile: &Value) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
+/// An NF's own apiRoot, from its profile: its first service's (without the
+/// `apiPrefix`), else the NF's.
+fn own_api_root(profile: &NfProfile) -> Option<String> {
+    let doc = serde_json::to_value(profile).ok()?;
+    let first = doc["nfServices"].as_array().and_then(|s| s.first());
+    first
+        .and_then(|s| {
+            let root = service_api_root(&doc, s["serviceName"].as_str()?)?;
+            let prefix = s["apiPrefix"].as_str().unwrap_or("");
+            Some(root.strip_suffix(prefix).unwrap_or(&root).to_string())
+        })
+        .or_else(|| nf_api_root(&doc))
+}
+
 /// Keeps an NF registered: registers, sends heartbeats at the interval the
 /// NRF chose, re-registers if the NRF has lost the profile, and retries while
 /// the NRF is unreachable.
@@ -418,6 +437,10 @@ impl Registration {
     pub fn start(client: NrfClient, profile: NfProfile) -> Self {
         // The NRF it registers with issues its tokens (TS 33.501 §13.4.1).
         crate::oauth::set_authorization_server(&client.api_root);
+        // Its own apiRoot, for the NRF's notifications (crate::nfstatus).
+        if let Some(root) = own_api_root(&profile) {
+            crate::nfstatus::default_callback_root(&root);
+        }
         let id = profile.nf_instance_id.0;
         let task = tokio::spawn(keep_registered(client.clone(), profile));
         Registration { client, id, task }
@@ -431,6 +454,7 @@ impl Registration {
     /// profile ([`keep_registered_on_stop`]).
     pub async fn stop(self) {
         self.task.abort();
+        crate::nfstatus::remove_all(&self.client.client).await;
         if KEEP_ON_STOP.load(std::sync::atomic::Ordering::Relaxed) {
             tracing::info!(nf_instance_id = %self.id, "other workers serve on: left registered with the NRF");
             return;

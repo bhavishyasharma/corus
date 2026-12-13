@@ -148,8 +148,9 @@ Items that need the UPF too name the item in
   What the UE and gNB then refuse goes in an update (P2, M5).
 - [x] **P4** The rest of the decision. Traffic control data: gating by
   `flowStatus` (a closed direction's PDRs also point at a QER with both
-  gates closed); redirection and traffic steering are reported as not
-  enforced, until UPF F12 and UPF F7. Condition data: rules wait for
+  gates closed); uplink traffic steering (`trafficSteeringPolIdUl`, a
+  Forwarding Policy) and redirection, from main (ADR 0009); downlink
+  steering and `routeToLocs` are reported as not enforced. Condition data: rules wait for
   their activation time and go at their deactivation time. ARP
   pre-emption capability and vulnerability from the subscription and the
   decision, to the gNB. `chgDecs` and `umDecs` are charging and usage
@@ -174,14 +175,13 @@ Items that need the UPF too name the item in
   a random start), not the SEID's low 32 bits.
 - [ ] **H5** Rating groups and online/offline per PCC rule, from the
   decision's `chgDecs`, and usage monitoring from `umDecs` (US_RE): a URR
-  per rating group on the rules' PDRs. Waits on UPF R3 (URRs measure only
-  their PDRs); until then per-rule URRs would each count the whole
-  session.
+  per rating group on the rules' PDRs. No longer blocked: UPF R3 (URRs
+  measure only their PDRs) is done.
 - [x] **H6** Charging-condition changes: a new Session-AMBR
   (SESSION_AMBR_CHANGE) or default QoS (QOS_CHANGE) closes the usage so
   far, taken from the UPF (Query URR) before the change.
-- [ ] **H6b** Time-based usage and quota holding time (UPF R4b: DURAT,
-  TIMTH, TIMQU, QUHTI), and the QHT trigger.
+- [ ] **H6b** Time-based usage and quota holding time (DURAT, TIMTH,
+  TIMQU, QUHTI), and the QHT trigger. No longer blocked: UPF R4b is done.
 
 ## P6: UDM and NRF
 
@@ -209,9 +209,19 @@ Items that need the UPF too name the item in
 
 ## P7: Features
 
-- [ ] **F1** IPv6 and IPv4v6 PDU sessions (router advertisement, prefix
-  delegation; UPF F1).
-- [ ] **F2** Ethernet and Unstructured PDU sessions (UPF F8).
+- [x] **F1** IPv6 and IPv4v6 PDU sessions (ADR 0007, from main): a /64
+  per session from the DNN's `ipv6-pool`, the PDU session type from what
+  the UE asks, the DNN serves and the subscription allows (#50, #51 when
+  narrower), IPv6 DNS servers in the extended PCO, Router Advertisements
+  over the UPF's CP-function tunnel, dual-stack N3; framed routes from the
+  subscription (ADR 0011). The address events carry the prefix.
+- [ ] **F1b** IPv6 prefix delegation (TS 23.501 §5.8.2.2.4, DHCPv6) and
+  a static IPv6 prefix from the subscription.
+- [x] **F2** Ethernet and Unstructured PDU sessions (ADR 0010, from main):
+  Ethernet flows in PCC rules, MAC addresses behind the UE reported to
+  the PCF (UE_MAC_CH), Unstructured sessions over an N6 tunnel; TSN
+  bridges for TSC DNNs (ADR 0015). URR 1 keeps MAC address reporting when
+  a new quota replaces its triggers.
 - [ ] **F3** SSC modes 2 and 3.
 - [x] **F4** Several UPFs (`[[upfs]]`), on one N4 endpoint: selection by
   DNN, slice and the UE's tracking area (from `ueLocation`, which the AMF
@@ -221,7 +231,9 @@ Items that need the UPF too name the item in
 - [ ] **F4b** UPFs discovered through the NRF (`upfInfo`): waits on the UPF
   registering there (UPF F13).
 - [ ] **F5** Uplink classifier, branching point, I-UPF and N9; handover with
-  a UPF change (UPF F3).
+  a UPF change. The UPF side is done (UPF F3: N9 tunnels and the uplink
+  classifier in XDP); the SMF's part (inserting a ULCL or I-UPF, two N4
+  sessions per PDU session, N9 tunnels between them) is not.
 - [ ] **F6** SM context retrieve and `send-mo-data`. Waits on others:
   retrieve answers with the EPS PDN connection (`ueEpsPdnConnection`,
   required) for N26 mobility, which needs F11, and with the SM context
@@ -285,7 +297,9 @@ Items that need the UPF too name the item in
   SESSION AUTHENTICATION RESULT), interim accounting, and the DN-AAA over
   Diameter (TS 29.561).
 - [ ] **F11** EPS interworking (SMF+PGW-C) and I-SMF.
-- [ ] **F12** MA PDU sessions (ATSSS) and redundant PDU sessions (UPF F11).
+- [x] **F12** MA PDU sessions (ATSSS-LL and PMF, ADR 0014) and redundant
+  transmission on N3 (ADR 0013), from main. Redundant PDU sessions (two
+  sessions, dual connectivity) are not done.
 - [x] **F13** SM contexts kept in the UDSF (a Record per context in the
   realm `smf-{nfInstanceId}`, written after each change, deleted with the
   context) and restored when the SMF starts again with the same NF

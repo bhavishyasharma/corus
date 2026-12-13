@@ -133,7 +133,7 @@ fn created_far_tunnel(upf: &FakeUpf) -> Option<(u32, Ipv4Addr)> {
             .child(t::FORWARDING_PARAMETERS)?
             .child(t::OUTER_HEADER_CREATION)
             .and_then(|o| OuterHeaderCreation::from_ie(o).ok())
-            .map(|o| (o.teid, o.ipv4))
+            .and_then(|o| Some((o.teid, o.ipv4?)))
     })
 }
 

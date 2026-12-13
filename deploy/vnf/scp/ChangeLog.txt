@@ -7,3 +7,5 @@ Each package version lists what changed in the package's constituents.
   workers and the store (PostgreSQL 17), the corus-scp image.
 - The workers scale: aspect "workers", one to four workers (chart value
   `workers`).
+- Nscp_EventExposure (TS 29.570): the workers share subscriptions and
+  statistics through the store; vendor data `event-report-period`.

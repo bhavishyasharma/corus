@@ -70,6 +70,10 @@ jobs:
           bpf-linker --version
       - name: Build the eBPF programs
         working-directory: nf/upf/ebpf
+        # RUSTFLAGS replaces the flags in nf/upf/ebpf/.cargo/config.toml, so
+        # BPF CPU v3 (atomics, ADR 0013) is given here too.
+        env:
+          RUSTFLAGS: -D warnings
         run: cargo build --release
       - name: Build the UPF
         run: cargo build --release -p corus-upf --bins --example pfcp-session -p corus-mns --bin corus-test-em
@@ -78,7 +82,7 @@ jobs:
           mkdir -p lab/out/bin
           cp target/release/corus-upf target/release/examples/pfcp-session target/release/corus-test-em lab/out/bin/
           cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
-          sudo lab/upf-datapath.sh
+          sudo --preserve-env=GITHUB_ACTIONS lab/upf-datapath.sh
 
   k8s:
     # The VNF packages on Kubernetes (deploy/test/k8s): every NF's image

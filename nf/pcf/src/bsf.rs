@@ -52,6 +52,13 @@ pub fn binding(pcf: &Pcf, context: &Value) -> Option<Value> {
     if let Some(d) = context["ipDomain"].as_str() {
         binding["ipDomain"] = json!(d);
     }
+    // The networks behind the UE (framed routes): a query for an address
+    // in them finds this binding too.
+    for list in ["ipv4FrameRouteList", "ipv6FrameRouteList"] {
+        if context[list].as_array().is_some_and(|l| !l.is_empty()) {
+            binding[list] = context[list].clone();
+        }
+    }
     // Where this PCF serves: its address and, if it has one, its FQDN.
     if let std::net::IpAddr::V4(ip) = pcf.sbi.addr.ip() {
         binding["pcfIpEndPoints"] =

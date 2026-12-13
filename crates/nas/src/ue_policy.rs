@@ -38,6 +38,11 @@ pub enum Traffic {
         address: [u8; 4],
         mask: [u8; 4],
     },
+    /// An IPv6 remote address and prefix length (type 0x21).
+    Ipv6Remote {
+        address: [u8; 16],
+        prefix_length: u8,
+    },
     Protocol(u8),
     RemotePort(u16),
     RemotePortRange(u16, u16),
@@ -151,6 +156,11 @@ fn encode_traffic(t: &Traffic, out: &mut Vec<u8>) -> Result<(), Error> {
             out.push(0x10);
             out.extend_from_slice(address);
             out.extend_from_slice(mask);
+        }
+        Traffic::Ipv6Remote { address, prefix_length } => {
+            out.push(0x21);
+            out.extend_from_slice(address);
+            out.push(*prefix_length);
         }
         Traffic::Protocol(p) => out.extend_from_slice(&[0x30, *p]),
         Traffic::RemotePort(p) => {
@@ -311,6 +321,10 @@ fn decode_traffic(v: &[u8]) -> Result<Vec<Traffic>, Error> {
                 address: r.take(4)?.try_into().expect("4 octets"),
                 mask: r.take(4)?.try_into().expect("4 octets"),
             },
+            0x21 => Traffic::Ipv6Remote {
+                address: r.take(16)?.try_into().expect("16 octets"),
+                prefix_length: r.u8()?,
+            },
             0x30 => Traffic::Protocol(r.u8()?),
             0x50 => Traffic::RemotePort(r.u16()?),
             0x51 => Traffic::RemotePortRange(r.u16()?, r.u16()?),
@@ -458,6 +472,10 @@ mod tests {
                 Traffic::Ipv4Remote {
                     address: [10, 201, 0, 2],
                     mask: [255; 4],
+                },
+                Traffic::Ipv6Remote {
+                    address: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5],
+                    prefix_length: 128,
                 },
                 Traffic::Protocol(17),
                 Traffic::RemotePort(5000),

@@ -7,10 +7,14 @@
 //!   several, the first's `localAddress` the SMF's.
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
-//! - Vendor data `corus-smf`: a serving SCP; per DNN the UE address pool,
-//!   DNS servers and Session-AMBR (the NRM has no attributes for them);
-//!   peers' addresses; the usage report period; the UPFs' N3 address
-//!   (only for UPFs that do not allocate F-TEIDs).
+//! - Vendor data `corus-smf`: a serving SCP; per DNN the UE address pools
+//!   (`pool` for IPv4, `ipv6-pool` for IPv6 /64s, either or both: ADR 0007),
+//!   DNS servers, Session-AMBR and whether it takes Ethernet or
+//!   Unstructured sessions (ADR 0010) (the NRM has no attributes for them);
+//!   peers' addresses; the usage report period; the UPFs' N3 address (only
+//!   for UPFs that do not allocate F-TEIDs); the 5QIs whose sessions get
+//!   redundant transmission on N3 (ADR 0013); MA PDU sessions (`atsss`,
+//!   `atsss-steering-mode`, `atsss-pmf`: ADR 0014).
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -26,6 +30,8 @@ use crate::config::{Config, DnnConfig, N4Config, SbiConfig, UpfConfig};
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DnnSettings {
+    /// UE IPv4 addresses; none for an IPv6-only DNN.
+    #[serde(default)]
     pub pool: String,
     #[serde(default)]
     pub dns: Vec<Ipv4Addr>,
@@ -33,6 +39,28 @@ pub struct DnnSettings {
     pub p_cscf: Vec<Ipv4Addr>,
     /// The IPv4 link MTU for UEs that ask (default 1400).
     pub mtu: Option<u16>,
+    /// UE IPv6 /64 prefixes (ADR 0007).
+    #[serde(default)]
+    pub ipv6_pool: Option<String>,
+    #[serde(default)]
+    pub dns6: Vec<std::net::Ipv6Addr>,
+    /// Ethernet and Unstructured PDU sessions (ADR 0010).
+    #[serde(default)]
+    pub ethernet: bool,
+    #[serde(default)]
+    pub unstructured: bool,
+    /// The server for Unstructured sessions, `[address]:port`.
+    #[serde(default)]
+    pub unstructured_server: Option<std::net::SocketAddrV6>,
+    /// Proxying for Ethernet sessions' UEs.
+    #[serde(default)]
+    pub proxying: bool,
+    /// The Ethernet Inactivity Timer, seconds (0: none).
+    #[serde(default)]
+    pub ethernet_inactivity: u32,
+    /// A TSC DNN: Ethernet sessions get a port of the UPF's TSN bridge.
+    #[serde(default)]
+    pub tsc: bool,
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,
     /// The settings stand in for the subscription when no UDM can be asked.
@@ -69,6 +97,10 @@ pub struct VsData {
     pub usage_report_period: u32,
     /// The UPFs' N3 address, for UPFs that do not allocate F-TEIDs.
     pub upf_n3: Option<Ipv4Addr>,
+    pub redundant_5qis: Vec<u8>,
+    pub atsss: bool,
+    pub atsss_steering_mode: crate::config::SteeringMode,
+    pub atsss_pmf: bool,
 }
 
 impl Default for VsData {
@@ -83,6 +115,10 @@ impl Default for VsData {
             udsf_api_root: None,
             usage_report_period: Config::default().usage_report_period,
             upf_n3: None,
+            redundant_5qis: Vec::new(),
+            atsss: false,
+            atsss_steering_mode: Default::default(),
+            atsss_pmf: true,
         }
     }
 }
@@ -147,6 +183,14 @@ impl Function for Smf {
                     dns: s.dns.clone(),
                     p_cscf: s.p_cscf.clone(),
                     mtu: s.mtu.or(DnnConfig::default().mtu),
+                    ipv6_pool: s.ipv6_pool.clone(),
+                    dns6: s.dns6.clone(),
+                    ethernet: s.ethernet,
+                    unstructured: s.unstructured,
+                    unstructured_server: s.unstructured_server,
+                    proxying: s.proxying,
+                    ethernet_inactivity: s.ethernet_inactivity,
+                    tsc: s.tsc,
                     ambr_uplink_kbps: s.ambr_uplink_kbps,
                     ambr_downlink_kbps: s.ambr_downlink_kbps,
                     local_subscription: s.local_subscription,
@@ -182,6 +226,7 @@ impl Function for Smf {
                     std::net::IpAddr::V4(a) if !a.is_unspecified() => Some(a),
                     _ => None,
                 },
+                gtpu_port: corus_gtpu::PORT,
                 ..N4Config::default()
             },
             upfs,
@@ -192,6 +237,10 @@ impl Function for Smf {
             chf_api_root: vs.chf_api_root,
             udsf_api_root: vs.udsf_api_root,
             usage_report_period: vs.usage_report_period,
+            redundant_5qis: vs.redundant_5qis,
+            atsss: vs.atsss,
+            atsss_steering_mode: vs.atsss_steering_mode,
+            atsss_pmf: vs.atsss_pmf,
             ..Config::default()
         })
     }

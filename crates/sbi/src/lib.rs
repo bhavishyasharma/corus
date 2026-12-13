@@ -20,6 +20,7 @@ pub mod client;
 mod error;
 mod json;
 pub mod multipart;
+pub mod nfstatus;
 pub mod nrf;
 pub mod oauth;
 mod patch;

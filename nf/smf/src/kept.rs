@@ -125,26 +125,47 @@ pub mod opt_volume {
     }
 }
 
-/// Serde for SDF filters: each a flow description (TS 29.214) and its
-/// direction, as strings.
+/// Serde for SDF filters: each an IP flow description (TS 29.214) as a
+/// string, or an Ethernet flow, and its direction.
 pub mod filters {
-    use corus_types::flow::{FlowDescription, FlowDirection};
+    use corus_types::flow::FlowDirection;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    pub fn serialize<S: Serializer>(f: &[(FlowDescription, FlowDirection)], ser: S) -> Result<S::Ok, S::Error> {
+    use crate::qos::{EthFlow, Filter};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Kept {
+        Ip(String),
+        Ethernet(EthFlow),
+    }
+
+    pub fn serialize<S: Serializer>(f: &[(Filter, FlowDirection)], ser: S) -> Result<S::Ok, S::Error> {
         f.iter()
-            .map(|(d, dir)| (d.to_string(), dir.as_str()))
+            .map(|(f, dir)| {
+                let f = match f {
+                    Filter::Ip(d) => Kept::Ip(d.to_string()),
+                    Filter::Ethernet(e) => Kept::Ethernet(*e),
+                };
+                (f, dir.as_str())
+            })
             .collect::<Vec<_>>()
             .serialize(ser)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<(FlowDescription, FlowDirection)>, D::Error> {
-        Vec::<(String, String)>::deserialize(de)?
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<(Filter, FlowDirection)>, D::Error> {
+        Vec::<(Kept, String)>::deserialize(de)?
             .into_iter()
-            .map(|(d, dir)| {
+            .map(|(f, dir)| {
+                let f = match f {
+                    Kept::Ip(d) => Filter::Ip(
+                        d.parse()
+                            .map_err(|e| serde::de::Error::custom(format!("{d:?}: {e:?}")))?,
+                    ),
+                    Kept::Ethernet(e) => Filter::Ethernet(e),
+                };
                 Ok((
-                    d.parse()
-                        .map_err(|e| serde::de::Error::custom(format!("{d:?}: {e:?}")))?,
+                    f,
                     dir.parse()
                         .map_err(|e| serde::de::Error::custom(format!("{dir:?}: {e:?}")))?,
                 ))
@@ -311,13 +332,18 @@ impl Smf {
                 continue;
             }
             if !context.address_released {
-                self.pool(context.upf, dnn).claim(context.ue_ipv4);
+                if let (Some(a), Some(p)) = (context.ue_ipv4, self.pool(context.upf, dnn)) {
+                    p.claim(a);
+                }
+                if let (Some(a), Some(p)) = (context.ue_ipv6, dnn.pool6.as_ref()) {
+                    p.claim(a);
+                }
             }
             let n4 = self.n4(context.upf);
             if !context.pfcp_released {
                 n4.set_remote_seid(context.local_seid, Some(context.upf_seid));
             }
-            n4.claim_teid(context.upf_n3.1);
+            n4.claim_teid(context.upf_n3.teid);
             if let Some(teid) = context.indirect_forwarding {
                 n4.claim_teid(teid);
             }

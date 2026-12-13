@@ -22,6 +22,7 @@ pub mod pdu_session;
 pub mod policy;
 pub mod pool;
 pub mod qos;
+pub mod ra;
 pub mod radius;
 pub mod secondary;
 pub mod security;
@@ -62,13 +63,15 @@ pub const SERVICES: &[Service] = &[
     },
 ];
 
-/// A data network in a slice, with its address pool (shared by the DNN's
-/// entries in other slices with the same pool).
+/// A data network in a slice, with its address pools: IPv4, IPv6, or
+/// both (each shared by the DNN's entries in other slices with the same
+/// pool).
 #[derive(Debug)]
 pub struct Dnn {
     pub config: DnnConfig,
     pub s_nssai: SNssai,
-    pub pool: Arc<Pool>,
+    pub pool: Option<Arc<Pool>>,
+    pub pool6: Option<Arc<pool::Pool6>>,
 }
 
 /// The SMF's shared state.
@@ -96,6 +99,65 @@ pub struct Smf {
     next_command: AtomicU64,
     /// The next Charging ID (TS 32.255): unique among the SMF's sessions.
     next_charging_id: std::sync::atomic::AtomicU32,
+    /// GTP-U with the UPF (CP to UP data forwarding: Router
+    /// Advertisements; UP to CP: Router Solicitations), on the N4 address.
+    gtpu: Option<Arc<tokio::net::UdpSocket>>,
+}
+
+impl Smf {
+    /// The SMF's GTP-U tunnel for a session's packets from the UPF: its
+    /// address and a TEID of the session's (its SEID's low 32 bits).
+    pub fn gtpu_tunnel(&self, local_seid: u64) -> Option<(std::net::Ipv4Addr, u32)> {
+        match self.gtpu.as_ref()?.local_addr().ok()?.ip() {
+            std::net::IpAddr::V4(a) => Some((a, local_seid as u32)),
+            std::net::IpAddr::V6(_) => None,
+        }
+    }
+
+    /// Where the SMF receives GTP-U.
+    pub fn gtpu_address(&self) -> Option<std::net::SocketAddr> {
+        self.gtpu.as_ref()?.local_addr().ok()
+    }
+
+    /// A G-PDU from the UPF: a UE's Router Solicitation (UP to CP data
+    /// forwarding, ADR 0007) is answered with a Router Advertisement.
+    async fn g_pdu_from_upf(&self, message: &[u8]) {
+        let Some(pdu) = corus_gtpu::parse_g_pdu(message) else {
+            return;
+        };
+        let p = pdu.payload;
+        let solicitation = p.first().is_some_and(|v| v >> 4 == 6) && p.get(6) == Some(&58) && p.get(40) == Some(&133);
+        if !solicitation {
+            return;
+        }
+        let context = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .find(|c| c.local_seid as u32 == pdu.teid && c.ue_ipv6.is_some())
+            .cloned();
+        if let Some(context) = context {
+            tracing::debug!(supi = %context.supi, "router solicitation; advertising");
+            self.router_advertisement(&context).await;
+        }
+    }
+
+    /// A Router Advertisement to the UE of an IPv6 session with its user
+    /// plane up (ADR 0007): through the UPF, which sends it down the UE's
+    /// tunnel.
+    pub async fn router_advertisement(&self, context: &SmContext) {
+        let (Some(prefix), Some((upf, teid)), Some(gtpu)) = (context.ue_ipv6, context.upf_cp, self.gtpu.as_ref())
+        else {
+            return;
+        };
+        let ra = ra::router_advertisement(prefix, u32::from(gsm::UE_IPV4_LINK_MTU));
+        let pdu = corus_gtpu::downlink_g_pdu(teid, gsm::DEFAULT_QFI, &ra);
+        match gtpu.send_to(&pdu, (upf, corus_gtpu::PORT)).await {
+            Ok(_) => tracing::debug!(supi = %context.supi, %prefix, "router advertisement sent"),
+            Err(e) => tracing::warn!(supi = %context.supi, error = %e, "sending a router advertisement failed"),
+        }
+    }
 }
 
 impl Smf {
@@ -146,14 +208,14 @@ impl Smf {
             .count()
     }
 
-    /// The pool the UE's address in `dnn` comes from on UPF `upf`: the UPF's
-    /// own for the DNN, or the DNN's.
-    pub(crate) fn pool(&self, upf: usize, dnn: &Dnn) -> Arc<Pool> {
+    /// The IPv4 pool the UE's address in `dnn` comes from on UPF `upf`:
+    /// the UPF's own for the DNN, or the DNN's, if it has one.
+    pub(crate) fn pool(&self, upf: usize, dnn: &Dnn) -> Option<Arc<Pool>> {
         self.upfs
             .get(upf)
             .and_then(|u| u.pools.get(&dnn.config.dnn.to_ascii_lowercase()))
-            .unwrap_or(&dnn.pool)
-            .clone()
+            .or(dnn.pool.as_ref())
+            .cloned()
     }
 
     /// The number of PDU sessions.
@@ -235,7 +297,9 @@ pub struct Serving {
 /// Start N4 and the NRF registration on an already bound SBI listener.
 pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc<Smf>, Serving)> {
     let local = listener.local_addr()?;
+    // Pools shared by the DNN's entries in several slices.
     let mut pools: HashMap<String, Arc<Pool>> = HashMap::new();
+    let mut pools6: HashMap<String, Arc<pool::Pool6>> = HashMap::new();
     let dnns = config
         .dnns
         .iter()
@@ -249,17 +313,41 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                 ),
                 None => None,
             };
+            let pool = match (d.pool.is_empty(), pools.get(&d.pool)) {
+                (true, _) => None,
+                (false, Some(p)) => Some(p.clone()),
+                (false, None) => {
+                    let p = Arc::new(Pool::parse(&d.pool)?);
+                    pools.insert(d.pool.clone(), p.clone());
+                    Some(p)
+                }
+            };
+            let pool6 = match d.ipv6_pool.as_deref() {
+                None => None,
+                Some(text) => match pools6.get(text) {
+                    Some(p) => Some(p.clone()),
+                    None => {
+                        let p = Arc::new(pool::Pool6::parse(text)?);
+                        pools6.insert(text.to_string(), p.clone());
+                        Some(p)
+                    }
+                },
+            };
+            anyhow::ensure!(
+                pool.is_some() || pool6.is_some(),
+                "DNN {}: an IPv4 or IPv6 pool is needed",
+                d.dnn
+            );
+            anyhow::ensure!(
+                !d.unstructured || (pool6.is_some() && d.unstructured_server.is_some()),
+                "DNN {}: Unstructured sessions need an ipv6-pool and an unstructured-server",
+                d.dnn
+            );
             Ok(Dnn {
                 config: d.clone(),
                 s_nssai: SNssai::new(d.sst, sd),
-                pool: match pools.get(&d.pool) {
-                    Some(p) => p.clone(),
-                    None => {
-                        let p = Arc::new(Pool::parse(&d.pool)?);
-                        pools.insert(d.pool.clone(), p.clone());
-                        p
-                    }
-                },
+                pool,
+                pool6,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -308,6 +396,20 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         .zip(&config.upfs)
         .map(|(n4, c)| upf::Upf::new(n4, c.clone()))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    // Its GTP-U endpoint, on the N4 address (ADR 0007).
+    let gtpu = match upfs.first().map(|u| u.n4.local_addr()) {
+        Some(Ok(a)) => {
+            let at = std::net::SocketAddr::new(a.ip(), config.n4.gtpu_port);
+            match tokio::net::UdpSocket::bind(at).await {
+                Ok(s) => Some(Arc::new(s)),
+                Err(e) => {
+                    tracing::warn!(%at, error = %e, "no GTP-U endpoint: no Router Advertisements");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
         let mut profile = nf_profile(nf_instance_id, "SMF", advertised(nrf_config, local), SERVICES);
         profile.smf_info = Some(smf_info(&dnns));
@@ -330,6 +432,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
         next_command: AtomicU64::new(1),
         next_charging_id: std::sync::atomic::AtomicU32::new(u32::from_be_bytes(seid) | 1),
+        gtpu,
     });
     events::Events::start(&smf);
     // Disconnect-Requests from the DN-AAAs.
@@ -342,6 +445,40 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
     }
     smf.restore(restored);
     tokio::spawn(smf.clone().write_contexts());
+    // G-PDUs from the UPF: Router Solicitations.
+    if let Some(socket) = smf.gtpu.clone() {
+        let weak = Arc::downgrade(&smf);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, _)) = socket.recv_from(&mut buf).await {
+                let Some(smf) = weak.upgrade() else { return };
+                smf.g_pdu_from_upf(&buf[..n]).await;
+            }
+        });
+    }
+    // Unsolicited Router Advertisements to active IPv6 sessions.
+    {
+        let weak = Arc::downgrade(&smf);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(ra::INTERVAL);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let Some(smf) = weak.upgrade() else { return };
+                let active: Vec<session::SmContext> = smf
+                    .contexts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .filter(|c| c.gnb_n3.is_some() && c.ue_ipv6.is_some())
+                    .cloned()
+                    .collect();
+                for context in &active {
+                    smf.router_advertisement(context).await;
+                }
+            }
+        });
+    }
     // Reports from the UPFs: downlink data, usage, and error indications.
     for (index, upf) in smf.upfs.iter().enumerate() {
         let Some(mut reports) = upf.n4.take_reports() else {
@@ -363,7 +500,36 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                         tokio::spawn(smf.upf_lost(index));
                     }
                     n4::Report::ErrorIndication(seid, teid, gnb) => {
-                        tokio::spawn(async move { smf.error_indication(seid, (gnb, teid)).await });
+                        tokio::spawn(async move { smf.error_indication(seid, teid, gnb).await });
+                    }
+                    n4::Report::QosMonitoring(seid, results) => {
+                        // Nothing consumes them yet (Nsmf_EventExposure, ADR 0008).
+                        for (srr, qfi, m) in results {
+                            tracing::info!(seid, srr, qfi, measurement = ?m, "QoS monitoring report");
+                        }
+                    }
+                    n4::Report::MacAddresses(seid, macs) => {
+                        tokio::spawn(smf.mac_addresses(seid, macs));
+                    }
+                    n4::Report::TscManagement(seid, containers) => {
+                        tokio::spawn(smf.tsc_report(seid, containers));
+                    }
+                    // Logged: what to do about the sessions on a failed
+                    // path is left for later (ADR 0012).
+                    n4::Report::UserPlanePaths(peers, true) => {
+                        for peer in peers {
+                            tracing::warn!(%peer, "the UPF reports a user plane path failure");
+                        }
+                    }
+                    n4::Report::UserPlanePaths(peers, false) => {
+                        for peer in peers {
+                            tracing::info!(%peer, "the UPF reports a user plane path recovered");
+                        }
+                    }
+                    n4::Report::PathQos(reports) => {
+                        for r in reports {
+                            tracing::info!(peer = %r.peer.address, trigger = r.trigger, information = ?r.information, "GTP-U path QoS report");
+                        }
                     }
                 }
             }
@@ -403,7 +569,8 @@ mod tests {
                 ..Default::default()
             },
             s_nssai: slice,
-            pool: Arc::new(Pool::parse("10.45.0.0/16").unwrap()),
+            pool: Some(Arc::new(Pool::parse("10.45.0.0/16").unwrap())),
+            pool6: None,
         };
         let info = smf_info(&[
             dnn("internet", SNssai::new(1, None)),

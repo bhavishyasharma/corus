@@ -12,7 +12,7 @@ use corus_smf::n4::{N4, Report};
 use corus_smf::session;
 use corus_upf::config::{Config, N3Config};
 use corus_upf::datapath::Memory;
-use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_RELAY, Bucket, Usage, be_key};
+use corus_upf_common::{ACTION_BUFFER, ACTION_DROP, ACTION_FORWARD, ACTION_TUNNEL, Bucket, Usage, be_key};
 use tokio::net::UdpSocket;
 
 const N3: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
@@ -28,6 +28,7 @@ async fn start() -> (
     let config = Config {
         n3: N3Config {
             address: N3,
+            address6: None,
             interface: "lo".into(),
         },
         ..Default::default()
@@ -47,11 +48,15 @@ async fn start() -> (
 async fn session_lifecycle_installs_rules() {
     let (memory, sessions, n4, _) = start().await;
 
-    let established = session::establish(&n4, 0x1001, UE, "internet", Default::default())
+    let established = session::establish(&n4, 0x1001, Some(UE), "internet", Default::default())
         .await
         .unwrap();
-    assert_eq!(established.upf_n3.0, N3, "the UPF chose an F-TEID on its N3 address");
-    let teid = established.upf_n3.1;
+    assert_eq!(
+        established.upf_n3.ipv4.unwrap(),
+        N3,
+        "the UPF chose an F-TEID on its N3 address"
+    );
+    let teid = established.upf_n3.teid;
     assert_eq!(sessions.count(), 1);
 
     let uplink = memory
@@ -72,7 +77,7 @@ async fn session_lifecycle_installs_rules() {
         .unwrap();
     assert_eq!(downlink.action, ACTION_DROP, "no gNB tunnel yet");
 
-    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     let downlink = memory
@@ -140,10 +145,10 @@ async fn retransmitted_requests_are_not_applied_twice() {
 async fn downlink_data_is_held_and_reported_once() {
     let (memory, _sessions, n4, _) = start().await;
     let mut reports = n4.take_reports().unwrap();
-    let established = session::establish(&n4, 0x2001, UE, "internet", Default::default())
+    let established = session::establish(&n4, 0x2001, Some(UE), "internet", Default::default())
         .await
         .unwrap();
-    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     session::buffer_downlink(&n4, established.upf_seid).await.unwrap();
@@ -174,7 +179,7 @@ async fn downlink_data_is_held_and_reported_once() {
     assert_eq!(seid, Some(Report::DownlinkData(0x2001)));
 
     // The UE is back on a new tunnel: the held packets go down it, in order.
-    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x88))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x88), None)
         .await
         .unwrap();
     assert_eq!(action(&memory), ACTION_FORWARD);
@@ -193,7 +198,7 @@ async fn usage_is_reported() {
     let established = session::establish(
         &n4,
         0x3001,
-        UE,
+        Some(UE),
         "internet",
         session::Rules {
             usage_period: 1,
@@ -203,7 +208,13 @@ async fn usage_is_reported() {
     )
     .await
     .unwrap();
-    let ue = be_key(UE.octets());
+    // Counted by UE and QoS flow: the SMF's default flow is QFI 1.
+    let ue = corus_upf_common::FlowPolicerKey {
+        session: memory.session_of(be_key(UE.octets())),
+        qfi: 1,
+        access: 0,
+        _pad: [0; 2],
+    };
     assert_eq!(
         memory.usage.lock().unwrap().get(&ue),
         Some(&Usage::default()),
@@ -255,16 +266,18 @@ async fn ambr_is_enforced() {
         ambr_kbps: Some((100_000, 2_000_000)),
         ..Default::default()
     };
-    let established = session::establish(&n4, 0x4001, UE, "internet", rules).await.unwrap();
+    let established = session::establish(&n4, 0x4001, Some(UE), "internet", rules)
+        .await
+        .unwrap();
     let ue = be_key(UE.octets());
-    let policer = memory.policers.lock().unwrap()[&ue];
+    let policer = memory.policers.lock().unwrap()[&memory.session_of(ue)];
     assert_eq!(policer.uplink, Bucket::for_rate(100_000_000));
     assert_eq!(policer.downlink.rate, 2_000_000_000 / 8, "octets per second");
     // A new Session-AMBR from the PCF.
     session::update_ambr(&n4, established.upf_seid, (10_000, 20_000))
         .await
         .unwrap();
-    let policer = memory.policers.lock().unwrap()[&ue];
+    let policer = memory.policers.lock().unwrap()[&memory.session_of(ue)];
     assert_eq!(policer.uplink, Bucket::for_rate(10_000_000));
     assert_eq!(policer.downlink, Bucket::for_rate(20_000_000));
     session::delete(&n4, established.upf_seid).await.unwrap();
@@ -278,18 +291,24 @@ async fn ambr_is_enforced() {
 async fn indirect_forwarding_and_end_marker() {
     let (memory, _, n4, _) = start().await;
     let target = Ipv4Addr::new(10, 200, 0, 3);
-    let established = session::establish(&n4, 0x1004, UE, "internet", Default::default())
+    let established = session::establish(&n4, 0x1004, Some(UE), "internet", Default::default())
         .await
         .unwrap();
     let seid = established.upf_seid;
-    session::forward_downlink(&n4, seid, (GNB, 0x77)).await.unwrap();
+    session::forward_downlink(&n4, seid, session::Tunnel::v4(GNB, 0x77), None)
+        .await
+        .unwrap();
 
-    let (address, teid) = session::create_forwarding(&n4, seid, (target, 0x88)).await.unwrap();
-    assert_eq!(address, N3);
-    assert_ne!(teid, established.upf_n3.1, "a tunnel of its own");
+    let relay = session::create_forwarding(&n4, seid, session::Tunnel::v4(target, 0x88))
+        .await
+        .unwrap();
+    let teid = relay.teid;
+    assert_eq!(relay.ipv4, Some(N3));
+    assert_ne!(teid, established.upf_n3.teid, "a tunnel of its own");
     let key = be_key(teid.to_be_bytes());
     let rule = memory.uplink.lock().unwrap().get(&key).copied().unwrap();
-    assert_eq!(rule.action, ACTION_RELAY);
+    assert_eq!(rule.action, ACTION_TUNNEL);
+    assert_eq!(rule.toward_ue, 1, "forwarded packets go to the UE");
     let packet = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 201, 0, 2, 10, 45, 0, 2];
     assert!(memory.uplink_g_pdu(key, &packet), "relayed");
     let (relayed, sent) = memory.sent.lock().unwrap().last().cloned().unwrap();
@@ -307,8 +326,10 @@ async fn indirect_forwarding_and_end_marker() {
     assert_eq!(downlink.gnb_ipv4, be_key(GNB.octets()));
 
     // The UE arrived: the downlink moves, with an End Marker to the source.
-    session::switch_downlink(&n4, seid, (target, 0x99)).await.unwrap();
-    assert_eq!(*memory.end_markers.lock().unwrap(), vec![(0x77, GNB)]);
+    session::switch_downlink(&n4, seid, session::Tunnel::v4(target, 0x99), false)
+        .await
+        .unwrap();
+    assert_eq!(*memory.end_markers.lock().unwrap(), vec![(0x77, GNB.into())]);
     let downlink = memory
         .downlink
         .lock()
@@ -318,7 +339,9 @@ async fn indirect_forwarding_and_end_marker() {
         .unwrap();
     assert_eq!(downlink.teid, be_key(0x99u32.to_be_bytes()));
     // A plain update sends none.
-    session::forward_downlink(&n4, seid, (GNB, 0x77)).await.unwrap();
+    session::forward_downlink(&n4, seid, session::Tunnel::v4(GNB, 0x77), None)
+        .await
+        .unwrap();
     assert_eq!(memory.end_markers.lock().unwrap().len(), 1);
 
     session::remove_forwarding(&n4, seid).await.unwrap();
@@ -358,8 +381,10 @@ async fn qos_flows() {
         qos: qos.clone(),
         ..Default::default()
     };
-    let established = session::establish(&n4, 0x5001, UE, "internet", rules).await.unwrap();
-    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+    let established = session::establish(&n4, 0x5001, Some(UE), "internet", rules)
+        .await
+        .unwrap();
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     let ue = be_key(UE.octets());
@@ -370,9 +395,10 @@ async fn qos_flows() {
     assert_eq!(memory.qfi(ue, server, 17, 5001), Some(1));
     assert_eq!(memory.qfi(ue, server, 1, 0), Some(1));
     let voice = FlowPolicerKey {
-        ue,
+        session: memory.session_of(ue),
         qfi: 2,
-        _pad: [0; 3],
+        access: 0,
+        _pad: [0; 2],
     };
     let policer = memory.flow_policers.lock().unwrap()[&voice];
     assert_eq!(policer.downlink, Bucket::for_rate(256_000));
@@ -390,8 +416,8 @@ async fn qos_flows() {
     session::update_flows(
         &n4,
         established.upf_seid,
-        established.upf_n3,
-        UE,
+        (established.upf_n3, None),
+        (Some(UE), None),
         "internet",
         &qos,
         &fewer,
@@ -405,8 +431,8 @@ async fn qos_flows() {
     session::update_flows(
         &n4,
         established.upf_seid,
-        established.upf_n3,
-        UE,
+        (established.upf_n3, None),
+        (Some(UE), None),
         "internet",
         &fewer,
         &qos,
@@ -430,11 +456,18 @@ async fn volume_quota_is_enforced() {
         volume_quota: Some(10_000),
         ..Default::default()
     };
-    let established = session::establish(&n4, 0x6001, UE, "internet", rules).await.unwrap();
-    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+    let established = session::establish(&n4, 0x6001, Some(UE), "internet", rules)
         .await
         .unwrap();
-    let ue = be_key(UE.octets());
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
+        .await
+        .unwrap();
+    let ue = corus_upf_common::FlowPolicerKey {
+        session: memory.session_of(be_key(UE.octets())),
+        qfi: 1,
+        access: 0,
+        _pad: [0; 2],
+    };
     let set = |up: u64, down: u64| {
         memory.usage.lock().unwrap().insert(
             ue,
@@ -453,7 +486,7 @@ async fn volume_quota_is_enforced() {
             .unwrap()
             .values()
             .all(|r| r.action == ACTION_FORWARD);
-        let downlink = memory.downlink.lock().unwrap()[&ue].action == ACTION_FORWARD;
+        let downlink = memory.downlink.lock().unwrap()[&be_key(UE.octets())].action == ACTION_FORWARD;
         uplink && downlink
     };
     assert!(forwarding());
@@ -475,10 +508,13 @@ async fn volume_quota_is_enforced() {
     assert_ne!(triggers & ies::report_trigger::VOLQU, 0, "a quota report");
     assert_eq!((usage.uplink_octets, usage.downlink_octets), (4_000, 7_000));
     assert!(!forwarding(), "traffic dropped once the quota is used up");
-    assert_eq!(memory.downlink.lock().unwrap()[&ue].action, ACTION_DROP);
+    assert_eq!(
+        memory.downlink.lock().unwrap()[&be_key(UE.octets())].action,
+        ACTION_DROP
+    );
 
     // A new quota: forwarding again, counted from now.
-    session::set_quota(&n4, established.upf_seid, 0, Some(5_000), None)
+    session::set_quota(&n4, established.upf_seid, (0, 0), Some(5_000), None)
         .await
         .unwrap();
     assert!(forwarding());
@@ -521,10 +557,10 @@ async fn gtpu_signalling() {
     );
 
     let mut reports = n4.take_reports().unwrap();
-    let established = session::establish(&n4, 0x7001, UE, "internet", Default::default())
+    let established = session::establish(&n4, 0x7001, Some(UE), "internet", Default::default())
         .await
         .unwrap();
-    session::forward_downlink(&n4, established.upf_seid, (GNB, 0x77))
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
         .await
         .unwrap();
     let ei = corus_gtpu::error_indication(0x77, GNB, 2152);
@@ -532,5 +568,141 @@ async fn gtpu_signalling() {
     let report = tokio::time::timeout(Duration::from_secs(5), reports.recv())
         .await
         .unwrap();
-    assert_eq!(report, Some(Report::ErrorIndication(0x7001, 0x77, GNB)));
+    assert_eq!(report, Some(Report::ErrorIndication(0x7001, 0x77, GNB.into())));
+}
+
+/// An IPv4v6 session (ADR 0007): downlink rules for the UE's IPv4 address
+/// and for its /64, one session, and the uplink rule knows both.
+#[tokio::test]
+async fn ipv4v6_sessions() {
+    let (memory, _, n4, _) = start().await;
+    let prefix: std::net::Ipv6Addr = "fd00:45::".parse().unwrap();
+    let rules = session::Rules {
+        ue_ipv6: Some(prefix),
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 0x8001, Some(UE), "internet", rules)
+        .await
+        .unwrap();
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
+        .await
+        .unwrap();
+    let v4 = memory.downlink.lock().unwrap()[&be_key(UE.octets())];
+    let v6 = memory.downlink6.lock().unwrap()[&corus_upf_common::be_key6(prefix.octets())];
+    assert_eq!(v4, v6, "the same rule, the same session");
+    assert_eq!(v6.action, ACTION_FORWARD);
+    let teid = established.upf_n3.teid;
+    let uplink = memory.uplink.lock().unwrap()[&be_key(teid.to_be_bytes())];
+    assert_eq!(uplink.ue_ipv6, corus_upf_common::be_key6(prefix.octets()));
+    assert_eq!(uplink.ue_ipv4, be_key(UE.octets()));
+    session::delete(&n4, established.upf_seid).await.unwrap();
+    assert!(memory.downlink6.lock().unwrap().is_empty());
+}
+
+/// IPv6 QoS flows (ADR 0007 step 6): an IPv6 remote's filter matches the
+/// UE's IPv6 traffic only; one with any remote matches both families.
+#[tokio::test]
+async fn ipv6_qos_flows() {
+    use corus_smf::qos::SessionQos;
+    let (memory, _, n4, _) = start().await;
+    let decision = serde_json::json!({
+        "pccRules": {
+            "voice": {
+                "flowInfos": [{ "flowDescription": "permit out 17 from 2001:db8::5 5000 to assigned", "flowDirection": "BIDIRECTIONAL" }],
+                "precedence": 10,
+                "refQosData": ["qos-voice"],
+            },
+            "web": {
+                "flowInfos": [{ "flowDescription": "permit out 6 from any 443 to assigned", "flowDirection": "DOWNLINK" }],
+                "precedence": 20,
+                "refQosData": ["qos-web"],
+            },
+        },
+        "qosDecs": {
+            "qos-voice": { "5qi": 1, "maxbrUl": "128 Kbps", "maxbrDl": "256 Kbps", "gbrUl": "64 Kbps", "gbrDl": "64 Kbps" },
+            "qos-web": { "5qi": 6 },
+        },
+    });
+    let mut qos = SessionQos::default();
+    qos.apply(&decision);
+    let prefix: std::net::Ipv6Addr = "fd00:45::".parse().unwrap();
+    let rules = session::Rules {
+        qos,
+        ue_ipv6: Some(prefix),
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 0x8101, Some(UE), "internet", rules)
+        .await
+        .unwrap();
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
+        .await
+        .unwrap();
+    let server: std::net::Ipv6Addr = "2001:db8::5".parse().unwrap();
+    let other: std::net::Ipv6Addr = "2001:db8::6".parse().unwrap();
+    // QFI 2 (voice), 3 (web), 1 (the default flow).
+    assert_eq!(memory.qfi6(prefix, server, 17, 5000), Some(2));
+    assert_eq!(memory.qfi6(prefix, other, 17, 5000), Some(1));
+    assert_eq!(memory.qfi6(prefix, other, 6, 443), Some(3));
+    let ue = be_key(UE.octets());
+    assert_eq!(memory.qfi(ue, be_key([1, 1, 1, 1]), 6, 443), Some(3), "IPv4 too");
+    assert_eq!(
+        memory.qfi(ue, be_key([32, 1, 13, 184]), 17, 5000),
+        Some(1),
+        "not an IPv4 address that looks like the IPv6 one"
+    );
+    session::delete(&n4, established.upf_seid).await.unwrap();
+    assert!(memory.flows.lock().unwrap().is_empty());
+}
+
+/// Router Solicitations (ADR 0007): the SMF's PDR for them makes an
+/// uplink flow to the CP function, and a packet the datapath hands up for
+/// it goes to the SMF in the FAR's GTP-U tunnel.
+#[tokio::test]
+async fn router_solicitations_go_to_the_smf() {
+    use corus_upf_common::ROUTE_CP;
+    let (memory, _, n4, _) = start().await;
+    let prefix: std::net::Ipv6Addr = "fd00:45::".parse().unwrap();
+    let smf = (Ipv4Addr::new(127, 0, 0, 9), 0x5e1d);
+    let rules = session::Rules {
+        ue_ipv6: Some(prefix),
+        smf_tunnel: Some(smf),
+        ..Default::default()
+    };
+    let established = session::establish(&n4, 0x8201, None, "internet", rules).await.unwrap();
+    session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x77), None)
+        .await
+        .unwrap();
+    let all_routers: std::net::Ipv6Addr = "ff02::2".parse().unwrap();
+    let index = {
+        let ul = memory.ul_flows.lock().unwrap();
+        let (key, value) = ul
+            .iter()
+            .find(|(k, _)| k.remote == all_routers.octets())
+            .expect("an uplink flow for router solicitations");
+        assert_eq!((key.proto, key.port, value.route), (58, 0, ROUTE_CP));
+        key.session
+    };
+    let teid = established.upf_n3.teid;
+    let uplink = memory.uplink.lock().unwrap()[&be_key(teid.to_be_bytes())];
+    assert_eq!(uplink.flows, 1, "the datapath looks the flows up");
+    assert_eq!(uplink.session, index);
+
+    let mut rs = vec![0x60, 0, 0, 0, 0, 8, 58, 255];
+    rs.extend_from_slice(&"fe80::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    rs.extend_from_slice(&all_routers.octets());
+    rs.extend_from_slice(&[133, 0, 0, 0, 0, 0, 0, 0]);
+    memory.uplink_for_cp(index, &rs);
+    let mut sent = None;
+    for _ in 0..100 {
+        if let Some(s) = memory.g_pdus.lock().unwrap().first().cloned() {
+            sent = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (octets, to) = sent.expect("the solicitation forwarded to the SMF");
+    assert_eq!(to, std::net::SocketAddr::from((smf.0, 2152)));
+    let pdu = corus_gtpu::parse_g_pdu(&octets).unwrap();
+    assert_eq!(pdu.teid, smf.1);
+    assert_eq!(pdu.payload, &rs[..]);
 }

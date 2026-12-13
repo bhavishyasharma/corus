@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 use corus_nas::gsm::GsmMessage;
 use corus_types::flow::{FlowDescription, FlowDirection, Local};
+
+use crate::qos::Filter;
 use serde_json::{Value, json};
 
 use crate::Smf;
@@ -189,13 +191,16 @@ fn packet_filter(mut c: &[u8]) -> Option<FlowDescription> {
         };
         let v = c.get(..n)?;
         match kind {
-            0x10 => f.remote = Some(ipv4(v)?),
+            0x10 => {
+                let (addr, len) = ipv4(v)?;
+                f.remote = Some((addr.into(), len));
+            }
             0x11 => {
                 let (addr, len) = ipv4(v)?;
                 if len != 32 {
                     return None;
                 }
-                f.local = Local::Address(addr);
+                f.local = Local::Address(addr.into());
             }
             0x30 => f.protocol = Some(v[0]),
             0x40 => f.local_ports = Some((port(v)?, port(v)?)),
@@ -229,11 +234,14 @@ fn filter_info(id: u8, f: &FlowDescription, d: FlowDirection) -> Value {
 
 /// `PacketFilterInfo`s for a rule's filters as the UE has them (packet
 /// filter IDs from 1, as [`crate::qos::qos_rules`] numbers them).
-fn existing_filters(filters: &[(FlowDescription, FlowDirection)]) -> Vec<Value> {
+fn existing_filters(filters: &[(Filter, FlowDirection)]) -> Vec<Value> {
     filters
         .iter()
         .enumerate()
-        .map(|(i, (f, d))| filter_info(i as u8 + 1, f, *d))
+        .filter_map(|(i, (f, d))| match f {
+            Filter::Ip(f) => Some(filter_info(i as u8 + 1, f, *d)),
+            Filter::Ethernet(_) => None,
+        })
         .collect()
 }
 
@@ -306,7 +314,9 @@ fn resource_requests(context: &SmContext, request: &GsmMessage) -> Result<Vec<Va
                             let i = usize::from(*id)
                                 .checked_sub(1)
                                 .ok_or(SEMANTIC_ERRORS_IN_PACKET_FILTERS)?;
-                            let (f, d) = filters.get(i).ok_or(SEMANTIC_ERRORS_IN_PACKET_FILTERS)?;
+                            let (Filter::Ip(f), d) = filters.get(i).ok_or(SEMANTIC_ERRORS_IN_PACKET_FILTERS)? else {
+                                return Err(SEMANTIC_ERRORS_IN_PACKET_FILTERS);
+                            };
                             gone.push(filter_info(*id, f, *d));
                         }
                         if gone.is_empty() || gone.len() >= filters.len() {
@@ -441,7 +451,7 @@ mod tests {
         let (id, d, c) = &r[0].filters[0];
         assert_eq!((*id, *d), (1, FlowDirection::Bidirectional));
         let f = packet_filter(c).unwrap();
-        assert_eq!(f.remote, Some((Ipv4Addr::new(10, 1, 2, 3), 32)));
+        assert_eq!(f.remote, Some((Ipv4Addr::new(10, 1, 2, 3).into(), 32)));
         assert_eq!(f.protocol, Some(17));
         assert_eq!(f.remote_ports, Some((5060, 5060)));
         assert_eq!(f.local, Local::Assigned);
@@ -477,8 +487,10 @@ mod tests {
             id: 3,
             precedence: 7,
             qfi: 2,
-            filters: vec![(f, FlowDirection::Uplink)],
+            filters: vec![(Filter::Ip(f), FlowDirection::Uplink)],
             gate: crate::qos::Gate::OPEN,
+            steer_uplink: None,
+            redirect: None,
         };
         let ie = crate::qos::qos_rules(&[rule], &[], &[]);
         let r = rules(&ie).unwrap();

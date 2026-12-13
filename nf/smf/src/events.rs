@@ -130,7 +130,10 @@ pub(crate) struct Session {
     pdu_session_id: u8,
     dnn: String,
     s_nssai: SNssai,
-    ue_ipv4: Ipv4Addr,
+    pdu_session_type: u8,
+    ue_ipv4: Option<Ipv4Addr>,
+    /// The UE's IPv6 /64 prefix.
+    ue_ipv6: Option<std::net::Ipv6Addr>,
     access: Access,
     qfis: Vec<u8>,
 }
@@ -150,7 +153,13 @@ impl From<&SmContext> for Session {
             pdu_session_id: c.pdu_session_id,
             dnn: c.dnn.clone(),
             s_nssai: c.s_nssai,
+            pdu_session_type: c.pdu_session_type,
             ue_ipv4: c.ue_ipv4,
+            // An Unstructured session's prefix is the SMF's own (its N6
+            // tunnel), not the UE's.
+            ue_ipv6: c
+                .ue_ipv6
+                .filter(|_| c.pdu_session_type != crate::gsm::PDU_SESSION_TYPE_UNSTRUCTURED),
             access: c.access.clone(),
             qfis: std::iter::once(crate::gsm::DEFAULT_QFI)
                 .chain(c.qos.flows().iter().map(|f| f.qfi))
@@ -384,6 +393,16 @@ impl Events {
 /// The `EventNotification` of `event` for `session`; `up` tells whether
 /// the session is established (for the address change).
 /// The report of `happened`, if there is something to tell.
+/// The session's addresses as `v4` and `v6` (an IPv6 prefix, `/64`).
+fn addresses(r: &mut Value, session: &Session, v4: &str, v6: &str) {
+    if let Some(a) = session.ue_ipv4 {
+        r[v4] = json!(a.to_string());
+    }
+    if let Some(p) = session.ue_ipv6 {
+        r[v6] = json!(format!("{p}/64"));
+    }
+}
+
 fn report(happened: Happened, session: &Session) -> Option<Value> {
     let mut r = json!({
         "event": happened.event(),
@@ -399,13 +418,13 @@ fn report(happened: Happened, session: &Session) -> Option<Value> {
         Happened::Established => {
             r["dnn"] = json!(session.dnn);
             r["snssai"] = crate::pdu_session::snssai_json(&session.s_nssai);
-            r["pduSessType"] = json!("IPV4");
+            r["pduSessType"] = json!(crate::policy::pdu_session_type_name(session.pdu_session_type));
             r["sscMode"] = json!("SSC_MODE_1");
-            r["ipv4Addr"] = json!(session.ue_ipv4.to_string());
+            addresses(&mut r, session, "ipv4Addr", "ipv6Prefix");
         }
         Happened::Released => {}
-        Happened::AddressAdded => r["adIpv4Addr"] = json!(session.ue_ipv4.to_string()),
-        Happened::AddressRemoved => r["reIpv4Addr"] = json!(session.ue_ipv4.to_string()),
+        Happened::AddressAdded => addresses(&mut r, session, "adIpv4Addr", "adIpv6Prefix"),
+        Happened::AddressRemoved => addresses(&mut r, session, "reIpv4Addr", "reIpv6Prefix"),
         Happened::Plmn => r["plmnId"] = access.plmn.clone()?,
         Happened::AccessType => r["accType"] = access.an_type.clone()?,
         Happened::RatType => r["ratType"] = access.rat_type.clone()?,

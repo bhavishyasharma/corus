@@ -30,7 +30,14 @@
 //! subscribes to the status of the NF types it keeps profiles of
 //! ([`status`]), so that a producer's change or departure takes effect at
 //! once rather than when the result expires.
+//!
+//! **Event exposure** (TS 29.570, [`events`]): the SCP counts what it
+//! forwards, per producer and consumer, and reports it to the NWDAFs and
+//! DCCFs that subscribe (its service `nscp-ee`, which it serves itself
+//! under the authorization every NF's services have; a request there with
+//! a target or discovery headers is forwarded like any other).
 
+pub mod events;
 pub mod status;
 
 pub mod config;
@@ -86,6 +93,9 @@ const HOP_BY_HOP: &[&str] = &[
 pub struct Candidate {
     pub nf_instance_id: String,
     pub api_root: String,
+    /// The service instance's ID (`serviceInstanceId`), if a service was
+    /// asked for.
+    pub service_instance_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -139,7 +149,6 @@ pub fn authorized(profiles: &[Value], nf_type: &str) -> Vec<Value> {
 }
 
 /// The SCP's shared state.
-#[derive(Debug)]
 pub struct Scp {
     pub config: Config,
     pub nf_instance_id: uuid::Uuid,
@@ -158,13 +167,67 @@ pub struct Scp {
     pub forwarded: AtomicUsize,
     /// The producers (apiRoots) requests have gone to.
     targets: Mutex<std::collections::HashSet<String>>,
+    /// What it forwarded, for event exposure.
+    pub events: events::Events,
+    /// This worker among the SCP's workers, sharing their store.
+    peers: corus_mns::peers::Peers,
+}
+
+impl std::fmt::Debug for Scp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scp")
+            .field("nf_instance_id", &self.nf_instance_id)
+            .field("api_root", &self.api_root)
+            .finish_non_exhaustive()
+    }
 }
 
 pub fn router(scp: Arc<Scp>) -> Router {
+    use axum::routing::{patch, post};
+    // Its own service, authorized as every NF's are; unless the request is
+    // for another (a target or discovery headers): then forwarded.
+    let own = Router::new()
+        .route(events::SUBSCRIPTIONS, post(events::create))
+        .route(
+            &format!("{}/{{id}}", events::SUBSCRIPTIONS),
+            patch(events::modify).delete(events::delete),
+        )
+        .route_layer(axum::middleware::from_fn(corus_sbi::authz::authorize))
+        .route_layer(axum::middleware::from_fn_with_state(scp.clone(), proxied));
     Router::new()
         .route(status::CALLBACK_PATH, axum::routing::post(status::notified))
+        .merge(own)
         .fallback(forward)
         .with_state(scp)
+}
+
+/// A request to the SCP's own service that is for another: forwarded.
+async fn proxied(
+    State(scp): State<Arc<Scp>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = request.headers();
+    let elsewhere = headers
+        .get(TARGET_API_ROOT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| !t.trim_end_matches('/').eq_ignore_ascii_case(&scp.api_root))
+        || headers.keys().any(|k| k.as_str().starts_with(DISCOVERY_PREFIX));
+    if !elsewhere {
+        return next.run(request).await;
+    }
+    use axum::extract::FromRequestParts;
+    let (mut parts, body) = request.into_parts();
+    let client = corus_sbi::server::ClientIdentity::from_request_parts(&mut parts, &())
+        .await
+        .unwrap_or_default();
+    let body = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => return SbiError::new(Cause::InvalidMsgFormat, format!("reading the body: {e}")).into_response(),
+    };
+    forward(State(scp), client, parts.method, parts.uri, parts.headers, body)
+        .await
+        .into_response()
 }
 
 fn unreachable(detail: String) -> SbiError {
@@ -214,11 +277,29 @@ pub fn candidates_of(profiles: &[Value], services: &[&str]) -> Vec<Candidate> {
         let Some(id) = profile["nfInstanceId"].as_str() else {
             continue;
         };
-        let api_root = if services.is_empty() {
-            corus_sbi::nrf::nf_api_root(profile)
+        let (api_root, service) = if services.is_empty() {
+            (corus_sbi::nrf::nf_api_root(profile), None)
         } else {
-            services.iter().find_map(|s| service_api_root(profile, s))
+            services
+                .iter()
+                .find_map(|s| service_api_root(profile, s).map(|r| (r, Some(*s))))
+                .map_or((None, None), |(r, s)| (Some(r), s))
         };
+        let service_instance_id = service.and_then(|name| {
+            profile["nfServices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(
+                    profile["nfServiceList"]
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|m| m.values()),
+                )
+                .find(|s| s["serviceName"] == name)
+                .and_then(|s| s["serviceInstanceId"].as_str())
+                .map(str::to_string)
+        });
         if let Some(api_root) = api_root {
             // Lower priority values first (TS 29.510 §6.1.6.2.2).
             let priority = profile["priority"].as_i64().unwrap_or(i64::MAX);
@@ -227,6 +308,7 @@ pub fn candidates_of(profiles: &[Value], services: &[&str]) -> Vec<Candidate> {
                 Candidate {
                     nf_instance_id: id.to_string(),
                     api_root,
+                    service_instance_id,
                 },
             ));
         }
@@ -315,6 +397,36 @@ impl Scp {
         });
     }
 
+    /// The NF instance at `api_root`, among those discovered.
+    fn producer_at(&self, api_root: &str, service: Option<&str>) -> Option<String> {
+        let same = |root: Option<String>| root.is_some_and(|r| r.trim_end_matches('/').eq_ignore_ascii_case(api_root));
+        for d in self.discovered().values() {
+            match &d.found {
+                Found::Producers(c) => {
+                    if let Some(c) = c.iter().find(|c| same(Some(c.api_root.clone()))) {
+                        return Some(c.nf_instance_id.clone());
+                    }
+                }
+                Found::Complete(profiles) => {
+                    for p in profiles {
+                        let root = service
+                            .and_then(|s| service_api_root(p, s))
+                            .or_else(|| corus_sbi::nrf::nf_api_root(p));
+                        if same(root) {
+                            return p["nfInstanceId"].as_str().map(str::to_string);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// This worker among the SCP's workers.
+    pub(crate) fn peers(&self) -> &corus_mns::peers::Peers {
+        &self.peers
+    }
+
     fn discovered(&self) -> std::sync::MutexGuard<'_, HashMap<String, Discovered>> {
         self.discovered.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -325,10 +437,13 @@ impl Scp {
     }
 }
 
-/// Send the request to `api_root`: the answer, or `None` if the producer
-/// could not be reached.
+/// Send the request to `api_root`, the producer `producer`: the answer, or
+/// `None` if the producer could not be reached. Counted for event
+/// exposure.
+#[allow(clippy::too_many_arguments)]
 async fn send(
     scp: &Scp,
+    producer: &events::Target,
     api_root: &str,
     method: &Method,
     path: &str,
@@ -341,7 +456,19 @@ async fn send(
         // A body without a Content-Type is passed on as it is.
         (!body.is_empty()).then(|| ("application/octet-stream", body.to_vec()))
     });
-    match scp.client.send_raw(method.clone(), &url, body, headers).await {
+    let started = Instant::now();
+    let result = scp.client.send_raw(method.clone(), &url, body, headers).await;
+    let outcome = match &result {
+        Ok((status, ..)) => events::Outcome::Answered {
+            status: *status,
+            took: started.elapsed(),
+        },
+        Err(e) => events::Outcome::Unreachable {
+            timeout: matches!(e, corus_sbi::client::ClientError::Transport(t) if t.is_timeout()),
+        },
+    };
+    scp.events.sent(producer.clone(), outcome);
+    match result {
         Ok(answer) => {
             let new = scp
                 .targets
@@ -391,6 +518,22 @@ async fn forward(
         .and_then(|v| v.to_str().ok())
         .map(|t| t.trim_end_matches('/').to_string());
     let discovery = discovery_query(&headers);
+    let service = path
+        .trim_start_matches('/')
+        .split(['/', '?'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let corus_sbi::server::ClientIdentity::Certificate(identity) = &client
+        && !identity.is_scp()
+        && let Some(id) = identity.nf_instance_id
+    {
+        scp.events.received(events::Target {
+            nf_instance_id: Some(id.to_string()),
+            nf_type: identity.nf_types.first().cloned(),
+            ..Default::default()
+        });
+    }
 
     // The headers to pass on: not this hop's, nor those for the SCP; and
     // this SCP in Via.
@@ -423,8 +566,26 @@ async fn forward(
             ));
         }
         tracing::debug!(%method, %path, %target, "forwarding");
-        let Some((status, headers, body)) =
-            send(&scp, &target, &method, &path, &out, &body, content_type.as_deref()).await
+        let producer = events::Target {
+            nf_instance_id: scp.producer_at(&target, service.as_deref()),
+            service_instance_id: None,
+            nf_type: service
+                .as_deref()
+                .and_then(corus_sbi::oauth::producer_nf_type)
+                .map(str::to_string),
+            service_name: service.clone(),
+        };
+        let Some((status, headers, body)) = send(
+            &scp,
+            &producer,
+            &target,
+            &method,
+            &path,
+            &out,
+            &body,
+            content_type.as_deref(),
+        )
+        .await
         else {
             return Err(unreachable(format!("{target} is not reachable")));
         };
@@ -465,14 +626,36 @@ async fn forward(
         return Err(unreachable(format!("no producer found for {discovery:?}")));
     }
     let start = scp.next.fetch_add(1, Ordering::Relaxed);
+    let nf_type = discovery
+        .iter()
+        .find(|(k, _)| k == "target-nf-type")
+        .map(|(_, v)| v.clone());
     for i in 0..candidates.len() {
         let c = &candidates[(start + i) % candidates.len()];
         tracing::debug!(%method, %path, target = %c.api_root, producer = %c.nf_instance_id, "forwarding (delegated discovery)");
-        if let Some((status, headers, body)) =
-            send(&scp, &c.api_root, &method, &path, &out, &body, content_type.as_deref()).await
+        let producer = events::Target {
+            nf_instance_id: Some(c.nf_instance_id.clone()),
+            service_instance_id: c.service_instance_id.clone(),
+            service_name: service.clone(),
+            nf_type: nf_type.clone(),
+        };
+        if let Some((status, headers, body)) = send(
+            &scp,
+            &producer,
+            &c.api_root,
+            &method,
+            &path,
+            &out,
+            &body,
+            content_type.as_deref(),
+        )
+        .await
         {
             scp.forwarded.fetch_add(1, Ordering::Relaxed);
             return Ok(answer(status, headers, body, Some(&c.nf_instance_id)));
+        }
+        if i + 1 < candidates.len() {
+            scp.events.reselected(producer);
         }
     }
     Err(unreachable(format!(
@@ -511,7 +694,37 @@ pub async fn serve_with<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_on(listener, config, shutdown, corus_mns::Store::memory(), started).await
+}
+
+/// [`run`], as one of the SCP's workers on `store`, which they share
+/// event exposure subscriptions and counts through.
+pub async fn run_on<F>(config: Config, shutdown: F, store: corus_mns::Store) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind(config.sbi.bind)
+        .await
+        .with_context(|| format!("binding {}", config.sbi.bind))?;
+    serve_on(listener, config, shutdown, store, |_| {}).await
+}
+
+/// The most workers an SCP has.
+const SLOTS: u16 = 16;
+
+/// [`serve_with`], as one of the SCP's workers on `store`.
+pub async fn serve_on<F>(
+    listener: TcpListener,
+    config: Config,
+    shutdown: F,
+    store: corus_mns::Store,
+    started: impl FnOnce(Arc<Scp>),
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let local = listener.local_addr()?;
+    let peers = store.peers(serde_json::json!({}), SLOTS).await;
     let nf_instance_id = config
         .nrf
         .as_ref()
@@ -521,7 +734,16 @@ where
     let client = SbiClient::new()?;
     let registration = config.nrf.as_ref().map(|nrf_config| {
         let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
-        let profile = nf_profile(nf_instance_id, "SCP", advertised(nrf_config, local), &[]);
+        let profile = nf_profile(
+            nf_instance_id,
+            "SCP",
+            advertised(nrf_config, local),
+            &[corus_sbi::nrf::Service {
+                name: events::SERVICE,
+                api_version_in_uri: "v1",
+                api_full_version: events::API_VERSION,
+            }],
+        );
         Registration::start(nrf, profile)
     });
     // By its FQDN over "https" (TS 33.310 §6.1.3c.3 NOTE 2).
@@ -540,12 +762,16 @@ where
         next: AtomicUsize::new(0),
         forwarded: AtomicUsize::new(0),
         targets: Mutex::default(),
+        events: events::Events::default(),
+        peers,
     });
     started(scp.clone());
     tracing::info!(addr = %local, %nf_instance_id, "SCP serving SBI");
     let renewal = tokio::spawn(status::keep(scp.clone()));
+    let reports = tokio::spawn(events::report(scp.clone()));
     let result = corus_sbi::server::serve_as_is(listener, router(scp.clone()), shutdown).await;
     renewal.abort();
+    reports.abort();
     scp.status.remove_all(&scp).await;
     if let Some(registration) = registration {
         registration.stop().await;

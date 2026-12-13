@@ -141,6 +141,12 @@ picks one in turn (Model D), from complete profiles it keeps current by
 subscribing to the producers' status. NFs reach the NRF directly. The NRF also
 notifies subscribers of NFs registering, changing and deregistering
 (NFStatusSubscribe and NFStatusNotify, TS 29.510 §5.2.2.5–§5.2.2.7).
+Every NF subscribes to the status of the NF types it discovers, each
+worker at its own address, so that what it discovered follows the NFs
+rather than only expiring (`corus_sbi::nfstatus`). The SCP exposes the
+statistics of what it forwards to NWDAFs and DCCFs (Nscp_EventExposure,
+TS 29.570); its workers share the subscriptions and their counts through
+their store, and one reports for all.
 
 AFs reach the core through the NEF (T8, TS 29.122). For monitoring events,
 the NEF subscribes at the UDM (Nudm_EE); the UDM takes the subscription to
@@ -222,9 +228,11 @@ userspace datapath.
     headers with a PDU session container (the QFI) and is redirected out of
     the N3 interface to the gNB.
   - QoS flows (from PCC rules): a downlink packet is matched to its flow by
-    source address, protocol and source port (the most specific match wins)
-    for its QFI, and each flow with an MBR is held to it, uplink by the QFI
-    the gNB marks. GBRs are signalled but not guaranteed: XDP does not
+    source address, protocol and source port (of the filters it matches,
+    the PDR with the lowest precedence wins) for its QFI. An uplink packet
+    the gNB marks with a flow's QFI must match that flow's uplink filters.
+    Each flow with an MBR is held to it; closed gates drop; GBR flows are
+    not held to the Session-AMBR. GBRs are not guaranteed: XDP does not
     schedule.
   - Maps: uplink rules keyed by TEID, downlink rules keyed by UE address,
     QoS flow keys and policers, rate limits (the Session-AMBR), usage
@@ -232,8 +240,9 @@ userspace datapath.
 - **Slow path:** GTP-U messages the programs do not forward reach userspace
   on the N3 address (`nf/upf/src/n3.rs`): Echo Requests are answered, G-PDUs
   on unknown TEIDs get an Error Indication (rate limited), Error
-  Indications from gNBs are reported to the SMF (ERIR), and G-PDUs and End
-  Markers on indirect forwarding tunnels are relayed. Buffered downlink
+  Indications from gNBs are reported to the SMF (ERIR), and End Markers and
+  G-PDUs too long to re-encapsulate in XDP are relayed down their tunnels
+  (N9, indirect forwarding). Buffered downlink
   packets (FAR action BUFF) come up through a ring buffer.
 - **Requirements:** Linux with XDP (generic XDP works for labs and CI, with
   lower throughput). Building the eBPF programs needs a pinned nightly

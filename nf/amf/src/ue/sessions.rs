@@ -58,6 +58,8 @@ pub enum Reached {
 /// Request types (TS 24.501 §9.11.3.47).
 const INITIAL_REQUEST: u8 = 1;
 const INITIAL_EMERGENCY_REQUEST: u8 = 3;
+/// An MA PDU session (ATSSS, TS 24.501 §9.11.2.14).
+const MA_PDU_REQUEST: u8 = 6;
 
 impl Ue {
     /// UL NAS TRANSPORT (TS 24.501 §5.4.5.2): 5GSM to the SMF.
@@ -148,6 +150,10 @@ impl Ue {
         // §4.3.2.2.1 step 3).
         if let Some(presence) = self.ladn_presence(dnn.as_deref()) {
             data["presenceInLadn"] = json!(presence);
+        }
+        // The UE asks for an MA PDU session (TS 23.502 §4.22.2.1).
+        if ies.half(iei::REQUEST_TYPE) == Some(MA_PDU_REQUEST) {
+            data["maRequestInd"] = json!(true);
         }
         let url = format!("{smf}/nsmf-pdusession/v1/sm-contexts");
         let parts = [Part::new("n1SmMsg", NAS, n1.clone())];

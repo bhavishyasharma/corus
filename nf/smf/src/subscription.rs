@@ -1,8 +1,8 @@
 //! The UE's session management subscription (Nudm_SDM sm-data, TS 29.503
 //! §5.2.2.2.8): whether it may use a DNN in a slice, and the Session-AMBR
 //! and default QoS (5QI, ARP) to give it, the PDU session types and SSC
-//! modes it may have, its static address and its charging
-//! characteristics.
+//! modes it may have, its static address, its charging characteristics,
+//! and the networks behind it (framed routes, TS 23.501 §5.6.14).
 
 use std::net::Ipv4Addr;
 
@@ -21,6 +21,9 @@ pub struct SessionPolicy {
     pub arp: crate::qos::Arp,
     /// The subscription's user plane security, if it says.
     pub up_security: Option<crate::security::Policy>,
+    /// Whether the UE may have an MA PDU session to the DNN (ATSSS,
+    /// `atsssAllowed`); allowed when there is no subscription to ask.
+    pub atsss_allowed: bool,
 }
 
 impl SessionPolicy {
@@ -32,6 +35,7 @@ impl SessionPolicy {
             five_qi: crate::gsm::DEFAULT_5QI,
             arp: crate::qos::Arp::default(),
             up_security: None,
+            atsss_allowed: true,
         }
     }
 
@@ -53,6 +57,7 @@ impl SessionPolicy {
                 .unwrap_or(crate::gsm::DEFAULT_5QI),
             arp: crate::qos::Arp::from_json(&qos["arp"], crate::qos::Arp::default()),
             up_security: crate::security::from_subscription(&c["upSecurity"]),
+            atsss_allowed: c["atsssAllowed"].as_bool().unwrap_or(false),
         }
     }
 }
@@ -62,9 +67,10 @@ impl SessionPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subscription {
     pub policy: SessionPolicy,
-    /// The PDU session types it may have (`pduSessionTypes`, default and
-    /// allowed); empty if the subscription does not say.
-    pub session_types: Vec<String>,
+    /// The PDU session types it may have (`pduSessionTypes`).
+    pub types: SubscribedTypes,
+    /// The networks behind the UE (framed routes).
+    pub framed_routes: Vec<corus_pfcp::ies::FramedRoute>,
     /// The SSC modes it may have (`sscModes`), likewise.
     pub ssc_modes: Vec<String>,
     /// Its static IPv4 address (`staticIpAddress`).
@@ -83,7 +89,8 @@ impl Subscription {
         };
         Subscription {
             policy: SessionPolicy::from_dnn_configuration(c, fallback),
-            session_types: listed(&c["pduSessionTypes"], "defaultSessionType", "allowedSessionTypes"),
+            types: SubscribedTypes::from_dnn_configuration(c),
+            framed_routes: framed_routes(c),
             ssc_modes: listed(&c["sscModes"], "defaultSscMode", "allowedSscModes"),
             static_ipv4: c["staticIpAddress"]
                 .as_array()
@@ -92,12 +99,6 @@ impl Subscription {
                 .find_map(|a| a["ipv4Addr"].as_str()?.parse().ok()),
             charging_characteristics: c["3gppChargingCharacteristics"].as_str().map(str::to_string),
         }
-    }
-
-    /// Whether it may have an IPv4 PDU session: IPV4, or IPV4V6 (of which
-    /// the SMF gives IPv4), is allowed.
-    pub fn ipv4_allowed(&self) -> bool {
-        self.session_types.is_empty() || self.session_types.iter().any(|t| t == "IPV4" || t == "IPV4V6")
     }
 
     /// Whether it may have SSC mode 1.
@@ -117,6 +118,85 @@ pub fn dnn_configuration(sm_data: &Value, dnn: &str) -> Option<Value> {
         .flat_map(|c| c.iter())
         .find(|(name, _)| name.eq_ignore_ascii_case(dnn))
         .map(|(_, c)| c.clone())
+}
+
+/// The PDU session types a DnnConfiguration allows (TS 29.503
+/// PduSessionTypes), as TS 24.501 numbers them: its default and the
+/// others. A configuration without them allows any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubscribedTypes {
+    pub default: Option<u8>,
+    pub allowed: Vec<u8>,
+}
+
+impl SubscribedTypes {
+    fn from_dnn_configuration(c: &Value) -> Self {
+        let number = |v: &Value| match v.as_str()? {
+            "IPV4" => Some(crate::gsm::PDU_SESSION_TYPE_IPV4),
+            "IPV6" => Some(crate::gsm::PDU_SESSION_TYPE_IPV6),
+            "IPV4V6" => Some(crate::gsm::PDU_SESSION_TYPE_IPV4V6),
+            "UNSTRUCTURED" => Some(crate::gsm::PDU_SESSION_TYPE_UNSTRUCTURED),
+            "ETHERNET" => Some(crate::gsm::PDU_SESSION_TYPE_ETHERNET),
+            _ => None,
+        };
+        let types = &c["pduSessionTypes"];
+        let default = number(&types["defaultSessionType"]);
+        let mut allowed: Vec<u8> = default.into_iter().collect();
+        allowed.extend(
+            types["allowedSessionTypes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(number),
+        );
+        SubscribedTypes { default, allowed }
+    }
+
+    /// Whether type `t` is allowed.
+    pub fn allows(&self, t: u8) -> bool {
+        self.allowed.is_empty() || self.allowed.contains(&t)
+    }
+
+    /// The types of `dnn` that this allows.
+    pub fn of(&self, dnn: &DnnConfig, ipv4: bool, ipv6: bool) -> crate::gsm::SessionTypes {
+        use crate::gsm::*;
+        let dual = self.allows(PDU_SESSION_TYPE_IPV4V6);
+        crate::gsm::SessionTypes {
+            ipv4: ipv4 && (dual || self.allows(PDU_SESSION_TYPE_IPV4)),
+            ipv6: ipv6 && (dual || self.allows(PDU_SESSION_TYPE_IPV6)),
+            ipv4v6: dual,
+            unstructured: dnn.unstructured && self.allows(PDU_SESSION_TYPE_UNSTRUCTURED),
+            ethernet: dnn.ethernet && self.allows(PDU_SESSION_TYPE_ETHERNET),
+            default: self.default,
+        }
+    }
+}
+
+/// A DnnConfiguration's framed routes (`ipv4FrameRouteList`,
+/// `ipv6FrameRouteList`: TS 29.503 FrameRouteInfo); unreadable ones are
+/// left out.
+pub fn framed_routes(c: &Value) -> Vec<corus_pfcp::ies::FramedRoute> {
+    let list = |key: &str, field: &str| {
+        c[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r[field].as_str())
+            .filter_map(|s| {
+                let route = corus_pfcp::ies::FramedRoute::parse(s);
+                if route.is_none() {
+                    tracing::warn!(route = s, "unreadable framed route in the subscription");
+                }
+                route
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut routes = list("ipv4FrameRouteList", "ipv4Mask");
+    routes.retain(|r| r.network.is_ipv4());
+    let mut v6 = list("ipv6FrameRouteList", "ipv6Prefix");
+    v6.retain(|r| r.network.is_ipv6());
+    routes.extend(v6);
+    routes
 }
 
 fn snssai_json(s: &SNssai) -> Value {
@@ -226,5 +306,43 @@ impl Smf {
             .flat_map(|c| c.iter())
             .map(|(name, c)| (name.clone(), c.clone()))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscribed_framed_routes() {
+        let routes = framed_routes(&json!({
+            "ipv4FrameRouteList": [{ "ipv4Mask": "198.51.100.0/24" }, { "ipv4Mask": "nonsense" }],
+            "ipv6FrameRouteList": [{ "ipv6Prefix": "2001:db8:100::/48" }, { "ipv6Prefix": "192.0.2.0/24" }],
+        }));
+        let text: Vec<String> = routes.iter().map(ToString::to_string).collect();
+        assert_eq!(text, ["198.51.100.0/24", "2001:db8:100::/48"]);
+        assert!(framed_routes(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn subscribed_types() {
+        let types = SubscribedTypes::from_dnn_configuration(&json!({
+            "pduSessionTypes": { "defaultSessionType": "ETHERNET", "allowedSessionTypes": ["IPV4"] }
+        }));
+        assert_eq!(types.default, Some(5));
+        assert!(types.allows(5) && types.allows(1) && !types.allows(3));
+        let dnn = DnnConfig {
+            ethernet: true,
+            ..Default::default()
+        };
+        let allowed = types.of(&dnn, true, true);
+        assert!(allowed.ethernet && allowed.ipv4 && !allowed.ipv6 && !allowed.ipv4v6);
+        // None given: any.
+        let any = SubscribedTypes::from_dnn_configuration(&json!({}));
+        assert!(any.allows(4) && any.default.is_none());
+        assert!(
+            !any.of(&DnnConfig::default(), true, false).ethernet,
+            "not an Ethernet DNN"
+        );
     }
 }

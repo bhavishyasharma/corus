@@ -20,13 +20,22 @@ pub const SMF: NodeId = NodeId::Ipv4(Ipv4Addr::new(10, 100, 0, 1));
 pub const WAIT: Duration = Duration::from_secs(5);
 
 pub async fn upf(n4: N4Config) -> (Arc<Memory>, Arc<Sessions>, SocketAddr) {
+    upf_with_config(Config {
+        n4,
+        ..Default::default()
+    })
+    .await
+}
+
+/// A UPF with `config`, its N3 on [`N3`].
+pub async fn upf_with_config(config: Config) -> (Arc<Memory>, Arc<Sessions>, SocketAddr) {
     let config = Config {
         n3: N3Config {
             address: N3,
+            address6: None,
             interface: "lo".into(),
         },
-        n4,
-        ..Default::default()
+        ..config
     };
     let memory = Arc::new(Memory::default());
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -35,6 +44,29 @@ pub async fn upf(n4: N4Config) -> (Arc<Memory>, Arc<Sessions>, SocketAddr) {
         .await
         .unwrap();
     (memory, sessions, addr)
+}
+
+/// A UPF with `config`'s data networks, and the routing of UEs to them.
+pub async fn upf_with_networks(
+    networks: Vec<corus_upf::config::N6Network>,
+) -> (Arc<Memory>, Arc<corus_upf::networks::Recorded>, SocketAddr) {
+    let config = Config {
+        n3: N3Config {
+            address: N3,
+            address6: None,
+            interface: "lo".into(),
+        },
+        n6_networks: networks,
+        ..Default::default()
+    };
+    let memory = Arc::new(Memory::default());
+    let routing = Arc::new(corus_upf::networks::Recorded::default());
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    corus_upf::serve_with(&config, socket, memory.clone(), routing.clone(), std::future::pending())
+        .await
+        .unwrap();
+    (memory, routing, addr)
 }
 
 /// Fast timers: Heartbeats every 100 ms, T1 100 ms, N1 2.
@@ -113,7 +145,7 @@ impl Peer {
                     t::FORWARDING_PARAMETERS,
                     vec![
                         ies::destination_interface(interface::ACCESS),
-                        OuterHeaderCreation { teid: 0x77, ipv4: GNB }.to_ie(),
+                        OuterHeaderCreation::v4(0x77, GNB).to_ie(),
                     ],
                 ),
             ],
@@ -192,7 +224,7 @@ pub fn forwarding_far() -> Ie {
                 t::FORWARDING_PARAMETERS,
                 vec![
                     ies::destination_interface(interface::ACCESS),
-                    OuterHeaderCreation { teid: 0x77, ipv4: GNB }.to_ie(),
+                    OuterHeaderCreation::v4(0x77, GNB).to_ie(),
                 ],
             ),
         ],

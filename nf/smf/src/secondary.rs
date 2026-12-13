@@ -333,8 +333,10 @@ impl Smf {
             (radius::attr::ACCT_STATUS_TYPE, status.to_be_bytes().to_vec()),
             (radius::attr::ACCT_SESSION_ID, session.session_id.as_bytes().to_vec()),
             (radius::attr::USER_NAME, session.user_name.clone()),
-            (radius::attr::FRAMED_IP_ADDRESS, c.ue_ipv4.octets().to_vec()),
         ];
+        if let Some(ue_ipv4) = c.ue_ipv4 {
+            attributes.push((radius::attr::FRAMED_IP_ADDRESS, ue_ipv4.octets().to_vec()));
+        }
         if let Some(msisdn) = c.gpsi.as_deref().and_then(|g| g.strip_prefix("msisdn-")) {
             attributes.push((radius::attr::CALLING_STATION_ID, msisdn.as_bytes().to_vec()));
         }
@@ -425,7 +427,7 @@ impl Smf {
                     let Some(s) = &c.dn_aaa else { return false };
                     dnns.iter().any(|(d, _)| c.dnn.eq_ignore_ascii_case(d))
                         && session_id.as_ref().is_none_or(|id| *id == s.session_id.as_bytes())
-                        && framed_ip.is_none_or(|ip| ip == c.ue_ipv4)
+                        && framed_ip.is_none_or(|ip| Some(ip) == c.ue_ipv4)
                         && user_name.as_ref().is_none_or(|u| *u == s.user_name)
                 })
                 .map(|(r, _)| r.clone())

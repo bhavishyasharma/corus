@@ -25,11 +25,21 @@ const GNB_TEID: u32 = 0x77;
 
 /// UL NAS TRANSPORT with a PDU SESSION ESTABLISHMENT REQUEST for "internet".
 fn establishment_request(psi: u8) -> GmmMessage {
-    establishment_request_in(psi, SNssai::new(1, None))
+    establishment_request_of(psi, 1)
 }
 
 /// [`establishment_request`] in `slice`.
 fn establishment_request_in(psi: u8, slice: SNssai) -> GmmMessage {
+    establishment_request_with(psi, 1, slice)
+}
+
+/// [`establishment_request`] for a PDU session type (TS 24.501 §9.11.4.11).
+fn establishment_request_of(psi: u8, pdu_session_type: u8) -> GmmMessage {
+    establishment_request_with(psi, pdu_session_type, SNssai::new(1, None))
+}
+
+/// [`establishment_request`] for a PDU session type, in `slice`.
+fn establishment_request_with(psi: u8, pdu_session_type: u8, slice: SNssai) -> GmmMessage {
     let mut sm = GsmMessage::new(
         psi,
         1,
@@ -37,7 +47,7 @@ fn establishment_request_in(psi: u8, slice: SNssai) -> GmmMessage {
             integrity_protection_max_data_rate: [0xff, 0xff],
         },
     );
-    sm.ies.set(gsm::iei::PDU_SESSION_TYPE, vec![1]).unwrap();
+    sm.ies.set(gsm::iei::PDU_SESSION_TYPE, vec![pdu_session_type]).unwrap();
     let mut ul = GmmMessage::new(GmmBody::UlNasTransport {
         payload_container_type: 1,
         payload_container: sm.encode().unwrap(),
@@ -186,10 +196,7 @@ async fn establish_and_release_on_deregistration() {
         .unwrap();
     assert_eq!(
         OuterHeaderCreation::from_ie(ohc).unwrap(),
-        OuterHeaderCreation {
-            teid: GNB_TEID,
-            ipv4: GNB_N3
-        }
+        OuterHeaderCreation::v4(GNB_TEID, GNB_N3)
     );
 
     // Deregistration releases the session at the SMF, which deletes it on the UPF.
@@ -556,6 +563,41 @@ async fn idle_with_session(gnb: &mut Gnb, ue: &mut Ue, upf: &FakeUpf) -> corus_n
     })
     .await;
     guti
+}
+
+/// The gNB lost the session's tunnel (a GTP-U Error Indication the UPF
+/// reports): the SMF deactivates the user plane, so the UPF buffers and
+/// notifies. A report for another tunnel changes nothing.
+#[tokio::test]
+async fn error_indication_deactivates_the_user_plane() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let _setup = gnb.recv().await;
+    gnb.send(setup_response(amf_id, 1)).await;
+    until("the downlink to the gNB", || {
+        last_far_action(upf) == Some(apply_action::FORW)
+    })
+    .await;
+
+    upf.report_error_indication(GNB_N3, GNB_TEID + 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        last_far_action(upf),
+        Some(apply_action::FORW),
+        "not the session's tunnel"
+    );
+
+    upf.report_error_indication(GNB_N3, GNB_TEID).await;
+    until("buffered downlink", || {
+        last_far_action(upf) == Some(apply_action::BUFF | apply_action::NOCP)
+    })
+    .await;
 }
 
 /// Downlink data for a UE in CM-IDLE: the UPF reports it, the SMF asks the
@@ -2020,11 +2062,11 @@ async fn answer_for_type(gnb: &mut Gnb, ue: &mut Ue, amf_id: u64, psi: u8, ty: u
     }
 }
 
-/// IPv4 sessions only: IPv4v6 is accepted as IPv4 with #50, IPv6 rejected
-/// with #50 (TS 24.501 §6.4.1.3).
+/// A DNN with IPv4 addresses only: IPv4v6 is accepted as IPv4 with #50,
+/// IPv6 rejected with #50 (TS 24.501 §6.4.1.3).
 #[tokio::test]
 async fn ipv4_only_sessions() {
-    let core = Core::start_with_smf().await;
+    let core = Core::start_with_smf_tweak(Box::new(|c: &mut corus_smf::Config| c.dnns[0].ipv6_pool = None)).await;
     let mut gnb = core.connect().await;
     assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
     let mut ue = Ue::new(0);
@@ -3446,7 +3488,11 @@ async fn sm_contexts_survive_an_smf_restart() {
     let (amf_id, _) = register(&mut gnb, &mut ue).await;
     active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
     for _ in 0..250 {
-        if kept_sm_contexts(&core, id).await.iter().any(|c| c["gnb_n3"].is_array()) {
+        if kept_sm_contexts(&core, id)
+            .await
+            .iter()
+            .any(|c| c["gnb_n3"].is_object())
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3454,7 +3500,7 @@ async fn sm_contexts_survive_an_smf_restart() {
     let kept = kept_sm_contexts(&core, id).await;
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(kept[0]["supi"], SUPI);
-    assert!(kept[0]["gnb_n3"].is_array(), "the user plane is up: {kept:?}");
+    assert!(kept[0]["gnb_n3"].is_object(), "the user plane is up: {kept:?}");
 
     // Another SMF instance like it (as after a restart).
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4458,4 +4504,134 @@ async fn secondary_authentication_rejected() {
     );
     assert_eq!(smf.session_count(), 0);
     assert_eq!(smf.authenticating_count(), 0);
+}
+
+/// IPv4v6 and IPv6 sessions (ADR 0007): the type the UE asks for, its PDU
+/// address (the interface identifier, then the IPv4 address), the gNB told
+/// the type, and the UPF the UE's /64.
+#[tokio::test]
+async fn ipv6_sessions() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    for (psi, asked, ngap_type) in [(1, 3, PDUSessionType::IPV4V6), (2, 2, PDUSessionType::IPV6)] {
+        let request = ue.protect(
+            header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+            &establishment_request_of(psi, asked),
+        );
+        gnb.uplink_nas(amf_id, RAN_ID, request).await;
+        let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+            ..
+        }) = gnb.recv().await
+        else {
+            panic!("expected a PDU session resource setup request")
+        };
+        use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+        let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+        let item = &items.0[0];
+        let dl = ue.read(&item.pdu_session_nas_pdu.as_ref().unwrap().0);
+        let GmmBody::DlNasTransport { payload_container, .. } = &dl.body else {
+            panic!("{dl:?}")
+        };
+        let accept = GsmMessage::decode(payload_container).unwrap();
+        let GsmBody::EstablishmentAccept { pdu_session_type, .. } = accept.body else {
+            panic!("{accept:?}")
+        };
+        assert_eq!(pdu_session_type, asked);
+        let address = accept.ies.get(gsm::iei::PDU_ADDRESS).unwrap();
+        assert_eq!(address[0], asked);
+        match asked {
+            3 => assert_eq!(address.len(), 1 + 8 + 4, "identifier and IPv4 address"),
+            _ => assert_eq!(address.len(), 1 + 8, "the identifier"),
+        }
+        assert!(accept.ies.get(gsm::iei::CAUSE).is_none(), "as asked");
+        let transfer: PDUSessionResourceSetupRequestTransfer =
+            decode_value(&item.pdu_session_resource_setup_request_transfer.0).unwrap();
+        use PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue as T;
+        let session_type = find_ie!(transfer.protocol_i_es, T::Id_PDUSessionType).unwrap();
+        assert_eq!(session_type.0, ngap_type);
+    }
+    // The UPF got the /64s: UE IP Addresses with IPv6.
+    let v6 = upf
+        .received(m::SESSION_ESTABLISHMENT_REQUEST)
+        .iter()
+        .flat_map(|r| r.all(t::CREATE_PDR).cloned().collect::<Vec<_>>())
+        .filter_map(|p| p.child(t::PDI).and_then(|pdi| pdi.child(t::UE_IP_ADDRESS)).cloned())
+        .filter_map(|u| corus_pfcp::ies::UeIp::from_ie(&u).ok())
+        .filter(|u| u.ipv6.is_some())
+        .count();
+    assert!(v6 >= 4, "uplink and downlink PDRs of both sessions: {v6}");
+    // With the user plane up, the SMF sends the UE a Router Advertisement
+    // with its /64, through the UPF's PDR for packets from the CP function.
+    let upf_gtpu = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, corus_gtpu::PORT))
+        .await
+        .unwrap();
+    gnb.send(setup_response(amf_id, 2)).await;
+    let mut buf = [0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), upf_gtpu.recv_from(&mut buf))
+        .await
+        .expect("a router advertisement")
+        .unwrap();
+    let pdu = corus_gtpu::parse_g_pdu(&buf[..n]).unwrap();
+    assert_eq!(pdu.teid, UPF_CP_TEID);
+    let ra = pdu.payload;
+    assert_eq!((ra[0] >> 4, ra[6], ra[7]), (6, 58, 255), "ICMPv6, hop limit 255");
+    assert_eq!(ra[40], 134, "a Router Advertisement");
+    let prefix = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&ra[72..88]).unwrap());
+    assert_eq!(prefix.segments()[..2], [0xfd00, 0x45], "the DNN's prefixes: {prefix}");
+
+    // The UE's Router Solicitations go to the SMF (PDR 5, its FAR 5 to the
+    // CP function), which answers with another advertisement.
+    let request = upf.received(m::SESSION_ESTABLISHMENT_REQUEST).pop().unwrap();
+    let rs_far = request
+        .all(t::CREATE_FAR)
+        .find(|f| f.child(t::FAR_ID) == Some(&corus_pfcp::ies::far_id(5)))
+        .expect("FAR 5")
+        .clone();
+    let outer = OuterHeaderCreation::from_ie(
+        rs_far
+            .child(t::FORWARDING_PARAMETERS)
+            .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
+            .unwrap(),
+    )
+    .unwrap();
+    let rs_pdr = request
+        .all(t::CREATE_PDR)
+        .find(|p| p.child(t::PDR_ID) == Some(&corus_pfcp::ies::pdr_id(5)))
+        .expect("PDR 5");
+    let filter = rs_pdr.child(t::PDI).and_then(|p| p.child(t::SDF_FILTER)).unwrap();
+    assert_eq!(
+        corus_pfcp::ies::read_sdf_filter(filter).unwrap().as_deref(),
+        Some("permit out 58 from ff02::2 to assigned")
+    );
+    let smf = core.smf.as_ref().unwrap();
+    assert_eq!(
+        outer.ipv4,
+        smf.gtpu_address().map(|a| match a.ip() {
+            std::net::IpAddr::V4(a) => a,
+            _ => panic!("IPv4"),
+        })
+    );
+    let mut rs = vec![0x60, 0, 0, 0, 0, 8, 58, 255];
+    rs.extend_from_slice(&"fe80::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    rs.extend_from_slice(&"ff02::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    rs.extend_from_slice(&[133, 0, 0, 0, 0, 0, 0, 0]);
+    let from_upf = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    from_upf
+        .send_to(
+            &corus_gtpu::uplink_g_pdu(outer.teid, 1, &rs),
+            smf.gtpu_address().unwrap(),
+        )
+        .await
+        .unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), upf_gtpu.recv_from(&mut buf))
+        .await
+        .expect("a solicited router advertisement")
+        .unwrap();
+    let pdu = corus_gtpu::parse_g_pdu(&buf[..n]).unwrap();
+    assert_eq!((pdu.teid, pdu.payload[40]), (UPF_CP_TEID, 134));
 }

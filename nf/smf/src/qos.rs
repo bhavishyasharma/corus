@@ -10,20 +10,41 @@
 //! session, so a policy update changes only what changed.
 
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use corus_types::flow::{FlowDescription, FlowDirection, Local};
 use serde_json::Value;
 
+/// An Ethernet flow from a PCC rule's `ethFlowDescription` (TS 29.514
+/// §5.6.2.17), as the UPF matches it: the peer's MAC address, the
+/// Ethertype and a VLAN ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct EthFlow {
+    /// The data network side's MAC address: the source of downlink frames,
+    /// the destination of uplink ones.
+    pub remote_mac: Option<[u8; 6]>,
+    pub ethertype: u16,
+    pub c_vid: Option<u16>,
+    pub s_vid: Option<u16>,
+}
+
+/// A PCC rule's packet filter: an IP flow for IP sessions, an Ethernet
+/// flow for Ethernet ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Filter {
+    Ip(FlowDescription),
+    Ethernet(EthFlow),
+}
+
 /// A packet filter and the direction it applies to.
-pub type Filter = (FlowDescription, FlowDirection);
+pub type DirectedFilter = (Filter, FlowDirection);
 
 /// A PCC rule as the SMF applies it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PccRule {
     pub precedence: u8,
     #[serde(with = "crate::kept::filters")]
-    pub filters: Vec<(FlowDescription, FlowDirection)>,
+    pub filters: Vec<(Filter, FlowDirection)>,
     /// Its QoS data's ID.
     pub qos: String,
     /// Its traffic control data's ID, if it has one.
@@ -127,14 +148,80 @@ pub struct Rule {
     pub id: u8,
     pub precedence: u8,
     pub qfi: u8,
-    pub filters: Vec<(FlowDescription, FlowDirection)>,
+    pub filters: Vec<(Filter, FlowDirection)>,
     pub gate: Gate,
+    /// The traffic steering policy for its uplink (TS 29.512 §5.6.2.10
+    /// `trafficSteeringPolIdUl`): the UPF's Forwarding Policy.
+    pub steer_uplink: Option<String>,
+    /// Where its uplink is redirected (`redirectInfo`, TS 29.512
+    /// §5.6.2.13), if redirection is enabled.
+    pub redirect: Option<corus_pfcp::ies::RedirectInformation>,
+}
+
+/// Traffic control data (TS 29.512 §5.6.2.10), as far as the UPF's
+/// forwarding goes: its gate, uplink steering and redirection.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct TrafficControl {
+    gate: Gate,
+    steer_uplink: Option<String>,
+    redirect: Option<Redirect>,
+}
+
+/// Where traffic is redirected: a PFCP Redirect Address Type and address.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Redirect {
+    address_type: u8,
+    address: String,
+}
+
+impl Redirect {
+    fn to_pfcp(&self) -> corus_pfcp::ies::RedirectInformation {
+        corus_pfcp::ies::RedirectInformation {
+            address_type: self.address_type,
+            address: self.address.clone(),
+            other: None,
+            port: None,
+        }
+    }
+}
+
+/// A `RedirectInformation` (TS 29.512 §5.6.2.13) that is enabled.
+fn redirect_info(v: &Value) -> Option<Redirect> {
+    use corus_pfcp::ies::redirect_address_type as ty;
+    if v["redirectEnabled"].as_bool() != Some(true) {
+        return None;
+    }
+    let address_type = match v["redirectAddressType"].as_str()? {
+        "IPV4_ADDR" => ty::IPV4,
+        "IPV6_ADDR" => ty::IPV6,
+        "URL" => ty::URL,
+        "SIP_URI" => ty::SIP_URI,
+        _ => return None,
+    };
+    Some(Redirect {
+        address_type,
+        address: v["redirectServerAddress"].as_str()?.to_string(),
+    })
 }
 
 impl Rule {
     /// The PFCP PDR IDs of its uplink and downlink SDF filters.
     pub fn pdr_ids(&self) -> (u16, u16) {
         (100 + 2 * u16::from(self.id), 101 + 2 * u16::from(self.id))
+    }
+
+    /// Whether its uplink needs a FAR of its own (steered or redirected).
+    pub fn own_uplink_far(&self) -> bool {
+        self.steer_uplink.is_some() || self.redirect.is_some()
+    }
+
+    /// The FAR of its uplink when it has its own; others share FAR 1.
+    pub fn uplink_far_id(&self) -> u32 {
+        if self.own_uplink_far() {
+            100 + u32::from(self.id)
+        } else {
+            1
+        }
     }
 
     pub fn directions(&self) -> (bool, bool) {
@@ -153,9 +240,14 @@ pub fn qer_id(qfi: u8) -> u32 {
 /// SMF bound them to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionQos {
+    /// Whether the session is an Ethernet one, whose PCC rules have
+    /// Ethernet flows, or an Unstructured one, which takes none: it has
+    /// only its default QoS flow.
+    ethernet: bool,
+    unstructured: bool,
     rules: BTreeMap<String, PccRule>,
     qos: BTreeMap<String, QosData>,
-    traffic: BTreeMap<String, Gate>,
+    traffic: BTreeMap<String, TrafficControl>,
     qfis: BTreeMap<String, u8>,
     rule_ids: BTreeMap<String, u8>,
 }
@@ -181,8 +273,90 @@ fn bitrate(v: &Value) -> Option<u64> {
     corus_sbi::bitrate::parse(v.as_str()?)
 }
 
+/// A `MacAddr48` (TS 29.571): six pairs of hex digits joined by `-`.
+fn mac_addr48(v: &Value) -> Result<Option<[u8; 6]>, String> {
+    let Some(s) = v.as_str() else { return Ok(None) };
+    let octets: Vec<u8> = s
+        .split('-')
+        .map(|o| {
+            if o.len() == 2 {
+                u8::from_str_radix(o, 16).ok()
+            } else {
+                None
+            }
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| format!("{s:?} is not a MAC address"))?;
+    octets
+        .try_into()
+        .map(Some)
+        .map_err(|_| format!("{s:?} is not a MAC address"))
+}
+
+/// Four hex digits, as a `u16`.
+fn hex16(s: &str) -> Option<u16> {
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    (s.len() == 4).then(|| u16::from_str_radix(s, 16).ok()).flatten()
+}
+
+/// The filters of an `EthFlowDescription` (TS 29.514 §5.6.2.17) with
+/// `direction`, as far as the UPF matches them: the peer's MAC address
+/// (the source of downlink frames, the destination of uplink ones), the
+/// Ethertype and one VLAN tag. A bidirectional flow with the peer's
+/// address becomes a downlink and an uplink filter, so that both the UE
+/// and the UPF see which address field it is. `vlanTags` are taken as
+/// 802.1Q Tag Control Information, four hex digits (PCP, DEI, VID), the
+/// C-TAG first and the S-TAG second.
+fn eth_filters(e: &Value, direction: FlowDirection) -> Result<Vec<(Filter, FlowDirection)>, String> {
+    if !e["fDesc"].is_null() {
+        return Err("the UPF does not match IP flows inside Ethernet flows".into());
+    }
+    if !e["destMacAddrEnd"].is_null() || !e["srcMacAddrEnd"].is_null() {
+        return Err("the UPF does not match MAC address ranges".into());
+    }
+    let ethertype = e["ethType"]
+        .as_str()
+        .and_then(hex16)
+        .ok_or("ethType must be four hex digits")?;
+    let mut vids = Vec::new();
+    for tag in e["vlanTags"].as_array().into_iter().flatten() {
+        let tci = tag
+            .as_str()
+            .and_then(hex16)
+            .ok_or("a VLAN tag must be four hex digits")?;
+        vids.push(tci & 0x0fff);
+    }
+    let (c_vid, s_vid) = match vids[..] {
+        [] => (None, None),
+        [c] => (Some(c), None),
+        _ => return Err("the UPF matches one VLAN tag, not a C-TAG and an S-TAG".into()),
+    };
+    let (source, destination) = (mac_addr48(&e["sourceMacAddr"])?, mac_addr48(&e["destMacAddr"])?);
+    // The UE side's address is not matched on.
+    let (remote, ue_side) = match direction {
+        FlowDirection::Uplink => (destination, source),
+        _ => (source, destination),
+    };
+    if ue_side.is_some() {
+        return Err("the UPF does not match the UE side's MAC address".into());
+    }
+    let flow = EthFlow {
+        remote_mac: remote,
+        ethertype,
+        c_vid,
+        s_vid,
+    };
+    Ok(match (direction, remote) {
+        (FlowDirection::Bidirectional, Some(_)) => vec![
+            (Filter::Ethernet(flow), FlowDirection::Downlink),
+            (Filter::Ethernet(flow), FlowDirection::Uplink),
+        ],
+        _ => vec![(Filter::Ethernet(flow), direction)],
+    })
+}
+
 /// A PCC rule, or its failure code and why.
-fn pcc_rule(v: &Value) -> Result<PccRule, (&'static str, String)> {
+fn pcc_rule(v: &Value, ethernet: bool) -> Result<PccRule, (&'static str, String)> {
     const FLOW: &str = "INCOR_FLOW_INFO";
     let precedence = v["precedence"]
         .as_u64()
@@ -199,17 +373,25 @@ fn pcc_rule(v: &Value) -> Result<PccRule, (&'static str, String)> {
         .ok_or(("MISS_FLOW_INFO", "no flowInfos".to_string()))?;
     let mut filters = Vec::new();
     for f in infos {
+        let eth = &f["ethFlowDescription"];
+        let direction = match f["flowDirection"].as_str().or(eth["fDir"].as_str()) {
+            Some(d) => d.parse::<FlowDirection>().map_err(|e| (FLOW, e.to_string()))?,
+            None => FlowDirection::Bidirectional,
+        };
+        if ethernet {
+            if eth.is_null() {
+                return Err((FLOW, "an Ethernet session's PCC rule needs ethFlowDescription".into()));
+            }
+            filters.extend(eth_filters(eth, direction).map_err(|e| (FLOW, e))?);
+            continue;
+        }
         let description: FlowDescription = f["flowDescription"]
             .as_str()
             .ok_or(("MISS_FLOW_INFO", "no flowDescription".to_string()))?
             .parse::<FlowDescription>()
             .map_err(|e| (FLOW, e.to_string()))?;
         description.datapath_supported().map_err(|e| (FLOW, e.to_string()))?;
-        let direction = match f["flowDirection"].as_str() {
-            Some(d) => d.parse::<FlowDirection>().map_err(|e| (FLOW, e.to_string()))?,
-            None => FlowDirection::Bidirectional,
-        };
-        filters.push((description, direction));
+        filters.push((Filter::Ip(description), direction));
     }
     if filters.len() > 15 {
         return Err((FLOW, "a PCC rule has at most 15 flows".into()));
@@ -222,17 +404,18 @@ fn pcc_rule(v: &Value) -> Result<PccRule, (&'static str, String)> {
     })
 }
 
-/// Traffic control data: its gate, or why it cannot be applied.
-fn traffic_control(v: &Value) -> Result<Gate, String> {
-    if v["redirectInfo"]["redirectEnabled"].as_bool() == Some(true)
-        || v["addRedirectInfo"].as_array().is_some_and(|r| !r.is_empty())
-    {
-        return Err("redirection is not supported".into());
+/// Traffic control data, or why it cannot be applied.
+fn traffic_control(v: &Value) -> Result<TrafficControl, String> {
+    if v["redirectInfo"]["redirectEnabled"].as_bool() == Some(true) && redirect_info(&v["redirectInfo"]).is_none() {
+        return Err("the redirect address cannot be used".into());
+    }
+    if v["addRedirectInfo"].as_array().is_some_and(|r| !r.is_empty()) {
+        return Err("more than one redirect address is not supported".into());
     }
     if v.get("routeToLocs").is_some_and(|r| !r.is_null()) || v.get("trafficSteeringPolIdDl").is_some() {
-        return Err("traffic steering is not supported".into());
+        return Err("only uplink traffic steering is supported".into());
     }
-    Ok(match v["flowStatus"].as_str() {
+    let gate = match v["flowStatus"].as_str() {
         Some("ENABLED-UPLINK") => Gate {
             uplink: true,
             downlink: false,
@@ -246,6 +429,11 @@ fn traffic_control(v: &Value) -> Result<Gate, String> {
             downlink: false,
         },
         _ => Gate::OPEN,
+    };
+    Ok(TrafficControl {
+        gate,
+        steer_uplink: v["trafficSteeringPolIdUl"].as_str().map(str::to_string),
+        redirect: redirect_info(&v["redirectInfo"]),
     })
 }
 
@@ -272,6 +460,23 @@ fn free(used: impl Iterator<Item = u8>, range: std::ops::RangeInclusive<u8>) -> 
 }
 
 impl SessionQos {
+    /// An Ethernet session's: its PCC rules need Ethernet flows.
+    pub fn ethernet() -> Self {
+        SessionQos {
+            ethernet: true,
+            ..Default::default()
+        }
+    }
+
+    /// An Unstructured session's: no PCC rules (TS 23.501 §5.6.10.3: a
+    /// single QoS flow, nothing to filter on).
+    pub fn unstructured() -> Self {
+        SessionQos {
+            unstructured: true,
+            ..Default::default()
+        }
+    }
+
     /// Apply an `SmPolicyDecision`'s PCC rules and QoS data: all of them at
     /// creation, or the changes of an update, where `null` removes one
     /// (TS 29.512 §4.2.3.2). Returns what changed.
@@ -324,7 +529,11 @@ impl SessionQos {
                 self.rules.remove(id);
                 continue;
             }
-            match pcc_rule(v) {
+            if self.unstructured {
+                tracing::warn!(pcc_rule = %id, "PCC rules do not apply to Unstructured sessions");
+                continue;
+            }
+            match pcc_rule(v, self.ethernet) {
                 Ok(r) => {
                     self.rules.insert(id.clone(), r);
                 }
@@ -437,17 +646,16 @@ impl SessionQos {
             .collect()
     }
 
-    /// A PCC rule as enforced: the rule, its QoS data and gate.
-    fn enforced(&self, id: &str) -> Option<(&PccRule, Option<&QosData>, Gate)> {
+    /// A PCC rule as enforced: the rule, its QoS data and traffic control.
+    fn enforced(&self, id: &str) -> Option<(&PccRule, Option<&QosData>, Option<&TrafficControl>)> {
         let r = self.rules.get(id)?;
-        Some((r, self.qos.get(&r.qos), self.gate(r)))
+        Some((r, self.qos.get(&r.qos), self.traffic_control_of(r)))
     }
 
     fn gate(&self, r: &PccRule) -> Gate {
         r.tc.as_ref()
             .and_then(|t| self.traffic.get(t))
-            .copied()
-            .unwrap_or(Gate::OPEN)
+            .map_or(Gate::OPEN, |t| t.gate)
     }
 
     /// `self`, the policy enforced, without the changes from `old` to
@@ -485,13 +693,18 @@ impl SessionQos {
             if let Some(tc) = &r.tc
                 && let Some(g) = old.traffic.get(tc)
             {
-                s.traffic.insert(tc.clone(), *g);
+                s.traffic.insert(tc.clone(), g.clone());
             }
         }
         // What no rule uses any more goes.
         let used: std::collections::BTreeSet<&String> = s.rules.values().map(|r| &r.qos).collect();
         s.qfis.retain(|q, _| used.contains(q));
         (s, undone)
+    }
+
+    /// A PCC rule's traffic control data.
+    fn traffic_control_of(&self, rule: &PccRule) -> Option<&TrafficControl> {
+        self.traffic.get(rule.tc.as_ref()?)
     }
 
     /// The QoS flows besides the default one, by QFI.
@@ -511,13 +724,13 @@ impl SessionQos {
     }
 
     /// The PCC rule behind QoS rule `rule_id`: its ID and filters.
-    pub fn pcc_rule_of(&self, rule_id: u8) -> Option<(&str, &[(FlowDescription, FlowDirection)])> {
+    pub fn pcc_rule_of(&self, rule_id: u8) -> Option<(&str, &[(Filter, FlowDirection)])> {
         let (id, _) = self.rule_ids.iter().find(|(_, r)| **r == rule_id)?;
         Some((id.as_str(), &self.rules.get(id)?.filters))
     }
 
     /// The PCC rules bound to QoS flow `qfi`: their IDs, filters and QoS.
-    pub fn pcc_rules_with_qfi(&self, qfi: u8) -> Vec<(&str, &[Filter], Option<&QosData>)> {
+    pub fn pcc_rules_with_qfi(&self, qfi: u8) -> Vec<(&str, &[DirectedFilter], Option<&QosData>)> {
         self.rules
             .iter()
             .filter(|(_, r)| self.qfis.get(&r.qos) == Some(&qfi))
@@ -543,6 +756,10 @@ impl SessionQos {
                     qfi: *self.qfis.get(&r.qos)?,
                     filters: r.filters.clone(),
                     gate: self.gate(r),
+                    steer_uplink: self.traffic_control_of(r).and_then(|tc| tc.steer_uplink.clone()),
+                    redirect: self
+                        .traffic_control_of(r)
+                        .and_then(|tc| tc.redirect.as_ref().map(Redirect::to_pfcp)),
                 })
             })
             .collect();
@@ -628,16 +845,34 @@ const REPLACE: u8 = 0b100;
 /// the remote address and ports, the protocol, the UE's ports.
 fn packet_filter_contents(f: &FlowDescription) -> Vec<u8> {
     let mut c = Vec::new();
-    if let Some((addr, len)) = f.remote {
-        let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
-        c.push(0x10);
-        c.extend_from_slice(&addr.octets());
-        c.extend_from_slice(&mask.to_be_bytes());
+    // IPv4 remote and local addresses with masks (0x10, 0x11); IPv6 ones
+    // with prefix lengths (0x21, 0x23).
+    match f.remote {
+        Some((IpAddr::V4(addr), len)) => {
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
+            c.push(0x10);
+            c.extend_from_slice(&addr.octets());
+            c.extend_from_slice(&mask.to_be_bytes());
+        }
+        Some((IpAddr::V6(addr), len)) => {
+            c.push(0x21);
+            c.extend_from_slice(&addr.octets());
+            c.push(len);
+        }
+        None => {}
     }
-    if let Local::Address(addr) = f.local {
-        c.push(0x11);
-        c.extend_from_slice(&addr.octets());
-        c.extend_from_slice(&[0xff; 4]);
+    match f.local {
+        Local::Address(IpAddr::V4(addr)) => {
+            c.push(0x11);
+            c.extend_from_slice(&addr.octets());
+            c.extend_from_slice(&[0xff; 4]);
+        }
+        Local::Address(IpAddr::V6(addr)) => {
+            c.push(0x23);
+            c.extend_from_slice(&addr.octets());
+            c.push(128);
+        }
+        _ => {}
     }
     if let Some(p) = f.protocol {
         c.extend_from_slice(&[0x30, p]);
@@ -659,6 +894,26 @@ fn packet_filter_contents(f: &FlowDescription) -> Vec<u8> {
     if c.is_empty() {
         c.push(0x01); // match-all
     }
+    c
+}
+
+/// A packet filter's contents from an Ethernet flow (TS 24.501 Table
+/// 9.11.4.13.1): the peer's MAC address as the destination of an uplink
+/// filter or the source of a downlink one, the VLAN IDs, the Ethertype.
+fn eth_packet_filter_contents(f: &EthFlow, direction: FlowDirection) -> Vec<u8> {
+    let mut c = Vec::new();
+    if let Some(mac) = f.remote_mac {
+        c.push(if direction == FlowDirection::Uplink { 0x81 } else { 0x82 });
+        c.extend_from_slice(&mac);
+    }
+    for (ty, vid) in [(0x83, f.c_vid), (0x84, f.s_vid)] {
+        if let Some(vid) = vid {
+            c.push(ty);
+            c.extend_from_slice(&(vid & 0x0fff).to_be_bytes());
+        }
+    }
+    c.push(0x87);
+    c.extend_from_slice(&f.ethertype.to_be_bytes());
     c
 }
 
@@ -684,7 +939,10 @@ fn qos_rule(rule_id: u8, op: u8, body: &[u8]) -> Vec<u8> {
 fn rule_ie(rule: &Rule, replace: bool) -> Vec<u8> {
     let mut body = vec![(rule.filters.len() as u8) & 0x0f];
     for (i, (f, d)) in rule.filters.iter().enumerate() {
-        let contents = packet_filter_contents(f);
+        let contents = match f {
+            Filter::Ip(f) => packet_filter_contents(f),
+            Filter::Ethernet(f) => eth_packet_filter_contents(f, *d),
+        };
         body.push(direction_bits(*d) << 4 | (i as u8 + 1));
         body.push(contents.len() as u8);
         body.extend_from_slice(&contents);
@@ -747,11 +1005,20 @@ pub fn flow_descriptions(flows: &[Flow], modified: &[u8], removed: &[u8]) -> Vec
 }
 
 /// The address that stands for `assigned` in a flow description, for the
-/// UPF: the UE's.
-pub fn for_upf(f: &FlowDescription, ue: Ipv4Addr) -> String {
+/// UPF: the UE's of the remote's family, or its only one if the remote is
+/// any. An IPv4v6 UE's filter with any remote stays `assigned`: it is for
+/// both families.
+pub fn for_upf(f: &FlowDescription, ue: Option<Ipv4Addr>, ue6: Option<std::net::Ipv6Addr>) -> String {
     let mut f = *f;
     if f.local == Local::Assigned {
-        f.local = Local::Address(ue);
+        let address = match (f.remote, ue, ue6) {
+            (Some((IpAddr::V4(_), _)), Some(a), _) | (None, Some(a), None) => Some(IpAddr::V4(a)),
+            (Some((IpAddr::V6(_), _)), _, Some(a)) | (None, None, Some(a)) => Some(IpAddr::V6(a)),
+            _ => None,
+        };
+        if let Some(a) = address {
+            f.local = Local::Address(a);
+        }
     }
     f.to_string()
 }
@@ -823,6 +1090,42 @@ mod tests {
     }
 
     #[test]
+    fn traffic_steering() {
+        let mut s = SessionQos::default();
+        let mut d = decision(true);
+        d["pccRules"]["voice"]["refTcData"] = json!(["tc-sfc"]);
+        d["traffContDecs"] = json!({ "tc-sfc": { "tcId": "tc-sfc", "trafficSteeringPolIdUl": "sfc" } });
+        s.apply(&d);
+        let voice = s.rules().into_iter().find(|r| r.qfi == 2).unwrap();
+        assert_eq!(voice.steer_uplink.as_deref(), Some("sfc"));
+        assert_eq!(voice.uplink_far_id(), 100 + u32::from(voice.id));
+        let web = s.rules().into_iter().find(|r| r.qfi == 3).unwrap();
+        assert_eq!((web.uplink_far_id(), web.steer_uplink), (1, None));
+        // The steering goes: the rule changes, nothing else.
+        let d = s.apply(&json!({ "traffContDecs": { "tc-sfc": { "tcId": "tc-sfc" } } }));
+        assert_eq!(d.rules.len(), 1);
+        assert_eq!(d.rules[0].steer_uplink, None);
+        assert!(!d.rules[0].own_uplink_far());
+        assert!(d.flows.is_empty() && d.removed_rules.is_empty());
+        // Redirected instead (TS 29.512 redirectInfo): its own FAR again.
+        let d = s.apply(
+            &json!({ "traffContDecs": { "tc-sfc": { "tcId": "tc-sfc", "redirectInfo": {
+            "redirectEnabled": true, "redirectAddressType": "IPV4_ADDR", "redirectServerAddress": "10.201.0.80",
+        } } } }),
+        );
+        let redirect = d.rules[0].redirect.as_ref().unwrap();
+        assert_eq!((redirect.address_type, redirect.address.as_str()), (0, "10.201.0.80"));
+        assert_eq!(d.rules[0].uplink_far_id(), 100 + u32::from(d.rules[0].id));
+        // Disabled: none.
+        let d = s.apply(
+            &json!({ "traffContDecs": { "tc-sfc": { "tcId": "tc-sfc", "redirectInfo": {
+            "redirectEnabled": false, "redirectAddressType": "IPV4_ADDR", "redirectServerAddress": "10.201.0.80",
+        } } } }),
+        );
+        assert_eq!(d.rules[0].redirect, None);
+    }
+
+    #[test]
     fn bad_rules_are_left_out() {
         let mut s = SessionQos::default();
         s.apply(&json!({
@@ -833,6 +1136,81 @@ mod tests {
             "qosDecs": { "q": { "5qi": 9 } },
         }));
         assert!(s.rules().is_empty() && s.flows().is_empty());
+    }
+
+    /// Ethernet sessions' PCC rules have Ethernet flows (TS 29.514
+    /// `ethFlowDescription`); IP ones are left out, and so are flows the
+    /// UPF does not match on.
+    /// An Unstructured session takes no PCC rules: only its default QoS
+    /// flow carries its traffic.
+    #[test]
+    fn unstructured_takes_no_pcc_rules() {
+        let mut s = SessionQos::unstructured();
+        s.apply(&json!({
+            "pccRules": {
+                "ip": { "flowInfos": [{ "flowDescription": "permit out 6 from any to assigned" }], "precedence": 5, "refQosData": ["q"] },
+                "eth": { "flowInfos": [{ "ethFlowDescription": { "ethType": "88B5" } }], "precedence": 7, "refQosData": ["q"] },
+            },
+            "qosDecs": { "q": { "5qi": 9 } },
+        }));
+        assert!(s.rules().is_empty());
+    }
+
+    #[test]
+    fn ethernet_flows() {
+        let mut s = SessionQos::ethernet();
+        let flow =
+            |eth: Value| json!({ "flowInfos": [{ "ethFlowDescription": eth }], "precedence": 7, "refQosData": ["q"] });
+        s.apply(&json!({
+            "pccRules": {
+                "plc": flow(json!({ "ethType": "88B5", "sourceMacAddr": "02-00-00-00-00-5e", "vlanTags": ["2007"] })),
+                "ptp": { "flowInfos": [{ "ethFlowDescription": { "ethType": "88f7" }, "flowDirection": "UPLINK" }], "precedence": 8, "refQosData": ["q"] },
+                "ip": { "flowInfos": [{ "flowDescription": "permit out 6 from any to assigned" }], "precedence": 5, "refQosData": ["q"] },
+                "ue-side": flow(json!({ "ethType": "0800", "destMacAddr": "02-00-00-00-00-0a" })),
+                "range": flow(json!({ "ethType": "0800", "sourceMacAddr": "02-00-00-00-00-01", "srcMacAddrEnd": "02-00-00-00-00-09" })),
+                "two-tags": flow(json!({ "ethType": "0800", "vlanTags": ["0001", "0002"] })),
+            },
+            "qosDecs": { "q": { "5qi": 9 } },
+        }));
+        let rules = s.rules();
+        assert_eq!(rules.len(), 2);
+        let server = [0x02, 0, 0, 0, 0, 0x5e];
+        let plc = EthFlow {
+            remote_mac: Some(server),
+            ethertype: 0x88b5,
+            c_vid: Some(7),
+            s_vid: None,
+        };
+        let plc_rule = rules.iter().find(|r| r.precedence == 7).unwrap();
+        // Bidirectional with the peer's address: a filter each way.
+        assert_eq!(
+            plc_rule.filters,
+            [
+                (Filter::Ethernet(plc), FlowDirection::Downlink),
+                (Filter::Ethernet(plc), FlowDirection::Uplink),
+            ]
+        );
+        let ptp = rules.iter().find(|r| r.precedence == 8).unwrap();
+        assert_eq!(ptp.directions(), (true, false));
+
+        // The UE's packet filters: source MAC (downlink), destination MAC
+        // (uplink), C-TAG VID, Ethertype.
+        let nas = qos_rules(std::slice::from_ref(plc_rule), &[], &[]);
+        let mut contents = vec![0x82, 0x02, 0, 0, 0, 0, 0x5e, 0x83, 0x00, 0x07, 0x87, 0x88, 0xb5];
+        let mut expected = vec![0x01 << 4 | 1, contents.len() as u8];
+        expected.extend_from_slice(&contents);
+        contents[0] = 0x81;
+        expected.extend_from_slice(&[0x02 << 4 | 2, contents.len() as u8]);
+        expected.extend_from_slice(&contents);
+        assert_eq!(&nas[4..4 + expected.len()], expected.as_slice());
+
+        // An IP session takes no Ethernet flows.
+        let mut ip = SessionQos::default();
+        ip.apply(&json!({
+            "pccRules": { "plc": flow(json!({ "ethType": "88B5" })) },
+            "qosDecs": { "q": { "5qi": 9 } },
+        }));
+        assert!(ip.rules().is_empty());
     }
 
     #[test]
@@ -947,8 +1325,34 @@ mod tests {
         );
         let f: FlowDescription = "permit out 17 from 10.201.0.2 5000 to assigned".parse().unwrap();
         assert_eq!(
-            for_upf(&f, Ipv4Addr::new(10, 45, 0, 2)),
+            for_upf(&f, Some(Ipv4Addr::new(10, 45, 0, 2)), None),
             "permit out 17 from 10.201.0.2 5000 to 10.45.0.2"
+        );
+        let ue6: std::net::Ipv6Addr = "fd00:45:0:1::".parse().unwrap();
+        let any: FlowDescription = "permit out 17 from any 5000 to assigned".parse().unwrap();
+        assert_eq!(
+            for_upf(&any, Some(Ipv4Addr::new(10, 45, 0, 2)), Some(ue6)),
+            "permit out 17 from any 5000 to assigned",
+            "for both families"
+        );
+        assert_eq!(
+            for_upf(&any, None, Some(ue6)),
+            "permit out 17 from any 5000 to fd00:45:0:1::"
+        );
+        let v6: FlowDescription = "permit out 17 from 2001:db8::5 to assigned".parse().unwrap();
+        assert_eq!(
+            for_upf(&v6, Some(Ipv4Addr::new(10, 45, 0, 2)), Some(ue6)),
+            "permit out 17 from 2001:db8::5 to fd00:45:0:1::"
+        );
+        assert_eq!(
+            packet_filter_contents(&v6)[..18],
+            [
+                [0x21].as_slice(),
+                &"2001:db8::5".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+                &[128]
+            ]
+            .concat()[..],
+            "IPv6 remote address/prefix length"
         );
     }
 }

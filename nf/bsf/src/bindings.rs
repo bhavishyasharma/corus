@@ -68,6 +68,19 @@ fn contains(prefix: &str, query: &str) -> bool {
     u128::from(net) & mask == u128::from(addr) & mask
 }
 
+/// Whether the IPv4 network `mask` (TS 29.571 Ipv4AddrMask, `addr/len`)
+/// contains `a`.
+fn ipv4_contains(mask: &str, a: Ipv4Addr) -> bool {
+    let Some((net, len)) = mask.split_once('/') else {
+        return false;
+    };
+    let (Ok(net), Ok(len)) = (net.parse::<Ipv4Addr>(), len.parse::<u32>()) else {
+        return false;
+    };
+    let mask = u32::MAX.checked_shl(32u32.saturating_sub(len)).unwrap_or(0);
+    len <= 32 && u32::from(net) & mask == u32::from(a) & mask
+}
+
 fn ipv4(v: &Value) -> Option<Ipv4Addr> {
     v.as_str()?.parse().ok()
 }
@@ -107,8 +120,16 @@ impl Query {
     }
 
     pub fn matches(&self, b: &Value) -> bool {
+        // An address the UE has, or one in a network behind it (its
+        // framed routes, TS 29.521 §5.2.2.3.2).
         if let Some(a) = self.ipv4_addr
             && ipv4(&b["ipv4Addr"]) != Some(a)
+            && !b["ipv4FrameRouteList"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|m| ipv4_contains(m, a))
         {
             return false;
         }
@@ -118,8 +139,9 @@ impl Query {
             return false;
         }
         if let Some(p) = &self.ipv6_prefix {
-            let prefixes =
-                std::iter::once(&b["ipv6Prefix"]).chain(b["addIpv6Prefixes"].as_array().into_iter().flatten());
+            let prefixes = std::iter::once(&b["ipv6Prefix"])
+                .chain(b["addIpv6Prefixes"].as_array().into_iter().flatten())
+                .chain(b["ipv6FrameRouteList"].as_array().into_iter().flatten());
             if !prefixes.filter_map(Value::as_str).any(|bp| contains(bp, p)) {
                 return false;
             }
@@ -243,6 +265,29 @@ mod tests {
 
     fn binding(ip: &str, supi: &str) -> Value {
         json!({ "supi": supi, "ipv4Addr": ip, "dnn": "internet", "snssai": { "sst": 1 }, "pcfId": "p" })
+    }
+
+    #[test]
+    fn framed_routes() {
+        let mut b = Bindings::default();
+        let mut framed = binding("10.45.0.2", "imsi-1");
+        framed["ipv4FrameRouteList"] = json!(["198.51.100.0/24"]);
+        framed["ipv6FrameRouteList"] = json!(["2001:db8:100::/48"]);
+        b.create("1".into(), framed);
+        let find = |q: Query| b.find(&q).map(|(id, _)| id.to_string());
+        let by4 = |a: &str| Query {
+            ipv4_addr: Some(a.parse().unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(find(by4("198.51.100.77")).as_deref(), Some("1"));
+        assert_eq!(find(by4("198.51.101.1")), None);
+        let by6 = Query {
+            ipv6_prefix: Some("2001:db8:100:5::1/128".into()),
+            ..Default::default()
+        };
+        assert_eq!(find(by6).as_deref(), Some("1"));
+        assert!(ipv4_contains("0.0.0.0/0", "192.0.2.1".parse().unwrap()));
+        assert!(!ipv4_contains("192.0.2.0/33", "192.0.2.1".parse().unwrap()));
     }
 
     #[test]

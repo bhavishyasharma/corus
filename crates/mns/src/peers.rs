@@ -10,7 +10,8 @@
 //!   come and go.
 //! - **Mail.** A worker sends octets to another by its slot. Mail to a
 //!   worker that went, or that waits more than [`MAIL_LIFETIME`], is lost.
-//! - **Records.** JSON values by kind and ID, the latest write winning.
+//! - **Records.** JSON values by kind and ID, the latest write winning;
+//!   listed by kind.
 //!
 //! On PostgreSQL a worker's slot is an advisory lock its own connection
 //! holds, so it goes with a worker that dies; in memory (tests) the workers
@@ -246,6 +247,53 @@ impl Peers {
             .bind(id)
             .fetch_optional(pool)
             .await?),
+        }
+    }
+
+    /// Every record of `kind`, by ID.
+    pub async fn list(&self, kind: &str) -> anyhow::Result<BTreeMap<String, Value>> {
+        match &self.inner {
+            Inner::Memory(m) => Ok(m
+                .peers
+                .lock()
+                .expect("peers lock")
+                .records
+                .iter()
+                .filter(|((k, _), _)| k == kind)
+                .map(|((_, id), v)| (id.clone(), v.clone()))
+                .collect()),
+            Inner::Postgres { pool, key, .. } => {
+                let rows: Vec<(String, Value)> =
+                    sqlx::query_as("SELECT id, value FROM mns_records WHERE key = $1 AND kind = $2")
+                        .bind(key)
+                        .bind(kind)
+                        .fetch_all(pool)
+                        .await?;
+                Ok(rows.into_iter().collect())
+            }
+        }
+    }
+
+    /// Remove the record `kind`/`id`; whether there was one.
+    pub async fn remove(&self, kind: &str, id: &str) -> anyhow::Result<bool> {
+        match &self.inner {
+            Inner::Memory(m) => Ok(m
+                .peers
+                .lock()
+                .expect("peers lock")
+                .records
+                .remove(&(kind.to_string(), id.to_string()))
+                .is_some()),
+            Inner::Postgres { pool, key, .. } => Ok(sqlx::query(
+                "DELETE FROM mns_records WHERE key = $1 AND kind = $2 AND id = $3",
+            )
+            .bind(key)
+            .bind(kind)
+            .bind(id)
+            .execute(pool)
+            .await?
+            .rows_affected()
+                > 0),
         }
     }
 }

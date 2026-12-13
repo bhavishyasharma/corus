@@ -83,19 +83,11 @@ async fn create(
             "n1SmMsg is not a PDU session establishment request",
         ));
     };
-    // IPv4 sessions in SSC mode 1 only, for now.
-    let type_cause = match gsm::session_type(&request) {
-        Ok(cause) => cause,
-        Err(gsm_cause) => {
-            tracing::warn!(psi, gsm_cause, "PDU session type or SSC mode not supported");
-            let sbi_cause = if gsm_cause == cause::NOT_SUPPORTED_SSC_MODE {
-                "SSC_DENIED"
-            } else {
-                "PDUTYPE_DENIED"
-            };
-            return Ok(create_error(psi, pti, gsm_cause, sbi_cause));
-        }
-    };
+    // SSC mode 1 only, for now.
+    if let Err(gsm_cause) = gsm::ssc_mode(&request) {
+        tracing::warn!(psi, gsm_cause, "SSC mode not supported");
+        return Ok(create_error(psi, pti, gsm_cause, "SSC_DENIED"));
+    }
     let supi =
         data.supi.as_ref().map(|s| s.to_string()).ok_or_else(|| {
             SbiError::new(Cause::MandatoryIeMissing, "no SUPI").with_invalid_param("/supi", "missing")
@@ -214,17 +206,25 @@ async fn create(
             }
         }
     };
-    // The PDU session type and SSC mode must be subscribed: an IPv4
-    // session in SSC mode 1, which is all this SMF offers.
-    if let Some(s) = subscription.as_ref().filter(|s| !s.ipv4_allowed()) {
-        tracing::warn!(%supi, dnn = %dnn.config.dnn, types = ?s.session_types, "IPv4 not subscribed");
-        let gsm_cause = if s.session_types.iter().any(|t| t == "IPV6") {
-            cause::PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED
-        } else {
-            cause::UNKNOWN_PDU_SESSION_TYPE
-        };
-        return Ok(create_error(psi, pti, gsm_cause, "PDUTYPE_DENIED"));
-    }
+    // The PDU session type: what the UE asks for, as the DNN (its address
+    // families, Ethernet, Unstructured) and the subscription allow (TS
+    // 24.501 §6.4.1, ADR 0010). The SSC mode must be subscribed: SSC mode
+    // 1, which is all this SMF offers.
+    let requested = request
+        .ies
+        .half(corus_nas::gsm::iei::PDU_SESSION_TYPE)
+        .map(|t| t & 0x07);
+    let types = subscription.as_ref().map(|s| s.types.clone()).unwrap_or_default();
+    let (pdu_session_type, type_cause) = match gsm::session_type(
+        requested,
+        types.of(&dnn.config, dnn.pool.is_some(), dnn.pool6.is_some()),
+    ) {
+        Ok(t) => t,
+        Err(c) => {
+            tracing::warn!(%supi, ?requested, dnn = %dnn.config.dnn, "PDU session type not allowed");
+            return Ok(create_error(psi, pti, c, "PDUTYPE_DENIED"));
+        }
+    };
     if let Some(s) = subscription.as_ref().filter(|s| !s.ssc_mode_1_allowed()) {
         tracing::warn!(%supi, dnn = %dnn.config.dnn, modes = ?s.ssc_modes, "SSC mode 1 not subscribed");
         return Ok(create_error(psi, pti, cause::NOT_SUPPORTED_SSC_MODE, "SSC_DENIED"));
@@ -256,6 +256,7 @@ async fn create(
         s_nssai,
         subscription,
         up_security,
+        pdu_session_type,
         type_cause,
         emergency,
         eap: None,
@@ -312,6 +313,7 @@ pub(crate) struct Establishing {
     pub s_nssai: SNssai,
     pub subscription: Option<crate::subscription::Subscription>,
     pub up_security: crate::security::UpSecurity,
+    pub pdu_session_type: u8,
     pub type_cause: Option<u8>,
     pub emergency: bool,
     /// The DN-AAA's EAP-Success, for the accept.
@@ -352,6 +354,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         s_nssai,
         subscription,
         up_security,
+        pdu_session_type,
         type_cause,
         emergency,
         eap,
@@ -363,6 +366,10 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     };
     let amf_instance_id = data.serving_nf_id.to_string();
     let subscribed = subscription.as_ref().map(|s| s.policy);
+    let framed_routes = subscription
+        .as_ref()
+        .map(|s| s.framed_routes.clone())
+        .unwrap_or_default();
     // The UPF (step 8): by DNN, slice and the UE's tracking area, then
     // load.
     let tac = serde_json::to_value(&data.ue_location)
@@ -374,18 +381,53 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         tracing::warn!(%supi, dnn = %dnn.config.dnn, ?tac, "no UPF for the session");
         return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
     };
-    // The UE's address (step 8), which the PCF learns too: the static one
-    // of its subscription, or one from the pool (the UPF's own, if it has
-    // one for the DNN).
+    // An overloaded UPF asks for fewer new sessions (TS 29.244 §6.2.9,
+    // ADR 0012).
+    if !smf.n4(upf).admits_session() {
+        tracing::warn!(%supi, "PDU session refused: the UPF is overloaded");
+        return Err((cause::INSUFFICIENT_RESOURCES, "INSUFFICIENT_RESOURCES_SLICE_DNN"));
+    }
+    // The UE's addresses (step 8), which the PCF learns too: IPv4, an IPv6
+    // /64 (ADR 0007), or both. The IPv4 one is the static one of its
+    // subscription (or the DN-AAA's), or one from the pool (the UPF's own,
+    // if it has one for the DNN). Ethernet and Unstructured sessions have
+    // none; an Unstructured session has an IPv6 /64 the UE does not see:
+    // its end of the N6 tunnel to the data network's server.
+    let unstructured = pdu_session_type == gsm::PDU_SESSION_TYPE_UNSTRUCTURED;
+    let wants_v4 = matches!(
+        pdu_session_type,
+        gsm::PDU_SESSION_TYPE_IPV4 | gsm::PDU_SESSION_TYPE_IPV4V6
+    );
+    let wants_v6 = matches!(
+        pdu_session_type,
+        gsm::PDU_SESSION_TYPE_IPV6 | gsm::PDU_SESSION_TYPE_IPV4V6 | gsm::PDU_SESSION_TYPE_UNSTRUCTURED
+    );
     let pool = smf.pool(upf, dnn);
-    let address = match framed_ip.or_else(|| subscription.as_ref().and_then(|s| s.static_ipv4)) {
-        Some(addr) => pool.claim(addr).then_some(addr),
-        None => pool.allocate(),
+    let ue_ipv4 = match (wants_v4, pool.as_ref()) {
+        (true, Some(pool)) => match framed_ip.or_else(|| subscription.as_ref().and_then(|s| s.static_ipv4)) {
+            Some(addr) => pool.claim(addr).then_some(addr),
+            None => pool.allocate(),
+        },
+        _ => None,
     };
-    let Some(ue_ipv4) = address else {
+    let ue_ipv6 = if wants_v6 {
+        dnn.pool6.as_ref().and_then(|p| p.allocate())
+    } else {
+        None
+    };
+    let release = |v4: Option<std::net::Ipv4Addr>, v6: Option<std::net::Ipv6Addr>| {
+        if let (Some(a), Some(p)) = (v4, pool.as_ref()) {
+            p.release(a);
+        }
+        if let (Some(a), Some(p)) = (v6, dnn.pool6.as_ref()) {
+            p.release(a);
+        }
+    };
+    if (wants_v4 && ue_ipv4.is_none()) || (wants_v6 && ue_ipv6.is_none()) {
         tracing::warn!(%supi, dnn = %dnn.config.dnn, "no address for the UE");
+        release(ue_ipv4, ue_ipv6);
         return Err((cause::INSUFFICIENT_RESOURCES, "INSUFFICIENT_RESOURCES"));
-    };
+    }
     // The PCF authorises the session's policy, if there is one (step 7).
     let session_info = crate::policy::SessionInfo {
         supi: &supi,
@@ -393,34 +435,47 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         dnn: &dnn.config.dnn,
         slice: s_nssai,
         ue_ipv4,
+        ue_ipv6,
+        pdu_session_type: crate::policy::pdu_session_type_name(pdu_session_type),
+        framed_routes: &framed_routes,
         notification_uri: format!("{}/nsmf-callback/v1/sm-policy-notify/{reference}", root.clone()),
     };
-    let mut qos = SessionQos::default();
+    let mut qos = match pdu_session_type {
+        gsm::PDU_SESSION_TYPE_ETHERNET => SessionQos::ethernet(),
+        gsm::PDU_SESSION_TYPE_UNSTRUCTURED => SessionQos::unstructured(),
+        _ => SessionQos::default(),
+    };
     let mut control = crate::policy::PolicyControl::default();
     let mut failures = Vec::new();
-    let (sm_policy, policy) = match smf.create_sm_policy(&session_info, subscribed).await {
+    let (sm_policy, policy, decision) = match smf.create_sm_policy(&session_info, subscribed).await {
         Some((uri, policy, decision)) => {
             let decision = control.take(&decision, chrono::Utc::now());
             failures = qos.apply_reporting(&decision).1;
-            (Some(uri), policy)
+            (Some(uri), policy, decision)
         }
         None => (
             None,
             subscribed.unwrap_or_else(|| crate::subscription::SessionPolicy::configured(&dnn.config)),
+            Value::Null,
         ),
     };
+    let asked = |trigger| crate::policy::requests(&decision, trigger).unwrap_or(false);
     let local_seid = smf.next_seid();
     let mut context = SmContext {
         supi: supi.clone(),
         pdu_session_id: psi,
         dnn: dnn.config.dnn.clone(),
         s_nssai,
+        pdu_session_type,
         ue_ipv4,
+        ue_ipv6,
         amf_instance_id,
         status_uri: data.sm_context_status_uri.to_string(),
         local_seid,
         upf_seid: 0,
-        upf_n3: (std::net::Ipv4Addr::UNSPECIFIED, 0),
+        upf_n3: session::Tunnel::default(),
+        upf_n3_redundant: None,
+        upf_cp: None,
         gnb_n3: None,
         extra_tunnels: Vec::new(),
         handover_target: None,
@@ -429,6 +484,8 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         indirect_forwarding: None,
         sm_policy,
         control,
+        ue_mac_ch: asked("UE_MAC_CH"),
+        tsn_bridge_info: asked("TSN_BRIDGE_INFO"),
         charging: None,
         policy,
         qos_at_ue: qos.clone(),
@@ -461,7 +518,21 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
             plmn: serde_json::to_value(&data.serving_network).ok(),
         },
         buffering: false,
+        // An MA PDU session, if the UE asked, the SMF does ATSSS and the
+        // subscription allows (TS 23.502 §4.22.2.1); else a single-access
+        // one.
+        multi_access: (data.ma_request_ind == Some(true) && smf.config.atsss && policy.atsss_allowed).then(|| {
+            session::MultiAccess {
+                mode: smf.config.atsss_steering_mode.value(),
+                pmf: smf.config.atsss_pmf,
+            }
+        }),
+        atsss: None,
+        bridge: None,
     };
+    if data.ma_request_ind == Some(true) && context.multi_access.is_none() {
+        tracing::info!(%supi, psi, "MA PDU session not allowed: a single-access one instead");
+    }
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut granted = None;
     let notify_uri = format!("{}/nsmf-callback/v1/charging-notify/{reference}", root.clone());
@@ -490,7 +561,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     };
     if refused {
         tracing::warn!(%supi, psi, "the CHF granted nothing; session refused");
-        pool.release(ue_ipv4);
+        release(ue_ipv4, ue_ipv6);
         if let Some(uri) = &context.sm_policy {
             smf.delete_sm_policy(uri).await;
         }
@@ -507,6 +578,28 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
             qos: qos.clone(),
             volume_quota: granted.map(|g| g.volume),
             volume_threshold: granted.and_then(|g| g.threshold_at()),
+            // An Unstructured session's address: its /64's ::1.
+            ue_ipv6: match ue_ipv6 {
+                Some(p) if unstructured => Some(std::net::Ipv6Addr::from(u128::from(p) | 1)),
+                other => other,
+            },
+            pdn_type: pdu_session_type,
+            framed_routes: framed_routes.clone(),
+            proxying: dnn.config.proxying,
+            ethernet_inactivity: dnn.config.ethernet_inactivity,
+            smf_tunnel: ue_ipv6.filter(|_| !unstructured).and(smf.gtpu_tunnel(local_seid)),
+            redundant: smf.config.redundant_5qis.contains(&policy.five_qi),
+            multi_access: context.multi_access,
+            tsc: dnn.config.tsc && pdu_session_type == gsm::PDU_SESSION_TYPE_ETHERNET,
+            n6_tunnel: dnn
+                .config
+                .unstructured_server
+                .filter(|_| unstructured)
+                .map(|s| corus_pfcp::ies::N6Tunnel {
+                    address: std::net::IpAddr::V6(*s.ip()),
+                    port: Some(s.port()),
+                }),
+            ..Default::default()
         },
     )
     .await
@@ -514,7 +607,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         Ok(e) => e,
         Err(e) => {
             tracing::warn!(%supi, error = %e, "PFCP session establishment failed");
-            pool.release(ue_ipv4);
+            release(ue_ipv4, ue_ipv6);
             if let Some(uri) = &context.sm_policy {
                 smf.delete_sm_policy(uri).await;
             }
@@ -526,13 +619,20 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     };
     context.upf_seid = established.upf_seid;
     context.upf_n3 = established.upf_n3;
+    context.upf_n3_redundant = established.upf_n3_redundant;
+    context.upf_cp = established.upf_cp;
+    context.atsss = established.atsss.clone();
+    context.bridge = established.bridge;
+    if let Some(b) = established.bridge {
+        tracing::info!(%supi, psi, bridge_id = b.bridge_id, ds_tt_port = b.port, "DS-TT port on the UPF's TSN bridge");
+    }
     smf.contexts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(reference.clone(), context.clone());
     smf.keep(&reference);
     smf.events.established(&(&context).into());
-    tracing::info!(%supi, psi, ue = %ue_ipv4, upf_teid = established.upf_n3.1, "PDU session created");
+    tracing::info!(%supi, psi, ue = ?ue_ipv4, ue_ipv6 = ?ue_ipv6, upf_n3 = %established.upf_n3, "PDU session created");
     if context.dn_aaa.is_some() {
         let (smf, context) = (smf.clone(), context.clone());
         tokio::spawn(async move { smf.account(&context, None).await });
@@ -563,7 +663,14 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     let accept = gsm::establishment_accept(gsm::Accept {
         pdu_session_id: psi,
         pti,
+        pdu_session_type,
+        cause: type_cause,
         ue_ipv4,
+        // The interface identifier the UE uses for its link-local address:
+        // any, the link being the session's own; the router's is ::1.
+        ue_ipv6_iid: ue_ipv6
+            .filter(|_| !unstructured)
+            .map(|_| (local_seid.max(2)).to_be_bytes()),
         s_nssai,
         dnn: &dnn.config.dnn,
         ambr: gsm::session_ambr(policy.ambr_uplink_kbps, policy.ambr_downlink_kbps),
@@ -572,7 +679,12 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
             gsm::extended_pco(
                 &gsm::requested_containers(epco),
                 &gsm::PcoAnswers {
-                    dns: &dnn.config.dns,
+                    dns: if ue_ipv4.is_some() { &dnn.config.dns } else { &[] },
+                    dns6: if ue_ipv6.is_some() && !unstructured {
+                        &dnn.config.dns6
+                    } else {
+                        &[]
+                    },
                     p_cscf: &dnn.config.p_cscf,
                     mtu: dnn.config.mtu,
                 },
@@ -580,9 +692,13 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         }),
         always_on_requested: gsm::always_on_requested(&request),
         qos: &context.qos,
-        cause: type_cause,
         eap,
     });
+    // The bridge to the PCF, and its containers to the UPF (ADR 0015).
+    if context.sm_policy.is_some() && context.bridge.is_some() {
+        tokio::spawn(smf.clone().tsn_bridge(reference.clone(), decision));
+    }
+
     let n2 = context.setup_transfer();
     let smf2 = smf.clone();
     tokio::spawn(async move {
@@ -800,7 +916,14 @@ async fn update(
                         "no gNB tunnel in the setup response transfer",
                     )
                 })?;
-                session::forward_downlink(smf.n4(context.upf), context.upf_seid, gnb)
+                // Redundant transmission: the gNB's second tunnel, if it
+                // gave one; without, the session goes on over one.
+                let second =
+                    n2::setup_response_redundant_tunnel(&n2.body).filter(|_| context.upf_n3_redundant.is_some());
+                if context.upf_n3_redundant.is_some() && second.is_none() {
+                    tracing::info!(supi = %context.supi, "no second gNB tunnel: no redundant transmission");
+                }
+                session::forward_downlink(smf.n4(context.upf), context.upf_seid, gnb, second)
                     .await
                     .map_err(|e| {
                         tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
@@ -816,7 +939,9 @@ async fn update(
                     c.buffering = false;
                 }
                 smf.keep(&reference);
-                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "user plane active");
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb, "user plane active");
+                // An IPv6 UE learns its prefix (ADR 0007).
+                smf.router_advertisement(&context).await;
                 // The data buffered for the UE goes to it now.
                 if context.buffering {
                     smf.events
@@ -836,7 +961,13 @@ async fn update(
                     smf2.tell_ue(&reference, false).await;
                     smf2.report_allocated(&reference).await;
                 });
-                return Ok(Multipart::new(json!({ "upCnxState": "ACTIVATED" }), vec![]).into_response());
+                let mut body = json!({ "upCnxState": "ACTIVATED" });
+                // The network accepted the MA PDU session (TS 29.502
+                // §6.1.6.2.3).
+                if context.multi_access.is_some() {
+                    body["maAcceptedInd"] = json!(true);
+                }
+                return Ok(Multipart::new(body, vec![]).into_response());
             }
             // The gNB could not set the session up, and the UE may have
             // got the ACCEPT all the same: the session is released towards
@@ -904,10 +1035,17 @@ async fn update(
                 let answer = match n2::modify_indication(&n2.body) {
                     Some(((gnb, flows), extra)) => {
                         let moved = context.gnb_n3 == Some(gnb)
-                            || match session::switch_downlink(smf.n4(context.upf), context.upf_seid, gnb).await {
+                            || match session::switch_downlink(
+                                smf.n4(context.upf),
+                                context.upf_seid,
+                                gnb,
+                                context.upf_n3_redundant.is_some(),
+                            )
+                            .await
+                            {
                                 Ok(()) => {
                                     smf.with_context(&reference, |c| c.gnb_n3 = Some(gnb));
-                                    tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "downlink moved by the gNB");
+                                    tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb, "downlink moved by the gNB");
                                     true
                                 }
                                 Err(e) => {
@@ -975,7 +1113,7 @@ async fn update(
                     SbiError::new(Cause::MandatoryIeIncorrect, "no gNB tunnel in the path switch transfer")
                 })?;
                 smf.switch_downlink(&reference, &context, gnb).await?;
-                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "path switched");
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb, "path switched");
                 // The flows the target did not accept go.
                 let accepted = n2::path_switch_accepted(&n2.body);
                 let failed: Vec<u8> = std::iter::once(gsm::DEFAULT_QFI)
@@ -989,7 +1127,7 @@ async fn update(
                     "n2SmInfo": { "contentId": "n2SmInfo" },
                     "n2SmInfoType": info_type::PATH_SWITCH_REQ_ACK,
                 });
-                let transfer = n2::path_switch_acknowledge_transfer(context.upf_n3.0, context.upf_n3.1);
+                let transfer = n2::path_switch_acknowledge_transfer(context.upf_n3);
                 return Ok(Multipart::new(body, vec![Part::new("n2SmInfo", NGAP, transfer)]).into_response());
             }
             other => {
@@ -1108,6 +1246,13 @@ async fn sm_policy_update(
     if !decision.is_object() {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
+    if let Some(asked) = crate::policy::requests(decision, "UE_MAC_CH") {
+        smf.with_context(&reference, |c| c.ue_mac_ch = asked);
+    }
+    smf.tsn_asked(&reference, decision);
+    if !crate::policy::tsc_containers(decision).is_empty() {
+        tokio::spawn(smf.clone().tsc_relay(reference.clone(), decision.clone()));
+    }
     let failures = smf.enforce(&reference, decision).await;
     if failures.is_empty() {
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -1201,20 +1346,26 @@ impl Smf {
         &self,
         reference: &str,
         context: &SmContext,
-        gnb: (std::net::Ipv4Addr, u32),
+        gnb: session::Tunnel,
     ) -> Result<(), SbiError> {
         // The target has its own tunnels: the source's additional ones go.
         self.set_extra_tunnels(reference, Vec::new()).await;
-        session::switch_downlink(self.n4(context.upf), context.upf_seid, gnb)
-            .await
-            .map_err(|e| {
-                tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
-                SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
-            })?;
+        session::switch_downlink(
+            self.n4(context.upf),
+            context.upf_seid,
+            gnb,
+            context.upf_n3_redundant.is_some(),
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
+            SbiError::new(Cause::SystemFailure, "the UPF did not update the session")
+        })?;
         self.with_context(reference, |c| {
             c.gnb_n3 = Some(gnb);
             c.handover_target = None;
         });
+        self.router_advertisement(context).await;
         Ok(())
     }
 
@@ -1266,8 +1417,8 @@ impl Smf {
             && let Err(e) = session::update_flows(
                 self.n4(context.upf),
                 context.upf_seid,
-                context.upf_n3,
-                context.ue_ipv4,
+                (context.upf_n3, context.upf_n3_redundant),
+                (context.ue_ipv4, context.ue_ipv6),
                 &context.dnn,
                 &context.qos,
                 &qos,
@@ -1489,7 +1640,7 @@ impl Smf {
 
     /// The session's additional downlink tunnels are now `extra`: the UPF
     /// sends each QoS flow down its tunnel.
-    async fn set_extra_tunnels(&self, reference: &str, extra: Vec<session::Tunnel>) {
+    async fn set_extra_tunnels(&self, reference: &str, extra: Vec<session::ExtraTunnel>) {
         let Ok(c) = self.context(reference) else { return };
         if c.extra_tunnels == extra {
             return;
@@ -1534,8 +1685,16 @@ impl Smf {
             return;
         }
         tracing::warn!(%supi, psi, ?qfis, "QoS flows the gNB could not set up are removed");
-        if let Err(e) =
-            session::update_flows(self.n4(c.upf), c.upf_seid, c.upf_n3, c.ue_ipv4, &c.dnn, &c.qos, &new).await
+        if let Err(e) = session::update_flows(
+            self.n4(c.upf),
+            c.upf_seid,
+            (c.upf_n3, c.upf_n3_redundant),
+            (c.ue_ipv4, c.ue_ipv6),
+            &c.dnn,
+            &c.qos,
+            &new,
+        )
+        .await
         {
             tracing::warn!(%supi, error = %e, "removing the QoS flows from the UPF failed");
         }
@@ -1593,8 +1752,16 @@ impl Smf {
                 tracing::warn!(%supi, error = %e, "PFCP session modification failed");
             }
         }
-        if let Err(e) =
-            session::update_flows(self.n4(c.upf), c.upf_seid, c.upf_n3, c.ue_ipv4, &c.dnn, &c.qos, &qos).await
+        if let Err(e) = session::update_flows(
+            self.n4(c.upf),
+            c.upf_seid,
+            (c.upf_n3, c.upf_n3_redundant),
+            (c.ue_ipv4, c.ue_ipv6),
+            &c.dnn,
+            &c.qos,
+            &qos,
+        )
+        .await
         {
             tracing::warn!(%supi, error = %e, "undoing the QoS flows on the UPF failed");
         }
@@ -1735,7 +1902,7 @@ impl Smf {
                     Some((tunnel, flows)) => {
                         match session::create_forwarding(self.n4(context.upf), context.upf_seid, *tunnel).await {
                             Ok(relay) => {
-                                self.with_context(reference, |c| c.indirect_forwarding = Some(relay.1));
+                                self.with_context(reference, |c| c.indirect_forwarding = Some(relay.teid));
                                 Some((relay, flows.as_slice()))
                             }
                             Err(e) => {
@@ -1753,9 +1920,8 @@ impl Smf {
                 tracing::info!(
                     %supi,
                     psi,
-                    target = %target.0,
-                    target_teid = target.1,
-                    forwarding = ?forwarding.map(|(t, _)| t),
+                    target = %target,
+                    forwarding = ?forwarding.map(|(t, _)| t.to_string()),
                     "handover prepared"
                 );
                 let body = json!({
@@ -1787,7 +1953,7 @@ impl Smf {
                         smf.end_forwarding(&reference, upf, seid).await;
                     });
                 }
-                tracing::info!(%supi, psi, gnb = %target.0, gnb_teid = target.1, "handover completed");
+                tracing::info!(%supi, psi, gnb = %target, "handover completed");
                 Ok(Multipart::new(json!({ "hoState": "COMPLETED" }), vec![]).into_response())
             }
             HoStateKnown::Cancelled => {
@@ -1851,7 +2017,12 @@ impl Smf {
             }
         };
         if let Some(dnn) = self.dnn(&context.dnn, &context.s_nssai) {
-            self.pool(context.upf, dnn).release(context.ue_ipv4);
+            if let (Some(a), Some(p)) = (context.ue_ipv4, self.pool(context.upf, dnn)) {
+                p.release(a);
+            }
+            if let (Some(a), Some(p)) = (context.ue_ipv6, dnn.pool6.as_ref()) {
+                p.release(a);
+            }
         }
         self.with_context(reference, |c| {
             c.pfcp_released = true;
@@ -1909,9 +2080,14 @@ impl Smf {
         if !context.address_released
             && let Some(dnn) = self.dnn(&context.dnn, &context.s_nssai)
         {
-            self.pool(context.upf, dnn).release(context.ue_ipv4);
+            if let (Some(a), Some(p)) = (context.ue_ipv4, self.pool(context.upf, dnn)) {
+                p.release(a);
+            }
+            if let (Some(a), Some(p)) = (context.ue_ipv6, dnn.pool6.as_ref()) {
+                p.release(a);
+            }
         }
-        self.n4(context.upf).release_teid(context.upf_n3.1);
+        self.n4(context.upf).release_teid(context.upf_n3.teid);
         if let Some(teid) = context.indirect_forwarding {
             self.n4(context.upf).release_teid(teid);
         }
@@ -2017,7 +2193,10 @@ impl Smf {
                 if let Err(e) = session::set_quota(
                     self.n4(context.upf),
                     context.upf_seid,
-                    self.config.usage_report_period,
+                    (
+                        self.config.usage_report_period,
+                        session::extra_triggers(context.pdu_session_type),
+                    ),
                     Some(g.volume),
                     g.threshold_at(),
                 )
@@ -2044,7 +2223,10 @@ impl Smf {
                 if let Err(e) = session::set_quota(
                     self.n4(context.upf),
                     context.upf_seid,
-                    self.config.usage_report_period,
+                    (
+                        self.config.usage_report_period,
+                        session::extra_triggers(context.pdu_session_type),
+                    ),
                     None,
                     None,
                 )
@@ -2258,7 +2440,7 @@ impl Smf {
     /// forgotten, so the next downlink data sets the user plane up again
     /// through the AMF ([`Smf::downlink_data`]), paging the UE if need be.
     /// A report for an older tunnel (as before a handover) changes nothing.
-    pub async fn error_indication(self: &Arc<Self>, local_seid: u64, tunnel: (std::net::Ipv4Addr, u32)) {
+    pub async fn error_indication(self: &Arc<Self>, local_seid: u64, teid: u32, gnb: std::net::IpAddr) {
         let found = self
             .contexts
             .lock()
@@ -2267,11 +2449,14 @@ impl Smf {
             .find(|(_, c)| c.local_seid == local_seid)
             .map(|(r, c)| (r.clone(), c.clone()));
         let Some((reference, context)) = found else { return };
-        if context.gnb_n3 != Some(tunnel) {
-            tracing::info!(supi = %context.supi, gnb = %tunnel.0, teid = tunnel.1, "error indication for an old tunnel; ignored");
+        let current = |t: &session::Tunnel| {
+            t.teid == teid && (t.ipv4.map(Into::into) == Some(gnb) || t.ipv6.map(Into::into) == Some(gnb))
+        };
+        let Some(tunnel) = context.gnb_n3.filter(current) else {
+            tracing::info!(supi = %context.supi, %gnb, teid, "error indication for an old tunnel; ignored");
             return;
-        }
-        tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, gnb = %tunnel.0, teid = tunnel.1, "the gNB lost the session's tunnel; user plane deactivated");
+        };
+        tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, %gnb, teid, "the gNB lost the session's tunnel; user plane deactivated");
         self.set_extra_tunnels(&reference, Vec::new()).await;
         if let Err(e) = session::buffer_downlink(self.n4(context.upf), context.upf_seid).await {
             tracing::warn!(supi = %context.supi, error = %e, "PFCP session modification failed");
@@ -2290,6 +2475,155 @@ impl Smf {
         let Ok(now) = self.context(reference) else { return };
         let old = crate::events::Session::from(before);
         self.events.flows_changed(&(&now).into(), old.qfis());
+    }
+
+    /// MAC addresses detected behind an Ethernet session's UE, or removed
+    /// (TS 29.244 §5.13.5): logged, and reported to the PCF if it asked
+    /// (`UE_MAC_CH`), an address an update (`ueMac`, `relUeMac`; TS 29.512
+    /// §4.2.4.2). The PCF's new decision, if any, is applied.
+    pub async fn mac_addresses(self: Arc<Self>, local_seid: u64, report: crate::n4::MacReport) {
+        let Some((reference, context)) = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, c)| c.local_seid == local_seid)
+            .map(|(r, c)| (r.clone(), c.clone()))
+        else {
+            return;
+        };
+        let (supi, psi) = (&context.supi, context.pdu_session_id);
+        let changes = [("ueMac", &report.detected), ("relUeMac", &report.removed)];
+        for (field, lists) in changes {
+            for list in lists.iter() {
+                for mac in &list.macs {
+                    let mac = crate::policy::mac_addr48(*mac);
+                    let vlan = list.s_vid.or(list.c_vid);
+                    if field == "ueMac" {
+                        tracing::info!(%supi, psi, %mac, ?vlan, "MAC address detected behind the UE");
+                    } else {
+                        tracing::info!(%supi, psi, %mac, ?vlan, "MAC address removed from the UE");
+                    }
+                }
+            }
+        }
+        let Some(uri) = context.sm_policy.as_deref().filter(|_| context.ue_mac_ch) else {
+            return;
+        };
+        for (field, lists) in changes {
+            for mac in lists.iter().flat_map(|l| &l.macs) {
+                let update = json!({
+                    "repPolicyCtrlReqTriggers": ["UE_MAC_CH"],
+                    field: crate::policy::mac_addr48(*mac),
+                });
+                let Some(decision) = self.update_sm_policy_at(uri, &update).await else {
+                    continue;
+                };
+                if let Some(asked) = crate::policy::requests(&decision, "UE_MAC_CH") {
+                    self.with_context(&reference, |c| c.ue_mac_ch = asked);
+                }
+                self.tsn_asked(&reference, &decision);
+                self.enforce_reporting(&reference, &decision).await;
+            }
+        }
+    }
+
+    /// Enforce a decision the PCF answered an update with, and report the
+    /// PCC rules that cannot be (TS 29.512 §4.2.4).
+    async fn enforce_reporting(self: &Arc<Self>, reference: &str, decision: &Value) {
+        let failures = self.enforce(reference, decision).await;
+        if !failures.is_empty() {
+            let report = json!({ "ruleReports": crate::policy::rule_reports(&failures) });
+            self.update_sm_policy(reference, report, false).await;
+        }
+    }
+
+    /// Whether the PCF's `decision` asks for TSN bridge information
+    /// (`TSN_BRIDGE_INFO`), if it says.
+    fn tsn_asked(&self, reference: &str, decision: &Value) {
+        if let Some(asked) = crate::policy::requests(decision, "TSN_BRIDGE_INFO") {
+            self.with_context(reference, |c| c.tsn_bridge_info = asked);
+        }
+    }
+
+    /// After a session's establishment: its TSN bridge and DS-TT port to
+    /// the PCF, if it asked, then the creation decision's containers to
+    /// the UPF.
+    async fn tsn_bridge(self: Arc<Self>, reference: String, decision: Value) {
+        self.clone().tsn_report(&reference, &[]).await;
+        self.tsc_relay(reference, decision).await;
+    }
+
+    /// The session's bridge information and the UPF's containers, `answers`,
+    /// to the PCF (TSN_BRIDGE_INFO), if it asked and the session has a
+    /// bridge. The PCF's new decision, if any, is applied, its containers
+    /// going to the UPF.
+    async fn tsn_report(self: Arc<Self>, reference: &str, answers: &[corus_pfcp::tsn::TscContainer]) {
+        let Ok(context) = self.context(reference) else { return };
+        let (Some(bridge), Some(uri)) = (context.bridge, context.sm_policy.as_deref()) else {
+            return;
+        };
+        if !context.tsn_bridge_info {
+            if !answers.is_empty() {
+                tracing::info!(supi = %context.supi, "TSN containers from the UPF, but the PCF did not ask; dropped");
+            }
+            return;
+        }
+        let update = crate::policy::tsn_bridge_update(bridge, answers);
+        let Some(decision) = self.update_sm_policy_at(uri, &update).await else {
+            return;
+        };
+        if let Some(asked) = crate::policy::requests(&decision, "UE_MAC_CH") {
+            self.with_context(reference, |c| c.ue_mac_ch = asked);
+        }
+        self.tsn_asked(reference, &decision);
+        let containers = crate::policy::tsc_containers(&decision);
+        self.enforce_reporting(reference, &decision).await;
+        if !containers.is_empty() {
+            Box::pin(self.relay_to_upf(reference, &context, &containers)).await;
+        }
+    }
+
+    /// The TSN containers in a PCF decision to the UPF, and its answers
+    /// back to the PCF.
+    async fn tsc_relay(self: Arc<Self>, reference: String, decision: Value) {
+        let containers = crate::policy::tsc_containers(&decision);
+        let Ok(context) = self.context(&reference) else { return };
+        if !containers.is_empty() {
+            self.relay_to_upf(&reference, &context, &containers).await;
+        }
+    }
+
+    async fn relay_to_upf(
+        self: Arc<Self>,
+        reference: &str,
+        context: &SmContext,
+        containers: &[corus_pfcp::tsn::TscContainer],
+    ) {
+        if context.bridge.is_none() {
+            tracing::info!(supi = %context.supi, "TSN containers from the PCF for a session without a bridge; dropped");
+            return;
+        }
+        match session::tsc_management(self.n4(context.upf), context.upf_seid, containers).await {
+            Ok(answers) if !answers.is_empty() => self.tsn_report(reference, &answers).await,
+            Ok(_) => {}
+            Err(e) => tracing::warn!(supi = %context.supi, error = %e, "TSC management on the UPF failed"),
+        }
+    }
+
+    /// TSC management information the UPF reported (TMIR, TS 29.244
+    /// §5.26.2): its NW-TT's notifications, to the PCF.
+    pub async fn tsc_report(self: Arc<Self>, local_seid: u64, containers: Vec<corus_pfcp::tsn::TscContainer>) {
+        let reference = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, c)| c.local_seid == local_seid)
+            .map(|(r, _)| r.clone());
+        if let Some(reference) = reference {
+            self.tsn_report(&reference, &containers).await;
+        }
     }
 
     /// Downlink data for a session whose user plane is down (the UE is in
@@ -2411,12 +2745,16 @@ pub(crate) mod tests {
             pdu_session_id: 1,
             dnn: "internet".into(),
             s_nssai: SNssai::new(1, None),
-            ue_ipv4: std::net::Ipv4Addr::new(10, 45, 0, 2),
+            pdu_session_type: crate::gsm::PDU_SESSION_TYPE_IPV4,
+            ue_ipv4: Some(std::net::Ipv4Addr::new(10, 45, 0, 2)),
+            ue_ipv6: None,
             amf_instance_id: amf.into(),
             status_uri: "http://amf.invalid/status".into(),
             local_seid: 1,
             upf_seid: 2,
-            upf_n3: (std::net::Ipv4Addr::new(10, 0, 0, 2), 1),
+            upf_n3: session::Tunnel::v4(std::net::Ipv4Addr::new(10, 0, 0, 2), 1),
+            upf_n3_redundant: None,
+            upf_cp: None,
             gnb_n3: None,
             extra_tunnels: Vec::new(),
             handover_target: None,
@@ -2425,6 +2763,8 @@ pub(crate) mod tests {
             indirect_forwarding: None,
             sm_policy: None,
             control: Default::default(),
+            ue_mac_ch: false,
+            tsn_bridge_info: false,
             charging: None,
             qos: Default::default(),
             qos_at_ue: Default::default(),
@@ -2449,6 +2789,9 @@ pub(crate) mod tests {
             dn_aaa: None,
             access: Default::default(),
             buffering: false,
+            multi_access: None,
+            atsss: None,
+            bridge: None,
         }
     }
 

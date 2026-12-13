@@ -104,7 +104,7 @@ fn session_establishment_request() -> Message {
                 t::FORWARDING_PARAMETERS,
                 vec![
                     ies::destination_interface(interface::ACCESS),
-                    OuterHeaderCreation { teid: 0x10, ipv4: GNB }.to_ie(),
+                    OuterHeaderCreation::v4(0x10, GNB).to_ie(),
                 ],
             ),
         ],
@@ -219,6 +219,18 @@ fn bad_input_is_an_error() {
 
 #[test]
 fn network_instance_pdn_type_and_interface_type_encodings() {
+    let both = corus_pfcp::ies::UeIp {
+        ipv4: Some("10.45.0.2".parse().unwrap()),
+        ipv6: Some("fd00:45::".parse().unwrap()),
+        destination: true,
+    };
+    let ie = both.to_ie();
+    assert_eq!(ie.octets().unwrap()[0], 0x07);
+    assert_eq!(corus_pfcp::ies::UeIp::from_ie(&ie).unwrap(), both);
+    assert_eq!(
+        corus_pfcp::ies::read_network_instance(&corus_pfcp::ies::network_instance("ims.mnc001.mcc001.gprs")).unwrap(),
+        "ims.mnc001.mcc001.gprs"
+    );
     // A DNN as TS 23.003 encodes an APN: labels after their lengths (what
     // other UPFs, such as Open5GS's, expect).
     let ni = ies::network_instance("internet");

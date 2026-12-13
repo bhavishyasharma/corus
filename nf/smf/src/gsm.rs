@@ -32,26 +32,82 @@ pub mod cause {
 pub const PDU_SESSION_TYPE_IPV4: u8 = 1;
 pub const PDU_SESSION_TYPE_IPV6: u8 = 2;
 pub const PDU_SESSION_TYPE_IPV4V6: u8 = 3;
+
+/// PDU session types (TS 24.501 §9.11.4.11), continued: the types that are
+/// not IP (TS 23.501 §5.6.10, ADR 0010).
+pub const PDU_SESSION_TYPE_UNSTRUCTURED: u8 = 4;
+pub const PDU_SESSION_TYPE_ETHERNET: u8 = 5;
+
+/// The PDU session types a session may have: those the DNN serves (its
+/// address pools, its Ethernet or Unstructured data network) and the
+/// subscription allows (TS 29.503 PduSessionTypes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionTypes {
+    pub ipv4: bool,
+    pub ipv6: bool,
+    /// IPv4v6, when both families are: false if the subscription allows
+    /// only one at a time.
+    pub ipv4v6: bool,
+    pub unstructured: bool,
+    pub ethernet: bool,
+    /// The subscription's default, for a UE that asks for none.
+    pub default: Option<u8>,
+}
+
+/// The PDU session type for a session the UE asks to be `requested` (none:
+/// it did not say), of those `allowed` (TS 24.501 §6.4.1.2, §6.4.1.4.3):
+/// the type, and the cause to give with it if it is narrower than asked;
+/// `Err` with the cause to reject with.
+pub fn session_type(requested: Option<u8>, allowed: SessionTypes) -> Result<(u8, Option<u8>), u8> {
+    use cause::*;
+    let SessionTypes {
+        ipv4,
+        ipv6,
+        ipv4v6,
+        unstructured,
+        ethernet,
+        default,
+    } = allowed;
+    match requested.or(default).unwrap_or(PDU_SESSION_TYPE_IPV4V6) {
+        PDU_SESSION_TYPE_IPV4 if ipv4 => Ok((PDU_SESSION_TYPE_IPV4, None)),
+        PDU_SESSION_TYPE_IPV4 if ipv6 => Err(PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED),
+        PDU_SESSION_TYPE_IPV6 if ipv6 => Ok((PDU_SESSION_TYPE_IPV6, None)),
+        PDU_SESSION_TYPE_IPV6 if ipv4 => Err(PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
+        PDU_SESSION_TYPE_IPV4V6 if ipv4 && ipv6 && ipv4v6 => Ok((PDU_SESSION_TYPE_IPV4V6, None)),
+        PDU_SESSION_TYPE_IPV4V6 if ipv4 => Ok((
+            PDU_SESSION_TYPE_IPV4,
+            requested.map(|_| PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
+        )),
+        PDU_SESSION_TYPE_IPV4V6 if ipv6 => Ok((
+            PDU_SESSION_TYPE_IPV6,
+            requested.map(|_| PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED),
+        )),
+        PDU_SESSION_TYPE_UNSTRUCTURED if unstructured => Ok((PDU_SESSION_TYPE_UNSTRUCTURED, None)),
+        PDU_SESSION_TYPE_ETHERNET if ethernet => Ok((PDU_SESSION_TYPE_ETHERNET, None)),
+        _ => Err(UNKNOWN_PDU_SESSION_TYPE),
+    }
+}
+
+/// Whether a PDU session of type `t` is IP: IPv4, IPv6 or IPv4v6.
+pub fn is_ip(t: u8) -> bool {
+    matches!(
+        t,
+        PDU_SESSION_TYPE_IPV4 | PDU_SESSION_TYPE_IPV6 | PDU_SESSION_TYPE_IPV4V6
+    )
+}
+
 /// SSC mode 1 (TS 24.501 §9.11.4.16).
 pub const SSC_MODE_1: u8 = 1;
 
-/// What the SMF makes of the UE's requested PDU session type and SSC mode
-/// (TS 24.501 §6.4.1.3, TS 23.501 §5.8.2.2.1): IPv4 sessions in SSC mode
-/// 1, with a 5GSM cause for the accept if the UE asked for IPv4v6; or the
-/// cause to reject with.
-pub fn session_type(request: &GsmMessage) -> Result<Option<u8>, u8> {
-    // Bits 1–3 of each (bit 4 is spare); absent, the network chooses.
+/// Whether the SMF takes the UE's requested SSC mode (TS 23.501
+/// §5.6.9.2): SSC mode 1, or none; else the cause to reject with.
+pub fn ssc_mode(request: &GsmMessage) -> Result<(), u8> {
+    // Bits 1–3 (bit 4 is spare); absent, the network chooses.
     let ssc = request.ies.half(iei::SSC_MODE).map(|v| v & 0x07);
     if ssc.is_some_and(|m| m != SSC_MODE_1) {
         return Err(cause::NOT_SUPPORTED_SSC_MODE);
     }
-    match request.ies.half(iei::PDU_SESSION_TYPE).map(|v| v & 0x07) {
-        None | Some(PDU_SESSION_TYPE_IPV4) => Ok(None),
-        Some(PDU_SESSION_TYPE_IPV4V6) => Ok(Some(cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED)),
-        Some(PDU_SESSION_TYPE_IPV6) => Err(cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
-        // Unstructured, Ethernet, and reserved values.
-        Some(_) => Err(cause::UNKNOWN_PDU_SESSION_TYPE),
-    }
+    Ok(())
 }
 
 /// The default QoS flow of every session.
@@ -111,9 +167,16 @@ pub fn session_ambr(uplink_kbps: u32, downlink_kbps: u32) -> Vec<u8> {
     out
 }
 
+/// The IPv4 link MTU given to UEs by default (and the MTU in Router
+/// Advertisements): N3's 1500 octets less GTP-U/UDP/IPv4 with a PDU
+/// session container (36), rounded down, so their packets need no
+/// fragmenting on N3.
+pub const UE_IPV4_LINK_MTU: u16 = 1400;
+
 /// Protocol configuration options containers (TS 24.008 §10.5.6.3): the
 /// UE's requests, and the network's answers with the same IDs.
 mod container {
+    pub const DNS_IPV6: u16 = 0x0003;
     pub const P_CSCF_IPV4: u16 = 0x000c;
     pub const DNS_IPV4: u16 = 0x000d;
     pub const IPV4_LINK_MTU: u16 = 0x0010;
@@ -123,6 +186,7 @@ mod container {
 #[derive(Debug, Clone, Copy)]
 pub struct PcoAnswers<'a> {
     pub dns: &'a [Ipv4Addr],
+    pub dns6: &'a [std::net::Ipv6Addr],
     pub p_cscf: &'a [Ipv4Addr],
     pub mtu: Option<u16>,
 }
@@ -151,6 +215,9 @@ pub fn extended_pco(requested: &[u16], answers: &PcoAnswers<'_>) -> Option<Vec<u
     };
     if requested.contains(&container::DNS_IPV4) {
         answers.dns.iter().for_each(|d| push(container::DNS_IPV4, &d.octets()));
+    }
+    if requested.contains(&container::DNS_IPV6) {
+        answers.dns6.iter().for_each(|d| push(container::DNS_IPV6, &d.octets()));
     }
     if requested.contains(&container::P_CSCF_IPV4) {
         answers
@@ -188,7 +255,14 @@ pub fn dnn_labels(dnn: &str) -> Vec<u8> {
 pub struct Accept<'a> {
     pub pdu_session_id: u8,
     pub pti: u8,
-    pub ue_ipv4: Ipv4Addr,
+    /// The selected PDU session type, and the cause if narrower than the
+    /// UE asked.
+    pub pdu_session_type: u8,
+    pub cause: Option<u8>,
+    pub ue_ipv4: Option<Ipv4Addr>,
+    /// The interface identifier of the UE's IPv6 link-local address, for an
+    /// IPv6 or IPv4v6 session (TS 24.501 §9.11.4.10).
+    pub ue_ipv6_iid: Option<[u8; 8]>,
     pub s_nssai: SNssai,
     pub dnn: &'a str,
     pub ambr: Vec<u8>,
@@ -200,8 +274,6 @@ pub struct Accept<'a> {
     pub always_on_requested: bool,
     /// The PCC rules' QoS rules and flows.
     pub qos: &'a crate::qos::SessionQos,
-    /// A 5GSM cause for the UE, as #50 for an IPv4v6 request.
-    pub cause: Option<u8>,
     /// The DN-AAA's EAP-Success, after secondary authentication.
     pub eap: Option<Vec<u8>>,
 }
@@ -219,7 +291,7 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
         a.pdu_session_id,
         a.pti,
         GsmBody::EstablishmentAccept {
-            pdu_session_type: PDU_SESSION_TYPE_IPV4,
+            pdu_session_type: a.pdu_session_type,
             ssc_mode: SSC_MODE_1,
             qos_rules: {
                 let mut rules = default_qos_rules();
@@ -229,12 +301,22 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
             session_ambr: a.ambr,
         },
     );
-    let mut address = vec![PDU_SESSION_TYPE_IPV4];
-    address.extend_from_slice(&a.ue_ipv4.octets());
-    if let Some(cause) = a.cause {
-        m.ies.set(iei::CAUSE, vec![cause]).expect("defined");
+    // PDU address (TS 24.501 §9.11.4.10): the IPv4 address; the IPv6
+    // interface identifier; or both, identifier first.
+    let mut address = vec![a.pdu_session_type];
+    if let Some(iid) = a.ue_ipv6_iid {
+        address.extend_from_slice(&iid);
     }
-    m.ies.set(iei::PDU_ADDRESS, address).expect("defined");
+    if let Some(v4) = a.ue_ipv4 {
+        address.extend_from_slice(&v4.octets());
+    }
+    if let Some(c) = a.cause {
+        m.ies.set(iei::CAUSE, vec![c]).expect("defined");
+    }
+    // Only an IP session has one (§8.3.2.1.5).
+    if is_ip(a.pdu_session_type) {
+        m.ies.set(iei::PDU_ADDRESS, address).expect("defined");
+    }
     m.ies.set(iei::S_NSSAI, a.s_nssai.encode()).expect("defined");
     m.ies
         .set(iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS, {
@@ -361,7 +443,10 @@ mod tests {
         let octets = establishment_accept(Accept {
             pdu_session_id: 1,
             pti: 1,
-            ue_ipv4: Ipv4Addr::new(10, 45, 0, 2),
+            pdu_session_type: PDU_SESSION_TYPE_IPV4,
+            cause: None,
+            ue_ipv4: Some(Ipv4Addr::new(10, 45, 0, 2)),
+            ue_ipv6_iid: None,
             s_nssai: SNssai::new(1, None),
             dnn: "internet",
             ambr: session_ambr(100_000, 2_000_000),
@@ -370,13 +455,13 @@ mod tests {
                 &[container::DNS_IPV4],
                 &PcoAnswers {
                     dns: &[Ipv4Addr::new(8, 8, 8, 8)],
+                    dns6: &[],
                     p_cscf: &[],
                     mtu: Some(1400),
                 },
             ),
             always_on_requested: true,
             qos: &Default::default(),
-            cause: None,
             eap: None,
         });
         let m = GsmMessage::decode(&octets).unwrap();
@@ -408,6 +493,7 @@ mod tests {
         assert_eq!(asked, [0x000d, 0x0010, 0x1234]);
         let answers = PcoAnswers {
             dns: &[Ipv4Addr::new(1, 1, 1, 1)],
+            dns6: &[],
             p_cscf: &[Ipv4Addr::new(10, 0, 0, 5)],
             mtu: Some(1400),
         };
@@ -419,8 +505,8 @@ mod tests {
     }
 
     #[test]
-    fn requested_session_types() {
-        let request = |ty: Option<u8>, ssc: Option<u8>| {
+    fn requested_ssc_mode() {
+        let request = |ssc: Option<u8>| {
             let mut m = GsmMessage::new(
                 1,
                 1,
@@ -428,21 +514,101 @@ mod tests {
                     integrity_protection_max_data_rate: [0xff, 0xff],
                 },
             );
-            if let Some(t) = ty {
-                m.ies.set(iei::PDU_SESSION_TYPE, vec![t]).unwrap();
-            }
             if let Some(s) = ssc {
                 m.ies.set(iei::SSC_MODE, vec![s]).unwrap();
             }
-            session_type(&GsmMessage::decode(&m.encode().unwrap()).unwrap())
+            ssc_mode(&GsmMessage::decode(&m.encode().unwrap()).unwrap())
         };
-        assert_eq!(request(None, None), Ok(None));
-        assert_eq!(request(Some(1), Some(1)), Ok(None));
-        assert_eq!(request(Some(3), None), Ok(Some(50)), "IPv4v6: IPv4 only");
-        assert_eq!(request(Some(2), None), Err(50), "IPv6");
-        assert_eq!(request(Some(4), None), Err(28), "Unstructured");
-        assert_eq!(request(Some(5), None), Err(28), "Ethernet");
-        assert_eq!(request(Some(1), Some(2)), Err(68), "SSC mode 2");
+        assert_eq!(request(None), Ok(()));
+        assert_eq!(request(Some(1)), Ok(()));
+        assert_eq!(request(Some(2)), Err(68), "SSC mode 2");
+    }
+
+    #[test]
+    fn session_types() {
+        let ip = |ipv4, ipv6| SessionTypes {
+            ipv4,
+            ipv6,
+            ipv4v6: true,
+            ..Default::default()
+        };
+        // Asked IPv4v6 where only IPv4 is: IPv4, with #50.
+        assert_eq!(session_type(Some(3), ip(true, false)), Ok((1, Some(50))));
+        assert_eq!(session_type(Some(3), ip(false, true)), Ok((2, Some(51))));
+        assert_eq!(session_type(Some(3), ip(true, true)), Ok((3, None)));
+        assert_eq!(
+            session_type(None, ip(true, false)),
+            Ok((1, None)),
+            "no cause if none asked"
+        );
+        assert_eq!(session_type(Some(2), ip(true, false)), Err(50));
+        assert_eq!(session_type(Some(1), ip(false, true)), Err(51));
+        assert_eq!(session_type(Some(5), ip(true, true)), Err(28), "Ethernet not served");
+        assert_eq!(
+            session_type(Some(4), ip(true, true)),
+            Err(28),
+            "Unstructured not served"
+        );
+        // The subscription allows IPv4 and IPv6 but not both at once.
+        let single = SessionTypes {
+            ipv4v6: false,
+            ..ip(true, true)
+        };
+        assert_eq!(session_type(Some(3), single), Ok((1, Some(50))));
+        // Ethernet and Unstructured data networks.
+        let ethernet = SessionTypes {
+            ethernet: true,
+            default: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(session_type(Some(5), ethernet), Ok((5, None)));
+        assert_eq!(
+            session_type(None, ethernet),
+            Ok((5, None)),
+            "the subscription's default"
+        );
+        assert_eq!(session_type(Some(1), ethernet), Err(28));
+        let unstructured = SessionTypes {
+            unstructured: true,
+            ..Default::default()
+        };
+        assert_eq!(session_type(Some(4), unstructured), Ok((4, None)));
+        assert!(!is_ip(4) && !is_ip(5) && is_ip(3));
+    }
+
+    #[test]
+    fn ipv4v6_accept() {
+        let octets = establishment_accept(Accept {
+            pdu_session_id: 1,
+            pti: 1,
+            pdu_session_type: PDU_SESSION_TYPE_IPV4V6,
+            cause: None,
+            ue_ipv4: Some(Ipv4Addr::new(10, 45, 0, 2)),
+            ue_ipv6_iid: Some([0, 0, 0, 0, 0, 0, 0, 2]),
+            s_nssai: SNssai::new(1, None),
+            dnn: "internet",
+            ambr: session_ambr(1000, 1000),
+            five_qi: 9,
+            epco: extended_pco(
+                &[container::DNS_IPV6],
+                &PcoAnswers {
+                    dns: &[],
+                    dns6: &["fd00::53".parse().unwrap()],
+                    p_cscf: &[],
+                    mtu: None,
+                },
+            ),
+            always_on_requested: false,
+            qos: &Default::default(),
+            eap: None,
+        });
+        let m = GsmMessage::decode(&octets).unwrap();
+        assert_eq!(
+            m.ies.get(iei::PDU_ADDRESS),
+            Some(&[3, 0, 0, 0, 0, 0, 0, 0, 2, 10, 45, 0, 2][..])
+        );
+        let pco = m.ies.get(iei::EXTENDED_PCO).unwrap();
+        assert_eq!(&pco[1..4], &[0x00, 0x03, 16], "an IPv6 DNS server");
     }
 
     #[test]

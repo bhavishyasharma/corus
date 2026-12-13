@@ -530,7 +530,7 @@ impl<F: Function> ManagedNf for Host<F> {
                     let task = self.function.run_on(config.clone(), stop, store);
                     tokio::spawn(async move {
                         if let Err(e) = task.await {
-                            tracing::error!(error = %e, "the NF stopped with an error");
+                            tracing::error!(error = %format_args!("{e:#}"), "the NF stopped with an error");
                         }
                     });
                     *running = Some(Running { config, stop: tx });
@@ -709,6 +709,40 @@ pub fn endpoint(function: &Map<String, Value>, class: &str) -> Result<Option<std
     Ok(Some(std::net::SocketAddr::new(ip, port)))
 }
 
+/// Every endpoint MOI of `class`: its id, `localAddress` and
+/// `remoteAddress`.
+pub fn endpoints(
+    function: &Map<String, Value>,
+    class: &str,
+) -> Result<Vec<(String, std::net::SocketAddr, Option<std::net::IpAddr>)>, MnsError> {
+    crate::children(function, class)
+        .into_iter()
+        .map(|ep| {
+            let id = ep.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let attrs = crate::attributes(ep);
+            let addr = &attrs["localAddress"];
+            let ip = addr["addressWithVlan"]["iPAddress"]
+                .as_str()
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                .ok_or_else(|| {
+                    MnsError::validation(format!(
+                        "{class} {id}: localAddress.addressWithVlan.iPAddress must be an IP address"
+                    ))
+                })?;
+            let port = addr["port"].as_u64().filter(|p| *p <= u16::MAX as u64).unwrap_or(0) as u16;
+            let remote = attrs
+                .get("remoteAddress")
+                .map(|v| {
+                    v.as_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
+                        MnsError::validation(format!("{class} {id}: remoteAddress must be an IP address"))
+                    })
+                })
+                .transpose()?;
+            Ok((id, std::net::SocketAddr::new(ip, port), remote))
+        })
+        .collect()
+}
+
 /// The `remoteAddress` of the endpoint MOI `class`, if there is one.
 pub fn remote(function: &Map<String, Value>, class: &str) -> Result<Option<std::net::IpAddr>, MnsError> {
     let eps = crate::children(function, class);
@@ -787,6 +821,16 @@ pub async fn main<F: Function>(function: F) -> anyhow::Result<()> {
         && !domain.is_empty()
     {
         bootstrap.listen.worker_name = Some(worker_name(address, &domain));
+    }
+    // The NRF's notifications for this worker's subscriptions come to it
+    // (corus_sbi::nfstatus): by its name (which the shared certificate
+    // covers), else in cleartext its address, at the VNFD's SBI port; else
+    // to the NF's apiRoot.
+    if let (Some(address), Some(port)) = (bootstrap.listen.worker, bootstrap.listen.ports.get("sbi")) {
+        corus_sbi::nfstatus::set_worker(
+            bootstrap.listen.worker_name.as_deref(),
+            std::net::SocketAddr::new(address, *port),
+        );
     }
     run(function, bootstrap, shutdown_signal()).await
 }

@@ -78,6 +78,9 @@ const CONSUMERS: &[(&str, &[&str])] = &[
     // TS 32.290: the NFs with converged charging, TS 32.255 (SMF), 32.256
     // (AMF), 32.274 (SMSF) and 32.254 (NEF).
     ("nchf-convergedcharging", &["SMF", "AMF", "SMSF", "NEF"]),
+    // TS 29.570 §5.2.1.1: the SCP's event exposure, "to other NFs (e.g.
+    // NWDAF and DCCF)" (TS 23.288 §6.2.18).
+    ("nscp-ee", &["NWDAF", "DCCF"]),
 ];
 
 /// The NF types TS 23.502 names as `service`'s consumers, if any.
@@ -174,7 +177,10 @@ pub(crate) fn service_allowed_nf_types(service: &str) -> Option<Vec<String>> {
 ///   policy requires tokens (`oauth2Required`).
 /// - Otherwise static authorization: refused (403) unless the client's
 ///   certificate names one of the service's consumers' NF types.
-pub(crate) async fn authorize(client: ClientIdentity, mut request: Request, next: Next) -> Response {
+///
+/// [`crate::server::serve`] applies it to every route; a proxy serving with
+/// [`crate::server::serve_as_is`] applies it to its own services.
+pub async fn authorize(client: ClientIdentity, mut request: Request, next: Next) -> Response {
     let service = request
         .uri()
         .path()
