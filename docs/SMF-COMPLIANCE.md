@@ -129,8 +129,8 @@ Items that need the UPF too name the item in
   flows), SCNN_CH on an AMF change.
 - [ ] **P2b** RES_MO_RE: UE-requested QoS (requested QoS rules and flow
   descriptions) to the PCF as `ueInitResReq`, and the UE answered from
-  its decision; today it is rejected (#32). SE_AMBR_CH and DEF_QOS_CH
-  come with U2.
+  its decision; today it is rejected (#32). (SE_AMBR_CH and DEF_QOS_CH
+  came with U2.)
 - [x] **P3** UpdateNotify enforced at the UPF before the answer: 204, or
   200 with a PartialSuccessReport (PCC_RULE_EVENT) and the rule reports.
   What the UE and gNB then refuse goes in an update (P2, M5).
@@ -173,15 +173,27 @@ Items that need the UPF too name the item in
 
 ## P6: UDM and NRF
 
-- [ ] **U1** Nudm_UECM Registration of the SMF for each PDU session, and
-  Deregistration at release (TS 23.502 §4.3.2.2.1 step 4, §4.3.4.2).
-- [ ] **U2** Nudm_SDM Subscribe to sm-data changes; a change is applied as
-  for a policy update, and reported to the PCF (SE_AMBR_CH, DEF_QOS_CH);
-  Unsubscribe at release.
-- [ ] **U3** The rest of the subscription: allowed PDU session types and SSC
-  modes, `staticIpAddress`, `upSecurity`, charging characteristics.
-- [ ] **U4** `smfInfo` (S-NSSAIs and DNNs) in the SMF's NF profile (TS
-  29.510), so AMFs select it by slice and DNN.
+- [x] **U1** Nudm_UECM Registration of the SMF for each PDU session, and
+  Deregistration at release (TS 23.502 §4.3.2.2.1 step 4, §4.3.4.2). The
+  UDM keeps it in the UDR (`context-data/smf-registrations/{pduSessionId}`)
+  and offers RetrieveSmfRegistration and GetSmfRegistration too.
+- [x] **U2** Nudm_SDM Subscribe to sm-data changes (for the session's
+  slice and DNN), Unsubscribe at release. The UDM subscribes at the UDR
+  (`subscription-data/subs-to-notify`, with the SDM subscription in it;
+  the UDR follows the store's change feed, so provisioning writes count)
+  and passes changes on as a `ModificationNotification`. With a PCF, a
+  new Session-AMBR or default QoS is reported when armed (SE_AMBR_CH,
+  DEF_QOS_CH, with `subsSessAmbr`, `subsDefQos`) and the PCF's answer
+  enforced; without one, the subscription is applied as a decision would
+  be. A DNN no longer subscribed releases the session (#36).
+- [x] **U3** The rest of the subscription: allowed PDU session types (IPv4,
+  or IPv4v6 of which the SMF gives IPv4; else #51 if only IPv6, #28) and
+  SSC modes (SSC mode 1, else #68); `staticIpAddress` (the UE's IPv4
+  address, claimed from the pool if it is the pool's); `upSecurity` (P2);
+  `3gppChargingCharacteristics` to the CHF (`HOME_DEFAULT`).
+- [x] **U4** `smfInfo` (S-NSSAIs and DNNs, 3GPP access) in the SMF's NF
+  profile (TS 29.510); the NRF matches discovery by DNN against it. The
+  AMF does not yet discover SMFs by slice and DNN: an AMF item.
 
 ## P7: Features
 

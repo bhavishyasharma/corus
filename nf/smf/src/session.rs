@@ -90,6 +90,16 @@ pub struct SmContext {
     pub final_usage: Option<VolumeMeasurement>,
     /// The UE's address is free again (released before the context).
     pub address_released: bool,
+    /// The subscribed policy (Nudm_SDM), to tell what a change of the
+    /// subscription changes; `None` if the DNN's configuration stood in.
+    pub subscribed: Option<crate::subscription::SessionPolicy>,
+    /// The subscription's charging characteristics, for the CHF.
+    pub charging_characteristics: Option<String>,
+    /// The Nudm_SDM subscription to the session's subscription data.
+    pub sdm_subscription: Option<String>,
+    /// Whether the SMF is registered at the UDM for the session
+    /// (Nudm_UECM).
+    pub udm_registered: bool,
 }
 
 impl SmContext {

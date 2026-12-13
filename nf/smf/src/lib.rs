@@ -22,6 +22,7 @@ pub mod qos;
 pub mod security;
 pub mod session;
 pub mod subscription;
+pub mod udm;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -96,6 +97,42 @@ impl Smf {
     pub fn session_count(&self) -> usize {
         self.contexts.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
+
+    /// The number of PDU sessions whose subscription data the SMF follows
+    /// (Nudm_SDM subscriptions).
+    pub fn sdm_subscription_count(&self) -> usize {
+        self.contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| c.sdm_subscription.is_some())
+            .count()
+    }
+}
+
+/// The slices and DNNs this SMF serves, for its NF profile (`SmfInfo`, TS
+/// 29.510), by which AMFs select it.
+fn smf_info(dnns: &[Dnn]) -> corus_sbi_models::NnrfNfManagementSmfInfo {
+    let mut slices: Vec<(SNssai, Vec<serde_json::Value>)> = Vec::new();
+    for d in dnns {
+        let dnn = serde_json::json!({ "dnn": d.config.dnn });
+        match slices.iter_mut().find(|(s, _)| *s == d.s_nssai) {
+            Some((_, list)) => list.push(dnn),
+            None => slices.push((d.s_nssai, vec![dnn])),
+        }
+    }
+    let list: Vec<serde_json::Value> = slices
+        .into_iter()
+        .map(|(s, dnns)| {
+            let mut snssai = serde_json::json!({ "sst": s.sst });
+            if let Some(sd) = s.sd {
+                snssai["sd"] = serde_json::json!(hex::encode(sd));
+            }
+            serde_json::json!({ "sNssai": snssai, "dnnSmfInfoList": dnns })
+        })
+        .collect();
+    serde_json::from_value(serde_json::json!({ "sNssaiSmfInfoList": list, "accessType": ["3GPP_ACCESS"] }))
+        .expect("the SMF information fits its model")
 }
 
 /// Bind the configured addresses and serve until `shutdown` completes.
@@ -167,10 +204,9 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         .and_then(|n| n.nf_instance_id)
         .unwrap_or_else(uuid::Uuid::new_v4);
     let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
-        Registration::start(
-            nrf,
-            nf_profile(nf_instance_id, "SMF", advertised(nrf_config, local), SERVICES),
-        )
+        let mut profile = nf_profile(nf_instance_id, "SMF", advertised(nrf_config, local), SERVICES);
+        profile.smf_info = Some(smf_info(&dnns));
+        Registration::start(nrf, profile)
     });
     let mut seid = [0u8; 4];
     getrandom::fill(&mut seid).expect("randomness");
@@ -224,5 +260,36 @@ impl Serving {
             registration.stop().await;
         }
         result.context("serving SBI")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smf_info_by_slice() {
+        let dnn = |name: &str, slice: SNssai| Dnn {
+            config: DnnConfig {
+                dnn: name.into(),
+                ..Default::default()
+            },
+            s_nssai: slice,
+            pool: Arc::new(Pool::parse("10.45.0.0/16").unwrap()),
+        };
+        let info = smf_info(&[
+            dnn("internet", SNssai::new(1, None)),
+            dnn("ims", SNssai::new(1, None)),
+            dnn("internet", SNssai::new(2, Some([0, 0, 1]))),
+        ]);
+        let info = serde_json::to_value(info).unwrap();
+        assert_eq!(
+            info["sNssaiSmfInfoList"],
+            serde_json::json!([
+                { "sNssai": { "sst": 1 }, "dnnSmfInfoList": [{ "dnn": "internet" }, { "dnn": "ims" }] },
+                { "sNssai": { "sst": 2, "sd": "000001" }, "dnnSmfInfoList": [{ "dnn": "internet" }] },
+            ])
+        );
+        assert_eq!(info["accessType"], serde_json::json!(["3GPP_ACCESS"]));
     }
 }

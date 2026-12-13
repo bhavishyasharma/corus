@@ -7,11 +7,13 @@
 //! and mobility and session management policy data (TS 29.519), kept in
 //! PostgreSQL or in memory ([`store`]); identity data and the UE's context
 //! data, which the UDM writes ([`context`]); and subscriptions to policy
-//! data changes ([`subscriptions`]).
+//! data changes ([`subscriptions`]) and to provisioned subscription data
+//! changes ([`data_subscriptions`]).
 
 pub mod api;
 pub mod config;
 pub mod context;
+pub mod data_subscriptions;
 pub mod managed;
 pub mod subscriptions;
 
@@ -39,6 +41,8 @@ pub const SERVICES: &[Service] = &[Service {
 pub struct Udr {
     pub store: SubscriberStore,
     pub subscriptions: subscriptions::Subscriptions,
+    /// Subscriptions to subscription data changes.
+    pub data_subscriptions: subscriptions::Subscriptions,
     client: SbiClient,
 }
 
@@ -94,6 +98,7 @@ where
     let udr = Arc::new(Udr {
         store: store.clone(),
         subscriptions: Default::default(),
+        data_subscriptions: Default::default(),
         client: SbiClient::for_nf(nrf.as_ref())?,
     });
     let changes = store.changes().await.context("following the store's changes")?;
@@ -101,6 +106,7 @@ where
     tracing::info!(addr = %local, "UDR serving SBI");
     let router = api::router(store.clone())
         .merge(context::router(store))
+        .merge(data_subscriptions::router(udr.clone()))
         .merge(subscriptions::router(udr));
     let result = corus_sbi::server::serve(listener, router, shutdown).await;
     notifier.abort();

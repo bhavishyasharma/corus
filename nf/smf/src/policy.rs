@@ -29,6 +29,16 @@ fn kbps(rate: &Value) -> Option<u32> {
     Some(u32::try_from(bps / 1000).unwrap_or(u32::MAX))
 }
 
+/// The subscribed Session-AMBR (`Ambr`) of a policy.
+pub fn subs_sess_ambr(p: &SessionPolicy) -> Value {
+    json!({ "uplink": bitrate(p.ambr_uplink_kbps), "downlink": bitrate(p.ambr_downlink_kbps) })
+}
+
+/// The subscribed default QoS (`SubscribedDefaultQos`) of a policy.
+pub fn subs_def_qos(p: &SessionPolicy) -> Value {
+    json!({ "5qi": p.five_qi, "arp": p.arp.to_json() })
+}
+
 /// What a PDU session is, for the PCF.
 #[derive(Debug, Clone)]
 pub struct SessionInfo<'a> {
@@ -265,14 +275,8 @@ impl Smf {
             "ratType": "NR",
         });
         if let Some(s) = subscribed {
-            context["subsSessAmbr"] = json!({
-                "uplink": bitrate(s.ambr_uplink_kbps),
-                "downlink": bitrate(s.ambr_downlink_kbps),
-            });
-            context["subsDefQos"] = json!({
-                "5qi": s.five_qi,
-                "arp": s.arp.to_json(),
-            });
+            context["subsSessAmbr"] = subs_sess_ambr(&s);
+            context["subsDefQos"] = subs_def_qos(&s);
         }
         let url = format!("{root}{BASE_PATH}/sm-policies");
         let response = match self.client.post::<_, Value>(&url, &context).await {

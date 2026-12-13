@@ -1,12 +1,14 @@
 //! Unified Data Management (TS 23.501 §6.2.7, TS 29.503).
 //!
 //! Implemented so far: `Nudm_SubscriberDataManagement` for access and
-//! mobility, SMF selection and session management data ([`sdm`]), and the
+//! mobility, SMF selection and session management data ([`sdm`]), with
+//! subscriptions to their changes ([`sdm_subscriptions`]), and the
 //! `Nudm_UEAuthentication` service ([`ueau`]):
 //! 5G-AKA authentication vectors with SQN management and resynchronisation,
 //! and authentication result recording; `Nudm_UEContextManagement` for the
-//! AMF of 3GPP access ([`uecm`]); and `Nudm_EventExposure` ([`ee`]), which
-//! takes subscriptions to the serving AMF. SUCIs with the null protection
+//! AMF of 3GPP access and the SMFs of PDU sessions ([`uecm`]); and
+//! `Nudm_EventExposure` ([`ee`]), which takes subscriptions to the serving
+//! AMF. SUCIs with the null protection
 //! scheme are resolved ([`suci`]). Subscription data is read from the UDR
 //! configured in [`config::UdrConfig`].
 
@@ -14,6 +16,7 @@ pub mod config;
 pub mod ee;
 pub mod managed;
 pub mod sdm;
+pub mod sdm_subscriptions;
 pub mod suci;
 pub mod udr;
 pub mod ueau;
@@ -140,6 +143,7 @@ where
         listener,
         ueau::router(udm.clone())
             .merge(sdm::router(udm.clone()))
+            .merge(sdm_subscriptions::router(udm.clone()))
             .merge(uecm::router(udm.clone()))
             .merge(ee::router(udm)),
         shutdown,

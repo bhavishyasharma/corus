@@ -3162,3 +3162,188 @@ async fn charging_condition_change() {
     assert!(unit.get("requestedUnit").is_none());
     assert_eq!(unit["usedUnitContainer"][0]["totalVolume"].as_u64(), Some(1_000));
 }
+
+/// The UE's provisioned session management data in the UDR's store.
+async fn sm_data(core: &Core) -> serde_json::Value {
+    use corus_subscriber_store::{Key, resource::SM_DATA};
+    core.store.get(&Key::new(SUPI, SM_DATA)).await.unwrap().unwrap()
+}
+
+/// Change the "internet" DNN configuration of the UE's provisioned session
+/// management data, as a provisioning tool would.
+async fn change_internet(core: &Core, change: impl Fn(&mut serde_json::Value)) {
+    use corus_subscriber_store::{Key, resource::SM_DATA};
+    let mut data = sm_data(core).await;
+    for entry in data.as_array_mut().unwrap() {
+        if let Some(c) = entry["dnnConfigurations"].get_mut("internet") {
+            change(c);
+        }
+    }
+    core.store.put(&Key::new(SUPI, SM_DATA), data).await.unwrap();
+}
+
+/// The SMF's registration at the UDM for PDU session `psi`, as the UDR
+/// keeps it.
+async fn smf_registration(core: &Core, psi: u8) -> Option<serde_json::Value> {
+    use corus_subscriber_store::{Key, resource::CONTEXT_SMF_REGISTRATION};
+    let key = Key::new(SUPI, CONTEXT_SMF_REGISTRATION).with_key(psi.to_string());
+    core.store.get(&key).await.unwrap()
+}
+
+async fn until_registered(core: &Core, psi: u8, registered: bool) {
+    for _ in 0..300 {
+        if smf_registration(core, psi).await.is_some() == registered {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for the SMF registration to be {registered}");
+}
+
+/// The last Session-AMBR the UPF was given in a modification, in kbit/s.
+fn last_ambr(upf: &FakeUpf) -> Option<(u64, u64)> {
+    upf.received(m::SESSION_MODIFICATION_REQUEST)
+        .iter()
+        .rev()
+        .find_map(|r| {
+            let qer = r.ie(t::UPDATE_QER)?;
+            corus_pfcp::ies::read_mbr(qer.child(t::MBR)?).ok()
+        })
+}
+
+/// The SMF registers at the UDM for the session, and subscribes to its
+/// subscription data: a new Session-AMBR there (without a PCF) is the
+/// session's, at the UPF and the gNB.
+#[tokio::test]
+async fn subscription_change_applied() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+    until_registered(&core, 1, true).await;
+    let registration = smf_registration(&core, 1).await.unwrap();
+    assert_eq!(registration["pduSessionId"], 1);
+    assert_eq!(registration["dnn"], "internet");
+    assert_eq!(registration["plmnId"], serde_json::json!({ "mcc": "001", "mnc": "01" }));
+    assert_eq!(
+        registration["smfInstanceId"],
+        core.smf.as_ref().unwrap().nf_instance_id.to_string()
+    );
+    let smf = core.smf.as_ref().unwrap();
+    until("the SDM subscription", || smf.sdm_subscription_count() == 1).await;
+
+    change_internet(&core, |c| {
+        c["sessionAmbr"] = serde_json::json!({ "uplink": "300 Mbps", "downlink": "300 Mbps" });
+    })
+    .await;
+    until("the new Session-AMBR at the UPF", || {
+        last_ambr(upf) == Some((300_000, 300_000))
+    })
+    .await;
+    let item = modify_request_item(&mut gnb).await;
+    let transfer: PDUSessionResourceModifyRequestTransfer =
+        decode_value(&item.pdu_session_resource_modify_request_transfer.0).unwrap();
+    use PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as T;
+    let ambr = find_ie!(transfer.protocol_i_es, T::Id_PDUSessionAggregateMaximumBitRate).unwrap();
+    assert_eq!(ambr.pdu_session_aggregate_maximum_bit_rate_dl.0, 300_000_000);
+}
+
+/// A DNN no longer subscribed: the session is released, and the SMF
+/// deregisters at the UDM.
+#[tokio::test]
+async fn subscription_withdrawn_releases_the_session() {
+    use corus_subscriber_store::{Key, resource::SM_DATA};
+    let core = Core::start_with_smf().await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+    until_registered(&core, 1, true).await;
+    until("the SDM subscription", || smf.sdm_subscription_count() == 1).await;
+
+    let mut data = sm_data(&core).await;
+    for entry in data.as_array_mut().unwrap() {
+        entry["dnnConfigurations"].as_object_mut().unwrap().remove("internet");
+    }
+    core.store.put(&Key::new(SUPI, SM_DATA), data).await.unwrap();
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 36);
+    release_complete(&gnb, &mut ue, amf_id, 1).await;
+    until("the session released", || smf.session_count() == 0).await;
+    until_registered(&core, 1, false).await;
+}
+
+/// With a PCF, a change of the subscription is the PCF's to act on: it is
+/// reported with the triggers the PCF armed (SE_AMBR_CH, DEF_QOS_CH).
+#[tokio::test]
+async fn subscription_change_reported_to_the_pcf() {
+    let mut decision = plain_decision();
+    decision["policyCtrlReqTriggers"] = serde_json::json!(["SE_AMBR_CH", "DEF_QOS_CH"]);
+    let pcf = FakePcf::start(decision).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+    until_registered(&core, 1, true).await;
+    let smf = core.smf.as_ref().unwrap();
+    until("the SDM subscription", || smf.sdm_subscription_count() == 1).await;
+
+    change_internet(&core, |c| {
+        c["sessionAmbr"] = serde_json::json!({ "uplink": "300 Mbps", "downlink": "300 Mbps" });
+    })
+    .await;
+    let update = pcf
+        .update_where(|u| u["repPolicyCtrlReqTriggers"] == serde_json::json!(["SE_AMBR_CH"]))
+        .await;
+    assert_eq!(
+        corus_sbi::bitrate::parse(update["subsSessAmbr"]["downlink"].as_str().unwrap()),
+        Some(300_000_000)
+    );
+    assert!(update.get("subsDefQos").is_none());
+
+    change_internet(&core, |c| c["5gQosProfile"]["5qi"] = serde_json::json!(6)).await;
+    let update = pcf
+        .update_where(|u| u["repPolicyCtrlReqTriggers"] == serde_json::json!(["DEF_QOS_CH"]))
+        .await;
+    assert_eq!(update["subsDefQos"]["5qi"], 6);
+}
+
+/// The rest of the subscription: the PDU session types and SSC modes
+/// allowed, and a static address.
+#[tokio::test]
+async fn session_types_ssc_modes_and_static_address() {
+    let core = Core::start_with_smf().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+
+    change_internet(&core, |c| {
+        c["pduSessionTypes"] = serde_json::json!({ "defaultSessionType": "IPV6", "allowedSessionTypes": ["IPV6"] });
+    })
+    .await;
+    assert_eq!(establishment_answer(&mut gnb, &mut ue, amf_id, 1).await, Some(51));
+
+    change_internet(&core, |c| {
+        c["pduSessionTypes"] = serde_json::json!({ "defaultSessionType": "IPV4V6" });
+        c["sscModes"] = serde_json::json!({ "defaultSscMode": "SSC_MODE_2", "allowedSscModes": ["SSC_MODE_3"] });
+    })
+    .await;
+    assert_eq!(establishment_answer(&mut gnb, &mut ue, amf_id, 2).await, Some(68));
+
+    change_internet(&core, |c| {
+        c["sscModes"] = serde_json::json!({ "defaultSscMode": "SSC_MODE_1" });
+        c["staticIpAddress"] = serde_json::json!([{ "ipv4Addr": "10.45.7.7" }]);
+    })
+    .await;
+    let address = establishment_answer_in(&mut gnb, &mut ue, amf_id, 3, SNssai::new(1, None)).await;
+    assert_eq!(address, Ok(vec![1, 10, 45, 7, 7]));
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 1);
+}

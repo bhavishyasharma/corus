@@ -1,0 +1,211 @@
+//! Subscriptions to changes of subscription data (`Nudm_SDM` Subscribe and
+//! Unsubscribe, TS 29.503), such as an SMF's to the
+//! session management data of a PDU session's slice and DNN.
+//!
+//! The UDM subscribes in turn at the UDR (TS 29.505
+//! `subscription-data/subs-to-notify`), with the SDM subscription in it:
+//! the UDR's subscription ID is the SDM subscription's, and its change
+//! notification carries the SDM subscription back. The UDM turns it into
+//! a `ModificationNotification` for the subscriber, holding no state of its
+//! own.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, post};
+use corus_sbi::{Cause, Json, SbiError};
+use corus_sbi_models::NudmSdmSdmSubscription;
+use http::{HeaderMap, StatusCode, Uri, header};
+use serde_json::{Value, json};
+
+use crate::Udm;
+use crate::sdm::{BASE_PATH, filter_sm_data, serving_plmn};
+
+/// Where the UDR notifies this UDM of data changes.
+const DATA_CHANGE_PATH: &str = "/nudm-sdm-callback/v2/data-change";
+
+pub fn router(udm: Arc<Udm>) -> Router {
+    Router::new()
+        .route(&format!("{BASE_PATH}/{{supi}}/sdm-subscriptions"), post(subscribe))
+        .route(
+            &format!("{BASE_PATH}/{{supi}}/sdm-subscriptions/{{subscriptionId}}"),
+            delete(unsubscribe),
+        )
+        .route(DATA_CHANGE_PATH, post(data_changed))
+        .with_state(udm)
+}
+
+/// The UDR's name for the data an SDM resource serves; `None` for those
+/// whose changes are not notified.
+fn udr_resource(sdm: &str) -> Option<&'static str> {
+    Some(match sdm {
+        "am-data" => "am-data",
+        "smf-select-data" => "smf-selection-subscription-data",
+        "sm-data" => "sm-data",
+        "sms-data" => "sms-data",
+        "sms-mng-data" => "sms-mng-data",
+        _ => return None,
+    })
+}
+
+/// The SDM resource that serves a UDR resource.
+fn sdm_resource(udr: &str) -> Option<&'static str> {
+    ["am-data", "smf-select-data", "sm-data", "sms-data", "sms-mng-data"]
+        .into_iter()
+        .find(|sdm| udr_resource(sdm) == Some(udr))
+}
+
+/// `http(s)://{authority}` of a request.
+fn origin(headers: &HeaderMap, uri: &Uri) -> String {
+    let authority = uri
+        .authority()
+        .map(ToString::to_string)
+        .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
+        .unwrap_or_default();
+    format!("{}://{authority}", corus_sbi::tls::scheme())
+}
+
+/// `Subscribe`: 201 with the subscription and its ID.
+async fn subscribe(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(mut body): Json<Value>,
+) -> Result<Response, SbiError> {
+    let subscription: NudmSdmSdmSubscription = serde_json::from_value(body.clone()).map_err(|e| {
+        let cause = if e.to_string().starts_with("missing field") {
+            Cause::MandatoryIeMissing
+        } else {
+            Cause::MandatoryIeIncorrect
+        };
+        SbiError::new(cause, format!("SdmSubscription: {e}"))
+    })?;
+    let plmn = serving_plmn(body.get("plmnId"), &supi);
+    let mut monitored = Vec::new();
+    for (i, resource) in subscription.monitored_resource_uris.iter().enumerate() {
+        let resource = resource.to_string();
+        let name = resource.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        let Some(data) = udr_resource(name) else {
+            return Err(
+                SbiError::new(Cause::MandatoryIeIncorrect, format!("{resource} cannot be monitored"))
+                    .with_invalid_param(format!("/monitoredResourceUris/{i}"), "not supported"),
+            );
+        };
+        monitored.push(udm.udr.uri(&format!("{supi}/{plmn}/provisioned-data/{data}")).await?);
+    }
+    if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
+        return Err(SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "USER_NOT_FOUND".into()),
+            format!("no subscription for {supi}"),
+        ));
+    }
+    let at_udr = json!({
+        "ueId": supi,
+        "callbackReference": format!("{}{DATA_CHANGE_PATH}", origin(&headers, &uri)),
+        "originalCallbackReference": body["callbackReference"],
+        "monitoredResourceUris": monitored,
+        "sdmSubscription": body,
+    });
+    let id = udm.udr.create("subs-to-notify", &at_udr).await?;
+    body["subscriptionId"] = json!(id);
+    tracing::info!(%supi, subscription = %id, resources = ?body["monitoredResourceUris"], "SDM subscription created");
+    let location = format!("{}{BASE_PATH}/{supi}/sdm-subscriptions/{id}", origin(&headers, &uri));
+    Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
+}
+
+/// `Unsubscribe`.
+async fn unsubscribe(
+    State(udm): State<Arc<Udm>>,
+    Path((supi, id)): Path<(String, String)>,
+) -> Result<StatusCode, SbiError> {
+    if udm.udr.delete(&format!("subs-to-notify/{id}")).await? {
+        tracing::info!(%supi, subscription = %id, "SDM subscription deleted");
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "SUBSCRIPTION_NOT_FOUND".into()),
+            format!("no SDM subscription {id}"),
+        ))
+    }
+}
+
+/// A change notification from the UDR (`DataChangeNotify`), for the SDM
+/// subscription it carries: a `ModificationNotification` to the
+/// subscriber's callback, with the changed data as the subscriber sees it
+/// (session management data only for its slice and DNN).
+async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> StatusCode {
+    let sdm = &body["sdmSubscription"];
+    let Some(callback) = sdm["callbackReference"].as_str().map(str::to_string) else {
+        tracing::warn!("data change notification without an SDM subscription");
+        return StatusCode::NO_CONTENT;
+    };
+    let supi = body["ueId"].as_str().unwrap_or_default();
+    let mut items = Vec::new();
+    for item in body["notifyItems"].as_array().into_iter().flatten() {
+        let Some(name) = item["resourceId"]
+            .as_str()
+            .and_then(|r| r.rsplit('/').next())
+            .and_then(sdm_resource)
+        else {
+            continue;
+        };
+        let resource = sdm["monitoredResourceUris"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|u| u.trim_end_matches('/').ends_with(&format!("/{name}")))
+            .map_or_else(|| format!("{BASE_PATH}/{supi}/{name}"), str::to_string);
+        let changes: Vec<Value> = item["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|change| {
+                if name != "sm-data" || change["newValue"].is_null() {
+                    return change.clone();
+                }
+                let entries = filter_sm_data(&change["newValue"], sdm.get("singleNssai"), sdm["dnn"].as_str());
+                if entries.is_empty() {
+                    json!({ "op": "REMOVE", "path": change["path"] })
+                } else {
+                    json!({ "op": change["op"], "path": change["path"], "newValue": entries })
+                }
+            })
+            .collect();
+        if !changes.is_empty() {
+            items.push(json!({ "resourceId": resource, "changes": changes }));
+        }
+    }
+    if items.is_empty() {
+        return StatusCode::NO_CONTENT;
+    }
+    let mut notification = json!({ "notifyItems": items });
+    if let Some(id) = body["subscriptionDataSubscriptions"][0]["subscriptionId"].as_str() {
+        notification["subscriptionId"] = json!(id);
+    }
+    let client = udm.client.clone();
+    let supi = supi.to_string();
+    tokio::spawn(async move {
+        match client.post::<_, Value>(&callback, &notification).await {
+            Ok(_) => tracing::info!(%supi, %callback, "subscription data change notified"),
+            Err(e) => tracing::warn!(%supi, %callback, error = %e, "subscription data change notification failed"),
+        }
+    });
+    StatusCode::NO_CONTENT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_names() {
+        assert_eq!(udr_resource("smf-select-data"), Some("smf-selection-subscription-data"));
+        assert_eq!(sdm_resource("smf-selection-subscription-data"), Some("smf-select-data"));
+        assert_eq!(sdm_resource("sm-data"), Some("sm-data"));
+        assert_eq!(udr_resource("lcs-privacy-data"), None);
+    }
+}

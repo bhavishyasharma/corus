@@ -39,6 +39,16 @@ impl Pool {
         Some(Ipv4Addr::from(free))
     }
 
+    /// Take a given address (a static one): `false` if it is the pool's
+    /// and in use. One outside the pool is not tracked.
+    pub fn claim(&self, addr: Ipv4Addr) -> bool {
+        let a = u32::from(addr);
+        if !(self.first..=self.last).contains(&a) {
+            return true;
+        }
+        self.used.lock().unwrap_or_else(|e| e.into_inner()).insert(a)
+    }
+
     pub fn release(&self, addr: Ipv4Addr) {
         self.used
             .lock()
@@ -59,5 +69,21 @@ mod tests {
         pool.release(Ipv4Addr::new(10, 45, 0, 2));
         assert_eq!(pool.allocate(), Some(Ipv4Addr::new(10, 45, 0, 2)));
         assert!(Pool::parse("10.45.0.0").is_err());
+    }
+
+    #[test]
+    fn claims_static_addresses() {
+        let pool = Pool::parse("10.45.0.0/29").unwrap();
+        assert!(pool.claim(Ipv4Addr::new(10, 45, 0, 3)));
+        assert!(!pool.claim(Ipv4Addr::new(10, 45, 0, 3)), "in use");
+        assert_eq!(pool.allocate(), Some(Ipv4Addr::new(10, 45, 0, 2)));
+        assert_eq!(
+            pool.allocate(),
+            Some(Ipv4Addr::new(10, 45, 0, 4)),
+            "the static one is skipped"
+        );
+        assert!(pool.claim(Ipv4Addr::new(192, 0, 2, 1)), "outside the pool");
+        pool.release(Ipv4Addr::new(10, 45, 0, 3));
+        assert!(pool.claim(Ipv4Addr::new(10, 45, 0, 3)));
     }
 }

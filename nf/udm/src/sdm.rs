@@ -87,9 +87,18 @@ async fn sm_data(
         })?),
         None => None,
     };
-    let dnn = q.get("dnn");
+    let entries = filter_sm_data(&doc, nssai.as_ref(), q.get("dnn").map(String::as_str));
+    if entries.is_empty() {
+        return Err(not_found(&supi, "session management data"));
+    }
+    typed(Value::Array(entries)).map(Json)
+}
+
+/// The entries of session management data (`[SessionManagementSubscriptionData]`)
+/// for a slice and a DNN, if given: of a DNN, only its configuration.
+pub(crate) fn filter_sm_data(doc: &Value, nssai: Option<&Value>, dnn: Option<&str>) -> Vec<Value> {
     let mut entries: Vec<Value> = doc.as_array().cloned().unwrap_or_default();
-    if let Some(n) = &nssai {
+    if let Some(n) = nssai {
         entries.retain(|e| same_snssai(&e["singleNssai"], n));
     }
     if let Some(dnn) = dnn {
@@ -100,21 +109,21 @@ async fn sm_data(
         }
         entries.retain(|e| e["dnnConfigurations"].as_object().is_some_and(|c| !c.is_empty()));
     }
-    if entries.is_empty() {
-        return Err(not_found(&supi, "session management data"));
-    }
-    typed(Value::Array(entries)).map(Json)
+    entries
+}
+
+/// The serving PLMN (`mccmnc`) of a `PlmnId`, else the SUPI's home PLMN:
+/// the UDR keeps provisioned data for any serving PLMN.
+pub(crate) fn serving_plmn(plmn: Option<&Value>, supi: &str) -> String {
+    plmn.and_then(|p| Some(format!("{}{}", p["mcc"].as_str()?, p["mnc"].as_str()?)))
+        .unwrap_or_else(|| supi.trim_start_matches("imsi-").chars().take(5).collect())
 }
 
 /// Read a provisioned data set for the serving PLMN (`plmn-id` query
 /// parameter, as JSON) from the UDR.
 async fn fetch(udm: &Udm, supi: &str, q: &HashMap<String, String>, resource: &str) -> Result<Value, SbiError> {
-    let plmn = q
-        .get("plmn-id")
-        .and_then(|p| serde_json::from_str::<Value>(p).ok())
-        .and_then(|p| Some(format!("{}{}", p["mcc"].as_str()?, p["mnc"].as_str()?)))
-        // The UDR keeps provisioned data for any serving PLMN.
-        .unwrap_or_else(|| supi.trim_start_matches("imsi-").chars().take(5).collect());
+    let plmn = q.get("plmn-id").and_then(|p| serde_json::from_str::<Value>(p).ok());
+    let plmn = serving_plmn(plmn.as_ref(), supi);
     udm.udr
         .provisioned(supi, &plmn, resource)
         .await?

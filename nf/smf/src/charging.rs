@@ -182,11 +182,18 @@ fn request(smf: &Smf, context: &SmContext, r: Request<'_>) -> Value {
                 "networkSlicingInfo": { "sNSSAI": slice },
                 "dnnId": context.dnn,
                 "pduType": "IPV4",
+                "sscMode": "SSC_MODE_1",
                 "ratType": "NR",
                 "pduAddress": { "pduIPv4Address": context.ue_ipv4.to_string() },
             },
         },
     });
+    if let Some(cc) = &context.charging_characteristics {
+        // The subscription's (TS 32.255): the home network's choice.
+        let info = &mut body["pDUSessionChargingInformation"]["pduSessionInformation"];
+        info["chargingCharacteristics"] = json!(cc);
+        info["chargingCharacteristicsSelectionMode"] = json!("HOME_DEFAULT");
+    }
     if let Some(uri) = r.notify_uri {
         body["notifyUri"] = json!(uri);
     }

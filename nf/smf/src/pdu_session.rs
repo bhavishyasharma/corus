@@ -46,6 +46,7 @@ pub fn router(smf: Arc<Smf>) -> Router {
             "/nsmf-callback/v1/charging-notify/{smContextRef}",
             post(charging_notify),
         )
+        .route("/nsmf-callback/v1/sdm-notify/{smContextRef}", post(sdm_notify))
         .with_state(smf)
 }
 
@@ -157,8 +158,8 @@ async fn create(
     };
     let s_nssai = dnn.s_nssai;
     // The UE must be subscribed to the DNN in the slice (TS 23.502 §4.3.2.2.1).
-    let subscribed = match smf.session_policy(&supi, &s_nssai, &dnn.config).await {
-        Ok(Some(policy)) => Some(policy),
+    let subscription = match smf.subscription(&supi, &s_nssai, &dnn.config).await {
+        Ok(Some(subscription)) => Some(subscription),
         Ok(None) => {
             tracing::warn!(%supi, dnn = %dnn.config.dnn, "DNN not subscribed");
             return Ok(create_error(
@@ -177,6 +178,22 @@ async fn create(
             return Ok(create_error(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
         }
     };
+    // The PDU session type and SSC mode must be subscribed: an IPv4
+    // session in SSC mode 1, which is all this SMF offers.
+    if let Some(s) = subscription.as_ref().filter(|s| !s.ipv4_allowed()) {
+        tracing::warn!(%supi, dnn = %dnn.config.dnn, types = ?s.session_types, "IPv4 not subscribed");
+        let gsm_cause = if s.session_types.iter().any(|t| t == "IPV6") {
+            cause::PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED
+        } else {
+            cause::UNKNOWN_PDU_SESSION_TYPE
+        };
+        return Ok(create_error(psi, pti, gsm_cause, "PDUTYPE_DENIED"));
+    }
+    if let Some(s) = subscription.as_ref().filter(|s| !s.ssc_mode_1_allowed()) {
+        tracing::warn!(%supi, dnn = %dnn.config.dnn, modes = ?s.ssc_modes, "SSC mode 1 not subscribed");
+        return Ok(create_error(psi, pti, cause::NOT_SUPPORTED_SSC_MODE, "SSC_DENIED"));
+    }
+    let subscribed = subscription.as_ref().map(|s| s.policy);
     // The user plane security policy, which the UE must be able to meet
     // (TS 23.501 §5.10.3).
     let wanted = subscribed
@@ -191,8 +208,14 @@ async fn create(
             "SUBSCRIPTION_DENIED",
         ));
     };
-    // The UE's address (step 8), which the PCF learns too.
-    let Some(ue_ipv4) = dnn.pool.allocate() else {
+    // The UE's address (step 8), which the PCF learns too: the static one
+    // of its subscription, or one from the pool.
+    let address = match subscription.as_ref().and_then(|s| s.static_ipv4) {
+        Some(addr) => dnn.pool.claim(addr).then_some(addr),
+        None => dnn.pool.allocate(),
+    };
+    let Some(ue_ipv4) = address else {
+        tracing::warn!(%supi, dnn = %dnn.config.dnn, "no address for the UE");
         return Ok(create_error(
             psi,
             pti,
@@ -258,6 +281,10 @@ async fn create(
         pfcp_released: false,
         final_usage: None,
         address_released: false,
+        subscribed,
+        charging_characteristics: subscription.and_then(|s| s.charging_characteristics),
+        sdm_subscription: None,
+        udm_registered: false,
     };
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut granted = None;
@@ -336,6 +363,12 @@ async fn create(
         .unwrap_or_else(|e| e.into_inner())
         .insert(reference.clone(), context.clone());
     tracing::info!(%supi, psi, ue = %ue_ipv4, upf_teid = established.upf_n3.1, "PDU session created");
+    // At the UDM (step 4).
+    {
+        let (smf, reference, root) = (smf.clone(), reference.clone(), api_root(&headers, &uri));
+        let plmn = json!({ "mcc": data.serving_network.mcc, "mnc": data.serving_network.mnc });
+        tokio::spawn(async move { smf.join_udm(&reference, &root, plmn).await });
+    }
     // Revalidation and conditions; PCC rules that could not be enforced
     // are reported (TS 29.512 §4.2.4).
     smf.schedule(&reference);
@@ -390,6 +423,18 @@ async fn create(
         Multipart::new(body, vec![]),
     )
         .into_response())
+}
+
+/// A Nudm_SDM `ModificationNotification`: the session's subscription data
+/// changed. Answered at once; the change is applied after.
+async fn sdm_notify(
+    State(smf): State<Arc<Smf>>,
+    Path(reference): Path<String>,
+    corus_sbi::Json(notification): corus_sbi::Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    smf.context(&reference)?;
+    tokio::spawn(async move { smf.subscription_changed(&reference, notification).await });
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Why the SMF reports usage to the CHF (the used unit container's
@@ -999,7 +1044,7 @@ impl Smf {
             ambr_downlink_kbps = new.ambr_downlink_kbps,
             five_qi = new.five_qi,
             qos_flows = qos.flows().len(),
-            "SM policy updated by the PCF"
+            "SM policy updated"
         );
         let (smf, reference, up) = (self.clone(), reference.to_string(), context.gnb_n3.is_some());
         tokio::spawn(async move {
@@ -1592,6 +1637,7 @@ impl Smf {
         if let Some(uri) = &context.sm_policy {
             self.delete_sm_policy(uri).await;
         }
+        self.leave_udm(&context).await;
         if tell_amf {
             self.notify_released(&context).await;
         }
@@ -1804,7 +1850,7 @@ impl Smf {
     /// session is released here and the AMF told, and the UE learns it from
     /// the PDU session status at its next contact. If the AMF cannot take
     /// the command at all, the session is released here too.
-    async fn release_by_network(self: &Arc<Self>, reference: &str, gsm_cause: u8) {
+    pub(crate) async fn release_by_network(self: &Arc<Self>, reference: &str, gsm_cause: u8) {
         let Ok(context) = self.context(reference) else { return };
         let command = gsm::release_command(context.pdu_session_id, 0, gsm_cause);
         let n2 = context
@@ -2035,6 +2081,10 @@ mod tests {
             pfcp_released: false,
             final_usage: None,
             address_released: false,
+            subscribed: None,
+            charging_characteristics: None,
+            sdm_subscription: None,
+            udm_registered: false,
         }
     }
 

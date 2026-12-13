@@ -17,6 +17,7 @@ pub mod cause {
     pub const NETWORK_FAILURE: u8 = 38;
     pub const REACTIVATION_REQUESTED: u8 = 39;
     pub const PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED: u8 = 50;
+    pub const PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED: u8 = 51;
     pub const NOT_SUPPORTED_SSC_MODE: u8 = 68;
     pub const MISSING_OR_UNKNOWN_DNN_IN_A_SLICE: u8 = 70;
     pub const INVALID_PDU_SESSION_IDENTITY: u8 = 43;

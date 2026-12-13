@@ -36,7 +36,7 @@ impl Subscriptions {
         self.lock().len()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Value>> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Value>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -170,18 +170,20 @@ fn covering(subscription: &Value, ue_id: &str, resource: &str) -> Option<String>
         })
 }
 
-/// Notify subscribers of each policy data change on `changes`, until the
-/// feed ends.
+/// Notify subscribers of each policy data change on `changes`, and of each
+/// subscription data change ([`crate::data_subscriptions`]), until the feed
+/// ends.
 pub async fn notify_changes(udr: Arc<Udr>, mut changes: broadcast::Receiver<Key>) {
     loop {
         let key = match changes.recv().await {
             Ok(key) => key,
             Err(broadcast::error::RecvError::Lagged(missed)) => {
-                tracing::warn!(missed, "policy data changes missed; their subscribers are not notified");
+                tracing::warn!(missed, "data changes missed; their subscribers are not notified");
                 continue;
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
+        crate::data_subscriptions::notify(&udr, &key).await;
         let Some((resource, field)) = policy_resource(&key.resource) else {
             continue;
         };

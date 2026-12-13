@@ -134,6 +134,12 @@ impl UdrClient {
 }
 
 impl UdrClient {
+    /// The URI of a resource under `subscription-data/`, as a monitored
+    /// resource of a subscription.
+    pub async fn uri(&self, path: &str) -> Result<String, SbiError> {
+        Ok(format!("{}/{path}", self.base().await?))
+    }
+
     /// A resource under `subscription-data/` (such as
     /// `{supi}/context-data/ee-subscriptions`), or `None` if there is none.
     pub async fn get(&self, path: &str) -> Result<Option<Value>, SbiError> {

@@ -5,6 +5,8 @@
 //!   the GPSIs of the access and mobility subscription data.
 //! - `context-data/amf-3gpp-access`: the AMF that registered for the UE
 //!   over 3GPP access (Nudm_UECM).
+//! - `context-data/smf-registrations/{pduSessionId}`: the SMF that
+//!   registered for each PDU session of the UE (Nudm_UECM).
 //! - `context-data/ee-subscriptions`: the UE's event exposure subscriptions
 //!   (Nudm_EE), each with the subscriptions made for it at AMFs
 //!   (`…/{subsId}/amf-subscriptions`).
@@ -16,9 +18,10 @@ use axum::routing::get;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
     AmfSubscriptionInfo, SubscriptionDataAmf3GppAccessRegistration, SubscriptionDataEeSubscription,
+    SubscriptionDataSmfRegistration,
 };
 use corus_subscriber_store::resource::{
-    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_EE_AMF_SUBSCRIPTIONS, CONTEXT_EE_SUBSCRIPTION,
+    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_EE_AMF_SUBSCRIPTIONS, CONTEXT_EE_SUBSCRIPTION, CONTEXT_SMF_REGISTRATION,
 };
 use corus_subscriber_store::{Key, SubscriberStore};
 use http::{HeaderMap, StatusCode, Uri, header};
@@ -34,6 +37,11 @@ pub fn router(store: SubscriberStore) -> Router {
         .route(
             &format!("{ue}/context-data/amf-3gpp-access"),
             get(get_amf_3gpp).put(put_amf_3gpp),
+        )
+        .route(&format!("{ue}/context-data/smf-registrations"), get(list_smf))
+        .route(
+            &format!("{ue}/context-data/smf-registrations/{{pduSessionId}}"),
+            get(get_smf).put(put_smf).delete(delete_smf),
         )
         .route(
             &format!("{ue}/context-data/ee-subscriptions"),
@@ -136,6 +144,65 @@ async fn put_amf_3gpp(
     } else {
         Ok(StatusCode::NO_CONTENT.into_response())
     }
+}
+
+/// `QuerySmfRegList`: the UE's SMF registrations; an empty list if none.
+async fn list_smf(State(store): State<SubscriberStore>, Path(ue_id): Path<String>) -> Result<Json<Value>, SbiError> {
+    let list: Vec<Value> = store
+        .all(&ue_id)
+        .await?
+        .into_iter()
+        .filter(|(k, _)| k.resource == CONTEXT_SMF_REGISTRATION)
+        .map(|(_, v)| v)
+        .collect();
+    Ok(Json(Value::Array(list)))
+}
+
+/// `QuerySmfRegistration`.
+async fn get_smf(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, psi)): Path<(String, String)>,
+) -> Result<Json<Value>, SbiError> {
+    store
+        .get(&Key::new(&ue_id, CONTEXT_SMF_REGISTRATION).with_key(&psi))
+        .await?
+        .map(Json)
+        .ok_or_else(|| not_found("SMF registration", &ue_id))
+}
+
+/// `CreateOrUpdateSmfRegistration`: 201 with the registration if there was
+/// none, 204 if it replaced one.
+async fn put_smf(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, psi)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Result<Response, SbiError> {
+    check::<SubscriptionDataSmfRegistration>("SmfRegistration", &body)?;
+    if store
+        .put(&Key::new(&ue_id, CONTEXT_SMF_REGISTRATION).with_key(&psi), body.clone())
+        .await?
+    {
+        let location = format!(
+            "{}{BASE_PATH}/subscription-data/{ue_id}/context-data/smf-registrations/{psi}",
+            origin(&headers, &uri)
+        );
+        Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
+    } else {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
+}
+
+/// `DeleteSmfRegistration`: 204 whether or not there was one.
+async fn delete_smf(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, psi)): Path<(String, String)>,
+) -> Result<StatusCode, SbiError> {
+    store
+        .delete(&Key::new(&ue_id, CONTEXT_SMF_REGISTRATION).with_key(&psi))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `Queryeesubscriptions`: the UE's subscriptions, each with its AMF
