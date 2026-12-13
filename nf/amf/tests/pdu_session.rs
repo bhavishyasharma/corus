@@ -4155,14 +4155,79 @@ async fn fake_dn_aaa(
 
 /// Core with the DNN `internet` authenticated by the DN-AAA at `server`.
 async fn core_with_dn_aaa(server: std::net::SocketAddr) -> Core {
+    core_with_dn_aaa_and(server, |_| {}).await
+}
+
+/// [`core_with_dn_aaa`], the SMF's configuration then changed by `tweak`.
+async fn core_with_dn_aaa_and(
+    server: std::net::SocketAddr,
+    tweak: impl FnOnce(&mut corus_smf::Config) + Send + 'static,
+) -> Core {
     Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
         c.dnns[0].dn_aaa = Some(corus_smf::config::DnAaaConfig {
             server,
             secret: "radius-secret".into(),
             timeout_ms: 500,
+            accounting: None,
         });
+        tweak(c);
     }))
     .await
+}
+
+/// A RADIUS accounting server (RFC 2866) that answers every request and
+/// passes it on.
+async fn fake_accounting(
+    secret: &'static [u8],
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<corus_smf::radius::Packet>,
+) {
+    use corus_smf::radius::Packet;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+            let request = Packet::decode(&buf[..n]).unwrap();
+            assert_eq!(request.code, 4, "Accounting-Request");
+            assert_eq!(request.authenticator, request.request_authenticator(secret));
+            let answer = Packet {
+                code: 5,
+                id: request.id,
+                authenticator: [0; 16],
+                attributes: Vec::new(),
+            }
+            .answer(request.authenticator, secret);
+            socket.send_to(&answer, from).await.unwrap();
+            let _ = tx.send(request);
+        }
+    });
+    (addr, rx)
+}
+
+/// A PDU SESSION ESTABLISHMENT REQUEST for session 1 with the SM PDU DN
+/// request container: the DN-specific identity `identity`.
+fn establishment_request_with_identity(identity: &[u8]) -> GmmMessage {
+    let mut sm = GsmMessage::new(
+        1,
+        1,
+        GsmBody::EstablishmentRequest {
+            integrity_protection_max_data_rate: [0xff, 0xff],
+        },
+    );
+    sm.ies.set(gsm::iei::PDU_SESSION_TYPE, vec![1]).unwrap();
+    sm.ies
+        .set(gsm::iei::SM_PDU_DN_REQUEST_CONTAINER, identity.to_vec())
+        .unwrap();
+    let mut ul = establishment_request(1);
+    let GmmBody::UlNasTransport { payload_container, .. } = &mut ul.body else {
+        unreachable!()
+    };
+    *payload_container = sm.encode().unwrap();
+    ul
 }
 
 /// The PDU SESSION AUTHENTICATION COMMAND's EAP message, from a DL NAS
@@ -4240,6 +4305,129 @@ async fn secondary_authentication_accepted() {
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0], (b"user".to_vec(), None));
     assert_eq!(seen[1], (b"user".to_vec(), Some(b"s1".to_vec())), "the State sent back");
+}
+
+/// The rest of secondary authentication: the DN-specific identity in the
+/// UE's request stands for its EAP identity; the command is sent again when
+/// T3590 expires; the session is accounted to the DN-AAA (Start, Stop) and
+/// released by its Disconnect-Request, which must authenticate and name a
+/// session.
+#[tokio::test]
+async fn secondary_authentication_identity_accounting_and_disconnect() {
+    use corus_smf::radius::{Packet, attr};
+    let answer = vec![2, 2, 0, 7, 4, 1, 0x99];
+    let (server, seen) = fake_dn_aaa(b"radius-secret", answer.clone()).await;
+    let (accounting, mut accounted) = fake_accounting(b"radius-secret").await;
+    let das = {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap()
+    };
+    let core = core_with_dn_aaa_and(server, move |c| {
+        c.dnns[0].dn_aaa.as_mut().unwrap().accounting = Some(accounting);
+        c.radius_disconnect = Some(das);
+        c.t3590 = 1;
+    })
+    .await;
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(
+        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+        &establishment_request_with_identity(b"dn-user"),
+    );
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+
+    // No identity request: the DN-AAA's challenge comes first, and again
+    // when T3590 expires.
+    let challenge = [1, 2, 0, 7, 4, 1, 0x42];
+    assert_eq!(authentication_command(&mut gnb, &mut ue).await, challenge);
+    assert_eq!(authentication_command(&mut gnb, &mut ue).await, challenge, "sent again");
+    assert_eq!(seen.lock().unwrap()[0].0, b"dn-user");
+    authentication_complete(&gnb, &mut ue, amf_id, answer).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(_),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    gnb.send(setup_response(amf_id, 1)).await;
+
+    let start = tokio::time::timeout(Duration::from_secs(5), accounted.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(start.joined(attr::ACCT_STATUS_TYPE).unwrap(), 1u32.to_be_bytes());
+    assert_eq!(start.joined(attr::USER_NAME).unwrap(), b"dn-user");
+    assert_eq!(start.joined(attr::FRAMED_IP_ADDRESS).unwrap(), [10, 45, 0, 99]);
+    let session_id = start.joined(attr::ACCT_SESSION_ID).unwrap();
+
+    // Disconnect-Requests, from the DN-AAA's address.
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(das).await.unwrap();
+    let disconnect = async |secret: &[u8], id: u8, attributes: Vec<(u8, Vec<u8>)>| -> Option<Packet> {
+        let mut request = Packet {
+            code: 40,
+            id,
+            authenticator: [0; 16],
+            attributes,
+        };
+        request.authenticator = request.request_authenticator(secret);
+        socket.send(&request.encode()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_millis(500), socket.recv(&mut buf))
+            .await
+            .ok()?
+            .unwrap();
+        Some(Packet::decode(&buf[..n]).unwrap())
+    };
+    let named = vec![(attr::ACCT_SESSION_ID, session_id.clone())];
+    assert!(
+        disconnect(b"wrong", 1, named.clone()).await.is_none(),
+        "not authentic: ignored"
+    );
+    let nak = disconnect(b"radius-secret", 2, vec![(attr::ACCT_SESSION_ID, b"none".to_vec())])
+        .await
+        .unwrap();
+    assert_eq!(nak.code, 42);
+    assert_eq!(nak.joined(attr::ERROR_CAUSE).unwrap(), 503u32.to_be_bytes());
+    let ack = disconnect(b"radius-secret", 3, named).await.unwrap();
+    assert_eq!((ack.code, ack.id), (41, 3));
+
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 29);
+    release_complete(&gnb, &mut ue, amf_id, 1).await;
+    let stop = tokio::time::timeout(Duration::from_secs(5), accounted.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop.joined(attr::ACCT_STATUS_TYPE).unwrap(), 2u32.to_be_bytes());
+    assert_eq!(stop.joined(attr::ACCT_SESSION_ID).unwrap(), session_id);
+    assert!(stop.joined(attr::ACCT_INPUT_OCTETS).is_some());
+    assert!(stop.joined(attr::ACCT_SESSION_TIME).is_some());
+    until("the session released", || smf.session_count() == 0).await;
+}
+
+/// A UE that never answers the authentication command: sent again four
+/// times, then the session is rejected (#29).
+#[tokio::test]
+async fn secondary_authentication_unanswered() {
+    let (server, _) = fake_dn_aaa(b"radius-secret", vec![2, 2, 0, 7, 4, 1, 0x99]).await;
+    let core = core_with_dn_aaa_and(server, |c| c.t3590 = 1).await;
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    for _ in 0..5 {
+        assert_eq!(authentication_command(&mut gnb, &mut ue).await, [1, 1, 0, 5, 1]);
+    }
+    let reject = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(reject.body, GsmBody::EstablishmentReject { cause: 29 });
+    assert_eq!(smf.authenticating_count(), 0);
 }
 
 /// The DN-AAA rejects the UE: PDU SESSION ESTABLISHMENT REJECT #29 with

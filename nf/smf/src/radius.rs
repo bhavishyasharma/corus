@@ -1,11 +1,12 @@
 //! A RADIUS client for the DN-AAA (TS 29.561; RFC 2865, with EAP as in RFC
 //! 3579): Access-Requests carrying the UE's EAP messages, answered with an
 //! Access-Challenge (the DN's next EAP message), Access-Accept or
-//! Access-Reject.
+//! Access-Reject; Accounting-Requests (RFC 2866) for the sessions it
+//! authenticated; and the Disconnect-Requests it sends (RFC 5176).
 //!
-//! Every packet carries a Message-Authenticator, and the answer's Response
-//! Authenticator and Message-Authenticator are checked. A request is sent
-//! again on timeout, from its own socket.
+//! Every Access-Request carries a Message-Authenticator, and the answer's
+//! Response Authenticator and Message-Authenticator are checked. A request
+//! is sent again on timeout, from its own socket.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -19,6 +20,15 @@ const ACCESS_REQUEST: u8 = 1;
 const ACCESS_ACCEPT: u8 = 2;
 const ACCESS_REJECT: u8 = 3;
 const ACCESS_CHALLENGE: u8 = 11;
+const ACCOUNTING_REQUEST: u8 = 4;
+const ACCOUNTING_RESPONSE: u8 = 5;
+pub const DISCONNECT_REQUEST: u8 = 40;
+pub const DISCONNECT_ACK: u8 = 41;
+pub const DISCONNECT_NAK: u8 = 42;
+
+/// Acct-Status-Type values (RFC 2866 §5.1).
+pub const ACCOUNTING_START: u32 = 1;
+pub const ACCOUNTING_STOP: u32 = 2;
 
 /// Attribute types (RFC 2865 §5, RFC 3579 §3).
 pub mod attr {
@@ -29,6 +39,16 @@ pub mod attr {
     pub const NAS_IDENTIFIER: u8 = 32;
     pub const EAP_MESSAGE: u8 = 79;
     pub const MESSAGE_AUTHENTICATOR: u8 = 80;
+    pub const ACCT_STATUS_TYPE: u8 = 40;
+    pub const ACCT_INPUT_OCTETS: u8 = 42;
+    pub const ACCT_OUTPUT_OCTETS: u8 = 43;
+    pub const ACCT_SESSION_ID: u8 = 44;
+    pub const ACCT_SESSION_TIME: u8 = 46;
+    pub const ACCT_TERMINATE_CAUSE: u8 = 49;
+    pub const ACCT_INPUT_GIGAWORDS: u8 = 52;
+    pub const ACCT_OUTPUT_GIGAWORDS: u8 = 53;
+    /// RFC 5176 §3.5.
+    pub const ERROR_CAUSE: u8 = 101;
 }
 
 /// A RADIUS packet: code, identifier, authenticator and attributes.
@@ -130,6 +150,21 @@ impl Packet {
         md5.finalize().into()
     }
 
+    /// The Request Authenticator of an Accounting-Request (RFC 2866 §3) or
+    /// a Disconnect-Request (RFC 5176 §2.3): MD5 of the packet with a zero
+    /// authenticator, and the secret.
+    pub fn request_authenticator(&self, secret: &[u8]) -> [u8; 16] {
+        self.response_authenticator([0; 16], secret)
+    }
+
+    /// Whether a Disconnect-Request is from a peer with `secret`: its
+    /// Request Authenticator, and its Message-Authenticator if it has one.
+    pub fn authentic_request(&self, secret: &[u8]) -> bool {
+        let signed =
+            !self.attributes.iter().any(|(t, _)| *t == attr::MESSAGE_AUTHENTICATOR) || self.signed(secret, [0; 16]);
+        self.authenticator == self.request_authenticator(secret) && signed
+    }
+
     /// An answer as a server sends it to the request with
     /// `request_authenticator`: signed, with its Response Authenticator.
     pub fn answer(mut self, request_authenticator: [u8; 16], secret: &[u8]) -> Vec<u8> {
@@ -210,8 +245,53 @@ impl Client {
             attributes,
         };
         request.sign(&self.secret, authenticator);
-        let bytes = request.encode();
+        let answer = self.exchange(&request, authenticator, true).await?;
+        match answer.code {
+            ACCESS_CHALLENGE => Ok(Answer::Challenge {
+                eap: answer
+                    .joined(attr::EAP_MESSAGE)
+                    .ok_or_else(|| anyhow::anyhow!("Access-Challenge without an EAP-Message"))?,
+                state: answer.joined(attr::STATE),
+            }),
+            ACCESS_ACCEPT => Ok(Answer::Accept {
+                eap: answer.joined(attr::EAP_MESSAGE),
+                framed_ip: answer
+                    .joined(attr::FRAMED_IP_ADDRESS)
+                    .and_then(|v| <[u8; 4]>::try_from(v).ok())
+                    .map(std::net::Ipv4Addr::from),
+            }),
+            ACCESS_REJECT => Ok(Answer::Reject {
+                eap: answer.joined(attr::EAP_MESSAGE),
+            }),
+            other => Err(anyhow::anyhow!("RADIUS code {other} not expected")),
+        }
+    }
 
+    /// An Accounting-Request with `attributes` (RFC 2866), answered by an
+    /// Accounting-Response.
+    pub async fn accounting_request(&self, attributes: Vec<(u8, Vec<u8>)>) -> anyhow::Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut request = Packet {
+            code: ACCOUNTING_REQUEST,
+            id,
+            authenticator: [0; 16],
+            attributes,
+        };
+        request.attributes.push((attr::NAS_IDENTIFIER, b"corus-smf".to_vec()));
+        request.authenticator = request.request_authenticator(&self.secret);
+        let answer = self.exchange(&request, request.authenticator, false).await?;
+        anyhow::ensure!(
+            answer.code == ACCOUNTING_RESPONSE,
+            "RADIUS code {} not expected",
+            answer.code
+        );
+        Ok(())
+    }
+
+    /// Send `request` (again on timeout) until an answer that authenticates
+    /// comes back; with `signed`, it must carry a Message-Authenticator.
+    async fn exchange(&self, request: &Packet, authenticator: [u8; 16], signed: bool) -> anyhow::Result<Packet> {
+        let (bytes, id) = (request.encode(), request.id);
         let bind: SocketAddr = if self.server.is_ipv4() {
             "0.0.0.0:0".parse()?
         } else {
@@ -232,30 +312,12 @@ impl Client {
                 };
                 if answer.id != id
                     || answer.authenticator != answer.response_authenticator(authenticator, &self.secret)
-                    || !answer.signed(&self.secret, authenticator)
+                    || (signed && !answer.signed(&self.secret, authenticator))
                 {
                     tracing::warn!(server = %self.server, "RADIUS answer that does not authenticate; ignored");
                     continue;
                 }
-                return match answer.code {
-                    ACCESS_CHALLENGE => Ok(Answer::Challenge {
-                        eap: answer
-                            .joined(attr::EAP_MESSAGE)
-                            .ok_or_else(|| anyhow::anyhow!("Access-Challenge without an EAP-Message"))?,
-                        state: answer.joined(attr::STATE),
-                    }),
-                    ACCESS_ACCEPT => Ok(Answer::Accept {
-                        eap: answer.joined(attr::EAP_MESSAGE),
-                        framed_ip: answer
-                            .joined(attr::FRAMED_IP_ADDRESS)
-                            .and_then(|v| <[u8; 4]>::try_from(v).ok())
-                            .map(std::net::Ipv4Addr::from),
-                    }),
-                    ACCESS_REJECT => Ok(Answer::Reject {
-                        eap: answer.joined(attr::EAP_MESSAGE),
-                    }),
-                    other => Err(anyhow::anyhow!("RADIUS code {other} not expected")),
-                };
+                return Ok(answer);
             }
         }
         Err(anyhow::anyhow!("no answer from the DN-AAA at {}", self.server))

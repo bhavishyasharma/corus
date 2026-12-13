@@ -260,6 +260,7 @@ async fn create(
         emergency,
         eap: None,
         framed_ip: None,
+        aaa_identity: None,
     };
     let answer = created(&e);
     // Secondary authentication by the DN-AAA first (TS 23.502 §4.3.2.3):
@@ -317,6 +318,9 @@ pub(crate) struct Establishing {
     pub eap: Option<Vec<u8>>,
     /// The address the DN-AAA gave the UE.
     pub framed_ip: Option<std::net::Ipv4Addr>,
+    /// The identity the DN-AAA authenticated, for accounting and its
+    /// Disconnect-Requests.
+    pub aaa_identity: Option<Vec<u8>>,
 }
 
 /// The 201 for a new SM context.
@@ -352,6 +356,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         emergency,
         eap,
         framed_ip,
+        aaa_identity,
     } = e;
     let Some(dnn) = smf.dnn(&dnn_name, &s_nssai) else {
         return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
@@ -445,6 +450,11 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         emergency,
         requested_pti: None,
         asking_pcf: false,
+        dn_aaa: aaa_identity.map(|user_name| crate::secondary::AaaSession {
+            user_name,
+            session_id: format!("{local_seid:016x}"),
+            started: chrono::Utc::now(),
+        }),
         access: crate::events::Access {
             an_type: serde_json::to_value(data.an_type).ok(),
             rat_type: data.rat_type.as_ref().and_then(|r| serde_json::to_value(r).ok()),
@@ -523,6 +533,10 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     smf.keep(&reference);
     smf.events.established(&(&context).into());
     tracing::info!(%supi, psi, ue = %ue_ipv4, upf_teid = established.upf_n3.1, "PDU session created");
+    if context.dn_aaa.is_some() {
+        let (smf, context) = (smf.clone(), context.clone());
+        tokio::spawn(async move { smf.account(&context, None).await });
+    }
     // At the UDM (step 4); not for a UE whose SUPI is not authenticated.
     if data.unauthenticated_supi != Some(true) {
         let (smf, reference, root) = (smf.clone(), reference.clone(), root.clone());
@@ -1871,9 +1885,15 @@ impl Smf {
             let unreported = last.as_ref().ok().cloned().flatten().unwrap_or_default();
             self.close_charging(&context, charging, &unreported).await;
         }
+        let total = match &last {
+            Ok(last) => session::add(&context.usage, &last.unwrap_or_default()),
+            Err(_) => context.usage,
+        };
+        if context.dn_aaa.is_some() {
+            self.account(&context, Some(&total)).await;
+        }
         match last {
-            Ok(last) => {
-                let total = session::add(&context.usage, &last.unwrap_or_default());
+            Ok(_) => {
                 tracing::info!(
                     supi = %context.supi,
                     psi = context.pdu_session_id,
@@ -2426,6 +2446,7 @@ pub(crate) mod tests {
             emergency: false,
             requested_pti: None,
             asking_pcf: false,
+            dn_aaa: None,
             access: Default::default(),
             buffering: false,
         }

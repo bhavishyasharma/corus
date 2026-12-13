@@ -332,6 +332,14 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         next_charging_id: std::sync::atomic::AtomicU32::new(u32::from_be_bytes(seid) | 1),
     });
     events::Events::start(&smf);
+    // Disconnect-Requests from the DN-AAAs.
+    if let Some(bind) = smf.config.radius_disconnect {
+        let socket = tokio::net::UdpSocket::bind(bind)
+            .await
+            .with_context(|| format!("RADIUS Disconnect address {bind}"))?;
+        tracing::info!(addr = %socket.local_addr()?, "taking RADIUS Disconnect-Requests");
+        tokio::spawn(Smf::serve_disconnect(Arc::downgrade(&smf), socket));
+    }
     smf.restore(restored);
     tokio::spawn(smf.clone().write_contexts());
     // Reports from the UPFs: downlink data, usage, and error indications.

@@ -272,10 +272,18 @@ Items that need the UPF too name the item in
   up, with the EAP-Success in the accept and the DN-AAA's
   Framed-IP-Address as the UE's; on Access-Reject (or no answer) it is
   rejected (#29, #38) with the EAP-Failure and released at the AMF.
-- [ ] **F10b** The rest of secondary authentication: T3590 (the command
-  sent again), the SM PDU DN request container as the identity,
-  re-authentication and the DN-AAA's own release of the session
-  (PDU SESSION AUTHENTICATION RESULT), RADIUS accounting, and Diameter.
+- [x] **F10b** More of secondary authentication: T3590 (the command sent
+  again, four times at most, then the session rejected with #29); the SM
+  PDU DN request container's DN-specific identity standing for the UE's
+  EAP identity; RADIUS accounting (RFC 2866) Start and Stop, with the
+  traffic and session time, to a DN-AAA with an accounting address; the
+  DN-AAA's release of a session by a Disconnect-Request (RFC 5176) at
+  `radius-disconnect`, naming its Acct-Session-Id, Framed-IP-Address or
+  User-Name: ACK and the session released (#29), NAK with Error-Cause 503,
+  or ignored if it does not authenticate.
+- [ ] **F10c** Re-authentication of an established session (with PDU
+  SESSION AUTHENTICATION RESULT), interim accounting, and the DN-AAA over
+  Diameter (TS 29.561).
 - [ ] **F11** EPS interworking (SMF+PGW-C) and I-SMF.
 - [ ] **F12** MA PDU sessions (ATSSS) and redundant PDU sessions (UPF F11).
 - [x] **F13** SM contexts kept in the UDSF (a Record per context in the

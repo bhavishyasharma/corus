@@ -125,6 +125,9 @@ pub struct SmContext {
     /// another: the UE is told once it has decided them all.
     #[serde(skip)]
     pub asking_pcf: bool,
+    /// The session as the DN-AAA that authenticated it knows it.
+    #[serde(default)]
+    pub dn_aaa: Option<crate::secondary::AaaSession>,
     /// The access type, RAT type and serving PLMN, for event reports.
     #[serde(default)]
     pub access: crate::events::Access,

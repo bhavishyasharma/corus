@@ -46,6 +46,12 @@ pub struct Config {
     /// before it is sent again.
     pub t3591: u32,
     pub t3592: u32,
+    /// T3590 (TS 24.501 §10.3): how long, in seconds, the UE has to answer
+    /// a PDU SESSION AUTHENTICATION COMMAND before it is sent again.
+    pub t3590: u32,
+    /// Where the SMF takes Disconnect-Requests from its DN-AAAs (RADIUS
+    /// dynamic authorization, RFC 5176; port 3799 by custom), if anywhere.
+    pub radius_disconnect: Option<std::net::SocketAddr>,
 }
 
 impl Default for Config {
@@ -65,6 +71,8 @@ impl Default for Config {
             usage_report_period: 60,
             t3591: 16,
             t3592: 16,
+            t3590: 16,
+            radius_disconnect: None,
         }
     }
 }
@@ -207,6 +215,10 @@ pub struct DnAaaConfig {
     /// How long to wait for an answer before sending again (three tries).
     #[serde(default = "DnAaaConfig::default_timeout_ms")]
     pub timeout_ms: u64,
+    /// Its RADIUS accounting address (RFC 2866), if the sessions it
+    /// authenticates are accounted to it.
+    #[serde(default)]
+    pub accounting: Option<std::net::SocketAddr>,
 }
 
 impl DnAaaConfig {
