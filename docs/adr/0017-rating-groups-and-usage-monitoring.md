@@ -122,13 +122,24 @@ ADR 0016.
   uplink or downlink) goes to its URR as a Volume Threshold. When it is
   reached, the SMF sends the PCF an update with US_RE and an
   `accuUsageReports` entry for the key: the usage since the last report.
-  The key is then disarmed until the PCF provides a new threshold.
+  The key is then disarmed until the PCF provides it again (in `umDecs`,
+  even with the same threshold). Reports go only if the PCF armed US_RE.
+- **Counting.** Monitoring URRs do not report periodically, so the UPF
+  counts a threshold from the last report to the PCF. The SMF counts each
+  key's usage from the UPF's reports, queries and removals. At an uplink
+  classifier, monitoring URRs have no threshold and report periodically;
+  their usage counts when it reaches the SMF, so a threshold crossed by
+  it is seen at the next report.
 - **A monitoring time** (`monitoringTime`, with `nextVolThreshold`): at
   that time the SMF takes the usage so far (Query URR). It reports it
   with the next report, separately from what comes after (`nextVolUsage`
   and its uplink and downlink parts). The next threshold then applies.
-- **The PCF asks for the usage now**, in a decision that lists the key
-  in `umDecs` with no thresholds: the SMF reports the usage so far.
+- **The PCF asks for the usage now** with `lastReqUsageData` (some keys
+  by `refUmIds`, or all with `allUmIds`): the SMF takes the usage so far
+  (Query URR) and reports it. The keys stay armed.
+- **The session-level key** goes on the default PDRs and on the PCC
+  rules' PDRs, except those in its `exUsagePccRuleIds`. Set or changed
+  during the session, the default PDRs' URRs are updated.
 - **A key removed** from the decision, or the session ending: the last
   usage of the key is reported. At the end of the session it goes in the
   SM policy delete request.

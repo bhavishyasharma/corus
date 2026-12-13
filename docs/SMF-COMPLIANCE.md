@@ -174,14 +174,14 @@ Items that need the UPF too name the item in
   and later requests; a CHF that answers 403 refuses whatever it says.
 - [x] **H4** A Charging ID per session, unique in the SMF (a counter from
   a random start), not the SEID's low 32 bits.
-- [ ] **H5** Rating groups and online/offline per PCC rule, from the
+- [x] **H5** Rating groups and online/offline per PCC rule, from the
   decision's `chgDecs`, and usage monitoring from `umDecs` (US_RE): a URR
   per rating group on the rules' PDRs. Design in ADR 0017. Built in steps:
   - [x] Rating groups, offline: a URR per charging key, usage to the CHF
     per rating group (and service).
   - [x] Online per rating group: quotas, thresholds, validity and final
     units per key.
-  - [ ] Usage monitoring (`umDecs`, US_RE).
+  - [x] Usage monitoring (`umDecs`, US_RE, `lastReqUsageData`).
 - [x] **H6** Charging-condition changes: a new Session-AMBR
   (SESSION_AMBR_CHANGE) or default QoS (QOS_CHANGE) closes the usage so
   far, taken from the UPF (Query URR) before the change.

@@ -512,6 +512,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         final_usage: None,
         address_released: false,
         charging_urrs: true,
+        monitored: Default::default(),
         upf,
         subscribed,
         charging_characteristics: subscription.and_then(|s| s.charging_characteristics),
@@ -602,7 +603,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         tracing::warn!(%supi, psi, "the CHF granted nothing; session refused");
         release(ue_ipv4, ue_ipv6);
         if let Some(uri) = &context.sm_policy {
-            smf.delete_sm_policy(uri).await;
+            smf.delete_sm_policy(uri, &[]).await;
         }
         return Err((cause::INSUFFICIENT_RESOURCES, "INSUFFICIENT_RESOURCES"));
     }
@@ -647,7 +648,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
             tracing::warn!(%supi, error = %e, "PFCP session establishment failed");
             release(ue_ipv4, ue_ipv6);
             if let Some(uri) = &context.sm_policy {
-                smf.delete_sm_policy(uri).await;
+                smf.delete_sm_policy(uri, &[]).await;
             }
             if let Some(charging) = &context.charging {
                 smf.close_charging(&context, charging, &[]).await;
@@ -680,7 +681,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
                 smf.n4(upf).set_remote_seid(local_seid, None);
                 release(ue_ipv4, ue_ipv6);
                 if let Some(uri) = &context.sm_policy {
-                    smf.delete_sm_policy(uri).await;
+                    smf.delete_sm_policy(uri, &[]).await;
                 }
                 if let Some(charging) = &context.charging {
                     smf.close_charging(&context, charging, &[]).await;
@@ -725,6 +726,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     for (rg, g) in granted {
         smf.watch_validity(&reference, rg, g, 1);
     }
+    smf.monitoring_started(&reference);
     // Local breakout for traffic routed to a DNAI (ADR 0016): the gNB is
     // to send to the uplink classifier from the start.
     failures.extend(smf.steer(&reference, true).await);
@@ -1659,6 +1661,7 @@ impl Smf {
             ($rules:expr) => {
                 session::BreakoutRules {
                     rules: $rules,
+                    default_urrs: c.qos.default_urrs(),
                     flows: &flows,
                     ambr_kbps,
                     usage_period: self.config.usage_report_period,
@@ -1911,7 +1914,11 @@ impl Smf {
         let (diff, mut failures) = qos.apply_reporting(&decision);
         let old = context.policy;
         let (supi, psi) = (&context.supi, context.pdu_session_id);
-        if old == new && diff.is_empty() {
+        // Usage monitoring keys armed again, and a report asked for (ADR
+        // 0017).
+        let provided = crate::qos::monitoring_provided(&decision);
+        let requested = crate::qos::monitoring_requested(&decision);
+        if old == new && diff.is_empty() && qos == context.qos && provided.is_empty() && requested.is_none() {
             self.with_context(reference, |c| c.control = control);
             self.schedule(reference);
             return failures;
@@ -1942,22 +1949,30 @@ impl Smf {
                 tracing::warn!(%supi, error = %e, "PFCP session modification at the classifier failed");
             }
         }
-        // New charging keys' URRs before the PDRs that use them (ADR 0017).
-        let old_urrs = context.qos.charging_urrs();
-        let created: Vec<u32> = qos
-            .charging_urrs()
-            .into_keys()
-            .filter(|id| !old_urrs.contains_key(id))
-            .collect();
+        // New charging and monitoring keys' URRs before the PDRs that use
+        // them (ADR 0017).
+        let old_urrs = context.qos.urr_ids();
+        let created: Vec<u32> = qos.urr_ids().into_iter().filter(|id| !old_urrs.contains(id)).collect();
+        let (monitoring, charging): (Vec<u32>, Vec<u32>) =
+            created.iter().partition(|id| qos.monitoring_urrs().contains_key(id));
         if let Err(e) = session::create_charging_urrs(
             self.n4(context.upf),
             context.upf_seid,
-            &created,
+            &charging,
             self.config.usage_report_period,
         )
         .await
         {
             tracing::warn!(%supi, error = %e, "creating the charging URRs failed");
+        }
+        if let Err(e) = session::create_monitoring_urrs(
+            self.n4(context.upf),
+            context.upf_seid,
+            &crate::monitoring::thresholds(&qos, &monitoring),
+        )
+        .await
+        {
+            tracing::warn!(%supi, error = %e, "creating the monitoring URRs failed");
         }
         if !diff.is_empty()
             && let Err(e) = session::update_flows(
@@ -1985,13 +2000,20 @@ impl Smf {
             let (kept, _) = qos.refuse(&context.qos, &qos);
             qos = kept;
         }
-        // Charging keys no longer used: their URRs go, and what they
-        // measured last waits for the next request to the CHF.
-        let kept_urrs = qos.charging_urrs();
+        // The session-level monitoring key on the default PDRs.
+        if qos.default_urrs() != context.qos.default_urrs()
+            && let Err(e) = session::set_default_urrs(self.n4(context.upf), context.upf_seid, &qos.default_urrs()).await
+        {
+            tracing::warn!(%supi, error = %e, "updating the default PDRs' URRs failed");
+        }
+        // Keys no longer used: their URRs go. What a charging one measured
+        // last waits for the next request to the CHF; a monitoring one's
+        // is reported to the PCF.
+        let kept_urrs = qos.urr_ids();
         let gone: Vec<u32> = old_urrs
-            .keys()
+            .iter()
             .chain(&created)
-            .filter(|id| !kept_urrs.contains_key(id))
+            .filter(|id| !kept_urrs.contains(id))
             .copied()
             .collect();
         let gone_usage = match session::remove_urrs(self.n4(context.upf), context.upf_seid, &gone).await {
@@ -2007,6 +2029,8 @@ impl Smf {
             c.control = control;
         });
         self.hold_charged(reference, &context.qos, &gone_usage);
+        self.monitoring_changed(reference, &context.qos, &gone_usage, &provided, requested)
+            .await;
         // Online rating groups that came: units asked for them; those that
         // went: their quotas with them (ADR 0017).
         if context.charging.is_some() {
@@ -2118,7 +2142,7 @@ impl Smf {
         // What the UE has once it takes the command (and had before).
         let before = PendingKind::Modification {
             policy: old,
-            qos: c.qos_at_ue.clone(),
+            qos: Box::new(c.qos_at_ue.clone()),
         };
         let id = self.expect_answer(reference, before, command.clone());
         self.with_context(reference, |x| {
@@ -2164,7 +2188,7 @@ impl Smf {
             ) = (undo, &pending)
             {
                 c.policy_at_ue = *policy;
-                c.qos_at_ue = qos.clone();
+                c.qos_at_ue = (**qos).clone();
             }
         });
         pending
@@ -2714,6 +2738,7 @@ impl Smf {
         charged: Vec<session::UrrUsage>,
     ) {
         let Ok(c) = self.context(reference) else { return };
+        self.add_monitored(reference, &charged);
         if let Some(total) = total.filter(|u| u.uplink_octets + u.downlink_octets > 0) {
             self.add_usage(c.local_seid, &total);
         }
@@ -2781,8 +2806,12 @@ impl Smf {
                 at_edges
             }
         };
-        // The charging URRs' last usage, for when the context goes.
+        // The charging URRs' last usage, for when the context goes; the
+        // monitoring URRs' with their keys.
         self.hold_charged(reference, &context.qos, &charged);
+        self.with_context(reference, |c| {
+            crate::monitoring::add(c, &charged);
+        });
         if let Some(dnn) = self.dnn(&context.dnn, &context.s_nssai) {
             if let (Some(a), Some(p)) = (context.ue_ipv4, self.pool(context.upf, dnn)) {
                 p.release(a);
@@ -2873,7 +2902,9 @@ impl Smf {
             self.n4(context.access().0).release_teid(teid);
         }
         if let Some(uri) = &context.sm_policy {
-            self.delete_sm_policy(uri).await;
+            // Every monitoring key's last usage (ADR 0017).
+            let reports = crate::monitoring::final_reports(&context, &charged);
+            self.delete_sm_policy(uri, &reports).await;
         }
         self.leave_udm(&context).await;
         if let Some(subscription) = &context.ladn_subscription {
@@ -3123,7 +3154,7 @@ impl Smf {
     /// The traffic since the UPF's last reports, now (Query URR): the
     /// total counted in the session's usage, and the charging URRs' (ADR
     /// 0017) returned.
-    async fn usage_now(&self, reference: &str) -> Vec<session::UrrUsage> {
+    async fn usage_now(self: &Arc<Self>, reference: &str) -> Vec<session::UrrUsage> {
         let Ok(c) = self.context(reference) else {
             return Vec::new();
         };
@@ -3146,6 +3177,8 @@ impl Smf {
             }
         }
         self.add_usage(c.local_seid, &total);
+        // The classifier's monitoring URRs' usage, to their keys.
+        self.add_monitored(reference, &charged);
         charged
     }
 
@@ -3689,6 +3722,7 @@ pub(crate) mod tests {
             final_usage: None,
             address_released: false,
             charging_urrs: true,
+            monitored: Default::default(),
             upf: 0,
             subscribed: None,
             charging_characteristics: None,

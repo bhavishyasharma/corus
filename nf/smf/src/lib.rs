@@ -16,6 +16,7 @@ pub mod gsm;
 pub mod kept;
 pub mod ladn;
 pub mod managed;
+pub mod monitoring;
 pub mod n2;
 pub mod n4;
 pub mod pdu_session;
@@ -499,6 +500,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                             smf.add_usage(seid, &total);
                         }
                         if !charged.is_empty() {
+                            smf.usage_monitored(seid, &charged);
                             tokio::spawn(smf.usage_charged(seid, charged, triggers));
                         }
                     }

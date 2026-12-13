@@ -492,6 +492,7 @@ mod tests {
             steer_uplink: None,
             dnais: Vec::new(),
             charging_urr: crate::qos::DEFAULT_CHARGING_URR,
+            monitoring_urrs: Vec::new(),
             redirect: None,
         };
         let ie = crate::qos::qos_rules(&[rule], &[], &[]);

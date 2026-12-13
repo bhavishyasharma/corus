@@ -532,9 +532,14 @@ impl Smf {
 
     /// Delete an SM policy association (TS 29.512 §4.2.5), as the session
     /// ends.
-    pub(crate) async fn delete_sm_policy(&self, uri: &str) {
+    /// With the monitoring keys' last usage, `reports` (ADR 0017).
+    pub(crate) async fn delete_sm_policy(&self, uri: &str, reports: &[Value]) {
         let url = format!("{}/delete", uri.trim_end_matches('/'));
-        if let Err(e) = self.client.post::<_, Value>(&url, &json!({})).await {
+        let mut data = json!({});
+        if !reports.is_empty() {
+            data["accuUsageReports"] = json!(reports);
+        }
+        if let Err(e) = self.client.post::<_, Value>(&url, &data).await {
             tracing::warn!(%uri, error = %e, "deleting the SM policy association failed");
         }
     }

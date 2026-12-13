@@ -53,6 +53,98 @@ pub struct PccRule {
     /// group, ADR 0017).
     #[serde(default)]
     pub chg: Option<String>,
+    /// Its usage monitoring data's ID, if it has one (ADR 0017).
+    #[serde(default)]
+    pub um: Option<String>,
+}
+
+/// A volume limit (TS 29.512 `UsageMonitoringData`): in total, uplink or
+/// downlink, in octets; reached when any is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeLimit {
+    pub total: Option<u64>,
+    pub uplink: Option<u64>,
+    pub downlink: Option<u64>,
+}
+
+impl VolumeLimit {
+    pub fn is_empty(&self) -> bool {
+        self.total.is_none() && self.uplink.is_none() && self.downlink.is_none()
+    }
+
+    /// Whether `uplink` and `downlink` octets reach it.
+    pub fn reached(&self, uplink: u64, downlink: u64) -> bool {
+        self.total.is_some_and(|t| uplink + downlink >= t)
+            || self.uplink.is_some_and(|u| uplink >= u)
+            || self.downlink.is_some_and(|d| downlink >= d)
+    }
+}
+
+/// Usage monitoring data (TS 29.512 `UsageMonitoringData`, ADR 0017): its
+/// volume threshold; a monitoring time, after which the next threshold
+/// applies; and, for a session-level key, the PCC rules left out of it.
+/// Time thresholds wait for time-based measurement (H6b).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageMonitoring {
+    pub threshold: VolumeLimit,
+    pub monitoring_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub next: VolumeLimit,
+    pub excluded: Vec<String>,
+}
+
+fn usage_monitoring(v: &Value) -> UsageMonitoring {
+    let limit = |total: &str, uplink: &str, downlink: &str| VolumeLimit {
+        total: v[total].as_u64(),
+        uplink: v[uplink].as_u64(),
+        downlink: v[downlink].as_u64(),
+    };
+    if v["timeThreshold"].is_u64() || v["inactivityTime"].is_u64() {
+        tracing::debug!("usage monitored by volume: time thresholds wait for H6b");
+    }
+    UsageMonitoring {
+        threshold: limit("volumeThreshold", "volumeThresholdUplink", "volumeThresholdDownlink"),
+        monitoring_time: v["monitoringTime"]
+            .as_str()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&chrono::Utc)),
+        next: limit("nextVolThreshold", "nextVolThresholdUplink", "nextVolThresholdDownlink"),
+        excluded: v["exUsagePccRuleIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.as_str().map(str::to_string))
+            .collect(),
+    }
+}
+
+/// The usage monitoring data IDs a decision provides (`umDecs`), with
+/// their thresholds armed again by it (ADR 0017).
+pub fn monitoring_provided(decision: &Value) -> Vec<String> {
+    decision["umDecs"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The usage monitoring data a decision asks a report for now
+/// (`lastReqUsageData`): `None` if it does not, else the IDs, or all
+/// (`allUmIds`) as an empty list.
+pub fn monitoring_requested(decision: &Value) -> Option<Vec<String>> {
+    let r = decision.get("lastReqUsageData").filter(|r| r.is_object())?;
+    if r["allUmIds"] == true {
+        return Some(Vec::new());
+    }
+    Some(
+        r["refUmIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_str().map(str::to_string))
+            .collect(),
+    )
 }
 
 /// What usage is reported to the CHF under (ADR 0017): a rating group, and
@@ -211,6 +303,9 @@ pub struct Rule {
     pub dnais: Vec<String>,
     /// The URR its usage is charged under (ADR 0017).
     pub charging_urr: u32,
+    /// The URRs its usage is monitored by (ADR 0017): its own key's, and
+    /// the session's unless it is left out.
+    pub monitoring_urrs: Vec<u32>,
 }
 
 /// Traffic control data (TS 29.512 §5.6.2.10), as far as the UPF's
@@ -318,6 +413,15 @@ pub struct SessionQos {
     /// The default rating group (else 1).
     #[serde(default)]
     default_rating_group: Option<u32>,
+    /// Usage monitoring data, by ID (ADR 0017).
+    #[serde(default)]
+    monitoring: BTreeMap<String, UsageMonitoring>,
+    /// The session rule's usage monitoring data: the session-level key.
+    #[serde(default)]
+    session_um: Option<String>,
+    /// The monitoring URRs and their keys.
+    #[serde(default)]
+    monitoring_urrs: BTreeMap<u32, String>,
 }
 
 /// What changed in a session's QoS flows and rules.
@@ -470,6 +574,7 @@ fn pcc_rule(v: &Value, ethernet: bool) -> Result<PccRule, (&'static str, String)
         qos,
         tc: v["refTcData"][0].as_str().map(str::to_string),
         chg: v["refChgData"][0].as_str().map(str::to_string),
+        um: v["refUmData"][0].as_str().map(str::to_string),
     })
 }
 
@@ -616,6 +721,21 @@ impl SessionQos {
                 }
             }
         }
+        for (id, v) in decision["umDecs"].as_object().into_iter().flatten() {
+            if v.is_null() {
+                self.monitoring.remove(id);
+            } else {
+                self.monitoring.insert(id.clone(), usage_monitoring(v));
+            }
+        }
+        // The session rule's key (TS 29.512 `SessionRule.refUmData`).
+        for rule in decision["sessRules"].as_object().into_iter().flatten().map(|(_, r)| r) {
+            match rule.get("refUmData") {
+                Some(Value::Null) => self.session_um = None,
+                Some(Value::String(id)) => self.session_um = Some(id.clone()),
+                _ => {}
+            }
+        }
         let mut bad_chg = std::collections::BTreeMap::new();
         for (id, v) in decision["chgDecs"].as_object().into_iter().flatten() {
             if v.is_null() {
@@ -734,7 +854,11 @@ impl SessionQos {
             });
         }
         self.rules.retain(|id, _| bound.contains_key(id));
-        self.bind_charging();
+        // URR IDs freed now are not given out again at once: a URR goes
+        // before its ID could mean another.
+        let avoid = before.urr_ids();
+        self.bind_charging(&avoid);
+        self.bind_monitoring(&avoid);
         for f in &failed {
             tracing::warn!(pcc_rule = %f.rule, code = f.code, reason = %f.reason, "PCC rule not enforced");
         }
@@ -744,7 +868,7 @@ impl SessionQos {
     /// Set the default rating group (ADR 0017).
     pub fn set_default_rating_group(&mut self, rating_group: u32) {
         self.default_rating_group = Some(rating_group);
-        self.bind_charging();
+        self.bind_charging(&Default::default());
     }
 
     fn default_key(&self) -> ChargingKey {
@@ -764,7 +888,7 @@ impl SessionQos {
 
     /// Give each charging key in use a URR (the default rating group's is
     /// [`DEFAULT_CHARGING_URR`]); free those of keys no longer used.
-    fn bind_charging(&mut self) {
+    fn bind_charging(&mut self, avoid: &std::collections::BTreeSet<u32>) {
         let default = self.default_key();
         let used: std::collections::BTreeSet<ChargingKey> = std::iter::once(default)
             .chain(self.rules.values().map(|r| self.charging_key_of(r)))
@@ -774,10 +898,96 @@ impl SessionQos {
         self.charging_urrs.insert(DEFAULT_CHARGING_URR, default);
         for key in used {
             if !self.charging_urrs.values().any(|k| *k == key) {
-                let id = (3..).find(|i| !self.charging_urrs.contains_key(i)).expect("free");
+                let id = self.free_urr(avoid);
                 self.charging_urrs.insert(id, key);
             }
         }
+    }
+
+    /// A URR ID neither in use nor in `avoid` (from 3: 1 is the total, 2
+    /// the default rating group's).
+    fn free_urr(&self, avoid: &std::collections::BTreeSet<u32>) -> u32 {
+        (3..)
+            .find(|i| {
+                !self.charging_urrs.contains_key(i) && !self.monitoring_urrs.contains_key(i) && !avoid.contains(i)
+            })
+            .expect("free")
+    }
+
+    /// Give each usage monitoring key in use a URR (ADR 0017): the
+    /// session's, and the PCC rules'; free those of keys no longer used.
+    fn bind_monitoring(&mut self, avoid: &std::collections::BTreeSet<u32>) {
+        let used: std::collections::BTreeSet<String> = self
+            .session_um
+            .iter()
+            .chain(self.rules.values().filter_map(|r| r.um.as_ref()))
+            .filter(|k| self.monitoring.contains_key(*k))
+            .cloned()
+            .collect();
+        for k in self
+            .rules
+            .values()
+            .filter_map(|r| r.um.as_ref())
+            .chain(&self.session_um)
+        {
+            if !self.monitoring.contains_key(k) {
+                tracing::warn!(um = %k, "no usage monitoring data; not monitored");
+            }
+        }
+        self.monitoring_urrs.retain(|_, k| used.contains(k));
+        for key in used {
+            if !self.monitoring_urrs.values().any(|k| *k == key) {
+                let id = self.free_urr(avoid);
+                self.monitoring_urrs.insert(id, key);
+            }
+        }
+    }
+
+    /// Every URR but URR 1: the charging and monitoring ones.
+    pub fn urr_ids(&self) -> std::collections::BTreeSet<u32> {
+        self.charging_urrs()
+            .into_keys()
+            .chain(self.monitoring_urrs.keys().copied())
+            .collect()
+    }
+
+    /// The monitoring URRs and their keys (ADR 0017).
+    pub fn monitoring_urrs(&self) -> &BTreeMap<u32, String> {
+        &self.monitoring_urrs
+    }
+
+    /// Usage monitoring data `id`.
+    pub fn monitoring(&self, id: &str) -> Option<&UsageMonitoring> {
+        self.monitoring.get(id)
+    }
+
+    /// The URR of monitoring key `id`, if it is in use.
+    pub fn monitoring_urr(&self, id: &str) -> Option<u32> {
+        self.monitoring_urrs.iter().find(|(_, k)| *k == id).map(|(u, _)| *u)
+    }
+
+    /// The URRs on the session's default PDRs, beside URR 1: the default
+    /// rating group's, and the session-level monitoring key's.
+    pub fn default_urrs(&self) -> Vec<u32> {
+        std::iter::once(DEFAULT_CHARGING_URR)
+            .chain(self.session_um.as_deref().and_then(|k| self.monitoring_urr(k)))
+            .collect()
+    }
+
+    /// The monitoring URRs of PCC rule `r`, with ID `id`.
+    fn monitoring_urrs_of(&self, id: &str, r: &PccRule) -> Vec<u32> {
+        let own = r.um.as_deref().and_then(|k| self.monitoring_urr(k));
+        let session = self.session_um.as_deref().filter(|k| {
+            self.monitoring
+                .get(*k)
+                .is_none_or(|m| !m.excluded.iter().any(|e| e == id))
+        });
+        let mut urrs: Vec<u32> = own
+            .into_iter()
+            .chain(session.and_then(|k| self.monitoring_urr(k)))
+            .collect();
+        urrs.dedup();
+        urrs
     }
 
     /// The charging URRs and their keys (ADR 0017), the default rating
@@ -967,6 +1177,7 @@ impl SessionQos {
                             .find(|(_, k)| **k == key)
                             .map_or(DEFAULT_CHARGING_URR, |(id, _)| *id)
                     },
+                    monitoring_urrs: self.monitoring_urrs_of(id, r),
                 })
             })
             .collect();

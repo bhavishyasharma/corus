@@ -5215,3 +5215,138 @@ async fn online_quota_per_rating_group() {
     })
     .await;
 }
+
+/// The URR `id` of a PFCP message's Create URRs, if there.
+fn created_urr(message: &corus_pfcp::Message, id: u32) -> Option<corus_pfcp::Ie> {
+    message
+        .all(t::CREATE_URR)
+        .find(|u| u.child(t::URR_ID) == Some(&corus_pfcp::ies::urr_id(id)))
+        .cloned()
+}
+
+/// The last Update URR for URR `id` the UPF got.
+fn last_update_of(upf: &FakeUpf, id: u32) -> Option<corus_pfcp::Ie> {
+    upf.received(m::SESSION_MODIFICATION_REQUEST)
+        .iter()
+        .flat_map(|r| r.all(t::UPDATE_URR).cloned().collect::<Vec<_>>())
+        .rfind(|u| u.child(t::URR_ID) == Some(&corus_pfcp::ies::urr_id(id)))
+}
+
+/// Usage monitoring (ADR 0017): a session-level key (its session rule's
+/// `refUmData`, the voice rule left out) and the voice rule's own key get
+/// monitoring URRs on their PDRs, with their thresholds. The session's
+/// threshold reached, its usage goes to the PCF (US_RE) and the key is
+/// disarmed, until the PCF provides it again. The PCF asks for the voice
+/// key's usage now; and when the voice rule goes, so does its key, with its
+/// last usage.
+#[tokio::test]
+async fn usage_monitoring_reports_to_the_pcf() {
+    use serde_json::json;
+    let mut decision = voice_decision();
+    decision["policyCtrlReqTriggers"] = json!(["US_RE"]);
+    decision["sessRules"]["s1"]["refUmData"] = json!("um-session");
+    decision["pccRules"]["voice"]["refUmData"] = json!(["um-voice"]);
+    decision["umDecs"] = json!({
+        "um-session": { "umId": "um-session", "volumeThreshold": 10_000, "exUsagePccRuleIds": ["voice"] },
+        "um-voice": { "umId": "um-voice", "volumeThresholdUplink": 2_000 },
+    });
+    let pcf = FakePcf::start(decision).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    // URR 3 the session's key, on the default PDRs; URR 4 the voice
+    // rule's, on its PDRs, which the session's key leaves out.
+    let establishment = &upf.received(m::SESSION_ESTABLISHMENT_REQUEST)[0];
+    let session_urr = created_urr(establishment, 3).expect("the session's monitoring URR");
+    assert_eq!(urr_threshold(&session_urr), Some(10_000));
+    assert_ne!(urr_triggers(&session_urr) & corus_pfcp::ies::report_trigger::VOLTH, 0);
+    assert_eq!(urr_triggers(&session_urr) & corus_pfcp::ies::report_trigger::PERIO, 0);
+    let voice_urr = created_urr(establishment, 4).expect("the voice rule's monitoring URR");
+    let uplink = voice_urr
+        .child(t::VOLUME_THRESHOLD)
+        .and_then(|v| corus_pfcp::ies::Volume::from_ie(v).ok())
+        .and_then(|v| v.uplink);
+    assert_eq!(uplink, Some(2_000));
+    let ids = |p: &corus_pfcp::Ie| -> Vec<u64> {
+        p.all(t::URR_ID)
+            .filter_map(|i| corus_pfcp::ies::read_uint(i).ok())
+            .collect()
+    };
+    for pdr in establishment.all(t::CREATE_PDR) {
+        let mut urrs = ids(pdr);
+        urrs.sort_unstable();
+        let filtered = pdr.child(t::PDI).and_then(|p| p.child(t::SDF_FILTER)).is_some();
+        assert_eq!(urrs, if filtered { [1, 2, 4] } else { [1, 2, 3] });
+    }
+
+    // Below the threshold: nothing. Then reached: reported, disarmed, and
+    // armed again by the PCF's answer.
+    pcf.answer_updates(json!({ "umDecs": { "um-session": { "umId": "um-session", "volumeThreshold": 20_000 } } }));
+    upf.report_urrs(
+        &[(1, 1_000, 5_000), (3, 1_000, 5_000)],
+        corus_pfcp::ies::report_trigger::PERIO,
+    )
+    .await;
+    upf.report_urrs(
+        &[(1, 1_000, 4_000), (3, 1_000, 4_000)],
+        corus_pfcp::ies::report_trigger::VOLTH,
+    )
+    .await;
+    let update = pcf.update_where(|u| u["repPolicyCtrlReqTriggers"][0] == "US_RE").await;
+    let report = &update["accuUsageReports"][0];
+    assert_eq!(report["refUmIds"], "um-session");
+    assert_eq!(
+        (report["volUsage"].as_u64(), report["volUsageUplink"].as_u64()),
+        (Some(11_000), Some(2_000))
+    );
+    assert_eq!(update["accuUsageReports"].as_array().unwrap().len(), 1);
+    until("armed again with the new threshold", || {
+        last_update_of(upf, 3).is_some_and(|u| urr_threshold(&u) == Some(20_000))
+    })
+    .await;
+    assert!(
+        upf.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|r| {
+            r.all(t::UPDATE_URR)
+                .any(|u| u.child(t::URR_ID) == Some(&corus_pfcp::ies::urr_id(3)) && urr_triggers(u) == 0)
+        }),
+        "disarmed once reported"
+    );
+
+    // The PCF asks for the voice key's usage now: taken, and reported.
+    let (status, _) = pcf
+        .update_notify(json!({ "lastReqUsageData": { "refUmIds": ["um-voice"] } }))
+        .await;
+    assert_eq!(status, 204);
+    let update = pcf
+        .update_where(|u| u["accuUsageReports"][0]["refUmIds"] == "um-voice")
+        .await;
+    assert_eq!(
+        update["accuUsageReports"][0]["volUsage"], 1_000,
+        "the UPF's answer to the query"
+    );
+
+    // The voice rule goes, and its key: URR 4 removed, its last usage
+    // reported.
+    let (status, _) = pcf.update_notify(json!({ "pccRules": { "voice": null } })).await;
+    assert_eq!(status, 204);
+    until("URR 4 removed", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST).iter().any(|r| {
+            r.all(t::REMOVE_URR)
+                .any(|u| u.child(t::URR_ID) == Some(&corus_pfcp::ies::urr_id(4)))
+        })
+    })
+    .await;
+    until("the voice key's last report", || {
+        pcf.updates()
+            .iter()
+            .filter(|u| u["accuUsageReports"][0]["refUmIds"] == "um-voice")
+            .count()
+            == 2
+    })
+    .await;
+}

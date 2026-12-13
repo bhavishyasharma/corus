@@ -131,6 +131,9 @@ pub struct SmContext {
     /// A context kept from before has none, and is released on restore.
     #[serde(default)]
     pub charging_urrs: bool,
+    /// The usage monitoring keys' state (ADR 0017).
+    #[serde(default)]
+    pub monitored: std::collections::BTreeMap<String, crate::monitoring::Monitored>,
     /// The UPF of the session, by index in [`crate::Smf::upfs`].
     pub upf: usize,
     /// The subscribed policy (Nudm_SDM), to tell what a change of the
@@ -286,7 +289,7 @@ pub enum PendingKind {
     /// A modification, with what the UE had before it.
     Modification {
         policy: crate::subscription::SessionPolicy,
-        qos: SessionQos,
+        qos: Box<SessionQos>,
     },
     Release,
 }
@@ -503,6 +506,10 @@ const BREAKOUT_N6_PDR: u16 = 7;
 #[derive(Debug)]
 pub struct BreakoutRules<'a> {
     pub rules: &'a [qos::Rule],
+    /// The URRs on the rest of the downlink from N6, beside URR 1 (ADR
+    /// 0017): the default rating group's and the session-level monitoring
+    /// key's.
+    pub default_urrs: Vec<u32>,
     pub flows: &'a [qos::Flow],
     pub ambr_kbps: (u64, u64),
     pub usage_period: u32,
@@ -544,8 +551,12 @@ pub async fn set_breakout(
     new: &BreakoutRules<'_>,
 ) -> Result<(Breakout, Option<VolumeMeasurement>, Vec<UrrUsage>), N4Error> {
     let rules = new.breaking_out();
-    let mut urrs: Vec<u32> = std::iter::once(qos::DEFAULT_CHARGING_URR)
+    let mut urrs: Vec<u32> = new
+        .default_urrs
+        .iter()
+        .copied()
         .chain(rules.iter().map(|r| r.charging_urr))
+        .chain(rules.iter().flat_map(|r| r.monitoring_urrs.iter().copied()))
         .collect();
     urrs.sort_unstable();
     urrs.dedup();
@@ -595,10 +606,19 @@ pub async fn set_breakout(
         .map(|u| charging_urr(*u, new.usage_period, None, None))
         .collect();
     let mut pdrs = Vec::new();
+    let n6_urrs = || {
+        std::iter::once(1)
+            .chain(new.default_urrs.iter().copied())
+            .map(ies::urr_id)
+    };
     if was {
         create.push(Ie::grouped(
             t::UPDATE_QER,
             vec![ies::qer_id(1), ies::mbr(new.ambr_kbps.0, new.ambr_kbps.1)],
+        ));
+        create.push(Ie::grouped(
+            t::UPDATE_PDR,
+            std::iter::once(ies::pdr_id(BREAKOUT_N6_PDR)).chain(n6_urrs()).collect(),
         ));
     } else {
         create.push(Ie::grouped(
@@ -645,10 +665,11 @@ pub async fn set_breakout(
                     ],
                 ),
                 ies::far_id(2),
-                ies::urr_id(1),
-                ies::urr_id(qos::DEFAULT_CHARGING_URR),
                 ies::qer_id(1),
-            ],
+            ]
+            .into_iter()
+            .chain(n6_urrs())
+            .collect(),
         ));
     }
     let mut qfis: Vec<u8> = rules.iter().map(|r| r.qfi).collect();
@@ -679,12 +700,15 @@ pub async fn set_breakout(
                 })
                 .collect()
         };
-        let qers = [
+        let qers: Vec<Ie> = [
             ies::urr_id(1),
             ies::urr_id(rule.charging_urr),
             ies::qer_id(1),
             ies::qer_id(qos::qer_id(rule.qfi)),
-        ];
+        ]
+        .into_iter()
+        .chain(rule.monitoring_urrs.iter().map(|u| ies::urr_id(*u)))
+        .collect();
         let up = filters(false);
         if !up.is_empty() {
             let mut pdi = vec![
@@ -1008,6 +1032,9 @@ pub async fn establish(
             .to_ie()
         })
     };
+    // The default PDRs' URRs beside URR 1: the default rating group's and
+    // the session-level monitoring key's (ADR 0017).
+    let default_urrs = || rules.qos.default_urrs().into_iter().map(ies::urr_id);
     let uplink_pdr = Ie::grouped(
         t::CREATE_PDR,
         vec![
@@ -1033,9 +1060,11 @@ pub async fn establish(
             n3_removal(),
             ies::far_id(1),
             ies::urr_id(1),
-            ies::urr_id(qos::DEFAULT_CHARGING_URR),
             ies::qer_id(1),
-        ],
+        ]
+        .into_iter()
+        .chain(default_urrs())
+        .collect(),
     );
     let downlink_pdr = Ie::grouped(
         t::CREATE_PDR,
@@ -1072,10 +1101,10 @@ pub async fn establish(
                 None => ies::far_id(2),
             },
             ies::urr_id(1),
-            ies::urr_id(qos::DEFAULT_CHARGING_URR),
             ies::qer_id(1),
         ]
         .into_iter()
+        .chain(default_urrs())
         .chain(rules.n6_tunnel.map(|t| {
             ies::outer_header_removal(match (t.address, t.port) {
                 (std::net::IpAddr::V6(_), _) => ies::outer_header_removal::UDP_IPV6,
@@ -1099,16 +1128,21 @@ pub async fn establish(
     }
     let urr = Ie::grouped(t::CREATE_URR, urr);
     // The charging URRs: the default rating group's, and one per other
-    // key of the PCC rules, with their quotas.
-    let charging_urrs: Vec<Ie> = rules
-        .qos
-        .charging_urrs()
-        .keys()
-        .map(|id| {
-            let quota = rules.quotas.get(id);
-            charging_urr(*id, usage_period, quota.map(|q| q.0), quota.and_then(|q| q.1))
-        })
-        .collect();
+    // key of the PCC rules, with their quotas; and the monitoring URRs,
+    // with their thresholds.
+    let charging_urrs: Vec<Ie> =
+        rules
+            .qos
+            .charging_urrs()
+            .keys()
+            .map(|id| {
+                let quota = rules.quotas.get(id);
+                charging_urr(*id, usage_period, quota.map(|q| q.0), quota.and_then(|q| q.1))
+            })
+            .chain(rules.qos.monitoring_urrs().iter().map(|(id, key)| {
+                monitoring_urr(*id, rules.qos.monitoring(key).map(|m| m.threshold).unwrap_or_default())
+            }))
+            .collect();
     let uplink_far = Ie::grouped(
         t::CREATE_FAR,
         vec![
@@ -1455,6 +1489,7 @@ fn create_flows(
                 ies::qer_id(1),
                 ies::qer_id(qos::qer_id(rule.qfi)),
             ];
+            pdr.extend(rule.monitoring_urrs.iter().map(|u| ies::urr_id(*u)));
             if !rule.gate.uplink {
                 pdr.push(ies::qer_id(CLOSED_QER));
             }
@@ -1475,6 +1510,7 @@ fn create_flows(
                 ies::qer_id(1),
                 ies::qer_id(qos::qer_id(rule.qfi)),
             ];
+            pdr.extend(rule.monitoring_urrs.iter().map(|u| ies::urr_id(*u)));
             if !rule.gate.downlink {
                 pdr.push(ies::qer_id(CLOSED_QER));
             }
@@ -2028,6 +2064,76 @@ fn charging_urr(id: u32, period: u32, quota: Option<u64>, threshold: Option<u64>
         urr.push(ies::measurement_period(period));
     }
     Ie::grouped(t::CREATE_URR, urr)
+}
+
+/// A monitoring URR (ADR 0017): volume, reported when `threshold` is
+/// reached (if it has one), and when queried or removed; not
+/// periodically, so that the UPF counts the threshold from the last
+/// report to the PCF.
+fn monitoring_urr(id: u32, threshold: qos::VolumeLimit) -> Ie {
+    let mut urr = vec![ies::urr_id(id), ies::measurement_method(ies::MEASUREMENT_METHOD_VOLUM)];
+    urr.extend(monitoring_ies(threshold));
+    Ie::grouped(t::CREATE_URR, urr)
+}
+
+/// A monitoring URR's Reporting Triggers and Volume Threshold: VOLTH and
+/// the threshold, or none if it is empty (disarmed).
+fn monitoring_ies(threshold: qos::VolumeLimit) -> Vec<Ie> {
+    if threshold.is_empty() {
+        return vec![ies::reporting_triggers(0)];
+    }
+    vec![
+        ies::reporting_triggers(ies::report_trigger::VOLTH),
+        ies::Volume {
+            total: threshold.total,
+            uplink: threshold.uplink,
+            downlink: threshold.downlink,
+        }
+        .to_ie(t::VOLUME_THRESHOLD),
+    ]
+}
+
+/// Create monitoring URRs (before PDRs name them), with their thresholds.
+pub async fn create_monitoring_urrs(n4: &N4, upf_seid: u64, urrs: &[(u32, qos::VolumeLimit)]) -> Result<(), N4Error> {
+    if urrs.is_empty() {
+        return Ok(());
+    }
+    let create = urrs.iter().map(|(id, t)| monitoring_urr(*id, *t)).collect();
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), create)
+        .await
+        .map(drop)
+}
+
+/// A monitoring URR's threshold, again or anew; an empty one disarms it.
+pub async fn set_monitoring(n4: &N4, upf_seid: u64, urr: u32, threshold: qos::VolumeLimit) -> Result<(), N4Error> {
+    let mut update = vec![ies::urr_id(urr)];
+    update.extend(monitoring_ies(threshold));
+    n4.request(
+        m::SESSION_MODIFICATION_REQUEST,
+        Some(upf_seid),
+        vec![Ie::grouped(t::UPDATE_URR, update)],
+    )
+    .await
+    .map(drop)
+}
+
+/// The default PDRs' URRs (PDRs 1 and 2), anew: URR 1 and `urrs`.
+pub async fn set_default_urrs(n4: &N4, upf_seid: u64, urrs: &[u32]) -> Result<(), N4Error> {
+    let update = [1, 2]
+        .into_iter()
+        .map(|pdr| {
+            Ie::grouped(
+                t::UPDATE_PDR,
+                [ies::pdr_id(pdr), ies::urr_id(1)]
+                    .into_iter()
+                    .chain(urrs.iter().map(|u| ies::urr_id(*u)))
+                    .collect(),
+            )
+        })
+        .collect();
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), update)
+        .await
+        .map(drop)
 }
 
 /// Create charging URRs `ids` (before PDRs name them).
