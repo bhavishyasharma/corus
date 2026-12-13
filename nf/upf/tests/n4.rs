@@ -460,7 +460,8 @@ async fn volume_quota_is_enforced() {
     let (memory, _sessions, n4, _) = start().await;
     let mut reports = n4.take_reports().unwrap();
     let rules = session::Rules {
-        volume_quota: Some(10_000),
+        // On URR 2, the default rating group's (ADR 0017).
+        quotas: [(2, (10_000, None))].into(),
         ..Default::default()
     };
     let established = session::establish(&n4, 0x6001, Some(UE), "internet", rules)
@@ -523,7 +524,7 @@ async fn volume_quota_is_enforced() {
     );
 
     // A new quota: forwarding again, counted from now.
-    session::set_quota(&n4, established.upf_seid, (0, 0), Some(5_000), None)
+    session::set_quota(&n4, established.upf_seid, 2, 0, Some(5_000), None)
         .await
         .unwrap();
     assert!(forwarding());

@@ -3,18 +3,24 @@
 //! PDU session, reports its usage as the UPF reports it, and closes it with
 //! the last usage when the session ends.
 //!
-//! Online charging: the CHF grants volume, which goes to the UPF as URR 1's
-//! volume quota. With a quota threshold, the UPF reports when the rest of
-//! the quota is down to it (VOLTH) and the SMF asks for more while traffic
-//! goes on; at the quota's validity time, or when the CHF asks
-//! (re-authorisation, at `notifyUri`), it reports and asks again. When the
-//! quota is used up (the UPF stops forwarding and reports VOLQU), it asks
-//! for more. A CHF that refuses at the start keeps the session from being
-//! established; one that grants nothing more, or aborts, has it released.
 //! Usage is reported per rating group (ADR 0017): the default rating
 //! group's for traffic no PCC rule's charging data puts under another, and
-//! per service where the charging data asks for it. Until quotas per
-//! rating group, the quota is the default rating group's.
+//! per service where the charging data asks for it.
+//!
+//! Online charging, per rating group: units are asked for the default
+//! rating group (the CHF decides whether it is charged online) and for
+//! those of online charging data. A grant of volume goes to the UPF as the
+//! rating group's URR's volume quota. With a quota threshold, the UPF
+//! reports when the rest of the quota is down to it (VOLTH) and the SMF
+//! asks for more while traffic goes on; at the quota's validity time it
+//! reports and asks again; when the quota is used up (the UPF stops that
+//! traffic and reports VOLQU), it asks for more. Each of these concerns
+//! the rating group alone. When the CHF asks (re-authorisation, at
+//! `notifyUri`), all are asked again. A CHF that refuses at the start
+//! keeps the session from being established; one that grants the default
+//! rating group nothing more, or aborts, has it released. Another rating
+//! group granted nothing more gets a zero quota: its traffic stops.
+//!
 //! Offline charging (the CHF grants no quota): usage is reported, and
 //! changes of the charging conditions (Session-AMBR, default QoS) close
 //! the usage so far. Without a CHF, sessions are not charged. If the CHF
@@ -50,9 +56,15 @@ pub struct Charging {
     pub sequence: u64,
     /// The session's Charging ID, unique among the SMF's sessions.
     pub id: u32,
-    /// The volume quota granted last, and the traffic since; none for
+    /// The volume quotas in force, by rating group (ADR 0017); none for
     /// offline charging.
-    pub quota: Option<Quota>,
+    #[serde(default)]
+    pub quotas: std::collections::BTreeMap<u32, Quota>,
+    /// Rating groups (other than the default) the CHF granted nothing
+    /// more: their traffic is stopped, and they are not asked for until a
+    /// re-authorisation.
+    #[serde(default)]
+    pub stopped: std::collections::BTreeSet<u32>,
     /// Usage not reported yet: of charging URRs removed, or at an uplink
     /// classifier that went (ADR 0017). It goes with the next request.
     #[serde(default)]
@@ -110,7 +122,8 @@ pub enum Grant {
 /// How opening the charging session went.
 #[derive(Debug, Clone)]
 pub enum Opened {
-    Charged(Charging, Grant),
+    /// The charging session, and the grants per rating group asked for.
+    Charged(Charging, Vec<(u32, Grant)>),
     /// No CHF, or it failed and the session goes on (CONTINUE).
     NotCharged,
     /// The CHF refused, or failed and the session may not go on.
@@ -143,34 +156,42 @@ fn grant(response: &Value, rating_group: u32) -> Grant {
     }
 }
 
+/// The grants for rating groups `asked` in a response.
+fn grants(response: &Value, asked: &[u32]) -> Vec<(u32, Grant)> {
+    asked.iter().map(|rg| (*rg, grant(response, *rg))).collect()
+}
+
 /// Whether the CHF answered and refused (as opposed to failing).
 fn refused(e: &ClientError) -> bool {
     matches!(e, ClientError::Problem(p) if p.status == http::StatusCode::FORBIDDEN)
 }
 
 /// What a request for `context` says: its usage, if any (with the
-/// trigger), whether units are asked for, and at the start, where the CHF
-/// notifies.
+/// trigger), the rating groups units are asked for, and at the start,
+/// where the CHF notifies.
 struct Request<'a> {
     charging_id: u32,
     sequence: u64,
     /// Usage per key, and the trigger.
     used: Option<(&'a [Used], &'a str)>,
-    ask: bool,
+    ask: &'a [u32],
     notify_uri: Option<&'a str>,
 }
 
 /// A `ChargingDataRequest` for `context`.
 fn request(smf: &Smf, context: &SmContext, r: Request<'_>) -> Value {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    // One entry per rating group, the default one first and always; per
-    // service within it where reported so.
-    let default = smf.config.default_rating_group;
+    // One entry per rating group with usage or asked for, the default one
+    // first (and alone if there is neither); per service within it where
+    // reported so.
+    let default = context.qos.default_rating_group();
     let mut groups: std::collections::BTreeMap<
         (bool, u32),
         std::collections::BTreeMap<Option<u32>, VolumeMeasurement>,
     > = std::collections::BTreeMap::new();
-    groups.entry((false, default)).or_default();
+    for rg in r.ask {
+        groups.entry((*rg != default, *rg)).or_default();
+    }
     for u in r.used.map(|(u, _)| u).unwrap_or_default() {
         let group = groups
             .entry((u.key.rating_group != default, u.key.rating_group))
@@ -178,11 +199,14 @@ fn request(smf: &Smf, context: &SmContext, r: Request<'_>) -> Value {
         let sum = group.entry(u.key.service_id).or_default();
         *sum = crate::session::add(sum, &u.usage);
     }
+    if groups.is_empty() {
+        groups.entry((false, default)).or_default();
+    }
     let units: Vec<Value> = groups
         .into_iter()
         .map(|((_, rating_group), services)| {
             let mut unit = json!({ "ratingGroup": rating_group });
-            if r.ask && rating_group == default {
+            if r.ask.contains(&rating_group) {
                 unit["requestedUnit"] = json!({});
             }
             if let Some((_, trigger)) = r.used {
@@ -290,8 +314,9 @@ impl Smf {
     }
 
     /// Open the session's charging session, with the CHF to notify at
-    /// `notify_uri`: it and the first grant; or why not.
-    pub(crate) async fn open_charging(&self, context: &SmContext, notify_uri: &str) -> Opened {
+    /// `notify_uri`, asking for units for rating groups `ask`: it and the
+    /// first grants; or why not.
+    pub(crate) async fn open_charging(&self, context: &SmContext, notify_uri: &str, ask: &[u32]) -> Opened {
         let Some(root) = self.chf_api_root().await else {
             return Opened::NotCharged;
         };
@@ -303,7 +328,7 @@ impl Smf {
                 charging_id: id,
                 sequence: 0,
                 used: None,
-                ask: true,
+                ask,
                 notify_uri: Some(notify_uri),
             },
         );
@@ -318,13 +343,14 @@ impl Smf {
                     tracing::warn!(supi = %context.supi, "charging session without a Location");
                     return self.failed_open();
                 };
-                let g = grant(&response.body.unwrap_or_default(), self.config.default_rating_group);
-                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, charging_id = id, grant = ?g, "charging session opened");
+                let g = grants(&response.body.unwrap_or_default(), ask);
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, charging_id = id, grants = ?g, "charging session opened");
                 let charging = Charging {
                     uri,
                     sequence: 1,
                     id,
-                    quota: None,
+                    quotas: Default::default(),
+                    stopped: Default::default(),
                     unreported: Vec::new(),
                 };
                 Opened::Charged(charging, g)
@@ -347,40 +373,41 @@ impl Smf {
         }
     }
 
-    /// Report usage to the CHF with `trigger`; with `ask`, ask for more.
-    /// What the CHF granted, if it was asked; or Terminate if the session
-    /// is to end (the CHF failed and failure handling says so).
+    /// Report usage to the CHF (with its trigger), if any, and ask for
+    /// units for rating groups `ask`. What the CHF granted them; or the
+    /// default rating group's Terminate if the session is to end (the CHF
+    /// refused, or failed and failure handling says so).
     pub(crate) async fn charge(
         &self,
         context: &SmContext,
         charging: &Charging,
-        usage: &[Used],
-        trigger: &str,
-        ask: bool,
-    ) -> Option<Grant> {
+        used: Option<(&[Used], &str)>,
+        ask: &[u32],
+    ) -> Vec<(u32, Grant)> {
         let body = request(
             self,
             context,
             Request {
                 charging_id: charging.id,
                 sequence: charging.sequence,
-                used: Some((usage, trigger)),
+                used,
                 ask,
                 notify_uri: None,
             },
         );
+        let end = vec![(context.qos.default_rating_group(), Grant::Terminate)];
         match self.post_chf(&format!("{}/update", charging.uri), &body).await {
-            Ok(response) => ask.then(|| grant(&response.body.unwrap_or_default(), self.config.default_rating_group)),
+            Ok(response) => grants(&response.body.unwrap_or_default(), ask),
             Err(e) if refused(&e) => {
                 tracing::warn!(supi = %context.supi, error = %e, "the CHF refused");
-                Some(Grant::Terminate)
+                end
             }
             Err(e) => {
                 tracing::warn!(supi = %context.supi, error = %e, "charging update failed");
                 match self.config.charging_failure_handling {
                     // Carry on without quota management.
-                    FailureHandling::Continue => ask.then_some(Grant::Unlimited),
-                    _ => Some(Grant::Terminate),
+                    FailureHandling::Continue => ask.iter().map(|rg| (*rg, Grant::Unlimited)).collect(),
+                    _ => end,
                 }
             }
         }
@@ -395,7 +422,7 @@ impl Smf {
                 charging_id: charging.id,
                 sequence: charging.sequence,
                 used: Some((usage, "FINAL")),
-                ask: false,
+                ask: &[],
                 notify_uri: None,
             },
         );

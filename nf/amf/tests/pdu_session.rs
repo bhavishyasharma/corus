@@ -5093,3 +5093,125 @@ async fn usage_per_rating_group() {
     })
     .await;
 }
+
+/// The volume quotas set on URR `urr`, in order: at establishment and
+/// after.
+fn quotas_on(upf: &FakeUpf, urr: u32) -> Vec<u64> {
+    let id = corus_pfcp::ies::urr_id(urr);
+    let read = |u: &corus_pfcp::Ie| {
+        (u.child(t::URR_ID) == Some(&id))
+            .then(|| u.child(t::VOLUME_QUOTA))
+            .flatten()
+            .and_then(|q| corus_pfcp::ies::read_volume_quota(q).ok().flatten())
+    };
+    let created = upf
+        .received(m::SESSION_ESTABLISHMENT_REQUEST)
+        .into_iter()
+        .flat_map(|r| r.all(t::CREATE_URR).filter_map(read).collect::<Vec<_>>());
+    let updated = upf
+        .received(m::SESSION_MODIFICATION_REQUEST)
+        .into_iter()
+        .flat_map(|r| r.all(t::UPDATE_URR).filter_map(read).collect::<Vec<_>>());
+    created.chain(updated).collect()
+}
+
+/// Online charging per rating group (ADR 0017): the voice rule's online
+/// rating group 10 has a quota of its own on its URR, beside the default
+/// rating group's. Its quota used up concerns it alone: only its usage
+/// goes, the default rating group's waits for the next report. Granted
+/// nothing more, its traffic stops (a zero quota) and the session goes
+/// on; a re-authorisation asks for both again.
+#[tokio::test]
+async fn online_quota_per_rating_group() {
+    use serde_json::json;
+    let mut decision = voice_decision();
+    decision["pccRules"]["voice"]["refChgData"] = json!(["chg-voice"]);
+    decision["chgDecs"] = json!({ "chg-voice": { "chgId": "chg-voice", "ratingGroup": 10, "online": true } });
+    let pcf = FakePcf::start(decision).await;
+    let chf = FakeChf::start(
+        Some(json!({ "multipleUnitInformation": [
+            { "ratingGroup": 1, "grantedUnit": { "totalVolume": 10_000 } },
+            { "ratingGroup": 10, "grantedUnit": { "totalVolume": 5_000 } },
+        ] })),
+        Some(json!({ "multipleUnitInformation": [
+            { "ratingGroup": 10, "grantedUnit": { "totalVolume": 7_000 } },
+        ] })),
+    )
+    .await;
+    let core = Core::start_with_fake_chf(&chf, Some(&pcf), FailureHandling::Continue).await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    // Units asked for both; each grant on its rating group's URR.
+    let create = chf.request_where(|op, _| op == "create").await;
+    let asked: Vec<_> = create["multipleUnitUsage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|u| u.get("requestedUnit").is_some())
+        .map(|u| u["ratingGroup"].as_u64().unwrap())
+        .collect();
+    assert_eq!(asked, [1, 10]);
+    assert_eq!(quotas_on(upf, 2), [10_000]);
+    assert_eq!(quotas_on(upf, 3), [5_000]);
+
+    // Rating group 10's quota used up: it alone is reported and asked for.
+    upf.report_urrs(
+        &[(1, 2_000, 5_000), (2, 1_000, 1_000), (3, 1_000, 4_000)],
+        corus_pfcp::ies::report_trigger::VOLQU,
+    )
+    .await;
+    let update = chf.update_for("QUOTA_EXHAUSTED").await;
+    let units = update["multipleUnitUsage"].as_array().unwrap();
+    assert_eq!(units.len(), 1, "rating group 10 alone: {units:?}");
+    assert_eq!(units[0]["ratingGroup"], 10);
+    assert!(units[0].get("requestedUnit").is_some());
+    assert_eq!(units[0]["usedUnitContainer"][0]["totalVolume"], 5_000);
+    until("its new quota", || quotas_on(upf, 3).len() == 2).await;
+    assert_eq!(quotas_on(upf, 3)[1], 7_000);
+    assert_eq!(quotas_on(upf, 2), [10_000], "the default rating group's untouched");
+
+    // The next periodic report carries the default rating group's held
+    // usage too.
+    upf.report_urrs(&[(1, 500, 500), (2, 500, 500)], corus_pfcp::ies::report_trigger::PERIO)
+        .await;
+    let update = chf.update_for("TIME_LIMIT").await;
+    let units = update["multipleUnitUsage"].as_array().unwrap();
+    assert_eq!(units[0]["ratingGroup"], 1);
+    assert_eq!(units[0]["usedUnitContainer"][0]["totalVolume"], 3_000);
+    assert!(units.iter().all(|u| u.get("requestedUnit").is_none()));
+
+    // Nothing more for rating group 10: a zero quota, the session goes on.
+    chf.answer_updates(Some(json!({ "multipleUnitInformation": [
+        { "ratingGroup": 10, "resultCode": "QUOTA_LIMIT_REACHED" },
+    ] })));
+    upf.report_urrs(&[(1, 0, 7_000), (3, 0, 7_000)], corus_pfcp::ies::report_trigger::VOLQU)
+        .await;
+    until("rating group 10 stopped", || quotas_on(upf, 3).len() == 3).await;
+    assert_eq!(quotas_on(upf, 3)[2], 0);
+    assert_eq!(smf.session_count(), 1, "the session goes on");
+
+    // A re-authorisation asks for both again.
+    chf.answer_updates(Some(json!({ "multipleUnitInformation": [
+        { "ratingGroup": 1, "grantedUnit": { "totalVolume": 20_000 } },
+        { "ratingGroup": 10, "grantedUnit": { "totalVolume": 3_000 } },
+    ] })));
+    assert_eq!(chf.notify("REAUTHORIZATION").await, http::StatusCode::NO_CONTENT);
+    let update = chf.update_for("FORCED_REAUTHORISATION").await;
+    let asked: Vec<_> = update["multipleUnitUsage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|u| u.get("requestedUnit").is_some())
+        .map(|u| u["ratingGroup"].as_u64().unwrap())
+        .collect();
+    assert_eq!(asked, [1, 10]);
+    until("both granted again", || {
+        quotas_on(upf, 2).last() == Some(&20_000) && quotas_on(upf, 3).last() == Some(&3_000)
+    })
+    .await;
+}

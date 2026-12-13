@@ -362,8 +362,8 @@ impl Smf {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(reference.clone(), context.clone());
             self.schedule(&reference);
-            if let Some(q) = context.charging.as_ref().and_then(|c| c.quota) {
-                self.watch_validity(&reference, q.granted, q.generation);
+            for (rg, q) in context.charging.iter().flat_map(|c| &c.quotas) {
+                self.watch_validity(&reference, *rg, q.granted, q.generation);
             }
             // Its UPF has only URR 1 (ADR 0017): released, for the UE to
             // set up again.

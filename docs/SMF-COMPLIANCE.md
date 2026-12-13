@@ -179,7 +179,7 @@ Items that need the UPF too name the item in
   per rating group on the rules' PDRs. Design in ADR 0017. Built in steps:
   - [x] Rating groups, offline: a URR per charging key, usage to the CHF
     per rating group (and service).
-  - [ ] Online per rating group: quotas, thresholds, validity and final
+  - [x] Online per rating group: quotas, thresholds, validity and final
     units per key.
   - [ ] Usage monitoring (`umDecs`, US_RE).
 - [x] **H6** Charging-condition changes: a new Session-AMBR

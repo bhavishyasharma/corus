@@ -81,13 +81,15 @@ fn charging_data(v: &Value) -> Result<ChargingData, String> {
         .as_u64()
         .and_then(|r| u32::try_from(r).ok())
         .ok_or("no ratingGroup")?;
-    let service_id = (v["reportingLevel"] == "SER_ID_LEVEL")
+    let online = v["online"].as_bool().unwrap_or(false);
+    // The CHF grants quota per rating group: an online one is measured
+    // whole, by one URR that its quota goes on (ADR 0017).
+    let service_id = (v["reportingLevel"] == "SER_ID_LEVEL" && !online)
         .then(|| v["serviceId"].as_u64().and_then(|s| u32::try_from(s).ok()))
         .flatten();
     if let Some(m) = v["meteringMethod"].as_str().filter(|m| *m != "VOLUME") {
         tracing::debug!(metering = m, "charged by volume: time-based metering waits for H6b");
     }
-    let online = v["online"].as_bool().unwrap_or(false);
     Ok(ChargingData {
         key: ChargingKey {
             rating_group,
@@ -789,6 +791,31 @@ impl SessionQos {
     /// Whether `key` is charged online.
     pub fn online(&self, key: &ChargingKey) -> bool {
         self.charging.values().any(|c| c.key == *key && c.online)
+    }
+
+    /// The default rating group.
+    pub fn default_rating_group(&self) -> u32 {
+        self.default_key().rating_group
+    }
+
+    /// The rating groups in use that the CHF may grant quota for (ADR
+    /// 0017): the default one (the CHF decides), and those of online keys.
+    pub fn online_rating_groups(&self) -> std::collections::BTreeSet<u32> {
+        let default = self.default_key();
+        self.charging_urrs()
+            .into_values()
+            .filter(|k| *k == default || (k.service_id.is_none() && self.online(k)))
+            .map(|k| k.rating_group)
+            .collect()
+    }
+
+    /// The URR a rating group's quota goes on: its key's without a
+    /// service.
+    pub fn quota_urr(&self, rating_group: u32) -> Option<u32> {
+        self.charging_urrs()
+            .into_iter()
+            .find(|(_, k)| k.rating_group == rating_group && k.service_id.is_none())
+            .map(|(id, _)| id)
     }
 
     /// The IDs of the PCC rules enforced.

@@ -88,8 +88,15 @@ ADR 0016.
   its `serviceId`), or one for the whole rating group.
 - **Offline keys:** reported, never asked for units.
 - **Online keys:**
+  - The CHF grants per rating group (`multipleUnitInformation` has no
+    service identifier), so an online rating group is measured whole, by
+    one URR, which its quota goes on. Service-level reporting applies to
+    offline keys.
+  - The default rating group is always asked for: the CHF decides
+    whether it is charged online.
   - The SMF asks for units for each key: in the initial request, and when
-    a key first appears.
+    a key first appears. Until the grant comes, the new key's traffic
+    passes without a quota.
   - A grant for a key (`multipleUnitInformation`) goes to its URR: the
     volume quota and threshold.
   - The validity time is timed per key.
@@ -141,9 +148,8 @@ ADR 0016.
    - The default rating group in the configuration.
    - A key's URR removed when its last rule goes, its last usage
      reported.
-   - Until step 2, online charging keeps its single quota, now on URR 2:
-     it is the default rating group's, and traffic of other rating
-     groups is reported but not counted against it.
+   - Until step 2, online charging kept its single quota on URR 2, the
+     default rating group's.
 2. **Online per rating group.**
    - Units asked for per online key; grants to their URRs.
    - Validity, threshold and exhaustion per key.

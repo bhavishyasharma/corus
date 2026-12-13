@@ -919,12 +919,11 @@ pub struct Rules {
     pub usage_period: u32,
     /// The Session-AMBR (uplink, downlink) in kbit/s, for the QER's MBR.
     pub ambr_kbps: Option<(u64, u64)>,
-    /// A volume quota for URR 1 (octets, both directions), from the CHF.
-    pub volume_quota: Option<u64>,
-    /// A volume threshold for URR 1: a report when this much more traffic
-    /// has passed (since the last report), so that the CHF is asked for
-    /// more quota before it is used up.
-    pub volume_threshold: Option<u64>,
+    /// Volume quotas from the CHF, by charging URR (ADR 0017): octets in
+    /// both directions, and a threshold, a report when this much more
+    /// traffic has passed (since the last report), so that the CHF is
+    /// asked for more before the quota is used up.
+    pub quotas: std::collections::BTreeMap<u32, (u64, Option<u64>)>,
     /// The UE's IPv6 /64 prefix (its first address), for an IPv4v6
     /// session (ADR 0007).
     pub ue_ipv6: Option<std::net::Ipv6Addr>,
@@ -1099,15 +1098,15 @@ pub async fn establish(
         urr.push(ies::measurement_period(usage_period));
     }
     let urr = Ie::grouped(t::CREATE_URR, urr);
-    // The charging URRs: the default rating group's with the quota, and
-    // one per other key of the PCC rules.
+    // The charging URRs: the default rating group's, and one per other
+    // key of the PCC rules, with their quotas.
     let charging_urrs: Vec<Ie> = rules
         .qos
         .charging_urrs()
         .keys()
-        .map(|id| match *id {
-            qos::DEFAULT_CHARGING_URR => charging_urr(*id, usage_period, rules.volume_quota, rules.volume_threshold),
-            other => charging_urr(other, usage_period, None, None),
+        .map(|id| {
+            let quota = rules.quotas.get(id);
+            charging_urr(*id, usage_period, quota.map(|q| q.0), quota.and_then(|q| q.1))
         })
         .collect();
     let uplink_far = Ie::grouped(
@@ -1839,30 +1838,29 @@ fn volume_threshold(octets: u64) -> Ie {
     .to_ie(t::VOLUME_THRESHOLD)
 }
 
-/// A new quota for URR 1 (PFCP Session Modification, Update URR), with its
-/// threshold, or none: the UPF forwards again if the last one was used up.
+/// A new quota for charging URR `urr` (PFCP Session Modification, Update
+/// URR), with its threshold, or none: the UPF forwards again if the last
+/// one was used up.
 pub async fn set_quota(
     n4: &N4,
     upf_seid: u64,
-    (period, extra_triggers): (u32, u32),
+    urr: u32,
+    period: u32,
     quota: Option<u64>,
     threshold: Option<u64>,
 ) -> Result<(), N4Error> {
-    let mut urr = vec![ies::urr_id(qos::DEFAULT_CHARGING_URR)];
-    urr.extend(quota_ies(period, quota, threshold, true, extra_triggers));
+    let mut urr = vec![ies::urr_id(urr)];
+    urr.extend(quota_ies(period, quota, threshold, true, 0));
     let update = Ie::grouped(t::UPDATE_URR, urr);
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
         .await
         .map(drop)
 }
 
-/// The default rating group's volume threshold again: the UPF counts it
-/// from its last report.
-pub async fn set_threshold(n4: &N4, upf_seid: u64, threshold: u64) -> Result<(), N4Error> {
-    let update = Ie::grouped(
-        t::UPDATE_URR,
-        vec![ies::urr_id(qos::DEFAULT_CHARGING_URR), volume_threshold(threshold)],
-    );
+/// Charging URR `urr`'s volume threshold again: the UPF counts it from
+/// its last report.
+pub async fn set_threshold(n4: &N4, upf_seid: u64, urr: u32, threshold: u64) -> Result<(), N4Error> {
+    let update = Ie::grouped(t::UPDATE_URR, vec![ies::urr_id(urr), volume_threshold(threshold)]);
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
         .await
         .map(drop)
