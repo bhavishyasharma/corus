@@ -1,0 +1,217 @@
+# ADR 0019: Home-routed roaming in the SMF
+
+- Status: proposed
+- Date: 2026-12-13
+
+## Context
+
+A UE roaming in a visited network (VPLMN) gets its PDU sessions to a DNN
+either through a breakout in the VPLMN (local breakout) or through its
+home network (home-routed, TS 23.502 §4.3.2.2.2).
+
+In a home-routed session the session has two SMFs:
+
+- **The V-SMF**, in the VPLMN, serves the AMF and controls a UPF there
+  (the V-UPF), which terminates N3.
+- **The H-SMF**, in the HPLMN, owns the session. It uses the subscription,
+  the H-PCF, the CHF, the UE's address and the anchor UPF (the H-UPF).
+
+V-UPF and H-UPF are joined over N9. The SMFs talk Nsmf_PDUSession's
+`pdu-sessions` resource (TS 29.502):
+
+- The V-SMF creates the session at the H-SMF (`POST /pdu-sessions`, with
+  the UE's N1 SM message and its V-UPF's N9 tunnel). It updates it
+  (`/modify`, with `HsmfUpdateData`) and releases it (`/release`).
+- The H-SMF calls back at the V-SMF's `vsmfPduSessionUri`. It uses
+  `/modify` (`VsmfUpdateData`) for network-requested modification and
+  release. It posts a status notification when the session is gone.
+
+The H-SMF writes every N1 SM message to the UE; the V-SMF relays them. The
+V-SMF writes the N2 SM information, from the QoS flows the H-SMF gives it
+(`qosFlowsSetupList`, `qosFlowsAddModRequestList`, `QosFlowProfile`, the
+Session-AMBR).
+
+The corus SMF plays neither role. It serves only `sm-contexts`, and every
+session's N1 and N2 go to the AMF. The corus AMF has no roaming UEs either:
+it serves its own PLMN's subscribers, and there is no SEPP (NF roadmap
+17) to reach another network's NFs over N32.
+
+What corus has that this needs:
+
+- **Edges (ADR 0016).** An edge is a UPF in front of the anchor: its N3
+  for the gNB, N9 to the anchor's tunnel, downlink from the anchor on its
+  own N9 tunnel. The anchor cannot tell an edge from a gNB. A V-UPF is
+  this edge, with the anchor in another network.
+- **N1 and N2 messages built from `SessionQos`.** Accept, modification and
+  release commands, and NGAP transfers.
+
+## Decision
+
+Both roles go in the corus SMF. One instance can be a V-SMF for some
+sessions and an H-SMF for others.
+
+### H-SMF
+
+`POST /nsmf-pdusession/v1/pdu-sessions` (`PduSessionCreateData`, the UE's
+N1 SM message as a part) creates a **home-routed session**: an SM context
+whose UE side is a V-SMF, not an AMF.
+
+- **Establishment** follows the existing path from the subscription on:
+  - the UDM, the PCF, the CHF, the DN-AAA;
+  - the UE's addresses;
+  - the anchor's PFCP session.
+
+  `servingNetwork` and `hplmnSnssai` (the slice in the HPLMN) go where
+  the AMF's values go now. The anchor's uplink F-TEID becomes
+  `hcnTunnelInfo`. Its downlink FAR tunnels to `vcnTunnelInfo`, the
+  V-UPF, as it would to an edge (interface type N9 for roaming, TS 29.244).
+- **The answer** is `PduSessionCreatedData`:
+  - `pduSessionType`, `sscMode`, `hcnTunnelInfo`, `sessionAmbr`;
+  - `qosFlowsSetupList`: the default flow and the PCC rules' flows, each
+    with its QoS rules, flow description and `QosFlowProfile`;
+  - `hSmfInstanceId`, `ueIpv4Address` / `ueIpv6Prefix`;
+  - `n1SmInfoToUe`: the PDU SESSION ESTABLISHMENT ACCEPT, as a part;
+  - `alwaysOnGranted`, `upSecurity`.
+
+  A rejection is `PduSessionCreateError` with the N1 reject as a part.
+- **The SM context's UE side** says where N1 and N2 go:
+  - to the AMF (N1N2MessageTransfer), as now;
+  - or to the V-SMF (`vsmfPduSessionUri`).
+
+  Everything that now calls the AMF asks the context's UE side instead.
+  For a V-SMF, what would be N2 SM information goes as the QoS flow items
+  it is built from. A PCF decision, a CHF limit or an SSC mode 2
+  relocation goes to `{vsmfPduSessionUri}/modify` as `VsmfUpdateData`,
+  with `requestIndication` NW_REQ_PDU_SES_MOD or NW_REQ_PDU_SES_REL:
+  - `sessionAmbr`, `qosFlowsAddModRequestList`, `qosFlowsRelRequestList`;
+  - `n1SmInfoToUe` (the MODIFICATION or RELEASE COMMAND).
+
+  The V-SMF answers once the UE has (`VsmfUpdatedData`: the UE's N1 SM
+  answer, and the QoS flows the access network set up or failed). The
+  answer is handled as the UE's and the gNB's answers are now.
+- **From the V-SMF:**
+  - `/modify` with UE_REQ_PDU_SES_MOD or UE_REQ_PDU_SES_REL carries the
+    UE's request (`n1SmInfoFromUe`); the answer carries the command
+    (`HsmfUpdatedData`).
+  - `/modify` with a new `vcnTunnelInfo` moves the anchor's downlink: a
+    V-UPF change.
+  - `ueLocation` updates the location, for the PCF and events.
+  - `/release` (`ReleaseData`) releases the session. The anchor's last
+    usage goes to the CHF, as at any release.
+- **When the H-SMF releases the session itself** (the UE's answer to its
+  release command, a lost anchor), it posts a status notification
+  (`StatusNotification`, RELEASED) to `vsmfPduSessionUri`.
+- `/retrieve` and `transfer-mo-data` answer 501 (`/retrieve` with F11).
+
+### V-SMF
+
+An `sm-contexts` create whose `SmContextCreateData` names the H-SMF
+(`hSmfUri`, `hSmfId`) makes a **visited session**.
+
+- **The V-SMF does not:**
+  - ask the UDM for the subscription;
+  - ask the PCF;
+  - ask the CHF;
+  - allocate addresses.
+- **The V-UPF.** The V-SMF selects a UPF by slice and tracking area (as an
+  edge, `serves_access`). It sets up its N4 session as an edge whose anchor
+  is the H-UPF:
+  - N3 uplink on to `hcnTunnelInfo`;
+  - downlink from its own N9 F-TEID, which becomes `vcnTunnelInfo`;
+  - FARs 2 and 3 as an edge has them.
+
+  The QFIs go with the packets, as through an I-UPF.
+- **The H-SMF.** The V-SMF creates the session there:
+  - `vsmfId` and `vsmfPduSessionUri` (its own callback, per SM context);
+  - `vcnTunnelInfo`, the UE's N1 SM message;
+  - `servingNetwork` (the AMF's PLMN), `anType`, `ratType`, `ueLocation`;
+  - the slice in both networks.
+
+  With the answer it sets the V-UPF's uplink to `hcnTunnelInfo`. It
+  answers the AMF as for any session: the H-SMF's accept, and N2 SM
+  information it builds from `qosFlowsSetupList` and `sessionAmbr`. A
+  `PduSessionCreateError` becomes the AMF's error, with the H-SMF's
+  reject.
+- **N1 from the UE** for the session goes to the H-SMF, except what the
+  V-SMF answers itself:
+  - an establishment for an existing PDU session ID;
+  - 5GSM STATUS.
+
+  Modification and release requests go as UE_REQ_PDU_SES_MOD and
+  UE_REQ_PDU_SES_REL, and the commands in the answers go to the UE.
+- **The H-SMF's callbacks** (`/modify`) become N1N2 transfers to the AMF:
+  - the command as N1;
+  - a PDU SESSION RESOURCE MODIFY or RELEASE command built from the QoS
+    flow items as N2.
+
+  The answer waits for the UE's and the gNB's answers, or the V-SMF's
+  timer. A status notification RELEASED releases the V-UPF and the SM
+  context; the AMF is told as for any release.
+- **The UE's mobility stays in the VPLMN.**
+  - Handovers, path switches, the user plane going down and up: as for an
+    edge, on the V-UPF alone.
+  - A V-UPF change (relocation, ADR 0016's rules) tells the H-SMF the new
+    `vcnTunnelInfo`.
+  - The H-SMF hears `ueLocation` at the next update.
+
+### The AMF
+
+The AMF passes `hSmfUri` and `hSmfId` for a home-routed session: for a UE whose home PLMN is not the AMF's, and a DNN
+its subscription does not allow local breakout for
+(`lboRoamingAllowed` in the access and mobility data's `DnnInfo`).
+
+The H-SMF would be found through the home network's NRF, over a SEPP.
+Neither exists yet, so the AMF takes home SMFs from its configuration, per
+home PLMN, as the SMF takes its peers now. This stands in for the
+discovery until the SEPP (NF 17).
+
+Serving roaming UEs themselves is not part of F7: registration and
+authentication through the home network's AUSF and UDM. Tests drive a
+V-SMF with an AMF configured to treat a DNN as home-routed for its own
+subscribers.
+
+## Steps
+
+Each lands with its tests and passes CI before the next:
+
+1. **H-SMF: create and release.**
+   - The SM context's UE side.
+   - `POST /pdu-sessions` with its answer and errors.
+   - The anchor's N9 to the V-UPF.
+   - `/release`, and the status notification.
+   - A fake V-SMF in the tests.
+2. **H-SMF: modification.**
+   - `/modify` from the V-SMF: UE-requested modification and release,
+     `vcnTunnelInfo`, `ueLocation`.
+   - Network-requested modification and release to the V-SMF's `/modify`,
+     and its answers.
+3. **V-SMF.**
+   - Visited sessions: the V-UPF, the create at the H-SMF, N2 from QoS
+     flow items, N1 relaying, the callbacks.
+   - Mobility on the V-UPF.
+   - A fake H-SMF in the tests.
+4. **The AMF, and both together.**
+   - `hSmfUri` for home-routed DNNs.
+   - An end-to-end test: AMF, a corus V-SMF and a corus H-SMF, with a
+     UPF each.
+
+## Not done
+
+- **The SEPP and N32:** the SMFs talk directly, or through the SCP.
+- **Roaming UEs at the AMF:** registration through the home network.
+- **V-SMF charging:** the roaming charging profile and a visited CHF.
+- **The V-PCF:** `vplmnQos`.
+- **HR session breakout** (`hrsboInfo`, local breakout in a home-routed
+  session).
+- **V-SMF change, I-SMF, and EPS interworking in home-routed sessions**
+  (F11).
+
+## Consequences
+
+- An SM context no longer always has an AMF behind it. N1 and N2 go
+  through one place that knows which.
+- A home-routed session's QoS is enforced at the H-UPF, as now; the V-UPF
+  passes QFIs through. A visited network's own limits (`vplmnQos`) come
+  later.
+- The V-SMF holds little: the V-UPF, the H-SMF's URI, and what the gNB
+  and the UE were last told.

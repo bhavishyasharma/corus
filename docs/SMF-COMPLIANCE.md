@@ -291,7 +291,11 @@ Items that need the UPF too name the item in
   CIoT data (NAS to the SMF, then the NEF or UPF), which the core does not
   have.
 - [ ] **F7** Home-routed roaming: the `pdu-sessions` resource (H-SMF and
-  V-SMF).
+  V-SMF). Design in ADR 0019. Built in steps:
+  - [ ] H-SMF: create and release.
+  - [ ] H-SMF: modification, both ways.
+  - [ ] V-SMF.
+  - [ ] The AMF's `hSmfUri`, and an end-to-end test.
 - [x] **F8** Nsmf_EventExposure (TS 29.508), for the NEF and NWDAF:
   subscriptions created, read, replaced and deleted, for a UE (SUPI or
   GPSI) or any UE, narrowed by PDU session ID, DNN and S-NSSAI; the
