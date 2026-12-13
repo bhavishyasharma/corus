@@ -90,6 +90,8 @@ pub struct SmContext {
     pub final_usage: Option<VolumeMeasurement>,
     /// The UE's address is free again (released before the context).
     pub address_released: bool,
+    /// The UPF of the session, by index in [`crate::Smf::upfs`].
+    pub upf: usize,
     /// The subscribed policy (Nudm_SDM), to tell what a change of the
     /// subscription changes; `None` if the DNN's configuration stood in.
     pub subscribed: Option<crate::subscription::SessionPolicy>,

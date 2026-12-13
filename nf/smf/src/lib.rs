@@ -23,6 +23,7 @@ pub mod security;
 pub mod session;
 pub mod subscription;
 pub mod udm;
+pub mod upf;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -62,7 +63,8 @@ pub struct Dnn {
 pub struct Smf {
     pub config: Config,
     pub dnns: Vec<Dnn>,
-    pub n4: Arc<N4>,
+    /// The UPFs, by index (a session's `upf`).
+    pub upfs: Vec<upf::Upf>,
     client: SbiClient,
     nrf: Option<NrfClient>,
     /// This SMF's NF instance ID.
@@ -91,6 +93,36 @@ impl Smf {
 
     fn next_seid(&self) -> u64 {
         self.next_seid.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The association with UPF `upf` (a session's).
+    pub fn n4(&self, upf: usize) -> &N4 {
+        &self.upfs[upf].n4
+    }
+
+    /// Whether the SMF is associated with all its UPFs.
+    pub fn all_associated(&self) -> bool {
+        self.upfs.iter().all(|u| u.n4.is_associated())
+    }
+
+    /// The number of PDU sessions on UPF `upf`.
+    pub fn sessions_on(&self, upf: usize) -> usize {
+        self.contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| c.upf == upf)
+            .count()
+    }
+
+    /// The pool the UE's address in `dnn` comes from on UPF `upf`: the UPF's
+    /// own for the DNN, or the DNN's.
+    pub(crate) fn pool(&self, upf: usize, dnn: &Dnn) -> Arc<Pool> {
+        self.upfs
+            .get(upf)
+            .and_then(|u| u.pools.get(&dnn.config.dnn.to_ascii_lowercase()))
+            .unwrap_or(&dnn.pool)
+            .clone()
     }
 
     /// The number of PDU sessions.
@@ -186,16 +218,15 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     anyhow::ensure!(!dnns.is_empty(), "configure at least one DNN");
-    let n4 = N4::start_as(
-        config.n4.bind,
-        config.upf.n4,
-        n4::Options {
-            address: config.n4.address,
-            heartbeat: std::time::Duration::from_secs(config.n4.heartbeat_interval.max(1).into()),
-            upf_n3: config.upf.n3,
-        },
-    )
-    .await?;
+    anyhow::ensure!(!config.upfs.is_empty(), "configure at least one UPF");
+    let peers: Vec<n4::Peer> = config.upfs.iter().map(|u| n4::Peer { n4: u.n4, n3: u.n3 }).collect();
+    let heartbeat = std::time::Duration::from_secs(config.n4.heartbeat_interval.max(1).into());
+    let upfs = N4::start_all(config.n4.bind, config.n4.address, heartbeat, &peers)
+        .await?
+        .into_iter()
+        .zip(&config.upfs)
+        .map(|(n4, c)| upf::Upf::new(n4, c.clone()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let nf_instance_id = config
@@ -213,7 +244,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
     let smf = Arc::new(Smf {
         config,
         dnns,
-        n4,
+        upfs,
         client,
         nrf,
         nf_instance_id,
@@ -222,8 +253,11 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         next_command: AtomicU64::new(1),
         next_charging_id: std::sync::atomic::AtomicU32::new(u32::from_be_bytes(seid) | 1),
     });
-    // Reports from the UPF: downlink data, usage, and error indications.
-    if let Some(mut reports) = smf.n4.take_reports() {
+    // Reports from the UPFs: downlink data, usage, and error indications.
+    for (index, upf) in smf.upfs.iter().enumerate() {
+        let Some(mut reports) = upf.n4.take_reports() else {
+            continue;
+        };
         let weak = Arc::downgrade(&smf);
         tokio::spawn(async move {
             while let Some(report) = reports.recv().await {
@@ -237,7 +271,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                         tokio::spawn(smf.usage_charged(seid, usage, triggers));
                     }
                     n4::Report::UpfLost => {
-                        tokio::spawn(smf.upf_lost());
+                        tokio::spawn(smf.upf_lost(index));
                     }
                     n4::Report::ErrorIndication(seid, teid, gnb) => {
                         tokio::spawn(async move { smf.error_indication(seid, (gnb, teid)).await });

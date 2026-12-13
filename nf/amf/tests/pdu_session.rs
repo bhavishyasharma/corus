@@ -1667,7 +1667,7 @@ async fn sessions_released_when_the_upf_restarts() {
     release_complete(&gnb, &mut ue, amf_id, 1).await;
     until("the session released", || smf.session_count() == 0).await;
     assert!(upf.received(m::SESSION_DELETION_REQUEST).is_empty());
-    assert!(smf.n4.is_associated());
+    assert!(smf.n4(0).is_associated());
 }
 
 /// A restart seen in a Heartbeat Response: the sessions are released and
@@ -3346,4 +3346,63 @@ async fn session_types_ssc_modes_and_static_address() {
     let address = establishment_answer_in(&mut gnb, &mut ue, amf_id, 3, SNssai::new(1, None)).await;
     assert_eq!(address, Ok(vec![1, 10, 45, 7, 7]));
     assert_eq!(core.smf.as_ref().unwrap().session_count(), 1);
+}
+
+/// Several UPFs (TS 23.501 §6.3.3): a session goes to a UPF that serves
+/// the UE's tracking area, with an address from the UPF's own pool; of
+/// those that serve it alike, to the least loaded; and a UPF that is lost
+/// takes only its own sessions with it.
+#[tokio::test]
+async fn upf_selection() {
+    let (second, third) = (FakeUpf::start().await, FakeUpf::start().await);
+    let (a2, a3) = (second.addr, third.addr);
+    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        // The first UPF serves another tracking area than the gNB's
+        // (000001); the others any, the second with its own pool.
+        c.upfs[0].tacs = vec!["000099".into()];
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a2,
+            pools: [("internet".to_string(), "10.47.0.0/24".to_string())].into(),
+            ..Default::default()
+        });
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a3,
+            ..Default::default()
+        });
+    }))
+    .await;
+    let (first, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+
+    let address = establishment_answer_in(&mut gnb, &mut ue, amf_id, 1, SNssai::new(1, None)).await;
+    assert_eq!(address, Ok(vec![1, 10, 47, 0, 2]), "the second UPF's pool");
+    assert_eq!(second.received(m::SESSION_ESTABLISHMENT_REQUEST).len(), 1);
+    let address = establishment_answer_in(&mut gnb, &mut ue, amf_id, 2, SNssai::new(1, None)).await;
+    assert_eq!(address, Ok(vec![1, 10, 45, 0, 2]), "the DNN's pool");
+    assert_eq!(
+        third.received(m::SESSION_ESTABLISHMENT_REQUEST).len(),
+        1,
+        "the less loaded"
+    );
+    assert!(first.received(m::SESSION_ESTABLISHMENT_REQUEST).is_empty());
+    assert_eq!((smf.sessions_on(1), smf.sessions_on(2)), (1, 1));
+
+    // The third UPF restarts: its session is released, not the other.
+    third.restart(true).await;
+    // Its user plane was never set up: the command goes in NAS alone.
+    let dl = gnb.downlink().await;
+    let GmmBody::DlNasTransport { payload_container, .. } = ue.read(&dl.nas).body else {
+        panic!("expected DL NAS TRANSPORT")
+    };
+    let command = GsmMessage::decode(&payload_container).unwrap();
+    assert_eq!(
+        (command.pdu_session_id, command.body),
+        (2, GsmBody::ReleaseCommand { cause: 39 })
+    );
+    release_complete(&gnb, &mut ue, amf_id, 2).await;
+    until("the third UPF's session released", || smf.session_count() == 1).await;
+    assert_eq!(smf.sessions_on(1), 1);
 }

@@ -201,8 +201,13 @@ Items that need the UPF too name the item in
   delegation; UPF F1).
 - [ ] **F2** Ethernet and Unstructured PDU sessions (UPF F8).
 - [ ] **F3** SSC modes 2 and 3.
-- [ ] **F4** Several UPFs: selection by DNN, slice and location (TS 23.501
-  §6.3.3), discovered through the NRF.
+- [x] **F4** Several UPFs (`[[upfs]]`), on one N4 endpoint: selection by
+  DNN, slice and the UE's tracking area (from `ueLocation`, which the AMF
+  now sends), then the fewest sessions (TS 23.501 §6.3.3); a UPF may have
+  its own address pool per DNN; a lost UPF releases only its sessions.
+  In the NRM, an `EP_N4` per UPF.
+- [ ] **F4b** UPFs discovered through the NRF (`upfInfo`): waits on the UPF
+  registering there (UPF F13).
 - [ ] **F5** Uplink classifier, branching point, I-UPF and N9; handover with
   a UPF change (UPF F3).
 - [ ] **F6** SM context retrieve (AMF relocation, N26) and `send-mo-data`.

@@ -12,8 +12,9 @@ pub struct Config {
     pub nrf: Option<NrfConfig>,
     /// The SMF's PFCP (N4) address.
     pub n4: N4Config,
-    /// The UPF this SMF uses (one for now).
-    pub upf: UpfConfig,
+    /// The UPFs this SMF uses, each for the DNNs, slices and tracking
+    /// areas it lists.
+    pub upfs: Vec<UpfConfig>,
     /// The data networks this SMF serves.
     pub dnns: Vec<DnnConfig>,
     /// A fixed AMF apiRoot for N1N2 message transfer. If unset, the AMF is
@@ -49,7 +50,7 @@ impl Default for Config {
             sbi: SbiConfig::default(),
             nrf: None,
             n4: N4Config::default(),
-            upf: UpfConfig::default(),
+            upfs: vec![UpfConfig::default()],
             dnns: vec![DnnConfig::default()],
             amf_api_root: None,
             udm_api_root: None,
@@ -112,6 +113,10 @@ impl Default for N4Config {
     }
 }
 
+/// A UPF, and what it is selected for (TS 23.501 §6.3.3): the DNNs,
+/// slices and tracking areas it serves, each all if none are listed. Of
+/// the UPFs that serve a session, the one with the fewest sessions is
+/// chosen.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct UpfConfig {
@@ -120,6 +125,13 @@ pub struct UpfConfig {
     /// The UPF's N3 address, needed only for a UPF that does not allocate
     /// F-TEIDs itself (no FTUP in its UP Function Features).
     pub n3: Option<Ipv4Addr>,
+    pub dnns: Vec<String>,
+    pub slices: Vec<SliceConfig>,
+    /// Tracking area codes, as in a TAI (`000001`).
+    pub tacs: Vec<String>,
+    /// UE address pools of its own, by DNN (`a.b.c.d/len`), for a DNN whose
+    /// addresses are routed to each UPF on N6; else the DNN's pool.
+    pub pools: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for UpfConfig {
@@ -127,8 +139,19 @@ impl Default for UpfConfig {
         UpfConfig {
             n4: SocketAddr::from(([127, 0, 0, 2], corus_pfcp::PORT)),
             n3: None,
+            dnns: Vec::new(),
+            slices: Vec::new(),
+            tacs: Vec::new(),
+            pools: Default::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SliceConfig {
+    pub sst: u8,
+    pub sd: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

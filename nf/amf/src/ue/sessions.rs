@@ -130,6 +130,10 @@ impl Ue {
         if let Some(pei) = &self.pei {
             data["pei"] = json!(pei);
         }
+        // Where the UE is, as the SMF selects a UPF by it (TS 29.502).
+        if let Some(location) = &self.tai {
+            data["ueLocation"] = crate::events::user_location(location);
+        }
         let url = format!("{smf}/nsmf-pdusession/v1/sm-contexts");
         let parts = [Part::new("n1SmMsg", NAS, n1.clone())];
         match amf

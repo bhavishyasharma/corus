@@ -3,13 +3,14 @@
 //!
 //! - DNNs and their slices: `SmfInfo` (`sNssaiSmfInfoList`).
 //! - N4: `EP_N4`, its `localAddress` and, for the UPF, its
-//!   `remoteAddress` (PFCP's port, TS 29.244).
+//!   `remoteAddress` (PFCP's port, TS 29.244); an `EP_N4` per UPF for
+//!   several, the first's `localAddress` the SMF's.
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-smf`: a serving SCP; per DNN the UE address pool,
 //!   DNS servers and Session-AMBR (the NRM has no attributes for them);
-//!   peers' addresses; the usage report period; the UPF's N3 address
-//!   (only for a UPF that does not allocate F-TEIDs).
+//!   peers' addresses; the usage report period; the UPFs' N3 address
+//!   (only for UPFs that do not allocate F-TEIDs).
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -55,7 +56,7 @@ pub struct VsData {
     pub pcf_api_root: Option<String>,
     pub chf_api_root: Option<String>,
     pub usage_report_period: u32,
-    /// The UPF's N3 address, for a UPF that does not allocate F-TEIDs.
+    /// The UPFs' N3 address, for UPFs that do not allocate F-TEIDs.
     pub upf_n3: Option<Ipv4Addr>,
 }
 
@@ -90,8 +91,20 @@ impl Function for Smf {
         let vs: VsData = vsdata::read(ctx.function, Self::NF)?;
         let sap = host::sbi_sap(ctx.function)?;
         let n4 = host::endpoint(ctx.function, "EP_N4")?.ok_or_else(|| MnsError::validation("an EP_N4 is needed"))?;
-        let upf =
-            host::remote(ctx.function, "EP_N4")?.ok_or_else(|| bad("EP_N4", "remoteAddress (the UPF) is needed"))?;
+        let mut upfs = Vec::new();
+        for ep in corus_mns::children(ctx.function, "EP_N4") {
+            let upf = attributes(ep)
+                .get("remoteAddress")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad("EP_N4", "remoteAddress (the UPF) is needed"))?
+                .parse::<std::net::IpAddr>()
+                .map_err(|e| bad("EP_N4", format!("remoteAddress: {e}")))?;
+            upfs.push(UpfConfig {
+                n4: SocketAddr::new(upf, corus_pfcp::PORT),
+                n3: vs.upf_n3,
+                ..UpfConfig::default()
+            });
+        }
         let mut dnns = Vec::new();
         let infos = attributes(ctx.function)
             .get("SmfInfo")
@@ -156,10 +169,7 @@ impl Function for Smf {
                 },
                 ..N4Config::default()
             },
-            upf: UpfConfig {
-                n4: SocketAddr::new(upf, corus_pfcp::PORT),
-                n3: vs.upf_n3,
-            },
+            upfs,
             dnns,
             amf_api_root: vs.amf_api_root,
             udm_api_root: vs.udm_api_root,

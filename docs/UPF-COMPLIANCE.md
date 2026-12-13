@@ -110,3 +110,5 @@ item when it lands, with the commit.
   lawful interception: each its own design first.
 - [ ] **F12** Redirect Information in the FAR (IPv4/URL redirection), for
   the PCF's redirection of a PCC rule's traffic (SMF P4).
+- [ ] **F13** Register at the NRF, with `upfInfo` (S-NSSAIs, DNNs, N3
+  and N6 interfaces), so that SMFs discover it (SMF F4b).

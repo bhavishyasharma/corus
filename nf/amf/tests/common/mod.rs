@@ -167,6 +167,24 @@ impl Core {
         .await
     }
 
+    /// Also an SMF with its configuration changed by `tweak`, which may
+    /// hold on to what it needs (such as more UPFs).
+    pub async fn start_with_smf_tweak(tweak: SmfTweak) -> Self {
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(tweak),
+        )
+        .await
+    }
+
     /// Also an SMF with its configuration changed by `tweak`.
     pub async fn start_with_smf_config(tweak: fn(&mut corus_smf::Config)) -> Self {
         Core::start_full(
@@ -540,10 +558,10 @@ impl Core {
                     address: None,
                     heartbeat_interval: 1,
                 },
-                upf: corus_smf::config::UpfConfig {
+                upfs: vec![corus_smf::config::UpfConfig {
                     n4: fake.addr,
-                    n3: None,
-                },
+                    ..Default::default()
+                }],
                 ..Default::default()
             };
             if let Some(tweak) = tweak_smf {
@@ -551,7 +569,9 @@ impl Core {
             }
             let (l, _) = listener().await;
             let (s, serving) = corus_smf::start(l, config).await.unwrap();
-            assert!(s.n4.wait_associated(Duration::from_secs(5)).await, "PFCP association");
+            for u in &s.upfs {
+                assert!(u.n4.wait_associated(Duration::from_secs(5)).await, "PFCP association");
+            }
             tokio::spawn(serving.serve(s.clone(), stopper(&mut stops)));
             for (target, service) in [("SMF", "nsmf-pdusession"), ("AMF", "namf-comm")] {
                 for _ in 0..100 {
