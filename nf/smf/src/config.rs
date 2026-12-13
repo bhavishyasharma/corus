@@ -238,6 +238,10 @@ pub struct DnnConfig {
     /// UE IPv6 /64 prefixes, as `a:b:c::/len` (ADR 0007).
     pub ipv6_pool: Option<String>,
     pub dns6: Vec<std::net::Ipv6Addr>,
+    /// Prefixes to delegate to UEs that ask over DHCPv6 (F1b), as
+    /// `a:b::/len`, and their length (`ipv6-delegated-length`, default 56).
+    pub ipv6_delegation_pool: Option<String>,
+    pub ipv6_delegated_length: u8,
     /// Whether the data network takes Ethernet PDU sessions, and
     /// Unstructured ones (ADR 0010); they need no address pool.
     pub ethernet: bool,
@@ -315,6 +319,8 @@ impl Default for DnnConfig {
             mtu: Some(1400),
             ipv6_pool: None,
             dns6: Vec::new(),
+            ipv6_delegation_pool: None,
+            ipv6_delegated_length: 56,
             ethernet: false,
             unstructured: false,
             unstructured_server: None,

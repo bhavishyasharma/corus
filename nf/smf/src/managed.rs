@@ -8,7 +8,9 @@
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-smf`: a serving SCP; per DNN the UE address pools
-//!   (`pool` for IPv4, `ipv6-pool` for IPv6 /64s, either or both: ADR 0007),
+//!   (`pool` for IPv4, `ipv6-pool` for IPv6 /64s, either or both: ADR 0007;
+//!   `ipv6-delegation-pool` and `ipv6-delegated-length` for DHCPv6 prefix
+//!   delegation),
 //!   DNS servers, Session-AMBR and whether it takes Ethernet or
 //!   Unstructured sessions (ADR 0010) (the NRM has no attributes for them);
 //!   peers' addresses; the usage report period; the UPFs' N3 address (only
@@ -44,6 +46,10 @@ pub struct DnnSettings {
     pub ipv6_pool: Option<String>,
     #[serde(default)]
     pub dns6: Vec<std::net::Ipv6Addr>,
+    /// Prefixes to delegate over DHCPv6, and their length (default 56).
+    #[serde(default)]
+    pub ipv6_delegation_pool: Option<String>,
+    pub ipv6_delegated_length: Option<u8>,
     /// Ethernet and Unstructured PDU sessions (ADR 0010).
     #[serde(default)]
     pub ethernet: bool,
@@ -185,6 +191,10 @@ impl Function for Smf {
                     mtu: s.mtu.or(DnnConfig::default().mtu),
                     ipv6_pool: s.ipv6_pool.clone(),
                     dns6: s.dns6.clone(),
+                    ipv6_delegation_pool: s.ipv6_delegation_pool.clone(),
+                    ipv6_delegated_length: s
+                        .ipv6_delegated_length
+                        .unwrap_or(DnnConfig::default().ipv6_delegated_length),
                     ethernet: s.ethernet,
                     unstructured: s.unstructured,
                     unstructured_server: s.unstructured_server,

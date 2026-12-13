@@ -419,10 +419,18 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         },
         _ => None,
     };
-    let ue_ipv6 = if wants_v6 {
-        dnn.pool6.as_ref().and_then(|p| p.allocate())
-    } else {
-        None
+    // The IPv6 /64: the subscription's static one (F1b), or one from the
+    // pool.
+    let ue_ipv6 = match (wants_v6, dnn.pool6.as_ref()) {
+        (true, Some(pool)) => match subscription
+            .as_ref()
+            .and_then(|s| s.static_ipv6)
+            .filter(|_| !unstructured)
+        {
+            Some(prefix) => pool.claim_static(prefix).then_some(prefix),
+            None => pool.allocate(),
+        },
+        _ => None,
     };
     let release = |v4: Option<std::net::Ipv4Addr>, v6: Option<std::net::Ipv6Addr>| {
         if let (Some(a), Some(p)) = (v4, pool.as_ref()) {
@@ -513,6 +521,8 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         address_released: false,
         charging_urrs: true,
         monitored: Default::default(),
+        framed_routes: framed_routes.iter().map(ToString::to_string).collect(),
+        delegated: None,
         upf,
         subscribed,
         charging_characteristics: subscription.and_then(|s| s.charging_characteristics),
@@ -2828,6 +2838,9 @@ impl Smf {
             if let (Some(a), Some(p)) = (context.ue_ipv6, dnn.pool6.as_ref()) {
                 p.release(a);
             }
+            if let (Some(d), Some(p)) = (&context.delegated, dnn.delegation.as_ref()) {
+                p.release(d.prefix);
+            }
         }
         self.with_context(reference, |c| {
             c.pfcp_released = true;
@@ -2904,6 +2917,9 @@ impl Smf {
             }
             if let (Some(a), Some(p)) = (context.ue_ipv6, dnn.pool6.as_ref()) {
                 p.release(a);
+            }
+            if let (Some(d), Some(p)) = (&context.delegated, dnn.delegation.as_ref()) {
+                p.release(d.prefix);
             }
         }
         self.n4(context.upf).release_teid(context.upf_n3.teid);
@@ -3798,6 +3814,8 @@ pub(crate) mod tests {
             address_released: false,
             charging_urrs: true,
             monitored: Default::default(),
+            framed_routes: Vec::new(),
+            delegated: None,
             upf: 0,
             subscribed: None,
             charging_characteristics: None,

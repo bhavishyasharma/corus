@@ -11,6 +11,7 @@
 
 pub mod charging;
 pub mod config;
+pub mod dhcpv6;
 pub mod events;
 pub mod gsm;
 pub mod kept;
@@ -73,6 +74,8 @@ pub struct Dnn {
     pub s_nssai: SNssai,
     pub pool: Option<Arc<Pool>>,
     pub pool6: Option<Arc<pool::Pool6>>,
+    /// Prefixes to delegate over DHCPv6 (F1b).
+    pub delegation: Option<Arc<pool::Pool6>>,
 }
 
 /// The SMF's shared state.
@@ -120,27 +123,29 @@ impl Smf {
         self.gtpu.as_ref()?.local_addr().ok()
     }
 
-    /// A G-PDU from the UPF: a UE's Router Solicitation (UP to CP data
-    /// forwarding, ADR 0007) is answered with a Router Advertisement.
-    async fn g_pdu_from_upf(&self, message: &[u8]) {
+    /// A G-PDU from the UPF (UP to CP data forwarding, ADR 0007): a UE's
+    /// Router Solicitation is answered with a Router Advertisement, and its
+    /// DHCPv6 messages by the SMF's DHCPv6 server (F1b).
+    async fn g_pdu_from_upf(self: &Arc<Self>, message: &[u8]) {
         let Some(pdu) = corus_gtpu::parse_g_pdu(message) else {
             return;
         };
         let p = pdu.payload;
-        let solicitation = p.first().is_some_and(|v| v >> 4 == 6) && p.get(6) == Some(&58) && p.get(40) == Some(&133);
-        if !solicitation {
-            return;
-        }
-        let context = self
+        let found = self
             .contexts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .find(|c| c.local_seid as u32 == pdu.teid && c.ue_ipv6.is_some())
-            .cloned();
-        if let Some(context) = context {
+            .iter()
+            .find(|(_, c)| c.local_seid as u32 == pdu.teid && c.ue_ipv6.is_some())
+            .map(|(r, c)| (r.clone(), c.clone()));
+        let Some((reference, context)) = found else { return };
+        let solicitation = p.first().is_some_and(|v| v >> 4 == 6) && p.get(6) == Some(&58) && p.get(40) == Some(&133);
+        if solicitation {
             tracing::debug!(supi = %context.supi, "router solicitation; advertising");
             self.router_advertisement(&context).await;
+        } else if let Some(request) = dhcpv6::parse(p) {
+            let smf = self.clone();
+            tokio::spawn(async move { smf.dhcpv6(&reference, request).await });
         }
     }
 
@@ -157,6 +162,18 @@ impl Smf {
         match gtpu.send_to(&pdu, (upf, corus_gtpu::PORT)).await {
             Ok(_) => tracing::debug!(supi = %context.supi, %prefix, "router advertisement sent"),
             Err(e) => tracing::warn!(supi = %context.supi, error = %e, "sending a router advertisement failed"),
+        }
+    }
+
+    /// An IPv6 packet from the SMF to the UE of a session with its user
+    /// plane up, as a Router Advertisement goes.
+    pub(crate) async fn to_ue(&self, context: &SmContext, packet: &[u8]) {
+        let (Some((upf, teid)), Some(gtpu)) = (context.upf_cp, self.gtpu.as_ref()) else {
+            return;
+        };
+        let pdu = corus_gtpu::downlink_g_pdu(teid, gsm::DEFAULT_QFI, packet);
+        if let Err(e) = gtpu.send_to(&pdu, (upf, corus_gtpu::PORT)).await {
+            tracing::warn!(supi = %context.supi, error = %e, "sending to the UE through the UPF failed");
         }
     }
 }
@@ -334,6 +351,21 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                     }
                 },
             };
+            let delegation = match d.ipv6_delegation_pool.as_deref() {
+                None => None,
+                Some(text) => {
+                    anyhow::ensure!(pool6.is_some(), "DNN {}: prefix delegation needs an ipv6-pool", d.dnn);
+                    let key = format!("{text} {}", d.ipv6_delegated_length);
+                    match pools6.get(&key) {
+                        Some(p) => Some(p.clone()),
+                        None => {
+                            let p = Arc::new(pool::Pool6::of_length(text, d.ipv6_delegated_length)?);
+                            pools6.insert(key, p.clone());
+                            Some(p)
+                        }
+                    }
+                }
+            };
             anyhow::ensure!(
                 pool.is_some() || pool6.is_some(),
                 "DNN {}: an IPv4 or IPv6 pool is needed",
@@ -349,6 +381,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                 s_nssai: SNssai::new(d.sst, sd),
                 pool,
                 pool6,
+                delegation,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -579,6 +612,7 @@ mod tests {
             s_nssai: slice,
             pool: Some(Arc::new(Pool::parse("10.45.0.0/16").unwrap())),
             pool6: None,
+            delegation: None,
         };
         let info = smf_info(&[
             dnn("internet", SNssai::new(1, None)),

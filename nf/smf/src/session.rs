@@ -134,6 +134,13 @@ pub struct SmContext {
     /// The usage monitoring keys' state (ADR 0017).
     #[serde(default)]
     pub monitored: std::collections::BTreeMap<String, crate::monitoring::Monitored>,
+    /// The subscription's framed routes, as text (`a.b.c.d/len`), for the
+    /// UPF's downlink PDR when it changes.
+    #[serde(default)]
+    pub framed_routes: Vec<String>,
+    /// The prefix delegated to the UE over DHCPv6 (F1b).
+    #[serde(default)]
+    pub delegated: Option<crate::dhcpv6::Delegated>,
     /// The UPF of the session, by index in [`crate::Smf::upfs`].
     pub upf: usize,
     /// The subscribed policy (Nudm_SDM), to tell what a change of the
@@ -1001,6 +1008,61 @@ fn redundant_n3(fteid: FTeid) -> Ie {
     .to_ie()
 }
 
+/// The PDI of the session's downlink (PDR 2): the UE's addresses, and the
+/// framed routes of an IP version it has an address of.
+fn downlink_pdi(dnn: &str, pdn_type: u8, (ue_ipv4, ue_ipv6): UeAddresses, framed_routes: &[ies::FramedRoute]) -> Ie {
+    let ue_ip = (ue_ipv4.is_some() || ue_ipv6.is_some()).then(|| {
+        ies::UeIp {
+            ipv4: ue_ipv4,
+            ipv6: ue_ipv6,
+            destination: true,
+        }
+        .to_ie()
+    });
+    Ie::grouped(
+        t::PDI,
+        vec![ies::source_interface(interface::CORE), ies::network_instance(dnn)]
+            .into_iter()
+            .chain(ue_ip)
+            // An Ethernet session's downlink: every frame for the MAC
+            // addresses learned from its uplink (§5.13.1).
+            .chain((pdn_type == ies::pdn_type::ETHERNET).then(ies::ethernet_pdu_session_information))
+            .chain(
+                framed_routes
+                    .iter()
+                    .filter(|r| {
+                        pdn_type != ies::pdn_type::NON_IP
+                            && if r.network.is_ipv4() {
+                                ue_ipv4.is_some()
+                            } else {
+                                ue_ipv6.is_some()
+                            }
+                    })
+                    .map(ies::FramedRoute::to_ie),
+            )
+            .collect(),
+    )
+}
+
+/// The session's framed routes changed (a prefix delegated, F1b): PDR 2's
+/// PDI again, with `framed_routes`.
+pub async fn set_framed_routes(
+    n4: &N4,
+    upf_seid: u64,
+    dnn: &str,
+    pdn_type: u8,
+    ue: UeAddresses,
+    framed_routes: &[ies::FramedRoute],
+) -> Result<(), N4Error> {
+    let update = Ie::grouped(
+        t::UPDATE_PDR,
+        vec![ies::pdr_id(2), downlink_pdi(dnn, pdn_type, ue, framed_routes)],
+    );
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
+        .await
+        .map(drop)
+}
+
 /// The CHOOSE ID of the second N3 F-TEID, which the uplink PDRs share.
 const N3_REDUNDANT_CHOOSE_ID: u8 = 3;
 
@@ -1071,30 +1133,7 @@ pub async fn establish(
         vec![
             ies::pdr_id(2),
             ies::precedence(255),
-            Ie::grouped(
-                t::PDI,
-                vec![ies::source_interface(interface::CORE), ies::network_instance(dnn)]
-                    .into_iter()
-                    .chain(ue_ip(true))
-                    // An Ethernet session's downlink: every frame for the
-                    // MAC addresses learned from its uplink (§5.13.1).
-                    .chain((pdn_type == ies::pdn_type::ETHERNET).then(ies::ethernet_pdu_session_information))
-                    .chain(
-                        rules
-                            .framed_routes
-                            .iter()
-                            .filter(|r| {
-                                pdn_type != ies::pdn_type::NON_IP
-                                    && if r.network.is_ipv4() {
-                                        ue_ipv4.is_some()
-                                    } else {
-                                        rules.ue_ipv6.is_some()
-                                    }
-                            })
-                            .map(ies::FramedRoute::to_ie),
-                    )
-                    .collect(),
-            ),
+            downlink_pdi(dnn, pdn_type, (ue_ipv4, rules.ue_ipv6), &rules.framed_routes),
             // An MA PDU session's downlink is steered by its MAR.
             match rules.multi_access {
                 Some(_) => corus_pfcp::atsss::mar_id(MAR_ID),
@@ -1228,6 +1267,32 @@ pub async fn establish(
                         }
                         .to_ie(),
                         ies::sdf_filter(ROUTER_SOLICITATIONS),
+                    ],
+                ),
+                n3_removal(),
+                ies::far_id(RS_FAR),
+            ],
+        ));
+        // DHCPv6 to the servers (prefix delegation, F1b), to the SMF too.
+        flows.push(Ie::grouped(
+            t::CREATE_PDR,
+            vec![
+                ies::pdr_id(DHCP_PDR),
+                ies::precedence(1),
+                Ie::grouped(
+                    t::PDI,
+                    vec![
+                        ies::source_interface(interface::ACCESS),
+                        ies::interface_type(ies::interface_type::N3_3GPP_ACCESS),
+                        n3.to_ie(),
+                        ies::network_instance(dnn),
+                        ies::UeIp {
+                            ipv4: None,
+                            ipv6: Some(ue6),
+                            destination: false,
+                        }
+                        .to_ie(),
+                        ies::sdf_filter(DHCPV6),
                     ],
                 ),
                 n3_removal(),
@@ -1370,6 +1435,11 @@ const CP_CHOOSE_ID: u8 = 2;
 const RS_PDR: u16 = 5;
 const RS_FAR: u32 = 5;
 const ROUTER_SOLICITATIONS: &str = "permit out 58 from ff02::2 to assigned";
+
+/// The PDR of the UE's DHCPv6 messages to the servers (prefix delegation,
+/// F1b): to the SMF, through the Router Solicitations' FAR.
+const DHCP_PDR: u16 = 8;
+const DHCPV6: &str = "permit out 17 from ff02::1:2 547 to assigned";
 
 /// The UE's addresses: IPv4, the IPv6 /64, or both.
 pub type UeAddresses = (Option<Ipv4Addr>, Option<std::net::Ipv6Addr>);

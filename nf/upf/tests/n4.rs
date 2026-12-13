@@ -676,8 +676,8 @@ async fn ipv6_qos_flows() {
     assert!(memory.flows.lock().unwrap().is_empty());
 }
 
-/// Router Solicitations (ADR 0007): the SMF's PDR for them makes an
-/// uplink flow to the CP function, and a packet the datapath hands up for
+/// Router Solicitations (ADR 0007), and DHCPv6 (F1b): the SMF's PDRs for
+/// them make uplink flows to the CP function, and a packet the datapath hands up for
 /// it goes to the SMF in the FAR's GTP-U tunnel.
 #[tokio::test]
 async fn router_solicitations_go_to_the_smf() {
@@ -702,6 +702,16 @@ async fn router_solicitations_go_to_the_smf() {
             .find(|(k, _)| k.remote == all_routers.octets())
             .expect("an uplink flow for router solicitations");
         assert_eq!((key.proto, key.port, value.route), (58, 0, ROUTE_CP));
+        // DHCPv6 to the servers (prefix delegation, F1b) too.
+        let servers: std::net::Ipv6Addr = "ff02::1:2".parse().unwrap();
+        let (dhcp, value) = ul
+            .iter()
+            .find(|(k, _)| k.remote == servers.octets())
+            .expect("an uplink flow for DHCPv6");
+        assert_eq!(
+            (dhcp.proto, dhcp.port, value.route),
+            (17, corus_upf_common::be_port(547), ROUTE_CP)
+        );
         key.session
     };
     let teid = established.upf_n3.teid;

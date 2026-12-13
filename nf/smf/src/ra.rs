@@ -36,7 +36,7 @@ pub fn router_advertisement(prefix: Ipv6Addr, mtu: u32) -> Vec<u8> {
     // MTU (§4.6.4).
     icmp.extend_from_slice(&[5, 1, 0, 0]);
     icmp.extend_from_slice(&mtu.to_be_bytes());
-    let checksum = checksum(ROUTER, ALL_NODES, &icmp);
+    let checksum = checksum(ROUTER, ALL_NODES, 58, &icmp);
     icmp[2..4].copy_from_slice(&checksum.to_be_bytes());
 
     let mut packet = Vec::with_capacity(40 + icmp.len());
@@ -49,13 +49,14 @@ pub fn router_advertisement(prefix: Ipv6Addr, mtu: u32) -> Vec<u8> {
     packet
 }
 
-/// The ICMPv6 checksum (RFC 4443 §2.3), over the pseudo-header.
-fn checksum(src: Ipv6Addr, dst: Ipv6Addr, icmp: &[u8]) -> u16 {
+/// The checksum of an ICMPv6 message (RFC 4443 §2.3) or UDP datagram over
+/// IPv6, over the pseudo-header (RFC 8200 §8.1) with `next_header`.
+pub fn checksum(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, icmp: &[u8]) -> u16 {
     let mut data = Vec::with_capacity(40 + icmp.len() + 1);
     data.extend_from_slice(&src.octets());
     data.extend_from_slice(&dst.octets());
     data.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
-    data.extend_from_slice(&[0, 0, 0, 58]);
+    data.extend_from_slice(&[0, 0, 0, next_header]);
     data.extend_from_slice(icmp);
     if data.len() % 2 == 1 {
         data.push(0);
@@ -86,6 +87,6 @@ mod tests {
         assert_eq!(&icmp[32..48], &prefix.octets());
         assert_eq!(&icmp[48..56], &[5, 1, 0, 0, 0, 0, 0x05, 0x78], "MTU 1400");
         // A correct checksum sums to zero with itself in.
-        assert_eq!(checksum(ROUTER, ALL_NODES, icmp), 0);
+        assert_eq!(checksum(ROUTER, ALL_NODES, 58, icmp), 0);
     }
 }

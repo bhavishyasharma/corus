@@ -228,8 +228,15 @@ Items that need the UPF too name the item in
   narrower), IPv6 DNS servers in the extended PCO, Router Advertisements
   over the UPF's CP-function tunnel, dual-stack N3; framed routes from the
   subscription (ADR 0011). The address events carry the prefix.
-- [ ] **F1b** IPv6 prefix delegation (TS 23.501 §5.8.2.2.4, DHCPv6) and
-  a static IPv6 prefix from the subscription.
+- [x] **F1b** IPv6 prefix delegation (TS 23.501 §5.8.2.2.4, DHCPv6) and
+  a static IPv6 prefix from the subscription (ADR 0007). The SMF is the
+  DHCPv6 server: the UE's messages come over the user plane (PDR 8 to the
+  CP function), and a prefix of the DNN's `ipv6-delegation-pool` (/56 by
+  default) is delegated per session, routed by the UPF as a framed route
+  and reported to the PCF (UE_IP_CH, `addIpv6AddrPrefixes`). The
+  subscription's `staticIpAddress` IPv6 prefix becomes the session's /64.
+  Not done: relaying to an external DHCPv6 server, and the delegated
+  prefix in the UE_IP_CH event exposure.
 - [x] **F2** Ethernet and Unstructured PDU sessions (ADR 0010, from main):
   Ethernet flows in PCC rules, MAC addresses behind the UE reported to
   the PCF (UE_MAC_CH), Unstructured sessions over an N6 tunnel; TSN

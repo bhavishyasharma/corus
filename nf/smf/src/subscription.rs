@@ -75,6 +75,9 @@ pub struct Subscription {
     pub ssc_modes: Vec<String>,
     /// Its static IPv4 address (`staticIpAddress`).
     pub static_ipv4: Option<Ipv4Addr>,
+    /// Its static IPv6 /64 (`staticIpAddress`: an `ipv6Prefix`, or the
+    /// /64 of an `ipv6Addr`), as its first address (F1b).
+    pub static_ipv6: Option<std::net::Ipv6Addr>,
     /// `3gppChargingCharacteristics`, for the CHF.
     pub charging_characteristics: Option<String>,
 }
@@ -97,6 +100,7 @@ impl Subscription {
                 .into_iter()
                 .flatten()
                 .find_map(|a| a["ipv4Addr"].as_str()?.parse().ok()),
+            static_ipv6: static_ipv6(c),
             charging_characteristics: c["3gppChargingCharacteristics"].as_str().map(str::to_string),
         }
     }
@@ -197,6 +201,24 @@ pub fn framed_routes(c: &Value) -> Vec<corus_pfcp::ies::FramedRoute> {
     v6.retain(|r| r.network.is_ipv6());
     routes.extend(v6);
     routes
+}
+
+/// A DnnConfiguration's static IPv6 /64, as its first address: an
+/// `ipv6Prefix` of /64 or shorter (its first /64), or an `ipv6Addr`'s /64.
+fn static_ipv6(c: &Value) -> Option<std::net::Ipv6Addr> {
+    let first_64 = |a: std::net::Ipv6Addr| std::net::Ipv6Addr::from(u128::from(a) & !u128::from(u64::MAX));
+    c["staticIpAddress"].as_array().into_iter().flatten().find_map(|a| {
+        if let Some(p) = a["ipv6Prefix"].as_str() {
+            let (addr, len) = p.split_once('/')?;
+            let len: u8 = len.parse().ok()?;
+            if len > 64 {
+                tracing::warn!(prefix = p, "a static IPv6 prefix longer than /64; ignored");
+                return None;
+            }
+            return addr.parse().ok().map(first_64);
+        }
+        a["ipv6Addr"].as_str()?.parse().ok().map(first_64)
+    })
 }
 
 fn snssai_json(s: &SNssai) -> Value {
@@ -322,6 +344,21 @@ mod tests {
         let text: Vec<String> = routes.iter().map(ToString::to_string).collect();
         assert_eq!(text, ["198.51.100.0/24", "2001:db8:100::/48"]);
         assert!(framed_routes(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn static_ipv6_prefixes() {
+        let of = |v: Value| static_ipv6(&json!({ "staticIpAddress": v })).map(|a| a.to_string());
+        assert_eq!(
+            of(json!([{ "ipv4Addr": "10.45.0.9" }, { "ipv6Prefix": "2001:db8:1:2::/64" }])).as_deref(),
+            Some("2001:db8:1:2::")
+        );
+        assert_eq!(
+            of(json!([{ "ipv6Addr": "2001:db8:1:3::5" }])).as_deref(),
+            Some("2001:db8:1:3::")
+        );
+        assert_eq!(of(json!([{ "ipv6Prefix": "2001:db8:1:4::/80" }])), None);
+        assert_eq!(of(json!([{ "ipv4Addr": "10.45.0.9" }])), None);
     }
 
     #[test]

@@ -105,6 +105,42 @@ prompted by a GTP-U Echo Request as for IPv4. The CI datapath test
 (lab/upf-datapath.sh) runs a session whose gNB has only an IPv6 address
 and checks the UDP checksums of what the XDP program sends it.
 
+## Prefix delegation and static prefixes (F1b)
+
+Decided 2026-12-13.
+
+- A UE may ask for a prefix for the network behind it with DHCPv6
+  (TS 23.501 §5.8.2.2.4, RFC 8415, IA_PD). The SMF is the DHCPv6 server.
+  The UE's messages to the servers' address (ff02::1:2, port 547) reach
+  it as Router Solicitations do: an uplink PDR (8) with the SDF filter
+  `permit out 17 from ff02::1:2 547 to assigned`, whose FAR is the
+  solicitations' (5), to the CP function. The UPF needs nothing new: any
+  uplink flow to the CP function is tunnelled to the SMF, from the UE's
+  link-local address too. Answers go back as Router Advertisements do,
+  from the router's link-local address.
+- Prefixes come from the DNN's `ipv6-delegation-pool`, of
+  `ipv6-delegated-length` (default /56). One per session, for as long as
+  it lasts (infinite lifetimes, as the RA's /64). It is bound at the
+  Solicit (Advertise, or Reply with Rapid Commit), given again on Request,
+  Renew and Rebind, and freed on Release or when the session ends. More
+  IA_PDs get NoPrefixAvail; IA_NA and IA_TA get NoAddrsAvail (the UE's
+  addresses come from its /64). DNS servers (`dns6`) go to a UE that asks
+  for them. The server's DUID is a DUID-UUID of the SMF's NF instance ID.
+- The UPF routes the prefix to the session as a framed route: PDR 2's PDI
+  again (Update PDR), with the subscription's framed routes and a
+  Framed-IPv6-Route for the prefix. The datapath already takes uplink
+  traffic from a framed route's addresses.
+- The PCF is told (UE_IP_CH, which the SMF always reports):
+  `addIpv6AddrPrefixes` when a prefix is delegated, `addRelIpv6AddrPrefixes`
+  when it is released.
+- A static /64 from the subscription (`staticIpAddress`: an `ipv6Prefix`
+  of /64 or shorter, or the /64 of an `ipv6Addr`) is the session's /64,
+  taken from the DNN's pool if it is one of its own, as a static IPv4
+  address is.
+- Not done: relaying to an external DHCPv6 server; the delegated prefix in
+  Nsmf_EventExposure's UE_IP_CH; and a delegated prefix (or any framed
+  route) at an uplink classifier, which takes the UE's own addresses only.
+
 ## Consequences
 
 - UERANSIM, which the Kubernetes test attaches with, has little IPv6

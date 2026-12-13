@@ -338,6 +338,9 @@ impl Smf {
                 if let (Some(a), Some(p)) = (context.ue_ipv6, dnn.pool6.as_ref()) {
                     p.claim(a);
                 }
+                if let (Some(d), Some(p)) = (&context.delegated, dnn.delegation.as_ref()) {
+                    p.claim(d.prefix);
+                }
             }
             let n4 = self.n4(context.upf);
             if !context.pfcp_released {

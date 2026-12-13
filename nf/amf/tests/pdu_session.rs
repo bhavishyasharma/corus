@@ -3395,6 +3395,22 @@ async fn session_types_ssc_modes_and_static_address() {
     let address = establishment_answer_in(&mut gnb, &mut ue, amf_id, 3, SNssai::new(1, None)).await;
     assert_eq!(address, Ok(vec![1, 10, 45, 7, 7]));
     assert_eq!(core.smf.as_ref().unwrap().session_count(), 1);
+
+    // A static IPv6 prefix too (F1b): the UPF gets it as the UE's /64.
+    change_internet(&core, |c| {
+        c["staticIpAddress"] = serde_json::json!([{ "ipv4Addr": "10.45.7.8" }, { "ipv6Prefix": "2001:db8:7:7::/64" }]);
+    })
+    .await;
+    let address = establishment_answer_to(&mut gnb, &mut ue, amf_id, establishment_request_of(4, 3)).await;
+    assert_eq!(address.map(|a| a[9..].to_vec()), Ok(vec![10, 45, 7, 8]));
+    let upf = core.upf.as_ref().unwrap();
+    let establishment = upf.received(m::SESSION_ESTABLISHMENT_REQUEST).pop().unwrap();
+    let ue_ip = establishment
+        .all(t::CREATE_PDR)
+        .find_map(|p| p.child(t::PDI)?.child(t::UE_IP_ADDRESS).cloned())
+        .and_then(|u| corus_pfcp::ies::UeIp::from_ie(&u).ok())
+        .unwrap();
+    assert_eq!(ue_ip.ipv6, Some("2001:db8:7:7::".parse().unwrap()));
 }
 
 /// Several UPFs (TS 23.501 §6.3.3): a session goes to a UPF that serves
@@ -4741,9 +4757,7 @@ async fn ipv6_sessions() {
     assert!(v6 >= 4, "uplink and downlink PDRs of both sessions: {v6}");
     // With the user plane up, the SMF sends the UE a Router Advertisement
     // with its /64, through the UPF's PDR for packets from the CP function.
-    let upf_gtpu = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, corus_gtpu::PORT))
-        .await
-        .unwrap();
+    let (_port, upf_gtpu) = upf_gtpu().await;
     gnb.send(setup_response(amf_id, 2)).await;
     let mut buf = [0u8; 2048];
     let (n, _) = tokio::time::timeout(Duration::from_secs(5), upf_gtpu.recv_from(&mut buf))
@@ -4808,6 +4822,141 @@ async fn ipv6_sessions() {
         .unwrap();
     let pdu = corus_gtpu::parse_g_pdu(&buf[..n]).unwrap();
     assert_eq!((pdu.teid, pdu.payload[40]), (UPF_CP_TEID, 134));
+}
+
+/// The UPF's GTP-U port, where the SMF sends what goes to UEs: tests that
+/// take it take it in turn.
+static UPF_GTPU: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn upf_gtpu() -> (tokio::sync::MutexGuard<'static, ()>, tokio::net::UdpSocket) {
+    let turn = UPF_GTPU.lock().await;
+    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, corus_gtpu::PORT))
+        .await
+        .unwrap();
+    (turn, socket)
+}
+
+/// IPv6 prefix delegation (F1b): the UE's DHCPv6 messages go to the SMF
+/// (PDR 8, through the Router Solicitations' FAR). Asked, the SMF
+/// delegates a /56 of the DNN's delegation pool, routes it to the session
+/// at the UPF (a Framed-IPv6-Route on PDR 2) and tells the PCF
+/// (UE_IP_CH); a Request gets the same prefix; given back, the route goes.
+#[tokio::test]
+async fn ipv6_prefix_delegation() {
+    use corus_smf::dhcpv6::{self, message};
+    use serde_json::json;
+    let pcf = FakePcf::start(json!({})).await;
+    let root = pcf.root.clone();
+    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        c.pcf_api_root = Some(root);
+        c.dnns[0].ipv6_delegation_pool = Some("fd00:46::/48".into());
+        c.dnns[0].dns6 = vec!["fd00::53".parse().unwrap()];
+    }))
+    .await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(
+        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+        &establishment_request_of(1, 2),
+    );
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let _setup = gnb.recv().await;
+    let (_port, upf_gtpu) = upf_gtpu().await;
+    gnb.send(setup_response(amf_id, 1)).await;
+    let mut buf = [0u8; 2048];
+    let mut from_smf = async || {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), upf_gtpu.recv_from(&mut buf))
+            .await
+            .expect("a packet for the UE")
+            .unwrap();
+        corus_gtpu::parse_g_pdu(&buf[..n]).unwrap().payload.to_vec()
+    };
+    assert_eq!(from_smf().await[40], 134, "the router advertisement first");
+
+    // PDR 8: the UE's DHCPv6 messages, to the SMF through FAR 5.
+    let establishment = upf.received(m::SESSION_ESTABLISHMENT_REQUEST).pop().unwrap();
+    let pdr = establishment
+        .all(t::CREATE_PDR)
+        .find(|p| p.child(t::PDR_ID) == Some(&corus_pfcp::ies::pdr_id(8)))
+        .expect("PDR 8");
+    let filter = pdr.child(t::PDI).and_then(|p| p.child(t::SDF_FILTER)).unwrap();
+    assert_eq!(
+        corus_pfcp::ies::read_sdf_filter(filter).unwrap().as_deref(),
+        Some("permit out 17 from ff02::1:2 547 to assigned")
+    );
+    assert_eq!(pdr.child(t::FAR_ID), Some(&corus_pfcp::ies::far_id(5)));
+    let far = establishment
+        .all(t::CREATE_FAR)
+        .find(|f| f.child(t::FAR_ID) == Some(&corus_pfcp::ies::far_id(5)))
+        .unwrap();
+    let smf_teid = OuterHeaderCreation::from_ie(
+        far.child(t::FORWARDING_PARAMETERS)
+            .and_then(|p| p.child(t::OUTER_HEADER_CREATION))
+            .unwrap(),
+    )
+    .unwrap()
+    .teid;
+    let to_smf = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client: std::net::Ipv6Addr = "fe80::2".parse().unwrap();
+    let send = async |kind: u8, options: &[(u16, Vec<u8>)]| {
+        let packet = dhcpv6::client_packet(client, kind, options);
+        to_smf
+            .send_to(
+                &corus_gtpu::uplink_g_pdu(smf_teid, 1, &packet),
+                smf.gtpu_address().unwrap(),
+            )
+            .await
+            .unwrap();
+    };
+    let routes = || -> Vec<String> {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .flat_map(|r| r.all(t::UPDATE_PDR).cloned().collect::<Vec<_>>())
+            .filter(|p| p.child(t::PDR_ID) == Some(&corus_pfcp::ies::pdr_id(2)))
+            .map(|p| {
+                let pdi = p.child(t::PDI).unwrap();
+                pdi.all(t::FRAMED_IPV6_ROUTE)
+                    .map(|r| corus_pfcp::ies::FramedRoute::from_ie(r).unwrap().to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect()
+    };
+
+    // Solicit: a /56 advertised, routed to the session, told the PCF.
+    let ue_duid = dhcpv6::client_id_option(&[0, 3, 0, 1, 2, 0, 0, 0, 0, 1]);
+    send(message::SOLICIT, &[ue_duid.clone(), dhcpv6::ia_pd_option(1)]).await;
+    let (kind, prefixes, _) = dhcpv6::delegated_in(&from_smf().await);
+    assert_eq!(kind, message::ADVERTISE);
+    let expected: std::net::Ipv6Addr = "fd00:46:0:100::".parse().unwrap();
+    assert_eq!(prefixes, [(expected, 56)]);
+    assert_eq!(routes(), ["fd00:46:0:100::/56"]);
+    let update = pcf
+        .update_where(|u| u["repPolicyCtrlReqTriggers"][0] == "UE_IP_CH")
+        .await;
+    assert_eq!(update["addIpv6AddrPrefixes"], "fd00:46:0:100::/56");
+
+    // Request (to this server): the same prefix, nothing more at the UPF.
+    let server = dhcpv6::server_duid(&smf.nf_instance_id);
+    let named = [
+        ue_duid.clone(),
+        dhcpv6::server_id_option(&server),
+        dhcpv6::ia_pd_option(1),
+    ];
+    send(message::REQUEST, &named).await;
+    let (kind, prefixes, _) = dhcpv6::delegated_in(&from_smf().await);
+    assert_eq!((kind, prefixes), (message::REPLY, vec![(expected, 56)]));
+    assert_eq!(routes().len(), 1);
+
+    // Release: the route goes, and the PCF hears.
+    send(message::RELEASE, &named).await;
+    assert_eq!(dhcpv6::delegated_in(&from_smf().await).0, message::REPLY);
+    assert_eq!(routes().last().map(String::as_str), Some(""));
+    let update = pcf.update_where(|u| u.get("addRelIpv6AddrPrefixes").is_some()).await;
+    assert_eq!(update["addRelIpv6AddrPrefixes"], "fd00:46:0:100::/56");
 }
 
 /// Local breakout at an uplink classifier (ADR 0016): the PCF routes the
