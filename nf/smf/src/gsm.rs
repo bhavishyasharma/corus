@@ -16,6 +16,7 @@ pub mod cause {
     pub const REGULAR_DEACTIVATION: u8 = 36;
     pub const NETWORK_FAILURE: u8 = 38;
     pub const OUT_OF_LADN_SERVICE_AREA: u8 = 46;
+    pub const USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED: u8 = 29;
     pub const REACTIVATION_REQUESTED: u8 = 39;
     pub const PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED: u8 = 50;
     pub const PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED: u8 = 51;
@@ -201,6 +202,8 @@ pub struct Accept<'a> {
     pub qos: &'a crate::qos::SessionQos,
     /// A 5GSM cause for the UE, as #50 for an IPv4v6 request.
     pub cause: Option<u8>,
+    /// The DN-AAA's EAP-Success, after secondary authentication.
+    pub eap: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Accept<'_> {
@@ -248,6 +251,9 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
         m.ies.set(ALWAYS_ON_INDICATION, vec![0]).expect("defined");
     }
     m.ies.set(iei::DNN, dnn_labels(a.dnn)).expect("defined");
+    if let Some(eap) = a.eap {
+        m.ies.set(iei::EAP_MESSAGE, eap).expect("defined");
+    }
     m.encode().expect("encodes")
 }
 
@@ -292,6 +298,24 @@ pub fn modification_command(
 
 pub fn establishment_reject(pdu_session_id: u8, pti: u8, cause: u8) -> Vec<u8> {
     GsmMessage::new(pdu_session_id, pti, GsmBody::EstablishmentReject { cause })
+        .encode()
+        .expect("encodes")
+}
+
+/// PDU SESSION ESTABLISHMENT REJECT with the DN-AAA's EAP-Failure, after
+/// secondary authentication.
+pub fn establishment_reject_with_eap(pdu_session_id: u8, pti: u8, cause: u8, eap: Option<Vec<u8>>) -> Vec<u8> {
+    let mut m = GsmMessage::new(pdu_session_id, pti, GsmBody::EstablishmentReject { cause });
+    if let Some(eap) = eap {
+        m.ies.set(iei::EAP_MESSAGE, eap).expect("defined");
+    }
+    m.encode().expect("encodes")
+}
+
+/// PDU SESSION AUTHENTICATION COMMAND: an EAP message from the DN-AAA
+/// (TS 24.501 §8.3.4), with no PTI (network initiated).
+pub fn authentication_command(pdu_session_id: u8, eap: Vec<u8>) -> Vec<u8> {
+    GsmMessage::new(pdu_session_id, 0, GsmBody::AuthenticationCommand { eap })
         .encode()
         .expect("encodes")
 }
@@ -353,6 +377,7 @@ mod tests {
             always_on_requested: true,
             qos: &Default::default(),
             cause: None,
+            eap: None,
         });
         let m = GsmMessage::decode(&octets).unwrap();
         let GsmBody::EstablishmentAccept {

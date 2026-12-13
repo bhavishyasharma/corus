@@ -245,8 +245,19 @@ Items that need the UPF too name the item in
   and does not subscribe to the subscription data; the emergency DNN
   serves no other session (#27). Emergency registration at the AMF, and
   the AMF choosing an SMF by Emergency Configuration Data, are not done.
-- [ ] **F10** Secondary authentication with a DN-AAA (PDU SESSION
-  AUTHENTICATION, TS 23.502 §4.3.2.3).
+- [x] **F10** Secondary authentication with a DN-AAA (TS 23.502 §4.3.2.3,
+  TS 29.561 over RADIUS): for a DNN with a `dn-aaa`, the AMF's create is
+  answered at once and, before the session is set up, EAP is relayed
+  between the UE (PDU SESSION AUTHENTICATION COMMAND and COMPLETE) and the
+  DN-AAA (Access-Request, Challenge, Accept, Reject, with
+  Message-Authenticator and State). On Access-Accept the session is set
+  up, with the EAP-Success in the accept and the DN-AAA's
+  Framed-IP-Address as the UE's; on Access-Reject (or no answer) it is
+  rejected (#29, #38) with the EAP-Failure and released at the AMF.
+- [ ] **F10b** The rest of secondary authentication: T3590 (the command
+  sent again), the SM PDU DN request container as the identity,
+  re-authentication and the DN-AAA's own release of the session
+  (PDU SESSION AUTHENTICATION RESULT), RADIUS accounting, and Diameter.
 - [ ] **F11** EPS interworking (SMF+PGW-C) and I-SMF.
 - [ ] **F12** MA PDU sessions (ATSSS) and redundant PDU sessions (UPF F11).
 - [x] **F13** SM contexts kept in the UDSF (a Record per context in the

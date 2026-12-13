@@ -32,6 +32,7 @@ ctr = "0.9"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 hmac = "0.12"
+md-5 = "0.10"
 futures = "0.3"
 getrandom = "0.3"
 http = "1"

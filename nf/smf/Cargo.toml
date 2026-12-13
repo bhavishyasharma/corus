@@ -29,6 +29,8 @@ corus-sbi-models.workspace = true
 corus-types = { path = "../../crates/types" }
 getrandom.workspace = true
 hex.workspace = true
+hmac.workspace = true
+md-5.workspace = true
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true

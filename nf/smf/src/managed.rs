@@ -44,6 +44,9 @@ pub struct DnnSettings {
     /// Whether the DNN is the emergency DNN.
     #[serde(default)]
     pub emergency: bool,
+    /// The DN-AAA for secondary authentication.
+    #[serde(default)]
+    pub dn_aaa: Option<crate::config::DnAaaConfig>,
     /// User plane security when the subscription does not say.
     pub up_integrity: Option<crate::security::Protection>,
     pub up_confidentiality: Option<crate::security::Protection>,
@@ -149,6 +152,7 @@ impl Function for Smf {
                     local_subscription: s.local_subscription,
                     ladn: s.ladn,
                     emergency: s.emergency,
+                    dn_aaa: s.dn_aaa.clone(),
                     up_integrity: s.up_integrity.unwrap_or(DnnConfig::default().up_integrity),
                     up_confidentiality: s.up_confidentiality.unwrap_or(DnnConfig::default().up_confidentiality),
                 });

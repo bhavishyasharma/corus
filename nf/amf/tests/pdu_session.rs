@@ -3828,3 +3828,181 @@ async fn ue_requested_qos_from_the_pcf() {
     let rules = command.ies.get(gsm::iei::AUTHORIZED_QOS_RULES).unwrap();
     assert_eq!((rules[0], rules[3] >> 5), (rule_id, 0b010), "the rule deleted");
 }
+
+/// A DN-AAA over RADIUS: it asks the UE one challenge after its identity,
+/// and accepts the answer `expected` (with EAP-Success and a Framed-IP
+/// Address), or rejects anything else (EAP-Failure). It records each
+/// request's User-Name and State.
+async fn fake_dn_aaa(
+    secret: &'static [u8],
+    expected: Vec<u8>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, Option<Vec<u8>>)>>>,
+) {
+    use corus_smf::radius::{Packet, attr};
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+            let request = Packet::decode(&buf[..n]).unwrap();
+            let eap = request.joined(attr::EAP_MESSAGE).unwrap();
+            log.lock().unwrap().push((
+                request.joined(attr::USER_NAME).unwrap_or_default(),
+                request.joined(attr::STATE),
+            ));
+            let (code, attributes) = if eap.get(4) == Some(&1) {
+                // The identity: a challenge (EAP-MD5, type 4).
+                (
+                    11,
+                    vec![
+                        (attr::EAP_MESSAGE, vec![1, 2, 0, 7, 4, 1, 0x42]),
+                        (attr::STATE, b"s1".to_vec()),
+                    ],
+                )
+            } else if eap == expected {
+                (
+                    2,
+                    vec![
+                        (attr::EAP_MESSAGE, vec![3, 2, 0, 4]),
+                        (attr::FRAMED_IP_ADDRESS, vec![10, 45, 0, 99]),
+                    ],
+                )
+            } else {
+                (3, vec![(attr::EAP_MESSAGE, vec![4, 2, 0, 4])])
+            };
+            let answer = Packet {
+                code,
+                id: request.id,
+                authenticator: [0; 16],
+                attributes,
+            }
+            .answer(request.authenticator, secret);
+            socket.send_to(&answer, from).await.unwrap();
+        }
+    });
+    (addr, seen)
+}
+
+/// Core with the DNN `internet` authenticated by the DN-AAA at `server`.
+async fn core_with_dn_aaa(server: std::net::SocketAddr) -> Core {
+    Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        c.dnns[0].dn_aaa = Some(corus_smf::config::DnAaaConfig {
+            server,
+            secret: "radius-secret".into(),
+            timeout_ms: 500,
+        });
+    }))
+    .await
+}
+
+/// The PDU SESSION AUTHENTICATION COMMAND's EAP message, from a DL NAS
+/// TRANSPORT.
+async fn authentication_command(gnb: &mut Gnb, ue: &mut Ue) -> Vec<u8> {
+    let m = gsm_in(ue, &gnb.downlink().await.nas);
+    assert_eq!(m.pti, 0, "network initiated");
+    match m.body {
+        GsmBody::AuthenticationCommand { eap } => eap,
+        other => panic!("expected a PDU session authentication command, got {other:?}"),
+    }
+}
+
+async fn authentication_complete(gnb: &Gnb, ue: &mut Ue, amf_id: u64, eap: Vec<u8>) {
+    gsm_up(
+        gnb,
+        ue,
+        amf_id,
+        GsmMessage::new(1, 0, GsmBody::AuthenticationComplete { eap }),
+    )
+    .await;
+}
+
+/// Secondary authentication (TS 23.502 §4.3.2.3): the SMF asks the UE for
+/// its EAP identity, relays the DN-AAA's challenge and the UE's answer, and
+/// on Access-Accept sets the session up, with the EAP-Success in the
+/// accept and the DN-AAA's address for the UE.
+#[tokio::test]
+async fn secondary_authentication_accepted() {
+    let answer = vec![2, 2, 0, 7, 4, 1, 0x99];
+    let (server, seen) = fake_dn_aaa(b"radius-secret", answer.clone()).await;
+    let core = core_with_dn_aaa(server).await;
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+
+    assert_eq!(
+        authentication_command(&mut gnb, &mut ue).await,
+        [1, 1, 0, 5, 1],
+        "EAP-Request/Identity"
+    );
+    assert_eq!(smf.session_count(), 0, "not set up before it is authenticated");
+    authentication_complete(&gnb, &mut ue, amf_id, b"\x02\x01\x00\x09\x01user".to_vec()).await;
+    assert_eq!(
+        authentication_command(&mut gnb, &mut ue).await,
+        [1, 2, 0, 7, 4, 1, 0x42]
+    );
+    authentication_complete(&gnb, &mut ue, amf_id, answer).await;
+
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    let accept = gsm_in(&mut ue, &items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+    assert!(matches!(accept.body, GsmBody::EstablishmentAccept { .. }));
+    assert_eq!(accept.pti, 1);
+    assert_eq!(
+        accept.ies.get(gsm::iei::EAP_MESSAGE).unwrap(),
+        [3, 2, 0, 4],
+        "EAP-Success"
+    );
+    assert_eq!(accept.ies.get(gsm::iei::PDU_ADDRESS).unwrap(), [1, 10, 45, 0, 99]);
+    assert_eq!(smf.session_count(), 1);
+    assert_eq!(smf.authenticating_count(), 0);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], (b"user".to_vec(), None));
+    assert_eq!(seen[1], (b"user".to_vec(), Some(b"s1".to_vec())), "the State sent back");
+}
+
+/// The DN-AAA rejects the UE: PDU SESSION ESTABLISHMENT REJECT #29 with
+/// the EAP-Failure, and no session.
+#[tokio::test]
+async fn secondary_authentication_rejected() {
+    let (server, _) = fake_dn_aaa(b"radius-secret", vec![2, 2, 0, 7, 4, 1, 0x99]).await;
+    let core = core_with_dn_aaa(server).await;
+    let smf = core.smf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    authentication_command(&mut gnb, &mut ue).await;
+    authentication_complete(&gnb, &mut ue, amf_id, b"\x02\x01\x00\x09\x01user".to_vec()).await;
+    authentication_command(&mut gnb, &mut ue).await;
+    authentication_complete(&gnb, &mut ue, amf_id, vec![2, 2, 0, 7, 4, 1, 0x00]).await;
+
+    let reject = gsm_in(&mut ue, &gnb.downlink().await.nas);
+    assert_eq!(reject.body, GsmBody::EstablishmentReject { cause: 29 });
+    assert_eq!(reject.pti, 1);
+    assert_eq!(
+        reject.ies.get(gsm::iei::EAP_MESSAGE).unwrap(),
+        [4, 2, 0, 4],
+        "EAP-Failure"
+    );
+    assert_eq!(smf.session_count(), 0);
+    assert_eq!(smf.authenticating_count(), 0);
+}

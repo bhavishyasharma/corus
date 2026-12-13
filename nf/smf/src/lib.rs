@@ -22,6 +22,8 @@ pub mod pdu_session;
 pub mod policy;
 pub mod pool;
 pub mod qos;
+pub mod radius;
+pub mod secondary;
 pub mod security;
 pub mod session;
 pub mod subscription;
@@ -86,6 +88,9 @@ pub struct Smf {
     /// This SMF's NF instance ID.
     pub nf_instance_id: uuid::Uuid,
     contexts: Mutex<HashMap<String, SmContext>>,
+    /// Sessions being authenticated by their DN-AAA, by SM context
+    /// reference ([`secondary`]).
+    authenticating: Mutex<HashMap<String, secondary::Authenticating>>,
     next_seid: AtomicU64,
     /// Identifies each network command sent to a UE.
     next_command: AtomicU64,
@@ -321,6 +326,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         nrf,
         nf_instance_id,
         contexts: Mutex::default(),
+        authenticating: Mutex::default(),
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
         next_command: AtomicU64::new(1),
         next_charging_id: std::sync::atomic::AtomicU32::new(u32::from_be_bytes(seid) | 1),

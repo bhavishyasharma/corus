@@ -100,7 +100,6 @@ async fn create(
         data.supi.as_ref().map(|s| s.to_string()).ok_or_else(|| {
             SbiError::new(Cause::MandatoryIeMissing, "no SUPI").with_invalid_param("/supi", "missing")
         })?;
-    let amf_instance_id = data.serving_nf_id.to_string();
     let dnn_name = data.dnn.as_ref().map(|d| d.to_string());
 
     // An existing SM context for the SUPI and PDU session ID is stale (the
@@ -245,6 +244,120 @@ async fn create(
             "SUBSCRIPTION_DENIED",
         ));
     };
+    let e = Establishing {
+        reference: uuid::Uuid::new_v4().to_string(),
+        api_root: api_root(&headers, &uri),
+        data,
+        request,
+        supi,
+        psi,
+        pti,
+        dnn: dnn.config.dnn.clone(),
+        s_nssai,
+        subscription,
+        up_security,
+        type_cause,
+        emergency,
+        eap: None,
+        framed_ip: None,
+    };
+    let answer = created(&e);
+    // Secondary authentication by the DN-AAA first (TS 23.502 §4.3.2.3):
+    // the AMF is answered now, and the session set up once the UE is
+    // authenticated.
+    if let Some(aaa) = dnn.config.dn_aaa.clone() {
+        smf.authenticate(e, &aaa);
+        return Ok(answer);
+    }
+    match establish(&smf, e).await {
+        Ok(()) => Ok(answer),
+        Err((gsm_cause, sbi_cause)) => Ok(create_error(psi, pti, gsm_cause, sbi_cause)),
+    }
+}
+
+/// Where N1N2 messages for a PDU session go: the UE, its session, and the
+/// AMF serving it.
+#[derive(Debug, Clone)]
+pub(crate) struct UeSession {
+    pub supi: String,
+    pub psi: u8,
+    pub amf_instance_id: String,
+    pub s_nssai: SNssai,
+}
+
+impl From<&SmContext> for UeSession {
+    fn from(c: &SmContext) -> Self {
+        UeSession {
+            supi: c.supi.clone(),
+            psi: c.pdu_session_id,
+            amf_instance_id: c.amf_instance_id.clone(),
+            s_nssai: c.s_nssai,
+        }
+    }
+}
+
+/// The UE's request, checked: what setting the session up needs.
+#[derive(Debug)]
+pub(crate) struct Establishing {
+    pub reference: String,
+    /// This SMF's API root, as the AMF reached it.
+    pub api_root: String,
+    pub data: SmContextCreateData,
+    pub request: GsmMessage,
+    pub supi: String,
+    pub psi: u8,
+    pub pti: u8,
+    pub dnn: String,
+    pub s_nssai: SNssai,
+    pub subscription: Option<crate::subscription::Subscription>,
+    pub up_security: crate::security::UpSecurity,
+    pub type_cause: Option<u8>,
+    pub emergency: bool,
+    /// The DN-AAA's EAP-Success, for the accept.
+    pub eap: Option<Vec<u8>>,
+    /// The address the DN-AAA gave the UE.
+    pub framed_ip: Option<std::net::Ipv4Addr>,
+}
+
+/// The 201 for a new SM context.
+fn created(e: &Establishing) -> Response {
+    let location = format!("{}{BASE_PATH}/sm-contexts/{}", e.api_root, e.reference);
+    let body = json!({ "pduSessionId": e.psi, "sNssai": snssai_json(&e.s_nssai), "upCnxState": "ACTIVATING" });
+    (
+        StatusCode::CREATED,
+        [(header::LOCATION, location)],
+        Multipart::new(body, vec![]),
+    )
+        .into_response()
+}
+
+/// Set the session up (TS 23.502 §4.3.2.2.1 steps 7 to 11): the UPF, the
+/// UE's address, the PCF, the CHF and the PFCP session; then the accept to
+/// the UE and the setup request to the gNB. Or the 5GSM and SBI causes to
+/// reject it with.
+pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8, &'static str)> {
+    let Establishing {
+        reference,
+        api_root: root,
+        data,
+        request,
+        supi,
+        psi,
+        pti,
+        dnn: dnn_name,
+        s_nssai,
+        subscription,
+        up_security,
+        type_cause,
+        emergency,
+        eap,
+        framed_ip,
+    } = e;
+    let Some(dnn) = smf.dnn(&dnn_name, &s_nssai) else {
+        return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
+    };
+    let amf_instance_id = data.serving_nf_id.to_string();
+    let subscribed = subscription.as_ref().map(|s| s.policy);
     // The UPF (step 8): by DNN, slice and the UE's tracking area, then
     // load.
     let tac = serde_json::to_value(&data.ue_location)
@@ -254,37 +367,28 @@ async fn create(
         smf.sessions_on(i)
     }) else {
         tracing::warn!(%supi, dnn = %dnn.config.dnn, ?tac, "no UPF for the session");
-        return Ok(create_error(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
+        return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
     };
     // The UE's address (step 8), which the PCF learns too: the static one
     // of its subscription, or one from the pool (the UPF's own, if it has
     // one for the DNN).
     let pool = smf.pool(upf, dnn);
-    let address = match subscription.as_ref().and_then(|s| s.static_ipv4) {
+    let address = match framed_ip.or_else(|| subscription.as_ref().and_then(|s| s.static_ipv4)) {
         Some(addr) => pool.claim(addr).then_some(addr),
         None => pool.allocate(),
     };
     let Some(ue_ipv4) = address else {
         tracing::warn!(%supi, dnn = %dnn.config.dnn, "no address for the UE");
-        return Ok(create_error(
-            psi,
-            pti,
-            cause::INSUFFICIENT_RESOURCES,
-            "INSUFFICIENT_RESOURCES",
-        ));
+        return Err((cause::INSUFFICIENT_RESOURCES, "INSUFFICIENT_RESOURCES"));
     };
     // The PCF authorises the session's policy, if there is one (step 7).
-    let reference = uuid::Uuid::new_v4().to_string();
     let session_info = crate::policy::SessionInfo {
         supi: &supi,
         pdu_session_id: psi,
         dnn: &dnn.config.dnn,
         slice: s_nssai,
         ue_ipv4,
-        notification_uri: format!(
-            "{}/nsmf-callback/v1/sm-policy-notify/{reference}",
-            api_root(&headers, &uri)
-        ),
+        notification_uri: format!("{}/nsmf-callback/v1/sm-policy-notify/{reference}", root.clone()),
     };
     let mut qos = SessionQos::default();
     let mut control = crate::policy::PolicyControl::default();
@@ -343,10 +447,7 @@ async fn create(
     };
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut granted = None;
-    let notify_uri = format!(
-        "{}/nsmf-callback/v1/charging-notify/{reference}",
-        api_root(&headers, &uri)
-    );
+    let notify_uri = format!("{}/nsmf-callback/v1/charging-notify/{reference}", root.clone());
     let refused = match smf.open_charging(&context, &notify_uri).await {
         crate::charging::Opened::NotCharged => false,
         crate::charging::Opened::Refused => true,
@@ -376,12 +477,7 @@ async fn create(
         if let Some(uri) = &context.sm_policy {
             smf.delete_sm_policy(uri).await;
         }
-        return Ok(create_error(
-            psi,
-            pti,
-            cause::INSUFFICIENT_RESOURCES,
-            "INSUFFICIENT_RESOURCES",
-        ));
+        return Err((cause::INSUFFICIENT_RESOURCES, "INSUFFICIENT_RESOURCES"));
     }
     let established = match session::establish(
         smf.n4(upf),
@@ -408,7 +504,7 @@ async fn create(
             if let Some(charging) = &context.charging {
                 smf.close_charging(&context, charging, &Default::default()).await;
             }
-            return Ok(create_error(psi, pti, cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
+            return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
         }
     };
     context.upf_seid = established.upf_seid;
@@ -422,12 +518,12 @@ async fn create(
     tracing::info!(%supi, psi, ue = %ue_ipv4, upf_teid = established.upf_n3.1, "PDU session created");
     // At the UDM (step 4); not for a UE whose SUPI is not authenticated.
     if data.unauthenticated_supi != Some(true) {
-        let (smf, reference, root) = (smf.clone(), reference.clone(), api_root(&headers, &uri));
+        let (smf, reference, root) = (smf.clone(), reference.clone(), root.clone());
         let plmn = json!({ "mcc": data.serving_network.mcc, "mnc": data.serving_network.mnc });
         tokio::spawn(async move { smf.join_udm(&reference, &root, plmn).await });
     }
     if dnn.config.ladn {
-        let (smf, reference, root) = (smf.clone(), reference.clone(), api_root(&headers, &uri));
+        let (smf, reference, root) = (smf.clone(), reference.clone(), root.clone());
         tokio::spawn(async move { smf.watch_ladn(&reference, &root).await });
     }
     // Revalidation and conditions; PCC rules that could not be enforced
@@ -464,6 +560,7 @@ async fn create(
         always_on_requested: gsm::always_on_requested(&request),
         qos: &context.qos,
         cause: type_cause,
+        eap,
     });
     let n2 = context.setup_transfer();
     let smf2 = smf.clone();
@@ -476,14 +573,7 @@ async fn create(
         }
     });
 
-    let location = format!("{}{BASE_PATH}/sm-contexts/{reference}", api_root(&headers, &uri));
-    let body = json!({ "pduSessionId": psi, "sNssai": snssai_json(&s_nssai), "upCnxState": "ACTIVATING" });
-    Ok((
-        StatusCode::CREATED,
-        [(header::LOCATION, location)],
-        Multipart::new(body, vec![]),
-    )
-        .into_response())
+    Ok(())
 }
 
 /// A Nudm_SDM `ModificationNotification`: the session's subscription data
@@ -540,6 +630,16 @@ async fn update(
     Path(reference): Path<String>,
     Multipart { json: data, parts }: Multipart<SmContextUpdateData>,
 ) -> Result<Response, SbiError> {
+    // A session still being authenticated by the DN-AAA.
+    if smf.authenticating(&reference) {
+        let n1 = data
+            .n1_sm_msg
+            .as_ref()
+            .and_then(|r| parts.iter().find(|p| p.content_id == r.content_id))
+            .map(|p| p.body.clone());
+        smf.authentication_update(&reference, n1.as_deref());
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let mut context = smf.context(&reference)?;
     // Another AMF serves the UE now (TS 29.502 §5.2.2.3.1, as after an AMF
     // change): N1N2 transfers and status notifications go to it.
@@ -1295,7 +1395,10 @@ impl Smf {
                     false
                 } else {
                     tracing::info!(%supi, psi, sent, release, "no answer from the UE; the command is sent again");
-                    match smf.n1n2_transfer_with(&c, Some(p.n1.clone()), None, true).await {
+                    match smf
+                        .n1n2_transfer_with(&(&c).into(), Some(p.n1.clone()), None, true)
+                        .await
+                    {
                         Ok(cause) => cause != "N1_MSG_NOT_TRANSFERRED",
                         Err(e) => {
                             tracing::warn!(%supi, error = %e, "N1N2 transfer failed");
@@ -1637,6 +1740,9 @@ impl Smf {
 /// `POST /sm-contexts/{ref}/release` (TS 29.502 §5.2.2.4): the AMF releases
 /// the session, as when the UE deregisters.
 async fn release(State(smf): State<Arc<Smf>>, Path(reference): Path<String>) -> Result<StatusCode, SbiError> {
+    if smf.authentication_released(&reference) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let context = smf.context(&reference)?;
     tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session released by the AMF");
     smf.remove(&reference, false).await;
@@ -1972,7 +2078,10 @@ impl Smf {
             .map(|_| (info_type::PDU_RES_REL_CMD, n2::release_command_transfer()));
         let skip_ind = n2.is_none();
         let id = self.expect_answer(reference, PendingKind::Release, command.clone());
-        match self.n1n2_transfer_with(&context, Some(command), n2, skip_ind).await {
+        match self
+            .n1n2_transfer_with(&(&context).into(), Some(command), n2, skip_ind)
+            .await
+        {
             Ok(cause) if cause == "N1_MSG_NOT_TRANSFERRED" => {
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "UE in CM-IDLE; PDU session released here");
                 self.remove(reference, true).await;
@@ -1992,7 +2101,17 @@ impl Smf {
         n1: Option<Vec<u8>>,
         n2: Option<(&str, Vec<u8>)>,
     ) -> anyhow::Result<Value> {
-        self.n1n2_transfer_with(context, n1, n2, false).await
+        self.n1n2_transfer_with(&context.into(), n1, n2, false).await
+    }
+
+    /// [`Smf::n1n2_transfer`] for a session that has no SM context yet.
+    pub(crate) async fn n1n2_to(
+        &self,
+        to: &UeSession,
+        n1: Option<Vec<u8>>,
+        n2: Option<(&str, Vec<u8>)>,
+    ) -> anyhow::Result<Value> {
+        self.n1n2_transfer_with(to, n1, n2, false).await
     }
 
     /// [`Smf::n1n2_transfer`], with the skip indicator if `skip_ind`: the
@@ -2000,13 +2119,13 @@ impl Smf {
     /// `N1_MSG_NOT_TRANSFERRED`.
     async fn n1n2_transfer_with(
         &self,
-        context: &SmContext,
+        context: &UeSession,
         n1: Option<Vec<u8>>,
         n2: Option<(&str, Vec<u8>)>,
         skip_ind: bool,
     ) -> anyhow::Result<Value> {
         let amf = self.amf_api_root(&context.amf_instance_id, "namf-comm").await?;
-        let mut body = json!({ "pduSessionId": context.pdu_session_id });
+        let mut body = json!({ "pduSessionId": context.psi });
         if skip_ind {
             body["skipInd"] = json!(true);
         }
@@ -2019,7 +2138,7 @@ impl Smf {
             body["n2InfoContainer"] = json!({
                 "n2InformationClass": "SM",
                 "smInfo": {
-                    "pduSessionId": context.pdu_session_id,
+                    "pduSessionId": context.psi,
                     "n2InfoContent": { "ngapIeType": kind, "ngapData": { "contentId": "n2" } },
                     "sNssai": snssai_json(&context.s_nssai),
                 },

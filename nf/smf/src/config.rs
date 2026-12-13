@@ -186,10 +186,33 @@ pub struct DnnConfig {
     /// Whether the DNN is the emergency DNN, for emergency sessions only
     /// (TS 23.501 §5.16.4).
     pub emergency: bool,
+    /// Secondary authentication by this DN-AAA (TS 23.502 §4.3.2.3): the
+    /// UE's EAP exchange relayed to it over RADIUS before the session is
+    /// set up.
+    pub dn_aaa: Option<DnAaaConfig>,
     /// User plane integrity protection and ciphering (TS 33.501 §6.6.1),
     /// when the subscription does not say.
     pub up_integrity: crate::security::Protection,
     pub up_confidentiality: crate::security::Protection,
+}
+
+/// A DN-AAA server, reached over RADIUS (TS 29.561).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct DnAaaConfig {
+    /// Its address and RADIUS authentication port.
+    pub server: std::net::SocketAddr,
+    /// The RADIUS shared secret.
+    pub secret: String,
+    /// How long to wait for an answer before sending again (three tries).
+    #[serde(default = "DnAaaConfig::default_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl DnAaaConfig {
+    fn default_timeout_ms() -> u64 {
+        3000
+    }
 }
 
 impl Default for DnnConfig {
@@ -207,6 +230,7 @@ impl Default for DnnConfig {
             local_subscription: false,
             ladn: false,
             emergency: false,
+            dn_aaa: None,
             up_integrity: crate::security::Protection::NotNeeded,
             up_confidentiality: crate::security::Protection::Preferred,
         }

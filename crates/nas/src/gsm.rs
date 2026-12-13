@@ -10,6 +10,9 @@ pub mod message_type {
     pub const PDU_SESSION_ESTABLISHMENT_REQUEST: u8 = 0xc1;
     pub const PDU_SESSION_ESTABLISHMENT_ACCEPT: u8 = 0xc2;
     pub const PDU_SESSION_ESTABLISHMENT_REJECT: u8 = 0xc3;
+    pub const PDU_SESSION_AUTHENTICATION_COMMAND: u8 = 0xc5;
+    pub const PDU_SESSION_AUTHENTICATION_COMPLETE: u8 = 0xc6;
+    pub const PDU_SESSION_AUTHENTICATION_RESULT: u8 = 0xc7;
     pub const PDU_SESSION_MODIFICATION_REQUEST: u8 = 0xc9;
     pub const PDU_SESSION_MODIFICATION_REJECT: u8 = 0xca;
     pub const PDU_SESSION_MODIFICATION_COMMAND: u8 = 0xcb;
@@ -34,6 +37,10 @@ pub mod iei {
     pub const S_NSSAI: u8 = 0x22;
     pub const AUTHORIZED_QOS_FLOW_DESCRIPTIONS: u8 = 0x79;
     pub const DNN: u8 = 0x25;
+    /// EAP message (TS 24.501 §9.11.2.2): in the accept and reject.
+    pub const EAP_MESSAGE: u8 = 0x78;
+    /// SM PDU DN request container (TS 24.501 §9.11.4.15): in the request.
+    pub const SM_PDU_DN_REQUEST_CONTAINER: u8 = 0x39;
     // PDU session modification command
     pub const SESSION_AMBR: u8 = 0x2a;
     pub const AUTHORIZED_QOS_RULES: u8 = 0x7a;
@@ -58,6 +65,14 @@ pub enum GsmBody {
     },
     EstablishmentReject {
         cause: u8,
+    },
+    /// An EAP message for the UE from the DN (secondary authentication).
+    AuthenticationCommand {
+        eap: Vec<u8>,
+    },
+    /// The UE's EAP message for the DN.
+    AuthenticationComplete {
+        eap: Vec<u8>,
     },
     ModificationRequest,
     ModificationReject {
@@ -136,6 +151,8 @@ impl GsmMessage {
                 }
             }
             m::PDU_SESSION_ESTABLISHMENT_REJECT => GsmBody::EstablishmentReject { cause: r.u8()? },
+            m::PDU_SESSION_AUTHENTICATION_COMMAND => GsmBody::AuthenticationCommand { eap: r.lve()?.to_vec() },
+            m::PDU_SESSION_AUTHENTICATION_COMPLETE => GsmBody::AuthenticationComplete { eap: r.lve()?.to_vec() },
             m::PDU_SESSION_MODIFICATION_REQUEST => GsmBody::ModificationRequest,
             m::PDU_SESSION_MODIFICATION_REJECT => GsmBody::ModificationReject { cause: r.u8()? },
             m::PDU_SESSION_MODIFICATION_COMMAND => GsmBody::ModificationCommand,
@@ -189,6 +206,9 @@ impl GsmMessage {
             | GsmBody::ReleaseReject { cause }
             | GsmBody::ReleaseCommand { cause }
             | GsmBody::Status { cause } => out.push(*cause),
+            GsmBody::AuthenticationCommand { eap } | GsmBody::AuthenticationComplete { eap } => {
+                put_lve(&mut out, eap)?;
+            }
             GsmBody::Other { rest, .. } => out.extend_from_slice(rest),
             GsmBody::ModificationRequest
             | GsmBody::ModificationCommand
@@ -208,6 +228,8 @@ impl GsmBody {
             GsmBody::EstablishmentRequest { .. } => m::PDU_SESSION_ESTABLISHMENT_REQUEST,
             GsmBody::EstablishmentAccept { .. } => m::PDU_SESSION_ESTABLISHMENT_ACCEPT,
             GsmBody::EstablishmentReject { .. } => m::PDU_SESSION_ESTABLISHMENT_REJECT,
+            GsmBody::AuthenticationCommand { .. } => m::PDU_SESSION_AUTHENTICATION_COMMAND,
+            GsmBody::AuthenticationComplete { .. } => m::PDU_SESSION_AUTHENTICATION_COMPLETE,
             GsmBody::ModificationRequest => m::PDU_SESSION_MODIFICATION_REQUEST,
             GsmBody::ModificationReject { .. } => m::PDU_SESSION_MODIFICATION_REJECT,
             GsmBody::ModificationCommand => m::PDU_SESSION_MODIFICATION_COMMAND,
@@ -229,6 +251,9 @@ fn table(message_type: u8) -> &'static [IeSpec] {
         m::PDU_SESSION_ESTABLISHMENT_REQUEST => t::PDU_SESSION_ESTABLISHMENT_REQUEST,
         m::PDU_SESSION_ESTABLISHMENT_ACCEPT => t::PDU_SESSION_ESTABLISHMENT_ACCEPT,
         m::PDU_SESSION_ESTABLISHMENT_REJECT => t::PDU_SESSION_ESTABLISHMENT_REJECT,
+        m::PDU_SESSION_AUTHENTICATION_COMMAND => t::PDU_SESSION_AUTHENTICATION_COMMAND,
+        m::PDU_SESSION_AUTHENTICATION_COMPLETE => t::PDU_SESSION_AUTHENTICATION_COMPLETE,
+        m::PDU_SESSION_AUTHENTICATION_RESULT => t::PDU_SESSION_AUTHENTICATION_RESULT,
         m::PDU_SESSION_MODIFICATION_REQUEST => t::PDU_SESSION_MODIFICATION_REQUEST,
         m::PDU_SESSION_MODIFICATION_REJECT => t::PDU_SESSION_MODIFICATION_REJECT,
         m::PDU_SESSION_MODIFICATION_COMMAND => t::PDU_SESSION_MODIFICATION_COMMAND,
