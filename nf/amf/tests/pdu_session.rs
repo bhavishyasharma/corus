@@ -3497,6 +3497,142 @@ async fn next_notification(rx: &mut tokio::sync::mpsc::UnboundedReceiver<serde_j
         .unwrap()
 }
 
+/// Nsmf_EventExposure: where the UE has its session (serving PLMN, access
+/// type, RAT type) reported at once, the QoS flows allocated and
+/// deallocated, and the downlink data buffered for a UE in CM-IDLE, then
+/// transmitted once the UE answers the paging.
+#[tokio::test]
+async fn session_access_flow_and_delivery_events() {
+    use serde_json::json;
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let subscriptions = format!(
+        "{}/nsmf-event-exposure/v1/subscriptions",
+        core.smf_api.as_ref().unwrap()
+    );
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let (notify, mut notifications) = notification_sink().await;
+    client
+        .post::<_, serde_json::Value>(
+            &subscriptions,
+            &json!({
+                "anyUeInd": true,
+                "notifId": "flows",
+                "notifUri": notify,
+                "eventSubs": [
+                    { "event": "QFI_ALLOC" },
+                    { "event": "QFI_DEALLOCATION" },
+                    { "event": "DDDS", "dddStati": ["BUFFERED", "TRANSMITTED"] },
+                ],
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, upf).await;
+    let n = next_notification(&mut notifications).await;
+    let reports = n["eventNotifs"].as_array().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["event"], "QFI_ALLOC");
+    assert_eq!(reports[0]["qfi"], 1);
+    assert_eq!(reports[0]["pduSeId"], 1);
+
+    // Where the UE has the session, at once.
+    let created = client
+        .post::<_, serde_json::Value>(
+            &subscriptions,
+            &json!({
+                "supi": SUPI,
+                "immeRep": true,
+                "notifId": "access",
+                "notifUri": notify,
+                "eventSubs": [{ "event": "PLMN_CH" }, { "event": "AC_TY_CH" }, { "event": "RAT_TY_CH" }],
+            }),
+        )
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    let immediate = created["eventNotifs"].as_array().unwrap();
+    assert_eq!(immediate.len(), 3);
+    assert_eq!(immediate[0]["event"], "PLMN_CH");
+    assert_eq!(immediate[0]["plmnId"], json!({ "mcc": "001", "mnc": "01" }));
+    assert_eq!(immediate[1]["event"], "AC_TY_CH");
+    assert_eq!(immediate[1]["accType"], "3GPP_ACCESS");
+    assert_eq!(immediate[2]["event"], "RAT_TY_CH");
+    assert_eq!(immediate[2]["ratType"], "NR");
+
+    // Downlink data for the idle UE is buffered: reported once, however
+    // often the UPF reports it.
+    upf.report_downlink_data().await;
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["notifId"], "flows");
+    assert_eq!(n["eventNotifs"][0]["event"], "DDDS");
+    assert_eq!(n["eventNotifs"][0]["dddStatus"], "BUFFERED");
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_Paging(_),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected paging")
+    };
+
+    // The UE answers the paging; its user plane is back, and the data goes.
+    let request = GmmMessage::new(GmmBody::ServiceRequest {
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        service_type: 2,
+        s_tmsi: MobileIdentity::STmsi(STmsi {
+            amf_set_id: guti.amf_set_id,
+            amf_pointer: guti.amf_pointer,
+            tmsi: guti.tmsi,
+        }),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED, &request);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_InitialContextSetup(ics),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected an initial context setup request")
+    };
+    use InitialContextSetupRequestProtocolIEs_EntryValue as C;
+    let new_id = find_ie!(ics.protocol_i_es, C::Id_AMF_UE_NGAP_ID).unwrap().0;
+    use InitialContextSetupResponseProtocolIEs_EntryValue as V;
+    let item = PDUSessionResourceSetupItemCxtRes {
+        pdu_session_id: PDUSessionID(1),
+        pdu_session_resource_setup_response_transfer:
+            PDUSessionResourceSetupItemCxtResPDUSessionResourceSetupResponseTransfer(setup_response_transfer(0x88)),
+        ie_extensions: None,
+    };
+    let ies = ies!(InitialContextSetupResponseProtocolIEs, InitialContextSetupResponseProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, IGNORE, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(new_id))),
+        (ID_RAN_UE_NGAP_ID, IGNORE, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID + 1))),
+        (ID_PDU_SESSION_RESOURCE_SETUP_LIST_CXT_RES, IGNORE, Id_PDUSessionResourceSetupListCxtRes(PDUSessionResourceSetupListCxtRes(vec![item]))),
+    );
+    gnb.send(NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        procedure_code: ProcedureCode(ID_INITIAL_CONTEXT_SETUP),
+        criticality: Criticality(Criticality::REJECT),
+        value: SuccessfulOutcomeValue::Id_InitialContextSetup(InitialContextSetupResponse { protocol_i_es: ies }),
+    }))
+    .await;
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["eventNotifs"][0]["event"], "DDDS");
+    assert_eq!(n["eventNotifs"][0]["dddStatus"], "TRANSMITTED");
+
+    // Released: its QoS flow is deallocated.
+    upf.restart(true).await;
+    assert_eq!(expect_session_release(&mut gnb, &mut ue).await, 39);
+    release_complete(&gnb, &mut ue, new_id, 1).await;
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["notifId"], "flows");
+    assert_eq!(n["eventNotifs"][0]["event"], "QFI_DEALLOCATION");
+    assert_eq!(n["eventNotifs"][0]["qfi"], 1);
+}
+
 /// Nsmf_EventExposure (TS 29.508): sessions established and released are
 /// reported to the subscriptions that cover them, the sessions there are
 /// in the response when asked for, and subscriptions are read, replaced
@@ -3519,7 +3655,7 @@ async fn session_events_exposed() {
 
     // Unsupported events and group subscriptions are refused.
     for body in [
-        json!({ "anyUeInd": true, "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "DDDS" }] }),
+        json!({ "anyUeInd": true, "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "QOS_MON" }] }),
         json!({ "groupId": "g", "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "PDU_SES_EST" }] }),
         json!({ "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "PDU_SES_EST" }] }),
     ] {
@@ -3781,11 +3917,31 @@ async fn ue_requested_qos_from_the_pcf() {
     )
     .await;
     let upf = core.upf.as_ref().unwrap();
+    // QoS flows reported as they come and go (Nsmf_EventExposure).
+    let (notify, mut notifications) = notification_sink().await;
+    corus_sbi::client::SbiClient::new()
+        .unwrap()
+        .post::<_, serde_json::Value>(
+            &format!(
+                "{}/nsmf-event-exposure/v1/subscriptions",
+                core.smf_api.as_ref().unwrap()
+            ),
+            &serde_json::json!({
+                "anyUeInd": true,
+                "notifId": "flows",
+                "notifUri": notify,
+                "eventSubs": [{ "event": "QFI_ALLOC" }, { "event": "QFI_DEALLOCATION" }],
+            }),
+        )
+        .await
+        .unwrap();
     let mut gnb = core.connect().await;
     assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
     let mut ue = Ue::new(0);
     let (amf_id, _) = register(&mut gnb, &mut ue).await;
     active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["eventNotifs"][0]["qfi"], 1, "the default QoS flow");
 
     // 5QI 7: granted.
     modification_request(&gnb, &mut ue, amf_id, 9, &requested_qos(7)).await;
@@ -3798,6 +3954,10 @@ async fn ue_requested_qos_from_the_pcf() {
     let rule_id = rules[0];
     let flows = command.ies.get(gsm::iei::AUTHORIZED_QOS_FLOW_DESCRIPTIONS).unwrap();
     assert_eq!(&flows[3..6], &[0x01, 1, 7], "its flow has 5QI 7");
+    let qfi = flows[0] & 0x3f;
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["eventNotifs"][0]["event"], "QFI_ALLOC");
+    assert_eq!(n["eventNotifs"][0]["qfi"], qfi);
     until("the rule's PDRs at the UPF", || {
         upf.received(m::SESSION_MODIFICATION_REQUEST)
             .iter()
@@ -3827,6 +3987,9 @@ async fn ue_requested_qos_from_the_pcf() {
     assert_eq!(command.pti, 11);
     let rules = command.ies.get(gsm::iei::AUTHORIZED_QOS_RULES).unwrap();
     assert_eq!((rules[0], rules[3] >> 5), (rule_id, 0b010), "the rule deleted");
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["eventNotifs"][0]["event"], "QFI_DEALLOCATION");
+    assert_eq!(n["eventNotifs"][0]["qfi"], qfi);
 }
 
 /// A DN-AAA over RADIUS: it asks the UE one challenge after its identity,

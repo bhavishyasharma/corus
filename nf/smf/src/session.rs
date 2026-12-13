@@ -121,6 +121,13 @@ pub struct SmContext {
     /// MODIFICATION COMMAND (or REJECT) answers it.
     #[serde(skip)]
     pub requested_pti: Option<u8>,
+    /// The access type, RAT type and serving PLMN, for event reports.
+    #[serde(default)]
+    pub access: crate::events::Access,
+    /// The UPF buffers downlink data for the UE (in CM-IDLE) until its user
+    /// plane is back.
+    #[serde(default)]
+    pub buffering: bool,
 }
 
 impl SmContext {

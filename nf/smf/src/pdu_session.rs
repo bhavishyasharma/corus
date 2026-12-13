@@ -444,6 +444,12 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         ladn_subscription: None,
         emergency,
         requested_pti: None,
+        access: crate::events::Access {
+            an_type: serde_json::to_value(data.an_type).ok(),
+            rat_type: data.rat_type.as_ref().and_then(|r| serde_json::to_value(r).ok()),
+            plmn: serde_json::to_value(&data.serving_network).ok(),
+        },
+        buffering: false,
     };
     // Charging (TS 32.255 §5.2.2): the first grant becomes the UPF's quota.
     let mut granted = None;
@@ -668,6 +674,45 @@ async fn update(
             tokio::spawn(async move { smf.update_sm_policy(&reference, data, true).await });
         }
     }
+    // Where the UE has the session now (the AMF tells after a mobility
+    // event): subscribers to PLMN_CH, AC_TY_CH and RAT_TY_CH hear.
+    let value = |v: Option<Value>| v.filter(|v| !v.is_null());
+    let access = crate::events::Access {
+        an_type: value(data.an_type.as_ref().and_then(|a| serde_json::to_value(a).ok())),
+        rat_type: value(data.rat_type.as_ref().and_then(|r| serde_json::to_value(r).ok())),
+        plmn: value(data.serving_network.as_ref().and_then(|p| serde_json::to_value(p).ok())),
+    };
+    if access != crate::events::Access::default() {
+        let mut happened = Vec::new();
+        smf.with_context(&reference, |c| {
+            let changed = |old: &mut Option<Value>, new: Option<Value>, h| {
+                if let Some(new) = new.filter(|n| old.as_ref() != Some(n)) {
+                    *old = Some(new);
+                    Some(h)
+                } else {
+                    None
+                }
+            };
+            use crate::events::Happened;
+            happened.extend(changed(&mut c.access.plmn, access.plmn.clone(), Happened::Plmn));
+            happened.extend(changed(
+                &mut c.access.an_type,
+                access.an_type.clone(),
+                Happened::AccessType,
+            ));
+            happened.extend(changed(
+                &mut c.access.rat_type,
+                access.rat_type.clone(),
+                Happened::RatType,
+            ));
+        });
+        if !happened.is_empty() {
+            context = smf.context(&reference)?;
+            smf.keep(&reference);
+            tracing::info!(supi = %context.supi, psi = context.pdu_session_id, ?happened, "the UE's access changed");
+            smf.events.happened(&(&context).into(), &happened);
+        }
+    }
     let part = |r: Option<&corus_sbi_models::RefToBinaryData>| {
         r.and_then(|r| parts.iter().find(|p| p.content_id == r.content_id))
     };
@@ -753,9 +798,15 @@ async fn update(
                     .get_mut(&reference)
                 {
                     c.gnb_n3 = Some(gnb);
+                    c.buffering = false;
                 }
                 smf.keep(&reference);
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb.0, gnb_teid = gnb.1, "user plane active");
+                // The data buffered for the UE goes to it now.
+                if context.buffering {
+                    smf.events
+                        .happened(&(&context).into(), &[crate::events::Happened::Delivery("TRANSMITTED")]);
+                }
                 // QoS flows the gNB could not set up go (TS 23.502
                 // §4.3.2.2.1); then a policy change made while the user
                 // plane was down.
@@ -1227,6 +1278,7 @@ impl Smf {
             c.qos = qos.clone();
             c.control = control;
         });
+        self.flows_changed(reference, &context);
         self.schedule(reference);
         tracing::info!(
             %supi,
@@ -1473,6 +1525,7 @@ impl Smf {
             tracing::warn!(%supi, error = %e, "removing the QoS flows from the UPF failed");
         }
         self.with_context(&reference, |x| x.qos = new.clone());
+        self.flows_changed(&reference, &c);
         self.repoint_extra(&reference).await;
         // The PCF hears which of its rules are gone (TS 29.512 §4.2.4).
         let gone = c.qos.pcc_rules_on(&qfis);
@@ -1534,6 +1587,7 @@ impl Smf {
             x.qos = qos.clone();
             x.policy = policy;
         });
+        self.flows_changed(reference, &c);
         self.repoint_extra(reference).await;
         // The gNB back to what the UE has.
         if gnb_applied && c.gnb_n3.is_some() {
@@ -2209,6 +2263,14 @@ impl Smf {
         });
     }
 
+    /// The session's QoS flows changed from what they were in `before`:
+    /// QFI_ALLOC and QFI_DEALLOCATION subscribers hear.
+    fn flows_changed(&self, reference: &str, before: &SmContext) {
+        let Ok(now) = self.context(reference) else { return };
+        let old = crate::events::Session::from(before);
+        self.events.flows_changed(&(&now).into(), old.qfis());
+    }
+
     /// Downlink data for a session whose user plane is down (the UE is in
     /// CM-IDLE): have the AMF reach the UE with the session's N2
     /// information (TS 23.502 §4.2.3.3). If the user plane is not back
@@ -2226,6 +2288,23 @@ impl Smf {
         };
         if context.gnb_n3.is_some() {
             return;
+        }
+        if !context.buffering {
+            let reference = self
+                .contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter_mut()
+                .find(|(_, c)| c.local_seid == local_seid)
+                .map(|(r, c)| {
+                    c.buffering = true;
+                    r.clone()
+                });
+            if let Some(reference) = reference {
+                self.keep(&reference);
+            }
+            self.events
+                .happened(&(&context).into(), &[crate::events::Happened::Delivery("BUFFERED")]);
         }
         let transfer = context.setup_transfer();
         match self
@@ -2345,6 +2424,8 @@ pub(crate) mod tests {
             ladn_subscription: None,
             emergency: false,
             requested_pti: None,
+            access: Default::default(),
+            buffering: false,
         }
     }
 
@@ -2384,5 +2465,92 @@ pub(crate) mod tests {
         let c = smf.context("ref").unwrap();
         assert_eq!(c.amf_instance_id, new);
         assert_eq!(c.status_uri, "http://new-amf.invalid/status");
+    }
+
+    /// An UpdateSMContext with another serving PLMN and RAT type: the
+    /// context takes them, and PLMN_CH and RAT_TY_CH subscribers hear; the
+    /// access type, unchanged, is not reported.
+    #[tokio::test]
+    async fn the_ues_access_changes() {
+        let upf = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::Config {
+            n4: crate::config::N4Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            upfs: vec![crate::config::UpfConfig {
+                n4: upf.local_addr().unwrap(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (smf, serving) = crate::start(listener, config).await.unwrap();
+        tokio::spawn(serving.serve(smf.clone(), std::future::pending()));
+        let mut c = context("c1a5a2f0-0000-4000-8000-000000000001");
+        c.access = crate::events::Access {
+            an_type: Some(json!("3GPP_ACCESS")),
+            rat_type: Some(json!("NR")),
+            plmn: Some(json!({ "mcc": "001", "mnc": "01" })),
+        };
+        smf.contexts.lock().unwrap().insert("ref".into(), c);
+
+        // A sink for the notifications.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let sink = axum::Router::new().route(
+            "/notify",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(body);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(sink_listener, sink).await });
+
+        let root = format!("{}://{addr}", corus_sbi::tls::scheme());
+        let subscription = json!({
+            "anyUeInd": true,
+            "notifId": "n",
+            "notifUri": format!("http://{sink_addr}/notify"),
+            "eventSubs": [{ "event": "PLMN_CH" }, { "event": "AC_TY_CH" }, { "event": "RAT_TY_CH" }],
+        });
+        smf.client
+            .post::<_, Value>(&format!("{root}/nsmf-event-exposure/v1/subscriptions"), &subscription)
+            .await
+            .unwrap();
+
+        let body = json!({
+            "servingNetwork": { "mcc": "001", "mnc": "02" },
+            "anType": "3GPP_ACCESS",
+            "ratType": "EUTRA",
+        });
+        smf.client
+            .send_multipart::<_, Value>(
+                Method::POST,
+                &format!("{root}{BASE_PATH}/sm-contexts/ref/modify"),
+                &body,
+                &[],
+            )
+            .await
+            .unwrap();
+        let c = smf.context("ref").unwrap();
+        assert_eq!(c.access.plmn, Some(json!({ "mcc": "001", "mnc": "02" })));
+        assert_eq!(c.access.rat_type, Some(json!("EUTRA")));
+
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let reports = n["eventNotifs"].as_array().unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0]["event"], "PLMN_CH");
+        assert_eq!(reports[0]["plmnId"]["mnc"], "02");
+        assert_eq!(reports[1]["event"], "RAT_TY_CH");
+        assert_eq!(reports[1]["ratType"], "EUTRA");
     }
 }

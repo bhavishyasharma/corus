@@ -11,14 +11,23 @@
 //! - `PDU_SES_REL`: a PDU session is released.
 //! - `UE_IP_CH`: the UE's address is added (`adIpv4Addr`) when a session is
 //!   established, and removed (`reIpv4Addr`) when it is released.
+//! - `PLMN_CH`, `AC_TY_CH`, `RAT_TY_CH`: the serving PLMN, access type or
+//!   RAT type the AMF gives for the session changes.
+//! - `QFI_ALLOC`, `QFI_DEALLOCATION`: a QoS flow of the session is set up
+//!   or goes (its `qfi`), the default QoS flow included.
+//! - `DDDS`: downlink data for a UE in CM-IDLE is buffered (`BUFFERED`),
+//!   and goes to the UE once its user plane is back (`TRANSMITTED`);
+//!   `dddStati` narrows which.
 //!
 //! With `immeRep`, the sessions there are already are reported in the
-//! response. `maxReportNbr`, a `ONE_TIME` `notifMethod` (one notification)
+//! response (`PDU_SES_EST`, `UE_IP_CH`, `PLMN_CH`, `AC_TY_CH`,
+//! `RAT_TY_CH`). `maxReportNbr`, a `ONE_TIME` `notifMethod` (one notification)
 //! and `expiry` end a subscription. Notifications go out in the order the
 //! events happened.
 //!
 //! Subscriptions are kept in the SMF's memory. Group subscriptions
-//! (`groupId`) are not supported.
+//! (`groupId`) are not supported, nor are the events that need what this
+//! core lacks (UP path change, QoS monitoring and the rest).
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -44,7 +53,74 @@ pub const BASE_PATH: &str = "/nsmf-event-exposure/v1";
 const ESTABLISHED: &str = "PDU_SES_EST";
 const RELEASED: &str = "PDU_SES_REL";
 const ADDRESS: &str = "UE_IP_CH";
-const SUPPORTED: &[&str] = &[ESTABLISHED, RELEASED, ADDRESS];
+const PLMN: &str = "PLMN_CH";
+const ACCESS_TYPE: &str = "AC_TY_CH";
+const RAT_TYPE: &str = "RAT_TY_CH";
+const QFI_ALLOC: &str = "QFI_ALLOC";
+const QFI_DEALLOC: &str = "QFI_DEALLOCATION";
+const DELIVERY: &str = "DDDS";
+const SUPPORTED: &[&str] = &[
+    ESTABLISHED,
+    RELEASED,
+    ADDRESS,
+    PLMN,
+    ACCESS_TYPE,
+    RAT_TYPE,
+    QFI_ALLOC,
+    QFI_DEALLOC,
+    DELIVERY,
+];
+
+/// Where the UE has the session, as the AMF last told: its access type
+/// (TS 29.571 `AccessType`), RAT type (`RatType`) and serving network
+/// (`PlmnIdNid`).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Access {
+    pub an_type: Option<Value>,
+    pub rat_type: Option<Value>,
+    pub plmn: Option<Value>,
+}
+
+/// What happened to a session, as reported.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Happened {
+    Established,
+    Released,
+    AddressAdded,
+    AddressRemoved,
+    Plmn,
+    AccessType,
+    RatType,
+    QfiAllocated(u8),
+    QfiDeallocated(u8),
+    /// Downlink data delivery status: `BUFFERED` or `TRANSMITTED`.
+    Delivery(&'static str),
+}
+
+impl Happened {
+    fn event(self) -> &'static str {
+        match self {
+            Happened::Established => ESTABLISHED,
+            Happened::Released => RELEASED,
+            Happened::AddressAdded | Happened::AddressRemoved => ADDRESS,
+            Happened::Plmn => PLMN,
+            Happened::AccessType => ACCESS_TYPE,
+            Happened::RatType => RAT_TYPE,
+            Happened::QfiAllocated(_) => QFI_ALLOC,
+            Happened::QfiDeallocated(_) => QFI_DEALLOC,
+            Happened::Delivery(_) => DELIVERY,
+        }
+    }
+}
+
+/// What is reported of a session at once (`immeRep`).
+const STANDING: &[Happened] = &[
+    Happened::Established,
+    Happened::AddressAdded,
+    Happened::Plmn,
+    Happened::AccessType,
+    Happened::RatType,
+];
 
 /// What the events tell of a PDU session.
 #[derive(Debug, Clone)]
@@ -55,6 +131,15 @@ pub(crate) struct Session {
     dnn: String,
     s_nssai: SNssai,
     ue_ipv4: Ipv4Addr,
+    access: Access,
+    qfis: Vec<u8>,
+}
+
+impl Session {
+    /// The QFIs of the session's QoS flows, the default one first.
+    pub fn qfis(&self) -> &[u8] {
+        &self.qfis
+    }
 }
 
 impl From<&SmContext> for Session {
@@ -66,6 +151,10 @@ impl From<&SmContext> for Session {
             dnn: c.dnn.clone(),
             s_nssai: c.s_nssai,
             ue_ipv4: c.ue_ipv4,
+            access: c.access.clone(),
+            qfis: std::iter::once(crate::gsm::DEFAULT_QFI)
+                .chain(c.qos.flows().iter().map(|f| f.qfi))
+                .collect(),
         }
     }
 }
@@ -80,6 +169,8 @@ struct Subscription {
     dnn: Option<String>,
     s_nssai: Option<SNssai>,
     events: Vec<String>,
+    /// The delivery statuses `DDDS` reports, if not all.
+    ddd_stati: Option<Vec<String>>,
     notif_uri: String,
     notif_id: String,
     /// The notifications left, if there is a limit.
@@ -120,6 +211,7 @@ impl Subscription {
             );
         }
         let mut events = Vec::new();
+        let mut ddd_stati = None;
         for (i, s) in subs.iter().enumerate() {
             let event = s["event"].as_str().unwrap_or_default();
             if !SUPPORTED.contains(&event) {
@@ -127,6 +219,11 @@ impl Subscription {
                     SbiError::new(Cause::MandatoryIeIncorrect, format!("event {event} is not supported"))
                         .with_invalid_param(format!("/eventSubs/{i}/event"), "not supported"),
                 );
+            }
+            if event == DELIVERY
+                && let Some(stati) = s["dddStati"].as_array()
+            {
+                ddd_stati = Some(stati.iter().filter_map(|s| s.as_str().map(str::to_string)).collect());
             }
             events.push(event.to_string());
         }
@@ -145,6 +242,7 @@ impl Subscription {
             dnn: text("dnn"),
             s_nssai,
             events,
+            ddd_stati,
             notif_uri: text("notifUri").unwrap_or_default(),
             notif_id: text("notifId").unwrap_or_default(),
             remaining: body["maxReportNbr"].as_i64().or(one_time.then_some(1)),
@@ -168,12 +266,22 @@ impl Subscription {
     }
 
     /// The reports of `happened` the subscription wants, for `session`.
-    fn reports(&self, session: &Session, happened: &[(&str, bool)]) -> Vec<Value> {
+    fn reports(&self, session: &Session, happened: &[Happened]) -> Vec<Value> {
         happened
             .iter()
-            .filter(|(event, _)| self.events.iter().any(|e| e == event))
-            .map(|(event, up)| report(event, session, *up))
+            .filter(|h| self.wants(**h))
+            .filter_map(|h| report(*h, session))
             .collect()
+    }
+
+    fn wants(&self, happened: Happened) -> bool {
+        if !self.events.iter().any(|e| e == happened.event()) {
+            return false;
+        }
+        match (happened, &self.ddd_stati) {
+            (Happened::Delivery(status), Some(stati)) => stati.iter().any(|s| s == status),
+            _ => true,
+        }
     }
 }
 
@@ -214,17 +322,39 @@ impl Events {
 
     /// The session is established.
     pub fn established(&self, session: &Session) {
-        self.happened(session, &[(ESTABLISHED, true), (ADDRESS, true)]);
+        let mut happened = vec![Happened::Established, Happened::AddressAdded];
+        happened.extend(session.qfis.iter().map(|&q| Happened::QfiAllocated(q)));
+        self.happened(session, &happened);
     }
 
     /// The session is released.
     pub fn released(&self, session: &Session) {
-        self.happened(session, &[(RELEASED, false), (ADDRESS, false)]);
+        let mut happened = vec![Happened::Released, Happened::AddressRemoved];
+        happened.extend(session.qfis.iter().map(|&q| Happened::QfiDeallocated(q)));
+        self.happened(session, &happened);
     }
 
-    /// Report the events to the subscriptions that want them: each event
-    /// with whether the session is up.
-    fn happened(&self, session: &Session, happened: &[(&str, bool)]) {
+    /// The session's QoS flows went from `old` to the session's: the QFIs
+    /// set up and those gone.
+    pub fn flows_changed(&self, session: &Session, old: &[u8]) {
+        let happened: Vec<Happened> = session
+            .qfis
+            .iter()
+            .filter(|q| !old.contains(q))
+            .map(|&q| Happened::QfiAllocated(q))
+            .chain(
+                old.iter()
+                    .filter(|q| !session.qfis.contains(q))
+                    .map(|&q| Happened::QfiDeallocated(q)),
+            )
+            .collect();
+        if !happened.is_empty() {
+            self.happened(session, &happened);
+        }
+    }
+
+    /// Report the events to the subscriptions that want them.
+    pub fn happened(&self, session: &Session, happened: &[Happened]) {
         let mut subscriptions = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
         subscriptions.retain(|_, s| !s.expired());
         for (id, s) in subscriptions.iter_mut() {
@@ -253,9 +383,10 @@ impl Events {
 
 /// The `EventNotification` of `event` for `session`; `up` tells whether
 /// the session is established (for the address change).
-fn report(event: &str, session: &Session, up: bool) -> Value {
+/// The report of `happened`, if there is something to tell.
+fn report(happened: Happened, session: &Session) -> Option<Value> {
     let mut r = json!({
-        "event": event,
+        "event": happened.event(),
         "timeStamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         "supi": session.supi,
         "pduSeId": session.pdu_session_id,
@@ -263,19 +394,25 @@ fn report(event: &str, session: &Session, up: bool) -> Value {
     if let Some(gpsi) = &session.gpsi {
         r["gpsi"] = json!(gpsi);
     }
-    match event {
-        ESTABLISHED => {
+    let access = &session.access;
+    match happened {
+        Happened::Established => {
             r["dnn"] = json!(session.dnn);
             r["snssai"] = crate::pdu_session::snssai_json(&session.s_nssai);
             r["pduSessType"] = json!("IPV4");
             r["sscMode"] = json!("SSC_MODE_1");
             r["ipv4Addr"] = json!(session.ue_ipv4.to_string());
         }
-        ADDRESS if up => r["adIpv4Addr"] = json!(session.ue_ipv4.to_string()),
-        ADDRESS => r["reIpv4Addr"] = json!(session.ue_ipv4.to_string()),
-        _ => {}
+        Happened::Released => {}
+        Happened::AddressAdded => r["adIpv4Addr"] = json!(session.ue_ipv4.to_string()),
+        Happened::AddressRemoved => r["reIpv4Addr"] = json!(session.ue_ipv4.to_string()),
+        Happened::Plmn => r["plmnId"] = access.plmn.clone()?,
+        Happened::AccessType => r["accType"] = access.an_type.clone()?,
+        Happened::RatType => r["ratType"] = access.rat_type.clone()?,
+        Happened::QfiAllocated(qfi) | Happened::QfiDeallocated(qfi) => r["qfi"] = json!(qfi),
+        Happened::Delivery(status) => r["dddStatus"] = json!(status),
     }
-    r
+    Some(r)
 }
 
 pub fn router(smf: Arc<Smf>) -> Router {
@@ -310,7 +447,7 @@ fn immediate(smf: &Smf, s: &mut Subscription) -> Vec<Value> {
     let reports: Vec<Value> = sessions
         .iter()
         .filter(|session| s.covers(session))
-        .flat_map(|session| s.reports(session, &[(ESTABLISHED, true), (ADDRESS, true)]))
+        .flat_map(|session| s.reports(session, STANDING))
         .collect();
     if !reports.is_empty()
         && let Some(r) = &mut s.remaining

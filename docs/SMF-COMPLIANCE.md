@@ -229,8 +229,20 @@ Items that need the UPF too name the item in
   GPSI) or any UE, narrowed by PDU session ID, DNN and S-NSSAI; the
   events PDU_SES_EST, PDU_SES_REL and UE_IP_CH, with immediate reports,
   `maxReportNbr`, `ONE_TIME` and `expiry`; the service in the NF profile.
-- [ ] **F8b** The other SMF events (UP_PATH_CH, DDDS, QFI_ALLOC, QOS_MON,
-  COMM_FAIL and the rest) and group subscriptions (`groupId`).
+- [x] **F8b** More SMF events: PLMN_CH, AC_TY_CH and RAT_TY_CH (the
+  AMF's `servingNetwork`, `anType` and `ratType`, kept in the SM context;
+  reported when an update changes them, and in immediate reports);
+  QFI_ALLOC and QFI_DEALLOCATION (the default QoS flow at establishment
+  and release, PCC rule flows as they come and go, flows the gNB or the
+  UE refused); DDDS, `BUFFERED` when the UPF reports downlink data for a
+  UE in CM-IDLE and `TRANSMITTED` once its user plane is back, narrowed
+  by `dddStati`.
+- [ ] **F8c** The SMF events still missing: UP_PATH_CH (needs F5),
+  QOS_MON (needs UPF QoS monitoring), COMM_FAIL, DDDS `DISCARDED` and
+  `dddTraDescriptors`, the `qfi` of a DDDS report, the rest of the list
+  (SMCC_EXP, DISPERSION, RED_TRANS_EXP, UPF_INFO, UP_STATUS_INFO,
+  UPF_EVENT, QOS_FLOW_CHANGE and others), and group subscriptions
+  (`groupId`).
 - [x] **F9** LADN sessions (TS 23.501 §5.6.5): a DNN configured as an
   LADN is served only where the AMF says the UE is in its service area
   (`presenceInLadn`), else #46; the SMF subscribes at the AMF to the UE
