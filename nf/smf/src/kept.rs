@@ -368,6 +368,10 @@ impl Smf {
             for (rg, q) in context.charging.iter().flat_map(|c| &c.quotas) {
                 self.watch_validity(&reference, *rg, q.granted, q.generation);
             }
+            // An SSC mode 3 session left for another (ADR 0018).
+            if let Some(crate::session::Relocating::Until(until)) = context.relocating {
+                self.watch_relocation(&reference, until);
+            }
             // Its UPF has only URR 1 (ADR 0017): released, for the UE to
             // set up again.
             if !context.charging_urrs && !context.pfcp_released {

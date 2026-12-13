@@ -72,7 +72,7 @@ Items that need the UPF too name the item in
 - [x] **M1** Read the requested PDU session type and SSC mode: IPv4v6 is
   accepted as IPv4 with cause #50; IPv6 rejected with #50; Ethernet and
   Unstructured with #28; SSC modes other than 1 rejected with #68 (until F1,
-  F2, F3).
+  F2, F3; since F3, the SSC mode is selected as ADR 0018 says).
 - [x] **M2** UE-requested PDU session modification (§6.4.2, TS 23.502
   §4.3.3.2): what the UE reports (capabilities) is accepted with a
   MODIFICATION COMMAND; requested QoS is rejected (#32) until the PCF is
@@ -213,7 +213,7 @@ Items that need the UPF too name the item in
   be. A DNN no longer subscribed releases the session (#36).
 - [x] **U3** The rest of the subscription: allowed PDU session types (IPv4,
   or IPv4v6 of which the SMF gives IPv4; else #51 if only IPv6, #28) and
-  SSC modes (SSC mode 1, else #68); `staticIpAddress` (the UE's IPv4
+  SSC modes (the requested one if allowed, else the default: F3); `staticIpAddress` (the UE's IPv4
   address, claimed from the pool if it is the pool's); `upSecurity` (P2);
   `3gppChargingCharacteristics` to the CHF (`HOME_DEFAULT`).
 - [x] **U4** `smfInfo` (S-NSSAIs and DNNs, 3GPP access) in the SMF's NF
@@ -242,7 +242,16 @@ Items that need the UPF too name the item in
   the PCF (UE_MAC_CH), Unstructured sessions over an N6 tunnel; TSN
   bridges for TSC DNNs (ADR 0015). URR 1 keeps MAC address reporting when
   a new quota replaces its triggers.
-- [ ] **F3** SSC modes 2 and 3.
+- [x] **F3** SSC modes 2 and 3 (ADR 0018). The SSC mode is selected from
+  the UE's request and the subscription (the default when the requested
+  one is not allowed; SSC mode 1 for emergency sessions), and goes in the
+  accept, to the CHF and in events. After a path switch or handover into
+  an area the anchor does not serve and another UPF does: SSC mode 2
+  releases the session with #39; SSC mode 3 sends a MODIFICATION COMMAND
+  with #39 and the address lifetime (`ssc-mode-3-lifetime`), and releases
+  the old session when it ends. The AMF passes the UE's Old PDU session
+  ID on (`oldPduSessionId`), and the new session avoids the old anchor.
+  Not done: SSC mode 3 with IPv6 multi-homing (F5b).
 - [x] **F4** Several UPFs (`[[upfs]]`), on one N4 endpoint: selection by
   DNN, slice and the UE's tracking area (from `ueLocation`, which the AMF
   now sends), then the fewest sessions (TS 23.501 §6.3.3); a UPF may have

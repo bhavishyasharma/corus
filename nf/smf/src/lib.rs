@@ -29,6 +29,7 @@ pub mod radius;
 pub mod secondary;
 pub mod security;
 pub mod session;
+pub mod ssc;
 pub mod subscription;
 pub mod udm;
 pub mod ue_qos;

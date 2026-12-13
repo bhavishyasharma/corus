@@ -96,18 +96,59 @@ pub fn is_ip(t: u8) -> bool {
     )
 }
 
-/// SSC mode 1 (TS 24.501 §9.11.4.16).
+/// The SSC modes (TS 24.501 §9.11.4.16).
 pub const SSC_MODE_1: u8 = 1;
+pub const SSC_MODE_2: u8 = 2;
+pub const SSC_MODE_3: u8 = 3;
 
-/// Whether the SMF takes the UE's requested SSC mode (TS 23.501
-/// §5.6.9.2): SSC mode 1, or none; else the cause to reject with.
-pub fn ssc_mode(request: &GsmMessage) -> Result<(), u8> {
-    // Bits 1–3 (bit 4 is spare); absent, the network chooses.
-    let ssc = request.ies.half(iei::SSC_MODE).map(|v| v & 0x07);
-    if ssc.is_some_and(|m| m != SSC_MODE_1) {
-        return Err(cause::NOT_SUPPORTED_SSC_MODE);
+/// An SSC mode as TS 29.571 names it (`SscMode`).
+pub fn ssc_mode_name(mode: u8) -> &'static str {
+    match mode {
+        SSC_MODE_2 => "SSC_MODE_2",
+        SSC_MODE_3 => "SSC_MODE_3",
+        _ => "SSC_MODE_1",
     }
-    Ok(())
+}
+
+/// The SSC mode the UE asks for, if any: bits 1 to 3 (bit 4 is spare).
+/// The network reads the unused values 4 to 6 as modes 1 to 3; 0 and 7
+/// are reserved, read as no request.
+pub fn requested_ssc_mode(request: &GsmMessage) -> Option<u8> {
+    match request.ies.half(iei::SSC_MODE)? & 0x07 {
+        m @ 1..=3 => Some(m),
+        m @ 4..=6 => Some(m - 3),
+        _ => None,
+    }
+}
+
+/// The SSC mode of a session (TS 23.501 §5.6.9.3, ADR 0018): SSC mode 1
+/// for an emergency session; else the one the UE asks for if `subscribed`
+/// allows it (its default first), else the subscription's default. With
+/// no subscription, the one asked for, or SSC mode 1.
+pub fn select_ssc_mode(requested: Option<u8>, subscribed: &[u8], emergency: bool) -> u8 {
+    if emergency {
+        return SSC_MODE_1;
+    }
+    match (requested, subscribed.first()) {
+        (Some(m), _) if subscribed.is_empty() || subscribed.contains(&m) => m,
+        (_, Some(default)) => *default,
+        (_, None) => SSC_MODE_1,
+    }
+}
+
+/// A PDU SESSION MODIFICATION COMMAND moving an SSC mode 3 session to
+/// another anchor (TS 23.502 §4.3.5.2): cause #39 "reactivation requested",
+/// and the PDU session address lifetime, in seconds, in the extended PCO
+/// (container 001EH).
+pub fn relocation_command(pdu_session_id: u8, lifetime: u16) -> Vec<u8> {
+    let mut m = GsmMessage::new(pdu_session_id, 0, GsmBody::ModificationCommand);
+    m.ies
+        .set(iei::CAUSE, vec![cause::REACTIVATION_REQUESTED])
+        .expect("defined");
+    let mut epco = vec![0x80, 0x00, 0x1e, 2];
+    epco.extend_from_slice(&lifetime.to_be_bytes());
+    m.ies.set(iei::EXTENDED_PCO, epco).expect("defined");
+    m.encode().expect("encodes")
 }
 
 /// The default QoS flow of every session.
@@ -259,6 +300,8 @@ pub struct Accept<'a> {
     /// UE asked.
     pub pdu_session_type: u8,
     pub cause: Option<u8>,
+    /// The selected SSC mode.
+    pub ssc_mode: u8,
     pub ue_ipv4: Option<Ipv4Addr>,
     /// The interface identifier of the UE's IPv6 link-local address, for an
     /// IPv6 or IPv4v6 session (TS 24.501 §9.11.4.10).
@@ -292,7 +335,7 @@ pub fn establishment_accept(a: Accept<'_>) -> Vec<u8> {
         a.pti,
         GsmBody::EstablishmentAccept {
             pdu_session_type: a.pdu_session_type,
-            ssc_mode: SSC_MODE_1,
+            ssc_mode: a.ssc_mode,
             qos_rules: {
                 let mut rules = default_qos_rules();
                 rules.extend(crate::qos::qos_rules(&a.qos.rules(), &[], &[]));
@@ -444,6 +487,7 @@ mod tests {
             pdu_session_id: 1,
             pti: 1,
             pdu_session_type: PDU_SESSION_TYPE_IPV4,
+            ssc_mode: SSC_MODE_1,
             cause: None,
             ue_ipv4: Some(Ipv4Addr::new(10, 45, 0, 2)),
             ue_ipv6_iid: None,
@@ -505,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn requested_ssc_mode() {
+    fn requested_ssc_modes() {
         let request = |ssc: Option<u8>| {
             let mut m = GsmMessage::new(
                 1,
@@ -517,11 +561,34 @@ mod tests {
             if let Some(s) = ssc {
                 m.ies.set(iei::SSC_MODE, vec![s]).unwrap();
             }
-            ssc_mode(&GsmMessage::decode(&m.encode().unwrap()).unwrap())
+            requested_ssc_mode(&GsmMessage::decode(&m.encode().unwrap()).unwrap())
         };
-        assert_eq!(request(None), Ok(()));
-        assert_eq!(request(Some(1)), Ok(()));
-        assert_eq!(request(Some(2)), Err(68), "SSC mode 2");
+        assert_eq!(request(None), None);
+        assert_eq!(request(Some(1)), Some(1));
+        assert_eq!(request(Some(3)), Some(3));
+        assert_eq!(request(Some(5)), Some(2), "unused, read as SSC mode 2");
+        assert_eq!(request(Some(7)), None, "reserved");
+    }
+
+    #[test]
+    fn selected_ssc_mode() {
+        assert_eq!(select_ssc_mode(Some(3), &[], false), 3, "no subscription");
+        assert_eq!(select_ssc_mode(None, &[], false), 1);
+        assert_eq!(select_ssc_mode(Some(3), &[2, 3], false), 3, "allowed");
+        assert_eq!(select_ssc_mode(Some(1), &[2, 3], false), 2, "the default instead");
+        assert_eq!(select_ssc_mode(None, &[2, 3], false), 2);
+        assert_eq!(select_ssc_mode(Some(3), &[2, 3], true), 1, "emergency");
+    }
+
+    #[test]
+    fn relocation_command_carries_the_lifetime() {
+        let m = GsmMessage::decode(&relocation_command(5, 300)).unwrap();
+        assert!(matches!(m.body, GsmBody::ModificationCommand));
+        assert_eq!(m.ies.get(iei::CAUSE), Some(&[39][..]));
+        assert_eq!(
+            m.ies.get(iei::EXTENDED_PCO),
+            Some(&[0x80, 0x00, 0x1e, 2, 0x01, 0x2c][..])
+        );
     }
 
     #[test]
@@ -582,6 +649,7 @@ mod tests {
             pdu_session_id: 1,
             pti: 1,
             pdu_session_type: PDU_SESSION_TYPE_IPV4V6,
+            ssc_mode: SSC_MODE_1,
             cause: None,
             ue_ipv4: Some(Ipv4Addr::new(10, 45, 0, 2)),
             ue_ipv6_iid: Some([0, 0, 0, 0, 0, 0, 0, 2]),

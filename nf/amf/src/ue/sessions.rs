@@ -151,6 +151,16 @@ impl Ue {
         if let Some(presence) = self.ladn_presence(dnn.as_deref()) {
             data["presenceInLadn"] = json!(presence);
         }
+        // A new session for an SSC mode 3 one moving to another anchor
+        // (TS 23.502 §4.3.5.2): the old session's ID, which the same SMF
+        // serves.
+        if let Some(old) = ies
+            .get(iei::OLD_PDU_SESSION_ID)
+            .and_then(|v| v.first().copied())
+            .filter(|old| self.sessions.contains_key(old))
+        {
+            data["oldPduSessionId"] = json!(old);
+        }
         // The UE asks for an MA PDU session (TS 23.502 §4.22.2.1).
         if ies.half(iei::REQUEST_TYPE) == Some(MA_PDU_REQUEST) {
             data["maRequestInd"] = json!(true);

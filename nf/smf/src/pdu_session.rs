@@ -83,11 +83,6 @@ async fn create(
             "n1SmMsg is not a PDU session establishment request",
         ));
     };
-    // SSC mode 1 only, for now.
-    if let Err(gsm_cause) = gsm::ssc_mode(&request) {
-        tracing::warn!(psi, gsm_cause, "SSC mode not supported");
-        return Ok(create_error(psi, pti, gsm_cause, "SSC_DENIED"));
-    }
     let supi =
         data.supi.as_ref().map(|s| s.to_string()).ok_or_else(|| {
             SbiError::new(Cause::MandatoryIeMissing, "no SUPI").with_invalid_param("/supi", "missing")
@@ -208,8 +203,7 @@ async fn create(
     };
     // The PDU session type: what the UE asks for, as the DNN (its address
     // families, Ethernet, Unstructured) and the subscription allow (TS
-    // 24.501 §6.4.1, ADR 0010). The SSC mode must be subscribed: SSC mode
-    // 1, which is all this SMF offers.
+    // 24.501 §6.4.1, ADR 0010).
     let requested = request
         .ies
         .half(corus_nas::gsm::iei::PDU_SESSION_TYPE)
@@ -225,10 +219,13 @@ async fn create(
             return Ok(create_error(psi, pti, c, "PDUTYPE_DENIED"));
         }
     };
-    if let Some(s) = subscription.as_ref().filter(|s| !s.ssc_mode_1_allowed()) {
-        tracing::warn!(%supi, dnn = %dnn.config.dnn, modes = ?s.ssc_modes, "SSC mode 1 not subscribed");
-        return Ok(create_error(psi, pti, cause::NOT_SUPPORTED_SSC_MODE, "SSC_DENIED"));
-    }
+    // The SSC mode: the UE's if subscribed, else the subscription's
+    // default (ADR 0018).
+    let ssc_mode = gsm::select_ssc_mode(
+        gsm::requested_ssc_mode(&request),
+        &subscription.as_ref().map(|s| s.ssc_mode_numbers()).unwrap_or_default(),
+        emergency,
+    );
     let subscribed = subscription.as_ref().map(|s| s.policy);
     // The user plane security policy, which the UE must be able to meet
     // (TS 23.501 §5.10.3).
@@ -258,6 +255,7 @@ async fn create(
         up_security,
         pdu_session_type,
         type_cause,
+        ssc_mode,
         emergency,
         eap: None,
         framed_ip: None,
@@ -315,6 +313,7 @@ pub(crate) struct Establishing {
     pub up_security: crate::security::UpSecurity,
     pub pdu_session_type: u8,
     pub type_cause: Option<u8>,
+    pub ssc_mode: u8,
     pub emergency: bool,
     /// The DN-AAA's EAP-Success, for the accept.
     pub eap: Option<Vec<u8>>,
@@ -356,6 +355,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         up_security,
         pdu_session_type,
         type_cause,
+        ssc_mode,
         emergency,
         eap,
         framed_ip,
@@ -377,15 +377,33 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
     let tac = serde_json::to_value(&data.ue_location)
         .ok()
         .and_then(|l| l["nrLocation"]["tai"]["tac"].as_str().map(str::to_string));
+    // A new SSC mode 3 session for an old one (ADR 0018): another anchor
+    // than the old one's, if another serves.
+    let old_anchor = data.old_pdu_session_id.as_ref().and_then(|old| {
+        let old = u8::try_from(serde_json::to_value(old).ok()?.as_u64()?).ok()?;
+        smf.contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .find(|c| c.supi == supi && c.pdu_session_id == old)
+            .map(|c| c.upf)
+    });
     let load = |i| smf.sessions_on(i);
-    let selected = match crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, tac.as_deref(), load) {
-        Some(upf) => Some((upf, None)),
-        None => tac.as_deref().and_then(|tac| {
-            let edge = crate::upf::select_edge(&smf.upfs, &s_nssai, tac, load)?;
-            let anchor = crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, None, load)?;
-            Some((anchor, Some(edge)))
-        }),
-    };
+    let elsewhere = old_anchor.and_then(|old| {
+        crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, tac.as_deref(), |i| {
+            if i == old { usize::MAX } else { load(i) }
+        })
+        .filter(|u| *u != old)
+    });
+    let selected =
+        match elsewhere.or_else(|| crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, tac.as_deref(), load)) {
+            Some(upf) => Some((upf, None)),
+            None => tac.as_deref().and_then(|tac| {
+                let edge = crate::upf::select_edge(&smf.upfs, &s_nssai, tac, load)?;
+                let anchor = crate::upf::select(&smf.upfs, &dnn.config.dnn, &s_nssai, None, load)?;
+                Some((anchor, Some(edge)))
+            }),
+        };
     let Some((upf, edge_upf)) = selected else {
         tracing::warn!(%supi, dnn = %dnn.config.dnn, ?tac, "no UPF for the session");
         return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
@@ -523,6 +541,8 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         monitored: Default::default(),
         framed_routes: framed_routes.iter().map(ToString::to_string).collect(),
         delegated: None,
+        ssc_mode,
+        relocating: None,
         upf,
         subscribed,
         charging_characteristics: subscription.and_then(|s| s.charging_characteristics),
@@ -753,6 +773,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<(), (u8
         pti,
         pdu_session_type,
         cause: type_cause,
+        ssc_mode,
         ue_ipv4,
         // The interface identifier the UE uses for its link-local address:
         // any, the link being the session's own; the router's is ::1.
@@ -1215,9 +1236,13 @@ async fn update(
                     smf.with_context(&reference, |c| c.tac = tac.clone());
                 }
                 let context = smf.switch_path(&reference, &context, gnb, tac.as_deref()).await?;
-                // Local breakout where the UE is now.
+                // Local breakout where the UE is now, and a nearer anchor
+                // for SSC modes 2 and 3 (ADR 0018).
                 let (smf2, reference2) = (smf.clone(), reference.clone());
-                tokio::spawn(async move { smf2.steer_and_report(&reference2).await });
+                tokio::spawn(async move {
+                    smf2.clone().steer_and_report(&reference2).await;
+                    smf2.relocate_anchor(&reference2).await;
+                });
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb, "path switched");
                 // The flows the target did not accept go.
                 let accepted = n2::path_switch_accepted(&n2.body);
@@ -2177,7 +2202,7 @@ impl Smf {
     }
 
     /// Remember a command for the UE, which it is to answer: its ID.
-    fn expect_answer(&self, reference: &str, kind: PendingKind, n1: Vec<u8>) -> u64 {
+    pub(crate) fn expect_answer(&self, reference: &str, kind: PendingKind, n1: Vec<u8>) -> u64 {
         let id = self.next_command.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.with_context(reference, |c| c.pending = Some(Pending { id, n1, kind }));
         id
@@ -2186,7 +2211,7 @@ impl Smf {
     /// The UE answered the pending command (or it is given up): it is
     /// forgotten, and with `undo`, a modification's change of what the UE
     /// has is undone. The command, if there was one.
-    fn answered(&self, reference: &str, undo: bool) -> Option<Pending> {
+    pub(crate) fn answered(&self, reference: &str, undo: bool) -> Option<Pending> {
         let mut pending = None;
         self.with_context(reference, |c| {
             pending = c.pending.take();
@@ -2209,7 +2234,7 @@ impl Smf {
     /// four times (TS 24.501 §6.3.2.5, §6.3.3.5); then give up: a
     /// modification is aborted, a release done here. A UE that went to
     /// CM-IDLE meanwhile is not paged for it (skip indicator).
-    fn watch(self: &Arc<Self>, reference: &str, id: u64) {
+    pub(crate) fn watch(self: &Arc<Self>, reference: &str, id: u64) {
         const MAX_RETRANSMISSIONS: u32 = 4;
         let (smf, reference) = (self.clone(), reference.to_string());
         tokio::spawn(async move {
@@ -2606,9 +2631,13 @@ impl Smf {
                         c.tac = Some(tac);
                     }
                 });
-                // Local breakout where the UE is now.
+                // Local breakout where the UE is now, and a nearer anchor
+                // for SSC modes 2 and 3 (ADR 0018).
                 let (smf, reference2) = (self.clone(), reference.to_string());
-                tokio::spawn(async move { smf.steer_and_report(&reference2).await });
+                tokio::spawn(async move {
+                    smf.clone().steer_and_report(&reference2).await;
+                    smf.relocate_anchor(&reference2).await;
+                });
                 if !context.handover_failed.is_empty() {
                     tokio::spawn(
                         self.clone()
@@ -3816,6 +3845,8 @@ pub(crate) mod tests {
             monitored: Default::default(),
             framed_routes: Vec::new(),
             delegated: None,
+            ssc_mode: gsm::SSC_MODE_1,
+            relocating: None,
             upf: 0,
             subscribed: None,
             charging_characteristics: None,

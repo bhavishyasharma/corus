@@ -105,9 +105,18 @@ impl Subscription {
         }
     }
 
-    /// Whether it may have SSC mode 1.
-    pub fn ssc_mode_1_allowed(&self) -> bool {
-        self.ssc_modes.is_empty() || self.ssc_modes.iter().any(|m| m == "SSC_MODE_1")
+    /// The SSC modes it may have, as TS 24.501 numbers them, its default
+    /// first; none if it does not say.
+    pub fn ssc_mode_numbers(&self) -> Vec<u8> {
+        self.ssc_modes
+            .iter()
+            .filter_map(|m| match m.as_str() {
+                "SSC_MODE_1" => Some(crate::gsm::SSC_MODE_1),
+                "SSC_MODE_2" => Some(crate::gsm::SSC_MODE_2),
+                "SSC_MODE_3" => Some(crate::gsm::SSC_MODE_3),
+                _ => None,
+            })
+            .collect()
     }
 }
 

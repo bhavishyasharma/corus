@@ -354,7 +354,7 @@ fn request(smf: &Smf, context: &SmContext, r: Request<'_>) -> Value {
                 "networkSlicingInfo": { "sNSSAI": slice },
                 "dnnId": context.dnn,
                 "pduType": crate::policy::pdu_session_type_name(context.pdu_session_type),
-                "sscMode": "SSC_MODE_1",
+                "sscMode": crate::gsm::ssc_mode_name(context.ssc_mode),
                 "ratType": "NR",
                 "pduAddress": pdu_address(context),
             },

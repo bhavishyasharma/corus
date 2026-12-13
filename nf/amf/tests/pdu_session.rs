@@ -3365,7 +3365,7 @@ async fn subscription_change_reported_to_the_pcf() {
 }
 
 /// The rest of the subscription: the PDU session types and SSC modes
-/// allowed, and a static address.
+/// allowed (the default mode when the UE's is not), and a static address.
 #[tokio::test]
 async fn session_types_ssc_modes_and_static_address() {
     let core = Core::start_with_smf().await;
@@ -3385,7 +3385,9 @@ async fn session_types_ssc_modes_and_static_address() {
         c["sscModes"] = serde_json::json!({ "defaultSscMode": "SSC_MODE_2", "allowedSscModes": ["SSC_MODE_3"] });
     })
     .await;
-    assert_eq!(establishment_answer(&mut gnb, &mut ue, amf_id, 2).await, Some(68));
+    // SSC mode 1 not subscribed: the subscription's default instead (ADR
+    // 0018), not a reject.
+    assert_eq!(establishment_answer(&mut gnb, &mut ue, amf_id, 2).await, None);
 
     change_internet(&core, |c| {
         c["sscModes"] = serde_json::json!({ "defaultSscMode": "SSC_MODE_1" });
@@ -3394,7 +3396,7 @@ async fn session_types_ssc_modes_and_static_address() {
     .await;
     let address = establishment_answer_in(&mut gnb, &mut ue, amf_id, 3, SNssai::new(1, None)).await;
     assert_eq!(address, Ok(vec![1, 10, 45, 7, 7]));
-    assert_eq!(core.smf.as_ref().unwrap().session_count(), 1);
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 2);
 
     // A static IPv6 prefix too (F1b): the UPF gets it as the UE's /64.
     change_internet(&core, |c| {

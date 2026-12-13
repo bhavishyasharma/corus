@@ -42,6 +42,19 @@ use corus_pfcp::{Ie, Message};
 use crate::n4::{N4, N4Error};
 use crate::qos::{self, SessionQos};
 
+fn ssc_mode_1() -> u8 {
+    crate::gsm::SSC_MODE_1
+}
+
+/// A session being moved to another anchor (ADR 0018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Relocating {
+    /// SSC mode 2: released.
+    Released,
+    /// SSC mode 3: the UE told, and the session released at this time.
+    Until(chrono::DateTime<chrono::Utc>),
+}
+
 /// One PDU session; kept in the UDSF as JSON ([`crate::kept`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SmContext {
@@ -141,6 +154,13 @@ pub struct SmContext {
     /// The prefix delegated to the UE over DHCPv6 (F1b).
     #[serde(default)]
     pub delegated: Option<crate::dhcpv6::Delegated>,
+    /// The SSC mode (ADR 0018); a context kept from before has SSC mode 1.
+    #[serde(default = "ssc_mode_1")]
+    pub ssc_mode: u8,
+    /// The session is being moved to another anchor (ADR 0018); for SSC
+    /// mode 3, when it is released if the UE has not released it first.
+    #[serde(default)]
+    pub relocating: Option<Relocating>,
     /// The UPF of the session, by index in [`crate::Smf::upfs`].
     pub upf: usize,
     /// The subscribed policy (Nudm_SDM), to tell what a change of the

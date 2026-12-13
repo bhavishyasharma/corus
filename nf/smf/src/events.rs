@@ -141,6 +141,7 @@ pub(crate) struct Session {
     dnn: String,
     s_nssai: SNssai,
     pdu_session_type: u8,
+    ssc_mode: u8,
     ue_ipv4: Option<Ipv4Addr>,
     /// The UE's IPv6 /64 prefix.
     ue_ipv6: Option<std::net::Ipv6Addr>,
@@ -172,6 +173,7 @@ impl From<&SmContext> for Session {
             dnn: c.dnn.clone(),
             s_nssai: c.s_nssai,
             pdu_session_type: c.pdu_session_type,
+            ssc_mode: c.ssc_mode,
             ue_ipv4: c.ue_ipv4,
             // An Unstructured session's prefix is the SMF's own (its N6
             // tunnel), not the UE's.
@@ -438,7 +440,7 @@ fn report(happened: Happened, session: &Session) -> Option<Value> {
             r["dnn"] = json!(session.dnn);
             r["snssai"] = crate::pdu_session::snssai_json(&session.s_nssai);
             r["pduSessType"] = json!(crate::policy::pdu_session_type_name(session.pdu_session_type));
-            r["sscMode"] = json!("SSC_MODE_1");
+            r["sscMode"] = json!(crate::gsm::ssc_mode_name(session.ssc_mode));
             addresses(&mut r, session, "ipv4Addr", "ipv6Prefix");
         }
         Happened::Released => {}

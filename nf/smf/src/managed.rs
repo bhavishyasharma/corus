@@ -13,7 +13,8 @@
 //!   delegation),
 //!   DNS servers, Session-AMBR and whether it takes Ethernet or
 //!   Unstructured sessions (ADR 0010) (the NRM has no attributes for them);
-//!   peers' addresses; the usage report period; the UPFs' N3 address (only
+//!   peers' addresses; the usage report period; the SSC mode 3 address
+//!   lifetime (`ssc-mode-3-lifetime`, ADR 0018); the UPFs' N3 address (only
 //!   for UPFs that do not allocate F-TEIDs); the 5QIs whose sessions get
 //!   redundant transmission on N3 (ADR 0013); MA PDU sessions (`atsss`,
 //!   `atsss-steering-mode`, `atsss-pmf`: ADR 0014).
@@ -101,6 +102,8 @@ pub struct VsData {
     /// Where SM contexts are kept (else the UDSF the NRF finds).
     pub udsf_api_root: Option<String>,
     pub usage_report_period: u32,
+    /// The SSC mode 3 address lifetime, seconds (ADR 0018).
+    pub ssc_mode_3_lifetime: u16,
     /// The UPFs' N3 address, for UPFs that do not allocate F-TEIDs.
     pub upf_n3: Option<Ipv4Addr>,
     pub redundant_5qis: Vec<u8>,
@@ -120,6 +123,7 @@ impl Default for VsData {
             chf_api_root: None,
             udsf_api_root: None,
             usage_report_period: Config::default().usage_report_period,
+            ssc_mode_3_lifetime: Config::default().ssc_mode_3_lifetime,
             upf_n3: None,
             redundant_5qis: Vec::new(),
             atsss: false,
@@ -247,6 +251,7 @@ impl Function for Smf {
             chf_api_root: vs.chf_api_root,
             udsf_api_root: vs.udsf_api_root,
             usage_report_period: vs.usage_report_period,
+            ssc_mode_3_lifetime: vs.ssc_mode_3_lifetime,
             redundant_5qis: vs.redundant_5qis,
             atsss: vs.atsss,
             atsss_steering_mode: vs.atsss_steering_mode,

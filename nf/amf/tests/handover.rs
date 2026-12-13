@@ -162,6 +162,12 @@ async fn connected_with_session() -> Setup {
 }
 
 async fn connected_with_session_on(core: Core) -> Setup {
+    connected_with_request(core, establishment_request(1)).await
+}
+
+/// [`connected_with_session_on`], the UE asking for session 1 with
+/// `request`.
+async fn connected_with_request(core: Core, request: GmmMessage) -> Setup {
     let mut source = core.connect_gnb("gnb-1", SOURCE_GNB).await;
     assert!(is_ng_setup_response(&source.ng_setup("001", "01").await));
     let mut target = core.connect_gnb("gnb-2", TARGET_GNB).await;
@@ -171,7 +177,7 @@ async fn connected_with_session_on(core: Core) -> Setup {
     let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
         panic!()
     };
-    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &request);
     source.uplink_nas(amf_id, RAN_ID, request).await;
     let NGAP_PDU::InitiatingMessage(InitiatingMessage {
         value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
@@ -909,6 +915,156 @@ async fn xn_handover_inserts_and_removes_an_intermediate_upf() {
     })
     .await;
     assert_eq!(core.smf.as_ref().unwrap().sessions_on(1), 0);
+}
+
+/// An establishment request for session `psi` asking for SSC mode
+/// `ssc_mode`, for a new session for `old` if given (SSC mode 3).
+fn ssc_request(psi: u8, ssc_mode: u8, old: Option<u8>) -> GmmMessage {
+    let mut ul = establishment_request(psi);
+    let GmmBody::UlNasTransport { payload_container, .. } = &mut ul.body else {
+        unreachable!()
+    };
+    let mut sm = GsmMessage::decode(payload_container).unwrap();
+    sm.ies.set(gsm::iei::SSC_MODE, vec![ssc_mode]).unwrap();
+    *payload_container = sm.encode().unwrap();
+    if let Some(old) = old {
+        ul.ies.set(iei::OLD_PDU_SESSION_ID, vec![old]).unwrap();
+    }
+    ul
+}
+
+/// The next 5GSM message for the UE through `gnb`: alone, or in a PDU
+/// session resource setup, modify or release; and which NGAP message
+/// carried it.
+async fn next_gsm(gnb: &mut Gnb, ue: &mut Ue) -> (&'static str, GsmMessage) {
+    loop {
+        let (kind, nas) = match gnb.recv().await {
+            NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_DownlinkNASTransport(m),
+                ..
+            }) => {
+                use DownlinkNASTransportProtocolIEs_EntryValue as D;
+                ("alone", find_ie!(m.protocol_i_es, D::Id_NAS_PDU).unwrap().0.clone())
+            }
+            NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_PDUSessionResourceRelease(m),
+                ..
+            }) => {
+                use PDUSessionResourceReleaseCommandProtocolIEs_EntryValue as R;
+                ("release", find_ie!(m.protocol_i_es, R::Id_NAS_PDU).unwrap().0.clone())
+            }
+            NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_PDUSessionResourceSetup(m),
+                ..
+            }) => {
+                use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+                let items = find_ie!(m.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+                ("setup", items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0.clone())
+            }
+            _ => continue,
+        };
+        let GmmBody::DlNasTransport { payload_container, .. } = ue.read(&nas).body else {
+            continue;
+        };
+        return (kind, GsmMessage::decode(&payload_container).unwrap());
+    }
+}
+
+/// A core whose UPF serves tracking area 1 and a second UPF (`near`)
+/// tracking area 2, both for the session's DNN, and a session in
+/// `ssc_mode` on the first; SSC mode 3's address lifetime one second.
+async fn connected_in_ssc_mode(near: &FakeUpf, ssc_mode: u8) -> Setup {
+    let a2 = near.addr;
+    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        c.upfs[0].tacs = vec!["000001".into()];
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a2,
+            tacs: vec!["000002".into()],
+            ..Default::default()
+        });
+        c.ssc_mode_3_lifetime = 1;
+    }))
+    .await;
+    // The subscription allows SSC modes 2 and 3.
+    use corus_subscriber_store::{Key, resource::SM_DATA};
+    let key = Key::new(SUPI, SM_DATA);
+    let mut data = core.store.get(&key).await.unwrap().unwrap();
+    for entry in data.as_array_mut().unwrap() {
+        if let Some(c) = entry["dnnConfigurations"].get_mut("internet") {
+            c["sscModes"] =
+                serde_json::json!({ "defaultSscMode": "SSC_MODE_1", "allowedSscModes": ["SSC_MODE_2", "SSC_MODE_3"] });
+        }
+    }
+    core.store.put(&key, data).await.unwrap();
+    connected_with_request(core, ssc_request(1, ssc_mode, None)).await
+}
+
+/// SSC mode 2 (ADR 0018): the UE moves into a tracking area the anchor
+/// does not serve and another UPF does; the session is released with
+/// cause #39, for the UE to establish it again there.
+#[tokio::test]
+async fn ssc_mode_2_session_released_for_a_nearer_anchor() {
+    let near = FakeUpf::start().await;
+    let Setup {
+        core,
+        source: _source,
+        mut target,
+        mut ue,
+        amf_id,
+        ..
+    } = connected_in_ssc_mode(&near, 2).await;
+    path_switch_in(&mut target, amf_id, TARGET_RAN_ID, (TARGET_N3, TARGET_TEID), 2).await;
+    let (kind, command) = next_gsm(&mut target, &mut ue).await;
+    assert_eq!(kind, "release");
+    assert_eq!(command.body, GsmBody::ReleaseCommand { cause: 39 });
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 1, "until the UE answers");
+}
+
+/// SSC mode 3 (ADR 0018): the UE is told to move (a PDU SESSION
+/// MODIFICATION COMMAND with cause #39 and the address lifetime); its new
+/// session, naming the old one, goes to the nearer anchor; the old one is
+/// released when the lifetime ends.
+#[tokio::test]
+async fn ssc_mode_3_session_moves_make_before_break() {
+    let near = FakeUpf::start().await;
+    let Setup {
+        core,
+        source: _source,
+        mut target,
+        mut ue,
+        amf_id,
+        ..
+    } = connected_in_ssc_mode(&near, 3).await;
+    let anchor = core.upf.as_ref().unwrap();
+    path_switch_in(&mut target, amf_id, TARGET_RAN_ID, (TARGET_N3, TARGET_TEID), 2).await;
+    let (kind, command) = next_gsm(&mut target, &mut ue).await;
+    assert_eq!(kind, "alone");
+    assert!(matches!(command.body, GsmBody::ModificationCommand));
+    assert_eq!(command.ies.get(gsm::iei::CAUSE), Some(&[39][..]));
+    assert_eq!(
+        command.ies.get(gsm::iei::EXTENDED_PCO),
+        Some(&[0x80, 0x00, 0x1e, 2, 0, 1][..]),
+        "an address lifetime of a second"
+    );
+
+    // The new session, naming the old one: at the nearer UPF.
+    let before = near.received(m::SESSION_ESTABLISHMENT_REQUEST).len();
+    let request = ue.protect(
+        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+        &ssc_request(2, 3, Some(1)),
+    );
+    target.uplink_nas(amf_id, TARGET_RAN_ID, request).await;
+    let (kind, accept) = next_gsm(&mut target, &mut ue).await;
+    assert_eq!(kind, "setup");
+    assert!(matches!(accept.body, GsmBody::EstablishmentAccept { ssc_mode: 3, .. }));
+    assert_eq!(near.received(m::SESSION_ESTABLISHMENT_REQUEST).len(), before + 1);
+    assert_eq!(anchor.received(m::SESSION_ESTABLISHMENT_REQUEST).len(), 1);
+
+    // The lifetime over: the old session released.
+    let (kind, release) = next_gsm(&mut target, &mut ue).await;
+    assert_eq!(kind, "release");
+    assert_eq!(release.pdu_session_id, 1);
+    assert_eq!(release.body, GsmBody::ReleaseCommand { cause: 36 });
 }
 
 /// HANDOVER NOTIFY from the target: the UE arrived.

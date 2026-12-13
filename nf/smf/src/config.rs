@@ -44,6 +44,9 @@ pub struct Config {
     /// How often the UPF reports each session's traffic, in seconds; 0 for
     /// only the final report when the session ends.
     pub usage_report_period: u32,
+    /// How long, in seconds, an SSC mode 3 session goes on once the UE is
+    /// told to move to another anchor: its address lifetime (ADR 0018).
+    pub ssc_mode_3_lifetime: u16,
     /// T3591 and T3592 (TS 24.501 §10.3): how long, in seconds, the UE has
     /// to answer a PDU SESSION MODIFICATION COMMAND or RELEASE COMMAND
     /// before it is sent again.
@@ -107,6 +110,7 @@ impl Default for Config {
             udsf_api_root: None,
             charging_failure_handling: FailureHandling::default(),
             usage_report_period: 60,
+            ssc_mode_3_lifetime: 60,
             default_rating_group: 1,
             t3591: 16,
             t3592: 16,
