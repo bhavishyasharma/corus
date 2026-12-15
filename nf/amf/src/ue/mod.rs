@@ -67,6 +67,7 @@ mod gmm_cause {
     pub const MESSAGE_TYPE_NOT_COMPATIBLE: u8 = 98;
     pub const PROTOCOL_ERROR: u8 = 111;
     pub const PAYLOAD_NOT_FORWARDED: u8 = 90;
+    pub const DNN_NOT_SUPPORTED_IN_SLICE: u8 = 91;
 }
 
 /// The AMF UE NGAP ID of a UE with no N2 connection (restored in CM-IDLE):

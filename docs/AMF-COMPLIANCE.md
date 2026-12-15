@@ -227,10 +227,22 @@ log, so the gNB waits for an answer that never comes.
 
 ## P4: Session management relay (TS 23.502 §4.3, TS 29.502)
 
-- [ ] **S1** SMF selection (TS 23.501 §6.3.2, TS 29.510): discover the SMF
-  by `snssais`, `dnn` and `target-plmn-list` (and `tai`), not the first
-  `nsmf-pdusession` the NRF gives. (SMF side: SMF U4, which put `smfInfo`
-  in the SMF's profile and noted this as an AMF item.)
+- [x] **S1** SMF selection (TS 23.501 §6.3.2, TS 29.510): the AMF
+  discovers the SMF by `snssais` (the session's S-NSSAI), `dnn` (none for
+  an emergency session), `target-plmn-list` (the serving PLMN) and `tai`
+  (the UE's), not the first `nsmf-pdusession` the NRF gives; a configured
+  SMF still overrides it, and a new session for an SSC mode 3 move goes to
+  the old session's SMF. With none found, the request comes back to the UE
+  with #91 if an SMF serves the slice but not the DNN in it, else #90 (TS
+  24.501 §5.4.5.2.5): a DNN no SMF serves no longer reaches an SMF for its
+  5GSM reject. The corus NRF now matches `snssais` against the S-NSSAIs
+  of SMF and UPF information as well as `sNssais`, and `dnn` only within
+  the requested S-NSSAIs (it took the profile's `sNssais` alone, which the
+  SMF does not set, so every SMF matched). (SMF side: SMF U4, which put
+  `smfInfo` in the SMF's profile and noted this as an AMF item.) Not yet:
+  the SMF's load or locality among several that match (the first is
+  taken), and the H-SMF of a home-routed session, still configured (ADR
+  0019).
 - [ ] **S2** N1N2 transfers for a UE in CM-IDLE (TS 23.502 §4.2.3.3 step
   3a, 4): hold the N1 and N2 messages while paging and deliver them when
   the UE comes back (today an N1 message is dropped); set up the user

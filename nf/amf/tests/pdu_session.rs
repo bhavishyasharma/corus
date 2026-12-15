@@ -231,15 +231,18 @@ async fn unknown_dnn_is_rejected() {
     request.ies.set(iei::DNN, b"\x03ims".to_vec()).unwrap();
     let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &request);
     gnb.uplink_nas(amf_id, RAN_ID, nas).await;
-    // The SMF's reject reaches the UE: cause #27, missing or unknown DNN.
+    // No SMF serves the DNN in the slice (TS 23.501 §6.3.2): the request
+    // comes back with #91, DNN not supported in the slice (TS 24.501
+    // §5.4.5.2.5).
     let dl = gnb.downlink().await;
     let back = ue.read(&dl.nas);
     let GmmBody::DlNasTransport { payload_container, .. } = &back.body else {
         panic!("{back:?}")
     };
-    let reject = GsmMessage::decode(payload_container).unwrap();
-    assert_eq!(reject.body, GsmBody::EstablishmentReject { cause: 27 });
-    assert_eq!(reject.pdu_session_id, 2);
+    assert_eq!(back.ies.get(iei::CAUSE), Some(&[91][..]));
+    let returned = GsmMessage::decode(payload_container).unwrap();
+    assert!(matches!(returned.body, GsmBody::EstablishmentRequest { .. }));
+    assert_eq!(returned.pdu_session_id, 2);
     assert_eq!(core.smf.as_ref().unwrap().session_count(), 0);
     assert!(
         core.upf
@@ -1901,8 +1904,9 @@ async fn no_udm_no_session() {
     assert_eq!(establishment_answer(&mut gnb, &mut ue, amf_id, 1).await, None);
 }
 
-/// A DNN is served only in the slices it is configured for: "internet" in
-/// slice 1 only is refused in 1:000001 with #70.
+/// A DNN is served only in the slices it is configured for: no SMF serves
+/// slice 1:000001 ("internet" only in slice 1), so the AMF selects none and
+/// returns the request, not forwarded (#90, TS 24.501 §5.4.5.2.5).
 #[tokio::test]
 async fn dnn_only_in_its_slices() {
     let core = Core::start_with_smf().await;
@@ -1911,10 +1915,14 @@ async fn dnn_only_in_its_slices() {
     let mut ue = Ue::new(0);
     let (amf_id, _) = register(&mut gnb, &mut ue).await;
     let other = SNssai::new(1, Some([0, 0, 1]));
-    assert_eq!(
-        establishment_answer_in(&mut gnb, &mut ue, amf_id, 1, other).await,
-        Err(70)
+    let nas = ue.protect(
+        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+        &establishment_request_in(1, other),
     );
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    let back = ue.read(&gnb.downlink().await.nas);
+    assert!(matches!(back.body, GmmBody::DlNasTransport { .. }), "{back:?}");
+    assert_eq!(back.ies.get(iei::CAUSE), Some(&[90][..]));
     assert_eq!(core.smf.as_ref().unwrap().session_count(), 0);
 }
 

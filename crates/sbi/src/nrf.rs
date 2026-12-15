@@ -268,9 +268,26 @@ impl NrfClient {
         requester_nf_type: &str,
         service_names: &[&str],
     ) -> Result<SearchResult, ClientError> {
+        self.discover_with(target_nf_type, requester_nf_type, service_names, &[])
+            .await
+    }
+
+    /// Discover NF instances with further query parameters, such as
+    /// `snssais` or `dnn` (TS 29.510 §6.2.3.2.3.1): name and value, which
+    /// is percent-encoded here (a JSON one as it is).
+    pub async fn discover_with(
+        &self,
+        target_nf_type: &str,
+        requester_nf_type: &str,
+        service_names: &[&str],
+        params: &[(&str, String)],
+    ) -> Result<SearchResult, ClientError> {
         let mut query = format!("target-nf-type={target_nf_type}&requester-nf-type={requester_nf_type}");
         if !service_names.is_empty() {
             query.push_str(&format!("&service-names={}", service_names.join(",")));
+        }
+        for (name, value) in params {
+            query.push_str(&format!("&{name}={}", percent(value)));
         }
         if let Some((expires, result)) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&query)
             && Instant::now() < *expires
@@ -320,14 +337,39 @@ impl NrfClient {
         requester_nf_type: &str,
         service_name: &str,
     ) -> Result<Option<String>, ClientError> {
+        self.discover_api_root_with(target_nf_type, requester_nf_type, service_name, &[])
+            .await
+    }
+
+    /// The apiRoot of the first NF offering `service_name` that the NRF
+    /// finds with further query parameters ([`Self::discover_with`]).
+    pub async fn discover_api_root_with(
+        &self,
+        target_nf_type: &str,
+        requester_nf_type: &str,
+        service_name: &str,
+        params: &[(&str, String)],
+    ) -> Result<Option<String>, ClientError> {
         let result = self
-            .discover(target_nf_type, requester_nf_type, &[service_name])
+            .discover_with(target_nf_type, requester_nf_type, &[service_name], params)
             .await?;
         Ok(result.nf_instances.iter().find_map(|profile| {
             let profile = serde_json::to_value(profile).ok()?;
             service_api_root(&profile, service_name)
         }))
     }
+}
+
+/// A query parameter value, percent-encoded (RFC 3986 unreserved
+/// characters kept).
+fn percent(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// The apiRoot (`{scheme}://{host}:{port}{apiPrefix}`) of a service in an NF

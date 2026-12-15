@@ -127,11 +127,38 @@ impl Ue {
                     .and_then(|s| s.default_dnn(&s_nssai))
                     .map(str::to_string)
             });
-        let smf = match amf.smf_api_root().await {
+        // A new session for an SSC mode 3 one moving to another anchor
+        // (TS 23.502 §4.3.5.2): the old session's ID, which the same SMF
+        // serves.
+        let old = ies
+            .get(iei::OLD_PDU_SESSION_ID)
+            .and_then(|v| v.first().copied())
+            .and_then(|old| Some((old, self.sessions.get(&old)?.context.clone())));
+        let same_smf = old.as_ref().and_then(|(_, context)| {
+            context
+                .split_once("/nsmf-pdusession/")
+                .map(|(root, _)| root.to_string())
+        });
+        let selected = match same_smf {
+            Some(root) => Ok(root),
+            None => amf.smf_api_root(&s_nssai, dnn.as_deref(), self.tai.as_ref()).await,
+        };
+        let smf = match selected {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "no SMF");
-                return self.not_forwarded(payload_container_type::N1_SM, n1).await;
+                // An SMF serves the slice, but none the DNN in it: #91;
+                // otherwise #90 (TS 24.501 §5.4.5.2.5).
+                let in_slice = match &dnn {
+                    Some(_) => amf.smf_api_root(&s_nssai, None, self.tai.as_ref()).await.is_ok(),
+                    None => false,
+                };
+                let cause = if in_slice {
+                    gmm_cause::DNN_NOT_SUPPORTED_IN_SLICE
+                } else {
+                    gmm_cause::PAYLOAD_NOT_FORWARDED
+                };
+                return self.not_forwarded_for(payload_container_type::N1_SM, n1, cause).await;
             }
         };
         let g = &amf.config.guami;
@@ -182,14 +209,7 @@ impl Ue {
         if let Some(presence) = self.ladn_presence(dnn.as_deref()) {
             data["presenceInLadn"] = json!(presence);
         }
-        // A new session for an SSC mode 3 one moving to another anchor
-        // (TS 23.502 §4.3.5.2): the old session's ID, which the same SMF
-        // serves.
-        if let Some(old) = ies
-            .get(iei::OLD_PDU_SESSION_ID)
-            .and_then(|v| v.first().copied())
-            .filter(|old| self.sessions.contains_key(old))
-        {
+        if let Some((old, _)) = old {
             data["oldPduSessionId"] = json!(old);
         }
         // The UE asks for an MA PDU session (TS 23.502 §4.22.2.1).

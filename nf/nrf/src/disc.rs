@@ -272,27 +272,40 @@ impl Search {
             })
     }
 
-    /// An NF without `sNssais` serves any S-NSSAI (TS 29.510 §6.1.6.2.2).
+    /// The S-NSSAIs of the profile (`sNssais`) and of its SMF and UPF
+    /// information; an NF that lists none serves any S-NSSAI (TS 29.510
+    /// §6.1.6.2.2).
     fn snssai_matches(&self, doc: &Value) -> bool {
         if self.snssais.is_empty() {
             return true;
         }
-        match doc["sNssais"].as_array() {
-            Some(served) if !served.is_empty() => {
-                served.iter().any(|ext| self.snssais.iter().any(|s| snssai_in(s, ext)))
-            }
-            _ => true,
-        }
+        let slices = served_slices(doc);
+        let served: Vec<&Value> = doc["sNssais"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(slices.iter().map(|(s, _)| s))
+            .collect();
+        served.is_empty() || served.iter().any(|ext| self.snssais.iter().any(|s| snssai_in(s, ext)))
     }
 
-    /// Look for the DNN in SMF and UPF information; an NF that lists no DNNs
-    /// serves any DNN. DNNs compare case-insensitively (TS 23.003 §9.1).
+    /// Look for the DNN in SMF and UPF information, in the requested
+    /// S-NSSAIs if any were (the DNN is to be served in one of them); an NF
+    /// that lists no DNNs serves any DNN. DNNs compare case-insensitively
+    /// (TS 23.003 §9.1).
     fn dnn_matches(&self, doc: &Value) -> bool {
         let Some(dnn) = &self.dnn else {
             return true;
         };
-        let served = served_dnns(doc);
-        served.is_empty() || served.iter().any(|d| d == "*" || d.eq_ignore_ascii_case(dnn))
+        let slices = served_slices(doc);
+        if slices.iter().all(|(_, dnns)| dnns.is_empty()) {
+            return true;
+        }
+        slices
+            .iter()
+            .filter(|(slice, _)| self.snssais.is_empty() || self.snssais.iter().any(|s| snssai_in(s, slice)))
+            .flat_map(|(_, dnns)| dnns)
+            .any(|d| d == "*" || d.eq_ignore_ascii_case(dnn))
     }
 
     /// Keep only the services the requester may use and, if `service-names`
@@ -421,7 +434,31 @@ fn tai_in(tai: &Value, info: &Value) -> bool {
     listed || ranged
 }
 
+/// The S-NSSAIs of a profile's SMF and UPF information, each with the
+/// DNNs it lists.
+fn served_slices(doc: &Value) -> Vec<(Value, Vec<String>)> {
+    let mut slices = Vec::new();
+    for (kind, per_snssai, per_dnn) in [
+        ("smfInfo", "sNssaiSmfInfoList", "dnnSmfInfoList"),
+        ("upfInfo", "sNssaiUpfInfoList", "dnnUpfInfoList"),
+    ] {
+        for info in nf_infos(doc, &[kind]) {
+            for item in info[per_snssai].as_array().into_iter().flatten() {
+                let dnns = item[per_dnn]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d["dnn"].as_str().map(str::to_string))
+                    .collect();
+                slices.push((item["sNssai"].clone(), dnns));
+            }
+        }
+    }
+    slices
+}
+
 /// DNNs listed in a profile's SMF and UPF information.
+#[cfg(test)]
 fn served_dnns(doc: &Value) -> Vec<String> {
     let mut dnns = Vec::new();
     for (info, list, per_snssai, per_dnn) in [
@@ -524,6 +561,31 @@ mod tests {
             with(("tai", r#"{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000002"}"#)).tai_matches(&json!({})),
             "no TAIs listed"
         );
+    }
+
+    #[test]
+    fn slices_and_dnns_of_an_smf() {
+        let smf = json!({ "smfInfo": { "sNssaiSmfInfoList": [
+            { "sNssai": { "sst": 1 }, "dnnSmfInfoList": [{ "dnn": "internet" }] },
+            { "sNssai": { "sst": 1, "sd": "000001" }, "dnnSmfInfoList": [{ "dnn": "ims" }] },
+        ] } });
+        let search = |q: &[(&str, &str)]| {
+            let mut all = vec![("target-nf-type", "SMF"), ("requester-nf-type", "AMF")];
+            all.extend_from_slice(q);
+            Search::from_query(&all.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap()
+        };
+        let one = search(&[("snssais", r#"[{"sst":1}]"#)]);
+        assert!(one.snssai_matches(&smf));
+        assert!(!search(&[("snssais", r#"[{"sst":2}]"#)]).snssai_matches(&smf));
+        assert!(
+            search(&[("snssais", r#"[{"sst":2}]"#)]).snssai_matches(&json!({})),
+            "lists none"
+        );
+        let ims_in_one = search(&[("snssais", r#"[{"sst":1}]"#), ("dnn", "IMS")]);
+        assert!(!ims_in_one.dnn_matches(&smf), "IMS is served in another slice");
+        let ims = search(&[("snssais", r#"[{"sst":1,"sd":"000001"}]"#), ("dnn", "ims")]);
+        assert!(ims.dnn_matches(&smf));
+        assert!(search(&[("dnn", "ims")]).dnn_matches(&smf));
     }
 
     #[test]

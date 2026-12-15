@@ -446,14 +446,35 @@ impl Amf {
         self.tmsis.lock().unwrap_or_else(|e| e.into_inner()).remove(&tmsi);
     }
 
-    async fn smf_api_root(&self) -> anyhow::Result<String> {
+    /// The SMF for a PDU session (TS 23.501 §6.3.2): configured, or else
+    /// discovered through the NRF as one that serves the session's S-NSSAI
+    /// and DNN, in the serving PLMN, where the UE is (TS 29.510
+    /// §6.2.3.2.3.1: `snssais`, `dnn`, `target-plmn-list`, `tai`).
+    async fn smf_api_root(
+        &self,
+        s_nssai: &SNssai,
+        dnn: Option<&str>,
+        tai: Option<&ue::Location>,
+    ) -> anyhow::Result<String> {
         if let Some(root) = &self.config.smf.api_root {
             return Ok(root.trim_end_matches('/').to_string());
         }
         let nrf = self.nrf.as_ref().context("no NRF")?;
-        nrf.discover_api_root("SMF", "AMF", "nsmf-pdusession")
+        let g = &self.config.guami;
+        let mut params = vec![
+            ("snssais", json!([ue::snssai_json(s_nssai)]).to_string()),
+            ("target-plmn-list", json!([{ "mcc": g.mcc, "mnc": g.mnc }]).to_string()),
+        ];
+        if let Some(dnn) = dnn {
+            params.push(("dnn", dnn.to_string()));
+        }
+        if let Some(ue::Location { tai: (plmn, tac), .. }) = tai {
+            let tai = json!({ "plmnId": { "mcc": plmn.mcc, "mnc": plmn.mnc }, "tac": format!("{tac:06x}") });
+            params.push(("tai", tai.to_string()));
+        }
+        nrf.discover_api_root_with("SMF", "AMF", "nsmf-pdusession", &params)
             .await?
-            .context("no SMF found through the NRF")
+            .with_context(|| format!("no SMF found through the NRF for {s_nssai:?} and DNN {dnn:?}"))
     }
 
     /// The PCF to use for `service`: configured, or else discovered through
