@@ -561,10 +561,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
                         tokio::spawn(async move { smf.error_indication(seid, teid, gnb).await });
                     }
                     n4::Report::QosMonitoring(seid, results) => {
-                        // Nothing consumes them yet (Nsmf_EventExposure, ADR 0008).
-                        for (srr, qfi, m) in results {
-                            tracing::info!(seid, srr, qfi, measurement = ?m, "QoS monitoring report");
-                        }
+                        tokio::spawn(smf.qos_measured(seid, results));
                     }
                     n4::Report::MacAddresses(seid, macs) => {
                         tokio::spawn(smf.mac_addresses(seid, macs));

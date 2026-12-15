@@ -56,6 +56,138 @@ pub struct PccRule {
     /// Its usage monitoring data's ID, if it has one (ADR 0017).
     #[serde(default)]
     pub um: Option<String>,
+    /// Its QoS monitoring data's ID, if it has one (ADR 0008).
+    #[serde(default)]
+    pub qm: Option<String>,
+}
+
+/// QoS monitoring data (TS 29.512 `QosMonitoringData`, ADR 0008): what the
+/// UPF measures on the QoS flows of the PCC rules that refer to it, when it
+/// reports, and where the SMF sends the measurements (to `notifyUri`, or
+/// else to the PCF).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QosMonitoring {
+    /// What to measure: PFCP's Requested QoS Monitoring flags.
+    pub requested: u16,
+    pub event_triggered: bool,
+    pub periodic: bool,
+    /// Packet delay thresholds, ms: DL, UL, round trip.
+    pub delay_thresholds: (Option<u32>, Option<u32>, Option<u32>),
+    /// Congestion thresholds: DL, UL.
+    pub congestion_thresholds: (Option<u16>, Option<u16>),
+    /// Data rate thresholds, kbit/s: DL, UL.
+    pub rate_thresholds: (Option<u64>, Option<u64>),
+    /// The minimum wait between event triggered reports, and the
+    /// reporting period, s.
+    pub wait_time: Option<u32>,
+    pub period: Option<u32>,
+    pub notify_uri: Option<String>,
+    pub notify_correlation: Option<String>,
+}
+
+impl QosMonitoring {
+    /// The UPF's control for it, on the QoS flows `qfis`.
+    pub fn control(&self, qfis: Vec<u8>) -> corus_pfcp::ies::QosMonitoringControl {
+        corus_pfcp::ies::QosMonitoringControl {
+            qfis,
+            requested: self.requested,
+            event_triggered: self.event_triggered,
+            periodic: self.periodic,
+            delay_thresholds: self.delay_thresholds,
+            minimum_wait: self.wait_time,
+            measurement_period: self.period,
+            rate_thresholds: self.rate_thresholds,
+            congestion_thresholds: self.congestion_thresholds,
+        }
+    }
+
+    /// A measurement as TS 29.512 `QosMonitoringReport` (and TS 29.508
+    /// `EventNotification`) give one: delays in ms, the delay measurement
+    /// failure, data rates and congestion; only what was asked for.
+    pub fn measured(&self, m: &corus_pfcp::ies::QosMeasurement) -> serde_json::Map<String, Value> {
+        use corus_pfcp::ies::requested_qos as rq;
+        let asked = |flag: u16| self.requested & flag != 0;
+        let mut r = serde_json::Map::new();
+        for (flag, key, delay) in [
+            (rq::DLPD, "dlDelays", m.dl_delay),
+            (rq::ULPD, "ulDelays", m.ul_delay),
+            (rq::RPPD, "rtDelays", m.rt_delay),
+        ] {
+            if let Some(d) = delay.filter(|_| asked(flag)) {
+                r.insert(key.into(), serde_json::json!([d]));
+            }
+        }
+        if m.delay_failure && asked(rq::DLPD | rq::ULPD | rq::RPPD) {
+            r.insert("pdmf".into(), Value::Bool(true));
+        }
+        for (flag, key, rate) in [(rq::DLDR, "dlDataRate", m.dl_rate), (rq::ULDR, "ulDataRate", m.ul_rate)] {
+            if let Some(kbps) = rate.filter(|_| asked(flag)) {
+                r.insert(
+                    key.into(),
+                    Value::String(corus_sbi::bitrate::format(kbps.saturating_mul(1000))),
+                );
+            }
+        }
+        for (flag, key, c) in [
+            (rq::DLCI, "dlCongInfo", m.dl_congestion),
+            (rq::ULCI, "ulCongInfo", m.ul_congestion),
+        ] {
+            if let Some(c) = c.filter(|_| asked(flag)) {
+                r.insert(key.into(), serde_json::json!(c));
+            }
+        }
+        r
+    }
+}
+
+/// QoS monitoring data from a decision, or why it cannot be had.
+fn qos_monitoring(v: &Value) -> Result<QosMonitoring, String> {
+    use corus_pfcp::ies::requested_qos as rq;
+    let mut q = QosMonitoring::default();
+    for p in v["reqQosMonParams"].as_array().into_iter().flatten() {
+        q.requested |= match p.as_str() {
+            Some("DOWNLINK") => rq::DLPD,
+            Some("UPLINK") => rq::ULPD,
+            Some("ROUND_TRIP") => rq::RPPD,
+            Some("DOWNLINK_DATA_RATE") => rq::DLDR,
+            Some("UPLINK_DATA_RATE") => rq::ULDR,
+            Some("DOWNLINK_CONGESTION") => rq::DLCI,
+            Some("UPLINK_CONGESTION") => rq::ULCI,
+            Some("DOWNLINK_AVAILABLE_BITRATE") => rq::DLAB,
+            Some("UPLINK_AVAILABLE_BITRATE") => rq::ULAB,
+            _ => {
+                tracing::warn!(parameter = %p, "QoS monitoring parameter not supported");
+                0
+            }
+        };
+    }
+    if q.requested == 0 {
+        return Err("no reqQosMonParams the SMF supports".into());
+    }
+    for f in v["repFreqs"].as_array().into_iter().flatten() {
+        match f.as_str() {
+            Some("EVENT_TRIGGERED") => q.event_triggered = true,
+            Some("PERIODIC") => q.periodic = true,
+            _ => tracing::warn!(frequency = %f, "QoS monitoring reporting frequency not supported"),
+        }
+    }
+    if !q.event_triggered && !q.periodic {
+        return Err("no repFreqs the SMF supports".into());
+    }
+    let uint = |k: &str| v[k].as_u64().map(|d| d.min(u64::from(u32::MAX)) as u32);
+    q.delay_thresholds = (uint("repThreshDl"), uint("repThreshUl"), uint("repThreshRp"));
+    let congestion = |k: &str| v[k].as_u64().map(|c| c.min(u64::from(u16::MAX)) as u16);
+    q.congestion_thresholds = (congestion("conThreshDl"), congestion("conThreshUl"));
+    let kbps = |k: &str| bitrate(&v[k]).map(|bps| bps.div_ceil(1000));
+    q.rate_thresholds = (kbps("repThreshDatRateDl"), kbps("repThreshDatRateUl"));
+    q.wait_time = uint("waitTime");
+    q.period = uint("repPeriod");
+    if q.periodic && q.period.is_none_or(|p| p == 0) {
+        return Err("periodic reporting without repPeriod".into());
+    }
+    q.notify_uri = v["notifyUri"].as_str().map(str::to_string);
+    q.notify_correlation = v["notifyCorreId"].as_str().map(str::to_string);
+    Ok(q)
 }
 
 /// A usage limit (TS 29.512 `UsageMonitoringData`): volume in total,
@@ -454,6 +586,9 @@ pub struct SessionQos {
     /// The monitoring URRs and their keys.
     #[serde(default)]
     monitoring_urrs: BTreeMap<u32, String>,
+    /// QoS monitoring data, by ID (ADR 0008).
+    #[serde(default)]
+    qos_monitoring: BTreeMap<String, QosMonitoring>,
 }
 
 /// What changed in a session's QoS flows and rules.
@@ -607,6 +742,7 @@ fn pcc_rule(v: &Value, ethernet: bool) -> Result<PccRule, (&'static str, String)
         tc: v["refTcData"][0].as_str().map(str::to_string),
         chg: v["refChgData"][0].as_str().map(str::to_string),
         um: v["refUmData"][0].as_str().map(str::to_string),
+        qm: v["refQosMon"][0].as_str().map(str::to_string),
     })
 }
 
@@ -758,6 +894,21 @@ impl SessionQos {
                 self.monitoring.remove(id);
             } else {
                 self.monitoring.insert(id.clone(), usage_monitoring(v));
+            }
+        }
+        for (id, v) in decision["qosMonDecs"].as_object().into_iter().flatten() {
+            if v.is_null() {
+                self.qos_monitoring.remove(id);
+                continue;
+            }
+            match qos_monitoring(v) {
+                Ok(q) => {
+                    self.qos_monitoring.insert(id.clone(), q);
+                }
+                Err(e) => {
+                    tracing::warn!(qm = %id, error = %e, "QoS monitoring data not applied");
+                    self.qos_monitoring.remove(id);
+                }
             }
         }
         // The session rule's key (TS 29.512 `SessionRule.refUmData`).
@@ -973,6 +1124,49 @@ impl SessionQos {
                 self.monitoring_urrs.insert(id, key);
             }
         }
+    }
+
+    /// The UPF's QoS monitoring (SRR 1, ADR 0008): for each QoS
+    /// monitoring data in use, its control on the QoS flows of the PCC
+    /// rules that refer to it.
+    pub fn qos_monitoring(&self) -> Vec<corus_pfcp::ies::QosMonitoringControl> {
+        let mut flows: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+        for r in self.rules.values() {
+            let Some(qm) = r.qm.as_deref() else { continue };
+            if !self.qos_monitoring.contains_key(qm) {
+                continue;
+            }
+            if let Some(&qfi) = self.qfis.get(&r.qos) {
+                let qfis = flows.entry(qm).or_default();
+                if !qfis.contains(&qfi) {
+                    qfis.push(qfi);
+                }
+            }
+        }
+        flows
+            .into_iter()
+            .map(|(qm, mut qfis)| {
+                qfis.sort_unstable();
+                self.qos_monitoring[qm].control(qfis)
+            })
+            .collect()
+    }
+
+    /// The QoS monitoring data measuring QoS flow `qfi`, and the PCC rules
+    /// on that flow that refer to each.
+    pub fn qos_monitoring_on(&self, qfi: u8) -> Vec<(&QosMonitoring, Vec<String>)> {
+        let mut by: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (id, r) in &self.rules {
+            if let Some(qm) = r.qm.as_deref()
+                && self.qfis.get(&r.qos) == Some(&qfi)
+                && self.qos_monitoring.contains_key(qm)
+            {
+                by.entry(qm).or_default().push(id.clone());
+            }
+        }
+        by.into_iter()
+            .map(|(qm, rules)| (&self.qos_monitoring[qm], rules))
+            .collect()
     }
 
     /// Every URR but URR 1: the charging and monitoring ones.
@@ -1809,5 +2003,53 @@ mod tests {
             .concat()[..],
             "IPv6 remote address/prefix length"
         );
+    }
+
+    /// QoS monitoring data (ADR 0008): one control per data in use, on the
+    /// flows of the rules that refer to it; data that cannot be had (no
+    /// frequency, periodic without a period) or is missing monitors
+    /// nothing; reports carry what was asked alone.
+    #[test]
+    fn qos_monitoring_by_data() {
+        use corus_pfcp::ies::{QosMeasurement, requested_qos as rq};
+        let rule = |qos: &str, qm: &str| {
+            json!({
+                "flowInfos": [{ "flowDescription": "permit out 17 from 10.0.0.1 to assigned" }],
+                "precedence": 10, "refQosData": [qos], "refQosMon": [qm],
+            })
+        };
+        let mut s = SessionQos::default();
+        s.apply(&json!({
+            "pccRules": {
+                "a": rule("q1", "delay"), "b": rule("q2", "delay"), "c": rule("q2", "periodic"), "d": rule("q1", "missing"),
+            },
+            "qosDecs": { "q1": { "5qi": 9 }, "q2": { "5qi": 8 } },
+            "qosMonDecs": {
+                "delay": { "qmId": "delay", "reqQosMonParams": ["DOWNLINK", "ROUND_TRIP"], "repFreqs": ["EVENT_TRIGGERED"],
+                    "repThreshDl": 30, "waitTime": 5 },
+                "periodic": { "qmId": "periodic", "reqQosMonParams": ["UPLINK"], "repFreqs": ["PERIODIC"] },
+            },
+        }));
+        let controls = s.qos_monitoring();
+        assert_eq!(controls.len(), 1, "periodic has no repPeriod");
+        assert_eq!(controls[0].qfis, vec![2, 3]);
+        assert_eq!(controls[0].requested, rq::DLPD | rq::RPPD);
+        assert_eq!(controls[0].delay_thresholds, (Some(30), None, None));
+        assert_eq!(controls[0].minimum_wait, Some(5));
+
+        let on = s.qos_monitoring_on(3);
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].1, vec!["b".to_string()]);
+        let measured = on[0].0.measured(&QosMeasurement {
+            dl_delay: Some(7),
+            ul_delay: Some(3),
+            delay_failure: true,
+            ul_rate: Some(1_000),
+            ..Default::default()
+        });
+        assert_eq!(Value::Object(measured), json!({ "dlDelays": [7], "pdmf": true }));
+
+        s.apply(&json!({ "qosMonDecs": { "delay": null } }));
+        assert!(s.qos_monitoring().is_empty());
     }
 }

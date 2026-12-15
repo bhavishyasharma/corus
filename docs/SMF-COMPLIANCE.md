@@ -371,10 +371,25 @@ Items that need the UPF too name the item in
     reports.
   - Group subscriptions (`groupId`): sessions of UEs whose session
     management data has the internal group ID.
-- [ ] **F8d** The SMF events that need more design: early UP_PATH_CH
+- [ ] **F8d** The SMF events that need more design. Done:
+  - [x] QOS_MON (ADR 0008; the UPF side is UPF F5). The PCF's QoS
+    monitoring data (`qosMonDecs`, a PCC rule's `refQosMon`) becomes
+    SRR 1 at the UPF: one control per data in use, on the QoS flows of
+    the rules that refer to it. It is created at establishment and
+    updated or removed when a policy update changes it. Each UPF
+    measurement goes to the data's `notifyUri` (with its
+    `notifyCorreId`), or else to the PCF (`qosMonReports`, if it asked
+    for QOS_MONITORING), with only what the data asked for. QOS_MON
+    subscribers get all of it. Data the SMF cannot use (no supported
+    parameter or frequency, periodic without `repPeriod`) is logged and
+    left out; its rules stay in force, unmonitored. Not built:
+    `directNotifInd` (the UPF reporting itself, UPF DRQOS),
+    `qosMonParamType`, the averaging window and the available bitrate
+    thresholds, and reports as `qosMonDatRateReps`.
+
+  Open: early UP_PATH_CH
   notification and the AF's acknowledgement (`ackUri`, `AckOfNotify`);
-  QOS_MON (the UPF side is UPF F5, QoS monitoring; the SMF would set
-  SRRs from the PCC rules' QoS monitoring data); TRAFF_ROUTE_REQ_OUTCOME
+  TRAFF_ROUTE_REQ_OUTCOME
   (the outcome of installing traffic routing, ADR 0016); QOS_FLOW_CHANGE;
   DISPERSION (`transacInfos`, `dataVolInfoData`); SIM_CONN_FAIL (SSC
   mode 3, ADR 0018); SMCC_EXP (needs SM congestion control);

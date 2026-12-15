@@ -2187,6 +2187,17 @@ impl Smf {
             let (kept, _) = qos.refuse(&context.qos, &qos);
             qos = kept;
         }
+        // QoS monitoring (ADR 0008).
+        if let Err(e) = session::update_qos_monitoring(
+            self.n4(context.upf),
+            context.upf_seid,
+            &context.qos.qos_monitoring(),
+            &qos.qos_monitoring(),
+        )
+        .await
+        {
+            tracing::warn!(%supi, error = %e, "updating the QoS monitoring on the UPF failed");
+        }
         // The session-level monitoring key on the default PDRs.
         if qos.default_urrs() != context.qos.default_urrs()
             && let Err(e) = session::set_default_urrs(self.n4(context.upf), context.upf_seid, &qos.default_urrs()).await
@@ -2925,9 +2936,6 @@ async fn release(State(smf): State<Arc<Smf>>, Path(reference): Path<String>) -> 
 }
 
 impl Smf {
-    /// Where the UE has the session now (the AMF or V-SMF tells after a
-    /// mobility event): subscribers to PLMN_CH, AC_TY_CH and RAT_TY_CH
-    /// hear. Whether anything changed.
     /// The session's user plane went up or down (UP_STATUS_INFO); with the
     /// access network's NGAP cause, if it gave one (COMM_FAIL).
     pub(crate) fn up_status(&self, context: &SmContext, cause: Option<(u8, u8)>) {
@@ -2940,6 +2948,9 @@ impl Smf {
         self.events.happened(&session, &happened);
     }
 
+    /// Where the UE has the session now (the AMF or V-SMF tells after a
+    /// mobility event): subscribers to PLMN_CH, AC_TY_CH and RAT_TY_CH
+    /// hear. Whether anything changed.
     pub(crate) fn access_changed(&self, reference: &str, access: crate::events::Access) -> bool {
         if access == crate::events::Access::default() {
             return false;
@@ -3829,6 +3840,59 @@ impl Smf {
     /// (TS 29.244 §5.13.5): logged, and reported to the PCF if it asked
     /// (`UE_MAC_CH`), an address an update (`ueMac`, `relUeMac`; TS 29.512
     /// §4.2.4.2). The PCF's new decision, if any, is applied.
+    /// QoS monitoring reports from the UPF (ADR 0008). Each QoS monitoring
+    /// data measuring the flow has what it asked for: at its `notifyUri`
+    /// (`QOS_MON`, with its `notifyCorreId`), or else at the PCF
+    /// (`qosMonReports`, if it asked for `QOS_MONITORING`). `QOS_MON`
+    /// subscribers have all of it.
+    pub async fn qos_measured(
+        self: Arc<Self>,
+        local_seid: u64,
+        results: Vec<(u8, u8, corus_pfcp::ies::QosMeasurement)>,
+    ) {
+        use crate::events::{Happened, Session};
+        let Some((reference, context)) = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, c)| c.local_seid == local_seid)
+            .map(|(r, c)| (r.clone(), c.clone()))
+        else {
+            return;
+        };
+        let (supi, psi) = (&context.supi, context.pdu_session_id);
+        let mut to_pcf = Vec::new();
+        for (srr, qfi, m) in results {
+            tracing::info!(%supi, psi, srr, qfi, measurement = ?m, "QoS monitoring report");
+            let mut all = serde_json::Map::new();
+            for (data, rules) in context.qos.qos_monitoring_on(qfi) {
+                let measured = data.measured(&m);
+                if measured.is_empty() {
+                    continue;
+                }
+                all.extend(measured.clone());
+                if let Some(uri) = &data.notify_uri {
+                    let session = Session::from(&context).with_qos_measurement(qfi, measured);
+                    let id = data.notify_correlation.as_deref().unwrap_or_default();
+                    self.events.notify(uri, id, &session, Happened::QosMon);
+                } else {
+                    let mut report = measured;
+                    report.insert("refPccRuleIds".into(), json!(rules));
+                    to_pcf.push(Value::Object(report));
+                }
+            }
+            if !all.is_empty() {
+                let session = Session::from(&context).with_qos_measurement(qfi, all);
+                self.events.happened(&session, &[Happened::QosMon]);
+            }
+        }
+        if !to_pcf.is_empty() && context.control.armed("QOS_MONITORING") {
+            let data = json!({ "repPolicyCtrlReqTriggers": ["QOS_MONITORING"], "qosMonReports": to_pcf });
+            self.update_sm_policy(&reference, data, true).await;
+        }
+    }
+
     pub async fn mac_addresses(self: Arc<Self>, local_seid: u64, report: crate::n4::MacReport) {
         let Some((reference, context)) = self
             .contexts

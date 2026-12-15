@@ -1069,8 +1069,6 @@ pub struct Rules {
     /// with their status reported at release (RCSR) to carry over to the
     /// UE's next PDU session.
     pub packet_rate: Option<ies::PacketRate>,
-    /// QoS monitoring (TS 29.244 §5.39) for SRR 1.
-    pub qos_monitoring: Vec<ies::QosMonitoringControl>,
     /// An N6 tunnel to the data network (explicit N6 traffic routing, TS
     /// 23.501 §5.6.7): the session's uplink goes through it, and its
     /// downlink comes back through it.
@@ -1460,10 +1458,10 @@ pub async fn establish(
             .to_ie(),
         );
     }
-    if !rules.qos_monitoring.is_empty() {
-        let mut srr = vec![ies::srr_id(1)];
-        srr.extend(rules.qos_monitoring.iter().map(ies::QosMonitoringControl::to_ie));
-        flows.push(Ie::grouped(t::CREATE_SRR, srr));
+    // QoS monitoring (TS 29.244 §5.39, ADR 0008) in SRR 1.
+    let monitoring = rules.qos.qos_monitoring();
+    if !monitoring.is_empty() {
+        flows.push(qos_monitoring_srr(t::CREATE_SRR, &monitoring));
     }
     let smf = match n4.node_id() {
         NodeId::Ipv4(a) => Some(*a),
@@ -2021,6 +2019,32 @@ async fn update_downlink(
 pub async fn update_ambr(n4: &N4, upf_seid: u64, ambr_kbps: (u64, u64)) -> Result<(), N4Error> {
     let update = Ie::grouped(t::UPDATE_QER, vec![ies::qer_id(1), ies::mbr(ambr_kbps.0, ambr_kbps.1)]);
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
+        .await
+        .map(drop)
+}
+
+/// SRR 1 with the QoS monitoring `controls`, as a Create or Update SRR.
+fn qos_monitoring_srr(ie_type: u16, controls: &[ies::QosMonitoringControl]) -> Ie {
+    let mut srr = vec![ies::srr_id(1)];
+    srr.extend(controls.iter().map(ies::QosMonitoringControl::to_ie));
+    Ie::grouped(ie_type, srr)
+}
+
+/// SRR 1's QoS monitoring from `old` to `new` (ADR 0008): created, its
+/// controls replaced (§5.39.2: what stops is reported), or removed.
+pub async fn update_qos_monitoring(
+    n4: &N4,
+    upf_seid: u64,
+    old: &[ies::QosMonitoringControl],
+    new: &[ies::QosMonitoringControl],
+) -> Result<(), N4Error> {
+    let srr = match (old.is_empty(), new.is_empty()) {
+        _ if old == new => return Ok(()),
+        (true, _) => qos_monitoring_srr(t::CREATE_SRR, new),
+        (false, false) => qos_monitoring_srr(t::UPDATE_SRR, new),
+        (false, true) => Ie::grouped(t::REMOVE_SRR, vec![ies::srr_id(1)]),
+    };
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![srr])
         .await
         .map(drop)
 }

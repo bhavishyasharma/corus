@@ -27,6 +27,14 @@
 //!   deactivated (`pduSessInfos`).
 //! - `UPF_INFO`: the UPF serving the session (`upfInfo`): at
 //!   establishment, and when it changes.
+//! - `QOS_MON`: the UPF measured a QoS flow of the session (ADR 0008):
+//!   the `qfi`, and the packet delays (`dlDelays`, `ulDelays`,
+//!   `rtDelays`, `pdmf`), data rates (`dlDataRate`, `ulDataRate`) and
+//!   congestion (`dlCongInfo`, `ulCongInfo`) that the PCF's QoS
+//!   monitoring data asked for. The UPF measures only what a PCC rule's
+//!   QoS monitoring data (`refQosMon`) asks; the same measurements go to
+//!   the data's `notifyUri` if it has one, else to the PCF
+//!   (`QOS_MONITORING`).
 //! - `UP_PATH_CH`: the session's local breakout moves to another DNAI, or
 //!   starts or ends (ADR 0016), with the source and target DNAIs, reported
 //!   once the path has changed (`LATE`).
@@ -41,9 +49,9 @@
 //! (`groupId`: the internal group IDs of the UE's session management
 //! subscription data), or any UE (`anyUeInd`).
 //!
-//! Subscriptions are kept in the SMF's memory. The other events (QoS
-//! monitoring and the rest), and early notification of a UP path change
-//! with its acknowledgement, are not supported (SMF compliance F8d, F8e).
+//! Subscriptions are kept in the SMF's memory. The other events, and
+//! early notification of a UP path change with its acknowledgement, are
+//! not supported (SMF compliance F8d, F8e).
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -79,7 +87,9 @@ const UP_PATH: &str = "UP_PATH_CH";
 const COMM_FAIL: &str = "COMM_FAIL";
 const UP_STATUS: &str = "UP_STATUS_INFO";
 const UPF_INFO: &str = "UPF_INFO";
+const QOS_MON: &str = "QOS_MON";
 const SUPPORTED: &[&str] = &[
+    QOS_MON,
     UP_PATH,
     COMM_FAIL,
     UP_STATUS,
@@ -129,6 +139,9 @@ pub(crate) enum Happened {
     UpStatus,
     /// The UPF serving the session, at establishment or after a change.
     UpfInfo,
+    /// The UPF measured a QoS flow of the session: the session's
+    /// [`Session::with_qos_measurement`].
+    QosMon,
 }
 
 /// Downlink data that came for a UE in CM-IDLE: the QoS flow, and the
@@ -155,6 +168,7 @@ impl Happened {
             Happened::CommFailure => COMM_FAIL,
             Happened::UpStatus => UP_STATUS,
             Happened::UpfInfo => UPF_INFO,
+            Happened::QosMon => QOS_MON,
         }
     }
 }
@@ -198,6 +212,8 @@ pub(crate) struct Session {
     local_seid: u64,
     /// The UPF serving it, by index.
     upf: usize,
+    /// A QoS flow measured, and what was (`QosMonitoringReport` fields).
+    qos_measurement: Option<(u8, serde_json::Map<String, Value>)>,
 }
 
 impl Session {
@@ -210,6 +226,12 @@ impl Session {
     /// With the access network's NGAP cause (group, value).
     pub fn with_comm_failure(mut self, (group, value): (u8, u8)) -> Self {
         self.comm_failure = Some(json!({ "ranReleaseCode": { "group": group, "value": value } }));
+        self
+    }
+
+    /// With QoS flow `qfi`'s measurement (`dlDelays`, `ulDataRate`, ...).
+    pub fn with_qos_measurement(mut self, qfi: u8, measured: serde_json::Map<String, Value>) -> Self {
+        self.qos_measurement = Some((qfi, measured));
         self
     }
 
@@ -246,6 +268,7 @@ impl From<&SmContext> for Session {
             up_active: c.gnb_n3.is_some(),
             local_seid: c.local_seid,
             upf: c.upf,
+            qos_measurement: None,
         }
     }
 }
@@ -494,6 +517,19 @@ impl Events {
         subscriptions.retain(|_, s| !s.expired());
     }
 
+    /// Report `happened` straight to `uri` with `notif_id`, outside any
+    /// subscription: QoS monitoring a PCF decision asks to go to its
+    /// `notifyUri`, with its `notifyCorreId` (TS 29.512
+    /// `QosMonitoringData`).
+    pub fn notify(&self, uri: &str, notif_id: &str, session: &Session, happened: Happened) {
+        let upfs = self.upfs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(r) = report(happened, session, &upfs) else {
+            return;
+        };
+        let notification = json!({ "notifId": notif_id, "eventNotifs": [r] });
+        let _ = self.queue.send((uri.to_string(), notification));
+    }
+
     /// The number of subscriptions.
     pub fn count(&self) -> usize {
         self.subscriptions.lock().unwrap_or_else(|e| e.into_inner()).len()
@@ -566,6 +602,13 @@ fn report(happened: Happened, session: &Session, upfs: &[Value]) -> Option<Value
             }]);
         }
         Happened::UpfInfo => r["upfInfo"] = upfs.get(session.upf)?.clone(),
+        Happened::QosMon => {
+            let (qfi, measured) = session.qos_measurement.as_ref()?;
+            r["qfi"] = json!(qfi);
+            for (k, v) in measured {
+                r[k] = v.clone();
+            }
+        }
         Happened::UpPath => {
             let (source, target) = session.dnai_change.as_ref()?;
             if let Some(d) = source {

@@ -1098,6 +1098,28 @@ impl FakeUpf {
         self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
     }
 
+    /// A QoS Monitoring Report of SRR 1 for QoS flow `qfi` of the last
+    /// session (Report Type SESR).
+    pub async fn report_qos_monitoring(&self, qfi: u8, measurement: corus_pfcp::ies::QosMeasurement) {
+        use corus_pfcp::types::{ie as t, message as m};
+        use corus_pfcp::{Ie, Message, ies};
+        let (smf, seid) = self.last_session.lock().unwrap().expect("a session");
+        let report = Ie::grouped(
+            t::SESSION_REPORT,
+            vec![
+                ies::srr_id(1),
+                Ie::grouped(t::QOS_MONITORING_REPORT, vec![ies::qfi(qfi), measurement.to_ie()]),
+            ],
+        );
+        let request = Message::new(
+            m::SESSION_REPORT_REQUEST,
+            Some(seid),
+            self.next_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            vec![Ie::new(t::REPORT_TYPE, vec![0x20]), report],
+        );
+        self.socket.send_to(&request.encode().unwrap(), smf).await.unwrap();
+    }
+
     /// Report the last session's usage to the SMF (Usage Reports, URRs 1
     /// and 2),
     /// as for a volume quota used up (VOLQU) or periodically.

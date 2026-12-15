@@ -3893,9 +3893,10 @@ async fn session_events_exposed() {
     };
     let (notify, mut notifications) = notification_sink().await;
 
-    // Unsupported events and group subscriptions are refused.
+    // Unsupported events, malformed group IDs and subscriptions to no UE
+    // are refused.
     for body in [
-        json!({ "anyUeInd": true, "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "QOS_MON" }] }),
+        json!({ "anyUeInd": true, "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "SATB_CH" }] }),
         json!({ "groupId": "g", "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "PDU_SES_EST" }] }),
         json!({ "notifId": "x", "notifUri": notify, "eventSubs": [{ "event": "PDU_SES_EST" }] }),
     ] {
@@ -5764,4 +5765,139 @@ async fn up_status_comm_failure_and_discarded_data() {
     upf.report_downlink_data().await;
     let n = next_notification(&mut notifications).await;
     assert_eq!(n["eventNotifs"][0]["dddStatus"], "BUFFERED");
+}
+
+/// QoS monitoring (ADR 0008): the voice rule's QoS monitoring data
+/// (`refQosMon`) goes to the UPF as SRR 1 on the voice flow; what the UPF
+/// measures goes to the PCF (QOS_MONITORING, only what was asked) and to
+/// QOS_MON subscribers. Changed to have a `notifyUri`, the SRR is updated
+/// and the measurements go there instead of the PCF; removed, the SRR goes.
+#[tokio::test]
+async fn qos_monitoring_reported() {
+    use corus_pfcp::ies::{QosMeasurement, QosMonitoringControl, requested_qos as rq};
+    use serde_json::json;
+    let mut decision = voice_decision();
+    decision["policyCtrlReqTriggers"] = json!(["QOS_MONITORING"]);
+    decision["pccRules"]["voice"]["refQosMon"] = json!(["qm-voice"]);
+    decision["qosMonDecs"] = json!({ "qm-voice": {
+        "qmId": "qm-voice",
+        "reqQosMonParams": ["DOWNLINK", "UPLINK", "DOWNLINK_DATA_RATE"],
+        "repFreqs": ["PERIODIC"],
+        "repPeriod": 10,
+    } });
+    let pcf = FakePcf::start(decision).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let (subscribed, mut subscriber) = notification_sink().await;
+    let (direct, mut directly) = notification_sink().await;
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    client
+        .post::<_, serde_json::Value>(
+            &format!(
+                "{}/nsmf-event-exposure/v1/subscriptions",
+                core.smf_api.as_ref().unwrap()
+            ),
+            &json!({
+                "anyUeInd": true,
+                "notifId": "qos",
+                "notifUri": subscribed,
+                "eventSubs": [{ "event": "QOS_MON" }],
+            }),
+        )
+        .await
+        .unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let establishment = &upf.received(m::SESSION_ESTABLISHMENT_REQUEST)[0];
+    let srr = establishment.ie(t::CREATE_SRR).expect("SRR 1");
+    assert_eq!(srr.child(t::SRR_ID), Some(&corus_pfcp::ies::srr_id(1)));
+    let control =
+        QosMonitoringControl::from_ie(srr.child(t::QOS_MONITORING_PER_QOS_FLOW_CONTROL_INFORMATION).unwrap()).unwrap();
+    assert_eq!(control.qfis, vec![2], "the voice flow");
+    assert_eq!(control.requested, rq::DLPD | rq::ULPD | rq::DLDR);
+    assert!(control.periodic && !control.event_triggered);
+    assert_eq!(control.measurement_period, Some(10));
+
+    let measured = QosMeasurement {
+        dl_delay: Some(12),
+        ul_delay: Some(8),
+        rt_delay: Some(20),
+        dl_rate: Some(64),
+        ..Default::default()
+    };
+    upf.report_qos_monitoring(2, measured).await;
+    let update = pcf
+        .update_where(|u| u["repPolicyCtrlReqTriggers"][0] == "QOS_MONITORING")
+        .await;
+    assert_eq!(
+        update["qosMonReports"],
+        json!([{ "refPccRuleIds": ["voice"], "dlDelays": [12], "ulDelays": [8], "dlDataRate": "64 Kbps" }]),
+        "only what was asked for"
+    );
+    let n = next_notification(&mut subscriber).await;
+    assert_eq!(n["notifId"], "qos");
+    let report = &n["eventNotifs"][0];
+    assert_eq!(report["event"], "QOS_MON");
+    assert_eq!((report["qfi"].as_u64(), &report["dlDelays"]), (Some(2), &json!([12])));
+    assert!(report.get("rtDelays").is_none());
+
+    // To the AF straight, and round trip only, on a threshold.
+    let (status, _) = pcf
+        .update_notify(json!({ "qosMonDecs": { "qm-voice": {
+            "qmId": "qm-voice",
+            "reqQosMonParams": ["ROUND_TRIP"],
+            "repFreqs": ["EVENT_TRIGGERED"],
+            "repThreshRp": 50,
+            "notifyUri": direct,
+            "notifyCorreId": "af-1",
+        } } }))
+        .await;
+    assert_eq!(status, 204);
+    let update_srr = || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .find_map(|r| r.ie(t::UPDATE_SRR).cloned())
+    };
+    until("SRR 1 updated", || update_srr().is_some()).await;
+    let updated = update_srr().unwrap();
+    let control = QosMonitoringControl::from_ie(
+        updated
+            .child(t::QOS_MONITORING_PER_QOS_FLOW_CONTROL_INFORMATION)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!((control.qfis, control.requested), (vec![2], rq::RPPD));
+    assert!(control.event_triggered && !control.periodic);
+    assert_eq!(control.delay_thresholds, (None, None, Some(50)));
+
+    upf.report_qos_monitoring(2, measured).await;
+    let n = next_notification(&mut directly).await;
+    assert_eq!(n["notifId"], "af-1");
+    let report = &n["eventNotifs"][0];
+    assert_eq!(report["event"], "QOS_MON");
+    assert_eq!(report["rtDelays"], json!([20]));
+    assert!(report.get("dlDelays").is_none());
+    assert_eq!(
+        next_notification(&mut subscriber).await["eventNotifs"][0]["rtDelays"],
+        json!([20])
+    );
+
+    let (status, _) = pcf.update_notify(json!({ "qosMonDecs": { "qm-voice": null } })).await;
+    assert_eq!(status, 204);
+    until("SRR 1 removed", || {
+        upf.received(m::SESSION_MODIFICATION_REQUEST)
+            .iter()
+            .any(|r| r.ie(t::REMOVE_SRR).is_some())
+    })
+    .await;
+    let reports = pcf
+        .updates()
+        .iter()
+        .filter(|u| u["repPolicyCtrlReqTriggers"][0] == "QOS_MONITORING")
+        .count();
+    assert_eq!(reports, 1, "the second report went to the AF, not the PCF");
 }

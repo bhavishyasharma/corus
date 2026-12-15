@@ -109,9 +109,16 @@ complete.
    UPF); UE level measurements (ULM, with trace); and Remaining Data
    Reporting.
 
-The SMF side, which maps a PCC rule's QoS Monitoring policy or an
-Nsmf_EventExposure subscription to SRRs, follows once the UPF side
-exists. Until then, the pfcp-session example drives SRRs for the lab.
+The SMF side, as built (SMF compliance F8d): the PCF's QoS monitoring
+data (TS 29.512 `QosMonitoringData`, which PCC rules name in
+`refQosMon`) maps to SRR 1. There is one QoS Monitoring per QoS flow
+Control Information per data in use, on the QFIs of the rules that
+refer to it. The SMF creates the SRR at establishment, and updates or
+removes it as policy updates change the data. The UPF's QoS Monitoring
+Reports go to the data's `notifyUri` as `QOS_MON` event notifications,
+or else to the PCF in `qosMonReports` (trigger `QOS_MONITORING`), and to
+`QOS_MON` subscribers of Nsmf_EventExposure. A subscription alone does
+not start any measuring: only the PCF's data does.
 
 ## Consequences
 
