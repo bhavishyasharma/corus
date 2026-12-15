@@ -72,17 +72,23 @@ log, so the gNB waits for an answer that never comes.
 
 ## P2: 5GMM and NAS security (TS 24.501, TS 33.501)
 
-- [ ] **M1** 5G-GUTI reallocation (TS 33.501 §6.12.3, TS 24.501
-  §5.5.1.3.4): a new 5G-GUTI in the REGISTRATION ACCEPT of a mobility
-  registration update (and periodic), with REGISTRATION COMPLETE awaited
-  under T3550; after a SERVICE REQUEST in answer to paging, a new 5G-GUTI
-  by CONFIGURATION UPDATE COMMAND (M2). Today an update keeps the old one
-  for ever.
-- [ ] **M2** Generic UE configuration update (TS 24.501 §5.4.4):
-  CONFIGURATION UPDATE COMMAND with T3555 (acknowledgement requested when
-  it carries a 5G-GUTI, TAI list or Allowed NSSAI), and COMPLETE. The
-  means for M1, for a new Allowed NSSAI after a subscription change (M7),
-  network name and time zone (NITZ), and LADN Information (S6).
+- [x] **M1** 5G-GUTI reallocation (TS 33.501 §6.12.3, TS 24.501
+  §5.5.1.3.4): a new 5G-GUTI in the REGISTRATION ACCEPT of each mobility
+  and periodic registration update (from CM-IDLE or CM-CONNECTED), with
+  REGISTRATION COMPLETE awaited under T3550 (before the connection is
+  released, when nothing else is pending); after a SERVICE REQUEST that
+  answers paging, a new 5G-GUTI by CONFIGURATION UPDATE COMMAND (M2).
+  Until the UE confirms it, by its COMPLETE or by an initial NAS message
+  with the new 5G-GUTI, the old one reaches the UE too and is the one it
+  is paged with; on the fifth expiry both stay valid. Not done: a UE
+  context restored from the UDSF knows only the newest 5G-GUTI.
+- [x] **M2** Generic UE configuration update (TS 24.501 §5.4.4):
+  CONFIGURATION UPDATE COMMAND with acknowledgement requested and
+  CONFIGURATION UPDATE COMPLETE, sent again on T3555 expiry (`t3555`,
+  default 6 s) and given up on the fifth, while the UE's other messages
+  are served. It carries a new 5G-GUTI for now; the Allowed NSSAI after a
+  subscription change (U2), NITZ and LADN Information (S6) come with the
+  items that need them.
 - [ ] **M3** Network-initiated deregistration (TS 24.501 §5.5.2.3, TS
   23.502 §4.2.2.3.3): DEREGISTRATION REQUEST (UE terminated) with T3522,
   re-registration required or a 5GMM cause, and the UE's DEREGISTRATION

@@ -7,6 +7,7 @@
 //! The procedures read as sequential code: each NAS exchange sends a message
 //! and waits for the answer, retransmitting on T3560 or T3550 expiry.
 
+mod configuration;
 pub(crate) mod context;
 mod equipment;
 mod handover;
@@ -204,6 +205,14 @@ pub(crate) struct Ue {
     slice_selection: Option<slices::Selection>,
     security: Option<SecurityContext>,
     guti: Option<Guti>,
+    /// The UE's previous 5G-GUTI, still valid until it confirms `guti`
+    /// ([`configuration`]).
+    old_guti: Option<Guti>,
+    /// A REGISTRATION ACCEPT or CONFIGURATION UPDATE COMMAND waiting for
+    /// the UE's COMPLETE.
+    pending: Option<configuration::Pending>,
+    /// The UE answered paging: it gets a new 5G-GUTI once connected.
+    new_guti_due: bool,
     sessions: std::collections::HashMap<u8, sessions::PduSession>,
     /// From the UDM; `None` if it could not be fetched.
     subscription: Option<subscription::Subscription>,
@@ -261,6 +270,9 @@ impl Ue {
             slice_selection: None,
             security: None,
             guti: None,
+            old_guti: None,
+            pending: None,
+            new_guti_due: false,
             sessions: Default::default(),
             subscription: None,
             am_policy: None,
@@ -345,7 +357,7 @@ impl Ue {
                 let _ = self.release(cause).await;
             }
         }
-        if let Some(guti) = &self.guti {
+        for guti in [&self.guti, &self.old_guti].into_iter().flatten() {
             self.amf.free_tmsi(guti.tmsi);
         }
         if let Some(supi) = self.supi.clone() {
@@ -686,7 +698,7 @@ impl Ue {
         };
         self.guti = Some(guti.clone());
         let allowed = self.allowed_nssai();
-        let mut accept = self.registration_accept(Some(&guti));
+        let mut accept = self.registration_accept(Some(&guti), false);
         if kind != corus_nas::gmm::RegistrationType::INITIAL {
             accept
                 .ies
@@ -780,9 +792,9 @@ impl Ue {
         }
     }
 
-    /// REGISTRATION ACCEPT: a new 5G-GUTI if given, else (for an update)
-    /// the UE's PDU sessions; the TAI list, the Allowed NSSAI and T3512.
-    fn registration_accept(&self, guti: Option<&Guti>) -> GmmMessage {
+    /// REGISTRATION ACCEPT: a new 5G-GUTI if given, the UE's PDU sessions
+    /// for an update; the TAI list, the Allowed NSSAI and T3512.
+    fn registration_accept(&self, guti: Option<&Guti>, update: bool) -> GmmMessage {
         let mut accept = GmmMessage::new(GmmBody::RegistrationAccept {
             // 3GPP access; SMS over NAS allowed if it is activated (TS
             // 24.501 §9.11.3.6).
@@ -793,7 +805,8 @@ impl Ue {
                 .ies
                 .set(iei::GUTI, MobileIdentity::Guti(guti.clone()).encode().expect("encodes"))
                 .expect("defined");
-        } else {
+        }
+        if update {
             accept
                 .ies
                 .set(
@@ -937,17 +950,39 @@ impl Ue {
 
     async fn registered(&mut self) -> Step<Leave> {
         self.send_n1_pending().await?;
+        // A UE that answered paging gets a new 5G-GUTI (TS 33.501 §6.12.3).
+        if std::mem::take(&mut self.new_guti_due) {
+            self.configuration_update_guti().await?;
+        }
         // The UE's kept context is renewed before it would expire.
         let renew = self.amf.mobile_reachable() / 2;
         loop {
             self.keep(true, false);
-            let event = match tokio::time::timeout(renew, self.recv()).await {
+            let renew_at = tokio::time::Instant::now() + renew;
+            let wake = self.pending_deadline().map_or(renew_at, |d| d.min(renew_at));
+            let event = match tokio::time::timeout_at(wake, self.recv()).await {
                 Ok(event) => event,
+                Err(_)
+                    if self
+                        .pending_deadline()
+                        .is_some_and(|d| d <= tokio::time::Instant::now()) =>
+                {
+                    self.pending_expired().await?;
+                    continue;
+                }
                 Err(_) => {
                     self.keep(true, true);
                     continue;
                 }
             };
+            // Out of CM-CONNECTED, a pending procedure is over; both
+            // 5G-GUTIs stay valid.
+            if matches!(
+                event,
+                Some(UeEvent::N2Lost(_) | UeEvent::ReleaseComplete | UeEvent::ReleaseRequest(_))
+            ) {
+                self.pending = None;
+            }
             match event {
                 None | Some(UeEvent::Superseded) => return Err(Abort::Gone),
                 // The gNB lost the UE, or the association went down: the UE
@@ -1017,6 +1052,10 @@ impl Ue {
                 Some(UeEvent::SessionModifyResponse(modified)) => self.session_modify_response(modified).await?,
                 Some(UeEvent::Uplink(octets)) => {
                     let Some(message) = self.uplink(&octets) else { continue };
+                    if self.completes_pending(&message) {
+                        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, "new 5G-GUTI confirmed");
+                        continue;
+                    }
                     match message.body {
                         GmmBody::RegistrationRequest { .. } => {
                             self.connected_update(message).await?;

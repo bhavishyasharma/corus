@@ -473,19 +473,7 @@ async fn paging_in_the_registration_area() {
         "pduSessionId": 5,
         "arp": { "priorityLevel": 2, "preemptCap": "NOT_PREEMPT", "preemptVuln": "NOT_PREEMPTABLE" },
     });
-    let (status, _, _) = corus_sbi::client::SbiClient::new()
-        .unwrap()
-        .send_raw(
-            http::Method::POST,
-            &format!(
-                "{}/namf-comm/v1/ue-contexts/{SUPI}/n1-n2-messages",
-                core.amf.sbi_api_root()
-            ),
-            Some(("application/json", serde_json::to_vec(&body).unwrap())),
-            &[],
-        )
-        .await
-        .unwrap();
+    let status = reach_ue(&core, body).await;
     assert_eq!(status, http::StatusCode::ACCEPTED, "attempting to reach the UE");
 
     let NGAP_PDU::InitiatingMessage(InitiatingMessage {

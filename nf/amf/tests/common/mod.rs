@@ -2052,3 +2052,47 @@ pub async fn next_notification(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ser
         .expect("a notification in time")
         .unwrap()
 }
+
+/// A 5GMM message with no IEs from the UE, protected, on the UE's
+/// connection.
+pub async fn send_protected(gnb: &Gnb, ue: &mut Ue, amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, body: GmmBody) {
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &GmmMessage::new(body));
+    gnb.uplink_nas(amf_ue_ngap_id, ran_ue_ngap_id, nas).await;
+}
+
+/// The CONFIGURATION UPDATE COMMAND with a new 5G-GUTI that a UE gets once
+/// connected after paging (TS 33.501 §6.12.3), acknowledgement requested:
+/// its AMF UE NGAP ID and the new 5G-GUTI.
+pub async fn new_guti_command(gnb: &mut Gnb, ue: &mut Ue) -> (u64, corus_nas::types::Guti) {
+    let dl = gnb.downlink().await;
+    let command = ue.read(&dl.nas);
+    assert_eq!(command.body, GmmBody::ConfigurationUpdateCommand, "{command:?}");
+    assert_eq!(
+        command.ies.half(iei::CONFIGURATION_UPDATE_INDICATION),
+        Some(0x01),
+        "ACK requested"
+    );
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(command.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!("no 5G-GUTI")
+    };
+    (dl.amf_ue_ngap_id, guti)
+}
+
+/// Downlink for the UE in CM-IDLE, as from an SMF: an N1N2 message
+/// transfer for PDU session 5, which makes the AMF page it. The status.
+pub async fn reach_ue(core: &Core, body: serde_json::Value) -> http::StatusCode {
+    let (status, _, _) = corus_sbi::client::SbiClient::new()
+        .unwrap()
+        .send_raw(
+            http::Method::POST,
+            &format!(
+                "{}/namf-comm/v1/ue-contexts/{SUPI}/n1-n2-messages",
+                core.amf.sbi_api_root()
+            ),
+            Some(("application/json", serde_json::to_vec(&body).unwrap())),
+            &[],
+        )
+        .await
+        .unwrap();
+    status
+}

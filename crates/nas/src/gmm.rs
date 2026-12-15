@@ -58,6 +58,8 @@ pub mod iei {
     pub const UPDATE_TYPE_5GS: u8 = 0x53;
     pub const T3512: u8 = 0x5e;
     pub const NETWORK_FEATURE_SUPPORT: u8 = 0x21;
+    // Configuration update command
+    pub const CONFIGURATION_UPDATE_INDICATION: u8 = 0xd0;
     // Authentication
     pub const RAND: u8 = 0x21;
     pub const AUTN: u8 = 0x20;

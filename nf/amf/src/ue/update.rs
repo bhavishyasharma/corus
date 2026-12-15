@@ -128,7 +128,9 @@ impl Ue {
         };
         let (setup, failed) = self.activate_sessions(wanted).await;
 
-        let mut accept = self.registration_accept(None);
+        // A new 5G-GUTI with each update (TS 33.501 §6.12.3).
+        let guti = self.reallocate_guti().await;
+        let mut accept = self.registration_accept(Some(&guti), true);
         if uplink_data.is_some() && !failed.is_empty() {
             accept
                 .ies
@@ -141,11 +143,31 @@ impl Ue {
         tracing::info!(supi = ?self.supi, sessions = self.sessions.len(), "registration updated");
         if registration_type.follow_on_request || !setup.is_empty() {
             self.context_setup(nas, setup).await?;
+            // REGISTRATION COMPLETE comes in CM-CONNECTED.
+            self.accept_pending(accept);
             Ok(Resumed::Connected)
         } else {
-            // Nothing pending: release the NAS signalling connection (TS
-            // 24.501 §5.5.1.3.4).
-            self.send_nas(nas).await?;
+            // Nothing pending: once the UE confirms its new 5G-GUTI
+            // (REGISTRATION COMPLETE, T3550), release the NAS signalling
+            // connection (TS 24.501 §5.5.1.3.4).
+            let mut first = Some(nas);
+            let t3550 = self.amf.t3550();
+            let answer = self
+                .exchange(
+                    |ue| match first.take() {
+                        Some(nas) => Ok(nas),
+                        None => ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept),
+                    },
+                    t3550,
+                )
+                .await;
+            match answer {
+                Ok(m) if matches!(m.body, GmmBody::RegistrationComplete) => self.guti_confirmed(),
+                Ok(m) => tracing::debug!(message_type = m.message_type(), "not REGISTRATION COMPLETE"),
+                // T3550 expired a fifth time: both 5G-GUTIs stay valid.
+                Err(Abort::Release(_)) => tracing::warn!(supi = ?self.supi, "no REGISTRATION COMPLETE"),
+                Err(Abort::Gone) => return Err(Abort::Gone),
+            }
             self.release(cause::normal_release()).await?;
             Ok(Resumed::Updated)
         }
@@ -174,9 +196,12 @@ impl Ue {
             return Err(Abort::Release(cause::unspecified()));
         }
         self.sync_sessions(request.ies.get(iei::PDU_SESSION_STATUS)).await;
-        let accept = self.registration_accept(None).encode().expect("encodes");
+        let guti = self.reallocate_guti().await;
+        let accept = self.registration_accept(Some(&guti), true).encode().expect("encodes");
         let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
-        self.send_nas(nas).await
+        self.send_nas(nas).await?;
+        self.accept_pending(accept);
+        Ok(())
     }
 
     /// REGISTRATION REJECT, unprotected (the UE takes it so, TS 24.501

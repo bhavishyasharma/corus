@@ -78,13 +78,16 @@ impl Ue {
     /// a DEREGISTRATION REQUEST. `paged`: the AMF is paging the UE.
     pub(super) async fn resume(&mut self, paged: bool) -> Resumed {
         let nas = std::mem::take(&mut self.pending_nas);
+        self.identified_by(&nas);
         let outcome = match super::update::cleartext(&nas).map(|m| m.body) {
             Some(GmmBody::RegistrationRequest { .. }) => self.registration_update(&nas, paged).await,
             Some(GmmBody::DeregistrationRequestUeOriginating { .. }) => self.idle_deregistration(&nas).await,
-            _ => self
-                .service_request(&nas)
-                .await
-                .map(|connected| if connected { Resumed::Connected } else { Resumed::Idle }),
+            _ => self.service_request(&nas).await.map(|connected| {
+                // In answer to paging: a new 5G-GUTI once connected (TS
+                // 33.501 §6.12.3).
+                self.new_guti_due = connected && paged;
+                if connected { Resumed::Connected } else { Resumed::Idle }
+            }),
         };
         let resumed = match outcome {
             Ok(resumed) => resumed,
@@ -263,12 +266,10 @@ impl Ue {
     /// Page the UE in its registration area, with `priority` (TS 38.413
     /// Paging Priority) if one is due.
     fn page(&self, priority: Option<u8>) {
-        let Some(guti) = &self.guti else { return };
+        let Some(tmsi) = self.paging_tmsi() else { return };
         let area = self.registration_area();
-        let gnbs = self
-            .amf
-            .page(guti.tmsi, self.radio_capability.as_ref(), &area, priority);
-        tracing::info!(supi = ?self.supi, tmsi = format!("{:08x}", guti.tmsi), gnbs, "paging");
+        let gnbs = self.amf.page(tmsi, self.radio_capability.as_ref(), &area, priority);
+        tracing::info!(supi = ?self.supi, tmsi = format!("{tmsi:08x}"), gnbs, "paging");
     }
 
     /// Tell the SMF that each session's user plane is down

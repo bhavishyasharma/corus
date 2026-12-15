@@ -701,8 +701,9 @@ const MOBILITY: u8 = 2;
 const SESSION_1: [u8; 2] = [0b10, 0];
 
 /// A periodic registration update from CM-IDLE: the AMF keeps the UE's
-/// context and session, accepts without a new 5G-GUTI, and releases the
-/// connection; a later Service Request still finds the UE.
+/// context and session, accepts with a new 5G-GUTI (TS 33.501 §6.12.3),
+/// waits for REGISTRATION COMPLETE, and releases the connection; a later
+/// Service Request with the new 5G-GUTI finds the UE.
 #[tokio::test]
 async fn periodic_registration_update_keeps_the_context() {
     let core = Core::start_with_smf().await;
@@ -722,10 +723,26 @@ async fn periodic_registration_update_keeps_the_context() {
     );
     let accept = ue.read(&dl.nas);
     assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
-    assert_eq!(accept.ies.get(iei::GUTI), None, "the 5G-GUTI is kept");
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
     assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&SESSION_1[..]));
     assert!(accept.ies.get(iei::T3512).is_some());
     assert!(accept.ies.get(iei::TAI_LIST).is_some());
+    // Not released before the UE confirms its new 5G-GUTI.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), gnb.from_amf.recv())
+            .await
+            .is_err()
+    );
+    send_protected(
+        &gnb,
+        &mut ue,
+        dl.amf_ue_ngap_id,
+        RAN_ID + 1,
+        GmmBody::RegistrationComplete,
+    )
+    .await;
     gnb.expect_release().await;
     gnb.ue_context_release_complete(dl.amf_ue_ngap_id, RAN_ID + 1).await;
     assert_eq!(smf.session_count(), 1);
@@ -803,6 +820,14 @@ async fn registration_update_releases_sessions_the_ue_lost() {
     let dl = gnb.downlink().await;
     let accept = ue.read(&dl.nas);
     assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&[0u8, 0][..]));
+    send_protected(
+        &gnb,
+        &mut ue,
+        dl.amf_ue_ngap_id,
+        RAN_ID + 1,
+        GmmBody::RegistrationComplete,
+    )
+    .await;
     gnb.expect_release().await;
     until("the session released", || smf.session_count() == 0).await;
 }
@@ -862,6 +887,7 @@ async fn unverified_registration_update_authenticates_again() {
     let accept = ue.read(&gnb.downlink().await.nas);
     assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
     assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&SESSION_1[..]));
+    send_protected(&gnb, &mut ue, id, RAN_ID + 1, GmmBody::RegistrationComplete).await;
     gnb.expect_release().await;
     assert_eq!(smf.session_count(), 1);
 }
@@ -1673,6 +1699,9 @@ async fn two_workers_serve_one_ue() {
     let accept = ue.read(&find_ie!(ics.protocol_i_es, C::Id_NAS_PDU).unwrap().0);
     assert_eq!(accept.body, GmmBody::ServiceAccept);
     gnb_a.initial_context_setup_response(id, RAN_ID + 1).await;
+    // Paged: a new 5G-GUTI, confirmed through the second worker.
+    let (_, guti) = new_guti_command(&mut gnb_a, &mut ue).await;
+    send_protected(&gnb_b, &mut ue, id, RAN_ID + 1, GmmBody::ConfigurationUpdateComplete).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(200), gnb_b.from_amf.recv())
             .await
@@ -3897,6 +3926,9 @@ async fn session_access_flow_and_delivery_events() {
     let n = next_notification(&mut notifications).await;
     assert_eq!(n["eventNotifs"][0]["event"], "DDDS");
     assert_eq!(n["eventNotifs"][0]["dddStatus"], "TRANSMITTED");
+    // Paged: a new 5G-GUTI.
+    new_guti_command(&mut gnb, &mut ue).await;
+    send_protected(&gnb, &mut ue, new_id, RAN_ID + 1, GmmBody::ConfigurationUpdateComplete).await;
 
     // Released: its QoS flow is deallocated.
     upf.restart(true).await;

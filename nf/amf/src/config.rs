@@ -321,6 +321,9 @@ pub struct TimerConfig {
     pub t3560: u64,
     /// Paging again (TS 24.501 §10.2), default 4 s.
     pub t3513: u64,
+    /// Retransmission of CONFIGURATION UPDATE COMMAND (TS 24.501 §10.2),
+    /// default 6 s.
+    pub t3555: u64,
 }
 
 impl Default for TimerConfig {
@@ -330,6 +333,7 @@ impl Default for TimerConfig {
             t3550: 6,
             t3560: 6,
             t3513: 4,
+            t3555: 6,
         }
     }
 }
