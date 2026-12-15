@@ -25,10 +25,11 @@ log, so the gNB waits for an answer that never comes.
   which reset their own connections with the gNB. (The AMF does not send
   NG Reset itself: with its UE contexts in the UDSF, a restarted worker
   does not lose them.)
-- [ ] **N2** RAN Configuration Update (§8.7.2): take the gNB's new
-  Supported TA List (and name, Default Paging DRX) and answer RAN
-  CONFIGURATION UPDATE ACKNOWLEDGE, or FAILURE (unknown PLMN) if it no
-  longer serves any of the AMF's TAs, as NG Setup does.
+- [x] **N2** RAN Configuration Update (§8.7.2): check the gNB's new
+  Supported TA List as NG Setup does and answer RAN CONFIGURATION UPDATE
+  ACKNOWLEDGE, or FAILURE (unknown PLMN or SNPN) if it no longer serves
+  any of the AMF's TAs; a new Global RAN Node ID is taken for handover.
+  Keeping the TA list and Default Paging DRX is N7.
 - [ ] **N3** Unknown, unhandled and erroneous procedures (§10.3, §10.4):
   an initiating message the AMF does not implement gets ERROR INDICATION
   (cause "message not compatible with receiver state" or "abstract syntax

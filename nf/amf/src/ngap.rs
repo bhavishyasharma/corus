@@ -116,6 +116,30 @@ pub fn ng_setup_response(config: &Config, slices: &[SNssai]) -> NGAP_PDU {
     )
 }
 
+/// RAN CONFIGURATION UPDATE ACKNOWLEDGE (TS 38.413 §9.2.6.5).
+pub fn ran_configuration_update_acknowledge() -> NGAP_PDU {
+    successful(
+        ID_RAN_CONFIGURATION_UPDATE,
+        Criticality::REJECT,
+        SuccessfulOutcomeValue::Id_RANConfigurationUpdate(RANConfigurationUpdateAcknowledge {
+            protocol_i_es: RANConfigurationUpdateAcknowledgeProtocolIEs(Vec::new()),
+        }),
+    )
+}
+
+/// RAN CONFIGURATION UPDATE FAILURE (TS 38.413 §9.2.6.6).
+pub fn ran_configuration_update_failure(cause: Cause) -> NGAP_PDU {
+    use RANConfigurationUpdateFailureProtocolIEs_EntryValue as V;
+    let ies = ies!(RANConfigurationUpdateFailureProtocolIEs, RANConfigurationUpdateFailureProtocolIEs_Entry, V;
+        (ID_CAUSE, IGNORE, Id_Cause(cause)),
+    );
+    unsuccessful(
+        ID_RAN_CONFIGURATION_UPDATE,
+        Criticality::REJECT,
+        UnsuccessfulOutcomeValue::Id_RANConfigurationUpdate(RANConfigurationUpdateFailure { protocol_i_es: ies }),
+    )
+}
+
 /// NG RESET ACKNOWLEDGE (TS 38.413 §9.2.6.12): for a reset of part of the
 /// NG interface, the UE-associated logical NG-connections it named, in the
 /// same order (§8.7.4.2.2).

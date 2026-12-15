@@ -1,5 +1,5 @@
-//! One task per N2 association: NG Setup (TS 38.413 §8.7.1), NG Reset
-//! (§8.7.4), and routing UE-associated messages to UE tasks by AMF UE NGAP
+//! One task per N2 association: NG Setup (TS 38.413 §8.7.1), RAN
+//! Configuration Update (§8.7.2), NG Reset (§8.7.4), and routing UE-associated messages to UE tasks by AMF UE NGAP
 //! ID.
 
 use std::collections::{BTreeSet, HashMap};
@@ -212,6 +212,10 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     ) {
                         route(&amf, &link, id.0, UeEvent::RanStatus(container.clone())).await;
                     }
+                }
+                InitiatingMessageValue::Id_RANConfigurationUpdate(update) => {
+                    let response = ran_configuration_update(&amf, &association, &update, &inject).await;
+                    send(&association.tx, N2Out::non_ue(&response)).await;
                 }
                 InitiatingMessageValue::Id_NGReset(reset) => ng_reset(&amf, &link, &mut ues, reset).await,
                 InitiatingMessageValue::Id_UEContextReleaseRequest(message) => {
@@ -452,17 +456,7 @@ fn ng_setup(amf: &Amf, request: &NGSetupRequest, peer: &str) -> NGAP_PDU {
     let name = find_ie!(ies, Ie::Id_RANNodeName)
         .map(|n| n.0.clone())
         .unwrap_or_default();
-    let plmn = amf.config.guami.plmn();
-    let served = find_ie!(ies, Ie::Id_SupportedTAList).is_some_and(|list| {
-        list.0.iter().any(|ta| {
-            read_tac(&ta.tac).is_some_and(|t| amf.config.tacs.contains(&t))
-                && ta
-                    .broadcast_plmn_list
-                    .0
-                    .iter()
-                    .any(|b| read_plmn(&b.plmn_identity).as_ref() == Some(&plmn))
-        })
-    });
+    let served = find_ie!(ies, Ie::Id_SupportedTAList).is_some_and(|list| serves(amf, list));
     if served {
         tracing::info!(%peer, ran_node_name = %name, "NG Setup accepted");
         ngap::ng_setup_response(&amf.config, &amf.slices)
@@ -470,6 +464,46 @@ fn ng_setup(amf: &Amf, request: &NGSetupRequest, peer: &str) -> NGAP_PDU {
         tracing::warn!(%peer, ran_node_name = %name, "NG Setup rejected: no served PLMN and TAC");
         ngap::ng_setup_failure(cause::unknown_plmn())
     }
+}
+
+/// Whether the gNB broadcasts this AMF's PLMN in a TAC the AMF serves.
+fn serves(amf: &Amf, list: &SupportedTAList) -> bool {
+    let plmn = amf.config.guami.plmn();
+    list.0.iter().any(|ta| {
+        read_tac(&ta.tac).is_some_and(|t| amf.config.tacs.contains(&t))
+            && ta
+                .broadcast_plmn_list
+                .0
+                .iter()
+                .any(|b| read_plmn(&b.plmn_identity).as_ref() == Some(&plmn))
+    })
+}
+
+/// RAN CONFIGURATION UPDATE (TS 38.413 §8.7.2): a new Supported TA List
+/// must still have a TA this AMF serves, as at NG Setup, or the update
+/// fails (unknown PLMN or SNPN); a new Global RAN Node ID is taken, for
+/// handover.
+async fn ran_configuration_update(
+    amf: &Amf,
+    association: &Association,
+    update: &RANConfigurationUpdate,
+    inject: &workers::Injector,
+) -> NGAP_PDU {
+    use RANConfigurationUpdateProtocolIEs_EntryValue as Ie;
+    let ies = &update.protocol_i_es;
+    let peer = &association.peer;
+    if let Some(list) = find_ie!(ies, Ie::Id_SupportedTAList)
+        && !serves(amf, list)
+    {
+        tracing::warn!(%peer, "RAN configuration update refused: no served PLMN and TAC");
+        return ngap::ran_configuration_update_failure(cause::unknown_plmn());
+    }
+    if let Some(id) = find_ie!(ies, Ie::Id_GlobalRANNodeID).and_then(ngap::ran_node_key) {
+        amf.add_gnb(peer, Some(id.clone()), association.tx.clone(), inject.clone());
+        amf.record_gnb(peer, Some(&id)).await;
+    }
+    tracing::info!(%peer, "RAN configuration updated");
+    ngap::ran_configuration_update_acknowledge()
 }
 
 /// What an initial NAS message from a UE this AMF may know is.

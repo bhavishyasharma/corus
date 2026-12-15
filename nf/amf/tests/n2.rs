@@ -1,5 +1,5 @@
 //! NGAP procedures between the gNB and the AMF beyond registration and
-//! sessions (TS 38.413 §8.7): NG Reset.
+//! sessions (TS 38.413 §8.7): RAN Configuration Update and NG Reset.
 
 mod common;
 
@@ -8,7 +8,7 @@ use std::time::Duration;
 use common::*;
 use corus_nas::gmm::{GmmBody, GmmMessage, iei};
 use corus_nas::security::header_type;
-use corus_nas::types::{MobileIdentity, Ngksi, STmsi};
+use corus_nas::types::{MobileIdentity, Ngksi, PlmnId, STmsi};
 use corus_ngap::*;
 
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -175,5 +175,77 @@ async fn ng_reset_reaches_every_worker() {
             .await
             .is_err(),
         "the second worker does not answer the reset"
+    );
+}
+
+/// RAN CONFIGURATION UPDATE with a Supported TA List of one TAC in a PLMN.
+fn ran_configuration_update(mcc: &str, mnc: &str, tac: u32) -> NGAP_PDU {
+    use RANConfigurationUpdateProtocolIEs_EntryValue as V;
+    let tas = SupportedTAList(vec![SupportedTAItem {
+        tac: TAC(tac.to_be_bytes()[1..].to_vec()),
+        broadcast_plmn_list: BroadcastPLMNList(vec![BroadcastPLMNItem {
+            plmn_identity: PLMNIdentity(PlmnId::new(mcc, mnc).encode().unwrap().to_vec()),
+            tai_slice_support_list: SliceSupportList(vec![SliceSupportItem {
+                s_nssai: S_NSSAI {
+                    sst: SST(vec![1]),
+                    sd: None,
+                    ie_extensions: None,
+                },
+                ie_extensions: None,
+            }]),
+            ie_extensions: None,
+        }]),
+        ie_extensions: None,
+    }]);
+    let ies = RANConfigurationUpdateProtocolIEs(vec![
+        RANConfigurationUpdateProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_RAN_NODE_NAME),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_RANNodeName(RANNodeName("renamed-gnb".into())),
+        },
+        RANConfigurationUpdateProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_SUPPORTED_TA_LIST),
+            criticality: Criticality(Criticality::REJECT),
+            value: V::Id_SupportedTAList(tas),
+        },
+    ]);
+    initiating(
+        ID_RAN_CONFIGURATION_UPDATE,
+        InitiatingMessageValue::Id_RANConfigurationUpdate(RANConfigurationUpdate { protocol_i_es: ies }),
+    )
+}
+
+/// A RAN configuration update is acknowledged while the gNB still serves
+/// one of the AMF's TAs, and refused when it no longer does.
+#[tokio::test]
+async fn ran_configuration_update_is_checked() {
+    let core = Core::start("000000000000", 6).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+
+    gnb.send(ran_configuration_update("001", "01", 1)).await;
+    assert!(
+        matches!(
+            gnb.recv().await,
+            NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+                value: SuccessfulOutcomeValue::Id_RANConfigurationUpdate(_),
+                ..
+            })
+        ),
+        "acknowledged"
+    );
+
+    gnb.send(ran_configuration_update("999", "99", 1)).await;
+    let NGAP_PDU::UnsuccessfulOutcome(UnsuccessfulOutcome {
+        value: UnsuccessfulOutcomeValue::Id_RANConfigurationUpdate(failure),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected RAN CONFIGURATION UPDATE FAILURE")
+    };
+    use RANConfigurationUpdateFailureProtocolIEs_EntryValue as F;
+    assert_eq!(
+        find_ie!(failure.protocol_i_es, F::Id_Cause),
+        Some(&Cause::Misc(CauseMisc(CauseMisc::UNKNOWN_PLMN_OR_SNPN)))
     );
 }
