@@ -237,6 +237,10 @@ The edge is part of the kept SM context. At restart:
      acknowledgement before the change (up to `up-path-ack-wait`), and
      keeps the old path if the AF refuses. The rules are then reported
      to the PCF as not routed.
+   - TRAFF_ROUTE_REQ_OUTCOME (F8d): after each steering, the IP flows
+     of the rules with `routeToLocs`, routed or not. It goes to
+     subscribers and to the AF of the traffic control data's
+     `outcomeEvent`, when it changed.
    - Usage and QoS at the classifier, as above.
 
 ## Consequences

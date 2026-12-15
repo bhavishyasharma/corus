@@ -400,9 +400,18 @@ Items that need the UPF too name the item in
     moves the path as it happens. Not built: acknowledgement of late
     notifications, and what an acknowledgement can carry beyond its
     status (`upBuffInd`, `trafficRoute`, `easIpReplaceInfos`).
+  - [x] TRAFF_ROUTE_REQ_OUTCOME (ADR 0016). Each time the SMF steers
+    the session's traffic, the PCC rules routed to DNAIs
+    (`routeToLocs`) give an outcome (`traffRouteReqOutcome`): their IP
+    flows routed (`succTrafficFlows`) and those not
+    (`failedTrafficFlows`, the rules reported DNAI_STEERING_ERROR).
+    It goes to subscribers, and to the AF a rule's traffic control
+    data names (`outcomeEvent`) for its rules, only when it changed
+    since last reported. Ethernet flows (`succEthTrafficFlows`,
+    `failedEthTrafficFlows`) are not reported: Ethernet rules are not
+    routed to DNAIs.
 
-  Open: TRAFF_ROUTE_REQ_OUTCOME
-  (the outcome of installing traffic routing, ADR 0016); QOS_FLOW_CHANGE;
+  Open: QOS_FLOW_CHANGE;
   DISPERSION (`transacInfos`, `dataVolInfoData`); SIM_CONN_FAIL (SSC
   mode 3, ADR 0018); SMCC_EXP (needs SM congestion control);
   SIGNALLING_INFO.

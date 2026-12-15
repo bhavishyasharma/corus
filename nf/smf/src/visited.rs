@@ -250,6 +250,7 @@ pub(crate) async fn create(
         },
         charging_urrs: true,
         callback_root: root.clone(),
+        route_outcomes: Default::default(),
         visited: Some(Visited {
             h_smf_uri,
             h_upf,

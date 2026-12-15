@@ -45,6 +45,11 @@
 //!   notification. The change waits for the AF's `AckOfNotify` (up to
 //!   `up-path-ack-wait`); answered other than `SUCCESS`, the path stays
 //!   and the PCF hears the rules are not routed (`DNAI_STEERING_ERROR`).
+//! - `TRAFF_ROUTE_REQ_OUTCOME`: whether the traffic routing of the
+//!   session's PCC rules (`routeToLocs`) was installed: the IP flows
+//!   routed (`succTrafficFlows`) and those not (`failedTrafficFlows`),
+//!   when that changes. Also to the AF a rule's traffic control data
+//!   names (`outcomeEvent`), with its `notifCorreId`, for its rules.
 //!
 //! With `immeRep`, the sessions there are already are reported in the
 //! response (`PDU_SES_EST`, `UE_IP_CH`, `PLMN_CH`, `AC_TY_CH`,
@@ -94,7 +99,9 @@ const COMM_FAIL: &str = "COMM_FAIL";
 const UP_STATUS: &str = "UP_STATUS_INFO";
 const UPF_INFO: &str = "UPF_INFO";
 const QOS_MON: &str = "QOS_MON";
+const ROUTE_OUTCOME: &str = "TRAFF_ROUTE_REQ_OUTCOME";
 const SUPPORTED: &[&str] = &[
+    ROUTE_OUTCOME,
     QOS_MON,
     UP_PATH,
     COMM_FAIL,
@@ -140,6 +147,9 @@ pub(crate) enum Happened {
     UpPath,
     /// The user plane path is about to change (early notification).
     UpPathEarly,
+    /// Traffic routing was installed, or could not be: the session's
+    /// [`Session::with_route_outcome`].
+    RouteOutcome,
     /// The access network failed the session: the session's
     /// [`Session::with_comm_failure`].
     CommFailure,
@@ -177,6 +187,7 @@ impl Happened {
             Happened::UpStatus => UP_STATUS,
             Happened::UpfInfo => UPF_INFO,
             Happened::QosMon => QOS_MON,
+            Happened::RouteOutcome => ROUTE_OUTCOME,
         }
     }
 }
@@ -222,6 +233,8 @@ pub(crate) struct Session {
     upf: usize,
     /// A QoS flow measured, and what was (`QosMonitoringReport` fields).
     qos_measurement: Option<(u8, serde_json::Map<String, Value>)>,
+    /// A `TraffRouteReqOutcome`.
+    route_outcome: Option<Value>,
 }
 
 impl Session {
@@ -240,6 +253,12 @@ impl Session {
     /// With QoS flow `qfi`'s measurement (`dlDelays`, `ulDataRate`, ...).
     pub fn with_qos_measurement(mut self, qfi: u8, measured: serde_json::Map<String, Value>) -> Self {
         self.qos_measurement = Some((qfi, measured));
+        self
+    }
+
+    /// With the outcome of installing traffic routing (`TraffRouteReqOutcome`).
+    pub fn with_route_outcome(mut self, outcome: Value) -> Self {
+        self.route_outcome = Some(outcome);
         self
     }
 
@@ -277,6 +296,7 @@ impl From<&SmContext> for Session {
             local_seid: c.local_seid,
             upf: c.upf,
             qos_measurement: None,
+            route_outcome: None,
         }
     }
 }
@@ -637,6 +657,7 @@ fn report(happened: Happened, session: &Session, upfs: &[Value]) -> Option<Value
             }]);
         }
         Happened::UpfInfo => r["upfInfo"] = upfs.get(session.upf)?.clone(),
+        Happened::RouteOutcome => r["traffRouteReqOutcome"] = session.route_outcome.clone()?,
         Happened::QosMon => {
             let (qfi, measured) = session.qos_measurement.as_ref()?;
             r["qfi"] = json!(qfi);

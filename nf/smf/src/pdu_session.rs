@@ -593,6 +593,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
             .unwrap_or_default(),
         downlink_buffered: None,
         callback_root: root.clone(),
+        route_outcomes: Default::default(),
         charging_characteristics: subscription.and_then(|s| s.charging_characteristics),
         sdm_subscription: None,
         udm_registered: false,
@@ -1822,6 +1823,68 @@ impl Smf {
         if c.pfcp_released || c.handover_target.is_some() || c.handover_access.is_some() {
             return Vec::new();
         }
+        let failures = self.steer_now(reference, c, fresh).await;
+        self.route_outcome(reference, &failures);
+        failures
+    }
+
+    /// The outcome of installing the session's traffic routing
+    /// (TRAFF_ROUTE_REQ_OUTCOME, `TraffRouteReqOutcome`), to the AFs whose
+    /// traffic control data asks (`outcomeEvent`) and to event
+    /// subscribers: the flows of the PCC rules routed to their DNAIs, and
+    /// of those `failures` says are not. Only when it changed since last
+    /// reported.
+    fn route_outcome(&self, reference: &str, failures: &[crate::qos::Failure]) {
+        use crate::events::{Happened, Session};
+        let Ok(c) = self.context(reference) else { return };
+        let requests = c.qos.route_requests();
+        let failed = |rule: &str| {
+            failures
+                .iter()
+                .any(|f| f.rule == rule && f.code == "DNAI_STEERING_ERROR")
+        };
+        let outcome = |requests: &[&crate::qos::RouteRequest]| {
+            let mut o = serde_json::Map::new();
+            for (key, failed_ones) in [("succTrafficFlows", false), ("failedTrafficFlows", true)] {
+                let flows: Vec<&String> = requests
+                    .iter()
+                    .filter(|r| failed(&r.rule) == failed_ones)
+                    .flat_map(|r| &r.flows)
+                    .collect();
+                if !flows.is_empty() {
+                    o.insert(key.into(), json!(flows));
+                }
+            }
+            (!o.is_empty()).then_some(Value::Object(o))
+        };
+        // By AF (keyed `uri id`), and all of it for the subscribers ("").
+        let mut by: std::collections::BTreeMap<String, Vec<&crate::qos::RouteRequest>> = Default::default();
+        let mut afs = std::collections::BTreeMap::new();
+        for r in &requests {
+            by.entry(String::new()).or_default().push(r);
+            if let Some((uri, id)) = &r.outcome {
+                let key = format!("{uri} {id}");
+                afs.insert(key.clone(), (uri, id));
+                by.entry(key).or_default().push(r);
+            }
+        }
+        let mut reported = std::collections::BTreeMap::new();
+        for (key, requests) in by {
+            let Some(o) = outcome(&requests) else { continue };
+            reported.insert(key.clone(), o.clone());
+            if c.route_outcomes.get(&key) == Some(&o) {
+                continue;
+            }
+            let session = Session::from(&c).with_route_outcome(o);
+            match afs.get(&key) {
+                Some((uri, id)) => self.events.notify(uri, id, &session, Happened::RouteOutcome, None),
+                None => self.events.happened(&session, &[Happened::RouteOutcome]),
+            }
+        }
+        self.with_context(reference, |x| x.route_outcomes = reported);
+    }
+
+    async fn steer_now(self: &Arc<Self>, reference: &str, c: SmContext, fresh: bool) -> Vec<crate::qos::Failure> {
         let (wanted, mut failures) = self.breakout_wanted(&c);
         let before = c.breakout.as_ref().map(|b| b.dnai.clone());
         // Where the path goes: a DNAI broken out at an edge UPF, or none
@@ -4428,6 +4491,7 @@ pub(crate) mod tests {
             internal_group_ids: Vec::new(),
             downlink_buffered: None,
             callback_root: String::new(),
+            route_outcomes: Default::default(),
             upf: 0,
             subscribed: None,
             charging_characteristics: None,

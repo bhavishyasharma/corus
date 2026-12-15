@@ -236,6 +236,11 @@ pub struct SmContext {
     /// AMF reached it), for those it gives in requests of its own.
     #[serde(default)]
     pub callback_root: String,
+    /// The last outcome of installing the session's traffic routing
+    /// reported (TRAFF_ROUTE_REQ_OUTCOME), by AF (`notificationUri` and
+    /// `notifCorreId` joined by a space; empty for event subscribers).
+    #[serde(default)]
+    pub route_outcomes: std::collections::BTreeMap<String, serde_json::Value>,
     /// The gNB-side UPF an N2 handover's target is prepared with, if the
     /// target's tracking area needs a change of it (ADR 0016): it takes
     /// over when the UE arrives.

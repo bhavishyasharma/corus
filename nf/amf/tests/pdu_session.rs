@@ -6044,3 +6044,85 @@ async fn acknowledge_early(
         .await
         .unwrap();
 }
+
+/// The outcome of installing traffic routing (TRAFF_ROUTE_REQ_OUTCOME,
+/// ADR 0016): to the AF the traffic control data names (`outcomeEvent`)
+/// and to subscribers, the flows not routed (`failedTrafficFlows`: no UPF
+/// reaches the DNAI), then, routed to a DNAI the edge serves, the flows
+/// routed (`succTrafficFlows`). The same outcome is not told twice.
+#[tokio::test]
+async fn traffic_routing_outcome() {
+    use serde_json::json;
+    let (to_af, mut af) = notification_sink().await;
+    let (subscribed, mut subscriber) = notification_sink().await;
+    let tc = |dnai: &str| {
+        json!({ "tcId": "tc-edge", "routeToLocs": [{ "dnai": dnai }],
+            "outcomeEvent": { "notificationUri": to_af, "notifCorreId": "af-route" } })
+    };
+    let mut decision = voice_decision();
+    decision["pccRules"]["voice"]["refTcData"] = json!(["tc-edge"]);
+    decision["traffContDecs"] = json!({ "tc-edge": tc("nowhere") });
+    let pcf = FakePcf::start(decision).await;
+    let edge = FakeUpf::start().await;
+    let (root, a2) = (pcf.root.clone(), edge.addr);
+    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        c.pcf_api_root = Some(root);
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a2,
+            tacs: vec!["000001".into()],
+            dnais: vec!["edge-dc".into()],
+            ..Default::default()
+        });
+    }))
+    .await;
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    client
+        .post::<_, serde_json::Value>(
+            &format!(
+                "{}/nsmf-event-exposure/v1/subscriptions",
+                core.smf_api.as_ref().unwrap()
+            ),
+            &json!({
+                "anyUeInd": true,
+                "notifId": "route",
+                "notifUri": subscribed,
+                "eventSubs": [{ "event": "TRAFF_ROUTE_REQ_OUTCOME" }],
+            }),
+        )
+        .await
+        .unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, core.upf.as_ref().unwrap(), 1).await;
+
+    let flow = "permit out 17 from 10.201.0.2 5000 to assigned";
+    let n = next_notification(&mut af).await;
+    assert_eq!(n["notifId"], "af-route");
+    let report = &n["eventNotifs"][0];
+    assert_eq!(report["event"], "TRAFF_ROUTE_REQ_OUTCOME");
+    assert_eq!(report["traffRouteReqOutcome"], json!({ "failedTrafficFlows": [flow] }));
+    let n = next_notification(&mut subscriber).await;
+    assert_eq!(
+        n["eventNotifs"][0]["traffRouteReqOutcome"],
+        json!({ "failedTrafficFlows": [flow] })
+    );
+
+    let (status, _) = pcf
+        .update_notify(json!({ "traffContDecs": { "tc-edge": tc("edge-dc") } }))
+        .await;
+    assert_eq!(status, 204);
+    let n = next_notification(&mut af).await;
+    assert_eq!(
+        n["eventNotifs"][0]["traffRouteReqOutcome"],
+        json!({ "succTrafficFlows": [flow] })
+    );
+    let n = next_notification(&mut subscriber).await;
+    assert_eq!(
+        n["eventNotifs"][0]["traffRouteReqOutcome"],
+        json!({ "succTrafficFlows": [flow] })
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(af.try_recv().is_err(), "told once");
+}

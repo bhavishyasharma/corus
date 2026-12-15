@@ -485,6 +485,20 @@ struct TrafficControl {
     /// Who hears of its UP path changing (`upPathChgEvent`).
     #[serde(default)]
     up_path: Option<UpPathEvent>,
+    /// Who hears whether its routing was installed (`outcomeEvent`):
+    /// `notificationUri` and `notifCorreId`.
+    #[serde(default)]
+    outcome: Option<(String, String)>,
+}
+
+/// A PCC rule's traffic routing request (`routeToLocs`), as reported in
+/// TRAFF_ROUTE_REQ_OUTCOME.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRequest {
+    pub rule: String,
+    pub flows: Vec<String>,
+    /// `notificationUri` and `notifCorreId` of its `outcomeEvent`.
+    pub outcome: Option<(String, String)>,
 }
 
 /// An AF's subscription, through the PCF, to the UP path of a PCC rule's
@@ -841,6 +855,13 @@ fn traffic_control_unchecked(v: &Value) -> Result<TrafficControl, String> {
             tracing::warn!(error = %e, "upPathChgEvent not followed");
             None
         }),
+        outcome: match (
+            v["outcomeEvent"]["notificationUri"].as_str(),
+            v["outcomeEvent"]["notifCorreId"].as_str(),
+        ) {
+            (Some(uri), Some(id)) => Some((uri.to_string(), id.to_string())),
+            _ => None,
+        },
     })
 }
 
@@ -1207,6 +1228,30 @@ impl SessionQos {
             }
         }
         events
+    }
+
+    /// The PCC rules whose traffic is to be routed to DNAIs (ADR 0016):
+    /// their IDs, their IP flow descriptions, and who hears the outcome
+    /// (`outcomeEvent`).
+    pub fn route_requests(&self) -> Vec<RouteRequest> {
+        self.rules
+            .iter()
+            .filter_map(|(id, r)| {
+                let tc = self.traffic_control_of(r).filter(|tc| !tc.dnais.is_empty())?;
+                Some(RouteRequest {
+                    rule: id.clone(),
+                    flows: r
+                        .filters
+                        .iter()
+                        .filter_map(|(f, _)| match f {
+                            Filter::Ip(d) => Some(d.to_string()),
+                            Filter::Ethernet(_) => None,
+                        })
+                        .collect(),
+                    outcome: tc.outcome.clone(),
+                })
+            })
+            .collect()
     }
 
     /// The QoS monitoring data measuring QoS flow `qfi`, and the PCC rules
