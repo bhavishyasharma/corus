@@ -1255,3 +1255,86 @@ async fn n2_handover_cancelled_drops_the_prepared_intermediate_upf() {
     .await;
     assert_eq!(downlink_teid(anchor), Some(SOURCE_TEID));
 }
+
+/// NAS NON DELIVERY INDICATION from `gnb` for `nas`, with `cause`.
+fn nas_non_delivery(amf_id: u64, ran_id: u32, nas: Vec<u8>, cause: u8) -> NGAP_PDU {
+    use NASNonDeliveryIndicationProtocolIEs_EntryValue as V;
+    let ies = ies!(NASNonDeliveryIndicationProtocolIEs, NASNonDeliveryIndicationProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_id))),
+        (ID_NAS_PDU, IGNORE, Id_NAS_PDU(NAS_PDU(nas))),
+        (ID_CAUSE, IGNORE, Id_Cause(Cause::RadioNetwork(CauseRadioNetwork(cause)))),
+    );
+    initiating(
+        ID_NAS_NON_DELIVERY_INDICATION,
+        InitiatingMessageValue::Id_NASNonDeliveryIndication(NASNonDeliveryIndication { protocol_i_es: ies }),
+    )
+}
+
+/// A DL NAS TRANSPORT for the UE: its LPP payload returned (#90), which
+/// the AMF cannot route.
+async fn returned_payload(gnb: &mut Gnb, ue: &mut Ue, amf_id: u64) -> Vec<u8> {
+    let ul = GmmMessage::new(GmmBody::UlNasTransport {
+        payload_container_type: 3,
+        payload_container: vec![0xab],
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ul);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    gnb.downlink().await.nas
+}
+
+/// A DL NAS TRANSPORT the source could not deliver because of an Xn
+/// handover goes to the UE through the target once the path is switched
+/// (TS 24.501 §5.4.5.3.3), protected afresh; one not delivered for
+/// another reason is not sent again.
+#[tokio::test]
+async fn nas_not_delivered_for_a_handover_is_sent_again() {
+    let Setup {
+        core: _core,
+        mut source,
+        mut target,
+        mut ue,
+        amf_id,
+        guti,
+    } = connected_with_session().await;
+    // Lost for another reason: dropped.
+    let lost = returned_payload(&mut source, &mut ue, amf_id).await;
+    source
+        .send(nas_non_delivery(
+            amf_id,
+            RAN_ID,
+            lost,
+            CauseRadioNetwork::RADIO_CONNECTION_WITH_UE_LOST,
+        ))
+        .await;
+    // Stopped by the handover: held.
+    let held = returned_payload(&mut source, &mut ue, amf_id).await;
+    source
+        .send(nas_non_delivery(
+            amf_id,
+            RAN_ID,
+            held.clone(),
+            CauseRadioNetwork::XN_HANDOVER_TRIGGERED,
+        ))
+        .await;
+
+    // The indications reach the UE's task before the target's request.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    path_switch_in(&mut target, amf_id, TARGET_RAN_ID, (TARGET_N3, TARGET_TEID), 1).await;
+    let again = target.downlink().await;
+    assert_ne!(again.nas, held, "protected afresh");
+    let message = ue.read(&again.nas);
+    assert!(
+        matches!(
+            message.body,
+            GmmBody::DlNasTransport {
+                payload_container_type: 3,
+                ..
+            }
+        ),
+        "{message:?}"
+    );
+    assert_eq!(message.ies.get(iei::CAUSE), Some(&[90u8][..]));
+    // Only that one: the next is the deregistration's accept.
+    deregister_through(&mut target, &mut ue, amf_id, TARGET_RAN_ID, guti).await;
+}

@@ -62,6 +62,10 @@ pub(crate) const NO_CONNECTION: u64 = u64::MAX;
 /// fifth expiry of T3550 or T3560).
 const MAX_RETRANSMISSIONS: usize = 4;
 
+/// How many recent DL NAS TRANSPORT messages are kept, to be found by a
+/// NAS Non Delivery Indication.
+const RECENT_DL: usize = 8;
+
 /// What the gNB task passes to a UE task.
 #[derive(Debug)]
 pub enum UeEvent {
@@ -92,6 +96,12 @@ pub enum UeEvent {
     SmContextReleased(u8),
     /// UE RADIO CAPABILITY INFO INDICATION: the UE's radio capability.
     RadioCapability(ngap::RadioCapability),
+    /// NAS NON DELIVERY INDICATION: a NAS PDU the gNB could not deliver,
+    /// and whether a handover is why.
+    NasNotDelivered {
+        nas: Vec<u8>,
+        handover: bool,
+    },
     /// PDU SESSION RESOURCE SETUP RESPONSE: the sessions set up and those
     /// that failed, each with its transfer octets.
     SessionSetupResponse {
@@ -182,6 +192,12 @@ pub(crate) struct Ue {
     pei: Option<String>,
     /// The UE's radio capability, as the gNB last indicated it.
     radio_capability: Option<ngap::RadioCapability>,
+    /// The last DL NAS TRANSPORT messages sent: protected, plain, and
+    /// whether it was sent again after a NAS Non Delivery Indication.
+    recent_dl: std::collections::VecDeque<(Vec<u8>, Vec<u8>, bool)>,
+    /// DL NAS TRANSPORT messages (plain) the gNB could not deliver for a
+    /// handover, to send again once it ends (TS 24.501 §5.4.5.3.3).
+    undelivered: Vec<Vec<u8>>,
     ue_security_capability: Option<UeSecurityCapability>,
     requested_nssai: Option<Nssai>,
     /// The NSSF's selection for this registration, if it was asked.
@@ -238,6 +254,8 @@ impl Ue {
             supi: None,
             pei: None,
             radio_capability: None,
+            recent_dl: Default::default(),
+            undelivered: Vec::new(),
             ue_security_capability: None,
             requested_nssai: None,
             slice_selection: None,
@@ -741,7 +759,8 @@ impl Ue {
                     | UeEvent::ModifyIndication(_)
                     // Taken by `recv`.
                     | UeEvent::SmContextReleased(_)
-                    | UeEvent::RadioCapability(_),
+                    | UeEvent::RadioCapability(_)
+                    | UeEvent::NasNotDelivered { .. },
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -957,11 +976,16 @@ impl Ue {
                 Some(UeEvent::InitialContextSetupResponse { .. } | UeEvent::InitialContextSetupFailure) => {}
                 Some(UeEvent::PathSwitch(request)) => {
                     if !self.path_switch(request).await? {
+                        self.undelivered.clear();
                         self.deactivate_sessions().await;
                         return Ok(Leave::Idle);
                     }
+                    self.send_undelivered().await?;
                 }
-                Some(UeEvent::HandoverRequired(required)) => self.handover(required).await?,
+                Some(UeEvent::HandoverRequired(required)) => {
+                    self.handover(required).await?;
+                    self.send_undelivered().await?;
+                }
                 // Left over from a handover that has ended.
                 Some(
                     UeEvent::HandoverRequestAcknowledge(_)
@@ -971,7 +995,8 @@ impl Ue {
                     | UeEvent::RanStatus(_)
                     // Taken by `recv`.
                     | UeEvent::SmContextReleased(_)
-                    | UeEvent::RadioCapability(_),
+                    | UeEvent::RadioCapability(_)
+                    | UeEvent::NasNotDelivered { .. },
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::SessionN2(n2)) => self.session_n2_info(n2).await,
@@ -1079,6 +1104,10 @@ impl Ue {
                 }
                 UeEvent::RadioCapability(radio) => {
                     self.radio_capability = Some(radio);
+                    continue;
+                }
+                UeEvent::NasNotDelivered { nas, handover } => {
+                    self.not_delivered(&nas, handover);
                     continue;
                 }
                 UeEvent::AmPolicyUpdate(update) => {
@@ -1198,10 +1227,61 @@ impl Ue {
 
     fn protect(&mut self, header: u8, plain: &[u8]) -> Step<Vec<u8>> {
         let context = self.security.as_mut().ok_or(Abort::Release(cause::unspecified()))?;
-        context.protect(header, plain).map_err(|e| {
+        let protected = context.protect(header, plain).map_err(|e| {
             tracing::error!(error = %e, "protecting a NAS message failed");
             Abort::Release(cause::unspecified())
-        })
+        })?;
+        if plain.get(2) == Some(&corus_nas::gmm::message_type::DL_NAS_TRANSPORT) {
+            if self.recent_dl.len() == RECENT_DL {
+                self.recent_dl.pop_front();
+            }
+            self.recent_dl.push_back((protected.clone(), plain.to_vec(), false));
+        }
+        Ok(protected)
+    }
+
+    /// A NAS PDU the gNB could not deliver (NAS NON DELIVERY INDICATION,
+    /// TS 38.413 §8.6.3). A DL NAS TRANSPORT that a handover stopped is
+    /// sent again, once, when the handover ends with the UE connected (TS
+    /// 24.501 §5.4.5.3.3). Other messages are not: the 5GMM procedures
+    /// retransmit on their own timers, and the SMF, PCF and SMSF on
+    /// theirs.
+    fn not_delivered(&mut self, nas: &[u8], handover: bool) {
+        let Some(at) = self.recent_dl.iter().position(|(p, _, _)| p == nas) else {
+            tracing::info!(
+                amf_ue_ngap_id = self.amf_ue_ngap_id,
+                handover,
+                "NAS message not delivered"
+            );
+            return;
+        };
+        let (_, plain, again) = self.recent_dl.remove(at).expect("found");
+        if handover && !again {
+            tracing::info!(
+                amf_ue_ngap_id = self.amf_ue_ngap_id,
+                "DL NAS TRANSPORT not delivered; held for the handover"
+            );
+            self.undelivered.push(plain);
+        } else {
+            tracing::warn!(
+                amf_ue_ngap_id = self.amf_ue_ngap_id,
+                handover,
+                "DL NAS TRANSPORT not delivered"
+            );
+        }
+    }
+
+    /// Send the DL NAS TRANSPORT messages held for a handover, protected
+    /// afresh.
+    async fn send_undelivered(&mut self) -> Step<()> {
+        for plain in std::mem::take(&mut self.undelivered) {
+            let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &plain)?;
+            if let Some(last) = self.recent_dl.back_mut() {
+                last.2 = true;
+            }
+            self.send_nas(nas).await?;
+        }
+        Ok(())
     }
 
     async fn send_nas(&mut self, nas: Vec<u8>) -> Step<()> {

@@ -46,11 +46,15 @@ log, so the gNB waits for an answer that never comes.
   PAGING. A registration update with NG-RAN-RCU (TS 24.501 §9.11.3.9A)
   drops it; an initial registration starts without one. (HANDOVER REQUEST
   has no such IE: the capability travels in the source gNB's container.)
-- [ ] **N5** NAS Non Delivery Indication (§8.6.3, TS 23.502 §4.2.3.3): a
-  NAS message the gNB could not deliver (as during a handover) is sent
-  again once the UE is reachable; for an N1 SM message, the SMF is told
-  the N1N2 transfer failed (`n1n2FailureTxfNotifURI`). (SMF side: SMF
-  C8, which relies on what the AMF reports.)
+- [x] **N5** NAS Non Delivery Indication (§8.6.3, TS 24.501 §5.4.5.3.3):
+  a DL NAS TRANSPORT the gNB could not deliver because of a handover (Xn
+  or NG handover triggered) is held and sent again, protected afresh,
+  once, when the handover ends with the UE connected (path switched, or
+  N2 handover completed, failed or cancelled); dropped if the UE goes to
+  CM-IDLE. Other undelivered messages are not resent by the AMF: 5GMM
+  procedures retransmit on T3550, T3560 and the like, and the SMF resends
+  5GSM on T3591 and T3592 (so the audit's idea of a failure notification
+  to the SMF is not needed; TS 29.518 has one only for paging).
 - [ ] **N6** Paging (TS 23.502 §4.2.3.3, §8.5.1): page only the gNBs that
   serve a TA in the UE's registration area (its TAI list), with those
   TAIs (not every TAC the AMF serves), the gNB's Default Paging DRX from

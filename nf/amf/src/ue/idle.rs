@@ -138,6 +138,8 @@ impl Ue {
     /// afresh elsewhere.
     pub(super) async fn idle(&mut self) -> Step<()> {
         self.amf.remove_ue(self.amf_ue_ngap_id);
+        // Held for a handover that did not bring the UE back.
+        self.undelivered.clear();
         tracing::info!(supi = ?self.supi, sessions = self.sessions.len(), "CM-IDLE");
         let reachable = Duration::from_secs(self.amf.config.timers.t3512) + MOBILE_REACHABLE_MARGIN;
         // A restored UE has what is left of its timer.
