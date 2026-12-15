@@ -42,6 +42,50 @@ pub fn generate_he_av(m: &Milenage, sqn: &[u8; 6], amf: &[u8; 2], rand: &[u8; 16
     }
 }
 
+/// A transformed authentication vector for EAP-AKA' (TS 33.501 §6.1.3.1
+/// step 2): RAND, AUTN, XRES, CK', IK'.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EapAv {
+    pub rand: [u8; 16],
+    pub autn: [u8; 16],
+    pub xres: Vec<u8>,
+    pub ck_prime: [u8; 16],
+    pub ik_prime: [u8; 16],
+}
+
+impl std::fmt::Debug for EapAv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EapAv")
+            .field("rand", &self.rand)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Generate an EAP-AKA' vector, as [`generate_he_av`] for 5G-AKA.
+pub fn generate_eap_av(
+    m: &Milenage,
+    sqn: &[u8; 6],
+    amf: &[u8; 2],
+    rand: &[u8; 16],
+    serving_network_name: &str,
+) -> EapAv {
+    let (mac_a, _) = m.f1(rand, sqn, amf);
+    let out = m.f2345(rand);
+    let sqn_xor_ak: [u8; 6] = std::array::from_fn(|i| sqn[i] ^ out.ak[i]);
+    let mut autn = [0u8; 16];
+    autn[0..6].copy_from_slice(&sqn_xor_ak);
+    autn[6..8].copy_from_slice(amf);
+    autn[8..16].copy_from_slice(&mac_a);
+    let (ck_prime, ik_prime) = kdf::ck_ik_prime(&out.ck, &out.ik, serving_network_name, &sqn_xor_ak);
+    EapAv {
+        rand: *rand,
+        autn,
+        xres: out.res.to_vec(),
+        ck_prime,
+        ik_prime,
+    }
+}
+
 /// AUTS did not verify: MAC-S is wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidAuts;

@@ -129,21 +129,20 @@ log, so the gNB waits for an answer that never comes.
   DRX. MICO is not offered: the accept never carries the MICO indication,
   so the UE does not use MICO mode. The Service Area List moved to M7, with
   the mobility restrictions it depends on.
-- [ ] **M7** Mobility restrictions (TS 23.501 §5.3.4.1, TS 24.501
-  §5.3.5): the subscription's `serviceAreaRestriction` as the Service Area
-  List in REGISTRATION ACCEPT and CONFIGURATION UPDATE COMMAND, enforced
-  (SERVICE REJECT #28 outside allowed areas, except answers to paging),
-  and the Mobility Restriction List to the gNB in INITIAL CONTEXT SETUP and
-  HANDOVER REQUEST (RAT and forbidden areas).
-- [ ] **M6** Authentication with EAP-AKA' (TS 33.501 §6.1.3.1, TS 29.509
-  §5.2.2.2.3): the AUSF chooses the method; an `EAP_AKA_PRIME` answer is
-  relayed in AUTHENTICATION REQUEST/RESPONSE (EAP message IE) and RESULT,
-  K_SEAF from the AUSF's `eap-session` result. Today anything but 5G-AKA
-  fails the registration. Needs more than the AMF: the UDM generates only
-  `5G_HE_AKA` vectors (no CK'/IK', TS 33.402 Annex A.2, nor a per-subscriber
-  `authenticationMethod`), the AUSF runs only `5G_AKA` (no EAP-AKA' server,
-  RFC 9048: PRF', AT_MAC, AT_KDF, EMSK to K_AUSF), and corus-crypto has
-  neither derivation.
+- [x] **M6** Authentication with EAP-AKA' (TS 33.501 §6.1.3.1, TS 29.509
+  §5.2.2.2.3), end to end. The UDM picks the method from the
+  subscription's `authenticationMethod` (provisioned with `eap_aka_prime`:
+  UDR CLI `--eap-aka-prime`, console API `eap_aka_prime`) and returns an
+  `EAP_AKA_PRIME` vector with CK' and IK' (Annex A.3). The AUSF is the EAP
+  server (RFC 9048: PRF', AT_RAND, AT_AUTN, AT_KDF 1, AT_KDF_INPUT with the
+  serving network name, AT_MAC; Identity in MK the SUPI's value, Annex
+  F.3; K_AUSF the first 256 bits of EMSK) behind `eap-session`; it
+  resynchronises at the UDM once on AKA'-Synchronization-Failure. The AMF
+  relays EAP in AUTHENTICATION REQUEST/RESPONSE, puts EAP-Success in the
+  SECURITY MODE COMMAND and EAP-Failure in AUTHENTICATION REJECT.
+  `corus-crypto::eap_aka_prime` reproduces RFC 9048 test case 1. Not
+  done: fast re-authentication, AT_BIDDING, AUTHENTICATION RESULT (EAP
+  results always ride on SMC or REJECT).
   - [x] **M6a** MAC failure (#20) and non-5G authentication unacceptable
     (#26), TS 24.501 §5.4.1.3.7: when the AMF authenticated the SUPI it
     took from the 5G-GUTI, it asks for the SUCI and authenticates that
@@ -156,13 +155,6 @@ log, so the gNB waits for an answer that never comes.
   (SERVICE REJECT #28 outside allowed areas, except answers to paging),
   and the Mobility Restriction List to the gNB in INITIAL CONTEXT SETUP and
   HANDOVER REQUEST (RAT and forbidden areas).
-- [ ] **M6** Authentication with EAP-AKA' (TS 33.501 §6.1.3.1, TS 29.509
-  §5.2.2.2.3): the AUSF chooses the method; an `EAP_AKA_PRIME` answer is
-  relayed in AUTHENTICATION REQUEST/RESPONSE (EAP message IE) and RESULT,
-  K_SEAF from the AUSF's `eap-session` result. Today anything but 5G-AKA
-  fails the registration. Also: MAC failure (#20) and non-5G
-  authentication unacceptable (#26) handled as §5.4.1.3.7 says
-  (identification, then a new attempt), not by ending the procedure.
 
 ## P3: UDM, AUSF and NRF
 

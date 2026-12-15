@@ -82,6 +82,9 @@ struct AddArgs {
     /// Last SQN used (12 hex digits).
     #[arg(long, default_value = "000000000000")]
     sqn: String,
+    /// Authenticate with EAP-AKA' rather than 5G-AKA.
+    #[arg(long)]
+    eap_aka_prime: bool,
     /// A subscribed S-NSSAI, `sst` or `sst:sd` (repeatable).
     #[arg(long = "slice", default_values_t = ["1".to_string()])]
     slices: Vec<String>,
@@ -136,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
                         opc,
                         amf,
                         sqn,
+                        eap_aka_prime,
                         slices,
                         dnns,
                         ue_ambr,
@@ -151,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
                             opc,
                             amf,
                             sqn,
+                            eap_aka_prime,
                         },
                     )
                     .await?;

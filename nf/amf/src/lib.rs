@@ -153,12 +153,45 @@ pub struct Amf {
 
 /// An authentication started at the AUSF (TS 29.509 §5.2.2.2.2).
 #[derive(Debug)]
-pub(crate) struct AuthContext {
+pub(crate) enum AuthContext {
+    FiveGAka(FiveGAka),
+    /// EAP-AKA': the AUSF's first EAP packet, and its eap-session URI.
+    EapAkaPrime {
+        payload: Vec<u8>,
+        session: String,
+    },
+}
+
+/// A 5G SE AV.
+#[derive(Debug)]
+pub(crate) struct FiveGAka {
     pub rand: [u8; 16],
     pub autn: [u8; 16],
     pub hxres_star: [u8; 16],
     /// The 5g-aka-confirmation URI.
     pub confirmation: String,
+}
+
+/// The AUSF's answer to an EAP packet from the UE.
+pub(crate) enum EapAnswer {
+    /// Another EAP request for the UE.
+    Ongoing(Vec<u8>),
+    /// EAP-Success, with the SUPI and K_SEAF.
+    Success {
+        payload: Vec<u8>,
+        supi: String,
+        kseaf: [u8; 32],
+    },
+    /// EAP-Failure.
+    Failure(Vec<u8>),
+}
+
+fn eap_payload(v: &Value) -> anyhow::Result<Vec<u8>> {
+    use base64::Engine;
+    let b64 = v.as_str().context("no EAP payload")?;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .context("EAP payload not base64")
 }
 
 impl Amf {
@@ -630,6 +663,15 @@ impl Amf {
             .map_err(describe)?
             .body
             .context("empty authentication context")?;
+        if ctx["authType"] == "EAP_AKA_PRIME" {
+            return Ok(AuthContext::EapAkaPrime {
+                payload: eap_payload(&ctx["5gAuthData"])?,
+                session: ctx["_links"]["eap-session"]["href"]
+                    .as_str()
+                    .context("no eap-session link")?
+                    .to_string(),
+            });
+        }
         let field = |name: &str| -> anyhow::Result<[u8; 16]> {
             let hex_value = ctx["5gAuthData"][name].as_str().with_context(|| format!("no {name}"))?;
             hex::decode(hex_value)
@@ -637,7 +679,7 @@ impl Amf {
                 .and_then(|v| v.try_into().ok())
                 .with_context(|| format!("invalid {name}"))
         };
-        Ok(AuthContext {
+        Ok(AuthContext::FiveGAka(FiveGAka {
             rand: field("rand")?,
             autn: field("autn")?,
             hxres_star: field("hxresStar")?,
@@ -645,6 +687,34 @@ impl Amf {
                 .as_str()
                 .context("no 5g-aka link")?
                 .to_string(),
+        }))
+    }
+
+    /// Relay the UE's EAP packet to the AUSF's eap-session (TS 29.509
+    /// §5.2.2.2.3).
+    pub(crate) async fn ausf_eap(&self, session: &str, payload: &[u8]) -> anyhow::Result<EapAnswer> {
+        use base64::Engine;
+        let body = json!({ "eapPayload": base64::engine::general_purpose::STANDARD.encode(payload) });
+        let result: Value = self
+            .client
+            .post(session, &body)
+            .await
+            .map_err(describe)?
+            .body
+            .context("empty EAP session")?;
+        let payload = eap_payload(&result["eapPayload"])?;
+        Ok(match result["authResult"].as_str() {
+            Some("AUTHENTICATION_SUCCESS") => EapAnswer::Success {
+                payload,
+                supi: result["supi"].as_str().context("no SUPI")?.to_string(),
+                kseaf: result["kSeaf"]
+                    .as_str()
+                    .and_then(|k| hex::decode(k).ok())
+                    .and_then(|k| k.try_into().ok())
+                    .context("no K_SEAF")?,
+            },
+            Some("AUTHENTICATION_FAILURE") => EapAnswer::Failure(payload),
+            _ => EapAnswer::Ongoing(payload),
         })
     }
 

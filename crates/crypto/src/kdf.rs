@@ -31,6 +31,19 @@ pub fn kausf(ck: &[u8; 16], ik: &[u8; 16], serving_network_name: &str, sqn_xor_a
     kdf(&ck_ik(ck, ik), 0x6a, &[serving_network_name.as_bytes(), sqn_xor_ak])
 }
 
+/// CK' and IK' for EAP-AKA' (TS 33.501 Annex A.3, TS 33.402 Annex A.2):
+/// FC 0x20, the serving network name as access network identity, and
+/// SQN ⊕ AK; CK' is the first 128 bits of the output, IK' the last.
+pub fn ck_ik_prime(
+    ck: &[u8; 16],
+    ik: &[u8; 16],
+    serving_network_name: &str,
+    sqn_xor_ak: &[u8; 6],
+) -> ([u8; 16], [u8; 16]) {
+    let out = kdf(&ck_ik(ck, ik), 0x20, &[serving_network_name.as_bytes(), sqn_xor_ak]);
+    (out[..16].try_into().unwrap(), out[16..].try_into().unwrap())
+}
+
 /// RES* or XRES* from CK ‖ IK: the 128 least significant bits of the KDF
 /// output (TS 33.501 Annex A.4).
 pub fn res_star(ck: &[u8; 16], ik: &[u8; 16], serving_network_name: &str, rand: &[u8; 16], res: &[u8]) -> [u8; 16] {

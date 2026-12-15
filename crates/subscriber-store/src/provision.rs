@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::store::{Key, SubscriberStore};
 
-/// A subscriber's 5G-AKA credentials.
+/// A subscriber's credentials for 5G-AKA or EAP-AKA'.
 #[derive(Debug, Clone)]
 pub struct Credentials {
     /// SUPI, such as `imsi-001010000000001`.
@@ -25,6 +25,8 @@ pub struct Credentials {
     pub amf: String,
     /// The last SQN used, 12 hex digits.
     pub sqn: String,
+    /// Authenticate with EAP-AKA' (TS 33.501 §6.1.3.1) rather than 5G-AKA.
+    pub eap_aka_prime: bool,
 }
 
 /// Create or replace a subscriber's authentication subscription. Returns
@@ -46,7 +48,7 @@ pub async fn add(store: &SubscriberStore, c: &Credentials) -> anyhow::Result<boo
         );
     }
     let doc = json!({
-        "authenticationMethod": "5G_AKA",
+        "authenticationMethod": if c.eap_aka_prime { "EAP_AKA_PRIME" } else { "5G_AKA" },
         "encPermanentKey": c.k.to_ascii_lowercase(),
         "encOpcKey": c.opc.to_ascii_lowercase(),
         "authenticationManagementField": c.amf.to_ascii_lowercase(),
@@ -286,6 +288,7 @@ mod tests {
             opc: "cd63cb71954a9f4e48a5994e37a02baf".into(),
             amf: "8000".into(),
             sqn: "000000000000".into(),
+            eap_aka_prime: false,
         }
     }
 

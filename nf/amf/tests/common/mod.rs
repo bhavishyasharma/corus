@@ -511,6 +511,7 @@ impl Core {
                 opc: OPC.into(),
                 amf: "8000".into(),
                 sqn: sqn.into(),
+                eap_aka_prime: false,
             },
         )
         .await
@@ -1517,6 +1518,8 @@ pub struct Ue {
     pub sms: bool,
     /// More IEs for its REGISTRATION REQUEST.
     pub extra: Vec<(u8, Vec<u8>)>,
+    /// The EAP packet that came with the last SECURITY MODE COMMAND.
+    pub eap_in_smc: Option<Vec<u8>>,
 }
 
 pub fn h<const N: usize>(s: &str) -> [u8; N] {
@@ -1539,6 +1542,7 @@ impl Ue {
             dl_count: 0,
             sms: false,
             extra: Vec::new(),
+            eap_in_smc: None,
         }
     }
 
@@ -1585,6 +1589,9 @@ impl Ue {
 
     /// Answer an AUTHENTICATION REQUEST as a USIM would (TS 33.102 §6.3.3).
     pub fn authenticate(&mut self, request: &GmmMessage) -> GmmMessage {
+        if let Some(eap) = request.ies.get(iei::EAP_MESSAGE) {
+            return self.authenticate_eap(eap);
+        }
         let rand: [u8; 16] = request.ies.get(iei::RAND).unwrap().try_into().unwrap();
         let autn: [u8; 16] = request.ies.get(iei::AUTN).unwrap().try_into().unwrap();
         let out = self.milenage.f2345(&rand);
@@ -1613,6 +1620,46 @@ impl Ue {
         self.kamf = Some(kdf::kamf(&kseaf, "001010000000001", &kdf::ABBA_INITIAL));
         let mut response = GmmMessage::new(GmmBody::AuthenticationResponse);
         response.ies.set(iei::RES, res_star.to_vec()).unwrap();
+        response
+    }
+
+    /// Answer an EAP-AKA' request as a peer would (RFC 9048, TS 33.501
+    /// §6.1.3.1): AKA'-Challenge response, or synchronization failure.
+    pub fn authenticate_eap(&mut self, eap: &[u8]) -> GmmMessage {
+        use corus_crypto::eap_aka_prime as aka;
+        let request = aka::Packet::decode(eap).unwrap();
+        let challenge = aka::Challenge::read(&request).unwrap();
+        let (rand, autn) = (challenge.rand, challenge.autn);
+        let out = self.milenage.f2345(&rand);
+        let sqn_xor_ak: [u8; 6] = autn[0..6].try_into().unwrap();
+        let sqn: [u8; 6] = std::array::from_fn(|i| sqn_xor_ak[i] ^ out.ak[i]);
+        let (xmac, _) = self.milenage.f1(&rand, &sqn, &autn[6..8].try_into().unwrap());
+        assert_eq!(xmac, autn[8..16], "AUTN verifies");
+        let mut response = GmmMessage::new(GmmBody::AuthenticationResponse);
+        let sqn = sqn_from_bytes(&sqn);
+        if sqn <= self.sqn_ms {
+            let ak_star = self.milenage.f5_star(&rand);
+            let sqn_ms = sqn_bytes(self.sqn_ms);
+            let (_, mac_s) = self.milenage.f1(&rand, &sqn_ms, &[0, 0]);
+            let mut auts = [0u8; 14];
+            for i in 0..6 {
+                auts[i] = sqn_ms[i] ^ ak_star[i];
+            }
+            auts[6..].copy_from_slice(&mac_s);
+            let failure = aka::synchronization_failure(request.identifier, &auts);
+            response.ies.set(iei::EAP_MESSAGE, failure.encode()).unwrap();
+            return response;
+        }
+        self.sqn_ms = sqn;
+        let sn = kdf::serving_network_name("001", "01");
+        assert_eq!(challenge.network_name, sn, "AT_KDF_INPUT");
+        let (ck_p, ik_p) = kdf::ck_ik_prime(&out.ck, &out.ik, &sn, &sqn_xor_ak);
+        let keys = aka::Keys::derive(&ik_p, &ck_p, "001010000000001");
+        assert!(aka::mac_verifies(&keys.k_aut, &request), "AT_MAC verifies");
+        let kseaf = kdf::kseaf(&keys.kausf(), &sn);
+        self.kamf = Some(kdf::kamf(&kseaf, "001010000000001", &kdf::ABBA_INITIAL));
+        let answer = aka::challenge_response(request.identifier, &out.res, &keys.k_aut);
+        response.ies.set(iei::EAP_MESSAGE, answer.encode()).unwrap();
         response
     }
 
@@ -1645,6 +1692,7 @@ impl Ue {
                 if p.header_type == header_type::INTEGRITY_PROTECTED_NEW_CONTEXT {
                     // The SECURITY MODE COMMAND: take its algorithms into use.
                     let inner = GmmMessage::decode(&p.message).unwrap();
+                    self.eap_in_smc = inner.ies.get(iei::EAP_MESSAGE).map(<[u8]>::to_vec);
                     let GmmBody::SecurityModeCommand { algorithms, .. } = inner.body else {
                         panic!("new context without a security mode command")
                     };
@@ -1700,7 +1748,13 @@ pub async fn authenticate_and_secure(gnb: &mut Gnb, ue: &mut Ue) -> u64 {
         let auth = ue.read(&dl.nas);
         assert!(matches!(auth.body, GmmBody::AuthenticationRequest { .. }), "{auth:?}");
         let answer = ue.authenticate(&auth);
-        let done = matches!(answer.body, GmmBody::AuthenticationResponse);
+        // An EAP synchronization failure is a response, but not the last.
+        let resync = answer
+            .ies
+            .get(iei::EAP_MESSAGE)
+            .and_then(|eap| corus_crypto::eap_aka_prime::Packet::decode(eap).ok())
+            .is_some_and(|p| p.subtype() == Some(corus_crypto::eap_aka_prime::subtype::SYNCHRONIZATION_FAILURE));
+        let done = matches!(answer.body, GmmBody::AuthenticationResponse) && !resync;
         gnb.uplink_nas(amf_id, RAN_ID, answer.encode().unwrap()).await;
         if done {
             break answer;

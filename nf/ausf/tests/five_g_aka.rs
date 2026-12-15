@@ -137,6 +137,7 @@ impl Core {
             opc: OPC.into(),
             amf: "8000".into(),
             sqn: "000000000000".into(),
+            eap_aka_prime: false,
         };
         provision::add(&self.store, &credentials).await.unwrap();
     }

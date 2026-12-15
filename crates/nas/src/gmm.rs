@@ -75,6 +75,9 @@ pub mod iei {
     pub const IMEISV_REQUEST: u8 = 0xe0;
     pub const ADDITIONAL_SECURITY_INFORMATION: u8 = 0x36;
     pub const ABBA: u8 = 0x38;
+    /// EAP message (TS 24.501 §9.11.2.2): in AUTHENTICATION REQUEST,
+    /// RESPONSE, RESULT and REJECT, and SECURITY MODE COMMAND.
+    pub const EAP_MESSAGE: u8 = 0x78;
     pub const IMEISV: u8 = 0x77;
     // UL/DL NAS transport
     pub const PDU_SESSION_ID: u8 = 0x12;

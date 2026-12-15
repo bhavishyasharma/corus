@@ -6,13 +6,17 @@
 //!   the 5G key hierarchy derivations (TS 33.501 Annex A), K_SEAF to K_AMF,
 //!   the NAS keys and K_gNB.
 //! - [`aka`]: 5G-AKA in the home network: authentication vectors and
-//!   resynchronisation (TS 33.501 §6.1.3.2, TS 33.102 §6.3).
+//!   resynchronisation (TS 33.501 §6.1.3.2, TS 33.102 §6.3); the
+//!   transformed vectors of EAP-AKA'.
+//! - [`eap_aka_prime`]: EAP-AKA' (RFC 9048) as 5G uses it (TS 33.501
+//!   §6.1.3.1).
 //!
 //! - [`nas`]: NAS ciphering and integrity (NEA0/NIA0, 128-NEA2/128-NIA2).
 //!
 //! SNOW 3G and ZUC based algorithms and SUCI de-concealment are still to come.
 
 pub mod aka;
+pub mod eap_aka_prime;
 pub mod kdf;
 pub mod milenage;
 pub mod nas;

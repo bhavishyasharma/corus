@@ -144,6 +144,9 @@ struct NewSubscriber {
     amf: String,
     #[serde(default = "default_sqn")]
     sqn: String,
+    /// Authenticate with EAP-AKA' rather than 5G-AKA.
+    #[serde(default)]
+    eap_aka_prime: bool,
     #[serde(default)]
     slices: Vec<String>,
     #[serde(default)]
@@ -201,6 +204,7 @@ async fn create(
         opc: new.opc,
         amf: new.amf,
         sqn: new.sqn,
+        eap_aka_prime: new.eap_aka_prime,
     };
     // Check everything before writing anything.
     let staging = corus_subscriber_store::SubscriberStore::memory();

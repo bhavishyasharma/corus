@@ -1,5 +1,6 @@
 //! The `Nudm_UEAuthentication` service (TS 29.503 §5.4, §6.3): generating
-//! 5G-AKA authentication vectors, and recording authentication results.
+//! authentication vectors, for 5G-AKA or EAP-AKA' as the subscription says
+//! (`authenticationMethod`), and recording authentication results.
 
 use std::sync::Arc;
 
@@ -39,7 +40,8 @@ pub fn router(udm: Arc<Udm>) -> Router {
 }
 
 /// `POST /{supiOrSuci}/security-information/generate-auth-data`: a 5G HE AV
-/// (TS 33.501 §6.1.3.2 steps 3–4), with resynchronisation if the AUSF sends
+/// (TS 33.501 §6.1.3.2 steps 3–4), or for EAP-AKA' a transformed AV with
+/// CK' and IK' (§6.1.3.1 step 2), with resynchronisation if the AUSF sends
 /// AUTS (TS 33.501 §6.1.3.3).
 async fn generate_auth_data(
     State(udm): State<Arc<Udm>>,
@@ -53,6 +55,31 @@ async fn generate_auth_data(
 
     let mut rand = [0u8; 16];
     getrandom::fill(&mut rand).map_err(|e| SbiError::new(Cause::SystemFailure, format!("no randomness: {e}")))?;
+    if credentials.eap_aka_prime {
+        let av = aka::generate_eap_av(
+            &credentials.milenage,
+            &sqn_bytes(sqn),
+            &credentials.amf,
+            &rand,
+            &serving_network_name,
+        );
+        tracing::info!(%supi, serving_network_name, sqn, "EAP-AKA' AV generated");
+        let result = json!({
+            "authType": "EAP_AKA_PRIME",
+            "authenticationVector": {
+                "avType": "EAP_AKA_PRIME",
+                "rand": hex::encode(av.rand),
+                "autn": hex::encode(av.autn),
+                "xres": hex::encode(&av.xres),
+                "ckPrime": hex::encode(av.ck_prime),
+                "ikPrime": hex::encode(av.ik_prime),
+            },
+            "supi": supi,
+        });
+        return serde_json::from_value(result)
+            .map(Json)
+            .map_err(|e| SbiError::new(Cause::SystemFailure, format!("building the result: {e}")));
+    }
     let av = aka::generate_he_av(
         &credentials.milenage,
         &sqn_bytes(sqn),
@@ -81,6 +108,8 @@ async fn generate_auth_data(
 struct Credentials {
     milenage: Milenage,
     amf: [u8; 2],
+    /// EAP-AKA', not 5G-AKA.
+    eap_aka_prime: bool,
 }
 
 /// Read the subscription and claim the next SQN in the UDR. The claim is a
@@ -154,7 +183,8 @@ async fn claim_sqn(udm: &Udm, supi: &str, request: &AuthenticationInfoRequest) -
 
 fn credentials(supi: &str, subscription: &AuthenticationSubscription) -> Result<Credentials, SbiError> {
     let method = subscription.authentication_method.to_string();
-    if method != "5G_AKA" {
+    let eap_aka_prime = method == "EAP_AKA_PRIME";
+    if method != "5G_AKA" && !eap_aka_prime {
         return Err(SbiError::without_cause(
             StatusCode::NOT_IMPLEMENTED,
             format!("authentication method {method} is not supported yet"),
@@ -181,6 +211,7 @@ fn credentials(supi: &str, subscription: &AuthenticationSubscription) -> Result<
     Ok(Credentials {
         milenage: Milenage::new(&k, &opc),
         amf,
+        eap_aka_prime,
     })
 }
 

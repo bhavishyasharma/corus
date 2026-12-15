@@ -168,6 +168,16 @@ pub struct Reconnect {
     pub tai: Option<Location>,
 }
 
+/// How one authentication attempt ended.
+enum Attempt {
+    /// Authenticated: the SUPI and K_SEAF.
+    Done(String, [u8; 32]),
+    /// 5G-AKA synch failure: try again with this resynchronisation info.
+    Resynchronise(Value),
+    /// The UE's answer was not a response.
+    Failed(GmmMessage),
+}
+
 /// How the registered state ends.
 enum Leave {
     /// The UE deregistered.
@@ -212,6 +222,8 @@ pub(crate) struct Ue {
     /// handover, to send again once it ends (TS 24.501 §5.4.5.3.3).
     undelivered: Vec<Vec<u8>>,
     ue_security_capability: Option<UeSecurityCapability>,
+    /// EAP-Success from the AUSF, for the SECURITY MODE COMMAND.
+    eap_success: Option<Vec<u8>>,
     /// Secure exchange of NAS messages is established on this N1
     /// connection: a message passed the integrity check (TS 24.501
     /// §4.4.4.3).
@@ -290,6 +302,7 @@ impl Ue {
             recent_dl: Default::default(),
             undelivered: Vec::new(),
             ue_security_capability: None,
+            eap_success: None,
             secure: false,
             status_due: None,
             requested_nssai: None,
@@ -580,7 +593,8 @@ impl Ue {
         }
     }
 
-    /// 5G-AKA (TS 33.501 §6.1.3.2): returns the new key set's ngKSI, one
+    /// Primary authentication, 5G-AKA (TS 33.501 §6.1.3.2) or EAP-AKA'
+    /// (§6.1.3.1) as the AUSF chooses: returns the new key set's ngKSI, one
     /// the UE is not using (TS 24.501 §5.4.1.3.2), and K_SEAF.
     async fn authenticate(&mut self, supi_or_suci: &str) -> Step<(u8, [u8; 32])> {
         let ksi = self.security.as_ref().map_or(0, |c| (c.ngksi + 1) % 7);
@@ -597,59 +611,24 @@ impl Ue {
                 tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "authentication at the AUSF failed");
                 Abort::Release(cause::authentication_failure())
             })?;
-
-            let mut request = GmmMessage::new(GmmBody::AuthenticationRequest {
-                ngksi: Ngksi { mapped: false, ksi },
-                abba: kdf::ABBA_INITIAL.to_vec(),
-            });
-            request.ies.set(iei::RAND, ctx.rand.to_vec()).expect("RAND fits");
-            request.ies.set(iei::AUTN, ctx.autn.to_vec()).expect("AUTN fits");
-            let answer = self.exchange_plain(&request).await?;
-
-            match answer.body {
-                GmmBody::AuthenticationResponse => {
-                    let Some(res_star) = answer.ies.get(iei::RES).and_then(|r| <[u8; 16]>::try_from(r).ok()) else {
-                        return self.reject_authentication().await;
-                    };
-                    // The SEAF's check (TS 33.501 §6.1.3.2 step 9).
-                    if !ct_eq16(&kdf::hres_star(&ctx.rand, &res_star), &ctx.hxres_star) {
-                        tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "HRES* does not match HXRES*");
-                        return self.reject_authentication().await;
+            let answer = match ctx {
+                crate::AuthContext::FiveGAka(ctx) => match self.five_g_aka(ksi, &ctx).await? {
+                    Attempt::Done(supi, kseaf) => return self.authenticated(ksi, supi, kseaf),
+                    Attempt::Resynchronise(info) => {
+                        resync = Some(info);
+                        continue;
                     }
-                    return match self.amf.ausf_confirm(&ctx.confirmation, &res_star).await {
-                        // The UE's SUCI is another subscriber's than the
-                        // context the AMF had for it: that context is not
-                        // the UE's, which registers afresh.
-                        Ok((supi, _)) if self.supi.as_ref().is_some_and(|old| *old != supi) => {
-                            tracing::warn!(
-                                amf_ue_ngap_id = self.amf_ue_ngap_id,
-                                %supi,
-                                old = ?self.supi,
-                                "the UE is not the subscriber of its context"
-                            );
-                            Err(Abort::Release(cause::authentication_failure()))
-                        }
-                        Ok((supi, kseaf)) => {
-                            tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, %supi, "authenticated");
-                            self.amf.add_supi(&supi, self.events_tx.clone());
-                            self.supi = Some(supi);
-                            Ok((ksi, kseaf))
-                        }
-                        Err(e) => {
-                            tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "AUSF rejected the response");
-                            self.reject_authentication().await
-                        }
-                    };
+                    Attempt::Failed(answer) => answer,
+                },
+                crate::AuthContext::EapAkaPrime { payload, session } => {
+                    match self.eap_aka_prime(ksi, payload, &session).await? {
+                        Attempt::Done(supi, kseaf) => return self.authenticated(ksi, supi, kseaf),
+                        Attempt::Resynchronise(_) => unreachable!("the AUSF resynchronises EAP-AKA'"),
+                        Attempt::Failed(answer) => answer,
+                    }
                 }
-                GmmBody::AuthenticationFailure {
-                    cause: gmm_cause::SYNCH_FAILURE,
-                } => {
-                    let Some(auts) = answer.ies.get(iei::AUTS) else {
-                        return self.reject_authentication().await;
-                    };
-                    tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, "synch failure; resynchronising");
-                    resync = Some(json!({ "rand": hex::encode(ctx.rand), "auts": hex::encode(auts) }));
-                }
+            };
+            match answer.body {
                 // The UE did not accept the network: perhaps the SUPI the
                 // AMF took from its 5G-GUTI is not the UE's. Ask for its
                 // SUCI and authenticate that (TS 24.501 §5.4.1.3.7 c, d).
@@ -671,19 +650,120 @@ impl Ue {
                     );
                     return Err(Abort::Release(ngap::cause::authentication_failure()));
                 }
-                _ => return self.reject_authentication().await,
+                _ => return self.reject_authentication(None).await,
             }
         }
-        self.reject_authentication().await
+        self.reject_authentication(None).await
     }
 
-    async fn reject_authentication<T>(&mut self) -> Step<T> {
-        self.send_nas(
-            GmmMessage::new(GmmBody::AuthenticationReject)
-                .encode()
-                .expect("encodes"),
-        )
-        .await?;
+    /// The UE is authenticated as `supi`.
+    fn authenticated(&mut self, ksi: u8, supi: String, kseaf: [u8; 32]) -> Step<(u8, [u8; 32])> {
+        // The UE's SUCI is another subscriber's than the context the AMF
+        // had for it: that context is not the UE's, which registers afresh.
+        if self.supi.as_ref().is_some_and(|old| *old != supi) {
+            tracing::warn!(
+                amf_ue_ngap_id = self.amf_ue_ngap_id,
+                %supi,
+                old = ?self.supi,
+                "the UE is not the subscriber of its context"
+            );
+            return Err(Abort::Release(cause::authentication_failure()));
+        }
+        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, %supi, "authenticated");
+        self.amf.add_supi(&supi, self.events_tx.clone());
+        self.supi = Some(supi);
+        Ok((ksi, kseaf))
+    }
+
+    /// One 5G-AKA challenge (TS 33.501 §6.1.3.2).
+    async fn five_g_aka(&mut self, ksi: u8, ctx: &crate::FiveGAka) -> Step<Attempt> {
+        let mut request = GmmMessage::new(GmmBody::AuthenticationRequest {
+            ngksi: Ngksi { mapped: false, ksi },
+            abba: kdf::ABBA_INITIAL.to_vec(),
+        });
+        request.ies.set(iei::RAND, ctx.rand.to_vec()).expect("RAND fits");
+        request.ies.set(iei::AUTN, ctx.autn.to_vec()).expect("AUTN fits");
+        let answer = self.exchange_plain(&request).await?;
+        match answer.body {
+            GmmBody::AuthenticationResponse => {
+                let Some(res_star) = answer.ies.get(iei::RES).and_then(|r| <[u8; 16]>::try_from(r).ok()) else {
+                    return self.reject_authentication(None).await;
+                };
+                // The SEAF's check (TS 33.501 §6.1.3.2 step 9).
+                if !ct_eq16(&kdf::hres_star(&ctx.rand, &res_star), &ctx.hxres_star) {
+                    tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "HRES* does not match HXRES*");
+                    return self.reject_authentication(None).await;
+                }
+                match self.amf.ausf_confirm(&ctx.confirmation, &res_star).await {
+                    Ok((supi, kseaf)) => Ok(Attempt::Done(supi, kseaf)),
+                    Err(e) => {
+                        tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "AUSF rejected the response");
+                        self.reject_authentication(None).await
+                    }
+                }
+            }
+            GmmBody::AuthenticationFailure {
+                cause: gmm_cause::SYNCH_FAILURE,
+            } => {
+                let Some(auts) = answer.ies.get(iei::AUTS) else {
+                    return self.reject_authentication(None).await;
+                };
+                tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, "synch failure; resynchronising");
+                Ok(Attempt::Resynchronise(
+                    json!({ "rand": hex::encode(ctx.rand), "auts": hex::encode(auts) }),
+                ))
+            }
+            _ => Ok(Attempt::Failed(answer)),
+        }
+    }
+
+    /// EAP-AKA' (TS 33.501 §6.1.3.1, TS 24.501 §5.4.1.2): the AUSF's EAP
+    /// requests go to the UE in AUTHENTICATION REQUEST, the UE's answers
+    /// back in AUTHENTICATION RESPONSE, until the AUSF ends it. EAP-Success
+    /// goes in the SECURITY MODE COMMAND that follows; EAP-Failure in
+    /// AUTHENTICATION REJECT.
+    async fn eap_aka_prime(&mut self, ksi: u8, mut payload: Vec<u8>, session: &str) -> Step<Attempt> {
+        // The AUSF sends a new request only after a resynchronisation.
+        for _ in 0..3 {
+            let mut request = GmmMessage::new(GmmBody::AuthenticationRequest {
+                ngksi: Ngksi { mapped: false, ksi },
+                abba: kdf::ABBA_INITIAL.to_vec(),
+            });
+            request.ies.set(iei::EAP_MESSAGE, payload).expect("EAP message fits");
+            let answer = self.exchange_plain(&request).await?;
+            let Some(eap) = answer
+                .ies
+                .get(iei::EAP_MESSAGE)
+                .filter(|_| matches!(answer.body, GmmBody::AuthenticationResponse))
+            else {
+                return Ok(Attempt::Failed(answer));
+            };
+            match self.amf.ausf_eap(session, eap).await {
+                Ok(crate::EapAnswer::Ongoing(next)) => payload = next,
+                Ok(crate::EapAnswer::Success { payload, supi, kseaf }) => {
+                    self.eap_success = Some(payload);
+                    return Ok(Attempt::Done(supi, kseaf));
+                }
+                Ok(crate::EapAnswer::Failure(failure)) => {
+                    tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "EAP-AKA' failed");
+                    return self.reject_authentication(Some(failure)).await;
+                }
+                Err(e) => {
+                    tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "EAP session at the AUSF failed");
+                    return Err(Abort::Release(cause::authentication_failure()));
+                }
+            }
+        }
+        self.reject_authentication(None).await
+    }
+
+    /// AUTHENTICATION REJECT, with EAP-Failure for EAP-AKA'.
+    async fn reject_authentication<T>(&mut self, eap_failure: Option<Vec<u8>>) -> Step<T> {
+        let mut reject = GmmMessage::new(GmmBody::AuthenticationReject);
+        if let Some(failure) = eap_failure {
+            reject.ies.set(iei::EAP_MESSAGE, failure).expect("EAP message fits");
+        }
+        self.send_nas(reject.encode().expect("encodes")).await?;
         Err(Abort::Release(cause::authentication_failure()))
     }
 
@@ -716,6 +796,9 @@ impl Ue {
             replayed_ue_security_capability: capability,
         });
         command.ies.set(iei::IMEISV_REQUEST, vec![0x01]).expect("defined");
+        if let Some(success) = self.eap_success.take() {
+            command.ies.set(iei::EAP_MESSAGE, success).expect("defined");
+        }
         // RINMR: ask for the full initial NAS message (TS 24.501 §9.11.3.12).
         command
             .ies
