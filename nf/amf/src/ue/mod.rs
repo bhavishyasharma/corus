@@ -48,6 +48,8 @@ use security::SecurityContext;
 /// 5GMM causes the AMF sends (TS 24.501 §9.11.3.2).
 mod gmm_cause {
     pub const PEI_NOT_ACCEPTED: u8 = 5;
+    pub const FIVEGS_SERVICES_NOT_ALLOWED: u8 = 7;
+    pub const PLMN_NOT_ALLOWED: u8 = 11;
     pub const UE_IDENTITY_CANNOT_BE_DERIVED: u8 = 9;
     pub const UE_SECURITY_CAPABILITIES_MISMATCH: u8 = 23;
     pub const NO_NETWORK_SLICES_AVAILABLE: u8 = 62;
@@ -335,7 +337,6 @@ impl Ue {
     pub(crate) async fn run(mut self, initial_nas: Vec<u8>) {
         let outcome = self.register(&initial_nas).await;
         if outcome.is_ok() {
-            self.register_at_udm();
             self.keep(true, false);
         }
         self.serve(outcome).await;
@@ -454,19 +455,35 @@ impl Ue {
             .update(&self.amf.nf_instance_id.to_string(), supi, status);
     }
 
-    /// Register this AMF as the UE's at the UDM (Nudm_UECM), in the
-    /// background: a failure is logged, and the registration stands.
-    fn register_at_udm(&self) {
-        let Some(supi) = self.supi.clone() else {
-            return;
-        };
-        let amf = self.amf.clone();
-        let pei = self.pei.clone();
-        tokio::spawn(async move {
-            if let Err(e) = amf.register_at_udm(&supi, pei.as_deref()).await {
-                tracing::warn!(%supi, error = %e, "UECM registration at the UDM failed");
+    /// Register this AMF as the UE's at the UDM (Nudm_UECM_Registration,
+    /// TS 23.502 §4.2.2.2.2 step 14a), before the UE's subscription is
+    /// fetched and its registration accepted. `initial`: an initial
+    /// registration (`initialRegistrationInd`). The UDM's refusal, or its
+    /// failure, rejects the registration; without a UDM at all the AMF
+    /// carries on, as it does for the subscription.
+    async fn register_at_udm(&mut self, initial: bool) -> Step<()> {
+        let supi = self.supi.clone().expect("authenticated");
+        let cause = match self.amf.register_at_udm(&supi, self.pei.as_deref(), initial).await {
+            Ok(()) => return Ok(()),
+            Err(crate::UecmFailure::NoUdm(e)) => {
+                tracing::warn!(%supi, error = %e, "no UDM to register at");
+                return Ok(());
             }
-        });
+            Err(crate::UecmFailure::Refused { status, cause }) => {
+                tracing::warn!(%supi, %status, ?cause, "the UDM refused the UECM registration");
+                match cause.as_deref() {
+                    Some("ROAMING_NOT_ALLOWED") => gmm_cause::PLMN_NOT_ALLOWED,
+                    _ if status.is_client_error() => gmm_cause::FIVEGS_SERVICES_NOT_ALLOWED,
+                    _ => gmm_cause::PROTOCOL_ERROR,
+                }
+            }
+            Err(crate::UecmFailure::Failed(e)) => {
+                tracing::warn!(%supi, error = %e, "UECM registration at the UDM failed");
+                gmm_cause::PROTOCOL_ERROR
+            }
+        };
+        self.reject_registration(cause).await?;
+        Err(Abort::Release(cause::unspecified()))
     }
 
     // ---- Registration ----------------------------------------------------
@@ -504,6 +521,8 @@ impl Ue {
         let (ksi, kseaf) = self.authenticate(&suci).await?;
         self.security_mode(ksi, kseaf).await?;
         self.check_equipment().await?;
+        self.register_at_udm(kind == corus_nas::gmm::RegistrationType::INITIAL)
+            .await?;
         self.fetch_subscription().await?;
         self.select_slices().await;
         if self.allowed_nssai().is_empty() {

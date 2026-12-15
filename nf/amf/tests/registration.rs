@@ -348,3 +348,46 @@ async fn a_mac_failure_leads_to_identification() {
     let accept = ue.read(&gnb.downlink().await.nas);
     assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
 }
+
+/// The AMF registers at the UDM (Nudm_UECM) before it accepts the UE: once
+/// the accept is out, the UDM names this AMF, for an initial registration.
+#[tokio::test]
+async fn uecm_registration_comes_before_the_accept() {
+    let core = Core::start("000000000000", 6).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    register(&mut gnb, &mut ue).await;
+    let registration = core
+        .store
+        .get(&corus_udr::store::Key::new(SUPI, "context-amf-3gpp-access"))
+        .await
+        .unwrap()
+        .expect("registered at the UDM");
+    assert_eq!(registration["initialRegistrationInd"], true);
+    assert_eq!(registration["amfInstanceId"], core.amf.nf_instance_id.to_string());
+}
+
+/// A UDM that refuses the UECM registration: the registration is rejected,
+/// here with #11 for ROAMING_NOT_ALLOWED.
+#[tokio::test]
+async fn a_udm_refusing_uecm_rejects_the_registration() {
+    let (listener, root) = listener().await;
+    let refuse = axum::Router::new().fallback(|| async {
+        (
+            http::StatusCode::FORBIDDEN,
+            [(http::header::CONTENT_TYPE, "application/problem+json")],
+            r#"{"status":403,"cause":"ROAMING_NOT_ALLOWED"}"#,
+        )
+    });
+    tokio::spawn(async move { axum::serve(listener, refuse).await });
+    let core = Core::start_with_amf_tweak(Box::new(move |c| c.udm.api_root = Some(root))).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let amf_id = authenticate_and_secure(&mut gnb, &mut ue).await;
+    let reject = gnb.downlink().await;
+    assert_eq!(reject.amf_ue_ngap_id, amf_id);
+    assert_eq!(ue.read(&reject.nas).body, GmmBody::RegistrationReject { cause: 11 });
+    gnb.expect_release().await;
+}

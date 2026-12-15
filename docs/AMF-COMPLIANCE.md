@@ -158,10 +158,16 @@ log, so the gNB waits for an answer that never comes.
 
 ## P3: UDM, AUSF and NRF
 
-- [ ] **U1** UECM registration in order (TS 23.502 §4.2.2.2.2 step 14):
-  Nudm_UECM_Registration before the REGISTRATION ACCEPT, not in the
-  background after it; a failure rejects the registration. Not
-  `initialRegistrationInd` on a mobility registration update.
+- [x] **U1** UECM registration in order (TS 23.502 §4.2.2.2.2 step 14a):
+  Nudm_UECM_Registration after the equipment check and before the
+  subscription is fetched and the REGISTRATION ACCEPT sent, no longer in
+  the background after it. The UDM's refusal rejects the registration
+  (`ROAMING_NOT_ALLOWED` #11, other 4xx #7), as does its failure (#111);
+  without any UDM configured or discoverable the AMF carries on, as it
+  does for the subscription. `initialRegistrationInd` only for an initial
+  registration (not for a mobility update from a UE it has no context
+  for). A registration rejected after the UECM registration (no slice)
+  leaves the UDM naming this AMF until U3 purges it.
 - [ ] **U2** Nudm_SDM_Subscribe (TS 29.503 §5.2.2.3) to the UE's
   `am-data`, `smf-select-data` and UE context in SMF data at
   registration, unsubscribed at deregistration; on a change, apply it

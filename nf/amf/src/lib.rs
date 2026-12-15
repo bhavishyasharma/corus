@@ -172,6 +172,20 @@ pub(crate) struct FiveGAka {
     pub confirmation: String,
 }
 
+/// Why Nudm_UECM_Registration did not succeed.
+#[derive(Debug)]
+pub(crate) enum UecmFailure {
+    /// No UDM is configured or discoverable: the AMF works without one.
+    NoUdm(anyhow::Error),
+    /// The UDM refused: its status and application error.
+    Refused {
+        status: http::StatusCode,
+        cause: Option<String>,
+    },
+    /// The UDM could not be reached, or failed.
+    Failed(anyhow::Error),
+}
+
 /// The AUSF's answer to an EAP packet from the UE.
 pub(crate) enum EapAnswer {
     /// Another EAP request for the UE.
@@ -572,16 +586,24 @@ impl Amf {
     /// Register as the UE's AMF for 3GPP access at the UDM (Nudm_UECM,
     /// TS 29.503 §5.3.2.2.2), so that the UDM finds this AMF, as for event
     /// exposure.
-    pub(crate) async fn register_at_udm(&self, supi: &str, pei: Option<&str>) -> anyhow::Result<()> {
+    pub(crate) async fn register_at_udm(
+        &self,
+        supi: &str,
+        pei: Option<&str>,
+        initial: bool,
+    ) -> Result<(), UecmFailure> {
         let root = match &self.config.udm.api_root {
             Some(root) => root.trim_end_matches('/').to_string(),
-            None => self
-                .nrf
-                .as_ref()
-                .context("no NRF")?
-                .discover_api_root("UDM", "AMF", "nudm-uecm")
-                .await?
-                .context("no UDM found through the NRF")?,
+            None => {
+                let nrf = self
+                    .nrf
+                    .as_ref()
+                    .ok_or_else(|| UecmFailure::NoUdm(anyhow::anyhow!("no NRF")))?;
+                nrf.discover_api_root("UDM", "AMF", "nudm-uecm")
+                    .await
+                    .map_err(|e| UecmFailure::Failed(anyhow::anyhow!(e)))?
+                    .ok_or_else(|| UecmFailure::NoUdm(anyhow::anyhow!("no UDM found through the NRF")))?
+            }
         };
         let g = &self.config.guami;
         let mut registration = json!({
@@ -592,7 +614,7 @@ impl Amf {
                 "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
             },
             "ratType": "NR",
-            "initialRegistrationInd": true,
+            "initialRegistrationInd": initial,
         });
         if let Some(pei) = pei {
             registration["pei"] = json!(pei);
@@ -603,7 +625,13 @@ impl Amf {
                 &registration,
             )
             .await
-            .map_err(describe)?;
+            .map_err(|e| match e {
+                ClientError::Problem(p) => UecmFailure::Refused {
+                    status: p.status,
+                    cause: p.cause().map(|c| c.to_string()),
+                },
+                other => UecmFailure::Failed(anyhow::anyhow!(other)),
+            })?;
         Ok(())
     }
 
