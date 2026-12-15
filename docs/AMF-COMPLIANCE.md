@@ -297,10 +297,13 @@ log, so the gNB waits for an answer that never comes.
   UPDATE COMMAND when a subscription change alters them (empty to delete).
   Gap: the Extended LADN information (S-NSSAI per LADN, Rel-17) is not
   sent.
-- [ ] **S7** Secondary RAT Data Usage Report (TS 38.413 §8.17.1, TS 23.502
+- [x] **S7** Secondary RAT Data Usage Report (TS 38.413 §8.17.1, TS 23.502
   §4.21): forward the gNB's report to the session's SMF (UpdateSMContext,
-  `SECONDARY_RAT_USAGE`) for charging. (SMF side: SMF P5 has no item for
-  it yet.)
+  `SECONDARY_RAT_USAGE`) for charging. (SMF side: SMF H7.)
+  Done: each session's transfer goes to its SMF in the background, in
+  whatever state the UE is (the report comes during release and
+  handover); a session the AMF does not have is dropped. The SMF accepts
+  it and logs the volumes; charging them is SMF H7.
 
 ## P5: Features
 

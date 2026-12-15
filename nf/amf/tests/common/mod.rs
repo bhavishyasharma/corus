@@ -1430,6 +1430,34 @@ impl Gnb {
     }
 
     /// UE CONTEXT RELEASE REQUEST, as for user inactivity.
+    /// SECONDARY RAT DATA USAGE REPORT (TS 38.413 §8.17.1): `transfer`
+    /// for session `psi`.
+    pub async fn secondary_rat_data_usage_report(
+        &self,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        psi: u8,
+        transfer: Vec<u8>,
+    ) {
+        use SecondaryRATDataUsageReportProtocolIEs_EntryValue as V;
+        let list = PDUSessionResourceSecondaryRATUsageList(vec![PDUSessionResourceSecondaryRATUsageItem {
+            pdu_session_id: PDUSessionID(psi),
+            secondary_rat_data_usage_report_transfer:
+                PDUSessionResourceSecondaryRATUsageItemSecondaryRATDataUsageReportTransfer(transfer),
+            ie_extensions: None,
+        }]);
+        let ies = ies!(SecondaryRATDataUsageReportProtocolIEs, SecondaryRATDataUsageReportProtocolIEs_Entry, V;
+            (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+            (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+            (ID_PDU_SESSION_RESOURCE_SECONDARY_RAT_USAGE_LIST, IGNORE, Id_PDUSessionResourceSecondaryRATUsageList(list)),
+        );
+        self.send(initiating(
+            ID_SECONDARY_RAT_DATA_USAGE_REPORT,
+            InitiatingMessageValue::Id_SecondaryRATDataUsageReport(SecondaryRATDataUsageReport { protocol_i_es: ies }),
+        ))
+        .await;
+    }
+
     pub async fn ue_context_release_request(&self, amf_ue_ngap_id: u64, ran_ue_ngap_id: u32) {
         use UEContextReleaseRequestProtocolIEs_EntryValue as V;
         let ies = ies!(UEContextReleaseRequestProtocolIEs, UEContextReleaseRequestProtocolIEs_Entry, V;

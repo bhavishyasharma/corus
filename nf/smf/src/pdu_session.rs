@@ -1222,6 +1222,18 @@ async fn update(
             // The gNB's notice about QoS flows (TS 23.502 §4.3.3.2, AN
             // initiated): released flows go; GBR (not) fulfilled goes to
             // the PCF.
+            // Data volumes on a secondary RAT (TS 23.502 §4.21): noted;
+            // not charged yet (H7).
+            info_type::SECONDARY_RAT_USAGE => {
+                let (ul, dl) = n2::secondary_rat_usage(&n2.body).ok_or_else(|| {
+                    SbiError::new(
+                        Cause::MandatoryIeIncorrect,
+                        "the secondary RAT usage transfer does not decode",
+                    )
+                })?;
+                tracing::info!(supi = %context.supi, psi = context.pdu_session_id, ul, dl, "secondary RAT data usage");
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
             info_type::PDU_RES_NTY => {
                 let notified = n2::notify(&n2.body)
                     .ok_or_else(|| SbiError::new(Cause::MandatoryIeIncorrect, "the notify transfer does not decode"))?;

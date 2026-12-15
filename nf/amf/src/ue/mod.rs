@@ -111,6 +111,9 @@ pub enum UeEvent {
     /// The SMF released the SM context of this PDU session
     /// (SMContextStatusNotify, TS 29.502 §5.2.2.5).
     SmContextReleased(u8),
+    /// The gNB's Secondary RAT data usage, for each session (TS 38.413
+    /// §8.17.1): to the SMFs, whatever the UE is doing.
+    SecondaryRatUsage(Vec<(u8, Vec<u8>)>),
     /// UE RADIO CAPABILITY INFO INDICATION: the UE's radio capability.
     RadioCapability(ngap::RadioCapability),
     /// NAS NON DELIVERY INDICATION: a NAS PDU the gNB could not deliver,
@@ -1017,6 +1020,7 @@ impl Ue {
                     | UeEvent::ModifyIndication(_)
                     // Taken by `recv`.
                     | UeEvent::SmContextReleased(_)
+                    | UeEvent::SecondaryRatUsage(_)
                     | UeEvent::RadioCapability(_)
                     | UeEvent::NasNotDelivered { .. }
                     // Noted by `recv`, acted on once registered.
@@ -1394,6 +1398,7 @@ impl Ue {
                     | UeEvent::RanStatus(_)
                     // Taken by `recv`.
                     | UeEvent::SmContextReleased(_)
+                    | UeEvent::SecondaryRatUsage(_)
                     | UeEvent::RadioCapability(_)
                     | UeEvent::NasNotDelivered { .. }
                     // Acted on at the top of the loop.
@@ -1523,6 +1528,10 @@ impl Ue {
                 }
                 UeEvent::RadioCapability(radio) => {
                     self.radio_capability = Some(radio);
+                    continue;
+                }
+                UeEvent::SecondaryRatUsage(reports) => {
+                    self.forward_rat_usage(reports);
                     continue;
                 }
                 UeEvent::Deregister(deregistration) => {

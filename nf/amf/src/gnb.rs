@@ -176,6 +176,22 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &link, id.0, UeEvent::SessionN2(n2)).await;
                     }
                 }
+                // Data volumes on a secondary RAT (TS 38.413 §8.17.1): to
+                // the sessions' SMFs, for charging (TS 23.502 §4.21).
+                InitiatingMessageValue::Id_SecondaryRATDataUsageReport(message) => {
+                    use SecondaryRATDataUsageReportProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
+                        let reports = find_ie!(ies, Ie::Id_PDUSessionResourceSecondaryRATUsageList)
+                            .map(|l| {
+                                l.0.iter()
+                                    .map(|i| (i.pdu_session_id.0, i.secondary_rat_data_usage_report_transfer.0.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        route(&amf, &link, id.0, UeEvent::SecondaryRatUsage(reports)).await;
+                    }
+                }
                 // gNB-initiated modification (TS 38.413 §8.2.5).
                 InitiatingMessageValue::Id_PDUSessionResourceModifyIndication(message) => {
                     use PDUSessionResourceModifyIndicationProtocolIEs_EntryValue as Ie;

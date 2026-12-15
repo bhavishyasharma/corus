@@ -195,6 +195,11 @@ Items that need the UPF too name the item in
   monitoring by time: `timeThreshold`, `nextTimeThreshold` and
   `inactivityTime` go to the monitoring URR (TIMTH, Inactivity Detection
   Time), and reports carry `timeUsage` and `nextTimeUsage`.
+- [ ] **H7** Secondary RAT usage (TS 23.502 §4.21, TS 32.255 §5.2.2.11):
+  the AMF forwards the gNB's report (`SECONDARY_RAT_USAGE`, AMF S7); the
+  SMF decodes its session volumes and logs them, but does not yet send
+  them to the CHF (`nGApSecondaryRATUsageReport`, NG-RAN secondary RAT
+  usage trigger) or the PCF.
 
 ## P6: UDM and NRF
 

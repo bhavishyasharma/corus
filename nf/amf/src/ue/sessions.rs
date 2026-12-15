@@ -145,6 +145,39 @@ impl Ue {
         }
     }
 
+    /// The gNB's Secondary RAT data usage to each session's SMF, as N2 SM
+    /// information `SECONDARY_RAT_USAGE` in UpdateSMContext (TS 23.502
+    /// §4.21, TS 29.502 §5.2.2.3.1), in the background: it comes in the
+    /// midst of a release or a handover, which goes on. A report for a
+    /// session the AMF does not have is dropped.
+    pub(super) fn forward_rat_usage(&self, reports: Vec<(u8, Vec<u8>)>) {
+        for (psi, transfer) in reports {
+            let Some(session) = self.sessions.get(&psi) else {
+                tracing::debug!(
+                    amf_ue_ngap_id = self.amf_ue_ngap_id,
+                    psi,
+                    "secondary RAT usage for no session"
+                );
+                continue;
+            };
+            let (client, url) = (self.amf.client.clone(), format!("{}/modify", session.context));
+            let id = self.amf_ue_ngap_id;
+            tokio::spawn(async move {
+                let data = json!({
+                    "n2SmInfo": { "contentId": "n2SmInfo" },
+                    "n2SmInfoType": "SECONDARY_RAT_USAGE",
+                });
+                let parts = [Part::new("n2SmInfo", NGAP, transfer)];
+                if let Err(e) = client
+                    .send_multipart::<_, Value>(Method::POST, &url, &data, &parts)
+                    .await
+                {
+                    tracing::warn!(amf_ue_ngap_id = id, psi, error = %e, "secondary RAT usage not delivered");
+                }
+            });
+        }
+    }
+
     /// Release the SM context of a session whose ID the UE uses again for a
     /// new one (ReleaseSMContext, cause `REL_DUE_TO_DUPLICATE_SESSION_ID`,
     /// TS 29.502 §5.2.2.4). A failure is logged: the new session goes ahead.

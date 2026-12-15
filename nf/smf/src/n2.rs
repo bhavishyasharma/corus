@@ -29,6 +29,7 @@ pub mod info_type {
     pub const PDU_RES_MOD_IND_FAIL: &str = "PDU_RES_MOD_IND_FAIL";
     pub const PATH_SWITCH_SETUP_FAIL: &str = "PATH_SWITCH_SETUP_FAIL";
     pub const HANDOVER_RES_ALLOC_FAIL: &str = "HANDOVER_RES_ALLOC_FAIL";
+    pub const SECONDARY_RAT_USAGE: &str = "SECONDARY_RAT_USAGE";
 }
 
 /// A GTP tunnel: its Transport Layer Address the IPv4 address (32 bits),
@@ -371,6 +372,24 @@ pub struct Notified {
     pub released: Vec<u8>,
 }
 
+/// The session's data volumes on a secondary RAT, from a Secondary RAT
+/// Data Usage Report Transfer (TS 38.413 §9.3.4.23): uplink and downlink
+/// octets, summed over its timed reports; zero without a session report.
+pub fn secondary_rat_usage(octets: &[u8]) -> Option<(u64, u64)> {
+    let transfer: SecondaryRATDataUsageReportTransfer = decode_value(octets).ok()?;
+    let reports = transfer
+        .secondary_rat_usage_information
+        .and_then(|i| i.pdu_session_usage_report)
+        .map(|r| r.pdu_session_timed_report_list.0)
+        .unwrap_or_default();
+    Some(reports.iter().fold((0u64, 0u64), |(ul, dl), r| {
+        (
+            ul.saturating_add(r.usage_count_ul.0),
+            dl.saturating_add(r.usage_count_dl.0),
+        )
+    }))
+}
+
 pub fn notify(octets: &[u8]) -> Option<Notified> {
     let transfer: PDUSessionResourceNotifyTransfer = decode_value(octets).ok()?;
     let mut n = Notified::default();
@@ -593,6 +612,39 @@ pub fn release_command_transfer() -> Vec<u8> {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// A Secondary RAT Data Usage Report Transfer's volumes, summed over
+    /// its timed reports.
+    #[test]
+    fn secondary_rat_volumes() {
+        let item = |ul, dl| VolumeTimedReport_Item {
+            start_time_stamp: VolumeTimedReport_ItemStartTimeStamp(vec![0; 4]),
+            end_time_stamp: VolumeTimedReport_ItemEndTimeStamp(vec![0; 4]),
+            usage_count_ul: VolumeTimedReport_ItemUsageCountUL(ul),
+            usage_count_dl: VolumeTimedReport_ItemUsageCountDL(dl),
+            ie_extensions: None,
+        };
+        let transfer = SecondaryRATDataUsageReportTransfer {
+            secondary_rat_usage_information: Some(SecondaryRATUsageInformation {
+                pdu_session_usage_report: Some(PDUSessionUsageReport {
+                    rat_type: PDUSessionUsageReportRATType(PDUSessionUsageReportRATType::NR),
+                    pdu_session_timed_report_list: VolumeTimedReportList(vec![item(10, 100), item(5, 50)]),
+                    ie_extensions: None,
+                }),
+                qos_flows_usage_report_list: None,
+                ie_extension: None,
+            }),
+            ie_extensions: None,
+        };
+        let octets = corus_ngap::encode_value(&transfer).unwrap();
+        assert_eq!(secondary_rat_usage(&octets), Some((15, 150)));
+        let empty = corus_ngap::encode_value(&SecondaryRATDataUsageReportTransfer {
+            secondary_rat_usage_information: None,
+            ie_extensions: None,
+        })
+        .unwrap();
+        assert_eq!(secondary_rat_usage(&empty), Some((0, 0)));
+    }
 
     /// Transport Layer Addresses of 32, 128 and 160 bits (TS 38.414 §5.1).
     #[test]

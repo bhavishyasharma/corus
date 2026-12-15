@@ -6564,3 +6564,31 @@ async fn the_smf_hears_the_ues_location() {
         .unwrap();
     assert!(located(&activation), "{activation:?}");
 }
+
+/// The gNB's Secondary RAT data usage report, sent as it releases the UE
+/// (TS 23.502 §4.2.6), reaches the session's SMF as N2 SM information
+/// SECONDARY_RAT_USAGE (TS 23.502 §4.21).
+#[tokio::test]
+async fn secondary_rat_usage_reaches_the_smf() {
+    let (smf, seen) = recording_smf().await;
+    let core = Core::start_with_amf_tweak(Box::new(move |c| c.smf.api_root = Some(smf))).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    until("the SM context created", || seen.lock().unwrap().len() == 1).await;
+
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.secondary_rat_data_usage_report(amf_id, RAN_ID, 1, vec![0x00]).await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    until("the usage reported", || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|v| v["n2SmInfoType"] == "SECONDARY_RAT_USAGE")
+    })
+    .await;
+}
