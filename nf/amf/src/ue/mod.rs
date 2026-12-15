@@ -22,6 +22,7 @@ mod sessions;
 mod slices;
 mod sms;
 pub mod subscription;
+mod takeover;
 mod update;
 
 pub use deregistration::Deregistration;
@@ -322,6 +323,12 @@ pub(crate) struct Ue {
     /// The UE's PDU sessions moved to another AMF or the MME: not
     /// released when its context is.
     sessions_moved: bool,
+    /// Restored from a context another AMF of the set saved: this AMF
+    /// takes the UE over ([`Ue::take_over`]).
+    taken_over: bool,
+    /// Another AMF of the set took the UE over: what the UE had is that
+    /// AMF's now, and this one leaves it be.
+    moved_in_set: bool,
     /// Saves the UE's context in the UDSF ([`context`]), once started.
     writer: Option<tokio::sync::watch::Sender<context::Keep>>,
     /// The context last handed to it.
@@ -388,6 +395,8 @@ impl Ue {
             udm_registered: false,
             restrictions_due: false,
             sessions_moved: false,
+            taken_over: false,
+            moved_in_set: false,
             writer: None,
             last_kept: None,
             reachable_until: None,
@@ -416,11 +425,14 @@ impl Ue {
         if let Some(supi) = self.supi.clone() {
             self.amf.add_supi(&supi, self.events_tx.clone());
         }
-        if let Some(guti) = &self.guti {
-            self.amf.claim_tmsi(guti.tmsi, self.events_tx.clone());
+        if let Some(guti) = self.guti.clone() {
+            self.amf.claim_guti(&guti, self.events_tx.clone());
         }
         if connected {
             self.deactivate_sessions().await;
+        }
+        if std::mem::take(&mut self.taken_over) {
+            self.take_over().await;
         }
         self.reachable_until = reachable_until;
         self.report_status(false);
@@ -462,13 +474,14 @@ impl Ue {
             }
         }
         for guti in [&self.guti, &self.old_guti].into_iter().flatten() {
-            self.amf.free_tmsi(guti.tmsi);
+            self.amf.free_guti(guti);
         }
         if let Some(supi) = self.supi.clone() {
             let supi = &supi;
             self.amf.remove_supi(supi, &self.events_tx);
-            // Deregistered, unless it registered afresh in another task.
-            if self.amf.ue_by_supi(supi).is_none() {
+            // Deregistered, unless it registered afresh in another task, or
+            // another AMF of the set has it.
+            if self.amf.ue_by_supi(supi).is_none() && !self.moved_in_set {
                 self.forget();
                 let reason = if self.implicitly_deregistered {
                     "MAX_DETECTION_TIME_EXPIRED"
@@ -482,6 +495,12 @@ impl Ue {
                     self.purge_at_udm(supi).await;
                 }
             }
+        }
+        if self.moved_in_set {
+            // The AMF that took the UE over has them.
+            self.sdm_subscription = None;
+            self.am_policy = None;
+            self.ue_policy = None;
         }
         if !self.sessions_moved {
             self.release_sessions().await;

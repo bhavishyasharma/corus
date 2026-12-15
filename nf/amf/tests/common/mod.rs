@@ -147,10 +147,18 @@ impl Core {
     /// Instance ID, as a new worker after the last one went: it knows no UE
     /// but what the UDSF keeps. Its gNBs are to connect again.
     pub async fn restart_amf(&mut self) {
+        self.restart_amf_with(|_| {}).await;
+    }
+
+    /// [`Core::restart_amf`], the new AMF's configuration changed by
+    /// `tweak` (as another AMF of the set, by its AMF Pointer).
+    pub async fn restart_amf_with(&mut self, tweak: impl FnOnce(&mut Config)) {
         self.amf_stops.clear();
         // Wait for the old one to deregister from the NRF.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let amf = Amf::new(self.amf.config.clone()).unwrap();
+        let mut config = self.amf.config.clone();
+        tweak(&mut config);
+        let amf = Amf::new(config).unwrap();
         let (associations, rx) = mpsc::channel(4);
         tokio::spawn(corus_amf::serve(amf.clone(), rx, stopper(&mut self.amf_stops)));
         let (l, _) = listener().await;

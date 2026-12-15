@@ -260,6 +260,16 @@ impl Smf {
             .collect()
     }
 
+    /// The AMFs that serve its sessions' UEs: their NF instance IDs.
+    pub fn session_amfs(&self) -> Vec<String> {
+        self.contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|c| c.amf_instance_id.clone())
+            .collect()
+    }
+
     /// The number of sessions whose LADN area the SMF watches at the AMF.
     pub fn ladn_watch_count(&self) -> usize {
         self.contexts

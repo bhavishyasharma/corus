@@ -65,7 +65,7 @@ impl Ue {
             tmsi: self.new_tmsi().await,
         };
         match (self.guti.replace(guti.clone()), &self.old_guti) {
-            (Some(unconfirmed), Some(_)) => amf.free_tmsi(unconfirmed.tmsi),
+            (Some(unconfirmed), Some(_)) => amf.free_guti(&unconfirmed),
             (old, None) => self.old_guti = old,
             (None, Some(_)) => {}
         }
@@ -76,7 +76,7 @@ impl Ue {
     pub(super) fn guti_confirmed(&mut self) {
         if let Some(old) = self.old_guti.take() {
             tracing::debug!(supi = ?self.supi, tmsi = format!("{:08x}", old.tmsi), "old 5G-GUTI released");
-            self.amf.free_tmsi(old.tmsi);
+            self.amf.free_guti(&old);
         }
     }
 

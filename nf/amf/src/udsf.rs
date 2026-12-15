@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::Amf;
-use crate::ue::context::{Kept, STORAGE};
+use crate::ue::context::{Kept, STORAGE, stmsi_tag};
 use crate::ue::{Ue, UeEvent};
 
 /// How long a failed UDSF discovery is remembered before trying again.
@@ -163,12 +163,28 @@ impl Amf {
             .context("a UE context Record without its Blocks")
     }
 
-    /// The Record of the UE with this 5G-TMSI, if there is one.
-    async fn find_ue_context(&self, tmsi: u32) -> anyhow::Result<Option<Kept>> {
+    /// The Record of the UE with this AMF Pointer and 5G-TMSI, if there is
+    /// one. For this AMF's own, also a Record that has only the 5G-TMSI's
+    /// tag (as saved before the `stmsi` tag was).
+    async fn find_ue_context(&self, pointer: u8, tmsi: u32) -> anyhow::Result<Option<Kept>> {
+        if let Some(kept) = self.find_tagged("stmsi", &stmsi_tag(pointer, tmsi)).await? {
+            return Ok(Some(kept));
+        }
+        if pointer != self.config.guami.pointer {
+            return Ok(None);
+        }
+        Ok(self
+            .find_tagged("tmsi", &format!("{tmsi:08x}"))
+            .await?
+            .filter(|kept| kept.meta["tags"].get("stmsi").is_none()))
+    }
+
+    /// The first Record with `tag` of `value`, if there is one.
+    async fn find_tagged(&self, tag: &str, value: &str) -> anyhow::Result<Option<Kept>> {
         let Some(records) = self.records().await else {
             return Ok(None);
         };
-        let filter = json!({ "op": "EQ", "tag": "tmsi", "value": format!("{tmsi:08x}") }).to_string();
+        let filter = json!({ "op": "EQ", "tag": tag, "value": value }).to_string();
         let url = format!(
             "{records}?filter={}&retrieve-records=META_AND_BLOCKS&limit-range=1",
             percent(&filter)
@@ -194,9 +210,9 @@ impl Amf {
         Ok(Kept::from_parts(&parts, &format!("{id}/")))
     }
 
-    /// Whether a kept UE context has this 5G-TMSI.
+    /// Whether a kept UE context has this 5G-TMSI of this AMF.
     pub(crate) async fn tmsi_kept(&self, tmsi: u32) -> bool {
-        match self.find_ue_context(tmsi).await {
+        match self.find_ue_context(self.config.guami.pointer, tmsi).await {
             Ok(found) => found.is_some(),
             Err(e) => {
                 tracing::warn!(error = %e, "searching the UDSF for a 5G-TMSI failed");
@@ -244,7 +260,7 @@ impl Amf {
         if let Some(ue) = self.ue_by_tmsi(tmsi) {
             return Located::Here(ue);
         }
-        let kept = match self.find_ue_context(tmsi).await {
+        let kept = match self.find_ue_context(self.config.guami.pointer, tmsi).await {
             Ok(Some(kept)) => kept,
             Ok(None) => return Located::Nowhere,
             Err(e) => {
@@ -259,11 +275,49 @@ impl Amf {
         self.here_or_elsewhere(&kept, here_only)
     }
 
-    /// The worker that serves a kept UE, if another and alive; else the
-    /// UE restored here.
+    /// The task of the UE with a 5G-S-TMSI that another AMF of the set
+    /// assigned (TS 23.501 §5.21.2.1): this worker's, if it took the UE
+    /// over; else the UE restored from its kept context, which this AMF
+    /// takes over if that AMF saved it last.
+    pub(crate) async fn ue_from_set(self: &Arc<Self>, pointer: u8, tmsi: u32, here_only: bool) -> Located {
+        if !self.keeps_ue_contexts() {
+            return Located::Nowhere;
+        }
+        let _restoring = self.restoring.lock().await;
+        let kept = match self.find_ue_context(pointer, tmsi).await {
+            Ok(Some(kept)) => kept,
+            Ok(None) => return Located::Nowhere,
+            Err(e) => {
+                tracing::warn!(pointer, tmsi = format!("{tmsi:08x}"), error = %e, "searching the UDSF failed");
+                return Located::Nowhere;
+            }
+        };
+        if let Some(ue) = kept.supi().and_then(|supi| self.ue_by_supi(supi)) {
+            return Located::Here(ue);
+        }
+        self.here_or_elsewhere(&kept, here_only)
+    }
+
+    /// Whether another AMF of the set saved the UE's context last: it took
+    /// the UE over from this one.
+    pub(crate) async fn taken_over(&self, supi: &str) -> bool {
+        match self.get_ue_context(supi).await {
+            Ok(kept) => kept
+                .and_then(|k| k.owner())
+                .is_some_and(|p| p != self.config.guami.pointer),
+            Err(e) => {
+                tracing::warn!(%supi, error = %e, "reading the UE context from the UDSF failed");
+                false
+            }
+        }
+    }
+
+    /// The worker that serves a kept UE, if another of this AMF's and
+    /// alive; else the UE restored here.
     fn here_or_elsewhere(self: &Arc<Self>, kept: &Kept, here_only: bool) -> Located {
+        let ours = kept.owner() == Some(self.config.guami.pointer);
         match kept.worker() {
-            Some(slot) if !here_only && self.live_elsewhere(slot) => Located::Elsewhere(slot),
+            Some(slot) if ours && !here_only && self.live_elsewhere(slot) => Located::Elsewhere(slot),
             _ => self.restore(kept).map_or(Located::Nowhere, Located::Here),
         }
     }
@@ -309,7 +363,9 @@ impl Amf {
             tracing::debug!(%supi, "UE context expired at the UDSF, but a task serves it");
             return;
         }
-        if kept.worker().is_some_and(|slot| self.live_elsewhere(slot)) {
+        if kept.owner() == Some(self.config.guami.pointer)
+            && kept.worker().is_some_and(|slot| self.live_elsewhere(slot))
+        {
             // That worker's task has its own mobile reachable timer.
             tracing::debug!(%supi, "UE context expired at the UDSF, but another worker serves it");
             return;

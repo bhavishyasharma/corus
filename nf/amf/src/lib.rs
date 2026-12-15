@@ -446,6 +446,21 @@ impl Amf {
             .insert(tmsi, events);
     }
 
+    /// Route a restored UE's 5G-GUTI to its task, if this AMF assigned it:
+    /// one another AMF of the set did may have a 5G-TMSI of this AMF's.
+    pub(crate) fn claim_guti(&self, guti: &corus_nas::types::Guti, events: mpsc::Sender<UeEvent>) {
+        if guti.amf_pointer == self.config.guami.pointer {
+            self.claim_tmsi(guti.tmsi, events);
+        }
+    }
+
+    /// Stop routing a UE's 5G-GUTI, if this AMF assigned it.
+    pub(crate) fn free_guti(&self, guti: &corus_nas::types::Guti) {
+        if guti.amf_pointer == self.config.guami.pointer {
+            self.free_tmsi(guti.tmsi);
+        }
+    }
+
     fn ue_by_tmsi(&self, tmsi: u32) -> Option<mpsc::Sender<UeEvent>> {
         self.tmsis.lock().unwrap_or_else(|e| e.into_inner()).get(&tmsi).cloned()
     }
@@ -660,7 +675,7 @@ impl Amf {
         Ok(())
     }
 
-    fn guami_json(&self) -> Value {
+    pub(crate) fn guami_json(&self) -> Value {
         guami_json(&self.config)
     }
 

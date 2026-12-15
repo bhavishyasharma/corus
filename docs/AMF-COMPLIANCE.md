@@ -361,6 +361,25 @@ log, so the gNB waits for an answer that never comes.
   authenticated anew, and a handover to another AMF's gNB fails. Decided in
   [ADR 0020](adr/0020-amf-change.md), delivered as F3a (same AMF Set,
   through the UDSF), F3b (UEContextTransfer) and F3c (CreateUEContext).
+  - [x] **F3a** Within the AMF Set: a GUTI or 5G-S-TMSI of the set with
+    another AMF Pointer is looked up in the UDSF by (AMF Pointer, 5G-TMSI)
+    (`stmsi` tag) and the UE taken over (`ue/takeover.rs`): UDM
+    re-registration, the SDM subscription and AM/UE policy associations
+    made anew, each SMF told the new `servingNfId`, and a 5G-GUTI of this
+    AMF's (registration accept, or a CONFIGURATION UPDATE COMMAND after a
+    service request). The Record names its saving AMF (`pointer`); a
+    worker slot is followed only for this AMF's own. An old AMF that still
+    has a task for the UE leaves it be at its mobile reachable expiry if
+    the Record is another AMF's. A 5G-S-TMSI of another set is no longer
+    matched by its 5G-TMSI alone (#9). Gaps: the corus UDM sends no
+    deregistration notification to the old AMF on re-registration (TS
+    29.503 §5.3.2.2.2), hence the check at expiry; event exposure
+    subscriptions and N1 message subscriptions live in the old AMF's
+    memory and are not moved.
+  - [ ] **F3b** UEContextTransfer and RegistrationStatusUpdate (ADR 0020
+    §2).
+  - [ ] **F3c** CreateUEContext for an inter-AMF N2 handover (ADR 0020
+    §3).
 - [ ] **F4** AMF overload and AMF status (TS 38.413 §8.7.6, §8.7.5, TS
   23.501 §5.19): OVERLOAD START/STOP to the gNBs and AMF STATUS INDICATION
   (unavailable GUAMIs) when a worker leaves; NAS back-off (T3346).

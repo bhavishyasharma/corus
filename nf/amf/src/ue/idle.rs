@@ -88,8 +88,9 @@ impl Ue {
             Some(GmmBody::DeregistrationRequestUeOriginating { .. }) => self.idle_deregistration(&nas).await,
             _ => self.service_request(&nas).await.map(|connected| {
                 // In answer to paging: a new 5G-GUTI once connected (TS
-                // 33.501 §6.12.3).
-                self.new_guti_due = connected && paged;
+                // 33.501 §6.12.3); and one of this AMF's for a UE taken
+                // over from another AMF of the set.
+                self.new_guti_due = connected && (paged || self.foreign_guti());
                 if connected { Resumed::Connected } else { Resumed::Idle }
             }),
         };
@@ -247,6 +248,12 @@ impl Ue {
                             }
                         };
                         continue;
+                    }
+                    Err(_) if self.moved_elsewhere_in_set().await => {
+                        tracing::info!(supi = ?self.supi, "another AMF of the set took the UE over");
+                        self.moved_in_set = true;
+                        self.sessions_moved = true;
+                        return Err(Abort::Gone);
                     }
                     Err(_) => {
                         tracing::info!(supi = ?self.supi, "mobile reachable timer expired; implicitly deregistered");

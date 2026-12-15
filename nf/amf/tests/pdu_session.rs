@@ -1471,6 +1471,131 @@ async fn until_kept(core: &Core, what: &str, done: impl Fn(&[(String, corus_udsf
     panic!("timed out waiting for {what}");
 }
 
+/// The AMF Pointer of the AMF that takes over in the tests below.
+const OTHER_POINTER: u8 = 2;
+
+/// The AMF the UE was registered with goes; another of the set (another
+/// AMF Pointer) restores it when a mobility registration update comes with
+/// the first AMF's 5G-GUTI (TS 23.501 §5.21.2.1): without asking for its
+/// identity or authenticating it, with its session, and with a 5G-GUTI of
+/// its own. The UDM and the SMF have the new AMF, and so does the UE's
+/// Record.
+#[tokio::test]
+async fn another_amf_of_the_set_takes_the_ue_over() {
+    let mut core = Core::start_with_udsf().await;
+    let upf = core.upf.take().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, &upf).await;
+    until_kept(&core, "the UE context in CM-IDLE", |records| records.len() == 1).await;
+
+    core.restart_amf_with(|c| c.guami.pointer = OTHER_POINTER).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let nas = registration_update(&mut ue, &guti, MOBILITY, false, &SESSION_1, None);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let dl = gnb.downlink().await;
+    let accept = ue.read(&dl.nas);
+    assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&SESSION_1[..]));
+    let MobileIdentity::Guti(new) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(new.amf_pointer, OTHER_POINTER);
+    send_protected(
+        &gnb,
+        &mut ue,
+        dl.amf_ue_ngap_id,
+        RAN_ID + 1,
+        GmmBody::RegistrationComplete,
+    )
+    .await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(dl.amf_ue_ngap_id, RAN_ID + 1).await;
+
+    let id = core.amf.nf_instance_id.to_string();
+    let smf = core.smf.clone().unwrap();
+    until("the SMF has the new AMF", || smf.session_amfs() == [id.clone()]).await;
+    let registration = core
+        .store
+        .get(&corus_udr::store::Key::new(SUPI, "context-amf-3gpp-access"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(registration["amfInstanceId"], id);
+    until_kept(&core, "the Record saved by the new AMF", |records| {
+        records.len() == 1 && {
+            let amf = &records[0].1.blocks.iter().find(|b| b.id == "amf").unwrap().body;
+            serde_json::from_slice::<serde_json::Value>(amf).unwrap()["pointer"] == OTHER_POINTER
+                && records[0].1.meta.tags["stmsi"] == [format!("{OTHER_POINTER:02x}{:08x}", new.tmsi)]
+        }
+    })
+    .await;
+
+    // Its own UE now: a Service Request with the new 5G-GUTI finds it.
+    let nas = service_request(&mut ue, s_tmsi(&new), 1);
+    gnb.initial_ue_message(RAN_ID + 2, nas).await;
+    let ics = gnb.downlink().await;
+    assert_eq!(ue.read(&ics.nas).body, GmmBody::ServiceAccept);
+}
+
+/// A Service Request with the 5G-S-TMSI another AMF of the set assigned:
+/// this AMF takes the UE over, sets up its session, and gives it a 5G-GUTI
+/// of its own in a CONFIGURATION UPDATE COMMAND.
+#[tokio::test]
+async fn a_service_request_to_another_amf_of_the_set() {
+    let mut core = Core::start_with_udsf().await;
+    let upf = core.upf.take().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, &upf).await;
+    until_kept(&core, "the UE context in CM-IDLE", |records| records.len() == 1).await;
+
+    core.restart_amf_with(|c| c.guami.pointer = OTHER_POINTER).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let nas = service_request(&mut ue, s_tmsi(&guti), 1);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let ics = gnb.downlink().await;
+    assert!(ics.kgnb.is_some());
+    assert_eq!(ue.read(&ics.nas).body, GmmBody::ServiceAccept);
+    gnb.initial_context_setup_response(ics.amf_ue_ngap_id, RAN_ID + 1).await;
+    let command = ue.read(&gnb.downlink().await.nas);
+    assert_eq!(command.body, GmmBody::ConfigurationUpdateCommand, "{command:?}");
+    let MobileIdentity::Guti(new) = MobileIdentity::decode(command.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(new.amf_pointer, OTHER_POINTER);
+    let smf = core.smf.clone().unwrap();
+    let id = core.amf.nf_instance_id.to_string();
+    until("the SMF has the new AMF", || smf.session_amfs() == [id.clone()]).await;
+}
+
+/// A Service Request with a 5G-S-TMSI of another AMF Set: not a UE this
+/// AMF can know, so it registers again (#9).
+#[tokio::test]
+async fn a_service_request_from_another_amf_set_is_rejected() {
+    let core = Core::start_with_udsf().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    let mut other = s_tmsi(&guti);
+    other.amf_set_id ^= 1;
+    let nas = service_request(&mut ue, other, 0);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let reject = ue.read(&gnb.downlink().await.nas);
+    assert_eq!(reject.body, GmmBody::ServiceReject { cause: 9 });
+}
+
 fn s_tmsi(guti: &corus_nas::types::Guti) -> STmsi {
     STmsi {
         amf_set_id: guti.amf_set_id,

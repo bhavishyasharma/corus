@@ -2,7 +2,10 @@
 //! TS 29.598), so that it outlives the worker that serves the UE.
 //!
 //! A registered UE's context is a Record, `{SUPI}` in the storage
-//! `ue-contexts` of the AMF Set's realm, tagged with its SUPI and 5G-TMSI.
+//! `ue-contexts` of the AMF Set's realm, tagged with its SUPI, its 5G-TMSI
+//! and its 5G-S-TMSIs' AMF Pointer and 5G-TMSI (`stmsi`, the old 5G-GUTI's
+//! too while the new is unconfirmed): two AMFs of the set may assign one
+//! 5G-TMSI, not one 5G-S-TMSI.
 //! Its Blocks:
 //!
 //! - `ueContext`: a `UeContext` (TS 29.518 §6.1.6.2.25), the AMF's own
@@ -22,6 +25,11 @@
 //! ([`crate::Amf::restore_by_supi`]). One nobody restores is implicitly
 //! deregistered when its record expires: the UDSF sends the AMF the Record
 //! ([`crate::callback`]).
+//!
+//! The `amf` Block names the AMF that saved it by its AMF Pointer. Another
+//! AMF of the set that the UE comes to takes the UE over (TS 23.501
+//! §5.21.2.1): it restores the UE as if its own, and moves what was the old
+//! AMF's to itself ([`Ue::take_over`]).
 
 use std::time::Duration;
 
@@ -93,6 +101,21 @@ impl Kept {
 
     pub(crate) fn supi(&self) -> Option<&str> {
         self.ue_context["supi"].as_str()
+    }
+
+    /// The AMF Pointer of the AMF that saved it: by its 5G-GUTI if it
+    /// does not say.
+    pub(crate) fn owner(&self) -> Option<u8> {
+        if let Some(p) = self.amf["pointer"].as_u64() {
+            return u8::try_from(p).ok();
+        }
+        match hex::decode(self.amf["guti"].as_str()?)
+            .ok()
+            .and_then(|o| MobileIdentity::decode(&o).ok())
+        {
+            Some(MobileIdentity::Guti(g)) => Some(g.amf_pointer),
+            _ => None,
+        }
     }
 }
 
@@ -274,6 +297,7 @@ impl Ue {
             "guti": hex::encode(guti_octets),
             "connected": connected,
             "worker": self.amf.slot(),
+            "pointer": self.amf.config.guami.pointer,
             "smsRequested": self.sms_requested,
             "n1Pending": self.n1_pending.iter().map(|(t, m)| json!([t, hex::encode(m)])).collect::<Vec<_>>(),
         });
@@ -335,10 +359,19 @@ impl Ue {
             amf["smsf"] = json!(smsf);
         }
 
+        let stmsis: Vec<String> = [Some(guti), self.old_guti.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|g| stmsi_tag(g.amf_pointer, g.tmsi))
+            .collect();
         let meta = json!({
             "ttl": ttl.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             "callbackReference": format!("{}/namf-callback/v1/ue-contexts/{supi}/expiry", self.amf.sbi_api_root()),
-            "tags": { "supi": [supi], "tmsi": [format!("{:08x}", guti.tmsi)] },
+            "tags": {
+                "supi": [supi],
+                "tmsi": [format!("{:08x}", guti.tmsi)],
+                "stmsi": stmsis,
+            },
         });
         Some(Kept { meta, ue_context, amf })
     }
@@ -524,6 +557,8 @@ impl Ue {
             .collect();
         ue.sms_requested = a["smsRequested"].as_bool().unwrap_or(false);
         ue.smsf = a["smsf"].as_str().map(str::to_string);
+        // Saved by another AMF of the set: this one takes the UE over.
+        ue.taken_over = kept.owner() != Some(ue.amf.config.guami.pointer);
         // What is restored is what the Record has.
         ue.last_kept = Some(kept.clone());
         let reachable_until = kept.meta["ttl"]
@@ -536,6 +571,12 @@ impl Ue {
             reachable_until,
         })
     }
+}
+
+/// The `stmsi` tag of a 5G-S-TMSI in the AMF Set: its AMF Pointer and
+/// 5G-TMSI.
+pub(crate) fn stmsi_tag(pointer: u8, tmsi: u32) -> String {
+    format!("{pointer:02x}{tmsi:08x}")
 }
 
 /// How long a Record outlives its last save: the mobile reachable timer

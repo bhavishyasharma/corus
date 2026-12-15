@@ -607,31 +607,47 @@ async fn ran_configuration_update(
     }
 }
 
+/// A 5G-S-TMSI: the AMF Pointer and 5G-TMSI, and whether its AMF Set is
+/// this AMF's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct STmsi {
+    in_set: bool,
+    pointer: u8,
+    tmsi: u32,
+}
+
 /// What an initial NAS message from a UE this AMF may know is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Returning {
     /// A SERVICE REQUEST from a UE in CM-IDLE (TS 24.501 §5.6.1).
-    Service(u32),
+    Service(STmsi),
     /// A REGISTRATION REQUEST for mobility or periodic updating, or a
-    /// DEREGISTRATION REQUEST, with one of this AMF's 5G-GUTIs (TS 24.501
+    /// DEREGISTRATION REQUEST, with a 5G-GUTI of this AMF's set (TS 24.501
     /// §5.5.1.3, §5.5.2.2).
-    Registered(u32),
+    Registered(STmsi),
 }
 
-/// The 5G-TMSI an initial NAS message identifies its UE by, if it comes
-/// from a UE that may be registered here: a SERVICE REQUEST (its 5G-TMSI
-/// from the INITIAL UE MESSAGE's 5G-S-TMSI, or from the message), or a
-/// registration update or deregistration with a 5G-GUTI of this AMF's
-/// GUAMI.
+/// A bit string's value.
+fn bits_value(bits: &bitvec::slice::BitSlice<u8, bitvec::order::Msb0>) -> u64 {
+    bits.iter().fold(0u64, |acc, bit| (acc << 1) | u64::from(*bit))
+}
+
+/// The 5G-S-TMSI an initial NAS message identifies its UE by, if it comes
+/// from a UE that may be registered here: a SERVICE REQUEST (from the
+/// INITIAL UE MESSAGE's 5G-S-TMSI, or from the message), or a registration
+/// update or deregistration with a 5G-GUTI of this AMF's set, which any AMF
+/// of the set may serve (TS 23.501 §5.21.2.1).
 fn returning(amf: &Amf, nas: &[u8], s_tmsi: Option<&FiveG_S_TMSI>) -> Option<Returning> {
     use corus_nas::gmm::{GmmBody, GmmMessage, RegistrationType};
     use corus_nas::types::{Guti, MobileIdentity};
     let guami = &amf.config.guami;
-    let ours = |guti: &Guti| {
-        guti.plmn == guami.plmn()
-            && guti.amf_region_id == guami.region_id
-            && guti.amf_set_id == guami.set_id
-            && guti.amf_pointer == guami.pointer
+    let in_set = |guti: &Guti| {
+        (guti.plmn == guami.plmn() && guti.amf_region_id == guami.region_id && guti.amf_set_id == guami.set_id)
+            .then_some(STmsi {
+                in_set: true,
+                pointer: guti.amf_pointer,
+                tmsi: guti.tmsi,
+            })
     };
     let message = match corus_nas::decode(nas).ok()? {
         corus_nas::NasMessage::Gmm(m) => m,
@@ -641,12 +657,18 @@ fn returning(amf: &Amf, nas: &[u8], s_tmsi: Option<&FiveG_S_TMSI>) -> Option<Ret
     match message.body {
         GmmBody::ServiceRequest { s_tmsi: identity, .. } => {
             if let Some(s) = s_tmsi {
-                return Some(Returning::Service(u32::from_be_bytes(
-                    s.five_g_tmsi.0.clone().try_into().ok()?,
-                )));
+                return Some(Returning::Service(STmsi {
+                    in_set: bits_value(&s.amf_set_id.0) == u64::from(guami.set_id),
+                    pointer: u8::try_from(bits_value(&s.amf_pointer.0)).ok()?,
+                    tmsi: u32::from_be_bytes(s.five_g_tmsi.0.clone().try_into().ok()?),
+                }));
             }
             match identity {
-                MobileIdentity::STmsi(s) => Some(Returning::Service(s.tmsi)),
+                MobileIdentity::STmsi(s) => Some(Returning::Service(STmsi {
+                    in_set: s.amf_set_id == guami.set_id,
+                    pointer: s.amf_pointer,
+                    tmsi: s.tmsi,
+                })),
                 _ => None,
             }
         }
@@ -659,13 +681,25 @@ fn returning(amf: &Amf, nas: &[u8], s_tmsi: Option<&FiveG_S_TMSI>) -> Option<Ret
             RegistrationType::MOBILITY_UPDATING | RegistrationType::PERIODIC_UPDATING
         ) =>
         {
-            ours(&guti).then_some(Returning::Registered(guti.tmsi))
+            in_set(&guti).map(Returning::Registered)
         }
         GmmBody::DeregistrationRequestUeOriginating {
             mobile_identity: MobileIdentity::Guti(guti),
             ..
-        } => ours(&guti).then_some(Returning::Registered(guti.tmsi)),
+        } => in_set(&guti).map(Returning::Registered),
         _ => None,
+    }
+}
+
+/// The UE with a 5G-S-TMSI: one of this AMF's, or one another AMF of the
+/// set assigned, which this AMF takes over.
+async fn locate(amf: &Arc<Amf>, s: STmsi, here_only: bool) -> Located {
+    if !s.in_set {
+        Located::Nowhere
+    } else if s.pointer == amf.config.guami.pointer {
+        amf.ue_by_tmsi_or_kept(s.tmsi, here_only).await
+    } else {
+        amf.ue_from_set(s.pointer, s.tmsi, here_only).await
     }
 }
 
@@ -682,21 +716,19 @@ async fn initial_ue_message(amf: &Arc<Amf>, link: &Link<'_>, message: InitialUEM
     let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location);
     let returning = returning(amf, &nas, find_ie!(ies, Ie::Id_FiveG_S_TMSI));
     let known = match returning {
-        Some(Returning::Service(tmsi) | Returning::Registered(tmsi)) => {
-            match amf.ue_by_tmsi_or_kept(tmsi, link.forwarded).await {
-                Located::Here(e) => Some((tmsi, e)),
-                Located::Elsewhere(slot) => {
-                    if amf.forward_n2(slot, &association.peer, link.octets).await {
-                        return None;
-                    }
-                    amf.ue_by_tmsi_or_kept(tmsi, true).await.here().map(|e| (tmsi, e))
+        Some(Returning::Service(s) | Returning::Registered(s)) => match locate(amf, s, link.forwarded).await {
+            Located::Here(e) => Some((s.tmsi, e)),
+            Located::Elsewhere(slot) => {
+                if amf.forward_n2(slot, &association.peer, link.octets).await {
+                    return None;
                 }
-                Located::Nowhere => None,
+                locate(amf, s, true).await.here().map(|e| (s.tmsi, e))
             }
-        }
+            Located::Nowhere => None,
+        },
         None => None,
     };
-    if let (Some(Returning::Service(tmsi)), None) = (returning, &known) {
+    if let (Some(Returning::Service(STmsi { tmsi, .. })), None) = (returning, &known) {
         // Not a UE this AMF knows: it registers again (TS 24.501 §5.6.1.5,
         // cause #9).
         tracing::info!(peer = %association.peer, tmsi = format!("{tmsi:08x}"), "service request from an unknown UE");
