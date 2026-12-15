@@ -139,6 +139,27 @@ log, so the gNB waits for an answer that never comes.
   §5.2.2.2.3): the AUSF chooses the method; an `EAP_AKA_PRIME` answer is
   relayed in AUTHENTICATION REQUEST/RESPONSE (EAP message IE) and RESULT,
   K_SEAF from the AUSF's `eap-session` result. Today anything but 5G-AKA
+  fails the registration. Needs more than the AMF: the UDM generates only
+  `5G_HE_AKA` vectors (no CK'/IK', TS 33.402 Annex A.2, nor a per-subscriber
+  `authenticationMethod`), the AUSF runs only `5G_AKA` (no EAP-AKA' server,
+  RFC 9048: PRF', AT_MAC, AT_KDF, EMSK to K_AUSF), and corus-crypto has
+  neither derivation.
+  - [x] **M6a** MAC failure (#20) and non-5G authentication unacceptable
+    (#26), TS 24.501 §5.4.1.3.7: when the AMF authenticated the SUPI it
+    took from the 5G-GUTI, it asks for the SUCI and authenticates that
+    once; a SUCI of another subscriber than the context's ends the
+    procedure (the UE registers afresh). Otherwise, as before, the
+    procedure ends.
+- [ ] **M7** Mobility restrictions (TS 23.501 §5.3.4.1, TS 24.501
+  §5.3.5): the subscription's `serviceAreaRestriction` as the Service Area
+  List in REGISTRATION ACCEPT and CONFIGURATION UPDATE COMMAND, enforced
+  (SERVICE REJECT #28 outside allowed areas, except answers to paging),
+  and the Mobility Restriction List to the gNB in INITIAL CONTEXT SETUP and
+  HANDOVER REQUEST (RAT and forbidden areas).
+- [ ] **M6** Authentication with EAP-AKA' (TS 33.501 §6.1.3.1, TS 29.509
+  §5.2.2.2.3): the AUSF chooses the method; an `EAP_AKA_PRIME` answer is
+  relayed in AUTHENTICATION REQUEST/RESPONSE (EAP message IE) and RESULT,
+  K_SEAF from the AUSF's `eap-session` result. Today anything but 5G-AKA
   fails the registration. Also: MAC failure (#20) and non-5G
   authentication unacceptable (#26) handled as §5.4.1.3.7 says
   (identification, then a new attempt), not by ending the procedure.

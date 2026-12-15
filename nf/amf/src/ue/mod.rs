@@ -53,6 +53,7 @@ mod gmm_cause {
     pub const NO_NETWORK_SLICES_AVAILABLE: u8 = 62;
     pub const MAC_FAILURE: u8 = 20;
     pub const SYNCH_FAILURE: u8 = 21;
+    pub const NON_5G_AUTHENTICATION_UNACCEPTABLE: u8 = 26;
     pub const INVALID_MANDATORY_INFORMATION: u8 = 96;
     pub const MESSAGE_TYPE_NON_EXISTENT: u8 = 97;
     pub const MESSAGE_TYPE_NOT_COMPATIBLE: u8 = 98;
@@ -585,8 +586,14 @@ impl Ue {
         let ksi = self.security.as_ref().map_or(0, |c| (c.ngksi + 1) % 7);
         let serving_network_name = self.amf.serving_network_name();
         let mut resync: Option<Value> = None;
-        for _ in 0..2 {
-            let ctx = self.amf.ausf_authenticate(supi_or_suci, &serving_network_name, resync.take()).await.map_err(|e| {
+        // Who is authenticated: the UE's SUPI as the AMF has it, until the
+        // UE gives its SUCI (once).
+        let mut subject = supi_or_suci.to_string();
+        let mut identified = subject.starts_with("suci-");
+        // A resynchronisation, and an identification, each start a new
+        // attempt.
+        for _ in 0..3 {
+            let ctx = self.amf.ausf_authenticate(&subject, &serving_network_name, resync.take()).await.map_err(|e| {
                 tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "authentication at the AUSF failed");
                 Abort::Release(cause::authentication_failure())
             })?;
@@ -610,6 +617,18 @@ impl Ue {
                         return self.reject_authentication().await;
                     }
                     return match self.amf.ausf_confirm(&ctx.confirmation, &res_star).await {
+                        // The UE's SUCI is another subscriber's than the
+                        // context the AMF had for it: that context is not
+                        // the UE's, which registers afresh.
+                        Ok((supi, _)) if self.supi.as_ref().is_some_and(|old| *old != supi) => {
+                            tracing::warn!(
+                                amf_ue_ngap_id = self.amf_ue_ngap_id,
+                                %supi,
+                                old = ?self.supi,
+                                "the UE is not the subscriber of its context"
+                            );
+                            Err(Abort::Release(cause::authentication_failure()))
+                        }
                         Ok((supi, kseaf)) => {
                             tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, %supi, "authenticated");
                             self.amf.add_supi(&supi, self.events_tx.clone());
@@ -630,6 +649,19 @@ impl Ue {
                     };
                     tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, "synch failure; resynchronising");
                     resync = Some(json!({ "rand": hex::encode(ctx.rand), "auts": hex::encode(auts) }));
+                }
+                // The UE did not accept the network: perhaps the SUPI the
+                // AMF took from its 5G-GUTI is not the UE's. Ask for its
+                // SUCI and authenticate that (TS 24.501 §5.4.1.3.7 c, d).
+                GmmBody::AuthenticationFailure {
+                    cause: gmm_cause::MAC_FAILURE | gmm_cause::NON_5G_AUTHENTICATION_UNACCEPTABLE,
+                } if !identified => {
+                    tracing::info!(
+                        amf_ue_ngap_id = self.amf_ue_ngap_id,
+                        "UE rejected authentication; identifying it"
+                    );
+                    identified = true;
+                    subject = self.identify().await?;
                 }
                 GmmBody::AuthenticationFailure { cause } => {
                     tracing::warn!(

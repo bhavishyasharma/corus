@@ -277,3 +277,74 @@ async fn no_served_subscribed_slice_is_rejected() {
     let reject = gnb.downlink().await;
     assert_eq!(ue.read(&reject.nas).body, GmmBody::RegistrationReject { cause: 62 });
 }
+
+/// Authenticated by the SUPI of its 5G-GUTI, the UE reports a MAC failure:
+/// the AMF asks for its SUCI and authenticates again (TS 24.501
+/// §5.4.1.3.7).
+#[tokio::test]
+async fn a_mac_failure_leads_to_identification() {
+    let core = Core::start("000000000000", 6).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+    let guti = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap();
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    for _ in 0..200 {
+        if core.amf.ue_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // An unprotected periodic update: the AMF authenticates it again.
+    let mut request = GmmMessage::new(GmmBody::RegistrationRequest {
+        registration_type: corus_nas::gmm::RegistrationType {
+            follow_on_request: false,
+            kind: corus_nas::gmm::RegistrationType::PERIODIC_UPDATING,
+        },
+        ngksi: Ngksi::NO_KEY,
+        mobile_identity: guti,
+    });
+    request
+        .ies
+        .set(iei::UE_SECURITY_CAPABILITY, ue_security_capability().encode())
+        .unwrap();
+    let ran = RAN_ID + 1;
+    gnb.initial_ue_message(ran, request.encode().unwrap()).await;
+    let dl = gnb.downlink().await;
+    let id = dl.amf_ue_ngap_id;
+    assert!(matches!(ue.read(&dl.nas).body, GmmBody::AuthenticationRequest { .. }));
+    let failure = GmmMessage::new(GmmBody::AuthenticationFailure { cause: 20 });
+    gnb.uplink_nas(id, ran, failure.encode().unwrap()).await;
+
+    let identity = ue.read(&gnb.downlink().await.nas);
+    assert_eq!(identity.body, GmmBody::IdentityRequest { identity_type: 1 }, "SUCI");
+    let GmmBody::RegistrationRequest {
+        mobile_identity: suci, ..
+    } = ue.registration_request().body
+    else {
+        unreachable!()
+    };
+    let response = GmmMessage::new(GmmBody::IdentityResponse { mobile_identity: suci });
+    gnb.uplink_nas(id, ran, response.encode().unwrap()).await;
+
+    let auth = ue.read(&gnb.downlink().await.nas);
+    assert!(matches!(auth.body, GmmBody::AuthenticationRequest { .. }), "{auth:?}");
+    let answer = ue.authenticate(&auth);
+    gnb.uplink_nas(id, ran, answer.encode().unwrap()).await;
+    (ue.ul_count, ue.dl_count) = (0, 0);
+    let smc = ue.read(&gnb.downlink().await.nas);
+    assert!(matches!(smc.body, GmmBody::SecurityModeCommand { .. }), "{smc:?}");
+    let mut complete = GmmMessage::new(GmmBody::SecurityModeComplete);
+    complete
+        .ies
+        .set(iei::NAS_MESSAGE_CONTAINER, request.encode().unwrap())
+        .unwrap();
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED_NEW_CONTEXT, &complete);
+    gnb.uplink_nas(id, ran, nas).await;
+    let accept = ue.read(&gnb.downlink().await.nas);
+    assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
+}
