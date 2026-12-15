@@ -161,6 +161,10 @@ pub struct SmContext {
     /// mode 3, when it is released if the UE has not released it first.
     #[serde(default)]
     pub relocating: Option<Relocating>,
+    /// For SSC mode 3: the PDU session the UE established in its place
+    /// (naming it `oldPduSessionId`), once it has.
+    #[serde(default)]
+    pub successor: Option<u8>,
     /// The UPF of the session, by index in [`crate::Smf::upfs`].
     pub upf: usize,
     /// The subscribed policy (Nudm_SDM), to tell what a change of the

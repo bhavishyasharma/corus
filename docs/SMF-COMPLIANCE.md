@@ -417,10 +417,19 @@ Items that need the UPF too name the item in
     `flowDescs`. A subscription's `appIds` or `flowDescs` narrow it to
     that traffic; flow descriptions compare as the SMF writes them.
     Ethernet flows (`ethFlowDescs`) are not reported.
+  - [x] SIM_CONN_FAIL (ADR 0018). An SSC mode 3 session told to move
+    keeps its successor once the UE establishes a session naming it
+    (`oldPduSessionId`). If it goes without one, at the end of its
+    address lifetime or released before, the UE never had both
+    anchors: subscribers hear it, with the old session's DNN, S-NSSAI
+    and address (`sourceUeIpv4Addr`, `sourceUeIpv6Prefix`), as does
+    the AF a PCC rule's traffic control data names
+    (`simConnFailEvent`). Simultaneous connectivity through a
+    branching point or UL CL (TS 23.548 EAS relocation) is not built
+    (F5b).
 
   Open:
-  DISPERSION (`transacInfos`, `dataVolInfoData`); SIM_CONN_FAIL (SSC
-  mode 3, ADR 0018); SMCC_EXP (needs SM congestion control);
+  DISPERSION (`transacInfos`, `dataVolInfoData`); SMCC_EXP (needs SM congestion control);
   SIGNALLING_INFO.
 - [ ] **F8e** SMF events that wait on what the core lacks: RED_TRANS_EXP
   (redundant transmission measurements from the UPF, UPF F11);

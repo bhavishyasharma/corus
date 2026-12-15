@@ -49,6 +49,12 @@
 //!   new rule's off the default one, a removed rule's back to it), with
 //!   the new `qfi`, the rule's `appId` and its IP `flowDescs`;
 //!   `appIds` and `flowDescs` narrow a subscription.
+//! - `SIM_CONN_FAIL`: an SSC mode 3 session told to move to another
+//!   anchor (ADR 0018) goes with no new session in its place, so the UE
+//!   never had both: when its address lifetime ends, or when it is
+//!   released before. With its DNN, S-NSSAI and address
+//!   (`sourceUeIpv4Addr`, `sourceUeIpv6Prefix`). Also to the AF a PCC
+//!   rule's traffic control data names (`simConnFailEvent`).
 //! - `TRAFF_ROUTE_REQ_OUTCOME`: whether the traffic routing of the
 //!   session's PCC rules (`routeToLocs`) was installed: the IP flows
 //!   routed (`succTrafficFlows`) and those not (`failedTrafficFlows`),
@@ -105,7 +111,9 @@ const UPF_INFO: &str = "UPF_INFO";
 const QOS_MON: &str = "QOS_MON";
 const ROUTE_OUTCOME: &str = "TRAFF_ROUTE_REQ_OUTCOME";
 const QOS_FLOW_CHANGE: &str = "QOS_FLOW_CHANGE";
+const SIM_CONN_FAIL: &str = "SIM_CONN_FAIL";
 const SUPPORTED: &[&str] = &[
+    SIM_CONN_FAIL,
     QOS_FLOW_CHANGE,
     ROUTE_OUTCOME,
     QOS_MON,
@@ -159,6 +167,9 @@ pub(crate) enum Happened {
     /// A PCC rule's traffic went to another QoS flow: the session's
     /// `flow_change`.
     QosFlowChange,
+    /// The session was released in an SSC mode 3 anchor change before a
+    /// new session took its place.
+    SimConnFailure,
     /// The access network failed the session: the session's
     /// [`Session::with_comm_failure`].
     CommFailure,
@@ -198,6 +209,7 @@ impl Happened {
             Happened::QosMon => QOS_MON,
             Happened::RouteOutcome => ROUTE_OUTCOME,
             Happened::QosFlowChange => QOS_FLOW_CHANGE,
+            Happened::SimConnFailure => SIM_CONN_FAIL,
         }
     }
 }
@@ -727,6 +739,11 @@ fn report(happened: Happened, session: &Session, upfs: &[Value]) -> Option<Value
         }
         Happened::UpfInfo => r["upfInfo"] = upfs.get(session.upf)?.clone(),
         Happened::RouteOutcome => r["traffRouteReqOutcome"] = session.route_outcome.clone()?,
+        Happened::SimConnFailure => {
+            r["dnn"] = json!(session.dnn);
+            r["snssai"] = crate::pdu_session::snssai_json(&session.s_nssai);
+            addresses(&mut r, session, "sourceUeIpv4Addr", "sourceUeIpv6Prefix");
+        }
         Happened::QosFlowChange => {
             let t = session.flow_change.as_ref()?;
             r["qfi"] = json!(t.qfi);

@@ -420,8 +420,11 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
     let near = tac.as_deref().filter(|_| home.is_none());
     // A new SSC mode 3 session for an old one (ADR 0018): another anchor
     // than the old one's, if another serves.
-    let old_anchor = data.old_pdu_session_id.as_ref().and_then(|old| {
-        let old = u8::try_from(serde_json::to_value(old).ok()?.as_u64()?).ok()?;
+    let old_psi = data
+        .old_pdu_session_id
+        .as_ref()
+        .and_then(|old| u8::try_from(serde_json::to_value(old).ok()?.as_u64()?).ok());
+    let old_anchor = old_psi.and_then(|old| {
         smf.contexts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -583,6 +586,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         delegated: None,
         ssc_mode,
         relocating: None,
+        successor: None,
         home: home.clone(),
         visited: None,
         upf,
@@ -801,6 +805,23 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         .insert(reference.clone(), context.clone());
     smf.keep(&reference);
     smf.events.established(&(&context).into());
+    // The old session of an SSC mode 3 move has its successor: the UE has
+    // both at once (ADR 0018).
+    if let Some(old) = old_psi {
+        let old_reference = smf
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .find(|(_, c)| c.supi == supi && c.pdu_session_id == old)
+            .map(|(r, c)| {
+                c.successor = Some(psi);
+                r.clone()
+            });
+        if let Some(r) = old_reference {
+            smf.keep(&r);
+        }
+    }
     tracing::info!(%supi, psi, ue = ?ue_ipv4, ue_ipv6 = ?ue_ipv6, upf_n3 = %established.upf_n3, "PDU session created");
     if context.dn_aaa.is_some() {
         let (smf, context) = (smf.clone(), context.clone());
@@ -3291,6 +3312,14 @@ impl Smf {
                 .happened(&(&context).into(), &[crate::events::Happened::Delivery("DISCARDED")]);
         }
         self.events.released(&(&context).into());
+        // An SSC mode 3 session released, before its lifetime ended, with
+        // no new session in its place (ADR 0018).
+        if let Some(session::Relocating::Until(until)) = context.relocating
+            && context.successor.is_none()
+            && chrono::Utc::now() < until
+        {
+            self.sim_conn_failed(&context);
+        }
         // What an uplink classifier measured last counts too (ADR 0016).
         let (mut at_edges, mut charged) = (None, Vec::new());
         for edge in context.edges() {
@@ -4486,6 +4515,7 @@ pub(crate) mod tests {
             delegated: None,
             ssc_mode: gsm::SSC_MODE_1,
             relocating: None,
+            successor: None,
             home: None,
             visited: None,
             internal_group_ids: Vec::new(),

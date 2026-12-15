@@ -1020,10 +1020,30 @@ async fn ssc_mode_2_session_released_for_a_nearer_anchor() {
     assert_eq!(core.smf.as_ref().unwrap().session_count(), 1, "until the UE answers");
 }
 
+/// A SIM_CONN_FAIL subscription for any UE at the core's SMF, and where
+/// its notifications reach.
+async fn sim_conn_fail_subscription(core: &Core) -> tokio::sync::mpsc::UnboundedReceiver<serde_json::Value> {
+    let (uri, notifications) = notification_sink().await;
+    corus_sbi::client::SbiClient::new()
+        .unwrap()
+        .post::<_, serde_json::Value>(
+            &format!(
+                "{}/nsmf-event-exposure/v1/subscriptions",
+                core.smf_api.as_ref().unwrap()
+            ),
+            &serde_json::json!({
+                "anyUeInd": true, "notifId": "sim", "notifUri": uri, "eventSubs": [{ "event": "SIM_CONN_FAIL" }],
+            }),
+        )
+        .await
+        .unwrap();
+    notifications
+}
+
 /// SSC mode 3 (ADR 0018): the UE is told to move (a PDU SESSION
 /// MODIFICATION COMMAND with cause #39 and the address lifetime); its new
 /// session, naming the old one, goes to the nearer anchor; the old one is
-/// released when the lifetime ends.
+/// released when the lifetime ends. The UE had both: no SIM_CONN_FAIL.
 #[tokio::test]
 async fn ssc_mode_3_session_moves_make_before_break() {
     let near = FakeUpf::start().await;
@@ -1036,6 +1056,7 @@ async fn ssc_mode_3_session_moves_make_before_break() {
         ..
     } = connected_in_ssc_mode(&near, 3).await;
     let anchor = core.upf.as_ref().unwrap();
+    let mut failures = sim_conn_fail_subscription(&core).await;
     path_switch_in(&mut target, amf_id, TARGET_RAN_ID, (TARGET_N3, TARGET_TEID), 2).await;
     let (kind, command) = next_gsm(&mut target, &mut ue).await;
     assert_eq!(kind, "alone");
@@ -1064,6 +1085,42 @@ async fn ssc_mode_3_session_moves_make_before_break() {
     let (kind, release) = next_gsm(&mut target, &mut ue).await;
     assert_eq!(kind, "release");
     assert_eq!(release.pdu_session_id, 1);
+    assert_eq!(release.body, GsmBody::ReleaseCommand { cause: 36 });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(failures.try_recv().is_err(), "no SIM_CONN_FAIL");
+}
+
+/// SSC mode 3 without the new session (ADR 0018): the lifetime ends with
+/// no session in the old one's place, so the UE never had both:
+/// SIM_CONN_FAIL, with the old session's DNN and address; then the old
+/// session is released.
+#[tokio::test]
+async fn ssc_mode_3_without_a_new_session_fails_simultaneous_connectivity() {
+    let near = FakeUpf::start().await;
+    let Setup {
+        core,
+        source: _source,
+        mut target,
+        mut ue,
+        amf_id,
+        ..
+    } = connected_in_ssc_mode(&near, 3).await;
+    let mut failures = sim_conn_fail_subscription(&core).await;
+    path_switch_in(&mut target, amf_id, TARGET_RAN_ID, (TARGET_N3, TARGET_TEID), 2).await;
+    let (kind, _) = next_gsm(&mut target, &mut ue).await;
+    assert_eq!(kind, "alone");
+
+    let n = next_notification(&mut failures).await;
+    assert_eq!(n["notifId"], "sim");
+    let report = &n["eventNotifs"][0];
+    assert_eq!(report["event"], "SIM_CONN_FAIL");
+    assert_eq!(
+        (report["pduSeId"].as_u64(), &report["dnn"]),
+        (Some(1), &serde_json::json!("internet"))
+    );
+    assert!(report["sourceUeIpv4Addr"].is_string());
+    let (kind, release) = next_gsm(&mut target, &mut ue).await;
+    assert_eq!(kind, "release");
     assert_eq!(release.body, GsmBody::ReleaseCommand { cause: 36 });
 }
 

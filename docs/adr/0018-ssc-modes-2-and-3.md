@@ -77,6 +77,12 @@ TRANSPORT. The AMF passes it on as `oldPduSessionId` in the create
 request, to the same SMF (corus's AMF uses one). The SMF then avoids the
 old session's anchor when it selects one, if another serves.
 
+The old session keeps the new one's ID once it is established. If the
+old session goes without one, when its lifetime ends or when it is
+released before, the UE never had both sessions at once. The SMF
+reports SIM_CONN_FAIL to event subscribers and to the AFs whose traffic
+control data asks (`simConnFailEvent`) (SMF compliance F8d).
+
 ## Not done
 
 - SSC mode 3 with IPv6 multi-homing (one session, two anchors). It needs

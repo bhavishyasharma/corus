@@ -2005,3 +2005,28 @@ pub fn volume_grant(volume: u64, threshold: Option<u64>, validity: Option<u32>) 
     }
     serde_json::json!({ "multipleUnitInformation": [unit] })
 }
+
+/// A collector of notifications: its URI and what reached it.
+pub async fn notification_sink() -> (String, tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/notify",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body);
+                http::StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let (l, root) = listener().await;
+    tokio::spawn(async move { axum::serve(l, app).await });
+    (format!("{root}/notify"), rx)
+}
+
+pub async fn next_notification(rx: &mut tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a notification in time")
+        .unwrap()
+}

@@ -88,6 +88,19 @@ impl Smf {
         self.watch_relocation(reference, until);
     }
 
+    /// An SSC mode 3 session goes with no new session in its place: the UE
+    /// never had both (SIM_CONN_FAIL), to subscribers and to the AFs whose
+    /// traffic control data asks (`simConnFailEvent`).
+    pub(crate) fn sim_conn_failed(&self, c: &crate::session::SmContext) {
+        use crate::events::{Happened, Session};
+        tracing::warn!(supi = %c.supi, psi = c.pdu_session_id, "SSC mode 3: no new session took the old one's place");
+        let session = Session::from(c);
+        self.events.happened(&session, &[Happened::SimConnFailure]);
+        for (uri, id) in c.qos.sim_conn_fail_events() {
+            self.events.notify(&uri, &id, &session, Happened::SimConnFailure, None);
+        }
+    }
+
     /// Release an SSC mode 3 session left for another at `until`, if it is
     /// still there.
     pub(crate) fn watch_relocation(self: &Arc<Self>, reference: &str, until: chrono::DateTime<chrono::Utc>) {
@@ -101,6 +114,9 @@ impl Smf {
                 .as_ref()
                 .is_some_and(|p| matches!(p.kind, PendingKind::Release));
             if c.relocating == Some(Relocating::Until(until)) && !releasing {
+                if c.successor.is_none() {
+                    smf.sim_conn_failed(&c);
+                }
                 tracing::info!(supi = %c.supi, psi = c.pdu_session_id, "SSC mode 3: the address lifetime is over; released");
                 smf.release_by_network(&reference, cause::REGULAR_DEACTIVATION).await;
             }

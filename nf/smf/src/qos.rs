@@ -143,6 +143,15 @@ impl QosMonitoring {
     }
 }
 
+/// An AF's event subscription in traffic control data: its
+/// `notificationUri` and `notifCorreId`, if it has both.
+fn notified_at(v: &Value) -> Option<(String, String)> {
+    Some((
+        v["notificationUri"].as_str()?.to_string(),
+        v["notifCorreId"].as_str()?.to_string(),
+    ))
+}
+
 /// A PCC rule's IP flow descriptions, as TS 29.514 `FlowDescription`s.
 fn ip_flows(rule: &PccRule) -> Vec<String> {
     rule.filters
@@ -503,6 +512,10 @@ struct TrafficControl {
     /// `notificationUri` and `notifCorreId`.
     #[serde(default)]
     outcome: Option<(String, String)>,
+    /// Who hears of simultaneous connectivity failing in an anchor
+    /// change (`simConnFailEvent`), alike.
+    #[serde(default)]
+    sim_conn_fail: Option<(String, String)>,
 }
 
 /// A PCC rule's traffic and the QoS flow it goes on, as QOS_FLOW_CHANGE
@@ -881,13 +894,8 @@ fn traffic_control_unchecked(v: &Value) -> Result<TrafficControl, String> {
             tracing::warn!(error = %e, "upPathChgEvent not followed");
             None
         }),
-        outcome: match (
-            v["outcomeEvent"]["notificationUri"].as_str(),
-            v["outcomeEvent"]["notifCorreId"].as_str(),
-        ) {
-            (Some(uri), Some(id)) => Some((uri.to_string(), id.to_string())),
-            _ => None,
-        },
+        outcome: notified_at(&v["outcomeEvent"]),
+        sim_conn_fail: notified_at(&v["simConnFailEvent"]),
     })
 }
 
@@ -1248,6 +1256,21 @@ impl SessionQos {
         let mut events: Vec<UpPathEvent> = Vec::new();
         for tc in self.rules.values().filter_map(|r| self.traffic_control_of(r)) {
             if let Some(e) = &tc.up_path
+                && !events.contains(e)
+            {
+                events.push(e.clone());
+            }
+        }
+        events
+    }
+
+    /// The AFs' subscriptions to simultaneous connectivity failing
+    /// (`simConnFailEvent`) in the PCC rules' traffic control data: their
+    /// `notificationUri` and `notifCorreId`, once each.
+    pub fn sim_conn_fail_events(&self) -> Vec<(String, String)> {
+        let mut events = Vec::new();
+        for tc in self.rules.values().filter_map(|r| self.traffic_control_of(r)) {
+            if let Some(e) = &tc.sim_conn_fail
                 && !events.contains(e)
             {
                 events.push(e.clone());
