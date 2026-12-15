@@ -358,8 +358,9 @@ log, so the gNB waits for an answer that never comes.
   Namf_Communication UEContextTransfer and RegistrationStatusUpdate for a
   UE that comes with another AMF's 5G-GUTI, and CreateUEContext for an N2
   handover to another AMF. Today such a UE is asked for its SUCI and
-  authenticated anew, and a handover to another AMF's gNB fails. Needs an
-  ADR.
+  authenticated anew, and a handover to another AMF's gNB fails. Decided in
+  [ADR 0020](adr/0020-amf-change.md), delivered as F3a (same AMF Set,
+  through the UDSF), F3b (UEContextTransfer) and F3c (CreateUEContext).
 - [ ] **F4** AMF overload and AMF status (TS 38.413 §8.7.6, §8.7.5, TS
   23.501 §5.19): OVERLOAD START/STOP to the gNBs and AMF STATUS INDICATION
   (unavailable GUAMIs) when a worker leaves; NAS back-off (T3346).
