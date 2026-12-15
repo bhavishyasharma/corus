@@ -16,7 +16,9 @@
 //!   deregistered, re-registration required;
 //! - new mobility restrictions go to the UE in the same way (Service Area
 //!   List), and to the gNB in a Mobility Restriction List with that
-//!   command (M7).
+//!   command (M7);
+//! - new subscribed DNNs that change the UE's LADNs go to it as LADN
+//!   information in the same way.
 
 use super::{Deregistration, Step, Ue};
 
@@ -61,6 +63,7 @@ impl Ue {
         };
         let (allowed, ue_ambr) = (self.allowed_nssai(), self.ue_ambr());
         let restrictions = self.restrictions().cloned();
+        let ladns = self.ladns();
         self.subscription = Some(subscription);
         self.select_slices().await;
         let now_allowed = self.allowed_nssai();
@@ -73,7 +76,8 @@ impl Ue {
             return Ok(());
         }
         let restricted = self.restrictions().cloned() != restrictions;
-        if now_allowed != allowed || restricted {
+        let ladns_changed = self.ladns() != ladns;
+        if now_allowed != allowed || restricted || ladns_changed {
             if now_allowed != allowed {
                 self.release_sessions_outside(&now_allowed).await;
             }

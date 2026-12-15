@@ -13,6 +13,7 @@ mod deregistration;
 mod equipment;
 mod handover;
 mod idle;
+mod ladn;
 mod policy;
 pub mod restrictions;
 mod sdm;
@@ -244,6 +245,9 @@ pub(crate) struct Ue {
     /// A 5GMM STATUS owed for a message that verified but was invalid.
     status_due: Option<u8>,
     requested_nssai: Option<Nssai>,
+    /// The DNNs of the UE's LADN indication in its last REGISTRATION
+    /// REQUEST, if it sent one (TS 24.501 §9.11.3.29).
+    ladn_indication: Option<Vec<String>>,
     /// The NSSF's selection for this registration, if it was asked.
     slice_selection: Option<slices::Selection>,
     security: Option<SecurityContext>,
@@ -337,6 +341,7 @@ impl Ue {
             secure: false,
             status_due: None,
             requested_nssai: None,
+            ladn_indication: None,
             slice_selection: None,
             security: None,
             guti: None,
@@ -646,6 +651,8 @@ impl Ue {
         {
             self.requested_nssai = Some(nssai);
         }
+        // Each request says afresh which LADNs the UE asks about.
+        self.ladn_indication = request.ies.get(iei::LADN_INDICATION).map(ladn::indicated_dnns);
         // Accepted as requested; "not specified" leaves the gNB's default
         // (TS 24.501 §5.5.1.2.4).
         if let Some(drx) = request.ies.get(iei::DRX_PARAMETERS) {
@@ -1086,6 +1093,12 @@ impl Ue {
             .ies
             .set(iei::NETWORK_FEATURE_SUPPORT, self.network_feature_support())
             .expect("defined");
+        // The LADNs the UE may use in its registration area (TS 24.501
+        // §5.5.1.2.4).
+        let ladns = self.ladn_information();
+        if !ladns.is_empty() {
+            accept.ies.set(iei::LADN_INFORMATION, ladns).expect("defined");
+        }
         accept
             .ies
             .set(

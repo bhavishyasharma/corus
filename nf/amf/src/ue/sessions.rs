@@ -584,7 +584,7 @@ impl Ue {
 }
 
 /// A DNN from APN labels (TS 23.003 §9.1).
-fn dnn_from_labels(v: &[u8]) -> String {
+pub(super) fn dnn_from_labels(v: &[u8]) -> String {
     let mut labels = Vec::new();
     let mut r = v;
     while let Some((&n, rest)) = r.split_first() {

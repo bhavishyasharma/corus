@@ -64,6 +64,11 @@ pub mod iei {
     /// REGISTRATION ACCEPT.
     pub const DRX_PARAMETERS: u8 = 0x51;
     pub const MICO_INDICATION: u8 = 0xb0;
+    /// LADN indication (TS 24.501 §9.11.3.29), in REGISTRATION REQUEST.
+    pub const LADN_INDICATION: u8 = 0x74;
+    /// LADN information (TS 24.501 §9.11.3.30), in REGISTRATION ACCEPT and
+    /// CONFIGURATION UPDATE COMMAND.
+    pub const LADN_INFORMATION: u8 = 0x79;
     /// Service area list (TS 24.501 §9.11.3.49), in REGISTRATION ACCEPT and
     /// CONFIGURATION UPDATE COMMAND.
     pub const SERVICE_AREA_LIST: u8 = 0x27;

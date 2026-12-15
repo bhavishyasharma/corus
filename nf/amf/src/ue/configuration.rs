@@ -111,8 +111,8 @@ impl Ue {
     /// CONFIGURATION UPDATE COMMAND, acknowledgement requested (TS 24.501
     /// §5.4.4.2), left pending for the registered loop: with a new 5G-GUTI
     /// if `new_guti`, and with what the UE's subscription gives it if
-    /// `subscribed`: its Allowed and Configured NSSAI and its Service Area
-    /// List (M7). While a new 5G-GUTI is unconfirmed, the command carries it
+    /// `subscribed`: its Allowed and Configured NSSAI, its Service Area
+    /// List (M7) and its LADN information. While a new 5G-GUTI is unconfirmed, the command carries it
     /// again, so that its COMPLETE confirms it.
     pub(super) async fn configuration_update(&mut self, new_guti: bool, subscribed: bool) -> Step<()> {
         let guti = if new_guti {
@@ -147,6 +147,12 @@ impl Ue {
             command
                 .ies
                 .set(iei::CONFIGURED_NSSAI, Nssai(self.configured_nssai()).encode())
+                .expect("defined");
+            // The LADNs as the subscription now gives them; empty, the UE
+            // deletes those it had (TS 24.501 §5.4.4.3).
+            command
+                .ies
+                .set(iei::LADN_INFORMATION, self.ladn_information())
                 .expect("defined");
         }
         tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, new_guti, subscribed, "configuration update");

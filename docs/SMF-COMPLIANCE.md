@@ -464,7 +464,7 @@ Items that need the UPF too name the item in
   leaving the area (`PRESENCE_IN_AOI_REPORT` with the LADN as the area of
   interest, which the AMF now reports) and releases the session with #46
   when it does; a user plane is not activated out of the area. The AMF
-  does not yet send the UE its LADN Information (Registration Accept).
+  sends the UE its LADN Information (AMF S6).
 - [x] **F9b** Emergency PDU sessions (TS 23.501 §5.16.4): an
   `INITIAL_EMERGENCY_REQUEST` (the AMF's for the UE's request type 3) goes
   to the SMF's emergency DNN, without the subscription; the SMF registers

@@ -286,10 +286,17 @@ log, so the gNB waits for an answer that never comes.
   not activated. Gap: no report on a cell change within a tracking area
   in CM-CONNECTED (Location Reporting Control is not used), and the SMF
   does not yet act on `ueLocation` outside handover and visited sessions.
-- [ ] **S6** LADN Information (TS 24.501 §5.5.1.2.4, TS 23.501 §5.6.5):
+- [x] **S6** LADN Information (TS 24.501 §5.5.1.2.4, TS 23.501 §5.6.5):
   in the REGISTRATION ACCEPT (and through M2 on a change) for the LADN
   DNNs the UE asked for or is subscribed to. (SMF side: SMF F9, which
   noted this as an AMF item.)
+  Done (`nf/amf/src/ue/ladn.rs`): the LADNs subscribed in an allowed
+  slice (or by wildcard), narrowed to those the UE's LADN indication
+  names, each service area cut to the registration area (an LADN outside
+  it left out); in every REGISTRATION ACCEPT, and in the CONFIGURATION
+  UPDATE COMMAND when a subscription change alters them (empty to delete).
+  Gap: the Extended LADN information (S-NSSAI per LADN, Rel-17) is not
+  sent.
 - [ ] **S7** Secondary RAT Data Usage Report (TS 38.413 §8.17.1, TS 23.502
   §4.21): forward the gNB's report to the session's SMF (UpdateSMContext,
   `SECONDARY_RAT_USAGE`) for charging. (SMF side: SMF P5 has no item for
