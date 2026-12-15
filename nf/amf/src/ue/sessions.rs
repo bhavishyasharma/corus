@@ -203,6 +203,18 @@ impl Ue {
         };
         // An emergency session: the SMF uses its emergency DNN.
         let emergency = ies.half(iei::REQUEST_TYPE) == Some(INITIAL_EMERGENCY_REQUEST);
+        // A UE registered for emergency services has only emergency
+        // sessions (TS 24.501 §5.4.5.2.5); none where emergency services
+        // are not supported.
+        if (self.emergency && !emergency) || (emergency && !amf.config.emergency.supported) {
+            tracing::info!(
+                amf_ue_ngap_id = self.amf_ue_ngap_id,
+                psi,
+                emergency,
+                "PDU session not for this UE's services"
+            );
+            return self.not_forwarded(payload_container_type::N1_SM, n1).await;
+        }
         let allowed = self.allowed_nssai();
         let requested = ies.get(iei::S_NSSAI).and_then(|v| SNssai::decode(v).ok());
         // An S-NSSAI outside the Allowed NSSAI is not forwarded: #90 (TS
@@ -216,7 +228,14 @@ impl Ue {
         }
         // None from the UE: the subscription's default S-NSSAI among the
         // allowed ones (TS 23.502 §4.3.2.2.1).
-        let s_nssai = requested
+        // An emergency session in the emergency S-NSSAI (Emergency
+        // Configuration Data, TS 23.501 §5.16.4).
+        let s_nssai = if emergency {
+            Some(self.emergency_slice())
+        } else {
+            requested
+        };
+        let s_nssai = s_nssai
             .or_else(|| match &self.subscription {
                 Some(s) => s.default_slice(&allowed),
                 None => allowed.first().copied(),
@@ -260,9 +279,15 @@ impl Ue {
                 .split_once("/nsmf-pdusession/")
                 .map(|(root, _)| root.to_string())
         });
-        let selected = match same_smf {
-            Some(root) => Ok(root),
-            None => amf.smf_api_root(&s_nssai, dnn.as_deref(), self.tai.as_ref()).await,
+        let ecd = &amf.config.emergency;
+        let selected = match (same_smf, emergency) {
+            (Some(root), _) => Ok(root),
+            // The emergency SMF, or one serving the emergency DNN.
+            (None, true) => match &ecd.smf {
+                Some(root) => Ok(root.trim_end_matches('/').to_string()),
+                None => amf.smf_api_root(&s_nssai, ecd.dnn.as_deref(), self.tai.as_ref()).await,
+            },
+            (None, false) => amf.smf_api_root(&s_nssai, dnn.as_deref(), self.tai.as_ref()).await,
         };
         let smf = match selected {
             Ok(root) => root,

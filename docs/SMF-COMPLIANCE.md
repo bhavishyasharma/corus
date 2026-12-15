@@ -475,8 +475,9 @@ Items that need the UPF too name the item in
   to the SMF's emergency DNN, without the subscription; the SMF registers
   at the UDM with `emergencyServices` (not for an unauthenticated SUPI)
   and does not subscribe to the subscription data; the emergency DNN
-  serves no other session (#27). Emergency registration at the AMF, and
-  the AMF choosing an SMF by Emergency Configuration Data, are not done.
+  serves no other session (#27). Emergency registration and the AMF's
+  Emergency Configuration Data are AMF F2; a session without a SUPI (an
+  unauthenticated UE) waits on AMF F2b.
 - [x] **F10** Secondary authentication with a DN-AAA (TS 23.502 §4.3.2.3,
   TS 29.561 over RADIUS): for a DNN with a `dn-aaa`, the AMF's create is
   answered at once and, before the session is set up, EAP is relayed

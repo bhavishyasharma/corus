@@ -4192,14 +4192,17 @@ async fn ladn_session_refused_out_of_the_area() {
 /// the subscription. The emergency DNN is not for other sessions (#27).
 #[tokio::test]
 async fn emergency_session() {
-    let core = Core::start_with_smf_config(|c| {
-        c.dnns.push(corus_smf::config::DnnConfig {
-            dnn: "sos".into(),
-            pool: "10.46.0.0/16".into(),
-            emergency: true,
-            ..Default::default()
-        });
-    })
+    let core = Core::start_with_tweaks(
+        Box::new(|c| c.emergency.supported = true),
+        Box::new(|c| {
+            c.dnns.push(corus_smf::config::DnnConfig {
+                dnn: "sos".into(),
+                pool: "10.46.0.0/16".into(),
+                emergency: true,
+                ..Default::default()
+            });
+        }),
+    )
     .await;
     let smf = core.smf.as_ref().unwrap();
     let mut gnb = core.connect().await;

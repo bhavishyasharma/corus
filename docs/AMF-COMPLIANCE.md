@@ -323,11 +323,27 @@ log, so the gNB waits for an answer that never comes.
   lookup). Gap: the AMF computes presence itself from cell reports rather
   than asking the gNB for area-of-interest reporting, and a subscription's
   expiry stops reporting only at the UE's next event.
-- [ ] **F2** Emergency registration and emergency services (TS 23.502
+- [x] **F2** Emergency registration and emergency services (TS 23.502
   §4.2.2.2, TS 24.501 §5.5.1.2, TS 23.501 §5.16.4): registration type
   emergency, without authentication where the operator allows it, the IMEI
   as identity, and the emergency SMF from Emergency Configuration Data.
   (SMF side: SMF F9b, which noted both as AMF items.)
+  Done for authenticated UEs: `[emergency]` (`supported`, and Emergency
+  Configuration Data: `slice`, `dnn`, `smf`); EMC 01 in the 5GS network
+  feature support; registration type emergency accepted where supported
+  (else #111, as TS 24.501 names no cause), without mobility, slice or
+  subscription restrictions, with the Emergency registered bit and the
+  emergency S-NSSAI as Allowed NSSAI if none other; such a UE has only
+  emergency PDU sessions (others returned with #90); an emergency session
+  goes in the emergency S-NSSAI to the configured SMF or one serving the
+  emergency DNN. An emergency registration with an IMEI is rejected (#5).
+- [ ] **F2b** Unauthenticated emergency services (TS 33.501 §10.2.2, TS
+  23.501 §5.16.4.3): a UE known by its IMEI, or one whose authentication
+  fails, registered with NEA0/NIA0 where the operator allows it; no SUPI
+  at the AMF (PEI as identity) or the SMF (CreateSMContext without
+  `supi`, with `pei` and `unauthenticatedSupi`). Also the implicit
+  deregistration of an emergency registered UE without an emergency PDU
+  session (TS 23.501 §5.16.4.6).
 - [ ] **F3** AMF change (TS 23.502 §4.2.2.2.2 steps 4 and 5, §4.9.1.3.3):
   Namf_Communication UEContextTransfer and RegistrationStatusUpdate for a
   UE that comes with another AMF's 5G-GUTI, and CreateUEContext for an N2

@@ -108,7 +108,7 @@ impl Ue {
             follow_on = registration_type.follow_on_request,
             "registration update"
         );
-        if let Some(cause) = self.registration_restricted() {
+        if let Some(cause) = self.registration_restricted().filter(|_| !self.emergency) {
             tracing::warn!(supi = ?self.supi, cause, "registration restricted here");
             self.reject_registration(cause).await?;
             self.release(cause::normal_release()).await?;

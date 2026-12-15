@@ -35,6 +35,8 @@ pub struct VsData {
     pub ims_voice_over_ps: bool,
     /// The local time zone ([`Config`]).
     pub time_zone: Option<String>,
+    /// Emergency services ([`Config`]).
+    pub emergency: EmergencyConfig,
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
     pub ausf: AusfConfig,
@@ -58,6 +60,7 @@ impl Default for VsData {
             paging_priority_arp: c.paging_priority_arp,
             ims_voice_over_ps: c.ims_voice_over_ps,
             time_zone: c.time_zone,
+            emergency: c.emergency,
             scp: None,
             ausf: c.ausf,
             smf: c.smf,
@@ -178,6 +181,7 @@ impl Function for Amf {
             paging_priority_arp: vs.paging_priority_arp,
             ims_voice_over_ps: vs.ims_voice_over_ps,
             time_zone: vs.time_zone,
+            emergency: vs.emergency,
         };
         config.validate().map_err(|e| MnsError::validation(e.to_string()))?;
         Ok(config)

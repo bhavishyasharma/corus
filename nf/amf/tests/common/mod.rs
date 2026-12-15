@@ -477,6 +477,24 @@ impl Core {
         .await
     }
 
+    /// An SMF, each tweaked.
+    pub async fn start_with_tweaks(amf: AmfTweak, smf: SmfTweak) -> Self {
+        Core::start_full_with(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(smf),
+            Some(amf),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn start_full_with(
         sqn: &str,
@@ -1612,6 +1630,9 @@ pub struct Ue {
     pub extra: Vec<(u8, Vec<u8>)>,
     /// The EAP packet that came with the last SECURITY MODE COMMAND.
     pub eap_in_smc: Option<Vec<u8>>,
+    /// Its 5GS registration type (TS 24.501 §9.11.3.7): initial unless
+    /// set.
+    pub registration_kind: u8,
 }
 
 pub fn h<const N: usize>(s: &str) -> [u8; N] {
@@ -1635,6 +1656,7 @@ impl Ue {
             sms: false,
             extra: Vec::new(),
             eap_in_smc: None,
+            registration_kind: RegistrationType::INITIAL,
         }
     }
 
@@ -1653,7 +1675,7 @@ impl Ue {
         let mut request = GmmMessage::new(GmmBody::RegistrationRequest {
             registration_type: RegistrationType {
                 follow_on_request: true,
-                kind: RegistrationType::INITIAL,
+                kind: self.registration_kind,
             },
             ngksi: Ngksi::NO_KEY,
             mobile_identity: suci,

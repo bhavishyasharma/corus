@@ -286,6 +286,9 @@ impl Ue {
         if let Some(n) = &self.requested_nssai {
             amf["requestedNssai"] = json!(hex::encode(n.encode()));
         }
+        if self.emergency {
+            amf["emergencyRegistered"] = json!(true);
+        }
         if let Some(dnns) = &self.ladn_indication {
             amf["ladnIndication"] = json!(dnns);
         }
@@ -486,6 +489,7 @@ impl Ue {
         ue.sdm_subscription = a["sdmSubscription"].as_str().map(str::to_string);
         ue.nssai_due = a["nssaiDue"].as_bool().unwrap_or(false);
         ue.udm_registered = a["udmRegistered"].as_bool().unwrap_or(false);
+        ue.emergency = a["emergencyRegistered"].as_bool().unwrap_or(false);
         ue.ladn_indication = a["ladnIndication"]
             .as_array()
             .map(|dnns| dnns.iter().filter_map(|d| d.as_str().map(str::to_string)).collect());

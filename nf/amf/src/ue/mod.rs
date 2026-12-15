@@ -255,6 +255,9 @@ pub(crate) struct Ue {
     /// The DNNs of the UE's LADN indication in its last REGISTRATION
     /// REQUEST, if it sent one (TS 24.501 §9.11.3.29).
     ladn_indication: Option<Vec<String>>,
+    /// Registered for emergency services (TS 23.501 §5.16.4): its
+    /// restrictions are not applied, and it has only emergency PDU sessions.
+    emergency: bool,
     /// The NSSF's selection for this registration, if it was asked.
     slice_selection: Option<slices::Selection>,
     security: Option<SecurityContext>,
@@ -354,6 +357,7 @@ impl Ue {
             status_due: None,
             requested_nssai: None,
             ladn_indication: None,
+            emergency: false,
             slice_selection: None,
             security: None,
             guti: None,
@@ -606,6 +610,29 @@ impl Ue {
             "registration request"
         );
         self.take_registration_ies(&request);
+        // Emergency registration (TS 23.501 §5.16.4, TS 24.501 §5.5.1.2):
+        // only where emergency services are supported, and for a UE that
+        // can be authenticated; one known by its IMEI alone is not (#5,
+        // TS 24.501 §5.5.1.2.6).
+        if kind == corus_nas::gmm::RegistrationType::EMERGENCY {
+            let cause = if !self.amf.config.emergency.supported {
+                Some(gmm_cause::PROTOCOL_ERROR)
+            } else if matches!(mobile_identity, MobileIdentity::Imei(_) | MobileIdentity::Imeisv(_)) {
+                Some(gmm_cause::PEI_NOT_ACCEPTED)
+            } else {
+                None
+            };
+            if let Some(cause) = cause {
+                tracing::warn!(
+                    amf_ue_ngap_id = self.amf_ue_ngap_id,
+                    cause,
+                    "emergency registration refused"
+                );
+                self.reject_registration(cause).await?;
+                return Err(Abort::Release(cause::unspecified()));
+            }
+            self.emergency = true;
+        }
 
         let suci = match mobile_identity {
             MobileIdentity::Suci(suci) => suci.to_suci_string(),
@@ -625,7 +652,8 @@ impl Ue {
         self.register_at_udm(kind == corus_nas::gmm::RegistrationType::INITIAL)
             .await?;
         self.fetch_subscription().await?;
-        if let Some(cause) = self.registration_restricted() {
+        // Not for emergency services (TS 24.501 §5.5.1.2.4).
+        if let Some(cause) = self.registration_restricted().filter(|_| !self.emergency) {
             tracing::warn!(
                 amf_ue_ngap_id = self.amf_ue_ngap_id,
                 cause,
@@ -636,7 +664,7 @@ impl Ue {
         }
         self.subscribe_to_changes().await;
         self.select_slices().await;
-        if self.allowed_nssai().is_empty() {
+        if self.allowed_nssai().is_empty() && !self.emergency {
             tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "no subscribed slice is served");
             self.reject_registration(gmm_cause::NO_NETWORK_SLICES_AVAILABLE).await?;
             return Err(Abort::Release(cause::unspecified()));
@@ -1095,7 +1123,8 @@ impl Ue {
         let mut accept = GmmMessage::new(GmmBody::RegistrationAccept {
             // 3GPP access; SMS over NAS allowed if it is activated (TS
             // 24.501 §9.11.3.6).
-            result: vec![0x01 | if self.smsf.is_some() { 0x08 } else { 0 }],
+            // Registered for emergency services: bit 6.
+            result: vec![0x01 | if self.smsf.is_some() { 0x08 } else { 0 } | if self.emergency { 0x20 } else { 0 }],
         });
         if let Some(guti) = guti {
             accept
@@ -1220,13 +1249,37 @@ impl Ue {
     }
 
     /// 5GS network feature support (TS 24.501 §9.11.3.5): IMS voice over
-    /// PS over 3GPP access if configured. No emergency services (EMC,
-    /// EMF), no interworking without N26, no CIoT optimisations.
+    /// PS over 3GPP access if configured, and emergency services in NR
+    /// connected to 5GC (EMC 01) if supported. No emergency services
+    /// fallback (EMF), no interworking without N26, no CIoT optimisations.
     fn network_feature_support(&self) -> Vec<u8> {
-        vec![u8::from(self.amf.config.ims_voice_over_ps), 0x00]
+        let emc = if self.amf.config.emergency.supported { 0x04 } else { 0 };
+        vec![u8::from(self.amf.config.ims_voice_over_ps) | emc, 0x00]
     }
 
+    /// The emergency S-NSSAI (Emergency Configuration Data), or the AMF's
+    /// first slice.
+    pub(super) fn emergency_slice(&self) -> SNssai {
+        self.amf
+            .config
+            .emergency
+            .slice
+            .as_ref()
+            .and_then(|s| s.s_nssai().ok())
+            .unwrap_or(self.amf.slices[0])
+    }
+
+    /// The Allowed NSSAI; for a UE registered for emergency services with
+    /// none, the emergency S-NSSAI.
     fn allowed_nssai(&self) -> Vec<SNssai> {
+        let allowed = self.subscribed_allowed_nssai();
+        if allowed.is_empty() && self.emergency {
+            return vec![self.emergency_slice()];
+        }
+        allowed
+    }
+
+    fn subscribed_allowed_nssai(&self) -> Vec<SNssai> {
         if let Some(selection) = &self.slice_selection {
             return selection.allowed.clone();
         }

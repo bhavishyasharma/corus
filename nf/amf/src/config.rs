@@ -58,6 +58,26 @@ pub struct Config {
     /// `TimeZone` (`+05:30`, or `-08:00+1` with an hour of daylight saving
     /// time): the SMFs hear it as the UE's (`ueTimeZone`, TS 29.502).
     pub time_zone: Option<String>,
+    /// Emergency services, and the Emergency Configuration Data (TS 23.501
+    /// §5.16.4).
+    pub emergency: EmergencyConfig,
+}
+
+/// Emergency services (TS 23.501 §5.16.4): whether the AMF supports them
+/// (EMC in the 5GS network feature support, emergency registration), and
+/// its Emergency Configuration Data: the S-NSSAI and DNN of emergency PDU
+/// sessions, and an SMF for them instead of one found through the NRF.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EmergencyConfig {
+    pub supported: bool,
+    /// The emergency S-NSSAI; without, the AMF's first slice.
+    pub slice: Option<SliceConfig>,
+    /// The emergency DNN, to find the SMF that serves it; the SMF uses its
+    /// own emergency DNN in any case.
+    pub dnn: Option<String>,
+    /// The emergency SMF's API root.
+    pub smf: Option<String>,
 }
 
 impl Default for Config {
@@ -87,6 +107,7 @@ impl Default for Config {
             paging_priority_arp: 0,
             ims_voice_over_ps: false,
             time_zone: None,
+            emergency: EmergencyConfig::default(),
         }
     }
 }
@@ -373,6 +394,9 @@ impl Config {
         anyhow::ensure!(self.tacs.iter().all(|t| *t < 1 << 24), "TACs must fit 24 bits");
         anyhow::ensure!(!self.slices.is_empty(), "configure at least one slice");
         for s in &self.slices {
+            s.s_nssai()?;
+        }
+        if let Some(s) = &self.emergency.slice {
             s.s_nssai()?;
         }
         crate::ue::security::algorithms(&self.security)?;
