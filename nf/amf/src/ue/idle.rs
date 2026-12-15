@@ -196,7 +196,15 @@ impl Ue {
         // Held for a handover that did not bring the UE back.
         self.undelivered.clear();
         tracing::info!(supi = ?self.supi, sessions = self.sessions.len(), "CM-IDLE");
-        let reachable = Duration::from_secs(self.amf.config.timers.t3512) + MOBILE_REACHABLE_MARGIN;
+        // Registered for emergency services: the mobile reachable timer is
+        // T3512, and at its expiry the UE is deregistered locally (TS 24.501
+        // §5.3.7).
+        let margin = if self.emergency {
+            Duration::ZERO
+        } else {
+            MOBILE_REACHABLE_MARGIN
+        };
+        let reachable = Duration::from_secs(self.amf.config.timers.t3512) + margin;
         // A restored UE has what is left of its timer.
         let left = match self.reachable_until.take() {
             Some(until) => (until - chrono::Utc::now()).to_std().unwrap_or_default(),

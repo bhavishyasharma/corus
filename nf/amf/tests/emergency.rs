@@ -21,9 +21,16 @@ fn emergency_ue() -> Ue {
 /// An emergency core: emergency services supported, the emergency
 /// S-NSSAI 1:000001, and the SMF's emergency DNN "sos" there.
 async fn emergency_core() -> Core {
+    emergency_core_with(false).await
+}
+
+/// [`emergency_core`], with unauthenticated emergency services if
+/// `unauthenticated`.
+async fn emergency_core_with(unauthenticated: bool) -> Core {
     Core::start_with_tweaks(
-        Box::new(|c| {
+        Box::new(move |c| {
             c.emergency.supported = true;
+            c.emergency.unauthenticated = unauthenticated;
             c.emergency.slice = Some(corus_amf::config::SliceConfig {
                 sst: 1,
                 sd: Some("000001".into()),
@@ -158,4 +165,114 @@ async fn an_imei_alone_is_not_accepted() {
     gnb.initial_ue_message(RAN_ID, request.encode().unwrap()).await;
     let reject = GmmMessage::decode(&gnb.downlink().await.nas).unwrap();
     assert_eq!(reject.body, GmmBody::RegistrationReject { cause: 5 });
+}
+
+/// After an initial UE message with the REGISTRATION REQUEST, the rest of
+/// an unauthenticated emergency registration: SECURITY MODE COMMAND with
+/// NIA0 and NEA0, the accept, and an emergency session that reaches the
+/// SMF by the UE's PEI.
+async fn unauthenticated_to_an_emergency_session(
+    core: &Core,
+    gnb: &mut Gnb,
+    ue: &mut Ue,
+    request: GmmMessage,
+    amf_id: u64,
+) {
+    let smc = ue.read(&gnb.downlink().await.nas);
+    let GmmBody::SecurityModeCommand { algorithms, .. } = &smc.body else {
+        panic!("expected a security mode command, got {smc:?}")
+    };
+    assert_eq!((algorithms.integrity, algorithms.ciphering), (0, 0), "NIA0 and NEA0");
+    let mut complete = GmmMessage::new(GmmBody::SecurityModeComplete);
+    complete
+        .ies
+        .set(iei::IMEISV, MobileIdentity::Imeisv(IMEISV.into()).encode().unwrap())
+        .unwrap();
+    complete
+        .ies
+        .set(iei::NAS_MESSAGE_CONTAINER, request.encode().unwrap())
+        .unwrap();
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED_NEW_CONTEXT, &complete);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+
+    let ics = gnb.downlink().await;
+    let accept = ue.read(&ics.nas);
+    let GmmBody::RegistrationAccept { result } = &accept.body else {
+        panic!("{accept:?}")
+    };
+    assert_eq!(result[0] & 0x20, 0x20, "registered for emergency services");
+    gnb.initial_context_setup_response(amf_id, RAN_ID).await;
+    let nas = ue.protect(
+        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+        &GmmMessage::new(GmmBody::RegistrationComplete),
+    );
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment(1, 3));
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    let smf = core.smf.as_ref().unwrap();
+    for _ in 0..250 {
+        if smf.session_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(smf.session_count(), 1, "the emergency session, by the PEI");
+}
+
+/// A UE known by its IMEI alone, where unauthenticated emergency services
+/// are allowed (TS 33.501 §10.2.2): registered for emergency services with
+/// the null algorithms, and its emergency session set up.
+#[tokio::test]
+async fn unauthenticated_by_imei() {
+    let core = emergency_core_with(true).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = emergency_ue();
+    let mut request = ue.registration_request();
+    if let GmmBody::RegistrationRequest { mobile_identity, .. } = &mut request.body {
+        *mobile_identity = MobileIdentity::Imei("490154203237518".into());
+    }
+    gnb.initial_ue_message(RAN_ID, request.encode().unwrap()).await;
+    unauthenticated_to_an_emergency_session(&core, &mut gnb, &mut ue, request, 1).await;
+}
+
+/// Authentication fails (a wrong RES*): no AUTHENTICATION REJECT, and the
+/// UE goes on for emergency services unauthenticated (TS 24.501
+/// §5.4.1.3.5).
+#[tokio::test]
+async fn authentication_failure_goes_on_unauthenticated() {
+    let core = emergency_core_with(true).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = emergency_ue();
+    let request = ue.registration_request();
+    gnb.initial_ue_message(RAN_ID, request.encode().unwrap()).await;
+    let dl = gnb.downlink().await;
+    let auth = ue.read(&dl.nas);
+    assert!(matches!(auth.body, GmmBody::AuthenticationRequest { .. }), "{auth:?}");
+    let mut wrong = GmmMessage::new(GmmBody::AuthenticationResponse);
+    wrong.ies.set(iei::RES, vec![0; 16]).unwrap();
+    gnb.uplink_nas(dl.amf_ue_ngap_id, RAN_ID, wrong.encode().unwrap()).await;
+    unauthenticated_to_an_emergency_session(&core, &mut gnb, &mut ue, request, dl.amf_ue_ngap_id).await;
+}
+
+/// A normal registration with an IMEI is not unauthenticated: the AMF asks
+/// for the SUCI.
+#[tokio::test]
+async fn a_normal_registration_by_imei_is_identified() {
+    let core = emergency_core_with(true).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let ue = Ue::new(0);
+    let mut request = ue.registration_request();
+    if let GmmBody::RegistrationRequest { mobile_identity, .. } = &mut request.body {
+        *mobile_identity = MobileIdentity::Imei("490154203237518".into());
+    }
+    gnb.initial_ue_message(RAN_ID, request.encode().unwrap()).await;
+    let identity = GmmMessage::decode(&gnb.downlink().await.nas).unwrap();
+    assert!(
+        matches!(identity.body, GmmBody::IdentityRequest { identity_type: 1 }),
+        "{identity:?}"
+    );
 }

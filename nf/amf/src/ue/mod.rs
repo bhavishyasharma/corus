@@ -258,6 +258,9 @@ pub(crate) struct Ue {
     /// Registered for emergency services (TS 23.501 §5.16.4): its
     /// restrictions are not applied, and it has only emergency PDU sessions.
     emergency: bool,
+    /// Registered for emergency services without authentication: no SUPI,
+    /// the PEI its identity, NAS security with the null algorithms.
+    unauthenticated: bool,
     /// The NSSF's selection for this registration, if it was asked.
     slice_selection: Option<slices::Selection>,
     security: Option<SecurityContext>,
@@ -358,6 +361,7 @@ impl Ue {
             requested_nssai: None,
             ladn_indication: None,
             emergency: false,
+            unauthenticated: false,
             slice_selection: None,
             security: None,
             guti: None,
@@ -615,9 +619,10 @@ impl Ue {
         // can be authenticated; one known by its IMEI alone is not (#5,
         // TS 24.501 §5.5.1.2.6).
         if kind == corus_nas::gmm::RegistrationType::EMERGENCY {
+            let by_pei = matches!(mobile_identity, MobileIdentity::Imei(_) | MobileIdentity::Imeisv(_));
             let cause = if !self.amf.config.emergency.supported {
                 Some(gmm_cause::PROTOCOL_ERROR)
-            } else if matches!(mobile_identity, MobileIdentity::Imei(_) | MobileIdentity::Imeisv(_)) {
+            } else if by_pei && !self.amf.config.emergency.unauthenticated {
                 Some(gmm_cause::PEI_NOT_ACCEPTED)
             } else {
                 None
@@ -634,24 +639,68 @@ impl Ue {
             self.emergency = true;
         }
 
+        // The UE's identity: a SUCI (asked for, if a 5G-GUTI this AMF has
+        // no context for came: one it has goes to that UE's task), or for
+        // emergency services where unauthenticated ones are allowed, its
+        // IMEI (TS 33.501 §10.2.2, TS 23.501 §5.16.4.3).
         let suci = match mobile_identity {
-            MobileIdentity::Suci(suci) => suci.to_suci_string(),
-            // A 5G-GUTI this AMF has no context for (one it has goes to
-            // that UE's task): ask for the SUCI.
-            _ => self.identify().await?,
+            // Only for emergency services: checked above.
+            MobileIdentity::Imei(imei) if self.emergency => {
+                self.pei = Some(format!("imei-{imei}"));
+                None
+            }
+            MobileIdentity::Imeisv(imeisv) if self.emergency => {
+                self.pei = Some(format!("imeisv-{imeisv}"));
+                None
+            }
+            MobileIdentity::Suci(suci) => Some(suci.to_suci_string()),
+            _ => Some(self.identify().await?),
         };
         if self.ue_security_capability.is_none() {
             self.reject_registration(gmm_cause::UE_SECURITY_CAPABILITIES_MISMATCH)
                 .await?;
             return Err(Abort::Release(cause::unspecified()));
         }
-
-        let (ksi, kseaf) = self.authenticate(&suci).await?;
-        self.security_mode(ksi, kseaf).await?;
+        // Authenticated, or, where it fails and unauthenticated emergency
+        // services are allowed, not.
+        let keys = match suci {
+            None => None,
+            Some(suci) => match self.authenticate(&suci).await {
+                Ok(keys) => Some(keys),
+                Err(Abort::Release(_)) if self.unauthenticated_allowed() => {
+                    tracing::warn!(
+                        amf_ue_ngap_id = self.amf_ue_ngap_id,
+                        "authentication failed; registering for emergency services unauthenticated"
+                    );
+                    None
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        match keys {
+            Some((ksi, kseaf)) => {
+                self.security_mode(ksi, kseaf).await?;
+            }
+            None => {
+                self.unauthenticated_security_mode().await?;
+                // Its PEI is its identity.
+                let Some(pei) = self.pei.clone() else {
+                    tracing::warn!(
+                        amf_ue_ngap_id = self.amf_ue_ngap_id,
+                        "no PEI from an unauthenticated UE"
+                    );
+                    self.reject_registration(gmm_cause::PEI_NOT_ACCEPTED).await?;
+                    return Err(Abort::Release(cause::unspecified()));
+                };
+                self.amf.add_supi(&pei, self.events_tx.clone());
+            }
+        }
         self.check_equipment().await?;
-        self.register_at_udm(kind == corus_nas::gmm::RegistrationType::INITIAL)
-            .await?;
-        self.fetch_subscription().await?;
+        if !self.unauthenticated {
+            self.register_at_udm(kind == corus_nas::gmm::RegistrationType::INITIAL)
+                .await?;
+            self.fetch_subscription().await?;
+        }
         // Not for emergency services (TS 24.501 §5.5.1.2.4).
         if let Some(cause) = self.registration_restricted().filter(|_| !self.emergency) {
             tracing::warn!(
@@ -919,6 +968,11 @@ impl Ue {
 
     /// AUTHENTICATION REJECT, with EAP-Failure for EAP-AKA'.
     async fn reject_authentication<T>(&mut self, eap_failure: Option<Vec<u8>>) -> Step<T> {
+        // No AUTHENTICATION REJECT where the UE goes on unauthenticated
+        // for emergency services (TS 24.501 §5.4.1.3.5).
+        if self.unauthenticated_allowed() {
+            return Err(Abort::Release(cause::authentication_failure()));
+        }
         let mut reject = GmmMessage::new(GmmBody::AuthenticationReject);
         if let Some(failure) = eap_failure {
             reject.ies.set(iei::EAP_MESSAGE, failure).expect("EAP message fits");
@@ -930,6 +984,25 @@ impl Ue {
     /// NAS security mode control (TS 24.501 §5.4.2): select algorithms,
     /// take the new context into use and, with the UE's SECURITY MODE
     /// COMPLETE, its full REGISTRATION REQUEST, which is returned.
+    /// An emergency registration may go on unauthenticated.
+    fn unauthenticated_allowed(&self) -> bool {
+        self.emergency && self.amf.config.emergency.unauthenticated
+    }
+
+    /// NAS security for a UE registered for emergency services without
+    /// authentication (TS 33.501 §10.2.2): the null algorithms NIA0 and
+    /// NEA0, and a K_AMF of the AMF's own, at random, which the UE does
+    /// not share and NIA0 does not use.
+    async fn unauthenticated_security_mode(&mut self) -> Step<Option<GmmMessage>> {
+        let mut kamf = [0u8; 32];
+        getrandom::fill(&mut kamf).expect("randomness");
+        self.unauthenticated = true;
+        self.supi = None;
+        use corus_crypto::nas::{CipheringAlgorithm, IntegrityAlgorithm};
+        self.security_mode_with(0, kamf, IntegrityAlgorithm::Nia0, CipheringAlgorithm::Nea0)
+            .await
+    }
+
     async fn security_mode(&mut self, ksi: u8, kseaf: [u8; 32]) -> Step<Option<GmmMessage>> {
         let capability = self.ue_security_capability.clone().expect("checked before");
         let Some((integrity, ciphering)) = self.amf.algorithms.select(&capability) else {
@@ -944,6 +1017,18 @@ impl Ue {
         let supi = self.supi.clone().expect("authenticated");
         let supi_digits = supi.strip_prefix("imsi-").unwrap_or(&supi);
         let kamf = kdf::kamf(&kseaf, supi_digits, &kdf::ABBA_INITIAL);
+        self.security_mode_with(ksi, kamf, integrity, ciphering).await
+    }
+
+    /// SECURITY MODE COMMAND with these algorithms and K_AMF.
+    async fn security_mode_with(
+        &mut self,
+        ksi: u8,
+        kamf: [u8; 32],
+        integrity: corus_crypto::nas::IntegrityAlgorithm,
+        ciphering: corus_crypto::nas::CipheringAlgorithm,
+    ) -> Step<Option<GmmMessage>> {
+        let capability = self.ue_security_capability.clone().expect("checked before");
         self.security = Some(SecurityContext::new(ksi, kamf, integrity, ciphering));
         self.secure = false;
 

@@ -1779,7 +1779,9 @@ impl Ue {
 
     /// Take the selected algorithms into use, from a SECURITY MODE COMMAND.
     pub fn start_security(&mut self, integrity: u8, ciphering: u8) {
-        let kamf = self.kamf.expect("authenticated");
+        // Unauthenticated (emergency services with NIA0 and NEA0): no
+        // K_AMF, and none needed.
+        let kamf = self.kamf.unwrap_or([0; 32]);
         let integrity = match integrity {
             2 => IntegrityAlgorithm::Nia2,
             0 => IntegrityAlgorithm::Nia0,

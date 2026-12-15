@@ -198,7 +198,13 @@ impl Ue {
     /// Nsmf_PDUSession CreateSMContext (TS 29.502 §5.2.2.2).
     async fn create_sm_context(&mut self, psi: u8, ies: &Ies, n1: Vec<u8>) -> Step<()> {
         let amf = self.amf.clone();
-        let Some(supi) = self.supi.clone() else {
+        // The UE's SUPI, or for one registered for emergency services
+        // without authentication, its PEI (TS 29.502 SmContextCreateData).
+        let Some(supi) = self
+            .supi
+            .clone()
+            .or_else(|| self.pei.clone().filter(|_| self.unauthenticated))
+        else {
             return self.not_forwarded(payload_container_type::N1_SM, n1).await;
         };
         // An emergency session: the SMF uses its emergency DNN.
@@ -309,7 +315,6 @@ impl Ue {
         };
         let g = &amf.config.guami;
         let mut data = json!({
-            "supi": supi,
             "pduSessionId": psi,
             "sNssai": snssai_json(&s_nssai),
             "servingNfId": amf.nf_instance_id,
@@ -324,6 +329,9 @@ impl Ue {
             "ratType": "NR",
             "smContextStatusUri": format!("{}/namf-callback/v1/sm-context-status/{supi}/{psi}", amf.sbi_api_root()),
         });
+        if !self.unauthenticated {
+            data["supi"] = json!(supi);
+        }
         if let Some(dnn) = &dnn {
             data["dnn"] = json!(dnn);
         }

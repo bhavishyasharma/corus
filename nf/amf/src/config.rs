@@ -78,6 +78,11 @@ pub struct EmergencyConfig {
     pub dnn: Option<String>,
     /// The emergency SMF's API root.
     pub smf: Option<String>,
+    /// Emergency services for UEs that are not authenticated (TS 33.501
+    /// §10.2.2), where local regulation allows: a UE known by its IMEI, or
+    /// one whose authentication fails, is registered for emergency
+    /// services with the null algorithms NEA0 and NIA0.
+    pub unauthenticated: bool,
 }
 
 impl Default for Config {

@@ -124,10 +124,20 @@ pub(crate) async fn admit(
             "n1SmMsg is not a PDU session establishment request",
         ));
     };
-    let supi =
-        data.supi.as_ref().map(|s| s.to_string()).ok_or_else(|| {
-            SbiError::new(Cause::MandatoryIeMissing, "no SUPI").with_invalid_param("/supi", "missing")
-        })?;
+    // The UE's SUPI; for an emergency session of a UE without one (an
+    // unauthenticated emergency registration), its PEI (TS 29.502
+    // SmContextCreateData, TS 23.501 §5.16.4).
+    let emergency_request = data
+        .request_type
+        .as_ref()
+        .is_some_and(|t| t.to_string() == "INITIAL_EMERGENCY_REQUEST");
+    let supi = match (&data.supi, &data.pei) {
+        (Some(supi), _) => supi.to_string(),
+        (None, Some(pei)) if emergency_request => pei.to_string(),
+        _ => {
+            return Err(SbiError::new(Cause::MandatoryIeMissing, "no SUPI").with_invalid_param("/supi", "missing"));
+        }
+    };
     let dnn_name = data.dnn.as_ref().map(|d| d.to_string());
 
     // An existing SM context for the SUPI and PDU session ID is stale (the
@@ -531,7 +541,14 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
     qos.set_default_rating_group(smf.config.default_rating_group);
     let mut control = crate::policy::PolicyControl::default();
     let mut failures = Vec::new();
-    let (sm_policy, policy, decision) = match smf.create_sm_policy(&session_info, subscribed).await {
+    // No PCF for a UE without a SUPI: the DNN's configured policy.
+    let identified = data.supi.is_some();
+    let created_policy = if identified {
+        smf.create_sm_policy(&session_info, subscribed).await
+    } else {
+        None
+    };
+    let (sm_policy, policy, decision) = match created_policy {
         Some((uri, policy, decision)) => {
             let decision = control.take(&decision, chrono::Utc::now());
             failures = qos.apply_reporting(&decision).1;
@@ -648,7 +665,13 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
     let mut quotas = std::collections::BTreeMap::new();
     let notify_uri = format!("{}/nsmf-callback/v1/charging-notify/{reference}", root.clone());
     let online: Vec<u32> = qos.online_rating_groups().into_iter().collect();
-    let refused = match smf.open_charging(&context, &notify_uri, &online).await {
+    // Not charged without a SUPI (TS 32.255 identifies the subscriber by it).
+    let opened = if identified {
+        smf.open_charging(&context, &notify_uri, &online).await
+    } else {
+        crate::charging::Opened::NotCharged
+    };
+    let refused = match opened {
         crate::charging::Opened::NotCharged => false,
         crate::charging::Opened::Refused => true,
         crate::charging::Opened::Charged(charging, grants)
@@ -837,7 +860,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         tokio::spawn(async move { smf.account(&context, None).await });
     }
     // At the UDM (step 4); not for a UE whose SUPI is not authenticated.
-    if data.unauthenticated_supi != Some(true) {
+    if data.unauthenticated_supi != Some(true) && identified {
         let (smf, reference, root) = (smf.clone(), reference.clone(), root.clone());
         let plmn = json!({ "mcc": data.serving_network.mcc, "mnc": data.serving_network.mnc });
         tokio::spawn(async move { smf.join_udm(&reference, &root, plmn).await });

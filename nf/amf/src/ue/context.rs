@@ -289,6 +289,9 @@ impl Ue {
         if self.emergency {
             amf["emergencyRegistered"] = json!(true);
         }
+        if self.unauthenticated {
+            amf["unauthenticated"] = json!(true);
+        }
         if let Some(dnns) = &self.ladn_indication {
             amf["ladnIndication"] = json!(dnns);
         }
@@ -490,6 +493,7 @@ impl Ue {
         ue.nssai_due = a["nssaiDue"].as_bool().unwrap_or(false);
         ue.udm_registered = a["udmRegistered"].as_bool().unwrap_or(false);
         ue.emergency = a["emergencyRegistered"].as_bool().unwrap_or(false);
+        ue.unauthenticated = a["unauthenticated"].as_bool().unwrap_or(false);
         ue.ladn_indication = a["ladnIndication"]
             .as_array()
             .map(|dnns| dnns.iter().filter_map(|d| d.as_str().map(str::to_string)).collect());

@@ -337,13 +337,23 @@ log, so the gNB waits for an answer that never comes.
   emergency PDU sessions (others returned with #90); an emergency session
   goes in the emergency S-NSSAI to the configured SMF or one serving the
   emergency DNN. An emergency registration with an IMEI is rejected (#5).
-- [ ] **F2b** Unauthenticated emergency services (TS 33.501 §10.2.2, TS
+- [x] **F2b** Unauthenticated emergency services (TS 33.501 §10.2.2, TS
   23.501 §5.16.4.3): a UE known by its IMEI, or one whose authentication
   fails, registered with NEA0/NIA0 where the operator allows it; no SUPI
   at the AMF (PEI as identity) or the SMF (CreateSMContext without
-  `supi`, with `pei` and `unauthenticatedSupi`). Also the implicit
-  deregistration of an emergency registered UE without an emergency PDU
-  session (TS 23.501 §5.16.4.6).
+  `supi`, with `pei`).
+  Done: `[emergency] unauthenticated`. An emergency registration by IMEI
+  (IMEISV), or one whose authentication fails (no AUTHENTICATION REJECT,
+  TS 24.501 §5.4.1.3.5), gets SECURITY MODE COMMAND with NIA0/NEA0 and a
+  random K_AMF; its PEI (from the IMEISV in SECURITY MODE COMPLETE) is its
+  identity, also for the SMF's callbacks; no UDM, PCF or SMS. Its
+  emergency session goes to the SMF without `supi`, with `pei`; the SMF
+  takes the PEI as the session's identity, with the DNN's configured
+  policy, no CHF and no UDM registration. An emergency registered UE has
+  a mobile reachable timer of T3512 and is deregistered locally at its
+  expiry (TS 24.501 §5.3.7). Gaps: an authenticated SUPI that fails a
+  later check is not kept as `unauthenticatedSupi`; such a UE's context
+  is not kept in the UDSF (no SUPI to key it).
 - [ ] **F3** AMF change (TS 23.502 §4.2.2.2.2 steps 4 and 5, §4.9.1.3.3):
   Namf_Communication UEContextTransfer and RegistrationStatusUpdate for a
   UE that comes with another AMF's 5G-GUTI, and CreateUEContext for an N2
