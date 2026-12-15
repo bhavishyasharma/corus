@@ -406,6 +406,14 @@ impl Amf {
             .cloned()
     }
 
+    /// Event subscriptions for the UE's location changed: its task starts
+    /// or stops the gNB's location reporting.
+    pub(crate) fn location_wanted(&self, supi: &str) {
+        if let Some(ue) = self.ue_by_supi(supi) {
+            let _ = ue.try_send(UeEvent::LocationWanted);
+        }
+    }
+
     fn ue_by_supi(&self, supi: &str) -> Option<mpsc::Sender<UeEvent>> {
         self.supis.lock().unwrap_or_else(|e| e.into_inner()).get(supi).cloned()
     }

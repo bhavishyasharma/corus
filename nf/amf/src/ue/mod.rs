@@ -114,6 +114,10 @@ pub enum UeEvent {
     /// The gNB's Secondary RAT data usage, for each session (TS 38.413
     /// §8.17.1): to the SMFs, whatever the UE is doing.
     SecondaryRatUsage(Vec<(u8, Vec<u8>)>),
+    /// The gNB's LOCATION REPORT (TS 38.413 §8.12.2): where the UE is now.
+    Located(Location),
+    /// Event subscriptions for the UE's location changed.
+    LocationWanted,
     /// UE RADIO CAPABILITY INFO INDICATION: the UE's radio capability.
     RadioCapability(ngap::RadioCapability),
     /// NAS NON DELIVERY INDICATION: a NAS PDU the gNB could not deliver,
@@ -268,6 +272,11 @@ pub(crate) struct Ue {
     /// whose user plane the SMFs asked for, and N1 messages to deliver once
     /// it is connected.
     held: Vec<sessions::N1N2>,
+    /// Where the gNB last reported the UE to be, not yet acted on.
+    reported_location: Option<Location>,
+    /// The UE's gNB reports each change of its serving cell (Location
+    /// Reporting Control, TS 38.413 §8.12.1).
+    location_reporting: bool,
     /// Its NSSAI or service area changed in CM-IDLE: the UE gets them
     /// once connected.
     nssai_due: bool,
@@ -352,6 +361,8 @@ impl Ue {
             pending: None,
             new_guti_due: false,
             held: Vec::new(),
+            reported_location: None,
+            location_reporting: false,
             nssai_due: false,
             subscription_stale: false,
             sdm_subscription: None,
@@ -484,6 +495,36 @@ impl Ue {
         let dnn = dnn?;
         let ladn = self.amf.config.ladns.iter().find(|l| l.dnn.eq_ignore_ascii_case(dnn))?;
         Some(ladn.presence(self.tai.as_ref().map(|l| l.tai.1)))
+    }
+
+    /// Have the UE's gNB report each change of its serving cell while an
+    /// event subscription follows the UE's location or areas of interest,
+    /// and stop it when none does (TS 38.413 §8.12.1, TS 23.502 §4.10).
+    async fn follow_location(&mut self) -> Step<()> {
+        let wanted = self.supi.as_deref().is_some_and(|s| self.amf.events.wants_location(s));
+        if wanted == self.location_reporting {
+            return Ok(());
+        }
+        tracing::debug!(
+            amf_ue_ngap_id = self.amf_ue_ngap_id,
+            wanted,
+            "location reporting control"
+        );
+        let pdu = ngap::location_reporting_control(self.amf_ue_ngap_id, self.ran_ue_ngap_id, wanted);
+        self.send_ngap(&pdu).await?;
+        self.location_reporting = wanted;
+        Ok(())
+    }
+
+    /// The gNB reported where the UE is: event exposure hears it, and the
+    /// SMFs too if its tracking area changed (TS 29.502 `ueLocation`).
+    async fn located(&mut self, location: Location) {
+        let moved = self.tai.as_ref().map(|l| &l.tai) != Some(&location.tai);
+        self.tai = Some(location);
+        self.report_status(true);
+        if moved {
+            self.report_location(&[]).await;
+        }
     }
 
     /// Tell event exposure the registered UE's status
@@ -1021,6 +1062,9 @@ impl Ue {
                     // Taken by `recv`.
                     | UeEvent::SmContextReleased(_)
                     | UeEvent::SecondaryRatUsage(_)
+                    // Noted by `recv`, acted on once registered.
+                    | UeEvent::Located(_)
+                    | UeEvent::LocationWanted
                     | UeEvent::RadioCapability(_)
                     | UeEvent::NasNotDelivered { .. }
                     // Noted by `recv`, acted on once registered.
@@ -1318,6 +1362,10 @@ impl Ue {
                 self.subscription_changed(true).await?;
                 continue;
             }
+            if let Some(location) = self.reported_location.take() {
+                self.located(location).await;
+            }
+            self.follow_location().await?;
             self.keep(true, false);
             let renew_at = tokio::time::Instant::now() + renew;
             let wake = self.pending_deadline().map_or(renew_at, |d| d.min(renew_at));
@@ -1399,6 +1447,9 @@ impl Ue {
                     // Taken by `recv`.
                     | UeEvent::SmContextReleased(_)
                     | UeEvent::SecondaryRatUsage(_)
+                    // Noted by `recv`, acted on once registered.
+                    | UeEvent::Located(_)
+                    | UeEvent::LocationWanted
                     | UeEvent::RadioCapability(_)
                     | UeEvent::NasNotDelivered { .. }
                     // Acted on at the top of the loop.
@@ -1533,6 +1584,10 @@ impl Ue {
                 UeEvent::SecondaryRatUsage(reports) => {
                     self.forward_rat_usage(reports);
                     continue;
+                }
+                UeEvent::Located(location) => {
+                    self.reported_location = Some(location.clone());
+                    return Some(UeEvent::Located(location));
                 }
                 UeEvent::Deregister(deregistration) => {
                     // The UDM no longer names this AMF: nothing to purge.

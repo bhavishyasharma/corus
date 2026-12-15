@@ -948,6 +948,33 @@ pub fn modify_indication_unsuccessful_transfer() -> Vec<u8> {
     encode_value(&transfer).expect("the transfer encodes")
 }
 
+/// LOCATION REPORTING CONTROL (TS 38.413 §9.2.8.1): report each change of
+/// the UE's serving cell, or (`start` false) stop.
+pub fn location_reporting_control(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, start: bool) -> NGAP_PDU {
+    use LocationReportingControlProtocolIEs_EntryValue as V;
+    let request = LocationReportingRequestType {
+        event_type: EventType(if start {
+            EventType::CHANGE_OF_SERVE_CELL
+        } else {
+            EventType::STOP_CHANGE_OF_SERVE_CELL
+        }),
+        report_area: ReportArea(ReportArea::CELL),
+        area_of_interest_list: None,
+        location_reporting_reference_id_to_be_cancelled: None,
+        ie_extensions: None,
+    };
+    let ies = ies!(LocationReportingControlProtocolIEs, LocationReportingControlProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+        (ID_LOCATION_REPORTING_REQUEST_TYPE, IGNORE, Id_LocationReportingRequestType(request)),
+    );
+    initiating(
+        ID_LOCATION_REPORTING_CONTROL,
+        Criticality::IGNORE,
+        InitiatingMessageValue::Id_LocationReportingControl(LocationReportingControl { protocol_i_es: ies }),
+    )
+}
+
 /// UE CONTEXT RELEASE COMMAND (TS 38.413 §9.2.2.5).
 pub fn ue_context_release_command(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, cause: Cause) -> NGAP_PDU {
     use UEContextReleaseCommandProtocolIEs_EntryValue as V;

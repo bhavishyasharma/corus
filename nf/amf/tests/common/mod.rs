@@ -789,6 +789,7 @@ impl Core {
             from_amf,
             last_rfsp: None,
             last_restrictions: None,
+            location_reporting: None,
             gnb_id,
         }
     }
@@ -835,6 +836,7 @@ impl Worker {
             from_amf,
             last_rfsp: None,
             last_restrictions: None,
+            location_reporting: None,
             gnb_id,
         }
     }
@@ -1250,6 +1252,18 @@ pub fn uli() -> UserLocationInformation {
     uli_at(1)
 }
 
+/// A location in tracking area `tac`, NR cell `cell`.
+pub fn uli_in_cell(tac: u32, cell: u64) -> UserLocationInformation {
+    let mut uli = uli_at(tac);
+    if let UserLocationInformation::UserLocationInformationNR(nr) = &mut uli {
+        let bits = &mut nr.nr_cgi.nr_cell_identity.0;
+        for i in 0..36 {
+            bits.set(i, (cell >> (35 - i)) & 1 == 1);
+        }
+    }
+    uli
+}
+
 /// A location in tracking area `tac`.
 pub fn uli_at(tac: u32) -> UserLocationInformation {
     UserLocationInformation::UserLocationInformationNR(UserLocationInformationNR {
@@ -1306,6 +1320,9 @@ pub struct Gnb {
     /// The Mobility Restriction List of the last INITIAL CONTEXT SETUP
     /// REQUEST or DOWNLINK NAS TRANSPORT.
     pub last_restrictions: Option<MobilityRestrictionList>,
+    /// The event type of the last LOCATION REPORTING CONTROL (TS 38.413
+    /// §9.3.1.65): 1 to report changes of serving cell, 3 to stop.
+    pub location_reporting: Option<u8>,
     /// The 22-bit gNB ID it sets up with.
     pub gnb_id: u32,
 }
@@ -1339,12 +1356,28 @@ impl Gnb {
         self.to_amf.send(corus_ngap::encode(&pdu).unwrap()).await.unwrap();
     }
 
+    /// The next NGAP message from the AMF. LOCATION REPORTING CONTROL is
+    /// taken as a gNB does, in passing: its event type is kept in
+    /// `location_reporting`.
     pub async fn recv(&mut self) -> NGAP_PDU {
-        let out = tokio::time::timeout(Duration::from_secs(5), self.from_amf.recv())
-            .await
-            .expect("the AMF answers")
-            .expect("association open");
-        corus_ngap::decode(&out.pdu).unwrap()
+        loop {
+            let out = tokio::time::timeout(Duration::from_secs(5), self.from_amf.recv())
+                .await
+                .expect("the AMF answers")
+                .expect("association open");
+            let pdu = corus_ngap::decode(&out.pdu).unwrap();
+            if let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_LocationReportingControl(m),
+                ..
+            }) = &pdu
+            {
+                use LocationReportingControlProtocolIEs_EntryValue as V;
+                self.location_reporting =
+                    find_ie!(m.protocol_i_es, V::Id_LocationReportingRequestType).map(|r| r.event_type.0);
+                continue;
+            }
+            return pdu;
+        }
     }
 
     pub async fn ng_setup(&mut self, mcc: &str, mnc: &str) -> NGAP_PDU {
@@ -1430,6 +1463,30 @@ impl Gnb {
     }
 
     /// UE CONTEXT RELEASE REQUEST, as for user inactivity.
+    /// LOCATION REPORT (TS 38.413 §8.12.2): the UE in tracking area `tac`,
+    /// NR cell `cell`.
+    pub async fn location_report(&self, amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, tac: u32, cell: u64) {
+        use LocationReportProtocolIEs_EntryValue as V;
+        let request = LocationReportingRequestType {
+            event_type: EventType(EventType::CHANGE_OF_SERVE_CELL),
+            report_area: ReportArea(ReportArea::CELL),
+            area_of_interest_list: None,
+            location_reporting_reference_id_to_be_cancelled: None,
+            ie_extensions: None,
+        };
+        let ies = ies!(LocationReportProtocolIEs, LocationReportProtocolIEs_Entry, V;
+            (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+            (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+            (ID_USER_LOCATION_INFORMATION, IGNORE, Id_UserLocationInformation(uli_in_cell(tac, cell))),
+            (ID_LOCATION_REPORTING_REQUEST_TYPE, IGNORE, Id_LocationReportingRequestType(request)),
+        );
+        self.send(initiating(
+            ID_LOCATION_REPORT,
+            InitiatingMessageValue::Id_LocationReport(LocationReport { protocol_i_es: ies }),
+        ))
+        .await;
+    }
+
     /// SECONDARY RAT DATA USAGE REPORT (TS 38.413 §8.17.1): `transfer`
     /// for session `psi`.
     pub async fn secondary_rat_data_usage_report(

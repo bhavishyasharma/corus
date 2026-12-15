@@ -12,9 +12,15 @@
 //! - `REGISTRATION_STATE_REPORT`: registered or deregistered.
 //! - `LOSS_OF_CONNECTIVITY`: the UE is deregistered: `DEREGISTERED`, or
 //!   `MAX_DETECTION_TIME_EXPIRED` when its mobile reachable timer expired.
-//! - `PRESENCE_IN_AOI_REPORT`: the UE enters or leaves an area of interest
-//!   given as an LADN (`ladnInfo`), whose service area this AMF holds: the
-//!   SMF's view of an LADN session (TS 23.501 §5.6.5).
+//! - `PRESENCE_IN_AOI_REPORT`: the UE enters or leaves an area of interest:
+//!   an LADN (`ladnInfo`), whose service area this AMF holds, the SMF's
+//!   view of an LADN session (TS 23.501 §5.6.5); or tracking areas and NR
+//!   cells (`presenceInfo` with `trackingAreaList` and `ncgiList`).
+//!
+//! While a UE has a subscription for its location or areas of interest,
+//! the AMF has the gNB report each change of its serving cell (Location
+//! Reporting Control, TS 38.413 §8.12; TS 23.502 §4.10), so that both
+//! follow the UE in CM-CONNECTED, not only at handovers.
 //!
 //! An event with `immediateFlag` (or any, for a `ONE_TIME` subscription) is
 //! reported at once, in the response, where the AMF has a status for the UE.
@@ -68,12 +74,98 @@ struct Subscription {
     /// `None` for any UE.
     supi: Option<String>,
     events: Vec<String>,
-    /// The LADNs whose service areas are areas of interest.
-    ladns: Vec<String>,
+    /// The areas of interest.
+    areas: Vec<Area>,
     notify_uri: String,
     correlation_id: String,
     remaining: Option<i64>,
     expiry: Option<DateTime<Utc>>,
+}
+
+/// An area of interest (`AmfEventArea`, TS 29.518 §6.2.6.2.16).
+#[derive(Debug, Clone)]
+enum Area {
+    /// An LADN of this AMF, by DNN.
+    Ladn(String),
+    /// Tracking areas and NR cells: the `PresenceInfo` as given, and its
+    /// TAIs and NCGIs (PLMN, TAC or NR cell identity).
+    Presence {
+        info: Value,
+        tais: Vec<(String, String, u32)>,
+        cells: Vec<(String, String, u64)>,
+    },
+}
+
+impl Area {
+    /// From an `AmfEventArea`; `None` if it is neither an LADN this AMF
+    /// knows nor tracking areas or NR cells.
+    fn from_json(v: &Value, ladns: &[LadnConfig]) -> Option<Area> {
+        if let Some(ladn) = v["ladnInfo"]["ladn"].as_str() {
+            return ladns
+                .iter()
+                .any(|c| c.dnn.eq_ignore_ascii_case(ladn))
+                .then(|| Area::Ladn(ladn.to_string()));
+        }
+        let info = v.get("presenceInfo")?;
+        let plmn = |p: &Value| Some((p["mcc"].as_str()?.to_string(), p["mnc"].as_str()?.to_string()));
+        let list = |name: &str| info[name].as_array().cloned().unwrap_or_default();
+        let tais = list("trackingAreaList")
+            .iter()
+            .map(|t| {
+                let (mcc, mnc) = plmn(&t["plmnId"])?;
+                Some((mcc, mnc, u32::from_str_radix(t["tac"].as_str()?, 16).ok()?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let cells = list("ncgiList")
+            .iter()
+            .map(|c| {
+                let (mcc, mnc) = plmn(&c["plmnId"])?;
+                Some((mcc, mnc, u64::from_str_radix(c["nrCellId"].as_str()?, 16).ok()?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if tais.is_empty() && cells.is_empty() {
+            return None;
+        }
+        let mut info = info.clone();
+        if let Some(o) = info.as_object_mut() {
+            o.remove("presenceState");
+        }
+        Some(Area::Presence { info, tais, cells })
+    }
+
+    /// The UE's presence in the area where it is; `None` where that is
+    /// not known.
+    fn presence(&self, ladns: &[LadnConfig], location: Option<&Location>) -> Option<&'static str> {
+        match self {
+            Area::Ladn(ladn) => {
+                let area = ladns.iter().find(|l| l.dnn.eq_ignore_ascii_case(ladn))?;
+                location.map(|l| area.presence(Some(l.tai.1)))
+            }
+            Area::Presence { tais, cells, .. } => {
+                let l = location?;
+                let same = |mcc: &str, mnc: &str, p: &corus_nas::types::PlmnId| p.mcc == mcc && p.mnc == mnc;
+                let in_tai = tais
+                    .iter()
+                    .any(|(mcc, mnc, tac)| same(mcc, mnc, &l.tai.0) && *tac == l.tai.1);
+                let in_cell = cells
+                    .iter()
+                    .any(|(mcc, mnc, cell)| same(mcc, mnc, &l.ncgi.0) && *cell == l.ncgi.1);
+                Some(if in_tai || in_cell { "IN_AREA" } else { "OUT_OF_AREA" })
+            }
+        }
+    }
+
+    /// The area in a report, with the UE's presence in it.
+    fn reported(&self, presence: &str) -> Value {
+        match self {
+            Area::Ladn(ladn) => json!({ "ladnInfo": { "ladn": ladn, "presence": presence } }),
+            Area::Presence { info, .. } => {
+                let mut info = info.clone();
+                info["presenceState"] = json!(presence);
+                json!({ "presenceInfo": info })
+            }
+        }
+    }
 }
 
 impl Subscription {
@@ -128,11 +220,24 @@ impl Events {
         });
     }
 
-    /// The UE's presence in the LADN's service area where it is; `None` if
-    /// the LADN is unknown or the UE's location is.
-    fn presence(&self, ladn: &str, location: Option<&Location>) -> Option<&'static str> {
-        let area = self.ladns.iter().find(|l| l.dnn.eq_ignore_ascii_case(ladn))?;
-        location.map(|l| area.presence(Some(l.tai.1)))
+    /// The UE's presence in an area of interest where it is.
+    fn presence(&self, area: &Area, location: Option<&Location>) -> Option<&'static str> {
+        area.presence(&self.ladns, location)
+    }
+
+    /// Whether a subscription follows the UE's location or its presence in
+    /// areas of interest: the gNB is then to report each change of its
+    /// serving cell.
+    pub fn wants_location(&self, supi: &str) -> bool {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|s| {
+                !s.expired()
+                    && s.supi.as_deref().is_none_or(|x| x == supi)
+                    && s.events.iter().any(|e| e == LOCATION || e == AOI)
+            })
     }
 
     /// The UE's new status, or `None` once it is deregistered: report what
@@ -186,13 +291,13 @@ impl Events {
                 .filter(|kind| s.events.iter().any(|e| e == kind))
                 .collect();
             // The areas of interest the UE entered or left.
-            let moved: Vec<(String, &str)> = s
-                .ladns
+            let moved: Vec<(Area, &str)> = s
+                .areas
                 .iter()
-                .filter_map(|ladn| {
-                    let before = self.presence(ladn, location(&old).as_ref());
-                    let after = self.presence(ladn, location(&new).as_ref())?;
-                    (before != Some(after)).then_some((ladn.clone(), after))
+                .filter_map(|area| {
+                    let before = self.presence(area, location(&old).as_ref());
+                    let after = self.presence(area, location(&new).as_ref())?;
+                    (before != Some(after)).then_some((area.clone(), after))
                 })
                 .collect();
             if wanted.is_empty() && moved.is_empty() {
@@ -206,7 +311,7 @@ impl Events {
             reports.extend(
                 moved
                     .iter()
-                    .map(|(ladn, presence)| aoi_report(supi, &shown, ladn, presence, remaining)),
+                    .map(|(area, presence)| aoi_report(supi, &shown, area, presence, remaining)),
             );
             tracing::debug!(subscription = %id, %supi, events = ?wanted, "reporting AMF events");
             let notification = json!({
@@ -220,10 +325,10 @@ impl Events {
     }
 }
 
-/// A `PRESENCE_IN_AOI_REPORT`: the UE's presence in an LADN's service area.
-fn aoi_report(supi: &str, status: &UeStatus, ladn: &str, presence: &str, remaining: Option<i64>) -> Value {
+/// A `PRESENCE_IN_AOI_REPORT`: the UE's presence in an area of interest.
+fn aoi_report(supi: &str, status: &UeStatus, area: &Area, presence: &str, remaining: Option<i64>) -> Value {
     let mut report = report(AOI, supi, status, true, None, remaining).unwrap_or_default();
-    report["areaList"] = json!([{ "ladnInfo": { "ladn": ladn, "presence": presence } }]);
+    report["areaList"] = json!([area.reported(presence)]);
     report
 }
 
@@ -323,7 +428,7 @@ async fn subscribe(
             .with_invalid_param("/subscription/supi", "missing"));
     }
     let events = request["eventList"].as_array().cloned().unwrap_or_default();
-    let mut ladns = Vec::new();
+    let mut areas = Vec::new();
     for (i, event) in events.iter().enumerate() {
         let kind = event["type"].as_str().unwrap_or_default();
         if !SUPPORTED.contains(&kind) {
@@ -333,22 +438,21 @@ async fn subscribe(
             )
             .with_invalid_param(format!("/subscription/eventList/{i}/type"), "not supported"));
         }
-        // Areas of interest: LADNs this AMF knows.
+        // Areas of interest: LADNs this AMF knows, tracking areas and NR
+        // cells.
         if kind == AOI {
-            let areas = event["areaList"].as_array().cloned().unwrap_or_default();
-            let named: Vec<String> = areas
-                .iter()
-                .filter_map(|a| a["ladnInfo"]["ladn"].as_str().map(str::to_string))
-                .collect();
-            let known = |l: &String| amf.events.ladns.iter().any(|c| c.dnn.eq_ignore_ascii_case(l));
-            if named.is_empty() || named.len() != areas.len() || !named.iter().all(known) {
-                return Err(SbiError::new(
-                    Cause::MandatoryIeIncorrect,
-                    "areas of interest other than this AMF's LADNs are not supported",
-                )
-                .with_invalid_param(format!("/subscription/eventList/{i}/areaList"), "not supported"));
+            let given = event["areaList"].as_array().cloned().unwrap_or_default();
+            let parsed: Option<Vec<Area>> = given.iter().map(|a| Area::from_json(a, &amf.events.ladns)).collect();
+            match parsed {
+                Some(parsed) if !parsed.is_empty() => areas.extend(parsed),
+                _ => {
+                    return Err(SbiError::new(
+                        Cause::MandatoryIeIncorrect,
+                        "areas of interest are this AMF's LADNs, or tracking areas and NR cells",
+                    )
+                    .with_invalid_param(format!("/subscription/eventList/{i}/areaList"), "not supported"));
+                }
             }
-            ladns.extend(named);
         }
     }
     let options = &request["options"];
@@ -359,7 +463,7 @@ async fn subscribe(
             .iter()
             .filter_map(|e| e["type"].as_str().map(str::to_string))
             .collect(),
-        ladns,
+        areas,
         notify_uri: request["eventNotifyUri"].as_str().unwrap_or_default().to_string(),
         correlation_id: request["notifyCorrelationId"].as_str().unwrap_or_default().to_string(),
         remaining: options["maxReports"].as_i64().or(one_time.then_some(1)),
@@ -385,11 +489,11 @@ async fn subscribe(
             .filter(|e| one_time || e["immediateFlag"] == true)
             .filter_map(|e| e["type"].as_str())
             .collect();
-        let areas: Vec<(String, &str)> = if immediate.contains(&AOI) {
+        let areas: Vec<(Area, &str)> = if immediate.contains(&AOI) {
             subscription
-                .ladns
+                .areas
                 .iter()
-                .filter_map(|l| Some((l.clone(), amf.events.presence(l, status.location.as_ref())?)))
+                .filter_map(|a| Some((a.clone(), amf.events.presence(a, status.location.as_ref())?)))
                 .collect()
         } else {
             Vec::new()
@@ -404,19 +508,24 @@ async fn subscribe(
             reports.extend(
                 areas
                     .iter()
-                    .map(|(ladn, presence)| aoi_report(supi, status, ladn, presence, remaining)),
+                    .map(|(area, presence)| aoi_report(supi, status, area, presence, remaining)),
             );
         }
     }
 
     let id = uuid::Uuid::new_v4().to_string();
     tracing::info!(subscription = %id, supi = ?subscription.supi, events = ?subscription.events, immediate = reports.len(), "AMF event subscription created");
+    let follows = subscription.events.iter().any(|e| e == LOCATION || e == AOI);
     if !subscription.expired() {
         amf.events
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), subscription);
+    }
+    // The UE's task has the gNB report its cell changes now.
+    if follows && let Some(supi) = &supi {
+        amf.location_wanted(supi);
     }
     let authority = uri
         .authority()
@@ -443,8 +552,11 @@ async fn unsubscribe(State(amf): State<Arc<Amf>>, Path(id): Path<String>) -> Res
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id)
     {
-        Some(_) => {
+        Some(s) => {
             tracing::info!(subscription = %id, "AMF event subscription deleted");
+            if let Some(supi) = &s.supi {
+                amf.location_wanted(supi);
+            }
             Ok(StatusCode::NO_CONTENT)
         }
         None => Err(SbiError::new(

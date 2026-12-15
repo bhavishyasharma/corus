@@ -249,6 +249,9 @@ impl Ue {
         if tai.is_some() {
             self.tai = tai;
         }
+        // The target gNB is asked afresh for location reports.
+        self.location_reporting = false;
+        self.reported_location = None;
         self.report_status(true);
         for psi in &prepared {
             if handed.contains(psi) {

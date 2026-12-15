@@ -178,6 +178,10 @@ impl Ue {
         // A new N1 connection: secure exchange is established afresh.
         self.secure = false;
         self.status_due = None;
+        // The new gNB has no location reporting for the UE, and an earlier
+        // report is out of date.
+        self.location_reporting = false;
+        self.reported_location = None;
         if r.tai.is_some() {
             self.tai = r.tai;
         }

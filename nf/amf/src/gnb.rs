@@ -176,6 +176,16 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &link, id.0, UeEvent::SessionN2(n2)).await;
                     }
                 }
+                // Where the UE is now (TS 38.413 §8.12.2).
+                InitiatingMessageValue::Id_LocationReport(message) => {
+                    use LocationReportProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID)
+                        && let Some(location) = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location)
+                    {
+                        route(&amf, &link, id.0, UeEvent::Located(location)).await;
+                    }
+                }
                 // Data volumes on a secondary RAT (TS 38.413 §8.17.1): to
                 // the sessions' SMFs, for charging (TS 23.502 §4.21).
                 InitiatingMessageValue::Id_SecondaryRATDataUsageReport(message) => {

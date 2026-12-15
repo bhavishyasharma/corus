@@ -283,9 +283,10 @@ log, so the gNB waits for an answer that never comes.
   Done: `ueLocation` and `ueTimeZone` (the new `time-zone` setting) at
   creation, with each user-plane activation, in path switch, and, after
   a mobility registration update, a location-only update for each session
-  not activated. Gap: no report on a cell change within a tracking area
-  in CM-CONNECTED (Location Reporting Control is not used), and the SMF
-  does not yet act on `ueLocation` outside handover and visited sessions.
+  not activated. Gap: a tracking area change in CM-CONNECTED reaches the
+  SMFs only while location reporting runs for an event subscription
+  (F1), and the SMF does not yet act on `ueLocation` outside handover and
+  visited sessions.
 - [x] **S6** LADN Information (TS 24.501 §5.5.1.2.4, TS 23.501 §5.6.5):
   in the REGISTRATION ACCEPT (and through M2 on a change) for the LADN
   DNNs the UE asked for or is subscribed to. (SMF side: SMF F9, which
@@ -307,10 +308,21 @@ log, so the gNB waits for an answer that never comes.
 
 ## P5: Features
 
-- [ ] **F1** Location reporting (TS 38.413 §8.12, TS 23.502 §4.10): LOCATION
+- [x] **F1** Location reporting (TS 38.413 §8.12, TS 23.502 §4.10): LOCATION
   REPORTING CONTROL and LOCATION REPORT for UEs in CM-CONNECTED, so that
   `LOCATION_REPORT` and `PRESENCE_IN_AOI_REPORT` follow cell changes
   without a handover; areas of interest beyond LADNs.
+  Done: while a subscription (for the UE, or any UE) wants
+  `LOCATION_REPORT` or `PRESENCE_IN_AOI_REPORT`, the UE's gNB is asked to
+  report changes of serving cell, and told to stop when none does
+  (subscribe and unsubscribe wake the UE's task; a new gNB after a
+  reconnection or N2 handover is asked again). A LOCATION REPORT updates
+  the UE's location for event exposure, and the SMFs hear a new tracking
+  area. Areas of interest: LADNs, or `presenceInfo` with
+  `trackingAreaList` and `ncgiList` (a `praId` alone is refused: no PRA
+  lookup). Gap: the AMF computes presence itself from cell reports rather
+  than asking the gNB for area-of-interest reporting, and a subscription's
+  expiry stops reporting only at the UE's next event.
 - [ ] **F2** Emergency registration and emergency services (TS 23.502
   §4.2.2.2, TS 24.501 §5.5.1.2, TS 23.501 §5.16.4): registration type
   emergency, without authentication where the operator allows it, the IMEI
