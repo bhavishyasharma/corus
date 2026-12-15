@@ -53,6 +53,9 @@ mod gmm_cause {
     pub const NO_NETWORK_SLICES_AVAILABLE: u8 = 62;
     pub const MAC_FAILURE: u8 = 20;
     pub const SYNCH_FAILURE: u8 = 21;
+    pub const INVALID_MANDATORY_INFORMATION: u8 = 96;
+    pub const MESSAGE_TYPE_NON_EXISTENT: u8 = 97;
+    pub const MESSAGE_TYPE_NOT_COMPATIBLE: u8 = 98;
     pub const PROTOCOL_ERROR: u8 = 111;
     pub const PAYLOAD_NOT_FORWARDED: u8 = 90;
 }
@@ -205,6 +208,12 @@ pub(crate) struct Ue {
     /// handover, to send again once it ends (TS 24.501 §5.4.5.3.3).
     undelivered: Vec<Vec<u8>>,
     ue_security_capability: Option<UeSecurityCapability>,
+    /// Secure exchange of NAS messages is established on this N1
+    /// connection: a message passed the integrity check (TS 24.501
+    /// §4.4.4.3).
+    secure: bool,
+    /// A 5GMM STATUS owed for a message that verified but was invalid.
+    status_due: Option<u8>,
     requested_nssai: Option<Nssai>,
     /// The NSSF's selection for this registration, if it was asked.
     slice_selection: Option<slices::Selection>,
@@ -276,6 +285,8 @@ impl Ue {
             recent_dl: Default::default(),
             undelivered: Vec::new(),
             ue_security_capability: None,
+            secure: false,
+            status_due: None,
             requested_nssai: None,
             slice_selection: None,
             security: None,
@@ -648,6 +659,7 @@ impl Ue {
         let supi_digits = supi.strip_prefix("imsi-").unwrap_or(&supi);
         let kamf = kdf::kamf(&kseaf, supi_digits, &kdf::ABBA_INITIAL);
         self.security = Some(SecurityContext::new(ksi, kamf, integrity, ciphering));
+        self.secure = false;
 
         let mut command = GmmMessage::new(GmmBody::SecurityModeCommand {
             algorithms: NasSecurityAlgorithms {
@@ -1074,7 +1086,12 @@ impl Ue {
                 Some(UeEvent::SessionReleaseResponse(released)) => self.session_release_response(released).await?,
                 Some(UeEvent::SessionModifyResponse(modified)) => self.session_modify_response(modified).await?,
                 Some(UeEvent::Uplink(octets)) => {
-                    let Some(message) = self.uplink(&octets) else { continue };
+                    let Some(message) = self.uplink(&octets) else {
+                        if let Some(cause) = self.status_due.take() {
+                            self.status(cause).await?;
+                        }
+                        continue;
+                    };
                     if self.completes_pending(&message) {
                         tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, "new 5G-GUTI confirmed");
                         continue;
@@ -1108,9 +1125,14 @@ impl Ue {
                         GmmBody::Status { cause } => {
                             tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, cause, "5GMM status from the UE");
                         }
+                        // Unknown, or not implemented (TS 24.501 §7.4).
+                        GmmBody::Other { message_type, .. } => {
+                            tracing::debug!(message_type, "message type not implemented");
+                            self.status(gmm_cause::MESSAGE_TYPE_NON_EXISTENT).await?;
+                        }
                         other => {
-                            tracing::debug!(message_type = other.message_type(), "not handled yet");
-                            self.status(gmm_cause::PROTOCOL_ERROR).await?;
+                            tracing::debug!(message_type = other.message_type(), "not expected in this state");
+                            self.status(gmm_cause::MESSAGE_TYPE_NOT_COMPATIBLE).await?;
                         }
                     }
                 }
@@ -1136,7 +1158,10 @@ impl Ue {
 
     async fn status(&mut self, cause: u8) -> Step<()> {
         let status = GmmMessage::new(GmmBody::Status { cause }).encode().expect("encodes");
-        let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &status)?;
+        let nas = match self.security {
+            Some(_) => self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &status)?,
+            None => status,
+        };
         self.send_nas(nas).await
     }
 
@@ -1239,6 +1264,9 @@ impl Ue {
                         if let Some(message) = self.uplink(&octets) {
                             return Ok(message);
                         }
+                        if let Some(cause) = self.status_due.take() {
+                            self.status(cause).await?;
+                        }
                     }
                     Ok(Some(_)) => {}
                 }
@@ -1247,24 +1275,18 @@ impl Ue {
     }
 
     /// Read an uplink NAS message: checked and deciphered once a security
-    /// context is in use. Messages that fail are dropped (TS 24.501 §4.4.4.3).
+    /// context is in use (TS 24.501 §4.4.4.3). Until secure exchange of NAS
+    /// messages is established on the connection, only the messages
+    /// [`processed_unprotected`] are taken without integrity protection;
+    /// after it, none are. Messages that fail are dropped; one that verified
+    /// but does not decode leaves a 5GMM STATUS due ([`Ue::status_due`]).
     fn uplink(&mut self, octets: &[u8]) -> Option<GmmMessage> {
         let message = match (decode(octets), self.security.as_mut()) {
-            (Ok(NasMessage::Gmm(m)), None) => m,
-            (Ok(NasMessage::Gmm(m)), Some(_)) => {
-                // Without protection, only these are processed once a
-                // context exists (TS 24.501 §4.4.4.3).
-                let allowed = matches!(
-                    m.body,
-                    GmmBody::AuthenticationResponse
-                        | GmmBody::AuthenticationFailure { .. }
-                        | GmmBody::IdentityResponse { .. }
-                        | GmmBody::SecurityModeReject { .. }
-                        | GmmBody::DeregistrationRequestUeOriginating { .. }
-                );
-                if !allowed {
+            (Ok(NasMessage::Gmm(m)), _) => {
+                if self.secure || !processed_unprotected(&m.body) {
                     tracing::warn!(
                         amf_ue_ngap_id = self.amf_ue_ngap_id,
+                        message_type = m.message_type(),
                         "unprotected NAS message discarded"
                     );
                     return None;
@@ -1272,13 +1294,31 @@ impl Ue {
                 m
             }
             (Ok(NasMessage::Protected(p)), Some(context)) => match context.unprotect(&p) {
-                Ok(plain) => GmmMessage::decode(&plain).ok()?,
+                Ok(plain) => {
+                    // Integrity checked: secure exchange is established.
+                    self.secure = true;
+                    match GmmMessage::decode(&plain) {
+                        Ok(m) => m,
+                        // Too short: ignored (TS 24.501 §7.2). An invalid
+                        // mandatory or unknown comprehension-required IE:
+                        // #96 (§7.5, §7.6.1).
+                        Err(corus_nas::Error::Truncated { .. }) => return None,
+                        Err(e) => {
+                            tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "uplink NAS message invalid");
+                            self.status_due = Some(gmm_cause::INVALID_MANDATORY_INFORMATION);
+                            return None;
+                        }
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "uplink NAS message discarded");
                     return None;
                 }
             },
-            (Ok(NasMessage::Protected(p)), None) => read_unverified(&p)?,
+            // Not checked: as unprotected.
+            (Ok(NasMessage::Protected(p)), None) => {
+                read_unverified(&p).filter(|m| !self.secure && processed_unprotected(&m.body))?
+            }
             (Ok(NasMessage::Gsm(_)), _) | (Err(_), _) => {
                 tracing::warn!(
                     amf_ue_ngap_id = self.amf_ue_ngap_id,
@@ -1390,6 +1430,24 @@ impl Ue {
         let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
         Ok(())
     }
+}
+
+/// The messages the AMF processes without integrity protection, until
+/// secure exchange of NAS messages is established (TS 24.501 §4.4.4.3).
+fn processed_unprotected(body: &GmmBody) -> bool {
+    matches!(
+        body,
+        GmmBody::RegistrationRequest { .. }
+            | GmmBody::IdentityResponse {
+                mobile_identity: MobileIdentity::Suci(_)
+            }
+            | GmmBody::AuthenticationResponse
+            | GmmBody::AuthenticationFailure { .. }
+            | GmmBody::SecurityModeReject { .. }
+            | GmmBody::DeregistrationRequestUeOriginating { .. }
+            | GmmBody::DeregistrationAcceptUeTerminated
+            | GmmBody::ServiceRequest { .. }
+    )
 }
 
 /// An integrity-protected (not ciphered) message before this AMF has a

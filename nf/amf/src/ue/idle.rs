@@ -130,6 +130,9 @@ impl Ue {
         self.amf_ue_ngap_id = r.amf_ue_ngap_id;
         self.ran_ue_ngap_id = r.ran_ue_ngap_id;
         self.gnb = r.gnb;
+        // A new N1 connection: secure exchange is established afresh.
+        self.secure = false;
+        self.status_due = None;
         if r.tai.is_some() {
             self.tai = r.tai;
         }

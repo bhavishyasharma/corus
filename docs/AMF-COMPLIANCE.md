@@ -104,12 +104,19 @@ log, so the gNB waits for an answer that never comes.
   new serving node. Not yet: a 5GMM cause in the request (none is sent with
   re-registration not required), deregistration from O&M, and UECM
   deregistration or purge at the UDM (U3).
-- [ ] **M4** 5GMM STATUS and unprotected messages (TS 24.501 §7.4,
-  §4.4.4.3): an unknown or unimplemented message type gets #97, one not
-  compatible with the protocol state #98 (today both get #111). The
-  messages processed without integrity protection once a context exists
-  include REGISTRATION REQUEST, SERVICE REQUEST and DEREGISTRATION ACCEPT
-  as the spec lists them.
+- [x] **M4** 5GMM STATUS and unprotected messages (TS 24.501 §7,
+  §4.4.4.3). A registered UE's unknown or unimplemented message type gets
+  #97, a known one the state has no use for #98, and a message that
+  verified but has an invalid mandatory (or unknown comprehension-required)
+  IE #96; a too-short one is ignored. STATUS goes unprotected when there is
+  no security context. Secure exchange of NAS messages is tracked per N1
+  connection (established by the first message that passes the integrity
+  check, reset by a new connection or security context): until then only
+  REGISTRATION REQUEST, IDENTITY RESPONSE (SUCI), AUTHENTICATION RESPONSE
+  and FAILURE, SECURITY MODE REJECT, DEREGISTRATION REQUEST and ACCEPT and
+  SERVICE REQUEST are taken unprotected; after it, none. The other #111
+  rejects (a Service Request that is not one, an initial registration from
+  a registered UE) are unchanged.
 - [ ] **M5** REGISTRATION ACCEPT contents (TS 24.501 §5.5.1.2.4,
   §8.2.7): 5GS network feature support (IMS VoPS, emergency services,
   without which UEs may not make IMS calls); the Configured NSSAI when the
