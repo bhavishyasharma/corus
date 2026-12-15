@@ -36,8 +36,15 @@
 //!   the data's `notifyUri` if it has one, else to the PCF
 //!   (`QOS_MONITORING`).
 //! - `UP_PATH_CH`: the session's local breakout moves to another DNAI, or
-//!   starts or ends (ADR 0016), with the source and target DNAIs, reported
-//!   once the path has changed (`LATE`).
+//!   starts or ends (ADR 0016), with the source and target DNAIs: before
+//!   the change (`EARLY`, not at establishment), after it (`LATE`), or
+//!   both, as the subscription's `dnaiChgType` asks (`LATE` if it does
+//!   not say). A PCC rule's traffic control data can ask the same for an
+//!   AF (`upPathChgEvent`): the SMF notifies its `notificationUri` with
+//!   its `notifCorreId` and, with `afAckInd`, an `ackUri` on the early
+//!   notification. The change waits for the AF's `AckOfNotify` (up to
+//!   `up-path-ack-wait`); answered other than `SUCCESS`, the path stays
+//!   and the PCF hears the rules are not routed (`DNAI_STEERING_ERROR`).
 //!
 //! With `immeRep`, the sessions there are already are reported in the
 //! response (`PDU_SES_EST`, `UE_IP_CH`, `PLMN_CH`, `AC_TY_CH`,
@@ -49,9 +56,8 @@
 //! (`groupId`: the internal group IDs of the UE's session management
 //! subscription data), or any UE (`anyUeInd`).
 //!
-//! Subscriptions are kept in the SMF's memory. The other events, and
-//! early notification of a UP path change with its acknowledgement, are
-//! not supported (SMF compliance F8d, F8e).
+//! Subscriptions are kept in the SMF's memory. The other events are not
+//! supported (SMF compliance F8d, F8e).
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -132,6 +138,8 @@ pub(crate) enum Happened {
     /// The user plane path changed: the session's
     /// [`Session::with_dnai_change`].
     UpPath,
+    /// The user plane path is about to change (early notification).
+    UpPathEarly,
     /// The access network failed the session: the session's
     /// [`Session::with_comm_failure`].
     CommFailure,
@@ -164,7 +172,7 @@ impl Happened {
             Happened::QfiAllocated(_) => QFI_ALLOC,
             Happened::QfiDeallocated(_) => QFI_DEALLOC,
             Happened::Delivery(_) => DELIVERY,
-            Happened::UpPath => UP_PATH,
+            Happened::UpPath | Happened::UpPathEarly => UP_PATH,
             Happened::CommFailure => COMM_FAIL,
             Happened::UpStatus => UP_STATUS,
             Happened::UpfInfo => UPF_INFO,
@@ -288,6 +296,9 @@ struct Subscription {
     ddd_stati: Option<Vec<String>>,
     /// The traffic descriptors `DDDS` reports, if not all.
     ddd_descriptors: Vec<Value>,
+    /// Whether `UP_PATH_CH` is reported before the change (early) and
+    /// after it (late).
+    up_path: (bool, bool),
     notif_uri: String,
     notif_id: String,
     /// The notifications left, if there is a limit.
@@ -323,6 +334,7 @@ impl Subscription {
         let mut events = Vec::new();
         let mut ddd_stati = None;
         let mut ddd_descriptors = Vec::new();
+        let mut up_path = (false, true);
         for (i, s) in subs.iter().enumerate() {
             let event = s["event"].as_str().unwrap_or_default();
             if !SUPPORTED.contains(&event) {
@@ -340,6 +352,20 @@ impl Subscription {
                 && let Some(descriptors) = s["dddTraDescriptors"].as_array()
             {
                 ddd_descriptors.extend(descriptors.iter().cloned());
+            }
+            if event == UP_PATH {
+                up_path = match s["dnaiChgType"].as_str() {
+                    None | Some("LATE") => (false, true),
+                    Some("EARLY") => (true, false),
+                    Some("EARLY_LATE") => (true, true),
+                    Some(other) => {
+                        return Err(SbiError::new(
+                            Cause::MandatoryIeIncorrect,
+                            format!("dnaiChgType {other} is not supported"),
+                        )
+                        .with_invalid_param(format!("/eventSubs/{i}/dnaiChgType"), "not supported"));
+                    }
+                };
             }
             events.push(event.to_string());
         }
@@ -361,6 +387,7 @@ impl Subscription {
             events,
             ddd_stati,
             ddd_descriptors,
+            up_path,
             notif_uri: text("notifUri").unwrap_or_default(),
             notif_id: text("notifId").unwrap_or_default(),
             remaining: body["maxReportNbr"].as_i64().or(one_time.then_some(1)),
@@ -397,8 +424,11 @@ impl Subscription {
         if !self.events.iter().any(|e| e == happened.event()) {
             return false;
         }
-        let Happened::Delivery(status) = happened else {
-            return true;
+        let status = match happened {
+            Happened::UpPathEarly => return self.up_path.0,
+            Happened::UpPath => return self.up_path.1,
+            Happened::Delivery(status) => status,
+            _ => return true,
         };
         let status_wanted = self
             .ddd_stati
@@ -520,13 +550,18 @@ impl Events {
     /// Report `happened` straight to `uri` with `notif_id`, outside any
     /// subscription: QoS monitoring a PCF decision asks to go to its
     /// `notifyUri`, with its `notifyCorreId` (TS 29.512
-    /// `QosMonitoringData`).
-    pub fn notify(&self, uri: &str, notif_id: &str, session: &Session, happened: Happened) {
+    /// `QosMonitoringData`); and UP path changes an AF asks for through
+    /// the PCF (`upPathChgEvent`), with `ack_uri` if the AF is to
+    /// acknowledge.
+    pub fn notify(&self, uri: &str, notif_id: &str, session: &Session, happened: Happened, ack_uri: Option<&str>) {
         let upfs = self.upfs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(r) = report(happened, session, &upfs) else {
             return;
         };
-        let notification = json!({ "notifId": notif_id, "eventNotifs": [r] });
+        let mut notification = json!({ "notifId": notif_id, "eventNotifs": [r] });
+        if let Some(ack) = ack_uri {
+            notification["ackUri"] = json!(ack);
+        }
         let _ = self.queue.send((uri.to_string(), notification));
     }
 
@@ -609,7 +644,7 @@ fn report(happened: Happened, session: &Session, upfs: &[Value]) -> Option<Value
                 r[k] = v.clone();
             }
         }
-        Happened::UpPath => {
+        Happened::UpPath | Happened::UpPathEarly => {
             let (source, target) = session.dnai_change.as_ref()?;
             if let Some(d) = source {
                 r["sourceDnai"] = json!(d);
@@ -617,7 +652,7 @@ fn report(happened: Happened, session: &Session, upfs: &[Value]) -> Option<Value
             if let Some(d) = target {
                 r["targetDnai"] = json!(d);
             }
-            r["dnaiChgType"] = json!("LATE");
+            r["dnaiChgType"] = json!(if happened == Happened::UpPath { "LATE" } else { "EARLY" });
         }
     }
     Some(r)

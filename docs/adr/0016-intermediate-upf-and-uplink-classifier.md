@@ -130,8 +130,9 @@ there is one, else the PSA.
    - A `routeToLocs` DNAI that no suitable UPF serves is reported as not
      enforced, as now.
    - UP_PATH_CH (F8c) is reported to event subscribers when the DNAI
-     changes, with the source and target DNAI. Early and late
-     notification via the PCF (`afRoutReq`'s `upPathChgSub`) is left out.
+     changes, with the source and target DNAI. Early notification, and
+     notification of an AF through the PCF with its acknowledgement,
+     came later (F8d; see below).
 3. **A lost UPF.**
    - A lost PSA releases its sessions, as now.
    - A lost edge releases its sessions too: there is no other path to the
@@ -229,6 +230,13 @@ The edge is part of the kept SM context. At restart:
    - After a handover, the breakout is set again where the UE is now.
    - UP_PATH_CH (`LATE`) with the source and target DNAIs, when the
      breakout starts, moves or ends.
+   - As built in F8d: `EARLY` too, before the path changes, for
+     subscriptions whose `dnaiChgType` asks. The traffic control data's
+     `upPathChgEvent` has the SMF notify the AF at its
+     `notificationUri`. With `afAckInd`, the SMF waits for the AF's
+     acknowledgement before the change (up to `up-path-ack-wait`), and
+     keeps the old path if the AF refuses. The rules are then reported
+     to the PCF as not routed.
    - Usage and QoS at the classifier, as above.
 
 ## Consequences

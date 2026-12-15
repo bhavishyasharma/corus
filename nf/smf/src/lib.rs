@@ -104,6 +104,9 @@ pub struct Smf {
     /// Visited sessions whose H-SMF waits for the UE's answer to a
     /// command, by SM context reference ([`visited`]).
     vsmf_waiting: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Vec<u8>>>>,
+    /// Early UP path change notifications waiting for an AF's
+    /// acknowledgement (`AckOfNotify`), by the ID in their `ackUri`.
+    up_path_acks: Mutex<HashMap<String, tokio::sync::oneshot::Sender<serde_json::Value>>>,
     next_seid: AtomicU64,
     /// Identifies each network command sent to a UE.
     next_command: AtomicU64,
@@ -482,6 +485,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         contexts: Mutex::default(),
         authenticating: Mutex::default(),
         vsmf_waiting: Mutex::default(),
+        up_path_acks: Mutex::default(),
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
         next_command: AtomicU64::new(1),
         next_charging_id: std::sync::atomic::AtomicU32::new(u32::from_be_bytes(seid) | 1),

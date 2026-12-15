@@ -55,6 +55,10 @@ pub struct Config {
     /// T3590 (TS 24.501 §10.3): how long, in seconds, the UE has to answer
     /// a PDU SESSION AUTHENTICATION COMMAND before it is sent again.
     pub t3590: u32,
+    /// How long, in seconds, the SMF waits for AFs to acknowledge an
+    /// early notification of a UP path change (`afAckInd`) before it
+    /// changes the path anyway.
+    pub up_path_ack_wait: u32,
     /// Where the SMF takes Disconnect-Requests from its DN-AAAs (RADIUS
     /// dynamic authorization, RFC 5176; port 3799 by custom), if anywhere.
     pub radius_disconnect: Option<std::net::SocketAddr>,
@@ -115,6 +119,7 @@ impl Default for Config {
             t3591: 16,
             t3592: 16,
             t3590: 16,
+            up_path_ack_wait: 2,
             radius_disconnect: None,
             redundant_5qis: Vec::new(),
             atsss: false,

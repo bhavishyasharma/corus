@@ -482,6 +482,42 @@ struct TrafficControl {
     redirect: Option<Redirect>,
     #[serde(default)]
     dnais: Vec<String>,
+    /// Who hears of its UP path changing (`upPathChgEvent`).
+    #[serde(default)]
+    up_path: Option<UpPathEvent>,
+}
+
+/// An AF's subscription, through the PCF, to the UP path of a PCC rule's
+/// traffic changing (TS 29.512 `UpPathChgEvent`): where the SMF notifies
+/// it (`notificationUri`, `notifCorreId`), before the change (early),
+/// after it (late) or both, and whether the AF acknowledges
+/// (`afAckInd`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpPathEvent {
+    pub uri: String,
+    pub correlation: String,
+    pub early: bool,
+    pub late: bool,
+    pub ack: bool,
+}
+
+fn up_path_event(v: &Value) -> Result<Option<UpPathEvent>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let (early, late) = match v["dnaiChgType"].as_str() {
+        Some("EARLY") => (true, false),
+        Some("LATE") => (false, true),
+        Some("EARLY_LATE") => (true, true),
+        other => return Err(format!("dnaiChgType {other:?} is not supported")),
+    };
+    Ok(Some(UpPathEvent {
+        uri: v["notificationUri"].as_str().ok_or("no notificationUri")?.to_string(),
+        correlation: v["notifCorreId"].as_str().ok_or("no notifCorreId")?.to_string(),
+        early,
+        late,
+        ack: v["afAckInd"] == true,
+    }))
 }
 
 /// Where traffic is redirected: a PFCP Redirect Address Type and address.
@@ -799,6 +835,12 @@ fn traffic_control_unchecked(v: &Value) -> Result<TrafficControl, String> {
         steer_uplink: v["trafficSteeringPolIdUl"].as_str().map(str::to_string),
         redirect: redirect_info(&v["redirectInfo"]),
         dnais: Vec::new(),
+        // One the SMF cannot follow is left out: the traffic is still
+        // routed, without notifications.
+        up_path: up_path_event(&v["upPathChgEvent"]).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "upPathChgEvent not followed");
+            None
+        }),
     })
 }
 
@@ -1150,6 +1192,21 @@ impl SessionQos {
                 self.qos_monitoring[qm].control(qfis)
             })
             .collect()
+    }
+
+    /// The AFs' subscriptions to the UP path of the session's traffic
+    /// changing (ADR 0016): those of its PCC rules' traffic control data,
+    /// once each; routed to a DNAI or no longer.
+    pub fn up_path_events(&self) -> Vec<UpPathEvent> {
+        let mut events: Vec<UpPathEvent> = Vec::new();
+        for tc in self.rules.values().filter_map(|r| self.traffic_control_of(r)) {
+            if let Some(e) = &tc.up_path
+                && !events.contains(e)
+            {
+                events.push(e.clone());
+            }
+        }
+        events
     }
 
     /// The QoS monitoring data measuring QoS flow `qfi`, and the PCC rules

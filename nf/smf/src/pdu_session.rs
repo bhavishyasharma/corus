@@ -52,6 +52,7 @@ pub fn router(smf: Arc<Smf>) -> Router {
             post(crate::ladn::notify),
         )
         .route("/nsmf-callback/v1/n1n2-failure/{smContextRef}", post(n1n2_failure))
+        .route("/nsmf-callback/v1/up-path-ack/{ackId}", post(up_path_ack))
         .with_state(smf)
 }
 
@@ -1724,10 +1725,7 @@ impl Smf {
         if let Some(dnai) = dnai_gone
             && let Ok(after) = self.context(reference)
         {
-            self.events.happened(
-                &crate::events::Session::from(&after).with_dnai_change(Some(dnai), None),
-                &[crate::events::Happened::UpPath],
-            );
+            self.up_path_changed(&after, Some(dnai), None);
         }
         match &new_edge {
             Some(e) => {
@@ -1826,6 +1824,33 @@ impl Smf {
         }
         let (wanted, mut failures) = self.breakout_wanted(&c);
         let before = c.breakout.as_ref().map(|b| b.dnai.clone());
+        // Where the path goes: a DNAI broken out at an edge UPF, or none
+        // (the anchor's own N6).
+        let target = match &wanted {
+            Some((d, Some(_), _)) => Some(d.clone()),
+            _ => None,
+        };
+        if !fresh && target != before && !self.up_path_changing(&c, before.clone(), target.clone()).await {
+            // The path stays as it was: the rules that wanted it moved,
+            // and those left where they were, are not routed as decided.
+            let mut ids: Vec<u8> = wanted
+                .iter()
+                .flat_map(|(_, _, rules)| rules.iter().map(|r| r.id))
+                .collect();
+            ids.extend(c.breakout.iter().flat_map(|b| b.rules.iter().copied()));
+            ids.sort_unstable();
+            ids.dedup();
+            for rule in ids {
+                if let Some((id, _)) = c.qos.pcc_rule_of(rule) {
+                    failures.push(crate::qos::Failure {
+                        rule: id.to_string(),
+                        code: "DNAI_STEERING_ERROR",
+                        reason: "an AF refused the UP path change".into(),
+                    });
+                }
+            }
+            return failures;
+        }
         let flows = c.qos.flows();
         let ambr_kbps = (
             u64::from(c.policy.ambr_uplink_kbps),
@@ -1931,12 +1956,69 @@ impl Smf {
         if let Some(after) = after.filter(|_| now != before) {
             tracing::info!(supi = %after.supi, psi = after.pdu_session_id, from = ?before, to = ?now, "user plane path changed");
             self.keep(reference);
-            self.events.happened(
-                &crate::events::Session::from(&after).with_dnai_change(before, now),
-                &[crate::events::Happened::UpPath],
-            );
+            self.up_path_changed(&after, before, now);
         }
         failures
+    }
+
+    /// The UP path of session `c` changed from DNAI `source` to `target`
+    /// (late notification): to `UP_PATH_CH` subscribers, and to the AFs
+    /// whose traffic control data asks (`upPathChgEvent`).
+    fn up_path_changed(&self, c: &SmContext, source: Option<String>, target: Option<String>) {
+        use crate::events::{Happened, Session};
+        let session = Session::from(c).with_dnai_change(source, target);
+        self.events.happened(&session, &[Happened::UpPath]);
+        for e in c.qos.up_path_events().into_iter().filter(|e| e.late) {
+            self.events
+                .notify(&e.uri, &e.correlation, &session, Happened::UpPath, None);
+        }
+    }
+
+    /// The UP path of session `c` is about to change from DNAI `source` to
+    /// `target` (early notification): to `UP_PATH_CH` subscribers, and to
+    /// the AFs whose traffic control data asks. The AFs that are to
+    /// acknowledge (`afAckInd`) are waited for, up to `up-path-ack-wait`.
+    /// Whether the change goes ahead: not if an AF answers other than
+    /// `SUCCESS`; an AF that does not answer in time is not waited for.
+    async fn up_path_changing(&self, c: &SmContext, source: Option<String>, target: Option<String>) -> bool {
+        use crate::events::{Happened, Session};
+        let session = Session::from(c).with_dnai_change(source, target);
+        self.events.happened(&session, &[Happened::UpPathEarly]);
+        let mut waiting = Vec::new();
+        for e in c.qos.up_path_events().into_iter().filter(|e| e.early) {
+            let ack_uri = e.ack.then(|| {
+                let id = uuid::Uuid::new_v4().to_string();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.up_path_acks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.clone(), tx);
+                waiting.push((id.clone(), e.uri.clone(), rx));
+                format!("{}/nsmf-callback/v1/up-path-ack/{id}", c.callback_root)
+            });
+            self.events.notify(
+                &e.uri,
+                &e.correlation,
+                &session,
+                Happened::UpPathEarly,
+                ack_uri.as_deref(),
+            );
+        }
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(u64::from(self.config.up_path_ack_wait));
+        let mut go = true;
+        for (id, uri, rx) in waiting {
+            match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(ack)) if ack["ackResult"]["afStatus"] == "SUCCESS" => {}
+                Ok(Ok(ack)) => {
+                    tracing::warn!(supi = %c.supi, %uri, status = %ack["ackResult"]["afStatus"], "the AF refuses the UP path change");
+                    go = false;
+                }
+                _ => tracing::warn!(supi = %c.supi, %uri, "no acknowledgement of the UP path change in time"),
+            }
+            self.up_path_acks.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
+        go
     }
 
     /// [`Smf::steer`] after a handover: what cannot be routed is reported
@@ -3875,7 +3957,7 @@ impl Smf {
                 if let Some(uri) = &data.notify_uri {
                     let session = Session::from(&context).with_qos_measurement(qfi, measured);
                     let id = data.notify_correlation.as_deref().unwrap_or_default();
-                    self.events.notify(uri, id, &session, Happened::QosMon);
+                    self.events.notify(uri, id, &session, Happened::QosMon, None);
                 } else {
                     let mut report = measured;
                     report.insert("refPccRuleIds".into(), json!(rules));
@@ -4140,6 +4222,30 @@ impl Smf {
 /// 29.518): the AMF could not reach the UE for its downlink data. What the
 /// UPF buffered is discarded (DDDS `DISCARDED`), and it buffers anew,
 /// reporting the next downlink data.
+/// An AF's acknowledgement of an early UP path change notification
+/// (`AckOfNotify`, TS 29.508): to the change waiting on it.
+async fn up_path_ack(
+    State(smf): State<Arc<Smf>>,
+    Path(id): Path<String>,
+    corus_sbi::Json(body): corus_sbi::Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    if body["ackResult"]["afStatus"].as_str().is_none() {
+        return Err(SbiError::new(Cause::MandatoryIeMissing, "no ackResult.afStatus")
+            .with_invalid_param("/ackResult/afStatus", "missing"));
+    }
+    let waiting = smf.up_path_acks.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    match waiting {
+        Some(tx) => {
+            let _ = tx.send(body);
+            Ok(StatusCode::NO_CONTENT)
+        }
+        None => Err(SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "RESOURCE_NOT_FOUND".into()),
+            format!("no notification {id} waits for an acknowledgement"),
+        )),
+    }
+}
+
 async fn n1n2_failure(
     State(smf): State<Arc<Smf>>,
     Path(reference): Path<String>,

@@ -5901,3 +5901,146 @@ async fn qos_monitoring_reported() {
         .count();
     assert_eq!(reports, 1, "the second report went to the AF, not the PCF");
 }
+
+/// Early UP path change notification and the AF's acknowledgement (ADR
+/// 0016): a route's traffic control data asks the SMF to tell the AF
+/// before and after the path changes (`upPathChgEvent`, EARLY_LATE, with
+/// `afAckInd`), and UP_PATH_CH subscribers can ask for both too. At
+/// establishment there is only the late one. The AF refusing, the path
+/// stays and the PCF hears the rule is not routed; the AF accepting, the
+/// path changes and the late notification follows.
+#[tokio::test]
+async fn up_path_change_early_and_acknowledged() {
+    use serde_json::json;
+    let (to_af, mut af) = notification_sink().await;
+    let (subscribed, mut subscriber) = notification_sink().await;
+    let tc = |routed: bool| {
+        let mut tc = json!({ "tcId": "tc-edge", "upPathChgEvent": {
+            "notificationUri": to_af, "notifCorreId": "af-path", "dnaiChgType": "EARLY_LATE", "afAckInd": true,
+        } });
+        if routed {
+            tc["routeToLocs"] = json!([{ "dnai": "edge-dc" }]);
+        }
+        tc
+    };
+    let mut decision = voice_decision();
+    decision["pccRules"]["voice"]["refTcData"] = json!(["tc-edge"]);
+    decision["traffContDecs"] = json!({ "tc-edge": tc(true) });
+    let pcf = FakePcf::start(decision).await;
+    let edge = FakeUpf::start().await;
+    let (root, a2) = (pcf.root.clone(), edge.addr);
+    let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
+        c.pcf_api_root = Some(root);
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a2,
+            tacs: vec!["000001".into()],
+            dnais: vec!["edge-dc".into()],
+            ..Default::default()
+        });
+    }))
+    .await;
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    client
+        .post::<_, serde_json::Value>(
+            &format!(
+                "{}/nsmf-event-exposure/v1/subscriptions",
+                core.smf_api.as_ref().unwrap()
+            ),
+            &json!({
+                "anyUeInd": true,
+                "notifId": "path",
+                "notifUri": subscribed,
+                "eventSubs": [{ "event": "UP_PATH_CH", "dnaiChgType": "EARLY_LATE" }],
+            }),
+        )
+        .await
+        .unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, &edge, 1).await;
+
+    // At establishment: late only, without an acknowledgement.
+    let n = next_notification(&mut af).await;
+    assert_eq!(n["notifId"], "af-path");
+    assert!(n.get("ackUri").is_none());
+    let report = &n["eventNotifs"][0];
+    assert_eq!(
+        (&report["event"], &report["dnaiChgType"], &report["targetDnai"]),
+        (&json!("UP_PATH_CH"), &json!("LATE"), &json!("edge-dc"))
+    );
+    let n = next_notification(&mut subscriber).await;
+    assert_eq!(n["eventNotifs"][0]["dnaiChgType"], "LATE");
+
+    // The route goes; the AF refuses.
+    let ((status, body), ()) = tokio::join!(
+        pcf.update_notify(json!({ "traffContDecs": { "tc-edge": tc(false) } })),
+        acknowledge_early(&client, "RELOC_NO_ALLOWED", &mut af),
+    );
+    assert_eq!(status, 200);
+    let report = &body.unwrap()[0]["ruleReports"][0];
+    assert_eq!(
+        (&report["pccRuleIds"], &report["failureCode"]),
+        (&json!(["voice"]), &json!("DNAI_STEERING_ERROR"))
+    );
+    assert_eq!(
+        next_notification(&mut subscriber).await["eventNotifs"][0]["dnaiChgType"],
+        "EARLY"
+    );
+    assert!(edge.received(m::SESSION_DELETION_REQUEST).is_empty(), "the path stays");
+
+    // Routed again (no change: no notification); then gone, and accepted.
+    let (status, _) = pcf
+        .update_notify(json!({ "traffContDecs": { "tc-edge": tc(true) } }))
+        .await;
+    assert_eq!(status, 204);
+    let ((status, _), ()) = tokio::join!(
+        pcf.update_notify(json!({ "traffContDecs": { "tc-edge": tc(false) } })),
+        acknowledge_early(&client, "SUCCESS", &mut af),
+    );
+    assert_eq!(status, 204);
+    assert_eq!(
+        next_notification(&mut subscriber).await["eventNotifs"][0]["dnaiChgType"],
+        "EARLY"
+    );
+    let n = next_notification(&mut af).await;
+    let report = &n["eventNotifs"][0];
+    assert_eq!(
+        (&report["dnaiChgType"], &report["sourceDnai"]),
+        (&json!("LATE"), &json!("edge-dc"))
+    );
+    assert_eq!(
+        next_notification(&mut subscriber).await["eventNotifs"][0]["dnaiChgType"],
+        "LATE"
+    );
+    until("the classifier's session deleted", || {
+        !edge.received(m::SESSION_DELETION_REQUEST).is_empty()
+    })
+    .await;
+}
+
+/// The AF's side of an early UP path change notification (the route to
+/// DNAI edge-dc going): acknowledged with `status`.
+async fn acknowledge_early(
+    client: &corus_sbi::client::SbiClient,
+    status: &str,
+    af: &mut tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+) {
+    use serde_json::json;
+    let n = next_notification(af).await;
+    let report = &n["eventNotifs"][0];
+    assert_eq!(
+        (&report["dnaiChgType"], &report["sourceDnai"]),
+        (&json!("EARLY"), &json!("edge-dc"))
+    );
+    assert!(report.get("targetDnai").is_none());
+    let ack = n["ackUri"].as_str().expect("an ackUri");
+    client
+        .post::<_, serde_json::Value>(
+            ack,
+            &json!({ "notifId": "af-path", "ackResult": { "afStatus": status } }),
+        )
+        .await
+        .unwrap();
+}

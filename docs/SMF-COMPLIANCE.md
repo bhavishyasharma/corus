@@ -386,10 +386,22 @@ Items that need the UPF too name the item in
     `directNotifInd` (the UPF reporting itself, UPF DRQOS),
     `qosMonParamType`, the averaging window and the available bitrate
     thresholds, and reports as `qosMonDatRateReps`.
+  - [x] Early UP_PATH_CH and the AF's acknowledgement (ADR 0016). A
+    subscription's `dnaiChgType` (EARLY, LATE, EARLY_LATE; LATE by
+    default) chooses when it hears. A PCC rule's traffic control data
+    can ask for an AF (`upPathChgEvent`): the SMF notifies its
+    `notificationUri` with its `notifCorreId`. With `afAckInd`, the
+    early notification carries an `ackUri`, and the SMF waits for the
+    AF's `AckOfNotify` (up to `up-path-ack-wait`, 2 s by default)
+    before it moves the path. An answer other than SUCCESS keeps the
+    path, and the PCF hears the rules are not routed
+    (DNAI_STEERING_ERROR); no answer in time, the path moves. There is
+    no early notification at establishment, nor for a handover, which
+    moves the path as it happens. Not built: acknowledgement of late
+    notifications, and what an acknowledgement can carry beyond its
+    status (`upBuffInd`, `trafficRoute`, `easIpReplaceInfos`).
 
-  Open: early UP_PATH_CH
-  notification and the AF's acknowledgement (`ackUri`, `AckOfNotify`);
-  TRAFF_ROUTE_REQ_OUTCOME
+  Open: TRAFF_ROUTE_REQ_OUTCOME
   (the outcome of installing traffic routing, ADR 0016); QOS_FLOW_CHANGE;
   DISPERSION (`transacInfos`, `dataVolInfoData`); SIM_CONN_FAIL (SSC
   mode 3, ADR 0018); SMCC_EXP (needs SM congestion control);
