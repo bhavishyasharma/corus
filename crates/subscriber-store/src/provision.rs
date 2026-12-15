@@ -80,6 +80,14 @@ pub struct Profile {
     /// The subscriber's MSISDN (digits, with country code). With one, the
     /// subscriber has SMS over NAS, sending and receiving.
     pub msisdn: Option<String>,
+    /// Mobility restrictions (TS 23.501 §5.3.4.1), TACs as 4 or 6 hex
+    /// digits: the only TAs where the subscriber may use services (any, if
+    /// empty), or those where it may not; the TAs it may not use at all;
+    /// the RATs (TS 29.571 `RatType`, such as `EUTRA`) it may not use.
+    pub allowed_tacs: Vec<String>,
+    pub not_allowed_tacs: Vec<String>,
+    pub forbidden_tacs: Vec<String>,
+    pub restricted_rats: Vec<String>,
 }
 
 impl Default for Profile {
@@ -92,6 +100,10 @@ impl Default for Profile {
             five_qi: 9,
             arp_priority: 8,
             msisdn: None,
+            allowed_tacs: Vec::new(),
+            not_allowed_tacs: Vec::new(),
+            forbidden_tacs: Vec::new(),
+            restricted_rats: Vec::new(),
         }
     }
 }
@@ -137,6 +149,34 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
     });
     if let Some(msisdn) = &p.msisdn {
         am["gpsis"] = json!([format!("msisdn-{msisdn}")]);
+    }
+    for tac in p
+        .allowed_tacs
+        .iter()
+        .chain(&p.not_allowed_tacs)
+        .chain(&p.forbidden_tacs)
+    {
+        anyhow::ensure!(
+            matches!(tac.len(), 4 | 6) && tac.bytes().all(|b| b.is_ascii_hexdigit()),
+            "TAC {tac:?} must be 4 or 6 hex digits"
+        );
+    }
+    anyhow::ensure!(
+        p.allowed_tacs.is_empty() || p.not_allowed_tacs.is_empty(),
+        "give allowed or not allowed TACs, not both"
+    );
+    let areas = |tacs: &[String]| json!([{ "tacs": tacs }]);
+    if !p.allowed_tacs.is_empty() {
+        am["serviceAreaRestriction"] = json!({ "restrictionType": "ALLOWED_AREAS", "areas": areas(&p.allowed_tacs) });
+    } else if !p.not_allowed_tacs.is_empty() {
+        am["serviceAreaRestriction"] =
+            json!({ "restrictionType": "NOT_ALLOWED_AREAS", "areas": areas(&p.not_allowed_tacs) });
+    }
+    if !p.forbidden_tacs.is_empty() {
+        am["forbiddenAreas"] = areas(&p.forbidden_tacs);
+    }
+    if !p.restricted_rats.is_empty() {
+        am["ratRestrictions"] = json!(p.restricted_rats);
     }
     let dnn_infos: Vec<serde_json::Value> = p
         .dnns

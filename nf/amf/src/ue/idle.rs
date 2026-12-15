@@ -39,6 +39,10 @@ const CONTEXT_SETUP_WAIT: Duration = Duration::from_secs(10);
 
 /// Service types (TS 24.501 §9.11.3.50).
 const SERVICE_TYPE_SIGNALLING: u8 = 0;
+/// Mobile terminated services, emergency services (and fallback), high
+/// priority access and elevated signalling (TS 24.501 §9.11.3.50).
+const SERVICE_TYPE_MOBILE_TERMINATED: u8 = 2;
+const SERVICE_TYPE_ELEVATED_SIGNALLING: u8 = 6;
 
 /// A bitmap of PDU session IDs 0 to 15 (TS 24.501 §9.11.3.44, §9.11.3.57):
 /// the first octet has PSI 0 in bit 1 to PSI 7 in bit 8, the second PSI 8
@@ -379,6 +383,13 @@ impl Ue {
             }
         }
         tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, service_type, "service request");
+        // Outside its allowed area the UE may only answer paging, or ask
+        // for emergency or high priority services (TS 24.501 §5.6.1.5).
+        if !(SERVICE_TYPE_MOBILE_TERMINATED..=SERVICE_TYPE_ELEVATED_SIGNALLING).contains(&service_type)
+            && self.service_restricted()
+        {
+            return self.reject_service(gmm_cause::RESTRICTED_SERVICE_AREA).await;
+        }
 
         self.sync_sessions(ies.get(iei::PDU_SESSION_STATUS)).await;
         // The sessions with uplink data, or all of them for data service.
@@ -510,6 +521,7 @@ impl Ue {
                 ue_ambr,
                 rfsp: self.rfsp(),
                 radio_capability: self.radio_capability.as_ref(),
+                mobility_restrictions: self.mobility_restriction_list(),
             },
         );
         self.send_ngap(&pdu).await?;
@@ -554,6 +566,11 @@ impl Ue {
             .expect("encodes");
         // Without a verified message the reject goes unprotected (TS 24.501
         // §4.4.4.2).
+        let reject = if self.secure {
+            self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &reject)?
+        } else {
+            reject
+        };
         self.send_nas(reject).await?;
         self.release(cause::normal_release()).await?;
         Ok(false)

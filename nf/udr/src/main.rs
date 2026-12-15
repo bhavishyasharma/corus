@@ -105,6 +105,19 @@ struct AddArgs {
     /// any, the subscriber gets policy data (TS 29.519).
     #[arg(long = "subscriber-category")]
     categories: Vec<String>,
+    /// A TAC (4 or 6 hex digits) where the subscriber may use services;
+    /// with any, only those (repeatable).
+    #[arg(long = "allowed-tac")]
+    allowed_tacs: Vec<String>,
+    /// A TAC where the subscriber may not use services (repeatable).
+    #[arg(long = "not-allowed-tac")]
+    not_allowed_tacs: Vec<String>,
+    /// A TAC the subscriber may not use at all (repeatable).
+    #[arg(long = "forbidden-tac")]
+    forbidden_tacs: Vec<String>,
+    /// A RAT the subscriber may not use, such as EUTRA (repeatable).
+    #[arg(long = "restricted-rat")]
+    restricted_rats: Vec<String>,
 }
 
 #[tokio::main]
@@ -146,6 +159,10 @@ async fn main() -> anyhow::Result<()> {
                         session_ambr,
                         msisdn,
                         categories,
+                        allowed_tacs,
+                        not_allowed_tacs,
+                        forbidden_tacs,
+                        restricted_rats,
                     } = *args;
                     let created = provision::add(
                         &store,
@@ -168,6 +185,10 @@ async fn main() -> anyhow::Result<()> {
                         ue_ambr,
                         session_ambr,
                         msisdn,
+                        allowed_tacs,
+                        not_allowed_tacs,
+                        forbidden_tacs,
+                        restricted_rats,
                         ..Default::default()
                     };
                     provision::set_profile(&store, &supi, &profile).await?;

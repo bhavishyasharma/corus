@@ -254,6 +254,7 @@ impl Ue {
             if let Some(a) = sub.ue_ambr {
                 ue_context["subUeAmbr"] = ambr_json(a);
             }
+            sub.restrictions.to_ue_context(&mut ue_context);
         }
         if let Some(p) = &self.am_policy {
             ue_context["pcfAmPolicyUri"] = json!(p.uri);
@@ -438,6 +439,7 @@ impl Ue {
             default_dnns: pairs(&s["defaultDnns"]),
             lbo_dnns: pairs(&s["lboDnns"]),
             msisdn: c["gpsiList"][0].as_str().map(str::to_string),
+            restrictions: super::restrictions::MobilityRestrictions::from_ue_context(c),
         });
         let am_policy = c["pcfAmPolicyUri"].as_str().map(|uri| AmPolicy {
             uri: uri.to_string(),

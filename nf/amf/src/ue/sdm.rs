@@ -13,7 +13,10 @@
 //!   in slices no longer allowed are released, and the UE gets the new
 //!   Allowed and Configured NSSAI by CONFIGURATION UPDATE COMMAND, at once
 //!   or once it is back from CM-IDLE. With no slice left, the UE is
-//!   deregistered, re-registration required.
+//!   deregistered, re-registration required;
+//! - new mobility restrictions go to the UE in the same way (Service Area
+//!   List), and to the gNB in a Mobility Restriction List with that
+//!   command (M7).
 
 use super::{Deregistration, Step, Ue};
 
@@ -57,6 +60,7 @@ impl Ue {
             }
         };
         let (allowed, ue_ambr) = (self.allowed_nssai(), self.ue_ambr());
+        let restrictions = self.restrictions().cloned();
         self.subscription = Some(subscription);
         self.select_slices().await;
         let now_allowed = self.allowed_nssai();
@@ -68,9 +72,13 @@ impl Ue {
             self.deregistration = Some(Deregistration::Signalled { reregister: true });
             return Ok(());
         }
-        if now_allowed != allowed {
-            self.release_sessions_outside(&now_allowed).await;
+        let restricted = self.restrictions().cloned() != restrictions;
+        if now_allowed != allowed || restricted {
+            if now_allowed != allowed {
+                self.release_sessions_outside(&now_allowed).await;
+            }
             if connected {
+                self.restrictions_due = restricted;
                 self.configuration_update(false, true).await?;
             } else {
                 self.nssai_due = true;

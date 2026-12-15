@@ -6,6 +6,7 @@ use corus_nas::types::{PlmnId, SNssai, UeSecurityCapability};
 use corus_ngap::*;
 
 use crate::config::Config;
+use crate::ue::restrictions::{MobilityRestrictions, ServiceArea};
 
 /// Build a protocol IE container: `ies!(Container, Entry, Value; (ID, CRITICALITY, Variant(value)), …)`.
 macro_rules! ies {
@@ -177,12 +178,30 @@ pub fn ng_setup_failure(cause: Cause) -> NGAP_PDU {
 
 /// DOWNLINK NAS TRANSPORT (TS 38.413 §9.2.5.2).
 pub fn downlink_nas_transport(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, nas: Vec<u8>) -> NGAP_PDU {
+    downlink_nas_transport_with(amf_ue_ngap_id, ran_ue_ngap_id, nas, None)
+}
+
+/// DOWNLINK NAS TRANSPORT, with a new Mobility Restriction List for the
+/// gNB if given.
+pub fn downlink_nas_transport_with(
+    amf_ue_ngap_id: u64,
+    ran_ue_ngap_id: u32,
+    nas: Vec<u8>,
+    restrictions: Option<MobilityRestrictionList>,
+) -> NGAP_PDU {
     use DownlinkNASTransportProtocolIEs_EntryValue as V;
-    let ies = ies!(DownlinkNASTransportProtocolIEs, DownlinkNASTransportProtocolIEs_Entry, V;
+    let mut ies = ies!(DownlinkNASTransportProtocolIEs, DownlinkNASTransportProtocolIEs_Entry, V;
         (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
         (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
         (ID_NAS_PDU, REJECT, Id_NAS_PDU(NAS_PDU(nas))),
     );
+    if let Some(list) = restrictions {
+        ies.0.push(DownlinkNASTransportProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_MOBILITY_RESTRICTION_LIST),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_MobilityRestrictionList(list),
+        });
+    }
     initiating(
         ID_DOWNLINK_NAS_TRANSPORT,
         Criticality::IGNORE,
@@ -221,6 +240,58 @@ impl RadioCapability {
     }
 }
 
+/// The Mobility Restriction List (TS 38.413 §9.3.1.85) for the serving
+/// PLMN: RAT restrictions (E-UTRA, NR), forbidden TACs and the service
+/// area (the serving PLMN alone without restrictions). An allowed area
+/// with no TAC has no list of TACs to give the gNB, which then only
+/// enforces the rest; the gNB takes up to 16 allowed or not allowed TACs.
+pub fn mobility_restriction_list(plmn: &PlmnId, r: &MobilityRestrictions) -> MobilityRestrictionList {
+    let serving = plmn_identity(plmn);
+    let rats = (r.rat_restricted("EUTRA") || r.rat_restricted("NR")).then(|| {
+        let mut information = bits(0, 8);
+        information.set(0, r.rat_restricted("EUTRA"));
+        information.set(1, r.rat_restricted("NR"));
+        RATRestrictions(vec![RATRestrictions_Item {
+            plmn_identity: serving.clone(),
+            rat_restriction_information: RATRestrictionInformation(information),
+            ie_extensions: None,
+        }])
+    });
+    let tac_list = |tacs: &[u32]| tacs.iter().take(4096).copied().map(tac).collect::<Vec<_>>();
+    let forbidden = (!r.forbidden_tacs.is_empty()).then(|| {
+        ForbiddenAreaInformation(vec![ForbiddenAreaInformation_Item {
+            plmn_identity: serving.clone(),
+            forbidden_ta_cs: ForbiddenTACs(tac_list(&r.forbidden_tacs)),
+            ie_extensions: None,
+        }])
+    });
+    let service_area = match &r.service_area {
+        Some(ServiceArea::Allowed(t)) if !t.is_empty() => {
+            Some((Some(AllowedTACs(tac_list(t).into_iter().take(16).collect())), None))
+        }
+        Some(ServiceArea::NotAllowed(t)) => {
+            Some((None, Some(NotAllowedTACs(tac_list(t).into_iter().take(16).collect()))))
+        }
+        _ => None,
+    }
+    .map(|(allowed_ta_cs, not_allowed_ta_cs)| {
+        ServiceAreaInformation(vec![ServiceAreaInformation_Item {
+            plmn_identity: serving.clone(),
+            allowed_ta_cs,
+            not_allowed_ta_cs,
+            ie_extensions: None,
+        }])
+    });
+    MobilityRestrictionList {
+        serving_plmn: serving,
+        equivalent_plm_ns: None,
+        rat_restrictions: rats,
+        forbidden_area_information: forbidden,
+        service_area_information: service_area,
+        ie_extensions: None,
+    }
+}
+
 /// What an INITIAL CONTEXT SETUP REQUEST carries.
 pub struct InitialContextSetup<'a> {
     pub amf_ue_ngap_id: u64,
@@ -238,6 +309,7 @@ pub struct InitialContextSetup<'a> {
     pub rfsp: Option<u16>,
     /// The UE's radio capability, if the AMF has it.
     pub radio_capability: Option<&'a RadioCapability>,
+    pub mobility_restrictions: Option<MobilityRestrictionList>,
 }
 
 impl std::fmt::Debug for InitialContextSetup<'_> {
@@ -314,6 +386,13 @@ pub fn initial_context_setup_request(config: &Config, ics: InitialContextSetup<'
             id: ProtocolIE_ID(ID_INDEX_TO_RFSP),
             criticality: Criticality(Criticality::IGNORE),
             value: V::Id_IndexToRFSP(IndexToRFSP(rfsp)),
+        });
+    }
+    if let Some(list) = ics.mobility_restrictions {
+        ies.0.push(InitialContextSetupRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_MOBILITY_RESTRICTION_LIST),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_MobilityRestrictionList(list),
         });
     }
     initiating(
@@ -580,6 +659,7 @@ pub struct HandoverResources<'a> {
     pub sessions: Vec<(u8, SNssai, Vec<u8>)>,
     pub allowed_nssai: &'a [SNssai],
     pub container: Vec<u8>,
+    pub mobility_restrictions: Option<MobilityRestrictionList>,
 }
 
 impl std::fmt::Debug for HandoverResources<'_> {
@@ -607,7 +687,7 @@ pub fn handover_request(config: &Config, request: HandoverResources<'_>) -> NGAP
         ue_aggregate_maximum_bit_rate_ul: BitRate(request.ue_ambr.0),
         ie_extensions: None,
     };
-    let ies = ies!(HandoverRequestProtocolIEs, HandoverRequestProtocolIEs_Entry, V;
+    let mut ies = ies!(HandoverRequestProtocolIEs, HandoverRequestProtocolIEs_Entry, V;
         (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(request.amf_ue_ngap_id))),
         (ID_HANDOVER_TYPE, REJECT, Id_HandoverType(HandoverType(HandoverType::INTRA5GS))),
         (ID_CAUSE, IGNORE, Id_Cause(request.cause)),
@@ -619,6 +699,13 @@ pub fn handover_request(config: &Config, request: HandoverResources<'_>) -> NGAP
         (ID_SOURCE_TO_TARGET_TRANSPARENT_CONTAINER, REJECT, Id_SourceToTarget_TransparentContainer(SourceToTarget_TransparentContainer(request.container))),
         (ID_GUAMI, REJECT, Id_GUAMI(guami(config))),
     );
+    if let Some(list) = request.mobility_restrictions {
+        ies.0.push(HandoverRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_MOBILITY_RESTRICTION_LIST),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_MobilityRestrictionList(list),
+        });
+    }
     initiating(
         ID_HANDOVER_RESOURCE_ALLOCATION,
         Criticality::REJECT,

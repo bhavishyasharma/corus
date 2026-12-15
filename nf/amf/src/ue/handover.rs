@@ -206,6 +206,7 @@ impl Ue {
                 sessions: setup,
                 allowed_nssai: &self.allowed_nssai(),
                 container: required.container,
+                mobility_restrictions: self.mobility_restriction_list(),
             },
         );
         send_to(&target, &request).await?;

@@ -110,10 +110,11 @@ impl Ue {
 
     /// CONFIGURATION UPDATE COMMAND, acknowledgement requested (TS 24.501
     /// §5.4.4.2), left pending for the registered loop: with a new 5G-GUTI
-    /// if `new_guti`, and with the UE's Allowed and Configured NSSAI if
-    /// `nssai`. While a new 5G-GUTI is unconfirmed, the command carries it
+    /// if `new_guti`, and with what the UE's subscription gives it if
+    /// `subscribed`: its Allowed and Configured NSSAI and its Service Area
+    /// List (M7). While a new 5G-GUTI is unconfirmed, the command carries it
     /// again, so that its COMPLETE confirms it.
-    pub(super) async fn configuration_update(&mut self, new_guti: bool, nssai: bool) -> Step<()> {
+    pub(super) async fn configuration_update(&mut self, new_guti: bool, subscribed: bool) -> Step<()> {
         let guti = if new_guti {
             Some(self.reallocate_guti().await)
         } else {
@@ -130,7 +131,15 @@ impl Ue {
                 .set(iei::GUTI, MobileIdentity::Guti(guti).encode().expect("encodes"))
                 .expect("defined");
         }
-        if nssai {
+        if subscribed {
+            let service_area = self.restrictions().cloned().unwrap_or_default();
+            command
+                .ies
+                .set(
+                    iei::SERVICE_AREA_LIST,
+                    service_area.service_area_list(&self.amf.config.guami.plmn()),
+                )
+                .expect("defined");
             command
                 .ies
                 .set(iei::ALLOWED_NSSAI, Nssai(self.allowed_nssai()).encode())
@@ -140,7 +149,7 @@ impl Ue {
                 .set(iei::CONFIGURED_NSSAI, Nssai(self.configured_nssai()).encode())
                 .expect("defined");
         }
-        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, new_guti, nssai, "configuration update");
+        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, new_guti, subscribed, "configuration update");
         let plain = command.encode().expect("encodes");
         let timer = Duration::from_secs(self.amf.config.timers.t3555);
         self.send_pending(Pending {

@@ -161,6 +161,17 @@ struct NewSubscriber {
     /// gets policy data (TS 29.519).
     #[serde(default)]
     subscriber_categories: Vec<String>,
+    /// Mobility restrictions: TACs (4 or 6 hex digits) where the subscriber
+    /// may use services (only those), may not, or may not go at all; RATs
+    /// it may not use.
+    #[serde(default)]
+    allowed_tacs: Vec<String>,
+    #[serde(default)]
+    not_allowed_tacs: Vec<String>,
+    #[serde(default)]
+    forbidden_tacs: Vec<String>,
+    #[serde(default)]
+    restricted_rats: Vec<String>,
 }
 
 fn default_amf() -> String {
@@ -197,6 +208,10 @@ async fn create(
         five_qi: new.five_qi.unwrap_or(defaults.five_qi),
         arp_priority: new.arp_priority.unwrap_or(defaults.arp_priority),
         msisdn: new.msisdn.filter(|m| !m.is_empty()),
+        allowed_tacs: new.allowed_tacs,
+        not_allowed_tacs: new.not_allowed_tacs,
+        forbidden_tacs: new.forbidden_tacs,
+        restricted_rats: new.restricted_rats,
     };
     let credentials = Credentials {
         supi: new.supi.clone(),

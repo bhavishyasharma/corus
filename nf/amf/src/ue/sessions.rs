@@ -64,6 +64,7 @@ pub enum Reached {
 
 /// Request types (TS 24.501 §9.11.3.47).
 const INITIAL_REQUEST: u8 = 1;
+const EXISTING_PDU_SESSION: u8 = 2;
 const INITIAL_EMERGENCY_REQUEST: u8 = 3;
 /// An MA PDU session (ATSSS, TS 24.501 §9.11.2.14).
 const MA_PDU_REQUEST: u8 = 6;
@@ -85,6 +86,13 @@ impl Ue {
         };
         let existing = self.sessions.get(&psi).cloned();
         let request_type = ies.half(iei::REQUEST_TYPE);
+        // Outside its allowed area the UE may not establish (or move here)
+        // a PDU session other than for emergency (TS 24.501 §5.4.5.2.5).
+        if matches!(request_type, Some(INITIAL_REQUEST | EXISTING_PDU_SESSION)) && self.service_restricted() {
+            return self
+                .not_forwarded_for(kind, payload, gmm_cause::RESTRICTED_SERVICE_AREA)
+                .await;
+        }
         match existing {
             Some(session) if !matches!(request_type, Some(INITIAL_REQUEST | INITIAL_EMERGENCY_REQUEST)) => {
                 self.update_sm_context(psi, &session, payload).await
@@ -437,7 +445,18 @@ impl Ue {
     /// Return a payload the AMF cannot route, with cause #90 (TS 24.501
     /// §5.4.5.2.5).
     pub(super) async fn not_forwarded(&mut self, kind: u8, payload: Vec<u8>) -> Step<()> {
-        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, kind, "payload not forwarded");
+        self.not_forwarded_for(kind, payload, gmm_cause::PAYLOAD_NOT_FORWARDED)
+            .await
+    }
+
+    /// Return a payload to the UE, not forwarded for 5GMM `cause`.
+    async fn not_forwarded_for(&mut self, kind: u8, payload: Vec<u8>, cause: u8) -> Step<()> {
+        tracing::info!(
+            amf_ue_ngap_id = self.amf_ue_ngap_id,
+            kind,
+            cause,
+            "payload not forwarded"
+        );
         let mut dl = GmmMessage::new(GmmBody::DlNasTransport {
             payload_container_type: kind,
             payload_container: payload.clone(),
@@ -449,9 +468,7 @@ impl Ue {
                 .set(iei::PDU_SESSION_ID, vec![sm.pdu_session_id])
                 .expect("defined");
         }
-        dl.ies
-            .set(iei::CAUSE, vec![gmm_cause::PAYLOAD_NOT_FORWARDED])
-            .expect("defined");
+        dl.ies.set(iei::CAUSE, vec![cause]).expect("defined");
         let nas = self.protect(
             header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
             &dl.encode().expect("encodes"),

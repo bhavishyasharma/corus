@@ -788,6 +788,7 @@ impl Core {
             to_amf,
             from_amf,
             last_rfsp: None,
+            last_restrictions: None,
             gnb_id,
         }
     }
@@ -833,6 +834,7 @@ impl Worker {
             to_amf,
             from_amf,
             last_rfsp: None,
+            last_restrictions: None,
             gnb_id,
         }
     }
@@ -1301,6 +1303,9 @@ pub struct Gnb {
     pub from_amf: mpsc::Receiver<N2Out>,
     /// The Index to RFSP of the last INITIAL CONTEXT SETUP REQUEST.
     pub last_rfsp: Option<u16>,
+    /// The Mobility Restriction List of the last INITIAL CONTEXT SETUP
+    /// REQUEST or DOWNLINK NAS TRANSPORT.
+    pub last_restrictions: Option<MobilityRestrictionList>,
     /// The 22-bit gNB ID it sets up with.
     pub gnb_id: u32,
 }
@@ -1461,6 +1466,7 @@ impl Gnb {
                 ..
             }) => {
                 use DownlinkNASTransportProtocolIEs_EntryValue as V;
+                self.last_restrictions = find_ie!(m.protocol_i_es, V::Id_MobilityRestrictionList).cloned();
                 Downlink {
                     amf_ue_ngap_id: find_ie!(m.protocol_i_es, V::Id_AMF_UE_NGAP_ID).unwrap().0,
                     nas: find_ie!(m.protocol_i_es, V::Id_NAS_PDU).unwrap().0.clone(),
@@ -1473,6 +1479,7 @@ impl Gnb {
             }) => {
                 use InitialContextSetupRequestProtocolIEs_EntryValue as V;
                 self.last_rfsp = find_ie!(m.protocol_i_es, V::Id_IndexToRFSP).map(|r| r.0);
+                self.last_restrictions = find_ie!(m.protocol_i_es, V::Id_MobilityRestrictionList).cloned();
                 Downlink {
                     amf_ue_ngap_id: find_ie!(m.protocol_i_es, V::Id_AMF_UE_NGAP_ID).unwrap().0,
                     nas: find_ie!(m.protocol_i_es, V::Id_NAS_PDU).unwrap().0.clone(),

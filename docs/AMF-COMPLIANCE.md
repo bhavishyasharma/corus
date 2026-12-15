@@ -149,12 +149,29 @@ log, so the gNB waits for an answer that never comes.
     once; a SUCI of another subscriber than the context's ends the
     procedure (the UE registers afresh). Otherwise, as before, the
     procedure ends.
-- [ ] **M7** Mobility restrictions (TS 23.501 §5.3.4.1, TS 24.501
-  §5.3.5): the subscription's `serviceAreaRestriction` as the Service Area
-  List in REGISTRATION ACCEPT and CONFIGURATION UPDATE COMMAND, enforced
-  (SERVICE REJECT #28 outside allowed areas, except answers to paging),
-  and the Mobility Restriction List to the gNB in INITIAL CONTEXT SETUP and
-  HANDOVER REQUEST (RAT and forbidden areas).
+- [x] **M7** Mobility restrictions (TS 23.501 §5.3.4.1, TS 24.501
+  §5.3.5): from the subscription's `serviceAreaRestriction` (TACs; area
+  codes, which need an operator mapping, are ignored), `forbiddenAreas`,
+  `ratRestrictions` and `coreNetworkTypeRestrictions`, kept in the UE
+  context (TS 29.518 `UeContext` attributes). The Service Area List
+  (§9.11.3.49, up to 32 TACs) goes in REGISTRATION ACCEPT, and in
+  CONFIGURATION UPDATE COMMAND when the restrictions change (U2; "all TAs
+  allowed" once lifted). The Mobility Restriction List (RAT, forbidden TACs,
+  up to 16 allowed or not allowed TACs) goes to the gNB in INITIAL CONTEXT
+  SETUP REQUEST, HANDOVER REQUEST, and with that command in DOWNLINK NAS
+  TRANSPORT. Registration is rejected in a forbidden TA (#12), with NR
+  restricted (#15: no cause is mandated; it sends the UE to another RAT)
+  or 5GC restricted (#27). Outside its allowed area, a SERVICE REQUEST is
+  rejected with #28 unless it is for mobile terminated, emergency, high
+  priority or elevated signalling services (§5.6.1.5), and a PDU session
+  establishment (initial or existing) is returned with #28 (§5.4.5.2.5).
+  A SERVICE REJECT after the request verified now goes protected
+  (§4.4.4.2).
+  Provisioning: `Profile` `allowed_tacs`, `not_allowed_tacs`,
+  `forbidden_tacs`, `restricted_rats` (UDR CLI `--allowed-tac` etc.,
+  console API). Not yet: `maxNumOfTAs`; acting on a change that puts a
+  connected UE in a forbidden TA (it learns at its next registration);
+  equivalent PLMNs in the list; the console GUI form.
 
 ## P3: UDM, AUSF and NRF
 

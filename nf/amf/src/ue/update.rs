@@ -108,6 +108,12 @@ impl Ue {
             follow_on = registration_type.follow_on_request,
             "registration update"
         );
+        if let Some(cause) = self.registration_restricted() {
+            tracing::warn!(supi = ?self.supi, cause, "registration restricted here");
+            self.reject_registration(cause).await?;
+            self.release(cause::normal_release()).await?;
+            return Ok(Resumed::Deregistered);
+        }
         self.select_slices().await;
         if self.allowed_nssai().is_empty() {
             self.reject_registration(gmm_cause::NO_NETWORK_SLICES_AVAILABLE).await?;

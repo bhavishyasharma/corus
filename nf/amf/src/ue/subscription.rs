@@ -1,11 +1,13 @@
 //! The UE's subscription as the AMF uses it (TS 29.503 Nudm_SDM): its
-//! S-NSSAIs and UE-AMBR (access and mobility data), and each slice's default
-//! DNN (SMF selection data).
+//! S-NSSAIs, UE-AMBR and mobility restrictions (access and mobility data),
+//! and each slice's default DNN (SMF selection data).
 
 use corus_nas::types::SNssai;
 use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use super::restrictions::MobilityRestrictions;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Subscription {
     /// Default S-NSSAIs first, then the others.
     pub default_slices: Vec<SNssai>,
@@ -19,6 +21,7 @@ pub struct Subscription {
     pub lbo_dnns: Vec<(SNssai, String)>,
     /// The UE's MSISDN, as a GPSI (`msisdn-…`), if it has one.
     pub msisdn: Option<String>,
+    pub restrictions: MobilityRestrictions,
 }
 
 fn snssai(v: &Value) -> Option<SNssai> {
@@ -90,6 +93,7 @@ impl Subscription {
             default_dnns,
             lbo_dnns,
             msisdn,
+            restrictions: MobilityRestrictions::from_am(am),
         }
     }
 

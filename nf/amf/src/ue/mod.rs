@@ -14,6 +14,7 @@ mod equipment;
 mod handover;
 mod idle;
 mod policy;
+pub mod restrictions;
 mod sdm;
 pub mod security;
 mod sessions;
@@ -51,6 +52,10 @@ mod gmm_cause {
     pub const PEI_NOT_ACCEPTED: u8 = 5;
     pub const FIVEGS_SERVICES_NOT_ALLOWED: u8 = 7;
     pub const PLMN_NOT_ALLOWED: u8 = 11;
+    pub const TRACKING_AREA_NOT_ALLOWED: u8 = 12;
+    pub const NO_SUITABLE_CELLS_IN_TRACKING_AREA: u8 = 15;
+    pub const N1_MODE_NOT_ALLOWED: u8 = 27;
+    pub const RESTRICTED_SERVICE_AREA: u8 = 28;
     pub const UE_IDENTITY_CANNOT_BE_DERIVED: u8 = 9;
     pub const UE_SECURITY_CAPABILITIES_MISMATCH: u8 = 23;
     pub const NO_NETWORK_SLICES_AVAILABLE: u8 = 62;
@@ -250,7 +255,8 @@ pub(crate) struct Ue {
     pending: Option<configuration::Pending>,
     /// The UE answered paging: it gets a new 5G-GUTI once connected.
     new_guti_due: bool,
-    /// Its NSSAI changed in CM-IDLE: the UE gets it once connected.
+    /// Its NSSAI or service area changed in CM-IDLE: the UE gets them
+    /// once connected.
     nssai_due: bool,
     /// The UDM notified a change of its subscription, not yet fetched.
     subscription_stale: bool,
@@ -279,6 +285,9 @@ pub(crate) struct Ue {
     implicitly_deregistered: bool,
     /// The UDM's deregistration of the UE, not yet acted on.
     deregistration: Option<Deregistration>,
+    /// The gNB is to get a new Mobility Restriction List with the next
+    /// DOWNLINK NAS TRANSPORT.
+    restrictions_due: bool,
     /// This AMF is registered at the UDM for the UE (Nudm_UECM, U1): it
     /// purges the UE's context there when it goes (TS 23.502 §4.5.3).
     udm_registered: bool,
@@ -343,6 +352,7 @@ impl Ue {
             implicitly_deregistered: false,
             deregistration: None,
             udm_registered: false,
+            restrictions_due: false,
             sessions_moved: false,
             writer: None,
             last_kept: None,
@@ -559,6 +569,15 @@ impl Ue {
         self.register_at_udm(kind == corus_nas::gmm::RegistrationType::INITIAL)
             .await?;
         self.fetch_subscription().await?;
+        if let Some(cause) = self.registration_restricted() {
+            tracing::warn!(
+                amf_ue_ngap_id = self.amf_ue_ngap_id,
+                cause,
+                "registration restricted here"
+            );
+            self.reject_registration(cause).await?;
+            return Err(Abort::Release(cause::unspecified()));
+        }
         self.subscribe_to_changes().await;
         self.select_slices().await;
         if self.allowed_nssai().is_empty() {
@@ -934,6 +953,7 @@ impl Ue {
                 ue_ambr: self.ue_ambr(),
                 rfsp: self.rfsp(),
                 radio_capability: self.radio_capability.as_ref(),
+                mobility_restrictions: self.mobility_restriction_list(),
             },
         );
         self.send_ngap(&pdu).await?;
@@ -1069,6 +1089,15 @@ impl Ue {
         if let Some(drx) = self.drx {
             accept.ies.set(iei::DRX_PARAMETERS, vec![drx]).expect("defined");
         }
+        if let Some(r) = self.restrictions().filter(|r| r.service_area.is_some()) {
+            accept
+                .ies
+                .set(
+                    iei::SERVICE_AREA_LIST,
+                    r.service_area_list(&self.amf.config.guami.plmn()),
+                )
+                .expect("defined");
+        }
         accept
             .ies
             .set(
@@ -1095,14 +1124,7 @@ impl Ue {
             }
             Ok(None) => {
                 tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, %supi, "no access and mobility data at the UDM");
-                self.subscription = Some(subscription::Subscription {
-                    default_slices: Vec::new(),
-                    other_slices: Vec::new(),
-                    ue_ambr: None,
-                    default_dnns: Vec::new(),
-                    lbo_dnns: Vec::new(),
-                    msisdn: None,
-                });
+                self.subscription = Some(subscription::Subscription::default());
             }
             Err(e) => {
                 tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "no subscription data; using the served slices");
@@ -1167,6 +1189,42 @@ impl Ue {
     /// The RFSP index for the gNB, from the PCF.
     fn rfsp(&self) -> Option<u16> {
         self.am_policy.as_ref().and_then(|p| p.rfsp)
+    }
+
+    /// The subscription's mobility restrictions ([`restrictions`]).
+    fn restrictions(&self) -> Option<&restrictions::MobilityRestrictions> {
+        self.subscription.as_ref().map(|s| &s.restrictions)
+    }
+
+    /// The Mobility Restriction List for the gNB, if the UE has
+    /// restrictions.
+    fn mobility_restriction_list(&self) -> Option<corus_ngap::MobilityRestrictionList> {
+        let r = self.restrictions().filter(|r| !r.is_empty())?;
+        Some(ngap::mobility_restriction_list(&self.amf.config.guami.plmn(), r))
+    }
+
+    /// The REGISTRATION REJECT cause for a UE that may not register here
+    /// (TS 23.501 §5.3.4.1.1), if any: 5GC restricted (#27), NR restricted
+    /// (#15, so that it looks for another RAT), or a forbidden TA (#12).
+    fn registration_restricted(&self) -> Option<u8> {
+        let r = self.restrictions()?;
+        if r.core_network_restricted("5GC") {
+            return Some(gmm_cause::N1_MODE_NOT_ALLOWED);
+        }
+        if r.rat_restricted("NR") {
+            return Some(gmm_cause::NO_SUITABLE_CELLS_IN_TRACKING_AREA);
+        }
+        let tac = self.tai.as_ref()?.tai.1;
+        r.forbidden_in(tac).then_some(gmm_cause::TRACKING_AREA_NOT_ALLOWED)
+    }
+
+    /// Whether the UE is in a non-allowed area, or outside its allowed
+    /// area (TS 23.501 §5.3.4.1.1): it may only register and answer paging.
+    fn service_restricted(&self) -> bool {
+        match (self.restrictions(), &self.tai) {
+            (Some(r), Some(l)) => !r.allowed_in(l.tai.1),
+            _ => false,
+        }
     }
 
     /// The UE's registration area, as TACs in the GUAMI's PLMN: the
@@ -1650,7 +1708,12 @@ impl Ue {
     }
 
     async fn send_nas(&mut self, nas: Vec<u8>) -> Step<()> {
-        let pdu = ngap::downlink_nas_transport(self.amf_ue_ngap_id, self.ran_ue_ngap_id, nas);
+        // New restrictions, or none any more.
+        let restrictions = std::mem::take(&mut self.restrictions_due).then(|| {
+            let r = self.restrictions().cloned().unwrap_or_default();
+            ngap::mobility_restriction_list(&self.amf.config.guami.plmn(), &r)
+        });
+        let pdu = ngap::downlink_nas_transport_with(self.amf_ue_ngap_id, self.ran_ue_ngap_id, nas, restrictions);
         self.send_ngap(&pdu).await
     }
 

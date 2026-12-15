@@ -64,6 +64,9 @@ pub mod iei {
     /// REGISTRATION ACCEPT.
     pub const DRX_PARAMETERS: u8 = 0x51;
     pub const MICO_INDICATION: u8 = 0xb0;
+    /// Service area list (TS 24.501 §9.11.3.49), in REGISTRATION ACCEPT and
+    /// CONFIGURATION UPDATE COMMAND.
+    pub const SERVICE_AREA_LIST: u8 = 0x27;
     // Configuration update command
     pub const CONFIGURATION_UPDATE_INDICATION: u8 = 0xd0;
     // Authentication
