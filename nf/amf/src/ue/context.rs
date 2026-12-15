@@ -296,6 +296,7 @@ impl Ue {
                 "defaultSlices": s.default_slices.iter().map(snssai_json).collect::<Vec<_>>(),
                 "otherSlices": s.other_slices.iter().map(snssai_json).collect::<Vec<_>>(),
                 "defaultDnns": s.default_dnns.iter().map(|(n, d)| json!([snssai_json(n), d])).collect::<Vec<_>>(),
+                "lboDnns": s.lbo_dnns.iter().map(|(n, d)| json!([snssai_json(n), d])).collect::<Vec<_>>(),
             });
         }
         if let Some(smsf) = &self.smsf {
@@ -404,16 +405,19 @@ impl Ue {
                 );
             }
         }
+        let pairs = |v: &Value| -> Vec<(SNssai, String)> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| Some((snssai(&p[0])?, p[1].as_str()?.to_string())))
+                .collect()
+        };
         let subscription = a.get("subscription").map(|s| Subscription {
             default_slices: snssais(&s["defaultSlices"]),
             other_slices: snssais(&s["otherSlices"]),
             ue_ambr: ambr(&c["subUeAmbr"]),
-            default_dnns: s["defaultDnns"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| Some((snssai(&p[0])?, p[1].as_str()?.to_string())))
-                .collect(),
+            default_dnns: pairs(&s["defaultDnns"]),
+            lbo_dnns: pairs(&s["lboDnns"]),
             msisdn: c["gpsiList"][0].as_str().map(str::to_string),
         });
         let am_policy = c["pcfAmPolicyUri"].as_str().map(|uri| AmPolicy {

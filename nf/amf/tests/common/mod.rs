@@ -430,6 +430,34 @@ impl Core {
         .await
     }
 
+    /// Also an SMF, with the AMF treating its own subscribers' sessions as
+    /// home-routed (ADR 0019), with the H-SMF at `h_smf_api`: that SMF is
+    /// then the V-SMF.
+    pub async fn start_with_home_smf(h_smf_api: String) -> Self {
+        let amf: AmfTweak = Box::new(move |c: &mut Config| {
+            c.smf.home.push(corus_amf::config::HomeSmfConfig {
+                mcc: "001".into(),
+                mnc: "01".into(),
+                api_root: h_smf_api,
+                nf_instance_id: Some(uuid::Uuid::new_v4().to_string()),
+            });
+        });
+        Core::start_full_with(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(amf),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn start_full_with(
         sqn: &str,

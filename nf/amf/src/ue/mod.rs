@@ -812,6 +812,7 @@ impl Ue {
                     other_slices: Vec::new(),
                     ue_ambr: None,
                     default_dnns: Vec::new(),
+                    lbo_dnns: Vec::new(),
                     msisdn: None,
                 });
             }

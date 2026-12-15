@@ -14,6 +14,9 @@ pub struct Subscription {
     pub ue_ambr: Option<(u64, u64)>,
     /// The default DNN of each slice.
     pub default_dnns: Vec<(SNssai, String)>,
+    /// The DNNs of each slice allowed local breakout when roaming
+    /// (`lboRoamingAllowed`); the others are home-routed.
+    pub lbo_dnns: Vec<(SNssai, String)>,
     /// The UE's MSISDN, as a GPSI (`msisdn-…`), if it has one.
     pub msisdn: Option<String>,
 }
@@ -61,6 +64,18 @@ impl Subscription {
                 Some((snssai_key(key)?, default["dnn"].as_str()?.to_string()))
             })
             .collect();
+        let lbo_dnns = smf_selection
+            .and_then(|s| s["subscribedSnssaiInfos"].as_object())
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, info)| Some((snssai_key(key)?, info["dnnInfos"].as_array()?)))
+            .flat_map(|(slice, infos)| {
+                infos
+                    .iter()
+                    .filter(|d| d["lboRoamingAllowed"] == true)
+                    .filter_map(move |d| Some((slice, d["dnn"].as_str()?.to_string())))
+            })
+            .collect();
         let msisdn = am["gpsis"]
             .as_array()
             .into_iter()
@@ -73,6 +88,7 @@ impl Subscription {
             other_slices: list("singleNssais"),
             ue_ambr,
             default_dnns,
+            lbo_dnns,
             msisdn,
         }
     }
@@ -106,6 +122,11 @@ impl Subscription {
             .find(|(s, _)| s == slice)
             .map(|(_, d)| d.as_str())
     }
+
+    /// Whether `dnn` in `slice` may break out locally when roaming.
+    pub fn local_breakout(&self, slice: &SNssai, dnn: &str) -> bool {
+        self.lbo_dnns.iter().any(|(s, d)| s == slice && d == dnn)
+    }
 }
 
 #[cfg(test)]
@@ -121,11 +142,16 @@ mod tests {
             "subscribedUeAmbr": { "uplink": "100 Mbps", "downlink": "1 Gbps" },
         });
         let selection = json!({ "subscribedSnssaiInfos": {
-            "01": { "dnnInfos": [{ "dnn": "ims" }, { "dnn": "internet", "defaultDnnIndicator": true }] },
+            "01": { "dnnInfos": [
+                { "dnn": "ims", "lboRoamingAllowed": true },
+                { "dnn": "internet", "defaultDnnIndicator": true },
+            ] },
         } });
         let s = Subscription::from_json(&am, Some(&selection));
         assert_eq!(s.ue_ambr, Some((100_000_000, 1_000_000_000)));
         assert_eq!(s.default_dnn(&SNssai::new(1, None)), Some("internet"));
+        assert!(s.local_breakout(&SNssai::new(1, None), "ims"));
+        assert!(!s.local_breakout(&SNssai::new(1, None), "internet"));
 
         let one = SNssai::new(1, None);
         let two = SNssai::new(2, Some([0, 0, 1]));

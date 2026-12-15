@@ -142,6 +142,22 @@ impl Ue {
         if let Some(pei) = &self.pei {
             data["pei"] = json!(pei);
         }
+        // A home-routed session (TS 23.502 §4.3.2.2.2; ADR 0019): the
+        // UE's home PLMN has an H-SMF, and its subscription does not allow
+        // the DNN local breakout.
+        if let Some(home) = amf.config.smf.home_smf(&supi).filter(|_| !emergency)
+            && let Some(dnn) = &dnn
+            && !self
+                .subscription
+                .as_ref()
+                .is_some_and(|s| s.local_breakout(&s_nssai, dnn))
+        {
+            data["hSmfUri"] = json!(format!("{}/nsmf-pdusession/v1", home.api_root.trim_end_matches('/')));
+            if let Some(id) = &home.nf_instance_id {
+                data["hSmfId"] = json!(id);
+            }
+            data["hplmnSnssai"] = snssai_json(&s_nssai);
+        }
         // Where the UE is, as the SMF selects a UPF by it (TS 29.502).
         if let Some(location) = &self.tai {
             data["ueLocation"] = crate::events::user_location(location);

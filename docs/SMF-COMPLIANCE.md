@@ -290,7 +290,7 @@ Items that need the UPF too name the item in
   for an I-SMF or V-SMF change (F11, F7); `send-mo-data` is control plane
   CIoT data (NAS to the SMF, then the NEF or UPF), which the core does not
   have.
-- [ ] **F7** Home-routed roaming: the `pdu-sessions` resource (H-SMF and
+- [x] **F7** Home-routed roaming: the `pdu-sessions` resource (H-SMF and
   V-SMF). Design in ADR 0019. Built in steps:
   - [x] H-SMF: create and release (`nf/smf/src/home.rs`): `POST
     /pdu-sessions` through the same checks and setup as `sm-contexts`,
@@ -319,7 +319,17 @@ Items that need the UPF too name the item in
     User plane deactivation and activation and path switches stay on the
     V-UPF. Not yet: a V-UPF change, flows the access network failed
     reported to the H-SMF, `ueLocation` to the H-SMF.
-  - [ ] The AMF's `hSmfUri`, and an end-to-end test.
+  - [x] The AMF's `hSmfUri` (`nf/amf/src/ue/sessions.rs`): H-SMFs are
+    configured per home PLMN (`smf.home`, standing in for discovery
+    through the home NRF and the SEPP); a UE whose IMSI is of such a PLMN
+    gets home-routed sessions, except emergency ones and DNNs its SMF
+    selection data marks `lboRoamingAllowed`. `nf/amf/tests/roaming.rs`
+    runs the AMF, a corus V-SMF and a corus H-SMF, each with a simulated
+    UPF: set up with N9 both ways, a UE-requested release, and a release
+    on deregistration.
+- [ ] **F7b** The rest of home-routed roaming's mobility (ADR 0019): a
+  V-UPF change telling the H-SMF the new `vcnTunnelInfo`; flows the
+  access network failed reported to the H-SMF; `ueLocation` to the H-SMF.
 - [x] **F8** Nsmf_EventExposure (TS 29.508), for the NEF and NWDAF:
   subscriptions created, read, replaced and deleted, for a UE (SUPI or
   GPSI) or any UE, narrowed by PDU session ID, DNN and S-NSSAI; the

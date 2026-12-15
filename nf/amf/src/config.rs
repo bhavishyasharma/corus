@@ -243,6 +243,35 @@ pub struct NssfConfig {
 pub struct SmfConfig {
     /// A fixed SMF apiRoot. If unset, an SMF is discovered through the NRF.
     pub api_root: Option<String>,
+    /// Home SMFs, per home PLMN, for home-routed sessions (ADR 0019): a
+    /// UE of one of these PLMNs has its sessions anchored at that PLMN's
+    /// SMF, except for DNNs its subscription allows local breakout for.
+    /// This stands in for discovery through the home network's NRF.
+    pub home: Vec<HomeSmfConfig>,
+}
+
+/// An H-SMF for the UEs of one home PLMN.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct HomeSmfConfig {
+    pub mcc: String,
+    pub mnc: String,
+    /// The H-SMF's apiRoot.
+    pub api_root: String,
+    /// The H-SMF's NF Instance ID, sent as `hSmfId`.
+    #[serde(default)]
+    pub nf_instance_id: Option<String>,
+}
+
+impl SmfConfig {
+    /// The H-SMF for `supi`'s home PLMN, if it has one: the configured PLMN
+    /// whose MCC and MNC begin its IMSI.
+    pub fn home_smf(&self, supi: &str) -> Option<&HomeSmfConfig> {
+        let imsi = supi.strip_prefix("imsi-")?;
+        self.home
+            .iter()
+            .find(|h| imsi.strip_prefix(&h.mcc).is_some_and(|rest| rest.starts_with(&h.mnc)))
+    }
 }
 
 /// NAS security algorithms the AMF may select, most preferred first
@@ -318,5 +347,29 @@ impl Config {
         }
         crate::ue::security::algorithms(&self.security)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_smf_by_imsi() {
+        let home = |mcc: &str, mnc: &str| HomeSmfConfig {
+            mcc: mcc.into(),
+            mnc: mnc.into(),
+            api_root: format!("http://smf.{mcc}{mnc}"),
+            nf_instance_id: None,
+        };
+        let smf = SmfConfig {
+            api_root: None,
+            home: vec![home("001", "01"), home("310", "410")],
+        };
+        let of = |supi| smf.home_smf(supi).map(|h| h.api_root.as_str());
+        assert_eq!(of("imsi-001010000000001"), Some("http://smf.00101"));
+        assert_eq!(of("imsi-310410123456789"), Some("http://smf.310410"));
+        assert_eq!(of("imsi-310260123456789"), None);
+        assert_eq!(of("nai-someone@example.com"), None);
     }
 }

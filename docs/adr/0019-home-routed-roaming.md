@@ -273,6 +273,27 @@ Each lands with its tests and passes CI before the next:
   - telling the H-SMF about flows the access network failed;
   - `ueLocation` updates.
 
+## Step 4 as built
+
+- The AMF's `smf.home` lists H-SMFs by home PLMN (MCC, MNC, apiRoot,
+  optional NF Instance ID). A SUPI whose IMSI starts with a listed PLMN
+  has that H-SMF.
+- `CreateSMContext` then carries `hSmfUri` (the apiRoot with
+  `/nsmf-pdusession/v1`), `hSmfId` if configured, and `hplmnSnssai` (the
+  requested S-NSSAI; there is no mapping yet). Emergency sessions and
+  DNNs with `lboRoamingAllowed` in the SMF selection data stay local.
+- The AMF keeps the subscription's LBO DNNs with the rest of the UE
+  context, so a context read back from the UDSF decides the same way.
+- `nf/amf/tests/roaming.rs` runs the AMF, its SMF as the V-SMF and a
+  second SMF as the H-SMF, each with a simulated UPF. The H-SMF reads the
+  same UDM and is not registered at the NRF, so the AMF finds only the
+  V-SMF. The tests check the accept from the H-SMF's pool, the gNB's
+  uplink to the V-UPF's N3, N9 in both directions, the gNB's tunnel at
+  the V-UPF only, a UE-requested release relayed through both SMFs, and
+  a release on deregistration.
+- The rest of the mobility gaps from step 3 are F7b in the compliance
+  list.
+
 ## Not done
 
 - **The SEPP and N32:** the SMFs talk directly, or through the SCP.
