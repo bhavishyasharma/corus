@@ -372,6 +372,8 @@ impl Ue {
         let session = self.sessions.get(&psi)?.clone();
         let url = format!("{}/modify", session.context);
         let mut data = json!({ "upCnxState": "ACTIVATING" });
+        // Where the UE is now (TS 23.502 §4.2.3.2 step 4).
+        self.add_location(&mut data);
         if let Some(presence) = self.ladn_presence(session.dnn.as_deref()) {
             data["presenceInLadn"] = json!(presence);
         }

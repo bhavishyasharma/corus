@@ -108,6 +108,43 @@ impl Ue {
         }
     }
 
+    /// The UE's location and time zone, as an SmContextCreateData or
+    /// SmContextUpdateData carries them (`ueLocation`, `ueTimeZone`, TS
+    /// 29.502 §6.1.6.2).
+    pub(super) fn add_location(&self, data: &mut Value) {
+        if let Some(location) = &self.tai {
+            data["ueLocation"] = crate::events::user_location(location);
+        }
+        if let Some(zone) = &self.amf.config.time_zone {
+            data["ueTimeZone"] = json!(zone);
+        }
+    }
+
+    /// Tell the SMF of each session but `skip` where the UE is now
+    /// (Nsmf_PDUSession_UpdateSMContext with `ueLocation`, TS 29.502
+    /// §5.2.2.3.1), as after a mobility registration update.
+    pub(super) async fn report_location(&mut self, skip: &[u8]) {
+        let mut data = json!({});
+        self.add_location(&mut data);
+        if data.as_object().is_none_or(|o| o.is_empty()) {
+            return;
+        }
+        for (psi, session) in self.sessions.clone() {
+            if skip.contains(&psi) {
+                continue;
+            }
+            let url = format!("{}/modify", session.context);
+            if let Err(e) = self
+                .amf
+                .client
+                .send_multipart::<_, Value>(Method::POST, &url, &data, &[])
+                .await
+            {
+                tracing::warn!(supi = ?self.supi, psi, error = %e, "reporting the UE's location failed");
+            }
+        }
+    }
+
     /// Release the SM context of a session whose ID the UE uses again for a
     /// new one (ReleaseSMContext, cause `REL_DUE_TO_DUPLICATE_SESSION_ID`,
     /// TS 29.502 §5.2.2.4). A failure is logged: the new session goes ahead.
@@ -252,9 +289,7 @@ impl Ue {
             data["hplmnSnssai"] = snssai_json(&s_nssai);
         }
         // Where the UE is, as the SMF selects a UPF by it (TS 29.502).
-        if let Some(location) = &self.tai {
-            data["ueLocation"] = crate::events::user_location(location);
-        }
+        self.add_location(&mut data);
         // Whether the UE is in an LADN's service area (TS 23.502
         // §4.3.2.2.1 step 3).
         if let Some(presence) = self.ladn_presence(dnn.as_deref()) {

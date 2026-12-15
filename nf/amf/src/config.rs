@@ -54,6 +54,10 @@ pub struct Config {
     /// network feature support, TS 24.501 §9.11.3.5): set only where the
     /// IMS is reachable from the UE's sessions. Default off.
     pub ims_voice_over_ps: bool,
+    /// The local time zone of the area this AMF serves, as a TS 29.571
+    /// `TimeZone` (`+05:30`, or `-08:00+1` with an hour of daylight saving
+    /// time): the SMFs hear it as the UE's (`ueTimeZone`, TS 29.502).
+    pub time_zone: Option<String>,
 }
 
 impl Default for Config {
@@ -82,6 +86,7 @@ impl Default for Config {
             timers: TimerConfig::default(),
             paging_priority_arp: 0,
             ims_voice_over_ps: false,
+            time_zone: None,
         }
     }
 }
@@ -371,13 +376,44 @@ impl Config {
             s.s_nssai()?;
         }
         crate::ue::security::algorithms(&self.security)?;
+        if let Some(zone) = &self.time_zone {
+            anyhow::ensure!(
+                valid_time_zone(zone),
+                "time zone {zone:?}: expected an offset such as +05:30, with +1 or +2 for daylight saving time"
+            );
+        }
         Ok(())
     }
+}
+
+/// A TS 29.571 `TimeZone`: `±hh:mm`, then `+1` or `+2` for daylight saving
+/// time.
+fn valid_time_zone(zone: &str) -> bool {
+    let (offset, dst) = zone.split_at(zone.len().min(6));
+    let b = offset.as_bytes();
+    b.len() == 6
+        && matches!(b[0], b'+' | b'-')
+        && b[1..3].iter().all(u8::is_ascii_digit)
+        && b[3] == b':'
+        && b[4..6].iter().all(u8::is_ascii_digit)
+        && offset[1..3].parse::<u8>().is_ok_and(|h| h <= 14)
+        && offset[4..6].parse::<u8>().is_ok_and(|m| m < 60)
+        && matches!(dst, "" | "+1" | "+2")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_zones() {
+        for good in ["+05:30", "-08:00+1", "+00:00", "+14:00+2"] {
+            assert!(valid_time_zone(good), "{good}");
+        }
+        for bad in ["05:30", "+5:30", "+05:60", "+15:00", "-08:00+3", "+05:30 ", "UTC"] {
+            assert!(!valid_time_zone(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn home_smf_by_imsi() {

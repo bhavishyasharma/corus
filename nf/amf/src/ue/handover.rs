@@ -104,6 +104,9 @@ impl Ue {
             if let Some(location) = &request.tai {
                 data["ueLocation"] = crate::events::user_location(location);
             }
+            if let Some(zone) = &self.amf.config.time_zone {
+                data["ueTimeZone"] = json!(zone);
+            }
             match self.session_n2(psi, data, "PATH_SWITCH_REQ", transfer).await {
                 Some((_, Some(ack))) => switched.push((psi, ack)),
                 _ => failed.push(psi),

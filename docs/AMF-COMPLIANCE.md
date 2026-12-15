@@ -276,10 +276,16 @@ log, so the gNB waits for an answer that never comes.
   Done: the default S-NSSAI is the first default subscribed one in the
   Allowed NSSAI; the checks skip emergency requests, and the DNN check
   applies only when the UDM gave SMF selection data.
-- [ ] **S5** The UE's location to the SMF on change (TS 29.502 §5.2.2.3):
+- [x] **S5** The UE's location to the SMF on change (TS 29.502 §5.2.2.3):
   `ueLocation` (and `ueTimeZone`) in UpdateSMContext for a service
   request and a mobility registration update, not only at creation and
   in handover. (SMF side: SMF F9 LADN and policy triggers use it.)
+  Done: `ueLocation` and `ueTimeZone` (the new `time-zone` setting) at
+  creation, with each user-plane activation, in path switch, and, after
+  a mobility registration update, a location-only update for each session
+  not activated. Gap: no report on a cell change within a tracking area
+  in CM-CONNECTED (Location Reporting Control is not used), and the SMF
+  does not yet act on `ueLocation` outside handover and visited sessions.
 - [ ] **S6** LADN Information (TS 24.501 §5.5.1.2.4, TS 23.501 §5.6.5):
   in the REGISTRATION ACCEPT (and through M2 on a change) for the LADN
   DNNs the UE asked for or is subscribed to. (SMF side: SMF F9, which

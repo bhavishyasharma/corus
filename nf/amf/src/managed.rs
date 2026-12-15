@@ -33,6 +33,8 @@ pub struct VsData {
     pub paging_priority_arp: u8,
     /// IMS voice over PS supported ([`Config`]).
     pub ims_voice_over_ps: bool,
+    /// The local time zone ([`Config`]).
+    pub time_zone: Option<String>,
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
     pub ausf: AusfConfig,
@@ -55,6 +57,7 @@ impl Default for VsData {
             timers: c.timers,
             paging_priority_arp: c.paging_priority_arp,
             ims_voice_over_ps: c.ims_voice_over_ps,
+            time_zone: c.time_zone,
             scp: None,
             ausf: c.ausf,
             smf: c.smf,
@@ -174,6 +177,7 @@ impl Function for Amf {
             timers: vs.timers,
             paging_priority_arp: vs.paging_priority_arp,
             ims_voice_over_ps: vs.ims_voice_over_ps,
+            time_zone: vs.time_zone,
         };
         config.validate().map_err(|e| MnsError::validation(e.to_string()))?;
         Ok(config)

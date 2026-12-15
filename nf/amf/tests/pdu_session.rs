@@ -6456,3 +6456,111 @@ async fn dispersion_reported_each_period() {
     assert_eq!(report["transacInfos"][0]["transaction"], 1);
     assert!(report["transacInfos"][0]["snssai"]["sst"].is_number());
 }
+
+/// An SMF that creates each SM context and records the AMF's requests to
+/// it: the create and each update, as their JSON.
+async fn recording_smf() -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    use axum::response::IntoResponse;
+    use corus_sbi::multipart::Multipart;
+    use http::{StatusCode, header};
+    use std::sync::{Arc, Mutex};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (l, root) = listener().await;
+    let (created, modified) = (seen.clone(), seen.clone());
+    let context = format!("{root}/nsmf-pdusession/v1/sm-contexts/1");
+    let app = axum::Router::new()
+        .route(
+            "/nsmf-pdusession/v1/sm-contexts",
+            axum::routing::post(move |Multipart { json, .. }: Multipart<serde_json::Value>| {
+                created.lock().unwrap().push(json);
+                let context = context.clone();
+                async move { (StatusCode::CREATED, [(header::LOCATION, context)]).into_response() }
+            }),
+        )
+        .route(
+            "/nsmf-pdusession/v1/sm-contexts/{id}/modify",
+            axum::routing::post(move |Multipart { json, .. }: Multipart<serde_json::Value>| {
+                modified.lock().unwrap().push(json);
+                async { StatusCode::NO_CONTENT }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(l, app).await });
+    (root, seen)
+}
+
+/// The SMF hears where the UE is (`ueLocation`) and its time zone
+/// (`ueTimeZone`, TS 29.502 §6.1.6.2) at creation, with each activation of
+/// the user plane (TS 23.502 §4.2.3.2), and after a mobility registration
+/// update for a session it does not activate.
+#[tokio::test]
+async fn the_smf_hears_the_ues_location() {
+    let (smf, seen) = recording_smf().await;
+    let core = Core::start_with_amf_tweak(Box::new(move |c| {
+        c.smf.api_root = Some(smf);
+        c.time_zone = Some("+05:30".into());
+    }))
+    .await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    let located =
+        |v: &serde_json::Value| v["ueLocation"]["nrLocation"]["tai"]["tac"] == "000001" && v["ueTimeZone"] == "+05:30";
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    until("the SM context created", || seen.lock().unwrap().len() == 1).await;
+    assert!(located(&seen.lock().unwrap()[0]), "{:?}", seen.lock().unwrap()[0]);
+
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    until("the user plane deactivated", || seen.lock().unwrap().len() == 2).await;
+
+    // A mobility registration update, nothing to send: the location alone.
+    let nas = registration_update(&mut ue, &guti, MOBILITY, false, &SESSION_1, None);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let dl = gnb.downlink().await;
+    let accept = ue.read(&dl.nas);
+    assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
+    until("the location reported", || seen.lock().unwrap().len() == 3).await;
+    let update = seen.lock().unwrap()[2].clone();
+    assert!(located(&update), "{update:?}");
+    assert!(update.get("upCnxState").is_none(), "{update:?}");
+    send_protected(
+        &gnb,
+        &mut ue,
+        dl.amf_ue_ngap_id,
+        RAN_ID + 1,
+        GmmBody::RegistrationComplete,
+    )
+    .await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(dl.amf_ue_ngap_id, RAN_ID + 1).await;
+
+    // A service request with uplink data: the activation says where.
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    let s_tmsi = STmsi {
+        amf_set_id: guti.amf_set_id,
+        amf_pointer: guti.amf_pointer,
+        tmsi: guti.tmsi,
+    };
+    gnb.initial_ue_message(RAN_ID + 2, service_request(&mut ue, s_tmsi, 1))
+        .await;
+    until("the user plane activating", || {
+        seen.lock().unwrap().iter().any(|v| v["upCnxState"] == "ACTIVATING")
+    })
+    .await;
+    let activation = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|v| v["upCnxState"] == "ACTIVATING")
+        .cloned()
+        .unwrap();
+    assert!(located(&activation), "{activation:?}");
+}

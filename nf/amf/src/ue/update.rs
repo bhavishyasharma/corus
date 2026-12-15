@@ -130,7 +130,12 @@ impl Ue {
         wanted.sort_unstable();
         wanted.dedup();
         wanted.retain(|p| self.sessions.contains_key(p));
-        let (setup, failed) = self.activate_sessions(wanted).await;
+        let (setup, failed) = self.activate_sessions(wanted.clone()).await;
+        // A new tracking area: the other sessions' SMFs hear where the UE
+        // is (TS 23.502 §4.2.2.2.2, TS 29.502 §5.2.2.3.1).
+        if registration_type.kind == RegistrationType::MOBILITY_UPDATING {
+            self.report_location(&wanted).await;
+        }
 
         // A new 5G-GUTI with each update (TS 33.501 §6.12.3).
         let guti = self.reallocate_guti().await;
