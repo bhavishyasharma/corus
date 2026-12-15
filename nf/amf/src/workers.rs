@@ -149,6 +149,14 @@ impl Amf {
             .is_some_and(|w| slot != w.peers.slot() && w.members.borrow().contains_key(&slot))
     }
 
+    /// The other live workers' slots.
+    pub(crate) fn other_slots(&self) -> Vec<u16> {
+        self.workers.get().map_or_else(Vec::new, |w| {
+            let me = w.peers.slot();
+            w.members.borrow().keys().copied().filter(|s| *s != me).collect()
+        })
+    }
+
     fn member(&self, slot: u16) -> Option<Member> {
         let w = self.workers.get()?;
         let info = w.members.borrow().get(&slot).cloned()?;

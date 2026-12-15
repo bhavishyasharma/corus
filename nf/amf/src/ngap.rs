@@ -116,6 +116,28 @@ pub fn ng_setup_response(config: &Config, slices: &[SNssai]) -> NGAP_PDU {
     )
 }
 
+/// NG RESET ACKNOWLEDGE (TS 38.413 §9.2.6.12): for a reset of part of the
+/// NG interface, the UE-associated logical NG-connections it named, in the
+/// same order (§8.7.4.2.2).
+pub fn ng_reset_acknowledge(reset: Option<UE_associatedLogicalNG_connectionList>) -> NGAP_PDU {
+    use NGResetAcknowledgeProtocolIEs_EntryValue as V;
+    let ies = NGResetAcknowledgeProtocolIEs(
+        reset
+            .into_iter()
+            .map(|list| NGResetAcknowledgeProtocolIEs_Entry {
+                id: ProtocolIE_ID(ID_UE_ASSOCIATED_LOGICAL_NG_CONNECTION_LIST),
+                criticality: Criticality(Criticality::IGNORE),
+                value: V::Id_UE_associatedLogicalNG_connectionList(list),
+            })
+            .collect(),
+    );
+    successful(
+        ID_NG_RESET,
+        Criticality::REJECT,
+        SuccessfulOutcomeValue::Id_NGReset(NGResetAcknowledge { protocol_i_es: ies }),
+    )
+}
+
 /// NG SETUP FAILURE (TS 38.413 §9.2.6.3).
 pub fn ng_setup_failure(cause: Cause) -> NGAP_PDU {
     use NGSetupFailureProtocolIEs_EntryValue as V;

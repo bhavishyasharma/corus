@@ -1,7 +1,8 @@
-//! One task per N2 association: NG Setup (TS 38.413 §8.7.1), and routing
-//! UE-associated messages to UE tasks by AMF UE NGAP ID.
+//! One task per N2 association: NG Setup (TS 38.413 §8.7.1), NG Reset
+//! (§8.7.4), and routing UE-associated messages to UE tasks by AMF UE NGAP
+//! ID.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -16,7 +17,9 @@ use crate::{Amf, Association, N2Out, workers};
 pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
     let peer = association.peer.clone();
     let mut set_up = false;
-    let mut ues: Vec<u64> = Vec::new();
+    // The UE-associated connections made on this association: AMF UE NGAP
+    // ID to RAN UE NGAP ID.
+    let mut ues: HashMap<u64, u32> = HashMap::new();
     // PDUs other workers forward from this gNB ([`crate::workers`]).
     let (inject, mut injected) = mpsc::channel::<Vec<u8>>(64);
     let mut members = amf.members();
@@ -89,8 +92,8 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     send(&association.tx, N2Out::non_ue(&pdu)).await;
                 }
                 InitiatingMessageValue::Id_InitialUEMessage(message) => {
-                    if let Some(id) = initial_ue_message(&amf, &link, message).await {
-                        ues.push(id);
+                    if let Some((id, ran)) = initial_ue_message(&amf, &link, message).await {
+                        ues.insert(id, ran);
                     }
                 }
                 InitiatingMessageValue::Id_UplinkNASTransport(message) => {
@@ -103,8 +106,8 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     }
                 }
                 InitiatingMessageValue::Id_PathSwitchRequest(message) => {
-                    if let Some(id) = path_switch_request(&amf, &link, message).await {
-                        ues.push(id);
+                    if let Some((id, ran)) = path_switch_request(&amf, &link, message).await {
+                        ues.insert(id, ran);
                     }
                 }
                 InitiatingMessageValue::Id_HandoverPreparation(message) => {
@@ -210,6 +213,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &link, id.0, UeEvent::RanStatus(container.clone())).await;
                     }
                 }
+                InitiatingMessageValue::Id_NGReset(reset) => ng_reset(&amf, &link, &mut ues, reset).await,
                 InitiatingMessageValue::Id_UEContextReleaseRequest(message) => {
                     use UEContextReleaseRequestProtocolIEs_EntryValue as Ie;
                     if let Some(id) = find_ie!(message.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
@@ -381,7 +385,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                                 .unwrap_or_default(),
                         };
                         // The UE's connection at this (target) gNB.
-                        ues.push(id.0);
+                        ues.insert(id.0, ran.0);
                         route(&amf, &link, id.0, UeEvent::HandoverRequestAcknowledge(admitted)).await;
                     }
                 }
@@ -434,7 +438,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
 
     tracing::info!(%peer, "N2 association down");
     amf.remove_gnb(&peer);
-    for id in ues {
+    for id in ues.into_keys() {
         if let Some(ue) = amf.ue(id) {
             let _ = ue.send(UeEvent::N2Lost(association.tx.clone())).await;
         }
@@ -533,8 +537,8 @@ fn returning(amf: &Amf, nas: &[u8], s_tmsi: Option<&FiveG_S_TMSI>) -> Option<Ret
 /// Start a UE task for an INITIAL UE MESSAGE, or hand a SERVICE REQUEST,
 /// registration update or deregistration to the task of the UE it comes
 /// from: this worker's, or one restored from the UE's context in the UDSF.
-/// Returns the AMF UE NGAP ID.
-async fn initial_ue_message(amf: &Arc<Amf>, link: &Link<'_>, message: InitialUEMessage) -> Option<u64> {
+/// Returns the AMF UE NGAP ID and the RAN UE NGAP ID.
+async fn initial_ue_message(amf: &Arc<Amf>, link: &Link<'_>, message: InitialUEMessage) -> Option<(u64, u32)> {
     use InitialUEMessageProtocolIEs_EntryValue as Ie;
     let association = link.association;
     let ies = &message.protocol_i_es;
@@ -580,7 +584,7 @@ async fn initial_ue_message(amf: &Arc<Amf>, link: &Link<'_>, message: InitialUEM
             amf.remove_ue(id);
             return None;
         }
-        return Some(id);
+        return Some((id, ran_ue_ngap_id));
     }
     let (events_tx, events_rx) = mpsc::channel(16);
     let id = amf.add_ue(events_tx.clone());
@@ -594,7 +598,7 @@ async fn initial_ue_message(amf: &Arc<Amf>, link: &Link<'_>, message: InitialUEM
         tai,
     );
     tokio::spawn(ue.run(nas));
-    Some(id)
+    Some((id, ran_ue_ngap_id))
 }
 
 /// The TAI and cell of an NR user location.
@@ -619,7 +623,7 @@ fn uli_location(uli: &UserLocationInformation) -> Option<crate::ue::Location> {
 /// Hand a PATH SWITCH REQUEST to the UE it names (by its AMF UE NGAP ID at
 /// the source), which takes this association as its own. A UE this AMF does
 /// not know gets PATH SWITCH REQUEST FAILURE. Returns the AMF UE NGAP ID.
-async fn path_switch_request(amf: &Arc<Amf>, link: &Link<'_>, message: PathSwitchRequest) -> Option<u64> {
+async fn path_switch_request(amf: &Arc<Amf>, link: &Link<'_>, message: PathSwitchRequest) -> Option<(u64, u32)> {
     use PathSwitchRequestProtocolIEs_EntryValue as Ie;
     let association = link.association;
     let ies = &message.protocol_i_es;
@@ -662,7 +666,71 @@ async fn path_switch_request(amf: &Arc<Amf>, link: &Link<'_>, message: PathSwitc
         failed,
     };
     ue.send(UeEvent::PathSwitch(request)).await.ok()?;
-    Some(id)
+    Some((id, ran_ue_ngap_id))
+}
+
+/// NG RESET from the gNB (TS 38.413 §8.7.4.2.2): the UE-associated logical
+/// NG-connections it names, or all of its, are gone. Each UE goes to
+/// CM-IDLE as when its connection is lost (its sessions' user plane
+/// deactivated), and the gNB gets NG RESET ACKNOWLEDGE, with the list it
+/// gave for a partial reset.
+///
+/// The gNB has an association with each of the AMF's workers, and resets
+/// the whole NG interface on one of them: the worker it comes to passes it
+/// to the others, which reset the connections they serve without
+/// answering.
+async fn ng_reset(amf: &Amf, link: &Link<'_>, ues: &mut HashMap<u64, u32>, reset: NGReset) {
+    use NGResetProtocolIEs_EntryValue as Ie;
+    let association = link.association;
+    let Some(kind) = find_ie!(reset.protocol_i_es, Ie::Id_ResetType) else {
+        tracing::warn!(peer = %association.peer, "NG RESET without a Reset Type");
+        if !link.forwarded {
+            let cause = Cause::Protocol(CauseProtocol(CauseProtocol::ABSTRACT_SYNTAX_ERROR_REJECT));
+            send(
+                &association.tx,
+                N2Out::non_ue(&ngap::error_indication(None, None, cause)),
+            )
+            .await;
+        }
+        return;
+    };
+    if !link.forwarded {
+        for slot in amf.other_slots() {
+            amf.forward_n2(slot, &association.peer, link.octets).await;
+        }
+    }
+    let (gone, partial): (Vec<u64>, _) = match kind {
+        ResetType::NG_Interface(_) => (ues.keys().copied().collect(), None),
+        ResetType::PartOfNG_Interface(list) => {
+            let gone = list
+                .0
+                .iter()
+                .filter_map(|item| match (&item.amf_ue_ngap_id, &item.ran_ue_ngap_id) {
+                    (Some(id), _) => Some(id.0),
+                    (None, Some(ran)) => ues.iter().find(|(_, r)| **r == ran.0).map(|(id, _)| *id),
+                    (None, None) => None,
+                })
+                .collect();
+            (gone, Some(list.clone()))
+        }
+        ResetType::Choice_Extensions(_) => (Vec::new(), None),
+    };
+    tracing::info!(
+        peer = %association.peer,
+        whole = partial.is_none(),
+        connections = gone.len(),
+        forwarded = link.forwarded,
+        "NG reset"
+    );
+    for id in gone {
+        ues.remove(&id);
+        if let Some(ue) = amf.ue(id) {
+            let _ = ue.send(UeEvent::N2Lost(association.tx.clone())).await;
+        }
+    }
+    if !link.forwarded {
+        send(&association.tx, N2Out::non_ue(&ngap::ng_reset_acknowledge(partial))).await;
+    }
 }
 
 /// SERVICE REJECT with #9 (UE identity cannot be derived by the network),

@@ -17,10 +17,14 @@ Today the AMF answers only the procedures its own tests drive. A real gNB
 also sends the ones below, and the unknown ones are dropped with a debug
 log, so the gNB waits for an answer that never comes.
 
-- [ ] **N1** NG Reset (§8.7.4), from the gNB: release the UE-associated
-  connections it names (or all of the gNB's), each UE to CM-IDLE as after
-  an AN release (its sessions' user plane deactivated at the SMF), and
-  answer NG RESET ACKNOWLEDGE with the list it gave.
+- [x] **N1** NG Reset (§8.7.4), from the gNB: release the UE-associated
+  connections it names (by AMF or RAN UE NGAP ID, or all of the gNB's),
+  each UE to CM-IDLE as after an AN release (its sessions' user plane
+  deactivated at the SMF), and answer NG RESET ACKNOWLEDGE with the list
+  it gave. The worker that gets it passes it to the AMF's other workers,
+  which reset their own connections with the gNB. (The AMF does not send
+  NG Reset itself: with its UE contexts in the UDSF, a restarted worker
+  does not lose them.)
 - [ ] **N2** RAN Configuration Update (§8.7.2): take the gNB's new
   Supported TA List (and name, Default Paging DRX) and answer RAN
   CONFIGURATION UPDATE ACKNOWLEDGE, or FAILURE (unknown PLMN) if it no
