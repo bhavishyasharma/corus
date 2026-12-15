@@ -1,0 +1,178 @@
+# AMF compliance work
+
+What the AMF (`nf/amf`) lacks or gets wrong against TS 23.502, TS 38.413
+(NGAP), TS 24.501 (5GMM), TS 33.501, TS 29.518 (Namf), TS 29.503 (UDM),
+TS 29.509 (AUSF) and TS 29.510 (NRF), from an audit on 2026-12-15 of the
+`smf-compliance` branch (which carries the AMF changes the SMF work needed).
+Items are in the order we intend to do them. Tick an item when it lands,
+with the commit.
+
+Items that need the SMF or the UPF too name the item in
+[SMF-COMPLIANCE.md](SMF-COMPLIANCE.md) or
+[UPF-COMPLIANCE.md](UPF-COMPLIANCE.md) (as "SMF U4", "UPF R6").
+
+## P1: NGAP with real gNBs (TS 38.413)
+
+Today the AMF answers only the procedures its own tests drive. A real gNB
+also sends the ones below, and the unknown ones are dropped with a debug
+log, so the gNB waits for an answer that never comes.
+
+- [ ] **N1** NG Reset (§8.7.4), from the gNB: release the UE-associated
+  connections it names (or all of the gNB's), each UE to CM-IDLE as after
+  an AN release (its sessions' user plane deactivated at the SMF), and
+  answer NG RESET ACKNOWLEDGE with the list it gave.
+- [ ] **N2** RAN Configuration Update (§8.7.2): take the gNB's new
+  Supported TA List (and name, Default Paging DRX) and answer RAN
+  CONFIGURATION UPDATE ACKNOWLEDGE, or FAILURE (unknown PLMN) if it no
+  longer serves any of the AMF's TAs, as NG Setup does.
+- [ ] **N3** Unknown, unhandled and erroneous procedures (§10.3, §10.4):
+  an initiating message the AMF does not implement gets ERROR INDICATION
+  (cause "message not compatible with receiver state" or "abstract syntax
+  error (reject)") when its criticality is reject or ignore-and-notify,
+  and is ignored only when it is ignore. An ERROR INDICATION from the gNB
+  is taken: logged, and for a UE-associated one naming an unknown UE, the
+  AMF releases its side.
+- [ ] **N4** UE Radio Capability Info Indication (§8.14.1): keep the UE's
+  radio capability (and its capability for paging) in the UE context and
+  the UDSF Record; send it in INITIAL CONTEXT SETUP REQUEST and HANDOVER
+  REQUEST, and the paging one in PAGING; drop it when the UE registers
+  afresh (TS 23.502 §5.4.4.1).
+- [ ] **N5** NAS Non Delivery Indication (§8.6.3, TS 23.502 §4.2.3.3): a
+  NAS message the gNB could not deliver (as during a handover) is sent
+  again once the UE is reachable; for an N1 SM message, the SMF is told
+  the N1N2 transfer failed (`n1n2FailureTxfNotifURI`). (SMF side: SMF
+  C8, which relies on what the AMF reports.)
+- [ ] **N6** Paging (TS 23.502 §4.2.3.3, §8.5.1): page only the gNBs that
+  serve a TA in the UE's registration area (its TAI list), with those
+  TAIs (not every TAC the AMF serves), the gNB's Default Paging DRX from
+  NG Setup and the UE's negotiated DRX (M5), and Paging Priority from the
+  ARP the SMF gives (`arp` in the N1N2 transfer).
+- [ ] **N7** NG Setup (§8.7.1): keep each gNB's Supported TA List, slices
+  per TA and Default Paging DRX (for N2, N6 and the NSSF); refuse with
+  Time to Wait when the AMF cannot take the gNB.
+
+## P2: 5GMM and NAS security (TS 24.501, TS 33.501)
+
+- [ ] **M1** 5G-GUTI reallocation (TS 33.501 §6.12.3, TS 24.501
+  §5.5.1.3.4): a new 5G-GUTI in the REGISTRATION ACCEPT of a mobility
+  registration update (and periodic), with REGISTRATION COMPLETE awaited
+  under T3550; after a SERVICE REQUEST in answer to paging, a new 5G-GUTI
+  by CONFIGURATION UPDATE COMMAND (M2). Today an update keeps the old one
+  for ever.
+- [ ] **M2** Generic UE configuration update (TS 24.501 §5.4.4):
+  CONFIGURATION UPDATE COMMAND with T3555 (acknowledgement requested when
+  it carries a 5G-GUTI, TAI list or Allowed NSSAI), and COMPLETE. The
+  means for M1, for a new Allowed NSSAI after a subscription change (M7),
+  network name and time zone (NITZ), and LADN Information (S6).
+- [ ] **M3** Network-initiated deregistration (TS 24.501 §5.5.2.3, TS
+  23.502 §4.2.2.3.3): DEREGISTRATION REQUEST (UE terminated) with T3522,
+  re-registration required or a 5GMM cause, and the UE's DEREGISTRATION
+  ACCEPT; for a UE in CM-IDLE, paged first or deregistered implicitly.
+  Driven by the UDM's deregistration notification (today acknowledged and
+  only logged in `callback.rs`): `SUBSCRIPTION_WITHDRAWN` (cause #3 or
+  re-registration), `INITIAL_REGISTRATION` / `REREGISTRATION_REQUIRED`
+  and the old AMF's side of an AMF change (local release, no signalling).
+- [ ] **M4** 5GMM STATUS and unprotected messages (TS 24.501 §7.4,
+  §4.4.4.3): an unknown or unimplemented message type gets #97, one not
+  compatible with the protocol state #98 (today both get #111). The
+  messages processed without integrity protection once a context exists
+  include REGISTRATION REQUEST, SERVICE REQUEST and DEREGISTRATION ACCEPT
+  as the spec lists them.
+- [ ] **M5** REGISTRATION ACCEPT contents (TS 24.501 §5.5.1.2.4,
+  §8.2.7): 5GS network feature support (IMS VoPS, emergency services,
+  without which UEs may not make IMS calls); the Configured NSSAI when the
+  Requested NSSAI is missing or not all allowed; T3502; Negotiated DRX
+  parameters from the UE's requested DRX; MICO (refused, or honoured with
+  the UE then not paged); the Service Area List.
+- [ ] **M6** Authentication with EAP-AKA' (TS 33.501 §6.1.3.1, TS 29.509
+  §5.2.2.2.3): the AUSF chooses the method; an `EAP_AKA_PRIME` answer is
+  relayed in AUTHENTICATION REQUEST/RESPONSE (EAP message IE) and RESULT,
+  K_SEAF from the AUSF's `eap-session` result. Today anything but 5G-AKA
+  fails the registration. Also: MAC failure (#20) and non-5G
+  authentication unacceptable (#26) handled as §5.4.1.3.7 says
+  (identification, then a new attempt), not by ending the procedure.
+
+## P3: UDM, AUSF and NRF
+
+- [ ] **U1** UECM registration in order (TS 23.502 §4.2.2.2.2 step 14):
+  Nudm_UECM_Registration before the REGISTRATION ACCEPT, not in the
+  background after it; a failure rejects the registration. Not
+  `initialRegistrationInd` on a mobility registration update.
+- [ ] **U2** Nudm_SDM_Subscribe (TS 29.503 §5.2.2.3) to the UE's
+  `am-data`, `smf-select-data` and UE context in SMF data at
+  registration, unsubscribed at deregistration; on a change, apply it
+  (new Allowed NSSAI and UE-AMBR to the UE and gNB through M2 and UE
+  CONTEXT MODIFICATION).
+- [ ] **U3** UE context purge (TS 23.502 §4.5.3): after an implicit
+  deregistration, Nudm_UECM_Deregistration (purge) so that the UDM no
+  longer names this AMF; also when the UE deregisters (§4.2.2.3.2).
+- [ ] **U4** `amfInfo` in the AMF's NF profile (TS 29.510 §6.1.6.2.11):
+  `amfSetId`, `amfRegionId`, `guamiList`, `taiList` (and
+  `n2InterfaceAmfInfo`), so that NFs and other AMFs discover it by GUAMI
+  and TAI. Advertise in `nfServices` only the Namf_Communication
+  operations it serves.
+
+## P4: Session management relay (TS 23.502 §4.3, TS 29.502)
+
+- [ ] **S1** SMF selection (TS 23.501 §6.3.2, TS 29.510): discover the SMF
+  by `snssais`, `dnn` and `target-plmn-list` (and `tai`), not the first
+  `nsmf-pdusession` the NRF gives. (SMF side: SMF U4, which put `smfInfo`
+  in the SMF's profile and noted this as an AMF item.)
+- [ ] **S2** N1N2 transfers for a UE in CM-IDLE (TS 23.502 §4.2.3.3 step
+  3a, 4): hold the N1 and N2 messages while paging and deliver them when
+  the UE comes back (today an N1 message is dropped); set up the user
+  plane of the sessions the SMFs asked for and those the UE has uplink
+  data for, not every session because it was paged. (SMF side: SMF C8,
+  C12; UPF side: UPF R6 buffering, UPF G4.)
+- [ ] **S3** PDU session ID already in use (TS 24.501 §5.4.5.2.5, TS 23.502
+  §4.3.2.2.1 step 1): an INITIAL REQUEST for a PSI the AMF has a session
+  for releases the old SM context at its SMF first (today the AMF
+  overwrites it, and a context at another SMF leaks). (SMF side: SMF C7,
+  which covers the same SMF only.)
+- [ ] **S4** S-NSSAI and DNN checks at the AMF (TS 24.501 §5.4.5.2.5, TS
+  23.502 §4.3.2.2.1): with no S-NSSAI from the UE, the subscription's
+  default S-NSSAI in the Allowed NSSAI (today the first configured
+  slice); an S-NSSAI not in the Allowed NSSAI, or a DNN not subscribed in
+  the slice (with no wildcard), is returned to the UE with its 5GMM cause
+  (#90 or #91) without asking an SMF.
+- [ ] **S5** The UE's location to the SMF on change (TS 29.502 §5.2.2.3):
+  `ueLocation` (and `ueTimeZone`) in UpdateSMContext for a service
+  request and a mobility registration update, not only at creation and
+  in handover. (SMF side: SMF F9 LADN and policy triggers use it.)
+- [ ] **S6** LADN Information (TS 24.501 §5.5.1.2.4, TS 23.501 §5.6.5):
+  in the REGISTRATION ACCEPT (and through M2 on a change) for the LADN
+  DNNs the UE asked for or is subscribed to. (SMF side: SMF F9, which
+  noted this as an AMF item.)
+- [ ] **S7** Secondary RAT Data Usage Report (TS 38.413 §8.17.1, TS 23.502
+  §4.21): forward the gNB's report to the session's SMF (UpdateSMContext,
+  `SECONDARY_RAT_USAGE`) for charging. (SMF side: SMF P5 has no item for
+  it yet.)
+
+## P5: Features
+
+- [ ] **F1** Location reporting (TS 38.413 §8.12, TS 23.502 §4.10): LOCATION
+  REPORTING CONTROL and LOCATION REPORT for UEs in CM-CONNECTED, so that
+  `LOCATION_REPORT` and `PRESENCE_IN_AOI_REPORT` follow cell changes
+  without a handover; areas of interest beyond LADNs.
+- [ ] **F2** Emergency registration and emergency services (TS 23.502
+  §4.2.2.2, TS 24.501 §5.5.1.2, TS 23.501 §5.16.4): registration type
+  emergency, without authentication where the operator allows it, the IMEI
+  as identity, and the emergency SMF from Emergency Configuration Data.
+  (SMF side: SMF F9b, which noted both as AMF items.)
+- [ ] **F3** AMF change (TS 23.502 §4.2.2.2.2 steps 4 and 5, §4.9.1.3.3):
+  Namf_Communication UEContextTransfer and RegistrationStatusUpdate for a
+  UE that comes with another AMF's 5G-GUTI, and CreateUEContext for an N2
+  handover to another AMF. Today such a UE is asked for its SUCI and
+  authenticated anew, and a handover to another AMF's gNB fails. Needs an
+  ADR.
+- [ ] **F4** AMF overload and AMF status (TS 38.413 §8.7.6, §8.7.5, TS
+  23.501 §5.19): OVERLOAD START/STOP to the gNBs and AMF STATUS INDICATION
+  (unavailable GUAMIs) when a worker leaves; NAS back-off (T3346).
+- [ ] **F5** Network slice-specific authentication (TS 23.502 §4.2.9):
+  with an NSSAAF (NF roadmap 11).
+- [ ] **F6** EPS interworking over N26 (TS 23.502 §4.11): EBI allocation
+  (Namf_Communication EBIAssignment) and the AMF side of mobility to and
+  from EPS. Waits on SMF F11.
+- [ ] **F7** Namf_MT (TS 29.518 §5.4: EnableUEReachability,
+  ProvideDomainSelectionInfo) for the SMSF and UDM, and Namf_Location
+  (TS 29.518 §5.5) for an LMF/GMLC.
