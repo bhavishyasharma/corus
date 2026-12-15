@@ -49,6 +49,13 @@
 //!   new rule's off the default one, a removed rule's back to it), with
 //!   the new `qfi`, the rule's `appId` and its IP `flowDescs`;
 //!   `appIds` and `flowDescs` narrow a subscription.
+//! - `DISPERSION`: what each PDU session did in each reporting period
+//!   (`notifMethod` `PERIODIC`, `repPeriod`, both required): the traffic
+//!   the UPFs reported (`dataVolInfoData`: uplink and downlink octets in
+//!   the period, and the UPFs, `upfIds`) and, with `transacDispInd`, its
+//!   session management transactions (`transacInfos`: establishment,
+//!   DN-AAA authentication, modification, release; `transacMetrics`
+//!   narrow which). A session released in the period is still reported.
 //! - `SIGNALLING_INFO`: a 5GSM message came from the UE for the session
 //!   (`smNasFromUe`: its TS 24.501 name, such as `PDU SESSION
 //!   MODIFICATION REQUEST`, and when it came), with the session's DNN and
@@ -120,7 +127,9 @@ const ROUTE_OUTCOME: &str = "TRAFF_ROUTE_REQ_OUTCOME";
 const QOS_FLOW_CHANGE: &str = "QOS_FLOW_CHANGE";
 const SIM_CONN_FAIL: &str = "SIM_CONN_FAIL";
 const SIGNALLING: &str = "SIGNALLING_INFO";
+const DISPERSION: &str = "DISPERSION";
 const SUPPORTED: &[&str] = &[
+    DISPERSION,
     SIGNALLING,
     SIM_CONN_FAIL,
     QOS_FLOW_CHANGE,
@@ -276,6 +285,8 @@ pub(crate) struct Session {
     flow_change: Option<crate::qos::Traffic>,
     /// A 5GSM message from the UE: its name and when it came.
     sm_nas: Option<(&'static str, DateTime<Utc>)>,
+    /// Whether the DN-AAA authenticated it (a PDU_SES_AUTH transaction).
+    authenticated: bool,
 }
 
 impl Session {
@@ -342,6 +353,7 @@ impl From<&SmContext> for Session {
             traffic: c.qos.traffic(),
             flow_change: None,
             sm_nas: None,
+            authenticated: c.dn_aaa.is_some(),
         }
     }
 }
@@ -368,6 +380,8 @@ struct Subscription {
     /// Whether `UP_PATH_CH` is reported before the change (early) and
     /// after it (late).
     up_path: (bool, bool),
+    /// For `DISPERSION`: what is collected, and so far in this period.
+    dispersion: Option<Dispersion>,
     notif_uri: String,
     notif_id: String,
     /// The notifications left, if there is a limit.
@@ -461,6 +475,33 @@ impl Subscription {
             None => None,
         };
         let one_time = body["notifMethod"] == "ONE_TIME";
+        let dispersion = match subs.iter().position(|s| s["event"] == DISPERSION) {
+            None => None,
+            Some(i) => {
+                let period = body["repPeriod"]
+                    .as_u64()
+                    .filter(|p| *p > 0 && body["notifMethod"] == "PERIODIC")
+                    .ok_or_else(|| {
+                        SbiError::new(
+                            Cause::MandatoryIeIncorrect,
+                            "DISPERSION is reported periodically: notifMethod PERIODIC with a repPeriod",
+                        )
+                        .with_invalid_param("/repPeriod", "missing")
+                    })?;
+                let s = &subs[i];
+                Some(Dispersion {
+                    period,
+                    transactions: s["transacDispInd"] == true,
+                    metrics: s["transacMetrics"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| m.as_str().map(str::to_string))
+                        .collect(),
+                    windows: HashMap::new(),
+                })
+            }
+        };
         Ok(Subscription {
             request: body.clone(),
             supi,
@@ -475,6 +516,7 @@ impl Subscription {
             app_ids,
             flow_descs,
             up_path,
+            dispersion,
             notif_uri: text("notifUri").unwrap_or_default(),
             notif_id: text("notifId").unwrap_or_default(),
             remaining: body["maxReportNbr"].as_i64().or(one_time.then_some(1)),
@@ -544,6 +586,39 @@ impl Subscription {
     }
 }
 
+/// What a `DISPERSION` subscription collects (`transacDispInd`,
+/// `transacMetrics`) and has collected this period, by SUPI and PDU
+/// session ID.
+#[derive(Debug)]
+struct Dispersion {
+    /// `repPeriod`, seconds.
+    period: u64,
+    transactions: bool,
+    metrics: Vec<String>,
+    windows: HashMap<(String, u8), Window>,
+}
+
+/// A PDU session's traffic and transactions in one period.
+#[derive(Debug)]
+struct Window {
+    start: DateTime<Utc>,
+    session: Session,
+    uplink: u64,
+    downlink: u64,
+    /// The UPFs that carried its traffic, by index.
+    upfs: Vec<usize>,
+    transactions: Vec<(&'static str, u64)>,
+}
+
+/// What a session did, for `DISPERSION`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Dispersed {
+    /// Traffic a UPF (by index) reported, in octets.
+    Volume { uplink: u64, downlink: u64, upf: usize },
+    /// A session management transaction (`TransactionMetric`).
+    Transaction(&'static str),
+}
+
 /// The subscriptions and the queue of notifications.
 #[derive(Debug)]
 pub(crate) struct Events {
@@ -589,6 +664,10 @@ impl Events {
         let mut happened = vec![Happened::Established, Happened::AddressAdded, Happened::UpfInfo];
         happened.extend(session.qfis.iter().map(|&q| Happened::QfiAllocated(q)));
         self.happened(session, &happened);
+        self.dispersed(session, Dispersed::Transaction("PDU_SES_EST"));
+        if session.authenticated {
+            self.dispersed(session, Dispersed::Transaction("PDU_SES_AUTH"));
+        }
     }
 
     /// The session is released.
@@ -596,6 +675,125 @@ impl Events {
         let mut happened = vec![Happened::Released, Happened::AddressRemoved];
         happened.extend(session.qfis.iter().map(|&q| Happened::QfiDeallocated(q)));
         self.happened(session, &happened);
+        self.dispersed(session, Dispersed::Transaction("PDU_SES_REL"));
+    }
+
+    /// What the `DISPERSION` subscriptions covering the session collect:
+    /// traffic the UPFs reported, a transaction.
+    pub fn dispersed(&self, session: &Session, what: Dispersed) {
+        let now = Utc::now();
+        let mut subscriptions = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+        for s in subscriptions.values_mut() {
+            if !s.covers(session) {
+                continue;
+            }
+            let Some(d) = s.dispersion.as_mut() else { continue };
+            if let Dispersed::Transaction(metric) = what
+                && (!d.transactions || !(d.metrics.is_empty() || d.metrics.iter().any(|m| m == metric)))
+            {
+                continue;
+            }
+            let w = d
+                .windows
+                .entry((session.supi.clone(), session.pdu_session_id))
+                .or_insert_with(|| Window {
+                    start: now,
+                    session: session.clone(),
+                    uplink: 0,
+                    downlink: 0,
+                    upfs: Vec::new(),
+                    transactions: Vec::new(),
+                });
+            w.session = session.clone();
+            match what {
+                Dispersed::Volume { uplink, downlink, upf } => {
+                    w.uplink += uplink;
+                    w.downlink += downlink;
+                    if !w.upfs.contains(&upf) {
+                        w.upfs.push(upf);
+                    }
+                }
+                Dispersed::Transaction(metric) => match w.transactions.iter_mut().find(|(m, _)| *m == metric) {
+                    Some((_, n)) => *n += 1,
+                    None => w.transactions.push((metric, 1)),
+                },
+            }
+        }
+    }
+
+    /// Report what subscription `id` collected for `DISPERSION` this
+    /// period, one report per PDU session, and start the next period.
+    /// Whether the subscription goes on.
+    fn report_dispersion(&self, id: &str) -> Option<u64> {
+        let now = Utc::now();
+        let upfs = self.upfs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut subscriptions = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+        let s = subscriptions.get_mut(id).filter(|s| !s.expired())?;
+        let d = s.dispersion.as_mut()?;
+        let period = d.period;
+        let at = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let reports: Vec<Value> = d
+            .windows
+            .drain()
+            .map(|(_, w)| {
+                let mut r = json!({
+                    "event": DISPERSION,
+                    "timeStamp": at(now),
+                    "supi": w.session.supi,
+                    "pduSeId": w.session.pdu_session_id,
+                });
+                if let Some(gpsi) = &w.session.gpsi {
+                    r["gpsi"] = json!(gpsi);
+                }
+                if !w.upfs.is_empty() {
+                    r["dataVolInfoData"] = json!([{
+                        "dataVol": {
+                            "startTimeStamp": at(w.start),
+                            "endTimeStamp": at(now),
+                            "uplinkVolume": w.uplink,
+                            "downlinkVolume": w.downlink,
+                        },
+                        "upfIds": w.upfs.iter().filter_map(|u| upfs.get(*u)).collect::<Vec<_>>(),
+                    }]);
+                }
+                if !w.transactions.is_empty() {
+                    let snssai = crate::pdu_session::snssai_json(&w.session.s_nssai);
+                    r["transacInfos"] = json!(
+                        w.transactions
+                            .iter()
+                            .map(|(m, n)| json!({ "transaction": n, "snssai": snssai, "transacMetrics": [m] }))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                r
+            })
+            .collect();
+        if !reports.is_empty() {
+            if let Some(r) = &mut s.remaining {
+                *r -= 1;
+            }
+            let notification = json!({ "notifId": s.notif_id, "eventNotifs": reports });
+            let _ = self.queue.send((s.notif_uri.clone(), notification));
+        }
+        subscriptions.retain(|_, s| !s.expired());
+        Some(period)
+    }
+
+    /// Report subscription `id`'s `DISPERSION` every period, for as long
+    /// as it has one.
+    fn disperse_periodically(smf: &Arc<Smf>, id: String, period: u64) {
+        let smf = Arc::downgrade(smf);
+        tokio::spawn(async move {
+            let mut period = period;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(period)).await;
+                let Some(smf) = smf.upgrade() else { return };
+                match smf.events.report_dispersion(&id) {
+                    Some(p) => period = p,
+                    None => return,
+                }
+            }
+        });
     }
 
     /// The session's QoS flows went from `before`'s to the session's: the
@@ -866,6 +1064,9 @@ async fn subscribe(
         created["eventNotifs"] = Value::Array(reports);
     }
     tracing::info!(subscription = %id, supi = ?subscription.supi, events = ?subscription.events, "SMF event subscription created");
+    if let Some(d) = subscription.dispersion.as_ref().filter(|_| !subscription.expired()) {
+        Events::disperse_periodically(&smf, id.clone(), d.period);
+    }
     if !subscription.expired() {
         smf.events
             .subscriptions
@@ -902,6 +1103,10 @@ async fn replace(
         return Err(not_found(&id));
     };
     tracing::info!(subscription = %id, events = ?subscription.events, "SMF event subscription replaced");
+    // A period already running goes on, at the new period.
+    if let (None, Some(d)) = (&old.dispersion, &subscription.dispersion) {
+        Events::disperse_periodically(&smf, id.clone(), d.period);
+    }
     *old = subscription;
     Ok(Json(old.request.clone()))
 }

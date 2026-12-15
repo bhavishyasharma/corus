@@ -436,8 +436,21 @@ Items that need the UPF too name the item in
     authentication), and `smNasFromSmf`, which is for messages SM
     congestion control applied to (SMCC_EXP's prerequisite).
 
-  Open: DISPERSION (`transacInfos`, `dataVolInfoData`); SMCC_EXP
-  (needs SM congestion control).
+  - [x] DISPERSION. Reported each period (`notifMethod` PERIODIC with
+    `repPeriod`; a DISPERSION subscription without them is refused),
+    one report per PDU session that did something in it. Each report
+    has the traffic the UPFs reported (`dataVolInfoData`: uplink and
+    downlink octets in the period, with `upfIds`). With
+    `transacDispInd`, it also has the session management transactions
+    (`transacInfos`, by `TransactionMetric`): establishment,
+    establishment with DN-AAA authentication, modification (counted
+    at the UE's answer to the command) and release; `transacMetrics`
+    narrow them. A session released in the period is still reported.
+    Traffic counts when a UPF reports it, so a period holds the
+    reports that came in it (`usage-report-period`). Not built: `tws`,
+    `targetPeriod`, `networkArea`, `appIds` and the gNB (`gNBId`).
+
+  Open: SMCC_EXP (needs SM congestion control).
 - [ ] **F8e** SMF events that wait on what the core lacks: RED_TRANS_EXP
   (redundant transmission measurements from the UPF, UPF F11);
   UPF_EVENT (events the UPF exposes itself, which no UPF item covers

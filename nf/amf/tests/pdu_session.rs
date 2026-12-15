@@ -6208,3 +6208,61 @@ async fn signalling_info_reported() {
         "PDU SESSION RELEASE REQUEST"
     );
 }
+
+/// DISPERSION: reported periodically (a subscription without PERIODIC
+/// and a repPeriod is refused); each period, per PDU session, the
+/// traffic the UPFs reported in it and the UPFs that carried it
+/// (`dataVolInfoData`) and, with `transacDispInd`, its transactions
+/// (`transacInfos`).
+#[tokio::test]
+async fn dispersion_reported_each_period() {
+    use serde_json::json;
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let (uri, mut notifications) = notification_sink().await;
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let subscriptions = format!(
+        "{}/nsmf-event-exposure/v1/subscriptions",
+        core.smf_api.as_ref().unwrap()
+    );
+    let mut body = json!({
+        "anyUeInd": true, "notifId": "disp", "notifUri": uri,
+        "eventSubs": [{ "event": "DISPERSION", "transacDispInd": true }],
+    });
+    let refused = client.post::<_, serde_json::Value>(&subscriptions, &body).await;
+    assert!(refused.is_err(), "not periodic");
+    body["notifMethod"] = json!("PERIODIC");
+    body["repPeriod"] = json!(1);
+    client
+        .post::<_, serde_json::Value>(&subscriptions, &body)
+        .await
+        .unwrap();
+
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+    upf.report_usage(400, 600, false).await;
+
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["notifId"], "disp");
+    let report = &n["eventNotifs"][0];
+    assert_eq!(
+        (&report["event"], report["pduSeId"].as_u64()),
+        (&json!("DISPERSION"), Some(1))
+    );
+    let volume = &report["dataVolInfoData"][0];
+    assert_eq!(
+        (
+            volume["dataVol"]["uplinkVolume"].as_u64(),
+            volume["dataVol"]["downlinkVolume"].as_u64()
+        ),
+        (Some(400), Some(600))
+    );
+    assert!(volume["dataVol"]["startTimeStamp"].is_string() && volume["dataVol"]["endTimeStamp"].is_string());
+    assert_eq!(volume["upfIds"][0]["upfId"], "127.0.0.1");
+    assert_eq!(report["transacInfos"][0]["transacMetrics"], json!(["PDU_SES_EST"]));
+    assert_eq!(report["transacInfos"][0]["transaction"], 1);
+    assert!(report["transacInfos"][0]["snssai"]["sst"].is_number());
+}

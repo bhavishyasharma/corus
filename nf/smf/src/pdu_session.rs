@@ -1392,9 +1392,18 @@ async fn update(
     if let Some(n1) = part(data.n1_sm_msg.as_ref()) {
         let message = GsmMessage::decode(&n1.body)
             .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("n1SmMsg: {e}")))?;
+        let session = crate::events::Session::from(&context);
+        // A modification ends with the UE's answer to the command
+        // (DISPERSION's PDU_SES_MODIF).
+        if matches!(
+            message.body,
+            GsmBody::ModificationComplete | GsmBody::ModificationCommandReject { .. }
+        ) {
+            smf.events
+                .dispersed(&session, crate::events::Dispersed::Transaction("PDU_SES_MODIF"));
+        }
         smf.events.happened(
-            &crate::events::Session::from(&context)
-                .with_sm_nas_from_ue(gsm::ue_message_name(&message), chrono::Utc::now()),
+            &session.with_sm_nas_from_ue(gsm::ue_message_name(&message), chrono::Utc::now()),
             &[crate::events::Happened::Signalling],
         );
         // A visited session's H-SMF answers the UE (ADR 0019).
@@ -3962,13 +3971,14 @@ impl Smf {
 
     /// Add a usage report to the session's totals.
     pub fn add_usage(&self, local_seid: u64, usage: &corus_pfcp::ies::VolumeMeasurement) {
-        let reference = {
+        let (reference, session, upf) = {
             let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
             // The anchor's, or an uplink classifier's (ADR 0016).
             let Some((reference, c)) = contexts.iter_mut().find(|(_, c)| c.has_seid(local_seid)) else {
                 return;
             };
             c.usage = session::add(&c.usage, usage);
+            let upf = c.edges().find(|e| e.local_seid == local_seid).map_or(c.upf, |e| e.upf);
             tracing::debug!(
                 supi = %c.supi,
                 psi = c.pdu_session_id,
@@ -3976,9 +3986,17 @@ impl Smf {
                 downlink_octets = c.usage.downlink_octets,
                 "usage report"
             );
-            reference.clone()
+            (reference.clone(), crate::events::Session::from(&*c), upf)
         };
         self.keep(&reference);
+        self.events.dispersed(
+            &session,
+            crate::events::Dispersed::Volume {
+                uplink: usage.uplink_octets,
+                downlink: usage.downlink_octets,
+                upf,
+            },
+        );
     }
 
     /// The gNB has no context for the session's tunnel (GTP-U Error
