@@ -55,14 +55,20 @@ log, so the gNB waits for an answer that never comes.
   procedures retransmit on T3550, T3560 and the like, and the SMF resends
   5GSM on T3591 and T3592 (so the audit's idea of a failure notification
   to the SMF is not needed; TS 29.518 has one only for paging).
-- [ ] **N6** Paging (TS 23.502 §4.2.3.3, §8.5.1): page only the gNBs that
-  serve a TA in the UE's registration area (its TAI list), with those
-  TAIs (not every TAC the AMF serves), the gNB's Default Paging DRX from
-  NG Setup and the UE's negotiated DRX (M5), and Paging Priority from the
-  ARP the SMF gives (`arp` in the N1N2 transfer).
-- [ ] **N7** NG Setup (§8.7.1): keep each gNB's Supported TA List, slices
-  per TA and Default Paging DRX (for N2, N6 and the NSSF); refuse with
-  Time to Wait when the AMF cannot take the gNB.
+- [x] **N6** Paging (TS 23.502 §4.2.3.3, TS 38.413 §8.5.1): page only the
+  gNBs that serve a TA of the UE's registration area (its TAI list), with
+  those TAIs, not every TAC the AMF serves; a gNB whose TAs are not known
+  (recorded by a worker from before N7) is paged as before. Paging
+  Priority from the ARP priority level of the N1N2 transfer (`arp`), for
+  the levels `paging-priority-arp` names (default none). The gNB's Default
+  Paging DRX is its own, not sent in PAGING; the UE-specific Paging DRX
+  waits on the negotiated DRX (M5).
+- [x] **N7** NG Setup and RAN Configuration Update (§8.7.1, §8.7.2): each
+  gNB's TACs in the AMF's PLMN and Default Paging DRX are kept, with its
+  Global RAN Node ID, and recorded for the AMF's other workers; a RAN
+  Configuration Update is passed to the other workers, which take it
+  without answering. Not done: Time to Wait in NG SETUP FAILURE, which
+  has a use only with overload (F4); the slices per TA, for the NSSF.
 
 ## P2: 5GMM and NAS security (TS 24.501, TS 33.501)
 

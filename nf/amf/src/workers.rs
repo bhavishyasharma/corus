@@ -236,19 +236,22 @@ impl Amf {
     }
 
     /// Record a gNB that made NG Setup with this worker, for the others.
-    pub(crate) async fn record_gnb(&self, peer: &str, key: Option<&[u8]>) {
+    pub(crate) async fn record_gnb(&self, peer: &str, info: &crate::GnbInfo) {
         let (Some(w), Some(ip)) = (self.workers.get(), peer_ip(peer)) else {
             return;
         };
-        let record = serde_json::json!({ "ranNodeKey": key.map(hex::encode) });
+        let record = serde_json::json!({
+            "ranNodeKey": info.key.as_ref().map(hex::encode),
+            "tacs": info.tacs,
+            "defaultPagingDrx": info.paging_drx,
+        });
         if let Err(e) = w.peers.put(GNB, &ip.to_string(), &record).await {
             tracing::warn!(%ip, error = %e, "recording the gNB for the other workers failed");
         }
     }
 
-    /// A gNB another worker set up: its Global RAN Node ID (encoded), if
-    /// it gave one.
-    pub(crate) async fn recorded_gnb(&self, peer: &str) -> Option<Option<Vec<u8>>> {
+    /// A gNB another worker set up: what it recorded of it.
+    pub(crate) async fn recorded_gnb(&self, peer: &str) -> Option<crate::GnbInfo> {
         let (w, ip) = (self.workers.get()?, peer_ip(peer)?);
         let record = match w.peers.get(GNB, &ip.to_string()).await {
             Ok(r) => r?,
@@ -257,7 +260,11 @@ impl Amf {
                 return None;
             }
         };
-        Some(record["ranNodeKey"].as_str().and_then(|k| hex::decode(k).ok()))
+        Some(crate::GnbInfo {
+            key: record["ranNodeKey"].as_str().and_then(|k| hex::decode(k).ok()),
+            tacs: serde_json::from_value(record["tacs"].clone()).ok(),
+            paging_drx: record["defaultPagingDrx"].as_u64().and_then(|d| u8::try_from(d).ok()),
+        })
     }
 }
 

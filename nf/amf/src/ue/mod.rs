@@ -890,9 +890,10 @@ impl Ue {
         self.am_policy.as_ref().and_then(|p| p.rfsp)
     }
 
-    /// The configured TACs in the GUAMI's PLMN, the UE's current one first;
-    /// or only that one, if the registration area is the current TA.
-    fn tai_list(&self) -> TaiList {
+    /// The UE's registration area, as TACs in the GUAMI's PLMN: the
+    /// configured ones, the UE's current one first; or only that one, if the
+    /// registration area is the current TA.
+    fn registration_area(&self) -> Vec<u32> {
         let mut tacs: Vec<u32> = self.amf.config.tacs.clone();
         if let Some(Location {
             tai: (plmn, current), ..
@@ -905,7 +906,13 @@ impl Ue {
                 tacs.truncate(1);
             }
         }
-        let tacs = tacs
+        tacs
+    }
+
+    /// The TAI list for the UE: its registration area.
+    fn tai_list(&self) -> TaiList {
+        let tacs = self
+            .registration_area()
             .iter()
             .map(|t| ngap::tac(*t).0.try_into().expect("3 octets"))
             .collect();

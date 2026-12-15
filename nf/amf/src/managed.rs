@@ -29,6 +29,8 @@ pub struct VsData {
     pub ladns: Vec<LadnConfig>,
     pub security: SecurityConfig,
     pub timers: TimerConfig,
+    /// ARP levels that page with Paging Priority ([`Config`]).
+    pub paging_priority_arp: u8,
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
     pub ausf: AusfConfig,
@@ -49,6 +51,7 @@ impl Default for VsData {
             ladns: c.ladns,
             security: c.security,
             timers: c.timers,
+            paging_priority_arp: c.paging_priority_arp,
             scp: None,
             ausf: c.ausf,
             smf: c.smf,
@@ -166,6 +169,7 @@ impl Function for Amf {
             udsf: vs.udsf,
             security: vs.security,
             timers: vs.timers,
+            paging_priority_arp: vs.paging_priority_arp,
         };
         config.validate().map_err(|e| MnsError::validation(e.to_string()))?;
         Ok(config)

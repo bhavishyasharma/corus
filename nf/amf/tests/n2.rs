@@ -442,3 +442,66 @@ async fn radio_capability_until_the_ue_updates_it() {
     assert_eq!(find_ie!(ics.protocol_i_es, C::Id_UERadioCapability), None);
     assert_eq!(find_ie!(ics.protocol_i_es, C::Id_UERadioCapabilityForPaging), None);
 }
+
+/// Paging goes only to the gNBs that serve a TA of the UE's registration
+/// area, as their NG Setup and RAN configuration updates said (TS 23.502
+/// §4.2.3.3), with that area's TAIs, and with Paging Priority for an ARP
+/// level configured for it.
+#[tokio::test]
+async fn paging_in_the_registration_area() {
+    let core = Core::start_with_amf_tweak(Box::new(|c| {
+        c.tacs = vec![1, 2];
+        c.registration_area = corus_amf::config::RegistrationArea::Current;
+        c.paging_priority_arp = 5;
+    }))
+    .await;
+    let mut gnb_a = core.connect_gnb("gnb-a", 1).await;
+    assert!(is_ng_setup_response(&gnb_a.ng_setup("001", "01").await));
+    let mut gnb_b = core.connect_gnb("gnb-b", 2).await;
+    assert!(is_ng_setup_response(&gnb_b.ng_setup("001", "01").await));
+    // The second gNB now serves TAC 2 only.
+    gnb_b.send(ran_configuration_update("001", "01", 2)).await;
+    assert!(matches!(gnb_b.recv().await, NGAP_PDU::SuccessfulOutcome(_)));
+
+    // A UE in TAC 1, whose registration area is that TA alone.
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb_a, &mut ue).await;
+    to_idle(&mut gnb_a, &core, amf_id, RAN_ID).await;
+
+    // Downlink for it, at ARP priority level 2.
+    let body = serde_json::json!({
+        "pduSessionId": 5,
+        "arp": { "priorityLevel": 2, "preemptCap": "NOT_PREEMPT", "preemptVuln": "NOT_PREEMPTABLE" },
+    });
+    let (status, _, _) = corus_sbi::client::SbiClient::new()
+        .unwrap()
+        .send_raw(
+            http::Method::POST,
+            &format!(
+                "{}/namf-comm/v1/ue-contexts/{SUPI}/n1-n2-messages",
+                core.amf.sbi_api_root()
+            ),
+            Some(("application/json", serde_json::to_vec(&body).unwrap())),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, http::StatusCode::ACCEPTED, "attempting to reach the UE");
+
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_Paging(paging),
+        ..
+    }) = gnb_a.recv().await
+    else {
+        panic!("expected paging through the first gNB")
+    };
+    use PagingProtocolIEs_EntryValue as P;
+    let tais = find_ie!(paging.protocol_i_es, P::Id_TAIListForPaging).unwrap();
+    let tacs: Vec<_> = tais.0.iter().map(|t| t.tai.tac.0.clone()).collect();
+    assert_eq!(tacs, [vec![0, 0, 1]], "the registration area only");
+    assert_eq!(
+        find_ie!(paging.protocol_i_es, P::Id_PagingPriority),
+        Some(&PagingPriority(PagingPriority::PRIOLEVEL2))
+    );
+    silence(&mut gnb_b).await;
+}

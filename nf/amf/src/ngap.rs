@@ -325,7 +325,21 @@ pub fn initial_context_setup_request(config: &Config, ics: InitialContextSetup<'
 
 /// PAGING (TS 38.413 §9.2.4.1) for the UE with 5G-TMSI `tmsi` of this AMF,
 /// in every TAI the AMF serves (the UE's registration area).
-pub fn paging(config: &Config, tmsi: u32, radio: Option<&RadioCapability>) -> NGAP_PDU {
+/// What a PAGING carries.
+#[derive(Debug, Clone, Copy)]
+pub struct PagingRequest<'a> {
+    /// The UE's 5G-TMSI.
+    pub tmsi: u32,
+    /// Its radio capability, for the capability for paging.
+    pub radio: Option<&'a RadioCapability>,
+    /// Its registration area: the TACs, in the GUAMI's PLMN, to page in.
+    pub area: &'a [u32],
+    /// Paging Priority: 0 (priolevel1) to 7 (priolevel8).
+    pub priority: Option<u8>,
+}
+
+pub fn paging(config: &Config, p: PagingRequest<'_>) -> NGAP_PDU {
+    let (tmsi, radio) = (p.tmsi, p.radio);
     use PagingProtocolIEs_EntryValue as V;
     let g = &config.guami;
     let identity = UEPagingIdentity::FiveG_S_TMSI(FiveG_S_TMSI {
@@ -335,8 +349,7 @@ pub fn paging(config: &Config, tmsi: u32, radio: Option<&RadioCapability>) -> NG
         ie_extensions: None,
     });
     let tais = TAIListForPaging(
-        config
-            .tacs
+        p.area
             .iter()
             .map(|t| TAIListForPagingItem {
                 tai: TAI {
@@ -352,6 +365,13 @@ pub fn paging(config: &Config, tmsi: u32, radio: Option<&RadioCapability>) -> NG
         (ID_UE_PAGING_IDENTITY, IGNORE, Id_UEPagingIdentity(identity)),
         (ID_TAI_LIST_FOR_PAGING, IGNORE, Id_TAIListForPaging(tais)),
     );
+    if let Some(priority) = p.priority {
+        ies.0.push(PagingProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_PAGING_PRIORITY),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_PagingPriority(PagingPriority(priority.min(PagingPriority::PRIOLEVEL8))),
+        });
+    }
     if let Some(paging) = radio.and_then(RadioCapability::for_paging) {
         ies.0.push(PagingProtocolIEs_Entry {
             id: ProtocolIE_ID(ID_UE_RADIO_CAPABILITY_FOR_PAGING),
@@ -1121,21 +1141,27 @@ mod tests {
             use PagingProtocolIEs_EntryValue as P;
             find_ie!(paging.protocol_i_es, P::Id_UERadioCapabilityForPaging).cloned()
         };
+        let at = |radio| PagingRequest {
+            tmsi: 7,
+            radio,
+            area: &[1],
+            priority: None,
+        };
         let radio = RadioCapability {
             capability: vec![1],
             paging_nr: Some(vec![2]),
             paging_eutra: None,
         };
-        let for_paging = read(paging(&config, 7, Some(&radio))).unwrap();
+        let for_paging = read(paging(&config, at(Some(&radio)))).unwrap();
         assert_eq!(
             for_paging.ue_radio_capability_for_paging_of_nr,
             Some(UERadioCapabilityForPagingOfNR(vec![2]))
         );
         let without = RadioCapability {
             paging_nr: None,
-            ..radio
+            ..radio.clone()
         };
-        assert_eq!(read(paging(&config, 7, Some(&without))), None);
-        assert_eq!(read(paging(&config, 7, None)), None);
+        assert_eq!(read(paging(&config, at(Some(&without)))), None);
+        assert_eq!(read(paging(&config, at(None))), None);
     }
 }

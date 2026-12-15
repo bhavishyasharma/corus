@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use crate::ngap::{self, cause, read_plmn, read_tac};
 use crate::udsf::Located;
 use crate::ue::{Admitted, PathSwitch, Reconnect, Required, Ue, UeEvent};
-use crate::{Amf, Association, N2Out, workers};
+use crate::{Amf, Association, GnbInfo, N2Out, workers};
 
 pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
     let peer = association.peer.clone();
@@ -29,10 +29,10 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
 
     // A gNB that made NG Setup with another worker connects to this one as
     // that worker told it: it is set up already, and knows the workers.
-    if let Some(key) = amf.recorded_gnb(&peer).await {
+    if let Some(info) = amf.recorded_gnb(&peer).await {
         tracing::info!(%peer, "N2 association with a gNB set up through another worker");
         set_up = true;
-        amf.add_gnb(&peer, key, association.tx.clone(), inject.clone());
+        amf.add_gnb(&peer, info, association.tx.clone(), inject.clone());
         announced = others(&amf);
     }
 
@@ -77,11 +77,16 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     set_up = matches!(response, NGAP_PDU::SuccessfulOutcome(_));
                     if set_up {
                         use NGSetupRequestProtocolIEs_EntryValue as Ie;
-                        let id = find_ie!(request.protocol_i_es, Ie::Id_GlobalRANNodeID).and_then(ngap::ran_node_key);
-                        amf.add_gnb(&peer, id.clone(), association.tx.clone(), inject.clone());
+                        let ies = &request.protocol_i_es;
+                        let info = GnbInfo {
+                            key: find_ie!(ies, Ie::Id_GlobalRANNodeID).and_then(ngap::ran_node_key),
+                            tacs: find_ie!(ies, Ie::Id_SupportedTAList).map(|l| gnb_tacs(&amf, l)),
+                            paging_drx: find_ie!(ies, Ie::Id_DefaultPagingDRX).map(|d| d.0),
+                        };
+                        amf.add_gnb(&peer, info.clone(), association.tx.clone(), inject.clone());
                         send(&association.tx, N2Out::non_ue(&response)).await;
                         // The other workers learn of the gNB before it of them.
-                        amf.record_gnb(&peer, id.as_deref()).await;
+                        amf.record_gnb(&peer, &info).await;
                         announced.clear();
                         announce(&amf, &association, &mut announced).await;
                     } else {
@@ -216,8 +221,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     }
                 }
                 InitiatingMessageValue::Id_RANConfigurationUpdate(update) => {
-                    let response = ran_configuration_update(&amf, &association, &update, &inject).await;
-                    send(&association.tx, N2Out::non_ue(&response)).await;
+                    ran_configuration_update(&amf, &link, &update, &inject).await;
                 }
                 InitiatingMessageValue::Id_UERadioCapabilityInfoIndication(message) => {
                     use UERadioCapabilityInfoIndicationProtocolIEs_EntryValue as Ie;
@@ -506,44 +510,75 @@ fn ng_setup(amf: &Amf, request: &NGSetupRequest, peer: &str) -> NGAP_PDU {
     }
 }
 
-/// Whether the gNB broadcasts this AMF's PLMN in a TAC the AMF serves.
-fn serves(amf: &Amf, list: &SupportedTAList) -> bool {
+/// The TACs a Supported TA List has in this AMF's PLMN.
+fn gnb_tacs(amf: &Amf, list: &SupportedTAList) -> Vec<u32> {
     let plmn = amf.config.guami.plmn();
-    list.0.iter().any(|ta| {
-        read_tac(&ta.tac).is_some_and(|t| amf.config.tacs.contains(&t))
-            && ta
-                .broadcast_plmn_list
+    list.0
+        .iter()
+        .filter(|ta| {
+            ta.broadcast_plmn_list
                 .0
                 .iter()
                 .any(|b| read_plmn(&b.plmn_identity).as_ref() == Some(&plmn))
-    })
+        })
+        .filter_map(|ta| read_tac(&ta.tac))
+        .collect()
+}
+
+/// Whether the gNB broadcasts this AMF's PLMN in a TAC the AMF serves.
+fn serves(amf: &Amf, list: &SupportedTAList) -> bool {
+    gnb_tacs(amf, list).iter().any(|t| amf.config.tacs.contains(t))
 }
 
 /// RAN CONFIGURATION UPDATE (TS 38.413 §8.7.2): a new Supported TA List
 /// must still have a TA this AMF serves, as at NG Setup, or the update
-/// fails (unknown PLMN or SNPN); a new Global RAN Node ID is taken, for
-/// handover.
+/// fails (unknown PLMN or SNPN). The new TA list, Default Paging DRX and
+/// Global RAN Node ID are taken. The worker the gNB sends it to answers
+/// it, records the gNB anew and passes the update to the other workers,
+/// which take it without answering.
 async fn ran_configuration_update(
     amf: &Amf,
-    association: &Association,
+    link: &Link<'_>,
     update: &RANConfigurationUpdate,
     inject: &workers::Injector,
-) -> NGAP_PDU {
+) {
     use RANConfigurationUpdateProtocolIEs_EntryValue as Ie;
+    let association = link.association;
     let ies = &update.protocol_i_es;
     let peer = &association.peer;
     if let Some(list) = find_ie!(ies, Ie::Id_SupportedTAList)
         && !serves(amf, list)
     {
         tracing::warn!(%peer, "RAN configuration update refused: no served PLMN and TAC");
-        return ngap::ran_configuration_update_failure(cause::unknown_plmn());
+        if !link.forwarded {
+            let failure = ngap::ran_configuration_update_failure(cause::unknown_plmn());
+            send(&association.tx, N2Out::non_ue(&failure)).await;
+        }
+        return;
+    }
+    let mut info = amf.gnb_info(peer).unwrap_or_default();
+    if let Some(list) = find_ie!(ies, Ie::Id_SupportedTAList) {
+        info.tacs = Some(gnb_tacs(amf, list));
+    }
+    if let Some(drx) = find_ie!(ies, Ie::Id_DefaultPagingDRX) {
+        info.paging_drx = Some(drx.0);
     }
     if let Some(id) = find_ie!(ies, Ie::Id_GlobalRANNodeID).and_then(ngap::ran_node_key) {
-        amf.add_gnb(peer, Some(id.clone()), association.tx.clone(), inject.clone());
-        amf.record_gnb(peer, Some(&id)).await;
+        info.key = Some(id);
     }
-    tracing::info!(%peer, "RAN configuration updated");
-    ngap::ran_configuration_update_acknowledge()
+    amf.add_gnb(peer, info.clone(), association.tx.clone(), inject.clone());
+    tracing::info!(%peer, tacs = ?info.tacs, forwarded = link.forwarded, "RAN configuration updated");
+    if !link.forwarded {
+        amf.record_gnb(peer, &info).await;
+        for slot in amf.other_slots() {
+            amf.forward_n2(slot, peer, link.octets).await;
+        }
+        send(
+            &association.tx,
+            N2Out::non_ue(&ngap::ran_configuration_update_acknowledge()),
+        )
+        .await;
+    }
 }
 
 /// What an initial NAS message from a UE this AMF may know is.

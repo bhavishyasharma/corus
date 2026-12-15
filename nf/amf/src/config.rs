@@ -46,6 +46,10 @@ pub struct Config {
     pub udsf: UdsfConfig,
     pub security: SecurityConfig,
     pub timers: TimerConfig,
+    /// The ARP priority levels (1 to this) whose downlink pages the UE with
+    /// Paging Priority (TS 23.502 §4.2.3.3, TS 38.413 §9.3.1.78): level `n`
+    /// as priolevel `n` (8 at most). 0, the default, sends none.
+    pub paging_priority_arp: u8,
 }
 
 impl Default for Config {
@@ -72,6 +76,7 @@ impl Default for Config {
             udsf: UdsfConfig::default(),
             security: SecurityConfig::default(),
             timers: TimerConfig::default(),
+            paging_priority_arp: 0,
         }
     }
 }

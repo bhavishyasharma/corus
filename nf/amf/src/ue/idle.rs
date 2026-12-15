@@ -154,6 +154,8 @@ impl Ue {
         let t3513 = Duration::from_secs(self.amf.config.timers.t3513.max(1));
         // The transfers to report as failed if paging gets no answer.
         let mut unreached: Vec<(String, String)> = Vec::new();
+        // The Paging Priority of what the UE is paged for, if any.
+        let mut priority: Option<u8> = None;
         loop {
             let wake = paging.map_or(deadline, |(next, _)| next.min(deadline));
             let event = match self.stashed.take() {
@@ -162,7 +164,7 @@ impl Ue {
                     Err(_) if tokio::time::Instant::now() < deadline => {
                         paging = match paging {
                             Some((_, left)) if left > 0 => {
-                                self.page();
+                                self.page(priority);
                                 Some((tokio::time::Instant::now() + t3513, left - 1))
                             }
                             _ => {
@@ -214,11 +216,17 @@ impl Ue {
                         let _ = reply.send(super::Reached::Paging);
                     }
                     unreached.extend(transfer.failure.take());
+                    let threshold = self.amf.config.paging_priority_arp;
+                    if let Some(level) = transfer.arp.filter(|l| (1..=threshold).contains(l)) {
+                        // priolevel1 is 0.
+                        let p = level.min(8) - 1;
+                        priority = Some(priority.map_or(p, |q| q.min(p)));
+                    }
                     if transfer.n1.is_some() {
                         tracing::warn!(supi = ?self.supi, psi = transfer.pdu_session_id, "N1 message for a UE in CM-IDLE dropped");
                     }
                     if paging.is_none() {
-                        self.page();
+                        self.page(priority);
                         paging = Some((tokio::time::Instant::now() + t3513, PAGING_ATTEMPTS - 1));
                     }
                 }
@@ -226,7 +234,7 @@ impl Ue {
                 // it is back.
                 UeEvent::N1Pending => {
                     if paging.is_none() {
-                        self.page();
+                        self.page(priority);
                         paging = Some((tokio::time::Instant::now() + t3513, PAGING_ATTEMPTS - 1));
                     }
                 }
@@ -252,10 +260,14 @@ impl Ue {
         }
     }
 
-    /// Page the UE through every gNB.
-    fn page(&self) {
+    /// Page the UE in its registration area, with `priority` (TS 38.413
+    /// Paging Priority) if one is due.
+    fn page(&self, priority: Option<u8>) {
         let Some(guti) = &self.guti else { return };
-        let gnbs = self.amf.page(guti.tmsi, self.radio_capability.as_ref());
+        let area = self.registration_area();
+        let gnbs = self
+            .amf
+            .page(guti.tmsi, self.radio_capability.as_ref(), &area, priority);
         tracing::info!(supi = ?self.supi, tmsi = format!("{:08x}", guti.tmsi), gnbs, "paging");
     }
 

@@ -41,6 +41,9 @@ pub struct N1N2 {
     pub skip_ind: bool,
     /// Told what became of the transfer.
     pub reply: Option<tokio::sync::oneshot::Sender<Reached>>,
+    /// The ARP priority level of the QoS flow it is for (`arp`), which
+    /// may set the Paging Priority.
+    pub arp: Option<u8>,
     /// Where to notify if the UE cannot be reached for it
     /// (`n1n2FailureTxfNotifURI`), and the transfer's own URI
     /// (`n1n2MsgDataUri`).
@@ -272,6 +275,7 @@ impl Ue {
                 container: None,
                 skip_ind: false,
                 reply: None,
+                arp: None,
                 failure: None,
             })
             .await?;

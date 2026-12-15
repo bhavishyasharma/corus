@@ -91,11 +91,23 @@ pub struct Association {
     pub tx: mpsc::Sender<N2Out>,
 }
 
+/// What the AMF knows of a gNB from NG Setup and RAN Configuration Update
+/// (TS 38.413 §8.7.1, §8.7.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GnbInfo {
+    /// Its encoded Global RAN Node ID, if it gave one.
+    pub key: Option<Vec<u8>>,
+    /// The TACs it broadcasts in this AMF's PLMN; `None` if not known (a
+    /// gNB recorded before the AMF kept them), when it is paged for any.
+    pub tacs: Option<Vec<u32>>,
+    /// Its Default Paging DRX (TS 38.413 §9.3.1.90).
+    pub paging_drx: Option<u8>,
+}
+
 /// A gNB set up with this worker.
 #[derive(Debug)]
 struct Gnb {
-    /// Its encoded Global RAN Node ID, if it gave one.
-    key: Option<Vec<u8>>,
+    info: GnbInfo,
     /// Its association with this worker.
     tx: mpsc::Sender<N2Out>,
     /// PDUs another worker forwards, as if the gNB sent them here.
@@ -204,11 +216,20 @@ impl Amf {
         Duration::from_secs(self.config.timers.t3560)
     }
 
-    fn add_gnb(&self, peer: &str, key: Option<Vec<u8>>, tx: mpsc::Sender<N2Out>, inject: workers::Injector) {
+    fn add_gnb(&self, peer: &str, info: GnbInfo, tx: mpsc::Sender<N2Out>, inject: workers::Injector) {
         self.gnbs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(peer.to_string(), Gnb { key, tx, inject });
+            .insert(peer.to_string(), Gnb { info, tx, inject });
+    }
+
+    /// What this worker knows of the gNB at `peer`.
+    fn gnb_info(&self, peer: &str) -> Option<GnbInfo> {
+        self.gnbs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .map(|g| g.info.clone())
     }
 
     /// The association of the gNB with this Global RAN Node ID (encoded).
@@ -217,7 +238,7 @@ impl Amf {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .find(|g| g.key.as_deref() == Some(id))
+            .find(|g| g.info.key.as_deref() == Some(id))
             .map(|g| g.tx.clone())
     }
 
@@ -235,11 +256,19 @@ impl Amf {
         self.gnbs.lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
     }
 
-    /// Page the UE with 5G-TMSI `tmsi` through every gNB (TS 23.502
-    /// §4.2.3.3), with its radio capability for paging if the AMF has it.
-    /// Returns how many gNBs it went to.
-    fn page(&self, tmsi: u32, radio: Option<&ngap::RadioCapability>) -> usize {
-        let Some(out) = N2Out::non_ue(&ngap::paging(&self.config, tmsi, radio)) else {
+    /// Page the UE with 5G-TMSI `tmsi` in its registration area `area`
+    /// (TACs), through the gNBs that serve a TA of it (TS 23.502 §4.2.3.3,
+    /// TS 38.413 §8.5.1), with its radio capability for paging if the AMF
+    /// has it and a Paging Priority if one is due. Returns how many gNBs it
+    /// went to.
+    fn page(&self, tmsi: u32, radio: Option<&ngap::RadioCapability>, area: &[u32], priority: Option<u8>) -> usize {
+        let paging = ngap::PagingRequest {
+            tmsi,
+            radio,
+            area,
+            priority,
+        };
+        let Some(out) = N2Out::non_ue(&ngap::paging(&self.config, paging)) else {
             return 0;
         };
         let gnbs: Vec<_> = self
@@ -247,6 +276,12 @@ impl Amf {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
+            .filter(|g| {
+                g.info
+                    .tacs
+                    .as_ref()
+                    .is_none_or(|tacs| tacs.iter().any(|t| area.contains(t)))
+            })
             .map(|g| g.tx.clone())
             .collect();
         for gnb in &gnbs {

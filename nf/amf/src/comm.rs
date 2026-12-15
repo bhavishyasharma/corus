@@ -131,6 +131,7 @@ async fn n1n2_message_transfer(
         container,
         skip_ind: data["skipInd"].as_bool().unwrap_or(false),
         reply: Some(reply),
+        arp: data["arp"]["priorityLevel"].as_u64().and_then(|l| u8::try_from(l).ok()),
         failure,
     };
     ue.send(UeEvent::N1N2(transfer)).await.map_err(|_| {
