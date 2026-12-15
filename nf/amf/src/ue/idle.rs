@@ -103,8 +103,49 @@ impl Ue {
         };
         if !matches!(resumed, Resumed::Connected) {
             self.amf.remove_ue(self.amf_ue_ngap_id);
+            self.drop_held("the UE is not connected");
         }
         resumed
+    }
+
+    /// The sessions the SMFs asked to reach the UE for: those whose N2 setup
+    /// information is held (TS 23.502 §4.2.3.3), which the UE's answer sets
+    /// up (with those it has uplink data for) by activating them at their
+    /// SMFs. That information is taken: the activation renews it.
+    pub(super) fn take_requested_sessions(&mut self) -> Vec<u8> {
+        let mut psis = Vec::new();
+        for transfer in &mut self.held {
+            if transfer
+                .n2
+                .as_ref()
+                .is_some_and(|(kind, _)| kind == "PDU_RES_SETUP_REQ")
+                && self.sessions.contains_key(&transfer.pdu_session_id)
+            {
+                transfer.n2 = None;
+                psis.push(transfer.pdu_session_id);
+            }
+        }
+        psis
+    }
+
+    /// Deliver what was held for the UE, now connected: its N1 messages and
+    /// N2 information.
+    pub(super) async fn deliver_held(&mut self) -> Step<()> {
+        for transfer in std::mem::take(&mut self.held) {
+            if transfer.n1.is_some() || transfer.n2.is_some() {
+                tracing::info!(supi = ?self.supi, psi = transfer.pdu_session_id, "held N1N2 transfer delivered");
+                self.n1n2(transfer).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_held(&mut self, why: &str) {
+        for transfer in self.held.drain(..) {
+            if transfer.n1.is_some() {
+                tracing::warn!(supi = ?self.supi, psi = transfer.pdu_session_id, why, "held N1 message dropped");
+            }
+        }
     }
 
     /// UE-initiated deregistration from CM-IDLE (TS 24.501 §5.5.2.2): the
@@ -189,6 +230,7 @@ impl Ue {
                             _ => {
                                 tracing::info!(supi = ?self.supi, "no answer to paging");
                                 self.not_reached(std::mem::take(&mut unreached));
+                                self.drop_held("no answer to paging");
                                 None
                             }
                         };
@@ -241,9 +283,10 @@ impl Ue {
                         let p = level.min(8) - 1;
                         priority = Some(priority.map_or(p, |q| q.min(p)));
                     }
-                    if transfer.n1.is_some() {
-                        tracing::warn!(supi = ?self.supi, psi = transfer.pdu_session_id, "N1 message for a UE in CM-IDLE dropped");
-                    }
+                    // Held until the UE answers (TS 23.502 §4.2.3.3 step
+                    // 3a): its N2 setup information names a session to
+                    // set up, its N1 message goes to the UE once connected.
+                    self.held.push(transfer);
                     if paging.is_none() {
                         self.page(priority);
                         paging = Some((tokio::time::Instant::now() + t3513, PAGING_ATTEMPTS - 1));
@@ -392,12 +435,19 @@ impl Ue {
         }
 
         self.sync_sessions(ies.get(iei::PDU_SESSION_STATUS)).await;
-        // The sessions with uplink data, or all of them for data service.
-        let wanted: Vec<u8> = match ies.get(iei::UPLINK_DATA_STATUS) {
+        // The sessions with uplink data (or all of them, for data service
+        // without the UE saying which), and those the SMFs asked to reach
+        // the UE for (TS 23.502 §4.2.3.2 step 4): not every session because
+        // the UE answers paging.
+        let mut wanted: Vec<u8> = match ies.get(iei::UPLINK_DATA_STATUS) {
             Some(status) => psi_bitmap(status),
-            None if service_type == SERVICE_TYPE_SIGNALLING => Vec::new(),
+            None if matches!(service_type, SERVICE_TYPE_SIGNALLING | SERVICE_TYPE_MOBILE_TERMINATED) => Vec::new(),
             None => self.sessions.keys().copied().collect(),
         };
+        wanted.extend(self.take_requested_sessions());
+        wanted.sort_unstable();
+        wanted.dedup();
+        wanted.retain(|psi| self.sessions.contains_key(psi));
         let (setup, failed) = self.activate_sessions(wanted).await;
         let nas = self.service_accept(ies.get(iei::UPLINK_DATA_STATUS).is_some(), &failed)?;
         self.context_setup(nas, setup).await?;
@@ -551,6 +601,8 @@ impl Ue {
                     );
                     return self.session_setup_response(setup, failed).await;
                 }
+                // Delivered once the UE is connected.
+                Ok(Some(UeEvent::N1N2(transfer))) => self.held.push(transfer),
                 Ok(Some(other)) => {
                     tracing::debug!(event = ?std::mem::discriminant(&other), "ignored during context setup")
                 }

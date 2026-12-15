@@ -122,16 +122,14 @@ impl Ue {
         }
         self.sync_sessions(request.ies.get(iei::PDU_SESSION_STATUS)).await;
         let uplink_data = request.ies.get(iei::UPLINK_DATA_STATUS).map(psi_bitmap);
-        let wanted: Vec<u8> = if paged {
-            self.sessions.keys().copied().collect()
-        } else {
-            uplink_data
-                .iter()
-                .flatten()
-                .copied()
-                .filter(|p| self.sessions.contains_key(p))
-                .collect()
-        };
+        // The sessions with uplink data and those the SMFs asked to reach
+        // the UE for (TS 23.502 §4.2.3.3), not every session because it was
+        // paged.
+        let mut wanted: Vec<u8> = uplink_data.iter().flatten().copied().collect();
+        wanted.extend(self.take_requested_sessions());
+        wanted.sort_unstable();
+        wanted.dedup();
+        wanted.retain(|p| self.sessions.contains_key(p));
         let (setup, failed) = self.activate_sessions(wanted).await;
 
         // A new 5G-GUTI with each update (TS 33.501 §6.12.3).
@@ -147,7 +145,9 @@ impl Ue {
         let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
 
         tracing::info!(supi = ?self.supi, sessions = self.sessions.len(), "registration updated");
-        if registration_type.follow_on_request || !setup.is_empty() {
+        // Paged: the network has something for the UE, so the connection
+        // stays (TS 24.501 §5.5.1.3.4).
+        if registration_type.follow_on_request || !setup.is_empty() || paged {
             self.context_setup(nas, setup).await?;
             // REGISTRATION COMPLETE comes in CM-CONNECTED.
             self.accept_pending(accept);

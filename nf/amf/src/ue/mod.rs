@@ -256,6 +256,11 @@ pub(crate) struct Ue {
     pending: Option<configuration::Pending>,
     /// The UE answered paging: it gets a new 5G-GUTI once connected.
     new_guti_due: bool,
+    /// N1N2 transfers for the UE's PDU sessions that came while it was in
+    /// CM-IDLE, held while it is paged (TS 23.502 §4.2.3.3): the sessions
+    /// whose user plane the SMFs asked for, and N1 messages to deliver once
+    /// it is connected.
+    held: Vec<sessions::N1N2>,
     /// Its NSSAI or service area changed in CM-IDLE: the UE gets them
     /// once connected.
     nssai_due: bool,
@@ -338,6 +343,7 @@ impl Ue {
             old_guti: None,
             pending: None,
             new_guti_due: false,
+            held: Vec::new(),
             nssai_due: false,
             subscription_stale: false,
             sdm_subscription: None,
@@ -1275,6 +1281,7 @@ impl Ue {
 
     async fn registered(&mut self) -> Step<Leave> {
         self.send_n1_pending().await?;
+        self.deliver_held().await?;
         // A UE that answered paging gets a new 5G-GUTI (TS 33.501 §6.12.3);
         // one whose slices changed in CM-IDLE, its new NSSAI.
         let (new_guti, nssai) = (

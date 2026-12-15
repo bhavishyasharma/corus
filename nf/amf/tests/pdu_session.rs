@@ -661,6 +661,83 @@ async fn paging_on_downlink_data() {
     assert_eq!(sessions.0[0].pdu_session_id.0, 1);
 }
 
+/// Downlink data for one of two sessions: the paged UE's Service Request
+/// sets up that session's user plane, not the other's (TS 23.502
+/// §4.2.3.3).
+#[tokio::test]
+async fn paging_sets_up_only_the_session_with_downlink_data() {
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    for psi in [1, 2] {
+        let request = ue.protect(
+            header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+            &establishment_request(psi),
+        );
+        gnb.uplink_nas(amf_id, RAN_ID, request).await;
+        let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+            ..
+        }) = gnb.recv().await
+        else {
+            panic!("expected a PDU session resource setup request")
+        };
+        use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+        let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+        ue.read(&items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0);
+        gnb.send(setup_response(amf_id, psi)).await;
+        until("the downlink to the gNB", || {
+            last_far_action(upf) == Some(apply_action::FORW)
+        })
+        .await;
+    }
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    until("buffered downlink", || {
+        last_far_action(upf) == Some(apply_action::BUFF | apply_action::NOCP)
+    })
+    .await;
+
+    // Downlink data for the last session, 2.
+    upf.report_downlink_data().await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_Paging(_),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected paging")
+    };
+    let request = GmmMessage::new(GmmBody::ServiceRequest {
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        service_type: 2,
+        s_tmsi: MobileIdentity::STmsi(STmsi {
+            amf_set_id: guti.amf_set_id,
+            amf_pointer: guti.amf_pointer,
+            tmsi: guti.tmsi,
+        }),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED, &request);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_InitialContextSetup(ics),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected an initial context setup request")
+    };
+    use InitialContextSetupRequestProtocolIEs_EntryValue as C;
+    let sessions = find_ie!(ics.protocol_i_es, C::Id_PDUSessionResourceSetupListCxtReq).unwrap();
+    let psis: Vec<u8> = sessions.0.iter().map(|s| s.pdu_session_id.0).collect();
+    assert_eq!(psis, vec![2]);
+}
+
 /// REGISTRATION REQUEST for an update (TS 24.501 §8.2.6) with the UE's
 /// 5G-GUTI, integrity protected, the non-cleartext IEs in a ciphered NAS
 /// message container (§4.4.6).

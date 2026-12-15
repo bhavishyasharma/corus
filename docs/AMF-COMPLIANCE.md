@@ -243,12 +243,20 @@ log, so the gNB waits for an answer that never comes.
   the SMF's load or locality among several that match (the first is
   taken), and the H-SMF of a home-routed session, still configured (ADR
   0019).
-- [ ] **S2** N1N2 transfers for a UE in CM-IDLE (TS 23.502 §4.2.3.3 step
-  3a, 4): hold the N1 and N2 messages while paging and deliver them when
-  the UE comes back (today an N1 message is dropped); set up the user
-  plane of the sessions the SMFs asked for and those the UE has uplink
-  data for, not every session because it was paged. (SMF side: SMF C8,
-  C12; UPF side: UPF R6 buffering, UPF G4.)
+- [x] **S2** N1N2 transfers for a UE in CM-IDLE (TS 23.502 §4.2.3.3 step
+  3a, 4): held while the UE is paged (and while its context is set up
+  again), no longer an N1 message dropped. The UE's answer (Service
+  Request, or a registration update) sets up the user plane of the
+  sessions the SMFs sent N2 setup information for, activated at their
+  SMFs, and of those it has uplink data for: not every session because it
+  was paged (a mobile terminated Service Request without uplink data
+  status no longer counts as asking for all). Once connected, the held N1
+  messages (and other N2 information) are delivered. A paged UE's
+  registration update keeps the connection (TS 24.501 §5.5.1.3.4). Held
+  transfers go when paging gets no answer (the SMFs are told, as before)
+  or the UE does not get connected. Not yet: held transfers are not kept
+  in the UDSF context, so another worker restoring the UE does not have
+  them. (SMF side: SMF C8, C12; UPF side: UPF R6 buffering, UPF G4.)
 - [ ] **S3** PDU session ID already in use (TS 24.501 §5.4.5.2.5, TS 23.502
   §4.3.2.2.1 step 1): an INITIAL REQUEST for a PSI the AMF has a session
   for releases the old SM context at its SMF first (today the AMF
