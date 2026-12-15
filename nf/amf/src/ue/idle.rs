@@ -160,6 +160,10 @@ impl Ue {
         // The Paging Priority of what the UE is paged for, if any.
         let mut priority: Option<u8> = None;
         loop {
+            if let Some(deregistration) = self.deregistration.take() {
+                self.idle_deregistration_by_network(deregistration);
+                return Err(Abort::Gone);
+            }
             let wake = paging.map_or(deadline, |(next, _)| next.min(deadline));
             let event = match self.stashed.take() {
                 Some(r) => UeEvent::Reconnect(r),
@@ -241,6 +245,8 @@ impl Ue {
                         paging = Some((tokio::time::Instant::now() + t3513, PAGING_ATTEMPTS - 1));
                     }
                 }
+                // Acted on at the top of the loop.
+                UeEvent::Deregister(_) => {}
                 // Left over from the released connection.
                 other => tracing::debug!(event = ?std::mem::discriminant(&other), "ignored in CM-IDLE"),
             }

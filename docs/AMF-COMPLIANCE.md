@@ -89,14 +89,21 @@ log, so the gNB waits for an answer that never comes.
   are served. It carries a new 5G-GUTI for now; the Allowed NSSAI after a
   subscription change (U2), NITZ and LADN Information (S6) come with the
   items that need them.
-- [ ] **M3** Network-initiated deregistration (TS 24.501 §5.5.2.3, TS
-  23.502 §4.2.2.3.3): DEREGISTRATION REQUEST (UE terminated) with T3522,
-  re-registration required or a 5GMM cause, and the UE's DEREGISTRATION
-  ACCEPT; for a UE in CM-IDLE, paged first or deregistered implicitly.
-  Driven by the UDM's deregistration notification (today acknowledged and
-  only logged in `callback.rs`): `SUBSCRIPTION_WITHDRAWN` (cause #3 or
-  re-registration), `INITIAL_REGISTRATION` / `REREGISTRATION_REQUIRED`
-  and the old AMF's side of an AMF change (local release, no signalling).
+- [x] **M3** Network-initiated deregistration (TS 24.501 §5.5.2.3, TS
+  23.502 §4.2.2.3.3), driven by the UDM's deregistration notification
+  (`callback.rs`, 3GPP access only). `SUBSCRIPTION_WITHDRAWN` and
+  `REREGISTRATION_REQUIRED`: a UE in CM-CONNECTED gets DEREGISTRATION
+  REQUEST (UE terminated; re-registration required for the latter), sent
+  again on each T3522 expiry (new `t3522`, default 6 s); its DEREGISTRATION
+  ACCEPT, a collision with its own deregistration, or the fifth expiry ends
+  it, then N2 release and the sessions, policy associations and SMS context
+  go. A UE in CM-IDLE is deregistered implicitly, without paging; it finds
+  out with #9 on its next Service Request. `UE_INITIAL_REGISTRATION`: local
+  release, sessions released; `UE_REGISTRATION_AREA_CHANGE` and the
+  5GS-to-EPS reasons: local release, sessions and SMS context left to the
+  new serving node. Not yet: a 5GMM cause in the request (none is sent with
+  re-registration not required), deregistration from O&M, and UECM
+  deregistration or purge at the UDM (U3).
 - [ ] **M4** 5GMM STATUS and unprotected messages (TS 24.501 §7.4,
   §4.4.4.3): an unknown or unimplemented message type gets #97, one not
   compatible with the protocol state #98 (today both get #111). The

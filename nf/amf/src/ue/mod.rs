@@ -9,6 +9,7 @@
 
 mod configuration;
 pub(crate) mod context;
+mod deregistration;
 mod equipment;
 mod handover;
 mod idle;
@@ -20,6 +21,7 @@ mod sms;
 pub mod subscription;
 mod update;
 
+pub use deregistration::Deregistration;
 pub use handover::{Admitted, PathSwitch, Required};
 pub use policy::AmPolicyUpdate;
 pub(crate) use sessions::snssai_json;
@@ -138,6 +140,9 @@ pub enum UeEvent {
     /// An N1 message for no PDU session (UE policy, SMS), queued for the
     /// UE when a loop of the task receives this.
     N1Pending,
+    /// The UDM deregistered the UE (Nudm_UECM_DeregistrationNotification);
+    /// already noted when a loop of the task receives it.
+    Deregister(Deregistration),
 }
 
 /// Where the UE is: its TAI and NR cell (from User Location Information).
@@ -234,6 +239,11 @@ pub(crate) struct Ue {
     stashed: Option<Reconnect>,
     /// The UE's mobile reachable timer expired (for event exposure).
     implicitly_deregistered: bool,
+    /// The UDM's deregistration of the UE, not yet acted on.
+    deregistration: Option<Deregistration>,
+    /// The UE's PDU sessions moved to another AMF or the MME: not
+    /// released when its context is.
+    sessions_moved: bool,
     /// Saves the UE's context in the UDSF ([`context`]), once started.
     writer: Option<tokio::sync::watch::Sender<context::Keep>>,
     /// The context last handed to it.
@@ -283,6 +293,8 @@ impl Ue {
             pending_nas: Vec::new(),
             stashed: None,
             implicitly_deregistered: false,
+            deregistration: None,
+            sessions_moved: false,
             writer: None,
             last_kept: None,
             reachable_until: None,
@@ -376,10 +388,14 @@ impl Ue {
                     .deregistered(&self.amf.nf_instance_id.to_string(), supi, reason);
             }
         }
-        self.release_sessions().await;
+        if !self.sessions_moved {
+            self.release_sessions().await;
+        }
         self.delete_am_policy().await;
         self.delete_ue_policy().await;
-        self.deactivate_sms().await;
+        if !self.sessions_moved {
+            self.deactivate_sms().await;
+        }
         self.amf.remove_ue(self.amf_ue_ngap_id);
         tracing::debug!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, "UE context removed");
     }
@@ -772,7 +788,9 @@ impl Ue {
                     // Taken by `recv`.
                     | UeEvent::SmContextReleased(_)
                     | UeEvent::RadioCapability(_)
-                    | UeEvent::NasNotDelivered { .. },
+                    | UeEvent::NasNotDelivered { .. }
+                    // Noted by `recv`, acted on once registered.
+                    | UeEvent::Deregister(_),
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -957,6 +975,9 @@ impl Ue {
         // The UE's kept context is renewed before it would expire.
         let renew = self.amf.mobile_reachable() / 2;
         loop {
+            if let Some(deregistration) = self.deregistration.take() {
+                return self.network_deregistration(deregistration).await;
+            }
             self.keep(true, false);
             let renew_at = tokio::time::Instant::now() + renew;
             let wake = self.pending_deadline().map_or(renew_at, |d| d.min(renew_at));
@@ -1038,7 +1059,9 @@ impl Ue {
                     // Taken by `recv`.
                     | UeEvent::SmContextReleased(_)
                     | UeEvent::RadioCapability(_)
-                    | UeEvent::NasNotDelivered { .. },
+                    | UeEvent::NasNotDelivered { .. }
+                    // Acted on at the top of the loop.
+                    | UeEvent::Deregister(_),
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::SessionN2(n2)) => self.session_n2_info(n2).await,
@@ -1151,6 +1174,10 @@ impl Ue {
                 UeEvent::RadioCapability(radio) => {
                     self.radio_capability = Some(radio);
                     continue;
+                }
+                UeEvent::Deregister(deregistration) => {
+                    self.deregistration = Some(deregistration);
+                    return Some(UeEvent::Deregister(deregistration));
                 }
                 UeEvent::NasNotDelivered { nas, handover } => {
                     self.not_delivered(&nas, handover);

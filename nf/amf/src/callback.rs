@@ -2,8 +2,8 @@
 //! AM policy updates from the PCF (`PolicyUpdateNotification`, TS 29.507
 //! §4.2.4.2, `{notificationUri}/update`), and deregistration notifications
 //! from the UDM (`DeregistrationData`, TS 29.503 §5.3.2.3.2, at the
-//! `deregCallbackUri` of the UECM registration), which are acknowledged and
-//! logged: the AMF does not yet deregister the UE for them; and the UDSF's
+//! `deregCallbackUri` of the UECM registration), for which the AMF
+//! deregisters the UE ([`crate::ue::Deregistration`]); and the UDSF's
 //! notice that a kept UE context expired (`RecordNotification` of the
 //! Record's `callbackReference`, TS 29.598 §5.2.2.2.8), which implicitly
 //! deregisters the UE ([`crate::ue::context`]); and the SMF's notice that
@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::Amf;
 use crate::udsf::ForSbi;
-use crate::ue::{AmPolicyUpdate, UeEvent};
+use crate::ue::{AmPolicyUpdate, Deregistration, UeEvent};
 
 pub fn router(amf: Arc<Amf>) -> Router {
     Router::new()
@@ -131,12 +131,34 @@ async fn ue_context_expired(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// A `DeregistrationData` from the UDM.
-async fn dereg_notify(Path(supi): Path<String>, Json(data): Json<Value>) -> Result<StatusCode, SbiError> {
+/// A `DeregistrationData` from the UDM: the UE's task deregisters it
+/// ([`crate::ue::Deregistration`]). A UE the AMF no longer has is
+/// deregistered already.
+async fn dereg_notify(
+    State(amf): State<Arc<Amf>>,
+    Path(supi): Path<String>,
+    uri: http::Uri,
+    Json(data): Json<Value>,
+) -> Result<Response, SbiError> {
     let reason = data["deregReason"].as_str().ok_or_else(|| {
         SbiError::new(Cause::MandatoryIeMissing, "DeregistrationData: no deregReason")
             .with_invalid_param("/deregReason", "missing")
     })?;
-    tracing::info!(%supi, %reason, "deregistration notified by the UDM");
-    Ok(StatusCode::NO_CONTENT)
+    let access = data["accessType"].as_str().ok_or_else(|| {
+        SbiError::new(Cause::MandatoryIeMissing, "DeregistrationData: no accessType")
+            .with_invalid_param("/accessType", "missing")
+    })?;
+    tracing::info!(%supi, %reason, %access, "deregistration notified by the UDM");
+    // The AMF serves 3GPP access only.
+    let Some(deregistration) = Deregistration::for_reason(reason).filter(|_| access == "3GPP_ACCESS") else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    match amf.ue_for_sbi(&supi, &uri).await {
+        Some(ForSbi::Ue(ue)) => {
+            let _ = ue.send(UeEvent::Deregister(deregistration)).await;
+        }
+        Some(ForSbi::Redirect(redirect)) => return Ok(redirect),
+        None => {}
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
