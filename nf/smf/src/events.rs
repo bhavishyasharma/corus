@@ -86,7 +86,7 @@
 //! subscription data), or any UE (`anyUeInd`).
 //!
 //! Subscriptions are kept in the SMF's memory. The other events are not
-//! supported (SMF compliance F8d, F8e).
+//! supported (SMF compliance F8e).
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;

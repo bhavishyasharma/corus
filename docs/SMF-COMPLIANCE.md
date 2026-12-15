@@ -371,7 +371,7 @@ Items that need the UPF too name the item in
     reports.
   - Group subscriptions (`groupId`): sessions of UEs whose session
     management data has the internal group ID.
-- [ ] **F8d** The SMF events that need more design. Done:
+- [x] **F8d** The SMF events that needed more design:
   - [x] QOS_MON (ADR 0008; the UPF side is UPF F5). The PCF's QoS
     monitoring data (`qosMonDecs`, a PCC rule's `refQosMon`) becomes
     SRR 1 at the UPF: one control per data in use, on the QoS flows of
@@ -450,12 +450,14 @@ Items that need the UPF too name the item in
     reports that came in it (`usage-report-period`). Not built: `tws`,
     `targetPeriod`, `networkArea`, `appIds` and the gNB (`gNBId`).
 
-  Open: SMCC_EXP (needs SM congestion control).
+  SMCC_EXP moved to F8e: it needs SM congestion control first.
 - [ ] **F8e** SMF events that wait on what the core lacks: RED_TRANS_EXP
   (redundant transmission measurements from the UPF, UPF F11);
   UPF_EVENT (events the UPF exposes itself, which no UPF item covers
   yet); WLAN_INFO (trusted WLAN access); SATB_CH (satellite backhaul);
-  TRAFFIC_CORRELATION; ENERGY_USAGE_DATA.
+  TRAFFIC_CORRELATION; ENERGY_USAGE_DATA; SMCC_EXP (SM congestion
+  control experience, with `smNasFromSmf` in SIGNALLING_INFO: the SMF
+  has no SM congestion control, no back-off timers, to report on).
 - [x] **F9** LADN sessions (TS 23.501 §5.6.5): a DNN configured as an
   LADN is served only where the AMF says the UE is in its service area
   (`presenceInLadn`), else #46; the SMF subscribes at the AMF to the UE
