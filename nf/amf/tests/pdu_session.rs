@@ -6168,3 +6168,43 @@ async fn qos_flow_change_reported() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(other_notifications.try_recv().is_err(), "not its application");
 }
+
+/// SIGNALLING_INFO: the 5GSM messages the UE sends for its session (the
+/// PDU SESSION ESTABLISHMENT REQUEST once the session is established,
+/// then a PDU SESSION RELEASE REQUEST), each with when it came and the
+/// session's DNN and S-NSSAI.
+#[tokio::test]
+async fn signalling_info_reported() {
+    use serde_json::json;
+    let core = Core::start_with_smf().await;
+    let upf = core.upf.as_ref().unwrap();
+    let (uri, mut notifications) = notification_sink().await;
+    corus_sbi::client::SbiClient::new()
+        .unwrap()
+        .post::<_, serde_json::Value>(
+            &format!("{}/nsmf-event-exposure/v1/subscriptions", core.smf_api.as_ref().unwrap()),
+            &json!({ "anyUeInd": true, "notifId": "nas", "notifUri": uri, "eventSubs": [{ "event": "SIGNALLING_INFO" }] }),
+        )
+        .await
+        .unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let n = next_notification(&mut notifications).await;
+    let report = &n["eventNotifs"][0];
+    assert_eq!(report["event"], "SIGNALLING_INFO");
+    assert_eq!(report["smNasFromUe"]["smNasType"], "PDU SESSION ESTABLISHMENT REQUEST");
+    assert!(report["smNasFromUe"]["timeStamp"].is_string());
+    assert_eq!(report["dnns"], json!(["internet"]));
+    assert!(report["snssais"][0]["sst"].is_number());
+
+    gsm_up(&gnb, &mut ue, amf_id, GsmMessage::new(1, 3, GsmBody::ReleaseRequest)).await;
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(
+        n["eventNotifs"][0]["smNasFromUe"]["smNasType"],
+        "PDU SESSION RELEASE REQUEST"
+    );
+}

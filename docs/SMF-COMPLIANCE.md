@@ -427,10 +427,17 @@ Items that need the UPF too name the item in
     (`simConnFailEvent`). Simultaneous connectivity through a
     branching point or UL CL (TS 23.548 EAS relocation) is not built
     (F5b).
+  - [x] SIGNALLING_INFO. Each 5GSM message the SMF has from the UE for
+    a session (`smNasFromUe`: its TS 24.501 name as `smNasType`, and
+    when it came), with the session's `dnns` and `snssais`. The PDU
+    SESSION ESTABLISHMENT REQUEST is reported once the session is
+    established, at the V-SMF too for a home-routed one. Not reported:
+    messages before there is a session (a rejected request, DN-AAA
+    authentication), and `smNasFromSmf`, which is for messages SM
+    congestion control applied to (SMCC_EXP's prerequisite).
 
-  Open:
-  DISPERSION (`transacInfos`, `dataVolInfoData`); SMCC_EXP (needs SM congestion control);
-  SIGNALLING_INFO.
+  Open: DISPERSION (`transacInfos`, `dataVolInfoData`); SMCC_EXP
+  (needs SM congestion control).
 - [ ] **F8e** SMF events that wait on what the core lacks: RED_TRANS_EXP
   (redundant transmission measurements from the UPF, UPF F11);
   UPF_EVENT (events the UPF exposes itself, which no UPF item covers

@@ -49,6 +49,13 @@
 //!   new rule's off the default one, a removed rule's back to it), with
 //!   the new `qfi`, the rule's `appId` and its IP `flowDescs`;
 //!   `appIds` and `flowDescs` narrow a subscription.
+//! - `SIGNALLING_INFO`: a 5GSM message came from the UE for the session
+//!   (`smNasFromUe`: its TS 24.501 name, such as `PDU SESSION
+//!   MODIFICATION REQUEST`, and when it came), with the session's DNN and
+//!   S-NSSAI (`dnns`, `snssais`). The PDU SESSION ESTABLISHMENT REQUEST
+//!   is reported once the session is established; what comes before
+//!   there is a session (a rejected request, the DN-AAA authentication)
+//!   is not.
 //! - `SIM_CONN_FAIL`: an SSC mode 3 session told to move to another
 //!   anchor (ADR 0018) goes with no new session in its place, so the UE
 //!   never had both: when its address lifetime ends, or when it is
@@ -112,7 +119,9 @@ const QOS_MON: &str = "QOS_MON";
 const ROUTE_OUTCOME: &str = "TRAFF_ROUTE_REQ_OUTCOME";
 const QOS_FLOW_CHANGE: &str = "QOS_FLOW_CHANGE";
 const SIM_CONN_FAIL: &str = "SIM_CONN_FAIL";
+const SIGNALLING: &str = "SIGNALLING_INFO";
 const SUPPORTED: &[&str] = &[
+    SIGNALLING,
     SIM_CONN_FAIL,
     QOS_FLOW_CHANGE,
     ROUTE_OUTCOME,
@@ -170,6 +179,9 @@ pub(crate) enum Happened {
     /// The session was released in an SSC mode 3 anchor change before a
     /// new session took its place.
     SimConnFailure,
+    /// A 5GSM message came from the UE: the session's
+    /// [`Session::with_sm_nas_from_ue`].
+    Signalling,
     /// The access network failed the session: the session's
     /// [`Session::with_comm_failure`].
     CommFailure,
@@ -210,6 +222,7 @@ impl Happened {
             Happened::RouteOutcome => ROUTE_OUTCOME,
             Happened::QosFlowChange => QOS_FLOW_CHANGE,
             Happened::SimConnFailure => SIM_CONN_FAIL,
+            Happened::Signalling => SIGNALLING,
         }
     }
 }
@@ -261,6 +274,8 @@ pub(crate) struct Session {
     traffic: Vec<crate::qos::Traffic>,
     /// Traffic that went to another QoS flow.
     flow_change: Option<crate::qos::Traffic>,
+    /// A 5GSM message from the UE: its name and when it came.
+    sm_nas: Option<(&'static str, DateTime<Utc>)>,
 }
 
 impl Session {
@@ -279,6 +294,12 @@ impl Session {
     /// With QoS flow `qfi`'s measurement (`dlDelays`, `ulDataRate`, ...).
     pub fn with_qos_measurement(mut self, qfi: u8, measured: serde_json::Map<String, Value>) -> Self {
         self.qos_measurement = Some((qfi, measured));
+        self
+    }
+
+    /// With the 5GSM message `name` that came from the UE at `at`.
+    pub fn with_sm_nas_from_ue(mut self, name: &'static str, at: DateTime<Utc>) -> Self {
+        self.sm_nas = Some((name, at));
         self
     }
 
@@ -320,6 +341,7 @@ impl From<&SmContext> for Session {
             route_outcome: None,
             traffic: c.qos.traffic(),
             flow_change: None,
+            sm_nas: None,
         }
     }
 }
@@ -739,6 +761,15 @@ fn report(happened: Happened, session: &Session, upfs: &[Value]) -> Option<Value
         }
         Happened::UpfInfo => r["upfInfo"] = upfs.get(session.upf)?.clone(),
         Happened::RouteOutcome => r["traffRouteReqOutcome"] = session.route_outcome.clone()?,
+        Happened::Signalling => {
+            let (name, at) = session.sm_nas?;
+            r["smNasFromUe"] = json!({
+                "smNasType": name,
+                "timeStamp": at.to_rfc3339_opts(SecondsFormat::Millis, true),
+            });
+            r["dnns"] = json!([session.dnn]);
+            r["snssais"] = json!([crate::pdu_session::snssai_json(&session.s_nssai)]);
+        }
         Happened::SimConnFailure => {
             r["dnn"] = json!(session.dnn);
             r["snssai"] = crate::pdu_session::snssai_json(&session.s_nssai);

@@ -113,6 +113,7 @@ pub(crate) async fn admit(
     let request = GsmMessage::decode(&n1.body).map_err(|e| {
         SbiError::new(Cause::InvalidMsgFormat, format!("n1SmMsg: {e}")).with_invalid_param("/n1SmMsg", "not 5GSM")
     })?;
+    let requested_at = chrono::Utc::now();
     let (psi, pti) = (request.pdu_session_id, request.pti);
     let GsmBody::EstablishmentRequest {
         integrity_protection_max_data_rate,
@@ -301,6 +302,7 @@ pub(crate) async fn admit(
         framed_ip: None,
         aaa_identity: None,
         home,
+        requested_at,
     };
     Ok(Ok(e))
 }
@@ -358,6 +360,8 @@ pub(crate) struct Establishing {
     pub aaa_identity: Option<Vec<u8>>,
     /// The V-SMF, for a home-routed session (ADR 0019).
     pub home: Option<session::HomeRouted>,
+    /// When the PDU SESSION ESTABLISHMENT REQUEST came (SIGNALLING_INFO).
+    pub requested_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// The 201 for a new SM context.
@@ -398,6 +402,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         framed_ip,
         aaa_identity,
         home,
+        requested_at,
     } = e;
     let Some(dnn) = smf.dnn(&dnn_name, &s_nssai) else {
         return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
@@ -805,6 +810,10 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         .insert(reference.clone(), context.clone());
     smf.keep(&reference);
     smf.events.established(&(&context).into());
+    smf.events.happened(
+        &crate::events::Session::from(&context).with_sm_nas_from_ue(gsm::ue_message_name(&request), requested_at),
+        &[crate::events::Happened::Signalling],
+    );
     // The old session of an SSC mode 3 move has its successor: the UE has
     // both at once (ADR 0018).
     if let Some(old) = old_psi {
@@ -1383,6 +1392,11 @@ async fn update(
     if let Some(n1) = part(data.n1_sm_msg.as_ref()) {
         let message = GsmMessage::decode(&n1.body)
             .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("n1SmMsg: {e}")))?;
+        smf.events.happened(
+            &crate::events::Session::from(&context)
+                .with_sm_nas_from_ue(gsm::ue_message_name(&message), chrono::Utc::now()),
+            &[crate::events::Happened::Signalling],
+        );
         // A visited session's H-SMF answers the UE (ADR 0019).
         if context.visited.is_some() {
             let answer = crate::visited::from_ue(&smf, reference, &context, n1.body.clone(), message).await;

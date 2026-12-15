@@ -136,6 +136,22 @@ pub fn select_ssc_mode(requested: Option<u8>, subscribed: &[u8], emergency: bool
     }
 }
 
+/// The TS 24.501 name of a 5GSM message a UE sends (`smNasType` in
+/// SIGNALLING_INFO); `OTHER` for a message the SMF does not decode.
+pub fn ue_message_name(message: &GsmMessage) -> &'static str {
+    match message.body {
+        GsmBody::EstablishmentRequest { .. } => "PDU SESSION ESTABLISHMENT REQUEST",
+        GsmBody::AuthenticationComplete { .. } => "PDU SESSION AUTHENTICATION COMPLETE",
+        GsmBody::ModificationRequest => "PDU SESSION MODIFICATION REQUEST",
+        GsmBody::ModificationComplete => "PDU SESSION MODIFICATION COMPLETE",
+        GsmBody::ModificationCommandReject { .. } => "PDU SESSION MODIFICATION COMMAND REJECT",
+        GsmBody::ReleaseRequest => "PDU SESSION RELEASE REQUEST",
+        GsmBody::ReleaseComplete => "PDU SESSION RELEASE COMPLETE",
+        GsmBody::Status { .. } => "5GSM STATUS",
+        _ => "OTHER",
+    }
+}
+
 /// A PDU SESSION MODIFICATION COMMAND moving an SSC mode 3 session to
 /// another anchor (TS 23.502 §4.3.5.2): cause #39 "reactivation requested",
 /// and the PDU session address lifetime, in seconds, in the extended PCO

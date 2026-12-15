@@ -75,6 +75,7 @@ pub(crate) async fn create(
     let request = GsmMessage::decode(&n1.body).map_err(|e| {
         SbiError::new(Cause::InvalidMsgFormat, format!("n1SmMsg: {e}")).with_invalid_param("/n1SmMsg", "not 5GSM")
     })?;
+    let requested_at = chrono::Utc::now();
     let (psi, pti) = (request.pdu_session_id, request.pti);
     if !matches!(request.body, GsmBody::EstablishmentRequest { .. }) {
         return Err(SbiError::new(
@@ -266,6 +267,11 @@ pub(crate) async fn create(
         .insert(reference.clone(), context.clone());
     smf.keep(&reference);
     smf.events.established(&(&context).into());
+    smf.events.happened(
+        &crate::events::Session::from(&context)
+            .with_sm_nas_from_ue(crate::gsm::ue_message_name(&request), requested_at),
+        &[crate::events::Happened::Signalling],
+    );
     tracing::info!(%supi, psi, v_upf = %edge.n3, h_upf = %h_upf, "visited PDU session created");
     let n2 = context.setup_transfer();
     let smf2 = smf.clone();
