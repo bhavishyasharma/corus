@@ -308,7 +308,7 @@ pub struct Failure {
 }
 
 /// A QoS flow other than the default one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Flow {
     pub qfi: u8,
     pub qos: QosData,

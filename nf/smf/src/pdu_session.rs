@@ -63,6 +63,10 @@ async fn create(
     uri: Uri,
     Multipart { json: data, parts }: Multipart<SmContextCreateData>,
 ) -> Result<Response, SbiError> {
+    // A home-routed session: this SMF is its V-SMF (ADR 0019).
+    if data.h_smf_uri.is_some() {
+        return crate::visited::create(&smf, api_root(&headers, &uri), data, &parts).await;
+    }
     let e = match admit(&smf, api_root(&headers, &uri), data, &parts, None).await? {
         Ok(e) => e,
         Err(Rejected(psi, pti, gsm_cause, sbi_cause)) => return Ok(create_error(psi, pti, gsm_cause, sbi_cause)),
@@ -578,6 +582,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         ssc_mode,
         relocating: None,
         home: home.clone(),
+        visited: None,
         upf,
         subscribed,
         charging_characteristics: subscription.and_then(|s| s.charging_characteristics),
@@ -920,8 +925,12 @@ pub(crate) enum Charged {
 /// asked to notify again.
 const PAGING_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn create_error(psi: u8, pti: u8, gsm_cause: u8, sbi_cause: &str) -> Response {
-    let reject = gsm::establishment_reject(psi, pti, gsm_cause);
+pub(crate) fn create_error(psi: u8, pti: u8, gsm_cause: u8, sbi_cause: &str) -> Response {
+    create_error_with(sbi_cause, gsm::establishment_reject(psi, pti, gsm_cause))
+}
+
+/// [`create_error`] with a reject made elsewhere (an H-SMF's, ADR 0019).
+pub(crate) fn create_error_with(sbi_cause: &str, reject: Vec<u8>) -> Response {
     let body = json!({
         "error": { "status": 403, "cause": sbi_cause },
         "n1SmMsg": { "contentId": "n1SmMsg" },
@@ -1304,29 +1313,39 @@ async fn update(
     if let Some(n1) = part(data.n1_sm_msg.as_ref()) {
         let message = GsmMessage::decode(&n1.body)
             .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("n1SmMsg: {e}")))?;
-        return Ok(match ue_message(&smf, reference, &context, message).await {
-            UeAnswer::None => StatusCode::NO_CONTENT.into_response(),
-            UeAnswer::N1(n1) => Multipart::new(
-                json!({ "n1SmMsg": { "contentId": "n1SmMsg" } }),
-                vec![Part::new("n1SmMsg", NAS, n1)],
-            )
-            .into_response(),
-            // With the gNB's part of the release.
-            UeAnswer::Release(command) => {
-                let body = json!({
-                    "n1SmMsg": { "contentId": "n1SmMsg" },
-                    "n2SmInfo": { "contentId": "n2SmInfo" },
-                    "n2SmInfoType": info_type::PDU_RES_REL_CMD,
-                });
-                let parts = vec![
-                    Part::new("n1SmMsg", NAS, command),
-                    Part::new("n2SmInfo", NGAP, n2::release_command_transfer()),
-                ];
-                Multipart::new(body, parts).into_response()
-            }
-        });
+        // A visited session's H-SMF answers the UE (ADR 0019).
+        if context.visited.is_some() {
+            let answer = crate::visited::from_ue(&smf, reference, &context, n1.body.clone(), message).await;
+            return Ok(answer_response(answer));
+        }
+        return Ok(answer_response(ue_message(&smf, reference, &context, message).await));
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The answer to a 5GSM message from the UE, for the AMF.
+pub(crate) fn answer_response(answer: UeAnswer) -> Response {
+    match answer {
+        UeAnswer::None => StatusCode::NO_CONTENT.into_response(),
+        UeAnswer::N1(n1) => Multipart::new(
+            json!({ "n1SmMsg": { "contentId": "n1SmMsg" } }),
+            vec![Part::new("n1SmMsg", NAS, n1)],
+        )
+        .into_response(),
+        // With the gNB's part of the release.
+        UeAnswer::Release(command) => {
+            let body = json!({
+                "n1SmMsg": { "contentId": "n1SmMsg" },
+                "n2SmInfo": { "contentId": "n2SmInfo" },
+                "n2SmInfoType": info_type::PDU_RES_REL_CMD,
+            });
+            let parts = vec![
+                Part::new("n1SmMsg", NAS, command),
+                Part::new("n2SmInfo", NGAP, n2::release_command_transfer()),
+            ];
+            Multipart::new(body, parts).into_response()
+        }
+    }
 }
 
 /// What the SMF answers a 5GSM message from the UE with.
@@ -1584,6 +1603,11 @@ impl Smf {
     /// cannot be set up.
     async fn prepare_access(&self, context: &SmContext, tac: Option<&str>) -> Option<session::Access> {
         let (supi, psi) = (&context.supi, context.pdu_session_id);
+        // A visited session keeps its V-UPF (ADR 0019): changing it is not
+        // done yet.
+        if context.visited.is_some() {
+            return None;
+        }
         match tac.and_then(|tac| self.access_change(context, tac))? {
             None => Some(session::Access::Anchor),
             Some(upf) => match session::establish_edge(self.n4(upf), upf, self.next_seid(), context.upf_n3).await {
@@ -2407,6 +2431,12 @@ impl Smf {
     pub(crate) async fn flows_failed(self: Arc<Self>, reference: String, qfis: Vec<u8>) {
         let Ok(c) = self.context(&reference) else { return };
         let (supi, psi) = (&c.supi, c.pdu_session_id);
+        // A visited session's flows are the H-SMF's; it is not told yet
+        // (ADR 0019).
+        if c.visited.is_some() {
+            tracing::warn!(%supi, psi, ?qfis, "QoS flows of a visited session failed at the access network");
+            return;
+        }
         if qfis.contains(&gsm::DEFAULT_QFI) {
             tracing::warn!(%supi, psi, "the gNB could not set up the default QoS flow; session released");
             self.release_by_network(&reference, cause::INSUFFICIENT_RESOURCES).await;
@@ -2820,6 +2850,7 @@ async fn release(State(smf): State<Arc<Smf>>, Path(reference): Path<String>) -> 
     }
     let context = smf.context(&reference)?;
     tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "PDU session released by the AMF");
+    smf.release_at_h_smf(&context).await;
     smf.remove(&reference, false).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2940,7 +2971,7 @@ impl Smf {
     }
 
     /// Forget an intermediate UPF's PFCP session: its SEID and TEIDs.
-    fn forget_edge(&self, edge: &session::Edge) {
+    pub(crate) fn forget_edge(&self, edge: &session::Edge) {
         let n4 = self.n4(edge.upf);
         n4.set_remote_seid(edge.local_seid, None);
         n4.release_teid(edge.n3.teid);
@@ -3077,6 +3108,9 @@ impl Smf {
             }
         }
         self.n4(context.upf).release_teid(context.upf_n3.teid);
+        if let Some(v) = &context.visited {
+            self.n4(context.upf).release_teid(v.n9.teid);
+        }
         if let Some(teid) = context.indirect_forwarding {
             self.n4(context.access().0).release_teid(teid);
         }
@@ -3514,6 +3548,8 @@ impl Smf {
     /// the command at all, the session is released here too.
     pub(crate) async fn release_by_network(self: &Arc<Self>, reference: &str, gsm_cause: u8) {
         let Ok(context) = self.context(reference) else { return };
+        // A visited session goes at its H-SMF too (ADR 0019).
+        self.release_at_h_smf(&context).await;
         let command = gsm::release_command(context.pdu_session_id, 0, gsm_cause);
         let n2 = context
             .gnb_n3
@@ -3580,7 +3616,7 @@ impl Smf {
     /// [`Smf::n1n2_transfer`], with the skip indicator if `skip_ind`: the
     /// AMF does not page a UE in CM-IDLE for the N1 message, and answers
     /// `N1_MSG_NOT_TRANSFERRED`.
-    async fn n1n2_transfer_with(
+    pub(crate) async fn n1n2_transfer_with(
         &self,
         context: &UeSession,
         n1: Option<Vec<u8>>,
@@ -3997,6 +4033,7 @@ pub(crate) mod tests {
             ssc_mode: gsm::SSC_MODE_1,
             relocating: None,
             home: None,
+            visited: None,
             upf: 0,
             subscribed: None,
             charging_characteristics: None,

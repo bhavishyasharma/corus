@@ -23,7 +23,7 @@ pub enum Protection {
 
 impl Protection {
     /// From `UpIntegrity` or `UpConfidentiality` (TS 29.571).
-    fn from_sbi(v: &Value) -> Option<Self> {
+    pub(crate) fn from_sbi(v: &Value) -> Option<Self> {
         match v.as_str()? {
             "REQUIRED" => Some(Protection::Required),
             "PREFERRED" => Some(Protection::Preferred),

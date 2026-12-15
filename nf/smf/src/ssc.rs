@@ -34,7 +34,13 @@ impl Smf {
 
     async fn relocate_anchor_now(self: &Arc<Self>, reference: &str) {
         let Ok(c) = self.context(reference) else { return };
-        if c.ssc_mode == gsm::SSC_MODE_1 || c.relocating.is_some() || c.emergency {
+        // Not in a home-routed session (ADR 0019): its anchor is the H-SMF's.
+        if c.ssc_mode == gsm::SSC_MODE_1
+            || c.relocating.is_some()
+            || c.emergency
+            || c.home.is_some()
+            || c.visited.is_some()
+        {
             return;
         }
         let Some(tac) = c.tac.as_deref() else { return };

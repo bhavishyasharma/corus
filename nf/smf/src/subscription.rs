@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::Smf;
 use crate::config::DnnConfig;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionPolicy {
     pub ambr_uplink_kbps: u32,
     pub ambr_downlink_kbps: u32,

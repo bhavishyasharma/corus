@@ -56,7 +56,7 @@ pub enum Relocating {
 }
 
 /// One PDU session; kept in the UDSF as JSON ([`crate::kept`]).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SmContext {
     pub supi: String,
     pub pdu_session_id: u8,
@@ -220,6 +220,10 @@ pub struct SmContext {
     /// and N1 and N2 go through the V-SMF, not the AMF.
     #[serde(default)]
     pub home: Option<HomeRouted>,
+    /// A visited session's H-SMF (ADR 0019): this SMF is its V-SMF, and
+    /// its UPF the V-UPF, an edge in front of the H-SMF's anchor.
+    #[serde(default)]
+    pub visited: Option<Visited>,
     /// The gNB-side UPF an N2 handover's target is prepared with, if the
     /// target's tracking area needs a change of it (ADR 0016): it takes
     /// over when the UE arrives.
@@ -283,6 +287,15 @@ impl SmContext {
         self.edge.into_iter().chain(self.handover_access.and_then(Access::edge))
     }
 
+    /// The flows other than the default one that the access network sets
+    /// up: the H-SMF's, for a visited session.
+    pub fn an_flows(&self) -> Vec<crate::qos::Flow> {
+        match &self.visited {
+            Some(v) => v.flows.clone(),
+            None => self.qos.flows(),
+        }
+    }
+
     /// The session's PDU Session Resource Setup Request Transfer: the
     /// UPF's tunnel, the Session-AMBR, the default QoS flow and the PCC
     /// rules' flows.
@@ -296,7 +309,7 @@ impl SmContext {
             ),
             p.five_qi,
             p.arp,
-            &self.qos.flows(),
+            &self.an_flows(),
             &self.up_security,
             self.pdu_session_type,
         )
@@ -312,6 +325,20 @@ pub struct HomeRouted {
     pub vsmf_id: Option<String>,
     /// The V-UPF's N9 tunnel (`vcnTunnelInfo`): the anchor's downlink.
     pub v_upf: Tunnel,
+}
+
+/// The H-SMF of a visited session (ADR 0019).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Visited {
+    /// The session's resource at the H-SMF (`.../pdu-sessions/{ref}`).
+    pub h_smf_uri: String,
+    /// The H-UPF's tunnel (`hcnTunnelInfo`): the V-UPF's uplink.
+    pub h_upf: Tunnel,
+    /// The V-UPF's N9 tunnel (`vcnTunnelInfo`): the H-UPF's downlink.
+    pub n9: Tunnel,
+    /// The flows other than the default one, as the H-SMF gave them: what
+    /// the access network sets up.
+    pub flows: Vec<crate::qos::Flow>,
 }
 
 /// A PDU SESSION MODIFICATION COMMAND or RELEASE COMMAND waiting for the
@@ -812,6 +839,13 @@ const N9_CHOOSE_ID: u8 = 2;
 /// drops it until the gNB's tunnel is known, as at the anchor. The QFIs go
 /// with the packets, so the edge needs no QoS rules of its own.
 pub async fn establish_edge(n4: &N4, upf: usize, local_seid: u64, anchor: Tunnel) -> Result<Edge, N4Error> {
+    establish_edge_to(n4, upf, local_seid, Some(anchor)).await
+}
+
+/// [`establish_edge`], with the anchor not known yet (a V-UPF before the
+/// H-SMF answers, ADR 0019): FAR 1 drops the uplink until
+/// [`forward_uplink`].
+pub async fn establish_edge_to(n4: &N4, upf: usize, local_seid: u64, anchor: Option<Tunnel>) -> Result<Edge, N4Error> {
     let n3 = n4.n3_f_teid(Some(N3_CHOOSE_ID))?;
     let n9 = match n4.n3_f_teid(Some(N9_CHOOSE_ID)) {
         Ok(f) => f,
@@ -856,18 +890,21 @@ pub async fn establish_edge(n4: &N4, upf: usize, local_seid: u64, anchor: Tunnel
     );
     let uplink_far = Ie::grouped(
         t::CREATE_FAR,
-        vec![
-            ies::far_id(1),
-            ies::apply_action(apply_action::FORW),
-            Ie::grouped(
-                t::FORWARDING_PARAMETERS,
-                vec![
-                    ies::destination_interface(interface::CORE),
-                    ies::interface_type(ies::interface_type::N9),
-                    anchor.outer_header().to_ie(),
-                ],
-            ),
-        ],
+        match anchor {
+            Some(anchor) => vec![
+                ies::far_id(1),
+                ies::apply_action(apply_action::FORW),
+                Ie::grouped(
+                    t::FORWARDING_PARAMETERS,
+                    vec![
+                        ies::destination_interface(interface::CORE),
+                        ies::interface_type(ies::interface_type::N9),
+                        anchor.outer_header().to_ie(),
+                    ],
+                ),
+            ],
+            None => vec![ies::far_id(1), ies::apply_action(apply_action::DROP)],
+        },
     );
     let downlink_far = Ie::grouped(
         t::CREATE_FAR,
@@ -1864,6 +1901,30 @@ fn created_or_given(response: &Message, pdr_id: u64, given: &FTeid) -> Result<Tu
         }),
         _ => created_f_teid(response, pdr_id),
     }
+}
+
+/// Forward an edge's uplink (FAR 1) over N9 to `anchor`: a V-UPF's, once
+/// the H-SMF has given its anchor's tunnel (ADR 0019).
+pub async fn forward_uplink(n4: &N4, upf_seid: u64, anchor: Tunnel) -> Result<(), N4Error> {
+    let update = vec![
+        ies::far_id(1),
+        ies::apply_action(apply_action::FORW),
+        Ie::grouped(
+            t::UPDATE_FORWARDING_PARAMETERS,
+            vec![
+                ies::destination_interface(interface::CORE),
+                ies::interface_type(ies::interface_type::N9),
+                anchor.outer_header().to_ie(),
+            ],
+        ),
+    ];
+    n4.request(
+        m::SESSION_MODIFICATION_REQUEST,
+        Some(upf_seid),
+        vec![Ie::grouped(t::UPDATE_FAR, update)],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Forward downlink traffic to the gNB's tunnel (PFCP Session Modification),

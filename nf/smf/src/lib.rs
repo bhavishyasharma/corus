@@ -35,6 +35,7 @@ pub mod subscription;
 pub mod udm;
 pub mod ue_qos;
 pub mod upf;
+pub mod visited;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -100,6 +101,9 @@ pub struct Smf {
     /// Sessions being authenticated by their DN-AAA, by SM context
     /// reference ([`secondary`]).
     authenticating: Mutex<HashMap<String, secondary::Authenticating>>,
+    /// Visited sessions whose H-SMF waits for the UE's answer to a
+    /// command, by SM context reference ([`visited`]).
+    vsmf_waiting: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Vec<u8>>>>,
     next_seid: AtomicU64,
     /// Identifies each network command sent to a UE.
     next_command: AtomicU64,
@@ -467,6 +471,7 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
         nf_instance_id,
         contexts: Mutex::default(),
         authenticating: Mutex::default(),
+        vsmf_waiting: Mutex::default(),
         next_seid: AtomicU64::new(u64::from(u32::from_be_bytes(seid)) << 16 | 1),
         next_command: AtomicU64::new(1),
         next_charging_id: std::sync::atomic::AtomicU32::new(u32::from_be_bytes(seid) | 1),
@@ -591,6 +596,7 @@ impl Serving {
             self.listener,
             pdu_session::router(smf.clone())
                 .merge(home::router(smf.clone()))
+                .merge(visited::router(smf.clone()))
                 .merge(events::router(smf)),
             shutdown,
         )

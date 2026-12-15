@@ -74,6 +74,16 @@ pub fn select(
         .map(|(i, _)| i)
 }
 
+/// The index of a UPF to terminate N3 for a session in `slice` of a UE in
+/// tracking area `tac` (if known), whatever its DNN: a V-UPF (ADR 0019).
+pub fn select_access(upfs: &[Upf], slice: &SNssai, tac: Option<&str>, load: impl Fn(usize) -> usize) -> Option<usize> {
+    upfs.iter()
+        .enumerate()
+        .filter(|(_, u)| u.n4.is_associated() && u.serves_access(slice, tac))
+        .min_by_key(|(i, _)| (load(*i), *i))
+        .map(|(i, _)| i)
+}
+
 /// The index of the intermediate UPF for a session in `slice` of a UE in
 /// tracking area `tac`, when no anchor serves that area (ADR 0016): of
 /// those associated that serve the area and the slice, the least loaded.

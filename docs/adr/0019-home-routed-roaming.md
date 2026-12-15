@@ -236,6 +236,43 @@ Each lands with its tests and passes CI before the next:
 - A UE-requested QoS change the PCF refuses gets its MODIFICATION REJECT
   through `NW_REQ_PDU_SES_MOD`, as N1 alone.
 
+## Step 3 as built
+
+- An `sm-contexts` create with `hSmfUri` goes to `visited.rs`.
+  - `hSmfUri` is taken as the H-SMF's Nsmf_PDUSession API URI; an API
+    root works too.
+  - The V-UPF is chosen by slice and tracking area (`select_access`).
+    Its edge session starts with the uplink dropped. Once the H-SMF
+    answers, FAR 1 is pointed at `hcnTunnelInfo`.
+  - `PduSessionCreateData` is the AMF's `SmContextCreateData` without its
+    AMF-only IEs, plus `vsmfId`, `vsmfPduSessionUri`
+    (`/nsmf-callback/v1/vsmf/{ref}`), `vcnTunnelInfo` and the UE's
+    request as `n1SmInfoFromUe`.
+- The SM context is an ordinary one whose UPF is the V-UPF. `visited`
+  holds the H-SMF's session URI, the H-UPF's and the V-UPF's N9 tunnels,
+  and the H-SMF's QoS flows. The Session-AMBR and the default flow's QoS
+  go in the context's policy, so N2 is built as for any session.
+  - The UE's address is shown but not the V-SMF's to give back.
+  - No UDM, PCF or CHF.
+- **5GSM from the UE:**
+  - The UE's answer to a command the H-SMF is waiting on goes to that
+    waiting `/modify` callback.
+  - An answer to the V-SMF's own release command is handled locally.
+  - Anything else goes to the H-SMF's `/modify`. If the H-SMF can't be
+    reached, the V-SMF answers it itself.
+- **The H-SMF's `/modify`:**
+  - It sends the command to the AMF, with a PDU Session Resource Modify
+    or Release Command built from the flows when the user plane is up.
+  - It waits for the UE's answer, retransmitting on T3591 or T3592.
+- **Releases:**
+  - A release by the AMF, or one the V-SMF starts (its V-UPF lost), is
+    also sent to the H-SMF's `/release`.
+- **Mobility:** path switches and user plane changes stay on the V-UPF.
+  Not yet:
+  - a V-UPF change;
+  - telling the H-SMF about flows the access network failed;
+  - `ueLocation` updates.
+
 ## Not done
 
 - **The SEPP and N32:** the SMFs talk directly, or through the SCP.

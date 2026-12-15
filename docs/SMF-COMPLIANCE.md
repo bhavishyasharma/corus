@@ -308,7 +308,17 @@ Items that need the UPF too name the item in
     and releases (`NW_REQ_PDU_SES_REL`); the UE's answer in the V-SMF's
     answer ends the procedure. The V-SMF retransmits to the UE.
     `ueLocation` is not used yet.
-  - [ ] V-SMF.
+  - [x] V-SMF (`nf/smf/src/visited.rs`): an `sm-contexts` create with
+    `hSmfUri` sets up the V-UPF as an edge, creates the session at the
+    H-SMF, points the V-UPF's uplink at `hcnTunnelInfo`, and sends the
+    H-SMF's accept with N2 built from `qosFlowsSetupList`; the H-SMF's
+    reject goes to the UE. The UE's 5GSM messages go to the H-SMF's
+    `/modify`; its `/modify` callbacks (modification, release) go to the
+    UE with N2 from the flows, answered with the UE's answer; its
+    RELEASED notification and the AMF's release end the session at both.
+    User plane deactivation and activation and path switches stay on the
+    V-UPF. Not yet: a V-UPF change, flows the access network failed
+    reported to the H-SMF, `ueLocation` to the H-SMF.
   - [ ] The AMF's `hSmfUri`, and an end-to-end test.
 - [x] **F8** Nsmf_EventExposure (TS 29.508), for the NEF and NWDAF:
   subscriptions created, read, replaced and deleted, for a UE (SUPI or

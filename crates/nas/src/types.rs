@@ -254,7 +254,7 @@ fn bcd_encode(digits: &str, len: usize) -> Result<Vec<u8>, Error> {
 }
 
 /// An S-NSSAI (TS 24.501 §9.11.2.8), with the mapped HPLMN S-NSSAI if any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct SNssai {
     pub sst: u8,
     pub sd: Option<[u8; 3]>,
