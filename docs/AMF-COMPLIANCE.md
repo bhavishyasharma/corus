@@ -257,11 +257,16 @@ log, so the gNB waits for an answer that never comes.
   or the UE does not get connected. Not yet: held transfers are not kept
   in the UDSF context, so another worker restoring the UE does not have
   them. (SMF side: SMF C8, C12; UPF side: UPF R6 buffering, UPF G4.)
-- [ ] **S3** PDU session ID already in use (TS 24.501 §5.4.5.2.5, TS 23.502
-  §4.3.2.2.1 step 1): an INITIAL REQUEST for a PSI the AMF has a session
-  for releases the old SM context at its SMF first (today the AMF
-  overwrites it, and a context at another SMF leaks). (SMF side: SMF C7,
-  which covers the same SMF only.)
+- [x] **S3** PDU session ID already in use (TS 24.501 §5.4.5.2.5, TS 23.502
+  §4.3.2.2.1 step 1): an initial (or initial emergency) request for a PSI
+  the AMF has a session for releases the old SM context at its own SMF
+  first (ReleaseSMContext, cause `REL_DUE_TO_DUPLICATE_SESSION_ID`), then
+  the new session is selected and created as any other; a failed release
+  is logged. A context at another SMF no longer leaks. Not yet: the old
+  session's resources at the gNB are not released by the AMF (it does not
+  track which sessions have a user plane there); the new session's setup
+  for the same PSI takes their place. (SMF side: SMF C7, which covers the
+  same SMF only.)
 - [ ] **S4** S-NSSAI and DNN checks at the AMF (TS 24.501 §5.4.5.2.5, TS
   23.502 §4.3.2.2.1): with no S-NSSAI from the UE, the subscription's
   default S-NSSAI in the Allowed NSSAI (today the first configured

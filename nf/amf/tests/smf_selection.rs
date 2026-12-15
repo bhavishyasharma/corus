@@ -44,10 +44,14 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// Two SMFs: one for "internet" in slice 1, the other for "ims" in
-/// 1:000001. Each session goes to the SMF that serves it.
-#[tokio::test]
-async fn each_session_goes_to_the_smf_that_serves_it() {
+/// The core with two SMFs: the core's, for "internet" in slice 1, and
+/// another, for "ims" in 1:000001; the UE subscribed to both DNNs.
+async fn with_two_smfs() -> (
+    Core,
+    std::sync::Arc<corus_smf::Smf>,
+    FakeUpf,
+    Vec<tokio::sync::oneshot::Sender<()>>,
+) {
     let core = Core::start_with_smf().await;
     let profile = Profile {
         dnns: vec!["internet".into(), "ims".into()],
@@ -55,7 +59,6 @@ async fn each_session_goes_to_the_smf_that_serves_it() {
     };
     provision::set_profile(&core.store, SUPI, &profile).await.unwrap();
 
-    // The second SMF, with its own UPF, registered at the NRF.
     let upf = FakeUpf::start().await;
     let first = core.smf_config.clone().unwrap();
     let mut nrf = first.nrf.clone().unwrap();
@@ -92,7 +95,13 @@ async fn each_session_goes_to_the_smf_that_serves_it() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    (core, ims_smf, upf, stops)
+}
 
+/// Each session goes to the SMF that serves it.
+#[tokio::test]
+async fn each_session_goes_to_the_smf_that_serves_it() {
+    let (core, ims_smf, _upf, _stops) = with_two_smfs().await;
     let mut gnb = core.connect().await;
     assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
     let mut ue = Ue::new(0);
@@ -110,4 +119,27 @@ async fn each_session_goes_to_the_smf_that_serves_it() {
     gnb.uplink_nas(amf_id, RAN_ID, nas).await;
     until("the internet session at its SMF", || internet_smf.session_count() == 1).await;
     assert_eq!(ims_smf.session_count(), 1);
+}
+
+/// A new session with the ID of one the UE has at another SMF: the old SM
+/// context is released there (TS 24.501 §5.4.5.2.5), not left behind.
+#[tokio::test]
+async fn a_duplicate_session_id_releases_the_old_context_at_its_smf() {
+    let (core, ims_smf, _upf, _stops) = with_two_smfs().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let internet_smf = core.smf.as_ref().unwrap();
+
+    let internet = establishment_request(1, SNssai::new(1, None), b"\x08internet");
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &internet);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    until("the internet session", || internet_smf.session_count() == 1).await;
+
+    let ims = establishment_request(1, SNssai::new(1, Some([0, 0, 1])), b"\x03ims");
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ims);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    until("the IMS session at its SMF", || ims_smf.session_count() == 1).await;
+    until("the old context released", || internet_smf.session_count() == 0).await;
 }

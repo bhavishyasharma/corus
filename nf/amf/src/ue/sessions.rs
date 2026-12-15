@@ -97,7 +97,31 @@ impl Ue {
             Some(session) if !matches!(request_type, Some(INITIAL_REQUEST | INITIAL_EMERGENCY_REQUEST)) => {
                 self.update_sm_context(psi, &session, payload).await
             }
-            _ => self.create_sm_context(psi, &ies, payload).await,
+            Some(session) => {
+                // A new session with the ID of one the UE has: the old one
+                // goes first, at its own SMF (TS 24.501 §5.4.5.2.5, TS
+                // 23.502 §4.3.2.2.1 step 1).
+                self.release_duplicate(psi, &session).await;
+                self.create_sm_context(psi, &ies, payload).await
+            }
+            None => self.create_sm_context(psi, &ies, payload).await,
+        }
+    }
+
+    /// Release the SM context of a session whose ID the UE uses again for a
+    /// new one (ReleaseSMContext, cause `REL_DUE_TO_DUPLICATE_SESSION_ID`,
+    /// TS 29.502 §5.2.2.4). A failure is logged: the new session goes ahead.
+    async fn release_duplicate(&mut self, psi: u8, session: &PduSession) {
+        self.sessions.remove(&psi);
+        let url = format!("{}/release", session.context);
+        let data = json!({ "cause": "REL_DUE_TO_DUPLICATE_SESSION_ID" });
+        match self.amf.client.post::<_, Value>(&url, &data).await {
+            Ok(_) => {
+                tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, context = %session.context, "SM context of a duplicate PDU session ID released")
+            }
+            Err(e) => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, error = %e, "releasing the duplicate PDU session's SM context failed")
+            }
         }
     }
 
