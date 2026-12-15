@@ -298,6 +298,9 @@ impl Ue {
         if let Some(uri) = &self.sdm_subscription {
             amf["sdmSubscription"] = json!(uri);
         }
+        if self.udm_registered {
+            amf["udmRegistered"] = json!(true);
+        }
         if self.nssai_due {
             amf["nssaiDue"] = json!(true);
         }
@@ -473,6 +476,7 @@ impl Ue {
         ue.drx = a["drx"].as_u64().and_then(|d| u8::try_from(d).ok());
         ue.sdm_subscription = a["sdmSubscription"].as_str().map(str::to_string);
         ue.nssai_due = a["nssaiDue"].as_bool().unwrap_or(false);
+        ue.udm_registered = a["udmRegistered"].as_bool().unwrap_or(false);
         ue.requested_nssai = a["requestedNssai"]
             .as_str()
             .and_then(|h| hex::decode(h).ok())

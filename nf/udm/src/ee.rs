@@ -190,12 +190,14 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The NF instance ID of the AMF registered for the UE, if one is.
+/// The NF instance ID of the AMF registered for the UE, if one is and has
+/// not purged the UE's context.
 async fn serving_amf(udm: &Udm, supi: &str) -> Result<Option<String>, SbiError> {
     Ok(udm
         .udr
         .get(&format!("{supi}/context-data/amf-3gpp-access"))
         .await?
+        .filter(|r| r["purgeFlag"] != true)
         .and_then(|r| r["amfInstanceId"].as_str().map(str::to_string)))
 }
 

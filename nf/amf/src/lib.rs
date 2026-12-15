@@ -605,14 +605,10 @@ impl Amf {
                     .ok_or_else(|| UecmFailure::NoUdm(anyhow::anyhow!("no UDM found through the NRF")))?
             }
         };
-        let g = &self.config.guami;
         let mut registration = json!({
             "amfInstanceId": self.nf_instance_id.to_string(),
             "deregCallbackUri": format!("{}/namf-callback/v1/{supi}/dereg-notify", self.sbi_api_root()),
-            "guami": {
-                "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
-                "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
-            },
+            "guami": self.guami_json(),
             "ratType": "NR",
             "initialRegistrationInd": initial,
         });
@@ -635,8 +631,31 @@ impl Amf {
         Ok(())
     }
 
-    /// The UE's subscription (Nudm_SDM, TS 29.503 §5.2.2.2): `None` if the UDM
-    /// has no access and mobility data for it.
+    /// This AMF's GUAMI as a `Guami` (TS 29.571 §5.4.4.3).
+    fn guami_json(&self) -> Value {
+        let g = &self.config.guami;
+        json!({
+            "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
+            "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
+        })
+    }
+
+    /// Purge the UE's context at the UDM (TS 23.502 §4.5.3): set
+    /// `purgeFlag` in this AMF's registration (TS 29.503 §5.3.2.4.2), so
+    /// that the UDM no longer takes this AMF to serve the UE.
+    pub(crate) async fn purge_at_udm(&self, supi: &str) -> anyhow::Result<()> {
+        let root = self.udm_api_root().await?;
+        let patch = json!({ "guami": self.guami_json(), "purgeFlag": true });
+        self.client
+            .merge_patch::<_, Value>(
+                &format!("{root}/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access"),
+                &patch,
+            )
+            .await
+            .map_err(describe)?;
+        Ok(())
+    }
+
     /// Subscribe to changes of the UE's access and mobility and SMF
     /// selection data (Nudm_SDM_Subscribe, TS 29.503 §5.2.2.3): the
     /// subscription's URI.
@@ -674,6 +693,8 @@ impl Amf {
         Ok(())
     }
 
+    /// The UE's subscription (Nudm_SDM, TS 29.503 §5.2.2.2): `None` if the UDM
+    /// has no access and mobility data for it.
     pub(crate) async fn subscription(&self, supi: &str) -> anyhow::Result<Option<ue::subscription::Subscription>> {
         let root = self.udm_api_root().await?;
         let g = &self.config.guami;

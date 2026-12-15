@@ -279,6 +279,9 @@ pub(crate) struct Ue {
     implicitly_deregistered: bool,
     /// The UDM's deregistration of the UE, not yet acted on.
     deregistration: Option<Deregistration>,
+    /// This AMF is registered at the UDM for the UE (Nudm_UECM, U1): it
+    /// purges the UE's context there when it goes (TS 23.502 §4.5.3).
+    udm_registered: bool,
     /// The UE's PDU sessions moved to another AMF or the MME: not
     /// released when its context is.
     sessions_moved: bool,
@@ -339,6 +342,7 @@ impl Ue {
             stashed: None,
             implicitly_deregistered: false,
             deregistration: None,
+            udm_registered: false,
             sessions_moved: false,
             writer: None,
             last_kept: None,
@@ -430,6 +434,9 @@ impl Ue {
                 self.amf
                     .events
                     .deregistered(&self.amf.nf_instance_id.to_string(), supi, reason);
+                if self.udm_registered {
+                    self.purge_at_udm(supi).await;
+                }
             }
         }
         if !self.sessions_moved {
@@ -479,7 +486,10 @@ impl Ue {
     async fn register_at_udm(&mut self, initial: bool) -> Step<()> {
         let supi = self.supi.clone().expect("authenticated");
         let cause = match self.amf.register_at_udm(&supi, self.pei.as_deref(), initial).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                self.udm_registered = true;
+                return Ok(());
+            }
             Err(crate::UecmFailure::NoUdm(e)) => {
                 tracing::warn!(%supi, error = %e, "no UDM to register at");
                 return Ok(());
@@ -499,6 +509,16 @@ impl Ue {
         };
         self.reject_registration(cause).await?;
         Err(Abort::Release(cause::unspecified()))
+    }
+
+    /// Purge the deregistered UE's context at the UDM (TS 23.502 §4.5.3);
+    /// a failure is logged.
+    async fn purge_at_udm(&mut self, supi: &str) {
+        match self.amf.purge_at_udm(supi).await {
+            Ok(()) => tracing::info!(%supi, "UE context purged at the UDM"),
+            Err(e) => tracing::warn!(%supi, error = %e, "purging the UE context at the UDM failed"),
+        }
+        self.udm_registered = false;
     }
 
     // ---- Registration ----------------------------------------------------
@@ -1427,6 +1447,8 @@ impl Ue {
                     continue;
                 }
                 UeEvent::Deregister(deregistration) => {
+                    // The UDM no longer names this AMF: nothing to purge.
+                    self.udm_registered = false;
                     self.deregistration = Some(deregistration);
                     return Some(UeEvent::Deregister(deregistration));
                 }

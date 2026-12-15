@@ -102,8 +102,8 @@ log, so the gNB waits for an answer that never comes.
   release, sessions released; `UE_REGISTRATION_AREA_CHANGE` and the
   5GS-to-EPS reasons: local release, sessions and SMS context left to the
   new serving node. Not yet: a 5GMM cause in the request (none is sent with
-  re-registration not required), deregistration from O&M, and UECM
-  deregistration or purge at the UDM (U3).
+  re-registration not required) and deregistration from O&M. The purge
+  at the UDM is U3.
 - [x] **M4** 5GMM STATUS and unprotected messages (TS 24.501 §7,
   §4.4.4.3). A registered UE's unknown or unimplemented message type gets
   #97, a known one the state has no use for #98, and a message that
@@ -167,7 +167,7 @@ log, so the gNB waits for an answer that never comes.
   does for the subscription. `initialRegistrationInd` only for an initial
   registration (not for a mobility update from a UE it has no context
   for). A registration rejected after the UECM registration (no slice)
-  leaves the UDM naming this AMF until U3 purges it.
+  is purged at the UDM (U3).
 - [x] **U2** Nudm_SDM_Subscribe (TS 29.503 §5.2.2.3, TS 23.502
   §4.2.2.2.2 step 14c) to the UE's `am-data` and `smf-select-data` at
   initial registration (a failure is logged), unsubscribed when the UE's
@@ -183,9 +183,16 @@ log, so the gNB waits for an answer that never comes.
   ReleaseSMContext, so the UE learns of it from the next PDU session status
   rather than a PDU SESSION RELEASE COMMAND (the SMF takes no release
   indication in UpdateSMContext).
-- [ ] **U3** UE context purge (TS 23.502 §4.5.3): after an implicit
-  deregistration, Nudm_UECM_Deregistration (purge) so that the UDM no
-  longer names this AMF; also when the UE deregisters (§4.2.2.3.2).
+- [x] **U3** UE context purge (TS 23.502 §4.5.3): when the UE's context
+  goes (it deregisters, is implicitly deregistered, or its registration is
+  rejected after the UECM registration), the AMF sets `purgeFlag` in its
+  registration (`Amf3GppAccessRegistrationModification`, PATCH, TS 29.503
+  §5.3.2.4.2), so that the UDM no longer takes it to serve the UE (event
+  exposure); a failure is logged. Not when the UDM deregistered the UE
+  itself, nor when the UE has registered afresh in another task. The corus
+  UDM now serves that PATCH: only for the registered GUAMI (403
+  `INVALID_GUAMI` otherwise), 404 `CONTEXT_NOT_FOUND` without a
+  registration.
 - [ ] **U4** `amfInfo` in the AMF's NF profile (TS 29.510 §6.1.6.2.11):
   `amfSetId`, `amfRegionId`, `guamiList`, `taiList` (and
   `n2InterfaceAmfInfo`), so that NFs and other AMFs discover it by GUAMI

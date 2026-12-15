@@ -2,7 +2,9 @@
 //! serves the UE over 3GPP access registers itself (§5.3.2.2.2), as does
 //! the SMF of each PDU session, and the UDM keeps the
 //! registrations in the UDR. A new AMF registration takes the UE's event
-//! exposure subscriptions to that AMF ([`crate::ee`]).
+//! exposure subscriptions to that AMF ([`crate::ee`]); the AMF purges the
+//! UE's context by setting `purgeFlag` in it (§5.3.2.4.2), after which the
+//! UDM no longer counts that AMF as serving the UE.
 
 use std::sync::Arc;
 
@@ -11,7 +13,9 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::{NudmUecmAmf3GppAccessRegistration, NudmUecmSmfRegistration};
+use corus_sbi_models::{
+    Amf3GppAccessRegistrationModification, NudmUecmAmf3GppAccessRegistration, NudmUecmSmfRegistration,
+};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::Value;
 
@@ -23,7 +27,7 @@ pub fn router(udm: Arc<Udm>) -> Router {
     Router::new()
         .route(
             &format!("{BASE_PATH}/{{ueId}}/registrations/amf-3gpp-access"),
-            get(get_registration).put(register),
+            get(get_registration).put(register).patch(update_registration),
         )
         .route(
             &format!("{BASE_PATH}/{{ueId}}/registrations/smf-registrations"),
@@ -180,6 +184,49 @@ async fn register(
     } else {
         Ok((StatusCode::OK, Json(body)).into_response())
     }
+}
+
+/// Whether two `Guami`s name the same AMF.
+fn same_guami(a: &Value, b: &Value) -> bool {
+    let text = |v: &Value, at: &str| v.pointer(at).and_then(Value::as_str).map(str::to_ascii_lowercase);
+    ["/plmnId/mcc", "/plmnId/mnc", "/amfId"]
+        .iter()
+        .all(|at| text(a, at).is_some() && text(a, at) == text(b, at))
+}
+
+/// `Update3GppRegistration` (§5.3.2.4.2): a merge patch of the AMF's
+/// registration (`Amf3GppAccessRegistrationModification`), only by the AMF
+/// whose GUAMI is registered (403 `INVALID_GUAMI` otherwise). With
+/// `purgeFlag` the AMF has purged the UE's context (TS 23.502 §4.5.3).
+async fn update_registration(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+    Json(patch): Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    let modification: Amf3GppAccessRegistrationModification = serde_json::from_value(patch.clone()).map_err(|e| {
+        let cause = if e.to_string().starts_with("missing field") {
+            Cause::MandatoryIeMissing
+        } else {
+            Cause::MandatoryIeIncorrect
+        };
+        SbiError::new(cause, format!("Amf3GppAccessRegistrationModification: {e}"))
+    })?;
+    let path = format!("{supi}/context-data/amf-3gpp-access");
+    let Some(registration) = udm.udr.get(&path).await? else {
+        return Err(context_not_found(format!("no AMF registration for {supi}")));
+    };
+    if !same_guami(&registration["guami"], &patch["guami"]) {
+        return Err(SbiError::new(
+            Cause::Other(StatusCode::FORBIDDEN, "INVALID_GUAMI".into()),
+            "the GUAMI is not the registered AMF's",
+        ));
+    }
+    let registration: Value = corus_sbi::apply_merge_patch(&registration, &patch)?;
+    udm.udr.put(&path, &registration).await?;
+    if modification.purge_flag.is_some_and(|f| *f) {
+        tracing::info!(%supi, amf = %registration["amfInstanceId"], "AMF purged the UE's context");
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `Get3GppRegistration` (§5.3.2.5.2).
