@@ -58,6 +58,9 @@ pub struct N4 {
     heartbeat: Duration,
     /// The UPF's UP Function Features, from the association.
     up_features: Mutex<Vec<u8>>,
+    /// The UPF's Node ID, from the association: how its node-level
+    /// requests are known when they come from another address than `upf`.
+    upf_node: Mutex<Option<NodeId>>,
     /// The UPF's N3 address, for F-TEIDs the SMF allocates (a UPF without
     /// FTUP).
     upf_n3: Option<std::net::Ipv4Addr>,
@@ -291,6 +294,7 @@ impl N4 {
                     upf_recovery: Mutex::default(),
                     heartbeat,
                     up_features: Mutex::default(),
+                    upf_node: Mutex::default(),
                     upf_n3: peer.n3,
                     teids: Mutex::new((1, Default::default())),
                     lost: tokio::sync::Notify::new(),
@@ -495,6 +499,9 @@ impl N4 {
             .map(<[u8]>::to_vec)
             .unwrap_or_default();
         *self.up_features.lock().unwrap_or_else(|e| e.into_inner()) = features;
+        if let Some(node) = message.ie(t::NODE_ID).and_then(|n| NodeId::from_ie(n).ok()) {
+            *self.upf_node.lock().unwrap_or_else(|e| e.into_inner()) = Some(node);
+        }
     }
 
     /// Whether the UPF allocates F-TEIDs itself (FTUP).
@@ -877,11 +884,11 @@ impl Endpoint {
                 }
             };
             // Load and overload control from the UPF (TS 29.244 §6.2.10).
-            if let Some(n4) = self.peer(from) {
+            if let Some(n4) = self.peer(&message, from) {
                 n4.note_load(&message);
             }
             if corus_pfcp::is_request(message.message_type()) {
-                match self.peer(from) {
+                match self.peer(&message, from) {
                     Some(n4) => n4.answer(&message, from).await,
                     None => self.stranger(&message, from).await,
                 }
@@ -896,9 +903,12 @@ impl Endpoint {
         }
     }
 
-    /// The association with the UPF at `from`: by its address, else its IP
-    /// address (a UPF may send from another port).
-    fn peer(&self, from: SocketAddr) -> Option<Arc<N4>> {
+    /// The association `message` from `from` belongs to: the UPF at that
+    /// address; else the one with the session its SEID names, or with the
+    /// Node ID it carries; else the one at that IP address (a UPF may send
+    /// from another port). A UPF reached through an address of its own
+    /// (a Kubernetes Service) sends its requests from another one.
+    fn peer(&self, message: &Message, from: SocketAddr) -> Option<Arc<N4>> {
         let peers: Vec<Arc<N4>> = self
             .peers
             .lock()
@@ -906,9 +916,26 @@ impl Endpoint {
             .iter()
             .filter_map(Weak::upgrade)
             .collect();
+        let seid = message.header.seid.filter(|s| *s != 0);
+        let node = message.ie(t::NODE_ID).and_then(|n| NodeId::from_ie(n).ok());
         peers
             .iter()
             .find(|p| p.upf == from)
+            .or_else(|| {
+                let s = seid?;
+                peers.iter().find(|p| {
+                    p.remote_seids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&s)
+                })
+            })
+            .or_else(|| {
+                let n = node.as_ref()?;
+                peers
+                    .iter()
+                    .find(|p| p.upf_node.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(n))
+            })
             .or_else(|| peers.iter().find(|p| p.upf.ip() == from.ip()))
             .cloned()
     }
@@ -1075,6 +1102,33 @@ mod tests {
         answer_setup(&upf).await;
         assert!(n4.wait_associated(Duration::from_secs(2)).await);
         assert!(matches!(n4.n3_f_teid(None), Err(N4Error::NoN3Address)));
+    }
+
+    /// A UPF's requests from an address the SMF does not send to (a UPF
+    /// behind a Kubernetes Service): a session's by its SEID, a node's by
+    /// its Node ID; others' not.
+    #[tokio::test]
+    async fn requests_from_another_address() {
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (n4, _) = associated(&upf).await;
+        n4.set_remote_seid(7, Some(70));
+        let pod: SocketAddr = "10.42.0.9:8805".parse().unwrap();
+        let ours = |message: &Message| n4.endpoint.peer(message, pod).is_some_and(|p| Arc::ptr_eq(&p, &n4));
+        assert!(ours(&Message::new(m::SESSION_REPORT_REQUEST, Some(7), 1, vec![])));
+        assert!(!ours(&Message::new(m::SESSION_REPORT_REQUEST, Some(8), 2, vec![])));
+        let node = |a| vec![NodeId::Ipv4(a).to_ie()];
+        assert!(ours(&Message::new(
+            m::NODE_REPORT_REQUEST,
+            None,
+            3,
+            node(std::net::Ipv4Addr::LOCALHOST)
+        )));
+        assert!(!ours(&Message::new(
+            m::NODE_REPORT_REQUEST,
+            None,
+            4,
+            node(std::net::Ipv4Addr::new(10, 0, 0, 9))
+        )));
     }
 
     /// A UPF socket the SMF is associated with: the SMF's address.
