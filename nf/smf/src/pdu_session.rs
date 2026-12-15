@@ -3981,10 +3981,6 @@ impl Smf {
         self.events.flows_changed(&(&now).into(), old.qfis());
     }
 
-    /// MAC addresses detected behind an Ethernet session's UE, or removed
-    /// (TS 29.244 §5.13.5): logged, and reported to the PCF if it asked
-    /// (`UE_MAC_CH`), an address an update (`ueMac`, `relUeMac`; TS 29.512
-    /// §4.2.4.2). The PCF's new decision, if any, is applied.
     /// QoS monitoring reports from the UPF (ADR 0008). Each QoS monitoring
     /// data measuring the flow has what it asked for: at its `notifyUri`
     /// (`QOS_MON`, with its `notifyCorreId`), or else at the PCF
@@ -4038,6 +4034,10 @@ impl Smf {
         }
     }
 
+    /// MAC addresses detected behind an Ethernet session's UE, or removed
+    /// (TS 29.244 §5.13.5): logged, and reported to the PCF if it asked
+    /// (`UE_MAC_CH`), an address an update (`ueMac`, `relUeMac`; TS 29.512
+    /// §4.2.4.2). The PCF's new decision, if any, is applied.
     pub async fn mac_addresses(self: Arc<Self>, local_seid: u64, report: crate::n4::MacReport) {
         let Some((reference, context)) = self
             .contexts
@@ -4281,10 +4281,6 @@ impl Smf {
     }
 }
 
-/// `POST {n1n2FailureTxfNotifURI}` (N1N2MsgTxfrFailureNotification, TS
-/// 29.518): the AMF could not reach the UE for its downlink data. What the
-/// UPF buffered is discarded (DDDS `DISCARDED`), and it buffers anew,
-/// reporting the next downlink data.
 /// An AF's acknowledgement of an early UP path change notification
 /// (`AckOfNotify`, TS 29.508): to the change waiting on it.
 async fn up_path_ack(
@@ -4309,6 +4305,10 @@ async fn up_path_ack(
     }
 }
 
+/// `POST {n1n2FailureTxfNotifURI}` (N1N2MsgTxfrFailureNotification, TS
+/// 29.518): the AMF could not reach the UE for its downlink data. What the
+/// UPF buffered is discarded (DDDS `DISCARDED`), and it buffers anew,
+/// reporting the next downlink data.
 async fn n1n2_failure(
     State(smf): State<Arc<Smf>>,
     Path(reference): Path<String>,
