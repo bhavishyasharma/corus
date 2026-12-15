@@ -410,6 +410,30 @@ impl Ue {
         }
     }
 
+    /// Release the PDU sessions in slices outside `allowed`
+    /// (Nsmf_PDUSession_ReleaseSMContext): their slice is no longer
+    /// subscribed. The UE learns of it from the PDU session status of its
+    /// next service request or registration update.
+    pub(super) async fn release_sessions_outside(&mut self, allowed: &[SNssai]) {
+        let plain = |s: &SNssai| SNssai::new(s.sst, s.sd);
+        let gone: Vec<u8> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| !allowed.contains(&plain(&s.s_nssai)))
+            .map(|(psi, _)| *psi)
+            .collect();
+        for psi in gone {
+            let Some(session) = self.sessions.remove(&psi) else {
+                continue;
+            };
+            tracing::info!(supi = ?self.supi, psi, s_nssai = ?session.s_nssai, "slice no longer allowed; PDU session released");
+            let url = format!("{}/release", session.context);
+            if let Err(e) = self.amf.client.post::<_, Value>(&url, &json!({})).await {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, error = %e, "ReleaseSMContext failed");
+            }
+        }
+    }
+
     /// Return a payload the AMF cannot route, with cause #90 (TS 24.501
     /// §5.4.5.2.5).
     pub(super) async fn not_forwarded(&mut self, kind: u8, payload: Vec<u8>) -> Step<()> {

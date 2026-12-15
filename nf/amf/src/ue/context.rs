@@ -295,6 +295,12 @@ impl Ue {
         if let Some(drx) = self.drx {
             amf["drx"] = json!(drx);
         }
+        if let Some(uri) = &self.sdm_subscription {
+            amf["sdmSubscription"] = json!(uri);
+        }
+        if self.nssai_due {
+            amf["nssaiDue"] = json!(true);
+        }
         if let Some(s) = &self.slice_selection {
             amf["sliceSelection"] = json!({
                 "allowed": s.allowed.iter().map(snssai_json).collect::<Vec<_>>(),
@@ -465,6 +471,8 @@ impl Ue {
             })
         });
         ue.drx = a["drx"].as_u64().and_then(|d| u8::try_from(d).ok());
+        ue.sdm_subscription = a["sdmSubscription"].as_str().map(str::to_string);
+        ue.nssai_due = a["nssaiDue"].as_bool().unwrap_or(false);
         ue.requested_nssai = a["requestedNssai"]
             .as_str()
             .and_then(|h| hex::decode(h).ok())

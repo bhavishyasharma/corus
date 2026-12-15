@@ -14,6 +14,7 @@ mod equipment;
 mod handover;
 mod idle;
 mod policy;
+mod sdm;
 pub mod security;
 mod sessions;
 mod slices;
@@ -149,6 +150,10 @@ pub enum UeEvent {
     /// The UDM deregistered the UE (Nudm_UECM_DeregistrationNotification);
     /// already noted when a loop of the task receives it.
     Deregister(Deregistration),
+    /// The UDM notified a change of the UE's subscription data
+    /// (Nudm_SDM_Notification); already noted when a loop of the task
+    /// receives it.
+    SubscriptionChanged,
 }
 
 /// Where the UE is: its TAI and NR cell (from User Location Information).
@@ -245,6 +250,12 @@ pub(crate) struct Ue {
     pending: Option<configuration::Pending>,
     /// The UE answered paging: it gets a new 5G-GUTI once connected.
     new_guti_due: bool,
+    /// Its NSSAI changed in CM-IDLE: the UE gets it once connected.
+    nssai_due: bool,
+    /// The UDM notified a change of its subscription, not yet fetched.
+    subscription_stale: bool,
+    /// Its subscription at the UDM to changes of its data (URI).
+    sdm_subscription: Option<String>,
     sessions: std::collections::HashMap<u8, sessions::PduSession>,
     /// From the UDM; `None` if it could not be fetched.
     subscription: Option<subscription::Subscription>,
@@ -314,6 +325,9 @@ impl Ue {
             old_guti: None,
             pending: None,
             new_guti_due: false,
+            nssai_due: false,
+            subscription_stale: false,
+            sdm_subscription: None,
             sessions: Default::default(),
             subscription: None,
             am_policy: None,
@@ -421,6 +435,7 @@ impl Ue {
         if !self.sessions_moved {
             self.release_sessions().await;
         }
+        self.unsubscribe_from_changes().await;
         self.delete_am_policy().await;
         self.delete_ue_policy().await;
         if !self.sessions_moved {
@@ -524,6 +539,7 @@ impl Ue {
         self.register_at_udm(kind == corus_nas::gmm::RegistrationType::INITIAL)
             .await?;
         self.fetch_subscription().await?;
+        self.subscribe_to_changes().await;
         self.select_slices().await;
         if self.allowed_nssai().is_empty() {
             tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "no subscribed slice is served");
@@ -950,7 +966,8 @@ impl Ue {
                     | UeEvent::RadioCapability(_)
                     | UeEvent::NasNotDelivered { .. }
                     // Noted by `recv`, acted on once registered.
-                    | UeEvent::Deregister(_),
+                    | UeEvent::Deregister(_)
+                    | UeEvent::SubscriptionChanged,
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -1179,15 +1196,24 @@ impl Ue {
 
     async fn registered(&mut self) -> Step<Leave> {
         self.send_n1_pending().await?;
-        // A UE that answered paging gets a new 5G-GUTI (TS 33.501 §6.12.3).
-        if std::mem::take(&mut self.new_guti_due) {
-            self.configuration_update_guti().await?;
+        // A UE that answered paging gets a new 5G-GUTI (TS 33.501 §6.12.3);
+        // one whose slices changed in CM-IDLE, its new NSSAI.
+        let (new_guti, nssai) = (
+            std::mem::take(&mut self.new_guti_due),
+            std::mem::take(&mut self.nssai_due),
+        );
+        if new_guti || nssai {
+            self.configuration_update(new_guti, nssai).await?;
         }
         // The UE's kept context is renewed before it would expire.
         let renew = self.amf.mobile_reachable() / 2;
         loop {
             if let Some(deregistration) = self.deregistration.take() {
                 return self.network_deregistration(deregistration).await;
+            }
+            if std::mem::take(&mut self.subscription_stale) {
+                self.subscription_changed(true).await?;
+                continue;
             }
             self.keep(true, false);
             let renew_at = tokio::time::Instant::now() + renew;
@@ -1272,7 +1298,8 @@ impl Ue {
                     | UeEvent::RadioCapability(_)
                     | UeEvent::NasNotDelivered { .. }
                     // Acted on at the top of the loop.
-                    | UeEvent::Deregister(_),
+                    | UeEvent::Deregister(_)
+                    | UeEvent::SubscriptionChanged,
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::SessionN2(n2)) => self.session_n2_info(n2).await,
@@ -1402,6 +1429,10 @@ impl Ue {
                 UeEvent::Deregister(deregistration) => {
                     self.deregistration = Some(deregistration);
                     return Some(UeEvent::Deregister(deregistration));
+                }
+                UeEvent::SubscriptionChanged => {
+                    self.subscription_stale = true;
+                    return Some(UeEvent::SubscriptionChanged);
                 }
                 UeEvent::NasNotDelivered { nas, handover } => {
                     self.not_delivered(&nas, handover);

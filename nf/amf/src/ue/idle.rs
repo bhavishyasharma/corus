@@ -167,6 +167,11 @@ impl Ue {
                 self.idle_deregistration_by_network(deregistration);
                 return Err(Abort::Gone);
             }
+            if std::mem::take(&mut self.subscription_stale) {
+                // What changes for the UE is sent once it is back.
+                self.subscription_changed(false).await?;
+                continue;
+            }
             let wake = paging.map_or(deadline, |(next, _)| next.min(deadline));
             let event = match self.stashed.take() {
                 Some(r) => UeEvent::Reconnect(r),
@@ -249,7 +254,7 @@ impl Ue {
                     }
                 }
                 // Acted on at the top of the loop.
-                UeEvent::Deregister(_) => {}
+                UeEvent::Deregister(_) | UeEvent::SubscriptionChanged => {}
                 // Left over from the released connection.
                 other => tracing::debug!(event = ?std::mem::discriminant(&other), "ignored in CM-IDLE"),
             }

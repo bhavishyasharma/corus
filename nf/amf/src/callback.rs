@@ -3,7 +3,9 @@
 //! §4.2.4.2, `{notificationUri}/update`), and deregistration notifications
 //! from the UDM (`DeregistrationData`, TS 29.503 §5.3.2.3.2, at the
 //! `deregCallbackUri` of the UECM registration), for which the AMF
-//! deregisters the UE ([`crate::ue::Deregistration`]); and the UDSF's
+//! deregisters the UE ([`crate::ue::Deregistration`]); changes of the UE's
+//! subscription data from the UDM (`ModificationNotification`, TS 29.503
+//! §5.2.2.4), which its task applies; and the UDSF's
 //! notice that a kept UE context expired (`RecordNotification` of the
 //! Record's `callbackReference`, TS 29.598 §5.2.2.2.8), which implicitly
 //! deregisters the UE ([`crate::ue::context`]); and the SMF's notice that
@@ -27,6 +29,7 @@ pub fn router(amf: Arc<Amf>) -> Router {
     Router::new()
         .route("/namf-callback/v1/am-policy/{supi}/update", post(am_policy_update))
         .route("/namf-callback/v1/{supi}/dereg-notify", post(dereg_notify))
+        .route("/namf-callback/v1/{supi}/sdm-change", post(sdm_change))
         .route("/namf-callback/v1/ue-contexts/{supi}/expiry", post(ue_context_expired))
         .route(
             "/namf-callback/v1/sm-context-status/{supi}/{psi}",
@@ -129,6 +132,31 @@ async fn ue_context_expired(
     let amf = amf.clone();
     tokio::spawn(async move { amf.kept_ue_expired(kept).await });
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A `ModificationNotification` from the UDM (Nudm_SDM_Notification, TS
+/// 29.503 §5.2.2.4): the UE's task fetches its subscription again
+/// ([`crate::ue`] `sdm`).
+async fn sdm_change(
+    State(amf): State<Arc<Amf>>,
+    Path(supi): Path<String>,
+    uri: http::Uri,
+    Json(notification): Json<Value>,
+) -> Result<Response, SbiError> {
+    if !notification["notifyItems"].is_array() {
+        return Err(
+            SbiError::new(Cause::MandatoryIeMissing, "ModificationNotification: no notifyItems")
+                .with_invalid_param("/notifyItems", "missing"),
+        );
+    }
+    match amf.ue_for_sbi(&supi, &uri).await {
+        Some(ForSbi::Ue(ue)) => {
+            let _ = ue.send(UeEvent::SubscriptionChanged).await;
+        }
+        Some(ForSbi::Redirect(redirect)) => return Ok(redirect),
+        None => {}
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// A `DeregistrationData` from the UDM: the UE's task deregisters it

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use corus_nas::gmm::{GmmBody, GmmMessage, iei};
 use corus_nas::security::header_type;
-use corus_nas::types::{Guti, MobileIdentity};
+use corus_nas::types::{Guti, MobileIdentity, Nssai};
 use tokio::time::Instant;
 
 use super::{MAX_RETRANSMISSIONS, Step, Ue};
@@ -108,21 +108,39 @@ impl Ue {
         }
     }
 
-    /// CONFIGURATION UPDATE COMMAND with a new 5G-GUTI, acknowledgement
-    /// requested (TS 24.501 §5.4.4.2), left pending for the registered
-    /// loop.
-    pub(super) async fn configuration_update_guti(&mut self) -> Step<()> {
-        let guti = self.reallocate_guti().await;
+    /// CONFIGURATION UPDATE COMMAND, acknowledgement requested (TS 24.501
+    /// §5.4.4.2), left pending for the registered loop: with a new 5G-GUTI
+    /// if `new_guti`, and with the UE's Allowed and Configured NSSAI if
+    /// `nssai`. While a new 5G-GUTI is unconfirmed, the command carries it
+    /// again, so that its COMPLETE confirms it.
+    pub(super) async fn configuration_update(&mut self, new_guti: bool, nssai: bool) -> Step<()> {
+        let guti = if new_guti {
+            Some(self.reallocate_guti().await)
+        } else {
+            self.old_guti.as_ref().and(self.guti.clone())
+        };
         let mut command = GmmMessage::new(GmmBody::ConfigurationUpdateCommand);
         command
             .ies
             .set(iei::CONFIGURATION_UPDATE_INDICATION, vec![ACK])
             .expect("defined");
-        command
-            .ies
-            .set(iei::GUTI, MobileIdentity::Guti(guti).encode().expect("encodes"))
-            .expect("defined");
-        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, "configuration update: new 5G-GUTI");
+        if let Some(guti) = guti {
+            command
+                .ies
+                .set(iei::GUTI, MobileIdentity::Guti(guti).encode().expect("encodes"))
+                .expect("defined");
+        }
+        if nssai {
+            command
+                .ies
+                .set(iei::ALLOWED_NSSAI, Nssai(self.allowed_nssai()).encode())
+                .expect("defined");
+            command
+                .ies
+                .set(iei::CONFIGURED_NSSAI, Nssai(self.configured_nssai()).encode())
+                .expect("defined");
+        }
+        tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, new_guti, nssai, "configuration update");
         let plain = command.encode().expect("encodes");
         let timer = Duration::from_secs(self.amf.config.timers.t3555);
         self.send_pending(Pending {

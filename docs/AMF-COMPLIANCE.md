@@ -168,11 +168,21 @@ log, so the gNB waits for an answer that never comes.
   registration (not for a mobility update from a UE it has no context
   for). A registration rejected after the UECM registration (no slice)
   leaves the UDM naming this AMF until U3 purges it.
-- [ ] **U2** Nudm_SDM_Subscribe (TS 29.503 §5.2.2.3) to the UE's
-  `am-data`, `smf-select-data` and UE context in SMF data at
-  registration, unsubscribed at deregistration; on a change, apply it
-  (new Allowed NSSAI and UE-AMBR to the UE and gNB through M2 and UE
-  CONTEXT MODIFICATION).
+- [x] **U2** Nudm_SDM_Subscribe (TS 29.503 §5.2.2.3, TS 23.502
+  §4.2.2.2.2 step 14c) to the UE's `am-data` and `smf-select-data` at
+  initial registration (a failure is logged), unsubscribed when the UE's
+  context goes; the subscription is kept in the UDSF context. On a
+  `ModificationNotification` (`/namf-callback/v1/{supi}/sdm-change`) the
+  UE's task fetches the data again (TS 23.502 §4.5.2): a new UE-AMBR goes
+  to the gNB in UE CONTEXT MODIFICATION REQUEST; a new Allowed NSSAI
+  releases the sessions in slices no longer allowed and goes to the UE in
+  CONFIGURATION UPDATE COMMAND (Allowed and Configured NSSAI, M2) at once,
+  or once it is back from CM-IDLE; with no slice left, the UE is
+  deregistered, re-registration required (M3). Not yet: the UE context in
+  SMF data (the UDM cannot monitor it); and those sessions are released by
+  ReleaseSMContext, so the UE learns of it from the next PDU session status
+  rather than a PDU SESSION RELEASE COMMAND (the SMF takes no release
+  indication in UpdateSMContext).
 - [ ] **U3** UE context purge (TS 23.502 §4.5.3): after an implicit
   deregistration, Nudm_UECM_Deregistration (purge) so that the UDM no
   longer names this AMF; also when the UE deregisters (§4.2.2.3.2).

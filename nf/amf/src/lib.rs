@@ -637,6 +637,43 @@ impl Amf {
 
     /// The UE's subscription (Nudm_SDM, TS 29.503 §5.2.2.2): `None` if the UDM
     /// has no access and mobility data for it.
+    /// Subscribe to changes of the UE's access and mobility and SMF
+    /// selection data (Nudm_SDM_Subscribe, TS 29.503 §5.2.2.3): the
+    /// subscription's URI.
+    pub(crate) async fn sdm_subscribe(&self, supi: &str) -> anyhow::Result<String> {
+        let root = self.udm_api_root().await?;
+        let g = &self.config.guami;
+        let resource = |data: &str| format!("{root}/nudm-sdm/v2/{supi}/{data}");
+        let body = json!({
+            "nfInstanceId": self.nf_instance_id.to_string(),
+            "callbackReference": format!("{}/namf-callback/v1/{supi}/sdm-change", self.sbi_api_root()),
+            "monitoredResourceUris": [resource("am-data"), resource("smf-select-data")],
+            "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
+        });
+        let response = self
+            .client
+            .post::<_, Value>(&format!("{root}/nudm-sdm/v2/{supi}/sdm-subscriptions"), &body)
+            .await
+            .map_err(describe)?;
+        let location = response
+            .headers
+            .get(http::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let id = response
+            .body
+            .as_ref()
+            .and_then(|b| b["subscriptionId"].as_str())
+            .map(|id| format!("{root}/nudm-sdm/v2/{supi}/sdm-subscriptions/{id}"));
+        location.or(id).context("no SDM subscription URI")
+    }
+
+    /// Nudm_SDM_Unsubscribe.
+    pub(crate) async fn sdm_unsubscribe(&self, uri: &str) -> anyhow::Result<()> {
+        self.client.delete::<Value>(uri).await.map_err(describe)?;
+        Ok(())
+    }
+
     pub(crate) async fn subscription(&self, supi: &str) -> anyhow::Result<Option<ue::subscription::Subscription>> {
         let root = self.udm_api_root().await?;
         let g = &self.config.guami;
