@@ -860,6 +860,35 @@ pub fn error_indication(amf_ue_ngap_id: Option<u64>, ran_ue_ngap_id: Option<u32>
     )
 }
 
+/// ERROR INDICATION for an initiating message of a procedure the AMF does
+/// not implement, as its criticality asks (TS 38.413 §10.3.4.1): with
+/// cause "abstract syntax error (reject)" or "(ignore and notify)" and the
+/// procedure in Criticality Diagnostics; `None` for criticality ignore.
+pub fn error_indication_for_procedure(procedure_code: u8, criticality: u8) -> Option<NGAP_PDU> {
+    use ErrorIndicationProtocolIEs_EntryValue as V;
+    let cause = match criticality {
+        Criticality::REJECT => CauseProtocol::ABSTRACT_SYNTAX_ERROR_REJECT,
+        Criticality::NOTIFY => CauseProtocol::ABSTRACT_SYNTAX_ERROR_IGNORE_AND_NOTIFY,
+        _ => return None,
+    };
+    let diagnostics = CriticalityDiagnostics {
+        procedure_code: Some(ProcedureCode(procedure_code)),
+        triggering_message: Some(TriggeringMessage(TriggeringMessage::INITIATING_MESSAGE)),
+        procedure_criticality: Some(Criticality(criticality)),
+        i_es_criticality_diagnostics: None,
+        ie_extensions: None,
+    };
+    let ies = ies!(ErrorIndicationProtocolIEs, ErrorIndicationProtocolIEs_Entry, V;
+        (ID_CAUSE, IGNORE, Id_Cause(Cause::Protocol(CauseProtocol(cause)))),
+        (ID_CRITICALITY_DIAGNOSTICS, IGNORE, Id_CriticalityDiagnostics(diagnostics)),
+    );
+    Some(initiating(
+        ID_ERROR_INDICATION,
+        Criticality::IGNORE,
+        InitiatingMessageValue::Id_ErrorIndication(ErrorIndication { protocol_i_es: ies }),
+    ))
+}
+
 /// An IP address as a Transport Layer Address (TS 38.414 §5.1: 32 bits for
 /// IPv4, 128 for IPv6).
 pub fn transport_layer_address(ip: std::net::IpAddr) -> TransportLayerAddress {

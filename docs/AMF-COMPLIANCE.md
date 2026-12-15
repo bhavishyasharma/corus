@@ -30,13 +30,15 @@ log, so the gNB waits for an answer that never comes.
   ACKNOWLEDGE, or FAILURE (unknown PLMN or SNPN) if it no longer serves
   any of the AMF's TAs; a new Global RAN Node ID is taken for handover.
   Keeping the TA list and Default Paging DRX is N7.
-- [ ] **N3** Unknown, unhandled and erroneous procedures (§10.3, §10.4):
-  an initiating message the AMF does not implement gets ERROR INDICATION
-  (cause "message not compatible with receiver state" or "abstract syntax
-  error (reject)") when its criticality is reject or ignore-and-notify,
-  and is ignored only when it is ignore. An ERROR INDICATION from the gNB
-  is taken: logged, and for a UE-associated one naming an unknown UE, the
-  AMF releases its side.
+- [x] **N3** Unknown and unhandled procedures (§10.3.4.1): an initiating
+  message of a procedure the AMF does not implement gets ERROR INDICATION
+  with cause "abstract syntax error (reject)" or "(ignore and notify)" and
+  Criticality Diagnostics, as its procedure criticality asks, and nothing
+  when it is ignore. An ERROR INDICATION from the gNB is logged and never
+  answered (not even before NG Setup); one naming a UE with cause unknown
+  local or inconsistent remote UE NGAP ID ends the UE's N2 connection at
+  the AMF too (CM-IDLE). Unexpected successful and unsuccessful outcomes
+  are still only logged.
 - [ ] **N4** UE Radio Capability Info Indication (§8.14.1): keep the UE's
   radio capability (and its capability for paging) in the UE context and
   the UDSF Record; send it in INITIAL CONTEXT SETUP REQUEST and HANDOVER

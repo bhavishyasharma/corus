@@ -1,5 +1,6 @@
 //! NGAP procedures between the gNB and the AMF beyond registration and
-//! sessions (TS 38.413 §8.7): RAN Configuration Update and NG Reset.
+//! sessions (TS 38.413 §8.7): RAN Configuration Update, NG Reset, Error
+//! Indication, and procedures the AMF does not implement (§10.3).
 
 mod common;
 
@@ -248,4 +249,108 @@ async fn ran_configuration_update_is_checked() {
         find_ie!(failure.protocol_i_es, F::Id_Cause),
         Some(&Cause::Misc(CauseMisc(CauseMisc::UNKNOWN_PLMN_OR_SNPN)))
     );
+}
+
+/// Nothing from the AMF for a while.
+async fn silence(gnb: &mut Gnb) {
+    if let Ok(Some(out)) = tokio::time::timeout(Duration::from_millis(200), gnb.from_amf.recv()).await {
+        panic!("unexpected {:?}", corus_ngap::decode(&out.pdu));
+    }
+}
+
+/// CELL TRAFFIC TRACE, a procedure the AMF does not implement, with the
+/// given procedure criticality.
+fn cell_traffic_trace(criticality: u8) -> NGAP_PDU {
+    NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        procedure_code: ProcedureCode(ID_CELL_TRAFFIC_TRACE),
+        criticality: Criticality(criticality),
+        value: InitiatingMessageValue::Id_CellTrafficTrace(CellTrafficTrace {
+            protocol_i_es: CellTrafficTraceProtocolIEs(Vec::new()),
+        }),
+    })
+}
+
+/// A procedure the AMF does not implement gets ERROR INDICATION if its
+/// criticality is reject or ignore-and-notify, and nothing if it is ignore.
+#[tokio::test]
+async fn unimplemented_procedures_follow_their_criticality() {
+    let core = Core::start("000000000000", 6).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+
+    for (criticality, cause) in [
+        (Criticality::REJECT, CauseProtocol::ABSTRACT_SYNTAX_ERROR_REJECT),
+        (
+            Criticality::NOTIFY,
+            CauseProtocol::ABSTRACT_SYNTAX_ERROR_IGNORE_AND_NOTIFY,
+        ),
+    ] {
+        gnb.send(cell_traffic_trace(criticality)).await;
+        let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_ErrorIndication(error),
+            ..
+        }) = gnb.recv().await
+        else {
+            panic!("expected ERROR INDICATION")
+        };
+        use ErrorIndicationProtocolIEs_EntryValue as E;
+        assert_eq!(
+            find_ie!(error.protocol_i_es, E::Id_Cause),
+            Some(&Cause::Protocol(CauseProtocol(cause)))
+        );
+        let diagnostics = find_ie!(error.protocol_i_es, E::Id_CriticalityDiagnostics).unwrap();
+        assert_eq!(diagnostics.procedure_code, Some(ProcedureCode(ID_CELL_TRAFFIC_TRACE)));
+        assert_eq!(diagnostics.procedure_criticality, Some(Criticality(criticality)));
+    }
+
+    gnb.send(cell_traffic_trace(Criticality::IGNORE)).await;
+    silence(&mut gnb).await;
+}
+
+fn error_indication_pdu(amf_ue_ngap_id: Option<u64>, cause: Cause) -> NGAP_PDU {
+    use ErrorIndicationProtocolIEs_EntryValue as V;
+    let mut ies = Vec::new();
+    if let Some(id) = amf_ue_ngap_id {
+        ies.push(ErrorIndicationProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_AMF_UE_NGAP_ID),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(id)),
+        });
+    }
+    ies.push(ErrorIndicationProtocolIEs_Entry {
+        id: ProtocolIE_ID(ID_CAUSE),
+        criticality: Criticality(Criticality::IGNORE),
+        value: V::Id_Cause(cause),
+    });
+    initiating(
+        ID_ERROR_INDICATION,
+        InitiatingMessageValue::Id_ErrorIndication(ErrorIndication {
+            protocol_i_es: ErrorIndicationProtocolIEs(ies),
+        }),
+    )
+}
+
+/// An ERROR INDICATION is never answered, even before NG Setup; one saying
+/// the gNB does not know the UE's connection sends the UE to CM-IDLE.
+#[tokio::test]
+async fn error_indications_from_the_gnb() {
+    let core = Core::start("000000000000", 6).await;
+    let mut gnb = core.connect().await;
+    let protocol = Cause::Protocol(CauseProtocol(CauseProtocol::UNSPECIFIED));
+    gnb.send(error_indication_pdu(None, protocol.clone())).await;
+    silence(&mut gnb).await;
+
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+
+    // Another cause leaves the UE as it is.
+    gnb.send(error_indication_pdu(Some(amf_id), protocol)).await;
+    silence(&mut gnb).await;
+    assert_eq!(core.amf.ue_count(), 1);
+
+    let unknown = Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::UNKNOWN_LOCAL_UE_NGAP_ID));
+    gnb.send(error_indication_pdu(Some(amf_id), unknown)).await;
+    until("the UE in CM-IDLE", || core.amf.ue_count() == 0).await;
+    silence(&mut gnb).await;
 }

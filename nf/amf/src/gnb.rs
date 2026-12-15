@@ -70,6 +70,8 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
         };
         match pdu {
             NGAP_PDU::InitiatingMessage(m) => match m.value {
+                // Never answered with another, not even before NG Setup.
+                InitiatingMessageValue::Id_ErrorIndication(error) => error_indication(&amf, &link, &error).await,
                 InitiatingMessageValue::Id_NGSetup(request) => {
                     let response = ng_setup(&amf, &request, &peer);
                     set_up = matches!(response, NGAP_PDU::SuccessfulOutcome(_));
@@ -225,8 +227,14 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &link, id.0, UeEvent::ReleaseRequest(ran_cause)).await;
                     }
                 }
-                other => {
-                    tracing::debug!(%peer, procedure = ?std::mem::discriminant(&other), "initiating message not handled")
+                _ => {
+                    let (code, criticality) = (m.procedure_code.0, m.criticality.0);
+                    tracing::info!(%peer, procedure_code = code, criticality, "procedure not implemented");
+                    if !link.forwarded
+                        && let Some(pdu) = ngap::error_indication_for_procedure(code, criticality)
+                    {
+                        send(&association.tx, N2Out::non_ue(&pdu)).await;
+                    }
                 }
             },
             NGAP_PDU::SuccessfulOutcome(m) => match m.value {
@@ -701,6 +709,35 @@ async fn path_switch_request(amf: &Arc<Amf>, link: &Link<'_>, message: PathSwitc
     };
     ue.send(UeEvent::PathSwitch(request)).await.ok()?;
     Some((id, ran_ue_ngap_id))
+}
+
+/// ERROR INDICATION from the gNB (TS 38.413 §8.7.5): logged. One that
+/// says the gNB does not know the UE's connection (unknown local or
+/// inconsistent remote UE NGAP ID) ends it at the AMF too: the UE goes to
+/// CM-IDLE, as when its connection is lost. It is never answered.
+async fn error_indication(amf: &Amf, link: &Link<'_>, error: &ErrorIndication) {
+    use ErrorIndicationProtocolIEs_EntryValue as Ie;
+    let ies = &error.protocol_i_es;
+    let id = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID).map(|i| i.0);
+    let cause = find_ie!(ies, Ie::Id_Cause);
+    tracing::warn!(peer = %link.association.peer, amf_ue_ngap_id = ?id, ?cause, "error indication from the gNB");
+    let unknown = matches!(
+        cause,
+        Some(Cause::RadioNetwork(CauseRadioNetwork(
+            CauseRadioNetwork::UNKNOWN_LOCAL_UE_NGAP_ID | CauseRadioNetwork::INCONSISTENT_REMOTE_UE_NGAP_ID
+        )))
+    );
+    let Some(id) = id.filter(|_| unknown) else {
+        return;
+    };
+    match amf.ue(id) {
+        Some(ue) => {
+            let _ = ue.send(UeEvent::N2Lost(link.association.tx.clone())).await;
+        }
+        None => {
+            forward(amf, link, id).await;
+        }
+    }
 }
 
 /// NG RESET from the gNB (TS 38.413 §8.7.4.2.2): the UE-associated logical
