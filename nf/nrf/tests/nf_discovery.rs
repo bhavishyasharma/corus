@@ -243,11 +243,11 @@ async fn complete_profiles() {
 async fn limit_and_ignored_params() {
     let nrf = Nrf::start().await;
     let result = nrf
-        .discover("target-nf-type=SMF&requester-nf-type=AMF&limit=1&tai=x&requester-nf-instance-id=abc")
+        .discover("target-nf-type=SMF&requester-nf-type=AMF&limit=1&pgw=x&requester-nf-instance-id=abc")
         .await
         .unwrap();
     assert_eq!(result["nfInstances"].as_array().unwrap().len(), 1);
-    assert_eq!(result["ignoredQueryParams"], json!(["tai"]));
+    assert_eq!(result["ignoredQueryParams"], json!(["pgw"]));
 }
 
 #[tokio::test]

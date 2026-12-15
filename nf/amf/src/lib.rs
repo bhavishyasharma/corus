@@ -631,13 +631,8 @@ impl Amf {
         Ok(())
     }
 
-    /// This AMF's GUAMI as a `Guami` (TS 29.571 §5.4.4.3).
     fn guami_json(&self) -> Value {
-        let g = &self.config.guami;
-        json!({
-            "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
-            "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
-        })
+        guami_json(&self.config)
     }
 
     /// Purge the UE's context at the UDM (TS 23.502 §4.5.3): set
@@ -858,6 +853,50 @@ where
     }
 }
 
+/// This AMF's GUAMI as a `Guami` (TS 29.571 §5.4.4.3).
+fn guami_json(config: &Config) -> Value {
+    let g = &config.guami;
+    json!({
+        "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
+        "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
+    })
+}
+
+/// The AMF's `AmfInfo` for its NF profile (TS 29.510 §6.1.6.2.11), by
+/// which NFs and other AMFs find it: its AMF Set and Region, its GUAMI,
+/// the TAIs it serves, the events it reports and, if bound to one, its N2
+/// address.
+fn amf_info(config: &Config) -> corus_sbi_models::NnrfNfManagementAmfInfo {
+    let g = &config.guami;
+    let plmn = json!({ "mcc": g.mcc, "mnc": g.mnc });
+    let mut info = json!({
+        "amfSetId": format!("{:03x}", g.set_id),
+        "amfRegionId": format!("{:02x}", g.region_id),
+        "guamiList": [guami_json(config)],
+        "amfEvents": events::EVENTS,
+    });
+    if !config.tacs.is_empty() {
+        info["taiList"] = config
+            .tacs
+            .iter()
+            .map(|tac| json!({ "plmnId": plmn, "tac": format!("{tac:06x}") }))
+            .collect();
+    }
+    // With an address only: one is required (bound to any, there is none
+    // to give).
+    let n2 = match config.n2.bind.ip() {
+        ip if ip.is_unspecified() => None,
+        std::net::IpAddr::V4(ip) => Some(json!({ "ipv4EndpointAddress": [ip] })),
+        std::net::IpAddr::V6(ip) => Some(json!({ "ipv6EndpointAddress": [ip] })),
+    };
+    // `amfName` is left out: the model wants an FQDN, the configured name
+    // need not be one.
+    if let Some(n2) = n2 {
+        info["n2InterfaceAmfInfo"] = n2;
+    }
+    serde_json::from_value(info).expect("the AMF information fits its model")
+}
+
 /// Serve the AMF's SBI services (Namf_Communication) on `listener` until
 /// `shutdown` completes, registered with the NRF if one is configured.
 pub async fn serve_sbi<F>(amf: Arc<Amf>, listener: tokio::net::TcpListener, shutdown: F) -> anyhow::Result<()>
@@ -873,7 +912,8 @@ where
     let reporter = amf.clone();
     let report = tokio::spawn(async move { reporter.report_nssai_availability().await });
     let registration = amf.config.nrf.as_ref().zip(amf.nrf.clone()).map(|(nrf_config, nrf)| {
-        let profile = nf_profile(amf.nf_instance_id, "AMF", advertised(nrf_config, local), SERVICES);
+        let mut profile = nf_profile(amf.nf_instance_id, "AMF", advertised(nrf_config, local), SERVICES);
+        profile.amf_info = Some(amf_info(&amf.config));
         Registration::start(nrf, profile)
     });
     tracing::info!(addr = %local, nf_instance_id = %amf.nf_instance_id, "AMF serving SBI");

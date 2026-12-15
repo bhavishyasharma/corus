@@ -210,11 +210,20 @@ log, so the gNB waits for an answer that never comes.
   UDM now serves that PATCH: only for the registered GUAMI (403
   `INVALID_GUAMI` otherwise), 404 `CONTEXT_NOT_FOUND` without a
   registration.
-- [ ] **U4** `amfInfo` in the AMF's NF profile (TS 29.510 §6.1.6.2.11):
-  `amfSetId`, `amfRegionId`, `guamiList`, `taiList` (and
-  `n2InterfaceAmfInfo`), so that NFs and other AMFs discover it by GUAMI
-  and TAI. Advertise in `nfServices` only the Namf_Communication
-  operations it serves.
+- [x] **U4** `amfInfo` in the AMF's NF profile (TS 29.510 §6.1.6.2.11):
+  `amfSetId`, `amfRegionId`, `guamiList`, `taiList` (the configured TACs),
+  `amfEvents` (the event types it reports), and `n2InterfaceAmfInfo` when
+  N2 is bound to a specific address (in a pod it listens on all, so there
+  is none to give; `amfName` is left out, as the model wants an FQDN).
+  The corus NRF now evaluates the discovery parameters that use it (TS
+  29.510 §6.2.3.2.3.1): `guami` (in `guamiList` or the backup lists),
+  `amf-region-id`, `amf-set-id` (an NF without `amfInfo` does not match
+  them), and `tai` (in the `taiList`/`taiRangeList` of AMF, SMF and UPF
+  information; an NF that lists none serves any). The other half of the
+  audit note, advertising only the Namf_Communication operations it serves,
+  has no NF profile attribute to carry it: `NFService` lists versions and
+  features, not operations, and the operations each NF type may use are
+  the authorization policy's (`allowedOperationsPerNfType`), already set.
 
 ## P4: Session management relay (TS 23.502 §4.3, TS 29.502)
 

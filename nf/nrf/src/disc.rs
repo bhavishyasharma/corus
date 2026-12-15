@@ -24,7 +24,7 @@ use axum::Router;
 use axum::extract::{Query, State};
 use axum::routing::get;
 use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::{PlmnId, SearchResult, Snssai};
+use corus_sbi_models::{Guami, PlmnId, SearchResult, Snssai, Tai};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -46,6 +46,10 @@ const EVALUATED: &[&str] = &[
     "snssais",
     "target-plmn-list",
     "dnn",
+    "tai",
+    "guami",
+    "amf-region-id",
+    "amf-set-id",
     "limit",
     "complete-profile",
 ];
@@ -145,6 +149,12 @@ struct Search {
     /// Requested PLMNs, as JSON (`{"mcc": "001", "mnc": "01"}`).
     target_plmns: Vec<Value>,
     dnn: Option<String>,
+    /// A TAI the NF is to serve, as JSON (`{"plmnId": …, "tac": "000001"}`).
+    tai: Option<Value>,
+    /// A GUAMI the AMF is to serve, as JSON.
+    guami: Option<Value>,
+    amf_region_id: Option<String>,
+    amf_set_id: Option<String>,
     limit: Option<usize>,
 }
 
@@ -179,6 +189,10 @@ impl Search {
             snssais: json_param::<Vec<Snssai>>(query, "snssais")?,
             target_plmns: json_param::<Vec<PlmnId>>(query, "target-plmn-list")?,
             dnn: query.get("dnn").cloned(),
+            tai: json_param::<Tai>(query, "tai")?.pop(),
+            guami: json_param::<Guami>(query, "guami")?.pop(),
+            amf_region_id: query.get("amf-region-id").cloned(),
+            amf_set_id: query.get("amf-set-id").cloned(),
             limit,
         })
     }
@@ -195,8 +209,49 @@ impl Search {
             && (!authorize || allows(doc, &self.requester_nf_type))
             && self.plmn_matches(doc, nrf_plmns)
             && self.snssai_matches(doc)
-            && self.dnn_matches(doc);
+            && self.dnn_matches(doc)
+            && self.tai_matches(doc)
+            && self.amf_matches(doc);
         matches && self.select_services(doc, authorize)
+    }
+
+    /// Look for the TAI in AMF, SMF and UPF information (`taiList`,
+    /// `taiRangeList`); an NF that lists no TAIs serves any.
+    fn tai_matches(&self, doc: &Value) -> bool {
+        let Some(tai) = &self.tai else {
+            return true;
+        };
+        let infos = nf_infos(doc, &["amfInfo", "smfInfo", "upfInfo"]);
+        let lists: Vec<&Value> = infos
+            .iter()
+            .flat_map(|i| [&i["taiList"], &i["taiRangeList"]])
+            .filter(|l| l.as_array().is_some_and(|l| !l.is_empty()))
+            .collect();
+        lists.is_empty() || infos.iter().any(|i| tai_in(tai, i))
+    }
+
+    /// The AMF-specific parameters (TS 29.510 §6.2.3.2.3.1), against
+    /// `amfInfo`: an AMF without it does not match them.
+    fn amf_matches(&self, doc: &Value) -> bool {
+        if self.guami.is_none() && self.amf_region_id.is_none() && self.amf_set_id.is_none() {
+            return true;
+        }
+        let same = |a: &Value, b: &str| a.as_str().is_some_and(|a| a.eq_ignore_ascii_case(b));
+        nf_infos(doc, &["amfInfo"]).iter().any(|info| {
+            self.amf_region_id
+                .as_ref()
+                .is_none_or(|r| same(&info["amfRegionId"], r))
+                && self.amf_set_id.as_ref().is_none_or(|s| same(&info["amfSetId"], s))
+                && self.guami.as_ref().is_none_or(|g| {
+                    ["guamiList", "backupInfoAmfFailure", "backupInfoAmfRemoval"]
+                        .iter()
+                        .flat_map(|list| info[*list].as_array().into_iter().flatten())
+                        .any(|served| {
+                            same_plmn(&served["plmnId"], &g["plmnId"])
+                                && same(&served["amfId"], g["amfId"].as_str().unwrap_or_default())
+                        })
+                })
+        })
     }
 
     /// An NF without a `plmnList` belongs to the NRF's PLMNs; if neither is
@@ -323,6 +378,49 @@ fn snssai_in(requested: &Value, served: &Value) -> bool {
     }
 }
 
+/// A profile's NF-specific information of these kinds, single (`amfInfo`)
+/// and listed (`amfInfoList`) alike.
+fn nf_infos<'a>(doc: &'a Value, kinds: &[&str]) -> Vec<&'a Value> {
+    kinds
+        .iter()
+        .flat_map(|kind| {
+            std::iter::once(&doc[*kind]).chain(
+                doc[format!("{kind}List")]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|m| m.values()),
+            )
+        })
+        .filter(|info| info.is_object())
+        .collect()
+}
+
+fn same_plmn(a: &Value, b: &Value) -> bool {
+    a["mcc"] == b["mcc"] && a["mnc"] == b["mnc"]
+}
+
+fn hex(v: &Value) -> Option<u32> {
+    u32::from_str_radix(v.as_str()?, 16).ok()
+}
+
+/// Whether the TAI is in an NF information's `taiList` or `taiRangeList`
+/// (TACs compared as numbers, so `0001` is `000001`).
+fn tai_in(tai: &Value, info: &Value) -> bool {
+    let tac = hex(&tai["tac"]);
+    let listed = info["taiList"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|t| same_plmn(&t["plmnId"], &tai["plmnId"]) && tac.is_some() && hex(&t["tac"]) == tac);
+    let ranged = info["taiRangeList"].as_array().into_iter().flatten().any(|r| {
+        same_plmn(&r["plmnId"], &tai["plmnId"])
+            && r["tacRangeList"].as_array().into_iter().flatten().any(|range| {
+                matches!((hex(&range["start"]), hex(&range["end"]), tac), (Some(a), Some(b), Some(t)) if (a..=b).contains(&t))
+            })
+    });
+    listed || ranged
+}
+
 /// DNNs listed in a profile's SMF and UPF information.
 fn served_dnns(doc: &Value) -> Vec<String> {
     let mut dnns = Vec::new();
@@ -389,6 +487,43 @@ mod tests {
             &json!({ "sst": 1, "sdRanges": [{ "start": "000100", "end": "0001FF" }] })
         ));
         assert!(snssai_in(&json!({ "sst": 1 }), &json!({ "sst": 1 })));
+    }
+
+    #[test]
+    fn tai_and_amf_matching() {
+        let tai = json!({ "plmnId": { "mcc": "001", "mnc": "01" }, "tac": "0001" });
+        let amf = json!({ "amfInfo": {
+            "amfSetId": "001", "amfRegionId": "CA",
+            "guamiList": [{ "plmnId": { "mcc": "001", "mnc": "01" }, "amfId": "ca0040" }],
+            "taiList": [{ "plmnId": { "mcc": "001", "mnc": "01" }, "tac": "000001" }],
+        } });
+        assert!(tai_in(&tai, &amf["amfInfo"]));
+        let other = json!({ "plmnId": { "mcc": "001", "mnc": "01" }, "tac": "000002" });
+        assert!(!tai_in(&other, &amf["amfInfo"]));
+        let ranged = json!({ "taiRangeList": [{ "plmnId": { "mcc": "001", "mnc": "01" },
+            "tacRangeList": [{ "start": "000001", "end": "000003" }] }] });
+        assert!(tai_in(&other, &ranged));
+
+        let search = |q: &[(&str, &str)]| {
+            Search::from_query(&q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap()
+        };
+        let base = [("target-nf-type", "AMF"), ("requester-nf-type", "AMF")];
+        let with = |extra: (&'static str, &'static str)| {
+            let mut q = base.to_vec();
+            q.push(extra);
+            search(&q)
+        };
+        assert!(with(("amf-region-id", "ca")).amf_matches(&amf));
+        assert!(!with(("amf-set-id", "002")).amf_matches(&amf));
+        assert!(with(("guami", r#"{"plmnId":{"mcc":"001","mnc":"01"},"amfId":"CA0040"}"#)).amf_matches(&amf));
+        assert!(!with(("guami", r#"{"plmnId":{"mcc":"001","mnc":"01"},"amfId":"ca0080"}"#)).amf_matches(&amf));
+        assert!(!with(("amf-set-id", "001")).amf_matches(&json!({})), "no amfInfo");
+        assert!(with(("tai", r#"{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000001"}"#)).tai_matches(&amf));
+        assert!(!with(("tai", r#"{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000002"}"#)).tai_matches(&amf));
+        assert!(
+            with(("tai", r#"{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000002"}"#)).tai_matches(&json!({})),
+            "no TAIs listed"
+        );
     }
 
     #[test]

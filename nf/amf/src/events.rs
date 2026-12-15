@@ -49,6 +49,9 @@ const CONNECTIVITY: &str = "CONNECTIVITY_STATE_REPORT";
 const REGISTRATION: &str = "REGISTRATION_STATE_REPORT";
 const LOSS: &str = "LOSS_OF_CONNECTIVITY";
 const AOI: &str = "PRESENCE_IN_AOI_REPORT";
+
+/// The event types this AMF reports (`amfEvents` in its NF profile).
+pub(crate) const EVENTS: &[&str] = &[LOCATION, REACHABILITY, CONNECTIVITY, REGISTRATION, LOSS, AOI];
 const SUPPORTED: &[&str] = &[LOCATION, REACHABILITY, CONNECTIVITY, REGISTRATION, LOSS, AOI];
 
 /// What the AMF reports of a registered UE.
