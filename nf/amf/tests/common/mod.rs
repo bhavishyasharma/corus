@@ -1273,6 +1273,28 @@ pub fn initiating(code: u8, value: InitiatingMessageValue) -> NGAP_PDU {
     })
 }
 
+/// UE RADIO CAPABILITY INFO INDICATION with capability 01 02 03 and an NR
+/// capability for paging of 04 05.
+pub fn radio_capability_info_indication(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32) -> NGAP_PDU {
+    use UERadioCapabilityInfoIndicationProtocolIEs_EntryValue as V;
+    let ies = ies!(UERadioCapabilityInfoIndicationProtocolIEs, UERadioCapabilityInfoIndicationProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+        (ID_UE_RADIO_CAPABILITY, IGNORE, Id_UERadioCapability(UERadioCapability(vec![1, 2, 3]))),
+        (ID_UE_RADIO_CAPABILITY_FOR_PAGING, IGNORE, Id_UERadioCapabilityForPaging(UERadioCapabilityForPaging {
+            ue_radio_capability_for_paging_of_nr: Some(UERadioCapabilityForPagingOfNR(vec![4, 5])),
+            ue_radio_capability_for_paging_of_eutra: None,
+            ie_extensions: None,
+        })),
+    );
+    initiating(
+        ID_UE_RADIO_CAPABILITY_INFO_INDICATION,
+        InitiatingMessageValue::Id_UERadioCapabilityInfoIndication(UERadioCapabilityInfoIndication {
+            protocol_i_es: ies,
+        }),
+    )
+}
+
 pub struct Gnb {
     pub to_amf: mpsc::Sender<Vec<u8>>,
     pub from_amf: mpsc::Receiver<N2Out>,

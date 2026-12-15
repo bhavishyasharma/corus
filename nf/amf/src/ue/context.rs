@@ -285,6 +285,13 @@ impl Ue {
         if let Some(n) = &self.requested_nssai {
             amf["requestedNssai"] = json!(hex::encode(n.encode()));
         }
+        if let Some(r) = &self.radio_capability {
+            amf["radioCapability"] = json!({
+                "nr": hex::encode(&r.capability),
+                "pagingNr": r.paging_nr.as_ref().map(hex::encode),
+                "pagingEutra": r.paging_eutra.as_ref().map(hex::encode),
+            });
+        }
         if let Some(s) = &self.slice_selection {
             amf["sliceSelection"] = json!({
                 "allowed": s.allowed.iter().map(snssai_json).collect::<Vec<_>>(),
@@ -446,6 +453,14 @@ impl Ue {
         ue.pei = c["pei"].as_str().map(str::to_string);
         ue.ue_security_capability =
             unb64(&mm["ueSecurityCapability"]).and_then(|o| UeSecurityCapability::decode(&o).ok());
+        ue.radio_capability = a.get("radioCapability").and_then(|r| {
+            let octets = |v: &serde_json::Value| v.as_str().and_then(|h| hex::decode(h).ok());
+            Some(crate::ngap::RadioCapability {
+                capability: octets(&r["nr"])?,
+                paging_nr: octets(&r["pagingNr"]),
+                paging_eutra: octets(&r["pagingEutra"]),
+            })
+        });
         ue.requested_nssai = a["requestedNssai"]
             .as_str()
             .and_then(|h| hex::decode(h).ok())

@@ -1,6 +1,7 @@
 //! NGAP procedures between the gNB and the AMF beyond registration and
 //! sessions (TS 38.413 §8.7): RAN Configuration Update, NG Reset, Error
-//! Indication, and procedures the AMF does not implement (§10.3).
+//! Indication, procedures the AMF does not implement (§10.3), and the UE's
+//! radio capability (§8.14.1).
 
 mod common;
 
@@ -353,4 +354,91 @@ async fn error_indications_from_the_gnb() {
     gnb.send(error_indication_pdu(Some(amf_id), unknown)).await;
     until("the UE in CM-IDLE", || core.amf.ue_count() == 0).await;
     silence(&mut gnb).await;
+}
+
+/// From CM-IDLE, a signalling SERVICE REQUEST on a new connection: the
+/// INITIAL CONTEXT SETUP REQUEST, answered.
+async fn reconnect(
+    gnb: &mut Gnb,
+    ue: &mut Ue,
+    guti: &corus_nas::types::Guti,
+    ran_id: u32,
+) -> InitialContextSetupRequest {
+    let request = GmmMessage::new(GmmBody::ServiceRequest {
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        service_type: 0,
+        s_tmsi: MobileIdentity::STmsi(STmsi {
+            amf_set_id: guti.amf_set_id,
+            amf_pointer: guti.amf_pointer,
+            tmsi: guti.tmsi,
+        }),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED, &request);
+    gnb.initial_ue_message(ran_id, nas).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_InitialContextSetup(ics),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected an initial context setup request")
+    };
+    use InitialContextSetupRequestProtocolIEs_EntryValue as C;
+    let id = find_ie!(ics.protocol_i_es, C::Id_AMF_UE_NGAP_ID).unwrap().0;
+    assert_eq!(
+        ue.read(&find_ie!(ics.protocol_i_es, C::Id_NAS_PDU).unwrap().0).body,
+        GmmBody::ServiceAccept
+    );
+    gnb.initial_context_setup_response(id, ran_id).await;
+    ics
+}
+
+async fn to_idle(gnb: &mut Gnb, core: &Core, amf_id: u64, ran_id: u32) {
+    gnb.ue_context_release_request(amf_id, ran_id).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, ran_id).await;
+    until("the UE in CM-IDLE", || core.amf.ue_count() == 0).await;
+}
+
+/// The radio capability the gNB indicates goes to the gNB of the UE's next
+/// connection, until the UE says it changed (NG-RAN-RCU in a registration
+/// update, TS 24.501 §9.11.3.9A), when the AMF forgets it.
+#[tokio::test]
+async fn radio_capability_until_the_ue_updates_it() {
+    use InitialContextSetupRequestProtocolIEs_EntryValue as C;
+    use corus_nas::gmm::RegistrationType;
+    let core = Core::start("000000000000", 6).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+    let guti = guti(&accept);
+    gnb.send(radio_capability_info_indication(amf_id, RAN_ID)).await;
+    to_idle(&mut gnb, &core, amf_id, RAN_ID).await;
+
+    let ics = reconnect(&mut gnb, &mut ue, &guti, RAN_ID + 1).await;
+    assert_eq!(
+        find_ie!(ics.protocol_i_es, C::Id_UERadioCapability),
+        Some(&UERadioCapability(vec![1, 2, 3]))
+    );
+    let id = find_ie!(ics.protocol_i_es, C::Id_AMF_UE_NGAP_ID).unwrap().0;
+
+    // A mobility registration update with NG-RAN-RCU.
+    let mut update = GmmMessage::new(GmmBody::RegistrationRequest {
+        registration_type: RegistrationType {
+            follow_on_request: false,
+            kind: RegistrationType::MOBILITY_UPDATING,
+        },
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        mobile_identity: MobileIdentity::Guti(guti.clone()),
+    });
+    update.ies.set(iei::UPDATE_TYPE_5GS, vec![0x02]).unwrap();
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &update);
+    gnb.uplink_nas(id, RAN_ID + 1, nas).await;
+    let dl = gnb.downlink().await;
+    assert!(matches!(ue.read(&dl.nas).body, GmmBody::RegistrationAccept { .. }));
+    to_idle(&mut gnb, &core, id, RAN_ID + 1).await;
+
+    let ics = reconnect(&mut gnb, &mut ue, &guti, RAN_ID + 2).await;
+    assert_eq!(find_ie!(ics.protocol_i_es, C::Id_UERadioCapability), None);
+    assert_eq!(find_ie!(ics.protocol_i_es, C::Id_UERadioCapabilityForPaging), None);
 }

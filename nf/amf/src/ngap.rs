@@ -190,6 +190,37 @@ pub fn downlink_nas_transport(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, nas: Vec
     )
 }
 
+/// The UE's radio capability from UE RADIO CAPABILITY INFO INDICATION (TS
+/// 38.413 §8.14.1, TS 23.502 §5.4.4.1), which the AMF keeps for the gNBs
+/// the UE connects to: the NR capability container and, for paging, the
+/// NR and E-UTRA paging capabilities.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RadioCapability {
+    pub capability: Vec<u8>,
+    pub paging_nr: Option<Vec<u8>>,
+    pub paging_eutra: Option<Vec<u8>>,
+}
+
+impl RadioCapability {
+    /// From the indication's IEs.
+    pub fn new(capability: &UERadioCapability, paging: Option<&UERadioCapabilityForPaging>) -> Self {
+        RadioCapability {
+            capability: capability.0.clone(),
+            paging_nr: paging.and_then(|p| p.ue_radio_capability_for_paging_of_nr.as_ref().map(|c| c.0.clone())),
+            paging_eutra: paging.and_then(|p| p.ue_radio_capability_for_paging_of_eutra.as_ref().map(|c| c.0.clone())),
+        }
+    }
+
+    /// The UE Radio Capability for Paging IE, if the gNB gave one.
+    pub fn for_paging(&self) -> Option<UERadioCapabilityForPaging> {
+        (self.paging_nr.is_some() || self.paging_eutra.is_some()).then(|| UERadioCapabilityForPaging {
+            ue_radio_capability_for_paging_of_nr: self.paging_nr.clone().map(UERadioCapabilityForPagingOfNR),
+            ue_radio_capability_for_paging_of_eutra: self.paging_eutra.clone().map(UERadioCapabilityForPagingOfEUTRA),
+            ie_extensions: None,
+        })
+    }
+}
+
 /// What an INITIAL CONTEXT SETUP REQUEST carries.
 pub struct InitialContextSetup<'a> {
     pub amf_ue_ngap_id: u64,
@@ -205,6 +236,8 @@ pub struct InitialContextSetup<'a> {
     pub ue_ambr: (u64, u64),
     /// RAT/Frequency Selection Priority index, from the PCF.
     pub rfsp: Option<u16>,
+    /// The UE's radio capability, if the AMF has it.
+    pub radio_capability: Option<&'a RadioCapability>,
 }
 
 impl std::fmt::Debug for InitialContextSetup<'_> {
@@ -262,6 +295,20 @@ pub fn initial_context_setup_request(config: &Config, ics: InitialContextSetup<'
         );
         ies.0.extend(more.0);
     }
+    if let Some(radio) = ics.radio_capability {
+        ies.0.push(InitialContextSetupRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_UE_RADIO_CAPABILITY),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_UERadioCapability(UERadioCapability(radio.capability.clone())),
+        });
+        if let Some(paging) = radio.for_paging() {
+            ies.0.push(InitialContextSetupRequestProtocolIEs_Entry {
+                id: ProtocolIE_ID(ID_UE_RADIO_CAPABILITY_FOR_PAGING),
+                criticality: Criticality(Criticality::IGNORE),
+                value: V::Id_UERadioCapabilityForPaging(paging),
+            });
+        }
+    }
     if let Some(rfsp) = ics.rfsp {
         ies.0.push(InitialContextSetupRequestProtocolIEs_Entry {
             id: ProtocolIE_ID(ID_INDEX_TO_RFSP),
@@ -278,7 +325,7 @@ pub fn initial_context_setup_request(config: &Config, ics: InitialContextSetup<'
 
 /// PAGING (TS 38.413 §9.2.4.1) for the UE with 5G-TMSI `tmsi` of this AMF,
 /// in every TAI the AMF serves (the UE's registration area).
-pub fn paging(config: &Config, tmsi: u32) -> NGAP_PDU {
+pub fn paging(config: &Config, tmsi: u32, radio: Option<&RadioCapability>) -> NGAP_PDU {
     use PagingProtocolIEs_EntryValue as V;
     let g = &config.guami;
     let identity = UEPagingIdentity::FiveG_S_TMSI(FiveG_S_TMSI {
@@ -301,10 +348,17 @@ pub fn paging(config: &Config, tmsi: u32) -> NGAP_PDU {
             })
             .collect(),
     );
-    let ies = ies!(PagingProtocolIEs, PagingProtocolIEs_Entry, V;
+    let mut ies = ies!(PagingProtocolIEs, PagingProtocolIEs_Entry, V;
         (ID_UE_PAGING_IDENTITY, IGNORE, Id_UEPagingIdentity(identity)),
         (ID_TAI_LIST_FOR_PAGING, IGNORE, Id_TAIListForPaging(tais)),
     );
+    if let Some(paging) = radio.and_then(RadioCapability::for_paging) {
+        ies.0.push(PagingProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_UE_RADIO_CAPABILITY_FOR_PAGING),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_UERadioCapabilityForPaging(paging),
+        });
+    }
     initiating(
         ID_PAGING,
         Criticality::IGNORE,
@@ -1047,4 +1101,41 @@ pub fn target_id(t: &TargetRANNodeID) -> Option<serde_json::Value> {
             "tac": format!("{:06x}", read_tac(&t.selected_tai.tac)?),
         },
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paging_carries_the_radio_capability_for_paging() {
+        let config = Config::default();
+        let read = |pdu: NGAP_PDU| {
+            let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_Paging(paging),
+                ..
+            }) = pdu
+            else {
+                panic!()
+            };
+            use PagingProtocolIEs_EntryValue as P;
+            find_ie!(paging.protocol_i_es, P::Id_UERadioCapabilityForPaging).cloned()
+        };
+        let radio = RadioCapability {
+            capability: vec![1],
+            paging_nr: Some(vec![2]),
+            paging_eutra: None,
+        };
+        let for_paging = read(paging(&config, 7, Some(&radio))).unwrap();
+        assert_eq!(
+            for_paging.ue_radio_capability_for_paging_of_nr,
+            Some(UERadioCapabilityForPagingOfNR(vec![2]))
+        );
+        let without = RadioCapability {
+            paging_nr: None,
+            ..radio
+        };
+        assert_eq!(read(paging(&config, 7, Some(&without))), None);
+        assert_eq!(read(paging(&config, 7, None)), None);
+    }
 }

@@ -219,6 +219,18 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     let response = ran_configuration_update(&amf, &association, &update, &inject).await;
                     send(&association.tx, N2Out::non_ue(&response)).await;
                 }
+                InitiatingMessageValue::Id_UERadioCapabilityInfoIndication(message) => {
+                    use UERadioCapabilityInfoIndicationProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    if let (Some(id), Some(capability)) = (
+                        find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID),
+                        find_ie!(ies, Ie::Id_UERadioCapability),
+                    ) {
+                        let radio =
+                            ngap::RadioCapability::new(capability, find_ie!(ies, Ie::Id_UERadioCapabilityForPaging));
+                        route(&amf, &link, id.0, UeEvent::RadioCapability(radio)).await;
+                    }
+                }
                 InitiatingMessageValue::Id_NGReset(reset) => ng_reset(&amf, &link, &mut ues, reset).await,
                 InitiatingMessageValue::Id_UEContextReleaseRequest(message) => {
                     use UEContextReleaseRequestProtocolIEs_EntryValue as Ie;

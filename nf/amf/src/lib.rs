@@ -236,9 +236,10 @@ impl Amf {
     }
 
     /// Page the UE with 5G-TMSI `tmsi` through every gNB (TS 23.502
-    /// §4.2.3.3). Returns how many gNBs it went to.
-    fn page(&self, tmsi: u32) -> usize {
-        let Some(out) = N2Out::non_ue(&ngap::paging(&self.config, tmsi)) else {
+    /// §4.2.3.3), with its radio capability for paging if the AMF has it.
+    /// Returns how many gNBs it went to.
+    fn page(&self, tmsi: u32, radio: Option<&ngap::RadioCapability>) -> usize {
+        let Some(out) = N2Out::non_ue(&ngap::paging(&self.config, tmsi, radio)) else {
             return 0;
         };
         let gnbs: Vec<_> = self

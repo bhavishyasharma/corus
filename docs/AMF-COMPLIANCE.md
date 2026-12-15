@@ -39,11 +39,13 @@ log, so the gNB waits for an answer that never comes.
   local or inconsistent remote UE NGAP ID ends the UE's N2 connection at
   the AMF too (CM-IDLE). Unexpected successful and unsuccessful outcomes
   are still only logged.
-- [ ] **N4** UE Radio Capability Info Indication (§8.14.1): keep the UE's
-  radio capability (and its capability for paging) in the UE context and
-  the UDSF Record; send it in INITIAL CONTEXT SETUP REQUEST and HANDOVER
-  REQUEST, and the paging one in PAGING; drop it when the UE registers
-  afresh (TS 23.502 §5.4.4.1).
+- [x] **N4** UE Radio Capability Info Indication (§8.14.1, TS 23.502
+  §5.4.4.1): the AMF keeps the UE's radio capability and its NR and
+  E-UTRA capability for paging in the UE context (and the UDSF Record),
+  and sends them in INITIAL CONTEXT SETUP REQUEST and the paging one in
+  PAGING. A registration update with NG-RAN-RCU (TS 24.501 §9.11.3.9A)
+  drops it; an initial registration starts without one. (HANDOVER REQUEST
+  has no such IE: the capability travels in the source gNB's container.)
 - [ ] **N5** NAS Non Delivery Indication (§8.6.3, TS 23.502 §4.2.3.3): a
   NAS message the gNB could not deliver (as during a handover) is sent
   again once the UE is reachable; for an N1 SM message, the SMF is told

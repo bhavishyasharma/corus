@@ -1436,6 +1436,66 @@ async fn an_idle_ue_survives_its_amf() {
     until_kept(&core, "the UE context deleted", |records| records.is_empty()).await;
 }
 
+/// The UE's radio capability, as the gNB indicated it, is kept with its
+/// context in CM-IDLE (TS 23.502 §5.4.4.1), outlives its AMF worker, and
+/// goes to the gNB in the INITIAL CONTEXT SETUP REQUEST of its next
+/// connection.
+#[tokio::test]
+async fn the_radio_capability_is_kept() {
+    let mut core = Core::start_with_udsf().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    gnb.send(radio_capability_info_indication(amf_id, RAN_ID)).await;
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    until_kept(
+        &core,
+        "the UE context in CM-IDLE, with its radio capability",
+        |records| {
+            records.len() == 1 && {
+                let amf = &records[0].1.blocks.iter().find(|b| b.id == "amf").unwrap().body;
+                let amf: serde_json::Value = serde_json::from_slice(amf).unwrap();
+                amf["connected"] == false && amf["radioCapability"]["nr"] == "010203"
+            }
+        },
+    )
+    .await;
+
+    core.restart_amf().await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let request = GmmMessage::new(GmmBody::ServiceRequest {
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        service_type: 0,
+        s_tmsi: MobileIdentity::STmsi(s_tmsi(&guti)),
+    });
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED, &request);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_InitialContextSetup(ics),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected an initial context setup request")
+    };
+    use InitialContextSetupRequestProtocolIEs_EntryValue as C;
+    assert_eq!(
+        find_ie!(ics.protocol_i_es, C::Id_UERadioCapability),
+        Some(&UERadioCapability(vec![1, 2, 3]))
+    );
+    let paging = find_ie!(ics.protocol_i_es, C::Id_UERadioCapabilityForPaging).unwrap();
+    assert_eq!(
+        paging.ue_radio_capability_for_paging_of_nr,
+        Some(UERadioCapabilityForPagingOfNR(vec![4, 5]))
+    );
+}
+
 /// Downlink data for a UE whose AMF worker went: the SMF's N1N2 message
 /// transfer names its SUPI, and the new worker restores it and pages it.
 #[tokio::test]

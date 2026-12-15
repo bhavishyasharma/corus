@@ -253,7 +253,7 @@ impl Ue {
     /// Page the UE through every gNB.
     fn page(&self) {
         let Some(guti) = &self.guti else { return };
-        let gnbs = self.amf.page(guti.tmsi);
+        let gnbs = self.amf.page(guti.tmsi, self.radio_capability.as_ref());
         tracing::info!(supi = ?self.supi, tmsi = format!("{:08x}", guti.tmsi), gnbs, "paging");
     }
 
@@ -474,6 +474,7 @@ impl Ue {
                 sessions: setup,
                 ue_ambr,
                 rfsp: self.rfsp(),
+                radio_capability: self.radio_capability.as_ref(),
             },
         );
         self.send_ngap(&pdu).await?;

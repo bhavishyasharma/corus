@@ -90,6 +90,8 @@ pub enum UeEvent {
     /// The SMF released the SM context of this PDU session
     /// (SMContextStatusNotify, TS 29.502 §5.2.2.5).
     SmContextReleased(u8),
+    /// UE RADIO CAPABILITY INFO INDICATION: the UE's radio capability.
+    RadioCapability(ngap::RadioCapability),
     /// PDU SESSION RESOURCE SETUP RESPONSE: the sessions set up and those
     /// that failed, each with its transfer octets.
     SessionSetupResponse {
@@ -178,6 +180,8 @@ pub(crate) struct Ue {
     supi: Option<String>,
     /// The UE's PEI (`imeisv-…` or `imei-…`), once it gave it.
     pei: Option<String>,
+    /// The UE's radio capability, as the gNB last indicated it.
+    radio_capability: Option<ngap::RadioCapability>,
     ue_security_capability: Option<UeSecurityCapability>,
     requested_nssai: Option<Nssai>,
     /// The NSSF's selection for this registration, if it was asked.
@@ -233,6 +237,7 @@ impl Ue {
             tai,
             supi: None,
             pei: None,
+            radio_capability: None,
             ue_security_capability: None,
             requested_nssai: None,
             slice_selection: None,
@@ -474,6 +479,11 @@ impl Ue {
         }
         if let Some(update) = request.ies.get(iei::UPDATE_TYPE_5GS) {
             self.sms_requested = update.first().is_some_and(|o| o & 0x01 != 0);
+            // NG-RAN-RCU: the UE's radio capability changed; the gNB will
+            // indicate the new one (TS 23.502 §5.4.4.1).
+            if update.first().is_some_and(|o| o & 0x02 != 0) {
+                self.radio_capability = None;
+            }
         }
         if let Some(nssai) = request.ies.get(iei::REQUESTED_NSSAI)
             && let Ok(nssai) = Nssai::decode(nssai)
@@ -681,6 +691,7 @@ impl Ue {
                 sessions: Vec::new(),
                 ue_ambr: self.ue_ambr(),
                 rfsp: self.rfsp(),
+                radio_capability: self.radio_capability.as_ref(),
             },
         );
         self.send_ngap(&pdu).await?;
@@ -729,7 +740,8 @@ impl Ue {
                     | UeEvent::SessionN2(_)
                     | UeEvent::ModifyIndication(_)
                     // Taken by `recv`.
-                    | UeEvent::SmContextReleased(_),
+                    | UeEvent::SmContextReleased(_)
+                    | UeEvent::RadioCapability(_),
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -958,7 +970,8 @@ impl Ue {
                     | UeEvent::HandoverCancel
                     | UeEvent::RanStatus(_)
                     // Taken by `recv`.
-                    | UeEvent::SmContextReleased(_),
+                    | UeEvent::SmContextReleased(_)
+                    | UeEvent::RadioCapability(_),
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::SessionN2(n2)) => self.session_n2_info(n2).await,
@@ -1062,6 +1075,10 @@ impl Ue {
                             "the SMF released the PDU session"
                         );
                     }
+                    continue;
+                }
+                UeEvent::RadioCapability(radio) => {
+                    self.radio_capability = Some(radio);
                     continue;
                 }
                 UeEvent::AmPolicyUpdate(update) => {
