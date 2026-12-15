@@ -292,6 +292,9 @@ impl Ue {
                 "pagingEutra": r.paging_eutra.as_ref().map(hex::encode),
             });
         }
+        if let Some(drx) = self.drx {
+            amf["drx"] = json!(drx);
+        }
         if let Some(s) = &self.slice_selection {
             amf["sliceSelection"] = json!({
                 "allowed": s.allowed.iter().map(snssai_json).collect::<Vec<_>>(),
@@ -461,6 +464,7 @@ impl Ue {
                 paging_eutra: octets(&r["pagingEutra"]),
             })
         });
+        ue.drx = a["drx"].as_u64().and_then(|d| u8::try_from(d).ok());
         ue.requested_nssai = a["requestedNssai"]
             .as_str()
             .and_then(|h| hex::decode(h).ok())

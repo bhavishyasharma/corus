@@ -117,12 +117,24 @@ log, so the gNB waits for an answer that never comes.
   SERVICE REQUEST are taken unprotected; after it, none. The other #111
   rejects (a Service Request that is not one, an initial registration from
   a registered UE) are unchanged.
-- [ ] **M5** REGISTRATION ACCEPT contents (TS 24.501 §5.5.1.2.4,
-  §8.2.7): 5GS network feature support (IMS VoPS, emergency services,
-  without which UEs may not make IMS calls); the Configured NSSAI when the
-  Requested NSSAI is missing or not all allowed; T3502; Negotiated DRX
-  parameters from the UE's requested DRX; MICO (refused, or honoured with
-  the UE then not paged); the Service Area List.
+- [x] **M5** REGISTRATION ACCEPT contents (TS 24.501 §5.5.1.2.4,
+  §8.2.7). 5GS network feature support: IMS voice over PS over 3GPP
+  access from the new `ims_voice_over_ps` setting (default off); no
+  emergency services (F2), no N26 interworking (F6). The Configured NSSAI
+  (subscribed slices the AMF serves) when the UE asked for none or for some
+  it was not allowed. T3502 (new `t3502`, default 12 min; GPRS timer 2,
+  `GprsTimer` in corus-nas). Negotiated DRX: the UE's requested DRX
+  parameters accepted as asked ("not specified" leaves the gNB default),
+  kept in the UDSF context and sent in PAGING as the UE-specific Paging
+  DRX. MICO is not offered: the accept never carries the MICO indication,
+  so the UE does not use MICO mode. The Service Area List moved to M7, with
+  the mobility restrictions it depends on.
+- [ ] **M7** Mobility restrictions (TS 23.501 §5.3.4.1, TS 24.501
+  §5.3.5): the subscription's `serviceAreaRestriction` as the Service Area
+  List in REGISTRATION ACCEPT and CONFIGURATION UPDATE COMMAND, enforced
+  (SERVICE REJECT #28 outside allowed areas, except answers to paging),
+  and the Mobility Restriction List to the gNB in INITIAL CONTEXT SETUP and
+  HANDOVER REQUEST (RAT and forbidden areas).
 - [ ] **M6** Authentication with EAP-AKA' (TS 33.501 §6.1.3.1, TS 29.509
   §5.2.2.2.3): the AUSF chooses the method; an `EAP_AKA_PRIME` answer is
   relayed in AUTHENTICATION REQUEST/RESPONSE (EAP message IE) and RESULT,

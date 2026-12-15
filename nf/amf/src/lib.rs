@@ -256,18 +256,11 @@ impl Amf {
         self.gnbs.lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
     }
 
-    /// Page the UE with 5G-TMSI `tmsi` in its registration area `area`
-    /// (TACs), through the gNBs that serve a TA of it (TS 23.502 §4.2.3.3,
-    /// TS 38.413 §8.5.1), with its radio capability for paging if the AMF
-    /// has it and a Paging Priority if one is due. Returns how many gNBs it
-    /// went to.
-    fn page(&self, tmsi: u32, radio: Option<&ngap::RadioCapability>, area: &[u32], priority: Option<u8>) -> usize {
-        let paging = ngap::PagingRequest {
-            tmsi,
-            radio,
-            area,
-            priority,
-        };
+    /// Page the UE in its registration area (TACs), through the gNBs that
+    /// serve a TA of it (TS 23.502 §4.2.3.3, TS 38.413 §8.5.1). Returns how
+    /// many gNBs it went to.
+    fn page(&self, paging: ngap::PagingRequest<'_>) -> usize {
+        let area = paging.area;
         let Some(out) = N2Out::non_ue(&ngap::paging(&self.config, paging)) else {
             return 0;
         };

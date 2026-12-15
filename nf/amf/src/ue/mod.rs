@@ -201,6 +201,9 @@ pub(crate) struct Ue {
     pei: Option<String>,
     /// The UE's radio capability, as the gNB last indicated it.
     radio_capability: Option<ngap::RadioCapability>,
+    /// The UE's DRX cycle, as it requested and the AMF accepted (TS 24.501
+    /// §9.11.3.2A: 1 = 32 to 4 = 256 radio frames).
+    drx: Option<u8>,
     /// The last DL NAS TRANSPORT messages sent: protected, plain, and
     /// whether it was sent again after a NAS Non Delivery Indication.
     recent_dl: std::collections::VecDeque<(Vec<u8>, Vec<u8>, bool)>,
@@ -282,6 +285,7 @@ impl Ue {
             supi: None,
             pei: None,
             radio_capability: None,
+            drx: None,
             recent_dl: Default::default(),
             undelivered: Vec::new(),
             ue_security_capability: None,
@@ -546,6 +550,16 @@ impl Ue {
             && let Ok(nssai) = Nssai::decode(nssai)
         {
             self.requested_nssai = Some(nssai);
+        }
+        // Accepted as requested; "not specified" leaves the gNB's default
+        // (TS 24.501 §5.5.1.2.4).
+        if let Some(drx) = request.ies.get(iei::DRX_PARAMETERS) {
+            self.drx = drx.first().map(|o| o & 0x0f).filter(|d| (1..=4).contains(d));
+        }
+        // MICO mode is not offered: without a MICO indication in the
+        // accept, the UE does not use it (TS 24.501 §5.3.6).
+        if request.ies.half(iei::MICO_INDICATION).is_some() {
+            tracing::debug!(amf_ue_ngap_id = self.amf_ue_ngap_id, "MICO mode requested; not offered");
         }
     }
 
@@ -856,6 +870,34 @@ impl Ue {
         if let Some(rejected) = self.slice_selection.as_ref().and_then(slices::Selection::rejected_ie) {
             accept.ies.set(iei::REJECTED_NSSAI, rejected).expect("defined");
         }
+        // The slices the UE may use in this PLMN, when it asked for none or
+        // for some it was not allowed (TS 24.501 §5.5.1.2.4).
+        let allowed = self.allowed_nssai();
+        let plain = |s: &SNssai| SNssai::new(s.sst, s.sd);
+        let all_allowed = self
+            .requested_nssai
+            .as_ref()
+            .is_some_and(|r| r.0.iter().all(|s| allowed.contains(&plain(s))));
+        if !all_allowed {
+            accept
+                .ies
+                .set(iei::CONFIGURED_NSSAI, Nssai(self.configured_nssai()).encode())
+                .expect("defined");
+        }
+        accept
+            .ies
+            .set(iei::NETWORK_FEATURE_SUPPORT, self.network_feature_support())
+            .expect("defined");
+        accept
+            .ies
+            .set(
+                iei::T3502,
+                vec![corus_nas::types::GprsTimer::from_seconds(self.amf.config.timers.t3502).octet()],
+            )
+            .expect("defined");
+        if let Some(drx) = self.drx {
+            accept.ies.set(iei::DRX_PARAMETERS, vec![drx]).expect("defined");
+        }
         accept
             .ies
             .set(
@@ -900,6 +942,29 @@ impl Ue {
 
     /// The Allowed NSSAI: from the subscription when there is one, else the
     /// requested slices this AMF serves, or all it serves.
+    /// The configured NSSAI for this PLMN: the subscribed slices the AMF
+    /// serves, or all it serves without a subscription.
+    fn configured_nssai(&self) -> Vec<SNssai> {
+        let served = &self.amf.slices;
+        match &self.subscription {
+            Some(s) => s
+                .default_slices
+                .iter()
+                .chain(&s.other_slices)
+                .filter(|n| served.contains(n))
+                .cloned()
+                .collect(),
+            None => served.clone(),
+        }
+    }
+
+    /// 5GS network feature support (TS 24.501 §9.11.3.5): IMS voice over
+    /// PS over 3GPP access if configured. No emergency services (EMC,
+    /// EMF), no interworking without N26, no CIoT optimisations.
+    fn network_feature_support(&self) -> Vec<u8> {
+        vec![u8::from(self.amf.config.ims_voice_over_ps), 0x00]
+    }
+
     fn allowed_nssai(&self) -> Vec<SNssai> {
         if let Some(selection) = &self.slice_selection {
             return selection.allowed.clone();

@@ -50,6 +50,10 @@ pub struct Config {
     /// Paging Priority (TS 23.502 §4.2.3.3, TS 38.413 §9.3.1.78): level `n`
     /// as priolevel `n` (8 at most). 0, the default, sends none.
     pub paging_priority_arp: u8,
+    /// IMS voice over PS sessions over 3GPP access is supported (5GS
+    /// network feature support, TS 24.501 §9.11.3.5): set only where the
+    /// IMS is reachable from the UE's sessions. Default off.
+    pub ims_voice_over_ps: bool,
 }
 
 impl Default for Config {
@@ -77,6 +81,7 @@ impl Default for Config {
             security: SecurityConfig::default(),
             timers: TimerConfig::default(),
             paging_priority_arp: 0,
+            ims_voice_over_ps: false,
         }
     }
 }
@@ -327,6 +332,9 @@ pub struct TimerConfig {
     /// Retransmission of DEREGISTRATION REQUEST to the UE (TS 24.501
     /// §10.2), default 6 s.
     pub t3522: u64,
+    /// What the UE waits after its registration attempts fail (TS 24.501
+    /// §10.2), given in REGISTRATION ACCEPT, default 12 min.
+    pub t3502: u64,
 }
 
 impl Default for TimerConfig {
@@ -338,6 +346,7 @@ impl Default for TimerConfig {
             t3513: 4,
             t3555: 6,
             t3522: 6,
+            t3502: 720,
         }
     }
 }

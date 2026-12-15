@@ -1515,6 +1515,8 @@ pub struct Ue {
     pub dl_count: u32,
     /// Whether it asks for SMS over NAS at registration.
     pub sms: bool,
+    /// More IEs for its REGISTRATION REQUEST.
+    pub extra: Vec<(u8, Vec<u8>)>,
 }
 
 pub fn h<const N: usize>(s: &str) -> [u8; N] {
@@ -1536,6 +1538,7 @@ impl Ue {
             ul_count: 0,
             dl_count: 0,
             sms: false,
+            extra: Vec::new(),
         }
     }
 
@@ -1573,6 +1576,9 @@ impl Ue {
         if self.sms {
             // 5GS update type: SMS over NAS requested.
             request.ies.set(iei::UPDATE_TYPE_5GS, vec![0x01]).unwrap();
+        }
+        for (iei, value) in &self.extra {
+            request.ies.set(*iei, value.clone()).unwrap();
         }
         request
     }

@@ -194,6 +194,58 @@ async fn unsubscribed_slices_are_not_allowed() {
         vec![SNssai::new(1, None)],
         "the default subscribed slice instead"
     );
+    // Not all it asked for is allowed: it learns what it may ask for.
+    let configured = Nssai::decode(accept.ies.get(iei::CONFIGURED_NSSAI).unwrap()).unwrap();
+    assert_eq!(configured.0, vec![SNssai::new(1, None)]);
+}
+
+/// REGISTRATION ACCEPT carries T3502, the 5GS network feature support and
+/// the DRX the UE asked for, with which it is then paged; no configured
+/// NSSAI when all the UE asked for is allowed (TS 24.501 §5.5.1.2.4).
+#[tokio::test]
+async fn registration_accept_contents() {
+    let core = Core::start_with_amf_tweak(Box::new(|c| c.ims_voice_over_ps = true)).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    // Requested DRX parameters: 64 radio frames.
+    ue.extra.push((iei::DRX_PARAMETERS, vec![0x02]));
+    let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+
+    assert_eq!(accept.ies.get(iei::T3502), Some(&[0x2c][..]), "12 minutes");
+    assert_eq!(
+        accept.ies.get(iei::NETWORK_FEATURE_SUPPORT),
+        Some(&[0x01, 0x00][..]),
+        "IMS voice over PS, no emergency services"
+    );
+    assert_eq!(accept.ies.get(iei::DRX_PARAMETERS), Some(&[0x02][..]));
+    assert_eq!(accept.ies.half(iei::MICO_INDICATION), None);
+    let allowed = Nssai::decode(accept.ies.get(iei::ALLOWED_NSSAI).unwrap()).unwrap();
+    assert!(allowed.0.contains(&SNssai::new(1, Some([0, 0, 1]))));
+    assert_eq!(accept.ies.get(iei::CONFIGURED_NSSAI), None);
+
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    for _ in 0..200 {
+        if core.amf.ue_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    reach_ue(&core, serde_json::json!({ "pduSessionId": 5 })).await;
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_Paging(paging),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected paging")
+    };
+    use PagingProtocolIEs_EntryValue as P;
+    assert_eq!(
+        find_ie!(paging.protocol_i_es, P::Id_PagingDRX),
+        Some(&PagingDRX(PagingDRX::V64))
+    );
 }
 
 #[tokio::test]

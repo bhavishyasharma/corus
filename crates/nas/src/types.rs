@@ -463,6 +463,54 @@ impl GprsTimer3 {
     }
 }
 
+/// GPRS timer (TS 24.008 §10.5.7.3), used for T3502 (as GPRS timer 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GprsTimer {
+    /// Bits 6–8: 0 = 2 s, 1 = 1 min, 2 = decihours, 7 = deactivated.
+    pub unit: u8,
+    /// Bits 1–5.
+    pub value: u8,
+}
+
+impl GprsTimer {
+    pub fn from_octet(o: u8) -> Self {
+        GprsTimer {
+            unit: o >> 5,
+            value: o & 0x1f,
+        }
+    }
+
+    pub fn octet(self) -> u8 {
+        (self.unit << 5) | (self.value & 0x1f)
+    }
+
+    /// The timer in seconds, or `None` if deactivated.
+    pub fn seconds(self) -> Option<u64> {
+        let unit = match self.unit {
+            0 => 2,
+            1 => 60,
+            2 => 360,
+            _ => return None,
+        };
+        Some(unit * u64::from(self.value))
+    }
+
+    /// The closest encoding of `seconds` that is not shorter, at most 31
+    /// decihours.
+    pub fn from_seconds(seconds: u64) -> Self {
+        for (unit, step) in [(0u8, 2u64), (1, 60), (2, 360)] {
+            let value = seconds.div_ceil(step);
+            if value <= 31 {
+                return GprsTimer {
+                    unit,
+                    value: value as u8,
+                };
+            }
+        }
+        GprsTimer { unit: 2, value: 31 }
+    }
+}
+
 /// A tracking area identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Tai {
@@ -555,6 +603,17 @@ impl TaiList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gprs_timer() {
+        // 12 minutes, the default T3502.
+        let t = GprsTimer::from_seconds(720);
+        assert_eq!((t.unit, t.value, t.octet()), (1, 12, 0x2c));
+        assert_eq!(t.seconds(), Some(720));
+        assert_eq!(GprsTimer::from_seconds(30).octet(), 0x0f);
+        assert_eq!(GprsTimer::from_seconds(3600).seconds(), Some(3600));
+        assert_eq!(GprsTimer::from_octet(0xe0).seconds(), None);
+    }
 
     #[test]
     fn plmn_ids() {

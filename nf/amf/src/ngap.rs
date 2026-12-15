@@ -336,6 +336,9 @@ pub struct PagingRequest<'a> {
     pub area: &'a [u32],
     /// Paging Priority: 0 (priolevel1) to 7 (priolevel8).
     pub priority: Option<u8>,
+    /// The UE's DRX cycle as negotiated in NAS (TS 24.501 §9.11.3.2A:
+    /// 1 = 32 to 4 = 256 radio frames).
+    pub drx: Option<u8>,
 }
 
 pub fn paging(config: &Config, p: PagingRequest<'_>) -> NGAP_PDU {
@@ -370,6 +373,13 @@ pub fn paging(config: &Config, p: PagingRequest<'_>) -> NGAP_PDU {
             id: ProtocolIE_ID(ID_PAGING_PRIORITY),
             criticality: Criticality(Criticality::IGNORE),
             value: V::Id_PagingPriority(PagingPriority(priority.min(PagingPriority::PRIOLEVEL8))),
+        });
+    }
+    if let Some(drx) = p.drx.filter(|d| (1..=4).contains(d)) {
+        ies.0.push(PagingProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_PAGING_DRX),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_PagingDRX(PagingDRX(drx - 1)),
         });
     }
     if let Some(paging) = radio.and_then(RadioCapability::for_paging) {
@@ -1146,6 +1156,7 @@ mod tests {
             radio,
             area: &[1],
             priority: None,
+            drx: None,
         };
         let radio = RadioCapability {
             capability: vec![1],

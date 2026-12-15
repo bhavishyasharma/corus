@@ -31,6 +31,8 @@ pub struct VsData {
     pub timers: TimerConfig,
     /// ARP levels that page with Paging Priority ([`Config`]).
     pub paging_priority_arp: u8,
+    /// IMS voice over PS supported ([`Config`]).
+    pub ims_voice_over_ps: bool,
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
     pub ausf: AusfConfig,
@@ -52,6 +54,7 @@ impl Default for VsData {
             security: c.security,
             timers: c.timers,
             paging_priority_arp: c.paging_priority_arp,
+            ims_voice_over_ps: c.ims_voice_over_ps,
             scp: None,
             ausf: c.ausf,
             smf: c.smf,
@@ -170,6 +173,7 @@ impl Function for Amf {
             security: vs.security,
             timers: vs.timers,
             paging_priority_arp: vs.paging_priority_arp,
+            ims_voice_over_ps: vs.ims_voice_over_ps,
         };
         config.validate().map_err(|e| MnsError::validation(e.to_string()))?;
         Ok(config)

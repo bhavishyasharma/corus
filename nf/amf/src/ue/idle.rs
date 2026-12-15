@@ -277,7 +277,13 @@ impl Ue {
     fn page(&self, priority: Option<u8>) {
         let Some(tmsi) = self.paging_tmsi() else { return };
         let area = self.registration_area();
-        let gnbs = self.amf.page(tmsi, self.radio_capability.as_ref(), &area, priority);
+        let gnbs = self.amf.page(ngap::PagingRequest {
+            tmsi,
+            radio: self.radio_capability.as_ref(),
+            area: &area,
+            priority,
+            drx: self.drx,
+        });
         tracing::info!(supi = ?self.supi, tmsi = format!("{tmsi:08x}"), gnbs, "paging");
     }
 
