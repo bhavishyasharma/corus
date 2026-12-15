@@ -160,7 +160,10 @@ async fn downlink_data_is_held_and_reported_once() {
     let seid = tokio::time::timeout(Duration::from_secs(5), reports.recv())
         .await
         .unwrap();
-    assert_eq!(seid, Some(Report::DownlinkData(0x2001)), "reported with the SMF's SEID");
+    assert!(
+        matches!(seid, Some(Report::DownlinkData(0x2001, _))),
+        "reported with the SMF's SEID: {seid:?}"
+    );
     memory.downlink_packet(ue, b"second");
     assert!(
         tokio::time::timeout(Duration::from_millis(300), reports.recv())
@@ -176,7 +179,7 @@ async fn downlink_data_is_held_and_reported_once() {
     let seid = tokio::time::timeout(Duration::from_secs(5), reports.recv())
         .await
         .unwrap();
-    assert_eq!(seid, Some(Report::DownlinkData(0x2001)));
+    assert!(matches!(seid, Some(Report::DownlinkData(0x2001, _))), "{seid:?}");
 
     // The UE is back on a new tunnel: the held packets go down it, in order.
     session::forward_downlink(&n4, established.upf_seid, session::Tunnel::v4(GNB, 0x88), None)

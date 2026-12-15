@@ -314,6 +314,8 @@ pub struct TimerConfig {
     /// Retransmission of AUTHENTICATION REQUEST and SECURITY MODE COMMAND,
     /// default 6 s.
     pub t3560: u64,
+    /// Paging again (TS 24.501 §10.2), default 4 s.
+    pub t3513: u64,
 }
 
 impl Default for TimerConfig {
@@ -322,6 +324,7 @@ impl Default for TimerConfig {
             t3512: 3240,
             t3550: 6,
             t3560: 6,
+            t3513: 4,
         }
     }
 }

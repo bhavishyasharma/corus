@@ -313,7 +313,7 @@ impl Ue {
                     self.amf.remove_ue(target_id);
                     return Err(Abort::Gone);
                 }
-                UeEvent::ReleaseRequest => {
+                UeEvent::ReleaseRequest(_) => {
                     self.amf.remove_ue(target_id);
                     return Err(Abort::Release(cause::normal_release()));
                 }
@@ -361,7 +361,7 @@ impl Ue {
                     return Ok(Outcome::Cancelled);
                 }
                 // The source's connection may go once the UE has left it.
-                UeEvent::N2Lost(_) | UeEvent::ReleaseRequest | UeEvent::ReleaseComplete => {}
+                UeEvent::N2Lost(_) | UeEvent::ReleaseRequest(_) | UeEvent::ReleaseComplete => {}
                 other => tracing::debug!(event = ?std::mem::discriminant(&other), "ignored during handover execution"),
             }
         }

@@ -75,7 +75,8 @@ pub enum UeEvent {
     },
     InitialContextSetupFailure,
     /// The gNB asks to release the UE context (UE CONTEXT RELEASE REQUEST).
-    ReleaseRequest,
+    /// With the gNB's cause.
+    ReleaseRequest(Option<corus_ngap::Cause>),
     ReleaseComplete,
     /// The N2 association went away (the one this sender reaches).
     N2Lost(mpsc::Sender<N2Out>),
@@ -708,7 +709,7 @@ impl Ue {
                     tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "initial context setup failed");
                     return Err(Abort::Release(cause::unspecified()));
                 }
-                Ok(Some(UeEvent::ReleaseRequest)) => return Err(Abort::Release(cause::normal_release())),
+                Ok(Some(UeEvent::ReleaseRequest(_))) => return Err(Abort::Release(cause::normal_release())),
                 Ok(Some(UeEvent::ReleaseComplete)) | Ok(Some(UeEvent::Superseded)) => return Err(Abort::Gone),
                 Ok(Some(
                     UeEvent::N1N2(_)
@@ -918,9 +919,10 @@ impl Ue {
                     return Ok(Leave::Idle);
                 }
                 // AN release (TS 23.502 §4.2.6), as for user inactivity.
-                Some(UeEvent::ReleaseRequest) => {
+                Some(UeEvent::ReleaseRequest(ran_cause)) => {
                     self.release(cause::normal_release()).await?;
-                    self.deactivate_sessions().await;
+                    self.deactivate_sessions_with(ran_cause.as_ref().and_then(corus_ngap::cause_indices))
+                        .await;
                     return Ok(Leave::Idle);
                 }
                 Some(UeEvent::Reconnect(r)) => {
@@ -1113,7 +1115,7 @@ impl Ue {
                     Ok(None) | Ok(Some(UeEvent::N2Lost(_))) | Ok(Some(UeEvent::ReleaseComplete)) => {
                         return Err(Abort::Gone);
                     }
-                    Ok(Some(UeEvent::ReleaseRequest)) => return Err(Abort::Release(cause::normal_release())),
+                    Ok(Some(UeEvent::ReleaseRequest(_))) => return Err(Abort::Release(cause::normal_release())),
                     Ok(Some(UeEvent::Uplink(octets))) => {
                         if let Some(message) = self.uplink(&octets) {
                             return Ok(message);

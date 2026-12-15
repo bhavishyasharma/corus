@@ -430,6 +430,24 @@ impl Core {
         .await
     }
 
+    /// Also an SMF, with the AMF's configuration changed by `tweak`.
+    pub async fn start_with_amf_tweak(tweak: AmfTweak) -> Self {
+        Core::start_full_with(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(tweak),
+        )
+        .await
+    }
+
     /// Also an SMF, with the AMF treating its own subscribers' sessions as
     /// home-routed (ADR 0019), with the H-SMF at `h_smf_api`: that SMF is
     /// then the V-SMF.

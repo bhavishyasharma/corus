@@ -16,22 +16,34 @@
 //! - `QFI_ALLOC`, `QFI_DEALLOCATION`: a QoS flow of the session is set up
 //!   or goes (its `qfi`), the default QoS flow included.
 //! - `DDDS`: downlink data for a UE in CM-IDLE is buffered (`BUFFERED`),
-//!   and goes to the UE once its user plane is back (`TRANSMITTED`);
-//!   `dddStati` narrows which.
+//!   goes to the UE once its user plane is back (`TRANSMITTED`), or is
+//!   discarded when the UE cannot be reached or the session goes
+//!   (`DISCARDED`); with the QoS flow it came for (`qfi`) and, for a PCC
+//!   rule's flow, the remote address and port of its downlink filter
+//!   (`dddTraDescriptor`). `dddStati` and `dddTraDescriptors` narrow which.
+//! - `COMM_FAIL`: the access network released the session's user plane,
+//!   or could not set it up, with an NGAP cause (`commFailure`).
+//! - `UP_STATUS_INFO`: the session's user plane is activated or
+//!   deactivated (`pduSessInfos`).
+//! - `UPF_INFO`: the UPF serving the session (`upfInfo`): at
+//!   establishment, and when it changes.
 //! - `UP_PATH_CH`: the session's local breakout moves to another DNAI, or
 //!   starts or ends (ADR 0016), with the source and target DNAIs, reported
 //!   once the path has changed (`LATE`).
 //!
 //! With `immeRep`, the sessions there are already are reported in the
 //! response (`PDU_SES_EST`, `UE_IP_CH`, `PLMN_CH`, `AC_TY_CH`,
-//! `RAT_TY_CH`). `maxReportNbr`, a `ONE_TIME` `notifMethod` (one notification)
+//! `RAT_TY_CH`, `UP_STATUS_INFO`, `UPF_INFO`). `maxReportNbr`, a `ONE_TIME` `notifMethod` (one notification)
 //! and `expiry` end a subscription. Notifications go out in the order the
 //! events happened.
 //!
-//! Subscriptions are kept in the SMF's memory. Group subscriptions
-//! (`groupId`) are not supported, nor are the events that need what this
-//! core lacks (QoS monitoring and the rest). Early notification of a UP
-//! path change, and its acknowledgement, are not supported.
+//! A subscription is to one UE (`supi`, `gpsi`), a group of UEs
+//! (`groupId`: the internal group IDs of the UE's session management
+//! subscription data), or any UE (`anyUeInd`).
+//!
+//! Subscriptions are kept in the SMF's memory. The other events (QoS
+//! monitoring and the rest), and early notification of a UP path change
+//! with its acknowledgement, are not supported (SMF compliance F8d, F8e).
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -64,8 +76,14 @@ const QFI_ALLOC: &str = "QFI_ALLOC";
 const QFI_DEALLOC: &str = "QFI_DEALLOCATION";
 const DELIVERY: &str = "DDDS";
 const UP_PATH: &str = "UP_PATH_CH";
+const COMM_FAIL: &str = "COMM_FAIL";
+const UP_STATUS: &str = "UP_STATUS_INFO";
+const UPF_INFO: &str = "UPF_INFO";
 const SUPPORTED: &[&str] = &[
     UP_PATH,
+    COMM_FAIL,
+    UP_STATUS,
+    UPF_INFO,
     ESTABLISHED,
     RELEASED,
     ADDRESS,
@@ -104,6 +122,21 @@ pub(crate) enum Happened {
     /// The user plane path changed: the session's
     /// [`Session::with_dnai_change`].
     UpPath,
+    /// The access network failed the session: the session's
+    /// [`Session::with_comm_failure`].
+    CommFailure,
+    /// The user plane was activated or deactivated.
+    UpStatus,
+    /// The UPF serving the session, at establishment or after a change.
+    UpfInfo,
+}
+
+/// Downlink data that came for a UE in CM-IDLE: the QoS flow, and the
+/// traffic descriptor (`DddTrafficDescriptor`) of the PCC rule it matched.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Downlink {
+    pub qfi: u8,
+    pub descriptor: Option<Value>,
 }
 
 impl Happened {
@@ -119,6 +152,9 @@ impl Happened {
             Happened::QfiDeallocated(_) => QFI_DEALLOC,
             Happened::Delivery(_) => DELIVERY,
             Happened::UpPath => UP_PATH,
+            Happened::CommFailure => COMM_FAIL,
+            Happened::UpStatus => UP_STATUS,
+            Happened::UpfInfo => UPF_INFO,
         }
     }
 }
@@ -130,6 +166,8 @@ const STANDING: &[Happened] = &[
     Happened::Plmn,
     Happened::AccessType,
     Happened::RatType,
+    Happened::UpStatus,
+    Happened::UpfInfo,
 ];
 
 /// What the events tell of a PDU session.
@@ -149,12 +187,29 @@ pub(crate) struct Session {
     qfis: Vec<u8>,
     /// The DNAIs the session's local breakout moved from and to.
     dnai_change: Option<(Option<String>, Option<String>)>,
+    /// The internal group IDs of the UE.
+    group_ids: Vec<String>,
+    /// The `CommunicationFailure` the access network gave.
+    comm_failure: Option<Value>,
+    /// The downlink data buffered for the UE.
+    downlink: Option<Downlink>,
+    /// Whether its user plane is up, and its N4 session (the SMF's SEID).
+    up_active: bool,
+    local_seid: u64,
+    /// The UPF serving it, by index.
+    upf: usize,
 }
 
 impl Session {
     /// With its local breakout moved from DNAI `source` to `target`.
     pub fn with_dnai_change(mut self, source: Option<String>, target: Option<String>) -> Self {
         self.dnai_change = Some((source, target));
+        self
+    }
+
+    /// With the access network's NGAP cause (group, value).
+    pub fn with_comm_failure(mut self, (group, value): (u8, u8)) -> Self {
+        self.comm_failure = Some(json!({ "ranReleaseCode": { "group": group, "value": value } }));
         self
     }
 
@@ -185,6 +240,12 @@ impl From<&SmContext> for Session {
                 .chain(c.qos.flows().iter().map(|f| f.qfi))
                 .collect(),
             dnai_change: None,
+            group_ids: c.internal_group_ids.clone(),
+            comm_failure: None,
+            downlink: c.downlink_buffered.clone(),
+            up_active: c.gnb_n3.is_some(),
+            local_seid: c.local_seid,
+            upf: c.upf,
         }
     }
 }
@@ -195,12 +256,15 @@ struct Subscription {
     request: Value,
     supi: Option<String>,
     gpsi: Option<String>,
+    group_id: Option<String>,
     pdu_session_id: Option<u8>,
     dnn: Option<String>,
     s_nssai: Option<SNssai>,
     events: Vec<String>,
     /// The delivery statuses `DDDS` reports, if not all.
     ddd_stati: Option<Vec<String>>,
+    /// The traffic descriptors `DDDS` reports, if not all.
+    ddd_descriptors: Vec<Value>,
     notif_uri: String,
     notif_id: String,
     /// The notifications left, if there is a limit.
@@ -219,18 +283,11 @@ impl Subscription {
             };
             SbiError::new(cause, format!("NsmfEventExposure: {e}"))
         })?;
-        if body.get("groupId").is_some() {
-            return Err(SbiError::new(
-                Cause::Other(StatusCode::BAD_REQUEST, "OPTIONAL_IE_INCORRECT".into()),
-                "group subscriptions are not supported",
-            )
-            .with_invalid_param("/groupId", "not supported"));
-        }
         let text = |k: &str| body[k].as_str().map(str::to_string);
-        let (supi, gpsi) = (text("supi"), text("gpsi"));
-        if supi.is_none() && gpsi.is_none() && body["anyUeInd"] != true {
+        let (supi, gpsi, group_id) = (text("supi"), text("gpsi"), text("groupId"));
+        if supi.is_none() && gpsi.is_none() && group_id.is_none() && body["anyUeInd"] != true {
             return Err(
-                SbiError::new(Cause::MandatoryIeMissing, "neither supi, gpsi nor anyUeInd")
+                SbiError::new(Cause::MandatoryIeMissing, "neither supi, gpsi, groupId nor anyUeInd")
                     .with_invalid_param("/supi", "missing"),
             );
         }
@@ -242,6 +299,7 @@ impl Subscription {
         }
         let mut events = Vec::new();
         let mut ddd_stati = None;
+        let mut ddd_descriptors = Vec::new();
         for (i, s) in subs.iter().enumerate() {
             let event = s["event"].as_str().unwrap_or_default();
             if !SUPPORTED.contains(&event) {
@@ -254,6 +312,11 @@ impl Subscription {
                 && let Some(stati) = s["dddStati"].as_array()
             {
                 ddd_stati = Some(stati.iter().filter_map(|s| s.as_str().map(str::to_string)).collect());
+            }
+            if event == DELIVERY
+                && let Some(descriptors) = s["dddTraDescriptors"].as_array()
+            {
+                ddd_descriptors.extend(descriptors.iter().cloned());
             }
             events.push(event.to_string());
         }
@@ -268,11 +331,13 @@ impl Subscription {
             request: body.clone(),
             supi,
             gpsi,
+            group_id,
             pdu_session_id: body["pduSeId"].as_u64().and_then(|p| u8::try_from(p).ok()),
             dnn: text("dnn"),
             s_nssai,
             events,
             ddd_stati,
+            ddd_descriptors,
             notif_uri: text("notifUri").unwrap_or_default(),
             notif_id: text("notifId").unwrap_or_default(),
             remaining: body["maxReportNbr"].as_i64().or(one_time.then_some(1)),
@@ -290,28 +355,46 @@ impl Subscription {
     fn covers(&self, session: &Session) -> bool {
         self.supi.as_ref().is_none_or(|s| *s == session.supi)
             && self.gpsi.as_ref().is_none_or(|g| session.gpsi.as_ref() == Some(g))
+            && self.group_id.as_ref().is_none_or(|g| session.group_ids.contains(g))
             && self.pdu_session_id.is_none_or(|p| p == session.pdu_session_id)
             && self.dnn.as_ref().is_none_or(|d| d.eq_ignore_ascii_case(&session.dnn))
             && self.s_nssai.is_none_or(|s| s == session.s_nssai)
     }
 
     /// The reports of `happened` the subscription wants, for `session`.
-    fn reports(&self, session: &Session, happened: &[Happened]) -> Vec<Value> {
+    fn reports(&self, session: &Session, happened: &[Happened], upfs: &[Value]) -> Vec<Value> {
         happened
             .iter()
-            .filter(|h| self.wants(**h))
-            .filter_map(|h| report(*h, session))
+            .filter(|h| self.wants(**h, session))
+            .filter_map(|h| report(*h, session, upfs))
             .collect()
     }
 
-    fn wants(&self, happened: Happened) -> bool {
+    fn wants(&self, happened: Happened, session: &Session) -> bool {
         if !self.events.iter().any(|e| e == happened.event()) {
             return false;
         }
-        match (happened, &self.ddd_stati) {
-            (Happened::Delivery(status), Some(stati)) => stati.iter().any(|s| s == status),
-            _ => true,
-        }
+        let Happened::Delivery(status) = happened else {
+            return true;
+        };
+        let status_wanted = self
+            .ddd_stati
+            .as_ref()
+            .is_none_or(|stati| stati.iter().any(|s| s == status));
+        // Each field a descriptor has must be the data's.
+        let descriptor_wanted = self.ddd_descriptors.is_empty()
+            || session
+                .downlink
+                .as_ref()
+                .and_then(|d| d.descriptor.as_ref())
+                .is_some_and(|d| {
+                    self.ddd_descriptors.iter().any(|wanted| {
+                        wanted
+                            .as_object()
+                            .is_some_and(|w| !w.is_empty() && w.iter().all(|(k, v)| d.get(k) == Some(v)))
+                    })
+                });
+        status_wanted && descriptor_wanted
     }
 }
 
@@ -319,6 +402,8 @@ impl Subscription {
 #[derive(Debug)]
 pub(crate) struct Events {
     subscriptions: Mutex<HashMap<String, Subscription>>,
+    /// Each UPF's `UpfInformation`, by index.
+    upfs: Mutex<Vec<Value>>,
     queue: mpsc::UnboundedSender<(String, Value)>,
     queued: Mutex<Option<mpsc::UnboundedReceiver<(String, Value)>>>,
 }
@@ -328,6 +413,7 @@ impl Default for Events {
         let (queue, rx) = mpsc::unbounded_channel();
         Events {
             subscriptions: Mutex::default(),
+            upfs: Mutex::default(),
             queue,
             queued: Mutex::new(Some(rx)),
         }
@@ -337,6 +423,8 @@ impl Default for Events {
 impl Events {
     /// Send queued notifications, one after another, until the SMF goes.
     pub fn start(smf: &Arc<Smf>) {
+        *smf.events.upfs.lock().unwrap_or_else(|e| e.into_inner()) =
+            smf.upfs.iter().map(|u| upf_information(u.config.n4.ip())).collect();
         let Some(mut rx) = smf.events.queued.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
@@ -352,7 +440,7 @@ impl Events {
 
     /// The session is established.
     pub fn established(&self, session: &Session) {
-        let mut happened = vec![Happened::Established, Happened::AddressAdded];
+        let mut happened = vec![Happened::Established, Happened::AddressAdded, Happened::UpfInfo];
         happened.extend(session.qfis.iter().map(|&q| Happened::QfiAllocated(q)));
         self.happened(session, &happened);
     }
@@ -385,13 +473,14 @@ impl Events {
 
     /// Report the events to the subscriptions that want them.
     pub fn happened(&self, session: &Session, happened: &[Happened]) {
+        let upfs = self.upfs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut subscriptions = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
         subscriptions.retain(|_, s| !s.expired());
         for (id, s) in subscriptions.iter_mut() {
             if !s.covers(session) {
                 continue;
             }
-            let reports = s.reports(session, happened);
+            let reports = s.reports(session, happened, &upfs);
             if reports.is_empty() {
                 continue;
             }
@@ -424,7 +513,16 @@ fn addresses(r: &mut Value, session: &Session, v4: &str, v6: &str) {
     }
 }
 
-fn report(happened: Happened, session: &Session) -> Option<Value> {
+/// A UPF's `UpfInformation` (TS 29.508): its N4 address, as its ID too.
+fn upf_information(address: std::net::IpAddr) -> Value {
+    let ip = match address {
+        std::net::IpAddr::V4(a) => json!({ "ipv4Addr": a.to_string() }),
+        std::net::IpAddr::V6(a) => json!({ "ipv6Addr": a.to_string() }),
+    };
+    json!({ "upfId": address.to_string(), "upfAddr": { "ipAddr": ip } })
+}
+
+fn report(happened: Happened, session: &Session, upfs: &[Value]) -> Option<Value> {
     let mut r = json!({
         "event": happened.event(),
         "timeStamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -450,7 +548,24 @@ fn report(happened: Happened, session: &Session) -> Option<Value> {
         Happened::AccessType => r["accType"] = access.an_type.clone()?,
         Happened::RatType => r["ratType"] = access.rat_type.clone()?,
         Happened::QfiAllocated(qfi) | Happened::QfiDeallocated(qfi) => r["qfi"] = json!(qfi),
-        Happened::Delivery(status) => r["dddStatus"] = json!(status),
+        Happened::Delivery(status) => {
+            r["dddStatus"] = json!(status);
+            if let Some(d) = &session.downlink {
+                r["qfi"] = json!(d.qfi);
+                if let Some(descriptor) = &d.descriptor {
+                    r["dddTraDescriptor"] = descriptor.clone();
+                }
+            }
+        }
+        Happened::CommFailure => r["commFailure"] = session.comm_failure.clone()?,
+        Happened::UpStatus => {
+            let status = if session.up_active { "ACTIVATED" } else { "DEACTIVATED" };
+            r["pduSessInfos"] = json!([{
+                "pduSessId": session.pdu_session_id,
+                "sessInfo": { "n4SessId": session.local_seid.to_string(), "pduSessStatus": status },
+            }]);
+        }
+        Happened::UpfInfo => r["upfInfo"] = upfs.get(session.upf)?.clone(),
         Happened::UpPath => {
             let (source, target) = session.dnai_change.as_ref()?;
             if let Some(d) = source {
@@ -494,10 +609,11 @@ fn immediate(smf: &Smf, s: &mut Subscription) -> Vec<Value> {
         .values()
         .map(Session::from)
         .collect();
+    let upfs = smf.events.upfs.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let reports: Vec<Value> = sessions
         .iter()
         .filter(|session| s.covers(session))
-        .flat_map(|session| s.reports(session, STANDING))
+        .flat_map(|session| s.reports(session, STANDING, &upfs))
         .collect();
     if !reports.is_empty()
         && let Some(r) = &mut s.remaining
@@ -578,5 +694,69 @@ async fn unsubscribe(State(smf): State<Arc<Smf>>, Path(id): Path<String>) -> Res
             Ok(StatusCode::NO_CONTENT)
         }
         None => Err(not_found(&id)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(groups: &[&str], downlink: Option<Downlink>) -> Session {
+        let context = SmContext {
+            supi: "imsi-001010000000001".into(),
+            pdu_session_id: 1,
+            dnn: "internet".into(),
+            internal_group_ids: groups.iter().map(|g| g.to_string()).collect(),
+            downlink_buffered: downlink,
+            ..Default::default()
+        };
+        Session::from(&context)
+    }
+
+    fn subscription(body: Value) -> Subscription {
+        let mut body = body;
+        body["notifUri"] = json!("http://nef.example/notify");
+        body["notifId"] = json!("n");
+        Subscription::parse(&body).unwrap()
+    }
+
+    #[test]
+    fn group_subscriptions_cover_the_group() {
+        let s = subscription(json!({
+            "groupId": "0000000a-001-01-01",
+            "eventSubs": [{ "event": "PDU_SES_EST" }],
+        }));
+        assert!(s.covers(&session(&["0000000a-001-01-01"], None)));
+        assert!(!s.covers(&session(&["0000000b-001-01-01"], None)));
+        assert!(!s.covers(&session(&[], None)));
+        // Neither a UE, a group nor any UE: refused.
+        let mut body = json!({ "notifUri": "http://nef.example/notify", "notifId": "n",
+            "eventSubs": [{ "event": "PDU_SES_EST" }] });
+        assert!(Subscription::parse(&body).is_err());
+        body["anyUeInd"] = json!(true);
+        assert!(Subscription::parse(&body).is_ok());
+    }
+
+    #[test]
+    fn delivery_status_by_traffic_descriptor() {
+        let s = subscription(json!({
+            "anyUeInd": true,
+            "eventSubs": [{ "event": "DDDS", "dddTraDescriptors": [{ "ipv4Addr": "198.51.100.7", "portNumber": 5060 }] }],
+        }));
+        let from = |descriptor: Option<Value>| session(&[], Some(Downlink { qfi: 5, descriptor }));
+        let matching = from(Some(json!({ "ipv4Addr": "198.51.100.7", "portNumber": 5060 })));
+        assert!(s.wants(Happened::Delivery("BUFFERED"), &matching));
+        let report = report(Happened::Delivery("BUFFERED"), &matching, &[]).unwrap();
+        assert_eq!(report["qfi"], 5);
+        assert_eq!(report["dddTraDescriptor"]["portNumber"], 5060);
+        // Another port, or data for the default flow (no descriptor).
+        assert!(!s.wants(
+            Happened::Delivery("BUFFERED"),
+            &from(Some(json!({ "ipv4Addr": "198.51.100.7", "portNumber": 443 })))
+        ));
+        assert!(!s.wants(Happened::Delivery("BUFFERED"), &from(None)));
+        // Without descriptors, all of it.
+        let all = subscription(json!({ "anyUeInd": true, "eventSubs": [{ "event": "DDDS" }] }));
+        assert!(all.wants(Happened::Delivery("DISCARDED"), &from(None)));
     }
 }

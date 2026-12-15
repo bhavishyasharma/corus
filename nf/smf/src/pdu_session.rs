@@ -51,6 +51,7 @@ pub fn router(smf: Arc<Smf>) -> Router {
             "/nsmf-callback/v1/ladn-notify/{smContextRef}",
             post(crate::ladn::notify),
         )
+        .route("/nsmf-callback/v1/n1n2-failure/{smContextRef}", post(n1n2_failure))
         .with_state(smf)
 }
 
@@ -585,6 +586,12 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         visited: None,
         upf,
         subscribed,
+        internal_group_ids: subscription
+            .as_ref()
+            .map(|s| s.internal_group_ids.clone())
+            .unwrap_or_default(),
+        downlink_buffered: None,
+        callback_root: root.clone(),
         charging_characteristics: subscription.and_then(|s| s.charging_characteristics),
         sdm_subscription: None,
         udm_registered: false,
@@ -1044,6 +1051,18 @@ async fn update(
             }
             smf.keep(&reference);
             tracing::info!(supi = %context.supi, psi = context.pdu_session_id, "user plane deactivated");
+            // The access network's cause, if it gave one (COMM_FAIL), and
+            // the user plane's status.
+            if let Ok(after) = smf.context(&reference) {
+                let cause = data.ng_ap_cause.as_ref().and_then(|c| {
+                    let c = serde_json::to_value(c).ok()?;
+                    Some((
+                        u8::try_from(c["group"].as_u64()?).ok()?,
+                        u8::try_from(c["value"].as_u64()?).ok()?,
+                    ))
+                });
+                smf.up_status(&after, cause);
+            }
             return Ok(Multipart::new(json!({ "upCnxState": "DEACTIVATED" }), vec![]).into_response());
         }
         Some(UpCnxState::Known(UpCnxStateKnown::Activating)) => {
@@ -1106,9 +1125,13 @@ async fn update(
                 {
                     c.gnb_n3 = Some(gnb);
                     c.buffering = false;
+                    c.downlink_buffered = None;
                 }
                 smf.keep(&reference);
                 tracing::info!(supi = %context.supi, psi = context.pdu_session_id, gnb = %gnb, "user plane active");
+                if let Ok(after) = smf.context(&reference) {
+                    smf.up_status(&after, None);
+                }
                 // An IPv6 UE learns its prefix (ADR 0007).
                 smf.router_advertisement(&context).await;
                 // The data buffered for the UE goes to it now.
@@ -1144,6 +1167,12 @@ async fn update(
             // once it answers.
             info_type::PDU_RES_SETUP_FAIL => {
                 tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, "the gNB could not set up the PDU session; releasing it");
+                if let Some(cause) = n2::setup_failure_cause(&n2.body) {
+                    smf.events.happened(
+                        &crate::events::Session::from(&context).with_comm_failure(cause),
+                        &[crate::events::Happened::CommFailure],
+                    );
+                }
                 let smf = smf.clone();
                 tokio::spawn(async move { smf.release_by_network(&reference, cause::INSUFFICIENT_RESOURCES).await });
                 return Ok(StatusCode::NO_CONTENT.into_response());
@@ -1194,6 +1223,9 @@ async fn update(
             info_type::PDU_RES_NTY_REL => {
                 tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, "the gNB released the PDU session's resources");
                 smf.with_context(&reference, |c| c.gnb_n3 = None);
+                if let Ok(after) = smf.context(&reference) {
+                    smf.up_status(&after, n2::notify_released_cause(&n2.body));
+                }
                 let smf = smf.clone();
                 tokio::spawn(async move { smf.release_by_network(&reference, cause::REGULAR_DEACTIVATION).await });
                 return Ok(StatusCode::NO_CONTENT.into_response());
@@ -1264,6 +1296,9 @@ async fn update(
                     c.handover_target = None;
                     c.handover_failed.clear();
                 });
+                if let Ok(after) = smf.context(&reference) {
+                    smf.up_status(&after, None);
+                }
                 return Ok(Multipart::new(json!({ "upCnxState": "DEACTIVATED" }), vec![]).into_response());
             }
             info_type::PDU_RES_MOD_RSP => {
@@ -2893,6 +2928,18 @@ impl Smf {
     /// Where the UE has the session now (the AMF or V-SMF tells after a
     /// mobility event): subscribers to PLMN_CH, AC_TY_CH and RAT_TY_CH
     /// hear. Whether anything changed.
+    /// The session's user plane went up or down (UP_STATUS_INFO); with the
+    /// access network's NGAP cause, if it gave one (COMM_FAIL).
+    pub(crate) fn up_status(&self, context: &SmContext, cause: Option<(u8, u8)>) {
+        let mut session = crate::events::Session::from(context);
+        let mut happened = vec![crate::events::Happened::UpStatus];
+        if let Some(cause) = cause {
+            session = session.with_comm_failure(cause);
+            happened.push(crate::events::Happened::CommFailure);
+        }
+        self.events.happened(&session, &happened);
+    }
+
     pub(crate) fn access_changed(&self, reference: &str, access: crate::events::Access) -> bool {
         if access == crate::events::Access::default() {
             return false;
@@ -3082,6 +3129,11 @@ impl Smf {
             return;
         };
         self.keep(reference);
+        // Data buffered for the UE goes with the session.
+        if context.buffering {
+            self.events
+                .happened(&(&context).into(), &[crate::events::Happened::Delivery("DISCARDED")]);
+        }
         self.events.released(&(&context).into());
         // What an uplink classifier measured last counts too (ADR 0016).
         let (mut at_edges, mut charged) = (None, Vec::new());
@@ -3657,6 +3709,19 @@ impl Smf {
         n2: Option<(&str, Vec<u8>)>,
         skip_ind: bool,
     ) -> anyhow::Result<Value> {
+        self.n1n2_transfer_full(context, n1, n2, skip_ind, None).await
+    }
+
+    /// [`Smf::n1n2_transfer_with`], with where the AMF is to say if it
+    /// cannot reach the UE (`n1n2FailureTxfNotifURI`).
+    async fn n1n2_transfer_full(
+        &self,
+        context: &UeSession,
+        n1: Option<Vec<u8>>,
+        n2: Option<(&str, Vec<u8>)>,
+        skip_ind: bool,
+        failure_uri: Option<&str>,
+    ) -> anyhow::Result<Value> {
         if context.via_vsmf {
             anyhow::bail!("a home-routed session: N1 and N2 go through the V-SMF");
         }
@@ -3664,6 +3729,9 @@ impl Smf {
         let mut body = json!({ "pduSessionId": context.psi });
         if skip_ind {
             body["skipInd"] = json!(true);
+        }
+        if let Some(uri) = failure_uri {
+            body["n1n2FailureTxfNotifURI"] = json!(uri);
         }
         let mut parts = Vec::new();
         if let Some(n1) = n1 {
@@ -3910,7 +3978,7 @@ impl Smf {
     /// CM-IDLE): have the AMF reach the UE with the session's N2
     /// information (TS 23.502 §4.2.3.3). If the user plane is not back
     /// within [`PAGING_WAIT`], the UPF is asked to notify again.
-    pub async fn downlink_data(self: &Arc<Self>, local_seid: u64) {
+    pub async fn downlink_data(self: &Arc<Self>, local_seid: u64, pdrs: Vec<u16>) {
         let Some(context) = self
             .contexts
             .lock()
@@ -3924,7 +3992,9 @@ impl Smf {
         if context.gnb_n3.is_some() {
             return;
         }
+        let mut context = context;
         if !context.buffering {
+            let downlink = downlink_of(&context, &pdrs);
             let reference = self
                 .contexts
                 .lock()
@@ -3933,17 +4003,38 @@ impl Smf {
                 .find(|(_, c)| c.has_seid(local_seid))
                 .map(|(r, c)| {
                     c.buffering = true;
+                    c.downlink_buffered = Some(downlink.clone());
                     r.clone()
                 });
             if let Some(reference) = reference {
                 self.keep(&reference);
             }
+            context.buffering = true;
+            context.downlink_buffered = Some(downlink);
             self.events
                 .happened(&(&context).into(), &[crate::events::Happened::Delivery("BUFFERED")]);
         }
         let transfer = context.setup_transfer();
+        // If paging gets no answer, the AMF says so: the data is
+        // discarded.
+        let reference = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, c)| c.has_seid(local_seid))
+            .map(|(r, _)| r.clone())
+            .unwrap_or_default();
+        let failure = (!context.callback_root.is_empty())
+            .then(|| format!("{}/nsmf-callback/v1/n1n2-failure/{reference}", context.callback_root));
         match self
-            .n1n2_transfer(&context, None, Some((info_type::PDU_RES_SETUP_REQ, transfer)))
+            .n1n2_transfer_full(
+                &(&context).into(),
+                None,
+                Some((info_type::PDU_RES_SETUP_REQ, transfer)),
+                false,
+                failure.as_deref(),
+            )
             .await
         {
             Ok(cause) => {
@@ -3978,6 +4069,75 @@ impl Smf {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("AMF {amf_instance_id} not found through the NRF"))
+    }
+}
+
+/// `POST {n1n2FailureTxfNotifURI}` (N1N2MsgTxfrFailureNotification, TS
+/// 29.518): the AMF could not reach the UE for its downlink data. What the
+/// UPF buffered is discarded (DDDS `DISCARDED`), and it buffers anew,
+/// reporting the next downlink data.
+async fn n1n2_failure(
+    State(smf): State<Arc<Smf>>,
+    Path(reference): Path<String>,
+    corus_sbi::Json(body): corus_sbi::Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    let context = smf.context(&reference)?;
+    let cause = body["cause"].as_str().unwrap_or_default();
+    tracing::info!(supi = %context.supi, psi = context.pdu_session_id, %cause, "the AMF could not reach the UE for its downlink data");
+    if !context.buffering || context.gnb_n3.is_some() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let (upf, seid) = context.access();
+    if let Err(e) = session::discard_downlink(smf.n4(upf), seid).await {
+        tracing::warn!(supi = %context.supi, error = %e, "discarding the buffered downlink data failed");
+    }
+    smf.with_context(&reference, |c| {
+        c.buffering = false;
+        c.downlink_buffered = None;
+    });
+    smf.events
+        .happened(&(&context).into(), &[crate::events::Happened::Delivery("DISCARDED")]);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What came for a UE in CM-IDLE, from the downlink PDRs the UPF reported:
+/// the QoS flow (the default one for PDR 2, else the PCC rule's), and for
+/// a PCC rule's the remote address and port of its downlink filter
+/// (`DddTrafficDescriptor`, where it names one of each).
+fn downlink_of(context: &SmContext, pdrs: &[u16]) -> crate::events::Downlink {
+    let rules = context.qos.rules();
+    let rule = pdrs.iter().find_map(|p| rules.iter().find(|r| r.pdr_ids().1 == *p));
+    let Some(rule) = rule else {
+        return crate::events::Downlink {
+            qfi: gsm::DEFAULT_QFI,
+            descriptor: None,
+        };
+    };
+    let descriptor = rule.filters.iter().find_map(|(filter, direction)| {
+        let crate::qos::Filter::Ip(f) = filter else { return None };
+        if matches!(direction, corus_types::flow::FlowDirection::Uplink) {
+            return None;
+        }
+        let mut d = serde_json::Map::new();
+        match f.remote {
+            Some((std::net::IpAddr::V4(a), 32)) => {
+                d.insert("ipv4Addr".into(), json!(a.to_string()));
+            }
+            Some((std::net::IpAddr::V6(a), 128)) => {
+                d.insert("ipv6Addr".into(), json!(a.to_string()));
+            }
+            _ => {}
+        }
+        if let Some((low, high)) = f.remote_ports
+            && low == high
+        {
+            d.insert("portNumber".into(), json!(low));
+        }
+        (!d.is_empty()).then_some(Value::Object(d))
+    });
+    crate::events::Downlink {
+        qfi: rule.qfi,
+        descriptor,
     }
 }
 
@@ -4017,6 +4177,33 @@ pub(crate) fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Downlink data's QoS flow and traffic descriptor, from the PDR the
+    /// UPF reported: a PCC rule's, or the default flow's.
+    #[test]
+    fn downlink_data_of_a_rule() {
+        let mut context = SmContext::default();
+        context.qos.apply(&json!({
+            "pccRules": { "voice": {
+                "pccRuleId": "voice",
+                "flowInfos": [{ "flowDescription": "permit out 17 from 10.201.0.2 5000 to assigned", "flowDirection": "BIDIRECTIONAL" }],
+                "precedence": 10,
+                "refQosData": ["qos-voice"],
+            } },
+            "qosDecs": { "qos-voice": { "qosId": "qos-voice", "5qi": 1, "arp": { "priorityLevel": 2 },
+                "maxbrUl": "128 Kbps", "maxbrDl": "128 Kbps", "gbrUl": "64 Kbps", "gbrDl": "64 Kbps" } },
+        }));
+        let rule = &context.qos.rules()[0];
+        let d = downlink_of(&context, &[rule.pdr_ids().1]);
+        assert_eq!(d.qfi, rule.qfi);
+        assert_eq!(
+            d.descriptor,
+            Some(json!({ "ipv4Addr": "10.201.0.2", "portNumber": 5000 }))
+        );
+        let d = downlink_of(&context, &[2]);
+        assert_eq!(d.qfi, gsm::DEFAULT_QFI);
+        assert_eq!(d.descriptor, None);
+    }
 
     pub(crate) fn context(amf: &str) -> SmContext {
         let policy = crate::subscription::SessionPolicy::configured(&crate::config::DnnConfig::default());
@@ -4068,6 +4255,9 @@ pub(crate) mod tests {
             relocating: None,
             home: None,
             visited: None,
+            internal_group_ids: Vec::new(),
+            downlink_buffered: None,
+            callback_root: String::new(),
             upf: 0,
             subscribed: None,
             charging_characteristics: None,

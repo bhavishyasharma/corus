@@ -80,6 +80,9 @@ pub struct Subscription {
     pub static_ipv6: Option<std::net::Ipv6Addr>,
     /// `3gppChargingCharacteristics`, for the CHF.
     pub charging_characteristics: Option<String>,
+    /// The UE's internal group IDs (`internalGroupIds` of the session
+    /// management subscription data).
+    pub internal_group_ids: Vec<String>,
 }
 
 impl Subscription {
@@ -102,6 +105,7 @@ impl Subscription {
                 .find_map(|a| a["ipv4Addr"].as_str()?.parse().ok()),
             static_ipv6: static_ipv6(c),
             charging_characteristics: c["3gppChargingCharacteristics"].as_str().map(str::to_string),
+            internal_group_ids: Vec::new(),
         }
     }
 
@@ -118,6 +122,24 @@ impl Subscription {
             })
             .collect()
     }
+}
+
+/// The internal group IDs in session management data
+/// (`[SessionManagementSubscriptionData]`), each once.
+pub fn internal_group_ids(sm_data: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in sm_data
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|e| e["internalGroupIds"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+    {
+        if !ids.iter().any(|i| i == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
 }
 
 /// The DNN configuration for `dnn` in session management data
@@ -275,20 +297,21 @@ impl Smf {
         slice: &SNssai,
         dnn: &DnnConfig,
     ) -> anyhow::Result<Option<Subscription>> {
-        let config = self
-            .dnn_configurations(supi, slice, Some(&dnn.dnn))
-            .await?
-            .into_iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&dnn.dnn))
-            .map(|(_, c)| c);
-        Ok(config.map(|c| Subscription::from_dnn_configuration(&c, dnn)))
+        let data = self.sm_data(supi, slice, Some(&dnn.dnn)).await?;
+        Ok(dnn_configuration(&data, &dnn.dnn).map(|c| Subscription {
+            internal_group_ids: internal_group_ids(&data),
+            ..Subscription::from_dnn_configuration(&c, dnn)
+        }))
     }
 
     /// The subscription in changed session management data (from a
     /// Nudm_SDM notification): `None` if the DNN is no longer subscribed.
     pub(crate) fn subscription_in(&self, sm_data: &Value, slice: &SNssai, dnn: &str) -> Option<Subscription> {
         let config = self.dnn(dnn, slice)?;
-        dnn_configuration(sm_data, dnn).map(|c| Subscription::from_dnn_configuration(&c, &config.config))
+        dnn_configuration(sm_data, dnn).map(|c| Subscription {
+            internal_group_ids: internal_group_ids(sm_data),
+            ..Subscription::from_dnn_configuration(&c, &config.config)
+        })
     }
 
     /// The UE's default DNN in `slice` (`defaultDnnIndicator`, TS 29.503
@@ -343,6 +366,19 @@ impl Smf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_group_ids_once_each() {
+        let data = json!([
+            { "singleNssai": { "sst": 1 }, "internalGroupIds": ["0000000a-001-01-01", "0000000b-001-01-01"] },
+            { "singleNssai": { "sst": 1 }, "internalGroupIds": ["0000000a-001-01-01"] },
+            { "singleNssai": { "sst": 1 } },
+        ]);
+        assert_eq!(
+            internal_group_ids(&data),
+            vec!["0000000a-001-01-01".to_string(), "0000000b-001-01-01".to_string()]
+        );
+    }
 
     #[test]
     fn subscribed_framed_routes() {

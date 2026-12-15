@@ -31,9 +31,8 @@ use crate::ngap::{self, InitialContextSetup, cause};
 /// four minutes more).
 pub(super) const MOBILE_REACHABLE_MARGIN: Duration = Duration::from_secs(240);
 
-/// Paging (TS 24.501 §5.6.2, T3513): attempts, and the wait between them.
+/// Paging (TS 24.501 §5.6.2): attempts, each T3513 apart.
 const PAGING_ATTEMPTS: u8 = 3;
-const T3513: Duration = Duration::from_secs(4);
 
 /// How long the gNB has to answer INITIAL CONTEXT SETUP REQUEST.
 const CONTEXT_SETUP_WAIT: Duration = Duration::from_secs(10);
@@ -150,6 +149,9 @@ impl Ue {
         self.keep(false, true);
         // While paging: when to page again, and how many more times.
         let mut paging: Option<(tokio::time::Instant, u8)> = None;
+        let t3513 = Duration::from_secs(self.amf.config.timers.t3513.max(1));
+        // The transfers to report as failed if paging gets no answer.
+        let mut unreached: Vec<(String, String)> = Vec::new();
         loop {
             let wake = paging.map_or(deadline, |(next, _)| next.min(deadline));
             let event = match self.stashed.take() {
@@ -159,10 +161,11 @@ impl Ue {
                         paging = match paging {
                             Some((_, left)) if left > 0 => {
                                 self.page();
-                                Some((tokio::time::Instant::now() + T3513, left - 1))
+                                Some((tokio::time::Instant::now() + t3513, left - 1))
                             }
                             _ => {
                                 tracing::info!(supi = ?self.supi, "no answer to paging");
+                                self.not_reached(std::mem::take(&mut unreached));
                                 None
                             }
                         };
@@ -180,6 +183,7 @@ impl Ue {
             match event {
                 UeEvent::Reconnect(r) => {
                     self.connect(r);
+                    unreached.clear();
                     match self.resume(paging.is_some()).await {
                         Resumed::Connected => return Ok(()),
                         Resumed::Idle => self.keep(false, false),
@@ -207,12 +211,13 @@ impl Ue {
                     if let Some(reply) = transfer.reply.take() {
                         let _ = reply.send(super::Reached::Paging);
                     }
+                    unreached.extend(transfer.failure.take());
                     if transfer.n1.is_some() {
                         tracing::warn!(supi = ?self.supi, psi = transfer.pdu_session_id, "N1 message for a UE in CM-IDLE dropped");
                     }
                     if paging.is_none() {
                         self.page();
-                        paging = Some((tokio::time::Instant::now() + T3513, PAGING_ATTEMPTS - 1));
+                        paging = Some((tokio::time::Instant::now() + t3513, PAGING_ATTEMPTS - 1));
                     }
                 }
                 // UE policy for the UE: page it; it gets the policy once
@@ -220,12 +225,28 @@ impl Ue {
                 UeEvent::N1Pending => {
                     if paging.is_none() {
                         self.page();
-                        paging = Some((tokio::time::Instant::now() + T3513, PAGING_ATTEMPTS - 1));
+                        paging = Some((tokio::time::Instant::now() + t3513, PAGING_ATTEMPTS - 1));
                     }
                 }
                 // Left over from the released connection.
                 other => tracing::debug!(event = ?std::mem::discriminant(&other), "ignored in CM-IDLE"),
             }
+        }
+    }
+
+    /// Tell the NFs whose N1N2 transfers paging did not deliver
+    /// (N1N2MessageTransfer failure notification, TS 29.518):
+    /// `UE_NOT_RESPONDING`.
+    fn not_reached(&self, transfers: Vec<(String, String)>) {
+        for (notify, transfer) in transfers {
+            let client = self.amf.client.clone();
+            let supi = self.supi.clone();
+            tokio::spawn(async move {
+                let body = json!({ "cause": "UE_NOT_RESPONDING", "n1n2MsgDataUri": transfer });
+                if let Err(e) = client.post::<_, Value>(&notify, &body).await {
+                    tracing::warn!(?supi, error = %e, "N1N2 transfer failure notification failed");
+                }
+            });
         }
     }
 
@@ -239,9 +260,18 @@ impl Ue {
     /// Tell the SMF that each session's user plane is down
     /// (Nsmf_PDUSession_UpdateSMContext, upCnxState DEACTIVATED).
     pub(super) async fn deactivate_sessions(&mut self) {
+        self.deactivate_sessions_with(None).await;
+    }
+
+    /// [`Ue::deactivate_sessions`], with the gNB's cause for the release
+    /// (`ngApCause`: group and value), if it gave one.
+    pub(super) async fn deactivate_sessions_with(&mut self, ran_cause: Option<(u8, u8)>) {
         for (psi, session) in self.sessions.clone() {
             let url = format!("{}/modify", session.context);
-            let data = json!({ "upCnxState": "DEACTIVATED" });
+            let mut data = json!({ "upCnxState": "DEACTIVATED" });
+            if let Some((group, value)) = ran_cause {
+                data["ngApCause"] = json!({ "group": group, "value": value });
+            }
             if let Err(e) = self
                 .amf
                 .client
@@ -459,7 +489,7 @@ impl Ue {
                     return Err(Abort::Release(cause::unspecified()));
                 }
                 Ok(None) | Ok(Some(UeEvent::N2Lost(_))) | Ok(Some(UeEvent::Superseded)) => return Err(Abort::Gone),
-                Ok(Some(UeEvent::ReleaseRequest)) => return Err(Abort::Release(cause::normal_release())),
+                Ok(Some(UeEvent::ReleaseRequest(_))) => return Err(Abort::Release(cause::normal_release())),
                 Ok(Some(UeEvent::InitialContextSetupFailure)) => {
                     tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "initial context setup failed");
                     return Err(Abort::Release(cause::unspecified()));

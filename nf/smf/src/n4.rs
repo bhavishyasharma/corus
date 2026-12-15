@@ -98,7 +98,8 @@ type Answered = (std::time::Instant, Vec<u8>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
     /// Downlink data for a UE in CM-IDLE.
-    DownlinkData(u64),
+    /// With the PDRs the downlink data matched.
+    DownlinkData(u64, Vec<u16>),
     /// Traffic since the previous usage report: the session's total (URR
     /// 1), if reported, and the charging URRs' (ADR 0017); and the triggers
     /// of the report (VOLQU: a volume quota used up, the UPF stopped
@@ -717,7 +718,13 @@ impl N4 {
                     None => cause::SESSION_CONTEXT_NOT_FOUND,
                     Some(_) => {
                         if report_type & REPORT_TYPE_DLDR != 0 {
-                            let _ = self.reports_tx.send(Report::DownlinkData(local));
+                            let pdrs = request
+                                .all(t::DOWNLINK_DATA_REPORT)
+                                .flat_map(|r| r.all(t::PDR_ID))
+                                .filter_map(|p| ies::read_uint(p).ok())
+                                .filter_map(|p| u16::try_from(p).ok())
+                                .collect();
+                            let _ = self.reports_tx.send(Report::DownlinkData(local, pdrs));
                         }
                         let total = crate::session::usage(request, t::USAGE_REPORT_80);
                         let charged = crate::session::by_urr(request, t::USAGE_REPORT_80);

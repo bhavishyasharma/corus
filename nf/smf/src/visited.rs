@@ -249,6 +249,7 @@ pub(crate) async fn create(
             plmn: serde_json::to_value(&data.serving_network).ok(),
         },
         charging_urrs: true,
+        callback_root: root.clone(),
         visited: Some(Visited {
             h_smf_uri,
             h_upf,
@@ -638,6 +639,10 @@ impl Smf {
             }
         });
         tracing::info!(%supi, psi, v_upf = edge.upf, n3 = %edge.n3, n9 = %edge.n9, "the session moved to another V-UPF");
+        if let Ok(after) = self.context(reference) {
+            self.events
+                .happened(&(&after).into(), &[crate::events::Happened::UpfInfo]);
+        }
         Ok(())
     }
 

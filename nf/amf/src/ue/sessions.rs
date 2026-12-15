@@ -41,6 +41,10 @@ pub struct N1N2 {
     pub skip_ind: bool,
     /// Told what became of the transfer.
     pub reply: Option<tokio::sync::oneshot::Sender<Reached>>,
+    /// Where to notify if the UE cannot be reached for it
+    /// (`n1n2FailureTxfNotifURI`), and the transfer's own URI
+    /// (`n1n2MsgDataUri`).
+    pub failure: Option<(String, String)>,
 }
 
 /// What became of an N1N2 message transfer.
@@ -268,6 +272,7 @@ impl Ue {
                 container: None,
                 skip_ind: false,
                 reply: None,
+                failure: None,
             })
             .await?;
         }

@@ -213,7 +213,8 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                 InitiatingMessageValue::Id_UEContextReleaseRequest(message) => {
                     use UEContextReleaseRequestProtocolIEs_EntryValue as Ie;
                     if let Some(id) = find_ie!(message.protocol_i_es, Ie::Id_AMF_UE_NGAP_ID) {
-                        route(&amf, &link, id.0, UeEvent::ReleaseRequest).await;
+                        let ran_cause = find_ie!(message.protocol_i_es, Ie::Id_Cause).cloned();
+                        route(&amf, &link, id.0, UeEvent::ReleaseRequest(ran_cause)).await;
                     }
                 }
                 other => {

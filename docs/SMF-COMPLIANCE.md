@@ -351,12 +351,39 @@ Items that need the UPF too name the item in
   UE refused); DDDS, `BUFFERED` when the UPF reports downlink data for a
   UE in CM-IDLE and `TRANSMITTED` once its user plane is back, narrowed
   by `dddStati`.
-- [ ] **F8c** The SMF events still missing: early UP_PATH_CH
-  notification and its acknowledgement (UP_PATH_CH itself is F5), QOS_MON (needs UPF QoS monitoring), COMM_FAIL, DDDS `DISCARDED` and
-  `dddTraDescriptors`, the `qfi` of a DDDS report, the rest of the list
-  (SMCC_EXP, DISPERSION, RED_TRANS_EXP, UPF_INFO, UP_STATUS_INFO,
-  UPF_EVENT, QOS_FLOW_CHANGE and others), and group subscriptions
-  (`groupId`).
+- [x] **F8c** More SMF events and group subscriptions:
+  - COMM_FAIL: the gNB's NGAP cause (`commFailure.ranReleaseCode`) when
+    it releases the UE (the AMF now passes `ngApCause` when it deactivates
+    the user plane), releases the session's resources, or cannot set them
+    up.
+  - DDDS: `DISCARDED` when paging gets no answer (the SMF gives
+    `n1n2FailureTxfNotifURI`; the AMF now notifies `UE_NOT_RESPONDING`
+    when paging ends unanswered, and answers 202 with the transfer's
+    Location) or the session is released while data is buffered; the UPF
+    drops what it buffered and buffers anew. Each report has the `qfi`
+    of the data (from the PDR the UPF reported) and, for a PCC rule's
+    flow, a `dddTraDescriptor` (its downlink filter's remote address and
+    port); `dddTraDescriptors` narrow a subscription.
+  - UP_STATUS_INFO: the user plane activated or deactivated
+    (`pduSessInfos`), also in immediate reports.
+  - UPF_INFO: the UPF serving the session (`upfInfo`, by its N4
+    address) at establishment, at a V-UPF change, and in immediate
+    reports.
+  - Group subscriptions (`groupId`): sessions of UEs whose session
+    management data has the internal group ID.
+- [ ] **F8d** The SMF events that need more design: early UP_PATH_CH
+  notification and the AF's acknowledgement (`ackUri`, `AckOfNotify`);
+  QOS_MON (the UPF side is UPF F5, QoS monitoring; the SMF would set
+  SRRs from the PCC rules' QoS monitoring data); TRAFF_ROUTE_REQ_OUTCOME
+  (the outcome of installing traffic routing, ADR 0016); QOS_FLOW_CHANGE;
+  DISPERSION (`transacInfos`, `dataVolInfoData`); SIM_CONN_FAIL (SSC
+  mode 3, ADR 0018); SMCC_EXP (needs SM congestion control);
+  SIGNALLING_INFO.
+- [ ] **F8e** SMF events that wait on what the core lacks: RED_TRANS_EXP
+  (redundant transmission measurements from the UPF, UPF F11);
+  UPF_EVENT (events the UPF exposes itself, which no UPF item covers
+  yet); WLAN_INFO (trusted WLAN access); SATB_CH (satellite backhaul);
+  TRAFFIC_CORRELATION; ENERGY_USAGE_DATA.
 - [x] **F9** LADN sessions (TS 23.501 §5.6.5): a DNN configured as an
   LADN is served only where the AMF says the UE is in its service area
   (`presenceInLadn`), else #46; the SMF subscribes at the AMF to the UE

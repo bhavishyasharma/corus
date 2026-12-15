@@ -542,8 +542,8 @@ pub async fn start(listener: TcpListener, config: Config) -> anyhow::Result<(Arc
             while let Some(report) = reports.recv().await {
                 let Some(smf) = weak.upgrade() else { return };
                 match report {
-                    n4::Report::DownlinkData(seid) => {
-                        tokio::spawn(async move { smf.downlink_data(seid).await });
+                    n4::Report::DownlinkData(seid, pdrs) => {
+                        tokio::spawn(async move { smf.downlink_data(seid, pdrs).await });
                     }
                     n4::Report::Usage(seid, total, charged, triggers) => {
                         if let Some(total) = total {

@@ -433,6 +433,20 @@ pub fn modify_indication_unsuccessful_transfer() -> Vec<u8> {
     encode_value(&transfer).expect("the transfer encodes")
 }
 
+/// The gNB's cause in a PDU Session Resource Setup Unsuccessful Transfer
+/// (TS 38.413), as `NgApCause` group and value.
+pub fn setup_failure_cause(octets: &[u8]) -> Option<(u8, u8)> {
+    let transfer: PDUSessionResourceSetupUnsuccessfulTransfer = decode_value(octets).ok()?;
+    corus_ngap::cause_indices(&transfer.cause)
+}
+
+/// The gNB's cause in a PDU Session Resource Notify Released Transfer (TS
+/// 38.413), as `NgApCause` group and value.
+pub fn notify_released_cause(octets: &[u8]) -> Option<(u8, u8)> {
+    let transfer: PDUSessionResourceNotifyReleasedTransfer = decode_value(octets).ok()?;
+    corus_ngap::cause_indices(&transfer.cause)
+}
+
 fn failed_flows(list: QosFlowListWithCause) -> Vec<u8> {
     list.0.iter().map(|f| f.qos_flow_identifier.0).collect()
 }

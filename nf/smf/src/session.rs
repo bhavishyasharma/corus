@@ -224,6 +224,18 @@ pub struct SmContext {
     /// its UPF the V-UPF, an edge in front of the H-SMF's anchor.
     #[serde(default)]
     pub visited: Option<Visited>,
+    /// The UE's internal group IDs (`internalGroupIds` of its session
+    /// management subscription data), for event subscriptions to groups.
+    #[serde(default)]
+    pub internal_group_ids: Vec<String>,
+    /// The downlink data first buffered for the UE in CM-IDLE, for its
+    /// delivery status reports (DDDS).
+    #[serde(default)]
+    pub downlink_buffered: Option<crate::events::Downlink>,
+    /// Where this SMF's callbacks for the session are (its apiRoot as the
+    /// AMF reached it), for those it gives in requests of its own.
+    #[serde(default)]
+    pub callback_root: String,
     /// The gNB-side UPF an N2 handover's target is prepared with, if the
     /// target's tracking area needs a change of it (ADR 0016): it takes
     /// over when the UE arrives.
@@ -2186,6 +2198,18 @@ pub async fn buffer_downlink(n4: &N4, upf_seid: u64) -> Result<(), N4Error> {
     n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![update])
         .await
         .map(drop)
+}
+
+/// Discard what the UPF buffered for the session's downlink (its FAR to
+/// DROP), then buffer anew, notifying the SMF of the next downlink data.
+pub async fn discard_downlink(n4: &N4, upf_seid: u64) -> Result<(), N4Error> {
+    let drop_all = Ie::grouped(
+        t::UPDATE_FAR,
+        vec![ies::far_id(2), ies::apply_action(apply_action::DROP)],
+    );
+    n4.request(m::SESSION_MODIFICATION_REQUEST, Some(upf_seid), vec![drop_all])
+        .await?;
+    buffer_downlink(n4, upf_seid).await
 }
 
 /// PFCP Session Deletion: the traffic since the last usage report, from

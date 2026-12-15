@@ -49,6 +49,20 @@ pub fn decode_value<T: AperCodec<Output = T>>(octets: &[u8]) -> Result<T, Error>
     T::aper_decode(&mut data).map_err(|e| Error(format!("decoding: {e}")))
 }
 
+/// A Cause as TS 29.571 `NgApCause` carries it: the CHOICE index of its
+/// group (radio network 0, transport 1, NAS 2, protocol 3, miscellaneous
+/// 4) and its value in that group. `None` for a choice extension.
+pub fn cause_indices(cause: &Cause) -> Option<(u8, u8)> {
+    Some(match cause {
+        Cause::RadioNetwork(c) => (0, c.0),
+        Cause::Transport(c) => (1, c.0),
+        Cause::Nas(c) => (2, c.0),
+        Cause::Protocol(c) => (3, c.0),
+        Cause::Misc(c) => (4, c.0),
+        Cause::Choice_Extensions(_) => return None,
+    })
+}
+
 /// The first IE of a protocol IE container whose value is a given variant.
 ///
 /// ```

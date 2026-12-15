@@ -3810,6 +3810,8 @@ async fn session_access_flow_and_delivery_events() {
     assert_eq!(n["notifId"], "flows");
     assert_eq!(n["eventNotifs"][0]["event"], "DDDS");
     assert_eq!(n["eventNotifs"][0]["dddStatus"], "BUFFERED");
+    // For the default QoS flow.
+    assert_eq!(n["eventNotifs"][0]["qfi"], 1);
     let NGAP_PDU::InitiatingMessage(InitiatingMessage {
         value: InitiatingMessageValue::Id_Paging(_),
         ..
@@ -5644,4 +5646,122 @@ async fn usage_monitoring_reports_to_the_pcf() {
             == 2
     })
     .await;
+}
+
+/// Nsmf_EventExposure: the UPF serving the session, its user plane going
+/// up and down (with the gNB's cause for the release, COMM_FAIL), and
+/// downlink data discarded when paging gets no answer (the AMF's N1N2
+/// transfer failure notification).
+#[tokio::test]
+async fn up_status_comm_failure_and_discarded_data() {
+    use serde_json::json;
+    let core = Core::start_with_amf_tweak(Box::new(|c| c.timers.t3513 = 1)).await;
+    let upf = core.upf.as_ref().unwrap();
+    let subscriptions = format!(
+        "{}/nsmf-event-exposure/v1/subscriptions",
+        core.smf_api.as_ref().unwrap()
+    );
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let (notify, mut notifications) = notification_sink().await;
+    client
+        .post::<_, serde_json::Value>(
+            &subscriptions,
+            &json!({
+                "anyUeInd": true,
+                "notifId": "up",
+                "notifUri": notify,
+                "eventSubs": [
+                    { "event": "UPF_INFO" },
+                    { "event": "UP_STATUS_INFO" },
+                    { "event": "COMM_FAIL" },
+                    { "event": "DDDS" },
+                ],
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    idle_with_session(&mut gnb, &mut ue, upf).await;
+
+    // Established on the UPF.
+    let n = next_notification(&mut notifications).await;
+    let report = &n["eventNotifs"][0];
+    assert_eq!(report["event"], "UPF_INFO");
+    assert_eq!(report["upfInfo"]["upfId"], "127.0.0.1");
+    assert_eq!(report["upfInfo"]["upfAddr"]["ipAddr"]["ipv4Addr"], "127.0.0.1");
+    // Its user plane up.
+    let n = next_notification(&mut notifications).await;
+    let report = &n["eventNotifs"][0];
+    assert_eq!(report["event"], "UP_STATUS_INFO");
+    assert_eq!(report["pduSessInfos"][0]["pduSessId"], 1);
+    assert_eq!(report["pduSessInfos"][0]["sessInfo"]["pduSessStatus"], "ACTIVATED");
+    // Then down: the gNB released the UE for its inactivity.
+    let n = next_notification(&mut notifications).await;
+    let reports = n["eventNotifs"].as_array().unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0]["event"], "UP_STATUS_INFO");
+    assert_eq!(
+        reports[0]["pduSessInfos"][0]["sessInfo"]["pduSessStatus"],
+        "DEACTIVATED"
+    );
+    assert_eq!(reports[1]["event"], "COMM_FAIL");
+    assert_eq!(
+        reports[1]["commFailure"]["ranReleaseCode"],
+        json!({ "group": 0, "value": CauseRadioNetwork::USER_INACTIVITY })
+    );
+
+    // Where things stand, at once.
+    let created = client
+        .post::<_, serde_json::Value>(
+            &subscriptions,
+            &json!({
+                "supi": SUPI,
+                "immeRep": true,
+                "notifId": "now",
+                "notifUri": notify,
+                "eventSubs": [{ "event": "UP_STATUS_INFO" }, { "event": "UPF_INFO" }],
+            }),
+        )
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    let immediate = created["eventNotifs"].as_array().unwrap();
+    assert_eq!(immediate.len(), 2);
+    assert_eq!(
+        immediate[0]["pduSessInfos"][0]["sessInfo"]["pduSessStatus"],
+        "DEACTIVATED"
+    );
+    assert_eq!(immediate[1]["upfInfo"]["upfId"], "127.0.0.1");
+
+    // Downlink data: buffered, and the UE paged; no answer, so the data
+    // is discarded and the UPF buffers anew.
+    upf.report_downlink_data().await;
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["eventNotifs"][0]["dddStatus"], "BUFFERED");
+    let n = tokio::time::timeout(Duration::from_secs(10), notifications.recv())
+        .await
+        .expect("discarded in time")
+        .unwrap();
+    assert_eq!(n["eventNotifs"][0]["event"], "DDDS");
+    assert_eq!(n["eventNotifs"][0]["dddStatus"], "DISCARDED");
+    assert_eq!(n["eventNotifs"][0]["qfi"], 1);
+    let actions: Vec<u16> = upf
+        .received(m::SESSION_MODIFICATION_REQUEST)
+        .iter()
+        .filter_map(|r| r.ie(t::UPDATE_FAR)?.child(t::APPLY_ACTION))
+        .filter_map(|a| read_apply_action(a).ok())
+        .collect();
+    assert_eq!(
+        &actions[actions.len() - 2..],
+        &[apply_action::DROP, apply_action::BUFF | apply_action::NOCP]
+    );
+
+    // Downlink data again: buffered again.
+    upf.report_downlink_data().await;
+    let n = next_notification(&mut notifications).await;
+    assert_eq!(n["eventNotifs"][0]["dddStatus"], "BUFFERED");
 }

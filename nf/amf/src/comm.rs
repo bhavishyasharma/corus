@@ -44,7 +44,9 @@ pub fn router(amf: Arc<Amf>) -> Router {
 /// `POST /ue-contexts/{ueContextId}/n1-n2-messages`: hand the N1 and N2
 /// messages to the UE's task, which sends them (TS 29.518 §5.2.2.3.1):
 /// 200 `N1_N2_TRANSFER_INITIATED`, or for a UE in CM-IDLE, which the AMF
-/// pages, 202 `ATTEMPTING_TO_REACH_UE`.
+/// pages, 202 `ATTEMPTING_TO_REACH_UE` with the transfer's URI. If
+/// paging gets no answer, `n1n2FailureTxfNotifURI` is told
+/// (`UE_NOT_RESPONDING`).
 async fn n1n2_message_transfer(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
@@ -111,6 +113,16 @@ async fn n1n2_message_transfer(
         }
     };
     let (reply, reached) = tokio::sync::oneshot::channel();
+    // The transfer's URI, for the Location of a 202 and a failure
+    // notification (TS 29.518).
+    let transfer_uri = format!(
+        "{}/namf-comm/v1/ue-contexts/{ue_context_id}/n1-n2-messages/{}",
+        amf.sbi_api_root(),
+        uuid::Uuid::new_v4()
+    );
+    let failure = data["n1n2FailureTxfNotifURI"]
+        .as_str()
+        .map(|uri| (uri.to_string(), transfer_uri.clone()));
     let transfer = N1N2 {
         pdu_session_id,
         n1,
@@ -119,6 +131,7 @@ async fn n1n2_message_transfer(
         container,
         skip_ind: data["skipInd"].as_bool().unwrap_or(false),
         reply: Some(reply),
+        failure,
     };
     ue.send(UeEvent::N1N2(transfer)).await.map_err(|_| {
         SbiError::new(
@@ -133,7 +146,12 @@ async fn n1n2_message_transfer(
         .unwrap_or(Reached::Now);
     Ok(match reached {
         Reached::Now => Json(json!({ "cause": "N1_N2_TRANSFER_INITIATED" })).into_response(),
-        Reached::Paging => (StatusCode::ACCEPTED, Json(json!({ "cause": "ATTEMPTING_TO_REACH_UE" }))).into_response(),
+        Reached::Paging => (
+            StatusCode::ACCEPTED,
+            [(http::header::LOCATION, transfer_uri)],
+            Json(json!({ "cause": "ATTEMPTING_TO_REACH_UE" })),
+        )
+            .into_response(),
         Reached::NotTransferred => Json(json!({ "cause": "N1_MSG_NOT_TRANSFERRED" })).into_response(),
     })
 }
