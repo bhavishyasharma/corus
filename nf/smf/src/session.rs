@@ -267,6 +267,18 @@ impl SmContext {
 
     /// The UPF and its SEID for the session on the gNB's side: where the
     /// downlink to the gNB is set, buffered and forwarded.
+    /// A visited session's V-UPF, as an edge (ADR 0019).
+    pub fn v_upf(&self) -> Option<Edge> {
+        let v = self.visited.as_ref()?;
+        Some(Edge {
+            upf: self.upf,
+            local_seid: self.local_seid,
+            upf_seid: self.upf_seid,
+            n3: self.upf_n3,
+            n9: v.n9,
+        })
+    }
+
     pub fn access(&self) -> (usize, u64) {
         self.edge.map_or((self.upf, self.upf_seid), |e| (e.upf, e.upf_seid))
     }
@@ -339,6 +351,10 @@ pub struct Visited {
     /// The flows other than the default one, as the H-SMF gave them: what
     /// the access network sets up.
     pub flows: Vec<crate::qos::Flow>,
+    /// Where the UE was last reported (`UserLocation`), for the H-SMF at
+    /// its next update.
+    #[serde(default)]
+    pub ue_location: Option<serde_json::Value>,
 }
 
 /// A PDU SESSION MODIFICATION COMMAND or RELEASE COMMAND waiting for the

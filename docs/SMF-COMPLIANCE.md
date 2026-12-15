@@ -327,9 +327,17 @@ Items that need the UPF too name the item in
     runs the AMF, a corus V-SMF and a corus H-SMF, each with a simulated
     UPF: set up with N9 both ways, a UE-requested release, and a release
     on deregistration.
-- [ ] **F7b** The rest of home-routed roaming's mobility (ADR 0019): a
-  V-UPF change telling the H-SMF the new `vcnTunnelInfo`; flows the
-  access network failed reported to the H-SMF; `ueLocation` to the H-SMF.
+- [x] **F7b** The rest of home-routed roaming's mobility (ADR 0019):
+  - A V-UPF change: at an Xn or N2 handover to a tracking area the V-UPF
+    does not serve, a new V-UPF there (its uplink to the H-UPF from the
+    start), the H-SMF told its N9 tunnel (`PDU_SES_MOB`,
+    `vcnTunnelInfo`), and the old V-UPF deleted a little later. If the
+    H-SMF does not take it, the old V-UPF stays.
+  - Flows the access network failed or released go to the H-SMF
+    (`qosFlowsRelNotifyList`), which removes them and tells the UE; a
+    failed default flow releases the session.
+  - `ueLocation`: the V-SMF keeps the AMF's latest and sends it with
+    every update to the H-SMF, which keeps the UE's tracking area.
 - [x] **F8** Nsmf_EventExposure (TS 29.508), for the NEF and NWDAF:
   subscriptions created, read, replaced and deleted, for a UE (SUPI or
   GPSI) or any UE, narrowed by PDU session ID, DNN and S-NSSAI; the

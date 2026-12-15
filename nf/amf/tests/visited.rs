@@ -149,10 +149,16 @@ struct Visited {
 }
 
 async fn start() -> Visited {
+    start_with(|_| {}).await
+}
+
+/// [`start`], with the SMF's configuration changed by `tweak`.
+async fn start_with(tweak: impl FnOnce(&mut corus_smf::Config) + Send + 'static) -> Visited {
     let (amf_root, amf) = fake_amf().await;
     let root = amf_root.clone();
     let core = Core::start_with_smf_tweak(Box::new(move |c: &mut corus_smf::Config| {
         c.amf_api_root = Some(root);
+        tweak(c);
     }))
     .await;
     let (h_smf_root, h_smf) = fake_h_smf().await;
@@ -198,6 +204,7 @@ impl Visited {
             "anType": "3GPP_ACCESS",
             "ratType": "NR",
             "smContextStatusUri": format!("{}/status", self.amf_root),
+            "ueLocation": ue_location("000001"),
             "hSmfUri": format!("{}/nsmf-pdusession/v1", self.h_smf_root),
             "n1SmMsg": { "contentId": "n1" },
         });
@@ -214,6 +221,11 @@ impl Visited {
 
     /// A session set up, its user plane active: its SM context URI.
     async fn active(&self) -> String {
+        self.active_failing(&[]).await
+    }
+
+    /// [`Visited::active`], with the gNB failing QoS flows `failed`.
+    async fn active_failing(&self, failed: &[u8]) -> String {
         let created = self.create("internet").await.unwrap();
         let location = created.headers[header::LOCATION].to_str().unwrap().to_string();
         until("the N1N2 transfer", || self.amf.lock().unwrap().len() == 1).await;
@@ -221,7 +233,7 @@ impl Visited {
             .update(
                 &location,
                 json!({ "n2SmInfo": { "contentId": "n2" }, "n2SmInfoType": "PDU_RES_SETUP_RSP" }),
-                vec![Part::new("n2", NGAP, setup_response_transfer())],
+                vec![Part::new("n2", NGAP, setup_response_transfer(failed))],
             )
             .await;
         assert_eq!(status, StatusCode::OK);
@@ -263,7 +275,17 @@ impl Visited {
     }
 }
 
-fn setup_response_transfer() -> Vec<u8> {
+/// A `UserLocation` in NR tracking area `tac`.
+fn ue_location(tac: &str) -> Value {
+    json!({ "nrLocation": {
+        "tai": { "plmnId": { "mcc": "001", "mnc": "01" }, "tac": tac },
+        "ncgi": { "plmnId": { "mcc": "001", "mnc": "01" }, "nrCellId": "000000010" },
+    } })
+}
+
+/// The gNB's PDU Session Resource Setup Response Transfer: its tunnel, and
+/// the QoS flows `failed` it could not set up.
+fn setup_response_transfer(failed: &[u8]) -> Vec<u8> {
     let transfer = PDUSessionResourceSetupResponseTransfer {
         dl_qos_flow_per_tnl_information: QosFlowPerTNLInformation {
             up_transport_layer_information: UPTransportLayerInformation::GTPTunnel(GTPTunnel {
@@ -280,7 +302,18 @@ fn setup_response_transfer() -> Vec<u8> {
         },
         additional_dl_qos_flow_per_tnl_information: None,
         security_result: None,
-        qos_flow_failed_to_setup_list: None,
+        qos_flow_failed_to_setup_list: (!failed.is_empty()).then(|| {
+            QosFlowListWithCause(
+                failed
+                    .iter()
+                    .map(|q| QosFlowWithCauseItem {
+                        qos_flow_identifier: QosFlowIdentifier(*q),
+                        cause: Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::UNSPECIFIED)),
+                        ie_extensions: None,
+                    })
+                    .collect(),
+            )
+        }),
         ie_extensions: None,
     };
     encode_value(&transfer).unwrap()
@@ -387,6 +420,8 @@ async fn ue_requests_relayed_to_the_h_smf() {
     assert_eq!(command.unwrap().body, GsmBody::ModificationCommand);
     let (_, modify, _) = v.h_smf.lock().unwrap()[1].clone();
     assert_eq!(modify["requestIndication"], "UE_REQ_PDU_SES_MOD");
+    // Where the UE is, as the AMF last said.
+    assert_eq!(modify["ueLocation"], ue_location("000001"));
 
     let (status, command) = v
         .ue_sends(&location, GsmMessage::new(5, 4, GsmBody::ReleaseRequest))
@@ -506,6 +541,127 @@ async fn h_smf_status_notification_releases() {
     assert_eq!(v.smf().session_count(), 0);
     until("the V-UPF session deleted", || {
         v.upf().received(m::SESSION_DELETION_REQUEST).len() == 1
+    })
+    .await;
+}
+
+/// Flows the gNB could not set up: the H-SMF hears, and the visited
+/// session no longer has them.
+#[tokio::test]
+async fn failed_flows_told_to_the_h_smf() {
+    let v = start().await;
+    v.active_failing(&[2]).await;
+    until("the H-SMF told", || v.h_smf.lock().unwrap().len() == 2).await;
+    let (path, modify, _) = v.h_smf.lock().unwrap()[1].clone();
+    assert_eq!(path, "/nsmf-pdusession/v1/pdu-sessions/1/modify");
+    assert_eq!(modify["requestIndication"], "NW_REQ_PDU_SES_MOD");
+    assert_eq!(modify["qosFlowsRelNotifyList"], json!([{ "qfi": 2 }]));
+    assert_eq!(modify["ueLocation"], ue_location("000001"));
+    assert_eq!(v.smf().session_count(), 1);
+}
+
+/// The PATH_SWITCH_REQ transfer: the target gNB's tunnel, flow 1 accepted.
+fn path_switch_transfer(gnb: Ipv4Addr, teid: u32) -> Vec<u8> {
+    let transfer = PathSwitchRequestTransfer {
+        dl_ngu_up_tnl_information: UPTransportLayerInformation::GTPTunnel(GTPTunnel {
+            transport_layer_address: TransportLayerAddress(BitVec::from_slice(&gnb.octets())),
+            gtp_teid: GTP_TEID(teid.to_be_bytes().to_vec()),
+            ie_extensions: None,
+        }),
+        dl_ngu_tnl_information_reused: None,
+        user_plane_security_information: None,
+        qos_flow_accepted_list: QosFlowAcceptedList(vec![QosFlowAcceptedItem {
+            qos_flow_identifier: QosFlowIdentifier(1),
+            ie_extensions: None,
+        }]),
+        ie_extensions: None,
+    };
+    encode_value(&transfer).unwrap()
+}
+
+/// A path switch to a tracking area the V-UPF does not serve: a new V-UPF
+/// there, its uplink to the H-UPF and downlink to the target; the H-SMF
+/// moves its downlink to the new V-UPF's N9 (PDU_SES_MOB); the old V-UPF
+/// goes a little later.
+#[tokio::test]
+async fn v_upf_changes_on_path_switch() {
+    let near = FakeUpf::start().await;
+    let a2 = near.addr;
+    let v = start_with(move |c| {
+        c.upfs[0].tacs = vec!["000001".into()];
+        c.upfs.push(corus_smf::config::UpfConfig {
+            n4: a2,
+            tacs: vec!["000002".into()],
+            ..Default::default()
+        });
+    })
+    .await;
+    let location = v.active().await;
+    assert!(near.received(m::SESSION_ESTABLISHMENT_REQUEST).is_empty());
+
+    let target = Ipv4Addr::new(10, 0, 0, 10);
+    let (status, _) = v
+        .update(
+            &location,
+            json!({
+                "n2SmInfo": { "contentId": "n2" },
+                "n2SmInfoType": "PATH_SWITCH_REQ",
+                "ueLocation": ue_location("000002"),
+            }),
+            vec![Part::new("n2", NGAP, path_switch_transfer(target, 0x88))],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The new V-UPF: uplink to the H-UPF from the start, downlink to the
+    // target.
+    let established = near.received(m::SESSION_ESTABLISHMENT_REQUEST);
+    assert_eq!(established.len(), 1);
+    let uplink = established[0]
+        .all(t::CREATE_FAR)
+        .find(|f| f.child(t::FAR_ID) == Some(&corus_pfcp::ies::far_id(1)))
+        .and_then(|f| {
+            f.child(t::FORWARDING_PARAMETERS)?
+                .child(t::OUTER_HEADER_CREATION)
+                .cloned()
+        })
+        .map(|o| OuterHeaderCreation::from_ie(&o).unwrap());
+    assert_eq!(uplink, Some(OuterHeaderCreation::v4(H_UPF_TEID, H_UPF)));
+    assert_eq!(far_tunnel(&near, 2), Some(OuterHeaderCreation::v4(0x88, target)));
+
+    // The H-SMF: the new V-UPF's N9 tunnel, and where the UE is.
+    let n9 = {
+        let response = &near.responses(m::SESSION_ESTABLISHMENT_RESPONSE)[0];
+        let created = response
+            .all(t::CREATED_PDR)
+            .find(|c| c.child(t::PDR_ID) == Some(&corus_pfcp::ies::pdr_id(2)))
+            .unwrap();
+        match corus_pfcp::ies::FTeid::from_ie(created.child(t::F_TEID).unwrap()).unwrap() {
+            corus_pfcp::ies::FTeid::Assigned { teid, .. } => teid,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (path, modify, _) = v.h_smf.lock().unwrap()[1].clone();
+    assert_eq!(path, "/nsmf-pdusession/v1/pdu-sessions/1/modify");
+    assert_eq!(modify["requestIndication"], "PDU_SES_MOB");
+    assert_eq!(modify["vcnTunnelInfo"]["gtpTeid"], format!("{n9:08X}"));
+    assert_eq!(modify["ueLocation"], ue_location("000002"));
+
+    // The old V-UPF goes; the session stays, on the new one.
+    until("the old V-UPF session deleted", || {
+        v.upf().received(m::SESSION_DELETION_REQUEST).len() == 1
+    })
+    .await;
+    assert_eq!(v.smf().session_count(), 1);
+
+    // Released by the AMF: on the new V-UPF.
+    SbiClient::new()
+        .unwrap()
+        .post::<_, Value>(&format!("{location}/release"), &json!({}))
+        .await
+        .unwrap();
+    until("the new V-UPF session deleted", || {
+        near.received(m::SESSION_DELETION_REQUEST).len() == 1
     })
     .await;
 }

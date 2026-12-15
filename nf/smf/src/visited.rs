@@ -254,6 +254,7 @@ pub(crate) async fn create(
             h_upf,
             n9: edge.n9,
             flows,
+            ue_location: serde_json::to_value(&data.ue_location).ok().filter(|l| !l.is_null()),
         }),
         ..Default::default()
     };
@@ -408,15 +409,7 @@ pub(crate) async fn from_ue(
         "requestIndication": if release { "UE_REQ_PDU_SES_REL" } else { "UE_REQ_PDU_SES_MOD" },
         "n1SmInfoFromUe": { "contentId": "n1SmInfoFromUe" },
     });
-    let answer = smf
-        .client
-        .send_multipart::<_, Value>(
-            Method::POST,
-            &format!("{}/modify", v.h_smf_uri),
-            &body,
-            &[Part::new("n1SmInfoFromUe", NAS, n1)],
-        )
-        .await;
+    let answer = smf.to_h_smf(v, body, &[Part::new("n1SmInfoFromUe", NAS, n1)]).await;
     let complete = matches!(message.body, GsmBody::ReleaseComplete);
     let answer = match answer {
         Ok(answer) => answer,
@@ -585,6 +578,89 @@ fn answer_to_h_smf(answer: Option<Vec<u8>>) -> Response {
 }
 
 impl Smf {
+    /// `HsmfUpdateData` to the H-SMF's `/modify`, with where the UE was
+    /// last reported (`ueLocation`).
+    async fn to_h_smf(
+        &self,
+        v: &Visited,
+        mut body: Value,
+        parts: &[Part],
+    ) -> Result<corus_sbi::client::SbiResponse<Multipart<Value>>, ClientError> {
+        if let Some(location) = &v.ue_location {
+            body["ueLocation"] = location.clone();
+        }
+        self.client
+            .send_multipart::<_, Value>(Method::POST, &format!("{}/modify", v.h_smf_uri), &body, parts)
+            .await
+    }
+
+    /// Move a visited session to a new V-UPF (ADR 0019), whose downlink to
+    /// the gNB at `gnb` is already set and whose uplink goes to the H-UPF:
+    /// the H-SMF moves the H-UPF's downlink to its N9 tunnel (`PDU_SES_MOB`
+    /// with `vcnTunnelInfo`), and it is the session's V-UPF. The old one
+    /// stays for the caller to delete a little later, as the source may
+    /// still be sending through it. If the H-SMF does not take it, the new
+    /// V-UPF goes and the old one stays.
+    pub(crate) async fn change_v_upf(
+        &self,
+        reference: &str,
+        context: &SmContext,
+        gnb: session::Tunnel,
+        edge: session::Edge,
+    ) -> Result<(), SbiError> {
+        let (supi, psi) = (&context.supi, context.pdu_session_id);
+        let Some(v) = &context.visited else {
+            return Err(SbiError::new(Cause::SystemFailure, "not a visited session"));
+        };
+        let body = json!({
+            "requestIndication": "PDU_SES_MOB",
+            "vcnTunnelInfo": tunnel_json(edge.n9),
+        });
+        if let Err(e) = self.to_h_smf(v, body, &[]).await {
+            tracing::warn!(%supi, psi, error = %e, "the H-SMF did not take the new V-UPF; the V-UPF stays");
+            self.delete_edge(&edge).await;
+            self.with_context(reference, |c| c.handover_access = None);
+            return Err(SbiError::new(
+                Cause::SystemFailure,
+                "the H-SMF did not take the new V-UPF",
+            ));
+        }
+        self.with_context(reference, |c| {
+            c.upf = edge.upf;
+            c.upf_seid = edge.upf_seid;
+            c.local_seid = edge.local_seid;
+            c.upf_n3 = edge.n3;
+            c.gnb_n3 = Some(gnb);
+            c.handover_target = None;
+            c.handover_access = None;
+            if let Some(v) = &mut c.visited {
+                v.n9 = edge.n9;
+            }
+        });
+        tracing::info!(%supi, psi, v_upf = edge.upf, n3 = %edge.n3, n9 = %edge.n9, "the session moved to another V-UPF");
+        Ok(())
+    }
+
+    /// QoS flows of a visited session the access network did not set up,
+    /// or released: no longer set up here, and the H-SMF is told
+    /// (`qosFlowsRelNotifyList`), which removes them and tells the UE.
+    pub(crate) async fn flows_failed_at_h_smf(&self, reference: &str, context: &SmContext, qfis: &[u8]) {
+        let Some(v) = &context.visited else { return };
+        tracing::warn!(supi = %context.supi, psi = context.pdu_session_id, ?qfis, "QoS flows failed at the access network; the H-SMF is told");
+        self.with_context(reference, |c| {
+            if let Some(v) = &mut c.visited {
+                v.flows.retain(|f| !qfis.contains(&f.qfi));
+            }
+        });
+        let body = json!({
+            "requestIndication": "NW_REQ_PDU_SES_MOD",
+            "qosFlowsRelNotifyList": qfis.iter().map(|q| json!({ "qfi": q })).collect::<Vec<_>>(),
+        });
+        if let Err(e) = self.to_h_smf(v, body, &[]).await {
+            tracing::warn!(supi = %context.supi, error = %e, "the H-SMF was not told of the failed QoS flows");
+        }
+    }
+
     /// Release a visited session at its H-SMF (`/release`), if it is one.
     pub(crate) async fn release_at_h_smf(&self, context: &SmContext) {
         let Some(v) = &context.visited else { return };

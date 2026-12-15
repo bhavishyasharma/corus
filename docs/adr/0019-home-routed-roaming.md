@@ -294,6 +294,33 @@ Each lands with its tests and passes CI before the next:
 - The rest of the mobility gaps from step 3 are F7b in the compliance
   list.
 
+## F7b as built
+
+- **A V-UPF change.**
+  - At an Xn handover (path switch) or an N2 handover, a visited
+    session whose V-UPF does not serve the new tracking area gets a new
+    one that does. Its uplink goes to the H-UPF from the start.
+  - Once the target's tunnel is set there, the V-SMF sends `PDU_SES_MOB`
+    with the new `vcnTunnelInfo` to the H-SMF's `/modify`. The H-SMF
+    moves the H-UPF's downlink, with an End Marker down the old path.
+  - The new V-UPF then becomes the session's. The old one is deleted
+    after the same hold as an old intermediate UPF.
+  - If the H-SMF does not answer, the new V-UPF goes and the session
+    stays where it was.
+- **Failed flows.** Flows the access network could not set up, or
+  released, are dropped from the visited session and sent to the H-SMF in
+  `qosFlowsRelNotifyList` (`NW_REQ_PDU_SES_MOD`). The H-SMF handles them
+  as its own failed flows, so the UE hears through its `/modify`. A
+  failed default flow releases the session, at both SMFs.
+- **`ueLocation`.** The V-SMF keeps the latest `ueLocation` the AMF gave.
+  Every `HsmfUpdateData` carries it. The H-SMF keeps the tracking area
+  from it.
+- `nf/amf/tests/visited.rs` covers the V-UPF change at a path switch and
+  the failed flows against a fake H-SMF. `nf/amf/tests/roaming.rs` covers
+  an Xn handover to another V-UPF through the AMF and both corus SMFs.
+  The N2 handover goes through the same change but has no test of its
+  own yet.
+
 ## Not done
 
 - **The SEPP and N32:** the SMFs talk directly, or through the SCP.

@@ -433,7 +433,8 @@ impl Core {
     /// Also an SMF, with the AMF treating its own subscribers' sessions as
     /// home-routed (ADR 0019), with the H-SMF at `h_smf_api`: that SMF is
     /// then the V-SMF.
-    pub async fn start_with_home_smf(h_smf_api: String) -> Self {
+    /// The SMF's configuration is changed by `tweak_smf`, if given.
+    pub async fn start_with_home_smf(h_smf_api: String, tweak_smf: Option<SmfTweak>) -> Self {
         let amf: AmfTweak = Box::new(move |c: &mut Config| {
             c.smf.home.push(corus_amf::config::HomeSmfConfig {
                 mcc: "001".into(),
@@ -452,7 +453,7 @@ impl Core {
             None,
             None,
             false,
-            None,
+            tweak_smf,
             Some(amf),
         )
         .await

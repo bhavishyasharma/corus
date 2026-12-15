@@ -162,6 +162,10 @@ async fn modify(
             plmn: value("servingNetwork"),
         },
     );
+    // Where the UE is, as the V-SMF last heard.
+    if let Some(tac) = data["ueLocation"]["nrLocation"]["tai"]["tac"].as_str() {
+        smf.with_context(&reference, |c| c.tac = Some(tac.to_string()));
+    }
     // QoS flows the access network released.
     let released: Vec<u8> = data["qosFlowsRelNotifyList"]
         .as_array()

@@ -247,6 +247,16 @@ impl Smf {
         self.contexts.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// The tracking areas the SMF last heard its sessions' UEs are in.
+    pub fn session_tacs(&self) -> Vec<Option<String>> {
+        self.contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|c| c.tac.clone())
+            .collect()
+    }
+
     /// The number of sessions whose LADN area the SMF watches at the AMF.
     pub fn ladn_watch_count(&self) -> usize {
         self.contexts

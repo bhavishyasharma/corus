@@ -998,6 +998,18 @@ async fn update(
     if smf.access_changed(&reference, access) {
         context = smf.context(&reference)?;
     }
+    // A visited session: the H-SMF hears where the UE is at its next
+    // update (ADR 0019).
+    if context.visited.is_some()
+        && let Some(location) = value(data.ue_location.as_ref().and_then(|l| serde_json::to_value(l).ok()))
+    {
+        smf.with_context(&reference, |c| {
+            if let Some(v) = &mut c.visited {
+                v.ue_location = Some(location);
+            }
+        });
+        context = smf.context(&reference)?;
+    }
     let part = |r: Option<&corus_sbi_models::RefToBinaryData>| {
         r.and_then(|r| parts.iter().find(|p| p.content_id == r.content_id))
     };
@@ -1585,7 +1597,7 @@ impl Smf {
             return Err(failed(e));
         }
         self.change_access(reference, context, gnb, new_edge).await?;
-        if let Some(old) = context.edge {
+        if let Some(old) = context.edge.or_else(|| new_edge.and(context.v_upf())) {
             let (smf, reference) = (self.clone(), reference.to_string());
             tokio::spawn(async move {
                 tokio::time::sleep(FORWARDING_HOLD).await;
@@ -1603,10 +1615,23 @@ impl Smf {
     /// cannot be set up.
     async fn prepare_access(&self, context: &SmContext, tac: Option<&str>) -> Option<session::Access> {
         let (supi, psi) = (&context.supi, context.pdu_session_id);
-        // A visited session keeps its V-UPF (ADR 0019): changing it is not
-        // done yet.
-        if context.visited.is_some() {
-            return None;
+        // A visited session's V-UPF is its only UPF here (ADR 0019): a new
+        // one, its uplink already to the H-UPF, if the current one does not
+        // serve the area.
+        if let Some(v) = &context.visited {
+            let tac = tac?;
+            if self.upfs[context.upf].serves_access(&context.s_nssai, Some(tac)) {
+                return None;
+            }
+            let upf = crate::upf::select_access(&self.upfs, &context.s_nssai, Some(tac), |i| self.sessions_on(i))
+                .filter(|u| *u != context.upf)?;
+            return match session::establish_edge_to(self.n4(upf), upf, self.next_seid(), Some(v.h_upf)).await {
+                Ok(edge) => Some(session::Access::Edge(edge)),
+                Err(e) => {
+                    tracing::warn!(%supi, psi, error = %e, "no new V-UPF; the V-UPF stays");
+                    None
+                }
+            };
         }
         match tac.and_then(|tac| self.access_change(context, tac))? {
             None => Some(session::Access::Anchor),
@@ -1634,6 +1659,11 @@ impl Smf {
     ) -> Result<(), SbiError> {
         let (supi, psi) = (&context.supi, context.pdu_session_id);
         self.set_extra_tunnels(reference, Vec::new()).await;
+        if context.visited.is_some()
+            && let Some(edge) = new_edge
+        {
+            return self.change_v_upf(reference, context, gnb, edge).await;
+        }
         let downlink = new_edge.map_or(gnb, |e| e.n9);
         if let Err(e) = session::switch_downlink(self.n4(context.upf), context.upf_seid, downlink, false).await {
             tracing::warn!(%supi, error = %e, "PFCP session modification failed");
@@ -2431,10 +2461,9 @@ impl Smf {
     pub(crate) async fn flows_failed(self: Arc<Self>, reference: String, qfis: Vec<u8>) {
         let Ok(c) = self.context(&reference) else { return };
         let (supi, psi) = (&c.supi, c.pdu_session_id);
-        // A visited session's flows are the H-SMF's; it is not told yet
-        // (ADR 0019).
-        if c.visited.is_some() {
-            tracing::warn!(%supi, psi, ?qfis, "QoS flows of a visited session failed at the access network");
+        // A visited session's flows are the H-SMF's: it hears (ADR 0019).
+        if c.visited.is_some() && !qfis.contains(&gsm::DEFAULT_QFI) {
+            self.flows_failed_at_h_smf(&reference, &c, &qfis).await;
             return;
         }
         if qfis.contains(&gsm::DEFAULT_QFI) {
@@ -2761,7 +2790,12 @@ impl Smf {
                 // The source may still be forwarding, or sending uplink: the
                 // relay, and an intermediate UPF no longer used, go a little
                 // later (TS 23.502 §4.9.1.3.3).
-                let old_edge = context.edge.filter(|_| context.handover_access.is_some());
+                let old_edge = match context.handover_access {
+                    // A new V-UPF: the old one goes (ADR 0019).
+                    Some(session::Access::Edge(_)) if context.visited.is_some() => context.v_upf(),
+                    Some(_) => context.edge,
+                    None => None,
+                };
                 if context.indirect_forwarding.is_some() || old_edge.is_some() {
                     let smf = self.clone();
                     let (reference, (upf, seid)) = (reference.to_string(), context.access());
@@ -2914,7 +2948,7 @@ impl Smf {
     /// Delete an intermediate UPF's PFCP session (ADR 0016).
     /// Delete an intermediate UPF's PFCP session (ADR 0016): what it
     /// measured last, the total and the charging URRs'.
-    async fn delete_edge(
+    pub(crate) async fn delete_edge(
         &self,
         edge: &session::Edge,
     ) -> (Option<corus_pfcp::ies::VolumeMeasurement>, Vec<session::UrrUsage>) {
