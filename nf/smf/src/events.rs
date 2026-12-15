@@ -45,6 +45,10 @@
 //!   notification. The change waits for the AF's `AckOfNotify` (up to
 //!   `up-path-ack-wait`); answered other than `SUCCESS`, the path stays
 //!   and the PCF hears the rules are not routed (`DNAI_STEERING_ERROR`).
+//! - `QOS_FLOW_CHANGE`: a PCC rule's traffic goes on another QoS flow (a
+//!   new rule's off the default one, a removed rule's back to it), with
+//!   the new `qfi`, the rule's `appId` and its IP `flowDescs`;
+//!   `appIds` and `flowDescs` narrow a subscription.
 //! - `TRAFF_ROUTE_REQ_OUTCOME`: whether the traffic routing of the
 //!   session's PCC rules (`routeToLocs`) was installed: the IP flows
 //!   routed (`succTrafficFlows`) and those not (`failedTrafficFlows`),
@@ -100,7 +104,9 @@ const UP_STATUS: &str = "UP_STATUS_INFO";
 const UPF_INFO: &str = "UPF_INFO";
 const QOS_MON: &str = "QOS_MON";
 const ROUTE_OUTCOME: &str = "TRAFF_ROUTE_REQ_OUTCOME";
+const QOS_FLOW_CHANGE: &str = "QOS_FLOW_CHANGE";
 const SUPPORTED: &[&str] = &[
+    QOS_FLOW_CHANGE,
     ROUTE_OUTCOME,
     QOS_MON,
     UP_PATH,
@@ -150,6 +156,9 @@ pub(crate) enum Happened {
     /// Traffic routing was installed, or could not be: the session's
     /// [`Session::with_route_outcome`].
     RouteOutcome,
+    /// A PCC rule's traffic went to another QoS flow: the session's
+    /// `flow_change`.
+    QosFlowChange,
     /// The access network failed the session: the session's
     /// [`Session::with_comm_failure`].
     CommFailure,
@@ -188,6 +197,7 @@ impl Happened {
             Happened::UpfInfo => UPF_INFO,
             Happened::QosMon => QOS_MON,
             Happened::RouteOutcome => ROUTE_OUTCOME,
+            Happened::QosFlowChange => QOS_FLOW_CHANGE,
         }
     }
 }
@@ -235,6 +245,10 @@ pub(crate) struct Session {
     qos_measurement: Option<(u8, serde_json::Map<String, Value>)>,
     /// A `TraffRouteReqOutcome`.
     route_outcome: Option<Value>,
+    /// Its PCC rules' traffic and their QoS flows.
+    traffic: Vec<crate::qos::Traffic>,
+    /// Traffic that went to another QoS flow.
+    flow_change: Option<crate::qos::Traffic>,
 }
 
 impl Session {
@@ -260,11 +274,6 @@ impl Session {
     pub fn with_route_outcome(mut self, outcome: Value) -> Self {
         self.route_outcome = Some(outcome);
         self
-    }
-
-    /// The QFIs of the session's QoS flows, the default one first.
-    pub fn qfis(&self) -> &[u8] {
-        &self.qfis
     }
 }
 
@@ -297,6 +306,8 @@ impl From<&SmContext> for Session {
             upf: c.upf,
             qos_measurement: None,
             route_outcome: None,
+            traffic: c.qos.traffic(),
+            flow_change: None,
         }
     }
 }
@@ -316,6 +327,10 @@ struct Subscription {
     ddd_stati: Option<Vec<String>>,
     /// The traffic descriptors `DDDS` reports, if not all.
     ddd_descriptors: Vec<Value>,
+    /// The applications and IP flows (as the SMF writes them)
+    /// `QOS_FLOW_CHANGE` reports, if not all.
+    app_ids: Vec<String>,
+    flow_descs: Vec<String>,
     /// Whether `UP_PATH_CH` is reported before the change (early) and
     /// after it (late).
     up_path: (bool, bool),
@@ -355,6 +370,7 @@ impl Subscription {
         let mut ddd_stati = None;
         let mut ddd_descriptors = Vec::new();
         let mut up_path = (false, true);
+        let (mut app_ids, mut flow_descs) = (Vec::new(), Vec::new());
         for (i, s) in subs.iter().enumerate() {
             let event = s["event"].as_str().unwrap_or_default();
             if !SUPPORTED.contains(&event) {
@@ -372,6 +388,21 @@ impl Subscription {
                 && let Some(descriptors) = s["dddTraDescriptors"].as_array()
             {
                 ddd_descriptors.extend(descriptors.iter().cloned());
+            }
+            if event == QOS_FLOW_CHANGE {
+                let texts = |k: &str| -> Vec<String> {
+                    s[k].as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                };
+                app_ids.extend(texts("appIds"));
+                // Written as the SMF writes its own, so that they compare.
+                flow_descs.extend(texts("flowDescs").into_iter().map(|d| {
+                    d.parse::<corus_types::flow::FlowDescription>()
+                        .map_or(d, |f| f.to_string())
+                }));
             }
             if event == UP_PATH {
                 up_path = match s["dnaiChgType"].as_str() {
@@ -407,6 +438,8 @@ impl Subscription {
             events,
             ddd_stati,
             ddd_descriptors,
+            app_ids,
+            flow_descs,
             up_path,
             notif_uri: text("notifUri").unwrap_or_default(),
             notif_id: text("notifId").unwrap_or_default(),
@@ -447,6 +480,12 @@ impl Subscription {
         let status = match happened {
             Happened::UpPathEarly => return self.up_path.0,
             Happened::UpPath => return self.up_path.1,
+            Happened::QosFlowChange => {
+                let Some(t) = &session.flow_change else { return false };
+                return (self.app_ids.is_empty() && self.flow_descs.is_empty())
+                    || t.app_id.as_ref().is_some_and(|a| self.app_ids.contains(a))
+                    || t.flows.iter().any(|f| self.flow_descs.contains(f));
+            }
             Happened::Delivery(status) => status,
             _ => return true,
         };
@@ -525,9 +564,12 @@ impl Events {
         self.happened(session, &happened);
     }
 
-    /// The session's QoS flows went from `old` to the session's: the QFIs
-    /// set up and those gone.
-    pub fn flows_changed(&self, session: &Session, old: &[u8]) {
+    /// The session's QoS flows went from `before`'s to the session's: the
+    /// QFIs set up and those gone; and the PCC rules' traffic that went to
+    /// another QoS flow (a new rule's from the default one, a removed
+    /// rule's back to it).
+    pub fn flows_changed(&self, session: &Session, before: &Session) {
+        let old = &before.qfis;
         let happened: Vec<Happened> = session
             .qfis
             .iter()
@@ -541,6 +583,33 @@ impl Events {
             .collect();
         if !happened.is_empty() {
             self.happened(session, &happened);
+        }
+        let qfi_of = |traffic: &[crate::qos::Traffic], rule: &str| {
+            traffic
+                .iter()
+                .find(|t| t.rule == rule)
+                .map_or(crate::gsm::DEFAULT_QFI, |t| t.qfi)
+        };
+        let moved = session
+            .traffic
+            .iter()
+            .filter(|t| qfi_of(&before.traffic, &t.rule) != t.qfi)
+            .cloned()
+            .chain(
+                before
+                    .traffic
+                    .iter()
+                    .filter(|t| !session.traffic.iter().any(|n| n.rule == t.rule))
+                    .filter(|t| t.qfi != crate::gsm::DEFAULT_QFI)
+                    .map(|t| crate::qos::Traffic {
+                        qfi: crate::gsm::DEFAULT_QFI,
+                        ..t.clone()
+                    }),
+            );
+        for change in moved {
+            let mut s = session.clone();
+            s.flow_change = Some(change);
+            self.happened(&s, &[Happened::QosFlowChange]);
         }
     }
 
@@ -658,6 +727,16 @@ fn report(happened: Happened, session: &Session, upfs: &[Value]) -> Option<Value
         }
         Happened::UpfInfo => r["upfInfo"] = upfs.get(session.upf)?.clone(),
         Happened::RouteOutcome => r["traffRouteReqOutcome"] = session.route_outcome.clone()?,
+        Happened::QosFlowChange => {
+            let t = session.flow_change.as_ref()?;
+            r["qfi"] = json!(t.qfi);
+            if let Some(a) = &t.app_id {
+                r["appId"] = json!(a);
+            }
+            if !t.flows.is_empty() {
+                r["flowDescs"] = json!(t.flows);
+            }
+        }
         Happened::QosMon => {
             let (qfi, measured) = session.qos_measurement.as_ref()?;
             r["qfi"] = json!(qfi);

@@ -3978,7 +3978,7 @@ impl Smf {
     fn flows_changed(&self, reference: &str, before: &SmContext) {
         let Ok(now) = self.context(reference) else { return };
         let old = crate::events::Session::from(before);
-        self.events.flows_changed(&(&now).into(), old.qfis());
+        self.events.flows_changed(&(&now).into(), &old);
     }
 
     /// QoS monitoring reports from the UPF (ADR 0008). Each QoS monitoring

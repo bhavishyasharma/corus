@@ -410,8 +410,15 @@ Items that need the UPF too name the item in
     since last reported. Ethernet flows (`succEthTrafficFlows`,
     `failedEthTrafficFlows`) are not reported: Ethernet rules are not
     routed to DNAIs.
+  - [x] QOS_FLOW_CHANGE. When a PCC rule's traffic goes on another
+    QoS flow (a rule added moves it off the default flow, a rule
+    removed moves it back, a rule rebound to other QoS data moves it),
+    subscribers hear the new `qfi` with the rule's `appId` and IP
+    `flowDescs`. A subscription's `appIds` or `flowDescs` narrow it to
+    that traffic; flow descriptions compare as the SMF writes them.
+    Ethernet flows (`ethFlowDescs`) are not reported.
 
-  Open: QOS_FLOW_CHANGE;
+  Open:
   DISPERSION (`transacInfos`, `dataVolInfoData`); SIM_CONN_FAIL (SSC
   mode 3, ADR 0018); SMCC_EXP (needs SM congestion control);
   SIGNALLING_INFO.

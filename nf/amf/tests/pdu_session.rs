@@ -6126,3 +6126,70 @@ async fn traffic_routing_outcome() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(af.try_recv().is_err(), "told once");
 }
+
+/// QOS_FLOW_CHANGE: a PCC rule the PCF adds moves its traffic from the
+/// default QoS flow to its own; removed, its traffic goes back. Reported
+/// with the new `qfi`, the rule's `appId` and `flowDescs`, to the
+/// subscriptions naming its flows or its application, and to no other.
+#[tokio::test]
+async fn qos_flow_change_reported() {
+    use serde_json::json;
+    let pcf = FakePcf::start(plain_decision()).await;
+    let core = Core::start_with_fake_pcf(&pcf).await;
+    let upf = core.upf.as_ref().unwrap();
+    let (by_flow, mut flow_notifications) = notification_sink().await;
+    let (by_other_app, mut other_notifications) = notification_sink().await;
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let subscriptions = format!(
+        "{}/nsmf-event-exposure/v1/subscriptions",
+        core.smf_api.as_ref().unwrap()
+    );
+    for (uri, sub) in [
+        (
+            &by_flow,
+            json!({ "event": "QOS_FLOW_CHANGE", "flowDescs": ["permit out 17 from 10.201.0.2 5000 to assigned"] }),
+        ),
+        (
+            &by_other_app,
+            json!({ "event": "QOS_FLOW_CHANGE", "appIds": ["video"] }),
+        ),
+    ] {
+        client
+            .post::<_, serde_json::Value>(
+                &subscriptions,
+                &json!({ "anyUeInd": true, "notifId": "flows", "notifUri": uri, "eventSubs": [sub] }),
+            )
+            .await
+            .unwrap();
+    }
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+
+    let mut decision = voice_decision();
+    decision["pccRules"]["voice"]["appId"] = json!("voice-app");
+    let (status, _) = pcf.update_notify(decision).await;
+    assert_eq!(status, 204);
+    let n = next_notification(&mut flow_notifications).await;
+    let report = &n["eventNotifs"][0];
+    assert_eq!(report["event"], "QOS_FLOW_CHANGE");
+    assert_eq!(
+        (report["qfi"].as_u64(), &report["appId"]),
+        (Some(2), &json!("voice-app"))
+    );
+    assert_eq!(
+        report["flowDescs"],
+        json!(["permit out 17 from 10.201.0.2 5000 to assigned"])
+    );
+
+    let (status, _) = pcf
+        .update_notify(json!({ "pccRules": { "voice": null }, "qosDecs": { "qos-voice": null } }))
+        .await;
+    assert_eq!(status, 204);
+    let n = next_notification(&mut flow_notifications).await;
+    assert_eq!(n["eventNotifs"][0]["qfi"], 1, "back on the default flow");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(other_notifications.try_recv().is_err(), "not its application");
+}

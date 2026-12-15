@@ -59,6 +59,9 @@ pub struct PccRule {
     /// Its QoS monitoring data's ID, if it has one (ADR 0008).
     #[serde(default)]
     pub qm: Option<String>,
+    /// The application its traffic is (`appId`), if it says.
+    #[serde(default)]
+    pub app_id: Option<String>,
 }
 
 /// QoS monitoring data (TS 29.512 `QosMonitoringData`, ADR 0008): what the
@@ -138,6 +141,17 @@ impl QosMonitoring {
         }
         r
     }
+}
+
+/// A PCC rule's IP flow descriptions, as TS 29.514 `FlowDescription`s.
+fn ip_flows(rule: &PccRule) -> Vec<String> {
+    rule.filters
+        .iter()
+        .filter_map(|(f, _)| match f {
+            Filter::Ip(d) => Some(d.to_string()),
+            Filter::Ethernet(_) => None,
+        })
+        .collect()
 }
 
 /// QoS monitoring data from a decision, or why it cannot be had.
@@ -491,6 +505,17 @@ struct TrafficControl {
     outcome: Option<(String, String)>,
 }
 
+/// A PCC rule's traffic and the QoS flow it goes on, as QOS_FLOW_CHANGE
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Traffic {
+    pub rule: String,
+    pub qfi: u8,
+    pub app_id: Option<String>,
+    /// Its IP flow descriptions.
+    pub flows: Vec<String>,
+}
+
 /// A PCC rule's traffic routing request (`routeToLocs`), as reported in
 /// TRAFF_ROUTE_REQ_OUTCOME.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -793,6 +818,7 @@ fn pcc_rule(v: &Value, ethernet: bool) -> Result<PccRule, (&'static str, String)
         chg: v["refChgData"][0].as_str().map(str::to_string),
         um: v["refUmData"][0].as_str().map(str::to_string),
         qm: v["refQosMon"][0].as_str().map(str::to_string),
+        app_id: v["appId"].as_str().map(str::to_string),
     })
 }
 
@@ -1230,6 +1256,21 @@ impl SessionQos {
         events
     }
 
+    /// Each PCC rule's traffic and the QoS flow it goes on.
+    pub fn traffic(&self) -> Vec<Traffic> {
+        self.rules
+            .iter()
+            .filter_map(|(id, r)| {
+                Some(Traffic {
+                    rule: id.clone(),
+                    qfi: *self.qfis.get(&r.qos)?,
+                    app_id: r.app_id.clone(),
+                    flows: ip_flows(r),
+                })
+            })
+            .collect()
+    }
+
     /// The PCC rules whose traffic is to be routed to DNAIs (ADR 0016):
     /// their IDs, their IP flow descriptions, and who hears the outcome
     /// (`outcomeEvent`).
@@ -1240,14 +1281,7 @@ impl SessionQos {
                 let tc = self.traffic_control_of(r).filter(|tc| !tc.dnais.is_empty())?;
                 Some(RouteRequest {
                     rule: id.clone(),
-                    flows: r
-                        .filters
-                        .iter()
-                        .filter_map(|(f, _)| match f {
-                            Filter::Ip(d) => Some(d.to_string()),
-                            Filter::Ethernet(_) => None,
-                        })
-                        .collect(),
+                    flows: ip_flows(r),
                     outcome: tc.outcome.clone(),
                 })
             })
