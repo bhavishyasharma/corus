@@ -43,8 +43,8 @@ async fn register_and_deregister() {
     let allowed = Nssai::decode(accept.ies.get(iei::ALLOWED_NSSAI).unwrap()).unwrap();
     assert_eq!(
         allowed.0,
-        vec![SNssai::new(1, Some([0, 0, 1]))],
-        "the requested slice, which is served"
+        vec![SNssai::new(1, None), SNssai::new(1, Some([0, 0, 1]))],
+        "the requested slices, which are served"
     );
     assert!(accept.ies.get(iei::TAI_LIST).is_some() && accept.ies.get(iei::T3512).is_some());
     assert_eq!(core.amf.ue_count(), 1);

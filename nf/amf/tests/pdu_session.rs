@@ -222,7 +222,12 @@ async fn establish_and_release_on_deregistration() {
 
 #[tokio::test]
 async fn unknown_dnn_is_rejected() {
-    let core = Core::start_with_smf().await;
+    // Subscribed, so the AMF looks for an SMF.
+    let core = Core::start_with_profile(corus_udr::provision::Profile {
+        dnns: vec!["internet".into(), "ims".into()],
+        ..default_profile()
+    })
+    .await;
     let mut gnb = core.connect().await;
     assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
     let mut ue = Ue::new(0);
@@ -318,7 +323,8 @@ async fn session_follows_the_subscription() {
     assert_eq!(mbr, (200_000, 200_000));
 }
 
-/// A DNN the SMF serves but the UE is not subscribed to: cause #33.
+/// A DNN the SMF serves but the UE is not subscribed to: the AMF returns
+/// the request with #91 without asking an SMF (TS 24.501 §5.4.5.2.5).
 #[tokio::test]
 async fn unsubscribed_dnn_is_rejected() {
     let core = Core::start_with_profile(corus_udr::provision::Profile {
@@ -337,8 +343,9 @@ async fn unsubscribed_dnn_is_rejected() {
     let GmmBody::DlNasTransport { payload_container, .. } = &back.body else {
         panic!("{back:?}")
     };
-    let reject = GsmMessage::decode(payload_container).unwrap();
-    assert_eq!(reject.body, GsmBody::EstablishmentReject { cause: 33 });
+    assert_eq!(back.ies.get(iei::CAUSE), Some(&[91][..]));
+    let returned = GsmMessage::decode(payload_container).unwrap();
+    assert!(matches!(returned.body, GsmBody::EstablishmentRequest { .. }));
     assert_eq!(core.smf.as_ref().unwrap().session_count(), 0);
     assert!(
         core.upf
@@ -4200,9 +4207,15 @@ async fn emergency_session() {
     let mut ue = Ue::new(0);
     let (amf_id, _) = register(&mut gnb, &mut ue).await;
 
+    // The emergency DNN in an initial request: not subscribed, so the AMF
+    // returns it with #91.
     let mut sos = establishment_request(2);
     sos.ies.set(iei::DNN, b"\x03sos".to_vec()).unwrap();
-    assert_eq!(establishment_answer_to(&mut gnb, &mut ue, amf_id, sos).await, Err(27));
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &sos);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    let back = ue.read(&gnb.downlink().await.nas);
+    assert!(matches!(back.body, GmmBody::DlNasTransport { .. }), "{back:?}");
+    assert_eq!(back.ies.get(iei::CAUSE), Some(&[91][..]));
 
     let mut request = establishment_request(1);
     request.ies.set(iei::REQUEST_TYPE, vec![3]).unwrap();

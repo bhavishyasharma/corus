@@ -19,6 +19,9 @@ pub struct Subscription {
     /// The DNNs of each slice allowed local breakout when roaming
     /// (`lboRoamingAllowed`); the others are home-routed.
     pub lbo_dnns: Vec<(SNssai, String)>,
+    /// The DNNs subscribed in each slice (`*` for any), if the UDM gave
+    /// SMF selection data.
+    pub dnns: Option<Vec<(SNssai, String)>>,
     /// The UE's MSISDN, as a GPSI (`msisdn-…`), if it has one.
     pub msisdn: Option<String>,
     pub restrictions: MobilityRestrictions,
@@ -79,6 +82,19 @@ impl Subscription {
                     .filter_map(move |d| Some((slice, d["dnn"].as_str()?.to_string())))
             })
             .collect();
+        let dnns = smf_selection.map(|s| {
+            s["subscribedSnssaiInfos"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, info)| Some((snssai_key(key)?, info["dnnInfos"].as_array()?)))
+                .flat_map(|(slice, infos)| {
+                    infos
+                        .iter()
+                        .filter_map(move |d| Some((slice, d["dnn"].as_str()?.to_string())))
+                })
+                .collect()
+        });
         let msisdn = am["gpsis"]
             .as_array()
             .into_iter()
@@ -92,6 +108,7 @@ impl Subscription {
             ue_ambr,
             default_dnns,
             lbo_dnns,
+            dnns,
             msisdn,
             restrictions: MobilityRestrictions::from_am(am),
         }
@@ -127,6 +144,27 @@ impl Subscription {
             .map(|(_, d)| d.as_str())
     }
 
+    /// The default S-NSSAI for a session the UE names none for (TS 23.502
+    /// §4.3.2.2.1): a default subscribed S-NSSAI in the Allowed NSSAI, or
+    /// the first allowed one.
+    pub fn default_slice(&self, allowed: &[SNssai]) -> Option<SNssai> {
+        allowed
+            .iter()
+            .find(|s| self.default_slices.contains(s))
+            .or_else(|| allowed.first())
+            .copied()
+    }
+
+    /// Whether `dnn` is subscribed in `slice`, or the slice has the
+    /// wildcard DNN (TS 23.502 §4.3.2.2.1). Without SMF selection data
+    /// every DNN is.
+    pub fn dnn_subscribed(&self, slice: &SNssai, dnn: &str) -> bool {
+        self.dnns.as_ref().is_none_or(|dnns| {
+            dnns.iter()
+                .any(|(s, d)| s == slice && (d == "*" || d.eq_ignore_ascii_case(dnn)))
+        })
+    }
+
     /// Whether `dnn` in `slice` may break out locally when roaming.
     pub fn local_breakout(&self, slice: &SNssai, dnn: &str) -> bool {
         self.lbo_dnns.iter().any(|(s, d)| s == slice && d == dnn)
@@ -156,6 +194,12 @@ mod tests {
         assert_eq!(s.default_dnn(&SNssai::new(1, None)), Some("internet"));
         assert!(s.local_breakout(&SNssai::new(1, None), "ims"));
         assert!(!s.local_breakout(&SNssai::new(1, None), "internet"));
+        assert!(s.dnn_subscribed(&SNssai::new(1, None), "ims"));
+        assert!(!s.dnn_subscribed(&SNssai::new(1, None), "iot"));
+        assert!(!s.dnn_subscribed(&SNssai::new(2, Some([0, 0, 1])), "ims"));
+        assert!(Subscription::from_json(&am, None).dnn_subscribed(&SNssai::new(1, None), "iot"));
+        let any = json!({ "subscribedSnssaiInfos": { "01": { "dnnInfos": [{ "dnn": "*" }] } } });
+        assert!(Subscription::from_json(&am, Some(&any)).dnn_subscribed(&SNssai::new(1, None), "iot"));
 
         let one = SNssai::new(1, None);
         let two = SNssai::new(2, Some([0, 0, 1]));
@@ -173,5 +217,12 @@ mod tests {
         );
         assert_eq!(s.allowed(&[], &served), vec![one]);
         assert!(s.allowed(&[], &[three]).is_empty(), "nothing subscribed is served");
+        assert_eq!(
+            s.default_slice(&[two, one]),
+            Some(one),
+            "the default subscribed one first"
+        );
+        assert_eq!(s.default_slice(&[two]), Some(two));
+        assert_eq!(s.default_slice(&[]), None);
     }
 }

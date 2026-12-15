@@ -267,12 +267,15 @@ log, so the gNB waits for an answer that never comes.
   track which sessions have a user plane there); the new session's setup
   for the same PSI takes their place. (SMF side: SMF C7, which covers the
   same SMF only.)
-- [ ] **S4** S-NSSAI and DNN checks at the AMF (TS 24.501 §5.4.5.2.5, TS
+- [x] **S4** S-NSSAI and DNN checks at the AMF (TS 24.501 §5.4.5.2.5, TS
   23.502 §4.3.2.2.1): with no S-NSSAI from the UE, the subscription's
   default S-NSSAI in the Allowed NSSAI (today the first configured
   slice); an S-NSSAI not in the Allowed NSSAI, or a DNN not subscribed in
   the slice (with no wildcard), is returned to the UE with its 5GMM cause
   (#90 or #91) without asking an SMF.
+  Done: the default S-NSSAI is the first default subscribed one in the
+  Allowed NSSAI; the checks skip emergency requests, and the DNN check
+  applies only when the UDM gave SMF selection data.
 - [ ] **S5** The UE's location to the SMF on change (TS 29.502 §5.2.2.3):
   `ueLocation` (and `ueTimeZone`) in UpdateSMContext for a service
   request and a mobility registration update, not only at creation and

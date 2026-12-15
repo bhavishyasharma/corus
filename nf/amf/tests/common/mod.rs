@@ -1581,7 +1581,7 @@ impl Ue {
             .ies
             .set(
                 iei::REQUESTED_NSSAI,
-                Nssai(vec![SNssai::new(1, Some([0, 0, 1]))]).encode(),
+                Nssai(vec![SNssai::new(1, None), SNssai::new(1, Some([0, 0, 1]))]).encode(),
             )
             .unwrap();
         if self.sms {

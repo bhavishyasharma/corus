@@ -131,12 +131,27 @@ impl Ue {
         let Some(supi) = self.supi.clone() else {
             return self.not_forwarded(payload_container_type::N1_SM, n1).await;
         };
-        let s_nssai = ies
-            .get(iei::S_NSSAI)
-            .and_then(|v| SNssai::decode(v).ok())
-            .unwrap_or_else(|| amf.slices[0]);
         // An emergency session: the SMF uses its emergency DNN.
         let emergency = ies.half(iei::REQUEST_TYPE) == Some(INITIAL_EMERGENCY_REQUEST);
+        let allowed = self.allowed_nssai();
+        let requested = ies.get(iei::S_NSSAI).and_then(|v| SNssai::decode(v).ok());
+        // An S-NSSAI outside the Allowed NSSAI is not forwarded: #90 (TS
+        // 24.501 §5.4.5.2.5).
+        if let Some(s) = &requested
+            && !emergency
+            && !allowed.contains(&SNssai::new(s.sst, s.sd))
+        {
+            tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, s_nssai = ?s, "S-NSSAI not in the Allowed NSSAI");
+            return self.not_forwarded(payload_container_type::N1_SM, n1).await;
+        }
+        // None from the UE: the subscription's default S-NSSAI among the
+        // allowed ones (TS 23.502 §4.3.2.2.1).
+        let s_nssai = requested
+            .or_else(|| match &self.subscription {
+                Some(s) => s.default_slice(&allowed),
+                None => allowed.first().copied(),
+            })
+            .unwrap_or_else(|| amf.slices[0]);
         // The UE's DNN, or the slice's default one (TS 23.502 §4.3.2.2.1).
         let dnn = ies
             .get(iei::DNN)
@@ -151,6 +166,18 @@ impl Ue {
                     .and_then(|s| s.default_dnn(&s_nssai))
                     .map(str::to_string)
             });
+        // A DNN the subscription has not in the slice, and no wildcard:
+        // #91 (TS 24.501 §5.4.5.2.5).
+        if let Some(d) = &dnn
+            && !emergency
+            && let Some(subscription) = &self.subscription
+            && !subscription.dnn_subscribed(&SNssai::new(s_nssai.sst, s_nssai.sd), d)
+        {
+            tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, dnn = %d, "DNN not subscribed in the slice");
+            return self
+                .not_forwarded_for(payload_container_type::N1_SM, n1, gmm_cause::DNN_NOT_SUPPORTED_IN_SLICE)
+                .await;
+        }
         // A new session for an SSC mode 3 one moving to another anchor
         // (TS 23.502 §4.3.5.2): the old session's ID, which the same SMF
         // serves.

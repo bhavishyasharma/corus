@@ -318,6 +318,9 @@ impl Ue {
                 "defaultDnns": s.default_dnns.iter().map(|(n, d)| json!([snssai_json(n), d])).collect::<Vec<_>>(),
                 "lboDnns": s.lbo_dnns.iter().map(|(n, d)| json!([snssai_json(n), d])).collect::<Vec<_>>(),
             });
+            if let Some(dnns) = &s.dnns {
+                amf["subscription"]["dnns"] = dnns.iter().map(|(n, d)| json!([snssai_json(n), d])).collect();
+            }
         }
         if let Some(smsf) = &self.smsf {
             amf["smsf"] = json!(smsf);
@@ -438,6 +441,7 @@ impl Ue {
             ue_ambr: ambr(&c["subUeAmbr"]),
             default_dnns: pairs(&s["defaultDnns"]),
             lbo_dnns: pairs(&s["lboDnns"]),
+            dnns: s.get("dnns").map(pairs),
             msisdn: c["gpsiList"][0].as_str().map(str::to_string),
             restrictions: super::restrictions::MobilityRestrictions::from_ue_context(c),
         });

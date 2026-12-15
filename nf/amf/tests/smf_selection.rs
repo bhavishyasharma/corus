@@ -143,3 +143,58 @@ async fn a_duplicate_session_id_releases_the_old_context_at_its_smf() {
     until("the IMS session at its SMF", || ims_smf.session_count() == 1).await;
     until("the old context released", || internet_smf.session_count() == 0).await;
 }
+
+/// A session in a slice the UE's Allowed NSSAI lacks: the AMF returns it
+/// with #90 (TS 24.501 §5.4.5.2.5) and no SMF hears of it, though one
+/// serves the slice.
+#[tokio::test]
+async fn a_slice_not_allowed_is_returned_without_asking_an_smf() {
+    let (core, ims_smf, _upf, _stops) = with_two_smfs().await;
+    let profile = Profile {
+        slices: vec!["1".into()],
+        dnns: vec!["internet".into(), "ims".into()],
+        ..default_profile()
+    };
+    provision::set_profile(&core.store, SUPI, &profile).await.unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+
+    let ims = establishment_request(1, SNssai::new(1, Some([0, 0, 1])), b"\x03ims");
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ims);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    let back = ue.read(&gnb.downlink().await.nas);
+    let GmmBody::DlNasTransport { payload_container, .. } = &back.body else {
+        panic!("{back:?}")
+    };
+    assert_eq!(back.ies.get(iei::CAUSE), Some(&[90][..]));
+    let returned = GsmMessage::decode(payload_container).unwrap();
+    assert!(matches!(returned.body, GsmBody::EstablishmentRequest { .. }));
+    assert_eq!(ims_smf.session_count(), 0);
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 0);
+}
+
+/// A session with no S-NSSAI: the subscription's default S-NSSAI in the
+/// Allowed NSSAI (TS 23.502 §4.3.2.2.1), not the AMF's first slice.
+#[tokio::test]
+async fn without_an_s_nssai_the_subscribed_default_slice() {
+    let (core, ims_smf, _upf, _stops) = with_two_smfs().await;
+    let profile = Profile {
+        slices: vec!["1:000001".into()],
+        dnns: vec!["ims".into()],
+        ..default_profile()
+    };
+    provision::set_profile(&core.store, SUPI, &profile).await.unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+
+    let mut ims = establishment_request(1, SNssai::new(1, None), b"\x03ims");
+    ims.ies.remove(iei::S_NSSAI);
+    let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ims);
+    gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+    until("the IMS session in 1:000001", || ims_smf.session_count() == 1).await;
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 0);
+}
