@@ -985,6 +985,42 @@ pub fn location_reporting_control(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, repo
     )
 }
 
+/// DOWNLINK UE ASSOCIATED NRPPA TRANSPORT (TS 38.413 §9.2.9.1): an NRPPa
+/// PDU from the LMF that `routing` names, for the UE's gNB.
+pub fn downlink_ue_nrppa(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, routing: Vec<u8>, pdu: Vec<u8>) -> NGAP_PDU {
+    use DownlinkUEAssociatedNRPPaTransportProtocolIEs_EntryValue as V;
+    let ies = ies!(DownlinkUEAssociatedNRPPaTransportProtocolIEs, DownlinkUEAssociatedNRPPaTransportProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_ue_ngap_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
+        (ID_ROUTING_ID, REJECT, Id_RoutingID(RoutingID(routing))),
+        (ID_NRP_PA_PDU, REJECT, Id_NRPPa_PDU(NRPPa_PDU(pdu))),
+    );
+    initiating(
+        ID_DOWNLINK_UE_ASSOCIATED_NRP_PA_TRANSPORT,
+        Criticality::IGNORE,
+        InitiatingMessageValue::Id_DownlinkUEAssociatedNRPPaTransport(DownlinkUEAssociatedNRPPaTransport {
+            protocol_i_es: ies,
+        }),
+    )
+}
+
+/// DOWNLINK NON UE ASSOCIATED NRPPA TRANSPORT (TS 38.413 §9.2.9.3): an
+/// NRPPa PDU for the gNB itself from the LMF that `routing` names.
+pub fn downlink_non_ue_nrppa(routing: Vec<u8>, pdu: Vec<u8>) -> NGAP_PDU {
+    use DownlinkNonUEAssociatedNRPPaTransportProtocolIEs_EntryValue as V;
+    let ies = ies!(DownlinkNonUEAssociatedNRPPaTransportProtocolIEs, DownlinkNonUEAssociatedNRPPaTransportProtocolIEs_Entry, V;
+        (ID_ROUTING_ID, REJECT, Id_RoutingID(RoutingID(routing))),
+        (ID_NRP_PA_PDU, REJECT, Id_NRPPa_PDU(NRPPa_PDU(pdu))),
+    );
+    initiating(
+        ID_DOWNLINK_NON_UE_ASSOCIATED_NRP_PA_TRANSPORT,
+        Criticality::IGNORE,
+        InitiatingMessageValue::Id_DownlinkNonUEAssociatedNRPPaTransport(DownlinkNonUEAssociatedNRPPaTransport {
+            protocol_i_es: ies,
+        }),
+    )
+}
+
 /// UE CONTEXT RELEASE COMMAND (TS 38.413 §9.2.2.5).
 pub fn ue_context_release_command(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, cause: Cause) -> NGAP_PDU {
     use UEContextReleaseCommandProtocolIEs_EntryValue as V;
@@ -1297,7 +1333,19 @@ pub fn read_tac(t: &TAC) -> Option<u32> {
 /// A HANDOVER REQUIRED's target NG-RAN node as an `NgRanTargetId` (TS
 /// 29.518): its Global gNB ID and the TAI it selected, for the SMFs.
 pub fn target_id(t: &TargetRANNodeID) -> Option<serde_json::Value> {
-    let GlobalRANNodeID::GlobalGNB_ID(gnb) = &t.global_ran_node_id else {
+    let plmn = |p: PlmnId| serde_json::json!({ "mcc": p.mcc, "mnc": p.mnc });
+    Some(serde_json::json!({
+        "ranNodeId": ran_node_json(&t.global_ran_node_id)?,
+        "tai": {
+            "plmnId": plmn(read_plmn(&t.selected_tai.plmn_identity)?),
+            "tac": format!("{:06x}", read_tac(&t.selected_tai.tac)?),
+        },
+    }))
+}
+
+/// A Global gNB ID as a `GlobalRanNodeId` (TS 29.571).
+pub fn ran_node_json(id: &GlobalRANNodeID) -> Option<serde_json::Value> {
+    let GlobalRANNodeID::GlobalGNB_ID(gnb) = id else {
         return None;
     };
     let GNB_ID::GNB_ID(bits) = &gnb.gnb_id else {
@@ -1305,16 +1353,10 @@ pub fn target_id(t: &TargetRANNodeID) -> Option<serde_json::Value> {
     };
     let value = bits.0.iter().fold(0u32, |acc, bit| (acc << 1) | u32::from(*bit));
     let width = if bits.0.len() > 24 { 8 } else { 6 };
-    let plmn = |p: PlmnId| serde_json::json!({ "mcc": p.mcc, "mnc": p.mnc });
+    let plmn = read_plmn(&gnb.plmn_identity)?;
     Some(serde_json::json!({
-        "ranNodeId": {
-            "plmnId": plmn(read_plmn(&gnb.plmn_identity)?),
-            "gNbId": { "bitLength": bits.0.len(), "gNBValue": format!("{value:0width$x}") },
-        },
-        "tai": {
-            "plmnId": plmn(read_plmn(&t.selected_tai.plmn_identity)?),
-            "tac": format!("{:06x}", read_tac(&t.selected_tai.tac)?),
-        },
+        "plmnId": { "mcc": plmn.mcc, "mnc": plmn.mnc },
+        "gNbId": { "bitLength": bits.0.len(), "gNBValue": format!("{value:0width$x}") },
     }))
 }
 

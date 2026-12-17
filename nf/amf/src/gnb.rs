@@ -179,6 +179,36 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         route(&amf, &link, id.0, UeEvent::SessionN2(n2)).await;
                     }
                 }
+                // NRPPa for an LMF (TS 38.413 §8.13).
+                InitiatingMessageValue::Id_UplinkUEAssociatedNRPPaTransport(message) => {
+                    use UplinkUEAssociatedNRPPaTransportProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    if let (Some(id), Some(routing), Some(pdu)) = (
+                        find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID),
+                        find_ie!(ies, Ie::Id_RoutingID),
+                        find_ie!(ies, Ie::Id_NRPPa_PDU),
+                    ) {
+                        let event = UeEvent::Nrppa {
+                            routing: routing.0.clone(),
+                            pdu: pdu.0.clone(),
+                        };
+                        route(&amf, &link, id.0, event).await;
+                    }
+                }
+                InitiatingMessageValue::Id_UplinkNonUEAssociatedNRPPaTransport(message) => {
+                    use UplinkNonUEAssociatedNRPPaTransportProtocolIEs_EntryValue as Ie;
+                    let ies = &message.protocol_i_es;
+                    if let (Some(routing), Some(pdu)) =
+                        (find_ie!(ies, Ie::Id_RoutingID), find_ie!(ies, Ie::Id_NRPPa_PDU))
+                    {
+                        tokio::spawn(crate::positioning::nrppa_from_gnb(
+                            amf.clone(),
+                            peer.clone(),
+                            routing.0.clone(),
+                            pdu.0.clone(),
+                        ));
+                    }
+                }
                 // Where the UE is now (TS 38.413 §8.12.2).
                 InitiatingMessageValue::Id_LocationReport(message) => {
                     use LocationReportProtocolIEs_EntryValue as Ie;

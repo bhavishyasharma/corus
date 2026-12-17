@@ -33,9 +33,17 @@ pub struct N1N2 {
     /// The NGAP IE type (such as `PDU_RES_SETUP_REQ`) and its octets.
     pub n2: Option<(String, Vec<u8>)>,
     pub s_nssai: Option<SNssai>,
-    /// For an N1 message for no PDU session (UE policy, SMS): the payload
-    /// container type it goes in.
+    /// For an N1 message for no PDU session (UE policy, SMS, LPP): the
+    /// payload container type it goes in.
     pub container: Option<u8>,
+    /// For LPP: the routing information naming its LMF (TS 24.501
+    /// §9.11.2.1), which the UE's answer carries back.
+    pub lpp_routing: Option<Vec<u8>>,
+    /// An NRPPa PDU for the UE's gNB: the Routing ID naming its LMF, and
+    /// the PDU (TS 38.413 §8.13.1).
+    pub nrppa: Option<(Vec<u8>, Vec<u8>)>,
+    /// The LCS correlation ID of the positioning it is for.
+    pub lcs_correlation: Option<String>,
     /// For a UE in CM-IDLE, drop the N1 message rather than page (the
     /// skip indicator, TS 29.518 §5.2.2.3.1, TS 23.502 §4.3.4.2).
     pub skip_ind: bool,
@@ -77,6 +85,9 @@ impl Ue {
         }
         if kind == payload_container_type::SMS {
             return self.sms_from_ue(payload).await;
+        }
+        if kind == payload_container_type::LPP {
+            return self.lpp_from_ue(&ies, payload).await;
         }
         if kind != payload_container_type::N1_SM {
             return self.not_forwarded(kind, payload).await;
@@ -453,6 +464,9 @@ impl Ue {
                 n2,
                 s_nssai: Some(session.s_nssai),
                 container: None,
+                lpp_routing: None,
+                nrppa: None,
+                lcs_correlation: None,
                 skip_ind: false,
                 reply: None,
                 arp: None,

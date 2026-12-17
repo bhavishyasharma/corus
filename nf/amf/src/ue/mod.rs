@@ -16,6 +16,7 @@ mod idle;
 mod ladn;
 mod nssaa;
 mod policy;
+mod positioning;
 pub(crate) mod reach;
 pub(crate) mod relocation;
 pub mod restrictions;
@@ -124,6 +125,12 @@ pub enum UeEvent {
     Located(Location),
     /// Event subscriptions for the UE's location changed.
     LocationWanted,
+    /// UPLINK UE ASSOCIATED NRPPA TRANSPORT (TS 38.413 §8.13.1): an NRPPa
+    /// PDU from the UE's gNB for the LMF its Routing ID names.
+    Nrppa {
+        routing: Vec<u8>,
+        pdu: Vec<u8>,
+    },
     /// Namf_Communication UEContextTransfer from a new AMF (TS 29.518
     /// §5.2.2.2.1): the UE's context, if the REGISTRATION REQUEST the UE
     /// sent there verifies with its NAS security context.
@@ -348,9 +355,12 @@ pub(crate) struct Ue {
     /// The UE policy association at the PCF (its URI), if there is one.
     ue_policy: Option<String>,
     /// N1 messages for no PDU session (UE policy from the PCF, SMS from the
-    /// SMSF) not yet sent to the UE, with their payload container type:
-    /// it was not reachable, or a procedure was under way.
-    n1_pending: Vec<(u8, Vec<u8>)>,
+    /// SMSF, LPP from an LMF), and NRPPa for its gNB, not yet sent: the UE
+    /// was not reachable, or a procedure was under way.
+    n1_pending: Vec<positioning::ToUe>,
+    /// The LCS correlation ID of the positioning each LMF (by its routing
+    /// information) last sent the UE or its gNB a message for.
+    lcs_correlations: std::collections::HashMap<Vec<u8>, String>,
     /// Whether the UE asked for SMS over NAS (5GS update type), and the
     /// SMSF that has its SMS context, once activated.
     sms_requested: bool,
@@ -447,6 +457,7 @@ impl Ue {
             am_policy: None,
             ue_policy: None,
             n1_pending: Vec::new(),
+            lcs_correlations: std::collections::HashMap::new(),
             sms_requested: false,
             smsf: None,
             pending_nas: Vec::new(),
@@ -1335,6 +1346,7 @@ impl Ue {
                 Ok(Some(UeEvent::ReleaseComplete)) | Ok(Some(UeEvent::Superseded)) => return Err(Abort::Gone),
                 Ok(Some(
                     UeEvent::N1N2(_)
+                    | UeEvent::Nrppa { .. }
                     | UeEvent::SessionSetupResponse { .. }
                     | UeEvent::SessionReleaseResponse(_)
                     | UeEvent::SessionModifyResponse(_)
@@ -1856,6 +1868,7 @@ impl Ue {
                 Some(UeEvent::ModifyIndication(sessions)) => self.modify_indication(sessions).await?,
                 Some(UeEvent::AmPolicyUpdate(update)) => self.send_am_policy(update).await?,
                 Some(UeEvent::N1Pending) => self.send_n1_pending().await?,
+                Some(UeEvent::Nrppa { routing, pdu }) => self.nrppa_from_ran(routing, pdu).await,
                 Some(UeEvent::SessionSetupResponse { setup, failed }) => {
                     self.session_setup_response(setup, failed).await?;
                 }
@@ -2016,12 +2029,11 @@ impl Ue {
                     return Some(UeEvent::AmPolicyUpdate(update));
                 }
                 // Sent once the UE is registered and reachable.
-                UeEvent::N1N2(mut transfer) if transfer.container.is_some() => {
+                UeEvent::N1N2(mut transfer) if transfer.container.is_some() || transfer.nrppa.is_some() => {
                     if let Some(reply) = transfer.reply.take() {
                         let _ = reply.send(sessions::Reached::Now);
                     }
-                    let kind = transfer.container.expect("checked");
-                    self.n1_pending.extend(transfer.n1.map(|n1| (kind, n1)));
+                    self.hold_for_ue(transfer);
                     return Some(UeEvent::N1Pending);
                 }
                 event => return Some(event),

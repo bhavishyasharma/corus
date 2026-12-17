@@ -105,12 +105,15 @@ pub mod iei {
     pub const S_NSSAI: u8 = 0x22;
     pub const DNN: u8 = 0x25;
     pub const CAUSE: u8 = 0x58;
+    /// Routing information for an LPP message (§9.11.2.1).
+    pub const ADDITIONAL_INFORMATION: u8 = 0x24;
 }
 
 /// Payload container types (TS 24.501 §9.11.3.40).
 pub mod payload_container_type {
     pub const N1_SM: u8 = 0x01;
     pub const SMS: u8 = 0x02;
+    pub const LPP: u8 = 0x03;
     pub const UE_POLICY: u8 = 0x05;
 }
 

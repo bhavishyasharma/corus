@@ -325,9 +325,14 @@ impl NrfClient {
         nf_instance_id: &str,
         service_name: &str,
     ) -> Result<Option<String>, ClientError> {
-        let url = format!("{}/nnrf-nfm/v1/nf-instances/{nf_instance_id}", self.api_root);
-        let profile = self.client.get::<Value>(&url).await?.body.unwrap_or_default();
+        let profile = self.instance_profile(nf_instance_id).await?;
         Ok(service_api_root(&profile, service_name))
+    }
+
+    /// A known NF instance's profile (TS 29.510 §5.2.2.4), as JSON.
+    pub async fn instance_profile(&self, nf_instance_id: &str) -> Result<Value, ClientError> {
+        let url = format!("{}/nnrf-nfm/v1/nf-instances/{nf_instance_id}", self.api_root);
+        Ok(self.client.get::<Value>(&url).await?.body.unwrap_or_default())
     }
 
     /// The apiRoot of the first discovered NF offering `service_name`.

@@ -21,6 +21,7 @@ mod location;
 pub mod managed;
 mod mt;
 pub mod ngap;
+mod positioning;
 #[cfg(target_os = "linux")]
 pub mod sctp;
 mod udsf;
@@ -116,6 +117,17 @@ pub(crate) struct GnbInfo {
     pub paging_drx: Option<u8>,
 }
 
+/// A subscription to N1 messages or N2 information of a class.
+#[derive(Debug, Clone)]
+pub(crate) struct N1n2Subscription {
+    pub id: String,
+    /// The N1 message class or N2 information class.
+    pub class: String,
+    /// The subscribing NF's instance ID, if it gave it.
+    pub nf_id: Option<String>,
+    pub uri: String,
+}
+
 /// A gNB set up with this worker.
 #[derive(Debug)]
 struct Gnb {
@@ -154,9 +166,12 @@ pub struct Amf {
     tmsis: Mutex<HashMap<u32, mpsc::Sender<UeEvent>>>,
     /// The address the SBI is served on (as advertised), once it is.
     sbi_addr: std::sync::OnceLock<corus_sbi::nrf::Endpoint>,
-    /// Subscriptions to UE policy (UPDP) N1 messages, by UE context ID:
-    /// the subscription ID and where to notify (TS 29.518 §5.2.2.3.3).
-    n1_subscriptions: Mutex<HashMap<String, (String, String)>>,
+    /// Subscriptions to a UE's N1 messages (UPDP, LPP) or N2 information
+    /// (NRPPa), by UE context ID and class (TS 29.518 §5.2.2.3.3).
+    n1_subscriptions: Mutex<HashMap<(String, String), N1n2Subscription>>,
+    /// Subscriptions to non-UE N2 information (NRPPa), by subscription ID
+    /// (TS 29.518 §5.2.2.4.2).
+    pub(crate) non_ue_n2_subscriptions: Mutex<HashMap<String, N1n2Subscription>>,
     /// Event exposure: subscriptions and the status they report.
     events: events::Events,
     /// The UDSF that keeps UE contexts, as last discovered.
@@ -259,6 +274,7 @@ impl Amf {
             tmsis: Mutex::default(),
             sbi_addr: std::sync::OnceLock::new(),
             n1_subscriptions: Mutex::default(),
+            non_ue_n2_subscriptions: Mutex::default(),
             events: events::Events::new(ladns),
             gnbs: Mutex::default(),
             overloaded: AtomicBool::new(false),
@@ -446,34 +462,39 @@ impl Amf {
         gnbs.len()
     }
 
-    /// Subscribe `uri` to the UE's UE policy N1 messages; the subscription
-    /// ID. A new subscription replaces the UE's previous one.
-    fn subscribe_n1(&self, ue_context_id: &str, uri: &str) -> String {
+    /// Subscribe to the UE's N1 messages or N2 information of each class
+    /// given (with where to notify); the subscription ID. A new
+    /// subscription to a class replaces the UE's previous one.
+    fn subscribe_n1(&self, ue_context_id: &str, classes: &[(&str, &str)], nf_id: Option<&str>) -> String {
         let id = uuid::Uuid::new_v4().to_string();
-        self.n1_subscriptions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(ue_context_id.to_string(), (id.clone(), uri.to_string()));
+        let mut subscriptions = self.n1_subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+        for (class, uri) in classes {
+            let subscription = N1n2Subscription {
+                id: id.clone(),
+                class: class.to_string(),
+                nf_id: nf_id.map(str::to_string),
+                uri: uri.to_string(),
+            };
+            subscriptions.insert((ue_context_id.to_string(), class.to_string()), subscription);
+        }
         id
     }
 
-    /// End a UE's N1 message subscription; whether there was one.
+    /// End a UE's N1N2 message subscription; whether there was one.
     fn unsubscribe_n1(&self, ue_context_id: &str, id: &str) -> bool {
         let mut subscriptions = self.n1_subscriptions.lock().unwrap_or_else(|e| e.into_inner());
-        if subscriptions.get(ue_context_id).is_some_and(|(s, _)| s == id) {
-            subscriptions.remove(ue_context_id);
-            true
-        } else {
-            false
-        }
+        let before = subscriptions.len();
+        subscriptions.retain(|(ue, _), s| ue != ue_context_id || s.id != id);
+        subscriptions.len() < before
     }
 
-    /// The UE's UE policy N1 message subscription: its ID and URI.
-    fn n1_subscription(&self, ue_context_id: &str) -> Option<(String, String)> {
+    /// The UE's subscription to its N1 messages or N2 information of a
+    /// class.
+    fn n1_subscription(&self, ue_context_id: &str, class: &str) -> Option<N1n2Subscription> {
         self.n1_subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(ue_context_id)
+            .get(&(ue_context_id.to_string(), class.to_string()))
             .cloned()
     }
 

@@ -10,8 +10,7 @@
 //! in DL NAS TRANSPORT once the UE is reachable; the UE's answer goes back
 //! to the PCF (N1 message notification).
 
-use corus_nas::gmm::{GmmBody, GmmMessage, payload_container_type};
-use corus_nas::security::header_type;
+use corus_nas::gmm::payload_container_type;
 use corus_sbi::multipart::{NAS, Part};
 use serde_json::{Value, json};
 
@@ -169,25 +168,10 @@ impl Ue {
     }
 
     /// Send the UE the N1 messages held for it (UE policy containers from
-    /// the PCF, SMS from the SMSF): DL NAS TRANSPORT, each with its payload
-    /// container type.
+    /// the PCF, SMS from the SMSF, LPP from an LMF), and NRPPa for its gNB.
     pub(super) async fn send_n1_pending(&mut self) -> super::Step<()> {
-        for (kind, container) in std::mem::take(&mut self.n1_pending) {
-            let dl = GmmMessage::new(GmmBody::DlNasTransport {
-                payload_container_type: kind,
-                payload_container: container,
-            });
-            let nas = self.protect(
-                header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
-                &dl.encode().expect("encodes"),
-            )?;
-            let what = if kind == payload_container_type::SMS {
-                "SMS"
-            } else {
-                "UE policy"
-            };
-            tracing::info!(supi = ?self.supi, "{what} sent to the UE");
-            self.send_nas(nas).await?;
+        for held in std::mem::take(&mut self.n1_pending) {
+            self.send_held_for_ue(held).await?;
         }
         Ok(())
     }
@@ -196,8 +180,8 @@ impl Ue {
     /// subscribed to the UE's UE policy messages, the PCF (N1 message
     /// notification, TS 29.518 §5.2.2.3.5); with none, it is returned.
     pub(super) async fn ue_policy_from_ue(&mut self, payload: Vec<u8>) -> super::Step<()> {
-        let subscription = self.supi.as_deref().and_then(|s| self.amf.n1_subscription(s));
-        let Some((id, uri)) = subscription else {
+        let subscription = self.supi.as_deref().and_then(|s| self.amf.n1_subscription(s, "UPDP"));
+        let Some(crate::N1n2Subscription { id, uri, .. }) = subscription else {
             return self.not_forwarded(payload_container_type::UE_POLICY, payload).await;
         };
         let data = json!({

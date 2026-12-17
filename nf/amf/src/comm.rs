@@ -1,7 +1,8 @@
 //! The `Namf_Communication` service (TS 29.518): N1N2 message transfer
 //! (§5.2.2.3.1), which the SMF uses to reach the UE and the gNB, the PCF
-//! to send the UE its UE policy (N1 message class UPDP), and the SMSF its
-//! SMS (class SMS); and N1N2
+//! to send the UE its UE policy (N1 message class UPDP), the SMSF its
+//! SMS (class SMS), and the LMF its LPP and NRPPa ([`crate::positioning`]);
+//! and N1N2
 //! message subscriptions (§5.2.2.3.3), through which the PCF gets the UE's
 //! UE policy messages back; and, for a new AMF the UE registers with, UE
 //! context transfer (§5.2.2.2.1) and registration status update
@@ -17,14 +18,15 @@ use corus_nas::types::SNssai;
 use corus_sbi::multipart::Multipart;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
-    N1n2MessageTransferReqData, UeContextCreateData, UeContextTransferReqData, UeRegStatusUpdateReqData,
+    N1n2MessageTransferReqData, UeContextCreateData, UeContextTransferReqData, UeN1n2InfoSubscriptionCreateData,
+    UeRegStatusUpdateReqData,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
-use crate::Amf;
 use crate::udsf::{ForSbi, Located};
 use crate::ue::{N1N2, Reached, UeEvent};
+use crate::{Amf, positioning};
 
 pub const BASE_PATH: &str = "/namf-comm/v1";
 
@@ -41,6 +43,18 @@ pub fn router(amf: Arc<Amf>) -> Router {
         .route(
             &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}/n1-n2-messages/subscriptions/{{subscriptionId}}"),
             delete(unsubscribe),
+        )
+        .route(
+            &format!("{BASE_PATH}/non-ue-n2-messages/transfer"),
+            post(positioning::non_ue_n2_message_transfer),
+        )
+        .route(
+            &format!("{BASE_PATH}/non-ue-n2-messages/subscriptions"),
+            post(positioning::non_ue_n2_subscribe),
+        )
+        .route(
+            &format!("{BASE_PATH}/non-ue-n2-messages/subscriptions/{{n2NotifySubscriptionId}}"),
+            delete(positioning::non_ue_n2_unsubscribe),
         )
         .route(
             &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}"),
@@ -238,17 +252,40 @@ async fn n1n2_message_transfer(
             .map(|p| p.body.clone())
     };
     let n1 = part(&data["n1MessageContainer"]["n1MessageContent"]["contentId"]);
-    // N1 messages for no PDU session: UE policy and SMS, in DL NAS
+    // N1 messages for no PDU session: UE policy, SMS and LPP, in DL NAS
     // TRANSPORT with their payload container type.
-    let container = match data["n1MessageContainer"]["n1MessageClass"].as_str() {
+    let n1_class = data["n1MessageContainer"]["n1MessageClass"].as_str();
+    let container = match n1_class {
         Some("UPDP") => Some(corus_nas::gmm::payload_container_type::UE_POLICY),
         Some("SMS") => Some(corus_nas::gmm::payload_container_type::SMS),
+        Some("LPP") => Some(corus_nas::gmm::payload_container_type::LPP),
         _ => None,
     };
     if container.is_some() && n1.is_none() {
         return Err(SbiError::new(Cause::MandatoryIeMissing, "no N1 message content")
             .with_invalid_param("/n1MessageContainer/n1MessageContent", "missing"));
     }
+    // LPP and NRPPa name their LMF, to which the UE's and the gNB's
+    // answers go back (TS 23.273 §6.11).
+    let lpp_routing = match n1_class {
+        Some("LPP") => Some(positioning::routing_from(
+            &data["n1MessageContainer"]["nfId"],
+            "/n1MessageContainer/nfId",
+        )?),
+        _ => None,
+    };
+    let nrppa = match data["n2InfoContainer"]["n2InformationClass"].as_str() {
+        Some("NRPPa") => {
+            let info = &data["n2InfoContainer"]["nrppaInfo"];
+            let routing = positioning::routing_from(&info["nfId"], "/n2InfoContainer/nrppaInfo/nfId")?;
+            let pdu = part(&info["nrppaPdu"]["ngapData"]["contentId"]).ok_or_else(|| {
+                SbiError::new(Cause::MandatoryIeMissing, "no NRPPa PDU")
+                    .with_invalid_param("/n2InfoContainer/nrppaInfo/nrppaPdu", "missing")
+            })?;
+            Some((routing, pdu))
+        }
+        _ => None,
+    };
     let sm = &data["n2InfoContainer"]["smInfo"];
     let n2 = part(&sm["n2InfoContent"]["ngapData"]["contentId"]).map(|octets| {
         let kind = sm["n2InfoContent"]["ngapIeType"]
@@ -257,8 +294,8 @@ async fn n1n2_message_transfer(
             .to_string();
         (kind, octets)
     });
-    // UE policy is for no PDU session.
-    let pdu_session_id = match container.is_some() {
+    // UE policy, SMS and positioning are for no PDU session.
+    let pdu_session_id = match container.is_some() || nrppa.is_some() {
         true => 0,
         false => data["pduSessionId"]
             .as_u64()
@@ -304,6 +341,9 @@ async fn n1n2_message_transfer(
         n2,
         s_nssai,
         container,
+        lpp_routing,
+        nrppa,
+        lcs_correlation: data["lcsCorrelationId"].as_str().map(str::to_string),
         skip_ind: data["skipInd"].as_bool().unwrap_or(false),
         reply: Some(reply),
         arp: data["arp"]["priorityLevel"].as_u64().and_then(|l| u8::try_from(l).ok()),
@@ -333,8 +373,9 @@ async fn n1n2_message_transfer(
 }
 
 /// `POST /ue-contexts/{ueContextId}/n1-n2-messages/subscriptions` (TS
-/// 29.518 §5.2.2.3.3): subscribe to the UE's N1 messages of a class. Only
-/// UE policy (UPDP) messages are offered.
+/// 29.518 §5.2.2.3.3): subscribe to the UE's N1 messages or N2
+/// information of a class. Offered: UE policy (UPDP) and LPP N1
+/// messages, and NRPPa N2 information.
 async fn subscribe(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
@@ -342,17 +383,29 @@ async fn subscribe(
     uri: Uri,
     Json(data): Json<Value>,
 ) -> Result<Response, SbiError> {
-    let callback = data["n1NotifyCallbackUri"]
+    serde_json::from_value::<UeN1n2InfoSubscriptionCreateData>(data.clone()).map_err(|e| {
+        SbiError::new(
+            Cause::InvalidMsgFormat,
+            format!("UeN1N2InfoSubscriptionCreateData: {e}"),
+        )
+    })?;
+    let n1 = data["n1MessageClass"]
         .as_str()
-        .filter(|_| data["n1MessageClass"] == "UPDP");
-    let Some(callback) = callback else {
+        .filter(|c| matches!(*c, "UPDP" | "LPP"))
+        .zip(data["n1NotifyCallbackUri"].as_str());
+    let n2 = data["n2InformationClass"]
+        .as_str()
+        .filter(|c| *c == "NRPPa")
+        .zip(data["n2NotifyCallbackUri"].as_str());
+    let classes: Vec<_> = n1.into_iter().chain(n2).collect();
+    if classes.is_empty() {
         return Err(SbiError::new(
             Cause::MandatoryIeIncorrect,
-            "only n1MessageClass UPDP with an n1NotifyCallbackUri is supported",
+            "only n1MessageClass UPDP or LPP, or n2InformationClass NRPPa, with its callback URI is supported",
         ));
-    };
-    let id = amf.subscribe_n1(&ue_context_id, callback);
-    tracing::info!(%ue_context_id, subscription = %id, "UE policy N1 messages subscribed");
+    }
+    let id = amf.subscribe_n1(&ue_context_id, &classes, data["nfId"].as_str());
+    tracing::info!(%ue_context_id, subscription = %id, ?classes, "N1N2 messages subscribed");
     let authority = uri
         .authority()
         .map(ToString::to_string)

@@ -463,7 +463,7 @@ log, so the gNB waits for an answer that never comes.
 - [ ] **F6** EPS interworking over N26 (TS 23.502 §4.11): EBI allocation
   (Namf_Communication EBIAssignment) and the AMF side of mobility to and
   from EPS. Waits on SMF F11.
-- [ ] **F7** Namf_MT (TS 29.518 §5.4: EnableUEReachability,
+- [x] **F7** Namf_MT (TS 29.518 §5.4: EnableUEReachability,
   ProvideDomainSelectionInfo) for the SMSF and UDM, and Namf_Location
   (TS 29.518 §5.5) for an LMF/GMLC. Delivered as F7a (Namf_MT), F7b
   (Namf_Location) and F7c (LPP and NRPPa transport).
@@ -502,7 +502,29 @@ log, so the gNB waits for an answer that never comes.
     checks against the UE's LCS subscription; LMF selection by QoS or
     serving cell; the LDR references do not survive a restart or move
     with the UE.
-  - [ ] **F7c** LPP over N1 (DL/UL NAS TRANSPORT payload container type
-    LPP, N1MessageNotify to the LMF) and NRPPa over N2 (UE-associated
-    and non-UE-associated NRPPa transport, TS 38.413 §8.13), for
-    positioning beyond the serving cell.
+  - [x] **F7c** LPP and NRPPa transport (TS 23.273 §6.11). An LMF's
+    N1N2MessageTransfer with N1 message class LPP goes to the UE in DL
+    NAS TRANSPORT (payload container type LPP), with the LMF's routing
+    information (its NF instance ID) in Additional information; a UE in
+    CM-IDLE is paged first. The UE's LPP in UL NAS TRANSPORT goes to the
+    LMF its routing information names (N1MessageNotify, with the LCS
+    correlation ID); for no LMF the AMF knows it is returned (#90). N2
+    information class NRPPa goes to the UE's gNB in DOWNLINK UE
+    ASSOCIATED NRPPA TRANSPORT with the LMF as Routing ID, and the gNB's
+    UPLINK UE ASSOCIATED NRPPA TRANSPORT to that LMF (N2InfoNotify).
+    NonUeN2MessageTransfer sends NRPPa to the gNBs of
+    `globalRanNodeList` (DOWNLINK NON UE ASSOCIATED NRPPA TRANSPORT):
+    `PARTIAL_N2_INFO_TRANSFER` with the gNBs it could not reach
+    (`NG_RAN_NODE_UNKNOWN`), or 400 if none; UPLINK NON UE ASSOCIATED
+    NRPPA TRANSPORT goes to the LMF with the gNB's ID. The LMF is
+    notified at its subscription (per UE: N1N2 message subscriptions now
+    take `LPP` and `NRPPa`; NonUeN2InfoSubscribe and UnSubscribe for
+    `NRPPa`), or else at the default notification subscription in its
+    NF profile at the NRF. Not done: non-UE NRPPa reaches only the gNBs
+    of the AMF worker that takes the request, and not by `taiList`;
+    per-UE LPP and NRPPa subscriptions and LCS correlation IDs are not
+    kept in the UDSF or moved to another AMF (as for UPDP); a change of
+    serving LMF (`servingLmfIdentification`, `newLmfIdentification`);
+    UE-initiated location requests (payload container type location
+    services message container); PWS warnings over
+    NonUeN2MessageTransfer.

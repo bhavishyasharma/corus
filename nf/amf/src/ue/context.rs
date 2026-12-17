@@ -299,7 +299,7 @@ impl Ue {
             "worker": self.amf.slot(),
             "pointer": self.amf.config.guami.pointer,
             "smsRequested": self.sms_requested,
-            "n1Pending": self.n1_pending.iter().map(|(t, m)| json!([t, hex::encode(m)])).collect::<Vec<_>>(),
+            "n1Pending": self.n1_pending.iter().map(super::positioning::ToUe::to_json).collect::<Vec<_>>(),
         });
         if let Some(l) = &self.tai {
             amf["location"] = json!({
@@ -533,7 +533,7 @@ impl Ue {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|p| Some((u8::try_from(p[0].as_u64()?).ok()?, hex::decode(p[1].as_str()?).ok()?)))
+            .filter_map(super::positioning::ToUe::from_json)
             .collect();
         ue.sms_requested = a["smsRequested"].as_bool().unwrap_or(false);
         ue.smsf = a["smsf"].as_str().map(str::to_string);
