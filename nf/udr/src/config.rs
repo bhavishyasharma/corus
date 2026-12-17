@@ -28,21 +28,36 @@ pub struct UdConfig {
     /// The front ends that may bind (TS 29.335 §6.1.1).
     #[serde(default)]
     pub front_ends: Vec<FrontEnd>,
+    /// Address for SOAP subscriptions (TS 29.335 §6.6); none, none taken.
+    pub soap_bind: Option<SocketAddr>,
 }
 
 /// A front end's simple-bind credentials.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct FrontEnd {
-    /// The bind name, such as `cn=hss-1`.
+    /// The bind name, such as `cn=hss-1`, which is also the SOAP
+    /// UsernameToken's Username (TS 29.335 §5.5).
     pub name: String,
     pub password: String,
+    /// Its `frontEndID` in SOAP subscriptions; the name when absent.
+    pub id: Option<String>,
+    /// Where its SOAP notifications go (TS 29.335 §6.7), an http: URI.
+    pub notify_uri: Option<String>,
+}
+
+impl FrontEnd {
+    pub fn front_end_id(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.name)
+    }
 }
 
 impl std::fmt::Debug for FrontEnd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FrontEnd")
             .field("name", &self.name)
+            .field("id", &self.id)
+            .field("notify_uri", &self.notify_uri)
             .finish_non_exhaustive()
     }
 }

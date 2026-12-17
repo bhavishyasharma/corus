@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::PolicyDataSubscription;
-use corus_subscriber_store::Key;
+use corus_subscriber_store::Change;
 use corus_subscriber_store::resource::{POLICY_AM_DATA, POLICY_SM_DATA, POLICY_UE_POLICY_SET};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
@@ -173,10 +173,10 @@ fn covering(subscription: &Value, ue_id: &str, resource: &str) -> Option<String>
 /// Notify subscribers of each policy data change on `changes`, and of each
 /// subscription data change ([`crate::data_subscriptions`]), until the feed
 /// ends.
-pub async fn notify_changes(udr: Arc<Udr>, mut changes: broadcast::Receiver<Key>) {
+pub async fn notify_changes(udr: Arc<Udr>, mut changes: broadcast::Receiver<Change>) {
     loop {
         let key = match changes.recv().await {
-            Ok(key) => key,
+            Ok(change) => change.key,
             Err(broadcast::error::RecvError::Lagged(missed)) => {
                 tracing::warn!(missed, "data changes missed; their subscribers are not notified");
                 continue;

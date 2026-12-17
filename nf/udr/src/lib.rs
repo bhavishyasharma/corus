@@ -18,6 +18,7 @@ pub mod data_subscriptions;
 pub mod managed;
 pub mod subscriptions;
 pub mod ud;
+pub mod ud_soap;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -72,13 +73,32 @@ where
                 .await
                 .with_context(|| format!("binding Ud {}", ud.bind))?;
             tracing::info!(addr = %ud.bind, "UDR serving Ud");
-            Some(tokio::spawn(ud::serve(ud_listener, store.clone(), ud.front_ends)))
+            let mut tasks = vec![tokio::spawn(ud::serve(
+                ud_listener,
+                store.clone(),
+                ud.front_ends.clone(),
+            ))];
+            if let Some(soap_bind) = ud.soap_bind {
+                let soap_listener = TcpListener::bind(soap_bind)
+                    .await
+                    .with_context(|| format!("binding Ud SOAP {soap_bind}"))?;
+                let changes = store.changes().await.context("following the store's changes")?;
+                tracing::info!(addr = %soap_bind, "UDR serving Ud subscriptions");
+                let soap = ud_soap::Soap::new(ud.front_ends);
+                let store = store.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Err(e) = ud_soap::serve(soap_listener, soap, store, changes).await {
+                        tracing::error!(error = %e, "Ud SOAP server");
+                    }
+                }));
+            }
+            Some(tasks)
         }
         None => None,
     };
     let result = serve_registered(listener, store, config.nrf, shutdown).await;
-    if let Some(ud) = ud {
-        ud.abort();
+    for task in ud.into_iter().flatten() {
+        task.abort();
     }
     result
 }

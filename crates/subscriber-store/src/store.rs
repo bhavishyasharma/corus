@@ -43,6 +43,21 @@ impl Key {
     }
 }
 
+/// What happened to a resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Create,
+    Update,
+    Delete,
+}
+
+/// One change on the feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub key: Key,
+    pub op: Op,
+}
+
 /// The subscriber store.
 #[derive(Debug, Clone)]
 pub enum SubscriberStore {
@@ -54,7 +69,7 @@ pub enum SubscriberStore {
 #[derive(Debug)]
 pub struct MemoryStore {
     map: Mutex<BTreeMap<Key, Value>>,
-    changes: broadcast::Sender<Key>,
+    changes: broadcast::Sender<Change>,
 }
 
 /// The PostgreSQL channel that `0002_changes.sql`'s trigger notifies.
@@ -71,11 +86,11 @@ impl SubscriberStore {
         }))
     }
 
-    /// The keys of resources as they are created, replaced or deleted. A
+    /// Resources as they are created, replaced or deleted. A
     /// reader that falls far behind, or a PostgreSQL connection that is
     /// lost for a while, misses changes (the receiver reports how many
     /// when it lags).
-    pub async fn changes(&self) -> anyhow::Result<broadcast::Receiver<Key>> {
+    pub async fn changes(&self) -> anyhow::Result<broadcast::Receiver<Change>> {
         match self {
             SubscriberStore::Memory(m) => Ok(m.changes.subscribe()),
             SubscriberStore::Postgres(pool) => {
@@ -85,9 +100,9 @@ impl SubscriberStore {
                 tokio::spawn(async move {
                     loop {
                         match listener.recv().await {
-                            Ok(n) => match changed_key(n.payload()) {
-                                Some(key) => {
-                                    if tx.send(key).is_err() {
+                            Ok(n) => match changed(n.payload()) {
+                                Some(change) => {
+                                    if tx.send(change).is_err() {
                                         return;
                                     }
                                 }
@@ -139,7 +154,8 @@ impl SubscriberStore {
         match self {
             SubscriberStore::Memory(m) => {
                 let created = m.map.lock().await.insert(key.clone(), data).is_none();
-                let _ = m.changes.send(key.clone());
+                let op = if created { Op::Create } else { Op::Update };
+                let _ = m.changes.send(Change { key: key.clone(), op });
                 Ok(created)
             }
             SubscriberStore::Postgres(pool) => {
@@ -175,7 +191,10 @@ impl SubscriberStore {
                 };
                 let new = update(current.clone())?;
                 map.insert(key.clone(), new.clone());
-                let _ = m.changes.send(key.clone());
+                let _ = m.changes.send(Change {
+                    key: key.clone(),
+                    op: Op::Update,
+                });
                 Ok(Some(new))
             }
             SubscriberStore::Postgres(pool) => {
@@ -216,7 +235,10 @@ impl SubscriberStore {
             SubscriberStore::Memory(m) => {
                 let existed = m.map.lock().await.remove(key).is_some();
                 if existed {
-                    let _ = m.changes.send(key.clone());
+                    let _ = m.changes.send(Change {
+                        key: key.clone(),
+                        op: Op::Delete,
+                    });
                 }
                 Ok(existed)
             }
@@ -274,15 +296,20 @@ impl SubscriberStore {
                     present.insert(w.key(), !matches!(w, Write::Delete(_)));
                 }
                 for w in writes {
-                    match w {
-                        Write::Create(k, v) | Write::Replace(k, v) => {
-                            map.insert(k.clone(), v.clone());
-                        }
+                    let op = match w {
+                        Write::Create(k, v) | Write::Replace(k, v) => match map.insert(k.clone(), v.clone()) {
+                            None => Op::Create,
+                            Some(_) => Op::Update,
+                        },
                         Write::Delete(k) => {
                             map.remove(k);
+                            Op::Delete
                         }
-                    }
-                    let _ = m.changes.send(w.key().clone());
+                    };
+                    let _ = m.changes.send(Change {
+                        key: w.key().clone(),
+                        op,
+                    });
                 }
                 Ok(Ok(()))
             }
@@ -460,7 +487,10 @@ impl SubscriberStore {
                 let gone: Vec<Key> = map.keys().filter(|k| k.ue_id == ue_id).cloned().collect();
                 for key in &gone {
                     map.remove(key);
-                    let _ = m.changes.send(key.clone());
+                    let _ = m.changes.send(Change {
+                        key: key.clone(),
+                        op: Op::Delete,
+                    });
                 }
                 Ok(gone.len() as u64)
             }
@@ -496,9 +526,18 @@ fn impis(doc: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn changed_key(payload: &str) -> Option<Key> {
+/// A change notification's payload: the key, and the trigger's operation
+/// (migration 0005; notifications without one are updates).
+fn changed(payload: &str) -> Option<Change> {
     let v: Value = serde_json::from_str(payload).ok()?;
-    Some(Key::new(v["ueId"].as_str()?.to_string(), v["resource"].as_str()?.to_string()).with_key(v["key"].as_str()?))
+    let key =
+        Key::new(v["ueId"].as_str()?.to_string(), v["resource"].as_str()?.to_string()).with_key(v["key"].as_str()?);
+    let op = match v["op"].as_str() {
+        Some("INSERT") => Op::Create,
+        Some("DELETE") => Op::Delete,
+        _ => Op::Update,
+    };
+    Some(Change { key, op })
 }
 
 /// Database failures are 500 `SYSTEM_FAILURE` to the consumer; the detail
@@ -526,16 +565,19 @@ mod tests {
         store.delete_all(&ue).await.unwrap();
         // The feed carries every writer's changes; other tests write too.
         let mut seen = 0;
+        let mut ops = Vec::new();
         while seen < 5 {
             let got = tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
                 .await
                 .expect("a change")
                 .unwrap();
-            if got.ue_id == ue {
-                assert_eq!(got, key);
+            if got.key.ue_id == ue {
+                assert_eq!(got.key, key);
+                ops.push(got.op);
                 seen += 1;
             }
         }
+        assert_eq!(ops, [Op::Create, Op::Update, Op::Delete, Op::Create, Op::Delete]);
     }
 
     async fn ims_identities(store: &SubscriberStore) {

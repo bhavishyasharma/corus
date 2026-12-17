@@ -36,6 +36,8 @@ hex = "0.4"
 # LDAP (RFC 4511) for Ud (TS 29.335), with its BER codec.
 rasn = "0.30"
 rasn-ldap = "0.30"
+# Reading Ud's SOAP subscriptions (TS 29.335 Annex A).
+roxmltree = "0.21"
 # DNS for SIP next-hop resolution (RFC 3263): NAPTR, SRV, A and AAAA.
 hickory-resolver = "0.26"
 hmac = "0.12"

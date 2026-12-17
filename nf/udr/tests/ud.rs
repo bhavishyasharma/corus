@@ -17,6 +17,8 @@ async fn udr(store: SubscriberStore) -> Client {
     let front_ends = vec![FrontEnd {
         name: "cn=hss-1".into(),
         password: "secret".into(),
+        id: None,
+        notify_uri: None,
     }];
     tokio::spawn(corus_udr::ud::serve(listener, store, front_ends));
     Client::connect(addr).await.unwrap()
