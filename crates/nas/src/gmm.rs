@@ -60,6 +60,9 @@ pub mod iei {
     pub const NETWORK_FEATURE_SUPPORT: u8 = 0x21;
     pub const CONFIGURED_NSSAI: u8 = 0x31;
     pub const T3502: u8 = 0x16;
+    /// T3346 value (TS 24.501 §9.11.2.4, GPRS timer 2): the back-off timer
+    /// in REGISTRATION REJECT and SERVICE REJECT for #22.
+    pub const T3346: u8 = 0x5f;
     /// Requested DRX parameters in REGISTRATION REQUEST, negotiated in
     /// REGISTRATION ACCEPT.
     pub const DRX_PARAMETERS: u8 = 0x51;

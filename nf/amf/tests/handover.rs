@@ -582,7 +582,12 @@ async fn n2_handover_refused_by_the_target() {
 /// A target this AMF has no association with: HANDOVER PREPARATION FAILURE.
 #[tokio::test]
 async fn n2_handover_to_an_unknown_target() {
-    let Setup { mut source, amf_id, .. } = connected_with_session().await;
+    let Setup {
+        core: _core,
+        mut source,
+        amf_id,
+        ..
+    } = connected_with_session().await;
     source.send(handover_required(amf_id, 3, false)).await;
     let NGAP_PDU::UnsuccessfulOutcome(UnsuccessfulOutcome {
         value: UnsuccessfulOutcomeValue::Id_HandoverPreparation(failure),

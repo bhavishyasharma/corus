@@ -416,9 +416,24 @@ log, so the gNB waits for an answer that never comes.
     does not re-derive K_AMF (horizontal derivation); sessions the target
     did not admit are cancelled and deactivated rather than sent
     HANDOVER_RES_ALLOC_FAIL.
-- [ ] **F4** AMF overload and AMF status (TS 38.413 §8.7.6, §8.7.5, TS
+- [x] **F4** AMF overload and AMF status (TS 38.413 §8.7.6, §8.7.5, TS
   23.501 §5.19): OVERLOAD START/STOP to the gNBs and AMF STATUS INDICATION
   (unavailable GUAMIs) when a worker leaves; NAS back-off (T3346).
+  Done: `overload` in the configuration (and its VsData) sets a limit on
+  the UEs registered with a worker. At the limit the worker sends OVERLOAD
+  START (the configured overload action, and the traffic load reduction
+  indication if set) to its gNBs, and to any that sets up meanwhile.
+  Below `stop_percent` of the limit it sends OVERLOAD STOP. Meanwhile
+  REGISTRATION REQUEST (other than emergency) gets REGISTRATION REJECT #22,
+  and a SERVICE REQUEST that is neither mobile terminated, emergency nor
+  high priority gets SERVICE REJECT #22. Both carry T3346 (TS 24.501
+  §5.3.9). When the last worker of the AMF goes, it sends AMF STATUS
+  INDICATION with its GUAMI to its gNBs. Not done: load is measured only
+  as registered UEs per worker, not by signalling rate or across the
+  set; no exemption by high priority access identity (TS 24.501
+  §5.3.9); no GUAMI list or S-NSSAI list in OVERLOAD START; no Time to
+  Wait in NG SETUP FAILURE; AMF STATUS INDICATION carries no Timer
+  Approach for GUAMI Removal or backup AMF name.
 - [ ] **F5** Network slice-specific authentication (TS 23.502 §4.2.9):
   with an NSSAAF (NF roadmap 11).
 - [ ] **F6** EPS interworking over N26 (TS 23.502 §4.11): EBI allocation

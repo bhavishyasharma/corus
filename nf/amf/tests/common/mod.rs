@@ -848,6 +848,7 @@ impl Core {
             last_rfsp: None,
             last_restrictions: None,
             location_reporting: None,
+            overload: None,
             gnb_id,
         }
     }
@@ -895,6 +896,7 @@ impl Worker {
             last_rfsp: None,
             last_restrictions: None,
             location_reporting: None,
+            overload: None,
             gnb_id,
         }
     }
@@ -1381,6 +1383,9 @@ pub struct Gnb {
     /// The event type of the last LOCATION REPORTING CONTROL (TS 38.413
     /// §9.3.1.65): 1 to report changes of serving cell, 3 to stop.
     pub location_reporting: Option<u8>,
+    /// The overload action of the last OVERLOAD START (TS 38.413 §8.7.6),
+    /// until an OVERLOAD STOP.
+    pub overload: Option<u8>,
     /// The 22-bit gNB ID it sets up with.
     pub gnb_id: u32,
 }
@@ -1424,17 +1429,47 @@ impl Gnb {
                 .expect("the AMF answers")
                 .expect("association open");
             let pdu = corus_ngap::decode(&out.pdu).unwrap();
-            if let NGAP_PDU::InitiatingMessage(InitiatingMessage {
-                value: InitiatingMessageValue::Id_LocationReportingControl(m),
-                ..
-            }) = &pdu
-            {
+            if !self.noted(&pdu) {
+                return pdu;
+            }
+        }
+    }
+
+    /// Note what the gNB keeps as state rather than answers: LOCATION
+    /// REPORTING CONTROL, OVERLOAD START and STOP. Whether `pdu` was one.
+    fn noted(&mut self, pdu: &NGAP_PDU) -> bool {
+        let NGAP_PDU::InitiatingMessage(InitiatingMessage { value, .. }) = pdu else {
+            return false;
+        };
+        match value {
+            InitiatingMessageValue::Id_LocationReportingControl(m) => {
                 use LocationReportingControlProtocolIEs_EntryValue as V;
                 self.location_reporting =
                     find_ie!(m.protocol_i_es, V::Id_LocationReportingRequestType).map(|r| r.event_type.0);
-                continue;
             }
-            return pdu;
+            InitiatingMessageValue::Id_OverloadStart(m) => {
+                use OverloadStartProtocolIEs_EntryValue as V;
+                self.overload = match find_ie!(m.protocol_i_es, V::Id_AMFOverloadResponse) {
+                    Some(OverloadResponse::OverloadAction(a)) => Some(a.0),
+                    _ => Some(u8::MAX),
+                };
+            }
+            InitiatingMessageValue::Id_OverloadStop(_) => self.overload = None,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Wait until the AMF has told the gNB it is overloaded (`true`) or no
+    /// longer (`false`); nothing else may come meanwhile.
+    pub async fn until_overload(&mut self, overloaded: bool) {
+        while self.overload.is_some() != overloaded {
+            let out = tokio::time::timeout(Duration::from_secs(5), self.from_amf.recv())
+                .await
+                .expect("the AMF tells")
+                .expect("association open");
+            let pdu = corus_ngap::decode(&out.pdu).unwrap();
+            assert!(self.noted(&pdu), "unexpected {pdu:?}");
         }
     }
 

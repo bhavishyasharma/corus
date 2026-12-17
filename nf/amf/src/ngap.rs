@@ -1157,6 +1157,67 @@ pub fn amf_configuration_update(add: &[std::net::IpAddr], remove: &[std::net::Ip
     )
 }
 
+/// OVERLOAD START (TS 38.413 §8.7.6): the AMF is overloaded; the NG-RAN
+/// node is to act as `action` says (TS 38.413 §9.3.1.105), cutting the
+/// signalling it sends by `reduction` percent if given (§9.3.1.106).
+pub fn overload_start(action: u8, reduction: Option<u8>) -> NGAP_PDU {
+    use OverloadStartProtocolIEs_EntryValue as V;
+    let mut entries = vec![OverloadStartProtocolIEs_Entry {
+        id: ProtocolIE_ID(ID_AMF_OVERLOAD_RESPONSE),
+        criticality: Criticality(Criticality::REJECT),
+        value: V::Id_AMFOverloadResponse(OverloadResponse::OverloadAction(OverloadAction(action))),
+    }];
+    if let Some(reduction) = reduction {
+        entries.push(OverloadStartProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_AMF_TRAFFIC_LOAD_REDUCTION_INDICATION),
+            criticality: Criticality(Criticality::IGNORE),
+            value: V::Id_AMFTrafficLoadReductionIndication(TrafficLoadReductionIndication(reduction)),
+        });
+    }
+    initiating(
+        ID_OVERLOAD_START,
+        Criticality::IGNORE,
+        InitiatingMessageValue::Id_OverloadStart(OverloadStart {
+            protocol_i_es: OverloadStartProtocolIEs(entries),
+        }),
+    )
+}
+
+/// OVERLOAD STOP (TS 38.413 §8.7.7): the AMF is no longer overloaded.
+pub fn overload_stop() -> NGAP_PDU {
+    initiating(
+        ID_OVERLOAD_STOP,
+        Criticality::REJECT,
+        InitiatingMessageValue::Id_OverloadStop(OverloadStop {
+            protocol_i_es: OverloadStopProtocolIEs(Vec::new()),
+        }),
+    )
+}
+
+/// AMF STATUS INDICATION (TS 38.413 §8.7.5): this AMF's GUAMI is no
+/// longer served; the NG-RAN node selects another AMF of the set for its
+/// UEs (TS 23.501 §5.21.2.2).
+pub fn amf_status_indication(config: &Config) -> NGAP_PDU {
+    use AMFStatusIndicationProtocolIEs_EntryValue as V;
+    let item = UnavailableGUAMIItem {
+        guami: guami(config),
+        timer_approach_for_guami_removal: None,
+        backup_amf_name: None,
+        ie_extensions: None,
+    };
+    initiating(
+        ID_AMF_STATUS_INDICATION,
+        Criticality::IGNORE,
+        InitiatingMessageValue::Id_AMFStatusIndication(AMFStatusIndication {
+            protocol_i_es: AMFStatusIndicationProtocolIEs(vec![AMFStatusIndicationProtocolIEs_Entry {
+                id: ProtocolIE_ID(ID_UNAVAILABLE_GUAMI_LIST),
+                criticality: Criticality(Criticality::REJECT),
+                value: V::Id_UnavailableGUAMIList(UnavailableGUAMIList(vec![item])),
+            }]),
+        }),
+    )
+}
+
 /// Causes the AMF sends (TS 38.413 §9.3.1.2).
 pub mod cause {
     use corus_ngap::*;

@@ -469,6 +469,13 @@ impl Ue {
         {
             return self.reject_service(gmm_cause::RESTRICTED_SERVICE_AREA).await;
         }
+        // Overloaded: so is a request the UE makes of its own accord (TS
+        // 24.501 §5.6.1.5, #22 with T3346).
+        if !(SERVICE_TYPE_MOBILE_TERMINATED..=SERVICE_TYPE_ELEVATED_SIGNALLING).contains(&service_type)
+            && self.amf.overloaded()
+        {
+            return self.reject_service(gmm_cause::CONGESTION).await;
+        }
 
         self.sync_sessions(ies.get(iei::PDU_SESSION_STATUS)).await;
         // The sessions with uplink data (or all of them, for data service
@@ -649,9 +656,11 @@ impl Ue {
     /// SERVICE REJECT, then release the connection; the UE stays in CM-IDLE.
     async fn reject_service(&mut self, cause_value: u8) -> Step<bool> {
         tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, cause = cause_value, "service rejected");
-        let reject = GmmMessage::new(GmmBody::ServiceReject { cause: cause_value })
-            .encode()
-            .expect("encodes");
+        let mut reject = GmmMessage::new(GmmBody::ServiceReject { cause: cause_value });
+        if cause_value == gmm_cause::CONGESTION {
+            reject.ies.set(iei::T3346, self.t3346()).expect("defined");
+        }
+        let reject = reject.encode().expect("encodes");
         // Without a verified message the reject goes unprotected (TS 24.501
         // §4.4.4.2).
         let reject = if self.secure {

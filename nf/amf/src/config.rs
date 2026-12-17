@@ -61,6 +61,8 @@ pub struct Config {
     /// Emergency services, and the Emergency Configuration Data (TS 23.501
     /// §5.16.4).
     pub emergency: EmergencyConfig,
+    /// Overload control (TS 23.501 §5.19.5).
+    pub overload: OverloadConfig,
 }
 
 /// Emergency services (TS 23.501 §5.16.4): whether the AMF supports them
@@ -83,6 +85,45 @@ pub struct EmergencyConfig {
     /// one whose authentication fails, is registered for emergency
     /// services with the null algorithms NEA0 and NIA0.
     pub unauthenticated: bool,
+}
+
+/// Overload control (TS 23.501 §5.19.5): when a worker serves this many
+/// registered UEs, it is overloaded. It tells its gNBs (OVERLOAD START,
+/// TS 38.413 §8.7.6) and rejects new registrations and UE-initiated
+/// service requests with #22 and a back-off timer (T3346, TS 24.501
+/// §5.3.9), but for emergency services and answers to paging; below the
+/// stop level, it tells the gNBs it no longer is (OVERLOAD STOP).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct OverloadConfig {
+    /// Registered UEs per worker at which it is overloaded; none: never.
+    pub ue_limit: Option<usize>,
+    /// Below this percentage of the limit, overload ends.
+    pub stop_percent: u8,
+    /// What the gNBs are to do (TS 38.413 §9.3.1.105): reject non-emergency
+    /// mobile originated data transfer (0), reject RRC connection
+    /// signalling (1), permit emergency sessions and mobile terminated
+    /// services only (2), or high priority sessions and mobile terminated
+    /// services only (3).
+    pub action: u8,
+    /// The percentage of signalling the gNBs are to cut (1 to 99,
+    /// TS 38.413 §9.3.1.106); none: as the action says.
+    pub traffic_load_reduction: Option<u8>,
+    /// The NAS back-off timer T3346, in seconds.
+    pub t3346: u64,
+}
+
+impl Default for OverloadConfig {
+    fn default() -> Self {
+        OverloadConfig {
+            ue_limit: None,
+            stop_percent: 90,
+            action: 0,
+            traffic_load_reduction: None,
+            // TS 24.501 §10.2: 15 to 30 minutes is typical.
+            t3346: 15 * 60,
+        }
+    }
 }
 
 impl Default for Config {
@@ -113,6 +154,7 @@ impl Default for Config {
             ims_voice_over_ps: false,
             time_zone: None,
             emergency: EmergencyConfig::default(),
+            overload: OverloadConfig::default(),
         }
     }
 }
@@ -404,6 +446,21 @@ impl Config {
         if let Some(s) = &self.emergency.slice {
             s.s_nssai()?;
         }
+        anyhow::ensure!(
+            self.overload.ue_limit != Some(0),
+            "the overload UE limit must be positive"
+        );
+        anyhow::ensure!(
+            (1..=100).contains(&self.overload.stop_percent),
+            "the overload stop percentage must be 1 to 100"
+        );
+        anyhow::ensure!(self.overload.action <= 3, "the overload action must be 0 to 3");
+        anyhow::ensure!(
+            self.overload
+                .traffic_load_reduction
+                .is_none_or(|p| (1..=99).contains(&p)),
+            "the traffic load reduction must be 1 to 99 percent"
+        );
         crate::ue::security::algorithms(&self.security)?;
         if let Some(zone) = &self.time_zone {
             anyhow::ensure!(

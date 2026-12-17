@@ -27,7 +27,7 @@ pub mod workers;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -132,6 +132,8 @@ pub struct Amf {
     /// (encoded, see [`ngap::ran_node_key`]), for handover, and their
     /// association, for paging.
     gnbs: Mutex<HashMap<String, Gnb>>,
+    /// Overloaded (TS 23.501 §5.19.5): the gNBs were told OVERLOAD START.
+    overloaded: AtomicBool,
     /// UE tasks by the 5G-TMSI of their 5G-GUTI, to find a UE that comes
     /// back from CM-IDLE.
     tmsis: Mutex<HashMap<u32, mpsc::Sender<UeEvent>>>,
@@ -244,6 +246,7 @@ impl Amf {
             n1_subscriptions: Mutex::default(),
             events: events::Events::new(ladns),
             gnbs: Mutex::default(),
+            overloaded: AtomicBool::new(false),
             udsf_root: udsf::UdsfRoot::default(),
             restoring: tokio::sync::Mutex::new(()),
             workers: std::sync::OnceLock::new(),
@@ -365,14 +368,66 @@ impl Amf {
         if let Some(old) = old.filter(|old| !old.same_channel(&events)) {
             let _ = old.try_send(UeEvent::Superseded);
         }
+        self.check_load();
     }
 
     /// Stop routing `supi` to this task (unless another task took it over).
     fn remove_supi(&self, supi: &str, events: &mpsc::Sender<UeEvent>) {
-        let mut supis = self.supis.lock().unwrap_or_else(|e| e.into_inner());
-        if supis.get(supi).is_some_and(|s| s.same_channel(events)) {
-            supis.remove(supi);
+        {
+            let mut supis = self.supis.lock().unwrap_or_else(|e| e.into_inner());
+            if supis.get(supi).is_some_and(|s| s.same_channel(events)) {
+                supis.remove(supi);
+            }
         }
+        self.check_load();
+    }
+
+    /// Whether this worker is overloaded (TS 23.501 §5.19.5.2).
+    pub(crate) fn overloaded(&self) -> bool {
+        self.overloaded.load(Ordering::Relaxed)
+    }
+
+    /// OVERLOAD START as configured.
+    fn overload_start(&self) -> corus_ngap::NGAP_PDU {
+        let o = &self.config.overload;
+        ngap::overload_start(o.action, o.traffic_load_reduction)
+    }
+
+    /// Start or end overload by the registered UEs against the limit, and
+    /// tell the gNBs (TS 38.413 §8.7.6, §8.7.7).
+    fn check_load(&self) {
+        let Some(limit) = self.config.overload.ue_limit else {
+            return;
+        };
+        let load = self.registered_count();
+        let stop = limit * usize::from(self.config.overload.stop_percent) / 100;
+        if load >= limit && !self.overloaded.swap(true, Ordering::Relaxed) {
+            tracing::warn!(load, limit, "AMF overloaded");
+            self.broadcast(&self.overload_start());
+        } else if load < stop && self.overloaded.swap(false, Ordering::Relaxed) {
+            tracing::info!(load, limit, "AMF no longer overloaded");
+            self.broadcast(&ngap::overload_stop());
+        }
+    }
+
+    /// Send a non-UE-associated message to every gNB set up with this
+    /// worker. Returns how many it went to.
+    fn broadcast(&self, pdu: &corus_ngap::NGAP_PDU) -> usize {
+        let Some(out) = N2Out::non_ue(pdu) else { return 0 };
+        let gnbs: Vec<_> = self
+            .gnbs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|g| g.tx.clone())
+            .collect();
+        for gnb in &gnbs {
+            let _ = gnb.try_send(N2Out {
+                stream: out.stream,
+                pdu: out.pdu.clone(),
+            });
+        }
+        gnbs.len()
     }
 
     /// Subscribe `uri` to the UE's UE policy N1 messages; the subscription
@@ -899,6 +954,15 @@ where
             },
             () = &mut shutdown => break,
         }
+    }
+    // The last worker going: its GUAMI is no longer served (TS 38.413
+    // §8.7.5), and the gNBs select another AMF for its UEs. Another worker
+    // still serves it otherwise, and tells the gNBs this one went (AMF
+    // CONFIGURATION UPDATE).
+    if amf.other_slots().is_empty() && amf.broadcast(&ngap::amf_status_indication(&amf.config)) > 0 {
+        tracing::info!("telling the gNBs the AMF's GUAMI is unavailable");
+        // For the gNBs' associations to send it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 

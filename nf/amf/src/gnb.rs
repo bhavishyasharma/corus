@@ -85,6 +85,9 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                         };
                         amf.add_gnb(&peer, info.clone(), association.tx.clone(), inject.clone());
                         send(&association.tx, N2Out::non_ue(&response)).await;
+                        if amf.overloaded() {
+                            send(&association.tx, N2Out::non_ue(&amf.overload_start())).await;
+                        }
                         // The other workers learn of the gNB before it of them.
                         amf.record_gnb(&peer, &info).await;
                         announced.clear();

@@ -58,6 +58,7 @@ mod gmm_cause {
     pub const PLMN_NOT_ALLOWED: u8 = 11;
     pub const TRACKING_AREA_NOT_ALLOWED: u8 = 12;
     pub const NO_SUITABLE_CELLS_IN_TRACKING_AREA: u8 = 15;
+    pub const CONGESTION: u8 = 22;
     pub const N1_MODE_NOT_ALLOWED: u8 = 27;
     pub const RESTRICTED_SERVICE_AREA: u8 = 28;
     pub const UE_IDENTITY_CANNOT_BE_DERIVED: u8 = 9;
@@ -727,6 +728,17 @@ impl Ue {
     /// The UE's identity and NAS security context, for a UE whose context
     /// this AMF does not have.
     async fn identify_and_secure(&mut self, mobile_identity: &MobileIdentity) -> Step<()> {
+        // Overloaded: a new registration backs off for T3346 (TS 23.501
+        // §5.19.5.2, TS 24.501 §5.5.1.2.5), but for emergency services.
+        if self.amf.overloaded() && !self.emergency {
+            tracing::warn!(
+                amf_ue_ngap_id = self.amf_ue_ngap_id,
+                "registration refused: the AMF is overloaded"
+            );
+            self.reject_registration(gmm_cause::CONGESTION).await?;
+            return Err(Abort::Release(cause::unspecified()));
+        }
+
         // The UE's identity: a SUCI (asked for, if a 5G-GUTI this AMF has
         // no context for came: one it has goes to that UE's task), or for
         // emergency services where unauthenticated ones are allowed, its
@@ -1578,14 +1590,21 @@ impl Ue {
     }
 
     async fn reject_registration(&mut self, cause: u8) -> Step<()> {
-        let reject = GmmMessage::new(GmmBody::RegistrationReject { cause })
-            .encode()
-            .expect("encodes");
+        let mut reject = GmmMessage::new(GmmBody::RegistrationReject { cause });
+        if cause == gmm_cause::CONGESTION {
+            reject.ies.set(iei::T3346, self.t3346()).expect("defined");
+        }
+        let reject = reject.encode().expect("encodes");
         let nas = match self.security {
             Some(_) => self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &reject)?,
             None => reject,
         };
         self.send_nas(nas).await
+    }
+
+    /// The back-off timer T3346 for #22, as a T3346 value IE (GPRS timer 2).
+    fn t3346(&self) -> Vec<u8> {
+        vec![corus_nas::types::GprsTimer::from_seconds(self.amf.config.overload.t3346).octet()]
     }
 
     // ---- Registered ------------------------------------------------------
