@@ -75,6 +75,19 @@ fn set_checks_the_table() {
     assert_eq!(accept.ies.iter().filter(|ie| ie.iei == iei::T3512).count(), 1);
 }
 
+/// NETWORK SLICE-SPECIFIC AUTHENTICATION COMMAND (TS 24.501 §8.2.31): the
+/// S-NSSAI as LV, then the EAP message as LV-E.
+#[test]
+fn nssaa_command() {
+    let command = GmmMessage::new(GmmBody::NssaaCommand {
+        s_nssai: SNssai::new(1, Some([0, 0, 1])),
+        eap_message: vec![1, 1, 0, 5, 1],
+    });
+    let octets = command.encode().unwrap();
+    assert_eq!(octets, [0x7e, 0, 0x50, 4, 1, 0, 0, 1, 0, 5, 1, 1, 0, 5, 1]);
+    assert_eq!(GmmMessage::decode(&octets).unwrap(), command);
+}
+
 #[test]
 fn half_octet_ies() {
     let mut smc = GmmMessage::new(GmmBody::SecurityModeCommand {

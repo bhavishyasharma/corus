@@ -192,6 +192,9 @@ When an NF lands, move it to "Done" with the commit, and update
 
 - **Services:** Nnssaaf_NSSAA (EAP with an external AAA server for slices
   that need it).
+- **Changes elsewhere:** the AMF side is done (AMF-COMPLIANCE F5): it
+  relays EAP to Nnssaaf_NSSAA and takes its re-authentication and
+  revocation notifications.
 
 ## Services and exposure
 

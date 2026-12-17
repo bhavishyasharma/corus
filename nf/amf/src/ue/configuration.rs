@@ -115,6 +115,38 @@ impl Ue {
     /// List (M7) and its LADN information. While a new 5G-GUTI is unconfirmed, the command carries it
     /// again, so that its COMPLETE confirms it.
     pub(super) async fn configuration_update(&mut self, new_guti: bool, subscribed: bool) -> Step<()> {
+        let plain = self.configuration_command(new_guti, subscribed).await;
+        let timer = Duration::from_secs(self.amf.config.timers.t3555);
+        self.send_pending(Pending {
+            plain,
+            accept: false,
+            timer,
+            deadline: Instant::now(),
+            sent: 0,
+        })
+        .await
+    }
+
+    /// The UE, connected without a UE context in the gNB, has an Allowed
+    /// NSSAI at last: INITIAL CONTEXT SETUP REQUEST with the CONFIGURATION
+    /// UPDATE COMMAND that gives it, left pending.
+    pub(super) async fn context_with_nssai(&mut self) -> Step<()> {
+        let plain = self.configuration_command(false, true).await;
+        let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &plain)?;
+        self.context_setup(nas, Vec::new()).await?;
+        let timer = Duration::from_secs(self.amf.config.timers.t3555);
+        self.pending = Some(Pending {
+            plain,
+            accept: false,
+            timer,
+            deadline: Instant::now() + timer,
+            sent: 1,
+        });
+        Ok(())
+    }
+
+    /// The CONFIGURATION UPDATE COMMAND of [`Ue::configuration_update`].
+    async fn configuration_command(&mut self, new_guti: bool, subscribed: bool) -> Vec<u8> {
         let guti = if new_guti {
             Some(self.reallocate_guti().await)
         } else {
@@ -144,6 +176,16 @@ impl Ue {
                 .ies
                 .set(iei::ALLOWED_NSSAI, Nssai(self.allowed_nssai()).encode())
                 .expect("defined");
+            if let Some(rejected) = self.rejected_nssai() {
+                command.ies.set(iei::REJECTED_NSSAI, rejected).expect("defined");
+            }
+            let pending = self.pending_nssai();
+            if !pending.is_empty() {
+                command
+                    .ies
+                    .set(iei::PENDING_NSSAI, Nssai(pending).encode())
+                    .expect("defined");
+            }
             command
                 .ies
                 .set(iei::CONFIGURED_NSSAI, Nssai(self.configured_nssai()).encode())
@@ -156,16 +198,7 @@ impl Ue {
                 .expect("defined");
         }
         tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, new_guti, subscribed, "configuration update");
-        let plain = command.encode().expect("encodes");
-        let timer = Duration::from_secs(self.amf.config.timers.t3555);
-        self.send_pending(Pending {
-            plain,
-            accept: false,
-            timer,
-            deadline: Instant::now(),
-            sent: 0,
-        })
-        .await
+        command.encode().expect("encodes")
     }
 
     /// A REGISTRATION ACCEPT with a new 5G-GUTI, already sent, that waits

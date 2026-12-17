@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use corus_nas::gmm::{GmmBody, GmmMessage};
+use corus_nas::gmm::{GmmBody, GmmMessage, iei};
 use corus_nas::security::header_type;
 
 use super::{Abort, Leave, MAX_RETRANSMISSIONS, Step, Ue, UeEvent};
@@ -36,6 +36,9 @@ pub enum Deregistration {
     /// Another AMF, or the MME, serves the UE: remove its context without
     /// signalling. `moved`: its PDU sessions went with it.
     Local { moved: bool },
+    /// NSSAA left the UE no S-NSSAI: deregister it with #62 and its
+    /// Rejected NSSAI (TS 24.501 §5.4.7.3).
+    NoSlices,
 }
 
 impl Deregistration {
@@ -72,7 +75,12 @@ impl Ue {
             }
             Deregistration::Signalled { reregister } => {
                 self.pending = None;
-                self.deregistration_request(reregister).await?;
+                self.deregistration_request(reregister, false).await?;
+                Err(Abort::Release(cause::deregister()))
+            }
+            Deregistration::NoSlices => {
+                self.pending = None;
+                self.deregistration_request(false, true).await?;
                 Err(Abort::Release(cause::deregister()))
             }
         }
@@ -89,11 +97,23 @@ impl Ue {
     /// DEREGISTRATION REQUEST, until the UE accepts it or T3522 expires the
     /// fifth time (TS 24.501 §5.5.2.3.4): either way the UE is
     /// deregistered. `Err(Abort::Gone)` if the UE's connection is lost.
-    async fn deregistration_request(&mut self, reregister: bool) -> Step<()> {
+    async fn deregistration_request(&mut self, reregister: bool, no_slices: bool) -> Step<()> {
         let deregistration_type = ACCESS_3GPP | if reregister { REREGISTRATION_REQUIRED } else { 0 };
-        let request = GmmMessage::new(GmmBody::DeregistrationRequestUeTerminated { deregistration_type })
-            .encode()
-            .expect("encodes");
+        let mut request = GmmMessage::new(GmmBody::DeregistrationRequestUeTerminated { deregistration_type });
+        // For want of slices (TS 24.501 §5.5.2.3.1).
+        if no_slices {
+            request
+                .ies
+                .set(iei::CAUSE, vec![super::gmm_cause::NO_NETWORK_SLICES_AVAILABLE])
+                .expect("defined");
+            if let Some(rejected) = self.rejected_nssai() {
+                request
+                    .ies
+                    .set(iei::DEREGISTRATION_REJECTED_NSSAI, rejected)
+                    .expect("defined");
+            }
+        }
+        let request = request.encode().expect("encodes");
         let t3522 = Duration::from_secs(self.amf.config.timers.t3522.max(1));
         for _ in 0..=MAX_RETRANSMISSIONS {
             let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &request)?;

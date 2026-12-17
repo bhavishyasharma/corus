@@ -172,6 +172,10 @@ struct NewSubscriber {
     forbidden_tacs: Vec<String>,
     #[serde(default)]
     restricted_rats: Vec<String>,
+    /// Subscribed slices subject to network slice-specific authentication
+    /// and authorization.
+    #[serde(default)]
+    nssaa_slices: Vec<String>,
 }
 
 fn default_amf() -> String {
@@ -212,6 +216,7 @@ async fn create(
         not_allowed_tacs: new.not_allowed_tacs,
         forbidden_tacs: new.forbidden_tacs,
         restricted_rats: new.restricted_rats,
+        nssaa_slices: new.nssaa_slices,
     };
     let credentials = Credentials {
         supi: new.supi.clone(),

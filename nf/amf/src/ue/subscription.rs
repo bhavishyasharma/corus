@@ -25,6 +25,10 @@ pub struct Subscription {
     /// The UE's MSISDN, as a GPSI (`msisdn-…`), if it has one.
     pub msisdn: Option<String>,
     pub restrictions: MobilityRestrictions,
+    /// The subscribed S-NSSAIs subject to network slice-specific
+    /// authentication and authorization (`requiredAuthnAuthz`, TS 29.503
+    /// `AdditionalSnssaiData`).
+    pub nssaa_slices: Vec<SNssai>,
 }
 
 fn snssai(v: &Value) -> Option<SNssai> {
@@ -102,7 +106,15 @@ impl Subscription {
             .filter_map(Value::as_str)
             .find(|g| g.starts_with("msisdn-"))
             .map(str::to_string);
+        let nssaa_slices = am["nssai"]["additionalSnssaiData"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, data)| data["requiredAuthnAuthz"] == true)
+            .filter_map(|(key, _)| snssai_key(key))
+            .collect();
         Subscription {
+            nssaa_slices,
             default_slices: list("defaultSingleNssais"),
             other_slices: list("singleNssais"),
             ue_ambr,

@@ -307,6 +307,25 @@ impl Core {
         Core::start_full("000000000000", 6, true, profile, None, None, None, None, false, None).await
     }
 
+    /// With the subscriber subscribed to `profile`, and the AMF's
+    /// configuration changed by `tweak`.
+    pub async fn start_with_profile_and(profile: Profile, tweak: AmfTweak) -> Self {
+        Core::start_full_with(
+            "000000000000",
+            6,
+            true,
+            profile,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(tweak),
+        )
+        .await
+    }
+
     /// An SMF and a PCF configured with `pcf` (TOML).
     pub async fn start_with_pcf(pcf: &str) -> Self {
         Core::start_full(

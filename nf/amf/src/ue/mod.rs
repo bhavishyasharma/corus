@@ -14,6 +14,7 @@ mod equipment;
 mod handover;
 mod idle;
 mod ladn;
+mod nssaa;
 mod policy;
 pub(crate) mod relocation;
 pub mod restrictions;
@@ -190,6 +191,13 @@ pub enum UeEvent {
     /// (Nudm_SDM_Notification); already noted when a loop of the task
     /// receives it.
     SubscriptionChanged,
+    /// The NSSAAF asked for an S-NSSAI to be authenticated again, or
+    /// revoked it ([`nssaa`]); already noted when a loop of the task
+    /// receives it.
+    Nssaa {
+        s_nssai: SNssai,
+        revoked: bool,
+    },
 }
 
 /// Where the UE is: its TAI and NR cell (from User Location Information).
@@ -285,6 +293,12 @@ pub(crate) struct Ue {
     unauthenticated: bool,
     /// The NSSF's selection for this registration, if it was asked.
     slice_selection: Option<slices::Selection>,
+    /// Network slice-specific authentication and authorization.
+    nssaa: nssaa::Nssaa,
+    /// The gNB has no UE context for the UE, which was connected without
+    /// INITIAL CONTEXT SETUP while it had no Allowed NSSAI: one is set up
+    /// once it has.
+    context_due: bool,
     security: Option<SecurityContext>,
     guti: Option<Guti>,
     /// The UE's previous 5G-GUTI, still valid until it confirms `guti`
@@ -397,6 +411,8 @@ impl Ue {
             emergency: false,
             unauthenticated: false,
             slice_selection: None,
+            nssaa: nssaa::Nssaa::default(),
+            context_due: false,
             security: None,
             guti: None,
             old_guti: None,
@@ -820,7 +836,7 @@ impl Ue {
         }
         self.subscribe_to_changes().await;
         self.select_slices().await;
-        if self.allowed_nssai().is_empty() && !self.emergency {
+        if self.allowed_nssai().is_empty() && self.pending_nssai().is_empty() && !self.emergency {
             tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "no subscribed slice is served");
             self.reject_registration(gmm_cause::NO_NETWORK_SLICES_AVAILABLE).await?;
             return Err(Abort::Release(cause::unspecified()));
@@ -1228,13 +1244,27 @@ impl Ue {
         let accept = accept.encode().expect("encodes");
 
         let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
+        if allowed.is_empty() {
+            // Nothing for the gNB to serve until NSSAA allows a slice: no UE
+            // context yet (TS 23.502 §4.2.9.1).
+            self.context_due = true;
+            self.send_nas(nas).await?;
+        } else {
+            self.set_up_registered_context(nas, &allowed).await?;
+        }
+        self.await_registration_complete(&accept, &guti).await
+    }
+
+    /// INITIAL CONTEXT SETUP REQUEST with the REGISTRATION ACCEPT.
+    async fn set_up_registered_context(&mut self, nas: Vec<u8>, allowed: &[SNssai]) -> Step<()> {
+        let amf = self.amf.clone();
         let kgnb = self.security.as_mut().expect("security established").start_as();
         let pdu = ngap::initial_context_setup_request(
             &amf.config,
             InitialContextSetup {
                 amf_ue_ngap_id: self.amf_ue_ngap_id,
                 ran_ue_ngap_id: self.ran_ue_ngap_id,
-                allowed_nssai: &allowed,
+                allowed_nssai: allowed,
                 ue_security_capability: self.ue_security_capability.as_ref().expect("checked"),
                 kgnb,
                 nas,
@@ -1245,10 +1275,13 @@ impl Ue {
                 mobility_restrictions: self.mobility_restriction_list(),
             },
         );
-        self.send_ngap(&pdu).await?;
+        self.send_ngap(&pdu).await
+    }
 
-        // Wait for the context setup outcome and REGISTRATION COMPLETE, in
-        // either order.
+    /// Wait for the context setup outcome and REGISTRATION COMPLETE, in
+    /// either order, sending `accept` again on T3550 expiry.
+    async fn await_registration_complete(&mut self, accept: &[u8], guti: &Guti) -> Step<()> {
+        let amf = self.amf.clone();
         let mut retransmissions = 0;
         let mut setup_done = false;
         loop {
@@ -1262,7 +1295,7 @@ impl Ue {
                         );
                         return Err(Abort::Release(cause::unspecified()));
                     }
-                    let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &accept)?;
+                    let nas = self.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, accept)?;
                     self.send_nas(nas).await?;
                 }
                 Ok(None) | Ok(Some(UeEvent::N2Lost(_))) => return Err(Abort::Gone),
@@ -1306,7 +1339,8 @@ impl Ue {
                     | UeEvent::RelocationCancelled
                     // Noted by `recv`, acted on once registered.
                     | UeEvent::Deregister(_)
-                    | UeEvent::SubscriptionChanged,
+                    | UeEvent::SubscriptionChanged
+                    | UeEvent::Nssaa { .. },
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -1333,7 +1367,16 @@ impl Ue {
             // 3GPP access; SMS over NAS allowed if it is activated (TS
             // 24.501 §9.11.3.6).
             // Registered for emergency services: bit 6.
-            result: vec![0x01 | if self.smsf.is_some() { 0x08 } else { 0 } | if self.emergency { 0x20 } else { 0 }],
+            // NSSAA to be performed, with no S-NSSAI allowed meanwhile: bit 5.
+            result: vec![
+                0x01 | if self.smsf.is_some() { 0x08 } else { 0 }
+                    | if self.emergency { 0x20 } else { 0 }
+                    | if self.allowed_nssai().is_empty() && !self.pending_nssai().is_empty() {
+                        0x10
+                    } else {
+                        0
+                    },
+            ],
         });
         if let Some(guti) = guti {
             accept
@@ -1354,11 +1397,21 @@ impl Ue {
             .ies
             .set(iei::TAI_LIST, self.tai_list().encode().expect("encodes"))
             .expect("defined");
-        accept
-            .ies
-            .set(iei::ALLOWED_NSSAI, Nssai(self.allowed_nssai()).encode())
-            .expect("defined");
-        if let Some(rejected) = self.slice_selection.as_ref().and_then(slices::Selection::rejected_ie) {
+        let allowed = self.allowed_nssai();
+        if !allowed.is_empty() {
+            accept
+                .ies
+                .set(iei::ALLOWED_NSSAI, Nssai(allowed).encode())
+                .expect("defined");
+        }
+        let pending = self.pending_nssai();
+        if !pending.is_empty() {
+            accept
+                .ies
+                .set(iei::PENDING_NSSAI, Nssai(pending).encode())
+                .expect("defined");
+        }
+        if let Some(rejected) = self.rejected_nssai() {
             accept.ies.set(iei::REJECTED_NSSAI, rejected).expect("defined");
         }
         // The slices the UE may use in this PLMN, when it asked for none or
@@ -1488,7 +1541,30 @@ impl Ue {
         allowed
     }
 
+    /// The Rejected NSSAI IE's value, if any S-NSSAI is rejected: by the
+    /// NSSF, or for failed NSSAA.
+    fn rejected_nssai(&self) -> Option<Vec<u8>> {
+        let mut rejected = self
+            .slice_selection
+            .as_ref()
+            .map(|s| s.rejected.clone())
+            .unwrap_or_default();
+        rejected.extend(self.nssaa_rejected());
+        slices::Selection {
+            allowed: Vec::new(),
+            rejected,
+        }
+        .rejected_ie()
+    }
+
+    /// The Allowed NSSAI of the subscription, without the S-NSSAIs NSSAA
+    /// has not allowed.
     fn subscribed_allowed_nssai(&self) -> Vec<SNssai> {
+        self.nssaa_allowed(self.candidate_nssai())
+    }
+
+    /// The S-NSSAIs the UE would be allowed but for NSSAA.
+    fn candidate_nssai(&self) -> Vec<SNssai> {
         if let Some(selection) = &self.slice_selection {
             return selection.allowed.clone();
         }
@@ -1624,6 +1700,7 @@ impl Ue {
         // The UE's kept context is renewed before it would expire.
         let renew = self.amf.mobile_reachable() / 2;
         loop {
+            self.advance_nssaa().await?;
             if let Some(deregistration) = self.deregistration.take() {
                 return self.network_deregistration(deregistration).await;
             }
@@ -1637,9 +1714,16 @@ impl Ue {
             self.follow_location().await?;
             self.keep(true, false);
             let renew_at = tokio::time::Instant::now() + renew;
-            let wake = self.pending_deadline().map_or(renew_at, |d| d.min(renew_at));
+            let wake = [self.pending_deadline(), self.nssaa.deadline()]
+                .into_iter()
+                .flatten()
+                .fold(renew_at, tokio::time::Instant::min);
             let event = match tokio::time::timeout_at(wake, self.recv()).await {
                 Ok(event) => event,
+                Err(_) if self.nssaa.deadline().is_some_and(|d| d <= tokio::time::Instant::now()) => {
+                    self.nssaa_expired().await?;
+                    continue;
+                }
                 Err(_)
                     if self
                         .pending_deadline()
@@ -1660,6 +1744,7 @@ impl Ue {
                 Some(UeEvent::N2Lost(_) | UeEvent::ReleaseComplete | UeEvent::ReleaseRequest(_))
             ) {
                 self.pending = None;
+                self.nssaa.connection_lost();
             }
             match event {
                 None | Some(UeEvent::Superseded) => return Err(Abort::Gone),
@@ -1729,7 +1814,8 @@ impl Ue {
                     | UeEvent::RelocationCancelled
                     // Acted on at the top of the loop.
                     | UeEvent::Deregister(_)
-                    | UeEvent::SubscriptionChanged,
+                    | UeEvent::SubscriptionChanged
+                    | UeEvent::Nssaa { .. },
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::SessionN2(n2)) => self.session_n2_info(n2).await,
@@ -1776,6 +1862,9 @@ impl Ue {
                         } => {
                             self.ul_nas_transport(message.ies, payload_container_type, payload_container)
                                 .await?;
+                        }
+                        GmmBody::NssaaComplete { s_nssai, eap_message } => {
+                            self.nssaa_complete(s_nssai, eap_message).await?;
                         }
                         GmmBody::RegistrationComplete | GmmBody::ConfigurationUpdateComplete => {}
                         GmmBody::Status { cause } => {
@@ -1873,6 +1962,10 @@ impl Ue {
                 UeEvent::SubscriptionChanged => {
                     self.subscription_stale = true;
                     return Some(UeEvent::SubscriptionChanged);
+                }
+                UeEvent::Nssaa { s_nssai, revoked } => {
+                    self.nssaa_notified(s_nssai, revoked);
+                    return Some(UeEvent::Nssaa { s_nssai, revoked });
                 }
                 UeEvent::NasNotDelivered { nas, handover } => {
                     self.not_delivered(&nas, handover);

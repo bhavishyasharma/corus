@@ -344,8 +344,17 @@ impl Ue {
                 "rejected": s.rejected.iter().map(|(n, c)| json!([snssai_json(n), c])).collect::<Vec<_>>(),
             });
         }
+        if !self.nssaa.status.is_empty() {
+            amf["nssaa"] = self
+                .nssaa
+                .status
+                .iter()
+                .map(|(n, ok)| json!([snssai_json(n), ok]))
+                .collect();
+        }
         if let Some(s) = &self.subscription {
             amf["subscription"] = json!({
+                "nssaaSlices": s.nssaa_slices.iter().map(snssai_json).collect::<Vec<_>>(),
                 "defaultSlices": s.default_slices.iter().map(snssai_json).collect::<Vec<_>>(),
                 "otherSlices": s.other_slices.iter().map(snssai_json).collect::<Vec<_>>(),
                 "defaultDnns": s.default_dnns.iter().map(|(n, d)| json!([snssai_json(n), d])).collect::<Vec<_>>(),
@@ -451,6 +460,7 @@ impl Ue {
             dnns: s.get("dnns").map(pairs),
             msisdn: c["gpsiList"][0].as_str().map(str::to_string),
             restrictions: super::restrictions::MobilityRestrictions::from_ue_context(c),
+            nssaa_slices: snssais(&s["nssaaSlices"]),
         });
         let am_policy = c["pcfAmPolicyUri"].as_str().map(|uri| AmPolicy {
             uri: uri.to_string(),
@@ -488,6 +498,12 @@ impl Ue {
         ue.drx = a["drx"].as_u64().and_then(|d| u8::try_from(d).ok());
         ue.sdm_subscription = a["sdmSubscription"].as_str().map(str::to_string);
         ue.nssai_due = a["nssaiDue"].as_bool().unwrap_or(false);
+        ue.nssaa.status = a["nssaa"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some((snssai(&p[0])?, p[1].as_bool()?)))
+            .collect();
         ue.udm_registered = a["udmRegistered"].as_bool().unwrap_or(false);
         ue.emergency = a["emergencyRegistered"].as_bool().unwrap_or(false);
         ue.unauthenticated = a["unauthenticated"].as_bool().unwrap_or(false);

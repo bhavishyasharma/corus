@@ -625,6 +625,26 @@ impl Amf {
         }
     }
 
+    /// The NSSAAF's apiRoot (Nnssaaf_NSSAA, TS 29.526): configured, or
+    /// discovered.
+    pub(crate) async fn nssaaf_api_root(&self) -> Option<String> {
+        if let Some(root) = &self.config.nssaaf.api_root {
+            return Some(root.trim_end_matches('/').to_string());
+        }
+        match self
+            .nrf
+            .as_ref()?
+            .discover_api_root("NSSAAF", "AMF", "nnssaaf-nssaa")
+            .await
+        {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!(error = %e, "NSSAAF discovery failed");
+                None
+            }
+        }
+    }
+
     /// Tell the NSSF which slices this AMF supports in each of its TAs
     /// (Nnssf_NSSAIAvailability Update, TS 29.531 §5.3.2.2.2), trying for
     /// a while if it is not there yet.

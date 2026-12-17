@@ -434,8 +434,32 @@ log, so the gNB waits for an answer that never comes.
   §5.3.9); no GUAMI list or S-NSSAI list in OVERLOAD START; no Time to
   Wait in NG SETUP FAILURE; AMF STATUS INDICATION carries no Timer
   Approach for GUAMI Removal or backup AMF name.
-- [ ] **F5** Network slice-specific authentication (TS 23.502 §4.2.9):
+- [x] **F5** Network slice-specific authentication (TS 23.502 §4.2.9):
   with an NSSAAF (NF roadmap 11).
+  Done, the AMF side (`ue/nssaa.rs`): the subscription's S-NSSAIs with
+  `requiredAuthnAuthz` (`AdditionalSnssaiData`; `Profile` `nssaa_slices`,
+  UDR CLI `--nssaa-slice`, console API) stay out of the Allowed NSSAI
+  until NSSAA succeeds. REGISTRATION ACCEPT lists them as the Pending
+  NSSAI, with the NSSAA to be performed indicator when nothing else is
+  allowed; the UE then gets no INITIAL CONTEXT SETUP until a slice is
+  allowed (TS 24.501 §5.5.1.2.4). Once the UE is registered, and on each
+  later connection while any is pending, the AMF runs NSSAA one S-NSSAI at
+  a time. It sends EAP-Request/Identity in NETWORK SLICE-SPECIFIC
+  AUTHENTICATION COMMAND (T3575, five tries), creates the NSSAAF's slice
+  authentication context with the UE's identity and the GPSI, relays EAP
+  until the NSSAAF's result, and sends RESULT (§5.4.7). Then a
+  CONFIGURATION UPDATE COMMAND gives the new Allowed NSSAI, with failures
+  rejected #3; with nothing allowed, the UE is deregistered #62 with its
+  Rejected NSSAI. The NSSAAF's re-authentication and revocation
+  notifications (TS 29.526 `reauthNotifUri`, `revocNotifUri`) run NSSAA
+  again or reject the S-NSSAI, whose PDU sessions are released. Outcomes are kept in the UDSF context. The
+  NSSAAF is configured (`nssaaf.api-root`) or discovered. Not done:
+  corus has no NSSAAF yet (NF roadmap 11), so tests use a stand-in. No
+  GPSI, an unreachable NSSAAF, or no answer from the UE fails the S-NSSAI
+  rather than leaving it pending. A UE in CM-IDLE is not paged for
+  re-authentication or revocation: it is handled at the UE's next
+  connection. Outcomes do not go to another AMF set in a UE context
+  transfer. No NSSAA for non-3GPP access.
 - [ ] **F6** EPS interworking over N26 (TS 23.502 §4.11): EBI allocation
   (Namf_Communication EBIAssignment) and the AMF side of mobility to and
   from EPS. Waits on SMF F11.

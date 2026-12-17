@@ -70,7 +70,7 @@ impl Ue {
         let now_ambr = self.ue_ambr();
         tracing::info!(%supi, allowed = ?now_allowed, ue_ambr = ?now_ambr, "subscription changed");
 
-        if now_allowed.is_empty() {
+        if now_allowed.is_empty() && self.pending_nssai().is_empty() {
             tracing::warn!(%supi, "no subscribed slice is served any more");
             self.deregistration = Some(Deregistration::Signalled { reregister: true });
             return Ok(());

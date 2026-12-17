@@ -7,7 +7,7 @@
 use crate::buf::{Reader, put_lv, put_lve};
 use crate::ie_tables as t;
 use crate::ies::{IeSpec, Ies};
-use crate::types::{MobileIdentity, NasSecurityAlgorithms, Ngksi, UeSecurityCapability};
+use crate::types::{MobileIdentity, NasSecurityAlgorithms, Ngksi, SNssai, UeSecurityCapability};
 use crate::{EPD_5GMM, Error};
 
 /// Message types (TS 24.501 Table 9.7.1).
@@ -35,6 +35,9 @@ pub mod message_type {
     pub const SECURITY_MODE_COMMAND: u8 = 0x5d;
     pub const SECURITY_MODE_COMPLETE: u8 = 0x5e;
     pub const SECURITY_MODE_REJECT: u8 = 0x5f;
+    pub const NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMMAND: u8 = 0x50;
+    pub const NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMPLETE: u8 = 0x51;
+    pub const NETWORK_SLICE_SPECIFIC_AUTHENTICATION_RESULT: u8 = 0x52;
     pub const STATUS: u8 = 0x64;
     pub const UL_NAS_TRANSPORT: u8 = 0x67;
     pub const DL_NAS_TRANSPORT: u8 = 0x68;
@@ -55,6 +58,11 @@ pub mod iei {
     pub const TAI_LIST: u8 = 0x54;
     pub const ALLOWED_NSSAI: u8 = 0x15;
     pub const REJECTED_NSSAI: u8 = 0x11;
+    /// Pending NSSAI (TS 24.501 §9.11.3.37A): the S-NSSAIs awaiting network
+    /// slice-specific authentication and authorization.
+    pub const PENDING_NSSAI: u8 = 0x39;
+    /// Rejected NSSAI in DEREGISTRATION REQUEST (UE terminated).
+    pub const DEREGISTRATION_REJECTED_NSSAI: u8 = 0x6d;
     pub const UPDATE_TYPE_5GS: u8 = 0x53;
     pub const T3512: u8 = 0x5e;
     pub const NETWORK_FEATURE_SUPPORT: u8 = 0x21;
@@ -202,6 +210,20 @@ pub enum GmmBody {
     SecurityModeReject {
         cause: u8,
     },
+    /// NETWORK SLICE-SPECIFIC AUTHENTICATION COMMAND, COMPLETE and RESULT
+    /// (TS 24.501 §8.2.31 to §8.2.33): an EAP message for an S-NSSAI.
+    NssaaCommand {
+        s_nssai: SNssai,
+        eap_message: Vec<u8>,
+    },
+    NssaaComplete {
+        s_nssai: SNssai,
+        eap_message: Vec<u8>,
+    },
+    NssaaResult {
+        s_nssai: SNssai,
+        eap_message: Vec<u8>,
+    },
     Status {
         cause: u8,
     },
@@ -315,6 +337,19 @@ impl GmmMessage {
             m::SECURITY_MODE_COMPLETE => GmmBody::SecurityModeComplete,
             m::SECURITY_MODE_REJECT => GmmBody::SecurityModeReject { cause: r.u8()? },
             m::STATUS => GmmBody::Status { cause: r.u8()? },
+            m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMMAND
+            | m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMPLETE
+            | m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_RESULT => {
+                let s_nssai = SNssai::decode(r.lv()?)?;
+                let eap_message = r.lve()?.to_vec();
+                match message_type {
+                    m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMMAND => GmmBody::NssaaCommand { s_nssai, eap_message },
+                    m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMPLETE => {
+                        GmmBody::NssaaComplete { s_nssai, eap_message }
+                    }
+                    _ => GmmBody::NssaaResult { s_nssai, eap_message },
+                }
+            }
             m::UL_NAS_TRANSPORT => GmmBody::UlNasTransport {
                 payload_container_type: r.u8()? & 0x0f,
                 payload_container: r.lve()?.to_vec(),
@@ -402,6 +437,12 @@ impl GmmMessage {
                 out.push(payload_container_type & 0x0f);
                 put_lve(&mut out, payload_container)?;
             }
+            GmmBody::NssaaCommand { s_nssai, eap_message }
+            | GmmBody::NssaaComplete { s_nssai, eap_message }
+            | GmmBody::NssaaResult { s_nssai, eap_message } => {
+                put_lv(&mut out, &s_nssai.encode())?;
+                put_lve(&mut out, eap_message)?;
+            }
             GmmBody::Other { rest, .. } => out.extend_from_slice(rest),
             GmmBody::RegistrationComplete
             | GmmBody::DeregistrationAcceptUeOriginating
@@ -445,6 +486,9 @@ impl GmmBody {
             GmmBody::SecurityModeCommand { .. } => m::SECURITY_MODE_COMMAND,
             GmmBody::SecurityModeComplete => m::SECURITY_MODE_COMPLETE,
             GmmBody::SecurityModeReject { .. } => m::SECURITY_MODE_REJECT,
+            GmmBody::NssaaCommand { .. } => m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMMAND,
+            GmmBody::NssaaComplete { .. } => m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMPLETE,
+            GmmBody::NssaaResult { .. } => m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_RESULT,
             GmmBody::Status { .. } => m::STATUS,
             GmmBody::UlNasTransport { .. } => m::UL_NAS_TRANSPORT,
             GmmBody::DlNasTransport { .. } => m::DL_NAS_TRANSPORT,
@@ -481,6 +525,9 @@ fn table(message_type: u8) -> &'static [IeSpec] {
         m::SECURITY_MODE_COMPLETE => t::SECURITY_MODE_COMPLETE,
         m::SECURITY_MODE_REJECT => t::SECURITY_MODE_REJECT,
         m::STATUS => t::GMM_STATUS,
+        m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMMAND => t::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMMAND,
+        m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMPLETE => t::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_COMPLETE,
+        m::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_RESULT => t::NETWORK_SLICE_SPECIFIC_AUTHENTICATION_RESULT,
         m::UL_NAS_TRANSPORT => t::UL_NAS_TRANSPORT,
         m::DL_NAS_TRANSPORT => t::DL_NAS_TRANSPORT,
         _ => &[],

@@ -335,7 +335,7 @@ impl Ue {
                     }
                 }
                 // Acted on at the top of the loop.
-                UeEvent::Deregister(_) | UeEvent::SubscriptionChanged => {}
+                UeEvent::Deregister(_) | UeEvent::SubscriptionChanged | UeEvent::Nssaa { .. } => {}
                 // Left over from the released connection.
                 other => tracing::debug!(event = ?std::mem::discriminant(&other), "ignored in CM-IDLE"),
             }
@@ -594,6 +594,14 @@ impl Ue {
     /// sessions' user plane, then wait for the gNB's answer: the UE is in
     /// CM-CONNECTED.
     pub(super) async fn context_setup(&mut self, nas: Vec<u8>, setup: Vec<(u8, SNssai, Vec<u8>)>) -> Step<()> {
+        if self.allowed_nssai().is_empty() && setup.is_empty() {
+            // Only S-NSSAIs pending NSSAA: no UE context in the gNB until
+            // one is allowed ([`super::nssaa`]).
+            self.context_due = true;
+            self.send_nas(nas).await?;
+            tracing::info!(amf_ue_ngap_id = self.amf_ue_ngap_id, supi = ?self.supi, "CM-CONNECTED, no UE context");
+            return Ok(());
+        }
         let kgnb = self
             .security
             .as_mut()

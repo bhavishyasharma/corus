@@ -118,6 +118,10 @@ struct AddArgs {
     /// A RAT the subscriber may not use, such as EUTRA (repeatable).
     #[arg(long = "restricted-rat")]
     restricted_rats: Vec<String>,
+    /// A subscribed slice subject to network slice-specific authentication
+    /// and authorization (repeatable).
+    #[arg(long = "nssaa-slice")]
+    nssaa_slices: Vec<String>,
 }
 
 #[tokio::main]
@@ -163,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
                         not_allowed_tacs,
                         forbidden_tacs,
                         restricted_rats,
+                        nssaa_slices,
                     } = *args;
                     let created = provision::add(
                         &store,
@@ -189,6 +194,7 @@ async fn main() -> anyhow::Result<()> {
                         not_allowed_tacs,
                         forbidden_tacs,
                         restricted_rats,
+                        nssaa_slices,
                         ..Default::default()
                     };
                     provision::set_profile(&store, &supi, &profile).await?;

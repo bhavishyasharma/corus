@@ -88,6 +88,10 @@ pub struct Profile {
     pub not_allowed_tacs: Vec<String>,
     pub forbidden_tacs: Vec<String>,
     pub restricted_rats: Vec<String>,
+    /// Those of `slices` subject to network slice-specific authentication
+    /// and authorization (TS 23.501 §5.15.10): `requiredAuthnAuthz` in
+    /// their `additionalSnssaiData` (TS 29.503).
+    pub nssaa_slices: Vec<String>,
 }
 
 impl Default for Profile {
@@ -104,6 +108,7 @@ impl Default for Profile {
             not_allowed_tacs: Vec::new(),
             forbidden_tacs: Vec::new(),
             restricted_rats: Vec::new(),
+            nssaa_slices: Vec::new(),
         }
     }
 }
@@ -147,6 +152,15 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
         "nssai": { "defaultSingleNssais": slices.iter().map(|(j, _)| j).collect::<Vec<_>>() },
         "subscribedUeAmbr": { "uplink": p.ue_ambr, "downlink": p.ue_ambr },
     });
+    if !p.nssaa_slices.is_empty() {
+        let mut additional = serde_json::Map::new();
+        for spec in &p.nssaa_slices {
+            anyhow::ensure!(p.slices.contains(spec), "NSSAA slice {spec:?} is not subscribed");
+            let (_, key) = slice(spec)?;
+            additional.insert(key, json!({ "requiredAuthnAuthz": true }));
+        }
+        am["nssai"]["additionalSnssaiData"] = additional.into();
+    }
     if let Some(msisdn) = &p.msisdn {
         am["gpsis"] = json!([format!("msisdn-{msisdn}")]);
     }

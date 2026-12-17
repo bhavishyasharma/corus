@@ -41,6 +41,7 @@ pub struct Config {
     pub udm: UdmConfig,
     pub pcf: PcfConfig,
     pub nssf: NssfConfig,
+    pub nssaaf: NssaafConfig,
     pub smsf: SmsfConfig,
     pub eir: EirConfig,
     pub udsf: UdsfConfig,
@@ -145,6 +146,7 @@ impl Default for Config {
             udm: UdmConfig::default(),
             pcf: PcfConfig::default(),
             nssf: NssfConfig::default(),
+            nssaaf: NssaafConfig::default(),
             smsf: SmsfConfig::default(),
             eir: EirConfig::default(),
             udsf: UdsfConfig::default(),
@@ -318,6 +320,15 @@ pub struct UdsfConfig {
 pub struct NssfConfig {
     /// A fixed NSSF apiRoot. If unset, the NSSF is discovered through the
     /// NRF; without either, the AMF selects slices itself.
+    pub api_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct NssaafConfig {
+    /// A fixed NSSAAF apiRoot. If unset, the NSSAAF is discovered through
+    /// the NRF; without either, network slice-specific authentication and
+    /// authorization fails, and the S-NSSAIs subject to it are rejected.
     pub api_root: Option<String>,
 }
 

@@ -9,7 +9,9 @@
 //! notice that a kept UE context expired (`RecordNotification` of the
 //! Record's `callbackReference`, TS 29.598 §5.2.2.2.8), which implicitly
 //! deregisters the UE ([`crate::ue::context`]); and the SMF's notice that
-//! it released an SM context (TS 29.502 §5.2.2.5).
+//! it released an SM context (TS 29.502 §5.2.2.5); and the NSSAAF's
+//! re-authentication and revocation notifications for an S-NSSAI (TS
+//! 29.526 §5.2.2.3, §5.2.2.4).
 
 use std::sync::Arc;
 
@@ -32,11 +34,53 @@ pub fn router(amf: Arc<Amf>) -> Router {
         .route("/namf-callback/v1/{supi}/sdm-change", post(sdm_change))
         .route("/namf-callback/v1/ue-contexts/{supi}/expiry", post(ue_context_expired))
         .route("/namf-callback/v1/n2-notify/{supi}", post(n2_notify))
+        .route("/namf-callback/v1/nssaa/{supi}/{kind}", post(nssaa_notify))
         .route(
             "/namf-callback/v1/sm-context-status/{supi}/{psi}",
             post(sm_context_status),
         )
         .with_state(amf)
+}
+
+/// `SliceAuthReauthNotification` or `SliceAuthRevocNotification` from the
+/// NSSAAF (TS 29.526 §5.2.2.3, §5.2.2.4), at the `reauthNotifUri` or
+/// `revocNotifUri` the AMF gave: the UE's task authenticates the S-NSSAI
+/// again, or no longer allows it.
+async fn nssaa_notify(
+    State(amf): State<Arc<Amf>>,
+    Path((supi, kind)): Path<(String, String)>,
+    uri: http::Uri,
+    Json(notification): Json<Value>,
+) -> Result<Response, SbiError> {
+    let (expected, revoked) = match kind.as_str() {
+        "reauth" => ("SLICE_RE_AUTH", false),
+        "revocation" => ("SLICE_REVOCATION", true),
+        _ => return Err(SbiError::new(Cause::ResourceUriStructureNotFound, "no such callback")),
+    };
+    if notification["notifType"] != expected {
+        return Err(
+            SbiError::new(Cause::MandatoryIeIncorrect, format!("notifType is not {expected}"))
+                .with_invalid_param("/notifType", "unexpected"),
+        );
+    }
+    let Some(s_nssai) = crate::ue::context::snssai(&notification["snssai"]) else {
+        return Err(SbiError::new(Cause::MandatoryIeIncorrect, "no valid snssai")
+            .with_invalid_param("/snssai", "missing or invalid"));
+    };
+    let not_found = || {
+        SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
+            format!("no UE context {supi}"),
+        )
+    };
+    let ue = match amf.ue_for_sbi(&supi, &uri).await.ok_or_else(not_found)? {
+        ForSbi::Ue(ue) => ue,
+        ForSbi::Redirect(redirect) => return Ok(redirect),
+    };
+    ue.send(UeEvent::Nssaa { s_nssai, revoked })
+        .await
+        .map_err(|_| not_found())?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `SmContextStatusNotification` from the SMF (TS 29.502 §5.2.2.5, at the
