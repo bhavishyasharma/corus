@@ -80,6 +80,15 @@ impl Core {
             .unwrap();
     }
 
+    async fn stored_sqn_opt(&self) -> Option<String> {
+        let sub = self
+            .store
+            .get(&Key::new(SUPI, "authentication-subscription"))
+            .await
+            .unwrap()?;
+        sub["sequenceNumber"]["sqn"].as_str().map(str::to_string)
+    }
+
     async fn stored_sqn(&self) -> u64 {
         let sub = self
             .store
@@ -285,4 +294,89 @@ async fn auth_events_are_recorded_and_removed() {
         .unwrap();
     assert_eq!(removed.status, StatusCode::NO_CONTENT);
     assert!(core.store.get(&status_key).await.unwrap().is_none());
+}
+
+impl Core {
+    async fn generate_hss_av(&self, auth_type: &str, request: Value) -> Result<Value, ClientError> {
+        let url = format!("{}/{SUPI}/hss-security-information/{auth_type}/generate-av", self.ueau);
+        Ok(self.client.post::<_, Value>(&url, &request).await?.body.unwrap())
+    }
+}
+
+/// What the ISIM does with an IMS AKA vector's RAND and AUTN (TS 33.203
+/// §6.1, TS 33.102 §6.3.3): check MAC-A and the AMF, and return the SQN.
+fn isim_side(av: &Value) -> u64 {
+    let m = usim();
+    let rand: [u8; 16] = h(av["rand"].as_str().unwrap());
+    let autn: [u8; 16] = h(av["autn"].as_str().unwrap());
+    let out = m.f2345(&rand);
+    let sqn: [u8; 6] = std::array::from_fn(|i| autn[i] ^ out.ak[i]);
+    let (xmac, _) = m.f1(&rand, &sqn, &autn[6..8].try_into().unwrap());
+    assert_eq!(xmac, autn[8..16], "MAC-A verifies");
+    assert_eq!(autn[6..8], [0x00, 0x00], "AMF separation bit 0 outside E-UTRAN and NR");
+    assert_eq!(av["xres"], hex::encode(out.res));
+    assert_eq!(av["ck"], hex::encode(out.ck));
+    assert_eq!(av["ik"], hex::encode(out.ik));
+    sqn_from_bytes(&sqn)
+}
+
+#[tokio::test]
+async fn ims_aka_vectors_for_the_hss() {
+    let core = Core::start().await;
+    core.provision(Some("000000000020")).await;
+
+    let request = json!({ "hssAuthType": "IMS_AKA", "numOfRequestedVectors": 3 });
+    let result = core.generate_hss_av("IMS_AKA", request.clone()).await.unwrap();
+    let vectors = result["hssAuthenticationVectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 3);
+    let sqns: Vec<u64> = vectors.iter().map(isim_side).collect();
+    assert!(vectors.iter().all(|v| v["avType"] == "IMS_AKA"));
+    assert_eq!(sqns, [0x40, 0x60, 0x80], "consecutive SEQs");
+    assert_eq!(core.stored_sqn().await, 0x80, "the UDR holds the last SQN used");
+
+    // 5G and IMS share the SQN.
+    let five_g = core.generate(SUPI, None).await.unwrap();
+    assert_eq!(ue_side(&five_g["authenticationVector"]).0, 0xa0);
+
+    // Resynchronisation from the ISIM's AUTS.
+    let rand: [u8; 16] = h(vectors[0]["rand"].as_str().unwrap());
+    let m = usim();
+    let sqn_ms = sqn_bytes(0x2000);
+    let ak_star = m.f5_star(&rand);
+    let (_, mac_s) = m.f1(&rand, &sqn_ms, &[0, 0]);
+    let mut auts = [0u8; 14];
+    for i in 0..6 {
+        auts[i] = sqn_ms[i] ^ ak_star[i];
+    }
+    auts[6..].copy_from_slice(&mac_s);
+    let resync = json!({
+        "hssAuthType": "IMS_AKA",
+        "numOfRequestedVectors": 1,
+        "resynchronizationInfo": { "rand": hex::encode(rand), "auts": hex::encode(auts) },
+    });
+    let result = core.generate_hss_av("IMS_AKA", resync).await.unwrap();
+    assert_eq!(isim_side(&result["hssAuthenticationVectors"][0]), 0x2020);
+    assert_eq!(core.stored_sqn().await, 0x2020);
+}
+
+#[tokio::test]
+async fn ims_aka_errors() {
+    let core = Core::start().await;
+    let request = json!({ "hssAuthType": "IMS_AKA", "numOfRequestedVectors": 1 });
+    let err = problem(core.generate_hss_av("IMS_AKA", request.clone()).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    assert_eq!(err.cause(), Some("USER_NOT_FOUND"));
+
+    core.provision(None).await;
+    let err = problem(core.generate_hss_av("GBA_AKA", request).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "path and body disagree");
+
+    let gba = json!({ "hssAuthType": "GBA_AKA", "numOfRequestedVectors": 1 });
+    let err = problem(core.generate_hss_av("GBA_AKA", gba).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::NOT_IMPLEMENTED);
+
+    let many = json!({ "hssAuthType": "IMS_AKA", "numOfRequestedVectors": 6 });
+    let err = problem(core.generate_hss_av("IMS_AKA", many).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(core.stored_sqn_opt().await, None, "no SQN claimed");
 }

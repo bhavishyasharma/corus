@@ -1,6 +1,8 @@
 //! The `Nudm_UEAuthentication` service (TS 29.503 §5.4, §6.3): generating
 //! authentication vectors, for 5G-AKA or EAP-AKA' as the subscription says
-//! (`authenticationMethod`), and recording authentication results.
+//! (`authenticationMethod`), and recording authentication results; and
+//! for the HSS, IMS AKA vectors (GetHssAv, TS 23.632 §5.5.1), so the
+//! subscriber's keys and SQN stay in one place for 5G and IMS.
 
 use std::sync::Arc;
 
@@ -11,7 +13,10 @@ use axum::routing::{post, put};
 use corus_crypto::aka::{self, next_sqn, sqn_bytes, sqn_from_bytes};
 use corus_crypto::milenage::Milenage;
 use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::{AuthEvent, AuthenticationInfoRequest, AuthenticationInfoResult, AuthenticationSubscription};
+use corus_sbi_models::{
+    AuthEvent, AuthenticationInfoRequest, AuthenticationInfoResult, AuthenticationSubscription, AvImsGbaEapAka,
+    HssAuthType, HssAuthTypeKnown, HssAuthenticationInfoRequest, HssAuthenticationInfoResult,
+};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::json;
 
@@ -25,11 +30,19 @@ pub const BASE_PATH: &str = "/nudm-ueau/v1";
 /// for the same UE first.
 const SQN_ATTEMPTS: usize = 5;
 
+/// The most vectors one GetHssAv request may ask for (TS 29.503
+/// `NumOfRequestedVectors`).
+const MAX_HSS_VECTORS: u64 = 5;
+
 pub fn router(udm: Arc<Udm>) -> Router {
     Router::new()
         .route(
             &format!("{BASE_PATH}/{{supiOrSuci}}/security-information/generate-auth-data"),
             post(generate_auth_data),
+        )
+        .route(
+            &format!("{BASE_PATH}/{{supi}}/hss-security-information/{{hssAuthType}}/generate-av"),
+            post(generate_hss_av),
         )
         .route(&format!("{BASE_PATH}/{{supi}}/auth-events"), post(confirm_auth))
         .route(
@@ -51,10 +64,13 @@ async fn generate_auth_data(
     let supi = suci::resolve(&supi_or_suci)?;
     let serving_network_name = request.serving_network_name.to_string();
 
-    let (credentials, sqn) = claim_sqn(&udm, &supi, &request).await?;
-
-    let mut rand = [0u8; 16];
-    getrandom::fill(&mut rand).map_err(|e| SbiError::new(Cause::SystemFailure, format!("no randomness: {e}")))?;
+    let resync = request
+        .resynchronization_info
+        .as_ref()
+        .map(|r| (r.rand.to_string(), r.auts.to_string()));
+    let (credentials, sqns) = claim_sqns(&udm, &supi, resync, 1, Use::FiveG).await?;
+    let sqn = sqns[0];
+    let rand = fresh_rand()?;
     if credentials.eap_aka_prime {
         let av = aka::generate_eap_av(
             &credentials.milenage,
@@ -105,6 +121,80 @@ async fn generate_auth_data(
         .map_err(|e| SbiError::new(Cause::SystemFailure, format!("building the result: {e}")))
 }
 
+/// `POST /{supi}/hss-security-information/{hssAuthType}/generate-av`: the
+/// HSS asks for IMS AKA vectors (TS 29.503 §5.4.2.4, TS 33.203 §6.1): RAND,
+/// XRES, CK, IK and AUTN, as UMTS AKA computes them (TS 33.102 §6.3.2),
+/// with the AMF separation bit 0 since the access is not E-UTRAN or NR
+/// (TS 33.102 Annex H). With `resynchronizationInfo`, the SQN is first
+/// resynchronised from the UE's AUTS, as for 5G.
+async fn generate_hss_av(
+    State(udm): State<Arc<Udm>>,
+    Path((supi, auth_type)): Path<(String, String)>,
+    Json(request): Json<HssAuthenticationInfoRequest>,
+) -> Result<Json<HssAuthenticationInfoResult>, SbiError> {
+    if request.hss_auth_type.to_string() != auth_type {
+        return Err(
+            SbiError::new(Cause::MandatoryIeIncorrect, "hssAuthType differs from the path")
+                .with_invalid_param("/hssAuthType", "differs from the path"),
+        );
+    }
+    if !matches!(request.hss_auth_type, HssAuthType::Known(HssAuthTypeKnown::ImsAka)) {
+        return Err(SbiError::without_cause(
+            StatusCode::NOT_IMPLEMENTED,
+            format!("{auth_type} vectors are not supported; only IMS_AKA is"),
+        ));
+    }
+    let count = request.num_of_requested_vectors.get();
+    if count > MAX_HSS_VECTORS {
+        return Err(SbiError::new(Cause::MandatoryIeIncorrect, "too many vectors requested")
+            .with_invalid_param("/numOfRequestedVectors", "at most 5"));
+    }
+    let resync = request
+        .resynchronization_info
+        .as_ref()
+        .map(|r| (r.rand.to_string(), r.auts.to_string()));
+    let (credentials, sqns) = claim_sqns(&udm, &supi, resync, count as usize, Use::Ims).await?;
+
+    let amf = [credentials.amf[0] & 0x7f, credentials.amf[1]];
+    let mut vectors = Vec::with_capacity(sqns.len());
+    for &sqn in &sqns {
+        let av = aka::generate_umts_av(&credentials.milenage, &sqn_bytes(sqn), &amf, &fresh_rand()?);
+        let av = json!({
+            "avType": "IMS_AKA",
+            "rand": hex::encode(av.rand),
+            "xres": hex::encode(av.xres),
+            "autn": hex::encode(av.autn),
+            "ck": hex::encode(av.ck),
+            "ik": hex::encode(av.ik),
+        });
+        vectors.push(
+            serde_json::from_value::<AvImsGbaEapAka>(av)
+                .map_err(|e| SbiError::new(Cause::SystemFailure, format!("building the result: {e}")))?,
+        );
+    }
+    tracing::info!(%supi, count, last_sqn = sqns.last().copied(), "IMS AKA vectors generated");
+    Ok(Json(HssAuthenticationInfoResult {
+        hss_authentication_vectors: vectors.into(),
+        supported_features: None,
+    }))
+}
+
+fn fresh_rand() -> Result<[u8; 16], SbiError> {
+    let mut rand = [0u8; 16];
+    getrandom::fill(&mut rand).map_err(|e| SbiError::new(Cause::SystemFailure, format!("no randomness: {e}")))?;
+    Ok(rand)
+}
+
+/// What the vectors are for, which decides the authentication methods a
+/// subscription may have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// 5G-AKA or EAP-AKA', as `authenticationMethod` says.
+    FiveG,
+    /// IMS AKA, from the same K, OPc and SQN whatever the 5G method.
+    Ims,
+}
+
 struct Credentials {
     milenage: Milenage,
     amf: [u8; 2],
@@ -112,12 +202,19 @@ struct Credentials {
     eap_aka_prime: bool,
 }
 
-/// Read the subscription and claim the next SQN in the UDR. The claim is a
+/// Read the subscription and claim the next `count` SQNs in the UDR. The claim is a
 /// JSON Patch that `test`s the SQN it read, so two concurrent requests through
 /// different UDMs never hand out the same SQN; the loser re-reads and tries
 /// again after a short random pause. Requests through this UDM take turns
 /// per UE, so they do not contend at all.
-async fn claim_sqn(udm: &Udm, supi: &str, request: &AuthenticationInfoRequest) -> Result<(Credentials, u64), SbiError> {
+/// `resync` is the RAND and AUTS of a resynchronisation request.
+async fn claim_sqns(
+    udm: &Udm,
+    supi: &str,
+    resync: Option<(String, String)>,
+    count: usize,
+    usage: Use,
+) -> Result<(Credentials, Vec<u64>), SbiError> {
     let _turn = udm.ue_lock(supi).lock().await;
     for attempt in 0..SQN_ATTEMPTS {
         if attempt > 0 {
@@ -131,7 +228,7 @@ async fn claim_sqn(udm: &Udm, supi: &str, request: &AuthenticationInfoRequest) -
             .authentication_subscription(supi)
             .await?
             .ok_or_else(|| user_not_found(supi))?;
-        let credentials = credentials(supi, &subscription)?;
+        let credentials = credentials(supi, &subscription, usage)?;
         let stored = subscription
             .sequence_number
             .as_ref()
@@ -142,11 +239,11 @@ async fn claim_sqn(udm: &Udm, supi: &str, request: &AuthenticationInfoRequest) -
             None => 0,
         };
 
-        let base = match &request.resynchronization_info {
+        let base = match &resync {
             None => stored_sqn,
-            Some(resync) => {
-                let rand = hex_array(&resync.rand.to_string());
-                let auts = hex_array(&resync.auts.to_string());
+            Some((rand, auts)) => {
+                let rand = hex_array(rand);
+                let auts = hex_array(auts);
                 let (Some(rand), Some(auts)) = (rand, auts) else {
                     return Err(SbiError::new(Cause::MandatoryIeIncorrect, "invalid RAND or AUTS")
                         .with_invalid_param("/resynchronizationInfo", "invalid RAND or AUTS"));
@@ -159,8 +256,10 @@ async fn claim_sqn(udm: &Udm, supi: &str, request: &AuthenticationInfoRequest) -
                 sqn_from_bytes(&sqn_ms)
             }
         };
-        let sqn = next_sqn(base);
-        let new = hex::encode(sqn_bytes(sqn));
+        let sqns: Vec<u64> = std::iter::successors(Some(next_sqn(base)), |&s| Some(next_sqn(s)))
+            .take(count)
+            .collect();
+        let new = hex::encode(sqn_bytes(*sqns.last().expect("count is at least 1")));
 
         let ops = match &stored {
             Some(old) => json!([
@@ -174,17 +273,17 @@ async fn claim_sqn(udm: &Udm, supi: &str, request: &AuthenticationInfoRequest) -
             }]),
         };
         match udm.udr.patch_authentication_subscription(supi, &ops).await? {
-            Update::Applied => return Ok((credentials, sqn)),
+            Update::Applied => return Ok((credentials, sqns)),
             Update::Conflict => tracing::debug!(%supi, "SQN changed concurrently; retrying"),
         }
     }
     Err(SbiError::new(Cause::SystemFailure, "could not claim an SQN"))
 }
 
-fn credentials(supi: &str, subscription: &AuthenticationSubscription) -> Result<Credentials, SbiError> {
+fn credentials(supi: &str, subscription: &AuthenticationSubscription, usage: Use) -> Result<Credentials, SbiError> {
     let method = subscription.authentication_method.to_string();
     let eap_aka_prime = method == "EAP_AKA_PRIME";
-    if method != "5G_AKA" && !eap_aka_prime {
+    if usage == Use::FiveG && method != "5G_AKA" && !eap_aka_prime {
         return Err(SbiError::without_cause(
             StatusCode::NOT_IMPLEMENTED,
             format!("authentication method {method} is not supported yet"),

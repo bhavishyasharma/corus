@@ -86,6 +86,45 @@ pub fn generate_eap_av(
     }
 }
 
+/// A UMTS authentication vector (TS 33.102 §6.3.2): RAND, XRES, CK, IK and
+/// AUTN, used as is for IMS AKA (TS 33.203 §6.1).
+#[derive(Clone, PartialEq, Eq)]
+pub struct UmtsAv {
+    pub rand: [u8; 16],
+    pub xres: [u8; 8],
+    pub ck: [u8; 16],
+    pub ik: [u8; 16],
+    pub autn: [u8; 16],
+}
+
+impl std::fmt::Debug for UmtsAv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UmtsAv")
+            .field("rand", &self.rand)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Generate a UMTS AV, as [`generate_he_av`] for 5G-AKA but with no key
+/// derivation from CK and IK.
+pub fn generate_umts_av(m: &Milenage, sqn: &[u8; 6], amf: &[u8; 2], rand: &[u8; 16]) -> UmtsAv {
+    let (mac_a, _) = m.f1(rand, sqn, amf);
+    let out = m.f2345(rand);
+    let mut autn = [0u8; 16];
+    for i in 0..6 {
+        autn[i] = sqn[i] ^ out.ak[i];
+    }
+    autn[6..8].copy_from_slice(amf);
+    autn[8..16].copy_from_slice(&mac_a);
+    UmtsAv {
+        rand: *rand,
+        xres: out.res,
+        ck: out.ck,
+        ik: out.ik,
+        autn,
+    }
+}
+
 /// AUTS did not verify: MAC-S is wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidAuts;
@@ -144,6 +183,21 @@ mod tests {
     }
 
     const SN: &str = "5G:mnc001.mcc001.3gppnetwork.org";
+
+    /// TS 35.208 test set 1, assembled into an AV.
+    #[test]
+    fn umts_av_from_test_set_1() {
+        let sqn = h("ff9bb4d0b607");
+        let av = generate_umts_av(&milenage(), &sqn, &[0xb9, 0xb9], &h("23553cbe9637a89d218ae64dae47bf35"));
+        assert_eq!(av.xres, h::<8>("a54211d5e3ba50bf"));
+        assert_eq!(av.ck, h::<16>("b40ba9a3c58b2a05bbf0d987b21bf8cb"));
+        assert_eq!(av.ik, h::<16>("f769bcd751044604127672711c6d3441"));
+        let ak: [u8; 6] = h("aa689c648370");
+        let sqn_xor_ak: [u8; 6] = std::array::from_fn(|i| sqn[i] ^ ak[i]);
+        assert_eq!(av.autn[0..6], sqn_xor_ak);
+        assert_eq!(av.autn[6..8], [0xb9, 0xb9]);
+        assert_eq!(av.autn[8..16], h::<8>("4a9ffac354dfafb3"));
+    }
 
     fn milenage() -> Milenage {
         Milenage::from_op(
