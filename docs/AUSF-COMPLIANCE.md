@@ -1,0 +1,114 @@
+# AUSF compliance work
+
+What the AUSF (`nf/ausf`) lacks or gets wrong against TS 33.501 (primary
+authentication, SoR, UPU), TS 29.509 (Nausf_UEAuthentication,
+Nausf_SoRProtection, Nausf_UPUProtection), TS 29.503 (UDM), TS 29.510 (NRF)
+and TS 33.535 (AKMA), from an audit on 2026-12-17 of the `amf-compliance`
+branch (which added EAP-AKA' to the AUSF, AMF M6). Items are in the order
+we intend to do them. Tick an item when it lands, with the commit.
+
+Items that need the AMF too name the item in
+[AMF-COMPLIANCE.md](AMF-COMPLIANCE.md) (as "AMF U5"). No AUSF item needs the
+SMF ([SMF-COMPLIANCE.md](SMF-COMPLIANCE.md)) or the UPF
+([UPF-COMPLIANCE.md](UPF-COMPLIANCE.md)).
+
+What the AUSF does today: Nausf_UEAuthentication for 5G-AKA (5G SE AV,
+RES* check, K_SEAF) and EAP-AKA' (the AUSF is the EAP server, with one
+resynchronisation), the result recorded at the UDM and withdrawn on a
+DELETE from the SEAF. Contexts live in memory for 5 minutes. The UDM is
+configured or the first `nudm-ueau` the NRF gives.
+
+## P1: Primary authentication (TS 33.501 §6.1)
+
+- [ ] **A1** Serving network authorization (TS 33.501 §6.1.2, TS 29.509
+  `SERVING_NETWORK_NOT_AUTHORIZED`): the AUSF checks that the SEAF may use
+  the serving network name it sent. Today any name is taken. The name's
+  PLMN must be one the AUSF serves (`plmnInfoList`), since there is no
+  SEPP for visited networks yet; and when the request carries
+  `3gpp-Sbi-Originating-Network-Id` (TS 29.500 §5.2.3.2.x), its PLMN must
+  match the name's. Otherwise: 403 `SERVING_NETWORK_NOT_AUTHORIZED`, and
+  the UDM is not asked for a vector. Roaming partners come with the SEPP
+  (NF roadmap #17).
+- [ ] **A2** Keep K_AUSF (TS 33.501 §6.14, §6.15; TS 33.535 §6.1): after a
+  successful authentication (5G-AKA or EAP-AKA') the AUSF keeps the
+  SUPI's latest K_AUSF, replacing the one before, with the SoR and UPU
+  counters reset. Today K_AUSF goes with the context after 5 minutes, so
+  nothing that needs it (A8, A9, A12) can work. A failed authentication
+  leaves the kept K_AUSF unchanged.
+- [ ] **A3** Nausf_UEAuthentication_Deregister (TS 29.509,
+  `POST /ue-authentications/deregister` with `DeregistrationInfo`): the
+  AUSF drops the SUPI's K_AUSF and its authentication contexts; 204, or
+  404 `CONTEXT_NOT_FOUND` with nothing to drop. Today the path is
+  unrouted (404 without a cause). AMF side: AMF U5.
+- [ ] **A4** Error causes (TS 29.509 §6.1.7, TS 29.500 Table 5.2.7.2-1):
+  a UDM that cannot be reached or answers with a server error gives 504
+  `UPSTREAM_SERVER_ERROR` (today 500 `SYSTEM_FAILURE`); an unknown or
+  expired `authCtxId` gives 404 with a cause (today none); a method the
+  AUSF does not support (EAP-TLS, `NONE`) gives a ProblemDetails with a
+  cause, not a bare 501. Check each cause against TS 29.509 Table
+  6.1.7.3-1 when doing it. An expired 5G-AKA confirmation is reported to
+  the UDM as a failure (TS 33.501 §6.1.3.2 step 11 lets the AUSF count it
+  as one).
+
+## P2: NF selection and state
+
+- [ ] **A5** UDM selection (TS 23.501 §6.3.8, TS 29.510 §6.2.3.2.3.1):
+  discover the UDM by the SUCI's routing indicator (`routing-indicator`),
+  the `udmGroupId` the AMF passed (`group-id-list`), or the SUPI (`supi`),
+  in the home PLMN (`target-plmn-list`), not the first `nudm-ueau`. The
+  corus NRF evaluates none of these yet: it matches them against
+  `udmInfo` (`routingIndicators`, `groupId`, `supiRanges`), and the UDM
+  advertises its `udmInfo` (from its managed objects). A UDM without
+  `udmInfo` serves any.
+- [ ] **A6** AUSF selection (TS 23.501 §6.3.4, TS 29.510 `AusfInfo`): the
+  AUSF advertises `ausfInfo` (`groupId`, `supiRanges`, `routingIndicators`)
+  and the NRF matches `routing-indicator`, `group-id-list` and `supi`
+  against it. AMF side: AMF U6 (discover by the SUCI's routing indicator;
+  the 5G-GUTI case by the SUPI).
+- [ ] **A7** Authentication contexts and K_AUSF in the UDSF (TS 29.598),
+  as the AMF keeps its UE contexts, so that a restarted AUSF still has
+  K_AUSF and the AUSF's workers scale (`max-instances` in its VNF
+  package). Today a confirmation that lands on another worker is 404.
+
+## P3: SoR and UPU protection (needs A2)
+
+- [ ] **A8** Nausf_SoRProtection (TS 33.501 §6.14, Annex A; TS 29.509
+  §5.3, `POST /nausf-sorprotection/v1/{supi}/ue-sor`): from the UDM's
+  `SorInfo` (steering container or `sorTransparentInfo`, `sorHeader`,
+  `ackInd`), SoR-MAC-I_AUSF with the SUPI's K_AUSF and CounterSoR (kept
+  and incremented with K_AUSF), and SoR-XMAC-I_UE when an
+  acknowledgement is asked; 404 without a K_AUSF. The service in the NF
+  profile, `nausf-sorprotection` for the UDM in the authorization policy.
+  UDM side: the UDM has no SoR yet (Nudm_SDM `sor-data`, `sorAckInfo`);
+  AMF side: AMF F8.
+- [ ] **A9** Nausf_UPUProtection (TS 33.501 §6.15, Annex A; TS 29.509
+  §5.4, `POST /nausf-upuprotection/v1/{supi}/ue-upu`): UPU-MAC-I_AUSF and
+  UPU-XMAC-I_UE from `UpuInfo` with K_AUSF and CounterUPU, as A8. UDM
+  side: no UPU yet (Nudm_SDM notification and `upuAck`); AMF side: AMF F9.
+
+## P4: Smaller gaps
+
+- [ ] **A10** Pass to the UDM what the AMF sent in `AuthenticationInfo`
+  that Nudm_UEAU takes (`cellCagInfo`, `n5gcInd`, `disasterRoamingInd`,
+  `aun3Ind`, TS 29.503 `AuthenticationInfoRequest`); `supportedFeatures`
+  negotiated on both services.
+- [ ] **A11** EAP-AKA' details (TS 33.501 §6.1.3.1, RFC 9048, RFC 4187
+  §6): AKA'-Authentication-Reject and AKA'-Client-Error from the UE end
+  the authentication with EAP-Failure and a failure at the UDM (they do
+  now, as a failed check; log why); a response with a different
+  identifier is ignored rather than failing the authentication;
+  AT_KDF negotiation (a UE asking for another KDF) answered with a
+  new challenge only for KDFs the AUSF has (KDF 1 alone today).
+
+## P5: Blocked or out of scope
+
+- [ ] **A12** AKMA (TS 33.535 §6.1, Annex A): K_AKMA and A-KID from
+  K_AUSF when the UDM says `akmaInd` (with `routingId`), registered at the
+  AAnF (Naanf_AKMA_AnchorKey_Register). Blocked: no AAnF (NF roadmap
+  #21); the UDM does not send `akmaInd`.
+- [ ] **A13** Roaming: visited serving networks in A1, and UDM
+  discovery in another PLMN. Blocked: no SEPP (NF roadmap #17).
+- Not planned until their NFs exist: 5G-RG and FN-RG authentication
+  (`/rg-authentications`, W-AGF, NF roadmap #20); ProSe authentication
+  (`/prose-authentications`, #25); NSWO (`nswoInd`, MSK); EAP-TLS and
+  EAP-TTLS (TS 33.501 Annex B, U, for SNPN and onboarding).

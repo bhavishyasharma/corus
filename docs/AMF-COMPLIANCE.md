@@ -7,9 +7,10 @@ TS 29.509 (AUSF) and TS 29.510 (NRF), from an audit on 2026-12-15 of the
 Items are in the order we intend to do them. Tick an item when it lands,
 with the commit.
 
-Items that need the SMF or the UPF too name the item in
-[SMF-COMPLIANCE.md](SMF-COMPLIANCE.md) or
-[UPF-COMPLIANCE.md](UPF-COMPLIANCE.md) (as "SMF U4", "UPF R6").
+Items that need the SMF, the UPF or the AUSF too name the item in
+[SMF-COMPLIANCE.md](SMF-COMPLIANCE.md),
+[UPF-COMPLIANCE.md](UPF-COMPLIANCE.md) or
+[AUSF-COMPLIANCE.md](AUSF-COMPLIANCE.md) (as "SMF U4", "UPF R6", "AUSF A3").
 
 ## P1: NGAP with real gNBs (TS 38.413)
 
@@ -220,6 +221,15 @@ log, so the gNB waits for an answer that never comes.
   has no NF profile attribute to carry it: `NFService` lists versions and
   features, not operations, and the operations each NF type may use are
   the authorization policy's (`allowedOperationsPerNfType`), already set.
+- [ ] **U5** Nausf_UEAuthentication_Deregister (TS 29.509,
+  `/ue-authentications/deregister`): when the UE's context goes (where
+  U3 purges it at the UDM), the AMF tells the AUSF that authenticated the
+  UE, which drops its K_AUSF; a failure is logged. AUSF side: AUSF A3.
+- [ ] **U6** AUSF selection (TS 23.501 §6.3.4): discover the AUSF by the
+  SUCI's routing indicator (`routing-indicator`), or by the SUPI for a UE
+  known by its 5G-GUTI, not the first `nausf-auth`; a configured AUSF
+  still overrides it. Needs AUSF A6 (the AUSF's `ausfInfo` and the NRF
+  matching it).
 
 ## P4: Session management relay (TS 23.502 §4.3, TS 29.502)
 
@@ -533,3 +543,13 @@ log, so the gNB waits for an answer that never comes.
     UE-initiated location requests (payload container type location
     services message container); PWS warnings over
     NonUeN2MessageTransfer.
+- [ ] **F8** Steering of roaming (TS 23.122 Annex C, TS 24.501
+  §5.5.1.2.4, TS 33.501 §6.14): the SoR transparent container from the
+  UDM in REGISTRATION ACCEPT (and DL NAS TRANSPORT for SoR after
+  registration), and the UE's acknowledgement in REGISTRATION COMPLETE
+  to the UDM (Nudm_SDM_Info `sorAckInfo`). Needs the UDM's SoR and AUSF
+  A8.
+- [ ] **F9** UE parameters update (TS 24.501 §5.4.5.3, TS 33.501 §6.15):
+  the UDM's UPU transparent container in DL NAS TRANSPORT (payload
+  container type UE parameters update), and the UE's acknowledgement to
+  the UDM (`upuAck`). Needs the UDM's UPU and AUSF A9.
