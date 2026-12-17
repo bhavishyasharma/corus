@@ -5,7 +5,7 @@ use super::*;
 #[doc = "Represents MSISDN information."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct MsisdnInfo {
-    pub msisdn: Msisdn,
+    pub msisdn: CommonDataMsisdn,
     #[serde(rename = "suppFeat", skip_serializing_if = "::std::option::Option::is_none")]
     pub supp_feat: ::std::option::Option<SupportedFeatures>,
 }
@@ -44,7 +44,7 @@ pub struct MsisdnVerifReq {
     pub dnn: ::std::option::Option<Dnn>,
     #[serde(rename = "ipDomain", skip_serializing_if = "::std::option::Option::is_none")]
     pub ip_domain: ::std::option::Option<::std::string::String>,
-    pub msisdn: Msisdn,
+    pub msisdn: CommonDataMsisdn,
     #[serde(rename = "mtcProviderId", skip_serializing_if = "::std::option::Option::is_none")]
     pub mtc_provider_id: ::std::option::Option<MtcProviderInformation>,
     #[serde(rename = "portNumber", skip_serializing_if = "::std::option::Option::is_none")]

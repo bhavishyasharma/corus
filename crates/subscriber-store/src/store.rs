@@ -297,6 +297,48 @@ impl SubscriberStore {
         }
     }
 
+    /// The UEs whose IMS profile lists the public identity `impu` (exactly
+    /// as stored, such as `sip:…` or `tel:+…`), in order.
+    pub async fn ue_ids_with_impu(&self, impu: &str) -> Result<Vec<String>, SbiError> {
+        self.ue_ids_with_identity(crate::resource::IMS_PROFILE_DATA, impu, IMPUS_PATH, impus)
+            .await
+    }
+
+    /// The UEs with the IMS private identity `impi`, in order.
+    pub async fn ue_ids_with_impi(&self, impi: &str) -> Result<Vec<String>, SbiError> {
+        self.ue_ids_with_identity(crate::resource::IMS_PRIVATE_IDENTITIES, impi, IMPIS_PATH, impis)
+            .await
+    }
+
+    async fn ue_ids_with_identity(
+        &self,
+        resource: &str,
+        identity: &str,
+        path: &str,
+        read: fn(&Value) -> Vec<&str>,
+    ) -> Result<Vec<String>, SbiError> {
+        match self {
+            SubscriberStore::Memory(m) => Ok(m
+                .map
+                .lock()
+                .await
+                .iter()
+                .filter(|(k, v)| k.resource == resource && read(v).contains(&identity))
+                .map(|(k, _)| k.ue_id.clone())
+                .collect()),
+            // The expression matches 0004_ims_identities.sql's index.
+            SubscriberStore::Postgres(pool) => sqlx::query_scalar(&format!(
+                "SELECT ue_id FROM subscription_data WHERE resource = $1 \
+                 AND jsonb_path_query_array(data, '{path}') ? $2 ORDER BY ue_id"
+            ))
+            .bind(resource)
+            .bind(identity)
+            .fetch_all(pool)
+            .await
+            .map_err(db_error),
+        }
+    }
+
     /// Every resource of one UE, in key order.
     pub async fn all(&self, ue_id: &str) -> Result<Vec<(Key, Value)>, SbiError> {
         match self {
@@ -347,6 +389,27 @@ impl SubscriberStore {
 }
 
 /// The key in a change notification: `{"ueId", "resource", "key"}`.
+/// The public identities of an IMS profile, as 0004_ims_identities.sql
+/// indexes them.
+const IMPUS_PATH: &str = "$.imsServiceProfiles[*].publicIdentifierList[*].publicIdentity.imsPublicId";
+/// The IMPIs of an IMS subscription's private identities.
+const IMPIS_PATH: &str = r#"$.privateIdentities[*] ? (@.privateIdentityType == "IMPI").privateIdentity"#;
+
+fn impus(doc: &Value) -> Vec<&str> {
+    let profiles = doc["imsServiceProfiles"].as_array().into_iter().flatten();
+    profiles
+        .flat_map(|p| p["publicIdentifierList"].as_array().into_iter().flatten())
+        .filter_map(|i| i["publicIdentity"]["imsPublicId"].as_str())
+        .collect()
+}
+
+fn impis(doc: &Value) -> Vec<&str> {
+    let ids = doc["privateIdentities"].as_array().into_iter().flatten();
+    ids.filter(|i| i["privateIdentityType"] == "IMPI")
+        .filter_map(|i| i["privateIdentity"].as_str())
+        .collect()
+}
+
 fn changed_key(payload: &str) -> Option<Key> {
     let v: Value = serde_json::from_str(payload).ok()?;
     Some(Key::new(v["ueId"].as_str()?.to_string(), v["resource"].as_str()?.to_string()).with_key(v["key"].as_str()?))
@@ -375,12 +438,54 @@ mod tests {
         store.delete(&key).await.unwrap();
         store.put(&key, serde_json::json!({})).await.unwrap();
         store.delete_all(&ue).await.unwrap();
-        for _ in 0..5 {
+        // The feed carries every writer's changes; other tests write too.
+        let mut seen = 0;
+        while seen < 5 {
             let got = tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
                 .await
                 .expect("a change")
                 .unwrap();
-            assert_eq!(got, key);
+            if got.ue_id == ue {
+                assert_eq!(got, key);
+                seen += 1;
+            }
+        }
+    }
+
+    async fn ims_identities(store: &SubscriberStore) {
+        let ue = format!("imsi-00102{:010}", std::process::id());
+        let impu = format!("sip:{ue}@ims.test");
+        let impi = format!("{ue}@ims.test");
+        let profile = serde_json::json!({ "imsServiceProfiles": [{ "publicIdentifierList": [
+            { "publicIdentity": { "imsPublicId": impu, "identityType": "DISTINCT_IMPU" } },
+        ]}]});
+        let private = serde_json::json!({ "privateIdentities": [
+            { "privateIdentity": impi, "privateIdentityType": "IMPI" },
+            { "privateIdentity": "001020000000001", "privateIdentityType": "IMSI" },
+        ]});
+        store
+            .put(&Key::new(ue.clone(), crate::resource::IMS_PROFILE_DATA), profile)
+            .await
+            .unwrap();
+        store
+            .put(&Key::new(ue.clone(), crate::resource::IMS_PRIVATE_IDENTITIES), private)
+            .await
+            .unwrap();
+        assert_eq!(store.ue_ids_with_impu(&impu).await.unwrap(), vec![ue.clone()]);
+        assert_eq!(store.ue_ids_with_impi(&impi).await.unwrap(), vec![ue.clone()]);
+        // An IMSI is a private identity, not an IMPI.
+        assert!(store.ue_ids_with_impi("001020000000001").await.unwrap().is_empty());
+        assert!(store.ue_ids_with_impu(&impi).await.unwrap().is_empty());
+        store.delete_all(&ue).await.unwrap();
+        assert!(store.ue_ids_with_impu(&impu).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ue_ids_by_ims_identity() {
+        ims_identities(&SubscriberStore::memory()).await;
+        match std::env::var("CORUS_TEST_DATABASE_URL") {
+            Ok(url) => ims_identities(&SubscriberStore::postgres(&url, 2).await.unwrap()).await,
+            Err(_) => eprintln!("CORUS_TEST_DATABASE_URL is not set; testing the in-memory store only"),
         }
     }
 

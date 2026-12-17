@@ -33,7 +33,7 @@ pub struct Amf3GppAccessRegistrationModification {
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct AmfDeregInfo {
     #[serde(rename = "deregReason")]
-    pub dereg_reason: DeregistrationReason,
+    pub dereg_reason: NudmUecmDeregistrationReason,
 }
 #[doc = "This data type contains attributes of AmfNon3GppAccessRegistration that can be modified using PATCH.\n"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -53,126 +53,6 @@ pub struct AmfNon3GppAccessRegistrationModification {
 pub struct AuthTriggerInfo {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub supi: ::std::option::Option<Supi>,
-}
-#[doc = "This datatype is supported by the POST HTTP method, and it includes the deregistration data.\n"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct DeregistrationData {
-    #[serde(rename = "accessType", skip_serializing_if = "::std::option::Option::is_none")]
-    pub access_type: ::std::option::Option<AccessType>,
-    #[serde(rename = "deregReason")]
-    pub dereg_reason: DeregistrationReason,
-    #[serde(rename = "newSmfInstanceId", skip_serializing_if = "::std::option::Option::is_none")]
-    pub new_smf_instance_id: ::std::option::Option<NfInstanceId>,
-    #[serde(rename = "oldGuami", skip_serializing_if = "::std::option::Option::is_none")]
-    pub old_guami: ::std::option::Option<Guami>,
-    #[serde(rename = "pduSessionId", skip_serializing_if = "::std::option::Option::is_none")]
-    pub pdu_session_id: ::std::option::Option<PduSessionId>,
-}
-#[doc = "It represents the reason of Deregistration Notification.\n"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-#[serde(untagged)]
-pub enum DeregistrationReason {
-    Known(DeregistrationReasonKnown),
-    Other(::std::string::String),
-}
-impl ::std::fmt::Display for DeregistrationReason {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match self {
-            Self::Known(x) => x.fmt(f),
-            Self::Other(x) => x.fmt(f),
-        }
-    }
-}
-impl ::std::convert::From<DeregistrationReasonKnown> for DeregistrationReason {
-    fn from(value: DeregistrationReasonKnown) -> Self {
-        Self::Known(value)
-    }
-}
-#[doc = "`DeregistrationReasonKnown`"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum DeregistrationReasonKnown {
-    #[serde(rename = "UE_INITIAL_REGISTRATION")]
-    UeInitialRegistration,
-    #[serde(rename = "UE_REGISTRATION_AREA_CHANGE")]
-    UeRegistrationAreaChange,
-    #[serde(rename = "SUBSCRIPTION_WITHDRAWN")]
-    SubscriptionWithdrawn,
-    #[serde(rename = "5GS_TO_EPS_MOBILITY")]
-    X5gsToEpsMobility,
-    #[serde(rename = "5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION")]
-    X5gsToEpsMobilityUeInitialRegistration,
-    #[serde(rename = "REREGISTRATION_REQUIRED")]
-    ReregistrationRequired,
-    #[serde(rename = "SMF_CONTEXT_TRANSFERRED")]
-    SmfContextTransferred,
-    #[serde(rename = "DUPLICATE_PDU_SESSION")]
-    DuplicatePduSession,
-    #[serde(rename = "PDU_SESSION_REACTIVATION_REQUIRED")]
-    PduSessionReactivationRequired,
-    #[serde(rename = "DISASTER_CONDITION_TERMINATED")]
-    DisasterConditionTerminated,
-    #[serde(rename = "OPERATOR_DETERMINED_BARRING")]
-    OperatorDeterminedBarring,
-    #[serde(rename = "DUPLICATE_PDU_SESSION_EPDG")]
-    DuplicatePduSessionEpdg,
-    #[serde(rename = "3GPP_ACCESS_NOT_ALLOWED")]
-    X3gppAccessNotAllowed,
-    #[serde(rename = "NON_3GPP_ACCESS_NOT_ALLOWED")]
-    Non3gppAccessNotAllowed,
-}
-impl ::std::fmt::Display for DeregistrationReasonKnown {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match *self {
-            Self::UeInitialRegistration => f.write_str("UE_INITIAL_REGISTRATION"),
-            Self::UeRegistrationAreaChange => f.write_str("UE_REGISTRATION_AREA_CHANGE"),
-            Self::SubscriptionWithdrawn => f.write_str("SUBSCRIPTION_WITHDRAWN"),
-            Self::X5gsToEpsMobility => f.write_str("5GS_TO_EPS_MOBILITY"),
-            Self::X5gsToEpsMobilityUeInitialRegistration => f.write_str("5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION"),
-            Self::ReregistrationRequired => f.write_str("REREGISTRATION_REQUIRED"),
-            Self::SmfContextTransferred => f.write_str("SMF_CONTEXT_TRANSFERRED"),
-            Self::DuplicatePduSession => f.write_str("DUPLICATE_PDU_SESSION"),
-            Self::PduSessionReactivationRequired => f.write_str("PDU_SESSION_REACTIVATION_REQUIRED"),
-            Self::DisasterConditionTerminated => f.write_str("DISASTER_CONDITION_TERMINATED"),
-            Self::OperatorDeterminedBarring => f.write_str("OPERATOR_DETERMINED_BARRING"),
-            Self::DuplicatePduSessionEpdg => f.write_str("DUPLICATE_PDU_SESSION_EPDG"),
-            Self::X3gppAccessNotAllowed => f.write_str("3GPP_ACCESS_NOT_ALLOWED"),
-            Self::Non3gppAccessNotAllowed => f.write_str("NON_3GPP_ACCESS_NOT_ALLOWED"),
-        }
-    }
-}
-impl ::std::str::FromStr for DeregistrationReasonKnown {
-    type Err = self::error::ConversionError;
-    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        match value {
-            "UE_INITIAL_REGISTRATION" => Ok(Self::UeInitialRegistration),
-            "UE_REGISTRATION_AREA_CHANGE" => Ok(Self::UeRegistrationAreaChange),
-            "SUBSCRIPTION_WITHDRAWN" => Ok(Self::SubscriptionWithdrawn),
-            "5GS_TO_EPS_MOBILITY" => Ok(Self::X5gsToEpsMobility),
-            "5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION" => Ok(Self::X5gsToEpsMobilityUeInitialRegistration),
-            "REREGISTRATION_REQUIRED" => Ok(Self::ReregistrationRequired),
-            "SMF_CONTEXT_TRANSFERRED" => Ok(Self::SmfContextTransferred),
-            "DUPLICATE_PDU_SESSION" => Ok(Self::DuplicatePduSession),
-            "PDU_SESSION_REACTIVATION_REQUIRED" => Ok(Self::PduSessionReactivationRequired),
-            "DISASTER_CONDITION_TERMINATED" => Ok(Self::DisasterConditionTerminated),
-            "OPERATOR_DETERMINED_BARRING" => Ok(Self::OperatorDeterminedBarring),
-            "DUPLICATE_PDU_SESSION_EPDG" => Ok(Self::DuplicatePduSessionEpdg),
-            "3GPP_ACCESS_NOT_ALLOWED" => Ok(Self::X3gppAccessNotAllowed),
-            "NON_3GPP_ACCESS_NOT_ALLOWED" => Ok(Self::Non3gppAccessNotAllowed),
-            _ => Err("invalid value".into()),
-        }
-    }
-}
-impl ::std::convert::TryFrom<&str> for DeregistrationReasonKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for DeregistrationReasonKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
 }
 #[doc = "Represents the required information to be sent to UDM in case of successful UECM deregistration.\n"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
@@ -633,6 +513,126 @@ pub struct NudmUecmDataRestorationNotification {
     pub supi_ranges: ::std::vec::Vec<NnrfNfManagementSupiRange>,
     #[serde(rename = "udmGroupId", skip_serializing_if = "::std::option::Option::is_none")]
     pub udm_group_id: ::std::option::Option<NfGroupId>,
+}
+#[doc = "This datatype is supported by the POST HTTP method, and it includes the deregistration data.\n"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct NudmUecmDeregistrationData {
+    #[serde(rename = "accessType", skip_serializing_if = "::std::option::Option::is_none")]
+    pub access_type: ::std::option::Option<AccessType>,
+    #[serde(rename = "deregReason")]
+    pub dereg_reason: NudmUecmDeregistrationReason,
+    #[serde(rename = "newSmfInstanceId", skip_serializing_if = "::std::option::Option::is_none")]
+    pub new_smf_instance_id: ::std::option::Option<NfInstanceId>,
+    #[serde(rename = "oldGuami", skip_serializing_if = "::std::option::Option::is_none")]
+    pub old_guami: ::std::option::Option<Guami>,
+    #[serde(rename = "pduSessionId", skip_serializing_if = "::std::option::Option::is_none")]
+    pub pdu_session_id: ::std::option::Option<PduSessionId>,
+}
+#[doc = "It represents the reason of Deregistration Notification.\n"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum NudmUecmDeregistrationReason {
+    Known(NudmUecmDeregistrationReasonKnown),
+    Other(::std::string::String),
+}
+impl ::std::fmt::Display for NudmUecmDeregistrationReason {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match self {
+            Self::Known(x) => x.fmt(f),
+            Self::Other(x) => x.fmt(f),
+        }
+    }
+}
+impl ::std::convert::From<NudmUecmDeregistrationReasonKnown> for NudmUecmDeregistrationReason {
+    fn from(value: NudmUecmDeregistrationReasonKnown) -> Self {
+        Self::Known(value)
+    }
+}
+#[doc = "`NudmUecmDeregistrationReasonKnown`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum NudmUecmDeregistrationReasonKnown {
+    #[serde(rename = "UE_INITIAL_REGISTRATION")]
+    UeInitialRegistration,
+    #[serde(rename = "UE_REGISTRATION_AREA_CHANGE")]
+    UeRegistrationAreaChange,
+    #[serde(rename = "SUBSCRIPTION_WITHDRAWN")]
+    SubscriptionWithdrawn,
+    #[serde(rename = "5GS_TO_EPS_MOBILITY")]
+    X5gsToEpsMobility,
+    #[serde(rename = "5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION")]
+    X5gsToEpsMobilityUeInitialRegistration,
+    #[serde(rename = "REREGISTRATION_REQUIRED")]
+    ReregistrationRequired,
+    #[serde(rename = "SMF_CONTEXT_TRANSFERRED")]
+    SmfContextTransferred,
+    #[serde(rename = "DUPLICATE_PDU_SESSION")]
+    DuplicatePduSession,
+    #[serde(rename = "PDU_SESSION_REACTIVATION_REQUIRED")]
+    PduSessionReactivationRequired,
+    #[serde(rename = "DISASTER_CONDITION_TERMINATED")]
+    DisasterConditionTerminated,
+    #[serde(rename = "OPERATOR_DETERMINED_BARRING")]
+    OperatorDeterminedBarring,
+    #[serde(rename = "DUPLICATE_PDU_SESSION_EPDG")]
+    DuplicatePduSessionEpdg,
+    #[serde(rename = "3GPP_ACCESS_NOT_ALLOWED")]
+    X3gppAccessNotAllowed,
+    #[serde(rename = "NON_3GPP_ACCESS_NOT_ALLOWED")]
+    Non3gppAccessNotAllowed,
+}
+impl ::std::fmt::Display for NudmUecmDeregistrationReasonKnown {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::UeInitialRegistration => f.write_str("UE_INITIAL_REGISTRATION"),
+            Self::UeRegistrationAreaChange => f.write_str("UE_REGISTRATION_AREA_CHANGE"),
+            Self::SubscriptionWithdrawn => f.write_str("SUBSCRIPTION_WITHDRAWN"),
+            Self::X5gsToEpsMobility => f.write_str("5GS_TO_EPS_MOBILITY"),
+            Self::X5gsToEpsMobilityUeInitialRegistration => f.write_str("5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION"),
+            Self::ReregistrationRequired => f.write_str("REREGISTRATION_REQUIRED"),
+            Self::SmfContextTransferred => f.write_str("SMF_CONTEXT_TRANSFERRED"),
+            Self::DuplicatePduSession => f.write_str("DUPLICATE_PDU_SESSION"),
+            Self::PduSessionReactivationRequired => f.write_str("PDU_SESSION_REACTIVATION_REQUIRED"),
+            Self::DisasterConditionTerminated => f.write_str("DISASTER_CONDITION_TERMINATED"),
+            Self::OperatorDeterminedBarring => f.write_str("OPERATOR_DETERMINED_BARRING"),
+            Self::DuplicatePduSessionEpdg => f.write_str("DUPLICATE_PDU_SESSION_EPDG"),
+            Self::X3gppAccessNotAllowed => f.write_str("3GPP_ACCESS_NOT_ALLOWED"),
+            Self::Non3gppAccessNotAllowed => f.write_str("NON_3GPP_ACCESS_NOT_ALLOWED"),
+        }
+    }
+}
+impl ::std::str::FromStr for NudmUecmDeregistrationReasonKnown {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "UE_INITIAL_REGISTRATION" => Ok(Self::UeInitialRegistration),
+            "UE_REGISTRATION_AREA_CHANGE" => Ok(Self::UeRegistrationAreaChange),
+            "SUBSCRIPTION_WITHDRAWN" => Ok(Self::SubscriptionWithdrawn),
+            "5GS_TO_EPS_MOBILITY" => Ok(Self::X5gsToEpsMobility),
+            "5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION" => Ok(Self::X5gsToEpsMobilityUeInitialRegistration),
+            "REREGISTRATION_REQUIRED" => Ok(Self::ReregistrationRequired),
+            "SMF_CONTEXT_TRANSFERRED" => Ok(Self::SmfContextTransferred),
+            "DUPLICATE_PDU_SESSION" => Ok(Self::DuplicatePduSession),
+            "PDU_SESSION_REACTIVATION_REQUIRED" => Ok(Self::PduSessionReactivationRequired),
+            "DISASTER_CONDITION_TERMINATED" => Ok(Self::DisasterConditionTerminated),
+            "OPERATOR_DETERMINED_BARRING" => Ok(Self::OperatorDeterminedBarring),
+            "DUPLICATE_PDU_SESSION_EPDG" => Ok(Self::DuplicatePduSessionEpdg),
+            "3GPP_ACCESS_NOT_ALLOWED" => Ok(Self::X3gppAccessNotAllowed),
+            "NON_3GPP_ACCESS_NOT_ALLOWED" => Ok(Self::Non3gppAccessNotAllowed),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for NudmUecmDeregistrationReasonKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for NudmUecmDeregistrationReasonKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
 }
 #[doc = "This data type contains the IP-SW-GW routing information."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]

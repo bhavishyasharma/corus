@@ -53,6 +53,28 @@ enum SubscriberCommand {
         #[arg(long = "subscriber-category")]
         categories: Vec<String>,
     },
+    /// Set a subscriber's IMS subscription (ADR 0020). The IMPI and a SIP
+    /// IMPU are derived from the IMSI (TS 23.003 §13), and a tel: IMPU from
+    /// the MSISDN.
+    Ims {
+        #[arg(long)]
+        supi: String,
+        /// The home network's MNC, 2 or 3 digits.
+        #[arg(long, required_unless_present = "remove")]
+        mnc: Option<String>,
+        /// A shared iFC set the S-CSCF applies, by ID (repeatable).
+        #[arg(long = "ifc-set")]
+        ifc_sets: Vec<u64>,
+        /// Another public identity, a sip: or tel:+ URI (repeatable).
+        #[arg(long = "impu")]
+        impus: Vec<String>,
+        /// How many registrations may exist at once.
+        #[arg(long)]
+        max_registrations: Option<u32>,
+        /// Remove the IMS subscription instead.
+        #[arg(long, conflicts_with_all = ["mnc", "ifc_sets", "impus", "max_registrations"])]
+        remove: bool,
+    },
     /// Print a subscriber's data as JSON.
     Show {
         #[arg(long)]
@@ -211,6 +233,33 @@ async fn main() -> anyhow::Result<()> {
                     }
                     provision::set_policy(&store, &supi, &slices, &dnns, &categories).await?;
                     println!("policy data set for {supi}");
+                }
+                SubscriberCommand::Ims {
+                    supi,
+                    mnc,
+                    ifc_sets,
+                    impus,
+                    max_registrations,
+                    remove,
+                } => {
+                    if provision::show(&store, &supi).await?.is_none() {
+                        bail!("no subscriber {supi}");
+                    }
+                    if remove {
+                        if !provision::delete_ims(&store, &supi).await? {
+                            bail!("{supi} has no IMS subscription");
+                        }
+                        println!("IMS subscription removed for {supi}");
+                    } else {
+                        let ims = provision::Ims {
+                            mnc: mnc.unwrap_or_default(),
+                            ifc_sets,
+                            impus,
+                            max_simultaneous_registrations: max_registrations,
+                        };
+                        provision::set_ims(&store, &supi, &ims).await?;
+                        println!("IMS subscription set for {supi}");
+                    }
                 }
                 SubscriberCommand::Show { supi } => {
                     let all = provision::show_all(&store, &supi).await?;

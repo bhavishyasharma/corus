@@ -171,7 +171,7 @@ pub struct AuthenticationSubscription {
     #[serde(rename = "routingId", skip_serializing_if = "::std::option::Option::is_none")]
     pub routing_id: ::std::option::Option<AuthenticationSubscriptionRoutingId>,
     #[serde(rename = "sequenceNumber", skip_serializing_if = "::std::option::Option::is_none")]
-    pub sequence_number: ::std::option::Option<SequenceNumber>,
+    pub sequence_number: ::std::option::Option<SubscriptionDataSequenceNumber>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub supi: ::std::option::Option<Supi>,
     #[serde(
@@ -1217,71 +1217,6 @@ impl ::std::convert::From<::std::vec::Vec<ProvisionedDataSetName>> for Provision
         Self(value)
     }
 }
-#[doc = "Contains the SQN."]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
-pub struct SequenceNumber {
-    #[serde(rename = "difSign", skip_serializing_if = "::std::option::Option::is_none")]
-    pub dif_sign: ::std::option::Option<Sign>,
-    #[serde(rename = "indLength", skip_serializing_if = "::std::option::Option::is_none")]
-    pub ind_length: ::std::option::Option<u64>,
-    #[serde(
-        rename = "lastIndexes",
-        default,
-        skip_serializing_if = "::std::collections::HashMap::is_empty"
-    )]
-    pub last_indexes: ::std::collections::HashMap<::std::string::String, u64>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub sqn: ::std::option::Option<SequenceNumberSqn>,
-    #[serde(rename = "sqnScheme", skip_serializing_if = "::std::option::Option::is_none")]
-    pub sqn_scheme: ::std::option::Option<SqnScheme>,
-}
-#[doc = "`SequenceNumberSqn`"]
-#[derive(:: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[serde(transparent)]
-pub struct SequenceNumberSqn(::std::string::String);
-impl ::std::ops::Deref for SequenceNumberSqn {
-    type Target = ::std::string::String;
-    fn deref(&self) -> &::std::string::String {
-        &self.0
-    }
-}
-impl ::std::convert::From<SequenceNumberSqn> for ::std::string::String {
-    fn from(value: SequenceNumberSqn) -> Self {
-        value.0
-    }
-}
-impl ::std::str::FromStr for SequenceNumberSqn {
-    type Err = self::error::ConversionError;
-    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        ::std::convert::TryFrom::try_from(value)
-    }
-}
-impl ::std::convert::TryFrom<&str> for SequenceNumberSqn {
-    type Error = self::error::ConversionError;
-    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        static PATTERN: ::std::sync::LazyLock<::regress::Regex> =
-            ::std::sync::LazyLock::new(|| ::regress::Regex::with_flags("^[A-Fa-f0-9]{12}$", "u").unwrap());
-        if PATTERN.find(value).is_none() {
-            return Err("doesn't match pattern \"^[A-Fa-f0-9]{12}$\"".into());
-        }
-        Ok(Self(value.to_string()))
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for SequenceNumberSqn {
-    type Error = self::error::ConversionError;
-    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
-        ::std::convert::TryFrom::try_from(value.as_str())
-    }
-}
-impl<'de> ::serde::Deserialize<'de> for SequenceNumberSqn {
-    fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
-    where
-        D: ::serde::Deserializer<'de>,
-    {
-        ::std::convert::TryFrom::try_from(::std::string::String::deserialize(deserializer)?)
-            .map_err(|e: self::error::ConversionError| <D::Error as ::serde::de::Error>::custom(e.to_string()))
-    }
-}
 #[doc = "Sign of the DIF value."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Sign {
@@ -1826,6 +1761,71 @@ impl ::std::convert::From<NudmSdmSdmSubscription> for SubscriptionDataSdmSubscri
         Self(value)
     }
 }
+#[doc = "Contains the SQN."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct SubscriptionDataSequenceNumber {
+    #[serde(rename = "difSign", skip_serializing_if = "::std::option::Option::is_none")]
+    pub dif_sign: ::std::option::Option<Sign>,
+    #[serde(rename = "indLength", skip_serializing_if = "::std::option::Option::is_none")]
+    pub ind_length: ::std::option::Option<u64>,
+    #[serde(
+        rename = "lastIndexes",
+        default,
+        skip_serializing_if = "::std::collections::HashMap::is_empty"
+    )]
+    pub last_indexes: ::std::collections::HashMap<::std::string::String, u64>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub sqn: ::std::option::Option<SubscriptionDataSequenceNumberSqn>,
+    #[serde(rename = "sqnScheme", skip_serializing_if = "::std::option::Option::is_none")]
+    pub sqn_scheme: ::std::option::Option<SqnScheme>,
+}
+#[doc = "`SubscriptionDataSequenceNumberSqn`"]
+#[derive(:: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[serde(transparent)]
+pub struct SubscriptionDataSequenceNumberSqn(::std::string::String);
+impl ::std::ops::Deref for SubscriptionDataSequenceNumberSqn {
+    type Target = ::std::string::String;
+    fn deref(&self) -> &::std::string::String {
+        &self.0
+    }
+}
+impl ::std::convert::From<SubscriptionDataSequenceNumberSqn> for ::std::string::String {
+    fn from(value: SubscriptionDataSequenceNumberSqn) -> Self {
+        value.0
+    }
+}
+impl ::std::str::FromStr for SubscriptionDataSequenceNumberSqn {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        ::std::convert::TryFrom::try_from(value)
+    }
+}
+impl ::std::convert::TryFrom<&str> for SubscriptionDataSequenceNumberSqn {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        static PATTERN: ::std::sync::LazyLock<::regress::Regex> =
+            ::std::sync::LazyLock::new(|| ::regress::Regex::with_flags("^[A-Fa-f0-9]{12}$", "u").unwrap());
+        if PATTERN.find(value).is_none() {
+            return Err("doesn't match pattern \"^[A-Fa-f0-9]{12}$\"".into());
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for SubscriptionDataSequenceNumberSqn {
+    type Error = self::error::ConversionError;
+    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
+        ::std::convert::TryFrom::try_from(value.as_str())
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for SubscriptionDataSequenceNumberSqn {
+    fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+    where
+        D: ::serde::Deserializer<'de>,
+    {
+        ::std::convert::TryFrom::try_from(::std::string::String::deserialize(deserializer)?)
+            .map_err(|e: self::error::ConversionError| <D::Error as ::serde::de::Error>::custom(e.to_string()))
+    }
+}
 #[doc = "Information related to active Service Specific Authorizations"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct SubscriptionDataServiceSpecificAuthorizationInfo {
@@ -2017,16 +2017,16 @@ impl ::std::convert::From<NudmSdmv2xSubscriptionData> for SubscriptionDataV2xSub
 #[serde(untagged)]
 pub enum TraceDataOrSharedTraceDataId {
     TraceData(TraceData),
-    SharedDataId(SharedDataId),
+    NudmSdmSharedDataId(NudmSdmSharedDataId),
 }
 impl ::std::convert::From<TraceData> for TraceDataOrSharedTraceDataId {
     fn from(value: TraceData) -> Self {
         Self::TraceData(value)
     }
 }
-impl ::std::convert::From<SharedDataId> for TraceDataOrSharedTraceDataId {
-    fn from(value: SharedDataId) -> Self {
-        Self::SharedDataId(value)
+impl ::std::convert::From<NudmSdmSharedDataId> for TraceDataOrSharedTraceDataId {
+    fn from(value: NudmSdmSharedDataId) -> Self {
+        Self::NudmSdmSharedDataId(value)
     }
 }
 #[doc = "All values defined as ProvisionedDataSetName or ContextDataSetName are applicable"]

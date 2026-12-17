@@ -268,7 +268,7 @@ pub struct CpInfo {
     #[serde(rename = "externalId", skip_serializing_if = "::std::option::Option::is_none")]
     pub external_id: ::std::option::Option<ExternalId>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub msisdn: ::std::option::Option<Msisdn>,
+    pub msisdn: ::std::option::Option<CommonDataMsisdn>,
     #[doc = "Identifies the MTC Service Provider and/or MTC Application."]
     #[serde(rename = "mtcProviderId", skip_serializing_if = "::std::option::Option::is_none")]
     pub mtc_provider_id: ::std::option::Option<::std::string::String>,

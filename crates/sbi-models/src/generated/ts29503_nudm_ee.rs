@@ -582,7 +582,7 @@ pub struct MonitoringConfiguration {
         default,
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
-    pub shared_monitoring_suspension_id_list: ::std::vec::Vec<SharedDataId>,
+    pub shared_monitoring_suspension_id_list: ::std::vec::Vec<NudmSdmSharedDataId>,
     #[serde(rename = "singleNssai", skip_serializing_if = "::std::option::Option::is_none")]
     pub single_nssai: ::std::option::Option<Snssai>,
     #[serde(

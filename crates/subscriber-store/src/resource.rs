@@ -1,6 +1,8 @@
 //! Resource names of a subscriber's data in the store: subscription data as
 //! TS 29.505 names the resources, and policy data (TS 29.519
 //! `policy-data/ues/{ueId}/…`) as `policy-` and the TS 29.519 name.
+//! IMS subscription data (ADR 0020) is kept as TS 29.562 data types under
+//! `ims-` names; the HSS reaches it over Ud, not Nudr.
 
 pub const AUTHENTICATION_SUBSCRIPTION: &str = "authentication-subscription";
 pub const AUTHENTICATION_STATUS: &str = "authentication-status";
@@ -21,10 +23,16 @@ pub const CONTEXT_EE_AMF_SUBSCRIPTIONS: &str = "context-ee-amf-subscriptions";
 pub const POLICY_AM_DATA: &str = "policy-am-data";
 pub const POLICY_SM_DATA: &str = "policy-sm-data";
 pub const POLICY_UE_POLICY_SET: &str = "policy-ue-policy-set";
+/// The IMS subscription: service profiles with their public identities
+/// and iFC (TS 29.562 `ImsProfileData`).
+pub const IMS_PROFILE_DATA: &str = "ims-profile-data";
+/// The IMPIs, and the IMSI, of the IMS subscription (TS 29.562
+/// `PrivateIdentities`): the IMPI–IMSI association of TS 23.632 §5.4.0.
+pub const IMS_PRIVATE_IDENTITIES: &str = "ims-private-identities";
 
 use corus_sbi_models::{
-    AmPolicyData, AuthenticationSubscription, SessionManagementSubscriptionData, SmPolicyData,
-    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
+    AmPolicyData, AuthenticationSubscription, ImsProfileData, PrivateIdentities, SessionManagementSubscriptionData,
+    SmPolicyData, SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
     SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, UePolicySet,
 };
 use serde::de::DeserializeOwned;
@@ -60,6 +68,8 @@ pub fn check(resource: &str, doc: &Value) -> Option<Result<(), String>> {
         POLICY_AM_DATA => fits::<AmPolicyData>(doc),
         POLICY_SM_DATA => fits::<SmPolicyData>(doc),
         POLICY_UE_POLICY_SET => fits::<UePolicySet>(doc),
+        IMS_PROFILE_DATA => fits::<ImsProfileData>(doc),
+        IMS_PRIVATE_IDENTITIES => fits::<PrivateIdentities>(doc),
         _ => return None,
     })
 }

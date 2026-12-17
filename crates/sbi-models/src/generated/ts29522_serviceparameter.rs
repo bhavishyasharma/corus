@@ -130,7 +130,7 @@ impl ::std::str::FromStr for A2xParamsUuRm {
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct AfNotification {
     #[serde(rename = "authResult", skip_serializing_if = "::std::option::Option::is_none")]
-    pub auth_result: ::std::option::Option<AuthorizationResult>,
+    pub auth_result: ::std::option::Option<ServiceParameterAuthorizationResult>,
     #[doc = "Detailed outcome of the AF service parameter request. The key of the map is the attribute \"gpsi\". It is only applicable if the \"reportEvent\" attribute has the value \"PARTLY_UNSUCC_UE_POL_DEL_SP\".\n"]
     #[serde(
         rename = "detEventInfo",
@@ -149,60 +149,6 @@ pub struct AfNotification {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub snssai: ::std::option::Option<Snssai>,
     pub subscription: CommonDataLink,
-}
-#[doc = "Represents the NEF notify the AF about the service parameters authorization updates result,\ne.g. to revoke an authorization.\nPossible values are:\n- AUTH_REVOKED: Indicated the service parameters authorization is revoked.\n"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-#[serde(untagged)]
-pub enum AuthorizationResult {
-    Known(AuthorizationResultKnown),
-    Other(::std::string::String),
-}
-impl ::std::fmt::Display for AuthorizationResult {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match self {
-            Self::Known(x) => x.fmt(f),
-            Self::Other(x) => x.fmt(f),
-        }
-    }
-}
-impl ::std::convert::From<AuthorizationResultKnown> for AuthorizationResult {
-    fn from(value: AuthorizationResultKnown) -> Self {
-        Self::Known(value)
-    }
-}
-#[doc = "`AuthorizationResultKnown`"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum AuthorizationResultKnown {
-    #[serde(rename = "AUTH_REVOKED")]
-    AuthRevoked,
-}
-impl ::std::fmt::Display for AuthorizationResultKnown {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match *self {
-            Self::AuthRevoked => f.write_str("AUTH_REVOKED"),
-        }
-    }
-}
-impl ::std::str::FromStr for AuthorizationResultKnown {
-    type Err = self::error::ConversionError;
-    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        match value {
-            "AUTH_REVOKED" => Ok(Self::AuthRevoked),
-            _ => Err("invalid value".into()),
-        }
-    }
-}
-impl ::std::convert::TryFrom<&str> for AuthorizationResultKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for AuthorizationResultKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
 }
 #[doc = "Represents the information provided by a UE application when it requests a network\nconnection with certain capabilities.  \nPossible values are:\n  - IMS: Indicates the connection capability to support IMS service.\n  - MMS: Indicates the connection capability to support MMS service.\n  - SUPL: Indicates the connection capability to support SUPL service.\n  - INTERNET: Indicates the connection capability to support Internet service.\n  - IOT_DELAY_TOLERANT: Indicates the connection capability to support IoT\n    delay-tolerant services.\n  - IOT_NON_DELAY_TOLERANT: Indicates the connection capability to support IoT\n    non-delay-tolerant services.\n  - DL_STREAMING: Indicates the connection capability to support downlink streaming\n    services.\n  - UL_STREAMING: Indicates the connection capability to support uplink streaming services\n  - VEHIC_COMM: Indicates the connection capability to support vehicular communication\n    services.\n  - REAL_TIME_INTERACTIVE: Indicates the connection capability to support real time\n    interactive services.\n  - UNIFIED_COMM: Indicates the connection capability to support unified communication\n    services.\n  - BACKGROUND: Indicates the connection capability to support background services.\n  - MISS_CRITICAL: Indicates the connection capability to support mission critical services.\n  - TIME_CRITICAL: Indicates the connection capability to support time critical services.\n  - LOW_LAT_LOSS_TOL_UNACK: Indicates the connection capability to support low latency\n    loss tolerant communications in un-acknowledged mode.\n"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -1385,6 +1331,60 @@ pub struct RouteSelectionParameterSet {
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
     pub spatial_validity_tais: ::std::vec::Vec<Tai>,
+}
+#[doc = "Represents the NEF notify the AF about the service parameters authorization updates result,\ne.g. to revoke an authorization.\nPossible values are:\n- AUTH_REVOKED: Indicated the service parameters authorization is revoked.\n"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum ServiceParameterAuthorizationResult {
+    Known(ServiceParameterAuthorizationResultKnown),
+    Other(::std::string::String),
+}
+impl ::std::fmt::Display for ServiceParameterAuthorizationResult {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match self {
+            Self::Known(x) => x.fmt(f),
+            Self::Other(x) => x.fmt(f),
+        }
+    }
+}
+impl ::std::convert::From<ServiceParameterAuthorizationResultKnown> for ServiceParameterAuthorizationResult {
+    fn from(value: ServiceParameterAuthorizationResultKnown) -> Self {
+        Self::Known(value)
+    }
+}
+#[doc = "`ServiceParameterAuthorizationResultKnown`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ServiceParameterAuthorizationResultKnown {
+    #[serde(rename = "AUTH_REVOKED")]
+    AuthRevoked,
+}
+impl ::std::fmt::Display for ServiceParameterAuthorizationResultKnown {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::AuthRevoked => f.write_str("AUTH_REVOKED"),
+        }
+    }
+}
+impl ::std::str::FromStr for ServiceParameterAuthorizationResultKnown {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "AUTH_REVOKED" => Ok(Self::AuthRevoked),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for ServiceParameterAuthorizationResultKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for ServiceParameterAuthorizationResultKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
 }
 #[doc = "Represents the AF subscribe to event notification of the outcome related to the\ninvocation of AF provisioned service parameters.  \nPossible values are:\n- SUCCESS_UE_POL_DEL_SP: Successful UE Policy Delivery related to \n  the invocation of AF provisioned Service Parameters.\n- UNSUCCESS_UE_POL_DEL_SP: Unsuccessful UE Policy Delivery related to the invocation of AF\n   provisioned Service Parameters.\n- PARTLY_UNSUCC_UE_POL_DEL_SP: Partially unsuccessful UE Policy Delivery related to the\n  invocation of AF provisioned Service Parameters.\n- UNSUCCESS_PCF SERVICE AUTHORIZATION: Unsuccessful authorization in the PCF related to the\n  invocation of AF provisioned Service Parameters.\n"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]

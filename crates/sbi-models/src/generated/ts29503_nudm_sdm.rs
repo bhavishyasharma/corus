@@ -505,152 +505,6 @@ pub struct ContextInfo {
     )]
     pub request_headers: ::std::vec::Vec<::std::string::String>,
 }
-#[doc = "Indicates the requested data set name."]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-#[serde(untagged)]
-pub enum DataSetName {
-    Known(DataSetNameKnown),
-    Other(::std::string::String),
-}
-impl ::std::fmt::Display for DataSetName {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match self {
-            Self::Known(x) => x.fmt(f),
-            Self::Other(x) => x.fmt(f),
-        }
-    }
-}
-impl ::std::convert::From<DataSetNameKnown> for DataSetName {
-    fn from(value: DataSetNameKnown) -> Self {
-        Self::Known(value)
-    }
-}
-#[doc = "`DataSetNameKnown`"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum DataSetNameKnown {
-    #[serde(rename = "AM")]
-    Am,
-    #[serde(rename = "SMF_SEL")]
-    SmfSel,
-    #[serde(rename = "UEC_SMF")]
-    UecSmf,
-    #[serde(rename = "UEC_SMSF")]
-    UecSmsf,
-    #[serde(rename = "SMS_SUB")]
-    SmsSub,
-    #[serde(rename = "SM")]
-    Sm,
-    #[serde(rename = "TRACE")]
-    Trace,
-    #[serde(rename = "SMS_MNG")]
-    SmsMng,
-    #[serde(rename = "LCS_PRIVACY")]
-    LcsPrivacy,
-    #[serde(rename = "LCS_MO")]
-    LcsMo,
-    #[serde(rename = "LCS_SUB")]
-    LcsSub,
-    #[serde(rename = "UEC_AMF")]
-    UecAmf,
-    #[serde(rename = "V2X")]
-    V2x,
-    #[serde(rename = "LCS_BCA")]
-    LcsBca,
-    #[serde(rename = "PROSE")]
-    Prose,
-    #[serde(rename = "UC")]
-    Uc,
-    #[serde(rename = "MBS")]
-    Mbs,
-    #[serde(rename = "A2X")]
-    A2x,
-    #[serde(rename = "RANGINGSL_PRIVACY")]
-    RangingslPrivacy,
-}
-impl ::std::fmt::Display for DataSetNameKnown {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match *self {
-            Self::Am => f.write_str("AM"),
-            Self::SmfSel => f.write_str("SMF_SEL"),
-            Self::UecSmf => f.write_str("UEC_SMF"),
-            Self::UecSmsf => f.write_str("UEC_SMSF"),
-            Self::SmsSub => f.write_str("SMS_SUB"),
-            Self::Sm => f.write_str("SM"),
-            Self::Trace => f.write_str("TRACE"),
-            Self::SmsMng => f.write_str("SMS_MNG"),
-            Self::LcsPrivacy => f.write_str("LCS_PRIVACY"),
-            Self::LcsMo => f.write_str("LCS_MO"),
-            Self::LcsSub => f.write_str("LCS_SUB"),
-            Self::UecAmf => f.write_str("UEC_AMF"),
-            Self::V2x => f.write_str("V2X"),
-            Self::LcsBca => f.write_str("LCS_BCA"),
-            Self::Prose => f.write_str("PROSE"),
-            Self::Uc => f.write_str("UC"),
-            Self::Mbs => f.write_str("MBS"),
-            Self::A2x => f.write_str("A2X"),
-            Self::RangingslPrivacy => f.write_str("RANGINGSL_PRIVACY"),
-        }
-    }
-}
-impl ::std::str::FromStr for DataSetNameKnown {
-    type Err = self::error::ConversionError;
-    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        match value {
-            "AM" => Ok(Self::Am),
-            "SMF_SEL" => Ok(Self::SmfSel),
-            "UEC_SMF" => Ok(Self::UecSmf),
-            "UEC_SMSF" => Ok(Self::UecSmsf),
-            "SMS_SUB" => Ok(Self::SmsSub),
-            "SM" => Ok(Self::Sm),
-            "TRACE" => Ok(Self::Trace),
-            "SMS_MNG" => Ok(Self::SmsMng),
-            "LCS_PRIVACY" => Ok(Self::LcsPrivacy),
-            "LCS_MO" => Ok(Self::LcsMo),
-            "LCS_SUB" => Ok(Self::LcsSub),
-            "UEC_AMF" => Ok(Self::UecAmf),
-            "V2X" => Ok(Self::V2x),
-            "LCS_BCA" => Ok(Self::LcsBca),
-            "PROSE" => Ok(Self::Prose),
-            "UC" => Ok(Self::Uc),
-            "MBS" => Ok(Self::Mbs),
-            "A2X" => Ok(Self::A2x),
-            "RANGINGSL_PRIVACY" => Ok(Self::RangingslPrivacy),
-            _ => Err("invalid value".into()),
-        }
-    }
-}
-impl ::std::convert::TryFrom<&str> for DataSetNameKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for DataSetNameKnown {
-    type Error = self::error::ConversionError;
-    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-#[doc = "Contains names of data sets"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-#[serde(transparent)]
-pub struct DatasetNames(pub ::std::vec::Vec<DataSetName>);
-impl ::std::ops::Deref for DatasetNames {
-    type Target = ::std::vec::Vec<DataSetName>;
-    fn deref(&self) -> &::std::vec::Vec<DataSetName> {
-        &self.0
-    }
-}
-impl ::std::convert::From<DatasetNames> for ::std::vec::Vec<DataSetName> {
-    fn from(value: DatasetNames) -> Self {
-        value.0
-    }
-}
-impl ::std::convert::From<::std::vec::Vec<DataSetName>> for DatasetNames {
-    fn from(value: ::std::vec::Vec<DataSetName>) -> Self {
-        Self(value)
-    }
-}
 #[doc = "Default Unrelated Class"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
 pub struct DefaultUnrelatedClass {
@@ -694,7 +548,7 @@ pub struct DnnConfiguration {
         default,
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
-    pub additional_shared_ecs_addr_config_info_ids: ::std::vec::Vec<SharedDataId>,
+    pub additional_shared_ecs_addr_config_info_ids: ::std::vec::Vec<NudmSdmSharedDataId>,
     #[serde(rename = "aerialUeInd", skip_serializing_if = "::std::option::Option::is_none")]
     pub aerial_ue_ind: ::std::option::Option<AerialUeIndication>,
     #[serde(rename = "atsssAllowed", skip_serializing_if = "::std::option::Option::is_none")]
@@ -780,7 +634,7 @@ pub struct DnnConfiguration {
         rename = "sharedEcsAddrConfigInfo",
         skip_serializing_if = "::std::option::Option::is_none"
     )]
-    pub shared_ecs_addr_config_info: ::std::option::Option<SharedDataId>,
+    pub shared_ecs_addr_config_info: ::std::option::Option<NudmSdmSharedDataId>,
     #[serde(rename = "sscModes")]
     pub ssc_modes: SscModes,
     #[serde(
@@ -1326,7 +1180,7 @@ pub struct ExtendedSmSubsData {
     )]
     pub individual_sm_subs_data: ::std::vec::Vec<SessionManagementSubscriptionData>,
     #[serde(rename = "sharedSmSubsDataIds")]
-    pub shared_sm_subs_data_ids: ::std::vec::Vec<SharedDataId>,
+    pub shared_sm_subs_data_ids: ::std::vec::Vec<NudmSdmSharedDataId>,
 }
 #[doc = "Contains External Unrelated Class"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
@@ -2341,7 +2195,7 @@ pub struct NudmSdmAccessAndMobilitySubscriptionData {
         default,
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
-    pub shared_am_data_ids: ::std::vec::Vec<SharedDataId>,
+    pub shared_am_data_ids: ::std::vec::Vec<NudmSdmSharedDataId>,
     #[serde(
         rename = "sharedDataList",
         default,
@@ -2349,14 +2203,14 @@ pub struct NudmSdmAccessAndMobilitySubscriptionData {
     )]
     pub shared_data_list: ::std::vec::Vec<NudmSdmSharedData>,
     #[serde(rename = "sharedTraceDataId", skip_serializing_if = "::std::option::Option::is_none")]
-    pub shared_trace_data_id: ::std::option::Option<SharedDataId>,
+    pub shared_trace_data_id: ::std::option::Option<NudmSdmSharedDataId>,
     #[doc = "A map(list of key-value pairs) where GroupId serves as key of SharedDataId"]
     #[serde(
         rename = "sharedVnGroupDataIds",
         default,
         skip_serializing_if = "::std::collections::HashMap::is_empty"
     )]
-    pub shared_vn_group_data_ids: ::std::collections::HashMap<::std::string::String, SharedDataId>,
+    pub shared_vn_group_data_ids: ::std::collections::HashMap<::std::string::String, NudmSdmSharedDataId>,
     #[serde(rename = "sorInfo", skip_serializing_if = "::std::option::Option::is_none")]
     pub sor_info: ::std::option::Option<NudmSdmSorInfo>,
     #[serde(rename = "sorInfoExpectInd", skip_serializing_if = "::std::option::Option::is_none")]
@@ -2547,6 +2401,152 @@ pub struct NudmSdmCagInfo {
     pub allowed_cag_list: ::std::vec::Vec<CagId>,
     #[serde(rename = "cagOnlyIndicator", skip_serializing_if = "::std::option::Option::is_none")]
     pub cag_only_indicator: ::std::option::Option<bool>,
+}
+#[doc = "Indicates the requested data set name."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum NudmSdmDataSetName {
+    Known(NudmSdmDataSetNameKnown),
+    Other(::std::string::String),
+}
+impl ::std::fmt::Display for NudmSdmDataSetName {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match self {
+            Self::Known(x) => x.fmt(f),
+            Self::Other(x) => x.fmt(f),
+        }
+    }
+}
+impl ::std::convert::From<NudmSdmDataSetNameKnown> for NudmSdmDataSetName {
+    fn from(value: NudmSdmDataSetNameKnown) -> Self {
+        Self::Known(value)
+    }
+}
+#[doc = "`NudmSdmDataSetNameKnown`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum NudmSdmDataSetNameKnown {
+    #[serde(rename = "AM")]
+    Am,
+    #[serde(rename = "SMF_SEL")]
+    SmfSel,
+    #[serde(rename = "UEC_SMF")]
+    UecSmf,
+    #[serde(rename = "UEC_SMSF")]
+    UecSmsf,
+    #[serde(rename = "SMS_SUB")]
+    SmsSub,
+    #[serde(rename = "SM")]
+    Sm,
+    #[serde(rename = "TRACE")]
+    Trace,
+    #[serde(rename = "SMS_MNG")]
+    SmsMng,
+    #[serde(rename = "LCS_PRIVACY")]
+    LcsPrivacy,
+    #[serde(rename = "LCS_MO")]
+    LcsMo,
+    #[serde(rename = "LCS_SUB")]
+    LcsSub,
+    #[serde(rename = "UEC_AMF")]
+    UecAmf,
+    #[serde(rename = "V2X")]
+    V2x,
+    #[serde(rename = "LCS_BCA")]
+    LcsBca,
+    #[serde(rename = "PROSE")]
+    Prose,
+    #[serde(rename = "UC")]
+    Uc,
+    #[serde(rename = "MBS")]
+    Mbs,
+    #[serde(rename = "A2X")]
+    A2x,
+    #[serde(rename = "RANGINGSL_PRIVACY")]
+    RangingslPrivacy,
+}
+impl ::std::fmt::Display for NudmSdmDataSetNameKnown {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Am => f.write_str("AM"),
+            Self::SmfSel => f.write_str("SMF_SEL"),
+            Self::UecSmf => f.write_str("UEC_SMF"),
+            Self::UecSmsf => f.write_str("UEC_SMSF"),
+            Self::SmsSub => f.write_str("SMS_SUB"),
+            Self::Sm => f.write_str("SM"),
+            Self::Trace => f.write_str("TRACE"),
+            Self::SmsMng => f.write_str("SMS_MNG"),
+            Self::LcsPrivacy => f.write_str("LCS_PRIVACY"),
+            Self::LcsMo => f.write_str("LCS_MO"),
+            Self::LcsSub => f.write_str("LCS_SUB"),
+            Self::UecAmf => f.write_str("UEC_AMF"),
+            Self::V2x => f.write_str("V2X"),
+            Self::LcsBca => f.write_str("LCS_BCA"),
+            Self::Prose => f.write_str("PROSE"),
+            Self::Uc => f.write_str("UC"),
+            Self::Mbs => f.write_str("MBS"),
+            Self::A2x => f.write_str("A2X"),
+            Self::RangingslPrivacy => f.write_str("RANGINGSL_PRIVACY"),
+        }
+    }
+}
+impl ::std::str::FromStr for NudmSdmDataSetNameKnown {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "AM" => Ok(Self::Am),
+            "SMF_SEL" => Ok(Self::SmfSel),
+            "UEC_SMF" => Ok(Self::UecSmf),
+            "UEC_SMSF" => Ok(Self::UecSmsf),
+            "SMS_SUB" => Ok(Self::SmsSub),
+            "SM" => Ok(Self::Sm),
+            "TRACE" => Ok(Self::Trace),
+            "SMS_MNG" => Ok(Self::SmsMng),
+            "LCS_PRIVACY" => Ok(Self::LcsPrivacy),
+            "LCS_MO" => Ok(Self::LcsMo),
+            "LCS_SUB" => Ok(Self::LcsSub),
+            "UEC_AMF" => Ok(Self::UecAmf),
+            "V2X" => Ok(Self::V2x),
+            "LCS_BCA" => Ok(Self::LcsBca),
+            "PROSE" => Ok(Self::Prose),
+            "UC" => Ok(Self::Uc),
+            "MBS" => Ok(Self::Mbs),
+            "A2X" => Ok(Self::A2x),
+            "RANGINGSL_PRIVACY" => Ok(Self::RangingslPrivacy),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for NudmSdmDataSetNameKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for NudmSdmDataSetNameKnown {
+    type Error = self::error::ConversionError;
+    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+#[doc = "Contains names of data sets"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+#[serde(transparent)]
+pub struct NudmSdmDatasetNames(pub ::std::vec::Vec<NudmSdmDataSetName>);
+impl ::std::ops::Deref for NudmSdmDatasetNames {
+    type Target = ::std::vec::Vec<NudmSdmDataSetName>;
+    fn deref(&self) -> &::std::vec::Vec<NudmSdmDataSetName> {
+        &self.0
+    }
+}
+impl ::std::convert::From<NudmSdmDatasetNames> for ::std::vec::Vec<NudmSdmDataSetName> {
+    fn from(value: NudmSdmDatasetNames) -> Self {
+        value.0
+    }
+}
+impl ::std::convert::From<::std::vec::Vec<NudmSdmDataSetName>> for NudmSdmDatasetNames {
+    fn from(value: ::std::vec::Vec<NudmSdmDataSetName>) -> Self {
+        Self(value)
+    }
 }
 #[doc = "Enhanced Coverage Restriction data"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
@@ -2819,7 +2819,7 @@ pub struct NudmSdmSharedData {
     #[serde(rename = "sharedAmData", skip_serializing_if = "::std::option::Option::is_none")]
     pub shared_am_data: ::std::option::Option<NudmSdmAccessAndMobilitySubscriptionData>,
     #[serde(rename = "sharedDataId")]
-    pub shared_data_id: SharedDataId,
+    pub shared_data_id: NudmSdmSharedDataId,
     #[doc = "A map(list of key-value pairs) where Dnn, or optionally the Wildcard DNN, serves as key of DnnConfiguration\n"]
     #[serde(
         rename = "sharedDnnConfigurations",
@@ -2870,6 +2870,53 @@ pub struct NudmSdmSharedData {
     )]
     pub treatment_instructions: ::std::collections::HashMap<::std::string::String, SharedDataTreatmentInstruction>,
 }
+#[doc = "Identifier of shared data"]
+#[derive(:: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[serde(transparent)]
+pub struct NudmSdmSharedDataId(::std::string::String);
+impl ::std::ops::Deref for NudmSdmSharedDataId {
+    type Target = ::std::string::String;
+    fn deref(&self) -> &::std::string::String {
+        &self.0
+    }
+}
+impl ::std::convert::From<NudmSdmSharedDataId> for ::std::string::String {
+    fn from(value: NudmSdmSharedDataId) -> Self {
+        value.0
+    }
+}
+impl ::std::str::FromStr for NudmSdmSharedDataId {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        ::std::convert::TryFrom::try_from(value)
+    }
+}
+impl ::std::convert::TryFrom<&str> for NudmSdmSharedDataId {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        static PATTERN: ::std::sync::LazyLock<::regress::Regex> =
+            ::std::sync::LazyLock::new(|| ::regress::Regex::with_flags("^[0-9]{5,6}-.+$", "u").unwrap());
+        if PATTERN.find(value).is_none() {
+            return Err("doesn't match pattern \"^[0-9]{5,6}-.+$\"".into());
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for NudmSdmSharedDataId {
+    type Error = self::error::ConversionError;
+    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
+        ::std::convert::TryFrom::try_from(value.as_str())
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for NudmSdmSharedDataId {
+    fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+    where
+        D: ::serde::Deserializer<'de>,
+    {
+        ::std::convert::TryFrom::try_from(::std::string::String::deserialize(deserializer)?)
+            .map_err(|e: self::error::ConversionError| <D::Error as ::serde::de::Error>::custom(e.to_string()))
+    }
+}
 #[doc = "Session Management Subscription Data"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 #[serde(untagged)]
@@ -2895,14 +2942,14 @@ pub struct NudmSdmSmfSelectionSubscriptionData {
         default,
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
-    pub additional_shared_snssai_infos_ids: ::std::vec::Vec<SharedDataId>,
+    pub additional_shared_snssai_infos_ids: ::std::vec::Vec<NudmSdmSharedDataId>,
     #[serde(rename = "hssGroupId", skip_serializing_if = "::std::option::Option::is_none")]
     pub hss_group_id: ::std::option::Option<NfGroupId>,
     #[serde(
         rename = "sharedSnssaiInfosId",
         skip_serializing_if = "::std::option::Option::is_none"
     )]
-    pub shared_snssai_infos_id: ::std::option::Option<SharedDataId>,
+    pub shared_snssai_infos_id: ::std::option::Option<NudmSdmSharedDataId>,
     #[doc = "A map(list of key-value pairs) where singleNssai serves as key of SnssaiInfo"]
     #[serde(
         rename = "subscribedSnssaiInfos",
@@ -2941,9 +2988,9 @@ pub struct NudmSdmSmsManagementSubscriptionData {
         default,
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
-    pub shared_sms_mng_data_ids: ::std::vec::Vec<SharedDataId>,
+    pub shared_sms_mng_data_ids: ::std::vec::Vec<NudmSdmSharedDataId>,
     #[serde(rename = "sharedTraceDataId", skip_serializing_if = "::std::option::Option::is_none")]
-    pub shared_trace_data_id: ::std::option::Option<SharedDataId>,
+    pub shared_trace_data_id: ::std::option::Option<NudmSdmSharedDataId>,
     #[serde(rename = "supportedFeatures", skip_serializing_if = "::std::option::Option::is_none")]
     pub supported_features: ::std::option::Option<SupportedFeatures>,
     #[serde(rename = "traceData", skip_serializing_if = "::std::option::Option::is_none")]
@@ -2961,7 +3008,7 @@ pub struct NudmSdmSmsSubscriptionData {
         rename = "sharedSmsSubsDataId",
         skip_serializing_if = "::std::option::Option::is_none"
     )]
-    pub shared_sms_subs_data_id: ::std::option::Option<SharedDataId>,
+    pub shared_sms_subs_data_id: ::std::option::Option<NudmSdmSharedDataId>,
     #[serde(rename = "smsSubscribed", skip_serializing_if = "::std::option::Option::is_none")]
     pub sms_subscribed: ::std::option::Option<SmsSubscribed>,
     #[serde(rename = "supportedFeatures", skip_serializing_if = "::std::option::Option::is_none")]
@@ -4314,7 +4361,7 @@ pub struct SessionManagementSubscriptionData {
         default,
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
-    pub additional_shared_dnn_configurations_ids: ::std::vec::Vec<SharedDataId>,
+    pub additional_shared_dnn_configurations_ids: ::std::vec::Vec<NudmSdmSharedDataId>,
     #[doc = "A map(list of key-value pairs) where DNN serves as key"]
     #[serde(
         rename = "appSpecificExpectedUeBehaviourData",
@@ -4374,16 +4421,16 @@ pub struct SessionManagementSubscriptionData {
         rename = "sharedDnnConfigurationsId",
         skip_serializing_if = "::std::option::Option::is_none"
     )]
-    pub shared_dnn_configurations_id: ::std::option::Option<SharedDataId>,
+    pub shared_dnn_configurations_id: ::std::option::Option<NudmSdmSharedDataId>,
     #[serde(rename = "sharedTraceDataId", skip_serializing_if = "::std::option::Option::is_none")]
-    pub shared_trace_data_id: ::std::option::Option<SharedDataId>,
+    pub shared_trace_data_id: ::std::option::Option<NudmSdmSharedDataId>,
     #[doc = "A map(list of key-value pairs) where GroupId serves as key of SharedDataId"]
     #[serde(
         rename = "sharedVnGroupDataIds",
         default,
         skip_serializing_if = "::std::collections::HashMap::is_empty"
     )]
-    pub shared_vn_group_data_ids: ::std::collections::HashMap<::std::string::String, SharedDataId>,
+    pub shared_vn_group_data_ids: ::std::collections::HashMap<::std::string::String, NudmSdmSharedDataId>,
     #[serde(rename = "singleNssai")]
     pub single_nssai: Snssai,
     #[doc = "A map(list of key-value pairs) where Dnn serves as key of SuggestedPacketNumDl\n"]
@@ -4405,70 +4452,23 @@ pub struct SessionManagementSubscriptionData {
     )]
     pub x3gpp_charging_characteristics: ::std::option::Option<X3gppChargingCharacteristics>,
 }
-#[doc = "Identifier of shared data"]
-#[derive(:: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[serde(transparent)]
-pub struct SharedDataId(::std::string::String);
-impl ::std::ops::Deref for SharedDataId {
-    type Target = ::std::string::String;
-    fn deref(&self) -> &::std::string::String {
-        &self.0
-    }
-}
-impl ::std::convert::From<SharedDataId> for ::std::string::String {
-    fn from(value: SharedDataId) -> Self {
-        value.0
-    }
-}
-impl ::std::str::FromStr for SharedDataId {
-    type Err = self::error::ConversionError;
-    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        ::std::convert::TryFrom::try_from(value)
-    }
-}
-impl ::std::convert::TryFrom<&str> for SharedDataId {
-    type Error = self::error::ConversionError;
-    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-        static PATTERN: ::std::sync::LazyLock<::regress::Regex> =
-            ::std::sync::LazyLock::new(|| ::regress::Regex::with_flags("^[0-9]{5,6}-.+$", "u").unwrap());
-        if PATTERN.find(value).is_none() {
-            return Err("doesn't match pattern \"^[0-9]{5,6}-.+$\"".into());
-        }
-        Ok(Self(value.to_string()))
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for SharedDataId {
-    type Error = self::error::ConversionError;
-    fn try_from(value: ::std::string::String) -> ::std::result::Result<Self, self::error::ConversionError> {
-        ::std::convert::TryFrom::try_from(value.as_str())
-    }
-}
-impl<'de> ::serde::Deserialize<'de> for SharedDataId {
-    fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
-    where
-        D: ::serde::Deserializer<'de>,
-    {
-        ::std::convert::TryFrom::try_from(::std::string::String::deserialize(deserializer)?)
-            .map_err(|e: self::error::ConversionError| <D::Error as ::serde::de::Error>::custom(e.to_string()))
-    }
-}
 #[doc = "Contains IDs of Shared Data"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 #[serde(transparent)]
-pub struct SharedDataIds(pub ::std::vec::Vec<SharedDataId>);
+pub struct SharedDataIds(pub ::std::vec::Vec<NudmSdmSharedDataId>);
 impl ::std::ops::Deref for SharedDataIds {
-    type Target = ::std::vec::Vec<SharedDataId>;
-    fn deref(&self) -> &::std::vec::Vec<SharedDataId> {
+    type Target = ::std::vec::Vec<NudmSdmSharedDataId>;
+    fn deref(&self) -> &::std::vec::Vec<NudmSdmSharedDataId> {
         &self.0
     }
 }
-impl ::std::convert::From<SharedDataIds> for ::std::vec::Vec<SharedDataId> {
+impl ::std::convert::From<SharedDataIds> for ::std::vec::Vec<NudmSdmSharedDataId> {
     fn from(value: SharedDataIds) -> Self {
         value.0
     }
 }
-impl ::std::convert::From<::std::vec::Vec<SharedDataId>> for SharedDataIds {
-    fn from(value: ::std::vec::Vec<SharedDataId>) -> Self {
+impl ::std::convert::From<::std::vec::Vec<NudmSdmSharedDataId>> for SharedDataIds {
+    fn from(value: ::std::vec::Vec<NudmSdmSharedDataId>) -> Self {
         Self(value)
     }
 }
@@ -4946,7 +4946,7 @@ pub struct TimeSyncSubscriptionData {
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
 pub struct TraceDataResponse {
     #[serde(rename = "sharedTraceDataId", skip_serializing_if = "::std::option::Option::is_none")]
-    pub shared_trace_data_id: ::std::option::Option<SharedDataId>,
+    pub shared_trace_data_id: ::std::option::Option<NudmSdmSharedDataId>,
     #[serde(rename = "traceData", skip_serializing_if = "::std::option::Option::is_none")]
     pub trace_data: ::std::option::Option<TraceData>,
 }

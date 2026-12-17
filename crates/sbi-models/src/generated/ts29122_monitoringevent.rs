@@ -30,7 +30,7 @@ pub struct AppliedParameterConfiguration {
     pub maximum_response_time: ::std::option::Option<CommonDataDurationSec>,
     #[doc = "Each element identifies the MS internal PSTN/ISDN number allocated for a UE."]
     #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub msisdns: ::std::vec::Vec<Msisdn>,
+    pub msisdns: ::std::vec::Vec<CommonDataMsisdn>,
 }
 #[doc = "Represents the user consent revocation information conveyed in a user consent revocation notification.\n"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -46,7 +46,7 @@ pub struct ConsentRevoked {
     #[serde(rename = "externalId", skip_serializing_if = "::std::option::Option::is_none")]
     pub external_id: ::std::option::Option<ExternalId>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub msisdn: ::std::option::Option<Msisdn>,
+    pub msisdn: ::std::option::Option<CommonDataMsisdn>,
     #[serde(rename = "ucPurpose")]
     pub uc_purpose: UcPurpose,
 }
@@ -547,7 +547,7 @@ pub struct MonitoringEventReport {
     #[serde(rename = "monitoringType")]
     pub monitoring_type: MonitoringType,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub msisdn: ::std::option::Option<Msisdn>,
+    pub msisdn: ::std::option::Option<CommonDataMsisdn>,
     #[serde(rename = "nSStatusInfo", skip_serializing_if = "::std::option::Option::is_none")]
     pub n_s_status_info: ::std::option::Option<SacEventStatus>,
     #[serde(
@@ -613,7 +613,7 @@ pub struct MonitoringEventSubscription {
     pub added_external_ids: ::std::vec::Vec<ExternalId>,
     #[doc = "Indicates the added MSISDN(s) within the active group."]
     #[serde(rename = "addedMsisdns", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub added_msisdns: ::std::vec::Vec<Msisdn>,
+    pub added_msisdns: ::std::vec::Vec<CommonDataMsisdn>,
     #[serde(
         rename = "addnMonEventReports",
         default,
@@ -663,7 +663,7 @@ pub struct MonitoringEventSubscription {
         default,
         skip_serializing_if = "::std::vec::Vec::is_empty"
     )]
-    pub excluded_msisdns: ::std::vec::Vec<Msisdn>,
+    pub excluded_msisdns: ::std::vec::Vec<CommonDataMsisdn>,
     #[serde(rename = "externalGroupId", skip_serializing_if = "::std::option::Option::is_none")]
     pub external_group_id: ::std::option::Option<CommonDataExternalGroupId>,
     #[serde(rename = "externalId", skip_serializing_if = "::std::option::Option::is_none")]
@@ -742,7 +742,7 @@ pub struct MonitoringEventSubscription {
     #[serde(rename = "monitoringType")]
     pub monitoring_type: MonitoringType,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub msisdn: ::std::option::Option<Msisdn>,
+    pub msisdn: ::std::option::Option<CommonDataMsisdn>,
     #[doc = "Identifies the MTC Service Provider and/or MTC Application."]
     #[serde(rename = "mtcProviderId", skip_serializing_if = "::std::option::Option::is_none")]
     pub mtc_provider_id: ::std::option::Option<::std::string::String>,
@@ -847,7 +847,7 @@ pub struct MonitoringNotification {
     pub added_external_ids: ::std::vec::Vec<ExternalId>,
     #[doc = "Identifies the added MSISDN(s) within the active group via the \"externalGroupId\" attribute within the MonitoringEventSubscription data type.\n"]
     #[serde(rename = "addedMsisdns", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub added_msisdns: ::std::vec::Vec<Msisdn>,
+    pub added_msisdns: ::std::vec::Vec<CommonDataMsisdn>,
     #[serde(rename = "appliedParam", skip_serializing_if = "::std::option::Option::is_none")]
     pub applied_param: ::std::option::Option<AppliedParameterConfiguration>,
     #[doc = "Identifies the cancelled external Identifier(s) within the active group via the \"externalGroupId\" attribute within the MonitoringEventSubscription data type.\n"]
@@ -862,7 +862,7 @@ pub struct MonitoringNotification {
     pub cancel_ind: ::std::option::Option<bool>,
     #[doc = "Identifies the cancelled MSISDN(s) within the active group via the \"externalGroupId\" attribute within the MonitoringEventSubscription data type.\n"]
     #[serde(rename = "cancelMsisdns", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub cancel_msisdns: ::std::vec::Vec<Msisdn>,
+    pub cancel_msisdns: ::std::vec::Vec<CommonDataMsisdn>,
     #[doc = "Each element identifies a notification of grouping configuration result."]
     #[serde(rename = "configResults", default, skip_serializing_if = "::std::vec::Vec::is_empty")]
     pub config_results: ::std::vec::Vec<ConfigResult>,
@@ -1363,7 +1363,7 @@ pub struct UePerLocationReport {
     pub external_ids: ::std::vec::Vec<ExternalId>,
     #[doc = "Each element identifies the MS internal PSTN/ISDN number allocated for a UE."]
     #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
-    pub msisdns: ::std::vec::Vec<Msisdn>,
+    pub msisdns: ::std::vec::Vec<CommonDataMsisdn>,
     #[doc = "Each element uniquely identifies a UAV."]
     #[serde(
         rename = "servLevelDevIds",
@@ -1385,7 +1385,7 @@ pub struct UeStrAndFwdSatInfo {
     #[serde(rename = "fLinkAvail", skip_serializing_if = "::std::option::Option::is_none")]
     pub f_link_avail: ::std::option::Option<CommonDataTimeWindow>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub msisdn: ::std::option::Option<Msisdn>,
+    pub msisdn: ::std::option::Option<CommonDataMsisdn>,
     #[serde(rename = "ueStrAndFwdStatus")]
     pub ue_str_and_fwd_status: UeStrAndFwdStatus,
 }

@@ -5,8 +5,9 @@
 //! store, checking each resource against its TS 29.505 model.
 
 use corus_sbi_models::{
-    AmPolicyData, AuthenticationSubscription, SessionManagementSubscriptionData, SmPolicyData,
-    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData, UePolicySet,
+    AmPolicyData, AuthenticationSubscription, ImsProfileData, PrivateIdentities, SessionManagementSubscriptionData,
+    SmPolicyData, SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
+    UePolicySet,
 };
 use serde_json::{Value, json};
 
@@ -231,7 +232,11 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
         .map_err(|e| anyhow::anyhow!("SMF selection data: {e}"))?;
     serde_json::from_value::<Vec<SessionManagementSubscriptionData>>(serde_json::Value::Array(sm.clone()))
         .map_err(|e| anyhow::anyhow!("session management data: {e}"))?;
+    let old_msisdn = msisdn(store, supi).await?;
     store.put(&Key::new(supi, crate::resource::AM_DATA), am).await?;
+    if old_msisdn != p.msisdn {
+        retarget_tel_impu(store, supi, old_msisdn.as_deref(), p.msisdn.as_deref()).await?;
+    }
     store
         .put(&Key::new(supi, crate::resource::SMF_SELECTION_DATA), smf_selection)
         .await?;
@@ -300,6 +305,169 @@ pub async fn set_policy(
     Ok(())
 }
 
+/// A subscriber's IMS subscription (ADR 0020).
+///
+/// The identities are derived as TS 23.003 §13 does for a UE without an
+/// ISIM: the IMPI `<IMSI>@ims.mnc<MNC>.mcc<MCC>.3gppnetwork.org`, a SIP
+/// IMPU `sip:<IMPI>`, and a `tel:` IMPU from the MSISDN of the access and
+/// mobility data. They form one implicit registration set, with the SIP
+/// IMPU as its default.
+#[derive(Debug, Clone, Default)]
+pub struct Ims {
+    /// The home network's MNC, 2 or 3 digits: the IMSI does not tell which.
+    pub mnc: String,
+    /// The shared iFC sets the S-CSCF applies (TS 29.562 `Ifcs`
+    /// `cscfFilterSetIdList`). The S-CSCF holds their content, so
+    /// subscribers share a few profiles rather than each carrying iFC.
+    pub ifc_sets: Vec<u64>,
+    /// More public identities in the set (`sip:` or `tel:` URIs).
+    pub impus: Vec<String>,
+    /// How many registrations the subscription allows at once.
+    pub max_simultaneous_registrations: Option<u32>,
+}
+
+/// The identities TS 23.003 §13.3 and §13.4B derive from an IMSI: the IMPI
+/// and the SIP IMPU.
+pub fn derived_identities(supi: &str, mnc: &str) -> anyhow::Result<(String, String)> {
+    let imsi = supi
+        .strip_prefix("imsi-")
+        .filter(|i| (6..=15).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| anyhow::anyhow!("SUPI must be imsi-<digits>"))?;
+    anyhow::ensure!(
+        matches!(mnc.len(), 2 | 3) && mnc.bytes().all(|b| b.is_ascii_digit()),
+        "MNC must be 2 or 3 digits"
+    );
+    anyhow::ensure!(imsi[3..].starts_with(mnc), "IMSI {imsi} is not of MNC {mnc}");
+    let impi = format!("{imsi}@ims.mnc{mnc:0>3}.mcc{}.3gppnetwork.org", &imsi[..3]);
+    let impu = format!("sip:{impi}");
+    Ok((impi, impu))
+}
+
+fn tel_impu(msisdn: &str) -> String {
+    format!("tel:+{msisdn}")
+}
+
+/// The MSISDN of a subscriber's access and mobility data, if any.
+async fn msisdn(store: &SubscriberStore, supi: &str) -> anyhow::Result<Option<String>> {
+    let am = store.get(&Key::new(supi, crate::resource::AM_DATA)).await?;
+    Ok(am.and_then(|am| {
+        am["gpsis"]
+            .as_array()?
+            .iter()
+            .find_map(|g| g.as_str()?.strip_prefix("msisdn-").map(str::to_owned))
+    }))
+}
+
+/// Create or replace a subscriber's IMS subscription: its profile and its
+/// private identities.
+pub async fn set_ims(store: &SubscriberStore, supi: &str, ims: &Ims) -> anyhow::Result<()> {
+    let (impi, sip_impu) = derived_identities(supi, &ims.mnc)?;
+    let mut impus = vec![sip_impu];
+    if let Some(msisdn) = msisdn(store, supi).await? {
+        impus.push(tel_impu(&msisdn));
+    }
+    for impu in &ims.impus {
+        anyhow::ensure!(
+            impu.starts_with("sip:") || impu.starts_with("tel:+"),
+            "IMPU {impu:?} must be a sip: or global tel: URI"
+        );
+        if !impus.contains(impu) {
+            impus.push(impu.clone());
+        }
+    }
+    for impu in &impus {
+        if let Some(other) = store.ue_ids_with_impu(impu).await?.into_iter().find(|u| u != supi) {
+            anyhow::bail!("IMPU {impu} belongs to {other}");
+        }
+    }
+    let identifiers: Vec<Value> = impus
+        .iter()
+        .enumerate()
+        .map(|(i, impu)| {
+            json!({ "publicIdentity": {
+                "imsPublicId": impu,
+                "identityType": "DISTINCT_IMPU",
+                "irsIsDefault": i == 0,
+            }})
+        })
+        .collect();
+    let mut service_profile = json!({ "publicIdentifierList": identifiers });
+    if !ims.ifc_sets.is_empty() {
+        service_profile["ifcs"] = json!({ "cscfFilterSetIdList": ims.ifc_sets });
+    }
+    let mut profile = json!({ "imsServiceProfiles": [service_profile] });
+    if let Some(max) = ims.max_simultaneous_registrations {
+        profile["maxAllowedSimulReg"] = json!(max);
+    }
+    let private = json!({ "privateIdentities": [
+        { "privateIdentity": impi, "privateIdentityType": "IMPI" },
+        { "privateIdentity": &supi["imsi-".len()..], "privateIdentityType": "IMSI" },
+    ]});
+    // Check against the models before storing.
+    serde_json::from_value::<ImsProfileData>(profile.clone()).map_err(|e| anyhow::anyhow!("IMS profile: {e}"))?;
+    serde_json::from_value::<PrivateIdentities>(private.clone())
+        .map_err(|e| anyhow::anyhow!("IMS private identities: {e}"))?;
+    store
+        .put(&Key::new(supi, crate::resource::IMS_PROFILE_DATA), profile)
+        .await?;
+    store
+        .put(&Key::new(supi, crate::resource::IMS_PRIVATE_IDENTITIES), private)
+        .await?;
+    Ok(())
+}
+
+/// Remove a subscriber's IMS subscription. Returns whether there was one.
+pub async fn delete_ims(store: &SubscriberStore, supi: &str) -> anyhow::Result<bool> {
+    let profile = store.delete(&Key::new(supi, crate::resource::IMS_PROFILE_DATA)).await?;
+    let private = store
+        .delete(&Key::new(supi, crate::resource::IMS_PRIVATE_IDENTITIES))
+        .await?;
+    Ok(profile || private)
+}
+
+/// Keep the IMS profile's `tel:` IMPU on the MSISDN, which is stored once,
+/// in the access and mobility data.
+async fn retarget_tel_impu(
+    store: &SubscriberStore,
+    supi: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> anyhow::Result<()> {
+    let (old, new) = (old.map(tel_impu), new.map(tel_impu));
+    store
+        .update(&Key::new(supi, crate::resource::IMS_PROFILE_DATA), |mut doc| {
+            if let Some(profiles) = doc["imsServiceProfiles"].as_array_mut() {
+                for profile in profiles {
+                    let Some(list) = profile["publicIdentifierList"].as_array_mut() else {
+                        continue;
+                    };
+                    let at = |l: &Vec<Value>, impu: &Option<String>| {
+                        l.iter().position(|i| {
+                            impu.is_some() && i["publicIdentity"]["imsPublicId"].as_str() == impu.as_deref()
+                        })
+                    };
+                    match (at(list, &old), &new) {
+                        (Some(i), Some(new)) => list[i]["publicIdentity"]["imsPublicId"] = json!(new),
+                        (Some(i), None) => {
+                            list.remove(i);
+                        }
+                        // The first profile gains the new number.
+                        (None, Some(new)) if at(list, &Some(new.clone())).is_none() => {
+                            list.push(json!({ "publicIdentity": {
+                                "imsPublicId": new, "identityType": "DISTINCT_IMPU", "irsIsDefault": false,
+                            }}));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(doc)
+        })
+        .await?;
+    Ok(())
+}
+
 /// A subscriber's authentication subscription, if provisioned.
 pub async fn show(store: &SubscriberStore, supi: &str) -> anyhow::Result<Option<Value>> {
     Ok(store.get(&Key::new(supi, "authentication-subscription")).await?)
@@ -318,6 +486,8 @@ pub async fn show_all(store: &SubscriberStore, supi: &str) -> anyhow::Result<ser
         crate::resource::POLICY_AM_DATA,
         crate::resource::POLICY_SM_DATA,
         crate::resource::POLICY_UE_POLICY_SET,
+        crate::resource::IMS_PROFILE_DATA,
+        crate::resource::IMS_PRIVATE_IDENTITIES,
     ] {
         if let Some(doc) = store.get(&Key::new(supi, resource)).await? {
             out.insert(resource.to_string(), doc);
@@ -376,6 +546,75 @@ mod tests {
         assert_eq!(dnn["snssai"], json!({ "sst": 1, "sd": "000001" }));
         assert_eq!(dnn["smPolicyDnnData"]["internet"]["subscCats"], json!(["gold"]));
         assert_eq!(all["policy-ue-policy-set"]["subscCats"], json!(["gold"]));
+    }
+
+    fn profile(msisdn: Option<&str>) -> Profile {
+        Profile {
+            msisdn: msisdn.map(str::to_owned),
+            ..Profile::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ims_identities_are_derived_and_found() {
+        let store = SubscriberStore::memory();
+        let supi = "imsi-001010000000001";
+        set_profile(&store, supi, &profile(Some("15551230001"))).await.unwrap();
+        let ims = Ims {
+            mnc: "01".into(),
+            ifc_sets: vec![1, 7],
+            impus: vec!["sip:alice@ims.example.com".into()],
+            max_simultaneous_registrations: Some(2),
+        };
+        set_ims(&store, supi, &ims).await.unwrap();
+
+        let all = show_all(&store, supi).await.unwrap();
+        let ids = &all["ims-profile-data"]["imsServiceProfiles"][0]["publicIdentifierList"];
+        let impi = "001010000000001@ims.mnc001.mcc001.3gppnetwork.org";
+        assert_eq!(ids[0]["publicIdentity"]["imsPublicId"], format!("sip:{impi}"));
+        assert_eq!(ids[0]["publicIdentity"]["irsIsDefault"], true);
+        assert_eq!(ids[1]["publicIdentity"]["imsPublicId"], "tel:+15551230001");
+        assert_eq!(ids[2]["publicIdentity"]["imsPublicId"], "sip:alice@ims.example.com");
+        assert_eq!(
+            all["ims-profile-data"]["imsServiceProfiles"][0]["ifcs"],
+            json!({ "cscfFilterSetIdList": [1, 7] })
+        );
+        assert_eq!(
+            all["ims-private-identities"]["privateIdentities"][1]["privateIdentity"],
+            "001010000000001"
+        );
+
+        assert_eq!(store.ue_ids_with_impi(impi).await.unwrap(), vec![supi]);
+        assert_eq!(store.ue_ids_with_impu("tel:+15551230001").await.unwrap(), vec![supi]);
+        assert!(store.ue_ids_with_impu("001010000000001").await.unwrap().is_empty());
+
+        // The MSISDN is stored once; the tel: IMPU follows it.
+        set_profile(&store, supi, &profile(Some("15551230002"))).await.unwrap();
+        assert!(store.ue_ids_with_impu("tel:+15551230001").await.unwrap().is_empty());
+        assert_eq!(store.ue_ids_with_impu("tel:+15551230002").await.unwrap(), vec![supi]);
+        set_profile(&store, supi, &profile(None)).await.unwrap();
+        assert!(store.ue_ids_with_impu("tel:+15551230002").await.unwrap().is_empty());
+
+        // An IMPU belongs to one subscriber.
+        let other = "imsi-001010000000002";
+        let taken = Ims {
+            impus: vec!["sip:alice@ims.example.com".into()],
+            ..ims.clone()
+        };
+        assert!(set_ims(&store, other, &taken).await.is_err());
+
+        assert!(delete_ims(&store, supi).await.unwrap());
+        assert!(store.ue_ids_with_impi(impi).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn identities_follow_ts_23_003() {
+        assert_eq!(
+            derived_identities("imsi-310410123456789", "410").unwrap().0,
+            "310410123456789@ims.mnc410.mcc310.3gppnetwork.org"
+        );
+        assert!(derived_identities("imsi-310410123456789", "01").is_err(), "wrong MNC");
+        assert!(derived_identities("310410123456789", "410").is_err());
     }
 
     #[tokio::test]
