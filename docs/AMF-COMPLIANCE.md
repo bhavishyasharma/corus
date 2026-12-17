@@ -465,4 +465,26 @@ log, so the gNB waits for an answer that never comes.
   from EPS. Waits on SMF F11.
 - [ ] **F7** Namf_MT (TS 29.518 §5.4: EnableUEReachability,
   ProvideDomainSelectionInfo) for the SMSF and UDM, and Namf_Location
-  (TS 29.518 §5.5) for an LMF/GMLC.
+  (TS 29.518 §5.5) for an LMF/GMLC. Delivered as F7a (Namf_MT), F7b
+  (Namf_Location) and F7c (LPP and NRPPa transport).
+  - [x] **F7a** Namf_MT. EnableUEReachability (`PUT
+    /ue-contexts/{ueContextId}/ue-reachind`) answers `REACHABLE` at once
+    for a UE in CM-CONNECTED; a UE in CM-IDLE is paged, and the answer
+    waits until it is connected again, or is 504 `UE_NOT_REACHABLE` if
+    paging gets no answer. ProvideDomainSelectionInfo (`GET
+    /ue-contexts/{ueContextId}`, `info-class` `TADS`) gives
+    `supportVoPS` (the configured IMS voice over PS), the access and RAT
+    type, and for a UE in CM-IDLE `lastActTime`. The AMF advertises
+    `namf-mt` in its NF profile. Not done: `REGULATORY_ONLY`
+    reachability and 403 `UE_IN_NON_ALLOWED_AREA` for a UE outside its
+    allowed area; 409 for a higher priority request under way;
+    EnableGroupReachability (MBS); VoPS per tracking area or for
+    non-3GPP access.
+  - [ ] **F7b** Namf_Location: ProvideLocationInfo (the last known or,
+    with paging or a direct LOCATION REPORT, the current location),
+    ProvidePositioningInfo through an LMF (Nlmf_Location
+    DetermineLocation, TS 29.572) and CancelLocation.
+  - [ ] **F7c** LPP over N1 (DL/UL NAS TRANSPORT payload container type
+    LPP, N1MessageNotify to the LMF) and NRPPa over N2 (UE-associated
+    and non-UE-associated NRPPa transport, TS 38.413 §8.13), for
+    positioning beyond the serving cell.

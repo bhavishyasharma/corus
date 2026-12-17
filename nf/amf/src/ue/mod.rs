@@ -16,6 +16,7 @@ mod idle;
 mod ladn;
 mod nssaa;
 mod policy;
+pub(crate) mod reach;
 pub(crate) mod relocation;
 pub mod restrictions;
 mod sdm;
@@ -198,6 +199,11 @@ pub enum UeEvent {
         s_nssai: SNssai,
         revoked: bool,
     },
+    /// Another NF wants to reach the UE, or to know where it is
+    /// ([`reach`]); taken by `recv`, which answers it or keeps it.
+    Reach(reach::Reach),
+    /// Someone waits for the UE to be reachable: in CM-IDLE, it is paged.
+    ReachWanted,
 }
 
 /// Where the UE is: its TAI and NR cell (from User Location Information).
@@ -319,6 +325,14 @@ pub(crate) struct Ue {
     /// The UE's gNB reports each change of its serving cell (Location
     /// Reporting Control, TS 38.413 §8.12.1).
     location_reporting: bool,
+    /// When the UE's location (`tai`) was last learnt.
+    located_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// In CM-IDLE since then; `None` in CM-CONNECTED.
+    idle_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Those waiting to reach the UE ([`reach`]).
+    waiting: Vec<reach::Reach>,
+    /// The gNB was asked for a direct location report for them.
+    location_asked: bool,
     /// Its NSSAI or service area changed in CM-IDLE: the UE gets them
     /// once connected.
     nssai_due: bool,
@@ -388,7 +402,7 @@ impl Ue {
         tai: Option<Location>,
     ) -> Self {
         let (events_tx, events) = events;
-        Ue {
+        let mut ue = Ue {
             amf,
             amf_ue_ngap_id,
             ran_ue_ngap_id,
@@ -421,6 +435,10 @@ impl Ue {
             held: Vec::new(),
             reported_location: None,
             location_reporting: false,
+            located_at: None,
+            idle_since: None,
+            waiting: Vec::new(),
+            location_asked: false,
             nssai_due: false,
             subscription_stale: false,
             sdm_subscription: None,
@@ -445,7 +463,11 @@ impl Ue {
             writer: None,
             last_kept: None,
             reachable_until: None,
+        };
+        if ue.tai.is_some() {
+            ue.located_now();
         }
+        ue
     }
 
     /// Run the UE until it deregisters, its registration fails, or it stays
@@ -585,7 +607,11 @@ impl Ue {
             wanted,
             "location reporting control"
         );
-        let pdu = ngap::location_reporting_control(self.amf_ue_ngap_id, self.ran_ue_ngap_id, wanted);
+        let reporting = match wanted {
+            true => ngap::LocationReporting::CellChanges,
+            false => ngap::LocationReporting::Stop,
+        };
+        let pdu = ngap::location_reporting_control(self.amf_ue_ngap_id, self.ran_ue_ngap_id, reporting);
         self.send_ngap(&pdu).await?;
         self.location_reporting = wanted;
         Ok(())
@@ -596,6 +622,7 @@ impl Ue {
     async fn located(&mut self, location: Location) {
         let moved = self.tai.as_ref().map(|l| &l.tai) != Some(&location.tai);
         self.tai = Some(location);
+        self.located_now();
         self.report_status(true);
         if moved {
             self.report_location(&[]).await;
@@ -1340,7 +1367,10 @@ impl Ue {
                     // Noted by `recv`, acted on once registered.
                     | UeEvent::Deregister(_)
                     | UeEvent::SubscriptionChanged
-                    | UeEvent::Nssaa { .. },
+                    | UeEvent::Nssaa { .. }
+                    // Taken by `recv`; answered once registered.
+                    | UeEvent::Reach(_)
+                    | UeEvent::ReachWanted,
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
@@ -1711,6 +1741,7 @@ impl Ue {
             if let Some(location) = self.reported_location.take() {
                 self.located(location).await;
             }
+            self.reach_connected().await?;
             self.follow_location().await?;
             self.keep(true, false);
             let renew_at = tokio::time::Instant::now() + renew;
@@ -1815,7 +1846,10 @@ impl Ue {
                     // Acted on at the top of the loop.
                     | UeEvent::Deregister(_)
                     | UeEvent::SubscriptionChanged
-                    | UeEvent::Nssaa { .. },
+                    | UeEvent::Nssaa { .. }
+                    // Taken by `recv`; answered at the top of the loop.
+                    | UeEvent::Reach(_)
+                    | UeEvent::ReachWanted,
                 ) => {}
                 Some(UeEvent::N1N2(transfer)) => self.n1n2(transfer).await?,
                 Some(UeEvent::SessionN2(n2)) => self.session_n2_info(n2).await,
@@ -1969,6 +2003,12 @@ impl Ue {
                 }
                 UeEvent::NasNotDelivered { nas, handover } => {
                     self.not_delivered(&nas, handover);
+                    continue;
+                }
+                UeEvent::Reach(reach) => {
+                    if self.reach(reach) {
+                        return Some(UeEvent::ReachWanted);
+                    }
                     continue;
                 }
                 UeEvent::AmPolicyUpdate(update) => {

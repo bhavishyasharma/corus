@@ -18,6 +18,7 @@ pub mod config;
 mod events;
 mod gnb;
 pub mod managed;
+mod mt;
 pub mod ngap;
 #[cfg(target_os = "linux")]
 pub mod sctp;
@@ -51,6 +52,11 @@ pub const SERVICES: &[Service] = &[
         name: "namf-evts",
         api_version_in_uri: "v1",
         api_full_version: "1.4.2",
+    },
+    Service {
+        name: "namf-mt",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.1",
     },
 ];
 use ue::UeEvent;
@@ -1054,6 +1060,7 @@ where
         listener,
         comm::router(amf.clone())
             .merge(events::router(amf.clone()))
+            .merge(mt::router(amf.clone()))
             .merge(callback::router(amf)),
         shutdown,
     )

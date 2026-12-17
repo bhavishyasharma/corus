@@ -139,7 +139,9 @@ impl Ue {
         self.gnb = request.gnb;
         if request.tai.is_some() {
             self.tai = request.tai;
+            self.located_now();
         }
+        self.location_asked = false;
         self.report_status(true);
         let next_hop = self
             .security
@@ -249,9 +251,11 @@ impl Ue {
         let source = std::mem::replace(&mut self.gnb, target);
         if tai.is_some() {
             self.tai = tai;
+            self.located_now();
         }
         // The target gNB is asked afresh for location reports.
         self.location_reporting = false;
+        self.location_asked = false;
         self.reported_location = None;
         self.report_status(true);
         for psi in &prepared {

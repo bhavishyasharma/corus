@@ -355,6 +355,7 @@ impl Ue {
         };
         if tai.is_some() {
             self.tai = tai;
+            self.located_now();
         }
         if let Some(uri) = &incoming.n2_notify_uri {
             let data = json!({ "n2NotifySubscriptionId": "handover", "notifyReason": "HANDOVER_COMPLETED" });

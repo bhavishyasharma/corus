@@ -948,15 +948,25 @@ pub fn modify_indication_unsuccessful_transfer() -> Vec<u8> {
     encode_value(&transfer).expect("the transfer encodes")
 }
 
-/// LOCATION REPORTING CONTROL (TS 38.413 §9.2.8.1): report each change of
-/// the UE's serving cell, or (`start` false) stop.
-pub fn location_reporting_control(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, start: bool) -> NGAP_PDU {
+/// What LOCATION REPORTING CONTROL asks of the gNB (TS 38.413 §9.3.1.65).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationReporting {
+    /// Report where the UE is, once, now.
+    Direct,
+    /// Report each change of the UE's serving cell.
+    CellChanges,
+    /// Stop reporting changes of the serving cell.
+    Stop,
+}
+
+/// LOCATION REPORTING CONTROL (TS 38.413 §9.2.8.1).
+pub fn location_reporting_control(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, reporting: LocationReporting) -> NGAP_PDU {
     use LocationReportingControlProtocolIEs_EntryValue as V;
     let request = LocationReportingRequestType {
-        event_type: EventType(if start {
-            EventType::CHANGE_OF_SERVE_CELL
-        } else {
-            EventType::STOP_CHANGE_OF_SERVE_CELL
+        event_type: EventType(match reporting {
+            LocationReporting::Direct => EventType::DIRECT,
+            LocationReporting::CellChanges => EventType::CHANGE_OF_SERVE_CELL,
+            LocationReporting::Stop => EventType::STOP_CHANGE_OF_SERVE_CELL,
         }),
         report_area: ReportArea(ReportArea::CELL),
         area_of_interest_list: None,

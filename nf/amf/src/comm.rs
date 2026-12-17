@@ -70,7 +70,7 @@ fn context_not_found(ue_context_id: &str) -> SbiError {
 
 /// The UE a UE context ID names (TS 29.518 §6.1.3.2.2): by a 5G-GUTI of
 /// this AMF's (`5g-guti-{MCC}{MNC}{AMF ID}{5G-TMSI}`), or by its SUPI.
-async fn ue_by_context_id(amf: &Arc<Amf>, ue_context_id: &str, uri: &Uri) -> Result<ForSbi, SbiError> {
+pub(crate) async fn ue_by_context_id(amf: &Arc<Amf>, ue_context_id: &str, uri: &Uri) -> Result<ForSbi, SbiError> {
     let Some(guti) = ue_context_id.strip_prefix("5g-guti-") else {
         return amf
             .ue_for_sbi(ue_context_id, uri)

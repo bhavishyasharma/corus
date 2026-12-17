@@ -32,7 +32,7 @@ use crate::ngap::{self, InitialContextSetup, cause};
 pub(super) const MOBILE_REACHABLE_MARGIN: Duration = Duration::from_secs(240);
 
 /// Paging (TS 24.501 §5.6.2): attempts, each T3513 apart.
-const PAGING_ATTEMPTS: u8 = 3;
+pub(super) const PAGING_ATTEMPTS: u8 = 3;
 
 /// How long the gNB has to answer INITIAL CONTEXT SETUP REQUEST.
 const CONTEXT_SETUP_WAIT: Duration = Duration::from_secs(10);
@@ -182,9 +182,11 @@ impl Ue {
         // The new gNB has no location reporting for the UE, and an earlier
         // report is out of date.
         self.location_reporting = false;
+        self.location_asked = false;
         self.reported_location = None;
         if r.tai.is_some() {
             self.tai = r.tai;
+            self.located_now();
         }
         self.pending_nas = r.nas;
     }
@@ -194,6 +196,7 @@ impl Ue {
     /// afresh elsewhere.
     pub(super) async fn idle(&mut self) -> Step<()> {
         self.amf.remove_ue(self.amf_ue_ngap_id);
+        self.idle_since = Some(chrono::Utc::now());
         // Held for a handover that did not bring the UE back.
         self.undelivered.clear();
         tracing::info!(supi = ?self.supi, sessions = self.sessions.len(), "CM-IDLE");
@@ -244,6 +247,7 @@ impl Ue {
                                 tracing::info!(supi = ?self.supi, "no answer to paging");
                                 self.not_reached(std::mem::take(&mut unreached));
                                 self.drop_held("no answer to paging");
+                                self.unreachable();
                                 None
                             }
                         };
@@ -269,12 +273,21 @@ impl Ue {
                     self.connect(r);
                     unreached.clear();
                     match self.resume(paging.is_some()).await {
-                        Resumed::Connected => return Ok(()),
+                        Resumed::Connected => {
+                            self.idle_since = None;
+                            return Ok(());
+                        }
                         Resumed::Idle => self.keep(false, false),
                         Resumed::Updated => {
                             deadline = tokio::time::Instant::now() + reachable;
                             paging = None;
                             self.keep(false, true);
+                            // Back in CM-IDLE with someone still waiting
+                            // to reach it: paged again.
+                            if !self.waiting.is_empty() {
+                                self.page(priority);
+                                paging = Some((tokio::time::Instant::now() + t3513, PAGING_ATTEMPTS - 1));
+                            }
                         }
                         Resumed::Deregistered => return Err(Abort::Gone),
                     }
@@ -312,8 +325,8 @@ impl Ue {
                     }
                 }
                 // UE policy for the UE: page it; it gets the policy once
-                // it is back.
-                UeEvent::N1Pending => {
+                // it is back. Or another NF wants to reach it.
+                UeEvent::N1Pending | UeEvent::ReachWanted => {
                     if paging.is_none() {
                         self.page(priority);
                         paging = Some((tokio::time::Instant::now() + t3513, PAGING_ATTEMPTS - 1));
