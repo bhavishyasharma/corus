@@ -1,6 +1,6 @@
 //! SIP (RFC 3261) for the IMS network functions (ADR 0021).
 //!
-//! This is the message layer:
+//! The message layer:
 //! - [`Message`] parses from a datagram or a stream, and serialises.
 //! - [`Headers`] keep every header field in order and as received, so that
 //!   a proxy forwards what it does not understand.
@@ -12,16 +12,25 @@
 //! Parsing is strict where RFC 3261 and the torture tests of RFC 4475 call
 //! a message invalid. [`Request::check`] adds the checks an element makes
 //! before it accepts a request (§8.2).
+//!
+//! Above it, [`transaction`] holds the state machines of §17 without I/O,
+//! [`transport`] sends and receives over UDP and TCP (§18), and
+//! [`endpoint`] runs the transactions over the transports in Tokio tasks.
 
+pub mod endpoint;
 pub mod header;
 pub mod message;
 mod scan;
+pub mod transaction;
+pub mod transport;
 pub mod typed;
 pub mod uri;
 
+pub use endpoint::{ClientEvent, ClientHandle, Config, Endpoint, Inbound, ServerHandle};
 pub use header::{Header, Headers};
 pub use message::{Message, Method, Request, Response};
 pub use scan::{Param, Params};
+pub use transport::{Peer, Transport};
 pub use typed::{CSeq, Contacts, NameAddr, Via};
 pub use uri::{Host, SipUri, TelUri, Uri};
 

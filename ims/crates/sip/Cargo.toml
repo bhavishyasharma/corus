@@ -1,6 +1,6 @@
 [package]
 name = "corus-sip"
-description = "SIP (RFC 3261) for the IMS network functions: messages, URIs, headers."
+description = "SIP (RFC 3261) for the IMS network functions: messages, transactions, transports."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,4 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+getrandom.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tracing.workspace = true

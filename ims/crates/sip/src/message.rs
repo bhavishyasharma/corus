@@ -196,6 +196,30 @@ fn single<'a>(headers: &'a Headers, name: &'static str) -> Result<&'a str> {
 impl Request {
     accessors!();
 
+    /// A response to this request (RFC 3261 §8.2.6.2): its Via headers,
+    /// From, To, Call-ID, CSeq and Timestamp copied, and an empty body.
+    /// The UAS adds a To tag to responses other than 100.
+    pub fn response(&self, status: u16, reason: &str) -> Response {
+        let mut headers = Headers::default();
+        for name in ["Via", "From", "To", "Call-ID", "CSeq"] {
+            for v in self.headers.get_all(name) {
+                headers.push(name, v);
+            }
+        }
+        if status == 100
+            && let Some(ts) = self.headers.get("Timestamp")
+        {
+            headers.push("Timestamp", ts);
+        }
+        headers.push("Content-Length", "0");
+        Response {
+            status,
+            reason: reason.to_owned(),
+            headers,
+            body: Vec::new(),
+        }
+    }
+
     /// The Max-Forwards header, if present.
     pub fn max_forwards(&self) -> Result<Option<u8>> {
         match self.headers.count("Max-Forwards") {
