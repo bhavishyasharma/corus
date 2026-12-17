@@ -354,7 +354,7 @@ log, so the gNB waits for an answer that never comes.
   expiry (TS 24.501 §5.3.7). Gaps: an authenticated SUPI that fails a
   later check is not kept as `unauthenticatedSupi`; such a UE's context
   is not kept in the UDSF (no SUPI to key it).
-- [ ] **F3** AMF change (TS 23.502 §4.2.2.2.2 steps 4 and 5, §4.9.1.3.3):
+- [x] **F3** AMF change (TS 23.502 §4.2.2.2.2 steps 4 and 5, §4.9.1.3.3):
   Namf_Communication UEContextTransfer and RegistrationStatusUpdate for a
   UE that comes with another AMF's 5G-GUTI, and CreateUEContext for an N2
   handover to another AMF. Today such a UE is asked for its SUCI and
