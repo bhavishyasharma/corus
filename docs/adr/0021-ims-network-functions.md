@@ -79,8 +79,14 @@ would use it as well.
 Each IMS NF is packaged like the others: one binary, one container image,
 one VNF package (`deploy/vnf/<nf>`), configured through its provisioning
 MnS. The P-CSCF needs `NET_ADMIN` for the IPsec security associations
-with UEs (TS 33.203). SA5's 5GC NRM (TS 28.541) has no IMS classes; the
-NRM classes for IMS NFs are decided before the first IMS package.
+with UEs (TS 33.203). SA5's 5GC NRM (TS 28.541) has no IMS classes, so
+the IMS NFs are configured from the IMS NRM (TS 28.705): `HSSFunction`,
+`PCSCFFunction`, `ICSCFFunction`, `SCSFFunction` (the S-CSCF, so spelled in
+§4.3.13) and so on, under the `ManagedElement`. 3GPP publishes their
+solution set only as XML (TS 28.706), so corus-mns models them by hand
+(`ims_nrm`). Each takes, besides
+its TS 28.705 attributes, what TS 28.541 gives a 5GC function to be an SBI
+NF: `managedNFProfile` and contained `ManagedNFService`s.
 
 ### Shared crates
 

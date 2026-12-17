@@ -77,6 +77,8 @@ over Ud.
 - **Discovery.** It registers with the NRF as NF type `HSS`, with
   `HssInfo` (IMPI and IMPU ranges, or an HSS Group ID). It discovers the
   UDM through the NRF (TS 23.632 §4.6).
+- **Configuration.** From an `HSSFunction` (TS 28.705), as ADR 0021
+  describes for the IMS NFs.
 
 ### The data store is the UDR
 

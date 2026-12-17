@@ -28,7 +28,7 @@ pub struct SbiConfig {
 impl Default for SbiConfig {
     fn default() -> Self {
         SbiConfig {
-            bind: SocketAddr::from(([127, 0, 0, 1], 7790)),
+            bind: SocketAddr::from(([127, 0, 0, 1], 7792)),
         }
     }
 }

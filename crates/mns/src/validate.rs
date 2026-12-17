@@ -1,5 +1,5 @@
 //! Checking a MOI against the NRM (TS 28.623 generic NRM, TS 28.541 5GC
-//! NRM), by reading it into the generated models.
+//! NRM, TS 28.705 IMS NRM), by reading it into the models.
 
 use corus_sbi_models as m;
 use serde::de::DeserializeOwned;
@@ -35,6 +35,8 @@ pub fn check_class(class: &str, node: &Value) -> Result<(), String> {
         "NefFunction" => check::<m::NefFunctionSingle>(node),
         "ChfFunction" => check::<m::ChfFunctionSingle>(node),
         "BSFFunction" => check::<m::BsfFunctionSingle>(node),
+        // TS 28.705, modelled by hand (crate::ims_nrm).
+        "HSSFunction" => check::<crate::ims_nrm::HssFunctionSingle>(node),
         "ManagedNFService" => check::<m::ManagedNfServiceSingle>(node),
         "PredefinedPccRuleSet" => check::<m::PredefinedPccRuleSetSingle>(node),
         "Configurable5QISet" => check::<m::Configurable5QiSetSingle>(node),

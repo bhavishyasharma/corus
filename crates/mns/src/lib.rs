@@ -14,6 +14,7 @@
 
 pub mod error;
 pub mod host;
+pub mod ims_nrm;
 pub mod ntf;
 pub mod peers;
 pub mod store;

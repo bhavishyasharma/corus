@@ -813,6 +813,7 @@ dependencies = [
  "anyhow",
  "axum",
  "corus-crypto",
+ "corus-mns",
  "corus-sbi",
  "corus-sbi-models",
  "corus-subscriber-store",

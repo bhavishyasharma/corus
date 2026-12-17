@@ -11,8 +11,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "corus-hss"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
+corus-mns.workspace = true
 axum.workspace = true
 corus-sbi.workspace = true
 corus-sbi-models.workspace = true

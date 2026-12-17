@@ -1,0 +1,53 @@
+{
+  "id": "hss-0",
+  "attributes": {
+    "userLabel": "corus lab hss"
+  },
+  "HSSFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "managedNFProfile": {
+          "plmnList": [
+            {
+              "mcc": "001",
+              "mnc": "01"
+            }
+          ]
+        }
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7792
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-hss",
+            "vsDataFormatVersion": "corus-hss/1",
+            "vsData": {
+              "scp": "http://127.0.0.1:7790",
+              "ud": {
+                "addr": "127.0.0.1:3890",
+                "name": "cn=hss-1"
+              },
+              "scscf-selection": {
+                "scscf-names": ["sip:scscf.ims.mnc001.mcc001.3gppnetwork.org"]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

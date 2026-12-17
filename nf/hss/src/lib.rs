@@ -14,6 +14,7 @@
 //! - `Nhss_imsSDM` ([`sdm`]): profile, identities, location and status.
 
 pub mod config;
+pub mod managed;
 pub mod repository;
 pub mod sdm;
 pub mod udm;
