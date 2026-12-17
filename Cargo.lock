@@ -986,6 +986,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-sip"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "corus-smf"
 version = "0.0.0"
 dependencies = [

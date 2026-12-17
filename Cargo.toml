@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "nf/*", "nf/upf/common", "console", "console/form", "xtask"]
+members = ["crates/*", "nf/*", "nf/upf/common", "ims/crates/*", "console", "console/form", "xtask"]
 # The eBPF programs build for the BPF target with nightly Rust (lab/build.sh).
 exclude = ["nf/upf/ebpf", "console/gui"]
 
@@ -14,6 +14,7 @@ publish = false
 
 [workspace.dependencies]
 corus-crypto = { path = "crates/crypto" }
+corus-sip = { path = "ims/crates/sip" }
 corus-mns = { path = "crates/mns" }
 corus-sbi = { path = "crates/sbi" }
 corus-sbi-models = { path = "crates/sbi-models" }

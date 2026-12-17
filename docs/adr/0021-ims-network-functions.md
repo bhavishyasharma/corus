@@ -39,12 +39,12 @@ NRF under its own NF type:
 
 | NF | Role | Interfaces |
 |---|---|---|
-| `nf/pcscf` | P-CSCF | Gm, Mw; N5 (`Npcf_PolicyAuthorization`), BSF discovery; NRF (`PcscfInfo`) |
-| `nf/icscf` | I-CSCF | Mw; N70 (`Nhss_imsUECM`) |
-| `nf/scscf` | S-CSCF | Mw, ISC; N70 (`Nhss_imsUEAU`, `Nhss_imsUECM`, `Nhss_imsSDM`); `Nchf` |
+| `ims/nf/pcscf` | P-CSCF | Gm, Mw; N5 (`Npcf_PolicyAuthorization`), BSF discovery; NRF (`PcscfInfo`) |
+| `ims/nf/icscf` | I-CSCF | Mw; N70 (`Nhss_imsUECM`) |
+| `ims/nf/scscf` | S-CSCF | Mw, ISC; N70 (`Nhss_imsUEAU`, `Nhss_imsUECM`, `Nhss_imsSDM`); `Nchf` |
 | `nf/hss` | HSS | ADR 0020 |
-| `nf/mmtel-as` | MMTel AS (TAS) | ISC; N71 (`Nhss_imsSDM`, `Nhss_imsEE`); Ut |
-| later: `nf/ecscf`, `nf/lrf`, `nf/bgcf`, `nf/ibcf`, `nf/mrf` | Emergency, breakout, interconnect, media resources | TS 23.167, TS 23.228 §4.6.4, §4.14, §4.7 |
+| `ims/nf/mmtel-as` | MMTel AS (TAS) | ISC; N71 (`Nhss_imsSDM`, `Nhss_imsEE`); Ut |
+| later: `ims/nf/ecscf`, `ims/nf/lrf`, `ims/nf/bgcf`, `ims/nf/ibcf`, `ims/nf/mrf` | Emergency, breakout, interconnect, media resources | TS 23.167, TS 23.228 §4.6.4, §4.14, §4.7 |
 
 There is no SLF: the NRF and `Nudr_GroupIDmap` locate the HSS (TS 23.228
 AA.3). There is no MGCF or IMS-MGW: corus reaches other networks over SIP
@@ -63,15 +63,34 @@ Separate NFs follow the NRF's NF types and corus's one-package-per-NF
 release. They also keep the UE-facing P-CSCF out of the other CSCFs'
 images, and let each role scale on its own.
 
+### Layout
+
+The IMS lives in the corus repository and workspace, under `ims/`:
+`ims/crates/` for its shared crates and `ims/nf/` for its NFs. It reuses
+the core's crates (`corus-sbi`, `corus-sbi-models`, `corus-config`,
+`corus-telemetry`, `corus-mns`) and its packaging, and its first steps
+change core NFs too (ADR 0020, the 5GC hooks below), so one repository
+keeps each step in one change. The `ims/` boundary lets it move to a
+repository of its own later, should it need its own releases.
+
+The HSS stays at `nf/hss`, with the other subscriber data NFs: an EPC
+would use it as well.
+
+Each IMS NF is packaged like the others: one binary, one container image,
+one VNF package (`deploy/vnf/<nf>`), configured through its provisioning
+MnS. The P-CSCF needs `NET_ADMIN` for the IPsec security associations
+with UEs (TS 33.203). SA5's 5GC NRM (TS 28.541) has no IMS classes; the
+NRM classes for IMS NFs are decided before the first IMS package.
+
 ### Shared crates
 
-- **`crates/sip` (`corus-sip`).** The SIP stack:
+- **`ims/crates/sip` (`corus-sip`).** The SIP stack:
   - messages: parse, serialise, typed header access (RFC 3261 §7, §20, §25);
   - transactions (§17) and transports (UDP, TCP, TLS);
   - RFC 3263 server location;
   - the IMS extensions of TS 24.229: Path, Service-Route, P-headers,
     security agreement.
-- **`crates/cscf` (`corus-cscf`).** What every CSCF shares:
+- **`ims/crates/cscf` (`corus-cscf`).** What every CSCF shares:
   - stateful proxying (RFC 3261 §16) and routing;
   - trust-domain handling of the P-headers (P-Asserted-Identity,
     P-Charging-Vector, P-Charging-Function-Addresses,
@@ -94,7 +113,7 @@ The media plane follows the order below:
 
 1. **First VoNR calls: none.** Media goes UE, UPF, N6, UPF, UE. The
    P-CSCF does not anchor it, and N5 still gives the voice QoS flows.
-2. **`crates/media`.** A relay with an eBPF fast path in the style of the
+2. **`ims/crates/media`.** A relay with an eBPF fast path in the style of the
    UPF (ADR 0004), and SRTP, ICE, DTMF and RTCP in userspace. It serves
    the IMS-AGW role inside the P-CSCF, when NAT traversal, IPv4–IPv6
    interworking or WebRTC calls for it. Later it serves as the TrGW behind
@@ -113,12 +132,12 @@ The media plane follows the order below:
 
 ### Build order
 
-1. **`crates/sip`:** messages, then transactions and transports.
+1. **`ims/crates/sip`:** messages, then transactions and transports.
 2. **`nf/hss`, with Ud on the UDR (ADR 0020):**
    - UDM: GetHssAv for `IMS_AKA`.
    - NRF: HSS profiles.
    - UDR: `Nudr_GroupIDmap` for IMS identities.
-3. **`crates/cscf`, `nf/scscf`, `nf/icscf`, `nf/pcscf`:** registration
+3. **`ims/crates/cscf`, `ims/nf/scscf`, `ims/nf/icscf`, `ims/nf/pcscf`:** registration
    with IMS-AKA, then calls.
 4. **5GC hooks:**
    - P-CSCF discovery through the NRF and P-CSCF addresses in PCO (SMF);
@@ -126,10 +145,10 @@ The media plane follows the order below:
    - N5 to the PCF, and BSF lookup;
    - paging policy differentiation (UPF, SMF, AMF);
    - P-CSCF restoration.
-5. **`nf/mmtel-as`:** supplementary services, T-ADS, Ut.
+5. **`ims/nf/mmtel-as`:** supplementary services, T-ADS, Ut.
 6. **Later:**
    - BGCF and IBCF for SIP trunks;
-   - `crates/media` and the IMS-AGW;
+   - `ims/crates/media` and the IMS-AGW;
    - MRF;
    - E-CSCF and LRF.
 
@@ -142,6 +161,6 @@ The media plane follows the order below:
   piece of work, and every IMS NF depends on it.
 - Calls between corus subscribers need no media plane at first. Calls
   that need NAT traversal, interconnect, conferencing or announcements
-  wait for `crates/media`.
+  wait for `ims/crates/media`.
 - Transcoding AMR-WB or EVS, and conferencing in those codecs, needs a
   codec library that the operator supplies and licenses.
