@@ -1,0 +1,147 @@
+# ADR 0021: IMS network functions
+
+- Status: accepted
+- Date: 2026-12-17
+
+## Context
+
+corus gets an IMS for voice over NR and Wi-Fi, built to work with the 5GC
+from the start rather than as a SIP server adapted to it. ADR 0020 covers
+the HSS and where IMS subscriber data lives. This ADR covers the rest: which
+IMS functions corus builds, how they are split into NFs, and how media is
+handled.
+
+The functional entities are those of TS 23.002 §4a.7 and TS 23.228 §4.
+Since Rel-17 the IMS nodes reach the 5GC and the HSS over SBI (TS 23.228
+Annex AA): N5 to the PCF, N70 and N71 to the HSS, and the NRF for discovery.
+SIP stays the protocol between the UE and the IMS (Gm) and inside the IMS
+(Mw, ISC, Mi, Mx and others).
+
+Media control between a controller and its media function is H.248: Iq
+(P-CSCF to IMS-AGW), Ix (IBCF to TrGW), Mp (MRFC to MRFP), Mn (MGCF to
+IMS-MGW). The only SBI for media, `Nmf_MRM` (TS 29.176), covers IMS Data
+Channel media. Audio and video on the MF are being studied for Rel-20
+(TR 23.801-04).
+
+The UEs do the encoding and decoding (TS 26.114): AMR, AMR-WB and EVS for
+speech, H.264 and H.265 for video. They agree on codecs end to end through
+SDP offer/answer. Network functions decode media only to mix, to play
+announcements, or to transcode when two endpoints have no common codec
+(TS 23.228 §5.4.13, Annex I.3.3, Annex P). AMR-WB and EVS are covered by
+patent licences, and those licences are per product.
+
+## Decision
+
+### Functions and NFs
+
+The SIP functions are built as separate NFs. Each one registers with the
+NRF under its own NF type:
+
+| NF | Role | Interfaces |
+|---|---|---|
+| `nf/pcscf` | P-CSCF | Gm, Mw; N5 (`Npcf_PolicyAuthorization`), BSF discovery; NRF (`PcscfInfo`) |
+| `nf/icscf` | I-CSCF | Mw; N70 (`Nhss_imsUECM`) |
+| `nf/scscf` | S-CSCF | Mw, ISC; N70 (`Nhss_imsUEAU`, `Nhss_imsUECM`, `Nhss_imsSDM`); `Nchf` |
+| `nf/hss` | HSS | ADR 0020 |
+| `nf/mmtel-as` | MMTel AS (TAS) | ISC; N71 (`Nhss_imsSDM`, `Nhss_imsEE`); Ut |
+| later: `nf/ecscf`, `nf/lrf`, `nf/bgcf`, `nf/ibcf`, `nf/mrf` | Emergency, breakout, interconnect, media resources | TS 23.167, TS 23.228 §4.6.4, §4.14, §4.7 |
+
+There is no SLF: the NRF and `Nudr_GroupIDmap` locate the HSS (TS 23.228
+AA.3). There is no MGCF or IMS-MGW: corus reaches other networks over SIP
+through the IBCF. SCC AS, ATCF and ATGW are left out because corus has no
+CS domain, and EPS fallback does not need them.
+
+The CSCF roles share a SIP stack and a proxy core, but each also has a
+large body of code that the others do not use:
+
+- the P-CSCF has the IPsec security agreement, NAT handling, N5 and
+  restoration;
+- the S-CSCF has the registrar, the registration event package, IMS-AKA
+  and iFC.
+
+Separate NFs follow the NRF's NF types and corus's one-package-per-NF
+release. They also keep the UE-facing P-CSCF out of the other CSCFs'
+images, and let each role scale on its own.
+
+### Shared crates
+
+- **`crates/sip` (`corus-sip`).** The SIP stack:
+  - messages: parse, serialise, typed header access (RFC 3261 §7, §20, §25);
+  - transactions (§17) and transports (UDP, TCP, TLS);
+  - RFC 3263 server location;
+  - the IMS extensions of TS 24.229: Path, Service-Route, P-headers,
+    security agreement.
+- **`crates/cscf` (`corus-cscf`).** What every CSCF shares:
+  - stateful proxying (RFC 3261 §16) and routing;
+  - trust-domain handling of the P-headers (P-Asserted-Identity,
+    P-Charging-Vector, P-Charging-Function-Addresses,
+    P-Visited-Network-ID);
+  - charging hooks;
+  - overload control;
+  - NF registration with the NRF.
+
+### Media
+
+corus builds its own media plane. It does not use rtpengine, for two
+reasons:
+
+- rtpengine is GPL-licensed, and ADR 0003 accepts only dependencies that
+  allow proprietary use.
+- It is controlled over its own `ng` protocol, which no 3GPP interface
+  defines.
+
+The media plane follows the order below:
+
+1. **First VoNR calls: none.** Media goes UE, UPF, N6, UPF, UE. The
+   P-CSCF does not anchor it, and N5 still gives the voice QoS flows.
+2. **`crates/media`.** A relay with an eBPF fast path in the style of the
+   UPF (ADR 0004), and SRTP, ICE, DTMF and RTCP in userspace. It serves
+   the IMS-AGW role inside the P-CSCF, when NAT traversal, IPv4–IPv6
+   interworking or WebRTC calls for it. Later it serves as the TrGW behind
+   the IBCF, and as the MRFP with mixing and playback.
+3. **Control.** A controller and its media function start out collocated
+   in one NF, so no H.248 crosses the network. An H.248 codec comes later,
+   if they have to be separated or work with other vendors' equipment. If
+   the MF and `Nmf_MRM` are extended to audio and video, they are the SBI
+   alternative.
+4. **Codecs.** The built-in codecs are G.711 and Opus. AMR, AMR-WB and EVS
+   are shared libraries loaded at run time, from a configured path, and
+   are supplied and licensed by whoever deploys them. A media function
+   without them relays those codecs but cannot mix or transcode them.
+   corus never distributes patent-encumbered codec code, so AGPL-3.0 §11
+   does not come into play.
+
+### Build order
+
+1. **`crates/sip`:** messages, then transactions and transports.
+2. **`nf/hss`, with Ud on the UDR (ADR 0020):**
+   - UDM: GetHssAv for `IMS_AKA`.
+   - NRF: HSS profiles.
+   - UDR: `Nudr_GroupIDmap` for IMS identities.
+3. **`crates/cscf`, `nf/scscf`, `nf/icscf`, `nf/pcscf`:** registration
+   with IMS-AKA, then calls.
+4. **5GC hooks:**
+   - P-CSCF discovery through the NRF and P-CSCF addresses in PCO (SMF);
+   - IMS VoPS indication (AMF);
+   - N5 to the PCF, and BSF lookup;
+   - paging policy differentiation (UPF, SMF, AMF);
+   - P-CSCF restoration.
+5. **`nf/mmtel-as`:** supplementary services, T-ADS, Ut.
+6. **Later:**
+   - BGCF and IBCF for SIP trunks;
+   - `crates/media` and the IMS-AGW;
+   - MRF;
+   - E-CSCF and LRF.
+
+## Consequences
+
+- IMS nodes use no Diameter: no Cx, Sh or Rx. An IMS node from another
+  vendor must support the SBI variants. TR 23.801-01 §6.12.3 rules out new
+  Diameter reference points for 6G.
+- SIP is a second protocol stack beside the SBI. It is the largest new
+  piece of work, and every IMS NF depends on it.
+- Calls between corus subscribers need no media plane at first. Calls
+  that need NAT traversal, interconnect, conferencing or announcements
+  wait for `crates/media`.
+- Transcoding AMR-WB or EVS, and conferencing in those codecs, needs a
+  codec library that the operator supplies and licenses.
