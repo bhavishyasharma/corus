@@ -15,7 +15,7 @@ pub mod store;
 use anyhow::Context;
 use serde::Deserialize;
 
-pub use store::{Key, SubscriberStore};
+pub use store::{Key, SubscriberStore, Write};
 
 /// Where subscription data is kept.
 #[derive(Debug, Clone, Default, Deserialize)]

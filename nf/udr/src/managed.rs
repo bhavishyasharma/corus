@@ -5,13 +5,14 @@
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-udr`: a serving SCP.
 //! - Where subscriber data is kept is not a managed object but the UDR's
-//!   own deployment: the bootstrap's `[deployment.store]`.
+//!   own deployment: the bootstrap's `[deployment.store]`. So is Ud for the
+//!   HSS (`[deployment.ud]`), whose bind passwords are secrets.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, SbiConfig, StoreConfig};
+use crate::config::{Config, SbiConfig, StoreConfig, UdConfig};
 
 /// `vsData` of the `corus-udr` container.
 #[derive(Debug, Default, Deserialize)]
@@ -26,6 +27,7 @@ pub struct VsData {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Deployment {
     pub store: StoreConfig,
+    pub ud: Option<UdConfig>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -46,6 +48,7 @@ impl Function for Udr {
             },
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             store: deployment.store,
+            ud: deployment.ud,
         })
     }
 

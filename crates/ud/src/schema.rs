@@ -66,6 +66,11 @@ pub const DOCUMENTS: &[DocumentKind] = &[
         data_type: "PrivateIdentities",
         writable: false,
     },
+    DocumentKind {
+        resource: "ims-scscf-registration",
+        data_type: "ScscfRegistration",
+        writable: true,
+    },
 ];
 
 pub fn document_kind(resource: &str) -> Option<&'static DocumentKind> {

@@ -27,6 +27,24 @@ struct TxnEndReq {
     identifier: OctetString,
 }
 
+/// `txnEndRes ::= SEQUENCE { messageID MessageID OPTIONAL, updatesControls … OPTIONAL }`
+#[derive(AsnType, Encode, Decode, Debug, Clone, PartialEq, Eq)]
+struct TxnEndRes {
+    message_id: Option<u32>,
+}
+
+/// The End Transaction response value: the message ID of the update that
+/// made the commit fail, if one did (RFC 5805 §2.3.2).
+pub fn end_response_value(failed: Option<u32>) -> Result<Vec<u8>> {
+    rasn::ber::encode(&TxnEndRes { message_id: failed }).map_err(|e| Error::Encode(e.to_string()))
+}
+
+/// The client's reading of an End Transaction response value.
+pub fn parse_end_response(value: &[u8]) -> Result<Option<u32>> {
+    let res: TxnEndRes = rasn::ber::decode(value).map_err(|e| Error::Decode(e.to_string()))?;
+    Ok(res.message_id)
+}
+
 fn commit_default() -> bool {
     true
 }
@@ -90,6 +108,14 @@ mod tests {
             parse_end_request(&[0x30, 0x03, 0x04, 0x01, b't']).unwrap(),
             (true, b"t".to_vec())
         );
+    }
+
+    #[test]
+    fn end_response_names_the_failed_update() {
+        let v = end_response_value(Some(7)).unwrap();
+        assert_eq!(v, [0x30, 0x03, 0x02, 0x01, 0x07]);
+        assert_eq!(parse_end_response(&v).unwrap(), Some(7));
+        assert_eq!(parse_end_response(&[0x30, 0x00]).unwrap(), None);
     }
 
     #[test]

@@ -29,11 +29,15 @@ pub const IMS_PROFILE_DATA: &str = "ims-profile-data";
 /// The IMPIs, and the IMSI, of the IMS subscription (TS 29.562
 /// `PrivateIdentities`): the IMPI–IMSI association of TS 23.632 §5.4.0.
 pub const IMS_PRIVATE_IDENTITIES: &str = "ims-private-identities";
+/// The S-CSCF serving the subscription and the IMPIs registered through it
+/// (TS 29.562 `ScscfRegistration`), which the HSS writes.
+pub const IMS_SCSCF_REGISTRATION: &str = "ims-scscf-registration";
 
 use corus_sbi_models::{
-    AmPolicyData, AuthenticationSubscription, ImsProfileData, PrivateIdentities, SessionManagementSubscriptionData,
-    SmPolicyData, SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
-    SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, UePolicySet,
+    AmPolicyData, AuthenticationSubscription, ImsProfileData, PrivateIdentities, ScscfRegistration,
+    SessionManagementSubscriptionData, SmPolicyData, SubscriptionDataAccessAndMobilitySubscriptionData,
+    SubscriptionDataSmfSelectionSubscriptionData, SubscriptionDataSmsManagementSubscriptionData,
+    SubscriptionDataSmsSubscriptionData, UePolicySet,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -70,6 +74,7 @@ pub fn check(resource: &str, doc: &Value) -> Option<Result<(), String>> {
         POLICY_UE_POLICY_SET => fits::<UePolicySet>(doc),
         IMS_PROFILE_DATA => fits::<ImsProfileData>(doc),
         IMS_PRIVATE_IDENTITIES => fits::<PrivateIdentities>(doc),
+        IMS_SCSCF_REGISTRATION => fits::<ScscfRegistration>(doc),
         _ => return None,
     })
 }

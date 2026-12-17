@@ -8,7 +8,8 @@
 //! PostgreSQL or in memory ([`store`]); identity data and the UE's context
 //! data, which the UDM writes ([`context`]); and subscriptions to policy
 //! data changes ([`subscriptions`]) and to provisioned subscription data
-//! changes ([`data_subscriptions`]).
+//! changes ([`data_subscriptions`]); and Ud for the HSS ([`ud`],
+//! TS 29.335, ADR 0020).
 
 pub mod api;
 pub mod config;
@@ -16,6 +17,7 @@ pub mod context;
 pub mod data_subscriptions;
 pub mod managed;
 pub mod subscriptions;
+pub mod ud;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -64,7 +66,21 @@ where
     let listener = TcpListener::bind(config.sbi.bind)
         .await
         .with_context(|| format!("binding {}", config.sbi.bind))?;
-    serve_registered(listener, store, config.nrf, shutdown).await
+    let ud = match config.ud {
+        Some(ud) => {
+            let ud_listener = TcpListener::bind(ud.bind)
+                .await
+                .with_context(|| format!("binding Ud {}", ud.bind))?;
+            tracing::info!(addr = %ud.bind, "UDR serving Ud");
+            Some(tokio::spawn(ud::serve(ud_listener, store.clone(), ud.front_ends)))
+        }
+        None => None,
+    };
+    let result = serve_registered(listener, store, config.nrf, shutdown).await;
+    if let Some(ud) = ud {
+        ud.abort();
+    }
+    result
 }
 
 /// Serve `store` on an already bound listener until `shutdown` completes.

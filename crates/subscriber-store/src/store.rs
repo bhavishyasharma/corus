@@ -235,7 +235,93 @@ impl SubscriberStore {
     }
 }
 
+/// One write of a batch, with the condition it needs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Write {
+    /// Create a resource that does not exist.
+    Create(Key, Value),
+    /// Replace a resource that exists.
+    Replace(Key, Value),
+    /// Delete a resource that exists.
+    Delete(Key),
+}
+
+impl Write {
+    pub fn key(&self) -> &Key {
+        match self {
+            Write::Create(k, _) | Write::Replace(k, _) | Write::Delete(k) => k,
+        }
+    }
+}
+
 impl SubscriberStore {
+    /// Apply writes together: all of them, or none if any one's condition
+    /// fails, in which case its index is returned.
+    pub async fn write_all(&self, writes: &[Write]) -> Result<Result<(), usize>, SbiError> {
+        match self {
+            SubscriberStore::Memory(m) => {
+                let mut map = m.map.lock().await;
+                let mut present: BTreeMap<&Key, bool> = BTreeMap::new();
+                for (i, w) in writes.iter().enumerate() {
+                    let exists = *present.entry(w.key()).or_insert_with(|| map.contains_key(w.key()));
+                    let ok = match w {
+                        Write::Create(..) => !exists,
+                        Write::Replace(..) | Write::Delete(..) => exists,
+                    };
+                    if !ok {
+                        return Ok(Err(i));
+                    }
+                    present.insert(w.key(), !matches!(w, Write::Delete(_)));
+                }
+                for w in writes {
+                    match w {
+                        Write::Create(k, v) | Write::Replace(k, v) => {
+                            map.insert(k.clone(), v.clone());
+                        }
+                        Write::Delete(k) => {
+                            map.remove(k);
+                        }
+                    }
+                    let _ = m.changes.send(w.key().clone());
+                }
+                Ok(Ok(()))
+            }
+            SubscriberStore::Postgres(pool) => {
+                let mut tx = pool.begin().await.map_err(db_error)?;
+                for (i, w) in writes.iter().enumerate() {
+                    let k = w.key();
+                    let (sql, data) = match w {
+                        Write::Create(_, v) => (
+                            "INSERT INTO subscription_data (ue_id, resource, key, data) VALUES ($1, $2, $3, $4)
+                             ON CONFLICT (ue_id, resource, key) DO NOTHING",
+                            Some(v),
+                        ),
+                        Write::Replace(_, v) => (
+                            "UPDATE subscription_data SET data = $4, updated_at = now()
+                             WHERE ue_id = $1 AND resource = $2 AND key = $3",
+                            Some(v),
+                        ),
+                        Write::Delete(_) => (
+                            "DELETE FROM subscription_data WHERE ue_id = $1 AND resource = $2 AND key = $3",
+                            None,
+                        ),
+                    };
+                    let mut query = sqlx::query(sql).bind(&k.ue_id).bind(k.resource.as_ref()).bind(&k.key);
+                    if let Some(data) = data {
+                        query = query.bind(data);
+                    }
+                    let result = query.execute(&mut *tx).await.map_err(db_error)?;
+                    if result.rows_affected() == 0 {
+                        // Dropping the transaction rolls it back.
+                        return Ok(Err(i));
+                    }
+                }
+                tx.commit().await.map_err(db_error)?;
+                Ok(Ok(()))
+            }
+        }
+    }
+
     /// UE IDs with any data that start with `prefix`, in order, after
     /// `after`, at most `limit`.
     pub async fn ue_ids(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>, SbiError> {
@@ -478,6 +564,60 @@ mod tests {
         assert!(store.ue_ids_with_impu(&impi).await.unwrap().is_empty());
         store.delete_all(&ue).await.unwrap();
         assert!(store.ue_ids_with_impu(&impu).await.unwrap().is_empty());
+    }
+
+    async fn batch(store: &SubscriberStore) {
+        let ue = format!("imsi-00103{:010}", std::process::id());
+        let a = Key::new(ue.clone(), "ims-a");
+        let b = Key::new(ue.clone(), "ims-b");
+        let v = |n: i32| serde_json::json!({ "n": n });
+        assert_eq!(
+            store
+                .write_all(&[Write::Create(a.clone(), v(1)), Write::Create(b.clone(), v(2))])
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        // The second write's condition fails: neither applies.
+        assert_eq!(
+            store
+                .write_all(&[Write::Replace(a.clone(), v(3)), Write::Create(b.clone(), v(4))])
+                .await
+                .unwrap(),
+            Err(1)
+        );
+        assert_eq!(store.get(&a).await.unwrap(), Some(v(1)));
+        // A delete then a create of one key, in order.
+        assert_eq!(
+            store
+                .write_all(&[
+                    Write::Delete(b.clone()),
+                    Write::Create(b.clone(), v(5)),
+                    Write::Replace(a.clone(), v(6))
+                ])
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(store.get(&b).await.unwrap(), Some(v(5)));
+        assert_eq!(store.get(&a).await.unwrap(), Some(v(6)));
+        assert_eq!(
+            store
+                .write_all(&[Write::Delete(Key::new(ue.clone(), "x"))])
+                .await
+                .unwrap(),
+            Err(0)
+        );
+        store.delete_all(&ue).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batches_apply_whole() {
+        batch(&SubscriberStore::memory()).await;
+        match std::env::var("CORUS_TEST_DATABASE_URL") {
+            Ok(url) => batch(&SubscriberStore::postgres(&url, 2).await.unwrap()).await,
+            Err(_) => eprintln!("CORUS_TEST_DATABASE_URL is not set; testing the in-memory store only"),
+        }
     }
 
     #[tokio::test]
