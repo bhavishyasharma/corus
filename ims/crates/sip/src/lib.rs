@@ -16,10 +16,12 @@
 //! Above it, [`transaction`] holds the state machines of §17 without I/O,
 //! [`transport`] sends and receives over UDP and TCP (§18), and
 //! [`endpoint`] runs the transactions over the transports in Tokio tasks.
+//! [`resolve`] finds the peers for a URI through DNS (RFC 3263).
 
 pub mod endpoint;
 pub mod header;
 pub mod message;
+pub mod resolve;
 mod scan;
 pub mod transaction;
 pub mod transport;
