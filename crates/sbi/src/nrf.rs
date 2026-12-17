@@ -367,7 +367,7 @@ impl NrfClient {
 
 /// A query parameter value, percent-encoded (RFC 3986 unreserved
 /// characters kept).
-fn percent(value: &str) -> String {
+pub fn percent(value: &str) -> String {
     value
         .bytes()
         .map(|b| match b {

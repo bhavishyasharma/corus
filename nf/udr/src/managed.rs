@@ -3,7 +3,8 @@
 //!
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
-//! - Vendor data `corus-udr`: a serving SCP.
+//! - Vendor data `corus-udr`: a serving SCP, and the NF group serving its
+//!   subscribers per NF type (`Nudr_GroupIDmap`).
 //! - Where subscriber data is kept is not a managed object but the UDR's
 //!   own deployment: the bootstrap's `[deployment.store]`. So is Ud for the
 //!   HSS (`[deployment.ud]`), whose bind passwords are secrets.
@@ -20,6 +21,9 @@ use crate::config::{Config, SbiConfig, StoreConfig, UdConfig};
 pub struct VsData {
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
+    /// The NF group serving this UDR's subscribers, by NF type
+    /// (`Nudr_GroupIDmap`).
+    pub group_ids: std::collections::BTreeMap<String, String>,
 }
 
 /// The bootstrap's `[deployment]` table.
@@ -49,6 +53,7 @@ impl Function for Udr {
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             store: deployment.store,
             ud: deployment.ud,
+            group_ids: vs.group_ids,
         })
     }
 

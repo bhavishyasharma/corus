@@ -39,7 +39,10 @@
             "vsDataType": "corus-udr",
             "vsDataFormatVersion": "corus-udr/1",
             "vsData": {
-              "scp": "http://127.0.0.1:7790"
+              "scp": "http://127.0.0.1:7790",
+              "group-ids": {
+                "HSS": "hss-group-1"
+              }
             }
           }
         }

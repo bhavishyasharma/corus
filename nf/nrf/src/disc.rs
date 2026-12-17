@@ -50,6 +50,11 @@ const EVALUATED: &[&str] = &[
     "guami",
     "amf-region-id",
     "amf-set-id",
+    "imsi",
+    "ims-private-identity",
+    "ims-public-identity",
+    "msisdn",
+    "group-id-list",
     "limit",
     "complete-profile",
 ];
@@ -67,7 +72,7 @@ async fn search(
     claims: Option<axum::Extension<corus_sbi::oauth::Claims>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<SearchResult>, SbiError> {
-    let search = Search::from_query(&query)?;
+    let mut search = Search::from_query(&query)?;
     let complete = match query.get("complete-profile").map(String::as_str) {
         None => false,
         Some("true") => may_read_complete_profiles(&client, claims.as_ref().map(|c| &c.0)),
@@ -91,6 +96,9 @@ async fn search(
         }
     }
     let nrf_plmns: Vec<Value> = nrf.config.plmn_list.iter().map(to_json).collect::<Result<_, _>>()?;
+    if search.needs_group_map(&nrf) {
+        search.mapped_group = group_of(&nrf, &search).await;
+    }
 
     let mut found = Vec::new();
     let mut complete_found = Vec::new();
@@ -155,6 +163,14 @@ struct Search {
     guami: Option<Value>,
     amf_region_id: Option<String>,
     amf_set_id: Option<String>,
+    /// UE identities to find an HSS by (TS 29.510 §6.2.3.2.3.1), with the
+    /// `hssInfo` ranges each is looked for in.
+    ue_identities: Vec<(&'static str, String)>,
+    /// `group-id-list`: NF groups the NF is to be in.
+    group_ids: Vec<String>,
+    /// The HSS group the UDR maps the UE identity to, if asked
+    /// (`Nudr_GroupIDmap`, TS 29.510 §5.3.2.2.2).
+    mapped_group: Option<String>,
     limit: Option<usize>,
 }
 
@@ -193,6 +209,20 @@ impl Search {
             guami: json_param::<Guami>(query, "guami")?.pop(),
             amf_region_id: query.get("amf-region-id").cloned(),
             amf_set_id: query.get("amf-set-id").cloned(),
+            ue_identities: [
+                ("imsiRanges", "imsi"),
+                ("imsPrivateIdentityRanges", "ims-private-identity"),
+                ("imsPublicIdentityRanges", "ims-public-identity"),
+                ("msisdnRanges", "msisdn"),
+            ]
+            .into_iter()
+            .filter_map(|(ranges, name)| Some((ranges, query.get(name)?.clone())))
+            .collect(),
+            group_ids: query
+                .get("group-id-list")
+                .map(|v| v.split(',').map(str::to_string).collect())
+                .unwrap_or_default(),
+            mapped_group: None,
             limit,
         })
     }
@@ -211,7 +241,9 @@ impl Search {
             && self.snssai_matches(doc)
             && self.dnn_matches(doc)
             && self.tai_matches(doc)
-            && self.amf_matches(doc);
+            && self.amf_matches(doc)
+            && self.identity_matches(doc)
+            && self.group_matches(doc);
         matches && self.select_services(doc, authorize)
     }
 
@@ -252,6 +284,62 @@ impl Search {
                         })
                 })
         })
+    }
+
+    /// The UE identities against an HSS's `hssInfo`. An identity is served
+    /// by an HSS information that lists ranges of its kind and has it in
+    /// one; one that lists none but has a group ID serves it if the UDR maps
+    /// the identity to that group (or the mapping is not known); one with
+    /// neither serves any. An HSS without `hssInfo` serves any.
+    fn identity_matches(&self, doc: &Value) -> bool {
+        if self.ue_identities.is_empty() || self.target_nf_type != "HSS" {
+            return true;
+        }
+        let infos = nf_infos(doc, &["hssInfo"]);
+        infos.is_empty()
+            || infos.iter().any(|info| {
+                self.ue_identities
+                    .iter()
+                    .all(|(kind, id)| match info[*kind].as_array().filter(|r| !r.is_empty()) {
+                        Some(ranges) => ranges.iter().any(|r| in_range(r, id)),
+                        None => match (info["groupId"].as_str(), &self.mapped_group) {
+                            (Some(group), Some(mapped)) => group == mapped,
+                            _ => true,
+                        },
+                    })
+            })
+    }
+
+    /// Whether an HSS needs the UDR's group mapping to be told apart: one
+    /// has a group ID and no ranges for an identity asked for.
+    fn needs_group_map(&self, nrf: &Nrf) -> bool {
+        if self.ue_identities.is_empty() || self.target_nf_type != "HSS" {
+            return false;
+        }
+        nrf.registry.profiles().iter().any(|p| {
+            let Ok(doc) = to_json(p) else { return false };
+            doc["nfType"] == "HSS"
+                && nf_infos(&doc, &["hssInfo"]).iter().any(|info| {
+                    info["groupId"].is_string()
+                        && self
+                            .ue_identities
+                            .iter()
+                            .any(|(kind, _)| info[*kind].as_array().is_none_or(Vec::is_empty))
+                })
+        })
+    }
+
+    /// `group-id-list`: the NF's UDM, AUSF, UDR, PCF or HSS information
+    /// names one of the groups.
+    fn group_matches(&self, doc: &Value) -> bool {
+        self.group_ids.is_empty()
+            || nf_infos(doc, &["udmInfo", "ausfInfo", "udrInfo", "pcfInfo", "hssInfo"])
+                .iter()
+                .any(|info| {
+                    info["groupId"]
+                        .as_str()
+                        .is_some_and(|g| self.group_ids.iter().any(|w| w == g))
+                })
     }
 
     /// An NF without a `plmnList` belongs to the NRF's PLMNs; if neither is
@@ -406,6 +494,71 @@ fn nf_infos<'a>(doc: &'a Value, kinds: &[&str]) -> Vec<&'a Value> {
         })
         .filter(|info| info.is_object())
         .collect()
+}
+
+/// Whether `id` is in a TS 29.510 `IdentityRange` (or `ImsiRange`):
+/// between `start` and `end` as numbers, or matching `pattern` whole.
+fn in_range(range: &Value, id: &str) -> bool {
+    if let Some(pattern) = range["pattern"].as_str() {
+        return regex::Regex::new(&format!("^(?:{pattern})$")).is_ok_and(|r| r.is_match(id));
+    }
+    let number = |v: &str| {
+        (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| v.parse::<u128>().ok())
+            .flatten()
+    };
+    match (
+        range["start"].as_str().and_then(number),
+        range["end"].as_str().and_then(number),
+        number(id),
+    ) {
+        (Some(start), Some(end), Some(id)) => (start..=end).contains(&id),
+        _ => false,
+    }
+}
+
+/// The HSS group the UDR maps the request's UE identity to
+/// (`Nudr_GroupIDmap` GetNfGroupIDs, TS 29.504 §5.6.2.2), from the first
+/// registered UDR that offers it. None if none answers.
+async fn group_of(nrf: &Nrf, search: &Search) -> Option<String> {
+    static CLIENT: std::sync::OnceLock<Option<corus_sbi::client::SbiClient>> = std::sync::OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| corus_sbi::client::SbiClient::new().ok())
+        .as_ref()?;
+    // A TS 29.504 SubscriberId, the most specific identity first.
+    let subscriber_id = [
+        ("imsPublicIdentityRanges", "impu-"),
+        ("imsPrivateIdentityRanges", "impi-"),
+        ("imsiRanges", "imsi-"),
+        ("msisdnRanges", "msisdn-"),
+    ]
+    .iter()
+    .find_map(|(kind, prefix)| {
+        let (_, id) = search.ue_identities.iter().find(|(k, _)| k == kind)?;
+        Some(format!("{prefix}{id}"))
+    })?;
+    for profile in nrf.registry.profiles() {
+        let Ok(doc) = to_json(&profile) else { continue };
+        if doc["nfType"] != "UDR" || doc["nfStatus"] != "REGISTERED" {
+            continue;
+        }
+        let Some(root) = corus_sbi::nrf::service_api_root(&doc, "nudr-group-id-map") else {
+            continue;
+        };
+        let url = format!(
+            "{root}/nudr-group-id-map/v1/nf-group-ids?nf-type=HSS&subscriberId={}",
+            corus_sbi::nrf::percent(&subscriber_id)
+        );
+        match client.get::<Value>(&url).await {
+            Ok(r) => {
+                if let Some(group) = r.body.as_ref().and_then(|b| b["HSS"].as_str()) {
+                    return Some(group.to_string());
+                }
+            }
+            Err(e) => tracing::debug!(%url, error = %e, "NF group ID map"),
+        }
+    }
+    None
 }
 
 fn same_plmn(a: &Value, b: &Value) -> bool {

@@ -8,13 +8,15 @@
 //! PostgreSQL or in memory ([`store`]); identity data and the UE's context
 //! data, which the UDM writes ([`context`]); and subscriptions to policy
 //! data changes ([`subscriptions`]) and to provisioned subscription data
-//! changes ([`data_subscriptions`]); and Ud for the HSS ([`ud`],
-//! TS 29.335, ADR 0020).
+//! changes ([`data_subscriptions`]); Ud for the HSS ([`ud`],
+//! TS 29.335, ADR 0020); and the NF group serving a subscriber, for NRF
+//! discovery ([`group_id_map`]).
 
 pub mod api;
 pub mod config;
 pub mod context;
 pub mod data_subscriptions;
+pub mod group_id_map;
 pub mod managed;
 pub mod subscriptions;
 pub mod ud;
@@ -33,11 +35,28 @@ use config::StoreConfig;
 pub use corus_subscriber_store::{SubscriberStore, provision, store};
 
 /// The services this UDR offers.
-pub const SERVICES: &[Service] = &[Service {
-    name: "nudr-dr",
-    api_version_in_uri: "v2",
-    api_full_version: "2.4.2",
-}];
+pub const SERVICES: &[Service] = &[
+    Service {
+        name: "nudr-dr",
+        api_version_in_uri: "v2",
+        api_full_version: "2.4.2",
+    },
+    Service {
+        name: "nudr-group-id-map",
+        api_version_in_uri: "v1",
+        api_full_version: "1.2.1",
+    },
+];
+
+/// How the UDR serves, besides its store.
+#[derive(Debug, Default)]
+pub struct Options {
+    /// The NRF to register with.
+    pub nrf: Option<NrfConfig>,
+    /// The NF group serving this UDR's subscribers, by NF type
+    /// ([`group_id_map`]).
+    pub group_ids: std::collections::BTreeMap<String, String>,
+}
 
 /// The UDR's shared state.
 #[derive(Debug)]
@@ -96,7 +115,11 @@ where
         }
         None => None,
     };
-    let result = serve_registered(listener, store, config.nrf, shutdown).await;
+    let options = Options {
+        nrf: config.nrf,
+        group_ids: config.group_ids,
+    };
+    let result = serve_with(listener, store, options, shutdown).await;
     for task in ud.into_iter().flatten() {
         task.abort();
     }
@@ -121,6 +144,24 @@ pub async fn serve_registered<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let options = Options {
+        nrf,
+        ..Default::default()
+    };
+    serve_with(listener, store, options, shutdown).await
+}
+
+/// Like [`serve`], as `options` say.
+pub async fn serve_with<F>(
+    listener: TcpListener,
+    store: SubscriberStore,
+    options: Options,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let Options { nrf, group_ids } = options;
     let local = listener.local_addr()?;
     let registration = match &nrf {
         Some(nrf_config) => {
@@ -141,6 +182,7 @@ where
     let notifier = tokio::spawn(subscriptions::notify_changes(udr.clone(), changes));
     tracing::info!(addr = %local, "UDR serving SBI");
     let router = api::router(store.clone())
+        .merge(group_id_map::router(store.clone(), group_ids))
         .merge(context::router(store))
         .merge(data_subscriptions::router(udr.clone()))
         .merge(subscriptions::router(udr));

@@ -16,6 +16,10 @@ pub struct Config {
     pub ud: UdConfig,
     /// What the HSS tells an I-CSCF to choose an S-CSCF by.
     pub scscf_selection: ScscfSelection,
+    /// The subscribers this HSS serves, for NRF discovery (TS 29.510
+    /// `HssInfo`: an HSS group ID, or IMPI, IMPU, IMSI and MSISDN ranges).
+    /// None: any.
+    pub hss_info: Option<corus_sbi_models::NnrfNfManagementHssInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

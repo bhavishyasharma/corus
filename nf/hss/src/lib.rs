@@ -131,7 +131,10 @@ where
         .unwrap_or_else(Uuid::new_v4);
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
-        let profile = nf_profile(nf_instance_id, "HSS", advertised(nrf_config, local), SERVICES);
+        let mut profile = nf_profile(nf_instance_id, "HSS", advertised(nrf_config, local), SERVICES);
+        if let Some(info) = &config.hss_info {
+            profile.hss_info_list.insert("1".into(), info.clone());
+        }
         Registration::start(nrf, profile)
     });
 

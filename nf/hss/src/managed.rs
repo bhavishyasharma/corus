@@ -4,8 +4,8 @@
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The NRF: found from `managedNFProfile.plmnList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-hss`: a serving SCP, the UDM's address, the UDR's
-//!   Ud address and this front end's bind name, and S-CSCF selection
-//!   assistance.
+//!   Ud address and this front end's bind name, S-CSCF selection
+//!   assistance, and the subscribers it serves (`hss-info`).
 //! - The Ud bind password is a secret: the bootstrap's
 //!   `[deployment.ud]`.
 
@@ -26,6 +26,8 @@ pub struct VsData {
     pub udm: UdmConfig,
     pub ud: Option<UdPeer>,
     pub scscf_selection: ScscfSelection,
+    /// The subscribers this HSS serves (TS 29.510 `HssInfo`, as JSON).
+    pub hss_info: Option<corus_sbi_models::NnrfNfManagementHssInfo>,
 }
 
 /// The UDR's Ud server and the name this HSS binds with.
@@ -86,6 +88,7 @@ impl Function for Hss {
                 password,
             },
             scscf_selection: vs.scscf_selection,
+            hss_info: vs.hss_info,
         })
     }
 

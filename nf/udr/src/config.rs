@@ -16,6 +16,9 @@ pub struct Config {
     pub store: StoreConfig,
     /// Ud for the HSS (TS 29.335, ADR 0020); off when absent.
     pub ud: Option<UdConfig>,
+    /// The NF group serving this UDR's subscribers, by NF type, such as
+    /// `HSS = "hss-group-1"` (`Nudr_GroupIDmap`).
+    pub group_ids: std::collections::BTreeMap<String, String>,
 }
 
 /// Ud's LDAP server. Part of the UDR's deployment, like the store: the
