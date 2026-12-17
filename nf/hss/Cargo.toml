@@ -1,0 +1,33 @@
+[package]
+name = "corus-hss"
+description = "Home Subscriber Server for the IMS: a stateless front end to the UDR over Ud."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+corus-sbi.workspace = true
+corus-sbi-models.workspace = true
+corus-ud.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+corus-crypto.workspace = true
+corus-subscriber-store.workspace = true
+corus-udm = { path = "../udm" }
+corus-udr = { path = "../udr" }
+hex.workspace = true

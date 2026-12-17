@@ -362,7 +362,7 @@ corus/
 ├── nf/                     one crate and one binary per network function
 │   │                       (nf/upf/ebpf: the UPF's eBPF programs, outside the workspace)
 │   ├── nrf/  amf/  smf/  upf/  ausf/
-│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/  capif/
+│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/  capif/  hss/
 ├── ims/                    the IMS (ADR 0021), in the same workspace
 │   └── crates/sip/         corus-sip: SIP messages, URIs and headers (RFC 3261)
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)

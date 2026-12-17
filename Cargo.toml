@@ -20,6 +20,7 @@ corus-sbi = { path = "crates/sbi" }
 corus-sbi-models = { path = "crates/sbi-models" }
 corus-subscriber-store = { path = "crates/subscriber-store" }
 corus-ud = { path = "crates/ud" }
+corus-hss = { path = "nf/hss" }
 aes = "0.8"
 anyhow = "1"
 asn1-codecs = "0.7.2"

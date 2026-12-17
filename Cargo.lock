@@ -807,6 +807,29 @@ name = "corus-gtpu"
 version = "0.0.0"
 
 [[package]]
+name = "corus-hss"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "corus-crypto",
+ "corus-sbi",
+ "corus-sbi-models",
+ "corus-subscriber-store",
+ "corus-ud",
+ "corus-udm",
+ "corus-udr",
+ "hex",
+ "http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "corus-mns"
 version = "0.0.0"
 dependencies = [
