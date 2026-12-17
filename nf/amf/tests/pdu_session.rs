@@ -1474,6 +1474,12 @@ async fn until_kept(core: &Core, what: &str, done: impl Fn(&[(String, corus_udsf
 /// The AMF Pointer of the AMF that takes over in the tests below.
 const OTHER_POINTER: u8 = 2;
 
+/// Another AMF of the set: another AMF Pointer and NF Instance ID.
+fn another_amf_of_the_set(c: &mut corus_amf::Config) {
+    c.guami.pointer = OTHER_POINTER;
+    c.nrf.as_mut().unwrap().nf_instance_id = Some(uuid::Uuid::new_v4());
+}
+
 /// The AMF the UE was registered with goes; another of the set (another
 /// AMF Pointer) restores it when a mobility registration update comes with
 /// the first AMF's 5G-GUTI (TS 23.501 §5.21.2.1): without asking for its
@@ -1490,7 +1496,7 @@ async fn another_amf_of_the_set_takes_the_ue_over() {
     let guti = idle_with_session(&mut gnb, &mut ue, &upf).await;
     until_kept(&core, "the UE context in CM-IDLE", |records| records.len() == 1).await;
 
-    core.restart_amf_with(|c| c.guami.pointer = OTHER_POINTER).await;
+    core.restart_amf_with(another_amf_of_the_set).await;
     let mut gnb = core.connect().await;
     assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
     let nas = registration_update(&mut ue, &guti, MOBILITY, false, &SESSION_1, None);
@@ -1553,7 +1559,7 @@ async fn a_service_request_to_another_amf_of_the_set() {
     let guti = idle_with_session(&mut gnb, &mut ue, &upf).await;
     until_kept(&core, "the UE context in CM-IDLE", |records| records.len() == 1).await;
 
-    core.restart_amf_with(|c| c.guami.pointer = OTHER_POINTER).await;
+    core.restart_amf_with(another_amf_of_the_set).await;
     let mut gnb = core.connect().await;
     assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
     let nas = service_request(&mut ue, s_tmsi(&guti), 1);
@@ -1594,6 +1600,92 @@ async fn a_service_request_from_another_amf_set_is_rejected() {
     gnb.initial_ue_message(RAN_ID + 1, nas).await;
     let reject = ue.read(&gnb.downlink().await.nas);
     assert_eq!(reject.body, GmmBody::ServiceReject { cause: 9 });
+}
+
+// ---- AMF change across AMF Sets (ADR 0020 §2) ------------------------
+
+/// The AMF Set ID of the new AMF in the tests below.
+const OTHER_SET: u16 = 2;
+
+/// A UE registered with one AMF, in CM-IDLE with a session, and an AMF of
+/// another set with a gNB of its own.
+async fn two_amf_sets(core: &mut Core) -> (Ue, corus_nas::types::Guti, Worker, Gnb) {
+    let upf = core.upf.take().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, &upf).await;
+    core.upf = Some(upf);
+    let b = core.another_amf(|c| c.guami.set_id = OTHER_SET).await;
+    let mut gnb_b = b.connect_gnb("gnb-b", 0x10).await;
+    assert!(is_ng_setup_response(&gnb_b.ng_setup("001", "01").await));
+    (ue, guti, b, gnb_b)
+}
+
+/// A mobility registration update at an AMF of another set, with the
+/// first AMF's 5G-GUTI: the new AMF has the UE's context from the old one
+/// (UEContextTransfer), so it neither asks for the UE's identity nor
+/// authenticates it, keeps its session, and registers it with a 5G-GUTI
+/// of its own. The SMF and the UDM have the new AMF; the old one, told
+/// (RegistrationStatusUpdate), drops the UE without releasing its session.
+#[tokio::test]
+async fn a_ue_context_is_transferred_from_another_amf_set() {
+    let mut core = Core::start_with_smf().await;
+    let (mut ue, guti, b, mut gnb_b) = two_amf_sets(&mut core).await;
+
+    let nas = registration_update(&mut ue, &guti, MOBILITY, false, &SESSION_1, None);
+    gnb_b.initial_ue_message(RAN_ID + 1, nas).await;
+    let dl = gnb_b.downlink().await;
+    let accept = ue.read(&dl.nas);
+    assert!(matches!(accept.body, GmmBody::RegistrationAccept { .. }), "{accept:?}");
+    assert_eq!(accept.ies.get(iei::PDU_SESSION_STATUS), Some(&SESSION_1[..]));
+    let MobileIdentity::Guti(new) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(new.amf_set_id, OTHER_SET);
+    if dl.kgnb.is_some() {
+        gnb_b
+            .initial_context_setup_response(dl.amf_ue_ngap_id, RAN_ID + 1)
+            .await;
+    }
+    send_protected(
+        &gnb_b,
+        &mut ue,
+        dl.amf_ue_ngap_id,
+        RAN_ID + 1,
+        GmmBody::RegistrationComplete,
+    )
+    .await;
+
+    let id = b.amf.nf_instance_id.to_string();
+    let smf = core.smf.clone().unwrap();
+    until("the SMF has the new AMF", || smf.session_amfs() == [id.clone()]).await;
+    until("the old AMF dropped the UE", || core.amf.registered_count() == 0).await;
+    assert_eq!(smf.session_count(), 1, "the session is kept");
+    let registration = core
+        .store
+        .get(&corus_udr::store::Key::new(SUPI, "context-amf-3gpp-access"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(registration["amfInstanceId"], id);
+}
+
+/// A registration update whose integrity the old AMF cannot verify: no
+/// context is transferred, the new AMF asks for the UE's identity, and the
+/// old AMF keeps the UE.
+#[tokio::test]
+async fn a_forged_registration_gets_no_context() {
+    let mut core = Core::start_with_smf().await;
+    let (mut ue, guti, _b, mut gnb_b) = two_amf_sets(&mut core).await;
+
+    let mut nas = registration_update(&mut ue, &guti, MOBILITY, false, &SESSION_1, None);
+    // The MAC: octets 2 to 5 of the security protected message.
+    nas[3] ^= 0xff;
+    gnb_b.initial_ue_message(RAN_ID + 1, nas).await;
+    let request = ue.read(&gnb_b.downlink().await.nas);
+    assert!(matches!(request.body, GmmBody::IdentityRequest { .. }), "{request:?}");
+    assert_eq!(core.amf.registered_count(), 1, "the old AMF keeps the UE");
 }
 
 fn s_tmsi(guti: &corus_nas::types::Guti) -> STmsi {

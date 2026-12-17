@@ -376,8 +376,26 @@ log, so the gNB waits for an answer that never comes.
     29.503 §5.3.2.2.2), hence the check at expiry; event exposure
     subscriptions and N1 message subscriptions live in the old AMF's
     memory and are not moved.
-  - [ ] **F3b** UEContextTransfer and RegistrationStatusUpdate (ADR 0020
-    §2).
+  - [x] **F3b** UEContextTransfer and RegistrationStatusUpdate (ADR 0020
+    §2, `ue/transfer.rs`, `comm.rs`). New AMF: a REGISTRATION REQUEST with
+    another AMF's 5G-GUTI finds that AMF through the NRF by GUAMI and asks
+    for the context with the request as sent; with it, no identity
+    request, authentication or SMC: the NAS security context (K_AMF kept,
+    no horizontal derivation) and PDU sessions are taken, each SMF told the
+    new `servingNfId`, the sessions the UE no longer lists released (all
+    of them for an initial registration), and the accept carries the kept
+    sessions' PDU session status. The new AMF makes its own UDM
+    registration, SDM subscription and policy associations, and reports
+    `TRANSFERRED` or `NOT_TRANSFERRED` with `pcfReselectedInd`. Old AMF:
+    `POST …/transfer` checks the request's integrity in the UE's task (403
+    `INTEGRITY_CHECK_FAIL` otherwise, and without `regRequest`), answers
+    with the `UeContext` it keeps in the UDSF; `POST …/transfer-update`
+    with `TRANSFERRED` drops the UE (Record, SDM subscription, policy
+    associations; sessions stay; no purge). Gaps: only a UE in CM-IDLE at
+    the old AMF is transferred; no guard timer for a status that never
+    comes (the old AMF keeps the UE as it was); event exposure
+    subscriptions are not transferred; `MOBI_REG_UE_VALIDATED` is
+    refused.
   - [ ] **F3c** CreateUEContext for an inter-AMF N2 handover (ADR 0020
     §3).
 - [ ] **F4** AMF overload and AMF status (TS 38.413 §8.7.6, §8.7.5, TS

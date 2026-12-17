@@ -319,6 +319,21 @@ impl Ue {
                         paging = Some((tokio::time::Instant::now() + t3513, PAGING_ATTEMPTS - 1));
                     }
                 }
+                UeEvent::ContextTransfer { request, reply } => {
+                    let context = self.context_for_transfer(&request);
+                    self.transfer_pending = context.is_some();
+                    let _ = reply.send(context);
+                }
+                UeEvent::TransferStatus { transferred, reply } => {
+                    let pending = std::mem::take(&mut self.transfer_pending);
+                    let _ = reply.send(pending);
+                    if pending && transferred {
+                        tracing::info!(supi = ?self.supi, "UE context transferred to a new AMF");
+                        self.transferred = true;
+                        self.sessions_moved = true;
+                        return Err(Abort::Gone);
+                    }
+                }
                 // Acted on at the top of the loop.
                 UeEvent::Deregister(_) | UeEvent::SubscriptionChanged => {}
                 // Left over from the released connection.

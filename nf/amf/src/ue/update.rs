@@ -85,7 +85,7 @@ impl Ue {
     /// The full REGISTRATION REQUEST: from the ciphered NAS message
     /// container, if the UE sent its non-cleartext IEs in one (TS 24.501
     /// §4.4.6).
-    fn full_request(&self, request: GmmMessage) -> Option<GmmMessage> {
+    pub(super) fn full_request(&self, request: GmmMessage) -> Option<GmmMessage> {
         let Some(container) = request.ies.get(iei::NAS_MESSAGE_CONTAINER) else {
             return Some(request);
         };

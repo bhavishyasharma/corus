@@ -3,7 +3,9 @@
 //! to send the UE its UE policy (N1 message class UPDP), and the SMSF its
 //! SMS (class SMS); and N1N2
 //! message subscriptions (§5.2.2.3.3), through which the PCF gets the UE's
-//! UE policy messages back.
+//! UE policy messages back; and, for a new AMF the UE registers with, UE
+//! context transfer (§5.2.2.2.1) and registration status update
+//! (§5.2.2.2.2) ([`crate::ue`]'s `transfer`).
 
 use std::sync::Arc;
 
@@ -14,12 +16,12 @@ use axum::routing::{delete, post};
 use corus_nas::types::SNssai;
 use corus_sbi::multipart::Multipart;
 use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::N1n2MessageTransferReqData;
+use corus_sbi_models::{N1n2MessageTransferReqData, UeContextTransferReqData, UeRegStatusUpdateReqData};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
 use crate::Amf;
-use crate::udsf::ForSbi;
+use crate::udsf::{ForSbi, Located};
 use crate::ue::{N1N2, Reached, UeEvent};
 
 pub const BASE_PATH: &str = "/namf-comm/v1";
@@ -38,7 +40,131 @@ pub fn router(amf: Arc<Amf>) -> Router {
             &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}/n1-n2-messages/subscriptions/{{subscriptionId}}"),
             delete(unsubscribe),
         )
+        .route(
+            &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}/transfer"),
+            post(ue_context_transfer),
+        )
+        .route(
+            &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}/transfer-update"),
+            post(registration_status_update),
+        )
         .with_state(amf)
+}
+
+fn context_not_found(ue_context_id: &str) -> SbiError {
+    SbiError::new(
+        Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
+        format!("no UE context {ue_context_id}"),
+    )
+}
+
+/// The UE a UE context ID names (TS 29.518 §6.1.3.2.2): by a 5G-GUTI of
+/// this AMF's (`5g-guti-{MCC}{MNC}{AMF ID}{5G-TMSI}`), or by its SUPI.
+async fn ue_by_context_id(amf: &Arc<Amf>, ue_context_id: &str, uri: &Uri) -> Result<ForSbi, SbiError> {
+    let Some(guti) = ue_context_id.strip_prefix("5g-guti-") else {
+        return amf
+            .ue_for_sbi(ue_context_id, uri)
+            .await
+            .ok_or_else(|| context_not_found(ue_context_id));
+    };
+    let g = &amf.config.guami;
+    let ours = format!(
+        "{}{}{:02x}{:04x}",
+        g.mcc,
+        g.mnc,
+        g.region_id,
+        (g.set_id << 6) | u16::from(g.pointer)
+    );
+    let tmsi = guti
+        .len()
+        .checked_sub(8)
+        .filter(|&at| guti.is_char_boundary(at) && guti[..at].eq_ignore_ascii_case(&ours))
+        .and_then(|at| u32::from_str_radix(&guti[at..], 16).ok())
+        .ok_or_else(|| context_not_found(ue_context_id))?;
+    match amf.ue_by_tmsi_or_kept(tmsi, false).await {
+        Located::Here(ue) => Ok(ForSbi::Ue(ue)),
+        Located::Elsewhere(slot) => match amf.redirect(slot, uri) {
+            Some(redirect) => Ok(ForSbi::Redirect(redirect)),
+            None => amf
+                .ue_by_tmsi_or_kept(tmsi, true)
+                .await
+                .here()
+                .map(ForSbi::Ue)
+                .ok_or_else(|| context_not_found(ue_context_id)),
+        },
+        Located::Nowhere => Err(context_not_found(ue_context_id)),
+    }
+}
+
+/// `POST /ue-contexts/{ueContextId}/transfer` (TS 29.518 §5.2.2.2.1): the
+/// UE's context for the new AMF it registers with, if the REGISTRATION
+/// REQUEST it sent there (`regRequest`) verifies with its NAS security
+/// context; else 403 `INTEGRITY_CHECK_FAIL`.
+async fn ue_context_transfer(
+    State(amf): State<Arc<Amf>>,
+    Path(ue_context_id): Path<String>,
+    uri: Uri,
+    Multipart { json: data, parts }: Multipart<Value>,
+) -> Result<Response, SbiError> {
+    serde_json::from_value::<UeContextTransferReqData>(data.clone())
+        .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("UeContextTransferReqData: {e}")))?;
+    let integrity_check_fail = || {
+        SbiError::new(
+            Cause::Other(StatusCode::FORBIDDEN, "INTEGRITY_CHECK_FAIL".into()),
+            "the registration request does not verify",
+        )
+    };
+    // Only a request this AMF can check: the UE's word for it, not the new
+    // AMF's (MOBI_REG_UE_VALIDATED).
+    let request = data["regRequest"]["n1MessageContent"]["contentId"]
+        .as_str()
+        .and_then(|id| parts.iter().find(|p| p.content_id == id))
+        .map(|p| p.body.clone())
+        .ok_or_else(integrity_check_fail)?;
+    let ue = match ue_by_context_id(&amf, &ue_context_id, &uri).await? {
+        ForSbi::Ue(ue) => ue,
+        ForSbi::Redirect(redirect) => return Ok(redirect),
+    };
+    let (reply, context) = tokio::sync::oneshot::channel();
+    ue.send(UeEvent::ContextTransfer { request, reply })
+        .await
+        .map_err(|_| context_not_found(&ue_context_id))?;
+    let context = tokio::time::timeout(std::time::Duration::from_secs(5), context)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .ok_or_else(integrity_check_fail)?;
+    Ok(Json(json!({ "ueContext": context })).into_response())
+}
+
+/// `POST /ue-contexts/{ueContextId}/transfer-update` (TS 29.518
+/// §5.2.2.2.2): whether the new AMF took the UE whose context it was
+/// given. `regStatusTransferComplete`: this AMF had it given and, if
+/// `TRANSFERRED`, drops it.
+async fn registration_status_update(
+    State(amf): State<Arc<Amf>>,
+    Path(ue_context_id): Path<String>,
+    uri: Uri,
+    Json(data): Json<Value>,
+) -> Result<Response, SbiError> {
+    serde_json::from_value::<UeRegStatusUpdateReqData>(data.clone())
+        .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("UeRegStatusUpdateReqData: {e}")))?;
+    let transferred = data["transferStatus"] == "TRANSFERRED";
+    let ue = match ue_by_context_id(&amf, &ue_context_id, &uri).await? {
+        ForSbi::Ue(ue) => ue,
+        ForSbi::Redirect(redirect) => return Ok(redirect),
+    };
+    let (reply, done) = tokio::sync::oneshot::channel();
+    ue.send(UeEvent::TransferStatus { transferred, reply })
+        .await
+        .map_err(|_| context_not_found(&ue_context_id))?;
+    let complete = tokio::time::timeout(std::time::Duration::from_secs(5), done)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+    Ok(Json(json!({ "regStatusTransferComplete": complete })).into_response())
 }
 
 /// `POST /ue-contexts/{ueContextId}/n1-n2-messages`: hand the N1 and N2

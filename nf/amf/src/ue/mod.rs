@@ -23,6 +23,7 @@ mod slices;
 mod sms;
 pub mod subscription;
 mod takeover;
+mod transfer;
 mod update;
 
 pub use deregistration::Deregistration;
@@ -119,6 +120,19 @@ pub enum UeEvent {
     Located(Location),
     /// Event subscriptions for the UE's location changed.
     LocationWanted,
+    /// Namf_Communication UEContextTransfer from a new AMF (TS 29.518
+    /// §5.2.2.2.1): the UE's context, if the REGISTRATION REQUEST the UE
+    /// sent there verifies with its NAS security context.
+    ContextTransfer {
+        request: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<Option<serde_json::Value>>,
+    },
+    /// Namf_Communication RegistrationStatusUpdate (§5.2.2.2.2): whether
+    /// the new AMF took the UE; answered whether this one had it pending.
+    TransferStatus {
+        transferred: bool,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
     /// UE RADIO CAPABILITY INFO INDICATION: the UE's radio capability.
     RadioCapability(ngap::RadioCapability),
     /// NAS NON DELIVERY INDICATION: a NAS PDU the gNB could not deliver,
@@ -329,6 +343,12 @@ pub(crate) struct Ue {
     /// Another AMF of the set took the UE over: what the UE had is that
     /// AMF's now, and this one leaves it be.
     moved_in_set: bool,
+    /// The UE's context went to a new AMF, which has not yet said whether
+    /// it took the UE (UEContextTransfer, TS 29.518 §5.2.2.2.1).
+    transfer_pending: bool,
+    /// A new AMF took the UE (RegistrationStatusUpdate `TRANSFERRED`):
+    /// this one drops its context without deregistering it.
+    transferred: bool,
     /// Saves the UE's context in the UDSF ([`context`]), once started.
     writer: Option<tokio::sync::watch::Sender<context::Keep>>,
     /// The context last handed to it.
@@ -397,6 +417,8 @@ impl Ue {
             sessions_moved: false,
             taken_over: false,
             moved_in_set: false,
+            transfer_pending: false,
+            transferred: false,
             writer: None,
             last_kept: None,
             reachable_until: None,
@@ -481,7 +503,10 @@ impl Ue {
             self.amf.remove_supi(supi, &self.events_tx);
             // Deregistered, unless it registered afresh in another task, or
             // another AMF of the set has it.
-            if self.amf.ue_by_supi(supi).is_none() && !self.moved_in_set {
+            if self.transferred {
+                // Registered at the UDM by the new AMF.
+                self.forget();
+            } else if self.amf.ue_by_supi(supi).is_none() && !self.moved_in_set {
                 self.forget();
                 let reason = if self.implicitly_deregistered {
                     "MAX_DETECTION_TIME_EXPIRED"
@@ -658,6 +683,44 @@ impl Ue {
             self.emergency = true;
         }
 
+        // A 5G-GUTI of another AMF's: the UE's context from it, which spares
+        // asking for its identity and authenticating it (ADR 0020 §2).
+        let transfer = match mobile_identity {
+            MobileIdentity::Guti(guti) if !self.emergency => {
+                self.transfer_from(guti, initial_nas, kind == corus_nas::gmm::RegistrationType::INITIAL)
+                    .await
+            }
+            _ => None,
+        };
+        let (old_amf, sessions) = match transfer {
+            Some((old, status)) => {
+                // An initial registration: the UE has no session.
+                let status = if kind == corus_nas::gmm::RegistrationType::INITIAL {
+                    Some(idle::to_psi_bitmap([]))
+                } else {
+                    status
+                };
+                (Some(old), Some(status))
+            }
+            None => (None, None),
+        };
+        if old_amf.is_none() {
+            self.identify_and_secure(mobile_identity).await?;
+        } else if self.ue_security_capability.is_none() {
+            self.reject_registration(gmm_cause::UE_SECURITY_CAPABILITIES_MISMATCH)
+                .await?;
+            return Err(Abort::Release(cause::unspecified()));
+        }
+        let outcome = self.complete_registration(kind, sessions).await;
+        if let Some(old) = &old_amf {
+            self.report_transfer(old, outcome.is_ok()).await;
+        }
+        outcome
+    }
+
+    /// The UE's identity and NAS security context, for a UE whose context
+    /// this AMF does not have.
+    async fn identify_and_secure(&mut self, mobile_identity: &MobileIdentity) -> Step<()> {
         // The UE's identity: a SUCI (asked for, if a 5G-GUTI this AMF has
         // no context for came: one it has goes to that UE's task), or for
         // emergency services where unauthenticated ones are allowed, its
@@ -714,6 +777,13 @@ impl Ue {
                 self.amf.add_supi(&pei, self.events_tx.clone());
             }
         }
+        Ok(())
+    }
+
+    /// The rest of registration, once the UE's identity and NAS security
+    /// context are known. `sessions`: for a context transferred from another
+    /// AMF, the PDU session status the UE sent.
+    async fn complete_registration(&mut self, kind: u8, sessions: Option<Option<Vec<u8>>>) -> Step<()> {
         self.check_equipment().await?;
         if !self.unauthenticated {
             self.register_at_udm(kind == corus_nas::gmm::RegistrationType::INITIAL)
@@ -736,6 +806,14 @@ impl Ue {
             tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, "no subscribed slice is served");
             self.reject_registration(gmm_cause::NO_NETWORK_SLICES_AVAILABLE).await?;
             return Err(Abort::Release(cause::unspecified()));
+        }
+        // Sessions transferred from the old AMF: served from here, and those
+        // the UE no longer has released (TS 23.502 §4.2.2.2.2 steps 18, 19).
+        if let Some(status) = sessions {
+            if let Some(supi) = self.supi.clone() {
+                self.serve_sessions_here(&supi).await;
+            }
+            self.sync_sessions(status.as_deref()).await;
         }
         self.create_am_policy().await;
         self.create_ue_policy().await;
@@ -1123,7 +1201,10 @@ impl Ue {
         if kind != corus_nas::gmm::RegistrationType::INITIAL {
             accept
                 .ies
-                .set(iei::PDU_SESSION_STATUS, idle::to_psi_bitmap([]))
+                .set(
+                    iei::PDU_SESSION_STATUS,
+                    idle::to_psi_bitmap(self.sessions.keys().copied()),
+                )
                 .expect("defined");
         }
         let accept = accept.encode().expect("encodes");
@@ -1199,6 +1280,9 @@ impl Ue {
                     | UeEvent::LocationWanted
                     | UeEvent::RadioCapability(_)
                     | UeEvent::NasNotDelivered { .. }
+                    // Only in CM-IDLE: the reply dropped refuses.
+                    | UeEvent::ContextTransfer { .. }
+                    | UeEvent::TransferStatus { .. }
                     // Noted by `recv`, acted on once registered.
                     | UeEvent::Deregister(_)
                     | UeEvent::SubscriptionChanged,
@@ -1609,6 +1693,9 @@ impl Ue {
                     | UeEvent::LocationWanted
                     | UeEvent::RadioCapability(_)
                     | UeEvent::NasNotDelivered { .. }
+                    // Only in CM-IDLE: the reply dropped refuses.
+                    | UeEvent::ContextTransfer { .. }
+                    | UeEvent::TransferStatus { .. }
                     // Acted on at the top of the loop.
                     | UeEvent::Deregister(_)
                     | UeEvent::SubscriptionChanged,

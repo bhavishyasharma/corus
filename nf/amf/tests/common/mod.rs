@@ -798,6 +798,38 @@ impl Core {
         Worker { amf, associations }
     }
 
+    /// Another AMF beside this one, with its configuration changed by
+    /// `tweak` (as of another AMF Set) and its own NF Instance ID, once the
+    /// NRF has it.
+    pub async fn another_amf(&mut self, tweak: impl FnOnce(&mut Config)) -> Worker {
+        let mut config = self.amf.config.clone();
+        if let Some(nrf) = config.nrf.as_mut() {
+            nrf.nf_instance_id = Some(uuid::Uuid::new_v4());
+        }
+        tweak(&mut config);
+        let amf = Amf::new(config).unwrap();
+        let (associations, rx) = mpsc::channel(4);
+        tokio::spawn(corus_amf::serve(amf.clone(), rx, stopper(&mut self.amf_stops)));
+        let (l, _) = listener().await;
+        tokio::spawn(corus_amf::serve_sbi(amf.clone(), l, stopper(&mut self.amf_stops)));
+        let nrf = amf.config.nrf.clone().unwrap();
+        let client = NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &nrf.api_root);
+        let id = amf.nf_instance_id.to_string();
+        for _ in 0..100 {
+            if client
+                .instance_api_root(&id, "namf-comm")
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Worker { amf, associations }
+    }
+
     /// A gNB with its own peer name and gNB ID, as for handover.
     pub async fn connect_gnb(&self, peer: &str, gnb_id: u32) -> Gnb {
         let (to_amf, rx) = mpsc::channel(32);

@@ -425,26 +425,7 @@ impl Ue {
         let c = &kept.ue_context;
         let a = &kept.amf;
         let supi = c["supi"].as_str().context("no supi")?.to_string();
-        let seaf = &c["seafData"];
-        let mm = &c["mmContextList"][0];
-        let mode = &mm["nasSecurityMode"];
-        let mut security = SecurityContext::new(
-            u8::try_from(seaf["ngKsi"]["ksi"].as_u64().context("no ngKsi")?)?,
-            hex32(&seaf["keyAmf"]["keyVal"]).context("no keyAmf")?,
-            mode["integrityAlgorithm"]
-                .as_str()
-                .and_then(integrity)
-                .context("no integrity algorithm")?,
-            mode["cipheringAlgorithm"]
-                .as_str()
-                .and_then(ciphering)
-                .context("no ciphering algorithm")?,
-        );
-        let dl = u32::try_from(mm["nasDownlinkCount"].as_u64().context("no nasDownlinkCount")?)?;
-        security.dl_count = (dl + DL_COUNT_MARGIN) & 0x00ff_ffff;
-        security.ul_count = mm["nasUplinkCount"].as_u64().and_then(|v| u32::try_from(v).ok());
-        security.nh = hex32(&seaf["nh"]).unwrap_or([0; 32]);
-        security.ncc = seaf["ncc"].as_u64().and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+        let security = security_from(c)?;
 
         let guti = match hex::decode(a["guti"].as_str().context("no guti")?)
             .ok()
@@ -453,23 +434,7 @@ impl Ue {
             Some(MobileIdentity::Guti(g)) => g,
             _ => anyhow::bail!("guti"),
         };
-        let mut sessions = std::collections::HashMap::new();
-        for s in c["sessionContextList"].as_array().into_iter().flatten() {
-            let psi = s["pduSessionId"].as_u64().and_then(|p| u8::try_from(p).ok());
-            let context = s["smContextRef"].as_str();
-            let s_nssai = snssai(&s["sNssai"]);
-            if let (Some(psi), Some(context), Some(s_nssai)) = (psi, context, s_nssai) {
-                let dnn = s["dnn"].as_str().filter(|d| !d.is_empty()).map(str::to_string);
-                sessions.insert(
-                    psi,
-                    PduSession {
-                        context: context.to_string(),
-                        s_nssai,
-                        dnn,
-                    },
-                );
-            }
-        }
+        let sessions = sessions_from(c);
         let pairs = |v: &Value| -> Vec<(SNssai, String)> {
             v.as_array()
                 .into_iter()
@@ -511,8 +476,7 @@ impl Ue {
         let mut ue = Ue::new(amf, super::NO_CONNECTION, 0, gnb, events, tai);
         ue.supi = Some(supi);
         ue.pei = c["pei"].as_str().map(str::to_string);
-        ue.ue_security_capability =
-            unb64(&mm["ueSecurityCapability"]).and_then(|o| UeSecurityCapability::decode(&o).ok());
+        ue.ue_security_capability = security_capability_from(c);
         ue.radio_capability = a.get("radioCapability").and_then(|r| {
             let octets = |v: &serde_json::Value| v.as_str().and_then(|h| hex::decode(h).ok());
             Some(crate::ngap::RadioCapability {
@@ -571,6 +535,61 @@ impl Ue {
             reachable_until,
         })
     }
+}
+
+/// The NAS security context in a `UeContext` (TS 29.518 §6.1.6.2.25):
+/// its `seafData` and first `mmContextList` entry. The downlink NAS COUNT
+/// is moved on past messages sent after it was taken.
+pub(crate) fn security_from(c: &Value) -> anyhow::Result<SecurityContext> {
+    use anyhow::Context;
+    let seaf = &c["seafData"];
+    let mm = &c["mmContextList"][0];
+    let mode = &mm["nasSecurityMode"];
+    let mut security = SecurityContext::new(
+        u8::try_from(seaf["ngKsi"]["ksi"].as_u64().context("no ngKsi")?)?,
+        hex32(&seaf["keyAmf"]["keyVal"]).context("no keyAmf")?,
+        mode["integrityAlgorithm"]
+            .as_str()
+            .and_then(integrity)
+            .context("no integrity algorithm")?,
+        mode["cipheringAlgorithm"]
+            .as_str()
+            .and_then(ciphering)
+            .context("no ciphering algorithm")?,
+    );
+    let dl = u32::try_from(mm["nasDownlinkCount"].as_u64().context("no nasDownlinkCount")?)?;
+    security.dl_count = (dl + DL_COUNT_MARGIN) & 0x00ff_ffff;
+    security.ul_count = mm["nasUplinkCount"].as_u64().and_then(|v| u32::try_from(v).ok());
+    security.nh = hex32(&seaf["nh"]).unwrap_or([0; 32]);
+    security.ncc = seaf["ncc"].as_u64().and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+    Ok(security)
+}
+
+/// The PDU sessions in a `UeContext`'s `sessionContextList`.
+pub(crate) fn sessions_from(c: &Value) -> std::collections::HashMap<u8, PduSession> {
+    let mut sessions = std::collections::HashMap::new();
+    for s in c["sessionContextList"].as_array().into_iter().flatten() {
+        let psi = s["pduSessionId"].as_u64().and_then(|p| u8::try_from(p).ok());
+        let context = s["smContextRef"].as_str();
+        let s_nssai = snssai(&s["sNssai"]);
+        if let (Some(psi), Some(context), Some(s_nssai)) = (psi, context, s_nssai) {
+            let dnn = s["dnn"].as_str().filter(|d| !d.is_empty()).map(str::to_string);
+            sessions.insert(
+                psi,
+                PduSession {
+                    context: context.to_string(),
+                    s_nssai,
+                    dnn,
+                },
+            );
+        }
+    }
+    sessions
+}
+
+/// The UE security capability in a `UeContext`.
+pub(crate) fn security_capability_from(c: &Value) -> Option<UeSecurityCapability> {
+    unb64(&c["mmContextList"][0]["ueSecurityCapability"]).and_then(|o| UeSecurityCapability::decode(&o).ok())
 }
 
 /// The `stmsi` tag of a 5G-S-TMSI in the AMF Set: its AMF Pointer and

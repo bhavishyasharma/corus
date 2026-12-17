@@ -423,6 +423,11 @@ impl Amf {
         self.ues.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// The number of UEs this AMF has a task for, by SUPI.
+    pub fn registered_count(&self) -> usize {
+        self.supis.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// A 5G-TMSI no other UE has, routed to `events`.
     fn allocate_tmsi(&self, events: mpsc::Sender<UeEvent>) -> u32 {
         let mut tmsis = self.tmsis.lock().unwrap_or_else(|e| e.into_inner());

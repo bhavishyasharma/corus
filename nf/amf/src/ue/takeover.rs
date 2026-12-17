@@ -63,7 +63,7 @@ impl Ue {
     }
 
     /// Tell each session's SMF that this AMF serves the UE now.
-    async fn serve_sessions_here(&mut self, supi: &str) {
+    pub(super) async fn serve_sessions_here(&mut self, supi: &str) {
         let amf = self.amf.clone();
         let g = &amf.config.guami;
         for (psi, session) in self.sessions.clone() {
