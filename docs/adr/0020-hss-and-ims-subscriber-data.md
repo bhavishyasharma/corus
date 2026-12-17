@@ -92,10 +92,13 @@ the EPS-UDR collocated (TS 23.632 §4.1).
     the UDR posts to the HSS when subscribed data changes. The UDR already
     follows the store's change feed for Nudr's `subs-to-notify`, and Ud
     notifications come from the same feed.
-- **Our own directory schema, built on TS 32.182.** It has an `EndUser`
-  with its identifiers (IMSI, MSISDN, IMPI, IMPU) and service profiles
-  (`UdcImsServiceProfile` now, `UdcEpsServiceProfile` when there is an
-  EPC). The IMS profile carries the data that `Nhss_ims*` serves:
+- **Our own directory schema, built on TS 32.182.** It has an end user
+  (`udcEndUser`) with its identifiers (SUPI, IMSI, MSISDN, IMPI, IMPU),
+  and under it the user's service data as documents (`udcDocument`): each
+  holds one TS 29.562 data type as JSON, the same document the store
+  keeps, so Ud adds no second representation. EPS profiles join them
+  when there is an EPC. The layout is in `crates/ud` (`schema`). The IMS
+  documents carry the data that `Nhss_ims*` serves:
   - implicit registration sets;
   - service profiles and iFC (or shared iFC set references);
   - PSIs;

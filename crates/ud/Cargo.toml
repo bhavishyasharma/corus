@@ -1,0 +1,20 @@
+[package]
+name = "corus-ud"
+description = "Ud (TS 29.335): LDAP between the HSS and the UDR, its directory layout, and a client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rasn.workspace = true
+rasn-ldap.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tracing.workspace = true

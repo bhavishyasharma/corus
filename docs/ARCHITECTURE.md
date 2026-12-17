@@ -356,6 +356,7 @@ corus/
 │   ├── sbi/                corus-sbi: HTTP/2 server and client, NRF client, OAuth2
 │   ├── mns/                corus-mns: the provisioning MnS every NF produces, and corus-test-em
 │   ├── subscriber-store/   corus-subscriber-store: TS 29.505 data in PostgreSQL, provisioning
+│   ├── ud/                 corus-ud: Ud (TS 29.335) LDAP, directory layout, client
 │   ├── config/             corus-config
 │   └── telemetry/          corus-telemetry
 ├── nf/                     one crate and one binary per network function

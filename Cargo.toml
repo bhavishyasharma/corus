@@ -19,6 +19,7 @@ corus-mns = { path = "crates/mns" }
 corus-sbi = { path = "crates/sbi" }
 corus-sbi-models = { path = "crates/sbi-models" }
 corus-subscriber-store = { path = "crates/subscriber-store" }
+corus-ud = { path = "crates/ud" }
 aes = "0.8"
 anyhow = "1"
 asn1-codecs = "0.7.2"
@@ -32,6 +33,9 @@ cmac = "0.7"
 ctr = "0.9"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+# LDAP (RFC 4511) for Ud (TS 29.335), with its BER codec.
+rasn = "0.30"
+rasn-ldap = "0.30"
 # DNS for SIP next-hop resolution (RFC 3263): NAPTR, SRV, A and AAAA.
 hickory-resolver = "0.26"
 hmac = "0.12"
