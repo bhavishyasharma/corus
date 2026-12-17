@@ -1,10 +1,15 @@
-//! The transport layer of RFC 3261 §18 over UDP and TCP.
+//! The transport layer of RFC 3261 §18 over UDP, TCP and TLS.
 //!
-//! [`Transports`] listens for UDP and TCP on the same address and keeps one
-//! table of TCP connections, accepted or opened, keyed by the remote
-//! address. Every message that arrives, on either transport, comes out of
-//! one channel as an [`Incoming`]. Requests get `received` and `rport` on
-//! their topmost Via before that (§18.2.1, RFC 3581).
+//! [`Transports`] listens for UDP and TCP on the same address, and for TLS
+//! on another if given one. It keeps one table of connections, TCP and
+//! TLS, accepted or opened, keyed by transport and remote address. Every
+//! message that arrives comes out of one channel as an [`Incoming`].
+//! Requests get `received` and `rport` on their topmost Via before that
+//! (§18.2.1, RFC 3581).
+//!
+//! TLS takes rustls configurations from the NF, which loads its own
+//! certificates and decides whether to ask for client certificates
+//! (TS 33.210 between network domains).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -13,10 +18,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::OwnedWriteHalf;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::header::same_name;
 use crate::message::{Message, Request};
@@ -26,7 +32,7 @@ use crate::uri::Host;
 
 /// The largest datagram read.
 const MAX_DATAGRAM: usize = 65_535;
-/// How long opening a TCP connection may take.
+/// How long opening a connection, with its TLS handshake, may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many unread incoming messages the channel holds.
 const INCOMING_QUEUE: usize = 1024;
@@ -35,13 +41,14 @@ const INCOMING_QUEUE: usize = 1024;
 pub enum Transport {
     Udp,
     Tcp,
+    Tls,
 }
 
 impl Transport {
     /// Whether the transport is reliable, which turns off retransmission
     /// in the transactions (§17).
     pub fn reliable(self) -> bool {
-        self == Transport::Tcp
+        self != Transport::Udp
     }
 
     /// The name used in Via.
@@ -49,15 +56,26 @@ impl Transport {
         match self {
             Transport::Udp => "UDP",
             Transport::Tcp => "TCP",
+            Transport::Tls => "TLS",
         }
     }
 
-    /// The transport a Via names, if it is one of ours.
-    pub fn from_via(name: &str) -> Option<Transport> {
+    /// The transport a Via or a `transport` parameter names, if it is one
+    /// of ours.
+    pub fn parse(name: &str) -> Option<Transport> {
         match name.to_ascii_uppercase().as_str() {
             "UDP" => Some(Transport::Udp),
             "TCP" => Some(Transport::Tcp),
+            "TLS" => Some(Transport::Tls),
             _ => None,
+        }
+    }
+
+    /// The default port: 5061 for TLS, else 5060 (§19.1.2).
+    pub fn default_port(self) -> u16 {
+        match self {
+            Transport::Tls => crate::TLS_PORT,
+            _ => crate::PORT,
         }
     }
 }
@@ -68,25 +86,39 @@ impl fmt::Display for Transport {
     }
 }
 
-/// The other end of a message: a transport and an address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The other end of a message: a transport and an address, and for TLS
+/// the name its certificate must carry (RFC 5922 §7.3); without one, the
+/// address.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Peer {
     pub transport: Transport,
     pub addr: SocketAddr,
+    pub server_name: Option<Arc<str>>,
 }
 
 impl Peer {
-    pub fn udp(addr: SocketAddr) -> Peer {
+    pub fn new(transport: Transport, addr: SocketAddr) -> Peer {
         Peer {
-            transport: Transport::Udp,
+            transport,
             addr,
+            server_name: None,
         }
     }
 
+    pub fn udp(addr: SocketAddr) -> Peer {
+        Peer::new(Transport::Udp, addr)
+    }
+
     pub fn tcp(addr: SocketAddr) -> Peer {
+        Peer::new(Transport::Tcp, addr)
+    }
+
+    /// A TLS peer whose certificate must name `server_name`.
+    pub fn tls(addr: SocketAddr, server_name: &str) -> Peer {
         Peer {
-            transport: Transport::Tcp,
+            transport: Transport::Tls,
             addr,
+            server_name: Some(server_name.into()),
         }
     }
 }
@@ -98,101 +130,165 @@ pub struct Incoming {
     pub peer: Peer,
 }
 
-/// The UDP socket and the TCP listener and connections of one address.
-/// Clones share them.
+/// What TLS listens on, and the configurations for both directions.
+#[derive(Debug, Clone)]
+pub struct TlsSettings {
+    pub bind: SocketAddr,
+    pub server: Arc<rustls::ServerConfig>,
+    pub client: Arc<rustls::ClientConfig>,
+}
+
+type Writer = Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
+type ConnectionKey = (Transport, SocketAddr);
+
+/// The sockets and connections of one endpoint. Clones share them.
 #[derive(Debug, Clone)]
 pub struct Transports {
     inner: Arc<Inner>,
 }
 
-#[derive(Debug)]
 struct Inner {
     udp: UdpSocket,
     local: SocketAddr,
-    connections: Mutex<HashMap<SocketAddr, Arc<tokio::sync::Mutex<OwnedWriteHalf>>>>,
+    tls: Option<(SocketAddr, TlsConnector)>,
+    connections: Mutex<HashMap<ConnectionKey, Writer>>,
     incoming: mpsc::Sender<Incoming>,
 }
 
+impl fmt::Debug for Inner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transports")
+            .field("local", &self.local)
+            .field("tls", &self.tls.as_ref().map(|(addr, _)| addr))
+            .field(
+                "connections",
+                &self.connections.lock().map(|c| c.len()).unwrap_or_default(),
+            )
+            .finish()
+    }
+}
+
 impl Transports {
-    /// Binds UDP and TCP on `addr` (with port 0, on the same free port) and
-    /// starts receiving. Returns the transports and the channel of what
-    /// they receive. Must be called inside a Tokio runtime.
-    pub async fn bind(addr: SocketAddr) -> io::Result<(Transports, mpsc::Receiver<Incoming>)> {
+    /// Binds UDP and TCP on `addr` (with port 0, on the same free port),
+    /// and TLS if given, and starts receiving. Returns the transports and
+    /// the channel of what they receive. Must be called inside a Tokio
+    /// runtime.
+    pub async fn bind(
+        addr: SocketAddr,
+        tls: Option<TlsSettings>,
+    ) -> io::Result<(Transports, mpsc::Receiver<Incoming>)> {
         let (udp, local, listener) = bind_pair(addr).await?;
+        let tls_listener = match &tls {
+            Some(t) => Some(TcpListener::bind(t.bind).await?),
+            None => None,
+        };
         let (tx, rx) = mpsc::channel(INCOMING_QUEUE);
         let transports = Transports {
             inner: Arc::new(Inner {
                 udp,
                 local,
+                tls: match (&tls, &tls_listener) {
+                    (Some(t), Some(l)) => Some((l.local_addr()?, TlsConnector::from(t.client.clone()))),
+                    _ => None,
+                },
                 connections: Mutex::default(),
                 incoming: tx,
             }),
         };
         tokio::spawn(transports.clone().receive_udp());
-        tokio::spawn(transports.clone().accept_tcp(listener));
+        tokio::spawn(transports.clone().accept(listener, None));
+        if let (Some(t), Some(l)) = (tls, tls_listener) {
+            tokio::spawn(transports.clone().accept(l, Some(TlsAcceptor::from(t.server))));
+        }
         Ok((transports, rx))
     }
 
-    /// The address bound for both transports.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.inner.local
+    /// The address a transport listens on; None for TLS when not bound.
+    pub fn local_addr(&self, transport: Transport) -> Option<SocketAddr> {
+        match transport {
+            Transport::Udp | Transport::Tcp => Some(self.inner.local),
+            Transport::Tls => self.inner.tls.as_ref().map(|(addr, _)| *addr),
+        }
     }
 
-    /// Sends a message, over the open connection to the peer for TCP or
-    /// after opening one.
+    /// Sends a message, over the open connection to the peer for TCP and
+    /// TLS or after opening one.
     ///
     /// RFC 3261 §18.1.1 moves requests near the path MTU from UDP to TCP;
     /// that choice belongs to the caller, which picks the peer.
-    pub async fn send(&self, message: &Message, peer: Peer) -> io::Result<()> {
+    pub async fn send(&self, message: &Message, peer: &Peer) -> io::Result<()> {
         let bytes = message.to_bytes();
-        match peer.transport {
-            Transport::Udp => {
-                self.inner.udp.send_to(&bytes, peer.addr).await?;
-            }
-            Transport::Tcp => {
-                let writer = match self.connection(peer.addr) {
-                    Some(w) => w,
-                    None => self.connect(peer.addr).await?,
-                };
-                let result = writer.lock().await.write_all(&bytes).await;
-                if result.is_err() {
-                    self.forget(peer.addr, &writer);
-                }
-                result?;
-            }
+        if peer.transport == Transport::Udp {
+            self.inner.udp.send_to(&bytes, peer.addr).await?;
+            return Ok(());
         }
-        Ok(())
+        let key = (peer.transport, peer.addr);
+        let writer = match self.connection(key) {
+            Some(w) => w,
+            None => self.connect(peer).await?,
+        };
+        let mut w = writer.lock().await;
+        let result = match w.write_all(&bytes).await {
+            Ok(()) => w.flush().await,
+            Err(e) => Err(e),
+        };
+        drop(w);
+        if result.is_err() {
+            self.forget(key, &writer);
+        }
+        result
     }
 
-    fn connection(&self, addr: SocketAddr) -> Option<Arc<tokio::sync::Mutex<OwnedWriteHalf>>> {
-        self.inner.connections.lock().expect("connections").get(&addr).cloned()
+    fn connection(&self, key: ConnectionKey) -> Option<Writer> {
+        self.inner.connections.lock().expect("connections").get(&key).cloned()
     }
 
-    fn forget(&self, addr: SocketAddr, writer: &Arc<tokio::sync::Mutex<OwnedWriteHalf>>) {
+    fn forget(&self, key: ConnectionKey, writer: &Writer) {
         let mut connections = self.inner.connections.lock().expect("connections");
-        if connections.get(&addr).is_some_and(|w| Arc::ptr_eq(w, writer)) {
-            connections.remove(&addr);
+        if connections.get(&key).is_some_and(|w| Arc::ptr_eq(w, writer)) {
+            connections.remove(&key);
         }
     }
 
-    async fn connect(&self, addr: SocketAddr) -> io::Result<Arc<tokio::sync::Mutex<OwnedWriteHalf>>> {
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    async fn connect(&self, peer: &Peer) -> io::Result<Writer> {
+        let open = async {
+            let stream = TcpStream::connect(peer.addr).await?;
+            let _ = stream.set_nodelay(true);
+            match peer.transport {
+                Transport::Tls => {
+                    let (_, connector) =
+                        self.inner.tls.as_ref().ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::Unsupported, "SIP over TLS is not configured")
+                        })?;
+                    let name = match &peer.server_name {
+                        Some(n) => ServerName::try_from(n.to_string())
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                        None => ServerName::IpAddress(peer.addr.ip().into()),
+                    };
+                    let tls = connector.connect(name, stream).await?;
+                    Ok(self.adopt(tls, (Transport::Tls, peer.addr)))
+                }
+                _ => Ok(self.adopt(stream, (Transport::Tcp, peer.addr))),
+            }
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, open)
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP connect"))??;
-        Ok(self.adopt(stream, addr))
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SIP connect"))?
     }
 
     /// Enters a connection in the table and starts reading it.
-    fn adopt(&self, stream: TcpStream, addr: SocketAddr) -> Arc<tokio::sync::Mutex<OwnedWriteHalf>> {
-        let _ = stream.set_nodelay(true);
-        let (reader, writer) = stream.into_split();
-        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+    fn adopt<S>(&self, stream: S, key: ConnectionKey) -> Writer
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let (reader, writer) = tokio::io::split(stream);
+        let writer: Writer = Arc::new(tokio::sync::Mutex::new(Box::new(writer)));
         self.inner
             .connections
             .lock()
             .expect("connections")
-            .insert(addr, writer.clone());
-        tokio::spawn(self.clone().read_tcp(reader, addr, writer.clone()));
+            .insert(key, writer.clone());
+        tokio::spawn(self.clone().read_stream(reader, key, writer.clone()));
         writer
     }
 
@@ -222,14 +318,34 @@ impl Transports {
         }
     }
 
-    async fn accept_tcp(self, listener: TcpListener) {
+    /// Accepts TCP connections, or with an acceptor TLS ones.
+    async fn accept(self, listener: TcpListener, tls: Option<TlsAcceptor>) {
         loop {
             match listener.accept().await {
                 Ok((stream, from)) => {
-                    self.adopt(stream, from);
+                    let _ = stream.set_nodelay(true);
+                    match &tls {
+                        None => {
+                            self.adopt(stream, (Transport::Tcp, from));
+                        }
+                        // The handshake runs apart, so a slow client holds
+                        // up no other.
+                        Some(acceptor) => {
+                            let (this, acceptor) = (self.clone(), acceptor.clone());
+                            tokio::spawn(async move {
+                                match tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(stream)).await {
+                                    Ok(Ok(tls)) => {
+                                        this.adopt(tls, (Transport::Tls, from));
+                                    }
+                                    Ok(Err(e)) => tracing::debug!(%from, error = %e, "SIP TLS handshake"),
+                                    Err(_) => tracing::debug!(%from, "SIP TLS handshake timed out"),
+                                }
+                            });
+                        }
+                    }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "SIP TCP accept");
+                    tracing::warn!(error = %e, "SIP accept");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -239,12 +355,11 @@ impl Transports {
         }
     }
 
-    async fn read_tcp(
-        self,
-        mut reader: tokio::net::tcp::OwnedReadHalf,
-        from: SocketAddr,
-        writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
-    ) {
+    async fn read_stream<R>(self, mut reader: R, key: ConnectionKey, writer: Writer)
+    where
+        R: AsyncRead + Unpin,
+    {
+        let (transport, from) = key;
         let mut buf = Vec::with_capacity(8192);
         'read: loop {
             match reader.read_buf(&mut buf).await {
@@ -258,20 +373,20 @@ impl Transports {
                 match Message::parse_stream(&buf) {
                     Ok(Some((message, used))) => {
                         buf.drain(..used);
-                        if !self.deliver(message, Peer::tcp(from)).await {
+                        if !self.deliver(message, Peer::new(transport, from)).await {
                             break 'read;
                         }
                     }
                     Ok(None) => break,
                     // A stream that does not parse cannot be resynchronised.
                     Err(e) => {
-                        tracing::debug!(%from, error = %e, "SIP TCP connection closed");
+                        tracing::debug!(%from, error = %e, "SIP connection closed");
                         break 'read;
                     }
                 }
             }
         }
-        self.forget(from, &writer);
+        self.forget(key, &writer);
     }
 
     /// Stamps a request's Via and passes the message on. False once nobody

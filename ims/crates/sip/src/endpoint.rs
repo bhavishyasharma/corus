@@ -18,7 +18,7 @@ use tokio::time::sleep_until;
 
 use crate::message::{Message, Method, Request, Response};
 use crate::transaction::{ClientOutput, ClientTransaction, ServerOutput, ServerTransaction, State, Timers};
-use crate::transport::{Incoming, Peer, Transports, response_addr};
+use crate::transport::{Incoming, Peer, TlsSettings, Transport, Transports, response_addr};
 use crate::typed::{BRANCH_COOKIE, Via};
 
 /// How many unread inbound items the TU channel holds.
@@ -28,8 +28,12 @@ const INBOUND_QUEUE: usize = 1024;
 pub struct Config {
     /// The address to listen on, for UDP and TCP.
     pub bind: SocketAddr,
-    /// The sent-by put in Via (`host[:port]`); the bound address when None.
-    pub sent_by: Option<String>,
+    /// TLS, on its own address.
+    pub tls: Option<TlsSettings>,
+    /// The host put in Via sent-by (a name, or an address; IPv6 in
+    /// brackets), with the port of the transport; the bound address when
+    /// None.
+    pub host: Option<String>,
     pub timers: Timers,
 }
 
@@ -37,7 +41,8 @@ impl Config {
     pub fn new(bind: SocketAddr) -> Config {
         Config {
             bind,
-            sent_by: None,
+            tls: None,
+            host: None,
             timers: Timers::default(),
         }
     }
@@ -79,7 +84,7 @@ pub struct Endpoint {
 struct Inner {
     transports: Transports,
     timers: Timers,
-    sent_by: String,
+    host: Option<String>,
     clients: Mutex<HashMap<ClientKey, mpsc::UnboundedSender<Response>>>,
     servers: Mutex<HashMap<ServerKey, mpsc::UnboundedSender<Request>>>,
     inbound: mpsc::Sender<Inbound>,
@@ -89,14 +94,13 @@ impl Endpoint {
     /// Binds the transports and starts the endpoint. Returns it and the
     /// channel of what it passes to the TU.
     pub async fn bind(config: Config) -> io::Result<(Endpoint, mpsc::Receiver<Inbound>)> {
-        let (transports, incoming) = Transports::bind(config.bind).await?;
-        let sent_by = config.sent_by.unwrap_or_else(|| transports.local_addr().to_string());
+        let (transports, incoming) = Transports::bind(config.bind, config.tls).await?;
         let (tx, rx) = mpsc::channel(INBOUND_QUEUE);
         let endpoint = Endpoint {
             inner: Arc::new(Inner {
                 transports,
                 timers: config.timers,
-                sent_by,
+                host: config.host,
                 clients: Mutex::default(),
                 servers: Mutex::default(),
                 inbound: tx,
@@ -106,8 +110,20 @@ impl Endpoint {
         Ok((endpoint, rx))
     }
 
-    pub fn local_addr(&self) -> SocketAddr {
-        self.inner.transports.local_addr()
+    /// The address a transport listens on; None for TLS when not bound.
+    pub fn local_addr(&self, transport: Transport) -> Option<SocketAddr> {
+        self.inner.transports.local_addr(transport)
+    }
+
+    /// The Via sent-by for a transport.
+    fn sent_by(&self, transport: Transport) -> String {
+        let local = self
+            .local_addr(transport)
+            .unwrap_or(self.inner.transports.local_addr(Transport::Udp).expect("UDP"));
+        match &self.inner.host {
+            Some(host) => format!("{host}:{}", local.port()),
+            None => local.to_string(),
+        }
     }
 
     /// Sends a request in a new client transaction. The endpoint adds the
@@ -117,12 +133,10 @@ impl Endpoint {
     pub fn send_request(&self, mut request: Request, peer: Peer) -> ClientHandle {
         debug_assert_ne!(request.method, Method::Ack);
         let branch = new_branch();
+        let sent_by = self.sent_by(peer.transport);
         request.headers.push_front(
             "Via",
-            format!(
-                "SIP/2.0/{} {};branch={branch};rport",
-                peer.transport, self.inner.sent_by
-            ),
+            format!("SIP/2.0/{} {sent_by};branch={branch};rport", peer.transport),
         );
         let key = ClientKey {
             branch,
@@ -142,16 +156,16 @@ impl Endpoint {
     /// Sends a message outside any transaction: an ACK for a 2xx, or a
     /// response or request a proxy forwards statelessly. The caller writes
     /// the Via.
-    pub async fn send(&self, message: &Message, peer: Peer) -> io::Result<()> {
+    pub async fn send(&self, message: &Message, peer: &Peer) -> io::Result<()> {
         self.inner.transports.send(message, peer).await
     }
 
     /// A new Via for a request sent with [`send`](Self::send) over this
     /// transport: the endpoint's sent-by, a new branch and `rport`.
-    pub fn via(&self, transport: crate::transport::Transport) -> String {
+    pub fn via(&self, transport: Transport) -> String {
         format!(
             "SIP/2.0/{transport} {};branch={};rport",
-            self.inner.sent_by,
+            self.sent_by(transport),
             new_branch()
         )
     }
@@ -186,7 +200,7 @@ impl Endpoint {
             // Answer what can be answered (§8.2); the rest is dropped.
             if request.cseq().is_ok() && request.method != Method::Ack {
                 let response = Message::Response(request.response(400, "Bad Request"));
-                let _ = self.respond_stateless(&response, &request, peer).await;
+                let _ = self.respond_stateless(&response, &request, &peer).await;
             }
             return true;
         }
@@ -209,7 +223,10 @@ impl Endpoint {
             .lock()
             .expect("servers")
             .insert(key.clone(), request_tx);
-        tokio::spawn(self.clone().run_server(request.clone(), peer, key, request_rx, tu_rx));
+        tokio::spawn(
+            self.clone()
+                .run_server(request.clone(), peer.clone(), key, request_rx, tu_rx),
+        );
         let handle = ServerHandle {
             request,
             peer,
@@ -219,9 +236,9 @@ impl Endpoint {
     }
 
     /// Sends a response where §18.2.2 says, without a transaction.
-    async fn respond_stateless(&self, response: &Message, request: &Request, peer: Peer) -> io::Result<()> {
+    async fn respond_stateless(&self, response: &Message, request: &Request, peer: &Peer) -> io::Result<()> {
         let target = response_peer(request, peer).ok_or(io::ErrorKind::AddrNotAvailable)?;
-        self.inner.transports.send(response, target).await
+        self.inner.transports.send(response, &target).await
     }
 
     async fn run_client(
@@ -238,7 +255,7 @@ impl Endpoint {
             for output in std::mem::take(&mut out) {
                 match output {
                     ClientOutput::Send(r) => {
-                        if let Err(e) = self.inner.transports.send(&Message::Request(r), peer).await {
+                        if let Err(e) = self.inner.transports.send(&Message::Request(r), &peer).await {
                             tracing::debug!(to = %peer.addr, error = %e, "SIP request not sent");
                             if !tx.on_transport_error().is_empty() {
                                 let _ = events.send(ClientEvent::TransportError);
@@ -288,14 +305,14 @@ impl Endpoint {
             for output in std::mem::take(&mut out) {
                 match output {
                     ServerOutput::Send(r) => {
-                        let sent = self.respond_stateless(&Message::Response(r), &request, peer).await;
+                        let sent = self.respond_stateless(&Message::Response(r), &request, &peer).await;
                         if let Err(e) = sent {
                             tracing::debug!(to = %peer.addr, error = %e, "SIP response not sent");
                             tx.on_transport_error();
                         }
                     }
                     ServerOutput::Ack(ack) => {
-                        let _ = self.inner.inbound.send(Inbound::Ack(ack, peer)).await;
+                        let _ = self.inner.inbound.send(Inbound::Ack(ack, peer.clone())).await;
                     }
                     ServerOutput::Timeout => {
                         tracing::debug!(to = %peer.addr, "SIP final response never acknowledged");
@@ -369,8 +386,8 @@ impl ServerHandle {
         &self.request
     }
 
-    pub fn peer(&self) -> Peer {
-        self.peer
+    pub fn peer(&self) -> &Peer {
+        &self.peer
     }
 
     /// Sends a response. Dropping the handle before a final response
@@ -382,9 +399,9 @@ impl ServerHandle {
 
 /// Where a response to `request` goes (§18.2.2): back over the connection
 /// for TCP; for UDP the address from the stamped Via.
-fn response_peer(request: &Request, peer: Peer) -> Option<Peer> {
+fn response_peer(request: &Request, peer: &Peer) -> Option<Peer> {
     if peer.transport.reliable() {
-        return Some(peer);
+        return Some(peer.clone());
     }
     let via = request.vias().ok()?.into_iter().next()?;
     Some(Peer::udp(response_addr(&via)?))

@@ -1,15 +1,62 @@
-//! Two endpoints on loopback: transactions over UDP and TCP.
+//! Two endpoints on loopback: transactions over UDP, TCP and TLS.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use corus_sip::transport::TlsSettings;
 use corus_sip::{ClientEvent, Config, Endpoint, Inbound, Message, Method, Peer, Request, Transport};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+/// A CA, and from it one certificate for 127.0.0.1 and `sip.example.com`
+/// that every test endpoint serves.
+fn tls() -> TlsSettings {
+    static TLS: OnceLock<(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>)> = OnceLock::new();
+    let (server, client) = TLS.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
+        let mut params = CertificateParams::new(vec!["sip.example.com".to_owned()]).unwrap();
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &ca).unwrap();
+
+        let chain = vec![cert.der().clone()];
+        let key = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(ca.pem().as_bytes()).unwrap())
+            .unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (Arc::new(server), Arc::new(client))
+    });
+    TlsSettings {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        server: server.clone(),
+        client: client.clone(),
+    }
+}
+
 async fn endpoint() -> (Endpoint, mpsc::Receiver<Inbound>) {
-    Endpoint::bind(Config::new("127.0.0.1:0".parse().unwrap()))
-        .await
-        .unwrap()
+    let mut config = Config::new("127.0.0.1:0".parse().unwrap());
+    config.tls = Some(tls());
+    Endpoint::bind(config).await.unwrap()
 }
 
 fn request(method: &str, to: &Endpoint) -> Request {
@@ -21,7 +68,7 @@ fn request(method: &str, to: &Endpoint) -> Request {
          Call-ID: {method}-call@example.com\r\n\
          CSeq: 1 {method}\r\n\
          Content-Length: 0\r\n\r\n",
-        to.local_addr()
+        to.local_addr(Transport::Udp).unwrap()
     );
     match Message::parse_datagram(text.as_bytes()).unwrap() {
         Message::Request(r) => r,
@@ -30,9 +77,10 @@ fn request(method: &str, to: &Endpoint) -> Request {
 }
 
 fn peer(transport: Transport, to: &Endpoint) -> Peer {
-    Peer {
-        transport,
-        addr: to.local_addr(),
+    let addr = to.local_addr(transport).unwrap();
+    match transport {
+        Transport::Tls => Peer::tls(addr, "sip.example.com"),
+        _ => Peer::new(transport, addr),
     }
 }
 
@@ -68,8 +116,9 @@ async fn options(transport: Transport) {
     assert_eq!(response.status, 200);
     assert_eq!(response.to().unwrap().tag(), Some("b1"));
     // The transaction ends after its final response (Timer K is zero on
-    // TCP; on UDP the handle stays open until it fires, so stop there).
-    if transport == Transport::Tcp {
+    // TCP and TLS; on UDP the handle stays open until it fires, so stop
+    // there).
+    if transport.reliable() {
         assert!(timeout(Duration::from_secs(5), call.next()).await.unwrap().is_none());
     }
 }
@@ -82,6 +131,20 @@ async fn options_over_udp() {
 #[tokio::test]
 async fn options_over_tcp() {
     options(Transport::Tcp).await;
+}
+
+#[tokio::test]
+async fn options_over_tls() {
+    options(Transport::Tls).await;
+}
+
+#[tokio::test]
+async fn tls_to_a_name_the_certificate_lacks_fails() {
+    let (alice, _alice_in) = endpoint().await;
+    let (bob, _bob_in) = endpoint().await;
+    let wrong = Peer::tls(bob.local_addr(Transport::Tls).unwrap(), "other.example.com");
+    let mut call = alice.send_request(request("OPTIONS", &bob), wrong);
+    assert_eq!(event(&mut call).await, ClientEvent::TransportError);
 }
 
 #[tokio::test]
@@ -123,7 +186,7 @@ async fn invite_gets_trying_ringing_ok_and_the_ack_reaches_the_callee() {
     ack.headers.set("To", ok.headers.get("To").unwrap());
     ack.headers.push_front("Via", alice.via(Transport::Udp));
     alice
-        .send(&Message::Request(ack), peer(Transport::Udp, &bob))
+        .send(&Message::Request(ack), &peer(Transport::Udp, &bob))
         .await
         .unwrap();
 
