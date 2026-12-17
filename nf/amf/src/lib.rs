@@ -17,6 +17,7 @@ mod comm;
 pub mod config;
 mod events;
 mod gnb;
+mod location;
 pub mod managed;
 mod mt;
 pub mod ngap;
@@ -57,6 +58,11 @@ pub const SERVICES: &[Service] = &[
         name: "namf-mt",
         api_version_in_uri: "v1",
         api_full_version: "1.4.1",
+    },
+    Service {
+        name: "namf-loc",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.2",
     },
 ];
 use ue::UeEvent;
@@ -140,6 +146,9 @@ pub struct Amf {
     gnbs: Mutex<HashMap<String, Gnb>>,
     /// Overloaded (TS 23.501 §5.19.5): the gNBs were told OVERLOAD START.
     overloaded: AtomicBool,
+    /// The LMF serving each deferred location request, by its LDR
+    /// reference, for CancelLocation (TS 29.518 §5.5.2.4).
+    pub(crate) deferred_locations: Mutex<HashMap<String, String>>,
     /// UE tasks by the 5G-TMSI of their 5G-GUTI, to find a UE that comes
     /// back from CM-IDLE.
     tmsis: Mutex<HashMap<u32, mpsc::Sender<UeEvent>>>,
@@ -253,6 +262,7 @@ impl Amf {
             events: events::Events::new(ladns),
             gnbs: Mutex::default(),
             overloaded: AtomicBool::new(false),
+            deferred_locations: Mutex::default(),
             udsf_root: udsf::UdsfRoot::default(),
             restoring: tokio::sync::Mutex::new(()),
             workers: std::sync::OnceLock::new(),
@@ -646,6 +656,21 @@ impl Amf {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, "NSSAAF discovery failed");
+                None
+            }
+        }
+    }
+
+    /// An LMF's apiRoot (Nlmf_Location, TS 29.572): configured, or
+    /// discovered.
+    pub(crate) async fn lmf_api_root(&self) -> Option<String> {
+        if let Some(root) = &self.config.lmf.api_root {
+            return Some(root.trim_end_matches('/').to_string());
+        }
+        match self.nrf.as_ref()?.discover_api_root("LMF", "AMF", "nlmf-loc").await {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!(error = %e, "LMF discovery failed");
                 None
             }
         }
@@ -1061,6 +1086,7 @@ where
         comm::router(amf.clone())
             .merge(events::router(amf.clone()))
             .merge(mt::router(amf.clone()))
+            .merge(location::router(amf.clone()))
             .merge(callback::router(amf)),
         shutdown,
     )

@@ -480,10 +480,28 @@ log, so the gNB waits for an answer that never comes.
     allowed area; 409 for a higher priority request under way;
     EnableGroupReachability (MBS); VoPS per tracking area or for
     non-3GPP access.
-  - [ ] **F7b** Namf_Location: ProvideLocationInfo (the last known or,
-    with paging or a direct LOCATION REPORT, the current location),
-    ProvidePositioningInfo through an LMF (Nlmf_Location
-    DetermineLocation, TS 29.572) and CancelLocation.
+  - [x] **F7b** Namf_Location. ProvideLocationInfo gives the last known
+    location (with its age and timestamp), the RAT type and the
+    configured time zone. With `reqCurrentLoc`, a UE in CM-IDLE is paged
+    and located from the INITIAL UE MESSAGE of its answer; a connected
+    UE's gNB is asked for a direct LOCATION REPORT. If neither comes, the
+    answer is the last known location with `currentLoc` false.
+    ProvidePositioningInfo pages a UE in CM-IDLE, then asks an LMF
+    (`lmf.api-root`, or discovered) to determine the location
+    (Nlmf_Location DetermineLocation, TS 29.572), with the UE's
+    identities and serving cell, and answers with the LMF's estimate. If
+    paging gets no answer: 504 `UE_NOT_REACHABLE`, or for
+    `CURRENT_OR_LAST_KNOWN_LOCATION` the last known cell. Without an LMF,
+    or if it fails: 500 `POSITIONING_FAILED`. A deferred request
+    (periodic, area or motion event) goes to the LMF, which is
+    remembered by LDR reference for CancelLocation. The AMF advertises
+    `namf-loc`. Not done: corus has no LMF or GMLC yet (tests use a
+    stand-in LMF); deferred location for UE availability (`UE_AVAILABLE`,
+    refused with 403) and Namf_Location EventNotify (to the GMLC on
+    handover or deregistration during deferred location); LCS privacy
+    checks against the UE's LCS subscription; LMF selection by QoS or
+    serving cell; the LDR references do not survive a restart or move
+    with the UE.
   - [ ] **F7c** LPP over N1 (DL/UL NAS TRANSPORT payload container type
     LPP, N1MessageNotify to the LMF) and NRPPa over N2 (UE-associated
     and non-UE-associated NRPPa transport, TS 38.413 §8.13), for

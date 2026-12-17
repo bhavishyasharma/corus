@@ -2366,3 +2366,95 @@ pub async fn reach_ue(core: &Core, body: serde_json::Value) -> http::StatusCode 
         .unwrap();
     status
 }
+
+/// A SERVICE REQUEST answering paging (mobile terminated services) from
+/// the UE whose REGISTRATION ACCEPT was `accept`, its full message
+/// ciphered in the NAS message container.
+pub fn paged_service_request(ue: &mut Ue, accept: &GmmMessage) -> Vec<u8> {
+    let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!("no 5G-GUTI")
+    };
+    let s_tmsi = corus_nas::types::STmsi {
+        amf_set_id: guti.amf_set_id,
+        amf_pointer: guti.amf_pointer,
+        tmsi: guti.tmsi,
+    };
+    let body = GmmBody::ServiceRequest {
+        ngksi: Ngksi { mapped: false, ksi: 0 },
+        service_type: 2,
+        s_tmsi: MobileIdentity::STmsi(s_tmsi),
+    };
+    let mut container = GmmMessage::new(body.clone()).encode().unwrap();
+    let keys = ue.keys.as_ref().unwrap();
+    keys.ciphering
+        .apply(&keys.k_nas_enc, ue.ul_count, 1, Direction::Uplink, &mut container)
+        .unwrap();
+    let mut outer = GmmMessage::new(body);
+    outer.ies.set(iei::NAS_MESSAGE_CONTAINER, container).unwrap();
+    ue.protect(header_type::INTEGRITY_PROTECTED, &outer)
+}
+
+/// Registered, then released by the gNB: in CM-IDLE. Its REGISTRATION
+/// ACCEPT.
+pub async fn register_then_idle(gnb: &mut Gnb, ue: &mut Ue) -> GmmMessage {
+    let (amf_id, accept) = register(gnb, ue).await;
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    accept
+}
+
+/// The gNB is asked to page.
+pub async fn expect_paging(gnb: &mut Gnb) {
+    match gnb.recv().await {
+        NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_Paging(_),
+            ..
+        }) => {}
+        other => panic!("expected PAGING, got {other:?}"),
+    }
+}
+
+/// The paged UE comes back (on RAN UE NGAP ID `RAN_ID + 1`): its SERVICE
+/// REQUEST, SERVICE ACCEPT in INITIAL CONTEXT SETUP, and the gNB's
+/// response. The new AMF UE NGAP ID.
+pub async fn answer_paging(gnb: &mut Gnb, ue: &mut Ue, accept: &GmmMessage) -> u64 {
+    let nas = paged_service_request(ue, accept);
+    gnb.initial_ue_message(RAN_ID + 1, nas).await;
+    let setup = gnb.downlink().await;
+    assert!(setup.kgnb.is_some(), "an initial context setup");
+    assert_eq!(ue.read(&setup.nas).body, GmmBody::ServiceAccept);
+    gnb.initial_context_setup_response(setup.amf_ue_ngap_id, RAN_ID + 1)
+        .await;
+    setup.amf_ue_ngap_id
+}
+
+/// A request to the AMF's SBI: its status and JSON body.
+pub async fn ask_amf(
+    core: &Core,
+    method: http::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (http::StatusCode, serde_json::Value) {
+    ask_at(core.amf.sbi_api_root(), method, path, body).await
+}
+
+/// A request to an SBI at `root`: its status and JSON body.
+pub async fn ask_at(
+    root: String,
+    method: http::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (http::StatusCode, serde_json::Value) {
+    let (status, _, body) = corus_sbi::client::SbiClient::new()
+        .unwrap()
+        .send_raw(
+            method,
+            &format!("{root}{path}"),
+            body.map(|b| ("application/json", serde_json::to_vec(&b).unwrap())),
+            &[],
+        )
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+}

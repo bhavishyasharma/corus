@@ -31,9 +31,13 @@ pub struct Reach {
     pub reply: oneshot::Sender<Whereabouts>,
 }
 
-/// Where the UE is, and whether it is connected.
+/// Where the UE is, whether it is connected, and who it is.
 #[derive(Debug, Clone)]
 pub struct Whereabouts {
+    pub supi: Option<String>,
+    pub pei: Option<String>,
+    /// Its MSISDN (`msisdn-…`), from its subscription.
+    pub gpsi: Option<String>,
     /// Its last known location, and when it was learnt.
     pub location: Option<Location>,
     pub located_at: Option<DateTime<Utc>>,
@@ -57,6 +61,9 @@ pub(crate) fn paging_time(t3513: u64) -> Duration {
 impl Ue {
     pub(super) fn whereabouts(&self) -> Whereabouts {
         Whereabouts {
+            supi: self.supi.clone(),
+            pei: self.pei.clone(),
+            gpsi: self.subscription.as_ref().and_then(|s| s.msisdn.clone()),
             location: self.tai.clone(),
             located_at: self.located_at,
             idle_since: self.idle_since,
