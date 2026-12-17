@@ -298,7 +298,6 @@ async fn main() -> anyhow::Result<()> {
         rqi: ppi.is_some(),
         ppi,
         packet_rate,
-        qos_monitoring,
         n6_tunnel,
         ..Default::default()
     };
@@ -309,6 +308,9 @@ async fn main() -> anyhow::Result<()> {
     };
     let established = session::establish(&n4, 1, ue, dnn, rules).await?;
     let seid = established.upf_seid;
+    // The default flow's monitoring: no PCC rule binds to it, so SRR 1
+    // comes in a modification, as a policy update would bring it.
+    session::update_qos_monitoring(&n4, seid, &[], &qos_monitoring).await?;
     let gnb = match gnb.parse()? {
         std::net::IpAddr::V4(a) => session::Tunnel::v4(a, gnb_teid),
         std::net::IpAddr::V6(a) => session::Tunnel::v6(a, gnb_teid),
