@@ -16,6 +16,8 @@
 //! (HANDOVER NOTIFY), the SMFs switch the downlink (COMPLETED) and the
 //! source's UE context is released. A failure, a cancel by the source or
 //! the timers end the handover with the UE where it was (CANCELLED).
+//!
+//! A target that another AMF serves: [`super::relocation`].
 
 use std::time::Duration;
 
@@ -165,9 +167,8 @@ impl Ue {
         tracing::info!(amf_ue_ngap_id = source_id, supi = ?self.supi, "handover required");
         let target = required.target.as_deref().and_then(|t| self.amf.gnb_by_id(t));
         let Some(target) = target else {
-            tracing::warn!(amf_ue_ngap_id = source_id, "handover target not connected to this AMF");
-            let pdu = ngap::handover_preparation_failure(source_id, source_ran, cause::unknown_target_id());
-            return self.send_ngap(&pdu).await;
+            // Another AMF's gNB, if any (ADR 0020 §3).
+            return self.handover_to_another_amf(required).await;
         };
 
         // The sessions' setup information for the target.
@@ -396,7 +397,7 @@ impl Ue {
 
     /// UpdateSMContext with N2 SM information: the SMF's answer and the N2
     /// SM information in it, if it accepted.
-    async fn session_n2(
+    pub(super) async fn session_n2(
         &mut self,
         psi: u8,
         mut data: Value,
@@ -433,11 +434,11 @@ impl Ue {
         }
     }
 
-    async fn session_state(&mut self, psi: u8, data: Value) {
+    pub(super) async fn session_state(&mut self, psi: u8, data: Value) {
         self.smf_update(psi, data, vec![]).await;
     }
 
-    async fn set_up_state(&mut self, psi: u8, state: &str) {
+    pub(super) async fn set_up_state(&mut self, psi: u8, state: &str) {
         self.smf_update(psi, json!({ "upCnxState": state }), vec![]).await;
     }
 
@@ -469,7 +470,7 @@ impl Ue {
 
 /// Send a UE-associated NGAP message on an association other than the
 /// UE's current one.
-async fn send_to(gnb: &mpsc::Sender<N2Out>, pdu: &corus_ngap::NGAP_PDU) -> Step<()> {
+pub(super) async fn send_to(gnb: &mpsc::Sender<N2Out>, pdu: &corus_ngap::NGAP_PDU) -> Step<()> {
     let octets = corus_ngap::encode(pdu).map_err(|e| {
         tracing::error!(error = %e, "encoding NGAP failed");
         Abort::Gone

@@ -63,6 +63,19 @@ pub fn cause_indices(cause: &Cause) -> Option<(u8, u8)> {
     })
 }
 
+/// A Cause from its TS 29.571 `NgApCause` group and value
+/// ([`cause_indices`]).
+pub fn cause_from_indices(group: u8, value: u8) -> Option<Cause> {
+    Some(match group {
+        0 => Cause::RadioNetwork(CauseRadioNetwork(value)),
+        1 => Cause::Transport(CauseTransport(value)),
+        2 => Cause::Nas(CauseNas(value)),
+        3 => Cause::Protocol(CauseProtocol(value)),
+        4 => Cause::Misc(CauseMisc(value)),
+        _ => return None,
+    })
+}
+
 /// The first IE of a protocol IE container whose value is a given variant.
 ///
 /// ```

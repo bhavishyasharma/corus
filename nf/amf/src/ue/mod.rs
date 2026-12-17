@@ -15,6 +15,7 @@ mod handover;
 mod idle;
 mod ladn;
 mod policy;
+pub(crate) mod relocation;
 pub mod restrictions;
 mod sdm;
 pub mod security;
@@ -133,6 +134,11 @@ pub enum UeEvent {
         transferred: bool,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
+    /// N2InfoNotify `HANDOVER_COMPLETED` from the target AMF of a handover
+    /// to another AMF's gNB (TS 29.518 §5.2.2.3.6).
+    HandedOver,
+    /// CancelRelocateUEContext from the source AMF (§5.2.2.2.4).
+    RelocationCancelled,
     /// UE RADIO CAPABILITY INFO INDICATION: the UE's radio capability.
     RadioCapability(ngap::RadioCapability),
     /// NAS NON DELIVERY INDICATION: a NAS PDU the gNB could not deliver,
@@ -1283,6 +1289,9 @@ impl Ue {
                     // Only in CM-IDLE: the reply dropped refuses.
                     | UeEvent::ContextTransfer { .. }
                     | UeEvent::TransferStatus { .. }
+                    // Only during a handover to or from another AMF.
+                    | UeEvent::HandedOver
+                    | UeEvent::RelocationCancelled
                     // Noted by `recv`, acted on once registered.
                     | UeEvent::Deregister(_)
                     | UeEvent::SubscriptionChanged,
@@ -1696,6 +1705,9 @@ impl Ue {
                     // Only in CM-IDLE: the reply dropped refuses.
                     | UeEvent::ContextTransfer { .. }
                     | UeEvent::TransferStatus { .. }
+                    // Only during a handover to or from another AMF.
+                    | UeEvent::HandedOver
+                    | UeEvent::RelocationCancelled
                     // Acted on at the top of the loop.
                     | UeEvent::Deregister(_)
                     | UeEvent::SubscriptionChanged,

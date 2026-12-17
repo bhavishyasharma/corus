@@ -1247,9 +1247,43 @@ pub fn target_id(t: &TargetRANNodeID) -> Option<serde_json::Value> {
     }))
 }
 
+/// The [`ran_node_key`] of the gNB an `NgRanTargetId`'s `ranNodeId`
+/// (TS 29.518, TS 29.571 `GlobalRanNodeId`) names.
+pub fn ran_node_key_from_json(id: &serde_json::Value) -> Option<Vec<u8>> {
+    let plmn = PlmnId::new(id["plmnId"]["mcc"].as_str()?, id["plmnId"]["mnc"].as_str()?);
+    let len = usize::try_from(id["gNbId"]["bitLength"].as_u64()?).ok()?;
+    let value = u64::from_str_radix(id["gNbId"]["gNBValue"].as_str()?, 16).ok()?;
+    let gnb = GlobalRANNodeID::GlobalGNB_ID(GlobalGNB_ID {
+        plmn_identity: plmn_identity(&plmn),
+        gnb_id: GNB_ID::GNB_ID(GNB_ID_gNB_ID(bits(value, len))),
+        ie_extensions: None,
+    });
+    ran_node_key(&gnb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_ran_node_id_round_trips_through_json() {
+        let gnb = GlobalRANNodeID::GlobalGNB_ID(GlobalGNB_ID {
+            plmn_identity: plmn_identity(&PlmnId::new("001", "01")),
+            gnb_id: GNB_ID::GNB_ID(GNB_ID_gNB_ID(bits(0x10, 22))),
+            ie_extensions: None,
+        });
+        let target = TargetRANNodeID {
+            global_ran_node_id: gnb.clone(),
+            selected_tai: TAI {
+                plmn_identity: plmn_identity(&PlmnId::new("001", "01")),
+                tac: TAC(vec![0, 0, 1]),
+                ie_extensions: None,
+            },
+            ie_extensions: None,
+        };
+        let json = target_id(&target).unwrap();
+        assert_eq!(ran_node_key_from_json(&json["ranNodeId"]), ran_node_key(&gnb));
+    }
 
     #[test]
     fn paging_carries_the_radio_capability_for_paging() {

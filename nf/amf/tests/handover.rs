@@ -168,9 +168,14 @@ async fn connected_with_session_on(core: Core) -> Setup {
 /// [`connected_with_session_on`], the UE asking for session 1 with
 /// `request`.
 async fn connected_with_request(core: Core, request: GmmMessage) -> Setup {
+    let target = core.connect_gnb("gnb-2", TARGET_GNB).await;
+    connected_with_target(core, request, target).await
+}
+
+/// [`connected_with_request`], with `target` as the target gNB.
+async fn connected_with_target(core: Core, request: GmmMessage, mut target: Gnb) -> Setup {
     let mut source = core.connect_gnb("gnb-1", SOURCE_GNB).await;
     assert!(is_ng_setup_response(&source.ng_setup("001", "01").await));
-    let mut target = core.connect_gnb("gnb-2", TARGET_GNB).await;
     assert!(is_ng_setup_response(&target.ng_setup("001", "01").await));
     let mut ue = Ue::new(0);
     let (amf_id, accept) = register(&mut source, &mut ue).await;
@@ -1337,4 +1342,139 @@ async fn nas_not_delivered_for_a_handover_is_sent_again() {
     assert_eq!(message.ies.get(iei::CAUSE), Some(&[90u8][..]));
     // Only that one: the next is the deregistration's accept.
     deregister_through(&mut target, &mut ue, amf_id, TARGET_RAN_ID, guti).await;
+}
+
+// ---- N2 handover to another AMF's gNB (ADR 0020 §3) --------------------
+
+/// The AMF Set ID of the target AMF.
+const TARGET_SET: u16 = 2;
+
+/// A UE registered on gNB 1 with PDU session 1 set up, and gNB 2 served by
+/// an AMF of another set.
+async fn connected_with_target_amf() -> (Setup, Worker) {
+    let mut core = Core::start_with_smf().await;
+    let b = core.another_amf(|c| c.guami.set_id = TARGET_SET).await;
+    let target = b.connect_gnb("gnb-2", TARGET_GNB).await;
+    (connected_with_target(core, establishment_request(1), target).await, b)
+}
+
+/// N2 handover to a gNB of another AMF (TS 23.502 §4.9.1.3.3): the source
+/// AMF hands the UE to it (CreateUEContext), which prepares the target
+/// with the SMF; the source gNB gets the command, the target AMF tells the
+/// source AMF the UE arrived, the source's context is released, and the
+/// target AMF serves the UE: the SMF and the UDM have it, and it gives the
+/// UE a 5G-GUTI of its own.
+#[tokio::test]
+async fn n2_handover_to_another_amf() {
+    let (
+        Setup {
+            core,
+            mut source,
+            mut target,
+            mut ue,
+            amf_id,
+            ..
+        },
+        b,
+    ) = connected_with_target_amf().await;
+    let upf = core.upf.as_ref().unwrap();
+
+    source.send(handover_required(amf_id, TARGET_GNB, false)).await;
+    let target_id = expect_handover_request(&mut target, &ue).await;
+    target.send(handover_request_acknowledge(target_id)).await;
+    let (relay, flows) = expect_handover_command(&mut source, amf_id)
+        .await
+        .expect("data forwarding");
+    assert_eq!(relay.0, UPF_N3);
+    assert_eq!(flows, vec![1]);
+
+    handover_notify(&mut target, target_id).await;
+    until("the downlink to the target", || downlink_teid(upf) == Some(TARGET_TEID)).await;
+    let release = source.expect_release().await;
+    assert_eq!(
+        release,
+        Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::SUCCESSFUL_HANDOVER))
+    );
+
+    // The target AMF's own 5G-GUTI.
+    let dl = target.downlink().await;
+    let command = ue.read(&dl.nas);
+    assert_eq!(command.body, GmmBody::ConfigurationUpdateCommand, "{command:?}");
+    let MobileIdentity::Guti(new) = MobileIdentity::decode(command.ies.get(iei::GUTI).unwrap()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(new.amf_set_id, TARGET_SET);
+    send_protected(
+        &target,
+        &mut ue,
+        target_id,
+        TARGET_RAN_ID,
+        GmmBody::ConfigurationUpdateComplete,
+    )
+    .await;
+
+    let id = b.amf.nf_instance_id.to_string();
+    let smf = core.smf.clone().unwrap();
+    until("the SMF has the target AMF", || smf.session_amfs() == [id.clone()]).await;
+    until("the source AMF dropped the UE", || core.amf.registered_count() == 0).await;
+    let registration = core
+        .store
+        .get(&corus_udr::store::Key::new(SUPI, "context-amf-3gpp-access"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(registration["amfInstanceId"], id);
+
+    // NAS goes through the target AMF.
+    deregister_through(&mut target, &mut ue, target_id, TARGET_RAN_ID, new).await;
+}
+
+/// The source cancels a handover to another AMF's gNB after the command:
+/// the target AMF cancels it with the SMF and releases the target's
+/// context, and the UE carries on with the source AMF.
+#[tokio::test]
+async fn n2_handover_to_another_amf_cancelled() {
+    let (
+        Setup {
+            core,
+            mut source,
+            mut target,
+            mut ue,
+            amf_id,
+            guti,
+        },
+        b,
+    ) = connected_with_target_amf().await;
+    let upf = core.upf.as_ref().unwrap();
+
+    source.send(handover_required(amf_id, TARGET_GNB, false)).await;
+    let target_id = expect_handover_request(&mut target, &ue).await;
+    target.send(handover_request_acknowledge(target_id)).await;
+    expect_handover_command(&mut source, amf_id).await;
+
+    use HandoverCancelProtocolIEs_EntryValue as V;
+    let ies = ies!(HandoverCancelProtocolIEs, HandoverCancelProtocolIEs_Entry, V;
+        (ID_AMF_UE_NGAP_ID, REJECT, Id_AMF_UE_NGAP_ID(AMF_UE_NGAP_ID(amf_id))),
+        (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(RAN_ID))),
+        (ID_CAUSE, IGNORE, Id_Cause(Cause::RadioNetwork(CauseRadioNetwork(CauseRadioNetwork::HANDOVER_CANCELLED)))),
+    );
+    source
+        .send(initiating(
+            ID_HANDOVER_CANCEL,
+            InitiatingMessageValue::Id_HandoverCancel(HandoverCancel { protocol_i_es: ies }),
+        ))
+        .await;
+    let NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+        value: SuccessfulOutcomeValue::Id_HandoverCancel(_),
+        ..
+    }) = source.recv().await
+    else {
+        panic!("expected a handover cancel acknowledge")
+    };
+    target.expect_release().await;
+    assert_eq!(downlink_teid(upf), Some(SOURCE_TEID));
+    until("the target AMF dropped the UE", || b.amf.registered_count() == 0).await;
+    assert_eq!(core.amf.registered_count(), 1);
+
+    deregister_through(&mut source, &mut ue, amf_id, RAN_ID, guti).await;
 }

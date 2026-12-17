@@ -12,11 +12,13 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, post};
+use axum::routing::{delete, post, put};
 use corus_nas::types::SNssai;
 use corus_sbi::multipart::Multipart;
 use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::{N1n2MessageTransferReqData, UeContextTransferReqData, UeRegStatusUpdateReqData};
+use corus_sbi_models::{
+    N1n2MessageTransferReqData, UeContextCreateData, UeContextTransferReqData, UeRegStatusUpdateReqData,
+};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
@@ -39,6 +41,14 @@ pub fn router(amf: Arc<Amf>) -> Router {
         .route(
             &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}/n1-n2-messages/subscriptions/{{subscriptionId}}"),
             delete(unsubscribe),
+        )
+        .route(
+            &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}"),
+            put(create_ue_context),
+        )
+        .route(
+            &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}/cancel-relocate"),
+            post(cancel_relocate),
         )
         .route(
             &format!("{BASE_PATH}/ue-contexts/{{ueContextId}}/transfer"),
@@ -93,6 +103,45 @@ async fn ue_by_context_id(amf: &Arc<Amf>, ue_context_id: &str, uri: &Uri) -> Res
                 .ok_or_else(|| context_not_found(ue_context_id)),
         },
         Located::Nowhere => Err(context_not_found(ue_context_id)),
+    }
+}
+
+/// `PUT /ue-contexts/{ueContextId}` (TS 29.518 §5.2.2.2.3): an N2
+/// handover from another AMF to a gNB of this one. 201 with the target's
+/// answer (`UeContextCreatedData`), or 403 `HANDOVER_FAILURE`.
+async fn create_ue_context(
+    State(amf): State<Arc<Amf>>,
+    Path(ue_context_id): Path<String>,
+    Multipart { json: data, parts }: Multipart<Value>,
+) -> Result<Response, SbiError> {
+    serde_json::from_value::<UeContextCreateData>(data.clone())
+        .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("UeContextCreateData: {e}")))?;
+    if data["ueContext"]["supi"].as_str() != Some(ue_context_id.as_str()) {
+        return Err(SbiError::new(Cause::InvalidMsgFormat, "ueContext names another UE")
+            .with_invalid_param("/ueContext/supi", "not the ueContextId"));
+    }
+    match crate::ue::relocation::create_ue_context(amf, &data, &parts).await {
+        Ok((created, parts)) => Ok((StatusCode::CREATED, Multipart { json: created, parts }).into_response()),
+        Err(why) => Err(SbiError::new(
+            Cause::Other(StatusCode::FORBIDDEN, "HANDOVER_FAILURE".into()),
+            why,
+        )),
+    }
+}
+
+/// `POST /ue-contexts/{ueContextId}/cancel-relocate` (TS 29.518
+/// §5.2.2.2.4): the source AMF cancels the handover; 204.
+async fn cancel_relocate(
+    State(amf): State<Arc<Amf>>,
+    Path(ue_context_id): Path<String>,
+    uri: Uri,
+) -> Result<Response, SbiError> {
+    match ue_by_context_id(&amf, &ue_context_id, &uri).await? {
+        ForSbi::Ue(ue) => {
+            let _ = ue.send(UeEvent::RelocationCancelled).await;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        ForSbi::Redirect(redirect) => Ok(redirect),
     }
 }
 

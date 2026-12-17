@@ -140,21 +140,24 @@ HANDOVER REQUIRED with a target that no worker of this AMF serves:
    (`target-nf-type=AMF&tai=…`). A configured static map is not used, in
    keeping with the NRF-first rule for the other NFs. No answer means
    HANDOVER PREPARATION FAILURE (unknown target ID), as today.
-2. **Ask each SMF first.** As for intra-AMF handover, the source AMF asks
-   each SMF for the sessions' N2 handover information
-   (`hoState: PREPARING`). The target AMF will need those
-   `N2SmInformation`s.
+2. **The SMFs are the target AMF's to ask** (§4.9.1.3.2 steps 3 and 9).
+   The source AMF passes on each session's Handover Required Transfer as
+   the gNB sent it.
+   (Amended during F3c: this ADR first had the source AMF ask the SMFs.)
 3. **Create.** `PUT {apiRoot}/namf-comm/v1/ue-contexts/{supi}`
    (CreateUEContext, §5.2.2.2.3), multipart, with:
    - `UeContextCreateData`: the `UeContext` as in 2.2, `targetId`,
      `sourceToTargetData` (the Source to Target Transparent Container),
-     `pduSessionList` (each session's N2 SM info, binary part), `n2NotifyUri`
-     and `ngapCause`.
+     `pduSessionList` (each session's Handover Required Transfer, binary
+     part), `n2NotifyUri` and `ngapCause`.
 
    The target AMF then:
    - takes the UE as its own;
-   - updates each SMF with `hoState: PREPARING` and the new serving AMF;
+   - updates each SMF with `hoState: PREPARING` (Handover Required
+     Transfer in, Handover Request Transfer out);
    - sends HANDOVER REQUEST to the target gNB;
+   - on HANDOVER REQUEST ACKNOWLEDGE, updates each SMF with `hoState:
+     PREPARED` (Handover Command Transfer out);
    - returns `UeContextCreatedData` (201) with:
      - `targetToSourceData`;
      - `pduSessionList` (admitted);
@@ -166,13 +169,13 @@ HANDOVER REQUIRED with a target that no worker of this AMF serves:
 5. **Notify.** On HANDOVER NOTIFY, the target AMF:
    - tells the source through the `n2NotifyUri`
      (`Namf_Communication_N2InfoNotify`, `notifyReason: HANDOVER_COMPLETED`);
-   - completes the handover with the SMFs (`hoState: COMPLETED`);
-   - updates the UDM registration.
+   - completes the handover with the SMFs (`hoState: COMPLETED`), and
+     makes itself the serving AMF as in §1 (SMFs, UDM, SDM, policies);
+   - gives the UE a 5G-GUTI of its own (CONFIGURATION UPDATE COMMAND).
 
    The source AMF releases the source gNB's UE context and drops the UE.
-   The UE's next registration (mobility update, §4.9.1.3.3 step 12) goes
-   to the target AMF, which then knows it.
-6. **Cancel.** A HANDOVER CANCEL before HANDOVER COMMAND sends
+6. **Cancel.** A HANDOVER CANCEL after HANDOVER COMMAND, or
+   TNGRELOCoverall expiry at the source, sends
    `POST …/ue-contexts/{supi}/cancel-relocate` (§5.2.2.2.4) to the target
    AMF.
 

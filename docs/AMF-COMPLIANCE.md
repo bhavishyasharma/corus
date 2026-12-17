@@ -396,8 +396,26 @@ log, so the gNB waits for an answer that never comes.
     comes (the old AMF keeps the UE as it was); event exposure
     subscriptions are not transferred; `MOBI_REG_UE_VALIDATED` is
     refused.
-  - [ ] **F3c** CreateUEContext for an inter-AMF N2 handover (ADR 0020
-    §3).
+  - [x] **F3c** CreateUEContext for an inter-AMF N2 handover (ADR 0020
+    §3, `ue/relocation.rs`). Source AMF: HANDOVER REQUIRED for a target no
+    worker has finds another AMF serving the target TAI through the NRF
+    and sends `PUT …/ue-contexts/{supi}` with the UE context, target,
+    Source to Target container and Handover Required Transfers; the
+    answer's Handover Command Transfers and Target to Source container go
+    in HANDOVER COMMAND; N2InfoNotify `HANDOVER_COMPLETED` (at
+    `/namf-callback/v1/n2-notify/{supi}`) releases the source gNB's
+    context and drops the UE as after a transfer; HANDOVER CANCEL or
+    TNGRELOCoverall sends `…/cancel-relocate`. Target AMF: PREPARING and
+    PREPARED with the SMFs, HANDOVER REQUEST and its acknowledge, 201
+    `UeContextCreatedData` (403 `HANDOVER_FAILURE` otherwise); on HANDOVER
+    NOTIFY it notifies the source, completes with the SMFs, becomes the
+    serving AMF (SMFs, UDM, SDM, policies) and sends a CONFIGURATION
+    UPDATE COMMAND with its own 5G-GUTI. Gaps: no RAN status transfer
+    between the AMFs (N2InfoNotify of the PDCP status, §4.9.1.3.3 step
+    2a/c); no `ReleaseUEContext` (only cancel-relocate); the target AMF
+    does not re-derive K_AMF (horizontal derivation); sessions the target
+    did not admit are cancelled and deactivated rather than sent
+    HANDOVER_RES_ALLOC_FAIL.
 - [ ] **F4** AMF overload and AMF status (TS 38.413 §8.7.6, §8.7.5, TS
   23.501 §5.19): OVERLOAD START/STOP to the gNBs and AMF STATUS INDICATION
   (unavailable GUAMIs) when a worker leaves; NAS back-off (T3346).

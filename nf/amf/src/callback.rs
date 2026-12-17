@@ -31,6 +31,7 @@ pub fn router(amf: Arc<Amf>) -> Router {
         .route("/namf-callback/v1/{supi}/dereg-notify", post(dereg_notify))
         .route("/namf-callback/v1/{supi}/sdm-change", post(sdm_change))
         .route("/namf-callback/v1/ue-contexts/{supi}/expiry", post(ue_context_expired))
+        .route("/namf-callback/v1/n2-notify/{supi}", post(n2_notify))
         .route(
             "/namf-callback/v1/sm-context-status/{supi}/{psi}",
             post(sm_context_status),
@@ -162,6 +163,28 @@ async fn sdm_change(
 /// A `DeregistrationData` from the UDM: the UE's task deregisters it
 /// ([`crate::ue::Deregistration`]). A UE the AMF no longer has is
 /// deregistered already.
+/// `N2InformationNotification` from the target AMF of a handover to
+/// another AMF's gNB (TS 29.518 §5.2.2.3.6, at `n2NotifyUri`):
+/// `HANDOVER_COMPLETED`, the UE arrived there.
+async fn n2_notify(
+    State(amf): State<Arc<Amf>>,
+    Path(supi): Path<String>,
+    uri: http::Uri,
+    Json(data): Json<Value>,
+) -> Result<Response, SbiError> {
+    if data["notifyReason"] != "HANDOVER_COMPLETED" {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    match amf.ue_for_sbi(&supi, &uri).await {
+        Some(ForSbi::Ue(ue)) => {
+            let _ = ue.send(UeEvent::HandedOver).await;
+        }
+        Some(ForSbi::Redirect(redirect)) => return Ok(redirect),
+        None => {}
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 async fn dereg_notify(
     State(amf): State<Arc<Amf>>,
     Path(supi): Path<String>,

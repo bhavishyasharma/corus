@@ -159,7 +159,7 @@ fn ambr(v: &Value) -> Option<(u64, u64)> {
     Some((rate(&v["uplink"])?, rate(&v["downlink"])?))
 }
 
-fn snssai(v: &Value) -> Option<SNssai> {
+pub(crate) fn snssai(v: &Value) -> Option<SNssai> {
     let sst = u8::try_from(v["sst"].as_u64()?).ok()?;
     let sd = match v["sd"].as_str() {
         Some(sd) => Some(hex::decode(sd).ok()?.try_into().ok()?),
