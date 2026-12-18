@@ -364,7 +364,8 @@ corus/
 │   ├── nrf/  amf/  smf/  upf/  ausf/
 │   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/  capif/  hss/
 ├── ims/                    the IMS (ADR 0021), in the same workspace
-│   └── crates/sip/         corus-sip: SIP messages, URIs and headers (RFC 3261)
+│   ├── crates/sip/         corus-sip: SIP (RFC 3261), the IMS headers, Digest AKA
+│   └── crates/cscf/        corus-cscf: the stateful proxy core every CSCF shares
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)

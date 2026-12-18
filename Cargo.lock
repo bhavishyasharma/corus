@@ -784,6 +784,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-cscf"
+version = "0.0.0"
+dependencies = [
+ "corus-sbi",
+ "corus-sbi-models",
+ "corus-sip",
+ "getrandom 0.3.4",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "corus-eir"
 version = "0.0.0"
 dependencies = [

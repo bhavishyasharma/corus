@@ -1,0 +1,21 @@
+[package]
+name = "corus-cscf"
+description = "What the IMS CSCFs share: a stateful SIP proxy core, routing, the trust domain, charging and overload hooks, NRF registration."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+corus-sbi.workspace = true
+corus-sbi-models.workspace = true
+corus-sip.workspace = true
+getrandom.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

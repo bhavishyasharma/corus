@@ -138,6 +138,45 @@ impl Endpoint {
             "Via",
             format!("SIP/2.0/{} {sent_by};branch={branch};rport", peer.transport),
         );
+        self.start_client(request, peer, branch)
+    }
+
+    /// Cancels the request of a client transaction (RFC 3261 §9.1): a
+    /// CANCEL with its Request-URI, Call-ID, From, To, CSeq number, Route
+    /// headers and topmost Via, in a transaction of its own to the same
+    /// peer. Send it only after a provisional response (§9.1).
+    pub fn cancel(&self, sent: &ClientHandle) -> ClientHandle {
+        let request = &sent.request;
+        let mut headers = crate::Headers::default();
+        if let Some(via) = request.vias().ok().and_then(|v| v.into_iter().next()) {
+            headers.push("Via", via.to_string());
+        }
+        for name in ["Route", "Max-Forwards", "From", "To", "Call-ID"] {
+            for v in request.headers.get_all(name) {
+                headers.push(name, v);
+            }
+        }
+        let seq = request.cseq().map(|c| c.seq).unwrap_or(1);
+        headers.push("CSeq", format!("{seq} CANCEL"));
+        headers.push("Content-Length", "0");
+        let cancel = Request {
+            method: Method::Cancel,
+            uri: request.uri.clone(),
+            headers,
+            body: Vec::new(),
+        };
+        let branch = request
+            .vias()
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .and_then(|v| v.branch().map(str::to_owned))
+            .unwrap_or_else(new_branch);
+        self.start_client(cancel, sent.peer.clone(), branch)
+    }
+
+    /// Runs a client transaction for a request whose topmost Via already
+    /// carries `branch`.
+    fn start_client(&self, request: Request, peer: Peer, branch: String) -> ClientHandle {
         let key = ClientKey {
             branch,
             method: request.method.clone(),
@@ -149,8 +188,13 @@ impl Endpoint {
             .lock()
             .expect("clients")
             .insert(key.clone(), response_tx);
+        let handle = ClientHandle {
+            events: event_rx,
+            request: request.clone(),
+            peer: peer.clone(),
+        };
         tokio::spawn(self.clone().run_client(request, peer, key, response_rx, event_tx));
-        ClientHandle { events: event_rx }
+        handle
     }
 
     /// Sends a message outside any transaction: an ACK for a 2xx, or a
@@ -363,9 +407,20 @@ pub enum ClientEvent {
 #[derive(Debug)]
 pub struct ClientHandle {
     events: mpsc::UnboundedReceiver<ClientEvent>,
+    request: Request,
+    peer: Peer,
 }
 
 impl ClientHandle {
+    /// The request as sent, with the endpoint's Via on top.
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    pub fn peer(&self) -> &Peer {
+        &self.peer
+    }
+
     /// The next response or failure; None once the transaction has ended.
     pub async fn next(&mut self) -> Option<ClientEvent> {
         self.events.recv().await

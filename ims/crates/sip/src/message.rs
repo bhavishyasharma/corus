@@ -253,6 +253,28 @@ impl Request {
 impl Response {
     accessors!();
 
+    /// Removes the topmost Via value and returns it: what a proxy does
+    /// before it forwards a response (RFC 3261 §16.7 step 3). A header
+    /// line holding several values keeps the rest.
+    pub fn pop_via(&mut self) -> Result<Option<Via>> {
+        let Some(i) = self
+            .headers
+            .0
+            .iter()
+            .position(|h| crate::header::same_name(&h.name, "Via"))
+        else {
+            return Ok(None);
+        };
+        let mut vias = Via::parse_list(&self.headers.0[i].value)?;
+        let top = vias.remove(0);
+        if vias.is_empty() {
+            self.headers.0.remove(i);
+        } else {
+            self.headers.0[i].value = vias.iter().map(Via::to_string).collect::<Vec<_>>().join(", ");
+        }
+        Ok(Some(top))
+    }
+
     /// Checks the mandatory headers of a response.
     pub fn check(&self) -> Result<()> {
         self.check_common().map(drop)
