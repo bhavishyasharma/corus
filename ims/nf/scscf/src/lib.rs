@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod hss;
+pub mod managed;
 pub mod regevent;
 pub mod registrar;
 pub mod session;

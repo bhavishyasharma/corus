@@ -12,6 +12,7 @@
 //!   unregistered services (§5.3.2.1).
 
 pub mod config;
+pub mod managed;
 pub mod select;
 
 use std::future::Future;

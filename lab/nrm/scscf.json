@@ -1,0 +1,68 @@
+{
+  "id": "scscf-0",
+  "attributes": {
+    "userLabel": "corus lab scscf"
+  },
+  "SCSFFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "managedNFProfile": {
+          "plmnList": [
+            {
+              "mcc": "001",
+              "mnc": "01"
+            }
+          ]
+        }
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7795
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-scscf",
+            "vsDataFormatVersion": "corus-scscf/1",
+            "vsData": {
+              "name": "sip:scscf.ims.mnc001.mcc001.3gppnetwork.org:6060",
+              "sip": {
+                "bind": "127.0.0.1:6060",
+                "trusted": [
+                  "127.0.0.1"
+                ],
+                "hosts": {
+                  "scscf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "icscf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "pcscf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ]
+                }
+              },
+              "scp": "http://127.0.0.1:7790",
+              "icscf": "sip:icscf.ims.mnc001.mcc001.3gppnetwork.org:4060",
+              "domains": [
+                "ims.mnc001.mcc001.3gppnetwork.org"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

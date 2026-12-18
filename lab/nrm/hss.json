@@ -43,7 +43,7 @@
               },
               "scscf-selection": {
                 "scscf-names": [
-                  "sip:scscf.ims.mnc001.mcc001.3gppnetwork.org"
+                  "sip:scscf.ims.mnc001.mcc001.3gppnetwork.org:6060"
                 ]
               },
               "hss-info": {

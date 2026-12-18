@@ -84,9 +84,12 @@ the IMS NFs are configured from the IMS NRM (TS 28.705): `HSSFunction`,
 `PCSCFFunction`, `ICSCFFunction`, `SCSFFunction` (the S-CSCF, so spelled in
 §4.3.13) and so on, under the `ManagedElement`. 3GPP publishes their
 solution set only as XML (TS 28.706), so corus-mns models them by hand
-(`ims_nrm`). Each takes, besides
-its TS 28.705 attributes, what TS 28.541 gives a 5GC function to be an SBI
-NF: `managedNFProfile` and contained `ManagedNFService`s.
+(`ims_nrm`). Each takes, besides its TS 28.705 attributes (`linkList`
+only), what TS 28.541 gives a 5GC function to be an SBI NF:
+`managedNFProfile` and contained `ManagedNFService`s. TS 28.705 has no
+endpoint classes, so a CSCF's SIP name and listening address are in its
+vendor data (`corus-pcscf`, `corus-icscf`, `corus-scscf`), with the
+listening port checked against the VNF descriptor's `sip` port.
 
 ### Shared crates
 

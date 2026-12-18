@@ -1,0 +1,52 @@
+{
+  "id": "pcscf-0",
+  "attributes": {
+    "userLabel": "corus lab pcscf"
+  },
+  "PCSCFFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "managedNFProfile": {
+          "plmnList": [
+            {
+              "mcc": "001",
+              "mnc": "01"
+            }
+          ]
+        }
+      },
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-pcscf",
+            "vsDataFormatVersion": "corus-pcscf/1",
+            "vsData": {
+              "name": "sip:pcscf.ims.mnc001.mcc001.3gppnetwork.org:5060",
+              "sip": {
+                "bind": "127.0.0.1:5060",
+                "trusted": [
+                  "127.0.0.1"
+                ],
+                "hosts": {
+                  "scscf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "icscf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "pcscf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ]
+                }
+              },
+              "scp": "http://127.0.0.1:7790",
+              "icscf": "sip:icscf.ims.mnc001.mcc001.3gppnetwork.org:4060"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

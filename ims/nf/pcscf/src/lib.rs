@@ -19,6 +19,7 @@
 
 pub mod config;
 pub mod headers;
+pub mod managed;
 pub mod regevent;
 pub mod registry;
 

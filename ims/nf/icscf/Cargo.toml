@@ -11,9 +11,14 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "corus-icscf"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 corus-cscf.workspace = true
+corus-mns.workspace = true
 corus-sbi.workspace = true
 corus-sip.workspace = true
 serde.workspace = true

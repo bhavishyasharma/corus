@@ -367,9 +367,9 @@ corus/
 │   ├── crates/sip/         corus-sip: SIP (RFC 3261), the IMS headers, Digest AKA
 │   ├── crates/cscf/        corus-cscf: the stateful proxy core every CSCF shares
 │   ├── crates/ims-test/    corus-ims-test: an HSS stack and a test UE, for IMS tests
-│   ├── nf/icscf/           corus-icscf: the I-CSCF
-│   ├── nf/pcscf/           corus-pcscf: the P-CSCF
-│   └── nf/scscf/           corus-scscf: the S-CSCF (registrar)
+│   ├── nf/icscf/           corus-icscf: the I-CSCF (ICSCFFunction)
+│   ├── nf/pcscf/           corus-pcscf: the P-CSCF (PCSCFFunction)
+│   └── nf/scscf/           corus-scscf: the S-CSCF: registrar, session control, reg event (SCSFFunction)
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)
