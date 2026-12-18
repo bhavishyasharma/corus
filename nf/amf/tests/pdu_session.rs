@@ -6812,3 +6812,104 @@ async fn secondary_rat_usage_reaches_the_smf() {
     })
     .await;
 }
+
+/// [`establishment_request`] of an IPv4v6 session whose extended
+/// protocol configuration options ask for P-CSCF addresses, IPv4 and
+/// IPv6 (TS 24.008 §10.5.6.3).
+fn ims_request(psi: u8) -> GmmMessage {
+    let mut ul = establishment_request_of(psi, 3);
+    let GmmBody::UlNasTransport { payload_container, .. } = &mut ul.body else {
+        unreachable!()
+    };
+    let mut sm = GsmMessage::decode(payload_container).unwrap();
+    sm.ies
+        .set(gsm::iei::EXTENDED_PCO, vec![0x80, 0x00, 0x0c, 0, 0x00, 0x01, 0])
+        .unwrap();
+    *payload_container = sm.encode().unwrap();
+    ul
+}
+
+/// The PDU SESSION ESTABLISHMENT ACCEPT in a PDU SESSION RESOURCE SETUP
+/// REQUEST.
+async fn accept_from(gnb: &mut Gnb, ue: &mut Ue) -> GsmMessage {
+    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
+        value: InitiatingMessageValue::Id_PDUSessionResourceSetup(setup),
+        ..
+    }) = gnb.recv().await
+    else {
+        panic!("expected a PDU session resource setup request")
+    };
+    use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+    let items = find_ie!(setup.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+    gsm_in(ue, &items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0)
+}
+
+/// The P-CSCF addresses in extended protocol configuration options.
+fn p_cscfs(accept: &GsmMessage) -> (Vec<Ipv4Addr>, Vec<std::net::Ipv6Addr>) {
+    let epco = accept.ies.get(gsm::iei::EXTENDED_PCO).expect("EPCO");
+    let (mut v4, mut v6) = (Vec::new(), Vec::new());
+    let mut rest = &epco[1..];
+    while let [h, l, len, tail @ ..] = rest {
+        let (value, next) = tail.split_at(usize::from(*len));
+        match u16::from_be_bytes([*h, *l]) {
+            0x000c => v4.push(Ipv4Addr::from(<[u8; 4]>::try_from(value).unwrap())),
+            0x0001 => v6.push(std::net::Ipv6Addr::from(<[u8; 16]>::try_from(value).unwrap())),
+            _ => {}
+        }
+        rest = next;
+    }
+    (v4, v6)
+}
+
+/// The SMF finds the DNN's P-CSCFs through the NRF, by the DNNs of their
+/// `PcscfInfo`, and gives the UE their Gm addresses (TS 23.501 §6.3.5);
+/// while the NRF knows none, the configured ones.
+#[tokio::test]
+async fn p_cscfs_from_the_nrf() {
+    let core = Core::start_with_smf_config(|c| {
+        c.dnns[0].p_cscf_discovery = true;
+        c.dnns[0].p_cscf = vec![Ipv4Addr::new(10, 0, 0, 99)];
+    })
+    .await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ims_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let accept = accept_from(&mut gnb, &mut ue).await;
+    assert_eq!(
+        p_cscfs(&accept),
+        (vec![Ipv4Addr::new(10, 0, 0, 99)], vec![]),
+        "configured"
+    );
+
+    // P-CSCFs register: one for this DNN, one for another.
+    let nrf = corus_sbi::nrf::NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &core.nrf.api_root);
+    for (dnn, gm4, gm6) in [("internet", "10.0.0.5", "fd00::5"), ("ims", "10.0.0.6", "fd00::6")] {
+        let mut profile = corus_sbi::nrf::nf_profile(
+            uuid::Uuid::new_v4(),
+            "PCSCF",
+            "127.0.0.1:5060".parse::<std::net::SocketAddr>().unwrap(),
+            &[],
+        );
+        profile.pcscf_info_list.insert(
+            "1".into(),
+            serde_json::from_value(
+                serde_json::json!({ "dnnList": [dnn], "gmIpv4Addresses": [gm4], "gmIpv6Addresses": [gm6] }),
+            )
+            .unwrap(),
+        );
+        nrf.register(&profile).await.unwrap();
+    }
+
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ims_request(2));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let accept = accept_from(&mut gnb, &mut ue).await;
+    assert_eq!(
+        p_cscfs(&accept),
+        (vec![Ipv4Addr::new(10, 0, 0, 5)], vec!["fd00::5".parse().unwrap()]),
+        "the internet DNN's P-CSCF, by its Gm addresses"
+    );
+}

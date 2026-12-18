@@ -1,6 +1,6 @@
 //! SMF configuration, read from a TOML file.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use corus_sbi::nrf::NrfConfig;
 use serde::Deserialize;
@@ -240,8 +240,13 @@ pub struct DnnConfig {
     /// DNN).
     pub pool: String,
     pub dns: Vec<Ipv4Addr>,
-    /// P-CSCF addresses, for UEs that ask (IMS).
+    /// P-CSCF addresses, for UEs that ask (IMS): IPv4 and IPv6.
     pub p_cscf: Vec<Ipv4Addr>,
+    pub p_cscf6: Vec<Ipv6Addr>,
+    /// Whether to find the DNN's P-CSCFs through the NRF (by the DNNs of
+    /// their `PcscfInfo`), giving out their Gm addresses; the configured
+    /// ones are given when it finds none.
+    pub p_cscf_discovery: bool,
     /// The IPv4 link MTU for UEs that ask: room left for GTP-U on N3.
     pub mtu: Option<u16>,
     /// UE IPv6 /64 prefixes, as `a:b:c::/len` (ADR 0007).
@@ -325,6 +330,8 @@ impl Default for DnnConfig {
             pool: "10.45.0.0/16".into(),
             dns: vec![Ipv4Addr::new(8, 8, 8, 8)],
             p_cscf: Vec::new(),
+            p_cscf6: Vec::new(),
+            p_cscf_discovery: false,
             mtu: Some(1400),
             ipv6_pool: None,
             dns6: Vec::new(),

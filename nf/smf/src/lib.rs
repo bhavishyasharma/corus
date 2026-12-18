@@ -21,6 +21,7 @@ pub mod managed;
 pub mod monitoring;
 pub mod n2;
 pub mod n4;
+pub mod pcscf;
 pub mod pdu_session;
 pub mod policy;
 pub mod pool;

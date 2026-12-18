@@ -233,6 +233,7 @@ pub const UE_IPV4_LINK_MTU: u16 = 1400;
 /// Protocol configuration options containers (TS 24.008 §10.5.6.3): the
 /// UE's requests, and the network's answers with the same IDs.
 mod container {
+    pub const P_CSCF_IPV6: u16 = 0x0001;
     pub const DNS_IPV6: u16 = 0x0003;
     pub const P_CSCF_IPV4: u16 = 0x000c;
     pub const DNS_IPV4: u16 = 0x000d;
@@ -245,6 +246,7 @@ pub struct PcoAnswers<'a> {
     pub dns: &'a [Ipv4Addr],
     pub dns6: &'a [std::net::Ipv6Addr],
     pub p_cscf: &'a [Ipv4Addr],
+    pub p_cscf6: &'a [std::net::Ipv6Addr],
     pub mtu: Option<u16>,
 }
 
@@ -259,6 +261,11 @@ pub fn requested_containers(epco: &[u8]) -> Vec<u16> {
         rest = tail.get(usize::from(*len)..).unwrap_or_default();
     }
     ids
+}
+
+/// Whether a UE's containers ask for P-CSCF addresses.
+pub fn asks_for_p_cscf(requested: &[u16]) -> bool {
+    requested.contains(&container::P_CSCF_IPV4) || requested.contains(&container::P_CSCF_IPV6)
 }
 
 /// Extended protocol configuration options answering the containers the
@@ -281,6 +288,12 @@ pub fn extended_pco(requested: &[u16], answers: &PcoAnswers<'_>) -> Option<Vec<u
             .p_cscf
             .iter()
             .for_each(|p| push(container::P_CSCF_IPV4, &p.octets()));
+    }
+    if requested.contains(&container::P_CSCF_IPV6) {
+        answers
+            .p_cscf6
+            .iter()
+            .for_each(|p| push(container::P_CSCF_IPV6, &p.octets()));
     }
     if let (true, Some(mtu)) = (requested.contains(&container::IPV4_LINK_MTU), answers.mtu) {
         push(container::IPV4_LINK_MTU, &mtu.to_be_bytes());
@@ -517,6 +530,7 @@ mod tests {
                     dns: &[Ipv4Addr::new(8, 8, 8, 8)],
                     dns6: &[],
                     p_cscf: &[],
+                    p_cscf6: &[],
                     mtu: Some(1400),
                 },
             ),
@@ -555,6 +569,7 @@ mod tests {
             dns: &[Ipv4Addr::new(1, 1, 1, 1)],
             dns6: &[],
             p_cscf: &[Ipv4Addr::new(10, 0, 0, 5)],
+            p_cscf6: &["fd00::5".parse().unwrap()],
             mtu: Some(1400),
         };
         assert_eq!(
@@ -562,6 +577,14 @@ mod tests {
             Some(vec![0x80, 0x00, 0x0d, 4, 1, 1, 1, 1, 0x00, 0x10, 2, 0x05, 0x78])
         );
         assert_eq!(extended_pco(&[0x1234], &answers), None);
+        // P-CSCF requests, IPv6 and IPv4.
+        let asked = requested_containers(&[0x80, 0x00, 0x01, 0, 0x00, 0x0c, 0]);
+        assert!(asks_for_p_cscf(&asked));
+        let mut v6 = vec![0x80, 0x00, 0x0c, 4, 10, 0, 0, 5, 0x00, 0x01, 16, 0xfd];
+        v6.extend_from_slice(&[0; 14]);
+        v6.push(5);
+        assert_eq!(extended_pco(&asked, &answers), Some(v6));
+        assert!(!asks_for_p_cscf(&[0x000d]));
     }
 
     #[test]
@@ -679,6 +702,7 @@ mod tests {
                     dns: &[],
                     dns6: &["fd00::53".parse().unwrap()],
                     p_cscf: &[],
+                    p_cscf6: &[],
                     mtu: None,
                 },
             ),

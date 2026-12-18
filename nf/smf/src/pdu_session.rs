@@ -890,6 +890,17 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         tokio::spawn(async move { smf.update_sm_policy(&reference, data, false).await });
     }
 
+    // P-CSCFs, for a UE that asks (TS 24.501 §6.4.1.2).
+    let requested = request
+        .ies
+        .get(corus_nas::gsm::iei::EXTENDED_PCO)
+        .map(gsm::requested_containers);
+    let p_cscfs = match &requested {
+        Some(r) if gsm::asks_for_p_cscf(r) => smf.p_cscfs(&dnn.config).await,
+        _ => Default::default(),
+    };
+    let on_ipv6 = ue_ipv6.is_some() && !unstructured;
+
     // Accept to the UE, setup request to the gNB (after answering the AMF).
     let accept = gsm::establishment_accept(gsm::Accept {
         pdu_session_id: psi,
@@ -907,17 +918,14 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         dnn: &dnn.config.dnn,
         ambr: gsm::session_ambr(policy.ambr_uplink_kbps, policy.ambr_downlink_kbps),
         five_qi: policy.five_qi,
-        epco: request.ies.get(corus_nas::gsm::iei::EXTENDED_PCO).and_then(|epco| {
+        epco: requested.as_ref().and_then(|requested| {
             gsm::extended_pco(
-                &gsm::requested_containers(epco),
+                requested,
                 &gsm::PcoAnswers {
                     dns: if ue_ipv4.is_some() { &dnn.config.dns } else { &[] },
-                    dns6: if ue_ipv6.is_some() && !unstructured {
-                        &dnn.config.dns6
-                    } else {
-                        &[]
-                    },
-                    p_cscf: &dnn.config.p_cscf,
+                    dns6: if on_ipv6 { &dnn.config.dns6 } else { &[] },
+                    p_cscf: if ue_ipv4.is_some() { &p_cscfs.v4 } else { &[] },
+                    p_cscf6: if on_ipv6 { &p_cscfs.v6 } else { &[] },
                     mtu: dnn.config.mtu,
                 },
             )

@@ -40,6 +40,11 @@ pub struct DnnSettings {
     pub dns: Vec<Ipv4Addr>,
     #[serde(default)]
     pub p_cscf: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub p_cscf6: Vec<std::net::Ipv6Addr>,
+    /// Find the DNN's P-CSCFs through the NRF (TS 29.510 `PcscfInfo`).
+    #[serde(default)]
+    pub p_cscf_discovery: bool,
     /// The IPv4 link MTU for UEs that ask (default 1400).
     pub mtu: Option<u16>,
     /// UE IPv6 /64 prefixes (ADR 0007).
@@ -192,6 +197,8 @@ impl Function for Smf {
                     pool: s.pool.clone(),
                     dns: s.dns.clone(),
                     p_cscf: s.p_cscf.clone(),
+                    p_cscf6: s.p_cscf6.clone(),
+                    p_cscf_discovery: s.p_cscf_discovery,
                     mtu: s.mtu.or(DnnConfig::default().mtu),
                     ipv6_pool: s.ipv6_pool.clone(),
                     dns6: s.dns6.clone(),
