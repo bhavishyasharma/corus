@@ -86,6 +86,16 @@ impl Registrar {
             .cloned()
     }
 
+    /// How many IMPIs have `impu` registered.
+    pub fn impis_of(&self, impu: &str) -> usize {
+        self.registrations
+            .lock()
+            .expect("registrations")
+            .values()
+            .filter(|r| r.impus.iter().any(|i| same_identity(i, impu)))
+            .count()
+    }
+
     pub fn by_impi(&self, impi: &str) -> Option<Registration> {
         self.registrations.lock().expect("registrations").get(impi).cloned()
     }

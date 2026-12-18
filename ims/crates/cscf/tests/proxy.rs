@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use corus_cscf::proxy::BranchFinal;
 use corus_cscf::{ForwardOptions, Locator, Proxy, ProxyConfig, Target, reply};
 use corus_sip::transaction::Timers;
 use corus_sip::{
@@ -84,8 +85,18 @@ async fn tu(proxy: &Proxy, server: ServerHandle) {
             .collect(),
         None => vec![Target::as_is()],
     };
+    // `X-Answer-Within: ms` gives up branches that hear nothing; each
+    // branch's final response says whether its next hop answered.
+    let answer_timeout = request
+        .headers
+        .get("X-Answer-Within")
+        .map(|ms| Duration::from_millis(ms.trim().parse().unwrap()));
     let options = ForwardOptions {
         record_route: (request.method == Method::Invite).then(|| proxy.record_route()),
+        answer_timeout,
+        on_branch_final: Some(Arc::new(|f: &mut BranchFinal<'_>| {
+            f.response.headers.set("X-Answered", f.answered.to_string());
+        })),
         ..Default::default()
     };
     proxy.forward(server, request, targets, &options).await;
@@ -230,6 +241,40 @@ async fn forking_without_success_picks_the_best_failure() {
     let r = final_response(&mut call).await;
     assert_eq!(r.status, 480);
     assert_eq!(r.vias().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_next_hop_that_says_nothing_is_given_up() {
+    let (_proxy, p) = proxy().await;
+    let (alice, _alice_rx) = endpoint().await;
+    // Bound, never answering, not even 100.
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent = silent.local_addr().unwrap();
+
+    let started = tokio::time::Instant::now();
+    let invite = request("INVITE", &format!("sip:bob@{silent}"), "X-Answer-Within: 100\r\n");
+    let mut call = alice.send_request(invite, udp(&p));
+    let r = final_response(&mut call).await;
+    assert_eq!(r.status, 408);
+    assert_eq!(r.headers.get("X-Answered"), Some("false"));
+    // Before the proxy's Timer B (640 ms).
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // A next hop that answers, if slowly, is waited for.
+    let (bob, mut bob_rx) = endpoint().await;
+    let invite = request("INVITE", &format!("sip:bob@{}", addr(&bob)), "X-Answer-Within: 100\r\n");
+    let mut call = alice.send_request(invite, udp(&p));
+    let s = next_request(&mut bob_rx).await;
+    s.respond(reply(s.request(), 180, "Ringing"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.respond(reply(s.request(), 486, "Busy Here"));
+    let r = final_response(&mut call).await;
+    assert_eq!(r.status, 486);
+    assert_eq!(r.headers.get("X-Answered"), Some("true"));
 }
 
 #[tokio::test]

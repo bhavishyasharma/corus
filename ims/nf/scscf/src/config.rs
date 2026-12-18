@@ -25,6 +25,7 @@ pub struct Config {
     /// REGISTER Request-URI, and the Digest realm).
     pub domains: Vec<String>,
     pub registration: RegistrationConfig,
+    pub restoration: RestorationConfig,
 }
 
 impl Default for Config {
@@ -38,6 +39,7 @@ impl Default for Config {
             icscf: None,
             domains: Vec::new(),
             registration: RegistrationConfig::default(),
+            restoration: RestorationConfig::default(),
         }
     }
 }
@@ -111,6 +113,27 @@ impl Default for RegistrationConfig {
             max_expires: 600_000,
             default_expires: 600_000,
             auth_timeout: 240,
+        }
+    }
+}
+
+/// P-CSCF restoration (TS 23.380 §5.4.2; see [`crate::restoration`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RestorationConfig {
+    /// UDM/HSS based restoration: a P-CSCF that lost or cannot reach a
+    /// UE has the HSS restore it.
+    pub hss_based: bool,
+    /// How long a P-CSCF may stay silent to an INVITE, in milliseconds,
+    /// before it is taken to be unreachable: shorter than timer B.
+    pub no_answer_ms: u64,
+}
+
+impl Default for RestorationConfig {
+    fn default() -> Self {
+        RestorationConfig {
+            hss_based: true,
+            no_answer_ms: 4000,
         }
     }
 }

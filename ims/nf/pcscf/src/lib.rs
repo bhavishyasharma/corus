@@ -430,6 +430,7 @@ impl Pcscf {
                     );
                 }
             })),
+            ..Default::default()
         };
         self.proxy
             .forward(server, request, vec![Target::as_is()], &options)
@@ -448,6 +449,13 @@ impl Pcscf {
             .as_sip()
             .and_then(sip_addr)
             .and_then(|a| self.registry.by_server(a).or_else(|| self.registry.by_contact(a)));
+        // A UE this P-CSCF has no binding for, as after a restart: 404
+        // lets the S-CSCF start P-CSCF restoration (§5.2.6.4.1).
+        if ue.is_none() && !in_dialog && !self.proxy.is_me(&request.uri) {
+            tracing::info!(uri = %request.uri, method = %request.method, "no binding for the Request-URI");
+            server.respond(reply(&request, 404, "Not Found"));
+            return;
+        }
         let session = match ue.as_ref().map(|ue| self.session(&request, ue.flow)) {
             Some(Ok(session)) => session.map(|s| (s, ue.as_ref().map(|u| u.flow.ip()))),
             Some(Err(())) => {
@@ -493,6 +501,7 @@ impl Pcscf {
                     );
                 }
             })),
+            ..Default::default()
         };
         self.proxy
             .forward(server, request, vec![Target::as_is()], &options)

@@ -20,6 +20,9 @@ pub const P_ASSERTED_IDENTITY: &str = "P-Asserted-Identity";
 pub const P_PREFERRED_IDENTITY: &str = "P-Preferred-Identity";
 pub const P_ASSOCIATED_URI: &str = "P-Associated-URI";
 pub const P_CALLED_PARTY_ID: &str = "P-Called-Party-ID";
+/// TS 24.229 §7.2.11: `noresponse` in a 408 or 504, or the IMSI in an
+/// INVITE, for P-CSCF restoration.
+pub const RESTORATION_INFO: &str = "Restoration-Info";
 pub const P_CHARGING_VECTOR: &str = "P-Charging-Vector";
 pub const P_CHARGING_FUNCTION_ADDRESSES: &str = "P-Charging-Function-Addresses";
 pub const P_VISITED_NETWORK_ID: &str = "P-Visited-Network-ID";

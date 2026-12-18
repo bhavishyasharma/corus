@@ -69,6 +69,8 @@ impl Subscriber {
 pub struct Core {
     /// The HSS's apiRoot.
     pub hss: String,
+    /// The UDM's apiRoot.
+    pub udm: String,
     pub store: SubscriberStore,
     _stops: Vec<oneshot::Sender<()>>,
 }
@@ -119,6 +121,7 @@ impl Core {
         let mut udm_config = corus_udm::Config::default();
         udm_config.udr.api_root = Some(udr_root);
         tokio::spawn(corus_udm::serve(udm, udm_config, stop()));
+        let udm_api_root = udm_root.clone();
 
         let (hss, hss_root) = listener().await;
         let mut config = corus_hss::Config {
@@ -137,6 +140,7 @@ impl Core {
 
         Core {
             hss: hss_root,
+            udm: udm_api_root,
             store,
             _stops: stops,
         }

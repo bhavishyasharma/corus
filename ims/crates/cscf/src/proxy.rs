@@ -97,6 +97,22 @@ impl Target {
 /// A change made to each response before it is relayed upstream.
 pub type ResponseHook = Arc<dyn Fn(&mut Response) + Send + Sync>;
 
+/// Sees the non-2xx final response of each branch, by the index of its
+/// target, before the best one is chosen, and may change it.
+pub type BranchHook = Arc<dyn Fn(&mut BranchFinal<'_>) + Send + Sync>;
+
+/// The non-2xx final response of one branch.
+#[derive(Debug)]
+pub struct BranchFinal<'a> {
+    /// The index of the branch's target.
+    pub index: usize,
+    pub response: &'a mut Response,
+    /// Whether the next hop sent any response, 100 included; if not, the
+    /// proxy made this one (a timeout, a transport error, or no answer
+    /// within [`ForwardOptions::answer_timeout`]).
+    pub answered: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct ForwardOptions {
     /// A Record-Route to add (§16.6 step 4), such as
@@ -106,6 +122,14 @@ pub struct ForwardOptions {
     /// proxy change them): provisional, 2xx and the best final one. The
     /// final response `forward` returns is the changed one.
     pub on_response: Option<ResponseHook>,
+    /// Applied to the non-2xx final response of each branch, before the
+    /// best one is chosen.
+    pub on_branch_final: Option<BranchHook>,
+    /// A branch whose next hop sends no response at all, not even 100,
+    /// within this time is given up, as if a 408 had come (TS 24.229
+    /// §5.4.3.3: shorter than timers B and F). Only for INVITE: a proxy
+    /// answers it 100 at once, but a non-INVITE only when its UAS does.
+    pub answer_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for ForwardOptions {
@@ -113,6 +137,8 @@ impl std::fmt::Debug for ForwardOptions {
         f.debug_struct("ForwardOptions")
             .field("record_route", &self.record_route)
             .field("on_response", &self.on_response.is_some())
+            .field("on_branch_final", &self.on_branch_final.is_some())
+            .field("answer_timeout", &self.answer_timeout)
             .finish()
     }
 }
@@ -323,6 +349,7 @@ impl Proxy {
                 endpoint: self.endpoint.clone(),
                 locator: self.locator.clone(),
                 timer_c: invite.then_some(self.config.timer_c),
+                answer_timeout: options.answer_timeout.filter(|_| invite),
                 cancel: cancel_rx.clone(),
                 events: events_tx.clone(),
             };
@@ -336,6 +363,7 @@ impl Proxy {
             server: Some(server),
             retry,
             hook: options.on_response.clone(),
+            branch_hook: options.on_branch_final.clone(),
             request,
             invite,
             branches,
@@ -506,6 +534,8 @@ fn via_peer(via: &Via) -> Option<Peer> {
 struct BranchEvent {
     index: usize,
     response: Response,
+    /// Whether the next hop answered at all.
+    answered: bool,
 }
 
 /// One target in a client transaction (§16.6 steps 8 to 11).
@@ -514,15 +544,21 @@ struct Branch {
     endpoint: Endpoint,
     locator: Arc<Locator>,
     timer_c: Option<Duration>,
+    answer_timeout: Option<Duration>,
     cancel: watch::Receiver<bool>,
     events: mpsc::UnboundedSender<BranchEvent>,
 }
 
 impl Branch {
     fn emit(&self, response: Response) {
+        self.emit_heard(response, true);
+    }
+
+    fn emit_heard(&self, response: Response, answered: bool) {
         let _ = self.events.send(BranchEvent {
             index: self.index,
             response,
+            answered,
         });
     }
 
@@ -550,7 +586,7 @@ impl Branch {
             match self.follow(handle).await {
                 Followed::TransportError if i + 1 < peers.len() => continue,
                 Followed::TransportError => {
-                    self.emit(reply(&request, 503, "Service Unavailable"));
+                    self.emit_heard(reply(&request, 503, "Service Unavailable"), false);
                     return;
                 }
                 Followed::Done => return,
@@ -565,6 +601,8 @@ impl Branch {
         let mut cancel_wanted = *self.cancel.borrow();
         let mut cancelled = false;
         let mut timer_c = self.timer_c.map(|d| Instant::now() + d);
+        let mut heard = false;
+        let answer_deadline = self.answer_timeout.map(|d| Instant::now() + d);
         loop {
             if cancel_wanted && provisional && !finished && !cancelled {
                 cancelled = true;
@@ -576,6 +614,7 @@ impl Branch {
                 event = handle.next() => match event {
                     None => return Followed::Done,
                     Some(ClientEvent::Response(mut response)) => {
+                        heard = true;
                         let status = response.status;
                         if (101..200).contains(&status) {
                             provisional = true;
@@ -596,7 +635,7 @@ impl Branch {
                     }
                     Some(ClientEvent::Timeout) => {
                         if !finished {
-                            self.emit(reply(handle.request(), 408, "Request Timeout").without_top_via());
+                            self.emit_heard(reply(handle.request(), 408, "Request Timeout").without_top_via(), heard);
                         }
                         return Followed::Done;
                     }
@@ -605,11 +644,16 @@ impl Branch {
                             return Followed::TransportError;
                         }
                         if !finished {
-                            self.emit(reply(handle.request(), 503, "Service Unavailable").without_top_via());
+                            self.emit_heard(reply(handle.request(), 503, "Service Unavailable").without_top_via(), heard);
                         }
                         return Followed::Done;
                     }
                 },
+                () = sleep_opt(answer_deadline.filter(|_| !heard)) => {
+                    // Nothing heard: the next hop is taken to be down.
+                    self.emit_heard(reply(handle.request(), 408, "Request Timeout").without_top_via(), false);
+                    return Followed::Done;
+                }
                 // The collector gone (an error) means nobody wants the
                 // result either.
                 changed = self.cancel.changed(), if !cancel_wanted => {
@@ -663,6 +707,7 @@ struct Collector {
     /// Which best final responses go back rather than upstream.
     retry: fn(&Response) -> bool,
     hook: Option<ResponseHook>,
+    branch_hook: Option<BranchHook>,
     request: Request,
     invite: bool,
     /// How many branches there are; each reports one final response.
@@ -679,7 +724,12 @@ impl Collector {
         // The channel stays open while any client transaction lives, to
         // relay 2xx retransmissions; the best response goes as soon as
         // every branch has a final one.
-        while let Some(BranchEvent { index, response }) = events.recv().await {
+        while let Some(BranchEvent {
+            index,
+            mut response,
+            answered,
+        }) = events.recv().await
+        {
             let status = response.status;
             if status < 200 {
                 if !sent {
@@ -707,6 +757,14 @@ impl Collector {
             if finals.contains_key(&index) {
                 continue;
             }
+            if let Some(hook) = &self.branch_hook {
+                hook(&mut BranchFinal {
+                    index,
+                    response: &mut response,
+                    answered,
+                });
+            }
+            let status = response.status;
             if status >= 600 && self.invite {
                 self.cancel.send_replace(true);
             }

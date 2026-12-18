@@ -3,13 +3,15 @@
 //! It is the registrar of the IMS ([`registrar`]) and the session control
 //! of the users registered with it ([`session`]). It speaks SIP to the CSCFs and the SBI
 //! to the HSS (TS 29.562; no Cx), which tells it when a user is
-//! deregistered by the network.
+//! deregistered by the network. It notices a P-CSCF that has lost or
+//! cannot reach its UEs and has them restored ([`restoration`]).
 
 pub mod config;
 pub mod hss;
 pub mod managed;
 pub mod regevent;
 pub mod registrar;
+pub mod restoration;
 pub mod session;
 
 use std::future::Future;
@@ -52,6 +54,8 @@ pub struct Scscf {
     pub hss: Hss,
     pub registrar: Registrar,
     pub notifier: regevent::Notifier,
+    /// The P-CSCFs considered unreachable.
+    pub unreachable: restoration::Unreachable,
     pub trust: TrustDomain,
     /// The Route to the I-CSCF, if configured.
     pub icscf: Option<corus_sip::NameAddr>,
@@ -98,6 +102,7 @@ impl Scscf {
             self.proxy.cancel(server);
             return;
         }
+        self.unreachable.heard_from(server.peer().addr, server.request());
         let mut request = server.request().clone();
         if let Err(r) = self.proxy.validate(&request) {
             server.respond(r);
@@ -244,6 +249,7 @@ where
         callback_uri,
         ue_locks: (0..UE_LOCKS).map(|_| Default::default()).collect(),
         notifier: regevent::Notifier::default(),
+        unreachable: restoration::Unreachable::default(),
         me: me.clone(),
     });
 

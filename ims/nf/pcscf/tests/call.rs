@@ -178,3 +178,19 @@ async fn calls_to_unregistered_and_from_unregistered() {
     let r = final_response(&alice.endpoint, to_nobody, Peer::udp(net.pcscf)).await;
     assert_eq!(r.status, 404, "no such user");
 }
+
+#[tokio::test]
+async fn a_call_to_a_ue_the_p_cscf_has_lost() {
+    let (net, alice, mut bob) = two_ues().await;
+    // As after a restart of the P-CSCF: bob's binding is gone.
+    let flow = bob.endpoint.local_addr(Transport::Udp).unwrap();
+    assert!(net.nf.registry.remove(flow).is_some());
+
+    // The P-CSCF answers 404 (TS 24.229 §5.2.6.4.1); the S-CSCF makes it
+    // 480 and tries P-CSCF restoration, which no SMF takes here.
+    let to_bob = invite(&alice, &bob.subscriber.impu(), net.pcscf);
+    let r = final_response(&alice.endpoint, to_bob, Peer::udp(net.pcscf)).await;
+    assert_eq!(r.status, 480);
+    let heard = timeout(std::time::Duration::from_millis(200), bob.inbound.recv()).await;
+    assert!(heard.is_err(), "bob hears nothing: {heard:?}");
+}
