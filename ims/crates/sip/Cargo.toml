@@ -1,6 +1,6 @@
 [package]
 name = "corus-sip"
-description = "SIP (RFC 3261) for the IMS network functions: messages, transactions, UDP/TCP/TLS transports."
+description = "SIP (RFC 3261) for the IMS network functions: messages, transactions, UDP/TCP/TLS transports, the IMS headers and Digest AKA."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
+md-5.workspace = true
 getrandom.workspace = true
 hickory-resolver.workspace = true
 thiserror.workspace = true

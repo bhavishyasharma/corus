@@ -17,17 +17,24 @@
 //! [`transport`] sends and receives over UDP and TCP (§18), and
 //! [`endpoint`] runs the transactions over the transports in Tokio tasks.
 //! [`resolve`] finds the peers for a URI through DNS (RFC 3263).
+//!
+//! For IMS (TS 24.229): [`ims`] reads the P-headers, [`auth`] does Digest
+//! and Digest AKA, and [`secagree`] the security agreement headers.
 
+pub mod auth;
 pub mod endpoint;
 pub mod header;
+pub mod ims;
 pub mod message;
 pub mod resolve;
 mod scan;
+pub mod secagree;
 pub mod transaction;
 pub mod transport;
 pub mod typed;
 pub mod uri;
 
+pub use auth::{Auth, Challenge, Credentials};
 pub use endpoint::{ClientEvent, ClientHandle, Config, Endpoint, Inbound, ServerHandle};
 pub use header::{Header, Headers};
 pub use message::{Message, Method, Request, Response};
