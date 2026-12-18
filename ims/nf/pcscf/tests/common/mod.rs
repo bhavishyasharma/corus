@@ -157,3 +157,52 @@ pub async fn next_request(inbound: &mut mpsc::Receiver<Inbound>) -> corus_sip::S
         other => panic!("expected a request, got {other:?}"),
     }
 }
+
+/// An SDP offer or answer: one AMR-WB audio stream at `port`.
+pub fn sdp(port: u16) -> String {
+    format!(
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+         m=audio {port} RTP/AVP 96\r\nb=AS:41\r\na=rtpmap:96 AMR-WB/16000\r\n"
+    )
+}
+
+pub fn invite(from: &corus_ims_test::Ue, to: &str, pcscf: std::net::SocketAddr) -> Request {
+    let body = sdp(4000);
+    let mut request = parse(format!(
+        "INVITE {to} SIP/2.0\r\nMax-Forwards: 70\r\nRoute: <sip:{pcscf};lr>\r\n\
+         From: <{}>;tag=caller-{}\r\nTo: <{to}>\r\nCall-ID: n5-{}\r\nCSeq: 1 INVITE\r\n\
+         Contact: {}\r\nContent-Length: 0\r\n\r\n",
+        from.subscriber.impu(),
+        corus_cscf::new_tag(),
+        corus_cscf::new_tag(),
+        from.contact(),
+    ));
+    request.set_body(Some("application/sdp"), body.into_bytes());
+    request
+}
+
+/// The callee's answer, with the Record-Route of the request.
+pub fn answer(request: &Request, status: u16, tag: &str, ue: &corus_ims_test::Ue, body: Option<String>) -> Response {
+    let mut r = request.response(status, if status == 200 { "OK" } else { "Ringing" });
+    let mut to = request.to().unwrap();
+    to.params.set("tag", Some(tag));
+    r.headers.set("To", to.to_string());
+    r.headers.push("Contact", ue.contact());
+    for v in request.headers.get_all("Record-Route") {
+        r.headers.push("Record-Route", v);
+    }
+    if let Some(body) = body {
+        r.set_body(Some("application/sdp"), body.into_bytes());
+    }
+    r
+}
+
+pub async fn final_of(h: &mut corus_sip::ClientHandle) -> Response {
+    loop {
+        match timeout(WAIT, h.next()).await.unwrap() {
+            Some(ClientEvent::Response(r)) if r.status >= 200 => return r,
+            Some(ClientEvent::Response(_)) => continue,
+            other => panic!("no final response: {other:?}"),
+        }
+    }
+}

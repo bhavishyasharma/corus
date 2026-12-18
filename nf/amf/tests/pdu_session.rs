@@ -6913,3 +6913,58 @@ async fn p_cscfs_from_the_nrf() {
         "the internet DNN's P-CSCF, by its Gm addresses"
     );
 }
+
+/// A P-CSCF registers itself with the NRF, with the DNN it serves and,
+/// as its Gm address, where it listens for SIP; a PDU session on that DNN
+/// gets that address.
+#[tokio::test]
+async fn a_p_cscf_registered_with_the_nrf() {
+    let core = Core::start_with_smf_config(|c| c.dnns[0].p_cscf_discovery = true).await;
+    let mut config = corus_pcscf::Config {
+        nrf: Some(corus_sbi::nrf::NrfConfig {
+            api_root: core.nrf.api_root.clone(),
+            nf_instance_id: None,
+            advertise: None,
+            scp: None,
+            fqdn: None,
+        }),
+        pcscf_info: Some(serde_json::from_value(serde_json::json!({ "dnnList": ["internet"] })).unwrap()),
+        ..Default::default()
+    };
+    config.sip.bind = "127.0.0.1:0".parse().unwrap();
+    let (endpoint, inbound) = corus_sip::Endpoint::bind(corus_pcscf::endpoint_config(&config))
+        .await
+        .unwrap();
+    let pcscf = corus_pcscf::Pcscf::new(endpoint, config).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(pcscf.serve(inbound, async {
+        let _ = stopped.await;
+    }));
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let discovery = format!(
+        "{}/nnrf-disc/v1/nf-instances?target-nf-type=PCSCF&requester-nf-type=SMF",
+        core.nrf.api_root
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let found = client.get::<serde_json::Value>(&discovery).await.unwrap();
+        if found
+            .body
+            .is_some_and(|b| b["nfInstances"].as_array().is_some_and(|i| !i.is_empty()))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the P-CSCF registers");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ims_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let accept = accept_from(&mut gnb, &mut ue).await;
+    assert_eq!(p_cscfs(&accept), (vec![Ipv4Addr::LOCALHOST], vec![]));
+    drop(stop);
+}

@@ -35,6 +35,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+corus-bsf.workspace = true
 corus-icscf.workspace = true
 corus-ims-test.workspace = true
+corus-pcf.workspace = true
 corus-scscf.workspace = true

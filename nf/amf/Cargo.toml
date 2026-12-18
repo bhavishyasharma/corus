@@ -50,6 +50,8 @@ corus-ausf = { path = "../ausf" }
 corus-nef = { path = "../nef" }
 corus-nrf = { path = "../nrf" }
 corus-pcf = { path = "../pcf" }
+corus-pcscf.workspace = true
+corus-sip.workspace = true
 corus-eir = { path = "../eir" }
 corus-nssf = { path = "../nssf" }
 corus-chf = { path = "../chf" }

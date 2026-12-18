@@ -10,7 +10,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::routing::{get, post};
 use common::*;
 use corus_ims_test::{Subscriber, Ue};
-use corus_sip::{ClientEvent, ClientHandle, Dialog, Inbound, Message, Method, Peer, Request, Response, Transport};
+use corus_sip::{Dialog, Inbound, Message, Method, Peer, Transport};
 use http::StatusCode;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -94,54 +94,6 @@ async fn asked(rx: &mut Asked) -> (String, String, Value) {
         .await
         .expect("a request to the BSF or PCF")
         .unwrap()
-}
-
-fn sdp(port: u16) -> String {
-    format!(
-        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
-         m=audio {port} RTP/AVP 96\r\nb=AS:41\r\na=rtpmap:96 AMR-WB/16000\r\n"
-    )
-}
-
-fn invite(from: &Ue, to: &str, pcscf: std::net::SocketAddr) -> Request {
-    let body = sdp(4000);
-    let mut request = parse(format!(
-        "INVITE {to} SIP/2.0\r\nMax-Forwards: 70\r\nRoute: <sip:{pcscf};lr>\r\n\
-         From: <{}>;tag=caller-{}\r\nTo: <{to}>\r\nCall-ID: n5-{}\r\nCSeq: 1 INVITE\r\n\
-         Contact: {}\r\nContent-Length: 0\r\n\r\n",
-        from.subscriber.impu(),
-        corus_cscf::new_tag(),
-        corus_cscf::new_tag(),
-        from.contact(),
-    ));
-    request.set_body(Some("application/sdp"), body.into_bytes());
-    request
-}
-
-/// The callee's answer, with the Record-Route of the request.
-fn answer(request: &Request, status: u16, tag: &str, ue: &Ue, body: Option<String>) -> Response {
-    let mut r = request.response(status, if status == 200 { "OK" } else { "Ringing" });
-    let mut to = request.to().unwrap();
-    to.params.set("tag", Some(tag));
-    r.headers.set("To", to.to_string());
-    r.headers.push("Contact", ue.contact());
-    for v in request.headers.get_all("Record-Route") {
-        r.headers.push("Record-Route", v);
-    }
-    if let Some(body) = body {
-        r.set_body(Some("application/sdp"), body.into_bytes());
-    }
-    r
-}
-
-async fn final_of(h: &mut ClientHandle) -> Response {
-    loop {
-        match timeout(WAIT, h.next()).await.unwrap() {
-            Some(ClientEvent::Response(r)) if r.status >= 200 => return r,
-            Some(ClientEvent::Response(_)) => continue,
-            other => panic!("no final response: {other:?}"),
-        }
-    }
 }
 
 #[tokio::test]
