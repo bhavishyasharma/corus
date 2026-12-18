@@ -6,7 +6,7 @@
 //! - Vendor data `corus-pcscf`: its name, where it listens for SIP and
 //!   its trust domain, a serving SCP, the home network's I-CSCF, and the
 //!   P-Visited-Network-ID it adds, IPsec with UEs, and its `PcscfInfo`
-//!   for the NRF (the DNNs it serves).
+//!   for the NRF (the DNNs it serves), and N5 to the PCF.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
@@ -29,6 +29,8 @@ pub struct VsData {
     pub ipsec: Option<crate::config::IpsecConfig>,
     /// What the NRF publishes about it (TS 29.510 `PcscfInfo`, as JSON).
     pub pcscf_info: Option<corus_sbi_models::NnrfNfManagementPcscfInfo>,
+    /// N5 to the PCF: where its notifications come, and the BSF.
+    pub n5: Option<crate::config::N5Config>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -47,6 +49,13 @@ impl Function for Pcscf {
         let managed = vs.sip.bind;
         let mut sip = vs.sip;
         sip.bind = ctx.listen("sip", "vsData corus-pcscf sip.bind", managed)?;
+        let n5 = match vs.n5 {
+            Some(mut n5) => {
+                n5.bind = ctx.listen("n5", "vsData corus-pcscf n5.bind", n5.bind)?;
+                Some(n5)
+            }
+            None => None,
+        };
         Ok(Config {
             name,
             sip,
@@ -55,6 +64,7 @@ impl Function for Pcscf {
             visited_network_id: vs.visited_network_id,
             ipsec: vs.ipsec,
             pcscf_info: vs.pcscf_info,
+            n5,
         })
     }
 

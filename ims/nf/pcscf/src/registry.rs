@@ -92,6 +92,26 @@ impl Registry {
     }
 
     /// The registrations of an IMPI.
+    /// The registration whose Contact is at `addr`.
+    pub fn by_contact(&self, addr: SocketAddr) -> Option<UeRegistration> {
+        let now = Instant::now();
+        let at = |uri: &Uri| {
+            let sip = uri.as_sip()?;
+            let ip: std::net::IpAddr = match &sip.host {
+                corus_sip::Host::V4(a) => (*a).into(),
+                corus_sip::Host::V6(a) => (*a).into(),
+                corus_sip::Host::Name(_) => return None,
+            };
+            Some(SocketAddr::new(ip, sip.port.unwrap_or(corus_sip::PORT)))
+        };
+        self.by_flow
+            .lock()
+            .expect("registry")
+            .values()
+            .find(|r| r.expires > now && at(&r.contact) == Some(addr))
+            .cloned()
+    }
+
     pub fn by_impi(&self, impi: &str) -> Vec<UeRegistration> {
         self.by_flow
             .lock()

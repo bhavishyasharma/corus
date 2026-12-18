@@ -29,6 +29,34 @@ pub struct Config {
     /// selects it by. Its Gm addresses, which UEs are told, default to
     /// the address UEs reach it at.
     pub pcscf_info: Option<corus_sbi_models::NnrfNfManagementPcscfInfo>,
+    /// N5 to the PCF (TS 29.514): QoS for the media of UEs' sessions.
+    /// Without it, the P-CSCF asks for none.
+    pub n5: Option<N5Config>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct N5Config {
+    /// Where the PCF's notifications come (HTTP); with no specific
+    /// address, the PCF is given the one UEs reach this P-CSCF at.
+    pub bind: SocketAddr,
+    /// A fixed BSF apiRoot; else the BSF is discovered through the NRF.
+    pub bsf: Option<String>,
+    /// A fixed PCF apiRoot, asked without the BSF (one PCF for all).
+    pub pcf: Option<String>,
+    /// The DNN of the UEs' IMS PDU sessions (default `ims`).
+    pub dnn: Option<String>,
+}
+
+impl Default for N5Config {
+    fn default() -> Self {
+        N5Config {
+            bind: SocketAddr::from(([127, 0, 0, 1], 7796)),
+            bsf: None,
+            pcf: None,
+            dnn: None,
+        }
+    }
 }
 
 /// Where the security associations live.
@@ -85,6 +113,7 @@ impl Default for Config {
             visited_network_id: None,
             ipsec: None,
             pcscf_info: None,
+            n5: None,
         }
     }
 }

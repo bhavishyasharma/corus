@@ -27,6 +27,7 @@ pub mod headers;
 pub mod ipsec;
 pub mod managed;
 pub mod media;
+pub mod n5;
 pub mod regevent;
 pub mod registry;
 pub mod secagree;
@@ -64,6 +65,8 @@ pub struct Pcscf {
     pub subscriptions: regevent::Subscriptions,
     /// The security agreements with UEs, if IPsec is configured.
     pub security: Option<Security>,
+    /// N5 to the PCF, if configured.
+    pub n5: Option<Arc<n5::N5>>,
     /// The address the UEs reach this P-CSCF at.
     address: IpAddr,
     /// The Route to the I-CSCF, if configured.
@@ -355,6 +358,9 @@ impl Pcscf {
 
     /// Drops a UE's registration, and its security associations.
     pub(crate) fn forget(&self, flow: SocketAddr) -> Option<UeRegistration> {
+        if let Some(n5) = &self.n5 {
+            n5.forget(flow);
+        }
         let ue = self.registry.remove(flow)?;
         if let (Some(security), Some(a)) = (&self.security, &ue.security) {
             security.release(a);
@@ -372,16 +378,48 @@ impl Pcscf {
         self.proxy.config().uri.port.unwrap_or(corus_sip::PORT)
     }
 
+    /// The N5 session a request of a served UE (at `flow`) belongs to, if
+    /// N5 is configured; `Err` for a request on a dialog this P-CSCF
+    /// released (TS 24.229 §5.2.8.1.3). A BYE ends the session.
+    #[allow(clippy::type_complexity)]
+    fn session(&self, request: &Request, flow: SocketAddr) -> Result<Option<(Arc<n5::N5>, n5::Key)>, ()> {
+        let (Some(n5), Ok(call_id)) = (&self.n5, request.call_id()) else {
+            return Ok(None);
+        };
+        let key = (call_id.to_string(), flow);
+        if n5.released(&key) && request.method != Method::Ack {
+            return Err(());
+        }
+        if request.method == Method::Bye {
+            n5.end(&key);
+            return Ok(None);
+        }
+        Ok(Some((n5.clone(), key)))
+    }
+
     /// A request from a registered UE (TS 24.229 §5.2.6.3).
     async fn originating(self: &Arc<Self>, server: ServerHandle, mut request: Request, ue: &UeRegistration) {
         let in_dialog = headers::in_dialog(&request);
+        let session = match self.session(&request, ue.flow) {
+            Ok(session) => session,
+            Err(()) => {
+                server.respond(reply(&request, 481, "Call/Transaction Does Not Exist"));
+                return;
+            }
+        };
         headers::originating(&mut request, ue, &self.host, in_dialog);
+        if let Some((n5, key)) = &session {
+            n5.request(key, ue.flow.ip(), &request, true);
+        }
         // A UE behind SAs sees this P-CSCF at its protected server port.
         let rewrite = self.protected_port().filter(|_| ue.security.is_some());
         let pcscf = self.clone();
         let options = ForwardOptions {
             record_route: (!in_dialog && creates_dialog(&request.method)).then(|| self.proxy.record_route()),
             on_response: Some(Arc::new(move |r: &mut Response| {
+                if let Some((n5, key)) = &session {
+                    n5.response(key, r, false);
+                }
                 strip_to_untrusted(&mut r.headers);
                 if let Some(port) = rewrite {
                     headers::rewrite_own_record_route(
@@ -405,7 +443,24 @@ impl Pcscf {
     /// responses.
     async fn terminating(self: &Arc<Self>, server: ServerHandle, mut request: Request) {
         let in_dialog = headers::in_dialog(&request);
+        let ue = request
+            .uri
+            .as_sip()
+            .and_then(sip_addr)
+            .and_then(|a| self.registry.by_server(a).or_else(|| self.registry.by_contact(a)));
+        let session = match ue.as_ref().map(|ue| self.session(&request, ue.flow)) {
+            Some(Ok(session)) => session.map(|s| (s, ue.as_ref().map(|u| u.flow.ip()))),
+            Some(Err(())) => {
+                server.respond(reply(&request, 481, "Call/Transaction Does Not Exist"));
+                return;
+            }
+            None => None,
+        };
         headers::terminating(&mut request);
+        if let Some(((n5, key), Some(ip))) = &session {
+            n5.request(key, *ip, &request, false);
+        }
+        let session = session.map(|(s, _)| s);
         let protected_ue = self.protected_port().filter(|_| {
             request
                 .uri
@@ -425,6 +480,9 @@ impl Pcscf {
         let options = ForwardOptions {
             record_route,
             on_response: Some(Arc::new(move |r: &mut Response| {
+                if let Some((n5, key)) = &session {
+                    n5.response(key, r, true);
+                }
                 strip_from_untrusted(&mut r.headers);
                 if protected_ue.is_some() {
                     headers::rewrite_own_record_route(
@@ -551,7 +609,16 @@ impl Pcscf {
         proxy_config.supported = vec!["sec-agree".into()];
         let locator = Arc::new(Locator::new(config.sip.hosts.clone()));
         let proxy = Proxy::new(endpoint.clone(), locator.clone(), proxy_config);
+        let n5 = match &config.n5 {
+            Some(n5) => {
+                let client = SbiClient::for_nf(config.nrf.as_ref())?;
+                let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
+                Some(Arc::new(n5::N5::new(n5.clone(), client, nrf)))
+            }
+            None => None,
+        };
         let pcscf = Arc::new(Pcscf {
+            n5,
             config,
             proxy,
             registry: Registry::default(),
@@ -616,6 +683,28 @@ impl Pcscf {
             corus_cscf::nrf::register(nrf, profile)
         });
 
+        // The PCF's notifications.
+        let n5_task = match &self.n5 {
+            Some(n5) => {
+                let listener = tokio::net::TcpListener::bind(n5.config().bind)
+                    .await
+                    .with_context(|| format!("binding N5 notifications on {}", n5.config().bind))?;
+                let bound = listener.local_addr()?;
+                let ip = if bound.ip().is_unspecified() {
+                    self.address
+                } else {
+                    bound.ip()
+                };
+                n5.set_callback(format!("http://{}", SocketAddr::new(ip, bound.port())));
+                let router = n5::router(Arc::downgrade(&self));
+                Some(tokio::spawn(corus_sbi::server::serve(
+                    listener,
+                    router,
+                    std::future::pending(),
+                )))
+            }
+            None => None,
+        };
         let tu = self.clone();
         let sip_task = tokio::spawn(async move {
             while let Some(item) = inbound.recv().await {
@@ -659,6 +748,9 @@ impl Pcscf {
         shutdown.await;
         sip_task.abort();
         expiry_task.abort();
+        if let Some(task) = n5_task {
+            task.abort();
+        }
         if let Some(registration) = registration {
             registration.stop().await;
         }
