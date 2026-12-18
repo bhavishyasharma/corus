@@ -1,0 +1,309 @@
+//! The Proxy-CSCF (TS 23.228 §4.6.1, TS 24.229 §5.2): the UE's first
+//! contact in the IMS, at the edge of the trust domain.
+//!
+//! - REGISTER: on to the home network's I-CSCF with Path; `ck` and `ik`
+//!   taken out of the challenge; the registration learnt from the 200
+//!   ([`registry`]).
+//! - Requests from a registered UE (by the flow it registered over): its
+//!   identity asserted, and on along its Service-Route.
+//! - Requests from the trust domain: on to the UE, without what may not
+//!   leave the trust domain.
+//! - Anything else is refused.
+//!
+//! The security agreement and IPsec (TS 33.203 §7) are not set up yet:
+//! the S-CSCF challenges every REGISTER, and a UE is known by the
+//! address it registered from.
+
+pub mod config;
+pub mod headers;
+pub mod registry;
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use corus_cscf::proxy::{ResponseHook, overloaded};
+use corus_cscf::trust::{strip_from_untrusted, strip_to_untrusted};
+use corus_cscf::{ForwardOptions, Locator, Proxy, ProxyConfig, Target, TrustDomain, public_identity, reply};
+use corus_sbi::client::SbiClient;
+use corus_sbi::nrf::NrfClient;
+use corus_sip::auth::Auth;
+use corus_sip::{Contacts, Endpoint, Inbound, Method, NameAddr, Request, Response, ServerHandle, Uri};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+pub use config::Config;
+
+use crate::registry::{Registry, UeRegistration};
+
+#[derive(Debug)]
+pub struct Pcscf {
+    pub config: Config,
+    pub proxy: Proxy,
+    pub registry: Registry,
+    pub trust: TrustDomain,
+    /// The Route to the I-CSCF, if configured.
+    icscf: Option<NameAddr>,
+    /// This P-CSCF's host, for icid-generated-at.
+    host: String,
+}
+
+/// Methods whose request outside a dialog creates one: Record-Route.
+fn creates_dialog(method: &Method) -> bool {
+    matches!(method, Method::Invite | Method::Subscribe | Method::Refer)
+}
+
+impl Pcscf {
+    async fn request(self: Arc<Self>, server: ServerHandle) {
+        let Some(_admission) = self.proxy.admit() else {
+            server.respond(overloaded(server.request()));
+            return;
+        };
+        if server.request().method == Method::Cancel {
+            self.proxy.cancel(server);
+            return;
+        }
+        let mut request = server.request().clone();
+        if let Err(r) = self.proxy.validate(&request) {
+            server.respond(r);
+            return;
+        }
+        if self.proxy.preprocess_route(&mut request).is_err() {
+            server.respond(reply(&request, 400, "Bad Request"));
+            return;
+        }
+        let flow = server.peer().addr;
+        if request.method == Method::Register {
+            self.register(server, request, flow).await;
+        } else if let Some(ue) = self.registry.by_flow(flow) {
+            self.originating(server, request, &ue).await;
+        } else if self.trust.trusts(flow.ip()) {
+            self.terminating(server, request).await;
+        } else {
+            tracing::debug!(%flow, method = %request.method, "request from an unregistered UE refused");
+            server.respond(reply(&request, 403, "Forbidden"));
+        }
+    }
+
+    /// A REGISTER (TS 24.229 §5.2.2).
+    async fn register(self: &Arc<Self>, server: ServerHandle, mut request: Request, flow: SocketAddr) {
+        let contact = match request.contacts() {
+            Ok(Some(Contacts::List(list))) if !list.is_empty() => Some(list[0].uri.clone()),
+            Ok(Some(Contacts::Wildcard)) | Ok(None) => None,
+            _ => {
+                server.respond(reply(&request, 400, "Bad Request"));
+                return;
+            }
+        };
+        let Ok(to) = request.to() else {
+            server.respond(reply(&request, 400, "Bad Request"));
+            return;
+        };
+        let impu = public_identity(&to.uri);
+        let impi = request
+            .headers
+            .get("Authorization")
+            .and_then(|a| Auth::parse(a).ok())
+            .and_then(|a| a.username().map(str::to_owned));
+
+        let mut path = self.proxy.record_route();
+        if let Uri::Sip(u) = &mut path.uri {
+            u.user = Some("term".into());
+        }
+        headers::register_out(
+            &mut request,
+            &path,
+            &self.host,
+            self.config.visited_network_id.as_deref(),
+        );
+        let target = match &self.icscf {
+            Some(route) => {
+                request.headers.remove_all("Route");
+                Target::as_is().via_routes(vec![route.clone()])
+            }
+            None => Target::as_is(),
+        };
+
+        let pcscf = self.clone();
+        let hook: ResponseHook = Arc::new(move |r: &mut Response| {
+            match r.status {
+                401 => {
+                    if let (Some(keys), Some(impi)) = (headers::take_keys(r), &impi) {
+                        pcscf.registry.stash_keys(impi, keys.0, keys.1);
+                    }
+                }
+                200..=299 => pcscf.registered(r, flow, impi.clone(), impu.clone(), contact.as_ref()),
+                _ => {}
+            }
+            strip_to_untrusted(&mut r.headers);
+        });
+        let options = ForwardOptions {
+            on_response: Some(hook),
+            ..Default::default()
+        };
+        self.proxy.forward(server, request, vec![target], &options).await;
+    }
+
+    /// The registration a 200 to a REGISTER establishes, refreshes or
+    /// ends (TS 24.229 §5.2.2.1).
+    fn registered(
+        &self,
+        response: &Response,
+        flow: SocketAddr,
+        impi: Option<String>,
+        impu: String,
+        contact: Option<&Uri>,
+    ) {
+        let keys = impi.as_deref().and_then(|i| self.registry.take_keys(i));
+        let registration = contact.and_then(|c| headers::registration_from(response, flow, impi, impu.clone(), c));
+        match registration {
+            Some(mut r) => {
+                r.keys = keys.or_else(|| self.registry.by_flow(flow).and_then(|old| old.keys));
+                tracing::info!(%flow, %impu, "UE registered");
+                self.registry.insert(r);
+            }
+            None => {
+                if self.registry.remove(flow).is_some() {
+                    tracing::info!(%flow, %impu, "UE deregistered");
+                }
+            }
+        }
+    }
+
+    /// A request from a registered UE (TS 24.229 §5.2.6.3).
+    async fn originating(&self, server: ServerHandle, mut request: Request, ue: &UeRegistration) {
+        let in_dialog = headers::in_dialog(&request);
+        headers::originating(&mut request, ue, &self.host, in_dialog);
+        let options = ForwardOptions {
+            record_route: (!in_dialog && creates_dialog(&request.method)).then(|| self.proxy.record_route()),
+            on_response: Some(Arc::new(|r: &mut Response| strip_to_untrusted(&mut r.headers))),
+        };
+        self.proxy
+            .forward(server, request, vec![Target::as_is()], &options)
+            .await;
+    }
+
+    /// A request from the trust domain to a UE (TS 24.229 §5.2.6.4).
+    async fn terminating(&self, server: ServerHandle, mut request: Request) {
+        let in_dialog = headers::in_dialog(&request);
+        headers::terminating(&mut request);
+        let options = ForwardOptions {
+            record_route: (!in_dialog && creates_dialog(&request.method)).then(|| self.proxy.record_route()),
+            on_response: Some(Arc::new(|r: &mut Response| strip_from_untrusted(&mut r.headers))),
+        };
+        self.proxy
+            .forward(server, request, vec![Target::as_is()], &options)
+            .await;
+    }
+}
+
+/// Binds the SIP endpoint and serves until `shutdown` completes.
+pub async fn run<F>(config: Config, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (endpoint, inbound) = Endpoint::bind(corus_sip::Config::new(config.sip.bind))
+        .await
+        .with_context(|| format!("binding SIP on {}", config.sip.bind))?;
+    serve(endpoint, inbound, config, shutdown).await
+}
+
+/// Serves on a bound SIP endpoint until `shutdown` completes, registering
+/// with the NRF (if configured) meanwhile.
+pub async fn serve<F>(
+    endpoint: Endpoint,
+    mut inbound: mpsc::Receiver<Inbound>,
+    config: Config,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let Uri::Sip(uri) = Uri::parse(&config.name).context("the P-CSCF name must be a SIP URI")? else {
+        anyhow::bail!("the P-CSCF name must be a sip: URI");
+    };
+    let icscf = match &config.icscf {
+        Some(name) => match Uri::parse(name).context("the I-CSCF must be a SIP URI")? {
+            Uri::Sip(mut u) => {
+                u.params.set("lr", None);
+                Some(NameAddr::new(Uri::Sip(u)))
+            }
+            _ => anyhow::bail!("the I-CSCF must be a sip: URI"),
+        },
+        None => None,
+    };
+    let sip = endpoint
+        .local_addr(corus_sip::Transport::Udp)
+        .context("no UDP address")?;
+    let host = uri.host.to_string();
+    let trust = TrustDomain::parse(&config.sip.trusted).map_err(anyhow::Error::msg)?;
+    let mut proxy_config = ProxyConfig::new(uri);
+    proxy_config.aliases = config.sip.aliases.clone();
+    // Removed before forwarding (headers::register_out).
+    proxy_config.supported = vec!["sec-agree".into()];
+    let locator = Arc::new(Locator::new(config.sip.hosts.clone()));
+    let proxy = Proxy::new(endpoint, locator, proxy_config);
+
+    let client = SbiClient::for_nf(config.nrf.as_ref())?;
+    let nf_instance_id = config
+        .nrf
+        .as_ref()
+        .and_then(|n| n.nf_instance_id)
+        .unwrap_or_else(Uuid::new_v4);
+    let registration = config.nrf.as_ref().map(|nrf_config| {
+        let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
+        let profile = corus_cscf::nrf::profile(nf_instance_id, corus_cscf::nrf::PCSCF, nrf_config, sip, &[]);
+        corus_cscf::nrf::register(nrf, profile)
+    });
+    let pcscf = Arc::new(Pcscf {
+        config,
+        proxy,
+        registry: Registry::default(),
+        trust,
+        icscf,
+        host,
+    });
+
+    let tu = pcscf.clone();
+    let sip_task = tokio::spawn(async move {
+        while let Some(item) = inbound.recv().await {
+            let p = tu.clone();
+            tokio::spawn(async move {
+                match item {
+                    Inbound::Request(server) => p.request(server).await,
+                    Inbound::Ack(ack, _) => {
+                        if let Err(e) = p.proxy.forward_ack(ack).await {
+                            tracing::debug!(error = %e, "ACK not forwarded");
+                        }
+                    }
+                    Inbound::Response(r, _) => {
+                        if let Err(e) = p.proxy.forward_response(r).await {
+                            tracing::debug!(error = %e, "response not forwarded");
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let expiry = pcscf.clone();
+    let expiry_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let gone = expiry.registry.expire(Instant::now());
+            if gone > 0 {
+                tracing::info!(gone, "UE registrations expired");
+            }
+        }
+    });
+    tracing::info!(%sip, name = pcscf.config.name, %nf_instance_id, "P-CSCF serving");
+    shutdown.await;
+    sip_task.abort();
+    expiry_task.abort();
+    if let Some(registration) = registration {
+        registration.stop().await;
+    }
+    Ok(())
+}

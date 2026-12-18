@@ -86,6 +86,7 @@ async fn tu(proxy: &Proxy, server: ServerHandle) {
     };
     let options = ForwardOptions {
         record_route: (request.method == Method::Invite).then(|| proxy.record_route()),
+        ..Default::default()
     };
     proxy.forward(server, request, targets, &options).await;
 }

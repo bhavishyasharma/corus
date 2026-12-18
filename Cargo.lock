@@ -1014,6 +1014,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-pcscf"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "corus-cscf",
+ "corus-icscf",
+ "corus-ims-test",
+ "corus-sbi",
+ "corus-scscf",
+ "corus-sip",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "corus-pfcp"
 version = "0.0.0"
 dependencies = [

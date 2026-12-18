@@ -16,6 +16,7 @@ publish = false
 corus-crypto = { path = "crates/crypto" }
 corus-cscf = { path = "ims/crates/cscf" }
 corus-icscf = { path = "ims/nf/icscf" }
+corus-pcscf = { path = "ims/nf/pcscf" }
 corus-scscf = { path = "ims/nf/scscf" }
 corus-sip = { path = "ims/crates/sip" }
 corus-mns = { path = "crates/mns" }

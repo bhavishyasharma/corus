@@ -94,11 +94,27 @@ impl Target {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+/// A change made to each response before it is relayed upstream.
+pub type ResponseHook = Arc<dyn Fn(&mut Response) + Send + Sync>;
+
+#[derive(Clone, Default)]
 pub struct ForwardOptions {
     /// A Record-Route to add (§16.6 step 4), such as
     /// [`Proxy::record_route`].
     pub record_route: Option<NameAddr>,
+    /// Applied to every response relayed upstream (§16.7 step 9 lets a
+    /// proxy change them): provisional, 2xx and the best final one. The
+    /// final response `forward` returns is the changed one.
+    pub on_response: Option<ResponseHook>,
+}
+
+impl std::fmt::Debug for ForwardOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardOptions")
+            .field("record_route", &self.record_route)
+            .field("on_response", &self.on_response.is_some())
+            .finish()
+    }
 }
 
 /// A request [`Proxy::forward_or_return`] gives back: the best final
@@ -319,6 +335,7 @@ impl Proxy {
         let collect = Collector {
             server: Some(server),
             retry,
+            hook: options.on_response.clone(),
             request,
             invite,
             branches,
@@ -645,6 +662,7 @@ struct Collector {
     server: Option<ServerHandle>,
     /// Which best final responses go back rather than upstream.
     retry: fn(&Response) -> bool,
+    hook: Option<ResponseHook>,
     request: Request,
     invite: bool,
     /// How many branches there are; each reports one final response.
@@ -665,11 +683,13 @@ impl Collector {
             let status = response.status;
             if status < 200 {
                 if !sent {
+                    let response = self.changed(response);
                     self.respond(response);
                 }
                 continue;
             }
             if (200..300).contains(&status) {
+                let response = self.changed(response);
                 // Every 2xx to an INVITE goes upstream (§16.7 step 5).
                 if !sent || self.invite {
                     self.respond(response.clone());
@@ -711,8 +731,16 @@ impl Collector {
             let _ = tx.send(Err(Box::new(Returned { response: best, server })));
             return;
         }
+        let best = self.changed(best);
         self.respond(best.clone());
         self.finish(best);
+    }
+
+    fn changed(&self, mut response: Response) -> Response {
+        if let Some(hook) = &self.hook {
+            hook(&mut response);
+        }
+        response
     }
 
     fn respond(&self, response: Response) {
@@ -825,6 +853,7 @@ mod tests {
             .via_routes(vec![NameAddr::parse("<sip:icscf.ims.example;lr>").unwrap()]);
         let options = ForwardOptions {
             record_route: Some(NameAddr::parse("<sip:scscf.ims.example;lr>").unwrap()),
+            ..Default::default()
         };
         let mut p = prepare(&r, target, &options);
         assert_eq!(p.headers.get("Max-Forwards"), Some("69"));
