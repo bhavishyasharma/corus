@@ -5,16 +5,21 @@
 //! exposure subscriptions to that AMF ([`crate::ee`]); the AMF purges the
 //! UE's context by setting `purgeFlag` in it (§5.3.2.4.2), after which the
 //! UDM no longer counts that AMF as serving the UE.
+//!
+//! P-CSCF restoration (§5.3.2.7, §5.3.2.8; TS 23.380 §5.8.4): the HSS
+//! asks (`restore-pcscf`), and the UDM notifies the NFs registered for the
+//! UE with a `pcscfRestorationCallbackUri`: the SMFs of its IMS sessions,
+//! or else its AMF.
 
 use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
-    Amf3GppAccessRegistrationModification, NudmUecmAmf3GppAccessRegistration, NudmUecmSmfRegistration,
+    Amf3GppAccessRegistrationModification, NudmUecmAmf3GppAccessRegistration, NudmUecmSmfRegistration, TriggerRequest,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::Value;
@@ -37,6 +42,7 @@ pub fn router(udm: Arc<Udm>) -> Router {
             &format!("{BASE_PATH}/{{ueId}}/registrations/smf-registrations/{{pduSessionId}}"),
             get(get_smf_registration).put(register_smf).delete(deregister_smf),
         )
+        .route(&format!("{BASE_PATH}/restore-pcscf"), post(restore_pcscf))
         .with_state(udm)
 }
 
@@ -113,6 +119,57 @@ async fn deregister_smf(
         .delete(&format!("{supi}/context-data/smf-registrations/{psi}"))
         .await?;
     tracing::info!(%supi, psi, "SMF deregistered for a PDU session");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `P-CSCF-RestorationTrigger` (`POST /restore-pcscf`, §5.3.2.8): each
+/// SMF registered for the UE with a `pcscfRestorationCallbackUri` is sent
+/// a `PcscfRestorationNotification` (§5.3.2.7); with none, the AMF, if
+/// it gave one. 204 once one of them has taken it; 404
+/// `CONTEXT_NOT_FOUND` if none could.
+async fn restore_pcscf(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> Result<StatusCode, SbiError> {
+    let request: TriggerRequest = serde_json::from_value(body.clone()).map_err(|e| {
+        let cause = if e.to_string().starts_with("missing field") {
+            Cause::MandatoryIeMissing
+        } else {
+            Cause::MandatoryIeIncorrect
+        };
+        SbiError::new(cause, format!("TriggerRequest: {e}"))
+    })?;
+    let supi = request.supi.to_string();
+    let callback = |r: &Value| r["pcscfRestorationCallbackUri"].as_str().map(str::to_string);
+    let mut targets: Vec<String> = udm
+        .udr
+        .get(&format!("{supi}/context-data/smf-registrations"))
+        .await?
+        .and_then(|l| l.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(callback)
+        .collect();
+    if targets.is_empty()
+        && let Some(amf) = udm.udr.get(&format!("{supi}/context-data/amf-3gpp-access")).await?
+        && amf["purgeFlag"] != Value::Bool(true)
+    {
+        targets.extend(callback(&amf));
+    }
+    let mut notification = serde_json::json!({ "supi": supi });
+    if !body["failedPcscf"].is_null() {
+        notification["failedPcscf"] = body["failedPcscf"].clone();
+    }
+    let mut taken = false;
+    for target in &targets {
+        match udm.client.post::<_, Value>(target, &notification).await {
+            Ok(_) => taken = true,
+            Err(e) => tracing::warn!(%supi, %target, error = %e, "P-CSCF restoration notification failed"),
+        }
+    }
+    if !taken {
+        return Err(context_not_found(format!(
+            "no NF registered for {supi} takes P-CSCF restoration"
+        )));
+    }
+    tracing::info!(%supi, notified = targets.len(), "P-CSCF restoration");
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -22,6 +22,8 @@ const S2: &str = "sip:scscf2.ims.mnc001.mcc001.3gppnetwork.org";
 
 struct Core {
     hss: String,
+    /// The UDM's apiRoot.
+    udm: String,
     client: SbiClient,
     _stops: Vec<oneshot::Sender<()>>,
 }
@@ -85,6 +87,7 @@ impl Core {
         let mut udm_config = corus_udm::Config::default();
         udm_config.udr.api_root = Some(udr_root);
         tokio::spawn(corus_udm::serve(udm, udm_config, stop()));
+        let udm = udm_root.clone();
 
         let (hss, hss_root) = listener().await;
         let mut config = corus_hss::Config {
@@ -103,6 +106,7 @@ impl Core {
 
         Core {
             hss: hss_root,
+            udm,
             client: SbiClient::new().unwrap(),
             _stops: stops,
         }
@@ -430,4 +434,77 @@ async fn subscriber_data() {
             Some("UNSUPPORTED_SIP_AUTHENTICATION_SCHEME")
         )
     );
+}
+
+/// UDM/HSS based P-CSCF restoration (TS 23.380 §5.8.4.2): the S-CSCF's
+/// unregistration with `pcscfRestorationIndicator` has the UDM notify the
+/// SMF of the UE's IMS session, and the UE is then registered for
+/// unregistered services only. With no NF to take it, the HSS refuses
+/// and nothing changes.
+#[tokio::test]
+async fn p_cscf_restoration() {
+    let core = Core::start().await;
+    let register = |kind: &str, restoring: bool| {
+        let mut body = json!({ "imsRegistrationType": kind, "cscfServerName": S1, "impi": IMPI });
+        if restoring {
+            body["pcscfRestorationIndicator"] = json!(true);
+        }
+        body
+    };
+    let impu = format!("impu-{SIP_IMPU}");
+    core.register(&impu, register("INITIAL_REGISTRATION", false))
+        .await
+        .unwrap();
+    assert_eq!(core.status(SIP_IMPU).await, "REGISTERED");
+
+    // No SMF has said it takes P-CSCF restoration.
+    let err = problem(
+        core.register(&impu, register("UNREGISTERED_USER", true))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        (err.status, err.cause()),
+        (StatusCode::NOT_FOUND, Some("CONTEXT_NOT_FOUND"))
+    );
+    assert_eq!(core.status(SIP_IMPU).await, "REGISTERED", "unchanged");
+
+    // Only on an unregistration or administrative deregistration.
+    let err = problem(
+        core.register(&impu, register("RE_REGISTRATION", true))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+    // The SMF of the UE's IMS session registers at the UDM with a callback.
+    let (smf, mut notified) = callback().await;
+    core.client
+        .put::<_, Value>(
+            &format!("{}/nudm-uecm/v1/{SUPI}/registrations/smf-registrations/1", core.udm),
+            &json!({
+                "smfInstanceId": "5f8e7c1a-0000-4000-8000-000000000002",
+                "pduSessionId": 1,
+                "singleNssai": { "sst": 1 },
+                "dnn": "ims",
+                "plmnId": { "mcc": "001", "mnc": "01" },
+                "pcscfRestorationCallbackUri": smf,
+            }),
+        )
+        .await
+        .unwrap();
+    let (status, body) = core.register(&impu, register("UNREGISTERED_USER", true)).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.unwrap().get("pcscfRestorationIndicator").is_none(), "not kept");
+    assert_eq!(notified.recv().await.unwrap(), json!({ "supi": SUPI }));
+    assert_eq!(core.status(SIP_IMPU).await, "REGISTERED_UNREG_SERVICES");
+
+    // Or deregistered, by IMPI.
+    let (status, _) = core
+        .register(&format!("impi-{IMPI}"), register("ADMINISTRATIVE_DEREGISTRATION", true))
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(notified.recv().await.unwrap(), json!({ "supi": SUPI }));
+    assert_eq!(core.status(SIP_IMPU).await, "NOT_REGISTERED");
 }

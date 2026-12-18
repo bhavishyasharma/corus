@@ -69,8 +69,15 @@ pub struct Hss {
 }
 
 impl Hss {
-    /// The UDM to use: configured, or else discovered through the NRF.
+    /// The UDM for vectors (`Nudm_UEAU`): configured, or else discovered
+    /// through the NRF.
     pub async fn udm_api_root(&self) -> Result<String, SbiError> {
+        self.udm_service_root("nudm-ueau").await
+    }
+
+    /// The apiRoot of the UDM for `service`: configured, or found
+    /// through the NRF.
+    pub async fn udm_service_root(&self, service: &str) -> Result<String, SbiError> {
         if let Some(root) = &self.config.udm.api_root {
             return Ok(root.trim_end_matches('/').to_string());
         }
@@ -80,7 +87,7 @@ impl Hss {
                 "no UDM configured and no NRF to discover one",
             ));
         };
-        match nrf.discover_api_root("UDM", "HSS", "nudm-ueau").await {
+        match nrf.discover_api_root("UDM", "HSS", service).await {
             Ok(Some(root)) => Ok(root),
             Ok(None) => Err(SbiError::new(Cause::SystemFailure, "no UDM found through the NRF")),
             Err(e) => {

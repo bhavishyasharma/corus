@@ -50,3 +50,23 @@ pub async fn ims_aka_vectors(
         }
     }
 }
+
+/// `Nudm_UECM` P-CSCF-RestorationTrigger (TS 29.503 §5.3.2.8; TS 23.380
+/// §5.8.4.2 steps 1-5): the UDM tells the SMFs of the UE's IMS sessions,
+/// or its AMF. An error if none of them takes it: the UDM's answer (404
+/// `CONTEXT_NOT_FOUND`) passed on.
+pub async fn restore_pcscf(hss: &Hss, supi: &str) -> Result<(), SbiError> {
+    let root = hss.udm_service_root("nudm-uecm").await?;
+    let url = format!("{root}/nudm-uecm/v1/restore-pcscf");
+    match hss.client.post::<_, Value>(&url, &json!({ "supi": supi })).await {
+        Ok(_) => Ok(()),
+        Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => Err(p),
+        Err(e) => {
+            tracing::error!(%supi, error = %e, "P-CSCF-RestorationTrigger failed");
+            Err(SbiError::new(
+                Cause::SystemFailure,
+                "the UDM could not trigger P-CSCF restoration",
+            ))
+        }
+    }
+}

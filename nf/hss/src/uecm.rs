@@ -141,6 +141,13 @@ pub(crate) fn selection_assistance(hss: &Hss) -> Value {
 /// Another S-CSCF may take over only with `scscfReselectionIndicator`;
 /// the old one is then told (`NEW_SERVER_ASSIGNED`). Otherwise 403
 /// `IDENTITY_ALREADY_REGISTERED`, naming the assigned S-CSCF.
+///
+/// With `pcscfRestorationIndicator` (only on `UNREGISTERED_USER` or
+/// `ADMINISTRATIVE_DEREGISTRATION`), the UE's P-CSCF failed: the HSS has
+/// the UDM trigger P-CSCF restoration (TS 23.380 §5.8.4.2, §5.4.2.1 step
+/// 5), then makes the change, so a registered UE becomes
+/// `REGISTERED_UNREG_SERVICES` on `UNREGISTERED_USER`. If no NF takes the
+/// restoration, the UDM's error, and nothing changes.
 async fn scscf_registration(
     State(hss): State<Arc<Hss>>,
     Path(ims_ue_id): Path<String>,
@@ -177,15 +184,34 @@ async fn scscf_registration(
     }
 
     let registration_type = request.ims_registration_type.to_string();
+    let restoring = request.pcscf_restoration_indicator == Some(true);
+    if restoring {
+        if !matches!(
+            registration_type.as_str(),
+            "UNREGISTERED_USER" | "ADMINISTRATIVE_DEREGISTRATION"
+        ) {
+            return Err(SbiError::new(
+                Cause::MandatoryIeIncorrect,
+                format!("P-CSCF restoration on {registration_type}"),
+            )
+            .with_invalid_param("/pcscfRestorationIndicator", "not with this imsRegistrationType"));
+        }
+        crate::udm::restore_pcscf(&hss, &subscriber.supi).await?;
+        tracing::info!(supi = %subscriber.supi, %identity, scscf, "P-CSCF restoration triggered");
+    }
     match registration_type.as_str() {
         "INITIAL_REGISTRATION" | "RE_REGISTRATION" | "UNREGISTERED_USER" => {
             let Identity::Impu(impu) = &identity else {
                 return Err(error_in_registration_type(&registration_type));
             };
-            if registration_type == "UNREGISTERED_USER" && previous.is_none() && registered(stored) {
+            if registration_type == "UNREGISTERED_USER" && previous.is_none() && registered(stored) && !restoring {
                 return Ok(Json(stored.cloned()).into_response());
             }
             let mut document = serde_json::to_value(&request).expect("models serialise");
+            // A request, not state.
+            if let Some(d) = document.as_object_mut() {
+                d.remove("pcscfRestorationIndicator");
+            }
             if request.impi.is_none()
                 && let Some(impi) = subscriber.impis.first()
             {
