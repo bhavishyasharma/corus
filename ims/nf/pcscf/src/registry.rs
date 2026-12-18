@@ -29,6 +29,8 @@ pub struct UeRegistration {
     /// CK and IK from the challenge, for the security associations
     /// (TS 33.203 §7): kept, not used until IPsec is.
     pub keys: Option<Keys>,
+    /// The Call-ID of this P-CSCF's reg event subscription for the UE.
+    pub subscription: Option<String>,
 }
 
 impl UeRegistration {

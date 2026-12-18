@@ -102,15 +102,18 @@ impl Registrar {
             .insert(registration.impi.clone(), registration);
     }
 
-    /// Drops expired bindings and challenges. Returns the IMPIs left with
-    /// no binding, whose registrations are removed.
-    pub fn expire(&self, now: Instant) -> Vec<String> {
+    /// Drops expired bindings and challenges. Returns the registrations
+    /// left with no binding, which are removed.
+    pub fn expire(&self, now: Instant) -> Vec<Registration> {
         self.pending.lock().expect("pending").retain(|_, p| p.expires > now);
+        let mut registrations = self.registrations.lock().expect("registrations");
         let mut gone = Vec::new();
-        self.registrations.lock().expect("registrations").retain(|impi, r| {
+        for r in registrations.values_mut() {
             r.bindings.retain(|b| b.expires > now);
+        }
+        registrations.retain(|_, r| {
             if r.bindings.is_empty() {
-                gone.push(impi.clone());
+                gone.push(r.clone());
                 false
             } else {
                 true
@@ -284,7 +287,9 @@ async fn handle(scscf: &Scscf, server: &ServerHandle, request: &Request) -> Resp
 
     if bindings.is_empty() {
         if existing.is_some() {
-            registrar.remove(&impi);
+            if let Some(gone) = registrar.remove(&impi) {
+                scscf.notifier.ended(scscf, &gone, crate::regevent::Ended::Unregistered);
+            }
             let body = json!({
                 "imsRegistrationType": "USER_DEREGISTRATION",
                 "cscfServerName": scscf.config.name,
@@ -317,7 +322,8 @@ async fn handle(scscf: &Scscf, server: &ServerHandle, request: &Request) -> Resp
         },
     };
     let response = ok(scscf, request, &registration, &path);
-    registrar.store(registration);
+    registrar.store(registration.clone());
+    scscf.notifier.changed(scscf, &registration);
     tracing::info!(%impi, %impu, "registered");
     response
 }

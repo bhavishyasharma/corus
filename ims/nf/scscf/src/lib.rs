@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod hss;
+pub mod regevent;
 pub mod registrar;
 pub mod session;
 
@@ -49,6 +50,7 @@ pub struct Scscf {
     pub proxy: Proxy,
     pub hss: Hss,
     pub registrar: Registrar,
+    pub notifier: regevent::Notifier,
     pub trust: TrustDomain,
     /// The Route to the I-CSCF, if configured.
     pub icscf: Option<corus_sip::NameAddr>,
@@ -56,9 +58,15 @@ pub struct Scscf {
     /// Where the HSS notifies deregistrations.
     pub callback_uri: String,
     ue_locks: Vec<tokio::sync::Mutex<()>>,
+    me: std::sync::Weak<Scscf>,
 }
 
 impl Scscf {
+    /// A handle to this S-CSCF for tasks that may outlive a request.
+    pub fn self_handle(&self) -> std::sync::Weak<Scscf> {
+        self.me.clone()
+    }
+
     fn ue_lock(&self, impi: &str) -> &tokio::sync::Mutex<()> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -122,8 +130,18 @@ impl Scscf {
             Method::Register => server.respond(reply(&request, 403, "Forbidden")),
             Method::Options if self.proxy.is_me(&request.uri) || self.serves_domain(&request.uri) => {
                 let mut r = reply(&request, 200, "OK");
-                r.headers.push("Allow", "REGISTER, OPTIONS, CANCEL, ACK");
+                r.headers.push("Allow", "REGISTER, OPTIONS, CANCEL, ACK, SUBSCRIBE");
                 server.respond(r);
+            }
+            Method::Subscribe
+                if regevent::is_reg_subscribe(&request)
+                    && (request.to().ok().is_some_and(|t| t.tag().is_some())
+                        || self
+                            .registrar
+                            .by_impu(&corus_cscf::public_identity(&request.uri))
+                            .is_some()) =>
+            {
+                regevent::subscribe(&self, server, request).await;
             }
             _ if originating => session::originating(&self, server, request).await,
             _ if self.names_user(&request.uri) => session::terminating(&self, server, request).await,
@@ -214,7 +232,7 @@ where
         .map_or(sbi, |n| corus_sbi::nrf::advertised_addr(n, sbi));
     let callback_uri = format!("{}://{advertised}{DEREG_CALLBACK}", corus_sbi::tls::scheme());
 
-    let scscf = Arc::new(Scscf {
+    let scscf = Arc::new_cyclic(|me| Scscf {
         hss: Hss::new(client, nrf, config.hss.api_root.clone()),
         config,
         proxy,
@@ -224,6 +242,8 @@ where
         nf_instance_id,
         callback_uri,
         ue_locks: (0..UE_LOCKS).map(|_| Default::default()).collect(),
+        notifier: regevent::Notifier::default(),
+        me: me.clone(),
     });
 
     let sip = scscf.clone();
@@ -271,8 +291,12 @@ async fn expire(scscf: Arc<Scscf>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tick.tick().await;
-        for impi in scscf.registrar.expire(Instant::now()) {
+        let now = Instant::now();
+        scscf.notifier.expire(now);
+        for registration in scscf.registrar.expire(now) {
+            let impi = registration.impi.clone();
             tracing::info!(%impi, "registration expired");
+            scscf.notifier.ended(&scscf, &registration, regevent::Ended::Expired);
             let body = json!({
                 "imsRegistrationType": "TIMEOUT_DEREGISTRATION",
                 "cscfServerName": scscf.config.name,
@@ -300,8 +324,11 @@ async fn deregistered(State(scscf): State<Arc<Scscf>>, axum::Json(body): axum::J
         impis.extend(more.iter().filter_map(|i| i.as_str().map(str::to_owned)));
     }
     for impi in impis {
-        if scscf.registrar.remove(&impi).is_some() {
+        if let Some(registration) = scscf.registrar.remove(&impi) {
             tracing::info!(%impi, %reason, "deregistered by the HSS");
+            scscf
+                .notifier
+                .ended(&scscf, &registration, regevent::Ended::Deactivated);
         }
     }
     StatusCode::NO_CONTENT

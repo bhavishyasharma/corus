@@ -1025,6 +1025,7 @@ dependencies = [
  "corus-scscf",
  "corus-sip",
  "serde",
+ "serde_json",
  "tokio",
  "toml",
  "tracing",

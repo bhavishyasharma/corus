@@ -26,3 +26,4 @@ uuid.workspace = true
 corus-icscf.workspace = true
 corus-ims-test.workspace = true
 corus-scscf.workspace = true
+serde_json.workspace = true

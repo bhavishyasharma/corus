@@ -191,7 +191,7 @@ impl Proxy {
         &self.endpoint
     }
 
-    pub fn locator(&self) -> &Locator {
+    pub fn locator(&self) -> &Arc<Locator> {
         &self.locator
     }
 

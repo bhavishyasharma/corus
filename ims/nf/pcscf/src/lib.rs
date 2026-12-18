@@ -9,6 +9,9 @@
 //! - Requests from the trust domain: on to the UE, without what may not
 //!   leave the trust domain.
 //! - Anything else is refused.
+//! - Each newly registered UE's registration state watched through the
+//!   reg event package ([`regevent`]); a UE the network deregisters is
+//!   dropped.
 //!
 //! The security agreement and IPsec (TS 33.203 §7) are not set up yet:
 //! the S-CSCF challenges every REGISTER, and a UE is known by the
@@ -16,6 +19,7 @@
 
 pub mod config;
 pub mod headers;
+pub mod regevent;
 pub mod registry;
 
 use std::future::Future;
@@ -44,6 +48,8 @@ pub struct Pcscf {
     pub proxy: Proxy,
     pub registry: Registry,
     pub trust: TrustDomain,
+    /// The reg event subscriptions, one per registered UE.
+    pub subscriptions: regevent::Subscriptions,
     /// The Route to the I-CSCF, if configured.
     icscf: Option<NameAddr>,
     /// This P-CSCF's host, for icid-generated-at.
@@ -75,7 +81,9 @@ impl Pcscf {
             return;
         }
         let flow = server.peer().addr;
-        if request.method == Method::Register {
+        if regevent::is_reg_notify(&request) && self.proxy.is_me(&request.uri) {
+            self.notified(server, request);
+        } else if request.method == Method::Register {
             self.register(server, request, flow).await;
         } else if let Some(ue) = self.registry.by_flow(flow) {
             self.originating(server, request, &ue).await;
@@ -149,7 +157,7 @@ impl Pcscf {
     /// The registration a 200 to a REGISTER establishes, refreshes or
     /// ends (TS 24.229 §5.2.2.1).
     fn registered(
-        &self,
+        self: &Arc<Self>,
         response: &Response,
         flow: SocketAddr,
         impi: Option<String>,
@@ -160,8 +168,13 @@ impl Pcscf {
         let registration = contact.and_then(|c| headers::registration_from(response, flow, impi, impu.clone(), c));
         match registration {
             Some(mut r) => {
-                r.keys = keys.or_else(|| self.registry.by_flow(flow).and_then(|old| old.keys));
+                let old = self.registry.by_flow(flow);
+                r.keys = keys.or_else(|| old.as_ref().and_then(|o| o.keys));
+                r.subscription = old.and_then(|o| o.subscription);
                 tracing::info!(%flow, %impu, "UE registered");
+                if r.subscription.is_none() {
+                    r.subscription = regevent::subscribe(self, &r);
+                }
                 self.registry.insert(r);
             }
             None => {
@@ -214,96 +227,114 @@ where
 /// with the NRF (if configured) meanwhile.
 pub async fn serve<F>(
     endpoint: Endpoint,
-    mut inbound: mpsc::Receiver<Inbound>,
+    inbound: mpsc::Receiver<Inbound>,
     config: Config,
     shutdown: F,
 ) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let Uri::Sip(uri) = Uri::parse(&config.name).context("the P-CSCF name must be a SIP URI")? else {
-        anyhow::bail!("the P-CSCF name must be a sip: URI");
-    };
-    let icscf = match &config.icscf {
-        Some(name) => match Uri::parse(name).context("the I-CSCF must be a SIP URI")? {
-            Uri::Sip(mut u) => {
-                u.params.set("lr", None);
-                Some(NameAddr::new(Uri::Sip(u)))
-            }
-            _ => anyhow::bail!("the I-CSCF must be a sip: URI"),
-        },
-        None => None,
-    };
-    let sip = endpoint
-        .local_addr(corus_sip::Transport::Udp)
-        .context("no UDP address")?;
-    let host = uri.host.to_string();
-    let trust = TrustDomain::parse(&config.sip.trusted).map_err(anyhow::Error::msg)?;
-    let mut proxy_config = ProxyConfig::new(uri);
-    proxy_config.aliases = config.sip.aliases.clone();
-    // Removed before forwarding (headers::register_out).
-    proxy_config.supported = vec!["sec-agree".into()];
-    let locator = Arc::new(Locator::new(config.sip.hosts.clone()));
-    let proxy = Proxy::new(endpoint, locator, proxy_config);
+    Pcscf::new(endpoint, config)?.serve(inbound, shutdown).await
+}
 
-    let client = SbiClient::for_nf(config.nrf.as_ref())?;
-    let nf_instance_id = config
-        .nrf
-        .as_ref()
-        .and_then(|n| n.nf_instance_id)
-        .unwrap_or_else(Uuid::new_v4);
-    let registration = config.nrf.as_ref().map(|nrf_config| {
-        let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
-        let profile = corus_cscf::nrf::profile(nf_instance_id, corus_cscf::nrf::PCSCF, nrf_config, sip, &[]);
-        corus_cscf::nrf::register(nrf, profile)
-    });
-    let pcscf = Arc::new(Pcscf {
-        config,
-        proxy,
-        registry: Registry::default(),
-        trust,
-        icscf,
-        host,
-    });
-
-    let tu = pcscf.clone();
-    let sip_task = tokio::spawn(async move {
-        while let Some(item) = inbound.recv().await {
-            let p = tu.clone();
-            tokio::spawn(async move {
-                match item {
-                    Inbound::Request(server) => p.request(server).await,
-                    Inbound::Ack(ack, _) => {
-                        if let Err(e) = p.proxy.forward_ack(ack).await {
-                            tracing::debug!(error = %e, "ACK not forwarded");
-                        }
-                    }
-                    Inbound::Response(r, _) => {
-                        if let Err(e) = p.proxy.forward_response(r).await {
-                            tracing::debug!(error = %e, "response not forwarded");
-                        }
-                    }
+impl Pcscf {
+    /// A P-CSCF on a bound SIP endpoint, not yet serving.
+    pub fn new(endpoint: Endpoint, config: Config) -> anyhow::Result<Arc<Pcscf>> {
+        let Uri::Sip(uri) = Uri::parse(&config.name).context("the P-CSCF name must be a SIP URI")? else {
+            anyhow::bail!("the P-CSCF name must be a sip: URI");
+        };
+        let icscf = match &config.icscf {
+            Some(name) => match Uri::parse(name).context("the I-CSCF must be a SIP URI")? {
+                Uri::Sip(mut u) => {
+                    u.params.set("lr", None);
+                    Some(NameAddr::new(Uri::Sip(u)))
                 }
-            });
-        }
-    });
-    let expiry = pcscf.clone();
-    let expiry_task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            tick.tick().await;
-            let gone = expiry.registry.expire(Instant::now());
-            if gone > 0 {
-                tracing::info!(gone, "UE registrations expired");
-            }
-        }
-    });
-    tracing::info!(%sip, name = pcscf.config.name, %nf_instance_id, "P-CSCF serving");
-    shutdown.await;
-    sip_task.abort();
-    expiry_task.abort();
-    if let Some(registration) = registration {
-        registration.stop().await;
+                _ => anyhow::bail!("the I-CSCF must be a sip: URI"),
+            },
+            None => None,
+        };
+        let host = uri.host.to_string();
+        let trust = TrustDomain::parse(&config.sip.trusted).map_err(anyhow::Error::msg)?;
+        let mut proxy_config = ProxyConfig::new(uri);
+        proxy_config.aliases = config.sip.aliases.clone();
+        // Removed before forwarding (headers::register_out).
+        proxy_config.supported = vec!["sec-agree".into()];
+        let locator = Arc::new(Locator::new(config.sip.hosts.clone()));
+        let proxy = Proxy::new(endpoint, locator, proxy_config);
+        Ok(Arc::new(Pcscf {
+            config,
+            proxy,
+            registry: Registry::default(),
+            trust,
+            subscriptions: regevent::Subscriptions::default(),
+            icscf,
+            host,
+        }))
     }
-    Ok(())
+
+    /// Serves the requests of `inbound` until `shutdown` completes,
+    /// registering with the NRF (if configured) meanwhile.
+    pub async fn serve<F>(self: Arc<Self>, mut inbound: mpsc::Receiver<Inbound>, shutdown: F) -> anyhow::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let sip = self
+            .proxy
+            .endpoint()
+            .local_addr(corus_sip::Transport::Udp)
+            .context("no UDP address")?;
+        let client = SbiClient::for_nf(self.config.nrf.as_ref())?;
+        let nf_instance_id = self
+            .config
+            .nrf
+            .as_ref()
+            .and_then(|n| n.nf_instance_id)
+            .unwrap_or_else(Uuid::new_v4);
+        let registration = self.config.nrf.as_ref().map(|nrf_config| {
+            let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
+            let profile = corus_cscf::nrf::profile(nf_instance_id, corus_cscf::nrf::PCSCF, nrf_config, sip, &[]);
+            corus_cscf::nrf::register(nrf, profile)
+        });
+
+        let tu = self.clone();
+        let sip_task = tokio::spawn(async move {
+            while let Some(item) = inbound.recv().await {
+                let p = tu.clone();
+                tokio::spawn(async move {
+                    match item {
+                        Inbound::Request(server) => p.request(server).await,
+                        Inbound::Ack(ack, _) => {
+                            if let Err(e) = p.proxy.forward_ack(ack).await {
+                                tracing::debug!(error = %e, "ACK not forwarded");
+                            }
+                        }
+                        Inbound::Response(r, _) => {
+                            if let Err(e) = p.proxy.forward_response(r).await {
+                                tracing::debug!(error = %e, "response not forwarded");
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let expiry = self.clone();
+        let expiry_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let gone = expiry.registry.expire(Instant::now());
+                if gone > 0 {
+                    tracing::info!(gone, "UE registrations expired");
+                }
+            }
+        });
+        tracing::info!(%sip, name = self.config.name, %nf_instance_id, "P-CSCF serving");
+        shutdown.await;
+        sip_task.abort();
+        expiry_task.abort();
+        if let Some(registration) = registration {
+            registration.stop().await;
+        }
+        Ok(())
+    }
 }

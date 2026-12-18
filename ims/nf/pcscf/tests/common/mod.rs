@@ -18,6 +18,10 @@ pub const WAIT: Duration = Duration::from_secs(10);
 
 pub struct Net {
     pub pcscf: SocketAddr,
+    /// The P-CSCF itself, to look at what it keeps.
+    pub nf: std::sync::Arc<corus_pcscf::Pcscf>,
+    /// The S-CSCF's SBI apiRoot.
+    pub scscf_sbi: String,
     pub core: Core,
     _stops: Vec<oneshot::Sender<()>>,
 }
@@ -60,6 +64,7 @@ pub async fn start(subscribers: &[Subscriber]) -> Net {
         ..Default::default()
     };
     let sbi = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scscf_sbi = format!("http://{}", sbi.local_addr().unwrap());
     tokio::spawn(corus_scscf::serve(s, s_in, sbi, scscf, stop()));
 
     let icscf = corus_icscf::Config {
@@ -81,9 +86,12 @@ pub async fn start(subscribers: &[Subscriber]) -> Net {
         ..Default::default()
     };
     config.sip.trusted = vec!["127.0.0.1".into()];
-    tokio::spawn(corus_pcscf::serve(p, p_in, config, stop()));
+    let nf = corus_pcscf::Pcscf::new(p, config).unwrap();
+    tokio::spawn(nf.clone().serve(p_in, stop()));
     Net {
         pcscf,
+        nf,
+        scscf_sbi,
         core,
         _stops: stops,
     }
@@ -116,6 +124,15 @@ pub fn peer_of(uri: &Uri) -> Peer {
         corus_sip::Host::Name(n) => panic!("not an address: {n}"),
     };
     Peer::udp(SocketAddr::new(ip, u.port.unwrap_or(corus_sip::PORT)))
+}
+
+/// Waits for a condition, polling.
+pub async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !condition() {
+        assert!(tokio::time::Instant::now() < deadline, "not in time: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The next request the UE receives.

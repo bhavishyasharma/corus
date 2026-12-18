@@ -113,6 +113,7 @@ pub fn registration_from(
         contact: contact.clone(),
         expires: Instant::now() + Duration::from_secs(seconds),
         keys: None,
+        subscription: None,
     })
 }
 
@@ -181,6 +182,7 @@ mod tests {
             contact: Uri::parse("sip:alice@192.0.2.1").unwrap(),
             expires: Instant::now(),
             keys: None,
+            subscription: None,
         }
     }
 
