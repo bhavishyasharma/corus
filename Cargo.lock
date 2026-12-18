@@ -844,6 +844,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-ims-test"
+version = "0.0.0"
+dependencies = [
+ "corus-crypto",
+ "corus-hss",
+ "corus-sip",
+ "corus-subscriber-store",
+ "corus-udm",
+ "corus-udr",
+ "hex",
+ "tokio",
+]
+
+[[package]]
 name = "corus-mns"
 version = "0.0.0"
 dependencies = [
@@ -1050,6 +1064,26 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "corus-scscf"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "corus-cscf",
+ "corus-ims-test",
+ "corus-sbi",
+ "corus-sip",
+ "hex",
+ "http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
  "uuid",
 ]
 

@@ -1,0 +1,22 @@
+[package]
+name = "corus-ims-test"
+description = "Test support for the IMS NFs: a UDR, UDM and HSS on loopback, and a UE with IMS AKA."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+corus-crypto.workspace = true
+corus-hss.workspace = true
+corus-sip.workspace = true
+corus-subscriber-store.workspace = true
+corus-udm.workspace = true
+corus-udr.workspace = true
+hex.workspace = true
+tokio.workspace = true
