@@ -26,6 +26,7 @@ pub mod config;
 pub mod headers;
 pub mod ipsec;
 pub mod managed;
+pub mod media;
 pub mod regevent;
 pub mod registry;
 pub mod secagree;

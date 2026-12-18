@@ -20,6 +20,7 @@
 //!
 //! For IMS (TS 24.229): [`ims`] reads the P-headers, [`auth`] does Digest
 //! and Digest AKA, and [`secagree`] the security agreement headers.
+//! [`sdp`] reads and builds the session descriptions in their bodies.
 
 pub mod auth;
 pub mod dialog;
@@ -29,6 +30,7 @@ pub mod ims;
 pub mod message;
 pub mod resolve;
 mod scan;
+pub mod sdp;
 pub mod secagree;
 pub mod transaction;
 pub mod transport;
