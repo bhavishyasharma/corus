@@ -109,6 +109,12 @@ pub struct PccDecision {
     /// For a GBR flow: its maximum and guaranteed bit rates.
     pub mbr: Option<Ambr>,
     pub gbr: Option<Ambr>,
+    /// The traffic control data's flow status, when the rule's flows do
+    /// not all pass: `ENABLED-UPLINK`, `ENABLED-DOWNLINK` or `DISABLED`.
+    pub gate: Option<&'static str>,
+    /// Whether the SMF is to report the rule once its resources are
+    /// allocated (`SUCC_RES_ALLO`, for an AF that asked).
+    pub report_allocation: bool,
 }
 
 impl PccDecision {
@@ -189,6 +195,8 @@ impl PccRuleConfig {
             arp_priority: self.arp_priority.unwrap_or(default_arp),
             mbr: both(&self.max_bitrate_uplink, &self.max_bitrate_downlink),
             gbr: both(&self.guaranteed_bitrate_uplink, &self.guaranteed_bitrate_downlink),
+            gate: None,
+            report_allocation: false,
         }
     }
 }

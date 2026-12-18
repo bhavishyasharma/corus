@@ -3,19 +3,27 @@
 //! session, named by the UE's IPv4 address (an application session
 //! context, `/app-sessions`).
 //!
-//! Each media component names a QoS reference (`qosReference`), which the
-//! PCF's configuration defines (`[[qos-references]]`), and its flows in the
-//! media subcomponents (`fDescs`). The PCF makes a PCC rule of each and adds
-//! them to the session's SM policy ([`crate::smpolicy`]), which it notifies
-//! to the SMF; deleting the context takes them away. When the PDU session
-//! ends, the PCF tells the AF (`{notifUri}/terminate`, `TerminationInfo`).
+//! Each media component's QoS comes from a QoS reference
+//! (`qosReference`), which the PCF's configuration defines
+//! (`[[qos-references]]`), or else from the component itself: its media
+//! type, flow status and requested bandwidths (TS 29.513 §7.3.3,
+//! [`crate::media`]). Its flows are in the media subcomponents
+//! (`fDescs`). The PCF makes a PCC rule of each and adds them to the
+//! session's SM policy ([`crate::smpolicy`]), which it notifies to the
+//! SMF; deleting the context takes them away. When the PDU session ends,
+//! the PCF tells the AF (`{notifUri}/terminate`, `TerminationInfo`).
 //!
 //! The AF changes the context with a JSON Merge Patch (PATCH), such as other
 //! flows or another QoS reference; its PCC rules follow.
 //!
+//! Events (`evSubsc`): `SUCCESSFUL_RESOURCES_ALLOCATION` and
+//! `FAILED_RESOURCES_ALLOCATION`. The PCF asks the SMF to report the
+//! rules once allocated (`SUCC_RES_ALLO`), and tells the AF which media
+//! components the SMF reports allocated, or could not enforce
+//! (`{evSubsc.notifUri}/notify`, `EventsNotification`).
+//!
 //! Application session contexts are kept in memory. Not yet: IPv6 and MAC
-//! addresses, bandwidth from `marBwUl`/`marBwDl` without a QoS reference,
-//! event subscriptions, and media types.
+//! addresses, other events, and codec-specific bit rates.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -30,6 +38,8 @@ use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
 use crate::Pcf;
+use corus_types::flow::FlowDirection;
+
 use crate::policy::PccDecision;
 
 pub const BASE_PATH: &str = "/npcf-policyauthorization/v1";
@@ -44,6 +54,24 @@ struct AppSession {
     /// Where the AF is notified.
     notif_uri: String,
     location: String,
+    /// The events the AF subscribed to, and where it hears of them.
+    events: Vec<String>,
+    events_uri: Option<String>,
+    /// The media component of each of its PCC rules.
+    components: HashMap<String, u64>,
+}
+
+/// The events an `AppSessionContextReqData` subscribes to, and their
+/// notification URI.
+fn events(req: &Value) -> (Vec<String>, Option<String>) {
+    let subscription = &req["evSubsc"];
+    let events = subscription["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["event"].as_str().map(str::to_string))
+        .collect();
+    (events, subscription["notifUri"].as_str().map(str::to_string))
 }
 
 #[derive(Debug, Default)]
@@ -87,8 +115,9 @@ fn not_authorized(detail: String) -> SbiError {
     )
 }
 
-/// The PCC rules for the media components of `req` (`AppSessionContextReqData`).
-fn rules(pcf: &Pcf, app_session: &str, req: &Value) -> Result<Vec<PccDecision>, SbiError> {
+/// The PCC rules for the media components of `req` (`AppSessionContextReqData`),
+/// and the media component of each.
+fn rules(pcf: &Pcf, app_session: &str, req: &Value) -> Result<(Vec<PccDecision>, HashMap<String, u64>), SbiError> {
     let components = req["medComponents"]
         .as_object()
         .filter(|c| !c.is_empty())
@@ -96,33 +125,20 @@ fn rules(pcf: &Pcf, app_session: &str, req: &Value) -> Result<Vec<PccDecision>, 
             SbiError::new(Cause::MandatoryIeMissing, "no media components")
                 .with_invalid_param("/ascReqData/medComponents", "missing")
         })?;
+    let report_allocation = events(req).0.iter().any(|e| e == "SUCCESSFUL_RESOURCES_ALLOCATION");
     let mut rules = Vec::new();
+    let mut numbers = HashMap::new();
     for (key, component) in components {
         let at = format!("/ascReqData/medComponents/{key}");
         let n = component["medCompN"].as_u64().unwrap_or_default();
-        let name = component["qosReference"]
-            .as_str()
-            .ok_or_else(|| not_authorized(format!("media component {n}: only QoS by qosReference is supported")))?;
-        let reference = pcf
-            .config
-            .qos_references
-            .iter()
-            .find(|q| q.name == name)
-            .ok_or_else(|| not_authorized(format!("no QoS reference {name:?}")))?;
-        let mut flows = Vec::new();
-        for (sub, subcomponent) in component["medSubComps"].as_object().into_iter().flatten() {
-            for (i, f) in subcomponent["fDescs"].as_array().into_iter().flatten().enumerate() {
-                let f = f.as_str().unwrap_or_default();
-                let checked = f
-                    .parse::<corus_types::flow::FlowDescription>()
-                    .and_then(|flow| flow.datapath_supported());
-                if let Err(e) = checked {
-                    return Err(SbiError::new(Cause::MandatoryIeIncorrect, format!("flow {f:?}: {e}"))
-                        .with_invalid_param(format!("{at}/medSubComps/{sub}/fDescs/{i}"), &e));
-                }
-                flows.push(f.to_string());
-            }
+        // A removed component has no rule (TS 29.514 §4.2.3.2).
+        if component["fStatus"] == "REMOVED" {
+            continue;
         }
+        let flows = crate::media::pcc_flows(component).map_err(|(path, e)| {
+            SbiError::new(Cause::MandatoryIeIncorrect, format!("media component {n}: {e}"))
+                .with_invalid_param(format!("{at}/{path}"), &e)
+        })?;
         if flows.is_empty() {
             return Err(
                 SbiError::new(Cause::MandatoryIeMissing, format!("media component {n} has no flows"))
@@ -130,10 +146,44 @@ fn rules(pcf: &Pcf, app_session: &str, req: &Value) -> Result<Vec<PccDecision>, 
             );
         }
         let short: String = app_session.chars().take(8).collect();
-        let rule = reference.rule(&format!("af-{short}-{n}"), flows);
-        rules.push(rule.decision(pcf.config.defaults.arp_priority));
+        let id = format!("af-{short}-{n}");
+        let (flows, directions): (Vec<String>, Vec<FlowDirection>) = flows.into_iter().unzip();
+        let mut rule = match component["qosReference"].as_str() {
+            Some(name) => {
+                let reference = pcf
+                    .config
+                    .qos_references
+                    .iter()
+                    .find(|q| q.name == name)
+                    .ok_or_else(|| not_authorized(format!("no QoS reference {name:?}")))?;
+                reference.rule(&id, flows).decision(pcf.config.defaults.arp_priority)
+            }
+            None => {
+                let media = &pcf.config.media;
+                let derived = crate::media::derive(component, media);
+                PccDecision {
+                    id: id.clone(),
+                    precedence: media.precedence,
+                    flows,
+                    eth_flows: Vec::new(),
+                    direction: FlowDirection::Bidirectional,
+                    flow_directions: Vec::new(),
+                    five_qi: derived.five_qi,
+                    arp_priority: media.arp_priority.unwrap_or(pcf.config.defaults.arp_priority),
+                    mbr: derived.mbr,
+                    gbr: derived.gbr,
+                    gate: None,
+                    report_allocation: false,
+                }
+            }
+        };
+        rule.flow_directions = directions;
+        rule.gate = crate::media::gate(component);
+        rule.report_allocation = report_allocation;
+        numbers.insert(id, n);
+        rules.push(rule);
     }
-    Ok(rules)
+    Ok((rules, numbers))
 }
 
 /// `POST /app-sessions` (TS 29.514 §4.2.2): 201 with the context.
@@ -165,7 +215,8 @@ async fn create(
         ));
     };
     let id = uuid::Uuid::new_v4().to_string();
-    let rules = rules(&pcf, &id, req)?;
+    let (rules, components) = rules(&pcf, &id, req)?;
+    let (events, events_uri) = events(req);
     let location = format!("{}{BASE_PATH}/app-sessions/{id}", crate::api_root(&headers, &uri));
     pcf.app_sessions.lock().insert(
         id.clone(),
@@ -174,6 +225,9 @@ async fn create(
             sm_policy: sm_policy.clone(),
             notif_uri,
             location: location.clone(),
+            events,
+            events_uri,
+            components,
         },
     );
     tracing::info!(
@@ -224,9 +278,15 @@ async fn modify(
     }
     serde_json::from_value::<AppSessionContext>(context.clone())
         .map_err(|e| crate::invalid("AppSessionContext", &e))?;
-    let rules = rules(&pcf, &id, &context["ascReqData"])?;
+    let (rules, components) = rules(&pcf, &id, &context["ascReqData"])?;
+    let (events, events_uri) = events(&context["ascReqData"]);
     match pcf.app_sessions.lock().get_mut(&id) {
-        Some(s) => s.context = context.clone(),
+        Some(s) => {
+            s.context = context.clone();
+            s.events = events;
+            s.events_uri = events_uri;
+            s.components = components;
+        }
         None => return Err(not_found(&id)),
     }
     tracing::info!(
@@ -259,6 +319,57 @@ pub(crate) async fn terminated<'a>(pcf: &Pcf, ids: impl Iterator<Item = &'a Stri
         match pcf.client.post::<_, Value>(&url, &info).await {
             Ok(_) => tracing::info!(app_session = %id, "application session terminated"),
             Err(e) => tracing::warn!(app_session = %id, error = %e, "notifying the AF of the termination failed"),
+        }
+    }
+}
+
+/// The SMF reported on PCC rules (`RuleReport`s): for each application
+/// session with rules among them whose AF subscribed to the outcome,
+/// `SUCCESSFUL_RESOURCES_ALLOCATION` for those `ACTIVE`,
+/// `FAILED_RESOURCES_ALLOCATION` for those `INACTIVE`, by media component
+/// (`{evSubsc.notifUri}/notify`, TS 29.514 §4.2.5.2).
+pub(crate) async fn reported(pcf: &Pcf, reports: &[Value]) {
+    let notifications: Vec<(String, String, Value)> = {
+        let sessions = pcf.app_sessions.lock();
+        sessions
+            .iter()
+            .filter_map(|(id, s)| {
+                let uri = s.events_uri.as_ref()?;
+                let mut by_status: HashMap<&str, Vec<u64>> = HashMap::new();
+                for report in reports {
+                    let status = report["ruleStatus"].as_str().unwrap_or_default();
+                    for rule in report["pccRuleIds"].as_array().into_iter().flatten() {
+                        if let Some(n) = rule.as_str().and_then(|r| s.components.get(r)) {
+                            by_status.entry(status).or_default().push(*n);
+                        }
+                    }
+                }
+                let mut notification = json!({ "evSubsUri": format!("{}/events-subscription", s.location) });
+                let mut events = Vec::new();
+                for (status, event, field) in [
+                    ("ACTIVE", "SUCCESSFUL_RESOURCES_ALLOCATION", "succResourcAllocReports"),
+                    ("INACTIVE", "FAILED_RESOURCES_ALLOCATION", "failedResourcAllocReports"),
+                ] {
+                    let Some(numbers) = by_status.get(status).filter(|_| s.events.iter().any(|e| e == event)) else {
+                        continue;
+                    };
+                    let flows: Vec<Value> = numbers.iter().map(|n| json!({ "medCompN": n })).collect();
+                    notification[field] = json!([{ "mcResourcStatus": status, "flows": flows }]);
+                    events.push(json!({ "event": event }));
+                }
+                if events.is_empty() {
+                    return None;
+                }
+                notification["evNotifs"] = json!(events);
+                let url = format!("{}/notify", uri.trim_end_matches('/'));
+                Some((id.clone(), url, notification))
+            })
+            .collect()
+    };
+    for (id, url, notification) in notifications {
+        match pcf.client.post::<_, Value>(&url, &notification).await {
+            Ok(_) => tracing::info!(app_session = %id, events = %notification["evNotifs"], "AF notified"),
+            Err(e) => tracing::warn!(app_session = %id, error = %e, "notifying the AF of events failed"),
         }
     }
 }

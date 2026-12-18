@@ -169,9 +169,10 @@ async fn qos_for_an_af() {
     let (_, update) = next(&mut smf_rx).await;
     let decision = &update["smPolicyDecision"];
     let rule = &decision["pccRules"][&rule_id];
+    // `permit out` is a downlink flow (TS 29.214 §5.4.2).
     assert_eq!(
         rule["flowInfos"],
-        json!([{ "flowDescription": OTHER, "flowDirection": "BIDIRECTIONAL" }])
+        json!([{ "flowDescription": OTHER, "flowDirection": "DOWNLINK" }])
     );
     assert_eq!(decision["qosDecs"][rule["refQosData"][0].as_str().unwrap()]["5qi"], 9);
     // Not to a QoS reference the PCF does not know, nor another UE.

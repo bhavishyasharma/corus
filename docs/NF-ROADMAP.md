@@ -76,6 +76,14 @@ When an NF lands, move it to "Done" with the commit, and update
   transfer of class UPDP, held for an idle UE until it is back), and takes
   the UE's answer from the AMF (N1 message notification). The rules follow
   the subscriber categories in the UE's UE policy set in the UDR.
+  Npcf_PolicyAuthorization for IMS (ADR 0021): a media component without
+  a QoS reference gets its QoS from the media itself (TS 29.513 §7.3.3,
+  `[media]` in the PCF): 5QI 1 for audio and 2 for video, GBR from the
+  requested bandwidths with RTCP's share, 5 for AF signalling. The flow
+  status gates the rule (traffic control data), a removed component
+  loses its rule, and an AF that subscribes hears when its resources are
+  allocated or fail (`SUCC_RES_ALLO`, rule reports). AF flows (TS 29.214:
+  `in` uplink, `out` downlink) become PCC flows with a direction.
 - **Limits:** flow descriptions with one remote address (or any), a
   protocol and one remote port; GBR is not guaranteed. The UDR keeps policy data
   subscriptions in memory. A UE policy command the UE does not answer is

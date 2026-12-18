@@ -33,6 +33,7 @@ pub struct VsData {
     pub pcc_rules: Vec<PccRuleConfig>,
     pub ursp_rules: Vec<UrspRuleConfig>,
     pub qos_references: Vec<QosReferenceConfig>,
+    pub media: crate::config::MediaConfig,
     pub ue_requests: crate::config::UeRequestConfig,
 }
 
@@ -62,6 +63,7 @@ impl Function for Pcf {
             pcc_rules: vs.pcc_rules,
             ursp_rules: vs.ursp_rules,
             qos_references: vs.qos_references,
+            media: vs.media,
             ue_requests: vs.ue_requests,
         };
         config.validate().map_err(|e| MnsError::validation(e.to_string()))?;

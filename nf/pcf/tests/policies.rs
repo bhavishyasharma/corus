@@ -541,3 +541,133 @@ async fn ue_policy_association_needs_its_mandatory_ies() {
     );
     assert_eq!(pcf.ue_policies.count(), 0);
 }
+
+/// An AF's media without a QoS reference (TS 29.513 §7.3.3), as a P-CSCF
+/// gives it for a voice call: a GBR rule with 5QI 1 from the requested
+/// bandwidths, its flows turned into PCC flows, gated by the flow status;
+/// the SMF asked to report the allocation, and the AF told of it and of a
+/// failure. A removed component has no rule.
+#[tokio::test]
+async fn media_without_a_qos_reference() {
+    let (root, pcf, _stop) = start(CONFIG).await;
+    let (consumer, mut notified) = notifications().await;
+    let client = SbiClient::new().unwrap();
+    let mut sm = context();
+    sm["ipv4Address"] = json!("10.45.0.2");
+    sm["notificationUri"] = json!(format!("{consumer}/smf/1"));
+    let created = client
+        .post::<_, Value>(&format!("{root}/npcf-smpolicycontrol/v1/sm-policies"), &sm)
+        .await
+        .unwrap();
+    let sm_policy = created.headers[header::LOCATION].to_str().unwrap().to_string();
+
+    let voice = json!({
+        "medCompN": 1, "medType": "AUDIO", "fStatus": "ENABLED-UPLINK",
+        "marBwUl": "38000 bps", "marBwDl": "41000 bps",
+        "medSubComps": {
+            "1": { "fNum": 1, "fDescs": [
+                "permit in 17 from 10.45.0.2 to 10.45.0.3 5000",
+                "permit out 17 from 10.45.0.3 to 10.45.0.2 4000",
+            ] },
+            "2": { "fNum": 2, "flowUsage": "RTCP", "fDescs": [
+                "permit in 17 from 10.45.0.2 to 10.45.0.3 5001",
+                "permit out 17 from 10.45.0.3 to 10.45.0.2 4001",
+            ] },
+        },
+    });
+    let removed = json!({ "medCompN": 2, "medType": "VIDEO", "fStatus": "REMOVED" });
+    let context = json!({ "ascReqData": {
+        "notifUri": format!("{consumer}/af"),
+        "ueIpv4": "10.45.0.2",
+        "dnn": "internet",
+        "suppFeat": "0",
+        "evSubsc": {
+            "events": [{ "event": "SUCCESSFUL_RESOURCES_ALLOCATION" }, { "event": "FAILED_RESOURCES_ALLOCATION" }],
+            "notifUri": format!("{consumer}/af-events"),
+        },
+        "medComponents": { "1": voice, "2": removed },
+    } });
+    let app = client
+        .post::<_, Value>(&format!("{root}/npcf-policyauthorization/v1/app-sessions"), &context)
+        .await
+        .unwrap();
+    assert_eq!(app.status, StatusCode::CREATED);
+    let app_session = app.headers[header::LOCATION].to_str().unwrap().to_string();
+
+    let (path, notification) = next(&mut notified).await;
+    assert_eq!(path, "/smf/1/update");
+    let decision = &notification["smPolicyDecision"];
+    let rules = decision["pccRules"].as_object().unwrap();
+    assert_eq!(rules.len(), 1, "none for the removed component: {rules:?}");
+    let (id, rule) = rules.iter().next().unwrap();
+    assert!(id.starts_with("af-") && id.ends_with("-1"), "{id}");
+    assert_eq!(
+        rule["flowInfos"],
+        json!([
+            { "flowDescription": "permit out 17 from 10.45.0.3 5000 to 10.45.0.2", "flowDirection": "UPLINK" },
+            { "flowDescription": "permit out 17 from 10.45.0.3 to 10.45.0.2", "flowDirection": "DOWNLINK" },
+            { "flowDescription": "permit out 17 from 10.45.0.3 5001 to 10.45.0.2", "flowDirection": "UPLINK" },
+        ])
+    );
+    let qos = &decision["qosDecs"][rule["refQosData"][0].as_str().unwrap()];
+    assert_eq!(qos["5qi"], 1);
+    // RTP and RTCP's 5%.
+    assert_eq!(
+        (qos["maxbrUl"].as_str(), qos["maxbrDl"].as_str()),
+        (Some("39900 bps"), Some("43050 bps"))
+    );
+    assert_eq!(
+        (qos["gbrUl"].as_str(), qos["gbrDl"].as_str()),
+        (Some("39900 bps"), Some("43050 bps"))
+    );
+    let tc = rule["refTcData"][0].as_str().unwrap();
+    assert_eq!(decision["traffContDecs"][tc]["flowStatus"], "ENABLED-UPLINK");
+    assert_eq!(decision["policyCtrlReqTriggers"], json!(["SUCC_RES_ALLO"]));
+    assert_eq!(
+        decision["lastReqRuleData"],
+        json!([{ "refPccRuleIds": [id], "reqData": ["SUCC_RES_ALLO"] }])
+    );
+
+    // The SMF reports the rule allocated, then not enforced.
+    for (report, event, field, status) in [
+        (
+            json!({ "repPolicyCtrlReqTriggers": ["SUCC_RES_ALLO"], "ruleReports": [{ "pccRuleIds": [id], "ruleStatus": "ACTIVE" }] }),
+            "SUCCESSFUL_RESOURCES_ALLOCATION",
+            "succResourcAllocReports",
+            "ACTIVE",
+        ),
+        (
+            json!({ "ruleReports": [{ "pccRuleIds": [id], "ruleStatus": "INACTIVE", "failureCode": "RES_ALLO_FAIL" }] }),
+            "FAILED_RESOURCES_ALLOCATION",
+            "failedResourcAllocReports",
+            "INACTIVE",
+        ),
+    ] {
+        client
+            .post::<_, Value>(&format!("{sm_policy}/update"), &report)
+            .await
+            .unwrap();
+        let (path, notification) = next(&mut notified).await;
+        assert_eq!(path, "/af-events/notify");
+        assert_eq!(notification["evSubsUri"], format!("{app_session}/events-subscription"));
+        assert_eq!(notification["evNotifs"], json!([{ "event": event }]));
+        assert_eq!(
+            notification[field],
+            json!([{ "mcResourcStatus": status, "flows": [{ "medCompN": 1 }] }])
+        );
+    }
+
+    // Deleted: the rule, its gate and the trigger go.
+    client
+        .post::<_, Value>(&format!("{app_session}/delete"), &json!({}))
+        .await
+        .unwrap();
+    let (path, notification) = next(&mut notified).await;
+    assert_eq!(path, "/smf/1/update");
+    let changes = &notification["smPolicyDecision"];
+    assert_eq!(changes["pccRules"][id.as_str()], Value::Null);
+    assert!(changes["traffContDecs"].as_object().unwrap().contains_key(tc));
+    assert!(changes.as_object().unwrap().contains_key("policyCtrlReqTriggers"));
+    assert_eq!(changes["policyCtrlReqTriggers"], Value::Null);
+    assert_eq!(pcf.app_sessions.count(), 0);
+}

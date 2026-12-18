@@ -44,6 +44,9 @@ pub struct Config {
     /// for a service data flow by name, through Npcf_PolicyAuthorization
     /// (as the NEF does for AsSessionWithQoS).
     pub qos_references: Vec<QosReferenceConfig>,
+    /// QoS for AF media components without a QoS reference (TS 29.513
+    /// §7.3.3).
+    pub media: MediaConfig,
     /// QoS a UE may ask for itself in a PDU session modification
     /// (`RES_MO_RE`, TS 29.512).
     pub ue_requests: UeRequestConfig,
@@ -60,6 +63,34 @@ pub struct UeRequestConfig {
     pub arp_priority: Option<u8>,
     /// Per direction, as a bit rate string ("10 Mbps").
     pub max_guaranteed_bitrate: Option<String>,
+}
+
+/// How the PCF authorises media an AF describes without a QoS reference:
+/// the 5QI from the media type, bit rates from the requested bandwidths.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct MediaConfig {
+    /// The precedence of their PCC rules (default 5).
+    pub precedence: u8,
+    /// Their ARP priority level; the defaults' if unset.
+    pub arp_priority: Option<u8>,
+    /// The bit rate of a flow whose bandwidth the AF does not give, per
+    /// direction (default 64 Kbps).
+    pub bitrate: String,
+    /// The 5QI of AF signalling flows (default 5, IMS signalling).
+    #[serde(rename = "signalling-5qi")]
+    pub signalling_5qi: u8,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        MediaConfig {
+            precedence: 5,
+            arp_priority: None,
+            bitrate: "64 Kbps".into(),
+            signalling_5qi: 5,
+        }
+    }
 }
 
 /// The QoS behind a QoS reference: as for a PCC rule, without its match
@@ -386,6 +417,15 @@ impl Config {
                 "policy-counter and counter-status go together"
             );
         }
+        anyhow::ensure!(
+            (1..=254).contains(&self.media.precedence),
+            "media.precedence must be 1 to 254"
+        );
+        anyhow::ensure!(
+            corus_sbi::bitrate::parse(&self.media.bitrate).is_some(),
+            "media.bitrate {:?} is not a bit rate",
+            self.media.bitrate
+        );
         let mut names = std::collections::HashSet::new();
         for (i, q) in self.qos_references.iter().enumerate() {
             anyhow::ensure!(

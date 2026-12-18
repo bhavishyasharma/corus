@@ -114,6 +114,9 @@ struct SmPolicyUpdateContextData {
     ue_mac: Option<String>,
     #[serde(default)]
     rel_ue_mac: Option<String>,
+    /// PCC rules enforced or not (`RuleReport`).
+    #[serde(default)]
+    rule_reports: Vec<Value>,
 }
 
 /// An SM policy association.
@@ -158,7 +161,10 @@ impl Association {
 /// addresses (`UE_MAC_CH`).
 fn with_triggers(mut decision: Value, context: &Value) -> Value {
     if context["pduSessionType"] == "ETHERNET" {
-        decision["policyCtrlReqTriggers"] = json!(["UE_MAC_CH"]);
+        match decision["policyCtrlReqTriggers"].as_array_mut() {
+            Some(triggers) => triggers.push(json!("UE_MAC_CH")),
+            None => decision["policyCtrlReqTriggers"] = json!(["UE_MAC_CH"]),
+        }
     }
     decision
 }
@@ -232,6 +238,7 @@ fn decision_json(d: &SessionDecision, supp_feat: bool, config: &crate::config::C
     if !d.pcc.is_empty() {
         let mut rules = serde_json::Map::new();
         let mut qos = serde_json::Map::new();
+        let mut traffic = serde_json::Map::new();
         for p in &d.pcc {
             let qid = qos_id(&p.id);
             let mut flows: Vec<Value> = p
@@ -246,15 +253,18 @@ fn decision_json(d: &SessionDecision, supp_feat: bool, config: &crate::config::C
             flows.extend(p.eth_flows.iter().map(|f| {
                 json!({ "ethFlowDescription": eth_flow_description(f, p.direction), "flowDirection": p.direction.as_str() })
             }));
-            rules.insert(
-                p.id.clone(),
-                json!({
-                    "pccRuleId": p.id,
-                    "flowInfos": flows,
-                    "precedence": p.precedence,
-                    "refQosData": [qid],
-                }),
-            );
+            let mut rule = json!({
+                "pccRuleId": p.id,
+                "flowInfos": flows,
+                "precedence": p.precedence,
+                "refQosData": [qid],
+            });
+            if let Some(status) = p.gate {
+                let tc = format!("tc-{}", p.id);
+                rule["refTcData"] = json!([tc]);
+                traffic.insert(tc.clone(), json!({ "tcId": tc, "flowStatus": status }));
+            }
+            rules.insert(p.id.clone(), rule);
             let mut q = json!({
                 "qosId": qid,
                 "5qi": p.five_qi,
@@ -272,10 +282,28 @@ fn decision_json(d: &SessionDecision, supp_feat: bool, config: &crate::config::C
         }
         decision["pccRules"] = Value::Object(rules);
         decision["qosDecs"] = Value::Object(qos);
+        if !traffic.is_empty() {
+            decision["traffContDecs"] = Value::Object(traffic);
+        }
     }
+    let mut triggers = Vec::new();
     // The UE may ask for QoS (TS 29.512).
     if !config.ue_requests.five_qis.is_empty() {
-        decision["policyCtrlReqTriggers"] = json!(["RES_MO_RE"]);
+        triggers.push("RES_MO_RE");
+    }
+    // AFs that asked to hear when their resources are allocated.
+    let reported: Vec<&str> = d
+        .pcc
+        .iter()
+        .filter(|p| p.report_allocation)
+        .map(|p| p.id.as_str())
+        .collect();
+    if !reported.is_empty() {
+        triggers.push("SUCC_RES_ALLO");
+        decision["lastReqRuleData"] = json!([{ "refPccRuleIds": reported, "reqData": ["SUCC_RES_ALLO"] }]);
+    }
+    if !triggers.is_empty() {
+        decision["policyCtrlReqTriggers"] = json!(triggers);
     }
     // No optional features are supported (TS 29.512 §5.8).
     if supp_feat {
@@ -390,6 +418,13 @@ async fn update(
 ) -> Result<Json<Value>, SbiError> {
     let data: SmPolicyUpdateContextData =
         serde_json::from_value(data).map_err(|e| crate::invalid("SmPolicyUpdateContextData", &e))?;
+    // The SMF's reports on PCC rules: the AFs whose rules they are may
+    // want to hear (TS 29.514 §4.2.5.2).
+    if !data.rule_reports.is_empty() {
+        let reports = data.rule_reports.clone();
+        let pcf = pcf.clone();
+        tokio::spawn(async move { crate::authorization::reported(&pcf, &reports).await });
+    }
     let mut associations = pcf.sm_policies.lock();
     let a = associations.get_mut(&id).ok_or_else(|| not_found(&id))?;
     if let Some(ambr) = data.subs_sess_ambr.as_ref().and_then(Ambr::from_json) {
@@ -460,6 +495,8 @@ impl Association {
                     arp_priority: allowed.arp_priority.unwrap_or(8),
                     mbr: gbr,
                     gbr,
+                    gate: None,
+                    report_allocation: false,
                 },
             );
             return;
@@ -592,12 +629,16 @@ fn packet_filters(supi: &str, request: &Value) -> Option<(Vec<String>, Vec<corus
 /// `new`, with the PCC rules and QoS data of `old` it no longer has set to
 /// `null`: removed (TS 29.512 §4.2.3.2, §5.6.2.4).
 fn removals(old: &Value, mut new: Value) -> Value {
-    for map in ["pccRules", "qosDecs"] {
+    for map in ["pccRules", "qosDecs", "traffContDecs"] {
         for key in old[map].as_object().into_iter().flat_map(|m| m.keys()) {
             if new[map].get(key).is_none() {
                 new[map][key] = Value::Null;
             }
         }
+    }
+    // Triggers no longer wanted.
+    if old.get("policyCtrlReqTriggers").is_some() && new.get("policyCtrlReqTriggers").is_none() {
+        new["policyCtrlReqTriggers"] = Value::Null;
     }
     new
 }
