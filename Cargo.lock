@@ -1019,6 +1019,7 @@ name = "corus-pcscf"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "corus-crypto",
  "corus-cscf",
  "corus-icscf",
  "corus-ims-test",
@@ -1026,6 +1027,8 @@ dependencies = [
  "corus-sbi",
  "corus-scscf",
  "corus-sip",
+ "getrandom 0.3.4",
+ "hex",
  "serde",
  "serde_json",
  "tokio",

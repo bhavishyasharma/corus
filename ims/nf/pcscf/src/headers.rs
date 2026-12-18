@@ -30,13 +30,12 @@ pub fn remove_option_tag(headers: &mut Headers, name: &str, tag: &str) {
 /// A REGISTER from the UE on its way to the home network (TS 24.229
 /// §5.2.2.1):
 /// - what the UE may not assert removed;
-/// - the security agreement removed, as this P-CSCF sets up none yet
-///   (TS 33.203 §7);
+/// - the security agreement removed: it ends here (TS 33.203 §7);
 /// - Path with this P-CSCF, and `Require: path`;
-/// - `integrity-protected="no"` in Authorization: no security association
-///   protects it, so the S-CSCF challenges every REGISTER;
+/// - `integrity-protected` in Authorization: "yes" if a security
+///   association protected it, else "no" (TS 24.229 §5.2.2.1);
 /// - P-Visited-Network-ID, and a P-Charging-Vector.
-pub fn register_out(request: &mut Request, path: &NameAddr, host: &str, visited: Option<&str>) {
+pub fn register_out(request: &mut Request, path: &NameAddr, host: &str, visited: Option<&str>, protected: bool) {
     let h = &mut request.headers;
     strip_from_untrusted(h);
     for name in [SECURITY_CLIENT, SECURITY_SERVER, SECURITY_VERIFY, P_VISITED_NETWORK_ID] {
@@ -49,7 +48,7 @@ pub fn register_out(request: &mut Request, path: &NameAddr, host: &str, visited:
         h.push("Require", "path");
     }
     if let Some(mut auth) = h.get("Authorization").and_then(|a| Auth::parse(a).ok()) {
-        auth.set_quoted("integrity-protected", "no");
+        auth.set_quoted("integrity-protected", if protected { "yes" } else { "no" });
         h.set("Authorization", auth.to_string());
     }
     if let Some(v) = visited {
@@ -112,7 +111,7 @@ pub fn registration_from(
         service_route: response.name_addrs(SERVICE_ROUTE).unwrap_or_default(),
         contact: contact.clone(),
         expires: Instant::now() + Duration::from_secs(seconds),
-        keys: None,
+        security: None,
         subscription: None,
     })
 }
@@ -181,7 +180,7 @@ mod tests {
             service_route: NameAddr::parse_list("<sip:scscf.ims.example;lr;orig>").unwrap(),
             contact: Uri::parse("sip:alice@192.0.2.1").unwrap(),
             expires: Instant::now(),
-            keys: None,
+            security: None,
             subscription: None,
         }
     }
@@ -218,7 +217,7 @@ mod tests {
              Require: sec-agree\r\nProxy-Require: sec-agree\r\n",
         );
         let path = NameAddr::parse("<sip:term@pcscf.ims.example;lr>").unwrap();
-        register_out(&mut r, &path, "pcscf.ims.example", Some("visited.example"));
+        register_out(&mut r, &path, "pcscf.ims.example", Some("visited.example"), false);
         let auth = Auth::parse(r.headers.get("Authorization").unwrap()).unwrap();
         assert_eq!(auth.get("integrity-protected"), Some("no"));
         assert!(!r.headers.contains(SECURITY_CLIENT) && !r.headers.contains("Proxy-Require"));

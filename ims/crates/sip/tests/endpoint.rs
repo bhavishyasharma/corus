@@ -210,3 +210,57 @@ async fn an_unanswered_request_gets_500_when_the_tu_lets_go() {
     };
     assert_eq!(r.status, 500);
 }
+
+/// Extra UDP sockets, as protected ports (TS 33.203 §7.1): bob has a
+/// server port and a client port that names it. A request to the server
+/// port is heard as coming to it, and its response leaves from the client
+/// port for the Via's sent-by port (not `rport`); a request sent from the
+/// client port carries the server port in Via.
+#[tokio::test]
+async fn extra_udp_sockets() {
+    let (alice, mut alice_in) = endpoint().await;
+    let mut config = Config::new("127.0.0.1:0".parse().unwrap());
+    let any = "127.0.0.1:0".parse().unwrap();
+    config.extra_udp = vec![
+        corus_sip::ExtraUdp {
+            reply_from: Some(1),
+            ..corus_sip::ExtraUdp::new(any)
+        },
+        corus_sip::ExtraUdp {
+            sent_by: Some(0),
+            ..corus_sip::ExtraUdp::new(any)
+        },
+    ];
+    let (bob, mut bob_in) = Endpoint::bind(config).await.unwrap();
+    let extra = bob.extra_udp();
+    assert_eq!(extra.len(), 2);
+    let (server_port, client_port) = (extra[0], extra[1]);
+
+    // alice to bob's server port, from her main socket: the response
+    // goes to her Via's port, which is that socket's.
+    let mut call = alice.send_request(request("OPTIONS", &bob), Peer::udp(server_port));
+    let Inbound::Request(server) = next(&mut bob_in).await else {
+        panic!("expected a request")
+    };
+    assert_eq!(server.peer().local, Some(server_port));
+    let mut ok = server.request().response(200, "OK");
+    ok.headers.set("To", "<sip:bob@example.com>;tag=b1");
+    server.respond(ok);
+    let ClientEvent::Response(response) = event(&mut call).await else {
+        panic!("expected a response")
+    };
+    assert_eq!(response.status, 200);
+
+    // bob to alice from the client port.
+    let alice_addr = alice.local_addr(Transport::Udp).unwrap();
+    let _call = bob.send_request(request("MESSAGE", &alice), Peer::udp(alice_addr).via_local(client_port));
+    let Inbound::Request(server) = next(&mut alice_in).await else {
+        panic!("expected a request")
+    };
+    assert_eq!(server.peer().addr, client_port, "sent from the client port");
+    assert_eq!(
+        server.request().vias().unwrap()[0].port,
+        Some(server_port.port()),
+        "naming the server port"
+    );
+}

@@ -30,6 +30,8 @@ pub struct Config {
     pub bind: SocketAddr,
     /// TLS, on its own address.
     pub tls: Option<TlsSettings>,
+    /// More UDP sockets to listen and send on (see [`Peer::local`]).
+    pub extra_udp: Vec<ExtraUdp>,
     /// The host put in Via sent-by (a name, or an address; IPv6 in
     /// brackets), with the port of the transport; the bound address when
     /// None.
@@ -42,11 +44,47 @@ impl Config {
         Config {
             bind,
             tls: None,
+            extra_udp: Vec::new(),
             host: None,
             timers: Timers::default(),
         }
     }
 }
+
+/// An extra UDP socket, such as one of the protected ports of a security
+/// association (TS 33.203 §7.1).
+///
+/// Over UDP, messages one way all go from one protected port to another:
+/// a UE's from its protected client port to the P-CSCF's protected server
+/// port, requests and responses alike, and the P-CSCF's from its client
+/// port to the UE's server port. So a request sent from a client port
+/// names the server port in its Via (`sent_by`), and a response to a
+/// request heard on a server port leaves from a client port
+/// (`reply_from`, or [`Endpoint::set_response_route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraUdp {
+    pub bind: SocketAddr,
+    /// The extra socket (by index) whose port requests sent from this one
+    /// put in Via; this one's own if None.
+    pub sent_by: Option<usize>,
+    /// The extra socket (by index) that responses to requests heard on
+    /// this one leave from; this one if None.
+    pub reply_from: Option<usize>,
+}
+
+impl ExtraUdp {
+    pub fn new(bind: SocketAddr) -> ExtraUdp {
+        ExtraUdp {
+            bind,
+            sent_by: None,
+            reply_from: None,
+        }
+    }
+}
+
+/// Where the response to a request heard on an extra UDP socket goes: the
+/// TU's choice, or None for the default (see [`Endpoint::set_response_route`]).
+pub type ResponseRoute = Arc<dyn Fn(&Request, &Peer) -> Option<Peer> + Send + Sync>;
 
 /// What the endpoint passes to the TU.
 #[derive(Debug)]
@@ -80,9 +118,11 @@ pub struct Endpoint {
     inner: Arc<Inner>,
 }
 
-#[derive(Debug)]
 struct Inner {
     transports: Transports,
+    /// The extra UDP sockets as configured, in the order bound.
+    extra: Vec<ExtraUdp>,
+    response_route: std::sync::OnceLock<ResponseRoute>,
     timers: Timers,
     host: Option<String>,
     clients: Mutex<HashMap<ClientKey, mpsc::UnboundedSender<Response>>>,
@@ -90,15 +130,28 @@ struct Inner {
     inbound: mpsc::Sender<Inbound>,
 }
 
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("transports", &self.transports)
+            .field("extra", &self.extra)
+            .field("response_route", &self.response_route.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Endpoint {
     /// Binds the transports and starts the endpoint. Returns it and the
     /// channel of what it passes to the TU.
     pub async fn bind(config: Config) -> io::Result<(Endpoint, mpsc::Receiver<Inbound>)> {
-        let (transports, incoming) = Transports::bind(config.bind, config.tls).await?;
+        let binds: Vec<SocketAddr> = config.extra_udp.iter().map(|e| e.bind).collect();
+        let (transports, incoming) = Transports::bind(config.bind, config.tls, &binds).await?;
         let (tx, rx) = mpsc::channel(INBOUND_QUEUE);
         let endpoint = Endpoint {
             inner: Arc::new(Inner {
                 transports,
+                extra: config.extra_udp,
+                response_route: std::sync::OnceLock::new(),
                 timers: config.timers,
                 host: config.host,
                 clients: Mutex::default(),
@@ -115,11 +168,80 @@ impl Endpoint {
         self.inner.transports.local_addr(transport)
     }
 
+    /// The addresses of the extra UDP sockets.
+    pub fn extra_udp(&self) -> Vec<SocketAddr> {
+        self.inner.transports.extra_udp()
+    }
+
     /// The Via sent-by for a transport.
     fn sent_by(&self, transport: Transport) -> String {
         let local = self
             .local_addr(transport)
             .unwrap_or(self.inner.transports.local_addr(Transport::Udp).expect("UDP"));
+        self.format_sent_by(local)
+    }
+
+    /// Decides where responses to requests heard on the extra UDP sockets
+    /// go; once. Where it says None, they go to the Via's sent-by address
+    /// (its `received` address, but the sent-by port: `rport` is not
+    /// followed between protected ports) from the socket's `reply_from`.
+    pub fn set_response_route(&self, route: ResponseRoute) {
+        let _ = self.inner.response_route.set(route);
+    }
+
+    /// The bound address of extra socket `index`.
+    fn extra_addr(&self, index: usize) -> Option<SocketAddr> {
+        self.inner.transports.extra_udp().get(index).copied()
+    }
+
+    fn extra_index(&self, addr: SocketAddr) -> Option<usize> {
+        self.inner.transports.extra_udp().iter().position(|a| *a == addr)
+    }
+
+    /// The Via sent-by for a request to `peer`: from its local socket if
+    /// it has one, with the port that socket names.
+    fn sent_by_peer(&self, peer: &Peer) -> String {
+        match peer.local {
+            Some(local) if peer.transport == Transport::Udp => {
+                let named = self
+                    .extra_index(local)
+                    .and_then(|i| self.inner.extra.get(i))
+                    .and_then(|e| e.sent_by)
+                    .and_then(|j| self.extra_addr(j))
+                    .unwrap_or(local);
+                self.format_sent_by(named)
+            }
+            _ => self.sent_by(peer.transport),
+        }
+    }
+
+    /// Where a response to `request`, heard from `peer`, goes (§18.2.2):
+    /// back over the connection for TCP; for UDP the address from the
+    /// stamped Via; for a request heard on an extra socket, see
+    /// [`set_response_route`](Self::set_response_route).
+    fn response_peer(&self, request: &Request, peer: &Peer) -> Option<Peer> {
+        if peer.transport.reliable() {
+            return Some(peer.clone());
+        }
+        let via = request.vias().ok()?.into_iter().next()?;
+        let Some(local) = peer.local else {
+            return Some(Peer::udp(response_addr(&via)?));
+        };
+        if let Some(route) = self.inner.response_route.get()
+            && let Some(p) = route(request, peer)
+        {
+            return Some(p);
+        }
+        let from = self
+            .extra_index(local)
+            .and_then(|i| self.inner.extra.get(i))
+            .and_then(|e| e.reply_from)
+            .and_then(|j| self.extra_addr(j))
+            .unwrap_or(local);
+        Some(Peer::udp(sent_by_addr(&via)?).via_local(from))
+    }
+
+    fn format_sent_by(&self, local: SocketAddr) -> String {
         match &self.inner.host {
             Some(host) => format!("{host}:{}", local.port()),
             None => local.to_string(),
@@ -133,7 +255,7 @@ impl Endpoint {
     pub fn send_request(&self, mut request: Request, peer: Peer) -> ClientHandle {
         debug_assert_ne!(request.method, Method::Ack);
         let branch = new_branch();
-        let sent_by = self.sent_by(peer.transport);
+        let sent_by = self.sent_by_peer(&peer);
         request.headers.push_front(
             "Via",
             format!("SIP/2.0/{} {sent_by};branch={branch};rport", peer.transport),
@@ -214,6 +336,17 @@ impl Endpoint {
         )
     }
 
+    /// A new Via for a request sent with [`send`](Self::send) to `peer`,
+    /// from its local socket if it has one.
+    pub fn via_to(&self, peer: &Peer) -> String {
+        format!(
+            "SIP/2.0/{} {};branch={};rport",
+            peer.transport,
+            self.sent_by_peer(peer),
+            new_branch()
+        )
+    }
+
     async fn dispatch(self, mut incoming: mpsc::Receiver<Incoming>) {
         while let Some(Incoming { message, peer }) = incoming.recv().await {
             let delivered = match message {
@@ -281,7 +414,9 @@ impl Endpoint {
 
     /// Sends a response where §18.2.2 says, without a transaction.
     async fn respond_stateless(&self, response: &Message, request: &Request, peer: &Peer) -> io::Result<()> {
-        let target = response_peer(request, peer).ok_or(io::ErrorKind::AddrNotAvailable)?;
+        let target = self
+            .response_peer(request, peer)
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
         self.inner.transports.send(response, &target).await
     }
 
@@ -452,14 +587,18 @@ impl ServerHandle {
     }
 }
 
-/// Where a response to `request` goes (§18.2.2): back over the connection
-/// for TCP; for UDP the address from the stamped Via.
-fn response_peer(request: &Request, peer: &Peer) -> Option<Peer> {
-    if peer.transport.reliable() {
-        return Some(peer.clone());
-    }
-    let via = request.vias().ok()?.into_iter().next()?;
-    Some(Peer::udp(response_addr(&via)?))
+/// The Via's sent-by address: its `received` address (or the sent-by
+/// host, if an address) and the sent-by port, without `rport`.
+fn sent_by_addr(via: &Via) -> Option<SocketAddr> {
+    let ip: std::net::IpAddr = match via.received() {
+        Some(r) => r.parse().ok()?,
+        None => match &via.host {
+            crate::Host::V4(a) => (*a).into(),
+            crate::Host::V6(a) => (*a).into(),
+            crate::Host::Name(_) => return None,
+        },
+    };
+    Some(SocketAddr::new(ip, via.port.unwrap_or(crate::PORT)))
 }
 
 fn top_via(message_vias: crate::Result<Vec<Via>>) -> Option<Via> {

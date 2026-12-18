@@ -37,7 +37,7 @@ pub mod uri;
 
 pub use auth::{Auth, Challenge, Credentials};
 pub use dialog::Dialog;
-pub use endpoint::{ClientEvent, ClientHandle, Config, Endpoint, Inbound, ServerHandle};
+pub use endpoint::{ClientEvent, ClientHandle, Config, Endpoint, ExtraUdp, Inbound, ResponseRoute, ServerHandle};
 pub use header::{Header, Headers};
 pub use message::{Message, Method, Request, Response};
 pub use scan::{Param, Params};

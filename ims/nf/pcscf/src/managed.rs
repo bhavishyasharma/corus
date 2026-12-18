@@ -5,7 +5,7 @@
 //! - The NRF: found from `managedNFProfile.plmnList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-pcscf`: its name, where it listens for SIP and
 //!   its trust domain, a serving SCP, the home network's I-CSCF, and the
-//!   P-Visited-Network-ID it adds.
+//!   P-Visited-Network-ID it adds, and IPsec with UEs.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
@@ -24,6 +24,8 @@ pub struct VsData {
     pub scp: Option<String>,
     pub icscf: Option<String>,
     pub visited_network_id: Option<String>,
+    /// IPsec with UEs (TS 33.203 §7).
+    pub ipsec: Option<crate::config::IpsecConfig>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -48,6 +50,7 @@ impl Function for Pcscf {
             nrf: host::nrf_config(ctx, managed.ip(), vs.scp)?,
             icscf: vs.icscf,
             visited_network_id: vs.visited_network_id,
+            ipsec: vs.ipsec,
         })
     }
 

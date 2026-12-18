@@ -13,15 +13,19 @@
 //!   reg event package ([`regevent`]); a UE the network deregisters is
 //!   dropped.
 //!
-//! The security agreement and IPsec (TS 33.203 §7) are not set up yet:
-//! the S-CSCF challenges every REGISTER, and a UE is known by the
-//! address it registered from.
+//! With `ipsec` configured, the UE and the P-CSCF agree on IPsec ESP
+//! during registration (TS 33.203 §7, [`secagree`], [`ipsec`]): the UE is
+//! then known by its protected client port, and only REGISTER is taken
+//! from it unprotected. Without, the S-CSCF challenges every REGISTER
+//! and a UE is known by the address it registered from.
 
 pub mod config;
 pub mod headers;
+pub mod ipsec;
 pub mod managed;
 pub mod regevent;
 pub mod registry;
+pub mod secagree;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -35,13 +39,16 @@ use corus_cscf::{ForwardOptions, Locator, Proxy, ProxyConfig, Target, TrustDomai
 use corus_sbi::client::SbiClient;
 use corus_sbi::nrf::NrfClient;
 use corus_sip::auth::Auth;
-use corus_sip::{Contacts, Endpoint, Inbound, Method, NameAddr, Request, Response, ServerHandle, Uri};
+use corus_sip::ims::{SECURITY_CLIENT, SECURITY_SERVER};
+use corus_sip::{Contacts, Endpoint, ExtraUdp, Inbound, Method, NameAddr, Request, Response, ServerHandle, Uri};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub use config::Config;
 
+use crate::config::KernelKind;
 use crate::registry::{Registry, UeRegistration};
+use crate::secagree::{Refusal, Security, Verified};
 
 #[derive(Debug)]
 pub struct Pcscf {
@@ -51,6 +58,10 @@ pub struct Pcscf {
     pub trust: TrustDomain,
     /// The reg event subscriptions, one per registered UE.
     pub subscriptions: regevent::Subscriptions,
+    /// The security agreements with UEs, if IPsec is configured.
+    pub security: Option<Security>,
+    /// The address the UEs reach this P-CSCF at.
+    address: std::net::IpAddr,
     /// The Route to the I-CSCF, if configured.
     icscf: Option<NameAddr>,
     /// This P-CSCF's host, for icid-generated-at.
@@ -82,12 +93,21 @@ impl Pcscf {
             return;
         }
         let flow = server.peer().addr;
-        if regevent::is_reg_notify(&request) && self.proxy.is_me(&request.uri) {
+        let protected = self.is_protected(server.peer());
+        let ue = self
+            .registry
+            .by_flow(flow)
+            // A UE with security associations is heard only through them.
+            .filter(|ue| ue.security.is_none() || protected);
+        if regevent::is_reg_notify(&request) && self.proxy.is_me(&request.uri) && !protected {
             self.notified(server, request);
         } else if request.method == Method::Register {
-            self.register(server, request, flow).await;
-        } else if let Some(ue) = self.registry.by_flow(flow) {
+            self.register(server, request, flow, protected).await;
+        } else if let Some(ue) = ue {
             self.originating(server, request, &ue).await;
+        } else if protected {
+            tracing::debug!(%flow, method = %request.method, "protected request from no registered UE");
+            server.respond(reply(&request, 403, "Forbidden"));
         } else if self.trust.trusts(flow.ip()) {
             self.terminating(server, request).await;
         } else {
@@ -96,8 +116,58 @@ impl Pcscf {
         }
     }
 
+    /// Whether a message came through a security association: to the
+    /// protected server port.
+    fn is_protected(&self, peer: &corus_sip::Peer) -> bool {
+        self.security
+            .as_ref()
+            .is_some_and(|s| peer.local.is_some_and(|l| l.port() == s.port_ps.port()))
+    }
+
+    /// Checks a REGISTER's security agreement (TS 24.229 §5.2.2.1, TS
+    /// 33.203 §7.2): records SM1's offer, verifies SM7. A response to
+    /// send instead if the REGISTER is refused.
+    fn agree(&self, request: &Request, impi: Option<&str>, flow: SocketAddr, protected: bool) -> Option<Response> {
+        let security = self.security.as_ref()?;
+        let has_client = request.headers.contains(SECURITY_CLIENT);
+        let refused = |why: Refusal| {
+            tracing::info!(%flow, ?why, "security agreement refused");
+            let mut r = reply(request, 494, "Security Agreement Required");
+            r.headers.push(SECURITY_SERVER, "ipsec-3gpp");
+            r
+        };
+        let Some(impi) = impi else {
+            return (has_client || protected).then(|| reply(request, 403, "Forbidden"));
+        };
+        if protected {
+            match security.verify(impi, flow, &request.headers) {
+                Verified::Ok => return None,
+                Verified::Mismatch => {
+                    tracing::info!(%flow, impi, "SM7 does not match the agreement");
+                    return Some(reply(request, 403, "Forbidden"));
+                }
+                // A re-registration over the agreement in use.
+                Verified::NotPending => {
+                    let in_use = self.registry.by_flow(flow).and_then(|ue| ue.security);
+                    if !in_use.is_some_and(|a| a.impi == impi && a.verifies(&request.headers)) {
+                        return Some(reply(request, 403, "Forbidden"));
+                    }
+                }
+            }
+        }
+        if has_client {
+            return security.offer(impi, flow.ip(), &request.headers).err().map(refused);
+        }
+        (!protected).then(|| {
+            // IMS AKA needs the agreement (TS 24.229 §5.2.2.1).
+            let mut r = reply(request, 421, "Extension Required");
+            r.headers.push("Require", "sec-agree");
+            r
+        })
+    }
+
     /// A REGISTER (TS 24.229 §5.2.2).
-    async fn register(self: &Arc<Self>, server: ServerHandle, mut request: Request, flow: SocketAddr) {
+    async fn register(self: &Arc<Self>, server: ServerHandle, mut request: Request, flow: SocketAddr, protected: bool) {
         let contact = match request.contacts() {
             Ok(Some(Contacts::List(list))) if !list.is_empty() => Some(list[0].uri.clone()),
             Ok(Some(Contacts::Wildcard)) | Ok(None) => None,
@@ -116,6 +186,10 @@ impl Pcscf {
             .get("Authorization")
             .and_then(|a| Auth::parse(a).ok())
             .and_then(|a| a.username().map(str::to_owned));
+        if let Some(refusal) = self.agree(&request, impi.as_deref(), flow, protected) {
+            server.respond(refusal);
+            return;
+        }
 
         let mut path = self.proxy.record_route();
         if let Uri::Sip(u) = &mut path.uri {
@@ -126,6 +200,7 @@ impl Pcscf {
             &path,
             &self.host,
             self.config.visited_network_id.as_deref(),
+            protected,
         );
         let target = match &self.icscf {
             Some(route) => {
@@ -139,11 +214,35 @@ impl Pcscf {
         let hook: ResponseHook = Arc::new(move |r: &mut Response| {
             match r.status {
                 401 => {
-                    if let (Some(keys), Some(impi)) = (headers::take_keys(r), &impi) {
-                        pcscf.registry.stash_keys(impi, keys.0, keys.1);
+                    let keys = headers::take_keys(r);
+                    if let (Some(security), Some((ck, ik)), Some(impi)) = (&pcscf.security, keys, &impi) {
+                        // The client port of the UE's agreement in use, which
+                        // the new one must not take (TS 33.203 §7.4).
+                        let previous = pcscf
+                            .registry
+                            .by_impi(impi)
+                            .into_iter()
+                            .find_map(|ue| ue.security)
+                            .map(|a| a.port_pc);
+                        match security.challenge(impi, &ck, &ik, previous, pcscf.address) {
+                            Ok(Some(server)) => r.headers.push(SECURITY_SERVER, server),
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::warn!(impi, error = %e, "security associations not set up");
+                                r.status = 500;
+                                r.reason = "Server Internal Error".into();
+                                r.headers.remove_all("WWW-Authenticate");
+                            }
+                        }
                     }
                 }
-                200..=299 => pcscf.registered(r, flow, impi.clone(), impu.clone(), contact.as_ref()),
+                200..=299 => pcscf.registered(r, flow, impi.clone(), impu.clone(), contact.as_ref(), protected),
+                // §7.3.1.1: the new SAs go after a failed authentication.
+                _ if r.status >= 300 => {
+                    if let (Some(security), Some(impi)) = (&pcscf.security, &impi) {
+                        security.abandon(impi);
+                    }
+                }
                 _ => {}
             }
             strip_to_untrusted(&mut r.headers);
@@ -164,26 +263,71 @@ impl Pcscf {
         impi: Option<String>,
         impu: String,
         contact: Option<&Uri>,
+        protected: bool,
     ) {
-        let keys = impi.as_deref().and_then(|i| self.registry.take_keys(i));
-        let registration = contact.and_then(|c| headers::registration_from(response, flow, impi, impu.clone(), c));
+        let old = self.registry.by_flow(flow);
+        // SM12: the agreement SM7 came over goes into use; a
+        // re-registration without authentication keeps the one in use.
+        let promoted = match (&self.security, &impi) {
+            (Some(security), Some(i)) if protected => security.promote(i, flow),
+            _ => None,
+        };
+        let agreement = promoted
+            .clone()
+            .or_else(|| old.as_ref().and_then(|o| o.security.clone()).filter(|_| protected));
+        let registration =
+            contact.and_then(|c| headers::registration_from(response, flow, impi.clone(), impu.clone(), c));
         match registration {
             Some(mut r) => {
-                let old = self.registry.by_flow(flow);
-                r.keys = keys.or_else(|| old.as_ref().and_then(|o| o.keys));
-                r.subscription = old.and_then(|o| o.subscription);
-                tracing::info!(%flow, %impu, "UE registered");
+                r.subscription = old.as_ref().and_then(|o| o.subscription.clone());
+                if let Some(a) = &agreement {
+                    // The UE's registrations over agreements it replaced.
+                    for stale in self.registry.by_impi(&a.impi) {
+                        let replaced = stale.security.as_ref().is_some_and(|s| !Arc::ptr_eq(s, a));
+                        if replaced && stale.flow != flow {
+                            r.subscription = r.subscription.or(stale.subscription.clone());
+                            self.forget(stale.flow);
+                        }
+                    }
+                }
+                if let (Some(security), Some(previous)) = (&self.security, old.and_then(|o| o.security))
+                    && agreement.as_ref().is_none_or(|a| !Arc::ptr_eq(a, &previous))
+                {
+                    security.release(&previous);
+                }
+                r.security = agreement;
+                tracing::info!(%flow, %impu, protected = r.security.is_some(), "UE registered");
                 if r.subscription.is_none() {
                     r.subscription = regevent::subscribe(self, &r);
                 }
                 self.registry.insert(r);
             }
             None => {
-                if self.registry.remove(flow).is_some() {
+                // The UE's registrations of this contact, whichever
+                // agreement they came over.
+                let mut gone = self.forget(flow).is_some();
+                for stale in impi.as_deref().map(|i| self.registry.by_impi(i)).unwrap_or_default() {
+                    if contact.is_some_and(|c| *c == stale.contact) {
+                        gone |= self.forget(stale.flow).is_some();
+                    }
+                }
+                if let (Some(security), Some(a)) = (&self.security, &promoted) {
+                    security.release(a);
+                }
+                if gone {
                     tracing::info!(%flow, %impu, "UE deregistered");
                 }
             }
         }
+    }
+
+    /// Drops a UE's registration, and its security associations.
+    pub(crate) fn forget(&self, flow: SocketAddr) -> Option<UeRegistration> {
+        let ue = self.registry.remove(flow)?;
+        if let (Some(security), Some(a)) = (&self.security, &ue.security) {
+            security.release(a);
+        }
+        Some(ue)
     }
 
     /// A request from a registered UE (TS 24.229 §5.2.6.3).
@@ -218,10 +362,31 @@ pub async fn run<F>(config: Config, shutdown: F) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let (endpoint, inbound) = Endpoint::bind(corus_sip::Config::new(config.sip.bind))
+    let (endpoint, inbound) = Endpoint::bind(endpoint_config(&config))
         .await
         .with_context(|| format!("binding SIP on {}", config.sip.bind))?;
     serve(endpoint, inbound, config, shutdown).await
+}
+
+/// The SIP endpoint's configuration: with IPsec, the protected server
+/// port and then the client ports as extra UDP sockets, the client ports
+/// naming the server port in Via and answering for it (TS 33.203 §7.1).
+pub fn endpoint_config(config: &Config) -> corus_sip::Config {
+    let mut c = corus_sip::Config::new(config.sip.bind);
+    if let Some(ipsec) = &config.ipsec {
+        let at = |port| SocketAddr::new(config.sip.bind.ip(), port);
+        c.extra_udp.push(ExtraUdp {
+            reply_from: Some(1),
+            ..ExtraUdp::new(at(ipsec.port_s))
+        });
+        for port in &ipsec.port_c {
+            c.extra_udp.push(ExtraUdp {
+                sent_by: Some(0),
+                ..ExtraUdp::new(at(*port))
+            });
+        }
+    }
+    c
 }
 
 /// Serves on a bound SIP endpoint until `shutdown` completes, registering
@@ -256,21 +421,79 @@ impl Pcscf {
         };
         let host = uri.host.to_string();
         let trust = TrustDomain::parse(&config.sip.trusted).map_err(anyhow::Error::msg)?;
+        let bound = endpoint
+            .local_addr(corus_sip::Transport::Udp)
+            .context("no UDP address")?;
+        let address = config.ipsec.as_ref().and_then(|i| i.address).unwrap_or(bound.ip());
+        let mut aliases = config.sip.aliases.clone();
+        let security = match &config.ipsec {
+            Some(ipsec) => {
+                anyhow::ensure!(
+                    !address.is_unspecified(),
+                    "with IPsec, ipsec.address must be given when SIP listens on all addresses"
+                );
+                let extra = endpoint.extra_udp();
+                anyhow::ensure!(
+                    extra.len() >= 2,
+                    "with IPsec, the SIP endpoint needs the protected ports (endpoint_config)"
+                );
+                let kernel: Arc<dyn ipsec::Kernel> = match ipsec.kernel {
+                    KernelKind::Xfrm => {
+                        anyhow::ensure!(cfg!(target_os = "linux"), "IPsec kernel xfrm needs Linux");
+                        Arc::new(ipsec::IpXfrm)
+                    }
+                    KernelKind::None => {
+                        tracing::warn!("IPsec agreements are made but nothing protects the packets (kernel none)");
+                        Arc::new(ipsec::NoKernel::default())
+                    }
+                };
+                // Requests from UEs name the protected server port.
+                aliases.push(format!("{host}:{}", extra[0].port()));
+                aliases.push(format!("{address}:{}", extra[0].port()));
+                Some(Security::new(
+                    kernel,
+                    extra[0],
+                    extra[1..].to_vec(),
+                    ipsec.confidentiality,
+                    Duration::from_secs(ipsec.auth_timeout.into()),
+                ))
+            }
+            None => None,
+        };
         let mut proxy_config = ProxyConfig::new(uri);
-        proxy_config.aliases = config.sip.aliases.clone();
+        proxy_config.aliases = aliases;
         // Removed before forwarding (headers::register_out).
         proxy_config.supported = vec!["sec-agree".into()];
         let locator = Arc::new(Locator::new(config.sip.hosts.clone()));
-        let proxy = Proxy::new(endpoint, locator, proxy_config);
-        Ok(Arc::new(Pcscf {
+        let proxy = Proxy::new(endpoint.clone(), locator, proxy_config);
+        let pcscf = Arc::new(Pcscf {
             config,
             proxy,
             registry: Registry::default(),
             trust,
             subscriptions: regevent::Subscriptions::default(),
+            security,
+            address,
             icscf,
             host,
-        }))
+        });
+        if pcscf.security.is_some() {
+            // Responses to what UEs send over their SAs go back from this
+            // P-CSCF's client port to the UE's server port (TS 33.203
+            // §7.1, UDP).
+            let me = Arc::downgrade(&pcscf);
+            endpoint.set_response_route(Arc::new(move |_request, peer| {
+                let pcscf = me.upgrade()?;
+                let security = pcscf.security.as_ref()?;
+                pcscf
+                    .registry
+                    .by_flow(peer.addr)
+                    .and_then(|ue| ue.security)
+                    .or_else(|| security.pending_for(peer.addr))
+                    .map(|a| a.to_ue())
+            }));
+        }
+        Ok(pcscf)
     }
 
     /// Serves the requests of `inbound` until `shutdown` completes,
@@ -323,9 +546,16 @@ impl Pcscf {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tick.tick().await;
-                let gone = expiry.registry.expire(Instant::now());
-                if gone > 0 {
-                    tracing::info!(gone, "UE registrations expired");
+                let now = Instant::now();
+                let gone = expiry.registry.expire(now);
+                if !gone.is_empty() {
+                    tracing::info!(gone = gone.len(), "UE registrations expired");
+                }
+                if let Some(security) = &expiry.security {
+                    for a in gone.iter().filter_map(|ue| ue.security.as_ref()) {
+                        security.release(a);
+                    }
+                    security.expire(now);
                 }
             }
         });

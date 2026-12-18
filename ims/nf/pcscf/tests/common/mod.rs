@@ -40,6 +40,11 @@ pub fn name(e: &Endpoint) -> String {
 }
 
 pub async fn start(subscribers: &[Subscriber]) -> Net {
+    start_with(subscribers, |_| {}).await
+}
+
+/// The IMS with the P-CSCF's configuration changed by `configure`.
+pub async fn start_with(subscribers: &[Subscriber], configure: impl FnOnce(&mut Config)) -> Net {
     let mut stops = Vec::new();
     let mut stop = || {
         let (tx, rx) = oneshot::channel::<()>();
@@ -50,11 +55,10 @@ pub async fn start(subscribers: &[Subscriber]) -> Net {
     };
     let (s, s_in) = endpoint().await;
     let (i, i_in) = endpoint().await;
-    let (p, p_in) = endpoint().await;
     let scscf_name = name(&s);
     let core = Core::start(subscribers, &[&scscf_name]).await;
 
-    let scscf = corus_scscf::Config {
+    let mut scscf = corus_scscf::Config {
         name: scscf_name,
         icscf: Some(name(&i)),
         hss: corus_scscf::config::HssConfig {
@@ -63,6 +67,9 @@ pub async fn start(subscribers: &[Subscriber]) -> Net {
         domains: vec![DOMAIN.into()],
         ..Default::default()
     };
+    // The P-CSCF is inside the trust domain: its integrity-protected is
+    // believed.
+    scscf.sip.trusted = vec!["127.0.0.1".into()];
     let sbi = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let scscf_sbi = format!("http://{}", sbi.local_addr().unwrap());
     tokio::spawn(corus_scscf::serve(s, s_in, sbi, scscf, stop()));
@@ -78,14 +85,22 @@ pub async fn start(subscribers: &[Subscriber]) -> Net {
     let icscf_name = icscf.name.clone();
     tokio::spawn(corus_icscf::serve(i, i_in, icscf, stop()));
 
-    let pcscf = p.local_addr(Transport::Udp).unwrap();
     let mut config = Config {
-        name: name(&p),
         icscf: Some(icscf_name),
         visited_network_id: Some("visited.example".into()),
         ..Default::default()
     };
+    config.sip.bind = "127.0.0.1:0".parse().unwrap();
     config.sip.trusted = vec!["127.0.0.1".into()];
+    configure(&mut config);
+    let mut sip = corus_pcscf::endpoint_config(&config);
+    sip.timers = Timers {
+        t1: Duration::from_millis(20),
+        ..Timers::default()
+    };
+    let (p, p_in) = Endpoint::bind(sip).await.unwrap();
+    config.name = name(&p);
+    let pcscf = p.local_addr(Transport::Udp).unwrap();
     let nf = corus_pcscf::Pcscf::new(p, config).unwrap();
     tokio::spawn(nf.clone().serve(p_in, stop()));
     Net {

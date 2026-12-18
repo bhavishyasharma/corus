@@ -3,18 +3,18 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use corus_sip::{NameAddr, Uri};
 
-/// CK and IK.
-pub type Keys = ([u8; 16], [u8; 16]);
+use crate::secagree::Agreement;
 
 /// A UE registered through this P-CSCF, by the flow it registered over.
 #[derive(Debug, Clone)]
 pub struct UeRegistration {
-    /// The address the UE sends from: requests from it are the UE's.
+    /// The address the UE sends from: requests from it are the UE's. With
+    /// IPsec, its protected client port.
     pub flow: SocketAddr,
     pub impi: Option<String>,
     /// The public identity it registered.
@@ -26,9 +26,8 @@ pub struct UeRegistration {
     /// The contact it registered.
     pub contact: Uri,
     pub expires: Instant,
-    /// CK and IK from the challenge, for the security associations
-    /// (TS 33.203 §7): kept, not used until IPsec is.
-    pub keys: Option<Keys>,
+    /// The security agreement it registered over (TS 33.203 §7).
+    pub security: Option<Arc<Agreement>>,
     /// The Call-ID of this P-CSCF's reg event subscription for the UE.
     pub subscription: Option<String>,
 }
@@ -56,8 +55,6 @@ impl UeRegistration {
 #[derive(Debug, Default)]
 pub struct Registry {
     by_flow: Mutex<HashMap<SocketAddr, UeRegistration>>,
-    /// CK and IK of challenges in progress, by IMPI.
-    keys: Mutex<HashMap<String, Keys>>,
 }
 
 impl Registry {
@@ -82,19 +79,21 @@ impl Registry {
         self.by_flow.lock().expect("registry").remove(&flow)
     }
 
-    pub fn stash_keys(&self, impi: &str, ck: [u8; 16], ik: [u8; 16]) {
-        self.keys.lock().expect("keys").insert(impi.to_owned(), (ck, ik));
+    /// The registrations of an IMPI.
+    pub fn by_impi(&self, impi: &str) -> Vec<UeRegistration> {
+        self.by_flow
+            .lock()
+            .expect("registry")
+            .values()
+            .filter(|r| r.impi.as_deref() == Some(impi))
+            .cloned()
+            .collect()
     }
 
-    pub fn take_keys(&self, impi: &str) -> Option<Keys> {
-        self.keys.lock().expect("keys").remove(impi)
-    }
-
-    /// Drops expired registrations; returns how many.
-    pub fn expire(&self, now: Instant) -> usize {
+    /// Drops expired registrations; returns them.
+    pub fn expire(&self, now: Instant) -> Vec<UeRegistration> {
         let mut map = self.by_flow.lock().expect("registry");
-        let before = map.len();
-        map.retain(|_, r| r.expires > now);
-        before - map.len()
+        let gone: Vec<SocketAddr> = map.iter().filter(|(_, r)| r.expires <= now).map(|(k, _)| *k).collect();
+        gone.iter().filter_map(|k| map.remove(k)).collect()
     }
 }

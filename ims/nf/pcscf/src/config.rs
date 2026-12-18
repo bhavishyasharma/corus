@@ -21,6 +21,53 @@ pub struct Config {
     /// This network's identifier for P-Visited-Network-ID (TS 24.229
     /// §5.2.2.1), such as `ims.mnc001.mcc001.3gppnetwork.org`.
     pub visited_network_id: Option<String>,
+    /// IPsec with UEs (TS 33.203 §7). Without it, REGISTERs go through
+    /// unprotected and the S-CSCF challenges each.
+    pub ipsec: Option<IpsecConfig>,
+}
+
+/// Where the security associations live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KernelKind {
+    /// Linux XFRM, through `ip xfrm`; needs `CAP_NET_ADMIN`.
+    Xfrm,
+    /// None: agreements are made but nothing protects the packets. For
+    /// tests and systems without XFRM.
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct IpsecConfig {
+    /// The protected server port (`port_ps`), the same for all UEs.
+    pub port_s: u16,
+    /// The protected client ports (`port_pc`), used in turn: each
+    /// authentication changes it (§7.4). At least one; two to alternate.
+    pub port_c: Vec<u16>,
+    /// Whether to encrypt, when the UE can (§7.2). Off, only integrity
+    /// algorithms are offered.
+    pub confidentiality: bool,
+    pub kernel: KernelKind,
+    /// The address the UEs reach this P-CSCF at, for the SAs; the SIP
+    /// bind address if unset (which must then be a specific one).
+    pub address: Option<IpAddr>,
+    /// How long a UE has to answer the challenge over the new SAs, in
+    /// seconds.
+    pub auth_timeout: u32,
+}
+
+impl Default for IpsecConfig {
+    fn default() -> Self {
+        IpsecConfig {
+            port_s: 5100,
+            port_c: vec![5101, 5102],
+            confidentiality: true,
+            kernel: KernelKind::Xfrm,
+            address: None,
+            auth_timeout: 270,
+        }
+    }
 }
 
 impl Default for Config {
@@ -31,6 +78,7 @@ impl Default for Config {
             nrf: None,
             icscf: None,
             visited_network_id: None,
+            ipsec: None,
         }
     }
 }

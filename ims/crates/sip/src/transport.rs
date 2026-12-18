@@ -7,6 +7,11 @@
 //! Requests get `received` and `rport` on their topmost Via before that
 //! (§18.2.1, RFC 3581).
 //!
+//! Besides its main UDP socket it may have more (`extra_udp`), such as the
+//! P-CSCF's protected ports (TS 33.203 §7.1): what one of them receives
+//! names it as the [`Peer::local`] it came to, and a message to a peer
+//! with a `local` goes out of that socket.
+//!
 //! TLS takes rustls configurations from the NF, which loads its own
 //! certificates and decides whether to ask for client certificates
 //! (TS 33.210 between network domains).
@@ -94,6 +99,9 @@ pub struct Peer {
     pub transport: Transport,
     pub addr: SocketAddr,
     pub server_name: Option<Arc<str>>,
+    /// For UDP, the extra local socket it is reached from and was heard
+    /// on; None for the main one.
+    pub local: Option<SocketAddr>,
 }
 
 impl Peer {
@@ -102,7 +110,14 @@ impl Peer {
             transport,
             addr,
             server_name: None,
+            local: None,
         }
+    }
+
+    /// The same peer, reached from the extra local UDP socket `local`.
+    pub fn via_local(mut self, local: SocketAddr) -> Peer {
+        self.local = Some(local);
+        self
     }
 
     pub fn udp(addr: SocketAddr) -> Peer {
@@ -119,6 +134,7 @@ impl Peer {
             transport: Transport::Tls,
             addr,
             server_name: Some(server_name.into()),
+            local: None,
         }
     }
 }
@@ -148,8 +164,10 @@ pub struct Transports {
 }
 
 struct Inner {
-    udp: UdpSocket,
+    udp: Arc<UdpSocket>,
     local: SocketAddr,
+    /// The extra UDP sockets, by their addresses.
+    extra_udp: Vec<(SocketAddr, Arc<UdpSocket>)>,
     tls: Option<(SocketAddr, TlsConnector)>,
     connections: Mutex<HashMap<ConnectionKey, Writer>>,
     incoming: mpsc::Sender<Incoming>,
@@ -159,6 +177,7 @@ impl fmt::Debug for Inner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Transports")
             .field("local", &self.local)
+            .field("extra_udp", &self.extra_udp.iter().map(|(a, _)| a).collect::<Vec<_>>())
             .field("tls", &self.tls.as_ref().map(|(addr, _)| addr))
             .field(
                 "connections",
@@ -170,14 +189,20 @@ impl fmt::Debug for Inner {
 
 impl Transports {
     /// Binds UDP and TCP on `addr` (with port 0, on the same free port),
-    /// and TLS if given, and starts receiving. Returns the transports and
-    /// the channel of what they receive. Must be called inside a Tokio
-    /// runtime.
+    /// UDP on each of `extra_udp`, and TLS if given, and starts receiving.
+    /// Returns the transports and the channel of what they receive. Must be
+    /// called inside a Tokio runtime.
     pub async fn bind(
         addr: SocketAddr,
         tls: Option<TlsSettings>,
+        extra_udp: &[SocketAddr],
     ) -> io::Result<(Transports, mpsc::Receiver<Incoming>)> {
         let (udp, local, listener) = bind_pair(addr).await?;
+        let mut extra = Vec::new();
+        for a in extra_udp {
+            let socket = UdpSocket::bind(a).await?;
+            extra.push((socket.local_addr()?, Arc::new(socket)));
+        }
         let tls_listener = match &tls {
             Some(t) => Some(TcpListener::bind(t.bind).await?),
             None => None,
@@ -185,8 +210,9 @@ impl Transports {
         let (tx, rx) = mpsc::channel(INCOMING_QUEUE);
         let transports = Transports {
             inner: Arc::new(Inner {
-                udp,
+                udp: Arc::new(udp),
                 local,
+                extra_udp: extra,
                 tls: match (&tls, &tls_listener) {
                     (Some(t), Some(l)) => Some((l.local_addr()?, TlsConnector::from(t.client.clone()))),
                     _ => None,
@@ -195,7 +221,10 @@ impl Transports {
                 incoming: tx,
             }),
         };
-        tokio::spawn(transports.clone().receive_udp());
+        tokio::spawn(transports.clone().receive_udp(transports.inner.udp.clone(), None));
+        for (addr, socket) in &transports.inner.extra_udp {
+            tokio::spawn(transports.clone().receive_udp(socket.clone(), Some(*addr)));
+        }
         tokio::spawn(transports.clone().accept(listener, None));
         if let (Some(t), Some(l)) = (tls, tls_listener) {
             tokio::spawn(transports.clone().accept(l, Some(TlsAcceptor::from(t.server))));
@@ -211,6 +240,11 @@ impl Transports {
         }
     }
 
+    /// The addresses of the extra UDP sockets.
+    pub fn extra_udp(&self) -> Vec<SocketAddr> {
+        self.inner.extra_udp.iter().map(|(a, _)| *a).collect()
+    }
+
     /// Sends a message, over the open connection to the peer for TCP and
     /// TLS or after opening one.
     ///
@@ -219,7 +253,17 @@ impl Transports {
     pub async fn send(&self, message: &Message, peer: &Peer) -> io::Result<()> {
         let bytes = message.to_bytes();
         if peer.transport == Transport::Udp {
-            self.inner.udp.send_to(&bytes, peer.addr).await?;
+            let socket = match peer.local {
+                Some(local) => self
+                    .inner
+                    .extra_udp
+                    .iter()
+                    .find(|(a, _)| *a == local)
+                    .map(|(_, s)| s)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no such local UDP socket"))?,
+                None => &self.inner.udp,
+            };
+            socket.send_to(&bytes, peer.addr).await?;
             return Ok(());
         }
         let key = (peer.transport, peer.addr);
@@ -292,10 +336,10 @@ impl Transports {
         writer
     }
 
-    async fn receive_udp(self) {
+    async fn receive_udp(self, socket: Arc<UdpSocket>, local: Option<SocketAddr>) {
         let mut buf = vec![0; MAX_DATAGRAM];
         loop {
-            let (n, from) = match self.inner.udp.recv_from(&mut buf).await {
+            let (n, from) = match socket.recv_from(&mut buf).await {
                 Ok(r) => r,
                 // ICMP errors surface here on some systems; keep going.
                 Err(e) => {
@@ -309,7 +353,11 @@ impl Transports {
             }
             match Message::parse_datagram(&buf[..n]) {
                 Ok(message) => {
-                    if !self.deliver(message, Peer::udp(from)).await {
+                    let peer = Peer {
+                        local,
+                        ..Peer::udp(from)
+                    };
+                    if !self.deliver(message, peer).await {
                         return;
                     }
                 }

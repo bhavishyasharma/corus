@@ -79,7 +79,10 @@ would use it as well.
 Each IMS NF is packaged like the others: one binary, one container image,
 one VNF package (`deploy/vnf/<nf>`), configured through its provisioning
 MnS. The P-CSCF needs `NET_ADMIN` for the IPsec security associations
-with UEs (TS 33.203). SA5's 5GC NRM (TS 28.541) has no IMS classes, so
+with UEs (TS 33.203): it puts them in Linux XFRM with `ip xfrm`
+(iproute2 in its image), behind a small kernel interface that a netlink
+implementation can take over; its protected ports are extra UDP sockets
+of the SIP endpoint. SA5's 5GC NRM (TS 28.541) has no IMS classes, so
 the IMS NFs are configured from the IMS NRM (TS 28.705): `HSSFunction`,
 `PCSCFFunction`, `ICSCFFunction`, `SCSFFunction` (the S-CSCF, so spelled in
 §4.3.13) and so on, under the `ManagedElement`. 3GPP publishes their

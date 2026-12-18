@@ -84,6 +84,21 @@ jobs:
           cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
           sudo --preserve-env=GITHUB_ACTIONS lab/upf-datapath.sh
 
+  ims-ipsec:
+    # The P-CSCF's IPsec with a UE (TS 33.203 §7) in Linux XFRM: the
+    # agreement, ESP on the UE's requests and the P-CSCF's responses, and
+    # a re-authentication, as root in a network namespace of its own.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: XFRM
+        run: |
+          test=$(cargo test -p corus-pcscf --test ipsec --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "ipsec") | .executable')
+          sudo env CORUS_TEST_XFRM=1 unshare --net sh -c "ip link set lo up && '$test' --nocapture"
+
   k8s:
     # The VNF packages on Kubernetes (deploy/test/k8s): every NF's image
     # and signed package, onboarded and instantiated on k3s, configured by

@@ -109,7 +109,7 @@ pub fn subscribe(pcscf: &Arc<Pcscf>, ue: &UeRegistration) -> Option<String> {
         };
         let Some(peer) = peer else {
             tracing::info!(%next_hop, "reg event SUBSCRIBE: next hop not found");
-            pcscf.forget(&call_id);
+            pcscf.unsubscribed(&call_id);
             return;
         };
         let mut handle = pcscf.proxy.endpoint().send_request(request, peer);
@@ -124,7 +124,7 @@ pub fn subscribe(pcscf: &Arc<Pcscf>, ue: &UeRegistration) -> Option<String> {
             Some(200..=299) => tracing::info!(impu, "subscribed to the reg event"),
             other => {
                 tracing::info!(impu, status = ?other, "reg event subscription failed");
-                pcscf.forget(&call_id);
+                pcscf.unsubscribed(&call_id);
             }
         }
     });
@@ -132,7 +132,7 @@ pub fn subscribe(pcscf: &Arc<Pcscf>, ue: &UeRegistration) -> Option<String> {
 }
 
 impl Pcscf {
-    fn forget(&self, call_id: &str) {
+    fn unsubscribed(&self, call_id: &str) {
         self.subscriptions
             .by_call_id
             .lock()
@@ -171,12 +171,12 @@ impl Pcscf {
                 .is_some_and(|r| r.subscription.as_deref() == Some(&call_id))
                 && let Some(ue) = registry.take()
             {
-                self.registry.remove(flow);
+                self.forget(flow);
                 tracing::info!(%flow, impu = ue.impu, "UE registration ended by the network");
             }
         }
         if terminated {
-            self.forget(&call_id);
+            self.unsubscribed(&call_id);
         }
     }
 }
