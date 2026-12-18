@@ -163,16 +163,19 @@ async fn unknown_users() {
 async fn requests_to_users_reach_their_scscf() {
     let s = Subscriber::numbered(14);
     let net = start(std::slice::from_ref(&s), 0).await;
-    // The S-CSCF answers 501 to requests to users until it has session
-    // control: a 501 means the request reached it.
-    assert_eq!(
-        net.message(&s.tel()).await,
-        501,
-        "an S-CSCF chosen for unregistered services"
-    );
+    // An S-CSCF chosen for the unregistered user, which has no services
+    // for it yet: 480 from the S-CSCF.
+    assert_eq!(net.message(&s.tel()).await, 480);
 
     let mut ue = Ue::new(s.clone(), net.icscf).await;
     assert_eq!(ue.register(600_000).await.status, 200);
-    assert_eq!(net.message(&s.tel()).await, 501, "the S-CSCF serving the user");
-    assert_eq!(net.message(&s.impu()).await, 501);
+    // The S-CSCF serving the user delivers to its contact; the UE answers.
+    let mut inbound = std::mem::replace(&mut ue.inbound, mpsc::channel(1).1);
+    tokio::spawn(async move {
+        while let Some(Inbound::Request(server)) = inbound.recv().await {
+            server.respond(corus_cscf::reply(server.request(), 200, "OK"));
+        }
+    });
+    assert_eq!(net.message(&s.tel()).await, 200);
+    assert_eq!(net.message(&s.impu()).await, 200);
 }

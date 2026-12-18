@@ -22,6 +22,7 @@
 //! and Digest AKA, and [`secagree`] the security agreement headers.
 
 pub mod auth;
+pub mod dialog;
 pub mod endpoint;
 pub mod header;
 pub mod ims;
@@ -35,6 +36,7 @@ pub mod typed;
 pub mod uri;
 
 pub use auth::{Auth, Challenge, Credentials};
+pub use dialog::Dialog;
 pub use endpoint::{ClientEvent, ClientHandle, Config, Endpoint, Inbound, ServerHandle};
 pub use header::{Header, Headers};
 pub use message::{Message, Method, Request, Response};

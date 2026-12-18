@@ -18,6 +18,9 @@ pub struct Config {
     /// The NRF to register with and discover the HSS through.
     pub nrf: Option<NrfConfig>,
     pub hss: HssConfig,
+    /// Where originating requests to users of the home domains (and tel
+    /// URIs) go: an I-CSCF's SIP URI. If unset, they go by RFC 3263.
+    pub icscf: Option<String>,
     /// The home network domains this S-CSCF registers users of (the
     /// REGISTER Request-URI, and the Digest realm).
     pub domains: Vec<String>,
@@ -32,6 +35,7 @@ impl Default for Config {
             sbi: SbiConfig::default(),
             nrf: None,
             hss: HssConfig::default(),
+            icscf: None,
             domains: Vec::new(),
             registration: RegistrationConfig::default(),
         }

@@ -1,13 +1,14 @@
 //! The Serving-CSCF (TS 23.228 §4.6.3, TS 24.229 §5.4).
 //!
-//! It is the registrar of the IMS ([`registrar`]), and later the session
-//! control for registered users. It speaks SIP to the CSCFs and the SBI
+//! It is the registrar of the IMS ([`registrar`]) and the session control
+//! of the users registered with it ([`session`]). It speaks SIP to the CSCFs and the SBI
 //! to the HSS (TS 29.562; no Cx), which tells it when a user is
 //! deregistered by the network.
 
 pub mod config;
 pub mod hss;
 pub mod registrar;
+pub mod session;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -22,7 +23,7 @@ use corus_cscf::proxy::overloaded;
 use corus_cscf::{Locator, Proxy, ProxyConfig, TrustDomain, reply};
 use corus_sbi::client::SbiClient;
 use corus_sbi::nrf::NrfClient;
-use corus_sip::{Endpoint, Inbound, Method, Request, ServerHandle, Uri};
+use corus_sip::{Endpoint, Inbound, Method, ServerHandle, Uri};
 use http::StatusCode;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -49,6 +50,8 @@ pub struct Scscf {
     pub hss: Hss,
     pub registrar: Registrar,
     pub trust: TrustDomain,
+    /// The Route to the I-CSCF, if configured.
+    pub icscf: Option<corus_sip::NameAddr>,
     pub nf_instance_id: Uuid,
     /// Where the HSS notifies deregistrations.
     pub callback_uri: String,
@@ -91,8 +94,25 @@ impl Scscf {
             server.respond(r);
             return;
         }
-        if self.proxy.preprocess_route(&mut request).is_err() {
-            server.respond(reply(&request, 400, "Bad Request"));
+        let mine = match self.proxy.preprocess_route(&mut request) {
+            Ok(mine) => mine,
+            Err(_) => {
+                server.respond(reply(&request, 400, "Bad Request"));
+                return;
+            }
+        };
+        let originating = mine.as_ref().is_some_and(session::is_originating);
+        // Routed through (a request inside a dialog): on to the next
+        // Route.
+        if request.method != Method::Register && request.headers.contains("Route") && !originating {
+            self.proxy
+                .forward(
+                    server,
+                    request,
+                    vec![corus_cscf::Target::as_is()],
+                    &corus_cscf::ForwardOptions::default(),
+                )
+                .await;
             return;
         }
         match request.method {
@@ -105,14 +125,28 @@ impl Scscf {
                 r.headers.push("Allow", "REGISTER, OPTIONS, CANCEL, ACK");
                 server.respond(r);
             }
-            // Sessions come with the S-CSCF's session control.
-            _ => server.respond(not_yet(&request)),
+            _ if originating => session::originating(&self, server, request).await,
+            _ if self.names_user(&request.uri) => session::terminating(&self, server, request).await,
+            _ => server.respond(reply(&request, 404, "Not Found")),
         }
     }
-}
 
-fn not_yet(request: &Request) -> corus_sip::Response {
-    reply(request, 501, "Not Implemented")
+    /// Whether a Request-URI names a user of a home domain.
+    fn names_user(&self, uri: &Uri) -> bool {
+        match uri {
+            Uri::Tel(_) => true,
+            Uri::Sip(u) => {
+                u.user.is_some()
+                    && (self.config.domains.is_empty()
+                        || self
+                            .config
+                            .domains
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&u.host.to_string())))
+            }
+            Uri::Other(_) => false,
+        }
+    }
 }
 
 /// Binds the SIP endpoint and the SBI server and serves until `shutdown`
@@ -148,6 +182,16 @@ where
         anyhow::bail!("the S-CSCF name must be a sip: URI");
     };
     let trust = TrustDomain::parse(&config.sip.trusted).map_err(anyhow::Error::msg)?;
+    let icscf = match &config.icscf {
+        Some(name) => match Uri::parse(name).context("the I-CSCF must be a SIP URI")? {
+            Uri::Sip(mut u) => {
+                u.params.set("lr", None);
+                Some(corus_sip::NameAddr::new(Uri::Sip(u)))
+            }
+            _ => anyhow::bail!("the I-CSCF must be a sip: URI"),
+        },
+        None => None,
+    };
     let mut proxy_config = ProxyConfig::new(uri);
     proxy_config.aliases = config.sip.aliases.clone();
     let locator = Arc::new(Locator::new(config.sip.hosts.clone()));
@@ -176,6 +220,7 @@ where
         proxy,
         registrar: Registrar::default(),
         trust,
+        icscf,
         nf_instance_id,
         callback_uri,
         ue_locks: (0..UE_LOCKS).map(|_| Default::default()).collect(),
