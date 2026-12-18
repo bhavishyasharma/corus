@@ -56,6 +56,9 @@ pub struct Registration {
     pub bindings: Vec<Binding>,
     /// The IMS profile from the HSS (TS 29.562 `ImsProfileData`).
     pub profile: Value,
+    /// The IMSI, for PCF based P-CSCF restoration (TS 24.229 §5.4.1.2:
+    /// it comes with the profile when the registration is accepted).
+    pub imsi: Option<String>,
 }
 
 /// A challenge awaiting its answer.
@@ -363,11 +366,19 @@ async fn first_registration(
     if !impus.iter().any(|i| same_identity(i, impu)) {
         impus.push(impu.to_owned());
     }
+    let imsi = match scscf.alternative {
+        Some(_) => scscf.hss.imsi(impu, impi).await.unwrap_or_else(|e| {
+            tracing::debug!(%impi, error = %e, "no IMSI: no PCF based P-CSCF restoration");
+            None
+        }),
+        None => None,
+    };
     Ok(Registration {
         impi: impi.to_owned(),
         impus,
         bindings,
         profile,
+        imsi,
     })
 }
 

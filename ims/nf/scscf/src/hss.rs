@@ -86,6 +86,18 @@ impl Hss {
             .await
     }
 
+    /// The IMSI that goes with an IMPI (TS 29.562 §5.3.2.2.2.3, the
+    /// private identities of `impu` with `impi`).
+    pub async fn imsi(&self, impu: &str, impi: &str) -> Result<Option<String>, HssError> {
+        let path = format!("identities/private-identities?impi={}", corus_sbi::nrf::percent(impi));
+        let ids = self.0.get("nhss-ims-sdm", impu, &path).await?;
+        Ok(ids["privateIdentities"].as_array().and_then(|l| {
+            l.iter()
+                .find(|i| i["privateIdentityType"] == "IMSI")
+                .and_then(|i| i["privateIdentity"].as_str().map(str::to_owned))
+        }))
+    }
+
     /// The user's IMS profile (TS 29.562 §5.3.2.2.4).
     pub async fn profile(&self, impu: &str) -> Result<Value, HssError> {
         self.0.get("nhss-ims-sdm", impu, "ims-data/profile-data").await

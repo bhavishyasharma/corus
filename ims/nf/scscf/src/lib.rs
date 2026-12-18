@@ -59,6 +59,9 @@ pub struct Scscf {
     pub trust: TrustDomain,
     /// The Route to the I-CSCF, if configured.
     pub icscf: Option<corus_sip::NameAddr>,
+    /// The Route to the alternative P-CSCF of PCF based P-CSCF
+    /// restoration, if configured.
+    pub alternative: Option<corus_sip::NameAddr>,
     pub nf_instance_id: Uuid,
     /// Where the HSS notifies deregistrations.
     pub callback_uri: String,
@@ -206,16 +209,17 @@ where
         anyhow::bail!("the S-CSCF name must be a sip: URI");
     };
     let trust = TrustDomain::parse(&config.sip.trusted).map_err(anyhow::Error::msg)?;
-    let icscf = match &config.icscf {
-        Some(name) => match Uri::parse(name).context("the I-CSCF must be a SIP URI")? {
-            Uri::Sip(mut u) => {
-                u.params.set("lr", None);
-                Some(corus_sip::NameAddr::new(Uri::Sip(u)))
-            }
-            _ => anyhow::bail!("the I-CSCF must be a sip: URI"),
-        },
-        None => None,
-    };
+    let icscf = config
+        .icscf
+        .as_deref()
+        .map(|n| loose_route(n, "the I-CSCF"))
+        .transpose()?;
+    let alternative = config
+        .restoration
+        .alternative_pcscf
+        .as_deref()
+        .map(|n| loose_route(n, "the alternative P-CSCF"))
+        .transpose()?;
     let mut proxy_config = ProxyConfig::new(uri);
     proxy_config.aliases = config.sip.aliases.clone();
     let locator = Arc::new(Locator::new(config.sip.hosts.clone()));
@@ -245,6 +249,7 @@ where
         registrar: Registrar::default(),
         trust,
         icscf,
+        alternative,
         nf_instance_id,
         callback_uri,
         ue_locks: (0..UE_LOCKS).map(|_| Default::default()).collect(),
@@ -290,6 +295,17 @@ where
         registration.stop().await;
     }
     result.context("serving SBI")
+}
+
+/// A Route to a SIP URI, with `lr`.
+fn loose_route(name: &str, what: &str) -> anyhow::Result<corus_sip::NameAddr> {
+    match Uri::parse(name).with_context(|| format!("{what} must be a SIP URI"))? {
+        Uri::Sip(mut u) => {
+            u.params.set("lr", None);
+            Ok(corus_sip::NameAddr::new(Uri::Sip(u)))
+        }
+        _ => anyhow::bail!("{what} must be a sip: URI"),
+    }
 }
 
 /// Expires bindings each second; the HSS hears of registrations whose

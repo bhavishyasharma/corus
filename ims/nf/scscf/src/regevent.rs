@@ -356,6 +356,7 @@ mod tests {
                 instance: None,
             }],
             profile: serde_json::Value::Null,
+            imsi: None,
         };
         let active = reginfo(0, &r, None);
         assert!(active.contains("aor=\"sip:a@ims\" id=\"reg0\" state=\"active\""));

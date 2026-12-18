@@ -89,9 +89,10 @@ pub async fn originating(scscf: &Scscf, server: ServerHandle, request: Request) 
 }
 
 /// A request to a served user (TS 24.229 §5.4.3.3). With P-CSCF
-/// restoration, contacts behind a P-CSCF considered unreachable are not
-/// tried (step 13E), and a branch whose P-CSCF failed is answered 480
-/// ([`restoration`]).
+/// restoration ([`restoration`]), a branch whose P-CSCF failed is
+/// answered 480. Contacts behind a P-CSCF considered unreachable are not
+/// tried (step 13E), or, by the PCF route, reached through the
+/// alternative P-CSCF (step 13G).
 pub async fn terminating(scscf: &Scscf, server: ServerHandle, mut request: Request) {
     let called = request.uri.clone();
     let impu = public_identity(&called);
@@ -104,12 +105,29 @@ pub async fn terminating(scscf: &Scscf, server: ServerHandle, mut request: Reque
     request
         .headers
         .set(P_CALLED_PARTY_ID, NameAddr::new(called).to_string());
-    let restoring = scscf.config.restoration.hss_based;
+    let invite = request.method == Method::Invite;
+    let hss = scscf.config.restoration.hss_based;
+    // The PCF route: for INVITEs, with an alternative P-CSCF and the IMSI.
+    let alternative = scscf
+        .alternative
+        .clone()
+        .filter(|_| invite)
+        .zip(registration.imsi.as_ref());
+    if let Some((_, imsi)) = &alternative {
+        request.headers.set(RESTORATION_INFO, format!("IMSI=\"{imsi}\""));
+    }
     let mut targets: Vec<Target> = Vec::new();
     let mut branches: Vec<Branch> = Vec::new();
     for b in &registration.bindings {
         let pcscf = restoration::pcscf_of(b).cloned();
-        if restoring && pcscf.as_ref().is_some_and(|p| scscf.unreachable.contains(p)) {
+        let failed = pcscf.as_ref().is_some_and(|p| scscf.unreachable.contains(p));
+        let mut target = Target::uri(b.contact.uri.clone()).via_routes(b.path.clone());
+        let mut via_alternative = false;
+        if failed && let Some((route, _)) = &alternative {
+            tracing::info!(%impu, contact = %b.contact.uri, "P-CSCF not working: to the alternative P-CSCF");
+            target = Target::uri(b.contact.uri.clone()).via_routes(vec![route.clone()]);
+            via_alternative = true;
+        } else if failed && hss {
             tracing::info!(%impu, contact = %b.contact.uri, "P-CSCF unreachable: not tried");
             restoration::start(
                 scscf.self_handle(),
@@ -118,14 +136,16 @@ pub async fn terminating(scscf: &Scscf, server: ServerHandle, mut request: Reque
                 b.contact.uri.clone(),
                 pcscf,
                 false,
+                restoration::Route::Hss,
             );
             continue;
         }
-        targets.push(Target::uri(b.contact.uri.clone()).via_routes(b.path.clone()));
+        targets.push(target);
         branches.push(Branch {
             contact: b.contact.uri.clone(),
             pcscf,
             ics_server: restoration::ics_server(b),
+            via_alternative,
         });
     }
     if targets.is_empty() && !registration.bindings.is_empty() {
@@ -134,18 +154,37 @@ pub async fn terminating(scscf: &Scscf, server: ServerHandle, mut request: Reque
     }
     tracing::debug!(%impu, contacts = targets.len(), method = %request.method, "terminating");
     let mut options = options(scscf, &request);
-    if restoring {
-        let invite = request.method == Method::Invite;
+    if hss || alternative.is_some() {
         let (me, impi) = (scscf.self_handle(), registration.impi.clone());
+        // What goes to the alternative P-CSCF when a P-CSCF fails.
+        let template = alternative.is_some().then(|| Box::new(request.clone()));
         options.answer_timeout = Some(Duration::from_millis(scscf.config.restoration.no_answer_ms));
         options.on_branch_final = Some(Arc::new(move |f: &mut BranchFinal<'_>| {
             let Some(branch) = branches.get(f.index) else {
                 return;
             };
-            let Some(failure) = restoration::failure(f, invite, branch.ics_server) else {
-                return;
+            let (route, mark) = if branch.via_alternative {
+                // The alternative P-CSCF, without a binding for the UE, has
+                // had the PCF restore it.
+                if restoration::failure(f, invite, branch.ics_server).is_none() {
+                    return;
+                }
+                (restoration::Route::Pcf { invite: None }, false)
+            } else {
+                let Some(failure) = restoration::failure(f, invite, branch.ics_server) else {
+                    return;
+                };
+                tracing::info!(impu = %impu, contact = %branch.contact, status = f.response.status, ?failure, "P-CSCF failed");
+                match &template {
+                    Some(invite) => (
+                        restoration::Route::Pcf {
+                            invite: Some(invite.clone()),
+                        },
+                        true,
+                    ),
+                    None => (restoration::Route::Hss, failure == restoration::Failure::Silent),
+                }
             };
-            tracing::info!(impu = %impu, contact = %branch.contact, status = f.response.status, ?failure, "P-CSCF failed");
             let r = &mut *f.response;
             r.status = 480;
             r.reason = "Temporarily Unavailable".to_owned();
@@ -158,7 +197,8 @@ pub async fn terminating(scscf: &Scscf, server: ServerHandle, mut request: Reque
                 impu.clone(),
                 branch.contact.clone(),
                 branch.pcscf.clone(),
-                failure == restoration::Failure::Silent,
+                mark,
+                route,
             );
         }));
     }
@@ -170,4 +210,6 @@ struct Branch {
     contact: Uri,
     pcscf: Option<SipUri>,
     ics_server: bool,
+    /// Sent to the alternative P-CSCF, its own being not working.
+    via_alternative: bool,
 }

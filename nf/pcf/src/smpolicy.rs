@@ -762,6 +762,27 @@ pub(crate) async fn set_af_rules(pcf: &Pcf, id: &str, app_session: &str, rules: 
     .await
 }
 
+/// Tell the SMF of the association that the UE's P-CSCF failed: an
+/// `SmPolicyNotification` with `pcscfRestIndication` (TS 29.512
+/// §4.2.3.2). A one-off indication, not kept in the decision.
+pub(crate) async fn indicate_pcscf_restoration(pcf: &Pcf, id: &str) {
+    let Some((supi, target, location)) = pcf.sm_policies.lock().get(id).map(|a| {
+        (
+            a.context["supi"].as_str().unwrap_or_default().to_string(),
+            a.context["notificationUri"].as_str().unwrap_or_default().to_string(),
+            a.location.clone(),
+        )
+    }) else {
+        return;
+    };
+    let notification = json!({ "resourceUri": location, "smPolicyDecision": { "pcscfRestIndication": true } });
+    let url = format!("{}/update", target.trim_end_matches('/'));
+    match pcf.client.post::<_, Value>(&url, &notification).await {
+        Ok(_) => tracing::info!(%supi, "P-CSCF restoration indicated"),
+        Err(e) => tracing::warn!(%supi, %url, error = %e, "P-CSCF restoration indication failed"),
+    }
+}
+
 /// Change the association, decide again, and if the decision changed,
 /// notify the SMF: `SmPolicyNotification` to `{notificationUri}/update`
 /// (TS 29.512 §4.2.3.2). `false` if there is no such association.

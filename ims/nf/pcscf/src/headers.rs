@@ -181,6 +181,20 @@ pub fn terminating(request: &mut Request) {
     strip_to_untrusted(&mut request.headers);
 }
 
+/// The IMSI an S-CSCF put in `Restoration-Info` (TS 24.229 §7.2.11:
+/// `IMSI="…"`), for PCF based P-CSCF restoration.
+pub fn restoration_imsi(headers: &corus_sip::Headers) -> Option<String> {
+    headers
+        .get_all(corus_sip::ims::RESTORATION_INFO)
+        .flat_map(|v| v.split(';'))
+        .find_map(|param| {
+            let (name, value) = param.split_once('=')?;
+            let imsi = value.trim().trim_matches('"');
+            (name.trim().eq_ignore_ascii_case("IMSI") && !imsi.is_empty() && imsi.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| imsi.to_owned())
+        })
+}
+
 /// Whether a request is inside a dialog: its To has a tag.
 pub fn in_dialog(request: &Request) -> bool {
     request.to().ok().is_some_and(|t| t.tag().is_some())
@@ -190,6 +204,16 @@ pub fn in_dialog(request: &Request) -> bool {
 mod tests {
     use super::*;
     use corus_sip::Message;
+
+    #[test]
+    fn the_imsi_of_restoration_info() {
+        let imsi = |h: &str| restoration_imsi(&request(&format!("Restoration-Info: {h}\r\n")).headers);
+        assert_eq!(imsi(r#"IMSI="001010000000001""#).as_deref(), Some("001010000000001"));
+        assert_eq!(imsi(r#"imsi = "001010000000001""#).as_deref(), Some("001010000000001"));
+        assert_eq!(imsi("noresponse"), None);
+        assert_eq!(imsi(r#"IMSI="x1""#), None);
+        assert_eq!(restoration_imsi(&request("").headers), None);
+    }
 
     fn request(extra: &str) -> Request {
         let text = format!(

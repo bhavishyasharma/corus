@@ -22,6 +22,11 @@
 //! components the SMF reports allocated, or could not enforce
 //! (`{evSubsc.notifUri}/notify`, `EventsNotification`).
 //!
+//! P-CSCF restoration (`POST /app-sessions/pcscf-restoration`, TS 23.380
+//! §5.8.5.2): a P-CSCF asked to reach a UE it has no binding for names
+//! the UE's PDU session; the PCF tells its SMF (`pcscfRestIndication`),
+//! which has the UE select another P-CSCF. No context is created.
+//!
 //! Application session contexts are kept in memory. Not yet: IPv6 and MAC
 //! addresses, other events, and codec-specific bit rates.
 
@@ -33,7 +38,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use corus_sbi::{Cause, Json, SbiError, apply_merge_patch, without_nulls};
-use corus_sbi_models::{AppSessionContext, AppSessionContextUpdateDataPatch};
+use corus_sbi_models::{AppSessionContext, AppSessionContextUpdateDataPatch, PcscfRestorationRequestData};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
@@ -90,6 +95,10 @@ impl AppSessions {
 pub fn router(pcf: Arc<Pcf>) -> Router {
     Router::new()
         .route(&format!("{BASE_PATH}/app-sessions"), post(create))
+        .route(
+            &format!("{BASE_PATH}/app-sessions/pcscf-restoration"),
+            post(pcscf_restoration),
+        )
         .route(
             &format!("{BASE_PATH}/app-sessions/{{appSessionId}}"),
             get(read).patch(modify),
@@ -245,6 +254,44 @@ async fn create(
         ));
     }
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(context)).into_response())
+}
+
+/// `POST /app-sessions/pcscf-restoration` (TS 29.514, `PcscfRestoration`): the PDU
+/// session of the UE at this IPv4 address (in this DNN, of this SUPI, if
+/// given) gets `pcscfRestIndication` in an SM policy update to its SMF
+/// (TS 29.512 §4.2.3.2). 204.
+async fn pcscf_restoration(State(pcf): State<Arc<Pcf>>, Json(request): Json<Value>) -> Result<StatusCode, SbiError> {
+    serde_json::from_value::<PcscfRestorationRequestData>(request.clone())
+        .map_err(|e| crate::invalid("PcscfRestorationRequestData", &e))?;
+    let Some(ipv4) = request["ueIpv4"].as_str() else {
+        if request["ueIpv6"].is_string() {
+            return Err(SbiError::new(
+                Cause::Other(StatusCode::NOT_IMPLEMENTED, "UNSUPPORTED_UE_ADDRESS".into()),
+                "only a UE's IPv4 address is supported",
+            ));
+        }
+        return Err(
+            SbiError::new(Cause::MandatoryIeMissing, "no ueIpv4 or ueIpv6").with_invalid_param("/ueIpv4", "missing")
+        );
+    };
+    let found = crate::smpolicy::by_ipv4(&pcf, ipv4, request["dnn"].as_str()).filter(|(_, context)| {
+        request["supi"]
+            .as_str()
+            .is_none_or(|supi| context["supi"].as_str() == Some(supi))
+    });
+    let Some((sm_policy, context)) = found else {
+        return Err(SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "PDU_SESSION_NOT_AVAILABLE".into()),
+            format!("no PDU session for {ipv4}"),
+        ));
+    };
+    tracing::info!(
+        supi = context["supi"].as_str().unwrap_or_default(),
+        %ipv4,
+        "P-CSCF restoration"
+    );
+    crate::smpolicy::indicate_pcscf_restoration(&pcf, &sm_policy).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /app-sessions/{id}`.

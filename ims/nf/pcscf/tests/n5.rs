@@ -69,6 +69,15 @@ async fn fake_bsf_and_pcf() -> (String, Asked) {
             ),
         )
         .route(
+            "/npcf-policyauthorization/v1/app-sessions/pcscf-restoration",
+            post(
+                |State(f): State<Fake>, axum::Json(body): axum::Json<Value>| async move {
+                    let _ = f.asked.send(("POST".into(), "pcscf-restoration".into(), body));
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .route(
             "/npcf-policyauthorization/v1/app-sessions/{id}",
             axum::routing::patch(
                 |State(f): State<Fake>, Path(id): Path<String>, axum::Json(body): axum::Json<Value>| async move {
@@ -211,4 +220,50 @@ async fn a_call_with_qos_and_its_release_by_the_pcf() {
     let response = final_response(&alice.endpoint, bye, peer_of(alice_dialog.next_hop())).await;
     assert_eq!(response.status, 481);
     drop(bob_dialog);
+}
+
+/// As the alternative P-CSCF of PCF based P-CSCF restoration (TS 23.380
+/// §5.8.5.2): an INVITE with the IMSI in `Restoration-Info` for a UE
+/// without a binding here is answered 404, and the PCF of the UE's PDU
+/// session is asked to restore it.
+#[tokio::test]
+async fn restoration_through_the_pcf() {
+    let (fake, mut rx) = fake_bsf_and_pcf().await;
+    let net = start_with(&[], |c| {
+        c.n5 = Some(corus_pcscf::config::N5Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            bsf: Some(fake.clone()),
+            ..Default::default()
+        });
+    })
+    .await;
+    // The S-CSCF's side: inside the trust domain.
+    let (scscf, _rx) = endpoint().await;
+    let request = |extra: &str| {
+        parse(format!(
+            "INVITE sip:001010000000077@127.0.0.1:5077 SIP/2.0\r\nMax-Forwards: 70\r\n\
+             From: <sip:caller@ims>;tag=c-{tag}\r\nTo: <sip:callee@ims>\r\nCall-ID: r-{tag}\r\n\
+             CSeq: 1 INVITE\r\nContact: <sip:caller@127.0.0.1>\r\n{extra}Content-Length: 0\r\n\r\n",
+            tag = corus_cscf::new_tag(),
+        ))
+    };
+
+    // Without Restoration-Info: 404 only.
+    let r = final_response(&scscf, request(""), Peer::udp(net.pcscf)).await;
+    assert_eq!(r.status, 404);
+    let restoring = request("Restoration-Info: IMSI=\"001010000000077\"\r\n");
+    let r = final_response(&scscf, restoring, Peer::udp(net.pcscf)).await;
+    assert_eq!(r.status, 404);
+    let (method, path, _) = asked(&mut rx).await;
+    assert_eq!(
+        (method.as_str(), path.as_str()),
+        ("GET", "bsf?ipv4Addr=127.0.0.1&dnn=ims")
+    );
+    let (method, path, body) = asked(&mut rx).await;
+    assert_eq!((method.as_str(), path.as_str()), ("POST", "pcscf-restoration"));
+    assert_eq!(
+        body,
+        json!({ "ueIpv4": "127.0.0.1", "dnn": "ims", "supi": "imsi-001010000000077" })
+    );
+    assert!(rx.try_recv().is_err(), "asked once: {:?}", rx.try_recv());
 }

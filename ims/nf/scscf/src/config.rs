@@ -127,6 +127,10 @@ pub struct RestorationConfig {
     /// How long a P-CSCF may stay silent to an INVITE, in milliseconds,
     /// before it is taken to be unreachable: shorter than timer B.
     pub no_answer_ms: u64,
+    /// PCF based restoration: the SIP URI of the alternative P-CSCF that
+    /// INVITEs for the UEs of a failed P-CSCF go to, with the UE's IMSI.
+    /// When set, it is used for INVITEs instead of the HSS.
+    pub alternative_pcscf: Option<String>,
 }
 
 impl Default for RestorationConfig {
@@ -134,6 +138,7 @@ impl Default for RestorationConfig {
         RestorationConfig {
             hss_based: true,
             no_answer_ms: 4000,
+            alternative_pcscf: None,
         }
     }
 }

@@ -11,7 +11,7 @@ use corus_ims_test::{Core, DOMAIN, Subscriber, Ue};
 use corus_sbi::client::SbiClient;
 use corus_scscf::Config;
 use corus_scscf::config::HssConfig;
-use corus_sip::{ClientEvent, Endpoint, Inbound, Message, Method, Peer, Response, Transport};
+use corus_sip::{ClientEvent, Endpoint, Inbound, Message, Method, Peer, Request, Response, Transport};
 use http::StatusCode;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, UdpSocket};
@@ -28,6 +28,10 @@ struct Net {
 }
 
 async fn start(subscribers: &[Subscriber]) -> Net {
+    start_with(subscribers, |_| {}).await
+}
+
+async fn start_with(subscribers: &[Subscriber], tune: impl FnOnce(&mut Config)) -> Net {
     let (endpoint, inbound) = Endpoint::bind(corus_sip::Config::new("127.0.0.1:0".parse().unwrap()))
         .await
         .unwrap();
@@ -44,6 +48,7 @@ async fn start(subscribers: &[Subscriber]) -> Net {
         ..Default::default()
     };
     config.restoration.no_answer_ms = 300;
+    tune(&mut config);
     let (stop, stopped) = oneshot::channel::<()>();
     tokio::spawn(corus_scscf::serve(endpoint, inbound, listener, config, async {
         let _ = stopped.await;
@@ -181,6 +186,29 @@ async fn lost_pcscf() -> (SocketAddr, mpsc::UnboundedReceiver<String>) {
     (addr, rx)
 }
 
+/// A P-CSCF answering 404 to every request; the requests come out.
+async fn refusing_pcscf() -> (SocketAddr, mpsc::UnboundedReceiver<Request>) {
+    let (endpoint, mut inbound) = Endpoint::bind(corus_sip::Config::new("127.0.0.1:0".parse().unwrap()))
+        .await
+        .unwrap();
+    let addr = endpoint.local_addr(Transport::Udp).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let _endpoint = endpoint;
+        while let Some(item) = inbound.recv().await {
+            if let Inbound::Request(server) = item {
+                let _ = tx.send(server.request().clone());
+                server.respond(reply(server.request(), 404, "Not Found"));
+            }
+        }
+    });
+    (addr, rx)
+}
+
+async fn next_request(rx: &mut mpsc::UnboundedReceiver<Request>) -> Request {
+    timeout(WAIT, rx.recv()).await.expect("a request").unwrap()
+}
+
 /// The Call-IDs of the INVITEs a silent P-CSCF has received so far.
 async fn received(socket: &UdpSocket) -> Vec<String> {
     let mut seen = Vec::new();
@@ -310,4 +338,49 @@ async fn other_failures_pass_through() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(smf.try_recv().is_err());
     assert_eq!(net.status(&s.impu()).await, "REGISTERED");
+}
+
+/// PCF based restoration (TS 23.380 §5.8.5.2, §5.5.2 option a): a failed
+/// P-CSCF's UEs are reached through the alternative P-CSCF with their
+/// IMSI, which has their PCF restore them.
+#[tokio::test]
+async fn restoration_through_the_alternative_p_cscf() {
+    let (s1, s2) = (Subscriber::numbered(1), Subscriber::numbered(2));
+    let (alternative, mut at_alternative) = refusing_pcscf().await;
+    let net = start_with(&[s1.clone(), s2.clone()], |c| {
+        c.restoration.alternative_pcscf = Some(format!("sip:{alternative}"));
+    })
+    .await;
+    let (failed, mut at_failed) = refusing_pcscf().await;
+    let ue1 = net.registered(&s1, failed).await;
+    let ue2 = net.registered(&s2, failed).await;
+    let imsi = |s: &Subscriber| format!("IMSI=\"{}\"", s.imsi);
+
+    // The INVITE carries the IMSI (step 13F); the P-CSCF answers 404.
+    let (r, call_id) = net.call(&s1).await;
+    assert_eq!(r.status, 480);
+    let got = next_request(&mut at_failed).await;
+    assert_eq!(got.call_id().ok(), Some(call_id.as_str()));
+    assert_eq!(got.headers.get("Restoration-Info"), Some(imsi(&s1).as_str()));
+    // It goes again, to the alternative P-CSCF, for the UE's contact.
+    let again = next_request(&mut at_alternative).await;
+    assert_eq!(again.method, Method::Invite);
+    assert_eq!(again.call_id().ok(), Some(call_id.as_str()));
+    assert_eq!(format!("<{}>", again.uri), ue1.contact());
+    assert_eq!(again.headers.get("Restoration-Info"), Some(imsi(&s1).as_str()));
+    let route = again.name_addrs("Route").unwrap();
+    assert_eq!(route.len(), 1);
+    assert_eq!(route[0].uri.to_string(), format!("sip:{alternative};lr"));
+    net.becomes(&s1.impu(), "NOT_REGISTERED").await;
+
+    // The failed P-CSCF is not working: its other UE is reached through
+    // the alternative P-CSCF at once (step 13G).
+    let (r, call_id) = net.call(&s2).await;
+    assert_eq!(r.status, 480);
+    let got = next_request(&mut at_alternative).await;
+    assert_eq!(got.call_id().ok(), Some(call_id.as_str()));
+    assert_eq!(format!("<{}>", got.uri), ue2.contact());
+    assert_eq!(got.headers.get("Restoration-Info"), Some(imsi(&s2).as_str()));
+    net.becomes(&s2.impu(), "NOT_REGISTERED").await;
+    assert!(at_failed.try_recv().is_err(), "the failed P-CSCF was not tried");
 }

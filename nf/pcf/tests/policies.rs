@@ -671,3 +671,51 @@ async fn media_without_a_qos_reference() {
     assert_eq!(changes["policyCtrlReqTriggers"], Value::Null);
     assert_eq!(pcf.app_sessions.count(), 0);
 }
+
+#[tokio::test]
+async fn p_cscf_restoration_reaches_the_smf() {
+    let (root, _pcf, _stop) = start(CONFIG).await;
+    let (consumer, mut notified) = notifications().await;
+    let client = SbiClient::new().unwrap();
+    let mut sm = context();
+    sm["ipv4Address"] = json!("10.45.0.2");
+    sm["notificationUri"] = json!(format!("{consumer}/smf/1"));
+    client
+        .post::<_, Value>(&format!("{root}/npcf-smpolicycontrol/v1/sm-policies"), &sm)
+        .await
+        .unwrap();
+    let url = format!("{root}/npcf-policyauthorization/v1/app-sessions/pcscf-restoration");
+
+    // Another SUPI, DNN or address: no such PDU session.
+    for wrong in [
+        json!({ "ueIpv4": "10.45.0.2", "supi": "imsi-001010000000002" }),
+        json!({ "ueIpv4": "10.45.0.2", "dnn": "ims" }),
+        json!({ "ueIpv4": "10.45.0.9" }),
+    ] {
+        let err = client.post::<_, Value>(&url, &wrong).await.unwrap_err();
+        let ClientError::Problem(p) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(p.status, StatusCode::NOT_FOUND, "{wrong}");
+    }
+    let err = client
+        .post::<_, Value>(&url, &json!({ "dnn": "internet" }))
+        .await
+        .unwrap_err();
+    let ClientError::Problem(p) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(p.status, StatusCode::BAD_REQUEST);
+
+    let done = client
+        .post::<_, Value>(
+            &url,
+            &json!({ "ueIpv4": "10.45.0.2", "dnn": "internet", "supi": "imsi-001010000000001" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, StatusCode::NO_CONTENT);
+    let (path, notification) = next(&mut notified).await;
+    assert_eq!(path, "/smf/1/update");
+    assert_eq!(notification["smPolicyDecision"], json!({ "pcscfRestIndication": true }));
+}

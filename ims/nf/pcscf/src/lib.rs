@@ -450,9 +450,25 @@ impl Pcscf {
             .and_then(sip_addr)
             .and_then(|a| self.registry.by_server(a).or_else(|| self.registry.by_contact(a)));
         // A UE this P-CSCF has no binding for, as after a restart: 404
-        // lets the S-CSCF start P-CSCF restoration (§5.2.6.4.1).
+        // lets the S-CSCF start P-CSCF restoration (§5.2.6.4.1). As the
+        // alternative P-CSCF of PCF based restoration, the S-CSCF gave the
+        // UE's IMSI: the PCF restores it.
         if ue.is_none() && !in_dialog && !self.proxy.is_me(&request.uri) {
             tracing::info!(uri = %request.uri, method = %request.method, "no binding for the Request-URI");
+            if let Some(imsi) = headers::restoration_imsi(&request.headers)
+                && let Some(n5) = &self.n5
+                && let Some(addr) = request.uri.as_sip().and_then(sip_addr)
+            {
+                let n5 = n5.clone();
+                tokio::spawn(async move {
+                    match n5.restore(addr.ip(), &imsi).await {
+                        Ok(()) => tracing::info!(ue = %addr.ip(), "P-CSCF restoration asked of the PCF"),
+                        Err(e) => {
+                            tracing::warn!(ue = %addr.ip(), error = %e, "P-CSCF restoration through the PCF failed")
+                        }
+                    }
+                });
+            }
             server.respond(reply(&request, 404, "Not Found"));
             return;
         }

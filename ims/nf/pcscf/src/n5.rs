@@ -18,6 +18,9 @@
 //!   dialog are answered 481 (§5.2.8.1.3). Resource allocation events
 //!   are logged.
 //!
+//! A request with `Restoration-Info` for a UE without a binding here has
+//! the PCF restore the UE's P-CSCF ([`N5::restore`]).
+//!
 //! Not yet: an answer in an ACK (to an offer in a 2xx), cancelling a
 //! session being established (§5.2.8.1.1), rejecting a session the PCF
 //! refuses, and forked dialogs (one per Call-ID and UE).
@@ -329,6 +332,24 @@ impl N5 {
             .and_then(|l| l.to_str().ok())
             .ok_or("no Location")?;
         Ok(location.to_string())
+    }
+
+    /// PCF based P-CSCF restoration (TS 23.380 §5.8.5.2 step 3): the PCF
+    /// of the UE's PDU session is told, by `Npcf_PolicyAuthorization`
+    /// `PcscfRestoration`, to have the SMF give the UE another P-CSCF.
+    pub async fn restore(&self, ue: IpAddr, imsi: &str) -> Result<(), String> {
+        let pcf = self.pcf(ue).await?;
+        let mut req = json!({ "dnn": self.dnn(), "supi": format!("imsi-{imsi}") });
+        match ue {
+            IpAddr::V4(a) => req["ueIpv4"] = json!(a.to_string()),
+            IpAddr::V6(a) => req["ueIpv6"] = json!(a.to_string()),
+        }
+        let url = format!("{pcf}/npcf-policyauthorization/v1/app-sessions/pcscf-restoration");
+        self.client
+            .post::<_, Value>(&url, &req)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     fn dnn(&self) -> &str {

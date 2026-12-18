@@ -1,5 +1,5 @@
-//! UDM/HSS based P-CSCF restoration (TS 23.380 §5.4.2, §5.8.4; TS 24.229
-//! §5.4.3.3).
+//! P-CSCF restoration (TS 23.380 §5.4.2, §5.8.4, §5.8.5; TS 24.229
+//! §5.4.3.3): UDM/HSS based, and PCF based for INVITEs.
 //!
 //! A terminating request shows that the UE's P-CSCF can no longer serve
 //! it when the P-CSCF:
@@ -26,6 +26,24 @@
 //!
 //! Silence is judged on INVITE only: a P-CSCF answers 100 to an INVITE at
 //! once, but answers a non-INVITE only when the UE does.
+//!
+//! PCF based restoration (TS 23.380 §5.5.2 option a, §5.8.5.2), for
+//! INVITEs when an alternative P-CSCF is configured and the HSS gave the
+//! user's IMSI:
+//! - every terminating INVITE carries `Restoration-Info` with the IMSI
+//!   (TS 24.229 §5.4.3.3 step 13F), which P-CSCFs remove;
+//! - a P-CSCF that answers 404, or nothing, is considered not working.
+//!   The caller hears 480; the INVITE goes once more, to the alternative
+//!   P-CSCF, which has no binding for the UE: it asks the UE's PCF to
+//!   restore it (the PCF tells the SMF) and answers 404;
+//! - later INVITEs for UEs of a P-CSCF not working go to the alternative
+//!   P-CSCF instead (step 13G), with the same effect;
+//! - the user is deregistered at the HSS (`ADMINISTRATIVE_DEREGISTRATION`
+//!   of the IMPI, without the indicator: the HSS route is not taken too)
+//!   and here.
+//!
+//! Not yet: holding the INVITE until the UE registers again (option b),
+//! and the restoration ongoing timer.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -139,15 +157,34 @@ impl Unreachable {
     }
 }
 
+/// How a user is restored.
+#[derive(Debug, Clone)]
+pub enum Route {
+    /// The HSS has the UDM tell the SMF: the user is unregistered with
+    /// `pcscfRestorationIndicator`.
+    Hss,
+    /// The alternative P-CSCF has the PCF tell the SMF: this INVITE, if
+    /// any, goes to it; the user is deregistered.
+    Pcf { invite: Option<Box<Request>> },
+}
+
 /// Starts restoration for the user `impu` whose registration `impi`
-/// reached it at `contact` through `pcscf`; with `silent`, the P-CSCF is
-/// considered unreachable first.
-pub fn start(scscf: Weak<Scscf>, impi: String, impu: String, contact: Uri, pcscf: Option<SipUri>, silent: bool) {
+/// reached it at `contact` through `pcscf`; with `mark`, the P-CSCF is
+/// considered unreachable (not working) first.
+pub fn start(
+    scscf: Weak<Scscf>,
+    impi: String,
+    impu: String,
+    contact: Uri,
+    pcscf: Option<SipUri>,
+    mark: bool,
+    route: Route,
+) {
     tokio::spawn(async move {
         let Some(scscf) = scscf.upgrade() else {
             return;
         };
-        if silent && let Some(pcscf) = &pcscf {
+        if mark && let Some(pcscf) = &pcscf {
             let addrs = scscf
                 .proxy
                 .locator()
@@ -157,11 +194,51 @@ pub fn start(scscf: Weak<Scscf>, impi: String, impu: String, contact: Uri, pcscf
                 .unwrap_or_default();
             scscf.unreachable.mark(pcscf, addrs);
         }
-        restore(&scscf, &impi, &impu, &contact).await;
+        if let Route::Pcf { invite: Some(invite) } = &route {
+            to_alternative(&scscf, (**invite).clone(), &contact).await;
+        }
+        restore(&scscf, &impi, &impu, &contact, &route).await;
     });
 }
 
-async fn restore(scscf: &Scscf, impi: &str, impu: &str, contact: &Uri) {
+/// Sends the INVITE for the UE at `contact` to the alternative P-CSCF
+/// (TS 23.380 §5.5.2 step 2a), and waits for its final response.
+async fn to_alternative(scscf: &Scscf, mut invite: Request, contact: &Uri) {
+    let Some(alternative) = &scscf.alternative else {
+        return;
+    };
+    let Some(uri) = alternative.uri.as_sip() else {
+        return;
+    };
+    let peer = match scscf.proxy.locator().locate(uri).await {
+        Ok(peers) if !peers.is_empty() => peers[0].clone(),
+        other => {
+            tracing::warn!(alternative = %uri, result = ?other.map(|_| ()), "alternative P-CSCF not found");
+            return;
+        }
+    };
+    invite.uri = contact.clone();
+    for name in ["Via", "Route", "Record-Route"] {
+        invite.headers.remove_all(name);
+    }
+    invite.headers.push("Route", alternative.to_string());
+    let mut handle = scscf.proxy.endpoint().send_request(invite, peer);
+    loop {
+        match handle.next().await {
+            Some(corus_sip::ClientEvent::Response(r)) if r.status >= 200 => {
+                tracing::info!(alternative = %uri, status = r.status, "alternative P-CSCF answered");
+                return;
+            }
+            Some(corus_sip::ClientEvent::Response(_)) => {}
+            other => {
+                tracing::warn!(alternative = %uri, event = ?other, "alternative P-CSCF did not answer");
+                return;
+            }
+        }
+    }
+}
+
+async fn restore(scscf: &Scscf, impi: &str, impu: &str, contact: &Uri, route: &Route) {
     let _guard = scscf.ue_lock(impi).lock().await;
     // Gone already, or registered again by another contact.
     let Some(registration) = scscf.registrar.by_impi(impi) else {
@@ -170,16 +247,18 @@ async fn restore(scscf: &Scscf, impi: &str, impu: &str, contact: &Uri) {
     if !registration.bindings.iter().any(|b| &b.contact.uri == contact) {
         return;
     }
-    let (ims_ue_id, kind) = if scscf.registrar.impis_of(impu) <= 1 {
-        (format!("impu-{impu}"), "UNREGISTERED_USER")
-    } else {
-        (format!("impi-{impi}"), "ADMINISTRATIVE_DEREGISTRATION")
+    let (ims_ue_id, kind) = match route {
+        Route::Pcf { .. } => (format!("impi-{impi}"), "ADMINISTRATIVE_DEREGISTRATION"),
+        Route::Hss if scscf.registrar.impis_of(impu) <= 1 => (format!("impu-{impu}"), "UNREGISTERED_USER"),
+        Route::Hss => (format!("impi-{impi}"), "ADMINISTRATIVE_DEREGISTRATION"),
     };
-    let body = json!({
+    let mut body = json!({
         "imsRegistrationType": kind,
         "cscfServerName": scscf.config.name,
-        "pcscfRestorationIndicator": true,
     });
+    if matches!(route, Route::Hss) {
+        body["pcscfRestorationIndicator"] = json!(true);
+    }
     match scscf.hss.registration(&ims_ue_id, body).await {
         Ok(_) => {
             tracing::info!(%impi, %impu, kind, "P-CSCF restoration started");
