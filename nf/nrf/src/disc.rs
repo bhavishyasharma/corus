@@ -386,14 +386,22 @@ impl Search {
             return true;
         };
         let slices = served_slices(doc);
-        if slices.iter().all(|(_, dnns)| dnns.is_empty()) {
+        // A P-CSCF's DNNs are not per slice (`PcscfInfo.dnnList`).
+        let pcscf: Vec<&str> = nf_infos(doc, &["pcscfInfo"])
+            .into_iter()
+            .flat_map(|info| info["dnnList"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        if pcscf.is_empty() && slices.iter().all(|(_, dnns)| dnns.is_empty()) {
             return true;
         }
-        slices
-            .iter()
-            .filter(|(slice, _)| self.snssais.is_empty() || self.snssais.iter().any(|s| snssai_in(s, slice)))
-            .flat_map(|(_, dnns)| dnns)
-            .any(|d| d == "*" || d.eq_ignore_ascii_case(dnn))
+        let matches = |d: &str| d == "*" || d.eq_ignore_ascii_case(dnn);
+        pcscf.iter().any(|d| matches(d))
+            || slices
+                .iter()
+                .filter(|(slice, _)| self.snssais.is_empty() || self.snssais.iter().any(|s| snssai_in(s, slice)))
+                .flat_map(|(_, dnns)| dnns)
+                .any(|d| matches(d))
     }
 
     /// Keep only the services the requester may use and, if `service-names`
@@ -739,6 +747,22 @@ mod tests {
         let ims = search(&[("snssais", r#"[{"sst":1,"sd":"000001"}]"#), ("dnn", "ims")]);
         assert!(ims.dnn_matches(&smf));
         assert!(search(&[("dnn", "ims")]).dnn_matches(&smf));
+    }
+
+    #[test]
+    fn dnns_of_a_pcscf() {
+        let pcscf = json!({ "nfType": "PCSCF", "pcscfInfoList": { "1": { "dnnList": ["ims"], "gmIpv4Addresses": ["10.0.0.5"] } } });
+        let search = |q: &[(&str, &str)]| {
+            let mut all = vec![("target-nf-type", "PCSCF"), ("requester-nf-type", "SMF")];
+            all.extend_from_slice(q);
+            Search::from_query(&all.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap()
+        };
+        assert!(search(&[("dnn", "IMS")]).dnn_matches(&pcscf));
+        assert!(!search(&[("dnn", "internet")]).dnn_matches(&pcscf));
+        let ims_in_a_slice = search(&[("snssais", r#"[{"sst":1}]"#), ("dnn", "ims")]);
+        assert!(ims_in_a_slice.snssai_matches(&pcscf) && ims_in_a_slice.dnn_matches(&pcscf));
+        let any = json!({ "nfType": "PCSCF", "pcscfInfoList": { "1": { "gmIpv4Addresses": ["10.0.0.5"] } } });
+        assert!(search(&[("dnn", "internet")]).dnn_matches(&any), "lists no DNNs");
     }
 
     #[test]

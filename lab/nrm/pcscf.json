@@ -42,7 +42,15 @@
                 }
               },
               "scp": "http://127.0.0.1:7790",
-              "icscf": "sip:icscf.ims.mnc001.mcc001.3gppnetwork.org:4060"
+              "icscf": "sip:icscf.ims.mnc001.mcc001.3gppnetwork.org:4060",
+              "pcscf-info": {
+                "dnnList": [
+                  "ims"
+                ],
+                "accessType": [
+                  "3GPP_ACCESS"
+                ]
+              }
             }
           }
         }

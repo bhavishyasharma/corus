@@ -24,6 +24,11 @@ pub struct Config {
     /// IPsec with UEs (TS 33.203 §7). Without it, REGISTERs go through
     /// unprotected and the S-CSCF challenges each.
     pub ipsec: Option<IpsecConfig>,
+    /// What the NRF publishes about this P-CSCF (TS 29.510 `PcscfInfo`,
+    /// as JSON): the DNNs and access types it serves, which the SMF
+    /// selects it by. Its Gm addresses, which UEs are told, default to
+    /// the address UEs reach it at.
+    pub pcscf_info: Option<corus_sbi_models::NnrfNfManagementPcscfInfo>,
 }
 
 /// Where the security associations live.
@@ -79,6 +84,7 @@ impl Default for Config {
             icscf: None,
             visited_network_id: None,
             ipsec: None,
+            pcscf_info: None,
         }
     }
 }

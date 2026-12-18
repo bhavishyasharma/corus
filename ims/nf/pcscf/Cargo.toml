@@ -21,6 +21,7 @@ corus-crypto.workspace = true
 corus-cscf.workspace = true
 corus-mns.workspace = true
 corus-sbi.workspace = true
+corus-sbi-models.workspace = true
 corus-sip.workspace = true
 getrandom.workspace = true
 hex.workspace = true

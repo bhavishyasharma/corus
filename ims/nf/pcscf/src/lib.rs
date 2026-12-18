@@ -31,7 +31,7 @@ pub mod registry;
 pub mod secagree;
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,11 +64,29 @@ pub struct Pcscf {
     /// The security agreements with UEs, if IPsec is configured.
     pub security: Option<Security>,
     /// The address the UEs reach this P-CSCF at.
-    address: std::net::IpAddr,
+    address: IpAddr,
     /// The Route to the I-CSCF, if configured.
     icscf: Option<NameAddr>,
     /// This P-CSCF's host, for icid-generated-at.
     host: String,
+}
+
+/// The P-CSCF's `PcscfInfo` (TS 29.510) for its NF profile: the
+/// configured one, with `address` (where UEs reach it) as its Gm address
+/// if it names none. None if there is nothing to say.
+pub fn pcscf_info(config: &Config, address: IpAddr) -> Option<corus_sbi_models::NnrfNfManagementPcscfInfo> {
+    let configured = config.pcscf_info.is_some();
+    let mut info = config.pcscf_info.clone().unwrap_or_default();
+    let named = info.gm_fqdn.is_some() || !info.gm_ipv4_addresses.is_empty() || !info.gm_ipv6_addresses.is_empty();
+    let mut added = false;
+    if !named && !address.is_unspecified() {
+        let text = address.to_string();
+        added = match address {
+            IpAddr::V4(_) => text.parse().map(|a| info.gm_ipv4_addresses.push(a)).is_ok(),
+            IpAddr::V6(_) => text.parse().map(|a| info.gm_ipv6_addresses.push(a)).is_ok(),
+        };
+    }
+    (configured || added).then_some(info)
 }
 
 /// The address a SIP URI names, if its host is an address.
@@ -590,7 +608,10 @@ impl Pcscf {
             .unwrap_or_else(Uuid::new_v4);
         let registration = self.config.nrf.as_ref().map(|nrf_config| {
             let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
-            let profile = corus_cscf::nrf::profile(nf_instance_id, corus_cscf::nrf::PCSCF, nrf_config, sip, &[]);
+            let mut profile = corus_cscf::nrf::profile(nf_instance_id, corus_cscf::nrf::PCSCF, nrf_config, sip, &[]);
+            if let Some(info) = pcscf_info(&self.config, self.address) {
+                profile.pcscf_info_list.insert("1".into(), info);
+            }
             corus_cscf::nrf::register(nrf, profile)
         });
 
@@ -641,5 +662,38 @@ impl Pcscf {
             registration.stop().await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn its_pcscf_info() {
+        let mut config = Config::default();
+        let ue_side: IpAddr = "10.45.0.1".parse().unwrap();
+        let info = pcscf_info(&config, ue_side).expect("a Gm address");
+        assert_eq!(
+            info.gm_ipv4_addresses.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+            ["10.45.0.1"]
+        );
+        assert!(info.dnn_list.is_empty());
+        assert!(
+            pcscf_info(&config, "0.0.0.0".parse().unwrap()).is_none(),
+            "nothing to say"
+        );
+
+        config.pcscf_info = Some(toml::from_str(r#"dnnList = ["ims"]"#).unwrap());
+        let info = pcscf_info(&config, "fd00::1".parse().unwrap()).unwrap();
+        assert_eq!(info.dnn_list.iter().map(|d| d.as_str()).collect::<Vec<_>>(), ["ims"]);
+        assert_eq!(
+            info.gm_ipv6_addresses.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+            ["fd00::1"]
+        );
+
+        config.pcscf_info = Some(toml::from_str(r#"gmFqdn = "pcscf.ims.example.org""#).unwrap());
+        let info = pcscf_info(&config, ue_side).unwrap();
+        assert!(info.gm_ipv4_addresses.is_empty(), "names its Gm side itself");
     }
 }
