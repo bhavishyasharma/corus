@@ -165,6 +165,14 @@ pub struct SmContext {
     /// (naming it `oldPduSessionId`), once it has.
     #[serde(default)]
     pub successor: Option<u8>,
+    /// The P-CSCF address families the UE asked for (IPv4, IPv6) and
+    /// was given those the session carries: an IMS session, for P-CSCF
+    /// restoration (TS 23.380 §5.8).
+    #[serde(default)]
+    pub p_cscf_asked: (bool, bool),
+    /// The UE supports P-CSCF re-selection (TS 23.380 §5.8.2.2).
+    #[serde(default)]
+    pub p_cscf_reselection: bool,
     /// The UPF of the session, by index in [`crate::Smf::upfs`].
     pub upf: usize,
     /// The subscribed policy (Nudm_SDM), to tell what a change of the

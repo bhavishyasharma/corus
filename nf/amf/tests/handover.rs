@@ -943,43 +943,6 @@ fn ssc_request(psi: u8, ssc_mode: u8, old: Option<u8>) -> GmmMessage {
     ul
 }
 
-/// The next 5GSM message for the UE through `gnb`: alone, or in a PDU
-/// session resource setup, modify or release; and which NGAP message
-/// carried it.
-async fn next_gsm(gnb: &mut Gnb, ue: &mut Ue) -> (&'static str, GsmMessage) {
-    loop {
-        let (kind, nas) = match gnb.recv().await {
-            NGAP_PDU::InitiatingMessage(InitiatingMessage {
-                value: InitiatingMessageValue::Id_DownlinkNASTransport(m),
-                ..
-            }) => {
-                use DownlinkNASTransportProtocolIEs_EntryValue as D;
-                ("alone", find_ie!(m.protocol_i_es, D::Id_NAS_PDU).unwrap().0.clone())
-            }
-            NGAP_PDU::InitiatingMessage(InitiatingMessage {
-                value: InitiatingMessageValue::Id_PDUSessionResourceRelease(m),
-                ..
-            }) => {
-                use PDUSessionResourceReleaseCommandProtocolIEs_EntryValue as R;
-                ("release", find_ie!(m.protocol_i_es, R::Id_NAS_PDU).unwrap().0.clone())
-            }
-            NGAP_PDU::InitiatingMessage(InitiatingMessage {
-                value: InitiatingMessageValue::Id_PDUSessionResourceSetup(m),
-                ..
-            }) => {
-                use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
-                let items = find_ie!(m.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
-                ("setup", items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0.clone())
-            }
-            _ => continue,
-        };
-        let GmmBody::DlNasTransport { payload_container, .. } = ue.read(&nas).body else {
-            continue;
-        };
-        return (kind, GsmMessage::decode(&payload_container).unwrap());
-    }
-}
-
 /// A core whose UPF serves tracking area 1 and a second UPF (`near`)
 /// tracking area 2, both for the session's DNN, and a session in
 /// `ssc_mode` on the first; SSC mode 3's address lifetime one second.

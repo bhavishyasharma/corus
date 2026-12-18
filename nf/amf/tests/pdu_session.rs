@@ -6968,3 +6968,156 @@ async fn a_p_cscf_registered_with_the_nrf() {
     assert_eq!(p_cscfs(&accept), (vec![Ipv4Addr::LOCALHOST], vec![]));
     drop(stop);
 }
+
+/// [`ims_request`] from a UE that supports P-CSCF re-selection (container
+/// 0012H, TS 23.380 §5.8.2.2).
+fn ims_request_reselecting(psi: u8) -> GmmMessage {
+    let mut ul = establishment_request_of(psi, 3);
+    let GmmBody::UlNasTransport { payload_container, .. } = &mut ul.body else {
+        unreachable!()
+    };
+    let mut sm = GsmMessage::decode(payload_container).unwrap();
+    sm.ies
+        .set(
+            gsm::iei::EXTENDED_PCO,
+            vec![0x80, 0x00, 0x0c, 0, 0x00, 0x01, 0, 0x00, 0x12, 0],
+        )
+        .unwrap();
+    *payload_container = sm.encode().unwrap();
+    ul
+}
+
+/// Registers P-CSCFs for the DNN "internet" at the NRF: each reached from
+/// the IMS core at its first address, by UEs at its Gm addresses.
+async fn p_cscfs_at_the_nrf(core: &Core, p_cscfs: &[(&str, &str, &str, u16)]) {
+    let nrf = corus_sbi::nrf::NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &core.nrf.api_root);
+    for (mw, gm4, gm6, priority) in p_cscfs {
+        let mut profile = corus_sbi::nrf::nf_profile(
+            uuid::Uuid::new_v4(),
+            "PCSCF",
+            format!("{mw}:5060").parse::<std::net::SocketAddr>().unwrap(),
+            &[],
+        );
+        profile.priority = Some(*priority);
+        profile.pcscf_info_list.insert(
+            "1".into(),
+            serde_json::from_value(
+                serde_json::json!({ "dnnList": ["internet"], "gmIpv4Addresses": [gm4], "gmIpv6Addresses": [gm6] }),
+            )
+            .unwrap(),
+        );
+        nrf.register(&profile).await.unwrap();
+    }
+}
+
+/// The SMF's registration at the UDM for PDU session `psi`, once it has
+/// one.
+async fn registered_at_udm(core: &Core, psi: u8) -> serde_json::Value {
+    until_registered(core, psi, true).await;
+    smf_registration(core, psi).await.unwrap()
+}
+
+/// UDM/HSS based P-CSCF restoration (TS 23.380 §5.8.4.2): the SMF gives
+/// the UDM a callback URI for an IMS session; told there that the UE's
+/// P-CSCF failed (by its address towards the IMS core), it sends a UE that
+/// supports re-selection a new P-CSCF list without it (§5.8.2.2).
+#[tokio::test]
+async fn p_cscf_restoration_with_a_new_list() {
+    let core = Core::start_with_smf_config(|c| c.dnns[0].p_cscf_discovery = true).await;
+    p_cscfs_at_the_nrf(
+        &core,
+        &[
+            ("10.1.0.5", "10.0.0.5", "fd00::5", 1),
+            ("10.1.0.6", "10.0.0.6", "fd00::6", 2),
+        ],
+    )
+    .await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let request = ue.protect(
+        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+        &ims_request_reselecting(1),
+    );
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let accept = accept_from(&mut gnb, &mut ue).await;
+    assert_eq!(
+        p_cscfs(&accept).0,
+        vec![Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::new(10, 0, 0, 6)]
+    );
+
+    let registration = registered_at_udm(&core, 1).await;
+    let callback = registration["pcscfRestorationCallbackUri"]
+        .as_str()
+        .expect("a callback URI for an IMS session")
+        .to_string();
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let wrong = client
+        .post::<_, serde_json::Value>(&callback, &serde_json::json!({ "supi": "imsi-001010000000099" }))
+        .await;
+    assert!(wrong.is_err(), "another UE's SUPI is refused");
+    let told = client
+        .post::<_, serde_json::Value>(
+            &callback,
+            &serde_json::json!({ "supi": SUPI, "failedPcscf": { "ipv4Addrs": ["10.1.0.5"] } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(told.status, http::StatusCode::NO_CONTENT);
+
+    let (kind, command) = next_gsm(&mut gnb, &mut ue).await;
+    assert_eq!(kind, "alone");
+    assert_eq!(command.body, GsmBody::ModificationCommand);
+    assert_eq!(
+        p_cscfs(&command),
+        (vec![Ipv4Addr::new(10, 0, 0, 6)], vec!["fd00::6".parse().unwrap()]),
+        "the other P-CSCF"
+    );
+}
+
+/// PCF based P-CSCF restoration (TS 23.380 §5.8.5.2): the PCF's decision
+/// says `pcscfRestIndication`; a UE that does not support re-selection has
+/// its IMS session released for reactivation (§5.8.2.4). A session without
+/// P-CSCFs gives the UDM no callback URI.
+#[tokio::test]
+async fn p_cscf_restoration_by_reactivation() {
+    let core = Core::start_with_smf_config(|c| c.dnns[0].p_cscf = vec![Ipv4Addr::new(10, 0, 0, 99)]).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+
+    let request = ue.protect(
+        header_type::INTEGRITY_PROTECTED_AND_CIPHERED,
+        &establishment_request_of(2, 3),
+    );
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    accept_from(&mut gnb, &mut ue).await;
+    let plain = registered_at_udm(&core, 2).await;
+    assert!(plain.get("pcscfRestorationCallbackUri").is_none(), "{plain}");
+
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &ims_request(1));
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    accept_from(&mut gnb, &mut ue).await;
+    let callback = registered_at_udm(&core, 1).await["pcscfRestorationCallbackUri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reference = callback.rsplit('/').next().unwrap();
+    let smf = core.smf_api.as_ref().unwrap();
+    let told = corus_sbi::client::SbiClient::new()
+        .unwrap()
+        .post::<_, serde_json::Value>(
+            &format!("{smf}/nsmf-callback/v1/sm-policy-notify/{reference}/update"),
+            &serde_json::json!({ "resourceUri": "x", "smPolicyDecision": { "pcscfRestIndication": true } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(told.status, http::StatusCode::NO_CONTENT);
+
+    // Alone: the gNB never set the session's resources up here.
+    let (_, command) = next_gsm(&mut gnb, &mut ue).await;
+    assert_eq!(command.body, GsmBody::ReleaseCommand { cause: 39 });
+    assert_eq!(command.pdu_session_id, 1, "the IMS session");
+}

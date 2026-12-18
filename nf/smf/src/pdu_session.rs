@@ -48,6 +48,10 @@ pub fn router(smf: Arc<Smf>) -> Router {
         )
         .route("/nsmf-callback/v1/sdm-notify/{smContextRef}", post(sdm_notify))
         .route(
+            "/nsmf-callback/v1/pcscf-restoration/{smContextRef}",
+            post(pcscf_restoration),
+        )
+        .route(
             "/nsmf-callback/v1/ladn-notify/{smContextRef}",
             post(crate::ladn::notify),
         )
@@ -562,6 +566,13 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
     };
     let asked = |trigger| crate::policy::requests(&decision, trigger).unwrap_or(false);
     let local_seid = smf.next_seid();
+    // An IMS session: the UE asked for P-CSCFs (TS 23.380 §5.8).
+    let containers = request
+        .ies
+        .get(corus_nas::gsm::iei::EXTENDED_PCO)
+        .map(gsm::requested_containers)
+        .unwrap_or_default();
+    let (asks_v4, asks_v6) = gsm::p_cscf_families(&containers);
     let mut context = SmContext {
         supi: supi.clone(),
         pdu_session_id: psi,
@@ -609,6 +620,8 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         ssc_mode,
         relocating: None,
         successor: None,
+        p_cscf_asked: (asks_v4 && ue_ipv4.is_some(), asks_v6 && ue_ipv6.is_some()),
+        p_cscf_reselection: gsm::supports_p_cscf_reselection(&containers),
         home: home.clone(),
         visited: None,
         upf,
@@ -966,6 +979,31 @@ async fn sdm_notify(
 ) -> Result<StatusCode, SbiError> {
     smf.context(&reference)?;
     tokio::spawn(async move { smf.subscription_changed(&reference, notification).await });
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The UDM's `PcscfRestorationNotification` (Nudm_UECM, TS 29.503; TS
+/// 23.380 §5.8.4.2 step 6), at the callback URI the SMF registered for an
+/// IMS session: the session's P-CSCF failed.
+async fn pcscf_restoration(
+    State(smf): State<Arc<Smf>>,
+    Path(reference): Path<String>,
+    corus_sbi::Json(notification): corus_sbi::Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    let c = smf.context(&reference)?;
+    let parsed = serde_json::from_value::<corus_sbi_models::PcscfRestorationNotification>(notification.clone())
+        .map_err(|e| {
+            SbiError::new(
+                Cause::MandatoryIeIncorrect,
+                format!("PcscfRestorationNotification: {e}"),
+            )
+        })?;
+    if parsed.supi.to_string() != c.supi {
+        return Err(SbiError::new(Cause::MandatoryIeIncorrect, "not the session's SUPI")
+            .with_invalid_param("/supi", "another UE's"));
+    }
+    let failed = notification["failedPcscf"].clone();
+    tokio::spawn(async move { smf.restore_p_cscf(&reference, failed).await });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1597,6 +1635,11 @@ async fn sm_policy_update(
         smf.with_context(&reference, |c| c.ue_mac_ch = asked);
     }
     smf.tsn_asked(&reference, decision);
+    // P-CSCF restoration, the PCF's way (TS 23.380 §5.8.5.2 step 4).
+    if decision["pcscfRestIndication"] == json!(true) {
+        let (smf, reference) = (smf.clone(), reference.clone());
+        tokio::spawn(async move { smf.restore_p_cscf(&reference, Value::Null).await });
+    }
     if !crate::policy::tsc_containers(decision).is_empty() {
         tokio::spawn(smf.clone().tsc_relay(reference.clone(), decision.clone()));
     }
@@ -4591,6 +4634,8 @@ pub(crate) mod tests {
             ssc_mode: gsm::SSC_MODE_1,
             relocating: None,
             successor: None,
+            p_cscf_asked: (false, false),
+            p_cscf_reselection: false,
             home: None,
             visited: None,
             internal_group_ids: Vec::new(),

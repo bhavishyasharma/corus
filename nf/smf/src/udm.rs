@@ -62,6 +62,13 @@ impl Smf {
                 if c.emergency {
                     body["emergencyServices"] = json!(true);
                 }
+                // An IMS session: the UDM may ask for P-CSCF restoration
+                // (TS 23.380 §5.8.4.2 step 0).
+                if c.p_cscf_asked != (false, false) {
+                    body["pcscfRestorationCallbackUri"] = json!(format!(
+                        "{callback_root}/nsmf-callback/v1/pcscf-restoration/{reference}"
+                    ));
+                }
                 match self.client.put::<_, Value>(&url, &body).await {
                     Ok(_) => {
                         tracing::info!(%supi, psi, "registered at the UDM");

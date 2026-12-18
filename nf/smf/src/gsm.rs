@@ -238,6 +238,9 @@ mod container {
     pub const P_CSCF_IPV4: u16 = 0x000c;
     pub const DNS_IPV4: u16 = 0x000d;
     pub const IPV4_LINK_MTU: u16 = 0x0010;
+    /// From the UE: it supports P-CSCF re-selection (a new P-CSCF list in
+    /// a PDU SESSION MODIFICATION COMMAND, TS 23.380 §5.8.2.2).
+    pub const P_CSCF_RESELECTION: u16 = 0x0012;
 }
 
 /// What the network gives a UE in protocol configuration options.
@@ -266,6 +269,39 @@ pub fn requested_containers(epco: &[u8]) -> Vec<u16> {
 /// Whether a UE's containers ask for P-CSCF addresses.
 pub fn asks_for_p_cscf(requested: &[u16]) -> bool {
     requested.contains(&container::P_CSCF_IPV4) || requested.contains(&container::P_CSCF_IPV6)
+}
+
+/// The P-CSCF address families a UE's containers ask for: IPv4, IPv6.
+pub fn p_cscf_families(requested: &[u16]) -> (bool, bool) {
+    (
+        requested.contains(&container::P_CSCF_IPV4),
+        requested.contains(&container::P_CSCF_IPV6),
+    )
+}
+
+/// Whether a UE's containers say it supports P-CSCF re-selection.
+pub fn supports_p_cscf_reselection(requested: &[u16]) -> bool {
+    requested.contains(&container::P_CSCF_RESELECTION)
+}
+
+/// A PDU SESSION MODIFICATION COMMAND giving the UE a new list of P-CSCF
+/// addresses in the extended PCO (TS 23.380 §5.8.2.2, TS 24.501
+/// §6.3.2.2): the UE registers to the IMS again through one of them.
+pub fn p_cscf_command(pdu_session_id: u8, p_cscf: &[Ipv4Addr], p_cscf6: &[std::net::Ipv6Addr]) -> Vec<u8> {
+    let mut m = GsmMessage::new(pdu_session_id, 0, GsmBody::ModificationCommand);
+    let mut epco = vec![0x80];
+    for a in p_cscf {
+        epco.extend_from_slice(&container::P_CSCF_IPV4.to_be_bytes());
+        epco.push(4);
+        epco.extend_from_slice(&a.octets());
+    }
+    for a in p_cscf6 {
+        epco.extend_from_slice(&container::P_CSCF_IPV6.to_be_bytes());
+        epco.push(16);
+        epco.extend_from_slice(&a.octets());
+    }
+    m.ies.set(iei::EXTENDED_PCO, epco).expect("defined");
+    m.encode().expect("encodes")
 }
 
 /// Extended protocol configuration options answering the containers the

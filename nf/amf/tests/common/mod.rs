@@ -2458,3 +2458,40 @@ pub async fn ask_at(
         .unwrap();
     (status, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
 }
+
+/// The next 5GSM message for the UE through `gnb`: alone, or in a PDU
+/// session resource setup, modify or release; and which NGAP message
+/// carried it.
+pub async fn next_gsm(gnb: &mut Gnb, ue: &mut Ue) -> (&'static str, corus_nas::gsm::GsmMessage) {
+    loop {
+        let (kind, nas) = match gnb.recv().await {
+            NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_DownlinkNASTransport(m),
+                ..
+            }) => {
+                use DownlinkNASTransportProtocolIEs_EntryValue as D;
+                ("alone", find_ie!(m.protocol_i_es, D::Id_NAS_PDU).unwrap().0.clone())
+            }
+            NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_PDUSessionResourceRelease(m),
+                ..
+            }) => {
+                use PDUSessionResourceReleaseCommandProtocolIEs_EntryValue as R;
+                ("release", find_ie!(m.protocol_i_es, R::Id_NAS_PDU).unwrap().0.clone())
+            }
+            NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                value: InitiatingMessageValue::Id_PDUSessionResourceSetup(m),
+                ..
+            }) => {
+                use PDUSessionResourceSetupRequestProtocolIEs_EntryValue as S;
+                let items = find_ie!(m.protocol_i_es, S::Id_PDUSessionResourceSetupListSUReq).unwrap();
+                ("setup", items.0[0].pdu_session_nas_pdu.as_ref().unwrap().0.clone())
+            }
+            _ => continue,
+        };
+        let GmmBody::DlNasTransport { payload_container, .. } = ue.read(&nas).body else {
+            continue;
+        };
+        return (kind, corus_nas::gsm::GsmMessage::decode(&payload_container).unwrap());
+    }
+}
