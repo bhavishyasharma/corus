@@ -381,7 +381,7 @@ impl Proxy {
             .into_iter()
             .next()
             .ok_or_else(|| io::Error::other("next hop not found"))?;
-        ack.headers.push_front("Via", self.endpoint.via(peer.transport));
+        ack.headers.push_front("Via", self.endpoint.via_to(&peer));
         self.endpoint.send(&Message::Request(ack), &peer).await
     }
 

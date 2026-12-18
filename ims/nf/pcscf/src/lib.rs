@@ -16,8 +16,11 @@
 //! With `ipsec` configured, the UE and the P-CSCF agree on IPsec ESP
 //! during registration (TS 33.203 §7, [`secagree`], [`ipsec`]): the UE is
 //! then known by its protected client port, and only REGISTER is taken
-//! from it unprotected. Without, the S-CSCF challenges every REGISTER
-//! and a UE is known by the address it registered from.
+//! from it unprotected. Requests to it go from this P-CSCF's protected
+//! client port to its protected server port, and in a dialog's route the
+//! UE sees this P-CSCF at its protected server port. Without, the S-CSCF
+//! challenges every REGISTER and a UE is known by the address it
+//! registered from.
 
 pub mod config;
 pub mod headers;
@@ -66,6 +69,16 @@ pub struct Pcscf {
     icscf: Option<NameAddr>,
     /// This P-CSCF's host, for icid-generated-at.
     host: String,
+}
+
+/// The address a SIP URI names, if its host is an address.
+fn sip_addr(uri: &corus_sip::SipUri) -> Option<SocketAddr> {
+    let ip: std::net::IpAddr = match &uri.host {
+        corus_sip::Host::V4(a) => (*a).into(),
+        corus_sip::Host::V6(a) => (*a).into(),
+        corus_sip::Host::Name(_) => return None,
+    };
+    Some(SocketAddr::new(ip, uri.port.unwrap_or(corus_sip::PORT)))
 }
 
 /// Methods whose request outside a dialog creates one: Record-Route.
@@ -330,26 +343,79 @@ impl Pcscf {
         Some(ue)
     }
 
+    /// The port of the protected server port, if IPsec is configured.
+    fn protected_port(&self) -> Option<u16> {
+        self.security.as_ref().map(|s| s.port_ps.port())
+    }
+
+    /// The port of this P-CSCF's SIP URI.
+    fn sip_port(&self) -> u16 {
+        self.proxy.config().uri.port.unwrap_or(corus_sip::PORT)
+    }
+
     /// A request from a registered UE (TS 24.229 §5.2.6.3).
-    async fn originating(&self, server: ServerHandle, mut request: Request, ue: &UeRegistration) {
+    async fn originating(self: &Arc<Self>, server: ServerHandle, mut request: Request, ue: &UeRegistration) {
         let in_dialog = headers::in_dialog(&request);
         headers::originating(&mut request, ue, &self.host, in_dialog);
+        // A UE behind SAs sees this P-CSCF at its protected server port.
+        let rewrite = self.protected_port().filter(|_| ue.security.is_some());
+        let pcscf = self.clone();
         let options = ForwardOptions {
             record_route: (!in_dialog && creates_dialog(&request.method)).then(|| self.proxy.record_route()),
-            on_response: Some(Arc::new(|r: &mut Response| strip_to_untrusted(&mut r.headers))),
+            on_response: Some(Arc::new(move |r: &mut Response| {
+                strip_to_untrusted(&mut r.headers);
+                if let Some(port) = rewrite {
+                    headers::rewrite_own_record_route(
+                        &mut r.headers,
+                        |u| pcscf.proxy.is_me(u),
+                        headers::Entry::Last,
+                        port,
+                    );
+                }
+            })),
         };
         self.proxy
             .forward(server, request, vec![Target::as_is()], &options)
             .await;
     }
 
-    /// A request from the trust domain to a UE (TS 24.229 §5.2.6.4).
-    async fn terminating(&self, server: ServerHandle, mut request: Request) {
+    /// A request from the trust domain to a UE (TS 24.229 §5.2.6.4). To
+    /// a UE behind SAs it goes from this P-CSCF's protected client port
+    /// (the Locator's pin), with the protected server port in its
+    /// Record-Route; the network sees the SIP port again in the
+    /// responses.
+    async fn terminating(self: &Arc<Self>, server: ServerHandle, mut request: Request) {
         let in_dialog = headers::in_dialog(&request);
         headers::terminating(&mut request);
+        let protected_ue = self.protected_port().filter(|_| {
+            request
+                .uri
+                .as_sip()
+                .and_then(sip_addr)
+                .and_then(|a| self.registry.by_server(a))
+                .is_some()
+        });
+        let record_route = (!in_dialog && creates_dialog(&request.method)).then(|| {
+            let mut rr = self.proxy.record_route();
+            if let (Some(port), Uri::Sip(u)) = (protected_ue, &mut rr.uri) {
+                u.port = Some(port);
+            }
+            rr
+        });
+        let (pcscf, sip_port) = (self.clone(), self.sip_port());
         let options = ForwardOptions {
-            record_route: (!in_dialog && creates_dialog(&request.method)).then(|| self.proxy.record_route()),
-            on_response: Some(Arc::new(|r: &mut Response| strip_from_untrusted(&mut r.headers))),
+            record_route,
+            on_response: Some(Arc::new(move |r: &mut Response| {
+                strip_from_untrusted(&mut r.headers);
+                if protected_ue.is_some() {
+                    headers::rewrite_own_record_route(
+                        &mut r.headers,
+                        |u| pcscf.proxy.is_me(u),
+                        headers::Entry::First,
+                        sip_port,
+                    );
+                }
+            })),
         };
         self.proxy
             .forward(server, request, vec![Target::as_is()], &options)
@@ -465,7 +531,7 @@ impl Pcscf {
         // Removed before forwarding (headers::register_out).
         proxy_config.supported = vec!["sec-agree".into()];
         let locator = Arc::new(Locator::new(config.sip.hosts.clone()));
-        let proxy = Proxy::new(endpoint.clone(), locator, proxy_config);
+        let proxy = Proxy::new(endpoint.clone(), locator.clone(), proxy_config);
         let pcscf = Arc::new(Pcscf {
             config,
             proxy,
@@ -481,6 +547,14 @@ impl Pcscf {
             // Responses to what UEs send over their SAs go back from this
             // P-CSCF's client port to the UE's server port (TS 33.203
             // §7.1, UDP).
+            // Requests to a UE behind SAs go to its protected server port
+            // from this P-CSCF's client port.
+            let me = Arc::downgrade(&pcscf);
+            locator.pin(Arc::new(move |uri| {
+                let pcscf = me.upgrade()?;
+                let ue = pcscf.registry.by_server(sip_addr(uri)?)?;
+                ue.security.map(|a| a.to_ue())
+            }));
             let me = Arc::downgrade(&pcscf);
             endpoint.set_response_route(Arc::new(move |_request, peer| {
                 let pcscf = me.upgrade()?;

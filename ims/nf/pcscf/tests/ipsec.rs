@@ -183,3 +183,124 @@ async fn registration_and_requests_over_security_associations() {
     assert_eq!(security.in_use(), 0);
     assert!(net.nf.registry.by_flow(agreed.port_uc).is_none());
 }
+
+/// A registered UE behind SAs, with its side of the policies in XFRM
+/// when the test runs there.
+async fn protected_ue(net: &Net, subscriber: Subscriber) -> (Ue, Agreed) {
+    let mut ue = Ue::with_sec_agree(subscriber, net.pcscf, OFFERS).await;
+    if xfrm() {
+        ue.sec_agree.as_mut().unwrap().on_agreed = Some(Arc::new(ue_policies));
+    }
+    assert_eq!(ue.register(600_000).await.status, 200);
+    let agreed = ue.sec_agree.as_ref().unwrap().agreed.clone().unwrap();
+    (ue, agreed)
+}
+
+/// The ports of the P-CSCF's Record-Route entries, in order: its SIP
+/// port and its protected server port.
+fn pcscf_ports(rr: &[corus_sip::NameAddr], sip: std::net::SocketAddr, protected: std::net::SocketAddr) -> Vec<u16> {
+    rr.iter()
+        .filter_map(|r| r.uri.as_sip()?.port)
+        .filter(|p| [sip.port(), protected.port()].contains(p))
+        .collect()
+}
+
+/// A call between two UEs behind SAs at the same P-CSCF: everything
+/// between each UE and the P-CSCF goes over its SAs, and each UE's route
+/// set reaches the P-CSCF at its protected server port (TS 24.229
+/// §5.2.6.3.3, §5.2.6.4.4).
+#[tokio::test]
+async fn a_call_over_security_associations() {
+    use corus_sip::{ClientEvent, Dialog, Inbound, Message, Method};
+    use tokio::time::timeout;
+
+    let a = Subscriber::numbered(53);
+    let b = Subscriber::numbered(54);
+    let net = start_with(&[a.clone(), b.clone()], |c| c.ipsec = Some(ipsec_config())).await;
+    let (alice, alice_sa) = protected_ue(&net, a).await;
+    let (mut bob, bob_sa) = protected_ue(&net, b).await;
+
+    let invite = parse(format!(
+        "INVITE {to} SIP/2.0\r\nMax-Forwards: 70\r\n\
+         From: <{from}>;tag=caller\r\nTo: <{to}>\r\nCall-ID: ipsec-call\r\nCSeq: 1 INVITE\r\n\
+         Contact: {contact}\r\nContent-Length: 0\r\n\r\n",
+        to = bob.subscriber.tel(),
+        from = alice.subscriber.impu(),
+        contact = alice.contact(),
+    ));
+    let mut call = alice.endpoint.send_request(invite, alice.next_hop());
+
+    // Bob's INVITE comes from the P-CSCF's protected client port, with the
+    // P-CSCF's protected server port in the Record-Route next to him.
+    let ringing = next_request(&mut bob.inbound).await;
+    assert_eq!(ringing.peer().addr, bob_sa.port_pc);
+    assert_eq!(ringing.peer().local, Some(bob_sa.port_us));
+    let got = ringing.request().clone();
+    let rr = got.name_addrs("Record-Route").unwrap();
+    assert_eq!(
+        pcscf_ports(&rr, net.pcscf, bob_sa.port_ps),
+        [bob_sa.port_ps.port(), net.pcscf.port()],
+        "terminating entry protected, originating entry not (yet)"
+    );
+
+    let mut ok = got.response(200, "OK");
+    let mut to = got.to().unwrap();
+    to.params.set("tag", Some("callee"));
+    ok.headers.set("To", to.to_string());
+    ok.headers.push("Contact", bob.contact());
+    for v in got.headers.get_all("Record-Route") {
+        ok.headers.push("Record-Route", v);
+    }
+    let mut bob_dialog = Dialog::as_uas(&got, &ok).unwrap();
+    ringing.respond(ok);
+    let ok = loop {
+        match timeout(WAIT, call.next()).await.unwrap() {
+            Some(ClientEvent::Response(r)) if r.status >= 200 => break r,
+            Some(ClientEvent::Response(_)) => continue,
+            other => panic!("expected the 200, got {other:?}"),
+        }
+    };
+    assert_eq!(ok.status, 200);
+    let rr = ok.name_addrs("Record-Route").unwrap();
+    assert_eq!(
+        pcscf_ports(&rr, net.pcscf, alice_sa.port_ps),
+        [net.pcscf.port(), alice_sa.port_ps.port()],
+        "alice sees the originating entry protected, the network the terminating one not"
+    );
+
+    // Alice's ACK, over her SAs, reaches Bob over his.
+    let mut alice_dialog = Dialog::as_uac(call.request(), &ok).unwrap();
+    assert_eq!(
+        alice_dialog.next_hop().as_sip().unwrap().port,
+        Some(alice_sa.port_ps.port())
+    );
+    let mut ack = alice_dialog.request(Method::Ack);
+    let peer = alice.next_hop();
+    ack.headers.push_front("Via", alice.endpoint.via_to(&peer));
+    alice.endpoint.send(&Message::Request(ack), &peer).await.unwrap();
+    match timeout(WAIT, bob.inbound.recv()).await.unwrap().unwrap() {
+        Inbound::Ack(ack, from) => {
+            assert_eq!(ack.call_id().unwrap(), "ipsec-call");
+            assert_eq!(from.addr, bob_sa.port_pc);
+        }
+        other => panic!("expected the ACK, got {other:?}"),
+    }
+
+    // Bob hangs up over his SAs; Alice gets the BYE over hers.
+    assert_eq!(
+        bob_dialog.next_hop().as_sip().unwrap().port,
+        Some(bob_sa.port_ps.port())
+    );
+    let bye = bob_dialog.request(Method::Bye);
+    let peer = bob.next_hop();
+    let mut alice_in = alice.inbound;
+    let hangup = tokio::spawn({
+        let endpoint = bob.endpoint.clone();
+        async move { final_response(&endpoint, bye, peer).await }
+    });
+    let bye = next_request(&mut alice_in).await;
+    assert_eq!(bye.request().method, Method::Bye);
+    assert_eq!(bye.peer().addr, alice_sa.port_pc);
+    bye.respond(corus_cscf::reply(bye.request(), 200, "OK"));
+    assert_eq!(hangup.await.unwrap().status, 200);
+}

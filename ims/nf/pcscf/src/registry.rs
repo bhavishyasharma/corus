@@ -79,6 +79,18 @@ impl Registry {
         self.by_flow.lock().expect("registry").remove(&flow)
     }
 
+    /// The UE with security associations whose protected server port is
+    /// `addr`.
+    pub fn by_server(&self, addr: SocketAddr) -> Option<UeRegistration> {
+        let now = Instant::now();
+        self.by_flow
+            .lock()
+            .expect("registry")
+            .values()
+            .find(|r| r.expires > now && r.security.as_ref().is_some_and(|a| a.ue_server() == addr))
+            .cloned()
+    }
+
     /// The registrations of an IMPI.
     pub fn by_impi(&self, impi: &str) -> Vec<UeRegistration> {
         self.by_flow

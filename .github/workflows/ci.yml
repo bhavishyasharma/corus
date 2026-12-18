@@ -85,9 +85,10 @@ jobs:
           sudo --preserve-env=GITHUB_ACTIONS lab/upf-datapath.sh
 
   ims-ipsec:
-    # The P-CSCF's IPsec with a UE (TS 33.203 §7) in Linux XFRM: the
-    # agreement, ESP on the UE's requests and the P-CSCF's responses, and
-    # a re-authentication, as root in a network namespace of its own.
+    # The P-CSCF's IPsec with UEs (TS 33.203 §7) in Linux XFRM: the
+    # agreement, ESP on the UE's requests and the P-CSCF's responses, a
+    # re-authentication, and a call between two UEs behind SAs, as root in
+    # a network namespace of its own.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -116,6 +116,38 @@ pub fn registration_from(
     })
 }
 
+/// Which of this proxy's Record-Route entries: when one P-CSCF serves
+/// both ends of a dialog it is in the route twice, the originating entry
+/// last (it was added first) and the terminating entry first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    First,
+    Last,
+}
+
+/// Sets the port of this proxy's own Record-Route entry (`is_me`): the
+/// UE's side of a dialog reaches the P-CSCF at its protected server port,
+/// the network's at its SIP port (TS 24.229 §5.2.6.3.3, §5.2.6.4.4).
+pub fn rewrite_own_record_route(headers: &mut Headers, is_me: impl Fn(&Uri) -> bool, entry: Entry, port: u16) {
+    let Ok(mut routes) = NameAddr::parse_list(&headers.get_all("Record-Route").collect::<Vec<_>>().join(", ")) else {
+        return;
+    };
+    let mine = match entry {
+        Entry::First => routes.iter().position(|r| is_me(&r.uri)),
+        Entry::Last => routes.iter().rposition(|r| is_me(&r.uri)),
+    };
+    let Some(i) = mine else {
+        return;
+    };
+    if let Uri::Sip(u) = &mut routes[i].uri {
+        u.port = Some(port);
+    }
+    headers.remove_all("Record-Route");
+    for r in routes {
+        headers.push("Record-Route", r.to_string());
+    }
+}
+
 /// A request from a registered UE on its way out (TS 24.229 §5.2.6.3):
 /// - what the UE may not assert removed;
 /// - P-Asserted-Identity: the P-Preferred-Identity if the UE may use it,
@@ -183,6 +215,22 @@ mod tests {
             security: None,
             subscription: None,
         }
+    }
+
+    #[test]
+    fn own_record_route() {
+        let mut h = Headers::default();
+        h.push("Record-Route", "<sip:pcscf.example:5100;lr>, <sip:scscf.example;lr>");
+        h.push("Record-Route", "<sip:pcscf.example:5060;lr>");
+        let me = |u: &Uri| u.as_sip().is_some_and(|s| s.host.to_string() == "pcscf.example");
+        rewrite_own_record_route(&mut h, me, Entry::First, 5060);
+        let rr = NameAddr::parse_list(&h.get_all("Record-Route").collect::<Vec<_>>().join(", ")).unwrap();
+        let ports: Vec<_> = rr.iter().map(|r| r.uri.as_sip().unwrap().port).collect();
+        assert_eq!(ports, [Some(5060), None, Some(5060)]);
+        rewrite_own_record_route(&mut h, me, Entry::Last, 5100);
+        let rr = NameAddr::parse_list(&h.get_all("Record-Route").collect::<Vec<_>>().join(", ")).unwrap();
+        let ports: Vec<_> = rr.iter().map(|r| r.uri.as_sip().unwrap().port).collect();
+        assert_eq!(ports, [Some(5060), None, Some(5100)]);
     }
 
     #[test]

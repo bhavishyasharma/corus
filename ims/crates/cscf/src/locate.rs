@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
 
 use corus_sip::resolve::{Dns, Naptr, Srv, SystemDns, resolve};
 use corus_sip::{Peer, SipUri};
@@ -15,6 +16,20 @@ use corus_sip::{Peer, SipUri};
 pub struct Locator {
     hosts: HashMap<String, Vec<IpAddr>>,
     system: Option<SystemDns>,
+    pinned: Arc<OnceLock<Pinned>>,
+}
+
+/// Peers a TU fixes for some URIs, ahead of resolution: the P-CSCF's UEs
+/// behind security associations, reached from a protected port.
+pub type PinFn = dyn Fn(&SipUri) -> Option<Peer> + Send + Sync;
+
+#[derive(Clone)]
+struct Pinned(Arc<PinFn>);
+
+impl std::fmt::Debug for Pinned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pinned")
+    }
 }
 
 impl Locator {
@@ -31,6 +46,7 @@ impl Locator {
         Locator {
             hosts: normalise(hosts),
             system,
+            pinned: Arc::default(),
         }
     }
 
@@ -39,11 +55,22 @@ impl Locator {
         Locator {
             hosts: normalise(hosts),
             system: None,
+            pinned: Arc::default(),
         }
+    }
+
+    /// Fixes the peer of the URIs `pin` answers for; once.
+    pub fn pin(&self, pin: Arc<PinFn>) {
+        let _ = self.pinned.set(Pinned(pin));
     }
 
     /// The peers to try for `uri`, in order.
     pub async fn locate(&self, uri: &SipUri) -> io::Result<Vec<Peer>> {
+        if let Some(Pinned(pin)) = self.pinned.get()
+            && let Some(peer) = pin(uri)
+        {
+            return Ok(vec![peer]);
+        }
         resolve(self, uri).await
     }
 }
