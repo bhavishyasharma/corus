@@ -791,6 +791,7 @@ dependencies = [
  "corus-sbi-models",
  "corus-sip",
  "getrandom 0.3.4",
+ "serde_json",
  "tokio",
  "tracing",
  "uuid",
@@ -835,6 +836,24 @@ dependencies = [
  "corus-udr",
  "hex",
  "http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "corus-icscf"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "corus-cscf",
+ "corus-ims-test",
+ "corus-sbi",
+ "corus-scscf",
+ "corus-sip",
  "serde",
  "serde_json",
  "tokio",

@@ -8,10 +8,12 @@
 //!   host entries for labs without DNS.
 //! - [`trust`]: the trust domain of TS 24.229 §4.4 and the headers that
 //!   depend on it.
+//! - [`hss`]: the HSS serving a user, and its errors.
 //! - [`charging`]: P-Charging-Vector and the charging hook.
 //! - [`nrf`]: a CSCF's NF profile and its registration.
 
 pub mod charging;
+pub mod hss;
 pub mod locate;
 pub mod nrf;
 pub mod proxy;
@@ -43,4 +45,19 @@ pub fn new_tag() -> String {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).expect("random tag");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A URI as a public user identity, the form the HSS knows it by: a SIP
+/// URI without port, parameters or headers; a tel URI as written.
+pub fn public_identity(uri: &corus_sip::Uri) -> String {
+    match uri {
+        corus_sip::Uri::Sip(u) => {
+            let mut u = u.clone();
+            u.params = Default::default();
+            u.headers.clear();
+            u.port = None;
+            corus_sip::Uri::Sip(u).to_string()
+        }
+        other => other.to_string(),
+    }
 }

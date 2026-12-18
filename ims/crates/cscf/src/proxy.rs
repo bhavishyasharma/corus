@@ -101,6 +101,14 @@ pub struct ForwardOptions {
     pub record_route: Option<NameAddr>,
 }
 
+/// A request [`Proxy::forward_or_return`] gives back: the best final
+/// response, not sent, and the server transaction to answer with.
+#[derive(Debug)]
+pub struct Returned {
+    pub response: Response,
+    pub server: ServerHandle,
+}
+
 /// One request in progress; dropping it lets another in.
 #[derive(Debug)]
 pub struct Admission {
@@ -251,10 +259,32 @@ impl Proxy {
         targets: Vec<Target>,
         options: &ForwardOptions,
     ) -> Response {
+        match self
+            .forward_or_return(server, request, targets, options, |_| false)
+            .await
+        {
+            Ok(response) => response,
+            Err(returned) => returned.response,
+        }
+    }
+
+    /// Like [`forward`](Self::forward), except that a best final response
+    /// that `retry` accepts is not sent: it comes back with the server
+    /// transaction, to try other targets with (as an I-CSCF tries another
+    /// S-CSCF, TS 24.229 §5.3.1.3). Not for INVITE, whose provisional
+    /// responses have gone upstream already.
+    pub async fn forward_or_return(
+        &self,
+        server: ServerHandle,
+        request: Request,
+        targets: Vec<Target>,
+        options: &ForwardOptions,
+        retry: fn(&Response) -> bool,
+    ) -> Result<Response, Box<Returned>> {
         if targets.is_empty() {
             let response = reply(&request, 480, "Temporarily Unavailable");
             server.respond(response.clone());
-            return response;
+            return Ok(response);
         }
         let invite = request.method == Method::Invite;
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -287,7 +317,8 @@ impl Proxy {
         let (final_tx, final_rx) = oneshot::channel();
         let fallback = reply(&request, 500, "Server Internal Error");
         let collect = Collector {
-            server,
+            server: Some(server),
+            retry,
             request,
             invite,
             branches,
@@ -296,11 +327,11 @@ impl Proxy {
             charging: self.charging.clone(),
         };
         tokio::spawn(collect.run(events_rx));
-        let response = final_rx.await.unwrap_or(fallback);
+        let outcome = final_rx.await.unwrap_or(Ok(fallback));
         if let Some(key) = key {
             self.invites.lock().expect("invites").remove(&key);
         }
-        response
+        outcome
     }
 
     /// Answers a CANCEL (§16.10): 200 and the branches of its INVITE
@@ -610,13 +641,16 @@ impl WithoutTopVia for Response {
 
 /// Gathers the branches' responses into what goes upstream (§16.7).
 struct Collector {
-    server: ServerHandle,
+    /// None once handed back.
+    server: Option<ServerHandle>,
+    /// Which best final responses go back rather than upstream.
+    retry: fn(&Response) -> bool,
     request: Request,
     invite: bool,
     /// How many branches there are; each reports one final response.
     branches: usize,
     cancel: Arc<watch::Sender<bool>>,
-    final_tx: Option<oneshot::Sender<Response>>,
+    final_tx: Option<oneshot::Sender<Result<Response, Box<Returned>>>>,
     charging: Arc<dyn Charging>,
 }
 
@@ -631,14 +665,14 @@ impl Collector {
             let status = response.status;
             if status < 200 {
                 if !sent {
-                    self.server.respond(response);
+                    self.respond(response);
                 }
                 continue;
             }
             if (200..300).contains(&status) {
                 // Every 2xx to an INVITE goes upstream (§16.7 step 5).
                 if !sent || self.invite {
-                    self.server.respond(response.clone());
+                    self.respond(response.clone());
                 }
                 finals.entry(index).or_insert(response.clone());
                 if !sent {
@@ -670,14 +704,27 @@ impl Collector {
     fn send_best(&mut self, finals: &HashMap<usize, Response>) {
         let best = best_response(finals.values().cloned().collect())
             .unwrap_or_else(|| reply(&self.request, 408, "Request Timeout"));
-        self.server.respond(best.clone());
+        if (self.retry)(&best)
+            && let Some(server) = self.server.take()
+            && let Some(tx) = self.final_tx.take()
+        {
+            let _ = tx.send(Err(Box::new(Returned { response: best, server })));
+            return;
+        }
+        self.respond(best.clone());
         self.finish(best);
+    }
+
+    fn respond(&self, response: Response) {
+        if let Some(server) = &self.server {
+            server.respond(response);
+        }
     }
 
     fn finish(&mut self, response: Response) {
         self.charging.response(&self.request, &response);
         if let Some(tx) = self.final_tx.take() {
-            let _ = tx.send(response);
+            let _ = tx.send(Ok(response));
         }
     }
 }

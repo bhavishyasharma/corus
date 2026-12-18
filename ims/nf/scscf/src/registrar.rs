@@ -122,17 +122,7 @@ impl Registrar {
 
 /// The public identity a REGISTER registers: the To URI.
 fn impu_of(request: &Request) -> Option<String> {
-    let to = request.to().ok()?;
-    Some(match &to.uri {
-        Uri::Sip(u) => {
-            let mut u = u.clone();
-            u.params = Default::default();
-            u.headers.clear();
-            u.port = None;
-            Uri::Sip(u).to_string()
-        }
-        other => other.to_string(),
-    })
+    Some(corus_cscf::public_identity(&request.to().ok()?.uri))
 }
 
 /// The IMPI a SIP IMPU derives from when the REGISTER names none (the
@@ -316,7 +306,7 @@ async fn handle(scscf: &Scscf, server: &ServerHandle, request: &Request) -> Resp
         }
         None => match first_registration(scscf, &impi, &impu, bindings).await {
             Ok(r) => r,
-            Err(HssError::Forbidden(cause)) => {
+            Err(HssError::Refused(cause)) => {
                 tracing::info!(%impi, %impu, %cause, "registration refused by the HSS");
                 return reply(request, 403, "Forbidden");
             }
@@ -350,7 +340,7 @@ async fn first_registration(
     let profile = scscf.hss.profile(impu).await?;
     let mut impus = implicit_registration_set(&profile, impu);
     if impus.len() <= 1
-        && let Some(irs) = answer.as_ref().and_then(|a| a["irsImpus"].as_array())
+        && let Some(irs) = answer["irsImpus"].as_array()
     {
         impus = irs.iter().filter_map(|i| i.as_str().map(str::to_owned)).collect();
     }
@@ -375,8 +365,8 @@ async fn challenge(
 ) -> Response {
     let vector = match scscf.hss.vectors(impi, &scscf.config.name, 1, resync).await {
         Ok(mut v) => v.remove(0),
-        Err(HssError::Forbidden(cause)) => {
-            tracing::info!(%impi, %cause, "no vectors: user unknown");
+        Err(HssError::Refused(cause)) => {
+            tracing::info!(%impi, %cause, "no vectors");
             return reply(request, 403, "Forbidden");
         }
         Err(e) => {
