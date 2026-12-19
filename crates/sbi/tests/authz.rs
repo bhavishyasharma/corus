@@ -84,6 +84,9 @@ async fn a_service_serves_its_consumers() {
     let profile =
         serde_json::to_value(corus_sbi::nrf::nf_profile(uuid::Uuid::new_v4(), "UDM", at, &[service])).unwrap();
     assert!(profile.get("allowedNfTypes").is_none());
-    assert_eq!(profile["nfServices"][0]["allowedNfTypes"], serde_json::json!(["AUSF"]));
+    assert_eq!(
+        profile["nfServices"][0]["allowedNfTypes"],
+        serde_json::json!(["AUSF", "HSS"])
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

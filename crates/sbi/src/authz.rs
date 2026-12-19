@@ -47,16 +47,25 @@ const CONSUMERS: &[(&str, &[&str])] = &[
         "nudm-sdm",
         &["AMF", "SMF", "SMSF", "NEF", "5G_DDNMF", "TSCTSF", "NWDAF", "GMLC"],
     ),
+    // And the HSS (TS 23.632 §5.3: Nudm_UEAU_GetHssAv, and the UDM/HSS
+    // based P-CSCF restoration trigger of Nudm_UECM).
     (
         "nudm-uecm",
-        &["AMF", "SMF", "SMSF", "NEF", "GMLC", "NWDAF", "TSCTSF", "SMS_GMSC"],
+        &[
+            "AMF", "SMF", "SMSF", "NEF", "GMLC", "NWDAF", "TSCTSF", "SMS_GMSC", "HSS",
+        ],
     ),
-    ("nudm-ueau", &["AUSF"]),
+    ("nudm-ueau", &["AUSF", "HSS"]),
     ("nudm-ee", &["NEF", "NWDAF", "SMS_GMSC"]),
     // Table 5.2.5.1-1 (the PCF's).
     ("npcf-am-policy-control", &["AMF"]),
     ("npcf-smpolicycontrol", &["SMF"]),
-    ("npcf-policyauthorization", &["AF", "NEF", "TSCTSF", "NWDAF", "PCF"]),
+    // The P-CSCF is the IMS's AF (TS 23.228 §6.3), with an NF type of its
+    // own.
+    (
+        "npcf-policyauthorization",
+        &["AF", "NEF", "TSCTSF", "NWDAF", "PCF", "PCSCF"],
+    ),
     ("npcf-ue-policy-control", &["AMF", "PCF"]),
     // Table 5.2.8.1-1 (the SMF's): V-SMF, I-SMF and H-SMF are SMFs.
     ("nsmf-pdusession", &["AMF", "SMF"]),
@@ -67,7 +76,10 @@ const CONSUMERS: &[(&str, &[&str])] = &[
     // Table 5.2.12.1-1 (the UDR's Data Management).
     ("nudr-dr", &["UDM", "PCF", "NEF"]),
     // Table 5.2.13.1-1 (the BSF's).
-    ("nbsf-management", &["PCF", "NEF", "AF", "NWDAF", "TSCTSF", "5G_DDNMF"]),
+    (
+        "nbsf-management",
+        &["PCF", "NEF", "AF", "NWDAF", "TSCTSF", "5G_DDNMF", "PCSCF"],
+    ),
     // Table 5.2.16.1-1 (the NSSF's).
     ("nnssf-nsselection", &["AMF", "NSSF", "SMF", "NWDAF"]),
     ("nnssf-nssaiavailability", &["AMF", "NSSF"]),

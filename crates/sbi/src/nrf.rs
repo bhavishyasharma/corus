@@ -607,8 +607,9 @@ mod tests {
             "udm.5gc.mnc001.mcc001.3gppnetwork.org"
         );
         assert_eq!(profile["ipv4Addresses"][0], "10.0.0.7");
-        // Its consumers, from the local policy (TS 23.502 table 5.2.3.1-1).
-        assert_eq!(profile["nfServices"][0]["allowedNfTypes"], json!(["AUSF"]));
+        // Its consumers, from the local policy (TS 23.502 table 5.2.3.1-1,
+        // and the HSS of TS 23.632).
+        assert_eq!(profile["nfServices"][0]["allowedNfTypes"], json!(["AUSF", "HSS"]));
         // In cleartext (no TLS identity in this test binary), the address.
         assert_eq!(
             service_api_root(&profile, "nudm-ueau").as_deref(),

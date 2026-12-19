@@ -343,6 +343,23 @@ impl Core {
         .await
     }
 
+    /// An SMF tweaked by `tweak`, and a PCF configured with `pcf` (TOML).
+    pub async fn start_with_pcf_and_smf(pcf: &str, tweak: SmfTweak) -> Self {
+        Core::start_full(
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            Some(pcf),
+            None,
+            None,
+            None,
+            false,
+            Some(tweak),
+        )
+        .await
+    }
+
     /// An NSSF configured with `nssf` (TOML), and no SMF.
     pub async fn start_with_nssf(nssf: &str) -> Self {
         Core::start_full(

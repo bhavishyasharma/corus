@@ -7121,3 +7121,304 @@ async fn p_cscf_restoration_by_reactivation() {
     assert_eq!(command.body, GsmBody::ReleaseCommand { cause: 39 });
     assert_eq!(command.pdu_session_id, 1, "the IMS session");
 }
+
+/// The PCF of the P-CSCF restoration tests: a policy for the "internet"
+/// DNN, where the UE's IMS session is.
+const IMS_PCF: &str = r#"
+[[sm-policies]]
+dnn = "internet"
+5qi = 9
+"#;
+
+/// The IMS beside a 5GC, over its UDR's store (ADR 0020): an HSS over Ud,
+/// an S-CSCF, an I-CSCF, and a P-CSCF that registers with the NRF for the
+/// DNN "internet", whose UEs are at 127.0.0.1. With `alternative`, the
+/// S-CSCF does PCF based restoration through a second P-CSCF, which finds
+/// the UE's PCF at that BSF.
+struct Ims {
+    scscf: std::net::SocketAddr,
+    hss: String,
+    pcscf: std::net::SocketAddr,
+    pcscf_nf: std::sync::Arc<corus_pcscf::Pcscf>,
+    caller: corus_sip::Endpoint,
+    _stops: Vec<tokio::sync::oneshot::Sender<()>>,
+}
+
+async fn sip_endpoint() -> (corus_sip::Endpoint, tokio::sync::mpsc::Receiver<corus_sip::Inbound>) {
+    let mut config = corus_sip::Config::new("127.0.0.1:0".parse().unwrap());
+    config.timers.t1 = Duration::from_millis(20);
+    corus_sip::Endpoint::bind(config).await.unwrap()
+}
+
+fn sip_name(e: &corus_sip::Endpoint) -> String {
+    format!("sip:{}", e.local_addr(corus_sip::Transport::Udp).unwrap())
+}
+
+impl Ims {
+    async fn start(core: &Core, alternative_bsf: Option<&str>) -> Ims {
+        let mut stops = Vec::new();
+        // The subscriber's IMS data, next to its 5G data.
+        corus_subscriber_store::provision::set_ims(
+            &core.store,
+            SUPI,
+            &corus_subscriber_store::provision::Ims {
+                mnc: "01".into(),
+                ifc_sets: vec![1],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ud = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ud_addr = ud.local_addr().unwrap();
+        let front_ends = vec![corus_udr::config::FrontEnd {
+            name: "cn=hss-1".into(),
+            password: "secret".into(),
+            id: None,
+            notify_uri: None,
+        }];
+        tokio::spawn(corus_udr::ud::serve(ud, core.store.clone(), front_ends));
+
+        let (s, s_in) = sip_endpoint().await;
+        let (i, i_in) = sip_endpoint().await;
+        let scscf_name = sip_name(&s);
+        let scscf = s.local_addr(corus_sip::Transport::Udp).unwrap();
+
+        // The HSS finds the UDM through the NRF.
+        let (l, hss) = listener().await;
+        let mut config = corus_hss::Config {
+            nrf: Some(core.nrf.clone()),
+            ud: corus_hss::config::UdConfig {
+                addr: ud_addr,
+                name: "cn=hss-1".into(),
+                password: "secret".into(),
+            },
+            ..Default::default()
+        };
+        config.scscf_selection.scscf_names = vec![scscf_name.clone()];
+        tokio::spawn(corus_hss::serve(l, config, stopper(&mut stops)));
+
+        let mut alternative = None;
+        if let Some(bsf) = alternative_bsf {
+            let mut config = corus_pcscf::Config {
+                n5: Some(corus_pcscf::config::N5Config {
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    bsf: Some(bsf.to_string()),
+                    dnn: Some("internet".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            config.sip.trusted = vec!["127.0.0.1".into()];
+            let (p, p_in) = sip_endpoint().await;
+            config.name = sip_name(&p);
+            alternative = Some(config.name.clone());
+            let nf = corus_pcscf::Pcscf::new(p, config).unwrap();
+            tokio::spawn(nf.serve(p_in, stopper(&mut stops)));
+        }
+
+        let mut config = corus_scscf::Config {
+            name: scscf_name,
+            icscf: Some(sip_name(&i)),
+            hss: corus_scscf::config::HssConfig {
+                api_root: Some(hss.clone()),
+            },
+            domains: vec![corus_ims_test::DOMAIN.into()],
+            ..Default::default()
+        };
+        config.sip.trusted = vec!["127.0.0.1".into()];
+        config.restoration.alternative_pcscf = alternative;
+        let (l, _) = listener().await;
+        tokio::spawn(corus_scscf::serve(s, s_in, l, config, stopper(&mut stops)));
+
+        let config = corus_icscf::Config {
+            name: sip_name(&i),
+            hss: corus_icscf::config::HssConfig {
+                api_root: Some(hss.clone()),
+            },
+            domains: vec![corus_ims_test::DOMAIN.into()],
+            ..Default::default()
+        };
+        let icscf = config.name.clone();
+        tokio::spawn(corus_icscf::serve(i, i_in, config, stopper(&mut stops)));
+
+        // The UEs' P-CSCF, which the SMF finds through the NRF.
+        let mut config = corus_pcscf::Config {
+            icscf: Some(icscf),
+            nrf: Some(core.nrf.clone()),
+            pcscf_info: Some(serde_json::from_value(serde_json::json!({ "dnnList": ["internet"] })).unwrap()),
+            ..Default::default()
+        };
+        config.sip.trusted = vec!["127.0.0.1".into()];
+        let (p, p_in) = sip_endpoint().await;
+        config.name = sip_name(&p);
+        let pcscf = p.local_addr(corus_sip::Transport::Udp).unwrap();
+        let pcscf_nf = corus_pcscf::Pcscf::new(p, config).unwrap();
+        tokio::spawn(pcscf_nf.clone().serve(p_in, stopper(&mut stops)));
+        let client = corus_sbi::client::SbiClient::new().unwrap();
+        let discovery = format!(
+            "{}/nnrf-disc/v1/nf-instances?target-nf-type=PCSCF&requester-nf-type=SMF",
+            core.nrf.api_root
+        );
+        for _ in 0..500 {
+            let found = client.get::<serde_json::Value>(&discovery).await.unwrap();
+            if found
+                .body
+                .is_some_and(|b| b["nfInstances"].as_array().is_some_and(|i| !i.is_empty()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (caller, _) = sip_endpoint().await;
+        Ims {
+            scscf,
+            hss,
+            pcscf,
+            pcscf_nf,
+            caller,
+            _stops: stops,
+        }
+    }
+
+    async fn status(&self, impu: &str) -> String {
+        let url = format!("{}/nhss-ims-sdm/v1/{impu}/ims-data/registration-status", self.hss);
+        let body = corus_sbi::client::SbiClient::new()
+            .unwrap()
+            .get::<serde_json::Value>(&url)
+            .await
+            .unwrap()
+            .body
+            .unwrap();
+        body["imsUserStatus"].as_str().unwrap().to_owned()
+    }
+
+    /// An INVITE to `impu` from the I-CSCF's side: its final status.
+    async fn call(&self, impu: &str) -> u16 {
+        let text = format!(
+            "INVITE {impu} SIP/2.0\r\nMax-Forwards: 70\r\n\
+             From: <sip:caller@{domain}>;tag=c1\r\nTo: <{impu}>\r\nCall-ID: call-{tag}@test\r\n\
+             CSeq: 1 INVITE\r\nContact: <sip:caller@127.0.0.1>\r\nContent-Length: 0\r\n\r\n",
+            domain = corus_ims_test::DOMAIN,
+            tag = uuid::Uuid::new_v4().simple(),
+        );
+        let corus_sip::Message::Request(invite) = corus_sip::Message::parse_datagram(text.as_bytes()).unwrap() else {
+            unreachable!()
+        };
+        let mut handle = self.caller.send_request(invite, corus_sip::Peer::udp(self.scscf));
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), handle.next())
+                .await
+                .expect("a response")
+            {
+                Some(corus_sip::ClientEvent::Response(r)) if r.status >= 200 => return r.status,
+                Some(corus_sip::ClientEvent::Response(_)) => {}
+                other => panic!("no final response: {other:?}"),
+            }
+        }
+    }
+}
+
+/// A BSF registered with the core's NRF, once the PCF can find it: its
+/// apiRoot.
+async fn bsf(core: &Core, stops: &mut Vec<tokio::sync::oneshot::Sender<()>>) -> String {
+    let (l, root) = listener().await;
+    let config = corus_bsf::Config {
+        nrf: Some(core.nrf.clone()),
+        ..Default::default()
+    };
+    tokio::spawn(corus_bsf::serve(l, config, stopper(stops)));
+    let nrf = corus_sbi::nrf::NrfClient::new(corus_sbi::client::SbiClient::new().unwrap(), &core.nrf.api_root);
+    for _ in 0..500 {
+        if nrf
+            .discover_api_root("BSF", "PCF", "nbsf-management")
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    root
+}
+
+/// The UE's IMS PDU session on "internet", at 127.0.0.1 (a static
+/// address), where its IMS client is; its P-CSCFs.
+async fn ims_session(core: &Core, gnb: &mut Gnb, ue: &mut Ue, request: GmmMessage) -> Vec<Ipv4Addr> {
+    change_internet(core, |c| {
+        c["staticIpAddress"] = serde_json::json!([{ "ipv4Addr": "127.0.0.1" }]);
+    })
+    .await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let (amf_id, _) = register(gnb, ue).await;
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &request);
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let accept = accept_from(gnb, ue).await;
+    registered_at_udm(core, 1).await;
+    p_cscfs(&accept).0
+}
+
+/// UDM/HSS based P-CSCF restoration end to end (TS 23.380 §5.8.4.2): the
+/// UE's P-CSCF lost its binding (a restart); a call to the UE gets 404
+/// from it; the S-CSCF unregisters the user at the HSS with the
+/// restoration indicator; the HSS has the UDM tell the SMF of the IMS
+/// session, which sends the UE, which supports re-selection, a new
+/// P-CSCF list.
+#[tokio::test]
+async fn p_cscf_restoration_through_the_hss() {
+    let core = Core::start_with_pcf_and_smf(IMS_PCF, Box::new(|c| c.dnns[0].p_cscf_discovery = true)).await;
+    let ims = Ims::start(&core, None).await;
+    let mut gnb = core.connect().await;
+    let mut ue = Ue::new(0);
+    let given = ims_session(&core, &mut gnb, &mut ue, ims_request_reselecting(1)).await;
+    assert_eq!(given, vec![Ipv4Addr::LOCALHOST], "the P-CSCF from the NRF");
+
+    let subscriber = corus_ims_test::Subscriber::numbered(1);
+    assert_eq!(format!("imsi-{}", subscriber.imsi), SUPI);
+    let mut sip = corus_ims_test::Ue::new(subscriber.clone(), ims.pcscf).await;
+    assert_eq!(sip.register(600_000).await.status, 200);
+    assert_eq!(ims.status(&subscriber.impu()).await, "REGISTERED");
+
+    let flow = sip.endpoint.local_addr(corus_sip::Transport::Udp).unwrap();
+    assert!(ims.pcscf_nf.registry.remove(flow).is_some());
+    assert_eq!(ims.call(&subscriber.impu()).await, 480);
+
+    let (_, command) = next_gsm(&mut gnb, &mut ue).await;
+    assert_eq!(command.body, GsmBody::ModificationCommand);
+    assert_eq!(command.pdu_session_id, 1);
+    assert_eq!(p_cscfs(&command).0, vec![Ipv4Addr::LOCALHOST]);
+    assert_eq!(ims.status(&subscriber.impu()).await, "REGISTERED_UNREG_SERVICES");
+}
+
+/// PCF based P-CSCF restoration end to end (TS 23.380 §5.8.5.2): the
+/// UE's P-CSCF lost its binding; the S-CSCF sends the call to the
+/// alternative P-CSCF with the UE's IMSI; that P-CSCF finds the UE's PCF
+/// through the BSF by the UE's address and asks it to restore; the PCF
+/// tells the SMF, which releases the IMS session of a UE without
+/// re-selection support for reactivation (cause #39).
+#[tokio::test]
+async fn p_cscf_restoration_through_the_pcf() {
+    let core = Core::start_with_pcf_and_smf(IMS_PCF, Box::new(|c| c.dnns[0].p_cscf_discovery = true)).await;
+    let mut stops = Vec::new();
+    let bsf = bsf(&core, &mut stops).await;
+    let ims = Ims::start(&core, Some(&bsf)).await;
+    let mut gnb = core.connect().await;
+    let mut ue = Ue::new(0);
+    ims_session(&core, &mut gnb, &mut ue, ims_request(1)).await;
+
+    let subscriber = corus_ims_test::Subscriber::numbered(1);
+    let mut sip = corus_ims_test::Ue::new(subscriber.clone(), ims.pcscf).await;
+    assert_eq!(sip.register(600_000).await.status, 200);
+
+    let flow = sip.endpoint.local_addr(corus_sip::Transport::Udp).unwrap();
+    assert!(ims.pcscf_nf.registry.remove(flow).is_some());
+    assert_eq!(ims.call(&subscriber.impu()).await, 480);
+
+    let (_, command) = next_gsm(&mut gnb, &mut ue).await;
+    assert_eq!(command.body, GsmBody::ReleaseCommand { cause: 39 });
+    assert_eq!(command.pdu_session_id, 1);
+    assert_eq!(ims.status(&subscriber.impu()).await, "NOT_REGISTERED");
+}

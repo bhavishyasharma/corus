@@ -44,7 +44,8 @@ async fn the_nrf_learns_a_new_policy() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(seen.unwrap()["nfServices"][0]["allowedNfTypes"], json!(["AUSF"]));
+    // The default: the AUSF, and the HSS (TS 23.632).
+    assert_eq!(seen.unwrap()["nfServices"][0]["allowedNfTypes"], json!(["AUSF", "HSS"]));
 
     let mut policy = Policy::default();
     policy
