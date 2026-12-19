@@ -178,7 +178,7 @@ jobs:
         if: failure()
         run: |
           # run.sh's own complaints, then each log's last errors.
-          lines=$(grep -E "^(no '|FAIL|the EM could not)|Unable|ping: " lab/out/run.txt | tail -8 | cut -c1-300 \
+          lines=$(grep -E "^(no '|FAIL|the EM could not|check failed)|Unable|ping: " lab/out/run.txt | tail -20 | cut -c1-200 \
             | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')
           [ -n "$lines" ] && echo "::error title=lab run.sh::$lines"
           for f in lab/out/logs/*.log; do

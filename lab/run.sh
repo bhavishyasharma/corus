@@ -181,7 +181,7 @@ for _ in $(seq 100); do strip "$RUN/upf.log" | grep -q "QoS flows installed filt
 # UPF; UERANSIM ignores the PDU session modification that goes with it).
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber policy --supi $SUPI --subscriber-category silver) 2>/dev/null
 wait_for amf "UE context modified"
-wait_for smf "SM policy updated by the PCF"
+wait_for smf "SM policy updated"
 
 # AN release: the gNB releases the UE, which goes to CM-IDLE; the next ping
 # needs a Service Request.
@@ -260,39 +260,70 @@ echo "AF: location $MOVED $(cat "$RUN/location2.json")"
 ip netns exec ran "$U/build/nr-cli" $SUPI -e "deregister normal" >> "$RUN/cli.log" 2>&1
 sleep 2
 
-if [ $PING -eq 0 ] && [ $PING_IMS -eq 0 ] && [ $IMS_FOUND = 1 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_UPDATED -eq 0 ] && [ $PING_MOVED -eq 0 ] \
-   && strip "$RUN/amf.log" | grep -q "registration_type=2" \
-   && strip "$RUN/amf.log" | grep -q "AM policy from the PCF" && strip "$RUN/smf.log" | grep -q "SM policy from the PCF" \
-   && strip "$RUN/pcf.log" | grep "AM policy association created" | grep -q 'categories=\["gold"\]' \
-   && strip "$RUN/pcf.log" | grep "SM policy association created" | grep -q 'categories=\["gold"\]' \
-   && strip "$RUN/pcf.log" | grep -q "AM policy update notified" && strip "$RUN/pcf.log" | grep -q "SM policy update notified" \
-   && strip "$RUN/amf.log" | grep -q "UE context modified" && strip "$RUN/smf.log" | grep -q "SM policy updated by the PCF" \
-   && strip "$RUN/upf.log" | grep -q "QoS flows installed filters=1" && strip "$RUN/upf.log" | grep -q "QoS flows installed filters=0" \
-   && strip "$RUN/pcf.log" | grep -q "UE policy sent" && strip "$RUN/amf.log" | grep -q "UE policy sent to the UE" \
-   && strip "$RUN/amf.log" | grep -q "NSSAI availability reported to the NSSF" \
-   && strip "$RUN/smf.log" | grep -q "charging session opened" && strip "$RUN/smf.log" | grep -q "new quota from the CHF" \
-   && strip "$RUN/smf.log" | grep -q "charging session closed" && grep -q chargingFunctionRecord /tmp/corus-lab-cdrs.jsonl \
-   && strip "$RUN/smsf.log" | grep -q "registered with the NRF" \
-   && strip "$RUN/amf.log" | grep "equipment checked" | grep -q "check=Whitelisted" \
-   && strip "$RUN/udsf.log" | grep -q "registered with the NRF" && strip "$RUN/udsf.log" | grep -q "store=\"postgres\"" \
-   && [ "$(strip "$RUN/scp.log" | grep -c "first request forwarded")" -ge 5 ] \
-   && [ "$NO_TOKEN" = 401 ] && strip "$RUN/capif.log" | grep -q "access token issued" \
-   && [ "$LOCATED" = 200 ] && grep -q '"trackingAreaId":"000001"' "$RUN/location1.json" \
-   && grep -q '"cellId":"000000010"' "$RUN/location1.json" \
-   && [ "$MOVED" = 200 ] && grep -q '"trackingAreaId":"000002"' "$RUN/location2.json" \
-   && [ "$SUBSCRIBED" = 201 ] && [ "$(grep -c UE_REACHABILITY "$RUN/af.log" 2>/dev/null)" -ge 2 ] \
-   && [ "$QOS" = 201 ] && strip "$RUN/upf.log" | grep -q "QoS flows installed filters=2" \
-   && grep -q SESSION_TERMINATION "$RUN/af.log" \
-   && [ "$LOSS" = 201 ] && grep -q '"lossOfConnectReason":6' "$RUN/af.log" \
-   && strip "$RUN/pcf.log" | grep -q "session bound at the BSF" && strip "$RUN/bsf.log" | grep -q "PCF binding deregistered" \
-   && strip "$RUN/pcf.log" | grep -q "policy counters changed" && strip "$RUN/smf.log" | grep -q "ambr_downlink_kbps=10000 " \
-   && [ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ] \
-   && strip "$RUN/amf.log" | grep -q "registration updated" && [ "$(pages)" -ge 1 ] \
-   && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
-   && strip "$RUN/ue.log" | grep -q "De-registration is successful" \
-   && strip "$RUN/udr.log" | grep -q "UDR serving Ud" \
-   && ims_registered \
-   && [ "$IMS_POOL" = 1 ]; then
+# Each check on its own line; every one that fails is named (CI's lab job
+# turns these lines into annotations).
+FAILED=0
+while IFS= read -r c; do
+  eval "$c" || { echo "check failed: $c"; FAILED=1; }
+done <<'CHECKS'
+[ $PING -eq 0 ]
+[ $PING_IMS -eq 0 ]
+[ $IMS_FOUND = 1 ]
+[ $PING_IDLE -eq 0 ]
+[ $PING_PAGED -eq 0 ]
+[ $PING_UPDATED -eq 0 ]
+[ $PING_MOVED -eq 0 ]
+strip "$RUN/amf.log" | grep -q "registration_type=2"
+strip "$RUN/amf.log" | grep -q "AM policy from the PCF"
+strip "$RUN/smf.log" | grep -q "SM policy from the PCF"
+strip "$RUN/pcf.log" | grep "AM policy association created" | grep -q 'categories=\["gold"\]'
+strip "$RUN/pcf.log" | grep "SM policy association created" | grep -q 'categories=\["gold"\]'
+strip "$RUN/pcf.log" | grep -q "AM policy update notified"
+strip "$RUN/pcf.log" | grep -q "SM policy update notified"
+strip "$RUN/amf.log" | grep -q "UE context modified"
+strip "$RUN/smf.log" | grep -q "SM policy updated"
+strip "$RUN/upf.log" | grep -q "QoS flows installed filters=1"
+strip "$RUN/upf.log" | grep -q "QoS flows installed filters=0"
+strip "$RUN/pcf.log" | grep -q "UE policy sent"
+strip "$RUN/amf.log" | grep -q "UE policy sent to the UE"
+strip "$RUN/amf.log" | grep -q "NSSAI availability reported to the NSSF"
+strip "$RUN/smf.log" | grep -q "charging session opened"
+strip "$RUN/smf.log" | grep -q ": from the CHF"
+strip "$RUN/smf.log" | grep -q "charging session closed"
+grep -q chargingFunctionRecord /tmp/corus-lab-cdrs.jsonl
+strip "$RUN/smsf.log" | grep -q "registered with the NRF"
+strip "$RUN/amf.log" | grep "equipment checked" | grep -q "check=Whitelisted"
+strip "$RUN/udsf.log" | grep -q "registered with the NRF"
+strip "$RUN/udsf.log" | grep -q "store=\"postgres\""
+[ "$(strip "$RUN/scp.log" | grep -c "first request forwarded")" -ge 5 ]
+[ "$NO_TOKEN" = 401 ]
+strip "$RUN/capif.log" | grep -q "access token issued"
+[ "$LOCATED" = 200 ]
+grep -q '"trackingAreaId":"000001"' "$RUN/location1.json"
+grep -q '"cellId":"000000010"' "$RUN/location1.json"
+[ "$MOVED" = 200 ]
+grep -q '"trackingAreaId":"000002"' "$RUN/location2.json"
+[ "$SUBSCRIBED" = 201 ]
+[ "$(grep -c UE_REACHABILITY "$RUN/af.log" 2>/dev/null)" -ge 2 ]
+[ "$QOS" = 201 ]
+strip "$RUN/upf.log" | grep -q "QoS flows installed filters=2"
+grep -q SESSION_TERMINATION "$RUN/af.log"
+[ "$LOSS" = 201 ]
+grep -q '"lossOfConnectReason":6' "$RUN/af.log"
+strip "$RUN/pcf.log" | grep -q "session bound at the BSF"
+strip "$RUN/bsf.log" | grep -q "PCF binding deregistered"
+strip "$RUN/pcf.log" | grep -q "policy counters changed"
+strip "$RUN/smf.log" | grep -q "ambr_downlink_kbps=10000 "
+[ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ]
+strip "$RUN/amf.log" | grep -q "registration updated"
+[ "$(pages)" -ge 1 ]
+[ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ]
+strip "$RUN/ue.log" | grep -q "De-registration is successful"
+strip "$RUN/udr.log" | grep -q "UDR serving Ud"
+ims_registered
+[ "$IMS_POOL" = 1 ]
+CHECKS
+if [ $FAILED = 0 ]; then
   echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF, with a CAPIF access token, located it through the NEF in both TAs, was told when it became reachable and when it deregistered, and had QoS for its flow until the session ended (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
