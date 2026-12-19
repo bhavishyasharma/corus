@@ -41,10 +41,14 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   - the store, a PostgreSQL StatefulSet with a volume, which holds the
     NF's managed objects and, for the UDR and the UDSF, their data.
 - **External connection points,** which are Services:
-  - SBI: 443 (https) for every NF but the UPF;
+  - SBI: 443 (https) for every NF but the UPF, the I-CSCF and the P-CSCF;
   - provisioning MnS: 8080 (https);
   - the AMF's N2: 38412/SCTP;
-  - the SMF's and the UPF's N4: 8805/UDP.
+  - the SMF's and the UPF's N4: 8805/UDP;
+  - the CSCFs' SIP (Mw): 5060, over UDP and TCP, one Service port each
+    (`sip`, `sip-tcp`);
+  - the P-CSCF's N5 notifications from the PCF: 80 (http);
+  - the UDR's Ud for the HSSs: 389 (LDAP).
 - **The UPF's N3 and N6** are its pod's interfaces `n3` and `n6` on
   secondary networks:
   - The VNFM attaches them through Multus NetworkAttachmentDefinitions,
@@ -54,6 +58,26 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   - The cluster must provide Multus, admit the capabilities `BPF`,
     `NET_ADMIN`, `PERFMON` and `SYS_RESOURCE`, and allow the sysctl
     `net.ipv4.ip_forward`.
+- **The P-CSCF's Gm** is its pod's interface `gm` on a secondary network,
+  which the IMS DNN's UEs reach through the UPF's N6:
+  - UEs must see the P-CSCF's own address, which its IPsec security
+    associations name (TS 33.203 §7), so a Service will not do.
+  - The VNFM attaches it through the NetworkAttachmentDefinition named in
+    `networks.gm.name`.
+  - The P-CSCF listens for SIP on all the pod's addresses: Mw arrives at
+    the sip Service, Gm at the gm interface. The managed `sip.bind`
+    address is the gm interface's: the NRF publishes it as the P-CSCF's Gm
+    address, which the SMF gives UEs. With IPsec, `ipsec.address` is the
+    same address.
+  - It installs the security associations with `ip xfrm`: the cluster
+    must admit the capability `NET_ADMIN`.
+- **Ud between the HSS and the UDR** (TS 29.335): the HSS binds with the
+  name its managed objects give and the password of the chart value
+  `settings.udPassword`; the UDR admits the front ends of
+  `settings.udFrontEnds`, a TOML array such as
+  `[{ name = "cn=hss-1", password = "…" }]`. Passwords are secrets, not
+  managed data: the operator sets the same one in both releases. Until
+  then the HSS reports that it needs one, and the UDR admits no one.
 - **Certificates** (ADR 0006 §5, §7), the VNFD's Certificate nodes in
   delegation mode: the VNFM obtains them from the operator's CAs and
   installs them as Secrets of type `kubernetes.io/tls`, with the CA's

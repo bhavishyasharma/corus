@@ -86,6 +86,36 @@ fn workers_scale_where_the_nf_allows() {
     }
 }
 
+/// The P-CSCF's SIP is one interface over UDP and TCP: a port of each in
+/// the VNFD and the chart; Gm is a VduCp on a secondary network, and the
+/// worker has NET_ADMIN for IPsec.
+#[test]
+fn the_pcscf_serves_sip_over_udp_and_tcp_and_gm_on_its_own_network() {
+    let dir = scratch("pcscf");
+    let (csar, _) = build_nf("pcscf", &dir.0, DEFAULT_REGISTRY, false);
+    let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
+    let vnfd = String::from_utf8(files["Definitions/corus_pcscf.yaml"].clone()).unwrap();
+    for (name, protocol) in [("sip", "udp"), ("sip-tcp", "tcp")] {
+        assert!(
+            vnfd.contains(&format!(
+                "              - name: {name}\n                protocol: {protocol}\n                port: 5060\n"
+            )),
+            "{vnfd}"
+        );
+    }
+    assert!(vnfd.contains("    gm:\n      type: tosca.nodes.nfv.VduCp\n"), "{vnfd}");
+    let chart = csar::read_chart(&files["Artifacts/Charts/corus-pcscf-0.1.0.tgz"]).unwrap();
+    let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
+    assert!(
+        values.contains("    - { name: sip, protocols: [ udp, tcp ], port: 5060 }\n"),
+        "{values}"
+    );
+    assert!(
+        values.contains("  networks: [ gm ]\n  capabilities: [ NET_ADMIN ]\n"),
+        "{values}"
+    );
+}
+
 #[test]
 fn the_amf_package_is_valid() {
     let dir = scratch("external");

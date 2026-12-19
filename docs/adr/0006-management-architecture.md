@@ -208,6 +208,13 @@ The VNFD declares:
     managed address (the lab's network namespaces).
   - Where the eBPF object is and how it attaches belong to the image and
     the node, so they are in the bootstrap, not the managed objects.
+- **The P-CSCF's Gm is on a secondary network too.** UEs in the IMS DNN
+  reach it through the UPF's N6 and must see its own address, which its
+  IPsec security associations name (TS 33.203 §7). In the VNFD, Gm is a
+  VduCp of the P-CSCF's VDU, attached as the UPF's N3 and N6 are; Mw (SIP
+  with the other CSCFs) and N5 are Services. It listens for SIP on all the
+  pod's addresses; the managed `sip.bind` address is the gm interface's,
+  which the NRF publishes as its Gm address (TS 29.510 `PcscfInfo`).
 - **`vnfm_info`:** `etsivnfm:v5.4.1`, the version we built against. A
   customer release can name another (Open question 3).
 
@@ -827,8 +834,9 @@ to do anything a specification does not define.
 | The CAPIF core function | No SA5 NRM has a class for it. TS 28.541 has only the NEF's `isCAPIFSup`. | `corus-capif` keeps its TOML configuration. It cannot be provisioned through ProvMnS until an NRM class exists. |
 | Certificate mode | IFA026: a VNF supports one mode; generic MANO supports both. | Delegation mode. Direct mode would need OAM-provided initial trust and CA address, whose delivery TS 33.310 §10.2 leaves to implementation. |
 | An image in another registry | SOL018 table 6.2.2.1-5: the VNFM builds a container's image reference from the Grant's `cirConnectionInfo` and the `SwImage` name and version. SOL018 §6.2.1.3: run-time inputs reach a Helm chart as `values.yaml` overrides, under keys the chart defines. No specification names the key, and the `HelmParamMappingScript` (SOL001 §6.3.4) does not see the Grant. | The chart's image references default to our registry, pinned by digest, so a VNFM needs to set nothing. A customer who wants their own registry gets a release built and signed for it. A VNFM that rewrites the image anyway can set `image` and `store.image`. |
-| The UPF's secondary networks in the chart | SOL018 table 6.2.2.1-3 maps the pod's `k8s.cni.cncf.io/networks` to the `resourceId` of the instantiate request's external virtual links. As for images, the `values.yaml` key a Helm-based VNFM writes it to is not specified. | The chart builds the annotation from `networks.n3.name` and `networks.n6.name` (and optionally their namespace and static addresses), and refuses to install without them. Which keys the customer's VNFM sets is agreed at onboarding. |
-| What the UPF needs of the cluster | Nothing in SOL001 or SOL018 describes a container's privileges or kernel settings. | The UPF's pod runs as root with only `BPF`, `NET_ADMIN`, `PERFMON` and `SYS_RESOURCE`, and sets `net.ipv4.ip_forward`, which Kubernetes counts as unsafe. The cluster must provide Multus, admit those capabilities, and allow the sysctl (kubelet `--allowed-unsafe-sysctls`). Contract items. |
+| The UPF's and the P-CSCF's secondary networks in the chart | SOL018 table 6.2.2.1-3 maps the pod's `k8s.cni.cncf.io/networks` to the `resourceId` of the instantiate request's external virtual links. As for images, the `values.yaml` key a Helm-based VNFM writes it to is not specified. | The chart builds the annotation from `networks.n3.name` and `networks.n6.name`, the P-CSCF's from `networks.gm.name` (and optionally their namespace and static addresses), and refuses to install without them. Which keys the customer's VNFM sets is agreed at onboarding. |
+| What the UPF needs of the cluster | Nothing in SOL001 or SOL018 describes a container's privileges or kernel settings. | The UPF's pod runs as root with only `BPF`, `NET_ADMIN`, `PERFMON` and `SYS_RESOURCE`, and sets `net.ipv4.ip_forward`, which Kubernetes counts as unsafe. The cluster must provide Multus, admit those capabilities, and allow the sysctl (kubelet `--allowed-unsafe-sysctls`). Contract items. The P-CSCF's pod likewise runs as root with only `NET_ADMIN`, for its IPsec security associations. |
+| Ud credentials between the HSS and the UDR | TS 29.335 §6.1.1: front ends bind with LDAP simple authentication; no NRM attribute holds the credentials, which are secrets anyway. | Deployment settings of the two releases (`udPassword`, `udFrontEnds`), which the operator sets alike. The bind name is managed data (vendor data `corus-hss`). |
 | The MnS's own address | The VNF learns no `extCpInfo`. Every notification identifies its object (TS 28.532 §11.0.2); in the RESTful solution set, `href` is the object's URI. | `href` uses the MnS Service's cluster DNS name. An EM outside the cluster identifies objects by `systemDN`, which is exact. |
 
 ## Alternatives considered

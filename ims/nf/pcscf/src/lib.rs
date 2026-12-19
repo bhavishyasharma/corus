@@ -612,7 +612,12 @@ impl Pcscf {
         let bound = endpoint
             .local_addr(corus_sip::Transport::Udp)
             .context("no UDP address")?;
-        let address = config.ipsec.as_ref().and_then(|i| i.address).unwrap_or(bound.ip());
+        let address = config
+            .ipsec
+            .as_ref()
+            .and_then(|i| i.address)
+            .or(config.address)
+            .unwrap_or(bound.ip());
         let mut aliases = config.sip.aliases.clone();
         let security = match &config.ipsec {
             Some(ipsec) => {
@@ -737,7 +742,7 @@ impl Pcscf {
                     .with_context(|| format!("binding N5 notifications on {}", n5.config().bind))?;
                 let bound = listener.local_addr()?;
                 let ip = if bound.ip().is_unspecified() {
-                    self.address
+                    n5.config().address.unwrap_or(self.address)
                 } else {
                     bound.ip()
                 };

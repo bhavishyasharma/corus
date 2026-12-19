@@ -22,7 +22,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     RUSTUP_TOOLCHAIN="$(rustup default | cut -d' ' -f1)" cargo build --release --locked \
       -p corus-nrf -p corus-scp -p corus-udr -p corus-udm -p corus-ausf -p corus-bsf -p corus-udsf \
       -p corus-pcf -p corus-nssf -p corus-chf -p corus-smsf -p corus-eir -p corus-nef -p corus-smf \
-      -p corus-amf -p corus-upf -p corus-capif --bins \
+      -p corus-amf -p corus-upf -p corus-capif \
+      -p corus-hss -p corus-icscf -p corus-scscf -p corus-pcscf --bins \
  && mkdir /out \
  && find target/release -maxdepth 1 -type f -name 'corus-*' -perm -u+x -exec cp {} /out/ \;
 
@@ -50,6 +51,9 @@ LABEL org.opencontainers.image.source="https://github.com/bhavishyasharma/corus"
       org.opencontainers.image.title="corus-${NF}" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /out/corus-${NF} /usr/local/bin/corus-nf
+# The P-CSCF installs its IPsec security associations with `ip xfrm`,
+# which busybox's ip lacks.
+RUN if [ "$NF" = pcscf ]; then apk add --no-cache iproute2; fi
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/corus-nf"]
 

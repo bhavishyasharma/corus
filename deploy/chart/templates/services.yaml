@@ -1,7 +1,7 @@
 {{- $name := include "nf.name" . -}}
 # The VNF's external connection points (VirtualCp in the VNFD): one Service
 # per interface, and the provisioning MnS for the EM.
-{{- $mns := dict "name" "mns" "protocol" "tcp" "port" (include "nf.port.mns" . | int) }}
+{{- $mns := dict "name" "mns" "protocols" (list "tcp") "port" (include "nf.port.mns" . | int) }}
 {{- range append .Values.nf.interfaces $mns }}
 {{- $svc := index $.Values.service .name | default dict }}
 ---
@@ -21,10 +21,14 @@ spec:
   selector:
     {{- include "nf.selector.worker" $ | nindent 4 }}
   ports:
-    - name: {{ .name }}
-      protocol: {{ .protocol | upper }}
-      port: {{ .port }}
-      targetPort: {{ .name }}
+    {{- $i := . }}
+    {{- range $n, $p := .protocols }}
+    {{- $port := ternary (printf "%s-%s" $i.name $p) $i.name (gt $n 0) }}
+    - name: {{ $port }}
+      protocol: {{ $p | upper }}
+      port: {{ $i.port }}
+      targetPort: {{ $port }}
+    {{- end }}
 {{- end }}
 {{- if gt (int .Values.nf.maxWorkers) 1 }}
 ---
@@ -47,9 +51,13 @@ spec:
     {{- include "nf.selector.worker" . | nindent 4 }}
   ports:
     {{- range .Values.nf.interfaces }}
-    - name: {{ .name }}
-      protocol: {{ .protocol | upper }}
-      port: {{ .port }}
-      targetPort: {{ .name }}
+    {{- $i := . }}
+    {{- range $n, $p := .protocols }}
+    {{- $port := ternary (printf "%s-%s" $i.name $p) $i.name (gt $n 0) }}
+    - name: {{ $port }}
+      protocol: {{ $p | upper }}
+      port: {{ $i.port }}
+      targetPort: {{ $port }}
+    {{- end }}
     {{- end }}
 {{- end }}

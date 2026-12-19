@@ -1,0 +1,40 @@
+# corus-pcscf's VNF (deploy/README.md). `cargo xtask package pcscf` makes
+# its VNFD and its chart's values from this file.
+#
+# Gm is the pod's interface on a secondary network that the IMS DNN's UEs
+# reach through the UPF's N6: they must see its own address, which IPsec's
+# security associations name (TS 33.203 §7). Mw (the sip Service) and N5
+# are Services like other NFs' interfaces. The cluster must provide Multus
+# and allow the capability below (ADR 0006: Gaps).
+product-name = "corus P-CSCF"
+description = "Proxy Call Session Control Function (IMS)"
+class = "PCSCFFunction"
+
+# Its UEs' registrations and security associations are runtime state in
+# its worker: one worker.
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+# The IPsec security associations and policies with UEs, in the kernel
+# (XFRM, with `ip xfrm`).
+[privileges]
+capabilities = ["NET_ADMIN"]
+
+# SIP over UDP, and TCP for requests too large for UDP (RFC 3261 §18.1.1),
+# on every address of the pod: Mw on the Service's, Gm on the gm network's.
+[[interface]]
+name = "sip"
+protocol = ["udp", "tcp"]
+port = 5060
+description = "SIP (TS 24.229) with the I-CSCFs and S-CSCFs (Mw)"
+
+[[interface]]
+name = "n5"
+protocol = "tcp"
+port = 80
+description = "N5 notifications (HTTP, TS 29.514) from the PCF"
+
+[[network]]
+name = "gm"
+description = "Gm (SIP, TS 24.229; IPsec, TS 33.203) with UEs in the IMS DNN"

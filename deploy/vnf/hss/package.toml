@@ -1,0 +1,28 @@
+# corus-hss's VNF (ADR 0006 §2, ADR 0020; deploy/README.md). `cargo xtask
+# package hss` makes its VNFD and its chart's values from this file.
+product-name = "corus HSS"
+description = "Home Subscriber Server (IMS)"
+class = "HSSFunction"
+
+# Its subscribers are in the UDR, which it reaches over Ud (TS 29.335) with
+# the bind name its managed objects give and this password, the one the
+# UDR's udFrontEnds setting holds for that name.
+deployment = """
+[deployment.ud]
+password = "@udPassword@"
+"""
+
+[[setting]]
+name = "udPassword"
+default = ""
+description = "The password this HSS binds to the UDR's Ud with (TS 29.335 §6.1.1), as in a TOML basic string; the UDR's udFrontEnds must hold it for the HSS's bind name"
+
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 443
+description = "The HSS's SBI (HTTP/2 over TLS, TS 29.500) for the I-CSCF and S-CSCF (Nhss_ims)"

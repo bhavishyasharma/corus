@@ -5,5 +5,5 @@ objects (TS 28.532): http://{{ .Values.nf.name }}-mns.{{ .Release.Namespace }}.s
 
 Its managed addresses must be its Services', at their ports:
 {{- range .Values.nf.interfaces }}
-  {{ .name }}: {{ .port }}/{{ .protocol | upper }} (Service {{ $.Values.nf.name }}-{{ .name }})
+  {{ .name }}: {{ .port }}/{{ join "+" .protocols | upper }} (Service {{ $.Values.nf.name }}-{{ .name }})
 {{- end }}

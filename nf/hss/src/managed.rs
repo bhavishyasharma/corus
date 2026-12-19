@@ -74,8 +74,9 @@ impl Function for Hss {
             .ok_or_else(|| MnsError::validation("vsData corus-hss: ud (the UDR's Ud address) is needed"))?;
         let password = deployment
             .ud
-            .ok_or_else(|| MnsError::limitation("the bootstrap's [deployment.ud] password is needed"))?
-            .password;
+            .map(|ud| ud.password)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| MnsError::limitation("the bootstrap's [deployment.ud] password is needed"))?;
         Ok(Config {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
@@ -127,5 +128,11 @@ mod tests {
 
         let none: toml::Table = toml::Table::new();
         assert!(corus_mns::host::derive_seed(Hss, &me, &none).is_err(), "no password");
+        // A VNF's bootstrap before its udPassword is set (deploy/vnf/hss).
+        let empty: toml::Table = toml::from_str("[ud]\npassword = \"\"").unwrap();
+        assert!(
+            corus_mns::host::derive_seed(Hss, &me, &empty).is_err(),
+            "an empty password"
+        );
     }
 }

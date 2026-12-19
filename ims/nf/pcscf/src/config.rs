@@ -32,6 +32,11 @@ pub struct Config {
     /// N5 to the PCF (TS 29.514): QoS for the media of UEs' sessions.
     /// Without it, the P-CSCF asks for none.
     pub n5: Option<N5Config>,
+    /// Where UEs reach this P-CSCF when SIP listens on all addresses
+    /// without IPsec: a VNF's managed `sip.bind` address (its Gm), which
+    /// the NRF then publishes.
+    #[serde(skip)]
+    pub address: Option<IpAddr>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,6 +51,10 @@ pub struct N5Config {
     pub pcf: Option<String>,
     /// The DNN of the UEs' IMS PDU sessions (default `ims`).
     pub dnn: Option<String>,
+    /// Where the PCF reaches the notifications when `bind` names no
+    /// address: a VNF's managed `n5.bind` address (its n5 Service's).
+    #[serde(skip)]
+    pub address: Option<IpAddr>,
 }
 
 impl Default for N5Config {
@@ -55,6 +64,7 @@ impl Default for N5Config {
             bsf: None,
             pcf: None,
             dnn: None,
+            address: None,
         }
     }
 }
@@ -114,6 +124,7 @@ impl Default for Config {
             ipsec: None,
             pcscf_info: None,
             n5: None,
+            address: None,
         }
     }
 }

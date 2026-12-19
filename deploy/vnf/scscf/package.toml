@@ -1,0 +1,23 @@
+# corus-scscf's VNF (deploy/README.md). `cargo xtask package scscf` makes
+# its VNFD and its chart's values from this file.
+product-name = "corus S-CSCF"
+description = "Serving Call Session Control Function (IMS)"
+class = "SCSCFFunction"
+
+# Its registrations are runtime state in its worker: one worker.
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+# SIP over UDP, and TCP for requests too large for UDP (RFC 3261 §18.1.1).
+[[interface]]
+name = "sip"
+protocol = ["udp", "tcp"]
+port = 5060
+description = "SIP (TS 24.229) with the P-CSCFs and I-CSCFs (Mw)"
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 443
+description = "The S-CSCF's SBI (HTTP/2 over TLS, TS 29.500) for the HSS (Nscscf)"

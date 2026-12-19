@@ -90,9 +90,13 @@ spec:
             {{- end }}
           ports:
             {{- range .Values.nf.interfaces }}
-            - name: {{ .name }}
-              containerPort: {{ .port }}
-              protocol: {{ .protocol | upper }}
+            {{- $i := . }}
+            {{- /* A port per protocol: the interface's name, then <name>-<protocol>. */}}
+            {{- range $n, $p := .protocols }}
+            - name: {{ if $n }}{{ $i.name }}-{{ $p }}{{ else }}{{ $i.name }}{{ end }}
+              containerPort: {{ $i.port }}
+              protocol: {{ $p | upper }}
+            {{- end }}
             {{- end }}
             - name: mns
               containerPort: {{ include "nf.port.mns" . }}

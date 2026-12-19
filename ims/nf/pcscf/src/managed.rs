@@ -51,11 +51,16 @@ impl Function for Pcscf {
         sip.bind = ctx.listen("sip", "vsData corus-pcscf sip.bind", managed)?;
         let n5 = match vs.n5 {
             Some(mut n5) => {
-                n5.bind = ctx.listen("n5", "vsData corus-pcscf n5.bind", n5.bind)?;
+                let managed = n5.bind;
+                n5.bind = ctx.listen("n5", "vsData corus-pcscf n5.bind", managed)?;
+                n5.address = (n5.bind != managed && !managed.ip().is_unspecified()).then_some(managed.ip());
                 Some(n5)
             }
             None => None,
         };
+        // Listening on all the pod's addresses, it is still reached at the
+        // managed one.
+        let address = (sip.bind != managed && !managed.ip().is_unspecified()).then_some(managed.ip());
         Ok(Config {
             name,
             sip,
@@ -65,6 +70,7 @@ impl Function for Pcscf {
             ipsec: vs.ipsec,
             pcscf_info: vs.pcscf_info,
             n5,
+            address,
         })
     }
 
@@ -87,5 +93,36 @@ mod tests {
         assert!(config.icscf.is_some());
         let info = config.pcscf_info.expect("PcscfInfo");
         assert_eq!(info.dnn_list.iter().map(|d| d.as_str()).collect::<Vec<_>>(), ["ims"]);
+    }
+
+    /// In its VNF's pod (deploy/vnf/pcscf), the P-CSCF listens on all
+    /// addresses, at the ports the VNFD declares, but UEs are still told
+    /// its managed SIP address (its Gm) and the PCF its managed N5 address.
+    #[test]
+    fn in_a_pod() {
+        use corus_mns::host::{Listen, Settings, derive_seed_with};
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../../lab/nrm/pcscf.json")).unwrap();
+        let settings = Settings {
+            listen: Listen {
+                any: true,
+                ports: [("sip".to_string(), 5060), ("n5".to_string(), 7796)].into(),
+                ..Listen::default()
+            },
+            ..Settings::default()
+        };
+        let config = derive_seed_with(Pcscf, &me, settings).unwrap();
+        assert!(config.sip.bind.ip().is_unspecified());
+        assert_eq!(config.address, Some("10.201.0.1".parse().unwrap()));
+        let n5 = config.n5.as_ref().unwrap();
+        assert!(n5.bind.ip().is_unspecified());
+        assert_eq!(n5.address, Some("127.0.0.1".parse().unwrap()));
+        let info = crate::pcscf_info(&config, config.address.unwrap()).unwrap();
+        assert_eq!(info.gm_ipv4_addresses.len(), 1);
+        assert_eq!(config.nrf.unwrap().advertise, Some("10.201.0.1".parse().unwrap()));
+
+        // Outside a pod, it listens on the managed addresses themselves.
+        let config = corus_mns::host::derive_seed(Pcscf, &me, &toml::Table::new()).unwrap();
+        assert_eq!(config.address, None);
+        assert_eq!(config.n5.unwrap().address, None);
     }
 }

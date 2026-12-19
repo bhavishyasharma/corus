@@ -4,12 +4,22 @@ product-name = "corus UDR"
 description = "Unified Data Repository"
 class = "UdrFunction"
 
-# The UDR's data, in the VNF's store.
+# The UDR's data, in the VNF's store; Ud (TS 29.335) for the HSSs, which
+# bind with the names and passwords of udFrontEnds.
 deployment = """
 [deployment.store]
 kind = "postgres"
 url = "@STORE_URL@"
+
+[deployment.ud]
+bind = "0.0.0.0:389"
+front-ends = @udFrontEnds@
 """
+
+[[setting]]
+name = "udFrontEnds"
+default = "[]"
+description = "The front ends (HSSs) that may bind to Ud (TS 29.335 §6.1.1), as a TOML array: [{ name = \"cn=hss-1\", password = \"…\" }]; none, none may"
 
 [worker]
 cpu = [100, 2000]          # milli-CPU: requested, limit
@@ -27,3 +37,8 @@ protocol = "tcp"
 port = 443
 description = "The UDR's SBI (HTTP/2 over TLS, TS 29.500) for other NFs"
 
+[[interface]]
+name = "ud"
+protocol = "tcp"
+port = 389
+description = "Ud (LDAP, TS 29.335) for the HSSs"

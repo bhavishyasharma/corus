@@ -9,10 +9,11 @@
 //!   VNF's volume, holding the managed objects;
 //! - a VirtualCp (Service `corus-<nf>-<name>`) per interface, and `mns`
 //!   for the provisioning MnS;
-//! - a VduCp per secondary network (the UPF's N3 and N6): an interface of
-//!   the worker's pod on a secondary container cluster external network
-//!   (IFA 011 §7.1.6.4 NOTE 7), attached through the NetworkAttachmentDefinition
-//!   the VNFM names (SOL 018 table 6.2.2.1-3).
+//! - a VduCp per secondary network (the UPF's N3 and N6, the P-CSCF's
+//!   Gm): an interface of the worker's pod on a secondary container
+//!   cluster external network (IFA 011 §7.1.6.4 NOTE 7), attached through
+//!   the NetworkAttachmentDefinition the VNFM names (SOL 018 table
+//!   6.2.2.1-3).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -102,6 +103,30 @@ fn one() -> u32 {
     1
 }
 
+fn one_or_more<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMore {
+        One(String),
+        More(Vec<String>),
+    }
+    Ok(match OneOrMore::deserialize(d)? {
+        OneOrMore::One(p) => vec![p],
+        OneOrMore::More(ps) => ps,
+    })
+}
+
+/// The name of an interface's port for its `n`th protocol: the
+/// interface's for the first, `<name>-<protocol>` for the others (the
+/// chart's container and Service ports, the VNFD's portData).
+pub fn port_name(name: &str, protocols: &[String], n: usize) -> String {
+    if n == 0 {
+        name.to_string()
+    } else {
+        format!("{name}-{}", protocols[n])
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Store {
@@ -125,8 +150,10 @@ impl Default for Store {
 pub struct Interface {
     /// Also the name the NF's mapping gives it, e.g. `sbi`, `n2`.
     pub name: String,
-    /// `tcp`, `udp` or `sctp`.
-    pub protocol: String,
+    /// `tcp`, `udp` or `sctp`, or several, such as `["udp", "tcp"]` for
+    /// SIP (RFC 3261 §18): one port, a Service port for each.
+    #[serde(deserialize_with = "one_or_more")]
+    pub protocol: Vec<String>,
     pub port: u16,
     pub description: String,
 }
@@ -165,12 +192,25 @@ impl Spec {
         for i in &spec.interface {
             ensure!(is_name(&i.name) && i.name != "mns", "interface name {:?}", i.name);
             ensure!(
-                ["tcp", "udp", "sctp"].contains(&i.protocol.as_str()),
+                !i.protocol.is_empty()
+                    && i.protocol.iter().all(|p| ["tcp", "udp", "sctp"].contains(&p.as_str()))
+                    && (1..i.protocol.len()).all(|n| !i.protocol[..n].contains(&i.protocol[n])),
                 "{}: protocol {:?}",
                 i.name,
                 i.protocol
             );
+            // Kubernetes' port names (IANA_SVC_NAME): at most 15 characters.
+            ensure!(
+                (0..i.protocol.len()).all(|n| port_name(&i.name, &i.protocol, n).len() <= 15),
+                "{}: too long a name for its ports",
+                i.name
+            );
             ensure!(i.port != MNS_PORT, "{}: port {MNS_PORT} is the MnS's", i.name);
+            ensure!(
+                spec.interface.iter().filter(|j| j.name == i.name).count() == 1,
+                "interface {:?} twice",
+                i.name
+            );
         }
         for v in &spec.volume {
             ensure!(is_name(&v.name) && v.path.starts_with('/'), "volume {:?}", v.name);
@@ -256,13 +296,13 @@ impl Spec {
     }
 
     /// The interfaces with the MnS last.
-    fn cps(&self) -> Vec<(String, String, u16, String)> {
+    fn cps(&self) -> Vec<(String, Vec<String>, u16, String)> {
         self.interface
             .iter()
             .map(|i| (i.name.clone(), i.protocol.clone(), i.port, i.description.clone()))
             .chain([(
                 "mns".to_string(),
-                "tcp".to_string(),
+                vec!["tcp".to_string()],
                 MNS_PORT,
                 "The provisioning MnS (TS 28.532) for the EM".to_string(),
             )])
@@ -280,8 +320,10 @@ impl Spec {
         );
         for i in &self.interface {
             out.push_str(&format!(
-                "    - {{ name: {}, protocol: {}, port: {} }}\n",
-                i.name, i.protocol, i.port
+                "    - {{ name: {}, protocols: [ {} ], port: {} }}\n",
+                i.name,
+                i.protocol.join(", "),
+                i.port
             ));
         }
         if self.interface.is_empty() {
@@ -577,12 +619,22 @@ impl Spec {
             image("postgres")?,
             self.store.storage_gib,
         ));
-        for (name, protocol, port, desc) in &cps {
+        for (name, protocols, port, desc) in &cps {
+            let ports: String = protocols
+                .iter()
+                .enumerate()
+                .map(|(n, protocol)| {
+                    format!(
+                        "              - name: {}\n                protocol: {protocol}\n                port: {port}\n                \
+                         portConfigurable: false\n",
+                        port_name(name, protocols, n)
+                    )
+                })
+                .collect();
             out.push_str(&format!(
                 "    {name}:\n      type: tosca.nodes.nfv.VirtualCp\n      description: {desc}\n      properties:\n        \
-                 layer_protocols: [ ipv4 ]\n        additionalServiceData:\n          - portData:\n              \
-                 - name: {name}\n                protocol: {protocol}\n                port: {port}\n                \
-                 portConfigurable: false\n      requirements:\n        - target: {nf}\n\n",
+                 layer_protocols: [ ipv4 ]\n        additionalServiceData:\n          - portData:\n{ports}      \
+                 requirements:\n        - target: {nf}\n\n",
                 desc = q(desc),
             ));
         }
@@ -659,7 +711,10 @@ impl Spec {
         for i in &self.interface {
             out.push_str(&format!(
                 "   - {}: {}/{} ({})\n",
-                i.name, i.port, i.protocol, i.description
+                i.name,
+                i.port,
+                i.protocol.join("+"),
+                i.description
             ));
         }
         for n in &self.network {
