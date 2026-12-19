@@ -86,7 +86,7 @@ SUPI2=imsi-001010000000002
   && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI2 --mnc 01) 2>/dev/null
 
 export RUST_LOG=${RUST_LOG:-info}
-strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
+strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@" 2>/dev/null; }
 start() { (cd "$C" && exec "$B/corus-$1" --config "$1.toml") > "$RUN/$1.log" 2>&1 & }
 wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && return; sleep 0.1; done; echo "no '$2' in $1.log"; }
 # The EM: create an NF's managed objects through its provisioning MnS.

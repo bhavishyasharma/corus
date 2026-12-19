@@ -185,16 +185,30 @@ jobs:
       - name: Errors in the logs
         if: failure()
         run: |
-          # run.sh's own complaints, then each log's last errors.
-          lines=$(grep -E "^(no '|FAIL|the EM could not|check failed)|Unable|ping: " lab/out/run.txt | tail -20 | cut -c1-200 \
-            | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')
-          [ -n "$lines" ] && echo "::error title=lab run.sh::$lines"
-          for f in lab/out/logs/*.log; do
-            lines=$(sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep -E " (ERROR|WARN) |\[error\]|FAIL|no '" | tail -5 \
-              | cut -c1-300 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')
-            [ -n "$lines" ] && echo "::error title=lab $(basename "$f")::$lines"
+          # At most 10 annotations a step: run.sh's complaints, the AMF's and
+          # SMF's timelines of the UEs, and the core NFs' first and last
+          # errors.
+          note() { lines=$(cut -c1-220 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g'); [ -n "$lines" ] && echo "::error title=$1::$lines"; true; }
+          clean() { sed -E 's/\x1b\[[0-9;]*m//g; s/^[0-9-]+T([0-9:]+)\.[0-9]+Z +/\1 /' "lab/out/logs/$1" 2>/dev/null; }
+          ends() { awk '{a[NR]=$0} END {for (i = 1; i <= NR; i++) if (i <= 4 || i > NR - 4) print a[i]}'; }
+          grep -E "^(no '|FAIL|the EM could not|check failed)|Unable|ping: |came back" lab/out/run.txt | tail -20 | note "lab run.sh"
+          clean amf.log | grep -E "regist|CM-IDLE|CM-CONNECTED|paging|releas|authenticat|reject|Service Request|context" \
+            | grep -v "provisioning\|NRF" > /tmp/amf-timeline || true
+          head -60 /tmp/amf-timeline | note "lab amf.log timeline 1"
+          sed -n '61,120p' /tmp/amf-timeline | note "lab amf.log timeline 2"
+          clean smf.log | grep -E "session (established|released|refused)|releas|refused|modification|downlink data|paging" \
+            | head -40 | note "lab smf.log timeline"
+          for nf in amf smf chf upf; do
+            clean $nf.log | grep -E "(ERROR|WARN) " | grep -v hickory | ends | note "lab $nf.log errors"
           done
-          true
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab-logs
+          path: |
+            lab/out/logs
+            lab/out/run.txt
 
   k8s:
     # The VNF packages on Kubernetes (deploy/test/k8s): every NF's image
