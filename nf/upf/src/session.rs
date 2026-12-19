@@ -672,9 +672,24 @@ struct Urr {
     ethernet_inactivity: Option<Duration>,
     /// Usage Report Trigger bits due.
     pending: u32,
+    /// What the URR has counted ([`Urr::count`]) and what it carries over
+    /// from PDRs or QoS flows no longer in the session.
+    seen: Usage,
+    carried: Usage,
 }
 
 impl Urr {
+    /// The URR's count, from `raw`, the session's counts of its PDRs'
+    /// QoS flows now. When a PDR leaves the session or the URR, or its QoS
+    /// flow goes (a PCC rule removed, a modification undone), `raw` falls;
+    /// the URR keeps what it had counted, so its next report is not the
+    /// counts' wrapped difference.
+    fn count(&mut self, raw: Usage) -> Usage {
+        let (count, carried) = monotone(raw, self.carried, self.seen);
+        (self.seen, self.carried) = (count, carried);
+        count
+    }
+
     /// Bring activity and the measured duration up to `now`, given the
     /// session's counts; whether there was traffic since the last check.
     fn update(&mut self, counted: Usage, now: Instant) -> bool {
@@ -2042,6 +2057,10 @@ impl Sessions {
         request: &Message,
         allocated: &mut Vec<u32>,
     ) -> Result<Modified, Reject> {
+        // The URRs' counts with the rules as they were; again at the end,
+        // with the rules changed, so what a PDR or QoS flow leaving a URR
+        // had counted stays counted (Urr::count).
+        self.observe_urrs(session);
         // A new CP F-SEID: the SMF moved the session (TS 29.244 §7.5.4.1).
         if let Some(f) = request.ie(t::F_SEID) {
             let f = FSeid::from_ie(f)?;
@@ -2197,7 +2216,7 @@ impl Sessions {
         let non_3gpp = self.non_3gpp_counts(session);
         for ie in request.all(t::CREATE_URR) {
             let (id, mut urr) = parse_urr(ie)?;
-            let counted = measured(session, &counts, &non_3gpp, id);
+            let counted = urr.count(measured(session, &counts, &non_3gpp, id));
             urr.reported = counted;
             urr.quota_base = counted;
             urr.last_counted = counted;
@@ -2205,8 +2224,9 @@ impl Sessions {
         }
         for ie in request.all(t::UPDATE_URR) {
             let id = rule_id(ie, t::URR_ID)?;
-            let counted = measured(session, &counts, &non_3gpp, id);
+            let raw = measured(session, &counts, &non_3gpp, id);
             let urr = session.urrs.get_mut(&id).ok_or(Reject::failed(RULE_URR, id))?;
+            let counted = urr.count(raw);
             update_urr(urr, ie, counted)?;
         }
         let removed: Vec<u32> = request
@@ -2306,6 +2326,7 @@ impl Sessions {
         let ue_chosen = self.choose_ue_addresses(session)?;
         check_headers(session, self.n3_v6.is_some())?;
         self.check_mars(session)?;
+        self.observe_urrs(session);
         Ok(Modified {
             chosen,
             updated,
@@ -2314,6 +2335,21 @@ impl Sessions {
             removed_reports,
             stopped,
         })
+    }
+
+    /// Brings each URR's count up to the session's counts under its rules
+    /// now.
+    fn observe_urrs(&self, session: &mut Session) {
+        let counts = self.counts(session);
+        let non_3gpp = self.non_3gpp_counts(session);
+        let raw: HashMap<u32, Usage> = session
+            .urrs
+            .keys()
+            .map(|id| (*id, measured(session, &counts, &non_3gpp, *id)))
+            .collect();
+        for (id, urr) in session.urrs.iter_mut() {
+            urr.count(raw[id]);
+        }
     }
 
     /// PFCP Session Deletion (TS 29.244 §7.5.6), with the final usage
@@ -2684,7 +2720,7 @@ impl Sessions {
         let mut macs_reported = false;
         for (id, urr) in session.urrs.iter_mut() {
             let Some(trigger) = due(*id, urr) else { continue };
-            let counted = counted[id];
+            let counted = urr.count(counted[id]);
             urr.update(counted, now);
             let mut report = vec![
                 ies::urr_id(*id),
@@ -2894,7 +2930,7 @@ impl Sessions {
                 .collect();
             let mut used_up = false;
             for (id, urr) in session.urrs.iter_mut() {
-                let counted = counted[id];
+                let counted = urr.count(counted[id]);
                 let active = urr.update(counted, now);
                 let asked = |trigger: u32| urr.triggers & trigger != 0;
                 let mut due = 0;
@@ -4480,6 +4516,29 @@ fn pdr_qfi(session: &Session, pdr: &Pdr) -> u8 {
 /// A URR in a MAR's Access Forwarding Action Information (ATSSS, ADR 0014)
 /// measures the traffic of the MAR's QoS flows over that access: from
 /// `non_3gpp`, the counts over non-3GPP access, and the rest of `counts`.
+/// A count that never goes down: `raw` plus what is `carried`, raised to
+/// what was `seen` where it fell short (the shortfall is carried from then
+/// on). The count, and what is carried.
+fn monotone(raw: Usage, carried: Usage, seen: Usage) -> (Usage, Usage) {
+    let up = |raw: u64, carried: &mut u64, seen: u64| {
+        let count = raw.wrapping_add(*carried);
+        if count < seen {
+            *carried += seen - count;
+            seen
+        } else {
+            count
+        }
+    };
+    let mut c = carried;
+    let count = Usage {
+        uplink_octets: up(raw.uplink_octets, &mut c.uplink_octets, seen.uplink_octets),
+        uplink_packets: up(raw.uplink_packets, &mut c.uplink_packets, seen.uplink_packets),
+        downlink_octets: up(raw.downlink_octets, &mut c.downlink_octets, seen.downlink_octets),
+        downlink_packets: up(raw.downlink_packets, &mut c.downlink_packets, seen.downlink_packets),
+    };
+    (count, c)
+}
+
 fn measured(session: &Session, counts: &HashMap<u8, Usage>, non_3gpp: &HashMap<u8, Usage>, id: u32) -> Usage {
     for mar in session.atsss.mars.values() {
         for access in [Access::ThreeGpp, Access::NonThreeGpp] {
@@ -4684,6 +4743,8 @@ fn parse_urr(ie: &Ie) -> Result<(u32, Urr), Reject> {
         linked: Vec::new(),
         ethernet_inactivity: None,
         pending: 0,
+        seen: Usage::default(),
+        carried: Usage::default(),
     };
     update_urr(&mut urr, ie, Usage::default()).map_err(|r| r.rule(RULE_URR, id))?;
     Ok((id, urr))
@@ -4850,6 +4911,35 @@ fn read_ohc(ohc: &Ie, id: u32) -> Result<(Option<OuterHeaderCreation>, Option<ie
             tracing::warn!(far = id, error = %e, "outer header creation not supported");
             Err(Reject::failed(RULE_FAR, id))
         }
+    }
+}
+
+#[cfg(test)]
+mod monotone_tests {
+    use super::*;
+
+    fn octets(up: u64, down: u64) -> Usage {
+        Usage {
+            uplink_octets: up,
+            downlink_octets: down,
+            ..Usage::default()
+        }
+    }
+
+    /// A QoS flow leaves a URR: its count holds, and grows again from
+    /// there with the flows left, never wrapping.
+    #[test]
+    fn a_urr_count_never_goes_down() {
+        let (count, carried) = monotone(octets(100, 300), Usage::default(), Usage::default());
+        assert_eq!((count, carried), (octets(100, 300), Usage::default()));
+        // The media flow (200 octets down) goes.
+        let (count, carried) = monotone(octets(100, 100), carried, count);
+        assert_eq!(count, octets(100, 300), "held, not wrapped");
+        assert_eq!(carried, octets(0, 200));
+        // More traffic on the flows left.
+        let (count, _) = monotone(octets(150, 160), carried, count);
+        assert_eq!(count, octets(150, 360));
+        assert_eq!(count.since(&octets(100, 300)), octets(50, 60), "the next report");
     }
 }
 

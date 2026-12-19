@@ -839,6 +839,85 @@ async fn urrs_measure_their_pdrs() {
     assert_eq!(got, vec![(1, 0, 1000), (2, 0, 300)]);
 }
 
+/// A QoS flow leaves a URR's PDRs (a PCC rule removed, a modification
+/// undone): the next report is the traffic since the last, not the
+/// counts' wrapped difference, which a CHF would take off a balance.
+#[tokio::test]
+async fn a_urr_survives_its_pdrs_leaving() {
+    let (memory, _, addr) = upf(N4Config::default()).await;
+    let mut smf = Peer::new(addr).await;
+    smf.associate(1).await;
+    let with_urr = |pdr: Ie| match pdr.value {
+        corus_pfcp::Value::Grouped(mut ies) => {
+            ies.push(ies::urr_id(1));
+            Ie::grouped(t::CREATE_PDR, ies)
+        }
+        _ => unreachable!(),
+    };
+    let media = Ie::grouped(
+        t::CREATE_PDR,
+        vec![
+            ies::pdr_id(4),
+            ies::precedence(5),
+            Ie::grouped(
+                t::PDI,
+                vec![
+                    ies::source_interface(interface::CORE),
+                    ies::sdf_filter("permit out 17 from any 4000 to assigned"),
+                    ies::UeIpAddress {
+                        ipv4: UE,
+                        destination: true,
+                    }
+                    .to_ie(),
+                ],
+            ),
+            ies::far_id(1),
+            ies::qer_id(4),
+        ],
+    );
+    let qfi4 = Ie::grouped(
+        t::CREATE_QER,
+        vec![ies::qer_id(4), Ie::new(t::GATE_STATUS, vec![0]), ies::qfi(4)],
+    );
+    let rules = vec![
+        with_urr(downlink_pdr(UE, None)),
+        forwarding_far(),
+        with_urr(media),
+        qfi4,
+        urr(1),
+    ];
+    let established = smf.establish_with(0x29, rules).await;
+    assert_eq!(cause_of(&established), cause::REQUEST_ACCEPTED);
+    let seid = upf_seid(&established);
+    let down = |octets| Usage {
+        downlink_octets: octets,
+        downlink_packets: 1,
+        ..Usage::default()
+    };
+    let query = Ie::new(t::PFCPSMREQ_FLAGS, vec![0x04]);
+    let downlink = |response: &corus_pfcp::Message| -> Vec<u64> {
+        reports(response)
+            .into_iter()
+            .map(|(_, _, v)| v.downlink_octets)
+            .collect()
+    };
+    memory.usage.lock().unwrap().insert(flow(&memory, 0), down(1000));
+    memory.usage.lock().unwrap().insert(flow(&memory, 4), down(300));
+    let response = smf.modify(seid, vec![query.clone()]).await;
+    assert_eq!(downlink(&response), vec![1300], "both flows");
+
+    // The media PDR goes, and its flow's counter with it; 100 more octets
+    // on the default flow.
+    let response = smf
+        .modify(seid, vec![Ie::grouped(t::REMOVE_PDR, vec![ies::pdr_id(4)])])
+        .await;
+    assert_eq!(cause_of(&response), cause::REQUEST_ACCEPTED);
+    memory.usage.lock().unwrap().remove(&flow(&memory, 4));
+    memory.usage.lock().unwrap().insert(flow(&memory, 0), down(1100));
+    let response = smf.modify(seid, vec![query]).await;
+    assert_eq!(downlink(&response), vec![100], "since the last report, not wrapped");
+}
+
 #[tokio::test]
 async fn data_networks_by_network_instance() {
     use corus_pfcp::ies::outer_header_removal as ohr;
