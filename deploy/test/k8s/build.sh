@@ -45,8 +45,11 @@ if [ ! -s "$OUT/pki/ca.pem" ]; then
 fi
 
 (cd "$ROOT" && cargo build -q --release -p xtask)
+# Cargo's build folder: ./target unless a Cargo config or CARGO_TARGET_DIR
+# moves it.
+TARGET=$(cd "$ROOT" && cargo metadata -q --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 for nf in "${NFS[@]}"; do
-  "$ROOT/target/release/xtask" package "$nf" --version "$VERSION" \
+  "$TARGET/release/xtask" package "$nf" --version "$VERSION" \
     --image "corus-$nf=$OUT/images/corus-$nf.tar" --image "postgres=$OUT/images/postgres.tar" \
     --key "$OUT/pki/signer.key" --cert "$OUT/pki/signer.pem" --out "$OUT/pkgs/corus-$nf-$VERSION.csar" >/dev/null
   echo "packaged corus-$nf-$VERSION.csar"

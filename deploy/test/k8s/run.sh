@@ -133,9 +133,12 @@ vm sudo modprobe sctp
 
 step "NFVO: onboard the packages; load their images"
 (cd "$ROOT" && cargo build -q --release -p xtask)
+# Cargo's build folder: ./target unless a Cargo config or CARGO_TARGET_DIR
+# moves it.
+TARGET=$(cd "$ROOT" && cargo metadata -q --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 for nf in $NFS; do
   csar=$(ls "$PKGS"/corus-"$nf"-*.csar)
-  "$ROOT/target/release/xtask" check-package "$csar" --trust "$TRUST" | sed 's#^.*/##'
+  "$TARGET/release/xtask" check-package "$csar" --trust "$TRUST" | sed 's#^.*/##'
   mkdir -p "$WORK/$nf" && unzip -q "$csar" -d "$WORK/$nf"
 done
 load() { # <archive> <name:tag> [repo@digest]: import an OCI archive into the node under these names
@@ -333,7 +336,7 @@ em() { # <nf> <curl args…>: the EM's request to the NF's MnS, through its port
 
 step "EM: configure every NF through its provisioning MnS"
 (cd "$ROOT" && cargo build -q -p corus-mns --bin corus-test-em)
-EM="$ROOT/target/debug/corus-test-em"
+EM="$TARGET/debug/corus-test-em"
 scp_url="https://$(fqdn scp)"
 upf_n4=$(has upf && svc_ip upf n4 || echo 192.0.2.1)
 for nf in $NFS; do
