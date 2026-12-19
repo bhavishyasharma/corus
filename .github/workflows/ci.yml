@@ -131,8 +131,9 @@ jobs:
       - name: SCTP and UERANSIM's build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" libsctp-dev lksctp-tools \
-            postgresql-client ethtool || true
+          sudo apt-get install -y -q libsctp-dev lksctp-tools postgresql-client ethtool cmake
+          # SCTP may be built in, or in the extra modules package.
+          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" || true
           sudo modprobe sctp
       - name: UERANSIM from the cache
         id: ueransim
