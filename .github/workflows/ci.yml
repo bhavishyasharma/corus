@@ -135,9 +135,11 @@ jobs:
           # SCTP may be built in, or in the extra modules package.
           sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" || true
           sudo modprobe sctp
+      # Restored and saved apart: a plain actions/cache saves only when the
+      # whole job passes, and a failing lab would rebuild UERANSIM each time.
       - name: UERANSIM from the cache
         id: ueransim
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/UERANSIM/build
           key: ueransim-${{ env.UERANSIM_TAG }}-${{ hashFiles('lab/ueransim/*.patch') }}
@@ -149,6 +151,12 @@ jobs:
           for p in lab/ueransim/*.patch; do git -C ~/ueransim-src apply "$PWD/$p"; done
           make -C ~/ueransim-src -j"$(nproc)"
           mkdir -p ~/UERANSIM && cp -r ~/ueransim-src/build ~/UERANSIM/
+      - name: UERANSIM into the cache
+        if: steps.ueransim.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/UERANSIM/build
+          key: ${{ steps.ueransim.outputs.cache-primary-key }}
       - name: UERANSIM's sample configurations
         run: |
           mkdir -p ~/UERANSIM/config
@@ -167,9 +175,9 @@ jobs:
       - name: Build the NFs
         run: |
           nfs="nrf udr udm ausf pcf nssf chf smsf eir bsf udsf scp capif nef amf smf upf hss icscf scscf pcscf"
-          cargo build --release $(for nf in $nfs; do echo "-p corus-$nf"; done) -p corus-mns --bins
+          cargo build --release $(for nf in $nfs; do echo "-p corus-$nf"; done) -p corus-mns -p corus-ims-test --bins
           mkdir -p lab/out/bin
-          for nf in $nfs test-em; do cp "target/release/corus-$nf" lab/out/bin/; done
+          for nf in $nfs test-em test-ims-ue; do cp "target/release/corus-$nf" lab/out/bin/; done
           cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
       - name: Lab
         shell: bash

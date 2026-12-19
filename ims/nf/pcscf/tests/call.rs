@@ -194,3 +194,45 @@ async fn a_call_to_a_ue_the_p_cscf_has_lost() {
     let heard = timeout(std::time::Duration::from_millis(200), bob.inbound.recv()).await;
     assert!(heard.is_err(), "bob hears nothing: {heard:?}");
 }
+
+/// The lab's UE (`corus-test-ims-ue`): one calls, the other answers, and
+/// each step is reported, until the caller hangs up.
+#[tokio::test]
+async fn the_lab_ues_call() {
+    use corus_ims_test::calls;
+    use std::sync::{Arc, Mutex};
+
+    let (net, mut alice, mut bob) = two_ues().await;
+    let wait = std::time::Duration::from_secs(5);
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = |who: &'static str| {
+        let heard = heard.clone();
+        move |line: &str| heard.lock().unwrap().push(format!("{who}: {line}"))
+    };
+    let (bob_say, alice_say) = (log("bob"), log("alice"));
+    let to = bob.subscriber.tel();
+    let answering = tokio::spawn(async move {
+        let r = calls::answer(&mut bob, wait, &bob_say).await;
+        (r, bob)
+    });
+    let pcscf = net.pcscf;
+    calls::call(&mut alice, &to, std::time::Duration::ZERO, pcscf, wait, &alice_say)
+        .await
+        .unwrap();
+    let (answered, _bob) = answering.await.unwrap();
+    answered.unwrap();
+
+    let heard = heard.lock().unwrap().clone();
+    for step in [
+        "bob: answered",
+        "alice: 180 Ringing",
+        "alice: call answered",
+        "alice: call established",
+        "bob: call established",
+        "alice: call ended",
+        "bob: call ended by the caller",
+    ] {
+        assert!(heard.iter().any(|h| h == step), "{step} in {heard:#?}");
+    }
+    assert_eq!(alice.register(0).await.status, 200, "and deregisters");
+}

@@ -15,7 +15,11 @@
 # The IMS runs beside the core: the HSS (its data in the UDR, over Ud), the
 # I-CSCF, S-CSCF and P-CSCF register with the NRF, the SMF finds the
 # P-CSCF there for the "ims" DNN, and the UE opens a second PDU session to
-# it, which it pings the data network host through.
+# it, which it pings the data network host through. A second UE comes up
+# with its own "ims" session; each registers with IMS AKA through the
+# P-CSCF (corus-test-ims-ue, from its session's address), the first calls
+# the second, the P-CSCF asks the PCF for the call's QoS over N5, and the
+# caller hangs up. The second UE then switches off.
 #
 # Each NF starts with only its bootstrap (lab/conf/<nf>.toml) and is then
 # configured as an operator's EM would: corus-test-em creates its managed
@@ -35,7 +39,7 @@ mkdir -p "$LOG"; rm -f "$LOG"/*.log
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
   pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|capif|nef|ausf|udm|udr|hss|icscf|scscf|pcscf) --config" 2>/dev/null; sleep 1
-  pkill -f "$RUN/af.py" 2>/dev/null
+  pkill -f "$RUN/af.py" 2>/dev/null; pkill -f corus-test-ims-ue 2>/dev/null
   pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
   cp "$RUN"/*.log "$RUN"/*.json "$LOG/" 2>/dev/null
   cp /tmp/corus-lab-cdrs.jsonl "$LOG/cdrs.jsonl" 2>/dev/null
@@ -74,6 +78,12 @@ PGPASSWORD=corus psql -qh 127.0.0.1 -U corus corus -c "DELETE FROM mns_nrm WHERE
   --dnn internet --dnn ims) 2>/dev/null
 # Its IMS subscription (ADR 0020): the IMPI and IMPUs from its IMSI and MSISDN.
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI --mnc 01) 2>/dev/null
+# The second UE, which the first calls over the IMS: the same keys.
+SUPI2=imsi-001010000000002
+(cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI2 \
+  --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+  --msisdn 15551230002 --dnn internet --dnn ims \
+  && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI2 --mnc 01) 2>/dev/null
 
 export RUST_LOG=${RUST_LOG:-info}
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
@@ -119,6 +129,36 @@ IMS_POOL=0; [ "$(echo "$IMS_ADDR" | cut -d. -f1-2)" = 10.45 ] && [ "$(echo "$IMS
 ip netns exec ran ping -I uesimtun1 -c 3 -W 2 10.201.0.2 > "$RUN/ping-ims.log" 2>&1
 PING_IMS=$?
 cat "$RUN/ping-ims.log"
+# The P-CSCF's Gm address, as the NRF gives it to the SMF.
+PCSCF_GM=0; curl -s "$NRF?target-nf-type=PCSCF&requester-nf-type=SMF" | grep -q '10.201.0.1' && PCSCF_GM=1
+
+# IMS registration and a call. The second UE's "ims" session is the other
+# address from the DNN's pool.
+sed "s/$SUPI/$SUPI2/" "$RUN/ue.yaml" > "$RUN/ue2.yaml"
+ip netns exec ran "$U/build/nr-ue" -c "$RUN/ue2.yaml" > "$RUN/ue2.log" 2>&1 &
+IMS_ADDR2=
+for _ in $(seq 150); do
+  IMS_ADDR2=$(ip netns exec ran ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 \
+    | grep '^10\.45\.' | awk -F. '$3 >= 128' | grep -vx "$IMS_ADDR" | head -1)
+  [ -n "$IMS_ADDR2" ] && break; sleep 0.1
+done
+echo "IMS: UEs at $IMS_ADDR and ${IMS_ADDR2:-nowhere}"
+ims_ue() { ip netns exec ran "$B/corus-test-ims-ue" --imsi "${1#imsi-}" --msisdn "$2" \
+  --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+  --local "$3" --pcscf 10.201.0.1:5060 "${@:4}"; }
+CALL=1; ANSWER=1
+if [ -n "$IMS_ADDR2" ]; then
+  ims_ue $SUPI2 15551230002 "$IMS_ADDR2" answer > "$RUN/ims-ue2.log" 2>&1 &
+  ANSWERING=$!
+  wait_for ims-ue2 "registered"
+  ims_ue $SUPI 15551230001 "$IMS_ADDR" call --to tel:+15551230002 > "$RUN/ims-ue1.log" 2>&1
+  CALL=$?
+  wait $ANSWERING; ANSWER=$?
+fi
+echo "IMS caller:"; sed 's/^/  /' "$RUN/ims-ue1.log" 2>/dev/null
+echo "IMS callee:"; sed 's/^/  /' "$RUN/ims-ue2.log" 2>/dev/null
+ip netns exec ran "$U/build/nr-cli" $SUPI2 -e "deregister switch-off" >> "$RUN/cli.log" 2>&1
+sleep 1; pkill -INT -f "nr-ue -c $RUN/ue2.yaml" 2>/dev/null; sleep 1
 
 # An AF, through the NEF (T8 MonitoringEvent): it asks for the UE's location
 # once (TA 1, cell 0x10 of gNB 1), and subscribes to the UE's reachability,
@@ -322,9 +362,16 @@ strip "$RUN/ue.log" | grep -q "De-registration is successful"
 strip "$RUN/udr.log" | grep -q "UDR serving Ud"
 ims_registered
 [ "$IMS_POOL" = 1 ]
+[ $PCSCF_GM = 1 ]
+[ $CALL -eq 0 ]
+[ $ANSWER -eq 0 ]
+grep -q "call ended by the caller" "$RUN/ims-ue2.log"
+[ "$(strip "$RUN/pcscf.log" | grep -c "UE registered")" -ge 2 ]
+strip "$RUN/pcscf.log" | grep -q "media authorised"
+strip "$RUN/pcf.log" | grep -q "application session authorised"
 CHECKS
 if [ $FAILED = 0 ]; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF, with a CAPIF access token, located it through the NEF in both TAs, was told when it became reachable and when it deregistered, and had QoS for its flow until the session ended (logs in $LOG)"
+  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF, with a CAPIF access token, located it through the NEF in both TAs, was told when it became reachable and when it deregistered, and had QoS for its flow until the session ended; over their \"ims\" sessions two UEs registered with the IMS through the P-CSCF, and one called the other with the call's QoS from the PCF (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

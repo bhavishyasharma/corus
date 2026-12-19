@@ -10,6 +10,10 @@
 #              0010), 10.205.0.2, fd00:205::2 and MAC 02:00:00:00:05:02 on lan0 <-> veth-lan,
 #              a layer-2 interface of the UPF (no address, promiscuous)
 # UE addresses (10.45.0.0/16, fd00:45::/48) route back through the UPF.
+# The lab's P-CSCF listens on veth-dn's 10.201.0.1, which UEs' "ims"
+# sessions reach through the UPF; its packets to them (10.45.128.0/17)
+# go through dn, which sends them back into the UPF's N6 side, as the
+# data network host's own packets go.
 set -euo pipefail
 case "${1:-up}" in
 up)
@@ -23,6 +27,9 @@ up)
   ip addr add 10.201.0.1/24 dev veth-dn && ip link set veth-dn up
   ip -n dn addr add 10.201.0.2/24 dev dn0 && ip -n dn link set dn0 up && ip -n dn link set lo up
   ip -n dn route add 10.45.0.0/16 via 10.201.0.1
+  ip route add 10.45.128.0/17 via 10.201.0.2
+  ip netns exec dn sysctl -q -w net.ipv4.ip_forward=1 net.ipv4.conf.all.send_redirects=0 \
+    net.ipv4.conf.dn0.send_redirects=0
   # IPv6 on N6 (IPv4v6 sessions, ADR 0007); no duplicate address detection,
   # so the addresses work at once.
   ip addr add fd00:201::1/64 dev veth-dn nodad

@@ -68,16 +68,25 @@ After the move to "silver": the UDR notifies the PCF, which sends the AMF a new 
 Session-AMBR (the UPF gets it; UERANSIM's gNB and UE ignore the PDU
 session modification). The IMS runs beside the core: the HSS, whose subscriber data is in the UDR
 over Ud (TS 29.335; `[deployment.ud]` in `lab/conf/udr.toml` and
-`lab/conf/hss.toml`), and the I-CSCF, S-CSCF and P-CSCF, all on 127.0.0.1.
+`lab/conf/hss.toml`), and the I-CSCF and S-CSCF, on 127.0.0.1. The
+P-CSCF's SIP is on 10.201.0.1, veth-dn's address: UEs' "ims" sessions
+reach it through the UPF, and its packets to them (10.45.128.0/17) go
+through `dn`, which forwards them back into the UPF's N6 side
+(`lab/netns.sh`).
 `run.sh` gives the subscriber an IMS subscription (`corus-udr subscriber
 ims`) and the DNN `ims`, for which the UE opens a second PDU session
 (`uesimtun1`, from the DNN's pool 10.45.128.0/17; `internet` has
 10.45.0.0/17) and pings the data network host through it. The SMF finds the
 DNN's P-CSCFs at the NRF (`p-cscf-discovery`), and `run.sh` checks that the
 NRF lets the I-CSCF and S-CSCF discover the HSS, and the SMF the P-CSCF.
-UERANSIM has no SIP stack and does not ask for P-CSCF addresses, so IMS
-registration and calls are tested in process only (`ims/crates/ims-test`,
-`nf/amf/tests/pdu_session.rs`).
+UERANSIM has no SIP stack, so `corus-test-ims-ue` (`ims/crates/ims-test`)
+is the UEs' SIP client: a second UE comes up with its own "ims" session,
+each registers with IMS AKA through the P-CSCF from its session's
+address, the first calls the second, the P-CSCF asks the PCF for the
+call's QoS over N5, and the caller hangs up (`ims-ue1.log`,
+`ims-ue2.log`). The second UE then switches off. UERANSIM does not ask for
+P-CSCF addresses, so the client is given 10.201.0.1; `run.sh` checks the
+NRF gives the SMF that address.
 UERANSIM does not ask for SMS, so SMS over NAS is tested in process only
 (`nf/amf/tests/sms.rs`). UERANSIM has no handover, so Xn and N2 handover are tested in process only
 (`nf/amf/tests/handover.rs`). The UPF holds the downlink packets for the idle UE, so

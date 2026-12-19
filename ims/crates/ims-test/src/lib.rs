@@ -4,8 +4,11 @@
 //!   memory store, with subscribers provisioned for IMS.
 //! - [`Ue`]: a SIP UE with an ISIM: it registers with IMS AKA (RFC 3310,
 //!   TS 33.203), answering challenges, and resynchronises when asked.
+//! - [`calls`]: a call between two of them.
 
-use std::net::SocketAddr;
+pub mod calls;
+
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use corus_crypto::aka::{sqn_bytes, sqn_from_bytes};
@@ -196,11 +199,17 @@ pub struct Isim {
 }
 
 impl Isim {
+    /// The test subscribers' ISIM ([`K`], [`OPC`]).
     pub fn new() -> Isim {
         let k: [u8; 16] = hex::decode(K).expect("K").try_into().expect("K");
         let opc: [u8; 16] = hex::decode(OPC).expect("OPc").try_into().expect("OPc");
+        Isim::with_keys(&k, &opc)
+    }
+
+    /// An ISIM with these keys.
+    pub fn with_keys(k: &[u8; 16], opc: &[u8; 16]) -> Isim {
         Isim {
-            milenage: Milenage::new(&k, &opc),
+            milenage: Milenage::new(k, opc),
             sqn: 0,
         }
     }
@@ -364,10 +373,27 @@ impl Ue {
         ue
     }
 
+    /// A UE at `local` (any port), such as its IMS PDU session's address,
+    /// with SIP's T1 at `t1` (RFC 3261 §17: 500 ms in a real network).
+    pub async fn at(subscriber: Subscriber, local: IpAddr, first_hop: SocketAddr, t1: Duration) -> Ue {
+        Ue::bind_at(subscriber, SocketAddr::new(local, 0), first_hop, Vec::new(), t1).await
+    }
+
     async fn bind(subscriber: Subscriber, first_hop: SocketAddr, extra: Vec<ExtraUdp>) -> Ue {
-        let mut config = Config::new("127.0.0.1:0".parse().expect("address"));
+        let any = "127.0.0.1:0".parse().expect("address");
+        Ue::bind_at(subscriber, any, first_hop, extra, Duration::from_millis(50)).await
+    }
+
+    async fn bind_at(
+        subscriber: Subscriber,
+        local: SocketAddr,
+        first_hop: SocketAddr,
+        extra: Vec<ExtraUdp>,
+        t1: Duration,
+    ) -> Ue {
+        let mut config = Config::new(local);
         config.timers = Timers {
-            t1: Duration::from_millis(50),
+            t1,
             ..Timers::default()
         };
         config.extra_udp = extra;

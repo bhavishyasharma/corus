@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+clap.workspace = true
 corus-crypto.workspace = true
 corus-hss.workspace = true
 corus-sip.workspace = true

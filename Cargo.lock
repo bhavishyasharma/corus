@@ -874,6 +874,7 @@ dependencies = [
 name = "corus-ims-test"
 version = "0.0.0"
 dependencies = [
+ "clap",
  "corus-crypto",
  "corus-hss",
  "corus-sip",

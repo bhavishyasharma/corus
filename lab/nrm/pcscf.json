@@ -25,7 +25,7 @@
             "vsData": {
               "name": "sip:pcscf.ims.mnc001.mcc001.3gppnetwork.org:5060",
               "sip": {
-                "bind": "127.0.0.1:5060",
+                "bind": "10.201.0.1:5060",
                 "trusted": [
                   "127.0.0.1"
                 ],
@@ -37,7 +37,7 @@
                     "127.0.0.1"
                   ],
                   "pcscf.ims.mnc001.mcc001.3gppnetwork.org": [
-                    "127.0.0.1"
+                    "10.201.0.1"
                   ]
                 }
               },
@@ -50,6 +50,9 @@
                 "accessType": [
                   "3GPP_ACCESS"
                 ]
+              },
+              "n5": {
+                "bind": "127.0.0.1:7796"
               }
             }
           }
