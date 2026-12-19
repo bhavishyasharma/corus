@@ -5,7 +5,8 @@
 //! `CORUS_TEST_XFRM=1`, as root in a network namespace of its own (CI:
 //! `unshare --net`), the P-CSCF puts them in Linux XFRM, the UE's side of
 //! the policies goes in too, and the test checks that ESP carried the
-//! traffic.
+//! traffic. Linux leaves loopback out of XFRM (`disable_xfrm` and
+//! `disable_policy` are set on `lo`), so the test clears both first.
 
 mod common;
 
@@ -25,7 +26,18 @@ const OFFERS: &[(&str, &str)] = &[
 ];
 
 fn xfrm() -> bool {
-    std::env::var("CORUS_TEST_XFRM").is_ok_and(|v| v == "1")
+    static LOOPBACK: std::sync::Once = std::sync::Once::new();
+    let on = std::env::var("CORUS_TEST_XFRM").is_ok_and(|v| v == "1");
+    if on {
+        // Everything here is on 127.0.0.1: let XFRM see loopback.
+        LOOPBACK.call_once(|| {
+            for knob in ["disable_xfrm", "disable_policy"] {
+                std::fs::write(format!("/proc/sys/net/ipv4/conf/lo/{knob}"), "0")
+                    .unwrap_or_else(|e| panic!("lo {knob}: {e} (run as root in a network namespace of its own)"));
+            }
+        });
+    }
+    on
 }
 
 fn ipsec_config() -> IpsecConfig {

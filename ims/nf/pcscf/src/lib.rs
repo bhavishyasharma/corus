@@ -339,15 +339,29 @@ impl Pcscf {
             }
             None => {
                 // The UE's registrations of this contact, whichever
-                // agreement they came over.
-                let mut gone = self.forget(flow).is_some();
+                // agreement they came over. The SAs this 200 goes back
+                // over stay a while.
+                let now = Instant::now();
+                let linger = |ue: UeRegistration| {
+                    if let (Some(security), Some(a)) = (&self.security, &ue.security) {
+                        security.release_later(a, now);
+                    }
+                };
+                let mut gone = false;
+                if let Some(ue) = self.unregister(flow) {
+                    linger(ue);
+                    gone = true;
+                }
                 for stale in impi.as_deref().map(|i| self.registry.by_impi(i)).unwrap_or_default() {
-                    if contact.is_some_and(|c| *c == stale.contact) {
-                        gone |= self.forget(stale.flow).is_some();
+                    if contact.is_some_and(|c| *c == stale.contact)
+                        && let Some(ue) = self.unregister(stale.flow)
+                    {
+                        linger(ue);
+                        gone = true;
                     }
                 }
                 if let (Some(security), Some(a)) = (&self.security, &promoted) {
-                    security.release(a);
+                    security.release_later(a, now);
                 }
                 if gone {
                     tracing::info!(%flow, %impu, "UE deregistered");
@@ -358,14 +372,20 @@ impl Pcscf {
 
     /// Drops a UE's registration, and its security associations.
     pub(crate) fn forget(&self, flow: SocketAddr) -> Option<UeRegistration> {
-        if let Some(n5) = &self.n5 {
-            n5.forget(flow);
-        }
-        let ue = self.registry.remove(flow)?;
+        let ue = self.unregister(flow)?;
         if let (Some(security), Some(a)) = (&self.security, &ue.security) {
             security.release(a);
         }
         Some(ue)
+    }
+
+    /// Drops a UE's registration, leaving its security associations to
+    /// the caller.
+    fn unregister(&self, flow: SocketAddr) -> Option<UeRegistration> {
+        if let Some(n5) = &self.n5 {
+            n5.forget(flow);
+        }
+        self.registry.remove(flow)
     }
 
     /// The port of the protected server port, if IPsec is configured.
@@ -675,6 +695,7 @@ impl Pcscf {
                     .by_flow(peer.addr)
                     .and_then(|ue| ue.security)
                     .or_else(|| security.pending_for(peer.addr))
+                    .or_else(|| security.lingering_for(peer.addr))
                     .map(|a| a.to_ue())
             }));
         }

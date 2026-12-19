@@ -131,7 +131,14 @@ pub struct Security {
     spis: Mutex<HashSet<u32>>,
     /// The UE client ports of agreements in use (`(ip, port_uc)`).
     in_use: Mutex<HashSet<SocketAddr>>,
+    /// Agreements ended by a deregistration whose SAs stay a while
+    /// ([`Security::release_later`]), until when.
+    lingering: Mutex<Vec<(Arc<Agreement>, Instant)>>,
 }
+
+/// How long a deregistered UE's SAs stay: 64*T1, as long as the UE may
+/// retransmit its REGISTER (RFC 3261 §17.2.2, Timer J).
+pub const LINGER: Duration = Duration::from_secs(32);
 
 impl Security {
     pub fn new(
@@ -151,6 +158,7 @@ impl Security {
             pending: Mutex::default(),
             spis: Mutex::default(),
             in_use: Mutex::default(),
+            lingering: Mutex::default(),
         }
     }
 
@@ -205,6 +213,17 @@ impl Security {
         };
         // §7.3.1.4: a new challenge ends the registration in progress.
         self.abandon(impi);
+        // A deregistered agreement's SAs may hold the ports the new one
+        // takes.
+        let lingering: Vec<Arc<Agreement>> = {
+            let mut l = self.lingering.lock().expect("lingering");
+            let (mine, others) = l.drain(..).partition(|(a, _)| a.impi == impi);
+            *l = others;
+            mine.into_iter().map(|(a, _)| a).collect()
+        };
+        for a in lingering {
+            self.release(&a);
+        }
         let port_pc = self
             .ports_pc
             .iter()
@@ -331,6 +350,19 @@ impl Security {
             .map(|(a, _)| a.clone())
     }
 
+    /// The deregistered agreement of a flow whose SAs are still there,
+    /// if any (for the 200 to the deregistration, and its
+    /// retransmissions).
+    pub fn lingering_for(&self, flow: SocketAddr) -> Option<Arc<Agreement>> {
+        self.lingering
+            .lock()
+            .expect("lingering")
+            .iter()
+            .rev()
+            .find(|(a, _)| a.ue_client() == flow)
+            .map(|(a, _)| a.clone())
+    }
+
     /// Ends the agreement in progress for `impi`, if any.
     pub fn abandon(&self, impi: &str) {
         let gone = self.pending.lock().expect("pending").remove(impi);
@@ -356,8 +388,30 @@ impl Security {
         tracing::debug!(impi = agreement.impi, "security associations released");
     }
 
-    /// Releases the agreements in progress past their time.
+    /// Ends an agreement now, but leaves its SAs for [`LINGER`]: the 200
+    /// to the UE's deregistration goes back over them (TS 33.203 §7.4: a
+    /// response goes over the SA its request came on), and so do the
+    /// answers to its retransmissions.
+    pub fn release_later(&self, agreement: &Arc<Agreement>, now: Instant) {
+        self.in_use.lock().expect("in use").remove(&agreement.ue_client());
+        self.lingering
+            .lock()
+            .expect("lingering")
+            .push((agreement.clone(), now + LINGER));
+    }
+
+    /// Releases the agreements in progress past their time, and the SAs
+    /// of deregistered ones past [`LINGER`].
     pub fn expire(&self, now: Instant) {
+        let done: Vec<Arc<Agreement>> = {
+            let mut l = self.lingering.lock().expect("lingering");
+            let (done, left) = l.drain(..).partition(|(_, until)| *until <= now);
+            *l = left;
+            done.into_iter().map(|(a, _)| a).collect()
+        };
+        for agreement in done {
+            self.release(&agreement);
+        }
         let gone: Vec<Arc<Agreement>> = {
             let mut pending = self.pending.lock().expect("pending");
             let impis: Vec<String> = pending
@@ -491,5 +545,41 @@ mod tests {
 
         s.expire(Instant::now() + Duration::from_secs(61));
         assert!(s.pending_for(SocketAddr::new(ue, 31000)).is_none());
+    }
+
+    /// A deregistered UE's SAs stay for the 200 and retransmissions, until
+    /// LINGER or a new challenge for it.
+    #[test]
+    fn deregistered_sas_linger() {
+        let kernel = Arc::new(NoKernel::default());
+        let s = security(kernel.clone());
+        let ue: IpAddr = UE.parse().unwrap();
+        let local = "198.51.100.1".parse().unwrap();
+        let flow = SocketAddr::new(ue, 31000);
+        let agree = |s: &Security| {
+            s.offer("carol", ue, &sm1()).unwrap();
+            s.challenge("carol", &[1; 16], &[2; 16], None, local).unwrap();
+            s.promote("carol", flow).unwrap()
+        };
+        let deleted = || kernel.log().iter().filter(|e| e.starts_with("delete-state")).count();
+
+        let now = Instant::now();
+        s.release_later(&agree(&s), now);
+        assert_eq!(s.in_use(), 0, "no longer in use");
+        assert!(s.lingering_for(flow).is_some(), "the 200 still goes over it");
+        assert_eq!(deleted(), 0, "but its SAs stay");
+        s.expire(now + LINGER - Duration::from_secs(1));
+        assert_eq!(deleted(), 0);
+        s.expire(now + LINGER);
+        assert_eq!(deleted(), 4);
+        assert!(s.lingering_for(flow).is_none());
+
+        // Registering again at once: the new challenge clears them.
+        s.release_later(&agree(&s), now);
+        s.offer("carol", ue, &sm1()).unwrap();
+        s.challenge("carol", &[1; 16], &[2; 16], None, local).unwrap();
+        assert_eq!(deleted(), 8);
+        s.expire(now + LINGER);
+        assert_eq!(deleted(), 8, "released once");
     }
 }
