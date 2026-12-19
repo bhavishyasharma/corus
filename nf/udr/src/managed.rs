@@ -70,14 +70,12 @@ mod tests {
     #[test]
     fn lab_seed() {
         let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/udr.json")).unwrap();
-        let deployment: toml::Table = toml::from_str(
-            r#"[store]
-kind = "postgres"
-url = "postgres://corus:corus@127.0.0.1/corus""#,
-        )
-        .unwrap();
-        let config = corus_mns::host::derive_seed(Udr, &me, &deployment).unwrap();
-        println!("{config:?}");
+        // The lab's bootstrap's [deployment] (lab/conf/udr.toml).
+        let bootstrap: toml::Table = toml::from_str(include_str!("../../../lab/conf/udr.toml")).unwrap();
+        let deployment = bootstrap["deployment"].as_table().unwrap();
+        let config = corus_mns::host::derive_seed(Udr, &me, deployment).unwrap();
+        let ud = config.ud.expect("Ud for the lab's HSS");
+        assert_eq!(ud.front_ends[0].name, "cn=hss-1");
     }
 
     /// The benchmark's seed (lab/bench/corus/nrm/udr.json) runs this NF.

@@ -12,6 +12,10 @@
 # Meanwhile an AF, admitted through CAPIF, asks the NEF where the UE is, before and after the move,
 # is told each time the UE becomes reachable and when it deregisters, and
 # gets QoS for its flow to the UE until the session ends.
+# The IMS runs beside the core: the HSS (its data in the UDR, over Ud), the
+# I-CSCF, S-CSCF and P-CSCF register with the NRF, the SMF finds the
+# P-CSCF there for the "ims" DNN, and the UE opens a second PDU session to
+# it, which it pings the data network host through.
 #
 # Each NF starts with only its bootstrap (lab/conf/<nf>.toml) and is then
 # configured as an operator's EM would: corus-test-em creates its managed
@@ -28,7 +32,7 @@ mkdir -p "$LOG"; rm -f "$LOG"/*.log
 
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
-  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|capif|nef|ausf|udm|udr) --config" 2>/dev/null; sleep 1
+  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|capif|nef|ausf|udm|udr|hss|icscf|scscf|pcscf) --config" 2>/dev/null; sleep 1
   pkill -f "$RUN/af.py" 2>/dev/null
   pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
   cp "$RUN"/*.log "$RUN"/*.json "$LOG/" 2>/dev/null
@@ -48,7 +52,10 @@ sed -e "s/nci: '0x000000010'/nci: '0x000000020'/; s/tac: 1/tac: 2/; s/linkIp: 12
   "$RUN/gnb.yaml" > "$RUN/gnb2.yaml"
 sed -e "s/imsi-999700000000001/$SUPI/; s/mcc: '999'/mcc: '001'/; s/mnc: '70'/mnc: '01'/" \
     -e "s/^  - 127.0.0.1$/  - 127.0.0.1\n  - 127.0.0.2/" \
-  "$U/config/open5gs-ue.yaml" > "$RUN/ue.yaml"
+  "$U/config/open5gs-ue.yaml" \
+  | awk -v ims="  - type: 'IPv4'\n    apn: 'ims'\n    slice:\n      sst: 1" \
+        '/^sessions:/ { s = 1; print; next } s && /^[^ -]/ { print ims; s = 0 } { print } END { if (s) print ims }' \
+  > "$RUN/ue.yaml"
 
 # The NRF's PLMN-level FQDN (TS 23.003 §28.3.2.3), which the NFs construct
 # from their PLMN; the lab NRF serves on 127.0.0.1:80.
@@ -57,10 +64,14 @@ grep -q " $NRF_FQDN\$" /etc/hosts || echo "127.0.0.1 $NRF_FQDN" >> /etc/hosts
 # Each run starts from fresh managed objects: forget the stored ones.
 PGPASSWORD=corus psql -qh 127.0.0.1 -U corus corus -c "DELETE FROM mns_nrm WHERE key LIKE 'lab-%'" 2>/dev/null
 
-# The UE's credentials: UERANSIM's sample key and OPc.
+# The UE's credentials: UERANSIM's sample key and OPc. Its DNNs: "internet"
+# (the default) and "ims", for which the UE (ue.yaml) opens a second session.
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI \
   --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
-  --session-ambr "${LAB_SESSION_AMBR:-1 Gbps}" --subscriber-category gold --msisdn 15551230001) 2>/dev/null
+  --session-ambr "${LAB_SESSION_AMBR:-1 Gbps}" --subscriber-category gold --msisdn 15551230001 \
+  --dnn internet --dnn ims) 2>/dev/null
+# Its IMS subscription (ADR 0020): the IMPI and IMPUs from its IMSI and MSISDN.
+(cd "$C" && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI --mnc 01) 2>/dev/null
 
 export RUST_LOG=${RUST_LOG:-info}
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
@@ -70,10 +81,10 @@ wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && r
 mns() { sed -nE 's/^bind = "(.*)"$/\1/p' "$C/$1.toml" | head -1; }
 em() { "$B/corus-test-em" "http://$(mns "$1")/ProvMnS/v19" "$LAB/nrm/$1.json" >> "$RUN/em.log" 2>&1 || echo "the EM could not configure $1"; }
 rm -f /tmp/corus-lab-cdrs.jsonl
-for nf in upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir capif nef smf amf; do start $nf; done
-for nf in upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef smf amf; do wait_for $nf "provisioning MnS ready"; done
+for nf in upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir capif nef hss icscf scscf pcscf smf amf; do start $nf; done
+for nf in upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef hss icscf scscf pcscf smf amf; do wait_for $nf "provisioning MnS ready"; done
 em upf; wait_for upf "UPF serving N4"
-for nf in nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef smf; do em $nf; sleep 0.4; done
+for nf in nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef hss icscf scscf pcscf smf; do em $nf; sleep 0.4; done
 wait_for smf "PFCP association set up"
 em amf; wait_for amf "AMF serving N2"; sleep 1
 ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
@@ -85,6 +96,27 @@ ip netns exec ran ip -4 addr show uesimtun0 2>/dev/null | grep inet
 ip netns exec ran ping -I uesimtun0 -c 3 -W 2 10.201.0.2 > "$RUN/ping.log" 2>&1
 PING=$?
 cat "$RUN/ping.log"
+
+# The IMS: each IMS NF is discoverable at the NRF by those that use it, and
+# the UE's "ims" session (uesimtun1, its address from the DNN's pool)
+# reaches the data network host.
+NRF=http://127.0.0.1:80/nnrf-disc/v1/nf-instances
+found() { curl -s "$NRF?target-nf-type=$1&requester-nf-type=$2" | grep -q "\"nfType\":\"$1\""; }
+IMS_FOUND=0
+for _ in $(seq 50); do
+  found HSS ICSCF && found HSS SCSCF && found PCSCF SMF && IMS_FOUND=1 && break
+  sleep 0.2
+done
+echo "IMS: NFs discoverable at the NRF: $IMS_FOUND"
+ims_registered() { for nf in hss icscf scscf pcscf; do strip "$RUN/$nf.log" | grep -q "registered with the NRF" || return 1; done; }
+for _ in $(seq 100); do ip netns exec ran ip -4 addr show uesimtun1 2>/dev/null | grep -q inet && break; sleep 0.1; done
+ip netns exec ran ip -4 addr show uesimtun1 2>/dev/null | grep inet
+IMS_ADDR=$(ip netns exec ran ip -4 -o addr show uesimtun1 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
+# The "ims" DNN's pool is 10.45.128.0/17 (lab/nrm/smf.json).
+IMS_POOL=0; [ "$(echo "$IMS_ADDR" | cut -d. -f1-2)" = 10.45 ] && [ "$(echo "$IMS_ADDR" | cut -d. -f3)" -ge 128 ] && IMS_POOL=1
+ip netns exec ran ping -I uesimtun1 -c 3 -W 2 10.201.0.2 > "$RUN/ping-ims.log" 2>&1
+PING_IMS=$?
+cat "$RUN/ping-ims.log"
 
 # An AF, through the NEF (T8 MonitoringEvent): it asks for the UE's location
 # once (TA 1, cell 0x10 of gNB 1), and subscribes to the UE's reachability,
@@ -226,7 +258,7 @@ echo "AF: location $MOVED $(cat "$RUN/location2.json")"
 ip netns exec ran "$U/build/nr-cli" $SUPI -e "deregister normal" >> "$RUN/cli.log" 2>&1
 sleep 2
 
-if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_UPDATED -eq 0 ] && [ $PING_MOVED -eq 0 ] \
+if [ $PING -eq 0 ] && [ $PING_IMS -eq 0 ] && [ $IMS_FOUND = 1 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_UPDATED -eq 0 ] && [ $PING_MOVED -eq 0 ] \
    && strip "$RUN/amf.log" | grep -q "registration_type=2" \
    && strip "$RUN/amf.log" | grep -q "AM policy from the PCF" && strip "$RUN/smf.log" | grep -q "SM policy from the PCF" \
    && strip "$RUN/pcf.log" | grep "AM policy association created" | grep -q 'categories=\["gold"\]' \
@@ -255,7 +287,10 @@ if [ $PING -eq 0 ] && [ $PING_IDLE -eq 0 ] && [ $PING_PAGED -eq 0 ] && [ $PING_U
    && [ "$(strip "$RUN/nssf.log" | grep -c "slices selected for a registration")" -ge 3 ] \
    && strip "$RUN/amf.log" | grep -q "registration updated" && [ "$(pages)" -ge 1 ] \
    && [ "$(strip "$RUN/amf.log" | grep -c "CM-CONNECTED")" -ge 2 ] \
-   && strip "$RUN/ue.log" | grep -q "De-registration is successful"; then
+   && strip "$RUN/ue.log" | grep -q "De-registration is successful" \
+   && strip "$RUN/udr.log" | grep -q "UDR serving Ud" \
+   && ims_registered \
+   && [ "$IMS_POOL" = 1 ]; then
   echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF, with a CAPIF access token, located it through the NEF in both TAs, was told when it became reachable and when it deregistered, and had QoS for its flow until the session ended (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1

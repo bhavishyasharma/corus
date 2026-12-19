@@ -21,7 +21,7 @@ pinned nightly and `bpf-linker`), made the first time it runs.
 `run.sh` sets up two network namespaces (`lab/netns.sh`): `ran`, with the
 gNB and the UE at 10.200.0.2, and `dn`, a data network host at 10.201.0.2.
 The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, CHF, SMSF, 5G-EIR, BSF, UDSF, SCP, CAPIF core function, NEF, SMF,
-AMF (N2 on 10.200.0.1) and the UPF (N3 on veth-ran, N6 on veth-dn, with its
+AMF (N2 on 10.200.0.1), the IMS's HSS, I-CSCF, S-CSCF and P-CSCF, and the UPF (N3 on veth-ran, N6 on veth-dn, with its
 XDP programs). Each NF starts with only its bootstrap (`lab/conf/<nf>.toml`:
 where its provisioning MnS listens and where it keeps its managed objects)
 and is then configured as an operator's EM would do it: `corus-test-em`
@@ -66,7 +66,19 @@ through the AMF; UERANSIM logs it as an unhandled payload and carries on.
 After the move to "silver": the UDR notifies the PCF, which sends the AMF a new RFSP index
 (the gNB gets a UE CONTEXT MODIFICATION) and the SMF a lower downlink
 Session-AMBR (the UPF gets it; UERANSIM's gNB and UE ignore the PDU
-session modification). UERANSIM does not ask for SMS, so SMS over NAS is tested in process only
+session modification). The IMS runs beside the core: the HSS, whose subscriber data is in the UDR
+over Ud (TS 29.335; `[deployment.ud]` in `lab/conf/udr.toml` and
+`lab/conf/hss.toml`), and the I-CSCF, S-CSCF and P-CSCF, all on 127.0.0.1.
+`run.sh` gives the subscriber an IMS subscription (`corus-udr subscriber
+ims`) and the DNN `ims`, for which the UE opens a second PDU session
+(`uesimtun1`, from the DNN's pool 10.45.128.0/17; `internet` has
+10.45.0.0/17) and pings the data network host through it. The SMF finds the
+DNN's P-CSCFs at the NRF (`p-cscf-discovery`), and `run.sh` checks that the
+NRF lets the I-CSCF and S-CSCF discover the HSS, and the SMF the P-CSCF.
+UERANSIM has no SIP stack and does not ask for P-CSCF addresses, so IMS
+registration and calls are tested in process only (`ims/crates/ims-test`,
+`nf/amf/tests/pdu_session.rs`).
+UERANSIM does not ask for SMS, so SMS over NAS is tested in process only
 (`nf/amf/tests/sms.rs`). UERANSIM has no handover, so Xn and N2 handover are tested in process only
 (`nf/amf/tests/handover.rs`). The UPF holds the downlink packets for the idle UE, so
 the paged ping loses none; the first uplink ping after idle is lost in

@@ -28,6 +28,9 @@
                 "dnnSmfInfoList": [
                   {
                     "dnn": "internet"
+                  },
+                  {
+                    "dnn": "ims"
                   }
                 ]
               }
@@ -72,10 +75,16 @@
               "scp": "http://127.0.0.1:7790",
               "dnns": {
                 "internet": {
-                  "pool": "10.45.0.0/16",
+                  "pool": "10.45.0.0/17",
                   "dns": [
                     "8.8.8.8"
                   ],
+                  "ambr-uplink-kbps": 1000000,
+                  "ambr-downlink-kbps": 1000000
+                },
+                "ims": {
+                  "pool": "10.45.128.0/17",
+                  "p-cscf-discovery": true,
                   "ambr-uplink-kbps": 1000000,
                   "ambr-downlink-kbps": 1000000
                 }

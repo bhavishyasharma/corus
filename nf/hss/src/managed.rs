@@ -105,11 +105,19 @@ mod tests {
     #[test]
     fn lab_seed() {
         let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/hss.json")).unwrap();
-        let deployment: toml::Table = toml::from_str("[ud]\npassword = \"secret\"").unwrap();
-        let config = corus_mns::host::derive_seed(Hss, &me, &deployment).unwrap();
+        // The lab's bootstrap's [deployment] (lab/conf/hss.toml), whose
+        // password the lab's UDR takes (lab/conf/udr.toml).
+        let bootstrap: toml::Table = toml::from_str(include_str!("../../../lab/conf/hss.toml")).unwrap();
+        let deployment = bootstrap["deployment"].as_table().unwrap();
+        let config = corus_mns::host::derive_seed(Hss, &me, deployment).unwrap();
         assert_eq!(config.ud.name, "cn=hss-1");
+        let udr: toml::Table = toml::from_str(include_str!("../../../lab/conf/udr.toml")).unwrap();
+        let front_end = &udr["deployment"]["ud"]["front-ends"][0];
+        assert_eq!(front_end["name"].as_str(), Some(config.ud.name.as_str()));
+        assert_eq!(front_end["password"].as_str(), Some(config.ud.password.as_str()));
+        assert_eq!(udr["deployment"]["ud"]["bind"].as_str(), Some(config.ud.addr.to_string().as_str()));
         assert!(config.nrf.is_some(), "the NRF from the PLMN");
-        assert!(!format!("{config:?}").contains("secret"), "the password is not logged");
+        assert!(!format!("{config:?}").contains("lab-hss-secret"), "the password is not logged");
 
         let none: toml::Table = toml::Table::new();
         assert!(corus_mns::host::derive_seed(Hss, &me, &none).is_err(), "no password");

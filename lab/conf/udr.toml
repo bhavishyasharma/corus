@@ -16,3 +16,9 @@ url = "postgres://corus:corus@127.0.0.1/corus"
 [deployment.store]
 kind = "postgres"
 url = "postgres://corus:corus@127.0.0.1/corus"
+
+# Ud for the HSS (TS 29.335, ADR 0020): an LDAP server, and the front ends
+# that may bind to it. Lab-only password: never use it outside the lab.
+[deployment.ud]
+bind = "127.0.0.1:3890"
+front-ends = [{ name = "cn=hss-1", password = "lab-hss-secret" }]

@@ -282,7 +282,8 @@ mod tests {
         let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/smf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         let config = corus_mns::host::derive_seed(Smf, &me, &deployment).unwrap();
-        println!("{config:?}");
+        let ims = config.dnns.iter().find(|d| d.dnn == "ims").expect("an IMS DNN");
+        assert!(ims.p_cscf_discovery, "its P-CSCFs from the NRF");
     }
 
     /// The benchmark's seed (lab/bench/corus/nrm/smf.json) runs this NF.

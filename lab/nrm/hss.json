@@ -23,7 +23,7 @@
             "nFServiceType": "OTHERS",
             "sAP": {
               "host": "127.0.0.1",
-              "port": 7792
+              "port": 7793
             },
             "administrativeState": "UNLOCKED"
           }
