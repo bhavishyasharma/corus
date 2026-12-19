@@ -100,6 +100,93 @@ jobs:
             | jq -r 'select(.profile.test == true and .target.name == "ipsec") | .executable')
           sudo env CORUS_TEST_XFRM=1 unshare --net sh -c "ip link set lo up && '$test' --nocapture"
 
+  lab:
+    # The lab (lab/run.sh) on an x86 runner, as root: the NFs with the
+    # UPF's XDP programs, UERANSIM's gNBs and UE, and the IMS NFs beside
+    # the core. The lab's arm64 VM can't load the UPF's programs (their
+    # stack is over the verifier's limit there), so the user plane is
+    # tested here. On failure each NF's last errors become annotations.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: corus
+          POSTGRES_PASSWORD: corus
+          POSTGRES_DB: corus
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U corus"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      UERANSIM_TAG: v3.2.7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: SCTP and UERANSIM's build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" libsctp-dev lksctp-tools \
+            postgresql-client ethtool || true
+          sudo modprobe sctp
+      - name: UERANSIM from the cache
+        id: ueransim
+        uses: actions/cache@v4
+        with:
+          path: ~/UERANSIM/build
+          key: ueransim-${{ env.UERANSIM_TAG }}-${{ hashFiles('lab/ueransim/*.patch') }}
+      - name: UERANSIM, with the lab's patches
+        if: steps.ueransim.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/ueransim-src
+          git clone -q --depth 1 --branch "$UERANSIM_TAG" https://github.com/aligungr/UERANSIM ~/ueransim-src
+          for p in lab/ueransim/*.patch; do git -C ~/ueransim-src apply "$PWD/$p"; done
+          make -C ~/ueransim-src -j"$(nproc)"
+          mkdir -p ~/UERANSIM && cp -r ~/ueransim-src/build ~/UERANSIM/
+      - name: UERANSIM's sample configurations
+        run: |
+          mkdir -p ~/UERANSIM/config
+          for f in open5gs-gnb.yaml open5gs-ue.yaml; do
+            curl -fsSL "https://raw.githubusercontent.com/aligungr/UERANSIM/$UERANSIM_TAG/config/$f" -o ~/UERANSIM/config/$f
+          done
+      - name: Nightly and bpf-linker
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' nf/upf/ebpf/rust-toolchain.toml)" \
+            --profile minimal --component rust-src
+          curl -fsSL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            | tar --zstd -x -C "$HOME/.cargo/bin"
+      - name: Build the eBPF programs
+        working-directory: nf/upf/ebpf
+        run: cargo build --release
+      - name: Build the NFs
+        run: |
+          nfs="nrf udr udm ausf pcf nssf chf smsf eir bsf udsf scp capif nef amf smf upf hss icscf scscf pcscf"
+          cargo build --release $(for nf in $nfs; do echo "-p corus-$nf"; done) -p corus-mns --bins
+          mkdir -p lab/out/bin
+          for nf in $nfs test-em; do cp "target/release/corus-$nf" lab/out/bin/; done
+          cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
+      - name: Lab
+        shell: bash
+        run: sudo env UERANSIM="$HOME/UERANSIM" lab/run.sh 2>&1 | tee lab/out/run.txt
+      - name: Errors in the logs
+        if: failure()
+        run: |
+          # run.sh's own complaints, then each log's last errors.
+          lines=$(grep -E "^(no '|FAIL|the EM could not)|Unable|ping: " lab/out/run.txt | tail -8 | cut -c1-300 \
+            | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')
+          [ -n "$lines" ] && echo "::error title=lab run.sh::$lines"
+          for f in lab/out/logs/*.log; do
+            lines=$(sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep -E " (ERROR|WARN) |\[error\]|FAIL|no '" | tail -5 \
+              | cut -c1-300 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')
+            [ -n "$lines" ] && echo "::error title=lab $(basename "$f")::$lines"
+          done
+          true
+
   k8s:
     # The VNF packages on Kubernetes (deploy/test/k8s): every NF's image
     # and signed package, onboarded and instantiated on k3s, configured by

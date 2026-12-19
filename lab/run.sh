@@ -22,9 +22,11 @@
 # objects (lab/nrm/<nf>.json) through its provisioning MnS (ADR 0006). The
 # NFs find the NRF by its TS 23.003 FQDN, which /etc/hosts points here.
 #   limactl shell corus -- sudo "$PWD/lab/run.sh"
+# UERANSIM is looked for in ~/UERANSIM of the first home directory, or at
+# $UERANSIM (CI's lab job).
 set -u
 LAB=$(cd "$(dirname "$0")" && pwd)
-B=${CORUS_BIN:-$LAB/out/bin}; C=$LAB/conf; LOG=$LAB/out/logs; U=/home/$(ls /home | head -1)/UERANSIM
+B=${CORUS_BIN:-$LAB/out/bin}; C=$LAB/conf; LOG=$LAB/out/logs; U=${UERANSIM:-/home/$(ls /home | head -1)/UERANSIM}
 SUPI=imsi-001010000000001
 [ -x "$U/build/nr-ue" ] || U=$(ls -d /home/*/UERANSIM | head -1)
 RUN=$(mktemp -d)

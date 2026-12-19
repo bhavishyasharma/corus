@@ -101,6 +101,12 @@ it creates a session over PFCP and sends hand-made GTP-U through it.
 memory, end to end, the UPF alone): see [bench/README.md](bench/README.md)
 and the results in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md).
 
+CI's `lab` job runs `run.sh` on an x86 runner on every push to main: the
+arm64 VM's kernel refuses the UPF's `upf_n6` program (its stack is over
+the verifier's limit there), so the user plane, and every check after
+the first PDU session, is tested there. On failure the job turns
+`run.sh`'s complaints and each NF's last errors into annotations.
+
 On Linux with SCTP, install PostgreSQL and UERANSIM as `vm.sh` does, then
 build the eBPF programs as `lab/build.sh` does, `cargo build --release`,
 and run `CORUS_BIN=target/release lab/run.sh` as root (the UPF's object path
