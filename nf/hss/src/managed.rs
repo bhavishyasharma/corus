@@ -115,9 +115,15 @@ mod tests {
         let front_end = &udr["deployment"]["ud"]["front-ends"][0];
         assert_eq!(front_end["name"].as_str(), Some(config.ud.name.as_str()));
         assert_eq!(front_end["password"].as_str(), Some(config.ud.password.as_str()));
-        assert_eq!(udr["deployment"]["ud"]["bind"].as_str(), Some(config.ud.addr.to_string().as_str()));
+        assert_eq!(
+            udr["deployment"]["ud"]["bind"].as_str(),
+            Some(config.ud.addr.to_string().as_str())
+        );
         assert!(config.nrf.is_some(), "the NRF from the PLMN");
-        assert!(!format!("{config:?}").contains("lab-hss-secret"), "the password is not logged");
+        assert!(
+            !format!("{config:?}").contains("lab-hss-secret"),
+            "the password is not logged"
+        );
 
         let none: toml::Table = toml::Table::new();
         assert!(corus_mns::host::derive_seed(Hss, &me, &none).is_err(), "no password");
