@@ -491,8 +491,11 @@ registered() { # <nf> <id>: the NRF has its profile, at its SBI Service's addres
 }
 wait_for() { # <what> <command…>
   local what=$1; shift
-  for _ in $(seq 90); do "$@" && return; sleep 1; done
-  fail "$what"
+  wait_for_quietly "$@" || fail "$what"
+}
+wait_for_quietly() { # <command…>: whether it held within 90 s
+  for _ in $(seq 90); do "$@" && return 0; sleep 1; done
+  return 1
 }
 
 step "Every NF reports its certificate's NF Instance ID and registers with the NRF"
@@ -590,19 +593,20 @@ if has amf && has upf && has smf && has udr; then
   step "A UE attaches through a gNB, opens a PDU session and pings the data network"
   # The UE's credentials (UERANSIM's sample key and OPc), as the lab
   # provisions them, with the UDR's own command in its pod.
-  k -n vnf-udr exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml \
-    subscriber add --supi imsi-001010000000001 \
-    --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
-    --session-ambr "1 Gbps" --msisdn 15551230001 >/dev/null 2>&1 || fail "provisioning the subscriber"
+  # With the IMS NFs, the subscription has the "ims" DNN too.
   IMS=""
   if has hss && has scscf && has icscf && has pcscf; then IMS=1; fi
+  dnns=(--dnn internet); [ -z "$IMS" ] || dnns+=(--dnn ims)
   udr_cli() { k -n vnf-udr exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" >/dev/null 2>&1; }
+  udr_cli subscriber add --supi imsi-001010000000001 \
+    --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+    --session-ambr "1 Gbps" --msisdn 15551230001 "${dnns[@]}" || fail "provisioning the subscriber"
   if [ -n "$IMS" ]; then
     # The second UE, with the same key and OPc; both with an IMS
     # subscription (their IMPI, IMPUs and S-CSCF capabilities).
     udr_cli subscriber add --supi imsi-001010000000002 \
       --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
-      --session-ambr "1 Gbps" --msisdn 15551230002 || fail "provisioning the second subscriber"
+      --session-ambr "1 Gbps" --msisdn 15551230002 "${dnns[@]}" || fail "provisioning the second subscriber"
     for supi in imsi-001010000000001 imsi-001010000000002; do
       udr_cli subscriber ims --supi "$supi" --mnc 01 || fail "provisioning $supi's IMS subscription"
     done
@@ -710,10 +714,15 @@ POD
         | awk -F. '$3 >= 128' | head -1
     }
     has_ims_addr() { test -n "$(ims_addr "$1")"; }
-    wait_for "the UE has its ims session" has_ims_addr ue
+    ims_session() { # <container> <what>: its UE's ims session, or why not (its log)
+      wait_for_quietly has_ims_addr "$1" && return
+      k -n ran logs ueransim -c "$1" 2>/dev/null | grep -iE "PDU session|reject|error" | tail -8 | sed "s/^/  $1: /"
+      fail "$2 has no ims session"
+    }
+    ims_session ue "the UE"
     IMS1=$(ims_addr ue)
     k -n ran exec ueransim -c ue -- touch /shared/go
-    wait_for "the second UE has its ims session" has_ims_addr ue2
+    ims_session ue2 "the second UE"
     IMS2=$(ims_addr ue2)
     echo "the UEs' ims sessions: $IMS1 and $IMS2"
     ims_ue() { # <supi> <msisdn> <address> <mode…>: the IMS client, in the UEs' pod
