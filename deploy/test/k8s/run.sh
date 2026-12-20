@@ -401,11 +401,13 @@ for nf in $NFS; do
   # authentication, the AMF's communication, the UDSF's and the NRF's own
   # services require OAuth 2.0 access tokens from the NRF (oauth2Required,
   # TS 33.501 §13.4.1); the first three allow each consumer's NF type only
-  # the operations it uses (allowedOperationsPerNfType, TS 29.510).
+  # the operations it uses (allowedOperationsPerNfType, TS 29.510): the
+  # UDM's authentication the AUSF's, and the HSS's IMS AKA vectors.
   n1n2='["namf-comm:n1-n2-messages"]'
   case "$nf" in
     ausf) oauth='{"nausf-auth": {"AMF": ["nausf-auth:ue-authentications"]}}' ;;
-    udm) oauth='{"nudm-ueau": {"AUSF": ["nudm-ueau:security-information:generate-auth-data:invoke", "nudm-ueau:auth-events:create"]}}' ;;
+    udm) oauth='{"nudm-ueau": {"AUSF": ["nudm-ueau:security-information:generate-auth-data:invoke", "nudm-ueau:auth-events:create"],
+                               "HSS": ["nudm-ueau:hss-security-information:generate-av:invoke"]}}' ;;
     amf) oauth="{\"namf-comm\": {\"SMF\": $n1n2, \"PCF\": $n1n2, \"SMSF\": $n1n2}}" ;;
     nrf) oauth='{"nnrf-nfm": null, "nnrf-disc": null}' ;;
     udsf) oauth='{"nudsf-dr": null}' ;;
@@ -716,6 +718,15 @@ POD
       k -n ran logs ueransim -c ue 2>/dev/null | grep -iE "PDU session|reject|error" | tail -8 | sed "s/^/  ue: /"
       fail "$1 has no ims session"
     }
+    ims_fail() { # <what>: the IMS clients' output and the IMS NFs' last warnings, then fail
+      local f nf
+      for f in "$WORK"/ims-ue*.log; do [ -s "$f" ] && sed "s/^/  $(basename "$f" .log): /" "$f"; done
+      for nf in pcscf icscf scscf hss udm pcf; do
+        k -n "vnf-$nf" logs "deploy/corus-$nf" --tail=400 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
+          | grep -E "WARN|ERROR" | tail -6 | cut -c1-300 | sed "s/^/  $nf: /"
+      done
+      fail "$1"
+    }
     ims_session "the UE"
     IMS1=$(ims_addr)
     k -n ran exec ueransim -c ue -- touch /tmp/second
@@ -730,18 +741,18 @@ POD
     ims_ue imsi-001010000000002 15551230002 "$IMS2" answer > "$WORK/ims-ue2.log" 2>&1 &
     answering=$!
     PIDS+=("$answering")
-    wait_for "the second UE registered with the IMS" grep -q "^registered" "$WORK/ims-ue2.log"
+    wait_for_quietly grep -q "^registered" "$WORK/ims-ue2.log" || ims_fail "the second UE registered with the IMS"
     called=0
     ims_ue imsi-001010000000001 15551230001 "$IMS1" call --to tel:+15551230002 > "$WORK/ims-ue1.log" 2>&1 || called=$?
     answered=0
     wait "$answering" || answered=$?
     echo "caller:"; sed 's/^/  /' "$WORK/ims-ue1.log"
     echo "callee:"; sed 's/^/  /' "$WORK/ims-ue2.log"
-    [ "$called" = 0 ] || fail "the IMS call failed: $(grep failed "$WORK/ims-ue1.log" | head -1)"
-    [ "$answered" = 0 ] || fail "the IMS callee failed: $(grep failed "$WORK/ims-ue2.log" | head -1)"
-    grep -q "call ended by the caller" "$WORK/ims-ue2.log" || fail "the callee did not see the call end"
+    [ "$called" = 0 ] || ims_fail "the IMS call failed: $(grep failed "$WORK/ims-ue1.log" | head -1)"
+    [ "$answered" = 0 ] || ims_fail "the IMS callee failed: $(grep failed "$WORK/ims-ue2.log" | head -1)"
+    grep -q "call ended by the caller" "$WORK/ims-ue2.log" || ims_fail "the callee did not see the call end"
     registrations() { k -n vnf-pcscf logs deploy/corus-pcscf 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -c "UE registered"; }
-    [ "$(registrations)" -ge 2 ] || fail "the P-CSCF registered $(registrations) UEs, not 2"
+    [ "$(registrations)" -ge 2 ] || ims_fail "the P-CSCF registered $(registrations) UEs, not 2"
     wait_for "the P-CSCF had the call's media authorised over N5" logged pcscf "media authorised"
     wait_for "the PCF authorised the call's application session" logged pcf "application session authorised"
     echo "two UEs registered with the IMS through the P-CSCF's Gm, and one called the other, with the call's QoS from the PCF"
