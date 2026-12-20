@@ -49,10 +49,15 @@ impl Function for Pcscf {
         let managed = vs.sip.bind;
         let mut sip = vs.sip;
         sip.bind = ctx.listen("sip", "vsData corus-pcscf sip.bind", managed)?;
+        // The NRF's profile names its SBI's address, where the PCF's
+        // notifications come; without N5, its SIP address. Its Gm address is
+        // in PcscfInfo.
+        let advertise = vs.n5.as_ref().map_or(managed.ip(), |n5| n5.bind.ip());
         let n5 = match vs.n5 {
             Some(mut n5) => {
                 let managed = n5.bind;
-                n5.bind = ctx.listen("n5", "vsData corus-pcscf n5.bind", managed)?;
+                // N5 notifications are the P-CSCF's SBI (deploy/vnf/pcscf).
+                n5.bind = ctx.listen("sbi", "vsData corus-pcscf n5.bind", managed)?;
                 n5.address = (n5.bind != managed && !managed.ip().is_unspecified()).then_some(managed.ip());
                 Some(n5)
             }
@@ -64,7 +69,7 @@ impl Function for Pcscf {
         Ok(Config {
             name,
             sip,
-            nrf: host::nrf_config(ctx, managed.ip(), vs.scp)?,
+            nrf: host::nrf_config(ctx, advertise, vs.scp)?,
             icscf: vs.icscf,
             visited_network_id: vs.visited_network_id,
             ipsec: vs.ipsec,
@@ -105,7 +110,7 @@ mod tests {
         let settings = Settings {
             listen: Listen {
                 any: true,
-                ports: [("sip".to_string(), 5060), ("n5".to_string(), 7796)].into(),
+                ports: [("sip".to_string(), 5060), ("sbi".to_string(), 7796)].into(),
                 ..Listen::default()
             },
             ..Settings::default()
@@ -118,7 +123,8 @@ mod tests {
         assert_eq!(n5.address, Some("127.0.0.1".parse().unwrap()));
         let info = crate::pcscf_info(&config, config.address.unwrap()).unwrap();
         assert_eq!(info.gm_ipv4_addresses.len(), 1);
-        assert_eq!(config.nrf.unwrap().advertise, Some("10.201.0.1".parse().unwrap()));
+        // Its SBI's address to the NRF, its Gm address in PcscfInfo.
+        assert_eq!(config.nrf.unwrap().advertise, Some("127.0.0.1".parse().unwrap()));
 
         // Outside a pod, it listens on the managed addresses themselves.
         let config = corus_mns::host::derive_seed(Pcscf, &me, &toml::Table::new()).unwrap();

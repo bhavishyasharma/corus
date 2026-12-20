@@ -619,6 +619,11 @@ impl Pcscf {
             .or(config.address)
             .unwrap_or(bound.ip());
         let mut aliases = config.sip.aliases.clone();
+        // Listening on all addresses, it is still named by the one UEs
+        // reach it at (their Route).
+        if bound.ip().is_unspecified() && !address.is_unspecified() {
+            aliases.push(SocketAddr::new(address, bound.port()).to_string());
+        }
         let security = match &config.ipsec {
             Some(ipsec) => {
                 anyhow::ensure!(
@@ -746,7 +751,13 @@ impl Pcscf {
                 } else {
                     bound.ip()
                 };
-                n5.set_callback(format!("http://{}", SocketAddr::new(ip, bound.port())));
+                // Over TLS when the NF has its SBI certificate, as its
+                // server then serves (corus_sbi::server).
+                n5.set_callback(format!(
+                    "{}://{}",
+                    corus_sbi::tls::scheme(),
+                    SocketAddr::new(ip, bound.port())
+                ));
                 let router = n5::router(Arc::downgrade(&self));
                 Some(tokio::spawn(corus_sbi::server::serve(
                     listener,

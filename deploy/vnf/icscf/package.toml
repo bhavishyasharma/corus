@@ -4,6 +4,10 @@ product-name = "corus I-CSCF"
 description = "Interrogating Call Session Control Function (IMS)"
 class = "ICSCFFunction"
 
+# It serves no SBI, but is a client of the NRF's and the HSS's: it has the
+# SBI certificate, for TLS as a client.
+sbi-client = true
+
 [worker]
 cpu = [100, 2000]          # milli-CPU: requested, limit
 memory-mib = [64, 512]

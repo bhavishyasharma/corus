@@ -4,7 +4,8 @@
 #   deploy/build-image.sh <nf> <tag> <out.tar> [arch…]
 # e.g. deploy/build-image.sh amf 0.1.0 out/corus-amf.tar arm64 amd64
 # `ueransim` builds the Kubernetes test's gNB and UE instead
-# (deploy/test/k8s/ueransim), as corus-test-ueransim.
+# (deploy/test/k8s/ueransim), as corus-test-ueransim; `ims-ue` its IMS
+# client, as corus-test-ims-ue.
 #
 # With Apple container where it is installed (macOS); otherwise (Linux, CI)
 # with docker buildx, one architecture, saved with skopeo. The Apple
@@ -22,6 +23,7 @@ trap 'rm -rf "$CTX"' EXIT
 case "$NF" in
   ueransim) NAME=corus-test-ueransim; FILE=deploy/test/k8s/ueransim/Containerfile; target=() ;;
   upf) NAME=corus-upf; FILE=deploy/Containerfile; target=(--target upf) ;;
+  ims-ue) NAME=corus-test-ims-ue; FILE=deploy/Containerfile; target=(--target ims-ue) ;;
   *) NAME=corus-$NF; FILE=deploy/Containerfile; target=(--target nf) ;;
 esac
 mkdir -p "$(dirname "$OUT")"

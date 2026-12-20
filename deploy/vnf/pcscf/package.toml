@@ -3,8 +3,9 @@
 #
 # Gm is the pod's interface on a secondary network that the IMS DNN's UEs
 # reach through the UPF's N6: they must see its own address, which IPsec's
-# security associations name (TS 33.203 §7). Mw (the sip Service) and N5
-# are Services like other NFs' interfaces. The cluster must provide Multus
+# security associations name (TS 33.203 §7). Mw (the sip Service) and its
+# SBI, where the PCF's N5 notifications come, are Services like other NFs'
+# interfaces. The cluster must provide Multus
 # and allow the capability below (ADR 0006: Gaps).
 product-name = "corus P-CSCF"
 description = "Proxy Call Session Control Function (IMS)"
@@ -30,10 +31,10 @@ port = 5060
 description = "SIP (TS 24.229) with the I-CSCFs and S-CSCFs (Mw)"
 
 [[interface]]
-name = "n5"
+name = "sbi"
 protocol = "tcp"
-port = 80
-description = "N5 notifications (HTTP, TS 29.514) from the PCF"
+port = 443
+description = "The P-CSCF's SBI (HTTP/2 over TLS, TS 29.500): N5 notifications (TS 29.514) from the PCF"
 
 [[network]]
 name = "gm"

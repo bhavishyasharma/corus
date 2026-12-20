@@ -212,7 +212,8 @@ The VNFD declares:
   reach it through the UPF's N6 and must see its own address, which its
   IPsec security associations name (TS 33.203 §7). In the VNFD, Gm is a
   VduCp of the P-CSCF's VDU, attached as the UPF's N3 and N6 are; Mw (SIP
-  with the other CSCFs) and N5 are Services. It listens for SIP on all the
+  with the other CSCFs) and its SBI, where the PCF's N5 notifications
+  come, are Services. It listens for SIP on all the
   pod's addresses; the managed `sip.bind` address is the gm interface's,
   which the NRF publishes as its Gm address (TS 29.510 `PcscfInfo`).
 - **`vnfm_info`:** `etsivnfm:v5.4.1`, the version we built against. A

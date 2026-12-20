@@ -56,6 +56,10 @@ pub struct Spec {
     /// Deployment settings the chart's values may change.
     #[serde(default)]
     pub setting: Vec<Setting>,
+    /// A client of other NFs' SBIs that serves none (the I-CSCF): it still
+    /// has the SBI certificate, its identity as a client.
+    #[serde(default)]
+    pub sbi_client: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,7 +258,8 @@ impl Spec {
     /// certificate on the MnS. (name, certificate_type, subject, SANs, use)
     fn certificates(&self, nf: &str) -> Vec<(&'static str, &'static str, String, String, &'static str)> {
         let mut out = Vec::new();
-        if self.interface.iter().any(|i| i.name == "sbi") {
+        let serves = self.interface.iter().any(|i| i.name == "sbi");
+        if serves || self.sbi_client {
             let workers = if self.scales() {
                 format!("; DNS *.corus-{nf}-workers.<namespace>.svc, each worker's name")
             } else {
@@ -264,13 +269,23 @@ impl Spec {
                 "sbi",
                 "VNFCI_CERT",
                 format!("corus-{nf}-sbi"),
-                format!(
-                    "URI urn:uuid:<the NF Instance ID>; DNS <the NF's sBIFqdn>; the IP address \
-                     and FQDNs of the sbi Service (TS 33.310 §6.1.3c){workers}"
-                ),
-                "The NF's certificate on the SBI (TS 33.501 §13.1.0), for TLS as \
-                 server and client; it gives the NF its NF Instance ID, and its nfTypes \
-                 extension (RFC 9310) the NF's type (TS 33.310 §6.1.3c.3)",
+                if serves {
+                    format!(
+                        "URI urn:uuid:<the NF Instance ID>; DNS <the NF's sBIFqdn>; the IP address \
+                         and FQDNs of the sbi Service (TS 33.310 §6.1.3c){workers}"
+                    )
+                } else {
+                    "URI urn:uuid:<the NF Instance ID>; DNS <the NF's sBIFqdn> (TS 33.310 §6.1.3c)".to_string()
+                },
+                if serves {
+                    "The NF's certificate on the SBI (TS 33.501 §13.1.0), for TLS as \
+                     server and client; it gives the NF its NF Instance ID, and its nfTypes \
+                     extension (RFC 9310) the NF's type (TS 33.310 §6.1.3c.3)"
+                } else {
+                    "The NF's certificate on the SBI (TS 33.501 §13.1.0), for TLS as a \
+                     client; it gives the NF its NF Instance ID, and its nfTypes extension \
+                     (RFC 9310) the NF's type (TS 33.310 §6.1.3c.3)"
+                },
             ));
         }
         out.push((

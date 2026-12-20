@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       -p corus-nrf -p corus-scp -p corus-udr -p corus-udm -p corus-ausf -p corus-bsf -p corus-udsf \
       -p corus-pcf -p corus-nssf -p corus-chf -p corus-smsf -p corus-eir -p corus-nef -p corus-smf \
       -p corus-amf -p corus-upf -p corus-capif \
-      -p corus-hss -p corus-icscf -p corus-scscf -p corus-pcscf --bins \
+      -p corus-hss -p corus-icscf -p corus-scscf -p corus-pcscf -p corus-ims-test --bins \
  && mkdir /out \
  && find target/release -maxdepth 1 -type f -name 'corus-*' -perm -u+x -exec cp {} /out/ \;
 
@@ -59,3 +59,11 @@ ENTRYPOINT ["/usr/local/bin/corus-nf"]
 
 FROM nf AS upf
 COPY --from=ebpf /corus-upf-ebpf /usr/local/lib/corus/corus-upf-ebpf
+
+# The Kubernetes test's IMS client (deploy/test/k8s/run.sh): a container in
+# the UEs' pod, sharing their PDU sessions' interfaces. Not part of a VNF.
+FROM docker.io/library/alpine:${ALPINE} AS ims-ue
+COPY --from=build /out/corus-test-ims-ue /usr/local/bin/corus-test-ims-ue
+USER 65532:65532
+# Idle: the test runs the client with kubectl exec.
+CMD ["sh", "-c", "while :; do sleep 3600; done"]

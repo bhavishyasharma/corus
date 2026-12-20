@@ -1,7 +1,7 @@
 #!/bin/bash
 # Everything the Kubernetes test (run.sh) needs, into <out>:
 #   images/  each NF's image (deploy/build-image.sh), PostgreSQL's and the
-#            test's UERANSIM, as OCI archives
+#            test's UERANSIM and IMS client, as OCI archives
 #   pki/     a throwaway CA (ca.pem, which the test's NFVO trusts) and the
 #            package signer it issues
 #   pkgs/    each NF's VNF package, signed by it
@@ -19,8 +19,8 @@ NFS=("${@:-}")
 mkdir -p "$OUT/images" "$OUT/pki" "$OUT/pkgs"
 OUT=$(cd "$OUT" && pwd)
 
-for nf in "${NFS[@]}" ueransim; do
-  name=corus-$nf; [ "$nf" = ueransim ] && name=corus-test-ueransim
+for nf in "${NFS[@]}" ueransim ims-ue; do
+  name=corus-$nf; case "$nf" in ueransim|ims-ue) name=corus-test-$nf ;; esac
   tag=$VERSION; [ "$nf" = ueransim ] && tag=v3.2.7
   [ -s "$OUT/images/$name.tar" ] || "$ROOT/deploy/build-image.sh" "$nf" "$tag" "$OUT/images/$name.tar" "$ARCH"
 done

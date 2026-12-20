@@ -217,7 +217,7 @@ jobs:
     # into the node under the names the packages reference: nothing is
     # pushed (images are published only for a release).
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Free disk space

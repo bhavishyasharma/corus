@@ -116,6 +116,24 @@ fn the_pcscf_serves_sip_over_udp_and_tcp_and_gm_on_its_own_network() {
     );
 }
 
+/// The I-CSCF serves no SBI but is a client of others': it has the SBI
+/// certificate all the same, with no Service to name.
+#[test]
+fn an_sbi_client_has_the_sbi_certificate() {
+    let dir = scratch("icscf");
+    let (csar, _) = build_nf("icscf", &dir.0, DEFAULT_REGISTRY, false);
+    let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
+    let vnfd = String::from_utf8(files["Definitions/corus_icscf.yaml"].clone()).unwrap();
+    assert!(vnfd.contains("    sbi_certificate:\n"), "{vnfd}");
+    assert!(
+        !vnfd.contains("    sbi:\n      type: tosca.nodes.nfv.VirtualCp"),
+        "{vnfd}"
+    );
+    let chart = csar::read_chart(&files["Artifacts/Charts/corus-icscf-0.1.0.tgz"]).unwrap();
+    let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
+    assert!(values.contains("secretName: corus-icscf-sbi-certificate"), "{values}");
+}
+
 #[test]
 fn the_amf_package_is_valid() {
     let dir = scratch("external");

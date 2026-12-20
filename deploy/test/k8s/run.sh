@@ -34,6 +34,11 @@
 # session and pings the data network (the node, as N6's gateway), which
 # pings it back through the UPF, its requests to other NFs going through
 # the two SCP workers. Scaled in again, those NFs stay registered.
+# With the IMS NFs (the HSS, the S-CSCF, the I-CSCF and the P-CSCF), whose
+# Gm is a bridge network beside N6, a second UE attaches, both open their
+# "ims" sessions, register with the IMS through the P-CSCF and one calls
+# the other, with the call's QoS from the PCF (as lab/run.sh does), the IMS
+# client running in their pod.
 # The NRF's certificate is renewed: it serves the new one without a
 # restart. The AMF's pod and then its store's are deleted: it comes back
 # with the same managed objects and NF Instance ID, without the EM, and
@@ -120,11 +125,18 @@ chmod 600 "$KUBECONFIG"
 k() { kubectl "$@"; }
 # The NFs in the order the EM configures them: the NRF first, the SCP that
 # the others' requests go through, then the rest (as lab/run.sh does).
-ORDER="upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef smf amf"
+ORDER="upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef hss scscf icscf pcscf smf amf"
 # The UPF's addresses on the test's N3 and N6 networks.
 UPF_N3=10.210.3.10; UPF_N6=10.210.6.10; DN_GATEWAY=10.210.6.1
 # The test gNB's address on N3.
 GNB_N3=10.210.3.20
+# The P-CSCF's Gm address: on the N6 bridge, which UEs in the IMS DNN reach
+# through the UPF (as the data network).
+PCSCF_GM=10.210.6.30
+# The HSS's Ud password, which the UDR admits (both VNFs' deployment
+# settings), for this run.
+UD_PASSWORD=$(openssl rand -hex 16)
+IMS_DOMAIN=ims.mnc001.mcc001.3gppnetwork.org
 NFS=""
 for nf in $ORDER; do ls "$PKGS"/corus-"$nf"-*.csar >/dev/null 2>&1 && NFS="$NFS $nf"; done
 [ -n "$NFS" ] || fail "no packages in $PKGS"
@@ -260,10 +272,31 @@ NAD
     values=(--set networks.n3.name=n3 --set "networks.n3.ips={$UPF_N3/24}"
             --set networks.n6.name=n6 --set "networks.n6.ips={$UPF_N6/24}")
   fi
+  if [ "$nf" = pcscf ]; then
+    # Gm on the N6 bridge, with the UEs' pool behind the UPF's N6 address.
+    k create namespace vnf-pcscf >/dev/null
+    k apply -f - >/dev/null <<NAD
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata: { name: gm, namespace: vnf-pcscf }
+spec:
+  config: '{"cniVersion": "0.3.1", "name": "corus-n6", "type": "bridge", "bridge": "corus-n6",
+    "capabilities": {"ips": true}, "ipam": {"type": "host-local", "ranges": [[{"subnet": "10.210.6.0/24"}]],
+    "routes": [{"dst": "10.45.0.0/16", "gw": "$UPF_N6"}]}}'
+NAD
+    values=(--set networks.gm.name=gm --set "networks.gm.ips={$PCSCF_GM/24}")
+  fi
+  # The Ud credentials: the operator's, set alike in both VNFs.
+  if [ "$nf" = udr ]; then
+    printf 'settings:\n  udFrontEnds: %s\n' "'[{ name = \"cn=hss-1\", password = \"$UD_PASSWORD\" }]'" > "$WORK/udr-values.yaml"
+    values=(-f "$WORK/udr-values.yaml")
+  fi
+  if [ "$nf" = hss ]; then values=(--set "settings.udPassword=$UD_PASSWORD"); fi
   "$HELM" install "$nf" "$WORK/$nf"/Artifacts/Charts/*.tgz -n "vnf-$nf" --create-namespace ${values[@]+"${values[@]}"} >/dev/null
 done
 svc_ip() { k -n "vnf-$1" get svc "corus-$1-$2" -o jsonpath='{.spec.clusterIP}'; }
 svc_dns() { echo "corus-$1-$2.vnf-$1.svc"; }
+has_svc() { k -n "vnf-$1" get svc "corus-$1-$2" >/dev/null 2>&1; }
 # The NFs' FQDNs in the PLMN's domain (TS 23.003 §28.3.2): the EM
 # provisions them (sBIFqdn), the operator's DNS (the cluster's, here) names
 # them, and their certificates do. The NRF's is TS 23.003's.
@@ -276,7 +309,9 @@ secret() { # <nf> <use> <dir>: the VNF's certificate Secret, created or renewed
 }
 sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID, type and FQDN and
   # its SBI Service's addresses; for workers that scale, their names too
-  local san="URI:urn:uuid:$(cat "$WORK/$1.id"),DNS:$(fqdn "$1"),IP:$(svc_ip "$1" sbi),DNS:$(svc_dns "$1" sbi)"
+  local san="URI:urn:uuid:$(cat "$WORK/$1.id"),DNS:$(fqdn "$1")"
+  # An NF serving no SBI (the I-CSCF) has no Service to name.
+  if has_svc "$1" sbi; then san="$san,IP:$(svc_ip "$1" sbi),DNS:$(svc_dns "$1" sbi)"; fi
   k -n "vnf-$1" get svc "corus-$1-workers" >/dev/null 2>&1 && san="$san,DNS:*.corus-$1-workers.vnf-$1.svc"
   local nf_type; nf_type=$(echo "$1" | tr a-z A-Z); [ "$1" = eir ] && nf_type=5G_EIR
   issue sba "$2" "corus-$1-sbi" "$san" "$nf_type"
@@ -300,8 +335,11 @@ k get pods -A -l app.kubernetes.io/part-of=corus
 
 step "DNS: the NFs of PLMN 001/01 at their FQDNs, the NRF at TS 23.003's"
 hosts=""
-for nf in $NFS; do [ "$nf" = upf ] || hosts="$hosts
-      $(svc_ip "$nf" sbi) $(fqdn "$nf")"; done
+for nf in $NFS; do
+  has_svc "$nf" sbi || continue
+  hosts="$hosts
+      $(svc_ip "$nf" sbi) $(fqdn "$nf")"
+done
 k -n kube-system create configmap coredns-custom --dry-run=client -o yaml \
   --from-literal=3gppnetwork.server="$DOMAIN:53 {
     hosts {$hosts
@@ -334,13 +372,24 @@ em() { # <nf> <curl args…>: the EM's request to the NF's MnS, through its port
   em_curl --resolve "$(svc_dns "$nf" mns):$(port "$nf"):127.0.0.1" "$@"
 }
 
+# The CSCFs' names, at their sip Services.
+ims_hosts() {
+  local out="{}" nf
+  for nf in icscf scscf pcscf; do
+    has "$nf" || continue
+    out=$(echo "$out" | jq --arg h "$nf.$IMS_DOMAIN" --arg ip "$(svc_ip "$nf" sip)" '. + {($h): [$ip]}')
+  done
+  echo "$out"
+}
+# The cluster's pods, where the CSCFs' requests come from.
+POD_CIDR=$(k get nodes -o jsonpath='{.items[0].spec.podCIDR}')
 step "EM: configure every NF through its provisioning MnS"
 (cd "$ROOT" && cargo build -q -p corus-mns --bin corus-test-em)
 EM="$TARGET/debug/corus-test-em"
 scp_url="https://$(fqdn scp)"
 upf_n4=$(has upf && svc_ip upf n4 || echo 192.0.2.1)
 for nf in $NFS; do
-  sbi=$( [ "$nf" != upf ] && svc_ip "$nf" sbi || true)
+  sbi=$(has_svc "$nf" sbi && svc_ip "$nf" sbi || true)
   n2=$( [ "$nf" = amf ] && svc_ip amf n2 || true)
   n4=""; if [ "$nf" = smf ] || [ "$nf" = upf ]; then n4=$(svc_ip "$nf" n4); fi
   # The lab's seed at this VNF's addresses: SBI at its Service, port 443; the
@@ -379,6 +428,23 @@ for nf in $NFS; do
     | (.. | objects | select(has("vsData")) | .vsData) |= ((if has("scp") then .scp = $scp else . end) | del(.capif) | del(.["nrf-api-root"]))
     | (.. | objects | select(has("isCAPIFSup")) | .isCAPIFSup) |= false
   ' "$ROOT/lab/nrm/$nf.json" > "$WORK/$nf.json"
+  # The IMS NFs: SIP on 5060 at each CSCF's sip Service (the P-CSCF's at
+  # its Gm address), the CSCFs named by those Services, the S-CSCF's and the
+  # P-CSCF's trust domain the cluster's pods; the HSS's Ud at the UDR's ud
+  # Service; the P-CSCF's N5 notifications at its SBI.
+  case "$nf" in hss|scscf|icscf|pcscf)
+    case "$nf" in pcscf) bind="$PCSCF_GM:5060" ;; icscf|scscf) bind="$(svc_ip "$nf" sip):5060" ;; *) bind="" ;; esac
+    ud=""; has udr && ud="$(svc_ip udr ud):389"
+    n5=""; has pcscf && n5="$(svc_ip pcscf sbi):443"
+    sed 's/:4060/:5060/g; s/:6060/:5060/g' "$WORK/$nf.json" \
+      | jq --argjson hosts "$(ims_hosts)" --arg bind "$bind" --arg pods "$POD_CIDR" --arg ud "$ud" --arg n5 "$n5" '
+        (.. | objects | select(has("vsData")) | .vsData) |= (
+          (if has("sip") then .sip.hosts = $hosts | .sip.bind = $bind else . end)
+          | (if .sip.trusted then .sip.trusted = [$pods] else . end)
+          | (if has("ud") then .ud.addr = $ud else . end)
+          | (if has("n5") then .n5.bind = $n5 else . end))' > "$WORK/$nf.ims.json"
+    mv "$WORK/$nf.ims.json" "$WORK/$nf.json"
+  esac
   # The SCP has no PLMN to find the NRF from: provision it (TS 23.003 §28.3.2.3.1).
   # Its event exposure reports every 5 s, for the test.
   if [ "$nf" = scp ]; then
@@ -416,9 +482,12 @@ instance_id() { # <nf>
   em "$1" -sf "$(mns "$1")/ManagedElement=$me?scopeType=BASE_ALL" | jq -r '[.. | .nfInstanceID? // empty][0] // empty'
 }
 registered() { # <nf> <id>: the NRF has its profile, at its SBI Service's address and by its FQDN
+  # (by its FQDN alone for an NF serving no SBI, the I-CSCF)
+  local ip=""
+  if has_svc "$1" sbi; then ip=$(svc_ip "$1" sbi); fi
   nrf "/nnrf-nfm/v1/nf-instances/$2" -sf \
-    | jq -e --arg ip "$(svc_ip "$1" sbi)" --arg fqdn "$(fqdn "$1")" \
-      '((.ipv4Addresses // []) + [.nfServices[]?.ipEndPoints[]?.ipv4Address] | index($ip)) and .fqdn == $fqdn' >/dev/null
+    | jq -e --arg ip "$ip" --arg fqdn "$(fqdn "$1")" \
+      '($ip == "" or ((.ipv4Addresses // []) + [.nfServices[]?.ipEndPoints[]?.ipv4Address] | index($ip))) and .fqdn == $fqdn' >/dev/null
 }
 wait_for() { # <what> <command…>
   local what=$1; shift
@@ -434,8 +503,8 @@ for nf in $NFS; do
     [ "$id" = "$(cat "$WORK/$nf.id")" ] || fail "$nf reports $id, not its certificate's $(cat "$WORK/$nf.id")"
   fi
   if [ "$nf" != nrf ] && [ "$nf" != upf ]; then
-    wait_for "$nf registered with the NRF at $(svc_ip "$nf" sbi)" registered "$nf" "$id"
-    echo "$nf: $id, registered as https://$(fqdn "$nf") at $(svc_ip "$nf" sbi):443"
+    wait_for "$nf registered with the NRF" registered "$nf" "$id"
+    echo "$nf: $id, registered as https://$(fqdn "$nf")$(has_svc "$nf" sbi && echo " at $(svc_ip "$nf" sbi):443")"
     case "$nf" in ausf) svc=nausf-auth ;; udm) svc=nudm-ueau ;; amf) svc=namf-comm ;; *) svc="" ;; esac
     if [ -n "$svc" ]; then
       oauth_required() { nrf "/nnrf-nfm/v1/nf-instances/$2" -sf | jq -e --arg s "$3" '[.nfServices[] | select(.serviceName == $s) | .oauth2Required and (.allowedOperationsPerNfType | length > 0)] == [true]' >/dev/null; }
@@ -525,6 +594,19 @@ if has amf && has upf && has smf && has udr; then
     subscriber add --supi imsi-001010000000001 \
     --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
     --session-ambr "1 Gbps" --msisdn 15551230001 >/dev/null 2>&1 || fail "provisioning the subscriber"
+  IMS=""
+  if has hss && has scscf && has icscf && has pcscf; then IMS=1; fi
+  udr_cli() { k -n vnf-udr exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" >/dev/null 2>&1; }
+  if [ -n "$IMS" ]; then
+    # The second UE, with the same key and OPc; both with an IMS
+    # subscription (their IMPI, IMPUs and S-CSCF capabilities).
+    udr_cli subscriber add --supi imsi-001010000000002 \
+      --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+      --session-ambr "1 Gbps" --msisdn 15551230002 || fail "provisioning the second subscriber"
+    for supi in imsi-001010000000001 imsi-001010000000002; do
+      udr_cli subscriber ims --supi "$supi" --mnc 01 || fail "provisioning $supi's IMS subscription"
+    done
+  fi
   # The data network is the node: N6's gateway. It reaches the UE pool
   # (lab/nrm/smf.json) through the UPF's N6 address.
   vm sudo ip route replace 10.45.0.0/16 via "$UPF_N6"
@@ -539,7 +621,31 @@ spec:
   config: '{"cniVersion": "0.3.1", "name": "corus-n3", "type": "bridge", "bridge": "corus-n3",
     "capabilities": {"ips": true}, "ipam": {"type": "host-local", "ranges": [[{"subnet": "10.210.3.0/24"}]]}}'
 NAD
-  k -n ran create configmap ueransim --from-file="$HERE/ueransim/gnb.yaml" --from-file="$HERE/ueransim/ue.yaml" >/dev/null
+  if [ -n "$IMS" ]; then
+    awk -v ims="  - type: 'IPv4'\n    apn: 'ims'\n    slice:\n      sst: 1" \
+      '/^sessions:/ { s = 1; print; next } s && /^[^ -]/ { print ims; s = 0 } { print } END { if (s) print ims }' \
+      "$HERE/ueransim/ue.yaml" > "$WORK/ue.yaml"
+    sed 's/imsi-001010000000001/imsi-001010000000002/' "$WORK/ue.yaml" > "$WORK/ue2.yaml"
+    load "$IMAGES/corus-test-ims-ue.tar" docker.io/library/corus-test-ims-ue:0.1.0
+  else
+    cp "$HERE/ueransim/ue.yaml" "$WORK/ue.yaml"; cp "$WORK/ue.yaml" "$WORK/ue2.yaml"
+  fi
+  k -n ran create configmap ueransim --from-file="$HERE/ueransim/gnb.yaml" --from-file="$WORK/ue.yaml" \
+    --from-file="$WORK/ue2.yaml" >/dev/null
+  # With the IMS: the second UE, which starts when told (after the first
+  # has its sessions, uesimtun0 and 1), and the
+  # IMS client, which shares the UEs' interfaces in the pod.
+  ims_containers=""
+  [ -z "$IMS" ] || ims_containers="
+    - name: ue2
+      image: docker.io/library/corus-test-ueransim:v3.2.7
+      imagePullPolicy: Never
+      securityContext: { privileged: true }
+      command: [sh, -c, 'until [ -e /shared/go ]; do sleep 1; done; exec nr-ue -c /config/ue2.yaml']
+      volumeMounts: [{ name: config, mountPath: /config }, { name: shared, mountPath: /shared }]
+    - name: ims
+      image: docker.io/library/corus-test-ims-ue:0.1.0
+      imagePullPolicy: Never"
   # The gNB and the UE in one pod (the UE finds the gNB at 127.0.0.1); the
   # gNB's N3 on the N3 network, its N2 from the pod's address.
   k apply -f - >/dev/null <<POD
@@ -564,9 +670,10 @@ spec:
       imagePullPolicy: Never
       securityContext: { privileged: true }
       command: [nr-ue, -c, /config/ue.yaml]
-      volumeMounts: [{ name: config, mountPath: /config }]
+      volumeMounts: [{ name: config, mountPath: /config }, { name: shared, mountPath: /shared }]$ims_containers
   volumes:
     - { name: config, configMap: { name: ueransim } }
+    - { name: shared, emptyDir: {} }
 POD
   k -n ran wait --for condition=Ready pod/ueransim --timeout 3m >/dev/null || fail "the UERANSIM pod did not start"
   ran_logged() { k -n ran logs ueransim -c "$1" 2>/dev/null | grep "$2" >/dev/null; }
@@ -592,6 +699,47 @@ POD
   vm ping -c 3 -W 2 "$ue_ip" | tail -2
   vm ping -c 3 -W 2 "$ue_ip" >/dev/null || fail "the data network could not ping the UE"
   echo "the UE and the data network ping each other through the UPF"
+  if [ -n "$IMS" ]; then
+    step "IMS: two UEs register through the P-CSCF's Gm and one calls the other"
+    # The P-CSCF, at its Gm address, as the SMF finds it (TS 29.510 PcscfInfo).
+    pcscf_gm() { nrf "/nnrf-disc/v1/nf-instances?target-nf-type=PCSCF&requester-nf-type=AMF" -sf \
+      | jq -e --arg gm "$PCSCF_GM" '[.nfInstances[].pcscfInfoList[]?.gmIpv4Addresses[]?] | index($gm)' >/dev/null; }
+    wait_for "the NRF publishes the P-CSCF's Gm address $PCSCF_GM" pcscf_gm
+    ims_addr() { # <container>: the address of its UE's "ims" session, from the IMS DNN's pool (10.45.128.0/17)
+      k -n ran logs ueransim -c "$1" 2>/dev/null | sed -n 's/.*TUN interface\[[a-z0-9]*, \(10\.45\.[0-9.]*\)\].*/\1/p' \
+        | awk -F. '$3 >= 128' | head -1
+    }
+    has_ims_addr() { test -n "$(ims_addr "$1")"; }
+    wait_for "the UE has its ims session" has_ims_addr ue
+    IMS1=$(ims_addr ue)
+    k -n ran exec ueransim -c ue -- touch /shared/go
+    wait_for "the second UE has its ims session" has_ims_addr ue2
+    IMS2=$(ims_addr ue2)
+    echo "the UEs' ims sessions: $IMS1 and $IMS2"
+    ims_ue() { # <supi> <msisdn> <address> <mode…>: the IMS client, in the UEs' pod
+      k -n ran exec ueransim -c ims -- corus-test-ims-ue --imsi "${1#imsi-}" --msisdn "$2" \
+        --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+        --local "$3" --pcscf "$PCSCF_GM:5060" "${@:4}"
+    }
+    ims_ue imsi-001010000000002 15551230002 "$IMS2" answer > "$WORK/ims-ue2.log" 2>&1 &
+    answering=$!
+    PIDS+=("$answering")
+    wait_for "the second UE registered with the IMS" grep -q "^registered" "$WORK/ims-ue2.log"
+    called=0
+    ims_ue imsi-001010000000001 15551230001 "$IMS1" call --to tel:+15551230002 > "$WORK/ims-ue1.log" 2>&1 || called=$?
+    answered=0
+    wait "$answering" || answered=$?
+    echo "caller:"; sed 's/^/  /' "$WORK/ims-ue1.log"
+    echo "callee:"; sed 's/^/  /' "$WORK/ims-ue2.log"
+    [ "$called" = 0 ] || fail "the IMS call failed: $(grep failed "$WORK/ims-ue1.log" | head -1)"
+    [ "$answered" = 0 ] || fail "the IMS callee failed: $(grep failed "$WORK/ims-ue2.log" | head -1)"
+    grep -q "call ended by the caller" "$WORK/ims-ue2.log" || fail "the callee did not see the call end"
+    registrations() { k -n vnf-pcscf logs deploy/corus-pcscf 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -c "UE registered"; }
+    [ "$(registrations)" -ge 2 ] || fail "the P-CSCF registered $(registrations) UEs, not 2"
+    wait_for "the P-CSCF had the call's media authorised over N5" logged pcscf "media authorised"
+    wait_for "the PCF authorised the call's application session" logged pcf "application session authorised"
+    echo "two UEs registered with the IMS through the P-CSCF's Gm, and one called the other, with the call's QoS from the PCF"
+  fi
   # The services that require tokens were reached with the NRF's, for the
   # operations allowed: the AMF's to the AUSF, the AUSF's to the UDM, the
   # SMF's to the AMF; and the NRF's own, for discovery.

@@ -41,13 +41,14 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   - the store, a PostgreSQL StatefulSet with a volume, which holds the
     NF's managed objects and, for the UDR and the UDSF, their data.
 - **External connection points,** which are Services:
-  - SBI: 443 (https) for every NF but the UPF, the I-CSCF and the P-CSCF;
+  - SBI: 443 (https) for every NF but the UPF and the I-CSCF (the
+    P-CSCF's takes the PCF's N5 notifications). The I-CSCF, a client of
+    others' SBIs only, still has the SBI certificate (`sbi-client`);
   - provisioning MnS: 8080 (https);
   - the AMF's N2: 38412/SCTP;
   - the SMF's and the UPF's N4: 8805/UDP;
   - the CSCFs' SIP (Mw): 5060, over UDP and TCP, one Service port each
     (`sip`, `sip-tcp`);
-  - the P-CSCF's N5 notifications from the PCF: 80 (http);
   - the UDR's Ud for the HSSs: 389 (LDAP).
 - **The UPF's N3 and N6** are its pod's interfaces `n3` and `n6` on
   secondary networks:
@@ -177,7 +178,8 @@ This checks the package as an NFVO onboards it:
 ### Test on Kubernetes
 
 `test/k8s/build.sh` builds what the test needs:
-- every NF's image, PostgreSQL's, and the test's UERANSIM (`test/k8s/ueransim`);
+- every NF's image, PostgreSQL's, the test's UERANSIM (`test/k8s/ueransim`)
+  and its IMS client (`corus-test-ims-ue`, the Containerfile's `ims-ue`);
 - a throwaway CA and package signer;
 - every NF's package.
 
@@ -203,12 +205,18 @@ The test passes when all of these hold:
   certificate names;
 - every NF but the NRF and the UPF registers with the NRF at its SBI
   Service's address and by its FQDN, which the EM provisions and the
-  cluster DNS names, standing in for the operator's;
+  cluster DNS names, standing in for the operator's (the I-CSCF, which
+  serves no SBI, by its FQDN);
 - the UPF attaches XDP to N3 and N6, routes uplink to N6's gateway, and
   is associated with the SMF;
 - a UE attaches through UERANSIM's gNB (N2 to the AMF's Service, N3 on the
   N3 network), gets a PDU session, and pings the data network (the node,
   N6's gateway), which pings it back;
+- with the IMS NFs, a second UE attaches; both open their "ims" sessions,
+  register with the IMS through the P-CSCF's Gm (on the N6 bridge, which
+  the NRF publishes in its PcscfInfo), and one calls the other: the
+  P-CSCF has the call's media authorised by the PCF over N5, and the HSS
+  reaches the UDR over Ud with the password both VNFs were given;
 - the SCP, the 5G-EIR and the AMF, scaled out to two workers, serve the
   same managed objects and ID from both, and a change made through one
   reaches the other; the UE's requests go through both SCP workers; the
