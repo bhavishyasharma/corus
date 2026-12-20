@@ -636,17 +636,15 @@ NAD
   fi
   k -n ran create configmap ueransim --from-file="$HERE/ueransim/gnb.yaml" --from-file="$WORK/ue.yaml" \
     --from-file="$WORK/ue2.yaml" >/dev/null
-  # With the IMS: the second UE, which starts when told (after the first
-  # has its sessions, uesimtun0 and 1), and the
-  # IMS client, which shares the UEs' interfaces in the pod.
+  # With the IMS: the second UE, in the first's container, which starts
+  # when told (after the first has its sessions, uesimtun0 and 1). They
+  # share its /etc/iproute2/rt_tables, where UERANSIM numbers the routing
+  # tables of their interfaces. And the IMS client, which shares the UEs'
+  # interfaces in the pod.
+  ue_command="[nr-ue, -c, /config/ue.yaml]"
   ims_containers=""
+  [ -z "$IMS" ] || ue_command="[sh, -c, 'nr-ue -c /config/ue.yaml & until [ -e /tmp/second ]; do sleep 1; done; nr-ue -c /config/ue2.yaml & wait']"
   [ -z "$IMS" ] || ims_containers="
-    - name: ue2
-      image: docker.io/library/corus-test-ueransim:v3.2.7
-      imagePullPolicy: Never
-      securityContext: { privileged: true }
-      command: [sh, -c, 'until [ -e /shared/go ]; do sleep 1; done; exec nr-ue -c /config/ue2.yaml']
-      volumeMounts: [{ name: config, mountPath: /config }, { name: shared, mountPath: /shared }]
     - name: ims
       image: docker.io/library/corus-test-ims-ue:0.1.0
       imagePullPolicy: Never"
@@ -673,11 +671,10 @@ spec:
       image: docker.io/library/corus-test-ueransim:v3.2.7
       imagePullPolicy: Never
       securityContext: { privileged: true }
-      command: [nr-ue, -c, /config/ue.yaml]
-      volumeMounts: [{ name: config, mountPath: /config }, { name: shared, mountPath: /shared }]$ims_containers
+      command: $ue_command
+      volumeMounts: [{ name: config, mountPath: /config }]$ims_containers
   volumes:
     - { name: config, configMap: { name: ueransim } }
-    - { name: shared, emptyDir: {} }
 POD
   k -n ran wait --for condition=Ready pod/ueransim --timeout 3m >/dev/null || fail "the UERANSIM pod did not start"
   ran_logged() { k -n ran logs ueransim -c "$1" 2>/dev/null | grep "$2" >/dev/null; }
@@ -709,21 +706,21 @@ POD
     pcscf_gm() { nrf "/nnrf-disc/v1/nf-instances?target-nf-type=PCSCF&requester-nf-type=AMF" -sf \
       | jq -e --arg gm "$PCSCF_GM" '[.nfInstances[].pcscfInfoList[]?.gmIpv4Addresses[]?] | index($gm)' >/dev/null; }
     wait_for "the NRF publishes the P-CSCF's Gm address $PCSCF_GM" pcscf_gm
-    ims_addr() { # <container>: the address of its UE's "ims" session, from the IMS DNN's pool (10.45.128.0/17)
-      k -n ran logs ueransim -c "$1" 2>/dev/null | sed -n 's/.*TUN interface\[[a-z0-9]*, \(10\.45\.[0-9.]*\)\].*/\1/p' \
-        | awk -F. '$3 >= 128' | head -1
+    ims_addr() { # [address]: an "ims" session's address, from the IMS DNN's pool (10.45.128.0/17), but this one
+      k -n ran logs ueransim -c ue 2>/dev/null | sed -n 's/.*TUN interface\[[a-z0-9]*, \(10\.45\.[0-9.]*\)\].*/\1/p' \
+        | awk -F. '$3 >= 128' | grep -vxF "${1:-none}" | head -1
     }
-    has_ims_addr() { test -n "$(ims_addr "$1")"; }
-    ims_session() { # <container> <what>: its UE's ims session, or why not (its log)
-      wait_for_quietly has_ims_addr "$1" && return
-      k -n ran logs ueransim -c "$1" 2>/dev/null | grep -iE "PDU session|reject|error" | tail -8 | sed "s/^/  $1: /"
-      fail "$2 has no ims session"
+    has_ims_addr() { test -n "$(ims_addr "$@")"; }
+    ims_session() { # <what> [address]: a UE's ims session, or why not (the UEs' log)
+      wait_for_quietly has_ims_addr "${@:2}" && return
+      k -n ran logs ueransim -c ue 2>/dev/null | grep -iE "PDU session|reject|error" | tail -8 | sed "s/^/  ue: /"
+      fail "$1 has no ims session"
     }
-    ims_session ue "the UE"
-    IMS1=$(ims_addr ue)
-    k -n ran exec ueransim -c ue -- touch /shared/go
-    ims_session ue2 "the second UE"
-    IMS2=$(ims_addr ue2)
+    ims_session "the UE"
+    IMS1=$(ims_addr)
+    k -n ran exec ueransim -c ue -- touch /tmp/second
+    ims_session "the second UE" "$IMS1"
+    IMS2=$(ims_addr "$IMS1")
     echo "the UEs' ims sessions: $IMS1 and $IMS2"
     ims_ue() { # <supi> <msisdn> <address> <mode…>: the IMS client, in the UEs' pod
       k -n ran exec ueransim -c ims -- corus-test-ims-ue --imsi "${1#imsi-}" --msisdn "$2" \
