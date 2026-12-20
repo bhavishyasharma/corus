@@ -704,6 +704,16 @@ POD
   echo "the UE and the data network ping each other through the UPF"
   if [ -n "$IMS" ]; then
     step "IMS: two UEs register through the P-CSCF's Gm and one calls the other"
+    # The P-CSCF's Gm is a veth here, which leaves the TCP/UDP checksum of
+    # what it sends to be filled in later (checksum offload): the XDP UPF
+    # would tunnel its packets unfilled, and the UEs drop them (pings pass:
+    # ICMP's checksum is filled in). Fill it in when sent, as a real NIC's
+    # would be, as the lab does (lab/netns.sh).
+    cid=$(k -n vnf-pcscf get pod -l app.kubernetes.io/component=pcscf \
+      -o jsonpath='{.items[0].status.containerStatuses[0].containerID}' | sed 's#.*://##')
+    pid=$(vm sudo k3s crictl inspect --output go-template --template '{{.info.pid}}' "$cid")
+    vm sudo nsenter -t "$pid" -n ethtool -K gm tx off >/dev/null || fail "turning off the checksum offload of the P-CSCF's gm"
+    echo "the P-CSCF's gm fills in its checksums"
     # The P-CSCF, at its Gm address, as the SMF finds it (TS 29.510 PcscfInfo).
     pcscf_gm() { nrf "/nnrf-disc/v1/nf-instances?target-nf-type=PCSCF&requester-nf-type=AMF" -sf \
       | jq -e --arg gm "$PCSCF_GM" '[.nfInstances[].pcscfInfoList[]?.gmIpv4Addresses[]?] | index($gm)' >/dev/null; }

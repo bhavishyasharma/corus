@@ -72,6 +72,11 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     same address.
   - It installs the security associations with `ip xfrm`: the cluster
     must admit the capability `NET_ADMIN`.
+  - The Gm network must deliver what the P-CSCF sends with its TCP/UDP
+    checksums filled in, as a NIC does: the UPF's XDP tunnels packets as
+    they come. On a veth (a bridge network, as in the Kubernetes test),
+    checksum offload leaves them unfilled; the test turns it off on the
+    pod's `gm` (`ethtool -K gm tx off`, so the node needs `ethtool`).
 - **Ud between the HSS and the UDR** (TS 29.335): the HSS binds with the
   name its managed objects give and the password of the chart value
   `settings.udPassword`; the UDR admits the front ends of

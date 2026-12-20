@@ -227,9 +227,10 @@ jobs:
       - uses: azure/setup-helm@v4
         with:
           version: v3.16.4
-      - name: SCTP (the AMF's N2)
+      - name: SCTP (the AMF's N2); ethtool (the P-CSCF's Gm)
         run: |
           sudo apt-get update -q
+          sudo apt-get install -y -q ethtool
           sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" || true
           sudo modprobe sctp
       - name: k3s
