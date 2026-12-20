@@ -718,13 +718,20 @@ POD
       k -n ran logs ueransim -c ue 2>/dev/null | grep -iE "PDU session|reject|error" | tail -8 | sed "s/^/  ue: /"
       fail "$1 has no ims session"
     }
-    ims_fail() { # <what>: the IMS clients' output and the IMS NFs' last warnings, then fail
+    ims_fail() { # <what>: what the IMS clients said, the IMS NFs' last log lines and the Gm path, then fail
       local f nf
+      trap - ERR; set +e
       for f in "$WORK"/ims-ue*.log; do [ -s "$f" ] && sed "s/^/  $(basename "$f" .log): /" "$f"; done
       for nf in pcscf icscf scscf hss udm pcf; do
         k -n "vnf-$nf" logs "deploy/corus-$nf" --tail=400 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
-          | grep -E "WARN|ERROR" | tail -6 | cut -c1-300 | sed "s/^/  $nf: /"
+          | grep -v "store cannot be reached" | tail -12 | cut -c1-300 | sed "s/^/  $nf: /"
       done
+      echo "  the P-CSCF's addresses and routes:"
+      k -n vnf-pcscf exec deploy/corus-pcscf -- ip -4 -o addr 2>&1 | sed 's/^/    /'
+      k -n vnf-pcscf exec deploy/corus-pcscf -- ip -4 route 2>&1 | sed 's/^/    /'
+      echo "  the UE ($IMS2) to the Gm address: $(k -n ran exec ueransim -c ue -- ping -c 2 -W 2 -I "$IMS2" "$PCSCF_GM" 2>&1 | grep -E 'packets|bind|error' | head -1)"
+      echo "  the node to the Gm address: $(vm ping -c 2 -W 2 "$PCSCF_GM" 2>&1 | grep packets)"
+      echo "  the node to the UE's ims address: $(vm ping -c 2 -W 2 "$IMS2" 2>&1 | grep packets)"
       fail "$1"
     }
     ims_session "the UE"
@@ -736,12 +743,14 @@ POD
     ims_ue() { # <supi> <msisdn> <address> <mode…>: the IMS client, in the UEs' pod
       k -n ran exec ueransim -c ims -- corus-test-ims-ue --imsi "${1#imsi-}" --msisdn "$2" \
         --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
-        --local "$3" --pcscf "$PCSCF_GM:5060" "${@:4}"
+        --local "$3" --pcscf "$PCSCF_GM:5060" --wait 60 "${@:4}"
     }
     ims_ue imsi-001010000000002 15551230002 "$IMS2" answer > "$WORK/ims-ue2.log" 2>&1 &
     answering=$!
     PIDS+=("$answering")
-    wait_for_quietly grep -q "^registered" "$WORK/ims-ue2.log" || ims_fail "the second UE registered with the IMS"
+    registered_or_gave_up() { grep -qE "^(registered|failed)|panicked" "$WORK/ims-ue2.log"; }
+    wait_for_quietly registered_or_gave_up
+    grep -q "^registered" "$WORK/ims-ue2.log" || ims_fail "the second UE registered with the IMS"
     called=0
     ims_ue imsi-001010000000001 15551230001 "$IMS1" call --to tel:+15551230002 > "$WORK/ims-ue1.log" 2>&1 || called=$?
     answered=0
