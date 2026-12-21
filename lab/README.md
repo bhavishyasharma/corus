@@ -86,7 +86,9 @@ address, the first calls the second, the P-CSCF asks the PCF for the
 call's QoS over N5, and the caller hangs up (`ims-ue1.log`,
 `ims-ue2.log`). The second UE then switches off. UERANSIM does not ask for
 P-CSCF addresses, so the client is given 10.201.0.1; `run.sh` checks the
-NRF gives the SMF that address.
+NRF gives the SMF that address. The Kubernetes test (`deploy/test/k8s`,
+[deploy/README.md](../deploy/README.md)) runs the same IMS scenario on the
+VNF packages, the P-CSCF's Gm on a bridge network beside N6.
 UERANSIM does not ask for SMS, so SMS over NAS is tested in process only
 (`nf/amf/tests/sms.rs`). UERANSIM has no handover, so Xn and N2 handover are tested in process only
 (`nf/amf/tests/handover.rs`). The UPF holds the downlink packets for the idle UE, so

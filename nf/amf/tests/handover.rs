@@ -1312,7 +1312,7 @@ async fn nas_not_delivered_for_a_handover_is_sent_again() {
     deregister_through(&mut target, &mut ue, amf_id, TARGET_RAN_ID, guti).await;
 }
 
-// ---- N2 handover to another AMF's gNB (ADR 0020 §3) --------------------
+// ---- N2 handover to another AMF's gNB (ADR 0022 §3) --------------------
 
 /// The AMF Set ID of the target AMF.
 const TARGET_SET: u16 = 2;

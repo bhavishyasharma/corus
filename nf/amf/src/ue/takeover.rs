@@ -1,5 +1,5 @@
 //! A UE that another AMF of the set served, taken over (TS 23.501
-//! §5.21.2.1; ADR 0020 §1). The UE came to this AMF with that AMF's
+//! §5.21.2.1; ADR 0022 §1). The UE came to this AMF with that AMF's
 //! 5G-GUTI or 5G-S-TMSI, and this AMF restored its context from the UDSF.
 //! What named the other AMF is moved to this one:
 //!

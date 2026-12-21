@@ -1,5 +1,5 @@
 //! A UE that comes from an AMF of another set (TS 23.502 §4.2.2.2.2 steps
-//! 4, 5 and 21; ADR 0020 §2).
+//! 4, 5 and 21; ADR 0022 §2).
 //!
 //! **The new AMF.** A REGISTRATION REQUEST with another AMF's 5G-GUTI: the
 //! AMF finds that AMF through the NRF by the GUTI's GUAMI and asks it for

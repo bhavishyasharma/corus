@@ -1,4 +1,4 @@
-# ADR 0020: AMF change
+# ADR 0022: AMF change
 
 - Status: accepted
 - Date: 2026-12-15

@@ -94,6 +94,62 @@ endpoint classes, so a CSCF's SIP name and listening address are in its
 vendor data (`corus-pcscf`, `corus-icscf`, `corus-scscf`), with the
 listening port checked against the VNF descriptor's `sip` port.
 
+### Deployment
+
+The IMS NFs' VNF packages (`deploy/vnf/hss`, `icscf`, `scscf`, `pcscf`)
+follow ADR 0006: one worker VDU and its store, a Service per interface,
+the managed addresses the Services', the NF listening on all the pod's.
+The CSCFs keep runtime state in their workers (registrations, security
+associations, dialogs), so each has one worker; so, for now, does the
+HSS. What is particular to the IMS:
+
+- **SIP over UDP and TCP.** A CSCF's `sip` interface is one port over
+  both (RFC 3261 §18.1.1: TCP for requests too large for UDP): a package
+  interface may name several protocols, which become a container and
+  Service port each (`sip`, `sip-tcp`) and a `portData` each in the VNFD.
+- **The P-CSCF's Gm is on a secondary network.** UEs in the IMS DNN reach
+  it through the UPF's N6, and must see its own address: its IPsec
+  security associations name it (TS 33.203 §7), so a Service will not do.
+  Gm is a VduCp, attached through Multus as the UPF's N3 and N6 are (ADR
+  0006); Mw (the `sip` Service) and its SBI are Services. The P-CSCF
+  listens for SIP on all the pod's addresses. The managed `sip.bind`
+  address is the gm interface's: the NRF publishes it as its Gm address
+  (`PcscfInfo`, which the SMF gives UEs), and the P-CSCF takes Routes that
+  name it as its own.
+- **The Gm network delivers filled-in checksums.** The UPF's XDP tunnels
+  packets as they come. A NIC fills in TCP/UDP checksums as it sends; a
+  veth leaves them to be filled in later (checksum offload), and UEs drop
+  what arrives unfilled. On a bridge network of veths, as in the
+  Kubernetes test and the lab, the offload is turned off on the sending
+  interface.
+- **N5 notifications are the P-CSCF's SBI.** The PCF's notifications
+  (TS 29.514) come to the P-CSCF's `sbi` interface, over TLS with its SBI
+  certificate; its callback URI names the scheme its server serves. Its
+  NRF profile has its SBI address, its Gm address only in `PcscfInfo`.
+- **The I-CSCF is an SBI client only.** It serves no SBI but registers
+  with the NRF and asks the HSS, both over mutually authenticated TLS: its
+  package (`sbi-client`) has the SBI certificate, its identity, without a
+  Service to name.
+- **Ud credentials are deployment settings.** TS 29.335 §6.1.1 has front
+  ends bind with LDAP simple authentication, and no NRM attribute holds
+  the credentials, which are secrets anyway. The UDR's `udFrontEnds` and
+  the HSS's `udPassword` are deployment settings of the two VNFs, which
+  the operator sets alike; the bind name is managed data (vendor data
+  `corus-hss`). The HSS refuses an empty password, and the UDR admits no
+  one until it has one.
+- **An HSS needs the UDM's IMS AKA vectors.** Where the UDM restricts
+  `nudm-ueau` by NF type (`allowedOperationsPerNfType`, TS 29.510), it
+  must allow the HSS `nudm-ueau:hss-security-information:generate-av:invoke`.
+
+Two tests run the IMS through the core, with `corus-test-ims-ue` as the
+UEs' SIP client (UERANSIM has none): in the lab (`lab/run.sh`), and on
+Kubernetes from the VNF packages (`deploy/test/k8s/run.sh`), with every
+SBI exchange over mutually authenticated TLS. In each, two UEs open
+"ims" sessions, register with IMS AKA through the P-CSCF and one calls
+the other, the P-CSCF asking the PCF over N5 for the call's QoS. The
+`ims-ipsec` CI job tests the P-CSCF's IPsec with UEs, which the two do
+not use.
+
 ### Shared crates
 
 - **`ims/crates/sip` (`corus-sip`).** The SIP stack:
@@ -143,6 +199,9 @@ The media plane follows the order below:
    does not come into play.
 
 ### Build order
+
+Steps 1 to 4 are done (2026-12-21), with the packages and tests above;
+step 5 is next.
 
 1. **`ims/crates/sip`:** messages, then transactions and transports.
 2. **`nf/hss`, with Ud on the UDR (ADR 0020):**

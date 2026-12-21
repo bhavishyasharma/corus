@@ -745,7 +745,7 @@ impl Ue {
         }
 
         // A 5G-GUTI of another AMF's: the UE's context from it, which spares
-        // asking for its identity and authenticating it (ADR 0020 §2).
+        // asking for its identity and authenticating it (ADR 0022 §2).
         let transfer = match mobile_identity {
             MobileIdentity::Guti(guti) if !self.emergency => {
                 self.transfer_from(guti, initial_nas, kind == corus_nas::gmm::RegistrationType::INITIAL)

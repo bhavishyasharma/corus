@@ -359,7 +359,7 @@ log, so the gNB waits for an answer that never comes.
   UE that comes with another AMF's 5G-GUTI, and CreateUEContext for an N2
   handover to another AMF. Today such a UE is asked for its SUCI and
   authenticated anew, and a handover to another AMF's gNB fails. Decided in
-  [ADR 0020](adr/0020-amf-change.md), delivered as F3a (same AMF Set,
+  [ADR 0022](adr/0022-amf-change.md), delivered as F3a (same AMF Set,
   through the UDSF), F3b (UEContextTransfer) and F3c (CreateUEContext).
   - [x] **F3a** Within the AMF Set: a GUTI or 5G-S-TMSI of the set with
     another AMF Pointer is looked up in the UDSF by (AMF Pointer, 5G-TMSI)
@@ -376,7 +376,7 @@ log, so the gNB waits for an answer that never comes.
     29.503 §5.3.2.2.2), hence the check at expiry; event exposure
     subscriptions and N1 message subscriptions live in the old AMF's
     memory and are not moved.
-  - [x] **F3b** UEContextTransfer and RegistrationStatusUpdate (ADR 0020
+  - [x] **F3b** UEContextTransfer and RegistrationStatusUpdate (ADR 0022
     §2, `ue/transfer.rs`, `comm.rs`). New AMF: a REGISTRATION REQUEST with
     another AMF's 5G-GUTI finds that AMF through the NRF by GUAMI and asks
     for the context with the request as sent; with it, no identity
@@ -396,7 +396,7 @@ log, so the gNB waits for an answer that never comes.
     comes (the old AMF keeps the UE as it was); event exposure
     subscriptions are not transferred; `MOBI_REG_UE_VALIDATED` is
     refused.
-  - [x] **F3c** CreateUEContext for an inter-AMF N2 handover (ADR 0020
+  - [x] **F3c** CreateUEContext for an inter-AMF N2 handover (ADR 0022
     §3, `ue/relocation.rs`). Source AMF: HANDOVER REQUIRED for a target no
     worker has finds another AMF serving the target TAI through the NRF
     and sends `PUT …/ue-contexts/{supi}` with the UE context, target,

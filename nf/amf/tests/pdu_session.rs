@@ -1602,7 +1602,7 @@ async fn a_service_request_from_another_amf_set_is_rejected() {
     assert_eq!(reject.body, GmmBody::ServiceReject { cause: 9 });
 }
 
-// ---- AMF change across AMF Sets (ADR 0020 §2) ------------------------
+// ---- AMF change across AMF Sets (ADR 0022 §2) ------------------------
 
 /// The AMF Set ID of the new AMF in the tests below.
 const OTHER_SET: u16 = 2;

@@ -169,7 +169,7 @@ impl Ue {
         tracing::info!(amf_ue_ngap_id = source_id, supi = ?self.supi, "handover required");
         let target = required.target.as_deref().and_then(|t| self.amf.gnb_by_id(t));
         let Some(target) = target else {
-            // Another AMF's gNB, if any (ADR 0020 §3).
+            // Another AMF's gNB, if any (ADR 0022 §3).
             return self.handover_to_another_amf(required).await;
         };
 

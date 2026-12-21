@@ -1,6 +1,7 @@
 # corus
 
-An open source 5G Standalone core network in Rust.
+An open source 5G Standalone core network in Rust, with an IMS (HSS,
+I-CSCF, S-CSCF and P-CSCF) for voice over NR.
 
 Status: early design. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture and repository layout.
 
@@ -13,6 +14,10 @@ cargo build
 The UPF and the N2 (SCTP) transport are Linux-only. Everything else builds on macOS.
 
 Each network function builds its own binary, for example `target/debug/corus-amf`.
+
+[`lab/`](lab/README.md) runs the core and the IMS with UERANSIM on Linux;
+[`deploy/`](deploy/README.md) packages each NF as a VNF and tests the
+packages on Kubernetes.
 
 ## Testing
 

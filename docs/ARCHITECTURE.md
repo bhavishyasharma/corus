@@ -101,6 +101,15 @@ subscription as is. The UPF reports each session's
 traffic to the SMF (a volume URR, periodically and when the session ends)
 and enforces its Session-AMBR (the QER's MBR).
 
+The IMS (ADR 0020, ADR 0021) runs beside the core, over the SBI alone: the
+HSS (`nf/hss`), whose subscribers are in the UDR over Ud, and the I-CSCF,
+S-CSCF and P-CSCF (`ims/`). A UE opens a PDU session to the IMS DNN, for
+which the SMF finds a P-CSCF through the NRF and gives the UE its address;
+the UE registers with IMS AKA (the HSS getting its vectors from the UDM),
+optionally with IPsec to the P-CSCF, and makes calls, whose QoS the P-CSCF
+asks the PCF for over N5. The lab and the Kubernetes test run two UEs that
+register and call (with `corus-test-ims-ue` as their SIP client).
+
 ## System view
 
 ```mermaid
@@ -410,6 +419,7 @@ when the specs are updated.
 | UPF datapath | eBPF (XDP) with `aya`, no userspace datapath |
 | Management | SA5 NRMs and provisioning MnS (TS 28.532), served by each NF |
 | NF APIs | Only what the 3GPP specifications define |
+| IMS | Its own NFs over the SBI, no Diameter; the HSS's data in the UDR over Ud ([ADR 0020](adr/0020-hss-and-ims-subscriber-data.md), [ADR 0021](adr/0021-ims-network-functions.md)) |
 | Subscriber provisioning | `corus-console`, writing the store in TS 29.505 models ([ADR 0005](adr/0005-subscriber-provisioning.md)) |
 | SBI and management models | Generated with `typify` ([ADR 0002](adr/0002-sbi-and-management-models.md)) |
 | NGAP codec | Generated with `hampi` ([ADR 0001](adr/0001-ngap-codec.md)) |
