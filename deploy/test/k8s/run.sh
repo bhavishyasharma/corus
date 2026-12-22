@@ -298,6 +298,10 @@ NAD
     values=(-f "$WORK/udr-values.yaml")
   fi
   if [ "$nf" = hss ]; then values=(--set "settings.udPassword=$UD_PASSWORD"); fi
+  # The test's node is one small machine (a CI runner's 4 CPUs) for every
+  # VNF, whose CPU requests together exceed it: the VNFM requests less
+  # than the VNFDs do, leaving the limits as they are.
+  values+=(--set resources.requests.cpu=20m --set store.resources.requests.cpu=20m)
   "$HELM" install "$nf" "$WORK/$nf"/Artifacts/Charts/*.tgz -n "vnf-$nf" --create-namespace ${values[@]+"${values[@]}"} >/dev/null
 done
 svc_ip() { k -n "vnf-$1" get svc "corus-$1-$2" -o jsonpath='{.spec.clusterIP}'; }
