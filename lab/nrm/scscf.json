@@ -52,6 +52,9 @@
                   ],
                   "pcscf.ims.mnc001.mcc001.3gppnetwork.org": [
                     "10.201.0.1"
+                  ],
+                  "mmtel.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
                   ]
                 }
               },
@@ -59,6 +62,79 @@
               "icscf": "sip:icscf.ims.mnc001.mcc001.3gppnetwork.org:4060",
               "domains": [
                 "ims.mnc001.mcc001.3gppnetwork.org"
+              ],
+              "ifc-sets": [
+                {
+                  "id": 1,
+                  "ifcs": [
+                    {
+                      "priority": 1,
+                      "appServer": {
+                        "asUri": "sip:mmtel.ims.mnc001.mcc001.3gppnetwork.org:7060",
+                        "sessionContinue": true
+                      },
+                      "trigger": {
+                        "conditionType": "CNF",
+                        "sptList": [
+                          {
+                            "conditionNegated": false,
+                            "sptGroup": [
+                              0
+                            ],
+                            "sipMethod": "REGISTER"
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "priority": 2,
+                      "appServer": {
+                        "asUri": "sip:mmtel.ims.mnc001.mcc001.3gppnetwork.org:7060",
+                        "sessionContinue": true
+                      },
+                      "trigger": {
+                        "conditionType": "CNF",
+                        "sptList": [
+                          {
+                            "conditionNegated": false,
+                            "sptGroup": [
+                              0
+                            ],
+                            "sipMethod": "INVITE"
+                          },
+                          {
+                            "conditionNegated": false,
+                            "sptGroup": [
+                              1
+                            ],
+                            "sessionCase": "ORIGINATING_REGISTERED"
+                          },
+                          {
+                            "conditionNegated": false,
+                            "sptGroup": [
+                              1
+                            ],
+                            "sessionCase": "TERMINATING_REGISTERED"
+                          },
+                          {
+                            "conditionNegated": false,
+                            "sptGroup": [
+                              1
+                            ],
+                            "sessionCase": "TERMINATING_UNREGISTERED"
+                          },
+                          {
+                            "conditionNegated": false,
+                            "sptGroup": [
+                              1
+                            ],
+                            "sessionCase": "ORIGINATING_CDIV"
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
               ]
             }
           }

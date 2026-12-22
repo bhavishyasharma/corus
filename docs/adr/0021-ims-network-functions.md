@@ -266,6 +266,13 @@ step 5 is under way.
      AAnF is the password.
    - A user manages the documents of its own public identities only.
    - HTTPS with a certificate, cleartext without one.
+
+   Then packaging (done 2026-12-22): VNF packages for the MMTel AS and the
+   AAnF, both in the lab and in the Kubernetes test. The S-CSCF's iFCs
+   route the registrations and both sides of the call through the AS, and
+   the AUSF registers AKMA keys with the AAnF, with access tokens.
+   - T-ADS (TS 23.292) waits for a CS domain, which corus does not have.
+   - The VNFD has no certificate for Ut yet, so Ut runs in cleartext there.
 6. **Later:**
    - BGCF and IBCF for SIP trunks;
    - `ims/crates/media` and the IMS-AGW;

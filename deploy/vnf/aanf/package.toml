@@ -1,0 +1,16 @@
+# corus-aanf's VNF (ADR 0006 §2, ADR 0023; deploy/README.md). `cargo xtask
+# package aanf` makes its VNFD and its chart's values from this file.
+product-name = "corus AAnF"
+description = "AKMA Anchor Function"
+class = "AanfFunction"
+
+# Its AKMA contexts are runtime state in its worker: one worker.
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 443
+description = "The AAnF's SBI (HTTP/2 over TLS, TS 29.500) for the AUSF and AFs (Naanf_AKMA)"

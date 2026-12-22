@@ -47,8 +47,11 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   - provisioning MnS: 8080 (https);
   - the AMF's N2: 38412/SCTP;
   - the SMF's and the UPF's N4: 8805/UDP;
-  - the CSCFs' SIP (Mw): 5060, over UDP and TCP, one Service port each
-    (`sip`, `sip-tcp`);
+  - the CSCFs' SIP (Mw) and the MMTel AS's (ISC): 5060, over UDP and
+    TCP, one Service port each (`sip`, `sip-tcp`);
+  - the MMTel AS's Ut: 8443. It is cleartext for now: the VNFD has no
+    certificate for it yet, and the AS serves HTTPS only when its vendor
+    data names one;
   - the UDR's Ud for the HSSs: 389 (LDAP).
 - **The UPF's N3 and N6** are its pod's interfaces `n3` and `n6` on
   secondary networks:
@@ -221,7 +224,11 @@ The test passes when all of these hold:
   register with the IMS through the P-CSCF's Gm (on the N6 bridge, which
   the NRF publishes in its PcscfInfo), and one calls the other: the
   P-CSCF has the call's media authorised by the PCF over N5, and the HSS
-  reaches the UDR over Ud with the password both VNFs were given;
+  reaches the UDR over Ud with the password both VNFs were given; with
+  the MMTel AS, the S-CSCF's iFCs route both sides of the call through it;
+- with the AAnF, the UEs are AKMA subscribers: the AUSF registers their
+  AKMA anchor keys with the AAnF, with an access token from the NRF that
+  allows the AUSF that operation only;
 - the SCP, the 5G-EIR and the AMF, scaled out to two workers, serve the
   same managed objects and ID from both, and a change made through one
   reaches the other; the UE's requests go through both SCP workers; the

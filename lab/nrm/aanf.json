@@ -1,0 +1,54 @@
+{
+  "id": "aanf-0",
+  "attributes": {
+    "userLabel": "corus lab aanf"
+  },
+  "AanfFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "pLMNInfoList": [
+          {
+            "plmnId": {
+              "mcc": "001",
+              "mnc": "01"
+            },
+            "snssai": {
+              "sst": 1
+            }
+          }
+        ]
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7797
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-aanf",
+            "vsDataFormatVersion": "corus-aanf/1",
+            "vsData": {
+              "scp": "http://127.0.0.1:7790",
+              "policy": {
+                "afs": [
+                  "xcap.ims.mnc001.mcc001.3gppnetwork.org"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

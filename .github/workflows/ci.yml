@@ -174,7 +174,7 @@ jobs:
         run: cargo build --release
       - name: Build the NFs
         run: |
-          nfs="nrf udr udm ausf pcf nssf chf smsf eir bsf udsf scp capif nef amf smf upf hss icscf scscf pcscf"
+          nfs="nrf udr udm ausf aanf pcf nssf chf smsf eir bsf udsf scp capif nef amf smf upf hss mmtel-as icscf scscf pcscf"
           cargo build --release $(for nf in $nfs; do echo "-p corus-$nf"; done) -p corus-mns -p corus-ims-test --bins
           mkdir -p lab/out/bin
           for nf in $nfs test-em test-ims-ue; do cp "target/release/corus-$nf" lab/out/bin/; done

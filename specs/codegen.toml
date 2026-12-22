@@ -54,6 +54,7 @@ roots = [
     "TS29503_Nudm_*",
     "TS29504_Nudr_DR",
     "TS29509_Nausf_*",
+    "TS29535_Naanf_AKMA",
     "TS29502_Nsmf_PDUSession",
     "TS29518_Namf_*",
     "TS29511_N5g-eir_EquipmentIdentityCheck",

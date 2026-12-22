@@ -38,7 +38,9 @@
 # Gm is a bridge network beside N6, a second UE attaches, both open their
 # "ims" sessions, register with the IMS through the P-CSCF and one calls
 # the other, with the call's QoS from the PCF (as lab/run.sh does), the IMS
-# client running in their pod.
+# client running in their pod. With the MMTel AS, the S-CSCF's iFCs route
+# the registrations and the call through it; with the AAnF, the UEs are
+# AKMA subscribers and the AUSF registers their AKMA keys with it.
 # The NRF's certificate is renewed: it serves the new one without a
 # restart. The AMF's pod and then its store's are deleted: it comes back
 # with the same managed objects and NF Instance ID, without the EM, and
@@ -125,7 +127,7 @@ chmod 600 "$KUBECONFIG"
 k() { kubectl "$@"; }
 # The NFs in the order the EM configures them: the NRF first, the SCP that
 # the others' requests go through, then the rest (as lab/run.sh does).
-ORDER="upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef hss scscf icscf pcscf smf amf"
+ORDER="upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as scscf icscf pcscf smf amf"
 # The UPF's addresses on the test's N3 and N6 networks.
 UPF_N3=10.210.3.10; UPF_N6=10.210.6.10; DN_GATEWAY=10.210.6.1
 # The test gNB's address on N3.
@@ -314,6 +316,7 @@ sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID, ty
   if has_svc "$1" sbi; then san="$san,IP:$(svc_ip "$1" sbi),DNS:$(svc_dns "$1" sbi)"; fi
   k -n "vnf-$1" get svc "corus-$1-workers" >/dev/null 2>&1 && san="$san,DNS:*.corus-$1-workers.vnf-$1.svc"
   local nf_type; nf_type=$(echo "$1" | tr a-z A-Z); [ "$1" = eir ] && nf_type=5G_EIR
+  [ "$1" = mmtel-as ] && nf_type=IMS_AS
   issue sba "$2" "corus-$1-sbi" "$san" "$nf_type"
 }
 step "VNFM: the VNFs' certificates from the operator's CAs"
@@ -372,12 +375,13 @@ em() { # <nf> <curl args…>: the EM's request to the NF's MnS, through its port
   em_curl --resolve "$(svc_dns "$nf" mns):$(port "$nf"):127.0.0.1" "$@"
 }
 
-# The CSCFs' names, at their sip Services.
+# The CSCFs' and the MMTel AS's names, at their sip Services.
 ims_hosts() {
-  local out="{}" nf
-  for nf in icscf scscf pcscf; do
+  local out="{}" nf host
+  for nf in icscf scscf pcscf mmtel-as; do
     has "$nf" || continue
-    out=$(echo "$out" | jq --arg h "$nf.$IMS_DOMAIN" --arg ip "$(svc_ip "$nf" sip)" '. + {($h): [$ip]}')
+    host=$nf; [ "$nf" = mmtel-as ] && host=mmtel
+    out=$(echo "$out" | jq --arg h "$host.$IMS_DOMAIN" --arg ip "$(svc_ip "$nf" sip)" '. + {($h): [$ip]}')
   done
   echo "$out"
 }
@@ -402,7 +406,9 @@ for nf in $NFS; do
   # services require OAuth 2.0 access tokens from the NRF (oauth2Required,
   # TS 33.501 §13.4.1); the first three allow each consumer's NF type only
   # the operations it uses (allowedOperationsPerNfType, TS 29.510): the
-  # UDM's authentication the AUSF's, and the HSS's IMS AKA vectors.
+  # UDM's authentication the AUSF's, and the HSS's IMS AKA vectors. The
+  # AAnF's AKMA service too (TS 33.535): the AUSF registers anchor keys,
+  # the MMTel AS (an AF, for Ut) gets application keys.
   n1n2='["namf-comm:n1-n2-messages"]'
   case "$nf" in
     ausf) oauth='{"nausf-auth": {"AMF": ["nausf-auth:ue-authentications"]}}' ;;
@@ -411,6 +417,7 @@ for nf in $NFS; do
     amf) oauth="{\"namf-comm\": {\"SMF\": $n1n2, \"PCF\": $n1n2, \"SMSF\": $n1n2}}" ;;
     nrf) oauth='{"nnrf-nfm": null, "nnrf-disc": null}' ;;
     udsf) oauth='{"nudsf-dr": null}' ;;
+    aanf) oauth='{"naanf-akma": {"AUSF": ["naanf-akma:anchorkey"], "IMS_AS": ["naanf-akma:applicationkeyget"]}}' ;;
     *) oauth='{}' ;;
   esac
   jq --arg sbi "$sbi" --arg n2 "$n2" --arg n4 "$n4" --arg scp "$scp_url" --arg upf_n4 "$upf_n4" \
@@ -433,18 +440,21 @@ for nf in $NFS; do
   # The IMS NFs: SIP on 5060 at each CSCF's sip Service (the P-CSCF's at
   # its Gm address), the CSCFs named by those Services, the S-CSCF's and the
   # P-CSCF's trust domain the cluster's pods; the HSS's Ud at the UDR's ud
-  # Service; the P-CSCF's N5 notifications at its SBI.
-  case "$nf" in hss|scscf|icscf|pcscf)
-    case "$nf" in pcscf) bind="$PCSCF_GM:5060" ;; icscf|scscf) bind="$(svc_ip "$nf" sip):5060" ;; *) bind="" ;; esac
+  # Service; the P-CSCF's N5 notifications at its SBI; the MMTel AS's Ut at
+  # its ut Service, on 8443.
+  case "$nf" in hss|scscf|icscf|pcscf|mmtel-as)
+    case "$nf" in pcscf) bind="$PCSCF_GM:5060" ;; icscf|scscf|mmtel-as) bind="$(svc_ip "$nf" sip):5060" ;; *) bind="" ;; esac
     ud=""; has udr && ud="$(svc_ip udr ud):389"
     n5=""; has pcscf && n5="$(svc_ip pcscf sbi):443"
-    sed 's/:4060/:5060/g; s/:6060/:5060/g' "$WORK/$nf.json" \
-      | jq --argjson hosts "$(ims_hosts)" --arg bind "$bind" --arg pods "$POD_CIDR" --arg ud "$ud" --arg n5 "$n5" '
+    ut=""; [ "$nf" = mmtel-as ] && ut="$(svc_ip mmtel-as ut):8443"
+    sed 's/:4060/:5060/g; s/:6060/:5060/g; s/:7060/:5060/g' "$WORK/$nf.json" \
+      | jq --argjson hosts "$(ims_hosts)" --arg bind "$bind" --arg pods "$POD_CIDR" --arg ud "$ud" --arg n5 "$n5" --arg ut "$ut" '
         (.. | objects | select(has("vsData")) | .vsData) |= (
           (if has("sip") then .sip.hosts = $hosts | .sip.bind = $bind else . end)
           | (if .sip.trusted then .sip.trusted = [$pods] else . end)
           | (if has("ud") then .ud.addr = $ud else . end)
-          | (if has("n5") then .n5.bind = $n5 else . end))' > "$WORK/$nf.ims.json"
+          | (if has("n5") then .n5.bind = $n5 else . end)
+          | (if has("ut") then .ut.bind = $ut else . end))' > "$WORK/$nf.ims.json"
     mv "$WORK/$nf.ims.json" "$WORK/$nf.json"
   esac
   # The SCP has no PLMN to find the NRF from: provision it (TS 23.003 §28.3.2.3.1).
@@ -599,6 +609,10 @@ if has amf && has upf && has smf && has udr; then
   IMS=""
   if has hss && has scscf && has icscf && has pcscf; then IMS=1; fi
   dnns=(--dnn internet); [ -z "$IMS" ] || dnns+=(--dnn ims)
+  # With the AAnF, AKMA subscribers (TS 33.535); with the MMTel AS, IMS
+  # subscriptions with the S-CSCF's iFC set 1 (lab/nrm/scscf.json).
+  ! has aanf || dnns+=(--akma)
+  ifc=(); ! has mmtel-as || ifc=(--ifc-set 1)
   udr_cli() { k -n vnf-udr exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" >/dev/null 2>&1; }
   udr_cli subscriber add --supi imsi-001010000000001 \
     --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
@@ -610,7 +624,7 @@ if has amf && has upf && has smf && has udr; then
       --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
       --session-ambr "1 Gbps" --msisdn 15551230002 "${dnns[@]}" || fail "provisioning the second subscriber"
     for supi in imsi-001010000000001 imsi-001010000000002; do
-      udr_cli subscriber ims --supi "$supi" --mnc 01 || fail "provisioning $supi's IMS subscription"
+      udr_cli subscriber ims --supi "$supi" --mnc 01 ${ifc[@]+"${ifc[@]}"} || fail "provisioning $supi's IMS subscription"
     done
   fi
   # The data network is the node: N6's gateway. It reaches the UE pool
@@ -732,7 +746,7 @@ POD
       local f nf
       trap - ERR; set +e
       for f in "$WORK"/ims-ue*.log; do [ -s "$f" ] && sed "s/^/  $(basename "$f" .log): /" "$f"; done
-      for nf in pcscf icscf scscf hss udm pcf; do
+      for nf in pcscf icscf scscf mmtel-as hss udm pcf ausf aanf; do
         k -n "vnf-$nf" logs "deploy/corus-$nf" --tail=400 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
           | grep -v "store cannot be reached" | tail -12 | cut -c1-300 | sed "s/^/  $nf: /"
       done
@@ -775,6 +789,17 @@ POD
     wait_for "the P-CSCF had the call's media authorised over N5" logged pcscf "media authorised"
     wait_for "the PCF authorised the call's application session" logged pcf "application session authorised"
     echo "two UEs registered with the IMS through the P-CSCF's Gm, and one called the other, with the call's QoS from the PCF"
+    if has mmtel-as; then
+      sessions() { k -n vnf-mmtel-as logs deploy/corus-mmtel-as 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -c "serving a session"; }
+      [ "$(sessions)" -ge 2 ] || ims_fail "the MMTel AS served $(sessions) sides of the call, not 2"
+      echo "the S-CSCF's iFCs routed both sides of the call through the MMTel AS"
+    fi
+  fi
+  if has aanf; then
+    wait_for "the AUSF registered the UE's AKMA keys with the AAnF" logged ausf "AKMA keys registered with the AAnF"
+    wait_for "the AAnF stored the AKMA anchor key" logged aanf "AKMA anchor key registered"
+    wait_for "the NRF issued a token: AUSF.*scope=naanf-akma" logged nrf "access token issued.*consumer_type=AUSF scope=naanf-akma"
+    echo "the AUSF registered the UE's AKMA anchor key with the AAnF, with an access token for it"
   fi
   # The services that require tokens were reached with the NRF's, for the
   # operations allowed: the AMF's to the AUSF, the AUSF's to the UDM, the

@@ -94,5 +94,6 @@ mod tests {
         assert_eq!(config.sbi.bind.port(), 7795);
         assert!(config.nrf.is_some(), "the NRF from the PLMN");
         assert_eq!(config.domains, ["ims.mnc001.mcc001.3gppnetwork.org"]);
+        assert_eq!(config.ifc_sets.len(), 1, "the MMTel AS's iFCs");
     }
 }

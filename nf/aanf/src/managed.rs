@@ -2,7 +2,7 @@
 //! (TS 28.541) under its `ManagedElement`.
 //!
 //! - SBI: the `sAP` of its `ManagedNFService`s.
-//! - The NRF: found from `plmnInfoList` (TS 23.003 §28.3.2.3).
+//! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-aanf`: a serving SCP, the AKMA policy.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
@@ -56,7 +56,7 @@ mod tests {
             "AanfFunction": [{
                 "id": "1",
                 "attributes": {
-                    "plmnInfoList": [{ "plmnId": { "mcc": "001", "mnc": "01" }, "snssai": { "sst": 1 } }]
+                    "pLMNInfoList": [{ "plmnId": { "mcc": "001", "mnc": "01" }, "snssai": { "sst": 1 } }]
                 },
                 "ManagedNFService": [{
                     "id": "sbi",
@@ -80,5 +80,15 @@ mod tests {
         let config = corus_mns::host::derive_seed(Aanf, &me, &deployment).unwrap();
         assert_eq!(config.sbi.bind.port(), 7797);
         assert_eq!(config.policy.kaf_lifetime, 600);
+    }
+
+    /// The lab's seed (lab/nrm/aanf.json) is valid NRM and runs this NF.
+    #[test]
+    fn lab_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/aanf.json")).unwrap();
+        corus_mns::validate::check_class("AanfFunction", &me["AanfFunction"][0]).unwrap();
+        let config = corus_mns::host::derive_seed(Aanf, &me, &toml::Table::new()).unwrap();
+        assert_eq!(config.sbi.bind.port(), 7797);
+        assert!(config.nrf.is_some(), "the NRF from the PLMN");
     }
 }

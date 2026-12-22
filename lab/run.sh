@@ -19,7 +19,10 @@
 # with its own "ims" session; each registers with IMS AKA through the
 # P-CSCF (corus-test-ims-ue, from its session's address), the first calls
 # the second, the P-CSCF asks the PCF for the call's QoS over N5, and the
-# caller hangs up. The second UE then switches off.
+# caller hangs up. The second UE then switches off. The call passes through
+# the MMTel AS on both sides (the S-CSCF's iFCs), which also learns of the
+# registrations; the UEs are AKMA subscribers, so the AUSF registers their
+# AKMA keys with the AAnF, and the AS's Ut challenges for AKMA digest.
 #
 # Each NF starts with only its bootstrap (lab/conf/<nf>.toml) and is then
 # configured as an operator's EM would: corus-test-em creates its managed
@@ -38,7 +41,7 @@ mkdir -p "$LOG"; rm -f "$LOG"/*.log
 
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
-  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|capif|nef|ausf|udm|udr|hss|icscf|scscf|pcscf) --config" 2>/dev/null; sleep 1
+  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|capif|nef|ausf|aanf|udm|udr|hss|mmtel-as|icscf|scscf|pcscf) --config" 2>/dev/null; sleep 1
   pkill -f "$RUN/af.py" 2>/dev/null; pkill -f corus-test-ims-ue 2>/dev/null
   pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
   cp "$RUN"/*.log "$RUN"/*.json "$LOG/" 2>/dev/null
@@ -75,15 +78,16 @@ PGPASSWORD=corus psql -qh 127.0.0.1 -U corus corus -c "DELETE FROM mns_nrm WHERE
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI \
   --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
   --session-ambr "${LAB_SESSION_AMBR:-1 Gbps}" --subscriber-category gold --msisdn 15551230001 \
-  --dnn internet --dnn ims) 2>/dev/null
-# Its IMS subscription (ADR 0020): the IMPI and IMPUs from its IMSI and MSISDN.
-(cd "$C" && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI --mnc 01) 2>/dev/null
+  --dnn internet --dnn ims --akma) 2>/dev/null
+# Its IMS subscription (ADR 0020): the IMPI and IMPUs from its IMSI and
+# MSISDN, and the S-CSCF's iFC set 1 (lab/nrm/scscf.json: the MMTel AS).
+(cd "$C" && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI --mnc 01 --ifc-set 1) 2>/dev/null
 # The second UE, which the first calls over the IMS: the same keys.
 SUPI2=imsi-001010000000002
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI2 \
   --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
-  --msisdn 15551230002 --dnn internet --dnn ims \
-  && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI2 --mnc 01) 2>/dev/null
+  --msisdn 15551230002 --dnn internet --dnn ims --akma \
+  && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI2 --mnc 01 --ifc-set 1) 2>/dev/null
 
 export RUST_LOG=${RUST_LOG:-info}
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@" 2>/dev/null; }
@@ -93,10 +97,10 @@ wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && r
 mns() { sed -nE 's/^bind = "(.*)"$/\1/p' "$C/$1.toml" | head -1; }
 em() { "$B/corus-test-em" "http://$(mns "$1")/ProvMnS/v19" "$LAB/nrm/$1.json" >> "$RUN/em.log" 2>&1 || echo "the EM could not configure $1"; }
 rm -f /tmp/corus-lab-cdrs.jsonl
-for nf in upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir capif nef hss icscf scscf pcscf smf amf; do start $nf; done
-for nf in upf nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef hss icscf scscf pcscf smf amf; do wait_for $nf "provisioning MnS ready"; done
+for nf in upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir capif nef hss mmtel-as icscf scscf pcscf smf amf; do start $nf; done
+for nf in upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as icscf scscf pcscf smf amf; do wait_for $nf "provisioning MnS ready"; done
 em upf; wait_for upf "UPF serving N4"
-for nf in nrf scp udr udm ausf bsf udsf pcf nssf chf smsf eir nef hss icscf scscf pcscf smf; do em $nf; sleep 0.4; done
+for nf in nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as icscf scscf pcscf smf; do em $nf; sleep 0.4; done
 wait_for smf "PFCP association set up"
 em amf; wait_for amf "AMF serving N2"; sleep 1
 ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
@@ -116,11 +120,11 @@ NRF=http://127.0.0.1:80/nnrf-disc/v1/nf-instances
 found() { curl -s "$NRF?target-nf-type=$1&requester-nf-type=$2" | grep -q "\"nfType\":\"$1\""; }
 IMS_FOUND=0
 for _ in $(seq 50); do
-  found HSS ICSCF && found HSS SCSCF && found PCSCF SMF && IMS_FOUND=1 && break
+  found HSS ICSCF && found HSS SCSCF && found PCSCF SMF && found HSS IMS_AS && found AANF AUSF && IMS_FOUND=1 && break
   sleep 0.2
 done
 echo "IMS: NFs discoverable at the NRF: $IMS_FOUND"
-ims_registered() { for nf in hss icscf scscf pcscf; do strip "$RUN/$nf.log" | grep -q "registered with the NRF" || return 1; done; }
+ims_registered() { for nf in hss mmtel-as aanf icscf scscf pcscf; do strip "$RUN/$nf.log" | grep -q "registered with the NRF" || return 1; done; }
 for _ in $(seq 100); do ip netns exec ran ip -4 addr show uesimtun1 2>/dev/null | grep -q inet && break; sleep 0.1; done
 ip netns exec ran ip -4 addr show uesimtun1 2>/dev/null | grep inet
 IMS_ADDR=$(ip netns exec ran ip -4 -o addr show uesimtun1 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
@@ -157,6 +161,11 @@ if [ -n "$IMS_ADDR2" ]; then
 fi
 echo "IMS caller:"; sed 's/^/  /' "$RUN/ims-ue1.log" 2>/dev/null
 echo "IMS callee:"; sed 's/^/  /' "$RUN/ims-ue2.log" 2>/dev/null
+# Ut at the MMTel AS: a request without credentials is challenged for
+# AKMA digest (TS 33.535 Annex B.1.2), naming the AS's FQDN.
+UT_DOC="http://127.0.0.1:7798/simservs.ngn.etsi.org/users/sip:${SUPI#imsi-}@ims.mnc001.mcc001.3gppnetwork.org/simservs.xml"
+UT=$(curl -s -o /dev/null -D "$RUN/ut-headers.txt" -w '%{http_code}' "$UT_DOC")
+echo "Ut: $UT"; grep -i www-authenticate "$RUN/ut-headers.txt" | sed 's/^/  /'
 ip netns exec ran "$U/build/nr-cli" $SUPI2 -e "deregister switch-off" >> "$RUN/cli.log" 2>&1
 sleep 1; pkill -INT -f "nr-ue -c $RUN/ue2.yaml" 2>/dev/null; sleep 1
 
@@ -369,9 +378,15 @@ grep -q "call ended by the caller" "$RUN/ims-ue2.log"
 [ "$(strip "$RUN/pcscf.log" | grep -c "UE registered")" -ge 2 ]
 strip "$RUN/pcscf.log" | grep -q "media authorised"
 strip "$RUN/pcf.log" | grep -q "application session authorised"
+[ "$(strip "$RUN/mmtel-as.log" | grep -c "serving a session")" -ge 2 ]
+[ "$(strip "$RUN/mmtel-as.log" | grep -c " registered")" -ge 2 ]
+strip "$RUN/ausf.log" | grep -q "AKMA keys registered with the AAnF"
+strip "$RUN/aanf.log" | grep -q "AKMA anchor key registered"
+[ "$UT" = 401 ]
+grep -qi '3GPP-bootstrapping-akma@xcap.ims.mnc001.mcc001.3gppnetwork.org' "$RUN/ut-headers.txt"
 CHECKS
 if [ $FAILED = 0 ]; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF, with a CAPIF access token, located it through the NEF in both TAs, was told when it became reachable and when it deregistered, and had QoS for its flow until the session ended; over their \"ims\" sessions two UEs registered with the IMS through the P-CSCF, and one called the other with the call's QoS from the PCF (logs in $LOG)"
+  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF, with a CAPIF access token, located it through the NEF in both TAs, was told when it became reachable and when it deregistered, and had QoS for its flow until the session ended; over their \"ims\" sessions two UEs registered with the IMS through the P-CSCF, and one called the other with the call's QoS from the PCF, through the MMTel AS; the AUSF registered their AKMA keys with the AAnF, and the AS's Ut challenged for AKMA digest (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

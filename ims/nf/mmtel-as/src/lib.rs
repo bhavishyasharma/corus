@@ -218,7 +218,7 @@ impl MmtelAs {
             server.respond(reply(&request, 403, "Forbidden"));
             return;
         };
-        tracing::debug!(served = served.impu, case = ?served.case, method = %request.method, "served");
+        tracing::info!(served = served.impu, case = ?served.case, method = %request.method, "serving a session");
         self.serve_session(server, request, served).await;
     }
 

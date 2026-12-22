@@ -100,4 +100,14 @@ mod tests {
         assert!(config.nrf.is_some(), "the NRF from the PLMN");
         assert_eq!(config.hss.service_indication, crate::services::SERVICE_INDICATION);
     }
+
+    /// The lab's seed (lab/nrm/mmtel-as.json) runs this NF, with Ut.
+    #[test]
+    fn lab_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../../lab/nrm/mmtel-as.json")).unwrap();
+        let config = corus_mns::host::derive_seed(MmtelAs, &me, &toml::Table::new()).unwrap();
+        assert_eq!(config.sip.bind.port(), 7060);
+        assert_eq!(config.ut.bind.map(|b| b.port()), Some(7798));
+        assert_eq!(config.services.home_country_code.as_deref(), Some("1"));
+    }
 }

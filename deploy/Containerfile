@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       -p corus-nrf -p corus-scp -p corus-udr -p corus-udm -p corus-ausf -p corus-bsf -p corus-udsf \
       -p corus-pcf -p corus-nssf -p corus-chf -p corus-smsf -p corus-eir -p corus-nef -p corus-smf \
       -p corus-amf -p corus-upf -p corus-capif \
-      -p corus-hss -p corus-icscf -p corus-scscf -p corus-pcscf -p corus-ims-test --bins \
+      -p corus-hss -p corus-icscf -p corus-scscf -p corus-pcscf -p corus-mmtel-as -p corus-aanf -p corus-ims-test --bins \
  && mkdir /out \
  && find target/release -maxdepth 1 -type f -name 'corus-*' -perm -u+x -exec cp {} /out/ \;
 

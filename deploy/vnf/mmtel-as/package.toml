@@ -1,0 +1,30 @@
+# corus-mmtel-as's VNF (ADR 0006 §2, ADR 0021; deploy/README.md). `cargo
+# xtask package mmtel-as` makes its VNFD and its chart's values from this
+# file.
+product-name = "corus MMTel AS"
+description = "MMTel Application Server (IMS)"
+class = "ASFunction"
+
+# Its users' registrations are runtime state in its worker: one worker.
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+# SIP over UDP, and TCP for requests too large for UDP (RFC 3261 §18.1.1).
+[[interface]]
+name = "sip"
+protocol = ["udp", "tcp"]
+port = 5060
+description = "SIP (TS 24.229) with the S-CSCFs (ISC)"
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 443
+description = "The AS's SBI (HTTP/2 over TLS, TS 29.500) for the HSS's notifications"
+
+[[interface]]
+name = "ut"
+protocol = "tcp"
+port = 8443
+description = "Ut (TS 24.623): XCAP for the users' settings, HTTP digest with AKMA (TS 33.535)"

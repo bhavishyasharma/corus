@@ -3,6 +3,9 @@
 /// (API name, method, path under the API's version, the scope
 /// alternatives: all of one of them).
 pub(crate) const OPERATIONS: &[(&str, &str, &str, &[&[&str]])] = &[
+    ("naanf-akma", "POST", "/register-anchorkey", &[&["naanf-akma:anchorkey"]]),
+    ("naanf-akma", "POST", "/remove-context", &[&["naanf-akma:anchorkey"]]),
+    ("naanf-akma", "POST", "/retrieve-applicationkey", &[&["naanf-akma:applicationkeyget"], &["naanf-akma:applicationkeyget", "naanf-akma:applicationkeyget:supi-access"]]),
     ("namf-comm", "DELETE", "/non-ue-n2-messages/subscriptions/{n2NotifySubscriptionId}", &[&["namf-comm:non-ue-n2-messages"]]),
     ("namf-comm", "DELETE", "/ue-contexts/{ueContextId}/n1-n2-messages/subscriptions/{subscriptionId}", &[&["namf-comm:n1-n2-messages"]]),
     ("namf-comm", "POST", "/non-ue-n2-messages/subscriptions", &[&["namf-comm:non-ue-n2-messages"]]),
