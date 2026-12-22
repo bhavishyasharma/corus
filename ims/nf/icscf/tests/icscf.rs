@@ -32,6 +32,11 @@ async fn endpoint(t1: Duration) -> (Endpoint, mpsc::Receiver<Inbound>) {
 
 /// The HSS offers `dead` S-CSCFs (nobody listens) before the live one.
 async fn start(subscribers: &[Subscriber], dead: usize) -> Net {
+    start_with(subscribers, dead, None).await
+}
+
+/// [`start`], with a BGCF for the numbers the HSS does not know.
+async fn start_with(subscribers: &[Subscriber], dead: usize, bgcf: Option<String>) -> Net {
     let mut stops = Vec::new();
     let mut stop = || {
         let (tx, rx) = oneshot::channel::<()>();
@@ -73,6 +78,7 @@ async fn start(subscribers: &[Subscriber], dead: usize) -> Net {
             api_root: Some(core.hss.clone()),
         },
         domains: vec![DOMAIN.into()],
+        bgcf,
         ..Default::default()
     };
     tokio::spawn(corus_icscf::serve(i_endpoint, i_inbound, config, stop()));
@@ -178,4 +184,32 @@ async fn requests_to_users_reach_their_scscf() {
     });
     assert_eq!(net.message(&s.tel()).await, 200);
     assert_eq!(net.message(&s.impu()).await, 200);
+}
+
+/// A tel URI the HSS does not know goes to the BGCF, the Request-URI as
+/// it came (TS 24.229 §5.3.2.1); a SIP URI does not, nor a number
+/// without a BGCF.
+#[tokio::test]
+async fn unknown_numbers_go_to_the_bgcf() {
+    let (bgcf, mut at_bgcf) = endpoint(Duration::from_millis(10)).await;
+    let bgcf_addr = bgcf.local_addr(Transport::Udp).unwrap();
+    let (seen, mut seen_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let _keep = bgcf;
+        while let Some(Inbound::Request(server)) = at_bgcf.recv().await {
+            let r = server.request();
+            let _ = seen.send((r.uri.to_string(), r.headers.get("Route").map(str::to_owned)));
+            server.respond(corus_cscf::reply(r, 200, "OK"));
+        }
+    });
+    let net = start_with(&[Subscriber::numbered(15)], 0, Some(format!("sip:{bgcf_addr}"))).await;
+    assert_eq!(net.message("tel:+442079460000").await, 200);
+    let (uri, route) = seen_rx.recv().await.unwrap();
+    assert_eq!(uri, "tel:+442079460000");
+    assert_eq!(route.as_deref(), Some(format!("<sip:{bgcf_addr};lr>").as_str()));
+    assert_eq!(net.message(&format!("sip:nobody@{DOMAIN}")).await, 404);
+    assert!(seen_rx.try_recv().is_err());
+
+    let without = start(&[Subscriber::numbered(16)], 0).await;
+    assert_eq!(without.message("tel:+442079460000").await, 404);
 }

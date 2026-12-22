@@ -4,8 +4,10 @@
 //! - Originating: a request the P-CSCF sent along the Service-Route
 //!   (whose Route names this S-CSCF with `orig`). The served user is the
 //!   P-Asserted-Identity, which must be registered here. Requests to
-//!   users of the home domains or to tel URIs go to the I-CSCF; others
-//!   by RFC 3263.
+//!   users of the home domains or to international tel URIs go to the
+//!   I-CSCF, which asks the HSS; local tel URIs, and international ones
+//!   without an I-CSCF, to the BGCF (§5.4.3.2 step 10); others by
+//!   RFC 3263.
 //! - Terminating: a request the I-CSCF routed here for a user registered
 //!   here: forked to each of its contacts, along each contact's Path,
 //!   with P-Called-Party-ID. A P-CSCF that fails it starts P-CSCF
@@ -83,8 +85,17 @@ pub async fn originating(scscf: &Scscf, server: ServerHandle, request: Request) 
 }
 
 /// An originating request after the ASs: to the I-CSCF for users of the
-/// home domains and tel URIs, else by RFC 3263.
+/// home domains and international tel URIs, to the BGCF for local tel
+/// URIs and for international ones without an I-CSCF, else by RFC 3263.
 pub async fn route_out(scscf: &Scscf, server: ServerHandle, request: Request) {
+    // A local number is no user's identity (the HSS holds international
+    // ones): the BGCF, which routes it if a route says so.
+    if let Uri::Tel(t) = &request.uri
+        && !t.number.starts_with('+')
+    {
+        to_bgcf(scscf, server, request).await;
+        return;
+    }
     let home_user = match &request.uri {
         Uri::Tel(_) => true,
         Uri::Sip(u) => {
@@ -101,12 +112,25 @@ pub async fn route_out(scscf: &Scscf, server: ServerHandle, request: Request) {
         (Some(icscf), true) => Target::as_is().via_routes(vec![icscf.clone()]),
         (None, true) if matches!(request.uri, Uri::Tel(_)) => {
             // No I-CSCF to ask and no ENUM yet.
-            server.respond(reply(&request, 404, "Not Found"));
+            to_bgcf(scscf, server, request).await;
             return;
         }
         _ => Target::as_is(),
     };
     let options = options(scscf, &request);
+    scscf.proxy.forward(server, request, vec![target], &options).await;
+}
+
+/// To the BGCF with the Request-URI unchanged, or 404 without one
+/// (§5.4.3.2 step 10).
+async fn to_bgcf(scscf: &Scscf, server: ServerHandle, request: Request) {
+    let Some(bgcf) = &scscf.bgcf else {
+        server.respond(reply(&request, 404, "Not Found"));
+        return;
+    };
+    tracing::info!(to = %request.uri, method = %request.method, "to the BGCF");
+    let options = options(scscf, &request);
+    let target = Target::as_is().via_routes(vec![bgcf.clone()]);
     scscf.proxy.forward(server, request, vec![target], &options).await;
 }
 

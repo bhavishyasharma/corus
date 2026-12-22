@@ -290,9 +290,13 @@ step 5 is under way.
      `P-Served-User` only to another BGCF (§5.6.2). Not supported:
      number portability, carrier selection, roaming loopback, `iotl` and
      overlap signalling.
-   - I2, routing into the BGCF: the I-CSCF sends a tel URI the HSS does
-     not know to it (§5.3.2.1), and the S-CSCF a tel URI when it has no
-     I-CSCF to ask (§5.4.3.2). ENUM comes later.
+   - I2, routing into the BGCF (done 2026-12-22), with the Request-URI
+     unchanged. The I-CSCF sends a tel URI the HSS does not know there,
+     if its vendor data names a BGCF (§5.3.2.1: the HSS is the
+     translation that failed); otherwise 404. The S-CSCF sends local
+     tel URIs there, which are no user's identity, and international
+     ones when it has no I-CSCF to ask the HSS (§5.4.3.2 step 10).
+     ENUM comes later.
    - I3, the IBCF NF, as exit and entry point (§5.10.2, §5.10.3): its
      peers by address and domain, trusted or not; trust domain headers
      removed at the border; screening (§5.10.6).

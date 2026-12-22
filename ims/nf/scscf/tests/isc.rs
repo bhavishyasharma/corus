@@ -432,3 +432,46 @@ async fn a_refused_third_party_registration_deregisters_the_user() {
     // And the AS hears of the deregistration.
     assert_eq!(next(&mut at_as).await.headers.get("Expires"), Some("0"));
 }
+
+/// Numbers that are not the home network's users (TS 24.229 §5.4.3.2
+/// step 10): a local number to the BGCF; an international one to the
+/// I-CSCF to ask the HSS, or to the BGCF without an I-CSCF; 404 without
+/// a BGCF. The Request-URI as it came.
+#[tokio::test]
+async fn numbers_go_to_the_icscf_or_the_bgcf() {
+    let s = Subscriber::numbered(9);
+    let (icscf, mut at_icscf) = answering(486).await;
+    let (bgcf, mut at_bgcf) = answering(486).await;
+    let net = start(std::slice::from_ref(&s), json!([]), |c| {
+        c.icscf = Some(format!("sip:{icscf}"));
+        c.bgcf = Some(format!("sip:{bgcf}"));
+    })
+    .await;
+    let (pcscf, _) = answering(486).await;
+    let _ue = net.registered(&s, pcscf).await;
+
+    assert_eq!(net.call_from(&s, "tel:116123;phone-context=+44").await.status, 486);
+    let out = next(&mut at_bgcf).await;
+    assert_eq!(out.uri.to_string(), "tel:116123;phone-context=+44");
+    assert_eq!(
+        out.name_addrs("Route").unwrap()[0].uri.to_string(),
+        format!("sip:{bgcf};lr")
+    );
+    assert_eq!(net.call_from(&s, "tel:+442079460000").await.status, 486);
+    assert_eq!(next(&mut at_icscf).await.uri.to_string(), "tel:+442079460000");
+
+    let s2 = Subscriber::numbered(10);
+    let (bgcf, mut at_bgcf) = answering(486).await;
+    let net = start(std::slice::from_ref(&s2), json!([]), |c| {
+        c.bgcf = Some(format!("sip:{bgcf}"))
+    })
+    .await;
+    let _ue = net.registered(&s2, pcscf).await;
+    assert_eq!(net.call_from(&s2, "tel:+442079460000").await.status, 486);
+    assert_eq!(next(&mut at_bgcf).await.uri.to_string(), "tel:+442079460000");
+
+    let s3 = Subscriber::numbered(17);
+    let net = start(std::slice::from_ref(&s3), json!([]), |_| {}).await;
+    let _ue = net.registered(&s3, pcscf).await;
+    assert_eq!(net.call_from(&s3, "tel:+442079460000").await.status, 404);
+}

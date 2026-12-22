@@ -22,6 +22,11 @@ pub struct Config {
     /// Where originating requests to users of the home domains (and tel
     /// URIs) go: an I-CSCF's SIP URI. If unset, they go by RFC 3263.
     pub icscf: Option<String>,
+    /// Where originating requests to numbers go that are not the home
+    /// network's users (TS 24.229 §5.4.3.2 step 10): a BGCF's SIP URI.
+    /// Local numbers go there, and international ones when no I-CSCF is
+    /// configured to ask the HSS. If unset, they are answered 404.
+    pub bgcf: Option<String>,
     /// The home network domains this S-CSCF registers users of (the
     /// REGISTER Request-URI, and the Digest realm).
     pub domains: Vec<String>,
@@ -42,6 +47,7 @@ impl Default for Config {
             nrf: None,
             hss: HssConfig::default(),
             icscf: None,
+            bgcf: None,
             domains: Vec::new(),
             registration: RegistrationConfig::default(),
             restoration: RestorationConfig::default(),

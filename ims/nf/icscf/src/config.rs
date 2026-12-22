@@ -21,6 +21,10 @@ pub struct Config {
     /// capabilities rather than S-CSCFs (TS 29.562
     /// `ScscfCapabilityList`).
     pub scscfs: Vec<KnownScscf>,
+    /// Where a request to a tel URI the HSS does not know goes: a BGCF's
+    /// SIP URI (TS 24.229 §5.3.2.1, the local option to attempt
+    /// routeing). If unset, it is answered 404.
+    pub bgcf: Option<String>,
 }
 
 impl Default for Config {
@@ -32,6 +36,7 @@ impl Default for Config {
             hss: HssConfig::default(),
             domains: Vec::new(),
             scscfs: Vec::new(),
+            bgcf: None,
         }
     }
 }

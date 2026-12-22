@@ -5,8 +5,9 @@
 //! - The NRF (to register, and to discover the HSS): found from
 //!   `managedNFProfile.plmnList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-icscf`: its name, where it listens for SIP, a
-//!   serving SCP, a fixed HSS, the home domains, and the S-CSCFs it
-//!   knows with their capabilities.
+//!   serving SCP, a fixed HSS, the home domains, the S-CSCFs it knows
+//!   with their capabilities, and the BGCF for numbers the HSS does not
+//!   know.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
@@ -26,6 +27,7 @@ pub struct VsData {
     pub hss: HssConfig,
     pub domains: Vec<String>,
     pub scscfs: Vec<KnownScscf>,
+    pub bgcf: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -46,6 +48,13 @@ impl Function for Icscf {
                 "vsData corus-icscf: domains (the home domains it serves) is needed",
             ));
         }
+        if let Some(bgcf) = &vs.bgcf
+            && !matches!(corus_sip::Uri::parse(bgcf), Ok(corus_sip::Uri::Sip(_)))
+        {
+            return Err(MnsError::validation(format!(
+                "vsData corus-icscf: bgcf: {bgcf} is not a SIP URI"
+            )));
+        }
         let managed = vs.sip.bind;
         let mut sip = vs.sip;
         sip.bind = ctx.listen("sip", "vsData corus-icscf sip.bind", managed)?;
@@ -56,6 +65,7 @@ impl Function for Icscf {
             hss: vs.hss,
             domains: vs.domains,
             scscfs: vs.scscfs,
+            bgcf: vs.bgcf,
         })
     }
 

@@ -68,6 +68,8 @@ pub struct Scscf {
     pub ifc_sets: HashMap<u64, Vec<Ifc>>,
     /// The Route to the I-CSCF, if configured.
     pub icscf: Option<corus_sip::NameAddr>,
+    /// The Route to the BGCF, if configured.
+    pub bgcf: Option<corus_sip::NameAddr>,
     /// The Route to the alternative P-CSCF of PCF based P-CSCF
     /// restoration, if configured.
     pub alternative: Option<corus_sip::NameAddr>,
@@ -228,6 +230,7 @@ where
         .as_deref()
         .map(|n| loose_route(n, "the I-CSCF"))
         .transpose()?;
+    let bgcf = config.bgcf.as_deref().map(|n| loose_route(n, "the BGCF")).transpose()?;
     let alternative = config
         .restoration
         .alternative_pcscf
@@ -266,6 +269,7 @@ where
         registrar: Registrar::default(),
         trust,
         icscf,
+        bgcf,
         alternative,
         nf_instance_id,
         callback_uri,

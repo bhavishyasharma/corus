@@ -9,7 +9,9 @@
 //!   (§5.3.1.3).
 //! - Requests to a user (terminating): the S-CSCF from the location data
 //!   (`Nhss_imsSDM`); for a user with none, one chosen to serve its
-//!   unregistered services (§5.3.2.1).
+//!   unregistered services (§5.3.2.1). A tel URI the HSS does not know
+//!   goes to the BGCF, if one is configured, with the Request-URI
+//!   unchanged (§5.3.2.1: the HSS is the translation that failed).
 
 pub mod config;
 pub mod managed;
@@ -38,6 +40,8 @@ pub struct Icscf {
     pub config: Config,
     pub proxy: Proxy,
     pub hss: HssClient,
+    /// The Route to the BGCF, if configured.
+    pub bgcf: Option<NameAddr>,
 }
 
 /// The final responses from an S-CSCF after which another is tried: it
@@ -147,11 +151,23 @@ impl Icscf {
     /// A request to a user (TS 24.229 §5.3.2.1).
     async fn terminating(&self, server: ServerHandle, request: Request) {
         let impu = public_identity(&request.uri);
-        let candidates = match self
+        let location = self
             .hss
             .get("nhss-ims-sdm", &impu, "ims-data/location-data/server-name")
-            .await
+            .await;
+        if let Err(HssError::Refused(cause)) = &location
+            && cause == "USER_NOT_FOUND"
+            && matches!(request.uri, Uri::Tel(_))
+            && let Some(bgcf) = &self.bgcf
         {
+            tracing::info!(%impu, method = %request.method, "not a user here: to the BGCF");
+            let target = Target::as_is().via_routes(vec![bgcf.clone()]);
+            self.proxy
+                .forward(server, request, vec![target], &ForwardOptions::default())
+                .await;
+            return;
+        }
+        let candidates = match location {
             Ok(location) => location["scscfName"]
                 .as_str()
                 .map(|n| vec![n.to_owned()])
@@ -233,7 +249,7 @@ fn deregistration(request: &Request) -> bool {
     }
 }
 
-/// The Route to an S-CSCF by its name.
+/// The Route to an S-CSCF (or the BGCF) by its name.
 fn scscf_route(name: &str) -> Option<NameAddr> {
     match Uri::parse(name).ok()? {
         Uri::Sip(mut u) => {
@@ -305,8 +321,14 @@ where
         let profile = corus_cscf::nrf::profile(nf_instance_id, corus_cscf::nrf::ICSCF, nrf_config, sip, &[]);
         corus_cscf::nrf::register(nrf, profile)
     });
+    let bgcf = config
+        .bgcf
+        .as_deref()
+        .map(|n| scscf_route(n).with_context(|| format!("the BGCF {n}: not a SIP URI")))
+        .transpose()?;
     let icscf = Arc::new(Icscf {
         hss: HssClient::new(client, nrf, config.hss.api_root.clone(), "ICSCF"),
+        bgcf,
         config,
         proxy,
     });
