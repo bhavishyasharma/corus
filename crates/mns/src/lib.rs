@@ -16,7 +16,6 @@ pub mod error;
 pub mod host;
 pub mod ims_nrm;
 pub mod ntf;
-pub mod peers;
 pub mod store;
 pub mod tree;
 pub mod validate;
@@ -56,12 +55,11 @@ pub trait ManagedNf: Send + Sync + 'static {
     fn check(&self, current: &Tree, proposed: &Tree) -> Result<(), MnsError>;
 
     /// Apply `tree`, already checked and stored. Called once at start with
-    /// the stored tree, if any, and after every change, whichever of the
-    /// NF's workers committed it.
+    /// the stored tree, if any, and after every change.
     fn apply(&self, tree: &Tree);
 
     /// Complete `proposed` before it is checked and stored, with values
-    /// the NF assigns, so that every worker gets them with the change.
+    /// the NF assigns, so that they are stored with the change.
     fn prepare(&self, _proposed: &mut Tree) {}
 }
 
@@ -83,16 +81,13 @@ pub struct MnsConfig {
     pub uri: Option<String>,
 }
 
-/// One NF's provisioning MnS producer: one worker of the NF. Several
-/// workers may share a store ([`store`]); each applies every commit, and
-/// one of them sends the notifications.
+/// One NF's provisioning MnS producer. The NF instance's one worker is
+/// the only writer of its tree ([`store`]).
 pub struct Mns {
     nf: Arc<dyn ManagedNf>,
     store: Store,
     notifier: ntf::Notifier,
-    worker: store::Worker,
-    /// This worker's writes are serialised; readers see the last tree this
-    /// worker has applied.
+    /// Writes are serialised; readers see the last tree applied.
     write: AsyncMutex<()>,
     current: watch::Sender<Tree>,
     /// The version of `current` in the store; 0 before the first commit.
@@ -109,7 +104,7 @@ impl std::fmt::Debug for Mns {
     }
 }
 
-/// A write to the tree in progress: no other worker writes meanwhile.
+/// A write to the tree in progress: no other write runs meanwhile.
 #[derive(Debug)]
 pub struct Writing<'a> {
     _local: tokio::sync::MutexGuard<'a, ()>,
@@ -135,11 +130,9 @@ impl Mns {
             ),
             None => (Tree::default(), 0),
         };
-        let worker = store.join().await;
         let mns = Arc::new(Mns {
             nf,
-            notifier: ntf::Notifier::new(base_uri, worker.notifier(), tls.as_ref()),
-            worker,
+            notifier: ntf::Notifier::new(base_uri, tls.as_ref()),
             store,
             write: AsyncMutex::new(()),
             current: watch::channel(tree.clone()).0,
@@ -151,81 +144,17 @@ impl Mns {
             mns.nf.apply(&tree);
         }
         mns.notifier.reconcile(&tree);
-        mns.follow().await?;
         Ok(mns)
     }
 
-    /// Follow the other workers: apply what they commit, and, as the
-    /// notifier, deliver the outbox.
-    async fn follow(self: &Arc<Self>) -> anyhow::Result<()> {
-        let mut changes = self.store.changes().await?;
-        let mut notifier = self.worker.notifier();
-        let me = Arc::downgrade(self);
-        tokio::spawn(async move {
-            // Announcements can be missed (a lost connection): look anyway
-            // now and then.
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
-            loop {
-                tokio::select! {
-                    r = changes.changed() => if r.is_err() { return },
-                    r = notifier.changed() => if r.is_err() { return },
-                    _ = tick.tick() => {}
-                }
-                let Some(mns) = me.upgrade() else { return };
-                if let Err(e) = mns.sync().await {
-                    tracing::warn!(error = %e, "loading the other workers' changes failed");
-                }
-                mns.drain().await;
-            }
-        });
-        Ok(())
-    }
-
-    /// Take up the latest commit if another worker made it.
-    async fn sync(&self) -> anyhow::Result<()> {
-        let _local = self.write.lock().await;
-        if let Some(stored) = self.store.load_versioned().await? {
-            self.adopt(stored)?;
-        }
-        Ok(())
-    }
-
-    /// Apply a commit newer than this worker's tree; no notifications: the
-    /// committing worker made them.
-    fn adopt(&self, stored: store::Stored) -> anyhow::Result<()> {
-        if stored.version <= *self.version.lock().expect("version lock") {
-            return Ok(());
-        }
-        let tree = Tree::from_value(stored.tree).map_err(|e| anyhow::anyhow!("the stored tree is unreadable: {e}"))?;
-        tracing::info!(version = stored.version, "managed objects changed by another worker");
-        *self.version.lock().expect("version lock") = stored.version;
-        self.current.send_replace(tree.clone());
-        self.nf.apply(&tree);
-        self.notifier.reconcile(&tree);
-        Ok(())
-    }
-
-    /// As the notifier, deliver what the outbox holds.
-    async fn drain(&self) {
-        if !self.store.is_shared() || !self.notifier.is_active() {
-            return;
-        }
-        match self.store.take_outbox().await {
-            Ok(outgoing) => {
-                for o in outgoing {
-                    self.notifier.deliver(o);
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "reading the notification outbox failed"),
-        }
-    }
-
-    /// Start a write: wait for other writers, and take up the latest commit.
+    /// Start a write: wait for other writes. One that finds a commit this
+    /// producer did not make takes it up first: something else wrote the
+    /// tree, which ADR 0006 §6 does not expect.
     pub async fn begin(&self) -> Result<Writing<'_>, MnsError> {
         let local = self.write.lock().await;
         let write = self.store.begin().await.map_err(store_error)?;
         if let Some(stored) = write.stored().cloned() {
-            self.adopt(stored).map_err(|e| MnsError::limitation(e.to_string()))?;
+            self.take_up(stored).map_err(|e| MnsError::limitation(e.to_string()))?;
         }
         Ok(Writing {
             _local: local,
@@ -241,11 +170,6 @@ impl Mns {
     /// Wait for the tree to change.
     pub fn subscribe(&self) -> watch::Receiver<Tree> {
         self.current.subscribe()
-    }
-
-    /// The other workers of this NF serving now.
-    pub async fn other_workers(&self) -> anyhow::Result<i64> {
-        self.worker.others().await
     }
 
     /// Change the tree: check, store, apply, notify.
@@ -272,29 +196,38 @@ impl Mns {
         Ok(changes)
     }
 
-    /// Store `proposed` with its notifications, and make it current.
+    /// Store `proposed`, make it current, and send its notifications.
     async fn store_commit(
         &self,
         writing: Writing<'_>,
         proposed: &Tree,
-        outgoing: &[store::Outgoing],
+        outgoing: &[ntf::Outgoing],
     ) -> Result<(), MnsError> {
-        let shared = self.store.is_shared();
-        let version = writing
-            .store
-            .commit(&proposed.to_value(), if shared { outgoing } else { &[] })
-            .await
-            .map_err(store_error)?;
+        let version = writing.store.commit(&proposed.to_value()).await.map_err(store_error)?;
         *self.version.lock().expect("version lock") = version;
         self.current.send_replace(proposed.clone());
         self.notifier.reconcile(proposed);
-        if shared {
-            self.drain().await;
-        } else {
-            for o in outgoing {
-                self.notifier.deliver(o.clone());
-            }
+        for o in outgoing {
+            self.notifier.deliver(o.clone());
         }
+        Ok(())
+    }
+
+    /// Apply a stored tree newer than the current one, without
+    /// notifications.
+    fn take_up(&self, stored: store::Stored) -> anyhow::Result<()> {
+        if stored.version <= *self.version.lock().expect("version lock") {
+            return Ok(());
+        }
+        let tree = Tree::from_value(stored.tree).map_err(|e| anyhow::anyhow!("the stored tree is unreadable: {e}"))?;
+        tracing::warn!(
+            version = stored.version,
+            "managed objects changed in the store by something else"
+        );
+        *self.version.lock().expect("version lock") = stored.version;
+        self.current.send_replace(tree.clone());
+        self.nf.apply(&tree);
+        self.notifier.reconcile(&tree);
         Ok(())
     }
 

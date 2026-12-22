@@ -12,13 +12,11 @@
 //!   results for that type, or that name the NF; the next discovery asks
 //!   the NRF again. One for a subscription this NF does not have is 404
 //!   (§5.2.2.6.2).
-//! - The callback is this worker's own where it has one ([`set_worker`]:
-//!   an NF whose workers share a Service): by its DNS name, which the
-//!   shared certificate covers, or in cleartext by its address. Else the
-//!   NF's, from the profile it registers ([`default_callback_root`]).
-//!   Without either, the NF does not subscribe.
+//! - The callback is under the NF's apiRoot, from the profile it
+//!   registers ([`default_callback_root`]). Without one, the NF does not
+//!   subscribe.
 //! - Subscriptions are renewed before they expire, made again if the NRF
-//!   no longer knows them, and removed when the worker stops serving
+//!   no longer knows them, and removed when the NF stops serving
 //!   ([`leave`]) or the NF deregisters.
 
 use std::collections::HashMap;
@@ -33,7 +31,7 @@ use serde_json::{Value, json};
 use crate::client::{ClientError, SbiClient};
 use crate::server::ClientIdentity;
 
-/// Where the NRF sends notifications, under the NF's (or worker's) apiRoot.
+/// Where the NRF sends notifications, under the NF's apiRoot.
 pub const CALLBACK_PATH: &str = "/corus-callbacks/v1/nf-status";
 
 const VALIDITY: Duration = Duration::from_secs(3600);
@@ -64,23 +62,14 @@ struct State {
 }
 
 static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Default::default);
-static WORKER: RwLock<Option<(Option<String>, std::net::SocketAddr)>> = RwLock::new(None);
 static NF_ROOT: RwLock<Option<String>> = RwLock::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// This worker's own DNS name, if it has one, and address (its SBI's),
-/// where the NRF's notifications for its subscriptions reach it rather
-/// than another worker (which would refuse them, losing the
-/// subscription).
-pub fn set_worker(name: Option<&str>, address: std::net::SocketAddr) {
-    *WORKER.write().unwrap_or_else(|e| e.into_inner()) = Some((name.map(str::to_string), address));
-}
-
-/// The NF's apiRoot, from the profile it registers: the callback without
-/// one of the worker's own.
+/// The NF's apiRoot, from the profile it registers: where the NRF's
+/// notifications come.
 pub fn default_callback_root(root: &str) {
     let mut current = NF_ROOT.write().unwrap_or_else(|e| e.into_inner());
     if current.is_none() {
@@ -89,15 +78,7 @@ pub fn default_callback_root(root: &str) {
 }
 
 fn callback_root() -> Option<String> {
-    let scheme = crate::tls::scheme();
-    let worker = WORKER.read().unwrap_or_else(|e| e.into_inner()).clone();
-    // Over TLS by name: a certificate names no addresses.
-    let worker = worker.and_then(|(name, address)| match name {
-        Some(name) => Some(format!("{scheme}://{name}:{}", address.port())),
-        None if scheme == "http" => Some(format!("{scheme}://{address}")),
-        None => None,
-    });
-    worker.or_else(|| NF_ROOT.read().unwrap_or_else(|e| e.into_inner()).clone())
+    NF_ROOT.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Clear `cache` too when NFs change.
@@ -239,7 +220,7 @@ pub(crate) async fn remove_all(client: &SbiClient) {
     }
 }
 
-/// Remove this worker's subscriptions at the NRF: it stops serving
+/// Remove this NF's subscriptions at the NRF: it stops serving
 /// ([`crate::server::serve`]).
 pub async fn leave() {
     let client = state().client.clone();

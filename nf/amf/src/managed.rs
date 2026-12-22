@@ -229,7 +229,6 @@ mod tests {
             listen: Listen {
                 any: true,
                 ports: [("sbi".to_string(), sbi), ("n2".to_string(), n2.port())].into(),
-                ..Listen::default()
             },
             ..Settings::default()
         };

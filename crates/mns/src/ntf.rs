@@ -10,11 +10,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::store::Outgoing;
 use crate::tree::{Change, Ldn, Scope, Tree, dn, is_child_class, uri_ldn};
+
+/// A notification to deliver.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outgoing {
+    /// The subscription's id (its DN) and where it is delivered.
+    pub subscription: String,
+    pub recipient: String,
+    /// The notification, without `notificationId` and `sequenceNo`, which
+    /// [`Notifier::deliver`] assigns.
+    pub body: Value,
+}
 
 /// One subscription, as read from an `NtfSubscriptionControl`.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,17 +97,13 @@ struct Inner {
     /// at zero "when the producer is started/restarted" (TS 28.532 §11.0.2).
     queues: Mutex<HashMap<String, (mpsc::UnboundedSender<Value>, u64)>>,
     heartbeats: Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
-    /// Whether this worker sends: the notifier of the NF's workers
-    /// ([`crate::store::Worker::notifier`]). Heartbeats are skipped while
-    /// it is not.
-    active: watch::Receiver<bool>,
 }
 
 impl Notifier {
     /// Notifications present `tls`, if given, to recipients that ask for
     /// a client certificate, and check "https" recipients against its
     /// trust anchors.
-    pub fn new(base_uri: String, active: watch::Receiver<bool>, tls: Option<&corus_sbi::tls::Tls>) -> Self {
+    pub fn new(base_uri: String, tls: Option<&corus_sbi::tls::Tls>) -> Self {
         Notifier {
             inner: Arc::new(Inner {
                 base_uri,
@@ -114,14 +120,8 @@ impl Notifier {
                 next_id: AtomicU64::new(1),
                 queues: Mutex::default(),
                 heartbeats: Mutex::default(),
-                active,
             }),
         }
-    }
-
-    /// Whether this worker is the one that sends.
-    pub fn is_active(&self) -> bool {
-        *self.inner.active.borrow()
     }
 
     fn header(&self, ty: &str, ldn: &[crate::tree::Rdn], sub: &Subscription) -> Map<String, Value> {
@@ -247,9 +247,7 @@ impl Notifier {
                 let mut tick = tokio::time::interval(Duration::from_secs(s.heartbeat));
                 loop {
                     tick.tick().await;
-                    if me.is_active() {
-                        me.deliver(me.heartbeat(&s));
-                    }
+                    me.deliver(me.heartbeat(&s));
                 }
             });
             beats.insert(sub.id.clone(), (sub.heartbeat, task));

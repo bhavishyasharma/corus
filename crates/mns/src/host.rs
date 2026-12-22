@@ -106,18 +106,6 @@ pub struct Listen {
     /// The port of each interface (`sbi`, `n2`, …) as the VNFD declares it.
     #[serde(default)]
     pub ports: std::collections::BTreeMap<String, u16>,
-    /// This worker's own address, where it is reached alone rather than
-    /// through a Service (the AMF's TNL association per worker). In a pod,
-    /// the pod's address: [`main`] takes it from `CORUS_WORKER_ADDRESS`.
-    #[serde(default)]
-    pub worker: Option<std::net::IpAddr>,
-    /// This worker's own DNS name, which its SBI certificate covers where
-    /// the address is not in it (one certificate for every worker, issued
-    /// before their pods have addresses). In a pod, [`main`] makes it from
-    /// the address and `CORUS_WORKER_DOMAIN`: `10-42-0-7.<domain>`, the
-    /// cluster DNS's name for a headless Service's endpoint.
-    #[serde(default)]
-    pub worker_name: Option<String>,
 }
 
 /// What a hosted NF has besides its managed objects: its bootstrap without
@@ -131,7 +119,8 @@ pub struct Settings {
     pub listen: Listen,
     /// The NF Instance ID its certificate names (TS 33.310 §6.1.3c.3): the
     /// operator assigns the identity and the certificate proves it. Without
-    /// one, the first worker to start the NF assigns it.
+    /// one, the NF assigns it when it is first configured, and keeps it
+    /// with its managed objects.
     pub nf_instance_id: Option<Uuid>,
     /// The certificates of interfaces other than the SBI and the MnS
     /// ([`TlsFiles::interfaces`]).
@@ -214,14 +203,6 @@ pub trait Function: Send + Sync + 'static {
     /// Run the NF until `stop` completes.
     fn run(&self, config: Self::Config, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>>;
 
-    /// Run the NF until `stop` completes, as one of the workers on `store`
-    /// ([`crate::peers`]). By default [`Function::run`]: the workers share
-    /// nothing but the managed objects.
-    fn run_on(&self, config: Self::Config, stop: BoxFuture<()>, store: Store) -> BoxFuture<anyhow::Result<()>> {
-        let _ = store;
-        self.run(config, stop)
-    }
-
     /// Whether a running NF can take `new` without a restart. By default
     /// only an unchanged configuration is accepted.
     fn can_update(&self, running: &Self::Config, new: &Self::Config) -> Result<(), MnsError> {
@@ -252,8 +233,6 @@ pub struct Host<F: Function> {
     nf_instance_id: Mutex<Option<Uuid>>,
     running: Mutex<Option<Running<F::Config>>>,
     mns: OnceLock<Weak<Mns>>,
-    /// The NF's store, for what its workers share besides the tree.
-    store: OnceLock<Store>,
 }
 
 impl<F: Function> std::fmt::Debug for Host<F> {
@@ -383,7 +362,6 @@ impl<F: Function> Host<F> {
             nf_instance_id: Mutex::new(None),
             running: Mutex::new(None),
             mns: OnceLock::new(),
-            store: OnceLock::new(),
         }
     }
 
@@ -492,7 +470,7 @@ impl<F: Function> Host<F> {
 
 impl<F: Function> ManagedNf for Host<F> {
     /// Assign the NF instance ID in the change that creates the function,
-    /// so every worker of the NF runs as the same NF instance.
+    /// so that it is stored with it and the NF keeps it across restarts.
     fn prepare(&self, proposed: &mut Tree) {
         let Ok(Some((ldn, function))) = Self::locate(proposed) else {
             return;
@@ -546,8 +524,7 @@ impl<F: Function> ManagedNf for Host<F> {
                     let stop: BoxFuture<()> = Box::pin(async move {
                         let _ = rx.await;
                     });
-                    let store = self.store.get().cloned().unwrap_or_else(Store::memory);
-                    let task = self.function.run_on(config.clone(), stop, store);
+                    let task = self.function.run(config.clone(), stop);
                     tokio::spawn(async move {
                         if let Err(e) = task.await {
                             tracing::error!(error = %format_args!("{e:#}"), "the NF stopped with an error");
@@ -621,9 +598,9 @@ where
     result
 }
 
-/// The NF's store, waiting until it can be reached: in a VNF it is
-/// another VNFC, which may start later or be restarting (ADR 0006 §6). The
-/// NF serves nothing until then.
+/// The NF's store, waiting until it can be reached: the UDR's and the
+/// UDSF's is another VNFC, which may start later or be restarting (ADR
+/// 0006 §6). The NF serves nothing until then.
 async fn open_store(config: &crate::StoreConfig, key: &str) -> Store {
     let mut delay = std::time::Duration::from_millis(500);
     loop {
@@ -659,7 +636,6 @@ where
     let scheme = if tls.is_some() { "https" } else { "http" };
     let uri = uri.unwrap_or_else(|| format!("{scheme}://{local}{}", crate::BASE_PATH));
     let host = Arc::new(Host::new(function, settings));
-    let _ = host.store.set(store.clone());
     let mns = Mns::start(host.clone(), store, uri.trim_end_matches('/').to_string(), tls.clone()).await?;
     let _ = host.mns.set(Arc::downgrade(&mns));
     // A tree loaded from the store started the NF; report its ID too.
@@ -668,15 +644,6 @@ where
     }
     tracing::info!(class = F::CLASS, %local, "provisioning MnS ready");
     crate::serve(listener, mns.clone(), tls, shutdown).await?;
-    // Other workers of this NF still serving keep its NRF registration.
-    match mns.other_workers().await {
-        Ok(0) => {}
-        Ok(others) => {
-            tracing::info!(others, "other workers of this NF serve on");
-            corus_sbi::nrf::keep_registered_on_stop();
-        }
-        Err(e) => tracing::warn!(error = %e, "counting the NF's other workers failed"),
-    }
     if let Some(r) = host.running.lock().expect("host lock").take() {
         let _ = r.stop.send(());
     }
@@ -828,40 +795,9 @@ pub async fn main<F: Function>(function: F) -> anyhow::Result<()> {
         _ => return Err(usage()),
     };
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let mut bootstrap = Bootstrap::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
-    if let Some(address) = std::env::var_os("CORUS_WORKER_ADDRESS") {
-        let address = address.to_string_lossy();
-        bootstrap.listen.worker = Some(
-            address
-                .parse()
-                .with_context(|| format!("CORUS_WORKER_ADDRESS: not an IP address: {address}"))?,
-        );
-    }
-    if let (Some(address), Ok(domain)) = (bootstrap.listen.worker, std::env::var("CORUS_WORKER_DOMAIN"))
-        && !domain.is_empty()
-    {
-        bootstrap.listen.worker_name = Some(worker_name(address, &domain));
-    }
-    // The NRF's notifications for this worker's subscriptions come to it
-    // (corus_sbi::nfstatus): by its name (which the shared certificate
-    // covers), else in cleartext its address, at the VNFD's SBI port; else
-    // to the NF's apiRoot.
-    if let (Some(address), Some(port)) = (bootstrap.listen.worker, bootstrap.listen.ports.get("sbi")) {
-        corus_sbi::nfstatus::set_worker(
-            bootstrap.listen.worker_name.as_deref(),
-            std::net::SocketAddr::new(address, *port),
-        );
-    }
+    let bootstrap = Bootstrap::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
     run(function, bootstrap, shutdown_signal()).await
 }
-
-/// A worker's name in `domain`, from its address: `10-42-0-7.<domain>`
-/// (`fd00--7.<domain>` for IPv6).
-pub fn worker_name(address: std::net::IpAddr, domain: &str) -> String {
-    let label = address.to_string().replace(['.', ':'], "-");
-    format!("{label}.{domain}")
-}
-
 fn tracing_subscriber_init() {
     use tracing_subscriber::EnvFilter;
     tracing_subscriber::fmt()
@@ -931,15 +867,6 @@ pub fn derive_seed_with<F: Function>(function: F, me: &Value, settings: Settings
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_worker_is_named_by_its_address() {
-        assert_eq!(
-            super::worker_name("10.42.0.7".parse().unwrap(), "corus-amf-workers.vnf-amf.svc"),
-            "10-42-0-7.corus-amf-workers.vnf-amf.svc"
-        );
-        assert_eq!(super::worker_name("fd00::7".parse().unwrap(), "w.svc"), "fd00--7.w.svc");
-    }
-
     #[test]
     fn the_fqdn_is_the_sbi_fqdn_or_the_scps_address() {
         let config = |attributes: serde_json::Value| {
