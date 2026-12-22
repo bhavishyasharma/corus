@@ -52,6 +52,8 @@ pub fn producer_nf_type(service: &str) -> Option<&'static str> {
         ("nsmf-", "SMF"),
         ("nudm-", "UDM"),
         ("nausf-", "AUSF"),
+        ("naanf-", "AANF"),
+        ("nhss-", "HSS"),
         ("npcf-", "PCF"),
         ("nudr-", "UDR"),
         ("nnssf-", "NSSF"),

@@ -30,7 +30,8 @@ async fn a_service_serves_its_consumers() {
     let ok = || async { axum::Json("ok".to_string()) };
     let router = Router::new()
         .route("/nudm-ueau/v1/x", get(ok))
-        .route("/nudm-callback/v1/x", get(ok));
+        .route("/nudm-callback/v1/x", get(ok))
+        .route("/naanf-akma/v1/x", get(ok));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("https://{}", listener.local_addr().unwrap());
     tokio::spawn(corus_sbi::server::serve(listener, router, std::future::pending()));
@@ -46,6 +47,12 @@ async fn a_service_serves_its_consumers() {
     assert_eq!(status(nf("none", &[]).get(&ueau).await), StatusCode::FORBIDDEN);
     // An SCP may be forwarding an AUSF's request.
     assert_eq!(status(nf("scp", &["SCP"]).get(&ueau).await), StatusCode::OK);
+    // The AAnF's AKMA service is the AUSF's and AFs' (TS 33.535 Table
+    // 7.1.1-1), the MMTel AS's among them.
+    let akma = format!("{base}/naanf-akma/v1/x");
+    assert_eq!(status(nf("ausf2", &["AUSF"]).get(&akma).await), StatusCode::OK);
+    assert_eq!(status(nf("mmtel-as", &["IMS_AS"]).get(&akma).await), StatusCode::OK);
+    assert_eq!(status(nf("amf3", &["AMF"]).get(&akma).await), StatusCode::FORBIDDEN);
     // A path of no service, such as a callback, is not restricted.
     assert_eq!(
         status(nf("amf2", &["AMF"]).get(&format!("{base}/nudm-callback/v1/x")).await),
