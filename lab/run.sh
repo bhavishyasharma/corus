@@ -39,6 +39,15 @@ SUPI=imsi-001010000000001
 RUN=$(mktemp -d)
 mkdir -p "$LOG"; rm -f "$LOG"/*.log
 
+# Each NF worker holds four PostgreSQL connections when idle and more under
+# load; with too few, NFs stall on the store and the UDR's CLI can't connect
+# (vm.sh and CI's lab job raise the default 100).
+PG_MAX=$(psql postgres://corus:corus@127.0.0.1/corus -tAc "SHOW max_connections" 2>/dev/null)
+if [ "${PG_MAX:-0}" -lt 300 ]; then
+  echo "PostgreSQL's max_connections is ${PG_MAX:-unknown}; the lab needs 300 (lab/vm.sh sets it)"
+  exit 1
+fi
+
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
   pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|capif|nef|ausf|aanf|udm|udr|hss|mmtel-as|icscf|scscf|pcscf) --config" 2>/dev/null; sleep 1
@@ -78,16 +87,16 @@ PGPASSWORD=corus psql -qh 127.0.0.1 -U corus corus -c "DELETE FROM mns_nrm WHERE
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI \
   --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
   --session-ambr "${LAB_SESSION_AMBR:-1 Gbps}" --subscriber-category gold --msisdn 15551230001 \
-  --dnn internet --dnn ims --akma) 2>/dev/null
+  --dnn internet --dnn ims --akma) 2>>"$RUN/udr-cli.log"
 # Its IMS subscription (ADR 0020): the IMPI and IMPUs from its IMSI and
 # MSISDN, and the S-CSCF's iFC set 1 (lab/nrm/scscf.json: the MMTel AS).
-(cd "$C" && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI --mnc 01 --ifc-set 1) 2>/dev/null
+(cd "$C" && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI --mnc 01 --ifc-set 1) 2>>"$RUN/udr-cli.log"
 # The second UE, which the first calls over the IMS: the same keys.
 SUPI2=imsi-001010000000002
 (cd "$C" && "$B/corus-udr" --config udr.toml subscriber add --supi $SUPI2 \
   --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
   --msisdn 15551230002 --dnn internet --dnn ims --akma \
-  && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI2 --mnc 01 --ifc-set 1) 2>/dev/null
+  && "$B/corus-udr" --config udr.toml subscriber ims --supi $SUPI2 --mnc 01 --ifc-set 1) 2>>"$RUN/udr-cli.log"
 
 export RUST_LOG=${RUST_LOG:-info}
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@" 2>/dev/null; }
@@ -228,7 +237,7 @@ for _ in $(seq 100); do strip "$RUN/upf.log" | grep -q "QoS flows installed filt
 # UDR notifies the PCF, which decides again: the AMF gets a new RFSP index
 # (to the gNB, UE CONTEXT MODIFICATION), the SMF a new Session-AMBR (to the
 # UPF; UERANSIM ignores the PDU session modification that goes with it).
-(cd "$C" && "$B/corus-udr" --config udr.toml subscriber policy --supi $SUPI --subscriber-category silver) 2>/dev/null
+(cd "$C" && "$B/corus-udr" --config udr.toml subscriber policy --supi $SUPI --subscriber-category silver) 2>>"$RUN/udr-cli.log"
 wait_for amf "UE context modified"
 wait_for smf "SM policy updated"
 

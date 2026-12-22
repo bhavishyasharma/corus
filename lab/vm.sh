@@ -22,6 +22,11 @@ limactl shell "$NAME" -- bash -eo pipefail -c "
   fi
   sudo -u postgres psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='corus'\" | grep -q 1 ||
     sudo -u postgres psql -q -c \"CREATE ROLE corus LOGIN PASSWORD 'corus'\" -c 'CREATE DATABASE corus OWNER corus'
+  # Room for every NF's connections (run.sh checks).
+  if [ \"\$(sudo -u postgres psql -tAc 'SHOW max_connections')\" -lt 300 ]; then
+    sudo -u postgres psql -q -c 'ALTER SYSTEM SET max_connections = 300'
+    sudo systemctl restart postgresql
+  fi
   if [ ! -x ~/UERANSIM/build/nr-ue ]; then
     rm -rf ~/UERANSIM
     git clone -q --depth 1 --branch $UERANSIM_TAG https://github.com/aligungr/UERANSIM ~/UERANSIM

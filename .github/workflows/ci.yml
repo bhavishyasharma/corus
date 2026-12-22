@@ -179,6 +179,18 @@ jobs:
           mkdir -p lab/out/bin
           for nf in $nfs test-em test-ims-ue; do cp "target/release/corus-$nf" lab/out/bin/; done
           cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
+      - name: PostgreSQL's connections
+        run: |
+          # Every NF worker holds four connections when idle (its MnS store's
+          # pool and listener, its membership, its slot) and more under load,
+          # the UDR and UDSF their stores' pools too: past the default 100
+          # with the lab's NFs. The service's options can't pass a setting,
+          # so set it and restart.
+          id=${{ job.services.postgres.id }}
+          docker exec "$id" psql -q -U corus -c "ALTER SYSTEM SET max_connections = 300"
+          docker restart "$id" >/dev/null
+          for _ in $(seq 30); do docker exec "$id" pg_isready -q -U corus && break; sleep 1; done
+          psql postgres://corus:corus@127.0.0.1/corus -tAc "SHOW max_connections"
       - name: Lab
         shell: bash
         run: sudo env UERANSIM="$HOME/UERANSIM" lab/run.sh 2>&1 | tee lab/out/run.txt
