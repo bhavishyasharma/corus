@@ -699,6 +699,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-bgcf"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "corus-cscf",
+ "corus-mns",
+ "corus-sip",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "corus-bsf"
 version = "0.0.0"
 dependencies = [

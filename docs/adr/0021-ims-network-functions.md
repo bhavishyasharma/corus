@@ -274,8 +274,32 @@ step 5 is under way.
    - T-ADS (TS 23.292) waits for a CS domain, which corus does not have.
    - Ut has a certificate of its own in the VNFD, from a CA the UEs trust,
      so it serves HTTPS there.
-6. **Later:**
-   - BGCF and IBCF for SIP trunks;
+6. **Interconnect: BGCF and IBCF** (TS 24.229 §5.6, §5.10), for SIP
+   trunks and other IMS networks. Neither has an NF type in TS 29.510, so
+   neither registers with the NRF: the CSCFs name them by SIP URI in
+   their vendor data. Media goes between the UE and the other network
+   directly; the TrGW behind the IBCF waits for `ims/crates/media`.
+   TS 28.705 has a `BGCFFunction` (§4.3.2) but no IBCF class: the IBCF
+   is its own NF all the same, under a class corus defines in the shape
+   of TS 28.705's, and says so.
+   - I1, the BGCF NF (done 2026-12-22): a proxy that routes by its own
+     routes: numbers (tel URIs, SIP URIs with `user=phone`) by longest
+     prefix, other SIP URIs by domain, to an IBCF, another network's
+     BGCF or I-CSCF, or an MGCF, with the Request-URI unchanged. A local
+     number goes only where a route for local numbers says, and
+     `P-Served-User` only to another BGCF (§5.6.2). Not supported:
+     number portability, carrier selection, roaming loopback, `iotl` and
+     overlap signalling.
+   - I2, routing into the BGCF: the I-CSCF sends a tel URI the HSS does
+     not know to it (§5.3.2.1), and the S-CSCF a tel URI when it has no
+     I-CSCF to ask (§5.4.3.2). ENUM comes later.
+   - I3, the IBCF NF, as exit and entry point (§5.10.2, §5.10.3): its
+     peers by address and domain, trusted or not; trust domain headers
+     removed at the border; screening (§5.10.6).
+   - I4, topology hiding in the IBCF (§5.10.4).
+   - I5, VNF packages, a test peer network in the lab and the
+     Kubernetes test, calls both ways.
+7. **Later:**
    - `ims/crates/media` and the IMS-AGW;
    - MRF;
    - E-CSCF and LRF.

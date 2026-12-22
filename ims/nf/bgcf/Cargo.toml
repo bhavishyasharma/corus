@@ -1,0 +1,29 @@
+[package]
+name = "corus-bgcf"
+description = "Breakout Gateway Control Function: routes the IMS's requests for other networks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "corus-bgcf"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+corus-cscf.workspace = true
+corus-mns.workspace = true
+corus-sip.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

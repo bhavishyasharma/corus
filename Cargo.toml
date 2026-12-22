@@ -16,6 +16,7 @@ publish = false
 corus-bsf = { path = "nf/bsf" }
 corus-crypto = { path = "crates/crypto" }
 corus-cscf = { path = "ims/crates/cscf" }
+corus-bgcf = { path = "ims/nf/bgcf" }
 corus-icscf = { path = "ims/nf/icscf" }
 corus-mmtel-as = { path = "ims/nf/mmtel-as" }
 corus-aanf = { path = "nf/aanf" }
