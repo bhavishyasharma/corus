@@ -17,6 +17,7 @@ pub mod hss;
 pub mod locate;
 pub mod nrf;
 pub mod proxy;
+pub mod routing;
 pub mod trust;
 
 pub use locate::Locator;

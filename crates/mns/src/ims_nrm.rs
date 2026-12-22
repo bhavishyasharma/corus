@@ -11,7 +11,9 @@
 //!   `SCSFFunction` (§4.3.13, the S-CSCF, so spelled), which take
 //!   `linkList` from the abstract `CSCFFunction` (§4.3.4);
 //! - `ASFunction` (§4.3.1): an application server, such as the MMTel AS;
-//! - `BGCFFunction` (§4.3.2).
+//! - `BGCFFunction` (§4.3.2);
+//! - `IBCFFunction`: not TS 28.705's, which has no IBCF class, but
+//!   corus's, in the same shape (ADR 0021).
 //!
 //! Those that are NFs of a 5GS (they register with the NRF; the HSS and
 //! S-CSCF serve an SBI) also take what the 5GC NRM gives its functions
@@ -30,7 +32,7 @@ use corus_sbi_models as m;
 use serde::Deserialize;
 
 /// A TS 28.705 function: `HSSFunction`, `PCSCFFunction`,
-/// `ICSCFFunction`, `SCSFFunction`, `ASFunction` or `BGCFFunction`.
+/// `ICSCFFunction`, `SCSFFunction`, `ASFunction`, `BGCFFunction`, or corus's `IBCFFunction`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImsFunctionSingle {
     pub id: Option<String>,

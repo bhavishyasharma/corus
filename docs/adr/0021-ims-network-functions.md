@@ -297,9 +297,17 @@ step 5 is under way.
      tel URIs there, which are no user's identity, and international
      ones when it has no I-CSCF to ask the HSS (§5.4.3.2 step 10).
      ENUM comes later.
-   - I3, the IBCF NF, as exit and entry point (§5.10.2, §5.10.3): its
-     peers by address and domain, trusted or not; trust domain headers
-     removed at the border; screening (§5.10.6).
+   - I3, the IBCF NF (done 2026-12-22), as exit and entry point
+     (§5.10.2, §5.10.3). A request from the home network's addresses
+     leaves to the peer that takes its number or domain; one from a
+     peer's addresses comes in to the I-CSCF; others are refused. From
+     an untrusted peer, `orig` is refused, and so are Routes into the
+     network; the charging headers and Feature-Caps go. The trust domain
+     headers are removed both ways, responses included, and each peer's
+     screening list (§5.10.6.2, never the authentication or registration
+     headers). It Record-Routes, so the border holds for later requests
+     in the dialog. Not supported: REGISTER through it (roaming), the
+     media plane, Ms, private networks.
    - I4, topology hiding in the IBCF (§5.10.4).
    - I5, VNF packages, a test peer network in the lab and the
      Kubernetes test, calls both ways.

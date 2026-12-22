@@ -380,7 +380,8 @@ corus/
 │   ├── nf/pcscf/           corus-pcscf: the P-CSCF (PCSCFFunction)
 │   ├── nf/scscf/           corus-scscf: the S-CSCF: registrar, session control, reg event (SCSFFunction)
 │   ├── nf/mmtel-as/        corus-mmtel-as: the MMTel AS: supplementary services, Ut (ASFunction)
-│   └── nf/bgcf/            corus-bgcf: the BGCF: routes requests for other networks (BGCFFunction)
+│   ├── nf/bgcf/            corus-bgcf: the BGCF: routes requests for other networks (BGCFFunction)
+│   └── nf/ibcf/            corus-ibcf: the IBCF: the border with other networks (IBCFFunction, corus's)
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)
