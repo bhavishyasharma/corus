@@ -261,11 +261,20 @@ jobs:
           # The pods not running, as an annotation (readable without the log).
           bad=$(kubectl get pods -A --no-headers 2>/dev/null | awk '$4 != "Running" && $4 != "Completed"' | awk '{printf "%s%%0A", $0}')
           [ -z "$bad" ] || echo "::error title=Pods not running::$bad"
+          # Each pod's whole log for the artifact, its end in the job's log.
+          mkdir -p out/k8s-logs
           for ns in $(kubectl get ns -o name | sed -n 's#namespace/\(vnf-.*\|ran\)#\1#p'); do
             for p in $(kubectl -n "$ns" get pods -o name); do
-              echo "::group::$ns $p"; kubectl -n "$ns" logs "$p" --all-containers --tail 200 || true; echo "::endgroup::"
+              kubectl -n "$ns" logs "$p" --all-containers > "out/k8s-logs/$ns-${p#pod/}.log" 2>&1 || true
+              echo "::group::$ns $p"; tail -n 200 "out/k8s-logs/$ns-${p#pod/}.log"; echo "::endgroup::"
             done
           done
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k8s-logs
+          path: out/k8s-logs
 
   gui:
     # The console's web GUI: gpui-kit on wasm32, outside the workspace, with
