@@ -97,11 +97,12 @@ listening port checked against the VNF descriptor's `sip` port.
 ### Deployment
 
 The IMS NFs' VNF packages (`deploy/vnf/hss`, `icscf`, `scscf`, `pcscf`)
-follow ADR 0006: one worker VDU and its store, a Service per interface,
-the managed addresses the Services', the NF listening on all the pod's.
-The CSCFs keep runtime state in their workers (registrations, security
-associations, dialogs), so each has one worker; so, for now, does the
-HSS. What is particular to the IMS:
+follow ADR 0006: one worker and its ConfigMap (the managed objects), a
+Service per interface, the managed addresses the Services', the NF
+listening on all the pod's. The CSCFs keep runtime state in their workers
+(registrations, security associations, dialogs); like every NF, each
+scales by more NF instances, not more workers. What is particular to the
+IMS:
 
 - **SIP over UDP and TCP.** A CSCF's `sip` interface is one port over
   both (RFC 3261 §18.1.1: TCP for requests too large for UDP): a package

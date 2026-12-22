@@ -39,9 +39,10 @@ SUPI=imsi-001010000000001
 RUN=$(mktemp -d)
 mkdir -p "$LOG"; rm -f "$LOG"/*.log
 
-# Each NF worker holds four PostgreSQL connections when idle and more under
-# load; with too few, NFs stall on the store and the UDR's CLI can't connect
-# (vm.sh and CI's lab job raise the default 100).
+# Every NF keeps its managed objects in PostgreSQL here, and holds
+# connections for them, more under load; with too few, NFs stall on the
+# store and the UDR's CLI can't connect (vm.sh and CI's lab job raise the
+# default 100).
 PG_MAX=$(psql postgres://corus:corus@127.0.0.1/corus -tAc "SHOW max_connections" 2>/dev/null)
 if [ "${PG_MAX:-0}" -lt 300 ]; then
   echo "PostgreSQL's max_connections is ${PG_MAX:-unknown}; the lab needs 300 (lab/vm.sh sets it)"

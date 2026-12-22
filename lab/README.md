@@ -124,7 +124,7 @@ the first PDU session, is tested there. On failure the job turns
 `run.sh`'s complaints and each NF's last errors into annotations.
 
 On Linux with SCTP, install PostgreSQL (with `max_connections` of at least
-300: the NFs hold about four connections each) and UERANSIM as `vm.sh` does, then
+300: every NF holds connections for its managed objects) and UERANSIM as `vm.sh` does, then
 build the eBPF programs as `lab/build.sh` does, `cargo build --release`,
 and run `CORUS_BIN=target/release lab/run.sh` as root (the UPF's object path
 is in `lab/nrm/upf.json`).

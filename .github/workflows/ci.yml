@@ -181,11 +181,10 @@ jobs:
           cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
       - name: PostgreSQL's connections
         run: |
-          # Every NF worker holds four connections when idle (its MnS store's
-          # pool and listener, its membership, its slot) and more under load,
-          # the UDR and UDSF their stores' pools too: past the default 100
-          # with the lab's NFs. The service's options can't pass a setting,
-          # so set it and restart.
+          # The lab keeps every NF's managed objects here: each NF holds its
+          # MnS store's connections, more under load, and the UDR and UDSF
+          # their stores' pools too, which passed the default 100. The
+          # service's options can't pass a setting, so set it and restart.
           id=${{ job.services.postgres.id }}
           docker exec "$id" psql -q -U corus -c "ALTER SYSTEM SET max_connections = 300"
           docker restart "$id" >/dev/null
