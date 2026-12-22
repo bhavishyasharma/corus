@@ -2,6 +2,8 @@
 
 - Status: proposed
 - Date: 2026-12-01
+- Amended: 2026-12-18 (§6: the managed objects in a ConfigMap, one worker
+  per NF instance; see [Amendments](#amendments))
 
 ## Context
 
@@ -106,21 +108,21 @@ The package is a CSAR (SOL004 §4.2) containing:
 
 The VNFD declares:
 
-- **The VNF and its VNFCs:** `tosca.nodes.nfv.VNF` with one deployment
-  flavour and two VNFCs, each a `Vdu.OsContainerDeployableUnit` with its
-  `Vdu.OsContainer`s, deployed from the `Mciop`:
-  - **AMF workers**, stateless, with one or more replicas;
-  - **the store**, the VNF's only stateful VNFC (§6).
+- **The VNF and its VNFC:** `tosca.nodes.nfv.VNF` with one deployment
+  flavour and one VNFC, a `Vdu.OsContainerDeployableUnit` with its
+  `Vdu.OsContainer`s, deployed from the `Mciop`: **the AMF's worker**, one
+  replica (§6). The UDR's and UDSF's VNFs add a second VNFC, their store.
 - **External connection points.** Each is a `VnfExtCp` backed by a
   `VirtualCp`, i.e. a Kubernetes Service:
   - N2 (SCTP)
   - SBI (HTTP/2)
   - MnS (the 3GPP management interface)
-- **Persistent storage, attached only to the store VNFC** (§6): a
+- **No persistent storage.** The AMF keeps its managed objects in a
+  ConfigMap (§6). The UDR's and UDSF's store has a
   `Vdu.VirtualBlockStorage`, which SOL018 §6.2.4 maps to a
-  PersistentVolumeClaim.
-- **An internal virtual link** (`VnfVirtualLink`) between the workers and
-  the store. It is internal to the VNF, so no customer entity uses it.
+  PersistentVolumeClaim, and an internal virtual link (`VnfVirtualLink`)
+  from the worker; the CHF's worker has its own volume for charging
+  records.
 - **Certificates** (IFA011 §7.1.19; SOL001 `tosca.nodes.nfv.Certificate`),
   in **delegation mode** (§3), required by the worker VDU:
   - `sbi_certificate`, a `VNFCI_CERT` for SBI TLS (§5), on every NF with
@@ -162,12 +164,13 @@ The VNFD declares:
   `deploy/vnf/<nf>/package.toml`. The xtask generates both the VNFD and the
   values of one shared chart from that description, so they cannot
   disagree:
-  - a worker VDU, a Deployment, with the NF's own volumes if it keeps
-    data itself (the CHF's charging records). It has one replica, or up
-    to `max-instances` for an NF that keeps no runtime state in its
-    workers (§6);
-  - a store VDU, the PostgreSQL StatefulSet holding the managed objects;
-    the UDR and the UDSF also keep their data there;
+  - a worker VDU, a Deployment with one replica, with the NF's own
+    volumes if it keeps data itself (the CHF's charging records) (§6);
+  - the ConfigMap `corus-<nf>-nrm` for the managed objects, and the
+    ServiceAccount, Role and RoleBinding that let the worker, and only it,
+    use it (§6);
+  - for the UDR and the UDSF instead, a store VDU: the PostgreSQL
+    StatefulSet holding their data and their managed objects;
   - a VirtualCp, i.e. a Service, per interface, and one for the MnS.
 - **Names and ports are fixed:**
   - Kubernetes objects are named `corus-<nf>…`, so the VDUs'
@@ -342,7 +345,7 @@ The EM writes it like any other MOI.
 nor day-0 sit in the bootstrap's `[deployment]` table. They are internal
 to the VNF:
 
-- where the UDR, UDSF or CHF keep their own data (§6);
+- where the UDR or UDSF keep their data, and the CHF its records (§6);
 - where the CHF writes charging records.
 
 ### 5. The NRF and the other NFs
@@ -402,8 +405,8 @@ to the VNF:
 - With the certificate installed, the NF advertises "https" in its
   profile, builds its own URIs with it, and reaches the self-constructed
   NRF FQDN over "https" on 443 (TS 23.003 §28.3.2.3.3).
-- The NF Instance ID is the certificate's URN. A worker without a
-  certificate URN assigns one as before.
+- The NF Instance ID is the certificate's URN. An NF without a
+  certificate URN assigns one and keeps it with its managed objects (§6).
 - Without `[tls.sbi]` (the lab, most tests) the SBI stays h2c, and the NRF
   FQDN is reached over "http" on port 80.
 - A server knows the client by its certificate: the NF Instance ID and
@@ -464,8 +467,7 @@ to the VNF:
   - A consumer sends a token from the start to a service whose profile
     requires one, and when a producer challenges it gets a new one and
     sends the request again, as TS 29.500 §6.7.3 allows. The SBI client
-    follows redirects itself, keeping the token (the AMF's to the worker
-    serving a UE).
+    follows redirects itself, keeping the token.
   - Additional scopes (resource and operation level, TS 29.501 §6.7.3):
     the EM may restrict a service's operations per consumer NF type or
     instance (`allowedOperationsPerNfType`, `allowedOperationsPerNfInstance`
@@ -496,8 +498,7 @@ to the VNF:
     for complete profiles in delegated discovery, keeps them by the query's
     filters, authorizes each consumer itself (`allowedNfTypes`, against a
     `requester-nf-type` the consumer's certificate names), and subscribes
-    to the status of those NF types, each worker at its own address, so
-    a change reaches it at once.
+    to the status of those NF types, so a change reaches it at once.
   - The NRF's own services (`Nnrf_NFManagement`, `Nnrf_NFDiscovery`) take
     tokens the same way, under the NRF's own `managedNFProfile`: the NRF
     is then the producer as well as the issuer, checking its tokens with
@@ -520,7 +521,11 @@ to the VNF:
   - An NF's own URIs (its callbacks, Locations) name it too. Without an
     FQDN, or in cleartext, the addresses as before.
 
-### 6. Restart and heal: the AMF keeps its managed objects
+### 6. Restart and heal: the NF keeps its managed objects in a ConfigMap
+
+*Amended 2026-12-18. This section first kept the managed objects in a
+store VNFC (PostgreSQL) shared by several workers. See
+[Amendments](#amendments).*
 
 **The heal post-condition.** TS 28.500 §5.4.1.1 defines healing as
 "corrective actions performed by the NFV-MANO … toward virtualised
@@ -534,9 +539,12 @@ aspect of the VNF is recovered".
   restart.
 - TS 28.532 §11.1.1.13 has the consumer "synchronize his copy of the data
   node tree on the MnS producer". So the producer's tree is the reference.
+- No TS 28.532 operation lets a producer ask the consumer for its
+  configuration, and the NF has no EM address to ask (§3). After losing its
+  tree it could not even notify: the subscriptions were in the tree.
 
-**So the VNF must keep its managed objects across restarts and heals**,
-while its AMF workers stay stateless.
+**So the VNF must keep its managed objects across restarts and heals.**
+They are the only thing it must keep.
 
 **What "stateless" means in 3GPP.** It concerns UE contexts, not
 configuration:
@@ -550,54 +558,85 @@ configuration:
   Secondary Storage".
 - No specification has an NF without configuration of its own.
 
-**Split of state inside the VNF:**
+**What survives a restart:**
 
-| VNFC | Holds | On restart or heal |
+| Held by | What | On restart or heal |
 |---|---|---|
-| AMF workers (N2, SBI, MnS) | nothing persistent | replaced freely, any replica |
-| Store | the managed-object tree, including subscriptions; later, AMF Set data shared by the workers | its storage survives |
-| UDSF (the customer's, or ours) | UE contexts, as TS 23.501 §5.21 intends | outside the VNF |
+| The NF's worker (one per NF instance) | runtime state and caches | lost; the NF advances `recoveryTime` (below) |
+| The NF's ConfigMap | the managed-object tree, including the MnS subscriptions | survives |
+| The UDSF (the customer's, or ours) | UE contexts, as TS 23.501 §5.21 intends | outside the VNF |
+| The UDR's and UDSF's store (PostgreSQL) | the data they hold for other NFs, and their own managed-object tree | its volume survives |
 
-**The store:**
+**The ConfigMap** (`corus-mns`):
 
-- Its storage is the VNF's only `Vdu.VirtualBlockStorage`, realised by the
-  CISM as a PersistentVolumeClaim (SOL018 §6.2.4). The claim belongs to the
-  VNF instance and survives pod re-creation.
-- It runs PostgreSQL, in line with the corus storage rule.
-- How the workers use it is internal to the VNF. No customer entity sees
-  it, so it is not an external interaction.
+- **One per NF instance, `corus-<nf>-nrm`,** in the VNF instance's
+  namespace. SOL018 table 5.1.4-1 lists ConfigMap among the MCIO
+  configurations, and §11.5.2 profiles its create, read, update, delete and
+  watch.
+- **The chart creates it empty; the NF writes its `data`.** Helm's merge
+  leaves fields the chart does not set, so an upgrade keeps the tree, and
+  terminating the VNF instance removes it with the release.
+- **The NF reaches it through the Kubernetes API** with its own
+  ServiceAccount. A Role allows `get`, `watch`, `update` and `patch` on that
+  one ConfigMap by name (`resourceNames`), and nothing else. Other NFs, and
+  the VNF's other pods, get no access. The NF is so a consumer of the
+  CISM's configuration management interface: IFA040 §4.2.1 lets "consumers
+  outside NFV-MANO" use it, CismCfgMgt.023 requires it to "support access
+  control (e.g. RBAC)", and SOL018 table 11.7-1 profiles that as Kubernetes
+  API access control for service accounts. Granting the permission is
+  where SOL018 stops: see Gaps.
+- **What it holds:** the tree, its version, and the NF Instance ID when the
+  NF assigned it (§5). It stays well under the API's 1 MiB limit.
+- **Nothing confidential, for now.** No NF's tree holds a secret today (the
+  UDM resolves only null-scheme SUCIs, so it has no home-network key). A
+  secret that comes later, such as that key, goes in a Secret, which SOL018
+  lists and profiles likewise, under the same kind of Role.
+- **Not for the UDR and the UDSF.** They keep a store for their data
+  anyway, so their tree stays in it, as before, and they need no ConfigMap
+  or Role.
+- **Nothing else writes it.** It is not a management interface: the EM
+  manages the NF only through the MnS (§4). A change made to it by other
+  means is not supported.
 
-**Writes.** A worker commits each change to the tree in the store before it
-answers the EM. A crash leaves either the old version or the new one. The
-other workers apply the committed change.
+**Writes.** The worker commits each change before it answers the EM: an
+update carrying the `resourceVersion` it last read. A crash leaves either
+the old version or the new one. A conflict (`409`) means something else
+wrote, which one worker per instance (below) should never see: the worker
+reads the tree again and checks the request against it before committing
+or refusing. Notifications are sent after the commit. One lost to a crash
+is covered by the restart rule: the new process starts `sequenceNo` at 0,
+and the consumer resynchronises (TS 28.532 §11.0.2, §11.1.1.13).
 
-**Several workers on one store** (`corus-mns`, `store.rs`):
+**One worker per NF instance.** Each NF instance is one Deployment with one
+replica, replaced with `Recreate` so that two never run at once. Capacity
+and resilience come from more NF instances, not more workers (below). So
+nothing inside the VNF has to be shared between processes: no
+coordination, no forwarding, no election.
 
-- **One writer at a time.** A write takes a PostgreSQL advisory lock on
-  the NF's key, and first takes up any newer commit. Each commit gets the
-  next version.
-- **Every worker applies every commit.** A commit is announced with
-  `NOTIFY`. The other workers load it and apply it, as they would an EM's
-  change, without notifying again. They also look every 30 s, in case an
-  announcement was missed.
-- **One notifier.** A commit's notifications go into an outbox in the same
-  transaction. One worker delivers the outbox and sends the heartbeats; it
-  holds an advisory lock, which another worker takes over if it goes. A
-  consumer so sees one producer, with `sequenceNo` in order (TS 28.532
-  §11.0.2), restarting from 0 when the notifier changes, as for a
-  restarted producer.
-- **One NF instance.** The worker that commits the function assigns
-  `managedNFProfile.nfInstanceID` in the same commit, so all workers
-  register as the same NF instance.
-- **Leaving.** Each worker holds a shared advisory lock while it serves. A
-  worker that stops while others hold theirs leaves the NF registered with
-  the NRF; the last one deregisters it.
+**`recoveryTime`.** Whatever the worker held is lost on restart: SBI
+resources that consumers created in it (for example the SCP's
+Nscp_EventExposure subscriptions, the AMF's event exposure subscriptions),
+and sessions held in memory. TS 23.527 allows that and says how to
+announce it:
 
-Whether an NF can run more than one worker depends on its runtime state,
-not its managed objects. See Open questions.
+- §6.2.3: the NF profile "may include the recoveryTime attribute, if a
+  restart of NF B results in losing contexts"; after a restart, "If
+  contexts are lost … NF B (or OAM) updates the recoveryTime in its NF
+  Profile in the NRF"; the consumer "may consider that all the resources
+  created in the NF B before the NF B recovery time as have been lost".
+- §6.3: the same timestamp in responses, in the `3gpp-sbi-binding` header.
+- §6.1: "The restoration procedures initiated when detecting a failure or a
+  restart are not specified in this release". Whether a consumer creates
+  its resources again is up to it.
+
+So every NF registers with `recoveryTime` set to when its worker started.
+Resources kept in the UDSF and bound to the NF Set (the AMF's UE
+contexts) are not lost; a binding to the set, and the set's own
+`recoveryTime`, wait for NF Sets (Open questions).
 
 **The AMF's UE contexts in the UDSF** (`corus-amf`, `ue/context.rs`). A
-registered UE's context outlives the worker serving it (TS 23.501 §5.21.2):
+registered UE's context outlives the AMF instance serving it (TS 23.501
+§5.21.2):
 
 - **The Record.** One per UE, `{SUPI}` in the storage `ue-contexts` of the
   AMF Set's realm (`amf-set-<region>-<set>`), tagged with the SUPI and the
@@ -610,99 +649,63 @@ registered UE's context outlives the worker serving it (TS 23.501 §5.21.2):
 - **Saving.** The UE's task saves its context after each change, in the
   background and the latest only. The Record's TTL is the mobile reachable
   timer, which a save in CM-CONNECTED renews.
-- **Restoring.** A worker restores a UE it has no task for when the UE
+- **Restoring.** An AMF restores a UE it has no task for when the UE
   comes back with its 5G-TMSI (a Service Request, a registration update)
   or a request names its SUPI (an N1N2 message transfer, a policy update).
   The restored UE is in CM-IDLE. If it was last saved in CM-CONNECTED, its
-  N2 connection went with the old worker, so its user plane is deactivated.
-  Its downlink NAS COUNT moves on by 16, past messages sent after the last
-  save.
+  N2 connection went with the old process, so its user plane is
+  deactivated. Its downlink NAS COUNT moves on by 16, past messages sent
+  after the last save.
 - **Expiry.** A Record nobody restores expires at the UDSF, which sends it
   to the AMF's callback. The AMF then implicitly deregisters the UE: it
   releases the sessions, policy associations and SMS context.
 - **Without a UDSF** (none configured or discovered), contexts live in the
-  worker, as before.
+  worker, and a restart loses them.
 
-**The AMF's workers** (`corus-amf`, `workers.rs`). Each worker has its
-own TNL association with each gNB (TS 38.412 §7), and serves the UEs
-whose signalling the gNBs send on it. What they share goes through the
-store (`corus-mns`, `peers.rs`), inside the VNF:
+**Scale and resilience: NF Sets, not workers.** 3GPP scales an NF and
+survives the loss of one with several NF instances, not with processes
+inside one:
 
-- **Slots.** Each worker holds a slot, a number no other live worker
-  holds, as an advisory lock on its own store connection: it goes with a
-  worker that dies. The slot is in the AMF UE NGAP IDs and 5G-TMSIs the
-  worker assigns, so none is assigned twice and a UE-associated message
-  names the worker that serves the UE.
-- **Addresses.** Each worker publishes its own N2 and SBI address: its
-  pod's (`CORUS_WORKER_ADDRESS`, from the downward API). The others see the
-  live workers as they come and go.
-- **Telling the gNBs.** A gNB connects to the N2 Service and makes NG
-  Setup with whichever worker it reaches. That worker records the gNB in
-  the store, then names the other workers in AMF CONFIGURATION UPDATE (AMF
-  TNL Association to Add List, TS 38.413 §8.7.3). The gNB connects to each
-  without NG Setup (TS 38.413 §8.7.1 is once per NG-C interface); a worker
-  that finds the gNB recorded serves it as set up. As workers come and
-  go, every worker sends its gNBs the additions and removals. A gNB may so
-  be told of a worker more than once.
-- **Forwarding.** A message for a UE another worker serves goes to that
-  worker as mail through the store: a UE-associated message, by the slot
-  in its AMF UE NGAP ID; an INITIAL UE MESSAGE, by the worker the UE's
-  context names. That worker handles it as if it came on its own
-  association with the gNB, and answers there, so the gNB binds the UE to
-  it (UE-TNLA-binding, TS 38.412 §7).
-- **SBI requests** about a UE another worker serves are redirected there
-  (307 with its own apiRoot, TS 29.500 §6.10.9). The NF profile keeps the
-  Service's address. The apiRoot names the worker rather than its address:
-  the workers share one SBI certificate, issued before their pods have
-  addresses, which covers each worker's name in the headless Service
-  `corus-amf-workers` (`*.corus-amf-workers.<namespace>.svc`).
-- **A worker that goes** takes its N2 associations with it. Its UEs'
-  contexts name it, so the worker each comes back to restores it.
+- **NF Sets** (TS 23.501 §5.21.3): NF instances that share resource
+  contexts, typically through the UDSF, so that any of them can serve a
+  request. The EM names an instance's sets in `managedNFProfile`
+  (`nfSetIdList`, TS 28.541), and the NF registers them in its profile.
+- **The AMF Set** (TS 23.501 §5.21.2): the gNB connects to every AMF of
+  the set, each its own NG-C interface with its own NG Setup, and another
+  AMF of the set takes over a UE whose AMF is gone, from the UE's context
+  in the set's realm of the UDSF.
+- **The 5G-EIR, the SCP and other NFs** with no shared contexts are just
+  more instances, which consumers find through the NRF.
+- **Each NF instance is its own VNF instance:** its own certificate and NF
+  Instance ID (§3), `ManagedElement`, ConfigMap and namespace. The
+  customer's NFVO instantiates more of them, as for any VNF, and the EM
+  configures each. Nothing in the VNF scales by itself, so the VNFDs have
+  no scaling aspect.
 
-N2 on a secondary network would need each worker's address on that
-network; the pod's address is on the cluster network.
+**When the worker starts:**
 
-**Scaling the workers.** An NF whose workers keep nothing but the managed
-objects and caches (the 5G-EIR, the SCP), or share the rest (the AMF),
-declares `max-instances` above 1 in its package description. Its VNFD then
-has:
-
-- the worker VDU's `max_number_of_instances` at that number;
-- a `ScalingAspects` policy with the aspect `workers`, one worker a step,
-  up to `max-instances - 1` steps, with its `VduInitialDelta` (one) and
-  `VduScalingAspectDeltas`;
-- the default instantiation level at scale level 0, i.e. one worker.
-
-The VNFM scales by setting the chart value `workers` (1 + the scale
-level); the chart refuses more than the VNFD allows. Onboarding checks
-that the initial delta plus every step equals the VDU's maximum. A worker
-stopped by scale-in leaves the NRF registration to the others. Every
-other NF has one worker, replaced with `Recreate` so that two never run at
-once.
-
-**When a worker starts:**
-
-- **Tree in the store** (restart, heal or scale-out): it loads the tree and
-  serves. If contexts were lost, the VNF advances `recoveryTime` in its NRF
-  profile (TS 23.527 §6.2.3).
-- **Store unreachable or tree unreadable:** it serves nothing. Once the
-  store is back, it raises `notifyPotentialFaultyDataNodeTree` and then
-  `notifyDataNodeTreeSyncRecommended` (TS 28.532 §11.1.1.12–13).
-- **No tree:** this is a new instance, configured as in §4.
+- **A tree in the ConfigMap** (restart or heal): it loads the tree,
+  registers with the NRF with a new `recoveryTime`, and serves.
+- **The ConfigMap unreachable or the tree unreadable:** it serves nothing.
+  Once it can read the tree, it raises `notifyPotentialFaultyDataNodeTree`
+  and then `notifyDataNodeTreeSyncRecommended` (TS 28.532
+  §11.1.1.12–13).
+- **An empty ConfigMap:** this is a new instance, configured as in §4.
 
 **Faults and healing.** On the O2dms ETSI profile (Annex A.3.1), the DMS
 reports container faults as alarms and heals. A healed worker loads the
-tree from the store, and a healed store comes back with its volume.
+tree from the ConfigMap. The UDR's and UDSF's store comes back with its
+volume.
 
 **Scale, terminate and upgrade:**
 
 - VNF lifecycle management by the VNFM, with the EM updating the managed
   objects (TS 28.511 §4.3, §4.5).
 - Change of VNF package (TS 28.526 §4.2.8).
-- Without LCM coordination (§8), a removed AMF pod drops its N2
-  connections. Its UEs' contexts stay in the UDSF and are restored by the
-  worker each UE comes back to. A UE in CM-CONNECTED on it loses its N2
-  connection.
+- Without LCM coordination (§8), an AMF instance that is removed or
+  restarted drops its N2 associations. Its UEs' contexts stay in the UDSF
+  and are restored by the AMF of the set each UE comes back to. A UE in
+  CM-CONNECTED on it loses its N2 connection.
 
 ### 7. Management-plane access
 
@@ -746,8 +749,8 @@ tree from the store, and a healed store comes back with its volume.
      and JSON Patch, plain and 3GPP variants), delete;
    - notification subscriptions and heartbeat;
    - validation against the generated NRM models;
-   - the managed-object tree held in the store VNFC, with recovery and
-     propagation of committed changes to all workers;
+   - the managed-object tree kept in the NF's ConfigMap through the
+     Kubernetes API, loaded at start and committed before each answer;
    - mutual TLS with live certificate reload.
 2. **The AMF's NRM mapping:**
    - configure from the subtree, apply changes live or refuse them, report
@@ -755,13 +758,15 @@ tree from the store, and a healed store comes back with its volume.
    - the NF Instance ID from the certificate;
    - the NRF from TS 23.003.
 3. **One Helm chart for every NF** (`deploy/chart`):
-   - the workers as a Deployment: one replica, or as many as the VNFM
-     scales them to where the NF's runtime state allows it (§6);
-   - the store (PostgreSQL) as a StatefulSet with the volume claim, reached
-     only by the workers;
-   - certificate Secrets mounted as volumes, which the workers wait for;
+   - the worker as a Deployment with one replica, replaced with
+     `Recreate` (§6);
+   - the empty ConfigMap `corus-<nf>-nrm`, and the worker's ServiceAccount,
+     with a Role and RoleBinding for that ConfigMap alone;
+   - for the UDR and the UDSF instead, their store (PostgreSQL) as a
+     StatefulSet with the volume claim, reached only by the worker;
+   - certificate Secrets mounted as volumes, which the worker waits for;
    - a Service per interface and for the MnS, plus an internal Service for
-     the store.
+     the UDR's and UDSF's store.
 4. **A packaging xtask:**
    - `cargo xtask package <nf>` generates the VNFD and the chart's values
      from the NF's description, references the images, then builds and
@@ -805,10 +810,14 @@ today until they have packages, and the UPF privileged for XDP.
 - gNB and UE pods (the UE needs `/dev/net/tun`) register, open a PDU session
   and ping.
 - **Restart tests:**
-  - Kill a worker pod. It must come back with the tree from the store and
-    serve without the EM doing anything. The UE then registers again.
-  - Kill the store pod. It must come back with its volume, and the workers
-    must resume.
+  - Kill the AMF's pod. It must come back with the tree from the
+    ConfigMap, register with a new `recoveryTime`, and serve without the EM
+    doing anything. The UE then registers again.
+  - Uninstall and reinstall the chart's release: the ConfigMap goes with
+    it, and the AMF starts empty, as a new instance.
+  - The worker's ServiceAccount must be refused any ConfigMap but its own.
+  - For the UDR and the UDSF, kill the store pod. It must come back with
+    its volume, and the worker must resume.
 - **Certificate test:** renew the certificate. The AMF reloads it without
   restarting.
 
@@ -835,6 +844,7 @@ to do anything a specification does not define.
 | The CAPIF core function | No SA5 NRM has a class for it. TS 28.541 has only the NEF's `isCAPIFSup`. | `corus-capif` keeps its TOML configuration. It cannot be provisioned through ProvMnS until an NRM class exists. |
 | Certificate mode | IFA026: a VNF supports one mode; generic MANO supports both. | Delegation mode. Direct mode would need OAM-provided initial trust and CA address, whose delivery TS 33.310 §10.2 leaves to implementation. |
 | An image in another registry | SOL018 table 6.2.2.1-5: the VNFM builds a container's image reference from the Grant's `cirConnectionInfo` and the `SwImage` name and version. SOL018 §6.2.1.3: run-time inputs reach a Helm chart as `values.yaml` overrides, under keys the chart defines. No specification names the key, and the `HelmParamMappingScript` (SOL001 §6.3.4) does not see the Grant. | The chart's image references default to our registry, pinned by digest, so a VNFM needs to set nothing. A customer who wants their own registry gets a release built and signed for it. A VNFM that rewrites the image anyway can set `image` and `store.image`. |
+| The NF's access to its own ConfigMap | IFA040 §4.2.1 lets "consumers outside NFV-MANO" use the CISM's interfaces, and CismCfgMgt.023 requires them to "support access control (e.g. RBAC)"; SOL018 table 11.7-1 profiles Kubernetes API access control for "Users and Kubernetes® service accounts". But SOL018's MCIO tables (§5.1) list no ServiceAccount, Role or RoleBinding, so how a VNF's service account is granted access is not specified. | The chart ships a ServiceAccount, and a Role and RoleBinding allowing `get`, `watch`, `update` and `patch` on the NF's ConfigMap alone, in its own namespace. The customer's CISM must admit them, or grant the same itself at onboarding. Contract item. |
 | The UPF's and the P-CSCF's secondary networks in the chart | SOL018 table 6.2.2.1-3 maps the pod's `k8s.cni.cncf.io/networks` to the `resourceId` of the instantiate request's external virtual links. As for images, the `values.yaml` key a Helm-based VNFM writes it to is not specified. | The chart builds the annotation from `networks.n3.name` and `networks.n6.name`, the P-CSCF's from `networks.gm.name` (and optionally their namespace and static addresses), and refuses to install without them. Which keys the customer's VNFM sets is agreed at onboarding. |
 | What the UPF needs of the cluster | Nothing in SOL001 or SOL018 describes a container's privileges or kernel settings. | The UPF's pod runs as root with only `BPF`, `NET_ADMIN`, `PERFMON` and `SYS_RESOURCE`, and sets `net.ipv4.ip_forward`, which Kubernetes counts as unsafe. The cluster must provide Multus, admit those capabilities, and allow the sysctl (kubelet `--allowed-unsafe-sysctls`). Contract items. The P-CSCF's pod likewise runs as root with only `NET_ADMIN`, for its IPsec security associations. |
 | Ud credentials between the HSS and the UDR | TS 29.335 §6.1.1: front ends bind with LDAP simple authentication; no NRM attribute holds the credentials, which are secrets anyway. | Deployment settings of the two releases (`udPassword`, `udFrontEnds`), which the operator sets alike. The bind name is managed data (vendor data `corus-hss`). |
@@ -850,6 +860,30 @@ to do anything a specification does not define.
     state.
 - **Persisting in the UDSF.** Rejected: the UDSF is for unstructured data
   (TS 23.501 §6.2.12, NOTE 1), and an NRM tree is structured.
+- **A store VNFC per NF (PostgreSQL), shared by several workers.** This
+  ADR's first decision. Replaced (see Amendments): it ran a database and a
+  volume in every VNF for one document, and the coordination of several
+  workers through it (slots, mail between workers, one notifier, an outbox)
+  existed only because workers shared one NF instance.
+- **A file on the NF's own volume.** Rejected: it drops the database but
+  keeps a persistent volume in every VNF.
+- **A custom resource instead of a ConfigMap.** Rejected:
+  - SOL018 profiles CustomResourceDefinitions (table 5.1.4-1, §11.5.4) but
+    not reading or writing the resources themselves; ConfigMaps it
+    profiles fully (§11.5.2);
+  - a CRD is cluster-wide: every instance of the NF shares one schema
+    whatever its corus version, Helm never upgrades `crds/`, and a CRD in
+    `templates/` would delete every instance's resources with any one
+    release;
+  - it adds a corus API to the customer's cluster, which reads as the
+    non-standard management interface §4 rules out;
+  - its schema could not express the NRM (`$ref`, the recursive
+    `vsDataContainer`), and the NF validates every change before it writes
+    anyway (TS 28.532); a `status` would duplicate what the MnS reports
+    (`operationalState`, notifications, alarms).
+- **Several workers per NF instance.** Rejected: NF Sets (TS 23.501
+  §5.21.3) give the same scale and resilience with spec-defined behaviour,
+  without a protocol between workers or anything shared inside the VNF.
 - **A day-0 management-entity property** (`mgmt_entity_interface_info`,
   IFA011 §7.1.12). Rejected:
   - the AMF never initiates contact with the EM, so it needs no address;
@@ -870,8 +904,17 @@ to do anything a specification does not define.
 
 ## Consequences
 
-- **The AMF VNF has two VNFCs.** Its workers are stateless. Its store VNFC
-  holds the VNF's only persistent volume. UE contexts belong in the UDSF.
+- **The AMF VNF has one VNFC and no volume.** Its worker keeps its managed
+  objects in a ConfigMap; UE contexts belong in the UDSF. Only the UDR and
+  the UDSF keep a store, and the CHF a volume for its records.
+- **One contract item more:** the NF's ServiceAccount, Role and RoleBinding
+  for its own ConfigMap (Gaps).
+- **One worker per NF instance.** Scale and resilience come from NF Sets of
+  separate VNF instances. The AMF's workers (slots, forwarding, AMF
+  CONFIGURATION UPDATE naming other workers) and the shared store's
+  coordination (`corus-mns`, `peers.rs`) go, and so does the VNFDs'
+  scaling aspect.
+- **Every NF announces lost contexts** with `recoveryTime` (§6).
 - **The AMF needs delegation-mode certificates.**
 - **AMF start-up changes:** in the product path it serves nothing until the
   EM has configured it. TOML stays only for development and lab runs.
@@ -901,16 +944,39 @@ to do anything a specification does not define.
 
 **For corus:**
 
-- NF Sets and replicas: how the AMF Set maps to `ManagedElement`s and VNF
-  instances. Needs the TS 28.541 set IOCs.
-- More than one worker for the other NFs: the 5G-EIR, the SCP and the AMF
-  scale (§6). The others need their sessions or subscriptions shared.
-- AMF state that is not yet kept or shared: event exposure subscriptions,
-  and UE policy N1 message subscriptions. Each worker holds those made
-  through it.
-- The AMF's N2 on a secondary network: each worker's address there, for
-  its TNL associations.
-- UEs in CM-CONNECTED on an AMF worker that is scaled in: move them first
+- NF Sets: how an AMF Set maps to `ManagedElement`s and VNF instances
+  (`nfSetIdList` in `managedNFProfile`, the TS 28.541 set IOCs), and
+  registering resources bound to the set, with the set's `recoveryTime`
+  (TS 23.527 §6.1, §6.2.3).
+- AMF state that a restart loses: event exposure subscriptions, and UE
+  policy N1 message subscriptions. `recoveryTime` announces the loss;
+  keeping them in the UDSF would make them the set's.
+- The AMF's N2 on a secondary network, as the UPF's N3 and N6 are.
+- UEs in CM-CONNECTED on an AMF instance that is removed: move them first
   (AMF-initiated UE-TNLA rebinding, or LCM coordination).
 - The O-RAN texts were read from an unofficial mirror. Check them against
   the official specifications.
+
+## Amendments
+
+**2026-12-18: the managed objects in a ConfigMap; one worker per NF
+instance.** §6 first kept the managed objects in a store VNFC, a
+PostgreSQL StatefulSet with a volume in every NF's VNF, and let the AMF,
+the 5G-EIR and the SCP run up to four workers coordinating through it.
+Reviewing what that store held showed that only the managed-object tree
+has to survive a restart; slots, mail between workers, shared records, the
+notifier's election and its outbox serve only workers that run at the
+same time. So:
+
+- the tree moves to a ConfigMap per NF instance, which the NF reads and
+  writes through the Kubernetes API (§6), with a contract item for its
+  access (Gaps);
+- each NF instance runs one worker, and scales and survives through NF
+  Sets of separate VNF instances (§6);
+- every NF announces what a restart loses with `recoveryTime` (TS 23.527
+  §6.2.3);
+- the UDR and the UDSF keep their PostgreSQL store, for their own data and
+  their tree.
+
+Changed: §2, §5 (NF Instance ID), §6, §9, §10, Gaps, Alternatives,
+Consequences, Open questions. Not yet implemented.
