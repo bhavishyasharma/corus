@@ -12,7 +12,7 @@ configured through.
 | `Containerfile` | The container image of any NF (`--target nf --build-arg NF=amf`): a static musl binary on Alpine. The UPF's (`--target upf`) also holds its XDP programs. |
 | `build-image.sh` | Builds an NF's image with Apple `container` and saves it as an OCI archive. |
 | `chart/` | The Helm chart every NF's package carries (its MCIOP), with the NF's values generated from its description. |
-| `vnf/<nf>/package.toml` | The NF's VNF: product name, NRM class, interfaces and ports, resources, store size, deployment settings, volumes. |
+| `vnf/<nf>/package.toml` | The NF's VNF: product name, NRM class, interfaces and ports, resources, the store (the UDR's and the UDSF's), deployment settings, volumes. |
 | `vnf/<nf>/ChangeLog.txt` | The package's change history. |
 | `test/k8s/` | An end-to-end test of the packages on Kubernetes, with test stand-ins for the customer's NFVO, VNFM and EM. |
 
@@ -31,15 +31,20 @@ Files/corus_amf.cert                       the provider's certificate (chain)
 corus_amf.mf                               the manifest: metadata, a digest of every file, its CMS signature
 ```
 
-- **Two VNFCs:**
-  - the worker, a Deployment, with its own volumes if the NF keeps data
-    itself (the CHF's charging records). It has one replica, except for
-    an NF whose VNFD has the scaling aspect `workers` (the 5G-EIR, the SCP
-    and the AMF, up to 4): the VNFM sets the chart value `workers` to 1 +
-    the scale level. Each AMF worker has its own TNL association with each
-    gNB, at its pod's address, which the AMF names to the gNBs;
-  - the store, a PostgreSQL StatefulSet with a volume, which holds the
-    NF's managed objects and, for the UDR and the UDSF, their data.
+- **The worker,** a Deployment of one replica, replaced with `Recreate`:
+  one worker per NF instance (ADR 0006 §6). It has its own volumes if the
+  NF keeps data itself (the CHF's charging records). An NF scales by more
+  NF instances, each its own VNF instance; the VNFDs have no scaling
+  aspect.
+- **The managed objects** survive restarts and heals:
+  - in the ConfigMap `corus-<nf>-nrm`, which the chart creates empty and
+    the worker writes through the Kubernetes API. The chart's
+    ServiceAccount `corus-<nf>` and Role `corus-<nf>-nrm` let the worker
+    get, watch, update and patch that ConfigMap and nothing else.
+    Uninstalling the release removes it;
+  - for the UDR and the UDSF, in their store instead: a second VNFC, a
+    PostgreSQL StatefulSet with a volume, which also holds their data.
+    Their worker gets no service account token.
 - **External connection points,** which are Services:
   - SBI: 443 (https) for every NF but the UPF and the I-CSCF (the
     P-CSCF's takes the PCF's N5 notifications). The I-CSCF, a client of
@@ -97,12 +102,7 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     extension (RFC 9310) has the NF's type. The NRF lets an NF register,
     update and deregister only the NF instance and type its certificate
     names, and discover only as one of its types. The NRF's also
-    has `nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`. The workers of an NF
-    that scales share it, and are each named in the headless Service
-    `corus-<nf>-workers` (`10-42-0-7.corus-<nf>-workers.<namespace>.svc`,
-    the cluster DNS's name for its endpoint): the certificate also has
-    `*.corus-<nf>-workers.<namespace>.svc`, for the AMF's redirects to the
-    worker serving a UE.
+    has `nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`.
   - For the NEF, whose SBI also serves AFs (T8): `certificates.sbi.
     clientTrustAnchorsSecret` names a Secret with the AFs' CAs as `ca.crt`
     (TS 33.501 §12.2). AFs with certificates from them reach the T8 APIs,
@@ -121,7 +121,7 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     `ut.fqdn`) and the ut Service's IP address and FQDN. A package
     declares such a certificate on its interface (`certificate` in
     `package.toml`).
-  - The workers wait for every certificate's Secret. Renewed in place, a certificate
+  - The worker waits for every certificate's Secret. Renewed in place, a certificate
     takes effect within a minute or so, without a restart.
 - **Configuration:**
   - The VNF needs no configuration from NFV-MANO.
@@ -132,14 +132,19 @@ corus_amf.mf                               the manifest: metadata, a digest of e
 ### Build
 
 ```sh
-# The images, as OCI archives (one or more architectures).
+# The image, as an OCI archive (one or more architectures).
 deploy/build-image.sh amf 0.1.0 out/corus-amf.tar amd64 arm64
+
+# The package: the image referenced at our registry, pinned by digest.
+cargo xtask package amf --version 0.1.0 \
+  --image corus-amf=out/corus-amf.tar \
+  --key provider.key --cert provider.pem [--chain chain.pem]
+
+# The UDR's and the UDSF's packages also have PostgreSQL's image, their store's.
 container image pull --arch amd64 docker.io/library/postgres:17-alpine
 container image save --arch amd64 -o out/postgres.tar docker.io/library/postgres:17-alpine
-
-# The package: the images referenced at our registry, pinned by digest.
-cargo xtask package amf --version 0.1.0 \
-  --image corus-amf=out/corus-amf.tar --image postgres=out/postgres.tar \
+cargo xtask package udr --version 0.1.0 \
+  --image corus-udr=out/corus-udr.tar --image postgres=out/postgres.tar \
   --key provider.key --cert provider.pem [--chain chain.pem]
 ```
 
@@ -156,7 +161,7 @@ registry and carries the images, for their NFVO to push to it:
 
 ```sh
 cargo xtask package amf --version 0.1.0 --registry registry.customer.example/5gc --embed-images \
-  --image corus-amf=out/corus-amf.tar --image postgres=out/postgres.tar \
+  --image corus-amf=out/corus-amf.tar \
   --key provider.key --cert provider.pem --out corus-amf-0.1.0-customer.csar
 ```
 

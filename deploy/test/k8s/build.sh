@@ -1,7 +1,8 @@
 #!/bin/bash
 # Everything the Kubernetes test (run.sh) needs, into <out>:
-#   images/  each NF's image (deploy/build-image.sh), PostgreSQL's and the
-#            test's UERANSIM and IMS client, as OCI archives
+#   images/  each NF's image (deploy/build-image.sh), PostgreSQL's (the UDR's
+#            and the UDSF's store) and the test's UERANSIM and IMS client,
+#            as OCI archives
 #   pki/     a throwaway CA (ca.pem, which the test's NFVO trusts) and the
 #            package signer it issues
 #   pkgs/    each NF's VNF package, signed by it
@@ -49,8 +50,10 @@ fi
 # moves it.
 TARGET=$(cd "$ROOT" && cargo metadata -q --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 for nf in "${NFS[@]}"; do
+  # PostgreSQL's image only in the packages with a store VNFC (the UDR's, the UDSF's).
+  store=(); grep -q '^\[store\]' "$ROOT/deploy/vnf/$nf/package.toml" && store=(--image "postgres=$OUT/images/postgres.tar")
   "$TARGET/release/xtask" package "$nf" --version "$VERSION" \
-    --image "corus-$nf=$OUT/images/corus-$nf.tar" --image "postgres=$OUT/images/postgres.tar" \
+    --image "corus-$nf=$OUT/images/corus-$nf.tar" ${store[@]+"${store[@]}"} \
     --key "$OUT/pki/signer.key" --cert "$OUT/pki/signer.pem" --out "$OUT/pkgs/corus-$nf-$VERSION.csar" >/dev/null
   echo "packaged corus-$nf-$VERSION.csar"
 done

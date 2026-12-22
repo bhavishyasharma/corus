@@ -1,16 +1,11 @@
 {{- $name := include "nf.name" . -}}
-# The NF's workers: stateless but for the VDU's volumes, if any (ADR 0006
-# §6). They share the store, so committed changes reach every worker; an NF
-# whose VNFD allows more than one worker (nf.maxWorkers) keeps no other
-# state in them, and is scaled by `workers`. One that keeps runtime state in
-# its worker has one, and Recreate keeps a second from running even during
-# an upgrade. Each worker knows its own address (CORUS_WORKER_ADDRESS), where
-# it is reached alone: the AMF's TNL association per worker.
+# The NF's worker, one per NF instance (ADR 0006 §6): Recreate keeps a
+# second from running even during an upgrade. It keeps its managed objects
+# in its ConfigMap (nrm.yaml), or the UDR's and the UDSF's in their store,
+# and nothing else but in the VDU's volumes, if any. An NF scales by more NF
+# instances, each its own VNF instance.
 {{- if not (and .Values.certificates .Values.certificates.oam) }}
 {{- fail "certificates.oam: the VNF OAM certificate's Secret is needed" }}
-{{- end }}
-{{- if or (lt (int .Values.workers) 1) (gt (int .Values.workers) (int .Values.nf.maxWorkers)) }}
-{{- fail (printf "workers: %v, but the VNFD allows 1 to %v" .Values.workers .Values.nf.maxWorkers) }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -20,9 +15,9 @@ metadata:
     {{- include "nf.labels" . | nindent 4 }}
     {{- include "nf.selector.worker" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.workers }}
+  replicas: 1
   strategy:
-    type: {{ if gt (int .Values.nf.maxWorkers) 1 }}RollingUpdate{{ else }}Recreate{{ end }}
+    type: Recreate
   selector:
     matchLabels:
       {{- include "nf.selector.worker" . | nindent 6 }}
@@ -32,10 +27,10 @@ spec:
         {{- include "nf.labels" . | nindent 8 }}
         {{- include "nf.selector.worker" . | nindent 8 }}
       annotations:
-        # Restart the workers when their bootstrap changes: it is made from
+        # Restart the worker when its bootstrap changes: it is made from
         # these and the store's password, which never changes (a hash of the
         # rendered Secret would differ between install and upgrade, and
-        # restart every worker when the VNFM only scales).
+        # restart the worker at every upgrade).
         corus/bootstrap: {{ dict "chart" .Chart.Version "nf" .Values.nf "settings" .Values.settings "certificates" .Values.certificates "namespace" .Release.Namespace | toJson | sha256sum }}
         {{- if .Values.nf.networks }}
         # SOL 018 table 6.2.2.1-3 writes "k8s.cni.cncf.io/networks"; the
@@ -47,6 +42,14 @@ spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.store }}
+      # The NF needs nothing of the Kubernetes API.
+      automountServiceAccountToken: false
+      {{- else }}
+      # Its ConfigMap, through the Kubernetes API (nrm.yaml).
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: true
       {{- end }}
       securityContext:
         {{- if .Values.nf.capabilities }}
@@ -77,17 +80,6 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
-            - name: CORUS_WORKER_ADDRESS
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-            {{- if gt (int .Values.nf.maxWorkers) 1 }}
-            # And the domain of its name, which the SBI certificate the
-            # workers share covers: the headless Service's, where the
-            # cluster's DNS names each worker by its address (10-42-0-7.…).
-            - name: CORUS_WORKER_DOMAIN
-              value: "{{ $name }}-workers.{{ .Release.Namespace }}.svc"
-            {{- end }}
           ports:
             {{- range .Values.nf.interfaces }}
             {{- $i := . }}
@@ -174,7 +166,7 @@ metadata:
     helm.sh/resource-policy: keep
 spec:
   accessModes: ["ReadWriteOnce"]
-  {{- with $.Values.store.storageClassName }}
+  {{- with $.Values.storageClassName }}
   storageClassName: {{ . | quote }}
   {{- end }}
   resources:

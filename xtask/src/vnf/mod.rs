@@ -26,7 +26,7 @@ use sign::Signer;
 
 /// The provider of corus's packages.
 pub const PROVIDER: &str = "corus";
-/// The image of every NF's store VNFC.
+/// The image of the store VNFC, for the NFs that have one.
 const STORE_IMAGE: &str = "postgres";
 /// corus's own registry: where the default package's images are.
 pub const DEFAULT_REGISTRY: &str = "ghcr.io/bhavishyasharma";
@@ -202,9 +202,10 @@ pub fn package(root: &Path, o: &Options) -> anyhow::Result<PathBuf> {
     let spec = Spec::load(&dir).with_context(|| format!("no VNF package for {}", o.nf))?;
     for name in o.images.keys() {
         ensure!(
-            *name == format!("corus-{}", o.nf) || name == STORE_IMAGE,
-            "--image {name}: the package's images are corus-{} and {STORE_IMAGE}",
-            o.nf
+            *name == format!("corus-{}", o.nf) || (name == STORE_IMAGE && spec.store.is_some()),
+            "--image {name}: the package's images are corus-{}{}",
+            o.nf,
+            if spec.store.is_some() { " and postgres" } else { "" },
         );
     }
     let work = work_dir("package")?;
@@ -223,7 +224,12 @@ fn build(root: &Path, dir: &Path, spec: Spec, o: &Options, work: &Path) -> anyho
 
     // The images.
     let mut images = Vec::new();
-    for name in [chart_name.clone(), STORE_IMAGE.to_string()] {
+    let names = if spec.store.is_some() {
+        vec![chart_name.clone(), STORE_IMAGE.to_string()]
+    } else {
+        vec![chart_name.clone()]
+    };
+    for name in names {
         let path = o
             .images
             .get(&name)
@@ -244,7 +250,7 @@ fn build(root: &Path, dir: &Path, spec: Spec, o: &Options, work: &Path) -> anyho
     }
 
     // The chart, with this version and these images.
-    let values = spec.values(nf, &images[0].reference, &images[1].reference);
+    let values = spec.values(nf, &images[0].reference, images.get(1).map(|p| p.reference.as_str()));
     let chart = describe::chart(root, nf, &spec, &o.version, values)?;
     let chart_file = format!("Artifacts/Charts/{chart_name}-{}.tgz", o.version);
     files.insert(chart_file.clone(), csar::chart_tgz(&chart_name, &chart, stamp)?);
@@ -411,7 +417,7 @@ pub fn run_chart(root: &Path, args: &[String]) -> anyhow::Result<()> {
         _ => return Err(usage()),
     };
     let spec = Spec::load(&root.join("deploy/vnf").join(nf))?;
-    let values = spec.values(nf, &format!("corus-{nf}:dev"), "postgres:17-alpine");
+    let values = spec.values(nf, &format!("corus-{nf}:dev"), Some("postgres:17-alpine"));
     let files = describe::chart(root, nf, &spec, env!("CARGO_PKG_VERSION"), values)?;
     let _ = std::fs::remove_dir_all(&out);
     for (path, data) in files {

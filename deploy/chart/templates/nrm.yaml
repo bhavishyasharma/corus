@@ -1,0 +1,55 @@
+{{- if not .Values.store }}
+{{- $name := include "nf.name" . -}}
+# The NF's managed objects (ADR 0006 §6): created empty; the NF writes its
+# data (nrm.json, version) through the Kubernetes API (SOL 018 §11.5.2).
+# Helm leaves the data alone on upgrade, as the chart does not set it, and
+# removes the ConfigMap with the release. Not a management interface: the
+# EM manages the NF only through its provisioning MnS.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-nrm
+  labels:
+    {{- include "nf.labels" . | nindent 4 }}
+    {{- include "nf.selector.worker" . | nindent 4 }}
+---
+# The worker's identity toward the Kubernetes API (SOL 018 table 11.7-1).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nf.labels" . | nindent 4 }}
+    {{- include "nf.selector.worker" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# Its own ConfigMap, by name, and nothing else (IFA 040 CismCfgMgt.023).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-nrm
+  labels:
+    {{- include "nf.labels" . | nindent 4 }}
+    {{- include "nf.selector.worker" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["{{ $name }}-nrm"]
+    verbs: ["get", "watch", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-nrm
+  labels:
+    {{- include "nf.labels" . | nindent 4 }}
+    {{- include "nf.selector.worker" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-nrm
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

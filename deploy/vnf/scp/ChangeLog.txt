@@ -4,8 +4,5 @@ Each package version lists what changed in the package's constituents.
 
 0.1.0
 - First package: the VNFD (SOL 001 V5.4.1), the Helm chart of the SCP
-  workers and the store (PostgreSQL 17), the corus-scp image.
-- The workers scale: aspect "workers", one to four workers (chart value
-  `workers`).
-- Nscp_EventExposure (TS 29.570): the workers share subscriptions and
-  statistics through the store; vendor data `event-report-period`.
+  worker and its ConfigMap (the managed objects), the corus-scp image.
+- Nscp_EventExposure (TS 29.570); vendor data `event-report-period`.

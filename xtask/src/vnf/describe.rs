@@ -3,10 +3,13 @@
 //! values of the shared Helm chart (`deploy/chart`).
 //!
 //! Every NF's VNF has the same shape (ADR 0006 §2, §6):
-//! - VDU `<nf>`: the NF's stateless workers, a Deployment `corus-<nf>`,
-//!   with the NF's volumes if it has any;
-//! - VDU `store`: a PostgreSQL StatefulSet `corus-<nf>-store` with the
-//!   VNF's volume, holding the managed objects;
+//! - VDU `<nf>`: the NF's worker, one per NF instance, a Deployment
+//!   `corus-<nf>`, with the NF's volumes if it has any;
+//! - the ConfigMap `corus-<nf>-nrm` holding the managed objects, and the
+//!   ServiceAccount and Role that let the worker alone use it;
+//! - for the UDR and the UDSF instead, VDU `store`: a PostgreSQL
+//!   StatefulSet `corus-<nf>-store` with the VNF's volume, holding their
+//!   data and their managed objects;
 //! - a VirtualCp (Service `corus-<nf>-<name>`) per interface, and `mns`
 //!   for the provisioning MnS;
 //! - a VduCp per secondary network (the UPF's N3 and N6, the P-CSCF's
@@ -35,8 +38,11 @@ pub struct Spec {
     /// The NRM class the EM creates, e.g. `AmfFunction` (TS 28.541).
     pub class: String,
     pub worker: Resources,
+    /// The store VNFC, for an NF that keeps data for others in it (the
+    /// UDR, the UDSF); it holds the NF's managed objects too. Without
+    /// one, they are in the NF's ConfigMap.
     #[serde(default)]
-    pub store: Store,
+    pub store: Option<Store>,
     /// The NF's external interfaces besides the MnS.
     #[serde(default)]
     pub interface: Vec<Interface>,
@@ -96,15 +102,6 @@ pub struct Resources {
     pub cpu: [u32; 2],
     /// Requested and limit, in MiB.
     pub memory_mib: [u32; 2],
-    /// How many workers may serve at once (ADR 0006 §6): above 1 only for
-    /// an NF that keeps no runtime state its workers would have to share.
-    /// The VNFD then has the scaling aspect `workers`, one worker a step.
-    #[serde(default = "one")]
-    pub max_instances: u32,
-}
-
-fn one() -> u32 {
-    1
 }
 
 fn one_or_more<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -137,16 +134,6 @@ pub struct Store {
     pub storage_gib: u32,
     pub cpu: [u32; 2],
     pub memory_mib: [u32; 2],
-}
-
-impl Default for Store {
-    fn default() -> Self {
-        Store {
-            storage_gib: 1,
-            cpu: [50, 1000],
-            memory_mib: [64, 512],
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -240,14 +227,8 @@ impl Spec {
             ensure!(is_name(&v.name) && v.path.starts_with('/'), "volume {:?}", v.name);
         }
         ensure!(
-            spec.worker.max_instances >= 1,
-            "worker.max-instances must be at least 1"
-        );
-        // A volume per worker would be one per instance; none of the NFs
-        // that scale has one.
-        ensure!(
-            spec.worker.max_instances == 1 || spec.volume.is_empty(),
-            "a worker with volumes has one instance"
+            spec.store.is_some() || !spec.deployment.contains("@STORE_URL@"),
+            "deployment: @STORE_URL@, but no [store]"
         );
         for n in &spec.network {
             ensure!(
@@ -280,20 +261,14 @@ impl Spec {
         let mut out = Vec::new();
         let serves = self.interface.iter().any(|i| i.name == "sbi");
         if serves || self.sbi_client {
-            let workers = if self.scales() {
-                format!("; DNS *.corus-{nf}-workers.<namespace>.svc, each worker's name")
-            } else {
-                String::new()
-            };
             out.push(Certificate {
                 name: "sbi".into(),
                 ty: "VNFCI_CERT",
                 subject: format!("corus-{nf}-sbi"),
                 sans: if serves {
-                    format!(
-                        "URI urn:uuid:<the NF Instance ID>; DNS <the NF's sBIFqdn>; the IP address \
-                         and FQDNs of the sbi Service (TS 33.310 §6.1.3c){workers}"
-                    )
+                    "URI urn:uuid:<the NF Instance ID>; DNS <the NF's sBIFqdn>; the IP address \
+                     and FQDNs of the sbi Service (TS 33.310 §6.1.3c)"
+                        .to_string()
                 } else {
                     "URI urn:uuid:<the NF Instance ID>; DNS <the NF's sBIFqdn> (TS 33.310 §6.1.3c)".to_string()
                 },
@@ -341,14 +316,11 @@ impl Spec {
         out
     }
 
-    fn scales(&self) -> bool {
-        self.worker.max_instances > 1
-    }
-
     fn flavour(&self, nf: &str) -> String {
-        match self.worker.max_instances {
-            1 => format!("One {nf} worker and its store"),
-            n => format!("One to {n} {nf} workers and their store"),
+        if self.store.is_some() {
+            format!("One {nf} worker and its store")
+        } else {
+            format!("One {nf} worker")
         }
     }
 
@@ -366,8 +338,9 @@ impl Spec {
             .collect()
     }
 
-    /// The chart's values.yaml, with the images' references.
-    pub fn values(&self, nf: &str, image: &str, store_image: &str) -> String {
+    /// The chart's values.yaml, with the images' references: the store's
+    /// if the NF has one.
+    pub fn values(&self, nf: &str, image: &str, store_image: Option<&str>) -> String {
         let mut out = format!(
             "# Run-time inputs of corus-{nf}'s MCIOP (ETSI GS NFV-SOL 018 §6.2.1.3).\n\
              # Written by `cargo xtask` from deploy/vnf/{nf}/package.toml, as the\n\
@@ -415,7 +388,6 @@ impl Spec {
                 format!("[ {} ]", items.join(", "))
             }
         };
-        out.push_str(&format!("  maxWorkers: {}\n", self.worker.max_instances));
         out.push_str(&format!(
             "  networks: {}\n  capabilities: {}\n  sysctls:",
             list(self.network.iter().map(|n| n.name.clone()).collect()),
@@ -430,29 +402,31 @@ impl Spec {
             }
         }
         out.push_str(&format!(
-            "\n# The worker VDU's number of instances, which the VNFM sets from the\n\
-             # scale level of the VNFD's aspect \"workers\" (1 + the level), up to {max}.\n\
-             workers: 1\n\n\
-             # The NF's image: its full reference, pinned by digest in a package.\n\
+            "\n# The NF's image: its full reference, pinned by digest in a package.\n\
              image: {image}\nlogLevel: info\n# As the VNFD's Vdu.OsContainer requests.\nresources:\n  \
              requests: {{ cpu: {}m, memory: {}Mi }}\n  limits: {{ cpu: {}m, memory: {}Mi }}\n\n\
-             store:\n  image: {store_image}\n  # As the VNFD's Vdu.VirtualBlockStorage.\n  storage: {}Gi\n  \
-             # The cluster's default storage class if empty.\n  storageClassName: \"\"\n  resources:\n    \
-             requests: {{ cpu: {}m, memory: {}Mi }}\n    limits: {{ cpu: {}m, memory: {}Mi }}\n\n\
-             # The Services of the VNF's connection points: their type and annotations.\nservice:\n",
+             # The storage class of the VNF's volumes; the cluster's default if empty.\n\
+             storageClassName: \"\"\n\n",
             self.worker.cpu[0],
             self.worker.memory_mib[0],
             self.worker.cpu[1],
             self.worker.memory_mib[1],
-            self.store.storage_gib,
-            self.store.cpu[0],
-            self.store.memory_mib[0],
-            self.store.cpu[1],
-            self.store.memory_mib[1],
             image = q(image),
-            store_image = q(store_image),
-            max = self.worker.max_instances,
         ));
+        if let (Some(store), Some(store_image)) = (&self.store, store_image) {
+            out.push_str(&format!(
+                "# The store VNFC.\nstore:\n  image: {store_image}\n  # As the VNFD's Vdu.VirtualBlockStorage.\n  \
+                 storage: {}Gi\n  resources:\n    \
+                 requests: {{ cpu: {}m, memory: {}Mi }}\n    limits: {{ cpu: {}m, memory: {}Mi }}\n\n",
+                store.storage_gib,
+                store.cpu[0],
+                store.memory_mib[0],
+                store.cpu[1],
+                store.memory_mib[1],
+                store_image = q(store_image),
+            ));
+        }
+        out.push_str("# The Services of the VNF's connection points: their type and annotations.\nservice:\n");
         for (name, ..) in self.cps() {
             out.push_str(&format!("  {name}:\n    type: ClusterIP\n    annotations: {{}}\n"));
         }
@@ -514,7 +488,7 @@ impl Spec {
         };
         let mut out = format!(
             "# The VNFD of {product} (ETSI GS NFV-SOL 001 V5.4.1, TOSCA; ADR 0006 §2):\n\
-             # a containerised VNF of two VNFCs, deployed by one MCIOP (the Helm chart).\n\
+             # a containerised VNF of {vnfcs}, deployed by one MCIOP (the Helm chart).\n\
              # Generated by `cargo xtask package {nf}` from deploy/vnf/{nf}/package.toml.\n\
              tosca_definitions_version: tosca_simple_yaml_1_3\n\
              description: {desc}\n\
@@ -524,6 +498,7 @@ impl Spec {
             product = self.product_name,
             desc = q(&format!("{} - {}", self.product_name, self.description)),
             version = q(&ids.version),
+            vnfcs = if self.store.is_some() { "two VNFCs" } else { "one VNFC" },
         );
         for (prop, value) in [
             ("descriptor_id", q(&ids.descriptor_id)),
@@ -571,15 +546,15 @@ impl Spec {
             "\n  node_templates:\n    VNF:\n      type: {node_type}\n      properties:\n        \
              product_info_name: {product}\n        product_info_description: {info}\n        \
              flavour_description: {flavour}\n\n    \
-             # The MCIOP: one Helm chart deploying both VNFCs (SOL 018 §7).\n    \
-             mciop:\n      type: tosca.nodes.nfv.Mciop\n      requirements:\n        - associatedVdu: {nf}\n        \
-             - associatedVdu: store\n      artifacts:\n        helm_chart:\n          \
-             description: Helm chart of the {nf} workers and the store\n          type: tosca.artifacts.nfv.HelmChart\n          \
+             # The MCIOP: one Helm chart deploying the VNFCs (SOL 018 §7).\n    \
+             mciop:\n      type: tosca.nodes.nfv.Mciop\n      requirements:\n        - associatedVdu: {nf}\n{store_vdu}      \
+             artifacts:\n        helm_chart:\n          \
+             description: {chart_desc}\n          type: tosca.artifacts.nfv.HelmChart\n          \
              file: {chart}\n\n    \
-             # The {nf} workers: stateless (ADR 0006 §6). {workers}\n    \
+             # The {nf} worker, one per NF instance (ADR 0006 §6): {kept}.\n    \
              {nf}:\n      type: tosca.nodes.nfv.Vdu.OsContainerDeployableUnit\n      properties:\n        name: {nf}\n        \
              description: {wdesc}\n        vdu_profile:\n          min_number_of_instances: 1\n          \
-             max_number_of_instances: {max}\n        mcio_identification_data:\n          name: corus-{nf}\n          \
+             max_number_of_instances: 1\n        mcio_identification_data:\n          name: corus-{nf}\n          \
              type: Deployment\n      requirements:\n        - container: {nf}_container\n",
             product = q(&self.product_name),
             info = q(&format!(
@@ -590,11 +565,20 @@ impl Spec {
             chart = q(&ids.chart_file),
             wdesc = q(&format!("{} worker", self.product_name)),
             flavour = q(&self.flavour(nf)),
-            max = self.worker.max_instances,
-            workers = if self.scales() {
-                "They share the store; scaled by the\n    # aspect \"workers\"."
+            store_vdu = if self.store.is_some() {
+                "        - associatedVdu: store\n"
             } else {
-                "One instance: the NF keeps runtime state\n    # in its worker."
+                ""
+            },
+            chart_desc = if self.store.is_some() {
+                format!("Helm chart of the {nf} worker and the store")
+            } else {
+                format!("Helm chart of the {nf} worker")
+            },
+            kept = if self.store.is_some() {
+                "its managed objects are in the\n    # store".to_string()
+            } else {
+                format!("its managed objects are in the\n    # ConfigMap corus-{nf}-nrm, which the chart creates")
             },
         ));
         for v in &self.volume {
@@ -651,9 +635,10 @@ impl Spec {
                 sans = q(&c.sans),
             ));
         }
-        out.push_str(&format!(
-            "    # The store: the VNF's only stateful VNFC, holding the NF's managed\n    \
-             # objects (ADR 0006 §6). Internal to the VNF.\n    \
+        if let Some(store) = &self.store {
+            out.push_str(&format!(
+            "    # The store: the VNF's stateful VNFC, holding the NF's data and its\n    \
+             # managed objects (ADR 0006 §6). Internal to the VNF.\n    \
              store:\n      type: tosca.nodes.nfv.Vdu.OsContainerDeployableUnit\n      properties:\n        name: store\n        \
              description: Store of the managed objects (PostgreSQL)\n        vdu_profile:\n          \
              min_number_of_instances: 1\n          max_number_of_instances: 1\n        mcio_identification_data:\n          \
@@ -664,16 +649,19 @@ impl Spec {
              requested_memory_resources: {} MiB\n        memory_resource_limit: {} MiB\n      artifacts:\n{}\n\
              \n    store_volume:\n      type: tosca.nodes.nfv.Vdu.VirtualBlockStorage\n      properties:\n        \
              virtual_block_storage_data:\n          size_of_storage: {} GiB\n          rdma_enabled: false\n        \
-             per_vnfc_instance: true\n\n    \
-             # External connection points: the Services of the chart. Their ports\n    \
-             # are fixed; the EM's managed objects must use them.\n",
-            self.store.cpu[0],
-            self.store.cpu[1],
-            self.store.memory_mib[0],
-            self.store.memory_mib[1],
+             per_vnfc_instance: true\n\n",
+            store.cpu[0],
+            store.cpu[1],
+            store.memory_mib[0],
+            store.memory_mib[1],
             image("postgres")?,
-            self.store.storage_gib,
+            store.storage_gib,
         ));
+        }
+        out.push_str(
+            "    # External connection points: the Services of the chart. Their ports\n    \
+             # are fixed; the EM's managed objects must use them.\n",
+        );
         for (name, protocols, port, desc) in &cps {
             let ports: String = protocols
                 .iter()
@@ -708,33 +696,16 @@ impl Spec {
                 order = i + 1,
             ));
         }
-        out.push_str("  policies:\n");
-        if self.scales() {
-            out.push_str(&format!(
-                "    # Horizontal scaling (IFA 011 §7.1.10): a step is one more {nf} worker.\n    \
-                 - scaling_aspects:\n        type: tosca.policies.nfv.ScalingAspects\n        properties:\n          \
-                 aspects:\n            workers:\n              name: workers\n              \
-                 description: {nf} workers, sharing the store\n              max_scale_level: {levels}\n              \
-                 step_deltas: [ one_worker ]\n\n    \
-                 - {nf}_initial_delta:\n        type: tosca.policies.nfv.VduInitialDelta\n        properties:\n          \
-                 initial_delta:\n            number_of_instances: 1\n        targets: [ {nf} ]\n\n    \
-                 - {nf}_scaling_aspect_deltas:\n        type: tosca.policies.nfv.VduScalingAspectDeltas\n        \
-                 properties:\n          aspect: workers\n          deltas:\n            one_worker:\n              \
-                 number_of_instances: 1\n        targets: [ {nf} ]\n\n",
-                levels = self.worker.max_instances - 1,
-            ));
-        }
+        // No scaling aspect: an NF scales by more NF instances, each its
+        // own VNF instance (ADR 0006 §6, NF Sets).
         out.push_str(&format!(
-            "    - instantiation_levels:\n        type: tosca.policies.nfv.InstantiationLevels\n        \
-             properties:\n          levels:\n            default:\n              description: One {nf} worker and its store\n{scale}          \
+            "  policies:\n    - instantiation_levels:\n        type: tosca.policies.nfv.InstantiationLevels\n        \
+             properties:\n          levels:\n            default:\n              description: {flavour}\n          \
              default_level: default\n\n",
-            scale = if self.scales() {
-                "              scale_info:\n                workers:\n                  scale_level: 0\n"
-            } else {
-                ""
-            },
+            flavour = self.flavour(nf),
         ));
-        for vdu in [nf, "store"] {
+        let vdus: &[&str] = if self.store.is_some() { &[nf, "store"] } else { &[nf] };
+        for vdu in vdus {
             out.push_str(&format!(
                 "    - {vdu}_instantiation_levels:\n        type: tosca.policies.nfv.VduInstantiationLevels\n        \
                  properties:\n          levels:\n            default:\n              number_of_instances: 1\n        \
@@ -757,11 +728,16 @@ impl Spec {
              /ProvMnS/v19. Until the EM creates its managed objects, GET on the root\n\
              returns no ManagedElement.\n\n\
              Acceptance:\n\
-             1. All pods are ready: Deployment corus-{nf} and StatefulSet corus-{nf}-store.\n\
+             1. All pods are ready: Deployment corus-{nf}{store}.\n\
              2. The EM creates a ManagedElement with one {class} (TS 28.541), whose\n   \
              managed addresses are the connection points' addresses, at their ports:\n",
             product = self.product_name,
             class = self.class,
+            store = if self.store.is_some() {
+                format!(" and StatefulSet corus-{nf}-store")
+            } else {
+                String::new()
+            },
         );
         for i in &self.interface {
             out.push_str(&format!(
@@ -781,16 +757,14 @@ impl Spec {
         out.push_str(&format!(
             "   The {nf} reports managedNFProfile.nfInstanceID where its NRM has it.\n\
              3. After the corus-{nf} pod is deleted, its replacement serves with the same\n   \
-             managed objects, without the EM doing anything.\n"
+             managed objects ({kept}), without the EM doing anything, and\n   \
+             registers with the NRF with a later recoveryTime (TS 23.527 §6.2.3).\n",
+            kept = if self.store.is_some() {
+                "kept in the store".to_string()
+            } else {
+                format!("kept in the ConfigMap corus-{nf}-nrm")
+            },
         ));
-        if self.scales() {
-            out.push_str(&format!(
-                "4. Scaled out (aspect \"workers\", up to {max} workers), every worker serves\n   \
-                 the same managed objects and nfInstanceID; a change made through one\n   \
-                 reaches the others. Scaled in, the NF stays registered with the NRF.\n",
-                max = self.worker.max_instances,
-            ));
-        }
         out
     }
 }

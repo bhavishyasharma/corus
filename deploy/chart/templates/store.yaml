@@ -1,6 +1,7 @@
+{{- if .Values.store }}
 {{- $name := include "nf.name" . -}}
-# The store VNFC: the VNF's only stateful VNFC, holding the NF's managed
-# objects on its volume (ADR 0006 §6). VDU "store" in the VNFD.
+# The store VNFC of the UDR and the UDSF: their data and their managed
+# objects, on its volume (ADR 0006 §6). VDU "store" in the VNFD.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -72,14 +73,14 @@ spec:
           {{- include "nf.selector.store" . | nindent 10 }}
       spec:
         accessModes: ["ReadWriteOnce"]
-        {{- with .Values.store.storageClassName }}
+        {{- with .Values.storageClassName }}
         storageClassName: {{ . | quote }}
         {{- end }}
         resources:
           requests:
             storage: {{ .Values.store.storage | quote }}
 ---
-# Internal to the VNF: only the NF's workers reach the store.
+# Internal to the VNF: only the NF's worker reaches the store.
 apiVersion: v1
 kind: Service
 metadata:
@@ -114,3 +115,4 @@ spec:
               {{- include "nf.selector.worker" . | nindent 14 }}
       ports:
         - port: {{ include "nf.port.store" . }}
+{{- end }}

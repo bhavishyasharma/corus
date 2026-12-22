@@ -30,34 +30,3 @@ spec:
       targetPort: {{ $port }}
     {{- end }}
 {{- end }}
-{{- if gt (int .Values.nf.maxWorkers) 1 }}
----
-# Each worker's own DNS name, <address with dashes>.{{ $name }}-workers.<namespace>.svc
-# (the cluster DNS's name for a headless Service's endpoint), where the
-# others send what is for it alone (the AMF: SBI requests for the UEs it
-# serves). Internal to the VNF.
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $name }}-workers
-  labels:
-    {{- include "nf.labels" . | nindent 4 }}
-    {{- include "nf.selector.worker" . | nindent 4 }}
-spec:
-  clusterIP: None
-  # A worker is named as soon as it starts.
-  publishNotReadyAddresses: true
-  selector:
-    {{- include "nf.selector.worker" . | nindent 4 }}
-  ports:
-    {{- range .Values.nf.interfaces }}
-    {{- $i := . }}
-    {{- range $n, $p := .protocols }}
-    {{- $port := ternary (printf "%s-%s" $i.name $p) $i.name (gt $n 0) }}
-    - name: {{ $port }}
-      protocol: {{ $p | upper }}
-      port: {{ $i.port }}
-      targetPort: {{ $port }}
-    {{- end }}
-    {{- end }}
-{{- end }}

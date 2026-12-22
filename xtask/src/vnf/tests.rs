@@ -33,7 +33,14 @@ fn amf(dir: &Path, registry: &str, embed_images: bool) -> (PathBuf, PathBuf) {
 fn build_nf(nf: &str, dir: &Path, registry: &str, embed_images: bool) -> (PathBuf, PathBuf) {
     let (signer, trust) = sign::tests::test_pki(dir);
     let mut images = BTreeMap::new();
-    for (name, tag) in [(format!("corus-{nf}").as_str(), "0.1.0"), ("postgres", "17-alpine")] {
+    let store = Spec::load(&root().join("deploy/vnf").join(nf)).unwrap().store.is_some();
+    let nf_image = format!("corus-{nf}");
+    let names: &[(&str, &str)] = if store {
+        &[(&nf_image, "0.1.0"), ("postgres", "17-alpine")]
+    } else {
+        &[(&nf_image, "0.1.0")]
+    };
+    for &(name, tag) in names {
         let path = dir.join(format!("{name}.tar"));
         std::fs::write(&path, oci::tests::archive(name, tag)).unwrap();
         images.insert(name.to_string(), path);
@@ -65,24 +72,39 @@ fn every_nf_package_is_valid() {
         let dir = scratch(&format!("nf-{nf}"));
         let (csar, trust) = build_nf(&nf, &dir.0, DEFAULT_REGISTRY, false);
         let summary = check_package(&csar, &trust).unwrap_or_else(|e| panic!("{nf}: {e}"));
-        assert!(summary.contains("2 images referenced"), "{nf}: {summary}");
+        let images = if ["udr", "udsf"].contains(&nf.as_str()) { 2 } else { 1 };
+        assert!(
+            summary.contains(&format!("{images} images referenced")),
+            "{nf}: {summary}"
+        );
     }
 }
 
-/// The SCP's and the AMF's workers scale (aspect `workers`, one to four); the SMF's do not.
+/// One worker per NF instance and no scaling aspect (ADR 0006 §6). The
+/// managed objects are in the NF's ConfigMap; the UDR's and the UDSF's in
+/// their store, a second VDU.
 #[test]
-fn workers_scale_where_the_nf_allows() {
-    for (nf, max) in [("scp", 4), ("amf", 4), ("smf", 1)] {
-        let dir = scratch(&format!("scale-{nf}"));
+fn one_worker_and_a_config_map_or_a_store() {
+    for (nf, store) in [("amf", false), ("scp", false), ("udr", true), ("udsf", true)] {
+        let dir = scratch(&format!("vdus-{nf}"));
         let (csar, _) = build_nf(nf, &dir.0, DEFAULT_REGISTRY, false);
         let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
         let vnfd = String::from_utf8(files[&format!("Definitions/corus_{nf}.yaml")].clone()).unwrap();
-        assert!(vnfd.contains(&format!("max_number_of_instances: {max}\n")), "{vnfd}");
-        assert_eq!(vnfd.contains("tosca.policies.nfv.ScalingAspects"), max > 1, "{nf}");
+        assert!(!vnfd.contains("max_number_of_instances: 4"), "{vnfd}");
+        assert!(!vnfd.contains("tosca.policies.nfv.ScalingAspects"), "{nf}");
+        assert_eq!(
+            vnfd.contains("    store:\n      type: tosca.nodes.nfv.Vdu.OsContainerDeployableUnit\n"),
+            store,
+            "{nf}"
+        );
+        assert_eq!(vnfd.contains(&format!("ConfigMap corus-{nf}-nrm")), !store, "{vnfd}");
         let chart = csar::read_chart(&files[&format!("Artifacts/Charts/corus-{nf}-0.1.0.tgz")]).unwrap();
         let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
-        assert!(values.contains(&format!("  maxWorkers: {max}\n")), "{values}");
-        assert!(values.contains("\nworkers: 1\n"), "{values}");
+        assert!(
+            !values.contains("maxWorkers") && !values.contains("\nworkers:"),
+            "{values}"
+        );
+        assert_eq!(csar::get_value(&values, "store.image").is_some(), store, "{values}");
     }
 }
 
@@ -160,7 +182,7 @@ fn the_amf_package_is_valid() {
     let dir = scratch("external");
     let (csar, trust) = amf(&dir.0, DEFAULT_REGISTRY, false);
     let summary = check_package(&csar, &trust).unwrap();
-    assert!(summary.contains("2 images referenced"), "{summary}");
+    assert!(summary.contains("1 images referenced"), "{summary}");
 
     let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
     let manifest = String::from_utf8(files["corus_amf.mf"].clone()).unwrap();
@@ -182,13 +204,14 @@ fn the_amf_package_is_valid() {
 
 #[test]
 fn a_customer_release_names_their_registry_and_carries_the_images() {
+    // The UDR's: it has the store's image too.
     let dir = scratch("embedded");
-    let (csar, trust) = amf(&dir.0, "registry.customer.example/5gc", true);
+    let (csar, trust) = build_nf("udr", &dir.0, "registry.customer.example/5gc", true);
     let summary = check_package(&csar, &trust).unwrap();
     assert!(summary.contains("3 artifacts' signatures verified"), "{summary}");
     let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
-    assert!(files.contains_key("Artifacts/Images/corus-amf.tar.sig.cms"));
-    let chart = csar::read_chart(&files["Artifacts/Charts/corus-amf-0.1.0.tgz"]).unwrap();
+    assert!(files.contains_key("Artifacts/Images/corus-udr.tar.sig.cms"));
+    let chart = csar::read_chart(&files["Artifacts/Charts/corus-udr-0.1.0.tgz"]).unwrap();
     let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
     assert!(
         csar::get_value(&values, "store.image")
@@ -197,11 +220,11 @@ fn a_customer_release_names_their_registry_and_carries_the_images() {
     );
     // A different package: a different descriptor.
     let default = scratch("default");
-    let (other, _) = amf(&default.0, DEFAULT_REGISTRY, false);
+    let (other, _) = build_nf("udr", &default.0, DEFAULT_REGISTRY, false);
     let id = |p: &Path| {
         let files = csar::read_zip(&std::fs::read(p).unwrap()).unwrap();
         let m = Manifest::parse(
-            Manifest::split(std::str::from_utf8(&files["corus_amf.mf"]).unwrap())
+            Manifest::split(std::str::from_utf8(&files["corus_udr.mf"]).unwrap())
                 .unwrap()
                 .0,
         )
