@@ -4,6 +4,8 @@
 //! it read ([`Store::begin`]), and each commit gets the next version.
 //!
 //! - In memory: tests and lab runs; lost on restart.
+//! - Kubernetes: the NF's own ConfigMap, which the VNF package creates
+//!   ([`kubernetes`]). Every NF in a VNF but the UDR and the UDSF.
 //! - PostgreSQL: the UDR's and the UDSF's store, which they keep for their
 //!   own data anyway; also outside a VNF, a database named in the
 //!   bootstrap. Each NF keeps one row, under its own key.
@@ -15,6 +17,10 @@ use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Postgres, Transaction};
 
+pub mod kubernetes;
+
+pub use kubernetes::Cluster;
+
 /// The bootstrap's `[mns.store]` table.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -22,6 +28,13 @@ pub enum StoreConfig {
     /// In memory: the tree is lost on restart. Tests only.
     #[default]
     Memory,
+    /// The NF's ConfigMap in the namespace of its pod, through the API
+    /// as the pod reaches it ([`Cluster::in_cluster`]).
+    #[serde(rename_all = "kebab-case")]
+    Kubernetes {
+        /// The ConfigMap's name, such as `corus-amf-nrm`.
+        config_map: String,
+    },
     /// PostgreSQL: the table is created on start if missing.
     #[serde(rename_all = "kebab-case")]
     Postgres {
@@ -49,6 +62,7 @@ pub struct Stored {
 #[derive(Clone)]
 pub enum Store {
     Memory(Arc<Memory>),
+    Kubernetes(Arc<kubernetes::ConfigMap>),
     Postgres { pool: PgPool, key: String },
 }
 
@@ -57,6 +71,7 @@ impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Store::Memory(_) => f.write_str("Store::Memory"),
+            Store::Kubernetes(map) => f.debug_tuple("Store::Kubernetes").field(&map.name()).finish(),
             Store::Postgres { key, .. } => f
                 .debug_struct("Store::Postgres")
                 .field("key", key)
@@ -75,10 +90,19 @@ impl Store {
         Store::Memory(Arc::default())
     }
 
-    /// Open the store, keeping this NF's tree under `key`.
+    /// The ConfigMap `name` in `cluster`.
+    pub async fn config_map(cluster: &Cluster, name: &str) -> anyhow::Result<Self> {
+        Ok(Store::Kubernetes(Arc::new(
+            kubernetes::ConfigMap::open(cluster, name).await?,
+        )))
+    }
+
+    /// Open the store, keeping this NF's tree under `key` (not in a
+    /// ConfigMap, which is the NF's alone).
     pub async fn open(config: &StoreConfig, key: &str) -> anyhow::Result<Self> {
         match config {
             StoreConfig::Memory => Ok(Store::memory()),
+            StoreConfig::Kubernetes { config_map } => Store::config_map(&Cluster::in_cluster()?, config_map).await,
             StoreConfig::Postgres { url } => {
                 let options: PgConnectOptions = url.parse()?;
                 let pool = PgPoolOptions::new().max_connections(4).connect_with(options).await?;
@@ -117,6 +141,7 @@ impl Store {
     pub async fn load_versioned(&self) -> anyhow::Result<Option<Stored>> {
         match self {
             Store::Memory(m) => Ok(m.stored.lock().expect("store lock").clone()),
+            Store::Kubernetes(map) => Ok(map.read().await?.stored),
             Store::Postgres { pool, key } => {
                 let row: Option<(Value, i64)> = sqlx::query_as("SELECT tree, version FROM mns_nrm WHERE key = $1")
                     .bind(key)
@@ -141,6 +166,16 @@ impl Store {
                 stored: m.stored.lock().expect("store lock").clone(),
                 inner: WriteInner::Memory(m.clone()),
             }),
+            Store::Kubernetes(map) => {
+                let read = map.read().await?;
+                Ok(Write {
+                    stored: read.stored,
+                    inner: WriteInner::Kubernetes {
+                        map: map.clone(),
+                        resource_version: read.resource_version,
+                    },
+                })
+            }
             Store::Postgres { pool, key } => {
                 let mut tx = pool.begin().await?;
                 sqlx::query(&format!("SELECT pg_advisory_xact_lock($1, {KEY_HASH})"))
@@ -169,6 +204,10 @@ pub struct Write {
 
 enum WriteInner {
     Memory(Arc<Memory>),
+    Kubernetes {
+        map: Arc<kubernetes::ConfigMap>,
+        resource_version: String,
+    },
     Postgres {
         tx: Transaction<'static, Postgres>,
         key: String,
@@ -202,6 +241,9 @@ impl Write {
                     tree: tree.clone(),
                     version,
                 });
+            }
+            WriteInner::Kubernetes { map, resource_version } => {
+                map.write(&resource_version, tree, version).await?;
             }
             WriteInner::Postgres { mut tx, key } => {
                 sqlx::query(
