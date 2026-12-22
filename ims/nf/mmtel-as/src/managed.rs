@@ -5,13 +5,14 @@
 //! - SBI (the HSS's notifications): the `sAP` of its `ManagedNFService`.
 //! - The NRF: found from `managedNFProfile.plmnList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-mmtel-as`: its name (the SIP URI the iFCs name),
-//!   where it listens for SIP, a serving SCP, and a fixed HSS.
+//!   where it listens for SIP, a serving SCP, a fixed HSS, and the
+//!   services' defaults.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, HssConfig, SbiConfig, SipConfig};
+use crate::config::{Config, HssConfig, SbiConfig, ServicesConfig, SipConfig};
 
 /// `vsData` of the `corus-mmtel-as` container.
 #[derive(Debug, Default, Deserialize)]
@@ -23,6 +24,7 @@ pub struct VsData {
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
     pub hss: HssConfig,
+    pub services: ServicesConfig,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -49,6 +51,7 @@ impl Function for MmtelAs {
             },
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             hss: vs.hss,
+            services: vs.services,
         })
     }
 

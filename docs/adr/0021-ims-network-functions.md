@@ -43,7 +43,7 @@ NRF under its own NF type:
 | `ims/nf/icscf` | I-CSCF | Mw; N70 (`Nhss_imsUECM`) |
 | `ims/nf/scscf` | S-CSCF | Mw, ISC; N70 (`Nhss_imsUEAU`, `Nhss_imsUECM`, `Nhss_imsSDM`); `Nchf` |
 | `nf/hss` | HSS | ADR 0020 |
-| `ims/nf/mmtel-as` | MMTel AS (TAS) | ISC; N71 (`Nhss_imsSDM`, `Nhss_imsEE`); Ut |
+| `ims/nf/mmtel-as` | MMTel AS (TAS) | ISC; N71 (`Nhss_imsSDM`); Ut |
 | later: `ims/nf/ecscf`, `ims/nf/lrf`, `ims/nf/bgcf`, `ims/nf/ibcf`, `ims/nf/mrf` | Emergency, breakout, interconnect, media resources | TS 23.167, TS 23.228 §4.6.4, §4.14, §4.7 |
 
 There is no SLF: the NRF and `Nudr_GroupIDmap` locate the HSS (TS 23.228
@@ -238,6 +238,21 @@ step 5 is under way.
    the S-CSCF and stays on the path. It knows the registered users from
    third-party registration, and their TS 24.623 simservs settings from
    repository data, kept current by a subscription.
+
+   Then the first services (done 2026-12-22):
+   - OIP and OIR (TS 24.607): the callee's AS strips P-Asserted-Identity
+     when OIP is off; the caller's adds `Privacy: id` when OIR restricts
+     by default;
+   - CDIV (TS 24.604): unconditional, not logged in, busy, no reply
+     (with the no-reply timer) and not reachable, recorded in
+     History-Info, with a limit on diversions;
+   - ICB and OCB (TS 24.611): rules on the other party's identity,
+     anonymous callers, international calls (from a home country code
+     in the AS's vendor data) and media;
+   - communication waiting is read but left to the UE.
+
+   Rule conditions the AS does not support never match, so an unknown
+   condition cannot bar or divert a call.
 6. **Later:**
    - BGCF and IBCF for SIP trunks;
    - `ims/crates/media` and the IMS-AGW;

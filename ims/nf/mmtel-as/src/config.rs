@@ -18,6 +18,7 @@ pub struct Config {
     /// The NRF to register with and discover the HSS through.
     pub nrf: Option<NrfConfig>,
     pub hss: HssConfig,
+    pub services: ServicesConfig,
 }
 
 impl Default for Config {
@@ -28,6 +29,32 @@ impl Default for Config {
             sbi: SbiConfig::default(),
             nrf: None,
             hss: HssConfig::default(),
+            services: ServicesConfig::default(),
+        }
+    }
+}
+
+/// How the services behave where the settings do not say.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ServicesConfig {
+    /// The home country code, such as `1` or `44`: calls to numbers of
+    /// other countries are international, for outgoing barring. Unset:
+    /// none is.
+    pub home_country_code: Option<String>,
+    /// How many times a call may be diverted (TS 24.604 lets the operator limit it).
+    pub max_diversions: usize,
+    /// How long a call rings before it is forwarded on no reply, in
+    /// seconds, when the settings give no `NoReplyTimer`.
+    pub no_reply_timer: u32,
+}
+
+impl Default for ServicesConfig {
+    fn default() -> Self {
+        ServicesConfig {
+            home_country_code: None,
+            max_diversions: 5,
+            no_reply_timer: 20,
         }
     }
 }

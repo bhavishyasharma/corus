@@ -6,7 +6,7 @@
 //!   the session case in P-Served-User (RFC 5502). The AS acts as a proxy
 //!   that stays on the path (Record-Route) and sends the request back to
 //!   the S-CSCF along the Route the S-CSCF gave it. The services act on
-//!   it in between; none do yet.
+//!   it in between ([`session`]): OIP and OIR, CDIV, ICB and OCB.
 //! - **Registrations.** Third-party REGISTERs tell it which users are
 //!   registered ([`services`]); their settings come from the HSS over
 //!   N71 ([`hss`]), which notifies changes to them at the SBI server.
@@ -17,6 +17,8 @@ pub mod config;
 pub mod hss;
 pub mod managed;
 pub mod services;
+pub mod session;
+pub mod simservs;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -216,15 +218,8 @@ impl MmtelAs {
 
     /// An initial request for a served user: the services, then back to
     /// the S-CSCF.
-    async fn serve_session(&self, server: ServerHandle, request: Request, _served: Served) {
-        let creates_dialog = matches!(request.method, Method::Invite | Method::Subscribe | Method::Refer);
-        let options = ForwardOptions {
-            record_route: creates_dialog.then(|| self.proxy.record_route()),
-            ..Default::default()
-        };
-        self.proxy
-            .forward(server, request, vec![Target::as_is()], &options)
-            .await;
+    async fn serve_session(&self, server: ServerHandle, request: Request, served: Served) {
+        session::serve(self, server, request, served).await;
     }
 
     /// A third-party REGISTER (TS 24.229 §5.4.1.7).

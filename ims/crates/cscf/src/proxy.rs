@@ -130,6 +130,10 @@ pub struct ForwardOptions {
     /// §5.4.3.3: shorter than timers B and F). Only for INVITE: a proxy
     /// answers it 100 at once, but a non-INVITE only when its UAS does.
     pub answer_timeout: Option<Duration>,
+    /// An INVITE branch with no final response within this time is
+    /// cancelled, and its final response is a 408: how long an AS lets a
+    /// call ring before forwarding it on no reply (TS 24.604).
+    pub ring_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for ForwardOptions {
@@ -139,6 +143,7 @@ impl std::fmt::Debug for ForwardOptions {
             .field("on_response", &self.on_response.is_some())
             .field("on_branch_final", &self.on_branch_final.is_some())
             .field("answer_timeout", &self.answer_timeout)
+            .field("ring_timeout", &self.ring_timeout)
             .finish()
     }
 }
@@ -149,6 +154,8 @@ impl std::fmt::Debug for ForwardOptions {
 pub struct Returned {
     pub response: Response,
     pub server: ServerHandle,
+    /// Whether any next hop answered at all.
+    pub answered: bool,
 }
 
 /// One request in progress; dropping it lets another in.
@@ -314,8 +321,9 @@ impl Proxy {
     /// that `retry` accepts is not sent: it comes back with the server
     /// transaction, to try other targets with (as an I-CSCF tries another
     /// S-CSCF, TS 24.229 §5.3.1.3, or an S-CSCF passes over an AS). `retry`
-    /// is told whether any next hop answered at all. For INVITE only when
-    /// none did: else provisional responses have gone upstream already.
+    /// is told whether any next hop answered at all. For an INVITE whose
+    /// provisional responses have gone upstream, the next targets'
+    /// follow them, as from a proxy forking in sequence (RFC 3261 §16.6).
     pub async fn forward_or_return(
         &self,
         server: ServerHandle,
@@ -351,6 +359,7 @@ impl Proxy {
                 locator: self.locator.clone(),
                 timer_c: invite.then_some(self.config.timer_c),
                 answer_timeout: options.answer_timeout.filter(|_| invite),
+                ring_timeout: options.ring_timeout.filter(|_| invite),
                 cancel: cancel_rx.clone(),
                 events: events_tx.clone(),
             };
@@ -547,6 +556,7 @@ struct Branch {
     locator: Arc<Locator>,
     timer_c: Option<Duration>,
     answer_timeout: Option<Duration>,
+    ring_timeout: Option<Duration>,
     cancel: watch::Receiver<bool>,
     events: mpsc::UnboundedSender<BranchEvent>,
 }
@@ -605,6 +615,9 @@ impl Branch {
         let mut timer_c = self.timer_c.map(|d| Instant::now() + d);
         let mut heard = false;
         let answer_deadline = self.answer_timeout.map(|d| Instant::now() + d);
+        let ring_deadline = self.ring_timeout.map(|d| Instant::now() + d);
+        // Cancelled because it rang too long: its 487 is a 408.
+        let mut rang_out = false;
         loop {
             if cancel_wanted && provisional && !finished && !cancelled {
                 cancelled = true;
@@ -631,6 +644,10 @@ impl Branch {
                         if response.pop_via().is_err() {
                             continue;
                         }
+                        if rang_out && status == 487 {
+                            response.status = 408;
+                            response.reason = "Request Timeout".to_owned();
+                        }
                         if status > 100 {
                             self.emit(response);
                         }
@@ -651,6 +668,15 @@ impl Branch {
                         return Followed::Done;
                     }
                 },
+                () = sleep_opt(ring_deadline.filter(|_| !finished && !rang_out)) => {
+                    rang_out = true;
+                    if provisional {
+                        cancel_wanted = true;
+                    } else {
+                        self.emit_heard(reply(handle.request(), 408, "Request Timeout").without_top_via(), heard);
+                        return Followed::Done;
+                    }
+                }
                 () = sleep_opt(answer_deadline.filter(|_| !heard)) => {
                     // Nothing heard: the next hop is taken to be down.
                     self.emit_heard(reply(handle.request(), 408, "Request Timeout").without_top_via(), false);
@@ -791,7 +817,11 @@ impl Collector {
             && let Some(server) = self.server.take()
             && let Some(tx) = self.final_tx.take()
         {
-            let _ = tx.send(Err(Box::new(Returned { response: best, server })));
+            let _ = tx.send(Err(Box::new(Returned {
+                response: best,
+                server,
+                answered: self.answered,
+            })));
             return;
         }
         let best = self.changed(best);
