@@ -378,7 +378,8 @@ corus/
 │   ├── crates/ims-test/    corus-ims-test: an HSS stack and a test UE, for IMS tests
 │   ├── nf/icscf/           corus-icscf: the I-CSCF (ICSCFFunction)
 │   ├── nf/pcscf/           corus-pcscf: the P-CSCF (PCSCFFunction)
-│   └── nf/scscf/           corus-scscf: the S-CSCF: registrar, session control, reg event (SCSFFunction)
+│   ├── nf/scscf/           corus-scscf: the S-CSCF: registrar, session control, reg event (SCSFFunction)
+│   └── nf/mmtel-as/        corus-mmtel-as: the MMTel AS: supplementary services, Ut (ASFunction)
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)

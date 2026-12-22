@@ -19,6 +19,7 @@ pub struct Config {
     pub nrf: Option<NrfConfig>,
     pub hss: HssConfig,
     pub services: ServicesConfig,
+    pub ut: UtConfig,
 }
 
 impl Default for Config {
@@ -30,8 +31,41 @@ impl Default for Config {
             nrf: None,
             hss: HssConfig::default(),
             services: ServicesConfig::default(),
+            ut: UtConfig::default(),
         }
     }
+}
+
+/// Ut: XCAP for the users' settings, authenticated with AKMA.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UtConfig {
+    /// The address to serve Ut on; none: no Ut.
+    pub bind: Option<SocketAddr>,
+    /// The AS's FQDN on Ut: the digest realm's, and in its AF_ID.
+    pub fqdn: String,
+    /// The server certificate. Unset: cleartext.
+    pub tls: Option<corus_sbi::tls::TlsConfig>,
+    pub aanf: AanfConfig,
+}
+
+impl Default for UtConfig {
+    fn default() -> Self {
+        UtConfig {
+            bind: None,
+            fqdn: "xcap.ims.example.org".into(),
+            tls: None,
+            aanf: AanfConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AanfConfig {
+    /// A fixed AAnF apiRoot. If unset, the AAnF is discovered through the
+    /// NRF.
+    pub api_root: Option<String>,
 }
 
 /// How the services behave where the settings do not say.

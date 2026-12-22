@@ -257,6 +257,15 @@ step 5 is under way.
    Ut authenticates the UE with AKMA (ADR 0023). First AKMA itself (done
    2026-12-22): the AAnF NF, the UDM's AKMA indication, and the AUSF
    deriving K_AKMA and registering it.
+
+   Then Ut (done 2026-12-22): XCAP (RFC 4825) on the users' simservs
+   documents at the AS, which keeps them in the HSS as repository data.
+   - Whole documents and their elements: GET, PUT, DELETE, with the
+     sequence number as entity tag.
+   - HTTP digest with AKMA: the A-KID is the username, and K_AF from the
+     AAnF is the password.
+   - A user manages the documents of its own public identities only.
+   - HTTPS with a certificate, cleartext without one.
 6. **Later:**
    - BGCF and IBCF for SIP trunks;
    - `ims/crates/media` and the IMS-AGW;

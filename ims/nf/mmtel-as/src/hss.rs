@@ -95,6 +95,53 @@ impl Hss {
         })
     }
 
+    /// Stores the user's settings as version `sequence`: `Ok(false)` if
+    /// the HSS holds another version than the one before `sequence`
+    /// (`OUT_OF_SYNC`).
+    pub async fn put_settings(&self, impu: &str, sequence: u64, document: &str) -> Result<bool, HssError> {
+        let root = self.hss.root(SDM, impu).await?;
+        let body = json!({
+            "sequenceNumber": sequence,
+            "serviceData": base64::engine::general_purpose::STANDARD.encode(document),
+        });
+        match self.client.put::<_, Value>(&self.resource(&root, impu), &body).await {
+            Ok(_) => Ok(true),
+            Err(ClientError::Problem(p)) if p.status == http::StatusCode::CONFLICT => Ok(false),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    /// Deletes the user's settings; `Ok(false)` if it had none.
+    pub async fn delete_settings(&self, impu: &str) -> Result<bool, HssError> {
+        let root = self.hss.root(SDM, impu).await?;
+        match self.client.delete::<Value>(&self.resource(&root, impu)).await {
+            Ok(_) => Ok(true),
+            Err(ClientError::Problem(p)) if p.status == http::StatusCode::NOT_FOUND => Ok(false),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    /// Whether the public identity belongs to the subscription of `supi`:
+    /// the IMSI among its private identities (TS 29.562 §5.3.2.2.2.3).
+    pub async fn belongs_to(&self, impu: &str, supi: &str) -> Result<bool, HssError> {
+        let Some(imsi) = supi.strip_prefix("imsi-") else {
+            return Ok(false);
+        };
+        let root = self.hss.root(SDM, impu).await?;
+        let url = format!("{root}/{SDM}/v1/{impu}/identities/private-identities");
+        match self.client.get::<Value>(&url).await {
+            Ok(r) => Ok(r.body.as_ref().is_some_and(|b| {
+                b["privateIdentities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|i| i["privateIdentityType"] == "IMSI" && i["privateIdentity"].as_str() == Some(imsi))
+            })),
+            Err(ClientError::Problem(p)) if p.status == http::StatusCode::NOT_FOUND => Ok(false),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
     pub async fn unsubscribe(&self, subscription: &Subscription) {
         if let Err(e) = self.client.delete::<Value>(&subscription.uri).await {
             tracing::debug!(uri = subscription.uri, error = %e, "unsubscribing failed");

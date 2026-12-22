@@ -10,6 +10,8 @@
 //! - **Registrations.** Third-party REGISTERs tell it which users are
 //!   registered ([`services`]); their settings come from the HSS over
 //!   N71 ([`hss`]), which notifies changes to them at the SBI server.
+//! - **Ut.** The users manage their settings over XCAP, authenticated
+//!   with AKMA ([`ut`]).
 //!
 //! It registers with the NRF as an `IMS_AS`.
 
@@ -19,6 +21,8 @@ pub mod managed;
 pub mod services;
 pub mod session;
 pub mod simservs;
+pub mod ut;
+pub mod xcap;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -101,6 +105,7 @@ pub struct MmtelAs {
     pub proxy: Proxy,
     pub hss: hss::Hss,
     pub users: Users,
+    pub ut: ut::Ut,
     trust: Option<TrustDomain>,
     pub nf_instance_id: Uuid,
     /// Where the HSS notifies changes of settings.
@@ -137,6 +142,7 @@ impl MmtelAs {
             .map_or(sbi, |n| corus_sbi::nrf::advertised_addr(n, sbi));
         let callback_uri = format!("{}://{advertised}{SETTINGS_CALLBACK}", corus_sbi::tls::scheme());
         Ok(Arc::new_cyclic(|me| MmtelAs {
+            ut: ut::Ut::new(client.clone(), nrf.clone(), config.ut.clone()),
             hss: hss::Hss::new(
                 client,
                 nrf,
@@ -389,10 +395,22 @@ where
         }
     });
     let expiry_task = tokio::spawn(expire(mmtel.clone()));
+    let ut_task = match mmtel.config.ut.bind {
+        Some(bind) => {
+            let ut = TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("binding Ut on {bind}"))?;
+            Some(tokio::spawn(ut::serve(mmtel.clone(), ut, std::future::pending())))
+        }
+        None => None,
+    };
     tracing::info!(%sip, sbi = ?listener.local_addr().ok(), name = mmtel.config.name, nf_instance_id = %mmtel.nf_instance_id, "MMTel AS serving");
     let result = corus_sbi::server::serve(listener, router(mmtel.clone()), shutdown).await;
     sip_task.abort();
     expiry_task.abort();
+    if let Some(task) = ut_task {
+        task.abort();
+    }
     if let Some(registration) = registration {
         registration.stop().await;
     }

@@ -73,6 +73,10 @@ const CONSUMERS: &[(&str, &[&str])] = &[
     ("nsmsf-sms", &["AMF", "SMS_GMSC", "IP_SM_GW", "SMS_ROUTER"]),
     // Table 5.2.10.1-1 (the AUSF's).
     ("nausf-auth", &["AMF"]),
+    // TS 33.535 Table 7.1.1-1 (the AAnF's): the AUSF, the NEF and AFs in
+    // the operator's network; the MMTel AS is such an AF, with an NF type
+    // of its own.
+    ("naanf-akma", &["AUSF", "NEF", "AF", "IMS_AS"]),
     // Table 5.2.12.1-1 (the UDR's Data Management).
     ("nudr-dr", &["UDM", "PCF", "NEF"]),
     // Table 5.2.13.1-1 (the BSF's).

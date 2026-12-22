@@ -5,14 +5,15 @@
 //! - SBI (the HSS's notifications): the `sAP` of its `ManagedNFService`.
 //! - The NRF: found from `managedNFProfile.plmnList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-mmtel-as`: its name (the SIP URI the iFCs name),
-//!   where it listens for SIP, a serving SCP, a fixed HSS, and the
-//!   services' defaults.
+//!   where it listens for SIP, a serving SCP, a fixed HSS, the
+//!   services' defaults, and Ut (its address, FQDN, certificate and a
+//!   fixed AAnF).
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, HssConfig, SbiConfig, ServicesConfig, SipConfig};
+use crate::config::{Config, HssConfig, SbiConfig, ServicesConfig, SipConfig, UtConfig};
 
 /// `vsData` of the `corus-mmtel-as` container.
 #[derive(Debug, Default, Deserialize)]
@@ -25,6 +26,7 @@ pub struct VsData {
     pub scp: Option<String>,
     pub hss: HssConfig,
     pub services: ServicesConfig,
+    pub ut: UtConfig,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -43,6 +45,10 @@ impl Function for MmtelAs {
         let sap = host::sbi_sap(ctx.function)?;
         let mut sip = vs.sip;
         sip.bind = ctx.listen("sip", "vsData corus-mmtel-as sip.bind", sip.bind)?;
+        let mut ut = vs.ut;
+        if let Some(bind) = ut.bind {
+            ut.bind = Some(ctx.listen("ut", "vsData corus-mmtel-as ut.bind", bind)?);
+        }
         Ok(Config {
             name,
             sip,
@@ -52,6 +58,7 @@ impl Function for MmtelAs {
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             hss: vs.hss,
             services: vs.services,
+            ut,
         })
     }
 
