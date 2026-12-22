@@ -21,10 +21,8 @@ log, so the gNB waits for an answer that never comes.
   connections it names (by AMF or RAN UE NGAP ID, or all of the gNB's),
   each UE to CM-IDLE as after an AN release (its sessions' user plane
   deactivated at the SMF), and answer NG RESET ACKNOWLEDGE with the list
-  it gave. The worker that gets it passes it to the AMF's other workers,
-  which reset their own connections with the gNB. (The AMF does not send
-  NG Reset itself: with its UE contexts in the UDSF, a restarted worker
-  does not lose them.)
+  it gave. (The AMF does not send NG Reset itself: with its UE contexts
+  in the UDSF, a restarted AMF does not lose them.)
 - [x] **N2** RAN Configuration Update (§8.7.2): check the gNB's new
   Supported TA List as NG Setup does and answer RAN CONFIGURATION UPDATE
   ACKNOWLEDGE, or FAILURE (unknown PLMN or SNPN) if it no longer serves
@@ -58,16 +56,14 @@ log, so the gNB waits for an answer that never comes.
 - [x] **N6** Paging (TS 23.502 §4.2.3.3, TS 38.413 §8.5.1): page only the
   gNBs that serve a TA of the UE's registration area (its TAI list), with
   those TAIs, not every TAC the AMF serves; a gNB whose TAs are not known
-  (recorded by a worker from before N7) is paged as before. Paging
+  is paged as before. Paging
   Priority from the ARP priority level of the N1N2 transfer (`arp`), for
   the levels `paging-priority-arp` names (default none). The gNB's Default
   Paging DRX is its own, not sent in PAGING; the UE-specific Paging DRX
   waits on the negotiated DRX (M5).
 - [x] **N7** NG Setup and RAN Configuration Update (§8.7.1, §8.7.2): each
   gNB's TACs in the AMF's PLMN and Default Paging DRX are kept, with its
-  Global RAN Node ID, and recorded for the AMF's other workers; a RAN
-  Configuration Update is passed to the other workers, which take it
-  without answering. Not done: Time to Wait in NG SETUP FAILURE, which
+  Global RAN Node ID. Not done: Time to Wait in NG SETUP FAILURE, which
   has a use only with overload (F4); the slices per TA, for the NSSF.
 
 ## P2: 5GMM and NAS security (TS 24.501, TS 33.501)
@@ -255,8 +251,8 @@ log, so the gNB waits for an answer that never comes.
   registration update keeps the connection (TS 24.501 §5.5.1.3.4). Held
   transfers go when paging gets no answer (the SMFs are told, as before)
   or the UE does not get connected. Not yet: held transfers are not kept
-  in the UDSF context, so another worker restoring the UE does not have
-  them. (SMF side: SMF C8, C12; UPF side: UPF R6 buffering, UPF G4.)
+  in the UDSF context, so another AMF of the set restoring the UE does
+  not have them. (SMF side: SMF C8, C12; UPF side: UPF R6 buffering, UPF G4.)
 - [x] **S3** PDU session ID already in use (TS 24.501 §5.4.5.2.5, TS 23.502
   §4.3.2.2.1 step 1): an initial (or initial emergency) request for a PSI
   the AMF has a session for releases the old SM context at its own SMF
@@ -367,8 +363,7 @@ log, so the gNB waits for an answer that never comes.
     re-registration, the SDM subscription and AM/UE policy associations
     made anew, each SMF told the new `servingNfId`, and a 5G-GUTI of this
     AMF's (registration accept, or a CONFIGURATION UPDATE COMMAND after a
-    service request). The Record names its saving AMF (`pointer`); a
-    worker slot is followed only for this AMF's own. An old AMF that still
+    service request). The Record names its saving AMF (`pointer`). An old AMF that still
     has a task for the UE leaves it be at its mobile reachable expiry if
     the Record is another AMF's. A 5G-S-TMSI of another set is no longer
     matched by its 5G-TMSI alone (#9). Gaps: the corus UDM sends no
@@ -397,8 +392,8 @@ log, so the gNB waits for an answer that never comes.
     subscriptions are not transferred; `MOBI_REG_UE_VALIDATED` is
     refused.
   - [x] **F3c** CreateUEContext for an inter-AMF N2 handover (ADR 0022
-    §3, `ue/relocation.rs`). Source AMF: HANDOVER REQUIRED for a target no
-    worker has finds another AMF serving the target TAI through the NRF
+    §3, `ue/relocation.rs`). Source AMF: HANDOVER REQUIRED for a target the AMF
+    does not serve finds another AMF serving the target TAI through the NRF
     and sends `PUT …/ue-contexts/{supi}` with the UE context, target,
     Source to Target container and Handover Required Transfers; the
     answer's Handover Command Transfers and Target to Source container go
@@ -418,18 +413,18 @@ log, so the gNB waits for an answer that never comes.
     HANDOVER_RES_ALLOC_FAIL.
 - [x] **F4** AMF overload and AMF status (TS 38.413 §8.7.6, §8.7.5, TS
   23.501 §5.19): OVERLOAD START/STOP to the gNBs and AMF STATUS INDICATION
-  (unavailable GUAMIs) when a worker leaves; NAS back-off (T3346).
+  (unavailable GUAMIs) when the AMF stops; NAS back-off (T3346).
   Done: `overload` in the configuration (and its VsData) sets a limit on
-  the UEs registered with a worker. At the limit the worker sends OVERLOAD
+  the UEs registered with the AMF. At the limit the AMF sends OVERLOAD
   START (the configured overload action, and the traffic load reduction
   indication if set) to its gNBs, and to any that sets up meanwhile.
   Below `stop_percent` of the limit it sends OVERLOAD STOP. Meanwhile
   REGISTRATION REQUEST (other than emergency) gets REGISTRATION REJECT #22,
   and a SERVICE REQUEST that is neither mobile terminated, emergency nor
   high priority gets SERVICE REJECT #22. Both carry T3346 (TS 24.501
-  §5.3.9). When the last worker of the AMF goes, it sends AMF STATUS
+  §5.3.9). When the AMF stops, it sends AMF STATUS
   INDICATION with its GUAMI to its gNBs. Not done: load is measured only
-  as registered UEs per worker, not by signalling rate or across the
+  as registered UEs per AMF, not by signalling rate or across the
   set; no exemption by high priority access identity (TS 24.501
   §5.3.9); no GUAMI list or S-NSSAI list in OVERLOAD START; no Time to
   Wait in NG SETUP FAILURE; AMF STATUS INDICATION carries no Timer
@@ -521,7 +516,7 @@ log, so the gNB waits for an answer that never comes.
     take `LPP` and `NRPPa`; NonUeN2InfoSubscribe and UnSubscribe for
     `NRPPa`), or else at the default notification subscription in its
     NF profile at the NRF. Not done: non-UE NRPPa reaches only the gNBs
-    of the AMF worker that takes the request, and not by `taiList`;
+    of the AMF that takes the request, and not by `taiList`;
     per-UE LPP and NRPPa subscriptions and LCS correlation IDs are not
     kept in the UDSF or moved to another AMF (as for UPDP); a change of
     serving LMF (`servingLmfIdentification`, `newLmfIdentification`);

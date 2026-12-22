@@ -196,7 +196,7 @@ This checks the package as an NFVO onboards it:
 ### Test on Kubernetes
 
 `test/k8s/build.sh` builds what the test needs:
-- every NF's image, PostgreSQL's, the test's UERANSIM (`test/k8s/ueransim`)
+- every NF's image, PostgreSQL's (for the UDR's and the UDSF's store), the test's UERANSIM (`test/k8s/ueransim`)
   and its IMS client (`corus-test-ims-ue`, the Containerfile's `ims-ue`);
 - a throwaway CA and package signer;
 - every NF's package.
@@ -241,12 +241,6 @@ The test passes when all of these hold:
 - with the AAnF, the UEs are AKMA subscribers: the AUSF registers their
   AKMA anchor keys with the AAnF, with an access token from the NRF that
   allows the AUSF that operation only;
-- the SCP, the 5G-EIR and the AMF, scaled out to two workers, serve the
-  same managed objects and ID from both, and a change made through one
-  reaches the other; the UE's requests go through both SCP workers; the
-  gNB, told of the second AMF worker, has an N2 association with each
-  (with the lab's UERANSIM patch, `lab/ueransim`); scaled in again, they
-  stay registered with the NRF;
 - the AMF, the AUSF and the SMF reach the AUSF's, the UDM's and the AMF's
   services that require OAuth 2.0 access tokens with tokens from the
   NRF, scoped to the operations their NF types are allowed; NFs register
@@ -254,6 +248,12 @@ The test passes when all of these hold:
   the test's tool, reach the UDSF's records with tokens;
 - the NRF, its certificate renewed in its Secret, serves the new one
   without a restart;
+- every NF but the UDR and the UDSF has its managed objects in its
+  ConfigMap, which its service account alone may use: not another
+  ConfigMap, not the list, not another NF's;
 - when the AMF's pod is deleted, the replacement serves the same managed
-  objects and ID without the EM;
-- when the store's pod is deleted, the store comes back with its volume.
+  objects and ID without the EM, and registers with a later
+  `recoveryTime`;
+- when the UDR's store's pod is deleted, the store comes back with its
+  volume, and the UDR's managed objects with it;
+- uninstalling the AMF removes its ConfigMap.

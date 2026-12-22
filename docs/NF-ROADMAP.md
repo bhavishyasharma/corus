@@ -291,7 +291,7 @@ When an NF lands, move it to "Done" with the commit, and update
   (TS 29.570): NWDAFs and DCCFs subscribe to its signalling statistics
   per producer and consumer (requests, answers and failures by cause,
   reselections, connection status, average response time), filtered and
-  thresholded, reported every period by one of its workers for all.
+  thresholded, reported every period; kept in memory, lost on restart.
   Not yet: Model D from the NFs' own clients; the event's time window and
   NF set targets; overload control information.
 

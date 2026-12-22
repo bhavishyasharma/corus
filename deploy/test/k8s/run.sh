@@ -22,19 +22,13 @@
 # Then every NF reports its certificate's NF Instance ID, and each but the
 # NRF and the UPF registers with the NRF (found at its TS 23.003 FQDN, over
 # https) at its SBI Service's address. Every SBI and MnS exchange is over
-# mutually authenticated TLS. An NF whose VNFD lets its workers scale (the SCP, the 5G-EIR,
-# the AMF) is scaled out by one step: both workers serve the same managed
-# objects and NF Instance ID, and a change made through one reaches the
-# other. The
-# UPF attaches its XDP programs to its N3 and N6 interfaces,
-# routes uplink to N6's gateway, and sets up a PFCP association with the SMF.
-# With every NF, a UE attaches through UERANSIM's gNB, which is on the N3
-# network and reaches the AMF's N2 Service; the AMF worker it sets up with
-# names the other, and the gNB connects to it too (a TNL association per
-# worker, with the lab's UERANSIM patch). The UE registers, opens a PDU
-# session and pings the data network (the node, as N6's gateway), which
-# pings it back through the UPF, its requests to other NFs going through
-# the two SCP workers. Scaled in again, those NFs stay registered.
+# mutually authenticated TLS. The UPF attaches its XDP programs to its N3
+# and N6 interfaces, routes uplink to N6's gateway, and sets up a PFCP
+# association with the SMF. With every NF, a UE attaches through UERANSIM's
+# gNB, which is on the N3 network and reaches the AMF's N2 Service. The UE
+# registers, opens a PDU session and pings the data network (the node, as
+# N6's gateway), which pings it back through the UPF, its requests to other
+# NFs going through the SCP.
 # With the IMS NFs (the HSS, the S-CSCF, the I-CSCF and the P-CSCF), whose
 # Gm is a bridge network beside N6, a second UE attaches, both open their
 # "ims" sessions, register with the IMS through the P-CSCF and one calls
@@ -43,9 +37,13 @@
 # the registrations and the call through it; with the AAnF, the UEs are
 # AKMA subscribers and the AUSF registers their AKMA keys with it.
 # The NRF's certificate is renewed: it serves the new one without a
-# restart. The AMF's pod and then its store's are deleted: it comes back
-# with the same managed objects and NF Instance ID, without the EM, and
-# registers with the renewed NRF.
+# restart. Each NF but the UDR and the UDSF keeps its managed objects in
+# its ConfigMap, which only its own service account may use (ADR 0006 §6).
+# The AMF's pod is deleted: it comes back with the same managed objects
+# and NF Instance ID, without the EM, and registers with the renewed NRF
+# with a later recoveryTime (TS 23.527 §6.2.3). The UDR's store's pod is
+# deleted: the UDR's managed objects survive it. Uninstalling the AMF
+# removes its ConfigMap.
 #
 #   deploy/test/k8s/run.sh <node> <out>
 #
@@ -318,11 +316,10 @@ secret() { # <nf> <use> <dir>: the VNF's certificate Secret, created or renewed
     --from-file="$3/tls.crt" --from-file="$3/tls.key" --from-file="$3/ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
 }
 sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID, type and FQDN and
-  # its SBI Service's addresses; for workers that scale, their names too
+  # its SBI Service's addresses
   local san="URI:urn:uuid:$(cat "$WORK/$1.id"),DNS:$(fqdn "$1")"
   # An NF serving no SBI (the I-CSCF) has no Service to name.
   if has_svc "$1" sbi; then san="$san,IP:$(svc_ip "$1" sbi),DNS:$(svc_dns "$1" sbi)"; fi
-  k -n "vnf-$1" get svc "corus-$1-workers" >/dev/null 2>&1 && san="$san,DNS:*.corus-$1-workers.vnf-$1.svc"
   local nf_type; nf_type=$(echo "$1" | tr a-z A-Z); [ "$1" = eir ] && nf_type=5G_EIR
   [ "$1" = mmtel-as ] && nf_type=IMS_AS
   issue sba "$2" "corus-$1-sbi" "$san" "$nf_type"
@@ -346,7 +343,10 @@ if has mmtel-as; then
 fi
 for nf in $NFS; do
   k -n "vnf-$nf" rollout status "deploy/corus-$nf" --timeout 5m >/dev/null || fail "corus-$nf did not start"
-  k -n "vnf-$nf" rollout status "statefulset/corus-$nf-store" --timeout 5m >/dev/null || fail "corus-$nf-store did not start"
+  # The UDR's and the UDSF's store.
+  if k -n "vnf-$nf" get statefulset "corus-$nf-store" >/dev/null 2>&1; then
+    k -n "vnf-$nf" rollout status "statefulset/corus-$nf-store" --timeout 5m >/dev/null || fail "corus-$nf-store did not start"
+  fi
 done
 k get pods -A -l app.kubernetes.io/part-of=corus
 
@@ -545,63 +545,8 @@ for nf in $NFS; do
   fi
 done
 
-# NFs whose workers scale: their chart's nf.maxWorkers is above 1.
-SCALED=""
-for nf in $NFS; do
-  tgz=$(ls "$WORK/$nf"/Artifacts/Charts/*.tgz)
-  vfile=$(tar -tzf "$tgz" | awk '/^[^\/]*\/values\.yaml$/ && !n++')
-  max=$(tar -xzOf "$tgz" "$vfile" | sed -n 's/^  maxWorkers: //p')
-  if [ "${max:-1}" -gt 1 ]; then SCALED="$SCALED $nf"; fi
-done
-scale() { # <nf> <workers>: the VNFM's ScaleVnf, to this many workers
-  "$HELM" upgrade "$1" "$WORK/$1"/Artifacts/Charts/*.tgz -n "vnf-$1" --reuse-values --set workers="$2" >/dev/null
-  k -n "vnf-$1" rollout status "deploy/corus-$1" --timeout 3m >/dev/null || fail "corus-$1 did not scale to $2"
-  # Scaling restarts no worker; the MnS's port-forward may have been to one
-  # that scale-in stopped.
-  forward_mns "$1"
-}
-workers() { k -n "vnf-$1" get pods -l "app.kubernetes.io/component=$1" -o name; }
-worker_me() { # <nf> <pod> <query>: GET the ManagedElement from one worker's MnS, through a port-forward to it
-  local host; host=$(svc_dns "$1" mns)
-  try_forward "vnf-$1" "$2" 18190 8080 "$host" em || return 1
-  em_curl -sf --resolve "$host:18190:127.0.0.1" "https://$host:18190/ProvMnS/v19/ManagedElement=$(jq -r .id "$WORK/$1.json")?$3"
-}
-workers_report() { # <nf> <id> <n>: n workers, each reporting this NF Instance ID
-  local n=0 p
-  for p in $(workers "$1"); do
-    [ "$(worker_me "$1" "$p" scopeType=BASE_ALL | jq -r '[.. | .nfInstanceID? // empty][0] // empty')" = "$2" ] && n=$((n + 1))
-  done
-  [ "$n" = "$3" ] && [ "$(workers "$1" | wc -l | tr -d ' ')" = "$3" ]
-}
-workers_show() { # <nf> <text> <n>: n workers have it in their ManagedElement
-  local n=0 p
-  for p in $(workers "$1"); do
-    worker_me "$1" "$p" scopeType=BASE_ONLY | grep -F "$2" >/dev/null && n=$((n + 1))
-  done
-  [ "$n" = "$3" ]
-}
-if [ -n "$SCALED" ]; then
-  step "VNFM: scale out by one step of the aspect \"workers\":$SCALED"
-  for nf in $SCALED; do
-    id=$(instance_id "$nf")
-    first=$(workers "$nf")
-    scale "$nf" 2
-    workers "$nf" | grep -xF "$first" >/dev/null || fail "scaling $nf out restarted its worker"
-    wait_for "both $nf workers serve nfInstanceID $id" workers_report "$nf" "$id" 2
-    em "$nf" -sf -X PATCH -H 'Content-Type: application/merge-patch+json' \
-      -d '{"attributes":{"userLabel":"scaled out"}}' "$(mns "$nf")/ManagedElement=$(jq -r .id "$WORK/$nf.json")" -o /dev/null \
-      || fail "changing $nf's ManagedElement"
-    wait_for "a change reaches both $nf workers" workers_show "$nf" "scaled out" 2
-    echo "$nf: 2 workers serving $id; a change made through one reached both"
-  done
-fi
-
 logged() { # <nf> <text>: the NF's worker logged it
   k -n "vnf-$1" logs "deploy/corus-$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep "$2" >/dev/null
-}
-logged_any() { # <nf> <text>: one of the NF's workers logged it
-  k -n "vnf-$1" logs -l "app.kubernetes.io/component=$1" --tail=-1 --max-log-requests 8 2>/dev/null \
-    | sed 's/\x1b\[[0-9;]*m//g' | grep "$2" >/dev/null
 }
 if has upf; then
   step "The UPF: XDP on N3 and N6, uplink to N6's gateway, the PFCP association"
@@ -710,18 +655,6 @@ POD
   ran_logged() { k -n ran logs ueransim -c "$1" 2>/dev/null | grep "$2" >/dev/null; }
   wait_for "the gNB set up NG with the AMF" ran_logged gnb "NG Setup procedure is successful"
   echo "the gNB is connected to the AMF over N2"
-  if [[ " $SCALED " == *" amf "* ]]; then
-    amf_n2_up() { # every AMF worker has an N2 association with the gNB
-      local n=0 p
-      for p in $(workers amf); do
-        k -n vnf-amf logs "$p" 2>/dev/null | grep "N2 association up" >/dev/null && n=$((n + 1))
-      done
-      [ "$n" = "$(workers amf | wc -l | tr -d ' ')" ]
-    }
-    wait_for "the gNB connected to the AMF worker it was told of" ran_logged gnb "TNL association with AMF\\[[0-9]*\\] at .* is up"
-    wait_for "each AMF worker has an N2 association with the gNB" amf_n2_up
-    echo "the gNB has a TNL association with each AMF worker"
-  fi
   wait_for "the UE registered and has a PDU session" ran_logged ue "TUN interface\[uesimtun0"
   ue_ip=$(k -n ran exec ueransim -c ue -- ip -4 -o addr show uesimtun0 | awk '{ print $4 }' | cut -d/ -f1)
   echo "the UE registered and has $ue_ip"
@@ -836,24 +769,12 @@ POD
   ATTACHED=1
 fi
 
-if [ -n "$SCALED" ]; then
-  step "VNFM: scale in to one worker:$SCALED"
-  for nf in $SCALED; do
-    id=$(instance_id "$nf")
-    scale "$nf" 1
-    wait_for "one $nf worker left, serving $id" workers_report "$nf" "$id" 1
-    # The stopped worker left the NRF registration to the one still serving.
-    registered "$nf" "$id" || fail "$nf deregistered when a worker stopped"
-    echo "$nf: one worker, still registered as $id"
-  done
-fi
-
 has amf || { printf '\nPASS\n'; exit 0; }
 id=$(instance_id amf)
 
 amf_reports() { test "$(instance_id amf)" = "$1"; }
 # The AMF keeps the UE's context in the UDSF (its AMF Set's realm, from
-# lab/nrm/amf.json: region 1, set 1), for the next worker.
+# lab/nrm/amf.json: region 1, set 1), for the AMF pod that replaces it.
 UE_CONTEXTS=/nudsf-dr/v1/amf-set-01-001/ue-contexts/records/imsi-001010000000001
 ue_kept() {
   with_token nudsf-dr UDSF -sf --resolve "$(svc_dns udsf sbi):18098:127.0.0.1" \
@@ -913,7 +834,7 @@ if has scp; then
   [ -n "$ee_id" ] || fail "the SCP's 201 had no Location"
   wait_for "the SCP forwarded a request to an AMF" delegated
   wait_for "the SCP made a report for the subscription" \
-    logged_any scp "SCP event report not delivered subscription=$ee_id"
+    logged scp "SCP event report not delivered subscription=$ee_id"
   later=$(date -u -v+30M +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+30 min' +%Y-%m-%dT%H:%M:%SZ)
   status=$(scp_ee PATCH "/nscp-ee/v1/subscriptions/$ee_id" -o /dev/null -w '%{http_code}' \
     -H "Content-Type: application/json-patch+json" -d "[{\"op\": \"replace\", \"path\": \"/expiry\", \"value\": \"$later\"}]")
@@ -962,30 +883,74 @@ k -n vnf-nrf get pods -l app.kubernetes.io/component=nrf -o jsonpath='{.items[*]
   | grep -qx 0 || fail "the NRF restarted"
 echo "the NRF serves its renewed certificate ($new), without a restart"
 
+step "The NFs' managed objects in their ConfigMaps, each its own NF's alone"
+for nf in $NFS; do
+  case $nf in udr|udsf) continue ;; esac
+  # Written by the NF, with the version of its last commit.
+  version=$(k -n "vnf-$nf" get configmap "corus-$nf-nrm" -o jsonpath='{.data.version}')
+  [ -n "$version" ] && [ "$version" -ge 1 ] || fail "$nf: no managed objects in its ConfigMap"
+  k -n "vnf-$nf" get configmap "corus-$nf-nrm" -o jsonpath='{.data.nrm\.json}' | jq -e .ManagedElement >/dev/null \
+    || fail "$nf: its ConfigMap holds no ManagedElement"
+  as=system:serviceaccount:vnf-$nf:corus-$nf
+  [ "$(k auth can-i patch "configmap/corus-$nf-nrm" -n "vnf-$nf" --as "$as")" = yes ] || fail "$nf may not write its ConfigMap"
+  # Nothing else: not another ConfigMap, not the list, not another NF's.
+  for denied in "get configmap/other -n vnf-$nf" "list configmaps -n vnf-$nf" "get secrets -n vnf-$nf" \
+    "get configmap/corus-amf-nrm -n vnf-amf"; do
+    [ "$nf" = amf ] && [ "$denied" = "get configmap/corus-amf-nrm -n vnf-amf" ] && continue
+    # shellcheck disable=SC2086
+    [ "$(k auth can-i $denied --as "$as" 2>/dev/null)" = no ] || fail "$nf may $denied"
+  done
+  echo "$nf: version $version in corus-$nf-nrm, which only it may use"
+done
+for nf in udr udsf; do
+  has "$nf" || continue
+  k -n "vnf-$nf" get configmap "corus-$nf-nrm" >/dev/null 2>&1 && fail "$nf has a ConfigMap: its store holds its managed objects"
+  [ "$(k -n "vnf-$nf" get deploy "corus-$nf" -o jsonpath='{.spec.template.spec.automountServiceAccountToken}')" = false ] \
+    || fail "$nf's worker gets a service account token"
+done
+
+recovery_time() { # <nf> <id>: its profile's recoveryTime at the NRF
+  nrf "/nnrf-nfm/v1/nf-instances/$2" -sf | jq -r '.recoveryTime // empty'
+}
+recovered_after() { # <nf> <id> <time>: its recoveryTime is later than this
+  local now; now=$(recovery_time "$1" "$2")
+  [ -n "$now" ] && [[ "$now" > "$3" ]]
+}
+before=$(recovery_time amf "$id")
+[ -n "$before" ] || fail "the AMF registered with no recoveryTime"
+
 step "Heal the AMF worker: delete its pod"
 k -n vnf-amf delete pod -l app.kubernetes.io/component=amf --wait >/dev/null
 k -n vnf-amf rollout status deploy/corus-amf --timeout 3m >/dev/null
 forward_mns amf
 wait_for "the new pod serves the same managed objects" amf_reports "$id"
 wait_for "the new pod registered with the NRF, over its renewed certificate" registered amf "$id"
-echo "the new AMF pod serves with nfInstanceID $id, without the EM"
+wait_for "the new pod announced it lost its contexts: a later recoveryTime" recovered_after amf "$id" "$before"
+echo "the new AMF pod serves with nfInstanceID $id, without the EM, recovered at $(recovery_time amf "$id")"
 if [ -n "$KEPT" ]; then
   ue_kept || fail "the UE's context was lost with the AMF pod"
   echo "the UE's context outlived the AMF pod, in the UDSF"
 fi
 
-step "Heal the store: delete its pod"
-k -n vnf-amf delete pod corus-amf-store-0 --wait >/dev/null
-k -n vnf-amf rollout status statefulset/corus-amf-store --timeout 3m >/dev/null
-wait_for "a change commits to the restarted store" \
-  em amf -sf -X PATCH -H 'Content-Type: application/merge-patch+json' \
-    -d '{"attributes":{"userLabel":"after the store restarted"}}' "$(mns amf)/ManagedElement=amf-0" -o /dev/null
-k -n vnf-amf delete pod -l app.kubernetes.io/component=amf --wait >/dev/null
-k -n vnf-amf rollout status deploy/corus-amf --timeout 3m >/dev/null
-forward_mns amf
-changed() { em amf -sf "$(mns amf)/ManagedElement=amf-0?scopeType=BASE_ONLY" | grep -q 'after the store restarted'; }
-wait_for "the change survived" changed
-test "$(instance_id amf)" = "$id" || fail "the NF Instance ID changed"
-echo "the store kept the managed objects across its restart"
+if has udr; then
+  step "Heal the UDR's store: delete its pod"
+  udr_me=$(jq -r .id "$WORK/udr.json")
+  k -n vnf-udr delete pod corus-udr-store-0 --wait >/dev/null
+  k -n vnf-udr rollout status statefulset/corus-udr-store --timeout 3m >/dev/null
+  wait_for "a change commits to the restarted store" \
+    em udr -sf -X PATCH -H 'Content-Type: application/merge-patch+json' \
+      -d '{"attributes":{"userLabel":"after the store restarted"}}' "$(mns udr)/ManagedElement=$udr_me" -o /dev/null
+  k -n vnf-udr delete pod -l app.kubernetes.io/component=udr --wait >/dev/null
+  k -n vnf-udr rollout status deploy/corus-udr --timeout 3m >/dev/null
+  forward_mns udr
+  udr_changed() { em udr -sf "$(mns udr)/ManagedElement=$udr_me?scopeType=BASE_ONLY" | grep -q 'after the store restarted'; }
+  wait_for "the change survived" udr_changed
+  echo "the UDR's store kept its managed objects across its restart"
+fi
+
+step "VNFM: terminate the AMF's VNF instance"
+"$HELM" uninstall amf -n vnf-amf --wait >/dev/null
+k -n vnf-amf get configmap corus-amf-nrm >/dev/null 2>&1 && fail "the AMF's ConfigMap outlived its VNF instance"
+echo "uninstalling the AMF removed its ConfigMap, and its managed objects with it"
 
 printf '\nPASS\n'

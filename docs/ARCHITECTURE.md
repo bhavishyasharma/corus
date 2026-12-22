@@ -150,12 +150,11 @@ picks one in turn (Model D), from complete profiles it keeps current by
 subscribing to the producers' status. NFs reach the NRF directly. The NRF also
 notifies subscribers of NFs registering, changing and deregistering
 (NFStatusSubscribe and NFStatusNotify, TS 29.510 §5.2.2.5–§5.2.2.7).
-Every NF subscribes to the status of the NF types it discovers, each
-worker at its own address, so that what it discovered follows the NFs
-rather than only expiring (`corus_sbi::nfstatus`). The SCP exposes the
-statistics of what it forwards to NWDAFs and DCCFs (Nscp_EventExposure,
-TS 29.570); its workers share the subscriptions and their counts through
-their store, and one reports for all.
+Every NF subscribes to the status of the NF types it discovers, so that
+what it discovered follows the NFs rather than only expiring
+(`corus_sbi::nfstatus`). The SCP exposes the statistics of what it
+forwards to NWDAFs and DCCFs (Nscp_EventExposure, TS 29.570); it keeps the
+subscriptions and their counts in memory.
 
 AFs reach the core through the NEF (T8, TS 29.122). For monitoring events,
 the NEF subscribes at the UDM (Nudm_EE); the UDM takes the subscription to
@@ -302,10 +301,13 @@ services (SBMA, TS 28.533), not through config files
 - **The NRF.** NFs find it by self-constructing its PLMN-level FQDN from
   their PLMN (`nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`, TS 23.003
   §28.3.2.3), unless one is provisioned.
-- **Persistence.** Every committed change is stored (PostgreSQL), so an NF
-  that restarts comes back with its managed objects. Notification
+- **Persistence.** Every committed change is stored, so an NF that
+  restarts comes back with its managed objects: in the NF's own
+  Kubernetes ConfigMap, or for the UDR and the UDSF in the PostgreSQL
+  store they keep for their data anyway (ADR 0006 §6). Notification
   subscriptions (`NtfSubscriptionControl`, with heartbeats) are managed
-  objects too.
+  objects too. Nothing else survives a restart: each NF registers with
+  the NRF with the `recoveryTime` of its start (TS 23.527 §6.2.3).
 - **`corus-mns`.** One crate implements all of this for every NF: the
   producer, the store, notifications, the host that runs an NF from its
   managed objects, and `corus-test-em`, a stand-in EM for labs and tests.
@@ -314,8 +316,9 @@ services (SBMA, TS 28.533), not through config files
 - **Packaging.** NFs ship as ETSI VNF packages (`deploy/`, ADR 0006 §2):
   - each package is a signed CSAR with a SOL 001 VNFD, the NF's Helm chart
     and its images;
-  - the NF's managed objects live in a store VNFC with a persistent volume,
-    so its workers stay stateless;
+  - one worker per NF instance, its managed objects in its ConfigMap (the
+    UDR's and the UDSF's in their store VNFC, with a persistent volume);
+    an NF scales by more NF instances, NF Sets (TS 23.501 §5.21.3);
   - in a pod, an NF listens on all addresses at its managed ports and
     advertises the managed addresses, which are its Services'.
 

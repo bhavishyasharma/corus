@@ -979,4 +979,20 @@ same time. So:
   their tree.
 
 Changed: §2, §5 (NF Instance ID), §6, §9, §10, Gaps, Alternatives,
-Consequences, Open questions. Not yet implemented.
+Consequences, Open questions. Implemented 2026-12-22:
+
+- one worker per NF instance in `corus-mns`, `corus-sbi`, the AMF and the
+  SCP (the SCP's event exposure subscriptions and counts in memory);
+- the ConfigMap store in `corus-mns` (`[mns.store] kind = "kubernetes"`):
+  merge patches carrying the `resourceVersion` they read;
+- `recoveryTime` in every NF's profile, the time its process started;
+- the packages: the ConfigMap, ServiceAccount, Role and RoleBinding in the
+  chart, the store VDU for the UDR and the UDSF only, no scaling aspect;
+  the Kubernetes test checks the ConfigMaps and their access, a later
+  `recoveryTime` after a heal, the UDR's store's heal, and that
+  terminating removes the ConfigMap.
+
+Still open: the restart cases of §6 beyond a readable tree (raising
+`notifyPotentialFaultyDataNodeTree` and
+`notifyDataNodeTreeSyncRecommended` once the tree can be read again),
+and NF Sets (Open questions).
