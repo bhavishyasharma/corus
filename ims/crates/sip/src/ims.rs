@@ -20,6 +20,9 @@ pub const P_ASSERTED_IDENTITY: &str = "P-Asserted-Identity";
 pub const P_PREFERRED_IDENTITY: &str = "P-Preferred-Identity";
 pub const P_ASSOCIATED_URI: &str = "P-Associated-URI";
 pub const P_CALLED_PARTY_ID: &str = "P-Called-Party-ID";
+/// RFC 5502: the user an S-CSCF serves a request to an AS for, with
+/// `sescase` and `regstate`, or TS 24.229's `orig-cdiv`.
+pub const P_SERVED_USER: &str = "P-Served-User";
 /// TS 24.229 §7.2.11: `noresponse` in a 408 or 504, or the IMSI in an
 /// INVITE, for P-CSCF restoration.
 pub const RESTORATION_INFO: &str = "Restoration-Info";

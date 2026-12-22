@@ -302,7 +302,7 @@ impl Proxy {
         options: &ForwardOptions,
     ) -> Response {
         match self
-            .forward_or_return(server, request, targets, options, |_| false)
+            .forward_or_return(server, request, targets, options, |_, _| false)
             .await
         {
             Ok(response) => response,
@@ -313,15 +313,16 @@ impl Proxy {
     /// Like [`forward`](Self::forward), except that a best final response
     /// that `retry` accepts is not sent: it comes back with the server
     /// transaction, to try other targets with (as an I-CSCF tries another
-    /// S-CSCF, TS 24.229 §5.3.1.3). Not for INVITE, whose provisional
-    /// responses have gone upstream already.
+    /// S-CSCF, TS 24.229 §5.3.1.3, or an S-CSCF passes over an AS). `retry`
+    /// is told whether any next hop answered at all. For INVITE only when
+    /// none did: else provisional responses have gone upstream already.
     pub async fn forward_or_return(
         &self,
         server: ServerHandle,
         request: Request,
         targets: Vec<Target>,
         options: &ForwardOptions,
-        retry: fn(&Response) -> bool,
+        retry: fn(&Response, bool) -> bool,
     ) -> Result<Response, Box<Returned>> {
         if targets.is_empty() {
             let response = reply(&request, 480, "Temporarily Unavailable");
@@ -362,6 +363,7 @@ impl Proxy {
         let collect = Collector {
             server: Some(server),
             retry,
+            answered: false,
             hook: options.on_response.clone(),
             branch_hook: options.on_branch_final.clone(),
             request,
@@ -570,12 +572,12 @@ impl Branch {
         let peers = match self.locator.locate(&destination).await {
             Ok(p) if !p.is_empty() => p,
             Ok(_) => {
-                self.emit(reply(&request, 404, "Not Found"));
+                self.emit_heard(reply(&request, 404, "Not Found"), false);
                 return;
             }
             Err(e) => {
                 tracing::debug!(%destination, error = %e, "next hop not found");
-                self.emit(reply(&request, 503, "Service Unavailable"));
+                self.emit_heard(reply(&request, 503, "Service Unavailable"), false);
                 return;
             }
         };
@@ -705,7 +707,9 @@ struct Collector {
     /// None once handed back.
     server: Option<ServerHandle>,
     /// Which best final responses go back rather than upstream.
-    retry: fn(&Response) -> bool,
+    retry: fn(&Response, bool) -> bool,
+    /// Whether any next hop answered.
+    answered: bool,
     hook: Option<ResponseHook>,
     branch_hook: Option<BranchHook>,
     request: Request,
@@ -730,6 +734,7 @@ impl Collector {
             answered,
         }) = events.recv().await
         {
+            self.answered |= answered;
             let status = response.status;
             if status < 200 {
                 if !sent {
@@ -782,7 +787,7 @@ impl Collector {
     fn send_best(&mut self, finals: &HashMap<usize, Response>) {
         let best = best_response(finals.values().cloned().collect())
             .unwrap_or_else(|| reply(&self.request, 408, "Request Timeout"));
-        if (self.retry)(&best)
+        if (self.retry)(&best, self.answered)
             && let Some(server) = self.server.take()
             && let Some(tx) = self.final_tx.take()
         {

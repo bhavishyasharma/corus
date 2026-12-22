@@ -42,7 +42,7 @@ pub struct Icscf {
 
 /// The final responses from an S-CSCF after which another is tried: it
 /// did not answer, or could not serve.
-fn try_another(response: &Response) -> bool {
+fn try_another(response: &Response, _answered: bool) -> bool {
     matches!(response.status, 408 | 500 | 503 | 504)
 }
 
@@ -197,7 +197,7 @@ impl Icscf {
         };
         for (i, route) in routes.into_iter().enumerate().take(last + 1) {
             let target = Target::as_is().via_routes(vec![route]);
-            let retry = if i < last { try_another } else { |_: &Response| false };
+            let retry = if i < last { try_another } else { |_: &Response, _| false };
             match self
                 .proxy
                 .forward_or_return(server, request.clone(), vec![target], &ForwardOptions::default(), retry)

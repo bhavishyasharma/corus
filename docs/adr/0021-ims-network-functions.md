@@ -201,7 +201,7 @@ The media plane follows the order below:
 ### Build order
 
 Steps 1 to 4 are done (2026-12-21), with the packages and tests above;
-step 5 is next.
+step 5 is under way.
 
 1. **`ims/crates/sip`:** messages, then transactions and transports.
 2. **`nf/hss`, with Ud on the UDR (ADR 0020):**
@@ -216,7 +216,15 @@ step 5 is next.
    - N5 to the PCF, and BSF lookup;
    - paging policy differentiation (UPF, SMF, AMF);
    - P-CSCF restoration.
-5. **`ims/nf/mmtel-as`:** supplementary services, T-ADS, Ut.
+5. **`ims/nf/mmtel-as`:** supplementary services, T-ADS, Ut. First the
+   S-CSCF's side of ISC (done 2026-12-22):
+   - iFCs (TS 29.228 Annex B, C) from the profile and from shared iFC sets
+     that the S-CSCF holds in its vendor data (`ifc-sets`);
+   - requests to the AS with a Route back that carries a token (`odi`),
+     and P-Served-User;
+   - diversion by an AS (`ORIGINATING_CDIV`), default handling of an AS
+     that does not answer, and unregistered users' requests;
+   - third-party registration.
 6. **Later:**
    - BGCF and IBCF for SIP trunks;
    - `ims/crates/media` and the IMS-AGW;

@@ -11,8 +11,12 @@
 //!   with P-Called-Party-ID. A P-CSCF that fails it starts P-CSCF
 //!   restoration ([`crate::restoration`]).
 //!
-//! Initial filter criteria are not evaluated yet: there is no
-//! application server to involve.
+//! Before either, an initial request goes to the application servers
+//! the served user's iFCs name ([`crate::isc`]). A request to a user not
+//! registered here is served if an iFC for unregistered users matches:
+//! the HSS assigns this S-CSCF for the unregistered services
+//! (`UNREGISTERED_USER`), and the request goes to the AS; otherwise it
+//! is answered 480.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +26,8 @@ use corus_cscf::{ForwardOptions, Target, public_identity, reply};
 use corus_sip::ims::{P_ASSERTED_IDENTITY, P_CALLED_PARTY_ID, RESTORATION_INFO};
 use corus_sip::{Method, NameAddr, Request, ServerHandle, SipUri, Uri};
 
+use crate::ifc::{self, Case, SessionCase};
+use crate::isc::{self, Checking};
 use crate::{Scscf, restoration};
 
 /// Whether this S-CSCF's own Route marks the originating side (the
@@ -39,7 +45,7 @@ fn in_dialog(request: &Request) -> bool {
     request.to().ok().is_some_and(|t| t.tag().is_some())
 }
 
-fn options(scscf: &Scscf, request: &Request) -> ForwardOptions {
+pub fn options(scscf: &Scscf, request: &Request) -> ForwardOptions {
     ForwardOptions {
         record_route: (creates_dialog(&request.method) && !in_dialog(request)).then(|| scscf.proxy.record_route()),
         ..Default::default()
@@ -57,11 +63,28 @@ pub async fn originating(scscf: &Scscf, server: ServerHandle, request: Request) 
         server.respond(reply(&request, 403, "Forbidden"));
         return;
     };
-    if scscf.registrar.by_impu(&served).is_none() {
+    let Some(registration) = scscf.registrar.by_impu(&served) else {
         tracing::info!(%served, method = %request.method, "originating request from a user not registered here");
         server.respond(reply(&request, 403, "Forbidden"));
         return;
-    }
+    };
+    let (server, request) = if in_dialog(&request) {
+        (server, request)
+    } else {
+        let filters = ifc::filters(&registration.profile, &served, &scscf.ifc_sets);
+        let checking = Checking::new(SessionCase::OriginatingRegistered, served.clone(), filters, &request);
+        match isc::services(scscf, server, request, checking).await {
+            Some(next) => next,
+            None => return,
+        }
+    };
+    tracing::debug!(%served, to = %request.uri, method = %request.method, "originating");
+    route_out(scscf, server, request).await;
+}
+
+/// An originating request after the ASs: to the I-CSCF for users of the
+/// home domains and tel URIs, else by RFC 3263.
+pub async fn route_out(scscf: &Scscf, server: ServerHandle, request: Request) {
     let home_user = match &request.uri {
         Uri::Tel(_) => true,
         Uri::Sip(u) => {
@@ -83,25 +106,91 @@ pub async fn originating(scscf: &Scscf, server: ServerHandle, request: Request) 
         }
         _ => Target::as_is(),
     };
-    tracing::debug!(%served, to = %request.uri, method = %request.method, "originating");
     let options = options(scscf, &request);
     scscf.proxy.forward(server, request, vec![target], &options).await;
 }
 
-/// A request to a served user (TS 24.229 §5.4.3.3). With P-CSCF
+/// A request to a served user (TS 24.229 §5.4.3.3): the ASs, then its
+/// contacts.
+pub async fn terminating(scscf: &Scscf, server: ServerHandle, request: Request) {
+    let impu = public_identity(&request.uri);
+    let Some(registration) = scscf.registrar.by_impu(&impu) else {
+        unregistered(scscf, server, request, impu).await;
+        return;
+    };
+    let (server, request) = if in_dialog(&request) {
+        (server, request)
+    } else {
+        let served = registration
+            .impus
+            .iter()
+            .find(|i| crate::hss::same_identity(i, &impu))
+            .cloned()
+            .unwrap_or(impu);
+        let filters = ifc::filters(&registration.profile, &served, &scscf.ifc_sets);
+        let checking = Checking::new(SessionCase::TerminatingRegistered, served, filters, &request);
+        match isc::services(scscf, server, request, checking).await {
+            Some(next) => next,
+            None => return,
+        }
+    };
+    deliver(scscf, server, request, registration).await;
+}
+
+/// A request to a user not registered here: to the ASs of the iFCs for
+/// unregistered users, if any matches. The HSS assigns this S-CSCF first.
+async fn unregistered(scscf: &Scscf, server: ServerHandle, request: Request, impu: String) {
+    let unavailable = |server: ServerHandle, request: &Request| {
+        server.respond(reply(request, 480, "Temporarily Unavailable"));
+    };
+    let profile = match scscf.hss.profile(&impu).await {
+        Ok(p) => p,
+        Err(crate::hss::HssError::Refused(cause)) => {
+            tracing::info!(%impu, %cause, "terminating request to an unknown user");
+            server.respond(reply(&request, 404, "Not Found"));
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(%impu, error = %e, "no profile for an unregistered user");
+            unavailable(server, &request);
+            return;
+        }
+    };
+    let filters = ifc::filters(&profile, &impu, &scscf.ifc_sets);
+    let case = SessionCase::TerminatingUnregistered;
+    if !filters.iter().any(|f| ifc::matches(f, &request, Case::Session(case))) {
+        unavailable(server, &request);
+        return;
+    }
+    let body = serde_json::json!({
+        "imsRegistrationType": "UNREGISTERED_USER",
+        "cscfServerName": scscf.config.name,
+        "scscfInstanceId": scscf.nf_instance_id,
+    });
+    if let Err(e) = scscf.hss.registration(&format!("impu-{impu}"), body).await {
+        tracing::warn!(%impu, error = %e, "not assigned for the unregistered services");
+        unavailable(server, &request);
+        return;
+    }
+    let checking = Checking::new(case, impu, filters, &request);
+    if let Some((server, request)) = isc::services(scscf, server, request, checking).await {
+        unavailable(server, &request);
+    }
+}
+
+/// A request to a registered user's contacts, after the ASs. With P-CSCF
 /// restoration ([`restoration`]), a branch whose P-CSCF failed is
 /// answered 480. Contacts behind a P-CSCF considered unreachable are not
 /// tried (step 13E), or, by the PCF route, reached through the
 /// alternative P-CSCF (step 13G).
-pub async fn terminating(scscf: &Scscf, server: ServerHandle, mut request: Request) {
+pub async fn deliver(
+    scscf: &Scscf,
+    server: ServerHandle,
+    mut request: Request,
+    registration: crate::registrar::Registration,
+) {
     let called = request.uri.clone();
     let impu = public_identity(&called);
-    let Some(registration) = scscf.registrar.by_impu(&impu) else {
-        // Not registered here: services for unregistered users need an
-        // application server.
-        server.respond(reply(&request, 480, "Temporarily Unavailable"));
-        return;
-    };
     request
         .headers
         .set(P_CALLED_PARTY_ID, NameAddr::new(called).to_string());

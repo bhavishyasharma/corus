@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 
 use crate::Scscf;
 use crate::hss::{HssError, implicit_registration_set, same_identity};
+use crate::ifc::RegisterType;
 
 /// One contact of a registration (RFC 3261 §10.3).
 #[derive(Debug, Clone)]
@@ -302,6 +303,7 @@ async fn handle(scscf: &Scscf, server: &ServerHandle, request: &Request) -> Resp
         if existing.is_some() {
             if let Some(gone) = registrar.remove(&impi) {
                 scscf.notifier.ended(scscf, &gone, crate::regevent::Ended::Unregistered);
+                crate::isc::register(scscf, &gone, RegisterType::De, Some(request), None);
             }
             let body = json!({
                 "imsRegistrationType": "USER_DEREGISTRATION",
@@ -317,6 +319,11 @@ async fn handle(scscf: &Scscf, server: &ServerHandle, request: &Request) -> Resp
         return r;
     }
 
+    let kind = if existing.is_some() {
+        RegisterType::Re
+    } else {
+        RegisterType::Initial
+    };
     let registration = match existing {
         Some(mut r) => {
             r.bindings = bindings;
@@ -337,6 +344,7 @@ async fn handle(scscf: &Scscf, server: &ServerHandle, request: &Request) -> Resp
     let response = ok(scscf, request, &registration, &path);
     registrar.store(registration.clone());
     scscf.notifier.changed(scscf, &registration);
+    crate::isc::register(scscf, &registration, kind, Some(request), Some(&response));
     tracing::info!(%impi, %impu, "registered");
     response
 }

@@ -1,19 +1,23 @@
 //! The Serving-CSCF (TS 23.228 §4.6.3, TS 24.229 §5.4).
 //!
 //! It is the registrar of the IMS ([`registrar`]) and the session control
-//! of the users registered with it ([`session`]). It speaks SIP to the CSCFs and the SBI
+//! of the users registered with it ([`session`]), which involves the
+//! application servers their iFCs name over ISC ([`ifc`], [`isc`]). It speaks SIP to the CSCFs and the SBI
 //! to the HSS (TS 29.562; no Cx), which tells it when a user is
 //! deregistered by the network. It notices a P-CSCF that has lost or
 //! cannot reach its UEs and has them restored ([`restoration`]).
 
 pub mod config;
 pub mod hss;
+pub mod ifc;
+pub mod isc;
 pub mod managed;
 pub mod regevent;
 pub mod registrar;
 pub mod restoration;
 pub mod session;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -27,6 +31,7 @@ use corus_cscf::proxy::overloaded;
 use corus_cscf::{Locator, Proxy, ProxyConfig, TrustDomain, reply};
 use corus_sbi::client::SbiClient;
 use corus_sbi::nrf::NrfClient;
+use corus_sbi_models::Ifc;
 use corus_sip::{Endpoint, Inbound, Method, ServerHandle, Uri};
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -57,6 +62,10 @@ pub struct Scscf {
     /// The P-CSCFs considered unreachable.
     pub unreachable: restoration::Unreachable,
     pub trust: TrustDomain,
+    /// The requests at application servers.
+    pub isc: isc::AtAs,
+    /// The shared iFC sets, by `cscfFilterSetId`.
+    pub ifc_sets: HashMap<u64, Vec<Ifc>>,
     /// The Route to the I-CSCF, if configured.
     pub icscf: Option<corus_sip::NameAddr>,
     /// The Route to the alternative P-CSCF of PCF based P-CSCF
@@ -118,6 +127,11 @@ impl Scscf {
                 return;
             }
         };
+        // Back from an application server.
+        if let Some(token) = mine.as_ref().and_then(isc::token) {
+            isc::returned(&self, server, request, &token).await;
+            return;
+        }
         let originating = mine.as_ref().is_some_and(session::is_originating);
         // Routed through (a request inside a dialog): on to the next
         // Route.
@@ -242,7 +256,10 @@ where
         .map_or(sbi, |n| corus_sbi::nrf::advertised_addr(n, sbi));
     let callback_uri = format!("{}://{advertised}{DEREG_CALLBACK}", corus_sbi::tls::scheme());
 
+    let ifc_sets = config.ifc_sets.iter().map(|s| (s.id, s.ifcs.clone())).collect();
     let scscf = Arc::new_cyclic(|me| Scscf {
+        isc: isc::AtAs::default(),
+        ifc_sets,
         hss: Hss::new(client, nrf, config.hss.api_root.clone()),
         config,
         proxy,
@@ -316,10 +333,12 @@ async fn expire(scscf: Arc<Scscf>) {
         tick.tick().await;
         let now = Instant::now();
         scscf.notifier.expire(now);
+        scscf.isc.expire(now);
         for registration in scscf.registrar.expire(now) {
             let impi = registration.impi.clone();
             tracing::info!(%impi, "registration expired");
             scscf.notifier.ended(&scscf, &registration, regevent::Ended::Expired);
+            isc::register(&scscf, &registration, ifc::RegisterType::De, None, None);
             let body = json!({
                 "imsRegistrationType": "TIMEOUT_DEREGISTRATION",
                 "cscfServerName": scscf.config.name,
@@ -352,6 +371,7 @@ async fn deregistered(State(scscf): State<Arc<Scscf>>, axum::Json(body): axum::J
             scscf
                 .notifier
                 .ended(&scscf, &registration, regevent::Ended::Deactivated);
+            isc::register(&scscf, &registration, ifc::RegisterType::De, None, None);
         }
     }
     StatusCode::NO_CONTENT

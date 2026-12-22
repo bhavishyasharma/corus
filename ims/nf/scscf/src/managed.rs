@@ -8,13 +8,16 @@
 //! - Vendor data `corus-scscf`: its name (the SIP URI the HSS and the
 //!   I-CSCFs know it by), where it listens for SIP, a serving SCP, a fixed
 //!   HSS, the I-CSCF for originating requests, the home domains and the
-//!   registration timers, and P-CSCF restoration.
+//!   registration timers, P-CSCF restoration, the shared iFC sets and
+//!   ISC timing.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, HssConfig, RegistrationConfig, RestorationConfig, SbiConfig, SipConfig};
+use crate::config::{
+    Config, HssConfig, IfcSet, IscConfig, RegistrationConfig, RestorationConfig, SbiConfig, SipConfig,
+};
 
 /// `vsData` of the `corus-scscf` container.
 #[derive(Debug, Default, Deserialize)]
@@ -30,6 +33,8 @@ pub struct VsData {
     pub domains: Vec<String>,
     pub registration: RegistrationConfig,
     pub restoration: RestorationConfig,
+    pub ifc_sets: Vec<IfcSet>,
+    pub isc: IscConfig,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -65,6 +70,8 @@ impl Function for Scscf {
             domains: vs.domains,
             registration: vs.registration,
             restoration: vs.restoration,
+            ifc_sets: vs.ifc_sets,
+            isc: vs.isc,
         })
     }
 

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 use corus_sbi::nrf::NrfConfig;
+use corus_sbi_models::Ifc;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -26,6 +27,10 @@ pub struct Config {
     pub domains: Vec<String>,
     pub registration: RegistrationConfig,
     pub restoration: RestorationConfig,
+    /// The shared iFC sets (TS 29.228 §6.6.6) the profiles name by
+    /// `cscfFilterSetIdList`.
+    pub ifc_sets: Vec<IfcSet>,
+    pub isc: IscConfig,
 }
 
 impl Default for Config {
@@ -40,7 +45,34 @@ impl Default for Config {
             domains: Vec::new(),
             registration: RegistrationConfig::default(),
             restoration: RestorationConfig::default(),
+            ifc_sets: Vec::new(),
+            isc: IscConfig::default(),
         }
+    }
+}
+
+/// A shared iFC set: its `cscfFilterSetId` and its iFCs, as TS 29.562
+/// models them (`Ifc`, in camelCase).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct IfcSet {
+    pub id: u64,
+    pub ifcs: Vec<Ifc>,
+}
+
+/// Requests to application servers ([`crate::isc`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct IscConfig {
+    /// How long an AS may stay silent to an INVITE, in milliseconds,
+    /// before it is passed over (or the request fails, by the iFC's
+    /// default handling).
+    pub no_answer_ms: u64,
+}
+
+impl Default for IscConfig {
+    fn default() -> Self {
+        IscConfig { no_answer_ms: 3000 }
     }
 }
 
@@ -146,5 +178,39 @@ impl Default for RestorationConfig {
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shared iFC sets in TOML: the iFCs as TS 29.562 has them.
+    #[test]
+    fn ifc_sets() {
+        let config = Config::from_toml(
+            r#"
+            name = "sip:scscf.ims.example:6060"
+
+            [isc]
+            no-answer-ms = 1000
+
+            [[ifc-sets]]
+            id = 1
+
+            [[ifc-sets.ifcs]]
+            priority = 10
+            appServer = { asUri = "sip:tas.ims.example", sessionContinue = false }
+            trigger = { conditionType = "CNF", sptList = [
+                { conditionNegated = false, sptGroup = [0], sipMethod = "INVITE" },
+            ] }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.isc.no_answer_ms, 1000);
+        assert_eq!(config.ifc_sets[0].id, 1);
+        let ifc = &config.ifc_sets[0].ifcs[0];
+        assert_eq!(ifc.app_server.as_uri, "sip:tas.ims.example");
+        assert_eq!(ifc.app_server.session_continue, Some(false));
     }
 }
