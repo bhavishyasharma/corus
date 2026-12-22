@@ -2,7 +2,7 @@
 //! with heartbeats, and discovering other NFs.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use corus_sbi_models::{NnrfNfManagementNfProfile as NfProfile, SearchResult};
@@ -453,6 +453,15 @@ fn own_api_root(profile: &NfProfile) -> Option<String> {
         .or_else(|| nf_api_root(&doc))
 }
 
+/// When this process started: the `recoveryTime` of its profile. An NF
+/// keeps no contexts across a restart (ADR 0006 §6), so every start loses
+/// them, and a consumer that sees the time change knows (TS 23.527
+/// §6.2.3). Taken on first use; the NF host takes it as it starts.
+pub fn recovery_time() -> chrono::DateTime<chrono::Utc> {
+    static STARTED: OnceLock<chrono::DateTime<chrono::Utc>> = OnceLock::new();
+    *STARTED.get_or_init(chrono::Utc::now)
+}
+
 /// Keeps an NF registered: registers, sends heartbeats at the interval the
 /// NRF chose, re-registers if the NRF has lost the profile, and retries while
 /// the NRF is unreachable.
@@ -469,7 +478,10 @@ const RETRY: Duration = Duration::from_secs(2);
 const POLICY_CHECK: Duration = Duration::from_secs(1);
 
 impl Registration {
-    pub fn start(client: NrfClient, profile: NfProfile) -> Self {
+    /// Register `profile`, with this process's [`recovery_time`] unless it
+    /// has one.
+    pub fn start(client: NrfClient, mut profile: NfProfile) -> Self {
+        profile.recovery_time.get_or_insert_with(recovery_time);
         // The NRF it registers with issues its tokens (TS 33.501 §13.4.1).
         crate::oauth::set_authorization_server(&client.api_root);
         // Its own apiRoot, for the NRF's notifications (crate::nfstatus).

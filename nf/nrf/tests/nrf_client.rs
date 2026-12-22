@@ -52,6 +52,11 @@ async fn registration_lifecycle_and_discovery() {
     let registration = Registration::start(nrf.clone(), profile);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(status(&client, &root, id).await.as_deref(), Some("REGISTERED"));
+    // It announces when the process started (TS 23.527 §6.2.3).
+    let url = format!("{root}/nnrf-nfm/v1/nf-instances/{id}");
+    let stored = client.get::<Value>(&url).await.unwrap().body.unwrap();
+    let recovery: chrono::DateTime<chrono::Utc> = stored["recoveryTime"].as_str().unwrap().parse().unwrap();
+    assert_eq!(recovery, corus_sbi::nrf::recovery_time());
 
     // Heartbeats keep it registered well past its 1 s timer.
     tokio::time::sleep(Duration::from_millis(3500)).await;

@@ -788,6 +788,8 @@ pub fn nrf_config(
 pub async fn main<F: Function>(function: F) -> anyhow::Result<()> {
     use anyhow::Context as _;
     tracing_subscriber_init();
+    // The NF's contexts are gone from here on (corus_sbi::nrf::recovery_time).
+    corus_sbi::nrf::recovery_time();
     let usage = || anyhow::anyhow!("usage: corus-{} --config <bootstrap.toml>", F::NF);
     let mut args = std::env::args_os().skip(1);
     let path: std::path::PathBuf = match (args.next(), args.next(), args.next()) {
