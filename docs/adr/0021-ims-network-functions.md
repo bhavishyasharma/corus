@@ -232,6 +232,12 @@ step 5 is under way.
    registration status. `Nhss_imsEE` carries only data channel events
    (for the DCSF, N72), so an AS learns of registrations from
    third-party registration and from those subscriptions.
+
+   Then the NF (done 2026-12-22): an `ASFunction` (TS 28.705) that
+   registers with the NRF as `IMS_AS`. It proxies ISC requests back to
+   the S-CSCF and stays on the path. It knows the registered users from
+   third-party registration, and their TS 24.623 simservs settings from
+   repository data, kept current by a subscription.
 6. **Later:**
    - BGCF and IBCF for SIP trunks;
    - `ims/crates/media` and the IMS-AGW;

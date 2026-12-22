@@ -1,0 +1,93 @@
+//! The MMTel AS run from its managed objects (ADR 0006): an `ASFunction`
+//! (TS 28.705 §4.3.1, see `corus_mns::ims_nrm`) under its
+//! `ManagedElement`.
+//!
+//! - SBI (the HSS's notifications): the `sAP` of its `ManagedNFService`.
+//! - The NRF: found from `managedNFProfile.plmnList` (TS 23.003 §28.3.2.3).
+//! - Vendor data `corus-mmtel-as`: its name (the SIP URI the iFCs name),
+//!   where it listens for SIP, a serving SCP, and a fixed HSS.
+
+use corus_mns::host::{self, BoxFuture, Context, Function};
+use corus_mns::{MnsError, vsdata};
+use serde::Deserialize;
+
+use crate::config::{Config, HssConfig, SbiConfig, SipConfig};
+
+/// `vsData` of the `corus-mmtel-as` container.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct VsData {
+    /// The AS's SIP URI (`asUri`).
+    pub name: Option<String>,
+    pub sip: SipConfig,
+    /// The serving SCP's API root (TS 23.501 §6.3.16).
+    pub scp: Option<String>,
+    pub hss: HssConfig,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MmtelAs;
+
+impl Function for MmtelAs {
+    type Config = Config;
+    const CLASS: &'static str = "ASFunction";
+    const NF: &'static str = "mmtel-as";
+
+    fn derive(&self, ctx: &Context) -> Result<Config, MnsError> {
+        let vs: VsData = vsdata::read(ctx.function, Self::NF)?;
+        let name = vs
+            .name
+            .ok_or_else(|| MnsError::validation("vsData corus-mmtel-as: name (the AS's SIP URI) is needed"))?;
+        let sap = host::sbi_sap(ctx.function)?;
+        let mut sip = vs.sip;
+        sip.bind = ctx.listen("sip", "vsData corus-mmtel-as sip.bind", sip.bind)?;
+        Ok(Config {
+            name,
+            sip,
+            sbi: SbiConfig {
+                bind: ctx.listen("sbi", "ManagedNFService", sap)?,
+            },
+            nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
+            hss: vs.hss,
+        })
+    }
+
+    fn run(&self, config: Config, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>> {
+        Box::pin(crate::run(config, stop))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn as_function() {
+        let me = json!({
+            "id": "mmtel-as-0",
+            "ASFunction": [{
+                "id": "1",
+                "attributes": { "managedNFProfile": { "plmnList": [{ "mcc": "001", "mnc": "01" }] } },
+                "ManagedNFService": [{ "id": "sbi", "attributes": {
+                    "nFServiceType": "OTHERS",
+                    "sAP": { "host": "127.0.0.1", "port": 7796 },
+                    "administrativeState": "UNLOCKED",
+                }}],
+                "VsDataContainer": [{ "id": "corus", "attributes": {
+                    "vsDataType": "corus-mmtel-as",
+                    "vsDataFormatVersion": "corus-mmtel-as/1",
+                    "vsData": {
+                        "name": "sip:mmtel.ims.mnc001.mcc001.3gppnetwork.org:7060",
+                        "sip": { "bind": "127.0.0.1:7060" },
+                    },
+                }}],
+            }],
+        });
+        let config = corus_mns::host::derive_seed(MmtelAs, &me, &toml::Table::new()).unwrap();
+        assert_eq!(config.sip.bind.port(), 7060);
+        assert_eq!(config.sbi.bind.port(), 7796);
+        assert!(config.nrf.is_some(), "the NRF from the PLMN");
+        assert_eq!(config.hss.service_indication, crate::services::SERVICE_INDICATION);
+    }
+}

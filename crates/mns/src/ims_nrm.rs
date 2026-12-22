@@ -9,7 +9,8 @@
 //! - `HSSFunction` (§4.3.5);
 //! - `PCSCFFunction` (§4.3.12), `ICSCFFunction` (§4.3.6) and
 //!   `SCSFFunction` (§4.3.13, the S-CSCF, so spelled), which take
-//!   `linkList` from the abstract `CSCFFunction` (§4.3.4).
+//!   `linkList` from the abstract `CSCFFunction` (§4.3.4);
+//! - `ASFunction` (§4.3.1): an application server, such as the MMTel AS.
 //!
 //! As NFs of a 5GS (they register with the NRF; the HSS and S-CSCF serve
 //! an SBI) they also take what the 5GC NRM gives its functions for that,
@@ -27,7 +28,7 @@ use corus_sbi_models as m;
 use serde::Deserialize;
 
 /// A TS 28.705 function: `HSSFunction`, `PCSCFFunction`,
-/// `ICSCFFunction` or `SCSFFunction`.
+/// `ICSCFFunction`, `SCSFFunction` or `ASFunction`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImsFunctionSingle {
     pub id: Option<String>,
@@ -87,7 +88,7 @@ mod tests {
             },
             "VsDataContainer": [{ "id": "corus", "attributes": { "vsDataType": "corus-pcscf", "vsData": {} } }],
         });
-        for class in ["PCSCFFunction", "ICSCFFunction", "SCSFFunction"] {
+        for class in ["PCSCFFunction", "ICSCFFunction", "SCSFFunction", "ASFunction"] {
             check_class(class, &cscf).unwrap();
         }
         assert!(check_class("SCSCFFunction", &cscf).is_err(), "not a TS 28.705 class");

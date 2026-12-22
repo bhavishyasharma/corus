@@ -888,6 +888,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-mmtel-as"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "corus-cscf",
+ "corus-ims-test",
+ "corus-mns",
+ "corus-sbi",
+ "corus-sbi-models",
+ "corus-scscf",
+ "corus-sip",
+ "http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "corus-mns"
 version = "0.0.0"
 dependencies = [
