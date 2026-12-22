@@ -6,13 +6,17 @@
 //! the NRF: the BGCF names it by its SIP URI.
 //!
 //! - Vendor data `corus-ibcf`: its name, where it listens for SIP, the
-//!   home network's addresses, the I-CSCF, and its peers.
+//!   home network's addresses, the I-CSCF, its peers, and topology
+//!   hiding's network and domains (`thig`).
+//! - The bootstrap's `[deployment.thig]`: topology hiding's key, `key`
+//!   (hexadecimal) or `key-file` (a file holding it, such as a mounted
+//!   Secret). A secret, so not in the managed objects.
 
 use corus_mns::host::{BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, Peer, SipConfig};
+use crate::config::{Config, Peer, SipConfig, Thig};
 
 /// `vsData` of the `corus-ibcf` container.
 #[derive(Debug, Default, Deserialize)]
@@ -25,6 +29,42 @@ pub struct VsData {
     pub icscf: Option<String>,
     pub record_route: Option<bool>,
     pub peers: Vec<Peer>,
+    pub thig: Option<VsThig>,
+}
+
+/// Topology hiding in `vsData`: all but its key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct VsThig {
+    pub network: String,
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
+/// The NF's own deployment.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct Deployment {
+    thig: Option<ThigKey>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct ThigKey {
+    key: Option<String>,
+    key_file: Option<std::path::PathBuf>,
+}
+
+impl ThigKey {
+    fn read(&self) -> Result<String, String> {
+        match (&self.key, &self.key_file) {
+            (Some(key), None) => Ok(key.clone()),
+            (None, Some(path)) => std::fs::read_to_string(path)
+                .map(|k| k.trim().to_string())
+                .map_err(|e| format!("{}: {e}", path.display())),
+            _ => Err("one of key and key-file is needed".into()),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -50,6 +90,20 @@ impl Function for Ibcf {
         }
         let mut sip = vs.sip;
         sip.bind = ctx.listen("sip", "vsData corus-ibcf sip.bind", sip.bind)?;
+        let thig = match vs.thig {
+            Some(VsThig { network, domains }) => {
+                let deployment: Deployment = ctx.deployment()?;
+                let key = deployment
+                    .thig
+                    .ok_or_else(|| {
+                        MnsError::limitation("topology hiding needs its key in the bootstrap's [deployment.thig]")
+                    })?
+                    .read()
+                    .map_err(|e| MnsError::limitation(format!("the bootstrap's [deployment.thig]: {e}")))?;
+                Some(Thig { network, domains, key })
+            }
+            None => None,
+        };
         let config = Config {
             name,
             sip,
@@ -57,6 +111,7 @@ impl Function for Ibcf {
             icscf,
             record_route: vs.record_route.unwrap_or(true),
             peers: vs.peers,
+            thig,
         };
         config.check().map_err(invalid)?;
         Ok(config)
@@ -102,6 +157,21 @@ mod tests {
         assert!(config.record_route);
         assert_eq!(config.peers[0].name, "trunk");
         assert!(!config.peers[0].trusted);
+    }
+
+    #[test]
+    fn topology_hiding_takes_its_key_from_the_deployment() {
+        let mut me = function(json!([]));
+        me["IBCFFunction"][0]["VsDataContainer"][0]["attributes"]["vsData"]["thig"] =
+            json!({ "network": "ims.mnc001.mcc001.3gppnetwork.org", "domains": ["ims.mnc001.mcc001.3gppnetwork.org"] });
+        assert!(corus_mns::host::derive_seed(Ibcf, &me, &toml::Table::new()).is_err());
+        let deployment: toml::Table = toml::from_str(&format!("[thig]\nkey = \"{}\"", "ab".repeat(32))).unwrap();
+        let config = corus_mns::host::derive_seed(Ibcf, &me, &deployment).unwrap();
+        let thig = config.thig.unwrap();
+        assert_eq!(thig.network, "ims.mnc001.mcc001.3gppnetwork.org");
+        assert_eq!(thig.key, "ab".repeat(32));
+        let short: toml::Table = toml::from_str("[thig]\nkey = \"abcd\"").unwrap();
+        assert!(corus_mns::host::derive_seed(Ibcf, &me, &short).is_err());
     }
 
     #[test]

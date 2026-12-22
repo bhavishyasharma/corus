@@ -23,6 +23,26 @@ pub struct Config {
     pub record_route: bool,
     /// The other networks.
     pub peers: Vec<Peer>,
+    /// Topology hiding (TS 24.229 §5.10.4), if the home network hides
+    /// its topology from its peers.
+    pub thig: Option<Thig>,
+}
+
+/// Topology hiding: what is hidden, and the key of its tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Thig {
+    /// The hiding network's name, such as `ims.example.org`: the domain of
+    /// the tokens' hostnames and their `tokenized-by` (§5.10.4.2 steps 4
+    /// and 5).
+    pub network: String,
+    /// The domains whose hosts are hidden, with their subdomains, besides
+    /// the `home` addresses.
+    #[serde(default)]
+    pub domains: Vec<String>,
+    /// The AES-256 key of the tokens: 64 hexadecimal digits. Every IBCF
+    /// of the network that reads another's tokens has the same.
+    pub key: String,
 }
 
 impl Default for Config {
@@ -34,6 +54,7 @@ impl Default for Config {
             icscf: "sip:icscf.ims.example.org:5060".into(),
             record_route: true,
             peers: Vec::new(),
+            thig: None,
         }
     }
 }
@@ -119,6 +140,9 @@ impl Config {
                     "peers[{i}].screen: {h} may not be screened (TS 24.229 §5.10.6.2)"
                 ));
             }
+        }
+        if let Some(thig) = &self.thig {
+            crate::thig::Thig::new(thig).map_err(|e| format!("thig: {e}"))?;
         }
         Ok(())
     }

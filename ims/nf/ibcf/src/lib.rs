@@ -21,13 +21,19 @@
 //!   removed both ways.
 //! - With `record-route`, the IBCF stays in the dialogs it passes, so the
 //!   border applies to their later requests too.
+//! - With `thig`, topology hiding (§5.10.4, [`thig`]): the home network's
+//!   entries in Via, Record-Route and Route become tokens in what goes
+//!   to a peer, and the tokens open again in what comes back: requests,
+//!   their responses, ACKs for 2xx and 2xx retransmissions alike.
 //!
-//! Not supported: REGISTER through the IBCF (roaming), topology hiding
-//! (step I4), the media plane (IMS-ALG, TrGW, transcoding), invoking an
-//! AS (Ms), private networks, priority and the traffic leg (`iotl`).
+//! Not supported: REGISTER through the IBCF (roaming, and with it hiding
+//! Path and Service-Route), the media plane (IMS-ALG, TrGW,
+//! transcoding), invoking an AS (Ms), private networks, priority and the
+//! traffic leg (`iotl`).
 
 pub mod config;
 pub mod managed;
+pub mod thig;
 
 use std::future::Future;
 use std::net::IpAddr;
@@ -38,7 +44,7 @@ use corus_cscf::proxy::{ResponseHook, overloaded};
 use corus_cscf::trust::{TrustDomain, strip_from_untrusted, strip_to_untrusted};
 use corus_cscf::{ForwardOptions, Locator, Proxy, ProxyConfig, Target, reply};
 use corus_sip::ims::P_CHARGING_FUNCTION_ADDRESSES;
-use corus_sip::{Endpoint, Headers, Host, Inbound, Method, NameAddr, Request, ServerHandle, Uri};
+use corus_sip::{Endpoint, Headers, Host, Inbound, Method, NameAddr, Peer as SipPeer, Request, ServerHandle, Uri};
 use tokio::sync::mpsc;
 
 pub use config::Config;
@@ -62,6 +68,7 @@ pub struct Ibcf {
     home: TrustDomain,
     icscf: NameAddr,
     peers: Vec<PeerState>,
+    thig: Option<thig::Thig>,
 }
 
 /// Where a request came from.
@@ -85,6 +92,49 @@ fn screen(headers: &mut Headers, peer: Option<&Peer>) {
 }
 
 impl Ibcf {
+    /// Topology hiding on what leaves the home network.
+    fn hide(&self, headers: &mut Headers) {
+        if let Some(thig) = &self.thig {
+            thig.hide(
+                headers,
+                &self.home,
+                &|u| self.proxy.is_me(u),
+                &self.proxy.record_route(),
+            );
+        }
+    }
+
+    /// Topology hiding undone on what comes in.
+    fn reveal(&self, headers: &mut Headers) {
+        if let Some(thig) = &self.thig {
+            thig.reveal(headers);
+        }
+    }
+
+    /// An ACK for a 2xx, a transaction of its own (RFC 3261 §17.1.1.3).
+    async fn ack(&self, mut ack: Request, from: &SipPeer) {
+        match self.side(from.addr.ip()) {
+            Some(Side::Home) => self.hide(&mut ack.headers),
+            Some(Side::Peer(_)) => self.reveal(&mut ack.headers),
+            None => return,
+        }
+        if let Err(e) = self.proxy.forward_ack(ack).await {
+            tracing::debug!(error = %e, "ACK not forwarded");
+        }
+    }
+
+    /// A response that matched no transaction: a 2xx retransmitted.
+    async fn stray(&self, mut response: corus_sip::Response, from: &SipPeer) {
+        match self.side(from.addr.ip()) {
+            Some(Side::Home) => self.hide(&mut response.headers),
+            Some(Side::Peer(_)) => self.reveal(&mut response.headers),
+            None => return,
+        }
+        if let Err(e) = self.proxy.forward_response(response).await {
+            tracing::debug!(error = %e, "response not forwarded");
+        }
+    }
+
     fn side(&self, from: IpAddr) -> Option<Side> {
         if self.home.trusts(from) {
             return Some(Side::Home);
@@ -165,7 +215,8 @@ impl Ibcf {
     }
 
     /// A request from a peer (§5.10.3).
-    async fn entry(&self, server: ServerHandle, mut request: Request, mine: Option<NameAddr>, peer: usize) {
+    async fn entry(self: &Arc<Self>, server: ServerHandle, mut request: Request, mine: Option<NameAddr>, peer: usize) {
+        self.reveal(&mut request.headers);
         let peer = &self.peers[peer].config;
         let initial = !in_dialog(&request);
         let orig = mine
@@ -206,18 +257,20 @@ impl Ibcf {
         }
         let trusted = peer.trusted;
         let screened = peer.clone();
+        let ibcf = self.clone();
         let hook: ResponseHook = Arc::new(move |r| {
             if !trusted {
                 strip_to_untrusted(&mut r.headers);
             }
             screen(&mut r.headers, Some(&screened));
+            ibcf.hide(&mut r.headers);
         });
         let options = self.options(&request, hook);
         self.proxy.forward(server, request, vec![target], &options).await;
     }
 
     /// A request from the home network (§5.10.2).
-    async fn exit(&self, server: ServerHandle, mut request: Request) {
+    async fn exit(self: &Arc<Self>, server: ServerHandle, mut request: Request) {
         let initial = !in_dialog(&request);
         request.headers.remove_all(P_CHARGING_FUNCTION_ADDRESSES);
         let (peer, target) = if initial && !request.headers.contains("Route") {
@@ -247,11 +300,14 @@ impl Ibcf {
             strip_to_untrusted(&mut request.headers);
         }
         screen(&mut request.headers, peer);
+        self.hide(&mut request.headers);
         if initial {
             tracing::info!(peer = peer.map(|p| p.name.as_str()), to = %request.uri, method = %request.method, "IBCF exit");
         }
         let screened = peer.cloned();
+        let ibcf = self.clone();
         let hook: ResponseHook = Arc::new(move |r| {
+            ibcf.reveal(&mut r.headers);
             if !trusted {
                 strip_from_untrusted(&mut r.headers);
             }
@@ -318,6 +374,12 @@ where
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let thig = config
+        .thig
+        .as_ref()
+        .map(thig::Thig::new)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let sip = endpoint
         .local_addr(corus_sip::Transport::Udp)
         .context("no UDP address")?;
@@ -331,6 +393,7 @@ where
         home,
         icscf,
         peers,
+        thig,
     });
 
     let tu = ibcf.clone();
@@ -340,21 +403,13 @@ where
             tokio::spawn(async move {
                 match item {
                     Inbound::Request(server) => b.request(server).await,
-                    Inbound::Ack(ack, _) => {
-                        if let Err(e) = b.proxy.forward_ack(ack).await {
-                            tracing::debug!(error = %e, "ACK not forwarded");
-                        }
-                    }
-                    Inbound::Response(r, _) => {
-                        if let Err(e) = b.proxy.forward_response(r).await {
-                            tracing::debug!(error = %e, "response not forwarded");
-                        }
-                    }
+                    Inbound::Ack(ack, from) => b.ack(ack, &from).await,
+                    Inbound::Response(r, from) => b.stray(r, &from).await,
                 }
             });
         }
     });
-    tracing::info!(%sip, name = ibcf.config.name, peers = ibcf.peers.len(), "IBCF serving");
+    tracing::info!(%sip, name = ibcf.config.name, peers = ibcf.peers.len(), thig = ibcf.thig.is_some(), "IBCF serving");
     shutdown.await;
     sip_task.abort();
     Ok(())

@@ -899,6 +899,8 @@ dependencies = [
  "corus-cscf",
  "corus-mns",
  "corus-sip",
+ "data-encoding",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

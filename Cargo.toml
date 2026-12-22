@@ -78,6 +78,9 @@ sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["chrono", "json", "macros", "migrate", "postgres", "runtime-tokio"] }
 subtle = "2"
 thiserror = "2"
+# Topology hiding's tokens in the IBCF (TS 24.229 §5.10.4): AES-256-GCM, base32.
+ring = { version = "0.17", default-features = false, features = ["std"] }
+data-encoding = "2"
 tokio = { version = "1.54", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1"
 tracing = "0.1"

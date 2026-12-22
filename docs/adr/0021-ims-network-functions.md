@@ -309,7 +309,18 @@ step 5 is under way.
      headers). It Record-Routes, so the border holds for later requests
      in the dialog. Not supported: REGISTER through it (roaming), the
      media plane, Ms, private networks.
-   - I4, topology hiding in the IBCF (§5.10.4).
+   - I4, topology hiding in the IBCF (done 2026-12-22, §5.10.4). The
+     home network's entries in Via, Record-Route and Route leave as
+     tokens: each run of consecutive entries is sealed with AES-256-GCM
+     into one hostname under the network's name, with `tokenized-by`,
+     after the IBCF's own entry; what comes back has them opened again,
+     requests, responses, ACKs for 2xx and retransmitted 2xx alike. The
+     tokens carry what they hide, so the IBCF keeps no state, and every
+     IBCF with the network's key opens them. An entry is the home
+     network's by its address (`home`) or domain. The key is a secret,
+     so it is in the bootstrap's `[deployment.thig]` (inline or a
+     file), not in the managed objects. Path and Service-Route, and the
+     504's P-Asserted-Identity, wait for REGISTER through the IBCF.
    - I5, VNF packages, a test peer network in the lab and the
      Kubernetes test, calls both ways.
 7. **Later:**
