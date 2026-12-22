@@ -35,6 +35,7 @@ pub fn check_class(class: &str, node: &Value) -> Result<(), String> {
         "NefFunction" => check::<m::NefFunctionSingle>(node),
         "ChfFunction" => check::<m::ChfFunctionSingle>(node),
         "BSFFunction" => check::<m::BsfFunctionSingle>(node),
+        "AanfFunction" => check::<m::AanfFunctionSingle>(node),
         // TS 28.705, modelled by hand (crate::ims_nrm).
         "HSSFunction" | "PCSCFFunction" | "ICSCFFunction" | "SCSFFunction" | "ASFunction" => {
             check::<crate::ims_nrm::ImsFunctionSingle>(node)

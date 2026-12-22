@@ -371,7 +371,7 @@ corus/
 ├── nf/                     one crate and one binary per network function
 │   │                       (nf/upf/ebpf: the UPF's eBPF programs, outside the workspace)
 │   ├── nrf/  amf/  smf/  upf/  ausf/
-│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/  capif/  hss/
+│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/  capif/  hss/  aanf/
 ├── ims/                    the IMS (ADR 0021), in the same workspace
 │   ├── crates/sip/         corus-sip: SIP (RFC 3261), the IMS headers, Digest AKA
 │   ├── crates/cscf/        corus-cscf: the stateful proxy core every CSCF shares

@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 aes.workspace = true
+base64.workspace = true
 cmac.workspace = true
 ctr.workspace = true
 hmac.workspace = true

@@ -160,6 +160,7 @@ async fn provision(store: &SubscriberStore, s: &Subscriber) {
             amf: "8000".into(),
             sqn: "000000000000".into(),
             eap_aka_prime: false,
+            akma: false,
         },
     )
     .await

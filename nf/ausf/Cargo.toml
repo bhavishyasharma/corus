@@ -37,6 +37,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+corus-aanf = { path = "../aanf" }
 corus-crypto.workspace = true
 corus-nrf = { path = "../nrf" }
 corus-udm = { path = "../udm" }

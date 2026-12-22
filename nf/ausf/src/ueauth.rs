@@ -44,6 +44,8 @@ struct AuthContext {
     /// Set once the UE's answer is checked: the result, and the UDM's
     /// auth-event URI if the UDM recorded it.
     confirmed: Option<(bool, Option<String>)>,
+    /// The routing indicator, if the UDM asked for AKMA keys.
+    akma: Option<String>,
 }
 
 #[derive(Debug)]
@@ -155,6 +157,7 @@ async fn authenticate(
         return Err(incomplete(&supi_or_suci));
     };
     let av = &result["authenticationVector"];
+    let akma = (result["akmaInd"] == json!(true)).then(|| result["routingId"].as_str().unwrap_or("0").to_string());
     let id = Uuid::new_v4();
     let resource = format!("{}{BASE_PATH}/ue-authentications/{id}", api_root(&headers, &uri));
 
@@ -208,6 +211,7 @@ async fn authenticate(
                 method,
                 created: Instant::now(),
                 confirmed: None,
+                akma,
             },
         );
     }
@@ -239,6 +243,7 @@ async fn confirm(
     };
     let success = res_star.is_some_and(|r| bool::from(r.ct_eq(xres_star)));
     let (supi, serving_network_name, kausf) = (ctx.supi.clone(), ctx.serving_network_name.clone(), *kausf);
+    let akma = ctx.akma.clone();
     ctx.confirmed = Some((success, None));
     drop(contexts);
 
@@ -251,6 +256,9 @@ async fn confirm(
 
     let response = if success {
         tracing::info!(%supi, auth_ctx_id = %id, "5G-AKA succeeded");
+        if let Some(rid) = &akma {
+            ausf.register_akma(&supi, &kausf, rid, &serving_network_name).await;
+        }
         json!({
             "authResult": "AUTHENTICATION_SUCCESS",
             "supi": supi,
@@ -332,6 +340,7 @@ async fn eap_session(
             && eap::res(p).is_some_and(|res| bool::from(res.ct_eq(state.xres.as_slice())))
     });
     let (identifier, kausf) = (state.identifier, state.keys.kausf());
+    let akma = ctx.akma.clone();
     ctx.confirmed = Some((success, None));
     drop(contexts);
 
@@ -343,6 +352,9 @@ async fn eap_session(
     }
     if success {
         tracing::info!(%supi, auth_ctx_id = %id, "EAP-AKA' succeeded");
+        if let Some(rid) = &akma {
+            ausf.register_akma(&supi, &kausf, rid, &serving_network_name).await;
+        }
         eap_answer(json!({
             "eapPayload": b64(&Packet::success(identifier).encode()),
             "authResult": "AUTHENTICATION_SUCCESS",

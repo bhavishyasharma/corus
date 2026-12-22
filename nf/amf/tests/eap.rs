@@ -20,6 +20,7 @@ async fn core_with_eap() -> Core {
             amf: "8000".into(),
             sqn: "000000000000".into(),
             eap_aka_prime: true,
+            akma: false,
         },
     )
     .await

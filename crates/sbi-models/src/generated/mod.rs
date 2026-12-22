@@ -253,6 +253,8 @@ mod ts29531_nnssf_nsselection;
 pub use ts29531_nnssf_nsselection::*;
 mod ts29534_npcf_ampolicyauthorization;
 pub use ts29534_npcf_ampolicyauthorization::*;
+mod ts29535_naanf_akma;
+pub use ts29535_naanf_akma::*;
 mod ts29536_nnsacf_sliceeventexposure;
 pub use ts29536_nnsacf_sliceeventexposure::*;
 mod ts29543_npcf_pdtqpolicycontrol;

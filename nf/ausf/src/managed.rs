@@ -3,13 +3,15 @@
 //!
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The NRF: found from `plmnInfoList` (TS 23.003 §28.3.2.3).
-//! - Vendor data `corus-ausf`: a serving SCP, the UDM's address.
+//! - The home network, named in A-KIDs: the first PLMN of `plmnInfoList`.
+//! - Vendor data `corus-ausf`: a serving SCP, the UDM's and AAnF's
+//!   addresses.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, SbiConfig, UdmConfig};
+use crate::config::{AanfConfig, Config, HomeNetwork, SbiConfig, UdmConfig};
 
 /// `vsData` of the `corus-ausf` container.
 #[derive(Debug, Default, Deserialize)]
@@ -18,6 +20,7 @@ pub struct VsData {
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
     pub udm: UdmConfig,
+    pub aanf: AanfConfig,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -37,6 +40,8 @@ impl Function for Ausf {
             },
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             udm: vs.udm,
+            aanf: vs.aanf,
+            home_network: host::plmn(ctx.function).map(|(mcc, mnc)| HomeNetwork { mcc, mnc }),
         })
     }
 

@@ -11,11 +11,13 @@
 //! - [`eap_aka_prime`]: EAP-AKA' (RFC 9048) as 5G uses it (TS 33.501
 //!   §6.1.3.1).
 //!
+//! - [`akma`]: the AKMA key derivations (TS 33.535 Annex A).
 //! - [`nas`]: NAS ciphering and integrity (NEA0/NIA0, 128-NEA2/128-NIA2).
 //!
 //! SNOW 3G and ZUC based algorithms and SUCI de-concealment are still to come.
 
 pub mod aka;
+pub mod akma;
 pub mod eap_aka_prime;
 pub mod kdf;
 pub mod milenage;

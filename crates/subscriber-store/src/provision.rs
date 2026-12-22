@@ -28,6 +28,9 @@ pub struct Credentials {
     pub sqn: String,
     /// Authenticate with EAP-AKA' (TS 33.501 §6.1.3.1) rather than 5G-AKA.
     pub eap_aka_prime: bool,
+    /// The subscriber may use AKMA (TS 33.535): the AUSF derives AKMA keys
+    /// when it authenticates the UE.
+    pub akma: bool,
 }
 
 /// Create or replace a subscriber's authentication subscription. Returns
@@ -48,7 +51,7 @@ pub async fn add(store: &SubscriberStore, c: &Credentials) -> anyhow::Result<boo
             "{name} must be {len} hex digits"
         );
     }
-    let doc = json!({
+    let mut doc = json!({
         "authenticationMethod": if c.eap_aka_prime { "EAP_AKA_PRIME" } else { "5G_AKA" },
         "encPermanentKey": c.k.to_ascii_lowercase(),
         "encOpcKey": c.opc.to_ascii_lowercase(),
@@ -56,6 +59,9 @@ pub async fn add(store: &SubscriberStore, c: &Credentials) -> anyhow::Result<boo
         "algorithmId": "milenage",
         "sequenceNumber": { "sqnScheme": "NON_TIME_BASED", "sqn": c.sqn.to_ascii_lowercase() },
     });
+    if c.akma {
+        doc["akmaAllowed"] = json!(true);
+    }
     // Check against the model before storing.
     serde_json::from_value::<AuthenticationSubscription>(doc.clone())?;
     Ok(store
@@ -525,6 +531,7 @@ mod tests {
             amf: "8000".into(),
             sqn: "000000000000".into(),
             eap_aka_prime: false,
+            akma: false,
         }
     }
 

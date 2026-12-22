@@ -147,6 +147,9 @@ struct NewSubscriber {
     /// Authenticate with EAP-AKA' rather than 5G-AKA.
     #[serde(default)]
     eap_aka_prime: bool,
+    /// The subscriber may use AKMA (TS 33.535).
+    #[serde(default)]
+    akma: bool,
     #[serde(default)]
     slices: Vec<String>,
     #[serde(default)]
@@ -225,6 +228,7 @@ async fn create(
         amf: new.amf,
         sqn: new.sqn,
         eap_aka_prime: new.eap_aka_prime,
+        akma: new.akma,
     };
     // Check everything before writing anything.
     let staging = corus_subscriber_store::SubscriberStore::memory();

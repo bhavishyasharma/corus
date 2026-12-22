@@ -1,9 +1,11 @@
 //! Authentication Server Function (TS 23.501 §6.2.8, TS 29.509).
 //!
 //! Implemented so far: the `Nausf_UEAuthentication` service for 5G-AKA
-//! ([`ueauth`]). The UDM is configured or discovered through the NRF, and
+//! and EAP-AKA' ([`ueauth`]), and AKMA key derivation and registration
+//! with the AAnF ([`akma`]). The UDM is configured or discovered through the NRF, and
 //! the AUSF registers with the NRF when one is configured.
 
+pub mod akma;
 pub mod config;
 pub mod managed;
 pub mod ueauth;

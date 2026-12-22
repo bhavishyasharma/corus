@@ -598,6 +598,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "corus-aanf"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "corus-crypto",
+ "corus-mns",
+ "corus-sbi",
+ "corus-sbi-models",
+ "hex",
+ "http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "corus-amf"
 version = "0.0.0"
 dependencies = [
@@ -656,6 +677,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "corus-aanf",
  "corus-crypto",
  "corus-mns",
  "corus-nrf",
@@ -782,6 +804,7 @@ name = "corus-crypto"
 version = "0.0.0"
 dependencies = [
  "aes",
+ "base64 0.22.1",
  "cmac",
  "ctr",
  "hex",

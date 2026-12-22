@@ -32,7 +32,7 @@ When an NF lands, move it to "Done" with the commit, and update
 | 18 | N3IWF | TS 23.502 §4.12, 24.502 | |
 | 19 | TNGF, TWIF | TS 23.502 §4.12a, 4.12b | |
 | 20 | W-AGF | TS 23.316 | |
-| 21 | AAnF | TS 33.535, 29.535 | |
+| 21 | AAnF | TS 33.535, 29.535 | Started |
 | 22 | EASDF | TS 23.548, 29.556 | |
 | 23 | MB-SMF, MB-UPF | TS 23.247, 29.532 | |
 | 24 | TSCTSF | TS 23.501 §5.27, 29.565 | |
@@ -344,6 +344,12 @@ When an NF lands, move it to "Done" with the commit, and update
 
 - **Role:** AKMA, letting applications reuse the UE's network
   authentication.
+- **Started** (ADR 0023), for the MMTel AS's Ut: `nf/aanf` serves
+  `Naanf_AKMA` (anchor key registration, application keys, context
+  removal). The UDM gives the AKMA indication and routing indicator, and
+  the AUSF derives K_AKMA and the A-KID and registers them. Not yet: GPSI,
+  roaming status, service disabling notifications, the NEF's AKMA API
+  for external AFs.
 
 ### 22. EASDF: Edge Application Server Discovery Function
 

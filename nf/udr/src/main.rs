@@ -107,6 +107,9 @@ struct AddArgs {
     /// Authenticate with EAP-AKA' rather than 5G-AKA.
     #[arg(long)]
     eap_aka_prime: bool,
+    /// The subscriber may use AKMA (TS 33.535).
+    #[arg(long)]
+    akma: bool,
     /// A subscribed S-NSSAI, `sst` or `sst:sd` (repeatable).
     #[arg(long = "slice", default_values_t = ["1".to_string()])]
     slices: Vec<String>,
@@ -179,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
                         amf,
                         sqn,
                         eap_aka_prime,
+                        akma,
                         slices,
                         dnns,
                         ue_ambr,
@@ -200,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
                             amf,
                             sqn,
                             eap_aka_prime,
+                            akma,
                         },
                     )
                     .await?;

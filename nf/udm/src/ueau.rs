@@ -92,6 +92,7 @@ async fn generate_auth_data(
             },
             "supi": supi,
         });
+        let result = with_akma(result, &credentials);
         return serde_json::from_value(result)
             .map(Json)
             .map_err(|e| SbiError::new(Cause::SystemFailure, format!("building the result: {e}")));
@@ -116,9 +117,19 @@ async fn generate_auth_data(
         },
         "supi": supi,
     });
-    serde_json::from_value(result)
+    serde_json::from_value(with_akma(result, &credentials))
         .map(Json)
         .map_err(|e| SbiError::new(Cause::SystemFailure, format!("building the result: {e}")))
+}
+
+/// The AKMA indication and routing indicator, for a subscriber allowed
+/// AKMA (TS 33.535 §6.1 step 2).
+fn with_akma(mut result: serde_json::Value, credentials: &Credentials) -> serde_json::Value {
+    if let Some(rid) = &credentials.akma {
+        result["akmaInd"] = json!(true);
+        result["routingId"] = json!(rid);
+    }
+    result
 }
 
 /// `POST /{supi}/hss-security-information/{hssAuthType}/generate-av`: the
@@ -200,6 +211,9 @@ struct Credentials {
     amf: [u8; 2],
     /// EAP-AKA', not 5G-AKA.
     eap_aka_prime: bool,
+    /// The routing indicator, if the AUSF is to derive AKMA keys
+    /// (TS 33.535 §6.1 step 2).
+    akma: Option<String>,
 }
 
 /// Read the subscription and claim the next `count` SQNs in the UDR. The claim is a
@@ -307,10 +321,18 @@ fn credentials(supi: &str, subscription: &AuthenticationSubscription, usage: Use
         Some(amf) => hex_array(&amf.to_string()).ok_or_else(|| bad_subscription(supi, "invalid AMF"))?,
         None => [0x80, 0x00],
     };
+    // The default routing indicator is 0 (TS 23.003 §2.2B).
+    let akma = (subscription.akma_allowed == Some(true)).then(|| {
+        subscription
+            .routing_id
+            .as_ref()
+            .map_or_else(|| "0".to_string(), |r| r.to_string())
+    });
     Ok(Credentials {
         milenage: Milenage::new(&k, &opc),
         amf,
         eap_aka_prime,
+        akma,
     })
 }
 

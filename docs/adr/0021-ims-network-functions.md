@@ -253,6 +253,10 @@ step 5 is under way.
 
    Rule conditions the AS does not support never match, so an unknown
    condition cannot bar or divert a call.
+
+   Ut authenticates the UE with AKMA (ADR 0023). First AKMA itself (done
+   2026-12-22): the AAnF NF, the UDM's AKMA indication, and the AUSF
+   deriving K_AKMA and registering it.
 6. **Later:**
    - BGCF and IBCF for SIP trunks;
    - `ims/crates/media` and the IMS-AGW;

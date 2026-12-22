@@ -574,6 +574,7 @@ impl Core {
                 amf: "8000".into(),
                 sqn: sqn.into(),
                 eap_aka_prime: false,
+                akma: false,
             },
         )
         .await

@@ -12,6 +12,9 @@ pub struct Config {
     /// The NRF to register with and discover the UDM through.
     pub nrf: Option<NrfConfig>,
     pub udm: UdmConfig,
+    pub aanf: AanfConfig,
+    /// The home network, named in A-KIDs; if unset, the serving network's.
+    pub home_network: Option<HomeNetwork>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -35,6 +38,21 @@ pub struct UdmConfig {
     /// A fixed UDM apiRoot, such as `http://127.0.0.1:7779`. If unset, the
     /// UDM is discovered through the NRF.
     pub api_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AanfConfig {
+    /// A fixed AAnF apiRoot. If unset, the AAnF is discovered through the
+    /// NRF.
+    pub api_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct HomeNetwork {
+    pub mcc: String,
+    pub mnc: String,
 }
 
 impl Config {

@@ -24,6 +24,7 @@ const OPC: &str = "cd63cb71954a9f4e48a5994e37a02baf";
 
 struct Core {
     ausf: String,
+    aanf: String,
     client: SbiClient,
     store: SubscriberStore,
     _stops: Vec<oneshot::Sender<()>>,
@@ -92,6 +93,13 @@ impl Core {
         let (udm_listener, _) = listener().await;
         tokio::spawn(corus_udm::serve(udm_listener, udm_config, stopper(&mut stops)));
 
+        let (aanf_listener, aanf_root) = listener().await;
+        let aanf_config = corus_aanf::Config {
+            nrf: Some(nrf.clone()),
+            ..Default::default()
+        };
+        tokio::spawn(corus_aanf::serve(aanf_listener, aanf_config, stopper(&mut stops)));
+
         let ausf_config = corus_ausf::Config {
             nrf: Some(nrf),
             ..Default::default()
@@ -105,6 +113,7 @@ impl Core {
             ("UDR", "UDM", "nudr-dr"),
             ("UDM", "AUSF", "nudm-ueau"),
             ("AUSF", "AMF", "nausf-auth"),
+            ("AANF", "AUSF", "naanf-akma"),
         ] {
             let mut found = false;
             for _ in 0..50 {
@@ -124,6 +133,7 @@ impl Core {
 
         Core {
             ausf: format!("{ausf_root}/nausf-auth/v1"),
+            aanf: format!("{aanf_root}/naanf-akma/v1"),
             client,
             store,
             _stops: stops,
@@ -131,6 +141,10 @@ impl Core {
     }
 
     async fn provision(&self) {
+        self.provision_with(false).await;
+    }
+
+    async fn provision_with(&self, akma: bool) {
         let credentials = Credentials {
             supi: SUPI.into(),
             k: K.into(),
@@ -138,6 +152,7 @@ impl Core {
             amf: "8000".into(),
             sqn: "000000000000".into(),
             eap_aka_prime: false,
+            akma,
         };
         provision::add(&self.store, &credentials).await.unwrap();
     }
@@ -177,6 +192,16 @@ fn ue(rand: &str, autn: &str) -> (String, String) {
     let res_star = kdf::res_star(&out.ck, &out.ik, SN, &rand, &out.res);
     let kausf = kdf::kausf(&out.ck, &out.ik, SN, &sqn_xor_ak);
     (hex::encode(res_star), hex::encode(kdf::kseaf(&kausf, SN)))
+}
+
+/// The UE's K_AUSF.
+fn ue_kausf(rand: &str, autn: &str) -> [u8; 32] {
+    let m = Milenage::new(&h(K), &h(OPC));
+    let rand: [u8; 16] = h(rand);
+    let autn: [u8; 16] = h(autn);
+    let out = m.f2345(&rand);
+    let sqn_xor_ak: [u8; 6] = autn[0..6].try_into().unwrap();
+    kdf::kausf(&out.ck, &out.ik, SN, &sqn_xor_ak)
 }
 
 fn problem(err: ClientError) -> corus_sbi::SbiError {
@@ -250,4 +275,103 @@ async fn unknown_subscriber_error_comes_from_the_udm() {
     let err = problem(core.authenticate(SUCI).await.unwrap_err());
     assert_eq!(err.status, StatusCode::NOT_FOUND);
     assert_eq!(err.cause(), Some("USER_NOT_FOUND"));
+}
+
+/// AKMA (TS 33.535 §6.1, §6.2.1): after 5G-AKA the AUSF registers K_AKMA
+/// and the A-KID with the AAnF; an AF given the UE's A-KID gets the K_AF
+/// the UE derives itself.
+#[tokio::test]
+async fn akma_keys() {
+    use corus_crypto::akma;
+    let core = Core::start().await;
+    core.provision_with(true).await;
+    let ctx = core.authenticate(SUCI).await.unwrap().body.unwrap();
+    let data = &ctx["5gAuthData"];
+    let (rand, autn) = (data["rand"].as_str().unwrap(), data["autn"].as_str().unwrap());
+    let (res_star, _) = ue(rand, autn);
+    let href = ctx["_links"]["5g-aka"]["href"].as_str().unwrap();
+    let confirmed = core.confirm(href, &res_star).await.unwrap();
+    assert_eq!(confirmed["authResult"], "AUTHENTICATION_SUCCESS");
+
+    // The UE's side.
+    let kausf = ue_kausf(rand, autn);
+    let digits = SUPI.strip_prefix("imsi-").unwrap();
+    let a_kid = akma::a_kid("0", &akma::a_tid(&kausf, digits), "001", "01");
+    let af_id = akma::af_id("xcap.ims.example.org", &akma::UA_HTTP_DIGEST);
+    let kaf = akma::kaf(&akma::kakma(&kausf, digits), &af_id);
+
+    // The AF's side.
+    let request = json!({ "afId": String::from_utf8(af_id).unwrap(), "aKId": a_kid });
+    let url = format!("{}/retrieve-applicationkey", core.aanf);
+    let got = core
+        .client
+        .post::<_, Value>(&url, &request)
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(got["kaf"], hex::encode(kaf), "the AF and the UE share K_AF");
+    assert_eq!(got["supi"], SUPI);
+    assert!(got["expiry"].is_string());
+
+    // Anonymously: no SUPI.
+    let anonymous = json!({ "afId": request["afId"], "aKId": a_kid, "anonInd": true });
+    let got = core
+        .client
+        .post::<_, Value>(&url, &anonymous)
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert!(got.get("supi").is_none());
+
+    // An unknown A-KID.
+    let unknown = json!({ "afId": request["afId"], "aKId": "0.AAAA@akma.mnc001.mcc001.3gppnetwork.org" });
+    let err = problem(core.client.post::<_, Value>(&url, &unknown).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    assert_eq!(err.problem.cause.as_deref(), Some("K_AKMA_NOT_PRESENT"));
+
+    // The context removed, the A-KID is unknown.
+    let remove = format!("{}/remove-context", core.aanf);
+    let removed = core
+        .client
+        .post::<_, Value>(&remove, &json!({ "supi": SUPI }))
+        .await
+        .unwrap();
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    let err = problem(core.client.post::<_, Value>(&url, &request).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    let err = problem(
+        core.client
+            .post::<_, Value>(&remove, &json!({ "supi": SUPI }))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.problem.cause.as_deref(), Some("AKMA_CONTEXT_NOT_FOUND"));
+}
+
+/// A subscriber without AKMA gets no AKMA context.
+#[tokio::test]
+async fn no_akma_without_the_subscription() {
+    use corus_crypto::akma;
+    let core = Core::start().await;
+    core.provision().await;
+    let ctx = core.authenticate(SUCI).await.unwrap().body.unwrap();
+    let data = &ctx["5gAuthData"];
+    let (rand, autn) = (data["rand"].as_str().unwrap(), data["autn"].as_str().unwrap());
+    let (res_star, _) = ue(rand, autn);
+    core.confirm(ctx["_links"]["5g-aka"]["href"].as_str().unwrap(), &res_star)
+        .await
+        .unwrap();
+    let kausf = ue_kausf(rand, autn);
+    let a_kid = akma::a_kid("0", &akma::a_tid(&kausf, "001010000000001"), "001", "01");
+    let af_id = String::from_utf8(akma::af_id("xcap.ims.example.org", &akma::UA_HTTP_DIGEST)).unwrap();
+    let url = format!("{}/retrieve-applicationkey", core.aanf);
+    let err = problem(
+        core.client
+            .post::<_, Value>(&url, &json!({ "afId": af_id, "aKId": a_kid }))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
 }
