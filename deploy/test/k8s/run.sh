@@ -299,7 +299,10 @@ NAD
   # The test's node is one small machine (a CI runner's 4 CPUs) for every
   # VNF, whose CPU requests together exceed it: the VNFM requests less
   # than the VNFDs do, leaving the limits as they are.
-  values+=(--set resources.requests.cpu=20m --set store.resources.requests.cpu=20m)
+  values+=(--set resources.requests.cpu=20m)
+  # Only the UDR and the UDSF have a store: a store value would give any
+  # other NF's chart one.
+  case $nf in udr|udsf) values+=(--set store.resources.requests.cpu=20m) ;; esac
   "$HELM" install "$nf" "$WORK/$nf"/Artifacts/Charts/*.tgz -n "vnf-$nf" --create-namespace ${values[@]+"${values[@]}"} >/dev/null
 done
 svc_ip() { k -n "vnf-$1" get svc "corus-$1-$2" -o jsonpath='{.spec.clusterIP}'; }
