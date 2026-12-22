@@ -193,7 +193,7 @@ async fn a_ue_manages_its_settings() {
     assert_eq!(etag(&r), "\"0\"");
     let r = ut.send(Method::GET, &doc, Some(&keys), None, &[]).await;
     assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(r.headers()["content-type"], "application/vnd.etsi.simservs+xml");
+    assert_eq!(r.headers()["content-type"], "application/simservs+xml");
     assert!(r.text().await.unwrap().contains("presentation-restricted"));
 
     // An element added, then read.

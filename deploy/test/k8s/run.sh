@@ -11,7 +11,8 @@
 #     Services have their addresses;
 #   - the operator's CAs: one for the SBA, which issues each NF's SBI
 #     certificate with its NF Instance ID (TS 33.310 §6.1.3c), and one for
-#     OAM, which issues the VNFs' OAM certificates and the EM's;
+#     OAM, which issues the VNFs' OAM certificates and the EM's, and one the
+#     UEs trust, which issues the MMTel AS's Ut certificate;
 #   - the cluster (for the UPF): Multus, the sysctl the UPF needs allowed,
 #     and two bridge networks standing for N3 and N6, with
 #     NetworkAttachmentDefinitions the VNFM names in the UPF's chart values;
@@ -99,7 +100,8 @@ issue() { # <ca> <dir> <common name> <subjectAltName> [NF types, comma-separated
     -extfile "$2/ext" -out "$2/tls.crt" 2>/dev/null
   cp "$PKI/$1-ca.pem" "$2/ca.crt"
 }
-new_ca sba; new_ca oam
+# The third, for Ut, is the CA the UEs trust.
+new_ca sba; new_ca oam; new_ca ut
 # The EM's certificate, and that of an operator's tool reading NFs' SBIs.
 # The tool reads the UDSF's records as an AMF does, and so is a consumer
 # of the AMF type with an NF Instance ID of its own (not registered): the
@@ -109,6 +111,7 @@ new_ca sba; new_ca oam
 issue oam "$PKI/em" "corus test EM" "DNS:em.test"
 OPS_ID=$(uuidgen | tr 'A-Z' 'a-z')
 issue sba "$PKI/ops" "corus test operator" "DNS:ops.test,URI:urn:uuid:$OPS_ID" AMF,UDM,NWDAF
+ut_curl() { curl --http2 --cacert "$PKI/ut-ca.pem" "$@"; }
 em_curl() { curl --cert "$PKI/em/tls.crt" --key "$PKI/em/tls.key" --cacert "$PKI/em/ca.crt" "$@"; }
 # A LibreSSL curl (macOS's) refuses the URN an SBI certificate's
 # subjectAltName has (TS 33.310 §6.1.3c.3) as "invalid name syntax": it
@@ -139,6 +142,7 @@ PCSCF_GM=10.210.6.30
 # settings), for this run.
 UD_PASSWORD=$(openssl rand -hex 16)
 IMS_DOMAIN=ims.mnc001.mcc001.3gppnetwork.org
+UT_FQDN=xcap.$IMS_DOMAIN
 NFS=""
 for nf in $ORDER; do ls "$PKGS"/corus-"$nf"-*.csar >/dev/null 2>&1 && NFS="$NFS $nf"; done
 [ -n "$NFS" ] || fail "no packages in $PKGS"
@@ -330,6 +334,12 @@ for nf in $NFS; do
   secret "$nf" oam "$PKI/$nf-oam"
   echo "$nf: $( [ "$nf" != upf ] && echo "SBI certificate for NF Instance ID $(cat "$WORK/$nf.id"), " )OAM certificate"
 done
+if has mmtel-as; then
+  # The MMTel AS's Ut certificate, by the FQDN UEs use and its ut Service.
+  issue ut "$PKI/mmtel-as-ut" corus-mmtel-as-ut "DNS:$UT_FQDN,IP:$(svc_ip mmtel-as ut),DNS:$(svc_dns mmtel-as ut)"
+  secret mmtel-as ut "$PKI/mmtel-as-ut"
+  echo "mmtel-as: Ut certificate for $UT_FQDN"
+fi
 for nf in $NFS; do
   k -n "vnf-$nf" rollout status "deploy/corus-$nf" --timeout 5m >/dev/null || fail "corus-$nf did not start"
   k -n "vnf-$nf" rollout status "statefulset/corus-$nf-store" --timeout 5m >/dev/null || fail "corus-$nf-store did not start"
@@ -793,6 +803,14 @@ POD
       sessions() { k -n vnf-mmtel-as logs deploy/corus-mmtel-as 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -c "serving a session"; }
       [ "$(sessions)" -ge 2 ] || ims_fail "the MMTel AS served $(sessions) sides of the call, not 2"
       echo "the S-CSCF's iFCs routed both sides of the call through the MMTel AS"
+      # Ut, over HTTPS with the AS's certificate: a request without
+      # credentials is challenged for AKMA digest (TS 33.535 Annex B.1.2).
+      forward vnf-mmtel-as svc/corus-mmtel-as-ut 18098 8443 "$UT_FQDN" ut
+      ut_doc="https://$UT_FQDN:18098/simservs.ngn.etsi.org/users/sip:001010000000001@$IMS_DOMAIN/simservs.xml"
+      challenge=$(ut_curl -s -o /dev/null -D - --resolve "$UT_FQDN:18098:127.0.0.1" "$ut_doc" | tr -d '\r')
+      echo "$challenge" | grep -qE "^HTTP/[0-9.]+ 401" || fail "Ut did not challenge: $(echo "$challenge" | head -1)"
+      echo "$challenge" | grep -qi "realm=\"3GPP-bootstrapping-akma@$UT_FQDN\"" || fail "Ut's challenge is not for AKMA digest"
+      echo "Ut, over HTTPS as $UT_FQDN, challenges for AKMA digest"
     fi
   fi
   if has aanf; then

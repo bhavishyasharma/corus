@@ -134,6 +134,27 @@ fn an_sbi_client_has_the_sbi_certificate() {
     assert!(values.contains("secretName: corus-icscf-sbi-certificate"), "{values}");
 }
 
+/// The MMTel AS's Ut has a certificate of its own, from the CA the UEs
+/// trust: a Certificate node and a Secret named after the interface.
+#[test]
+fn an_interface_has_its_own_certificate() {
+    let dir = scratch("mmtel-as");
+    let (csar, _) = build_nf("mmtel-as", &dir.0, DEFAULT_REGISTRY, false);
+    let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
+    let vnfd = String::from_utf8(files["Definitions/corus_mmtel-as.yaml"].clone()).unwrap();
+    assert!(
+        vnfd.contains("        - installable_certificate: ut_certificate\n"),
+        "{vnfd}"
+    );
+    assert!(vnfd.contains("    ut_certificate:\n"), "{vnfd}");
+    let chart = csar::read_chart(&files["Artifacts/Charts/corus-mmtel-as-0.1.0.tgz"]).unwrap();
+    let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
+    assert!(
+        values.contains("  ut:\n    secretName: corus-mmtel-as-ut-certificate\n"),
+        "{values}"
+    );
+}
+
 #[test]
 fn the_amf_package_is_valid() {
     let dir = scratch("external");

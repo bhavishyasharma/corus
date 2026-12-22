@@ -52,8 +52,8 @@ use crate::xcap::{self, XcapError};
 pub const AUID: &str = "simservs.ngn.etsi.org";
 /// The document's name.
 pub const DOCUMENT: &str = "simservs.xml";
-/// The document's media type.
-pub const DOCUMENT_TYPE: &str = "application/vnd.etsi.simservs+xml";
+/// The document's media type (ETSI TS 183 023 §6.2).
+pub const DOCUMENT_TYPE: &str = "application/simservs+xml";
 /// An element's media type (RFC 4825 §15.2.1).
 pub const ELEMENT_TYPE: &str = "application/xcap-el+xml";
 /// The realm of AKMA digest (TS 33.535 Annex B.1.2), before `@` and
@@ -376,10 +376,16 @@ where
         }
     };
     tracing::info!(addr = ?listener.local_addr().ok(), fqdn = mmtel.config.ut.fqdn, "Ut serving");
+    // A renewed certificate takes effect without a restart.
+    let reload = tls.as_ref().map(corus_sbi::tls::Tls::watch);
     let router = Router::new().fallback(handle).with_state(mmtel);
-    corus_sbi::server::serve_with(listener, router, tls, shutdown)
+    let served = corus_sbi::server::serve_with(listener, router, tls, shutdown)
         .await
-        .context("serving Ut")
+        .context("serving Ut");
+    if let Some(reload) = reload {
+        reload.abort();
+    }
+    served
 }
 
 async fn handle(

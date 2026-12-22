@@ -272,7 +272,8 @@ step 5 is under way.
    route the registrations and both sides of the call through the AS, and
    the AUSF registers AKMA keys with the AAnF, with access tokens.
    - T-ADS (TS 23.292) waits for a CS domain, which corus does not have.
-   - The VNFD has no certificate for Ut yet, so Ut runs in cleartext there.
+   - Ut has a certificate of its own in the VNFD, from a CA the UEs trust,
+     so it serves HTTPS there.
 6. **Later:**
    - BGCF and IBCF for SIP trunks;
    - `ims/crates/media` and the IMS-AGW;

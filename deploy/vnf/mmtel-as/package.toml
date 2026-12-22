@@ -28,3 +28,4 @@ name = "ut"
 protocol = "tcp"
 port = 8443
 description = "Ut (TS 24.623): XCAP for the users' settings, HTTP digest with AKMA (TS 33.535)"
+certificate = "The AS's certificate on Ut, for HTTPS with UEs, which authenticate with AKMA rather than certificates (TS 33.535 Annex B.1.2); its issuer is a CA the UEs trust"

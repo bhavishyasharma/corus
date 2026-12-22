@@ -49,9 +49,7 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   - the SMF's and the UPF's N4: 8805/UDP;
   - the CSCFs' SIP (Mw) and the MMTel AS's (ISC): 5060, over UDP and
     TCP, one Service port each (`sip`, `sip-tcp`);
-  - the MMTel AS's Ut: 8443. It is cleartext for now: the VNFD has no
-    certificate for it yet, and the AS serves HTTPS only when its vendor
-    data names one;
+  - the MMTel AS's Ut: 8443 (HTTPS, with the `ut` certificate);
   - the UDR's Ud for the HSSs: 389 (LDAP).
 - **The UPF's N3 and N6** are its pod's interfaces `n3` and `n6` on
   secondary networks:
@@ -116,7 +114,14 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     anchors are the EM's CA: only an EM with a certificate from it may
     manage the VNF. The subjectAltName has the mns Service's IP address
     and FQDN.
-  - The workers wait for both Secrets. Renewed in place, a certificate
+  - `ut` (VNFCI_CERT), the MMTel AS's only: its certificate on Ut, for
+    HTTPS with UEs, which authenticate with AKMA digest rather than
+    certificates (TS 33.535 Annex B.1.2). Its issuer is a CA the UEs
+    trust. The subjectAltName has the FQDN UEs use (the AS's vendor data
+    `ut.fqdn`) and the ut Service's IP address and FQDN. A package
+    declares such a certificate on its interface (`certificate` in
+    `package.toml`).
+  - The workers wait for every certificate's Secret. Renewed in place, a certificate
     takes effect within a minute or so, without a restart.
 - **Configuration:**
   - The VNF needs no configuration from NFV-MANO.
@@ -225,7 +230,9 @@ The test passes when all of these hold:
   the NRF publishes in its PcscfInfo), and one calls the other: the
   P-CSCF has the call's media authorised by the PCF over N5, and the HSS
   reaches the UDR over Ud with the password both VNFs were given; with
-  the MMTel AS, the S-CSCF's iFCs route both sides of the call through it;
+  the MMTel AS, the S-CSCF's iFCs route both sides of the call through it,
+  and its Ut, over HTTPS with a certificate from a third CA (the UEs'),
+  challenges for AKMA digest;
 - with the AAnF, the UEs are AKMA subscribers: the AUSF registers their
   AKMA anchor keys with the AAnF, with an access token from the NRF that
   allows the AUSF that operation only;

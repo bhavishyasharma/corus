@@ -57,6 +57,18 @@ pub struct TlsFiles {
     /// provisioning MnS and its notifications (ADR 0006 §7; IFA026
     /// §5.2.4.1). Without it the MnS is cleartext.
     pub mns: Option<corus_sbi::tls::TlsConfig>,
+    /// The MMTel AS's certificate on Ut, for HTTPS with UEs, which
+    /// authenticate with AKMA rather than certificates (TS 33.535 Annex
+    /// B.1.2). Without it Ut is cleartext.
+    pub ut: Option<corus_sbi::tls::TlsConfig>,
+}
+
+impl TlsFiles {
+    /// The certificates of interfaces other than the SBI and the MnS, by
+    /// interface name.
+    pub fn interfaces(&self) -> std::collections::BTreeMap<String, corus_sbi::tls::TlsConfig> {
+        self.ut.iter().map(|c| ("ut".to_string(), c.clone())).collect()
+    }
 }
 
 impl Bootstrap {
@@ -71,6 +83,7 @@ impl Bootstrap {
             deployment: self.deployment.clone(),
             listen: self.listen.clone(),
             nf_instance_id: None,
+            tls: self.tls.interfaces(),
         }
     }
 }
@@ -120,6 +133,9 @@ pub struct Settings {
     /// operator assigns the identity and the certificate proves it. Without
     /// one, the first worker to start the NF assigns it.
     pub nf_instance_id: Option<Uuid>,
+    /// The certificates of interfaces other than the SBI and the MnS
+    /// ([`TlsFiles::interfaces`]).
+    pub tls: std::collections::BTreeMap<String, corus_sbi::tls::TlsConfig>,
 }
 
 /// What an NF's runtime configuration is derived from.
@@ -138,6 +154,9 @@ pub struct Context<'a> {
     pub deployment: &'a toml::Table,
     /// How the NF listens on its managed addresses.
     pub listen: &'a Listen,
+    /// The certificates of interfaces other than the SBI and the MnS, by
+    /// interface name, from the bootstrap.
+    pub tls: &'a std::collections::BTreeMap<String, corus_sbi::tls::TlsConfig>,
 }
 
 impl Context<'_> {
@@ -431,6 +450,7 @@ impl<F: Function> Host<F> {
             nrf_api_root,
             deployment: &self.settings.deployment,
             listen: &self.settings.listen,
+            tls: &self.settings.tls,
         })
     }
 
@@ -933,6 +953,7 @@ mod tests {
                 nrf_api_root: Some("https://nrf.example.org".into()),
                 deployment: &toml::Table::new(),
                 listen: &listen,
+                tls: &Default::default(),
             };
             super::nrf_config(&ctx, "10.0.0.7".parse().unwrap(), None)
         };

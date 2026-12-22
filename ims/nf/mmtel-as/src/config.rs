@@ -127,7 +127,7 @@ pub struct SbiConfig {
 impl Default for SbiConfig {
     fn default() -> Self {
         SbiConfig {
-            bind: SocketAddr::from(([127, 0, 0, 1], 7796)),
+            bind: SocketAddr::from(([127, 0, 0, 1], 7794)),
         }
     }
 }

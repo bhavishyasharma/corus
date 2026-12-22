@@ -49,6 +49,10 @@ impl Function for MmtelAs {
         if let Some(bind) = ut.bind {
             ut.bind = Some(ctx.listen("ut", "vsData corus-mmtel-as ut.bind", bind)?);
         }
+        // The VNF's certificate for Ut, if its vendor data names none.
+        if ut.tls.is_none() {
+            ut.tls = ctx.tls.get("ut").cloned();
+        }
         Ok(Config {
             name,
             sip,
@@ -81,7 +85,7 @@ mod tests {
                 "attributes": { "managedNFProfile": { "plmnList": [{ "mcc": "001", "mnc": "01" }] } },
                 "ManagedNFService": [{ "id": "sbi", "attributes": {
                     "nFServiceType": "OTHERS",
-                    "sAP": { "host": "127.0.0.1", "port": 7796 },
+                    "sAP": { "host": "127.0.0.1", "port": 7794 },
                     "administrativeState": "UNLOCKED",
                 }}],
                 "VsDataContainer": [{ "id": "corus", "attributes": {
@@ -96,7 +100,7 @@ mod tests {
         });
         let config = corus_mns::host::derive_seed(MmtelAs, &me, &toml::Table::new()).unwrap();
         assert_eq!(config.sip.bind.port(), 7060);
-        assert_eq!(config.sbi.bind.port(), 7796);
+        assert_eq!(config.sbi.bind.port(), 7794);
         assert!(config.nrf.is_some(), "the NRF from the PLMN");
         assert_eq!(config.hss.service_indication, crate::services::SERVICE_INDICATION);
     }
@@ -109,5 +113,29 @@ mod tests {
         assert_eq!(config.sip.bind.port(), 7060);
         assert_eq!(config.ut.bind.map(|b| b.port()), Some(7798));
         assert_eq!(config.services.home_country_code.as_deref(), Some("1"));
+        assert!(config.ut.tls.is_none(), "cleartext without a certificate");
+    }
+
+    /// In a VNF, Ut's certificate is the bootstrap's (`[tls.ut]`).
+    #[test]
+    fn ut_takes_the_vnfs_certificate() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../../lab/nrm/mmtel-as.json")).unwrap();
+        let bootstrap = corus_mns::host::Bootstrap::from_toml(
+            r#"
+            [mns]
+            bind = "127.0.0.1:0"
+            [mns.store]
+            kind = "postgres"
+            url = "postgres://corus@127.0.0.1/corus"
+            [tls.ut]
+            certificate = "/etc/corus-tls/ut/tls.crt"
+            private-key = "/etc/corus-tls/ut/tls.key"
+            trust-anchors = "/etc/corus-tls/ut/ca.crt"
+            "#,
+        )
+        .unwrap();
+        let config = corus_mns::host::derive_seed_with(MmtelAs, &me, bootstrap.settings()).unwrap();
+        let tls = config.ut.tls.expect("Ut's certificate");
+        assert_eq!(tls.certificate, std::path::Path::new("/etc/corus-tls/ut/tls.crt"));
     }
 }
