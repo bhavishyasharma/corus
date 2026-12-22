@@ -107,6 +107,10 @@ the EPS-UDR collocated (TS 23.632 §4.1).
   - repository data;
   - and the HSS's run-time state: the S-CSCF assignment, IMS registration
     state, restoration info, and IMS AS registrations.
+
+  Repository data and subscriptions to changes are keyed: a subscriber
+  has many, each a document below `cn=<resource>` (`key=<key>`). The HSS
+  writes them: repository data is the IMS ASs' own data, as Sh's was.
 - **No duplicates.** The IMSI and MSISDN in the Ud view are read from
   the same rows as the TS 29.505 documents. They are read-only over Ud.
 - **No keys over Ud.** The keys stay in the 5G authentication

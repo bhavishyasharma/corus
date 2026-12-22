@@ -3,8 +3,9 @@
 //!
 //! Served so far: the profile and its iFCs, identities (IRS, private
 //! identities, MSISDNs), the S-CSCF name, the registration status, and
-//! S-CSCF selection assistance. Not yet: repository data, PSI and DSAI
-//! state, access data from the UDM, and subscriptions to changes.
+//! S-CSCF selection assistance. Repository data and subscriptions are in
+//! [`crate::repodata`] and [`crate::changes`]. Not yet: PSI and DSAI
+//! state, and access data from the UDM.
 //!
 //! An `imsUeId` that is an IMPI stands for its subscriber's default IMPU
 //! where the data is per IRS.
@@ -49,7 +50,7 @@ pub fn router(hss: Arc<Hss>) -> Router {
         .with_state(hss)
 }
 
-async fn subscriber(hss: &Hss, ims_ue_id: &str) -> Result<(Identity, Subscriber), SbiError> {
+pub(crate) async fn subscriber(hss: &Hss, ims_ue_id: &str) -> Result<(Identity, Subscriber), SbiError> {
     let identity = Identity::from_ims_ue_id(ims_ue_id);
     let subscriber = hss
         .repository

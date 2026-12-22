@@ -225,6 +225,13 @@ step 5 is under way.
    - diversion by an AS (`ORIGINATING_CDIV`), default handling of an AS
      that does not answer, and unregistered users' requests;
    - third-party registration.
+
+   Then the HSS's side of N71 (done 2026-12-22): `Nhss_imsSDM`
+   repository data, shared by an implicit registration set, with Sh's
+   sequence numbers, and subscriptions to changes of it and of the
+   registration status. `Nhss_imsEE` carries only data channel events
+   (for the DCSF, N72), so an AS learns of registrations from
+   third-party registration and from those subscriptions.
 6. **Later:**
    - BGCF and IBCF for SIP trunks;
    - `ims/crates/media` and the IMS-AGW;

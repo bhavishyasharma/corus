@@ -241,7 +241,7 @@ impl Session {
                         for supi in supis {
                             entries.extend(self.end_user(&supi).await?);
                             if deep {
-                                entries.extend(self.documents(&supi).await?);
+                                entries.extend(self.documents(&supi, true).await?);
                             }
                         }
                     }
@@ -254,21 +254,25 @@ impl Session {
                 if scope != SearchRequestScope::SingleLevel {
                     entries.push(user);
                 }
-                if scope != SearchRequestScope::BaseObject {
-                    entries.extend(self.documents(supi).await?);
+                match scope {
+                    SearchRequestScope::BaseObject => {}
+                    SearchRequestScope::SingleLevel => entries.extend(self.documents(supi, false).await?),
+                    _ => entries.extend(self.documents(supi, true).await?),
                 }
             }
             Dn::Document { supi, resource, key } => {
-                let doc = self
-                    .documents(supi)
-                    .await?
-                    .into_iter()
-                    .find(|e| key.is_empty() && e.dn == Dn::document(supi, resource, key));
-                let Some(doc) = doc else {
+                let all = self.documents(supi, true).await?;
+                let dn = Dn::document(supi, resource, key);
+                let Some(doc) = all.iter().find(|e| e.dn == dn).cloned() else {
                     return fail(ResultCode::NoSuchObject, "no such document");
                 };
                 if scope != SearchRequestScope::SingleLevel {
                     entries.push(doc);
+                }
+                // Under a keyed resource: its documents.
+                if scope != SearchRequestScope::BaseObject && key.is_empty() {
+                    let suffix = format!(",{dn}");
+                    entries.extend(all.into_iter().filter(|e| e.dn.ends_with(&suffix)));
                 }
             }
         }
@@ -372,25 +376,54 @@ impl Session {
         }))
     }
 
-    /// A subscriber's documents, in the order of [`schema::DOCUMENTS`].
-    async fn documents(&self, supi: &str) -> Result<Vec<Entry>, Failure> {
+    /// A subscriber's documents, in the order of [`schema::DOCUMENTS`]. A
+    /// keyed resource is an entry without data, there for an IMS
+    /// subscription; with `deep`, its documents follow it.
+    async fn documents(&self, supi: &str, deep: bool) -> Result<Vec<Entry>, Failure> {
+        let all = self.store.all(supi).await.map_err(db)?;
+        let ims = all
+            .iter()
+            .any(|(k, _)| k.resource == resource::IMS_PROFILE_DATA && k.key.is_empty());
         let mut out = Vec::new();
         for kind in schema::DOCUMENTS {
-            let Some(doc) = self.store.get(&Key::new(supi, kind.resource)).await.map_err(db)? else {
-                continue;
-            };
-            out.push(Entry {
-                dn: Dn::document(supi, kind.resource, ""),
-                attributes: vec![
+            let entry = |key: &str, doc: Option<&Value>| {
+                let mut attributes = vec![
                     ("objectClass", strs(&["top", schema::DOCUMENT])),
                     (schema::CN, strs(&[kind.resource])),
                     (schema::DOCUMENT_TYPE, strs(&[kind.data_type])),
-                    (
-                        schema::DOCUMENT_DATA,
-                        vec![serde_json::to_vec(&doc).unwrap_or_default()],
-                    ),
-                ],
-            });
+                ];
+                if !key.is_empty() {
+                    attributes.push((schema::KEY, strs(&[key])));
+                }
+                if let Some(doc) = doc {
+                    attributes.push((schema::DOCUMENT_DATA, vec![serde_json::to_vec(doc).unwrap_or_default()]));
+                }
+                Entry {
+                    dn: Dn::document(supi, kind.resource, key),
+                    attributes,
+                }
+            };
+            if !kind.keyed {
+                if let Some((_, doc)) = all
+                    .iter()
+                    .find(|(k, _)| k.resource == kind.resource && k.key.is_empty())
+                {
+                    out.push(entry("", Some(doc)));
+                }
+                continue;
+            }
+            if !ims {
+                continue;
+            }
+            out.push(entry("", None));
+            if deep {
+                for (k, doc) in all
+                    .iter()
+                    .filter(|(k, _)| k.resource == kind.resource && !k.key.is_empty())
+                {
+                    out.push(entry(&k.key, Some(doc)));
+                }
+            }
         }
         Ok(out)
     }
@@ -415,15 +448,20 @@ impl Session {
                 "provisioned data is read-only over Ud",
             );
         }
-        if !key.is_empty() {
-            return fail(ResultCode::NamingViolation, format!("{resource} is not keyed"));
+        if kind.keyed == key.is_empty() {
+            let why = if kind.keyed {
+                format!("{resource} is keyed: its documents are below it")
+            } else {
+                format!("{resource} is not keyed")
+            };
+            return fail(ResultCode::NamingViolation, why);
         }
         // Run-time documents belong to an IMS subscription.
         let profile = Key::new(supi.as_str(), resource::IMS_PROFILE_DATA);
         if self.store.get(&profile).await.map_err(db)?.is_none() {
             return fail(ResultCode::NoSuchObject, "no such IMS subscriber");
         }
-        Ok((Key::new(supi, kind.resource), kind))
+        Ok((Key::new(supi, kind.resource).with_key(key), kind))
     }
 
     async fn add(&self, a: &AddRequest) -> Result<Write, Failure> {
@@ -457,7 +495,7 @@ impl Session {
                 "only documents are written over Ud",
             );
         };
-        let kind = schema::document_kind(&resource).filter(|k| k.writable && key.is_empty());
+        let kind = schema::document_kind(&resource).filter(|k| k.writable && k.keyed != key.is_empty());
         let Some(kind) = kind else {
             return fail(
                 ResultCode::InsufficientAccessRights,
@@ -472,7 +510,7 @@ impl Session {
         if !replaces_data {
             return fail(ResultCode::UnwillingToPerform, "replace udcDocumentData, alone");
         }
-        let key = Key::new(supi, kind.resource);
+        let key = Key::new(supi, kind.resource).with_key(key);
         let data = one_value(&change.modification.vals)?;
         Ok(Write::Replace(key.clone(), document(&key, &data)?))
     }
@@ -483,7 +521,8 @@ impl Session {
             && txn.is_none()
         {
             // Modify skipped the subscriber check; make it here.
-            self.writable(&Dn::document(&key.ue_id, &key.resource, "")).await?;
+            self.writable(&Dn::document(&key.ue_id, &key.resource, &key.key))
+                .await?;
         }
         match txn {
             Some(id) => match self.txns.get_mut(&id) {
@@ -540,7 +579,7 @@ impl Session {
         }
         for (message_id, w) in &updates {
             if let Write::Replace(key, _) | Write::Delete(key) = w {
-                let dn = Dn::document(&key.ue_id, &key.resource, "");
+                let dn = Dn::document(&key.ue_id, &key.resource, &key.key);
                 self.writable(&dn).await.map_err(|(c, m)| (c, m, Some(*message_id)))?;
             }
         }

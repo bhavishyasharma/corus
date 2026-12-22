@@ -508,3 +508,134 @@ async fn p_cscf_restoration() {
     assert_eq!(notified.recv().await.unwrap(), json!({ "supi": SUPI }));
     assert_eq!(core.status(SIP_IMPU).await, "NOT_REGISTERED");
 }
+
+/// A notification receiver: the bodies posted to it come out.
+async fn notifications() -> (String, mpsc::Receiver<Value>) {
+    let (tx, rx) = mpsc::channel(16);
+    let app = axum::Router::new().route(
+        "/notify",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body).await;
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let (l, root) = listener().await;
+    tokio::spawn(async move { axum::serve(l, app).await });
+    (format!("{root}/notify"), rx)
+}
+
+async fn notified(rx: &mut mpsc::Receiver<Value>) -> Value {
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a notification")
+        .unwrap();
+    n["notifyItems"][0]["changes"][0].clone()
+}
+
+/// Repository data as an IMS AS keeps it (TS 29.562 `Nhss_imsSDM`), with
+/// sequence numbers, and subscriptions to it and to the registration
+/// status.
+#[tokio::test]
+async fn repository_data_and_subscriptions() {
+    let core = Core::start().await;
+    let url = |path: &str| format!("{}/nhss-ims-sdm/v1/{path}", core.hss);
+    let data = |seq: u64, text: &str| {
+        use base64::Engine;
+        json!({ "sequenceNumber": seq, "serviceData": base64::engine::general_purpose::STANDARD.encode(text) })
+    };
+    let put = |path: String, body: Value| {
+        let client = core.client.clone();
+        async move { client.put::<_, Value>(&path, &body).await }
+    };
+
+    let (callback, mut rx) = notifications().await;
+    let created = core
+        .client
+        .post::<_, Value>(
+            &url(&format!("{SIP_IMPU}/subscriptions")),
+            &json!({
+                "nfInstanceId": "5f8e7c1a-0000-4000-8000-0000000000a5",
+                "callbackReference": callback,
+                "monitoredResourceUris": [
+                    url(&format!("{SIP_IMPU}/repository-data/mmtel")),
+                    url(&format!("{SIP_IMPU}/ims-data/registration-status")),
+                ],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert!(created.body.unwrap()["expires"].is_string(), "the HSS grants an expiry");
+    let subscription = created.headers["location"].to_str().unwrap().to_owned();
+
+    // Created at 0, then each update the next number.
+    let mmtel = url(&format!("{SIP_IMPU}/repository-data/mmtel"));
+    let r = put(mmtel.clone(), data(0, "<simservs/>")).await.unwrap();
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(notified(&mut rx).await["op"], "ADD");
+    let err = problem(put(mmtel.clone(), data(0, "again")).await.unwrap_err());
+    assert_eq!((err.status, err.cause()), (StatusCode::CONFLICT, Some("OUT_OF_SYNC")));
+    let r = put(mmtel.clone(), data(1, "<simservs>v1</simservs>")).await.unwrap();
+    assert_eq!(r.status, StatusCode::OK);
+    let change = notified(&mut rx).await;
+    assert_eq!(
+        (change["op"].as_str(), change["newValue"]["sequenceNumber"].as_u64()),
+        (Some("REPLACE"), Some(1))
+    );
+
+    // The IRS shares it: the tel IMPU reads the same.
+    let read = core
+        .get(&format!("/nhss-ims-sdm/v1/{TEL_IMPU}/repository-data/mmtel"))
+        .await
+        .unwrap();
+    assert_eq!(read, data(1, "<simservs>v1</simservs>"));
+    let list = core
+        .get(&format!(
+            "/nhss-ims-sdm/v1/{SIP_IMPU}/repository-data?service-indications=mmtel,none"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list["repositoryDataMap"].as_object().unwrap().len(), 1);
+
+    let big = "x".repeat(corus_hss::repodata::MAX_SERVICE_DATA + 1);
+    let err = problem(put(mmtel.clone(), data(2, &big)).await.unwrap_err());
+    assert_eq!(err.cause(), Some("TOO_MUCH_DATA"));
+
+    // A registration changes the status.
+    let (status, _) = core
+        .register(
+            &format!("impu-{SIP_IMPU}"),
+            json!({ "imsRegistrationType": "INITIAL_REGISTRATION", "cscfServerName": S1, "impi": IMPI }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    let change = notified(&mut rx).await;
+    assert_eq!(
+        (change["origValue"].as_str(), change["newValue"].as_str()),
+        (Some("NOT_REGISTERED"), Some("REGISTERED"))
+    );
+
+    // Deleted: gone, and notified.
+    core.client.delete::<Value>(&mmtel).await.unwrap();
+    assert_eq!(notified(&mut rx).await["op"], "REMOVE");
+    let err = problem(
+        core.get(&format!("/nhss-ims-sdm/v1/{SIP_IMPU}/repository-data/mmtel"))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.cause(), Some("DATA_NOT_FOUND"));
+
+    // Unsubscribed: no more notifications.
+    core.client.delete::<Value>(&subscription).await.unwrap();
+    put(mmtel.clone(), data(0, "new")).await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv())
+            .await
+            .is_err(),
+        "no notification after unsubscribing"
+    );
+}

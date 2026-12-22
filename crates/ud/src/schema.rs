@@ -52,6 +52,8 @@ pub struct DocumentKind {
     pub data_type: &'static str,
     /// Whether the HSS may write it. Provisioned data is read-only over Ud.
     pub writable: bool,
+    /// Whether the subscriber has many, one per `key`, under `cn=<resource>`.
+    pub keyed: bool,
 }
 
 /// The documents Ud serves.
@@ -60,16 +62,31 @@ pub const DOCUMENTS: &[DocumentKind] = &[
         resource: "ims-profile-data",
         data_type: "ImsProfileData",
         writable: false,
+        keyed: false,
     },
     DocumentKind {
         resource: "ims-private-identities",
         data_type: "PrivateIdentities",
         writable: false,
+        keyed: false,
     },
     DocumentKind {
         resource: "ims-scscf-registration",
         data_type: "ScscfRegistration",
         writable: true,
+        keyed: false,
+    },
+    DocumentKind {
+        resource: "ims-repository-data",
+        data_type: "RepositoryData",
+        writable: true,
+        keyed: true,
+    },
+    DocumentKind {
+        resource: "ims-sdm-subscriptions",
+        data_type: "ImsSdmSubscription",
+        writable: true,
+        keyed: true,
     },
 ];
 

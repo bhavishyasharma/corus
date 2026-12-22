@@ -18,6 +18,8 @@ pub mod resource {
     pub const PROFILE: &str = "ims-profile-data";
     pub const PRIVATE_IDENTITIES: &str = "ims-private-identities";
     pub const SCSCF_REGISTRATION: &str = "ims-scscf-registration";
+    pub const REPOSITORY_DATA: &str = "ims-repository-data";
+    pub const SDM_SUBSCRIPTIONS: &str = "ims-sdm-subscriptions";
 }
 
 /// An IMS identity a subscriber is looked up by.
@@ -231,9 +233,56 @@ impl Repository {
         }))
     }
 
+    /// The documents of a keyed resource of the subscriber's, by key.
+    pub async fn documents(&self, supi: &str, resource: &str) -> Result<Vec<(String, Value)>, SbiError> {
+        let base = Dn::document(supi, resource, "");
+        let entries = self
+            .with(|c| {
+                let base = base.clone();
+                async move {
+                    match c
+                        .search(
+                            &base,
+                            SearchRequestScope::SingleLevel,
+                            client::equal(schema::OBJECT_CLASS, schema::DOCUMENT),
+                            &[],
+                        )
+                        .await
+                    {
+                        Err(corus_ud::Error::Result {
+                            code: corus_ud::ldap::ResultCode::NoSuchObject,
+                            ..
+                        }) => Ok(Vec::new()),
+                        other => other,
+                    }
+                }
+            })
+            .await?;
+        let mut out = Vec::new();
+        for e in entries {
+            let Some(Dn::Document { key, .. }) = Dn::parse(&e.dn) else {
+                continue;
+            };
+            let doc = e.document().map_err(|err| {
+                tracing::error!(%supi, resource, error = %err, "unreadable Ud document");
+                SbiError::new(Cause::SystemFailure, "the subscriber repository failed")
+            })?;
+            out.push((key, doc));
+        }
+        Ok(out)
+    }
+
     /// Store a writable document: create it, or replace the one there.
-    pub async fn put(&self, supi: &str, resource: &str, exists: bool, document: &Value) -> Result<(), SbiError> {
-        let dn = Dn::document(supi, resource, "");
+    /// `key` is empty for a resource with one document.
+    pub async fn put(
+        &self,
+        supi: &str,
+        resource: &str,
+        key: &str,
+        exists: bool,
+        document: &Value,
+    ) -> Result<(), SbiError> {
+        let dn = Dn::document(supi, resource, key);
         let data = serde_json::to_vec(document).expect("JSON values serialise");
         let data_type = schema::document_kind(resource).map(|k| k.data_type).unwrap_or_default();
         self.with(|c| {
@@ -256,6 +305,10 @@ impl Repository {
                         (schema::DOCUMENT_TYPE.to_string(), vec![data_type.as_bytes().to_vec()]),
                         (schema::DOCUMENT_DATA.to_string(), vec![data]),
                     ];
+                    let mut attributes = attributes;
+                    if !key.is_empty() {
+                        attributes.push((schema::KEY.to_string(), vec![key.as_bytes().to_vec()]));
+                    }
                     c.add(&dn, attributes, None).await
                 }
             }
@@ -263,8 +316,8 @@ impl Repository {
         .await
     }
 
-    pub async fn delete(&self, supi: &str, resource: &str) -> Result<(), SbiError> {
-        let dn = Dn::document(supi, resource, "");
+    pub async fn delete(&self, supi: &str, resource: &str, key: &str) -> Result<(), SbiError> {
+        let dn = Dn::document(supi, resource, key);
         self.with(|c| {
             let dn = dn.clone();
             async move {

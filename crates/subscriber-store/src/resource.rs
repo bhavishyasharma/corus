@@ -32,12 +32,19 @@ pub const IMS_PRIVATE_IDENTITIES: &str = "ims-private-identities";
 /// The S-CSCF serving the subscription and the IMPIs registered through it
 /// (TS 29.562 `ScscfRegistration`), which the HSS writes.
 pub const IMS_SCSCF_REGISTRATION: &str = "ims-scscf-registration";
+/// Transparent data an IMS AS keeps through the HSS (TS 29.562
+/// `RepositoryData`), keyed by implicit registration set and service
+/// indication; the HSS writes it.
+pub const IMS_REPOSITORY_DATA: &str = "ims-repository-data";
+/// Subscriptions to changes of IMS data (TS 29.562 `ImsSdmSubscription`),
+/// keyed by subscription; the HSS writes them.
+pub const IMS_SDM_SUBSCRIPTIONS: &str = "ims-sdm-subscriptions";
 
 use corus_sbi_models::{
-    AmPolicyData, AuthenticationSubscription, ImsProfileData, PrivateIdentities, ScscfRegistration,
-    SessionManagementSubscriptionData, SmPolicyData, SubscriptionDataAccessAndMobilitySubscriptionData,
-    SubscriptionDataSmfSelectionSubscriptionData, SubscriptionDataSmsManagementSubscriptionData,
-    SubscriptionDataSmsSubscriptionData, UePolicySet,
+    AmPolicyData, AuthenticationSubscription, ImsProfileData, ImsSdmSubscription, PrivateIdentities, RepositoryData,
+    ScscfRegistration, SessionManagementSubscriptionData, SmPolicyData,
+    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
+    SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, UePolicySet,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -75,6 +82,8 @@ pub fn check(resource: &str, doc: &Value) -> Option<Result<(), String>> {
         IMS_PROFILE_DATA => fits::<ImsProfileData>(doc),
         IMS_PRIVATE_IDENTITIES => fits::<PrivateIdentities>(doc),
         IMS_SCSCF_REGISTRATION => fits::<ScscfRegistration>(doc),
+        IMS_REPOSITORY_DATA => fits::<RepositoryData>(doc),
+        IMS_SDM_SUBSCRIPTIONS => fits::<ImsSdmSubscription>(doc),
         _ => return None,
     })
 }

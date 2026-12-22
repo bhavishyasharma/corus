@@ -231,11 +231,13 @@ async fn scscf_registration(
                 .put(
                     &subscriber.supi,
                     resource::SCSCF_REGISTRATION,
+                    "",
                     stored.is_some(),
                     &document,
                 )
                 .await?;
             tracing::info!(supi = %subscriber.supi, %impu, scscf, %registration_type, "S-CSCF registration");
+            status_changed(&hss, &subscriber.supi, stored, Some(&document));
             if previous.is_some() {
                 notify_new_server_assigned(&hss, stored, &subscriber);
             }
@@ -257,13 +259,27 @@ async fn scscf_registration(
             let keep = registration_type.starts_with("AUTHENTICATION_") && registered(stored);
             if stored.is_some() && !keep {
                 hss.repository
-                    .delete(&subscriber.supi, resource::SCSCF_REGISTRATION)
+                    .delete(&subscriber.supi, resource::SCSCF_REGISTRATION, "")
                     .await?;
                 tracing::info!(supi = %subscriber.supi, %identity, scscf, %registration_type, "S-CSCF deregistration");
+                status_changed(&hss, &subscriber.supi, stored, None);
             }
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         other => Err(error_in_registration_type(other)),
+    }
+}
+
+/// Notifies the subscribers to the registration status of a change of it.
+fn status_changed(hss: &Arc<Hss>, supi: &str, old: Option<&Value>, new: Option<&Value>) {
+    let (old, new) = (registration_state(old), registration_state(new));
+    if old != new {
+        crate::changes::notify(
+            hss,
+            supi,
+            crate::changes::Watched::RegistrationStatus,
+            json!({ "op": "REPLACE", "path": "/imsUserStatus", "origValue": old, "newValue": new }),
+        );
     }
 }
 
@@ -290,7 +306,7 @@ fn notify_new_server_assigned(hss: &Arc<Hss>, old: Option<&Value>, subscriber: &
     });
 }
 
-fn authority(uri: &Uri, headers: &HeaderMap) -> String {
+pub(crate) fn authority(uri: &Uri, headers: &HeaderMap) -> String {
     uri.authority()
         .map(ToString::to_string)
         .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))

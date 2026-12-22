@@ -422,6 +422,18 @@ pub async fn delete_ims(store: &SubscriberStore, supi: &str) -> anyhow::Result<b
     let private = store
         .delete(&Key::new(supi, crate::resource::IMS_PRIVATE_IDENTITIES))
         .await?;
+    // The run-time data of the subscription goes with it.
+    for (key, _) in store.all(supi).await? {
+        if [
+            crate::resource::IMS_SCSCF_REGISTRATION,
+            crate::resource::IMS_REPOSITORY_DATA,
+            crate::resource::IMS_SDM_SUBSCRIPTIONS,
+        ]
+        .contains(&key.resource.as_ref())
+        {
+            store.delete(&key).await?;
+        }
+    }
     Ok(profile || private)
 }
 

@@ -146,7 +146,10 @@ async fn ud_over(store: SubscriberStore) {
         [
             Dn::end_user(&supi),
             Dn::document(&supi, "ims-profile-data", ""),
-            Dn::document(&supi, "ims-private-identities", "")
+            Dn::document(&supi, "ims-private-identities", ""),
+            // Keyed resources, empty so far.
+            Dn::document(&supi, "ims-repository-data", ""),
+            Dn::document(&supi, "ims-sdm-subscriptions", ""),
         ]
     );
     let profile = subtree[1].document().unwrap();
@@ -202,6 +205,40 @@ async fn ud_over(store: SubscriberStore) {
         .unwrap()
         .unwrap();
     assert_eq!(stored["cscfServerName"], "sip:scscf2.ims");
+
+    // A keyed resource: documents below it, by key.
+    let repo = Dn::document(&supi, "ims-repository-data", "");
+    let si = Dn::document(&supi, "ims-repository-data", "sip:a@ims|mmtel");
+    let data = br#"{"sequenceNumber":0,"serviceData":"PHNpbXNlcnZzLz4="}"#.to_vec();
+    assert_eq!(
+        code(ud.add(&repo, doc(data.clone()), None).await.unwrap_err()),
+        ResultCode::NamingViolation,
+        "not the resource itself"
+    );
+    ud.add(&si, doc(data.clone()), None).await.unwrap();
+    let below = ud
+        .search(&repo, SearchRequestScope::SingleLevel, present("objectClass"), &[])
+        .await
+        .unwrap();
+    assert_eq!(below.len(), 1);
+    assert_eq!(below[0].dn, si);
+    assert_eq!(below[0].document().unwrap()["sequenceNumber"], 0);
+    ud.modify(&si, replace(br#"{"sequenceNumber":1,"serviceData":""}"#.to_vec()), None)
+        .await
+        .unwrap();
+    let stored = store
+        .get(&Key::new(supi.clone(), "ims-repository-data").with_key("sip:a@ims|mmtel"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored["sequenceNumber"], 1);
+    ud.delete(&si, None).await.unwrap();
+    assert!(
+        ud.search(&repo, SearchRequestScope::SingleLevel, present("objectClass"), &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // A transaction applies whole or not at all.
     let other_reg = Dn::document(&other, "ims-scscf-registration", "");

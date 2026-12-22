@@ -11,10 +11,14 @@
 //! - `Nhss_imsUEAU` ([`ueau`]): IMS AKA vectors.
 //! - `Nhss_imsUECM` ([`uecm`]): Authorize, and S-CSCF registration and
 //!   deregistration.
-//! - `Nhss_imsSDM` ([`sdm`]): profile, identities, location and status.
+//! - `Nhss_imsSDM` ([`sdm`]): profile, identities, location and status;
+//!   repository data ([`repodata`]), and subscriptions to changes of it
+//!   and of the registration status ([`changes`]).
 
+pub mod changes;
 pub mod config;
 pub mod managed;
+pub mod repodata;
 pub mod repository;
 pub mod sdm;
 pub mod udm;
@@ -109,7 +113,9 @@ impl Hss {
 pub fn router(hss: Arc<Hss>) -> Router {
     ueau::router(hss.clone())
         .merge(uecm::router(hss.clone()))
-        .merge(sdm::router(hss))
+        .merge(sdm::router(hss.clone()))
+        .merge(repodata::router(hss.clone()))
+        .merge(changes::router(hss))
 }
 
 /// Bind the configured address and serve until `shutdown` completes.
