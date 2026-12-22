@@ -24,7 +24,6 @@ use http::StatusCode;
 use serde_json::Value;
 
 use crate::Amf;
-use crate::udsf::ForSbi;
 use crate::ue::{AmPolicyUpdate, Deregistration, UeEvent};
 
 pub fn router(amf: Arc<Amf>) -> Router {
@@ -49,7 +48,6 @@ pub fn router(amf: Arc<Amf>) -> Router {
 async fn nssaa_notify(
     State(amf): State<Arc<Amf>>,
     Path((supi, kind)): Path<(String, String)>,
-    uri: http::Uri,
     Json(notification): Json<Value>,
 ) -> Result<Response, SbiError> {
     let (expected, revoked) = match kind.as_str() {
@@ -73,10 +71,7 @@ async fn nssaa_notify(
             format!("no UE context {supi}"),
         )
     };
-    let ue = match amf.ue_for_sbi(&supi, &uri).await.ok_or_else(not_found)? {
-        ForSbi::Ue(ue) => ue,
-        ForSbi::Redirect(redirect) => return Ok(redirect),
-    };
+    let ue = amf.ue_for_sbi(&supi).await.ok_or_else(not_found)?;
     ue.send(UeEvent::Nssaa { s_nssai, revoked })
         .await
         .map_err(|_| not_found())?;
@@ -89,7 +84,6 @@ async fn nssaa_notify(
 async fn sm_context_status(
     State(amf): State<Arc<Amf>>,
     Path((supi, psi)): Path<(String, u8)>,
-    uri: http::Uri,
     Json(notification): Json<Value>,
 ) -> Result<Response, SbiError> {
     let Some(status) = notification["statusInfo"]["resourceStatus"].as_str() else {
@@ -107,10 +101,7 @@ async fn sm_context_status(
             format!("no UE context {supi}"),
         )
     };
-    let ue = match amf.ue_for_sbi(&supi, &uri).await.ok_or_else(not_found)? {
-        ForSbi::Ue(ue) => ue,
-        ForSbi::Redirect(redirect) => return Ok(redirect),
-    };
+    let ue = amf.ue_for_sbi(&supi).await.ok_or_else(not_found)?;
     ue.send(UeEvent::SmContextReleased(psi))
         .await
         .map_err(|_| not_found())?;
@@ -126,7 +117,6 @@ fn bitrate(rate: &Value) -> Option<u64> {
 async fn am_policy_update(
     State(amf): State<Arc<Amf>>,
     Path(supi): Path<String>,
-    uri: http::Uri,
     Json(update): Json<Value>,
 ) -> Result<Response, SbiError> {
     if update["resourceUri"].as_str().is_none() {
@@ -139,10 +129,7 @@ async fn am_policy_update(
             format!("no UE context {supi}"),
         )
     };
-    let ue = match amf.ue_for_sbi(&supi, &uri).await.ok_or_else(not_found)? {
-        ForSbi::Ue(ue) => ue,
-        ForSbi::Redirect(redirect) => return Ok(redirect),
-    };
+    let ue = amf.ue_for_sbi(&supi).await.ok_or_else(not_found)?;
     let update = AmPolicyUpdate {
         rfsp: update["rfsp"].as_u64().and_then(|r| u16::try_from(r).ok()),
         ue_ambr: bitrate(&update["ueAmbr"]["uplink"]).zip(bitrate(&update["ueAmbr"]["downlink"])),
@@ -185,7 +172,6 @@ async fn ue_context_expired(
 async fn sdm_change(
     State(amf): State<Arc<Amf>>,
     Path(supi): Path<String>,
-    uri: http::Uri,
     Json(notification): Json<Value>,
 ) -> Result<Response, SbiError> {
     if !notification["notifyItems"].is_array() {
@@ -194,12 +180,8 @@ async fn sdm_change(
                 .with_invalid_param("/notifyItems", "missing"),
         );
     }
-    match amf.ue_for_sbi(&supi, &uri).await {
-        Some(ForSbi::Ue(ue)) => {
-            let _ = ue.send(UeEvent::SubscriptionChanged).await;
-        }
-        Some(ForSbi::Redirect(redirect)) => return Ok(redirect),
-        None => {}
+    if let Some(ue) = amf.ue_for_sbi(&supi).await {
+        let _ = ue.send(UeEvent::SubscriptionChanged).await;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -213,18 +195,13 @@ async fn sdm_change(
 async fn n2_notify(
     State(amf): State<Arc<Amf>>,
     Path(supi): Path<String>,
-    uri: http::Uri,
     Json(data): Json<Value>,
 ) -> Result<Response, SbiError> {
     if data["notifyReason"] != "HANDOVER_COMPLETED" {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    match amf.ue_for_sbi(&supi, &uri).await {
-        Some(ForSbi::Ue(ue)) => {
-            let _ = ue.send(UeEvent::HandedOver).await;
-        }
-        Some(ForSbi::Redirect(redirect)) => return Ok(redirect),
-        None => {}
+    if let Some(ue) = amf.ue_for_sbi(&supi).await {
+        let _ = ue.send(UeEvent::HandedOver).await;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -232,7 +209,6 @@ async fn n2_notify(
 async fn dereg_notify(
     State(amf): State<Arc<Amf>>,
     Path(supi): Path<String>,
-    uri: http::Uri,
     Json(data): Json<Value>,
 ) -> Result<Response, SbiError> {
     let reason = data["deregReason"].as_str().ok_or_else(|| {
@@ -248,12 +224,8 @@ async fn dereg_notify(
     let Some(deregistration) = Deregistration::for_reason(reason).filter(|_| access == "3GPP_ACCESS") else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    match amf.ue_for_sbi(&supi, &uri).await {
-        Some(ForSbi::Ue(ue)) => {
-            let _ = ue.send(UeEvent::Deregister(deregistration)).await;
-        }
-        Some(ForSbi::Redirect(redirect)) => return Ok(redirect),
-        None => {}
+    if let Some(ue) = amf.ue_for_sbi(&supi).await {
+        let _ = ue.send(UeEvent::Deregister(deregistration)).await;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }

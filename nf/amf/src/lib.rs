@@ -6,7 +6,8 @@
 //! service requests, mobility and the AMF's SBI services are still to come.
 //!
 //! Registered UEs' contexts are kept in the UDSF, so that they outlive the
-//! worker serving them ([`ue::context`]).
+//! AMF instance serving them, and another AMF of the set can take the UE
+//! over ([`ue::context`]; ADR 0006 §6).
 //!
 //! The core works on [`Association`]s: NGAP PDUs in and out over channels.
 //! On Linux, [`run`] makes them from SCTP connections ([`sctp`]); tests make
@@ -26,7 +27,6 @@ mod positioning;
 pub mod sctp;
 mod udsf;
 pub mod ue;
-pub mod workers;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -128,14 +128,12 @@ pub(crate) struct N1n2Subscription {
     pub uri: String,
 }
 
-/// A gNB set up with this worker.
+/// A gNB set up with this AMF.
 #[derive(Debug)]
 struct Gnb {
     info: GnbInfo,
-    /// Its association with this worker.
+    /// Its association with this AMF.
     tx: mpsc::Sender<N2Out>,
-    /// PDUs another worker forwards, as if the gNB sent them here.
-    inject: workers::Injector,
 }
 
 /// The AMF's shared state.
@@ -179,8 +177,6 @@ pub struct Amf {
     /// Held while a UE is looked up in the UDSF and restored, so that it is
     /// restored once.
     restoring: tokio::sync::Mutex<()>,
-    /// This worker among the AMF's workers, once it joins them.
-    workers: std::sync::OnceLock<workers::Workers>,
 }
 
 /// An authentication started at the AUSF (TS 29.509 §5.2.2.2.2).
@@ -281,7 +277,6 @@ impl Amf {
             deferred_locations: Mutex::default(),
             udsf_root: udsf::UdsfRoot::default(),
             restoring: tokio::sync::Mutex::new(()),
-            workers: std::sync::OnceLock::new(),
         }))
     }
 
@@ -298,14 +293,14 @@ impl Amf {
         Duration::from_secs(self.config.timers.t3560)
     }
 
-    fn add_gnb(&self, peer: &str, info: GnbInfo, tx: mpsc::Sender<N2Out>, inject: workers::Injector) {
+    fn add_gnb(&self, peer: &str, info: GnbInfo, tx: mpsc::Sender<N2Out>) {
         self.gnbs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(peer.to_string(), Gnb { info, tx, inject });
+            .insert(peer.to_string(), Gnb { info, tx });
     }
 
-    /// What this worker knows of the gNB at `peer`.
+    /// What this AMF knows of the gNB at `peer`.
     fn gnb_info(&self, peer: &str) -> Option<GnbInfo> {
         self.gnbs
             .lock()
@@ -322,16 +317,6 @@ impl Amf {
             .values()
             .find(|g| g.info.key.as_deref() == Some(id))
             .map(|g| g.tx.clone())
-    }
-
-    /// Where to hand PDUs from the gNB at `ip` that another worker forwards.
-    fn gnb_injector(&self, ip: std::net::IpAddr) -> Option<workers::Injector> {
-        self.gnbs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|(peer, _)| workers::peer_ip(peer) == Some(ip))
-            .map(|(_, g)| g.inject.clone())
     }
 
     fn remove_gnb(&self, peer: &str) {
@@ -368,10 +353,10 @@ impl Amf {
         gnbs.len()
     }
 
-    /// An AMF UE NGAP ID no UE has: this worker's slot, then a count.
+    /// An AMF UE NGAP ID no UE has: a count, within the IE's 40 bits (TS
+    /// 38.413 §9.3.3.1).
     fn next_id(&self) -> u64 {
-        let n = self.next_amf_ue_ngap_id.fetch_add(1, Ordering::Relaxed) & ((1 << workers::ID_SHIFT) - 1);
-        (u64::from(self.slot()) << workers::ID_SHIFT) | n
+        self.next_amf_ue_ngap_id.fetch_add(1, Ordering::Relaxed) & ((1 << 40) - 1)
     }
 
     fn add_ue(&self, events: mpsc::Sender<UeEvent>) -> u64 {
@@ -414,7 +399,7 @@ impl Amf {
         self.check_load();
     }
 
-    /// Whether this worker is overloaded (TS 23.501 §5.19.5.2).
+    /// Whether this AMF is overloaded (TS 23.501 §5.19.5.2).
     pub(crate) fn overloaded(&self) -> bool {
         self.overloaded.load(Ordering::Relaxed)
     }
@@ -442,8 +427,8 @@ impl Amf {
         }
     }
 
-    /// Send a non-UE-associated message to every gNB set up with this
-    /// worker. Returns how many it went to.
+    /// Send a non-UE-associated message to every gNB set up with this AMF.
+    /// Returns how many it went to.
     fn broadcast(&self, pdu: &corus_ngap::NGAP_PDU) -> usize {
         let Some(out) = N2Out::non_ue(pdu) else { return 0 };
         let gnbs: Vec<_> = self
@@ -526,7 +511,7 @@ impl Amf {
         loop {
             let mut octets = [0u8; 4];
             getrandom::fill(&mut octets).expect("randomness");
-            let tmsi = self.tmsi_with_slot(u32::from_be_bytes(octets));
+            let tmsi = u32::from_be_bytes(octets);
             // All ones is reserved (TS 23.003 §2.4).
             if tmsi != u32::MAX && !tmsis.contains_key(&tmsi) {
                 tmsis.insert(tmsi, events);
@@ -1027,11 +1012,9 @@ where
             () = &mut shutdown => break,
         }
     }
-    // The last worker going: its GUAMI is no longer served (TS 38.413
-    // §8.7.5), and the gNBs select another AMF for its UEs. Another worker
-    // still serves it otherwise, and tells the gNBs this one went (AMF
-    // CONFIGURATION UPDATE).
-    if amf.other_slots().is_empty() && amf.broadcast(&ngap::amf_status_indication(&amf.config)) > 0 {
+    // Going: its GUAMI is no longer served (TS 38.413 §8.7.5), and the gNBs
+    // select another AMF of the set for its UEs.
+    if amf.broadcast(&ngap::amf_status_indication(&amf.config)) > 0 {
         tracing::info!("telling the gNBs the AMF's GUAMI is unavailable");
         // For the gNBs' associations to send it.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1125,17 +1108,7 @@ pub async fn run<F>(config: Config, shutdown: F) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    run_on(config, shutdown, corus_mns::Store::memory()).await
-}
-
-/// [`run`], as one of the AMF's workers on `store` ([`workers`]).
-pub async fn run_on<F>(config: Config, shutdown: F, store: corus_mns::Store) -> anyhow::Result<()>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
     let amf = Amf::new(config)?;
-    let me = workers::member_info(&workers::Member::of(&amf.config));
-    amf.join(store.peers(me, workers::SLOTS).await);
     #[cfg(target_os = "linux")]
     {
         let (addr, associations) = sctp::listen(amf.config.n2.bind).await?;

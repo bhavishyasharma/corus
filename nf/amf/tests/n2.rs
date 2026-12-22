@@ -141,45 +141,6 @@ async fn ng_reset_of_one_connection() {
     );
 }
 
-/// Two workers of one AMF: the gNB resets the whole interface on its
-/// association with the first, which answers and passes the reset to the
-/// second, whose UE goes to CM-IDLE.
-#[tokio::test]
-async fn ng_reset_reaches_every_worker() {
-    let mut core = Core::start("000000000000", 6).await;
-    let store = corus_mns::Store::memory();
-    let (n2_a, n2_b): (std::net::IpAddr, std::net::IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
-    core.join_workers(&store, n2_a).await;
-    let b = core.another_worker(&store, n2_b).await;
-    let mut gnb_a = core.connect_gnb("192.0.2.1:40000", GNB_ID).await;
-    assert!(is_ng_setup_response(&gnb_a.ng_setup("001", "01").await));
-    let NGAP_PDU::InitiatingMessage(InitiatingMessage {
-        value: InitiatingMessageValue::Id_AMFConfigurationUpdate(_),
-        ..
-    }) = gnb_a.recv().await
-    else {
-        panic!("expected an AMF configuration update")
-    };
-    let mut gnb_b = b.connect_gnb("192.0.2.1:40001", GNB_ID).await;
-
-    // A UE through the second worker.
-    let mut ue = Ue::new(0);
-    register(&mut gnb_b, &mut ue).await;
-    assert_eq!(b.amf.ue_count(), 1);
-
-    gnb_a
-        .send(ng_reset(ResetType::NG_Interface(ResetAll(ResetAll::RESET_ALL))))
-        .await;
-    assert_eq!(reset_acknowledge(&mut gnb_a).await, None);
-    until("the second worker's UE in CM-IDLE", || b.amf.ue_count() == 0).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), gnb_b.from_amf.recv())
-            .await
-            .is_err(),
-        "the second worker does not answer the reset"
-    );
-}
-
 /// RAN CONFIGURATION UPDATE with a Supported TA List of one TAC in a PLMN.
 fn ran_configuration_update(mcc: &str, mnc: &str, tac: u32) -> NGAP_PDU {
     use RANConfigurationUpdateProtocolIEs_EntryValue as V;

@@ -14,12 +14,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::EnableUeReachabilityReqData;
-use http::{StatusCode, Uri};
+use http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::Amf;
 use crate::comm::ue_by_context_id;
-use crate::udsf::ForSbi;
 use crate::ue::reach;
 
 pub const BASE_PATH: &str = "/namf-mt/v1";
@@ -61,7 +60,6 @@ async fn provide_domain_selection_info(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
-    uri: Uri,
 ) -> Result<Response, SbiError> {
     if query.get("info-class").is_some_and(|class| class != "TADS") {
         return Err(
@@ -69,10 +67,7 @@ async fn provide_domain_selection_info(
                 .with_invalid_param("info-class", "not TADS"),
         );
     }
-    let ue = match ue_by_context_id(&amf, &ue_context_id, &uri).await? {
-        ForSbi::Ue(ue) => ue,
-        ForSbi::Redirect(redirect) => return Ok(redirect),
-    };
+    let ue = ue_by_context_id(&amf, &ue_context_id).await?;
     let now = reach::reach(&ue, false, false, std::time::Duration::from_secs(5))
         .await
         .ok_or_else(|| context_gone(&ue_context_id))?;
@@ -94,15 +89,11 @@ async fn provide_domain_selection_info(
 async fn enable_ue_reachability(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
-    uri: Uri,
     Json(data): Json<Value>,
 ) -> Result<Response, SbiError> {
     serde_json::from_value::<EnableUeReachabilityReqData>(data.clone())
         .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("EnableUeReachabilityReqData: {e}")))?;
-    let ue = match ue_by_context_id(&amf, &ue_context_id, &uri).await? {
-        ForSbi::Ue(ue) => ue,
-        ForSbi::Redirect(redirect) => return Ok(redirect),
-    };
+    let ue = ue_by_context_id(&amf, &ue_context_id).await?;
     let wait = reach::paging_time(amf.config.timers.t3513);
     reach::reach(&ue, true, false, wait).await.ok_or_else(not_reachable)?;
     tracing::info!(%ue_context_id, "UE reachable for MT");

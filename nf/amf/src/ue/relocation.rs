@@ -1,8 +1,8 @@
 //! N2 handover to a gNB that another AMF serves (TS 23.502 §4.9.1.3.2,
 //! §4.9.1.3.3; ADR 0022 §3).
 //!
-//! **The source AMF.** HANDOVER REQUIRED names a target no worker of this
-//! AMF has: the AMF finds an AMF serving the target's TAI through the NRF
+//! **The source AMF.** HANDOVER REQUIRED names a target this AMF does not
+//! serve: the AMF finds an AMF serving the target's TAI through the NRF
 //! and hands it the UE (Namf_Communication CreateUEContext, TS 29.518
 //! §5.2.2.2.3): the UE's context, the target, the Source to Target
 //! Transparent Container and each session's Handover Required Transfer.

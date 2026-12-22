@@ -1,5 +1,5 @@
 //! The UE context kept in the UDSF (TS 23.501 §5.21.2; Nudsf_DataRepository,
-//! TS 29.598), so that it outlives the worker that serves the UE.
+//! TS 29.598), so that it outlives the AMF instance that serves the UE.
 //!
 //! A registered UE's context is a Record, `{SUPI}` in the storage
 //! `ue-contexts` of the AMF Set's realm, tagged with its SUPI, its 5G-TMSI
@@ -20,7 +20,7 @@
 //! The UE's task saves its context after each change, in the background
 //! ([`Ue::keep`]); its record's TTL is the mobile reachable timer, which a
 //! save while the UE is in CM-CONNECTED renews. A UE the AMF has no task
-//! for (the worker that had it stopped) is restored from its record when it
+//! for (the AMF that had it restarted) is restored from its record when it
 //! comes back with its 5G-TMSI or a request names its SUPI, in CM-IDLE
 //! ([`crate::Amf::restore_by_supi`]). One nobody restores is implicitly
 //! deregistered when its record expires: the UDSF sends the AMF the Record
@@ -92,11 +92,6 @@ impl Kept {
             ue_context: block(UE_CONTEXT)?,
             amf: block(AMF_BLOCK)?,
         })
-    }
-
-    /// The slot of the worker that saved it, which serves the UE.
-    pub(crate) fn worker(&self) -> Option<u16> {
-        self.amf["worker"].as_u64().and_then(|w| u16::try_from(w).ok())
     }
 
     pub(crate) fn supi(&self) -> Option<&str> {
@@ -296,7 +291,6 @@ impl Ue {
         let mut amf = json!({
             "guti": hex::encode(guti_octets),
             "connected": connected,
-            "worker": self.amf.slot(),
             "pointer": self.amf.config.guami.pointer,
             "smsRequested": self.sms_requested,
             "n1Pending": self.n1_pending.iter().map(super::positioning::ToUe::to_json).collect::<Vec<_>>(),

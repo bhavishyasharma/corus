@@ -2,17 +2,15 @@
 //! Configuration Update (§8.7.2), NG Reset (§8.7.4), and routing UE-associated messages to UE tasks by AMF UE NGAP
 //! ID.
 
-use std::collections::{BTreeSet, HashMap};
-use std::net::IpAddr;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use corus_ngap::*;
 use tokio::sync::mpsc;
 
 use crate::ngap::{self, cause, read_plmn, read_tac};
-use crate::udsf::Located;
 use crate::ue::{Admitted, PathSwitch, Reconnect, Required, Ue, UeEvent};
-use crate::{Amf, Association, GnbInfo, N2Out, workers};
+use crate::{Amf, Association, GnbInfo, N2Out};
 
 pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
     let peer = association.peer.clone();
@@ -20,40 +18,11 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
     // The UE-associated connections made on this association: AMF UE NGAP
     // ID to RAN UE NGAP ID.
     let mut ues: HashMap<u64, u32> = HashMap::new();
-    // PDUs other workers forward from this gNB ([`crate::workers`]).
-    let (inject, mut injected) = mpsc::channel::<Vec<u8>>(64);
-    let mut members = amf.members();
-    // The other workers' N2 addresses this gNB has been told of.
-    let mut announced: BTreeSet<IpAddr> = BTreeSet::new();
     tracing::info!(%peer, "N2 association up");
 
-    // A gNB that made NG Setup with another worker connects to this one as
-    // that worker told it: it is set up already, and knows the workers.
-    if let Some(info) = amf.recorded_gnb(&peer).await {
-        tracing::info!(%peer, "N2 association with a gNB set up through another worker");
-        set_up = true;
-        amf.add_gnb(&peer, info, association.tx.clone(), inject.clone());
-        announced = others(&amf);
-    }
-
-    loop {
-        let (octets, forwarded) = tokio::select! {
-            octets = association.rx.recv() => match octets {
-                Some(octets) => (octets, false),
-                None => break,
-            },
-            Some(octets) = injected.recv() => (octets, true),
-            _ = workers::changed(&mut members) => {
-                if set_up {
-                    announce(&amf, &association, &mut announced).await;
-                }
-                continue;
-            }
-        };
+    while let Some(octets) = association.rx.recv().await {
         let link = Link {
             association: &association,
-            octets: &octets,
-            forwarded,
         };
         let pdu = match corus_ngap::decode(&octets) {
             Ok(pdu) => pdu,
@@ -83,15 +52,11 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                             tacs: find_ie!(ies, Ie::Id_SupportedTAList).map(|l| gnb_tacs(&amf, l)),
                             paging_drx: find_ie!(ies, Ie::Id_DefaultPagingDRX).map(|d| d.0),
                         };
-                        amf.add_gnb(&peer, info.clone(), association.tx.clone(), inject.clone());
+                        amf.add_gnb(&peer, info, association.tx.clone());
                         send(&association.tx, N2Out::non_ue(&response)).await;
                         if amf.overloaded() {
                             send(&association.tx, N2Out::non_ue(&amf.overload_start())).await;
                         }
-                        // The other workers learn of the gNB before it of them.
-                        amf.record_gnb(&peer, &info).await;
-                        announced.clear();
-                        announce(&amf, &association, &mut announced).await;
                     } else {
                         send(&association.tx, N2Out::non_ue(&response)).await;
                     }
@@ -280,7 +245,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     }
                 }
                 InitiatingMessageValue::Id_RANConfigurationUpdate(update) => {
-                    ran_configuration_update(&amf, &link, &update, &inject).await;
+                    ran_configuration_update(&amf, &link, &update).await;
                 }
                 InitiatingMessageValue::Id_UERadioCapabilityInfoIndication(message) => {
                     use UERadioCapabilityInfoIndicationProtocolIEs_EntryValue as Ie;
@@ -325,9 +290,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                 _ => {
                     let (code, criticality) = (m.procedure_code.0, m.criticality.0);
                     tracing::info!(%peer, procedure_code = code, criticality, "procedure not implemented");
-                    if !link.forwarded
-                        && let Some(pdu) = ngap::error_indication_for_procedure(code, criticality)
-                    {
+                    if let Some(pdu) = ngap::error_indication_for_procedure(code, criticality) {
                         send(&association.tx, N2Out::non_ue(&pdu)).await;
                     }
                 }
@@ -510,7 +473,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     let ies = &ack.protocol_i_es;
                     let failed = find_ie!(ies, Ie::Id_AMF_TNLAssociationFailedToSetupList).map_or(0, |l| l.0.len());
                     if failed > 0 {
-                        tracing::warn!(%peer, failed, "the gNB set up TNL associations with some workers only");
+                        tracing::warn!(%peer, failed, "the gNB set up some of the AMF's TNL associations only");
                     } else {
                         tracing::info!(%peer, "AMF configuration update acknowledged");
                     }
@@ -536,7 +499,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                 UnsuccessfulOutcomeValue::Id_AMFConfigurationUpdate(failure) => {
                     use AMFConfigurationUpdateFailureProtocolIEs_EntryValue as Ie;
                     let cause = find_ie!(failure.protocol_i_es, Ie::Id_Cause);
-                    tracing::warn!(%peer, ?cause, "the gNB refused the AMF's workers' TNL associations");
+                    tracing::warn!(%peer, ?cause, "the gNB refused the AMF configuration update");
                 }
                 _ => tracing::debug!(%peer, "unsuccessful outcome not handled"),
             },
@@ -592,15 +555,8 @@ fn serves(amf: &Amf, list: &SupportedTAList) -> bool {
 /// RAN CONFIGURATION UPDATE (TS 38.413 §8.7.2): a new Supported TA List
 /// must still have a TA this AMF serves, as at NG Setup, or the update
 /// fails (unknown PLMN or SNPN). The new TA list, Default Paging DRX and
-/// Global RAN Node ID are taken. The worker the gNB sends it to answers
-/// it, records the gNB anew and passes the update to the other workers,
-/// which take it without answering.
-async fn ran_configuration_update(
-    amf: &Amf,
-    link: &Link<'_>,
-    update: &RANConfigurationUpdate,
-    inject: &workers::Injector,
-) {
+/// Global RAN Node ID are taken.
+async fn ran_configuration_update(amf: &Amf, link: &Link<'_>, update: &RANConfigurationUpdate) {
     use RANConfigurationUpdateProtocolIEs_EntryValue as Ie;
     let association = link.association;
     let ies = &update.protocol_i_es;
@@ -609,10 +565,8 @@ async fn ran_configuration_update(
         && !serves(amf, list)
     {
         tracing::warn!(%peer, "RAN configuration update refused: no served PLMN and TAC");
-        if !link.forwarded {
-            let failure = ngap::ran_configuration_update_failure(cause::unknown_plmn());
-            send(&association.tx, N2Out::non_ue(&failure)).await;
-        }
+        let failure = ngap::ran_configuration_update_failure(cause::unknown_plmn());
+        send(&association.tx, N2Out::non_ue(&failure)).await;
         return;
     }
     let mut info = amf.gnb_info(peer).unwrap_or_default();
@@ -625,19 +579,13 @@ async fn ran_configuration_update(
     if let Some(id) = find_ie!(ies, Ie::Id_GlobalRANNodeID).and_then(ngap::ran_node_key) {
         info.key = Some(id);
     }
-    amf.add_gnb(peer, info.clone(), association.tx.clone(), inject.clone());
-    tracing::info!(%peer, tacs = ?info.tacs, forwarded = link.forwarded, "RAN configuration updated");
-    if !link.forwarded {
-        amf.record_gnb(peer, &info).await;
-        for slot in amf.other_slots() {
-            amf.forward_n2(slot, peer, link.octets).await;
-        }
-        send(
-            &association.tx,
-            N2Out::non_ue(&ngap::ran_configuration_update_acknowledge()),
-        )
-        .await;
-    }
+    tracing::info!(%peer, tacs = ?info.tacs, "RAN configuration updated");
+    amf.add_gnb(peer, info, association.tx.clone());
+    send(
+        &association.tx,
+        N2Out::non_ue(&ngap::ran_configuration_update_acknowledge()),
+    )
+    .await;
 }
 
 /// A 5G-S-TMSI: the AMF Pointer and 5G-TMSI, and whether its AMF Set is
@@ -726,19 +674,19 @@ fn returning(amf: &Amf, nas: &[u8], s_tmsi: Option<&FiveG_S_TMSI>) -> Option<Ret
 
 /// The UE with a 5G-S-TMSI: one of this AMF's, or one another AMF of the
 /// set assigned, which this AMF takes over.
-async fn locate(amf: &Arc<Amf>, s: STmsi, here_only: bool) -> Located {
+async fn locate(amf: &Arc<Amf>, s: STmsi) -> Option<mpsc::Sender<UeEvent>> {
     if !s.in_set {
-        Located::Nowhere
+        None
     } else if s.pointer == amf.config.guami.pointer {
-        amf.ue_by_tmsi_or_kept(s.tmsi, here_only).await
+        amf.ue_by_tmsi_or_kept(s.tmsi).await
     } else {
-        amf.ue_from_set(s.pointer, s.tmsi, here_only).await
+        amf.ue_from_set(s.pointer, s.tmsi).await
     }
 }
 
 /// Start a UE task for an INITIAL UE MESSAGE, or hand a SERVICE REQUEST,
 /// registration update or deregistration to the task of the UE it comes
-/// from: this worker's, or one restored from the UE's context in the UDSF.
+/// from: this AMF's, or one restored from the UE's context in the UDSF.
 /// Returns the AMF UE NGAP ID and the RAN UE NGAP ID.
 async fn initial_ue_message(amf: &Arc<Amf>, link: &Link<'_>, message: InitialUEMessage) -> Option<(u64, u32)> {
     use InitialUEMessageProtocolIEs_EntryValue as Ie;
@@ -749,16 +697,7 @@ async fn initial_ue_message(amf: &Arc<Amf>, link: &Link<'_>, message: InitialUEM
     let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location);
     let returning = returning(amf, &nas, find_ie!(ies, Ie::Id_FiveG_S_TMSI));
     let known = match returning {
-        Some(Returning::Service(s) | Returning::Registered(s)) => match locate(amf, s, link.forwarded).await {
-            Located::Here(e) => Some((s.tmsi, e)),
-            Located::Elsewhere(slot) => {
-                if amf.forward_n2(slot, &association.peer, link.octets).await {
-                    return None;
-                }
-                locate(amf, s, true).await.here().map(|e| (s.tmsi, e))
-            }
-            Located::Nowhere => None,
-        },
+        Some(Returning::Service(s) | Returning::Registered(s)) => locate(amf, s).await.map(|e| (s.tmsi, e)),
         None => None,
     };
     if let (Some(Returning::Service(STmsi { tmsi, .. })), None) = (returning, &known) {
@@ -837,9 +776,6 @@ async fn path_switch_request(amf: &Arc<Amf>, link: &Link<'_>, message: PathSwitc
         })
         .unwrap_or_default();
     let Some(ue) = amf.ue(id) else {
-        if forward(amf, link, id).await {
-            return None;
-        }
         tracing::info!(peer = %association.peer, amf_ue_ngap_id = id, "path switch for an unknown UE");
         let psis: Vec<u8> = sessions.iter().map(|(p, _)| *p).collect();
         let pdu = ngap::path_switch_request_failure(id, ran_ue_ngap_id, &psis, cause::unknown_local_ue_ngap_id());
@@ -888,13 +824,8 @@ async fn error_indication(amf: &Amf, link: &Link<'_>, error: &ErrorIndication) {
     let Some(id) = id.filter(|_| unknown) else {
         return;
     };
-    match amf.ue(id) {
-        Some(ue) => {
-            let _ = ue.send(UeEvent::N2Lost(link.association.tx.clone())).await;
-        }
-        None => {
-            forward(amf, link, id).await;
-        }
+    if let Some(ue) = amf.ue(id) {
+        let _ = ue.send(UeEvent::N2Lost(link.association.tx.clone())).await;
     }
 }
 
@@ -903,31 +834,19 @@ async fn error_indication(amf: &Amf, link: &Link<'_>, error: &ErrorIndication) {
 /// CM-IDLE as when its connection is lost (its sessions' user plane
 /// deactivated), and the gNB gets NG RESET ACKNOWLEDGE, with the list it
 /// gave for a partial reset.
-///
-/// The gNB has an association with each of the AMF's workers, and resets
-/// the whole NG interface on one of them: the worker it comes to passes it
-/// to the others, which reset the connections they serve without
-/// answering.
 async fn ng_reset(amf: &Amf, link: &Link<'_>, ues: &mut HashMap<u64, u32>, reset: NGReset) {
     use NGResetProtocolIEs_EntryValue as Ie;
     let association = link.association;
     let Some(kind) = find_ie!(reset.protocol_i_es, Ie::Id_ResetType) else {
         tracing::warn!(peer = %association.peer, "NG RESET without a Reset Type");
-        if !link.forwarded {
-            let cause = Cause::Protocol(CauseProtocol(CauseProtocol::ABSTRACT_SYNTAX_ERROR_REJECT));
-            send(
-                &association.tx,
-                N2Out::non_ue(&ngap::error_indication(None, None, cause)),
-            )
-            .await;
-        }
+        let cause = Cause::Protocol(CauseProtocol(CauseProtocol::ABSTRACT_SYNTAX_ERROR_REJECT));
+        send(
+            &association.tx,
+            N2Out::non_ue(&ngap::error_indication(None, None, cause)),
+        )
+        .await;
         return;
     };
-    if !link.forwarded {
-        for slot in amf.other_slots() {
-            amf.forward_n2(slot, &association.peer, link.octets).await;
-        }
-    }
     let (gone, partial): (Vec<u64>, _) = match kind {
         ResetType::NG_Interface(_) => (ues.keys().copied().collect(), None),
         ResetType::PartOfNG_Interface(list) => {
@@ -948,7 +867,6 @@ async fn ng_reset(amf: &Amf, link: &Link<'_>, ues: &mut HashMap<u64, u32>, reset
         peer = %association.peer,
         whole = partial.is_none(),
         connections = gone.len(),
-        forwarded = link.forwarded,
         "NG reset"
     );
     for id in gone {
@@ -957,9 +875,7 @@ async fn ng_reset(amf: &Amf, link: &Link<'_>, ues: &mut HashMap<u64, u32>, reset
             let _ = ue.send(UeEvent::N2Lost(association.tx.clone())).await;
         }
     }
-    if !link.forwarded {
-        send(&association.tx, N2Out::non_ue(&ngap::ng_reset_acknowledge(partial))).await;
-    }
+    send(&association.tx, N2Out::non_ue(&ngap::ng_reset_acknowledge(partial))).await;
 }
 
 /// SERVICE REJECT with #9 (UE identity cannot be derived by the network),
@@ -987,46 +903,6 @@ fn reject_service(amf: &Amf, association: &Association, ran_ue_ngap_id: u32) {
 /// A PDU as an association's task handles it.
 struct Link<'a> {
     association: &'a Association,
-    octets: &'a [u8],
-    /// Another worker forwarded it: it is not forwarded again.
-    forwarded: bool,
-}
-
-/// Forward the PDU to the worker that serves the UE with this AMF UE NGAP
-/// ID, if another; whether it was.
-async fn forward(amf: &Amf, link: &Link<'_>, amf_ue_ngap_id: u64) -> bool {
-    if link.forwarded {
-        return false;
-    }
-    match amf.serves_id_elsewhere(amf_ue_ngap_id) {
-        Some(slot) => amf.forward_n2(slot, &link.association.peer, link.octets).await,
-        None => false,
-    }
-}
-
-/// The other workers' N2 addresses.
-fn others(amf: &Amf) -> BTreeSet<IpAddr> {
-    amf.members()
-        .map(|m| Amf::other_n2s(&m.borrow(), amf.slot()))
-        .unwrap_or_default()
-}
-
-/// Tell the gNB of the workers that came and went since it was last told
-/// (AMF CONFIGURATION UPDATE, TS 38.413 §8.7.3).
-async fn announce(amf: &Amf, association: &Association, announced: &mut BTreeSet<IpAddr>) {
-    let now = others(amf);
-    let add: Vec<IpAddr> = now.difference(announced).copied().collect();
-    let remove: Vec<IpAddr> = announced.difference(&now).copied().collect();
-    if add.is_empty() && remove.is_empty() {
-        return;
-    }
-    tracing::info!(peer = %association.peer, ?add, ?remove, "telling the gNB of the AMF's workers");
-    send(
-        &association.tx,
-        N2Out::non_ue(&ngap::amf_configuration_update(&add, &remove)),
-    )
-    .await;
-    *announced = now;
 }
 
 async fn route(amf: &Amf, link: &Link<'_>, amf_ue_ngap_id: u64, event: UeEvent) {
@@ -1035,7 +911,6 @@ async fn route(amf: &Amf, link: &Link<'_>, amf_ue_ngap_id: u64, event: UeEvent) 
         Some(ue) => {
             let _ = ue.send(event).await;
         }
-        None if forward(amf, link, amf_ue_ngap_id).await => {}
         None => {
             tracing::debug!(amf_ue_ngap_id, "message for an unknown UE");
             if !matches!(event, UeEvent::ReleaseComplete) {

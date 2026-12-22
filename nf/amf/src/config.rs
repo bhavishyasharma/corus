@@ -25,16 +25,6 @@ pub struct Config {
     pub ladns: Vec<LadnConfig>,
     pub n2: N2Config,
     pub sbi: SbiConfig,
-    /// This worker's own address, where the gNBs and the AMF's other
-    /// workers reach it alone: each worker has its own TNL association with
-    /// each gNB (TS 38.412 §7), at this address and the N2 port, and serves
-    /// the SBI here too, at the SBI port. In a pod, the pod's address.
-    /// Without it, a worker serves the gNBs that connect to it, and no others.
-    pub worker: Option<std::net::IpAddr>,
-    /// This worker's own DNS name, at `worker`: the other workers redirect
-    /// SBI requests to it by this name, which the shared SBI certificate
-    /// covers. Without it, by the address.
-    pub worker_name: Option<String>,
     pub nrf: Option<NrfConfig>,
     pub ausf: AusfConfig,
     pub smf: SmfConfig,
@@ -89,7 +79,7 @@ pub struct EmergencyConfig {
     pub unauthenticated: bool,
 }
 
-/// Overload control (TS 23.501 §5.19.5): when a worker serves this many
+/// Overload control (TS 23.501 §5.19.5): when the AMF serves this many
 /// registered UEs, it is overloaded. It tells its gNBs (OVERLOAD START,
 /// TS 38.413 §8.7.6) and rejects new registrations and UE-initiated
 /// service requests with #22 and a back-off timer (T3346, TS 24.501
@@ -98,7 +88,7 @@ pub struct EmergencyConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct OverloadConfig {
-    /// Registered UEs per worker at which it is overloaded; none: never.
+    /// Registered UEs at which the AMF is overloaded; none: never.
     pub ue_limit: Option<usize>,
     /// Below this percentage of the limit, overload ends.
     pub stop_percent: u8,
@@ -139,8 +129,6 @@ impl Default for Config {
             ladns: Vec::new(),
             n2: N2Config::default(),
             sbi: SbiConfig::default(),
-            worker: None,
-            worker_name: None,
             nrf: None,
             ausf: AusfConfig::default(),
             smf: SmfConfig::default(),
@@ -313,7 +301,7 @@ pub struct EirConfig {
 pub struct UdsfConfig {
     /// A fixed UDSF apiRoot, where the AMF keeps its UE contexts (TS 23.501
     /// §5.21.2). If unset, the UDSF is discovered through the NRF; without
-    /// either, UE contexts live only as long as the worker that has them.
+    /// either, UE contexts live only as long as the AMF process that has them.
     pub api_root: Option<String>,
 }
 

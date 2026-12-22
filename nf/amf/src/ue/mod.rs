@@ -493,7 +493,7 @@ impl Ue {
 
     /// Run a UE restored from its kept context ([`context`]): it is in
     /// CM-IDLE until it comes back. One last saved in CM-CONNECTED has lost
-    /// its N2 connection with the worker that served it: its sessions' user
+    /// its N2 connection with the AMF that served it: its sessions' user
     /// plane is deactivated.
     pub(crate) async fn run_restored(
         mut self,
@@ -1960,7 +1960,7 @@ impl Ue {
     // ---- Plumbing --------------------------------------------------------
 
     /// A 5G-TMSI for the UE's new 5G-GUTI, routed to this task: one no UE
-    /// of this worker or kept in the UDSF has.
+    /// of this AMF or kept in the UDSF has.
     async fn new_tmsi(&self) -> u32 {
         loop {
             let tmsi = self.amf.allocate_tmsi(self.events_tx.clone());

@@ -28,31 +28,6 @@ fn percent(v: &str) -> String {
         .collect()
 }
 
-/// Where a UE is.
-pub(crate) enum Located {
-    /// Its task in this worker.
-    Here(mpsc::Sender<UeEvent>),
-    /// Another worker serves it: that worker's slot.
-    Elsewhere(u16),
-    Nowhere,
-}
-
-impl Located {
-    pub(crate) fn here(self) -> Option<mpsc::Sender<UeEvent>> {
-        match self {
-            Located::Here(ue) => Some(ue),
-            _ => None,
-        }
-    }
-}
-
-/// What an SBI request about a UE goes to.
-pub(crate) enum ForSbi {
-    Ue(mpsc::Sender<UeEvent>),
-    /// Another worker serves the UE.
-    Redirect(axum::response::Response),
-}
-
 /// The UDSF's apiRoot as last found.
 #[derive(Debug, Default)]
 pub(crate) struct UdsfRoot(std::sync::Mutex<Option<(Option<String>, Instant)>>);
@@ -95,7 +70,7 @@ impl Amf {
             }
         };
         if root.is_none() {
-            tracing::warn!("no UDSF: UE contexts are kept by this worker only");
+            tracing::warn!("no UDSF: UE contexts are lost when the AMF restarts");
         }
         *self.udsf_root.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((root.clone(), Instant::now()));
         root
@@ -221,81 +196,79 @@ impl Amf {
         }
     }
 
-    /// The task of the UE with this SUPI: this worker's, or one restored
-    /// from its kept context; or the worker that serves it, if another
-    /// (unless `here_only`).
-    pub(crate) async fn ue_by_supi_or_kept(self: &Arc<Self>, supi: &str, here_only: bool) -> Located {
+    /// The task of the UE with this SUPI: this AMF's, or one restored from
+    /// its kept context.
+    pub(crate) async fn ue_by_supi_or_kept(self: &Arc<Self>, supi: &str) -> Option<mpsc::Sender<UeEvent>> {
         if let Some(ue) = self.ue_by_supi(supi) {
-            return Located::Here(ue);
+            return Some(ue);
         }
         if !self.keeps_ue_contexts() {
-            return Located::Nowhere;
+            return None;
         }
         let _restoring = self.restoring.lock().await;
         if let Some(ue) = self.ue_by_supi(supi) {
-            return Located::Here(ue);
+            return Some(ue);
         }
         let kept = match self.get_ue_context(supi).await {
             Ok(Some(kept)) => kept,
-            Ok(None) => return Located::Nowhere,
+            Ok(None) => return None,
             Err(e) => {
                 tracing::warn!(%supi, error = %e, "reading the UE context from the UDSF failed");
-                return Located::Nowhere;
+                return None;
             }
         };
-        self.here_or_elsewhere(&kept, here_only)
+        self.restore(&kept)
     }
 
-    /// The task of the UE with this 5G-TMSI: this worker's, or one restored
-    /// from its kept context; or the worker that serves it, if another
-    /// (unless `here_only`).
-    pub(crate) async fn ue_by_tmsi_or_kept(self: &Arc<Self>, tmsi: u32, here_only: bool) -> Located {
+    /// The task of the UE with this 5G-TMSI: this AMF's, or one restored
+    /// from its kept context.
+    pub(crate) async fn ue_by_tmsi_or_kept(self: &Arc<Self>, tmsi: u32) -> Option<mpsc::Sender<UeEvent>> {
         if let Some(ue) = self.ue_by_tmsi(tmsi) {
-            return Located::Here(ue);
+            return Some(ue);
         }
         if !self.keeps_ue_contexts() {
-            return Located::Nowhere;
+            return None;
         }
         let _restoring = self.restoring.lock().await;
         if let Some(ue) = self.ue_by_tmsi(tmsi) {
-            return Located::Here(ue);
+            return Some(ue);
         }
         let kept = match self.find_ue_context(self.config.guami.pointer, tmsi).await {
             Ok(Some(kept)) => kept,
-            Ok(None) => return Located::Nowhere,
+            Ok(None) => return None,
             Err(e) => {
                 tracing::warn!(tmsi = format!("{tmsi:08x}"), error = %e, "searching the UDSF failed");
-                return Located::Nowhere;
+                return None;
             }
         };
         if kept.supi().is_some_and(|supi| self.ue_by_supi(supi).is_some()) {
             // Registered afresh with another 5G-GUTI since.
-            return Located::Nowhere;
+            return None;
         }
-        self.here_or_elsewhere(&kept, here_only)
+        self.restore(&kept)
     }
 
     /// The task of the UE with a 5G-S-TMSI that another AMF of the set
-    /// assigned (TS 23.501 §5.21.2.1): this worker's, if it took the UE
-    /// over; else the UE restored from its kept context, which this AMF
-    /// takes over if that AMF saved it last.
-    pub(crate) async fn ue_from_set(self: &Arc<Self>, pointer: u8, tmsi: u32, here_only: bool) -> Located {
+    /// assigned (TS 23.501 §5.21.2.1): this AMF's, if it took the UE over;
+    /// else the UE restored from its kept context, which this AMF takes
+    /// over if that AMF saved it last.
+    pub(crate) async fn ue_from_set(self: &Arc<Self>, pointer: u8, tmsi: u32) -> Option<mpsc::Sender<UeEvent>> {
         if !self.keeps_ue_contexts() {
-            return Located::Nowhere;
+            return None;
         }
         let _restoring = self.restoring.lock().await;
         let kept = match self.find_ue_context(pointer, tmsi).await {
             Ok(Some(kept)) => kept,
-            Ok(None) => return Located::Nowhere,
+            Ok(None) => return None,
             Err(e) => {
                 tracing::warn!(pointer, tmsi = format!("{tmsi:08x}"), error = %e, "searching the UDSF failed");
-                return Located::Nowhere;
+                return None;
             }
         };
         if let Some(ue) = kept.supi().and_then(|supi| self.ue_by_supi(supi)) {
-            return Located::Here(ue);
+            return Some(ue);
         }
-        self.here_or_elsewhere(&kept, here_only)
+        self.restore(&kept)
     }
 
     /// Whether another AMF of the set saved the UE's context last: it took
@@ -312,27 +285,9 @@ impl Amf {
         }
     }
 
-    /// The worker that serves a kept UE, if another of this AMF's and
-    /// alive; else the UE restored here.
-    fn here_or_elsewhere(self: &Arc<Self>, kept: &Kept, here_only: bool) -> Located {
-        let ours = kept.owner() == Some(self.config.guami.pointer);
-        match kept.worker() {
-            Some(slot) if ours && !here_only && self.live_elsewhere(slot) => Located::Elsewhere(slot),
-            _ => self.restore(kept).map_or(Located::Nowhere, Located::Here),
-        }
-    }
-
-    /// The UE an SBI request at `uri` is about, by its SUPI: its task, or a
-    /// redirect to the worker that serves it.
-    pub(crate) async fn ue_for_sbi(self: &Arc<Self>, supi: &str, uri: &http::Uri) -> Option<ForSbi> {
-        match self.ue_by_supi_or_kept(supi, false).await {
-            Located::Here(ue) => Some(ForSbi::Ue(ue)),
-            Located::Nowhere => None,
-            Located::Elsewhere(slot) => match self.redirect(slot, uri) {
-                Some(redirect) => Some(ForSbi::Redirect(redirect)),
-                None => self.ue_by_supi_or_kept(supi, true).await.here().map(ForSbi::Ue),
-            },
-        }
+    /// The task of the UE with this SUPI, for an SBI request about it.
+    pub(crate) async fn ue_for_sbi(self: &Arc<Self>, supi: &str) -> Option<mpsc::Sender<UeEvent>> {
+        self.ue_by_supi_or_kept(supi).await
     }
 
     /// Start a task for a kept UE context, in CM-IDLE.
@@ -361,13 +316,6 @@ impl Amf {
         let _restoring = self.restoring.lock().await;
         if self.ue_by_supi(&supi).is_some() {
             tracing::debug!(%supi, "UE context expired at the UDSF, but a task serves it");
-            return;
-        }
-        if kept.owner() == Some(self.config.guami.pointer)
-            && kept.worker().is_some_and(|slot| self.live_elsewhere(slot))
-        {
-            // That worker's task has its own mobile reachable timer.
-            tracing::debug!(%supi, "UE context expired at the UDSF, but another worker serves it");
             return;
         }
         let (tx, rx) = mpsc::channel(1);

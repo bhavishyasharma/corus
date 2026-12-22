@@ -24,7 +24,6 @@ use corus_sbi_models::{
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
-use crate::udsf::{ForSbi, Located};
 use crate::ue::{N1N2, Reached, UeEvent};
 use crate::{Amf, positioning};
 
@@ -84,10 +83,13 @@ fn context_not_found(ue_context_id: &str) -> SbiError {
 
 /// The UE a UE context ID names (TS 29.518 §6.1.3.2.2): by a 5G-GUTI of
 /// this AMF's (`5g-guti-{MCC}{MNC}{AMF ID}{5G-TMSI}`), or by its SUPI.
-pub(crate) async fn ue_by_context_id(amf: &Arc<Amf>, ue_context_id: &str, uri: &Uri) -> Result<ForSbi, SbiError> {
+pub(crate) async fn ue_by_context_id(
+    amf: &Arc<Amf>,
+    ue_context_id: &str,
+) -> Result<tokio::sync::mpsc::Sender<UeEvent>, SbiError> {
     let Some(guti) = ue_context_id.strip_prefix("5g-guti-") else {
         return amf
-            .ue_for_sbi(ue_context_id, uri)
+            .ue_for_sbi(ue_context_id)
             .await
             .ok_or_else(|| context_not_found(ue_context_id));
     };
@@ -105,19 +107,9 @@ pub(crate) async fn ue_by_context_id(amf: &Arc<Amf>, ue_context_id: &str, uri: &
         .filter(|&at| guti.is_char_boundary(at) && guti[..at].eq_ignore_ascii_case(&ours))
         .and_then(|at| u32::from_str_radix(&guti[at..], 16).ok())
         .ok_or_else(|| context_not_found(ue_context_id))?;
-    match amf.ue_by_tmsi_or_kept(tmsi, false).await {
-        Located::Here(ue) => Ok(ForSbi::Ue(ue)),
-        Located::Elsewhere(slot) => match amf.redirect(slot, uri) {
-            Some(redirect) => Ok(ForSbi::Redirect(redirect)),
-            None => amf
-                .ue_by_tmsi_or_kept(tmsi, true)
-                .await
-                .here()
-                .map(ForSbi::Ue)
-                .ok_or_else(|| context_not_found(ue_context_id)),
-        },
-        Located::Nowhere => Err(context_not_found(ue_context_id)),
-    }
+    amf.ue_by_tmsi_or_kept(tmsi)
+        .await
+        .ok_or_else(|| context_not_found(ue_context_id))
 }
 
 /// `PUT /ue-contexts/{ueContextId}` (TS 29.518 §5.2.2.2.3): an N2
@@ -145,18 +137,10 @@ async fn create_ue_context(
 
 /// `POST /ue-contexts/{ueContextId}/cancel-relocate` (TS 29.518
 /// §5.2.2.2.4): the source AMF cancels the handover; 204.
-async fn cancel_relocate(
-    State(amf): State<Arc<Amf>>,
-    Path(ue_context_id): Path<String>,
-    uri: Uri,
-) -> Result<Response, SbiError> {
-    match ue_by_context_id(&amf, &ue_context_id, &uri).await? {
-        ForSbi::Ue(ue) => {
-            let _ = ue.send(UeEvent::RelocationCancelled).await;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
-        ForSbi::Redirect(redirect) => Ok(redirect),
-    }
+async fn cancel_relocate(State(amf): State<Arc<Amf>>, Path(ue_context_id): Path<String>) -> Result<Response, SbiError> {
+    let ue = ue_by_context_id(&amf, &ue_context_id).await?;
+    let _ = ue.send(UeEvent::RelocationCancelled).await;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `POST /ue-contexts/{ueContextId}/transfer` (TS 29.518 §5.2.2.2.1): the
@@ -166,7 +150,6 @@ async fn cancel_relocate(
 async fn ue_context_transfer(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
-    uri: Uri,
     Multipart { json: data, parts }: Multipart<Value>,
 ) -> Result<Response, SbiError> {
     serde_json::from_value::<UeContextTransferReqData>(data.clone())
@@ -184,10 +167,7 @@ async fn ue_context_transfer(
         .and_then(|id| parts.iter().find(|p| p.content_id == id))
         .map(|p| p.body.clone())
         .ok_or_else(integrity_check_fail)?;
-    let ue = match ue_by_context_id(&amf, &ue_context_id, &uri).await? {
-        ForSbi::Ue(ue) => ue,
-        ForSbi::Redirect(redirect) => return Ok(redirect),
-    };
+    let ue = ue_by_context_id(&amf, &ue_context_id).await?;
     let (reply, context) = tokio::sync::oneshot::channel();
     ue.send(UeEvent::ContextTransfer { request, reply })
         .await
@@ -208,16 +188,12 @@ async fn ue_context_transfer(
 async fn registration_status_update(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
-    uri: Uri,
     Json(data): Json<Value>,
 ) -> Result<Response, SbiError> {
     serde_json::from_value::<UeRegStatusUpdateReqData>(data.clone())
         .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("UeRegStatusUpdateReqData: {e}")))?;
     let transferred = data["transferStatus"] == "TRANSFERRED";
-    let ue = match ue_by_context_id(&amf, &ue_context_id, &uri).await? {
-        ForSbi::Ue(ue) => ue,
-        ForSbi::Redirect(redirect) => return Ok(redirect),
-    };
+    let ue = ue_by_context_id(&amf, &ue_context_id).await?;
     let (reply, done) = tokio::sync::oneshot::channel();
     ue.send(UeEvent::TransferStatus { transferred, reply })
         .await
@@ -239,7 +215,6 @@ async fn registration_status_update(
 async fn n1n2_message_transfer(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
-    uri: Uri,
     Multipart { json: data, parts }: Multipart<Value>,
 ) -> Result<Response, SbiError> {
     // Check the body against its model.
@@ -314,9 +289,8 @@ async fn n1n2_message_transfer(
         SNssai::new(sst as u8, sd)
     });
 
-    let ue = match amf.ue_for_sbi(&ue_context_id, &uri).await {
-        Some(ForSbi::Ue(ue)) => ue,
-        Some(ForSbi::Redirect(redirect)) => return Ok(redirect),
+    let ue = match amf.ue_for_sbi(&ue_context_id).await {
+        Some(ue) => ue,
         None => {
             return Err(SbiError::new(
                 Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),

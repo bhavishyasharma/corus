@@ -172,8 +172,6 @@ impl Function for Amf {
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
-            worker: ctx.listen.worker,
-            worker_name: ctx.listen.worker_name.clone(),
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             ausf: vs.ausf,
             smf: vs.smf,
@@ -200,10 +198,6 @@ impl Function for Amf {
     fn run(&self, config: Config, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>> {
         Box::pin(crate::run(config, stop))
     }
-
-    fn run_on(&self, config: Config, stop: BoxFuture<()>, store: corus_mns::Store) -> BoxFuture<anyhow::Result<()>> {
-        Box::pin(crate::run_on(config, stop, store))
-    }
 }
 
 #[cfg(test)]
@@ -220,9 +214,8 @@ mod tests {
     }
 
     /// In its VNF's pod, the AMF listens on all addresses at the ports the
-    /// VNFD declares, advertising the managed SBI address to the NRF and
-    /// its pod's address to the gNBs; a managed port the VNFD doesn't
-    /// declare is refused.
+    /// VNFD declares, advertising the managed SBI address to the NRF; a
+    /// managed port the VNFD doesn't declare is refused.
     #[test]
     fn in_a_pod() {
         use corus_mns::host::{Listen, Settings, derive_seed_with};
@@ -236,8 +229,7 @@ mod tests {
             listen: Listen {
                 any: true,
                 ports: [("sbi".to_string(), sbi), ("n2".to_string(), n2.port())].into(),
-                worker: Some("10.42.0.7".parse().unwrap()),
-                worker_name: Some("10-42-0-7.corus-amf-workers.vnf-amf.svc".into()),
+                ..Listen::default()
             },
             ..Settings::default()
         };
@@ -247,12 +239,6 @@ mod tests {
         assert!(config.n2.bind.ip().is_unspecified());
         assert_eq!(config.n2.bind.port(), n2.port());
         assert_eq!(config.nrf.unwrap().advertise, Some(sap.ip()));
-        // Its own address, for its own TNL associations.
-        assert_eq!(config.worker, Some("10.42.0.7".parse().unwrap()));
-        assert_eq!(
-            config.worker_name.as_deref(),
-            Some("10-42-0-7.corus-amf-workers.vnf-amf.svc")
-        );
 
         let refused = derive_seed_with(Amf, &me, settings(sap.port() + 1)).unwrap_err();
         assert!(refused.to_string().contains("ManagedNFService"), "{refused}");

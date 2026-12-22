@@ -26,13 +26,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{CancelPosInfo, RequestLocInfo, RequestPosInfo};
-use http::{StatusCode, Uri};
+use http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use crate::Amf;
 use crate::comm::ue_by_context_id;
 use crate::mt::{context_gone, not_reachable};
-use crate::udsf::ForSbi;
 use crate::ue::reach::{self, Whereabouts};
 
 pub const BASE_PATH: &str = "/namf-loc/v1";
@@ -64,9 +63,9 @@ fn positioning_failed(detail: impl Into<String>) -> SbiError {
     )
 }
 
-/// The UE's task, or the worker that serves it.
-async fn ue(amf: &Arc<Amf>, ue_context_id: &str, uri: &Uri) -> Result<ForSbi, SbiError> {
-    ue_by_context_id(amf, ue_context_id, uri).await
+/// The UE's task.
+async fn ue(amf: &Arc<Amf>, ue_context_id: &str) -> Result<tokio::sync::mpsc::Sender<crate::ue::UeEvent>, SbiError> {
+    ue_by_context_id(amf, ue_context_id).await
 }
 
 /// A TS 29.571 `UserLocation` for where the UE was found, with how long
@@ -86,15 +85,11 @@ fn user_location(whereabouts: &Whereabouts) -> Option<Value> {
 async fn provide_location_info(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
-    uri: Uri,
     Json(data): Json<Value>,
 ) -> Result<Response, SbiError> {
     let request = serde_json::from_value::<RequestLocInfo>(data)
         .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("RequestLocInfo: {e}")))?;
-    let ue = match ue(&amf, &ue_context_id, &uri).await? {
-        ForSbi::Ue(ue) => ue,
-        ForSbi::Redirect(redirect) => return Ok(redirect),
-    };
+    let ue = ue(&amf, &ue_context_id).await?;
     let current = request.req_current_loc == Some(true);
     let wait = reach::paging_time(amf.config.timers.t3513).max(DIRECT_REPORT_WAIT);
     let (whereabouts, located_now) = match current {
@@ -247,7 +242,6 @@ fn input_data(amf: &Amf, request: &Map<String, Value>, ue: &Whereabouts) -> Valu
 async fn provide_positioning_info(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
-    uri: Uri,
     Json(data): Json<Value>,
 ) -> Result<Response, SbiError> {
     serde_json::from_value::<RequestPosInfo>(data.clone())
@@ -259,10 +253,7 @@ async fn provide_positioning_info(
             "deferred location for UE availability is not supported",
         ));
     }
-    let ue = match ue(&amf, &ue_context_id, &uri).await? {
-        ForSbi::Ue(ue) => ue,
-        ForSbi::Redirect(redirect) => return Ok(redirect),
-    };
+    let ue = ue(&amf, &ue_context_id).await?;
     let wait = reach::paging_time(amf.config.timers.t3513);
     let Some(whereabouts) = reach::reach(&ue, true, false, wait).await else {
         if request["lcsLocation"] == "CURRENT_OR_LAST_KNOWN_LOCATION" {
@@ -311,14 +302,11 @@ async fn provide_positioning_info(
 async fn cancel_location(
     State(amf): State<Arc<Amf>>,
     Path(ue_context_id): Path<String>,
-    uri: Uri,
     Json(data): Json<Value>,
 ) -> Result<Response, SbiError> {
     serde_json::from_value::<CancelPosInfo>(data.clone())
         .map_err(|e| SbiError::new(Cause::InvalidMsgFormat, format!("CancelPosInfo: {e}")))?;
-    if let ForSbi::Redirect(redirect) = ue(&amf, &ue_context_id, &uri).await? {
-        return Ok(redirect);
-    }
+    ue(&amf, &ue_context_id).await?;
     let reference = data["ldrReference"].as_str().unwrap_or_default().to_string();
     let known = amf.deferred_locations.lock().unwrap().remove(&reference);
     let lmf = match known {

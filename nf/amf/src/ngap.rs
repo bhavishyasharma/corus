@@ -1153,56 +1153,6 @@ pub fn read_transport_layer_address(a: &TransportLayerAddress) -> Option<std::ne
     }
 }
 
-/// AMF CONFIGURATION UPDATE (TS 38.413 §8.7.3) that only changes the AMF's
-/// TNL associations: the NG-RAN node sets one up to each address of `add`,
-/// for UE-associated and non-UE-associated signalling alike and with equal
-/// weight, and releases those to `remove`.
-pub fn amf_configuration_update(add: &[std::net::IpAddr], remove: &[std::net::IpAddr]) -> NGAP_PDU {
-    use AMFConfigurationUpdateProtocolIEs_EntryValue as V;
-    let mut entries = Vec::new();
-    if !add.is_empty() {
-        let items = add
-            .iter()
-            .map(|ip| AMF_TNLAssociationToAddItem {
-                amf_tnl_association_address: CPTransportLayerInformation::EndpointIPAddress(transport_layer_address(
-                    *ip,
-                )),
-                tnl_association_usage: Some(TNLAssociationUsage(TNLAssociationUsage::BOTH)),
-                tnl_address_weight_factor: TNLAddressWeightFactor(1),
-                ie_extensions: None,
-            })
-            .collect();
-        entries.push(AMFConfigurationUpdateProtocolIEs_Entry {
-            id: ProtocolIE_ID(ID_AMF_TNL_ASSOCIATION_TO_ADD_LIST),
-            criticality: Criticality(Criticality::REJECT),
-            value: V::Id_AMF_TNLAssociationToAddList(AMF_TNLAssociationToAddList(items)),
-        });
-    }
-    if !remove.is_empty() {
-        let items = remove
-            .iter()
-            .map(|ip| AMF_TNLAssociationToRemoveItem {
-                amf_tnl_association_address: CPTransportLayerInformation::EndpointIPAddress(transport_layer_address(
-                    *ip,
-                )),
-                ie_extensions: None,
-            })
-            .collect();
-        entries.push(AMFConfigurationUpdateProtocolIEs_Entry {
-            id: ProtocolIE_ID(ID_AMF_TNL_ASSOCIATION_TO_REMOVE_LIST),
-            criticality: Criticality(Criticality::REJECT),
-            value: V::Id_AMF_TNLAssociationToRemoveList(AMF_TNLAssociationToRemoveList(items)),
-        });
-    }
-    initiating(
-        ID_AMF_CONFIGURATION_UPDATE,
-        Criticality::REJECT,
-        InitiatingMessageValue::Id_AMFConfigurationUpdate(AMFConfigurationUpdate {
-            protocol_i_es: AMFConfigurationUpdateProtocolIEs(entries),
-        }),
-    )
-}
-
 /// OVERLOAD START (TS 38.413 §8.7.6): the AMF is overloaded; the NG-RAN
 /// node is to act as `action` says (TS 38.413 §9.3.1.105), cutting the
 /// signalling it sends by `reduction` percent if given (§9.3.1.106).

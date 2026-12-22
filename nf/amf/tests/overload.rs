@@ -121,7 +121,7 @@ async fn a_service_request_for_data_is_rejected_in_overload() {
     assert_eq!(reject.ies.get(iei::T3346), Some(&ONE_MINUTE[..]));
 }
 
-/// The last worker of the AMF goes: its gNBs are told its GUAMI is
+/// The AMF goes: its gNBs are told its GUAMI is
 /// unavailable.
 #[tokio::test]
 async fn the_gnbs_learn_the_amf_is_gone() {

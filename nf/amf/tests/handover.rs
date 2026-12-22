@@ -1319,7 +1319,7 @@ const TARGET_SET: u16 = 2;
 
 /// A UE registered on gNB 1 with PDU session 1 set up, and gNB 2 served by
 /// an AMF of another set.
-async fn connected_with_target_amf() -> (Setup, Worker) {
+async fn connected_with_target_amf() -> (Setup, OtherAmf) {
     let mut core = Core::start_with_smf().await;
     let b = core.another_amf(|c| c.guami.set_id = TARGET_SET).await;
     let target = b.connect_gnb("gnb-2", TARGET_GNB).await;
