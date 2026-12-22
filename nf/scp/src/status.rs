@@ -7,9 +7,6 @@
 //!   (its certificate names the type, or in cleartext) drops what the SCP
 //!   found of the NF and its type; the next request discovers again. One
 //!   for a subscription that is not the SCP's is 404 (§5.2.2.6.2).
-//! - Each worker subscribes for itself, at its own address
-//!   ([`crate::Config::worker_name`]): a notification is for the worker
-//!   whose subscription it is.
 //! - A subscription is renewed before it expires (`PATCH` of its
 //!   `validityTime`, §5.2.2.5.6), made again if the NRF no longer knows it,
 //!   and removed when the SCP stops.
@@ -117,23 +114,6 @@ fn parse_time(v: &Value) -> Option<SystemTime> {
     Some(t.with_timezone(&chrono::Utc).into())
 }
 
-/// Where this worker is reached alone (by its name; in cleartext, by its
-/// address too: a certificate names no addresses), else the SCP's apiRoot:
-/// the notifications for its subscriptions are its own, which another
-/// worker would refuse (404), losing them.
-fn callback_root(scp: &Scp) -> String {
-    let Some(ip) = scp.config.worker else {
-        return scp.api_root.clone();
-    };
-    let scheme = corus_sbi::tls::scheme();
-    let port = scp.config.sbi.bind.port();
-    match &scp.config.worker_name {
-        Some(name) => format!("{scheme}://{name}:{port}"),
-        None if scheme == "http" => format!("{scheme}://{}", std::net::SocketAddr::new(ip, port)),
-        None => scp.api_root.clone(),
-    }
-}
-
 /// Make the subscription to `nf_type` at the NRF (NFStatusSubscribe).
 async fn subscribe(scp: &Arc<Scp>, nf_type: &str) {
     let Some(nrf) = &scp.config.nrf else {
@@ -141,7 +121,7 @@ async fn subscribe(scp: &Arc<Scp>, nf_type: &str) {
     };
     let url = format!("{}/nnrf-nfm/v1/subscriptions", nrf.api_root.trim_end_matches('/'));
     let data = json!({
-        "nfStatusNotificationUri": format!("{}{CALLBACK_PATH}", callback_root(scp)),
+        "nfStatusNotificationUri": format!("{}{CALLBACK_PATH}", scp.api_root),
         "subscrCond": { "nfType": nf_type },
         "reqNfType": "SCP",
         "reqNfInstanceId": scp.nf_instance_id,

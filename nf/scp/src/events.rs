@@ -7,9 +7,10 @@
 //!   `SERVICE_SIGNALLING_CHARACTERISTICS`, with filters (`filterConfigs`:
 //!   NF type, NF instances, service names and service instances; reporting
 //!   thresholds). The expiry is the consumer's, at most a day ahead, which
-//!   the SCP returns if it cut it. The workers keep them in their store
-//!   ([`corus_mns::Peers`]), so any worker answers for any of them. A
-//!   time window and a target NF set are not supported (400).
+//!   the SCP returns if it cut it. They live in the SCP's memory: a
+//!   restart loses them, which its NRF profile's `recoveryTime` announces
+//!   (TS 23.527 §6.2.3; ADR 0006 §6). A time window and a target NF set
+//!   are not supported (400).
 //! - **What is counted**, per producer (its NF instance and service, as the
 //!   SCP picked or found it) and per consumer with an NF instance ID in its
 //!   certificate: requests received from it and sent to it; the answers,
@@ -19,8 +20,7 @@
 //!   caused; whether the last request reached it; the average response
 //!   time.
 //! - **Reports**: periodic (the SCP's `event-report-period`, a minute by
-//!   default). Each worker counts its own requests; one, the lowest slot,
-//!   adds up the period's counts of all and notifies each subscriber of
+//!   default): the SCP notifies each subscriber of the period's counts of
 //!   the producers and consumers its filters select that had traffic. With
 //!   a threshold, only those over it: transactions above
 //!   `reportingThreshold`, further than `devFromAveTh` from the average of
@@ -56,11 +56,6 @@ pub const MAX_EXPIRY: Duration = Duration::from_secs(24 * 3600);
 /// How often reports are sent without `event-report-period`.
 pub const DEFAULT_PERIOD: Duration = Duration::from_secs(60);
 
-/// The workers' records: subscriptions; each worker's counts (by slot);
-/// and those reported, from which the next period starts (one record).
-const SUBSCRIPTION: &str = "nscp-ee-subscription";
-const COUNTS: &str = "nscp-ee-counts";
-const REPORTED: &str = "nscp-ee-reported";
 /// The weight of a period in the average `devFromAveTh` compares with.
 const AVERAGE_WEIGHT: f64 = 0.25;
 
@@ -97,12 +92,6 @@ struct Counts {
     active: Option<bool>,
 }
 
-fn add_map(to: &mut BTreeMap<String, u64>, from: &BTreeMap<String, u64>) {
-    for (k, v) in from {
-        *to.entry(k.clone()).or_default() += v;
-    }
-}
-
 fn minus_map(now: &BTreeMap<String, u64>, before: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
     now.iter()
         .map(|(k, v)| (k.clone(), v.saturating_sub(before.get(k).copied().unwrap_or(0))))
@@ -111,7 +100,7 @@ fn minus_map(now: &BTreeMap<String, u64>, before: &BTreeMap<String, u64>) -> BTr
 }
 
 impl Counts {
-    /// What was counted since `before` (cumulative counts of one worker).
+    /// What was counted since `before` (cumulative counts).
     fn since(&self, before: &Counts) -> Counts {
         Counts {
             received: self.received.saturating_sub(before.received),
@@ -124,23 +113,6 @@ impl Counts {
             responses: self.responses.saturating_sub(before.responses),
             active: self.active,
         }
-    }
-
-    /// Another worker's counts of the same target.
-    fn add(&mut self, other: &Counts) {
-        self.received += other.received;
-        self.sent += other.sent;
-        self.succeeded += other.succeeded;
-        add_map(&mut self.failed, &other.failed);
-        add_map(&mut self.scp_failed, &other.scp_failed);
-        add_map(&mut self.reselected, &other.reselected);
-        self.response_ms += other.response_ms;
-        self.responses += other.responses;
-        // Reached by any worker, it is active.
-        self.active = match (self.active, other.active) {
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            (a, b) => a.or(b),
-        };
     }
 
     fn transactions(&self) -> u64 {
@@ -215,49 +187,32 @@ impl Counts {
 
 type Table = BTreeMap<Target, Counts>;
 
-fn table_to_json(t: &Table) -> Value {
-    t.iter().map(|(k, v)| json!([k, v])).collect()
-}
-
-fn table_of(v: &Value) -> Table {
-    serde_json::from_value::<Vec<(Target, Counts)>>(v.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
-}
-
-/// A worker's statistics (counted since it started), and, while it
-/// reports, the averages of the periods.
+/// The SCP's statistics (counted since it started), the subscriptions,
+/// and the averages of the periods.
+#[derive(Default)]
 pub struct Events {
     counts: Mutex<Table>,
-    /// This worker's run, telling its counts from those of a worker before
-    /// it in its slot.
-    incarnation: String,
+    /// The counts at the last report, from which the next period starts.
+    reported: Mutex<Table>,
+    /// The subscriptions by ID: `{ subscription, owner }`.
+    subscriptions: Mutex<BTreeMap<String, Value>>,
     /// The average transactions per period, by subscription and target.
     averages: Mutex<HashMap<(String, Target), f64>>,
 }
 
 impl std::fmt::Debug for Events {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Events")
-            .field("incarnation", &self.incarnation)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for Events {
-    fn default() -> Self {
-        Events {
-            counts: Mutex::default(),
-            incarnation: uuid::Uuid::new_v4().to_string(),
-            averages: Mutex::default(),
-        }
+        f.debug_struct("Events").finish_non_exhaustive()
     }
 }
 
 impl Events {
     fn counts(&self) -> std::sync::MutexGuard<'_, Table> {
         self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn subscriptions(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Value>> {
+        self.subscriptions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A request received from a consumer.
@@ -412,10 +367,6 @@ fn grant(requested: &Value) -> Result<(SystemTime, bool), SbiError> {
     Ok(if t > latest { (latest, false) } else { (t, true) })
 }
 
-fn store_error(e: anyhow::Error) -> SbiError {
-    SbiError::new(Cause::SystemFailure, format!("the SCP's store: {e}"))
-}
-
 /// The owner a request's client is: its certificate's NF instance.
 fn owner_of(client: &ClientIdentity) -> Option<String> {
     match client {
@@ -424,12 +375,12 @@ fn owner_of(client: &ClientIdentity) -> Option<String> {
     }
 }
 
-async fn subscription(scp: &Scp, id: &str, client: &ClientIdentity) -> Result<Value, SbiError> {
-    let peers = scp.peers();
-    let record = peers
-        .get(SUBSCRIPTION, id)
-        .await
-        .map_err(store_error)?
+fn subscription(scp: &Scp, id: &str, client: &ClientIdentity) -> Result<Value, SbiError> {
+    let record = scp
+        .events
+        .subscriptions()
+        .get(id)
+        .cloned()
         .filter(|r| parse_time(&r["subscription"]["expiry"]).is_none_or(|t| t > SystemTime::now()))
         .ok_or_else(|| SbiError::without_cause(StatusCode::NOT_FOUND, format!("no subscription {id}")))?;
     if let (Some(owner), Some(client)) = (record["owner"].as_str(), owner_of(client))
@@ -453,14 +404,9 @@ pub async fn create(
     let (expiry, _) = grant(&s["expiry"])?;
     s["expiry"] = json!(rfc3339(expiry));
     let id = uuid::Uuid::new_v4().to_string();
-    scp.peers()
-        .put(
-            SUBSCRIPTION,
-            &id,
-            &json!({ "subscription": s, "owner": owner_of(&client) }),
-        )
-        .await
-        .map_err(store_error)?;
+    scp.events
+        .subscriptions()
+        .insert(id.clone(), json!({ "subscription": s, "owner": owner_of(&client) }));
     let location = format!("{}{SUBSCRIPTIONS}/{id}", scp.api_root);
     tracing::info!(subscription = %id, notify = %s["eventNotifyUri"], "SCP event exposure subscribed");
     Ok((
@@ -479,7 +425,7 @@ pub async fn modify(
     Path(id): Path<String>,
     Json(ops): Json<Vec<PatchItem>>,
 ) -> Result<Response, SbiError> {
-    let mut record = subscription(&scp, &id, &client).await?;
+    let mut record = subscription(&scp, &id, &client)?;
     let before = record["subscription"].clone();
     let mut s: Value = corus_sbi::apply_patch(&before, &ops)?;
     check(&s)?;
@@ -494,7 +440,7 @@ pub async fn modify(
     };
     s["expiry"] = json!(rfc3339(expiry));
     record["subscription"] = s;
-    scp.peers().put(SUBSCRIPTION, &id, &record).await.map_err(store_error)?;
+    scp.events.subscriptions().insert(id, record);
     Ok(if as_asked {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -508,8 +454,8 @@ pub async fn delete(
     client: ClientIdentity,
     Path(id): Path<String>,
 ) -> Result<Response, SbiError> {
-    subscription(&scp, &id, &client).await?;
-    scp.peers().remove(SUBSCRIPTION, &id).await.map_err(store_error)?;
+    subscription(&scp, &id, &client)?;
+    scp.events.subscriptions().remove(&id);
     tracing::info!(subscription = %id, "SCP event exposure unsubscribed");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -598,75 +544,49 @@ fn notification(
     })
 }
 
-/// Every period: publish this worker's counts; and, if it is the one that
-/// reports, add up the workers' and notify the subscribers.
+/// Every period: notify the subscribers of what was counted since the
+/// last.
 pub async fn report(scp: std::sync::Arc<Scp>) {
     let period = scp.config.event_report_period();
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        if let Err(e) = report_once(&scp).await {
-            tracing::warn!(error = %e, "SCP event reports: the store");
-        }
+        report_once(&scp);
     }
 }
 
-async fn report_once(scp: &std::sync::Arc<Scp>) -> anyhow::Result<()> {
+fn report_once(scp: &std::sync::Arc<Scp>) {
     let events = &scp.events;
-    let peers = scp.peers();
-    let slot = peers.slot();
-    let mine = table_to_json(&events.counts());
-    peers
-        .put(
-            COUNTS,
-            &slot.to_string(),
-            &json!({ "incarnation": events.incarnation, "counts": mine }),
-        )
-        .await?;
-    let members = peers.members().borrow().clone();
-    if members.keys().next() != Some(&slot) {
-        // Another reports; the averages start again if this one does.
-        events.averages.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        return Ok(());
-    }
     let now = SystemTime::now();
-    let subscriptions = peers.list(SUBSCRIPTION).await?;
-    let all_counts = peers.list(COUNTS).await?;
-
-    // The period's counts: each live worker's since it was last
-    // reported (all of a worker's that was not, such as a new one's).
-    let mut reported = peers.get(REPORTED, "all").await?.unwrap_or_else(|| json!({}));
-    let mut period = Table::new();
-    for (worker, record) in &all_counts {
-        if !worker.parse::<u16>().is_ok_and(|w| members.contains_key(&w)) {
-            continue;
-        }
-        let incarnation = &record["incarnation"];
-        let previous = Some(&reported[worker])
-            .filter(|r| r["incarnation"] == *incarnation)
-            .map(|r| table_of(&r["counts"]))
-            .unwrap_or_default();
-        for (target, c) in table_of(&record["counts"]) {
-            let c = match previous.get(&target) {
-                Some(before) => c.since(before),
-                None => c,
-            };
-            if !c.is_quiet() {
-                period.entry(target).or_default().add(&c);
+    // The period's counts: what was counted since the last report.
+    let counts = events.counts().clone();
+    let period: Table = {
+        let mut reported = events.reported.lock().unwrap_or_else(|e| e.into_inner());
+        let period = counts
+            .iter()
+            .map(|(target, c)| match reported.get(target) {
+                Some(before) => (target.clone(), c.since(before)),
+                None => (target.clone(), c.clone()),
+            })
+            .filter(|(_, c)| !c.is_quiet())
+            .collect();
+        *reported = counts;
+        period
+    };
+    let subscriptions = {
+        let mut all = events.subscriptions();
+        all.retain(|id, record| {
+            let expired = parse_time(&record["subscription"]["expiry"]).is_some_and(|t| t <= now);
+            if expired {
+                tracing::info!(subscription = %id, "SCP event exposure subscription expired");
             }
-        }
-        reported[worker] = record.clone();
-    }
-    peers.put(REPORTED, "all", &reported).await?;
-
+            !expired
+        });
+        all.clone()
+    };
     for (id, record) in subscriptions {
         let s = &record["subscription"];
-        if parse_time(&s["expiry"]).is_some_and(|t| t <= now) {
-            peers.remove(SUBSCRIPTION, &id).await?;
-            tracing::info!(subscription = %id, "SCP event exposure subscription expired");
-            continue;
-        }
         let n = notification(
             &id,
             s,
@@ -691,7 +611,6 @@ async fn report_once(scp: &std::sync::Arc<Scp>) -> anyhow::Result<()> {
             }
         });
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -749,15 +668,12 @@ mod tests {
         assert_eq!(info["connectionStatus"], "INACTIVE");
         assert_eq!(info["avgResponseTimeToNF"], 20);
 
-        // Since a previous snapshot, and across workers.
+        // Since a previous snapshot.
         let mut later = counts[&a].clone();
         later.sent += 2;
         later.succeeded += 2;
         let d = later.since(&counts[&a]);
         assert_eq!((d.sent, d.succeeded, d.failures()), (2, 2, 0));
-        let mut sum = d.clone();
-        sum.add(&counts[&a]);
-        assert_eq!(sum.sent, 5);
 
         // Filters and thresholds.
         let s = json!({

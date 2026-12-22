@@ -169,8 +169,6 @@ pub struct Scp {
     targets: Mutex<std::collections::HashSet<String>>,
     /// What it forwarded, for event exposure.
     pub events: events::Events,
-    /// This worker among the SCP's workers, sharing their store.
-    peers: corus_mns::peers::Peers,
 }
 
 impl std::fmt::Debug for Scp {
@@ -420,11 +418,6 @@ impl Scp {
             }
         }
         None
-    }
-
-    /// This worker among the SCP's workers.
-    pub(crate) fn peers(&self) -> &corus_mns::peers::Peers {
-        &self.peers
     }
 
     fn discovered(&self) -> std::sync::MutexGuard<'_, HashMap<String, Discovered>> {
@@ -694,37 +687,7 @@ pub async fn serve_with<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    serve_on(listener, config, shutdown, corus_mns::Store::memory(), started).await
-}
-
-/// [`run`], as one of the SCP's workers on `store`, which they share
-/// event exposure subscriptions and counts through.
-pub async fn run_on<F>(config: Config, shutdown: F, store: corus_mns::Store) -> anyhow::Result<()>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    let listener = TcpListener::bind(config.sbi.bind)
-        .await
-        .with_context(|| format!("binding {}", config.sbi.bind))?;
-    serve_on(listener, config, shutdown, store, |_| {}).await
-}
-
-/// The most workers an SCP has.
-const SLOTS: u16 = 16;
-
-/// [`serve_with`], as one of the SCP's workers on `store`.
-pub async fn serve_on<F>(
-    listener: TcpListener,
-    config: Config,
-    shutdown: F,
-    store: corus_mns::Store,
-    started: impl FnOnce(Arc<Scp>),
-) -> anyhow::Result<()>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
     let local = listener.local_addr()?;
-    let peers = store.peers(serde_json::json!({}), SLOTS).await;
     let nf_instance_id = config
         .nrf
         .as_ref()
@@ -763,7 +726,6 @@ where
         forwarded: AtomicUsize::new(0),
         targets: Mutex::default(),
         events: events::Events::default(),
-        peers,
     });
     started(scp.clone());
     tracing::info!(addr = %local, %nf_instance_id, "SCP serving SBI");

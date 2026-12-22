@@ -7,8 +7,6 @@
 //!   or vendor data `corus-scp` (`nrf-api-root`).
 //! - Event exposure (TS 29.570): how often reports are sent, vendor data
 //!   `event-report-period` (seconds; a minute without).
-//! - Its workers share the NF's store: event exposure subscriptions and
-//!   what each counted.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
@@ -47,18 +45,12 @@ impl Function for Scp {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
             nrf: host::nrf_config(&ctx, sap.ip(), None)?,
-            worker: ctx.listen.worker,
-            worker_name: ctx.listen.worker_name.clone(),
             event_report_period_ms: vs.event_report_period.map(|s| s.saturating_mul(1000)),
         })
     }
 
     fn run(&self, config: Config, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>> {
         Box::pin(crate::run(config, stop))
-    }
-
-    fn run_on(&self, config: Config, stop: BoxFuture<()>, store: corus_mns::Store) -> BoxFuture<anyhow::Result<()>> {
-        Box::pin(crate::run_on(config, stop, store))
     }
 }
 
