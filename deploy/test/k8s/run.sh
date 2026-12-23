@@ -49,7 +49,13 @@
 # the BGCF and the IBCF, another network (corus-test-sip-peer, a pod of its
 # own) borders on the IBCF: the first UE calls a number of it, through
 # the BGCF and the IBCF, and it calls the second UE through the IBCF,
-# which hides the IMS's topology from it.
+# which hides the IMS's topology from it. With the MRF, whose media is a
+# bridge network beside N6 like Gm, and the MMTel AS: the first UE, barred
+# from calling other countries, calls one and hears the MRF's announcement
+# as early media before the 603; then it creates a conference at the AS
+# (the focus), brings the second UE in with a REFER, each hears the
+# other's tone through the MRF's mix, and it takes the second out and
+# leaves.
 # The NRF's certificate is renewed: it serves the new one without a
 # restart. Each NF keeps its managed objects in its ConfigMap, which only
 # its own service account may use (ADR 0006 §6).
@@ -143,7 +149,7 @@ chmod 600 "$KUBECONFIG"
 k() { kubectl "$@"; }
 # The NFs in the order the EM configures them: the NRF first, the SCP that
 # the others' requests go through, then the rest.
-ORDER="upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as scscf icscf pcscf bgcf ibcf smf amf"
+ORDER="upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mrf mmtel-as scscf icscf pcscf bgcf ibcf smf amf"
 # The UPF's addresses on the test's N3 and N6 networks.
 UPF_N3=10.210.3.10; UPF_N6=10.210.6.10; DN_GATEWAY=10.210.6.1
 # The test gNBs' addresses on N3: the first's (TA 1) and the second's
@@ -152,6 +158,8 @@ GNB_N3=10.210.3.20; GNB2_N3=10.210.3.21
 # The P-CSCF's Gm address: on the N6 bridge, which UEs in the IMS DNN reach
 # through the UPF (as the data network).
 PCSCF_GM=10.210.6.30
+# The MRF's media address: on the N6 bridge too, for the UEs' RTP.
+MRF_MEDIA=10.210.6.31
 # The HSS's Ud password, which the UDR admits (both VNFs' deployment
 # settings), for this run.
 UD_PASSWORD=$(openssl rand -hex 16)
@@ -311,6 +319,21 @@ spec:
 NAD
     values=(--set networks.gm.name=gm --set "networks.gm.ips={$PCSCF_GM/24}")
   fi
+  if [ "$nf" = mrf ]; then
+    # Its media on the N6 bridge, with the UEs' pool behind the UPF's N6
+    # address, as the P-CSCF's Gm.
+    k create namespace vnf-mrf >/dev/null
+    k apply -f - >/dev/null <<NAD
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata: { name: media, namespace: vnf-mrf }
+spec:
+  config: '{"cniVersion": "0.3.1", "name": "corus-n6", "type": "bridge", "bridge": "corus-n6",
+    "capabilities": {"ips": true}, "ipam": {"type": "host-local", "ranges": [[{"subnet": "10.210.6.0/24"}]],
+    "routes": [{"dst": "10.45.0.0/16", "gw": "$UPF_N6"}]}}'
+NAD
+    values=(--set networks.media.name=media --set "networks.media.ips={$MRF_MEDIA/24}")
+  fi
   # The Ud credentials: the operator's, set alike in both VNFs.
   if [ "$nf" = udr ]; then
     printf 'settings:\n  udFrontEnds: %s\n' "'[{ name = \"cn=hss-1\", password = \"$UD_PASSWORD\" }]'" > "$WORK/udr-values.yaml"
@@ -421,7 +444,7 @@ em() { # <nf> <curl args…>: the EM's request to the NF's MnS, through its port
 # The CSCFs' and the MMTel AS's names, at their sip Services.
 ims_hosts() {
   local out="{}" nf host
-  for nf in icscf scscf pcscf mmtel-as bgcf ibcf; do
+  for nf in icscf scscf pcscf mmtel-as bgcf ibcf mrf; do
     has "$nf" || continue
     host=$nf; [ "$nf" = mmtel-as ] && host=mmtel
     out=$(echo "$out" | jq --arg h "$host.$IMS_DOMAIN" --arg ip "$(svc_ip "$nf" sip)" '. + {($h): [$ip]}')
@@ -507,20 +530,23 @@ for nf in $NFS; do
   # its Gm address), the CSCFs named by those Services, the S-CSCF's and the
   # P-CSCF's trust domain the cluster's pods; the HSS's Ud at the UDR's ud
   # Service; the P-CSCF's N5 notifications at its SBI; the MMTel AS's Ut at
-  # its ut Service, on 8443.
-  case "$nf" in hss|scscf|icscf|pcscf|mmtel-as|bgcf|ibcf)
-    case "$nf" in pcscf) bind="$PCSCF_GM:5060" ;; icscf|scscf|mmtel-as|bgcf|ibcf) bind="$(svc_ip "$nf" sip):5060" ;; *) bind="" ;; esac
+  # its ut Service, on 8443; the MRF's media at its address on the N6
+  # bridge.
+  case "$nf" in hss|scscf|icscf|pcscf|mmtel-as|bgcf|ibcf|mrf)
+    case "$nf" in pcscf) bind="$PCSCF_GM:5060" ;; icscf|scscf|mmtel-as|bgcf|ibcf|mrf) bind="$(svc_ip "$nf" sip):5060" ;; *) bind="" ;; esac
     ud=""; has udr && ud="$(svc_ip udr ud):389"
     n5=""; has pcscf && n5="$(svc_ip pcscf sbi):443"
     ut=""; [ "$nf" = mmtel-as ] && ut="$(svc_ip mmtel-as ut):8443"
-    sed 's/:4060/:5060/g; s/:6060/:5060/g; s/:7060/:5060/g; s/:8060/:5060/g; s/:9060/:5060/g' "$WORK/$nf.json" \
-      | jq --argjson hosts "$(ims_hosts)" --arg bind "$bind" --arg pods "$POD_CIDR" --arg ud "$ud" --arg n5 "$n5" --arg ut "$ut" '
+    sed 's/:4060/:5060/g; s/:6060/:5060/g; s/:7060/:5060/g; s/:8060/:5060/g; s/:9060/:5060/g; s/:9160/:5060/g' "$WORK/$nf.json" \
+      | jq --argjson hosts "$(ims_hosts)" --arg bind "$bind" --arg pods "$POD_CIDR" --arg ud "$ud" --arg n5 "$n5" --arg ut "$ut" \
+        --arg media "$MRF_MEDIA" '
         (.. | objects | select(has("vsData")) | .vsData) |= (
           (if has("sip") then .sip.hosts = $hosts | .sip.bind = $bind else . end)
           | (if .sip.trusted then .sip.trusted = [$pods] else . end)
           | (if has("ud") then .ud.addr = $ud else . end)
           | (if has("n5") then .n5.bind = $n5 else . end)
-          | (if has("ut") then .ut.bind = $ut else . end))' > "$WORK/$nf.ims.json"
+          | (if has("ut") then .ut.bind = $ut else . end)
+          | (if has("media") then .media.bind = $media else . end))' > "$WORK/$nf.ims.json"
     mv "$WORK/$nf.ims.json" "$WORK/$nf.json"
   esac
   # The IBCF: the home network is the cluster's pods, the IMS NFs' sip
@@ -767,7 +793,7 @@ POD
       local f nf
       trap - ERR; set +e
       for f in "$WORK"/ims-ue*.log "$WORK"/peer-*.log; do [ -s "$f" ] && sed "s/^/  $(basename "$f" .log): /" "$f"; done
-      for nf in pcscf icscf scscf mmtel-as bgcf ibcf hss udm pcf ausf aanf; do
+      for nf in pcscf icscf scscf mmtel-as mrf bgcf ibcf hss udm pcf ausf aanf; do
         k -n "vnf-$nf" logs "deploy/corus-$nf" --tail=400 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
           | grep -v "store cannot be reached" | tail -12 | cut -c1-300 | sed "s/^/  $nf: /"
       done
@@ -861,6 +887,54 @@ POD
       echo "$challenge" | grep -qE "^HTTP/[0-9.]+ 401" || fail "Ut did not challenge: $(echo "$challenge" | head -1)"
       echo "$challenge" | grep -qi "realm=\"3GPP-bootstrapping-akma@$UT_FQDN\"" || fail "Ut's challenge is not for AKMA digest"
       echo "Ut, over HTTPS as $UT_FQDN, challenges for AKMA digest"
+      if has mrf; then
+        # The first UE may not call other countries: its settings in the
+        # HSS's repository data (TS 29.562), as the AS keeps them for Ut,
+        # whose AKMA digest the test's client does not do. It registers
+        # again for each call, so the AS reads them anew.
+        forward vnf-hss svc/corus-hss-sbi 18094 443 "$(fqdn hss)" ops
+        ocb='<?xml version="1.0" encoding="UTF-8"?>
+<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><outgoing-communication-barring active="true"><cp:ruleset><cp:rule id="intl"><cp:conditions><international/></cp:conditions><cp:actions><allow>false</allow></cp:actions></cp:rule></cp:ruleset></outgoing-communication-barring></simservs>'
+        jq -n --arg d "$(printf '%s' "$ocb" | base64 | tr -d '\n')" '{sequenceNumber: 0, serviceData: $d}' > "$WORK/ocb.json"
+        ops_curl -sf -X PUT -H 'Content-Type: application/json' --data @"$WORK/ocb.json" -o /dev/null \
+          --resolve "$(fqdn hss):18094:127.0.0.1" \
+          "https://$(fqdn hss):18094/nhss-ims-sdm/v1/sip:001010000000001@$IMS_DOMAIN/repository-data/mmtel-simservs" \
+          || fail "storing the first UE's barring in the HSS"
+        echo "the first UE may not call other countries"
+
+        step "MRF: a barred call hears its announcement, then a conference"
+        barred=0
+        ims_ue imsi-001010000000001 15551230001 "$IMS1" barred --to tel:+447700900002 --hear 1000 \
+          > "$WORK/ims-ue-barred.log" 2>&1 || barred=$?
+        echo "barred caller:"; sed 's/^/  /' "$WORK/ims-ue-barred.log"
+        [ "$barred" = 0 ] || ims_fail "the barred call: $(grep failed "$WORK/ims-ue-barred.log" | head -1)"
+        grep -q "^refused 603" "$WORK/ims-ue-barred.log" || ims_fail "the barred call was not refused with 603"
+        logged mmtel-as "outgoing communication barred" || ims_fail "the MMTel AS barred nothing"
+        logged mrf "announcement before a refusal" || ims_fail "the MRF played no announcement before a refusal"
+        echo "the barred call heard the MRF's announcement as early media, then 603, never answered"
+
+        # The second UE answers the focus's INVITE (no offer: its 200 has
+        # it, the MRF's answer comes in the ACK), saying 1000 Hz and
+        # hearing the first's 400 Hz.
+        ims_ue imsi-001010000000002 15551230002 "$IMS2" answer --say 1000 --hear 400 > "$WORK/ims-ue2-conf.log" 2>&1 &
+        answering=$!
+        PIDS+=("$answering")
+        conf_registered() { grep -qE "^(registered|failed)|panicked" "$WORK/ims-ue2-conf.log"; }
+        wait_for_quietly conf_registered
+        grep -q "^registered" "$WORK/ims-ue2-conf.log" || ims_fail "the second UE registered for the conference"
+        conferenced=0
+        ims_ue imsi-001010000000001 15551230001 "$IMS1" conference \
+          --factory "sip:conference-factory@mmtel.$IMS_DOMAIN:5060" --invite "sip:001010000000002@$IMS_DOMAIN" \
+          --say 400 --hear 1000 --hold 3 > "$WORK/ims-ue1-conf.log" 2>&1 || conferenced=$?
+        joined=0
+        wait "$answering" || joined=$?
+        echo "creator:"; sed 's/^/  /' "$WORK/ims-ue1-conf.log"
+        echo "invited:"; sed 's/^/  /' "$WORK/ims-ue2-conf.log"
+        [ "$conferenced" = 0 ] || ims_fail "the conference: $(grep failed "$WORK/ims-ue1-conf.log" | head -1)"
+        [ "$joined" = 0 ] || ims_fail "the invited UE: $(grep failed "$WORK/ims-ue2-conf.log" | head -1)"
+        logged mmtel-as "conference ended" || ims_fail "the MMTel AS did not end the conference"
+        echo "the first UE created a conference, brought the second in with a REFER, each heard the other through the MRF, and it ended"
+      fi
     fi
   fi
   if has aanf; then

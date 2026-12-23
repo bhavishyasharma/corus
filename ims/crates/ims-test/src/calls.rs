@@ -1,6 +1,8 @@
 //! Calls between test UEs (RFC 3261 §13): an INVITE with one AMR-WB audio
 //! stream, so a P-CSCF with N5 asks the PCF for its QoS (TS 29.514), the
-//! ACK, and the BYE. Each step is reported through `say`.
+//! ACK, and the BYE. An INVITE without an offer (a conference focus's) is
+//! answered with a G.711 offer, whose answer comes in the ACK, and real
+//! audio ([`crate::audio`]). Each step is reported through `say`.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,6 +12,9 @@ use corus_sip::{ClientEvent, Dialog, Inbound, Message, Method, Request, Response
 use tokio::time::timeout;
 
 use crate::Ue;
+use crate::audio::{self, Tones};
+use corus_media::session::Received;
+use corus_media::tone::Tone;
 
 /// The calls this process made.
 static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -32,6 +37,17 @@ pub fn sdp_at(endpoint: &corus_sip::Endpoint) -> String {
 /// Answers one call (180, then 200 with SDP) and waits for the caller's
 /// BYE.
 pub async fn answer(ue: &mut Ue, wait: Duration, say: &(dyn Fn(&str) + Sync)) -> Result<(), String> {
+    answer_with(ue, wait, None, say).await
+}
+
+/// [`answer`]; to an INVITE without an offer, with G.711 audio, saying
+/// and checking `tones` if given.
+pub async fn answer_with(
+    ue: &mut Ue,
+    wait: Duration,
+    tones: Option<Tones>,
+    say: &(dyn Fn(&str) + Sync),
+) -> Result<(), String> {
     let invite = next_request(ue, wait, "an INVITE").await?;
     if invite.request().method != Method::Invite {
         return Err(format!("expected an INVITE, got {}", invite.request().method));
@@ -43,6 +59,9 @@ pub async fn answer(ue: &mut Ue, wait: Duration, say: &(dyn Fn(&str) + Sync)) ->
     ));
     let ringing = response(&got, 180, "Ringing", &ue.contact(), None);
     invite.respond(ringing);
+    if got.body.is_empty() {
+        return answer_offering(ue, invite, &got, wait, tones, say).await;
+    }
     invite.respond(response(&got, 200, "OK", &ue.contact(), Some(sdp(ue))));
     say("answered");
     // The ACK, then the caller's BYE.
@@ -63,6 +82,68 @@ pub async fn answer(ue: &mut Ue, wait: Duration, say: &(dyn Fn(&str) + Sync)) ->
             Ok(None) => return Err("the endpoint closed".into()),
             Err(_) => return Err("no BYE in time".into()),
         }
+    }
+}
+
+/// Answers an INVITE without an offer with a G.711 one, takes the answer
+/// in the ACK, then says `tones.say` and listens until the BYE.
+async fn answer_offering(
+    ue: &mut Ue,
+    invite: corus_sip::ServerHandle,
+    got: &Request,
+    wait: Duration,
+    tones: Option<Tones>,
+    say: &(dyn Fn(&str) + Sync),
+) -> Result<(), String> {
+    let socket = audio::socket(ue).await?;
+    let offer = audio::offer(&socket)?;
+    invite.respond(response(got, 200, "OK", &ue.contact(), Some(offer)));
+    say("answered with an offer");
+    let ack = loop {
+        match timeout(wait, ue.inbound.recv()).await {
+            Ok(Some(Inbound::Ack(ack, _))) => break ack,
+            Ok(Some(_)) => {}
+            Ok(None) => return Err("the endpoint closed".into()),
+            Err(_) => return Err("no ACK in time".into()),
+        }
+    };
+    let (mut sender, mut receiver) = audio::media(&socket, &ack.body)?;
+    say("call established");
+    let speaking = tones.map(|t| {
+        tokio::spawn(async move {
+            let _ = sender.play(&Tone::new(t.say, 0.2).frame(8000 * 120)).await;
+        })
+    });
+    let mut heard = Vec::new();
+    let result = loop {
+        tokio::select! {
+            r = receiver.recv() => if let Ok(Received::Audio(p)) = r {
+                heard.extend(receiver.decode(&p));
+            },
+            item = timeout(wait * 6, ue.inbound.recv()) => match item {
+                Ok(Some(Inbound::Request(bye))) if bye.request().method == Method::Bye => {
+                    bye.respond(bye.request().response(200, "OK"));
+                    say("call ended by the caller");
+                    break Ok(());
+                }
+                Ok(Some(Inbound::Request(other))) => {
+                    let method = other.request().method.clone();
+                    other.respond(other.request().response(200, "OK"));
+                    say(&format!("{method} answered"));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break Err("the endpoint closed".to_string()),
+                Err(_) => break Err("no BYE in time".to_string()),
+            },
+        }
+    };
+    if let Some(s) = speaking {
+        s.abort();
+    }
+    result?;
+    match tones {
+        Some(t) => audio::check(&heard, t.hear, say),
+        None => Ok(()),
     }
 }
 

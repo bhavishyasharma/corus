@@ -1,0 +1,31 @@
+# corus-mrf's VNF (ADR 0006 §2, ADR 0021 §Media; deploy/README.md). `cargo
+# xtask package mrf` makes its VNFD and its chart's values from this file.
+#
+# The MRFC and the MRFP in one worker. Its SIP (Mr, Mr') is a Service like
+# other NFs' interfaces; its media is the pod's interface on a secondary
+# network that the IMS DNN's UEs reach through the UPF's N6, since RTP goes
+# to the address its SDP gives. The cluster must provide Multus (ADR 0006:
+# Gaps).
+product-name = "corus MRF"
+description = "Multimedia Resource Function (IMS): announcements and conferences"
+class = "MRFCFunction"
+
+# It registers with the NRF (as MRF) and serves no SBI.
+sbi-client = true
+
+# Its calls and conferences, and their media, are runtime state in its
+# worker: one worker.
+[worker]
+cpu = [200, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+# SIP over UDP, and TCP for requests too large for UDP (RFC 3261 §18.1.1).
+[[interface]]
+name = "sip"
+protocol = ["udp", "tcp"]
+port = 5060
+description = "SIP (TS 24.229) with the S-CSCFs (Mr) and the ASs (Mr')"
+
+[[network]]
+name = "media"
+description = "RTP and RTCP (Mb) with UEs in the IMS DNN, on the ports its vendor data gives"

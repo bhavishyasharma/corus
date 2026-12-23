@@ -408,10 +408,25 @@ step 7 is under way.
        router's Record-Route, and the S-CSCF passes on an in-dialog
        request whose last Route was its own to the remote target (the
        focus).
-   - R5, the MRF's VNF package, with a media interface on the N6
-     network, and the Kubernetes test: a barred call heard as an
-     announcement (the test UE checks the tone it hears), then a
-     conference.
+   - R5, the MRF's VNF package and the Kubernetes test (2026-12-23).
+     - The package (`deploy/vnf/mrf`): SIP as a Service, and its media
+       as the pod's interface on a secondary network (`media`), which
+       the IMS DNN's UEs reach through the UPF's N6, as the P-CSCF's Gm.
+       It registers with the NRF as `MRF`.
+     - The test UE (`corus-test-ims-ue`) has G.711 audio: it says a tone
+       and checks the tone it hears (Goertzel). `barred` calls a barred
+       number and hears the announcement before the 603; `conference`
+       creates a conference, brings others in with a REFER, takes them
+       out with `method=BYE`, and leaves; `answer` takes the focus's
+       offerless INVITE.
+     - The Kubernetes test gives the first UE outgoing barring of
+       international calls, in the HSS's repository data (TS 29.562) as
+       the AS keeps it for Ut, whose AKMA digest the test UE does not
+       do. The UE calls abroad and hears the MRF's announcement, then a
+       conference of the two UEs, each hearing the other's tone.
+     - The P-CSCF does not yet authorise media (N5) for an offer in a
+       2xx answered in the ACK: the invited participant's audio rides
+       its session's default QoS flow.
 
    Not in this step: prompting and collecting digits over Cr, transcoding,
    video, and the MRFP as an NF of its own.

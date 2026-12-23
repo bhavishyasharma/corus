@@ -15,6 +15,7 @@ workspace = true
 clap.workspace = true
 corus-crypto.workspace = true
 corus-hss.workspace = true
+corus-media.workspace = true
 corus-sip.workspace = true
 corus-subscriber-store.workspace = true
 corus-udm.workspace = true

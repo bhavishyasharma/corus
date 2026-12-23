@@ -46,4 +46,5 @@ reqwest.workspace = true
 corus-ims-test.workspace = true
 corus-scscf.workspace = true
 corus-media.workspace = true
+corus-pcscf.workspace = true
 corus-mrf = { path = "../mrf" }

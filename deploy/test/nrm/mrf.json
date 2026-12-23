@@ -26,6 +26,9 @@
               "name": "sip:mrf.ims.mnc001.mcc001.3gppnetwork.org:9160",
               "sip": {
                 "bind": "127.0.0.1:9160",
+                "trusted": [
+                  "127.0.0.1"
+                ],
                 "hosts": {
                   "scscf.ims.mnc001.mcc001.3gppnetwork.org": [
                     "127.0.0.1"
@@ -35,6 +38,7 @@
                   ]
                 }
               },
+              "scp": "http://127.0.0.1:9190",
               "media": {
                 "bind": "127.0.0.1",
                 "port-min": 30000,

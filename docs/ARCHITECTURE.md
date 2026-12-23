@@ -380,13 +380,15 @@ corus/
 ├── ims/                    the IMS (ADR 0021), in the same workspace
 │   ├── crates/sip/         corus-sip: SIP (RFC 3261), the IMS headers, Digest AKA
 │   ├── crates/cscf/        corus-cscf: the stateful proxy core every CSCF shares
+│   ├── crates/media/       corus-media: the media plane in user space: RTP, RTCP, G.711, mixing
 │   ├── crates/ims-test/    corus-ims-test: an HSS stack and a test UE, for IMS tests
 │   ├── nf/icscf/           corus-icscf: the I-CSCF (ICSCFFunction)
 │   ├── nf/pcscf/           corus-pcscf: the P-CSCF (PCSCFFunction)
 │   ├── nf/scscf/           corus-scscf: the S-CSCF: registrar, session control, reg event (SCSFFunction)
 │   ├── nf/mmtel-as/        corus-mmtel-as: the MMTel AS: supplementary services, Ut (ASFunction)
 │   ├── nf/bgcf/            corus-bgcf: the BGCF: routes requests for other networks (BGCFFunction)
-│   └── nf/ibcf/            corus-ibcf: the IBCF: the border with other networks (IBCFFunction, corus's)
+│   ├── nf/ibcf/            corus-ibcf: the IBCF: the border with other networks (IBCFFunction, corus's)
+│   └── nf/mrf/             corus-mrf: the MRF: announcements and conferences (MRFCFunction)
 ├── console/                corus-console: subscriber provisioning API and web GUI (not an NF)
 │   ├── form/               corus-console-form: JSON Schemas read as form shapes, for the GUI
 │   └── gui/                the web GUI: gpui-kit on WebAssembly (nightly, outside the workspace)

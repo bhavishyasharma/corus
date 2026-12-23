@@ -8,6 +8,7 @@
 //! - [`peer`]: another network at the IBCF: it answers calls from the
 //!   home network and makes calls into it.
 
+pub mod audio;
 pub mod calls;
 pub mod peer;
 
@@ -636,7 +637,7 @@ impl Ue {
 /// The algorithm a challenge must name.
 pub const ALGORITHM: &str = AKA_V1_MD5;
 
-fn rand_hex() -> String {
+pub(crate) fn rand_hex() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(1);
     let n = N.fetch_add(1, Ordering::Relaxed);
