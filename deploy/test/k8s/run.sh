@@ -28,7 +28,17 @@
 # gNB, which is on the N3 network and reaches the AMF's N2 Service. The UE
 # registers, opens a PDU session and pings the data network (the node, as
 # N6's gateway), which pings it back through the UPF, its requests to other
-# NFs going through the SCP.
+# NFs going through the SCP. A second UE attaches too, and stays registered.
+# The first, a "gold" subscriber, has the PCF's policies (a QoS flow of
+# its own, a UE policy) and its session charged online by the CHF; an AF
+# locates it through the NEF, subscribes to its reachability and loss of
+# connectivity, and gets QoS for a flow to it. The operator makes it
+# "silver", and the new policies reach the AMF, the gNB, the SMF and the
+# UPF. It goes idle and comes back with a Service Request, is paged for
+# the data network's ping, makes a periodic registration update (T3512),
+# moves in CM-IDLE to a second gNB in TA 2 with a mobility registration
+# update and is pinged through it, and deregisters: the CHF writes its
+# charging data record, the AF is told.
 # With the IMS NFs (the HSS, the S-CSCF, the I-CSCF and the P-CSCF), whose
 # Gm is a bridge network beside N6, a second UE attaches, both open their
 # "ims" sessions, register with the IMS through the P-CSCF and one calls
@@ -67,6 +77,7 @@ PIDS=()
 cleanup() {
   local rc=$?
   for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null || true; done
+  [ -z "${AF_STARTED:-}" ] || vm pkill -f 'corus-test-[a]f.py' 2>/dev/null || true
   rm -rf "$WORK"
   exit "$rc"
 }
@@ -135,8 +146,9 @@ k() { kubectl "$@"; }
 ORDER="upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as scscf icscf pcscf bgcf ibcf smf amf"
 # The UPF's addresses on the test's N3 and N6 networks.
 UPF_N3=10.210.3.10; UPF_N6=10.210.6.10; DN_GATEWAY=10.210.6.1
-# The test gNB's address on N3.
-GNB_N3=10.210.3.20
+# The test gNBs' addresses on N3: the first's (TA 1) and the second's
+# (TA 2), which the UE moves to.
+GNB_N3=10.210.3.20; GNB2_N3=10.210.3.21
 # The P-CSCF's Gm address: on the N6 bridge, which UEs in the IMS DNN reach
 # through the UPF (as the data network).
 PCSCF_GM=10.210.6.30
@@ -596,8 +608,11 @@ for nf in $NFS; do
   fi
 done
 
+nf_log() { # <nf>: the NF's worker's log, without colours
+  k -n "vnf-$1" logs "deploy/corus-$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'
+}
 logged() { # <nf> <text>: the NF's worker logged it
-  k -n "vnf-$1" logs "deploy/corus-$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep "$2" >/dev/null
+  nf_log "$1" | grep "$2" >/dev/null
 }
 if has upf; then
   step "The UPF: XDP on N3 and N6, uplink to N6's gateway, the PFCP association"
@@ -615,9 +630,10 @@ fi
 udr_cli() { k -n vnf-udr exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" >/dev/null 2>&1; }
 if has amf && has upf && has smf && has udr; then
   step "A UE attaches through a gNB, opens a PDU session and pings the data network"
-  # The UE's credentials (UERANSIM's sample key and OPc), as the lab
-  # provisions them, with the UDR's own command in its pod.
-  # With the IMS NFs, the subscription has the "ims" DNN too.
+  # Two UEs' credentials (UERANSIM's sample key and OPc), with the UDR's
+  # own command in its pod. The first's subscriber category is "gold",
+  # which the PCF's policy (lab/nrm/pcf.json) matches. With the IMS NFs,
+  # the subscriptions have the "ims" DNN too.
   IMS=""
   if has hss && has scscf && has icscf && has pcscf; then IMS=1; fi
   dnns=(--dnn internet); [ -z "$IMS" ] || dnns+=(--dnn ims)
@@ -627,13 +643,14 @@ if has amf && has upf && has smf && has udr; then
   ifc=(); ! has mmtel-as || ifc=(--ifc-set 1)
   udr_cli subscriber add --supi imsi-001010000000001 \
     --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
-    --session-ambr "1 Gbps" --msisdn 15551230001 "${dnns[@]}" || fail "provisioning the subscriber"
+    --session-ambr "1 Gbps" --subscriber-category gold --msisdn 15551230001 "${dnns[@]}" \
+    || fail "provisioning the subscriber"
+  udr_cli subscriber add --supi imsi-001010000000002 \
+    --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+    --session-ambr "1 Gbps" --msisdn 15551230002 "${dnns[@]}" || fail "provisioning the second subscriber"
   if [ -n "$IMS" ]; then
-    # The second UE, with the same key and OPc; both with an IMS
-    # subscription (their IMPI, IMPUs and S-CSCF capabilities).
-    udr_cli subscriber add --supi imsi-001010000000002 \
-      --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
-      --session-ambr "1 Gbps" --msisdn 15551230002 "${dnns[@]}" || fail "provisioning the second subscriber"
+    # Both with an IMS subscription (their IMPI, IMPUs and S-CSCF
+    # capabilities).
     for supi in imsi-001010000000001 imsi-001010000000002; do
       udr_cli subscriber ims --supi "$supi" --mnc 01 ${ifc[@]+"${ifc[@]}"} || fail "provisioning $supi's IMS subscription"
     done
@@ -656,27 +673,27 @@ NAD
     awk -v ims="  - type: 'IPv4'\n    apn: 'ims'\n    slice:\n      sst: 1" \
       '/^sessions:/ { s = 1; print; next } s && /^[^ -]/ { print ims; s = 0 } { print } END { if (s) print ims }' \
       "$HERE/ueransim/ue.yaml" > "$WORK/ue.yaml"
-    sed 's/imsi-001010000000001/imsi-001010000000002/' "$WORK/ue.yaml" > "$WORK/ue2.yaml"
     [ -n "${IMS_UE_LOADED:-}" ] || load "$IMAGES/corus-test-ims-ue.tar" docker.io/library/corus-test-ims-ue:0.1.0
   else
-    cp "$HERE/ueransim/ue.yaml" "$WORK/ue.yaml"; cp "$WORK/ue.yaml" "$WORK/ue2.yaml"
+    cp "$HERE/ueransim/ue.yaml" "$WORK/ue.yaml"
   fi
-  k -n ran create configmap ueransim --from-file="$HERE/ueransim/gnb.yaml" --from-file="$WORK/ue.yaml" \
-    --from-file="$WORK/ue2.yaml" >/dev/null
-  # With the IMS: the second UE, in the first's container, which starts
-  # when told (after the first has its sessions, uesimtun0 and 1). They
-  # share its /etc/iproute2/rt_tables, where UERANSIM numbers the routing
-  # tables of their interfaces. And the IMS client, which shares the UEs'
-  # interfaces in the pod.
-  ue_command="[nr-ue, -c, /config/ue.yaml]"
+  sed 's/imsi-001010000000001/imsi-001010000000002/' "$WORK/ue.yaml" > "$WORK/ue2.yaml"
+  k -n ran create configmap ueransim --from-file="$HERE/ueransim/gnb.yaml" --from-file="$HERE/ueransim/gnb.sh" \
+    --from-file="$WORK/ue.yaml" --from-file="$WORK/ue2.yaml" >/dev/null
+  # The second UE, in the first's container, which starts when told (after
+  # the first has its sessions: uesimtun0, and 1 with the IMS). They share
+  # its /etc/iproute2/rt_tables, where UERANSIM numbers the routing tables
+  # of their interfaces. With the IMS, the IMS client, which shares the
+  # UEs' interfaces in the pod.
+  ue_command="[sh, -c, 'nr-ue -c /config/ue.yaml & until [ -e /tmp/second ]; do sleep 1; done; nr-ue -c /config/ue2.yaml & wait']"
   ims_containers=""
-  [ -z "$IMS" ] || ue_command="[sh, -c, 'nr-ue -c /config/ue.yaml & until [ -e /tmp/second ]; do sleep 1; done; nr-ue -c /config/ue2.yaml & wait']"
   [ -z "$IMS" ] || ims_containers="
     - name: ims
       image: docker.io/library/corus-test-ims-ue:0.1.0
       imagePullPolicy: Never"
-  # The gNB and the UE in one pod (the UE finds the gNB at 127.0.0.1); the
-  # gNB's N3 on the N3 network, its N2 from the pod's address.
+  # The gNBs and the UEs in one pod (the UEs find the gNBs at 127.0.0.1 and
+  # 127.0.0.2); the gNBs' N3 on the N3 network (the second adds its
+  # address, hence privileged), their N2 from the pod's address.
   k apply -f - >/dev/null <<POD
 apiVersion: v1
 kind: Pod
@@ -690,9 +707,13 @@ spec:
     - name: gnb
       image: docker.io/library/corus-test-ueransim:v3.2.7
       imagePullPolicy: Never
+      securityContext: { privileged: true }
       env:
         - { name: POD_IP, valueFrom: { fieldRef: { fieldPath: status.podIP } } }
-      command: [sh, -c, 'sed -e "s/@POD_IP@/\$POD_IP/; s/@AMF_N2@/$(svc_ip amf n2)/; s/@GNB_N3@/$GNB_N3/" /config/gnb.yaml > /tmp/gnb.yaml && exec nr-gnb -c /tmp/gnb.yaml']
+        - { name: AMF_N2, value: "$(svc_ip amf n2)" }
+        - { name: GNB_N3, value: "$GNB_N3" }
+        - { name: GNB2_N3, value: "$GNB2_N3" }
+      command: [sh, /config/gnb.sh]
       volumeMounts: [{ name: config, mountPath: /config }]
     - name: ue
       image: docker.io/library/corus-test-ueransim:v3.2.7
@@ -705,6 +726,7 @@ spec:
 POD
   k -n ran wait --for condition=Ready pod/ueransim --timeout 3m >/dev/null || fail "the UERANSIM pod did not start"
   ran_logged() { k -n ran logs ueransim -c "$1" 2>/dev/null | grep "$2" >/dev/null; }
+  ran() { k -n ran exec ueransim -c "$1" -- "${@:2}"; } # <container> <command…>: in the UERANSIM pod
   wait_for "the gNB set up NG with the AMF" ran_logged gnb "NG Setup procedure is successful"
   echo "the gNB is connected to the AMF over N2"
   wait_for "the UE registered and has a PDU session" ran_logged ue "TUN interface\[uesimtun0"
@@ -857,6 +879,188 @@ POD
   done
   echo "the AMF, the AUSF and the SMF used OAuth 2.0 access tokens from the NRF, for the operations they are allowed"
   echo "NFs registered and discovered with access tokens for the NRF's own services"
+
+  # The second UE: without the IMS it comes up now (with it, it came up
+  # for the call); it stays registered, its context in the UDSF.
+  [ -n "$IMS" ] || ran ue touch /tmp/second
+  sessions_up() { [ "$(k -n ran logs ueransim -c ue 2>/dev/null | grep -c "TUN interface\[" || true)" -ge "$1" ]; }
+  wait_for "the second UE registered and has its sessions" sessions_up "$( [ -n "$IMS" ] && echo 4 || echo 2)"
+
+  step "The UE's policy, QoS and charging from the PCF and the CHF"
+  # The PCF's AM and SM policies for the "gold" subscriber: a PCC rule with
+  # a QoS flow of its own (one packet filter at the UPF); its UE policy;
+  # the AMF's slice availability at the NSSF and the UE's equipment at the
+  # 5G-EIR; the session charged online by the CHF. Requests through the SCP.
+  wait_for "the PCF made the AM policy for a gold subscriber" logged pcf 'AM policy association created.*categories=\["gold"\]'
+  wait_for "the PCF made the SM policy for a gold subscriber" logged pcf 'SM policy association created.*categories=\["gold"\]'
+  wait_for "the AMF has the AM policy" logged amf "AM policy from the PCF"
+  wait_for "the SMF has the SM policy" logged smf "SM policy from the PCF"
+  wait_for "the UPF has the gold PCC rule's QoS flow" logged upf "QoS flows installed filters=1"
+  wait_for "the PCF sent a UE policy" logged pcf "UE policy sent"
+  wait_for "the AMF sent the UE policy to the UE" logged amf "UE policy sent to the UE"
+  wait_for "the AMF reported its slices' availability to the NSSF" logged amf "NSSAI availability reported to the NSSF"
+  wait_for "the 5G-EIR found the UE's equipment whitelisted" logged amf "equipment checked.*check=Whitelisted"
+  wait_for "the SMF opened a charging session at the CHF" logged smf "charging session opened"
+  wait_for "the CHF granted the SMF quota" logged smf ": from the CHF"
+  forwarded() { [ "$(nf_log scp | grep -c "first request forwarded" || true)" -ge 5 ]; }
+  wait_for "the SCP forwarded the NFs' requests" forwarded
+  echo "the PCF's policies for a gold subscriber, at the AMF, the SMF and the UPF; its UE policy; its session charged online"
+
+  AF=""
+  if has nef; then
+    step "An AF through the NEF: where the UE is, when it is reachable, QoS for its flow"
+    # The AF's notifications, at a small server on the node (the NEF sends
+    # them as plain HTTP); the NEF without CAPIF, open to any AF.
+    cat > "$WORK/af.py" <<'PY'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        with open(sys.argv[1], "ab") as f: f.write(body + b"\n")
+        self.send_response(204); self.end_headers()
+    def log_message(self, *a): pass
+http.server.HTTPServer(("0.0.0.0", int(sys.argv[2])), H).serve_forever()
+PY
+    to_node "$WORK/af.py" /tmp/corus-test-af.py
+    vm sudo rm -f /tmp/corus-test-af.log
+    vm pkill -f 'corus-test-[a]f.py' 2>/dev/null || true
+    AF_STARTED=1
+    vm python3 /tmp/corus-test-af.py /tmp/corus-test-af.log 7799 >/dev/null 2>&1 &
+    PIDS+=($!)
+    NODE_IP=$(k get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+    AF_URL="http://$NODE_IP:7799/notify"
+    af_log() { vm cat /tmp/corus-test-af.log 2>/dev/null || true; }
+    forward vnf-nef svc/corus-nef-sbi 18095 443 "$(fqdn nef)" ops
+    af() { # <name> <path> <body>: the AF's request to the NEF; its status, the response in $WORK/<name>.json
+      ops_curl -s -o "$WORK/$1.json" -w '%{http_code}' --resolve "$(fqdn nef):18095:127.0.0.1" \
+        -H 'Content-Type: application/json' -d "$3" "https://$(fqdn nef):18095$2"
+    }
+    T8=/3gpp-monitoring-event/v1/test-af/subscriptions
+    locate() { af "$1" "$T8" '{"msisdn": "15551230001", "notificationDestination": "'"$AF_URL"'",
+      "monitoringType": "LOCATION_REPORTING", "locationType": "CURRENT_LOCATION", "maximumNumberOfReports": 1}'; }
+    status=$(locate location1)
+    [ "$status" = 200 ] || fail "the NEF located the UE: $status $(cat "$WORK/location1.json")"
+    grep -q '"trackingAreaId":"000001"' "$WORK/location1.json" \
+      || fail "the UE is not in TA 1: $(cat "$WORK/location1.json")"
+    grep -q '"cellId":"000000010"' "$WORK/location1.json" || fail "the UE is not in the gNB's cell: $(cat "$WORK/location1.json")"
+    echo "the AF located the UE in TA 1, cell 0x10"
+    status=$(af reachability "$T8" '{"msisdn": "15551230001", "notificationDestination": "'"$AF_URL"'",
+      "monitoringType": "UE_REACHABILITY", "reachabilityType": "DATA", "maximumNumberOfReports": 20}')
+    [ "$status" = 201 ] || fail "the NEF did not take the reachability subscription: $status"
+    status=$(af loss "$T8" '{"msisdn": "15551230001", "notificationDestination": "'"$AF_URL"'",
+      "monitoringType": "LOSS_OF_CONNECTIVITY", "maximumNumberOfReports": 1}')
+    [ "$status" = 201 ] || fail "the NEF did not take the loss of connectivity subscription: $status"
+    echo "the AF subscribed to the UE's reachability and loss of connectivity"
+    # QoS for UDP from the data network to the UE (AsSessionWithQoS): the NEF
+    # finds the session's PCF at the BSF, the PCF adds a PCC rule, and the
+    # UPF gets a second filtered QoS flow.
+    status=$(af qos /3gpp-as-session-with-qos/v1/test-af/subscriptions '{"notificationDestination": "'"$AF_URL"'",
+      "ueIpv4Addr": "'"$ue_ip"'", "qosReference": "lab-video",
+      "flowInfo": [{"flowId": 1, "flowDescriptions": ["permit out 17 from '"$DN_GATEWAY"' to '"$ue_ip"'"]}]}')
+    [ "$status" = 201 ] || fail "the NEF did not take the QoS request: $status $(cat "$WORK/qos.json")"
+    wait_for "the UPF installed the AF's QoS flow" logged upf "QoS flows installed filters=2"
+    wait_for "the PCF bound the session at the BSF" logged pcf "session bound at the BSF"
+    echo "the AF got QoS for its flow: a second filtered QoS flow at the UPF"
+    AF=1
+  fi
+
+  step "The operator moves the UE from gold to silver"
+  # In the UDR: it notifies the PCF, which decides again; the AMF gets a
+  # new RFSP index (to the gNB), the SMF a new Session-AMBR (to the UPF).
+  udr_cli subscriber policy --supi imsi-001010000000001 --subscriber-category silver || fail "changing the subscriber's category"
+  wait_for "the PCF notified the AMF of its new AM policy" logged pcf "AM policy update notified"
+  wait_for "the PCF notified the SMF of its new SM policy" logged pcf "SM policy update notified"
+  wait_for "the AMF modified the UE's context at the gNB" logged amf "UE context modified"
+  wait_for "the SMF updated the session's policy" logged smf "SM policy updated"
+  echo "the PCF's new policies reached the AMF, the gNB, the SMF and the UPF"
+
+  step "The UE goes idle: back by a Service Request, paged, a periodic registration update"
+  GNB1=$(ran gnb nr-cli --dump | awk 'tolower($0) ~ /gnb/ && !n++')
+  release() { # <gNB>: it releases every UE it serves (AN release): they go to CM-IDLE
+    local id
+    for id in $(ran gnb nr-cli "$1" -e ue-list 2>/dev/null | sed -n 's/.*ue-id: *\([0-9]*\).*/\1/p'); do
+      ran gnb nr-cli "$1" -e "ue-release $id" >/dev/null 2>&1 || true
+    done
+  }
+  count() { nf_log "$1" | grep -c "$2" || true; }
+  more() { [ "$(count "$1" "$2")" -gt "$3" ]; }
+  UE1=imsi-001010000000001
+  go_idle() { # <gNB>: the first UE goes to CM-IDLE
+    local idle; idle=$(count amf "CM-IDLE.*$UE1")
+    release "$1"
+    wait_for_quietly more amf "CM-IDLE.*$UE1" "$idle"
+  }
+  go_idle "$GNB1" || fail "the UE did not go to CM-IDLE"
+  ran ue ping -I uesimtun0 -c 3 -W 3 "$DN_GATEWAY" >/dev/null || fail "the UE could not ping after CM-IDLE (Service Request)"
+  echo "the UE went to CM-IDLE and came back with a Service Request to ping"
+  # Network-triggered: idle again, and the data network pings the UE: the
+  # UPF reports the downlink data, the AMF pages the UE. UERANSIM's UE may
+  # come back by itself first (stray uplink), so nothing is paged: again.
+  paged=0
+  for attempt in 1 2 3; do
+    pages=$(count amf ": paging .*$UE1")
+    go_idle "$GNB1" || true
+    pinged=0; vm ping -c 5 -W 3 "$ue_ip" >/dev/null && pinged=1
+    if more amf ": paging .*$UE1" "$pages"; then paged=1; break; fi
+    echo "the UE came back before it was paged (attempt $attempt); again"
+  done
+  [ "$paged" = 1 ] || fail "the AMF paged no UE for the data network's ping"
+  [ "$pinged" = 1 ] || fail "the data network could not ping the paged UE"
+  echo "the data network pinged the idle UE: the AMF paged it"
+  # Periodic registration update: idle until the UE's T3512 (20 s in
+  # lab/nrm/amf.json) expires; released again whenever it reconnects.
+  go_idle "$GNB1" || true
+  updates=$(count amf "registration updated.*$UE1"); connected=$(count amf CM-CONNECTED)
+  for _ in $(seq 90); do
+    more amf "registration updated.*$UE1" "$updates" && break
+    if more amf CM-CONNECTED "$connected"; then release "$GNB1"; connected=$(count amf CM-CONNECTED); fi
+    sleep 1
+  done
+  more amf "registration updated.*$UE1" "$updates" || fail "the UE made no periodic registration update"
+  ran ue ping -I uesimtun0 -c 3 -W 3 "$DN_GATEWAY" >/dev/null || fail "the UE could not ping after its periodic registration update"
+  echo "the UE made a periodic registration update, kept its context, and pinged again"
+
+  step "Idle mobility: the UE moves to a gNB in TA 2"
+  # The second gNB comes up, the UEs go idle, the first gNB goes away: they
+  # reselect the second; TA 2 is outside their registration area (the
+  # AMF's is the current TA), so they make a mobility registration update.
+  ran gnb touch /tmp/gnb2
+  ng_setups() { [ "$(k -n ran logs ueransim -c gnb 2>/dev/null | grep -c "NG Setup procedure is successful" || true)" -ge 2 ]; }
+  wait_for "the second gNB set up NG with the AMF" ng_setups
+  go_idle "$GNB1" || fail "the UE did not go to CM-IDLE before the move"
+  ran gnb sh -c 'kill -INT "$(cat /tmp/gnb1.pid)"'
+  wait_for "the UE made a mobility registration update" logged amf "registration_type=2"
+  # UERANSIM's UE asks for no user plane after the update: the data network
+  # pings it, and the SMF has the AMF set the session up on the second gNB.
+  vm ping -c 3 -W 3 "$ue_ip" >/dev/null || fail "the data network could not ping the UE through the second gNB"
+  echo "the UE moved in CM-IDLE to TA 2 with a mobility registration update, and was pinged through the second gNB"
+  if [ -n "$AF" ]; then
+    status=$(locate location2)
+    [ "$status" = 200 ] || fail "the NEF located the UE after the move: $status"
+    grep -q '"trackingAreaId":"000002"' "$WORK/location2.json" \
+      || fail "the UE is not in TA 2: $(cat "$WORK/location2.json")"
+    echo "the AF located the UE in TA 2"
+  fi
+
+  step "The UE deregisters: its session's charging, QoS and policy end"
+  ran ue nr-cli "$UE1" -e "deregister normal" >/dev/null || fail "the UE could not deregister"
+  wait_for "the UE deregistered" ran_logged ue "De-registration is successful"
+  wait_for "the SMF closed the charging session" logged smf "charging session closed"
+  cdr() { k -n vnf-chf exec deploy/corus-chf -- cat /var/lib/corus/cdrs/cdrs.jsonl 2>/dev/null | grep chargingFunctionRecord >/dev/null; }
+  wait_for "the CHF wrote a charging data record" cdr
+  wait_for "the PCF counted the UE's data against its cap" logged pcf "policy counters changed"
+  wait_for "the SMF lowered the Session-AMBR for the capped UE" logged smf "ambr_downlink_kbps=10000 "
+  wait_for "the BSF dropped the session's binding" logged bsf "PCF binding deregistered"
+  slices() { [ "$(count nssf "slices selected for a registration")" -ge 3 ]; }
+  wait_for "the NSSF selected slices for each registration" slices
+  if [ -n "$AF" ]; then
+    reachable() { [ "$(af_log | grep -c UE_REACHABILITY || true)" -ge 2 ]; }
+    wait_for "the AF was told each time the UE became reachable" reachable
+    af_told() { af_log | grep "$1" >/dev/null; }
+    wait_for "the AF was told the QoS session ended" af_told SESSION_TERMINATION
+    wait_for "the AF was told the UE lost its connectivity" af_told '"lossOfConnectReason":6'
+  fi
+  echo "the UE deregistered: its charging records written, its policy counters and bindings closed$( [ -n "$AF" ] && echo ", the AF told")"
   ATTACHED=1
 fi
 
@@ -864,9 +1068,10 @@ has amf || { printf '\nPASS\n'; exit 0; }
 id=$(instance_id amf)
 
 amf_reports() { test "$(instance_id amf)" = "$1"; }
-# The AMF keeps the UE's context in the UDSF (its AMF Set's realm, from
-# lab/nrm/amf.json: region 1, set 1), for the AMF pod that replaces it.
-UE_CONTEXTS=/nudsf-dr/v1/amf-set-01-001/ue-contexts/records/imsi-001010000000001
+# The AMF keeps the UEs' contexts in the UDSF (its AMF Set's realm, from
+# lab/nrm/amf.json: region 1, set 1), for the AMF pod that replaces it: the
+# second UE's, which is still registered (the first deregistered).
+UE_CONTEXTS=/nudsf-dr/v1/amf-set-01-001/ue-contexts/records/imsi-001010000000002
 ue_kept() {
   with_token nudsf-dr UDSF -sf --resolve "$(svc_dns udsf sbi):18098:127.0.0.1" \
     "https://$(svc_dns udsf sbi):18098$UE_CONTEXTS" -o /dev/null
@@ -874,7 +1079,7 @@ ue_kept() {
 KEPT=""
 if [ -n "${ATTACHED:-}" ] && has udsf; then
   forward vnf-udsf svc/corus-udsf-sbi 18098 443 "$(svc_dns udsf sbi)" ops
-  wait_for "the AMF kept the UE's context in the UDSF" ue_kept
+  wait_for "the AMF kept the second UE's context in the UDSF" ue_kept
   wait_for "the AMF used an access token for the UDSF" \
     logged nrf "access token issued consumer=$(cat "$WORK/amf.id") consumer_type=AMF scope=nudsf-dr"
   echo "the AMF and the test's tool reach the UDSF's records with access tokens"
@@ -1012,8 +1217,8 @@ wait_for "the new pod registered with the NRF, over its renewed certificate" reg
 wait_for "the new pod announced it lost its contexts: a later recoveryTime" recovered_after amf "$id" "$before"
 echo "the new AMF pod serves with nfInstanceID $id, without the EM, recovered at $(recovery_time amf "$id")"
 if [ -n "$KEPT" ]; then
-  ue_kept || fail "the UE's context was lost with the AMF pod"
-  echo "the UE's context outlived the AMF pod, in the UDSF"
+  ue_kept || fail "the second UE's context was lost with the AMF pod"
+  echo "the second UE's context outlived the AMF pod, in the UDSF"
 fi
 
 if has udr; then

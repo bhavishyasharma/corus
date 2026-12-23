@@ -232,7 +232,24 @@ The test passes when all of these hold:
 - a UE attaches through UERANSIM's gNB (N2 to the AMF's Service, N3 on the
   N3 network), gets a PDU session, and pings the data network (the node,
   N6's gateway), which pings it back;
-- with the IMS NFs, a second UE attaches; both open their "ims" sessions,
+- a second UE attaches too, and stays registered;
+- the first UE, a "gold" subscriber, gets the PCF's AM and SM policies (a
+  QoS flow of its own at the UPF) and a UE policy, the 5G-EIR's check of
+  its equipment, and its session charged online by the CHF; an AF
+  locates it through the NEF (without CAPIF), subscribes to its
+  reachability and loss of connectivity, and gets QoS for a flow to it (a
+  second QoS flow at the UPF), with notifications to a server on the node;
+- the operator makes it "silver" in the UDR: the PCF's new policies reach
+  the AMF, the gNB, the SMF and the UPF;
+- it goes to CM-IDLE and comes back with a Service Request, is paged for
+  the data network's ping, and makes a periodic registration update;
+  then a second gNB in TA 2 comes up in the UERANSIM pod and the first
+  goes away: the UE makes a mobility registration update, is pinged
+  through the second gNB, and the AF locates it in TA 2;
+- it deregisters: the SMF closes its charging session, the CHF writes a
+  charging data record on its volume, the PCF's policy counters and the
+  BSF's binding close, and the AF is told;
+- with the IMS NFs, both UEs open their "ims" sessions,
   register with the IMS through the P-CSCF's Gm (on the N6 bridge, which
   the NRF publishes in its PcscfInfo), and one calls the other: the
   P-CSCF has the call's media authorised by the PCF over N5, and the HSS
@@ -260,7 +277,7 @@ The test passes when all of these hold:
   NF's;
 - when the AMF's pod is deleted, the replacement serves the same managed
   objects and ID without the EM, and registers with a later
-  `recoveryTime`;
+  `recoveryTime`; the second UE's context outlives it in the UDSF;
 - when the UDR's store's pod is deleted, the store comes back with its
   volume, and the UDR's subscribers with it;
 - uninstalling the AMF removes its ConfigMap.

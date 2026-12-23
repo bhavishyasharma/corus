@@ -1,5 +1,6 @@
 # The test's UE (UERANSIM): UERANSIM's sample key and OPc, which run.sh
-# provisions at the UDR; one IPv4 PDU session to DNN "internet".
+# provisions at the UDR; one IPv4 PDU session to DNN "internet". It finds
+# the test's gNBs at 127.0.0.1 and, once it is up, the second's at 127.0.0.2.
 supi: 'imsi-001010000000001'
 mcc: '001'
 mnc: '01'
@@ -16,6 +17,7 @@ imeiSv: '4370816125816151'
 tunNetmask: '255.255.255.0'
 gnbSearchList:
   - 127.0.0.1
+  - 127.0.0.2
 uacAic:
   mps: false
   mcs: false
