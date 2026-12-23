@@ -71,11 +71,15 @@ async fn generate_auth_data(
     let (credentials, sqns) = claim_sqns(&udm, &supi, resync, 1, Use::FiveG).await?;
     let sqn = sqns[0];
     let rand = fresh_rand()?;
+    // The AMF separation bit is 1 for 5G (TS 33.501 §6.1.3.1 step 1,
+    // §6.1.3.2 step 1; TS 33.102 Annex H): the UE rejects an AUTN without
+    // it, whatever the subscription's AMF says.
+    let amf = [credentials.amf[0] | 0x80, credentials.amf[1]];
     if credentials.eap_aka_prime {
         let av = aka::generate_eap_av(
             &credentials.milenage,
             &sqn_bytes(sqn),
-            &credentials.amf,
+            &amf,
             &rand,
             &serving_network_name,
         );
@@ -100,7 +104,7 @@ async fn generate_auth_data(
     let av = aka::generate_he_av(
         &credentials.milenage,
         &sqn_bytes(sqn),
-        &credentials.amf,
+        &amf,
         &rand,
         &serving_network_name,
     );
@@ -298,18 +302,16 @@ fn credentials(supi: &str, subscription: &AuthenticationSubscription, usage: Use
     let method = subscription.authentication_method.to_string();
     let eap_aka_prime = method == "EAP_AKA_PRIME";
     if usage == Use::FiveG && method != "5G_AKA" && !eap_aka_prime {
-        return Err(SbiError::without_cause(
-            StatusCode::NOT_IMPLEMENTED,
-            format!("authentication method {method} is not supported yet"),
-        ));
+        return Err(unsupported_method(format!(
+            "authentication method {method} is not supported yet"
+        )));
     }
     if let Some(algorithm) = &subscription.algorithm_id
         && !algorithm.eq_ignore_ascii_case("milenage")
     {
-        return Err(SbiError::without_cause(
-            StatusCode::NOT_IMPLEMENTED,
-            format!("algorithm {algorithm} is not supported; only MILENAGE is"),
-        ));
+        return Err(unsupported_method(format!(
+            "algorithm {algorithm} is not supported; only MILENAGE is"
+        )));
     }
     // Keys are stored in the clear for now (no protectionParameterId).
     let k = subscription.enc_permanent_key.as_deref().and_then(hex_array::<16>);
@@ -386,6 +388,14 @@ fn user_not_found(supi: &str) -> SbiError {
     SbiError::new(
         Cause::Other(StatusCode::NOT_FOUND, "USER_NOT_FOUND".into()),
         format!("no authentication subscription for {supi}"),
+    )
+}
+
+/// 501 `UNSUPPORTED_AUTHENTICATION_METHOD` (TS 29.503 Table 6.3.7.3-1).
+fn unsupported_method(detail: String) -> SbiError {
+    SbiError::new(
+        Cause::Other(StatusCode::NOT_IMPLEMENTED, "UNSUPPORTED_AUTHENTICATION_METHOD".into()),
+        detail,
     )
 }
 

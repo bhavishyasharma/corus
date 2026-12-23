@@ -64,6 +64,11 @@ impl Core {
     }
 
     async fn provision(&self, sqn: Option<&str>) {
+        self.provision_with(sqn, json!({})).await;
+    }
+
+    /// Provision with `changes` to the subscription's fields.
+    async fn provision_with(&self, sqn: Option<&str>, changes: Value) {
         let mut sub = json!({
             "authenticationMethod": "5G_AKA",
             "encPermanentKey": K,
@@ -71,6 +76,9 @@ impl Core {
             "authenticationManagementField": "8000",
             "algorithmId": "milenage",
         });
+        for (k, v) in changes.as_object().unwrap() {
+            sub[k] = v.clone();
+        }
         if let Some(sqn) = sqn {
             sub["sequenceNumber"] = json!({ "sqnScheme": "NON_TIME_BASED", "sqn": sqn });
         }
@@ -135,7 +143,7 @@ fn ue_side(av: &Value) -> (u64, String, String) {
     let sqn: [u8; 6] = std::array::from_fn(|i| sqn_xor_ak[i] ^ out.ak[i]);
     let (xmac, _) = m.f1(&rand, &sqn, &autn[6..8].try_into().unwrap());
     assert_eq!(xmac, autn[8..16], "MAC-A verifies");
-    assert_eq!(autn[6..8], [0x80, 0x00], "AMF from the subscription");
+    assert_eq!(autn[6..8], [0x80, 0x00], "AMF separation bit 1");
     let res_star = kdf::res_star(&out.ck, &out.ik, SN, &rand, &out.res);
     let kausf = kdf::kausf(&out.ck, &out.ik, SN, &sqn_xor_ak);
     (sqn_from_bytes(&sqn), hex::encode(res_star), hex::encode(kausf))
@@ -261,6 +269,40 @@ async fn errors() {
     );
     assert_eq!(err.status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(err.cause(), Some("UNSUPPORTED_PROTECTION_SCHEME"));
+
+    core.provision_with(None, json!({ "authenticationMethod": "EAP_TLS" }))
+        .await;
+    let err = problem(core.generate(SUPI, None).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(err.cause(), Some("UNSUPPORTED_AUTHENTICATION_METHOD"));
+
+    core.provision_with(None, json!({ "algorithmId": "tuak" })).await;
+    let err = problem(core.generate(SUPI, None).await.unwrap_err());
+    assert_eq!(err.cause(), Some("UNSUPPORTED_AUTHENTICATION_METHOD"));
+}
+
+/// A provisioned AMF without the separation bit still gives 5G vectors
+/// with it (TS 33.501 §6.1.3.2 step 1), and IMS vectors without it.
+#[tokio::test]
+async fn amf_separation_bit() {
+    let core = Core::start().await;
+    core.provision_with(None, json!({ "authenticationManagementField": "0000" }))
+        .await;
+    let result = core.generate(SUPI, None).await.unwrap();
+    assert_eq!(ue_side(&result["authenticationVector"]).0, 0x20);
+
+    core.provision_with(
+        None,
+        json!({ "authenticationManagementField": "0000", "authenticationMethod": "EAP_AKA_PRIME" }),
+    )
+    .await;
+    let result = core.generate(SUPI, None).await.unwrap();
+    let autn = h::<16>(result["authenticationVector"]["autn"].as_str().unwrap());
+    assert_eq!(autn[6..8], [0x80, 0x00]);
+
+    let request = json!({ "hssAuthType": "IMS_AKA", "numOfRequestedVectors": 1 });
+    let result = core.generate_hss_av("IMS_AKA", request).await.unwrap();
+    isim_side(&result["hssAuthenticationVectors"][0]);
 }
 
 #[tokio::test]

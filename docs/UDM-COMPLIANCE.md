@@ -37,7 +37,7 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
 
 ## P1: Authentication (TS 33.501 §6.1, Annex C)
 
-- [ ] **D1** AMF separation bit (TS 33.501 §6.1.3.1 step 1, §6.1.3.2
+- [x] **D1** AMF separation bit (TS 33.501 §6.1.3.1 step 1, §6.1.3.2
   step 1, TS 33.102 Annex H): 5G-AKA and EAP-AKA' vectors are generated
   with bit 0 of the AMF field set to 1, whatever the subscription's
   `authenticationManagementField` says; a UE rejects an AUTN without it
@@ -47,6 +47,7 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   29.503 Table 6.3.7.3-1: an authentication method or algorithm the UDM
   does not have is 501 `UNSUPPORTED_AUTHENTICATION_METHOD` (today 501
   without a cause).
+  Done: both, with an `amf_separation_bit` test (a provisioned `0000`).
 - [ ] **D2** SUCI de-concealment with ECIES Profile A (X25519) and
   Profile B (P-256) (TS 33.501 Annex C.3, C.4; TS 23.003 §2.2B). Real
   USIMs conceal the SUPI with one of them; the UDM now answers 501
