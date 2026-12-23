@@ -1,0 +1,29 @@
+# corus-ibcf's VNF (ADR 0006 §2, ADR 0021; deploy/README.md). `cargo xtask
+# package ibcf` makes its VNFD and its chart's values from this file.
+product-name = "corus IBCF"
+description = "Interconnection Border Control Function (IMS)"
+class = "IBCFFunction"
+
+# Topology hiding's key (TS 24.229 §5.10.4), a secret, so in the bootstrap
+# (a Secret) rather than in the managed objects, which give the rest.
+deployment = """
+[deployment.thig]
+key = "@thigKey@"
+"""
+
+[[setting]]
+name = "thigKey"
+default = ""
+description = "Topology hiding's AES-256 key (TS 24.229 §5.10.4): 64 hexadecimal digits, the same in every IBCF of the network that opens another's tokens; empty without topology hiding"
+
+# It keeps no state: topology hiding's tokens carry what they hide.
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+# SIP over UDP, and TCP for requests too large for UDP (RFC 3261 §18.1.1).
+[[interface]]
+name = "sip"
+protocol = ["udp", "tcp"]
+port = 5060
+description = "SIP (TS 24.229) with the home network's CSCFs and BGCFs (Mx) and with other networks (Ici)"

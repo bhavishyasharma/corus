@@ -58,6 +58,8 @@ struct ThigKey {
 impl ThigKey {
     fn read(&self) -> Result<String, String> {
         match (&self.key, &self.key_file) {
+            // An empty key: a deployment that left its setting out.
+            (Some(key), None) if key.is_empty() => Err("its key is empty".into()),
             (Some(key), None) => Ok(key.clone()),
             (None, Some(path)) => std::fs::read_to_string(path)
                 .map(|k| k.trim().to_string())

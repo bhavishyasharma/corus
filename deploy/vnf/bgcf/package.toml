@@ -1,0 +1,17 @@
+# corus-bgcf's VNF (ADR 0006 §2, ADR 0021; deploy/README.md). `cargo xtask
+# package bgcf` makes its VNFD and its chart's values from this file.
+product-name = "corus BGCF"
+description = "Breakout Gateway Control Function (IMS)"
+class = "BGCFFunction"
+
+# It keeps no state: its routes are managed objects.
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+# SIP over UDP, and TCP for requests too large for UDP (RFC 3261 §18.1.1).
+[[interface]]
+name = "sip"
+protocol = ["udp", "tcp"]
+port = 5060
+description = "SIP (TS 24.229) with the CSCFs (Mi) and the IBCFs (Mx) it routes to"

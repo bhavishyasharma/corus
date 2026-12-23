@@ -322,7 +322,17 @@ step 5 is under way.
      file), not in the managed objects. Path and Service-Route, and the
      504's P-Asserted-Identity, wait for REGISTER through the IBCF.
    - I5, VNF packages, a test peer network in the lab and the
-     Kubernetes test, calls both ways.
+     Kubernetes test, calls both ways (done 2026-12-23). The BGCF's and
+     the IBCF's packages, each one worker and its ConfigMap; the IBCF's
+     topology hiding key is a deployment setting of its VNF (`thigKey`),
+     in its bootstrap Secret. The other network is
+     `corus-test-sip-peer` (`ims/crates/ims-test`): in the lab at
+     127.0.0.5, on Kubernetes a pod of its own. A UE calls a number of
+     it, which goes I-CSCF, BGCF, IBCF; it calls the other UE through
+     the IBCF; and it fails if a Via, Record-Route or Route it gets
+     names any of the IMS's hosts. On Kubernetes its pod is inside the
+     cluster's pod prefix, which is the home network's too, so the IBCF
+     tells sides apart by the longest prefix that holds an address.
 7. **Later:**
    - `ims/crates/media` and the IMS-AGW;
    - MRF;

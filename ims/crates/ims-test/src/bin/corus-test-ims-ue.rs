@@ -9,6 +9,8 @@
 //! corus-test-ims-ue ... --local 10.45.128.2 call --to tel:+15551230002
 //! ```
 //!
+//! It answers `--calls` calls in turn, or calls each `--to` in turn.
+//!
 //! The call has one AMR-WB audio stream, so the P-CSCF asks the PCF for
 //! its QoS over N5 (TS 29.514).
 
@@ -49,12 +51,16 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Mode {
-    /// Answer one call, and wait for the caller to hang up.
-    Answer,
-    /// Call `to`, hold the call for `hold` seconds, and hang up.
+    /// Answer a call, and wait for the caller to hang up; `calls` times.
+    Answer {
+        #[arg(long, default_value_t = 1)]
+        calls: u32,
+    },
+    /// Call `to`, hold the call for `hold` seconds, and hang up; for each
+    /// `to` in turn.
     Call {
-        #[arg(long)]
-        to: String,
+        #[arg(long, required = true)]
+        to: Vec<String>,
         #[arg(long, default_value_t = 2)]
         hold: u64,
     },
@@ -94,8 +100,16 @@ async fn run(args: Args) -> Result<(), String> {
     println!("registered {} at {}", ue.subscriber.impu(), args.local);
 
     match args.mode {
-        Mode::Answer => calls::answer(&mut ue, wait, &say).await?,
-        Mode::Call { to, hold } => calls::call(&mut ue, &to, Duration::from_secs(hold), args.pcscf, wait, &say).await?,
+        Mode::Answer { calls: n } => {
+            for _ in 0..n {
+                calls::answer(&mut ue, wait, &say).await?;
+            }
+        }
+        Mode::Call { to, hold } => {
+            for to in to {
+                calls::call(&mut ue, &to, Duration::from_secs(hold), args.pcscf, wait, &say).await?;
+            }
+        }
     }
 
     let gone = ue.register(0).await;

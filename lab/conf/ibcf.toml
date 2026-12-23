@@ -1,0 +1,16 @@
+# corus-ibcf's bootstrap (ADR 0006 §3): only what it needs before its EM
+# configures it. Its managed objects are in lab/nrm/ibcf.json; run.sh
+# creates them through its provisioning MnS.
+
+[mns]
+bind = "127.0.0.1:7924"
+store-key = "lab-ibcf"
+
+[mns.store]
+kind = "postgres"
+url = "postgres://corus:corus@127.0.0.1/corus"
+
+# The NF's own deployment: not managed objects. Topology hiding's key
+# (TS 24.229 §5.10.4); lab-only: never use it outside the lab.
+[deployment.thig]
+key = "1abfc0ce3d7c5e8b9a2f4d6e8c0a1b3d5f7e9c2a4b6d8f0e1c3a5b7d9f2e4c6a"

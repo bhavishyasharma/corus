@@ -1,0 +1,43 @@
+{
+  "id": "bgcf-0",
+  "attributes": {
+    "userLabel": "corus lab bgcf"
+  },
+  "BGCFFunction": [
+    {
+      "id": "1",
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-bgcf",
+            "vsDataFormatVersion": "corus-bgcf/1",
+            "vsData": {
+              "name": "sip:bgcf.ims.mnc001.mcc001.3gppnetwork.org:8060",
+              "sip": {
+                "bind": "127.0.0.1:8060",
+                "hosts": {
+                  "bgcf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "ibcf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ]
+                }
+              },
+              "routes": [
+                {
+                  "numbers": [
+                    "+44"
+                  ],
+                  "next-hop": "sip:ibcf.ims.mnc001.mcc001.3gppnetwork.org:9060",
+                  "kind": "ibcf"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

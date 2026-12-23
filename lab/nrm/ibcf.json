@@ -1,0 +1,72 @@
+{
+  "id": "ibcf-0",
+  "attributes": {
+    "userLabel": "corus lab ibcf"
+  },
+  "IBCFFunction": [
+    {
+      "id": "1",
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-ibcf",
+            "vsDataFormatVersion": "corus-ibcf/1",
+            "vsData": {
+              "name": "sip:ibcf.ims.mnc001.mcc001.3gppnetwork.org:9060",
+              "sip": {
+                "bind": "127.0.0.1:9060",
+                "hosts": {
+                  "ibcf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "icscf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "scscf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "bgcf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "mmtel.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "pcscf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "10.201.0.1"
+                  ]
+                }
+              },
+              "home": [
+                "127.0.0.1/32",
+                "10.201.0.1/32"
+              ],
+              "icscf": "sip:icscf.ims.mnc001.mcc001.3gppnetwork.org:4060",
+              "peers": [
+                {
+                  "name": "peer.example.net",
+                  "uri": "sip:127.0.0.5:5060",
+                  "addresses": [
+                    "127.0.0.5/32"
+                  ],
+                  "numbers": [
+                    "+44"
+                  ],
+                  "domains": [
+                    "peer.example.net"
+                  ]
+                }
+              ],
+              "thig": {
+                "network": "ims.mnc001.mcc001.3gppnetwork.org",
+                "domains": [
+                  "ims.mnc001.mcc001.3gppnetwork.org"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

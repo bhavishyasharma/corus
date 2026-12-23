@@ -35,7 +35,11 @@
 # the other, with the call's QoS from the PCF (as lab/run.sh does), the IMS
 # client running in their pod. With the MMTel AS, the S-CSCF's iFCs route
 # the registrations and the call through it; with the AAnF, the UEs are
-# AKMA subscribers and the AUSF registers their AKMA keys with it.
+# AKMA subscribers and the AUSF registers their AKMA keys with it. With
+# the BGCF and the IBCF, another network (corus-test-sip-peer, a pod of its
+# own) borders on the IBCF: the first UE calls a number of it, through
+# the BGCF and the IBCF, and it calls the second UE through the IBCF,
+# which hides the IMS's topology from it (as lab/run.sh does).
 # The NRF's certificate is renewed: it serves the new one without a
 # restart. Each NF but the UDR and the UDSF keeps its managed objects in
 # its ConfigMap, which only its own service account may use (ADR 0006 §6).
@@ -128,7 +132,7 @@ chmod 600 "$KUBECONFIG"
 k() { kubectl "$@"; }
 # The NFs in the order the EM configures them: the NRF first, the SCP that
 # the others' requests go through, then the rest (as lab/run.sh does).
-ORDER="upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as scscf icscf pcscf smf amf"
+ORDER="upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as scscf icscf pcscf bgcf ibcf smf amf"
 # The UPF's addresses on the test's N3 and N6 networks.
 UPF_N3=10.210.3.10; UPF_N6=10.210.6.10; DN_GATEWAY=10.210.6.1
 # The test gNB's address on N3.
@@ -139,6 +143,8 @@ PCSCF_GM=10.210.6.30
 # The HSS's Ud password, which the UDR admits (both VNFs' deployment
 # settings), for this run.
 UD_PASSWORD=$(openssl rand -hex 16)
+# The IBCF's topology hiding key (its VNF's deployment setting), for this run.
+THIG_KEY=$(openssl rand -hex 32)
 IMS_DOMAIN=ims.mnc001.mcc001.3gppnetwork.org
 UT_FQDN=xcap.$IMS_DOMAIN
 NFS=""
@@ -193,6 +199,9 @@ for nf in $NFS; do
 done
 
 has() { case " $NFS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+# The NFs with no SBI and no NF type in TS 29.510: no SBI certificate, no NF
+# Instance ID, not at the NRF.
+sbi_less() { case $1 in upf|bgcf|ibcf) return 0 ;; *) return 1 ;; esac; }
 
 if has upf; then
   step "The cluster's side for the UPF: Multus, the forwarding sysctl, N3 and N6 networks"
@@ -296,6 +305,7 @@ NAD
     values=(-f "$WORK/udr-values.yaml")
   fi
   if [ "$nf" = hss ]; then values=(--set "settings.udPassword=$UD_PASSWORD"); fi
+  if [ "$nf" = ibcf ]; then values=(--set "settings.thigKey=$THIG_KEY"); fi
   # The test's node is one small machine (a CI runner's 4 CPUs) for every
   # VNF, whose CPU requests together exceed it: the VNFM requests less
   # than the VNFDs do, leaving the limits as they are.
@@ -330,13 +340,17 @@ sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID, ty
 step "VNFM: the VNFs' certificates from the operator's CAs"
 for nf in $NFS; do
   uuidgen | tr 'A-Z' 'a-z' > "$WORK/$nf.id"
-  if [ "$nf" != upf ]; then
-    sbi_certificate "$nf" "$PKI/$nf-sbi"
-    secret "$nf" sbi "$PKI/$nf-sbi"
+  if sbi_less "$nf"; then
+    issue oam "$PKI/$nf-oam" "corus-$nf-mns" "IP:$(svc_ip "$nf" mns),DNS:$(svc_dns "$nf" mns)"
+    secret "$nf" oam "$PKI/$nf-oam"
+    echo "$nf: OAM certificate"
+    continue
   fi
+  sbi_certificate "$nf" "$PKI/$nf-sbi"
+  secret "$nf" sbi "$PKI/$nf-sbi"
   issue oam "$PKI/$nf-oam" "corus-$nf-mns" "IP:$(svc_ip "$nf" mns),DNS:$(svc_dns "$nf" mns)"
   secret "$nf" oam "$PKI/$nf-oam"
-  echo "$nf: $( [ "$nf" != upf ] && echo "SBI certificate for NF Instance ID $(cat "$WORK/$nf.id"), " )OAM certificate"
+  echo "$nf: SBI certificate for NF Instance ID $(cat "$WORK/$nf.id"), OAM certificate"
 done
 if has mmtel-as; then
   # The MMTel AS's Ut certificate, by the FQDN UEs use and its ut Service.
@@ -395,7 +409,7 @@ em() { # <nf> <curl args…>: the EM's request to the NF's MnS, through its port
 # The CSCFs' and the MMTel AS's names, at their sip Services.
 ims_hosts() {
   local out="{}" nf host
-  for nf in icscf scscf pcscf mmtel-as; do
+  for nf in icscf scscf pcscf mmtel-as bgcf ibcf; do
     has "$nf" || continue
     host=$nf; [ "$nf" = mmtel-as ] && host=mmtel
     out=$(echo "$out" | jq --arg h "$host.$IMS_DOMAIN" --arg ip "$(svc_ip "$nf" sip)" '. + {($h): [$ip]}')
@@ -404,6 +418,29 @@ ims_hosts() {
 }
 # The cluster's pods, where the CSCFs' requests come from.
 POD_CIDR=$(k get nodes -o jsonpath='{.items[0].spec.podCIDR}')
+# The other network at the IBCF: a pod of its own, whose address the
+# IBCF's managed objects name as the peer's.
+PEER_IP=""
+if has ibcf; then
+  step "The other network at the IBCF: its pod"
+  load "$IMAGES/corus-test-ims-ue.tar" docker.io/library/corus-test-ims-ue:0.1.0
+  IMS_UE_LOADED=1
+  k delete namespace peer --ignore-not-found --wait >/dev/null
+  k create namespace peer >/dev/null
+  k apply -f - >/dev/null <<POD
+apiVersion: v1
+kind: Pod
+metadata: { name: peer, namespace: peer }
+spec:
+  containers:
+    - name: peer
+      image: docker.io/library/corus-test-ims-ue:0.1.0
+      imagePullPolicy: Never
+POD
+  k -n peer wait --for condition=Ready pod/peer --timeout 3m >/dev/null || fail "the other network's pod did not start"
+  PEER_IP=$(k -n peer get pod peer -o jsonpath='{.status.podIP}')
+  echo "the other network at $PEER_IP"
+fi
 step "EM: configure every NF through its provisioning MnS"
 (cd "$ROOT" && cargo build -q -p corus-mns --bin corus-test-em)
 EM="$TARGET/debug/corus-test-em"
@@ -439,7 +476,7 @@ for nf in $NFS; do
   esac
   jq --arg sbi "$sbi" --arg n2 "$n2" --arg n4 "$n4" --arg scp "$scp_url" --arg upf_n4 "$upf_n4" \
      --arg n3 "$UPF_N3" --arg n6 "$UPF_N6" --arg gw "$DN_GATEWAY" --arg fqdn "$(fqdn "$nf")" --argjson oauth "$oauth" '
-    with_entries(if (.key | test("Function$")) and .key != "UpfFunction" then
+    with_entries(if (.key | test("Function$")) and ([.key] | inside(["UpfFunction", "BGCFFunction", "IBCFFunction"]) | not) then
         .key as $class | .value |= map(.attributes += (if $class == "ScpFunction" then {address: $fqdn} else {sBIFqdn: $fqdn} end)
           | reduce ($oauth | to_entries[]) as $s (.; .attributes.managedNFProfile.nfServiceList[$s.key] =
               ({serviceInstanceId: $s.key, serviceName: $s.key, oauth2Required: true}
@@ -459,12 +496,12 @@ for nf in $NFS; do
   # P-CSCF's trust domain the cluster's pods; the HSS's Ud at the UDR's ud
   # Service; the P-CSCF's N5 notifications at its SBI; the MMTel AS's Ut at
   # its ut Service, on 8443.
-  case "$nf" in hss|scscf|icscf|pcscf|mmtel-as)
-    case "$nf" in pcscf) bind="$PCSCF_GM:5060" ;; icscf|scscf|mmtel-as) bind="$(svc_ip "$nf" sip):5060" ;; *) bind="" ;; esac
+  case "$nf" in hss|scscf|icscf|pcscf|mmtel-as|bgcf|ibcf)
+    case "$nf" in pcscf) bind="$PCSCF_GM:5060" ;; icscf|scscf|mmtel-as|bgcf|ibcf) bind="$(svc_ip "$nf" sip):5060" ;; *) bind="" ;; esac
     ud=""; has udr && ud="$(svc_ip udr ud):389"
     n5=""; has pcscf && n5="$(svc_ip pcscf sbi):443"
     ut=""; [ "$nf" = mmtel-as ] && ut="$(svc_ip mmtel-as ut):8443"
-    sed 's/:4060/:5060/g; s/:6060/:5060/g; s/:7060/:5060/g' "$WORK/$nf.json" \
+    sed 's/:4060/:5060/g; s/:6060/:5060/g; s/:7060/:5060/g; s/:8060/:5060/g; s/:9060/:5060/g' "$WORK/$nf.json" \
       | jq --argjson hosts "$(ims_hosts)" --arg bind "$bind" --arg pods "$POD_CIDR" --arg ud "$ud" --arg n5 "$n5" --arg ut "$ut" '
         (.. | objects | select(has("vsData")) | .vsData) |= (
           (if has("sip") then .sip.hosts = $hosts | .sip.bind = $bind else . end)
@@ -474,6 +511,16 @@ for nf in $NFS; do
           | (if has("ut") then .ut.bind = $ut else . end))' > "$WORK/$nf.ims.json"
     mv "$WORK/$nf.ims.json" "$WORK/$nf.json"
   esac
+  # The IBCF: the home network is the cluster's pods, the IMS NFs' sip
+  # Services and the P-CSCF's Gm address (their Vias); the other network is
+  # its pod, inside the pods' prefix but told apart by its longer one.
+  if [ "$nf" = ibcf ]; then
+    home=$(ims_hosts | jq --arg pods "$POD_CIDR" --arg gm "$PCSCF_GM/32" '[$pods, $gm] + [.[][] | . + "/32"] | unique')
+    jq --argjson home "$home" --arg peer "$PEER_IP" '(.. | objects | select(has("vsData")) | .vsData) |= (
+        .home = $home | .peers[0].uri = "sip:\($peer):5060" | .peers[0].addresses = ["\($peer)/32"])' \
+      "$WORK/ibcf.json" > "$WORK/ibcf.peer.json"
+    mv "$WORK/ibcf.peer.json" "$WORK/ibcf.json"
+  fi
   # The SCP has no PLMN to find the NRF from: provision it (TS 23.003 §28.3.2.3.1).
   # Its event exposure reports every 5 s, for the test.
   if [ "$nf" = scp ]; then
@@ -529,6 +576,7 @@ wait_for_quietly() { # <command…>: whether it held within 90 s
 
 step "Every NF reports its certificate's NF Instance ID and registers with the NRF"
 for nf in $NFS; do
+  case $nf in bgcf|ibcf) echo "$nf: no NF type in TS 29.510, so not at the NRF"; continue ;; esac
   wait_for "$nf reports its NF Instance ID" test -n "$(instance_id "$nf")"
   id=$(instance_id "$nf")
   if [ "$nf" != upf ]; then
@@ -608,7 +656,7 @@ NAD
       '/^sessions:/ { s = 1; print; next } s && /^[^ -]/ { print ims; s = 0 } { print } END { if (s) print ims }' \
       "$HERE/ueransim/ue.yaml" > "$WORK/ue.yaml"
     sed 's/imsi-001010000000001/imsi-001010000000002/' "$WORK/ue.yaml" > "$WORK/ue2.yaml"
-    load "$IMAGES/corus-test-ims-ue.tar" docker.io/library/corus-test-ims-ue:0.1.0
+    [ -n "${IMS_UE_LOADED:-}" ] || load "$IMAGES/corus-test-ims-ue.tar" docker.io/library/corus-test-ims-ue:0.1.0
   else
     cp "$HERE/ueransim/ue.yaml" "$WORK/ue.yaml"; cp "$WORK/ue.yaml" "$WORK/ue2.yaml"
   fi
@@ -695,8 +743,8 @@ POD
     ims_fail() { # <what>: what the IMS clients said, the IMS NFs' last log lines and the Gm path, then fail
       local f nf
       trap - ERR; set +e
-      for f in "$WORK"/ims-ue*.log; do [ -s "$f" ] && sed "s/^/  $(basename "$f" .log): /" "$f"; done
-      for nf in pcscf icscf scscf mmtel-as hss udm pcf ausf aanf; do
+      for f in "$WORK"/ims-ue*.log "$WORK"/peer-*.log; do [ -s "$f" ] && sed "s/^/  $(basename "$f" .log): /" "$f"; done
+      for nf in pcscf icscf scscf mmtel-as bgcf ibcf hss udm pcf ausf aanf; do
         k -n "vnf-$nf" logs "deploy/corus-$nf" --tail=400 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
           | grep -v "store cannot be reached" | tail -12 | cut -c1-300 | sed "s/^/  $nf: /"
       done
@@ -719,21 +767,60 @@ POD
         --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
         --local "$3" --pcscf "$PCSCF_GM:5060" --wait 60 "${@:4}"
     }
-    ims_ue imsi-001010000000002 15551230002 "$IMS2" answer > "$WORK/ims-ue2.log" 2>&1 &
+    # With the BGCF and the IBCF, the first UE calls the other network too,
+    # and the other network calls the second UE: what it gets may name
+    # none of the IMS's hosts but the IBCF, by name or address.
+    PEER=""; has bgcf && has ibcf && PEER=1
+    peer() { # <log> <corus-test-sip-peer args…>: the other network, in its pod
+      local hidden=() nf host
+      for nf in pcscf icscf scscf bgcf mmtel-as; do
+        has "$nf" || continue
+        host=$nf; [ "$nf" = mmtel-as ] && host=mmtel
+        hidden+=(--hidden "$host.$IMS_DOMAIN" --hidden "$(svc_ip "$nf" sip)"
+                 --hidden "$(k -n "vnf-$nf" get pod -l "app.kubernetes.io/component=$nf" -o jsonpath='{.items[0].status.podIP}')")
+      done
+      k -n peer exec peer -- corus-test-sip-peer --ibcf "$(svc_ip ibcf sip):5060" --hidden "$PCSCF_GM" \
+        ${hidden[@]+"${hidden[@]}"} --wait 60 "${@:2}" > "$WORK/$1.log" 2>&1
+    }
+    calls=(--to tel:+15551230002); answers=1
+    [ -z "$PEER" ] || { calls+=(--to tel:+447700900001); answers=2; }
+    ims_ue imsi-001010000000002 15551230002 "$IMS2" answer --calls "$answers" > "$WORK/ims-ue2.log" 2>&1 &
     answering=$!
     PIDS+=("$answering")
+    if [ -n "$PEER" ]; then
+      peer peer-answer --local "$PEER_IP:5060" answer &
+      peer_answering=$!
+      PIDS+=("$peer_answering")
+    fi
     registered_or_gave_up() { grep -qE "^(registered|failed)|panicked" "$WORK/ims-ue2.log"; }
     wait_for_quietly registered_or_gave_up
     grep -q "^registered" "$WORK/ims-ue2.log" || ims_fail "the second UE registered with the IMS"
     called=0
-    ims_ue imsi-001010000000001 15551230001 "$IMS1" call --to tel:+15551230002 > "$WORK/ims-ue1.log" 2>&1 || called=$?
+    ims_ue imsi-001010000000001 15551230001 "$IMS1" call "${calls[@]}" > "$WORK/ims-ue1.log" 2>&1 || called=$?
+    peer_answered=0; peer_called=0
+    if [ -n "$PEER" ]; then
+      wait "$peer_answering" || peer_answered=$?
+      peer peer-call --local "$PEER_IP:5062" call --from +447700900001 --to tel:+15551230002 || peer_called=$?
+    fi
     answered=0
     wait "$answering" || answered=$?
     echo "caller:"; sed 's/^/  /' "$WORK/ims-ue1.log"
     echo "callee:"; sed 's/^/  /' "$WORK/ims-ue2.log"
+    if [ -n "$PEER" ]; then
+      echo "the other network, answering:"; sed 's/^/  /' "$WORK/peer-answer.log"
+      echo "the other network, calling:"; sed 's/^/  /' "$WORK/peer-call.log"
+    fi
     [ "$called" = 0 ] || ims_fail "the IMS call failed: $(grep failed "$WORK/ims-ue1.log" | head -1)"
     [ "$answered" = 0 ] || ims_fail "the IMS callee failed: $(grep failed "$WORK/ims-ue2.log" | head -1)"
-    grep -q "call ended by the caller" "$WORK/ims-ue2.log" || ims_fail "the callee did not see the call end"
+    [ "$(grep -c "call ended by the caller" "$WORK/ims-ue2.log")" = "$answers" ] || ims_fail "the callee did not see each call end"
+    if [ -n "$PEER" ]; then
+      [ "$peer_answered" = 0 ] || ims_fail "the other network's answer failed: $(grep failed "$WORK/peer-answer.log" | head -1)"
+      [ "$peer_called" = 0 ] || ims_fail "the other network's call failed: $(grep failed "$WORK/peer-call.log" | head -1)"
+      grep -Eq "^ringing: .* [1-9][0-9]* tokens" "$WORK/peer-answer.log" || ims_fail "the call out reached the other network without tokens"
+      grep -Eq "^call answered, [1-9][0-9]* tokens" "$WORK/peer-call.log" || ims_fail "the call in was answered without tokens"
+      logged bgcf "BGCF routed" || ims_fail "the BGCF routed nothing"
+      echo "the first UE called the other network through the BGCF and the IBCF, and the other network called the second UE through the IBCF, with the IMS's topology hidden from it"
+    fi
     registrations() { k -n vnf-pcscf logs deploy/corus-pcscf 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -c "UE registered"; }
     [ "$(registrations)" -ge 2 ] || ims_fail "the P-CSCF registered $(registrations) UEs, not 2"
     wait_for "the P-CSCF had the call's media authorised over N5" logged pcscf "media authorised"

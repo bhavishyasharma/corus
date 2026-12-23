@@ -20,10 +20,10 @@ run() {
 # makes rustup sync the channel over the network on every run.
 run 'cd /src && RUSTUP_TOOLCHAIN="$(rustup default | cut -d" " -f1)" CARGO_TARGET_DIR=/target cargo build --release \
        -p corus-nrf -p corus-udr -p corus-udm -p corus-ausf -p corus-pcf -p corus-nssf -p corus-chf -p corus-smsf -p corus-eir -p corus-bsf -p corus-udsf -p corus-scp -p corus-capif -p corus-nef -p corus-amf -p corus-smf -p corus-upf -p corus-mns \
-       -p corus-hss -p corus-icscf -p corus-scscf -p corus-pcscf -p corus-mmtel-as -p corus-aanf -p corus-ims-test \
+       -p corus-hss -p corus-icscf -p corus-scscf -p corus-pcscf -p corus-mmtel-as -p corus-aanf -p corus-bgcf -p corus-ibcf -p corus-ims-test \
        --bins --example pfcp-session --example gtp-load \
   && cd /src/nf/upf/ebpf && CARGO_TARGET_DIR=/ebpf-target cargo build --release'
-for nf in nrf udr udm ausf pcf nssf chf smsf eir bsf udsf scp capif nef amf smf upf aanf hss mmtel-as icscf scscf pcscf test-em test-ims-ue; do cp "$OUT/target/release/corus-$nf" "$OUT/bin/"; done
+for nf in nrf udr udm ausf pcf nssf chf smsf eir bsf udsf scp capif nef amf smf upf aanf hss mmtel-as icscf scscf pcscf bgcf ibcf test-em test-ims-ue test-sip-peer; do cp "$OUT/target/release/corus-$nf" "$OUT/bin/"; done
 cp "$OUT/target/release/examples/pfcp-session" "$OUT/target/release/examples/gtp-load" "$OUT/bin/"
 cp "$OUT/ebpf-target/bpfel-unknown-none/release/corus-upf-ebpf" "$OUT/bin/"
 echo "built into $OUT/bin"

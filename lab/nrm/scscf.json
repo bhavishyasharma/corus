@@ -55,6 +55,12 @@
                   ],
                   "mmtel.ims.mnc001.mcc001.3gppnetwork.org": [
                     "127.0.0.1"
+                  ],
+                  "bgcf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "ibcf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
                   ]
                 }
               },
@@ -135,7 +141,8 @@
                     }
                   ]
                 }
-              ]
+              ],
+              "bgcf": "sip:bgcf.ims.mnc001.mcc001.3gppnetwork.org:8060"
             }
           }
         }

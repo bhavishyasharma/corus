@@ -5,8 +5,11 @@
 //! - [`Ue`]: a SIP UE with an ISIM: it registers with IMS AKA (RFC 3310,
 //!   TS 33.203), answering challenges, and resynchronises when asked.
 //! - [`calls`]: a call between two of them.
+//! - [`peer`]: another network at the IBCF: it answers calls from the
+//!   home network and makes calls into it.
 
 pub mod calls;
+pub mod peer;
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;

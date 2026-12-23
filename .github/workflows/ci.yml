@@ -174,10 +174,10 @@ jobs:
         run: cargo build --release
       - name: Build the NFs
         run: |
-          nfs="nrf udr udm ausf aanf pcf nssf chf smsf eir bsf udsf scp capif nef amf smf upf hss mmtel-as icscf scscf pcscf"
+          nfs="nrf udr udm ausf aanf pcf nssf chf smsf eir bsf udsf scp capif nef amf smf upf hss mmtel-as icscf scscf pcscf bgcf ibcf"
           cargo build --release $(for nf in $nfs; do echo "-p corus-$nf"; done) -p corus-mns -p corus-ims-test --bins
           mkdir -p lab/out/bin
-          for nf in $nfs test-em test-ims-ue; do cp "target/release/corus-$nf" lab/out/bin/; done
+          for nf in $nfs test-em test-ims-ue test-sip-peer; do cp "target/release/corus-$nf" lab/out/bin/; done
           cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
       - name: PostgreSQL's connections
         run: |
@@ -262,7 +262,7 @@ jobs:
           [ -z "$bad" ] || echo "::error title=Pods not running::$bad"
           # Each pod's whole log for the artifact, its end in the job's log.
           mkdir -p out/k8s-logs
-          for ns in $(kubectl get ns -o name | sed -n 's#namespace/\(vnf-.*\|ran\)#\1#p'); do
+          for ns in $(kubectl get ns -o name | sed -n 's#namespace/\(vnf-.*\|ran\|peer\)#\1#p'); do
             for p in $(kubectl -n "$ns" get pods -o name); do
               kubectl -n "$ns" logs "$p" --all-containers > "out/k8s-logs/$ns-${p#pod/}.log" 2>&1 || true
               echo "::group::$ns $p"; tail -n 200 "out/k8s-logs/$ns-${p#pod/}.log"; echo "::endgroup::"

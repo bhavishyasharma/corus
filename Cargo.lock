@@ -897,6 +897,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "corus-cscf",
+ "corus-ims-test",
  "corus-mns",
  "corus-sip",
  "data-encoding",

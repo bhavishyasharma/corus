@@ -46,14 +46,17 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     PostgreSQL StatefulSet with a volume, which also holds their data.
     Their worker gets no service account token.
 - **External connection points,** which are Services:
-  - SBI: 443 (https) for every NF but the UPF and the I-CSCF (the
-    P-CSCF's takes the PCF's N5 notifications). The I-CSCF, a client of
-    others' SBIs only, still has the SBI certificate (`sbi-client`);
+  - SBI: 443 (https) for every NF but the UPF, the I-CSCF, the BGCF and
+    the IBCF (the P-CSCF's takes the PCF's N5 notifications). The
+    I-CSCF, a client of others' SBIs only, still has the SBI certificate
+    (`sbi-client`); the BGCF and the IBCF, which have no NF type in TS
+    29.510, use no SBI;
   - provisioning MnS: 8080 (https);
   - the AMF's N2: 38412/SCTP;
   - the SMF's and the UPF's N4: 8805/UDP;
-  - the CSCFs' SIP (Mw) and the MMTel AS's (ISC): 5060, over UDP and
-    TCP, one Service port each (`sip`, `sip-tcp`);
+  - the CSCFs' SIP (Mw) and the MMTel AS's (ISC), the BGCF's (Mi, Mx)
+    and the IBCF's (Mx, Ici): 5060, over UDP and TCP, one Service port
+    each (`sip`, `sip-tcp`);
   - the MMTel AS's Ut: 8443 (HTTPS, with the `ut` certificate);
   - the UDR's Ud for the HSSs: 389 (LDAP).
 - **The UPF's N3 and N6** are its pod's interfaces `n3` and `n6` on
@@ -237,7 +240,12 @@ The test passes when all of these hold:
   reaches the UDR over Ud with the password both VNFs were given; with
   the MMTel AS, the S-CSCF's iFCs route both sides of the call through it,
   and its Ut, over HTTPS with a certificate from a third CA (the UEs'),
-  challenges for AKMA digest;
+  challenges for AKMA digest; with the BGCF and the IBCF, another network
+  (`corus-test-sip-peer`, a pod of its own) borders on the IBCF: the
+  first UE calls a number of it, which the I-CSCF sends to the BGCF and
+  the BGCF to the IBCF, and it calls the second UE through the IBCF; it
+  sees none of the IMS's hosts, which the IBCF hides with the topology
+  hiding key the VNF was given (`thigKey`);
 - with the AAnF, the UEs are AKMA subscribers: the AUSF registers their
   AKMA anchor keys with the AAnF, with an access token from the NRF that
   allows the AUSF that operation only;

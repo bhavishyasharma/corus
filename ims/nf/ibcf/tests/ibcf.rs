@@ -221,6 +221,21 @@ async fn in_from_an_untrusted_peer() {
     assert!(at_icscf.try_recv().is_err());
 }
 
+/// A peer inside the home network's prefixes (another tenant of its
+/// cluster) is told apart by its longer prefix: its request goes in, to
+/// the I-CSCF.
+#[tokio::test]
+async fn a_peer_inside_the_home_prefixes() {
+    let (icscf, mut at_icscf) = next_hop(&[]).await;
+    let net = start("127.0.0.0/8", icscf, vec![peer(icscf, "127.0.0.1/32", false)]).await;
+
+    let answer = net.send("INVITE", "tel:+15551230002", None, INSIDE).await;
+    assert_eq!(answer.status, 200);
+    let got = at_icscf.recv().await.unwrap();
+    assert_eq!(got.headers.get("Route"), Some(format!("<sip:{icscf};lr>").as_str()));
+    assert!(!got.headers.contains("P-Asserted-Identity"), "from an untrusted peer");
+}
+
 /// A trusted peer's assertions are believed, and its originating
 /// requests reach the I-CSCF with `orig`.
 #[tokio::test]
@@ -342,4 +357,69 @@ async fn tokens_open_on_the_way_in() {
         got.headers.get("Route"),
         Some(format!("<sip:scscf1.home1.net:{};lr>", icscf.port()).as_str())
     );
+}
+
+/// Another network calls in through the IBCF and hangs up (as the lab's
+/// peer does): nothing it gets shows the home network's hosts, and its
+/// ACK and BYE reach the home side along the route it was given hidden.
+#[tokio::test]
+async fn a_peer_network_calls_in() {
+    let (e, mut inbound) = endpoint().await;
+    let home = e.local_addr(Transport::Udp).unwrap();
+    let (tx, mut at_home) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let _keep = e;
+        while let Some(item) = inbound.recv().await {
+            match item {
+                Inbound::Request(server) => {
+                    let r = server.request();
+                    let _ = tx.send(r.method.clone());
+                    let mut response = corus_cscf::reply(r, 200, "OK");
+                    let to = r.headers.get("To").unwrap();
+                    if !to.contains("tag=") {
+                        response.headers.set("To", format!("{to};tag=far"));
+                    }
+                    for rr in r.headers.get_all("Record-Route") {
+                        response.headers.push("Record-Route", rr);
+                    }
+                    // A home proxy's, nearer the callee than the IBCF's.
+                    response
+                        .headers
+                        .push_front("Record-Route", format!("<sip:scscf1.home1.net:{};lr>", home.port()));
+                    response.headers.push("Contact", format!("<sip:callee@{home}>"));
+                    server.respond(response);
+                }
+                Inbound::Ack(..) => {
+                    let _ = tx.send(corus_sip::Method::Ack);
+                }
+                _ => {}
+            }
+        }
+    });
+    let net = start_with("192.0.2.0/24", home, vec![peer(home, "127.0.0.1", false)], Some(thig())).await;
+    let mut other = corus_ims_test::peer::Network::at(
+        "127.0.0.1:0".parse().unwrap(),
+        net.ibcf,
+        vec!["scscf1".into(), "home1".into()],
+        "example.net".into(),
+    )
+    .await;
+    let said = std::sync::Mutex::new(Vec::new());
+    let say = |line: &str| said.lock().unwrap().push(line.to_string());
+    other
+        .call(
+            "+442079460000",
+            "tel:+15551230002",
+            Duration::from_millis(100),
+            Duration::from_secs(10),
+            &say,
+        )
+        .await
+        .unwrap();
+    let said = said.into_inner().unwrap();
+    assert!(said.contains(&"call answered, 1 tokens".to_string()), "{said:?}");
+    assert!(said.contains(&"call ended".to_string()), "{said:?}");
+    for method in ["INVITE", "ACK", "BYE"] {
+        assert_eq!(at_home.recv().await.unwrap().to_string(), method);
+    }
 }

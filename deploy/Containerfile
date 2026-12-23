@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       -p corus-nrf -p corus-scp -p corus-udr -p corus-udm -p corus-ausf -p corus-bsf -p corus-udsf \
       -p corus-pcf -p corus-nssf -p corus-chf -p corus-smsf -p corus-eir -p corus-nef -p corus-smf \
       -p corus-amf -p corus-upf -p corus-capif \
-      -p corus-hss -p corus-icscf -p corus-scscf -p corus-pcscf -p corus-mmtel-as -p corus-aanf -p corus-ims-test --bins \
+      -p corus-hss -p corus-icscf -p corus-scscf -p corus-pcscf -p corus-mmtel-as -p corus-aanf -p corus-bgcf -p corus-ibcf -p corus-ims-test --bins \
  && mkdir /out \
  && find target/release -maxdepth 1 -type f -name 'corus-*' -perm -u+x -exec cp {} /out/ \;
 
@@ -60,10 +60,11 @@ ENTRYPOINT ["/usr/local/bin/corus-nf"]
 FROM nf AS upf
 COPY --from=ebpf /corus-upf-ebpf /usr/local/lib/corus/corus-upf-ebpf
 
-# The Kubernetes test's IMS client (deploy/test/k8s/run.sh): a container in
-# the UEs' pod, sharing their PDU sessions' interfaces. Not part of a VNF.
+# The Kubernetes test's IMS clients (deploy/test/k8s/run.sh): the UEs' (a
+# container in the UEs' pod, sharing their PDU sessions' interfaces) and
+# the peer network's at the IBCF (a pod of its own). Not part of a VNF.
 FROM docker.io/library/alpine:${ALPINE} AS ims-ue
-COPY --from=build /out/corus-test-ims-ue /usr/local/bin/corus-test-ims-ue
+COPY --from=build /out/corus-test-ims-ue /out/corus-test-sip-peer /usr/local/bin/
 USER 65532:65532
 # Idle: the test runs the client with kubectl exec.
 CMD ["sh", "-c", "while :; do sleep 3600; done"]

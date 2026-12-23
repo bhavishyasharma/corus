@@ -135,11 +135,24 @@ impl Ibcf {
         }
     }
 
+    /// The side an address is on: the home network's or a peer's, by the
+    /// longest prefix that holds it, so that a peer inside the home
+    /// network's prefixes (another tenant of its cluster) is told apart.
     fn side(&self, from: IpAddr) -> Option<Side> {
-        if self.home.trusts(from) {
-            return Some(Side::Home);
-        }
-        self.peers.iter().position(|p| p.addresses.trusts(from)).map(Side::Peer)
+        let home = self.home.longest_match(from).map(|len| (len, Side::Home));
+        let peers = self
+            .peers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.addresses.longest_match(from).map(|len| (len, Side::Peer(i))));
+        // On a tie, the home network's.
+        home.into_iter()
+            .chain(peers)
+            .fold(None, |best: Option<(u8, Side)>, (len, side)| match best {
+                Some((l, _)) if l >= len => best,
+                _ => Some((len, side)),
+            })
+            .map(|(_, side)| side)
     }
 
     /// The peer a next hop belongs to: by its address, or its entry

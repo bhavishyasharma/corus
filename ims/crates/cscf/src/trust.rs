@@ -70,6 +70,17 @@ impl TrustDomain {
         let addr = canonical(addr);
         self.prefixes.iter().any(|(net, len)| in_prefix(addr, *net, *len))
     }
+
+    /// The length of the longest of its prefixes that holds this address,
+    /// if any: to tell which of overlapping domains an address is in.
+    pub fn longest_match(&self, addr: IpAddr) -> Option<u8> {
+        let addr = canonical(addr);
+        self.prefixes
+            .iter()
+            .filter(|(net, len)| in_prefix(addr, *net, *len))
+            .map(|(_, len)| *len)
+            .max()
+    }
 }
 
 /// An IPv4-mapped IPv6 address as IPv4.
@@ -138,6 +149,15 @@ mod tests {
         );
         assert!(TrustDomain::parse(&["10.0.0.0/33"]).is_err());
         assert!(TrustDomain::parse(&["ims.example"]).is_err());
+    }
+
+    #[test]
+    fn longest_match() {
+        let t = TrustDomain::parse(&["10.42.0.0/16", "10.42.0.0/24", "10.0.0.0/8"]).unwrap();
+        assert_eq!(t.longest_match("10.42.0.9".parse().unwrap()), Some(24));
+        assert_eq!(t.longest_match("10.42.1.9".parse().unwrap()), Some(16));
+        assert_eq!(t.longest_match("10.1.1.1".parse().unwrap()), Some(8));
+        assert_eq!(t.longest_match("192.0.2.1".parse().unwrap()), None);
     }
 
     #[test]

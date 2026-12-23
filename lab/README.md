@@ -21,7 +21,7 @@ pinned nightly and `bpf-linker`), made the first time it runs.
 `run.sh` sets up two network namespaces (`lab/netns.sh`): `ran`, with the
 gNB and the UE at 10.200.0.2, and `dn`, a data network host at 10.201.0.2.
 The core runs in the VM itself: the NRF, UDR (PostgreSQL), UDM, AUSF, PCF, NSSF, CHF, SMSF, 5G-EIR, BSF, UDSF, SCP, CAPIF core function, NEF, SMF,
-AMF (N2 on 10.200.0.1), the AAnF, the IMS's HSS, I-CSCF, S-CSCF, P-CSCF and MMTel AS, and the UPF (N3 on veth-ran, N6 on veth-dn, with its
+AMF (N2 on 10.200.0.1), the AAnF, the IMS's HSS, I-CSCF, S-CSCF, P-CSCF, MMTel AS, BGCF and IBCF, and the UPF (N3 on veth-ran, N6 on veth-dn, with its
 XDP programs). Each NF starts with only its bootstrap (`lab/conf/<nf>.toml`:
 where its provisioning MnS listens and where it keeps its managed objects)
 and is then configured as an operator's EM would do it: `corus-test-em`
@@ -89,7 +89,14 @@ the S-CSCF's iFC set 1, so the registrations and both sides of the call
 pass through the MMTel AS (`mmtel-as.log`). The subscribers are AKMA
 subscribers (`--akma`): the AUSF registers their AKMA anchor keys with
 the AAnF, and `run.sh` checks that the AS's Ut (127.0.0.1:7798)
-challenges a request without credentials for AKMA digest. UERANSIM does not ask for
+challenges a request without credentials for AKMA digest. Another
+network, `corus-test-sip-peer` at 127.0.0.5, borders on the IBCF: the
+first UE also calls a number of it (+44), which the HSS doesn't know, so
+the I-CSCF sends it to the BGCF and the BGCF to the IBCF; then the other
+network calls the second UE through the IBCF (`peer-answer.log`,
+`peer-call.log`). It fails if a Via, Record-Route or Route it gets names
+any of the IMS's hosts: the IBCF hides them (`[deployment.thig]` in
+`lab/conf/ibcf.toml`). UERANSIM does not ask for
 P-CSCF addresses, so the client is given 10.201.0.1; `run.sh` checks the
 NRF gives the SMF that address. The Kubernetes test (`deploy/test/k8s`,
 [deploy/README.md](../deploy/README.md)) runs the same IMS scenario on the

@@ -23,6 +23,13 @@
 # the MMTel AS on both sides (the S-CSCF's iFCs), which also learns of the
 # registrations; the UEs are AKMA subscribers, so the AUSF registers their
 # AKMA keys with the AAnF, and the AS's Ut challenges for AKMA digest.
+# Another network (corus-test-sip-peer, at 127.0.0.5) borders on the IMS's
+# IBCF: the first UE calls a number of it (+44), which the HSS doesn't
+# know, so the I-CSCF sends the call to the BGCF and the BGCF to the IBCF;
+# the other network calls the second UE through the IBCF. What the other
+# network gets shows none of the IMS's hosts: the IBCF hides them (TS
+# 24.229 §5.10.4), and opens what it hid when the network's requests
+# come back.
 #
 # Each NF starts with only its bootstrap (lab/conf/<nf>.toml) and is then
 # configured as an operator's EM would: corus-test-em creates its managed
@@ -51,8 +58,8 @@ fi
 
 stop() {
   pkill -INT -f nr-ue 2>/dev/null; sleep 1; pkill -INT -f nr-gnb 2>/dev/null
-  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|capif|nef|ausf|aanf|udm|udr|hss|mmtel-as|icscf|scscf|pcscf) --config" 2>/dev/null; sleep 1
-  pkill -f "$RUN/af.py" 2>/dev/null; pkill -f corus-test-ims-ue 2>/dev/null
+  pkill -TERM -f "corus-(amf|smf|pcf|nssf|chf|smsf|eir|bsf|udsf|scp|capif|nef|ausf|aanf|udm|udr|hss|mmtel-as|icscf|scscf|pcscf|bgcf|ibcf) --config" 2>/dev/null; sleep 1
+  pkill -f "$RUN/af.py" 2>/dev/null; pkill -f corus-test-ims-ue 2>/dev/null; pkill -f corus-test-sip-peer 2>/dev/null
   pkill -INT -f "corus-upf --config" 2>/dev/null; pkill -TERM -f "corus-nrf --config" 2>/dev/null; sleep 0.5
   cp "$RUN"/*.log "$RUN"/*.json "$LOG/" 2>/dev/null
   cp /tmp/corus-lab-cdrs.jsonl "$LOG/cdrs.jsonl" 2>/dev/null
@@ -107,10 +114,10 @@ wait_for() { for _ in $(seq 100); do grep -q "$2" "$RUN/$1.log" 2>/dev/null && r
 mns() { sed -nE 's/^bind = "(.*)"$/\1/p' "$C/$1.toml" | head -1; }
 em() { "$B/corus-test-em" "http://$(mns "$1")/ProvMnS/v19" "$LAB/nrm/$1.json" >> "$RUN/em.log" 2>&1 || echo "the EM could not configure $1"; }
 rm -f /tmp/corus-lab-cdrs.jsonl
-for nf in upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir capif nef hss mmtel-as icscf scscf pcscf smf amf; do start $nf; done
-for nf in upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as icscf scscf pcscf smf amf; do wait_for $nf "provisioning MnS ready"; done
+for nf in upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir capif nef hss mmtel-as icscf scscf pcscf bgcf ibcf smf amf; do start $nf; done
+for nf in upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as icscf scscf pcscf bgcf ibcf smf amf; do wait_for $nf "provisioning MnS ready"; done
 em upf; wait_for upf "UPF serving N4"
-for nf in nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as icscf scscf pcscf smf; do em $nf; sleep 0.4; done
+for nf in nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as icscf scscf pcscf bgcf ibcf smf; do em $nf; sleep 0.4; done
 wait_for smf "PFCP association set up"
 em amf; wait_for amf "AMF serving N2"; sleep 1
 ip netns exec ran "$U/build/nr-gnb" -c "$RUN/gnb.yaml" > "$RUN/gnb.log" 2>&1 &
@@ -160,17 +167,32 @@ echo "IMS: UEs at $IMS_ADDR and ${IMS_ADDR2:-nowhere}"
 ims_ue() { ip netns exec ran "$B/corus-test-ims-ue" --imsi "${1#imsi-}" --msisdn "$2" \
   --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
   --local "$3" --pcscf 10.201.0.1:5060 "${@:4}"; }
-CALL=1; ANSWER=1
+# The other network at the IBCF (lab/nrm/ibcf.json): what it gets may name
+# none of the IMS's hosts (but the IBCF), by name or by address and port.
+IMS_DOMAIN=ims.mnc001.mcc001.3gppnetwork.org
+peer() { "$B/corus-test-sip-peer" --ibcf 127.0.0.1:9060 \
+  $(for h in pcscf icscf scscf bgcf mmtel; do echo "--hidden $h.$IMS_DOMAIN"; done) \
+  --hidden 10.201.0.1 --hidden :4060 --hidden :6060 --hidden :7060 --hidden :8060 "$@"; }
+CALL=1; ANSWER=1; PEER_ANSWER=1; PEER_CALL=1
 if [ -n "$IMS_ADDR2" ]; then
-  ims_ue $SUPI2 15551230002 "$IMS_ADDR2" answer > "$RUN/ims-ue2.log" 2>&1 &
+  # The second UE answers the first UE's call, then the other network's.
+  ims_ue $SUPI2 15551230002 "$IMS_ADDR2" answer --calls 2 > "$RUN/ims-ue2.log" 2>&1 &
   ANSWERING=$!
+  peer --local 127.0.0.5:5060 answer > "$RUN/peer-answer.log" 2>&1 &
+  PEER_ANSWERING=$!
   wait_for ims-ue2 "registered"
-  ims_ue $SUPI 15551230001 "$IMS_ADDR" call --to tel:+15551230002 > "$RUN/ims-ue1.log" 2>&1
+  wait_for peer-answer "listening"
+  ims_ue $SUPI 15551230001 "$IMS_ADDR" call --to tel:+15551230002 --to tel:+447700900001 > "$RUN/ims-ue1.log" 2>&1
   CALL=$?
+  wait $PEER_ANSWERING; PEER_ANSWER=$?
+  peer --local 127.0.0.5:5062 call --from +447700900001 --to tel:+15551230002 > "$RUN/peer-call.log" 2>&1
+  PEER_CALL=$?
   wait $ANSWERING; ANSWER=$?
 fi
 echo "IMS caller:"; sed 's/^/  /' "$RUN/ims-ue1.log" 2>/dev/null
 echo "IMS callee:"; sed 's/^/  /' "$RUN/ims-ue2.log" 2>/dev/null
+echo "The other network, answering:"; sed 's/^/  /' "$RUN/peer-answer.log" 2>/dev/null
+echo "The other network, calling:"; sed 's/^/  /' "$RUN/peer-call.log" 2>/dev/null
 # Ut at the MMTel AS: a request without credentials is challenged for
 # AKMA digest (TS 33.535 Annex B.1.2), naming the AS's FQDN.
 UT_DOC="http://127.0.0.1:7798/simservs.ngn.etsi.org/users/sip:${SUPI#imsi-}@ims.mnc001.mcc001.3gppnetwork.org/simservs.xml"
@@ -385,6 +407,15 @@ ims_registered
 [ $CALL -eq 0 ]
 [ $ANSWER -eq 0 ]
 grep -q "call ended by the caller" "$RUN/ims-ue2.log"
+[ $PEER_ANSWER -eq 0 ]
+[ $PEER_CALL -eq 0 ]
+[ "$(grep -c "call ended by the caller" "$RUN/ims-ue2.log")" -eq 2 ]
+grep -Eq "^ringing: .* [1-9][0-9]* tokens" "$RUN/peer-answer.log"
+grep -Eq "^call answered, [1-9][0-9]* tokens" "$RUN/peer-call.log"
+strip "$RUN/icscf.log" | grep -q "not a user here: to the BGCF"
+strip "$RUN/bgcf.log" | grep -q "BGCF routed"
+strip "$RUN/ibcf.log" | grep -q "IBCF exit"
+strip "$RUN/ibcf.log" | grep -q "IBCF entry"
 [ "$(strip "$RUN/pcscf.log" | grep -c "UE registered")" -ge 2 ]
 strip "$RUN/pcscf.log" | grep -q "media authorised"
 strip "$RUN/pcf.log" | grep -q "application session authorised"
@@ -396,7 +427,7 @@ strip "$RUN/aanf.log" | grep -q "AKMA anchor key registered"
 grep -qi '3GPP-bootstrapping-akma@xcap.ims.mnc001.mcc001.3gppnetwork.org' "$RUN/ut-headers.txt"
 CHECKS
 if [ $FAILED = 0 ]; then
-  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF, with a CAPIF access token, located it through the NEF in both TAs, was told when it became reachable and when it deregistered, and had QoS for its flow until the session ended; over their \"ims\" sessions two UEs registered with the IMS through the P-CSCF, and one called the other with the call's QoS from the PCF, through the MMTel AS; the AUSF registered their AKMA keys with the AAnF, and the AS's Ut challenged for AKMA digest (logs in $LOG)"
+  echo "PASS: the UE registered, pinged the data network through the UPF, had its policy changed by the operator, went idle, came back with a Service Request, pinged again, was paged for downlink data, made a periodic registration update, pinged again, moved in CM-IDLE to a gNB in another TA with a mobility registration update, was pinged through it, and deregistered; an AF, with a CAPIF access token, located it through the NEF in both TAs, was told when it became reachable and when it deregistered, and had QoS for its flow until the session ended; over their \"ims\" sessions two UEs registered with the IMS through the P-CSCF, and one called the other with the call's QoS from the PCF, through the MMTel AS; the first called another network through the BGCF and the IBCF, and the other network called the second through the IBCF, with the IMS's topology hidden from it; the AUSF registered their AKMA keys with the AAnF, and the AS's Ut challenged for AKMA digest (logs in $LOG)"
 else
   echo "FAIL: see $LOG"; strip "$RUN/ue.log" | tail -15; exit 1
 fi

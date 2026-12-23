@@ -3,6 +3,7 @@
 //! ACK, and the BYE. Each step is reported through `say`.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use corus_sip::{ClientEvent, Dialog, Inbound, Message, Method, Request, Response};
@@ -10,9 +11,17 @@ use tokio::time::timeout;
 
 use crate::Ue;
 
+/// The calls this process made.
+static CALLS: AtomicU32 = AtomicU32::new(0);
+
 /// One AMR-WB audio stream at the UE's address.
 pub fn sdp(ue: &Ue) -> String {
-    let ip = ue.endpoint.local_addr(corus_sip::Transport::Udp).map(|a| a.ip());
+    sdp_at(&ue.endpoint)
+}
+
+/// One AMR-WB audio stream at an endpoint's address.
+pub fn sdp_at(endpoint: &corus_sip::Endpoint) -> String {
+    let ip = endpoint.local_addr(corus_sip::Transport::Udp).map(|a| a.ip());
     let ip = ip.map(|i| i.to_string()).unwrap_or_default();
     format!(
         "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
@@ -32,9 +41,9 @@ pub async fn answer(ue: &mut Ue, wait: Duration, say: &(dyn Fn(&str) + Sync)) ->
         "ringing: {}",
         got.from().map(|f| f.to_string()).unwrap_or_default()
     ));
-    let ringing = response(&got, 180, "Ringing", ue, None);
+    let ringing = response(&got, 180, "Ringing", &ue.contact(), None);
     invite.respond(ringing);
-    invite.respond(response(&got, 200, "OK", ue, Some(sdp(ue))));
+    invite.respond(response(&got, 200, "OK", &ue.contact(), Some(sdp(ue))));
     say("answered");
     // The ACK, then the caller's BYE.
     loop {
@@ -72,7 +81,8 @@ pub async fn call(
          From: <{from}>;tag=lab-{tag}\r\nTo: <{to}>\r\nCall-ID: lab-call-{tag}\r\nCSeq: 1 INVITE\r\n\
          Contact: {contact}\r\nContent-Length: 0\r\n\r\n",
         from = ue.subscriber.impu(),
-        tag = std::process::id(),
+        // A new dialog for each call this process makes.
+        tag = format!("{}-{}", std::process::id(), CALLS.fetch_add(1, Ordering::Relaxed)),
         contact = ue.contact(),
     );
     let mut invite = parse(&text)?;
@@ -130,13 +140,14 @@ async fn next_request(ue: &mut Ue, wait: Duration, what: &str) -> Result<corus_s
     }
 }
 
-/// A response to `request` from this UE, with its Record-Route.
-fn response(request: &Request, status: u16, reason: &str, ue: &Ue, body: Option<String>) -> Response {
+/// A response to `request` from the UA at `contact`, with the request's
+/// Record-Route.
+pub(crate) fn response(request: &Request, status: u16, reason: &str, contact: &str, body: Option<String>) -> Response {
     let mut r = request.response(status, reason);
     let mut to = request.to().expect("To");
     to.params.set("tag", Some("lab-callee"));
     r.headers.set("To", to.to_string());
-    r.headers.push("Contact", ue.contact());
+    r.headers.push("Contact", contact);
     for v in request.headers.get_all("Record-Route") {
         r.headers.push("Record-Route", v);
     }
@@ -146,7 +157,7 @@ fn response(request: &Request, status: u16, reason: &str, ue: &Ue, body: Option<
     r
 }
 
-fn parse(text: &str) -> Result<Request, String> {
+pub(crate) fn parse(text: &str) -> Result<Request, String> {
     match Message::parse_datagram(text.as_bytes()).map_err(|e| e.to_string())? {
         Message::Request(r) => Ok(r),
         Message::Response(_) => Err("not a request".into()),
