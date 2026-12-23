@@ -7,9 +7,9 @@
 //!   `corus-<nf>`, with the NF's volumes if it has any;
 //! - the ConfigMap `corus-<nf>-nrm` holding the managed objects, and the
 //!   ServiceAccount and Role that let the worker alone use it;
-//! - for the UDR and the UDSF instead, VDU `store`: a PostgreSQL
-//!   StatefulSet `corus-<nf>-store` with the VNF's volume, holding their
-//!   data and their managed objects;
+//! - for the UDR and the UDSF, also VDU `store`: a PostgreSQL StatefulSet
+//!   `corus-<nf>-store` with the VNF's volume, holding the data of the
+//!   services they provide (not their managed objects);
 //! - a VirtualCp (Service `corus-<nf>-<name>`) per interface, and `mns`
 //!   for the provisioning MnS;
 //! - a VduCp per secondary network (the UPF's N3 and N6, the P-CSCF's
@@ -39,8 +39,8 @@ pub struct Spec {
     pub class: String,
     pub worker: Resources,
     /// The store VNFC, for an NF that keeps data for others in it (the
-    /// UDR, the UDSF); it holds the NF's managed objects too. Without
-    /// one, they are in the NF's ConfigMap.
+    /// UDR, the UDSF): its services' data. The managed objects are in the
+    /// NF's ConfigMap, with or without one.
     #[serde(default)]
     pub store: Option<Store>,
     /// The NF's external interfaces besides the MnS.
@@ -551,7 +551,8 @@ impl Spec {
              artifacts:\n        helm_chart:\n          \
              description: {chart_desc}\n          type: tosca.artifacts.nfv.HelmChart\n          \
              file: {chart}\n\n    \
-             # The {nf} worker, one per NF instance (ADR 0006 §6): {kept}.\n    \
+             # The {nf} worker, one per NF instance (ADR 0006 §6): its managed objects\n    \
+             # are in the ConfigMap corus-{nf}-nrm, which the chart creates.\n    \
              {nf}:\n      type: tosca.nodes.nfv.Vdu.OsContainerDeployableUnit\n      properties:\n        name: {nf}\n        \
              description: {wdesc}\n        vdu_profile:\n          min_number_of_instances: 1\n          \
              max_number_of_instances: 1\n        mcio_identification_data:\n          name: corus-{nf}\n          \
@@ -574,11 +575,6 @@ impl Spec {
                 format!("Helm chart of the {nf} worker and the store")
             } else {
                 format!("Helm chart of the {nf} worker")
-            },
-            kept = if self.store.is_some() {
-                "its managed objects are in the\n    # store".to_string()
-            } else {
-                format!("its managed objects are in the\n    # ConfigMap corus-{nf}-nrm, which the chart creates")
             },
         ));
         for v in &self.volume {
@@ -637,10 +633,11 @@ impl Spec {
         }
         if let Some(store) = &self.store {
             out.push_str(&format!(
-            "    # The store: the VNF's stateful VNFC, holding the NF's data and its\n    \
-             # managed objects (ADR 0006 §6). Internal to the VNF.\n    \
+            "    # The store: the VNF's stateful VNFC, holding the data of the NF's\n    \
+             # services; its managed objects are in its ConfigMap (ADR 0006 §6).\n    \
+             # Internal to the VNF.\n    \
              store:\n      type: tosca.nodes.nfv.Vdu.OsContainerDeployableUnit\n      properties:\n        name: store\n        \
-             description: Store of the managed objects (PostgreSQL)\n        vdu_profile:\n          \
+             description: Store of the services' data (PostgreSQL)\n        vdu_profile:\n          \
              min_number_of_instances: 1\n          max_number_of_instances: 1\n        mcio_identification_data:\n          \
              name: corus-{nf}-store\n          type: StatefulSet\n      requirements:\n        - container: store_container\n        \
              - virtual_storage: store_volume\n\n    \
@@ -757,13 +754,9 @@ impl Spec {
         out.push_str(&format!(
             "   The {nf} reports managedNFProfile.nfInstanceID where its NRM has it.\n\
              3. After the corus-{nf} pod is deleted, its replacement serves with the same\n   \
-             managed objects ({kept}), without the EM doing anything, and\n   \
-             registers with the NRF with a later recoveryTime (TS 23.527 §6.2.3).\n",
-            kept = if self.store.is_some() {
-                "kept in the store".to_string()
-            } else {
-                format!("kept in the ConfigMap corus-{nf}-nrm")
-            },
+             managed objects (kept in the ConfigMap corus-{nf}-nrm), without the EM doing\n   \
+             anything, and registers with the NRF with a later recoveryTime (TS 23.527\n   \
+             §6.2.3).\n",
         ));
         out
     }

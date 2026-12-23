@@ -81,10 +81,10 @@ fn every_nf_package_is_valid() {
 }
 
 /// One worker per NF instance and no scaling aspect (ADR 0006 §6). The
-/// managed objects are in the NF's ConfigMap; the UDR's and the UDSF's in
-/// their store, a second VDU.
+/// managed objects are in the NF's ConfigMap; the UDR and the UDSF keep
+/// their services' data in their store, a second VDU.
 #[test]
-fn one_worker_and_a_config_map_or_a_store() {
+fn one_worker_a_config_map_and_a_store_for_data() {
     for (nf, store) in [("amf", false), ("scp", false), ("udr", true), ("udsf", true)] {
         let dir = scratch(&format!("vdus-{nf}"));
         let (csar, _) = build_nf(nf, &dir.0, DEFAULT_REGISTRY, false);
@@ -97,7 +97,7 @@ fn one_worker_and_a_config_map_or_a_store() {
             store,
             "{nf}"
         );
-        assert_eq!(vnfd.contains(&format!("ConfigMap corus-{nf}-nrm")), !store, "{vnfd}");
+        assert!(vnfd.contains(&format!("ConfigMap corus-{nf}-nrm")), "{vnfd}");
         let chart = csar::read_chart(&files[&format!("Artifacts/Charts/corus-{nf}-0.1.0.tgz")]).unwrap();
         let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
         assert!(

@@ -1,9 +1,9 @@
 {{- $name := include "nf.name" . -}}
 # The NF's worker, one per NF instance (ADR 0006 §6): Recreate keeps a
 # second from running even during an upgrade. It keeps its managed objects
-# in its ConfigMap (nrm.yaml), or the UDR's and the UDSF's in their store,
-# and nothing else but in the VDU's volumes, if any. An NF scales by more NF
-# instances, each its own VNF instance.
+# in its ConfigMap (nrm.yaml), the UDR and the UDSF their services' data in
+# their store, and nothing else but in the VDU's volumes, if any. An NF
+# scales by more NF instances, each its own VNF instance.
 {{- if not (and .Values.certificates .Values.certificates.oam) }}
 {{- fail "certificates.oam: the VNF OAM certificate's Secret is needed" }}
 {{- end }}
@@ -43,14 +43,9 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.store }}
-      # The NF needs nothing of the Kubernetes API.
-      automountServiceAccountToken: false
-      {{- else }}
       # Its ConfigMap, through the Kubernetes API (nrm.yaml).
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: true
-      {{- end }}
       securityContext:
         {{- if .Values.nf.capabilities }}
         # Capabilities take effect for root only: the worker runs as root,

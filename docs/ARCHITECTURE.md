@@ -302,9 +302,9 @@ services (SBMA, TS 28.533), not through config files
   their PLMN (`nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`, TS 23.003
   §28.3.2.3), unless one is provisioned.
 - **Persistence.** Every committed change is stored, so an NF that
-  restarts comes back with its managed objects: in the NF's own
-  Kubernetes ConfigMap, or for the UDR and the UDSF in the PostgreSQL
-  store they keep for their data anyway (ADR 0006 §6). Notification
+  restarts comes back with its managed objects, in the NF's own
+  Kubernetes ConfigMap (ADR 0006 §6). The UDR's and the UDSF's PostgreSQL
+  store holds only the data of the services they provide. Notification
   subscriptions (`NtfSubscriptionControl`, with heartbeats) are managed
   objects too. Nothing else survives a restart: each NF registers with
   the NRF with the `recoveryTime` of its start (TS 23.527 §6.2.3).
@@ -316,8 +316,9 @@ services (SBMA, TS 28.533), not through config files
 - **Packaging.** NFs ship as ETSI VNF packages (`deploy/`, ADR 0006 §2):
   - each package is a signed CSAR with a SOL 001 VNFD, the NF's Helm chart
     and its images;
-  - one worker per NF instance, its managed objects in its ConfigMap (the
-    UDR's and the UDSF's in their store VNFC, with a persistent volume);
+  - one worker per NF instance, its managed objects in its ConfigMap; the
+    UDR and the UDSF keep their services' data in a store VNFC, with a
+    persistent volume;
     an NF scales by more NF instances, NF Sets (TS 23.501 §5.21.3);
   - in a pod, an NF listens on all addresses at its managed ports and
     advertises the managed addresses, which are its Services'.

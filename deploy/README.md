@@ -41,10 +41,9 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     the worker writes through the Kubernetes API. The chart's
     ServiceAccount `corus-<nf>` and Role `corus-<nf>-nrm` let the worker
     get, watch, update and patch that ConfigMap and nothing else.
-    Uninstalling the release removes it;
-  - for the UDR and the UDSF, in their store instead: a second VNFC, a
-    PostgreSQL StatefulSet with a volume, which also holds their data.
-    Their worker gets no service account token.
+    Uninstalling the release removes it. The UDR and the UDSF have a
+    second VNFC, their store: a PostgreSQL StatefulSet with a volume, for
+    the data of the services they provide, not their managed objects.
 - **External connection points,** which are Services:
   - SBI: 443 (https) for every NF but the UPF, the I-CSCF, the BGCF and
     the IBCF (the P-CSCF's takes the PCF's N5 notifications). The
@@ -256,12 +255,12 @@ The test passes when all of these hold:
   the test's tool, reach the UDSF's records with tokens;
 - the NRF, its certificate renewed in its Secret, serves the new one
   without a restart;
-- every NF but the UDR and the UDSF has its managed objects in its
-  ConfigMap, which its service account alone may use: not another
-  ConfigMap, not the list, not another NF's;
+- every NF has its managed objects in its ConfigMap, which its service
+  account alone may use: not another ConfigMap, not the list, not another
+  NF's;
 - when the AMF's pod is deleted, the replacement serves the same managed
   objects and ID without the EM, and registers with a later
   `recoveryTime`;
 - when the UDR's store's pod is deleted, the store comes back with its
-  volume, and the UDR's managed objects with it;
+  volume, and the UDR's subscribers with it;
 - uninstalling the AMF removes its ConfigMap.

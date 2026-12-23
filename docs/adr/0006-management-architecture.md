@@ -169,8 +169,8 @@ The VNFD declares:
   - the ConfigMap `corus-<nf>-nrm` for the managed objects, and the
     ServiceAccount, Role and RoleBinding that let the worker, and only it,
     use it (§6);
-  - for the UDR and the UDSF instead, a store VDU: the PostgreSQL
-    StatefulSet holding their data and their managed objects;
+  - for the UDR and the UDSF also a store VDU: the PostgreSQL
+    StatefulSet holding the data of the services they provide;
   - a VirtualCp, i.e. a Service, per interface, and one for the MnS.
 - **Names and ports are fixed:**
   - Kubernetes objects are named `corus-<nf>…`, so the VDUs'
@@ -565,7 +565,7 @@ configuration:
 | The NF's worker (one per NF instance) | runtime state and caches | lost; the NF advances `recoveryTime` (below) |
 | The NF's ConfigMap | the managed-object tree, including the MnS subscriptions | survives |
 | The UDSF (the customer's, or ours) | UE contexts, as TS 23.501 §5.21 intends | outside the VNF |
-| The UDR's and UDSF's store (PostgreSQL) | the data they hold for other NFs, and their own managed-object tree | its volume survives |
+| The UDR's and UDSF's store (PostgreSQL) | the data they hold for other NFs | its volume survives |
 
 **The ConfigMap** (`corus-mns`):
 
@@ -591,9 +591,9 @@ configuration:
   UDM resolves only null-scheme SUCIs, so it has no home-network key). A
   secret that comes later, such as that key, goes in a Secret, which SOL018
   lists and profiles likewise, under the same kind of Role.
-- **Not for the UDR and the UDSF.** They keep a store for their data
-  anyway, so their tree stays in it, as before, and they need no ConfigMap
-  or Role.
+- **The UDR and the UDSF too.** Their store is for the data of the
+  services they provide; their tree is in their ConfigMap like every NF's
+  (amended 2026-12-23).
 - **Nothing else writes it.** It is not a management interface: the EM
   manages the NF only through the MnS (§4). A change made to it by other
   means is not supported.
@@ -695,7 +695,7 @@ inside one:
 **Faults and healing.** On the O2dms ETSI profile (Annex A.3.1), the DMS
 reports container faults as alarms and heals. A healed worker loads the
 tree from the ConfigMap. The UDR's and UDSF's store comes back with its
-volume.
+volume, and their data with it.
 
 **Scale, terminate and upgrade:**
 
@@ -762,8 +762,9 @@ volume.
      `Recreate` (§6);
    - the empty ConfigMap `corus-<nf>-nrm`, and the worker's ServiceAccount,
      with a Role and RoleBinding for that ConfigMap alone;
-   - for the UDR and the UDSF instead, their store (PostgreSQL) as a
-     StatefulSet with the volume claim, reached only by the worker;
+   - for the UDR and the UDSF also their store (PostgreSQL) for their
+     services' data, a StatefulSet with the volume claim, reached only by
+     the worker;
    - certificate Secrets mounted as volumes, which the worker waits for;
    - a Service per interface and for the MnS, plus an internal Service for
      the UDR's and UDSF's store.
@@ -817,7 +818,7 @@ today until they have packages, and the UPF privileged for XDP.
     it, and the AMF starts empty, as a new instance.
   - The worker's ServiceAccount must be refused any ConfigMap but its own.
   - For the UDR and the UDSF, kill the store pod. It must come back with
-    its volume, and the worker must resume.
+    its volume and their data, and the worker must resume.
 - **Certificate test:** renew the certificate. The AMF reloads it without
   restarting.
 
@@ -975,8 +976,9 @@ same time. So:
   Sets of separate VNF instances (§6);
 - every NF announces what a restart loses with `recoveryTime` (TS 23.527
   §6.2.3);
-- the UDR and the UDSF keep their PostgreSQL store, for their own data and
-  their tree.
+- the UDR and the UDSF keep their PostgreSQL store, for the data of the
+  services they provide; their tree is in their ConfigMap like every
+  NF's (amended 2026-12-23: it was first kept in their store).
 
 Changed: §2, §5 (NF Instance ID), §6, §9, §10, Gaps, Alternatives,
 Consequences, Open questions. Implemented 2026-12-22:

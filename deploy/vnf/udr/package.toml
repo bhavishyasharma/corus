@@ -25,7 +25,8 @@ description = "The front ends (HSSs) that may bind to Ud (TS 29.335 §6.1.1), as
 cpu = [100, 2000]          # milli-CPU: requested, limit
 memory-mib = [64, 512]
 
-# The store also holds the UDR's own data.
+# The store holds the UDR's data (its subscribers); its managed objects are
+# in its ConfigMap.
 [store]
 storage-gib = 10
 cpu = [100, 2000]

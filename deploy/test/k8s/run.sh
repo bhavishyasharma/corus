@@ -41,13 +41,13 @@
 # the BGCF and the IBCF, and it calls the second UE through the IBCF,
 # which hides the IMS's topology from it (as lab/run.sh does).
 # The NRF's certificate is renewed: it serves the new one without a
-# restart. Each NF but the UDR and the UDSF keeps its managed objects in
-# its ConfigMap, which only its own service account may use (ADR 0006 §6).
+# restart. Each NF keeps its managed objects in its ConfigMap, which only
+# its own service account may use (ADR 0006 §6).
 # The AMF's pod is deleted: it comes back with the same managed objects
 # and NF Instance ID, without the EM, and registers with the renewed NRF
 # with a later recoveryTime (TS 23.527 §6.2.3). The UDR's store's pod is
-# deleted: the UDR's managed objects survive it. Uninstalling the AMF
-# removes its ConfigMap.
+# deleted: the UDR's subscribers survive it. Uninstalling the AMF removes
+# its ConfigMap.
 #
 #   deploy/test/k8s/run.sh <node> <out>
 #
@@ -611,6 +611,8 @@ if has upf; then
   fi
 fi
 
+# The UDR's own command in its pod, on the subscribers in its store.
+udr_cli() { k -n vnf-udr exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" >/dev/null 2>&1; }
 if has amf && has upf && has smf && has udr; then
   step "A UE attaches through a gNB, opens a PDU session and pings the data network"
   # The UE's credentials (UERANSIM's sample key and OPc), as the lab
@@ -623,7 +625,6 @@ if has amf && has upf && has smf && has udr; then
   # subscriptions with the S-CSCF's iFC set 1 (lab/nrm/scscf.json).
   ! has aanf || dnns+=(--akma)
   ifc=(); ! has mmtel-as || ifc=(--ifc-set 1)
-  udr_cli() { k -n vnf-udr exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" >/dev/null 2>&1; }
   udr_cli subscriber add --supi imsi-001010000000001 \
     --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
     --session-ambr "1 Gbps" --msisdn 15551230001 "${dnns[@]}" || fail "provisioning the subscriber"
@@ -975,7 +976,6 @@ echo "the NRF serves its renewed certificate ($new), without a restart"
 
 step "The NFs' managed objects in their ConfigMaps, each its own NF's alone"
 for nf in $NFS; do
-  case $nf in udr|udsf) continue ;; esac
   # Written by the NF, with the version of its last commit.
   version=$(k -n "vnf-$nf" get configmap "corus-$nf-nrm" -o jsonpath='{.data.version}')
   [ -n "$version" ] && [ "$version" -ge 1 ] || fail "$nf: no managed objects in its ConfigMap"
@@ -991,12 +991,6 @@ for nf in $NFS; do
     [ "$(k auth can-i $denied --as "$as" 2>/dev/null)" = no ] || fail "$nf may $denied"
   done
   echo "$nf: version $version in corus-$nf-nrm, which only it may use"
-done
-for nf in udr udsf; do
-  has "$nf" || continue
-  k -n "vnf-$nf" get configmap "corus-$nf-nrm" >/dev/null 2>&1 && fail "$nf has a ConfigMap: its store holds its managed objects"
-  [ "$(k -n "vnf-$nf" get deploy "corus-$nf" -o jsonpath='{.spec.template.spec.automountServiceAccountToken}')" = false ] \
-    || fail "$nf's worker gets a service account token"
 done
 
 recovery_time() { # <nf> <id>: its profile's recoveryTime at the NRF
@@ -1024,18 +1018,14 @@ fi
 
 if has udr; then
   step "Heal the UDR's store: delete its pod"
-  udr_me=$(jq -r .id "$WORK/udr.json")
+  # Its data, not its managed objects (those are in its ConfigMap).
+  udr_cli subscriber add --supi imsi-001019999999999 \
+    --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+    --session-ambr "1 Gbps" --dnn internet || fail "provisioning a subscriber before the store's restart"
   k -n vnf-udr delete pod corus-udr-store-0 --wait >/dev/null
   k -n vnf-udr rollout status statefulset/corus-udr-store --timeout 3m >/dev/null
-  wait_for "a change commits to the restarted store" \
-    em udr -sf -X PATCH -H 'Content-Type: application/merge-patch+json' \
-      -d '{"attributes":{"userLabel":"after the store restarted"}}' "$(mns udr)/ManagedElement=$udr_me" -o /dev/null
-  k -n vnf-udr delete pod -l app.kubernetes.io/component=udr --wait >/dev/null
-  k -n vnf-udr rollout status deploy/corus-udr --timeout 3m >/dev/null
-  forward_mns udr
-  udr_changed() { em udr -sf "$(mns udr)/ManagedElement=$udr_me?scopeType=BASE_ONLY" | grep -q 'after the store restarted'; }
-  wait_for "the change survived" udr_changed
-  echo "the UDR's store kept its managed objects across its restart"
+  wait_for "the subscriber survived the store's restart" udr_cli subscriber show --supi imsi-001019999999999
+  echo "the UDR's store kept its subscribers across its restart"
 fi
 
 step "VNFM: terminate the AMF's VNF instance"

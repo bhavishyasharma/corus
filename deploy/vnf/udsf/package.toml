@@ -15,7 +15,8 @@ url = "@STORE_URL@"
 cpu = [100, 2000]          # milli-CPU: requested, limit
 memory-mib = [64, 512]
 
-# The store also holds the UDSF's own data.
+# The store holds the UDSF's data (its records); its managed objects are
+# in its ConfigMap.
 [store]
 storage-gib = 5
 cpu = [100, 2000]

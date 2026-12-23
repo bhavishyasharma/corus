@@ -4,4 +4,5 @@ Each package version lists what changed in the package's constituents.
 
 0.1.0
 - First package: the VNFD (SOL 001 V5.4.1), the Helm chart of the UDR
-  worker and the store (PostgreSQL 17), the corus-udr image.
+  worker, its ConfigMap (the managed objects) and the store (PostgreSQL
+  17, the UDR's data), the corus-udr image.
