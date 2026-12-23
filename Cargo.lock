@@ -944,6 +944,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-media"
+version = "0.0.0"
+dependencies = [
+ "corus-sip",
+ "getrandom 0.3.4",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "corus-mmtel-as"
 version = "0.0.0"
 dependencies = [

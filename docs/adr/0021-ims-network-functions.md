@@ -186,7 +186,9 @@ The media plane follows the order below:
    UPF (ADR 0004), and SRTP, ICE, DTMF and RTCP in userspace. It serves
    the IMS-AGW role inside the P-CSCF, when NAT traversal, IPv4–IPv6
    interworking or WebRTC calls for it. Later it serves as the TrGW behind
-   the IBCF, and as the MRFP with mixing and playback.
+   the IBCF, and as the MRFP with mixing and playback. Its userspace half
+   (RTP, RTCP, codecs, mixing, playback) comes first, for the MRF (build
+   order step 7); the relay waits for the IMS-AGW.
 3. **Control.** A controller and its media function start out collocated
    in one NF, so no H.248 crosses the network. An H.248 codec comes later,
    if they have to be separated or work with other vendors' equipment. If
@@ -201,8 +203,8 @@ The media plane follows the order below:
 
 ### Build order
 
-Steps 1 to 4 are done (2026-12-21), with the packages and tests above;
-step 5 is under way.
+Steps 1 to 6 are done (2026-12-23), with the packages and tests above;
+step 7 is under way.
 
 1. **`ims/crates/sip`:** messages, then transactions and transports.
 2. **`nf/hss`, with Ud on the UDR (ADR 0020):**
@@ -333,9 +335,42 @@ step 5 is under way.
      names any of the IMS's hosts. On Kubernetes its pod is inside the
      cluster's pod prefix, which is the home network's too, so the IBCF
      tells sides apart by the longest prefix that holds an address.
-7. **Later:**
-   - `ims/crates/media` and the IMS-AGW;
-   - MRF;
+7. **MRF** (TS 23.228 §4.7): announcements first, then conferencing.
+   The MRFC and the MRFP are one NF (§Media, point 3), `ims/nf/mrf`,
+   which registers with the NRF as `MRF` (TS 29.510 has the NF type).
+   G.711 is its codec until the operator's codec libraries can be loaded
+   (§Media, point 4): real VoNR UEs offer AMR-WB or EVS, so announcements
+   to them wait for those. corus ships generated tones, never recordings.
+   - R1, `ims/crates/media`, userspace (done 2026-12-23): RTP and RTCP
+     (RFC 3550) with sender and receiver reports and the receiver's
+     statistics, RTCP on the RTP port or its own (RFC 5761); G.711
+     µ-law and A-law; DTMF as telephone events (RFC 4733), each press
+     reported once; a tone generator and a tone detector (Goertzel);
+     WAV files, mono 8000 Hz, linear or G.711; a jitter buffer; a mixer
+     where each participant hears everyone else; the SDP answer (RFC
+     3264) that picks PCMU or PCMA from an offer, or declines it (SRTP
+     included), and the offer that names them; sessions over UDP, split
+     into a sender that plays at the packet rate and a receiver.
+   - R2, the MRF NF: a SIP endpoint for the S-CSCF and the ASs, with its
+     services named by RFC 4240 URIs: an announcement (`annc`), played
+     and then hung up, and a conference (`conf=`), mixed. Its vendor
+     data holds the announcements' files and its media address and
+     ports.
+   - R3, announcements from the MMTel AS: a barred call can be
+     retargeted to an announcement at the MRF instead of a bare 603, as
+     the AS's vendor data says.
+   - R4, conferencing (TS 24.605): the AS as the focus and the MRF
+     mixing: a conference factory URI, REFER to add participants, and
+     the conference event package (RFC 4575).
+   - R5, the MRF's VNF package, with a media interface on the N6
+     network, and the Kubernetes test: a barred call heard as an
+     announcement (the test UE checks the tone it hears), then a
+     conference.
+
+   Not in this step: prompting and collecting digits over Cr, transcoding,
+   video, and the MRFP as an NF of its own.
+8. **Later:**
+   - the relay of `ims/crates/media` and the IMS-AGW;
    - E-CSCF and LRF.
 
 ## Consequences

@@ -1,0 +1,18 @@
+[package]
+name = "corus-media"
+description = "The IMS media plane in user space: RTP and RTCP, G.711, DTMF events, tones and WAV files, a jitter buffer and a mixer, and the SDP answer that picks them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+corus-sip.workspace = true
+getrandom.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

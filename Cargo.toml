@@ -26,6 +26,7 @@ corus-pcscf = { path = "ims/nf/pcscf" }
 corus-scscf = { path = "ims/nf/scscf" }
 corus-sip = { path = "ims/crates/sip" }
 corus-mns = { path = "crates/mns" }
+corus-media = { path = "ims/crates/media" }
 corus-sbi = { path = "crates/sbi" }
 corus-sbi-models = { path = "crates/sbi-models" }
 corus-subscriber-store = { path = "crates/subscriber-store" }
