@@ -13,7 +13,7 @@ use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, HssConfig, SbiConfig, ServicesConfig, SipConfig, UtConfig};
+use crate::config::{ConferenceConfig, Config, HssConfig, SbiConfig, ServicesConfig, SipConfig, UtConfig};
 
 /// `vsData` of the `corus-mmtel-as` container.
 #[derive(Debug, Default, Deserialize)]
@@ -27,6 +27,7 @@ pub struct VsData {
     pub hss: HssConfig,
     pub services: ServicesConfig,
     pub ut: UtConfig,
+    pub conference: ConferenceConfig,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -43,6 +44,18 @@ impl Function for MmtelAs {
             .name
             .ok_or_else(|| MnsError::validation("vsData corus-mmtel-as: name (the AS's SIP URI) is needed"))?;
         let sap = host::sbi_sap(ctx.function)?;
+        for (what, uri) in [
+            ("conference.mrf", &vs.conference.mrf),
+            ("conference.outbound", &vs.conference.outbound),
+        ] {
+            if let Some(uri) = uri
+                && !matches!(corus_sip::Uri::parse(uri), Ok(corus_sip::Uri::Sip(_)))
+            {
+                return Err(MnsError::validation(format!(
+                    "vsData corus-mmtel-as: {what}: {uri} is not a SIP URI"
+                )));
+            }
+        }
         if let Some(a) = &vs.services.barred_announcement
             && !matches!(corus_sip::Uri::parse(a), Ok(corus_sip::Uri::Sip(_)))
         {
@@ -70,6 +83,7 @@ impl Function for MmtelAs {
             hss: vs.hss,
             services: vs.services,
             ut,
+            conference: vs.conference,
         })
     }
 
@@ -120,6 +134,15 @@ mod tests {
             "name": "sip:mmtel.ims:7060",
             "services": { "barred-announcement": "tel:+15550100" },
         }));
+        assert!(corus_mns::host::derive_seed(MmtelAs, &bad, &toml::Table::new()).is_err());
+        let conferencing = element(json!({
+            "name": "sip:mmtel.ims:7060",
+            "conference": { "mrf": "sip:mrf.ims:9160", "outbound": "sip:icscf.ims:6060" },
+        }));
+        let config = corus_mns::host::derive_seed(MmtelAs, &conferencing, &toml::Table::new()).unwrap();
+        assert_eq!(config.conference.mrf.as_deref(), Some("sip:mrf.ims:9160"));
+        assert_eq!(config.conference.factory_user, "conference-factory");
+        let bad = element(json!({ "name": "sip:mmtel.ims:7060", "conference": { "mrf": "mrf.ims" } }));
         assert!(corus_mns::host::derive_seed(MmtelAs, &bad, &toml::Table::new()).is_err());
     }
 

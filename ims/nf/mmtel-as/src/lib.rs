@@ -12,10 +12,13 @@
 //!   N71 ([`hss`]), which notifies changes to them at the SBI server.
 //! - **Ut.** The users manage their settings over XCAP, authenticated
 //!   with AKMA ([`ut`]).
+//! - **Conferences.** The AS is the focus of the conferences of its
+//!   factory URI, and the MRF mixes them ([`focus`]).
 //!
 //! It registers with the NRF as an `IMS_AS`.
 
 pub mod config;
+pub mod focus;
 pub mod hss;
 pub mod managed;
 pub mod services;
@@ -106,6 +109,7 @@ pub struct MmtelAs {
     pub hss: hss::Hss,
     pub users: Users,
     pub ut: ut::Ut,
+    pub focus: focus::Focus,
     trust: Option<TrustDomain>,
     pub nf_instance_id: Uuid,
     /// Where the HSS notifies changes of settings.
@@ -152,6 +156,7 @@ impl MmtelAs {
             config,
             proxy,
             users: Users::default(),
+            focus: focus::Focus::default(),
             trust,
             nf_instance_id,
             callback_uri,
@@ -206,6 +211,14 @@ impl MmtelAs {
             return;
         }
         let in_dialog = request.to().ok().is_some_and(|t| t.tag().is_some());
+        // For the focus: a new request to the factory or a conference
+        // (whatever route it came by), or one in a call with the focus.
+        if let Some(addressed) = focus::addressed(&self, &request)
+            && (!in_dialog || !request.headers.contains("Route"))
+        {
+            focus::serve(&self, server, request, addressed).await;
+            return;
+        }
         if in_dialog {
             let options = ForwardOptions::default();
             self.proxy
@@ -380,6 +393,7 @@ where
             tokio::spawn(async move {
                 match item {
                     Inbound::Request(server) => a.request(server).await,
+                    Inbound::Ack(ack, _) if focus::takes_ack(&a, &ack) => {}
                     Inbound::Ack(ack, _) => {
                         if let Err(e) = a.proxy.forward_ack(ack).await {
                             tracing::debug!(error = %e, "ACK not forwarded");

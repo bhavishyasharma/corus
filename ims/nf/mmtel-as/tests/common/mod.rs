@@ -42,6 +42,12 @@ fn spt(group: u64, condition: Value) -> Value {
 /// The AS has registrations and INVITEs of every session case; the
 /// S-CSCF's originating requests come back to it as terminating ones.
 pub async fn start(subscribers: &[Subscriber], tune: impl FnOnce(&mut corus_mmtel_as::Config)) -> Net {
+    start_with(subscribers, |c, _| tune(c)).await
+}
+
+/// [`start`], tuning the AS's configuration knowing the S-CSCF's
+/// address.
+pub async fn start_with(subscribers: &[Subscriber], tune: impl FnOnce(&mut corus_mmtel_as::Config, SocketAddr)) -> Net {
     let mut stops = Vec::new();
     let mut stop = || {
         let (tx, rx) = oneshot::channel::<()>();
@@ -69,7 +75,7 @@ pub async fn start(subscribers: &[Subscriber], tune: impl FnOnce(&mut corus_mmte
         },
         ..Default::default()
     };
-    tune(&mut config);
+    tune(&mut config, scscf);
     let mmtel = MmtelAs::new(as_endpoint, config, listener.local_addr().unwrap()).unwrap();
     tokio::spawn(corus_mmtel_as::serve(mmtel.clone(), as_inbound, listener, stop()));
 

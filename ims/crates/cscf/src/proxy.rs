@@ -280,10 +280,17 @@ impl Proxy {
     /// Route processing (§16.4): a Request-URI this proxy put in a
     /// Record-Route (a strict router sent it) is replaced by the last
     /// Route; a topmost Route naming this proxy is removed and returned,
-    /// so that the TU can read its parameters.
+    /// so that the TU can read its parameters. Its Record-Routes carry
+    /// `lr` and no user: a Request-URI of its host with a user and
+    /// without `lr` names a resource the TU serves (an AS's conference),
+    /// not a route.
     pub fn preprocess_route(&self, request: &mut Request) -> corus_sip::Result<Option<NameAddr>> {
         let mut routes = request.name_addrs("Route")?;
         if self.is_me(&request.uri)
+            && request
+                .uri
+                .as_sip()
+                .is_some_and(|u| u.params.has("lr") || u.user.is_none())
             && let Some(last) = routes.pop()
         {
             request.uri = last.uri;

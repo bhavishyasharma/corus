@@ -136,8 +136,12 @@ impl Scscf {
         }
         let originating = mine.as_ref().is_some_and(session::is_originating);
         // Routed through (a request inside a dialog): on to the next
-        // Route.
-        if request.method != Method::Register && request.headers.contains("Route") && !originating {
+        // Route, or to the remote target when this S-CSCF was the last
+        // (an AS that is the far end, such as a conference focus).
+        let in_dialog = request.to().ok().is_some_and(|t| t.tag().is_some());
+        let routed =
+            request.headers.contains("Route") || (in_dialog && mine.is_some() && !self.proxy.is_me(&request.uri));
+        if request.method != Method::Register && routed && !originating {
             self.proxy
                 .forward(
                     server,

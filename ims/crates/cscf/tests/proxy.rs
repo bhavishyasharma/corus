@@ -355,4 +355,12 @@ async fn route_processing() {
     assert_eq!(proxy.preprocess_route(&mut r).unwrap(), None);
     assert_eq!(r.uri.to_string(), "sip:bob@ims.example");
     assert!(!r.headers.contains("Route"));
+
+    // A resource of the TU's at this proxy's host (a conference): no
+    // Record-Route of its, so the Request-URI stays.
+    let conference = format!("sip:conf-1@{}", addr(&p));
+    let mut r = request("INVITE", &conference, "Route: <sip:next.example;lr>\r\n");
+    assert_eq!(proxy.preprocess_route(&mut r).unwrap(), None);
+    assert_eq!(r.uri.to_string(), conference);
+    assert!(r.headers.contains("Route"));
 }

@@ -383,9 +383,31 @@ step 7 is under way.
      - The MRF answers an unknown service with 488 (RFC 4240 §2), and
        uses RFC 4240's reason phrases for a missing `play` (400) and an
        unknown announcement (404).
-   - R4, conferencing (TS 24.605): the AS as the focus and the MRF
-     mixing: a conference factory URI, REFER to add participants, and
-     the conference event package (RFC 4575).
+   - R4, conferencing (TS 24.605, done 2026-12-23): the MMTel AS is
+     the focus, a back-to-back UA between each participant and the MRF,
+     which mixes (`conference.mrf` in the AS's vendor data).
+     - An INVITE to the conference factory URI,
+       `sip:conference-factory@<AS>`, creates a conference, whose URI
+       `sip:conf-<id>@<AS>` is the 200's Contact (`isfocus`); an INVITE
+       to that URI joins it. Each participant's offer goes to the MRF
+       (`sip:conf=<id>@<mrf>`) and the MRF's answer comes back.
+     - The factory URI is a PSI at the AS's own host, reached by its
+       host: the S-CSCF routes it there, after the originating iFCs. PSI
+       routing through the HSS (TS 23.228 §5.7.4) is not done.
+     - A REFER to the conference URI invites the user its Refer-To
+       names (RFC 4579): an INVITE without an offer through
+       `conference.outbound` (the I-CSCF), the offer of its 200 to the
+       MRF, and the MRF's answer in the ACK. `method=BYE` takes a
+       participant out. The REFER's subscription hears how it went in
+       `message/sipfrag`.
+     - A SUBSCRIBE for the `conference` event (RFC 4575) gets the full
+       state at once and at each change: who is in, connected or being
+       invited. The conference ends with its last participant.
+     - For this, a CSCF keeps a Request-URI at its host with a user and
+       without `lr` (a conference), instead of taking it for a strict
+       router's Record-Route, and the S-CSCF passes on an in-dialog
+       request whose last Route was its own to the remote target (the
+       focus).
    - R5, the MRF's VNF package, with a media interface on the N6
      network, and the Kubernetes test: a barred call heard as an
      announcement (the test UE checks the tone it hears), then a

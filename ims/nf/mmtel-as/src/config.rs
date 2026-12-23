@@ -20,6 +20,32 @@ pub struct Config {
     pub hss: HssConfig,
     pub services: ServicesConfig,
     pub ut: UtConfig,
+    pub conference: ConferenceConfig,
+}
+
+/// Conferencing (TS 24.605): the AS is the focus, the MRF mixes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ConferenceConfig {
+    /// The MRF that mixes: its SIP URI, such as
+    /// `sip:mrf.ims.example.org:9160`. Unset: no conferencing.
+    pub mrf: Option<String>,
+    /// The user part of the conference factory URI, a PSI at the AS's
+    /// own host: `sip:<factory-user>@<AS>`.
+    pub factory_user: String,
+    /// Where the focus sends the INVITEs that bring in the participants
+    /// it is asked to invite, such as the I-CSCF. Unset: by their URIs.
+    pub outbound: Option<String>,
+}
+
+impl Default for ConferenceConfig {
+    fn default() -> Self {
+        ConferenceConfig {
+            mrf: None,
+            factory_user: "conference-factory".into(),
+            outbound: None,
+        }
+    }
 }
 
 impl Default for Config {
@@ -32,6 +58,7 @@ impl Default for Config {
             hss: HssConfig::default(),
             services: ServicesConfig::default(),
             ut: UtConfig::default(),
+            conference: ConferenceConfig::default(),
         }
     }
 }
