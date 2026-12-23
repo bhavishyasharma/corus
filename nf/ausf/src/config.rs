@@ -26,6 +26,16 @@ pub struct Config {
     /// 29.510): for AMFs to select it by SUPI, routing indicator or group.
     /// None: it serves any.
     pub ausf_info: Option<corus_sbi_models::NnrfNfManagementAusfInfo>,
+    pub udsf: UdsfConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UdsfConfig {
+    /// A fixed UDSF apiRoot to keep authentication state in. If unset, the
+    /// UDSF is discovered through the NRF; with neither, the state stays
+    /// in the worker's memory.
+    pub api_root: Option<String>,
 }
 
 /// A PLMN ID (TS 23.003 §2.2).

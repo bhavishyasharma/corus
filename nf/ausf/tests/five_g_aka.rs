@@ -25,6 +25,9 @@ const OPC: &str = "cd63cb71954a9f4e48a5994e37a02baf";
 struct Core {
     ausf: String,
     aanf: String,
+    /// With [`Core::start_pair`]: a second AUSF, sharing the first's state
+    /// through a UDSF.
+    other_ausf: Option<String>,
     client: SbiClient,
     store: SubscriberStore,
     _stops: Vec<oneshot::Sender<()>>,
@@ -64,6 +67,15 @@ impl Core {
 
     /// With changes to the AUSF's configuration.
     async fn start_with(configure: impl FnOnce(&mut corus_ausf::Config)) -> Self {
+        Self::start_full(configure, false).await
+    }
+
+    /// Two AUSFs and a UDSF, which they find through the NRF.
+    async fn start_pair() -> Self {
+        Self::start_full(|_| (), true).await
+    }
+
+    async fn start_full(configure: impl FnOnce(&mut corus_ausf::Config), pair: bool) -> Self {
         crate::setup();
         let mut stops = Vec::new();
         let client = SbiClient::new().unwrap();
@@ -121,17 +133,37 @@ impl Core {
             ..Default::default()
         };
         configure(&mut ausf_config);
+        let mut other_ausf = None;
+        if pair {
+            let udsf = corus_udsf::Config {
+                nrf: ausf_config.nrf.clone(),
+                ..Default::default()
+            };
+            let (udsf_listener, _) = listener().await;
+            tokio::spawn(corus_udsf::serve(udsf_listener, udsf, stopper(&mut stops)));
+            let (other_listener, other_root) = listener().await;
+            tokio::spawn(corus_ausf::serve(
+                other_listener,
+                ausf_config.clone(),
+                stopper(&mut stops),
+            ));
+            other_ausf = Some(format!("{other_root}/nausf-auth/v1"));
+        }
         let (ausf_listener, ausf_root) = listener().await;
         tokio::spawn(corus_ausf::serve(ausf_listener, ausf_config, stopper(&mut stops)));
 
         // Wait until everything has registered.
         let nrf = NrfClient::new(client.clone(), &nrf_root);
-        for (target, requester, service) in [
+        let mut expected = vec![
             ("UDR", "UDM", "nudr-dr"),
             ("UDM", "AUSF", "nudm-ueau"),
             ("AUSF", "AMF", "nausf-auth"),
             ("AANF", "AUSF", "naanf-akma"),
-        ] {
+        ];
+        if pair {
+            expected.push(("UDSF", "AUSF", "nudsf-dr"));
+        }
+        for (target, requester, service) in expected {
             let mut found = false;
             for _ in 0..50 {
                 if nrf
@@ -151,6 +183,7 @@ impl Core {
         Core {
             ausf: format!("{ausf_root}/nausf-auth/v1"),
             aanf: format!("{aanf_root}/naanf-akma/v1"),
+            other_ausf,
             client,
             store,
             _stops: stops,
@@ -516,4 +549,48 @@ async fn udm_selected_by_routing_indicator() {
     assert_eq!(core.authenticate(SUPI).await.unwrap().status, StatusCode::CREATED);
     let err = problem(core.authenticate("imsi-001010000000100").await.unwrap_err());
     assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR, "no UDM serves that SUPI");
+}
+
+/// Two AUSFs that keep their state in the UDSF (AUSF A7): the UE's answer
+/// may reach the other, which confirms it once; K_AUSF is kept for both.
+#[tokio::test]
+async fn ausfs_share_state_through_the_udsf() {
+    let core = Core::start_pair().await;
+    core.provision().await;
+    let other = core.other_ausf.clone().unwrap();
+
+    let ctx = core.authenticate(SUCI).await.unwrap().body.unwrap();
+    let data = &ctx["5gAuthData"];
+    let (res_star, kseaf) = ue(data["rand"].as_str().unwrap(), data["autn"].as_str().unwrap());
+    let href = ctx["_links"]["5g-aka"]["href"].as_str().unwrap().to_string();
+    let elsewhere = href.replace(&core.ausf, &other);
+    assert_ne!(href, elsewhere);
+
+    let confirmed = core.confirm(&elsewhere, &res_star).await.unwrap();
+    assert_eq!(confirmed["authResult"], "AUTHENTICATION_SUCCESS");
+    assert_eq!(confirmed["kseaf"], kseaf.as_str());
+    // Answered once, whichever AUSF is asked.
+    let err = problem(core.confirm(&href, &res_star).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+    // The K_AUSF the other kept is the first's to drop.
+    let deregister = |ausf: String| {
+        let client = core.client.clone();
+        async move {
+            client
+                .post::<_, Value>(
+                    &format!("{ausf}/ue-authentications/deregister"),
+                    &json!({ "supi": SUPI }),
+                )
+                .await
+        }
+    };
+    assert_eq!(
+        deregister(core.ausf.clone()).await.unwrap().status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        problem(deregister(other).await.unwrap_err()).status,
+        StatusCode::NOT_FOUND
+    );
 }

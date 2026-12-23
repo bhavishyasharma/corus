@@ -10,6 +10,7 @@ pub mod config;
 pub mod keys;
 pub mod managed;
 pub mod serving_network;
+pub mod store;
 pub mod ueauth;
 
 use std::future::Future;
@@ -38,7 +39,8 @@ pub struct Ausf {
     pub nf_instance_id: Uuid,
     pub client: SbiClient,
     pub nrf: Option<NrfClient>,
-    contexts: ueauth::Contexts,
+    /// Authentications in progress and K_AUSF: in the UDSF if there is one.
+    pub store: Arc<store::Store>,
     /// The latest K_AUSF of each SUPI.
     pub keys: keys::Keys,
 }
@@ -120,13 +122,25 @@ where
     if config.plmn_list.is_empty() {
         tracing::warn!("no PLMNs configured: any serving network name is taken (TS 33.501 §6.1.2)");
     }
+    // The AUSFs of a group share their state; others, the default Realm.
+    let realm = config
+        .ausf_info
+        .as_ref()
+        .and_then(|i| i.group_id.as_deref())
+        .map_or_else(|| "ausf".to_string(), |g| format!("ausf-{g}"));
+    let store = Arc::new(store::Store::new(
+        client.clone(),
+        nrf.clone(),
+        config.udsf.api_root.clone(),
+        realm,
+    ));
     let ausf = Arc::new(Ausf {
         config,
         nf_instance_id,
         client,
         nrf,
-        contexts: Default::default(),
-        keys: Default::default(),
+        keys: keys::Keys::new(store.clone()),
+        store,
     });
     tracing::info!(addr = %local, %nf_instance_id, "AUSF serving SBI");
     let result = corus_sbi::server::serve(listener, ueauth::router(ausf), shutdown).await;

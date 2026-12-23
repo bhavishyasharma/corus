@@ -685,6 +685,7 @@ dependencies = [
  "corus-sbi-models",
  "corus-udm",
  "corus-udr",
+ "corus-udsf",
  "getrandom 0.3.4",
  "hex",
  "http",

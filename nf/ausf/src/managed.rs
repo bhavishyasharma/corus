@@ -7,14 +7,14 @@
 //!   `nFSrvGroupId` as the profile's `groupId`).
 //! - The NRF: found from `plmnInfoList` (TS 23.003 §28.3.2.3).
 //! - The home network, named in A-KIDs: the first PLMN of `plmnInfoList`.
-//! - Vendor data `corus-ausf`: a serving SCP, the UDM's and AAnF's
-//!   addresses.
+//! - Vendor data `corus-ausf`: a serving SCP, the UDM's, AAnF's and
+//!   UDSF's addresses, the authentication lifetime.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, attributes, vsdata};
 use serde::Deserialize;
 
-use crate::config::{AanfConfig, Config, HomeNetwork, Plmn, SbiConfig, UdmConfig};
+use crate::config::{AanfConfig, Config, HomeNetwork, Plmn, SbiConfig, UdmConfig, UdsfConfig};
 
 /// `vsData` of the `corus-ausf` container.
 #[derive(Debug, Default, Deserialize)]
@@ -26,6 +26,8 @@ pub struct VsData {
     pub aanf: AanfConfig,
     /// Seconds an authentication waits for the UE's answer.
     pub auth_context_lifetime: Option<u64>,
+    /// The UDSF to keep authentication state in, if not discovered.
+    pub udsf: UdsfConfig,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -85,6 +87,7 @@ impl Function for Ausf {
             home_network: host::plmn(ctx.function).map(|(mcc, mnc)| HomeNetwork { mcc, mnc }),
             auth_context_lifetime: vs.auth_context_lifetime,
             ausf_info: ausf_info(attributes(ctx.function).get("ausfInfo"))?,
+            udsf: vs.udsf,
         })
     }
 

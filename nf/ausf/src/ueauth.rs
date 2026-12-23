@@ -4,15 +4,14 @@
 //! AUSF is the EAP server, and the SEAF relays its packets
 //! (`eap-session`).
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use corus_crypto::eap_aka_prime::{self as eap, Packet};
 use corus_crypto::kdf;
 use corus_sbi::client::ClientError;
@@ -21,18 +20,23 @@ use corus_sbi_models::{
     AuthenticationInfo, ConfirmationData, ConfirmationDataResponse, DeregistrationInfo, EapSession, UeAuthenticationCtx,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::Ausf;
+use crate::store::Condition;
 
 /// API name and version in request paths.
 pub const BASE_PATH: &str = "/nausf-auth/v1";
 
+/// The Storage of authentication contexts, by `authCtxId`.
+const STORAGE: &str = "auth-contexts";
+
 /// An authentication in progress or confirmed.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AuthContext {
     supi: String,
     /// The apiRoot of the UDM that gave the vector, which gets the result
@@ -40,7 +44,7 @@ struct AuthContext {
     udm: String,
     serving_network_name: String,
     method: Method,
-    created: Instant,
+    created: DateTime<Utc>,
     /// Set once the UE's answer is checked: the result, and the UDM's
     /// auth-event URI if the UDM recorded it.
     confirmed: Option<(bool, Option<String>)>,
@@ -48,9 +52,23 @@ struct AuthContext {
     akma: Option<String>,
 }
 
-#[derive(Debug)]
+impl AuthContext {
+    /// Whether the UE's answer is too late (TS 33.501 §6.1.3.2 step 11).
+    fn expired(&self, lifetime: std::time::Duration) -> bool {
+        (Utc::now() - self.created).to_std().unwrap_or_default() >= lifetime
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 enum Method {
-    FiveGAka { xres_star: [u8; 16], kausf: [u8; 32] },
+    #[serde(rename_all = "camelCase")]
+    FiveGAka {
+        #[serde(with = "crate::store::hex_octets")]
+        xres_star: [u8; 16],
+        #[serde(with = "crate::store::hex_octets")]
+        kausf: [u8; 32],
+    },
     EapAkaPrime(Box<EapState>),
 }
 
@@ -64,12 +82,20 @@ impl Method {
 }
 
 /// The EAP server's state: the challenge sent, and what answers it.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EapState {
     identifier: u8,
+    #[serde(with = "crate::store::hex_octets")]
     rand: [u8; 16],
+    #[serde(with = "crate::store::hex_octets")]
     xres: Vec<u8>,
-    keys: eap::Keys,
+    /// K_aut, to check AT_MAC.
+    #[serde(with = "crate::store::hex_octets")]
+    k_aut: [u8; 32],
+    /// K_AUSF, from EMSK.
+    #[serde(with = "crate::store::hex_octets")]
+    kausf: [u8; 32],
     /// The UE has resynchronised once: a second failure ends it.
     resynchronised: bool,
 }
@@ -107,7 +133,8 @@ impl EapVector {
             identifier,
             rand: self.rand,
             xres: self.xres,
-            keys,
+            k_aut: keys.k_aut,
+            kausf: keys.kausf(),
             resynchronised: false,
         };
         (state, packet)
@@ -117,10 +144,6 @@ impl EapVector {
 fn b64(octets: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(octets)
 }
-
-/// Authentication contexts by `authCtxId`.
-#[derive(Debug, Default)]
-pub struct Contexts(Mutex<HashMap<Uuid, AuthContext>>);
 
 pub fn router(ausf: Arc<Ausf>) -> Router {
     Router::new()
@@ -215,25 +238,16 @@ async fn authenticate(
         }
     };
     let auth_type = method.auth_type();
-    {
-        let mut contexts = ausf.contexts.0.lock().await;
-        // Kept past their lifetime for a while, so that a late answer is
-        // a failure rather than unknown.
-        let keep = 2 * ausf.config.context_lifetime();
-        contexts.retain(|_, ctx| ctx.created.elapsed() < keep);
-        contexts.insert(
-            id,
-            AuthContext {
-                supi: supi.clone(),
-                udm,
-                serving_network_name: serving_network_name.clone(),
-                method,
-                created: Instant::now(),
-                confirmed: None,
-                akma,
-            },
-        );
-    }
+    let context = AuthContext {
+        supi: supi.clone(),
+        udm,
+        serving_network_name: serving_network_name.clone(),
+        method,
+        created: Utc::now(),
+        confirmed: None,
+        akma,
+    };
+    ausf.save_context(id, &context, Condition::Always).await?;
     tracing::info!(%supi, auth_ctx_id = %id, auth_type, "authentication started");
 
     let ctx: UeAuthenticationCtx = serde_json::from_value(ctx)
@@ -252,35 +266,33 @@ async fn confirm(
     let id = parse_id(&id)?;
     let res_star = hex_array::<16>(&data.res_star.to_string());
 
-    let mut contexts = ausf.contexts.0.lock().await;
-    let ctx = contexts
-        .get_mut(&id)
-        .filter(|ctx| ctx.confirmed.is_none())
+    let (mut ctx, version) = ausf
+        .load_context(id)
+        .await?
+        .filter(|(ctx, _)| ctx.confirmed.is_none())
         .ok_or_else(|| not_found(id))?;
     let Method::FiveGAka { xres_star, kausf } = &ctx.method else {
         return Err(not_found(id));
     };
-    let expired = ctx.created.elapsed() >= ausf.config.context_lifetime();
+    let expired = ctx.expired(ausf.config.context_lifetime());
     let success = !expired && res_star.is_some_and(|r| bool::from(r.ct_eq(xres_star)));
-    let (supi, udm, serving_network_name, kausf) = (
-        ctx.supi.clone(),
-        ctx.udm.clone(),
-        ctx.serving_network_name.clone(),
-        *kausf,
-    );
+    let kausf = *kausf;
     let akma = ctx.akma.clone();
     ctx.confirmed = Some((success, None));
-    drop(contexts);
+    // One answer per authentication, whichever worker gets it.
+    if !ausf.save_context(id, &ctx, Condition::Version(version)).await? {
+        return Err(not_found(id));
+    }
+    let (supi, serving_network_name) = (ctx.supi.clone(), ctx.serving_network_name.clone());
 
     let event_uri = ausf
-        .report_to_udm(&udm, &supi, &serving_network_name, "5G_AKA", success)
+        .report_to_udm(&ctx.udm, &supi, &serving_network_name, "5G_AKA", success)
         .await;
-    if let Some(ctx) = ausf.contexts.0.lock().await.get_mut(&id) {
-        ctx.confirmed = Some((success, event_uri));
-    }
+    ctx.confirmed = Some((success, event_uri));
+    ausf.resave_context(id, &ctx).await;
 
     let response = if success {
-        ausf.keys.keep(&supi, kausf, &serving_network_name, id).await;
+        ausf.keep_kausf(&supi, kausf, &serving_network_name, id).await;
         tracing::info!(%supi, auth_ctx_id = %id, "5G-AKA succeeded");
         if let Some(rid) = &akma {
             ausf.register_akma(&supi, &kausf, rid, &serving_network_name).await;
@@ -321,12 +333,12 @@ async fn eap_session(
         .ok()
         .and_then(|octets| Packet::decode(&octets).ok());
 
-    let mut contexts = ausf.contexts.0.lock().await;
-    let ctx = contexts
-        .get_mut(&id)
-        .filter(|ctx| ctx.confirmed.is_none())
+    let (mut ctx, version) = ausf
+        .load_context(id)
+        .await?
+        .filter(|(ctx, _)| ctx.confirmed.is_none())
         .ok_or_else(|| not_found(id))?;
-    let expired = ctx.created.elapsed() >= ausf.config.context_lifetime();
+    let expired = ctx.expired(ausf.config.context_lifetime());
     let Method::EapAkaPrime(state) = &mut ctx.method else {
         return Err(not_found(id));
     };
@@ -341,26 +353,20 @@ async fn eap_session(
         && let Some(auts) = answer.as_ref().and_then(eap::auts)
     {
         let rand = state.rand;
-        drop(contexts);
         tracing::info!(%supi, auth_ctx_id = %id, "EAP-AKA' synchronization failure; resynchronising");
         let resync = json!({ "rand": hex::encode(rand), "auts": hex::encode(auts) });
         let result = ausf
             .generate_auth_data(&udm, &supi, &serving_network_name, Some(resync))
             .await?;
         let vector = EapVector::from_json(&result["authenticationVector"]).ok_or_else(|| incomplete(&supi))?;
-        let mut contexts = ausf.contexts.0.lock().await;
-        let Some(AuthContext {
-            method: Method::EapAkaPrime(state),
-            ..
-        }) = contexts.get_mut(&id)
-        else {
-            return Err(not_found(id));
-        };
         let (next, challenge) = vector.challenge(&supi, &serving_network_name, state.identifier.wrapping_add(1));
         **state = EapState {
             resynchronised: true,
             ..next
         };
+        if !ausf.save_context(id, &ctx, Condition::Version(version)).await? {
+            return Err(not_found(id));
+        }
         return eap_answer(json!({
             "eapPayload": b64(&challenge.encode()),
             "authResult": "AUTHENTICATION_ONGOING",
@@ -370,22 +376,23 @@ async fn eap_session(
     let success = !expired
         && answer.as_ref().is_some_and(|p| {
             subtype == Some(eap::subtype::CHALLENGE)
-                && eap::mac_verifies(&state.keys.k_aut, p)
+                && eap::mac_verifies(&state.k_aut, p)
                 && eap::res(p).is_some_and(|res| bool::from(res.ct_eq(state.xres.as_slice())))
         });
-    let (identifier, kausf) = (state.identifier, state.keys.kausf());
+    let (identifier, kausf) = (state.identifier, state.kausf);
     let akma = ctx.akma.clone();
     ctx.confirmed = Some((success, None));
-    drop(contexts);
+    if !ausf.save_context(id, &ctx, Condition::Version(version)).await? {
+        return Err(not_found(id));
+    }
 
     let event_uri = ausf
         .report_to_udm(&udm, &supi, &serving_network_name, "EAP_AKA_PRIME", success)
         .await;
-    if let Some(ctx) = ausf.contexts.0.lock().await.get_mut(&id) {
-        ctx.confirmed = Some((success, event_uri));
-    }
+    ctx.confirmed = Some((success, event_uri));
+    ausf.resave_context(id, &ctx).await;
     if success {
-        ausf.keys.keep(&supi, kausf, &serving_network_name, id).await;
+        ausf.keep_kausf(&supi, kausf, &serving_network_name, id).await;
         tracing::info!(%supi, auth_ctx_id = %id, "EAP-AKA' succeeded");
         if let Some(rid) = &akma {
             ausf.register_akma(&supi, &kausf, rid, &serving_network_name).await;
@@ -428,8 +435,9 @@ fn incomplete(who: &str) -> SbiError {
 /// which is withdrawn at the UDM too, with the K_AUSF it gave.
 async fn remove(State(ausf): State<Arc<Ausf>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
     let id = parse_id(&id)?;
-    let ctx = ausf.contexts.0.lock().await.remove(&id).ok_or_else(|| not_found(id))?;
-    ausf.keys.withdraw(&ctx.supi, id).await;
+    let (ctx, _) = ausf.load_context(id).await?.ok_or_else(|| not_found(id))?;
+    ausf.store.delete(STORAGE, &id.to_string()).await.map_err(store_error)?;
+    ausf.keys.withdraw(&ctx.supi, id).await.map_err(store_error)?;
     if let (Some((_, Some(event_uri))), supi) = (&ctx.confirmed, &ctx.supi) {
         ausf.withdraw_at_udm(supi, event_uri, &ctx.serving_network_name, ctx.method.auth_type())
             .await;
@@ -445,12 +453,12 @@ async fn deregister(
     Json(info): Json<DeregistrationInfo>,
 ) -> Result<StatusCode, SbiError> {
     let supi = info.supi.to_string();
-    let had_key = ausf.keys.forget(&supi).await;
-    let mut contexts = ausf.contexts.0.lock().await;
-    let before = contexts.len();
-    contexts.retain(|_, ctx| ctx.supi != supi);
-    let had_contexts = contexts.len() < before;
-    drop(contexts);
+    let had_key = ausf.keys.forget(&supi).await.map_err(store_error)?;
+    let ids = ausf.store.ids_of(STORAGE, &supi).await.map_err(store_error)?;
+    for id in &ids {
+        ausf.store.delete(STORAGE, id).await.map_err(store_error)?;
+    }
+    let had_contexts = !ids.is_empty();
     if !(had_key || had_contexts) {
         return Err(SbiError::new(
             Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
@@ -462,6 +470,44 @@ async fn deregister(
 }
 
 impl Ausf {
+    /// An authentication context, with its version.
+    async fn load_context(&self, id: Uuid) -> Result<Option<(AuthContext, String)>, SbiError> {
+        let Some(entry) = self.store.get(STORAGE, &id.to_string()).await.map_err(store_error)? else {
+            return Ok(None);
+        };
+        let ctx = serde_json::from_value(entry.value)
+            .map_err(|e| store_error(anyhow::anyhow!("authentication context {id}: {e}")))?;
+        Ok(Some((ctx, entry.version)))
+    }
+
+    /// Save an authentication context; false if `condition` no longer
+    /// holds. It is kept past its lifetime for as long again, so that a
+    /// late answer is a failure rather than unknown.
+    async fn save_context(&self, id: Uuid, ctx: &AuthContext, condition: Condition) -> Result<bool, SbiError> {
+        let lifetime = chrono::Duration::from_std(2 * self.config.context_lifetime()).unwrap_or(chrono::Duration::MAX);
+        let expires = ctx.created.checked_add_signed(lifetime);
+        let value = serde_json::to_value(ctx).map_err(|e| store_error(e.into()))?;
+        self.store
+            .put(STORAGE, &id.to_string(), &value, &ctx.supi, expires, condition)
+            .await
+            .map_err(store_error)
+    }
+
+    /// Save the UDM's auth-event with a context already answered; a
+    /// failure costs only the withdrawal at the UDM, and is logged.
+    async fn resave_context(&self, id: Uuid, ctx: &AuthContext) {
+        if let Err(e) = self.save_context(id, ctx, Condition::Always).await {
+            tracing::warn!(auth_ctx_id = %id, error = %e, "saving the authentication result failed");
+        }
+    }
+
+    /// Keep K_AUSF; a failure is logged (the SEAF still gets its key).
+    async fn keep_kausf(&self, supi: &str, kausf: [u8; 32], serving_network_name: &str, id: Uuid) {
+        if let Err(e) = self.keys.keep(supi, kausf, serving_network_name, id).await {
+            tracing::error!(%supi, error = %e, "keeping K_AUSF failed");
+        }
+    }
+
     /// An authentication vector from the UDM (TS 29.503 §5.4.2.2), with
     /// resynchronisation info if there is some. The UDM's errors (such as
     /// 404 USER_NOT_FOUND) go back to the SEAF as is.
@@ -543,6 +589,11 @@ impl Ausf {
 /// The UDM's refusals (4xx, such as 404 USER_NOT_FOUND) go to the SEAF as
 /// they are; its failures, and no answer, are 504 UPSTREAM_SERVER_ERROR
 /// (as TS 29.524 lists the AUSF's causes).
+fn store_error(e: anyhow::Error) -> SbiError {
+    tracing::error!(error = %e, "the AUSF's state store failed");
+    SbiError::new(Cause::SystemFailure, "the AUSF's state could not be read or written")
+}
+
 fn udm_error(e: ClientError) -> SbiError {
     match e {
         ClientError::Problem(problem) if !problem.status.is_server_error() => problem,

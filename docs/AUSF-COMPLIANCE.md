@@ -16,7 +16,8 @@ What the AUSF does today: Nausf_UEAuthentication for 5G-AKA (5G SE AV,
 RES* check, K_SEAF) and EAP-AKA' (the AUSF is the EAP server, with one
 resynchronisation), the result recorded at the UDM and withdrawn on a
 DELETE from the SEAF. Contexts live in memory for 5 minutes. The UDM is
-configured or the first `nudm-ueau` the NRF gives.
+configured or the first `nudm-ueau` the NRF gives. (As audited; see
+the items for what changed.)
 
 ## P1: Primary authentication (TS 33.501 §6.1)
 
@@ -37,7 +38,7 @@ configured or the first `nudm-ueau` the NRF gives.
   counters reset. Today K_AUSF goes with the context after 5 minutes, so
   nothing that needs it (A8, A9, A12) can work. A failed authentication
   leaves the kept K_AUSF unchanged.
-  Done (in memory until A7): a SEAF's DELETE of a result drops the
+  Done: a SEAF's DELETE of a result drops the
   K_AUSF it gave.
 - [x] **A3** Nausf_UEAuthentication_Deregister (TS 29.509,
   `POST /ue-authentications/deregister` with `DeregistrationInfo`): the
@@ -83,10 +84,20 @@ configured or the first `nudm-ueau` the NRF gives.
   the 5G-GUTI case by the SUPI).
   Done: `ausfInfo` from `AusfFunction.ausfInfo` (its `nFSrvGroupId` as
   `groupId`), matched as in A5.
-- [ ] **A7** Authentication contexts and K_AUSF in the UDSF (TS 29.598),
+- [x] **A7** Authentication contexts and K_AUSF in the UDSF (TS 29.598),
   as the AMF keeps its UE contexts, so that a restarted AUSF still has
   K_AUSF and the AUSF's workers scale (`max-instances` in its VNF
   package). Today a confirmation that lands on another worker is 404.
+  Done: a UDSF configured (vendor data `udsf.api-root`) or found through
+  the NRF keeps both as Records in the Realm `ausf` (`ausf-<groupId>`
+  with an `ausfInfo` group): `auth-contexts` by `authCtxId` (TTL twice
+  the authentication lifetime) and `kausf` by SUPI (no TTL: until
+  replaced, withdrawn or Deregister), tagged with the SUPI. The single
+  answer to an authentication and the counters are written conditionally
+  on the Record's ETag. The EAP state keeps K_aut and K_AUSF only. With no
+  UDSF, the worker's memory as before. The VNF's workers scale (one to
+  four). K_AUSF is stored as it is: the UDSF's store has to be protected
+  as the AMF's UE contexts (which hold K_AMF) are.
 
 ## P3: SoR and UPU protection (needs A2)
 
