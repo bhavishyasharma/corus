@@ -136,10 +136,13 @@ the items for what changed.)
 
 ## P4: Smaller gaps
 
-- [ ] **A10** Pass to the UDM what the AMF sent in `AuthenticationInfo`
+- [x] **A10** Pass to the UDM what the AMF sent in `AuthenticationInfo`
   that Nudm_UEAU takes (`cellCagInfo`, `n5gcInd`, `disasterRoamingInd`,
   `aun3Ind`, TS 29.503 `AuthenticationInfoRequest`); `supportedFeatures`
   negotiated on both services.
+  Done for the four indications and CAG IDs (sent when given and set).
+  Not done: `supportedFeatures`; none of the features TS 29.509 and TS
+  29.503 define is supported yet, so there is nothing to negotiate.
 - [ ] **A11** EAP-AKA' details (TS 33.501 §6.1.3.1, RFC 9048, RFC 4187
   §6): AKA'-Authentication-Reject and AKA'-Client-Error from the UE end
   the authentication with EAP-Failure and a failure at the UDM (they do

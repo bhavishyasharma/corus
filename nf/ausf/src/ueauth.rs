@@ -183,13 +183,12 @@ async fn authenticate(
             udm_group_id: info.udm_group_id.as_deref().map(String::as_str),
         })
         .await?;
+    let mut request = passed_to_udm(&info);
+    if let Some(resync) = &info.resynchronization_info {
+        request["resynchronizationInfo"] = json!(resync);
+    }
     let result = ausf
-        .generate_auth_data(
-            &udm,
-            &supi_or_suci,
-            &serving_network_name,
-            info.resynchronization_info.as_ref().map(|r| json!(r)),
-        )
+        .generate_auth_data(&udm, &supi_or_suci, &serving_network_name, request)
         .await?;
     let Some(supi) = result["supi"].as_str().map(str::to_string) else {
         return Err(incomplete(&supi_or_suci));
@@ -354,9 +353,9 @@ async fn eap_session(
     {
         let rand = state.rand;
         tracing::info!(%supi, auth_ctx_id = %id, "EAP-AKA' synchronization failure; resynchronising");
-        let resync = json!({ "rand": hex::encode(rand), "auts": hex::encode(auts) });
+        let resync = json!({ "resynchronizationInfo": { "rand": hex::encode(rand), "auts": hex::encode(auts) } });
         let result = ausf
-            .generate_auth_data(&udm, &supi, &serving_network_name, Some(resync))
+            .generate_auth_data(&udm, &supi, &serving_network_name, resync)
             .await?;
         let vector = EapVector::from_json(&result["authenticationVector"]).ok_or_else(|| incomplete(&supi))?;
         let (next, challenge) = vector.challenge(&supi, &serving_network_name, state.identifier.wrapping_add(1));
@@ -410,6 +409,22 @@ async fn eap_session(
             "authResult": "AUTHENTICATION_FAILURE",
         }))
     }
+}
+
+/// What the SEAF gave that the UDM takes too (TS 29.503
+/// `AuthenticationInfoRequest`): the cell's CAG IDs and the N5GC, disaster
+/// roaming and AUN3 indications.
+fn passed_to_udm(info: &AuthenticationInfo) -> Value {
+    let given = serde_json::to_value(info).unwrap_or_default();
+    let mut request = json!({});
+    for name in ["cellCagInfo", "n5gcInd", "disasterRoamingInd", "aun3Ind"] {
+        match &given[name] {
+            Value::Array(list) if !list.is_empty() => request[name] = given[name].clone(),
+            Value::Bool(true) => request[name] = json!(true),
+            _ => {}
+        }
+    }
+    request
 }
 
 fn eap_answer(session: Value) -> Result<Json<EapSession>, SbiError> {
@@ -509,22 +524,19 @@ impl Ausf {
     }
 
     /// An authentication vector from the UDM (TS 29.503 §5.4.2.2), with
-    /// resynchronisation info if there is some. The UDM's errors (such as
-    /// 404 USER_NOT_FOUND) go back to the SEAF as is.
+    /// what else the request carries (`extra`: resynchronisation info, what
+    /// the SEAF gave). The UDM's errors (such as 404 USER_NOT_FOUND) go
+    /// back to the SEAF as is.
     async fn generate_auth_data(
         &self,
         udm: &str,
         supi_or_suci: &str,
         serving_network_name: &str,
-        resync: Option<Value>,
+        extra: Value,
     ) -> Result<Value, SbiError> {
-        let mut request = json!({
-            "servingNetworkName": serving_network_name,
-            "ausfInstanceId": self.nf_instance_id,
-        });
-        if let Some(resync) = resync {
-            request["resynchronizationInfo"] = resync;
-        }
+        let mut request = extra;
+        request["servingNetworkName"] = json!(serving_network_name);
+        request["ausfInstanceId"] = json!(self.nf_instance_id);
         let url = format!("{udm}/nudm-ueau/v1/{supi_or_suci}/security-information/generate-auth-data");
         Ok(self
             .client
@@ -635,4 +647,26 @@ fn not_found(id: Uuid) -> SbiError {
 
 fn hex_array<const N: usize>(s: &str) -> Option<[u8; N]> {
     hex::decode(s).ok()?.try_into().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_udm_gets() {
+        let info: AuthenticationInfo = serde_json::from_value(json!({
+            "supiOrSuci": "imsi-001010000000001",
+            "servingNetworkName": "5G:mnc001.mcc001.3gppnetwork.org",
+            "cellCagInfo": ["0000000a"],
+            "n5gcInd": true,
+            "disasterRoamingInd": false,
+            "pei": "imei-490154203237518",
+        }))
+        .unwrap();
+        assert_eq!(
+            passed_to_udm(&info),
+            json!({ "cellCagInfo": ["0000000a"], "n5gcInd": true })
+        );
+    }
 }
