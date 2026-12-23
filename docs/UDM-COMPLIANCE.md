@@ -48,7 +48,7 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   does not have is 501 `UNSUPPORTED_AUTHENTICATION_METHOD` (today 501
   without a cause).
   Done: both, with an `amf_separation_bit` test (a provisioned `0000`).
-- [ ] **D2** SUCI de-concealment with ECIES Profile A (X25519) and
+- [x] **D2** SUCI de-concealment with ECIES Profile A (X25519) and
   Profile B (P-256) (TS 33.501 Annex C.3, C.4; TS 23.003 §2.2B). Real
   USIMs conceal the SUPI with one of them; the UDM now answers 501
   `UNSUPPORTED_PROTECTION_SCHEME`. The home network private keys, by
@@ -59,6 +59,15 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   UDM does not have, 403 `INVALID_SCHEME_OUTPUT` for an output that does
   not decrypt or verify, 501 `UNSUPPORTED_PROTECTION_SCHEME` for other
   schemes.
+  Done: `corus_crypto::suci` (ECIES of Annex C.3.4, checked against the
+  test data of Annex C.4: Profile A for IMSI and NAI, Profile B; a
+  Profile B key must be a compressed point, X25519 shared secrets of
+  low-order points are refused), and `[[suci]]` in the configuration
+  (`suci` in the vendor data): `id`, `scheme` and `private-key-file`
+  (32 octets in hex), read at start. Not done: NAI-format SUPIs (D20).
+- [ ] **D2b** The UDM's chart mounts a Secret of SUCI private keys
+  (`cargo xtask package udm`), and the Kubernetes test conceals the
+  UEs' SUPIs with Profile A (UERANSIM's `protectionScheme`).
 - [ ] **D3** Authentication results per AUSF (TS 33.501 §6.1.4.1,
   TS 29.503 §5.4.2.3–4): when a success comes from another AUSF instance
   than the stored one, ask the old AUSF to drop K_AUSF and its counters

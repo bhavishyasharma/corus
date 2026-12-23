@@ -51,7 +51,11 @@ impl Core {
 
     /// Start a UDM on the shared UDR; returns its UEAU base URL.
     async fn start_udm(&mut self) -> String {
-        let mut config = Config::default();
+        self.start_udm_with(Config::default()).await
+    }
+
+    /// Start a UDM with `config` (its UDR set to the shared one).
+    async fn start_udm_with(&mut self, mut config: Config) -> String {
         config.udr.api_root = Some(self.udr_root.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ueau = format!("http://{}/nudm-ueau/v1", listener.local_addr().unwrap());
@@ -263,7 +267,7 @@ async fn errors() {
     assert_eq!(err.cause(), Some("USER_NOT_FOUND"));
 
     let err = problem(
-        core.generate("suci-0-001-01-0000-1-1-abcdef0123", None)
+        core.generate("suci-0-001-01-0000-5-1-abcdef0123", None)
             .await
             .unwrap_err(),
     );
@@ -279,6 +283,58 @@ async fn errors() {
     core.provision_with(None, json!({ "algorithmId": "tuak" })).await;
     let err = problem(core.generate(SUPI, None).await.unwrap_err());
     assert_eq!(err.cause(), Some("UNSUPPORTED_AUTHENTICATION_METHOD"));
+}
+
+/// A SUCI concealed with ECIES Profile A and B (TS 33.501 Annex C) is
+/// de-concealed with the home network key of the configuration, read from
+/// its file.
+#[tokio::test]
+async fn ecies_sucis() {
+    use corus_crypto::suci::{PROFILE_A, PROFILE_B, PrivateKey, conceal, msin_to_bcd};
+    use corus_udm::config::SuciKey;
+
+    let mut core = Core::start().await;
+    core.provision(None).await;
+    let dir = std::env::temp_dir().join(format!("corus-udm-ueau-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let keys = [
+        (
+            PROFILE_A,
+            "c53c22208b61860b06c62e5406a7b330c2b577aa5558981510d128247d38bd1d",
+        ),
+        (
+            PROFILE_B,
+            "f1ab1074477ebcc7f554ea1c5fc368b1616730155e0041ac447d6301975fecda",
+        ),
+    ];
+    let mut config = Config::default();
+    for (scheme, key) in keys {
+        let file = dir.join(format!("hn-{scheme}.key"));
+        std::fs::write(&file, key).unwrap();
+        config.suci.push(SuciKey {
+            id: 3,
+            scheme,
+            private_key_file: file,
+        });
+    }
+    let ueau = core.start_udm_with(config).await;
+
+    // A fresh ephemeral key, as a UE makes for each SUCI.
+    let eph = [0x42u8; 32];
+    for (scheme, key) in keys {
+        let hn = PrivateKey::from_bytes(scheme, &h::<32>(key)).unwrap();
+        let output = conceal(scheme, &hn.public_key(), &eph, &msin_to_bcd("0000000001")).unwrap();
+        let suci = format!("suci-0-001-01-0000-{scheme}-3-{}", hex::encode(output));
+        let result = core.generate_at(&ueau, &suci, None).await.unwrap();
+        assert_eq!(result["supi"], SUPI);
+        ue_side(&result["authenticationVector"]);
+
+        let wrong_key = suci.replace(&format!("-{scheme}-3-"), &format!("-{scheme}-4-"));
+        let err = problem(core.generate_at(&ueau, &wrong_key, None).await.unwrap_err());
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.cause(), Some("INVALID_HN_PUBLIC_KEY_IDENTIFIER"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A provisioned AMF without the separation bit still gives 5G vectors

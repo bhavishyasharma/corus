@@ -8,8 +8,8 @@
 //! and authentication result recording; `Nudm_UEContextManagement` for the
 //! AMF of 3GPP access and the SMFs of PDU sessions ([`uecm`]); and
 //! `Nudm_EventExposure` ([`ee`]), which takes subscriptions to the serving
-//! AMF. SUCIs with the null protection
-//! scheme are resolved ([`suci`]). Subscription data is read from the UDR
+//! AMF. SUCIs are resolved ([`suci`]): the null scheme, and ECIES
+//! Profiles A and B with the configured home network keys. Subscription data is read from the UDR
 //! configured in [`config::UdrConfig`].
 
 pub mod config;
@@ -72,6 +72,8 @@ pub struct Udm {
     pub nrf: Option<NrfClient>,
     /// This UDM's NF instance ID.
     pub nf_instance_id: Uuid,
+    /// The home network private keys for SUCIs.
+    pub suci_keys: suci::HomeNetworkKeys,
     ue_locks: Vec<tokio::sync::Mutex<()>>,
 }
 
@@ -82,6 +84,7 @@ impl Udm {
         client: SbiClient,
         nrf: Option<NrfClient>,
         nf_instance_id: Uuid,
+        suci_keys: suci::HomeNetworkKeys,
     ) -> Self {
         Udm {
             config,
@@ -89,6 +92,7 @@ impl Udm {
             client,
             nrf,
             nf_instance_id,
+            suci_keys,
             ue_locks: (0..UE_LOCKS).map(|_| tokio::sync::Mutex::new(())).collect(),
         }
     }
@@ -121,6 +125,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let local = listener.local_addr()?;
+    let suci_keys = suci::HomeNetworkKeys::load(&config.suci)?;
     let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let udr = match (&config.udr.api_root, &nrf) {
@@ -137,7 +142,7 @@ where
         Registration::start(nrf, nf_profile(id, "UDM", advertised(nrf_config, local), SERVICES))
     });
 
-    let udm = Arc::new(Udm::new(config, udr, client, nrf, id));
+    let udm = Arc::new(Udm::new(config, udr, client, nrf, id, suci_keys));
     tracing::info!(addr = %local, "UDM serving SBI");
     let result = corus_sbi::server::serve(
         listener,

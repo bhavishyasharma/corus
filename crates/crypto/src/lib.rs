@@ -13,8 +13,10 @@
 //!
 //! - [`akma`]: the AKMA key derivations (TS 33.535 Annex A).
 //! - [`nas`]: NAS ciphering and integrity (NEA0/NIA0, 128-NEA2/128-NIA2).
+//! - [`suci`]: SUCI concealment and de-concealment with the ECIES profiles
+//!   (TS 33.501 Annex C).
 //!
-//! SNOW 3G and ZUC based algorithms and SUCI de-concealment are still to come.
+//! SNOW 3G and ZUC based algorithms are still to come.
 
 pub mod aka;
 pub mod akma;
@@ -22,3 +24,4 @@ pub mod eap_aka_prime;
 pub mod kdf;
 pub mod milenage;
 pub mod nas;
+pub mod suci;

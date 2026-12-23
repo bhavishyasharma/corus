@@ -61,7 +61,7 @@ async fn generate_auth_data(
     Path(supi_or_suci): Path<String>,
     Json(request): Json<AuthenticationInfoRequest>,
 ) -> Result<Json<AuthenticationInfoResult>, SbiError> {
-    let supi = suci::resolve(&supi_or_suci)?;
+    let supi = suci::resolve(&supi_or_suci, &udm.suci_keys)?;
     let serving_network_name = request.serving_network_name.to_string();
 
     let resync = request

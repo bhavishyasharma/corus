@@ -3,13 +3,14 @@
 //!
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
-//! - Vendor data `corus-udm`: a serving SCP, the UDR's address.
+//! - Vendor data `corus-udm`: a serving SCP, the UDR's address, and the
+//!   files of the home network private keys for SUCIs (`suci`).
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, SbiConfig, UdrConfig};
+use crate::config::{Config, SbiConfig, SuciKey, UdrConfig};
 
 /// `vsData` of the `corus-udm` container.
 #[derive(Debug, Default, Deserialize)]
@@ -18,6 +19,8 @@ pub struct VsData {
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
     pub udr: UdrConfig,
+    /// Home network private keys (TS 33.501 Annex C), by file.
+    pub suci: Vec<SuciKey>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -37,6 +40,7 @@ impl Function for Udm {
             },
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             udr: vs.udr,
+            suci: vs.suci,
         })
     }
 
