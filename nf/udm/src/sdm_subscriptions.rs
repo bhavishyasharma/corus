@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::Udm;
 use crate::sdm::{BASE_PATH, filter_sm_data, serving_plmn};
+use crate::ue_update::{self, Purpose};
 
 /// Where the UDR notifies this UDM of data changes.
 const DATA_CHANGE_PATH: &str = "/nudm-sdm-callback/v2/data-change";
@@ -159,22 +160,37 @@ async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> S
             .filter_map(Value::as_str)
             .find(|u| u.trim_end_matches('/').ends_with(&format!("/{name}")))
             .map_or_else(|| format!("{BASE_PATH}/{supi}/{name}"), str::to_string);
-        let changes: Vec<Value> = item["changes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|change| {
-                if name != "sm-data" || change["newValue"].is_null() {
-                    return change.clone();
+        let mut changes = Vec::new();
+        for change in item["changes"].as_array().into_iter().flatten() {
+            if change["newValue"].is_null() {
+                changes.push(change.clone());
+                continue;
+            }
+            changes.push(match name {
+                "sm-data" => {
+                    let entries = filter_sm_data(&change["newValue"], sdm.get("singleNssai"), sdm["dnn"].as_str());
+                    if entries.is_empty() {
+                        json!({ "op": "REMOVE", "path": change["path"] })
+                    } else {
+                        json!({ "op": change["op"], "path": change["path"], "newValue": entries })
+                    }
                 }
-                let entries = filter_sm_data(&change["newValue"], sdm.get("singleNssai"), sdm["dnn"].as_str());
-                if entries.is_empty() {
-                    json!({ "op": "REMOVE", "path": change["path"] })
-                } else {
-                    json!({ "op": change["op"], "path": change["path"], "newValue": entries })
+                // Steering of roaming information and a UE parameters
+                // update, protected, when they are new.
+                "am-data" => {
+                    let doc = ue_update::am_data(
+                        &udm,
+                        supi,
+                        sdm.get("plmnId"),
+                        change["newValue"].clone(),
+                        Purpose::Notify,
+                    )
+                    .await;
+                    json!({ "op": change["op"], "path": change["path"], "newValue": doc })
                 }
-            })
-            .collect();
+                _ => change.clone(),
+            });
+        }
         if !changes.is_empty() {
             items.push(json!({ "resourceId": resource, "changes": changes }));
         }

@@ -19,6 +19,7 @@ pub mod sdm;
 pub mod sdm_subscriptions;
 pub mod suci;
 pub mod udr;
+pub mod ue_update;
 pub mod ueau;
 pub mod uecm;
 
@@ -106,6 +107,38 @@ impl Udm {
         let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(supi);
         &self.ue_locks[(hash % UE_LOCKS as u64) as usize]
     }
+
+    /// The apiRoot of an AUSF service (`nausf-sorprotection`,
+    /// `nausf-upuprotection`) for the UE: the configured AUSF, else the one
+    /// that last authenticated the UE (its authentication status), else
+    /// one the NRF finds for the SUPI.
+    pub async fn ausf_api_root(&self, supi: &str, service: &str) -> Result<String, corus_sbi::SbiError> {
+        use corus_sbi::{Cause, SbiError};
+        if let Some(root) = &self.config.ausf.api_root {
+            return Ok(root.trim_end_matches('/').to_string());
+        }
+        let nrf = self
+            .nrf
+            .as_ref()
+            .ok_or_else(|| SbiError::new(Cause::SystemFailure, "no AUSF configured and no NRF"))?;
+        let status = self
+            .udr
+            .get(&format!("{supi}/authentication-data/authentication-status"))
+            .await
+            .ok()
+            .flatten();
+        if let Some(id) = status.as_ref().and_then(|s| s["nfInstanceId"].as_str())
+            && let Ok(Some(root)) = nrf.instance_api_root(id, service).await
+        {
+            return Ok(root);
+        }
+        let params = corus_sbi::nrf::subscriber_params(supi, None, None);
+        nrf.discover_api_root_with("AUSF", "UDM", service, &params)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| SbiError::new(Cause::SystemFailure, format!("no AUSF found for {service}")))
+    }
 }
 
 /// Bind the configured address and serve until `shutdown` completes.
@@ -150,6 +183,7 @@ where
         listener,
         ueau::router(udm.clone())
             .merge(sdm::router(udm.clone()))
+            .merge(ue_update::router(udm.clone()))
             .merge(sdm_subscriptions::router(udm.clone()))
             .merge(uecm::router(udm.clone()))
             .merge(ee::router(udm)),

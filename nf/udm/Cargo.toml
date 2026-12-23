@@ -19,6 +19,7 @@ path = "src/main.rs"
 corus-mns.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+chrono.workspace = true
 corus-crypto.workspace = true
 corus-sbi.workspace = true
 corus-sbi-models.workspace = true

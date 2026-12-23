@@ -20,6 +20,11 @@ pub const CONTEXT_AMF_3GPP_ACCESS: &str = "context-amf-3gpp-access";
 pub const CONTEXT_SMF_REGISTRATION: &str = "context-smf-registration";
 pub const CONTEXT_EE_SUBSCRIPTION: &str = "context-ee-subscription";
 pub const CONTEXT_EE_AMF_SUBSCRIPTIONS: &str = "context-ee-amf-subscriptions";
+/// UE update confirmation data (TS 29.505
+/// `ue-update-confirmation-data/…`), which the UDM writes: the state of the
+/// latest steering of roaming and UE parameters update sent to the UE.
+pub const UE_UPDATE_SOR_DATA: &str = "ue-update-sor-data";
+pub const UE_UPDATE_UPU_DATA: &str = "ue-update-upu-data";
 pub const POLICY_AM_DATA: &str = "policy-am-data";
 pub const POLICY_SM_DATA: &str = "policy-sm-data";
 pub const POLICY_UE_POLICY_SET: &str = "policy-ue-policy-set";

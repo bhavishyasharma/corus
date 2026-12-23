@@ -16,6 +16,7 @@ use axum::routing::post;
 use base64::Engine;
 use corus_crypto::kdf;
 use corus_nas::types::{Nssai, PlmnId, SNssai};
+use corus_nas::ue_update::{self, Sor, Steering, Upu, UpuData};
 use corus_sbi::{Cause, Json, SbiError};
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -27,9 +28,6 @@ pub const UPU_BASE_PATH: &str = "/nausf-upuprotection/v1";
 
 /// The last counter value used: the next would wrap around.
 const LAST_COUNTER: u16 = 0xffff;
-
-/// The most PLMN IDs a SoR list may have (TS 24.501 §9.11.3.51).
-const MAX_PLMNS: usize = 16;
 
 pub fn router(ausf: Arc<Ausf>) -> Router {
     Router::new()
@@ -153,69 +151,41 @@ fn sor_input(info: &Value, ack: bool) -> Result<(u8, Option<Vec<u8>>), SbiError>
         let header = given_header.ok_or_else(|| missing("sorHeader"))?;
         return Ok((header, Some(bytes(transparent, "sorTransparentInfo")?)));
     }
-    // SOR header bits: 2 list indication, 3 list type, 4 ACK.
-    let ack_bit = if ack { 0x08 } else { 0 };
-    let (header, list) = match info.get("steeringContainer") {
-        None => (ack_bit, None),
-        Some(Value::String(_)) => {
-            let packet = bytes(&info["steeringContainer"], "steeringContainer")?;
-            (ack_bit | 0x02, Some(packet))
-        }
-        Some(Value::Array(entries)) => (ack_bit | 0x04 | 0x02, Some(plmn_list(entries)?)),
+    let list = match info.get("steeringContainer") {
+        None => Steering::NoChange,
+        Some(Value::String(_)) => Steering::SecuredPacket(bytes(&info["steeringContainer"], "steeringContainer")?),
+        Some(Value::Array(entries)) => Steering::Plmns(plmn_list(entries)?),
         Some(_) => return Err(incorrect("steeringContainer", "a list or a secured packet")),
     };
-    Ok((given_header.unwrap_or(header), list))
+    let sor = Sor { ack, list };
+    let data = sor
+        .data()
+        .map_err(|_| incorrect("steeringContainer", "1 to 16 PLMNs"))?;
+    Ok((given_header.unwrap_or_else(|| sor.header()), data))
 }
 
-/// A PLMN ID and access technology list (TS 24.501 figure 9.11.3.51.3):
-/// each PLMN ID (TS 24.008) and its access technology identifier (TS
-/// 31.102 §4.2.5).
-fn plmn_list(entries: &[Value]) -> Result<Vec<u8>, SbiError> {
-    if entries.is_empty() || entries.len() > MAX_PLMNS {
-        return Err(incorrect("steeringContainer", "1 to 16 PLMNs"));
-    }
-    let mut out = Vec::with_capacity(5 * entries.len());
+/// The PLMNs and access technologies of a steering list (`SteeringInfo`).
+fn plmn_list(entries: &[Value]) -> Result<Vec<(PlmnId, [u8; 2])>, SbiError> {
+    let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         let plmn = &entry["plmnId"];
         let (Some(mcc), Some(mnc)) = (plmn["mcc"].as_str(), plmn["mnc"].as_str()) else {
             return Err(incorrect("steeringContainer", "a PLMN ID without MCC and MNC"));
         };
-        let id = PlmnId::new(mcc, mnc)
-            .encode()
+        let id = PlmnId::new(mcc, mnc);
+        id.encode()
             .map_err(|_| incorrect("steeringContainer", "an invalid PLMN ID"))?;
-        let mut access = [0u8; 2];
-        for tech in entry["accessTechList"].as_array().into_iter().flatten() {
-            let (byte, bits) = tech
-                .as_str()
-                .and_then(access_technology)
-                .ok_or_else(|| incorrect("steeringContainer", "an unknown access technology"))?;
-            access[byte] |= bits;
-        }
-        out.extend_from_slice(&id);
-        out.extend_from_slice(&access);
+        let access = ue_update::access_technologies(
+            entry["accessTechList"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| t.as_str().unwrap_or_default()),
+        )
+        .ok_or_else(|| incorrect("steeringContainer", "an unknown access technology"))?;
+        out.push((id, access));
     }
     Ok(out)
-}
-
-/// An access technology's bits in the access technology identifier (TS
-/// 31.102 §4.2.5): the byte and its bits. Modes of E-UTRAN (bits 7–5) and
-/// GSM (bits 8, 4, 3) combine as tables 4.2.5.1 and 4.2.5.2 code them.
-fn access_technology(tech: &str) -> Option<(usize, u8)> {
-    Some(match tech {
-        "UTRAN" => (0, 0x80),
-        "EUTRAN_IN_WBS1_MODE_AND_NBS1_MODE" => (0, 0x40),
-        "EUTRAN_IN_NBS1_MODE_ONLY" => (0, 0x50),
-        "EUTRAN_IN_WBS1_MODE_ONLY" => (0, 0x60),
-        "NR" => (0, 0x08),
-        "SATELLITE_NG_RAN" => (0, 0x04),
-        "GSM_AND_ECGSM_IoT" => (1, 0x80),
-        "GSM_WITHOUT_ECGSM_IoT" => (1, 0x84),
-        "ECGSM_IoT_ONLY" => (1, 0x88),
-        "GSM_COMPACT" => (1, 0x40),
-        "CDMA_HRPD" => (1, 0x20),
-        "CDMA_1xRTT" => (1, 0x10),
-        _ => return None,
-    })
 }
 
 /// The UE parameters update list (TS 24.501 §9.11.3.53A from octet 23):
@@ -229,6 +199,17 @@ fn upu_input(info: &Value) -> Result<Vec<u8>, SbiError> {
         .as_array()
         .filter(|l| !l.is_empty())
         .ok_or_else(|| missing("upuDataList"))?;
+    let upu = Upu {
+        ack: false,
+        reregister: false,
+        list: upu_data_list(list)?,
+    };
+    upu.data().map_err(|_| incorrect("upuDataList", "a data set too long"))
+}
+
+/// The data sets of `upuDataList` (`UpuData`) that TS 24.501 codes; others
+/// are not implemented.
+fn upu_data_list(list: &[Value]) -> Result<Vec<UpuData>, SbiError> {
     let mut out = Vec::new();
     for data in list {
         let Some(fields) = data.as_object() else {
@@ -243,32 +224,31 @@ fn upu_input(info: &Value) -> Result<Vec<u8>, SbiError> {
             }
         }
         if let Some(packet) = data.get("secPacket") {
-            push_set(&mut out, 0x01, &bytes(packet, "secPacket")?);
+            out.push(UpuData::SecuredPacket(bytes(packet, "secPacket")?));
         }
         if let Some(nssai) = data.get("defaultConfNssai") {
-            push_set(&mut out, 0x02, &default_nssai(nssai)?);
+            out.push(UpuData::DefaultConfiguredNssai(default_nssai(nssai)?));
         }
         if data.get("drei").is_some() || data.get("aol").is_some() {
             let flag = |name: &str| data[name].as_bool().unwrap_or(false);
-            let octet = u8::from(flag("drei")) | u8::from(flag("aol")) << 1;
-            push_set(&mut out, 0x03, &[octet]);
+            out.push(UpuData::DisasterRoaming {
+                drei: flag("drei"),
+                aol: flag("aol"),
+            });
         }
         if let Some(ri) = data.get("routingId") {
-            push_set(&mut out, 0x04, &routing_indicator(ri)?);
+            let ri = ri
+                .as_str()
+                .and_then(ue_update::routing_indicator)
+                .ok_or_else(|| incorrect("routingId", "1 to 4 digits"))?;
+            out.push(UpuData::RoutingIndicator(ri));
         }
     }
     Ok(out)
 }
 
-/// One UE parameters update data set: type, two-octet length, contents.
-fn push_set(out: &mut Vec<u8>, kind: u8, contents: &[u8]) {
-    out.push(kind);
-    out.extend_from_slice(&(contents.len() as u16).to_be_bytes());
-    out.extend_from_slice(contents);
-}
-
-/// The value part of the NSSAI IE (TS 24.501 §9.11.3.37).
-fn default_nssai(nssai: &Value) -> Result<Vec<u8>, SbiError> {
+/// An NSSAI (TS 24.501 §9.11.3.37) of `Snssai`s.
+fn default_nssai(nssai: &Value) -> Result<Nssai, SbiError> {
     let mut slices = Vec::new();
     for s in nssai.as_array().into_iter().flatten() {
         let sst = s["sst"]
@@ -289,19 +269,7 @@ fn default_nssai(nssai: &Value) -> Result<Vec<u8>, SbiError> {
     if slices.is_empty() {
         return Err(incorrect("defaultConfNssai", "no S-NSSAI"));
     }
-    Ok(Nssai(slices).encode())
-}
-
-/// A routing indicator as in the 5GS mobile identity (TS 24.501
-/// §9.11.3.4): four BCD digits, unused ones 0xF.
-fn routing_indicator(ri: &Value) -> Result<[u8; 2], SbiError> {
-    let digits: Vec<u8> = ri
-        .as_str()
-        .filter(|s| (1..=4).contains(&s.len()))
-        .and_then(|s| s.chars().map(|c| c.to_digit(10).map(|d| d as u8)).collect())
-        .ok_or_else(|| incorrect("routingId", "1 to 4 digits"))?;
-    let d = |i: usize| digits.get(i).copied().unwrap_or(0x0f);
-    Ok([d(1) << 4 | d(0), d(3) << 4 | d(2)])
+    Ok(Nssai(slices))
 }
 
 fn bytes(value: &Value, name: &str) -> Result<Vec<u8>, SbiError> {

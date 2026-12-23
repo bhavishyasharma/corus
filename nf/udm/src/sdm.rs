@@ -39,6 +39,8 @@ async fn am_data(
     Query(q): Params,
 ) -> Result<Json<NudmSdmAccessAndMobilitySubscriptionData>, SbiError> {
     let doc = fetch(&udm, &supi, &q, "am-data").await?;
+    let plmn = q.get("plmn-id").and_then(|p| serde_json::from_str::<Value>(p).ok());
+    let doc = crate::ue_update::am_data(&udm, &supi, plmn.as_ref(), doc, crate::ue_update::Purpose::Get).await;
     typed(doc).map(Json)
 }
 

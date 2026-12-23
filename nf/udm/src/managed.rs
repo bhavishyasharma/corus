@@ -4,14 +4,15 @@
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - `udmInfo`: the subscribers it serves, in its NF profile.
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
-//! - Vendor data `corus-udm`: a serving SCP, the UDR's address, and the
-//!   files of the home network private keys for SUCIs (`suci`).
+//! - Vendor data `corus-udm`: a serving SCP, the UDR's and AUSF's
+//!   addresses, and the files of the home network private keys for SUCIs
+//!   (`suci`).
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, attributes, vsdata};
 use serde::Deserialize;
 
-use crate::config::{Config, SbiConfig, SuciKey, UdrConfig};
+use crate::config::{AusfConfig, Config, SbiConfig, SuciKey, UdrConfig};
 
 /// `vsData` of the `corus-udm` container.
 #[derive(Debug, Default, Deserialize)]
@@ -22,6 +23,7 @@ pub struct VsData {
     pub udr: UdrConfig,
     /// Home network private keys (TS 33.501 Annex C), by file.
     pub suci: Vec<SuciKey>,
+    pub ausf: AusfConfig,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -42,6 +44,7 @@ impl Function for Udm {
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             udr: vs.udr,
             suci: vs.suci,
+            ausf: vs.ausf,
             udm_info: attributes(ctx.function)
                 .get("udmInfo")
                 .map(|info| serde_json::from_value(info.clone()))

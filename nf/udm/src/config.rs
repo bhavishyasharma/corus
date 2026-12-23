@@ -13,6 +13,7 @@ pub struct Config {
     /// The NRF to register with and discover the UDR through.
     pub nrf: Option<NrfConfig>,
     pub udr: UdrConfig,
+    pub ausf: AusfConfig,
     /// The subscribers this UDM serves, in its NF profile (`udmInfo`, TS
     /// 29.510): for AUSFs and other NFs to select it by SUPI, routing
     /// indicator or group. None: it serves any.
@@ -57,6 +58,15 @@ impl Default for SbiConfig {
 pub struct UdrConfig {
     /// A fixed UDR apiRoot, such as `http://127.0.0.1:7780`. If unset, the
     /// UDR is discovered through the NRF.
+    pub api_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AusfConfig {
+    /// A fixed AUSF apiRoot, to protect steering of roaming information and
+    /// UE parameters updates with. If unset, the AUSF that authenticated
+    /// the UE is found through the NRF, else one that serves the UE.
     pub api_root: Option<String>,
 }
 

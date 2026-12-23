@@ -10,6 +10,9 @@
 //! - `context-data/ee-subscriptions`: the UE's event exposure subscriptions
 //!   (Nudm_EE), each with the subscriptions made for it at AMFs
 //!   (`…/{subsId}/amf-subscriptions`).
+//! - `ue-update-confirmation-data/sor-data` and `…/upu-data`: the state of
+//!   the latest steering of roaming information and UE parameters update
+//!   sent to the UE, with the MAC the UDM expects in its acknowledgement.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -17,11 +20,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
-    AmfSubscriptionInfo, SubscriptionDataAmf3GppAccessRegistration, SubscriptionDataEeSubscription,
-    SubscriptionDataSmfRegistration,
+    AmfSubscriptionInfo, SorData, SubscriptionDataAmf3GppAccessRegistration, SubscriptionDataEeSubscription,
+    SubscriptionDataSmfRegistration, SubscriptionDataUpuData,
 };
 use corus_subscriber_store::resource::{
     AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_EE_AMF_SUBSCRIPTIONS, CONTEXT_EE_SUBSCRIPTION, CONTEXT_SMF_REGISTRATION,
+    UE_UPDATE_SOR_DATA, UE_UPDATE_UPU_DATA,
 };
 use corus_subscriber_store::{Key, SubscriberStore};
 use http::{HeaderMap, StatusCode, Uri, header};
@@ -56,6 +60,14 @@ pub fn router(store: SubscriberStore) -> Router {
             get(get_amf_subscriptions)
                 .put(put_amf_subscriptions)
                 .delete(delete_amf_subscriptions),
+        )
+        .route(
+            &format!("{ue}/ue-update-confirmation-data/sor-data"),
+            get(get_sor_data).put(put_sor_data),
+        )
+        .route(
+            &format!("{ue}/ue-update-confirmation-data/upu-data"),
+            get(get_upu_data).put(put_upu_data),
         )
         .with_state(store)
 }
@@ -352,4 +364,50 @@ async fn delete_amf_subscriptions(
     } else {
         Err(not_found("AMF subscriptions", &ue_id))
     }
+}
+
+/// `QueryAuthSoR`.
+async fn get_sor_data(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+) -> Result<Json<Value>, SbiError> {
+    store
+        .get(&Key::new(&ue_id, UE_UPDATE_SOR_DATA))
+        .await?
+        .map(Json)
+        .ok_or_else(|| not_found("SoR data", &ue_id))
+}
+
+/// `CreateAuthenticationSoR`: 204, the data stored or replaced.
+async fn put_sor_data(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    check::<SorData>("SorData", &body)?;
+    store.put(&Key::new(&ue_id, UE_UPDATE_SOR_DATA), body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `QueryAuthUPU`.
+async fn get_upu_data(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+) -> Result<Json<Value>, SbiError> {
+    store
+        .get(&Key::new(&ue_id, UE_UPDATE_UPU_DATA))
+        .await?
+        .map(Json)
+        .ok_or_else(|| not_found("UPU data", &ue_id))
+}
+
+/// `CreateAuthenticationUPU`: 204, the data stored or replaced.
+async fn put_upu_data(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    check::<SubscriptionDataUpuData>("UpuData", &body)?;
+    store.put(&Key::new(&ue_id, UE_UPDATE_UPU_DATA), body).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

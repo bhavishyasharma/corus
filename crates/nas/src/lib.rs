@@ -20,6 +20,7 @@ pub mod security;
 pub mod sms;
 pub mod types;
 pub mod ue_policy;
+pub mod ue_update;
 
 /// Extended protocol discriminator of 5GMM messages.
 pub const EPD_5GMM: u8 = 0x7e;
