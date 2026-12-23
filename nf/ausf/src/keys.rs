@@ -29,8 +29,8 @@ pub struct Kept {
     pub serving_network_name: String,
     /// The authentication it came from.
     pub auth_ctx_id: Uuid,
-    /// CounterSoR and CounterUPU (TS 33.501 §6.14.2.1, §6.15.2.1): 0 when
-    /// K_AUSF is derived.
+    /// CounterSoR and CounterUPU (TS 33.501 §6.14.2.1, §6.15.2.1): the next
+    /// value to use, 1 when K_AUSF is derived (0 is never used).
     pub counter_sor: u16,
     pub counter_upu: u16,
 }
@@ -56,7 +56,7 @@ impl Keys {
     }
 
     /// Keep the K_AUSF of a successful authentication, replacing the
-    /// SUPI's previous one, its counters reset.
+    /// SUPI's previous one, its counters reset to 1.
     pub async fn keep(
         &self,
         supi: &str,
@@ -68,8 +68,8 @@ impl Keys {
             kausf,
             serving_network_name: serving_network_name.to_string(),
             auth_ctx_id,
-            counter_sor: 0,
-            counter_upu: 0,
+            counter_sor: 1,
+            counter_upu: 1,
         };
         self.0
             .put(
@@ -150,13 +150,13 @@ mod tests {
             })
             .await
             .unwrap(),
-            Some(1)
+            Some(2)
         );
-        assert_eq!(keys.get(SUPI).await.unwrap().unwrap().counter_sor, 1);
+        assert_eq!(keys.get(SUPI).await.unwrap().unwrap().counter_sor, 2);
         keys.keep(SUPI, [2; 32], SN, second).await.unwrap();
         let kept = keys.get(SUPI).await.unwrap().unwrap();
         assert_eq!(kept.kausf, [2; 32]);
-        assert_eq!(kept.counter_sor, 0, "counters reset with a new K_AUSF");
+        assert_eq!(kept.counter_sor, 1, "counters reset with a new K_AUSF");
 
         // Withdrawing an older authentication leaves the newer key.
         keys.withdraw(SUPI, first).await.unwrap();

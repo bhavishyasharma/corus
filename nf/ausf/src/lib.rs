@@ -9,6 +9,7 @@ pub mod akma;
 pub mod config;
 pub mod keys;
 pub mod managed;
+pub mod protection;
 pub mod serving_network;
 pub mod store;
 pub mod ueauth;
@@ -26,11 +27,23 @@ use uuid::Uuid;
 pub use config::Config;
 
 /// The services this AUSF offers.
-pub const SERVICES: &[Service] = &[Service {
-    name: "nausf-auth",
-    api_version_in_uri: "v1",
-    api_full_version: "1.4.0",
-}];
+pub const SERVICES: &[Service] = &[
+    Service {
+        name: "nausf-auth",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.0",
+    },
+    Service {
+        name: "nausf-sorprotection",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.0",
+    },
+    Service {
+        name: "nausf-upuprotection",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.1",
+    },
+];
 
 /// The AUSF's shared state.
 #[derive(Debug)]
@@ -143,7 +156,12 @@ where
         store,
     });
     tracing::info!(addr = %local, %nf_instance_id, "AUSF serving SBI");
-    let result = corus_sbi::server::serve(listener, ueauth::router(ausf), shutdown).await;
+    let result = corus_sbi::server::serve(
+        listener,
+        ueauth::router(ausf.clone()).merge(protection::router(ausf)),
+        shutdown,
+    )
+    .await;
     if let Some(registration) = registration {
         registration.stop().await;
     }

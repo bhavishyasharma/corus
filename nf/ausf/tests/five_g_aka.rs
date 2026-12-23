@@ -594,3 +594,80 @@ async fn ausfs_share_state_through_the_udsf() {
         StatusCode::NOT_FOUND
     );
 }
+
+impl Core {
+    /// Authenticate the subscriber: the UE's K_AUSF.
+    async fn authenticated(&self) -> [u8; 32] {
+        let ctx = self.authenticate(SUCI).await.unwrap().body.unwrap();
+        let data = &ctx["5gAuthData"];
+        let (rand, autn) = (data["rand"].as_str().unwrap(), data["autn"].as_str().unwrap());
+        let (res_star, _) = ue(rand, autn);
+        let href = ctx["_links"]["5g-aka"]["href"].as_str().unwrap();
+        assert_eq!(
+            self.confirm(href, &res_star).await.unwrap()["authResult"],
+            "AUTHENTICATION_SUCCESS"
+        );
+        ue_kausf(rand, autn)
+    }
+
+    async fn protect(&self, service: &str, operation: &str, body: Value) -> Result<Value, ClientError> {
+        let root = self.ausf.trim_end_matches("/nausf-auth/v1");
+        let url = format!("{root}/{service}/v1/{SUPI}/{operation}");
+        Ok(self.client.post::<_, Value>(&url, &body).await?.body.unwrap())
+    }
+}
+
+/// Nausf_SoRProtection and Nausf_UPUProtection (TS 33.501 §6.14, §6.15):
+/// MACs the UE verifies with its own K_AUSF, with counters from 1 that a
+/// new authentication resets.
+#[tokio::test]
+async fn sor_and_upu_protection() {
+    let core = Core::start().await;
+    core.provision().await;
+    let sor = json!({ "ackInd": true, "steeringContainer": [
+        { "plmnId": { "mcc": "001", "mnc": "01" }, "accessTechList": ["NR"] },
+    ]});
+    let err = problem(
+        core.protect("nausf-sorprotection", "ue-sor", sor.clone())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.status, StatusCode::NOT_FOUND, "no K_AUSF before authentication");
+
+    let kausf = core.authenticated().await;
+    let list = [0x00, 0xf1, 0x10, 0x08, 0x00];
+    for counter in [1u16, 2] {
+        let protected = core
+            .protect("nausf-sorprotection", "ue-sor", sor.clone())
+            .await
+            .unwrap();
+        assert_eq!(protected["counterSor"], format!("{counter:04x}"));
+        assert_eq!(
+            protected["sorMacIausf"],
+            hex::encode(kdf::sor_mac_iausf(&kausf, 0x0e, counter, Some(&list)))
+        );
+        assert_eq!(protected["sorXmacIue"], hex::encode(kdf::sor_mac_iue(&kausf, counter)));
+    }
+
+    let upu = json!({ "upuAckInd": false, "upuDataList": [{ "routingId": "12" }] });
+    let protected = core
+        .protect("nausf-upuprotection", "ue-upu", upu.clone())
+        .await
+        .unwrap();
+    assert_eq!(protected["counterUpu"], "0001");
+    let data = [0x04, 0x00, 0x02, 0x21, 0xff];
+    assert_eq!(
+        protected["upuMacIausf"],
+        hex::encode(kdf::upu_mac_iausf(&kausf, &data, 1))
+    );
+    assert!(protected.get("upuXmacIue").is_none());
+
+    // A new K_AUSF, new counters.
+    let kausf = core.authenticated().await;
+    let protected = core.protect("nausf-sorprotection", "ue-sor", sor).await.unwrap();
+    assert_eq!(protected["counterSor"], "0001");
+    assert_eq!(
+        protected["sorMacIausf"],
+        hex::encode(kdf::sor_mac_iausf(&kausf, 0x0e, 1, Some(&list)))
+    );
+}

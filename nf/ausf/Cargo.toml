@@ -23,6 +23,7 @@ base64.workspace = true
 chrono.workspace = true
 getrandom.workspace = true
 corus-crypto.workspace = true
+corus-nas = { path = "../../crates/nas" }
 corus-sbi.workspace = true
 corus-sbi-models.workspace = true
 hex.workspace = true

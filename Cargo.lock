@@ -680,6 +680,7 @@ dependencies = [
  "corus-aanf",
  "corus-crypto",
  "corus-mns",
+ "corus-nas",
  "corus-nrf",
  "corus-sbi",
  "corus-sbi-models",

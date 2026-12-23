@@ -63,6 +63,41 @@ pub fn kseaf(kausf: &[u8; 32], serving_network_name: &str) -> [u8; 32] {
     kdf(kausf, 0x6c, &[serving_network_name.as_bytes()])
 }
 
+/// The 128 least significant bits of a KDF output.
+fn lsb128(out: [u8; 32]) -> [u8; 16] {
+    out[16..].try_into().expect("16 octets")
+}
+
+/// SoR-MAC-I_AUSF (TS 33.501 Annex A.17): FC 0x77, the SoR header, the
+/// CounterSoR and, if the request had any, the octets of the SoR
+/// transparent container beyond octet 22 (the list or secured packet).
+pub fn sor_mac_iausf(kausf: &[u8; 32], sor_header: u8, counter_sor: u16, list: Option<&[u8]>) -> [u8; 16] {
+    let (header, counter) = ([sor_header], counter_sor.to_be_bytes());
+    let out = match list {
+        Some(list) => kdf(kausf, 0x77, &[&header, &counter, list]),
+        None => kdf(kausf, 0x77, &[&header, &counter]),
+    };
+    lsb128(out)
+}
+
+/// SoR-MAC-I_UE and SoR-XMAC-I_UE (TS 33.501 Annex A.18): FC 0x78, the
+/// SoR Acknowledgement (0x01) and the CounterSoR.
+pub fn sor_mac_iue(kausf: &[u8; 32], counter_sor: u16) -> [u8; 16] {
+    lsb128(kdf(kausf, 0x78, &[&[0x01], &counter_sor.to_be_bytes()]))
+}
+
+/// UPU-MAC-I_AUSF (TS 33.501 Annex A.19): FC 0x7B, the UE parameters
+/// update list (TS 24.501 §9.11.3.53A from octet 23) and the CounterUPU.
+pub fn upu_mac_iausf(kausf: &[u8; 32], update_data: &[u8], counter_upu: u16) -> [u8; 16] {
+    lsb128(kdf(kausf, 0x7b, &[update_data, &counter_upu.to_be_bytes()]))
+}
+
+/// UPU-MAC-I_UE and UPU-XMAC-I_UE (TS 33.501 Annex A.20): FC 0x7C, the UPU
+/// Acknowledgement (0x01) and the CounterUPU.
+pub fn upu_mac_iue(kausf: &[u8; 32], counter_upu: u16) -> [u8; 16] {
+    lsb128(kdf(kausf, 0x7c, &[&[0x01], &counter_upu.to_be_bytes()]))
+}
+
 /// The ABBA parameter for the initial set of 5GS security features
 /// (TS 33.501 Annex A.7.1).
 pub const ABBA_INITIAL: [u8; 2] = [0x00, 0x00];
@@ -115,6 +150,36 @@ fn ck_ik(ck: &[u8; 16], ik: &[u8; 16]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HMAC-SHA-256 over S as spelled out, for the Annex A.17–A.20 inputs.
+    fn hmac(key: &[u8], s: &[u8]) -> [u8; 32] {
+        let mut mac = HmacSha256::new_from_slice(key).unwrap();
+        mac.update(s);
+        mac.finalize().into_bytes().into()
+    }
+
+    #[test]
+    fn sor_and_upu_macs() {
+        let k = [0x5a; 32];
+        let list = [0x00, 0xf1, 0x10, 0x08, 0x00];
+        // FC ‖ P0 ‖ L0 ‖ P1 ‖ L1 ‖ P2 ‖ L2.
+        let s = [
+            &[0x77, 0x0e, 0x00, 0x01, 0x00, 0x01, 0x00, 0x02][..],
+            &list,
+            &[0x00, 0x05],
+        ]
+        .concat();
+        assert_eq!(sor_mac_iausf(&k, 0x0e, 1, Some(&list)), hmac(&k, &s)[16..]);
+        let s = [0x77, 0x02, 0x00, 0x01, 0x00, 0x02, 0x00, 0x02];
+        assert_eq!(sor_mac_iausf(&k, 0x02, 2, None), hmac(&k, &s)[16..]);
+        let s = [0x78, 0x01, 0x00, 0x01, 0x00, 0x07, 0x00, 0x02];
+        assert_eq!(sor_mac_iue(&k, 7), hmac(&k, &s)[16..]);
+        let data = [0x04, 0x00, 0x02, 0xf0, 0xff];
+        let s = [&[0x7b][..], &data, &[0x00, 0x05, 0x00, 0x03, 0x00, 0x02]].concat();
+        assert_eq!(upu_mac_iausf(&k, &data, 3), hmac(&k, &s)[16..]);
+        let s = [0x7c, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x02];
+        assert_eq!(upu_mac_iue(&k, 0x0100), hmac(&k, &s)[16..]);
+    }
 
     fn h<const N: usize>(s: &str) -> [u8; N] {
         hex::decode(s).unwrap().try_into().unwrap()

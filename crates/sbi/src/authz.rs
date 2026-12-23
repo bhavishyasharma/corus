@@ -77,6 +77,8 @@ const CONSUMERS: &[(&str, &[&str])] = &[
     // the operator's network; the MMTel AS is such an AF, with an NF type
     // of its own.
     ("naanf-akma", &["AUSF", "NEF", "AF", "IMS_AS"]),
+    ("nausf-sorprotection", &["UDM"]),
+    ("nausf-upuprotection", &["UDM"]),
     // Table 5.2.12.1-1 (the UDR's Data Management).
     ("nudr-dr", &["UDM", "PCF", "NEF"]),
     // Table 5.2.13.1-1 (the BSF's).
