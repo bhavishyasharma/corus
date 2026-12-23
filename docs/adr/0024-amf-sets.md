@@ -1,6 +1,6 @@
 # ADR 0024: AMF Sets
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-23
 
 ## Context
