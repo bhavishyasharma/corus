@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -30,9 +30,6 @@ use crate::Ausf;
 
 /// API name and version in request paths.
 pub const BASE_PATH: &str = "/nausf-auth/v1";
-
-/// How long an authentication context waits for its confirmation.
-const CONTEXT_LIFETIME: Duration = Duration::from_secs(300);
 
 /// An authentication in progress or confirmed.
 #[derive(Debug)]
@@ -209,7 +206,10 @@ async fn authenticate(
     let auth_type = method.auth_type();
     {
         let mut contexts = ausf.contexts.0.lock().await;
-        contexts.retain(|_, ctx| ctx.created.elapsed() < CONTEXT_LIFETIME);
+        // Kept past their lifetime for a while, so that a late answer is
+        // a failure rather than unknown.
+        let keep = 2 * ausf.config.context_lifetime();
+        contexts.retain(|_, ctx| ctx.created.elapsed() < keep);
         contexts.insert(
             id,
             AuthContext {
@@ -243,12 +243,13 @@ async fn confirm(
     let mut contexts = ausf.contexts.0.lock().await;
     let ctx = contexts
         .get_mut(&id)
-        .filter(|ctx| ctx.created.elapsed() < CONTEXT_LIFETIME && ctx.confirmed.is_none())
+        .filter(|ctx| ctx.confirmed.is_none())
         .ok_or_else(|| not_found(id))?;
     let Method::FiveGAka { xres_star, kausf } = &ctx.method else {
         return Err(not_found(id));
     };
-    let success = res_star.is_some_and(|r| bool::from(r.ct_eq(xres_star)));
+    let expired = ctx.created.elapsed() >= ausf.config.context_lifetime();
+    let success = !expired && res_star.is_some_and(|r| bool::from(r.ct_eq(xres_star)));
     let (supi, serving_network_name, kausf) = (ctx.supi.clone(), ctx.serving_network_name.clone(), *kausf);
     let akma = ctx.akma.clone();
     ctx.confirmed = Some((success, None));
@@ -273,7 +274,12 @@ async fn confirm(
             "kseaf": hex::encode(kdf::kseaf(&kausf, &serving_network_name)),
         })
     } else {
-        tracing::warn!(%supi, auth_ctx_id = %id, "5G-AKA failed: RES* does not match");
+        let why = if expired {
+            "the authentication expired"
+        } else {
+            "RES* does not match"
+        };
+        tracing::warn!(%supi, auth_ctx_id = %id, "5G-AKA failed: {why}");
         json!({ "authResult": "AUTHENTICATION_FAILURE" })
     };
     serde_json::from_value(response)
@@ -301,8 +307,9 @@ async fn eap_session(
     let mut contexts = ausf.contexts.0.lock().await;
     let ctx = contexts
         .get_mut(&id)
-        .filter(|ctx| ctx.created.elapsed() < CONTEXT_LIFETIME && ctx.confirmed.is_none())
+        .filter(|ctx| ctx.confirmed.is_none())
         .ok_or_else(|| not_found(id))?;
+    let expired = ctx.created.elapsed() >= ausf.config.context_lifetime();
     let Method::EapAkaPrime(state) = &mut ctx.method else {
         return Err(not_found(id));
     };
@@ -312,6 +319,7 @@ async fn eap_session(
 
     // Out of sync: a new vector from the UDM, and a new challenge.
     if subtype == Some(eap::subtype::SYNCHRONIZATION_FAILURE)
+        && !expired
         && !state.resynchronised
         && let Some(auts) = answer.as_ref().and_then(eap::auts)
     {
@@ -342,11 +350,12 @@ async fn eap_session(
         }));
     }
 
-    let success = answer.as_ref().is_some_and(|p| {
-        subtype == Some(eap::subtype::CHALLENGE)
-            && eap::mac_verifies(&state.keys.k_aut, p)
-            && eap::res(p).is_some_and(|res| bool::from(res.ct_eq(state.xres.as_slice())))
-    });
+    let success = !expired
+        && answer.as_ref().is_some_and(|p| {
+            subtype == Some(eap::subtype::CHALLENGE)
+                && eap::mac_verifies(&state.keys.k_aut, p)
+                && eap::res(p).is_some_and(|res| bool::from(res.ct_eq(state.xres.as_slice())))
+        });
     let (identifier, kausf) = (state.identifier, state.keys.kausf());
     let akma = ctx.akma.clone();
     ctx.confirmed = Some((success, None));
@@ -371,7 +380,7 @@ async fn eap_session(
             "kSeaf": hex::encode(kdf::kseaf(&kausf, &serving_network_name)),
         }))
     } else {
-        tracing::warn!(%supi, auth_ctx_id = %id, ?subtype, "EAP-AKA' failed");
+        tracing::warn!(%supi, auth_ctx_id = %id, ?subtype, expired, "EAP-AKA' failed");
         eap_answer(json!({
             "eapPayload": b64(&Packet::failure(identifier).encode()),
             "authResult": "AUTHENTICATION_FAILURE",
@@ -514,12 +523,18 @@ impl Ausf {
     }
 }
 
+/// The UDM's refusals (4xx, such as 404 USER_NOT_FOUND) go to the SEAF as
+/// they are; its failures, and no answer, are 504 UPSTREAM_SERVER_ERROR
+/// (as TS 29.524 lists the AUSF's causes).
 fn udm_error(e: ClientError) -> SbiError {
     match e {
-        ClientError::Problem(problem) => problem,
+        ClientError::Problem(problem) if !problem.status.is_server_error() => problem,
         other => {
             tracing::error!(error = %other, "UDM request failed");
-            SbiError::new(Cause::SystemFailure, "the UDM request failed")
+            SbiError::new(
+                Cause::Other(StatusCode::GATEWAY_TIMEOUT, "UPSTREAM_SERVER_ERROR".into()),
+                "the UDM request failed",
+            )
         }
     }
 }
@@ -535,12 +550,19 @@ fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
 }
 
 fn parse_id(id: &str) -> Result<Uuid, SbiError> {
-    id.parse()
-        .map_err(|_| SbiError::without_cause(StatusCode::NOT_FOUND, format!("no authentication {id}")))
+    id.parse().map_err(|_| {
+        SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
+            format!("no authentication {id}"),
+        )
+    })
 }
 
 fn not_found(id: Uuid) -> SbiError {
-    SbiError::without_cause(StatusCode::NOT_FOUND, format!("no pending authentication {id}"))
+    SbiError::new(
+        Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
+        format!("no pending authentication {id}"),
+    )
 }
 
 fn hex_array<const N: usize>(s: &str) -> Option<[u8; N]> {

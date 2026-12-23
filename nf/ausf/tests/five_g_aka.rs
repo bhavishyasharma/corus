@@ -59,6 +59,11 @@ fn stopper(stops: &mut Vec<oneshot::Sender<()>>) -> impl Future<Output = ()> + S
 
 impl Core {
     async fn start() -> Self {
+        Self::start_with(|_| ()).await
+    }
+
+    /// With changes to the AUSF's configuration.
+    async fn start_with(configure: impl FnOnce(&mut corus_ausf::Config)) -> Self {
         crate::setup();
         let mut stops = Vec::new();
         let client = SbiClient::new().unwrap();
@@ -100,7 +105,7 @@ impl Core {
         };
         tokio::spawn(corus_aanf::serve(aanf_listener, aanf_config, stopper(&mut stops)));
 
-        let ausf_config = corus_ausf::Config {
+        let mut ausf_config = corus_ausf::Config {
             nrf: Some(nrf),
             plmn_list: vec![corus_ausf::config::Plmn {
                 mcc: "001".into(),
@@ -108,6 +113,7 @@ impl Core {
             }],
             ..Default::default()
         };
+        configure(&mut ausf_config);
         let (ausf_listener, ausf_root) = listener().await;
         tokio::spawn(corus_ausf::serve(ausf_listener, ausf_config, stopper(&mut stops)));
 
@@ -451,4 +457,38 @@ async fn deregister_drops_the_security_context() {
     // Its authentication went with it.
     let err = problem(core.client.delete::<Value>(href).await.unwrap_err());
     assert_eq!(err.status, StatusCode::NOT_FOUND);
+}
+
+/// No answer from the UDM is 504 UPSTREAM_SERVER_ERROR for the SEAF.
+#[tokio::test]
+async fn udm_failure_is_an_upstream_error() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("{}://{}", corus_sbi::tls::scheme(), closed.local_addr().unwrap());
+    drop(closed);
+    let core = Core::start_with(|c| c.udm.api_root = Some(root)).await;
+    let err = problem(core.authenticate(SUCI).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(err.cause(), Some("UPSTREAM_SERVER_ERROR"));
+}
+
+/// An answer after the authentication's lifetime is a failure, recorded at
+/// the UDM (TS 33.501 §6.1.3.2 step 11), even with the right RES*.
+#[tokio::test]
+async fn a_late_confirmation_fails() {
+    let core = Core::start_with(|c| c.auth_context_lifetime = Some(1)).await;
+    core.provision().await;
+    let ctx = core.authenticate(SUCI).await.unwrap().body.unwrap();
+    let data = &ctx["5gAuthData"];
+    let (res_star, _) = ue(data["rand"].as_str().unwrap(), data["autn"].as_str().unwrap());
+    let href = ctx["_links"]["5g-aka"]["href"].as_str().unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let confirmed = core.confirm(href, &res_star).await.unwrap();
+    assert_eq!(confirmed["authResult"], "AUTHENTICATION_FAILURE");
+    assert!(confirmed.get("kseaf").is_none());
+    assert_eq!(core.auth_status().await.unwrap()["success"], false);
+
+    let err = problem(core.confirm(href, &res_star).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    assert_eq!(err.cause(), Some("CONTEXT_NOT_FOUND"));
 }

@@ -22,6 +22,8 @@ pub struct VsData {
     pub scp: Option<String>,
     pub udm: UdmConfig,
     pub aanf: AanfConfig,
+    /// Seconds an authentication waits for the UE's answer.
+    pub auth_context_lifetime: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -63,6 +65,7 @@ impl Function for Ausf {
             udm: vs.udm,
             aanf: vs.aanf,
             home_network: host::plmn(ctx.function).map(|(mcc, mnc)| HomeNetwork { mcc, mnc }),
+            auth_context_lifetime: vs.auth_context_lifetime,
         })
     }
 

@@ -19,6 +19,9 @@ pub struct Config {
     pub aanf: AanfConfig,
     /// The home network, named in A-KIDs; if unset, the serving network's.
     pub home_network: Option<HomeNetwork>,
+    /// Seconds an authentication waits for the UE's answer (default 300):
+    /// an answer after that counts as a failure (TS 33.501 §6.1.3.2 step 11).
+    pub auth_context_lifetime: Option<u64>,
 }
 
 /// A PLMN ID (TS 23.003 §2.2).
@@ -68,6 +71,11 @@ pub struct HomeNetwork {
 }
 
 impl Config {
+    /// How long an authentication waits for the UE's answer.
+    pub fn context_lifetime(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.auth_context_lifetime.unwrap_or(300))
+    }
+
     pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
     }

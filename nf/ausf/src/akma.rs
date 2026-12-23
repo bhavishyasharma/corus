@@ -16,7 +16,7 @@ impl Ausf {
     pub(crate) async fn register_akma(&self, supi: &str, kausf: &[u8; 32], rid: &str, serving_network_name: &str) {
         // P1 is the IMSI digits, or the NAI (TS 33.501 Annex A.7.0).
         let identity = supi.strip_prefix("imsi-").unwrap_or(supi);
-        let Some((mcc, mnc)) = self.home_network(serving_network_name) else {
+        let Some((mcc, mnc)) = home_network(&self.config, serving_network_name) else {
             tracing::warn!(%supi, "no home network to name in the A-KID; AKMA keys not registered");
             return;
         };
@@ -43,18 +43,6 @@ impl Ausf {
         }
     }
 
-    /// The home network: configured, or else the serving network's (the
-    /// UE is at home).
-    fn home_network(&self, serving_network_name: &str) -> Option<(String, String)> {
-        if let Some(home) = &self.config.home_network {
-            return Some((home.mcc.clone(), home.mnc.clone()));
-        }
-        let rest = serving_network_name.strip_prefix("5G:mnc")?;
-        let (mnc, rest) = rest.split_once(".mcc")?;
-        let (mcc, _) = rest.split_once('.')?;
-        Some((mcc.to_string(), mnc.to_string()))
-    }
-
     /// The AAnF: configured, or else discovered through the NRF
     /// (TS 33.535 §6.7).
     async fn aanf_api_root(&self) -> Result<String, SbiError> {
@@ -75,23 +63,29 @@ impl Ausf {
     }
 }
 
+/// The home network: configured, or else the serving network's (the
+/// UE is at home).
+fn home_network(config: &crate::Config, serving_network_name: &str) -> Option<(String, String)> {
+    if let Some(home) = &config.home_network {
+        return Some((home.mcc.clone(), home.mnc.clone()));
+    }
+    let rest = serving_network_name.strip_prefix("5G:mnc")?;
+    let (mnc, rest) = rest.split_once(".mcc")?;
+    let (mcc, _) = rest.split_once('.')?;
+    Some((mcc.to_string(), mnc.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn home_network_from_the_serving_network() {
-        let ausf = Ausf {
-            config: Default::default(),
-            nf_instance_id: uuid::Uuid::nil(),
-            client: corus_sbi::client::SbiClient::new().unwrap(),
-            nrf: None,
-            contexts: Default::default(),
-        };
+        let config = crate::Config::default();
         assert_eq!(
-            ausf.home_network("5G:mnc001.mcc001.3gppnetwork.org"),
+            home_network(&config, "5G:mnc001.mcc001.3gppnetwork.org"),
             Some(("001".into(), "001".into()))
         );
-        assert_eq!(ausf.home_network("nonsense"), None);
+        assert_eq!(home_network(&config, "nonsense"), None);
     }
 }

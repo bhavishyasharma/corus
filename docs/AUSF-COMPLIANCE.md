@@ -44,15 +44,18 @@ configured or the first `nudm-ueau` the NRF gives.
   AUSF drops the SUPI's K_AUSF and its authentication contexts; 204, or
   404 `CONTEXT_NOT_FOUND` with nothing to drop. Today the path is
   unrouted (404 without a cause). AMF side: AMF U5 (done with it).
-- [ ] **A4** Error causes (TS 29.509 §6.1.7, TS 29.500 Table 5.2.7.2-1):
-  a UDM that cannot be reached or answers with a server error gives 504
-  `UPSTREAM_SERVER_ERROR` (today 500 `SYSTEM_FAILURE`); an unknown or
-  expired `authCtxId` gives 404 with a cause (today none); a method the
-  AUSF does not support (EAP-TLS, `NONE`) gives a ProblemDetails with a
-  cause, not a bare 501. Check each cause against TS 29.509 Table
-  6.1.7.3-1 when doing it. An expired 5G-AKA confirmation is reported to
-  the UDM as a failure (TS 33.501 §6.1.3.2 step 11 lets the AUSF count it
-  as one).
+- [x] **A4** Error causes (TS 29.509 §6.1.7, TS 29.500 Table 5.2.7.2-1,
+  TS 29.524 for the AUSF's causes towards the AMF): a UDM that cannot be
+  reached or answers with a server error gives 504 `UPSTREAM_SERVER_ERROR`
+  (it was 500 `SYSTEM_FAILURE`); its refusals (4xx) still go to the SEAF
+  as they are. An answer after the authentication's lifetime (new
+  `auth-context-lifetime`, default 300 s) is a failure, recorded at the
+  UDM (TS 33.501 §6.1.3.2 step 11 lets the AUSF count it as one; it was
+  404). Done, but not checked against TS 29.509 Table 6.1.7.3-1, which
+  we could not get: 404 `CONTEXT_NOT_FOUND` for an unknown or answered
+  `authCtxId` and for Deregister with nothing kept (was 404 without a
+  cause). Still open: a method the AUSF does not support (EAP-TLS,
+  `NONE`) is a bare 501; take its cause from that table.
 
 ## P2: NF selection and state
 
