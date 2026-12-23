@@ -8,6 +8,7 @@
 pub mod akma;
 pub mod config;
 pub mod managed;
+pub mod serving_network;
 pub mod ueauth;
 
 use std::future::Future;
@@ -92,6 +93,9 @@ where
         Registration::start(nrf, profile)
     });
 
+    if config.plmn_list.is_empty() {
+        tracing::warn!("no PLMNs configured: any serving network name is taken (TS 33.501 §6.1.2)");
+    }
     let ausf = Arc::new(Ausf {
         config,
         nf_instance_id,

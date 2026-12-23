@@ -20,15 +20,17 @@ configured or the first `nudm-ueau` the NRF gives.
 
 ## P1: Primary authentication (TS 33.501 §6.1)
 
-- [ ] **A1** Serving network authorization (TS 33.501 §6.1.2, TS 29.509
+- [x] **A1** Serving network authorization (TS 33.501 §6.1.2, TS 29.509
   `SERVING_NETWORK_NOT_AUTHORIZED`): the AUSF checks that the SEAF may use
   the serving network name it sent. Today any name is taken. The name's
   PLMN must be one the AUSF serves (`plmnInfoList`), since there is no
   SEPP for visited networks yet; and when the request carries
-  `3gpp-Sbi-Originating-Network-Id` (TS 29.500 §5.2.3.2.x), its PLMN must
+  `3gpp-Sbi-Originating-Network-Id` (TS 29.500), its PLMN must
   match the name's. Otherwise: 403 `SERVING_NETWORK_NOT_AUTHORIZED`, and
   the UDM is not asked for a vector. Roaming partners come with the SEPP
   (NF roadmap #17).
+  Done: the PLMNs are `plmnInfoList` (`plmn-list` in TOML); with none
+  configured any name is taken, with a warning at start.
 - [ ] **A2** Keep K_AUSF (TS 33.501 §6.14, §6.15; TS 33.535 §6.1): after a
   successful authentication (5G-AKA or EAP-AKA') the AUSF keeps the
   SUPI's latest K_AUSF, replacing the one before, with the SoR and UPU

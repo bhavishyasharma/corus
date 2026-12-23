@@ -136,8 +136,10 @@ pub fn router(ausf: Arc<Ausf>) -> Router {
         .with_state(ausf)
 }
 
-/// `POST /ue-authentications`: get a 5G HE AV from the UDM and return the
-/// 5G SE AV (RAND, AUTN, HXRES*) to the SEAF (TS 33.501 §6.1.3.2 steps 5–6).
+/// `POST /ue-authentications`: check the SEAF may use the serving network
+/// name (TS 33.501 §6.1.2), get a vector from the UDM and return the 5G SE
+/// AV (RAND, AUTN, HXRES*) or the EAP-AKA' challenge to the SEAF (TS 33.501
+/// §6.1.3.2 steps 5–6, §6.1.3.1 step 4).
 async fn authenticate(
     State(ausf): State<Arc<Ausf>>,
     headers: HeaderMap,
@@ -146,6 +148,10 @@ async fn authenticate(
 ) -> Result<Response, SbiError> {
     let serving_network_name = info.serving_network_name.to_string();
     let supi_or_suci = info.supi_or_suci.to_string();
+    if let Err(e) = crate::serving_network::authorize(&ausf.config.plmn_list, &headers, &serving_network_name) {
+        tracing::warn!(%supi_or_suci, serving_network_name, "serving network not authorized");
+        return Err(e);
+    }
     let result = ausf
         .generate_auth_data(
             &supi_or_suci,

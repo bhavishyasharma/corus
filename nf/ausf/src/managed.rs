@@ -1,6 +1,7 @@
 //! The AUSF run from its managed objects (ADR 0006): an `AusfFunction`
 //! (TS 28.541) under its `ManagedElement`.
 //!
+//! - PLMNs: `plmnInfoList`, the serving networks it authenticates for.
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The NRF: found from `plmnInfoList` (TS 23.003 §28.3.2.3).
 //! - The home network, named in A-KIDs: the first PLMN of `plmnInfoList`.
@@ -8,10 +9,10 @@
 //!   addresses.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
-use corus_mns::{MnsError, vsdata};
+use corus_mns::{MnsError, attributes, vsdata};
 use serde::Deserialize;
 
-use crate::config::{AanfConfig, Config, HomeNetwork, SbiConfig, UdmConfig};
+use crate::config::{AanfConfig, Config, HomeNetwork, Plmn, SbiConfig, UdmConfig};
 
 /// `vsData` of the `corus-ausf` container.
 #[derive(Debug, Default, Deserialize)]
@@ -26,6 +27,25 @@ pub struct VsData {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Ausf;
 
+/// The PLMN IDs of a `plmnInfoList`, each once.
+fn plmns(list: Option<&serde_json::Value>) -> Result<Vec<Plmn>, MnsError> {
+    let mut out: Vec<Plmn> = Vec::new();
+    for info in list.and_then(serde_json::Value::as_array).into_iter().flatten() {
+        let id = &info["plmnId"];
+        let (Some(mcc), Some(mnc)) = (id["mcc"].as_str(), id["mnc"].as_str()) else {
+            return Err(MnsError::validation("plmnInfoList: a plmnId without mcc and mnc"));
+        };
+        let plmn = Plmn {
+            mcc: mcc.to_string(),
+            mnc: mnc.to_string(),
+        };
+        if !out.contains(&plmn) {
+            out.push(plmn);
+        }
+    }
+    Ok(out)
+}
+
 impl Function for Ausf {
     type Config = Config;
     const CLASS: &'static str = "AusfFunction";
@@ -35,6 +55,7 @@ impl Function for Ausf {
         let vs: VsData = vsdata::read(ctx.function, Self::NF)?;
         let sap = host::sbi_sap(ctx.function)?;
         Ok(Config {
+            plmn_list: plmns(attributes(ctx.function).get("plmnInfoList"))?,
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
@@ -60,7 +81,13 @@ mod tests {
         let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/ausf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         let config = corus_mns::host::derive_seed(Ausf, &me, &deployment).unwrap();
-        println!("{config:?}");
+        assert_eq!(
+            config.plmn_list,
+            [Plmn {
+                mcc: "001".into(),
+                mnc: "01".into()
+            }]
+        );
     }
 
     /// The benchmark's seed (bench/corus/nrm/ausf.json) runs this NF.

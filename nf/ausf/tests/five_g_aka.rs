@@ -102,6 +102,10 @@ impl Core {
 
         let ausf_config = corus_ausf::Config {
             nrf: Some(nrf),
+            plmn_list: vec![corus_ausf::config::Plmn {
+                mcc: "001".into(),
+                mnc: "01".into(),
+            }],
             ..Default::default()
         };
         let (ausf_listener, ausf_root) = listener().await;
@@ -374,4 +378,43 @@ async fn no_akma_without_the_subscription() {
             .unwrap_err(),
     );
     assert_eq!(err.status, StatusCode::FORBIDDEN);
+}
+
+/// A serving network name of a PLMN the AUSF does not serve is refused
+/// before the UDM is asked (TS 33.501 §6.1.2).
+#[tokio::test]
+async fn unauthorized_serving_network_is_refused() {
+    let core = Core::start().await;
+    core.provision().await;
+    let info = json!({ "supiOrSuci": SUCI, "servingNetworkName": "5G:mnc002.mcc001.3gppnetwork.org" });
+    let err = problem(
+        core.client
+            .post::<_, Value>(&format!("{}/ue-authentications", core.ausf), &info)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    assert_eq!(err.cause(), Some("SERVING_NETWORK_NOT_AUTHORIZED"));
+
+    // Nor may a SEAF of another PLMN use the home network's name.
+    let body = json!({ "supiOrSuci": SUCI, "servingNetworkName": SN }).to_string();
+    let (status, _, answer) = core
+        .client
+        .send_bytes(
+            http::Method::POST,
+            &format!("{}/ue-authentications", core.ausf),
+            Some(("application/json", body.into_bytes())),
+            &[(
+                http::HeaderName::from_static("3gpp-sbi-originating-network-id"),
+                "002-01".into(),
+            )],
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(answer["cause"], "SERVING_NETWORK_NOT_AUTHORIZED");
+
+    // The home network's own name still works.
+    assert_eq!(core.authenticate(SUCI).await.unwrap().status, StatusCode::CREATED);
 }

@@ -9,12 +9,24 @@ use serde::Deserialize;
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub sbi: SbiConfig,
+    /// The PLMNs the AUSF serves: a SEAF may authenticate only with a
+    /// serving network name of one of them (TS 33.501 §6.1.2). Empty: any
+    /// name is taken, with a warning at start.
+    pub plmn_list: Vec<Plmn>,
     /// The NRF to register with and discover the UDM through.
     pub nrf: Option<NrfConfig>,
     pub udm: UdmConfig,
     pub aanf: AanfConfig,
     /// The home network, named in A-KIDs; if unset, the serving network's.
     pub home_network: Option<HomeNetwork>,
+}
+
+/// A PLMN ID (TS 23.003 §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plmn {
+    pub mcc: String,
+    pub mnc: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
