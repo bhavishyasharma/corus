@@ -224,6 +224,13 @@ Items that need the UPF too name the item in
 - [x] **U4** `smfInfo` (S-NSSAIs and DNNs, 3GPP access) in the SMF's NF
   profile (TS 29.510); the NRF matches discovery by DNN against it. The
   AMF does not yet discover SMFs by slice and DNN: an AMF item.
+- [ ] **U5** The UDM's deregistration notification (TS 29.503
+  §5.3.2.3.2, for UDM D7 in [UDM-COMPLIANCE.md](UDM-COMPLIANCE.md)): a
+  `deregCallbackUri` in the SMF registration, and on
+  `SMF_CONTEXT_TRANSFERRED` or `DUPLICATE_PDU_SESSION` the session
+  released without an SM context status notification to the AMF; on
+  `PDU_SESSION_REACTIVATION_REQUIRED` a network-requested release with
+  #39 (reactivation requested).
 
 ## P7: Features
 

@@ -192,7 +192,7 @@ log, so the gNB waits for an answer that never comes.
   CONFIGURATION UPDATE COMMAND (Allowed and Configured NSSAI, M2) at once,
   or once it is back from CM-IDLE; with no slice left, the UE is
   deregistered, re-registration required (M3). Not yet: the UE context in
-  SMF data (the UDM cannot monitor it); and those sessions are released by
+  SMF data (the UDM cannot monitor it: UDM D8); and those sessions are released by
   ReleaseSMContext, so the UE learns of it from the next PDU session status
   rather than a PDU SESSION RELEASE COMMAND (the SMF takes no release
   indication in UpdateSMContext).
@@ -368,7 +368,7 @@ log, so the gNB waits for an answer that never comes.
     the Record is another AMF's. A 5G-S-TMSI of another set is no longer
     matched by its 5G-TMSI alone (#9). Gaps: the corus UDM sends no
     deregistration notification to the old AMF on re-registration (TS
-    29.503 §5.3.2.2.2), hence the check at expiry; event exposure
+    29.503 §5.3.2.2.2; UDM D4 with F3d), hence the check at expiry; event exposure
     subscriptions and N1 message subscriptions live in the old AMF's
     memory and are not moved.
   - [x] **F3b** UEContextTransfer and RegistrationStatusUpdate (ADR 0022
@@ -411,6 +411,16 @@ log, so the gNB waits for an answer that never comes.
     does not re-derive K_AMF (horizontal derivation); sessions the target
     did not admit are cancelled and deactivated rather than sent
     HANDOVER_RES_ALLOC_FAIL.
+  - [ ] **F3d** The UDM's deregistration notification after an AMF
+    change (TS 29.503 §5.3.2.3.2, for UDM D4 in
+    [UDM-COMPLIANCE.md](UDM-COMPLIANCE.md)): `UE_REGISTRATION_AREA_CHANGE`
+    or `UE_INITIAL_REGISTRATION` for a UE that another AMF now serves,
+    including one of the same set, releases only what is this AMF's. A UE
+    without a task here is not restored from the UDSF for it when its
+    Record names another AMF (`pointer`), and a task whose UE was taken
+    over in the set or transferred leaves the Record, SDM subscription and
+    policy associations to the new AMF. The expiry check of F3a stays as a
+    fallback.
 - [x] **F4** AMF overload and AMF status (TS 38.413 §8.7.6, §8.7.5, TS
   23.501 §5.19): OVERLOAD START/STOP to the gNBs and AMF STATUS INDICATION
   (unavailable GUAMIs) when the AMF stops; NAS back-off (T3346).

@@ -160,7 +160,8 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Limits:** no external SMS-SC or interworking (SGd, E), no status
   reports or concatenation handling beyond passing the user data through,
   kept messages in memory, no retransmission timers (TC1M), no UECM
-  registration of the SMSF at the UDM. UERANSIM sends no SMS: tested in
+  registration of the SMSF at the UDM (UDM D10 in
+  [UDM-COMPLIANCE.md](UDM-COMPLIANCE.md)). UERANSIM sends no SMS: tested in
   process.
 
 ### 5. 5G-EIR: Equipment Identity Register
@@ -260,7 +261,8 @@ When an NF lands, move it to "Done" with the commit, and update
   Not yet: Nnef_EventExposure (TS 29.591), PFD management and traffic
   influence, IPv6 UE addresses (once the SMF has IPv6 sessions) and MAC
   addresses, alternative QoS and QoS monitoring, other monitoring types
-  (roaming status, …), groups of UEs, acting on the UDM's deregistration
+  (roaming status, …), groups of UEs (the UDM's side: UDM D15–D17 in
+  [UDM-COMPLIANCE.md](UDM-COMPLIANCE.md)), acting on the UDM's deregistration
   notifications in the AMF; and in CAPIF, TLS and certificates (so the
   TLS-PSK and PKI methods), events, logging, auditing, and keeping its
   state across restarts.

@@ -1,0 +1,186 @@
+# UDM compliance work
+
+What the UDM (`nf/udm`) lacks or gets wrong against TS 29.503 (Nudm),
+TS 23.502, TS 33.501 (authentication, SUCI) and TS 29.505 (the UDR data it
+reads), from an audit on 2026-12-23 of `main` (3acf820), against the
+Release 19 OpenAPI in `specs/5g-apis/TS29503_*.yaml` and TS 29.503
+V18.7.0 and TS 33.501 V18.6.0 for the procedures. Items are in the order
+we intend to do them. Tick an item when it lands, with the commit.
+
+Items that need another NF too name its item in that NF's compliance
+document: [AMF-COMPLIANCE.md](AMF-COMPLIANCE.md),
+[SMF-COMPLIANCE.md](SMF-COMPLIANCE.md), and `AUSF-COMPLIANCE.md` (on the
+`ausf-compliance` branch until it lands), as "AMF F3d", "SMF U5",
+"AUSF A3". NFs without one point at [NF-ROADMAP.md](NF-ROADMAP.md).
+
+## What the UDM does today
+
+- **Nudm_UEAU:** 5G HE AVs and EAP-AKA' AVs (MILENAGE) with SQN claims
+  in the UDR by conditional JSON Patch, resynchronisation from AUTS, the
+  AKMA indication, IMS AKA vectors for the HSS (GetHssAv), and
+  authentication results kept as the UDR's `authentication-status`. SUCIs
+  with the null scheme only.
+- **Nudm_SDM:** `am-data`, `smf-select-data`, `sm-data` (filtered by
+  slice and DNN), `sms-data`, `sms-mng-data`, read per serving PLMN;
+  Subscribe and Unsubscribe, held as UDR `subs-to-notify` subscriptions
+  and passed on as `ModificationNotification`s.
+- **Nudm_UECM:** the AMF's 3GPP access registration (PUT, PATCH with
+  `purgeFlag` and the GUAMI check, GET); SMF registrations per PDU
+  session (PUT, GET, DELETE, GET all); P-CSCF restoration.
+- **Nudm_EE:** create and delete subscriptions to four AMF events, taken
+  to the serving AMF and moved with the UE when it registers elsewhere.
+
+Not on `main` but done on the `ausf-compliance` branch (they land with
+it, and are not repeated below): steering of roaming and UE parameters
+update in `am-data` with `sor-ack`, `upu-ack` and `update-sor` (1c833d9,
+AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
+
+## P1: Authentication (TS 33.501 §6.1, Annex C)
+
+- [ ] **D1** AMF separation bit (TS 33.501 §6.1.3.1 step 1, §6.1.3.2
+  step 1, TS 33.102 Annex H): 5G-AKA and EAP-AKA' vectors are generated
+  with bit 0 of the AMF field set to 1, whatever the subscription's
+  `authenticationManagementField` says; a UE rejects an AUTN without it
+  (§6.1.3.2 step 7). Today the provisioned AMF is used as is (default
+  8000, so only a provisioned value with the bit clear fails). IMS AKA
+  vectors keep the bit clear, as now. With it, the UEAU causes of TS
+  29.503 Table 6.3.7.3-1: an authentication method or algorithm the UDM
+  does not have is 501 `UNSUPPORTED_AUTHENTICATION_METHOD` (today 501
+  without a cause).
+- [ ] **D2** SUCI de-concealment with ECIES Profile A (X25519) and
+  Profile B (P-256) (TS 33.501 Annex C.3, C.4; TS 23.003 §2.2B). Real
+  USIMs conceal the SUPI with one of them; the UDM now answers 501
+  `UNSUPPORTED_PROTECTION_SCHEME`. The home network private keys, by
+  Home Network Public Key Identifier and scheme, come from the UDM's
+  vendor data (a file each, so a Kubernetes Secret, not the ConfigMap);
+  the MAC tag is checked before the MSIN is used. Causes (TS 29.503
+  Table 6.3.7.3-1): 403 `INVALID_HN_PUBLIC_KEY_IDENTIFIER` for a key the
+  UDM does not have, 403 `INVALID_SCHEME_OUTPUT` for an output that does
+  not decrypt or verify, 501 `UNSUPPORTED_PROTECTION_SCHEME` for other
+  schemes.
+- [ ] **D3** Authentication results per AUSF (TS 33.501 §6.1.4.1,
+  TS 29.503 §5.4.2.3–4): when a success comes from another AUSF instance
+  than the stored one, ask the old AUSF to drop K_AUSF and its counters
+  (Nausf_UEAuthentication_Deregister, AUSF A3); keep the `authEventId`
+  with the status, so that a removal (`authRemovalInd`) for an older event
+  does not delete a newer result (404 `DATA_NOT_FOUND` for an unknown
+  one), and give it in Location.
+
+## P2: Registrations (TS 29.503 §5.3, TS 23.502 §4.2.2)
+
+- [ ] **D4** Deregistration notification to the old AMF (TS 29.503
+  §5.3.2.2.2 step 2a, §5.3.2.3.2; TS 23.502 §4.2.2.2.2 step 14d): when
+  an AMF registers for the UE's 3GPP access and another AMF instance is
+  registered (not purged), POST `DeregistrationData` to its
+  `deregCallbackUri`: `UE_INITIAL_REGISTRATION` with
+  `initialRegistrationInd`, else `UE_REGISTRATION_AREA_CHANGE`. None when
+  the `amfInstanceId` is the same (§5.3.2.3.2), and also within an AMF
+  Set (the spec says so explicitly). Needs **AMF F3d** first: today an
+  old AMF of the same set would restore the UE from the shared UDSF
+  Record and release it, deleting the new AMF's Record, SDM subscription
+  and policy associations. Delivery to another instance of the set when
+  the old one is gone is ADR 0024 S2/S3 (binding indications), done in
+  that work.
+- [ ] **D5** Subscription withdrawal (TS 23.502 §4.2.2.3.3 step 1,
+  TS 29.503 §5.3.2.3.2): when the UE's subscription is removed from the
+  store (its `am-data` or the whole subscriber, by the provisioning
+  system), `SUBSCRIPTION_WITHDRAWN` to the registered AMF (AMF M3
+  handles it) and the UE's registrations removed. The UDM keeps no state:
+  a UDR subscription per AMF registration (`subs-to-notify` on
+  `am-data`, its callback the UDM's), dropped at purge or
+  re-registration.
+- [ ] **D6** AMF registration checks (TS 29.503 §5.3.2.2.2 step 2c,
+  Table 6.2.7.3-1): 403 `UNKNOWN_5GS_SUBSCRIPTION` without `am-data`;
+  `ROAMING_NOT_ALLOWED` for a serving PLMN the subscription does not
+  allow; `RAT_NOT_ALLOWED` for a `ratType` in `ratRestrictions`;
+  `ACCESS_NOT_ALLOWED` for a 5GC `coreNetworkTypeRestrictions`; and,
+  as operator policy (TS 33.501 §6.1.4.2), `REAUTHENTICATION_REQUIRED`
+  when the latest authentication status is not a success for that
+  serving network. Today only an unknown user is refused. The AMF maps
+  these already (AMF U1).
+- [ ] **D7** SMF registrations (TS 29.503 §5.3.2.2.4, §5.3.2.3.2,
+  §5.3.2.4.3): a registration for a PDU session ID another SMF holds
+  sends that SMF a deregistration notification (`SMF_CONTEXT_TRANSFERRED`
+  with that `registrationReason`, `DUPLICATE_PDU_SESSION` otherwise);
+  `Update` (PATCH) of an SMF registration. Needs **SMF U5** (the SMF
+  gives a `deregCallbackUri` and releases the session on it, without an
+  SM context status notification).
+- [ ] **D8** UE context in SMF data (TS 29.503 §5.2.2.2.7, `GET
+  /{supi}/ue-context-in-smf-data`, `UeContextInSmfData`): the PDU
+  sessions from the SMF registrations, and monitorable through
+  Subscribe, so that the AMF learns of sessions (AMF U2's gap: "the UDM
+  cannot monitor it").
+- [ ] **D9** Smaller UECM operations: `pei-update` (and EE
+  `CHANGE_OF_SUPI_PEI_ASSOCIATION`, D15), `dereg-amf` (AMF-initiated
+  deregistration, §5.3.2.4.x), `GET /{ueId}/registrations` (all of a
+  UE's registrations, by SUPI or GPSI), and `ueReachableInd` (no
+  reachability report triggered for an unreachable UE, §5.3.2.2.2 step
+  2a). Event subscriptions are moved to a new AMF only when it says it
+  has none (today: always).
+- [ ] **D10** SMSF registration for 3GPP access (TS 29.503 §5.3.2.2.5,
+  `registrations/smsf-3gpp-access` PUT, GET, PATCH, DELETE; UDR
+  `context-data/smsf-3gpp-access`) and `ue-context-in-smsf-data`. Needs
+  the SMSF to register (NF-ROADMAP §4 "no UECM registration of the SMSF
+  at the UDM"); MT SMS routing (`send-routing-info-sm`) follows from it.
+
+## P3: Subscriber data management (TS 29.503 §5.2)
+
+- [ ] **D11** The remaining data sets the AMF may ask for: `GET
+  /{supi}/nssai` (`Nssai`, with `plmn-id`), `GET /{supi}` with
+  `dataset-names` (several data sets at once, TS 23.502 §4.2.2.2.2
+  step 14b), and `ue-context-in-amf-data`.
+- [ ] **D12** SDM subscriptions (§5.2.2.3, §5.2.2.5, `SdmSubscription`):
+  `expires` honoured and answered (the UDM's choice), `Modify` (PATCH)
+  to extend it, `immediateReport` (the current data in the 201's
+  `reportList`), `implicitUnsubscribe`, `uniqueSubscription`; a GPSI as
+  `ueId`; the user checked before the resources.
+- [ ] **D13** Shared data (§5.2.2.2.15, §5.2.2.3.3): `GET /shared-data`
+  and `/shared-data/{id}`, shared data subscriptions, and
+  `sharedDataIds` in `am-data`/`sm-data`. Needs shared data in the store
+  (TS 29.505 `shared-data`).
+- [ ] **D14** `supportedFeatures` negotiation on each service and the
+  conditional GET of TS 29.500 §5.2.x (ETag, `If-None-Match`), and
+  `trace-data` (TS 32.422 signalling-based trace activation).
+
+## P4: Exposure (for the NEF; NF-ROADMAP §11)
+
+- [ ] **D15** Nudm_EE completeness (§5.5): `Modify` (PATCH), `expiry`
+  and `maxNumOfReports`, events the UDM detects itself
+  (`ROAMING_STATUS`, `CHANGE_OF_SUPI_PEI_ASSOCIATION`,
+  `UE_REACHABILITY_FOR_SMS`, `CN_TYPE_CHANGE`), and group (`extGroupId`)
+  and any-UE subscriptions.
+- [ ] **D16** `id-translation-result` (§5.2.2.2.14): GPSI to SUPI and
+  back for the NEF, from the UDR's identity data.
+- [ ] **D17** Nudm_PP (§5.6): `pp-data` (expected UE behaviour,
+  communication patterns), passed to the AMF by an `am-data` change; 5G
+  VN groups (`5g-vn-groups`) later.
+- [ ] **D18** Nudm_MT (§5.7): ProvideUeInfo (T-ADS and the like, from the
+  AMF's Namf_MT, AMF F7a) and ProvideLocationInfo (AMF F7b), for the HSS
+  and IMS terminating domain selection (ADR 0020, ADR 0021).
+
+## P5: Smaller gaps
+
+- [ ] **D19** Keys at rest (TS 33.501 §6.1.2, TS 29.505
+  `AuthenticationSubscription.protectionParameterId`): K and OPc stored
+  encrypted and decrypted by the UDM; today they are in the clear.
+  Needs the store and its provisioning (ADR 0005).
+- [ ] **D20** SUCIs of NAI-format SUPIs (SUPI type 1) and
+  `encTopcKey`; TUAK (TS 35.231) as an algorithm (501 today).
+
+## P6: Blocked or out of scope
+
+- Non-3GPP access (`amf-non-3gpp-access`, `smsf-non-3gpp-access`): no
+  N3IWF.
+- NWDAF registrations: no NWDAF. `registrations/location`, LCS data
+  (`lcs-*`): no GMLC. V2X, ProSe, 5MBS, ranging, A2X, time sync data, UC
+  data: their NFs do not exist.
+- GBA, ProSe and 5G-RG security information (`gba-security-information`,
+  `prose-security-information`, `security-information-rg`): no BSF for
+  GBA, no W-AGF, no ProSe.
+- Nudm_UEID deconceal, Nudm_SSAU, Nudm_NIDDAU, Nudm_RSDS, IP-SM-GW
+  registration: no NF needs them yet.
+- EPS interworking (PGW-C+SMF info, `drFlag`, `eps5GsMobilityWoN26`):
+  waits on AMF F6 and SMF F11.
+- Roaming (serving PLMN checks against roaming partners, SEPP): AUSF A13.
+- CAG and `subscribed-snssais-ack`, `cag-ack`, disaster roaming, SNPN
+  credentials holders.
