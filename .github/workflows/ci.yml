@@ -248,7 +248,20 @@ jobs:
         run: |
           curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=v1.37.2+k3s1 sh -s - --write-kubeconfig-mode 644
           until sudo k3s kubectl get nodes 2>/dev/null | grep -q ' Ready'; do sleep 2; done
+      # The NFs' static binaries for the images, built here with the cached
+      # build folder (a cold build in the image builder takes 40 minutes);
+      # a release builds them in deploy/Containerfile.
+      - name: The NFs' binaries (static, musl)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get install -y -q musl-tools
+          cargo build --release --locked --target x86_64-unknown-linux-musl --bins \
+            $(ls deploy/vnf | sed 's/^/-p corus-/') -p corus-ims-test
       - name: Images and packages
+        env:
+          CORUS_PREBUILT: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release
         run: deploy/test/k8s/build.sh out amd64
       - name: Test
         run: deploy/test/k8s/run.sh local out
