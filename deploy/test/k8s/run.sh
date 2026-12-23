@@ -770,11 +770,17 @@ POD
     # would tunnel its packets unfilled, and the UEs drop them (pings pass:
     # ICMP's checksum is filled in). Fill it in when sent, as a real NIC's
     # would be, as nf/upf/tests/netns.sh does.
-    cid=$(k -n vnf-pcscf get pod -l app.kubernetes.io/component=pcscf \
-      -o jsonpath='{.items[0].status.containerStatuses[0].containerID}' | sed 's#.*://##')
-    pid=$(vm sudo k3s crictl inspect --output go-template --template '{{.info.pid}}' "$cid")
-    vm sudo nsenter -t "$pid" -n ethtool -K gm tx off >/dev/null || fail "turning off the checksum offload of the P-CSCF's gm"
-    echo "the P-CSCF's gm fills in its checksums"
+    # The MRF's media, a veth on the same bridge, likewise for its RTP.
+    tx_checksums() { # <nf> <interface>: its pod fills in the checksums of what it sends there
+      local cid pid
+      cid=$(k -n "vnf-$1" get pod -l "app.kubernetes.io/component=$1" \
+        -o jsonpath='{.items[0].status.containerStatuses[0].containerID}' | sed 's#.*://##')
+      pid=$(vm sudo k3s crictl inspect --output go-template --template '{{.info.pid}}' "$cid")
+      vm sudo nsenter -t "$pid" -n ethtool -K "$2" tx off >/dev/null || fail "turning off the checksum offload of $1's $2"
+      echo "$1's $2 fills in its checksums"
+    }
+    tx_checksums pcscf gm
+    ! has mrf || tx_checksums mrf media
     # The P-CSCF, at its Gm address, as the SMF finds it (TS 29.510 PcscfInfo).
     pcscf_gm() { nrf "/nnrf-disc/v1/nf-instances?target-nf-type=PCSCF&requester-nf-type=AMF" -sf \
       | jq -e --arg gm "$PCSCF_GM" '[.nfInstances[].pcscfInfoList[]?.gmIpv4Addresses[]?] | index($gm)' >/dev/null; }
