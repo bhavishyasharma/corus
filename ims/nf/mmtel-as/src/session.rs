@@ -1,7 +1,8 @@
 //! The services on a session, by the served user's settings
 //! ([`crate::simservs`]):
 //!
-//! - **Originating:** outgoing barring (TS 24.611): 603; then OIR (TS
+//! - **Originating:** outgoing barring (TS 24.611): 603, after the
+//!   barred announcement if there is one ([`barred`]); then OIR (TS
 //!   24.607): `Privacy: id` when the user restricts its identity by
 //!   default and the request asks nothing itself.
 //! - **Originating after a diversion** (`orig-cdiv`): the diverting
@@ -71,7 +72,7 @@ pub async fn serve(mmtel: &MmtelAs, server: ServerHandle, mut request: Request, 
                 };
                 if simservs::barred(ocb, &facts) {
                     tracing::info!(served = served.impu, to = %request.uri, "outgoing communication barred");
-                    server.respond(reply(&request, 603, "Decline"));
+                    barred(mmtel, server, request).await;
                     return;
                 }
             }
@@ -110,7 +111,7 @@ async fn terminating(
         && simservs::barred(icb, &facts)
     {
         tracing::info!(served = served.impu, caller = ?caller, "incoming communication barred");
-        server.respond(reply(&request, 603, "Decline"));
+        barred(mmtel, server, request).await;
         return;
     }
     if !settings.oip {
@@ -185,6 +186,26 @@ async fn terminating(
         }
         _ => returned.server.respond(returned.response),
     }
+}
+
+/// Refuses a barred request. An INVITE goes to the barred announcement,
+/// if the AS has one: straight to the MRF (Mr', TS 23.218), which plays
+/// it as early media and refuses the call, its 603 coming back through
+/// the AS. Anything else, or with no announcement, is refused with 603.
+async fn barred(mmtel: &MmtelAs, server: ServerHandle, mut request: Request) {
+    if request.method == Method::Invite
+        && let Some(announcement) = &mmtel.config.services.barred_announcement
+        && let Ok(uri) = Uri::parse(announcement)
+    {
+        request.uri = uri;
+        request.headers.remove_all("Route");
+        mmtel
+            .proxy
+            .forward(server, request, vec![Target::as_is()], &ForwardOptions::default())
+            .await;
+        return;
+    }
+    server.respond(reply(&request, 603, "Decline"));
 }
 
 /// The answers a call may be diverted on.

@@ -5,7 +5,10 @@
 //! ASs (Mr') send INVITEs to:
 //!
 //! - an announcement, [`announcement`]: answered `sendonly`, played once
-//!   the ACK has come, and hung up with a BYE once played;
+//!   the ACK has come, and hung up with a BYE once played. One the
+//!   catalogue says refuses the call (a barred call's, TS 24.611) is
+//!   early media instead: a 183 with the answer, the announcement, then
+//!   the refusal (603), so the call is never answered;
 //! - a conference, [`conference`]: answered with the offer's direction
 //!   reversed, and mixed until the caller hangs up.
 //!
@@ -54,6 +57,9 @@ struct Call {
     hangup: watch::Sender<bool>,
     /// The SDP answer, for a re-INVITE.
     answer: String,
+    /// Not answered: early media before a refusal, which a CANCEL or a
+    /// BYE ends with 487.
+    early: bool,
 }
 
 #[derive(Debug)]
@@ -142,8 +148,18 @@ impl Mrf {
             }
             // The INVITE was answered at once: a CANCEL changes nothing
             // (RFC 3261 §9.2).
+            // An early-media refusal still plays: a CANCEL ends it (and the
+            // INVITE gets 487).
             Method::Cancel => {
-                let known = self.calls.lock().expect("calls").contains_key(&call_id);
+                let known = match self.calls.lock().expect("calls").get(&call_id) {
+                    Some(call) => {
+                        if call.early {
+                            let _ = call.hangup.send(true);
+                        }
+                        true
+                    }
+                    None => false,
+                };
                 let (status, reason) = if known {
                     (200, "OK")
                 } else {
@@ -171,24 +187,29 @@ impl Mrf {
         };
         let user = uri.user.clone().unwrap_or_default();
         let service = if user.eq_ignore_ascii_case("annc") {
+            // RFC 4240 §3.2's answers.
             let Some(play) = Play::parse(uri) else {
-                server.respond(reply(&request, 400, "Bad Request"));
+                server.respond(reply(&request, 400, "Mandatory play parameter missing"));
                 return;
             };
-            let Some(samples) = self.catalogue.get(&play.name) else {
+            let Some(entry) = self.catalogue.get(&play.name) else {
                 tracing::info!(announcement = play.name, "no such announcement");
-                server.respond(reply(&request, 404, "Not Found"));
+                server.respond(reply(&request, 404, "Announcement content not found"));
                 return;
             };
-            Service::Announcement(play.program(&samples, self.config.conferences.max_play_seconds))
+            Service::Announcement(
+                play.program(&entry.samples, self.config.conferences.max_play_seconds),
+                entry.reject,
+            )
         } else if let Some(room) = user.strip_prefix("conf=").filter(|r| !r.is_empty()) {
             Service::Conference(room.to_string())
         } else {
-            server.respond(reply(&request, 404, "Not Found"));
+            // A service indicator it does not know (RFC 4240 §2).
+            server.respond(reply(&request, 488, "Not Acceptable Here"));
             return;
         };
         let direction: fn(Direction) -> Direction = match service {
-            Service::Announcement(_) => announcing,
+            Service::Announcement(..) => announcing,
             Service::Conference(_) => Direction::reversed,
         };
         let stream = match media::accept(&self.ports, self.config.media.advertised(), &request.body, direction).await {
@@ -200,6 +221,10 @@ impl Mrf {
                 return;
             }
         };
+        if let Service::Announcement(program, Some(status)) = service {
+            self.refuse(server, request, call_id, stream, program, status).await;
+            return;
+        }
         let mut ok = reply(&request, 200, "OK");
         ok.headers.push("Contact", format!("<{}>", self.config.name));
         ok.set_body(Some("application/sdp"), stream.answer.clone().into_bytes());
@@ -218,6 +243,7 @@ impl Mrf {
                 acked: Some(acked_tx),
                 hangup: hangup_tx,
                 answer: stream.answer.clone(),
+                early: false,
             },
         );
         let membership = match &service {
@@ -234,11 +260,11 @@ impl Mrf {
                     }
                 }
             }
-            Service::Announcement(_) => None,
+            Service::Announcement(..) => None,
         };
         server.respond(ok);
         match service {
-            Service::Announcement(program) => {
+            Service::Announcement(program, _) => {
                 tracing::info!(%call_id, samples = program.len(), "announcement");
                 self.announce(call_id, dialog, stream, program, acked, hangup).await;
             }
@@ -293,6 +319,59 @@ impl Mrf {
         }
     }
 
+    /// Plays `program` as early media, in a 183, then refuses the call with
+    /// `status`; with 487 if the caller cancels first.
+    async fn refuse(
+        &self,
+        server: ServerHandle,
+        request: Request,
+        call_id: String,
+        stream: Stream,
+        program: Vec<i16>,
+        status: u16,
+    ) {
+        let mut progress = reply(&request, 183, "Session Progress");
+        progress.headers.push("Contact", format!("<{}>", self.config.name));
+        progress.set_body(Some("application/sdp"), stream.answer.clone().into_bytes());
+        // The refusal's To tag is the 183's: the one early dialog.
+        let to = progress.headers.get("To").map(str::to_owned);
+        let (hangup_tx, mut hangup) = watch::channel(false);
+        self.calls.lock().expect("calls").insert(
+            call_id.clone(),
+            Call {
+                acked: None,
+                hangup: hangup_tx,
+                answer: stream.answer.clone(),
+                early: true,
+            },
+        );
+        server.respond(progress);
+        tracing::info!(%call_id, samples = program.len(), status, "announcement before a refusal");
+        let (mut sender, _receiver) = stream
+            .socket
+            .split(stream.negotiated, stream.remote, stream.remote_rtcp);
+        let mut cancelled = false;
+        if stream.direction == Direction::SendOnly {
+            tokio::select! {
+                r = sender.play(&program) => if let Err(e) = r {
+                    tracing::debug!(error = %e, "announcement not sent");
+                },
+                _ = hung_up(&mut hangup) => cancelled = true,
+            }
+        }
+        let _ = sender.bye().await;
+        self.calls.lock().expect("calls").remove(&call_id);
+        let mut last = if cancelled {
+            reply(&request, 487, "Request Terminated")
+        } else {
+            reply(&request, status, reason(status))
+        };
+        if let Some(to) = to {
+            last.headers.set("To", to);
+        }
+        server.respond(last);
+    }
+
     /// Sends a BYE in `dialog` and waits for its answer.
     async fn bye(&self, dialog: &mut Dialog) {
         let request = dialog.request(Method::Bye);
@@ -344,8 +423,25 @@ async fn hung_up(hangup: &mut watch::Receiver<bool>) {
     let _ = hangup.wait_for(|h| *h).await;
 }
 
+/// The reason phrase of a refusal (RFC 3261 §21).
+fn reason(status: u16) -> &'static str {
+    match status {
+        403 => "Forbidden",
+        404 => "Not Found",
+        480 => "Temporarily Unavailable",
+        486 => "Busy Here",
+        488 => "Not Acceptable Here",
+        503 => "Service Unavailable",
+        600 => "Busy Everywhere",
+        603 => "Decline",
+        604 => "Does Not Exist Anywhere",
+        _ => "Refused",
+    }
+}
+
 enum Service {
-    Announcement(Vec<i16>),
+    /// The program, and the status it refuses the call with after.
+    Announcement(Vec<i16>, Option<u16>),
     Conference(String),
 }
 

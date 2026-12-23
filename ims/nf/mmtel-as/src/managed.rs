@@ -43,6 +43,13 @@ impl Function for MmtelAs {
             .name
             .ok_or_else(|| MnsError::validation("vsData corus-mmtel-as: name (the AS's SIP URI) is needed"))?;
         let sap = host::sbi_sap(ctx.function)?;
+        if let Some(a) = &vs.services.barred_announcement
+            && !matches!(corus_sip::Uri::parse(a), Ok(corus_sip::Uri::Sip(_)))
+        {
+            return Err(MnsError::validation(format!(
+                "vsData corus-mmtel-as: services.barred-announcement: {a} is not a SIP URI"
+            )));
+        }
         let mut sip = vs.sip;
         sip.bind = ctx.listen("sip", "vsData corus-mmtel-as sip.bind", sip.bind)?;
         let mut ut = vs.ut;
@@ -76,9 +83,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn as_function() {
-        let me = json!({
+    fn element(vs: serde_json::Value) -> serde_json::Value {
+        json!({
             "id": "mmtel-as-0",
             "ASFunction": [{
                 "id": "1",
@@ -91,18 +97,30 @@ mod tests {
                 "VsDataContainer": [{ "id": "corus", "attributes": {
                     "vsDataType": "corus-mmtel-as",
                     "vsDataFormatVersion": "corus-mmtel-as/1",
-                    "vsData": {
-                        "name": "sip:mmtel.ims.mnc001.mcc001.3gppnetwork.org:7060",
-                        "sip": { "bind": "127.0.0.1:7060" },
-                    },
+                    "vsData": vs,
                 }}],
             }],
-        });
+        })
+    }
+
+    #[test]
+    fn as_function() {
+        let me = element(json!({
+            "name": "sip:mmtel.ims.mnc001.mcc001.3gppnetwork.org:7060",
+            "sip": { "bind": "127.0.0.1:7060" },
+            "services": { "barred-announcement": "sip:annc@mrf.ims.mnc001.mcc001.3gppnetwork.org:9160;play=barred" },
+        }));
         let config = corus_mns::host::derive_seed(MmtelAs, &me, &toml::Table::new()).unwrap();
         assert_eq!(config.sip.bind.port(), 7060);
         assert_eq!(config.sbi.bind.port(), 7794);
         assert!(config.nrf.is_some(), "the NRF from the PLMN");
         assert_eq!(config.hss.service_indication, crate::services::SERVICE_INDICATION);
+        assert!(config.services.barred_announcement.is_some());
+        let bad = element(json!({
+            "name": "sip:mmtel.ims:7060",
+            "services": { "barred-announcement": "tel:+15550100" },
+        }));
+        assert!(corus_mns::host::derive_seed(MmtelAs, &bad, &toml::Table::new()).is_err());
     }
 
     /// The test seed (deploy/test/nrm/mmtel-as.json) runs this NF, with Ut.

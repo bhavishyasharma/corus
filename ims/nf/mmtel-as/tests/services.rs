@@ -160,6 +160,34 @@ async fn international_calls_barred() {
     assert_eq!(net.call(&a, "tel:+442079460000", "").await.status, 603);
 }
 
+/// With a barred announcement, a barred call goes to the MRF, whose
+/// refusal comes back (it plays the announcement as early media first).
+#[tokio::test]
+async fn barred_calls_hear_the_announcement() {
+    let (a, b) = (Subscriber::numbered(1), Subscriber::numbered(2));
+    // The MRF: it refuses as a barred announcement ends.
+    let (mrf, mut at_mrf) = pcscf(603).await;
+    let net = start(&[a.clone(), b.clone()], |c| {
+        c.services.barred_announcement = Some(format!("sip:annc@{mrf};play=barred"))
+    })
+    .await;
+    let icb = r#"<incoming-communication-barring active="true"><cp:ruleset>
+        <cp:rule id="all"><cp:conditions/><cp:actions><allow>false</allow></cp:actions></cp:rule>
+        </cp:ruleset></incoming-communication-barring>"#;
+    net.store(&b, 0, &simservs(icb)).await;
+    let (pa, _) = pcscf(486).await;
+    let (pb, mut at_b) = pcscf(486).await;
+    let _ues = (net.registered(&a, pa).await, net.registered(&b, pb).await);
+    net.holds(&b.impu(), Some(0)).await;
+
+    assert_eq!(net.call(&a, &b.impu(), "").await.status, 603);
+    let invite = next(&mut at_mrf).await;
+    assert_eq!(invite.method, Method::Invite);
+    let uri = invite.uri.to_string();
+    assert!(uri.starts_with("sip:annc@") && uri.contains("play=barred"), "{uri}");
+    assert!(at_b.try_recv().is_err(), "B never rings");
+}
+
 #[tokio::test]
 async fn identity_restricted() {
     let (a, b) = (Subscriber::numbered(1), Subscriber::numbered(2));

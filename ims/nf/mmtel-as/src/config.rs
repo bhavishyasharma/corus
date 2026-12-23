@@ -81,6 +81,12 @@ pub struct ServicesConfig {
     /// How long a call rings before it is forwarded on no reply, in
     /// seconds, when the settings give no `NoReplyTimer`.
     pub no_reply_timer: u32,
+    /// What a barred call hears (TS 24.611): an MRF's announcement
+    /// (RFC 4240), such as `sip:annc@mrf.ims.example.org;play=barred`,
+    /// that the MRF plays as early media before it refuses the call. The
+    /// AS sends a barred INVITE there instead of refusing it. Unset:
+    /// refused with 603 at once.
+    pub barred_announcement: Option<String>,
 }
 
 impl Default for ServicesConfig {
@@ -89,6 +95,7 @@ impl Default for ServicesConfig {
             home_country_code: None,
             max_diversions: 5,
             no_reply_timer: 20,
+            barred_announcement: None,
         }
     }
 }

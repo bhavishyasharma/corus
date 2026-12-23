@@ -9,10 +9,10 @@ use std::time::Duration;
 use corus_media::negotiate;
 use corus_media::session::{Received, RtpReceiver, RtpSender, RtpSocket};
 use corus_media::tone::{Tone, share};
-use corus_mrf::config::{Announcement, Config, MediaConfig, ToneConfig};
+use corus_mrf::config::{Announcement, Config, MediaConfig};
 use corus_mrf::{Mrf, serve};
 use corus_sip::sdp::SessionDescription;
-use corus_sip::{ClientEvent, Dialog, Endpoint, Inbound, Message, Method, Peer, Request, Response};
+use corus_sip::{ClientEvent, ClientHandle, Dialog, Endpoint, Inbound, Message, Method, Peer, Request, Response};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -23,13 +23,8 @@ async fn start(port_min: u16) -> (SocketAddr, std::sync::Arc<Mrf>) {
     let (endpoint, inbound) = Endpoint::bind(corus_sip::Config::new(any)).await.unwrap();
     let sip = endpoint.local_addr(corus_sip::Transport::Udp).unwrap();
     let mut announcements = BTreeMap::new();
-    announcements.insert(
-        "beep".to_string(),
-        Announcement::Tone(ToneConfig {
-            frequency: 1000.0,
-            duration_ms: 400,
-        }),
-    );
+    announcements.insert("beep".to_string(), Announcement::tone(1000.0, 400));
+    announcements.insert("barred".to_string(), Announcement::tone(700.0, 400).rejecting(603));
     let config = Config {
         name: format!("sip:{sip}"),
         media: MediaConfig {
@@ -116,6 +111,26 @@ impl Caller {
         (dialog, sender, receiver)
     }
 
+    /// Calls `to` and waits for a 183, then sets up the early media it
+    /// answered.
+    async fn early(&self, to: &str) -> (ClientHandle, Response, RtpReceiver) {
+        let mut handle = self
+            .endpoint
+            .send_request(self.invite(to, &self.offer()), self.mrf.clone());
+        let progress = loop {
+            match timeout(WAIT, handle.next()).await.unwrap() {
+                Some(ClientEvent::Response(r)) if r.status == 183 => break r,
+                Some(ClientEvent::Response(r)) if r.status < 200 => {}
+                other => panic!("no 183: {other:?}"),
+            }
+        };
+        let answer = SessionDescription::parse(std::str::from_utf8(&progress.body).unwrap()).unwrap();
+        let negotiated = negotiate::accept(&answer.media[0]).unwrap();
+        let (remote, remote_rtcp) = negotiate::remote(&answer, 0).unwrap();
+        let (_sender, receiver) = self.rtp.split(negotiated, remote, remote_rtcp);
+        (handle, progress, receiver)
+    }
+
     async fn hang_up(&self, dialog: &mut Dialog) -> u16 {
         let mut handle = self
             .endpoint
@@ -126,6 +141,17 @@ impl Caller {
                 Some(ClientEvent::Response(_)) => {}
                 other => panic!("no answer to the BYE: {other:?}"),
             }
+        }
+    }
+}
+
+/// The final response of `handle`.
+async fn last(handle: &mut ClientHandle) -> Response {
+    loop {
+        match timeout(WAIT, handle.next()).await.unwrap() {
+            Some(ClientEvent::Response(r)) if r.status >= 200 => return r,
+            Some(ClientEvent::Response(_)) => {}
+            other => panic!("no final answer: {other:?}"),
         }
     }
 }
@@ -229,6 +255,32 @@ async fn three_in_a_conference_hear_each_other() {
 }
 
 #[tokio::test]
+async fn a_refusal_is_heard_as_early_media() {
+    let (mrf, _) = start(42800).await;
+    let caller = Caller::new(mrf).await;
+    let (mut handle, progress, mut receiver) = caller.early(&format!("sip:annc@{mrf};play=barred")).await;
+    let heard = listen(&mut receiver, Duration::from_millis(800)).await;
+    assert_eq!(heard.len(), 3200, "{} samples", heard.len());
+    assert!(share(&heard, 700.0) > 0.9, "{}", share(&heard, 700.0));
+    // Then the refusal, in the 183's early dialog: never answered.
+    let refused = last(&mut handle).await;
+    assert_eq!((refused.status, refused.reason.as_str()), (603, "Decline"));
+    assert_eq!(refused.to().unwrap().tag(), progress.to().unwrap().tag(), "one To tag");
+}
+
+#[tokio::test]
+async fn a_refusal_cancelled() {
+    let (mrf, _) = start(43000).await;
+    let caller = Caller::new(mrf).await;
+    let to = format!("sip:annc@{mrf};play=barred;repeat=forever");
+    let (mut handle, _, mut receiver) = caller.early(&to).await;
+    assert!(!listen(&mut receiver, Duration::from_millis(200)).await.is_empty());
+    let mut cancel = caller.endpoint.cancel(&handle);
+    assert_eq!(last(&mut cancel).await.status, 200);
+    assert_eq!(last(&mut handle).await.status, 487);
+}
+
+#[tokio::test]
 async fn refusals() {
     let (mrf, _) = start(42600).await;
     let caller = Caller::new(mrf).await;
@@ -239,7 +291,8 @@ async fn refusals() {
     };
     assert_eq!(status(format!("sip:annc@{mrf};play=nothing"), offer.clone()).await, 404);
     assert_eq!(status(format!("sip:annc@{mrf}"), offer.clone()).await, 400);
-    assert_eq!(status(format!("sip:someone@{mrf}"), offer.clone()).await, 404);
+    // A service it does not offer (RFC 4240 §2).
+    assert_eq!(status(format!("sip:someone@{mrf}"), offer.clone()).await, 488);
     // No offer, or none it can take.
     assert_eq!(status(format!("sip:annc@{mrf};play=beep"), String::new()).await, 488);
     let amr = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\

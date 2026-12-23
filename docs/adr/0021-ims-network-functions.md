@@ -367,9 +367,22 @@ step 7 is under way.
      - Its class is TS 28.705's `MRFCFunction`; the MRFP has no MOI of
        its own, its media address and ports being the MRFC's vendor
        data. It registers with the NRF as `MRF`, with no services.
-   - R3, announcements from the MMTel AS: a barred call can be
-     retargeted to an announcement at the MRF instead of a bare 603, as
-     the AS's vendor data says.
+   - R3, announcements from the MMTel AS (done 2026-12-23): a barred
+     call hears why before it is refused, and is never answered, so
+     never charged.
+     - An MRF announcement can refuse the call (`reject`, such as 603,
+       in its vendor data): the MRF then sends a 183 with its answer,
+       plays the announcement as early media, and refuses the call with
+       that status (487 if the caller cancels first). RFC 4240 has no
+       such mode, so it is the catalogue's, not a URI parameter.
+     - The MMTel AS's `services.barred-announcement` names such an
+       announcement. The AS sends a barred INVITE (ICB or OCB, TS
+       24.611) straight to it (Mr') instead of answering 603 itself,
+       and the MRF's 603 comes back through it. Other requests, or no
+       announcement, still get 603.
+     - The MRF answers an unknown service with 488 (RFC 4240 §2), and
+       uses RFC 4240's reason phrases for a missing `play` (400) and an
+       unknown announcement (404).
    - R4, conferencing (TS 24.605): the AS as the focus and the MRF
      mixing: a conference factory URI, REFER to add participants, and
      the conference event package (RFC 4575).

@@ -15,37 +15,53 @@ use corus_media::tone::Tone;
 use corus_media::{SAMPLE_RATE, wav};
 use corus_sip::SipUri;
 
-use crate::config::Announcement;
+use crate::config::{Announcement, Source};
 
 /// The amplitude of generated tones: of full scale.
 const TONE_LEVEL: f32 = 0.3;
 
+/// One announcement, ready to play.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub samples: Arc<Vec<i16>>,
+    /// The final status the call is refused with after it, as early
+    /// media; None: answered.
+    pub reject: Option<u16>,
+}
+
 /// The announcements, as samples.
 #[derive(Debug, Default)]
-pub struct Catalogue(HashMap<String, Arc<Vec<i16>>>);
+pub struct Catalogue(HashMap<String, Entry>);
 
 impl Catalogue {
     /// Reads every file and generates every tone.
     pub fn load(config: &BTreeMap<String, Announcement>) -> anyhow::Result<Catalogue> {
         let mut out = HashMap::new();
         for (name, a) in config {
-            let samples = match a {
-                Announcement::File(path) => {
+            let source = a.source().map_err(|e| anyhow::anyhow!("announcement {name}: {e}"))?;
+            let samples = match source {
+                Source::File(path) => {
                     let bytes =
                         std::fs::read(path).with_context(|| format!("announcement {name}: {}", path.display()))?;
                     wav::read(&bytes).with_context(|| format!("announcement {name}: {}", path.display()))?
                 }
-                Announcement::Tone(t) => {
+                Source::Tone(t) => {
                     let len = (u64::from(t.duration_ms) * u64::from(SAMPLE_RATE) / 1000) as usize;
                     Tone::new(t.frequency, TONE_LEVEL).frame(len)
                 }
             };
-            out.insert(name.clone(), Arc::new(samples));
+            out.insert(
+                name.clone(),
+                Entry {
+                    samples: Arc::new(samples),
+                    reject: a.reject,
+                },
+            );
         }
         Ok(Catalogue(out))
     }
 
-    pub fn get(&self, name: &str) -> Option<Arc<Vec<i16>>> {
+    pub fn get(&self, name: &str) -> Option<Entry> {
         self.0.get(name).cloned()
     }
 
@@ -131,7 +147,6 @@ impl Play {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ToneConfig;
 
     fn uri(params: &str) -> SipUri {
         match corus_sip::Uri::parse(&format!("sip:annc@mrf.ims{params}")).unwrap() {
@@ -183,19 +198,18 @@ mod tests {
         let file = dir.join("a.wav");
         std::fs::write(&file, wav::write(&[5; 80])).unwrap();
         let mut config = BTreeMap::new();
-        config.insert("a".to_string(), Announcement::File(file.clone()));
-        config.insert(
-            "beep".to_string(),
-            Announcement::Tone(ToneConfig {
-                frequency: 1000.0,
-                duration_ms: 250,
-            }),
-        );
+        config.insert("a".to_string(), Announcement::file(file.clone()));
+        config.insert("beep".to_string(), Announcement::tone(1000.0, 250).rejecting(603));
         let c = Catalogue::load(&config).unwrap();
-        assert_eq!(c.get("a").unwrap().len(), 80);
-        assert_eq!(c.get("beep").unwrap().len(), 2000);
+        assert_eq!(c.get("a").unwrap().samples.len(), 80);
+        assert_eq!(c.get("a").unwrap().reject, None);
+        assert_eq!(c.get("beep").unwrap().samples.len(), 2000);
+        assert_eq!(c.get("beep").unwrap().reject, Some(603));
         assert!(c.get("nope").is_none());
-        config.insert("missing".to_string(), Announcement::File(dir.join("missing.wav")));
+        config.insert("bad".to_string(), Announcement::default());
+        assert!(Catalogue::load(&config).unwrap_err().to_string().contains("bad"));
+        config.remove("bad");
+        config.insert("missing".to_string(), Announcement::file(dir.join("missing.wav")));
         assert!(Catalogue::load(&config).unwrap_err().to_string().contains("missing"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

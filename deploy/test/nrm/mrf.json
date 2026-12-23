@@ -45,7 +45,8 @@
                   "tone": {
                     "frequency": 1000,
                     "duration-ms": 2000
-                  }
+                  },
+                  "reject": 603
                 }
               }
             }

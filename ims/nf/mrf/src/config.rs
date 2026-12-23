@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use corus_sbi::nrf::NrfConfig;
 use serde::Deserialize;
@@ -95,12 +95,61 @@ impl MediaConfig {
 }
 
 /// An announcement: a WAV file (mono, 8000 Hz, 16-bit linear or G.711)
-/// or a generated tone.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-pub enum Announcement {
-    File(PathBuf),
-    Tone(ToneConfig),
+/// or a generated tone, one of the two.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Announcement {
+    pub file: Option<PathBuf>,
+    pub tone: Option<ToneConfig>,
+    /// A final status (400 to 699) the call is refused with: the
+    /// announcement is then early media, in a 183 before it, and the call
+    /// is never answered. A barred call's announcement (TS 24.611) is such
+    /// an announcement, refused with 603. Unset: answered with 200
+    /// (RFC 4240 §3).
+    pub reject: Option<u16>,
+}
+
+/// Where an announcement's sound comes from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Source<'a> {
+    File(&'a Path),
+    Tone(&'a ToneConfig),
+}
+
+impl Announcement {
+    pub fn file(path: impl Into<PathBuf>) -> Announcement {
+        Announcement {
+            file: Some(path.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn tone(frequency: f32, duration_ms: u32) -> Announcement {
+        Announcement {
+            tone: Some(ToneConfig { frequency, duration_ms }),
+            ..Default::default()
+        }
+    }
+
+    /// Refused with `status` after it plays.
+    pub fn rejecting(mut self, status: u16) -> Announcement {
+        self.reject = Some(status);
+        self
+    }
+
+    /// Its sound, if it names exactly one, and its status is a refusal.
+    pub fn source(&self) -> Result<Source<'_>, String> {
+        if let Some(status) = self.reject
+            && !(400..=699).contains(&status)
+        {
+            return Err(format!("reject {status} is not a 4xx, 5xx or 6xx status"));
+        }
+        match (&self.file, &self.tone) {
+            (Some(f), None) => Ok(Source::File(f)),
+            (None, Some(t)) => Ok(Source::Tone(t)),
+            _ => Err("an announcement is one of file or tone".into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -155,16 +204,32 @@ mod tests {
         .unwrap();
         assert_eq!(
             c.announcements["barred"],
-            Announcement::File("/etc/corus/announcements/barred.wav".into())
+            Announcement::file("/etc/corus/announcements/barred.wav")
         );
-        assert_eq!(
-            c.announcements["beep"],
-            Announcement::Tone(ToneConfig {
-                frequency: 1000.0,
-                duration_ms: 500
-            })
-        );
+        assert_eq!(c.announcements["beep"], Announcement::tone(1000.0, 500));
         assert_eq!(c.media.advertised(), IpAddr::from([127, 0, 0, 1]));
         assert!(Config::from_toml("[announcements.x]\nvideo = \"a\"").is_err());
+    }
+
+    #[test]
+    fn an_announcement_is_one_sound_and_may_refuse() {
+        let c = Config::from_toml(
+            r#"
+            [announcements.barred]
+            tone = { frequency = 425, duration-ms = 2000 }
+            reject = 603
+            "#,
+        )
+        .unwrap();
+        let barred = &c.announcements["barred"];
+        assert_eq!(barred, &Announcement::tone(425.0, 2000).rejecting(603));
+        assert!(matches!(barred.source(), Ok(Source::Tone(_))));
+        assert!(Announcement::default().source().is_err());
+        let both = Announcement {
+            file: Some("/a.wav".into()),
+            ..Announcement::tone(1.0, 1)
+        };
+        assert!(both.source().is_err());
+        assert!(Announcement::tone(425.0, 1).rejecting(200).source().is_err());
     }
 }

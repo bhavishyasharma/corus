@@ -54,6 +54,10 @@ impl Function for Mrf {
                 "vsData corus-mrf: media.port-min must be below media.port-max",
             ));
         }
+        for (n, a) in &vs.announcements {
+            a.source()
+                .map_err(|e| MnsError::validation(format!("vsData corus-mrf: announcements.{n}: {e}")))?;
+        }
         let mut sip = vs.sip;
         let managed = sip.bind;
         sip.bind = ctx.listen("sip", "vsData corus-mrf sip.bind", sip.bind)?;
@@ -125,6 +129,11 @@ mod tests {
             "media": { "bind": "127.0.0.1", "port-min": 31000, "port-max": 31000 },
         }));
         assert!(corus_mns::host::derive_seed(Mrf, &ports, &toml::Table::new()).is_err());
+        let accept = me(json!({
+            "name": "sip:mrf.ims:9160",
+            "announcements": { "barred": { "tone": { "frequency": 425, "duration-ms": 500 }, "reject": 200 } },
+        }));
+        assert!(corus_mns::host::derive_seed(Mrf, &accept, &toml::Table::new()).is_err());
     }
 
     /// The test seed (deploy/test/nrm/mrf.json) runs this NF.
@@ -133,6 +142,6 @@ mod tests {
         let me: serde_json::Value = serde_json::from_str(include_str!("../../../../deploy/test/nrm/mrf.json")).unwrap();
         let config = corus_mns::host::derive_seed(Mrf, &me, &toml::Table::new()).unwrap();
         assert_eq!(config.sip.bind.port(), 9160);
-        assert!(!config.announcements.is_empty());
+        assert_eq!(config.announcements["barred"].reject, Some(603));
     }
 }
