@@ -203,8 +203,8 @@ The media plane follows the order below:
 
 ### Build order
 
-Steps 1 to 6 are done (2026-12-23), with the packages and tests above;
-step 7 is under way.
+Steps 1 to 7 are done (2026-12-23), with the packages and tests above;
+step 8 is later work.
 
 1. **`ims/crates/sip`:** messages, then transactions and transports.
 2. **`nf/hss`, with Ud on the UDR (ADR 0020):**
