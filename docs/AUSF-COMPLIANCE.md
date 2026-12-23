@@ -142,13 +142,23 @@ the items for what changed.)
   Done for the four indications and CAG IDs (sent when given and set).
   Not done: `supportedFeatures`; none of the features TS 29.509 and TS
   29.503 define is supported yet, so there is nothing to negotiate.
-- [ ] **A11** EAP-AKA' details (TS 33.501 §6.1.3.1, RFC 9048, RFC 4187
+- [x] **A11** EAP-AKA' details (TS 33.501 §6.1.3.1, RFC 9048, RFC 4187
   §6): AKA'-Authentication-Reject and AKA'-Client-Error from the UE end
   the authentication with EAP-Failure and a failure at the UDM (they do
   now, as a failed check; log why); a response with a different
   identifier is ignored rather than failing the authentication;
   AT_KDF negotiation (a UE asking for another KDF) answered with a
   new challenge only for KDFs the AUSF has (KDF 1 alone today).
+  Done: a response that does not answer the outstanding request (another
+  identifier, or not a readable EAP-AKA' packet) is discarded and the
+  request sent again (`AUTHENTICATION_ONGOING`, RFC 3748 §4.1), while the
+  context lasts; the AUSF keeps the request it sent for that. A failure
+  is logged with its reason: the UE's Authentication-Reject, its
+  Client-Error with AT_CLIENT_ERROR_CODE, a KDF other than 1 asked for
+  (RFC 9048 §3.2: the AUSF offers only KDF 1, so it cannot follow the
+  negotiation and fails it), a failed AT_MAC or AT_RES check, a second
+  synchronization failure, or expiry. Each still ends with EAP-Failure
+  and the failure reported to the UDM.
 
 ## P5: Blocked or out of scope
 

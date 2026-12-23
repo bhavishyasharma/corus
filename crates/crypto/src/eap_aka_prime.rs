@@ -41,6 +41,7 @@ pub mod attribute {
     pub const AT_RES: u8 = 3;
     pub const AT_AUTS: u8 = 4;
     pub const AT_MAC: u8 = 11;
+    pub const AT_CLIENT_ERROR_CODE: u8 = 22;
     pub const AT_KDF_INPUT: u8 = 23;
     pub const AT_KDF: u8 = 24;
 }
@@ -392,6 +393,22 @@ pub fn synchronization_failure(identifier: u8, auts: &[u8; 14]) -> Packet {
 /// The AUTS of a synchronization failure.
 pub fn auts(packet: &Packet) -> Option<[u8; 14]> {
     packet.attribute(attribute::AT_AUTS)?.get(..14)?.try_into().ok()
+}
+
+/// EAP-Response/AKA'-Client-Error (RFC 4187 §9.9) with its
+/// AT_CLIENT_ERROR_CODE.
+pub fn client_error(identifier: u8, error_code: u16) -> Packet {
+    Packet {
+        code: code::RESPONSE,
+        identifier,
+        aka: Some((
+            subtype::CLIENT_ERROR,
+            vec![Attribute {
+                kind: attribute::AT_CLIENT_ERROR_CODE,
+                value: error_code.to_be_bytes().to_vec(),
+            }],
+        )),
+    }
 }
 
 /// EAP-Response/AKA'-Authentication-Reject (RFC 4187 §9.5).

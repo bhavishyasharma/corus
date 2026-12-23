@@ -98,6 +98,10 @@ struct EapState {
     kausf: [u8; 32],
     /// The UE has resynchronised once: a second failure ends it.
     resynchronised: bool,
+    /// The outstanding EAP-Request, sent again for a response that does
+    /// not answer it (RFC 3748 §4.1).
+    #[serde(default, with = "crate::store::hex_octets")]
+    request: Vec<u8>,
 }
 
 /// An EAP-AKA' vector from the UDM.
@@ -136,6 +140,7 @@ impl EapVector {
             k_aut: keys.k_aut,
             kausf: keys.kausf(),
             resynchronised: false,
+            request: packet.encode(),
         };
         (state, packet)
     }
@@ -343,6 +348,16 @@ async fn eap_session(
     };
     let (supi, udm, serving_network_name) = (ctx.supi.clone(), ctx.udm.clone(), ctx.serving_network_name.clone());
     let answer = packet.filter(|p| p.code == eap::code::RESPONSE && p.identifier == state.identifier);
+    // Not a response to the outstanding request (malformed, or another
+    // identifier): discarded, and the request sent again (RFC 3748 §4.1,
+    // §4.3), while the context lasts.
+    if answer.is_none() && !expired && !state.request.is_empty() {
+        tracing::info!(%supi, auth_ctx_id = %id, "EAP response does not answer the request: discarded, request sent again");
+        return eap_answer(json!({
+            "eapPayload": b64(&state.request),
+            "authResult": "AUTHENTICATION_ONGOING",
+        }));
+    }
     let subtype = answer.as_ref().and_then(Packet::subtype);
 
     // Out of sync: a new vector from the UDM, and a new challenge.
@@ -403,11 +418,45 @@ async fn eap_session(
             "kSeaf": hex::encode(kdf::kseaf(&kausf, &serving_network_name)),
         }))
     } else {
-        tracing::warn!(%supi, auth_ctx_id = %id, ?subtype, expired, "EAP-AKA' failed");
+        let reason = failure_reason(answer.as_ref(), expired);
+        tracing::warn!(%supi, auth_ctx_id = %id, reason, "EAP-AKA' failed");
         eap_answer(json!({
             "eapPayload": b64(&Packet::failure(identifier).encode()),
             "authResult": "AUTHENTICATION_FAILURE",
         }))
+    }
+}
+
+/// Why an EAP-AKA' authentication failed, for the log: the UE's own
+/// verdict (Authentication-Reject, Client-Error, RFC 9048 §3, RFC 4187
+/// §6.3), a KDF negotiation the AUSF cannot follow (RFC 9048 §3.2: it
+/// offers KDF 1 alone, so a UE asking for another fails), or a failed
+/// check.
+fn failure_reason(answer: Option<&Packet>, expired: bool) -> String {
+    if expired {
+        return "the authentication context expired".into();
+    }
+    let Some(packet) = answer else {
+        return "no EAP-AKA' response".into();
+    };
+    match packet.subtype() {
+        Some(eap::subtype::AUTHENTICATION_REJECT) => "the UE rejected the network's challenge (AUTN)".into(),
+        Some(eap::subtype::CLIENT_ERROR) => {
+            let code = packet
+                .attribute(eap::attribute::AT_CLIENT_ERROR_CODE)
+                .filter(|v| v.len() >= 2)
+                .map(|v| u16::from_be_bytes([v[0], v[1]]));
+            format!("the UE reported a client error (AT_CLIENT_ERROR_CODE {code:?})")
+        }
+        Some(eap::subtype::CHALLENGE) => match packet.attribute(eap::attribute::AT_KDF) {
+            Some(kdf) => {
+                let asked = kdf.get(..2).map(|v| u16::from_be_bytes([v[0], v[1]]));
+                format!("the UE asked for KDF {asked:?}, but only KDF 1 is offered")
+            }
+            None => "the challenge response failed its check (AT_MAC or AT_RES)".into(),
+        },
+        Some(eap::subtype::SYNCHRONIZATION_FAILURE) => "a second synchronization failure".into(),
+        other => format!("an unexpected EAP-AKA' subtype {other:?}"),
     }
 }
 

@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use base64::Engine;
+use corus_crypto::eap_aka_prime as eap;
 use corus_crypto::kdf;
 use corus_crypto::milenage::Milenage;
 use corus_sbi::client::{ClientError, SbiClient};
@@ -195,16 +197,43 @@ impl Core {
     }
 
     async fn provision_with(&self, akma: bool) {
+        self.provision_credentials(false, akma).await;
+    }
+
+    async fn provision_eap(&self) {
+        self.provision_credentials(true, false).await;
+    }
+
+    async fn provision_credentials(&self, eap_aka_prime: bool, akma: bool) {
         let credentials = Credentials {
             supi: SUPI.into(),
             k: K.into(),
             opc: OPC.into(),
             amf: "8000".into(),
             sqn: "000000000000".into(),
-            eap_aka_prime: false,
+            eap_aka_prime,
             akma,
         };
         provision::add(&self.store, &credentials).await.unwrap();
+    }
+
+    /// Start EAP-AKA': the eap-session link and the AKA'-Challenge.
+    async fn eap_start(&self) -> (String, eap::Packet) {
+        let ctx = self.authenticate(SUCI).await.unwrap().body.unwrap();
+        assert_eq!(ctx["authType"], "EAP_AKA_PRIME");
+        let href = ctx["_links"]["eap-session"]["href"].as_str().unwrap().to_string();
+        (href, packet(&ctx["5gAuthData"]))
+    }
+
+    /// Relay an EAP packet (TS 29.509 `EapSession`): the answer.
+    async fn eap(&self, href: &str, payload: &[u8]) -> Value {
+        let session = json!({ "eapPayload": base64::engine::general_purpose::STANDARD.encode(payload) });
+        self.client
+            .post::<_, Value>(href, &session)
+            .await
+            .unwrap()
+            .body
+            .unwrap()
     }
 
     /// The SEAF starts authentication (TS 29.509 §5.2.2.2.2).
@@ -223,6 +252,13 @@ impl Core {
     async fn auth_status(&self) -> Option<Value> {
         self.store.get(&Key::new(SUPI, "authentication-status")).await.unwrap()
     }
+}
+
+fn packet(payload: &Value) -> eap::Packet {
+    let octets = base64::engine::general_purpose::STANDARD
+        .decode(payload.as_str().unwrap())
+        .unwrap();
+    eap::Packet::decode(&octets).unwrap()
 }
 
 fn h<const N: usize>(s: &str) -> [u8; N] {
@@ -670,4 +706,49 @@ async fn sor_and_upu_protection() {
         protected["sorMacIausf"],
         hex::encode(kdf::sor_mac_iausf(&kausf, 0x0e, 1, Some(&list)))
     );
+}
+
+/// EAP-AKA' (AUSF A11): a response with another identifier, or none the
+/// AUSF can read, is discarded and the challenge sent again; the UE's
+/// Authentication-Reject and Client-Error, and a KDF the AUSF does not
+/// offer, end the authentication with EAP-Failure.
+#[tokio::test]
+async fn eap_responses_the_ausf_does_not_take() {
+    let core = Core::start().await;
+    core.provision_eap().await;
+
+    let (href, challenge) = core.eap_start().await;
+    let id = challenge.identifier;
+    for stray in [
+        eap::authentication_reject(id.wrapping_add(1)).encode(),
+        vec![0x02, 0x00],
+    ] {
+        let answer = core.eap(&href, &stray).await;
+        assert_eq!(answer["authResult"], "AUTHENTICATION_ONGOING");
+        assert_eq!(packet(&answer["eapPayload"]), challenge, "the challenge again");
+    }
+    let answer = core.eap(&href, &eap::authentication_reject(id).encode()).await;
+    assert_eq!(answer["authResult"], "AUTHENTICATION_FAILURE");
+    assert_eq!(packet(&answer["eapPayload"]).code, eap::code::FAILURE);
+
+    let (href, challenge) = core.eap_start().await;
+    let answer = core
+        .eap(&href, &eap::client_error(challenge.identifier, 0).encode())
+        .await;
+    assert_eq!(answer["authResult"], "AUTHENTICATION_FAILURE");
+
+    let (href, challenge) = core.eap_start().await;
+    let kdf_2 = eap::Packet {
+        code: eap::code::RESPONSE,
+        identifier: challenge.identifier,
+        aka: Some((
+            eap::subtype::CHALLENGE,
+            vec![eap::Attribute {
+                kind: eap::attribute::AT_KDF,
+                value: vec![0x00, 0x02],
+            }],
+        )),
+    };
+    let answer = core.eap(&href, &kdf_2.encode()).await;
+    assert_eq!(answer["authResult"], "AUTHENTICATION_FAILURE");
 }
