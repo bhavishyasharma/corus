@@ -574,8 +574,7 @@ where
             Err(_) => anyhow::bail!("this process already has another SBI certificate"),
         }
     }
-    let key = bootstrap.mns.store_key.clone().unwrap_or_else(|| F::NF.to_string());
-    let store = open_store(&bootstrap.mns.store, &key).await;
+    let store = open_store(&bootstrap.mns.store).await;
     let tls = bootstrap.tls.mns.clone().map(corus_sbi::tls::Tls::load).transpose()?;
     let reload = tls.as_ref().map(|tls| {
         tracing::info!(certificate = %tls.config().certificate.display(), "the MnS uses mutually authenticated TLS");
@@ -598,13 +597,13 @@ where
     result
 }
 
-/// The NF's store, waiting until it can be reached: the UDR's and the
-/// UDSF's is another VNFC, which may start later or be restarting (ADR
-/// 0006 §6). The NF serves nothing until then.
-async fn open_store(config: &crate::StoreConfig, key: &str) -> Store {
+/// The NF's store, waiting until it can be reached: the Kubernetes API
+/// may not answer yet, or the ConfigMap may not be readable (ADR 0006 §6).
+/// The NF serves nothing until then.
+async fn open_store(config: &crate::StoreConfig) -> Store {
     let mut delay = std::time::Duration::from_millis(500);
     loop {
-        match Store::open(config, key).await {
+        match Store::open(config).await {
             Ok(store) => return store,
             Err(e) => {
                 tracing::warn!(error = %e, "the store cannot be reached; retrying");

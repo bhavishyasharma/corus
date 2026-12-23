@@ -15,9 +15,9 @@ The UPF and the N2 (SCTP) transport are Linux-only. Everything else builds on ma
 
 Each network function builds its own binary, for example `target/debug/corus-amf`.
 
-[`lab/`](lab/README.md) runs the core and the IMS with UERANSIM on Linux;
 [`deploy/`](deploy/README.md) packages each NF as a VNF and tests the
-packages on Kubernetes.
+packages on Kubernetes, with UERANSIM's gNBs and UEs through the core and
+the IMS. [`bench/`](bench/README.md) compares corus with Open5GS.
 
 ## Testing
 

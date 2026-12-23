@@ -107,7 +107,7 @@ S-CSCF and P-CSCF (`ims/`). A UE opens a PDU session to the IMS DNN, for
 which the SMF finds a P-CSCF through the NRF and gives the UE its address;
 the UE registers with IMS AKA (the HSS getting its vectors from the UDM),
 optionally with IPsec to the P-CSCF, and makes calls, whose QoS the P-CSCF
-asks the PCF for over N5. The lab and the Kubernetes test run two UEs that
+asks the PCF for over N5. The Kubernetes test runs two UEs that
 register and call (with `corus-test-ims-ue` as their SIP client).
 
 ## System view
@@ -255,11 +255,12 @@ userspace datapath.
 - **Requirements:** Linux with XDP (generic XDP works for labs and CI, with
   lower throughput). Building the eBPF programs needs a pinned nightly
   toolchain and `bpf-linker`; the `ebpf` crate is outside the main workspace
-  because it builds for the `bpfel-unknown-none` target (`lab/build.sh`, CI).
+  because it builds for the `bpfel-unknown-none` target (`bench/build.sh`, CI).
 - **Testing:** the control side is tested against the SMF's N4 client with an
-  in-memory datapath. `lab/upf-datapath.sh` loads the programs and runs
-  crafted GTP-U through veth pairs in network namespaces (also in CI), and
-  `lab/run.sh` runs UERANSIM's UE through the whole core to a ping.
+  in-memory datapath. `nf/upf/tests/datapath.sh` loads the programs and runs
+  crafted GTP-U through veth pairs in network namespaces (in CI), and
+  the Kubernetes test (`deploy/test/k8s/run.sh`) runs UERANSIM's UEs
+  through the whole core to a ping.
 
 The UPF and the SCTP transport for N2 are Linux-only. Everything else builds
 and runs its unit tests on macOS.
@@ -348,7 +349,7 @@ services (SBMA, TS 28.533), not through config files
   SBI errors map to `ProblemDetails` (TS 29.571), and NAS and NGAP failures map
   to their spec cause codes.
 - **Security:** rustls for SBI TLS, and OAuth2 client credentials through the
-  NRF (TS 33.501 §13.4). Both are optional in lab mode.
+  NRF (TS 33.501 §13.4). Both are optional outside a VNF (tests).
 - **Unsafe code:** forbidden by default (`#![forbid(unsafe_code)]`). Only the
   UPF eBPF programs and the SCTP crate may opt out, with a comment that justifies each use.
 

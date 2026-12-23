@@ -162,7 +162,7 @@ this on the authorized 5QI, operator policy, and whether the gNB accepts.
 - **PFCP codec tests** for IE 255, IE 270 and the Apply Action flags.
 - **UPF N4 tests:** the second F-TEID comes back, and removal works.
 - **SMF tests** of the N2 transfers.
-- **`lab/upf-datapath.sh`**, extended with a session that has a redundant
+- **`nf/upf/tests/datapath.sh`**, extended with a session that has a redundant
   QoS flow:
   - The scripted gNB sends each uplink echo request on both tunnels, with
     the same sequence number. The DN host must see it once.

@@ -102,17 +102,20 @@ impl Function for Hss {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/hss.json) is valid NRM and runs this NF.
+    const HSS_BOOTSTRAP: &str = "[deployment.ud]\npassword = \"test-hss-secret\"\n";
+    const UDR_BOOTSTRAP: &str = "[deployment.ud]\nbind = \"127.0.0.1:3890\"\n\
+        front-ends = [{ name = \"cn=hss-1\", password = \"test-hss-secret\" }]\n";
+
+    /// The test seed (deploy/test/nrm/hss.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/hss.json")).unwrap();
-        // The lab's bootstrap's [deployment] (lab/conf/hss.toml), whose
-        // password the lab's UDR takes (lab/conf/udr.toml).
-        let bootstrap: toml::Table = toml::from_str(include_str!("../../../lab/conf/hss.toml")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/hss.json")).unwrap();
+        // A bootstrap's [deployment], whose password the UDR's takes.
+        let bootstrap: toml::Table = toml::from_str(HSS_BOOTSTRAP).unwrap();
         let deployment = bootstrap["deployment"].as_table().unwrap();
         let config = corus_mns::host::derive_seed(Hss, &me, deployment).unwrap();
         assert_eq!(config.ud.name, "cn=hss-1");
-        let udr: toml::Table = toml::from_str(include_str!("../../../lab/conf/udr.toml")).unwrap();
+        let udr: toml::Table = toml::from_str(UDR_BOOTSTRAP).unwrap();
         let front_end = &udr["deployment"]["ud"]["front-ends"][0];
         assert_eq!(front_end["name"].as_str(), Some(config.ud.name.as_str()));
         assert_eq!(front_end["password"].as_str(), Some(config.ud.password.as_str()));
@@ -122,7 +125,7 @@ mod tests {
         );
         assert!(config.nrf.is_some(), "the NRF from the PLMN");
         assert!(
-            !format!("{config:?}").contains("lab-hss-secret"),
+            !format!("{config:?}").contains("test-hss-secret"),
             "the password is not logged"
         );
 

@@ -55,7 +55,7 @@ jobs:
   upf:
     # The UPF's eBPF programs: built with the pinned nightly and bpf-linker,
     # loaded through the kernel verifier, and run on crafted GTP-U traffic
-    # (lab/upf-datapath.sh).
+    # (nf/upf/tests/datapath.sh).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -79,10 +79,10 @@ jobs:
         run: cargo build --release -p corus-upf --bins --example pfcp-session -p corus-mns --bin corus-test-em
       - name: Datapath
         run: |
-          mkdir -p lab/out/bin
-          cp target/release/corus-upf target/release/examples/pfcp-session target/release/corus-test-em lab/out/bin/
-          cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
-          sudo --preserve-env=GITHUB_ACTIONS lab/upf-datapath.sh
+          bin=$RUNNER_TEMP/upf-bin; mkdir -p "$bin"
+          cp target/release/corus-upf target/release/examples/pfcp-session target/release/corus-test-em "$bin/"
+          cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf "$bin/"
+          sudo --preserve-env=GITHUB_ACTIONS CORUS_BIN="$bin" nf/upf/tests/datapath.sh
 
   ims-ipsec:
     # The P-CSCF's IPsec with UEs (TS 33.203 §7) in Linux XFRM: the
@@ -99,127 +99,6 @@ jobs:
           test=$(cargo test -p corus-pcscf --test ipsec --no-run --message-format=json \
             | jq -r 'select(.profile.test == true and .target.name == "ipsec") | .executable')
           sudo env CORUS_TEST_XFRM=1 unshare --net sh -c "ip link set lo up && '$test' --nocapture"
-
-  lab:
-    # The lab (lab/run.sh) on an x86 runner, as root: the NFs with the
-    # UPF's XDP programs, UERANSIM's gNBs and UE, and the IMS NFs beside
-    # the core. The lab's arm64 VM can't load the UPF's programs (their
-    # stack is over the verifier's limit there), so the user plane is
-    # tested here. On failure each NF's last errors become annotations.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: corus
-          POSTGRES_PASSWORD: corus
-          POSTGRES_DB: corus
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U corus"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 15
-    env:
-      UERANSIM_TAG: v3.2.7
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: SCTP and UERANSIM's build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q libsctp-dev lksctp-tools postgresql-client ethtool cmake
-          # SCTP may be built in, or in the extra modules package.
-          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" || true
-          sudo modprobe sctp
-      # Restored and saved apart: a plain actions/cache saves only when the
-      # whole job passes, and a failing lab would rebuild UERANSIM each time.
-      - name: UERANSIM from the cache
-        id: ueransim
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/UERANSIM/build
-          key: ueransim-${{ env.UERANSIM_TAG }}-${{ hashFiles('lab/ueransim/*.patch') }}
-      - name: UERANSIM, with the lab's patches
-        if: steps.ueransim.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ~/ueransim-src
-          git clone -q --depth 1 --branch "$UERANSIM_TAG" https://github.com/aligungr/UERANSIM ~/ueransim-src
-          for p in lab/ueransim/*.patch; do git -C ~/ueransim-src apply "$PWD/$p"; done
-          make -C ~/ueransim-src -j"$(nproc)"
-          mkdir -p ~/UERANSIM && cp -r ~/ueransim-src/build ~/UERANSIM/
-      - name: UERANSIM into the cache
-        if: steps.ueransim.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/UERANSIM/build
-          key: ${{ steps.ueransim.outputs.cache-primary-key }}
-      - name: UERANSIM's sample configurations
-        run: |
-          mkdir -p ~/UERANSIM/config
-          for f in open5gs-gnb.yaml open5gs-ue.yaml; do
-            curl -fsSL "https://raw.githubusercontent.com/aligungr/UERANSIM/$UERANSIM_TAG/config/$f" -o ~/UERANSIM/config/$f
-          done
-      - name: Nightly and bpf-linker
-        run: |
-          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' nf/upf/ebpf/rust-toolchain.toml)" \
-            --profile minimal --component rust-src
-          curl -fsSL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
-            | tar --zstd -x -C "$HOME/.cargo/bin"
-      - name: Build the eBPF programs
-        working-directory: nf/upf/ebpf
-        run: cargo build --release
-      - name: Build the NFs
-        run: |
-          nfs="nrf udr udm ausf aanf pcf nssf chf smsf eir bsf udsf scp capif nef amf smf upf hss mmtel-as icscf scscf pcscf bgcf ibcf"
-          cargo build --release $(for nf in $nfs; do echo "-p corus-$nf"; done) -p corus-mns -p corus-ims-test --bins
-          mkdir -p lab/out/bin
-          for nf in $nfs test-em test-ims-ue test-sip-peer; do cp "target/release/corus-$nf" lab/out/bin/; done
-          cp nf/upf/ebpf/target/bpfel-unknown-none/release/corus-upf-ebpf lab/out/bin/
-      - name: PostgreSQL's connections
-        run: |
-          # The lab keeps every NF's managed objects here: each NF holds its
-          # MnS store's connections, more under load, and the UDR and UDSF
-          # their stores' pools too, which passed the default 100. The
-          # service's options can't pass a setting, so set it and restart.
-          id=${{ job.services.postgres.id }}
-          docker exec "$id" psql -q -U corus -c "ALTER SYSTEM SET max_connections = 300"
-          docker restart "$id" >/dev/null
-          for _ in $(seq 30); do docker exec "$id" pg_isready -q -U corus && break; sleep 1; done
-          psql postgres://corus:corus@127.0.0.1/corus -tAc "SHOW max_connections"
-      - name: Lab
-        shell: bash
-        run: sudo env UERANSIM="$HOME/UERANSIM" lab/run.sh 2>&1 | tee lab/out/run.txt
-      - name: Errors in the logs
-        if: failure()
-        run: |
-          # At most 10 annotations a step: run.sh's complaints, the AMF's and
-          # SMF's timelines of the UEs, and the core NFs' first and last
-          # errors.
-          note() { lines=$(cut -c1-220 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g'); [ -n "$lines" ] && echo "::error title=$1::$lines"; true; }
-          clean() { sed -E 's/\x1b\[[0-9;]*m//g; s/^[0-9-]+T([0-9:]+)\.[0-9]+Z +/\1 /' "lab/out/logs/$1" 2>/dev/null; }
-          ends() { awk '{a[NR]=$0} END {for (i = 1; i <= NR; i++) if (i <= 4 || i > NR - 4) print a[i]}'; }
-          grep -E "^(no '|FAIL|the EM could not|check failed)|Unable|ping: |came back" lab/out/run.txt | tail -20 | note "lab run.sh"
-          clean amf.log | grep -E "regist|CM-IDLE|CM-CONNECTED|paging|releas|authenticat|reject|Service Request|context" \
-            | grep -v "provisioning\|NRF" > /tmp/amf-timeline || true
-          head -60 /tmp/amf-timeline | note "lab amf.log timeline 1"
-          sed -n '61,120p' /tmp/amf-timeline | note "lab amf.log timeline 2"
-          clean smf.log | grep -E "session (established|released|refused)|releas|refused|modification|downlink data|paging" \
-            | head -40 | note "lab smf.log timeline"
-          for nf in amf smf chf upf; do
-            clean $nf.log | grep -E "(ERROR|WARN) " | grep -v hickory | ends | note "lab $nf.log errors"
-          done
-      - name: Logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: lab-logs
-          path: |
-            lab/out/logs
-            lab/out/run.txt
 
   k8s:
     # The VNF packages on Kubernetes (deploy/test/k8s): every NF's image

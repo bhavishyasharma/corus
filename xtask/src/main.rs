@@ -1,8 +1,6 @@
 //! Development tasks. Run with `cargo xtask <task>`.
 
 mod codegen;
-#[cfg(test)]
-mod lab;
 mod vnf;
 
 use std::path::{Path, PathBuf};

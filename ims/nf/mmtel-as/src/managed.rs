@@ -105,10 +105,11 @@ mod tests {
         assert_eq!(config.hss.service_indication, crate::services::SERVICE_INDICATION);
     }
 
-    /// The lab's seed (lab/nrm/mmtel-as.json) runs this NF, with Ut.
+    /// The test seed (deploy/test/nrm/mmtel-as.json) runs this NF, with Ut.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../../lab/nrm/mmtel-as.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../deploy/test/nrm/mmtel-as.json")).unwrap();
         let config = corus_mns::host::derive_seed(MmtelAs, &me, &toml::Table::new()).unwrap();
         assert_eq!(config.sip.bind.port(), 7060);
         assert_eq!(config.ut.bind.map(|b| b.port()), Some(7798));
@@ -119,14 +120,15 @@ mod tests {
     /// In a VNF, Ut's certificate is the bootstrap's (`[tls.ut]`).
     #[test]
     fn ut_takes_the_vnfs_certificate() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../../lab/nrm/mmtel-as.json")).unwrap();
+        let me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../deploy/test/nrm/mmtel-as.json")).unwrap();
         let bootstrap = corus_mns::host::Bootstrap::from_toml(
             r#"
             [mns]
             bind = "127.0.0.1:0"
             [mns.store]
-            kind = "postgres"
-            url = "postgres://corus@127.0.0.1/corus"
+            kind = "kubernetes"
+            config-map = "corus-mmtel-as-nrm"
             [tls.ut]
             certificate = "/etc/corus-tls/ut/tls.crt"
             private-key = "/etc/corus-tls/ut/tls.key"

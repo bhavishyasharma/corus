@@ -204,10 +204,10 @@ impl Function for Amf {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/amf.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/amf.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/amf.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/amf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         let config = corus_mns::host::derive_seed(Amf, &me, &deployment).unwrap();
         println!("{config:?}");
@@ -219,7 +219,7 @@ mod tests {
     #[test]
     fn in_a_pod() {
         use corus_mns::host::{Listen, Settings, derive_seed_with};
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/amf.json")).unwrap();
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/amf.json")).unwrap();
         let function = &me["AmfFunction"][0];
         let sap = corus_mns::host::sbi_sap(function.as_object().unwrap()).unwrap();
         let n2 = corus_mns::host::endpoint(function.as_object().unwrap(), "EP_N2")
@@ -243,11 +243,10 @@ mod tests {
         assert!(refused.to_string().contains("ManagedNFService"), "{refused}");
     }
 
-    /// The benchmark's seed (lab/bench/corus/nrm/amf.json) runs this NF.
+    /// The benchmark's seed (bench/corus/nrm/amf.json) runs this NF.
     #[test]
     fn bench_seed() {
-        let me: serde_json::Value =
-            serde_json::from_str(include_str!("../../../lab/bench/corus/nrm/amf.json")).unwrap();
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../bench/corus/nrm/amf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         corus_mns::host::derive_seed(Amf, &me, &deployment).unwrap();
     }

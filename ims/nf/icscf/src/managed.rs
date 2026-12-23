@@ -78,10 +78,11 @@ impl Function for Icscf {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/icscf.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/icscf.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../../lab/nrm/icscf.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../deploy/test/nrm/icscf.json")).unwrap();
         let config = corus_mns::host::derive_seed(Icscf, &me, &toml::Table::new()).unwrap();
         assert_eq!(config.sip.bind.port(), 4060);
         assert!(config.nrf.is_some(), "the NRF from the PLMN");

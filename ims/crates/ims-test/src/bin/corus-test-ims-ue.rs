@@ -1,7 +1,7 @@
-//! A SIP UE for the lab: it registers with IMS AKA through a P-CSCF from
+//! A SIP UE for the Kubernetes test: it registers with IMS AKA through a P-CSCF from
 //! its IMS PDU session's address, then answers a call or makes one, and
 //! deregisters. Each step is printed on a line of its own, which
-//! lab/run.sh checks; any failure exits non-zero.
+//! deploy/test/k8s/run.sh checks; any failure exits non-zero.
 //!
 //! ```text
 //! corus-test-ims-ue --imsi 001010000000002 --msisdn 15551230002 \
@@ -22,7 +22,7 @@ use clap::{Parser, Subcommand};
 use corus_ims_test::{Isim, Subscriber, Ue, calls};
 
 #[derive(Debug, Parser)]
-#[command(about = "A SIP UE with IMS AKA, for the lab")]
+#[command(about = "A SIP UE with IMS AKA, for the Kubernetes test")]
 struct Args {
     /// The subscriber's IMSI (its IMPI and SIP IMPU follow, TS 23.003 §13).
     #[arg(long)]

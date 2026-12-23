@@ -142,11 +142,11 @@ IMS:
   `nudm-ueau` by NF type (`allowedOperationsPerNfType`, TS 29.510), it
   must allow the HSS `nudm-ueau:hss-security-information:generate-av:invoke`.
 
-Two tests run the IMS through the core, with `corus-test-ims-ue` as the
-UEs' SIP client (UERANSIM has none): in the lab (`lab/run.sh`), and on
-Kubernetes from the VNF packages (`deploy/test/k8s/run.sh`), with every
-SBI exchange over mutually authenticated TLS. In each, two UEs open
-"ims" sessions, register with IMS AKA through the P-CSCF and one calls
+The Kubernetes test runs the IMS through the core from the VNF packages
+(`deploy/test/k8s/run.sh`), with `corus-test-ims-ue` as the UEs' SIP
+client (UERANSIM has none) and every SBI exchange over mutually
+authenticated TLS. (Until 2026-12-23 the lab, `lab/run.sh`, ran it too.)
+Two UEs open "ims" sessions, register with IMS AKA through the P-CSCF and one calls
 the other, the P-CSCF asking the PCF over N5 for the call's QoS. The
 `ims-ipsec` CI job tests the P-CSCF's IPsec with UEs, which the two do
 not use.

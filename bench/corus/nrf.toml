@@ -1,0 +1,6 @@
+# corus-nrf's bootstrap for the benchmark: its managed objects are in nrm/nrf.json.
+
+[mns]
+bind = "127.0.0.1:7900"
+[mns.store]
+kind = "memory"

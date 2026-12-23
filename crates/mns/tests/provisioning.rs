@@ -336,27 +336,3 @@ async fn receiver() -> (String, Seen) {
     tokio::spawn(async move { axum::serve(listener, app).await });
     (url, seen)
 }
-
-/// The PostgreSQL store keeps a tree per key across reopening (needs
-/// `CORUS_TEST_DATABASE_URL`; skipped without it).
-#[tokio::test]
-async fn postgres_store() {
-    let Ok(url) = std::env::var("CORUS_TEST_DATABASE_URL") else {
-        eprintln!("CORUS_TEST_DATABASE_URL is not set: skipped");
-        return;
-    };
-    let config = corus_mns::StoreConfig::Postgres { url };
-    let key = format!("test-{}", uuid::Uuid::new_v4());
-    let store = Store::open(&config, &key).await.unwrap();
-    assert_eq!(store.load().await.unwrap(), None);
-    let tree = json!({ "ManagedElement": [{ "id": "a" }] });
-    store.save(&tree).await.unwrap();
-    store.save(&json!({ "ManagedElement": [{ "id": "b" }] })).await.unwrap();
-    let again = Store::open(&config, &key).await.unwrap();
-    assert_eq!(
-        again.load().await.unwrap(),
-        Some(json!({ "ManagedElement": [{ "id": "b" }] }))
-    );
-    let other = Store::open(&config, &format!("{key}-other")).await.unwrap();
-    assert_eq!(other.load().await.unwrap(), None);
-}

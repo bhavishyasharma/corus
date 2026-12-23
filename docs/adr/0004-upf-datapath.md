@@ -85,4 +85,4 @@ program to find the next hop's MAC address, is one of them.
   the N3 interface (from `/proc/net/route`), or the gNB itself on the link.
 - The eBPF programs stay free of GPL-only helpers. Using one later would mean
   changing their licence string and revisiting ADR 0003.
-- Building needs a pinned nightly and `bpf-linker` (`lab/Containerfile`, CI).
+- Building needs a pinned nightly and `bpf-linker` (`bench/Containerfile`, CI).

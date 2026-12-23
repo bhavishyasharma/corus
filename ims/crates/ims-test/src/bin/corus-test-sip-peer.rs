@@ -1,4 +1,4 @@
-//! Another network at the home network's IBCF, for the lab and the
+//! Another network at the home network's IBCF, for the
 //! Kubernetes test: the entry point of a SIP trunk, which answers calls
 //! from the home network or makes one into it. Each step is printed on a
 //! line of its own; any failure, or a Via, Record-Route or Route that
@@ -19,7 +19,7 @@ use clap::{Parser, Subcommand};
 use corus_ims_test::peer::Network;
 
 #[derive(Debug, Parser)]
-#[command(about = "Another network at the IBCF, for the lab")]
+#[command(about = "Another network at the IBCF, for the Kubernetes test")]
 struct Args {
     /// Where it listens (UDP and TCP): an address the IBCF counts as the
     /// peer's.

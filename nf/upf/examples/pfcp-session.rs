@@ -1,5 +1,5 @@
 //! Create one PFCP session on a UPF, as the SMF would, for testing its
-//! datapath (lab/upf-datapath.sh):
+//! datapath (nf/upf/tests/datapath.sh):
 //!
 //!     pfcp-session <upf N4 address> <UE IPv4> <gNB IPv4 or IPv6> <gNB TEID>
 //!         [<target gNB IPv4> <target forwarding TEID> <target TEID> <trigger file>]

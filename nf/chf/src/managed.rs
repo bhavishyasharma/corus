@@ -67,10 +67,10 @@ impl Function for Chf {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/chf.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/chf.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/chf.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/chf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#"cdr-file = "/tmp/cdrs.jsonl""#).unwrap();
         let config = corus_mns::host::derive_seed(Chf, &me, &deployment).unwrap();
         println!("{config:?}");

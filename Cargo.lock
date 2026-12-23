@@ -1000,7 +1000,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sqlx",
  "tokio",
  "toml",
  "tracing",

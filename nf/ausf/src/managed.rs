@@ -54,20 +54,19 @@ impl Function for Ausf {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/ausf.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/ausf.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/ausf.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/ausf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         let config = corus_mns::host::derive_seed(Ausf, &me, &deployment).unwrap();
         println!("{config:?}");
     }
 
-    /// The benchmark's seed (lab/bench/corus/nrm/ausf.json) runs this NF.
+    /// The benchmark's seed (bench/corus/nrm/ausf.json) runs this NF.
     #[test]
     fn bench_seed() {
-        let me: serde_json::Value =
-            serde_json::from_str(include_str!("../../../lab/bench/corus/nrm/ausf.json")).unwrap();
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../bench/corus/nrm/ausf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         corus_mns::host::derive_seed(Ausf, &me, &deployment).unwrap();
     }

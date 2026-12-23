@@ -73,8 +73,6 @@ pub struct MnsConfig {
     /// Where this NF keeps its managed objects.
     #[serde(default)]
     pub store: StoreConfig,
-    /// This NF's key in the store. Defaults to the NF's name.
-    pub store_key: Option<String>,
     /// The MnS root as consumers reach it, such as
     /// `http://amf-mns.example:8080/ProvMnS/v19`: the base of the `href` of
     /// notifications. Defaults to the bound address.

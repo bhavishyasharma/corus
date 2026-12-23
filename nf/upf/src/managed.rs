@@ -21,7 +21,7 @@
 //!   the interface's, the bridge's MAC address.
 //! - Vendor data `corus-upf`: the N3 or N6 interface by name, only where
 //!   no interface has the managed address (an address on another host, as
-//!   in the lab's network namespaces).
+//!   in the datapath test's network namespaces).
 //! - The bootstrap's `[deployment]`: the datapath, i.e. where this host's
 //!   eBPF programs are and how they attach. It belongs to the host, not to
 //!   the managed objects.
@@ -399,10 +399,10 @@ fn first_or_last_64(prefix: &str, last: bool) -> Option<std::net::Ipv6Addr> {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/upf.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/upf.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/upf.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/upf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         let config = corus_mns::host::derive_seed(Upf, &me, &deployment).unwrap();
         println!("{config:?}");
@@ -412,7 +412,8 @@ mod tests {
     /// it; without them it is refused.
     #[test]
     fn data_networks() {
-        let mut me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/upf.json")).unwrap();
+        let mut me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../deploy/test/nrm/upf.json")).unwrap();
         me["UpfFunction"][0]["EP_N6"]
             .as_array_mut()
             .unwrap()
@@ -446,7 +447,8 @@ mod tests {
     /// an N6-LAN, its remoteAddress the next hop.
     #[test]
     fn forwarding_policies() {
-        let mut me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/upf.json")).unwrap();
+        let mut me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../deploy/test/nrm/upf.json")).unwrap();
         me["UpfFunction"][0]["EP_N6"]
             .as_array_mut()
             .unwrap()
@@ -484,7 +486,8 @@ mod tests {
     /// that names it twice is refused.
     #[test]
     fn ethernet_networks() {
-        let mut me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/upf.json")).unwrap();
+        let mut me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../deploy/test/nrm/upf.json")).unwrap();
         me["UpfFunction"][0]["EP_N6"]
             .as_array_mut()
             .unwrap()
@@ -543,7 +546,8 @@ mod tests {
     /// UE address pools from upfInfo's DNNs (TS 28.541 DnnUpfInfoItem).
     #[test]
     fn ue_pools_from_upf_info() {
-        let mut me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/upf.json")).unwrap();
+        let mut me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../deploy/test/nrm/upf.json")).unwrap();
         me["UpfFunction"][0]["attributes"]["upfInfo"] = serde_json::json!([{
             "sNssaiUpfInfoList": [{
                 "sNssai": { "sst": 1 },
@@ -569,11 +573,10 @@ mod tests {
         );
     }
 
-    /// The benchmark's seed (lab/bench/corus/nrm/upf.json) runs this NF.
+    /// The benchmark's seed (bench/corus/nrm/upf.json) runs this NF.
     #[test]
     fn bench_seed() {
-        let me: serde_json::Value =
-            serde_json::from_str(include_str!("../../../lab/bench/corus/nrm/upf.json")).unwrap();
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../bench/corus/nrm/upf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         corus_mns::host::derive_seed(Upf, &me, &deployment).unwrap();
     }

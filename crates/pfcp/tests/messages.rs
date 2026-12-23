@@ -1,6 +1,6 @@
 //! Messages as the SMF builds them, round-tripped. With
 //! `CORUS_PFCP_DUMP=<file>` the test writes their octets (one hex message
-//! per line) for checking with Wireshark's dissector; see lab/pfcp-tshark.sh.
+//! per line) for checking with Wireshark's dissector; see crates/pfcp/tshark.sh.
 //! TShark 4.2.2 decodes all of them without warnings, with every value as
 //! built. It labels the Outer Header Creation description 0x0100 (octet 5
 //! bit 1, GTP-U/UDP/IPv4 in TS 29.244 Table 8.2.56-1) "N19 Indication", yet

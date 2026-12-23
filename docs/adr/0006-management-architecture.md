@@ -208,7 +208,7 @@ The VNFD declares:
     §5.3.20, §5.3.23). Uplink goes to `EP_N6`'s `remoteAddress`, the data
     network's gateway, by a policy route for packets from N3. Interface
     names in vendor data remain only for hosts where no interface has the
-    managed address (the lab's network namespaces).
+    managed address (the UPF datapath test's network namespaces).
   - Where the eBPF object is and how it attaches belong to the image and
     the node, so they are in the bootstrap, not the managed objects.
 - **The P-CSCF's Gm is on a secondary network too.** UEs in the IMS DNN
@@ -407,7 +407,7 @@ to the VNF:
   NRF FQDN over "https" on 443 (TS 23.003 §28.3.2.3.3).
 - The NF Instance ID is the certificate's URN. An NF without a
   certificate URN assigns one and keeps it with its managed objects (§6).
-- Without `[tls.sbi]` (the lab, most tests) the SBI stays h2c, and the NRF
+- Without `[tls.sbi]` (most tests) the SBI stays h2c, and the NRF
   FQDN is reached over "http" on port 80.
 - A server knows the client by its certificate: the NF Instance ID and
   the NF types of its `nfTypes` extension (RFC 9310), which TS 33.310
@@ -998,3 +998,13 @@ Still open: the restart cases of §6 beyond a readable tree (raising
 `notifyPotentialFaultyDataNodeTree` and
 `notifyDataNodeTreeSyncRecommended` once the tree can be read again),
 and NF Sets (Open questions).
+
+**2026-12-23: no managed objects outside a ConfigMap.** `corus-mns` also
+had a PostgreSQL store for the tree, keyed per NF (`store-key`), for NFs
+run outside Kubernetes: the lab, which ran every NF on one Linux host.
+The Kubernetes test now runs all the lab's flows, so the lab and that
+store are gone. An NF keeps its tree in its ConfigMap
+(`[mns.store] kind = "kubernetes"`), or in memory (`kind = "memory"`) where
+nothing outlives the process: tests, the benchmark (`bench/`) and the
+UPF's datapath test (`nf/upf/tests/`). PostgreSQL is only the UDR's and
+UDSF's store for the data of the services they provide.

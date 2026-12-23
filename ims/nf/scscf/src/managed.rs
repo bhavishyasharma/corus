@@ -86,10 +86,11 @@ impl Function for Scscf {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/scscf.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/scscf.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../../lab/nrm/scscf.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../deploy/test/nrm/scscf.json")).unwrap();
         let config = corus_mns::host::derive_seed(Scscf, &me, &toml::Table::new()).unwrap();
         assert_eq!(config.name, "sip:scscf.ims.mnc001.mcc001.3gppnetwork.org:6060");
         assert_eq!(config.sip.bind.port(), 6060);

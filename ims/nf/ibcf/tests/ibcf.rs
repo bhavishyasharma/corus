@@ -359,8 +359,8 @@ async fn tokens_open_on_the_way_in() {
     );
 }
 
-/// Another network calls in through the IBCF and hangs up (as the lab's
-/// peer does): nothing it gets shows the home network's hosts, and its
+/// Another network calls in through the IBCF and hangs up (as the Kubernetes
+/// test's peer does): nothing it gets shows the home network's hosts, and its
 /// ACK and BYE reach the home side along the route it was given hidden,
 /// in the caller's order (the Record-Route reversed). The other network
 /// is inside the home network's prefixes, as in a cluster: its own Via is

@@ -102,7 +102,7 @@ N3. XDP sums the T-PDU for the checksum with `bpf_csum_diff` (not
 GPL-only), 512 octets at a time loaded into a per-CPU buffer, up to 4 KiB;
 IPv6 next hops come from `/proc/net/ipv6_route` and an RTM_GETNEIGH dump,
 prompted by a GTP-U Echo Request as for IPv4. The CI datapath test
-(lab/upf-datapath.sh) runs a session whose gNB has only an IPv6 address
+(nf/upf/tests/datapath.sh) runs a session whose gNB has only an IPv6 address
 and checks the UDP checksums of what the XDP program sends it.
 
 ## Prefix delegation and static prefixes (F1b)

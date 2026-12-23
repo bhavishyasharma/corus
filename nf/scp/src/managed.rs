@@ -58,10 +58,10 @@ impl Function for Scp {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/scp.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/scp.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/scp.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/scp.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         let config = corus_mns::host::derive_seed(Scp, &me, &deployment).unwrap();
         println!("{config:?}");

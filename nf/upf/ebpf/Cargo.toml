@@ -25,5 +25,5 @@ codegen-units = 1
 debug = 2
 
 # Built on its own: `cargo build --release` here, with nightly Rust and
-# bpf-linker (see lab/build.sh). Not part of the corus workspace.
+# bpf-linker (see bench/build.sh, and CI). Not part of the corus workspace.
 [workspace]

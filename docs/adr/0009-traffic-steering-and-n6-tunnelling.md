@@ -130,6 +130,6 @@ feature only when complete.
   check. The downlink redirect already does the same.
 - Forwarding policies are deployment configuration in the managed
   objects. The SMF only names them, as the specification intends.
-- Each step changes the XDP programs, so CI's datapath lab job is the
+- Each step changes the XDP programs, so CI's datapath job is the
   test that counts. The Memory datapath checks only the rules userspace
   writes.

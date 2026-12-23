@@ -47,10 +47,10 @@ impl Function for Bsf {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/bsf.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/bsf.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/bsf.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/bsf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(r#""#).unwrap();
         let config = corus_mns::host::derive_seed(Bsf, &me, &deployment).unwrap();
         println!("{config:?}");

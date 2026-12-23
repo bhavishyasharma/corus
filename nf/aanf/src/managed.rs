@@ -82,10 +82,10 @@ mod tests {
         assert_eq!(config.policy.kaf_lifetime, 600);
     }
 
-    /// The lab's seed (lab/nrm/aanf.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/aanf.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/aanf.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/aanf.json")).unwrap();
         corus_mns::validate::check_class("AanfFunction", &me["AanfFunction"][0]).unwrap();
         let config = corus_mns::host::derive_seed(Aanf, &me, &toml::Table::new()).unwrap();
         assert_eq!(config.sbi.bind.port(), 7797);

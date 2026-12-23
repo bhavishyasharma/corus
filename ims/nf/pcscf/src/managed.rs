@@ -88,10 +88,11 @@ impl Function for Pcscf {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/pcscf.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/pcscf.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../../lab/nrm/pcscf.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../deploy/test/nrm/pcscf.json")).unwrap();
         let config = corus_mns::host::derive_seed(Pcscf, &me, &toml::Table::new()).unwrap();
         assert_eq!(config.sip.bind.port(), 5060);
         assert!(config.nrf.is_some(), "the NRF from the PLMN");
@@ -106,7 +107,8 @@ mod tests {
     #[test]
     fn in_a_pod() {
         use corus_mns::host::{Listen, Settings, derive_seed_with};
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../../lab/nrm/pcscf.json")).unwrap();
+        let me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../deploy/test/nrm/pcscf.json")).unwrap();
         let settings = Settings {
             listen: Listen {
                 any: true,

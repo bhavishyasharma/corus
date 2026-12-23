@@ -1,5 +1,5 @@
-//! Load and latency through a UPF, for the benchmarks (lab/bench): any UPF
-//! with a session for the UE (see `pfcp-session`), in the lab's network
+//! Load and latency through a UPF, for the benchmarks (bench/): any UPF
+//! with a session for the UE (see `pfcp-session`), in the benchmark's network
 //! namespaces.
 //!
 //!     gtp-load uplink <upf N3> <TEID> <UE> <DN host> <size> <seconds> <threads>

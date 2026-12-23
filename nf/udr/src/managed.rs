@@ -66,23 +66,26 @@ impl Function for Udr {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/udr.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/udr.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/udr.json")).unwrap();
-        // The lab's bootstrap's [deployment] (lab/conf/udr.toml).
-        let bootstrap: toml::Table = toml::from_str(include_str!("../../../lab/conf/udr.toml")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/udr.json")).unwrap();
+        // A bootstrap's [deployment], with Ud for the HSS.
+        let bootstrap: toml::Table = toml::from_str(
+            "[deployment.ud]\nbind = \"127.0.0.1:3890\"\n\
+             front-ends = [{ name = \"cn=hss-1\", password = \"test-hss-secret\" }]\n",
+        )
+        .unwrap();
         let deployment = bootstrap["deployment"].as_table().unwrap();
         let config = corus_mns::host::derive_seed(Udr, &me, deployment).unwrap();
-        let ud = config.ud.expect("Ud for the lab's HSS");
+        let ud = config.ud.expect("Ud for the HSS");
         assert_eq!(ud.front_ends[0].name, "cn=hss-1");
     }
 
-    /// The benchmark's seed (lab/bench/corus/nrm/udr.json) runs this NF.
+    /// The benchmark's seed (bench/corus/nrm/udr.json) runs this NF.
     #[test]
     fn bench_seed() {
-        let me: serde_json::Value =
-            serde_json::from_str(include_str!("../../../lab/bench/corus/nrm/udr.json")).unwrap();
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../bench/corus/nrm/udr.json")).unwrap();
         let deployment: toml::Table = toml::from_str(
             r#"[store]
 kind = "postgres"

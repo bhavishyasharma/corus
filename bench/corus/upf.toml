@@ -1,0 +1,12 @@
+# corus-upf's bootstrap for the benchmark: its managed objects are in nrm/upf.json.
+
+[mns]
+bind = "127.0.0.1:7916"
+[mns.store]
+kind = "memory"
+
+# The datapath belongs to this host, not to the managed objects.
+[deployment.datapath]
+kind = "ebpf"
+object = "../../out/bin/corus-upf-ebpf"
+skb-mode = true

@@ -1,8 +1,8 @@
 # corus and Open5GS: performance
 
 A comparison of corus with Open5GS 2.8.0 on one machine, run by
-[lab/bench/run.sh](../lab/bench/run.sh) (how, and how to repeat it:
-[lab/bench/README.md](../lab/bench/README.md)). Measured 2026-11-29.
+[bench/run.sh](../bench/run.sh) (how, and how to repeat it:
+[bench/README.md](../bench/README.md)). Measured 2026-11-29.
 
 **In short.** corus's UPF forwards 3 to 4 times the packets Open5GS's does,
 with a seventh of the round-trip time, and corus uses well under half the
@@ -15,7 +15,7 @@ not either core, sets the pace at 200 UEs.
 |---|---|
 | Host | Apple M2 Max |
 | VM | Lima, Ubuntu 24.04, Linux 6.8, 6 vCPUs, 7.7 GiB |
-| corus | this commit, release build (lab/build.sh); UPF in XDP generic (skb) mode on veth |
+| corus | this commit, release build (bench/build.sh); UPF in XDP generic (skb) mode on veth |
 | Open5GS | 2.8.0 (PPA `open5gs/latest`), packaged configuration, no SCP |
 | Stores | PostgreSQL 16 (corus UDR), MongoDB 8.0 (Open5GS) |
 | RAN | UERANSIM 3.2.7: one `nr-gnb`, one `nr-ue -n 200` |

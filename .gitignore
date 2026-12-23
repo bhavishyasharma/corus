@@ -1,3 +1,4 @@
 /target
-/lab/out
+/bench/out
+/nf/upf/tests/out
 /nf/upf/ebpf/target

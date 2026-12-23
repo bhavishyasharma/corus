@@ -18,7 +18,7 @@
 #     NetworkAttachmentDefinitions the VNFM names in the UPF's chart values;
 #   - EM: creates each NF's managed objects through its provisioning MnS,
 #     with the addresses of its Services, as extCpInfo reports them: the
-#     lab's seeds (lab/nrm), rewritten to those addresses.
+#     test seeds (deploy/test/nrm), rewritten to those addresses.
 # Then every NF reports its certificate's NF Instance ID, and each but the
 # NRF and the UPF registers with the NRF (found at its TS 23.003 FQDN, over
 # https) at its SBI Service's address. Every SBI and MnS exchange is over
@@ -42,14 +42,14 @@
 # With the IMS NFs (the HSS, the S-CSCF, the I-CSCF and the P-CSCF), whose
 # Gm is a bridge network beside N6, a second UE attaches, both open their
 # "ims" sessions, register with the IMS through the P-CSCF and one calls
-# the other, with the call's QoS from the PCF (as lab/run.sh does), the IMS
+# the other, with the call's QoS from the PCF, the IMS
 # client running in their pod. With the MMTel AS, the S-CSCF's iFCs route
 # the registrations and the call through it; with the AAnF, the UEs are
 # AKMA subscribers and the AUSF registers their AKMA keys with it. With
 # the BGCF and the IBCF, another network (corus-test-sip-peer, a pod of its
 # own) borders on the IBCF: the first UE calls a number of it, through
 # the BGCF and the IBCF, and it calls the second UE through the IBCF,
-# which hides the IMS's topology from it (as lab/run.sh does).
+# which hides the IMS's topology from it.
 # The NRF's certificate is renewed: it serves the new one without a
 # restart. Each NF keeps its managed objects in its ConfigMap, which only
 # its own service account may use (ADR 0006 §6).
@@ -142,7 +142,7 @@ vm sudo cat /etc/rancher/k3s/k3s.yaml > "$KUBECONFIG"
 chmod 600 "$KUBECONFIG"
 k() { kubectl "$@"; }
 # The NFs in the order the EM configures them: the NRF first, the SCP that
-# the others' requests go through, then the rest (as lab/run.sh does).
+# the others' requests go through, then the rest.
 ORDER="upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mmtel-as scscf icscf pcscf bgcf ibcf smf amf"
 # The UPF's addresses on the test's N3 and N6 networks.
 UPF_N3=10.210.3.10; UPF_N6=10.210.6.10; DN_GATEWAY=10.210.6.1
@@ -462,7 +462,7 @@ for nf in $NFS; do
   sbi=$(has_svc "$nf" sbi && svc_ip "$nf" sbi || true)
   n2=$( [ "$nf" = amf ] && svc_ip amf n2 || true)
   n4=""; if [ "$nf" = smf ] || [ "$nf" = upf ]; then n4=$(svc_ip "$nf" n4); fi
-  # The lab's seed at this VNF's addresses: SBI at its Service, port 443; the
+  # The test seed at this VNF's addresses: SBI at its Service, port 443; the
   # AMF's N2 and the SMF's N4 at theirs; the others' requests through the
   # SCP. The SMF's N4 peer is the UPF's N4 Service (a documentation
   # address without a UPF); the UPF's N3 and N6 are its addresses on the
@@ -502,7 +502,7 @@ for nf in $NFS; do
     | (.. | objects | select(has("EP_N6")) | .EP_N6[].attributes) |= (.localAddress.addressWithVlan.iPAddress = $n6 | .remoteAddress = $gw)
     | (.. | objects | select(has("vsData")) | .vsData) |= ((if has("scp") then .scp = $scp else . end) | del(.capif) | del(.["nrf-api-root"]))
     | (.. | objects | select(has("isCAPIFSup")) | .isCAPIFSup) |= false
-  ' "$ROOT/lab/nrm/$nf.json" > "$WORK/$nf.json"
+  ' "$ROOT/deploy/test/nrm/$nf.json" > "$WORK/$nf.json"
   # The IMS NFs: SIP on 5060 at each CSCF's sip Service (the P-CSCF's at
   # its Gm address), the CSCFs named by those Services, the S-CSCF's and the
   # P-CSCF's trust domain the cluster's pods; the HSS's Ud at the UDR's ud
@@ -632,13 +632,13 @@ if has amf && has upf && has smf && has udr; then
   step "A UE attaches through a gNB, opens a PDU session and pings the data network"
   # Two UEs' credentials (UERANSIM's sample key and OPc), with the UDR's
   # own command in its pod. The first's subscriber category is "gold",
-  # which the PCF's policy (lab/nrm/pcf.json) matches. With the IMS NFs,
+  # which the PCF's policy (deploy/test/nrm/pcf.json) matches. With the IMS NFs,
   # the subscriptions have the "ims" DNN too.
   IMS=""
   if has hss && has scscf && has icscf && has pcscf; then IMS=1; fi
   dnns=(--dnn internet); [ -z "$IMS" ] || dnns+=(--dnn ims)
   # With the AAnF, AKMA subscribers (TS 33.535); with the MMTel AS, IMS
-  # subscriptions with the S-CSCF's iFC set 1 (lab/nrm/scscf.json).
+  # subscriptions with the S-CSCF's iFC set 1 (deploy/test/nrm/scscf.json).
   ! has aanf || dnns+=(--akma)
   ifc=(); ! has mmtel-as || ifc=(--ifc-set 1)
   udr_cli subscriber add --supi imsi-001010000000001 \
@@ -656,7 +656,7 @@ if has amf && has upf && has smf && has udr; then
     done
   fi
   # The data network is the node: N6's gateway. It reaches the UE pool
-  # (lab/nrm/smf.json) through the UPF's N6 address.
+  # (deploy/test/nrm/smf.json) through the UPF's N6 address.
   vm sudo ip route replace 10.45.0.0/16 via "$UPF_N6"
   load "$IMAGES/corus-test-ueransim.tar" docker.io/library/corus-test-ueransim:v3.2.7
   k delete namespace ran --ignore-not-found --wait >/dev/null
@@ -743,7 +743,7 @@ POD
     # what it sends to be filled in later (checksum offload): the XDP UPF
     # would tunnel its packets unfilled, and the UEs drop them (pings pass:
     # ICMP's checksum is filled in). Fill it in when sent, as a real NIC's
-    # would be, as the lab does (lab/netns.sh).
+    # would be, as nf/upf/tests/netns.sh does.
     cid=$(k -n vnf-pcscf get pod -l app.kubernetes.io/component=pcscf \
       -o jsonpath='{.items[0].status.containerStatuses[0].containerID}' | sed 's#.*://##')
     pid=$(vm sudo k3s crictl inspect --output go-template --template '{{.info.pid}}' "$cid")
@@ -1008,7 +1008,7 @@ PY
   [ "$pinged" = 1 ] || fail "the data network could not ping the paged UE"
   echo "the data network pinged the idle UE: the AMF paged it"
   # Periodic registration update: idle until the UE's T3512 (20 s in
-  # lab/nrm/amf.json) expires; released again whenever it reconnects.
+  # deploy/test/nrm/amf.json) expires; released again whenever it reconnects.
   go_idle "$GNB1" || true
   updates=$(count amf "registration updated.*$UE1"); connected=$(count amf CM-CONNECTED)
   for _ in $(seq 90); do
@@ -1069,7 +1069,7 @@ id=$(instance_id amf)
 
 amf_reports() { test "$(instance_id amf)" = "$1"; }
 # The AMF keeps the UEs' contexts in the UDSF (its AMF Set's realm, from
-# lab/nrm/amf.json: region 1, set 1), for the AMF pod that replaces it: the
+# deploy/test/nrm/amf.json: region 1, set 1), for the AMF pod that replaces it: the
 # second UE's, which is still registered (the first deregistered).
 UE_CONTEXTS=/nudsf-dr/v1/amf-set-01-001/ue-contexts/records/imsi-001010000000002
 ue_kept() {

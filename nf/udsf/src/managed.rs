@@ -59,10 +59,10 @@ impl Function for Udsf {
 mod tests {
     use super::*;
 
-    /// The lab's seed (lab/nrm/udsf.json) is valid NRM and runs this NF.
+    /// The test seed (deploy/test/nrm/udsf.json) is valid NRM and runs this NF.
     #[test]
-    fn lab_seed() {
-        let me: serde_json::Value = serde_json::from_str(include_str!("../../../lab/nrm/udsf.json")).unwrap();
+    fn test_seed() {
+        let me: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/udsf.json")).unwrap();
         let deployment: toml::Table = toml::from_str(
             r#"[store]
 kind = "postgres"
