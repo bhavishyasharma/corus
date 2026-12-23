@@ -39,7 +39,7 @@ pub fn check_class(class: &str, node: &Value) -> Result<(), String> {
         // TS 28.705, modelled by hand (crate::ims_nrm); IBCFFunction is
         // corus's, in the same shape: TS 28.705 has no IBCF class.
         "HSSFunction" | "PCSCFFunction" | "ICSCFFunction" | "SCSFFunction" | "ASFunction" | "BGCFFunction"
-        | "IBCFFunction" => check::<crate::ims_nrm::ImsFunctionSingle>(node),
+        | "MRFCFunction" | "IBCFFunction" => check::<crate::ims_nrm::ImsFunctionSingle>(node),
         "ManagedNFService" => check::<m::ManagedNfServiceSingle>(node),
         "PredefinedPccRuleSet" => check::<m::PredefinedPccRuleSetSingle>(node),
         "Configurable5QISet" => check::<m::Configurable5QiSetSingle>(node),

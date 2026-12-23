@@ -1008,6 +1008,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-mrf"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "corus-cscf",
+ "corus-media",
+ "corus-mns",
+ "corus-sbi",
+ "corus-sip",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "corus-nas"
 version = "0.0.0"
 dependencies = [

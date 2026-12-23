@@ -1,0 +1,57 @@
+{
+  "id": "mrf-0",
+  "attributes": {
+    "userLabel": "corus test mrf"
+  },
+  "MRFCFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "managedNFProfile": {
+          "plmnList": [
+            {
+              "mcc": "001",
+              "mnc": "01"
+            }
+          ]
+        }
+      },
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-mrf",
+            "vsDataFormatVersion": "corus-mrf/1",
+            "vsData": {
+              "name": "sip:mrf.ims.mnc001.mcc001.3gppnetwork.org:9160",
+              "sip": {
+                "bind": "127.0.0.1:9160",
+                "hosts": {
+                  "scscf.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ],
+                  "mmtel.ims.mnc001.mcc001.3gppnetwork.org": [
+                    "127.0.0.1"
+                  ]
+                }
+              },
+              "media": {
+                "bind": "127.0.0.1",
+                "port-min": 30000,
+                "port-max": 30999
+              },
+              "announcements": {
+                "barred": {
+                  "tone": {
+                    "frequency": 1000,
+                    "duration-ms": 2000
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

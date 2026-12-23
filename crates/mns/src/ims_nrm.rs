@@ -12,6 +12,8 @@
 //!   `linkList` from the abstract `CSCFFunction` (§4.3.4);
 //! - `ASFunction` (§4.3.1): an application server, such as the MMTel AS;
 //! - `BGCFFunction` (§4.3.2);
+//! - `MRFCFunction`: the MRF, whose media function (TS 28.705's
+//!   `MRFPFunction`) is in the same NF, so has no MOI of its own;
 //! - `IBCFFunction`: not TS 28.705's, which has no IBCF class, but
 //!   corus's, in the same shape (ADR 0021).
 //!
@@ -32,7 +34,8 @@ use corus_sbi_models as m;
 use serde::Deserialize;
 
 /// A TS 28.705 function: `HSSFunction`, `PCSCFFunction`,
-/// `ICSCFFunction`, `SCSFFunction`, `ASFunction`, `BGCFFunction`, or corus's `IBCFFunction`.
+/// `ICSCFFunction`, `SCSFFunction`, `ASFunction`, `BGCFFunction`,
+/// `MRFCFunction`, or corus's `IBCFFunction`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImsFunctionSingle {
     pub id: Option<String>,
@@ -92,7 +95,13 @@ mod tests {
             },
             "VsDataContainer": [{ "id": "corus", "attributes": { "vsDataType": "corus-pcscf", "vsData": {} } }],
         });
-        for class in ["PCSCFFunction", "ICSCFFunction", "SCSFFunction", "ASFunction"] {
+        for class in [
+            "PCSCFFunction",
+            "ICSCFFunction",
+            "SCSFFunction",
+            "ASFunction",
+            "MRFCFunction",
+        ] {
             check_class(class, &cscf).unwrap();
         }
         assert!(check_class("SCSCFFunction", &cscf).is_err(), "not a TS 28.705 class");

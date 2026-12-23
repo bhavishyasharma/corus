@@ -351,11 +351,22 @@ step 7 is under way.
      3264) that picks PCMU or PCMA from an offer, or declines it (SRTP
      included), and the offer that names them; sessions over UDP, split
      into a sender that plays at the packet rate and a receiver.
-   - R2, the MRF NF: a SIP endpoint for the S-CSCF and the ASs, with its
-     services named by RFC 4240 URIs: an announcement (`annc`), played
-     and then hung up, and a conference (`conf=`), mixed. Its vendor
-     data holds the announcements' files and its media address and
-     ports.
+   - R2, the MRF NF (done 2026-12-23): a SIP endpoint for the S-CSCF
+     and the ASs, with its services named by RFC 4240 URIs.
+     - An announcement (`sip:annc@<mrf>;play=<name>`, with `repeat`,
+       `delay` and `duration`) is answered `sendonly`, played once the
+       ACK has come, and hung up with a BYE. `play` names one of the
+       MRF's own announcements (WAV files or tones in its vendor data),
+       never a URI it would fetch.
+     - A conference (`sip:conf=<id>@<mrf>`) opens with its first call
+       and closes with its last; each member hears the mix of the
+       others, through a jitter buffer.
+     - It answers the offer in the INVITE in G.711, and refuses one
+       without an offer, or with no stream it can take (488). A
+       re-INVITE gets the first answer again.
+     - Its class is TS 28.705's `MRFCFunction`; the MRFP has no MOI of
+       its own, its media address and ports being the MRFC's vendor
+       data. It registers with the NRF as `MRF`, with no services.
    - R3, announcements from the MMTel AS: a barred call can be
      retargeted to an announcement at the MRF instead of a bare 603, as
      the AS's vendor data says.
