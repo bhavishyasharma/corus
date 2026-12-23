@@ -138,10 +138,25 @@ jobs:
           sudo apt-get install -y -q musl-tools
           cargo build --release --locked --target x86_64-unknown-linux-musl --bins \
             $(ls deploy/vnf | sed 's/^/-p corus-/') -p corus-ims-test
+      # UERANSIM's image changes only with its Containerfile and patches,
+      # and takes 5 minutes to build: build.sh keeps an image already in
+      # out/images. Saved apart from the job's end, so a failing test keeps it.
+      - name: UERANSIM's image from the cache
+        id: ueransim
+        uses: actions/cache/restore@v4
+        with:
+          path: out/images/corus-test-ueransim.tar
+          key: ueransim-image-${{ hashFiles('deploy/test/k8s/ueransim/Containerfile', 'deploy/test/k8s/ueransim/*.patch') }}
       - name: Images and packages
         env:
           CORUS_PREBUILT: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release
         run: deploy/test/k8s/build.sh out amd64
+      - name: UERANSIM's image into the cache
+        if: steps.ueransim.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: out/images/corus-test-ueransim.tar
+          key: ${{ steps.ueransim.outputs.cache-primary-key }}
       - name: Test
         run: deploy/test/k8s/run.sh local out
       - name: Cluster state
