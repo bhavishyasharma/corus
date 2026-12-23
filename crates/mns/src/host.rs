@@ -340,6 +340,30 @@ pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Poli
     Ok(policy)
 }
 
+/// The NF Sets the operator puts an NF in: its function's
+/// `managedNFProfile.nfSetIdList` (TS 28.541), each an NF Set ID
+/// (TS 23.003 §28.12). The NF registers them ([`corus_sbi::sets`]).
+pub fn sets_of(function: &Map<String, Value>) -> Result<Vec<String>, MnsError> {
+    let Some(list) = crate::attributes(function)
+        .get("managedNFProfile")
+        .and_then(|p| p.get("nfSetIdList"))
+    else {
+        return Ok(Vec::new());
+    };
+    let bad = |why: String| {
+        MnsError::validation(format!("managedNFProfile.nfSetIdList: {why}"))
+            .with_bad("badAttributes", vec!["managedNFProfile".to_string()])
+    };
+    list.as_array()
+        .ok_or_else(|| bad("must be a list of NF Set IDs".into()))?
+        .iter()
+        .map(|id| match id.as_str() {
+            Some(id) if corus_sbi::sets::is_nf_set_id(id) => Ok(id.to_string()),
+            _ => Err(bad(format!("{id} is not an NF Set ID (TS 23.003 §28.12)"))),
+        })
+        .collect()
+}
+
 /// The PLMN of a function MOI: the first of `pLMNInfoList` (or
 /// `plmnInfoList`, `plmnIdList`), else of `managedNFProfile.plmnList`.
 pub fn plmn(function: &Map<String, Value>) -> Option<(String, String)> {
@@ -432,7 +456,17 @@ impl<F: Function> Host<F> {
         })
     }
 
-    fn apply_policy(function: &Map<String, Value>) {
+    /// What `managedNFProfile` says applies at once: the NF Sets and the
+    /// authorization policy.
+    fn apply_profile(function: &Map<String, Value>) {
+        match sets_of(function) {
+            Ok(sets) => {
+                if corus_sbi::sets::set_managed(sets.clone()) {
+                    tracing::info!(?sets, "NF Sets");
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "the NF Sets cannot apply"),
+        }
         match policy_of(function) {
             Ok(policy) => {
                 if corus_sbi::authz::set_policy(policy.clone()) {
@@ -493,6 +527,7 @@ impl<F: Function> ManagedNf for Host<F> {
         };
         let config = self.derive(&ldn, &function)?;
         policy_of(&function)?;
+        sets_of(&function)?;
         if let Some(running) = self.running.lock().expect("host lock").as_ref() {
             self.function.can_update(&running.config, &config)?;
         }
@@ -513,12 +548,13 @@ impl<F: Function> ManagedNf for Host<F> {
             (None, Some(_)) => {
                 tracing::info!(class = F::CLASS, "function deleted: stopping");
                 corus_sbi::authz::set_policy(Default::default());
+                corus_sbi::sets::set_managed(Vec::new());
                 let r = running.take().expect("running");
                 let _ = r.stop.send(());
             }
             (Some((ldn, function)), None) => match self.derive(&ldn, &function) {
                 Ok(config) => {
-                    Self::apply_policy(&function);
+                    Self::apply_profile(&function);
                     tracing::info!(class = F::CLASS, dn = %crate::tree::dn(&ldn), "configured: starting");
                     let (tx, rx) = oneshot::channel::<()>();
                     let stop: BoxFuture<()> = Box::pin(async move {
@@ -537,8 +573,8 @@ impl<F: Function> ManagedNf for Host<F> {
                 Err(e) => tracing::error!(error = %e, "the stored managed objects cannot run"),
             },
             (Some((ldn, function)), Some(r)) => {
-                // The policy applies at once, whatever the NF takes live.
-                Self::apply_policy(&function);
+                // The sets and the policy apply at once, whatever the NF takes live.
+                Self::apply_profile(&function);
                 if let Ok(config) = self.derive(&ldn, &function)
                     && format!("{:?}", r.config) != format!("{config:?}")
                 {
@@ -942,5 +978,21 @@ mod tests {
             } } }));
             assert!(refused.is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn the_sets_are_the_managed_nf_profiles() {
+        let sets = |profile: serde_json::Value| {
+            let function = serde_json::json!({ "id": "1", "attributes": { "managedNFProfile": profile } });
+            super::sets_of(function.as_object().unwrap())
+        };
+        assert_eq!(sets(serde_json::json!({})).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            sets(serde_json::json!({ "nfSetIdList": ["set12.pcfset.5gc.mnc001.mcc001"] })).unwrap(),
+            ["set12.pcfset.5gc.mnc001.mcc001"]
+        );
+        let refused = sets(serde_json::json!({ "nfSetIdList": ["pcfset-12"] })).unwrap_err();
+        assert!(refused.to_string().contains("pcfset-12"), "{refused}");
+        assert!(sets(serde_json::json!({ "nfSetIdList": "set12.pcfset.5gc.mnc001.mcc001" })).is_err());
     }
 }

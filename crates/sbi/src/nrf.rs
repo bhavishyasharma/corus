@@ -510,7 +510,8 @@ pub struct Registration {
 
 /// Wait between attempts while the NRF is unreachable.
 const RETRY: Duration = Duration::from_secs(2);
-/// How often a registration looks for a changed authorization policy.
+/// How often a registration looks for a changed authorization policy or
+/// changed sets.
 const POLICY_CHECK: Duration = Duration::from_secs(1);
 
 impl Registration {
@@ -544,12 +545,32 @@ impl Registration {
     }
 }
 
+/// `profile` with its NF's sets as they are now ([`crate::sets`]): its
+/// `own`, and those its managed objects name.
+fn with_sets(profile: &NfProfile, own: &[String]) -> NfProfile {
+    let mut doc = serde_json::to_value(profile).expect("a profile serializes");
+    crate::sets::apply(&mut doc, own);
+    serde_json::from_value(doc).expect("the profile fits the NFProfile model")
+}
+
+/// What a registration announces that may change while it runs: the
+/// authorization policy and the NF's sets.
+fn generation() -> (u64, u64) {
+    (crate::authz::generation(), crate::sets::generation())
+}
+
 async fn keep_registered(client: NrfClient, mut profile: NfProfile) {
     let id = profile.nf_instance_id.0;
+    // The sets the NF gave its profile itself (an AMF's, from its GUAMI).
+    let own: Vec<String> = serde_json::to_value(&profile)
+        .ok()
+        .and_then(|d| serde_json::from_value(d["nfSetIdList"].clone()).ok())
+        .unwrap_or_default();
     'register: loop {
-        // The authorization policy as it is now (it may have changed).
-        let generation = crate::authz::generation();
-        profile = with_policy(&profile);
+        // The authorization policy and the sets as they are now (they may
+        // have changed).
+        let generation = generation();
+        profile = with_sets(&with_policy(&profile), &own);
         let timer = match client.register(&profile).await {
             Ok(stored) => {
                 let timer = stored.heart_beat_timer.map_or(10, |t| t.get());
@@ -567,8 +588,8 @@ async fn keep_registered(client: NrfClient, mut profile: NfProfile) {
             let due = Instant::now() + timer;
             while Instant::now() < due {
                 tokio::time::sleep(POLICY_CHECK.min(due - Instant::now())).await;
-                if crate::authz::generation() != generation {
-                    tracing::info!(nf_instance_id = %id, "the authorization policy changed; registering again");
+                if self::generation() != generation {
+                    tracing::info!(nf_instance_id = %id, "the authorization policy or the NF's sets changed; registering again");
                     continue 'register;
                 }
             }

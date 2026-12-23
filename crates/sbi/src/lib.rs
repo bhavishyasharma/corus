@@ -26,6 +26,7 @@ pub mod oauth;
 mod patch;
 pub mod scopes;
 pub mod server;
+pub mod sets;
 pub mod tls;
 pub mod token;
 

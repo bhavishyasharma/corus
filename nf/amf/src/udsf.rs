@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use corus_sbi::multipart;
+use chrono::{DateTime, Utc};
+use corus_sbi::multipart::{self, Part};
 use http::{Method, StatusCode, header};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -27,6 +28,12 @@ fn percent(v: &str) -> String {
         })
         .collect()
 }
+
+/// Where the AMF Set's recovery time is kept: a Record of its own in the
+/// set's realm, beside the UE contexts' storage.
+const SET_STORAGE: &str = "amf-set";
+const SET_RECORD: &str = "set";
+const SET_BLOCK: &str = "set";
 
 /// The UDSF's apiRoot as last found.
 #[derive(Debug, Default)]
@@ -50,6 +57,78 @@ impl Amf {
             "amf-set-{:02x}-{:03x}",
             self.config.guami.region_id, self.config.guami.set_id
         )
+    }
+
+    /// This AMF's AMF Set as an NF Set ID (TS 23.003 §28.12).
+    pub(crate) fn nf_set_id(&self) -> String {
+        let g = &self.config.guami;
+        corus_sbi::sets::amf_set_id(g.region_id, g.set_id, &g.mcc, &g.mnc)
+    }
+
+    /// The AMF Set's recovery time (TS 23.527 §6.2.3; ADR 0024): when the
+    /// set's UE contexts began, which one AMF restarting does not change.
+    /// The first AMF of the set to ask keeps the time it asked in the set's
+    /// realm (`If-None-Match: *`); the others read it there. None without
+    /// a UDSF.
+    pub(crate) async fn set_recovery_time(&self) -> anyhow::Result<Option<DateTime<Utc>>> {
+        let Some(root) = self.udsf_api_root().await else {
+            return Ok(None);
+        };
+        let url = format!("{root}/nudsf-dr/v1/{}/{SET_STORAGE}/records/{SET_RECORD}", self.realm());
+        let now = Utc::now();
+        let block = json!({ "recoveryTime": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) });
+        let (content_type, body) = multipart::encode_mixed(&[
+            Part::new("meta", "application/json", b"{}".to_vec()),
+            Part::new(SET_BLOCK, "application/json", serde_json::to_vec(&block)?),
+        ]);
+        let (status, _, _) = self
+            .client
+            .send_bytes(
+                Method::PUT,
+                &url,
+                Some((&content_type, body)),
+                &[(header::IF_NONE_MATCH, "*".to_string())],
+            )
+            .await?;
+        if status.is_success() {
+            return Ok(Some(now));
+        }
+        anyhow::ensure!(status == StatusCode::PRECONDITION_FAILED, "keeping it: {status}");
+        let (status, headers, body) = self.client.send_bytes(Method::GET, &url, None, &[]).await?;
+        anyhow::ensure!(status.is_success(), "reading it: {status}");
+        let content_type = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let parts = multipart::decode_mixed(content_type, &body).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let block: serde_json::Value = parts
+            .iter()
+            .find(|p| p.content_id == SET_BLOCK)
+            .and_then(|p| serde_json::from_slice(&p.body).ok())
+            .context("the set's Record without its Block")?;
+        let at = block["recoveryTime"].as_str().context("no recoveryTime")?;
+        Ok(Some(DateTime::parse_from_rfc3339(at)?.to_utc()))
+    }
+
+    /// Learn the AMF Set's recovery time, for the NRF profile, retrying
+    /// while the UDSF cannot be reached.
+    pub(crate) async fn learn_set_recovery_time(&self) {
+        if !self.keeps_ue_contexts() {
+            return;
+        }
+        let set = self.nf_set_id();
+        loop {
+            match self.set_recovery_time().await {
+                Ok(Some(at)) => {
+                    tracing::info!(%set, recovery_time = %at, "the AMF Set's recovery time");
+                    corus_sbi::sets::set_recovery_time(&set, at);
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(%set, error = %format_args!("{e:#}"), "the AMF Set's recovery time"),
+            }
+            tokio::time::sleep(RETRY_DISCOVERY).await;
+        }
     }
 
     async fn udsf_api_root(&self) -> Option<String> {

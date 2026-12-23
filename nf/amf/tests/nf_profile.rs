@@ -79,3 +79,53 @@ async fn the_amf_is_discovered_by_guami_tai_and_set() {
     assert!(is_found(discover(&core, "&amf-region-id=01&amf-set-id=001").await));
     assert!(!is_found(discover(&core, "&amf-set-id=002").await));
 }
+
+/// Its AMF Set (TS 23.003 §28.12; ADR 0024): in `nfSetIdList`, by which
+/// the NRF finds it, and in `nfSetRecoveryTimeList` with the set's recovery
+/// time, which the first AMF of the set kept in the set's realm of the
+/// UDSF (TS 23.527 §6.2.3).
+#[tokio::test]
+async fn the_amf_names_its_set_and_the_sets_recovery_time() {
+    let core = Core::start_with_udsf().await;
+    let set = "set001-region01.amfset.5gc.mnc001.mcc001";
+    let mut profile = Value::Null;
+    for _ in 0..200 {
+        let found = discover(&core, &format!("&target-nf-set-id={set}")).await;
+        if let Some(p) = found
+            .into_iter()
+            .find(|p| p["nfInstanceId"] == core.amf.nf_instance_id.to_string())
+            && p["nfSetRecoveryTimeList"].is_object()
+        {
+            profile = p;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(profile["nfSetIdList"], serde_json::json!([set]), "{profile}");
+    assert!(
+        discover(&core, "&target-nf-set-id=set002-region01.amfset.5gc.mnc001.mcc001")
+            .await
+            .is_empty()
+    );
+
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let nrf = corus_sbi::nrf::NrfClient::new(client.clone(), &core.nrf.api_root);
+    let udsf = nrf.discover_api_root("UDSF", "AMF", "nudsf-dr").await.unwrap().unwrap();
+    let (status, headers, body) = client
+        .send_bytes(
+            http::Method::GET,
+            &format!("{udsf}/nudsf-dr/v1/amf-set-01-001/amf-set/records/set"),
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(status.is_success(), "{status}");
+    let content_type = headers[http::header::CONTENT_TYPE].to_str().unwrap();
+    let parts = corus_sbi::multipart::decode_mixed(content_type, &body).unwrap();
+    let block: Value = serde_json::from_slice(&parts.iter().find(|p| p.content_id == "set").unwrap().body).unwrap();
+    let kept = chrono::DateTime::parse_from_rfc3339(block["recoveryTime"].as_str().unwrap()).unwrap();
+    let announced =
+        chrono::DateTime::parse_from_rfc3339(profile["nfSetRecoveryTimeList"][set].as_str().unwrap()).unwrap();
+    assert_eq!(kept, announced);
+}

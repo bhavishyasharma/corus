@@ -50,6 +50,7 @@ const EVALUATED: &[&str] = &[
     "guami",
     "amf-region-id",
     "amf-set-id",
+    "target-nf-set-id",
     "imsi",
     "ims-private-identity",
     "ims-public-identity",
@@ -165,6 +166,8 @@ struct Search {
     guami: Option<Value>,
     amf_region_id: Option<String>,
     amf_set_id: Option<String>,
+    /// `target-nf-set-id`: an NF Set the NF is in (`nfSetIdList`).
+    nf_set_id: Option<String>,
     /// UE identities to find an HSS by (TS 29.510 §6.2.3.2.3.1), with the
     /// `hssInfo` ranges each is looked for in.
     ue_identities: Vec<(&'static str, String)>,
@@ -215,6 +218,14 @@ impl Search {
             guami: json_param::<Guami>(query, "guami")?.pop(),
             amf_region_id: query.get("amf-region-id").cloned(),
             amf_set_id: query.get("amf-set-id").cloned(),
+            nf_set_id: query
+                .get("target-nf-set-id")
+                .map(|v| {
+                    corus_sbi::sets::is_nf_set_id(&v.to_ascii_lowercase().replacen(".region", "-region", 1))
+                        .then(|| v.clone())
+                        .ok_or_else(|| invalid("target-nf-set-id", "not an NF Set ID (TS 23.003 §28.12)"))
+                })
+                .transpose()?,
             ue_identities: [
                 ("imsiRanges", "imsi"),
                 ("imsPrivateIdentityRanges", "ims-private-identity"),
@@ -250,6 +261,7 @@ impl Search {
             && self.dnn_matches(doc)
             && self.tai_matches(doc)
             && self.amf_matches(doc)
+            && self.set_matches(doc)
             && self.identity_matches(doc)
             && self.subscriber_matches(doc);
         matches && self.select_services(doc, authorize)
@@ -291,6 +303,19 @@ impl Search {
                                 && same(&served["amfId"], g["amfId"].as_str().unwrap_or_default())
                         })
                 })
+        })
+    }
+
+    /// `target-nf-set-id`: one of the profile's `nfSetIdList`, as TS 23.003
+    /// §28.12 compares them (case, and an AMF Set's former encoding).
+    fn set_matches(&self, doc: &Value) -> bool {
+        self.nf_set_id.as_ref().is_none_or(|set| {
+            doc["nfSetIdList"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|s| corus_sbi::sets::same_nf_set(s, set))
         })
     }
 
@@ -815,6 +840,19 @@ mod tests {
         assert!(with(("guami", r#"{"plmnId":{"mcc":"001","mnc":"01"},"amfId":"CA0040"}"#)).amf_matches(&amf));
         assert!(!with(("guami", r#"{"plmnId":{"mcc":"001","mnc":"01"},"amfId":"ca0080"}"#)).amf_matches(&amf));
         assert!(!with(("amf-set-id", "001")).amf_matches(&json!({})), "no amfInfo");
+        // By NF Set (TS 23.003 §28.12): whatever the case, or the AMF Set's
+        // former encoding.
+        let in_set = json!({ "nfSetIdList": ["set001-regionca.amfset.5gc.mnc001.mcc001"] });
+        assert!(with(("target-nf-set-id", "set001-regionCA.amfset.5gc.mnc001.mcc001")).set_matches(&in_set));
+        assert!(with(("target-nf-set-id", "set001.regionca.amfset.5gc.mnc001.mcc001")).set_matches(&in_set));
+        assert!(!with(("target-nf-set-id", "set002-regionca.amfset.5gc.mnc001.mcc001")).set_matches(&in_set));
+        assert!(!with(("target-nf-set-id", "set001-regionca.amfset.5gc.mnc001.mcc001")).set_matches(&amf));
+        let query = [
+            ("target-nf-type", "AMF"),
+            ("requester-nf-type", "SMF"),
+            ("target-nf-set-id", "amf-1"),
+        ];
+        assert!(Search::from_query(&query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).is_err());
         assert!(with(("tai", r#"{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000001"}"#)).tai_matches(&amf));
         assert!(!with(("tai", r#"{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000002"}"#)).tai_matches(&amf));
         assert!(

@@ -1113,10 +1113,16 @@ where
     events::Events::start(&amf);
     let reporter = amf.clone();
     let report = tokio::spawn(async move { reporter.report_nssai_availability().await });
+    let learner = amf.clone();
+    let set_recovery = tokio::spawn(async move { learner.learn_set_recovery_time().await });
     let registration = amf.config.nrf.as_ref().zip(amf.nrf.clone()).map(|(nrf_config, nrf)| {
         let mut profile = nf_profile(amf.nf_instance_id, "AMF", advertised(nrf_config, local), SERVICES);
         profile.amf_info = Some(amf_info(&amf.config));
-        Registration::start(nrf, profile)
+        // Its AMF Set (TS 23.501 §5.21.3; ADR 0024), which consumers bind
+        // to and discover by.
+        let mut doc = serde_json::to_value(&profile).expect("a profile serializes");
+        doc["nfSetIdList"] = json!([amf.nf_set_id()]);
+        Registration::start(nrf, serde_json::from_value(doc).expect("the profile fits its model"))
     });
     tracing::info!(addr = %local, nf_instance_id = %amf.nf_instance_id, "AMF serving SBI");
     let result = corus_sbi::server::serve(
@@ -1130,6 +1136,7 @@ where
     )
     .await;
     report.abort();
+    set_recovery.abort();
     if let Some(registration) = registration {
         registration.stop().await;
     }
