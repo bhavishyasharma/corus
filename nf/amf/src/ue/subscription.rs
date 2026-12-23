@@ -29,6 +29,10 @@ pub struct Subscription {
     /// authentication and authorization (`requiredAuthnAuthz`, TS 29.503
     /// `AdditionalSnssaiData`).
     pub nssaa_slices: Vec<SNssai>,
+    /// Steering of roaming information and a UE parameters update from the
+    /// UDM, for the UE ([`super::ue_update`]); taken once sent.
+    pub sor: Option<super::ue_update::Delivery>,
+    pub upu: Option<super::ue_update::Delivery>,
 }
 
 fn snssai(v: &Value) -> Option<SNssai> {
@@ -123,6 +127,8 @@ impl Subscription {
             dnns,
             msisdn,
             restrictions: MobilityRestrictions::from_am(am),
+            sor: am.get("sorInfo").and_then(super::ue_update::sor_delivery),
+            upu: am.get("upuInfo").and_then(super::ue_update::upu_delivery),
         }
     }
 

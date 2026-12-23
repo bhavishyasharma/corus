@@ -65,6 +65,8 @@ impl Ue {
         let restrictions = self.restrictions().cloned();
         let ladns = self.ladns();
         self.subscription = Some(subscription);
+        // Sent once the UE is connected (registered loop).
+        self.take_ue_updates();
         self.select_slices().await;
         let now_allowed = self.allowed_nssai();
         let now_ambr = self.ue_ambr();

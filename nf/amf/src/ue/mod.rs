@@ -28,6 +28,7 @@ mod sms;
 pub mod subscription;
 mod takeover;
 mod transfer;
+pub mod ue_update;
 mod update;
 
 pub use deregistration::Deregistration;
@@ -345,6 +346,12 @@ pub(crate) struct Ue {
     nssai_due: bool,
     /// The UDM notified a change of its subscription, not yet fetched.
     subscription_stale: bool,
+    /// Steering of roaming information and a UE parameters update to send
+    /// the UE, and those sent that it is to acknowledge ([`ue_update`]).
+    sor_due: Option<ue_update::Delivery>,
+    upu_due: Option<ue_update::Delivery>,
+    sor_sent: Option<ue_update::Delivery>,
+    upu_sent: Option<ue_update::Delivery>,
     /// Its subscription at the UDM to changes of its data (URI).
     sdm_subscription: Option<String>,
     sessions: std::collections::HashMap<u8, sessions::PduSession>,
@@ -451,6 +458,10 @@ impl Ue {
             location_asked: false,
             nssai_due: false,
             subscription_stale: false,
+            sor_due: None,
+            upu_due: None,
+            sor_sent: None,
+            upu_sent: None,
             sdm_subscription: None,
             sessions: Default::default(),
             subscription: None,
@@ -1282,6 +1293,10 @@ impl Ue {
         self.guti = Some(guti.clone());
         let allowed = self.allowed_nssai();
         let mut accept = self.registration_accept(Some(&guti), false);
+        // Steering of roaming information from the UDM (TS 23.122 C.2).
+        if let Some(sor) = self.sor_for_accept() {
+            accept.ies.set(iei::SOR_TRANSPARENT_CONTAINER, sor).expect("defined");
+        }
         if kind != corus_nas::gmm::RegistrationType::INITIAL {
             accept
                 .ies
@@ -1398,6 +1413,7 @@ impl Ue {
                 )) => {}
                 Ok(Some(UeEvent::Uplink(octets))) => match self.uplink(&octets) {
                     Some(message) if matches!(message.body, GmmBody::RegistrationComplete) => {
+                        self.sor_acknowledged_in(&message);
                         tracing::info!(
                             amf_ue_ngap_id = self.amf_ue_ngap_id,
                             supi = self.supi.as_deref().unwrap_or(""),
@@ -1534,6 +1550,7 @@ impl Ue {
                     "subscription"
                 );
                 self.subscription = Some(s);
+                self.take_ue_updates();
             }
             Ok(None) => {
                 tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, %supi, "no access and mobility data at the UDM");
@@ -1762,6 +1779,7 @@ impl Ue {
                 self.subscription_changed(true).await?;
                 continue;
             }
+            self.deliver_ue_updates().await?;
             if let Some(location) = self.reported_location.take() {
                 self.located(location).await;
             }

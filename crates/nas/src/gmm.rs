@@ -83,6 +83,9 @@ pub mod iei {
     /// Service area list (TS 24.501 §9.11.3.49), in REGISTRATION ACCEPT and
     /// CONFIGURATION UPDATE COMMAND.
     pub const SERVICE_AREA_LIST: u8 = 0x27;
+    /// SOR transparent container (TS 24.501 §9.11.3.51), in REGISTRATION
+    /// ACCEPT and REGISTRATION COMPLETE.
+    pub const SOR_TRANSPARENT_CONTAINER: u8 = 0x73;
     // Configuration update command
     pub const CONFIGURATION_UPDATE_INDICATION: u8 = 0xd0;
     // Authentication
@@ -114,7 +117,9 @@ pub mod payload_container_type {
     pub const N1_SM: u8 = 0x01;
     pub const SMS: u8 = 0x02;
     pub const LPP: u8 = 0x03;
+    pub const SOR: u8 = 0x04;
     pub const UE_POLICY: u8 = 0x05;
+    pub const UE_PARAMETERS_UPDATE: u8 = 0x06;
 }
 
 /// The 5GS registration type (TS 24.501 §9.11.3.7).

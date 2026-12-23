@@ -548,13 +548,39 @@ log, so the gNB waits for an answer that never comes.
     UE-initiated location requests (payload container type location
     services message container); PWS warnings over
     NonUeN2MessageTransfer.
-- [ ] **F8** Steering of roaming (TS 23.122 Annex C, TS 24.501
+- [x] **F8** Steering of roaming (TS 23.122 Annex C, TS 24.501
   §5.5.1.2.4, TS 33.501 §6.14): the SoR transparent container from the
   UDM in REGISTRATION ACCEPT (and DL NAS TRANSPORT for SoR after
   registration), and the UE's acknowledgement in REGISTRATION COMPLETE
   to the UDM (Nudm_SDM_Info `sorAckInfo`). Needs the UDM's SoR and AUSF
   A8.
-- [ ] **F9** UE parameters update (TS 24.501 §5.4.5.3, TS 33.501 §6.15):
+  Done (`nf/amf/src/ue/ue_update.rs`): the AMF codes the UDM's `sorInfo`
+  (steering list or secured packet, or 'no change'; `ackInd`, SoR-MAC-IAUSF,
+  CounterSoR) as the container (`corus_nas::ue_update`, which the AUSF's
+  MAC input shares), puts it in the REGISTRATION ACCEPT, and passes the
+  UE's SOR-MAC-IUE from REGISTRATION COMPLETE to `PUT am-data/sor-ack`;
+  SoR that comes with a change of the data goes in DL NAS TRANSPORT
+  (payload container type 4), its acknowledgement from UL NAS TRANSPORT.
+  UDM side (`nf/udm/src/ue_update.rs`): SoR from the provisioned
+  `sorInfo` for a UE in a VPLMN, 'no change' when it expects SoR
+  (`sorInfoExpectInd`), protected by the AUSF that authenticated the UE;
+  the expected MAC in the UDR's `ue-update-confirmation-data/sor-data`,
+  checked on `sor-ack`; `POST am-data/update-sor`. Gaps: SOR-CMCI and the
+  SNPN parts (SOR-SNPN-SI); no SOR-AF; the AMF reads the data at every
+  initial registration, so it never needs `update-sor`; the
+  `sorTransparentSupport` feature is not negotiated; what is due or
+  awaits an acknowledgement is not kept in the UDSF or moved to another
+  AMF; no `ueNotReachable` indication.
+- [x] **F9** UE parameters update (TS 24.501 §5.4.5.3, TS 33.501 §6.15):
   the UDM's UPU transparent container in DL NAS TRANSPORT (payload
   container type UE parameters update), and the UE's acknowledgement to
   the UDM (`upuAck`). Needs the UDM's UPU and AUSF A9.
+  Done: the UDM's `upuInfo` (routing indicator, default configured NSSAI,
+  disaster roaming information, secured packet; ACK and REG) coded as the
+  container and sent in DL NAS TRANSPORT (payload container type 6) once
+  the UE is registered and connected; the UE's UPU-MAC-IUE from UL NAS
+  TRANSPORT to `PUT am-data/upu-ack`. The UDM sends the provisioned
+  `upuInfo` until the UE acknowledges it (or once, without ACK), with the
+  expected MAC in `ue-update-confirmation-data/upu-data`. Gaps as F8
+  (not kept in the UDSF; no `upuTransparentSupport`); the AMF does not
+  act on REG (the UE re-registers by itself).

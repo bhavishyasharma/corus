@@ -6,3 +6,4 @@ Each package version lists what changed in the package's constituents.
 - First package: the VNFD (SOL 001 V5.4.1), the Helm chart of the UDR
   worker, its ConfigMap (the managed objects) and the store (PostgreSQL
   17, the UDR's data), the corus-udr image.
+- UE update confirmation data: sor-data and upu-data (TS 29.505).

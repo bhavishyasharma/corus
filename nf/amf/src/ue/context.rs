@@ -455,6 +455,9 @@ impl Ue {
             msisdn: c["gpsiList"][0].as_str().map(str::to_string),
             restrictions: super::restrictions::MobilityRestrictions::from_ue_context(c),
             nssaa_slices: snssais(&s["nssaaSlices"]),
+            // Taken when the subscription was read, not kept.
+            sor: None,
+            upu: None,
         });
         let am_policy = c["pcfAmPolicyUri"].as_str().map(|uri| AmPolicy {
             uri: uri.to_string(),

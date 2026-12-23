@@ -108,8 +108,7 @@ the items for what changed.)
   and incremented with K_AUSF), and SoR-XMAC-I_UE when an
   acknowledgement is asked; 404 without a K_AUSF. The service in the NF
   profile, `nausf-sorprotection` for the UDM in the authorization policy.
-  UDM side: the UDM has no SoR yet (Nudm_SDM `sor-data`, `sorAckInfo`);
-  AMF side: AMF F8.
+  UDM and AMF side: AMF F8 (the UDM uses it since 1c833d9).
   Done, from TS 33.501 V18.6.0 (Annex A.17, A.18, §6.14.2.1), TS 24.501
   V18.7.0 (§9.11.3.51) and TS 31.102 V17.10.0 (§4.2.5): CounterSoR starts
   at 1 with each K_AUSF (0 is never used) and steps with each MAC. P2 is
@@ -124,7 +123,7 @@ the items for what changed.)
 - [x] **A9** Nausf_UPUProtection (TS 33.501 §6.15, Annex A; TS 29.509
   §5.4, `POST /nausf-upuprotection/v1/{supi}/ue-upu`): UPU-MAC-I_AUSF and
   UPU-XMAC-I_UE from `UpuInfo` with K_AUSF and CounterUPU, as A8. UDM
-  side: no UPU yet (Nudm_SDM notification and `upuAck`); AMF side: AMF F9.
+  and AMF side: AMF F9.
   Done, from TS 33.501 Annex A.19, A.20, §6.15.2.1 and TS 24.501
   §9.11.3.53A: P0 is `upuTransparentInfo` as given, else the UE
   parameters update list the AUSF encodes from `upuDataList`: secured

@@ -5,3 +5,6 @@ Each package version lists what changed in the package's constituents.
 0.1.0
 - First package: the VNFD (SOL 001 V5.4.1), the Helm chart of the AMF
   worker and its ConfigMap (the managed objects), the corus-amf image.
+- Steering of roaming information and UE parameters updates from the
+  UDM go to the UE, and its acknowledgements back (TS 23.122 Annex C,
+  TS 23.502 §4.20).

@@ -89,6 +89,10 @@ impl Ue {
         if kind == payload_container_type::LPP {
             return self.lpp_from_ue(&ies, payload).await;
         }
+        if kind == payload_container_type::SOR || kind == payload_container_type::UE_PARAMETERS_UPDATE {
+            self.ue_update_from_ue(kind, &payload);
+            return Ok(());
+        }
         if kind != payload_container_type::N1_SM {
             return self.not_forwarded(kind, payload).await;
         }

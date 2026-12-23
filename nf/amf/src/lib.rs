@@ -744,6 +744,18 @@ impl Amf {
             .context("no UDM found through the NRF")
     }
 
+    /// Pass the UE's acknowledgement of steering of roaming information or
+    /// a UE parameters update to the UDM (Nudm_SDM_Info, TS 29.503
+    /// §5.2.2.6.2, §5.2.2.6.3): `resource` `sor-ack` or `upu-ack`.
+    pub(crate) async fn udm_acknowledge(&self, supi: &str, resource: &str, body: &Value) -> anyhow::Result<()> {
+        let root = self.udm_api_root().await?;
+        self.client
+            .put::<_, Value>(&format!("{root}/nudm-sdm/v2/{supi}/am-data/{resource}"), body)
+            .await
+            .map_err(describe)?;
+        Ok(())
+    }
+
     /// Register as the UE's AMF for 3GPP access at the UDM (Nudm_UECM,
     /// TS 29.503 §5.3.2.2.2), so that the UDM finds this AMF, as for event
     /// exposure.

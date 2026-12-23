@@ -2,8 +2,9 @@
 //!
 //! Implemented so far: `Nudm_SubscriberDataManagement` for access and
 //! mobility, SMF selection and session management data ([`sdm`]), with
-//! subscriptions to their changes ([`sdm_subscriptions`]), and the
-//! `Nudm_UEAuthentication` service ([`ueau`]):
+//! subscriptions to their changes ([`sdm_subscriptions`]), steering of
+//! roaming information and UE parameters updates in them ([`ue_update`]),
+//! and the `Nudm_UEAuthentication` service ([`ueau`]):
 //! 5G-AKA authentication vectors with SQN management and resynchronisation,
 //! and authentication result recording; `Nudm_UEContextManagement` for the
 //! AMF of 3GPP access and the SMFs of PDU sessions ([`uecm`]); and
