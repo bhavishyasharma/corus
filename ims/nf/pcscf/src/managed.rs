@@ -111,7 +111,6 @@ mod tests {
             listen: Listen {
                 any: true,
                 ports: [("sip".to_string(), 5060), ("sbi".to_string(), 7796)].into(),
-                ..Listen::default()
             },
             ..Settings::default()
         };
