@@ -11,11 +11,15 @@
 //! (§5.10.4.3). The tokens carry what they hide, so the IBCF keeps no
 //! state for them (§5.10.4.1 NOTE 2).
 //!
-//! An entry is the home network's if its host is one of the `home`
-//! addresses or in one of the configured domains, and it is not the
-//! IBCF's own: that stays in the clear. A route set is made from
-//! Record-Route, so Route and Record-Route tokens open as each other; a
-//! Via token opens only as a Via.
+//! An entry is the home network's if its host is a home address (as the
+//! IBCF tells them from its peers') or in one of the configured domains,
+//! and it is not the IBCF's own: that stays in the clear. A route set is
+//! made from Record-Route, so Route and Record-Route tokens open as each
+//! other; a Via token opens only as a Via. A callee's route set is the
+//! Record-Route as it is, a caller's the Record-Route reversed (RFC 3261
+//! §12.1.1, §12.1.2), so a run hidden in a response, whose Record-Route
+//! makes the caller's route set, is sealed reversed: it opens in a Route
+//! in the order the run is to be followed.
 //!
 //! Path and Service-Route pass only in REGISTER and its responses, which
 //! the IBCF does not take (no roaming through it).
@@ -23,7 +27,6 @@
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
-use corus_cscf::trust::TrustDomain;
 use corus_sip::header::same_name;
 use corus_sip::{Headers, Host, NameAddr, Uri, Via};
 use data_encoding::{Encoding, HEXLOWER_PERMISSIVE, Specification};
@@ -128,10 +131,10 @@ impl Thig {
     }
 
     /// Whether `host` is the home network's.
-    fn home_host(&self, host: &Host, home: &TrustDomain) -> bool {
+    fn home_host(&self, host: &Host, home: &dyn Fn(IpAddr) -> bool) -> bool {
         match host {
-            Host::V4(a) => home.trusts(IpAddr::V4(*a)),
-            Host::V6(a) => home.trusts(IpAddr::V6(*a)),
+            Host::V4(a) => home(IpAddr::V4(*a)),
+            Host::V6(a) => home(IpAddr::V6(*a)),
             Host::Name(n) => {
                 let n = n.to_ascii_lowercase();
                 self.domains.iter().any(|d| n == *d || n.ends_with(&format!(".{d}")))
@@ -194,10 +197,20 @@ impl Thig {
         String::from_utf8(plain.to_vec()).ok()
     }
 
-    /// Hides the home network's entries in what leaves it (§5.10.4.2).
-    /// `is_me` tells the IBCF's own entries; `me` is its own Route.
-    pub fn hide(&self, headers: &mut Headers, home: &TrustDomain, is_me: &dyn Fn(&Uri) -> bool, me: &NameAddr) {
+    /// Hides the home network's entries in what leaves it (§5.10.4.2):
+    /// a request's, or a response's if `response`. `home` tells the home
+    /// network's addresses, `is_me` the IBCF's own entries; `me` is its
+    /// own Route.
+    pub fn hide(
+        &self,
+        headers: &mut Headers,
+        response: bool,
+        home: &dyn Fn(IpAddr) -> bool,
+        is_me: &dyn Fn(&Uri) -> bool,
+        me: &NameAddr,
+    ) {
         for name in HIDDEN {
+            let reversed = response && same_name(name, "Record-Route");
             let entries: Vec<String> = headers.list(name).map(str::to_string).collect();
             if entries.is_empty() {
                 continue;
@@ -210,7 +223,11 @@ impl Thig {
                 if run.is_empty() {
                     return;
                 }
-                let Some(host) = self.seal(name, &run.join(", ")) else {
+                let mut sealed = run.clone();
+                if reversed {
+                    sealed.reverse();
+                }
+                let Some(host) = self.seal(name, &sealed.join(", ")) else {
                     tracing::warn!(
                         header = name,
                         "a token could not be made; the entries are left as they are"
@@ -288,6 +305,7 @@ impl Thig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use corus_cscf::trust::TrustDomain;
 
     fn thig() -> Thig {
         Thig::new(&config::Thig {
@@ -321,7 +339,7 @@ mod tests {
             "<sip:scscf1.home1.net;lr>, <sip:as1.foreign.net;lr>, <sip:scscf1.home1.net;lr>, <sip:pcscf1.home1.net;lr>",
         );
         let before = h.clone();
-        t.hide(&mut h, &home, &is_me, &me());
+        t.hide(&mut h, false, &|ip| home.trusts(ip), &is_me, &me());
 
         // Consecutive entries, across header lines, make one token; the
         // UE's stays (NOTE 3).
@@ -355,7 +373,7 @@ mod tests {
             "<sip:scscf1.home1.net;lr>, <sip:ibcf1.home1.net;lr>, <sip:as1.foreign.net;lr>",
         );
         h.push("Route", "<sip:as1.foreign.net;lr>, <sip:scscf1.home1.net;lr>");
-        t.hide(&mut h, &home, &is_me, &me());
+        t.hide(&mut h, false, &|ip| home.trusts(ip), &is_me, &me());
         let rr: Vec<&str> = h.list("Record-Route").collect();
         assert!(rr[0].starts_with("<sip:thig-"));
         assert_eq!(rr[1], "<sip:ibcf1.home1.net;lr>");
@@ -372,7 +390,7 @@ mod tests {
         let t = thig();
         let mut h = Headers::default();
         h.push("Record-Route", "<sip:scscf1.home1.net;lr>");
-        t.hide(&mut h, &TrustDomain::default(), &is_me, &me());
+        t.hide(&mut h, false, &|_| false, &is_me, &me());
         let token = h.get("Record-Route").unwrap().to_string();
 
         // A Record-Route token comes back in a Route set, without its
@@ -398,6 +416,36 @@ mod tests {
         h2.push("Route", token.as_str());
         other.reveal(&mut h2);
         assert_eq!(h2.get("Route"), Some(token.as_str()));
+    }
+
+    /// A run hidden in a response's Record-Route opens, in the caller's
+    /// Route, in the order the caller follows it: the Record-Route's
+    /// reversed.
+    #[test]
+    fn a_callers_route_opens_in_its_order() {
+        let t = thig();
+        let mut h = Headers::default();
+        h.push(
+            "Record-Route",
+            "<sip:pcscf1.home1.net;lr>, <sip:scscf1.home1.net;lr>, <sip:ibcf1.home1.net;lr>",
+        );
+        t.hide(&mut h, true, &|_| false, &is_me, &me());
+        let rr: Vec<String> = h.list("Record-Route").map(str::to_string).collect();
+        assert_eq!(rr.len(), 2);
+        // The caller's route set: the Record-Route reversed.
+        let mut route = Headers::default();
+        for entry in rr.iter().rev() {
+            route.push("Route", entry.split(";tokenized-by").next().unwrap());
+        }
+        t.reveal(&mut route);
+        assert_eq!(
+            route.list("Route").collect::<Vec<_>>(),
+            [
+                "<sip:ibcf1.home1.net;lr>",
+                "<sip:scscf1.home1.net;lr>",
+                "<sip:pcscf1.home1.net;lr>"
+            ]
+        );
     }
 
     #[test]

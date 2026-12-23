@@ -92,12 +92,16 @@ fn screen(headers: &mut Headers, peer: Option<&Peer>) {
 }
 
 impl Ibcf {
-    /// Topology hiding on what leaves the home network.
-    fn hide(&self, headers: &mut Headers) {
+    /// Topology hiding on what leaves the home network: a request, or a
+    /// response if `response`. A home address is one on the home side, so
+    /// that a peer inside the home network's prefixes keeps its own
+    /// entries (its Via, where its responses go).
+    fn hide(&self, headers: &mut Headers, response: bool) {
         if let Some(thig) = &self.thig {
             thig.hide(
                 headers,
-                &self.home,
+                response,
+                &|ip| matches!(self.side(ip), Some(Side::Home)),
                 &|u| self.proxy.is_me(u),
                 &self.proxy.record_route(),
             );
@@ -114,7 +118,7 @@ impl Ibcf {
     /// An ACK for a 2xx, a transaction of its own (RFC 3261 §17.1.1.3).
     async fn ack(&self, mut ack: Request, from: &SipPeer) {
         match self.side(from.addr.ip()) {
-            Some(Side::Home) => self.hide(&mut ack.headers),
+            Some(Side::Home) => self.hide(&mut ack.headers, false),
             Some(Side::Peer(_)) => self.reveal(&mut ack.headers),
             None => return,
         }
@@ -126,7 +130,7 @@ impl Ibcf {
     /// A response that matched no transaction: a 2xx retransmitted.
     async fn stray(&self, mut response: corus_sip::Response, from: &SipPeer) {
         match self.side(from.addr.ip()) {
-            Some(Side::Home) => self.hide(&mut response.headers),
+            Some(Side::Home) => self.hide(&mut response.headers, true),
             Some(Side::Peer(_)) => self.reveal(&mut response.headers),
             None => return,
         }
@@ -276,7 +280,7 @@ impl Ibcf {
                 strip_to_untrusted(&mut r.headers);
             }
             screen(&mut r.headers, Some(&screened));
-            ibcf.hide(&mut r.headers);
+            ibcf.hide(&mut r.headers, true);
         });
         let options = self.options(&request, hook);
         self.proxy.forward(server, request, vec![target], &options).await;
@@ -313,7 +317,7 @@ impl Ibcf {
             strip_to_untrusted(&mut request.headers);
         }
         screen(&mut request.headers, peer);
-        self.hide(&mut request.headers);
+        self.hide(&mut request.headers, false);
         if initial {
             tracing::info!(peer = peer.map(|p| p.name.as_str()), to = %request.uri, method = %request.method, "IBCF exit");
         }

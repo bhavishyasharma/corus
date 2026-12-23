@@ -339,7 +339,7 @@ async fn tokens_open_on_the_way_in() {
     let mut headers = corus_sip::Headers::default();
     headers.push("Record-Route", format!("<sip:scscf1.home1.net:{};lr>", icscf.port()));
     let me = corus_sip::NameAddr::parse(&format!("<sip:{};lr>", net.ibcf)).unwrap();
-    hider.hide(&mut headers, &Default::default(), &|_| false, &me);
+    hider.hide(&mut headers, false, &|_| false, &|_| false, &me);
     let token = headers
         .get("Record-Route")
         .unwrap()
@@ -361,7 +361,10 @@ async fn tokens_open_on_the_way_in() {
 
 /// Another network calls in through the IBCF and hangs up (as the lab's
 /// peer does): nothing it gets shows the home network's hosts, and its
-/// ACK and BYE reach the home side along the route it was given hidden.
+/// ACK and BYE reach the home side along the route it was given hidden,
+/// in the caller's order (the Record-Route reversed). The other network
+/// is inside the home network's prefixes, as in a cluster: its own Via is
+/// no home entry to hide, or the responses would not reach it.
 #[tokio::test]
 async fn a_peer_network_calls_in() {
     let (e, mut inbound) = endpoint().await;
@@ -373,7 +376,7 @@ async fn a_peer_network_calls_in() {
             match item {
                 Inbound::Request(server) => {
                     let r = server.request();
-                    let _ = tx.send(r.method.clone());
+                    let _ = tx.send((r.method.clone(), r.headers.list("Route").collect::<Vec<_>>().join(", ")));
                     let mut response = corus_cscf::reply(r, 200, "OK");
                     let to = r.headers.get("To").unwrap();
                     if !to.contains("tag=") {
@@ -382,25 +385,36 @@ async fn a_peer_network_calls_in() {
                     for rr in r.headers.get_all("Record-Route") {
                         response.headers.push("Record-Route", rr);
                     }
-                    // A home proxy's, nearer the callee than the IBCF's.
-                    response
-                        .headers
-                        .push_front("Record-Route", format!("<sip:scscf1.home1.net:{};lr>", home.port()));
+                    // Two home proxies', nearer the callee than the IBCF's.
+                    for proxy in ["scscf1", "pcscf1"] {
+                        response
+                            .headers
+                            .push_front("Record-Route", format!("<sip:{proxy}.home1.net:{};lr>", home.port()));
+                    }
                     response.headers.push("Contact", format!("<sip:callee@{home}>"));
                     server.respond(response);
                 }
-                Inbound::Ack(..) => {
-                    let _ = tx.send(corus_sip::Method::Ack);
+                Inbound::Ack(ack, _) => {
+                    let _ = tx.send((
+                        corus_sip::Method::Ack,
+                        ack.headers.list("Route").collect::<Vec<_>>().join(", "),
+                    ));
                 }
                 _ => {}
             }
         }
     });
-    let net = start_with("192.0.2.0/24", home, vec![peer(home, "127.0.0.1", false)], Some(thig())).await;
+    let net = start_with(
+        "127.0.0.0/8",
+        home,
+        vec![peer(home, "127.0.0.1/32", false)],
+        Some(thig()),
+    )
+    .await;
     let mut other = corus_ims_test::peer::Network::at(
         "127.0.0.1:0".parse().unwrap(),
         net.ibcf,
-        vec!["scscf1".into(), "home1".into()],
+        vec!["scscf1".into(), "pcscf1".into(), "home1".into()],
         "example.net".into(),
     )
     .await;
@@ -419,7 +433,12 @@ async fn a_peer_network_calls_in() {
     let said = said.into_inner().unwrap();
     assert!(said.contains(&"call answered, 1 tokens".to_string()), "{said:?}");
     assert!(said.contains(&"call ended".to_string()), "{said:?}");
-    for method in ["INVITE", "ACK", "BYE"] {
-        assert_eq!(at_home.recv().await.unwrap().to_string(), method);
+    let (invite, _) = at_home.recv().await.unwrap();
+    assert_eq!(invite.to_string(), "INVITE");
+    for method in ["ACK", "BYE"] {
+        let (got, route) = at_home.recv().await.unwrap();
+        assert_eq!(got.to_string(), method);
+        assert!(route.starts_with("<sip:scscf1.home1.net:"), "{method} Route: {route}");
+        assert!(route.contains("pcscf1.home1.net"), "{method} Route: {route}");
     }
 }

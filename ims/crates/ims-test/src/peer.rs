@@ -62,12 +62,24 @@ impl Network {
 
     /// Whether `headers` show the home network's topology; the number of
     /// tokens (entries with `tokenized-by`, whose hosts are opaque) they
-    /// hold otherwise.
+    /// hold otherwise. The top Via's `received` and `rport` are left out:
+    /// this network's own transport adds them, from the address the
+    /// request came from (RFC 3261 §18.2.1, RFC 3581).
     pub fn check(&self, what: &str, headers: &Headers) -> Result<usize, String> {
         let mut tokens = 0;
         for name in TOPOLOGY {
-            for entry in headers.list(name) {
-                let lower = entry.to_ascii_lowercase();
+            for (i, entry) in headers.list(name).enumerate() {
+                let mut lower = entry.to_ascii_lowercase();
+                if i == 0 && *name == "Via" {
+                    lower = lower
+                        .split(';')
+                        .filter(|p| {
+                            let key = p.split('=').next().unwrap_or_default().trim();
+                            key != "received" && key != "rport"
+                        })
+                        .collect::<Vec<_>>()
+                        .join(";");
+                }
                 if lower.contains("tokenized-by=") {
                     tokens += 1;
                 } else if let Some(h) = self.hidden.iter().find(|h| shows(&lower, &h.to_ascii_lowercase())) {
@@ -217,7 +229,7 @@ fn shows(entry: &str, hidden: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::shows;
+    use super::{Headers, Network, shows};
 
     #[test]
     fn whole_hosts_only() {
@@ -228,5 +240,27 @@ mod tests {
         assert!(!shows("<sip:xscscf.ims.example;lr>", "scscf.ims.example"));
         assert!(shows("<sip:127.0.0.1:6060;lr>", ":6060"));
         assert!(!shows("<sip:127.0.0.1:60601;lr>", ":6060"));
+    }
+
+    /// The address the top Via's request came from is this network's own
+    /// knowledge, not the home network's topology shown; below the top,
+    /// it is.
+    #[tokio::test]
+    async fn where_a_request_came_from_is_no_leak() {
+        let n = Network::at(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:5060".parse().unwrap(),
+            vec!["10.42.0.15".into()],
+            "peer.example.net".into(),
+        )
+        .await;
+        let mut h = Headers::default();
+        h.push(
+            "Via",
+            "SIP/2.0/UDP 0.0.0.0:5060;branch=z9hG4bK1;rport=5060;received=10.42.0.15",
+        );
+        assert_eq!(n.check("INVITE", &h), Ok(0));
+        h.push("Via", "SIP/2.0/UDP 10.42.0.9:5060;branch=z9hG4bK0;received=10.42.0.15");
+        assert!(n.check("INVITE", &h).is_err());
     }
 }
