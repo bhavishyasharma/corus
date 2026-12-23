@@ -572,6 +572,9 @@ impl Ue {
                 self.amf
                     .events
                     .deregistered(&self.amf.nf_instance_id.to_string(), supi, reason);
+                if !self.unauthenticated {
+                    self.deregister_at_ausf(supi).await;
+                }
                 if self.udm_registered {
                     self.purge_at_udm(supi).await;
                 }
@@ -698,6 +701,15 @@ impl Ue {
             Err(e) => tracing::warn!(%supi, error = %e, "purging the UE context at the UDM failed"),
         }
         self.udm_registered = false;
+    }
+
+    /// Tell the AUSF the deregistered UE's K_AUSF can go (AMF U5); a
+    /// failure is logged.
+    async fn deregister_at_ausf(&self, supi: &str) {
+        match self.amf.ausf_deregister(supi).await {
+            Ok(()) => tracing::debug!(%supi, "UE deregistered at the AUSF"),
+            Err(e) => tracing::warn!(%supi, error = %e, "deregistering the UE at the AUSF failed"),
+        }
     }
 
     // ---- Registration ----------------------------------------------------

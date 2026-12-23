@@ -7,6 +7,7 @@
 
 pub mod akma;
 pub mod config;
+pub mod keys;
 pub mod managed;
 pub mod serving_network;
 pub mod ueauth;
@@ -38,6 +39,8 @@ pub struct Ausf {
     pub client: SbiClient,
     pub nrf: Option<NrfClient>,
     contexts: ueauth::Contexts,
+    /// The latest K_AUSF of each SUPI.
+    pub keys: keys::Keys,
 }
 
 impl Ausf {
@@ -102,6 +105,7 @@ where
         client,
         nrf,
         contexts: Default::default(),
+        keys: Default::default(),
     });
     tracing::info!(addr = %local, %nf_instance_id, "AUSF serving SBI");
     let result = corus_sbi::server::serve(listener, ueauth::router(ausf), shutdown).await;

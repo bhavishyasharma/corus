@@ -55,6 +55,26 @@ async fn deregistration_purges_the_ue_context() {
     gnb.ue_context_release_complete(amf_id, RAN_ID).await;
     let purged = until_purged(&core).await;
     assert_eq!(purged["amfInstanceId"], core.amf.nf_instance_id.to_string());
+
+    // Before that, the AUSF was told (AMF U5): it has no K_AUSF left for
+    // the UE.
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let ausf = corus_sbi::nrf::NrfClient::new(client.clone(), &core.nrf.api_root)
+        .discover_api_root("AUSF", "AMF", "nausf-auth")
+        .await
+        .unwrap()
+        .unwrap();
+    let err = client
+        .post::<_, Value>(
+            &format!("{ausf}/nausf-auth/v1/ue-authentications/deregister"),
+            &serde_json::json!({ "supi": SUPI }),
+        )
+        .await
+        .unwrap_err();
+    let corus_sbi::client::ClientError::Problem(problem) = err else {
+        panic!("{err}")
+    };
+    assert_eq!(problem.status, http::StatusCode::NOT_FOUND);
 }
 
 /// A registration rejected after the UECM registration (no slice served)

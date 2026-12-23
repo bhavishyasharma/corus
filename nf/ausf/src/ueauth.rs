@@ -18,7 +18,7 @@ use corus_crypto::kdf;
 use corus_sbi::client::ClientError;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
-    AuthenticationInfo, ConfirmationData, ConfirmationDataResponse, EapSession, UeAuthenticationCtx,
+    AuthenticationInfo, ConfirmationData, ConfirmationDataResponse, DeregistrationInfo, EapSession, UeAuthenticationCtx,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
@@ -125,6 +125,7 @@ pub struct Contexts(Mutex<HashMap<Uuid, AuthContext>>);
 pub fn router(ausf: Arc<Ausf>) -> Router {
     Router::new()
         .route(&format!("{BASE_PATH}/ue-authentications"), post(authenticate))
+        .route(&format!("{BASE_PATH}/ue-authentications/deregister"), post(deregister))
         .route(
             &format!("{BASE_PATH}/ue-authentications/{{authCtxId}}/5g-aka-confirmation"),
             put(confirm).delete(remove),
@@ -261,6 +262,7 @@ async fn confirm(
     }
 
     let response = if success {
+        ausf.keys.keep(&supi, kausf, &serving_network_name, id).await;
         tracing::info!(%supi, auth_ctx_id = %id, "5G-AKA succeeded");
         if let Some(rid) = &akma {
             ausf.register_akma(&supi, &kausf, rid, &serving_network_name).await;
@@ -357,6 +359,7 @@ async fn eap_session(
         ctx.confirmed = Some((success, event_uri));
     }
     if success {
+        ausf.keys.keep(&supi, kausf, &serving_network_name, id).await;
         tracing::info!(%supi, auth_ctx_id = %id, "EAP-AKA' succeeded");
         if let Some(rid) = &akma {
             ausf.register_akma(&supi, &kausf, rid, &serving_network_name).await;
@@ -396,14 +399,39 @@ fn incomplete(who: &str) -> SbiError {
 
 /// `DELETE /ue-authentications/{authCtxId}/5g-aka-confirmation` or
 /// `/eap-session`: the SEAF withdraws a result (TS 29.509 §5.2.2.2.3),
-/// which is withdrawn at the UDM too.
+/// which is withdrawn at the UDM too, with the K_AUSF it gave.
 async fn remove(State(ausf): State<Arc<Ausf>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
     let id = parse_id(&id)?;
     let ctx = ausf.contexts.0.lock().await.remove(&id).ok_or_else(|| not_found(id))?;
+    ausf.keys.withdraw(&ctx.supi, id).await;
     if let (Some((_, Some(event_uri))), supi) = (&ctx.confirmed, &ctx.supi) {
         ausf.withdraw_at_udm(supi, event_uri, &ctx.serving_network_name, ctx.method.auth_type())
             .await;
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /ue-authentications/deregister` (Nausf_UEAuthentication_Deregister,
+/// TS 29.509): the UE is deregistered; the AUSF drops its K_AUSF and its
+/// authentications in progress. 404 when it has neither.
+async fn deregister(
+    State(ausf): State<Arc<Ausf>>,
+    Json(info): Json<DeregistrationInfo>,
+) -> Result<StatusCode, SbiError> {
+    let supi = info.supi.to_string();
+    let had_key = ausf.keys.forget(&supi).await;
+    let mut contexts = ausf.contexts.0.lock().await;
+    let before = contexts.len();
+    contexts.retain(|_, ctx| ctx.supi != supi);
+    let had_contexts = contexts.len() < before;
+    drop(contexts);
+    if !(had_key || had_contexts) {
+        return Err(SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
+            format!("no security context for {supi}"),
+        ));
+    }
+    tracing::info!(%supi, "deregistered: K_AUSF dropped");
     Ok(StatusCode::NO_CONTENT)
 }
 

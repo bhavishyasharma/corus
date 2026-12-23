@@ -31,17 +31,19 @@ configured or the first `nudm-ueau` the NRF gives.
   (NF roadmap #17).
   Done: the PLMNs are `plmnInfoList` (`plmn-list` in TOML); with none
   configured any name is taken, with a warning at start.
-- [ ] **A2** Keep K_AUSF (TS 33.501 §6.14, §6.15; TS 33.535 §6.1): after a
+- [x] **A2** Keep K_AUSF (TS 33.501 §6.14, §6.15; TS 33.535 §6.1): after a
   successful authentication (5G-AKA or EAP-AKA') the AUSF keeps the
   SUPI's latest K_AUSF, replacing the one before, with the SoR and UPU
   counters reset. Today K_AUSF goes with the context after 5 minutes, so
   nothing that needs it (A8, A9, A12) can work. A failed authentication
   leaves the kept K_AUSF unchanged.
-- [ ] **A3** Nausf_UEAuthentication_Deregister (TS 29.509,
+  Done (in memory until A7): a SEAF's DELETE of a result drops the
+  K_AUSF it gave.
+- [x] **A3** Nausf_UEAuthentication_Deregister (TS 29.509,
   `POST /ue-authentications/deregister` with `DeregistrationInfo`): the
   AUSF drops the SUPI's K_AUSF and its authentication contexts; 204, or
   404 `CONTEXT_NOT_FOUND` with nothing to drop. Today the path is
-  unrouted (404 without a cause). AMF side: AMF U5.
+  unrouted (404 without a cause). AMF side: AMF U5 (done with it).
 - [ ] **A4** Error causes (TS 29.509 §6.1.7, TS 29.500 Table 5.2.7.2-1):
   a UDM that cannot be reached or answers with a server error gives 504
   `UPSTREAM_SERVER_ERROR` (today 500 `SYSTEM_FAILURE`); an unknown or

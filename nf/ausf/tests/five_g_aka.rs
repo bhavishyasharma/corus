@@ -418,3 +418,37 @@ async fn unauthorized_serving_network_is_refused() {
     // The home network's own name still works.
     assert_eq!(core.authenticate(SUCI).await.unwrap().status, StatusCode::CREATED);
 }
+
+/// Nausf_UEAuthentication_Deregister (TS 29.509): the AUSF drops the K_AUSF
+/// of the UE's authentication; with nothing to drop, 404.
+#[tokio::test]
+async fn deregister_drops_the_security_context() {
+    let core = Core::start().await;
+    core.provision().await;
+    let deregister = || async {
+        core.client
+            .post::<_, Value>(
+                &format!("{}/ue-authentications/deregister", core.ausf),
+                &json!({ "supi": SUPI }),
+            )
+            .await
+    };
+    let err = problem(deregister().await.unwrap_err());
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    assert_eq!(err.cause(), Some("CONTEXT_NOT_FOUND"));
+
+    let ctx = core.authenticate(SUCI).await.unwrap().body.unwrap();
+    let data = &ctx["5gAuthData"];
+    let (res_star, _) = ue(data["rand"].as_str().unwrap(), data["autn"].as_str().unwrap());
+    let href = ctx["_links"]["5g-aka"]["href"].as_str().unwrap();
+    assert_eq!(
+        core.confirm(href, &res_star).await.unwrap()["authResult"],
+        "AUTHENTICATION_SUCCESS"
+    );
+
+    assert_eq!(deregister().await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(problem(deregister().await.unwrap_err()).status, StatusCode::NOT_FOUND);
+    // Its authentication went with it.
+    let err = problem(core.client.delete::<Value>(href).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+}

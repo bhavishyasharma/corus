@@ -812,6 +812,25 @@ impl Amf {
         Ok(())
     }
 
+    /// Tell the AUSF the UE is deregistered (Nausf_UEAuthentication_Deregister,
+    /// TS 29.509), so that it drops the UE's K_AUSF. An AUSF that kept
+    /// nothing for the UE (404) is not a failure.
+    pub(crate) async fn ausf_deregister(&self, supi: &str) -> anyhow::Result<()> {
+        let root = self.ausf_api_root().await?;
+        match self
+            .client
+            .post::<_, Value>(
+                &format!("{root}/nausf-auth/v1/ue-authentications/deregister"),
+                &json!({ "supi": supi }),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(ClientError::Problem(p)) if p.status == http::StatusCode::NOT_FOUND => Ok(()),
+            Err(e) => Err(describe(e)),
+        }
+    }
+
     /// Subscribe to changes of the UE's access and mobility and SMF
     /// selection data (Nudm_SDM_Subscribe, TS 29.503 §5.2.2.3): the
     /// subscription's URI.

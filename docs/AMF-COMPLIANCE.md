@@ -221,10 +221,13 @@ log, so the gNB waits for an answer that never comes.
   has no NF profile attribute to carry it: `NFService` lists versions and
   features, not operations, and the operations each NF type may use are
   the authorization policy's (`allowedOperationsPerNfType`), already set.
-- [ ] **U5** Nausf_UEAuthentication_Deregister (TS 29.509,
+- [x] **U5** Nausf_UEAuthentication_Deregister (TS 29.509,
   `/ue-authentications/deregister`): when the UE's context goes (where
   U3 purges it at the UDM), the AMF tells the AUSF that authenticated the
   UE, which drops its K_AUSF; a failure is logged. AUSF side: AUSF A3.
+  Done: not for a UE that moved to another AMF or registered
+  unauthenticated for emergency; the AUSF is the configured or discovered
+  one until U6.
 - [ ] **U6** AUSF selection (TS 23.501 §6.3.4): discover the AUSF by the
   SUCI's routing indicator (`routing-indicator`), or by the SUPI for a UE
   known by its 5G-GUTI, not the first `nausf-auth`; a configured AUSF
