@@ -35,6 +35,9 @@ pub const BASE_PATH: &str = "/nausf-auth/v1";
 #[derive(Debug)]
 struct AuthContext {
     supi: String,
+    /// The apiRoot of the UDM that gave the vector, which gets the result
+    /// and any resynchronisation.
+    udm: String,
     serving_network_name: String,
     method: Method,
     created: Instant,
@@ -150,8 +153,16 @@ async fn authenticate(
         tracing::warn!(%supi_or_suci, serving_network_name, "serving network not authorized");
         return Err(e);
     }
+    let udm = ausf
+        .udm_api_root(&crate::Subscriber {
+            supi_or_suci: &supi_or_suci,
+            routing_indicator: info.routing_indicator.as_deref().map(String::as_str),
+            udm_group_id: info.udm_group_id.as_deref().map(String::as_str),
+        })
+        .await?;
     let result = ausf
         .generate_auth_data(
+            &udm,
             &supi_or_suci,
             &serving_network_name,
             info.resynchronization_info.as_ref().map(|r| json!(r)),
@@ -214,6 +225,7 @@ async fn authenticate(
             id,
             AuthContext {
                 supi: supi.clone(),
+                udm,
                 serving_network_name: serving_network_name.clone(),
                 method,
                 created: Instant::now(),
@@ -250,13 +262,18 @@ async fn confirm(
     };
     let expired = ctx.created.elapsed() >= ausf.config.context_lifetime();
     let success = !expired && res_star.is_some_and(|r| bool::from(r.ct_eq(xres_star)));
-    let (supi, serving_network_name, kausf) = (ctx.supi.clone(), ctx.serving_network_name.clone(), *kausf);
+    let (supi, udm, serving_network_name, kausf) = (
+        ctx.supi.clone(),
+        ctx.udm.clone(),
+        ctx.serving_network_name.clone(),
+        *kausf,
+    );
     let akma = ctx.akma.clone();
     ctx.confirmed = Some((success, None));
     drop(contexts);
 
     let event_uri = ausf
-        .report_to_udm(&supi, &serving_network_name, "5G_AKA", success)
+        .report_to_udm(&udm, &supi, &serving_network_name, "5G_AKA", success)
         .await;
     if let Some(ctx) = ausf.contexts.0.lock().await.get_mut(&id) {
         ctx.confirmed = Some((success, event_uri));
@@ -313,7 +330,7 @@ async fn eap_session(
     let Method::EapAkaPrime(state) = &mut ctx.method else {
         return Err(not_found(id));
     };
-    let (supi, serving_network_name) = (ctx.supi.clone(), ctx.serving_network_name.clone());
+    let (supi, udm, serving_network_name) = (ctx.supi.clone(), ctx.udm.clone(), ctx.serving_network_name.clone());
     let answer = packet.filter(|p| p.code == eap::code::RESPONSE && p.identifier == state.identifier);
     let subtype = answer.as_ref().and_then(Packet::subtype);
 
@@ -328,7 +345,7 @@ async fn eap_session(
         tracing::info!(%supi, auth_ctx_id = %id, "EAP-AKA' synchronization failure; resynchronising");
         let resync = json!({ "rand": hex::encode(rand), "auts": hex::encode(auts) });
         let result = ausf
-            .generate_auth_data(&supi, &serving_network_name, Some(resync))
+            .generate_auth_data(&udm, &supi, &serving_network_name, Some(resync))
             .await?;
         let vector = EapVector::from_json(&result["authenticationVector"]).ok_or_else(|| incomplete(&supi))?;
         let mut contexts = ausf.contexts.0.lock().await;
@@ -362,7 +379,7 @@ async fn eap_session(
     drop(contexts);
 
     let event_uri = ausf
-        .report_to_udm(&supi, &serving_network_name, "EAP_AKA_PRIME", success)
+        .report_to_udm(&udm, &supi, &serving_network_name, "EAP_AKA_PRIME", success)
         .await;
     if let Some(ctx) = ausf.contexts.0.lock().await.get_mut(&id) {
         ctx.confirmed = Some((success, event_uri));
@@ -450,11 +467,11 @@ impl Ausf {
     /// 404 USER_NOT_FOUND) go back to the SEAF as is.
     async fn generate_auth_data(
         &self,
+        udm: &str,
         supi_or_suci: &str,
         serving_network_name: &str,
         resync: Option<Value>,
     ) -> Result<Value, SbiError> {
-        let udm = self.udm_api_root().await?;
         let mut request = json!({
             "servingNetworkName": serving_network_name,
             "ausfInstanceId": self.nf_instance_id,
@@ -477,12 +494,12 @@ impl Ausf {
     /// auth-event's URI.
     async fn report_to_udm(
         &self,
+        udm: &str,
         supi: &str,
         serving_network_name: &str,
         auth_type: &str,
         success: bool,
     ) -> Option<String> {
-        let udm = self.udm_api_root().await.ok()?;
         let event = self.auth_event(serving_network_name, auth_type, success, false);
         match self
             .client

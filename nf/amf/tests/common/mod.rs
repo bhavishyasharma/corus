@@ -600,8 +600,11 @@ impl Core {
         };
         tokio::spawn(corus_udm::serve(l, udm, stopper(&mut stops)));
         let (l, _) = listener().await;
+        // Serving the test UEs' routing indicator: the AMF selects it by
+        // that (AMF U6).
         let ausf = corus_ausf::Config {
             nrf: Some(nrf.clone()),
+            ausf_info: Some(serde_json::from_value(serde_json::json!({ "routingIndicators": ["0"] })).unwrap()),
             ..Default::default()
         };
         tokio::spawn(corus_ausf::serve(l, ausf, stopper(&mut stops)));

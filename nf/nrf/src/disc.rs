@@ -54,6 +54,8 @@ const EVALUATED: &[&str] = &[
     "ims-private-identity",
     "ims-public-identity",
     "msisdn",
+    "supi",
+    "routing-indicator",
     "group-id-list",
     "limit",
     "complete-profile",
@@ -166,11 +168,15 @@ struct Search {
     /// UE identities to find an HSS by (TS 29.510 §6.2.3.2.3.1), with the
     /// `hssInfo` ranges each is looked for in.
     ue_identities: Vec<(&'static str, String)>,
-    /// `group-id-list`: NF groups the NF is to be in.
-    group_ids: Vec<String>,
     /// The HSS group the UDR maps the UE identity to, if asked
     /// (`Nudr_GroupIDmap`, TS 29.510 §5.3.2.2.2).
     mapped_group: Option<String>,
+    /// A SUPI the NF is to serve (`supiRanges`).
+    supi: Option<String>,
+    /// A SUCI's routing indicator the NF is to serve (`routingIndicators`).
+    routing_indicator: Option<String>,
+    /// NF groups (`groupId`), one of which the NF is to be in.
+    group_ids: Vec<String>,
     limit: Option<usize>,
 }
 
@@ -218,6 +224,8 @@ impl Search {
             .into_iter()
             .filter_map(|(ranges, name)| Some((ranges, query.get(name)?.clone())))
             .collect(),
+            supi: query.get("supi").cloned(),
+            routing_indicator: query.get("routing-indicator").cloned(),
             group_ids: query
                 .get("group-id-list")
                 .map(|v| v.split(',').map(str::to_string).collect())
@@ -243,7 +251,7 @@ impl Search {
             && self.tai_matches(doc)
             && self.amf_matches(doc)
             && self.identity_matches(doc)
-            && self.group_matches(doc);
+            && self.subscriber_matches(doc);
         matches && self.select_services(doc, authorize)
     }
 
@@ -329,17 +337,37 @@ impl Search {
         })
     }
 
-    /// `group-id-list`: the NF's UDM, AUSF, UDR, PCF or HSS information
-    /// names one of the groups.
-    fn group_matches(&self, doc: &Value) -> bool {
-        self.group_ids.is_empty()
-            || nf_infos(doc, &["udmInfo", "ausfInfo", "udrInfo", "pcfInfo", "hssInfo"])
+    /// The subscriber-related parameters (TS 29.510 §6.2.3.2.3.1): `supi`
+    /// against `supiRanges`, `routing-indicator` against
+    /// `routingIndicators`, `group-id-list` against `groupId`, in the NF
+    /// information of the types that have them. An NF that lists no SUPI
+    /// ranges or routing indicators serves any; one in no group is in none.
+    fn subscriber_matches(&self, doc: &Value) -> bool {
+        if self.supi.is_none() && self.routing_indicator.is_none() && self.group_ids.is_empty() {
+            return true;
+        }
+        let infos = nf_infos(doc, SUBSCRIBER_INFOS);
+        let listed = |name: &str| -> Vec<&Value> {
+            infos
                 .iter()
-                .any(|info| {
-                    info["groupId"]
-                        .as_str()
-                        .is_some_and(|g| self.group_ids.iter().any(|w| w == g))
-                })
+                .flat_map(|i| i[name].as_array().into_iter().flatten())
+                .collect()
+        };
+        let supi_ok = self.supi.as_ref().is_none_or(|supi| {
+            let ranges = listed("supiRanges");
+            ranges.is_empty() || ranges.iter().any(|r| supi_in(supi, r))
+        });
+        let ri_ok = self.routing_indicator.as_ref().is_none_or(|ri| {
+            let served = listed("routingIndicators");
+            served.is_empty() || served.iter().any(|s| s.as_str() == Some(ri.as_str()))
+        });
+        // An NF in no group is in none of those asked for.
+        let group_ok = self.group_ids.is_empty()
+            || infos
+                .iter()
+                .filter_map(|i| i["groupId"].as_str())
+                .any(|g| self.group_ids.iter().any(|w| w == g));
+        supi_ok && ri_ok && group_ok
     }
 
     /// An NF without a `plmnList` belongs to the NRF's PLMNs; if neither is
@@ -483,6 +511,37 @@ fn snssai_in(requested: &Value, served: &Value) -> bool {
     match (sd, served["sd"].as_str()) {
         (None, None) => true,
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// The NF information that may name the subscribers an NF serves.
+const SUBSCRIBER_INFOS: &[&str] = &[
+    "udmInfo",
+    "ausfInfo",
+    "udrInfo",
+    "pcfInfo",
+    "chfInfo",
+    "hssInfo",
+    "nssaafInfo",
+];
+
+/// Whether a SUPI is in a `SupiRange` (TS 29.510): between
+/// `start` and `end` (IMSI digits of the same length), or fully matching
+/// `pattern`.
+fn supi_in(supi: &str, range: &Value) -> bool {
+    if let Some(pattern) = range["pattern"].as_str() {
+        return regex::Regex::new(&format!("^(?:{pattern})$")).is_ok_and(|re| re.is_match(supi));
+    }
+    let digits = supi.strip_prefix("imsi-").unwrap_or(supi);
+    match (range["start"].as_str(), range["end"].as_str()) {
+        (Some(start), Some(end)) => {
+            digits.len() == start.len()
+                && digits.len() == end.len()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && start <= digits
+                && digits <= end
+        }
         _ => false,
     }
 }
@@ -685,6 +744,46 @@ mod tests {
             &json!({ "sst": 1, "sdRanges": [{ "start": "000100", "end": "0001FF" }] })
         ));
         assert!(snssai_in(&json!({ "sst": 1 }), &json!({ "sst": 1 })));
+    }
+
+    #[test]
+    fn subscriber_matching() {
+        let with = |params: &[(&str, &str)]| {
+            let mut query: HashMap<String, String> = [("target-nf-type", "UDM"), ("requester-nf-type", "AUSF")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            for (k, v) in params {
+                query.insert(k.to_string(), v.to_string());
+            }
+            Search::from_query(&query).unwrap()
+        };
+        let udm = json!({ "udmInfo": {
+            "groupId": "udm-a",
+            "routingIndicators": ["0", "12"],
+            "supiRanges": [
+                { "start": "001010000000000", "end": "001010000099999" },
+                { "pattern": "nai-.+@corus\\.example" },
+            ],
+        }});
+        assert!(with(&[("supi", "imsi-001010000000001")]).subscriber_matches(&udm));
+        assert!(!with(&[("supi", "imsi-001010000100000")]).subscriber_matches(&udm));
+        assert!(!with(&[("supi", "imsi-0010100000000")]).subscriber_matches(&udm));
+        assert!(with(&[("supi", "nai-ue@corus.example")]).subscriber_matches(&udm));
+        assert!(!with(&[("supi", "nai-ue@corus.example.org")]).subscriber_matches(&udm));
+        assert!(with(&[("routing-indicator", "12")]).subscriber_matches(&udm));
+        assert!(!with(&[("routing-indicator", "0012")]).subscriber_matches(&udm));
+        assert!(with(&[("group-id-list", "udm-b,udm-a")]).subscriber_matches(&udm));
+        assert!(!with(&[("group-id-list", "udm-b")]).subscriber_matches(&udm));
+        // An NF that lists no ranges or routing indicators serves any; one
+        // in no group is in none of those asked for.
+        let any = json!({ "udmInfo": {} });
+        assert!(with(&[("supi", "imsi-1"), ("routing-indicator", "7")]).subscriber_matches(&any));
+        assert!(!with(&[("group-id-list", "g")]).subscriber_matches(&any));
+        assert!(with(&[("supi", "imsi-1")]).subscriber_matches(&json!({})));
+        // In the AUSF's information too.
+        let ausf = json!({ "ausfInfo": { "routingIndicators": ["12"] } });
+        assert!(!with(&[("routing-indicator", "0")]).subscriber_matches(&ausf));
     }
 
     #[test]

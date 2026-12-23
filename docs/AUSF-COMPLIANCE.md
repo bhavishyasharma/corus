@@ -59,7 +59,7 @@ configured or the first `nudm-ueau` the NRF gives.
 
 ## P2: NF selection and state
 
-- [ ] **A5** UDM selection (TS 23.501 §6.3.8, TS 29.510 §6.2.3.2.3.1):
+- [x] **A5** UDM selection (TS 23.501 §6.3.8, TS 29.510 §6.2.3.2.3.1):
   discover the UDM by the SUCI's routing indicator (`routing-indicator`),
   the `udmGroupId` the AMF passed (`group-id-list`), or the SUPI (`supi`),
   in the home PLMN (`target-plmn-list`), not the first `nudm-ueau`. The
@@ -67,11 +67,22 @@ configured or the first `nudm-ueau` the NRF gives.
   `udmInfo` (`routingIndicators`, `groupId`, `supiRanges`), and the UDM
   advertises its `udmInfo` (from its managed objects). A UDM without
   `udmInfo` serves any.
-- [ ] **A6** AUSF selection (TS 23.501 §6.3.4, TS 29.510 `AusfInfo`): the
+  Done: the NRF evaluates `supi` (`supiRanges`: `start`/`end` IMSI
+  digits, or `pattern`), `routing-indicator` and `group-id-list` against
+  the UDM, AUSF, UDR, PCF, CHF, HSS and NSSAAF information; an NF that
+  lists none of one serves any. The UDM's `udmInfo` comes from
+  `UdmFunction.udmInfo` (TS 28.541). The AUSF asks by the routing
+  indicator the AMF gave or the SUCI's, or the SUPI, and the AMF's
+  `udmGroupId`; the UDM it got the vector from gets the result and any
+  resynchronisation. Not done: SUCIs of type NAI (no routing indicator
+  is read from them); `target-plmn-list` for the home PLMN (A13).
+- [x] **A6** AUSF selection (TS 23.501 §6.3.4, TS 29.510 `AusfInfo`): the
   AUSF advertises `ausfInfo` (`groupId`, `supiRanges`, `routingIndicators`)
   and the NRF matches `routing-indicator`, `group-id-list` and `supi`
   against it. AMF side: AMF U6 (discover by the SUCI's routing indicator;
   the 5G-GUTI case by the SUPI).
+  Done: `ausfInfo` from `AusfFunction.ausfInfo` (its `nFSrvGroupId` as
+  `groupId`), matched as in A5.
 - [ ] **A7** Authentication contexts and K_AUSF in the UDSF (TS 29.598),
   as the AMF keeps its UE contexts, so that a restarted AUSF still has
   K_AUSF and the AUSF's workers scale (`max-instances` in its VNF

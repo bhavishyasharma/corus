@@ -22,6 +22,10 @@ pub struct Config {
     /// Seconds an authentication waits for the UE's answer (default 300):
     /// an answer after that counts as a failure (TS 33.501 §6.1.3.2 step 11).
     pub auth_context_lifetime: Option<u64>,
+    /// The subscribers this AUSF serves, in its NF profile (`ausfInfo`, TS
+    /// 29.510): for AMFs to select it by SUPI, routing indicator or group.
+    /// None: it serves any.
+    pub ausf_info: Option<corus_sbi_models::NnrfNfManagementAusfInfo>,
 }
 
 /// A PLMN ID (TS 23.003 §2.2).

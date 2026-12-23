@@ -91,8 +91,15 @@ impl Core {
             stopper(&mut stops),
         ));
 
+        // The UDM serves the test's subscriber by SUPI and routing
+        // indicator, so the AUSF has to select it by them.
+        let udm_info = json!({
+            "routingIndicators": ["0000"],
+            "supiRanges": [{ "start": "001010000000000", "end": "001010000000099" }],
+        });
         let udm_config = corus_udm::Config {
             nrf: Some(nrf.clone()),
+            udm_info: Some(serde_json::from_value(udm_info).unwrap()),
             ..Default::default()
         };
         let (udm_listener, _) = listener().await;
@@ -491,4 +498,22 @@ async fn a_late_confirmation_fails() {
     let err = problem(core.confirm(href, &res_star).await.unwrap_err());
     assert_eq!(err.status, StatusCode::NOT_FOUND);
     assert_eq!(err.cause(), Some("CONTEXT_NOT_FOUND"));
+}
+
+/// The AUSF selects the UDM by the SUCI's routing indicator (TS 23.501
+/// §6.3.8): no UDM serves routing indicator 0012.
+#[tokio::test]
+async fn udm_selected_by_routing_indicator() {
+    let core = Core::start().await;
+    core.provision().await;
+    let err = problem(
+        core.authenticate("suci-0-001-01-0012-0-0-0000000001")
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(core.authenticate(SUCI).await.unwrap().status, StatusCode::CREATED);
+    assert_eq!(core.authenticate(SUPI).await.unwrap().status, StatusCode::CREATED);
+    let err = problem(core.authenticate("imsi-001010000000100").await.unwrap_err());
+    assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR, "no UDM serves that SUPI");
 }

@@ -3,6 +3,8 @@
 //!
 //! - PLMNs: `plmnInfoList`, the serving networks it authenticates for.
 //! - SBI: the `sAP` of its `ManagedNFService`s.
+//! - `ausfInfo`: the subscribers it serves, in its NF profile (its
+//!   `nFSrvGroupId` as the profile's `groupId`).
 //! - The NRF: found from `plmnInfoList` (TS 23.003 §28.3.2.3).
 //! - The home network, named in A-KIDs: the first PLMN of `plmnInfoList`.
 //! - Vendor data `corus-ausf`: a serving SCP, the UDM's and AAnF's
@@ -28,6 +30,22 @@ pub struct VsData {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Ausf;
+
+/// The NF profile's `ausfInfo` from the NRM's (TS 28.541 `AusfInfo`).
+fn ausf_info(info: Option<&serde_json::Value>) -> Result<Option<corus_sbi_models::NnrfNfManagementAusfInfo>, MnsError> {
+    let Some(info) = info else {
+        return Ok(None);
+    };
+    let mut info = info.clone();
+    if let Some(map) = info.as_object_mut()
+        && let Some(group) = map.remove("nFSrvGroupId")
+    {
+        map.insert("groupId".into(), group);
+    }
+    serde_json::from_value(info)
+        .map(Some)
+        .map_err(|e| MnsError::validation(format!("ausfInfo: {e}")))
+}
 
 /// The PLMN IDs of a `plmnInfoList`, each once.
 fn plmns(list: Option<&serde_json::Value>) -> Result<Vec<Plmn>, MnsError> {
@@ -66,6 +84,7 @@ impl Function for Ausf {
             aanf: vs.aanf,
             home_network: host::plmn(ctx.function).map(|(mcc, mnc)| HomeNetwork { mcc, mnc }),
             auth_context_lifetime: vs.auth_context_lifetime,
+            ausf_info: ausf_info(attributes(ctx.function).get("ausfInfo"))?,
         })
     }
 

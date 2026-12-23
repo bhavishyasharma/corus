@@ -139,7 +139,9 @@ where
         .and_then(|n| n.nf_instance_id)
         .unwrap_or_else(Uuid::new_v4);
     let registration = config.nrf.as_ref().zip(nrf.clone()).map(|(nrf_config, nrf)| {
-        Registration::start(nrf, nf_profile(id, "UDM", advertised(nrf_config, local), SERVICES))
+        let mut profile = nf_profile(id, "UDM", advertised(nrf_config, local), SERVICES);
+        profile.udm_info = config.udm_info.clone();
+        Registration::start(nrf, profile)
     });
 
     let udm = Arc::new(Udm::new(config, udr, client, nrf, id, suci_keys));

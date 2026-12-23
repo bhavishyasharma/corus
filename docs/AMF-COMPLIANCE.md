@@ -228,11 +228,13 @@ log, so the gNB waits for an answer that never comes.
   Done: not for a UE that moved to another AMF or registered
   unauthenticated for emergency; the AUSF is the configured or discovered
   one until U6.
-- [ ] **U6** AUSF selection (TS 23.501 §6.3.4): discover the AUSF by the
+- [x] **U6** AUSF selection (TS 23.501 §6.3.4): discover the AUSF by the
   SUCI's routing indicator (`routing-indicator`), or by the SUPI for a UE
   known by its 5G-GUTI, not the first `nausf-auth`; a configured AUSF
   still overrides it. Needs AUSF A6 (the AUSF's `ausfInfo` and the NRF
   matching it).
+  Done, for authentication and Deregister (U5); the parameters come from
+  `corus_sbi::nrf::subscriber_params`, which the AUSF uses for the UDM.
 
 ## P4: Session management relay (TS 23.502 §4.3, TS 29.502)
 

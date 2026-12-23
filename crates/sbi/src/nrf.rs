@@ -365,6 +365,42 @@ impl NrfClient {
     }
 }
 
+/// Discovery parameters for an NF serving a subscriber (TS 29.510
+/// §6.2.3.2.3.1; selection of UDM, AUSF and others by subscriber, TS 23.501
+/// §6.3): the routing indicator of a SUCI (the one given, else the SUCI's
+/// own), the SUPI itself, and the NF group if given.
+pub fn subscriber_params(
+    supi_or_suci: &str,
+    routing_indicator: Option<&str>,
+    group_id: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut params = Vec::new();
+    if supi_or_suci.starts_with("suci-") {
+        if let Some(ri) = routing_indicator
+            .map(str::to_string)
+            .or_else(|| suci_routing_indicator(supi_or_suci))
+        {
+            params.push(("routing-indicator", ri));
+        }
+    } else {
+        params.push(("supi", supi_or_suci.to_string()));
+    }
+    if let Some(group) = group_id {
+        params.push(("group-id-list", group.to_string()));
+    }
+    params
+}
+
+/// The routing indicator of an IMSI-based SUCI
+/// (`suci-0-<mcc>-<mnc>-<routing indicator>-...`, TS 29.571 `Suci`).
+fn suci_routing_indicator(suci: &str) -> Option<String> {
+    let mut fields = suci.split('-');
+    (fields.nth(1)? == "0")
+        .then(|| fields.nth(2))
+        .flatten()
+        .map(str::to_string)
+}
+
 /// A query parameter value, percent-encoded (RFC 3986 unreserved
 /// characters kept).
 pub fn percent(value: &str) -> String {

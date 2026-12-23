@@ -816,7 +816,7 @@ impl Amf {
     /// TS 29.509), so that it drops the UE's K_AUSF. An AUSF that kept
     /// nothing for the UE (404) is not a failure.
     pub(crate) async fn ausf_deregister(&self, supi: &str) -> anyhow::Result<()> {
-        let root = self.ausf_api_root().await?;
+        let root = self.ausf_api_root(supi).await?;
         match self
             .client
             .post::<_, Value>(
@@ -895,12 +895,15 @@ impl Amf {
         Ok(Some(ue::subscription::Subscription::from_json(&am, selection.as_ref())))
     }
 
-    async fn ausf_api_root(&self) -> anyhow::Result<String> {
+    /// The AUSF for a subscriber (TS 23.501 §6.3.4): configured, or else
+    /// discovered by the SUCI's routing indicator or the SUPI.
+    async fn ausf_api_root(&self, supi_or_suci: &str) -> anyhow::Result<String> {
         if let Some(root) = &self.config.ausf.api_root {
             return Ok(root.trim_end_matches('/').to_string());
         }
         let nrf = self.nrf.as_ref().context("no NRF")?;
-        nrf.discover_api_root("AUSF", "AMF", "nausf-auth")
+        let params = corus_sbi::nrf::subscriber_params(supi_or_suci, None, None);
+        nrf.discover_api_root_with("AUSF", "AMF", "nausf-auth", &params)
             .await?
             .context("no AUSF found through the NRF")
     }
@@ -912,7 +915,7 @@ impl Amf {
         serving_network_name: &str,
         resynchronization_info: Option<Value>,
     ) -> anyhow::Result<AuthContext> {
-        let root = self.ausf_api_root().await?;
+        let root = self.ausf_api_root(suci).await?;
         let mut info = json!({ "supiOrSuci": suci, "servingNetworkName": serving_network_name });
         if let Some(resync) = resynchronization_info {
             info["resynchronizationInfo"] = resync;

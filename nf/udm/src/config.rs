@@ -13,6 +13,10 @@ pub struct Config {
     /// The NRF to register with and discover the UDR through.
     pub nrf: Option<NrfConfig>,
     pub udr: UdrConfig,
+    /// The subscribers this UDM serves, in its NF profile (`udmInfo`, TS
+    /// 29.510): for AUSFs and other NFs to select it by SUPI, routing
+    /// indicator or group. None: it serves any.
+    pub udm_info: Option<corus_sbi_models::NnrfNfManagementUdmInfo>,
     /// The home network private keys that de-conceal SUCIs (TS 33.501
     /// Annex C), one `[[suci]]` table each.
     pub suci: Vec<SuciKey>,
