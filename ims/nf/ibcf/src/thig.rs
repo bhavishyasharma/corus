@@ -13,7 +13,10 @@
 //!
 //! An entry is the home network's if its host is a home address (as the
 //! IBCF tells them from its peers') or in one of the configured domains,
-//! and it is not the IBCF's own: that stays in the clear. A route set is
+//! or, for a Via, if its `received` address is a home address (a sender
+//! listening on every address names no address of its own, but the
+//! next hop recorded where it came from); and it is not the IBCF's own:
+//! that stays in the clear. A route set is
 //! made from Record-Route, so Route and Record-Route tokens open as each
 //! other; a Via token opens only as a Via. A callee's route set is the
 //! Record-Route as it is, a caller's the Record-Route reversed (RFC 3261
@@ -67,6 +70,8 @@ struct Entry {
     uri: Uri,
     /// A Via's transport.
     transport: Option<String>,
+    /// A Via's `received` address.
+    received: Option<IpAddr>,
 }
 
 fn entry(header: &str, value: &str) -> Option<Entry> {
@@ -74,10 +79,12 @@ fn entry(header: &str, value: &str) -> Option<Entry> {
         let via = Via::parse(value).ok()?;
         let port = via.port.map(|p| format!(":{p}")).unwrap_or_default();
         let uri = Uri::parse(&format!("sip:{}{port}", via.host)).ok()?;
+        let received = via.received().and_then(|r| r.parse().ok());
         Some(Entry {
             host: via.host,
             uri,
             transport: Some(via.transport),
+            received,
         })
     } else {
         let uri = NameAddr::parse(value).ok()?.uri;
@@ -86,6 +93,7 @@ fn entry(header: &str, value: &str) -> Option<Entry> {
             host,
             uri,
             transport: None,
+            received: None,
         })
     }
 }
@@ -251,8 +259,11 @@ impl Thig {
                 changed = true;
             };
             for value in entries {
-                let hidden = entry(name, &value)
-                    .filter(|e| self.home_host(&e.host, home) && !self.is_token(&e.host) && !is_me(&e.uri));
+                let hidden = entry(name, &value).filter(|e| {
+                    (self.home_host(&e.host, home) || e.received.is_some_and(home))
+                        && !self.is_token(&e.host)
+                        && !is_me(&e.uri)
+                });
                 match hidden {
                     Some(e) => {
                         if run.is_empty() {
@@ -416,6 +427,25 @@ mod tests {
         h2.push("Route", token.as_str());
         other.reveal(&mut h2);
         assert_eq!(h2.get("Route"), Some(token.as_str()));
+    }
+
+    /// A Via whose sender named no address of its own (it listens on
+    /// every address) is the home network's by the address it came from.
+    #[test]
+    fn a_via_from_home_without_an_address() {
+        let t = thig();
+        let home = TrustDomain::parse(&["10.42.0.0/16"]).unwrap();
+        let mut h = Headers::default();
+        h.push(
+            "Via",
+            "SIP/2.0/UDP 0.0.0.0:5060;branch=z9hG4bK1;rport=5060;received=10.42.0.35, \
+             SIP/2.0/UDP 0.0.0.0:5060;branch=z9hG4bK0;rport=5060;received=192.0.2.1",
+        );
+        t.hide(&mut h, false, &|ip| home.trusts(ip), &is_me, &me());
+        let vias: Vec<&str> = h.list("Via").collect();
+        assert_eq!(vias.len(), 2);
+        assert!(vias[0].contains("tokenized-by="), "{vias:?}");
+        assert!(vias[1].contains("192.0.2.1"), "{vias:?}");
     }
 
     /// A run hidden in a response's Record-Route opens, in the caller's
