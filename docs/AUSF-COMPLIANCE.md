@@ -86,8 +86,8 @@ the items for what changed.)
   `groupId`), matched as in A5.
 - [x] **A7** Authentication contexts and K_AUSF in the UDSF (TS 29.598),
   as the AMF keeps its UE contexts, so that a restarted AUSF still has
-  K_AUSF and the AUSF's workers scale (`max-instances` in its VNF
-  package). Today a confirmation that lands on another worker is 404.
+  K_AUSF and the AUSFs of an NF Set share it. Today a confirmation that
+  lands on another AUSF of the set is 404.
   Done: a UDSF configured (vendor data `udsf.api-root`) or found through
   the NRF keeps both as Records in the Realm `ausf` (`ausf-<groupId>`
   with an `ausfInfo` group): `auth-contexts` by `authCtxId` (TTL twice
@@ -95,8 +95,8 @@ the items for what changed.)
   replaced, withdrawn or Deregister), tagged with the SUPI. The single
   answer to an authentication and the counters are written conditionally
   on the Record's ETag. The EAP state keeps K_aut and K_AUSF only. With no
-  UDSF, the worker's memory as before. The VNF's workers scale (one to
-  four). K_AUSF is stored as it is: the UDSF's store has to be protected
+  UDSF, the AUSF's memory as before. Each AUSF instance is one worker;
+  it scales by NF Set. K_AUSF is stored as it is: the UDSF's store has to be protected
   as the AMF's UE contexts (which hold K_AMF) are.
 
 ## P3: SoR and UPU protection (needs A2)
@@ -108,7 +108,7 @@ the items for what changed.)
   and incremented with K_AUSF), and SoR-XMAC-I_UE when an
   acknowledgement is asked; 404 without a K_AUSF. The service in the NF
   profile, `nausf-sorprotection` for the UDM in the authorization policy.
-  UDM and AMF side: AMF F8 (the UDM uses it since 1c833d9).
+  UDM and AMF side: AMF F8 (the UDM uses it since b6926fe).
   Done, from TS 33.501 V18.6.0 (Annex A.17, A.18, §6.14.2.1), TS 24.501
   V18.7.0 (§9.11.3.51) and TS 31.102 V17.10.0 (§4.2.5): CounterSoR starts
   at 1 with each K_AUSF (0 is never used) and steps with each MAC. P2 is
@@ -162,10 +162,12 @@ the items for what changed.)
 
 ## P5: Blocked or out of scope
 
-- [ ] **A12** AKMA (TS 33.535 §6.1, Annex A): K_AKMA and A-KID from
+- [x] **A12** AKMA (TS 33.535 §6.1, Annex A): K_AKMA and A-KID from
   K_AUSF when the UDM says `akmaInd` (with `routingId`), registered at the
-  AAnF (Naanf_AKMA_AnchorKey_Register). Blocked: no AAnF (NF roadmap
-  #21); the UDM does not send `akmaInd`.
+  AAnF (Naanf_AKMA_AnchorKey_Register).
+  Done by the AKMA work for the MMTel AS (6e4bdac, ADR 0023): the AAnF,
+  the UDM's `akmaInd`, and the AUSF's registration after a successful
+  5G-AKA or EAP-AKA' authentication (configured or discovered AAnF).
 - [ ] **A13** Roaming: visited serving networks in A1, and UDM
   discovery in another PLMN. Blocked: no SEPP (NF roadmap #17).
 - Not planned until their NFs exist: 5G-RG and FN-RG authentication

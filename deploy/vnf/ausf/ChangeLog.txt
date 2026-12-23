@@ -5,6 +5,5 @@ Each package version lists what changed in the package's constituents.
 0.1.0
 - First package: the VNFD (SOL 001 V5.4.1), the Helm chart of the AUSF
   worker and its ConfigMap (the managed objects), the corus-ausf image.
-- The workers scale: aspect "workers", one to four workers (chart value
-  `workers`). They keep authentications in progress and K_AUSF in the
-  UDSF, which they find through the NRF.
+- Authentications in progress and K_AUSF are kept in the UDSF, which the
+  AUSF finds through the NRF, so the AUSFs of an NF Set share them.
