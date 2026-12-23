@@ -19,6 +19,8 @@ pub struct SbiClient {
     http: reqwest::Client,
     /// An SCP's apiRoot, to send requests through (Model C).
     scp: Option<String>,
+    /// Headers every request carries ([`SbiClient::with_header`]).
+    extra: Vec<(header::HeaderName, String)>,
 }
 
 /// Names the target of a request sent to an SCP: its apiRoot (TS 29.500
@@ -122,6 +124,7 @@ impl SbiClient {
         Ok(SbiClient {
             http: builder.build()?,
             scp: None,
+            extra: Vec::new(),
         })
     }
 
@@ -142,7 +145,16 @@ impl SbiClient {
         SbiClient {
             http: self.http.clone(),
             scp: None,
+            extra: self.extra.clone(),
         }
+    }
+
+    /// This client, with `name: value` on every request (sharing its
+    /// connections): such as a `3gpp-Sbi-Binding` ([`crate::binding`]).
+    pub fn with_header(&self, name: header::HeaderName, value: String) -> Self {
+        let mut client = self.clone();
+        client.extra.push((name, value));
+        client
     }
 
     /// The SCP requests go through, if any.
@@ -389,7 +401,7 @@ impl SbiClient {
         let mut hops = 0;
         loop {
             let mut request = self.request(method.clone(), &url);
-            for (name, value) in headers {
+            for (name, value) in self.extra.iter().chain(headers) {
                 request = request.header(name, value);
             }
             if let Some((content_type, bytes)) = &body {

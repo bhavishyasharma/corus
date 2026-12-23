@@ -169,8 +169,9 @@ impl Amf {
             return Ok(());
         };
         let (content_type, body) = multipart::encode_mixed(&kept.parts());
+        // Its expiry notification to the set (TS 29.500 §6.12.4).
         let (status, _, body) = self
-            .client
+            .bound(&[corus_sbi::binding::CALLBACK])
             .send_bytes(
                 Method::PUT,
                 &format!("{records}/{supi}"),

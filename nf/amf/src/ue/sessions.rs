@@ -385,8 +385,10 @@ impl Ue {
         }
         let url = format!("{smf}/nsmf-pdusession/v1/sm-contexts");
         let parts = [Part::new("n1SmMsg", NAS, n1.clone())];
+        // The SMF's N1N2 transfers, event subscriptions and SM context
+        // status notifications to the set (TS 29.500 §6.12.3, §6.12.5).
         match amf
-            .client
+            .bound(&[corus_sbi::binding::OTHER_SERVICE, corus_sbi::binding::CALLBACK])
             .send_multipart::<_, Value>(Method::POST, &url, &data, &parts)
             .await
         {

@@ -788,7 +788,8 @@ impl Amf {
         if let Some(pei) = pei {
             registration["pei"] = json!(pei);
         }
-        self.client
+        // Its deregistration notifications to the set (TS 29.500 §6.12.4).
+        self.bound(&[corus_sbi::binding::CALLBACK])
             .put::<_, Value>(
                 &format!("{root}/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access"),
                 &registration,
@@ -802,6 +803,25 @@ impl Amf {
                 other => UecmFailure::Failed(anyhow::anyhow!(other)),
             })?;
         Ok(())
+    }
+
+    /// The client for a request that binds its peer to this AMF and its
+    /// AMF Set (TS 29.500 §6.12; ADR 0024): a `3gpp-Sbi-Binding` for
+    /// `scopes` (callbacks, the AMF's other services), this AMF preferred
+    /// and any of its set able to serve, with the set's recovery time once
+    /// known.
+    pub(crate) fn bound(&self, scopes: &[&str]) -> SbiClient {
+        use corus_sbi::binding::{BINDING, Binding};
+        let set = self.nf_set_id();
+        let mut binding = Binding::instance_in_set(self.nf_instance_id, &set);
+        for scope in scopes {
+            binding = binding.with("scope", *scope);
+        }
+        if let Some(at) = corus_sbi::sets::recovery_time(&set) {
+            binding = binding.with_recovery_time(at);
+        }
+        self.client
+            .with_header(http::HeaderName::from_static(BINDING), binding.to_header())
     }
 
     pub(crate) fn guami_json(&self) -> Value {
@@ -856,8 +876,9 @@ impl Amf {
             "monitoredResourceUris": [resource("am-data"), resource("smf-select-data")],
             "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
         });
+        // Its change notifications to the set (TS 29.500 §6.12.4).
         let response = self
-            .client
+            .bound(&[corus_sbi::binding::CALLBACK])
             .post::<_, Value>(&format!("{root}/nudm-sdm/v2/{supi}/sdm-subscriptions"), &body)
             .await
             .map_err(describe)?;

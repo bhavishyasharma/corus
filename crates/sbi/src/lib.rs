@@ -15,6 +15,7 @@
 //!   network.
 
 pub mod authz;
+pub mod binding;
 pub mod bitrate;
 pub mod client;
 mod error;

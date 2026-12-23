@@ -68,7 +68,12 @@ impl Ue {
             });
         }
         let url = format!("{root}{BASE_PATH}/policies");
-        let response = match self.amf.client.post::<_, Value>(&url, &request).await {
+        // Its update notifications, and its requests to this AMF, to the
+        // set (TS 29.500 §6.12.3–4).
+        let bound = self
+            .amf
+            .bound(&[corus_sbi::binding::OTHER_SERVICE, corus_sbi::binding::CALLBACK]);
+        let response = match bound.post::<_, Value>(&url, &request).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(%supi, error = %e, "AM policy association failed; the subscription applies");
@@ -146,7 +151,11 @@ impl Ue {
             "suppFeat": "0",
         });
         let url = format!("{root}/npcf-ue-policy-control/v1/policies");
-        match self.amf.client.post::<_, Value>(&url, &request).await {
+        // Its N1 transfers and notifications to the set (TS 29.500 §6.12.3–4).
+        let bound = self
+            .amf
+            .bound(&[corus_sbi::binding::OTHER_SERVICE, corus_sbi::binding::CALLBACK]);
+        match bound.post::<_, Value>(&url, &request).await {
             Ok(response) => {
                 self.ue_policy = response
                     .headers

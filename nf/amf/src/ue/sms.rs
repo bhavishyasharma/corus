@@ -59,7 +59,11 @@ impl Ue {
             context["gpsi"] = json!(msisdn);
         }
         let url = format!("{root}{BASE_PATH}/ue-contexts/{supi}");
-        match self.amf.client.put::<_, Value>(&url, &context).await {
+        // Its N1 transfers to the set (TS 29.500 §6.12.3).
+        let bound = self
+            .amf
+            .bound(&[corus_sbi::binding::OTHER_SERVICE, corus_sbi::binding::CALLBACK]);
+        match bound.put::<_, Value>(&url, &context).await {
             Ok(_) => {
                 tracing::info!(%supi, "SMS over NAS activated");
                 self.smsf = Some(root);
