@@ -80,6 +80,7 @@ fn to(e: &Establishing) -> UeSession {
         supi: e.supi.clone(),
         psi: e.psi,
         amf_instance_id: e.data.serving_nf_id.to_string(),
+        amf_set: e.amf_set.clone(),
         s_nssai: e.s_nssai,
         via_vsmf: e.home.is_some(),
     }

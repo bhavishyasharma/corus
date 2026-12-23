@@ -71,12 +71,15 @@ async fn create(
 ) -> Result<Response, SbiError> {
     // A home-routed session: this SMF is its V-SMF (ADR 0019).
     if data.h_smf_uri.is_some() {
-        return crate::visited::create(&smf, api_root(&headers, &uri), data, &parts).await;
+        return crate::visited::create(&smf, api_root(&headers, &uri), data, &parts, amf_set(&headers)).await;
     }
-    let e = match admit(&smf, api_root(&headers, &uri), data, &parts, None).await? {
+    let mut e = match admit(&smf, api_root(&headers, &uri), data, &parts, None).await? {
         Ok(e) => e,
         Err(Rejected(psi, pti, gsm_cause, sbi_cause)) => return Ok(create_error(psi, pti, gsm_cause, sbi_cause)),
     };
+    // The AMF's set, should another AMF of it take the UE (TS 29.500
+    // §6.12; ADR 0024).
+    e.amf_set = amf_set(&headers);
     let (psi, pti) = (e.psi, e.pti);
     let answer = created(&e);
     // Secondary authentication by the DN-AAA first (TS 23.502 §4.3.2.3):
@@ -317,6 +320,7 @@ pub(crate) async fn admit(
         aaa_identity: None,
         home,
         requested_at,
+        amf_set: None,
     };
     Ok(Ok(e))
 }
@@ -328,6 +332,8 @@ pub(crate) struct UeSession {
     pub supi: String,
     pub psi: u8,
     pub amf_instance_id: String,
+    /// The AMF's set, for another AMF of it when that one is gone.
+    pub amf_set: Option<String>,
     pub s_nssai: SNssai,
     /// A home-routed session's: no AMF to send to, its V-SMF relays
     /// (ADR 0019).
@@ -340,6 +346,7 @@ impl From<&SmContext> for UeSession {
             supi: c.supi.clone(),
             psi: c.pdu_session_id,
             amf_instance_id: c.amf_instance_id.clone(),
+            amf_set: c.amf_set.clone(),
             s_nssai: c.s_nssai,
             via_vsmf: c.home.is_some(),
         }
@@ -376,6 +383,8 @@ pub(crate) struct Establishing {
     pub home: Option<session::HomeRouted>,
     /// When the PDU SESSION ESTABLISHMENT REQUEST came (SIGNALLING_INFO).
     pub requested_at: chrono::DateTime<chrono::Utc>,
+    /// The AMF's set, from its binding indication.
+    pub amf_set: Option<String>,
 }
 
 /// The 201 for a new SM context.
@@ -417,6 +426,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         aaa_identity,
         home,
         requested_at,
+        amf_set,
     } = e;
     let Some(dnn) = smf.dnn(&dnn_name, &s_nssai) else {
         return Err((cause::NETWORK_FAILURE, "NETWORK_FAILURE"));
@@ -582,6 +592,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         ue_ipv4,
         ue_ipv6,
         amf_instance_id,
+        amf_set,
         status_uri: data.sm_context_status_uri.to_string(),
         local_seid,
         upf_seid: 0,
@@ -4019,7 +4030,6 @@ impl Smf {
         if context.via_vsmf {
             anyhow::bail!("a home-routed session: N1 and N2 go through the V-SMF");
         }
-        let amf = self.amf_api_root(&context.amf_instance_id, "namf-comm").await?;
         let mut body = json!({ "pduSessionId": context.psi });
         if skip_ind {
             body["skipInd"] = json!(true);
@@ -4043,12 +4053,33 @@ impl Smf {
             });
             parts.push(Part::new("n2", NGAP, n2));
         }
-        let url = format!("{amf}/namf-comm/v1/ue-contexts/{}/n1-n2-messages", context.supi);
-        let response = self
-            .client
-            .send_multipart::<_, Value>(Method::POST, &url, &body, &parts)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let path = format!("/namf-comm/v1/ue-contexts/{}/n1-n2-messages", context.supi);
+        let send = |amf: String| {
+            let url = format!("{amf}{path}");
+            let (body, parts) = (&body, &parts);
+            async move {
+                self.client
+                    .send_multipart::<_, Value>(Method::POST, &url, body, parts)
+                    .await
+            }
+        };
+        let response = match (&self.config.amf_api_root, &self.nrf) {
+            (Some(root), _) => send(root.trim_end_matches('/').to_string()).await,
+            (None, Some(nrf)) => {
+                // Another AMF of the set, should this one be gone (ADR 0024):
+                // it has the UE's context from the set's UDSF, and pages it.
+                let to = corus_sbi::nrf::Bound {
+                    nf_instance_id: &context.amf_instance_id,
+                    nf_set: context.amf_set.as_deref(),
+                    target_nf_type: "AMF",
+                    requester_nf_type: "SMF",
+                    service: "namf-comm",
+                };
+                nrf.send_bound(&to, send).await.map(|(_, response)| response)
+            }
+            (None, None) => anyhow::bail!("no AMF configured and no NRF"),
+        }
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(response
             .body
             .and_then(|m| m.json.get("cause").cloned())
@@ -4545,6 +4576,15 @@ pub(crate) fn snssai_json(s: &SNssai) -> Value {
     }
 }
 
+/// The NF set of the AMF that sent a request, from its binding indication
+/// for requests to its other services (TS 29.500 §6.12.1).
+pub(crate) fn amf_set(headers: &HeaderMap) -> Option<String> {
+    use corus_sbi::binding::{Binding, OTHER_SERVICE};
+    Binding::for_scope(&Binding::from_headers(headers), OTHER_SERVICE)?
+        .nf_set()
+        .map(str::to_string)
+}
+
 pub(crate) fn api_root(headers: &HeaderMap, uri: &Uri) -> String {
     let authority = uri
         .authority()
@@ -4596,6 +4636,7 @@ pub(crate) mod tests {
             ue_ipv4: Some(std::net::Ipv4Addr::new(10, 45, 0, 2)),
             ue_ipv6: None,
             amf_instance_id: amf.into(),
+            amf_set: None,
             status_uri: "http://amf.invalid/status".into(),
             local_seid: 1,
             upf_seid: 2,

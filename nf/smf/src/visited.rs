@@ -63,6 +63,7 @@ pub(crate) async fn create(
     root: String,
     data: SmContextCreateData,
     parts: &[Part],
+    amf_set: Option<String>,
 ) -> Result<Response, SbiError> {
     let h_smf = data.h_smf_uri.as_ref().map(ToString::to_string).unwrap_or_default();
     let n1 = data
@@ -226,6 +227,7 @@ pub(crate) async fn create(
         // The H-SMF's addresses: not this SMF's to give back.
         address_released: true,
         amf_instance_id: data.serving_nf_id.to_string(),
+        amf_set,
         status_uri: data.sm_context_status_uri.to_string(),
         local_seid: edge.local_seid,
         upf: edge.upf,

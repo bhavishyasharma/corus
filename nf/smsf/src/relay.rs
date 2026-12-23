@@ -16,42 +16,56 @@ use serde_json::{Value, json};
 use crate::{Smsf, Stored as Kept};
 
 impl Smsf {
-    /// The API root of the AMF with instance ID `amf_id`.
-    async fn amf_root(&self, amf_id: &str) -> Option<String> {
-        if let Some(root) = &self.config.amf_api_root {
-            return Some(root.trim_end_matches('/').to_string());
-        }
-        let nrf = self.nrf.as_ref()?;
-        match nrf.instance_api_root(amf_id, "namf-comm").await {
-            Ok(root) => root,
-            Err(e) => {
-                tracing::warn!(%amf_id, error = %e, "AMF lookup failed");
-                None
-            }
-        }
-    }
-
     /// Send a CP message to a UE through its AMF (N1N2 message transfer,
-    /// N1 message class SMS).
+    /// N1 message class SMS); through another AMF of its set, should that
+    /// one be gone (ADR 0024).
     async fn to_ue(&self, supi: &str, cp: &Cp) {
-        let Some(amf_id) = self.ues().get(supi).map(|u| u.amf_id.clone()) else {
-            return;
-        };
-        let Some(root) = self.amf_root(&amf_id).await else {
-            tracing::warn!(%supi, "no AMF to send SMS through");
+        let Some((amf_id, amf_set)) = self.ues().get(supi).map(|u| (u.amf_id.clone(), u.amf_set.clone())) else {
             return;
         };
         let Ok(octets) = cp.encode() else { return };
-        let url = format!("{root}/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages");
+        let path = format!("/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages");
         let data = json!({
             "n1MessageContainer": { "n1MessageClass": "SMS", "n1MessageContent": { "contentId": "sms" } },
         });
-        if let Err(e) = self
-            .client
-            .send_multipart::<_, Value>(Method::POST, &url, &data, &[Part::new("sms", SMS, octets)])
-            .await
-        {
-            tracing::warn!(%supi, error = %e, "SMS to the UE failed");
+        let parts = [Part::new("sms", SMS, octets)];
+        let send = |root: String| {
+            let url = format!("{root}{path}");
+            let (data, parts) = (&data, &parts);
+            async move {
+                self.client
+                    .send_multipart::<_, Value>(Method::POST, &url, data, parts)
+                    .await
+            }
+        };
+        let sent = match (&self.config.amf_api_root, &self.nrf) {
+            (Some(root), _) => send(root.trim_end_matches('/').to_string())
+                .await
+                .map(|_| amf_id.clone()),
+            (None, Some(nrf)) => {
+                let to = corus_sbi::nrf::Bound {
+                    nf_instance_id: &amf_id,
+                    nf_set: amf_set.as_deref(),
+                    target_nf_type: "AMF",
+                    requester_nf_type: "SMSF",
+                    service: "namf-comm",
+                };
+                nrf.send_bound(&to, send).await.map(|(amf, _)| amf)
+            }
+            (None, None) => {
+                tracing::warn!(%supi, "no AMF to send SMS through");
+                return;
+            }
+        };
+        match sent {
+            // Another AMF of the set serves the UE now.
+            Ok(amf) if amf != amf_id => {
+                if let Some(ue) = self.ues().get_mut(supi) {
+                    ue.amf_id = amf;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(%supi, error = %e, "SMS to the UE failed"),
         }
     }
 

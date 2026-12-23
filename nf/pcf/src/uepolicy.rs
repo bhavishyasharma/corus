@@ -46,6 +46,9 @@ struct Association {
     /// UE policy messages at the AMF.
     udr_subscription: Option<String>,
     amf_subscription: Option<String>,
+    /// The AMF the association is bound to and its AMF Set, from the AMF's
+    /// binding indication (TS 29.500 §6.12; ADR 0024).
+    amf: Option<(String, Option<String>)>,
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +116,11 @@ async fn create(
         .as_str()
         .zip(request["servingPlmn"]["mnc"].as_str())
         .map(|(mcc, mnc)| PlmnId::new(mcc, mnc));
+    let amf = {
+        use corus_sbi::binding::{Binding, OTHER_SERVICE};
+        Binding::for_scope(&Binding::from_headers(&headers), OTHER_SERVICE)
+            .and_then(|b| Some((b.nf_instance()?.to_string(), b.nf_set().map(str::to_string))))
+    };
     let id = uuid::Uuid::new_v4().to_string();
     let (categories, udr_subscription) = match &pcf.udr {
         Some(udr) => {
@@ -136,6 +144,7 @@ async fn create(
             next_pti: 1,
             udr_subscription,
             amf_subscription: None,
+            amf,
         },
     );
     tokio::spawn(deliver(pcf.clone(), id.clone()));
@@ -203,19 +212,61 @@ async fn policy_data_changed(State(pcf): State<Arc<Pcf>>, Path(id): Path<String>
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The AMF's API root: configured, or discovered through the NRF.
-async fn amf_api_root(pcf: &Pcf) -> Option<String> {
+/// Send to the UE's AMF: the configured one; else the one the association
+/// is bound to, or another of its AMF Set should that one be gone (TS
+/// 29.500 §6.12; ADR 0024); else any AMF the NRF finds. `send` sends to
+/// the AMF's `namf-comm` apiRoot. With the AMF that answered, if known.
+async fn to_amf<T, F, Fut>(pcf: &Pcf, a: &Association, mut send: F) -> Result<(Option<String>, T), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, corus_sbi::client::ClientError>>,
+{
     if let Some(root) = &pcf.config.amf.api_root {
-        return Some(root.trim_end_matches('/').to_string());
+        let answer = send(root.trim_end_matches('/').to_string()).await;
+        return answer.map(|t| (None, t)).map_err(|e| e.to_string());
     }
-    let nrf = pcf.config.nrf.as_ref()?;
+    let nrf = pcf.config.nrf.as_ref().ok_or("no AMF configured and no NRF")?;
     let nrf = corus_sbi::nrf::NrfClient::new(pcf.client.clone(), &nrf.api_root);
-    match nrf.discover_api_root("AMF", "PCF", "namf-comm").await {
-        Ok(root) => root,
-        Err(e) => {
-            tracing::warn!(error = %e, "AMF discovery failed");
-            None
+    match &a.amf {
+        Some((id, set)) => {
+            let to = corus_sbi::nrf::Bound {
+                nf_instance_id: id,
+                nf_set: set.as_deref(),
+                target_nf_type: "AMF",
+                requester_nf_type: "PCF",
+                service: "namf-comm",
+            };
+            let answer = nrf.send_bound(&to, send).await;
+            answer.map(|(id, t)| (Some(id), t)).map_err(|e| e.to_string())
         }
+        None => {
+            let root = nrf
+                .discover_api_root("AMF", "PCF", "namf-comm")
+                .await
+                .map_err(|e| format!("AMF discovery failed: {e}"))?
+                .ok_or("no AMF found")?;
+            send(root).await.map(|t| (None, t)).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// The AMF that answered, if another than the association's: another AMF
+/// of its set took the UE (ADR 0024), and its UE policy messages are to be
+/// subscribed to there. Whether it was another.
+fn reselected(pcf: &Pcf, id: &str, answered: Option<String>) -> bool {
+    let Some(answered) = answered else { return false };
+    let mut associations = pcf.ue_policies.lock();
+    let Some(a) = associations.get_mut(id) else {
+        return false;
+    };
+    match a.amf.as_mut() {
+        Some((amf, _)) if *amf != answered => {
+            tracing::info!(supi = %a.supi, from = %amf, to = %answered, "another AMF of the set serves the UE");
+            *amf = answered;
+            a.amf_subscription = None;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -234,23 +285,21 @@ async fn deliver(pcf: Arc<Pcf>, id: String) {
         tracing::warn!(supi = %a.supi, "no serving PLMN: the UE policy cannot be sent");
         return;
     };
-    let Some(amf) = amf_api_root(&pcf).await else {
-        tracing::warn!(supi = %a.supi, "no AMF: the UE policy cannot be sent");
-        return;
-    };
-    let base = format!("{amf}/namf-comm/v1/ue-contexts/{}/n1-n2-messages", a.supi);
+    let base = format!("/namf-comm/v1/ue-contexts/{}/n1-n2-messages", a.supi);
     if a.amf_subscription.is_none() {
         let body = json!({
             "n1MessageClass": "UPDP",
             "n1NotifyCallbackUri": format!("{}{CALLBACK}/ue/{id}/n1-message", pcf.api_root),
             "nfId": pcf.nf_instance_id,
         });
-        match pcf
-            .client
-            .post::<_, Value>(&format!("{base}/subscriptions"), &body)
-            .await
-        {
-            Ok(r) => {
+        let subscribe = |amf: String| {
+            let url = format!("{amf}{base}/subscriptions");
+            let (pcf, body) = (&pcf, &body);
+            async move { pcf.client.post::<_, Value>(&url, body).await }
+        };
+        match to_amf(&pcf, &a, subscribe).await {
+            Ok((answered, r)) => {
+                reselected(&pcf, &id, answered);
                 let location = r
                     .headers
                     .get(header::LOCATION)
@@ -296,12 +345,28 @@ async fn deliver(pcf: Arc<Pcf>, id: String) {
     let data = json!({
         "n1MessageContainer": { "n1MessageClass": "UPDP", "n1MessageContent": { "contentId": "n1" } },
     });
-    match pcf
-        .client
-        .send_multipart::<_, Value>(Method::POST, &base, &data, &[Part::new("n1", NAS, octets)])
-        .await
-    {
-        Ok(_) => tracing::info!(supi = %a.supi, pti, ursp_rules = a.ursp.len(), "UE policy sent"),
+    let parts = [Part::new("n1", NAS, octets)];
+    let transfer = |amf: String| {
+        let url = format!("{amf}{base}");
+        let (pcf, data, parts) = (&pcf, &data, &parts);
+        async move {
+            pcf.client
+                .send_multipart::<_, Value>(Method::POST, &url, data, parts)
+                .await
+        }
+    };
+    match to_amf(&pcf, &a, transfer).await {
+        Ok((answered, _)) => {
+            tracing::info!(supi = %a.supi, pti, ursp_rules = a.ursp.len(), "UE policy sent");
+            // The UE answers through the new AMF, where nothing subscribes
+            // to its answer yet: subscribe there and send again.
+            if reselected(&pcf, &id, answered) {
+                if let Some(a) = pcf.ue_policies.lock().get_mut(&id) {
+                    a.pending = None;
+                }
+                Box::pin(deliver(pcf.clone(), id.clone())).await;
+            }
+        }
         Err(e) => {
             tracing::warn!(supi = %a.supi, error = %e, "sending the UE policy failed");
             if let Some(a) = pcf.ue_policies.lock().get_mut(&id) {

@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use corus_sbi::multipart::Multipart;
 use corus_sbi::{Cause, Json, SbiError};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 
 use crate::{Smsf, UeContext};
@@ -67,6 +67,7 @@ impl Smsf {
 async fn activate(
     State(smsf): State<Arc<Smsf>>,
     Path(supi): Path<String>,
+    headers: HeaderMap,
     Json(data): Json<Value>,
 ) -> Result<Response, SbiError> {
     let missing = |field: &str| {
@@ -82,9 +83,13 @@ async fn activate(
         .and_then(|g| g.strip_prefix("msisdn-"))
         .map(str::to_string);
     let (mo, mt) = smsf.sms_management(&supi).await;
+    use corus_sbi::binding::{Binding, OTHER_SERVICE};
+    let amf_set = Binding::for_scope(&Binding::from_headers(&headers), OTHER_SERVICE)
+        .and_then(|b| b.nf_set().map(str::to_string));
     let context = UeContext {
         msisdn: msisdn.clone(),
         amf_id,
+        amf_set,
         mo,
         mt,
         next_ti: 0,

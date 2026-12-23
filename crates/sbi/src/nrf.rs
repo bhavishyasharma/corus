@@ -363,6 +363,93 @@ impl NrfClient {
             service_api_root(&profile, service_name)
         }))
     }
+
+    /// Send a request about a resource bound to an NF instance (TS 29.500
+    /// §6.12; ADR 0024): to the instance while the NRF knows it, and,
+    /// should it be gone or unreachable, to another instance of its NF set
+    /// (TS 23.501 §6.3.1.0), which serves the resource from the set's
+    /// storage. `send` sends to an apiRoot of `service`. The answer comes
+    /// with the NF instance that gave it.
+    pub async fn send_bound<T, F, Fut>(&self, to: &Bound<'_>, mut send: F) -> Result<(String, T), ClientError>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ClientError>>,
+    {
+        let mut last = None;
+        match self.instance_api_root(to.nf_instance_id, to.service).await {
+            Ok(Some(root)) => match send(root).await {
+                Err(e) if unreachable(&e) && to.nf_set.is_some() => {
+                    tracing::info!(nf = %to.nf_instance_id, error = %e, "unreachable; trying another of its set");
+                    last = Some(e);
+                }
+                other => return other.map(|answer| (to.nf_instance_id.to_string(), answer)),
+            },
+            Ok(None) => {}
+            Err(e) => tracing::debug!(nf = %to.nf_instance_id, error = %e, "not at the NRF"),
+        }
+        if let Some(set) = to.nf_set {
+            let found = self
+                .discover_with(
+                    to.target_nf_type,
+                    to.requester_nf_type,
+                    &[to.service],
+                    &[("target-nf-set-id", set.to_string())],
+                )
+                .await?;
+            for profile in &found.nf_instances {
+                let Ok(profile) = serde_json::to_value(profile) else {
+                    continue;
+                };
+                let Some(id) = profile["nfInstanceId"].as_str().filter(|id| *id != to.nf_instance_id) else {
+                    continue;
+                };
+                let Some(root) = service_api_root(&profile, to.service) else {
+                    continue;
+                };
+                match send(root).await {
+                    Err(e) if unreachable(&e) => {
+                        tracing::info!(nf = %id, error = %e, "unreachable; trying another of the set");
+                        last = Some(e);
+                    }
+                    other => {
+                        tracing::info!(from = %to.nf_instance_id, to = %id, set, "reselected within the NF set");
+                        return other.map(|answer| (id.to_string(), answer));
+                    }
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            ClientError::Problem(crate::SbiError::new(
+                crate::Cause::Other(StatusCode::GATEWAY_TIMEOUT, "TARGET_NF_NOT_REACHABLE".into()),
+                format!("{} {} and its set not found", to.target_nf_type, to.nf_instance_id),
+            ))
+        }))
+    }
+}
+
+/// Where a request about a bound resource goes ([`NrfClient::send_bound`]):
+/// the NF instance and NF set it is bound to, the service, and the types
+/// to discover the set's instances with.
+#[derive(Debug, Clone, Copy)]
+pub struct Bound<'a> {
+    pub nf_instance_id: &'a str,
+    pub nf_set: Option<&'a str>,
+    pub target_nf_type: &'a str,
+    pub requester_nf_type: &'a str,
+    pub service: &'a str,
+}
+
+/// Whether a request failed for want of its target: no connection, no
+/// answer in time, or an SCP that could not reach it (TS 29.500 §5.2.7.2,
+/// `TARGET_NF_NOT_REACHABLE`).
+pub fn unreachable(e: &ClientError) -> bool {
+    match e {
+        ClientError::Transport(e) => e.is_connect() || e.is_timeout(),
+        ClientError::Problem(p) | ClientError::ProblemWithParts { problem: p, .. } => {
+            p.problem.cause.as_deref() == Some("TARGET_NF_NOT_REACHABLE")
+        }
+        ClientError::InvalidBody { .. } => false,
+    }
 }
 
 /// Discovery parameters for an NF serving a subscriber (TS 29.510

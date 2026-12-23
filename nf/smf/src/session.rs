@@ -73,6 +73,11 @@ pub struct SmContext {
     pub upf_cp: Option<(Ipv4Addr, u32)>,
     /// The AMF serving the UE (its NF instance ID), for N1N2 transfers.
     pub amf_instance_id: String,
+    /// The AMF's AMF Set (an NF Set ID), from the binding it sent
+    /// (`3gpp-Sbi-Binding`, TS 29.500 §6.12): where N1N2 transfers go when
+    /// the AMF is gone (ADR 0024).
+    #[serde(default)]
+    pub amf_set: Option<String>,
     /// Where the AMF hears that the SMF released the SM context
     /// (`smContextStatusUri`, TS 29.502 §5.2.2.5).
     pub status_uri: String,

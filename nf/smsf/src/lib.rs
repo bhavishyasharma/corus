@@ -40,6 +40,9 @@ pub struct UeContext {
     pub msisdn: Option<String>,
     /// The AMF serving it (its NF instance ID).
     pub amf_id: String,
+    /// The AMF's AMF Set, from its binding indication (TS 29.500 §6.12):
+    /// where SMS go when that AMF is gone (ADR 0024).
+    pub amf_set: Option<String>,
     /// Whether it may send (MO) and receive (MT) SMS.
     pub mo: bool,
     pub mt: bool,
