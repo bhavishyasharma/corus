@@ -202,10 +202,24 @@ async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> S
     if let Some(id) = body["subscriptionDataSubscriptions"][0]["subscriptionId"].as_str() {
         notification["subscriptionId"] = json!(id);
     }
-    let client = udm.client.clone();
     let supi = supi.to_string();
+    let subscriber = sdm["nfInstanceId"].as_str().map(str::to_string);
     tokio::spawn(async move {
-        match client.post::<_, Value>(&callback, &notification).await {
+        let send = |uri: String| {
+            let (udm, notification) = (&udm, &notification);
+            async move { udm.client.post::<_, Value>(&uri, notification).await }
+        };
+        // To another AMF of the subscriber's set, should it be gone (ADR
+        // 0024): its set from the GUAMI it registered with.
+        let bound = match (&udm.nrf, subscriber) {
+            (Some(_), Some(nf)) => amf_set(&udm, &supi, &nf).await.map(|set| (nf, set)),
+            _ => None,
+        };
+        let sent = match (&udm.nrf, &bound) {
+            (Some(nrf), Some((nf, set))) => nrf.send_callback(&callback, Some((nf, set)), "UDM", send).await,
+            _ => send(callback.clone()).await,
+        };
+        match sent {
             Ok(_) => tracing::info!(%supi, %callback, "subscription data change notified"),
             Err(e) => tracing::warn!(%supi, %callback, error = %e, "subscription data change notification failed"),
         }
@@ -213,9 +227,46 @@ async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> S
     StatusCode::NO_CONTENT
 }
 
+/// The AMF Set (an NF Set ID) of the AMF `nf` the UE is registered with,
+/// from the GUAMI of its registration (TS 23.003 §2.10.1, §28.12).
+async fn amf_set(udm: &Udm, supi: &str, nf: &str) -> Option<String> {
+    let registration = udm
+        .udr
+        .get(&format!("{supi}/context-data/amf-3gpp-access"))
+        .await
+        .ok()??;
+    if registration["amfInstanceId"].as_str() != Some(nf) {
+        return None;
+    }
+    guami_set(&registration["guami"])
+}
+
+/// The NF Set ID of a GUAMI's AMF Set: its AMF ID (6 hex digits) is the
+/// AMF Region ID (8 bits), AMF Set ID (10 bits) and AMF Pointer (6 bits).
+fn guami_set(guami: &Value) -> Option<String> {
+    let amf_id = u32::from_str_radix(guami["amfId"].as_str()?, 16).ok()?;
+    let plmn = &guami["plmnId"];
+    Some(corus_sbi::sets::amf_set_id(
+        (amf_id >> 16) as u8,
+        ((amf_id >> 6) & 0x3ff) as u16,
+        plmn["mcc"].as_str()?,
+        plmn["mnc"].as_str()?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_amf_set_of_a_guami() {
+        let guami = json!({ "plmnId": { "mcc": "001", "mnc": "01" }, "amfId": "010041" });
+        assert_eq!(
+            guami_set(&guami).as_deref(),
+            Some("set001-region01.amfset.5gc.mnc001.mcc001")
+        );
+        assert_eq!(guami_set(&json!({ "amfId": "zz" })), None);
+    }
 
     #[test]
     fn resource_names() {

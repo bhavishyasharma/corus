@@ -48,12 +48,14 @@ async fn closed_port() -> u16 {
 
 /// An AMF that answers with its own name, and an NRF that knows it and a
 /// dead one (registered, but nothing listens), but not a third (gone).
-async fn start() -> NrfClient {
+async fn start() -> (NrfClient, u16) {
     corus_sbi::tls::crypto_provider();
-    let amf = serve(Router::new().route(
-        "/namf-comm/v1/ping",
-        post(|| async { axum::Json(json!({ "by": ALIVE })) }),
-    ))
+    let answer = || async { axum::Json(json!({ "by": ALIVE })) };
+    let amf = serve(
+        Router::new()
+            .route("/namf-comm/v1/ping", post(answer))
+            .route("/callbacks/ue/1", post(answer)),
+    )
     .await;
     let dead = closed_port().await;
     let nrf = serve(
@@ -82,7 +84,10 @@ async fn start() -> NrfClient {
             ),
     )
     .await;
-    NrfClient::new(SbiClient::new().unwrap(), &format!("http://127.0.0.1:{nrf}"))
+    (
+        NrfClient::new(SbiClient::new().unwrap(), &format!("http://127.0.0.1:{nrf}")),
+        dead,
+    )
 }
 
 fn to(id: &'static str, set: Option<&'static str>) -> Bound<'static> {
@@ -104,7 +109,7 @@ async fn ping(client: &SbiClient, root: String) -> Result<Value, ClientError> {
 
 #[tokio::test]
 async fn an_unreachable_nf_is_replaced_by_another_of_its_set() {
-    let nrf = start().await;
+    let (nrf, _) = start().await;
     let client = SbiClient::new().unwrap();
     let (by, answer) = nrf
         .send_bound(&to(DEAD, Some(SET)), |root| ping(&client, root))
@@ -116,7 +121,7 @@ async fn an_unreachable_nf_is_replaced_by_another_of_its_set() {
 
 #[tokio::test]
 async fn a_deregistered_nf_is_replaced_by_another_of_its_set() {
-    let nrf = start().await;
+    let (nrf, _) = start().await;
     let client = SbiClient::new().unwrap();
     let (by, _) = nrf
         .send_bound(&to(GONE, Some(SET)), |root| ping(&client, root))
@@ -127,7 +132,7 @@ async fn a_deregistered_nf_is_replaced_by_another_of_its_set() {
 
 #[tokio::test]
 async fn without_a_set_there_is_no_other() {
-    let nrf = start().await;
+    let (nrf, _) = start().await;
     let client = SbiClient::new().unwrap();
     let e = nrf
         .send_bound(&to(DEAD, None), |root| ping(&client, root))
@@ -147,4 +152,22 @@ async fn without_a_set_there_is_no_other() {
         .await
         .unwrap();
     assert_eq!(by, ALIVE);
+}
+
+#[tokio::test]
+async fn a_callback_goes_to_the_same_path_at_another_nf_of_the_set() {
+    let (nrf, dead) = start().await;
+    let client = SbiClient::new().unwrap();
+    let uri = format!("http://127.0.0.1:{dead}/callbacks/ue/1");
+    let post = |uri: String| {
+        let client = &client;
+        async move {
+            let r = client.post::<_, Value>(&uri, &json!({})).await?;
+            Ok::<_, ClientError>(r.body.unwrap_or_default())
+        }
+    };
+    let answer = nrf.send_callback(&uri, Some((DEAD, SET)), "UDSF", post).await.unwrap();
+    assert_eq!(answer["by"], ALIVE);
+    let e = nrf.send_callback(&uri, None, "UDSF", post).await.unwrap_err();
+    assert!(corus_sbi::nrf::unreachable(&e), "{e}");
 }

@@ -73,6 +73,16 @@ pub fn same_nf_set(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+/// The NF type an NF Set ID names (TS 23.003 §28.12): its label before
+/// `5gc`, without `set`, in capitals ("AMF" for `amfset`).
+pub fn nf_type_of(id: &str) -> Option<String> {
+    let labels: Vec<&str> = id.split('.').collect();
+    let core = labels.iter().position(|l| l.eq_ignore_ascii_case("5gc"))?;
+    let nf = labels.get(core.checked_sub(1)?)?.to_ascii_uppercase();
+    let nf = nf.strip_suffix("SET").filter(|t| !t.is_empty())?;
+    Some(nf.to_string())
+}
+
 #[derive(Debug, Default)]
 struct Sets {
     /// From `managedNFProfile.nfSetIdList`.
@@ -186,6 +196,24 @@ mod tests {
         ] {
             assert!(!is_nf_set_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_nf_type_a_set_id_names() {
+        assert_eq!(
+            nf_type_of("set001-region48.amfset.5gc.mnc012.mcc345").as_deref(),
+            Some("AMF")
+        );
+        assert_eq!(
+            nf_type_of("set001.region48.AMFSET.5gc.mnc012.mcc345").as_deref(),
+            Some("AMF")
+        );
+        assert_eq!(
+            nf_type_of("setxyz.smfset.5gc.nid000007ed9d5.mnc012.mcc345").as_deref(),
+            Some("SMF")
+        );
+        assert_eq!(nf_type_of("setxyz.set.5gc.mnc012.mcc345"), None);
+        assert_eq!(nf_type_of("example.com"), None);
     }
 
     #[test]

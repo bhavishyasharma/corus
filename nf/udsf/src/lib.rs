@@ -79,6 +79,8 @@ pub struct Udsf {
     /// `http://{address}{PATH}` of this UDSF, for Records' URIs.
     pub api_root: String,
     client: SbiClient,
+    /// For another NF of a Record's set when its callback's is gone.
+    nrf: Option<NrfClient>,
 }
 
 pub fn router(udsf: Arc<Udsf>) -> Router {
@@ -251,9 +253,15 @@ async fn put_record(
 ) -> Result<Response, SbiError> {
     let (meta, blocks) = parse_record(&headers, &body)?;
     let key = Key::new(&realm, &storage, &id);
+    // Where its expiry notification goes when the NF of its callback is
+    // gone (TS 29.500 §6.12.4; ADR 0024).
+    let binding = {
+        use corus_sbi::binding::{Binding, CALLBACK};
+        Binding::for_scope(&Binding::from_headers(&headers), CALLBACK).map(|b| b.to_header())
+    };
     let put = udsf
         .store
-        .put(&key, meta, blocks, &conditions(&headers), Utc::now())
+        .put(&key, meta, binding, blocks, &conditions(&headers), Utc::now())
         .await?;
     Ok(match put {
         Put::Created(record) => {
@@ -569,15 +577,32 @@ async fn expire(udsf: &Udsf) {
         };
         let (content_type, body) = multipart::encode_mixed(&record_parts(&record));
         let location = format!("{}/{}/{}/records/{}", udsf.api_root, key.realm, key.storage, key.id);
-        let sent = udsf
-            .client
-            .send_raw(
-                Method::POST,
-                &callback,
-                Some((&content_type, body)),
-                &[(header::CONTENT_LOCATION, location)],
-            )
-            .await;
+        let send = |uri: String| {
+            let (content_type, body, location) = (&content_type, body.clone(), location.clone());
+            async move {
+                udsf.client
+                    .send_raw(
+                        Method::POST,
+                        &uri,
+                        Some((content_type.as_str(), body)),
+                        &[(header::CONTENT_LOCATION, location)],
+                    )
+                    .await
+            }
+        };
+        // To another NF of the set the Record is bound to, should the
+        // callback's be gone (ADR 0024).
+        let binding = record
+            .binding
+            .as_deref()
+            .and_then(|b| corus_sbi::binding::Binding::parse(b).ok());
+        let bound = binding
+            .as_ref()
+            .and_then(|b| Some((b.nf_instance()?.to_string(), b.nf_set()?)));
+        let sent = match (&udsf.nrf, &bound) {
+            (Some(nrf), Some((nf, set))) => nrf.send_callback(&callback, Some((nf, set)), "UDSF", send).await,
+            _ => send(callback.clone()).await,
+        };
         match sent {
             Ok((status, _, _)) if status.is_success() => {}
             Ok((status, _, _)) => tracing::warn!(%callback, %status, "Record expiry notification refused"),
@@ -642,12 +667,14 @@ where
         store::StoreConfig::Memory => "memory",
         store::StoreConfig::Postgres { .. } => "postgres",
     };
+    let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let udsf = Arc::new(Udsf {
         config,
         nf_instance_id,
         store,
         api_root,
         client,
+        nrf,
     });
     started(udsf.clone());
     let sweeper = {

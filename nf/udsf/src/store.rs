@@ -34,6 +34,9 @@ pub struct Block {
 #[derive(Debug, Clone)]
 pub struct Record {
     pub meta: RecordMeta,
+    /// The binding indication it was written with, for its expiry
+    /// notification (TS 29.500 §6.12.4; ADR 0024).
+    pub binding: Option<String>,
     pub blocks: Vec<Block>,
     pub version: u64,
     pub modified: DateTime<Utc>,
@@ -246,6 +249,7 @@ impl Store {
         &self,
         key: &Key,
         meta: RecordMeta,
+        binding: Option<String>,
         blocks: Vec<Block>,
         conditions: &Conditions,
         now: DateTime<Utc>,
@@ -257,6 +261,7 @@ impl Store {
                 conditions.check(previous.as_ref().map(Record::etag).as_deref())?;
                 let record = Record {
                     meta,
+                    binding,
                     blocks,
                     version: m.next_version(),
                     modified: now,
@@ -274,7 +279,7 @@ impl Store {
                 let mut tx = pool.begin().await.map_err(db_error)?;
                 let previous = pg::get(&mut tx, key, now, true).await?;
                 conditions.check(previous.as_ref().map(Record::etag).as_deref())?;
-                let record = pg::write(&mut tx, key, meta, blocks, now).await?;
+                let record = pg::write(&mut tx, key, meta, binding, blocks, now).await?;
                 tx.commit().await.map_err(db_error)?;
                 Ok(match previous {
                     Some(p) => Put::Updated {
@@ -537,6 +542,7 @@ mod pg {
         let version: i64 = row.try_get("version").map_err(db_error)?;
         Ok(Record {
             meta,
+            binding: row.try_get("binding").map_err(db_error)?,
             blocks,
             version: version as u64,
             modified: row.try_get("modified").map_err(db_error)?,
@@ -589,7 +595,7 @@ mod pg {
             self::lock(c, key).await?;
         }
         let sql = format!(
-            "SELECT meta, version, modified FROM records \
+            "SELECT meta, binding, version, modified FROM records \
              WHERE realm = $1 AND storage = $2 AND id = $3 AND (expires IS NULL OR expires > $4){}",
             if lock { " FOR UPDATE" } else { "" }
         );
@@ -621,15 +627,17 @@ mod pg {
         c: &mut Conn,
         key: &Key,
         meta: RecordMeta,
+        binding: Option<String>,
         blocks: Vec<Block>,
         now: DateTime<Utc>,
     ) -> Result<Record, SbiError> {
         let version = next_version(c).await?;
         sqlx::query(
-            "INSERT INTO records (realm, storage, id, meta, version, modified, expires) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+            "INSERT INTO records (realm, storage, id, meta, version, modified, expires, binding) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              ON CONFLICT (realm, storage, id) DO UPDATE SET \
-             meta = EXCLUDED.meta, version = EXCLUDED.version, modified = EXCLUDED.modified, expires = EXCLUDED.expires",
+             meta = EXCLUDED.meta, version = EXCLUDED.version, modified = EXCLUDED.modified, \
+             expires = EXCLUDED.expires, binding = EXCLUDED.binding",
         )
         .bind(&key.realm)
         .bind(&key.storage)
@@ -638,6 +646,7 @@ mod pg {
         .bind(version as i64)
         .bind(now)
         .bind(meta.ttl)
+        .bind(&binding)
         .execute(&mut *c)
         .await
         .map_err(db_error)?;
@@ -653,6 +662,7 @@ mod pg {
         }
         Ok(Record {
             meta,
+            binding,
             blocks,
             version,
             modified: now,
@@ -691,7 +701,7 @@ mod pg {
         let row = match &meta {
             Some(meta) => sqlx::query(
                 "UPDATE records SET meta = $4, expires = $5, version = $6, modified = $7 \
-                 WHERE realm = $1 AND storage = $2 AND id = $3 RETURNING meta, version, modified",
+                 WHERE realm = $1 AND storage = $2 AND id = $3 RETURNING meta, binding, version, modified",
             )
             .bind(&key.realm)
             .bind(&key.storage)
@@ -702,7 +712,7 @@ mod pg {
             .bind(now),
             None => sqlx::query(
                 "UPDATE records SET version = $4, modified = $5 \
-                 WHERE realm = $1 AND storage = $2 AND id = $3 RETURNING meta, version, modified",
+                 WHERE realm = $1 AND storage = $2 AND id = $3 RETURNING meta, binding, version, modified",
             )
             .bind(&key.realm)
             .bind(&key.storage)
@@ -780,7 +790,8 @@ mod pg {
         filter: Option<&Expression>,
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, Record)>, SbiError> {
-        let mut q = QueryBuilder::<Postgres>::new("SELECT id, meta, version, modified FROM records WHERE realm = ");
+        let mut q =
+            QueryBuilder::<Postgres>::new("SELECT id, meta, binding, version, modified FROM records WHERE realm = ");
         q.push_bind(realm.to_string())
             .push(" AND storage = ")
             .push_bind(storage.to_string())
@@ -809,7 +820,7 @@ mod pg {
     pub(super) async fn take_expired(pool: &PgPool, now: DateTime<Utc>) -> Result<Vec<(Key, Record)>, SbiError> {
         let mut tx = pool.begin().await.map_err(db_error)?;
         let rows = sqlx::query(
-            "SELECT realm, storage, id, meta, version, modified FROM records \
+            "SELECT realm, storage, id, meta, binding, version, modified FROM records \
              WHERE expires <= $1 ORDER BY expires LIMIT $2 FOR UPDATE SKIP LOCKED",
         )
         .bind(now)
@@ -866,6 +877,7 @@ mod tests {
             .put(
                 &key("a"),
                 meta(json!({ "supi": ["imsi-1"] })),
+                None,
                 vec![block("x", b"1")],
                 &none,
                 now,
@@ -881,7 +893,7 @@ mod tests {
             ..Default::default()
         };
         let e = s
-            .put(&key("a"), RecordMeta::default(), vec![], &absent, now)
+            .put(&key("a"), RecordMeta::default(), None, vec![], &absent, now)
             .await
             .unwrap_err();
         assert_eq!(e.status, StatusCode::PRECONDITION_FAILED);
@@ -890,7 +902,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            s.put(&key("a"), RecordMeta::default(), vec![], &stale, now)
+            s.put(&key("a"), RecordMeta::default(), None, vec![], &stale, now)
                 .await
                 .is_err()
         );
@@ -902,6 +914,7 @@ mod tests {
             .put(
                 &key("a"),
                 meta(json!({ "supi": ["imsi-1"], "tac": ["7"] })),
+                None,
                 vec![block("x", b"2"), block("y", b"3")],
                 &at,
                 now,
@@ -954,13 +967,14 @@ mod tests {
         s.put(
             &key("b"),
             meta(json!({ "supi": ["imsi-2"], "tac": ["10"] })),
+            None,
             vec![],
             &none,
             now,
         )
         .await
         .unwrap();
-        s.put(&key("c"), RecordMeta::default(), vec![], &none, now)
+        s.put(&key("c"), RecordMeta::default(), None, vec![], &none, now)
             .await
             .unwrap();
         let ids = |found: Vec<(String, Record)>| found.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
@@ -1021,7 +1035,7 @@ mod tests {
         // Expiry.
         let soon: RecordMeta =
             serde_json::from_value(json!({ "ttl": (now + Duration::seconds(1)).to_rfc3339() })).unwrap();
-        s.put(&key("t"), soon, vec![block("timer", b"t3512")], &none, now)
+        s.put(&key("t"), soon, None, vec![block("timer", b"t3512")], &none, now)
             .await
             .unwrap();
         assert!(s.take_expired(now).await.unwrap().is_empty());
@@ -1049,7 +1063,8 @@ mod tests {
             let (s, absent) = (s.clone(), absent.clone());
             tokio::spawn(async move {
                 let blocks = vec![block("who", i.to_string().as_bytes())];
-                s.put(&key("race"), RecordMeta::default(), blocks, &absent, now).await
+                s.put(&key("race"), RecordMeta::default(), None, blocks, &absent, now)
+                    .await
             })
         });
         let mut won = 0;

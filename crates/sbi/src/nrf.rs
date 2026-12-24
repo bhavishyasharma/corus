@@ -427,6 +427,74 @@ impl NrfClient {
     }
 }
 
+impl NrfClient {
+    /// Send a notification to a callback URI that an NF bound to itself
+    /// within an NF set (scope `callback`, TS 29.500 §6.12.4): to the URI,
+    /// and, should its NF be unreachable, to the same path at another NF of
+    /// the set, whose type the NF Set ID names. `send` sends to a URI.
+    pub async fn send_callback<T, F, Fut>(
+        &self,
+        uri: &str,
+        bound: Option<(&str, &str)>,
+        requester_nf_type: &str,
+        mut send: F,
+    ) -> Result<T, ClientError>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ClientError>>,
+    {
+        let first = send(uri.to_string()).await;
+        let (nf_instance_id, set) = match (&first, bound) {
+            (Err(e), Some(bound)) if unreachable(e) => bound,
+            _ => return first,
+        };
+        let (Some(target), Ok(url)) = (crate::sets::nf_type_of(set), reqwest::Url::parse(uri)) else {
+            return first;
+        };
+        let mut path = url.path().to_string();
+        if let Some(query) = url.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        tracing::info!(nf = %nf_instance_id, %uri, "callback unreachable; trying another of its set");
+        let found = match self
+            .discover_with(
+                &target,
+                requester_nf_type,
+                &[],
+                &[("target-nf-set-id", set.to_string())],
+            )
+            .await
+        {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(set, error = %e, "discovering the NF set failed");
+                return first;
+            }
+        };
+        let mut last = first;
+        for profile in &found.nf_instances {
+            let Ok(profile) = serde_json::to_value(profile) else {
+                continue;
+            };
+            if profile["nfInstanceId"].as_str() == Some(nf_instance_id) {
+                continue;
+            }
+            let Some(root) = profile_api_root(&profile) else {
+                continue;
+            };
+            match send(format!("{root}{path}")).await {
+                Err(e) if unreachable(&e) => last = Err(e),
+                other => {
+                    tracing::info!(from = %nf_instance_id, to = %profile["nfInstanceId"], set, "callback reselected within the NF set");
+                    return other;
+                }
+            }
+        }
+        last
+    }
+}
+
 /// Where a request about a bound resource goes ([`NrfClient::send_bound`]):
 /// the NF instance and NF set it is bound to, the service, and the types
 /// to discover the set's instances with.
@@ -565,7 +633,14 @@ pub fn nf_api_root(profile: &Value) -> Option<String> {
 /// An NF's own apiRoot, from its profile: its first service's (without the
 /// `apiPrefix`), else the NF's.
 fn own_api_root(profile: &NfProfile) -> Option<String> {
-    let doc = serde_json::to_value(profile).ok()?;
+    profile_api_root(&serde_json::to_value(profile).ok()?)
+}
+
+/// An NF's apiRoot from its profile (as JSON), for its callbacks and other
+/// resources outside its services: its first service's (without the
+/// `apiPrefix`), else the NF's.
+pub fn profile_api_root(doc: &Value) -> Option<String> {
+    let doc = doc.clone();
     let first = doc["nfServices"].as_array().and_then(|s| s.first());
     first
         .and_then(|s| {
