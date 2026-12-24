@@ -320,7 +320,9 @@ services (SBMA, TS 28.533), not through config files
   - one worker per NF instance, its managed objects in its ConfigMap; the
     UDR and the UDSF keep their services' data in a store VNFC, with a
     persistent volume;
-    an NF scales by more NF instances, NF Sets (TS 23.501 §5.21.3);
+    an NF scales by more NF instances, NF Sets (TS 23.501 §5.21.3): an
+    AMF Set is several AMF VNF instances sharing the set's realm in the
+    UDSF, whose peers reselect within the set (ADR 0024);
   - in a pod, an NF listens on all addresses at its managed ports and
     advertises the managed addresses, which are its Services'.
 

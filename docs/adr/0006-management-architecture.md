@@ -631,8 +631,8 @@ announce it:
 
 So every NF registers with `recoveryTime` set to when its worker started.
 Resources kept in the UDSF and bound to the NF Set (the AMF's UE
-contexts) are not lost; a binding to the set, and the set's own
-`recoveryTime`, wait for NF Sets (Open questions).
+contexts) are not lost: the AMF binds them to its set and registers the
+set's own recovery time (ADR 0024).
 
 **The AMF's UE contexts in the UDSF** (`corus-amf`, `ue/context.rs`). A
 registered UE's context outlives the AMF instance serving it (TS 23.501
@@ -945,10 +945,6 @@ to do anything a specification does not define.
 
 **For corus:**
 
-- NF Sets: how an AMF Set maps to `ManagedElement`s and VNF instances
-  (`nfSetIdList` in `managedNFProfile`, the TS 28.541 set IOCs), and
-  registering resources bound to the set, with the set's `recoveryTime`
-  (TS 23.527 §6.1, §6.2.3).
 - AMF state that a restart loses: event exposure subscriptions, and UE
   policy N1 message subscriptions. `recoveryTime` announces the loss;
   keeping them in the UDSF would make them the set's.
@@ -996,8 +992,8 @@ Consequences, Open questions. Implemented 2026-12-22:
 
 Still open: the restart cases of §6 beyond a readable tree (raising
 `notifyPotentialFaultyDataNodeTree` and
-`notifyDataNodeTreeSyncRecommended` once the tree can be read again),
-and NF Sets (Open questions).
+`notifyDataNodeTreeSyncRecommended` once the tree can be read again).
+NF Sets were decided in ADR 0024 (amendment of 2026-12-24 below).
 
 **2026-12-23: no managed objects outside a ConfigMap.** `corus-mns` also
 had a PostgreSQL store for the tree, keyed per NF (`store-key`), for NFs
@@ -1008,3 +1004,25 @@ store are gone. An NF keeps its tree in its ConfigMap
 nothing outlives the process: tests, the benchmark (`bench/`) and the
 UPF's datapath test (`nf/upf/tests/`). PostgreSQL is only the UDR's and
 UDSF's store for the data of the services they provide.
+
+**2026-12-24: AMF Sets (ADR 0024).** The open question of how an AMF Set
+maps to `ManagedElement`s and VNF instances is closed:
+
+- an AMF Set is several AMF VNF instances, each with its own
+  `ManagedElement`, ConfigMap and namespace, which the EM puts in one set
+  by their AMF Region ID, AMF Set ID and AMF Pointer (`amfIdentifier`);
+  they share the set's realm in the UDSF;
+- every NF registers `nfSetIdList` (the AMF's from its GUAMI, others' from
+  `managedNFProfile`) and `nfSetRecoveryTimeList`; the AMF Set's recovery
+  time is when its realm was first used, so one AMF's restart does not
+  announce its UE contexts lost (TS 23.527 §6.2.3);
+- the AMF sends binding indications (TS 29.500 §6.12); its peers keep
+  them, the UDSF with each Record (`binding`, migration 0002), and
+  reselect within the set, directly or through the SCP; the UDM finds
+  the set of an AMF its SDM change notifications go to from the GUAMI of
+  that AMF's registration;
+- the SMF learns the new serving AMF when that AMF takes over the UE and
+  updates the SM context, not from the reselection.
+
+Changed: §6 (`recoveryTime`), Open questions. The Kubernetes test runs two
+AMFs of one set and terminates one (`deploy/README.md`).
