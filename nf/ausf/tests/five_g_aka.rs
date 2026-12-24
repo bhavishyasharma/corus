@@ -28,7 +28,8 @@ struct Core {
     ausf: String,
     aanf: String,
     /// With [`Core::start_pair`]: a second AUSF, sharing the first's state
-    /// through a UDSF.
+    /// through a UDSF (with [`Core::start_pair_in_group`], of another group,
+    /// so not sharing it).
     other_ausf: Option<String>,
     client: SbiClient,
     store: SubscriberStore,
@@ -69,15 +70,21 @@ impl Core {
 
     /// With changes to the AUSF's configuration.
     async fn start_with(configure: impl FnOnce(&mut corus_ausf::Config)) -> Self {
-        Self::start_full(configure, false).await
+        Self::start_full(configure, None).await
     }
 
     /// Two AUSFs and a UDSF, which they find through the NRF.
     async fn start_pair() -> Self {
-        Self::start_full(|_| (), true).await
+        Self::start_full(|_| (), Some(None)).await
     }
 
-    async fn start_full(configure: impl FnOnce(&mut corus_ausf::Config), pair: bool) -> Self {
+    /// Two AUSFs and a UDSF, the second of AUSF group `group`.
+    async fn start_pair_in_group(group: &str) -> Self {
+        Self::start_full(|_| (), Some(Some(group))).await
+    }
+
+    /// `pair`: a second AUSF, of the group it names.
+    async fn start_full(configure: impl FnOnce(&mut corus_ausf::Config), pair: Option<Option<&str>>) -> Self {
         crate::setup();
         let mut stops = Vec::new();
         let client = SbiClient::new().unwrap();
@@ -136,19 +143,19 @@ impl Core {
         };
         configure(&mut ausf_config);
         let mut other_ausf = None;
-        if pair {
+        if let Some(group) = pair {
             let udsf = corus_udsf::Config {
                 nrf: ausf_config.nrf.clone(),
                 ..Default::default()
             };
             let (udsf_listener, _) = listener().await;
             tokio::spawn(corus_udsf::serve(udsf_listener, udsf, stopper(&mut stops)));
+            let mut other_config = ausf_config.clone();
+            if let Some(group) = group {
+                other_config.ausf_info = Some(serde_json::from_value(json!({ "groupId": group })).unwrap());
+            }
             let (other_listener, other_root) = listener().await;
-            tokio::spawn(corus_ausf::serve(
-                other_listener,
-                ausf_config.clone(),
-                stopper(&mut stops),
-            ));
+            tokio::spawn(corus_ausf::serve(other_listener, other_config, stopper(&mut stops)));
             other_ausf = Some(format!("{other_root}/nausf-auth/v1"));
         }
         let (ausf_listener, ausf_root) = listener().await;
@@ -162,7 +169,7 @@ impl Core {
             ("AUSF", "AMF", "nausf-auth"),
             ("AANF", "AUSF", "naanf-akma"),
         ];
-        if pair {
+        if pair.is_some() {
             expected.push(("UDSF", "AUSF", "nudsf-dr"));
         }
         for (target, requester, service) in expected {
@@ -180,6 +187,20 @@ impl Core {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             assert!(found, "{target} registered");
+        }
+        if pair.is_some() {
+            // Both AUSFs: the UDM looks up the one it replaces.
+            let url = format!("{nrf_root}/nnrf-disc/v1/nf-instances?target-nf-type=AUSF&requester-nf-type=UDM");
+            let mut both = false;
+            for _ in 0..50 {
+                let found = client.get::<Value>(&url).await.unwrap().body.unwrap();
+                if found["nfInstances"].as_array().map_or(0, Vec::len) == 2 {
+                    both = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(both, "both AUSFs registered");
         }
 
         Core {
@@ -238,10 +259,16 @@ impl Core {
 
     /// The SEAF starts authentication (TS 29.509 §5.2.2.2.2).
     async fn authenticate(&self, supi_or_suci: &str) -> Result<corus_sbi::client::SbiResponse<Value>, ClientError> {
+        self.authenticate_at(&self.ausf, supi_or_suci).await
+    }
+
+    async fn authenticate_at(
+        &self,
+        ausf: &str,
+        supi_or_suci: &str,
+    ) -> Result<corus_sbi::client::SbiResponse<Value>, ClientError> {
         let info = json!({ "supiOrSuci": supi_or_suci, "servingNetworkName": SN });
-        self.client
-            .post(&format!("{}/ue-authentications", self.ausf), &info)
-            .await
+        self.client.post(&format!("{ausf}/ue-authentications"), &info).await
     }
 
     async fn confirm(&self, href: &str, res_star: &str) -> Result<Value, ClientError> {
@@ -634,7 +661,12 @@ async fn ausfs_share_state_through_the_udsf() {
 impl Core {
     /// Authenticate the subscriber: the UE's K_AUSF.
     async fn authenticated(&self) -> [u8; 32] {
-        let ctx = self.authenticate(SUCI).await.unwrap().body.unwrap();
+        self.authenticated_at(&self.ausf).await
+    }
+
+    /// Authenticate the subscriber through the AUSF at `ausf`.
+    async fn authenticated_at(&self, ausf: &str) -> [u8; 32] {
+        let ctx = self.authenticate_at(ausf, SUCI).await.unwrap().body.unwrap();
         let data = &ctx["5gAuthData"];
         let (rand, autn) = (data["rand"].as_str().unwrap(), data["autn"].as_str().unwrap());
         let (res_star, _) = ue(rand, autn);
@@ -647,7 +679,11 @@ impl Core {
     }
 
     async fn protect(&self, service: &str, operation: &str, body: Value) -> Result<Value, ClientError> {
-        let root = self.ausf.trim_end_matches("/nausf-auth/v1");
+        self.protect_at(&self.ausf, service, operation, body).await
+    }
+
+    async fn protect_at(&self, ausf: &str, service: &str, operation: &str, body: Value) -> Result<Value, ClientError> {
+        let root = ausf.trim_end_matches("/nausf-auth/v1");
         let url = format!("{root}/{service}/v1/{SUPI}/{operation}");
         Ok(self.client.post::<_, Value>(&url, &body).await?.body.unwrap())
     }
@@ -705,6 +741,55 @@ async fn sor_and_upu_protection() {
     assert_eq!(
         protected["sorMacIausf"],
         hex::encode(kdf::sor_mac_iausf(&kausf, 0x0e, 1, Some(&list)))
+    );
+}
+
+/// After the UE authenticates through an AUSF of another group, the UDM has
+/// the old one drop its stale K_AUSF (Nausf_UEAuthentication_Deregister,
+/// TS 33.501 §6.1.4.1; UDM D3). AUSFs of one group share one K_AUSF, so
+/// there it stays.
+#[tokio::test]
+async fn udm_clears_the_old_ausfs_kausf() {
+    let sor = json!({ "ackInd": true, "steeringContainer": [
+        { "plmnId": { "mcc": "001", "mnc": "01" }, "accessTechList": ["NR"] },
+    ]});
+
+    let core = Core::start_pair().await;
+    core.provision().await;
+    let other = core.other_ausf.clone().unwrap();
+    core.authenticated().await;
+    let kausf = core.authenticated_at(&other).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let protected = core
+        .protect("nausf-sorprotection", "ue-sor", sor.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        protected["sorXmacIue"],
+        hex::encode(kdf::sor_mac_iue(&kausf, 1)),
+        "same group: kept"
+    );
+
+    let core = Core::start_pair_in_group("b").await;
+    core.provision().await;
+    let other = core.other_ausf.clone().unwrap();
+    core.authenticated().await;
+    core.authenticated_at(&other).await;
+    let mut cleared = false;
+    for _ in 0..100 {
+        match core.protect("nausf-sorprotection", "ue-sor", sor.clone()).await {
+            Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => {
+                cleared = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    assert!(cleared, "the first AUSF's K_AUSF is dropped");
+    assert!(
+        core.protect_at(&other, "nausf-sorprotection", "ue-sor", sor)
+            .await
+            .is_ok()
     );
 }
 

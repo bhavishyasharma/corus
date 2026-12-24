@@ -340,7 +340,10 @@ fn credentials(supi: &str, subscription: &AuthenticationSubscription, usage: Use
 
 /// `POST /{supi}/auth-events`: the AUSF reports the result of an
 /// authentication (TS 29.503 §5.4.2.3). Stored in the UDR as the UE's
-/// authentication status.
+/// authentication status; its `authEventId` is derived from the event, so
+/// that no UDM instance needs to remember it. After a success from another
+/// AUSF than the last one, that AUSF is asked to drop its stale K_AUSF and
+/// counters (TS 33.501 §6.1.4.1).
 async fn confirm_auth(
     State(udm): State<Arc<Udm>>,
     Path(supi): Path<String>,
@@ -348,29 +351,52 @@ async fn confirm_auth(
     uri: Uri,
     Json(event): Json<AuthEvent>,
 ) -> Result<Response, SbiError> {
-    udm.udr.put_authentication_status(&supi, &event).await?;
+    let previous = {
+        let _guard = udm.ue_lock(&supi).lock().await;
+        // Only to find the old AUSF: an unreadable status is no reason to
+        // lose the new one.
+        let previous = udm.udr.authentication_status(&supi).await.ok().flatten();
+        udm.udr.put_authentication_status(&supi, &event).await?;
+        previous
+    };
     tracing::info!(%supi, success = *event.success, "authentication result recorded");
-    let id = uuid::Uuid::new_v4();
+    if let Some(old) = previous.filter(|old| replaced_ausf(old, &event)) {
+        let (old, new) = (old.nf_instance_id.to_string(), event.nf_instance_id.to_string());
+        tokio::spawn(clear_old_ausf(udm.clone(), supi.clone(), old, new));
+    }
     let authority = uri
         .authority()
         .map(ToString::to_string)
         .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
         .unwrap_or_default();
     let location = format!(
-        "{}://{authority}{BASE_PATH}/{supi}/auth-events/{id}",
-        corus_sbi::tls::scheme()
+        "{}://{authority}{BASE_PATH}/{supi}/auth-events/{}",
+        corus_sbi::tls::scheme(),
+        auth_event_id(&event)
     );
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(event)).into_response())
 }
 
-/// `PUT /{supi}/auth-events/{authEventId}`: with `authRemovalInd`, the AUSF
-/// withdraws the result (TS 29.503 §5.4.2.4). There is one stored status per
-/// UE, so the event ID only identifies it to the AUSF.
+/// `PUT /{supi}/auth-events/{authEventId}`: replaces the result, or with
+/// `authRemovalInd` withdraws it (TS 29.503 §5.4.2.3.3). 404
+/// `DATA_NOT_FOUND` unless `authEventId` names the stored result, so that
+/// an AUSF withdrawing an older result leaves a newer one alone.
 async fn update_auth_event(
     State(udm): State<Arc<Udm>>,
-    Path((supi, _auth_event_id)): Path<(String, String)>,
+    Path((supi, wanted)): Path<(String, String)>,
     Json(event): Json<AuthEvent>,
 ) -> Result<StatusCode, SbiError> {
+    let _guard = udm.ue_lock(&supi).lock().await;
+    udm.udr
+        .authentication_status(&supi)
+        .await?
+        .filter(|stored| auth_event_id(stored) == wanted)
+        .ok_or_else(|| {
+            SbiError::new(
+                Cause::Other(StatusCode::NOT_FOUND, "DATA_NOT_FOUND".into()),
+                format!("no authentication event {wanted} for {supi}"),
+            )
+        })?;
     if event.auth_removal_ind == Some(true) {
         udm.udr.delete_authentication_status(&supi).await?;
         tracing::info!(%supi, "authentication result removed");
@@ -378,6 +404,81 @@ async fn update_auth_event(
         udm.udr.put_authentication_status(&supi, &event).await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The `authEventId` of a stored result: a digest of what tells one result
+/// from another (the AUSF instance, its time, the serving network, the
+/// method), so every UDM instance names it the same.
+fn auth_event_id(event: &AuthEvent) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for part in [
+        event.nf_instance_id.to_string(),
+        event.time_stamp.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        event.serving_network_name.to_string(),
+        serde_json::to_string(&event.auth_type).unwrap_or_default(),
+    ] {
+        digest.update(part.as_bytes());
+        digest.update([0]);
+    }
+    hex::encode(&digest.finalize()[..16])
+}
+
+/// Whether a success from `new` may leave stale keys in the AUSF of
+/// `old`: another instance, and not one of the same NF set.
+fn replaced_ausf(old: &AuthEvent, new: &AuthEvent) -> bool {
+    let same_set = matches!((&old.nf_set_id, &new.nf_set_id), (Some(a), Some(b)) if a == b);
+    *new.success && *old.success && *old.nf_instance_id != *new.nf_instance_id && !same_set
+}
+
+/// Nausf_UEAuthentication_Deregister (TS 33.501 §14.1.2.2, TS 29.509) to
+/// the AUSF that last authenticated the UE, found through the NRF. Without
+/// an NRF there is only the configured AUSF, so nothing to clear. AUSFs
+/// that share their state keep one K_AUSF per SUPI between them, so the
+/// old one is asked only if neither profile says they share it.
+async fn clear_old_ausf(udm: Arc<Udm>, supi: String, old: String, new: String) {
+    let Some(nrf) = &udm.nrf else { return };
+    let (old_profile, new_profile) = match tokio::try_join!(nrf.instance_profile(&old), nrf.instance_profile(&new)) {
+        Ok(profiles) => profiles,
+        Err(e) => {
+            tracing::debug!(%supi, ausf = %old, error = %e, "AUSF profiles not found: old K_AUSF left");
+            return;
+        }
+    };
+    if share_state(&old_profile, &new_profile) {
+        return;
+    }
+    let Some(root) = corus_sbi::nrf::service_api_root(&old_profile, "nausf-auth") else {
+        return;
+    };
+    let url = format!("{root}/nausf-auth/v1/ue-authentications/deregister");
+    match udm
+        .client
+        .post::<_, serde_json::Value>(&url, &json!({ "supi": supi }))
+        .await
+    {
+        Ok(_) => tracing::info!(%supi, ausf = %old, "old AUSF cleared its K_AUSF"),
+        // It no longer had any: nothing was stale.
+        Err(corus_sbi::client::ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => {}
+        Err(e) => tracing::warn!(%supi, ausf = %old, error = %e, "clearing the old AUSF failed"),
+    }
+}
+
+/// Whether two AUSF profiles say their instances share state: the same
+/// group (`ausfInfo.groupId`, none for both included, as the AUSFs keep
+/// state per group), or a common NF set.
+fn share_state(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let group = |p: &serde_json::Value| p["ausfInfo"]["groupId"].as_str().map(str::to_string);
+    let sets = |p: &serde_json::Value| {
+        p["nfSetIdList"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(str::to_lowercase))
+            .collect::<Vec<_>>()
+    };
+    let b_sets = sets(b);
+    group(a) == group(b) || sets(a).iter().any(|s| b_sets.contains(s))
 }
 
 fn hex_array<const N: usize>(s: &str) -> Option<[u8; N]> {

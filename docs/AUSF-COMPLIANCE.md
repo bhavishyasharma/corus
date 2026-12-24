@@ -44,7 +44,8 @@ the items for what changed.)
   `POST /ue-authentications/deregister` with `DeregistrationInfo`): the
   AUSF drops the SUPI's K_AUSF and its authentication contexts; 204, or
   404 `CONTEXT_NOT_FOUND` with nothing to drop. Today the path is
-  unrouted (404 without a cause). AMF side: AMF U5 (done with it).
+  unrouted (404 without a cause). AMF side: AMF U5 (done with it). UDM
+  side: UDM D3, after a success through an AUSF of another group.
 - [x] **A4** Error causes (TS 29.509 §6.1.7, TS 29.500 Table 5.2.7.2-1,
   TS 29.524 for the AUSF's causes towards the AMF): a UDM that cannot be
   reached or answers with a server error gives 504 `UPSTREAM_SERVER_ERROR`

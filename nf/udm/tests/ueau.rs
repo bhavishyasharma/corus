@@ -394,6 +394,64 @@ async fn auth_events_are_recorded_and_removed() {
     assert!(core.store.get(&status_key).await.unwrap().is_none());
 }
 
+/// The `authEventId` names one result (UDM D3): withdrawing an older one,
+/// or one never given, is 404 DATA_NOT_FOUND and leaves the newer result.
+#[tokio::test]
+async fn auth_event_ids_name_one_result() {
+    let core = Core::start().await;
+    let event = |time: &str| {
+        json!({
+            "nfInstanceId": "4947a69a-f61b-4bc1-b9da-47c9c5d14b64",
+            "success": true,
+            "timeStamp": time,
+            "authType": "5G_AKA",
+            "servingNetworkName": SN,
+        })
+    };
+    let post = |event: Value| {
+        let (client, url) = (core.client.clone(), format!("{}/{SUPI}/auth-events", core.ueau));
+        async move {
+            let created = client.post::<_, Value>(&url, &event).await.unwrap();
+            created.headers["location"]
+                .to_str()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let older = post(event("2026-11-27T10:00:00Z")).await;
+    let newer = post(event("2026-11-27T10:05:00Z")).await;
+    assert_ne!(older, newer);
+    // Another UDM instance names it the same.
+    let mut core = core;
+    let other = core.start_udm().await;
+
+    let mut removal = event("2026-11-27T10:06:00Z");
+    removal["authRemovalInd"] = json!(true);
+    let put = |id: String| {
+        let (client, url, removal) = (
+            core.client.clone(),
+            format!("{other}/{SUPI}/auth-events/{id}"),
+            removal.clone(),
+        );
+        async move { client.put::<_, Value>(&url, &removal).await }
+    };
+    for id in [older, "0123".to_string()] {
+        let err = problem(put(id).await.unwrap_err());
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert_eq!(err.cause(), Some("DATA_NOT_FOUND"));
+    }
+    let status_key = Key::new(SUPI, "authentication-status");
+    assert_eq!(
+        core.store.get(&status_key).await.unwrap().unwrap()["timeStamp"],
+        "2026-11-27T10:05:00Z"
+    );
+    assert_eq!(put(newer).await.unwrap().status, StatusCode::NO_CONTENT);
+    assert!(core.store.get(&status_key).await.unwrap().is_none());
+}
+
 impl Core {
     async fn generate_hss_av(&self, auth_type: &str, request: Value) -> Result<Value, ClientError> {
         let url = format!("{}/{SUPI}/hss-security-information/{auth_type}/generate-av", self.ueau);

@@ -9,8 +9,8 @@ we intend to do them. Tick an item when it lands, with the commit.
 
 Items that need another NF too name its item in that NF's compliance
 document: [AMF-COMPLIANCE.md](AMF-COMPLIANCE.md),
-[SMF-COMPLIANCE.md](SMF-COMPLIANCE.md), and `AUSF-COMPLIANCE.md` (on the
-`ausf-compliance` branch until it lands), as "AMF F3d", "SMF U5",
+[SMF-COMPLIANCE.md](SMF-COMPLIANCE.md) and
+[AUSF-COMPLIANCE.md](AUSF-COMPLIANCE.md), as "AMF F3d", "SMF U5",
 "AUSF A3". NFs without one point at [NF-ROADMAP.md](NF-ROADMAP.md).
 
 ## What the UDM does today
@@ -68,13 +68,23 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
 - [ ] **D2b** The UDM's chart mounts a Secret of SUCI private keys
   (`cargo xtask package udm`), and the Kubernetes test conceals the
   UEs' SUPIs with Profile A (UERANSIM's `protectionScheme`).
-- [ ] **D3** Authentication results per AUSF (TS 33.501 §6.1.4.1,
+- [x] **D3** Authentication results per AUSF (TS 33.501 §6.1.4.1,
   TS 29.503 §5.4.2.3–4): when a success comes from another AUSF instance
   than the stored one, ask the old AUSF to drop K_AUSF and its counters
   (Nausf_UEAuthentication_Deregister, AUSF A3); keep the `authEventId`
   with the status, so that a removal (`authRemovalInd`) for an older event
   does not delete a newer result (404 `DATA_NOT_FOUND` for an unknown
   one), and give it in Location.
+  Done: the `authEventId` is a digest of the stored result (AUSF
+  instance, time stamp, serving network, method), so every UDM instance
+  names it the same without keeping it; PUT checks it against the stored
+  status. The old AUSF is found through the NRF and asked only if the two
+  do not share their state: not the same `nfSetId` in the events, and
+  not the same `ausfInfo.groupId` (none for both counts as the same, as
+  the AUSFs keep K_AUSF per group) nor a common NF set in their profiles.
+  Not done: one status per serving network (the UDR has
+  `authentication-status/{servingNetworkName}`); the UE-wide one is the
+  latest.
 
 ## P2: Registrations (TS 29.503 §5.3, TS 23.502 §4.2.2)
 

@@ -108,6 +108,19 @@ impl UdrClient {
         }
     }
 
+    /// The UE's authentication status: the last result an AUSF reported.
+    pub async fn authentication_status(&self, supi: &str) -> Result<Option<AuthEvent>, SbiError> {
+        let url = format!(
+            "{}/{supi}/authentication-data/authentication-status",
+            self.base().await?
+        );
+        match self.client.get(&url).await {
+            Ok(response) => Ok(response.body),
+            Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => Ok(None),
+            Err(e) => Err(upstream(e)),
+        }
+    }
+
     pub async fn put_authentication_status(&self, supi: &str, event: &AuthEvent) -> Result<(), SbiError> {
         let url = format!(
             "{}/{supi}/authentication-data/authentication-status",
