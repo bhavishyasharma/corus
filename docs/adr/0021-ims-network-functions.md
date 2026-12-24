@@ -430,9 +430,29 @@ step 8 is later work.
 
    Not in this step: prompting and collecting digits over Cr, transcoding,
    video, and the MRFP as an NF of its own.
-8. **Later:**
-   - the relay of `ims/crates/media` and the IMS-AGW;
-   - E-CSCF and LRF.
+8. **The relay and the IMS-AGW, then E-CSCF and LRF**, in steps:
+   - G1, the relay's user-space path in `ims/crates/media` (2026-12-24).
+     - One media stream between two sides, each with an RTP port and
+       the next for RTCP from a pool on its own address, so one side may
+       be IPv4 and the other IPv6.
+     - A side sends to its SDP's address, or latches (symmetric RTP,
+       RFC 4961): to where its media comes from, taken only from its
+       signalling address at any port, or from the first source. That
+       gets media through a NAT, and follows it to a new port.
+     - A gate for each direction for RTP, as direction attributes call
+       for; RTCP always passes, multiplexed (RFC 5761) or not on either
+       side. Counters and the time of the last media for each side.
+     - The SDP a side is given names the relay: `c=` and port, without
+       ICE's attributes or `a=rtcp`.
+   - G2, the P-CSCF as IMS-AGW: media anchored by policy (never, behind
+     a NAT, always), SDP rewritten both ways, N5 describing the UE's
+     flows to the IMS-AGW, relays released with the session.
+   - G3, IPv4–IPv6 interworking through the P-CSCF.
+   - G4, the eBPF fast path for latched streams.
+   - G5, SRTP with SDES keys between the UE and the IMS-AGW.
+   - G6, the P-CSCF's media interface in its VNF package, and a call
+     anchored at the P-CSCF in the Kubernetes test.
+   - Then E-CSCF and LRF. WebRTC (ICE, DTLS-SRTP) is not in this step.
 
 ## Consequences
 

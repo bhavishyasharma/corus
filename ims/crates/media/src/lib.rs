@@ -1,5 +1,6 @@
 //! The IMS media plane in user space (ADR 0021 §Media): what the MRF's
-//! media function needs to play announcements and mix conferences.
+//! media function needs to play announcements and mix conferences, and
+//! the IMS-AGW's relay.
 //!
 //! - [`rtp`] and [`rtcp`]: packets (RFC 3550), and the receiver's
 //!   statistics that its reports carry (RFC 3550 Appendix A).
@@ -13,9 +14,10 @@
 //! - [`negotiate`]: the SDP answer (RFC 3264) that picks a codec this
 //!   crate has, and the offer that names them.
 //! - [`session`]: RTP and RTCP over UDP, sending and receiving.
+//! - [`relay`]: a stream passed between two sides, latching where a NAT
+//!   put them, for the IMS-AGW.
 //!
-//! Not here: the relay with an eBPF fast path, SRTP and ICE, which the
-//! IMS-AGW needs and the MRF does not.
+//! Not here yet: the relay's eBPF fast path, SRTP and ICE.
 
 pub mod codec;
 pub mod dtmf;
@@ -23,6 +25,7 @@ pub mod g711;
 pub mod jitter;
 pub mod mixer;
 pub mod negotiate;
+pub mod relay;
 pub mod rtcp;
 pub mod rtp;
 pub mod session;
