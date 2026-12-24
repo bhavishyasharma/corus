@@ -6,7 +6,7 @@
 //! - Vendor data `corus-pcscf`: its name, where it listens for SIP and
 //!   its trust domain, a serving SCP, the home network's I-CSCF, and the
 //!   P-Visited-Network-ID it adds, IPsec with UEs, and its `PcscfInfo`
-//!   for the NRF (the DNNs it serves), and N5 to the PCF.
+//!   for the NRF (the DNNs it serves), N5 to the PCF, and the IMS-AGW.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, vsdata};
@@ -31,6 +31,8 @@ pub struct VsData {
     pub pcscf_info: Option<corus_sbi_models::NnrfNfManagementPcscfInfo>,
     /// N5 to the PCF: where its notifications come, and the BSF.
     pub n5: Option<crate::config::N5Config>,
+    /// The IMS-AGW: which sessions' media it relays, and its addresses.
+    pub media: Option<crate::config::MediaConfig>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -75,6 +77,7 @@ impl Function for Pcscf {
             ipsec: vs.ipsec,
             pcscf_info: vs.pcscf_info,
             n5,
+            media: vs.media,
             address,
         })
     }

@@ -21,7 +21,11 @@
 //! UE sees this P-CSCF at its protected server port. Without, the S-CSCF
 //! challenges every REGISTER and a UE is known by the address it
 //! registered from.
+//!
+//! With `media` configured, it is also the IMS-AGW ([`agw`]): the media
+//! of the sessions it anchors is relayed through it.
 
+pub mod agw;
 pub mod config;
 pub mod headers;
 pub mod ipsec;
@@ -67,6 +71,8 @@ pub struct Pcscf {
     pub security: Option<Security>,
     /// N5 to the PCF, if configured.
     pub n5: Option<Arc<n5::N5>>,
+    /// The IMS-AGW, if configured.
+    pub agw: Option<Arc<agw::Agw>>,
     /// The address the UEs reach this P-CSCF at.
     address: IpAddr,
     /// The Route to the I-CSCF, if configured.
@@ -385,6 +391,9 @@ impl Pcscf {
         if let Some(n5) = &self.n5 {
             n5.forget(flow);
         }
+        if let Some(agw) = &self.agw {
+            agw.forget(flow);
+        }
         self.registry.remove(flow)
     }
 
@@ -417,6 +426,34 @@ impl Pcscf {
         Ok(Some((n5.clone(), key)))
     }
 
+    /// The key of a request's session with the UE at `flow`, for the
+    /// IMS-AGW: none without it.
+    fn media_key(&self, request: &Request, flow: SocketAddr) -> Option<n5::Key> {
+        self.agw.as_ref()?;
+        Some((request.call_id().ok()?.to_string(), flow))
+    }
+
+    /// An ACK, on to its next hop: the IMS-AGW rewrites its SDP if it is
+    /// on an anchored session, from the UE (at `from`) or to it.
+    async fn ack(&self, mut ack: Request, from: SocketAddr) {
+        if let Some(agw) = &self.agw {
+            let to_ue = || {
+                let addr = ack.uri.as_sip().and_then(sip_addr)?;
+                self.registry.by_server(addr).or_else(|| self.registry.by_contact(addr))
+            };
+            let (ue, from_ue) = match self.registry.by_flow(from) {
+                Some(ue) => (Some(ue), true),
+                None => (to_ue(), false),
+            };
+            if let Some(key) = ue.and_then(|ue| self.media_key(&ack, ue.flow)) {
+                agw.ack(&key, &mut ack, from_ue);
+            }
+        }
+        if let Err(e) = self.proxy.forward_ack(ack).await {
+            tracing::debug!(error = %e, "ACK not forwarded");
+        }
+    }
+
     /// A request from a registered UE (TS 24.229 §5.2.6.3).
     async fn originating(self: &Arc<Self>, server: ServerHandle, mut request: Request, ue: &UeRegistration) {
         let in_dialog = headers::in_dialog(&request);
@@ -428,8 +465,13 @@ impl Pcscf {
             }
         };
         headers::originating(&mut request, ue, &self.host, in_dialog);
+        // N5 is given the SDP as the UE sent it, the network the relay's.
         if let Some((n5, key)) = &session {
             n5.request(key, ue.flow.ip(), &request, true);
+        }
+        let media = self.media_key(&request, ue.flow);
+        if let (Some(agw), Some(key)) = (&self.agw, &media) {
+            agw.request(key, ue, &mut request, true);
         }
         // A UE behind SAs sees this P-CSCF at its protected server port.
         let rewrite = self.protected_port().filter(|_| ue.security.is_some());
@@ -437,6 +479,9 @@ impl Pcscf {
         let options = ForwardOptions {
             record_route: (!in_dialog && creates_dialog(&request.method)).then(|| self.proxy.record_route()),
             on_response: Some(Arc::new(move |r: &mut Response| {
+                if let (Some(agw), Some(key)) = (&pcscf.agw, &media) {
+                    agw.response(key, r, false);
+                }
                 if let Some((n5, key)) = &session {
                     n5.response(key, r, false);
                 }
@@ -501,6 +546,14 @@ impl Pcscf {
             None => None,
         };
         headers::terminating(&mut request);
+        // The UE is given the relay's SDP, and N5 that.
+        let media = ue
+            .as_ref()
+            .and_then(|ue| Some((self.media_key(&request, ue.flow)?, ue)));
+        if let (Some(agw), Some((key, ue))) = (&self.agw, &media) {
+            agw.request(key, ue, &mut request, false);
+        }
+        let media = media.map(|(key, _)| key);
         if let Some(((n5, key), Some(ip))) = &session {
             n5.request(key, *ip, &request, false);
         }
@@ -526,6 +579,9 @@ impl Pcscf {
             on_response: Some(Arc::new(move |r: &mut Response| {
                 if let Some((n5, key)) = &session {
                     n5.response(key, r, true);
+                }
+                if let (Some(agw), Some(key)) = (&pcscf.agw, &media) {
+                    agw.response(key, r, true);
                 }
                 strip_from_untrusted(&mut r.headers);
                 if protected_ue.is_some() {
@@ -672,8 +728,10 @@ impl Pcscf {
             }
             None => None,
         };
+        let agw = config.media.as_ref().map(|m| Arc::new(agw::Agw::new(m, address)));
         let pcscf = Arc::new(Pcscf {
             n5,
+            agw,
             config,
             proxy,
             registry: Registry::default(),
@@ -774,11 +832,7 @@ impl Pcscf {
                 tokio::spawn(async move {
                     match item {
                         Inbound::Request(server) => p.request(server).await,
-                        Inbound::Ack(ack, _) => {
-                            if let Err(e) = p.proxy.forward_ack(ack).await {
-                                tracing::debug!(error = %e, "ACK not forwarded");
-                            }
-                        }
+                        Inbound::Ack(ack, peer) => p.ack(ack, peer.addr).await,
                         Inbound::Response(r, _) => {
                             if let Err(e) = p.proxy.forward_response(r).await {
                                 tracing::debug!(error = %e, "response not forwarded");

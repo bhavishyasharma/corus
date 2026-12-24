@@ -32,6 +32,9 @@ pub struct Config {
     /// N5 to the PCF (TS 29.514): QoS for the media of UEs' sessions.
     /// Without it, the P-CSCF asks for none.
     pub n5: Option<N5Config>,
+    /// The IMS-AGW: media of UEs' sessions relayed through this P-CSCF
+    /// ([`crate::agw`]). Without it, media goes between the parties.
+    pub media: Option<MediaConfig>,
     /// Where UEs reach this P-CSCF when SIP listens on all addresses
     /// without IPsec: a VNF's managed `sip.bind` address (its Gm), which
     /// the NRF then publishes.
@@ -65,6 +68,56 @@ impl Default for N5Config {
             pcf: None,
             dnn: None,
             address: None,
+        }
+    }
+}
+
+/// Which sessions' media the IMS-AGW relays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Anchor {
+    /// None.
+    Never,
+    /// Those of UEs behind a NAT: whose registered contact is not the
+    /// address their requests come from.
+    #[default]
+    Nat,
+    /// All.
+    Always,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct MediaConfig {
+    pub anchor: Anchor,
+    /// The relay's address towards UEs.
+    pub access: IpAddr,
+    /// The address UEs are given, if not `access`: when it binds every
+    /// address, its address on the network UEs' media comes over. If
+    /// unset and `access` is unspecified, the address UEs reach this
+    /// P-CSCF at.
+    pub access_address: Option<IpAddr>,
+    /// The relay's address towards the network, if not `access`.
+    pub core: Option<IpAddr>,
+    /// The address the network is given, if not `core`.
+    pub core_address: Option<IpAddr>,
+    /// The first RTP port; each stream takes an even one and the next
+    /// (RTCP), on each side.
+    pub port_min: u16,
+    /// The last port.
+    pub port_max: u16,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        MediaConfig {
+            anchor: Anchor::default(),
+            access: IpAddr::from([127, 0, 0, 1]),
+            access_address: None,
+            core: None,
+            core_address: None,
+            port_min: 40000,
+            port_max: 49999,
         }
     }
 }
@@ -124,6 +177,7 @@ impl Default for Config {
             ipsec: None,
             pcscf_info: None,
             n5: None,
+            media: None,
             address: None,
         }
     }

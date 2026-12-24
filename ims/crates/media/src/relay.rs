@@ -55,6 +55,9 @@ const REPLACED: &[&str] = &[
 #[derive(Debug)]
 pub struct PortPool {
     ip: IpAddr,
+    /// The address SDP gives, if not the bound one: in a pod that binds
+    /// every address, its address on the network the media comes over.
+    advertised: Option<IpAddr>,
     first: u16,
     /// The number of port pairs.
     pairs: u32,
@@ -68,26 +71,41 @@ impl PortPool {
         let pairs = u32::from(last).saturating_sub(u32::from(first)).div_ceil(2);
         PortPool {
             ip,
+            advertised: None,
             first,
             pairs,
             next: AtomicU32::new(0),
         }
     }
 
-    pub fn ip(&self) -> IpAddr {
-        self.ip
+    /// SDP is to give `ip` rather than the bound address.
+    pub fn advertising(self, ip: IpAddr) -> PortPool {
+        PortPool {
+            advertised: Some(ip),
+            ..self
+        }
     }
 
-    /// A free pair, trying each from where the last search ended.
-    async fn bind(&self) -> io::Result<(UdpSocket, UdpSocket)> {
+    /// The address SDP gives.
+    pub fn ip(&self) -> IpAddr {
+        self.advertised.unwrap_or(self.ip)
+    }
+
+    /// A free pair, trying each from where the last search ended. It
+    /// binds without waiting, so a synchronous hook can open a relay;
+    /// the sockets need a Tokio runtime.
+    fn bind(&self) -> io::Result<(UdpSocket, UdpSocket)> {
+        let bind = |port| -> io::Result<UdpSocket> {
+            let s = std::net::UdpSocket::bind(SocketAddr::new(self.ip, port))?;
+            s.set_nonblocking(true)?;
+            UdpSocket::from_std(s)
+        };
         for _ in 0..self.pairs {
             // `pairs` is not 0 inside the loop.
             let n = self.next.fetch_add(1, Ordering::Relaxed) % self.pairs;
             let port = self.first + 2 * n as u16;
-            let Ok(rtp) = UdpSocket::bind(SocketAddr::new(self.ip, port)).await else {
-                continue;
-            };
-            if let Ok(rtcp) = UdpSocket::bind(SocketAddr::new(self.ip, port + 1)).await {
+            let Ok(rtp) = bind(port) else { continue };
+            if let Ok(rtcp) = bind(port + 1) {
                 return Ok((rtp, rtcp));
             }
         }
@@ -260,11 +278,15 @@ impl Drop for Relay {
 }
 
 impl Relay {
-    /// Binds a port pair from each side's pool and starts relaying.
-    pub async fn open(a: &PortPool, a_remote: Remote, b: &PortPool, b_remote: Remote) -> io::Result<Relay> {
-        let (a_rtp, a_rtcp) = a.bind().await?;
-        let (b_rtp, b_rtcp) = b.bind().await?;
-        let local = [a_rtp.local_addr()?, b_rtp.local_addr()?];
+    /// Binds a port pair from each side's pool and starts relaying; in a
+    /// Tokio runtime.
+    pub fn open(a: &PortPool, a_remote: Remote, b: &PortPool, b_remote: Remote) -> io::Result<Relay> {
+        let (a_rtp, a_rtcp) = a.bind()?;
+        let (b_rtp, b_rtcp) = b.bind()?;
+        let local = [
+            SocketAddr::new(a.ip(), a_rtp.local_addr()?.port()),
+            SocketAddr::new(b.ip(), b_rtp.local_addr()?.port()),
+        ];
         let shared = Arc::new(Shared {
             sides: Mutex::new([State::new(a_remote), State::new(b_remote)]),
         });
@@ -273,7 +295,7 @@ impl Relay {
         Ok(Relay { shared, local, task })
     }
 
-    /// A side's RTP address, which its SDP is to give; RTCP is on the
+    /// A side's RTP address, as its SDP is to give it; RTCP is on the
     /// next port.
     pub fn local(&self, side: Side) -> SocketAddr {
         self.local[side.index()]
@@ -428,9 +450,7 @@ mod tests {
         let (pa, pb) = pools();
         let (ua, ua_addr) = peer().await;
         let (ub, ub_addr) = peer().await;
-        let relay = Relay::open(&pa, Remote::to(pair(ua_addr)), &pb, Remote::to(pair(ub_addr)))
-            .await
-            .unwrap();
+        let relay = Relay::open(&pa, Remote::to(pair(ua_addr)), &pb, Remote::to(pair(ub_addr))).unwrap();
         let (la, lb) = (relay.local(Side::A), relay.local(Side::B));
         assert_eq!(la.port() % 2, 0);
         assert_ne!(la.port(), lb.port());
@@ -460,7 +480,6 @@ mod tests {
             &pb,
             Remote::to(Some((ub_addr, ub_rtcp_addr))),
         )
-        .await
         .unwrap();
         let (la, lb) = (relay.local(Side::A), relay.local(Side::B));
 
@@ -490,7 +509,6 @@ mod tests {
             &pb,
             Remote::to(pair(ub_addr)),
         )
-        .await
         .unwrap();
         let (la, lb) = (relay.local(Side::A), relay.local(Side::B));
         assert_eq!(relay.destination(Side::A), Some(sdp_addr));
@@ -519,7 +537,6 @@ mod tests {
             &pb,
             Remote::to(pair(ub_addr)),
         )
-        .await
         .unwrap();
         ua.send_to(&rtp(1), relay.local(Side::A)).await.unwrap();
         assert!(recv(&ub).await.is_none());
@@ -545,7 +562,6 @@ mod tests {
             &pb,
             Remote::to(Some((ub_addr, ub_addr))).gate(false),
         )
-        .await
         .unwrap();
         let la = relay.local(Side::A);
         ua.send_to(&rtp(1), la).await.unwrap();
@@ -567,9 +583,7 @@ mod tests {
         let pa = PortPool::new(LOOPBACK, 41200, 41299);
         let pb = PortPool::new(v6_addr.ip(), 41300, 41399);
         let (ua, ua_addr) = peer().await;
-        let relay = Relay::open(&pa, Remote::to(pair(ua_addr)), &pb, Remote::to(pair(v6_addr)))
-            .await
-            .unwrap();
+        let relay = Relay::open(&pa, Remote::to(pair(ua_addr)), &pb, Remote::to(pair(v6_addr))).unwrap();
         ua.send_to(&rtp(1), relay.local(Side::A)).await.unwrap();
         let (got, from) = recv(&v6).await.unwrap();
         assert_eq!((got, from), (rtp(1), relay.local(Side::B)));
@@ -583,11 +597,11 @@ mod tests {
         // Rounded up to 41402: one pair, 41402 and 41403; 41404 has no
         // room for its RTCP port.
         assert_eq!(pool.pairs, 1);
-        let held = pool.bind().await.unwrap();
+        let held = pool.bind().unwrap();
         assert_eq!(held.0.local_addr().unwrap().port(), 41402);
-        assert!(pool.bind().await.is_err());
+        assert!(pool.bind().is_err());
         drop(held);
-        assert!(pool.bind().await.is_ok());
+        assert!(pool.bind().is_ok());
     }
 
     #[test]

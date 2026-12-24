@@ -267,3 +267,66 @@ async fn restoration_through_the_pcf() {
     );
     assert!(rx.try_recv().is_err(), "asked once: {:?}", rx.try_recv());
 }
+
+/// With the IMS-AGW, N5 describes the UE's flows to the relay, not to
+/// the other party.
+#[tokio::test]
+async fn qos_for_the_flows_to_the_ims_agw() {
+    let (fake, mut rx) = fake_bsf_and_pcf().await;
+    let a = Subscriber::numbered(53);
+    let b = Subscriber::numbered(54);
+    let net = start_with(&[a.clone(), b.clone()], |c| {
+        c.n5 = Some(corus_pcscf::config::N5Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            bsf: Some(fake.clone()),
+            ..Default::default()
+        });
+        c.media = Some(corus_pcscf::config::MediaConfig {
+            anchor: corus_pcscf::config::Anchor::Always,
+            port_min: 45000,
+            port_max: 45999,
+            ..Default::default()
+        });
+    })
+    .await;
+    let mut alice = Ue::new(a, net.pcscf).await;
+    let mut bob = Ue::new(b, net.pcscf).await;
+    assert_eq!(alice.register(600_000).await.status, 200);
+    assert_eq!(bob.register(600_000).await.status, 200);
+
+    let mut call = alice
+        .endpoint
+        .send_request(invite(&alice, &bob.subscriber.tel(), net.pcscf), Peer::udp(net.pcscf));
+    let ringing = next_request(&mut bob.inbound).await;
+    let got = ringing.request().clone();
+    ringing.respond(answer(&got, 200, "callee-agw", &bob, Some(sdp(5000))));
+    assert_eq!(final_of(&mut call).await.status, 200);
+
+    let mut created = Vec::new();
+    while created.len() < 2 {
+        let (method, _, body) = asked(&mut rx).await;
+        if method == "POST" {
+            created.push(body);
+        }
+    }
+    for side in &created {
+        let flows = side["ascReqData"]["medComponents"]["1"]["medSubComps"]["1"]["fDescs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        let codecs = side["ascReqData"]["medComponents"]["1"]["codecs"][0].as_str().unwrap();
+        // The UE's own port, and the relay's in place of the other UE's.
+        let own = if codecs.starts_with("uplink\noffer") {
+            " 4000"
+        } else {
+            " 5000"
+        };
+        let other = if own == " 4000" { " 5000" } else { " 4000" };
+        // (A flow's source port is not always in it.)
+        assert!(flows.iter().any(|f| f.ends_with(own)), "{flows:?}");
+        assert!(flows.iter().any(|f| f.contains(" 45")), "a relay port: {flows:?}");
+        assert!(flows.iter().all(|f| !f.contains(other)), "{flows:?}");
+    }
+}
