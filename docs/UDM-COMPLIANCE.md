@@ -32,7 +32,7 @@ document: [AMF-COMPLIANCE.md](AMF-COMPLIANCE.md),
 
 Also done by the AUSF compliance work (and not repeated below): steering
 of roaming and UE parameters update in `am-data` with `sor-ack`,
-`upu-ack` and `update-sor` (b6926fe,
+`upu-ack` and `update-sor` (acf4220,
 AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
 
 ## P1: Authentication (TS 33.501 §6.1, Annex C)

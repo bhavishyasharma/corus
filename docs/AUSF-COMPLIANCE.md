@@ -108,7 +108,7 @@ the items for what changed.)
   and incremented with K_AUSF), and SoR-XMAC-I_UE when an
   acknowledgement is asked; 404 without a K_AUSF. The service in the NF
   profile, `nausf-sorprotection` for the UDM in the authorization policy.
-  UDM and AMF side: AMF F8 (the UDM uses it since b6926fe).
+  UDM and AMF side: AMF F8 (the UDM uses it since acf4220).
   Done, from TS 33.501 V18.6.0 (Annex A.17, A.18, §6.14.2.1), TS 24.501
   V18.7.0 (§9.11.3.51) and TS 31.102 V17.10.0 (§4.2.5): CounterSoR starts
   at 1 with each K_AUSF (0 is never used) and steps with each MAC. P2 is
