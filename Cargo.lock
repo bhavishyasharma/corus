@@ -957,6 +957,24 @@ dependencies = [
  "getrandom 0.3.4",
  "thiserror",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "corus-media-common"
+version = "0.0.0"
+
+[[package]]
+name = "corus-media-fastpath"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "aya",
+ "corus-media",
+ "corus-media-common",
+ "rustix",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1162,6 +1180,7 @@ dependencies = [
  "corus-icscf",
  "corus-ims-test",
  "corus-media",
+ "corus-media-fastpath",
  "corus-mns",
  "corus-pcf",
  "corus-sbi",

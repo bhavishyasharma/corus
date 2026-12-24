@@ -378,12 +378,15 @@ corus/
 │   ├── nrf/  amf/  smf/  upf/  ausf/
 │   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/  capif/  hss/  aanf/
 ├── ims/                    the IMS (ADR 0021), in the same workspace
+│   │                       (crates/media-ebpf: the relay's TC program, outside the workspace)
 │   ├── crates/sip/         corus-sip: SIP (RFC 3261), the IMS headers, Digest AKA
 │   ├── crates/cscf/        corus-cscf: the stateful proxy core every CSCF shares
-│   ├── crates/media/       corus-media: the media plane in user space: RTP, RTCP, G.711, mixing
+│   ├── crates/media/       corus-media: the media plane in user space: RTP, RTCP, G.711, mixing, the relay
+│   ├── crates/media-common/ corus-media-common: map layouts of the relay's fast path (no_std)
+│   ├── crates/media-fastpath/ corus-media-fastpath: the relay's fast path in the kernel (Linux, aya)
 │   ├── crates/ims-test/    corus-ims-test: an HSS stack and a test UE, for IMS tests
 │   ├── nf/icscf/           corus-icscf: the I-CSCF (ICSCFFunction)
-│   ├── nf/pcscf/           corus-pcscf: the P-CSCF (PCSCFFunction)
+│   ├── nf/pcscf/           corus-pcscf: the P-CSCF and IMS-AGW (PCSCFFunction)
 │   ├── nf/scscf/           corus-scscf: the S-CSCF: registrar, session control, reg event (SCSFFunction)
 │   ├── nf/mmtel-as/        corus-mmtel-as: the MMTel AS: supplementary services, Ut (ASFunction)
 │   ├── nf/bgcf/            corus-bgcf: the BGCF: routes requests for other networks (BGCFFunction)

@@ -470,7 +470,22 @@ step 8 is later work.
      - A session needs the relay if its UE is behind a NAT (the contact
        it registered is not the address its requests come from), or if
        the UE's IP version is not the network's.
-   - G4, the eBPF fast path for latched streams.
+   - G4, the relay's fast path in the kernel (2026-12-24).
+     - A TC ingress program (`ims/crates/media-ebpf`) on the relay's
+       interfaces forwards a settled stream's RTP: where its media comes
+       from known or latched, where it goes known, its gate open, both
+       sides of one IP version. It rewrites the addresses, ports and
+       checksums, and redirects the packet out of the other side's
+       interface, the kernel filling in the next hop
+       (`bpf_redirect_neigh`). TC rather than XDP, because XDP would need
+       `bpf_fib_lookup` for the next hop, a GPL-only helper.
+     - RTCP, media from another source (a NAT moving the UE, which the
+       relay latches again) and streams between IP versions stay in
+       user space. The relay keeps the program's rules in step with
+       every change, and its counters include the kernel's.
+     - The P-CSCF loads it with `media.fast-path` on the interfaces its
+       media addresses name. CI's `upf` job runs RTP through it between
+       network namespaces, as root.
    - G5, SRTP with SDES keys between the UE and the IMS-AGW.
    - G6, the P-CSCF's media interface in its VNF package, and a call
      anchored at the P-CSCF in the Kubernetes test.

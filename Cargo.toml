@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*", "nf/*", "nf/upf/common", "ims/crates/*", "ims/nf/*", "console", "console/form", "xtask"]
 # The eBPF programs build for the BPF target with nightly Rust (bench/build.sh, CI).
-exclude = ["nf/upf/ebpf", "console/gui"]
+exclude = ["nf/upf/ebpf", "ims/crates/media-ebpf", "console/gui"]
 
 [workspace.package]
 version = "0.0.0"
@@ -27,6 +27,8 @@ corus-scscf = { path = "ims/nf/scscf" }
 corus-sip = { path = "ims/crates/sip" }
 corus-mns = { path = "crates/mns" }
 corus-media = { path = "ims/crates/media" }
+corus-media-common = { path = "ims/crates/media-common" }
+corus-media-fastpath = { path = "ims/crates/media-fastpath" }
 corus-sbi = { path = "crates/sbi" }
 corus-sbi-models = { path = "crates/sbi-models" }
 corus-subscriber-store = { path = "crates/subscriber-store" }

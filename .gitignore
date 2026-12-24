@@ -2,3 +2,4 @@
 /bench/out
 /nf/upf/tests/out
 /nf/upf/ebpf/target
+/ims/crates/media-ebpf/target

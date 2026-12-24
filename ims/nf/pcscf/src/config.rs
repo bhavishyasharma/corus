@@ -88,7 +88,7 @@ pub enum Anchor {
 }
 
 /// One of the relay's addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct MediaAddress {
     /// The address bound.
@@ -96,11 +96,18 @@ pub struct MediaAddress {
     /// The address SDP gives, if not `bind`: when it binds every
     /// address, its address on the network the media comes over.
     pub address: Option<IpAddr>,
+    /// The interface its media comes in and leaves by, for the fast
+    /// path; without, its streams stay in user space.
+    pub interface: Option<String>,
 }
 
 impl MediaAddress {
     pub fn new(bind: IpAddr) -> MediaAddress {
-        MediaAddress { bind, address: None }
+        MediaAddress {
+            bind,
+            address: None,
+            interface: None,
+        }
     }
 }
 
@@ -122,6 +129,10 @@ pub struct MediaConfig {
     pub port_min: u16,
     /// The last port.
     pub port_max: u16,
+    /// The fast path's program (the object of ims/crates/media-ebpf), on
+    /// the addresses' interfaces: RTP of settled streams forwarded in the
+    /// kernel. Linux, with `CAP_BPF` and `CAP_NET_ADMIN`.
+    pub fast_path: Option<std::path::PathBuf>,
 }
 
 impl Default for MediaConfig {
@@ -132,6 +143,7 @@ impl Default for MediaConfig {
             core: Vec::new(),
             port_min: 40000,
             port_max: 49999,
+            fast_path: None,
         }
     }
 }

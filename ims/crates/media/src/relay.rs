@@ -19,7 +19,14 @@
 //!   on whichever port that side expects.
 //! - Counters for each side, and when it last sent media, so that an
 //!   idle session can be noticed.
+//! - A fast path ([`FastPath`]), if given: once a direction is settled
+//!   (where its media comes from is known or latched, where it goes is
+//!   known, its gate is open, and both sides are of one IP version), its
+//!   RTP is forwarded in the kernel, by a rule this relay keeps in step
+//!   with each change. RTCP, media from elsewhere (which latches again)
+//!   and streams between IP versions stay here.
 
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -58,6 +65,8 @@ pub struct PortPool {
     /// The address SDP gives, if not the bound one: in a pod that binds
     /// every address, its address on the network the media comes over.
     advertised: Option<IpAddr>,
+    /// The interface its media comes in and leaves by, for the fast path.
+    interface: Option<u32>,
     first: u16,
     /// The number of port pairs.
     pairs: u32,
@@ -72,6 +81,7 @@ impl PortPool {
         PortPool {
             ip,
             advertised: None,
+            interface: None,
             first,
             pairs,
             next: AtomicU32::new(0),
@@ -82,6 +92,16 @@ impl PortPool {
     pub fn advertising(self, ip: IpAddr) -> PortPool {
         PortPool {
             advertised: Some(ip),
+            ..self
+        }
+    }
+
+    /// The interface (by index) its media comes in and leaves by: the
+    /// fast path forwards to it. Its address, as SDP gives it, must be
+    /// the one packets come to.
+    pub fn on_interface(self, ifindex: u32) -> PortPool {
+        PortPool {
+            interface: Some(ifindex),
             ..self
         }
     }
@@ -176,11 +196,49 @@ impl Remote {
     }
 }
 
+/// Which sources a fast path rule takes RTP from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum From {
+    Any,
+    Addr(SocketAddr),
+}
+
+/// A fast path rule: RTP to one of the relay's ports, from a source it
+/// takes, leaves `interface` from `source` to `destination`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forward {
+    pub from: From,
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+    pub interface: u32,
+}
+
+/// What a fast path rule passed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastStats {
+    pub packets: u64,
+    /// RTP packets' octets.
+    pub octets: u64,
+    pub last: Option<Instant>,
+}
+
+/// Forwarding of settled RTP outside this process, such as in the kernel
+/// (`corus-media-fastpath`), by rules keyed by the relay's port the
+/// media is sent to.
+pub trait FastPath: Send + Sync + fmt::Debug {
+    fn set(&self, to: SocketAddr, forward: &Forward) -> io::Result<()>;
+    fn remove(&self, to: SocketAddr);
+    fn stats(&self, to: SocketAddr) -> Option<FastStats>;
+}
+
 /// What came from a side.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
+    /// RTP, through this relay or its fast path.
     pub rtp_packets: u64,
     pub rtp_octets: u64,
+    /// Of the RTP, what the fast path forwarded.
+    pub fast_packets: u64,
     pub rtcp_packets: u64,
     /// Media from an address the side does not take it from, or
     /// with the other side's gate closed or its address unknown.
@@ -196,6 +254,8 @@ struct State {
     latched: Option<SocketAddr>,
     latched_rtcp: Option<SocketAddr>,
     stats: Stats,
+    /// The fast path rule for RTP from this side, as set.
+    installed: Option<Forward>,
 }
 
 impl State {
@@ -205,7 +265,25 @@ impl State {
             latched: None,
             latched_rtcp: None,
             stats: Stats::default(),
+            installed: None,
         }
+    }
+
+    /// The sources RTP from this side is forwarded from in the fast path:
+    /// any, or once latched only that one, so that media from elsewhere
+    /// comes here to latch again.
+    fn fast_from(&self) -> Option<From> {
+        match self.remote.latch {
+            Latch::Off => Some(From::Any),
+            Latch::Ip(_) | Latch::First => self.latched.map(From::Addr),
+        }
+    }
+
+    /// Where RTP to this side goes in the fast path: once settled, and
+    /// with its gate open.
+    fn fast_to(&self) -> Option<SocketAddr> {
+        let settled = self.remote.latch == Latch::Off || self.latched.is_some();
+        (settled && self.remote.open).then(|| self.destination(false)).flatten()
     }
 
     /// Whether media from `from` is taken, latching it if so.
@@ -254,11 +332,57 @@ impl State {
 #[derive(Debug)]
 struct Shared {
     sides: Mutex<[State; 2]>,
+    /// Each side's RTP address, and its interface for the fast path.
+    local: [SocketAddr; 2],
+    interfaces: [Option<u32>; 2],
+    fast: Option<Arc<dyn FastPath>>,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, [State; 2]> {
         self.sides.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Brings the fast path's rules in step with the sides.
+    fn sync(&self, sides: &mut [State; 2]) {
+        let Some(fast) = &self.fast else { return };
+        for (ours, theirs) in [(0, 1), (1, 0)] {
+            let want = match (
+                sides[ours].fast_from(),
+                sides[theirs].fast_to(),
+                self.interfaces[theirs],
+            ) {
+                (Some(from), Some(to), Some(interface))
+                    if self.local[ours].is_ipv4() == to.is_ipv4() && self.local[theirs].is_ipv4() == to.is_ipv4() =>
+                {
+                    Some(Forward {
+                        from,
+                        source: self.local[theirs],
+                        destination: to,
+                        interface,
+                    })
+                }
+                _ => None,
+            };
+            if want == sides[ours].installed {
+                continue;
+            }
+            let to = self.local[ours];
+            sides[ours].installed = match want {
+                Some(rule) => match fast.set(to, &rule) {
+                    Ok(()) => Some(rule),
+                    Err(e) => {
+                        tracing::warn!(relay = %to, error = %e, "no fast path for a stream");
+                        fast.remove(to);
+                        None
+                    }
+                },
+                None => {
+                    fast.remove(to);
+                    None
+                }
+            };
+        }
     }
 }
 
@@ -266,14 +390,20 @@ impl Shared {
 #[derive(Debug)]
 pub struct Relay {
     shared: Arc<Shared>,
-    /// Each side's RTP address; RTCP is on the next port.
-    local: [SocketAddr; 2],
     task: JoinHandle<()>,
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(fast) = &self.shared.fast {
+            let sides = self.shared.lock();
+            for (i, side) in sides.iter().enumerate() {
+                if side.installed.is_some() {
+                    fast.remove(self.shared.local[i]);
+                }
+            }
+        }
     }
 }
 
@@ -281,6 +411,17 @@ impl Relay {
     /// Binds a port pair from each side's pool and starts relaying; in a
     /// Tokio runtime.
     pub fn open(a: &PortPool, a_remote: Remote, b: &PortPool, b_remote: Remote) -> io::Result<Relay> {
+        Relay::open_with(a, a_remote, b, b_remote, None)
+    }
+
+    /// [`Relay::open`], with a fast path for its settled RTP.
+    pub fn open_with(
+        a: &PortPool,
+        a_remote: Remote,
+        b: &PortPool,
+        b_remote: Remote,
+        fast: Option<Arc<dyn FastPath>>,
+    ) -> io::Result<Relay> {
         let (a_rtp, a_rtcp) = a.bind()?;
         let (b_rtp, b_rtcp) = b.bind()?;
         let local = [
@@ -289,16 +430,20 @@ impl Relay {
         ];
         let shared = Arc::new(Shared {
             sides: Mutex::new([State::new(a_remote), State::new(b_remote)]),
+            local,
+            interfaces: [a.interface, b.interface],
+            fast,
         });
+        shared.sync(&mut shared.lock());
         let sockets = [a_rtp, a_rtcp, b_rtp, b_rtcp];
         let task = tokio::spawn(run(shared.clone(), sockets));
-        Ok(Relay { shared, local, task })
+        Ok(Relay { shared, task })
     }
 
     /// A side's RTP address, as its SDP is to give it; RTCP is on the
     /// next port.
     pub fn local(&self, side: Side) -> SocketAddr {
-        self.local[side.index()]
+        self.shared.local[side.index()]
     }
 
     /// A side's new address and gate, from a new offer or answer. What
@@ -311,11 +456,19 @@ impl Relay {
             state.latched_rtcp = None;
         }
         state.remote = remote;
+        self.shared.sync(&mut sides);
     }
 
-    /// What came from a side.
+    /// What came from a side, through this relay and its fast path.
     pub fn stats(&self, side: Side) -> Stats {
-        self.shared.lock()[side.index()].stats
+        let mut stats = self.shared.lock()[side.index()].stats;
+        if let Some(fast) = self.shared.fast.as_ref().and_then(|f| f.stats(self.local(side))) {
+            stats.rtp_packets += fast.packets;
+            stats.rtp_octets += fast.octets;
+            stats.fast_packets = fast.packets;
+            stats.last = stats.last.max(fast.last);
+        }
+        stats
     }
 
     /// Where a side's RTP goes now: latched, or from its SDP.
@@ -354,6 +507,8 @@ async fn run(shared: Arc<Shared>, sockets: [UdpSocket; 4]) {
                 state.stats.rtp_octets += n as u64;
                 state.stats.last = Some(Instant::now());
             }
+            // A new source latched, or the first media settled a side.
+            shared.sync(&mut sides);
             let other = &sides[theirs];
             let to = (rtcp || other.remote.open).then(|| other.destination(rtcp)).flatten();
             // RTCP leaves on the RTP port when it goes to the RTP address.

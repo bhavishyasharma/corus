@@ -731,7 +731,7 @@ impl Pcscf {
         let agw = match &config.media {
             Some(media) => {
                 media.check().map_err(anyhow::Error::msg)?;
-                Some(Arc::new(agw::Agw::new(media, address)))
+                Some(Arc::new(agw::Agw::new(media, address)?))
             }
             None => None,
         };

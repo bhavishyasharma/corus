@@ -36,10 +36,10 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use corus_media::negotiate;
-use corus_media::relay::{Latch, PortPool, Relay, Remote, Side, rewrite};
+use corus_media::relay::{FastPath, Latch, PortPool, Relay, Remote, Side, rewrite};
 use corus_sip::sdp::Direction;
 use corus_sip::{Headers, Host, Method, Request, Uri};
 
@@ -70,6 +70,8 @@ pub struct Agw {
     /// towards the network (the first is the network's by default).
     access: Vec<PortPool>,
     core: Vec<PortPool>,
+    /// The fast path, if configured.
+    fast: Option<Arc<dyn FastPath>>,
     sessions: Mutex<HashMap<Key, Session>>,
 }
 
@@ -90,30 +92,51 @@ pub fn behind_nat(ue: &UeRegistration) -> bool {
 
 impl Agw {
     /// The IMS-AGW of `config`; `gm` is where UEs reach the P-CSCF, the
-    /// address UEs are given when the relay binds every address.
-    pub fn new(config: &MediaConfig, gm: IpAddr) -> Agw {
-        let pool = |a: &MediaAddress| {
-            let pool = PortPool::new(a.bind, config.port_min, config.port_max);
-            let fallback =
-                (a.bind.is_unspecified() && !gm.is_unspecified() && gm.is_ipv6() == a.bind.is_ipv6()).then_some(gm);
-            match a.address.or(fallback) {
-                Some(ip) => pool.advertising(ip),
-                None => pool,
-            }
-        };
-        let access: Vec<PortPool> = config.access.iter().map(pool).collect();
+    /// address UEs are given when the relay binds every address. With a
+    /// fast path, its program is loaded on the addresses' interfaces.
+    pub fn new(config: &MediaConfig, gm: IpAddr) -> anyhow::Result<Agw> {
         let core = if config.core.is_empty() {
             &config.access
         } else {
             &config.core
         };
-        let core = core.iter().map(pool).collect();
-        Agw {
+        let fast: Option<Arc<dyn FastPath>> = match &config.fast_path {
+            Some(object) => {
+                let mut interfaces: Vec<String> = config
+                    .access
+                    .iter()
+                    .chain(core)
+                    .filter_map(|a| a.interface.clone())
+                    .collect();
+                interfaces.sort();
+                interfaces.dedup();
+                anyhow::ensure!(
+                    !interfaces.is_empty(),
+                    "media.fast-path: no media address names its interface"
+                );
+                Some(Arc::new(corus_media_fastpath::Tc::load(object, &interfaces)?))
+            }
+            None => None,
+        };
+        let pool = |a: &MediaAddress| -> anyhow::Result<PortPool> {
+            let mut pool = PortPool::new(a.bind, config.port_min, config.port_max);
+            let fallback =
+                (a.bind.is_unspecified() && !gm.is_unspecified() && gm.is_ipv6() == a.bind.is_ipv6()).then_some(gm);
+            if let Some(ip) = a.address.or(fallback) {
+                pool = pool.advertising(ip);
+            }
+            if let (Some(_), Some(name)) = (&fast, &a.interface) {
+                pool = pool.on_interface(corus_media_fastpath::ifindex(name)?);
+            }
+            Ok(pool)
+        };
+        Ok(Agw {
             anchor: config.anchor,
-            access,
-            core,
+            access: config.access.iter().map(pool).collect::<anyhow::Result<_>>()?,
+            core: core.iter().map(pool).collect::<anyhow::Result<_>>()?,
+            fast,
             sessions: Mutex::default(),
-        }
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<Key, Session>> {
@@ -265,7 +288,13 @@ impl Agw {
                         Side::A => (remote, Remote::to(None)),
                         Side::B => (Remote::to(None), remote),
                     };
-                    match Relay::open(&self.access[session.access], a, &self.core[session.core], b) {
+                    match Relay::open_with(
+                        &self.access[session.access],
+                        a,
+                        &self.core[session.core],
+                        b,
+                        self.fast.clone(),
+                    ) {
                         Ok(relay) => slot.insert(relay),
                         Err(e) => {
                             // The stream goes unrelayed, end to end.
@@ -315,6 +344,7 @@ mod tests {
         let addr = |bind: &str, address: Option<&str>| MediaAddress {
             bind: ip(bind),
             address: address.map(ip),
+            interface: None,
         };
         let gm = ip("10.210.6.30");
         // Bound to every address: UEs and the network are given the Gm one;
@@ -323,7 +353,7 @@ mod tests {
             access: vec![addr("0.0.0.0", None), addr("::", None)],
             ..Default::default()
         };
-        let agw = Agw::new(&config, gm);
+        let agw = Agw::new(&config, gm).unwrap();
         assert_eq!((agw.access[0].ip(), agw.core[0].ip()), (gm, gm));
         assert_eq!(agw.access[1].ip(), ip("::"));
         // Two networks, each side its own addresses.
@@ -332,12 +362,12 @@ mod tests {
             core: vec![addr("0.0.0.0", Some("10.201.0.1"))],
             ..Default::default()
         };
-        let agw = Agw::new(&config, gm);
+        let agw = Agw::new(&config, gm).unwrap();
         assert_eq!(agw.access[1].ip(), ip("fd00:6::30"));
         assert_eq!(agw.core.len(), 1);
         assert_eq!(agw.core[0].ip(), ip("10.201.0.1"));
         // Bound to a specific address, it gives that one.
-        let agw = Agw::new(&MediaConfig::default(), gm);
+        let agw = Agw::new(&MediaConfig::default(), gm).unwrap();
         assert_eq!(agw.access[0].ip(), IpAddr::from([127, 0, 0, 1]));
     }
 
@@ -402,8 +432,9 @@ mod tests {
             core: vec![MediaAddress::new(ip("127.0.0.1"))],
             port_min: 46000,
             port_max: 46999,
+            fast_path: None,
         };
-        let agw = Agw::new(&config, ip("127.0.0.1"));
+        let agw = Agw::new(&config, ip("127.0.0.1")).unwrap();
 
         // An IPv4 UE behind no NAT does not need it.
         let v4 = ue("sip:carol@127.0.0.1:5070", "127.0.0.1:5070");
@@ -439,6 +470,16 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_path_needs_an_interface() {
+        let config = MediaConfig {
+            fast_path: Some("/usr/local/lib/corus/corus-media-ebpf".into()),
+            ..Default::default()
+        };
+        let e = Agw::new(&config, IpAddr::from([127, 0, 0, 1])).unwrap_err();
+        assert!(e.to_string().contains("interface"), "{e}");
+    }
+
+    #[test]
     fn addresses_checked() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         assert!(MediaConfig::default().check().is_ok());
@@ -451,6 +492,7 @@ mod tests {
             core: vec![MediaAddress {
                 bind: ip("::"),
                 address: Some(ip("10.0.0.1")),
+                interface: None,
             }],
             ..Default::default()
         };

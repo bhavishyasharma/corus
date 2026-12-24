@@ -1,0 +1,29 @@
+[package]
+name = "corus-media-ebpf"
+description = "The media relay's fast path: a TC ingress program that forwards RTP of settled streams."
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.3.0"
+corus-media-common = { path = "../media-common" }
+
+[[bin]]
+name = "corus-media-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 3
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+debug = 2
+
+# Built on its own: `cargo build --release` here, with nightly Rust and
+# bpf-linker (see CI). Not part of the corus workspace.
+[workspace]
