@@ -213,6 +213,12 @@ async fn subscription_withdrawal_reaches_the_registered_amf() {
     let subs = watched().await;
     assert_eq!(subs.as_array().unwrap().len(), 1, "{subs}");
     assert_eq!(subs[0]["originalCallbackReference"], format!("{nf}/b/dereg"));
+    // The AMF and its AMF Set, for another AMF of the set should it go.
+    let callback = subs[0]["callbackReference"].as_str().unwrap();
+    assert!(
+        callback.contains("/5f8e7c1a-0000-4000-8000-000000000001/") && callback.ends_with(".amfset.5gc.mnc001.mcc001"),
+        "{callback}"
+    );
 
     // A change is no withdrawal; a removal is.
     let doc = store.get(&am_data).await.unwrap().unwrap();

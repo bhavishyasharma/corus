@@ -116,7 +116,9 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   (the UDR may notify one removal twice). The registration is marked
   purged (`purgeFlag`), as TS 29.505 has no DELETE of
   `amf-3gpp-access`. As with SDM subscriptions, the UDR keeps the
-  subscriptions in memory: a UDR restart loses them.
+  subscriptions in memory: a UDR restart loses them. The UDM's callback
+  names the AMF and its AMF Set (from the GUAMI), so the notice goes to
+  another AMF of the set if that one is unreachable (ADR 0024 S3b).
 
 - [ ] **D6** AMF registration checks (TS 29.503 §5.3.2.2.2 step 2c,
   Table 6.2.7.3-1): 403 `UNKNOWN_5GS_SUBSCRIPTION` without `am-data`;

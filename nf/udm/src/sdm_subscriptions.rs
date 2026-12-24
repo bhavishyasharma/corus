@@ -247,7 +247,7 @@ async fn amf_set(udm: &Udm, supi: &str, nf: &str) -> Option<String> {
 
 /// The NF Set ID of a GUAMI's AMF Set: its AMF ID (6 hex digits) is the
 /// AMF Region ID (8 bits), AMF Set ID (10 bits) and AMF Pointer (6 bits).
-fn guami_set(guami: &Value) -> Option<String> {
+pub(crate) fn guami_set(guami: &Value) -> Option<String> {
     let amf_id = u32::from_str_radix(guami["amfId"].as_str()?, 16).ok()?;
     let plmn = &guami["plmnId"];
     Some(corus_sbi::sets::amf_set_id(

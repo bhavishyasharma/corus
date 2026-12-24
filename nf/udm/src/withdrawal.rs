@@ -11,12 +11,15 @@
 //! the change notification carries it back even when the registration was
 //! deleted with the subscriber. A new registration replaces the UE's
 //! subscription, and a purge drops it; the UDM finds its own among the
-//! UE's by their callback ([`CALLBACK_PATH`]).
+//! UE's by their callback ([`CALLBACK_PATH`]). The callback also names
+//! the AMF and its AMF Set, so that the notice reaches another AMF of the
+//! set should that one be gone (ADR 0024), with the registration deleted
+//! or not.
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::routing::post;
 use corus_sbi::{Json, SbiError};
 use http::StatusCode;
@@ -31,6 +34,7 @@ pub const CALLBACK_PATH: &str = "/nudm-uecm-callback/v1/am-data-change";
 pub fn router(udm: Arc<Udm>) -> Router {
     Router::new()
         .route(CALLBACK_PATH, post(am_data_changed))
+        .route(&format!("{CALLBACK_PATH}/{{nf}}/{{set}}"), post(am_data_changed_bound))
         .with_state(udm)
 }
 
@@ -49,6 +53,13 @@ pub async fn watch(udm: &Udm, supi: &str, origin: &str, registration: &Value) ->
         "originalCallbackReference": callback,
         "monitoredResourceUris": [am_data],
     });
+    let mut subscription = subscription;
+    if let (Some(nf), Some(set)) = (
+        registration["amfInstanceId"].as_str(),
+        crate::sdm_subscriptions::guami_set(&registration["guami"]),
+    ) {
+        subscription["callbackReference"] = json!(format!("{origin}{CALLBACK_PATH}/{nf}/{set}"));
+    }
     let id = udm.udr.create("subs-to-notify", &subscription).await?;
     unwatch_except(udm, supi, Some(&id)).await
 }
@@ -72,7 +83,7 @@ async fn unwatch_except(udm: &Udm, supi: &str, keep: Option<&str>) -> Result<(),
         };
         let mine = s["callbackReference"]
             .as_str()
-            .is_some_and(|c| c.ends_with(CALLBACK_PATH));
+            .is_some_and(|c| c.contains(CALLBACK_PATH));
         if mine && Some(id) != keep {
             udm.udr.delete(&format!("subs-to-notify/{id}")).await?;
         }
@@ -83,6 +94,19 @@ async fn unwatch_except(udm: &Udm, supi: &str, keep: Option<&str>) -> Result<(),
 /// The UDR's `DataChangeNotify` for a registered UE's `am-data`: if it was
 /// removed, the subscription is withdrawn.
 async fn am_data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> StatusCode {
+    changed(udm, body, None)
+}
+
+/// The same, for an AMF of a known AMF Set.
+async fn am_data_changed_bound(
+    State(udm): State<Arc<Udm>>,
+    Path((nf, set)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    changed(udm, body, Some((nf, set)))
+}
+
+fn changed(udm: Arc<Udm>, body: Value, bound: Option<(String, String)>) -> StatusCode {
     let removed = body["notifyItems"]
         .as_array()
         .into_iter()
@@ -102,7 +126,7 @@ async fn am_data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -
         return StatusCode::NO_CONTENT;
     }
     tokio::spawn(async move {
-        if let Err(e) = withdraw(&udm, &supi, &callback, &id).await {
+        if let Err(e) = withdraw(&udm, &supi, &callback, &id, bound).await {
             tracing::warn!(%supi, error = %e, "subscription withdrawal failed");
         }
     });
@@ -113,12 +137,26 @@ async fn am_data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -
 /// purge the registration if it is still that AMF's. Once per UDR
 /// subscription `id`, whose removal claims it: the UDR may notify one
 /// removal more than once.
-async fn withdraw(udm: &Udm, supi: &str, callback: &str, id: &str) -> Result<(), SbiError> {
+async fn withdraw(
+    udm: &Udm,
+    supi: &str,
+    callback: &str,
+    id: &str,
+    bound: Option<(String, String)>,
+) -> Result<(), SbiError> {
     if !udm.udr.delete(&format!("subs-to-notify/{id}")).await? {
         return Ok(());
     }
     let notification = json!({ "deregReason": "SUBSCRIPTION_WITHDRAWN", "accessType": "3GPP_ACCESS" });
-    match udm.client.post::<_, Value>(callback, &notification).await {
+    let send = |uri: String| {
+        let notification = &notification;
+        async move { udm.client.post::<_, Value>(&uri, notification).await }
+    };
+    let sent = match (&udm.nrf, &bound) {
+        (Some(nrf), Some((nf, set))) => nrf.send_callback(callback, Some((nf, set)), "UDM", send).await,
+        _ => send(callback.to_string()).await,
+    };
+    match sent {
         Ok(_) => tracing::info!(%supi, %callback, "subscription withdrawn: AMF notified"),
         Err(e) => tracing::warn!(%supi, %callback, error = %e, "subscription withdrawal notification failed"),
     }
