@@ -23,6 +23,7 @@ pub mod udr;
 pub mod ue_update;
 pub mod ueau;
 pub mod uecm;
+pub mod withdrawal;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -187,6 +188,7 @@ where
             .merge(ue_update::router(udm.clone()))
             .merge(sdm_subscriptions::router(udm.clone()))
             .merge(uecm::router(udm.clone()))
+            .merge(withdrawal::router(udm.clone()))
             .merge(ee::router(udm)),
         shutdown,
     )

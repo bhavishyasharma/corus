@@ -10,10 +10,11 @@
 //! Like the policy data subscriptions ([`crate::subscriptions`]), these are
 //! kept in the UDR's memory.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use corus_sbi::{Cause, Json, SbiError};
@@ -28,7 +29,10 @@ use crate::api::BASE_PATH;
 
 pub fn router(udr: Arc<Udr>) -> Router {
     Router::new()
-        .route(&format!("{BASE_PATH}/subscription-data/subs-to-notify"), post(create))
+        .route(
+            &format!("{BASE_PATH}/subscription-data/subs-to-notify"),
+            post(create).get(query),
+        )
         .route(
             &format!("{BASE_PATH}/subscription-data/subs-to-notify/{{subsId}}"),
             get(read).delete(remove),
@@ -79,6 +83,24 @@ async fn create(
         corus_sbi::tls::scheme()
     );
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
+}
+
+/// `QuerySubsToNotify` (`?ue-id=`): the UE's subscriptions.
+async fn query(
+    State(udr): State<Arc<Udr>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<Value>>, SbiError> {
+    let ue_id = params.get("ue-id").ok_or_else(|| {
+        SbiError::new(Cause::MandatoryQueryParamMissing, "ue-id is missing").with_invalid_param("ue-id", "missing")
+    })?;
+    Ok(Json(
+        udr.data_subscriptions
+            .lock()
+            .values()
+            .filter(|s| s["ueId"].as_str() == Some(ue_id))
+            .cloned()
+            .collect(),
+    ))
 }
 
 async fn read(State(udr): State<Arc<Udr>>, Path(id): Path<String>) -> Result<Json<Value>, SbiError> {

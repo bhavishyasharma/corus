@@ -101,7 +101,7 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   and policy associations. Delivery to another instance of the set when
   the old one is gone is ADR 0024 S2/S3 (binding indications), done in
   that work.
-- [ ] **D5** Subscription withdrawal (TS 23.502 §4.2.2.3.3 step 1,
+- [x] **D5** Subscription withdrawal (TS 23.502 §4.2.2.3.3 step 1,
   TS 29.503 §5.3.2.3.2): when the UE's subscription is removed from the
   store (its `am-data` or the whole subscriber, by the provisioning
   system), `SUBSCRIPTION_WITHDRAWN` to the registered AMF (AMF M3
@@ -109,6 +109,15 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   a UDR subscription per AMF registration (`subs-to-notify` on
   `am-data`, its callback the UDM's), dropped at purge or
   re-registration.
+  Done: `nf/udm/src/withdrawal.rs`. The UDM finds its own subscriptions
+  among the UE's with the UDR's QuerySubsToNotify (`GET
+  subs-to-notify?ue-id=`, new in the UDR), by their callback. A removal
+  is claimed by deleting the UDR subscription, so the AMF hears it once
+  (the UDR may notify one removal twice). The registration is marked
+  purged (`purgeFlag`), as TS 29.505 has no DELETE of
+  `amf-3gpp-access`. As with SDM subscriptions, the UDR keeps the
+  subscriptions in memory: a UDR restart loses them.
+
 - [ ] **D6** AMF registration checks (TS 29.503 §5.3.2.2.2 step 2c,
   Table 6.2.7.3-1): 403 `UNKNOWN_5GS_SUBSCRIPTION` without `am-data`;
   `ROAMING_NOT_ALLOWED` for a serving PLMN the subscription does not

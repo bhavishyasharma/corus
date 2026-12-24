@@ -4,7 +4,9 @@
 //! registrations in the UDR. A new AMF registration takes the UE's event
 //! exposure subscriptions to that AMF ([`crate::ee`]); the AMF purges the
 //! UE's context by setting `purgeFlag` in it (§5.3.2.4.2), after which the
-//! UDM no longer counts that AMF as serving the UE.
+//! UDM no longer counts that AMF as serving the UE. While an AMF is
+//! registered, the UDM watches for the subscription's withdrawal
+//! ([`crate::withdrawal`]).
 //!
 //! P-CSCF restoration (§5.3.2.7, §5.3.2.8; TS 23.380 §5.8.4): the HSS
 //! asks (`restore-pcscf`), and the UDM notifies the NFs registered for the
@@ -220,23 +222,23 @@ async fn register(
     if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
         return Err(user_not_found(&supi));
     }
-    let created = udm
-        .udr
-        .put(&format!("{supi}/context-data/amf-3gpp-access"), &body)
-        .await?;
+    let origin = origin(&headers, &uri);
+    let created = {
+        let _guard = udm.ue_lock(&supi).lock().await;
+        let created = udm
+            .udr
+            .put(&format!("{supi}/context-data/amf-3gpp-access"), &body)
+            .await?;
+        if let Err(e) = crate::withdrawal::watch(&udm, &supi, &origin, &body).await {
+            tracing::warn!(%supi, error = %e, "watching the subscription for withdrawal failed");
+        }
+        created
+    };
     let amf = registration.amf_instance_id.to_string();
     tracing::info!(%supi, %amf, "AMF registered for 3GPP access");
     tokio::spawn(crate::ee::follow_ue(udm.clone(), supi.clone(), amf));
     if created {
-        let authority = uri
-            .authority()
-            .map(ToString::to_string)
-            .or_else(|| headers.get(header::HOST)?.to_str().ok().map(str::to_string))
-            .unwrap_or_default();
-        let location = format!(
-            "{}://{authority}{BASE_PATH}/{supi}/registrations/amf-3gpp-access",
-            corus_sbi::tls::scheme()
-        );
+        let location = format!("{origin}{BASE_PATH}/{supi}/registrations/amf-3gpp-access");
         Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
     } else {
         Ok((StatusCode::OK, Json(body)).into_response())
@@ -268,6 +270,7 @@ async fn update_registration(
         };
         SbiError::new(cause, format!("Amf3GppAccessRegistrationModification: {e}"))
     })?;
+    let _guard = udm.ue_lock(&supi).lock().await;
     let path = format!("{supi}/context-data/amf-3gpp-access");
     let Some(registration) = udm.udr.get(&path).await? else {
         return Err(context_not_found(format!("no AMF registration for {supi}")));
@@ -282,6 +285,9 @@ async fn update_registration(
     udm.udr.put(&path, &registration).await?;
     if modification.purge_flag.is_some_and(|f| *f) {
         tracing::info!(%supi, amf = %registration["amfInstanceId"], "AMF purged the UE's context");
+        if let Err(e) = crate::withdrawal::unwatch(&udm, &supi).await {
+            tracing::warn!(%supi, error = %e, "no longer watching the subscription failed");
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }

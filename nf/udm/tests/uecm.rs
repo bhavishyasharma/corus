@@ -12,23 +12,29 @@ use tokio::sync::oneshot;
 const SUPI: &str = "imsi-001010000000001";
 
 async fn start() -> (String, SbiClient, Vec<oneshot::Sender<()>>) {
+    let (uecm, client, stops, _, _) = start_with_store().await;
+    (uecm, client, stops)
+}
+
+/// Also the store, and the UDR's apiRoot.
+async fn start_with_store() -> (String, SbiClient, Vec<oneshot::Sender<()>>, SubscriberStore, String) {
     let store = SubscriberStore::memory();
     set_profile(&store, SUPI, &Profile::default()).await.unwrap();
     let udr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let udr_root = format!("http://{}", udr_listener.local_addr().unwrap());
     let (udr_stop, udr_stopped) = oneshot::channel();
-    tokio::spawn(corus_udr::serve(udr_listener, store, async {
+    tokio::spawn(corus_udr::serve(udr_listener, store.clone(), async {
         let _ = udr_stopped.await;
     }));
     let mut config = Config::default();
-    config.udr.api_root = Some(udr_root);
+    config.udr.api_root = Some(udr_root.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uecm = format!("http://{}/nudm-uecm/v1", listener.local_addr().unwrap());
     let (stop, stopped) = oneshot::channel();
     tokio::spawn(corus_udm::serve(listener, config, async {
         let _ = stopped.await;
     }));
-    (uecm, SbiClient::new().unwrap(), vec![udr_stop, stop])
+    (uecm, SbiClient::new().unwrap(), vec![udr_stop, stop], store, udr_root)
 }
 
 fn guami(amf_id: &str) -> Value {
@@ -172,4 +178,74 @@ async fn p_cscf_restoration_reaches_the_registered_nfs() {
         .await
         .unwrap_err();
     assert_eq!(problem(e).0, 400, "no SUPI");
+}
+
+/// Subscription withdrawal (TS 23.502 §4.2.2.3.3; UDM D5): when the UE's
+/// `am-data` goes, alone or with the whole subscriber, the registered AMF,
+/// and only the latest, is told SUBSCRIPTION_WITHDRAWN and its
+/// registration is purged; a purged registration is no longer watched.
+#[tokio::test]
+async fn subscription_withdrawal_reaches_the_registered_amf() {
+    let (uecm, client, _stops, store, udr_root) = start_with_store().await;
+    let (nf, mut notified) = sink().await;
+    let url = format!("{uecm}/{SUPI}/registrations/amf-3gpp-access");
+    let register = |amf: &'static str| {
+        let (client, url) = (client.clone(), url.clone());
+        let body = json!({
+            "amfInstanceId": "5f8e7c1a-0000-4000-8000-000000000001",
+            "deregCallbackUri": format!("{nf}/{amf}/dereg"),
+            "guami": guami("cafe00"),
+            "ratType": "NR",
+        });
+        async move { client.put::<_, Value>(&url, &body).await.unwrap() }
+    };
+    let watched = || {
+        let client = client.clone();
+        let url = format!("{udr_root}/nudr-dr/v2/subscription-data/subs-to-notify?ue-id={SUPI}");
+        async move { client.get::<Value>(&url).await.unwrap().body.unwrap() }
+    };
+    let withdrawn = json!({ "deregReason": "SUBSCRIPTION_WITHDRAWN", "accessType": "3GPP_ACCESS" });
+    let am_data = corus_udr::store::Key::new(SUPI, "am-data");
+
+    // The UE moves to AMF b: only b is watched for.
+    register("a").await;
+    register("b").await;
+    let subs = watched().await;
+    assert_eq!(subs.as_array().unwrap().len(), 1, "{subs}");
+    assert_eq!(subs[0]["originalCallbackReference"], format!("{nf}/b/dereg"));
+
+    // A change is no withdrawal; a removal is.
+    let doc = store.get(&am_data).await.unwrap().unwrap();
+    store.put(&am_data, doc.clone()).await.unwrap();
+    store.delete(&am_data).await.unwrap();
+    let (path, body) = notified.recv().await.unwrap();
+    assert_eq!((path.as_str(), &body), ("/b/dereg", &withdrawn));
+    let mut purged = false;
+    for _ in 0..100 {
+        if client.get::<Value>(&url).await.unwrap().body.unwrap()["purgeFlag"] == true {
+            purged = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(purged, "the registration is purged");
+    assert_eq!(watched().await, json!([]));
+
+    // Purged by the AMF: nothing to withdraw.
+    store.put(&am_data, doc).await.unwrap();
+    register("c").await;
+    client
+        .merge_patch::<_, Value>(&url, &json!({ "guami": guami("cafe00"), "purgeFlag": true }))
+        .await
+        .unwrap();
+    assert_eq!(watched().await, json!([]));
+
+    // The whole subscriber goes.
+    register("d").await;
+    corus_udr::provision::delete(&store, SUPI).await.unwrap();
+    let (path, body) = notified.recv().await.unwrap();
+    assert_eq!((path.as_str(), &body), ("/d/dereg", &withdrawn));
+    // Nothing else was sent.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(notified.try_recv().is_err());
 }
