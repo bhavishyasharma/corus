@@ -107,6 +107,11 @@ mod tests {
         assert!(config.icscf.is_some());
         let info = config.pcscf_info.expect("PcscfInfo");
         assert_eq!(info.dnn_list.iter().map(|d| d.as_str()).collect::<Vec<_>>(), ["ims"]);
+        // The IMS-AGW, relaying every call on Gm, with its fast path.
+        let media = config.media.expect("media");
+        assert_eq!(media.anchor, crate::config::Anchor::Always);
+        assert_eq!(media.access[0].interface.as_deref(), Some("gm"));
+        assert!(media.fast_path.is_some());
     }
 
     /// In its VNF's pod (deploy/vnf/pcscf), the P-CSCF listens on all

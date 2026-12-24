@@ -25,7 +25,7 @@ trap 'rm -rf "$CTX"' EXIT
 (cd "$ROOT" && git ls-files -co --exclude-standard -z | grep -zv '^console/gui/' | xargs -0 tar -cf - --) | tar -xf - -C "$CTX"
 case "$NF" in
   ueransim) NAME=corus-test-ueransim; FILE=deploy/test/k8s/ueransim/Containerfile; target=() ;;
-  upf) NAME=corus-upf; FILE=deploy/Containerfile; target=(--target upf) ;;
+  upf|pcscf) NAME=corus-$NF; FILE=deploy/Containerfile; target=(--target "$NF") ;;
   ims-ue) NAME=corus-test-ims-ue; FILE=deploy/Containerfile; target=(--target ims-ue) ;;
   *) NAME=corus-$NF; FILE=deploy/Containerfile; target=(--target nf) ;;
 esac

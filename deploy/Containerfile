@@ -2,7 +2,9 @@
 # (ADR 0006 §2; deploy/README.md). From the repository root:
 #   container build --target nf --build-arg NF=amf -t corus-amf:<version> -f deploy/Containerfile .
 #   container build --target upf --build-arg NF=upf -t corus-upf:<version> -f deploy/Containerfile .
-# The UPF's image also holds its XDP programs (nf/upf/ebpf).
+#   container build --target pcscf --build-arg NF=pcscf -t corus-pcscf:<version> -f deploy/Containerfile .
+# The UPF's image also holds its XDP programs (nf/upf/ebpf); the P-CSCF's
+# its media relay's fast path (ims/crates/media-ebpf).
 #
 # Alpine: the NF is a static musl binary on Alpine, the same release the
 # store's postgres:17-alpine image is built on, so nodes share the layer.
@@ -37,8 +39,8 @@ COPY prebuilt/ /out/
 
 FROM ${BINARIES} AS binaries
 
-# The UPF's XDP programs: a pinned nightly with rust-src and bpf-linker,
-# as CI's upf job has them.
+# The eBPF programs, the UPF's and the P-CSCF's media relay's: a pinned
+# nightly with rust-src and bpf-linker, as CI's upf job has them.
 FROM docker.io/library/rust:1.99-alpine${ALPINE} AS ebpf
 ARG NIGHTLY=nightly-2026-11-20
 ARG BPF_LINKER=v0.13.0
@@ -52,8 +54,10 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/ebpf-target \
-    cd nf/upf/ebpf && CARGO_TARGET_DIR=/ebpf-target cargo build --release \
- && cp /ebpf-target/bpfel-unknown-none/release/corus-upf-ebpf /corus-upf-ebpf
+    (cd nf/upf/ebpf && CARGO_TARGET_DIR=/ebpf-target cargo build --release) \
+ && (cd ims/crates/media-ebpf && CARGO_TARGET_DIR=/ebpf-target cargo build --release) \
+ && cp /ebpf-target/bpfel-unknown-none/release/corus-upf-ebpf /corus-upf-ebpf \
+ && cp /ebpf-target/bpfel-unknown-none/release/corus-media-ebpf /corus-media-ebpf
 
 FROM docker.io/library/alpine:${ALPINE} AS nf
 ARG NF
@@ -69,6 +73,9 @@ ENTRYPOINT ["/usr/local/bin/corus-nf"]
 
 FROM nf AS upf
 COPY --from=ebpf /corus-upf-ebpf /usr/local/lib/corus/corus-upf-ebpf
+
+FROM nf AS pcscf
+COPY --from=ebpf /corus-media-ebpf /usr/local/lib/corus/corus-media-ebpf
 
 # The Kubernetes test's IMS clients (deploy/test/k8s/run.sh): the UEs' (a
 # container in the UEs' pod, sharing their PDU sessions' interfaces) and

@@ -59,6 +59,16 @@
               },
               "n5": {
                 "bind": "127.0.0.1:7796"
+              },
+              "media": {
+                "anchor": "always",
+                "access": [
+                  {
+                    "bind": "10.201.0.1",
+                    "interface": "gm"
+                  }
+                ],
+                "fast-path": "/usr/local/lib/corus/corus-media-ebpf"
               }
             }
           }

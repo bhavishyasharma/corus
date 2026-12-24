@@ -5,8 +5,12 @@
 # reach through the UPF's N6: they must see its own address, which IPsec's
 # security associations name (TS 33.203 §7). Mw (the sip Service) and its
 # SBI, where the PCF's N5 notifications come, are Services like other NFs'
-# interfaces. The cluster must provide Multus
-# and allow the capability below (ADR 0006: Gaps).
+# interfaces. As IMS-AGW (its managed objects' `media`), it relays UEs'
+# RTP on Gm too, on the ports `media` gives, and forwards settled streams
+# in the kernel with the eBPF program in its image
+# (/usr/local/lib/corus/corus-media-ebpf), attached at the gm interface.
+# The cluster must provide Multus and allow the capabilities below (ADR
+# 0006: Gaps).
 product-name = "corus P-CSCF"
 description = "Proxy Call Session Control Function (IMS)"
 class = "PCSCFFunction"
@@ -18,9 +22,10 @@ cpu = [100, 2000]          # milli-CPU: requested, limit
 memory-mib = [64, 512]
 
 # The IPsec security associations and policies with UEs, in the kernel
-# (XFRM, with `ip xfrm`).
+# (XFRM, with `ip xfrm`); the media relay's fast path: loading its eBPF
+# program and maps, attaching it to the gm interface (TC).
 [privileges]
-capabilities = ["NET_ADMIN"]
+capabilities = ["BPF", "NET_ADMIN", "PERFMON"]
 
 # SIP over UDP, and TCP for requests too large for UDP (RFC 3261 §18.1.1),
 # on every address of the pod: Mw on the Service's, Gm on the gm network's.
@@ -38,4 +43,4 @@ description = "The P-CSCF's SBI (HTTP/2 over TLS, TS 29.500): N5 notifications (
 
 [[network]]
 name = "gm"
-description = "Gm (SIP, TS 24.229; IPsec, TS 33.203) with UEs in the IMS DNN"
+description = "Gm (SIP, TS 24.229; IPsec, TS 33.203) and the IMS-AGW's media (RTP, SRTP) with UEs in the IMS DNN"

@@ -2,15 +2,18 @@
 //! announcement heard as early media before its refusal, and a
 //! conference where the participants hear each other. Each UE says a
 //! tone and checks the tone it hears (Goertzel, [`corus_media::tone`]).
-//! Each step is reported through `say`.
+//! Each step is reported through `say`. A conference may ask for SRTP
+//! with the P-CSCF's IMS-AGW (e2ae, TS 33.328).
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use corus_media::negotiate;
+use corus_media::sdes::{self, Crypto};
 use corus_media::session::{Received, RtpReceiver, RtpSender, RtpSocket};
+use corus_media::srtp::{MasterKey, Suite};
 use corus_media::tone::{Tone, share};
-use corus_sip::sdp::{Bandwidth, SessionDescription};
+use corus_sip::sdp::{Attribute, Bandwidth, SessionDescription};
 use corus_sip::{ClientEvent, Dialog, Inbound, Message, Method, Request, Response};
 use tokio::time::{Instant, timeout};
 
@@ -44,6 +47,13 @@ pub async fn socket(ue: &Ue) -> Result<RtpSocket, String> {
 /// A G.711 offer from `socket`, with its bandwidth (`b=AS`, which the
 /// P-CSCF gives the PCF).
 pub fn offer(socket: &RtpSocket) -> Result<String, String> {
+    secured_offer(socket, None)
+}
+
+/// [`offer`], and with `key`, SRTP: `RTP/SAVP` with the key in
+/// `a=crypto` (SDES, RFC 4568), asking the IMS-AGW for it
+/// (`a=3ge2ae:requested`, TS 33.328).
+pub fn secured_offer(socket: &RtpSocket, key: Option<&MasterKey>) -> Result<String, String> {
     let addr = socket.local_addr().map_err(|e| e.to_string())?;
     let mut media = negotiate::offer(addr.port());
     media.bandwidths.push(Bandwidth {
@@ -51,18 +61,62 @@ pub fn offer(socket: &RtpSocket) -> Result<String, String> {
         value: 80,
     });
     let mut sd = SessionDescription::new("-", "1", addr.ip());
+    if let Some(key) = key {
+        media.proto = "RTP/SAVP".into();
+        media.attributes.push(Crypto { tag: 1, key: *key }.attribute());
+        sd.attributes.push(Attribute::value("3ge2ae", "requested"));
+    }
     sd.media.push(media);
     Ok(sd.to_string())
 }
 
 /// The audio an answer to [`offer`] agreed.
 pub fn media(socket: &RtpSocket, answer: &[u8]) -> Result<(RtpSender, RtpReceiver), String> {
+    secured_media(socket, answer, None)
+}
+
+/// The audio an answer to [`secured_offer`] agreed: with `ours`, SRTP
+/// with the key the answer gives, which the IMS-AGW applied.
+pub fn secured_media(
+    socket: &RtpSocket,
+    answer: &[u8],
+    ours: Option<&MasterKey>,
+) -> Result<(RtpSender, RtpReceiver), String> {
     let text = std::str::from_utf8(answer).map_err(|_| "an SDP answer that is not text")?;
     let answer = SessionDescription::parse(text).map_err(|e| format!("the SDP answer: {e}"))?;
     let first = answer.media.first().ok_or("an SDP answer without media")?;
-    let negotiated = negotiate::accept(first).ok_or("an SDP answer without G.711")?;
+    // The codecs as of RTP/AVP: SRTP is this side's, below.
+    let mut plain = first.clone();
+    if ours.is_some() {
+        plain.proto = plain.proto.replace("RTP/SAVP", "RTP/AVP");
+    }
+    let negotiated = negotiate::accept(&plain).ok_or("an SDP answer without G.711")?;
     let (remote, remote_rtcp) = negotiate::remote(&answer, 0).ok_or("an SDP answer without an address")?;
-    Ok(socket.split(negotiated, remote, remote_rtcp))
+    let (mut sender, mut receiver) = socket.split(negotiated, remote, remote_rtcp);
+    if let Some(ours) = ours {
+        if !first.proto.starts_with("RTP/SAVP") {
+            return Err(format!("SRTP asked, {} answered", first.proto));
+        }
+        if !first
+            .attributes
+            .iter()
+            .any(|a| a.name == "3ge2ae" && a.value.as_deref() == Some("applied"))
+        {
+            return Err("SRTP asked, the answer has no a=3ge2ae:applied".into());
+        }
+        let theirs = sdes::offered(first).ok_or("SRTP asked, the answer has no key")?;
+        if theirs.tag != 1 {
+            return Err(format!("the answer's key has tag {}, not the offer's 1", theirs.tag));
+        }
+        sender.secure(ours);
+        receiver.secure(&theirs.key);
+    }
+    Ok((sender, receiver))
+}
+
+/// A key for SRTP with the IMS-AGW.
+pub fn srtp_key() -> MasterKey {
+    MasterKey::random(Suite::AesCm128HmacSha1_80)
 }
 
 /// An answer to an offer of [`offer`]'s (the UE's answer in an ACK).
@@ -188,6 +242,8 @@ pub struct Conference {
     pub tones: Tones,
     /// How long it stays once they are in.
     pub hold: Duration,
+    /// SRTP with the IMS-AGW (e2ae).
+    pub srtp: bool,
 }
 
 /// Creates a conference at the factory URI, brings each one in with a
@@ -204,10 +260,12 @@ pub async fn conference(
         invite: invite_whom,
         tones,
         hold,
+        srtp,
     } = conference;
     let (tones, hold) = (*tones, *hold);
+    let key = srtp.then(srtp_key);
     let socket = socket(ue).await?;
-    let request = invite(ue, factory, pcscf, offer(&socket)?)?;
+    let request = invite(ue, factory, pcscf, secured_offer(&socket, key.as_ref())?)?;
     let mut handle = ue.endpoint.send_request(request, ue.next_hop());
     let ok = final_response(&mut handle, wait, "the INVITE").await?;
     if ok.status != 200 {
@@ -228,7 +286,10 @@ pub async fn conference(
         .send(&Message::Request(ack), &peer)
         .await
         .map_err(|e| e.to_string())?;
-    let (mut sender, mut receiver) = media(&socket, &ok.body)?;
+    let (mut sender, mut receiver) = secured_media(&socket, &ok.body, key.as_ref())?;
+    if key.is_some() {
+        say("SRTP with the IMS-AGW (e2ae applied)");
+    }
 
     for whom in invite_whom {
         refer(ue, &mut dialog, &format!("<{whom}>"), wait).await?;

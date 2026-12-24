@@ -504,7 +504,18 @@ step 8 is later work.
      - Not yet: e2ae on a session the network offers first (the UE's
        support for it is not taken from its registration).
    - G6, the P-CSCF's media interface in its VNF package, and a call
-     anchored at the P-CSCF in the Kubernetes test.
+     anchored at the P-CSCF in the Kubernetes test (2026-12-24).
+     - The P-CSCF's image (`--target pcscf`) holds the fast path's
+       program; its VNF admits `BPF` and `PERFMON` beside `NET_ADMIN`.
+       The media goes on Gm, at the gm interface's address.
+     - The relay installs no fast-path rule towards its own addresses: a
+       call whose both ends one P-CSCF anchors goes between its relays by
+       loopback, where the program cannot send.
+     - The test's client offers SRTP to the IMS-AGW (`--srtp`). The
+       Kubernetes test anchors every call; the conference's first UE uses
+       SRTP, in user space, and the second plain RTP, which the test sees
+       forwarded in the kernel. The MMTel AS's media test runs the same
+       on loopback.
    - Then E-CSCF and LRF. WebRTC (ICE, DTLS-SRTP) is not in this step.
 
 ## Consequences

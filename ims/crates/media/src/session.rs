@@ -1,11 +1,12 @@
 //! An RTP session over UDP (RFC 3550): a socket for RTP and, unless
 //! RTCP is multiplexed onto it (RFC 5761), one for RTCP, split into a
 //! sender and a receiver so that one task can play while another
-//! listens.
+//! listens. Either may be secured with SRTP ([`crate::srtp`]): keys
+//! from SDES, set with [`RtpSender::secure`] and [`RtpReceiver::secure`].
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::net::UdpSocket;
@@ -15,6 +16,7 @@ use crate::dtmf::Detector;
 use crate::negotiate::Negotiated;
 use crate::rtcp::{ReceptionStats, ReportBlock, RtcpPacket};
 use crate::rtp::{RtpPacket, is_rtcp};
+use crate::srtp::{Context, MasterKey};
 
 /// The largest datagram read.
 const MTU: usize = 1500;
@@ -87,6 +89,7 @@ impl RtpSocket {
             timestamp: random_u32(),
             packets: 0,
             octets: 0,
+            srtp: None,
         };
         let receiver = RtpReceiver {
             rtp: self.rtp.clone(),
@@ -95,6 +98,7 @@ impl RtpSocket {
             source: None,
             dtmf: Detector::default(),
             start: Instant::now(),
+            srtp: None,
         };
         (sender, receiver)
     }
@@ -113,9 +117,27 @@ pub struct RtpSender {
     timestamp: u32,
     packets: u32,
     octets: u32,
+    /// SRTP: what it sends, protected with its key.
+    srtp: Option<Mutex<Context>>,
 }
 
 impl RtpSender {
+    /// What it sends from now on, as SRTP and SRTCP with `key`.
+    pub fn secure(&mut self, key: &MasterKey) {
+        self.srtp = Some(Mutex::new(Context::new(key)));
+    }
+
+    fn protect(&self, packet: Vec<u8>, rtcp: bool) -> io::Result<Vec<u8>> {
+        let Some(srtp) = &self.srtp else { return Ok(packet) };
+        let mut srtp = srtp.lock().unwrap_or_else(|e| e.into_inner());
+        if rtcp {
+            srtp.protect_rtcp(&packet)
+        } else {
+            srtp.protect_rtp(&packet)
+        }
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
     pub fn ssrc(&self) -> u32 {
         self.ssrc
     }
@@ -136,7 +158,8 @@ impl RtpSender {
             extension: None,
             payload: self.negotiated.codec.encode(samples),
         };
-        self.rtp.send_to(&packet.to_bytes(), self.remote).await?;
+        let bytes = self.protect(packet.to_bytes(), false)?;
+        self.rtp.send_to(&bytes, self.remote).await?;
         self.sequence = self.sequence.wrapping_add(1);
         self.timestamp = self.timestamp.wrapping_add(samples.len() as u32);
         self.packets = self.packets.wrapping_add(1);
@@ -173,13 +196,15 @@ impl RtpSender {
     /// A sender report, with the receiver's block if it has one.
     pub async fn report(&self, received: Option<ReportBlock>) -> io::Result<()> {
         let sr = self.sender_report(received.into_iter().collect());
-        self.rtcp.send_to(&sr.to_bytes(), self.remote_rtcp).await.map(|_| ())
+        let bytes = self.protect(sr.to_bytes(), true)?;
+        self.rtcp.send_to(&bytes, self.remote_rtcp).await.map(|_| ())
     }
 
     /// The end of the session: a sender report and BYE (§6.6).
     pub async fn bye(&self) -> io::Result<()> {
         let mut b = self.sender_report(Vec::new()).to_bytes();
         b.extend(RtcpPacket::Bye { ssrcs: vec![self.ssrc] }.to_bytes());
+        let b = self.protect(b, true)?;
         self.rtcp.send_to(&b, self.remote_rtcp).await.map(|_| ())
     }
 }
@@ -208,9 +233,18 @@ pub struct RtpReceiver {
     source: Option<(u32, ReceptionStats)>,
     dtmf: Detector,
     start: Instant,
+    /// SRTP: what comes in, authenticated and decrypted with the
+    /// sender's key; what fails is ignored.
+    srtp: Option<Context>,
 }
 
 impl RtpReceiver {
+    /// What comes in from now on, as SRTP and SRTCP with the sender's
+    /// `key`.
+    pub fn secure(&mut self, key: &MasterKey) {
+        self.srtp = Some(Context::new(key));
+    }
+
     pub async fn recv(&mut self) -> io::Result<Received> {
         let mut buf = [0u8; MTU];
         let mut rtcp_buf = [0u8; MTU];
@@ -222,7 +256,18 @@ impl RtpReceiver {
             None => (self.rtp.recv_from(&mut buf).await?.0, false),
         };
         let bytes = if from_rtcp { &rtcp_buf[..len] } else { &buf[..len] };
-        Ok(self.classify(bytes, from_rtcp))
+        let Some(srtp) = &mut self.srtp else {
+            return Ok(self.classify(bytes, from_rtcp));
+        };
+        let clear = if from_rtcp || is_rtcp(bytes) {
+            srtp.unprotect_rtcp(bytes)
+        } else {
+            srtp.unprotect_rtp(bytes)
+        };
+        Ok(match clear {
+            Ok(clear) => self.classify(&clear, from_rtcp),
+            Err(_) => Received::Ignored,
+        })
     }
 
     fn classify(&mut self, bytes: &[u8], from_rtcp: bool) -> Received {
@@ -333,6 +378,34 @@ mod tests {
         let block = b_recv.report_block().unwrap();
         assert_eq!(block.ssrc, a_send.ssrc());
         assert_eq!(block.cumulative_lost, 0);
+    }
+
+    #[tokio::test]
+    async fn srtp_heard_only_with_the_key() {
+        use crate::srtp::Suite;
+        let ((mut a_send, _), (_, mut b_recv)) = pair(true).await;
+        let key = MasterKey::random(Suite::AesCm128HmacSha1_80);
+        a_send.secure(&key);
+        b_recv.secure(&key);
+        let tone = Tone::new(1000.0, 0.3).frame(160 * 5);
+        a_send.play(&tone).await.unwrap();
+        a_send.bye().await.unwrap();
+        let mut heard = Vec::new();
+        loop {
+            match b_recv.recv().await.unwrap() {
+                Received::Audio(p) => heard.extend(b_recv.decode(&p)),
+                Received::Rtcp(packets) => {
+                    assert!(matches!(&packets[1], RtcpPacket::Bye { .. }));
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(share(&heard, 1000.0) > 0.9);
+        // Another key: nothing is taken.
+        b_recv.secure(&MasterKey::random(Suite::AesCm128HmacSha1_80));
+        a_send.send(&[0; 160]).await.unwrap();
+        assert_eq!(b_recv.recv().await.unwrap(), Received::Ignored);
     }
 
     #[tokio::test]

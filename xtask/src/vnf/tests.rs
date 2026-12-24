@@ -133,7 +133,7 @@ fn the_pcscf_serves_sip_over_udp_and_tcp_and_gm_on_its_own_network() {
         "{values}"
     );
     assert!(
-        values.contains("  networks: [ gm ]\n  capabilities: [ NET_ADMIN ]\n"),
+        values.contains("  networks: [ gm ]\n  capabilities: [ BPF, NET_ADMIN, PERFMON ]\n"),
         "{values}"
     );
 }

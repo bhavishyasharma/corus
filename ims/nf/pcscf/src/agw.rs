@@ -282,9 +282,17 @@ impl Agw {
 
     /// The session is over: its relays stop.
     pub fn end(&self, key: &Key) {
-        if self.lock().remove(key).is_some() {
-            tracing::debug!(call_id = %key.0, ue = %key.1, "media released");
+        let Some(session) = self.lock().remove(key) else { return };
+        let (mut packets, mut fast, mut dropped) = (0, 0, 0);
+        for relay in session.relays.iter().flatten() {
+            for side in [Side::A, Side::B] {
+                let s = relay.stats(side);
+                packets += s.rtp_packets;
+                fast += s.fast_packets;
+                dropped += s.dropped;
+            }
         }
+        tracing::info!(call_id = %key.0, ue = %key.1, packets, fast, dropped, "media released");
     }
 
     /// The sessions of a UE that is gone.

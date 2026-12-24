@@ -9,7 +9,7 @@ configured through.
 
 | Path | What |
 |---|---|
-| `Containerfile` | The container image of any NF (`--target nf --build-arg NF=amf`): a static musl binary on Alpine. The UPF's (`--target upf`) also holds its XDP programs. |
+| `Containerfile` | The container image of any NF (`--target nf --build-arg NF=amf`): a static musl binary on Alpine. The UPF's (`--target upf`) also holds its XDP programs; the P-CSCF's (`--target pcscf`) its media relay's eBPF program. |
 | `build-image.sh` | Builds an NF's image with Apple `container` and saves it as an OCI archive. |
 | `chart/` | The Helm chart every NF's package carries (its MCIOP), with the NF's values generated from its description. |
 | `vnf/<nf>/package.toml` | The NF's VNF: product name, NRM class, interfaces and ports, resources, the store (the UDR's and the UDSF's), deployment settings, volumes. |
@@ -80,6 +80,11 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     same address.
   - It installs the security associations with `ip xfrm`: the cluster
     must admit the capability `NET_ADMIN`.
+  - As IMS-AGW (the managed `media`), it relays UEs' RTP on Gm too, at
+    the `media.access` address (the gm interface's), and forwards settled
+    streams in the kernel with the eBPF program in its image
+    (`media.fast-path`, at the interface `media.access` names): the
+    cluster must admit `BPF` and `PERFMON` as well.
   - The Gm network must deliver what the P-CSCF sends with its TCP/UDP
     checksums filled in, as a NIC does: the UPF's XDP tunnels packets as
     they come. On a veth (a bridge network, as in the Kubernetes test),
@@ -264,7 +269,11 @@ The test passes when all of these hold:
   first UE calls a number of it, which the I-CSCF sends to the BGCF and
   the BGCF to the IBCF, and it calls the second UE through the IBCF; it
   sees none of the IMS's hosts, which the IBCF hides with the topology
-  hiding key the VNF was given (`thigKey`);
+  hiding key the VNF was given (`thigKey`); with the MRF, a barred call
+  hears its announcement, and the first UE creates a conference and
+  brings the second in, each hearing the other, their media relayed by
+  the P-CSCF as IMS-AGW: the first UE's with SRTP (e2ae), the second's
+  through the relay's fast path in the kernel;
 - with the AAnF, the UEs are AKMA subscribers: the AUSF registers their
   AKMA anchor keys with the AAnF, with an access token from the NRF that
   allows the AUSF that operation only;

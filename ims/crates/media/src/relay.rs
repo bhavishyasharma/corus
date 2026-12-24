@@ -395,6 +395,11 @@ impl Shared {
                 (Some(from), Some(to), Some(interface))
                     if sides[ours].remote.srtp.is_none()
                         && sides[theirs].remote.srtp.is_none()
+                        // Not to this relay's own addresses (a call whose
+                        // both ends it anchors): the kernel's own traffic
+                        // goes by loopback, which the program cannot send
+                        // to.
+                        && !self.local.iter().any(|l| l.ip() == to.ip())
                         && self.local[ours].is_ipv4() == to.is_ipv4()
                         && self.local[theirs].is_ipv4() == to.is_ipv4() =>
                 {
@@ -817,6 +822,45 @@ mod tests {
         ua.send_to(&stranger.protect_rtp(&rtp(4)).unwrap(), la).await.unwrap();
         assert!(recv(&ub).await.is_none());
         assert_eq!(relay.stats(Side::A).dropped, 2);
+    }
+
+    /// The rules a fast path was given.
+    #[derive(Debug, Default)]
+    struct Recorder(Mutex<Vec<(SocketAddr, Forward)>>);
+
+    impl FastPath for Recorder {
+        fn set(&self, to: SocketAddr, forward: &Forward) -> io::Result<()> {
+            self.0.lock().unwrap().push((to, *forward));
+            Ok(())
+        }
+        fn remove(&self, to: SocketAddr) {
+            self.0.lock().unwrap().retain(|(t, _)| *t != to);
+        }
+        fn stats(&self, _: SocketAddr) -> Option<FastStats> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn no_fast_path_to_the_relays_own_addresses() {
+        let (pa, pb) = pools();
+        let (pa, pb) = (pa.on_interface(7), pb.on_interface(7));
+        // A's party elsewhere; B's another relay at this one's address.
+        let elsewhere: SocketAddr = "127.0.0.2:5000".parse().unwrap();
+        let (_ub, ub_addr) = peer().await;
+        let recorder = Arc::new(Recorder::default());
+        let relay = Relay::open_with(
+            &pa,
+            Remote::to(pair(elsewhere)),
+            &pb,
+            Remote::to(pair(ub_addr)),
+            Some(recorder.clone()),
+        )
+        .unwrap();
+        let rules = recorder.0.lock().unwrap().clone();
+        let keys: Vec<_> = rules.iter().map(|(to, _)| *to).collect();
+        assert_eq!(keys, [relay.local(Side::B)], "only what comes to B, for A's party");
+        assert_eq!(rules[0].1.destination, elsewhere);
     }
 
     #[tokio::test]

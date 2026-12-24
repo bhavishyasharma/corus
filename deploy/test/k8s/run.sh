@@ -549,7 +549,7 @@ for nf in $NFS; do
   # P-CSCF's trust domain the cluster's pods; the HSS's Ud at the UDR's ud
   # Service; the P-CSCF's N5 notifications at its SBI; the MMTel AS's Ut at
   # its ut Service, on 8443; the MRF's media at its address on the N6
-  # bridge.
+  # bridge; the P-CSCF's media relay (IMS-AGW) at its Gm address.
   case "$nf" in hss|scscf|icscf|pcscf|mmtel-as|bgcf|ibcf|mrf)
     case "$nf" in pcscf) bind="$PCSCF_GM:5060" ;; icscf|scscf|mmtel-as|bgcf|ibcf|mrf) bind="$(svc_ip "$nf" sip):5060" ;; *) bind="" ;; esac
     ud=""; has udr && ud="$(svc_ip udr ud):389"
@@ -557,14 +557,16 @@ for nf in $NFS; do
     ut=""; [ "$nf" = mmtel-as ] && ut="$(svc_ip mmtel-as ut):8443"
     sed 's/:4060/:5060/g; s/:6060/:5060/g; s/:7060/:5060/g; s/:8060/:5060/g; s/:9060/:5060/g; s/:9160/:5060/g' "$WORK/$nf.json" \
       | jq --argjson hosts "$(ims_hosts)" --arg bind "$bind" --arg pods "$POD_CIDR" --arg ud "$ud" --arg n5 "$n5" --arg ut "$ut" \
-        --arg media "$MRF_MEDIA" '
+        --arg media "$MRF_MEDIA" --arg gm "$PCSCF_GM" --arg nf "$nf" '
         (.. | objects | select(has("vsData")) | .vsData) |= (
           (if has("sip") then .sip.hosts = $hosts | .sip.bind = $bind else . end)
           | (if .sip.trusted then .sip.trusted = [$pods] else . end)
           | (if has("ud") then .ud.addr = $ud else . end)
           | (if has("n5") then .n5.bind = $n5 else . end)
           | (if has("ut") then .ut.bind = $ut else . end)
-          | (if has("media") then .media.bind = $media else . end))' > "$WORK/$nf.ims.json"
+          | (if has("media") then
+              (if $nf == "pcscf" then .media.access[0].bind = $gm else .media.bind = $media end)
+            else . end))' > "$WORK/$nf.ims.json"
     mv "$WORK/$nf.ims.json" "$WORK/$nf.json"
   esac
   # The IBCF: the home network is the cluster's pods, the IMS NFs' sip
@@ -949,9 +951,11 @@ POD
         wait_for_quietly conf_registered
         grep -q "^registered" "$WORK/ims-ue2-conf.log" || ims_fail "the second UE registered for the conference"
         conferenced=0
+        # The P-CSCF relays both UEs' media (IMS-AGW): the first's with
+        # SRTP (e2ae), in user space; the second's plain, in the kernel.
         ims_ue imsi-001010000000001 15551230001 "$IMS1" conference \
           --factory "sip:conference-factory@mmtel.$IMS_DOMAIN:5060" --invite "sip:001010000000002@$IMS_DOMAIN" \
-          --say 400 --hear 1000 --hold 3 > "$WORK/ims-ue1-conf.log" 2>&1 || conferenced=$?
+          --say 400 --hear 1000 --hold 3 --srtp > "$WORK/ims-ue1-conf.log" 2>&1 || conferenced=$?
         joined=0
         wait "$answering" || joined=$?
         echo "creator:"; sed 's/^/  /' "$WORK/ims-ue1-conf.log"
@@ -960,6 +964,9 @@ POD
         [ "$joined" = 0 ] || ims_fail "the invited UE: $(grep failed "$WORK/ims-ue2-conf.log" | head -1)"
         logged mmtel-as "conference ended" || ims_fail "the MMTel AS did not end the conference"
         echo "the first UE created a conference, brought the second in with a REFER, each heard the other through the MRF, and it ended"
+        grep -q "^SRTP with the IMS-AGW" "$WORK/ims-ue1-conf.log" || ims_fail "the first UE's media was not secured with the IMS-AGW"
+        wait_for "the P-CSCF's media relay forwarded RTP in the kernel" logged pcscf "media released.*fast=[1-9]"
+        echo "the P-CSCF relayed the conference's media as IMS-AGW: the first UE's with SRTP, the second's through its fast path in the kernel"
       fi
     fi
   fi

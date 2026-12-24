@@ -91,6 +91,10 @@ enum Mode {
         hear: f32,
         #[arg(long, default_value_t = 3)]
         hold: u64,
+        /// Ask the P-CSCF's IMS-AGW for SRTP (e2ae, TS 33.328): offer
+        /// RTP/SAVP with an SDES key.
+        #[arg(long)]
+        srtp: bool,
     },
     /// Call `to`, hold the call for `hold` seconds, and hang up; for each
     /// `to` in turn.
@@ -149,12 +153,14 @@ async fn run(args: Args) -> Result<(), String> {
             say: s,
             hear,
             hold,
+            srtp,
         } => {
             let conference = audio::Conference {
                 factory,
                 invite,
                 tones: Tones { say: s, hear },
                 hold: Duration::from_secs(hold),
+                srtp,
             };
             audio::conference(&mut ue, &conference, args.pcscf, wait, &say).await?;
         }

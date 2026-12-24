@@ -1,7 +1,9 @@
 //! The Kubernetes test's IMS client (corus-test-ims-ue) against the MRF's
 //! services, on loopback through a P-CSCF, an S-CSCF and the MMTel AS: a
 //! barred call that hears its announcement as early media before the 603,
-//! and a conference where Alice brings Bob in and each hears the other.
+//! and a conference where Alice brings Bob in and each hears the other;
+//! then all of it with the P-CSCF as IMS-AGW, relaying every call's
+//! media, and Alice's with SRTP (e2ae).
 
 mod common;
 
@@ -39,10 +41,12 @@ async fn mrf(port_min: u16) -> SocketAddr {
     sip
 }
 
-/// A P-CSCF in front of the S-CSCF, which is its I-CSCF too.
-async fn pcscf(scscf: SocketAddr) -> SocketAddr {
+/// A P-CSCF in front of the S-CSCF, which is its I-CSCF too; with
+/// `media`, the IMS-AGW too.
+async fn pcscf(scscf: SocketAddr, media: Option<corus_pcscf::config::MediaConfig>) -> SocketAddr {
     let mut config = corus_pcscf::Config {
         icscf: Some(format!("sip:{scscf}")),
+        media,
         ..Default::default()
     };
     config.sip.bind = "127.0.0.1:0".parse().unwrap();
@@ -61,8 +65,24 @@ fn say(who: &'static str) -> impl Fn(&str) + Sync {
 
 #[tokio::test]
 async fn the_k8s_clients_barred_call_and_conference() {
+    barred_call_and_conference(43600, None).await;
+}
+
+#[tokio::test]
+async fn the_same_through_the_ims_agw() {
+    let media = corus_pcscf::config::MediaConfig {
+        anchor: corus_pcscf::config::Anchor::Always,
+        port_min: 43800,
+        port_max: 43899,
+        ..Default::default()
+    };
+    barred_call_and_conference(43700, Some(media)).await;
+}
+
+async fn barred_call_and_conference(mrf_ports: u16, media: Option<corus_pcscf::config::MediaConfig>) {
     let (a, b) = (Subscriber::numbered(1), Subscriber::numbered(2));
-    let mrf = mrf(43600).await;
+    let agw = media.is_some();
+    let mrf = mrf(mrf_ports).await;
     let net = start_with(&[a.clone(), b.clone()], |c, scscf| {
         c.services.home_country_code = Some("1".into());
         c.services.barred_announcement = Some(format!("sip:annc@{mrf};play=barred"));
@@ -75,7 +95,7 @@ async fn the_k8s_clients_barred_call_and_conference() {
         <cp:rule id="intl"><cp:conditions><international/></cp:conditions><cp:actions><allow>false</allow></cp:actions></cp:rule>
         </cp:ruleset></outgoing-communication-barring>"#;
     net.store(&a, 0, &simservs(ocb)).await;
-    let pcscf = pcscf(net.scscf).await;
+    let pcscf = pcscf(net.scscf, media).await;
     let mut alice = Ue::new(a.clone(), pcscf).await;
     let mut bob = Ue::new(b.clone(), pcscf).await;
     assert_eq!(alice.register(600_000).await.status, 200);
@@ -101,6 +121,7 @@ async fn the_k8s_clients_barred_call_and_conference() {
             hear: 1000.0,
         },
         hold: Duration::from_secs(2),
+        srtp: agw,
     };
     audio::conference(&mut alice, &conference, pcscf, WAIT, &say("alice"))
         .await
