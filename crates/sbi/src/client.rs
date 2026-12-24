@@ -13,6 +13,12 @@ use crate::{APPLICATION_JSON, APPLICATION_PROBLEM_JSON, SbiError};
 /// Default time to wait for a response.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a client waits to connect, at most `timeout`. Kept below
+/// [`DEFAULT_TIMEOUT`] so a consumer or the SCP that cannot reach an NF
+/// instance has time to reselect another of its set within the
+/// consumer's request budget (TS 29.500 §6.12).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// An HTTP/2 client for SBI requests. Cheap to clone; clones share connections.
 #[derive(Debug, Clone)]
 pub struct SbiClient {
@@ -114,6 +120,7 @@ impl SbiClient {
         let mut builder = reqwest::Client::builder()
             .http2_prior_knowledge()
             .timeout(timeout)
+            .connect_timeout(CONNECT_TIMEOUT.min(timeout))
             .dns_resolver(ProfileResolver)
             // Followed here (`exchange`), keeping the access token: reqwest
             // drops it when the host changes.

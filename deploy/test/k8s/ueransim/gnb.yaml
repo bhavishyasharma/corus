@@ -1,6 +1,7 @@
 # The test's gNB (UERANSIM): PLMN 001/01, TA 1. N2 from the pod's own
-# address to the AMF's N2 Service; N3 on the test's N3 network. run.sh
-# fills in @POD_IP@, @AMF_N2@ and @GNB_N3@.
+# address to the N2 Services of the two AMFs of the AMF Set; N3 on the
+# test's N3 network. run.sh fills in @POD_IP@, @AMF_N2@, @AMF2_N2@ and
+# @GNB_N3@.
 mcc: '001'
 mnc: '01'
 nci: '0x000000010'
@@ -11,6 +12,8 @@ ngapIp: @POD_IP@
 gtpIp: @GNB_N3@
 amfConfigs:
   - address: @AMF_N2@
+    port: 38412
+  - address: @AMF2_N2@
     port: 38412
 slices:
   - sst: 1

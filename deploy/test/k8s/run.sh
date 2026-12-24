@@ -25,10 +25,12 @@
 # mutually authenticated TLS. The UPF attaches its XDP programs to its N3
 # and N6 interfaces, routes uplink to N6's gateway, and sets up a PFCP
 # association with the SMF. With every NF, a UE attaches through UERANSIM's
-# gNB, which is on the N3 network and reaches the AMF's N2 Service. The UE
-# registers, opens a PDU session and pings the data network (the node, as
-# N6's gateway), which pings it back through the UPF, its requests to other
-# NFs going through the SCP. A second UE attaches too, and stays registered.
+# gNB, which is on the N3 network and reaches the N2 Services of two AMFs
+# of one AMF Set (two VNF instances of the AMF's package), and sends its
+# UEs to the first (ADR 0024). The UE registers, opens a PDU session and
+# pings the data network (the node, as N6's gateway), which pings it back
+# through the UPF, its requests to other NFs going through the SCP. A
+# second UE attaches too, and stays registered.
 # The first, a "gold" subscriber, has the PCF's policies (a QoS flow of
 # its own, a UE policy) and its session charged online by the CHF; an AF
 # locates it through the NEF, subscribes to its reachability and loss of
@@ -59,11 +61,15 @@
 # The NRF's certificate is renewed: it serves the new one without a
 # restart. Each NF keeps its managed objects in its ConfigMap, which only
 # its own service account may use (ADR 0006 §6).
-# The AMF's pod is deleted: it comes back with the same managed objects
-# and NF Instance ID, without the EM, and registers with the renewed NRF
-# with a later recoveryTime (TS 23.527 §6.2.3). The UDR's store's pod is
-# deleted: the UDR's subscribers survive it. Uninstalling the AMF removes
-# its ConfigMap.
+# The first AMF's VNF instance is terminated, which removes its ConfigMap,
+# with the second UE idle: the data network pings the UE, the SMF or the
+# SCP sends the SMF's request bound to the gone AMF to the other AMF of its
+# set, which restores the UE's context from the UDSF, pages it and takes it
+# over; the SCP answers a request bound to the gone AMF from the other.
+# The other AMF's pod is deleted: it comes back with the same managed
+# objects and NF Instance ID, without the EM, and registers with the
+# renewed NRF with a later recoveryTime (TS 23.527 §6.2.3). The UDR's
+# store's pod is deleted: the UDR's subscribers survive it.
 #
 #   deploy/test/k8s/run.sh <node> <out>
 #
@@ -149,7 +155,10 @@ chmod 600 "$KUBECONFIG"
 k() { kubectl "$@"; }
 # The NFs in the order the EM configures them: the NRF first, the SCP that
 # the others' requests go through, then the rest.
-ORDER="upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mrf mmtel-as scscf icscf pcscf bgcf ibcf smf amf"
+# amf2 is a second VNF instance of the AMF's package: another AMF of its
+# AMF Set (ADR 0024).
+ORDER="upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mrf mmtel-as scscf icscf pcscf bgcf ibcf smf amf amf2"
+pkg() { case $1 in amf2) echo amf ;; *) echo "$1" ;; esac; } # <nf>: its VNF package, which names its objects
 # The UPF's addresses on the test's N3 and N6 networks.
 UPF_N3=10.210.3.10; UPF_N6=10.210.6.10; DN_GATEWAY=10.210.6.1
 # The test gNBs' addresses on N3: the first's (TA 1) and the second's
@@ -168,7 +177,7 @@ THIG_KEY=$(openssl rand -hex 32)
 IMS_DOMAIN=ims.mnc001.mcc001.3gppnetwork.org
 UT_FQDN=xcap.$IMS_DOMAIN
 NFS=""
-for nf in $ORDER; do ls "$PKGS"/corus-"$nf"-*.csar >/dev/null 2>&1 && NFS="$NFS $nf"; done
+for nf in $ORDER; do ls "$PKGS"/corus-"$(pkg "$nf")"-*.csar >/dev/null 2>&1 && NFS="$NFS $nf"; done
 [ -n "$NFS" ] || fail "no packages in $PKGS"
 echo "NFs:$NFS"
 vm sudo modprobe sctp
@@ -179,6 +188,7 @@ step "NFVO: onboard the packages; load their images"
 # moves it.
 TARGET=$(cd "$ROOT" && cargo metadata -q --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 for nf in $NFS; do
+  [ "$(pkg "$nf")" = "$nf" ] || continue
   csar=$(ls "$PKGS"/corus-"$nf"-*.csar)
   "$TARGET/release/xtask" check-package "$csar" --trust "$TRUST" | sed 's#^.*/##'
   mkdir -p "$WORK/$nf" && unzip -q "$csar" -d "$WORK/$nf"
@@ -205,6 +215,7 @@ load() { # <archive> <name:tag> [repo@digest]: import an OCI archive into the no
 # and the digest reference the CRI resolves a pinned image by.
 loaded=" "
 for nf in $NFS; do
+  [ "$(pkg "$nf")" = "$nf" ] || continue
   # The chart's values.yaml, by its exact name (GNU tar takes no pattern by default).
   tgz=$(ls "$WORK/$nf"/Artifacts/Charts/*.tgz)
   vfile=$(tar -tzf "$tgz" | awk '/^[^\/]*\/values\.yaml$/ && !n++')
@@ -348,11 +359,11 @@ NAD
   # Only the UDR and the UDSF have a store: a store value would give any
   # other NF's chart one.
   case $nf in udr|udsf) values+=(--set store.resources.requests.cpu=20m) ;; esac
-  "$HELM" install "$nf" "$WORK/$nf"/Artifacts/Charts/*.tgz -n "vnf-$nf" --create-namespace ${values[@]+"${values[@]}"} >/dev/null
+  "$HELM" install "$nf" "$WORK/$(pkg "$nf")"/Artifacts/Charts/*.tgz -n "vnf-$nf" --create-namespace ${values[@]+"${values[@]}"} >/dev/null
 done
-svc_ip() { k -n "vnf-$1" get svc "corus-$1-$2" -o jsonpath='{.spec.clusterIP}'; }
-svc_dns() { echo "corus-$1-$2.vnf-$1.svc"; }
-has_svc() { k -n "vnf-$1" get svc "corus-$1-$2" >/dev/null 2>&1; }
+svc_ip() { k -n "vnf-$1" get svc "corus-$(pkg "$1")-$2" -o jsonpath='{.spec.clusterIP}'; }
+svc_dns() { echo "corus-$(pkg "$1")-$2.vnf-$1.svc"; }
+has_svc() { k -n "vnf-$1" get svc "corus-$(pkg "$1")-$2" >/dev/null 2>&1; }
 # The NFs' FQDNs in the PLMN's domain (TS 23.003 §28.3.2): the EM
 # provisions them (sBIFqdn), the operator's DNS (the cluster's, here) names
 # them, and their certificates do. The NRF's is TS 23.003's.
@@ -360,7 +371,7 @@ DOMAIN=5gc.mnc001.mcc001.3gppnetwork.org
 fqdn() { echo "$1.$DOMAIN"; }
 NRF_FQDN=$(fqdn nrf)
 secret() { # <nf> <use> <dir>: the VNF's certificate Secret, created or renewed
-  k -n "vnf-$1" create secret generic "corus-$1-$2-certificate" --type kubernetes.io/tls \
+  k -n "vnf-$1" create secret generic "corus-$(pkg "$1")-$2-certificate" --type kubernetes.io/tls \
     --from-file="$3/tls.crt" --from-file="$3/tls.key" --from-file="$3/ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
 }
 sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID, type and FQDN and
@@ -368,7 +379,7 @@ sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID, ty
   local san="URI:urn:uuid:$(cat "$WORK/$1.id"),DNS:$(fqdn "$1")"
   # An NF serving no SBI (the I-CSCF) has no Service to name.
   if has_svc "$1" sbi; then san="$san,IP:$(svc_ip "$1" sbi),DNS:$(svc_dns "$1" sbi)"; fi
-  local nf_type; nf_type=$(echo "$1" | tr a-z A-Z); [ "$1" = eir ] && nf_type=5G_EIR
+  local nf_type; nf_type=$(pkg "$1" | tr a-z A-Z); [ "$1" = eir ] && nf_type=5G_EIR
   [ "$1" = mmtel-as ] && nf_type=IMS_AS
   issue sba "$2" "corus-$1-sbi" "$san" "$nf_type"
 }
@@ -394,7 +405,7 @@ if has mmtel-as; then
   echo "mmtel-as: Ut certificate for $UT_FQDN"
 fi
 for nf in $NFS; do
-  k -n "vnf-$nf" rollout status "deploy/corus-$nf" --timeout 5m >/dev/null || fail "corus-$nf did not start"
+  k -n "vnf-$nf" rollout status "deploy/corus-$(pkg "$nf")" --timeout 5m >/dev/null || fail "corus-$nf did not start"
   # The UDR's and the UDSF's store.
   if k -n "vnf-$nf" get statefulset "corus-$nf-store" >/dev/null 2>&1; then
     k -n "vnf-$nf" rollout status "statefulset/corus-$nf-store" --timeout 5m >/dev/null || fail "corus-$nf-store did not start"
@@ -430,7 +441,7 @@ try_forward() { # <namespace> <svc/… or pod/…> <local port> <port> <host> <e
   return 1
 }
 forward() { try_forward "$@" || fail "port-forward to $2 as $5"; }
-forward_mns() { forward "vnf-$1" "svc/corus-$1-mns" "$(port "$1")" 8080 "$(svc_dns "$1" mns)" em; }
+forward_mns() { forward "vnf-$1" "svc/corus-$(pkg "$1")-mns" "$(port "$1")" 8080 "$(svc_dns "$1" mns)" em; }
 port() { # a local port per NF
   local i=0
   for n in $ORDER; do [ "$n" = "$1" ] && echo $((18100 + i)) && return; i=$((i + 1)); done
@@ -483,7 +494,7 @@ scp_url="https://$(fqdn scp)"
 upf_n4=$(has upf && svc_ip upf n4 || echo 192.0.2.1)
 for nf in $NFS; do
   sbi=$(has_svc "$nf" sbi && svc_ip "$nf" sbi || true)
-  n2=$( [ "$nf" = amf ] && svc_ip amf n2 || true)
+  n2=$(case $nf in (amf|amf2) svc_ip "$nf" n2 ;; esac)
   n4=""; if [ "$nf" = smf ] || [ "$nf" = upf ]; then n4=$(svc_ip "$nf" n4); fi
   # The test seed at this VNF's addresses: SBI at its Service, port 443; the
   # AMF's N2 and the SMF's N4 at theirs; the others' requests through the
@@ -503,7 +514,7 @@ for nf in $NFS; do
     ausf) oauth='{"nausf-auth": {"AMF": ["nausf-auth:ue-authentications"]}}' ;;
     udm) oauth='{"nudm-ueau": {"AUSF": ["nudm-ueau:security-information:generate-auth-data:invoke", "nudm-ueau:auth-events:create"],
                                "HSS": ["nudm-ueau:hss-security-information:generate-av:invoke"]}}' ;;
-    amf) oauth="{\"namf-comm\": {\"SMF\": $n1n2, \"PCF\": $n1n2, \"SMSF\": $n1n2}}" ;;
+    amf|amf2) oauth="{\"namf-comm\": {\"SMF\": $n1n2, \"PCF\": $n1n2, \"SMSF\": $n1n2}}" ;;
     nrf) oauth='{"nnrf-nfm": null, "nnrf-disc": null}' ;;
     udsf) oauth='{"nudsf-dr": null}' ;;
     aanf) oauth='{"naanf-akma": {"AUSF": ["naanf-akma:anchorkey"], "IMS_AS": ["naanf-akma:applicationkeyget"]}}' ;;
@@ -525,7 +536,14 @@ for nf in $NFS; do
     | (.. | objects | select(has("EP_N6")) | .EP_N6[].attributes) |= (.localAddress.addressWithVlan.iPAddress = $n6 | .remoteAddress = $gw)
     | (.. | objects | select(has("vsData")) | .vsData) |= ((if has("scp") then .scp = $scp else . end) | del(.capif) | del(.["nrf-api-root"]))
     | (.. | objects | select(has("isCAPIFSup")) | .isCAPIFSup) |= false
-  ' "$ROOT/deploy/test/nrm/$nf.json" > "$WORK/$nf.json"
+  ' "$ROOT/deploy/test/nrm/$(pkg "$nf").json" > "$WORK/$nf.json"
+  # The second AMF of the set: AMF Pointer 1, its GUAMI's AMF ID with it.
+  if [ "$nf" = amf2 ]; then
+    jq '(.. | objects | select(has("amfIdentifier")) | .amfIdentifier.amfPointer) |= 1
+      | (.. | objects | select(has("guamiList")) | .guamiList[].amfId) |= "010041"
+      | (.. | objects | select(has("nfInstanceName")) | .nfInstanceName) |= "corus-amf2"' \
+      "$WORK/amf2.json" > "$WORK/amf2.set.json" && mv "$WORK/amf2.set.json" "$WORK/amf2.json"
+  fi
   # The IMS NFs: SIP on 5060 at each CSCF's sip Service (the P-CSCF's at
   # its Gm address), the CSCFs named by those Services, the S-CSCF's and the
   # P-CSCF's trust domain the cluster's pods; the HSS's Ud at the UDR's ud
@@ -623,7 +641,7 @@ for nf in $NFS; do
   if [ "$nf" != nrf ] && [ "$nf" != upf ]; then
     wait_for "$nf registered with the NRF" registered "$nf" "$id"
     echo "$nf: $id, registered as https://$(fqdn "$nf")$(has_svc "$nf" sbi && echo " at $(svc_ip "$nf" sbi):443")"
-    case "$nf" in ausf) svc=nausf-auth ;; udm) svc=nudm-ueau ;; amf) svc=namf-comm ;; *) svc="" ;; esac
+    case "$nf" in ausf) svc=nausf-auth ;; udm) svc=nudm-ueau ;; amf|amf2) svc=namf-comm ;; *) svc="" ;; esac
     if [ -n "$svc" ]; then
       oauth_required() { nrf "/nnrf-nfm/v1/nf-instances/$2" -sf | jq -e --arg s "$3" '[.nfServices[] | select(.serviceName == $s) | .oauth2Required and (.allowedOperationsPerNfType | length > 0)] == [true]' >/dev/null; }
       wait_for "$nf's $svc requires access tokens and restricts its operations" oauth_required "$nf" "$id" "$svc"
@@ -635,7 +653,7 @@ for nf in $NFS; do
 done
 
 nf_log() { # <nf>: the NF's worker's log, without colours
-  k -n "vnf-$1" logs "deploy/corus-$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'
+  k -n "vnf-$1" logs "deploy/corus-$(pkg "$1")" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'
 }
 logged() { # <nf> <text>: the NF's worker logged it
   nf_log "$1" | grep "$2" >/dev/null
@@ -737,6 +755,7 @@ spec:
       env:
         - { name: POD_IP, valueFrom: { fieldRef: { fieldPath: status.podIP } } }
         - { name: AMF_N2, value: "$(svc_ip amf n2)" }
+        - { name: AMF2_N2, value: "$(svc_ip amf2 n2)" }
         - { name: GNB_N3, value: "$GNB_N3" }
         - { name: GNB2_N3, value: "$GNB2_N3" }
       command: [sh, /config/gnb.sh]
@@ -753,8 +772,9 @@ POD
   k -n ran wait --for condition=Ready pod/ueransim --timeout 3m >/dev/null || fail "the UERANSIM pod did not start"
   ran_logged() { k -n ran logs ueransim -c "$1" 2>/dev/null | grep "$2" >/dev/null; }
   ran() { k -n ran exec ueransim -c "$1" -- "${@:2}"; } # <container> <command…>: in the UERANSIM pod
-  wait_for "the gNB set up NG with the AMF" ran_logged gnb "NG Setup procedure is successful"
-  echo "the gNB is connected to the AMF over N2"
+  ng_setups() { [ "$(k -n ran logs ueransim -c gnb 2>/dev/null | grep -c "NG Setup procedure is successful" || true)" -ge "$1" ]; }
+  wait_for "the gNB set up NG with both AMFs of the set" ng_setups 2
+  echo "the gNB is connected to both AMFs over N2; its UEs go to the first"
   wait_for "the UE registered and has a PDU session" ran_logged ue "TUN interface\[uesimtun0"
   ue_ip=$(k -n ran exec ueransim -c ue -- ip -4 -o addr show uesimtun0 | awk '{ print $4 }' | cut -d/ -f1)
   echo "the UE registered and has $ue_ip"
@@ -1105,8 +1125,7 @@ PY
   # reselect the second; TA 2 is outside their registration area (the
   # AMF's is the current TA), so they make a mobility registration update.
   ran gnb touch /tmp/gnb2
-  ng_setups() { [ "$(k -n ran logs ueransim -c gnb 2>/dev/null | grep -c "NG Setup procedure is successful" || true)" -ge 2 ]; }
-  wait_for "the second gNB set up NG with the AMF" ng_setups
+  wait_for "the second gNB set up NG with both AMFs" ng_setups 4
   go_idle "$GNB1" || fail "the UE did not go to CM-IDLE before the move"
   ran gnb sh -c 'kill -INT "$(cat /tmp/gnb1.pid)"'
   wait_for "the UE made a mobility registration update" logged amf "registration_type=2"
@@ -1145,9 +1164,7 @@ PY
 fi
 
 has amf || { printf '\nPASS\n'; exit 0; }
-id=$(instance_id amf)
 
-amf_reports() { test "$(instance_id amf)" = "$1"; }
 # The AMF keeps the UEs' contexts in the UDSF (its AMF Set's realm, from
 # deploy/test/nrm/amf.json: region 1, set 1), for the AMF pod that replaces it: the
 # second UE's, which is still registered (the first deregistered).
@@ -1262,12 +1279,13 @@ echo "the NRF serves its renewed certificate ($new), without a restart"
 step "The NFs' managed objects in their ConfigMaps, each its own NF's alone"
 for nf in $NFS; do
   # Written by the NF, with the version of its last commit.
-  version=$(k -n "vnf-$nf" get configmap "corus-$nf-nrm" -o jsonpath='{.data.version}')
+  cm=corus-$(pkg "$nf")-nrm
+  version=$(k -n "vnf-$nf" get configmap "$cm" -o jsonpath='{.data.version}')
   [ -n "$version" ] && [ "$version" -ge 1 ] || fail "$nf: no managed objects in its ConfigMap"
-  k -n "vnf-$nf" get configmap "corus-$nf-nrm" -o jsonpath='{.data.nrm\.json}' | jq -e .ManagedElement >/dev/null \
+  k -n "vnf-$nf" get configmap "$cm" -o jsonpath='{.data.nrm\.json}' | jq -e .ManagedElement >/dev/null \
     || fail "$nf: its ConfigMap holds no ManagedElement"
-  as=system:serviceaccount:vnf-$nf:corus-$nf
-  [ "$(k auth can-i patch "configmap/corus-$nf-nrm" -n "vnf-$nf" --as "$as")" = yes ] || fail "$nf may not write its ConfigMap"
+  as=system:serviceaccount:vnf-$nf:corus-$(pkg "$nf")
+  [ "$(k auth can-i patch "configmap/$cm" -n "vnf-$nf" --as "$as")" = yes ] || fail "$nf may not write its ConfigMap"
   # Nothing else: not another ConfigMap, not the list, not another NF's.
   for denied in "get configmap/other -n vnf-$nf" "list configmaps -n vnf-$nf" "get secrets -n vnf-$nf" \
     "get configmap/corus-amf-nrm -n vnf-amf"; do
@@ -1275,7 +1293,7 @@ for nf in $NFS; do
     # shellcheck disable=SC2086
     [ "$(k auth can-i $denied --as "$as" 2>/dev/null)" = no ] || fail "$nf may $denied"
   done
-  echo "$nf: version $version in corus-$nf-nrm, which only it may use"
+  echo "$nf: version $version in $cm, which only it may use"
 done
 
 recovery_time() { # <nf> <id>: its profile's recoveryTime at the NRF
@@ -1285,17 +1303,90 @@ recovered_after() { # <nf> <id> <time>: its recoveryTime is later than this
   local now; now=$(recovery_time "$1" "$2")
   [ -n "$now" ] && [[ "$now" > "$3" ]]
 }
-before=$(recovery_time amf "$id")
+step "VNFM: terminate the first AMF's VNF instance; the other AMF of its set serves its UE"
+# The second UE is registered with the first AMF, idle in TA 2, at the
+# second gNB, which is connected to both AMFs. The first AMF's VNF instance
+# is terminated: it tells the gNBs and deregisters from the NRF (and its
+# ConfigMap goes with it). The data network pings the UE: the SMF's
+# N1N2MessageTransfer, bound to the first AMF and its set, goes to the
+# other AMF of the set, the SMF reselecting it (finding the first gone at
+# the NRF) or the SCP (finding it unreachable: 3gpp-Sbi-Routing-Binding,
+# TS 29.500 §6.12.3); that one restores the UE's context from the set's
+# records in the UDSF and pages it. The UE's Service Request, by the first
+# AMF's 5G-S-TMSI, comes to it through the gNB, and it takes the UE over
+# (ADR 0024). (The UE's periodic registration update, every 20 s, may come
+# to it first: it takes the UE over then.)
+SET_UE=""
+if [ -n "${ATTACHED:-}" ] && [ -n "$KEPT" ]; then
+  SET_UE=imsi-001010000000002
+  GNB2=$(ran gnb nr-cli --dump | awk 'tolower($0) ~ /gnb/' | grep -vxF "$GNB1" | head -1)
+  ue2_ip=$(k -n ran logs ueransim -c ue 2>/dev/null | sed -n 's/.*TUN interface\[[a-z0-9]*, \(10\.45\.[0-9.]*\)\].*/\1/p' \
+    | awk -F. '$3 < 128' | grep -vxF "$ue_ip" | tail -1)
+  [ -n "$ue2_ip" ] || fail "the second UE has no internet session"
+  # Just after one of its periodic registration updates, CM-IDLE: the
+  # most time before its next (T3512, 20 s).
+  updates=$(count amf "registration updated.*$SET_UE")
+  release "$GNB2"
+  wait_for "the second UE made a periodic registration update" more amf "registration updated.*$SET_UE" "$updates"
+  set_ue_idle() {
+    release "$GNB2"; sleep 1
+    nf_log amf | grep -E "(CM-IDLE|registration updated).*$SET_UE" | tail -1 | grep -q CM-IDLE
+  }
+  wait_for "the second UE went to CM-IDLE at the first AMF" set_ue_idle
+fi
+amf1=$(instance_id amf)
+"$HELM" uninstall amf -n vnf-amf --wait >/dev/null
+k -n vnf-amf get configmap corus-amf-nrm >/dev/null 2>&1 && fail "the AMF's ConfigMap outlived its VNF instance"
+echo "uninstalling the first AMF removed its ConfigMap, and its managed objects with it"
+deregistered() { ! nrf "/nnrf-nfm/v1/nf-instances/$1" -sf -o /dev/null; }
+wait_for "the first AMF deregistered from the NRF" deregistered "$amf1"
+if [ -n "$SET_UE" ]; then
+  pinged=0
+  for _ in 1 2 3; do vm ping -c 5 -W 3 "$ue2_ip" >/dev/null && { pinged=1; break; }; done
+  [ "$pinged" = 1 ] || fail "the data network could not ping the first AMF's UE once that AMF was gone"
+  wait_for "the other AMF restored the UE's context from the UDSF" logged amf2 "UE context restored from the UDSF.*$SET_UE"
+  wait_for "the other AMF took the UE over" logged amf2 "UE taken over from another AMF of the set.*$SET_UE"
+  if logged amf2 ": paging .*$SET_UE"; then
+    if logged smf "reselected within the NF set"; then by="the SMF, finding it gone at the NRF,"
+    elif logged scp "reselected within the NF set"; then by="the SCP, finding it unreachable,"
+    else fail "the other AMF paged the UE, but neither the SMF nor the SCP reselected"; fi
+    echo "the data network pinged the UE: $by sent the SMF's request to the other AMF of the set, which paged it and took it over"
+  else
+    logged amf2 "registration updated.*$SET_UE" || fail "the other AMF took the UE over neither by paging nor by its registration update"
+    echo "the UE's periodic registration update came to the other AMF of the set first, which took it over; the data network pinged it"
+  fi
+fi
+if has scp; then
+  # The test's tool, through the SCP, to the gone AMF, with the binding the
+  # AMF gave: the SCP answers from the other AMF of the set, and names it.
+  set_id="set001-region01.amfset.5gc.mnc001.mcc001"
+  reselected() {
+    ops_curl -s -o /dev/null -D - --resolve "$(fqdn scp):18097:127.0.0.1" \
+      -H "3gpp-Sbi-Target-apiRoot: https://$(fqdn amf)" \
+      -H "3gpp-Sbi-Routing-Binding: bl=nfinstance; nfinst=$amf1; nfset=$set_id" \
+      "https://$(fqdn scp):18097/namf-comm/v1/ue-contexts/imsi-001010000000001" \
+      | grep -qi "^3gpp-sbi-producer-id: *$(cat "$WORK/amf2.id")"
+  }
+  wait_for "the SCP sent a request bound to the gone AMF to the other AMF of its set" reselected
+  wait_for "the SCP logged the reselection" logged scp "reselected within the NF set.*producer=$(cat "$WORK/amf2.id")"
+  echo "the SCP reselects within the AMF Set: a request bound to the gone AMF is answered by the other"
+fi
+
+# The other AMF, as the first was before its termination: its pod is
+# deleted, and it comes back.
+id=$(instance_id amf2)
+amf_reports() { test "$(instance_id amf2)" = "$1"; }
+before=$(recovery_time amf2 "$id")
 [ -n "$before" ] || fail "the AMF registered with no recoveryTime"
 
 step "Heal the AMF worker: delete its pod"
-k -n vnf-amf delete pod -l app.kubernetes.io/component=amf --wait >/dev/null
-k -n vnf-amf rollout status deploy/corus-amf --timeout 3m >/dev/null
-forward_mns amf
+k -n vnf-amf2 delete pod -l app.kubernetes.io/component=amf --wait >/dev/null
+k -n vnf-amf2 rollout status deploy/corus-amf --timeout 3m >/dev/null
+forward_mns amf2
 wait_for "the new pod serves the same managed objects" amf_reports "$id"
-wait_for "the new pod registered with the NRF, over its renewed certificate" registered amf "$id"
-wait_for "the new pod announced it lost its contexts: a later recoveryTime" recovered_after amf "$id" "$before"
-echo "the new AMF pod serves with nfInstanceID $id, without the EM, recovered at $(recovery_time amf "$id")"
+wait_for "the new pod registered with the NRF, over its renewed certificate" registered amf2 "$id"
+wait_for "the new pod announced it lost its contexts: a later recoveryTime" recovered_after amf2 "$id" "$before"
+echo "the new AMF pod serves with nfInstanceID $id, without the EM, recovered at $(recovery_time amf2 "$id")"
 if [ -n "$KEPT" ]; then
   ue_kept || fail "the second UE's context was lost with the AMF pod"
   echo "the second UE's context outlived the AMF pod, in the UDSF"
@@ -1312,10 +1403,5 @@ if has udr; then
   wait_for "the subscriber survived the store's restart" udr_cli subscriber show --supi imsi-001019999999999
   echo "the UDR's store kept its subscribers across its restart"
 fi
-
-step "VNFM: terminate the AMF's VNF instance"
-"$HELM" uninstall amf -n vnf-amf --wait >/dev/null
-k -n vnf-amf get configmap corus-amf-nrm >/dev/null 2>&1 && fail "the AMF's ConfigMap outlived its VNF instance"
-echo "uninstalling the AMF removed its ConfigMap, and its managed objects with it"
 
 printf '\nPASS\n'

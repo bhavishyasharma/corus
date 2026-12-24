@@ -128,20 +128,25 @@ expiry notifications).
 another AMF of the set as backup if it knows one from the NRF, and
 deregisters from the NRF. gNBs then send new UEs to the others.
 
-**The Kubernetes test.** Two AMF VNF instances of one set (pointers 1
-and 2), both in UERANSIM's gNB configuration. The UEs register with the
+**The Kubernetes test.** Two AMF VNF instances of one set (pointers 0
+and 1), both in UERANSIM's gNB configuration. The UEs register with the
 first; in CM-IDLE, its VNF instance is terminated. Then:
 
 - downlink data to a UE: the SMF's N1N2 message transfer is reselected to
-  the second AMF by the SCP, which restores the UE from the UDSF and
-  pages it;
-- the UE's Service Request goes to the second AMF, which takes it over
-  and gives it a 5G-GUTI of its own; the ping passes;
-- the SCP reports the reselection, and the second AMF's log the restore.
+  the second AMF, by the SMF (which finds the first gone at the NRF) or by
+  the SCP (which finds it unreachable); the second AMF restores the UE
+  from the UDSF and pages it;
+- the UE's Service Request goes to the second AMF, which takes it over;
+  the ping passes. (The UE's periodic registration update may reach the
+  second AMF first, which takes it over then.)
+- a request through the SCP to the gone AMF, with its routing binding, is
+  answered by the second AMF, which the SCP names in
+  `3gpp-Sbi-Producer-Id`; the second AMF's log shows the restore.
 
-UERANSIM v3.2.7's gNB picks an AMF by slice without checking that it is
-connected. A patch beside the others makes it skip AMFs whose
-association is down.
+UERANSIM v3.2.7's gNB picks an AMF by slice alone; with corus's earlier
+patch, among connected AMFs only. A further patch makes it select as
+TS 23.501 §6.3.5 has the 5G-AN do: the AMF the UE's 5G-S-TMSI names,
+else another AMF of its set; without one, the first configured AMF.
 
 **Build order:**
 

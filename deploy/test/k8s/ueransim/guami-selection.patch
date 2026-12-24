@@ -1,0 +1,128 @@
+UERANSIM v3.2.7's gNB picks an AMF for a UE's initial NAS message by its
+requested slice alone, without the 5G-S-TMSI the UE gives. With this patch
+it selects as TS 23.501 §6.3.5 has the 5G-AN do: the AMF the UE's
+5G-S-TMSI names (its AMF Set ID and AMF Pointer, among the GUAMIs the AMF
+serves) if it is connected, else another AMF of that AMF Set. Without a
+5G-S-TMSI, the first configured AMF that can take the UE: UERANSIM has no
+weight factors. So with two AMFs of a set, a UE stays with its AMF while
+it is up and goes to the other when it is gone (ADR 0024).
+
+Applies after amf-tnl-associations.patch.
+
+diff --git a/src/gnb/ngap/management.cpp b/src/gnb/ngap/management.cpp
+index 2b0ec94..1e66ba8 100644
+--- a/src/gnb/ngap/management.cpp
++++ b/src/gnb/ngap/management.cpp
+@@ -33,7 +33,8 @@ void NgapTask::createAmfContext(const GnbAmfConfig &conf)
+     m_amfCtx[ctx->ctxId] = ctx;
+ }
+ 
+-void NgapTask::createUeContext(int ueId, int32_t &requestedSliceType)
++void NgapTask::createUeContext(int ueId, int32_t &requestedSliceType,
++                               const std::optional<GutiMobileIdentity> &sTmsi)
+ {
+     auto *ctx = new NgapUeContext(ueId);
+     ctx->amfUeNgapId = -1;
+@@ -42,7 +43,7 @@ void NgapTask::createUeContext(int ueId, int32_t &requestedSliceType)
+     m_ueCtx[ctx->ctxId] = ctx;
+ 
+     // Perform AMF selection
+-    auto *amf = selectAmf(ueId, requestedSliceType);
++    auto *amf = selectAmf(ueId, requestedSliceType, sTmsi);
+     if (amf == nullptr)
+         m_logger->err("AMF selection for UE[%d] failed. Could not find a suitable AMF.", ueId);
+     else
+diff --git a/src/gnb/ngap/nas.cpp b/src/gnb/ngap/nas.cpp
+index 6bd6beb..6b8e7d0 100644
+--- a/src/gnb/ngap/nas.cpp
++++ b/src/gnb/ngap/nas.cpp
+@@ -75,7 +75,7 @@ void NgapTask::handleInitialNasTransport(int ueId, OctetString &nasPdu, int64_t
+         return;
+     }
+ 
+-    createUeContext(ueId, requestedSliceType);
++    createUeContext(ueId, requestedSliceType, sTmsi);
+ 
+     auto *ueCtx = findUeContext(ueId);
+     if (ueCtx == nullptr)
+diff --git a/src/gnb/ngap/nnsf.cpp b/src/gnb/ngap/nnsf.cpp
+index 8c4d0b4..4e310ce 100644
+--- a/src/gnb/ngap/nnsf.cpp
++++ b/src/gnb/ngap/nnsf.cpp
+@@ -14,7 +14,21 @@
+ namespace nr::gnb
+ {
+ 
+-NgapAmfContext *NgapTask::selectAmf(int ueId, int32_t &requestedSliceType)
++static int TnlaGroupOf(const NgapAmfContext *amf)
++{
++    return amf->tnlaOf != 0 ? amf->tnlaOf : amf->ctxId;
++}
++
++static bool Serves(const NgapAmfContext *amf, const GutiMobileIdentity &sTmsi, bool pointer)
++{
++    for (const auto *g : amf->servedGuamiList)
++        if (g->guami.amfSetId == sTmsi.amfSetId && (!pointer || g->guami.amfPointer == sTmsi.amfPointer))
++            return true;
++    return false;
++}
++
++NgapAmfContext *NgapTask::selectAmf(int ueId, int32_t &requestedSliceType,
++                                    const std::optional<GutiMobileIdentity> &sTmsi)
+ {
+     // A connected AMF supporting the first requested slice, or any connected
+     // AMF without one; among an AMF's TNL associations, spread the UEs.
+@@ -34,6 +48,31 @@ NgapAmfContext *NgapTask::selectAmf(int ueId, int32_t &requestedSliceType)
+     }
+     if (candidates.empty())
+         return nullptr;
++    // With the UE's 5G-S-TMSI, the AMF it names; if that one is not
++    // available, another AMF of its AMF Set (TS 23.501 6.3.5). Without one,
++    // as UERANSIM has no weight factors, the first configured AMF that can
++    // take the UE.
++    auto keep = [&candidates](auto pred) {
++        std::vector<NgapAmfContext *> kept;
++        for (auto *c : candidates)
++            if (pred(c))
++                kept.push_back(c);
++        if (!kept.empty())
++            candidates = kept;
++        return !kept.empty();
++    };
++    if (sTmsi.has_value())
++    {
++        if (!keep([&](auto *c) { return Serves(c, *sTmsi, true); }))
++            keep([&](auto *c) { return Serves(c, *sTmsi, false); });
++    }
++    else
++    {
++        int first = TnlaGroupOf(*std::min_element(candidates.begin(), candidates.end(), [](auto *a, auto *b) {
++            return TnlaGroupOf(a) < TnlaGroupOf(b);
++        }));
++        keep([first](auto *c) { return TnlaGroupOf(c) == first; });
++    }
+     std::sort(candidates.begin(), candidates.end(), [](auto *a, auto *b) { return a->ctxId < b->ctxId; });
+     return candidates[static_cast<size_t>(ueId) % candidates.size()];
+ }
+diff --git a/src/gnb/ngap/task.hpp b/src/gnb/ngap/task.hpp
+index c4900d8..20285a9 100644
+--- a/src/gnb/ngap/task.hpp
++++ b/src/gnb/ngap/task.hpp
+@@ -71,7 +71,7 @@ class NgapTask : public NtsTask
+     /* Utility functions */
+     void createAmfContext(const GnbAmfConfig &config);
+     NgapAmfContext *findAmfContext(int ctxId);
+-    void createUeContext(int ueId, int32_t &requestedSliceType);
++    void createUeContext(int ueId, int32_t &requestedSliceType, const std::optional<GutiMobileIdentity> &sTmsi);
+     NgapUeContext *findUeContext(int ctxId);
+     NgapUeContext *findUeByRanId(int64_t ranUeNgapId);
+     NgapUeContext *findUeByAmfId(int64_t amfUeNgapId);
+@@ -120,7 +120,7 @@ class NgapTask : public NtsTask
+     void sendContextRelease(int ueId, NgapCause cause);
+ 
+     /* NAS Node Selection */
+-    NgapAmfContext *selectAmf(int ueId, int32_t &requestedSliceType);
++    NgapAmfContext *selectAmf(int ueId, int32_t &requestedSliceType, const std::optional<GutiMobileIdentity> &sTmsi);
+     NgapAmfContext *selectNewAmfForReAllocation(int ueId, int initiatedAmfId, int amfSetId);
+ 
+     /* Radio resource control */

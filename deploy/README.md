@@ -229,9 +229,12 @@ The test passes when all of these hold:
   serves no SBI, by its FQDN);
 - the UPF attaches XDP to N3 and N6, routes uplink to N6's gateway, and
   is associated with the SMF;
-- a UE attaches through UERANSIM's gNB (N2 to the AMF's Service, N3 on the
-  N3 network), gets a PDU session, and pings the data network (the node,
-  N6's gateway), which pings it back;
+- two AMFs of one AMF Set run, each its own VNF instance of the AMF's
+  package (`vnf-amf` and `vnf-amf2`, AMF Pointers 0 and 1); UERANSIM's gNB
+  connects to both and sends its UEs to the first;
+- a UE attaches through the gNB (N3 on the N3 network), gets a PDU
+  session, and pings the data network (the node, N6's gateway), which
+  pings it back;
 - a second UE attaches too, and stays registered;
 - the first UE, a "gold" subscriber, gets the PCF's AM and SM policies (a
   QoS flow of its own at the UPF) and a UE policy, the 5G-EIR's check of
@@ -275,9 +278,13 @@ The test passes when all of these hold:
 - every NF has its managed objects in its ConfigMap, which its service
   account alone may use: not another ConfigMap, not the list, not another
   NF's;
-- when the AMF's pod is deleted, the replacement serves the same managed
-  objects and ID without the EM, and registers with a later
+- terminating the first AMF's VNF instance removes its ConfigMap; with the
+  second UE idle, the data network pings it: the SMF or the SCP sends the
+  SMF's request to the other AMF of the set, which restores the UE's
+  context from the UDSF, pages it and takes it over (ADR 0024); a request
+  through the SCP bound to the gone AMF is answered by the other;
+- when the other AMF's pod is deleted, the replacement serves the same
+  managed objects and ID without the EM, and registers with a later
   `recoveryTime`; the second UE's context outlives it in the UDSF;
 - when the UDR's store's pod is deleted, the store comes back with its
-  volume, and the UDR's subscribers with it;
-- uninstalling the AMF removes its ConfigMap.
+  volume, and the UDR's subscribers with it.
