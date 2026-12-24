@@ -58,6 +58,10 @@ enum Mode {
     },
 }
 
+/// How long the endpoint outlives the call it answered: past the
+/// retransmissions of a lost response's request (T1 doubling to 2 s).
+const LINGER: Duration = Duration::from_secs(4);
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
@@ -65,7 +69,14 @@ async fn main() -> ExitCode {
     let mut net = Network::at(args.local, args.ibcf, args.hidden, args.domain).await;
     println!("listening at {}", args.local);
     let done = match args.mode {
-        Mode::Answer => net.answer(wait, &say).await,
+        Mode::Answer => {
+            let done = net.answer(wait, &say).await;
+            // The 200 to the BYE is only queued: the endpoint stays a
+            // while, to send it and answer the BYE if it comes again,
+            // rather than leave the caller to time out.
+            tokio::time::sleep(LINGER).await;
+            done
+        }
         Mode::Call { from, to, hold } => net.call(&from, &to, Duration::from_secs(hold), wait, &say).await,
     };
     match done {
