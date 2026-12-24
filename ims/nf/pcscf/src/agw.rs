@@ -3,10 +3,15 @@
 //! the IMS-AGW collocated with its P-CSCF, so no Iq (H.248) crosses
 //! the network.
 //!
-//! - Which sessions: by `media.anchor`, none, those of UEs behind a NAT
-//!   (the contact they registered is not the address their requests
-//!   come from), or all. It is decided at the session's initial INVITE,
-//!   from the UE's registration.
+//! - Which sessions: by `media.anchor`, none, those that need it, or
+//!   all. A session needs it if its UE is behind a NAT (the contact it
+//!   registered is not the address its requests come from), or if the
+//!   UE's IP version is not the network's (IPv4–IPv6 interworking). It
+//!   is decided at the session's initial INVITE.
+//! - The relay has an address for each IP version it serves on each
+//!   side. The UE's side takes the UE's version; the network's side the
+//!   version of the network's offer when the network offers first, else
+//!   the first network address's.
 //! - Each RTP stream over UDP (`m=` line) of an anchored session gets a
 //!   relay: side A towards the UE, side B towards the network. Every SDP
 //!   body the P-CSCF passes on the session (requests, responses and
@@ -38,7 +43,7 @@ use corus_media::relay::{Latch, PortPool, Relay, Remote, Side, rewrite};
 use corus_sip::sdp::Direction;
 use corus_sip::{Headers, Host, Method, Request, Uri};
 
-use crate::config::{Anchor, MediaConfig};
+use crate::config::{Anchor, MediaAddress, MediaConfig};
 use crate::n5::{Key, sdp};
 use crate::registry::UeRegistration;
 
@@ -47,6 +52,10 @@ struct Session {
     /// The UE's signalling address, which its side latches on, if it is
     /// behind a NAT.
     nat: Option<IpAddr>,
+    /// The pools of its sides, by position in `Agw::access` and
+    /// `Agw::core`.
+    access: usize,
+    core: usize,
     /// One relay per `m=` line, by position.
     relays: Vec<Option<Relay>>,
     /// Whether the initial INVITE succeeded: a failure after does not
@@ -57,8 +66,10 @@ struct Session {
 #[derive(Debug)]
 pub struct Agw {
     anchor: Anchor,
-    access: PortPool,
-    core: PortPool,
+    /// One pool for each IP version the relay has towards UEs, and
+    /// towards the network (the first is the network's by default).
+    access: Vec<PortPool>,
+    core: Vec<PortPool>,
     sessions: Mutex<HashMap<Key, Session>>,
 }
 
@@ -81,19 +92,22 @@ impl Agw {
     /// The IMS-AGW of `config`; `gm` is where UEs reach the P-CSCF, the
     /// address UEs are given when the relay binds every address.
     pub fn new(config: &MediaConfig, gm: IpAddr) -> Agw {
-        let pool = |bind: IpAddr, advertised: Option<IpAddr>, fallback: IpAddr| {
-            let pool = PortPool::new(bind, config.port_min, config.port_max);
-            match advertised.or((bind.is_unspecified() && !fallback.is_unspecified()).then_some(fallback)) {
+        let pool = |a: &MediaAddress| {
+            let pool = PortPool::new(a.bind, config.port_min, config.port_max);
+            let fallback =
+                (a.bind.is_unspecified() && !gm.is_unspecified() && gm.is_ipv6() == a.bind.is_ipv6()).then_some(gm);
+            match a.address.or(fallback) {
                 Some(ip) => pool.advertising(ip),
                 None => pool,
             }
         };
-        let access = pool(config.access, config.access_address, gm);
-        let core = pool(
-            config.core.unwrap_or(config.access),
-            config.core_address.or(config.core.is_none().then_some(access.ip())),
-            gm,
-        );
+        let access: Vec<PortPool> = config.access.iter().map(pool).collect();
+        let core = if config.core.is_empty() {
+            &config.access
+        } else {
+            &config.core
+        };
+        let core = core.iter().map(pool).collect();
         Agw {
             anchor: config.anchor,
             access,
@@ -134,19 +148,38 @@ impl Agw {
         }
         if initial && !self.lock().contains_key(key) {
             let nat = behind_nat(ue);
+            let ue_v6 = ue.flow.ip().is_ipv6();
+            // The network's version: its offer's, if this is it, else
+            // the first core address's.
+            let offered = (!from_ue)
+                .then(|| sdp(&request.headers, &request.body))
+                .flatten()
+                .and_then(|sd| (0..sd.media.len()).find_map(|i| sd.connection(i)?.ip()))
+                .map(|ip| ip.is_ipv6());
+            let core = offered
+                .and_then(|v6| self.core.iter().position(|p| p.ip().is_ipv6() == v6))
+                .unwrap_or(0);
+            let core_v6 = self.core[core].ip().is_ipv6();
+            let interworking = offered.unwrap_or(core_v6) != ue_v6;
             let anchored = match self.anchor {
                 Anchor::Never => false,
-                Anchor::Nat => nat,
+                Anchor::Needed => nat || interworking,
                 Anchor::Always => true,
             };
             if !anchored {
                 return;
             }
-            tracing::debug!(call_id = %key.0, ue = %key.1, nat, "media anchored");
+            let Some(access) = self.access.iter().position(|p| p.ip().is_ipv6() == ue_v6) else {
+                tracing::warn!(call_id = %key.0, ue = %key.1, "no relay address of the UE's IP version: media not anchored");
+                return;
+            };
+            tracing::debug!(call_id = %key.0, ue = %key.1, nat, interworking, "media anchored");
             self.lock().insert(
                 key.clone(),
                 Session {
                     nat: nat.then_some(ue.flow.ip()),
+                    access,
+                    core,
                     relays: Vec::new(),
                     established: false,
                 },
@@ -232,7 +265,7 @@ impl Agw {
                         Side::A => (remote, Remote::to(None)),
                         Side::B => (Remote::to(None), remote),
                     };
-                    match Relay::open(&self.access, a, &self.core, b) {
+                    match Relay::open(&self.access[session.access], a, &self.core[session.core], b) {
                         Ok(relay) => slot.insert(relay),
                         Err(e) => {
                             // The stream goes unrelayed, end to end.
@@ -278,26 +311,154 @@ mod tests {
 
     #[test]
     fn the_addresses_sdp_gives() {
-        let gm: IpAddr = "10.210.6.30".parse().unwrap();
-        // Bound to every address: UEs and the network are given the Gm one.
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let addr = |bind: &str, address: Option<&str>| MediaAddress {
+            bind: ip(bind),
+            address: address.map(ip),
+        };
+        let gm = ip("10.210.6.30");
+        // Bound to every address: UEs and the network are given the Gm one;
+        // of another version, the bound one, as no other is known.
         let config = MediaConfig {
-            access: "0.0.0.0".parse().unwrap(),
+            access: vec![addr("0.0.0.0", None), addr("::", None)],
             ..Default::default()
         };
         let agw = Agw::new(&config, gm);
-        assert_eq!((agw.access.ip(), agw.core.ip()), (gm, gm));
-        // Two networks, each side its own address.
+        assert_eq!((agw.access[0].ip(), agw.core[0].ip()), (gm, gm));
+        assert_eq!(agw.access[1].ip(), ip("::"));
+        // Two networks, each side its own addresses.
         let config = MediaConfig {
-            access: "0.0.0.0".parse().unwrap(),
-            access_address: Some(gm),
-            core: Some("0.0.0.0".parse().unwrap()),
-            core_address: Some("10.201.0.1".parse().unwrap()),
+            access: vec![addr("0.0.0.0", Some("10.210.6.30")), addr("::", Some("fd00:6::30"))],
+            core: vec![addr("0.0.0.0", Some("10.201.0.1"))],
             ..Default::default()
         };
         let agw = Agw::new(&config, gm);
-        assert_eq!(agw.core.ip(), "10.201.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(agw.access[1].ip(), ip("fd00:6::30"));
+        assert_eq!(agw.core.len(), 1);
+        assert_eq!(agw.core[0].ip(), ip("10.201.0.1"));
         // Bound to a specific address, it gives that one.
         let agw = Agw::new(&MediaConfig::default(), gm);
-        assert_eq!(agw.access.ip(), IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(agw.access[0].ip(), IpAddr::from([127, 0, 0, 1]));
+    }
+
+    fn message(text: String) -> corus_sip::Message {
+        corus_sip::Message::parse_datagram(text.replace('\n', "\r\n").as_bytes()).unwrap()
+    }
+
+    fn invite(sdp_addr: &str, port: u16) -> Request {
+        let (kind, addr) = if sdp_addr.contains(':') {
+            ("IP6", sdp_addr)
+        } else {
+            ("IP4", sdp_addr)
+        };
+        let body = format!(
+            "v=0\no=- 1 1 IN {kind} {addr}\ns=-\nc=IN {kind} {addr}\nt=0 0\nm=audio {port} RTP/AVP 0\na=rtcp-mux\n"
+        )
+        .replace('\n', "\r\n");
+        let text = "INVITE sip:bob@ims.example.org SIP/2.0\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK1\n\
+             From: <sip:alice@ims.example.org>;tag=1\nTo: <sip:bob@ims.example.org>\nCall-ID: v6\n\
+             CSeq: 1 INVITE\nContent-Length: 0\n\n"
+            .to_string();
+        let corus_sip::Message::Request(mut r) = message(text) else {
+            panic!()
+        };
+        r.set_body(Some("application/sdp"), body.into_bytes());
+        r
+    }
+
+    fn ok_to(invite: &Request, body: &Request) -> corus_sip::Response {
+        let mut ok = invite.response(200, "OK");
+        ok.headers.set("To", "<sip:bob@ims.example.org>;tag=2");
+        ok.set_body(Some("application/sdp"), body.body.clone());
+        ok
+    }
+
+    fn named(body: &[u8]) -> SocketAddr {
+        let sd = sdp(
+            &{
+                let mut h = Headers::default();
+                h.push("Content-Type", "application/sdp");
+                h
+            },
+            body,
+        )
+        .unwrap();
+        negotiate::remote(&sd, 0).unwrap().0
+    }
+
+    /// An IPv6 UE calls into an IPv4 network: the network is offered the
+    /// relay's IPv4 address, the UE answered with its IPv6 one, and RTP
+    /// crosses.
+    #[tokio::test]
+    async fn ipv6_ue_to_ipv4_network() {
+        let Ok(ue_media) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+            return; // no IPv6 loopback here
+        };
+        let net_media = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let config = MediaConfig {
+            anchor: Anchor::Needed,
+            access: vec![MediaAddress::new(ip("127.0.0.1")), MediaAddress::new(ip("::1"))],
+            core: vec![MediaAddress::new(ip("127.0.0.1"))],
+            port_min: 46000,
+            port_max: 46999,
+        };
+        let agw = Agw::new(&config, ip("127.0.0.1"));
+
+        // An IPv4 UE behind no NAT does not need it.
+        let v4 = ue("sip:carol@127.0.0.1:5070", "127.0.0.1:5070");
+        let key4: Key = ("v4".into(), v4.flow);
+        let mut req = invite("127.0.0.1", 4000);
+        agw.request(&key4, &v4, &mut req, true);
+        assert_eq!(agw.count(), 0);
+
+        let alice = ue("sip:alice@[::1]:5060", "[::1]:5060");
+        let key: Key = ("v6".into(), alice.flow);
+        let mut req = invite("::1", ue_media.local_addr().unwrap().port());
+        let original = req.clone();
+        agw.request(&key, &alice, &mut req, true);
+        assert_eq!(agw.count(), 1, "IPv6 to an IPv4 network needs the relay");
+        let offered = named(&req.body);
+        assert!(offered.is_ipv4(), "{offered}");
+
+        let answer = invite("127.0.0.1", net_media.local_addr().unwrap().port());
+        let mut ok = ok_to(&original, &answer);
+        agw.response(&key, &mut ok, false);
+        let answered = named(&ok.body);
+        assert!(answered.is_ipv6(), "{answered}");
+        assert!(String::from_utf8_lossy(&ok.body).contains("c=IN IP6 ::1"));
+
+        let mut b = [0u8; 256];
+        let rtp = [0x80u8, 0, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4, 0xff];
+        ue_media.send_to(&rtp, answered).await.unwrap();
+        let (n, from) = net_media.recv_from(&mut b).await.unwrap();
+        assert_eq!((&b[..n], from), (&rtp[..], offered));
+        net_media.send_to(&rtp, offered).await.unwrap();
+        let (n, from) = ue_media.recv_from(&mut b).await.unwrap();
+        assert_eq!((&b[..n], from), (&rtp[..], answered));
+    }
+
+    #[test]
+    fn addresses_checked() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(MediaConfig::default().check().is_ok());
+        let two_v4 = MediaConfig {
+            access: vec![MediaAddress::new(ip("10.0.0.1")), MediaAddress::new(ip("10.0.0.2"))],
+            ..Default::default()
+        };
+        assert!(two_v4.check().unwrap_err().contains("more than one IPv4"));
+        let mixed = MediaConfig {
+            core: vec![MediaAddress {
+                bind: ip("::"),
+                address: Some(ip("10.0.0.1")),
+            }],
+            ..Default::default()
+        };
+        assert!(mixed.check().unwrap_err().contains("another IP version"));
+        let none = MediaConfig {
+            access: Vec::new(),
+            ..Default::default()
+        };
+        assert!(none.check().is_err());
     }
 }

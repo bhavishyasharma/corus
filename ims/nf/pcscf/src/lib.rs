@@ -728,7 +728,13 @@ impl Pcscf {
             }
             None => None,
         };
-        let agw = config.media.as_ref().map(|m| Arc::new(agw::Agw::new(m, address)));
+        let agw = match &config.media {
+            Some(media) => {
+                media.check().map_err(anyhow::Error::msg)?;
+                Some(Arc::new(agw::Agw::new(media, address)))
+            }
+            None => None,
+        };
         let pcscf = Arc::new(Pcscf {
             n5,
             agw,

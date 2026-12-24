@@ -48,6 +48,11 @@ impl Function for Pcscf {
         let name = vs
             .name
             .ok_or_else(|| MnsError::validation("vsData corus-pcscf: name (the P-CSCF's SIP URI) is needed"))?;
+        if let Some(media) = &vs.media {
+            media
+                .check()
+                .map_err(|e| MnsError::validation(format!("vsData corus-pcscf {e}")))?;
+        }
         let managed = vs.sip.bind;
         let mut sip = vs.sip;
         sip.bind = ctx.listen("sip", "vsData corus-pcscf sip.bind", managed)?;

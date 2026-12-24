@@ -78,29 +78,45 @@ impl Default for N5Config {
 pub enum Anchor {
     /// None.
     Never,
-    /// Those of UEs behind a NAT: whose registered contact is not the
-    /// address their requests come from.
+    /// Those that need it: of UEs behind a NAT (whose registered contact
+    /// is not the address their requests come from), or whose IP
+    /// version is not the network's side's.
     #[default]
-    Nat,
+    Needed,
     /// All.
     Always,
+}
+
+/// One of the relay's addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct MediaAddress {
+    /// The address bound.
+    pub bind: IpAddr,
+    /// The address SDP gives, if not `bind`: when it binds every
+    /// address, its address on the network the media comes over.
+    pub address: Option<IpAddr>,
+}
+
+impl MediaAddress {
+    pub fn new(bind: IpAddr) -> MediaAddress {
+        MediaAddress { bind, address: None }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct MediaConfig {
     pub anchor: Anchor,
-    /// The relay's address towards UEs.
-    pub access: IpAddr,
-    /// The address UEs are given, if not `access`: when it binds every
-    /// address, its address on the network UEs' media comes over. If
-    /// unset and `access` is unspecified, the address UEs reach this
-    /// P-CSCF at.
-    pub access_address: Option<IpAddr>,
-    /// The relay's address towards the network, if not `access`.
-    pub core: Option<IpAddr>,
-    /// The address the network is given, if not `core`.
-    pub core_address: Option<IpAddr>,
+    /// The relay's addresses towards UEs, at most one for each IP
+    /// version: a UE's side takes the one of the UE's version. An access
+    /// address that binds every address of the version the UEs reach
+    /// this P-CSCF at, and names none, gives that one.
+    pub access: Vec<MediaAddress>,
+    /// Towards the network, at most one for each IP version; if none,
+    /// the access ones. The network's side takes the version of the
+    /// network's SDP when that comes first, else the first address.
+    pub core: Vec<MediaAddress>,
     /// The first RTP port; each stream takes an even one and the next
     /// (RTCP), on each side.
     pub port_min: u16,
@@ -112,13 +128,42 @@ impl Default for MediaConfig {
     fn default() -> Self {
         MediaConfig {
             anchor: Anchor::default(),
-            access: IpAddr::from([127, 0, 0, 1]),
-            access_address: None,
-            core: None,
-            core_address: None,
+            access: vec![MediaAddress::new(IpAddr::from([127, 0, 0, 1]))],
+            core: Vec::new(),
             port_min: 40000,
             port_max: 49999,
         }
+    }
+}
+
+impl MediaConfig {
+    /// Whether the addresses make sense: some access address, and at most
+    /// one of each IP version on each side.
+    pub fn check(&self) -> Result<(), String> {
+        if self.access.is_empty() {
+            return Err("media.access: an address is needed".into());
+        }
+        for (name, side) in [("access", &self.access), ("core", &self.core)] {
+            for v6 in [false, true] {
+                if side.iter().filter(|a| a.bind.is_ipv6() == v6).count() > 1 {
+                    let version = if v6 { "IPv6" } else { "IPv4" };
+                    return Err(format!("media.{name}: more than one {version} address"));
+                }
+            }
+            if let Some(a) = side
+                .iter()
+                .find(|a| a.address.is_some_and(|ip| ip.is_ipv6() != a.bind.is_ipv6()))
+            {
+                return Err(format!(
+                    "media.{name}: {} gives an address of another IP version",
+                    a.bind
+                ));
+            }
+        }
+        if self.port_min > self.port_max {
+            return Err("media: port-min is above port-max".into());
+        }
+        Ok(())
     }
 }
 

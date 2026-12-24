@@ -445,9 +445,8 @@ step 8 is later work.
      - The SDP a side is given names the relay: `c=` and port, without
        ICE's attributes or `a=rtcp`.
    - G2, the P-CSCF as IMS-AGW (2026-12-24), configured as `media`.
-     - Which sessions: `anchor` none, those of UEs behind a NAT (the
-       contact they registered is not the address their requests come
-       from), or all; decided at the initial INVITE.
+     - Which sessions: `anchor` none, those that need it (G3), or all;
+       decided at the initial INVITE.
      - Each RTP stream over UDP gets a relay, side A towards the UE and
        side B towards the network. Every SDP the P-CSCF passes on the
        session, in requests, responses and ACKs, is rewritten: what the
@@ -462,7 +461,15 @@ step 8 is later work.
      - Not yet: one relay per stream for a session forked to several
        early dialogs, and relays kept for a session that never sees its
        BYE until the UE's registration ends.
-   - G3, IPv4–IPv6 interworking through the P-CSCF.
+   - G3, IPv4–IPv6 interworking through the P-CSCF (2026-12-24).
+     - The relay has an address of each IP version it serves on each
+       side, `media.access` towards UEs and `media.core` towards the
+       network (the access ones if none). The UE's side takes the UE's
+       version; the network's side the version of the network's offer
+       when it offers first, else the first network address's.
+     - A session needs the relay if its UE is behind a NAT (the contact
+       it registered is not the address its requests come from), or if
+       the UE's IP version is not the network's.
    - G4, the eBPF fast path for latched streams.
    - G5, SRTP with SDES keys between the UE and the IMS-AGW.
    - G6, the P-CSCF's media interface in its VNF package, and a call

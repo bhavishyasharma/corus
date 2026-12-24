@@ -190,7 +190,7 @@ async fn a_refused_call_and_the_nat_policy() {
     eventually("the relays released", || agw.count() == 0).await;
 
     // Behind no NAT, `nat` anchors nothing: the SDP goes through as sent.
-    let (net, alice, mut bob) = two_ues(Anchor::Nat).await;
+    let (net, alice, mut bob) = two_ues(Anchor::Needed).await;
     let _call = alice
         .endpoint
         .send_request(invite(&alice, &bob.subscriber.tel(), net.pcscf), Peer::udp(net.pcscf));
