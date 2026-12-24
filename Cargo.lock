@@ -1161,6 +1161,7 @@ dependencies = [
  "corus-cscf",
  "corus-icscf",
  "corus-ims-test",
+ "corus-media",
  "corus-mns",
  "corus-pcf",
  "corus-sbi",
