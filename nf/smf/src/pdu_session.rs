@@ -4054,14 +4054,12 @@ impl Smf {
             parts.push(Part::new("n2", NGAP, n2));
         }
         let path = format!("/namf-comm/v1/ue-contexts/{}/n1-n2-messages", context.supi);
+        let binding = corus_sbi::binding::bound(&context.amf_instance_id, context.amf_set.as_deref());
+        let client = self.client.routed(binding.as_ref());
         let send = |amf: String| {
             let url = format!("{amf}{path}");
-            let (body, parts) = (&body, &parts);
-            async move {
-                self.client
-                    .send_multipart::<_, Value>(Method::POST, &url, body, parts)
-                    .await
-            }
+            let (client, body, parts) = (&client, &body, &parts);
+            async move { client.send_multipart::<_, Value>(Method::POST, &url, body, parts).await }
         };
         let response = match (&self.config.amf_api_root, &self.nrf) {
             (Some(root), _) => send(root.trim_end_matches('/').to_string()).await,

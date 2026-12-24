@@ -74,6 +74,12 @@ pub struct Binding {
     pub params: Vec<(String, String)>,
 }
 
+/// The binding of a resource to the NF instance `nf_instance_id` in the NF
+/// set `nf_set`, as a consumer keeps it; `None` without a set.
+pub fn bound(nf_instance_id: &str, nf_set: Option<&str>) -> Option<Binding> {
+    Some(Binding::instance_in_set(nf_instance_id.parse().ok()?, nf_set?))
+}
+
 impl Binding {
     /// A binding to an NF instance that is in an NF set: the instance
     /// preferred, any of the set able to serve.

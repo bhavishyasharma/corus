@@ -577,10 +577,15 @@ async fn expire(udsf: &Udsf) {
         };
         let (content_type, body) = multipart::encode_mixed(&record_parts(&record));
         let location = format!("{}/{}/{}/records/{}", udsf.api_root, key.realm, key.storage, key.id);
+        let binding = record
+            .binding
+            .as_deref()
+            .and_then(|b| corus_sbi::binding::Binding::parse(b).ok());
+        let client = udsf.client.routed(binding.as_ref());
         let send = |uri: String| {
-            let (content_type, body, location) = (&content_type, body.clone(), location.clone());
+            let (client, content_type, body, location) = (&client, &content_type, body.clone(), location.clone());
             async move {
-                udsf.client
+                client
                     .send_raw(
                         Method::POST,
                         &uri,
@@ -592,10 +597,6 @@ async fn expire(udsf: &Udsf) {
         };
         // To another NF of the set the Record is bound to, should the
         // callback's be gone (ADR 0024).
-        let binding = record
-            .binding
-            .as_deref()
-            .and_then(|b| corus_sbi::binding::Binding::parse(b).ok());
         let bound = binding
             .as_ref()
             .and_then(|b| Some((b.nf_instance()?.to_string(), b.nf_set()?)));

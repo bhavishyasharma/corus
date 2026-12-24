@@ -29,14 +29,12 @@ impl Smsf {
             "n1MessageContainer": { "n1MessageClass": "SMS", "n1MessageContent": { "contentId": "sms" } },
         });
         let parts = [Part::new("sms", SMS, octets)];
+        let binding = corus_sbi::binding::bound(&amf_id, amf_set.as_deref());
+        let client = self.client.routed(binding.as_ref());
         let send = |root: String| {
             let url = format!("{root}{path}");
-            let (data, parts) = (&data, &parts);
-            async move {
-                self.client
-                    .send_multipart::<_, Value>(Method::POST, &url, data, parts)
-                    .await
-            }
+            let (client, data, parts) = (&client, &data, &parts);
+            async move { client.send_multipart::<_, Value>(Method::POST, &url, data, parts).await }
         };
         let sent = match (&self.config.amf_api_root, &self.nrf) {
             (Some(root), _) => send(root.trim_end_matches('/').to_string())

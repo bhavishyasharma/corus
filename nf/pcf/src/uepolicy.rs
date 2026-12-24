@@ -286,6 +286,11 @@ async fn deliver(pcf: Arc<Pcf>, id: String) {
         return;
     };
     let base = format!("/namf-comm/v1/ue-contexts/{}/n1-n2-messages", a.supi);
+    let binding = a
+        .amf
+        .as_ref()
+        .and_then(|(id, set)| corus_sbi::binding::bound(id, set.as_deref()));
+    let client = pcf.client.routed(binding.as_ref());
     if a.amf_subscription.is_none() {
         let body = json!({
             "n1MessageClass": "UPDP",
@@ -294,8 +299,8 @@ async fn deliver(pcf: Arc<Pcf>, id: String) {
         });
         let subscribe = |amf: String| {
             let url = format!("{amf}{base}/subscriptions");
-            let (pcf, body) = (&pcf, &body);
-            async move { pcf.client.post::<_, Value>(&url, body).await }
+            let (client, body) = (&client, &body);
+            async move { client.post::<_, Value>(&url, body).await }
         };
         match to_amf(&pcf, &a, subscribe).await {
             Ok((answered, r)) => {
@@ -348,12 +353,8 @@ async fn deliver(pcf: Arc<Pcf>, id: String) {
     let parts = [Part::new("n1", NAS, octets)];
     let transfer = |amf: String| {
         let url = format!("{amf}{base}");
-        let (pcf, data, parts) = (&pcf, &data, &parts);
-        async move {
-            pcf.client
-                .send_multipart::<_, Value>(Method::POST, &url, data, parts)
-                .await
-        }
+        let (client, data, parts) = (&client, &data, &parts);
+        async move { client.send_multipart::<_, Value>(Method::POST, &url, data, parts).await }
     };
     match to_amf(&pcf, &a, transfer).await {
         Ok((answered, _)) => {

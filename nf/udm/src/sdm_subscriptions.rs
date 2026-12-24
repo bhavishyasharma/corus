@@ -205,15 +205,19 @@ async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> S
     let supi = supi.to_string();
     let subscriber = sdm["nfInstanceId"].as_str().map(str::to_string);
     tokio::spawn(async move {
-        let send = |uri: String| {
-            let (udm, notification) = (&udm, &notification);
-            async move { udm.client.post::<_, Value>(&uri, notification).await }
-        };
         // To another AMF of the subscriber's set, should it be gone (ADR
         // 0024): its set from the GUAMI it registered with.
         let bound = match (&udm.nrf, subscriber) {
             (Some(_), Some(nf)) => amf_set(&udm, &supi, &nf).await.map(|set| (nf, set)),
             _ => None,
+        };
+        let binding = bound
+            .as_ref()
+            .and_then(|(nf, set)| corus_sbi::binding::bound(nf, Some(set)));
+        let client = udm.client.routed(binding.as_ref());
+        let send = |uri: String| {
+            let (client, notification) = (&client, &notification);
+            async move { client.post::<_, Value>(&uri, notification).await }
         };
         let sent = match (&udm.nrf, &bound) {
             (Some(nrf), Some((nf, set))) => nrf.send_callback(&callback, Some((nf, set)), "UDM", send).await,

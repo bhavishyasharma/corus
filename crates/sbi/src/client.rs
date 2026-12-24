@@ -151,6 +151,20 @@ impl SbiClient {
 
     /// This client, with `name: value` on every request (sharing its
     /// connections): such as a `3gpp-Sbi-Binding` ([`crate::binding`]).
+    /// This client, telling the SCP its requests go through where a
+    /// resource is bound (`3gpp-Sbi-Routing-Binding`, TS 29.500 §6.12.3),
+    /// so that it can reselect should the target be gone; as it is without
+    /// an SCP or a binding.
+    pub fn routed(&self, binding: Option<&crate::binding::Binding>) -> Self {
+        match binding.filter(|_| self.scp.is_some()) {
+            Some(b) => self.with_header(
+                header::HeaderName::from_static(crate::binding::ROUTING_BINDING),
+                b.to_routing(),
+            ),
+            None => self.clone(),
+        }
+    }
+
     pub fn with_header(&self, name: header::HeaderName, value: String) -> Self {
         let mut client = self.clone();
         client.extra.push((name, value));

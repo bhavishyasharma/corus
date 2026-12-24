@@ -18,6 +18,7 @@ struct Core {
     eir: String,
     eir_id: uuid::Uuid,
     bsf: String,
+    nrf: String,
     _stops: Vec<oneshot::Sender<()>>,
 }
 
@@ -93,6 +94,7 @@ async fn start() -> Core {
         eir,
         eir_id,
         bsf,
+        nrf: nrf_root,
         _stops: stops,
     }
 }
@@ -284,4 +286,100 @@ async fn complete_profiles_kept_current() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(gone, "the SCP still routes to the deregistered UDM");
+}
+
+/// An AMF's profile in an AMF Set, its service at `port`.
+fn amf_profile(id: &str, port: u16) -> corus_sbi_models::NnrfNfManagementNfProfile {
+    serde_json::from_value(json!({
+        "nfInstanceId": id,
+        "nfType": "AMF",
+        "nfStatus": "REGISTERED",
+        "ipv4Addresses": ["127.0.0.1"],
+        "nfSetIdList": ["set001-region01.amfset.5gc.mnc001.mcc001"],
+        "nfServices": [{
+            "serviceInstanceId": "comm",
+            "serviceName": "namf-comm",
+            "versions": [{ "apiVersionInUri": "v1", "apiFullVersion": "1.0.0" }],
+            "scheme": "http",
+            "nfServiceStatus": "REGISTERED",
+            "ipEndPoints": [{ "ipv4Address": "127.0.0.1", "port": port }],
+        }],
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_bound_target_gone_another_of_its_set_answers() {
+    use axum::routing::post;
+    let core = start().await;
+    let (dead_id, alive_id) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+    // The AMF that answers, and one whose port nothing listens on.
+    let (l, _) = listener().await;
+    let alive_port = l.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+    let record = |seen: Arc<std::sync::Mutex<Vec<(String, bool)>>>| {
+        move |uri: http::Uri, headers: http::HeaderMap| async move {
+            let routing = headers.contains_key(corus_sbi::binding::ROUTING_BINDING);
+            seen.lock().unwrap().push((uri.path().to_string(), routing));
+            axum::Json(json!({ "ok": true }))
+        }
+    };
+    let router = axum::Router::new()
+        .route(
+            "/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages",
+            post(record(seen.clone())),
+        )
+        .route("/callbacks/ue/{supi}", post(record(seen.clone())));
+    let mut stops = Vec::new();
+    tokio::spawn(corus_sbi::server::serve(l, router, stopper(&mut stops)));
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let nrf = NrfClient::new(SbiClient::new().unwrap(), &core.nrf);
+    nrf.register(&amf_profile(&dead_id, dead_port)).await.unwrap();
+    nrf.register(&amf_profile(&alive_id, alive_port)).await.unwrap();
+
+    let binding = corus_sbi::binding::bound(&dead_id, Some("set001-region01.amfset.5gc.mnc001.mcc001")).unwrap();
+    let via_scp = SbiClient::new()
+        .unwrap()
+        .with_scp(Some(&core.scp))
+        .routed(Some(&binding));
+    let dead = format!("http://127.0.0.1:{dead_port}");
+
+    // A service request: to the set's other AMF, which the SCP names.
+    let r = via_scp
+        .post::<_, Value>(
+            &format!("{dead}/namf-comm/v1/ue-contexts/imsi-1/n1-n2-messages"),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.body.unwrap()["ok"], true);
+    assert_eq!(r.headers["3gpp-sbi-producer-id"].to_str().unwrap(), alive_id);
+    // A callback: the same path at the other AMF.
+    let r = via_scp
+        .post::<_, Value>(&format!("{dead}/callbacks/ue/imsi-1"), &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(r.headers["3gpp-sbi-producer-id"].to_str().unwrap(), alive_id);
+    // The routing binding is the SCP's: not passed on.
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            ("/namf-comm/v1/ue-contexts/imsi-1/n1-n2-messages".to_string(), false),
+            ("/callbacks/ue/imsi-1".to_string(), false),
+        ]
+    );
+
+    // Without a routing binding, the target is simply not reachable.
+    let plain = SbiClient::new().unwrap().with_scp(Some(&core.scp));
+    assert_eq!(
+        cause(
+            plain
+                .post::<_, Value>(&format!("{dead}/callbacks/ue/imsi-1"), &json!({}))
+                .await
+        ),
+        (StatusCode::GATEWAY_TIMEOUT, "TARGET_NF_NOT_REACHABLE".into())
+    );
 }

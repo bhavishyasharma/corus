@@ -55,6 +55,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use corus_sbi::binding::{Binding, ROUTING_BINDING};
 use corus_sbi::client::{SbiClient, TARGET_API_ROOT};
 use corus_sbi::nrf::{Endpoint, NrfClient, Registration, advertised, nf_profile, service_api_root};
 use corus_sbi::{Cause, SbiError};
@@ -276,7 +277,7 @@ pub fn candidates_of(profiles: &[Value], services: &[&str]) -> Vec<Candidate> {
             continue;
         };
         let (api_root, service) = if services.is_empty() {
-            (corus_sbi::nrf::nf_api_root(profile), None)
+            (corus_sbi::nrf::profile_api_root(profile), None)
         } else {
             services
                 .iter()
@@ -511,6 +512,11 @@ async fn forward(
         .and_then(|v| v.to_str().ok())
         .map(|t| t.trim_end_matches('/').to_string());
     let discovery = discovery_query(&headers);
+    // Where to go should the target be gone (TS 29.500 §6.12.3).
+    let routing = headers
+        .get(ROUTING_BINDING)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Binding::parse(v).ok());
     let service = path
         .trim_start_matches('/')
         .split(['/', '?'])
@@ -538,7 +544,12 @@ async fn forward(
     let mut out: Vec<(HeaderName, String)> = Vec::new();
     for (name, value) in &headers {
         let n = name.as_str();
-        if HOP_BY_HOP.contains(&n) || n == TARGET_API_ROOT || n.starts_with(DISCOVERY_PREFIX) || n == "content-type" {
+        if HOP_BY_HOP.contains(&n)
+            || n == TARGET_API_ROOT
+            || n.starts_with(DISCOVERY_PREFIX)
+            || n == "content-type"
+            || n == ROUTING_BINDING
+        {
             continue;
         }
         let Ok(v) = value.to_str() else { continue };
@@ -580,6 +591,20 @@ async fn forward(
         )
         .await
         else {
+            // Another NF of the set the resource is bound to (ADR 0024).
+            if let Some(routing) = &routing {
+                let request = Outgoing {
+                    method: &method,
+                    path: &path,
+                    headers: &out,
+                    body: &body,
+                    content_type: content_type.as_deref(),
+                };
+                if let Some(response) = reselect(&scp, &client, routing, &target, service.as_deref(), &request).await {
+                    scp.events.reselected(producer);
+                    return Ok(response);
+                }
+            }
             return Err(unreachable(format!("{target} is not reachable")));
         };
         scp.forwarded.fetch_add(1, Ordering::Relaxed);
@@ -655,6 +680,87 @@ async fn forward(
         "none of the {} producers is reachable",
         candidates.len()
     )))
+}
+
+/// A request to forward.
+struct Outgoing<'a> {
+    method: &'a Method,
+    path: &'a str,
+    headers: &'a [(HeaderName, String)],
+    body: &'a Bytes,
+    content_type: Option<&'a str>,
+}
+
+/// The target of a request with a routing binding cannot be reached: the
+/// request goes to another NF of the set it names (TS 29.500 §6.12.3; TS
+/// 23.501 §6.3.1.0), discovered on the consumer's behalf, with the same
+/// path. The answer, with the NF that gave it in `3gpp-Sbi-Producer-Id`;
+/// `None` if there is no set or no other NF of it answers.
+async fn reselect(
+    scp: &Arc<Scp>,
+    client: &corus_sbi::server::ClientIdentity,
+    routing: &Binding,
+    target: &str,
+    service: Option<&str>,
+    request: &Outgoing<'_>,
+) -> Option<Response> {
+    let set = routing.nf_set()?;
+    let nf_type = corus_sbi::sets::nf_type_of(set)?;
+    let requester = match client {
+        corus_sbi::server::ClientIdentity::Certificate(identity) if !identity.is_scp() => {
+            identity.nf_types.first().cloned()
+        }
+        _ => None,
+    }
+    .unwrap_or_else(|| "SCP".into());
+    let mut query = vec![
+        ("requester-nf-type".to_string(), requester),
+        ("target-nf-set-id".to_string(), set.to_string()),
+        ("target-nf-type".to_string(), nf_type.clone()),
+    ];
+    // A service of the set's NFs, or else a callback: its path at the NF.
+    let service = service.filter(|s| corus_sbi::oauth::producer_nf_type(s) == Some(nf_type.as_str()));
+    if let Some(service) = service {
+        query.push(("service-names".to_string(), service.to_string()));
+    }
+    let candidates = match scp.discover(&query).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(set, error = %e, "discovering the NF set failed");
+            return None;
+        }
+    };
+    let gone = routing.nf_instance().map(|id| id.to_string());
+    for c in &candidates {
+        if gone.as_deref() == Some(c.nf_instance_id.as_str())
+            || c.api_root.trim_end_matches('/').eq_ignore_ascii_case(target)
+        {
+            continue;
+        }
+        let producer = events::Target {
+            nf_instance_id: Some(c.nf_instance_id.clone()),
+            service_instance_id: c.service_instance_id.clone(),
+            service_name: service.map(str::to_string),
+            nf_type: Some(nf_type.clone()),
+        };
+        if let Some((status, headers, body)) = send(
+            scp,
+            &producer,
+            &c.api_root,
+            request.method,
+            request.path,
+            request.headers,
+            request.body,
+            request.content_type,
+        )
+        .await
+        {
+            tracing::info!(%target, producer = %c.nf_instance_id, set, "reselected within the NF set");
+            scp.forwarded.fetch_add(1, Ordering::Relaxed);
+            return Some(answer(status, headers, body, Some(&c.nf_instance_id)));
+        }
+    }
+    None
 }
 
 /// Bind the configured address and serve until `shutdown` completes.
