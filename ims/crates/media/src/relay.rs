@@ -19,12 +19,16 @@
 //!   on whichever port that side expects.
 //! - Counters for each side, and when it last sent media, so that an
 //!   idle session can be noticed.
+//! - SRTP on a side, if its SDP keyed it ([`Srtp`]): what it sends is
+//!   authenticated (before it may latch) and decrypted, what it receives
+//!   encrypted with this relay's key, RTCP too. The other side may be
+//!   plain RTP or keyed itself.
 //! - A fast path ([`FastPath`]), if given: once a direction is settled
 //!   (where its media comes from is known or latched, where it goes is
 //!   known, its gate is open, and both sides are of one IP version), its
 //!   RTP is forwarded in the kernel, by a rule this relay keeps in step
-//!   with each change. RTCP, media from elsewhere (which latches again)
-//!   and streams between IP versions stay here.
+//!   with each change. RTCP, media from elsewhere (which latches again),
+//!   streams between IP versions and SRTP stay here.
 
 use std::fmt;
 use std::io;
@@ -38,6 +42,7 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
 use crate::rtp::is_rtcp;
+use crate::srtp::{Context, MasterKey};
 
 /// The largest datagram relayed.
 const MTU: usize = 2048;
@@ -175,15 +180,33 @@ pub struct Remote {
     /// The gate towards this side: whether RTP from the other side is
     /// sent to it.
     pub open: bool,
+    /// SRTP with this side.
+    pub srtp: Option<Srtp>,
+}
+
+/// SRTP keys with a side (SDES, [`crate::sdes`]): its own, which what it
+/// sends is protected with, and this relay's, which what it receives is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Srtp {
+    pub theirs: MasterKey,
+    pub ours: MasterKey,
 }
 
 impl Remote {
-    /// Media to `addr`, gate open, not latching.
+    /// Media to `addr`, gate open, not latching, plain RTP.
     pub fn to(addr: Option<(SocketAddr, SocketAddr)>) -> Remote {
         Remote {
             addr,
             latch: Latch::Off,
             open: true,
+            srtp: None,
+        }
+    }
+
+    pub fn secured(self, srtp: Srtp) -> Remote {
+        Remote {
+            srtp: Some(srtp),
+            ..self
         }
     }
 
@@ -256,6 +279,9 @@ struct State {
     stats: Stats,
     /// The fast path rule for RTP from this side, as set.
     installed: Option<Forward>,
+    /// SRTP: what this side sends, and what it is sent.
+    rx: Option<Context>,
+    tx: Option<Context>,
 }
 
 impl State {
@@ -266,7 +292,21 @@ impl State {
             latched_rtcp: None,
             stats: Stats::default(),
             installed: None,
+            rx: remote.srtp.map(|k| Context::new(&k.theirs)),
+            tx: remote.srtp.map(|k| Context::new(&k.ours)),
         }
+    }
+
+    /// A new remote: its SRTP contexts start again for a key that changed.
+    fn set_remote(&mut self, remote: Remote) {
+        let (old, new) = (self.remote.srtp, remote.srtp);
+        if old.map(|k| k.theirs) != new.map(|k| k.theirs) {
+            self.rx = new.map(|k| Context::new(&k.theirs));
+        }
+        if old.map(|k| k.ours) != new.map(|k| k.ours) {
+            self.tx = new.map(|k| Context::new(&k.ours));
+        }
+        self.remote = remote;
     }
 
     /// The sources RTP from this side is forwarded from in the fast path:
@@ -353,7 +393,10 @@ impl Shared {
                 self.interfaces[theirs],
             ) {
                 (Some(from), Some(to), Some(interface))
-                    if self.local[ours].is_ipv4() == to.is_ipv4() && self.local[theirs].is_ipv4() == to.is_ipv4() =>
+                    if sides[ours].remote.srtp.is_none()
+                        && sides[theirs].remote.srtp.is_none()
+                        && self.local[ours].is_ipv4() == to.is_ipv4()
+                        && self.local[theirs].is_ipv4() == to.is_ipv4() =>
                 {
                     Some(Forward {
                         from,
@@ -455,7 +498,7 @@ impl Relay {
             state.latched = None;
             state.latched_rtcp = None;
         }
-        state.remote = remote;
+        state.set_remote(remote);
         self.shared.sync(&mut sides);
     }
 
@@ -496,6 +539,21 @@ async fn run(shared: Arc<Shared>, sockets: [UdpSocket; 4]) {
         let out = {
             let mut sides = shared.lock();
             let state = &mut sides[ours];
+            // SRTP is authenticated before its source may latch.
+            let plain = match &mut state.rx {
+                Some(rx) => match if rtcp {
+                    rx.unprotect_rtcp(buf)
+                } else {
+                    rx.unprotect_rtp(buf)
+                } {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        state.stats.dropped += 1;
+                        continue;
+                    }
+                },
+                None => None,
+            };
             if !state.admit(from, rtcp) {
                 state.stats.dropped += 1;
                 continue;
@@ -509,19 +567,27 @@ async fn run(shared: Arc<Shared>, sockets: [UdpSocket; 4]) {
             }
             // A new source latched, or the first media settled a side.
             shared.sync(&mut sides);
-            let other = &sides[theirs];
+            let other = &mut sides[theirs];
             let to = (rtcp || other.remote.open).then(|| other.destination(rtcp)).flatten();
             // RTCP leaves on the RTP port when it goes to the RTP address.
-            let out = to.map(|to| (to, !rtcp || other.destination(false) == Some(to)));
+            let rtp_port = !rtcp || other.destination(false) == to;
+            let plain = plain.as_deref().unwrap_or(buf);
+            let packet = match &mut other.tx {
+                _ if to.is_none() => None,
+                Some(tx) if rtcp => tx.protect_rtcp(plain).ok(),
+                Some(tx) => tx.protect_rtp(plain).ok(),
+                None => Some(plain.to_vec()),
+            };
+            let out = to.zip(packet).map(|(to, packet)| (to, rtp_port, packet));
             if out.is_none() {
                 sides[ours].stats.dropped += 1;
             }
             out
         };
-        let Some((to, rtp_port)) = out else { continue };
+        let Some((to, rtp_port, packet)) = out else { continue };
         let socket = &sockets[2 * theirs + usize::from(!rtp_port)];
         // A lost datagram is media's ordinary loss.
-        let _ = socket.send_to(buf, to).await;
+        let _ = socket.send_to(&packet, to).await;
     }
 }
 
@@ -704,6 +770,53 @@ mod tests {
         let (other, _) = peer().await;
         other.send_to(&rtp(3), relay.local(Side::A)).await.unwrap();
         assert!(recv(&ub).await.is_none());
+    }
+
+    /// SRTP with side A, plain RTP with side B: each hears the other in
+    /// its own terms, and what is not the key's is dropped.
+    #[tokio::test]
+    async fn srtp_on_one_side() {
+        use crate::srtp::{Context, MasterKey, Suite};
+        let (pa, pb) = pools();
+        let (ua, ua_addr) = peer().await;
+        let (ub, ub_addr) = peer().await;
+        let (theirs, ours) = (
+            MasterKey::random(Suite::AesCm128HmacSha1_80),
+            MasterKey::random(Suite::AesCm128HmacSha1_80),
+        );
+        let relay = Relay::open(
+            &pa,
+            Remote::to(Some((ua_addr, ua_addr))).secured(Srtp { theirs, ours }),
+            &pb,
+            Remote::to(Some((ub_addr, ub_addr))),
+        )
+        .unwrap();
+        let (la, lb) = (relay.local(Side::A), relay.local(Side::B));
+        let (mut a_tx, mut a_rx) = (Context::new(&theirs), Context::new(&ours));
+
+        ua.send_to(&a_tx.protect_rtp(&rtp(1)).unwrap(), la).await.unwrap();
+        assert_eq!(recv(&ub).await.unwrap().0, rtp(1), "decrypted for B");
+        ub.send_to(&rtp(2), lb).await.unwrap();
+        let (got, _) = recv(&ua).await.unwrap();
+        assert_ne!(got, rtp(2));
+        assert_eq!(
+            a_rx.unprotect_rtp(&got).unwrap(),
+            rtp(2),
+            "encrypted for A with the relay's key"
+        );
+
+        // RTCP both ways too.
+        ua.send_to(&a_tx.protect_rtcp(&rtcp_bye()).unwrap(), la).await.unwrap();
+        assert_eq!(recv(&ub).await.unwrap().0, rtcp_bye());
+        ub.send_to(&rtcp_bye(), lb).await.unwrap();
+        assert_eq!(a_rx.unprotect_rtcp(&recv(&ua).await.unwrap().0).unwrap(), rtcp_bye());
+
+        // Plain RTP from A, or SRTP under another key, goes nowhere.
+        ua.send_to(&rtp(3), la).await.unwrap();
+        let mut stranger = Context::new(&MasterKey::random(Suite::AesCm128HmacSha1_80));
+        ua.send_to(&stranger.protect_rtp(&rtp(4)).unwrap(), la).await.unwrap();
+        assert!(recv(&ub).await.is_none());
+        assert_eq!(relay.stats(Side::A).dropped, 2);
     }
 
     #[tokio::test]

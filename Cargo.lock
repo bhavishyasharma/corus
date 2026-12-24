@@ -953,8 +953,13 @@ dependencies = [
 name = "corus-media"
 version = "0.0.0"
 dependencies = [
+ "aes",
+ "base64 0.22.1",
  "corus-sip",
+ "ctr",
  "getrandom 0.3.4",
+ "hmac",
+ "sha1",
  "thiserror",
  "tokio",
  "tracing",

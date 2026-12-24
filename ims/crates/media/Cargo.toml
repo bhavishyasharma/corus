@@ -12,7 +12,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aes.workspace = true
+base64.workspace = true
 corus-sip.workspace = true
+ctr.workspace = true
+hmac.workspace = true
+sha1.workspace = true
 getrandom.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

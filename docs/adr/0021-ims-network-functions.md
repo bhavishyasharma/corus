@@ -486,7 +486,23 @@ step 8 is later work.
      - The P-CSCF loads it with `media.fast-path` on the interfaces its
        media addresses name. CI's `upf` job runs RTP through it between
        network namespaces, as root.
-   - G5, SRTP with SDES keys between the UE and the IMS-AGW.
+   - G5, SRTP with SDES keys between the UE and the IMS-AGW
+     (2026-12-24): media security with the access edge (e2ae,
+     TS 33.328).
+     - `corus_media::srtp`: SRTP and SRTCP (RFC 3711) with
+       `AES_CM_128_HMAC_SHA1_80` and `_32`, a key derivation rate of 0,
+       the roll-over counter and a 64-packet replay window, checked
+       against the RFC's test vectors. `corus_media::sdes`: `a=crypto`
+       (RFC 4568), without MKIs or session parameters.
+     - The relay keys a side with its key and the relay's own: what the
+       side sends is authenticated (before it may latch) and decrypted,
+       what it is sent encrypted. Such streams stay off the fast path.
+     - The P-CSCF anchors a session whose UE offers `RTP/SAVP` with SDES
+       keys and `a=3ge2ae:requested`. The network is given plain
+       `RTP/AVP`; the UE, in what comes back, the IMS-AGW's key under the
+       tag it offered and `a=3ge2ae:applied`.
+     - Not yet: e2ae on a session the network offers first (the UE's
+       support for it is not taken from its registration).
    - G6, the P-CSCF's media interface in its VNF package, and a call
      anchored at the P-CSCF in the Kubernetes test.
    - Then E-CSCF and LRF. WebRTC (ICE, DTLS-SRTP) is not in this step.

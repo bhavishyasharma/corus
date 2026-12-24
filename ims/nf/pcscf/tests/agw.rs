@@ -175,6 +175,72 @@ async fn an_offer_in_the_2xx_answered_in_the_ack() {
     eventually("the relays released", || agw.count() == 0).await;
 }
 
+/// Media security with the access edge (TS 33.328): Alice asks for it
+/// with SDES keys; Bob, in the network, gets plain RTP; Alice's answer
+/// carries the IMS-AGW's key, and each hears the other.
+#[tokio::test]
+async fn srtp_between_the_ue_and_the_ims_agw() {
+    use corus_media::sdes::Crypto;
+    use corus_media::srtp::{Context, MasterKey, Suite};
+    let (net, mut alice, mut bob) = two_ues(Anchor::Needed).await;
+    let alice_media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bob_media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (a_port, b_port) = (
+        alice_media.local_addr().unwrap().port(),
+        bob_media.local_addr().unwrap().port(),
+    );
+    let alice_key = MasterKey::random(Suite::AesCm128HmacSha1_80);
+    let crypto = Crypto { tag: 1, key: alice_key }.attribute();
+    let offer = format!(
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+         m=audio {a_port} RTP/SAVP 0\r\na=rtcp-mux\r\na=crypto:{}\r\na=3ge2ae:requested\r\n",
+        crypto.value.unwrap()
+    );
+    let mut invite = invite(&alice, &bob.subscriber.tel(), net.pcscf);
+    invite.set_body(Some("application/sdp"), offer.into_bytes());
+    let mut call = alice.endpoint.send_request(invite, Peer::udp(net.pcscf));
+
+    // Anchored though behind no NAT: the UE asked for media security.
+    let ringing = next_request(&mut bob.inbound).await;
+    let got = ringing.request().clone();
+    let text = String::from_utf8_lossy(&got.body).to_string();
+    assert!(text.contains(" RTP/AVP 0\r\n"), "{text}");
+    assert!(!text.contains("crypto") && !text.contains("3ge2ae"), "{text}");
+    let offered = rtp_addr(&got.body);
+
+    let ok = answer(&got, 200, "callee-1", &bob, Some(g711(b_port)));
+    let mut bob_dialog = Dialog::as_uas(&got, &ok).unwrap();
+    ringing.respond(ok);
+    let ok = final_of(&mut call).await;
+    let text = String::from_utf8_lossy(&ok.body).to_string();
+    assert!(
+        text.contains(" RTP/SAVP 0\r\n") && text.contains("a=3ge2ae:applied"),
+        "{text}"
+    );
+    let sd = corus_sip::sdp::SessionDescription::parse(&text).unwrap();
+    let theirs = corus_media::sdes::offered(&sd.media[0]).expect("the IMS-AGW's key");
+    assert_eq!(theirs.tag, 1);
+    assert_ne!(theirs.key, alice_key);
+    let answered = rtp_addr(&ok.body);
+    let mut alice_dialog = Dialog::as_uac(call.request(), &ok).unwrap();
+    send_ack(&alice, &mut alice_dialog, None).await;
+    ack_of(&mut bob).await;
+
+    let (mut tx, mut rx) = (Context::new(&alice_key), Context::new(&theirs.key));
+    let mut b = [0u8; 2048];
+    alice_media
+        .send_to(&tx.protect_rtp(&packet(1)).unwrap(), answered)
+        .await
+        .unwrap();
+    let (n, _) = timeout(WAIT, bob_media.recv_from(&mut b)).await.unwrap().unwrap();
+    assert_eq!(&b[..n], &packet(1)[..], "Bob hears plain RTP");
+    bob_media.send_to(&packet(2), offered).await.unwrap();
+    let (n, _) = timeout(WAIT, alice_media.recv_from(&mut b)).await.unwrap().unwrap();
+    assert_eq!(rx.unprotect_rtp(&b[..n]).unwrap(), packet(2), "Alice hears SRTP");
+
+    hang_up(&mut alice, &bob, &mut bob_dialog).await;
+}
+
 #[tokio::test]
 async fn a_refused_call_and_the_nat_policy() {
     let (net, alice, mut bob) = two_ues(Anchor::Always).await;

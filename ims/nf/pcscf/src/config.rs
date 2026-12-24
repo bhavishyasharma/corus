@@ -79,8 +79,9 @@ pub enum Anchor {
     /// None.
     Never,
     /// Those that need it: of UEs behind a NAT (whose registered contact
-    /// is not the address their requests come from), or whose IP
-    /// version is not the network's side's.
+    /// is not the address their requests come from), whose IP version is
+    /// not the network's side's, or whose offer asks for media security
+    /// with the access edge.
     #[default]
     Needed,
     /// All.

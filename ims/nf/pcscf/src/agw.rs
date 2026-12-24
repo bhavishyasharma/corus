@@ -5,9 +5,10 @@
 //!
 //! - Which sessions: by `media.anchor`, none, those that need it, or
 //!   all. A session needs it if its UE is behind a NAT (the contact it
-//!   registered is not the address its requests come from), or if the
-//!   UE's IP version is not the network's (IPv4–IPv6 interworking). It
-//!   is decided at the session's initial INVITE.
+//!   registered is not the address its requests come from), if the
+//!   UE's IP version is not the network's (IPv4–IPv6 interworking), or
+//!   if the UE's offer asks for media security (below). It is decided at
+//!   the session's initial INVITE.
 //! - The relay has an address for each IP version it serves on each
 //!   side. The UE's side takes the UE's version; the network's side the
 //!   version of the network's offer when the network offers first, else
@@ -26,6 +27,13 @@
 //! - The relays go with the session: at a BYE, a failed initial INVITE,
 //!   or when the UE's registration ends.
 //!
+//! - Media security with the access edge (e2ae, TS 33.328): a stream the
+//!   UE sends `RTP/SAVP` with SDES keys and `a=3ge2ae:requested` gets
+//!   SRTP between the UE and the relay. The network is given plain
+//!   `RTP/AVP`; the UE, in what comes back, this IMS-AGW's key with the
+//!   tag it offered and `a=3ge2ae:applied`. Such streams stay off the
+//!   fast path.
+//!
 //! N5 sees the UE's side ([`crate::n5`]): its flows run between the UE
 //! and side A, so the media components describe the SDP the UE sent
 //! and the one it received, rewritten.
@@ -39,13 +47,32 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use corus_media::negotiate;
-use corus_media::relay::{FastPath, Latch, PortPool, Relay, Remote, Side, rewrite};
-use corus_sip::sdp::Direction;
+use corus_media::relay::{FastPath, Latch, PortPool, Relay, Remote, Side, Srtp, rewrite};
+use corus_media::sdes::{self, Crypto};
+use corus_media::srtp::MasterKey;
+use corus_sip::sdp::{Attribute, Direction};
 use corus_sip::{Headers, Host, Method, Request, Uri};
 
 use crate::config::{Anchor, MediaAddress, MediaConfig};
 use crate::n5::{Key, sdp};
 use crate::registry::UeRegistration;
+
+/// The SDP attribute of media security with the access edge: `requested`
+/// by the UE, `applied` by the P-CSCF (TS 24.229, TS 33.328).
+const E2AE: &str = "3ge2ae";
+
+/// The UE's key for a stream it asks e2ae for: SRTP with SDES, in a
+/// suite this IMS-AGW has.
+fn e2ae(media: &corus_sip::sdp::Media, session_requested: bool) -> Option<Crypto> {
+    let requested = session_requested
+        || media
+            .attributes
+            .iter()
+            .any(|a| a.name == E2AE && a.value.as_deref() == Some("requested"));
+    (requested && matches!(media.proto.as_str(), "RTP/SAVP" | "RTP/SAVPF"))
+        .then(|| sdes::offered(media))
+        .flatten()
+}
 
 #[derive(Debug)]
 struct Session {
@@ -58,6 +85,9 @@ struct Session {
     core: usize,
     /// One relay per `m=` line, by position.
     relays: Vec<Option<Relay>>,
+    /// The SRTP key this IMS-AGW gives the UE for each `m=` line with
+    /// media security (e2ae), and the `a=crypto` tag it answers.
+    keys: Vec<Option<(u32, MasterKey)>>,
     /// Whether the initial INVITE succeeded: a failure after does not
     /// end the session.
     established: bool,
@@ -184,9 +214,18 @@ impl Agw {
                 .unwrap_or(0);
             let core_v6 = self.core[core].ip().is_ipv6();
             let interworking = offered.unwrap_or(core_v6) != ue_v6;
+            // The UE's offer asks for media security with the access edge.
+            let secured = from_ue
+                && sdp(&request.headers, &request.body).is_some_and(|sd| {
+                    let whole = sd
+                        .attributes
+                        .iter()
+                        .any(|a| a.name == E2AE && a.value.as_deref() == Some("requested"));
+                    sd.media.iter().any(|m| e2ae(m, whole).is_some())
+                });
             let anchored = match self.anchor {
                 Anchor::Never => false,
-                Anchor::Needed => nat || interworking,
+                Anchor::Needed => nat || interworking || secured,
                 Anchor::Always => true,
             };
             if !anchored {
@@ -196,7 +235,7 @@ impl Agw {
                 tracing::warn!(call_id = %key.0, ue = %key.1, "no relay address of the UE's IP version: media not anchored");
                 return;
             };
-            tracing::debug!(call_id = %key.0, ue = %key.1, nat, interworking, "media anchored");
+            tracing::debug!(call_id = %key.0, ue = %key.1, nat, interworking, secured, "media anchored");
             self.lock().insert(
                 key.clone(),
                 Session {
@@ -204,6 +243,7 @@ impl Agw {
                     access,
                     core,
                     relays: Vec::new(),
+                    keys: Vec::new(),
                     established: false,
                 },
             );
@@ -263,9 +303,15 @@ impl Agw {
         } else {
             (Side::B, Side::A)
         };
-        session
-            .relays
-            .resize_with(session.relays.len().max(sd.media.len()), || None);
+        let len = session.relays.len().max(sd.media.len());
+        session.relays.resize_with(len, || None);
+        session.keys.resize(len, None);
+        // The UE asks for media security with the access edge for the
+        // whole description, or one stream.
+        let session_e2ae = sd
+            .attributes
+            .iter()
+            .any(|a| a.name == E2AE && a.value.as_deref() == Some("requested"));
         for i in 0..sd.media.len() {
             let media = &sd.media[i];
             if media.port == 0 {
@@ -280,7 +326,26 @@ impl Agw {
                 Some(ip) if from_ue => Latch::Ip(ip),
                 _ => Latch::Off,
             };
-            let remote = Remote::to(negotiate::remote(&sd, i)).latching(latch).gate(receives);
+            let mut remote = Remote::to(negotiate::remote(&sd, i)).latching(latch).gate(receives);
+            // e2ae (TS 33.328): SRTP from the UE's offer or answer, keyed
+            // with its key and this IMS-AGW's.
+            let secured = from_ue.then(|| e2ae(media, session_e2ae)).flatten().map(|theirs| {
+                let ours = match session.keys[i] {
+                    Some((_, k)) if k.suite == theirs.key.suite => k,
+                    _ => MasterKey::random(theirs.key.suite),
+                };
+                session.keys[i] = Some((theirs.tag, ours));
+                Srtp {
+                    theirs: theirs.key,
+                    ours,
+                }
+            });
+            if from_ue && secured.is_none() {
+                session.keys[i] = None;
+            }
+            if let Some(srtp) = secured {
+                remote = remote.secured(srtp);
+            }
             let relay = match &mut session.relays[i] {
                 Some(relay) => relay,
                 slot @ None => {
@@ -306,6 +371,24 @@ impl Agw {
             };
             relay.update(side, remote);
             rewrite(&mut sd, i, relay.local(other));
+            let media = &mut sd.media[i];
+            if from_ue && secured.is_some() {
+                // The network is given plain RTP.
+                media.proto = media.proto.replace("RTP/SAVP", "RTP/AVP");
+                media.attributes.retain(|a| a.name != "crypto" && a.name != E2AE);
+            } else if !from_ue
+                && let Some((tag, ours)) = session.keys[i]
+                && matches!(media.proto.as_str(), "RTP/AVP" | "RTP/AVPF")
+            {
+                // The UE is given SRTP with this IMS-AGW's key.
+                media.proto = media.proto.replace("RTP/AVP", "RTP/SAVP");
+                media.attributes.retain(|a| a.name != "crypto" && a.name != E2AE);
+                media.attributes.push(Crypto { tag, key: ours }.attribute());
+                media.attributes.push(Attribute::value(E2AE, "applied"));
+            }
+        }
+        if from_ue {
+            sd.attributes.retain(|a| a.name != E2AE);
         }
         Some(sd.to_string().into_bytes())
     }
