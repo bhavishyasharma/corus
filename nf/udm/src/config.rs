@@ -21,6 +21,29 @@ pub struct Config {
     /// The home network private keys that de-conceal SUCIs (TS 33.501
     /// Annex C), one `[[suci]]` table each.
     pub suci: Vec<SuciKey>,
+    pub uecm: UecmConfig,
+}
+
+/// Operator policy for AMF registrations (TS 29.503 §5.3.2.2.2 step 2c).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UecmConfig {
+    /// The visited PLMNs the subscribers may roam into. If given, an AMF
+    /// of any other PLMN than these and the subscriber's home PLMN is
+    /// refused with `ROAMING_NOT_ALLOWED`; if not, roaming is not checked.
+    pub roaming_partners: Option<Vec<Plmn>>,
+    /// Refuse an AMF registration with `REAUTHENTICATION_REQUIRED` unless
+    /// the UE's latest authentication, for the AMF's serving network,
+    /// succeeded (TS 33.501 §6.1.4.2).
+    pub require_authentication: bool,
+}
+
+/// A PLMN ID (TS 23.003 §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plmn {
+    pub mcc: String,
+    pub mnc: String,
 }
 
 /// A home network private key for SUCI de-concealment.

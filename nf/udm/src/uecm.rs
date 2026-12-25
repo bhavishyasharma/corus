@@ -219,9 +219,7 @@ async fn register(
         };
         SbiError::new(cause, format!("Amf3GppAccessRegistration: {e}"))
     })?;
-    if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
-        return Err(user_not_found(&supi));
-    }
+    admit(&udm, &supi, &body).await?;
     let origin = origin(&headers, &uri);
     let created = {
         let _guard = udm.ue_lock(&supi).lock().await;
@@ -243,6 +241,76 @@ async fn register(
     } else {
         Ok((StatusCode::OK, Json(body)).into_response())
     }
+}
+
+/// Whether the subscription lets the UE register with this AMF (TS 29.503
+/// §5.3.2.2.2 step 2c): 404 `USER_NOT_FOUND` for no subscriber, else
+/// 403: `UNKNOWN_5GS_SUBSCRIPTION` without access and mobility data; `ROAMING_NOT_ALLOWED` in a visited PLMN that
+/// is not a roaming partner (if the operator names them);
+/// `ACCESS_NOT_ALLOWED` for a subscription restricted from the 5GC;
+/// `RAT_NOT_ALLOWED` for a restricted `ratType`; and, if the operator
+/// requires it, `REAUTHENTICATION_REQUIRED` unless the latest
+/// authentication, for this serving network, succeeded.
+async fn admit(udm: &Udm, supi: &str, registration: &Value) -> Result<(), SbiError> {
+    let forbidden =
+        |cause: &str, detail: String| SbiError::new(Cause::Other(StatusCode::FORBIDDEN, cause.into()), detail);
+    let plmn = &registration["guami"]["plmnId"];
+    let (mcc, mnc) = (
+        plmn["mcc"].as_str().unwrap_or_default(),
+        plmn["mnc"].as_str().unwrap_or_default(),
+    );
+    let serving = crate::sdm::serving_plmn(Some(plmn), supi);
+    let Some(am) = udm.udr.provisioned(supi, &serving, "am-data").await? else {
+        // A subscriber, but not to 5GS.
+        if udm.udr.authentication_subscription(supi).await?.is_none() {
+            return Err(user_not_found(supi));
+        }
+        return Err(forbidden(
+            "UNKNOWN_5GS_SUBSCRIPTION",
+            format!("no access and mobility subscription data for {supi}"),
+        ));
+    };
+    if let Some(partners) = &udm.config.uecm.roaming_partners {
+        let home = supi
+            .strip_prefix("imsi-")
+            .is_some_and(|imsi| imsi.starts_with(&format!("{mcc}{mnc}")));
+        if !home && !partners.iter().any(|p| p.mcc == mcc && p.mnc == mnc) {
+            return Err(forbidden(
+                "ROAMING_NOT_ALLOWED",
+                format!("{supi} may not roam in PLMN {mcc}-{mnc}"),
+            ));
+        }
+    }
+    let listed = |field: &str, value: &str| {
+        am[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|v| v.as_str() == Some(value))
+    };
+    if listed("coreNetworkTypeRestrictions", "5GC") {
+        return Err(forbidden("ACCESS_NOT_ALLOWED", format!("{supi} may not use the 5GC")));
+    }
+    if let Some(rat) = registration["ratType"].as_str()
+        && listed("ratRestrictions", rat)
+    {
+        return Err(forbidden("RAT_NOT_ALLOWED", format!("{supi} may not use {rat}")));
+    }
+    if udm.config.uecm.require_authentication {
+        let network = format!("5G:mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org");
+        let authenticated = udm
+            .udr
+            .authentication_status(supi)
+            .await?
+            .is_some_and(|s| *s.success && s.serving_network_name.eq_ignore_ascii_case(&network));
+        if !authenticated {
+            return Err(forbidden(
+                "REAUTHENTICATION_REQUIRED",
+                format!("no successful authentication of {supi} for {network}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether two `Guami`s name the same AMF.

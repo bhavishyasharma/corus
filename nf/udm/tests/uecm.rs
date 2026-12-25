@@ -18,6 +18,11 @@ async fn start() -> (String, SbiClient, Vec<oneshot::Sender<()>>) {
 
 /// Also the store, and the UDR's apiRoot.
 async fn start_with_store() -> (String, SbiClient, Vec<oneshot::Sender<()>>, SubscriberStore, String) {
+    start_with(Config::default()).await
+}
+
+/// With `config` (its UDR set here).
+async fn start_with(mut config: Config) -> (String, SbiClient, Vec<oneshot::Sender<()>>, SubscriberStore, String) {
     let store = SubscriberStore::memory();
     set_profile(&store, SUPI, &Profile::default()).await.unwrap();
     let udr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -26,7 +31,6 @@ async fn start_with_store() -> (String, SbiClient, Vec<oneshot::Sender<()>>, Sub
     tokio::spawn(corus_udr::serve(udr_listener, store.clone(), async {
         let _ = udr_stopped.await;
     }));
-    let mut config = Config::default();
     config.udr.api_root = Some(udr_root.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uecm = format!("http://{}/nudm-uecm/v1", listener.local_addr().unwrap());
@@ -254,4 +258,123 @@ async fn subscription_withdrawal_reaches_the_registered_amf() {
     // Nothing else was sent.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(notified.try_recv().is_err());
+}
+
+/// The AMF registration's checks (TS 29.503 §5.3.2.2.2 step 2c; UDM D6):
+/// 403 with the subscription's restrictions, and with the operator's
+/// roaming partners and authentication policy when it sets them.
+#[tokio::test]
+async fn registrations_the_subscription_does_not_allow() {
+    let register = |client: SbiClient, url: String, mcc: &str, mnc: &str, rat: &str| {
+        let body = json!({
+            "amfInstanceId": "5f8e7c1a-0000-4000-8000-000000000001",
+            "deregCallbackUri": "http://amf.invalid/dereg",
+            "guami": { "plmnId": { "mcc": mcc, "mnc": mnc }, "amfId": "cafe00" },
+            "ratType": rat,
+        });
+        async move {
+            client
+                .put::<_, Value>(&url, &body)
+                .await
+                .map(|r| r.status.as_u16())
+                .map_err(problem)
+        }
+    };
+    let forbidden = |cause: &str| Err((403, Some(cause.to_string())));
+    let problem_of = |r: Result<u16, (u16, Option<String>)>| r.unwrap_err();
+    let am_data = corus_udr::store::Key::new(SUPI, "am-data");
+
+    let (uecm, client, _stops, store, _) = start_with_store().await;
+    let url = format!("{uecm}/{SUPI}/registrations/amf-3gpp-access");
+    let reg = |rat: &'static str| register(client.clone(), url.clone(), "001", "01", rat);
+    let am = store.get(&am_data).await.unwrap().unwrap();
+    let restrict = |field: &str, values: Value| {
+        let mut am = am.clone();
+        am[field] = values;
+        am
+    };
+    store
+        .put(&am_data, restrict("ratRestrictions", json!(["NR"])))
+        .await
+        .unwrap();
+    assert_eq!(reg("NR").await, forbidden("RAT_NOT_ALLOWED"));
+    assert_eq!(reg("EUTRA").await, Ok(201));
+    store
+        .put(&am_data, restrict("coreNetworkTypeRestrictions", json!(["EPC"])))
+        .await
+        .unwrap();
+    assert_eq!(reg("NR").await, Ok(200));
+    store
+        .put(&am_data, restrict("coreNetworkTypeRestrictions", json!(["5GC"])))
+        .await
+        .unwrap();
+    assert_eq!(reg("NR").await, forbidden("ACCESS_NOT_ALLOWED"));
+    store.delete(&am_data).await.unwrap();
+    assert_eq!(
+        problem_of(reg("NR").await),
+        (404, Some("USER_NOT_FOUND".into())),
+        "no subscriber"
+    );
+    let credentials = corus_udr::provision::Credentials {
+        supi: SUPI.into(),
+        k: "465b5ce8b199b49faa5f0a2ee238a6bc".into(),
+        opc: "cd63cb71954a9f4e48a5994e37a02baf".into(),
+        amf: "8000".into(),
+        sqn: "000000000000".into(),
+        eap_aka_prime: false,
+        akma: false,
+    };
+    corus_udr::provision::add(&store, &credentials).await.unwrap();
+    store.delete(&am_data).await.unwrap();
+    assert_eq!(
+        reg("NR").await,
+        forbidden("UNKNOWN_5GS_SUBSCRIPTION"),
+        "no 5GS subscription"
+    );
+
+    let mut config = Config::default();
+    config.uecm.roaming_partners = Some(vec![corus_udm::config::Plmn {
+        mcc: "002".into(),
+        mnc: "02".into(),
+    }]);
+    config.uecm.require_authentication = true;
+    let (uecm, client, _stops, store, _) = start_with(config).await;
+    let url = format!("{uecm}/{SUPI}/registrations/amf-3gpp-access");
+    let reg = |mcc: &'static str, mnc: &'static str| register(client.clone(), url.clone(), mcc, mnc, "NR");
+    assert_eq!(reg("003", "03").await, forbidden("ROAMING_NOT_ALLOWED"));
+    assert_eq!(
+        reg("001", "01").await,
+        forbidden("REAUTHENTICATION_REQUIRED"),
+        "never authenticated"
+    );
+    let status = corus_udr::store::Key::new(SUPI, "authentication-status");
+    let authenticated = |success: bool, network: &str| {
+        json!({
+            "nfInstanceId": "4947a69a-f61b-4bc1-b9da-47c9c5d14b64",
+            "success": success,
+            "timeStamp": "2026-12-25T10:00:00Z",
+            "authType": "5G_AKA",
+            "servingNetworkName": network,
+        })
+    };
+    store
+        .put(&status, authenticated(false, "5G:mnc001.mcc001.3gppnetwork.org"))
+        .await
+        .unwrap();
+    assert_eq!(reg("001", "01").await, forbidden("REAUTHENTICATION_REQUIRED"), "failed");
+    store
+        .put(&status, authenticated(true, "5G:mnc001.mcc001.3gppnetwork.org"))
+        .await
+        .unwrap();
+    assert_eq!(reg("001", "01").await, Ok(201));
+    assert_eq!(
+        reg("002", "02").await,
+        forbidden("REAUTHENTICATION_REQUIRED"),
+        "another network"
+    );
+    store
+        .put(&status, authenticated(true, "5G:mnc002.mcc002.3gppnetwork.org"))
+        .await
+        .unwrap();
+    assert_eq!(reg("002", "02").await, Ok(200), "a roaming partner");
 }

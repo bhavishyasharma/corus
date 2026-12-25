@@ -120,7 +120,7 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   names the AMF and its AMF Set (from the GUAMI), so the notice goes to
   another AMF of the set if that one is unreachable (ADR 0024 S3b).
 
-- [ ] **D6** AMF registration checks (TS 29.503 §5.3.2.2.2 step 2c,
+- [x] **D6** AMF registration checks (TS 29.503 §5.3.2.2.2 step 2c,
   Table 6.2.7.3-1): 403 `UNKNOWN_5GS_SUBSCRIPTION` without `am-data`;
   `ROAMING_NOT_ALLOWED` for a serving PLMN the subscription does not
   allow; `RAT_NOT_ALLOWED` for a `ratType` in `ratRestrictions`;
@@ -129,6 +129,18 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   when the latest authentication status is not a success for that
   serving network. Today only an unknown user is refused. The AMF maps
   these already (AMF U1).
+  Done: the subscription's restrictions always; the operator's policy in
+  `[uecm]` (vendor data `uecm`), off unless set: `roaming-partners` (the
+  visited PLMNs allowed; home is the SUPI's own MCC and MNC) and
+  `require-authentication` (the latest authentication status must be a
+  success for the serving network the GUAMI's PLMN names). A subscriber
+  without `am-data` but with an authentication subscription is
+  `UNKNOWN_5GS_SUBSCRIPTION`; with neither, 404 `USER_NOT_FOUND`. The
+  AMF maps `ACCESS_NOT_ALLOWED` to #27 and `RAT_NOT_ALLOWED` to #15, as
+  for the restrictions it applies itself. Not done: `NO_PS_SUBSCRIPTION`,
+  `SNPN_NOT_ALLOWED`, CAG-only UEs; and the AMF answers
+  `REAUTHENTICATION_REQUIRED` with #7 rather than authenticating again.
+
 - [ ] **D7** SMF registrations (TS 29.503 §5.3.2.2.4, §5.3.2.3.2,
   §5.3.2.4.3): a registration for a PDU session ID another SMF holds
   sends that SMF a deregistration notification (`SMF_CONTEXT_TRANSFERRED`

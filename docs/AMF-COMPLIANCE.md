@@ -176,7 +176,9 @@ log, so the gNB waits for an answer that never comes.
   Nudm_UECM_Registration after the equipment check and before the
   subscription is fetched and the REGISTRATION ACCEPT sent, no longer in
   the background after it. The UDM's refusal rejects the registration
-  (`ROAMING_NOT_ALLOWED` #11, other 4xx #7), as does its failure (#111);
+  (`ROAMING_NOT_ALLOWED` #11, `ACCESS_NOT_ALLOWED` #27 and
+  `RAT_NOT_ALLOWED` #15 as for the subscription's own restrictions (UDM
+  D6), other 4xx #7), as does its failure (#111);
   without any UDM configured or discoverable the AMF carries on, as it
   does for the subscription. `initialRegistrationInd` only for an initial
   registration (not for a mobility update from a UE it has no context

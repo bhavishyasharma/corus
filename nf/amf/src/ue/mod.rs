@@ -691,6 +691,9 @@ impl Ue {
                 tracing::warn!(%supi, %status, ?cause, "the UDM refused the UECM registration");
                 match cause.as_deref() {
                     Some("ROAMING_NOT_ALLOWED") => gmm_cause::PLMN_NOT_ALLOWED,
+                    // As for the subscription's own restrictions.
+                    Some("ACCESS_NOT_ALLOWED") => gmm_cause::N1_MODE_NOT_ALLOWED,
+                    Some("RAT_NOT_ALLOWED") => gmm_cause::NO_SUITABLE_CELLS_IN_TRACKING_AREA,
                     _ if status.is_client_error() => gmm_cause::FIVEGS_SERVICES_NOT_ALLOWED,
                     _ => gmm_cause::PROTOCOL_ERROR,
                 }
