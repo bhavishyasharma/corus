@@ -1370,7 +1370,7 @@ if has scp; then
   reselected() {
     ops_curl -s -o /dev/null -D - --resolve "$(fqdn scp):18097:127.0.0.1" \
       -H "3gpp-Sbi-Target-apiRoot: https://$(fqdn amf)" \
-      -H "3gpp-Sbi-Routing-Binding: bl=nfinstance; nfinst=$amf1; nfset=$set_id" \
+      -H "3gpp-Sbi-Routing-Binding: bl=nf-instance; nfinst=$amf1; nfset=$set_id" \
       "https://$(fqdn scp):18097/namf-comm/v1/ue-contexts/imsi-001010000000001" \
       | grep -qi "^3gpp-sbi-producer-id: *$(cat "$WORK/amf2.id")"
   }
