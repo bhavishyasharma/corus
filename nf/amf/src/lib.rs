@@ -1146,6 +1146,15 @@ where
         Registration::start(nrf, serde_json::from_value(doc).expect("the profile fits its model"))
     });
     tracing::info!(addr = %local, nf_instance_id = %amf.nf_instance_id, "AMF serving SBI");
+    // Deregistered as soon as it is told to stop, before its connections
+    // drain (TS 23.501 §5.21.2.2.1): peers stop selecting it while the
+    // drain may outlast the pod's grace period.
+    let shutdown = async move {
+        shutdown.await;
+        if let Some(registration) = registration {
+            registration.stop().await;
+        }
+    };
     let result = corus_sbi::server::serve(
         listener,
         comm::router(amf.clone())
@@ -1158,9 +1167,6 @@ where
     .await;
     report.abort();
     set_recovery.abort();
-    if let Some(registration) = registration {
-        registration.stop().await;
-    }
     result.context("serving SBI")
 }
 
