@@ -443,3 +443,117 @@ async fn the_ue_context_in_smf_data_follows_the_smf_registrations() {
         "the session is gone"
     );
 }
+
+/// The AMF updates the PEI of its registration; the HSS has the UDM
+/// deregister the AMF, which is notified with the reason given and purged;
+/// all the UE's registrations are read at once, by SUPI or GPSI.
+#[tokio::test]
+async fn pei_update_dereg_amf_and_all_registrations() {
+    let (uecm, client, _stops, store, _) = start_with_store().await;
+    let profile = Profile {
+        msisdn: Some("15550000001".into()),
+        ..Default::default()
+    };
+    set_profile(&store, SUPI, &profile).await.unwrap();
+    let (nf, mut notified) = sink().await;
+    let amf = format!("{uecm}/{SUPI}/registrations/amf-3gpp-access");
+    let pei = json!({ "pei": "imei-490154203237518" });
+    let dereg = json!({ "deregReason": "UE_INITIAL_REGISTRATION" });
+    let names = "registration-dataset-names=AMF_3GPP,SMF_PDU_SESSIONS";
+
+    // Nothing registered.
+    let e = client
+        .post::<_, Value>(&format!("{amf}/pei-update"), &pei)
+        .await
+        .unwrap_err();
+    assert_eq!(problem(e), (404, Some("CONTEXT_NOT_FOUND".into())));
+    let e = client
+        .post::<_, Value>(&format!("{amf}/dereg-amf"), &dereg)
+        .await
+        .unwrap_err();
+    assert_eq!(problem(e), (404, Some("CONTEXT_NOT_FOUND".into())));
+    let e = client
+        .get::<Value>(&format!("{uecm}/{SUPI}/registrations?{names}"))
+        .await
+        .unwrap_err();
+    assert_eq!(problem(e), (404, Some("CONTEXT_NOT_FOUND".into())));
+
+    let registration = json!({
+        "amfInstanceId": "5f8e7c1a-0000-4000-8000-000000000001",
+        "deregCallbackUri": format!("{nf}/amf/dereg"),
+        "guami": guami("cafe00"),
+        "ratType": "NR",
+    });
+    client.put::<_, Value>(&amf, &registration).await.unwrap();
+    for (psi, dnn) in [(1, "internet"), (2, "ims")] {
+        let smf = json!({
+            "smfInstanceId": "5f8e7c1a-0000-4000-8000-000000000002",
+            "pduSessionId": psi,
+            "singleNssai": { "sst": 1 },
+            "dnn": dnn,
+            "plmnId": { "mcc": "001", "mnc": "01" },
+        });
+        client
+            .put::<_, Value>(&format!("{uecm}/{SUPI}/registrations/smf-registrations/{psi}"), &smf)
+            .await
+            .unwrap();
+    }
+
+    let response = client
+        .post::<_, Value>(&format!("{amf}/pei-update"), &pei)
+        .await
+        .unwrap();
+    assert_eq!(response.status.as_u16(), 204);
+    let e = client
+        .post::<_, Value>(&format!("{amf}/pei-update"), &json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(problem(e), (400, Some("MANDATORY_IE_MISSING".into())));
+
+    // By GPSI, the IMS session only.
+    let sets = client
+        .get::<Value>(&format!("{uecm}/msisdn-15550000001/registrations?{names}&dnn=IMS"))
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(sets["amf3Gpp"]["pei"], "imei-490154203237518");
+    let list = sets["smfRegistration"]["smfRegistrationList"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["pduSessionId"], 2);
+    for query in ["", "?registration-dataset-names=AMF_3GPP"] {
+        let e = client
+            .get::<Value>(&format!("{uecm}/{SUPI}/registrations{query}"))
+            .await
+            .unwrap_err();
+        assert_eq!(problem(e).0, 400, "{query}");
+    }
+    let e = client
+        .get::<Value>(&format!("{uecm}/msisdn-19999999999/registrations?{names}"))
+        .await
+        .unwrap_err();
+    assert_eq!(problem(e), (404, Some("USER_NOT_FOUND".into())));
+
+    let response = client
+        .post::<_, Value>(&format!("{amf}/dereg-amf"), &dereg)
+        .await
+        .unwrap();
+    assert_eq!(response.status.as_u16(), 204);
+    let (path, body) = notified.recv().await.unwrap();
+    assert_eq!(path, "/amf/dereg");
+    assert_eq!(
+        body,
+        json!({ "deregReason": "UE_INITIAL_REGISTRATION", "accessType": "3GPP_ACCESS" })
+    );
+    let stored = client.get::<Value>(&amf).await.unwrap().body.unwrap();
+    assert_eq!(stored["purgeFlag"], true);
+    let e = client
+        .post::<_, Value>(&format!("{amf}/dereg-amf"), &dereg)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        problem(e),
+        (404, Some("CONTEXT_NOT_FOUND".into())),
+        "no longer registered"
+    );
+}

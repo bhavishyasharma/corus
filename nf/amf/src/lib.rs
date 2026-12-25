@@ -784,6 +784,9 @@ impl Amf {
             "guami": self.guami_json(),
             "ratType": "NR",
             "initialRegistrationInd": initial,
+            // The UE's event subscriptions at the UDM come to an AMF from
+            // the UDM, never with the UE's context from another AMF.
+            "noEeSubscriptionInd": true,
         });
         if let Some(pei) = pei {
             registration["pei"] = json!(pei);

@@ -57,7 +57,7 @@ fn not_found(cause: &str, detail: String) -> SbiError {
 }
 
 /// The SUPI of a UE identity: a SUPI, or a GPSI the UDR knows.
-async fn supi_of(udm: &Udm, ue_identity: &str) -> Result<String, SbiError> {
+pub(crate) async fn supi_of(udm: &Udm, ue_identity: &str) -> Result<String, SbiError> {
     let data = udm
         .udr
         .get(&format!("{ue_identity}/identity-data"))
@@ -291,8 +291,10 @@ async fn unsubscribe_at_amfs(udm: &Udm, supi: &str, id: &str) {
 
 /// The UE registered with `amf`: take each of its EE subscriptions there,
 /// from the AMF that had it, and notify the subscriber of the new AMF's
-/// immediate reports. A subscription already at `amf` stays as it is.
-pub(crate) async fn follow_ue(udm: Arc<Udm>, supi: String, amf: String) {
+/// immediate reports. A subscription already at `amf` stays as it is. Of
+/// a UE the AMF says is not reachable (`reachable` false: `ueReachableInd`
+/// `NOT_REACHABLE`), no reachability is reported at once.
+pub(crate) async fn follow_ue(udm: Arc<Udm>, supi: String, amf: String, reachable: bool) {
     let _ue = udm.ue_lock(&supi).lock().await;
     let subscriptions = match udm.udr.get(&format!("{supi}/context-data/ee-subscriptions")).await {
         Ok(Some(Value::Array(list))) => list,
@@ -318,7 +320,8 @@ pub(crate) async fn follow_ue(udm: Arc<Udm>, supi: String, amf: String) {
         let mut immediate = ee.clone();
         if let Some(configs) = immediate["monitoringConfigurations"].as_object_mut() {
             for config in configs.values_mut() {
-                config["immediateFlag"] = json!(true);
+                let reachability = config["eventType"] == "UE_REACHABILITY_FOR_DATA";
+                config["immediateFlag"] = json!(reachable || !reachability);
             }
         }
         match subscribe_at_amf(&udm, &supi, &id, &immediate, &amf).await {
@@ -327,6 +330,10 @@ pub(crate) async fn follow_ue(udm: Arc<Udm>, supi: String, amf: String) {
                 if let Err(e) = udm.udr.put(&path, &json!([info])).await {
                     tracing::warn!(%supi, error = %e, "keeping the AMF subscription failed");
                 }
+                let reports: Vec<Value> = reports
+                    .into_iter()
+                    .filter(|r| reachable || r["type"] != "REACHABILITY_REPORT")
+                    .collect();
                 let reports = monitoring_reports(&ee, &reports, &amf);
                 if !reports.is_empty()
                     && let Some(callback) = ee["callbackReference"].as_str()

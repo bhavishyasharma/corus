@@ -8,6 +8,12 @@
 //! registered, the UDM watches for the subscription's withdrawal
 //! ([`crate::withdrawal`]).
 //!
+//! The AMF updates the UE's PEI (`pei-update`, §5.3.2.4.x); the HSS has
+//! the UDM deregister the AMF (`dereg-amf`, §5.3.2.3.x), which the UDM
+//! does by sending it a deregistration notification; and any consumer may
+//! read all of a UE's registrations at once (`GetRegistrations`,
+//! §5.3.2.5.x), by SUPI or GPSI.
+//!
 //! P-CSCF restoration (§5.3.2.7, §5.3.2.8; TS 23.380 §5.8.4): the HSS
 //! asks (`restore-pcscf`), and the UDM notifies the NFs registered for the
 //! UE with a `pcscfRestorationCallbackUri`: the SMFs of its IMS sessions,
@@ -16,12 +22,13 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
-    Amf3GppAccessRegistrationModification, NudmUecmAmf3GppAccessRegistration, NudmUecmSmfRegistration, TriggerRequest,
+    Amf3GppAccessRegistrationModification, AmfDeregInfo, NudmUecmAmf3GppAccessRegistration, NudmUecmPeiUpdateInfo,
+    NudmUecmSmfRegistration, TriggerRequest,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::Value;
@@ -44,6 +51,15 @@ pub fn router(udm: Arc<Udm>) -> Router {
             &format!("{BASE_PATH}/{{ueId}}/registrations/smf-registrations/{{pduSessionId}}"),
             get(get_smf_registration).put(register_smf).delete(deregister_smf),
         )
+        .route(
+            &format!("{BASE_PATH}/{{ueId}}/registrations/amf-3gpp-access/pei-update"),
+            post(pei_update),
+        )
+        .route(
+            &format!("{BASE_PATH}/{{ueId}}/registrations/amf-3gpp-access/dereg-amf"),
+            post(dereg_amf),
+        )
+        .route(&format!("{BASE_PATH}/{{ueId}}/registrations"), get(get_registrations))
         .route(&format!("{BASE_PATH}/restore-pcscf"), post(restore_pcscf))
         .with_state(udm)
 }
@@ -234,7 +250,13 @@ async fn register(
     };
     let amf = registration.amf_instance_id.to_string();
     tracing::info!(%supi, %amf, "AMF registered for 3GPP access");
-    tokio::spawn(crate::ee::follow_ue(udm.clone(), supi.clone(), amf));
+    // The UE's event exposure subscriptions go to the AMF only if it has
+    // none: an AMF that took over the UE's context from another got them
+    // with it (TS 29.503 §6.2.6.2.2 `noEeSubscriptionInd`).
+    if body["noEeSubscriptionInd"] == true {
+        let reachable = body["ueReachableInd"].as_str() != Some("NOT_REACHABLE");
+        tokio::spawn(crate::ee::follow_ue(udm.clone(), supi.clone(), amf, reachable));
+    }
     if created {
         let location = format!("{origin}{BASE_PATH}/{supi}/registrations/amf-3gpp-access");
         Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
@@ -372,4 +394,138 @@ async fn get_registration(State(udm): State<Arc<Udm>>, Path(supi): Path<String>)
                 format!("no AMF registration for {supi}"),
             )
         })
+}
+
+/// A request body as `T`, else 400 with the IE in question.
+fn parse<T: serde::de::DeserializeOwned>(body: &Value, name: &str) -> Result<T, SbiError> {
+    serde_json::from_value(body.clone()).map_err(|e| {
+        let cause = if e.to_string().starts_with("missing field") {
+            Cause::MandatoryIeMissing
+        } else {
+            Cause::MandatoryIeIncorrect
+        };
+        SbiError::new(cause, format!("{name}: {e}"))
+    })
+}
+
+/// `PeiUpdate` (`POST …/amf-3gpp-access/pei-update`): the PEI of the AMF's
+/// registration (404 `CONTEXT_NOT_FOUND` without one).
+async fn pei_update(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    let update: NudmUecmPeiUpdateInfo = parse(&body, "PeiUpdateInfo")?;
+    let _guard = udm.ue_lock(&supi).lock().await;
+    let path = format!("{supi}/context-data/amf-3gpp-access");
+    let Some(mut registration) = udm.udr.get(&path).await? else {
+        return Err(context_not_found(format!("no AMF registration for {supi}")));
+    };
+    registration["pei"] = serde_json::json!(update.pei);
+    udm.udr.put(&path, &registration).await?;
+    tracing::info!(%supi, "PEI updated");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DeregAMF` (`POST …/amf-3gpp-access/dereg-amf`, as from the HSS when the
+/// UE moved to the EPC): the registered AMF is sent a deregistration
+/// notification with the given reason, within its AMF Set, and its
+/// registration is purged. 404 `CONTEXT_NOT_FOUND` for no registered AMF.
+async fn dereg_amf(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    let info: AmfDeregInfo = parse(&body, "AmfDeregInfo")?;
+    let reason = info.dereg_reason.to_string();
+    let registration = udm
+        .udr
+        .get(&format!("{supi}/context-data/amf-3gpp-access"))
+        .await?
+        .filter(|r| r["purgeFlag"] != true)
+        .ok_or_else(|| context_not_found(format!("no AMF registered for {supi}")))?;
+    let Some(callback) = registration["deregCallbackUri"].as_str() else {
+        return Err(context_not_found(format!("the AMF of {supi} takes no deregistration")));
+    };
+    let bound = registration["amfInstanceId"]
+        .as_str()
+        .zip(crate::sdm_subscriptions::guami_set(&registration["guami"]))
+        .map(|(nf, set)| (nf.to_string(), set));
+    match crate::withdrawal::notify_deregistration(&udm, callback, bound, &reason).await {
+        Ok(()) => tracing::info!(%supi, %callback, %reason, "AMF deregistered"),
+        Err(e) => tracing::warn!(%supi, %callback, error = %e, "AMF deregistration notification failed"),
+    }
+    crate::withdrawal::purge(&udm, &supi, callback).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GetRegistrations` (`GET /{ueId}/registrations`): the UE's registration
+/// data sets named by `registration-dataset-names` (two or more), by SUPI
+/// or GPSI. Of them the UDM keeps `AMF_3GPP` and `SMF_PDU_SESSIONS`, the
+/// latter for the `single-nssai` and `dnn` given; 404 `CONTEXT_NOT_FOUND`
+/// if none of those asked for is there.
+async fn get_registrations(
+    State(udm): State<Arc<Udm>>,
+    Path(ue_id): Path<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>, SbiError> {
+    let Some(names) = q.get("registration-dataset-names") else {
+        return Err(SbiError::new(
+            Cause::MandatoryQueryParamMissing,
+            "registration-dataset-names is missing",
+        )
+        .with_invalid_param("registration-dataset-names", "missing"));
+    };
+    let names: Vec<&str> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    let unique: std::collections::HashSet<_> = names.iter().collect();
+    if names.len() < 2 || unique.len() != names.len() {
+        return Err(SbiError::new(
+            Cause::InvalidQueryParam,
+            "registration-dataset-names needs two or more distinct names",
+        )
+        .with_invalid_param("registration-dataset-names", "fewer than two, or repeated"));
+    }
+    let nssai: Option<Value> = match q.get("single-nssai") {
+        Some(raw) => Some(serde_json::from_str(raw).map_err(|e| {
+            SbiError::new(Cause::InvalidQueryParam, format!("single-nssai: {e}"))
+                .with_invalid_param("single-nssai", "not a JSON S-NSSAI")
+        })?),
+        None => None,
+    };
+    let supi = crate::ee::supi_of(&udm, &ue_id).await?;
+    let mut sets = serde_json::Map::new();
+    if names.contains(&"AMF_3GPP")
+        && let Some(amf) = udm.udr.get(&format!("{supi}/context-data/amf-3gpp-access")).await?
+    {
+        sets.insert("amf3Gpp".into(), amf);
+    }
+    if names.contains(&"SMF_PDU_SESSIONS") {
+        let list: Vec<Value> = udm
+            .udr
+            .get(&format!("{supi}/context-data/smf-registrations"))
+            .await?
+            .and_then(|l| l.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| {
+                nssai
+                    .as_ref()
+                    .is_none_or(|n| crate::sdm::same_snssai(&r["singleNssai"], n))
+            })
+            .filter(|r| {
+                q.get("dnn")
+                    .is_none_or(|d| r["dnn"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(d)))
+            })
+            .collect();
+        if !list.is_empty() {
+            sets.insert(
+                "smfRegistration".into(),
+                serde_json::json!({ "smfRegistrationList": list }),
+            );
+        }
+    }
+    if sets.is_empty() {
+        return Err(context_not_found(format!("no registration of {ue_id} asked for")));
+    }
+    Ok(Json(Value::Object(sets)))
 }

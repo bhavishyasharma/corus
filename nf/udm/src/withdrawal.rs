@@ -147,19 +147,38 @@ async fn withdraw(
     if !udm.udr.delete(&format!("subs-to-notify/{id}")).await? {
         return Ok(());
     }
-    let notification = json!({ "deregReason": "SUBSCRIPTION_WITHDRAWN", "accessType": "3GPP_ACCESS" });
+    match notify_deregistration(udm, callback, bound, "SUBSCRIPTION_WITHDRAWN").await {
+        Ok(()) => tracing::info!(%supi, %callback, "subscription withdrawn: AMF notified"),
+        Err(e) => tracing::warn!(%supi, %callback, error = %e, "subscription withdrawal notification failed"),
+    }
+    purge(udm, supi, callback).await
+}
+
+/// Send the AMF at `callback` (its `deregCallbackUri`) a
+/// `DeregistrationData` for 3GPP access with `reason` (TS 29.503
+/// §5.3.2.3.2): to another AMF of its set, should it be gone, when `bound`
+/// names the AMF and its set.
+pub(crate) async fn notify_deregistration(
+    udm: &Udm,
+    callback: &str,
+    bound: Option<(String, String)>,
+    reason: &str,
+) -> Result<(), corus_sbi::client::ClientError> {
+    let notification = json!({ "deregReason": reason, "accessType": "3GPP_ACCESS" });
     let send = |uri: String| {
         let notification = &notification;
         async move { udm.client.post::<_, Value>(&uri, notification).await }
     };
-    let sent = match (&udm.nrf, &bound) {
+    match (&udm.nrf, &bound) {
         (Some(nrf), Some((nf, set))) => nrf.send_callback(callback, Some((nf, set)), "UDM", send).await,
         _ => send(callback.to_string()).await,
-    };
-    match sent {
-        Ok(_) => tracing::info!(%supi, %callback, "subscription withdrawn: AMF notified"),
-        Err(e) => tracing::warn!(%supi, %callback, error = %e, "subscription withdrawal notification failed"),
     }
+    .map(drop)
+}
+
+/// Purge the UE's AMF registration if it is still that of the AMF at
+/// `callback`, and stop watching its subscription.
+pub(crate) async fn purge(udm: &Udm, supi: &str, callback: &str) -> Result<(), SbiError> {
     let _guard = udm.ue_lock(supi).lock().await;
     let path = format!("{supi}/context-data/amf-3gpp-access");
     if let Some(mut registration) = udm.udr.get(&path).await?
@@ -168,6 +187,7 @@ async fn withdraw(
     {
         registration["purgeFlag"] = json!(true);
         udm.udr.put(&path, &registration).await?;
+        unwatch(udm, supi).await?;
     }
     Ok(())
 }

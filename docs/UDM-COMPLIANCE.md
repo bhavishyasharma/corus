@@ -158,13 +158,22 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   UDR notifies each changed registration), and is notified of the whole
   UE context, as it is now, with `ueConSmfDataSubFilter` applied. The AMF
   does not subscribe to it yet (AMF U2).
-- [ ] **D9** Smaller UECM operations: `pei-update` (and EE
+- [x] **D9** Smaller UECM operations: `pei-update` (and EE
   `CHANGE_OF_SUPI_PEI_ASSOCIATION`, D15), `dereg-amf` (AMF-initiated
   deregistration, §5.3.2.4.x), `GET /{ueId}/registrations` (all of a
   UE's registrations, by SUPI or GPSI), and `ueReachableInd` (no
   reachability report triggered for an unreachable UE, §5.3.2.2.2 step
   2a). Event subscriptions are moved to a new AMF only when it says it
-  has none (today: always).
+  has none (today: always). Done: `pei-update` sets the registration's
+  PEI; `dereg-amf` sends the registered AMF a `DeregistrationData` with
+  the reason given (within its AMF Set) and purges the registration;
+  `GetRegistrations` serves `AMF_3GPP` and `SMF_PDU_SESSIONS` (filtered
+  by `single-nssai` and `dnn`), the other data sets not being kept (D10
+  for the SMSF). EE subscriptions move to the AMF only with
+  `noEeSubscriptionInd` true, which the corus AMF always sends (it takes
+  none in a context transfer); with `ueReachableInd` `NOT_REACHABLE` the
+  new AMF is asked for no immediate reachability report. The EE
+  `CHANGE_OF_SUPI_PEI_ASSOCIATION` event stays with D15.
 - [ ] **D10** SMSF registration for 3GPP access (TS 29.503 §5.3.2.2.5,
   `registrations/smsf-3gpp-access` PUT, GET, PATCH, DELETE; UDR
   `context-data/smsf-3gpp-access`) and `ue-context-in-smsf-data`. Needs

@@ -244,7 +244,7 @@ async fn fetch(udm: &Udm, supi: &str, q: &HashMap<String, String>, resource: &st
         .ok_or_else(|| not_found(supi, resource))
 }
 
-fn same_snssai(a: &Value, b: &Value) -> bool {
+pub(crate) fn same_snssai(a: &Value, b: &Value) -> bool {
     let sd = |v: &Value| v["sd"].as_str().map(str::to_ascii_lowercase);
     a["sst"] == b["sst"] && sd(a) == sd(b)
 }
