@@ -195,7 +195,8 @@ log, so the gNB waits for an answer that never comes.
   CONFIGURATION UPDATE COMMAND (Allowed and Configured NSSAI, M2) at once,
   or once it is back from CM-IDLE; with no slice left, the UE is
   deregistered, re-registration required (M3). Not yet: the UE context in
-  SMF data (the UDM cannot monitor it: UDM D8); and those sessions are released by
+  SMF data (the UDM serves and notifies it since UDM D8; the AMF
+  neither subscribes to it nor uses it); and those sessions are released by
   ReleaseSMContext, so the UE learns of it from the next PDU session status
   rather than a PDU SESSION RELEASE COMMAND (the SMF takes no release
   indication in UpdateSMContext).

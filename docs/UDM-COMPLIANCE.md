@@ -148,11 +148,16 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   `Update` (PATCH) of an SMF registration. Needs **SMF U5** (the SMF
   gives a `deregCallbackUri` and releases the session on it, without an
   SM context status notification).
-- [ ] **D8** UE context in SMF data (TS 29.503 §5.2.2.2.7, `GET
+- [x] **D8** UE context in SMF data (TS 29.503 §5.2.2.2.7, `GET
   /{supi}/ue-context-in-smf-data`, `UeContextInSmfData`): the PDU
   sessions from the SMF registrations, and monitorable through
   Subscribe, so that the AMF learns of sessions (AMF U2's gap: "the UDM
-  cannot monitor it").
+  cannot monitor it"). Done: emergency sessions are the `emergencyInfo`,
+  sessions with a `pgwFqdn` are in `pgwInfo` too. An SDM subscription to
+  it is a UDR `subs-to-notify` on `context-data/smf-registrations` (the
+  UDR notifies each changed registration), and is notified of the whole
+  UE context, as it is now, with `ueConSmfDataSubFilter` applied. The AMF
+  does not subscribe to it yet (AMF U2).
 - [ ] **D9** Smaller UECM operations: `pei-update` (and EE
   `CHANGE_OF_SUPI_PEI_ASSOCIATION`, D15), `dereg-amf` (AMF-initiated
   deregistration, §5.3.2.4.x), `GET /{ueId}/registrations` (all of a

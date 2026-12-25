@@ -11,6 +11,7 @@ use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
     NudmSdmAccessAndMobilitySubscriptionData, NudmSdmSmfSelectionSubscriptionData,
     NudmSdmSmsManagementSubscriptionData, NudmSdmSmsSubscriptionData, SessionManagementSubscriptionData,
+    UeContextInSmfData,
 };
 use http::StatusCode;
 use serde::de::DeserializeOwned;
@@ -27,6 +28,10 @@ pub fn router(udm: Arc<Udm>) -> Router {
         .route(&format!("{BASE_PATH}/{{supi}}/sm-data"), get(sm_data))
         .route(&format!("{BASE_PATH}/{{supi}}/sms-data"), get(sms_data))
         .route(&format!("{BASE_PATH}/{{supi}}/sms-mng-data"), get(sms_mng_data))
+        .route(
+            &format!("{BASE_PATH}/{{supi}}/ue-context-in-smf-data"),
+            get(ue_context_in_smf_data),
+        )
         .with_state(udm)
 }
 
@@ -72,6 +77,113 @@ async fn smf_select_data(
 ) -> Result<Json<NudmSdmSmfSelectionSubscriptionData>, SbiError> {
     let doc = fetch(&udm, &supi, &q, "smf-selection-subscription-data").await?;
     typed(doc).map(Json)
+}
+
+/// `GET /{supi}/ue-context-in-smf-data` (TS 29.503 §5.2.2.2.7): the
+/// UE's PDU sessions, from the SMF registrations.
+async fn ue_context_in_smf_data(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+) -> Result<Json<UeContextInSmfData>, SbiError> {
+    if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
+        return Err(SbiError::new(
+            Cause::Other(StatusCode::NOT_FOUND, "USER_NOT_FOUND".into()),
+            format!("no subscription for {supi}"),
+        ));
+    }
+    let doc = smf_context(&udm, &supi, None).await?;
+    typed(doc).map(Json)
+}
+
+/// The UE context in SMF data of `supi`, from its SMF registrations at the
+/// UDR, for an SDM subscription's `ueConSmfDataSubFilter`, if any.
+pub(crate) async fn smf_context(udm: &Udm, supi: &str, filter: Option<&Value>) -> Result<Value, SbiError> {
+    let registrations = udm
+        .udr
+        .get(&format!("{supi}/context-data/smf-registrations"))
+        .await?
+        .and_then(|l| l.as_array().cloned())
+        .unwrap_or_default();
+    Ok(ue_context(&registrations, filter))
+}
+
+/// `UeContextInSmfData` from `SmfRegistration`s: an emergency PDU session
+/// is the emergency information, any other is in `pduSessions`; one with
+/// a PGW-C+SMF FQDN (EPS interworking) is in `pgwInfo` too. A
+/// `UeContextInSmfDataSubFilter` keeps the sessions of its DNNs and slices,
+/// and the emergency information only if `emergencyInd`.
+pub(crate) fn ue_context(registrations: &[Value], filter: Option<&Value>) -> Value {
+    let listed = |list: &str, value: &Value, same: &dyn Fn(&Value, &Value) -> bool| {
+        filter
+            .and_then(|f| f[list].as_array())
+            .filter(|l| !l.is_empty())
+            .is_none_or(|l| l.iter().any(|v| same(v, value)))
+    };
+    let same_dnn = |a: &Value, b: &Value| {
+        a.as_str()
+            .zip(b.as_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    };
+    let emergency_wanted = filter.is_none_or(|f| f["emergencyInd"] == Value::Bool(true));
+    let mut sessions = serde_json::Map::new();
+    let mut pgw_info = Vec::new();
+    let mut emergency = None;
+    for r in registrations {
+        let copy = |into: &mut serde_json::Map<String, Value>, from: &str, to: &str| {
+            if !r[from].is_null() {
+                into.insert(to.into(), r[from].clone());
+            }
+        };
+        if r["emergencyServices"] == Value::Bool(true) {
+            if emergency_wanted {
+                let mut info = serde_json::Map::new();
+                copy(&mut info, "pgwFqdn", "pgwFqdn");
+                copy(&mut info, "pgwIpAddr", "pgwIpAddress");
+                copy(&mut info, "smfInstanceId", "smfInstanceId");
+                copy(&mut info, "epdgInd", "epdgInd");
+                copy(&mut info, "plmnId", "plmnId");
+                emergency = Some(Value::Object(info));
+            }
+            continue;
+        }
+        if !listed("dnnList", &r["dnn"], &same_dnn) || !listed("snssaiList", &r["singleNssai"], &same_snssai) {
+            continue;
+        }
+        let Some(psi) = r["pduSessionId"].as_u64() else {
+            continue;
+        };
+        let mut session = serde_json::Map::new();
+        for field in ["dnn", "smfInstanceId", "plmnId", "singleNssai"] {
+            copy(&mut session, field, field);
+        }
+        sessions.insert(psi.to_string(), Value::Object(session));
+        if !r["pgwFqdn"].is_null() {
+            let mut info = serde_json::Map::new();
+            for field in [
+                "dnn",
+                "pgwFqdn",
+                "pgwIpAddr",
+                "plmnId",
+                "epdgInd",
+                "pcfId",
+                "registrationTime",
+            ] {
+                copy(&mut info, field, field);
+            }
+            pgw_info.push(Value::Object(info));
+        }
+    }
+    let mut doc = serde_json::Map::new();
+    if !sessions.is_empty() {
+        doc.insert("pduSessions".into(), Value::Object(sessions));
+    }
+    if !pgw_info.is_empty() {
+        doc.insert("pgwInfo".into(), Value::Array(pgw_info));
+    }
+    if let Some(info) = emergency {
+        doc.insert("emergencyInfo".into(), info);
+    }
+    Value::Object(doc)
 }
 
 /// `GET /{supi}/sm-data` (TS 29.503 §5.2.2.2.8), filtered by the
@@ -149,4 +261,69 @@ fn not_found(supi: &str, what: &str) -> SbiError {
         Cause::Other(StatusCode::NOT_FOUND, "DATA_NOT_FOUND".into()),
         format!("no {what} for {supi}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn the_ue_context_in_smf_data_of_smf_registrations() {
+        let plmn = json!({ "mcc": "001", "mnc": "01" });
+        let registrations = [
+            json!({ "smfInstanceId": "5f8e7c1a-0000-4000-8000-000000000001", "pduSessionId": 1, "dnn": "internet",
+                    "singleNssai": { "sst": 1 }, "plmnId": plmn }),
+            json!({ "smfInstanceId": "5f8e7c1a-0000-4000-8000-000000000002", "pduSessionId": 2, "dnn": "ims",
+                    "singleNssai": { "sst": 1, "sd": "00000A" }, "plmnId": plmn,
+                    "pgwFqdn": "pgw.example", "registrationTime": "2026-12-25T00:00:00Z" }),
+            json!({ "smfInstanceId": "5f8e7c1a-0000-4000-8000-000000000003", "pduSessionId": 3, "dnn": "sos",
+                    "singleNssai": { "sst": 1 }, "plmnId": plmn, "emergencyServices": true,
+                    "pgwIpAddr": { "ipv4Addr": "10.0.0.1" } }),
+        ];
+        let all = ue_context(&registrations, None);
+        assert_eq!(
+            all["pduSessions"]["1"],
+            json!({ "dnn": "internet", "smfInstanceId": "5f8e7c1a-0000-4000-8000-000000000001", "plmnId": plmn, "singleNssai": { "sst": 1 } })
+        );
+        assert_eq!(
+            all["pduSessions"]["2"]["smfInstanceId"],
+            "5f8e7c1a-0000-4000-8000-000000000002"
+        );
+        assert!(all["pduSessions"]["3"].is_null());
+        assert_eq!(
+            all["pgwInfo"],
+            json!([{ "dnn": "ims", "pgwFqdn": "pgw.example", "plmnId": plmn, "registrationTime": "2026-12-25T00:00:00Z" }])
+        );
+        assert_eq!(
+            all["emergencyInfo"],
+            json!({ "pgwIpAddress": { "ipv4Addr": "10.0.0.1" }, "smfInstanceId": "5f8e7c1a-0000-4000-8000-000000000003", "plmnId": plmn })
+        );
+        serde_json::from_value::<UeContextInSmfData>(all).unwrap();
+
+        let ims = ue_context(
+            &registrations,
+            Some(&json!({ "snssaiList": [{ "sst": 1, "sd": "00000a" }] })),
+        );
+        assert_eq!(
+            ims["pduSessions"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["2"]
+        );
+        assert!(ims["emergencyInfo"].is_null());
+        let internet = ue_context(
+            &registrations,
+            Some(&json!({ "dnnList": ["Internet"], "emergencyInd": true })),
+        );
+        assert_eq!(
+            internet["pduSessions"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["1"]
+        );
+        assert!(internet["pgwInfo"].is_null());
+        assert_eq!(
+            internet["emergencyInfo"]["smfInstanceId"],
+            "5f8e7c1a-0000-4000-8000-000000000003"
+        );
+        assert_eq!(ue_context(&[], None), json!({}));
+    }
 }

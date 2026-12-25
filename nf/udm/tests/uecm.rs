@@ -378,3 +378,68 @@ async fn registrations_the_subscription_does_not_allow() {
         .unwrap();
     assert_eq!(reg("002", "02").await, Ok(200), "a roaming partner");
 }
+
+/// The UE context in SMF data (TS 29.503 §5.2.2.2.7): the PDU sessions of
+/// the SMF registrations, read and monitored through Nudm_SDM; an SDM
+/// subscription to it is notified as SMFs register and deregister.
+#[tokio::test]
+async fn the_ue_context_in_smf_data_follows_the_smf_registrations() {
+    let (uecm, client, _stops) = start().await;
+    let sdm = uecm.replace("/nudm-uecm/v1", "/nudm-sdm/v2");
+    let (amf, mut notified) = sink().await;
+    let context = format!("{sdm}/{SUPI}/ue-context-in-smf-data");
+    let smf = "5f8e7c1a-0000-4000-8000-000000000002";
+    let plmn = json!({ "mcc": "001", "mnc": "01" });
+
+    let body = client.get::<Value>(&context).await.unwrap().body.unwrap();
+    assert_eq!(body, json!({}), "no PDU session yet");
+    let e = client
+        .get::<Value>(&format!("{sdm}/imsi-001019999999999/ue-context-in-smf-data"))
+        .await
+        .unwrap_err();
+    assert_eq!(problem(e), (404, Some("USER_NOT_FOUND".into())));
+
+    let subscription = json!({
+        "nfInstanceId": "5f8e7c1a-0000-4000-8000-000000000001",
+        "callbackReference": format!("{amf}/amf/sdm-change"),
+        "monitoredResourceUris": [format!("{sdm}/{SUPI}/ue-context-in-smf-data")],
+    });
+    let created = client
+        .post::<_, Value>(&format!("{sdm}/{SUPI}/sdm-subscriptions"), &subscription)
+        .await
+        .unwrap();
+    assert_eq!(created.status.as_u16(), 201);
+
+    let registration = json!({
+        "smfInstanceId": smf,
+        "pduSessionId": 5,
+        "singleNssai": { "sst": 1 },
+        "dnn": "internet",
+        "plmnId": plmn,
+    });
+    let session = format!("{uecm}/{SUPI}/registrations/smf-registrations/5");
+    client.put::<_, Value>(&session, &registration).await.unwrap();
+    let expected = json!({ "pduSessions": { "5": {
+        "dnn": "internet", "smfInstanceId": smf, "plmnId": plmn, "singleNssai": { "sst": 1 },
+    }}});
+    let body = client.get::<Value>(&context).await.unwrap().body.unwrap();
+    assert_eq!(body, expected);
+    let (path, body) = notified.recv().await.unwrap();
+    assert_eq!(path, "/amf/sdm-change");
+    assert_eq!(
+        body["notifyItems"][0]["resourceId"],
+        json!(format!("{sdm}/{SUPI}/ue-context-in-smf-data"))
+    );
+    assert_eq!(
+        body["notifyItems"][0]["changes"],
+        json!([{ "op": "REPLACE", "path": "", "newValue": expected }])
+    );
+
+    client.delete::<Value>(&session).await.unwrap();
+    let (_, body) = notified.recv().await.unwrap();
+    assert_eq!(
+        body["notifyItems"][0]["changes"][0]["newValue"],
+        json!({}),
+        "the session is gone"
+    );
+}

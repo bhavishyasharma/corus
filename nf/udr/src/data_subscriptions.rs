@@ -1,7 +1,8 @@
 //! Subscriptions to subscription data changes (TS 29.505
 //! `subscription-data/subs-to-notify`, `SubscriptionDataSubscriptions`):
 //! the UDM subscribes on behalf of its SDM subscribers, names the
-//! provisioned data it monitors, and the UDR notifies it of each change
+//! provisioned data (or the UE's SMF registrations, for the UE context in
+//! SMF data) it monitors, and the UDR notifies it of each change
 //! (`DataChangeNotify`), however the data changed: through the UDR, or
 //! written into the store by a provisioning tool. The notification carries
 //! the subscription, with the UDM's `sdmSubscription`, so that the UDM keeps
@@ -20,7 +21,9 @@ use axum::routing::{get, post};
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::SubscriptionDataSubscriptions;
 use corus_subscriber_store::Key;
-use corus_subscriber_store::resource::{AM_DATA, SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA};
+use corus_subscriber_store::resource::{
+    AM_DATA, CONTEXT_SMF_REGISTRATION, SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA,
+};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
@@ -123,17 +126,29 @@ async fn remove(State(udr): State<Arc<Udr>>, Path(id): Path<String>) -> Result<S
     }
 }
 
-/// Whether `resource` is provisioned data a subscription may monitor.
-fn provisioned(resource: &str) -> bool {
-    [AM_DATA, SMF_SELECTION_DATA, SM_DATA, SMS_DATA, SMS_MNG_DATA].contains(&resource)
+/// Whether `resource` is data a subscription may monitor: provisioned
+/// data, or an SMF registration.
+fn monitorable(resource: &str) -> bool {
+    [
+        AM_DATA,
+        SMF_SELECTION_DATA,
+        SM_DATA,
+        SMS_DATA,
+        SMS_MNG_DATA,
+        CONTEXT_SMF_REGISTRATION,
+    ]
+    .contains(&resource)
 }
 
-/// The monitored URI of `subscription` that covers `resource` of `ue_id`
-/// (`…/subscription-data/{ueId}/{servingPlmnId}/provisioned-data/…`), and
-/// the changed resource's URI: the resource itself, or the UE's whole
-/// provisioned data.
-fn covering(subscription: &Value, ue_id: &str, resource: &str) -> Option<String> {
-    let ue = format!("/subscription-data/{ue_id}/");
+/// The monitored URI of `subscription` that covers the changed `key`, and
+/// the changed resource's URI: provisioned data
+/// (`…/subscription-data/{ueId}/{servingPlmnId}/provisioned-data/…`), the
+/// resource itself or the UE's whole provisioned data; an SMF registration
+/// (`…/subscription-data/{ueId}/context-data/smf-registrations`), the
+/// registration of the PDU session.
+fn covering(subscription: &Value, key: &Key) -> Option<String> {
+    let ue = format!("/subscription-data/{}/", key.ue_id);
+    let resource = &*key.resource;
     subscription["monitoredResourceUris"]
         .as_array()?
         .iter()
@@ -141,7 +156,10 @@ fn covering(subscription: &Value, ue_id: &str, resource: &str) -> Option<String>
         .map(|u| u.trim_end_matches('/'))
         .filter(|u| u.contains(&ue))
         .find_map(|u| {
-            if u.ends_with(&format!("/provisioned-data/{resource}")) {
+            if resource == CONTEXT_SMF_REGISTRATION {
+                u.ends_with("/context-data/smf-registrations")
+                    .then(|| format!("{u}/{}", key.key))
+            } else if u.ends_with(&format!("/provisioned-data/{resource}")) {
                 Some(u.to_string())
             } else if u.ends_with("/provisioned-data") {
                 Some(format!("{u}/{resource}"))
@@ -151,9 +169,9 @@ fn covering(subscription: &Value, ue_id: &str, resource: &str) -> Option<String>
         })
 }
 
-/// Notify the subscribers to a changed resource, if it is provisioned data.
+/// Notify the subscribers to a changed resource, if it may be monitored.
 pub(crate) async fn notify(udr: &Arc<Udr>, key: &Key) {
-    if !provisioned(&key.resource) {
+    if !monitorable(&key.resource) {
         return;
     }
     // (callback, subscription, the changed resource's URI)
@@ -162,7 +180,7 @@ pub(crate) async fn notify(udr: &Arc<Udr>, key: &Key) {
         .lock()
         .values()
         .filter_map(|s| {
-            let uri = covering(s, &key.ue_id, &key.resource)?;
+            let uri = covering(s, key)?;
             Some((s["callbackReference"].as_str()?.to_string(), s.clone(), uri))
         })
         .collect();
@@ -211,17 +229,26 @@ mod tests {
         let s = json!({ "monitoredResourceUris": [
             "http://udr/nudr-dr/v2/subscription-data/imsi-1/00101/provisioned-data/sm-data",
             "http://udr/nudr-dr/v2/subscription-data/imsi-2/00101/provisioned-data",
+            "http://udr/nudr-dr/v2/subscription-data/imsi-2/context-data/smf-registrations",
         ]});
         assert_eq!(
-            covering(&s, "imsi-1", SM_DATA).as_deref(),
+            covering(&s, &Key::new("imsi-1", SM_DATA)).as_deref(),
             Some("http://udr/nudr-dr/v2/subscription-data/imsi-1/00101/provisioned-data/sm-data")
         );
-        assert_eq!(covering(&s, "imsi-1", AM_DATA), None);
+        assert_eq!(covering(&s, &Key::new("imsi-1", AM_DATA)), None);
         assert_eq!(
-            covering(&s, "imsi-2", AM_DATA).as_deref(),
+            covering(&s, &Key::new("imsi-2", AM_DATA)).as_deref(),
             Some("http://udr/nudr-dr/v2/subscription-data/imsi-2/00101/provisioned-data/am-data")
         );
-        assert_eq!(covering(&s, "imsi-3", SM_DATA), None);
-        assert!(!provisioned(corus_subscriber_store::resource::POLICY_SM_DATA));
+        assert_eq!(covering(&s, &Key::new("imsi-3", SM_DATA)), None);
+        assert_eq!(
+            covering(&s, &Key::new("imsi-2", CONTEXT_SMF_REGISTRATION).with_key("5")).as_deref(),
+            Some("http://udr/nudr-dr/v2/subscription-data/imsi-2/context-data/smf-registrations/5")
+        );
+        assert_eq!(
+            covering(&s, &Key::new("imsi-1", CONTEXT_SMF_REGISTRATION).with_key("5")),
+            None
+        );
+        assert!(!monitorable(corus_subscriber_store::resource::POLICY_SM_DATA));
     }
 }
