@@ -699,11 +699,13 @@ impl Registration {
     /// Stop heartbeats and deregister.
     pub async fn stop(self) {
         self.task.abort();
-        crate::nfstatus::remove_all(&self.client.client).await;
+        // Deregistered first: peers stop selecting it however long
+        // removing its subscriptions takes.
         match self.client.deregister(self.id).await {
             Ok(()) => tracing::info!(nf_instance_id = %self.id, "deregistered from the NRF"),
             Err(e) => tracing::warn!(nf_instance_id = %self.id, error = %e, "deregistering from the NRF failed"),
         }
+        crate::nfstatus::remove_all(&self.client.client).await;
     }
 }
 

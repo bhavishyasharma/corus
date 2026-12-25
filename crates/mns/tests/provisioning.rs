@@ -34,6 +34,8 @@ struct Probe {
     runs: Arc<Mutex<Vec<Cfg>>>,
     updates: Arc<Mutex<Vec<Cfg>>>,
     stopped: Arc<Mutex<u32>>,
+    /// How long the NF takes to stop once told to.
+    stopping: Duration,
 }
 
 impl Function for Probe {
@@ -59,8 +61,10 @@ impl Function for Probe {
     fn run(&self, config: Cfg, stop: BoxFuture<()>) -> BoxFuture<anyhow::Result<()>> {
         self.runs.lock().unwrap().push(config);
         let stopped = self.stopped.clone();
+        let stopping = self.stopping;
         Box::pin(async move {
             stop.await;
+            tokio::time::sleep(stopping).await;
             *stopped.lock().unwrap() += 1;
             Ok(())
         })
@@ -275,6 +279,46 @@ async fn an_em_configures_a_fresh_nf() {
         .unwrap();
     assert_eq!(r.status(), 204);
     wait_for(|| *again.stopped.lock().unwrap() == 1).await;
+}
+
+/// A stopping process waits for its NF to stop (to deregister from the
+/// NRF), rather than dropping it halfway.
+#[tokio::test]
+async fn the_process_waits_for_the_nf_to_stop() {
+    let probe = Probe {
+        stopping: Duration::from_millis(300),
+        ..Probe::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/ProvMnS/v19", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(host::serve(
+        probe.clone(),
+        host::Settings::default(),
+        Store::memory(),
+        listener,
+        None,
+        None,
+        async move {
+            let _ = rx.await;
+        },
+    ));
+    let r = reqwest::Client::new()
+        .put(format!("{base}/ManagedElement=ausf-0"))
+        .json(&ausf(7779, 5))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    wait_for(|| probe.runs.lock().unwrap().len() == 1).await;
+
+    tx.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    assert_eq!(
+        *probe.stopped.lock().unwrap(),
+        1,
+        "the NF had stopped when the host returned"
+    );
 }
 
 #[tokio::test(start_paused = true)]

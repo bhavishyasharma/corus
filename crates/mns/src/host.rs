@@ -223,7 +223,13 @@ pub trait Function: Send + Sync + 'static {
 struct Running<C> {
     config: C,
     stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
+
+/// How long a stopping process waits for its NF to stop: to deregister
+/// from the NRF and tell its peers. Below Kubernetes' default grace period
+/// (30 s) after SIGTERM.
+pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Hosts a [`Function`] behind its provisioning MnS.
 pub struct Host<F: Function> {
@@ -561,12 +567,12 @@ impl<F: Function> ManagedNf for Host<F> {
                         let _ = rx.await;
                     });
                     let task = self.function.run(config.clone(), stop);
-                    tokio::spawn(async move {
+                    let task = tokio::spawn(async move {
                         if let Err(e) = task.await {
                             tracing::error!(error = %format_args!("{e:#}"), "the NF stopped with an error");
                         }
                     });
-                    *running = Some(Running { config, stop: tx });
+                    *running = Some(Running { config, stop: tx, task });
                     drop(running);
                     self.report_id(ldn);
                 }
@@ -679,8 +685,14 @@ where
     }
     tracing::info!(class = F::CLASS, %local, "provisioning MnS ready");
     crate::serve(listener, mns.clone(), tls, shutdown).await?;
-    if let Some(r) = host.running.lock().expect("host lock").take() {
+    // The NF stops before the process exits, which would drop its task
+    // halfway: it deregisters from the NRF and tells its peers it goes.
+    let running = host.running.lock().expect("host lock").take();
+    if let Some(r) = running {
         let _ = r.stop.send(());
+        if tokio::time::timeout(STOP_GRACE, r.task).await.is_err() {
+            tracing::warn!(class = F::CLASS, grace = ?STOP_GRACE, "the NF did not stop in time");
+        }
     }
     Ok(())
 }
