@@ -1179,7 +1179,8 @@ where
     let amf = Amf::new(config)?;
     #[cfg(target_os = "linux")]
     {
-        let (addr, associations) = sctp::listen(amf.config.n2.bind).await?;
+        let (close_n2, close) = tokio::sync::watch::channel(false);
+        let (addr, associations) = sctp::listen_until(amf.config.n2.bind, close).await?;
         tracing::info!(%addr, "AMF serving N2");
         let sbi = tokio::net::TcpListener::bind(amf.config.sbi.bind)
             .await
@@ -1190,6 +1191,10 @@ where
             let _ = rx.wait_for(|stop| *stop).await;
         }));
         serve(amf, associations, shutdown).await;
+        // Its gNBs told its GUAMI is unavailable, its associations close:
+        // a gNB that does not act on AMF STATUS INDICATION still stops
+        // sending it UEs.
+        let _ = close_n2.send(true);
         let _ = stop_tx.send(true);
         sbi_task.await??;
         Ok(())

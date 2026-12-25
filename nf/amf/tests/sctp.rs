@@ -63,3 +63,76 @@ async fn ng_setup_over_sctp() {
         "{pdu:?}"
     );
 }
+
+/// A stopping AMF tells its gNBs its GUAMI is unavailable, then closes
+/// their associations, so that a gNB that does not act on AMF STATUS
+/// INDICATION still sends it no more UEs (TS 23.501 §5.21.2.2.1).
+#[tokio::test]
+async fn a_stopping_amf_closes_its_associations() {
+    let mut config = Config::default();
+    config.guami.mcc = "208".into();
+    config.guami.mnc = "93".into();
+    config.ausf.api_root = Some("http://127.0.0.1:1".into());
+    let amf = Amf::new(config).unwrap();
+
+    let (close_tx, close) = tokio::sync::watch::channel(false);
+    let (addr, associations) = match corus_amf::sctp::listen_until("127.0.0.1:0".parse().unwrap(), close).await {
+        Ok(listening) => listening,
+        Err(e) if std::env::var_os("CORUS_REQUIRE_SCTP").is_none() => {
+            eprintln!("skipping: no SCTP in this kernel ({e:#})");
+            return;
+        }
+        Err(e) => panic!("SCTP is required: {e:#}"),
+    };
+    let (stop_tx, stop) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(corus_amf::serve(amf, associations, async move {
+        let _ = stop.await;
+    }));
+
+    let gnb = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+    let association = gnb.connect(addr).await.unwrap();
+    let request = hex::decode(NG_SETUP_REQUEST).unwrap();
+    association
+        .send(&request, SendOptions::new().stream(0).ppid(60))
+        .await
+        .unwrap();
+    let next = || async {
+        tokio::time::timeout(Duration::from_secs(5), association.recv())
+            .await
+            .expect("the AMF answers or closes")
+    };
+    loop {
+        if let Ok(Some(NotificationOrData::Data(_))) = next().await {
+            break; // NG SETUP RESPONSE
+        }
+    }
+
+    // The AMF stops: AMF STATUS INDICATION, then its associations close.
+    stop_tx.send(()).unwrap();
+    served.await.unwrap();
+    close_tx.send(true).unwrap();
+    let mut told = false;
+    loop {
+        match next().await {
+            Ok(Some(NotificationOrData::Data(data))) => {
+                let pdu = corus_ngap::decode(&data.payload).unwrap();
+                told |= matches!(
+                    pdu,
+                    corus_ngap::NGAP_PDU::InitiatingMessage(corus_ngap::InitiatingMessage {
+                        value: corus_ngap::InitiatingMessageValue::Id_AMFStatusIndication(_),
+                        ..
+                    })
+                );
+            }
+            // The association's shutdown, once told.
+            Ok(Some(NotificationOrData::Notification(_))) if told => break,
+            Ok(Some(NotificationOrData::Notification(_))) => {}
+            // Its end.
+            Ok(None) | Err(_) => break,
+        }
+    }
+    assert!(
+        told,
+        "the gNB was told the AMF's GUAMI is unavailable before the association closed"
+    );
+}

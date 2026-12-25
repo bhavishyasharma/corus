@@ -8,7 +8,7 @@ use anyhow::Context;
 use oxirush_sctp::{
     ConnectedSocket, NotificationOrData, SackInfo, SendOptions, Socket, SocketOptions, SocketToAssociation,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{Association, N2Out};
 
@@ -36,6 +36,17 @@ fn prompt(options: SocketOptions<'_>, what: &str) {
 /// Listen on `addr` and yield an [`Association`] for each gNB that connects.
 /// Returns the address bound (useful with port 0) and the associations.
 pub async fn listen(addr: SocketAddr) -> anyhow::Result<(SocketAddr, mpsc::Receiver<Association>)> {
+    // Its sender dropped: never closed.
+    listen_until(addr, watch::channel(false).1).await
+}
+
+/// [`listen`], closing every association, and accepting no more, once
+/// `close` turns true: the AMF stops, and its gNBs select another AMF of
+/// its set for its UEs (TS 23.501 §5.21.2.2.1).
+pub async fn listen_until(
+    addr: SocketAddr,
+    close: watch::Receiver<bool>,
+) -> anyhow::Result<(SocketAddr, mpsc::Receiver<Association>)> {
     let socket = if addr.is_ipv4() {
         Socket::new_v4(SocketToAssociation::OneToOne)
     } else {
@@ -49,10 +60,14 @@ pub async fn listen(addr: SocketAddr) -> anyhow::Result<(SocketAddr, mpsc::Recei
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
         loop {
-            match listener.accept().await {
+            let accepted = tokio::select! {
+                accepted = listener.accept() => accepted,
+                () = closed(close.clone()) => break,
+            };
+            match accepted {
                 Ok((connection, peer)) => {
                     prompt(connection.options(), "association");
-                    tokio::spawn(association(Arc::new(connection), peer, tx.clone()));
+                    tokio::spawn(association(Arc::new(connection), peer, tx.clone(), close.clone()));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "accepting an SCTP association failed");
@@ -64,8 +79,21 @@ pub async fn listen(addr: SocketAddr) -> anyhow::Result<(SocketAddr, mpsc::Recei
     Ok((local, rx))
 }
 
-/// Bridge one SCTP association and its [`Association`] channels.
-async fn association(connection: Arc<ConnectedSocket>, peer: SocketAddr, associations: mpsc::Sender<Association>) {
+/// Complete once `close` turns true; never if its sender is gone first.
+async fn closed(mut close: watch::Receiver<bool>) {
+    if close.wait_for(|close| *close).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Bridge one SCTP association and its [`Association`] channels, until
+/// either end closes it.
+async fn association(
+    connection: Arc<ConnectedSocket>,
+    peer: SocketAddr,
+    associations: mpsc::Sender<Association>,
+    close: watch::Receiver<bool>,
+) {
     let (in_tx, in_rx) = mpsc::channel(64);
     let (out_tx, mut out_rx) = mpsc::channel::<N2Out>(64);
     let assoc = Association {
@@ -90,8 +118,16 @@ async fn association(connection: Arc<ConnectedSocket>, peer: SocketAddr, associa
         })
     };
 
+    let mut closing = std::pin::pin!(closed(close));
     loop {
-        match connection.recv().await {
+        let received = tokio::select! {
+            received = connection.recv() => received,
+            () = &mut closing => {
+                tracing::info!(%peer, "closing the N2 association: the AMF stops");
+                break;
+            }
+        };
+        match received {
             Ok(Some(NotificationOrData::Data(data))) => {
                 if data.ppid != NGAP_PPID {
                     tracing::debug!(%peer, ppid = data.ppid, "non-NGAP payload ignored");
