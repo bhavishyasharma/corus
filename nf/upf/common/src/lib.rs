@@ -755,100 +755,6 @@ impl DownlinkRule {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn layouts_match_repr_c() {
-        assert_eq!(core::mem::size_of::<UplinkRule>(), UplinkRule::SIZE);
-        assert_eq!(core::mem::size_of::<DownlinkRule>(), DownlinkRule::SIZE);
-        assert_eq!(core::mem::size_of::<FlowKey>(), FlowKey::SIZE);
-        assert_eq!(core::mem::size_of::<FlowPolicerKey>(), FlowPolicerKey::SIZE);
-        assert_eq!(core::mem::size_of::<FlowValue>(), FlowValue::SIZE);
-        assert_eq!(core::mem::size_of::<Steer>(), Steer::SIZE);
-        assert_eq!(core::mem::size_of::<N6Tunnel>(), N6Tunnel::SIZE);
-        assert_eq!(core::mem::size_of::<Redundant>(), Redundant::SIZE);
-        let r = Redundant {
-            sequence: 7,
-            teid: 9,
-            gnb_ipv4: 10,
-            outer6: 1,
-            rqi: 1,
-            ppi: 0x83,
-            tos: 4,
-            gnb_ipv6: [6; 16],
-        };
-        assert_eq!(Redundant::from_bytes(&r.to_bytes()), r);
-        assert_eq!(core::mem::size_of::<N6Endpoint>(), N6Endpoint::SIZE);
-        assert_eq!(core::mem::size_of::<N6Endpoint6>(), N6Endpoint6::SIZE);
-        assert_eq!(core::mem::size_of::<RedirectKey>(), RedirectKey::SIZE);
-        assert_eq!(core::mem::size_of::<Policer>(), Policer::SIZE);
-        assert_eq!(core::mem::size_of::<PacketRates>(), PacketRates::SIZE);
-        let mut rates = PacketRates::default();
-        rates.downlink[1] = RateWindow {
-            max: 10,
-            unit_ns: 60_000_000_000,
-            start_ns: 5,
-            count: 3,
-            initial: 2,
-            initial_end_ns: 9,
-        };
-        assert_eq!(PacketRates::from_bytes(&rates.to_bytes()), rates);
-        assert_eq!(&rates.to_bytes()[3 * 48..3 * 48 + 8], &10u64.to_ne_bytes());
-        let key = FlowKey {
-            session: be_key([10, 45, 0, 2]),
-            remote: remote_v4([10, 201, 0, 2]),
-            port: be_port(5000),
-            proto: 17,
-            _pad: 0,
-        };
-        assert_eq!(
-            key.to_bytes(),
-            [
-                10, 45, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 201, 0, 2, 0x13, 0x88, 17, 0
-            ]
-        );
-        let up = UplinkRule {
-            ue_ipv4: be_key([10, 45, 0, 2]),
-            action: ACTION_FORWARD,
-            qfi: 1,
-            flows: 1,
-            toward_ue: 1,
-            session: 7,
-            ethernet: 0,
-            ue_ipv6: be_key6([0xfd, 0, 0, 0x45, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
-            n6_tunnel: 3,
-            access: 0,
-            _pad: [0; 3],
-        };
-        assert_eq!(UplinkRule::from_bytes(&up.to_bytes()), up);
-        let down = DownlinkRule {
-            action: ACTION_FORWARD,
-            qfi: 1,
-            flows: 1,
-            tos: 0xb8,
-            teid: be_key(0x77u32.to_be_bytes()),
-            gnb_ipv4: be_key([10, 200, 0, 2]),
-            n3_ipv4: be_key([10, 200, 0, 1]),
-            ifindex: 3,
-            dmac: [2, 0, 0, 0, 0, 2],
-            smac: [2, 0, 0, 0, 0, 1],
-            session: 7,
-            outer6: 1,
-            rqi: 1,
-            ppi: PPI_PRESENT | 5,
-            non_ip: 1,
-            gnb_ipv6: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
-            n3_ipv6: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-        };
-        assert_eq!(DownlinkRule::from_bytes(&down.to_bytes()), down);
-        assert_eq!(down.far_end(), "2001:db8::2".parse::<core::net::IpAddr>().unwrap());
-        // Field offsets as repr(C) lays them out.
-        assert_eq!(&down.to_bytes()[4..8], &[0, 0, 0, 0x77]);
-    }
-}
-
 /// Traffic forwarded for one UE: the IP packets' octets and count, per
 /// direction. Per CPU in the map; userspace adds the CPUs' values up.
 #[repr(C)]
@@ -1239,5 +1145,99 @@ impl Policer {
             },
             gbr: w(8),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layouts_match_repr_c() {
+        assert_eq!(core::mem::size_of::<UplinkRule>(), UplinkRule::SIZE);
+        assert_eq!(core::mem::size_of::<DownlinkRule>(), DownlinkRule::SIZE);
+        assert_eq!(core::mem::size_of::<FlowKey>(), FlowKey::SIZE);
+        assert_eq!(core::mem::size_of::<FlowPolicerKey>(), FlowPolicerKey::SIZE);
+        assert_eq!(core::mem::size_of::<FlowValue>(), FlowValue::SIZE);
+        assert_eq!(core::mem::size_of::<Steer>(), Steer::SIZE);
+        assert_eq!(core::mem::size_of::<N6Tunnel>(), N6Tunnel::SIZE);
+        assert_eq!(core::mem::size_of::<Redundant>(), Redundant::SIZE);
+        let r = Redundant {
+            sequence: 7,
+            teid: 9,
+            gnb_ipv4: 10,
+            outer6: 1,
+            rqi: 1,
+            ppi: 0x83,
+            tos: 4,
+            gnb_ipv6: [6; 16],
+        };
+        assert_eq!(Redundant::from_bytes(&r.to_bytes()), r);
+        assert_eq!(core::mem::size_of::<N6Endpoint>(), N6Endpoint::SIZE);
+        assert_eq!(core::mem::size_of::<N6Endpoint6>(), N6Endpoint6::SIZE);
+        assert_eq!(core::mem::size_of::<RedirectKey>(), RedirectKey::SIZE);
+        assert_eq!(core::mem::size_of::<Policer>(), Policer::SIZE);
+        assert_eq!(core::mem::size_of::<PacketRates>(), PacketRates::SIZE);
+        let mut rates = PacketRates::default();
+        rates.downlink[1] = RateWindow {
+            max: 10,
+            unit_ns: 60_000_000_000,
+            start_ns: 5,
+            count: 3,
+            initial: 2,
+            initial_end_ns: 9,
+        };
+        assert_eq!(PacketRates::from_bytes(&rates.to_bytes()), rates);
+        assert_eq!(&rates.to_bytes()[3 * 48..3 * 48 + 8], &10u64.to_ne_bytes());
+        let key = FlowKey {
+            session: be_key([10, 45, 0, 2]),
+            remote: remote_v4([10, 201, 0, 2]),
+            port: be_port(5000),
+            proto: 17,
+            _pad: 0,
+        };
+        assert_eq!(
+            key.to_bytes(),
+            [
+                10, 45, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 201, 0, 2, 0x13, 0x88, 17, 0
+            ]
+        );
+        let up = UplinkRule {
+            ue_ipv4: be_key([10, 45, 0, 2]),
+            action: ACTION_FORWARD,
+            qfi: 1,
+            flows: 1,
+            toward_ue: 1,
+            session: 7,
+            ethernet: 0,
+            ue_ipv6: be_key6([0xfd, 0, 0, 0x45, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+            n6_tunnel: 3,
+            access: 0,
+            _pad: [0; 3],
+        };
+        assert_eq!(UplinkRule::from_bytes(&up.to_bytes()), up);
+        let down = DownlinkRule {
+            action: ACTION_FORWARD,
+            qfi: 1,
+            flows: 1,
+            tos: 0xb8,
+            teid: be_key(0x77u32.to_be_bytes()),
+            gnb_ipv4: be_key([10, 200, 0, 2]),
+            n3_ipv4: be_key([10, 200, 0, 1]),
+            ifindex: 3,
+            dmac: [2, 0, 0, 0, 0, 2],
+            smac: [2, 0, 0, 0, 0, 1],
+            session: 7,
+            outer6: 1,
+            rqi: 1,
+            ppi: PPI_PRESENT | 5,
+            non_ip: 1,
+            gnb_ipv6: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            n3_ipv6: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        };
+        assert_eq!(DownlinkRule::from_bytes(&down.to_bytes()), down);
+        assert_eq!(down.far_end(), "2001:db8::2".parse::<core::net::IpAddr>().unwrap());
+        // Field offsets as repr(C) lays them out.
+        assert_eq!(&down.to_bytes()[4..8], &[0, 0, 0, 0x77]);
     }
 }
