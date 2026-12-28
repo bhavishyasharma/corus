@@ -1,7 +1,7 @@
 //! The `Nudm_SubscriberDataManagement` service (TS 29.503 §5.2, §6.1): the
 //! subscription data the AMF and SMF need, read from the UDR.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Router;
@@ -9,13 +9,13 @@ use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
-    NudmSdmAccessAndMobilitySubscriptionData, NudmSdmSmfSelectionSubscriptionData,
+    Nssai, NudmSdmAccessAndMobilitySubscriptionData, NudmSdmSmfSelectionSubscriptionData,
     NudmSdmSmsManagementSubscriptionData, NudmSdmSmsSubscriptionData, SessionManagementSubscriptionData,
-    UeContextInSmfData, UeContextInSmsfData,
+    SubscriptionDataSets, UeContextInAmfData, UeContextInSmfData, UeContextInSmsfData,
 };
 use http::StatusCode;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::Udm;
 
@@ -23,6 +23,12 @@ pub const BASE_PATH: &str = "/nudm-sdm/v2";
 
 pub fn router(udm: Arc<Udm>) -> Router {
     Router::new()
+        .route(&format!("{BASE_PATH}/{{supi}}"), get(data_sets))
+        .route(&format!("{BASE_PATH}/{{supi}}/nssai"), get(nssai))
+        .route(
+            &format!("{BASE_PATH}/{{supi}}/ue-context-in-amf-data"),
+            get(ue_context_in_amf_data),
+        )
         .route(&format!("{BASE_PATH}/{{supi}}/am-data"), get(am_data))
         .route(&format!("{BASE_PATH}/{{supi}}/smf-select-data"), get(smf_select_data))
         .route(&format!("{BASE_PATH}/{{supi}}/sm-data"), get(sm_data))
@@ -41,6 +47,87 @@ pub fn router(udm: Arc<Udm>) -> Router {
 
 type Params = Query<HashMap<String, String>>;
 
+/// `GetDataSets` (`GET /{supi}`): the data sets `dataset-names` lists (two
+/// or more), each as its own resource serves it for the other query
+/// parameters. One there is no data for, or that this UDM does not keep, is
+/// left out; 404 `DATA_NOT_FOUND` if that leaves none.
+async fn data_sets(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+    Query(q): Params,
+) -> Result<Json<SubscriptionDataSets>, SbiError> {
+    let Some(names) = q.get("dataset-names") else {
+        return Err(
+            SbiError::new(Cause::MandatoryQueryParamMissing, "dataset-names is missing")
+                .with_invalid_param("dataset-names", "missing"),
+        );
+    };
+    let names: Vec<&str> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    let unique: HashSet<_> = names.iter().collect();
+    if names.len() < 2 || unique.len() != names.len() {
+        return Err(SbiError::new(
+            Cause::InvalidQueryParam,
+            "dataset-names needs two or more distinct names",
+        )
+        .with_invalid_param("dataset-names", "fewer than two, or repeated"));
+    }
+    let slice = single_nssai(&q)?;
+    require_user(&udm, &supi).await?;
+    let mut sets = serde_json::Map::new();
+    for name in names {
+        let (attribute, doc) = match name {
+            "AM" => {
+                let doc = match provisioned(&udm, &supi, &q, "am-data").await? {
+                    Some(doc) => Some(served_am_data(&udm, &supi, &q, doc).await),
+                    None => None,
+                };
+                ("amData", doc)
+            }
+            "SMF_SEL" => (
+                "smfSelData",
+                provisioned(&udm, &supi, &q, "smf-selection-subscription-data").await?,
+            ),
+            "SM" => {
+                let entries = provisioned(&udm, &supi, &q, "sm-data")
+                    .await?
+                    .map(|doc| filter_sm_data(&doc, slice.as_ref(), q.get("dnn").map(String::as_str)))
+                    .filter(|entries| !entries.is_empty());
+                ("smData", entries.map(Value::Array))
+            }
+            "SMS_SUB" => ("smsSubsData", provisioned(&udm, &supi, &q, "sms-data").await?),
+            "SMS_MNG" => ("smsMngData", provisioned(&udm, &supi, &q, "sms-mng-data").await?),
+            "UEC_AMF" => ("uecAmfData", Some(amf_context(&udm, &supi).await?)),
+            "UEC_SMF" => ("uecSmfData", Some(smf_context(&udm, &supi, None).await?)),
+            "UEC_SMSF" => (
+                "uecSmsfData",
+                Some(crate::smsf_registration::smsf_context(&udm, &supi).await?),
+            ),
+            _ => continue,
+        };
+        if let Some(doc) = doc {
+            sets.insert(attribute.into(), doc);
+        }
+    }
+    if sets.is_empty() {
+        return Err(not_found(&supi, "data set asked for"));
+    }
+    typed(Value::Object(sets)).map(Json)
+}
+
+/// `GetNSSAI` (`GET /{supi}/nssai`): the UE's subscribed slices, from its
+/// access and mobility data for the serving PLMN.
+async fn nssai(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+    Query(q): Params,
+) -> Result<Json<Nssai>, SbiError> {
+    let mut doc = fetch(&udm, &supi, &q, "am-data").await?;
+    match doc["nssai"].take() {
+        Value::Null => Err(not_found(&supi, "subscribed NSSAI")),
+        nssai => typed(nssai).map(Json),
+    }
+}
+
 /// `GET /{supi}/am-data` (TS 29.503 §5.2.2.2.4).
 async fn am_data(
     State(udm): State<Arc<Udm>>,
@@ -48,9 +135,13 @@ async fn am_data(
     Query(q): Params,
 ) -> Result<Json<NudmSdmAccessAndMobilitySubscriptionData>, SbiError> {
     let doc = fetch(&udm, &supi, &q, "am-data").await?;
+    typed(served_am_data(&udm, &supi, &q, doc).await).map(Json)
+}
+
+/// The UDR's access and mobility data as an AMF that reads it is served it.
+async fn served_am_data(udm: &Udm, supi: &str, q: &HashMap<String, String>, doc: Value) -> Value {
     let plmn = q.get("plmn-id").and_then(|p| serde_json::from_str::<Value>(p).ok());
-    let doc = crate::ue_update::am_data(&udm, &supi, plmn.as_ref(), doc, crate::ue_update::Purpose::Get).await;
-    typed(doc).map(Json)
+    crate::ue_update::am_data(udm, supi, plmn.as_ref(), doc, crate::ue_update::Purpose::Get).await
 }
 
 /// `GET /{supi}/sms-data` (TS 29.503 §5.2.2.2.11): for the AMF.
@@ -83,18 +174,52 @@ async fn smf_select_data(
     typed(doc).map(Json)
 }
 
+/// 404 `USER_NOT_FOUND` unless `supi` has a subscription.
+async fn require_user(udm: &Udm, supi: &str) -> Result<(), SbiError> {
+    match udm.udr.get(&format!("{supi}/identity-data")).await? {
+        Some(_) => Ok(()),
+        None => Err(crate::uecm::user_not_found(supi)),
+    }
+}
+
+/// `GET /{supi}/ue-context-in-amf-data`: the AMF registered for the UE.
+async fn ue_context_in_amf_data(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+) -> Result<Json<UeContextInAmfData>, SbiError> {
+    require_user(&udm, &supi).await?;
+    typed(amf_context(&udm, &supi).await?).map(Json)
+}
+
+/// `UeContextInAmfData` from the AMF's registration for 3GPP access, empty
+/// if there is none or the AMF has purged the UE's context.
+async fn amf_context(udm: &Udm, supi: &str) -> Result<Value, SbiError> {
+    let registration = udm
+        .udr
+        .get(&format!("{supi}/context-data/amf-3gpp-access"))
+        .await?
+        .filter(|r| r["purgeFlag"] != true);
+    let Some(registration) = registration else {
+        return Ok(json!({}));
+    };
+    let mut doc = json!({ "amfInfo": [{
+        "amfInstanceId": registration["amfInstanceId"],
+        "guami": registration["guami"],
+        "accessType": "3GPP_ACCESS",
+    }] });
+    if !registration["epsInterworkingInfo"].is_null() {
+        doc["epsInterworkingInfo"] = registration["epsInterworkingInfo"].clone();
+    }
+    Ok(doc)
+}
+
 /// `GET /{supi}/ue-context-in-smf-data` (TS 29.503 §5.2.2.2.7): the
 /// UE's PDU sessions, from the SMF registrations.
 async fn ue_context_in_smf_data(
     State(udm): State<Arc<Udm>>,
     Path(supi): Path<String>,
 ) -> Result<Json<UeContextInSmfData>, SbiError> {
-    if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
-        return Err(SbiError::new(
-            Cause::Other(StatusCode::NOT_FOUND, "USER_NOT_FOUND".into()),
-            format!("no subscription for {supi}"),
-        ));
-    }
+    require_user(&udm, &supi).await?;
     let doc = smf_context(&udm, &supi, None).await?;
     typed(doc).map(Json)
 }
@@ -104,9 +229,7 @@ async fn ue_context_in_smsf_data(
     State(udm): State<Arc<Udm>>,
     Path(supi): Path<String>,
 ) -> Result<Json<UeContextInSmsfData>, SbiError> {
-    if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
-        return Err(crate::uecm::user_not_found(&supi));
-    }
+    require_user(&udm, &supi).await?;
     let doc = crate::smsf_registration::smsf_context(&udm, &supi).await?;
     typed(doc).map(Json)
 }
@@ -210,18 +333,24 @@ async fn sm_data(
     Query(q): Params,
 ) -> Result<Json<Vec<SessionManagementSubscriptionData>>, SbiError> {
     let doc = fetch(&udm, &supi, &q, "sm-data").await?;
-    let nssai: Option<Value> = match q.get("single-nssai") {
-        Some(raw) => Some(serde_json::from_str(raw).map_err(|e| {
-            SbiError::new(Cause::InvalidQueryParam, format!("single-nssai: {e}"))
-                .with_invalid_param("single-nssai", "not a JSON S-NSSAI")
-        })?),
-        None => None,
-    };
+    let nssai = single_nssai(&q)?;
     let entries = filter_sm_data(&doc, nssai.as_ref(), q.get("dnn").map(String::as_str));
     if entries.is_empty() {
         return Err(not_found(&supi, "session management data"));
     }
     typed(Value::Array(entries)).map(Json)
+}
+
+/// The `single-nssai` query parameter (JSON), if given.
+fn single_nssai(q: &HashMap<String, String>) -> Result<Option<Value>, SbiError> {
+    q.get("single-nssai")
+        .map(|raw| {
+            serde_json::from_str(raw).map_err(|e| {
+                SbiError::new(Cause::InvalidQueryParam, format!("single-nssai: {e}"))
+                    .with_invalid_param("single-nssai", "not a JSON S-NSSAI")
+            })
+        })
+        .transpose()
 }
 
 /// The entries of session management data (`[SessionManagementSubscriptionData]`)
@@ -250,14 +379,23 @@ pub(crate) fn serving_plmn(plmn: Option<&Value>, supi: &str) -> String {
 }
 
 /// Read a provisioned data set for the serving PLMN (`plmn-id` query
-/// parameter, as JSON) from the UDR.
+/// parameter, as JSON) from the UDR, or 404 `DATA_NOT_FOUND`.
 async fn fetch(udm: &Udm, supi: &str, q: &HashMap<String, String>, resource: &str) -> Result<Value, SbiError> {
-    let plmn = q.get("plmn-id").and_then(|p| serde_json::from_str::<Value>(p).ok());
-    let plmn = serving_plmn(plmn.as_ref(), supi);
-    udm.udr
-        .provisioned(supi, &plmn, resource)
+    provisioned(udm, supi, q, resource)
         .await?
         .ok_or_else(|| not_found(supi, resource))
+}
+
+/// As [`fetch`], `None` if the UDR has none.
+async fn provisioned(
+    udm: &Udm,
+    supi: &str,
+    q: &HashMap<String, String>,
+    resource: &str,
+) -> Result<Option<Value>, SbiError> {
+    let plmn = q.get("plmn-id").and_then(|p| serde_json::from_str::<Value>(p).ok());
+    let plmn = serving_plmn(plmn.as_ref(), supi);
+    udm.udr.provisioned(supi, &plmn, resource).await
 }
 
 pub(crate) fn same_snssai(a: &Value, b: &Value) -> bool {
@@ -281,8 +419,6 @@ fn not_found(supi: &str, what: &str) -> SbiError {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]

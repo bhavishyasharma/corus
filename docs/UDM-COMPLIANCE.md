@@ -189,15 +189,22 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
 
 ## P3: Subscriber data management (TS 29.503 §5.2)
 
-- [ ] **D11** The remaining data sets the AMF may ask for: `GET
+- [x] **D11** The remaining data sets the AMF may ask for: `GET
   /{supi}/nssai` (`Nssai`, with `plmn-id`), `GET /{supi}` with
   `dataset-names` (several data sets at once, TS 23.502 §4.2.2.2.2
-  step 14b), and `ue-context-in-amf-data`.
+  step 14b), and `ue-context-in-amf-data`. Done: the NSSAI is that of
+  the UE's `am-data`; the UE context in AMF data is the AMF's 3GPP access
+  registration, until it is purged; `dataset-names` takes `AM`,
+  `SMF_SEL`, `SM` (with `single-nssai` and `dnn`), `SMS_SUB`, `SMS_MNG`,
+  `UEC_AMF`, `UEC_SMF` and `UEC_SMSF`, and leaves out what the UDM does
+  not keep. The corus AMF still reads its data sets one by one. `nssai`
+  and `ue-context-in-amf-data` cannot be monitored yet (D12).
 - [ ] **D12** SDM subscriptions (§5.2.2.3, §5.2.2.5, `SdmSubscription`):
   `expires` honoured and answered (the UDM's choice), `Modify` (PATCH)
   to extend it, `immediateReport` (the current data in the 201's
   `reportList`), `implicitUnsubscribe`, `uniqueSubscription`; a GPSI as
-  `ueId`; the user checked before the resources.
+  `ueId`; the user checked before the resources; `nssai` and
+  `ue-context-in-amf-data` monitored.
 - [ ] **D13** Shared data (§5.2.2.2.15, §5.2.2.3.3): `GET /shared-data`
   and `/shared-data/{id}`, shared data subscriptions, and
   `sharedDataIds` in `am-data`/`sm-data`. Needs shared data in the store
