@@ -557,3 +557,102 @@ async fn pei_update_dereg_amf_and_all_registrations() {
         "no longer registered"
     );
 }
+
+/// An SMSF's registration for 3GPP access: created, replaced, updated by
+/// its set, read by GPSI and as the UE context in SMSF data (whose
+/// subscriber is notified), and removed only by whom it still names.
+#[tokio::test]
+async fn the_smsf_registers_for_3gpp_access() {
+    let (uecm, client, _stops, store, _) = start_with_store().await;
+    let profile = Profile {
+        msisdn: Some("15550000001".into()),
+        ..Default::default()
+    };
+    set_profile(&store, SUPI, &profile).await.unwrap();
+    let sdm = uecm.replace("/nudm-uecm/v1", "/nudm-sdm/v2");
+    let (nf, mut notified) = sink().await;
+    let url = format!("{uecm}/{SUPI}/registrations/smsf-3gpp-access");
+    let context = format!("{sdm}/{SUPI}/ue-context-in-smsf-data");
+    let plmn = json!({ "mcc": "001", "mnc": "01" });
+    let (a, b) = (
+        "5f8e7c1a-0000-4000-8000-00000000000a",
+        "5f8e7c1a-0000-4000-8000-00000000000b",
+    );
+    let set = |n: u8| format!("set{n}.smsfset.5gc.mnc001.mcc001");
+    let etag = |r: &corus_sbi::client::SbiResponse<Value>| r.headers["etag"].to_str().unwrap().to_string();
+
+    let e = client.get::<Value>(&url).await.unwrap_err();
+    assert_eq!(problem(e), (404, Some("CONTEXT_NOT_FOUND".into())));
+    let e = client.delete::<Value>(&url).await.unwrap_err();
+    assert_eq!(problem(e), (404, Some("CONTEXT_NOT_FOUND".into())));
+    let body = client.get::<Value>(&context).await.unwrap().body.unwrap();
+    assert_eq!(body, json!({}));
+    let e = client
+        .put::<_, Value>(&url, &json!({ "smsfInstanceId": a }))
+        .await
+        .unwrap_err();
+    assert_eq!(problem(e), (400, Some("MANDATORY_IE_MISSING".into())));
+    let unknown = url.replace(SUPI, "imsi-001019999999999");
+    let registration = json!({ "smsfInstanceId": a, "smsfSetId": set(1), "plmnId": plmn });
+    let e = client.put::<_, Value>(&unknown, &registration).await.unwrap_err();
+    assert_eq!(problem(e), (404, Some("USER_NOT_FOUND".into())));
+
+    let subscription = json!({
+        "nfInstanceId": "5f8e7c1a-0000-4000-8000-000000000001",
+        "callbackReference": format!("{nf}/sdm-change"),
+        "monitoredResourceUris": [context],
+    });
+    client
+        .post::<_, Value>(&format!("{sdm}/{SUPI}/sdm-subscriptions"), &subscription)
+        .await
+        .unwrap();
+
+    let first = client.put::<_, Value>(&url, &registration).await.unwrap();
+    assert_eq!(first.status.as_u16(), 201);
+    assert!(
+        first.headers["location"]
+            .to_str()
+            .unwrap()
+            .ends_with("/smsf-3gpp-access")
+    );
+    let info = json!({ "smsfInfo3GppAccess": { "smsfInstanceId": a, "smsfSetId": set(1), "plmnId": plmn } });
+    let (_, body) = notified.recv().await.unwrap();
+    assert_eq!(body["notifyItems"][0]["resourceId"], context.as_str());
+    assert_eq!(body["notifyItems"][0]["changes"][0]["newValue"], info);
+    let body = client.get::<Value>(&context).await.unwrap().body.unwrap();
+    assert_eq!(body, info);
+
+    // The same SMSF again: another registration, with another ETag.
+    let second = client.put::<_, Value>(&url, &registration).await.unwrap();
+    assert_eq!(second.status.as_u16(), 200);
+    assert_ne!(etag(&first), etag(&second));
+    let stale = client.with_header(http::header::IF_MATCH, etag(&first));
+    assert_eq!(problem(stale.delete::<Value>(&url).await.unwrap_err()).0, 412);
+
+    // An update: from an SMSF of the set, not from any other.
+    let patch = |set_id: String| json!({ "smsfInstanceId": b, "smsfSetId": set_id });
+    let e = client.merge_patch::<_, Value>(&url, &patch(set(2))).await.unwrap_err();
+    assert_eq!(problem(e).0, 422);
+    client.merge_patch::<_, Value>(&url, &patch(set(1))).await.unwrap();
+    let names = "registration-dataset-names=SMSF_3GPP,AMF_3GPP";
+    let sets = client
+        .get::<Value>(&format!("{uecm}/msisdn-15550000001/registrations?{names}"))
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(sets["smsf3Gpp"]["smsfInstanceId"], b);
+    let by_gpsi = url.replace(SUPI, "msisdn-15550000001");
+    let body = client.get::<Value>(&by_gpsi).await.unwrap().body.unwrap();
+    assert_eq!(body, sets["smsf3Gpp"]);
+
+    let third = client.put::<_, Value>(&url, &registration).await.unwrap();
+    let e = client
+        .delete::<Value>(&format!("{url}?smsf-set-id={}", set(2)))
+        .await
+        .unwrap_err();
+    assert_eq!(problem(e).0, 422);
+    let current = client.with_header(http::header::IF_MATCH, etag(&third));
+    current.delete::<Value>(&url).await.unwrap();
+    assert_eq!(problem(client.get::<Value>(&url).await.unwrap_err()).0, 404);
+}

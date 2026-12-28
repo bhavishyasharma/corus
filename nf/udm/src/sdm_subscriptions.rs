@@ -1,7 +1,8 @@
 //! Subscriptions to changes of subscription data (`Nudm_SDM` Subscribe and
 //! Unsubscribe, TS 29.503), such as an SMF's to the
 //! session management data of a PDU session's slice and DNN, or an AMF's
-//! to the UE context in SMF data (the UE's SMF registrations).
+//! to the UE context in SMF or SMSF data (the UE's SMF registrations, its
+//! SMSF's).
 //!
 //! The UDM subscribes in turn at the UDR (TS 29.505
 //! `subscription-data/subs-to-notify`), with the SDM subscription in it:
@@ -28,6 +29,10 @@ use crate::ue_update::{self, Purpose};
 /// The SDM resource of the UE context in SMF data, made of the UE's SMF
 /// registrations at the UDR (`context-data/smf-registrations`).
 const SMF_CONTEXT: &str = "ue-context-in-smf-data";
+
+/// That of the UE context in SMSF data, made of its SMSF's registration
+/// (`context-data/smsf-3gpp-access`).
+const SMSF_CONTEXT: &str = "ue-context-in-smsf-data";
 
 /// Where the UDR notifies this UDM of data changes.
 const DATA_CHANGE_PATH: &str = "/nudm-sdm-callback/v2/data-change";
@@ -96,6 +101,8 @@ async fn subscribe(
         let name = resource.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
         let at_udr = if name == SMF_CONTEXT {
             format!("{supi}/context-data/smf-registrations")
+        } else if name == SMSF_CONTEXT {
+            crate::smsf_registration::resource(&supi)
         } else if let Some(data) = udr_resource(name) {
             format!("{supi}/{plmn}/provisioned-data/{data}")
         } else {
@@ -158,6 +165,8 @@ async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> S
         let resource_id = item["resourceId"].as_str().unwrap_or_default();
         let name = if resource_id.contains("/context-data/smf-registrations/") {
             SMF_CONTEXT
+        } else if resource_id.ends_with("/context-data/smsf-3gpp-access") {
+            SMSF_CONTEXT
         } else if let Some(name) = resource_id.rsplit('/').next().and_then(sdm_resource) {
             name
         } else {
@@ -171,15 +180,20 @@ async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> S
             .find(|u| u.trim_end_matches('/').ends_with(&format!("/{name}")))
             .map_or_else(|| format!("{BASE_PATH}/{supi}/{name}"), str::to_string);
         let mut changes = Vec::new();
-        if name == SMF_CONTEXT {
-            // A PDU session's registration changed: the UE context as a
-            // whole, as it is now.
-            match crate::sdm::smf_context(&udm, supi, sdm.get("ueConSmfDataSubFilter")).await {
+        if name == SMF_CONTEXT || name == SMSF_CONTEXT {
+            // A registration changed: the UE context as a whole, as it is
+            // now.
+            let doc = if name == SMF_CONTEXT {
+                crate::sdm::smf_context(&udm, supi, sdm.get("ueConSmfDataSubFilter")).await
+            } else {
+                crate::smsf_registration::smsf_context(&udm, supi).await
+            };
+            match doc {
                 Ok(doc) => items.push(json!({
                     "resourceId": resource,
                     "changes": [{ "op": "REPLACE", "path": "", "newValue": doc }],
                 })),
-                Err(e) => tracing::warn!(%supi, error = %e, "reading the UE context in SMF data failed"),
+                Err(e) => tracing::warn!(%supi, error = %e, resource = name, "reading the UE context failed"),
             }
             continue;
         }

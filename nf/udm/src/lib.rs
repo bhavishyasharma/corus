@@ -18,6 +18,7 @@ pub mod ee;
 pub mod managed;
 pub mod sdm;
 pub mod sdm_subscriptions;
+pub mod smsf_registration;
 pub mod suci;
 pub mod udr;
 pub mod ue_update;
@@ -189,6 +190,7 @@ where
             .merge(sdm_subscriptions::router(udm.clone()))
             .merge(uecm::router(udm.clone()))
             .merge(withdrawal::router(udm.clone()))
+            .merge(smsf_registration::router(udm.clone()))
             .merge(ee::router(udm)),
         shutdown,
     )

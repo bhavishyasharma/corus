@@ -14,9 +14,9 @@ pub struct Config {
     /// The service centre address the SMSF delivers messages from (its
     /// digits, international).
     pub sc_address: String,
-    /// A fixed UDM apiRoot, for SMS management subscription data. If
-    /// unset, the UDM is discovered through the NRF; without either, every
-    /// UE may send and receive.
+    /// A fixed UDM apiRoot, for SMS management subscription data and the
+    /// SMSF's registration for each UE. If unset, the UDM is discovered
+    /// through the NRF; without either, every UE may send and receive.
     pub udm_api_root: Option<String>,
     /// A fixed AMF apiRoot. If unset, each UE's AMF is found through the
     /// NRF by its instance ID.

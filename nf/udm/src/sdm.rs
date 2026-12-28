@@ -11,7 +11,7 @@ use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
     NudmSdmAccessAndMobilitySubscriptionData, NudmSdmSmfSelectionSubscriptionData,
     NudmSdmSmsManagementSubscriptionData, NudmSdmSmsSubscriptionData, SessionManagementSubscriptionData,
-    UeContextInSmfData,
+    UeContextInSmfData, UeContextInSmsfData,
 };
 use http::StatusCode;
 use serde::de::DeserializeOwned;
@@ -31,6 +31,10 @@ pub fn router(udm: Arc<Udm>) -> Router {
         .route(
             &format!("{BASE_PATH}/{{supi}}/ue-context-in-smf-data"),
             get(ue_context_in_smf_data),
+        )
+        .route(
+            &format!("{BASE_PATH}/{{supi}}/ue-context-in-smsf-data"),
+            get(ue_context_in_smsf_data),
         )
         .with_state(udm)
 }
@@ -92,6 +96,18 @@ async fn ue_context_in_smf_data(
         ));
     }
     let doc = smf_context(&udm, &supi, None).await?;
+    typed(doc).map(Json)
+}
+
+/// `GET /{supi}/ue-context-in-smsf-data`: the SMSF registered for the UE.
+async fn ue_context_in_smsf_data(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+) -> Result<Json<UeContextInSmsfData>, SbiError> {
+    if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
+        return Err(crate::uecm::user_not_found(&supi));
+    }
+    let doc = crate::smsf_registration::smsf_context(&udm, &supi).await?;
     typed(doc).map(Json)
 }
 

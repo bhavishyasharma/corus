@@ -8,7 +8,8 @@
 //! transfer, class SMS); for another number, it keeps the message (up to a
 //! limit) and delivers it when that number registers. The sender gets
 //! RP-ACK, or RP-ERROR if it may not send. What a UE may send and receive
-//! is its SMS management subscription data from the UDM.
+//! is its SMS management subscription data from the UDM, where the SMSF
+//! registers as serving the UE (Nudm_UECM) while SMS is active.
 
 pub mod config;
 pub mod managed;
@@ -43,6 +44,8 @@ pub struct UeContext {
     /// The AMF's AMF Set, from its binding indication (TS 29.500 §6.12):
     /// where SMS go when that AMF is gone (ADR 0024).
     pub amf_set: Option<String>,
+    /// This SMSF's registration for the UE at the UDM, if it has one.
+    pub registration: Option<UdmRegistration>,
     /// Whether it may send (MO) and receive (MT) SMS.
     pub mo: bool,
     pub mt: bool,
@@ -52,6 +55,13 @@ pub struct UeContext {
     pub next_mr: u8,
     /// Deliveries awaiting the UE's RP-ACK: the sender, by TI.
     pub in_flight: HashMap<u8, String>,
+}
+
+/// The SMSF's registration for a UE at the UDM (TS 29.503 §5.3.2.2.5).
+#[derive(Debug, Clone)]
+pub struct UdmRegistration {
+    /// Its entity tag, by which only this registration is removed.
+    pub etag: Option<String>,
 }
 
 /// A message for a number, as kept: the sender's MSISDN and its

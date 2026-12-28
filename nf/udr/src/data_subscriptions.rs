@@ -1,8 +1,8 @@
 //! Subscriptions to subscription data changes (TS 29.505
 //! `subscription-data/subs-to-notify`, `SubscriptionDataSubscriptions`):
 //! the UDM subscribes on behalf of its SDM subscribers, names the
-//! provisioned data (or the UE's SMF registrations, for the UE context in
-//! SMF data) it monitors, and the UDR notifies it of each change
+//! provisioned data (or the UE's SMF or SMSF registrations, for the UE
+//! context in SMF or SMSF data) it monitors, and the UDR notifies it of each change
 //! (`DataChangeNotify`), however the data changed: through the UDR, or
 //! written into the store by a provisioning tool. The notification carries
 //! the subscription, with the UDM's `sdmSubscription`, so that the UDM keeps
@@ -22,7 +22,7 @@ use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::SubscriptionDataSubscriptions;
 use corus_subscriber_store::Key;
 use corus_subscriber_store::resource::{
-    AM_DATA, CONTEXT_SMF_REGISTRATION, SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA,
+    AM_DATA, CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
@@ -127,7 +127,7 @@ async fn remove(State(udr): State<Arc<Udr>>, Path(id): Path<String>) -> Result<S
 }
 
 /// Whether `resource` is data a subscription may monitor: provisioned
-/// data, or an SMF registration.
+/// data, or an SMF or SMSF registration.
 fn monitorable(resource: &str) -> bool {
     [
         AM_DATA,
@@ -136,6 +136,7 @@ fn monitorable(resource: &str) -> bool {
         SMS_DATA,
         SMS_MNG_DATA,
         CONTEXT_SMF_REGISTRATION,
+        CONTEXT_SMSF_3GPP_ACCESS,
     ]
     .contains(&resource)
 }
@@ -159,6 +160,8 @@ fn covering(subscription: &Value, key: &Key) -> Option<String> {
             if resource == CONTEXT_SMF_REGISTRATION {
                 u.ends_with("/context-data/smf-registrations")
                     .then(|| format!("{u}/{}", key.key))
+            } else if resource == CONTEXT_SMSF_3GPP_ACCESS {
+                u.ends_with("/context-data/smsf-3gpp-access").then(|| u.to_string())
             } else if u.ends_with(&format!("/provisioned-data/{resource}")) {
                 Some(u.to_string())
             } else if u.ends_with("/provisioned-data") {
@@ -241,6 +244,15 @@ mod tests {
             Some("http://udr/nudr-dr/v2/subscription-data/imsi-2/00101/provisioned-data/am-data")
         );
         assert_eq!(covering(&s, &Key::new("imsi-3", SM_DATA)), None);
+        let smsf = "http://udr/nudr-dr/v2/subscription-data/imsi-4/context-data/smsf-3gpp-access";
+        assert_eq!(
+            covering(
+                &json!({ "monitoredResourceUris": [smsf] }),
+                &Key::new("imsi-4", CONTEXT_SMSF_3GPP_ACCESS)
+            )
+            .as_deref(),
+            Some(smsf)
+        );
         assert_eq!(
             covering(&s, &Key::new("imsi-2", CONTEXT_SMF_REGISTRATION).with_key("5")).as_deref(),
             Some("http://udr/nudr-dr/v2/subscription-data/imsi-2/context-data/smf-registrations/5")

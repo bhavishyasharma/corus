@@ -96,6 +96,20 @@ async fn identity_and_context_data() {
             Err(ClientError::Problem(p)) if p.status == StatusCode::BAD_REQUEST
         ));
 
+        // The SMSF's: created, replaced, deleted.
+        let smsf = format!("{base}/{supi}/context-data/smsf-3gpp-access");
+        assert!(not_found(c.get::<Value>(&smsf).await), "{name}");
+        let registration = json!({
+            "smsfInstanceId": uuid::Uuid::new_v4().to_string(),
+            "plmnId": { "mcc": "001", "mnc": "01" },
+        });
+        for status in [StatusCode::CREATED, StatusCode::NO_CONTENT] {
+            assert_eq!(c.put::<_, Value>(&smsf, &registration).await.unwrap().status, status);
+        }
+        assert_eq!(c.get::<Value>(&smsf).await.unwrap().body.unwrap(), registration);
+        c.delete::<Value>(&smsf).await.unwrap();
+        assert!(not_found(c.get::<Value>(&smsf).await), "{name}");
+
         // An EE subscription, with its AMF subscriptions.
         let ees = format!("{base}/{supi}/context-data/ee-subscriptions");
         assert!(not_found(c.get::<Value>(&ees).await), "{name}");

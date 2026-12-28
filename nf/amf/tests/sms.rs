@@ -11,6 +11,7 @@ use common::*;
 use corus_nas::gmm::{GmmBody, GmmMessage, iei, payload_container_type};
 use corus_nas::security::header_type;
 use corus_nas::sms::{Address, Cp, CpBody, Deliver, Rp, Submit, pack_gsm7, unpack_gsm7};
+use corus_nas::types::{MobileIdentity, Ngksi};
 
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..300 {
@@ -71,6 +72,62 @@ fn submit(to: &str, text: &str) -> Cp {
 
 const SMSF: &str = "sc-address = \"15550000000\"";
 
+/// The SMSF's registration for the UE, as the UDM keeps it.
+async fn smsf_registration(core: &Core) -> Option<serde_json::Value> {
+    core.store
+        .get(&corus_udr::store::Key::new(SUPI, "context-smsf-3gpp-access"))
+        .await
+        .unwrap()
+}
+
+/// A UE that deregisters loses its SMS context, and the SMSF its
+/// registration at the UDM; but not one that has replaced it.
+#[tokio::test]
+async fn deregistration_ends_the_smsfs_registration() {
+    for replaced in [false, true] {
+        let core = Core::start_with_smsf(SMSF).await;
+        let smsf = core.smsf.as_ref().unwrap();
+        let mut gnb = core.connect().await;
+        assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+        let mut ue = Ue::new(0);
+        ue.sms = true;
+        let (amf_id, accept) = register(&mut gnb, &mut ue).await;
+        let mut other = smsf_registration(&core).await.expect("registered");
+        if replaced {
+            other["smsfInstanceId"] = serde_json::json!("5f8e7c1a-0000-4000-8000-000000000009");
+            let key = corus_udr::store::Key::new(SUPI, "context-smsf-3gpp-access");
+            core.store.put(&key, other.clone()).await.unwrap();
+        }
+        let MobileIdentity::Guti(guti) = MobileIdentity::decode(accept.ies.get(iei::GUTI).unwrap()).unwrap() else {
+            panic!("no 5G-GUTI")
+        };
+        let request = GmmMessage::new(GmmBody::DeregistrationRequestUeOriginating {
+            deregistration_type: 0x01,
+            ngksi: Ngksi { mapped: false, ksi: 0 },
+            mobile_identity: MobileIdentity::Guti(guti),
+        });
+        let nas = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &request);
+        gnb.uplink_nas(amf_id, RAN_ID, nas).await;
+        gnb.downlink().await;
+        gnb.expect_release().await;
+        gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+        until("the SMS context gone", || smsf.ue_count() == 0).await;
+        if replaced {
+            // Time for a deregistration that should not remove it.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(smsf_registration(&core).await, Some(other), "another SMSF's stays");
+            continue;
+        }
+        for _ in 0..100 {
+            if smsf_registration(&core).await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(smsf_registration(&core).await, None);
+    }
+}
+
 #[tokio::test]
 async fn sms_to_itself() {
     let core = Core::start_with_smsf(SMSF).await;
@@ -85,6 +142,9 @@ async fn sms_to_itself() {
     };
     assert_eq!(result, &[0x09], "3GPP access, SMS over NAS allowed");
     assert_eq!(smsf.ue_count(), 1);
+    let at_udm = smsf_registration(&core).await.expect("the SMSF registered at the UDM");
+    assert_eq!(at_udm["smsfInstanceId"], smsf.nf_instance_id.to_string());
+    assert_eq!(at_udm["plmnId"], serde_json::json!({ "mcc": "001", "mnc": "01" }));
 
     send(&gnb, &mut ue, amf_id, &submit(MSISDN, "hello corus")).await;
     // The SMSF's CP-ACK, its delivery to the UE (a transaction of its own,

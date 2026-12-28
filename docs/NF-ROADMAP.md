@@ -157,11 +157,11 @@ When an NF lands, move it to "Done" with the commit, and update
   SMS-SUBMIT to an MSISDN registered for SMS becomes an SMS-DELIVER to that
   UE (TS 23.040); for any other number it is kept and delivered when the
   number registers. MO and MT are allowed by the UDM's `sms-mng-data`.
+  While a UE's SMS is active the SMSF is registered for it at the UDM
+  (UDM D10 in [UDM-COMPLIANCE.md](UDM-COMPLIANCE.md)).
 - **Limits:** no external SMS-SC or interworking (SGd, E), no status
   reports or concatenation handling beyond passing the user data through,
-  kept messages in memory, no retransmission timers (TC1M), no UECM
-  registration of the SMSF at the UDM (UDM D10 in
-  [UDM-COMPLIANCE.md](UDM-COMPLIANCE.md)). UERANSIM sends no SMS: tested in
+  kept messages in memory, no retransmission timers (TC1M). UERANSIM sends no SMS: tested in
   process.
 
 ### 5. 5G-EIR: Equipment Identity Register

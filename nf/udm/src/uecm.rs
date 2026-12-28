@@ -64,19 +64,19 @@ pub fn router(udm: Arc<Udm>) -> Router {
         .with_state(udm)
 }
 
-fn user_not_found(ue_id: &str) -> SbiError {
+pub(crate) fn user_not_found(ue_id: &str) -> SbiError {
     SbiError::new(
         Cause::Other(StatusCode::NOT_FOUND, "USER_NOT_FOUND".into()),
         format!("no subscription for {ue_id}"),
     )
 }
 
-fn context_not_found(what: String) -> SbiError {
+pub(crate) fn context_not_found(what: String) -> SbiError {
     SbiError::new(Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()), what)
 }
 
 /// `http(s)://{authority}` of a request, for Location.
-fn origin(headers: &HeaderMap, uri: &Uri) -> String {
+pub(crate) fn origin(headers: &HeaderMap, uri: &Uri) -> String {
     let authority = uri
         .authority()
         .map(ToString::to_string)
@@ -397,7 +397,7 @@ async fn get_registration(State(udm): State<Arc<Udm>>, Path(supi): Path<String>)
 }
 
 /// A request body as `T`, else 400 with the IE in question.
-fn parse<T: serde::de::DeserializeOwned>(body: &Value, name: &str) -> Result<T, SbiError> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(body: &Value, name: &str) -> Result<T, SbiError> {
     serde_json::from_value(body.clone()).map_err(|e| {
         let cause = if e.to_string().starts_with("missing field") {
             Cause::MandatoryIeMissing
@@ -461,8 +461,8 @@ async fn dereg_amf(
 
 /// `GetRegistrations` (`GET /{ueId}/registrations`): the UE's registration
 /// data sets named by `registration-dataset-names` (two or more), by SUPI
-/// or GPSI. Of them the UDM keeps `AMF_3GPP` and `SMF_PDU_SESSIONS`, the
-/// latter for the `single-nssai` and `dnn` given; 404 `CONTEXT_NOT_FOUND`
+/// or GPSI. Of them the UDM keeps `AMF_3GPP`, `SMSF_3GPP` and
+/// `SMF_PDU_SESSIONS`, the last for the `single-nssai` and `dnn` given; 404 `CONTEXT_NOT_FOUND`
 /// if none of those asked for is there.
 async fn get_registrations(
     State(udm): State<Arc<Udm>>,
@@ -498,6 +498,11 @@ async fn get_registrations(
         && let Some(amf) = udm.udr.get(&format!("{supi}/context-data/amf-3gpp-access")).await?
     {
         sets.insert("amf3Gpp".into(), amf);
+    }
+    if names.contains(&"SMSF_3GPP")
+        && let Some(smsf) = udm.udr.get(&crate::smsf_registration::resource(&supi)).await?
+    {
+        sets.insert("smsf3Gpp".into(), smsf);
     }
     if names.contains(&"SMF_PDU_SESSIONS") {
         let list: Vec<Value> = udm

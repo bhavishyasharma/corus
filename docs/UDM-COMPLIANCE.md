@@ -174,11 +174,18 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   none in a context transfer); with `ueReachableInd` `NOT_REACHABLE` the
   new AMF is asked for no immediate reachability report. The EE
   `CHANGE_OF_SUPI_PEI_ASSOCIATION` event stays with D15.
-- [ ] **D10** SMSF registration for 3GPP access (TS 29.503 §5.3.2.2.5,
+- [x] **D10** SMSF registration for 3GPP access (TS 29.503 §5.3.2.2.5,
   `registrations/smsf-3gpp-access` PUT, GET, PATCH, DELETE; UDR
   `context-data/smsf-3gpp-access`) and `ue-context-in-smsf-data`. Needs
   the SMSF to register (NF-ROADMAP §4 "no UECM registration of the SMSF
   at the UDM"); MT SMS routing (`send-routing-info-sm`) follows from it.
+  Done: the SMSF registers at each activation (a refusal or failure fails
+  the activation) and deregisters at deactivation, with `If-Match` on the
+  registration's `ETag`, so that it never removes the registration of an
+  SMSF that replaced it. The registration is in `GetRegistrations`, and
+  `ue-context-in-smsf-data` can be monitored as D8's can. Not yet:
+  `send-routing-info-sm`; `ueMemoryAvailableInd` is taken and has no
+  effect; non-3GPP access.
 
 ## P3: Subscriber data management (TS 29.503 §5.2)
 

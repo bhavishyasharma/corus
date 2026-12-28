@@ -12,11 +12,13 @@ pub const SM_DATA: &str = "sm-data";
 pub const SMS_DATA: &str = "sms-data";
 pub const SMS_MNG_DATA: &str = "sms-mng-data";
 /// Context data (TS 29.505 `context-data/…`), which NFs write: the AMF
-/// registered for 3GPP access, the SMF registered for each PDU session
+/// registered for 3GPP access, the SMSF registered for it, the SMF
+/// registered for each PDU session
 /// (keyed by the PDU session ID), and the UE's event exposure
 /// subscriptions, each keyed by its ID, with the AMF subscriptions made for
 /// each.
 pub const CONTEXT_AMF_3GPP_ACCESS: &str = "context-amf-3gpp-access";
+pub const CONTEXT_SMSF_3GPP_ACCESS: &str = "context-smsf-3gpp-access";
 pub const CONTEXT_SMF_REGISTRATION: &str = "context-smf-registration";
 pub const CONTEXT_EE_SUBSCRIPTION: &str = "context-ee-subscription";
 pub const CONTEXT_EE_AMF_SUBSCRIPTIONS: &str = "context-ee-amf-subscriptions";
