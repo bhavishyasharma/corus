@@ -1194,15 +1194,16 @@ where
             let _ = rx.wait_for(|stop| *stop).await;
         }));
         serve(amf, associations, shutdown).await;
-        // Its gNBs told its GUAMI is unavailable, its associations close:
-        // a gNB that does not act on AMF STATUS INDICATION still stops
+        // Its gNBs told its GUAMI is unavailable, its associations close: a
+        // gNB that does not act on AMF STATUS INDICATION still stops
         // sending it UEs.
         let _ = close_n2.send(true);
-        let _ = stop_tx.send(true);
-        let stopped = sbi_task.await;
-        // The process does not exit before its gNBs know it is gone.
         close_n2.closed().await;
-        stopped??;
+        // Only then does it leave the NRF: NFs that find it gone turn to
+        // another AMF of its set, which pages its UEs, and a gNB still
+        // associated with this one would send it their answers.
+        let _ = stop_tx.send(true);
+        sbi_task.await??;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]

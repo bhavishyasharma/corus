@@ -124,8 +124,11 @@ UDM (SDM change and deregistration notifications) and the UDSF (Record
 expiry notifications).
 
 **Planned removal** (TS 23.501 §5.21.2.2.1). An AMF that is stopped
-(SIGTERM) sends AMF STATUS INDICATION with its GUAMI unavailable and
-deregisters from the NRF. gNBs then send new UEs to the others. It names
+(SIGTERM) sends AMF STATUS INDICATION with its GUAMI unavailable, closes
+its N2 associations and, once they have closed, deregisters from the NRF.
+gNBs then send new UEs to the others. The NRF comes last: an NF that finds
+the AMF gone there turns to another of the set, which pages the UE, and a
+gNB still associated with the first would send it the UE's answer. It names
 no backup AMF: the backup AMF name is per GUAMI and configured
 (TS 23.501 §5.21.2.3), and the AMF's managed objects have no attribute
 for it; the gNB selects another AMF of the set by the GUAMI's set.
