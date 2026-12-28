@@ -1161,6 +1161,15 @@ PY
   # AMF's is the current TA), so they make a mobility registration update.
   ran gnb touch /tmp/gnb2
   wait_for "the second gNB set up NG with both AMFs" ng_setups 4
+  # The second UE's T3512 (20 s) must not expire while its cell goes away:
+  # UERANSIM's UE, its cell changed in the middle of a registration update,
+  # deregisters itself and comes back without its sessions. So it is
+  # connected first, and released with the first UE: its T3512 starts anew.
+  ue2_ip=$(k -n ran logs ueransim -c ue 2>/dev/null | sed -n 's/.*TUN interface\[[a-z0-9]*, \(10\.45\.[0-9.]*\)\].*/\1/p' \
+    | awk -F. '$3 < 128' | grep -vxF "$ue_ip" | tail -1)
+  [ -n "$ue2_ip" ] || fail "the second UE has no internet session"
+  ue2_pinged() { vm ping -c 1 -W 3 "$ue2_ip" >/dev/null; }
+  wait_for "the data network pinged the second UE before the move" ue2_pinged
   go_idle "$GNB1" || fail "the UE did not go to CM-IDLE before the move"
   ran gnb sh -c 'kill -INT "$(cat /tmp/gnb1.pid)"'
   wait_for "the UE made a mobility registration update" logged amf "registration_type=2"
@@ -1355,9 +1364,8 @@ SET_UE=""
 if [ -n "${ATTACHED:-}" ] && [ -n "$KEPT" ]; then
   SET_UE=imsi-001010000000002
   GNB2=$(ran gnb nr-cli --dump | awk 'tolower($0) ~ /gnb/' | grep -vxF "$GNB1" | head -1)
-  ue2_ip=$(k -n ran logs ueransim -c ue 2>/dev/null | sed -n 's/.*TUN interface\[[a-z0-9]*, \(10\.45\.[0-9.]*\)\].*/\1/p' \
-    | awk -F. '$3 < 128' | grep -vxF "$ue_ip" | tail -1)
-  [ -n "$ue2_ip" ] || fail "the second UE has no internet session"
+  # Its session works while its AMF is there.
+  wait_for "the data network pinged the second UE, served by the first AMF" ue2_pinged
   # Just after one of its periodic registration updates, CM-IDLE: the
   # most time before its next (T3512, 20 s).
   updates=$(count amf "registration updated.*$SET_UE")
