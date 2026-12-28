@@ -188,6 +188,9 @@ pub(crate) async fn purge(udm: &Udm, supi: &str, callback: &str) -> Result<(), S
         registration["purgeFlag"] = json!(true);
         udm.udr.put(&path, &registration).await?;
         unwatch(udm, supi).await?;
+        if let Some(amf) = registration["amfInstanceId"].as_str() {
+            crate::sdm_subscriptions::end_implicit(udm, supi, amf).await;
+        }
     }
     Ok(())
 }

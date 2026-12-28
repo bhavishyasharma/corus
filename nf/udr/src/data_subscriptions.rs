@@ -1,28 +1,31 @@
 //! Subscriptions to subscription data changes (TS 29.505
 //! `subscription-data/subs-to-notify`, `SubscriptionDataSubscriptions`):
 //! the UDM subscribes on behalf of its SDM subscribers, names the
-//! provisioned data (or the UE's SMF or SMSF registrations, for the UE
-//! context in SMF or SMSF data) it monitors, and the UDR notifies it of each change
+//! provisioned data (or the UE's AMF, SMF or SMSF registrations, for the UE
+//! context in AMF, SMF or SMSF data) it monitors, and the UDR notifies it of each change
 //! (`DataChangeNotify`), however the data changed: through the UDR, or
 //! written into the store by a provisioning tool. The notification carries
 //! the subscription, with the UDM's `sdmSubscription`, so that the UDM keeps
-//! no state of its own for it.
+//! no state of its own for it. A subscription ends at its `expiry`, if it
+//! has one.
 //!
 //! Like the policy data subscriptions ([`crate::subscriptions`]), these are
 //! kept in the UDR's memory.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::SubscriptionDataSubscriptions;
+use chrono::{DateTime, Utc};
+use corus_sbi::{Cause, Json, SbiError, apply_patch};
+use corus_sbi_models::{PatchItem, SubscriptionDataSubscriptions};
 use corus_subscriber_store::Key;
 use corus_subscriber_store::resource::{
-    AM_DATA, CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA,
+    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, SM_DATA, SMF_SELECTION_DATA,
+    SMS_DATA, SMS_MNG_DATA,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
@@ -34,11 +37,11 @@ pub fn router(udr: Arc<Udr>) -> Router {
     Router::new()
         .route(
             &format!("{BASE_PATH}/subscription-data/subs-to-notify"),
-            post(create).get(query),
+            post(create).get(query).delete(remove_multiple),
         )
         .route(
             &format!("{BASE_PATH}/subscription-data/subs-to-notify/{{subsId}}"),
-            get(read).delete(remove),
+            get(read).patch(modify).delete(remove),
         )
         .with_state(udr)
 }
@@ -47,13 +50,25 @@ fn not_found(id: &str) -> SbiError {
     SbiError::without_cause(StatusCode::NOT_FOUND, format!("no subscription data subscription {id}"))
 }
 
-/// `SubscriptionDataSubscriptions` (create).
-async fn create(
-    State(udr): State<Arc<Udr>>,
-    headers: HeaderMap,
-    uri: Uri,
-    Json(mut body): Json<Value>,
-) -> Result<Response, SbiError> {
+/// The subscriptions, without those that have expired.
+fn live(udr: &Udr) -> MutexGuard<'_, HashMap<String, Value>> {
+    let now = Utc::now();
+    let mut subscriptions = udr.data_subscriptions.lock();
+    subscriptions.retain(|id, s| {
+        let expired = s["expiry"]
+            .as_str()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .is_some_and(|t| t <= now);
+        if expired {
+            tracing::info!(subscription = %id, "subscription data subscription expired");
+        }
+        !expired
+    });
+    subscriptions
+}
+
+/// Check a `SubscriptionDataSubscriptions` against its model.
+fn check(body: &Value) -> Result<(), SbiError> {
     let s: SubscriptionDataSubscriptions = serde_json::from_value(body.clone()).map_err(|e| {
         let cause = if e.to_string().starts_with("missing field") {
             Cause::MandatoryIeMissing
@@ -68,6 +83,17 @@ async fn create(
                 .with_invalid_param("/monitoredResourceUris", "empty"),
         );
     }
+    Ok(())
+}
+
+/// `SubscriptionDataSubscriptions` (create).
+async fn create(
+    State(udr): State<Arc<Udr>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(mut body): Json<Value>,
+) -> Result<Response, SbiError> {
+    check(&body)?;
     let id = uuid::Uuid::new_v4().to_string();
     body["subscriptionId"] = json!(id);
     tracing::info!(
@@ -75,7 +101,7 @@ async fn create(
         resources = ?body["monitoredResourceUris"],
         "subscription data subscription created"
     );
-    udr.data_subscriptions.lock().insert(id.clone(), body.clone());
+    live(&udr).insert(id.clone(), body.clone());
     let authority = uri
         .authority()
         .map(ToString::to_string)
@@ -97,8 +123,7 @@ async fn query(
         SbiError::new(Cause::MandatoryQueryParamMissing, "ue-id is missing").with_invalid_param("ue-id", "missing")
     })?;
     Ok(Json(
-        udr.data_subscriptions
-            .lock()
+        live(&udr)
             .values()
             .filter(|s| s["ueId"].as_str() == Some(ue_id))
             .cloned()
@@ -107,17 +132,59 @@ async fn query(
 }
 
 async fn read(State(udr): State<Arc<Udr>>, Path(id): Path<String>) -> Result<Json<Value>, SbiError> {
-    udr.data_subscriptions
-        .lock()
-        .get(&id)
-        .cloned()
-        .map(Json)
-        .ok_or_else(|| not_found(&id))
+    live(&udr).get(&id).cloned().map(Json).ok_or_else(|| not_found(&id))
+}
+
+/// `ModifysubscriptionDataSubscription`: a JSON Patch.
+async fn modify(
+    State(udr): State<Arc<Udr>>,
+    Path(id): Path<String>,
+    Json(ops): Json<Vec<PatchItem>>,
+) -> Result<StatusCode, SbiError> {
+    let mut subscriptions = live(&udr);
+    let current = subscriptions.get_mut(&id).ok_or_else(|| not_found(&id))?;
+    let mut patched: Value = apply_patch(current, &ops)?;
+    check(&patched)?;
+    patched["subscriptionId"] = json!(id);
+    *current = patched;
+    tracing::info!(subscription = %id, "subscription data subscription modified");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `RemoveMultipleSubscriptionDataSubscriptions` (`?ue-id=`): the UE's
+/// subscriptions; with `nf-instance-id`, only the SDM subscriptions of
+/// that NF, and with `implicit-unsubscribe-indication`, only those to end
+/// with its registration (`implicitUnsubscribe`).
+async fn remove_multiple(
+    State(udr): State<Arc<Udr>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<StatusCode, SbiError> {
+    let ue_id = params.get("ue-id").ok_or_else(|| {
+        SbiError::new(Cause::MandatoryQueryParamMissing, "ue-id is missing").with_invalid_param("ue-id", "missing")
+    })?;
+    let set = |name: &str| params.get(name).is_some_and(|v| v == "true");
+    let nf = params.get("nf-instance-id").filter(|_| !set("delete-all-nfs"));
+    let implicit = set("implicit-unsubscribe-indication");
+    live(&udr).retain(|id, s| {
+        let sdm = &s["sdmSubscription"];
+        let remove = s["ueId"].as_str() == Some(ue_id)
+            && nf.is_none_or(|nf| {
+                sdm["nfInstanceId"]
+                    .as_str()
+                    .is_some_and(|of| of.eq_ignore_ascii_case(nf))
+            })
+            && (!implicit || sdm["implicitUnsubscribe"] == true);
+        if remove {
+            tracing::info!(subscription = %id, "subscription data subscription deleted");
+        }
+        !remove
+    });
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `RemovesubscriptionDataSubscriptions`.
 async fn remove(State(udr): State<Arc<Udr>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
-    match udr.data_subscriptions.lock().remove(&id) {
+    match live(&udr).remove(&id) {
         Some(_) => {
             tracing::info!(subscription = %id, "subscription data subscription deleted");
             Ok(StatusCode::NO_CONTENT)
@@ -127,7 +194,7 @@ async fn remove(State(udr): State<Arc<Udr>>, Path(id): Path<String>) -> Result<S
 }
 
 /// Whether `resource` is data a subscription may monitor: provisioned
-/// data, or an SMF or SMSF registration.
+/// data, or an AMF, SMF or SMSF registration.
 fn monitorable(resource: &str) -> bool {
     [
         AM_DATA,
@@ -135,6 +202,7 @@ fn monitorable(resource: &str) -> bool {
         SM_DATA,
         SMS_DATA,
         SMS_MNG_DATA,
+        CONTEXT_AMF_3GPP_ACCESS,
         CONTEXT_SMF_REGISTRATION,
         CONTEXT_SMSF_3GPP_ACCESS,
     ]
@@ -160,6 +228,8 @@ fn covering(subscription: &Value, key: &Key) -> Option<String> {
             if resource == CONTEXT_SMF_REGISTRATION {
                 u.ends_with("/context-data/smf-registrations")
                     .then(|| format!("{u}/{}", key.key))
+            } else if resource == CONTEXT_AMF_3GPP_ACCESS {
+                u.ends_with("/context-data/amf-3gpp-access").then(|| u.to_string())
             } else if resource == CONTEXT_SMSF_3GPP_ACCESS {
                 u.ends_with("/context-data/smsf-3gpp-access").then(|| u.to_string())
             } else if u.ends_with(&format!("/provisioned-data/{resource}")) {
@@ -178,9 +248,7 @@ pub(crate) async fn notify(udr: &Arc<Udr>, key: &Key) {
         return;
     }
     // (callback, subscription, the changed resource's URI)
-    let targets: Vec<(String, Value, String)> = udr
-        .data_subscriptions
-        .lock()
+    let targets: Vec<(String, Value, String)> = live(udr)
         .values()
         .filter_map(|s| {
             let uri = covering(s, key)?;

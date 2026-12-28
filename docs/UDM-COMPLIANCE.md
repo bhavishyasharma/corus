@@ -197,14 +197,23 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   registration, until it is purged; `dataset-names` takes `AM`,
   `SMF_SEL`, `SM` (with `single-nssai` and `dnn`), `SMS_SUB`, `SMS_MNG`,
   `UEC_AMF`, `UEC_SMF` and `UEC_SMSF`, and leaves out what the UDM does
-  not keep. The corus AMF still reads its data sets one by one. `nssai`
-  and `ue-context-in-amf-data` cannot be monitored yet (D12).
-- [ ] **D12** SDM subscriptions (§5.2.2.3, §5.2.2.5, `SdmSubscription`):
+  not keep. The corus AMF still reads its data sets one by one.
+- [x] **D12** SDM subscriptions (§5.2.2.3, §5.2.2.5, `SdmSubscription`):
   `expires` honoured and answered (the UDM's choice), `Modify` (PATCH)
   to extend it, `immediateReport` (the current data in the 201's
-  `reportList`), `implicitUnsubscribe`, `uniqueSubscription`; a GPSI as
+  `report`), `implicitUnsubscribe`, `uniqueSubscription`; a GPSI as
   `ueId`; the user checked before the resources; `nssai` and
-  `ue-context-in-amf-data` monitored.
+  `ue-context-in-amf-data` monitored. Done: `expires` is taken as asked
+  (400 if past), and the UDR ends the subscription then (`expiry`, with
+  PATCH and the removal by UE and NF of `subs-to-notify`);
+  `uniqueSubscription` replaces the subscriber's other subscriptions for
+  the UE; one with `implicitUnsubscribe` ends when its NF's registration
+  for the UE does (the AMF's purged or replaced, the SMF's last PDU
+  session, the SMSF's), and goes with the UE to another NF of the set. A
+  subscription can be changed or deleted only under its own UE. An
+  `nssai` subscriber is notified of every `am-data` change, whether or
+  not the NSSAI changed. Not done: `nfChangeFilter` is taken and has no
+  effect; the UDR keeps subscriptions in memory, so a restart loses them.
 - [ ] **D13** Shared data (§5.2.2.2.15, §5.2.2.3.3): `GET /shared-data`
   and `/shared-data/{id}`, shared data subscriptions, and
   `sharedDataIds` in `am-data`/`sm-data`. Needs shared data in the store

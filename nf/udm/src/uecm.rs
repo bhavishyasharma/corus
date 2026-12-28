@@ -112,10 +112,18 @@ async fn register_smf(
     if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
         return Err(user_not_found(&supi));
     }
-    let created = udm
-        .udr
-        .put(&format!("{supi}/context-data/smf-registrations/{psi}"), &body)
-        .await?;
+    let created = {
+        let _guard = udm.ue_lock(&supi).lock().await;
+        let path = format!("{supi}/context-data/smf-registrations/{psi}");
+        let replaced = udm.udr.get(&path).await?;
+        let created = udm.udr.put(&path, &body).await?;
+        if let Some(old) = replaced.as_ref().and_then(|r| r["smfInstanceId"].as_str())
+            && !old.eq_ignore_ascii_case(&registration.smf_instance_id.to_string())
+        {
+            smf_left(&udm, &supi, old).await?;
+        }
+        created
+    };
     tracing::info!(%supi, psi, smf = %registration.smf_instance_id, "SMF registered for a PDU session");
     if created {
         let location = format!(
@@ -133,11 +141,31 @@ async fn deregister_smf(
     State(udm): State<Arc<Udm>>,
     Path((supi, psi)): Path<(String, String)>,
 ) -> Result<StatusCode, SbiError> {
-    udm.udr
-        .delete(&format!("{supi}/context-data/smf-registrations/{psi}"))
-        .await?;
+    let _guard = udm.ue_lock(&supi).lock().await;
+    let path = format!("{supi}/context-data/smf-registrations/{psi}");
+    let registration = udm.udr.get(&path).await?;
+    udm.udr.delete(&path).await?;
     tracing::info!(%supi, psi, "SMF deregistered for a PDU session");
+    if let Some(smf) = registration.as_ref().and_then(|r| r["smfInstanceId"].as_str()) {
+        smf_left(&udm, &supi, smf).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The SMF `smf` lost its registration for one of the UE's PDU sessions:
+/// with none left, its implicit SDM subscriptions end.
+async fn smf_left(udm: &Udm, supi: &str, smf: &str) -> Result<(), SbiError> {
+    let left = udm.udr.get(&format!("{supi}/context-data/smf-registrations")).await?;
+    let registered = left
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|r| r["smfInstanceId"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(smf)));
+    if !registered {
+        crate::sdm_subscriptions::end_implicit(udm, supi, smf).await;
+    }
+    Ok(())
 }
 
 /// `P-CSCF-RestorationTrigger` (`POST /restore-pcscf`, §5.3.2.8): each
@@ -239,10 +267,17 @@ async fn register(
     let origin = origin(&headers, &uri);
     let created = {
         let _guard = udm.ue_lock(&supi).lock().await;
-        let created = udm
-            .udr
-            .put(&format!("{supi}/context-data/amf-3gpp-access"), &body)
-            .await?;
+        let path = format!("{supi}/context-data/amf-3gpp-access");
+        let replaced = udm.udr.get(&path).await?;
+        let created = udm.udr.put(&path, &body).await?;
+        if let Some(replaced) = &replaced
+            && let Some(old) = replaced["amfInstanceId"].as_str()
+        {
+            let set = |r: &Value| crate::sdm_subscriptions::guami_set(&r["guami"]);
+            let same_set = set(replaced).is_some() && set(replaced) == set(&body);
+            let new = registration.amf_instance_id.to_string();
+            crate::sdm_subscriptions::registration_moved(&udm, &supi, old, &new, same_set).await;
+        }
         if let Err(e) = crate::withdrawal::watch(&udm, &supi, &origin, &body).await {
             tracing::warn!(%supi, error = %e, "watching the subscription for withdrawal failed");
         }
@@ -377,6 +412,9 @@ async fn update_registration(
         tracing::info!(%supi, amf = %registration["amfInstanceId"], "AMF purged the UE's context");
         if let Err(e) = crate::withdrawal::unwatch(&udm, &supi).await {
             tracing::warn!(%supi, error = %e, "no longer watching the subscription failed");
+        }
+        if let Some(amf) = registration["amfInstanceId"].as_str() {
+            crate::sdm_subscriptions::end_implicit(&udm, &supi, amf).await;
         }
     }
     Ok(StatusCode::NO_CONTENT)

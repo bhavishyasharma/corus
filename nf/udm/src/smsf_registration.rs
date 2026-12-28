@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::Udm;
+use crate::sdm_subscriptions::{end_implicit, registration_moved};
 use crate::uecm::{BASE_PATH, context_not_found, origin, parse, user_not_found};
 
 pub fn router(udm: Arc<Udm>) -> Router {
@@ -81,7 +82,16 @@ async fn register(
     body["registrationTime"] = json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
     let created = {
         let _guard = udm.ue_lock(&supi).lock().await;
-        udm.udr.put(&resource(&supi), &body).await?
+        let replaced = udm.udr.get(&resource(&supi)).await?;
+        let created = udm.udr.put(&resource(&supi), &body).await?;
+        if let Some(replaced) = &replaced
+            && let Some(old) = replaced["smsfInstanceId"].as_str()
+        {
+            let same_set = !body["smsfSetId"].is_null() && body["smsfSetId"] == replaced["smsfSetId"];
+            let new = registration.smsf_instance_id.to_string();
+            registration_moved(&udm, &supi, old, &new, same_set).await;
+        }
+        created
     };
     tracing::info!(%supi, smsf = %registration.smsf_instance_id, "SMSF registered for 3GPP access");
     let etag = [(header::ETAG, etag(&body))];
@@ -125,12 +135,17 @@ async fn update(
     if patch["smsfInstanceId"] != registration["smsfInstanceId"] && !same_set {
         return Err(unprocessable("another SMSF is registered"));
     }
+    let old = registration["smsfInstanceId"].as_str().map(str::to_string);
     for field in ["smsfInstanceId", "smsfSetId"] {
         if !patch[field].is_null() {
             registration[field] = patch[field].clone();
         }
     }
     udm.udr.put(&resource(&supi), &registration).await?;
+    if let (Some(old), Some(new)) = (old, registration["smsfInstanceId"].as_str()) {
+        // Another SMSF than the registered one is of its set, as above.
+        registration_moved(&udm, &supi, &old, new, true).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -160,6 +175,9 @@ async fn deregister(
         return Err(unprocessable("an SMSF of another set is registered"));
     }
     udm.udr.delete(&resource(&supi)).await?;
+    if let Some(smsf) = registration["smsfInstanceId"].as_str() {
+        end_implicit(&udm, &supi, smsf).await;
+    }
     tracing::info!(%supi, "SMSF deregistered for 3GPP access");
     Ok(StatusCode::NO_CONTENT)
 }

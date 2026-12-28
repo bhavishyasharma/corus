@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::Udm;
+use crate::ue_update::{self, Purpose};
 
 pub const BASE_PATH: &str = "/nudm-sdm/v2";
 
@@ -71,40 +72,16 @@ async fn data_sets(
         )
         .with_invalid_param("dataset-names", "fewer than two, or repeated"));
     }
-    let slice = single_nssai(&q)?;
+    let selection = Selection {
+        plmn: plmn_id(&q),
+        slice: single_nssai(&q)?,
+        dnn: q.get("dnn").cloned(),
+        smf_context_filter: None,
+    };
     require_user(&udm, &supi).await?;
     let mut sets = serde_json::Map::new();
     for name in names {
-        let (attribute, doc) = match name {
-            "AM" => {
-                let doc = match provisioned(&udm, &supi, &q, "am-data").await? {
-                    Some(doc) => Some(served_am_data(&udm, &supi, &q, doc).await),
-                    None => None,
-                };
-                ("amData", doc)
-            }
-            "SMF_SEL" => (
-                "smfSelData",
-                provisioned(&udm, &supi, &q, "smf-selection-subscription-data").await?,
-            ),
-            "SM" => {
-                let entries = provisioned(&udm, &supi, &q, "sm-data")
-                    .await?
-                    .map(|doc| filter_sm_data(&doc, slice.as_ref(), q.get("dnn").map(String::as_str)))
-                    .filter(|entries| !entries.is_empty());
-                ("smData", entries.map(Value::Array))
-            }
-            "SMS_SUB" => ("smsSubsData", provisioned(&udm, &supi, &q, "sms-data").await?),
-            "SMS_MNG" => ("smsMngData", provisioned(&udm, &supi, &q, "sms-mng-data").await?),
-            "UEC_AMF" => ("uecAmfData", Some(amf_context(&udm, &supi).await?)),
-            "UEC_SMF" => ("uecSmfData", Some(smf_context(&udm, &supi, None).await?)),
-            "UEC_SMSF" => (
-                "uecSmsfData",
-                Some(crate::smsf_registration::smsf_context(&udm, &supi).await?),
-            ),
-            _ => continue,
-        };
-        if let Some(doc) = doc {
+        if let Some((attribute, doc)) = data_set(&udm, &supi, &selection, name).await? {
             sets.insert(attribute.into(), doc);
         }
     }
@@ -112,6 +89,64 @@ async fn data_sets(
         return Err(not_found(&supi, "data set asked for"));
     }
     typed(Value::Object(sets)).map(Json)
+}
+
+/// What of a UE's data sets is asked for.
+#[derive(Debug, Default)]
+pub(crate) struct Selection {
+    /// The serving PLMN (`PlmnId`).
+    pub plmn: Option<Value>,
+    /// Session management data of this slice only.
+    pub slice: Option<Value>,
+    /// Session management data of this DNN only.
+    pub dnn: Option<String>,
+    /// A `UeContextInSmfDataSubFilter`.
+    pub smf_context_filter: Option<Value>,
+}
+
+/// The data set `name` (a `DataSetName`), with its attribute in
+/// `SubscriptionDataSets`; `None` if there is no data, or this UDM does
+/// not keep the data set.
+pub(crate) async fn data_set(
+    udm: &Udm,
+    supi: &str,
+    selection: &Selection,
+    name: &str,
+) -> Result<Option<(&'static str, Value)>, SbiError> {
+    let plmn = selection.plmn.as_ref();
+    let (attribute, doc) = match name {
+        "AM" => {
+            let doc = match provisioned(udm, supi, plmn, "am-data").await? {
+                Some(doc) => Some(ue_update::am_data(udm, supi, plmn, doc, Purpose::Get).await),
+                None => None,
+            };
+            ("amData", doc)
+        }
+        "SMF_SEL" => (
+            "smfSelData",
+            provisioned(udm, supi, plmn, "smf-selection-subscription-data").await?,
+        ),
+        "SM" => {
+            let entries = provisioned(udm, supi, plmn, "sm-data")
+                .await?
+                .map(|doc| filter_sm_data(&doc, selection.slice.as_ref(), selection.dnn.as_deref()))
+                .filter(|entries| !entries.is_empty());
+            ("smData", entries.map(Value::Array))
+        }
+        "SMS_SUB" => ("smsSubsData", provisioned(udm, supi, plmn, "sms-data").await?),
+        "SMS_MNG" => ("smsMngData", provisioned(udm, supi, plmn, "sms-mng-data").await?),
+        "UEC_AMF" => ("uecAmfData", Some(amf_context(udm, supi).await?)),
+        "UEC_SMF" => (
+            "uecSmfData",
+            Some(smf_context(udm, supi, selection.smf_context_filter.as_ref()).await?),
+        ),
+        "UEC_SMSF" => (
+            "uecSmsfData",
+            Some(crate::smsf_registration::smsf_context(udm, supi).await?),
+        ),
+        _ => return Ok(None),
+    };
+    Ok(doc.map(|doc| (attribute, doc)))
 }
 
 /// `GetNSSAI` (`GET /{supi}/nssai`): the UE's subscribed slices, from its
@@ -135,13 +170,8 @@ async fn am_data(
     Query(q): Params,
 ) -> Result<Json<NudmSdmAccessAndMobilitySubscriptionData>, SbiError> {
     let doc = fetch(&udm, &supi, &q, "am-data").await?;
-    typed(served_am_data(&udm, &supi, &q, doc).await).map(Json)
-}
-
-/// The UDR's access and mobility data as an AMF that reads it is served it.
-async fn served_am_data(udm: &Udm, supi: &str, q: &HashMap<String, String>, doc: Value) -> Value {
-    let plmn = q.get("plmn-id").and_then(|p| serde_json::from_str::<Value>(p).ok());
-    crate::ue_update::am_data(udm, supi, plmn.as_ref(), doc, crate::ue_update::Purpose::Get).await
+    let plmn = plmn_id(&q);
+    typed(ue_update::am_data(&udm, &supi, plmn.as_ref(), doc, Purpose::Get).await).map(Json)
 }
 
 /// `GET /{supi}/sms-data` (TS 29.503 §5.2.2.2.11): for the AMF.
@@ -193,7 +223,7 @@ async fn ue_context_in_amf_data(
 
 /// `UeContextInAmfData` from the AMF's registration for 3GPP access, empty
 /// if there is none or the AMF has purged the UE's context.
-async fn amf_context(udm: &Udm, supi: &str) -> Result<Value, SbiError> {
+pub(crate) async fn amf_context(udm: &Udm, supi: &str) -> Result<Value, SbiError> {
     let registration = udm
         .udr
         .get(&format!("{supi}/context-data/amf-3gpp-access"))
@@ -341,6 +371,11 @@ async fn sm_data(
     typed(Value::Array(entries)).map(Json)
 }
 
+/// The `plmn-id` query parameter (JSON), if given.
+fn plmn_id(q: &HashMap<String, String>) -> Option<Value> {
+    q.get("plmn-id").and_then(|p| serde_json::from_str(p).ok())
+}
+
 /// The `single-nssai` query parameter (JSON), if given.
 fn single_nssai(q: &HashMap<String, String>) -> Result<Option<Value>, SbiError> {
     q.get("single-nssai")
@@ -381,21 +416,19 @@ pub(crate) fn serving_plmn(plmn: Option<&Value>, supi: &str) -> String {
 /// Read a provisioned data set for the serving PLMN (`plmn-id` query
 /// parameter, as JSON) from the UDR, or 404 `DATA_NOT_FOUND`.
 async fn fetch(udm: &Udm, supi: &str, q: &HashMap<String, String>, resource: &str) -> Result<Value, SbiError> {
-    provisioned(udm, supi, q, resource)
+    provisioned(udm, supi, plmn_id(q).as_ref(), resource)
         .await?
         .ok_or_else(|| not_found(supi, resource))
 }
 
-/// As [`fetch`], `None` if the UDR has none.
-async fn provisioned(
+/// A provisioned data set for the serving PLMN, `None` if the UDR has none.
+pub(crate) async fn provisioned(
     udm: &Udm,
     supi: &str,
-    q: &HashMap<String, String>,
+    plmn: Option<&Value>,
     resource: &str,
 ) -> Result<Option<Value>, SbiError> {
-    let plmn = q.get("plmn-id").and_then(|p| serde_json::from_str::<Value>(p).ok());
-    let plmn = serving_plmn(plmn.as_ref(), supi);
-    udm.udr.provisioned(supi, &plmn, resource).await
+    udm.udr.provisioned(supi, &serving_plmn(plmn, supi), resource).await
 }
 
 pub(crate) fn same_snssai(a: &Value, b: &Value) -> bool {
@@ -403,7 +436,7 @@ pub(crate) fn same_snssai(a: &Value, b: &Value) -> bool {
     a["sst"] == b["sst"] && sd(a) == sd(b)
 }
 
-fn typed<T: DeserializeOwned>(doc: Value) -> Result<T, SbiError> {
+pub(crate) fn typed<T: DeserializeOwned>(doc: Value) -> Result<T, SbiError> {
     serde_json::from_value(doc).map_err(|e| {
         tracing::error!(error = %e, "subscription data does not match its model");
         SbiError::new(Cause::SystemFailure, "subscription data is invalid")

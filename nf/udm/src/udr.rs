@@ -191,6 +191,16 @@ impl UdrClient {
             .ok_or_else(|| upstream("no Location from the UDR"))
     }
 
+    /// Apply a JSON Patch to a resource; whether it exists.
+    pub async fn patch(&self, path: &str, ops: &Value) -> Result<bool, SbiError> {
+        let url = format!("{}/{path}", self.base().await?);
+        match self.client.patch::<_, Value>(&url, ops).await {
+            Ok(_) => Ok(true),
+            Err(ClientError::Problem(p)) if p.status == StatusCode::NOT_FOUND => Ok(false),
+            Err(e) => Err(upstream(e)),
+        }
+    }
+
     /// Delete a resource; whether it existed.
     pub async fn delete(&self, path: &str) -> Result<bool, SbiError> {
         let url = format!("{}/{path}", self.base().await?);
