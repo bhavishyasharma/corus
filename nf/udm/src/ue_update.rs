@@ -361,13 +361,14 @@ async fn update_sor(
         .ok_or_else(|| {
             SbiError::new(Cause::MandatoryIeMissing, "vplmnId is missing").with_invalid_param("vplmnId", "missing")
         })?;
-    let serving = crate::sdm::serving_plmn(Some(plmn), &supi);
-    let doc = udm.udr.provisioned(&supi, &serving, "am-data").await?.ok_or_else(|| {
-        SbiError::new(
-            Cause::Other(StatusCode::NOT_FOUND, "USER_NOT_FOUND".into()),
-            format!("no subscription for {supi}"),
-        )
-    })?;
+    let doc = crate::sdm::provisioned(&udm, &supi, Some(plmn), "am-data", false)
+        .await?
+        .ok_or_else(|| {
+            SbiError::new(
+                Cause::Other(StatusCode::NOT_FOUND, "USER_NOT_FOUND".into()),
+                format!("no subscription for {supi}"),
+            )
+        })?;
     let info = if doc["sorafRetrieval"].as_bool() == Some(true) {
         None
     } else {

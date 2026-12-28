@@ -37,6 +37,11 @@ impl Key {
         }
     }
 
+    /// The shared data `id` (TS 29.503 `SharedData`).
+    pub fn shared_data(id: impl Into<String>) -> Self {
+        Key::new(crate::resource::SHARED_DATA, crate::resource::SHARED_DATA).with_key(id)
+    }
+
     pub fn with_key(mut self, key: impl Into<String>) -> Self {
         self.key = key.into();
         self
@@ -350,7 +355,7 @@ impl SubscriberStore {
     }
 
     /// UE IDs with any data that start with `prefix`, in order, after
-    /// `after`, at most `limit`.
+    /// `after`, at most `limit`. Shared data is no UE's.
     pub async fn ue_ids(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>, SbiError> {
         match self {
             SubscriberStore::Memory(m) => {
@@ -358,6 +363,7 @@ impl SubscriberStore {
                 let mut ids: Vec<String> = Vec::new();
                 for key in map.keys() {
                     if !key.ue_id.starts_with(prefix)
+                        || key.ue_id == crate::resource::SHARED_DATA
                         || after.is_some_and(|a| key.ue_id.as_str() <= a)
                         || ids.last() == Some(&key.ue_id)
                     {
@@ -372,7 +378,7 @@ impl SubscriberStore {
             }
             SubscriberStore::Postgres(pool) => sqlx::query_scalar(
                 "SELECT DISTINCT ue_id FROM subscription_data
-                 WHERE ue_id > $1 AND starts_with(ue_id, $3) ORDER BY ue_id LIMIT $2",
+                 WHERE ue_id > $1 AND starts_with(ue_id, $3) AND ue_id <> 'shared-data' ORDER BY ue_id LIMIT $2",
             )
             .bind(after.unwrap_or(""))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))

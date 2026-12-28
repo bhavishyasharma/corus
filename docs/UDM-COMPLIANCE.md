@@ -214,11 +214,32 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   `nssai` subscriber is notified of every `am-data` change, whether or
   not the NSSAI changed. Not done: `nfChangeFilter` is taken and has no
   effect; the UDR keeps subscriptions in memory, so a restart loses them.
-- [ ] **D13** Shared data (§5.2.2.2.15, §5.2.2.3.3): `GET /shared-data`
+- [x] **D13** Shared data (§5.2.2.2.15, §5.2.2.3.3): `GET /shared-data`
   and `/shared-data/{id}`, shared data subscriptions, and
   `sharedDataIds` in `am-data`/`sm-data`. Needs shared data in the store
   (TS 29.505 `shared-data`).
-- [ ] **D14** `supportedFeatures` negotiation on each service and the
+  Done: `nf/udm/src/shared.rs`. A consumer with the `SharedData` feature
+  in `supported-features` (or in its `SdmSubscription`) gets the
+  references, and `sharedDataList` when it says what it has
+  (`shared-data-ids`). For any other the UDM combines the shared data
+  with the subscriber's own, which takes precedence unless
+  `treatmentInstructions` say otherwise, in every read, immediate report
+  and notification; its subscriptions follow the shared data the UE's
+  data refers to. The UDM's own checks (AMF registration, steering of
+  roaming, `nssai`) see the combined data. Combined: access and mobility,
+  SMF selection, DNN configurations (with shared ECS addresses), SMS and
+  trace data. Shared data is written with `corus-udr shared-data`, and
+  referred to from a subscriber's documents.
+  Not done: `sharedSmSubsDataIds` (whole session management data,
+  `ExtendedSmSubsData`: the store keeps the list form only) and shared VN
+  group data (dropped when combining); the console has no page for shared
+  data, and its consistency check does not see slices and DNNs that come
+  from it. The corus AMF, SMF and SMSF do not support the feature, so
+  they get combined data. A subscription without the feature costs one
+  more UDR read for each data set it monitors, and a change of shared
+  data is notified to each such subscriber.
+- [ ] **D14** `supportedFeatures` negotiation on each service (so far only
+  `SharedData`, in the data sets, D13) and the
   conditional GET of TS 29.500 §5.2.x (ETag, `If-None-Match`), and
   `trace-data` (TS 32.422 signalling-based trace activation).
 

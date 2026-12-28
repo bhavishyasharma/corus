@@ -2,7 +2,7 @@
 //! `subscription-data/subs-to-notify`, `SubscriptionDataSubscriptions`):
 //! the UDM subscribes on behalf of its SDM subscribers, names the
 //! provisioned data (or the UE's AMF, SMF or SMSF registrations, for the UE
-//! context in AMF, SMF or SMSF data) it monitors, and the UDR notifies it of each change
+//! context in AMF, SMF or SMSF data; or shared data) it monitors, and the UDR notifies it of each change
 //! (`DataChangeNotify`), however the data changed: through the UDR, or
 //! written into the store by a provisioning tool. The notification carries
 //! the subscription, with the UDM's `sdmSubscription`, so that the UDM keeps
@@ -24,8 +24,8 @@ use corus_sbi::{Cause, Json, SbiError, apply_patch};
 use corus_sbi_models::{PatchItem, SubscriptionDataSubscriptions};
 use corus_subscriber_store::Key;
 use corus_subscriber_store::resource::{
-    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, SM_DATA, SMF_SELECTION_DATA,
-    SMS_DATA, SMS_MNG_DATA,
+    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, SHARED_DATA, SM_DATA,
+    SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
@@ -194,7 +194,7 @@ async fn remove(State(udr): State<Arc<Udr>>, Path(id): Path<String>) -> Result<S
 }
 
 /// Whether `resource` is data a subscription may monitor: provisioned
-/// data, or an AMF, SMF or SMSF registration.
+/// data, shared data, or an AMF, SMF or SMSF registration.
 fn monitorable(resource: &str) -> bool {
     [
         AM_DATA,
@@ -202,6 +202,7 @@ fn monitorable(resource: &str) -> bool {
         SM_DATA,
         SMS_DATA,
         SMS_MNG_DATA,
+        SHARED_DATA,
         CONTEXT_AMF_3GPP_ACCESS,
         CONTEXT_SMF_REGISTRATION,
         CONTEXT_SMSF_3GPP_ACCESS,
@@ -214,8 +215,18 @@ fn monitorable(resource: &str) -> bool {
 /// (`…/subscription-data/{ueId}/{servingPlmnId}/provisioned-data/…`), the
 /// resource itself or the UE's whole provisioned data; an SMF registration
 /// (`…/subscription-data/{ueId}/context-data/smf-registrations`), the
-/// registration of the PDU session.
+/// registration of the PDU session; shared data
+/// (`…/subscription-data/shared-data/{sharedDataId}`), itself.
 fn covering(subscription: &Value, key: &Key) -> Option<String> {
+    if key.resource == SHARED_DATA {
+        let shared = format!("/subscription-data/shared-data/{}", corus_sbi::nrf::percent(&key.key));
+        return subscription["monitoredResourceUris"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|u| u.ends_with(&shared))
+            .map(str::to_string);
+    }
     let ue = format!("/subscription-data/{}/", key.ue_id);
     let resource = &*key.resource;
     subscription["monitoredResourceUris"]
@@ -271,10 +282,15 @@ pub(crate) async fn notify(udr: &Arc<Udr>, key: &Key) {
             None => json!({ "op": "REMOVE", "path": "" }),
         };
         let mut notification = json!({
-            "ueId": key.ue_id,
             "notifyItems": [{ "resourceId": uri, "changes": [change] }],
             "subscriptionDataSubscriptions": [subscription],
         });
+        // Shared data is no UE's, but a UE's subscription may monitor it.
+        if key.resource != SHARED_DATA {
+            notification["ueId"] = json!(key.ue_id);
+        } else if let Some(ue) = subscription.get("ueId") {
+            notification["ueId"] = ue.clone();
+        }
         if let Some(sdm) = subscription.get("sdmSubscription") {
             notification["sdmSubscription"] = sdm.clone();
         }
@@ -329,6 +345,10 @@ mod tests {
             covering(&s, &Key::new("imsi-1", CONTEXT_SMF_REGISTRATION).with_key("5")),
             None
         );
+        let shared = "http://udr/nudr-dr/v2/subscription-data/shared-data/00101-gold";
+        let s = json!({ "monitoredResourceUris": [shared] });
+        assert_eq!(covering(&s, &Key::shared_data("00101-gold")).as_deref(), Some(shared));
+        assert_eq!(covering(&s, &Key::shared_data("00101-g")), None);
         assert!(!monitorable(corus_subscriber_store::resource::POLICY_SM_DATA));
     }
 }

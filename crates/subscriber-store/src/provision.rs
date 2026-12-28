@@ -514,6 +514,32 @@ pub async fn show_all(store: &SubscriberStore, supi: &str) -> anyhow::Result<ser
     Ok(out)
 }
 
+/// Create or replace shared data (TS 29.503 `SharedData`), which
+/// subscribers' data refers to by its `sharedDataId`. Returns its ID, and
+/// whether it was created.
+pub async fn set_shared_data(store: &SubscriberStore, doc: Value) -> anyhow::Result<(String, bool)> {
+    if let Some(Err(e)) = crate::resource::check(crate::resource::SHARED_DATA, &doc) {
+        anyhow::bail!("shared data: {e}");
+    }
+    let id = doc["sharedDataId"].as_str().unwrap_or_default().to_string();
+    // IDs are asked for as a comma-separated list.
+    anyhow::ensure!(!id.contains(','), "a shared data ID cannot have a comma");
+    let created = store.put(&Key::shared_data(&id), doc).await?;
+    Ok((id, created))
+}
+
+/// All shared data, in the order of the IDs.
+pub async fn shared_data(store: &SubscriberStore) -> anyhow::Result<Vec<Value>> {
+    let all = store.all(crate::resource::SHARED_DATA).await?;
+    Ok(all.into_iter().map(|(_, doc)| doc).collect())
+}
+
+/// Remove shared data. Returns whether there was any. Subscribers' data
+/// that refers to it is left as it is.
+pub async fn delete_shared_data(store: &SubscriberStore, id: &str) -> anyhow::Result<bool> {
+    Ok(store.delete(&Key::shared_data(id)).await?)
+}
+
 /// Remove all of a subscriber's data. Returns whether there was any.
 pub async fn delete(store: &SubscriberStore, supi: &str) -> anyhow::Result<bool> {
     Ok(store.delete_all(supi).await? > 0)
@@ -634,6 +660,23 @@ mod tests {
         );
         assert!(derived_identities("imsi-310410123456789", "01").is_err(), "wrong MNC");
         assert!(derived_identities("310410123456789", "410").is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_data_is_no_subscriber() {
+        let store = SubscriberStore::memory();
+        let doc = json!({ "sharedDataId": "00101-gold", "sharedAmData": { "rfspIndex": 3 } });
+        let set = set_shared_data(&store, doc.clone()).await.unwrap();
+        assert_eq!(set, ("00101-gold".to_string(), true));
+        assert_eq!(shared_data(&store).await.unwrap(), [doc]);
+        add(&store, &creds()).await.unwrap();
+        assert_eq!(store.ue_ids("", None, 10).await.unwrap(), [creds().supi]);
+        for bad in ["gold", "00101-a,b"] {
+            let doc = json!({ "sharedDataId": bad });
+            assert!(set_shared_data(&store, doc).await.is_err(), "{bad}");
+        }
+        assert!(delete_shared_data(&store, "00101-gold").await.unwrap());
+        assert!(!delete_shared_data(&store, "00101-gold").await.unwrap());
     }
 
     #[tokio::test]

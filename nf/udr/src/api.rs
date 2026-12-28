@@ -1,7 +1,7 @@
 //! The `Nudr_DataRepository` service (TS 29.504, TS 29.505): subscription
 //! data the UDM reads, namely authentication data (for 5G-AKA) and the
 //! provisioned access and mobility, SMF selection and session management
-//! data (for Nudm_SDM); and policy data the PCF reads (TS 29.519), namely
+//! data (for Nudm_SDM), with the shared data they refer to; and policy data the PCF reads (TS 29.519), namely
 //! the UE's access and mobility and session management policy data.
 
 use axum::Router;
@@ -11,9 +11,10 @@ use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use corus_sbi::{Cause, Json, SbiError, apply_patch};
 use corus_sbi_models::{
-    AmPolicyData, AuthEvent, AuthenticationSubscription, PatchItem, SessionManagementSubscriptionData, SmPolicyData,
-    Snssai, SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
-    SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, UePolicySet,
+    AmPolicyData, AuthEvent, AuthenticationSubscription, NudmSdmSharedData, PatchItem,
+    SessionManagementSubscriptionData, SmPolicyData, Snssai, SubscriptionDataAccessAndMobilitySubscriptionData,
+    SubscriptionDataSmfSelectionSubscriptionData, SubscriptionDataSmsManagementSubscriptionData,
+    SubscriptionDataSmsSubscriptionData, UePolicySet,
 };
 use http::StatusCode;
 use serde::Serialize;
@@ -67,6 +68,14 @@ pub fn router(store: SubscriberStore) -> Router {
         .route(
             &format!("{BASE_PATH}/subscription-data/{{ueId}}/{{servingPlmnId}}/provisioned-data/sms-mng-data"),
             get(get_sms_mng_data),
+        )
+        .route(
+            &format!("{BASE_PATH}/subscription-data/shared-data"),
+            get(get_shared_data),
+        )
+        .route(
+            &format!("{BASE_PATH}/subscription-data/shared-data/{{sharedDataId}}"),
+            get(get_individual_shared_data),
         )
         .route(
             &format!("{BASE_PATH}/policy-data/ues/{{ueId}}/am-data"),
@@ -161,6 +170,42 @@ async fn get_sms_mng_data(
     Path((ue_id, _plmn)): Path<(String, String)>,
 ) -> Result<Json<SubscriptionDataSmsManagementSubscriptionData>, SbiError> {
     read(&store, &Key::new(ue_id, SMS_MNG_DATA)).await.map(Json)
+}
+
+/// `GetSharedData` (TS 29.505): those of `shared-data-ids` there are, in
+/// that order; 404 if there are none.
+async fn get_shared_data(
+    State(store): State<SubscriberStore>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<NudmSdmSharedData>>, SbiError> {
+    let ids = query.get("shared-data-ids").ok_or_else(|| {
+        SbiError::new(Cause::MandatoryQueryParamMissing, "shared-data-ids is missing")
+            .with_invalid_param("shared-data-ids", "missing")
+    })?;
+    let mut found = Vec::new();
+    for id in ids.split(',').filter(|id| !id.is_empty()) {
+        if let Some(doc) = store.get(&Key::shared_data(id)).await? {
+            found.push(from_stored(doc)?);
+        }
+    }
+    if found.is_empty() {
+        return Err(SbiError::without_cause(
+            StatusCode::NOT_FOUND,
+            format!("no shared data {ids}"),
+        ));
+    }
+    Ok(Json(found))
+}
+
+async fn get_individual_shared_data(
+    State(store): State<SubscriberStore>,
+    Path(id): Path<String>,
+) -> Result<Json<NudmSdmSharedData>, SbiError> {
+    let doc = store
+        .get(&Key::shared_data(&id))
+        .await?
+        .ok_or_else(|| SbiError::without_cause(StatusCode::NOT_FOUND, format!("no shared data {id}")))?;
+    from_stored(doc).map(Json)
 }
 
 async fn get_auth_subscription(

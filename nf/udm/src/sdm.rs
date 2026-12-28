@@ -1,5 +1,7 @@
 //! The `Nudm_SubscriberDataManagement` service (TS 29.503 §5.2, §6.1): the
-//! subscription data the AMF and SMF need, read from the UDR.
+//! subscription data the AMF and SMF need, read from the UDR. What it
+//! refers to of shared data is combined with it, unless the consumer
+//! supports shared data ([`crate::shared`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::Udm;
+use crate::shared;
 use crate::ue_update::{self, Purpose};
 
 pub const BASE_PATH: &str = "/nudm-sdm/v2";
@@ -77,6 +80,8 @@ async fn data_sets(
         slice: single_nssai(&q)?,
         dnn: q.get("dnn").cloned(),
         smf_context_filter: None,
+        shared: takes_shared(&q),
+        held: held(&q),
     };
     require_user(&udm, &supi).await?;
     let mut sets = serde_json::Map::new();
@@ -102,6 +107,10 @@ pub(crate) struct Selection {
     pub dnn: Option<String>,
     /// A `UeContextInSmfDataSubFilter`.
     pub smf_context_filter: Option<Value>,
+    /// The consumer supports shared data: it gets the references to it.
+    pub shared: bool,
+    /// The shared access and mobility data the consumer says it has.
+    pub held: Option<Vec<String>>,
 }
 
 /// The data set `name` (a `DataSetName`), with its attribute in
@@ -116,25 +125,34 @@ pub(crate) async fn data_set(
     let plmn = selection.plmn.as_ref();
     let (attribute, doc) = match name {
         "AM" => {
-            let doc = match provisioned(udm, supi, plmn, "am-data").await? {
-                Some(doc) => Some(ue_update::am_data(udm, supi, plmn, doc, Purpose::Get).await),
+            let doc = match provisioned(udm, supi, plmn, "am-data", selection.shared).await? {
+                Some(doc) => {
+                    let doc = with_shared_list(udm, doc, selection.held.as_deref()).await?;
+                    Some(ue_update::am_data(udm, supi, plmn, doc, Purpose::Get).await)
+                }
                 None => None,
             };
             ("amData", doc)
         }
         "SMF_SEL" => (
             "smfSelData",
-            provisioned(udm, supi, plmn, "smf-selection-subscription-data").await?,
+            provisioned(udm, supi, plmn, "smf-selection-subscription-data", selection.shared).await?,
         ),
         "SM" => {
-            let entries = provisioned(udm, supi, plmn, "sm-data")
+            let entries = provisioned(udm, supi, plmn, "sm-data", selection.shared)
                 .await?
                 .map(|doc| filter_sm_data(&doc, selection.slice.as_ref(), selection.dnn.as_deref()))
                 .filter(|entries| !entries.is_empty());
             ("smData", entries.map(Value::Array))
         }
-        "SMS_SUB" => ("smsSubsData", provisioned(udm, supi, plmn, "sms-data").await?),
-        "SMS_MNG" => ("smsMngData", provisioned(udm, supi, plmn, "sms-mng-data").await?),
+        "SMS_SUB" => (
+            "smsSubsData",
+            provisioned(udm, supi, plmn, "sms-data", selection.shared).await?,
+        ),
+        "SMS_MNG" => (
+            "smsMngData",
+            provisioned(udm, supi, plmn, "sms-mng-data", selection.shared).await?,
+        ),
         "UEC_AMF" => ("uecAmfData", Some(amf_context(udm, supi).await?)),
         "UEC_SMF" => (
             "uecSmfData",
@@ -156,7 +174,10 @@ async fn nssai(
     Path(supi): Path<String>,
     Query(q): Params,
 ) -> Result<Json<Nssai>, SbiError> {
-    let mut doc = fetch(&udm, &supi, &q, "am-data").await?;
+    // `Nssai` has no references to shared data.
+    let mut doc = provisioned(&udm, &supi, plmn_id(&q).as_ref(), "am-data", false)
+        .await?
+        .ok_or_else(|| not_found(&supi, "am-data"))?;
     match doc["nssai"].take() {
         Value::Null => Err(not_found(&supi, "subscribed NSSAI")),
         nssai => typed(nssai).map(Json),
@@ -170,6 +191,7 @@ async fn am_data(
     Query(q): Params,
 ) -> Result<Json<NudmSdmAccessAndMobilitySubscriptionData>, SbiError> {
     let doc = fetch(&udm, &supi, &q, "am-data").await?;
+    let doc = with_shared_list(&udm, doc, held(&q).as_deref()).await?;
     let plmn = plmn_id(&q);
     typed(ue_update::am_data(&udm, &supi, plmn.as_ref(), doc, Purpose::Get).await).map(Json)
 }
@@ -389,7 +411,9 @@ fn single_nssai(q: &HashMap<String, String>) -> Result<Option<Value>, SbiError> 
 }
 
 /// The entries of session management data (`[SessionManagementSubscriptionData]`)
-/// for a slice and a DNN, if given: of a DNN, only its configuration.
+/// for a slice and a DNN, if given: of a DNN, only its configuration. An
+/// entry that refers to shared DNN configurations stays, as they may have
+/// the DNN.
 pub(crate) fn filter_sm_data(doc: &Value, nssai: Option<&Value>, dnn: Option<&str>) -> Vec<Value> {
     let mut entries: Vec<Value> = doc.as_array().cloned().unwrap_or_default();
     if let Some(n) = nssai {
@@ -401,7 +425,11 @@ pub(crate) fn filter_sm_data(doc: &Value, nssai: Option<&Value>, dnn: Option<&st
                 configs.retain(|k, _| k.eq_ignore_ascii_case(dnn));
             }
         }
-        entries.retain(|e| e["dnnConfigurations"].as_object().is_some_and(|c| !c.is_empty()));
+        entries.retain(|e| {
+            e["dnnConfigurations"].as_object().is_some_and(|c| !c.is_empty())
+                || !e["sharedDnnConfigurationsId"].is_null()
+                || !e["additionalSharedDnnConfigurationsIds"].is_null()
+        });
     }
     entries
 }
@@ -413,22 +441,74 @@ pub(crate) fn serving_plmn(plmn: Option<&Value>, supi: &str) -> String {
         .unwrap_or_else(|| supi.trim_start_matches("imsi-").chars().take(5).collect())
 }
 
+/// Whether the consumer supports shared data: its `supported-features`
+/// (`supportedFeatures` in older versions).
+fn takes_shared(q: &HashMap<String, String>) -> bool {
+    let features = q.get("supported-features").or_else(|| q.get("supportedFeatures"));
+    shared::supported(features.map(String::as_str))
+}
+
+/// The shared access and mobility data the consumer has already, if it says
+/// so (`shared-data-ids`).
+fn held(q: &HashMap<String, String>) -> Option<Vec<String>> {
+    q.get("shared-data-ids").map(|ids| shared::id_list(ids))
+}
+
+/// Access and mobility data for a consumer that has the shared data `held`:
+/// with the other shared data it refers to (`sharedDataList`).
+async fn with_shared_list(udm: &Udm, mut doc: Value, held: Option<&[String]>) -> Result<Value, SbiError> {
+    let Some(held) = held else {
+        return Ok(doc);
+    };
+    let missing: Vec<String> = doc["sharedAmDataIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| !held.iter().any(|h| h == id))
+        .map(str::to_string)
+        .collect();
+    let list: Vec<Value> = shared::read(udm, &missing).await?.into_values().collect();
+    if !list.is_empty() {
+        doc["sharedDataList"] = Value::Array(list);
+    }
+    Ok(doc)
+}
+
 /// Read a provisioned data set for the serving PLMN (`plmn-id` query
 /// parameter, as JSON) from the UDR, or 404 `DATA_NOT_FOUND`.
 async fn fetch(udm: &Udm, supi: &str, q: &HashMap<String, String>, resource: &str) -> Result<Value, SbiError> {
-    provisioned(udm, supi, plmn_id(q).as_ref(), resource)
+    provisioned(udm, supi, plmn_id(q).as_ref(), resource, takes_shared(q))
         .await?
         .ok_or_else(|| not_found(supi, resource))
 }
 
-/// A provisioned data set for the serving PLMN, `None` if the UDR has none.
+/// A provisioned data set for the serving PLMN, `None` if the UDR has none:
+/// combined with the shared data it refers to, or with the references if
+/// `shared`.
 pub(crate) async fn provisioned(
     udm: &Udm,
     supi: &str,
     plmn: Option<&Value>,
     resource: &str,
+    shared: bool,
 ) -> Result<Option<Value>, SbiError> {
-    udm.udr.provisioned(supi, &serving_plmn(plmn, supi), resource).await
+    let doc = udm.udr.provisioned(supi, &serving_plmn(plmn, supi), resource).await?;
+    let Some(mut doc) = doc else {
+        return Ok(None);
+    };
+    if !shared {
+        return shared::resolve(udm, resource, doc).await.map(|r| Some(r.doc));
+    }
+    // The feature the two have in common (TS 29.500 §6.6.2).
+    let objects = match &mut doc {
+        Value::Array(entries) => entries.iter_mut().collect(),
+        one => vec![one],
+    };
+    for object in objects.into_iter().filter_map(Value::as_object_mut) {
+        object.insert("supportedFeatures".into(), json!("1"));
+    }
+    Ok(Some(doc))
 }
 
 pub(crate) fn same_snssai(a: &Value, b: &Value) -> bool {

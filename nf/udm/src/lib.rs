@@ -2,6 +2,7 @@
 //!
 //! Implemented so far: `Nudm_SubscriberDataManagement` for access and
 //! mobility, SMF selection and session management data ([`sdm`]), with
+//! the data that subscribers share ([`shared`]),
 //! subscriptions to their changes ([`sdm_subscriptions`]), steering of
 //! roaming information and UE parameters updates in them ([`ue_update`]),
 //! and the `Nudm_UEAuthentication` service ([`ueau`]):
@@ -18,6 +19,7 @@ pub mod ee;
 pub mod managed;
 pub mod sdm;
 pub mod sdm_subscriptions;
+pub mod shared;
 pub mod smsf_registration;
 pub mod suci;
 pub mod udr;
@@ -186,6 +188,7 @@ where
         listener,
         ueau::router(udm.clone())
             .merge(sdm::router(udm.clone()))
+            .merge(shared::router(udm.clone()))
             .merge(ue_update::router(udm.clone()))
             .merge(sdm_subscriptions::router(udm.clone()))
             .merge(uecm::router(udm.clone()))

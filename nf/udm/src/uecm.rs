@@ -316,8 +316,7 @@ async fn admit(udm: &Udm, supi: &str, registration: &Value) -> Result<(), SbiErr
         plmn["mcc"].as_str().unwrap_or_default(),
         plmn["mnc"].as_str().unwrap_or_default(),
     );
-    let serving = crate::sdm::serving_plmn(Some(plmn), supi);
-    let Some(am) = udm.udr.provisioned(supi, &serving, "am-data").await? else {
+    let Some(am) = crate::sdm::provisioned(udm, supi, Some(plmn), "am-data", false).await? else {
         // A subscriber, but not to 5GS.
         if udm.udr.authentication_subscription(supi).await?.is_none() {
             return Err(user_not_found(supi));

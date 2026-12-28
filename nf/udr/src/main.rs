@@ -3,7 +3,8 @@
 //! `corus-udr --config <bootstrap.toml>` serves the UDR's provisioning MnS
 //! and runs the UDR once its EM has created its `UdrFunction` (ADR 0006).
 //! `corus-udr --config <bootstrap.toml> subscriber …` provisions
-//! subscribers in the store of the bootstrap's `[deployment.store]`.
+//! subscribers in the store of the bootstrap's `[deployment.store]`, and
+//! `corus-udr --config <bootstrap.toml> shared-data …` the data they share.
 //! Set `RUST_LOG` to change logging (default `info`).
 
 use std::path::PathBuf;
@@ -31,6 +32,37 @@ enum Command {
     /// Manage subscribers in the configured store.
     #[command(subcommand)]
     Subscriber(SubscriberCommand),
+    /// Manage the data that subscribers' data refers to (TS 29.503
+    /// `SharedData`) in the configured store.
+    #[command(subcommand)]
+    SharedData(SharedDataCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum SharedDataCommand {
+    /// Add or replace shared data. Those subscribed to it, or to the data
+    /// of a subscriber that refers to it, are notified.
+    Set {
+        /// A file with one `SharedData` as JSON; standard input if `-`.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Print all shared data as JSON.
+    Show,
+    /// Remove shared data. Subscribers that refer to it go without.
+    Delete {
+        /// The shared data ID, such as 00101-gold.
+        #[arg(long)]
+        id: String,
+    },
+}
+
+/// The configured store, for provisioning.
+async fn store(deployment: &Deployment) -> anyhow::Result<corus_udr::SubscriberStore> {
+    if matches!(deployment.store, StoreConfig::Memory) {
+        bail!("the store is in memory; provisioning needs a [deployment.store] of kind \"postgres\"");
+    }
+    corus_udr::open_store(&deployment.store).await
 }
 
 #[derive(Debug, Subcommand)]
@@ -158,7 +190,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let Some(path) = &cli.config else {
-        bail!("usage: corus-udr --config <bootstrap.toml> [subscriber …]");
+        bail!("usage: corus-udr --config <bootstrap.toml> [subscriber …|shared-data …]");
     };
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let bootstrap = Bootstrap::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -168,11 +200,36 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         None => corus_mns::host::run(Udr, bootstrap, shutdown_signal()).await,
-        Some(Command::Subscriber(command)) => {
-            if matches!(deployment.store, StoreConfig::Memory) {
-                bail!("the store is in memory; provisioning needs a [deployment.store] of kind \"postgres\"");
+        Some(Command::SharedData(command)) => {
+            let store = store(&deployment).await?;
+            match command {
+                SharedDataCommand::Set { file } => {
+                    let text = if file.as_os_str() == "-" {
+                        std::io::read_to_string(std::io::stdin())?
+                    } else {
+                        std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?
+                    };
+                    let (id, created) =
+                        provision::set_shared_data(&store, serde_json::from_str(&text).context("shared data")?).await?;
+                    println!("{} {id}", if created { "added" } else { "replaced" });
+                }
+                SharedDataCommand::Show => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&provision::shared_data(&store).await?)?
+                    );
+                }
+                SharedDataCommand::Delete { id } => {
+                    if !provision::delete_shared_data(&store, &id).await? {
+                        bail!("no shared data {id}");
+                    }
+                    println!("deleted {id}");
+                }
             }
-            let store = corus_udr::open_store(&deployment.store).await?;
+            Ok(())
+        }
+        Some(Command::Subscriber(command)) => {
+            let store = store(&deployment).await?;
             match command {
                 SubscriberCommand::Add(args) => {
                     let AddArgs {

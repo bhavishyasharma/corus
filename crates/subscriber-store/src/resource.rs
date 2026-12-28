@@ -11,6 +11,10 @@ pub const SMF_SELECTION_DATA: &str = "smf-selection-subscription-data";
 pub const SM_DATA: &str = "sm-data";
 pub const SMS_DATA: &str = "sms-data";
 pub const SMS_MNG_DATA: &str = "sms-mng-data";
+/// Data that subscribers' provisioned data refers to by its ID (TS 29.503
+/// `SharedData`), of no one UE: kept as the UE ID [`SHARED_DATA`], keyed by
+/// the shared data ID.
+pub const SHARED_DATA: &str = "shared-data";
 /// Context data (TS 29.505 `context-data/…`), which NFs write: the AMF
 /// registered for 3GPP access, the SMSF registered for it, the SMF
 /// registered for each PDU session
@@ -48,8 +52,8 @@ pub const IMS_REPOSITORY_DATA: &str = "ims-repository-data";
 pub const IMS_SDM_SUBSCRIPTIONS: &str = "ims-sdm-subscriptions";
 
 use corus_sbi_models::{
-    AmPolicyData, AuthenticationSubscription, ImsProfileData, ImsSdmSubscription, PrivateIdentities, RepositoryData,
-    ScscfRegistration, SessionManagementSubscriptionData, SmPolicyData,
+    AmPolicyData, AuthenticationSubscription, ImsProfileData, ImsSdmSubscription, NudmSdmSharedData, PrivateIdentities,
+    RepositoryData, ScscfRegistration, SessionManagementSubscriptionData, SmPolicyData,
     SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
     SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, UePolicySet,
 };
@@ -83,6 +87,7 @@ pub fn check(resource: &str, doc: &Value) -> Option<Result<(), String>> {
         SM_DATA => fits::<Vec<SessionManagementSubscriptionData>>(doc),
         SMS_DATA => fits::<SubscriptionDataSmsSubscriptionData>(doc),
         SMS_MNG_DATA => fits::<SubscriptionDataSmsManagementSubscriptionData>(doc),
+        SHARED_DATA => fits::<NudmSdmSharedData>(doc),
         POLICY_AM_DATA => fits::<AmPolicyData>(doc),
         POLICY_SM_DATA => fits::<SmPolicyData>(doc),
         POLICY_UE_POLICY_SET => fits::<UePolicySet>(doc),
