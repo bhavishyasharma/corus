@@ -111,9 +111,18 @@ async fn a_stopping_amf_closes_its_associations() {
     stop_tx.send(()).unwrap();
     served.await.unwrap();
     close_tx.send(true).unwrap();
+    // The AMF waits for that before its process exits. The gNB's kernel
+    // may acknowledge the indication 200 ms late, and the association does
+    // not shut down before: here it has, so all of it is there to read.
+    tokio::time::timeout(Duration::from_secs(5), close_tx.closed())
+        .await
+        .expect("the associations close");
     let mut told = false;
     loop {
-        match next().await {
+        let received = tokio::time::timeout(Duration::from_millis(100), association.recv())
+            .await
+            .expect("the association had closed when the AMF was done waiting");
+        match received {
             Ok(Some(NotificationOrData::Data(data))) => {
                 let pdu = corus_ngap::decode(&data.payload).unwrap();
                 told |= matches!(

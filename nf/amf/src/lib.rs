@@ -1199,7 +1199,10 @@ where
         // sending it UEs.
         let _ = close_n2.send(true);
         let _ = stop_tx.send(true);
-        sbi_task.await??;
+        let stopped = sbi_task.await;
+        // The process does not exit before its gNBs know it is gone.
+        close_n2.closed().await;
+        stopped??;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]

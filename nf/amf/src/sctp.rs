@@ -40,9 +40,15 @@ pub async fn listen(addr: SocketAddr) -> anyhow::Result<(SocketAddr, mpsc::Recei
     listen_until(addr, watch::channel(false).1).await
 }
 
+/// How long a gNB has to close its side of an association that the AMF
+/// closes.
+pub const CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// [`listen`], closing every association, and accepting no more, once
 /// `close` turns true: the AMF stops, and its gNBs select another AMF of
-/// its set for its UEs (TS 23.501 §5.21.2.2.1).
+/// its set for its UEs (TS 23.501 §5.21.2.2.1). Every receiver of `close`
+/// is dropped once all of them have closed, which `close`'s sender can
+/// wait for ([`watch::Sender::closed`]).
 pub async fn listen_until(
     addr: SocketAddr,
     close: watch::Receiver<bool>,
@@ -105,6 +111,8 @@ async fn association(
         return;
     }
 
+    // Held until the association has closed.
+    let _open = close.clone();
     let writer = {
         let connection = connection.clone();
         tokio::spawn(async move {
@@ -119,11 +127,13 @@ async fn association(
     };
 
     let mut closing = std::pin::pin!(closed(close));
+    let mut stopping = false;
     loop {
         let received = tokio::select! {
             received = connection.recv() => received,
             () = &mut closing => {
                 tracing::info!(%peer, "closing the N2 association: the AMF stops");
+                stopping = true;
                 break;
             }
         };
@@ -148,4 +158,16 @@ async fn association(
         }
     }
     writer.abort();
+    if !stopping {
+        return;
+    }
+    // SCTP shuts down only once the gNB has acknowledged what it was sent,
+    // which it may delay by 200 ms: a process that exits before that takes
+    // the association with it, and the gNB is not told.
+    let _ = writer.await;
+    if let Some(connection) = Arc::into_inner(connection)
+        && let Err(e) = connection.close(CLOSE_DEADLINE).await
+    {
+        tracing::warn!(%peer, error = %e, "the N2 association did not close in order");
+    }
 }
