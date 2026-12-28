@@ -1333,8 +1333,17 @@ if [ -n "${ATTACHED:-}" ] && [ -n "$KEPT" ]; then
   # Just after one of its periodic registration updates, CM-IDLE: the
   # most time before its next (T3512, 20 s).
   updates=$(count amf "registration updated.*$SET_UE")
-  release "$GNB2"
-  wait_for "the second UE made a periodic registration update" more amf "registration updated.*$SET_UE" "$updates"
+  # Released again whenever it reconnects (stray uplink), as T3512 runs only
+  # in CM-IDLE.
+  connected=$(count amf "CM-CONNECTED.*$SET_UE"); release "$GNB2"
+  set_ue_updated() {
+    more amf "registration updated.*$SET_UE" "$updates" && return 0
+    if more amf "CM-CONNECTED.*$SET_UE" "$connected"; then
+      connected=$(count amf "CM-CONNECTED.*$SET_UE"); release "$GNB2"
+    fi
+    return 1
+  }
+  wait_for "the second UE made a periodic registration update" set_ue_updated
   set_ue_idle() {
     release "$GNB2"; sleep 1
     nf_log amf | grep -E "(CM-IDLE|registration updated).*$SET_UE" | tail -1 | grep -q CM-IDLE
