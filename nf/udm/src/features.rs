@@ -68,10 +68,11 @@ pub mod uecm {
 pub mod ee {
     use super::Features;
 
+    pub const PATCH_REPORT: u32 = 1;
     /// The answer to a subscription has the immediate reports of another NF.
     pub const IERSR: u32 = 4;
 
-    pub const SUPPORTED: Features = Features::of(&[IERSR]);
+    pub const SUPPORTED: Features = Features::of(&[PATCH_REPORT, IERSR]);
 }
 
 /// The features of each service, for the UDM's NF profile.

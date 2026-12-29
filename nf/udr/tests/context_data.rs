@@ -110,6 +110,32 @@ async fn identity_and_context_data() {
         c.delete::<Value>(&smsf).await.unwrap();
         assert!(not_found(c.get::<Value>(&smsf).await), "{name}");
 
+        // The PEI, read with other sets; two or more.
+        let pei = json!({ "pei": "imei-355000000000010", "lastPeiChangeTimestamp": "2026-12-29T10:00:00Z" });
+        let at = format!("{base}/{supi}/context-data/pei-info");
+        for status in [StatusCode::CREATED, StatusCode::NO_CONTENT] {
+            assert_eq!(c.put::<_, Value>(&at, &pei).await.unwrap().status, status);
+        }
+        let sets = format!("{base}/{supi}/context-data?context-dataset-names=PEI_INFO");
+        assert!(c.get::<Value>(&sets).await.is_err());
+        let sets = c
+            .get::<Value>(&format!("{sets},AMF_3GPP,SMSF_3GPP"))
+            .await
+            .unwrap()
+            .body
+            .unwrap();
+        assert_eq!(sets["peiInfo"], pei, "{name}");
+        assert_eq!(sets["amf3Gpp"]["ratType"], "NR");
+        assert_eq!(sets.as_object().unwrap().len(), 2);
+
+        // Whose events may be monitored.
+        let at = format!("{base}/{supi}/ee-profile-data");
+        assert!(not_found(c.get::<Value>(&at).await), "{name}");
+        let profile = json!({ "restrictedEventTypes": ["ROAMING_STATUS"] });
+        let key = corus_subscriber_store::Key::new(&supi, "ee-profile-data");
+        store.put(&key, profile.clone()).await.unwrap();
+        assert_eq!(c.get::<Value>(&at).await.unwrap().body.unwrap(), profile);
+
         // An EE subscription, with its AMF subscriptions.
         let ees = format!("{base}/{supi}/context-data/ee-subscriptions");
         assert!(not_found(c.get::<Value>(&ees).await), "{name}");

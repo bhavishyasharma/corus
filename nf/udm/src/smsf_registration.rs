@@ -21,8 +21,11 @@ use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
 use crate::Udm;
+use crate::ee_events::Happened;
 use crate::sdm_subscriptions::{end_implicit, registration_moved};
-use crate::uecm::{BASE_PATH, context_not_found, modifiable, origin, parse, patched, read_with, user_not_found};
+use crate::uecm::{
+    BASE_PATH, context_not_found, modifiable, origin, parse, patched, read_with, report, user_not_found,
+};
 
 pub fn router(udm: Arc<Udm>) -> Router {
     Router::new()
@@ -94,6 +97,10 @@ async fn register(
         created
     };
     tracing::info!(%supi, smsf = %registration.smsf_instance_id, "SMSF registered for 3GPP access");
+    // Events (TS 29.503 §6.4.6.3.3) of the UE that is reachable for SMS.
+    let memory = body["ueMemoryAvailableInd"] == true;
+    let happened = [Happened::ReachableForSms, Happened::MemoryAvailable];
+    report(&udm, &supi, happened.into_iter().take(if memory { 2 } else { 1 }));
     let etag = [(header::ETAG, etag(&body))];
     Ok(if created {
         let location = format!(
@@ -150,6 +157,9 @@ async fn update(
     if let (Some(old), Some(new)) = (old, registration["smsfInstanceId"].as_str()) {
         // Another SMSF than the registered one is of its set, as above.
         registration_moved(&udm, &supi, &old, new, true).await;
+    }
+    if patch["ueMemoryAvailableInd"] == true {
+        report(&udm, &supi, [Happened::MemoryAvailable]);
     }
     let (_, discarded) = modifiable(&patch, &["smsfInstanceId", "smsfSetId", "ueMemoryAvailableInd"]);
     Ok(patched(&q, discarded))

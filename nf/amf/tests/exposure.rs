@@ -222,6 +222,7 @@ async fn location_reporting_while_registered() {
             "immediateFlag": true,
             "locationReportingConfiguration": { "currentLocation": true },
         } },
+        "reportingOptions": { "maxNumOfReports": 5 },
     });
     let at = format!("{udm}/nudm-ee/v1/{SUPI}/ee-subscriptions");
     let created = af.post::<_, Value>(&at, &ee).await.unwrap().body.unwrap();
@@ -232,7 +233,7 @@ async fn location_reporting_while_registered() {
     assert_eq!(notified[0]["eventType"], "LOCATION_REPORTING");
     ee["supportedFeatures"] = json!("F");
     let created = af.post::<_, Value>(&at, &ee).await.unwrap().body.unwrap();
-    assert_eq!(created["eeSubscription"]["supportedFeatures"], "8");
+    assert_eq!(created["eeSubscription"]["supportedFeatures"], "9");
     assert_eq!(created["eventReports"][0]["referenceId"], 7);
     assert!(x.notifications.try_recv().is_err());
 
@@ -243,6 +244,91 @@ async fn location_reporting_while_registered() {
         af.post::<_, Value>(&x.subscriptions(), &other).await,
         Err(ClientError::Problem(p)) if p.status == StatusCode::BAD_REQUEST
     ));
+}
+
+/// Reachability the UDM reports itself, from the UE's activity that the AMF
+/// tells it; with a report by the AMF of its own.
+#[tokio::test]
+async fn ue_activity_through_the_udm() {
+    let mut core = Core::start("000000000000", 6).await;
+    let mut x = exposure(&mut core).await;
+    let consumer = SbiClient::new().unwrap();
+    let udm = corus_sbi::nrf::NrfClient::new(SbiClient::new().unwrap(), &core.nrf.api_root)
+        .discover_api_root("UDM", "NEF", "nudm-ee")
+        .await
+        .unwrap()
+        .expect("the UDM");
+    let at = format!("{udm}/nudm-ee/v1/{SUPI}/ee-subscriptions");
+    let ee = json!({
+        "callbackReference": x.af,
+        "supportedFeatures": "8",
+        "monitoringConfigurations": {
+            "1": { "eventType": "UE_REACHABILITY_FOR_SMS", "reachabilityForSmsCfg": "REACHABILITY_FOR_SMS_OVER_IP" },
+            "2": { "eventType": "UE_REACHABILITY_FOR_DATA", "reachabilityForDataCfg": { "reportCfg": "INDIRECT_REPORT" } },
+            "3": { "eventType": "LOSS_OF_CONNECTIVITY", "immediateFlag": true },
+        },
+        "reportingOptions": { "maxNumOfReports": 5 },
+    });
+    let created = consumer.post::<_, Value>(&at, &ee).await.unwrap();
+    let link = created.headers[http::header::LOCATION].to_str().unwrap().to_string();
+    let created = created.body.unwrap();
+    assert!(created.get("eventReports").is_none());
+    assert_eq!(
+        created["currentStatusNotAvailableList"],
+        json!(["LOSS_OF_CONNECTIVITY"])
+    );
+
+    // The registration means the UE is reachable: for SMS that is the only
+    // report.
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let reports = x.next().await;
+    let references: Vec<&Value> = reports.as_array().unwrap().iter().map(|r| &r["referenceId"]).collect();
+    assert_eq!(references, [&json!(1), &json!(2)]);
+    assert_eq!(
+        reports[0]["reachabilityReport"]["amfInstanceId"],
+        core.amf.nf_instance_id.to_string()
+    );
+    let store = core.store.clone();
+    let subscribed = async || {
+        let all = store.all(SUPI).await.unwrap();
+        let infos = all
+            .iter()
+            .find(|(k, _)| k.resource == corus_subscriber_store::resource::CONTEXT_EE_AMF_SUBSCRIPTIONS);
+        infos.map_or(0, |(_, v)| v.as_array().unwrap().len())
+    };
+    until("the subscriptions at the AMF", async || subscribed().await == 2).await;
+
+    // The AMF may also say that the UE became active, just after.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(reports) = x.notifications.try_recv() {
+        assert_eq!(reports[0]["referenceId"], 2, "{reports}");
+    }
+
+    // One more for a UE that is reachable now, and asked about anew.
+    let patch = json!([{ "op": "add", "path": "/monitoringConfigurations/2/immediateFlag", "value": true }]);
+    let changed = consumer.patch::<_, Value>(&link, &patch).await.unwrap();
+    assert_eq!(changed.status, StatusCode::NO_CONTENT);
+    let reports = x.next().await;
+    assert_eq!(reports[0]["referenceId"], 2);
+    assert_eq!(reports[0]["reachabilityReport"]["reachability"], "REACHABLE");
+    assert_eq!(subscribed().await, 2);
+
+    // Idle: nothing.
+    gnb.ue_context_release_request(amf_id, RAN_ID).await;
+    gnb.expect_release().await;
+    gnb.ue_context_release_complete(amf_id, RAN_ID).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if let Ok(more) = x.notifications.try_recv() {
+        panic!("unexpected {more}");
+    }
+    assert_eq!(
+        consumer.delete::<Value>(&link).await.unwrap().status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(subscribed().await, 0);
 }
 
 #[tokio::test]

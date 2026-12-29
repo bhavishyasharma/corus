@@ -24,7 +24,9 @@
 //!
 //! An event with `immediateFlag` (or any, for a `ONE_TIME` subscription) is
 //! reported at once, in the response, where the AMF has a status for the UE.
-//! `maxReports` and `expiry` end a subscription. Notifications go out in the
+//! A report has the `refId` of the event it answers, if that has one.
+//! Reachability with the filter `UE_REACHABLE_DL_TRAFFIC` is reported only
+//! when the UE is reachable. `maxReports` and `expiry` end a subscription. Notifications go out in the
 //! order the events happened.
 //!
 //! Subscriptions are kept in the AMF's memory.
@@ -69,11 +71,52 @@ pub(crate) struct UeStatus {
     pub gpsi: Option<String>,
 }
 
+/// An event subscribed to (`AmfEvent`).
+#[derive(Debug, Clone)]
+struct Event {
+    kind: String,
+    /// The subscriber's reference, for the reports.
+    ref_id: Option<Value>,
+    /// Only that the UE is reachable is of interest
+    /// (`UE_REACHABLE_DL_TRAFFIC`), not that it no longer is.
+    reachable_only: bool,
+}
+
+impl Event {
+    fn from_json(v: &Value) -> Option<Event> {
+        Some(Event {
+            kind: v["type"].as_str()?.to_string(),
+            ref_id: v.get("refId").filter(|r| !r.is_null()).cloned(),
+            reachable_only: v["reachabilityFilter"] == "UE_REACHABLE_DL_TRAFFIC",
+        })
+    }
+
+    /// The report of this event for a UE's status, if there is anything to
+    /// report.
+    fn report(
+        &self,
+        supi: &str,
+        status: &UeStatus,
+        registered: bool,
+        loss: Option<&str>,
+        remaining: Option<i64>,
+    ) -> Option<Value> {
+        if self.kind == REACHABILITY && self.reachable_only && !(registered && status.connected) {
+            return None;
+        }
+        let mut report = report(&self.kind, supi, status, registered, loss, remaining)?;
+        if let Some(id) = &self.ref_id {
+            report["refId"] = id.clone();
+        }
+        Some(report)
+    }
+}
+
 #[derive(Debug)]
 struct Subscription {
     /// `None` for any UE.
     supi: Option<String>,
-    events: Vec<String>,
+    events: Vec<Event>,
     /// The areas of interest.
     areas: Vec<Area>,
     notify_uri: String,
@@ -236,7 +279,7 @@ impl Events {
             .any(|s| {
                 !s.expired()
                     && s.supi.as_deref().is_none_or(|x| x == supi)
-                    && s.events.iter().any(|e| e == LOCATION || e == AOI)
+                    && s.events.iter().any(|e| e.kind == LOCATION || e.kind == AOI)
             })
     }
 
@@ -285,10 +328,12 @@ impl Events {
             if s.supi.as_deref().is_some_and(|x| x != supi) || s.expired() {
                 continue;
             }
-            let wanted: Vec<&str> = changed
+            let wanted: Vec<Event> = s
+                .events
                 .iter()
-                .copied()
-                .filter(|kind| s.events.iter().any(|e| e == kind))
+                .filter(|e| changed.contains(&e.kind.as_str()))
+                .filter(|e| e.report(supi, &shown, registered, loss, None).is_some())
+                .cloned()
                 .collect();
             // The areas of interest the UE entered or left.
             let moved: Vec<(Area, &str)> = s
@@ -306,12 +351,12 @@ impl Events {
             let remaining = s.count(wanted.len() + moved.len());
             let mut reports: Vec<Value> = wanted
                 .iter()
-                .filter_map(|kind| report(kind, supi, &shown, registered, loss, remaining))
+                .filter_map(|event| event.report(supi, &shown, registered, loss, remaining))
                 .collect();
             reports.extend(
                 moved
                     .iter()
-                    .map(|(area, presence)| aoi_report(supi, &shown, area, presence, remaining)),
+                    .map(|(area, presence)| aoi_report(&s.events, supi, &shown, area, presence, remaining)),
             );
             tracing::debug!(subscription = %id, %supi, events = ?wanted, "reporting AMF events");
             let notification = json!({
@@ -326,8 +371,19 @@ impl Events {
 }
 
 /// A `PRESENCE_IN_AOI_REPORT`: the UE's presence in an area of interest.
-fn aoi_report(supi: &str, status: &UeStatus, area: &Area, presence: &str, remaining: Option<i64>) -> Value {
-    let mut report = report(AOI, supi, status, true, None, remaining).unwrap_or_default();
+fn aoi_report(
+    events: &[Event],
+    supi: &str,
+    status: &UeStatus,
+    area: &Area,
+    presence: &str,
+    remaining: Option<i64>,
+) -> Value {
+    let mut report = events
+        .iter()
+        .find(|e| e.kind == AOI)
+        .and_then(|e| e.report(supi, status, true, None, remaining))
+        .unwrap_or_default();
     report["areaList"] = json!([area.reported(presence)]);
     report
 }
@@ -459,10 +515,7 @@ async fn subscribe(
     let one_time = options["trigger"] == "ONE_TIME";
     let mut subscription = Subscription {
         supi: supi.clone(),
-        events: events
-            .iter()
-            .filter_map(|e| e["type"].as_str().map(str::to_string))
-            .collect(),
+        events: events.iter().filter_map(Event::from_json).collect(),
         areas,
         notify_uri: request["eventNotifyUri"].as_str().unwrap_or_default().to_string(),
         correlation_id: request["notifyCorrelationId"].as_str().unwrap_or_default().to_string(),
@@ -484,12 +537,12 @@ async fn subscribe(
     });
     let mut reports = Vec::new();
     if let (Some(supi), Some(status)) = (&supi, &status) {
-        let immediate: Vec<&str> = events
+        let immediate: Vec<Event> = events
             .iter()
             .filter(|e| one_time || e["immediateFlag"] == true)
-            .filter_map(|e| e["type"].as_str())
+            .filter_map(Event::from_json)
             .collect();
-        let areas: Vec<(Area, &str)> = if immediate.contains(&AOI) {
+        let areas: Vec<(Area, &str)> = if immediate.iter().any(|e| e.kind == AOI) {
             subscription
                 .areas
                 .iter()
@@ -498,24 +551,29 @@ async fn subscribe(
         } else {
             Vec::new()
         };
-        let immediate: Vec<&str> = immediate.into_iter().filter(|k| *k != AOI).collect();
+        // Of the others, those with a status to report: no loss of
+        // connectivity while the UE is registered, which does not count.
+        let immediate: Vec<Event> = immediate
+            .into_iter()
+            .filter(|e| e.kind != AOI && e.report(supi, status, true, None, None).is_some())
+            .collect();
         if !immediate.is_empty() || !areas.is_empty() {
             let remaining = subscription.count(immediate.len() + areas.len());
             reports = immediate
                 .iter()
-                .filter_map(|kind| report(kind, supi, status, true, None, remaining))
+                .filter_map(|event| event.report(supi, status, true, None, remaining))
                 .collect();
             reports.extend(
                 areas
                     .iter()
-                    .map(|(area, presence)| aoi_report(supi, status, area, presence, remaining)),
+                    .map(|(area, presence)| aoi_report(&subscription.events, supi, status, area, presence, remaining)),
             );
         }
     }
 
     let id = uuid::Uuid::new_v4().to_string();
     tracing::info!(subscription = %id, supi = ?subscription.supi, events = ?subscription.events, immediate = reports.len(), "AMF event subscription created");
-    let follows = subscription.events.iter().any(|e| e == LOCATION || e == AOI);
+    let follows = subscription.events.iter().any(|e| e.kind == LOCATION || e.kind == AOI);
     if !subscription.expired() {
         amf.events
             .subscriptions

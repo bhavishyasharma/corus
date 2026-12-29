@@ -12,7 +12,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use corus_sbi::{Cause, Json, SbiError, apply_patch};
 use corus_sbi_models::{
-    AmPolicyData, AuthEvent, AuthenticationSubscription, NudmSdmSharedData, PatchItem,
+    AmPolicyData, AuthEvent, AuthenticationSubscription, EeProfileData, NudmSdmSharedData, PatchItem,
     SessionManagementSubscriptionData, SmPolicyData, Snssai, SubscriptionDataAccessAndMobilitySubscriptionData,
     SubscriptionDataSmfSelectionSubscriptionData, SubscriptionDataSmsManagementSubscriptionData,
     SubscriptionDataSmsSubscriptionData, TraceDataOrSharedTraceDataId, UePolicySet,
@@ -22,8 +22,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use corus_subscriber_store::resource::{
-    AM_DATA, AUTHENTICATION_STATUS, AUTHENTICATION_SUBSCRIPTION, POLICY_AM_DATA, POLICY_SM_DATA, POLICY_UE_POLICY_SET,
-    SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA, TRACE_DATA,
+    AM_DATA, AUTHENTICATION_STATUS, AUTHENTICATION_SUBSCRIPTION, EE_PROFILE_DATA, POLICY_AM_DATA, POLICY_SM_DATA,
+    POLICY_UE_POLICY_SET, SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA, TRACE_DATA,
 };
 use corus_subscriber_store::{Key, SubscriberStore};
 
@@ -61,6 +61,10 @@ pub fn router(store: SubscriberStore, max_age: Duration) -> Router {
         .route(
             &format!("{BASE_PATH}/subscription-data/{{ueId}}/{{servingPlmnId}}/provisioned-data/trace-data"),
             get(get_trace_data),
+        )
+        .route(
+            &format!("{BASE_PATH}/subscription-data/{{ueId}}/ee-profile-data"),
+            get(get_ee_profile_data),
         )
         .route(
             &format!("{BASE_PATH}/subscription-data/shared-data/{{sharedDataId}}"),
@@ -182,6 +186,14 @@ async fn get_trace_data(
     Path((ue_id, _plmn)): Path<(String, String)>,
 ) -> Result<Json<TraceDataOrSharedTraceDataId>, SbiError> {
     read(&store, &Key::new(ue_id, TRACE_DATA)).await.map(Json)
+}
+
+/// `QueryEEData`.
+async fn get_ee_profile_data(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+) -> Result<Json<EeProfileData>, SbiError> {
+    read(&store, &Key::new(ue_id, EE_PROFILE_DATA)).await.map(Json)
 }
 
 async fn get_sms_mng_data(

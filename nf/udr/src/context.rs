@@ -12,22 +12,27 @@
 //! - `context-data/ee-subscriptions`: the UE's event exposure subscriptions
 //!   (Nudm_EE), each with the subscriptions made for it at AMFs
 //!   (`…/{subsId}/amf-subscriptions`).
+//! - `context-data/pei-info`: the UE's PEI and when it changed, read with
+//!   other sets by `context-data`.
 //! - `ue-update-confirmation-data/sor-data` and `…/upu-data`: the state of
 //!   the latest steering of roaming information and UE parameters update
 //!   sent to the UE, with the MAC the UDM expects in its acknowledgement.
 
+use std::collections::HashMap;
+
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, put};
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
     AmfSubscriptionInfo, SorData, SubscriptionDataAmf3GppAccessRegistration, SubscriptionDataEeSubscription,
-    SubscriptionDataSmfRegistration, SubscriptionDataSmsfRegistration, SubscriptionDataUpuData,
+    SubscriptionDataPeiUpdateInfo, SubscriptionDataSmfRegistration, SubscriptionDataSmsfRegistration,
+    SubscriptionDataUpuData,
 };
 use corus_subscriber_store::resource::{
-    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_EE_AMF_SUBSCRIPTIONS, CONTEXT_EE_SUBSCRIPTION, CONTEXT_SMF_REGISTRATION,
-    CONTEXT_SMSF_3GPP_ACCESS, UE_UPDATE_SOR_DATA, UE_UPDATE_UPU_DATA,
+    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_EE_AMF_SUBSCRIPTIONS, CONTEXT_EE_SUBSCRIPTION, CONTEXT_PEI_INFO,
+    CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, UE_UPDATE_SOR_DATA, UE_UPDATE_UPU_DATA,
 };
 use corus_subscriber_store::{Key, SubscriberStore};
 use http::{HeaderMap, StatusCode, Uri, header};
@@ -42,6 +47,8 @@ pub fn router(store: SubscriberStore, max_age: std::time::Duration) -> Router {
         .route(&format!("{ue}/identity-data"), get(identity_data))
         .with_state(store.clone());
     Router::new()
+        .route(&format!("{ue}/context-data"), get(context_data))
+        .route(&format!("{ue}/context-data/pei-info"), put(put_pei_info))
         .route(
             &format!("{ue}/context-data/amf-3gpp-access"),
             get(get_amf_3gpp).put(put_amf_3gpp),
@@ -129,6 +136,73 @@ async fn identity_data(
         .ok_or_else(|| not_found("identity data", &ue_id))?;
     let gpsis = am["gpsis"].as_array().cloned().unwrap_or_default();
     Ok(Json(json!({ "supiList": [ue_id], "gpsiList": gpsis })))
+}
+
+/// `QueryContextData`: the UE's context data sets named, two or more, of
+/// those the UDR keeps by UE.
+async fn context_data(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, SbiError> {
+    let names: Vec<&str> = q
+        .get("context-dataset-names")
+        .ok_or_else(|| SbiError::new(Cause::MandatoryQueryParamMissing, "context-dataset-names is missing"))?
+        .split(',')
+        .collect();
+    if names.len() < 2 {
+        return Err(SbiError::new(
+            Cause::InvalidQueryParam,
+            "context-dataset-names needs two or more names",
+        )
+        .with_invalid_param("context-dataset-names", "fewer than two"));
+    }
+    let all = store.all(&ue_id).await?;
+    let mut sets = serde_json::Map::new();
+    for name in names {
+        let (attribute, resource, list) = match name {
+            "AMF_3GPP" => ("amf3Gpp", CONTEXT_AMF_3GPP_ACCESS, false),
+            "SMSF_3GPP" => ("smsf3GppAccess", CONTEXT_SMSF_3GPP_ACCESS, false),
+            "PEI_INFO" => ("peiInfo", CONTEXT_PEI_INFO, false),
+            "SMF_REG" => ("smfRegistrations", CONTEXT_SMF_REGISTRATION, true),
+            "EE_SUBSCRIPTIONS" => ("eeSubscriptions", CONTEXT_EE_SUBSCRIPTION, true),
+            _ => continue,
+        };
+        let docs: Vec<Value> = all
+            .iter()
+            .filter(|(k, _)| k.resource == resource)
+            .map(|(_, v)| v.clone())
+            .collect();
+        match docs.first() {
+            None => continue,
+            Some(one) if !list => sets.insert(attribute.into(), one.clone()),
+            Some(_) => sets.insert(attribute.into(), Value::Array(docs)),
+        };
+    }
+    if sets.is_empty() {
+        return Err(not_found("context data", &ue_id));
+    }
+    Ok(Json(Value::Object(sets)))
+}
+
+/// `CreateOrUpdatePeiInformation`: 201 with it if there was none, else 204.
+async fn put_pei_info(
+    State(store): State<SubscriberStore>,
+    Path(ue_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Result<Response, SbiError> {
+    check::<SubscriptionDataPeiUpdateInfo>("PeiUpdateInfo", &body)?;
+    if store.put(&Key::new(&ue_id, CONTEXT_PEI_INFO), body.clone()).await? {
+        let location = format!(
+            "{}{BASE_PATH}/subscription-data/{ue_id}/context-data/pei-info",
+            origin(&headers, &uri)
+        );
+        Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
+    } else {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
 }
 
 /// `QueryAmfContext3gpp`.

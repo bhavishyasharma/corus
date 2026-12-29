@@ -160,8 +160,9 @@ fn request(body: &Value) -> Result<Request, SbiError> {
 }
 
 /// Subscribe at the UDM for subscription `id`: the UDM's subscription (its
-/// URI) and the reports it has at once. The NEF counts the reports, so the
-/// UDM's subscription is continuous, to the expiry.
+/// URI) and the reports it has at once. It ends there as here, by the
+/// number of reports or at the expiry, one of which it needs (TS 29.503
+/// §6.4.6.2.6); the NEF also counts the reports itself.
 async fn subscribe_at_udm(
     nef: &Nef,
     id: &str,
@@ -181,7 +182,10 @@ async fn subscribe_at_udm(
         "supportedFeatures": corus_sbi::features::Features::of(&[4]),
     });
     if let Some(e) = body["monitorExpireTime"].as_str() {
-        ee["reportingOptions"] = json!({ "expiry": e });
+        ee["reportingOptions"]["expiry"] = json!(e);
+    }
+    if let Some(n) = r.remaining {
+        ee["reportingOptions"]["maxNumOfReports"] = json!(n);
     }
     let root = nef.udm_api_root().await?;
     let gpsi = &r.gpsi;
@@ -319,6 +323,8 @@ async fn remove(
 async fn end_at_udm(nef: &Nef, s: &Subscription) {
     if let Some(uri) = &s.udm
         && let Err(e) = nef.client.delete::<Value>(uri).await
+        // Gone by itself, after its last report.
+        && !matches!(&e, ClientError::Problem(p) if p.status == StatusCode::NOT_FOUND)
     {
         tracing::warn!(error = %e, "deleting the UDM's EE subscription failed");
     }

@@ -272,11 +272,37 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
 
 ## P4: Exposure (for the NEF; NF-ROADMAP §11)
 
-- [ ] **D15** Nudm_EE completeness (§5.5): `Modify` (PATCH), `expiry`
-  and `maxNumOfReports`, events the UDM detects itself
-  (`ROAMING_STATUS`, `CHANGE_OF_SUPI_PEI_ASSOCIATION`,
-  `UE_REACHABILITY_FOR_SMS`, `CN_TYPE_CHANGE`), and group (`extGroupId`)
-  and any-UE subscriptions.
+- [x] **D15** Nudm_EE completeness for one UE (§5.5): `Modify` (PATCH),
+  `expiry` and `maxNumOfReports`, and events the UDM detects itself.
+  Done: `nf/udm/src/ee.rs` and `ee_events.rs`. The UDM reports
+  `ROAMING_STATUS`, `CHANGE_OF_SUPI_PEI_ASSOCIATION` (the PEI and the times
+  of its changes are kept in the UDR's `pei-info`), `CN_TYPE_CHANGE`,
+  `UE_REACHABILITY_FOR_SMS` (over NAS and over IP), `UE_REACHABILITY_FOR_DATA`
+  with `INDIRECT_REPORT`, and `UE_MEMORY_AVAILABLE_FOR_SMS`; from the AMF,
+  `REGISTRATION_STATE_REPORT` was added. For reachability, the AMF reports
+  the UE's activity to the UDM. Reports are counted per monitoring
+  configuration, and the count is kept with the subscription at the UDR
+  (`contextInfo`). Who may monitor what is in the UE's `ee-profile-data`,
+  which the console can write. Each configuration has an AMF subscription
+  of its own, with its `refId` in the AMF's reports.
+  Corrected: 501, not 403, for unsupported events; events the AMF detects
+  need `maxNumOfReports` or `expiry`; only reachable UEs are reported for
+  reachability; the UE's GPSI is no longer in the answer. In the AMF, a
+  subscription to loss of connectivity with one report no longer ends at
+  once without it.
+  Not done: periodic reports; `monitoringSuspension`; revocation
+  notifications (`secondCallbackRef`) when the profile changes; events the
+  SMF detects (`PDN_CONNECTIVITY_STATUS` and others) and the EPC. How many
+  reports an AMF sent is not known to the UDM, so a subscription starts its
+  count anew at the next AMF. `CN_TYPE_CHANGE` to 5G is taken from a
+  registration that is not an initial one for a UE without an AMF. The UE's
+  first registration is reported for both the registration and the
+  activity. The NEF does not offer the new events to AFs yet.
+- [ ] **D15b** Event exposure for groups (`extgroupid-…`) and any UE
+  (`anyUE`), with `GROUP_MEMBER_LIST_CHANGE` and changes of the members
+  (`DGEM`). Needs group identifiers in the store and the UDR
+  (`group-data/group-identifiers`, `group-data/{ueGroupId}/ee-subscriptions`),
+  and subscriptions by group in the AMF.
 - [ ] **D16** `id-translation-result` (§5.2.2.2.14): GPSI to SUPI and
   back for the NEF, from the UDR's identity data.
 - [ ] **D17** Nudm_PP (§5.6): `pp-data` (expected UE behaviour,

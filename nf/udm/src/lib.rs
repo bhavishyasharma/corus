@@ -10,13 +10,14 @@
 //! and authentication result recording; `Nudm_UEContextManagement` for the
 //! AMF of 3GPP access and the SMFs of PDU sessions ([`uecm`]); and
 //! `Nudm_EventExposure` ([`ee`]), which takes subscriptions to the serving
-//! AMF. Which optional features of a service are in use is negotiated
+//! AMF and reports events of its own ([`ee_events`]). Which optional features of a service are in use is negotiated
 //! ([`features`]). SUCIs are resolved ([`suci`]): the null scheme, and ECIES
 //! Profiles A and B with the configured home network keys. Subscription data is read from the UDR
 //! configured in [`config::UdrConfig`].
 
 pub mod config;
 pub mod ee;
+pub mod ee_events;
 pub mod features;
 pub mod managed;
 pub mod sdm;

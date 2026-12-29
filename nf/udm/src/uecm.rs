@@ -36,6 +36,7 @@ use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
 use crate::Udm;
+use crate::ee_events::{self, Happened};
 use crate::features::uecm as feature;
 
 pub const BASE_PATH: &str = "/nudm-uecm/v1";
@@ -270,10 +271,13 @@ async fn register(
     let used = Features::negotiate(&mut body, feature::SUPPORTED);
     admit(&udm, &supi, &body, used).await?;
     let origin = origin(&headers, &uri);
-    let created = {
+    let (created, happened) = {
         let _guard = udm.ue_lock(&supi).lock().await;
         let path = format!("{supi}/context-data/amf-3gpp-access");
         let replaced = udm.udr.get(&path).await?;
+        let mut happened = ee_events::of_registration(replaced.as_ref(), &body);
+        let old_pei = replaced.as_ref().and_then(|r| r["pei"].as_str());
+        happened.extend(pei_changed(&udm, &supi, old_pei, body["pei"].as_str()).await);
         let created = udm.udr.put(&path, &body).await?;
         if let Some(replaced) = &replaced
             && let Some(old) = replaced["amfInstanceId"].as_str()
@@ -286,16 +290,23 @@ async fn register(
         if let Err(e) = crate::withdrawal::watch(&udm, &supi, &origin, &body).await {
             tracing::warn!(%supi, error = %e, "watching the subscription for withdrawal failed");
         }
-        created
+        (created, happened)
     };
     let amf = registration.amf_instance_id.to_string();
     tracing::info!(%supi, %amf, "AMF registered for 3GPP access");
     // The UE's event exposure subscriptions go to the AMF only if it has
     // none: an AMF that took over the UE's context from another got them
     // with it (TS 29.503 §6.2.6.2.2 `noEeSubscriptionInd`).
-    if body["noEeSubscriptionInd"] == true {
-        let reachable = body["ueReachableInd"].as_str() != Some("NOT_REACHABLE");
-        tokio::spawn(crate::ee::follow_ue(udm.clone(), supi.clone(), amf, reachable));
+    let follow = body["noEeSubscriptionInd"] == true;
+    let reachable = body["ueReachableInd"].as_str() != Some("NOT_REACHABLE");
+    {
+        let (udm, supi, origin) = (udm.clone(), supi.clone(), origin.clone());
+        tokio::spawn(async move {
+            ee_events::happened(udm.clone(), supi.clone(), happened, None).await;
+            if follow {
+                crate::ee::follow_ue(udm, supi, amf, reachable, origin).await;
+            }
+        });
     }
     if created {
         let location = format!("{origin}{BASE_PATH}/{supi}/registrations/amf-3gpp-access");
@@ -381,6 +392,23 @@ async fn admit(udm: &Udm, supi: &str, registration: &Value, used: Features) -> R
     Ok(())
 }
 
+/// The AMF gave the UE's PEI `new`, and had given `old`: what happened, for
+/// the event exposure subscribers. A failure is logged.
+async fn pei_changed(udm: &Udm, supi: &str, old: Option<&str>, new: Option<&str>) -> Option<Happened> {
+    ee_events::pei_is(udm, supi, old, new).await.unwrap_or_else(|e| {
+        tracing::warn!(%supi, error = %e, "keeping the PEI's change failed");
+        None
+    })
+}
+
+/// Report to the event exposure subscribers, if anything happened.
+pub(crate) fn report(udm: &Arc<Udm>, supi: &str, happened: impl IntoIterator<Item = Happened>) {
+    let happened: Vec<Happened> = happened.into_iter().collect();
+    if !happened.is_empty() {
+        tokio::spawn(ee_events::happened(udm.clone(), supi.to_string(), happened, None));
+    }
+}
+
 /// Whether two `Guami`s name the same AMF.
 fn same_guami(a: &Value, b: &Value) -> bool {
     let text = |v: &Value, at: &str| v.pointer(at).and_then(Value::as_str).map(str::to_ascii_lowercase);
@@ -433,8 +461,11 @@ async fn update_registration(
             "ueMintEpsCapability",
         ],
     );
+    let old_pei = registration["pei"].as_str().map(str::to_string);
     let registration: Value = corus_sbi::apply_merge_patch(&registration, &patch)?;
     udm.udr.put(&path, &registration).await?;
+    let changed = pei_changed(&udm, &supi, old_pei.as_deref(), registration["pei"].as_str()).await;
+    report(&udm, &supi, changed);
     if modification.purge_flag.is_some_and(|f| *f) {
         tracing::info!(%supi, amf = %registration["amfInstanceId"], "AMF purged the UE's context");
         if let Err(e) = crate::withdrawal::unwatch(&udm, &supi).await {
@@ -529,8 +560,11 @@ async fn pei_update(
     let Some(mut registration) = udm.udr.get(&path).await? else {
         return Err(context_not_found(format!("no AMF registration for {supi}")));
     };
+    let old_pei = registration["pei"].as_str().map(str::to_string);
     registration["pei"] = serde_json::json!(update.pei);
     udm.udr.put(&path, &registration).await?;
+    let changed = pei_changed(&udm, &supi, old_pei.as_deref(), registration["pei"].as_str()).await;
+    report(&udm, &supi, changed);
     tracing::info!(%supi, "PEI updated");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -564,6 +598,16 @@ async fn dereg_amf(
         Err(e) => tracing::warn!(%supi, %callback, error = %e, "AMF deregistration notification failed"),
     }
     crate::withdrawal::purge(&udm, &supi, callback).await?;
+    if reason.starts_with("5GS_TO_EPS_MOBILITY") {
+        report(
+            &udm,
+            &supi,
+            [Happened::CoreNetwork {
+                old: Some("SINGLE_5G"),
+                new: "SINGLE_4G",
+            }],
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
