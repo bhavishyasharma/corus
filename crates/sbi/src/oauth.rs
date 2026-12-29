@@ -13,7 +13,7 @@
 //!   §14.3.3) and kept, must chain to the trust anchors and be an NRF's
 //!   whose NF Instance ID is `iss`; then the signature, `exp`, `aud`
 //!   (this NF's type or ID), `scope` (the service), and `sub` (the client
-//!   certificate's NF Instance ID, unless an SCP relays the request).
+//!   certificate's NF Instance ID, unless an SCP or a SEPP relays the request).
 //! - **Using** (consumers, [`token`]): a token for a service is asked of
 //!   the NRF with the process's identity (its certificate's NF Instance ID
 //!   and type) and the producers' NF type, which the service's name gives,
@@ -68,6 +68,7 @@ pub fn producer_nf_type(service: &str) -> Option<&'static str> {
         ("nlmf-", "LMF"),
         ("ngmlc-", "GMLC"),
         ("nscp-", "SCP"),
+        ("nsepp-", "SEPP"),
     ];
     PREFIXES.iter().find(|(p, _)| service.starts_with(p)).map(|(_, t)| *t)
 }
@@ -231,7 +232,7 @@ pub async fn verify(token: &str, service: &str, client: &ClientIdentity) -> Resu
     }
     // In direct communication, the consumer's own (TS 33.501 §13.4.1.1.2).
     if let ClientIdentity::Certificate(client) = client
-        && !client.is_scp()
+        && !client.is_relay()
         && claims["sub"].as_str().and_then(|s| s.parse().ok()) != client.nf_instance_id
     {
         return Err(invalid("the token is another NF's"));

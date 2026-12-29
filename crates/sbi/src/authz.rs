@@ -10,7 +10,9 @@
 //!
 //! - A producer refuses a request to one of its services whose client
 //!   certificate names none of them (403). An SCP's requests pass: they may
-//!   be other NFs' it forwards, authenticated hop by hop (§13.3.2.2).
+//!   be other NFs' it forwards, authenticated hop by hop (§13.3.2.2). So
+//!   do a SEPP's, which are another PLMN's NFs' (§13.3.3): the SEPP limits
+//!   the services partners reach (ADR 0025).
 //! - Its NF profile lists them as each service's `allowedNfTypes` (TS
 //!   29.510 §6.1.6.2.3), so the NRF lets only them discover it (§13.3.1.3).
 //! - In cleartext nothing is checked: NDS/IP or physical security
@@ -255,7 +257,7 @@ pub async fn authorize(client: ClientIdentity, mut request: Request, next: Next)
     let refused = match &client {
         ClientIdentity::Cleartext => None,
         ClientIdentity::Anonymous => Some("the client has no certificate".to_string()),
-        ClientIdentity::Certificate(identity) if identity.is_scp() => None,
+        ClientIdentity::Certificate(identity) if identity.is_relay() => None,
         ClientIdentity::Certificate(identity) if allowed.iter().any(|t| identity.has_type(t)) => None,
         ClientIdentity::Certificate(identity) => Some(format!(
             "{service} is for {allowed:?}; the client's certificate names {:?}",

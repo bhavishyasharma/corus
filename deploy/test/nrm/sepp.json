@@ -1,0 +1,75 @@
+{
+  "id": "sepp-0",
+  "attributes": {
+    "userLabel": "corus lab sepp"
+  },
+  "SeppFunction": [
+    {
+      "id": "1",
+      "attributes": {
+        "plmnId": {
+          "mcc": "001",
+          "mnc": "01"
+        },
+        "fqdn": "sepp.5gc.mnc001.mcc001.3gppnetwork.org"
+      },
+      "ManagedNFService": [
+        {
+          "id": "sbi",
+          "attributes": {
+            "nFServiceType": "OTHERS",
+            "sAP": {
+              "host": "127.0.0.1",
+              "port": 7799
+            },
+            "administrativeState": "UNLOCKED"
+          }
+        }
+      ],
+      "EP_N32": [
+        {
+          "id": "999-70",
+          "attributes": {
+            "remotePlmnId": {
+              "mcc": "999",
+              "mnc": "70"
+            },
+            "remoteSeppAddress": "sepp.5gc.mnc070.mcc999.3gppnetwork.org",
+            "withIPX": false
+          }
+        }
+      ],
+      "VsDataContainer": [
+        {
+          "id": "corus",
+          "attributes": {
+            "vsDataType": "corus-sepp",
+            "vsDataFormatVersion": "corus-sepp/1",
+            "vsData": {
+              "n32": {
+                "bind": "127.0.0.1:7800"
+              },
+              "trust-anchors": [
+                {
+                  "plmns": [
+                    {
+                      "mcc": "999",
+                      "mnc": "70"
+                    }
+                  ],
+                  "certificates": "-----BEGIN CERTIFICATE-----\nMIIBozCCAUmgAwIBAgIUDJOz0pU3pIkX46FXwbkRiuyMpaUwCgYIKoZIzj0EAwIw\nJzElMCMGA1UEAwwcY29ydXMgdGVzdCBwYXJ0bmVyIENBIDk5OS03MDAeFw0yNjEy\nMjkxMjMwMzVaFw0zNjEyMjYxMjMwMzVaMCcxJTAjBgNVBAMMHGNvcnVzIHRlc3Qg\ncGFydG5lciBDQSA5OTktNzAwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARebGVM\nqQ1yMOrF0qtGXunIzQQf1+uydvf7FCl4cLfbSVqWZdHIVZLpLbYQfYeXHWiknuGt\nneBWICDWushkrnLXo1MwUTAdBgNVHQ4EFgQUc/QWLJ2NbzC6lgfrxBhRWOtKSQsw\nHwYDVR0jBBgwFoAUc/QWLJ2NbzC6lgfrxBhRWOtKSQswDwYDVR0TAQH/BAUwAwEB\n/zAKBggqhkjOPQQDAgNIADBFAiA5emlV1Q4SCoU9sw/mhZowNA7f4+QQSSWRtjM8\nX562IQIhAK6gR2Fd3mcC08FIWhssKH1sjsp5oTW6jJCAVFTaw/qH\n-----END CERTIFICATE-----\n"
+                }
+              ],
+              "peers": {
+                "999-70": {
+                  "port": 7800,
+                  "max-requests-per-second": 1000
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -156,6 +156,12 @@ what it discovered follows the NFs rather than only expiring
 forwards to NWDAFs and DCCFs (Nscp_EventExposure, TS 29.570); it keeps the
 subscriptions and their counts in memory.
 
+Another PLMN is reached through the SEPP (`nf/sepp`, ADR 0025): it takes
+requests with `3gpp-Sbi-Target-apiRoot` for a partner PLMN's FQDN, and
+forwards them to the partner's SEPP over N32 (TS 29.573), which it has
+negotiated over mutual TLS; and the partner's requests to this PLMN's NFs,
+for the services partners may use. The NFs do not send to it yet.
+
 AFs reach the core through the NEF (T8, TS 29.122). For monitoring events,
 the NEF subscribes at the UDM (Nudm_EE); the UDM takes the subscription to
 the AMF the UE is registered with (from Nudm_UECM), and the AMF reports to
@@ -378,7 +384,7 @@ corus/
 ├── nf/                     one crate and one binary per network function
 │   │                       (nf/upf/ebpf: the UPF's eBPF programs, outside the workspace)
 │   ├── nrf/  amf/  smf/  upf/  ausf/
-│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/  capif/  hss/  aanf/
+│   └── udm/  udr/  pcf/  nssf/  chf/  smsf/  eir/  bsf/  udsf/  scp/  nef/  capif/  hss/  aanf/  sepp/
 ├── ims/                    the IMS (ADR 0021), in the same workspace
 │   │                       (crates/media-ebpf: the relay's TC program, outside the workspace)
 │   ├── crates/sip/         corus-sip: SIP (RFC 3261), the IMS headers, Digest AKA

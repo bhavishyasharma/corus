@@ -28,10 +28,13 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::ClientCertVerifier;
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use serde::Deserialize;
 use uuid::Uuid;
+
+use crate::interconnect::{PlmnAnchors, PlmnDomain};
 
 /// How often the certificate files are read again.
 pub const RELOAD_EVERY: Duration = Duration::from_secs(10);
@@ -104,6 +107,8 @@ pub struct Tls(Arc<Inner>);
 struct Inner {
     config: TlsConfig,
     provider: Arc<CryptoProvider>,
+    /// Trust anchors by the peers' PLMNs, in place of the configuration's.
+    by_plmn: Option<Arc<PlmnAnchors>>,
     current: RwLock<Arc<Loaded>>,
 }
 
@@ -112,7 +117,7 @@ struct Loaded {
     files: [Vec<u8>; 4],
     key: Arc<CertifiedKey>,
     server: Arc<ServerConfig>,
-    peers: Arc<WebPkiServerVerifier>,
+    peers: Arc<dyn ServerCertVerifier>,
     /// Servers chaining to the client trust anchors, if there are any.
     clients_side: Option<Arc<WebPkiServerVerifier>>,
     /// The trust anchors.
@@ -128,6 +133,8 @@ pub struct Identity {
     pub nf_instance_id: Option<Uuid>,
     /// The `nfTypes` extension (RFC 9310), as TS 29.510's `NFType`s.
     pub nf_types: Vec<String>,
+    /// The DNS names in `subjectAltName`.
+    pub dns_names: Vec<String>,
 }
 
 impl Identity {
@@ -136,6 +143,7 @@ impl Identity {
         Identity {
             nf_instance_id: nf_instance_id_of(certificate),
             nf_types: nf_types_of(certificate),
+            dns_names: dns_names_of(certificate),
         }
     }
 
@@ -144,6 +152,32 @@ impl Identity {
     /// communication, TS 33.501 §13.3.2.2).
     pub fn is_scp(&self) -> bool {
         self.nf_types.iter().any(|t| t == "SCP")
+    }
+
+    /// Whether it relays other NFs' requests: an SCP's, or a SEPP's, whose
+    /// requests are another PLMN's NFs' (TS 33.501 §13.3.3).
+    pub fn is_relay(&self) -> bool {
+        self.is_scp() || self.has_type("SEPP")
+    }
+
+    /// The PLMNs its DNS names are under, each once.
+    pub fn plmns(&self) -> Vec<PlmnDomain> {
+        let mut plmns: Vec<_> = self.dns_names.iter().filter_map(|n| PlmnDomain::of_fqdn(n)).collect();
+        plmns.sort();
+        plmns.dedup();
+        plmns
+    }
+
+    /// Whether it is for the DNS name `name`, by itself or by a wildcard
+    /// for its first label (RFC 9525 §6.3).
+    pub fn has_dns_name(&self, name: &str) -> bool {
+        self.dns_names.iter().any(|n| {
+            n.eq_ignore_ascii_case(name)
+                || n.strip_prefix("*.").is_some_and(|domain| {
+                    name.split_once('.')
+                        .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain))
+                })
+        })
     }
 
     /// Whether it names `nf_type` among its NF types.
@@ -206,6 +240,27 @@ pub fn nf_instance_id_of(certificate: &[u8]) -> Option<Uuid> {
     })
 }
 
+/// The DNS names in a certificate's `subjectAltName`.
+fn dns_names_of(certificate: &[u8]) -> Vec<String> {
+    use x509_cert::der::Decode;
+    use x509_cert::ext::pkix::SubjectAltName;
+    use x509_cert::ext::pkix::name::GeneralName;
+    let Ok(cert) = x509_cert::Certificate::from_der(certificate) else {
+        return Vec::new();
+    };
+    let Ok(Some((_, names))) = cert.tbs_certificate.get::<SubjectAltName>() else {
+        return Vec::new();
+    };
+    names
+        .0
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::DnsName(name) => Some(name.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The `id-pe-nftypes` extension's OID (RFC 9310 §3).
 pub const NF_TYPES_OID: &str = "1.3.6.1.5.5.7.1.34";
 
@@ -228,7 +283,7 @@ pub fn nf_types_of(certificate: &[u8]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn load(c: &TlsConfig, provider: &Arc<CryptoProvider>) -> Result<Loaded, TlsError> {
+fn load(c: &TlsConfig, provider: &Arc<CryptoProvider>, by_plmn: Option<&Arc<PlmnAnchors>>) -> Result<Loaded, TlsError> {
     let files = c.read()?;
     let chain = certificates(&c.certificate, &files[0])?;
     let key = PrivateKeyDer::from_pem_slice(&files[1]).map_err(|e| pem_error(&c.private_key, e))?;
@@ -249,18 +304,23 @@ fn load(c: &TlsConfig, provider: &Arc<CryptoProvider>) -> Result<Loaded, TlsErro
         None => None,
     };
 
-    let mut client_roots = (*roots).clone();
-    if let Some(others) = &others {
-        client_roots.roots.extend(others.roots.iter().cloned());
-    }
-    let clients = WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone());
-    let clients = if c.optional_client_certificate {
-        clients.allow_unauthenticated()
-    } else {
-        clients
-    }
-    .build()
-    .map_err(|e| TlsError::Verifier(e.to_string()))?;
+    let clients: Arc<dyn ClientCertVerifier> = match by_plmn {
+        Some(anchors) => anchors.clone(),
+        None => {
+            let mut client_roots = (*roots).clone();
+            if let Some(others) = &others {
+                client_roots.roots.extend(others.roots.iter().cloned());
+            }
+            let clients = WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone());
+            if c.optional_client_certificate {
+                clients.allow_unauthenticated()
+            } else {
+                clients
+            }
+            .build()
+            .map_err(|e| TlsError::Verifier(e.to_string()))?
+        }
+    };
     let mut server = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(clients)
@@ -268,9 +328,12 @@ fn load(c: &TlsConfig, provider: &Arc<CryptoProvider>) -> Result<Loaded, TlsErro
     // HTTP/2 (TS 29.500 §5.2.2), or HTTP/1.1 for tools.
     server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-    let peers = WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
-        .build()
-        .map_err(|e| TlsError::Verifier(e.to_string()))?;
+    let peers: Arc<dyn ServerCertVerifier> = match by_plmn {
+        Some(anchors) => anchors.clone(),
+        None => WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
+            .build()
+            .map_err(|e| TlsError::Verifier(e.to_string()))?,
+    };
     let clients_side = match others {
         Some(others) => Some(
             WebPkiServerVerifier::builder_with_provider(others, provider.clone())
@@ -299,11 +362,22 @@ impl Inner {
 impl Tls {
     /// Read the identity from its files.
     pub fn load(config: TlsConfig) -> Result<Self, TlsError> {
+        Self::load_with(config, None)
+    }
+
+    /// [`Tls::load`], for N32: peers' certificates chain to the trust
+    /// anchor of the PLMNs they name, not to `config`'s.
+    pub fn load_by_plmn(config: TlsConfig, anchors: Arc<PlmnAnchors>) -> Result<Self, TlsError> {
+        Self::load_with(config, Some(anchors))
+    }
+
+    fn load_with(config: TlsConfig, by_plmn: Option<Arc<PlmnAnchors>>) -> Result<Self, TlsError> {
         let provider = crypto_provider();
-        let loaded = load(&config, &provider)?;
+        let loaded = load(&config, &provider, by_plmn.as_ref())?;
         Ok(Tls(Arc::new(Inner {
             config,
             provider,
+            by_plmn,
             current: RwLock::new(Arc::new(loaded)),
         })))
     }
@@ -371,7 +445,7 @@ impl Tls {
         if files == self.0.current().files {
             return Ok(false);
         }
-        let loaded = load(c, &self.0.provider)?;
+        let loaded = load(c, &self.0.provider, self.0.by_plmn.as_ref())?;
         *self.0.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(loaded);
         Ok(true)
     }
@@ -456,13 +530,16 @@ enum Side {
 }
 
 impl Current {
-    fn verifier(&self) -> Arc<WebPkiServerVerifier> {
+    fn verifier(&self) -> Arc<dyn ServerCertVerifier> {
         let loaded = self.0.0.current();
         match self.1 {
             Side::Peers => loaded.peers.clone(),
             // A configuration with client trust anchors always has them
             // loaded (`client_config_toward_clients`).
-            Side::Clients => loaded.clients_side.clone().unwrap_or_else(|| loaded.peers.clone()),
+            Side::Clients => match &loaded.clients_side {
+                Some(verifier) => verifier.clone(),
+                None => loaded.peers.clone(),
+            },
         }
     }
 }

@@ -23,6 +23,7 @@ pub mod client;
 pub mod conditional;
 mod error;
 pub mod features;
+pub mod interconnect;
 mod json;
 pub mod multipart;
 pub mod nfstatus;

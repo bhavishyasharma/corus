@@ -61,13 +61,20 @@ pub struct TlsFiles {
     /// authenticate with AKMA rather than certificates (TS 33.535 Annex
     /// B.1.2). Without it Ut is cleartext.
     pub ut: Option<corus_sbi::tls::TlsConfig>,
+    /// The SEPP's certificate on N32, toward other PLMNs' SEPPs (the
+    /// inter-domain profile, TS 33.310 §6.1.3c.5.3). Its peers' trust
+    /// anchors are managed, by PLMN (ADR 0025).
+    pub n32: Option<corus_sbi::tls::TlsConfig>,
 }
 
 impl TlsFiles {
     /// The certificates of interfaces other than the SBI and the MnS, by
     /// interface name.
     pub fn interfaces(&self) -> std::collections::BTreeMap<String, corus_sbi::tls::TlsConfig> {
-        self.ut.iter().map(|c| ("ut".to_string(), c.clone())).collect()
+        [("ut", &self.ut), ("n32", &self.n32)]
+            .into_iter()
+            .filter_map(|(name, c)| Some((name.to_string(), c.clone()?)))
+            .collect()
     }
 }
 

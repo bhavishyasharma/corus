@@ -1303,6 +1303,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "corus-sepp"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "corus-mns",
+ "corus-nrf",
+ "corus-sbi",
+ "corus-sbi-models",
+ "getrandom 0.3.4",
+ "http",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "corus-sip"
 version = "0.0.0"
 dependencies = [

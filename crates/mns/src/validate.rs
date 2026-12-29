@@ -32,6 +32,7 @@ pub fn check_class(class: &str, node: &Value) -> Result<(), String> {
         "SmsfFunction" => check::<m::SmsfFunctionSingle>(node),
         "NgeirFunction" => check::<m::NgeirFunctionSingle>(node),
         "ScpFunction" => check::<m::ScpFunctionSingle>(node),
+        "SeppFunction" => check::<m::SeppFunctionSingle>(node),
         "NefFunction" => check::<m::NefFunctionSingle>(node),
         "ChfFunction" => check::<m::ChfFunctionSingle>(node),
         "BSFFunction" => check::<m::BsfFunctionSingle>(node),
@@ -47,6 +48,7 @@ pub fn check_class(class: &str, node: &Value) -> Result<(), String> {
         "EP_N3" => check::<m::EpN3Single>(node),
         "EP_N4" => check::<m::EpN4Single>(node),
         "EP_N6" => check::<m::EpN6Single>(node),
+        "EP_N32" => check::<m::EpN32Single>(node),
         other => Err(format!("{other} is not a class this producer manages")),
     }
 }

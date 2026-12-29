@@ -31,6 +31,8 @@ roots = [
     "TS29122_MonitoringEvent",
     "TS29122_AsSessionWithQoS",
     "TS29222_*",
+    # SEPP: the N32 handshake and forwarding (TS 29.573, ADR 0025)
+    "TS29573_*",
     # HSS for the IMS (TS 29.562, ADR 0020)
     "TS29562_Nhss_ims*",
     # Management: provisioning MnS, generic NRM, 5GC NRM (NRFFunction etc.)

@@ -1,0 +1,305 @@
+//! Security Edge Protection Proxy (TS 23.501 §6.2.17, TS 33.501 §5.9.3.2,
+//! TS 29.573; ADR 0025): the one way between this PLMN's NFs and those of
+//! its partners.
+//!
+//! It listens twice:
+//!
+//! - on the **SBI**, for the PLMN's own NFs and SCP: a request with a
+//!   partner's NF in `3gpp-Sbi-Target-apiRoot` goes to that partner's SEPP
+//!   ([`forward`]);
+//! - on **N32**, for the partners' SEPPs, always over mutual TLS with the
+//!   SEPP's inter-domain certificate, trusting each partner's CA for that
+//!   partner's PLMNs only ([`corus_sbi::interconnect`]): the handshake
+//!   (N32-c, [`handshake`]), and the partners' NFs' requests (N32-f).
+//!
+//! N32-f is protected with TLS, not PRINS: there are no roaming
+//! intermediaries. The contexts the handshakes agree on are kept in
+//! memory; lost ones are negotiated again.
+
+pub mod config;
+pub mod forward;
+pub mod handshake;
+pub mod managed;
+
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use axum::Router;
+use axum::routing::post;
+use corus_sbi::client::SbiClient;
+use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain};
+use corus_sbi::nrf::{NrfClient, Registration, advertised, nf_profile};
+use corus_sbi::tls::Tls;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+pub use config::Config;
+use config::{Peer, domains};
+use handshake::N32Context;
+
+/// How often a handshake is tried with the partners without a context.
+const RETRY_EVERY: Duration = Duration::from_secs(10);
+
+/// A partner's SEPP, and what was agreed with it.
+#[derive(Debug)]
+pub struct PeerState {
+    pub config: Peer,
+    pub plmns: Vec<PlmnDomain>,
+    context: Mutex<Option<Arc<N32Context>>>,
+    /// Held while this SEPP negotiates.
+    negotiating: tokio::sync::Mutex<()>,
+    /// Whether a request of this SEPP's awaits its answer (TS 29.573
+    /// §5.2.2, collisions).
+    awaiting: AtomicBool,
+    bucket: Mutex<Bucket>,
+}
+
+/// A token bucket of a second's requests.
+#[derive(Debug)]
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl PeerState {
+    fn new(config: Peer) -> anyhow::Result<Self> {
+        Ok(PeerState {
+            plmns: domains(&config.plmns)?,
+            bucket: Mutex::new(Bucket {
+                tokens: config.max_requests_per_second.unwrap_or(0).into(),
+                at: Instant::now(),
+            }),
+            config,
+            context: Mutex::default(),
+            negotiating: tokio::sync::Mutex::default(),
+            awaiting: AtomicBool::new(false),
+        })
+    }
+
+    /// The N32 context with it, if there is one.
+    pub fn context(&self) -> Option<Arc<N32Context>> {
+        self.context.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_context(&self, context: Option<Arc<N32Context>>) {
+        // The old one's N32-f connections close with its client.
+        *self.context.lock().unwrap_or_else(|e| e.into_inner()) = context;
+    }
+
+    /// Drop `context`, unless another has replaced it.
+    fn forget(&self, context: &Arc<N32Context>) {
+        let mut current = self.context.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, context)) {
+            *current = None;
+        }
+    }
+
+    /// Whether the partner may send a request now (its rate limit).
+    fn admit(&self) -> bool {
+        let Some(rate) = self.config.max_requests_per_second.map(f64::from) else {
+            return true;
+        };
+        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        bucket.tokens = (bucket.tokens + now.duration_since(bucket.at).as_secs_f64() * rate).min(rate);
+        bucket.at = now;
+        if bucket.tokens < 1.0 {
+            return false;
+        }
+        bucket.tokens -= 1.0;
+        true
+    }
+
+    fn awaiting(&self) -> bool {
+        self.awaiting.load(Ordering::Acquire)
+    }
+}
+
+/// The SEPP's shared state.
+#[derive(Debug)]
+pub struct Sepp {
+    pub config: Config,
+    pub nf_instance_id: uuid::Uuid,
+    /// The SEPP's PLMN.
+    pub plmns: Vec<PlmnDomain>,
+    pub peers: Vec<PeerState>,
+    /// Its identity on N32.
+    tls: Tls,
+    anchors: Arc<PlmnAnchors>,
+    /// To this PLMN's NFs, through the SCP if there is one.
+    client: SbiClient,
+}
+
+/// The SBI: requests of this PLMN's NFs for partners'.
+fn sbi_router(sepp: Arc<Sepp>) -> Router {
+    Router::new().fallback(forward::outbound).with_state(sepp)
+}
+
+/// N32: the handshake, and the partners' NFs' requests.
+fn n32_router(sepp: Arc<Sepp>) -> Router {
+    Router::new()
+        .route(handshake::EXCHANGE_CAPABILITY, post(handshake::exchange_capability))
+        .fallback(forward::inbound)
+        .with_state(sepp)
+}
+
+/// Negotiate with every partner this SEPP starts handshakes with, whenever
+/// there is no context with it.
+async fn keep(sepp: Arc<Sepp>) {
+    let mut every = tokio::time::interval(RETRY_EVERY);
+    loop {
+        every.tick().await;
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..sepp.peers.len() {
+            if sepp.peers[i].config.initiate && sepp.peers[i].context().is_none() {
+                let sepp = sepp.clone();
+                tasks.spawn(async move {
+                    if let Err(e) = handshake::context(&sepp, &sepp.peers[i]).await {
+                        let why = e.problem.detail.unwrap_or_default();
+                        tracing::warn!(peer = %sepp.peers[i].config.fqdn, %why, "no N32 context");
+                    }
+                });
+            }
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+/// Bind the configured addresses and serve until `shutdown` completes.
+pub async fn run<F>(config: Config, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let bind = async |addr| TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"));
+    let (sbi, n32) = (bind(config.sbi.bind).await?, bind(config.n32.bind).await?);
+    serve(sbi, n32, config, shutdown).await
+}
+
+/// Serve on listeners already bound until `shutdown` completes, registered
+/// with the NRF (if configured) meanwhile.
+pub async fn serve<F>(sbi: TcpListener, n32: TcpListener, config: Config, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_with(sbi, n32, config, shutdown, |_| {}).await
+}
+
+/// [`serve`], handing the SEPP's state to `started` first.
+pub async fn serve_with<F>(
+    sbi: TcpListener,
+    n32: TcpListener,
+    config: Config,
+    shutdown: F,
+    started: impl FnOnce(Arc<Sepp>),
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    config.check()?;
+    let anchors = Arc::new(config.anchors()?);
+    let files = config
+        .n32
+        .tls
+        .clone()
+        .context("N32 needs the SEPP's certificate (TS 33.501 §13.1.2)")?;
+    let tls = Tls::load_by_plmn(files, anchors.clone()).context("the SEPP's certificate on N32")?;
+    for peer in &config.peers {
+        if let Some(address) = peer.address {
+            corus_sbi::client::learn(&peer.fqdn, address);
+        }
+    }
+
+    let local = sbi.local_addr()?;
+    let n32_local = n32.local_addr()?;
+    let nf_instance_id = config
+        .nrf
+        .as_ref()
+        .and_then(|n| n.nf_instance_id)
+        .unwrap_or_else(uuid::Uuid::new_v4);
+    let registration = config.nrf.as_ref().map(|nrf_config| {
+        let nrf = NrfClient::new(SbiClient::new()?, &nrf_config.api_root);
+        let profile = nf_profile(nf_instance_id, "SEPP", advertised(nrf_config, local), &[]);
+        anyhow::Ok(Registration::start(
+            nrf,
+            with_sepp_info(&profile, &config, local.port())?,
+        ))
+    });
+    let registration = registration.transpose()?;
+    let sepp = Arc::new(Sepp {
+        client: SbiClient::for_nf(config.nrf.as_ref())?,
+        plmns: domains(&config.plmns)?,
+        peers: config
+            .peers
+            .iter()
+            .cloned()
+            .map(PeerState::new)
+            .collect::<anyhow::Result<_>>()?,
+        nf_instance_id,
+        tls: tls.clone(),
+        anchors,
+        config,
+    });
+    started(sepp.clone());
+    tracing::info!(sbi = %local, n32 = %n32_local, %nf_instance_id, fqdn = %sepp.config.fqdn, "SEPP serving");
+
+    let (stop, stopped) = watch::channel(false);
+    let until = |mut stopped: watch::Receiver<bool>| async move {
+        let _ = stopped.wait_for(|s| *s).await;
+    };
+    let reload = tls.watch();
+    let keeper = tokio::spawn(keep(sepp.clone()));
+    let stopping = {
+        let sepp = sepp.clone();
+        let keeper = keeper.abort_handle();
+        tokio::spawn(async move {
+            shutdown.await;
+            keeper.abort();
+            handshake::terminate_all(&sepp).await;
+            let _ = stop.send(true);
+        })
+    };
+    let result = tokio::try_join!(
+        corus_sbi::server::serve_as_is(sbi, sbi_router(sepp.clone()), until(stopped.clone())),
+        corus_sbi::server::serve_with(n32, n32_router(sepp.clone()), Some(tls), until(stopped)),
+    );
+    stopping.abort();
+    keeper.abort();
+    reload.abort();
+    if let Some(registration) = registration {
+        registration.stop().await;
+    }
+    result.map(drop).context("serving")
+}
+
+/// The profile with what a SEPP says of itself (TS 29.510 `SeppInfo`): the
+/// PLMNs reachable through it, and for what.
+fn with_sepp_info(
+    profile: &corus_sbi_models::NnrfNfManagementNfProfile,
+    config: &Config,
+    port: u16,
+) -> anyhow::Result<corus_sbi_models::NnrfNfManagementNfProfile> {
+    let mut doc = serde_json::to_value(profile)?;
+    let mut info = serde_json::json!({ "seppPorts": { corus_sbi::tls::scheme(): port } });
+    let mut plmns: Vec<&config::Plmn> = Vec::new();
+    let mut purposes: Vec<&String> = Vec::new();
+    for peer in &config.peers {
+        plmns.extend(peer.plmns.iter().filter(|p| !plmns.contains(p)).collect::<Vec<_>>());
+        purposes.extend(
+            peer.purposes
+                .iter()
+                .filter(|p| !purposes.contains(p))
+                .collect::<Vec<_>>(),
+        );
+    }
+    if !plmns.is_empty() {
+        info["remotePlmnList"] = serde_json::json!(plmns);
+        info["n32Purposes"] = serde_json::json!(purposes);
+    }
+    doc["seppInfo"] = info;
+    doc["fqdn"] = serde_json::json!(config.fqdn);
+    doc["plmnList"] = serde_json::json!(config.plmns);
+    Ok(serde_json::from_value(doc)?)
+}

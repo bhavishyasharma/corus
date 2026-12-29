@@ -164,7 +164,11 @@ fn the_nf_types_are_the_extension() {
     assert!(identity.is_scp() && identity.has_type("AMF") && !identity.has_type("SMF"));
     let pem = ca.issue(&["amf.example"], None).certificate;
     let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
-    assert_eq!(Identity::of(&der), Identity::default());
+    let expected = Identity {
+        dns_names: vec!["amf.example".into()],
+        ..Identity::default()
+    };
+    assert_eq!(Identity::of(&der), expected);
 }
 
 /// The server knows the client by its certificate.

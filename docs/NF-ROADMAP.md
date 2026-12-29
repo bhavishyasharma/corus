@@ -28,7 +28,7 @@ When an NF lands, move it to "Done" with the commit, and update
 | 14 | DCCF, MFAF, ADRF | TS 23.288, 29.574, 29.576, 29.575 | |
 | 15 | LMF | TS 23.273, 29.572 | |
 | 16 | GMLC | TS 23.273, 29.515 | |
-| 17 | SEPP | TS 29.573, 33.501 §13 | |
+| 17 | SEPP | TS 29.573, 33.501 §13 | Started |
 | 18 | N3IWF | TS 23.502 §4.12, 24.502 | |
 | 19 | TNGF, TWIF | TS 23.502 §4.12a, 4.12b | |
 | 20 | W-AGF | TS 23.316 | |
@@ -301,6 +301,17 @@ When an NF lands, move it to "Done" with the commit, and update
 
 - **Role:** protects SBI between home and visited networks (N32), needed
   for roaming.
+- **Changes elsewhere:** NFs, the SCP and the NRF send what is for another
+  PLMN to it; roaming UEs at the AMF, AUSF, UDM and SMF.
+- **Design:** [ADR 0025](adr/0025-sepp.md), in steps.
+- **Done (step 1):** corus-sepp negotiates N32 with partners' SEPPs over
+  mutual TLS (N32-c, TS 29.573), trusting each partner's CA for its own
+  PLMN IDs only, and forwards NFs' requests both ways (N32-f over TLS).
+  It checks where they are from and for, their purpose, their token's
+  PLMN, the service and the partner's rate. Tested between two SEPPs.
+- **Not yet:** anything that sends to it (step 2), the NRF between PLMNs
+  (3), roaming UEs (4), its package and the k8s test (5); PRINS, telescopic
+  FQDNs, topology hiding, SNPNs.
 
 ## Analytics
 
