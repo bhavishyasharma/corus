@@ -3742,6 +3742,36 @@ async fn session_taken_by_another_smf_released_silently() {
     }
 }
 
+/// The same through the UDM: another SMF registers there for the PDU
+/// session, the UDM tells this one (UDM D7), and it releases the session.
+#[tokio::test]
+async fn another_smf_registers_for_the_session_at_the_udm() {
+    let core = Core::start_with_smf().await;
+    let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    idle_with_session(&mut gnb, &mut ue, upf).await;
+    let mut registration = registered_at_udm(&core, 1).await;
+    let other = "11111111-2222-4333-8444-555555555555";
+    registration["smfInstanceId"] = serde_json::json!(other);
+    registration.as_object_mut().unwrap().remove("deregCallbackUri");
+
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let nrf = corus_sbi::nrf::NrfClient::new(client.clone(), &core.nrf.api_root);
+    let udm = nrf.discover_api_root("UDM", "SMF", "nudm-uecm").await.unwrap().unwrap();
+    let url = format!("{udm}/nudm-uecm/v1/{SUPI}/registrations/smf-registrations/1");
+    client.put::<_, serde_json::Value>(&url, &registration).await.unwrap();
+    until("the PFCP session deleted", || {
+        !upf.received(m::SESSION_DELETION_REQUEST).is_empty()
+    })
+    .await;
+    until("the session released", || smf.session_count() == 0).await;
+    // Long enough for a wrong deregistration to land.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(smf_registration(&core, 1).await.unwrap()["smfInstanceId"], other);
+}
+
 /// The UDM wants the PDU session reactivated: the network releases it with
 /// #39, and the SMF deregisters. For another reason, with #36.
 #[tokio::test]

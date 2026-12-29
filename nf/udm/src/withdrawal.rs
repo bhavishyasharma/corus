@@ -165,12 +165,21 @@ pub(crate) async fn notify_deregistration(
     reason: &str,
 ) -> Result<(), corus_sbi::client::ClientError> {
     let notification = json!({ "deregReason": reason, "accessType": "3GPP_ACCESS" });
-    let send = |uri: String| {
-        let notification = &notification;
-        async move { udm.client.post::<_, Value>(&uri, notification).await }
-    };
-    match (&udm.nrf, &bound) {
-        (Some(nrf), Some((nf, set))) => nrf.send_callback(callback, Some((nf, set)), "UDM", send).await,
+    let bound = bound.as_ref().map(|(nf, set)| (nf.as_str(), set.as_str()));
+    send_deregistration(udm, callback, bound, &notification).await
+}
+
+/// Send a `DeregistrationData` to an NF's callback; where the NF, `bound`
+/// to its NF set, is not reachable, to another of the set.
+pub(crate) async fn send_deregistration(
+    udm: &Udm,
+    callback: &str,
+    bound: Option<(&str, &str)>,
+    notification: &Value,
+) -> Result<(), corus_sbi::client::ClientError> {
+    let send = |uri: String| async move { udm.client.post::<_, Value>(&uri, notification).await };
+    match &udm.nrf {
+        Some(nrf) if bound.is_some() => nrf.send_callback(callback, bound, "UDM", send).await,
         _ => send(callback.to_string()).await,
     }
     .map(drop)

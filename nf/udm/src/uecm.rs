@@ -14,6 +14,10 @@
 //! read all of a UE's registrations at once (`GetRegistrations`,
 //! §5.3.2.5.x), by SUPI or GPSI.
 //!
+//! When an SMF registers for a PDU session that another SMF, not of its NF
+//! Set, is registered for, that one is sent a deregistration notification
+//! (§5.3.2.3.2) and releases the session.
+//!
 //! P-CSCF restoration (§5.3.2.7, §5.3.2.8; TS 23.380 §5.8.4): the HSS
 //! asks (`restore-pcscf`), and the UDM notifies the NFs registered for the
 //! UE with a `pcscfRestorationCallbackUri`: the SMFs of its IMS sessions,
@@ -30,7 +34,7 @@ use corus_sbi::features::Features;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
     Amf3GppAccessRegistrationModification, AmfDeregInfo, NudmUecmAmf3GppAccessRegistration, NudmUecmPeiUpdateInfo,
-    NudmUecmSmfRegistration, TriggerRequest,
+    NudmUecmSmfRegistration, SmfRegistrationModification, TriggerRequest,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
@@ -53,7 +57,10 @@ pub fn router(udm: Arc<Udm>) -> Router {
         )
         .route(
             &format!("{BASE_PATH}/{{ueId}}/registrations/smf-registrations/{{pduSessionId}}"),
-            get(get_smf_registration).put(register_smf).delete(deregister_smf),
+            get(get_smf_registration)
+                .put(register_smf)
+                .patch(update_smf_registration)
+                .delete(deregister_smf),
         )
         .route(
             &format!("{BASE_PATH}/{{ueId}}/registrations/amf-3gpp-access/pei-update"),
@@ -89,8 +96,9 @@ pub(crate) fn origin(headers: &HeaderMap, uri: &Uri) -> String {
     format!("{}://{authority}", corus_sbi::tls::scheme())
 }
 
-/// `Registration` of an SMF for a PDU session: 201 for a new
-/// registration, 200 when it replaces one.
+/// `Registration` of an SMF for a PDU session (§5.3.2.2.4): 201 for a new
+/// registration, 200 when it replaces one. Another SMF whose registration
+/// it replaces is told ([`tell_old_smf`]).
 async fn register_smf(
     State(udm): State<Arc<Udm>>,
     Path((supi, psi)): Path<(String, String)>,
@@ -122,10 +130,11 @@ async fn register_smf(
         let path = format!("{supi}/context-data/smf-registrations/{psi}");
         let replaced = udm.udr.get(&path).await?;
         let created = udm.udr.put(&path, &body).await?;
-        if let Some(old) = replaced.as_ref().and_then(|r| r["smfInstanceId"].as_str())
-            && !old.eq_ignore_ascii_case(&registration.smf_instance_id.to_string())
-        {
-            smf_left(&udm, &supi, old).await?;
+        if let Some(old) = replaced {
+            smf_changed(&udm, &supi, &old, &body).await?;
+            // Not awaited: the old SMF may be slow or gone, and the new one
+            // is registered.
+            tokio::spawn(tell_old_smf(udm.clone(), supi.clone(), old, body.clone()));
         }
         created
     };
@@ -141,36 +150,138 @@ async fn register_smf(
     }
 }
 
-/// `SmfDeregistration`.
+/// Whether two IDs, of NF instances or NF sets, are there and the same.
+fn same_id(a: &Value, b: &Value) -> bool {
+    matches!((a.as_str(), b.as_str()), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+}
+
+/// The SMF registered for a PDU session is told that another one, not of
+/// its SMF Set, now is (TS 29.503 §5.3.2.2.4 step 2b, §5.3.2.3.2): with
+/// `SMF_CONTEXT_TRANSFERRED` if the new one says that it took over the SM
+/// context, else as a duplicate PDU session. It is reached through another
+/// SMF of its set if it does not answer.
+async fn tell_old_smf(udm: Arc<Udm>, supi: String, old: Value, new: Value) {
+    if same_id(&old["smfInstanceId"], &new["smfInstanceId"]) || same_id(&old["smfSetId"], &new["smfSetId"]) {
+        return;
+    }
+    let Some(callback) = old["deregCallbackUri"].as_str() else {
+        tracing::info!(%supi, smf = %old["smfInstanceId"], "the old SMF of a PDU session takes no deregistration");
+        return;
+    };
+    let reason = if new["registrationReason"] == "SMF_CONTEXT_TRANSFERRED" {
+        "SMF_CONTEXT_TRANSFERRED"
+    } else if new["epdgInd"] == true {
+        "DUPLICATE_PDU_SESSION_EPDG"
+    } else {
+        "DUPLICATE_PDU_SESSION"
+    };
+    let notification = json!({
+        "deregReason": reason,
+        "pduSessionId": new["pduSessionId"],
+        "newSmfInstanceId": new["smfInstanceId"],
+    });
+    let bound = old["smfInstanceId"].as_str().zip(old["smfSetId"].as_str());
+    match crate::withdrawal::send_deregistration(&udm, callback, bound, &notification).await {
+        Ok(()) => tracing::info!(%supi, psi = %new["pduSessionId"], %callback, reason, "old SMF deregistered"),
+        Err(e) => tracing::warn!(%supi, %callback, error = %e, "SMF deregistration notification failed"),
+    }
+}
+
+/// `UpdateSmfRegistration` (§5.3.2.6.5): a merge patch of the SMF's
+/// registration (`SmfRegistrationModification`), only by the SMF that is
+/// registered, or one of its SMF Set, which then is; 422
+/// `UNPROCESSABLE_REQUEST` otherwise. What cannot be modified is discarded
+/// ([`patched`]).
+async fn update_smf_registration(
+    State(udm): State<Arc<Udm>>,
+    Path((supi, psi)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(patch): Json<Value>,
+) -> Result<Response, SbiError> {
+    parse::<SmfRegistrationModification>(&patch, "SmfRegistrationModification")?;
+    let _guard = udm.ue_lock(&supi).lock().await;
+    let path = format!("{supi}/context-data/smf-registrations/{psi}");
+    let old = udm
+        .udr
+        .get(&path)
+        .await?
+        .ok_or_else(|| context_not_found(format!("no SMF registration for {supi} PDU session {psi}")))?;
+    of_registered_smf(&old, &patch["smfInstanceId"], &patch["smfSetId"])?;
+    let (patch, discarded) = modifiable(&patch, &["smfInstanceId", "smfSetId", "pgwFqdn"]);
+    let registration: Value = corus_sbi::apply_merge_patch(&old, &patch)?;
+    udm.udr.put(&path, &registration).await?;
+    smf_changed(&udm, &supi, &old, &registration).await?;
+    tracing::info!(%supi, psi, "SMF registration updated");
+    Ok(patched(&q, discarded))
+}
+
+/// That a request about `registration` comes from the SMF registered: by
+/// its NF Set if the request names one, else by its instance (TS 29.503
+/// Tables 6.2.3.5.2.2-1 and 6.2.6.2.23-1).
+fn of_registered_smf(registration: &Value, instance: &Value, set: &Value) -> Result<(), SbiError> {
+    let registered = if set.is_null() {
+        same_id(&registration["smfInstanceId"], instance)
+    } else {
+        same_id(&registration["smfSetId"], set)
+    };
+    if registered {
+        return Ok(());
+    }
+    Err(SbiError::new(
+        Cause::Other(StatusCode::UNPROCESSABLE_ENTITY, "UNPROCESSABLE_REQUEST".into()),
+        "another SMF is registered for the PDU session",
+    ))
+}
+
+/// `SmfDeregistration` (§5.3.2.4.4). An SMF that names itself, or its set,
+/// does not delete the registration that another has made since (422).
 async fn deregister_smf(
     State(udm): State<Arc<Udm>>,
     Path((supi, psi)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Result<StatusCode, SbiError> {
     let _guard = udm.ue_lock(&supi).lock().await;
     let path = format!("{supi}/context-data/smf-registrations/{psi}");
     let registration = udm.udr.get(&path).await?;
+    let (instance, set) = (json!(q.get("smf-instance-id")), json!(q.get("smf-set-id")));
+    if let Some(registration) = &registration
+        && !(instance.is_null() && set.is_null())
+    {
+        of_registered_smf(registration, &instance, &set)?;
+    }
     udm.udr.delete(&path).await?;
     tracing::info!(%supi, psi, "SMF deregistered for a PDU session");
-    if let Some(smf) = registration.as_ref().and_then(|r| r["smfInstanceId"].as_str()) {
-        smf_left(&udm, &supi, smf).await?;
+    if let Some(smf) = registration.as_ref().and_then(|r| r["smfInstanceId"].as_str())
+        && !has_sessions(&udm, &supi, smf).await?
+    {
+        crate::sdm_subscriptions::end_implicit(&udm, &supi, smf).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The SMF `smf` lost its registration for one of the UE's PDU sessions:
-/// with none left, its implicit SDM subscriptions end.
-async fn smf_left(udm: &Udm, supi: &str, smf: &str) -> Result<(), SbiError> {
+/// The registration `new` took the place of `old`. If that was the last
+/// one of another SMF, its implicit SDM subscriptions end, or are the new
+/// SMF's if both are of one SMF Set.
+async fn smf_changed(udm: &Udm, supi: &str, old: &Value, new: &Value) -> Result<(), SbiError> {
+    let (Some(left), Some(now)) = (old["smfInstanceId"].as_str(), new["smfInstanceId"].as_str()) else {
+        return Ok(());
+    };
+    if !left.eq_ignore_ascii_case(now) && !has_sessions(udm, supi, left).await? {
+        let same_set = same_id(&old["smfSetId"], &new["smfSetId"]);
+        crate::sdm_subscriptions::registration_moved(udm, supi, left, now, same_set).await;
+    }
+    Ok(())
+}
+
+/// Whether the SMF is registered for any of the UE's PDU sessions.
+async fn has_sessions(udm: &Udm, supi: &str, smf: &str) -> Result<bool, SbiError> {
     let left = udm.udr.get(&format!("{supi}/context-data/smf-registrations")).await?;
-    let registered = left
+    Ok(left
         .as_ref()
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .any(|r| r["smfInstanceId"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(smf)));
-    if !registered {
-        crate::sdm_subscriptions::end_implicit(udm, supi, smf).await;
-    }
-    Ok(())
+        .any(|r| r["smfInstanceId"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(smf))))
 }
 
 /// `P-CSCF-RestorationTrigger` (`POST /restore-pcscf`, §5.3.2.8): each

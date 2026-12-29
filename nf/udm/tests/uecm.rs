@@ -472,6 +472,102 @@ async fn the_ue_context_in_smf_data_follows_the_smf_registrations() {
     );
 }
 
+/// The old SMF of a PDU session is told that another registered for it
+/// (TS 29.503 §5.3.2.3.2; UDM D7), but not itself or one of its SMF Set;
+/// and does not delete or modify the other's registration.
+#[tokio::test]
+async fn the_old_smf_of_a_pdu_session_is_deregistered() {
+    let (uecm, client, _stops) = start().await;
+    let (nf, mut notified) = sink().await;
+    let session = format!("{uecm}/{SUPI}/registrations/smf-registrations/5");
+    let id = |n: u8| format!("5f8e7c1a-0000-4000-8000-0000000000{n:02}");
+    let set = "set1.smfset.5gc.mnc001.mcc001";
+    let register = |n: u8, more: Value| {
+        let mut body = json!({
+            "smfInstanceId": id(n),
+            "pduSessionId": 5,
+            "singleNssai": { "sst": 1 },
+            "dnn": "internet",
+            "plmnId": { "mcc": "001", "mnc": "01" },
+            "deregCallbackUri": format!("{nf}/smf/{n}"),
+        });
+        for (k, v) in more.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let (client, session) = (client.clone(), session.clone());
+        async move { client.put::<_, Value>(&session, &body).await.unwrap().status.as_u16() }
+    };
+    let told = |reason: &str, new: u8| json!({ "deregReason": reason, "pduSessionId": 5, "newSmfInstanceId": id(new) });
+
+    assert_eq!(register(1, json!({})).await, 201);
+    assert_eq!(register(1, json!({})).await, 200, "the same SMF");
+    assert_eq!(register(2, json!({})).await, 200);
+    let expected = ("/smf/1".to_string(), told("DUPLICATE_PDU_SESSION", 2));
+    assert_eq!(notified.recv().await.unwrap(), expected);
+    let transferred = json!({ "registrationReason": "SMF_CONTEXT_TRANSFERRED", "smfSetId": set });
+    register(3, transferred).await;
+    let expected = ("/smf/2".to_string(), told("SMF_CONTEXT_TRANSFERRED", 3));
+    assert_eq!(notified.recv().await.unwrap(), expected);
+    // Of the same set: not told. The next one is, so nothing was sent.
+    register(4, json!({ "smfSetId": set.to_uppercase() })).await;
+    register(5, json!({ "epdgInd": true })).await;
+    let expected = ("/smf/4".to_string(), told("DUPLICATE_PDU_SESSION_EPDG", 5));
+    assert_eq!(notified.recv().await.unwrap(), expected);
+    register(
+        6,
+        json!({ "smfSetId": set, "deregCallbackUri": "http://127.0.0.1:1/gone" }),
+    )
+    .await;
+    assert_eq!(notified.recv().await.unwrap().0, "/smf/5");
+
+    let registered = || async {
+        let body = client.get::<Value>(&session).await.unwrap().body.unwrap();
+        (body["smfInstanceId"].clone(), body["pgwFqdn"].clone())
+    };
+    let refused = (422, Some("UNPROCESSABLE_REQUEST".to_string()));
+    let patch = |body: Value| {
+        let (client, session) = (client.clone(), session.clone());
+        async move {
+            let answer = client.patch::<_, Value>(&session, &body).await;
+            answer.map(|r| r.status.as_u16()).map_err(problem)
+        }
+    };
+    // By the instance, or by the set, whose other instance then has it.
+    assert_eq!(
+        patch(json!({ "smfInstanceId": id(5), "pgwFqdn": "a.example.com" })).await,
+        Err(refused.clone())
+    );
+    assert_eq!(
+        patch(json!({ "smfInstanceId": id(6), "smfSetId": "set2.smfset.5gc.mnc001.mcc001" })).await,
+        Err(refused.clone())
+    );
+    assert_eq!(patch(json!({ "pgwFqdn": "a.example.com" })).await.unwrap_err().0, 400);
+    assert_eq!(registered().await, (json!(id(6)), Value::Null));
+    assert_eq!(
+        patch(json!({ "smfInstanceId": id(6), "pgwFqdn": "a.example.com", "dnn": "ims" })).await,
+        Ok(204)
+    );
+    assert_eq!(registered().await, (json!(id(6)), json!("a.example.com")));
+    assert_eq!(
+        patch(json!({ "smfInstanceId": id(7), "smfSetId": set, "pgwFqdn": null })).await,
+        Ok(204)
+    );
+    assert_eq!(registered().await, (json!(id(7)), Value::Null));
+
+    // Late deregistrations of others.
+    for query in [
+        format!("smf-instance-id={}", id(1)),
+        "smf-set-id=set2.smfset.5gc.mnc001.mcc001".into(),
+    ] {
+        let e = client.delete::<Value>(&format!("{session}?{query}")).await.unwrap_err();
+        assert_eq!(problem(e), refused);
+    }
+    let own = format!("{session}?smf-instance-id={}", id(7));
+    assert_eq!(client.delete::<Value>(&own).await.unwrap().status.as_u16(), 204);
+    assert_eq!(patch(json!({ "smfInstanceId": id(7) })).await.unwrap_err().0, 404);
+    assert!(notified.try_recv().is_err(), "no one else was told");
+}
+
 /// The AMF updates the PEI of its registration; the HSS has the UDM
 /// deregister the AMF, which is notified with the reason given and purged;
 /// all the UE's registrations are read at once, by SUPI or GPSI.

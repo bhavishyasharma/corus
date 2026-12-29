@@ -146,13 +146,23 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   `SNPN_NOT_ALLOWED`, CAG-only UEs; and the AMF answers
   `REAUTHENTICATION_REQUIRED` with #7 rather than authenticating again.
 
-- [ ] **D7** SMF registrations (TS 29.503 §5.3.2.2.4, §5.3.2.3.2,
+- [x] **D7** SMF registrations (TS 29.503 §5.3.2.2.4, §5.3.2.3.2,
   §5.3.2.4.3): a registration for a PDU session ID another SMF holds
   sends that SMF a deregistration notification (`SMF_CONTEXT_TRANSFERRED`
   with that `registrationReason`, `DUPLICATE_PDU_SESSION` otherwise);
   `Update` (PATCH) of an SMF registration. Needs **SMF U5** (the SMF
   gives a `deregCallbackUri` and releases the session on it, without an
   SM context status notification; done).
+  Done: also `DUPLICATE_PDU_SESSION_EPDG` with `epdgInd`; none within an
+  SMF Set (§5.3.2.2.4 step 2b), and for an SMF of a set that does not
+  answer, another of the set is told. The new registration does not wait
+  for the old SMF. `Update` takes `pgwFqdn` from the SMF registered, or
+  from another of its set, which then is registered; 422
+  `UNPROCESSABLE_REQUEST` from others. A deregistration with
+  `smf-instance-id` or `smf-set-id` does not delete another SMF's
+  registration (422); the corus SMF does not send them yet, so a release
+  that crosses the other SMF's registration still can. Not done:
+  `PDU_SESSION_REACTIVATION_REQUIRED` (nothing asks the UDM for it).
 - [x] **D8** UE context in SMF data (TS 29.503 §5.2.2.2.7, `GET
   /{supi}/ue-context-in-smf-data`, `UeContextInSmfData`): the PDU
   sessions from the SMF registrations, and monitorable through
