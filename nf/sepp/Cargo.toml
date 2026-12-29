@@ -35,4 +35,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 corus-nrf = { path = "../nrf" }
+corus-scp = { path = "../scp" }
 corus-sbi = { workspace = true, features = ["test-pki"] }

@@ -799,8 +799,9 @@ where
         .as_ref()
         .and_then(|n| n.nf_instance_id)
         .unwrap_or_else(uuid::Uuid::new_v4);
-    // The SCP itself always sends directly.
-    let client = SbiClient::new()?;
+    // The SCP itself sends directly, but to other PLMNs through a SEPP
+    // (TS 29.500 §6.1.4.3.3).
+    let client = SbiClient::for_nf("SCP", config.nrf.as_ref())?.with_scp(None);
     let registration = config.nrf.as_ref().map(|nrf_config| {
         let nrf = NrfClient::new(client.clone(), &nrf_config.api_root);
         let profile = nf_profile(

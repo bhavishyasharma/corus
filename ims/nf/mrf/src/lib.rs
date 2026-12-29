@@ -469,7 +469,7 @@ where
         .context("no UDP address")?;
     let registration = match mrf.config.nrf.as_ref() {
         Some(nrf_config) => {
-            let client = SbiClient::for_nf(Some(nrf_config))?;
+            let client = SbiClient::for_nf("MRF", Some(nrf_config))?;
             let nrf = NrfClient::new(client, &nrf_config.api_root);
             let profile = corus_cscf::nrf::profile(mrf.nf_instance_id, "MRF", nrf_config, sip, &[]);
             Some(corus_cscf::nrf::register(nrf, profile))

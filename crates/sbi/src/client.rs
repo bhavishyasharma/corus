@@ -1,5 +1,6 @@
 //! Call other NFs' SBI APIs.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use corus_sbi_models::ProblemDetails;
@@ -7,6 +8,7 @@ use http::{HeaderMap, Method, StatusCode, header};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::interconnect::{ORIGINATING_NETWORK_ID, Outside};
 use crate::multipart::{self, Multipart, Part};
 use crate::{APPLICATION_JSON, APPLICATION_PROBLEM_JSON, SbiError};
 
@@ -25,6 +27,8 @@ pub struct SbiClient {
     http: reqwest::Client,
     /// An SCP's apiRoot, to send requests through (Model C).
     scp: Option<String>,
+    /// The way to other PLMNs, for an NF that knows its own.
+    outside: Option<Arc<Outside>>,
     /// Headers every request carries ([`SbiClient::with_header`]).
     extra: Vec<(header::HeaderName, String)>,
 }
@@ -131,14 +135,26 @@ impl SbiClient {
         Ok(SbiClient {
             http: builder.build()?,
             scp: None,
+            outside: None,
             extra: Vec::new(),
         })
     }
 
-    /// The client an NF uses for its SBI requests: through the SCP if its
-    /// NRF configuration names one.
-    pub fn for_nf(nrf: Option<&crate::nrf::NrfConfig>) -> Result<Self, ClientError> {
-        Ok(Self::new()?.with_scp(nrf.and_then(|n| n.scp.as_deref())))
+    /// The client an NF of `nf_type` uses for its SBI requests: through the
+    /// SCP if its NRF configuration names one; else those to other PLMNs
+    /// through a SEPP, which the NRF finds (TS 29.500 §6.1.4.3.3).
+    pub fn for_nf(nf_type: &str, nrf: Option<&crate::nrf::NrfConfig>) -> Result<Self, ClientError> {
+        Self::new()?.with_nrf(nf_type, nrf)
+    }
+
+    /// This client, sending as [`Self::for_nf`]'s does.
+    pub fn with_nrf(self, nf_type: &str, nrf: Option<&crate::nrf::NrfConfig>) -> Result<Self, ClientError> {
+        let mut client = self.with_scp(nrf.and_then(|n| n.scp.as_deref()));
+        client.outside = match nrf {
+            Some(nrf) => Outside::new(nf_type, nrf)?.map(Arc::new),
+            None => None,
+        };
+        Ok(client)
     }
 
     /// Send requests through the SCP at `scp` (its apiRoot), or directly.
@@ -147,17 +163,17 @@ impl SbiClient {
         self
     }
 
-    /// This client, sending directly (sharing its connections).
+    /// This client, sending directly, whatever the target (sharing its
+    /// connections).
     pub fn direct(&self) -> Self {
         SbiClient {
             http: self.http.clone(),
             scp: None,
+            outside: None,
             extra: self.extra.clone(),
         }
     }
 
-    /// This client, with `name: value` on every request (sharing its
-    /// connections): such as a `3gpp-Sbi-Binding` ([`crate::binding`]).
     /// This client, telling the SCP its requests go through where a
     /// resource is bound (`3gpp-Sbi-Routing-Binding`, TS 29.500 §6.12.3),
     /// so that it can reselect should the target be gone; as it is without
@@ -172,6 +188,8 @@ impl SbiClient {
         }
     }
 
+    /// This client, with `name: value` on every request (sharing its
+    /// connections): such as a `3gpp-Sbi-Binding` ([`crate::binding`]).
     pub fn with_header(&self, name: header::HeaderName, value: String) -> Self {
         let mut client = self.clone();
         client.extra.push((name, value));
@@ -183,28 +201,53 @@ impl SbiClient {
         self.scp.as_deref()
     }
 
-    /// A request to `url`: directly, or to the SCP with the target's
-    /// apiRoot in `3gpp-Sbi-Target-apiRoot` and its path and query kept.
-    fn request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
-        if let Some(scp) = &self.scp
-            && let Ok(target) = reqwest::Url::parse(url)
-            && let Some(host) = target.host_str()
-        {
-            let root = match target.port() {
-                Some(port) => format!("{}://{host}:{port}", target.scheme()),
-                None => format!("{}://{host}", target.scheme()),
-            };
-            let mut path = target.path().to_string();
-            if let Some(query) = target.query() {
-                path.push('?');
-                path.push_str(query);
+    /// A request to `url` with `headers`: directly, or to the SCP, or for a
+    /// target of another PLMN to a SEPP, with the target's apiRoot in
+    /// `3gpp-Sbi-Target-apiRoot` and its path and query kept. One to another
+    /// PLMN says which it comes from, if `headers` do not (TS 29.500
+    /// §5.2.3.2.15).
+    async fn request<'a>(
+        &self,
+        method: Method,
+        url: &str,
+        headers: impl Iterator<Item = &'a (header::HeaderName, String)> + Send,
+    ) -> reqwest::RequestBuilder {
+        let target = reqwest::Url::parse(url).ok().filter(|t| t.host_str().is_some());
+        let host = target.as_ref().and_then(|t| t.host_str()).unwrap_or_default();
+        let other = self
+            .outside
+            .as_ref()
+            .and_then(|outside| Some((outside, outside.other(host)?)));
+        let via = match (&self.scp, &other) {
+            (Some(scp), _) => Some(scp.clone()),
+            (None, Some((outside, plmn))) => {
+                let sepp = outside.sepp(plmn).await;
+                if sepp.is_none() {
+                    tracing::warn!(%plmn, %host, "no SEPP reaches the target's PLMN: sending directly");
+                }
+                sepp
             }
-            return self
-                .http
-                .request(method, format!("{scp}{path}"))
-                .header(TARGET_API_ROOT, root);
+            (None, None) => None,
+        };
+        let mut request = match (via, &target) {
+            (Some(via), Some(target)) => {
+                let port = target.port().map(|p| format!(":{p}")).unwrap_or_default();
+                let query = target.query().map(|q| format!("?{q}")).unwrap_or_default();
+                self.http
+                    .request(method, format!("{via}{}{query}", target.path()))
+                    .header(TARGET_API_ROOT, format!("{}://{host}{port}", target.scheme()))
+            }
+            _ => self.http.request(method, url),
+        };
+        let mut named = false;
+        for (name, value) in headers {
+            named |= name == ORIGINATING_NETWORK_ID;
+            request = request.header(name, value);
         }
-        self.http.request(method, url)
+        if let (Some((outside, _)), false) = (other, named) {
+            request = request.header(ORIGINATING_NETWORK_ID, &outside.origin);
+        }
+        request
     }
 
     pub async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<SbiResponse<T>, ClientError> {
@@ -315,10 +358,7 @@ impl SbiClient {
         body: Option<(&str, Vec<u8>)>,
         headers: &[(header::HeaderName, String)],
     ) -> Result<(StatusCode, HeaderMap, Vec<u8>), ClientError> {
-        let mut request = self.request(method, url);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
+        let mut request = self.request(method, url, headers.iter()).await;
         if let Some((content_type, bytes)) = body {
             request = request.header(header::CONTENT_TYPE, content_type).body(bytes);
         }
@@ -421,10 +461,9 @@ impl SbiClient {
         let mut renewed = false;
         let mut hops = 0;
         loop {
-            let mut request = self.request(method.clone(), &url);
-            for (name, value) in self.extra.iter().chain(headers) {
-                request = request.header(name, value);
-            }
+            let mut request = self
+                .request(method.clone(), &url, self.extra.iter().chain(headers))
+                .await;
             if let Some((content_type, bytes)) = &body {
                 request = request.header(header::CONTENT_TYPE, content_type).body(bytes.clone());
             }

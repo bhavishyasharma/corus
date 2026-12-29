@@ -4,10 +4,11 @@
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, bail, ensure};
+pub use corus_sbi::interconnect::Plmn;
 use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain};
 use corus_sbi::nrf::NrfConfig;
 use corus_sbi::tls::TlsConfig;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// The purposes assumed when none are given (TS 29.573 §5.2.2, TS 29.500
 /// §6.14.3).
@@ -47,20 +48,6 @@ pub struct Config {
     pub services: Option<Vec<String>>,
     /// The NRF to register with.
     pub nrf: Option<NrfConfig>,
-}
-
-/// A PLMN ID.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Plmn {
-    pub mcc: String,
-    pub mnc: String,
-}
-
-impl Plmn {
-    pub fn domain(&self) -> Option<PlmnDomain> {
-        PlmnDomain::new(&self.mcc, &self.mnc)
-    }
 }
 
 /// The domains of `plmns`; an error names one that is no PLMN ID.

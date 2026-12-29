@@ -160,7 +160,10 @@ Another PLMN is reached through the SEPP (`nf/sepp`, ADR 0025): it takes
 requests with `3gpp-Sbi-Target-apiRoot` for a partner PLMN's FQDN, and
 forwards them to the partner's SEPP over N32 (TS 29.573), which it has
 negotiated over mutual TLS; and the partner's requests to this PLMN's NFs,
-for the services partners may use. The NFs do not send to it yet.
+for the services partners may use. NFs, or the SCP for them, find the SEPP
+at the NRF when a target's FQDN names another PLMN, and say which PLMN
+they are of (`3gpp-Sbi-Originating-Network-Id`); their profiles carry an
+`interPlmnFqdn`.
 
 AFs reach the core through the NEF (T8, TS 29.122). For monitoring events,
 the NEF subscribes at the UDM (Nudm_EE); the UDM takes the subscription to

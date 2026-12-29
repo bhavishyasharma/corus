@@ -46,6 +46,7 @@ async fn start() -> Core {
         advertise: None,
         scp: None,
         fqdn: None,
+        ..Default::default()
     };
 
     let eir_id = uuid::Uuid::new_v4();

@@ -229,7 +229,7 @@ where
     });
     let registration = registration.transpose()?;
     let sepp = Arc::new(Sepp {
-        client: SbiClient::for_nf(config.nrf.as_ref())?,
+        client: SbiClient::new()?.with_scp(config.nrf.as_ref().and_then(|n| n.scp.as_deref())),
         plmns: domains(&config.plmns)?,
         peers: config
             .peers

@@ -58,6 +58,7 @@ const EVALUATED: &[&str] = &[
     "supi",
     "routing-indicator",
     "group-id-list",
+    "remote-plmn-id",
     "limit",
     "complete-profile",
 ];
@@ -180,6 +181,8 @@ struct Search {
     routing_indicator: Option<String>,
     /// NF groups (`groupId`), one of which the NF is to be in.
     group_ids: Vec<String>,
+    /// A PLMN the SCP or SEPP is to reach, as JSON.
+    remote_plmn: Option<Value>,
     limit: Option<usize>,
 }
 
@@ -241,6 +244,7 @@ impl Search {
                 .get("group-id-list")
                 .map(|v| v.split(',').map(str::to_string).collect())
                 .unwrap_or_default(),
+            remote_plmn: json_param::<PlmnId>(query, "remote-plmn-id")?.pop(),
             mapped_group: None,
             limit,
         })
@@ -263,7 +267,8 @@ impl Search {
             && self.amf_matches(doc)
             && self.set_matches(doc)
             && self.identity_matches(doc)
-            && self.subscriber_matches(doc);
+            && self.subscriber_matches(doc)
+            && self.remote_plmn_matches(doc);
         matches && self.select_services(doc, authorize)
     }
 
@@ -359,6 +364,17 @@ impl Search {
                             .iter()
                             .any(|(kind, _)| info[*kind].as_array().is_none_or(Vec::is_empty))
                 })
+        })
+    }
+
+    /// `remote-plmn-id`: one of an SCP's or a SEPP's `remotePlmnList`. One
+    /// without a list does not say that it reaches the PLMN.
+    fn remote_plmn_matches(&self, doc: &Value) -> bool {
+        self.remote_plmn.as_ref().is_none_or(|remote| {
+            nf_infos(doc, &["scpInfo", "seppInfo"])
+                .iter()
+                .flat_map(|i| i["remotePlmnList"].as_array().into_iter().flatten())
+                .any(|p| same_plmn(p, remote))
         })
     }
 

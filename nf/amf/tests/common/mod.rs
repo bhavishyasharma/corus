@@ -562,6 +562,7 @@ impl Core {
             advertise: None,
             scp: None,
             fqdn: None,
+            ..Default::default()
         };
 
         let store = SubscriberStore::memory();

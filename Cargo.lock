@@ -1313,6 +1313,7 @@ dependencies = [
  "corus-nrf",
  "corus-sbi",
  "corus-sbi-models",
+ "corus-scp",
  "getrandom 0.3.4",
  "http",
  "percent-encoding",

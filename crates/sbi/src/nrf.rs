@@ -16,7 +16,7 @@ use crate::client::{ClientError, SbiClient};
 
 /// How to reach the NRF and how to describe this NF to it. NFs take this as
 /// an optional `[nrf]` table: without it they neither register nor discover.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct NrfConfig {
     /// The NRF's apiRoot, such as `http://127.0.0.1:7777`.
@@ -37,6 +37,11 @@ pub struct NrfConfig {
     /// NOTE 2). Its certificate names it.
     #[serde(default)]
     pub fqdn: Option<String>,
+    /// This NF's PLMNs, the first its own as others see it, besides those
+    /// its FQDN and the NRF's name. Requests to FQDNs of other PLMNs go to
+    /// a SEPP (TS 29.500 §6.1.4.3).
+    #[serde(default)]
+    pub plmns: Vec<crate::interconnect::Plmn>,
 }
 
 /// Whether `name` is an FQDN as TS 29.571 `Fqdn` has it: two or more
@@ -117,6 +122,12 @@ pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, at: impl Into<Endpoint>, 
     }
     let addr = at.addr;
     let ip = addr.ip().to_string();
+    // The FQDN other PLMNs' NFs reach it by names its PLMN (TS 29.510
+    // §6.1.6.2.2; TS 23.003 §28.5).
+    let inter_plmn = at
+        .fqdn
+        .as_ref()
+        .filter(|f| crate::interconnect::PlmnDomain::of_fqdn(f).is_some());
     let services: Vec<Value> = services
         .iter()
         .map(|s| {
@@ -131,6 +142,9 @@ pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, at: impl Into<Endpoint>, 
             if let Some(fqdn) = &at.fqdn {
                 service["fqdn"] = json!(fqdn);
             }
+            if let Some(fqdn) = inter_plmn {
+                service["interPlmnFqdn"] = json!(fqdn);
+            }
             service
         })
         .collect();
@@ -143,6 +157,9 @@ pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, at: impl Into<Endpoint>, 
     });
     if let Some(fqdn) = &at.fqdn {
         profile["fqdn"] = json!(fqdn);
+    }
+    if let Some(fqdn) = inter_plmn {
+        profile["interPlmnFqdn"] = json!(fqdn);
     }
     let profile = serde_json::from_value(profile).expect("the profile fits the NFProfile model");
     with_policy(&profile)
@@ -620,6 +637,19 @@ pub fn nf_api_root(profile: &Value) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
+/// A SEPP's apiRoot, toward its PLMN's NFs, from its profile (TS 29.510
+/// `SeppInfo`): on its port for this process's scheme, else the scheme's
+/// default.
+pub fn sepp_api_root(profile: &Value) -> Option<String> {
+    let info = &profile["seppInfo"];
+    let port = info["seppPorts"][crate::tls::scheme()]
+        .as_u64()
+        .map(|p| format!(":{p}"))
+        .unwrap_or_default();
+    let prefix = info["seppPrefix"].as_str().unwrap_or("").trim_end_matches('/');
+    Some(format!("{}{port}{prefix}", nf_api_root(profile)?))
+}
+
 /// An NF's own apiRoot, from its profile: its first service's (without the
 /// `apiPrefix`), else the NF's.
 fn own_api_root(profile: &NfProfile) -> Option<String> {
@@ -870,6 +900,7 @@ mod tests {
             advertise: None,
             scp: None,
             fqdn: None,
+            ..Default::default()
         };
         assert_eq!(
             advertised_addr(&config, "0.0.0.0:80".parse().unwrap()).to_string(),

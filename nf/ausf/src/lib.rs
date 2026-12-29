@@ -119,7 +119,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let local = listener.local_addr()?;
-    let client = SbiClient::for_nf(config.nrf.as_ref())?;
+    let client = SbiClient::for_nf("AUSF", config.nrf.as_ref())?;
     let nf_instance_id = config
         .nrf
         .as_ref()

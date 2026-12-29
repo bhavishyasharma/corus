@@ -170,7 +170,7 @@ the items for what changed.)
   the UDM's `akmaInd`, and the AUSF's registration after a successful
   5G-AKA or EAP-AKA' authentication (configured or discovered AAnF).
 - [ ] **A13** Roaming: visited serving networks in A1, and UDM
-  discovery in another PLMN. Waits for steps 2 and 3 of the SEPP (ADR 0025).
+  discovery in another PLMN. Waits for step 3 of the SEPP (ADR 0025).
 - Not planned until their NFs exist: 5G-RG and FN-RG authentication
   (`/rg-authentications`, W-AGF, NF roadmap #20); ProSe authentication
   (`/prose-authentications`, #25); NSWO (`nswoInd`, MSK); EAP-TLS and

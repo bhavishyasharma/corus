@@ -309,8 +309,10 @@ When an NF lands, move it to "Done" with the commit, and update
   PLMN IDs only, and forwards NFs' requests both ways (N32-f over TLS).
   It checks where they are from and for, their purpose, their token's
   PLMN, the service and the partner's rate. Tested between two SEPPs.
-- **Not yet:** anything that sends to it (step 2), the NRF between PLMNs
-  (3), roaming UEs (4), its package and the k8s test (5); PRINS, telescopic
+- **Done (step 2):** NFs and the SCP send what is for another PLMN's
+  FQDN to the SEPP that the NRF says reaches it.
+- **Not yet:** the NRF between PLMNs (step 3), roaming UEs (4), its
+  package and the k8s test (5); PRINS, telescopic
   FQDNs, topology hiding, SNPNs.
 
 ## Analytics

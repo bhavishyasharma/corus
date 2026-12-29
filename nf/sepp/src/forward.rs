@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use corus_sbi::client::{ClientError, TARGET_API_ROOT};
-use corus_sbi::interconnect::PlmnDomain;
+use corus_sbi::interconnect::{ORIGINATING_NETWORK_ID, PlmnDomain};
 use corus_sbi::server::ClientIdentity;
 use corus_sbi::{Cause, SbiError};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
@@ -23,8 +23,6 @@ use crate::config::{DEFAULT_PURPOSES, Plmn};
 use crate::handshake::{self, N32Context, unreachable};
 use crate::{PeerState, Sepp};
 
-/// The PLMN a request comes from (TS 29.500 §5.2.3.2.15).
-pub const ORIGINATING_NETWORK_ID: &str = "3gpp-sbi-originating-network-id";
 /// The N32-c context of an N32-f request (TS 29.573 §5.3.3.3).
 pub const HANDSHAKE_ID: &str = "3gpp-sbi-n32-handshake-id";
 /// What a request between PLMNs is for (TS 29.500 §5.2.3.3.11).

@@ -722,7 +722,7 @@ impl Pcscf {
         let proxy = Proxy::new(endpoint.clone(), locator.clone(), proxy_config);
         let n5 = match &config.n5 {
             Some(n5) => {
-                let client = SbiClient::for_nf(config.nrf.as_ref())?;
+                let client = SbiClient::for_nf("PCSCF", config.nrf.as_ref())?;
                 let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
                 Some(Arc::new(n5::N5::new(n5.clone(), client, nrf)))
             }
@@ -787,7 +787,7 @@ impl Pcscf {
             .endpoint()
             .local_addr(corus_sip::Transport::Udp)
             .context("no UDP address")?;
-        let client = SbiClient::for_nf(self.config.nrf.as_ref())?;
+        let client = SbiClient::for_nf("PCSCF", self.config.nrf.as_ref())?;
         let nf_instance_id = self
             .config
             .nrf

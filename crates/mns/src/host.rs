@@ -834,7 +834,36 @@ pub fn nrf_config(
         advertise: Some(advertise),
         scp,
         fqdn,
+        plmns: plmns(attrs),
     }))
+}
+
+/// The PLMNs a function serves, whichever attribute has them: TS 28.541's
+/// `pLMNInfoList` (its `plmnId`s), `pLMNIdList` or `plmnId`, or the
+/// `plmnList` of the profile an NF without an IOC gives.
+fn plmns(attrs: &serde_json::Map<String, Value>) -> Vec<corus_sbi::interconnect::Plmn> {
+    let mut found: Vec<corus_sbi::interconnect::Plmn> = Vec::new();
+    for (name, value) in attrs {
+        let ids: Vec<&Value> = match name.to_ascii_lowercase().as_str() {
+            "plmninfolist" => value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|i| i.get("plmnId").unwrap_or(&Value::Null))
+                .collect(),
+            "plmnidlist" | "plmnlist" => value.as_array().into_iter().flatten().collect(),
+            "plmnid" => vec![value],
+            _ => continue,
+        };
+        for id in ids {
+            if let Ok(plmn) = serde_json::from_value(id.clone())
+                && !found.contains(&plmn)
+            {
+                found.push(plmn);
+            }
+        }
+    }
+    found
 }
 
 /// An NF's `main`: `corus-<nf> --config <bootstrap.toml>`, logging per
@@ -923,6 +952,22 @@ pub fn derive_seed_with<F: Function>(function: F, me: &Value, settings: Settings
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plmns_of_a_function() {
+        let of = |attrs: serde_json::Value| {
+            super::plmns(attrs.as_object().unwrap())
+                .iter()
+                .map(|p| format!("{}-{}", p.mcc, p.mnc))
+                .collect::<Vec<_>>()
+        };
+        let a = serde_json::json!({ "mcc": "001", "mnc": "01" });
+        let b = serde_json::json!({ "mcc": "999", "mnc": "70" });
+        let info = serde_json::json!({ "pLMNInfoList": [{ "plmnId": b }, { "plmnId": a }, { "plmnId": b }] });
+        assert_eq!(of(info), ["999-70", "001-01"]);
+        assert_eq!(of(serde_json::json!({ "plmnIdList": [a] })), ["001-01"]);
+        assert_eq!(of(serde_json::json!({ "plmnId": a, "sBIFqdn": "x" })), ["001-01"]);
+    }
+
     #[test]
     fn the_fqdn_is_the_sbi_fqdn_or_the_scps_address() {
         let config = |attributes: serde_json::Value| {

@@ -101,6 +101,7 @@ impl Core {
             advertise: None,
             scp: None,
             fqdn: crate::fqdn(),
+            ..Default::default()
         };
 
         let store = SubscriberStore::memory();

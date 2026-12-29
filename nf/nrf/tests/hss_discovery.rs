@@ -59,6 +59,7 @@ impl Core {
                 advertise: None,
                 scp: None,
                 fqdn: None,
+                ..Default::default()
             }),
             group_ids: BTreeMap::from([("HSS".into(), "hss-a".into())]),
             ..Default::default()

@@ -246,7 +246,7 @@ where
     let locator = Arc::new(Locator::new(config.sip.hosts.clone()));
     let proxy = Proxy::new(endpoint, locator, proxy_config);
 
-    let client = SbiClient::for_nf(config.nrf.as_ref())?;
+    let client = SbiClient::for_nf("SCSCF", config.nrf.as_ref())?;
     let nf_instance_id = config
         .nrf
         .as_ref()

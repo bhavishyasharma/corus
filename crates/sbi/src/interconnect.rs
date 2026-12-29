@@ -44,9 +44,31 @@ impl PlmnDomain {
     }
 }
 
+impl PlmnDomain {
+    /// The MCC, and the MNC in three digits.
+    fn parts(&self) -> (&str, &str) {
+        let (mnc, mcc) = self.0.split_once('.').expect("as made in new");
+        (&mcc[3..], &mnc[3..])
+    }
+}
+
 impl std::fmt::Display for PlmnDomain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// A PLMN ID, as configurations give it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plmn {
+    pub mcc: String,
+    pub mnc: String,
+}
+
+impl Plmn {
+    pub fn domain(&self) -> Option<PlmnDomain> {
+        PlmnDomain::new(&self.mcc, &self.mnc)
     }
 }
 
@@ -234,6 +256,93 @@ impl ClientCertVerifier for PlmnAnchors {
     }
 }
 
+/// The PLMN a request comes from (TS 29.500 §5.2.3.2.15).
+pub const ORIGINATING_NETWORK_ID: &str = "3gpp-sbi-originating-network-id";
+
+/// An NF's way to other PLMNs: the SEPPs of its own that reach them (TS
+/// 29.500 §6.1.4.3.3), found at its NRF.
+#[derive(Debug)]
+pub(crate) struct Outside {
+    own: Vec<PlmnDomain>,
+    /// This NF's PLMN in `3gpp-Sbi-Originating-Network-Id`.
+    pub(crate) origin: String,
+    nf_type: String,
+    nrf: crate::nrf::NrfClient,
+}
+
+impl Outside {
+    /// For an NF of `nf_type` whose PLMNs are `nrf.plmns` and those its
+    /// FQDN and its NRF's name; `None` if that is no PLMN.
+    pub(crate) fn new(nf_type: &str, nrf: &crate::nrf::NrfConfig) -> Result<Option<Self>, crate::client::ClientError> {
+        let nrf_host = reqwest::Url::parse(&nrf.api_root)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string));
+        let mut own: Vec<PlmnDomain> = nrf.plmns.iter().filter_map(Plmn::domain).collect();
+        for name in [&nrf.fqdn, &nrf_host].into_iter().flatten() {
+            own.extend(PlmnDomain::of_fqdn(name).filter(|p| !own.contains(p)));
+        }
+        let origin = match (nrf.plmns.iter().find(|p| p.domain().is_some()), own.first()) {
+            (Some(p), _) => format!("{}-{}", p.mcc, p.mnc),
+            (None, Some(p)) => {
+                let (mcc, mnc) = p.parts();
+                format!("{mcc}-{mnc}")
+            }
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(Outside {
+            own,
+            origin,
+            nf_type: nf_type.to_string(),
+            nrf: crate::nrf::NrfClient::new(crate::client::SbiClient::new()?, &nrf.api_root),
+        }))
+    }
+
+    /// The PLMN `host` names, if it is another.
+    pub(crate) fn other(&self, host: &str) -> Option<PlmnDomain> {
+        PlmnDomain::of_fqdn(host).filter(|p| !self.own.contains(p))
+    }
+
+    /// The apiRoot of a SEPP that reaches `plmn`, if the NRF has one.
+    /// Boxed: the query is a request within one of the same client type.
+    pub(crate) fn sepp<'a>(
+        &'a self,
+        plmn: &'a PlmnDomain,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(self.find_sepp(plmn))
+    }
+
+    async fn find_sepp(&self, plmn: &PlmnDomain) -> Option<String> {
+        let (mcc, mnc) = plmn.parts();
+        // A two-digit MNC is padded in the domain, which does not say so.
+        let mncs = [mnc.strip_prefix('0'), Some(mnc)];
+        for mnc in mncs.into_iter().flatten() {
+            let remote = serde_json::json!({ "mcc": mcc, "mnc": mnc }).to_string();
+            let found = self
+                .nrf
+                .discover_with("SEPP", &self.nf_type, &[], &[("remote-plmn-id", remote)])
+                .await;
+            match found {
+                Ok(found) => {
+                    let mut sepps: Vec<_> = found
+                        .nf_instances
+                        .iter()
+                        .filter_map(|p| serde_json::to_value(p).ok())
+                        .collect();
+                    sepps.sort_by_key(|p| p["priority"].as_i64().unwrap_or(i64::MAX));
+                    if let Some(root) = sepps.iter().find_map(crate::nrf::sepp_api_root) {
+                        return Some(root);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(%plmn, error = %e, "looking for a SEPP at the NRF failed");
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +407,50 @@ mod tests {
         assert!(PlmnAnchors::new(&[(vec![plmn("010")], &ca_a), (vec![plmn("010")], &ca_b)]).is_err());
         assert!(PlmnAnchors::new(&[(vec![plmn("010")], "")]).is_err());
         assert!(PlmnAnchors::new(&[(vec![], &ca_a)]).is_err());
+    }
+
+    #[test]
+    fn an_nfs_own_plmns() {
+        let config = |fqdn: Option<&str>, api_root: &str, plmns: &[(&str, &str)]| crate::nrf::NrfConfig {
+            api_root: api_root.into(),
+            fqdn: fqdn.map(str::to_string),
+            plmns: plmns
+                .iter()
+                .map(|(mcc, mnc)| Plmn {
+                    mcc: mcc.to_string(),
+                    mnc: mnc.to_string(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let outside = |c: &crate::nrf::NrfConfig| Outside::new("AMF", c).unwrap();
+        // An NF that knows none sends as if there were one PLMN.
+        assert!(outside(&config(Some("amf.example.org"), "http://127.0.0.1:1", &[])).is_none());
+        let o = outside(&config(
+            None,
+            "https://nrf.5gc.mnc001.mcc001.3gppnetwork.org",
+            &[("999", "70")],
+        ))
+        .unwrap();
+        assert_eq!(o.origin, "999-70");
+        for own in [
+            "ausf.5gc.mnc001.mcc001.3gppnetwork.org",
+            "ausf.5gc.mnc070.mcc999.3gppnetwork.org",
+            "10.0.0.1",
+            "x.org",
+        ] {
+            assert_eq!(o.other(own), None, "{own}");
+        }
+        assert_eq!(
+            o.other("ausf.5gc.mnc071.mcc999.3gppnetwork.org"),
+            PlmnDomain::new("999", "71")
+        );
+        let o = outside(&config(
+            Some("amf.5gc.mnc001.mcc001.3gppnetwork.org"),
+            "http://127.0.0.1:1",
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(o.origin, "001-001");
     }
 }

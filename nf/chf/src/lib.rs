@@ -140,7 +140,7 @@ where
         }
         None => None,
     };
-    let client = SbiClient::for_nf(config.nrf.as_ref())?;
+    let client = SbiClient::for_nf("CHF", config.nrf.as_ref())?;
     let chf = Arc::new(Chf {
         config,
         nf_instance_id,

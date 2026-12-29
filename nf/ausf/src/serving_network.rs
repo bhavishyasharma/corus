@@ -13,7 +13,7 @@ use http::{HeaderMap, StatusCode};
 use crate::config::Plmn;
 
 /// The header naming the PLMN a request came from (TS 29.500).
-pub const ORIGINATING_NETWORK_ID: &str = "3gpp-sbi-originating-network-id";
+pub use corus_sbi::interconnect::ORIGINATING_NETWORK_ID;
 
 /// The MCC and three-digit MNC of a serving network name
 /// (`5G:mnc<MNC>.mcc<MCC>.3gppnetwork.org`, TS 24.501 §9.12.1, with an

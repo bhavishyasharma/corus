@@ -195,7 +195,7 @@ where
         subscriptions: Default::default(),
         data_subscriptions: Default::default(),
         known_groups: Default::default(),
-        client: SbiClient::for_nf(nrf.as_ref())?,
+        client: SbiClient::for_nf("UDR", nrf.as_ref())?,
     });
     let changes = store.changes().await.context("following the store's changes")?;
     let notifier = tokio::spawn(subscriptions::notify_changes(udr.clone(), changes));

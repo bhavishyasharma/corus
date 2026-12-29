@@ -133,7 +133,7 @@ impl MmtelAs {
         proxy_config.aliases = config.sip.aliases.clone();
         let locator = Arc::new(Locator::new(config.sip.hosts.clone()));
         let proxy = Proxy::new(endpoint, locator, proxy_config);
-        let client = SbiClient::for_nf(config.nrf.as_ref())?;
+        let client = SbiClient::for_nf("IMS_AS", config.nrf.as_ref())?;
         let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
         let nf_instance_id = config
             .nrf
@@ -380,7 +380,7 @@ where
         .local_addr(corus_sip::Transport::Udp)
         .context("no UDP address")?;
     let registration = mmtel.config.nrf.as_ref().map(|nrf_config| {
-        let client = SbiClient::for_nf(Some(nrf_config)).expect("the NRF client was made before");
+        let client = SbiClient::for_nf("IMS_AS", Some(nrf_config)).expect("the NRF client was made before");
         let nrf = NrfClient::new(client, &nrf_config.api_root);
         let profile = corus_cscf::nrf::profile(mmtel.nf_instance_id, "IMS_AS", nrf_config, sip, &[]);
         corus_cscf::nrf::register(nrf, profile)

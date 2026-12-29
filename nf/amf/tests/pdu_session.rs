@@ -7164,6 +7164,7 @@ async fn a_p_cscf_registered_with_the_nrf() {
             advertise: None,
             scp: None,
             fqdn: None,
+            ..Default::default()
         }),
         pcscf_info: Some(serde_json::from_value(serde_json::json!({ "dnnList": ["internet"] })).unwrap()),
         ..Default::default()

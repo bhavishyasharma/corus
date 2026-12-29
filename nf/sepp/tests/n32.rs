@@ -604,6 +604,7 @@ async fn it_registers_with_the_nrf() {
         advertise: None,
         scp: None,
         fqdn: Some(a.fqdn()),
+        ..Default::default()
     });
     let _a = a.start(config).await;
     let client = SbiClient::with_tls(Duration::from_secs(5), None).unwrap();
@@ -620,4 +621,73 @@ async fn it_registers_with_the_nrf() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the SEPP does not register");
+}
+
+/// An NF of a PLMN sends to another's by its FQDN: its client finds the
+/// SEPP at the NRF, and so does the SCP, for an NF that sends through it.
+#[tokio::test]
+async fn nfs_and_the_scp_find_the_sepp() {
+    let scratch = Scratch::new();
+    let (mut a, mut b) = (network("71", &scratch).await, network("720", &scratch).await);
+    let nrf = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nrf_config = corus_sbi::nrf::NrfConfig {
+        api_root: format!("http://{}", nrf.local_addr().unwrap()),
+        plmns: vec![plmn("71")],
+        ..Default::default()
+    };
+    tokio::spawn(corus_nrf::serve(
+        nrf,
+        corus_nrf::Config::default(),
+        std::future::pending(),
+    ));
+    let (mut ca, cb) = (a.config(&b), b.config(&a));
+    ca.nrf = Some(nrf_config.clone());
+    let _a = a.start(ca).await;
+    let _b = b.start(cb).await;
+    let scp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_root = format!("http://{}", scp.local_addr().unwrap());
+    let config = corus_scp::Config {
+        nrf: Some(nrf_config.clone()),
+        ..Default::default()
+    };
+    tokio::spawn(corus_scp::serve(scp, config, std::future::pending()));
+
+    let url = format!("{}/nausf-auth/v1/x?y=1", b.nf);
+    let nf = SbiClient::for_nf("AMF", Some(&nrf_config)).unwrap();
+    let sepps = format!("2.0 SEPP-{}, 2.0 SEPP-{}", a.fqdn(), b.fqdn());
+    // Until the SEPP is registered: directly, as there is no other way.
+    let mut answer = Value::Null;
+    for _ in 0..250 {
+        answer = nf.get::<Value>(&url).await.unwrap().body.unwrap();
+        assert_eq!(answer["headers"]["3gpp-sbi-originating-network-id"], "999-71");
+        if answer["headers"]["via"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(answer["headers"]["via"], sepps);
+    assert_eq!(answer["uri"], "/nausf-auth/v1/x?y=1");
+
+    // Its own PLMN's NFs, and a PLMN no SEPP reaches: directly.
+    let own = nf.get::<Value>(&format!("{}/nausf-auth/v1/x", a.nf)).await.unwrap();
+    let own = own.body.unwrap();
+    assert!(own["headers"]["via"].is_null() && own["headers"]["3gpp-sbi-originating-network-id"].is_null());
+    let c = network("730", &scratch).await;
+    let other = nf.get::<Value>(&format!("{}/nausf-auth/v1/x", c.nf)).await.unwrap();
+    assert!(other.body.unwrap()["headers"]["via"].is_null());
+
+    // Through the SCP; which names the PLMN for an NF that does not.
+    let through_scp = corus_sbi::nrf::NrfConfig {
+        scp: Some(scp_root),
+        ..nrf_config
+    };
+    for client in [
+        SbiClient::for_nf("AMF", Some(&through_scp)).unwrap(),
+        SbiClient::new().unwrap().with_scp(through_scp.scp.as_deref()),
+    ] {
+        let answer = client.get::<Value>(&url).await.unwrap().body.unwrap();
+        assert_eq!(answer["headers"]["3gpp-sbi-originating-network-id"], "999-71");
+        let via = answer["headers"]["via"].as_str().unwrap();
+        assert!(via.starts_with("2.0 SCP-") && via.ends_with(&sepps), "{via}");
+    }
 }
