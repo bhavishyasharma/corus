@@ -208,6 +208,34 @@ async fn location_reporting_while_registered() {
     assert_eq!(x.nef_state.subscription_count(), 1);
     assert!(x.notifications.try_recv().is_err());
 
+    // At the UDM itself, for a consumer without IERSR (TS 29.503 §6.4.8):
+    // the current location is notified, not in the answer.
+    let udm = corus_sbi::nrf::NrfClient::new(SbiClient::new().unwrap(), &core.nrf.api_root)
+        .discover_api_root("UDM", "NEF", "nudm-ee")
+        .await
+        .unwrap()
+        .expect("the UDM");
+    let mut ee = json!({
+        "callbackReference": x.af,
+        "monitoringConfigurations": { "7": {
+            "eventType": "LOCATION_REPORTING",
+            "immediateFlag": true,
+            "locationReportingConfiguration": { "currentLocation": true },
+        } },
+    });
+    let at = format!("{udm}/nudm-ee/v1/{SUPI}/ee-subscriptions");
+    let created = af.post::<_, Value>(&at, &ee).await.unwrap().body.unwrap();
+    assert!(created.get("eventReports").is_none());
+    assert!(created["eeSubscription"].get("supportedFeatures").is_none());
+    let notified = x.next().await;
+    assert_eq!(notified[0]["referenceId"], 7);
+    assert_eq!(notified[0]["eventType"], "LOCATION_REPORTING");
+    ee["supportedFeatures"] = json!("F");
+    let created = af.post::<_, Value>(&at, &ee).await.unwrap().body.unwrap();
+    assert_eq!(created["eeSubscription"]["supportedFeatures"], "8");
+    assert_eq!(created["eventReports"][0]["referenceId"], 7);
+    assert!(x.notifications.try_recv().is_err());
+
     // Unsupported monitoring.
     let mut other = location.clone();
     other["monitoringType"] = json!("ROAMING_STATUS");

@@ -116,7 +116,7 @@ pub async fn am_data(udm: &Udm, supi: &str, plmn: Option<&Value>, mut doc: Value
 
 /// Whether the UE is served by a PLMN other than its home PLMN, which its
 /// IMSI starts with.
-fn roaming(plmn: Option<&Value>, supi: &str) -> bool {
+pub(crate) fn roaming(plmn: Option<&Value>, supi: &str) -> bool {
     let Some(plmn) = plmn else {
         return false;
     };
@@ -361,7 +361,7 @@ async fn update_sor(
         .ok_or_else(|| {
             SbiError::new(Cause::MandatoryIeMissing, "vplmnId is missing").with_invalid_param("vplmnId", "missing")
         })?;
-    let doc = crate::sdm::provisioned(&udm, &supi, Some(plmn), "am-data", false)
+    let doc = crate::sdm::whole(&udm, &supi, Some(plmn), "am-data")
         .await?
         .ok_or_else(|| {
             SbiError::new(

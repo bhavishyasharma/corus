@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use corus_sbi::client::SbiClient;
+use corus_sbi::features::Features;
 use corus_sbi::nrf::{NrfClient, NrfConfig, Registration, Service, advertised, nf_profile};
 use tokio::net::TcpListener;
 
@@ -48,6 +49,10 @@ pub const SERVICES: &[Service] = &[
     },
 ];
 
+/// The optional features this UDR supports (TS 29.504 §6.1.8): the
+/// authentication status per serving network (`PerUePerSnAuthStatus`, 12).
+const FEATURES: &[(&str, Features)] = &[("nudr-dr", Features::of(&[12]))];
+
 /// How the UDR serves, besides its store.
 #[derive(Debug, Default)]
 pub struct Options {
@@ -56,6 +61,8 @@ pub struct Options {
     /// The NF group serving this UDR's subscribers, by NF type
     /// ([`group_id_map`]).
     pub group_ids: std::collections::BTreeMap<String, String>,
+    /// How long a consumer may keep provisioned data.
+    pub cache_max_age: std::time::Duration,
 }
 
 /// The UDR's shared state.
@@ -118,6 +125,7 @@ where
     let options = Options {
         nrf: config.nrf,
         group_ids: config.group_ids,
+        cache_max_age: std::time::Duration::from_secs(config.cache_max_age),
     };
     let result = serve_with(listener, store, options, shutdown).await;
     for task in ud.into_iter().flatten() {
@@ -161,13 +169,18 @@ pub async fn serve_with<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let Options { nrf, group_ids } = options;
+    let Options {
+        nrf,
+        group_ids,
+        cache_max_age,
+    } = options;
     let local = listener.local_addr()?;
     let registration = match &nrf {
         Some(nrf_config) => {
             let client = NrfClient::new(SbiClient::new()?, &nrf_config.api_root);
             let id = nrf_config.nf_instance_id.unwrap_or_else(uuid::Uuid::new_v4);
             let profile = nf_profile(id, "UDR", advertised(nrf_config, local), SERVICES);
+            let profile = corus_sbi::features::advertise(&profile, FEATURES);
             Some(Registration::start(client, profile))
         }
         None => None,
@@ -181,9 +194,9 @@ where
     let changes = store.changes().await.context("following the store's changes")?;
     let notifier = tokio::spawn(subscriptions::notify_changes(udr.clone(), changes));
     tracing::info!(addr = %local, "UDR serving SBI");
-    let router = api::router(store.clone())
+    let router = api::router(store.clone(), cache_max_age)
         .merge(group_id_map::router(store.clone(), group_ids))
-        .merge(context::router(store))
+        .merge(context::router(store, cache_max_age))
         .merge(data_subscriptions::router(udr.clone()))
         .merge(subscriptions::router(udr));
     let result = corus_sbi::server::serve(listener, router, shutdown).await;

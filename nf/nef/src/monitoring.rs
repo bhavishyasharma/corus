@@ -177,6 +177,8 @@ async fn subscribe_at_udm(
         "callbackReference": format!("{}{CALLBACK_PATH}/{id}", nef.api_root),
         "monitoringConfigurations": { "1": config },
         "notifyCorrelationId": id,
+        // Immediate reports in the answer (IERSR, TS 29.503 §6.4.8).
+        "supportedFeatures": corus_sbi::features::Features::of(&[4]),
     });
     if let Some(e) = body["monitorExpireTime"].as_str() {
         ee["reportingOptions"] = json!({ "expiry": e });

@@ -44,6 +44,7 @@ async fn udr() -> String {
     let options = Options {
         nrf: None,
         group_ids: BTreeMap::from([("HSS".into(), "hss-a".into()), ("UDM".into(), "udm-a".into())]),
+        ..Default::default()
     };
     tokio::spawn(corus_udr::serve_with(listener, store, options, std::future::pending()));
     root

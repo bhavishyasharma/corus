@@ -14,15 +14,15 @@ use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use corus_sbi::features::Features;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{NudmUecmSmsfRegistration, SmsfRegistrationModification};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::Udm;
 use crate::sdm_subscriptions::{end_implicit, registration_moved};
-use crate::uecm::{BASE_PATH, context_not_found, origin, parse, user_not_found};
+use crate::uecm::{BASE_PATH, context_not_found, modifiable, origin, parse, patched, read_with, user_not_found};
 
 pub fn router(udm: Arc<Udm>) -> Router {
     Router::new()
@@ -40,8 +40,7 @@ pub(crate) fn resource(supi: &str) -> String {
 
 /// The strong validator of a registration (RFC 9110 §8.8.3).
 fn etag(registration: &Value) -> String {
-    let digest = Sha256::digest(registration.to_string().as_bytes());
-    format!("\"{}\"", hex::encode(&digest[..16]))
+    corus_sbi::conditional::entity_tag(registration.to_string().as_bytes())
 }
 
 /// Whether the request's `If-Match`, if any, is met by `registration`.
@@ -79,6 +78,7 @@ async fn register(
     if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
         return Err(user_not_found(&supi));
     }
+    Features::negotiate(&mut body, crate::features::uecm::SUPPORTED);
     body["registrationTime"] = json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
     let created = {
         let _guard = udm.ue_lock(&supi).lock().await;
@@ -107,12 +107,16 @@ async fn register(
 }
 
 /// `Get3GppSmsfRegistration`, by GPSI or SUPI.
-async fn read(State(udm): State<Arc<Udm>>, Path(ue_id): Path<String>) -> Result<Json<Value>, SbiError> {
+async fn read(
+    State(udm): State<Arc<Udm>>,
+    Path(ue_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, SbiError> {
     let supi = crate::ee::supi_of(&udm, &ue_id).await?;
     udm.udr
         .get(&resource(&supi))
         .await?
-        .map(Json)
+        .map(|r| read_with(&q, r))
         .ok_or_else(|| none_registered(&ue_id))
 }
 
@@ -122,8 +126,9 @@ async fn read(State(udm): State<Arc<Udm>>, Path(ue_id): Path<String>) -> Result<
 async fn update(
     State(udm): State<Arc<Udm>>,
     Path(supi): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     Json(patch): Json<Value>,
-) -> Result<StatusCode, SbiError> {
+) -> Result<Response, SbiError> {
     let _: SmsfRegistrationModification = parse(&patch, "SmsfRegistrationModification")?;
     let _guard = udm.ue_lock(&supi).lock().await;
     let mut registration = udm
@@ -146,7 +151,8 @@ async fn update(
         // Another SMSF than the registered one is of its set, as above.
         registration_moved(&udm, &supi, &old, new, true).await;
     }
-    Ok(StatusCode::NO_CONTENT)
+    let (_, discarded) = modifiable(&patch, &["smsfInstanceId", "smsfSetId", "ueMemoryAvailableInd"]);
+    Ok(patched(&q, discarded))
 }
 
 /// `3GppSmsfDeregistration`: 412 if `If-Match` names an earlier

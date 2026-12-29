@@ -125,7 +125,8 @@ async fn resources_and_schemas() {
             "sm-data",
             "smf-selection-subscription-data",
             "sms-data",
-            "sms-mng-data"
+            "sms-mng-data",
+            "trace-data"
         ]
     );
     assert!(body["spec"].as_str().unwrap().starts_with("3GPP TS 29.505"));
@@ -133,7 +134,7 @@ async fn resources_and_schemas() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(schema["$schema"], "https://json-schema.org/draft/2020-12/schema");
     assert!(schema["$defs"].as_object().unwrap().len() > 10);
-    assert_eq!(api.get("/resources/trace-data/schema").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(api.get("/resources/lcs-bca-data/schema").await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

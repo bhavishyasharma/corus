@@ -6,6 +6,7 @@
 
 use axum::Router;
 use std::collections::HashMap;
+use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
@@ -14,7 +15,7 @@ use corus_sbi_models::{
     AmPolicyData, AuthEvent, AuthenticationSubscription, NudmSdmSharedData, PatchItem,
     SessionManagementSubscriptionData, SmPolicyData, Snssai, SubscriptionDataAccessAndMobilitySubscriptionData,
     SubscriptionDataSmfSelectionSubscriptionData, SubscriptionDataSmsManagementSubscriptionData,
-    SubscriptionDataSmsSubscriptionData, UePolicySet,
+    SubscriptionDataSmsSubscriptionData, TraceDataOrSharedTraceDataId, UePolicySet,
 };
 use http::StatusCode;
 use serde::Serialize;
@@ -22,31 +23,19 @@ use serde::de::DeserializeOwned;
 
 use corus_subscriber_store::resource::{
     AM_DATA, AUTHENTICATION_STATUS, AUTHENTICATION_SUBSCRIPTION, POLICY_AM_DATA, POLICY_SM_DATA, POLICY_UE_POLICY_SET,
-    SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA,
+    SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA, TRACE_DATA,
 };
 use corus_subscriber_store::{Key, SubscriberStore};
 
 /// API name and version in request paths.
 pub const BASE_PATH: &str = "/nudr-dr/v2";
 
-pub fn router(store: SubscriberStore) -> Router {
+/// `max_age` is how long a consumer may keep provisioned data
+/// ([`corus_sbi::conditional`]).
+pub fn router(store: SubscriberStore, max_age: Duration) -> Router {
     let auth = format!("{BASE_PATH}/subscription-data/{{ueId}}/authentication-data");
-    Router::new()
-        .route(
-            &format!("{auth}/authentication-subscription"),
-            get(get_auth_subscription).patch(patch_auth_subscription),
-        )
-        .route(
-            &format!("{auth}/authentication-status"),
-            get(get_auth_status).put(put_auth_status).delete(delete_auth_status),
-        )
-        .route(
-            &format!("{auth}/authentication-status/{{servingNetworkName}}"),
-            get(get_auth_status_for)
-                .put(put_auth_status_for)
-                .delete(delete_auth_status_for),
-        )
-        // Provisioned data is kept once per UE, for any serving PLMN.
+    // Provisioned data is kept once per UE, for any serving PLMN.
+    let provisioned = Router::new()
         .route(
             &format!("{BASE_PATH}/subscription-data/{{ueId}}/{{servingPlmnId}}/provisioned-data/am-data"),
             get(get_am_data),
@@ -70,12 +59,32 @@ pub fn router(store: SubscriberStore) -> Router {
             get(get_sms_mng_data),
         )
         .route(
-            &format!("{BASE_PATH}/subscription-data/shared-data"),
-            get(get_shared_data),
+            &format!("{BASE_PATH}/subscription-data/{{ueId}}/{{servingPlmnId}}/provisioned-data/trace-data"),
+            get(get_trace_data),
         )
         .route(
             &format!("{BASE_PATH}/subscription-data/shared-data/{{sharedDataId}}"),
             get(get_individual_shared_data),
+        )
+        .with_state(store.clone());
+    Router::new()
+        .route(
+            &format!("{auth}/authentication-subscription"),
+            get(get_auth_subscription).patch(patch_auth_subscription),
+        )
+        .route(
+            &format!("{auth}/authentication-status"),
+            get(get_auth_status).put(put_auth_status).delete(delete_auth_status),
+        )
+        .route(
+            &format!("{auth}/authentication-status/{{servingNetworkName}}"),
+            get(get_auth_status_for)
+                .put(put_auth_status_for)
+                .delete(delete_auth_status_for),
+        )
+        .route(
+            &format!("{BASE_PATH}/subscription-data/shared-data"),
+            get(get_shared_data),
         )
         .route(
             &format!("{BASE_PATH}/policy-data/ues/{{ueId}}/am-data"),
@@ -90,6 +99,7 @@ pub fn router(store: SubscriberStore) -> Router {
             get(get_ue_policy_set),
         )
         .with_state(store)
+        .merge(corus_sbi::conditional::cacheable(provisioned, max_age))
 }
 
 async fn get_am_data(
@@ -163,6 +173,15 @@ async fn get_sms_data(
     Path((ue_id, _plmn)): Path<(String, String)>,
 ) -> Result<Json<SubscriptionDataSmsSubscriptionData>, SbiError> {
     read(&store, &Key::new(ue_id, SMS_DATA)).await.map(Json)
+}
+
+/// `QueryTraceData`: the trace data, or the ID of the shared data that has
+/// it.
+async fn get_trace_data(
+    State(store): State<SubscriberStore>,
+    Path((ue_id, _plmn)): Path<(String, String)>,
+) -> Result<Json<TraceDataOrSharedTraceDataId>, SbiError> {
+    read(&store, &Key::new(ue_id, TRACE_DATA)).await.map(Json)
 }
 
 async fn get_sms_mng_data(

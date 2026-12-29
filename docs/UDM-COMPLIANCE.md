@@ -238,10 +238,37 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   they get combined data. A subscription without the feature costs one
   more UDR read for each data set it monitors, and a change of shared
   data is notified to each such subscriber.
-- [ ] **D14** `supportedFeatures` negotiation on each service (so far only
-  `SharedData`, in the data sets, D13) and the
+- [x] **D14** `supportedFeatures` negotiation on each service, the
   conditional GET of TS 29.500 §5.2.x (ETag, `If-None-Match`), and
   `trace-data` (TS 32.422 signalling-based trace activation).
+  Done: the features the UDM supports, and those it does not, are in
+  `nf/udm/src/features.rs`; they are in its NF profile, and what a
+  consumer and the UDM have in common is in each answer. What a consumer
+  does not support is withheld from its data sets, reports and
+  notifications: slices subject to slice-specific authentication
+  (`Nssaa`), NSSRG and NSAC data, CAG data and so on. A partly applied
+  PATCH is answered with `PatchResult` for `PatchReport` only. A UE
+  allowed on CAG cells only is refused at an AMF without the CAG feature
+  (403 `ACCESS_NOT_ALLOWED`). Immediate EE reports of the AMF are in the
+  answer for `IERSR`, otherwise notified. **The AMF now declares `Nssaa`:
+  upgrade it with or before the UDM, as an older one no longer gets the
+  slices to authenticate.**
+  Provisioned data of the UDM and UDR has an `ETag` made of its content,
+  and `Cache-Control: max-age` (`sdm.cache-max-age` in the UDM,
+  `cache-max-age` in the UDR; 0, always ask again, by default). Access
+  and mobility data with steering of roaming or UE parameters update
+  containers is `no-store`: their counters are for one use.
+  Trace data is a data set of its own (`trace-data`, `TRACE`) and part of
+  the access and mobility, session management and SMS management data;
+  `corus-udr subscriber trace` writes it to all of them, or a reference
+  to shared data. It goes to NFs of the home PLMN only.
+  Not done: `Last-Modified` (an ETag is preferred); `Nssaa` for the
+  slices of `sm-data`; the CAG check when the subscription changes after
+  the registration; equivalent PLMNs in the check for trace data;
+  withholding the attributes of `PCPDEIVID`; `PatchReport` in the UDR,
+  which applies a patch whole or not at all. The AMF, SMF and SMSF do not
+  act on trace data yet, and documents written by the console do not keep
+  it the same in all the data sets.
 
 ## P4: Exposure (for the NEF; NF-ROADMAP §11)
 

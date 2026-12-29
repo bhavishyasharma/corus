@@ -22,6 +22,24 @@ pub struct Config {
     /// Annex C), one `[[suci]]` table each.
     pub suci: Vec<SuciKey>,
     pub uecm: UecmConfig,
+    pub sdm: SdmConfig,
+}
+
+/// Operator policy for subscriber data management.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SdmConfig {
+    /// How long, in seconds, a consumer may use subscription data without
+    /// asking whether it still holds (`Cache-Control` `max-age`, TS 29.503
+    /// §6.1.2.2.3). By default it is to ask each time, which a conditional
+    /// request makes cheap.
+    pub cache_max_age: u64,
+}
+
+impl SdmConfig {
+    pub fn max_age(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.cache_max_age)
+    }
 }
 
 /// Operator policy for AMF registrations (TS 29.503 §5.3.2.2.2 step 2c).

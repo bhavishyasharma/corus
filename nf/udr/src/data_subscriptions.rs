@@ -25,7 +25,7 @@ use corus_sbi_models::{PatchItem, SubscriptionDataSubscriptions};
 use corus_subscriber_store::Key;
 use corus_subscriber_store::resource::{
     AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, SHARED_DATA, SM_DATA,
-    SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA,
+    SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA, TRACE_DATA,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
@@ -202,6 +202,7 @@ fn monitorable(resource: &str) -> bool {
         SM_DATA,
         SMS_DATA,
         SMS_MNG_DATA,
+        TRACE_DATA,
         SHARED_DATA,
         CONTEXT_AMF_3GPP_ACCESS,
         CONTEXT_SMF_REGISTRATION,

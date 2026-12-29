@@ -37,11 +37,17 @@ use std::time::Duration;
 use anyhow::Context;
 use corus_nas::types::SNssai;
 use corus_sbi::client::{ClientError, SbiClient};
+use corus_sbi::features::Features;
 use corus_sbi::nrf::{NrfClient, Registration, Service, advertised, nf_profile};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 pub use config::Config;
+
+/// The features of Nudm_SDM the AMF supports (TS 29.503 §6.1.8): `Nssaa`
+/// (4), without which the UDM leaves out the slices subject to slice-specific
+/// authentication.
+const SDM_FEATURES: Features = Features::of(&[4]);
 
 /// The services this AMF offers.
 pub const SERVICES: &[Service] = &[
@@ -877,6 +883,7 @@ impl Amf {
             "nfInstanceId": self.nf_instance_id.to_string(),
             "callbackReference": format!("{}/namf-callback/v1/{supi}/sdm-change", self.sbi_api_root()),
             "monitoredResourceUris": [resource("am-data"), resource("smf-select-data")],
+            "supportedFeatures": SDM_FEATURES,
             "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
         });
         // Its change notifications to the set (TS 29.500 §6.12.4).
@@ -917,7 +924,8 @@ impl Amf {
                 _ => format!("%{b:02X}"),
             })
             .collect();
-        let get = |data: &str| format!("{root}/nudm-sdm/v2/{supi}/{data}?plmn-id={plmn}");
+        let get =
+            |data: &str| format!("{root}/nudm-sdm/v2/{supi}/{data}?plmn-id={plmn}&supported-features={SDM_FEATURES}");
         let am: Value = match self.client.get(&get("am-data")).await {
             Ok(r) => r.body.context("empty access and mobility data")?,
             Err(ClientError::Problem(p)) if p.status == http::StatusCode::NOT_FOUND => return Ok(None),

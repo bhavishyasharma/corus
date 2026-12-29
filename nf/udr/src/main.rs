@@ -57,6 +57,16 @@ enum SharedDataCommand {
     },
 }
 
+/// The JSON in a file, or on standard input if `-`.
+fn json_of(file: &std::path::Path) -> anyhow::Result<serde_json::Value> {
+    let text = if file.as_os_str() == "-" {
+        std::io::read_to_string(std::io::stdin())?
+    } else {
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
+    };
+    Ok(serde_json::from_str(&text)?)
+}
+
 /// The configured store, for provisioning.
 async fn store(deployment: &Deployment) -> anyhow::Result<corus_udr::SubscriberStore> {
     if matches!(deployment.store, StoreConfig::Memory) {
@@ -105,6 +115,22 @@ enum SubscriberCommand {
         max_registrations: Option<u32>,
         /// Remove the IMS subscription instead.
         #[arg(long, conflicts_with_all = ["mnc", "ifc_sets", "impus", "max_registrations"])]
+        remove: bool,
+    },
+    /// Have a subscriber traced (TS 32.422, signalling-based activation),
+    /// or no longer. The NFs that serve it are told.
+    Trace {
+        #[arg(long)]
+        supi: String,
+        /// A file with the `TraceData` (TS 29.571) as JSON; standard input
+        /// if `-`.
+        #[arg(long, required_unless_present_any = ["shared", "remove"])]
+        file: Option<PathBuf>,
+        /// The ID of the shared data that has the trace data, instead.
+        #[arg(long, conflicts_with = "file")]
+        shared: Option<String>,
+        /// End the trace instead.
+        #[arg(long, conflicts_with_all = ["file", "shared"])]
         remove: bool,
     },
     /// Print a subscriber's data as JSON.
@@ -204,13 +230,8 @@ async fn main() -> anyhow::Result<()> {
             let store = store(&deployment).await?;
             match command {
                 SharedDataCommand::Set { file } => {
-                    let text = if file.as_os_str() == "-" {
-                        std::io::read_to_string(std::io::stdin())?
-                    } else {
-                        std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?
-                    };
-                    let (id, created) =
-                        provision::set_shared_data(&store, serde_json::from_str(&text).context("shared data")?).await?;
+                    let doc = json_of(&file).context("shared data")?;
+                    let (id, created) = provision::set_shared_data(&store, doc).await?;
                     println!("{} {id}", if created { "added" } else { "replaced" });
                 }
                 SharedDataCommand::Show => {
@@ -322,6 +343,18 @@ async fn main() -> anyhow::Result<()> {
                         provision::set_ims(&store, &supi, &ims).await?;
                         println!("IMS subscription set for {supi}");
                     }
+                }
+                SubscriberCommand::Trace { supi, file, shared, .. } => {
+                    if provision::show(&store, &supi).await?.is_none() {
+                        bail!("no subscriber {supi}");
+                    }
+                    let trace = match (file, shared) {
+                        (Some(file), _) => Some(json_of(&file).context("trace data")?),
+                        (None, shared) => shared.map(Into::into),
+                    };
+                    let done = if trace.is_some() { "set" } else { "removed" };
+                    provision::set_trace(&store, &supi, trace).await?;
+                    println!("trace data {done} for {supi}");
                 }
                 SubscriberCommand::Show { supi } => {
                     let all = provision::show_all(&store, &supi).await?;

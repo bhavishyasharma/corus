@@ -238,6 +238,10 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
         .map_err(|e| anyhow::anyhow!("SMF selection data: {e}"))?;
     serde_json::from_value::<Vec<SessionManagementSubscriptionData>>(serde_json::Value::Array(sm.clone()))
         .map_err(|e| anyhow::anyhow!("session management data: {e}"))?;
+    let trace = store.get(&Key::new(supi, crate::resource::TRACE_DATA)).await?;
+    let mut sm = Value::Array(sm);
+    set_trace_in(&mut am, trace.as_ref());
+    set_trace_in(&mut sm, trace.as_ref());
     let old_msisdn = msisdn(store, supi).await?;
     store.put(&Key::new(supi, crate::resource::AM_DATA), am).await?;
     if old_msisdn != p.msisdn {
@@ -246,11 +250,11 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
     store
         .put(&Key::new(supi, crate::resource::SMF_SELECTION_DATA), smf_selection)
         .await?;
-    store
-        .put(&Key::new(supi, crate::resource::SM_DATA), serde_json::Value::Array(sm))
-        .await?;
+    store.put(&Key::new(supi, crate::resource::SM_DATA), sm).await?;
     // SMS over NAS (TS 29.503 sms-data, sms-mng-data).
     let sms = p.msisdn.is_some();
+    let mut management = json!({ "moSmsSubscribed": sms, "mtSmsSubscribed": sms });
+    set_trace_in(&mut management, trace.as_ref());
     store
         .put(
             &Key::new(supi, crate::resource::SMS_DATA),
@@ -258,10 +262,7 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
         )
         .await?;
     store
-        .put(
-            &Key::new(supi, crate::resource::SMS_MNG_DATA),
-            json!({ "moSmsSubscribed": sms, "mtSmsSubscribed": sms }),
-        )
+        .put(&Key::new(supi, crate::resource::SMS_MNG_DATA), management)
         .await?;
     Ok(())
 }
@@ -514,6 +515,51 @@ pub async fn show_all(store: &SubscriberStore, supi: &str) -> anyhow::Result<ser
     Ok(out)
 }
 
+/// Have a subscriber traced (TS 32.422, signalling-based activation): as
+/// `TraceData` says, or as a string the shared data of that ID; or no
+/// longer. It is in the trace data, and the same in the access and mobility,
+/// session management and SMS management data (TS 29.503 §5.2.2.2.13).
+pub async fn set_trace(store: &SubscriberStore, supi: &str, trace: Option<Value>) -> anyhow::Result<()> {
+    use crate::resource::{AM_DATA, SM_DATA, SMS_MNG_DATA, TRACE_DATA};
+    if let Some(trace) = &trace
+        && let Some(Err(e)) = crate::resource::check(TRACE_DATA, trace)
+    {
+        anyhow::bail!("trace data: {e}");
+    }
+    for resource in [AM_DATA, SM_DATA, SMS_MNG_DATA] {
+        store
+            .update(&Key::new(supi, resource), |mut doc| {
+                set_trace_in(&mut doc, trace.as_ref());
+                Ok(doc)
+            })
+            .await?;
+    }
+    let key = Key::new(supi, TRACE_DATA);
+    match trace {
+        Some(trace) => drop(store.put(&key, trace).await?),
+        None => drop(store.delete(&key).await?),
+    }
+    Ok(())
+}
+
+/// Put the trace data, or the reference to it, in a data set: in each entry
+/// of session management data.
+fn set_trace_in(doc: &mut Value, trace: Option<&Value>) {
+    let objects = match doc {
+        Value::Array(entries) => entries.iter_mut().collect(),
+        one => vec![one],
+    };
+    for object in objects.into_iter().filter_map(Value::as_object_mut) {
+        object.remove("traceData");
+        object.remove("sharedTraceDataId");
+        match trace {
+            Some(id @ Value::String(_)) => object.insert("sharedTraceDataId".into(), id.clone()),
+            Some(data) => object.insert("traceData".into(), data.clone()),
+            None => None,
+        };
+    }
+}
+
 /// Create or replace shared data (TS 29.503 `SharedData`), which
 /// subscribers' data refers to by its `sharedDataId`. Returns its ID, and
 /// whether it was created.
@@ -548,6 +594,38 @@ pub async fn delete(store: &SubscriberStore, supi: &str) -> anyhow::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trace_data_is_the_same_in_every_data_set() {
+        use crate::resource::{AM_DATA, SM_DATA, SMS_MNG_DATA, TRACE_DATA};
+        let store = SubscriberStore::memory();
+        let supi = "imsi-001010000000001";
+        let profile = Profile::default();
+        set_profile(&store, supi, &profile).await.unwrap();
+        let get = |resource: &'static str| {
+            let store = store.clone();
+            async move { store.get(&Key::new(supi, resource)).await.unwrap().unwrap_or_default() }
+        };
+        let trace =
+            json!({ "traceRef": "00101-00000A", "traceDepth": "MINIMUM", "neTypeList": "0800", "eventList": "01" });
+        set_trace(&store, supi, Some(trace.clone())).await.unwrap();
+        // Another profile leaves it as it is.
+        for _ in 0..2 {
+            assert_eq!(get(TRACE_DATA).await, trace);
+            assert_eq!(get(AM_DATA).await["traceData"], trace);
+            assert_eq!(get(SM_DATA).await[0]["traceData"], trace);
+            assert_eq!(get(SMS_MNG_DATA).await["traceData"], trace);
+            set_profile(&store, supi, &profile).await.unwrap();
+        }
+        set_trace(&store, supi, Some(json!("00101-trace"))).await.unwrap();
+        let am = get(AM_DATA).await;
+        assert_eq!(am["sharedTraceDataId"], "00101-trace");
+        assert!(am.get("traceData").is_none());
+        assert!(set_trace(&store, supi, Some(json!({ "traceRef": "x" }))).await.is_err());
+        set_trace(&store, supi, None).await.unwrap();
+        assert_eq!(get(TRACE_DATA).await, Value::Null);
+        assert!(get(SM_DATA).await[0].get("sharedTraceDataId").is_none());
+    }
 
     fn creds() -> Credentials {
         Credentials {

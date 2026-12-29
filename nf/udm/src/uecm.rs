@@ -19,21 +19,24 @@
 //! UE with a `pcscfRestorationCallbackUri`: the SMFs of its IMS sessions,
 //! or else its AMF.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use corus_sbi::features::Features;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
     Amf3GppAccessRegistrationModification, AmfDeregInfo, NudmUecmAmf3GppAccessRegistration, NudmUecmPeiUpdateInfo,
     NudmUecmSmfRegistration, TriggerRequest,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::Udm;
+use crate::features::uecm as feature;
 
 pub const BASE_PATH: &str = "/nudm-uecm/v1";
 
@@ -92,7 +95,7 @@ async fn register_smf(
     Path((supi, psi)): Path<(String, String)>,
     headers: HeaderMap,
     uri: Uri,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<Response, SbiError> {
     let registration: NudmUecmSmfRegistration = serde_json::from_value(body.clone()).map_err(|e| {
         let cause = if e.to_string().starts_with("missing field") {
@@ -109,6 +112,7 @@ async fn register_smf(
         )
         .with_invalid_param("/pduSessionId", "differs from the URI"));
     }
+    Features::negotiate(&mut body, feature::SUPPORTED);
     if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
         return Err(user_not_found(&supi));
     }
@@ -253,7 +257,7 @@ async fn register(
     Path(supi): Path<String>,
     headers: HeaderMap,
     uri: Uri,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<Response, SbiError> {
     let registration: NudmUecmAmf3GppAccessRegistration = serde_json::from_value(body.clone()).map_err(|e| {
         let cause = if e.to_string().starts_with("missing field") {
@@ -263,7 +267,8 @@ async fn register(
         };
         SbiError::new(cause, format!("Amf3GppAccessRegistration: {e}"))
     })?;
-    admit(&udm, &supi, &body).await?;
+    let used = Features::negotiate(&mut body, feature::SUPPORTED);
+    admit(&udm, &supi, &body, used).await?;
     let origin = origin(&headers, &uri);
     let created = {
         let _guard = udm.ue_lock(&supi).lock().await;
@@ -304,11 +309,12 @@ async fn register(
 /// §5.3.2.2.2 step 2c): 404 `USER_NOT_FOUND` for no subscriber, else
 /// 403: `UNKNOWN_5GS_SUBSCRIPTION` without access and mobility data; `ROAMING_NOT_ALLOWED` in a visited PLMN that
 /// is not a roaming partner (if the operator names them);
-/// `ACCESS_NOT_ALLOWED` for a subscription restricted from the 5GC;
+/// `ACCESS_NOT_ALLOWED` for a subscription restricted from the 5GC, or to
+/// CAG cells when the AMF does not support them (by the features `used`);
 /// `RAT_NOT_ALLOWED` for a restricted `ratType`; and, if the operator
 /// requires it, `REAUTHENTICATION_REQUIRED` unless the latest
 /// authentication, for this serving network, succeeded.
-async fn admit(udm: &Udm, supi: &str, registration: &Value) -> Result<(), SbiError> {
+async fn admit(udm: &Udm, supi: &str, registration: &Value, used: Features) -> Result<(), SbiError> {
     let forbidden =
         |cause: &str, detail: String| SbiError::new(Cause::Other(StatusCode::FORBIDDEN, cause.into()), detail);
     let plmn = &registration["guami"]["plmnId"];
@@ -316,7 +322,7 @@ async fn admit(udm: &Udm, supi: &str, registration: &Value) -> Result<(), SbiErr
         plmn["mcc"].as_str().unwrap_or_default(),
         plmn["mnc"].as_str().unwrap_or_default(),
     );
-    let Some(am) = crate::sdm::provisioned(udm, supi, Some(plmn), "am-data", false).await? else {
+    let Some(am) = crate::sdm::whole(udm, supi, Some(plmn), "am-data").await? else {
         // A subscriber, but not to 5GS.
         if udm.udr.authentication_subscription(supi).await?.is_none() {
             return Err(user_not_found(supi));
@@ -346,6 +352,12 @@ async fn admit(udm: &Udm, supi: &str, registration: &Value) -> Result<(), SbiErr
     };
     if listed("coreNetworkTypeRestrictions", "5GC") {
         return Err(forbidden("ACCESS_NOT_ALLOWED", format!("{supi} may not use the 5GC")));
+    }
+    if am["cagData"]["cagInfos"][format!("{mcc}-{mnc}")]["cagOnlyIndicator"] == true && !used.has(feature::CAG) {
+        return Err(forbidden(
+            "ACCESS_NOT_ALLOWED",
+            format!("{supi} may only use CAG cells, which the AMF does not support"),
+        ));
     }
     if let Some(rat) = registration["ratType"].as_str()
         && listed("ratRestrictions", rat)
@@ -381,11 +393,13 @@ fn same_guami(a: &Value, b: &Value) -> bool {
 /// registration (`Amf3GppAccessRegistrationModification`), only by the AMF
 /// whose GUAMI is registered (403 `INVALID_GUAMI` otherwise). With
 /// `purgeFlag` the AMF has purged the UE's context (TS 23.502 §4.5.3).
+/// What cannot be modified is discarded ([`patched`]).
 async fn update_registration(
     State(udm): State<Arc<Udm>>,
     Path(supi): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     Json(patch): Json<Value>,
-) -> Result<StatusCode, SbiError> {
+) -> Result<Response, SbiError> {
     let modification: Amf3GppAccessRegistrationModification = serde_json::from_value(patch.clone()).map_err(|e| {
         let cause = if e.to_string().starts_with("missing field") {
             Cause::MandatoryIeMissing
@@ -405,6 +419,20 @@ async fn update_registration(
             "the GUAMI is not the registered AMF's",
         ));
     }
+    let (patch, discarded) = modifiable(
+        &patch,
+        &[
+            "guami",
+            "purgeFlag",
+            "pei",
+            "imsVoPs",
+            "backupAmfInfo",
+            "epsInterworkingInfo",
+            "ueSrvccCapability",
+            "ueMINTCapability",
+            "ueMintEpsCapability",
+        ],
+    );
     let registration: Value = corus_sbi::apply_merge_patch(&registration, &patch)?;
     udm.udr.put(&path, &registration).await?;
     if modification.purge_flag.is_some_and(|f| *f) {
@@ -416,15 +444,58 @@ async fn update_registration(
             crate::sdm_subscriptions::end_implicit(&udm, &supi, amf).await;
         }
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(patched(&q, discarded))
+}
+
+/// The modifications in a merge patch of the attributes that can be
+/// modified; and if there are others, which are discarded, the
+/// `PatchResult` that says so.
+pub(crate) fn modifiable(patch: &Value, attributes: &[&str]) -> (Value, Option<Value>) {
+    let (kept, others): (serde_json::Map<_, _>, serde_json::Map<_, _>) = patch
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|(attribute, _)| attributes.contains(&attribute.as_str()));
+    let report: Vec<Value> = others
+        .keys()
+        .map(|attribute| {
+            let path = attribute.replace('~', "~0").replace('/', "~1");
+            json!({ "path": format!("/{path}"), "reason": "cannot be modified" })
+        })
+        .collect();
+    (kept.into(), (!report.is_empty()).then(|| json!({ "report": report })))
+}
+
+/// The answer to a PATCH of a registration: 200 with what was discarded,
+/// for a consumer that supports `PatchReport` (TS 29.500 §5.2.7.2), else 204.
+pub(crate) fn patched(q: &HashMap<String, String>, discarded: Option<Value>) -> Response {
+    let reports = Features::of_query(q, feature::SUPPORTED).is_some_and(|f| f.has(feature::PATCH_REPORT));
+    match discarded.filter(|_| reports) {
+        Some(result) => Json(result).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+/// A registration for a consumer that names the features it supports: with
+/// those in use between it and this UDM, in place of the registered NF's.
+pub(crate) fn read_with(q: &HashMap<String, String>, mut registration: Value) -> Json<Value> {
+    if let Some(used) = Features::of_query(q, feature::SUPPORTED) {
+        registration["supportedFeatures"] = json!(used);
+    }
+    Json(registration)
 }
 
 /// `Get3GppRegistration` (§5.3.2.5.2).
-async fn get_registration(State(udm): State<Arc<Udm>>, Path(supi): Path<String>) -> Result<Json<Value>, SbiError> {
+async fn get_registration(
+    State(udm): State<Arc<Udm>>,
+    Path(supi): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, SbiError> {
     udm.udr
         .get(&format!("{supi}/context-data/amf-3gpp-access"))
         .await?
-        .map(Json)
+        .map(|r| read_with(&q, r))
         .ok_or_else(|| {
             SbiError::new(
                 Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),
@@ -504,7 +575,7 @@ async fn dereg_amf(
 async fn get_registrations(
     State(udm): State<Arc<Udm>>,
     Path(ue_id): Path<String>,
-    Query(q): Query<std::collections::HashMap<String, String>>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, SbiError> {
     let Some(names) = q.get("registration-dataset-names") else {
         return Err(SbiError::new(

@@ -19,6 +19,10 @@ pub struct Config {
     /// The NF group serving this UDR's subscribers, by NF type, such as
     /// `HSS = "hss-group-1"` (`Nudr_GroupIDmap`).
     pub group_ids: std::collections::BTreeMap<String, String>,
+    /// How long, in seconds, a consumer may use provisioned data without
+    /// asking whether it still holds (`Cache-Control` `max-age`). By
+    /// default it is to ask each time.
+    pub cache_max_age: u64,
 }
 
 /// Ud's LDAP server. Part of the UDR's deployment, like the store: the

@@ -20,6 +20,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
+use corus_sbi::features::Features;
 use corus_sbi::nrf::percent;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::NudmSdmSharedData;
@@ -27,28 +28,40 @@ use http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use crate::Udm;
-use crate::sdm::{BASE_PATH, typed};
+use crate::features::{sdm, withhold_shared};
+use crate::sdm::{BASE_PATH, features, typed};
 
 /// Shared data by ID.
 type Shared = BTreeMap<String, Value>;
 
 pub fn router(udm: Arc<Udm>) -> Router {
-    Router::new()
+    let max_age = udm.config.sdm.max_age();
+    let router = Router::new()
         .route(&format!("{BASE_PATH}/shared-data"), get(shared_data))
         .route(
             &format!("{BASE_PATH}/shared-data/{{sharedDataId}}"),
             get(individual_shared_data),
         )
-        .with_state(udm)
+        .with_state(udm);
+    corus_sbi::conditional::cacheable(router, max_age)
 }
 
-/// Whether `SupportedFeatures` (hexadecimal, feature 1 the lowest bit)
-/// have the `SharedData` feature, number 1 of Nudm_SDM.
-pub(crate) fn supported(features: Option<&str>) -> bool {
-    features
-        .and_then(|f| f.chars().last())
-        .and_then(|c| c.to_digit(16))
-        .is_some_and(|d| d & 1 == 1)
+/// The lists of references beside the first one, which take the
+/// `SharedDataExt` feature.
+const EXTENDED: [&str; 2] = ["additionalSharedSnssaiInfosIds", "additionalSharedDnnConfigurationsIds"];
+
+/// Whether a consumer with the features `used` gets the UDR's `resource`
+/// with its references, whatever they are.
+pub(crate) fn always_by_reference(used: Features, resource: &str) -> bool {
+    used.has(sdm::SHARED_DATA)
+        && (used.has(sdm::SHARED_DATA_EXT) || !["smf-selection-subscription-data", "sm-data"].contains(&resource))
+}
+
+/// Whether it gets this `doc` with its references, rather than combined
+/// with what they refer to.
+pub(crate) fn by_reference(used: Features, resource: &str, doc: &Value) -> bool {
+    always_by_reference(used, resource)
+        || used.has(sdm::SHARED_DATA) && objects(doc).iter().all(|o| ids_of(o, &EXTENDED).is_empty())
 }
 
 /// The IDs of a `shared-data-ids` query parameter.
@@ -73,22 +86,24 @@ async fn shared_data(
         SbiError::new(Cause::MandatoryQueryParamMissing, "shared-data-ids is missing")
             .with_invalid_param("shared-data-ids", "missing")
     })?;
-    let found = read(&udm, &ids).await?;
+    let found = read_for(&udm, &ids, features(&q).unwrap_or_default()).await?;
     if found.is_empty() {
         return Err(not_found(&ids));
     }
-    typed(found.into_values().collect()).map(Json)
+    typed(Value::Array(found)).map(Json)
 }
 
 /// `GetIndividualSharedData`.
 async fn individual_shared_data(
     State(udm): State<Arc<Udm>>,
     Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<NudmSdmSharedData>, SbiError> {
-    match udm.udr.get(&resource(&id)).await? {
-        Some(doc) => typed(doc).map(Json),
-        None => Err(not_found(&[id])),
-    }
+    let Some(mut doc) = udm.udr.get(&resource(&id)).await? else {
+        return Err(not_found(&[id]));
+    };
+    withhold_shared(&mut doc, features(&q).unwrap_or_default());
+    typed(doc).map(Json)
 }
 
 /// The UDR resource of shared data.
@@ -135,6 +150,15 @@ pub(crate) async fn read(udm: &Udm, ids: &[String]) -> Result<Shared, SbiError> 
         .into_iter()
         .filter_map(|doc| Some((doc["sharedDataId"].as_str()?.to_string(), doc)))
         .collect())
+}
+
+/// The same for a consumer with the features `used`.
+pub(crate) async fn read_for(udm: &Udm, ids: &[String], used: Features) -> Result<Vec<Value>, SbiError> {
+    let mut found: Vec<Value> = read(udm, ids).await?.into_values().collect();
+    for doc in &mut found {
+        withhold_shared(doc, used);
+    }
+    Ok(found)
 }
 
 /// A subscriber's data with the shared data it refers to.
@@ -217,7 +241,7 @@ fn objects(doc: &Value) -> &[Value] {
     doc.as_array().map_or(std::slice::from_ref(doc), Vec::as_slice)
 }
 
-fn objects_mut(doc: &mut Value) -> Vec<&mut Value> {
+pub(crate) fn objects_mut(doc: &mut Value) -> Vec<&mut Value> {
     match doc {
         Value::Array(list) => list.iter_mut().collect(),
         _ => vec![doc],
@@ -227,6 +251,10 @@ fn objects_mut(doc: &mut Value) -> Vec<&mut Value> {
 /// The shared data that a data set refers to; not VN group data, nor that
 /// of DNN configurations ([`ecs_references`]).
 fn references(resource: &str, doc: &Value) -> Vec<String> {
+    // Trace data as a whole is a reference, or is not.
+    if resource == "trace-data" {
+        return doc.as_str().map(str::to_string).into_iter().collect();
+    }
     let mut ids = Vec::new();
     for object in objects(doc) {
         let mut attributes = reference_attributes(resource).to_vec();
@@ -262,6 +290,11 @@ fn ecs_references(doc: &Value) -> Vec<String> {
 
 /// Take the shared data into the data set, in place of the references.
 fn combine(resource: &str, doc: &mut Value, shared: &Shared) {
+    if resource == "trace-data" {
+        let data = doc.as_str().and_then(|id| shared.get(id)?.get("sharedTraceData"));
+        *doc = data.cloned().unwrap_or_default();
+        return;
+    }
     for object in objects_mut(doc) {
         if !object.is_object() {
             continue;
@@ -399,16 +432,34 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_data_feature() {
-        for (features, has) in [
-            (None, false),
-            (Some(""), false),
-            (Some("2"), false),
-            (Some("1"), true),
-            (Some("a03"), true),
+    fn additional_references_take_a_feature_of_their_own() {
+        let one = json!([{ "sharedDnnConfigurationsId": "00101-d" }]);
+        let more = json!([one[0], { "additionalSharedDnnConfigurationsIds": ["00101-e"] }]);
+        let (shared, both) = (Features::of(&[1]), Features::of(&[1, 18]));
+        for (used, doc, expected) in [
+            (shared, &one, true),
+            (shared, &more, false),
+            (both, &more, true),
+            (Features::of(&[18]), &one, false),
         ] {
-            assert_eq!(supported(features), has, "{features:?}");
+            assert_eq!(by_reference(used, "sm-data", doc), expected, "{used} {doc}");
         }
+        assert!(always_by_reference(shared, "am-data") && !always_by_reference(shared, "sm-data"));
+    }
+
+    #[test]
+    fn trace_data_is_a_reference_or_is_not() {
+        let shared = shared(&[json!({ "sharedDataId": "00101-t", "sharedTraceData": { "traceRef": "00101-1" } })]);
+        for (doc, combined) in [
+            (json!("00101-t"), json!({ "traceRef": "00101-1" })),
+            (json!("00101-none"), Value::Null),
+        ] {
+            let mut doc = doc;
+            assert_eq!(references("trace-data", &doc), [doc.as_str().unwrap()]);
+            combine("trace-data", &mut doc, &shared);
+            assert_eq!(doc, combined);
+        }
+        assert!(references("trace-data", &json!({ "traceRef": "00101-1" })).is_empty());
     }
 
     #[test]

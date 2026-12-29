@@ -4,7 +4,8 @@
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-udr`: a serving SCP, and the NF group serving its
-//!   subscribers per NF type (`Nudr_GroupIDmap`).
+//!   subscribers per NF type (`Nudr_GroupIDmap`), and how long consumers may
+//!   keep provisioned data (`cache-max-age`).
 //! - Where subscriber data is kept is not a managed object but the UDR's
 //!   own deployment: the bootstrap's `[deployment.store]`. So is Ud for the
 //!   HSS (`[deployment.ud]`), whose bind passwords are secrets.
@@ -24,6 +25,8 @@ pub struct VsData {
     /// The NF group serving this UDR's subscribers, by NF type
     /// (`Nudr_GroupIDmap`).
     pub group_ids: std::collections::BTreeMap<String, String>,
+    /// How long consumers may keep provisioned data, in seconds.
+    pub cache_max_age: u64,
 }
 
 /// The bootstrap's `[deployment]` table.
@@ -54,6 +57,7 @@ impl Function for Udr {
             store: deployment.store,
             ud: deployment.ud,
             group_ids: vs.group_ids,
+            cache_max_age: vs.cache_max_age,
         })
     }
 

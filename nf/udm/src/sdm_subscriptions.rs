@@ -21,23 +21,28 @@
 //! with `uniqueSubscription`; or, with `implicitUnsubscribe`, when the
 //! subscriber is no longer registered for the UE ([`end_implicit`]).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
 use chrono::Utc;
+use corus_sbi::features::Features;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{NudmSdmSdmSubscription, SdmSubsModification, SubscriptionDataSets};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
 use crate::Udm;
-use crate::sdm::{BASE_PATH, Selection, data_set, filter_sm_data, provisioned, serving_plmn, typed};
+use crate::features::{sdm as feature, withhold_shared};
+use crate::sdm::{
+    BASE_PATH, Selection, data_set, features, filter_sm_data, nssai_of, served, serving_plmn, typed, whole,
+};
 use crate::shared;
 use crate::ue_update::{self, Purpose};
-use crate::uecm::{origin, parse};
+use crate::uecm::{modifiable, origin, parse};
 
 /// The SDM resource of the UE context in AMF data, made of the UE's AMF
 /// registration at the UDR (`context-data/amf-3gpp-access`).
@@ -85,15 +90,23 @@ fn udr_resource(sdm: &str) -> Option<&'static str> {
         "sm-data" => "sm-data",
         "sms-data" => "sms-data",
         "sms-mng-data" => "sms-mng-data",
+        "trace-data" => "trace-data",
         _ => return None,
     })
 }
 
 /// The SDM resource that serves a UDR resource.
 fn sdm_resource(udr: &str) -> Option<&'static str> {
-    ["am-data", "smf-select-data", "sm-data", "sms-data", "sms-mng-data"]
-        .into_iter()
-        .find(|sdm| udr_resource(sdm) == Some(udr))
+    [
+        "am-data",
+        "smf-select-data",
+        "sm-data",
+        "sms-data",
+        "sms-mng-data",
+        "trace-data",
+    ]
+    .into_iter()
+    .find(|sdm| udr_resource(sdm) == Some(udr))
 }
 
 /// The SDM resource a monitored URI names: its last segment.
@@ -111,10 +124,15 @@ fn monitored_names(sdm: &Value) -> impl Iterator<Item = &str> {
         .map(resource_name)
 }
 
+/// The features in use for a subscription.
+fn used(sdm: &Value) -> Features {
+    Features::of_resource(sdm, feature::SUPPORTED).unwrap_or_default()
+}
+
 /// Whether the subscriber gets the SDM resource `name` with references to
-/// shared data, rather than combined with it.
-fn by_reference(sdm: &Value, name: &str) -> bool {
-    name != NSSAI && shared::supported(sdm["supportedFeatures"].as_str())
+/// shared data, rather than combined with it, whatever it refers to.
+fn always_by_reference(sdm: &Value, name: &str) -> bool {
+    name != NSSAI && udr_resource(name).is_some_and(|data| shared::always_by_reference(used(sdm), data))
 }
 
 /// The UDR resources to monitor for an SDM subscription, once each: with
@@ -130,7 +148,7 @@ async fn at_udr(udm: &Udm, supi: &str, sdm: &Value) -> Result<Vec<String>, SbiEr
             SMSF_CONTEXT => crate::smsf_registration::resource(supi),
             _ => match udr_resource(name) {
                 Some(data) => {
-                    if !by_reference(sdm, name) && !combined.contains(&data) {
+                    if !always_by_reference(sdm, name) && !combined.contains(&data) {
                         combined.push(data);
                     }
                     format!("{supi}/{plmn}/provisioned-data/{data}")
@@ -158,6 +176,10 @@ async fn at_udr(udm: &Udm, supi: &str, sdm: &Value) -> Result<Vec<String>, SbiEr
         let Some(doc) = udm.udr.provisioned(supi, &plmn, data).await? else {
             continue;
         };
+        let nssai = data == "am-data" && monitored_names(sdm).any(|name| name == NSSAI);
+        if !nssai && shared::by_reference(used(sdm), data, &doc) {
+            continue;
+        }
         for id in shared::resolve(udm, data, doc).await?.ids {
             let uri = udm.udr.uri(&shared::resource(&id)).await?;
             if !monitored.contains(&uri) {
@@ -251,6 +273,7 @@ async fn subscribe(
         body.remove("subscriptionId");
         body.remove("report");
     }
+    Features::negotiate(&mut body, feature::SUPPORTED);
     let supi = crate::ee::supi_of(&udm, &ue_id).await?;
     let mut at_udr = json!({
         "ueId": supi,
@@ -303,6 +326,7 @@ async fn subscribe_to_shared(
         body.remove("subscriptionId");
         body.remove("report");
     }
+    let used = Features::negotiate(&mut body, feature::SUPPORTED);
     let mut at_udr = json!({
         "callbackReference": format!("{}{DATA_CHANGE_PATH}", origin(&headers, &uri)),
         "originalCallbackReference": body["callbackReference"],
@@ -315,8 +339,8 @@ async fn subscribe_to_shared(
     let id = udm.udr.create("subs-to-notify", &at_udr).await?;
     // Read once subscribed, so that no change is missed in between.
     if body["immediateReport"] == true {
-        match shared::read(&udm, &shared_ids(&body)?).await {
-            Ok(found) => body["report"] = found.into_values().collect(),
+        match shared::read_for(&udm, &shared_ids(&body)?, used).await {
+            Ok(found) => body["report"] = found.into(),
             Err(e) => tracing::warn!(error = %e, "shared data subscription without its immediate report"),
         }
     }
@@ -339,10 +363,13 @@ async fn find_shared(udm: &Udm, id: &str) -> Result<Value, SbiError> {
 async fn modify_shared(
     State(udm): State<Arc<Udm>>,
     Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     Json(patch): Json<Value>,
 ) -> Result<Json<Value>, SbiError> {
     let current = find_shared(&udm, &id).await?;
-    modified(&udm, None, &id, &current, &patch).await.map(Json)
+    modified(&udm, None, &id, &current, &patch, features(&q))
+        .await
+        .map(Json)
 }
 
 /// `UnsubscribeForSharedData`.
@@ -365,7 +392,7 @@ async fn report(udm: &Udm, supi: &str, sdm: &Value) -> Result<Value, SbiError> {
         slice: given("singleNssai"),
         dnn: sdm["dnn"].as_str().map(str::to_string),
         smf_context_filter: given("ueConSmfDataSubFilter"),
-        shared: shared::supported(sdm["supportedFeatures"].as_str()),
+        features: Features::of_resource(sdm, feature::SUPPORTED),
         held: None,
     };
     let mut sets = serde_json::Map::new();
@@ -376,15 +403,16 @@ async fn report(udm: &Udm, supi: &str, sdm: &Value) -> Result<Value, SbiError> {
             "sm-data" => "SM",
             "sms-data" => "SMS_SUB",
             "sms-mng-data" => "SMS_MNG",
+            "trace-data" => "TRACE",
             AMF_CONTEXT => "UEC_AMF",
             SMF_CONTEXT => "UEC_SMF",
             SMSF_CONTEXT => "UEC_SMSF",
             NSSAI => {
                 if !sets.contains_key("amData")
-                    && let Some(am) = provisioned(udm, supi, selection.plmn.as_ref(), "am-data", false).await?
-                    && !am["nssai"].is_null()
+                    && let Some(am) = whole(udm, supi, selection.plmn.as_ref(), "am-data").await?
+                    && let Some(nssai) = nssai_of(am, used(sdm))
                 {
-                    sets.insert("amData".into(), json!({ "nssai": am["nssai"] }));
+                    sets.insert("amData".into(), json!({ "nssai": nssai }));
                 }
                 continue;
             }
@@ -480,36 +508,41 @@ async fn find(udm: &Udm, ue_id: &str, id: &str) -> Result<(String, Value), SbiEr
 async fn modify(
     State(udm): State<Arc<Udm>>,
     Path((ue_id, id)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
     Json(patch): Json<Value>,
 ) -> Result<Json<Value>, SbiError> {
     let (supi, current) = find(&udm, &ue_id, &id).await?;
-    modified(&udm, Some(&supi), &id, &current, &patch).await.map(Json)
+    modified(&udm, Some(&supi), &id, &current, &patch, features(&q))
+        .await
+        .map(Json)
 }
 
 /// Change the SDM subscription `id`, `current` at the UDR, by a merge
-/// patch: the subscription as it is then. One of no UE is to shared data.
-async fn modified(udm: &Udm, supi: Option<&str>, id: &str, current: &Value, patch: &Value) -> Result<Value, SbiError> {
+/// patch: the subscription as it is then, or to a consumer that supports
+/// `PatchReport`, what of the patch was discarded (`PatchResult`). One of no
+/// UE is to shared data.
+async fn modified(
+    udm: &Udm,
+    supi: Option<&str>,
+    id: &str,
+    current: &Value,
+    patch: &Value,
+    features: Option<Features>,
+) -> Result<Value, SbiError> {
     let _: SdmSubsModification = parse(patch, "SdmSubsModification")?;
-    let patch: Value = patch
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(field, _)| {
-            [
-                "expires",
-                "monitoredResourceUris",
-                "singleNssai",
-                "dnn",
-                "plmnId",
-                "nfChangeFilter",
-                "ueConSmfDataSubFilter",
-                "expectedUeBehaviourThresholds",
-            ]
-            .contains(&field.as_str())
-        })
-        .map(|(field, value)| (field.clone(), value.clone()))
-        .collect::<serde_json::Map<_, _>>()
-        .into();
+    let (patch, discarded) = modifiable(
+        patch,
+        &[
+            "expires",
+            "monitoredResourceUris",
+            "singleNssai",
+            "dnn",
+            "plmnId",
+            "nfChangeFilter",
+            "ueConSmfDataSubFilter",
+            "expectedUeBehaviourThresholds",
+        ],
+    );
     let mut sdm: Value = corus_sbi::apply_merge_patch(&current["sdmSubscription"], &patch)?;
     let subscription: NudmSdmSdmSubscription = parse(&sdm, "SdmSubscription")?;
     if patch.get("expires").is_some() {
@@ -532,6 +565,11 @@ async fn modified(udm: &Udm, supi: Option<&str>, id: &str, current: &Value, patc
         return Err(subscription_not_found(id));
     }
     tracing::info!(?supi, subscription = %id, expires = ?sdm.get("expires"), "SDM subscription modified");
+    if features.is_some_and(|f| f.has(feature::PATCH_REPORT))
+        && let Some(result) = discarded
+    {
+        return Ok(result);
+    }
     sdm["subscriptionId"] = json!(id);
     Ok(sdm)
 }
@@ -559,14 +597,17 @@ async fn as_subscribed(
     name: &str,
     raw: Value,
 ) -> Result<(Option<Value>, Vec<String>), SbiError> {
-    let (mut doc, ids) = if by_reference(sdm, name) {
-        (raw, Vec::new())
-    } else {
-        let resolved = shared::resolve(udm, udr_resource(name).unwrap_or_default(), raw).await?;
-        (resolved.doc, resolved.ids)
+    let plmn = sdm.get("plmnId").filter(|p| !p.is_null());
+    if name == NSSAI {
+        let resolved = shared::resolve(udm, "am-data", raw).await?;
+        return Ok((nssai_of(resolved.doc, used(sdm)), resolved.ids));
+    }
+    let resource = udr_resource(name).unwrap_or_default();
+    let (doc, ids) = served(udm, supi, plmn, resource, raw, used(sdm)).await?;
+    let Some(doc) = doc else {
+        return Ok((None, ids));
     };
     let seen = match name {
-        NSSAI => Some(doc["nssai"].take()).filter(|n| !n.is_null()),
         // Only for its slice and DNN.
         "sm-data" => {
             let entries = filter_sm_data(&doc, sdm.get("singleNssai"), sdm["dnn"].as_str());
@@ -574,7 +615,7 @@ async fn as_subscribed(
         }
         // Steering of roaming information and a UE parameters update,
         // protected, when they are new.
-        "am-data" => Some(ue_update::am_data(udm, supi, sdm.get("plmnId"), doc, Purpose::Notify).await),
+        "am-data" => Some(ue_update::am_data(udm, supi, plmn, doc, Purpose::Notify).await),
         _ => Some(doc),
     };
     Ok((seen, ids))
@@ -600,7 +641,7 @@ async fn shared_changed(udm: &Udm, supi: &str, sdm: &Value, id: &str) -> Result<
         .filter_map(Value::as_str)
     {
         let name = resource_name(uri);
-        let Some(resource) = udr_resource(name).filter(|_| !by_reference(sdm, name)) else {
+        let Some(resource) = udr_resource(name).filter(|_| !always_by_reference(sdm, name)) else {
             continue;
         };
         let Some(raw) = udm.udr.provisioned(supi, &plmn, resource).await? else {
@@ -668,7 +709,13 @@ async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> S
                     .filter_map(Value::as_str)
                     .find(|u| shared::id_in(u).as_ref() == Some(&id))
                     .map_or_else(|| format!("{BASE_PATH}/{}", shared::resource(&id)), str::to_string);
-                items.push(json!({ "resourceId": resource, "changes": item["changes"] }));
+                let mut changes = item["changes"].clone();
+                for change in changes.as_array_mut().into_iter().flatten() {
+                    if let Some(value) = change.get_mut("newValue") {
+                        withhold_shared(value, used(sdm));
+                    }
+                }
+                items.push(json!({ "resourceId": resource, "changes": changes }));
                 continue;
             }
             references_changed = true;
@@ -718,7 +765,7 @@ async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> S
             let Some(resource) = monitored(name) else {
                 continue;
             };
-            references_changed |= !by_reference(sdm, name);
+            references_changed |= !always_by_reference(sdm, name);
             let mut changes = Vec::new();
             for change in item["changes"].as_array().into_iter().flatten() {
                 if change["newValue"].is_null() {

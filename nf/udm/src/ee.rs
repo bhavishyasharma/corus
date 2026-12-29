@@ -6,7 +6,8 @@
 //! detects to the AMF serving the UE (Namf_EventExposure, TS 29.518), with
 //! the subscriber's callback as the AMF's notification URI: the AMF reports
 //! to the subscriber directly. Reports the AMF has at once come back in the
-//! response. When the UE registers with an AMF afterwards, the UDM moves the
+//! response to a subscriber that supports that (`IERSR`), and are notified
+//! to any other. When the UE registers with an AMF afterwards, the UDM moves the
 //! subscription there ([`follow_ue`]) and notifies the subscriber of that
 //! AMF's immediate reports (`MonitoringReport`s at the callback).
 //!
@@ -21,12 +22,14 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
+use corus_sbi::features::Features;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::NudmEeEeSubscription;
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
 
 use crate::Udm;
+use crate::features::ee as feature;
 
 pub const BASE_PATH: &str = "/nudm-ee/v1";
 
@@ -99,6 +102,7 @@ async fn create(
         ));
     }
     let supi = supi_of(&udm, &ue_identity).await?;
+    let used = Features::negotiate(&mut body, feature::SUPPORTED);
 
     // Keep the configurations the UDM can serve; the rest fail.
     let mut failed = serde_json::Map::new();
@@ -155,6 +159,10 @@ async fn create(
         }
     }
 
+    if !used.has(feature::IERSR) && !reports.is_empty() {
+        let (udm, supi, ee, reports) = (udm.clone(), supi.clone(), body.clone(), std::mem::take(&mut reports));
+        tokio::spawn(async move { notify(&udm, &supi, &ee, &reports).await });
+    }
     let mut created = json!({ "eeSubscription": body });
     if !reports.is_empty() {
         created["eventReports"] = Value::Array(reports);
@@ -334,16 +342,21 @@ pub(crate) async fn follow_ue(udm: Arc<Udm>, supi: String, amf: String, reachabl
                     .into_iter()
                     .filter(|r| reachable || r["type"] != "REACHABILITY_REPORT")
                     .collect();
-                let reports = monitoring_reports(&ee, &reports, &amf);
-                if !reports.is_empty()
-                    && let Some(callback) = ee["callbackReference"].as_str()
-                    && let Err(e) = udm.client.post::<_, Value>(callback, &reports).await
-                {
-                    tracing::warn!(%supi, error = %e, "notifying the EE subscriber failed");
-                }
+                notify(&udm, &supi, &ee, &monitoring_reports(&ee, &reports, &amf)).await;
             }
             Err(e) => tracing::warn!(%supi, %amf, error = %e, "subscribing at the AMF failed"),
         }
+    }
+}
+
+/// Notify the subscriber of `reports` (`MonitoringReport`s), if any. A
+/// failure is logged.
+async fn notify(udm: &Udm, supi: &str, ee: &Value, reports: &[Value]) {
+    if !reports.is_empty()
+        && let Some(callback) = ee["callbackReference"].as_str()
+        && let Err(e) = udm.client.post::<_, Value>(callback, &reports).await
+    {
+        tracing::warn!(%supi, error = %e, "notifying the EE subscriber failed");
     }
 }
 

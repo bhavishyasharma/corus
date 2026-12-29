@@ -11,6 +11,9 @@ pub const SMF_SELECTION_DATA: &str = "smf-selection-subscription-data";
 pub const SM_DATA: &str = "sm-data";
 pub const SMS_DATA: &str = "sms-data";
 pub const SMS_MNG_DATA: &str = "sms-mng-data";
+/// What of the UE is to be traced (TS 32.422): `TraceData`, or as a string
+/// the ID of the shared data that has it.
+pub const TRACE_DATA: &str = "trace-data";
 /// Data that subscribers' provisioned data refers to by its ID (TS 29.503
 /// `SharedData`), of no one UE: kept as the UE ID [`SHARED_DATA`], keyed by
 /// the shared data ID.
@@ -55,7 +58,8 @@ use corus_sbi_models::{
     AmPolicyData, AuthenticationSubscription, ImsProfileData, ImsSdmSubscription, NudmSdmSharedData, PrivateIdentities,
     RepositoryData, ScscfRegistration, SessionManagementSubscriptionData, SmPolicyData,
     SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
-    SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, UePolicySet,
+    SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, TraceDataOrSharedTraceDataId,
+    UePolicySet,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -68,6 +72,7 @@ pub const SERVED: &[&str] = &[
     SM_DATA,
     SMS_DATA,
     SMS_MNG_DATA,
+    TRACE_DATA,
     POLICY_AM_DATA,
     POLICY_SM_DATA,
     POLICY_UE_POLICY_SET,
@@ -87,6 +92,7 @@ pub fn check(resource: &str, doc: &Value) -> Option<Result<(), String>> {
         SM_DATA => fits::<Vec<SessionManagementSubscriptionData>>(doc),
         SMS_DATA => fits::<SubscriptionDataSmsSubscriptionData>(doc),
         SMS_MNG_DATA => fits::<SubscriptionDataSmsManagementSubscriptionData>(doc),
+        TRACE_DATA => fits::<TraceDataOrSharedTraceDataId>(doc),
         SHARED_DATA => fits::<NudmSdmSharedData>(doc),
         POLICY_AM_DATA => fits::<AmPolicyData>(doc),
         POLICY_SM_DATA => fits::<SmPolicyData>(doc),

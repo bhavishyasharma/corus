@@ -7,6 +7,8 @@
 //!   malformed requests.
 //! - [`SbiError`]: an error response carrying `ProblemDetails`.
 //! - [`client::SbiClient`]: call other NFs.
+//! - [`features`]: which optional features of a service are in use.
+//! - [`conditional`]: `ETag` and `If-None-Match` for cacheable resources.
 //! - [`nrf`]: register with the NRF and discover other NFs.
 //! - [`tls`]: mutually authenticated TLS (TS 33.501 §13.1.0), with the
 //!   NF's identity from certificate files reloaded as they are renewed.
@@ -18,7 +20,9 @@ pub mod authz;
 pub mod binding;
 pub mod bitrate;
 pub mod client;
+pub mod conditional;
 mod error;
+pub mod features;
 mod json;
 pub mod multipart;
 pub mod nfstatus;

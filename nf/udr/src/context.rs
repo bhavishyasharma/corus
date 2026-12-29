@@ -36,10 +36,12 @@ use serde_json::{Value, json};
 
 use crate::api::BASE_PATH;
 
-pub fn router(store: SubscriberStore) -> Router {
+pub fn router(store: SubscriberStore, max_age: std::time::Duration) -> Router {
     let ue = format!("{BASE_PATH}/subscription-data/{{ueId}}");
-    Router::new()
+    let identity = Router::new()
         .route(&format!("{ue}/identity-data"), get(identity_data))
+        .with_state(store.clone());
+    Router::new()
         .route(
             &format!("{ue}/context-data/amf-3gpp-access"),
             get(get_amf_3gpp).put(put_amf_3gpp),
@@ -76,6 +78,7 @@ pub fn router(store: SubscriberStore) -> Router {
             get(get_upu_data).put(put_upu_data),
         )
         .with_state(store)
+        .merge(corus_sbi::conditional::cacheable(identity, max_age))
 }
 
 /// Check a body against its model.

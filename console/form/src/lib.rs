@@ -163,7 +163,12 @@ impl<'a> Schemas<'a> {
             }
         }
         if let Some(parts) = s.get("allOf").and_then(Value::as_array) {
-            return self.all_of(s, parts, depth);
+            let shape = self.all_of(s, parts, depth);
+            // Of a type of its own, the parts can be constraints only
+            // (`Ipv6Addr`: two patterns).
+            if shape != Shape::Any || first_type(s).is_none() {
+                return shape;
+            }
         }
         match first_type(s) {
             Some("object") => self.object(s, &[]),
@@ -427,6 +432,15 @@ mod tests {
         };
         let names: Vec<(&str, bool)> = config.iter().map(|p| (p.name.as_str(), p.required)).collect();
         assert_eq!(names, [("name", false), ("x", true)]);
+        // Constraints on a type of its own.
+        let address = json!({ "type": "string", "allOf": [{ "pattern": "^a" }, { "pattern": "b$" }] });
+        assert_eq!(
+            s.shape(&address),
+            Shape::Text {
+                choices: vec![],
+                open: true
+            }
+        );
         let either = json!({ "$ref": "#/$defs/Either" });
         let Shape::Choice { alternatives } = s.shape(&either) else {
             panic!()
