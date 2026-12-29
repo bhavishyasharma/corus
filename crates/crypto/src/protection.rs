@@ -60,7 +60,12 @@ impl ProtectionKey {
     /// The key in a file: 32 octets in hex.
     pub fn from_file(id: impl Into<String>, file: &Path) -> Result<Self, ProtectionError> {
         let text = std::fs::read_to_string(file).map_err(|e| ProtectionError::Read(file.into(), e))?;
-        Self::new(id, &hex::decode(text.trim()).map_err(|_| ProtectionError::NotAKey)?)
+        Self::from_hex(id, &text)
+    }
+
+    /// The key in hex, with any white space around it.
+    pub fn from_hex(id: impl Into<String>, key: &str) -> Result<Self, ProtectionError> {
+        Self::new(id, &hex::decode(key.trim()).map_err(|_| ProtectionError::NotAKey)?)
     }
 
     /// The `protectionParameterId`.

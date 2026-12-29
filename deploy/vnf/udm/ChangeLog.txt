@@ -8,3 +8,6 @@ Each package version lists what changed in the package's constituents.
 - Steering of roaming information and UE parameters updates in the
   access and mobility data, protected by the AUSF; the UE's
   acknowledgements checked (sor-ack, upu-ack, update-sor).
+- The chart value secrets.keys.secretName: a Secret with the private keys
+  for concealed SUPIs (SUCI) and the keys subscribers' keys are encrypted
+  with.

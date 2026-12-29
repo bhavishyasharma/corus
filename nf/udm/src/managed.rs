@@ -83,6 +83,21 @@ mod tests {
         println!("{config:?}");
     }
 
+    /// The keys' files, in the vendor data as deploy/README.md has them.
+    #[test]
+    fn keys() {
+        let mut me: serde_json::Value =
+            serde_json::from_str(include_str!("../../../deploy/test/nrm/udm.json")).unwrap();
+        let vs = &mut me["UdmFunction"][0]["VsDataContainer"][0]["attributes"]["vsData"];
+        vs["suci"] = serde_json::json!([{ "id": 1, "scheme": 1, "private-key-file": "/etc/corus-keys/suci-1" }]);
+        vs["key-protection"] =
+            serde_json::json!([{ "id": "subscribers-1", "key-file": "/etc/corus-keys/subscribers-1" }]);
+        let config = corus_mns::host::derive_seed(Udm, &me, &toml::Table::new()).unwrap();
+        assert_eq!((config.suci[0].id, config.suci[0].scheme), (1, 1));
+        assert_eq!(config.key_protection[0].id, "subscribers-1");
+        assert!(config.key_protection[0].key_file.ends_with("subscribers-1"));
+    }
+
     /// The benchmark's seed (bench/corus/nrm/udm.json) runs this NF.
     #[test]
     fn bench_seed() {

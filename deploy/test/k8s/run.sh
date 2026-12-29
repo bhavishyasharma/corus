@@ -174,6 +174,12 @@ MRF_MEDIA=10.210.6.31
 UD_PASSWORD=$(openssl rand -hex 16)
 # The IBCF's topology hiding key (its VNF's deployment setting), for this run.
 THIG_KEY=$(openssl rand -hex 32)
+# The UDM's keys (secrets.keys): the private key for the UEs' SUCIs, of TS
+# 33.501 Annex C.4's test data (ueransim/ue.yaml has the public one), and the
+# key that the first subscriber's K and OPc are encrypted with.
+mkdir "$WORK/udm-keys"
+echo c53c22208b61860b06c62e5406a7b330c2b577aa5558981510d128247d38bd1d > "$WORK/udm-keys/suci-1"
+openssl rand -hex 32 > "$WORK/udm-keys/subscribers-1"
 IMS_DOMAIN=ims.mnc001.mcc001.3gppnetwork.org
 UT_FQDN=xcap.$IMS_DOMAIN
 NFS=""
@@ -349,6 +355,12 @@ NAD
   if [ "$nf" = udr ]; then
     printf 'settings:\n  udFrontEnds: %s\n' "'[{ name = \"cn=hss-1\", password = \"$UD_PASSWORD\" }]'" > "$WORK/udr-values.yaml"
     values=(-f "$WORK/udr-values.yaml")
+  fi
+  # The UDM's keys: a Secret the operator makes.
+  if [ "$nf" = udm ]; then
+    k create namespace vnf-udm >/dev/null
+    k -n vnf-udm create secret generic corus-udm-keys --from-file="$WORK/udm-keys" >/dev/null
+    values=(--set secrets.keys.secretName=corus-udm-keys)
   fi
   if [ "$nf" = hss ]; then values=(--set "settings.udPassword=$UD_PASSWORD"); fi
   if [ "$nf" = ibcf ]; then values=(--set "settings.thigKey=$THIG_KEY"); fi
@@ -579,6 +591,13 @@ for nf in $NFS; do
       "$WORK/ibcf.json" > "$WORK/ibcf.peer.json"
     mv "$WORK/ibcf.peer.json" "$WORK/ibcf.json"
   fi
+  # The UDM's keys, by their files (deploy/README.md).
+  if [ "$nf" = udm ]; then
+    jq '(.. | objects | select(has("vsDataType")) | .vsData) |= . + {
+        "suci": [{"id": 1, "scheme": 1, "private-key-file": "/etc/corus-keys/suci-1"}],
+        "key-protection": [{"id": "subscribers-1", "key-file": "/etc/corus-keys/subscribers-1"}]}' \
+      "$WORK/udm.json" > "$WORK/udm2.json" && mv "$WORK/udm2.json" "$WORK/udm.json"
+  fi
   # The SCP has no PLMN to find the NRF from: provision it (TS 23.003 §28.3.2.3.1).
   # Its event exposure reports every 5 s, for the test.
   if [ "$nf" = scp ]; then
@@ -674,6 +693,7 @@ fi
 
 # The UDR's own command in its pod, on the subscribers in its store.
 udr_cli() { k -n vnf-udr exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" >/dev/null 2>&1; }
+udr_cli_in() { k -n vnf-udr exec -i deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" 2>/dev/null; }
 if has amf && has upf && has smf && has udr; then
   step "A UE attaches through a gNB, opens a PDU session and pings the data network"
   # Two UEs' credentials (UERANSIM's sample key and OPc), with the UDR's
@@ -687,10 +707,16 @@ if has amf && has upf && has smf && has udr; then
   # subscriptions with the S-CSCF's iFC set 1 (deploy/test/nrm/scscf.json).
   ! has aanf || dnns+=(--akma)
   ifc=(); ! has mmtel-as || ifc=(--ifc-set 1)
-  udr_cli subscriber add --supi imsi-001010000000001 \
+  # The first's K and OPc are encrypted, with a key the UDM has too.
+  udr_cli_in subscriber add --supi imsi-001010000000001 \
     --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+    --protection-key subscribers-1=- \
     --session-ambr "1 Gbps" --subscriber-category gold --msisdn 15551230001 "${dnns[@]}" \
-    || fail "provisioning the subscriber"
+    < "$WORK/udm-keys/subscribers-1" >/dev/null || fail "provisioning the subscriber"
+  udr_cli_in subscriber show --supi imsi-001010000000001 < /dev/null > "$WORK/subscriber.json" || fail "reading the subscriber"
+  jq -e '."authentication-subscription" | .protectionParameterId == "subscribers-1"
+    and (.encPermanentKey | ascii_downcase) != "465b5ce8b199b49faa5f0a2ee238a6bc"' "$WORK/subscriber.json" >/dev/null \
+    || fail "the subscriber's K is in the clear in the UDR's store"
   udr_cli subscriber add --supi imsi-001010000000002 \
     --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
     --session-ambr "1 Gbps" --msisdn 15551230002 "${dnns[@]}" || fail "provisioning the second subscriber"
@@ -780,6 +806,8 @@ POD
   wait_for "the UE registered and has a PDU session" ran_logged ue "TUN interface\[uesimtun0"
   ue_ip=$(k -n ran exec ueransim -c ue -- ip -4 -o addr show uesimtun0 | awk '{ print $4 }' | cut -d/ -f1)
   echo "the UE registered and has $ue_ip"
+  logged udm "SUCI de-concealed.*scheme=1" || fail "the UE's SUPI was not concealed with Profile A"
+  echo "its SUPI was concealed with Profile A, and its K and OPc are encrypted in the UDR's store"
   k -n ran exec ueransim -c ue -- ping -I uesimtun0 -c 3 -W 2 "$DN_GATEWAY" | tail -2
   k -n ran exec ueransim -c ue -- ping -I uesimtun0 -c 3 -W 2 "$DN_GATEWAY" >/dev/null || fail "the UE could not ping the data network"
   vm ping -c 3 -W 2 "$ue_ip" | tail -2

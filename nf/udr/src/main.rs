@@ -69,7 +69,8 @@ fn json_of(file: &std::path::Path) -> anyhow::Result<serde_json::Value> {
     Ok(serde_json::from_str(&text)?)
 }
 
-/// `<ID>=<file>`: a key that protects subscribers' keys, 32 octets in hex.
+/// `<ID>=<file>`: a key that protects subscribers' keys, 32 octets in hex;
+/// standard input if the file is `-`.
 #[derive(Debug, Clone)]
 struct KeyArg {
     id: String,
@@ -92,7 +93,12 @@ impl std::str::FromStr for KeyArg {
 
 impl KeyArg {
     fn read(&self) -> anyhow::Result<ProtectionKey> {
-        ProtectionKey::from_file(&self.id, &self.file).with_context(|| format!("protection key {}", self.id))
+        let key = if self.file.as_os_str() == "-" {
+            ProtectionKey::from_hex(&self.id, &std::io::read_to_string(std::io::stdin())?)
+        } else {
+            ProtectionKey::from_file(&self.id, &self.file)
+        };
+        key.with_context(|| format!("protection key {}", self.id))
     }
 }
 
@@ -197,7 +203,7 @@ struct AddArgs {
     #[arg(long)]
     opc: String,
     /// Protect K and OPc in the store with the key in a file, 32 octets in
-    /// hex. The UDM needs the key, under the same ID. Without it they are
+    /// hex; standard input if `-`. The UDM needs the key, under the same ID. Without it they are
     /// stored in the clear.
     #[arg(long, value_name = "ID=FILE")]
     protection_key: Option<KeyArg>,

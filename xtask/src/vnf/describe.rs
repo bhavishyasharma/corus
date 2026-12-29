@@ -62,6 +62,9 @@ pub struct Spec {
     /// Deployment settings the chart's values may change.
     #[serde(default)]
     pub setting: Vec<Setting>,
+    /// Secrets of the operator's that the worker reads as files.
+    #[serde(default)]
+    pub secret: Vec<Secret>,
     /// A client of other NFs' SBIs that serves none (the I-CSCF): it still
     /// has the SBI certificate, its identity as a client.
     #[serde(default)]
@@ -92,6 +95,18 @@ pub struct Setting {
     /// The chart value `settings.<name>`, e.g. `xdpSkbMode`.
     pub name: String,
     pub default: String,
+    pub description: String,
+}
+
+/// A Secret that the operator makes, if the NF is to have one, mounted in
+/// the worker.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Secret {
+    /// The chart value `secrets.<name>`, e.g. `keys`.
+    pub name: String,
+    /// The directory its keys are files in.
+    pub path: String,
     pub description: String,
 }
 
@@ -250,6 +265,9 @@ impl Spec {
                 v.name
             );
         }
+        for s in &spec.secret {
+            ensure!(is_name(&s.name) && s.path.starts_with('/'), "secret {:?}", s.name);
+        }
         Ok(spec)
     }
 
@@ -373,6 +391,12 @@ impl Spec {
                 ));
             }
         }
+        if !self.secret.is_empty() {
+            out.push_str("  secrets:\n");
+            for s in &self.secret {
+                out.push_str(&format!("    - {{ name: {}, path: {} }}\n", s.name, q(&s.path)));
+            }
+        }
         if self.deployment.trim().is_empty() {
             out.push_str("  deployment: \"\"\n");
         } else {
@@ -447,6 +471,15 @@ impl Spec {
             out.push_str("\n# Deployment settings.\nsettings:\n");
             for v in &self.setting {
                 out.push_str(&format!("  # {}\n  {}: {}\n", v.description, v.name, q(&v.default)));
+            }
+        }
+        if !self.secret.is_empty() {
+            out.push_str(
+                "\n# Secrets the operator makes in the release's namespace, mounted in the\n\
+                 # worker as files, which waits for them; none if the name is empty.\nsecrets:\n",
+            );
+            for s in &self.secret {
+                out.push_str(&format!("  # {}\n  {}:\n    secretName: \"\"\n", s.description, s.name));
             }
         }
         out.push_str(

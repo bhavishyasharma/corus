@@ -65,10 +65,14 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   low-order points are refused), and `[[suci]]` in the configuration
   (`suci` in the vendor data): `id`, `scheme` and `private-key-file`
   (32 octets in hex), read at start. Not done: NAI-format SUPIs (D20).
-- [ ] **D2b** The UDM's chart mounts a Secret of SUCI private keys, and
-  of the keys that protect subscribers' keys (D19)
-  (`cargo xtask package udm`), and the Kubernetes test conceals the
-  UEs' SUPIs with Profile A (UERANSIM's `protectionScheme`).
+- [x] **D2b** The UDM's keys in Kubernetes: its chart mounts a Secret of
+  the operator's (`secrets.keys.secretName`) with the SUCI private keys
+  and the keys that protect subscribers' keys (D19), which the vendor
+  data names by file (deploy/README.md). In the Kubernetes test both UEs
+  conceal their SUPIs with Profile A, and the first subscriber's K and
+  OPc are encrypted in the UDR's store. Packages declare such Secrets
+  with `[[secret]]` in `package.toml`. A key changed in the Secret is
+  read at the UDM's next start, or change of its managed objects.
 - [x] **D3** Authentication results per AUSF (TS 33.501 §6.1.4.1,
   TS 29.503 §5.4.2.3–4): when a success comes from another AUSF instance
   than the stored one, ask the old AUSF to drop K_AUSF and its counters
@@ -378,7 +382,7 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   does so for the subscribers in the store, and moves them from an old
   key to a new one. The UDR itself has no key. Keys in the clear still
   work, and without a protection key provisioning warns and stores them
-  so. The chart does not mount the key yet (D2b).
+  so. In Kubernetes the key is in the UDM's Secret (D2b).
 - [ ] **D20** SUCIs of NAI-format SUPIs (SUPI type 1) and
   `encTopcKey`; TUAK (TS 35.231) as an algorithm (501 today).
 

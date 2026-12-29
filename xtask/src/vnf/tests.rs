@@ -177,6 +177,26 @@ fn an_interface_has_its_own_certificate() {
     );
 }
 
+/// The UDM's keys are in a Secret the operator makes, which the chart
+/// mounts once its values name it; other NFs have none.
+#[test]
+fn the_udm_takes_its_keys_from_a_secret() {
+    for (nf, has) in [("udm", true), ("amf", false)] {
+        let dir = scratch(&format!("secret-{nf}"));
+        let (csar, _) = build_nf(nf, &dir.0, DEFAULT_REGISTRY, false);
+        let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
+        let chart = csar::read_chart(&files[&format!("Artifacts/Charts/corus-{nf}-0.1.0.tgz")]).unwrap();
+        let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
+        assert_eq!(
+            values.contains("  secrets:\n    - { name: keys, path: \"/etc/corus-keys\" }\n"),
+            has,
+            "{values}"
+        );
+        assert_eq!(values.contains("\nsecrets:\n"), has, "{values}");
+        assert_eq!(values.contains("\n  keys:\n    secretName: \"\"\n"), has, "{values}");
+    }
+}
+
 #[test]
 fn the_amf_package_is_valid() {
     let dir = scratch("external");

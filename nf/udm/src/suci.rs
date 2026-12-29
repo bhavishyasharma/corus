@@ -96,7 +96,9 @@ pub fn resolve(supi_or_suci: &str, keys: &HomeNetworkKeys) -> Result<String, Sbi
                     _ => "the scheme output is malformed",
                 })
             })?;
-            msin_from_bcd(&input).ok_or_else(|| invalid_output("the scheme input is not an MSIN in BCD"))?
+            let msin = msin_from_bcd(&input).ok_or_else(|| invalid_output("the scheme input is not an MSIN in BCD"))?;
+            tracing::info!(scheme, key_id, "SUCI de-concealed");
+            msin
         }
         _ => {
             return Err(SbiError::new(

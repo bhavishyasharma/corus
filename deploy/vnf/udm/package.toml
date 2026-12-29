@@ -8,6 +8,11 @@ class = "UdmFunction"
 cpu = [100, 2000]          # milli-CPU: requested, limit
 memory-mib = [64, 512]
 
+[[secret]]
+name = "keys"
+path = "/etc/corus-keys"
+description = "The home network private keys for SUCIs (TS 33.501 Annex C) and the keys that subscribers' K and OPc are encrypted with: a file each, 32 octets in hex, which the managed objects name (vendor data `suci` and `key-protection`)"
+
 [[interface]]
 name = "sbi"
 protocol = "tcp"

@@ -120,6 +120,13 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
+            {{- range .Values.nf.secrets }}
+            {{- if (index $.Values.secrets .name).secretName }}
+            - name: secret-{{ .name }}
+              mountPath: {{ .path }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
             {{- range .Values.nf.volumes }}
             - name: {{ .name }}
               mountPath: {{ .path }}
@@ -140,6 +147,17 @@ spec:
         - name: certificate-{{ $use }}-clients
           secret:
             secretName: {{ . | quote }}
+        {{- end }}
+        {{- end }}
+        {{- range .Values.nf.secrets }}
+        {{- $s := index $.Values.secrets .name }}
+        {{- if $s.secretName }}
+        # The operator's: keys that are not managed data.
+        - name: secret-{{ .name }}
+          secret:
+            secretName: {{ $s.secretName | quote }}
+            # Readable by the worker's group only.
+            defaultMode: 0440
         {{- end }}
         {{- end }}
         {{- range .Values.nf.volumes }}

@@ -97,6 +97,32 @@ corus_amf.mf                               the manifest: metadata, a digest of e
   `[{ name = "cn=hss-1", password = "…" }]`. Passwords are secrets, not
   managed data: the operator sets the same one in both releases. Until
   then the HSS reports that it needs one, and the UDR admits no one.
+- **The UDM's keys** are secrets too, in a Secret that the operator makes
+  in the UDM's namespace and names in the chart value
+  `secrets.keys.secretName`. The worker sees each as a file in
+  `/etc/corus-keys`, 32 octets in hex, and the EM names them in the UDM's
+  vendor data:
+
+  ```sh
+  kubectl -n vnf-udm create secret generic corus-udm-keys \
+    --from-file=suci-1=suci-1.key --from-file=subscribers-1=subscribers-1.key
+  ```
+  ```json
+  "suci": [{ "id": 1, "scheme": 1, "private-key-file": "/etc/corus-keys/suci-1" }],
+  "key-protection": [{ "id": "subscribers-1", "key-file": "/etc/corus-keys/subscribers-1" }]
+  ```
+
+  - `suci`: the home network private keys that de-conceal SUPIs (TS 33.501
+    Annex C), whose public keys are in the USIMs.
+  - `key-protection`: the keys that subscribers' K and OPc are encrypted
+    with in the UDR's store. Whoever provisions subscribers has the key
+    too; the UDR does not. Its command takes it from standard input:
+    `kubectl -n vnf-udr exec -i deploy/corus-udr -- /usr/local/bin/corus-nf
+    --config /etc/corus/bootstrap.toml subscriber add --protection-key
+    subscribers-1=- … < subscribers-1.key`.
+  - They are read when the UDM starts, and when its managed objects
+    change. Without the Secret, SUPIs are in the clear over the air and
+    subscribers' keys in the store.
 - **Certificates** (ADR 0006 §5, §7), the VNFD's Certificate nodes in
   delegation mode: the VNFM obtains them from the operator's CAs and
   installs them as Secrets of type `kubernetes.io/tls`, with the CA's
@@ -240,6 +266,9 @@ The test passes when all of these hold:
 - a UE attaches through the gNB (N3 on the N3 network), gets a PDU
   session, and pings the data network (the node, N6's gateway), which
   pings it back;
+- both UEs conceal their SUPIs (SUCI Profile A), and the UDM de-conceals
+  them with the key in its Secret; the first's K and OPc are encrypted in
+  the UDR's store, with another key there, the second's are not;
 - a second UE attaches too, and stays registered;
 - the first UE, a "gold" subscriber, gets the PCF's AM and SM policies (a
   QoS flow of its own at the UPF) and a UE policy, the 5G-EIR's check of

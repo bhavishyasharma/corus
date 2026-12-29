@@ -4,7 +4,9 @@
 supi: 'imsi-001010000000001'
 mcc: '001'
 mnc: '01'
-protectionScheme: 0
+# Its SUPI concealed with Profile A (TS 33.501 Annex C): the public key of
+# Annex C.4's test data, whose private key run.sh gives the UDM.
+protectionScheme: 1
 homeNetworkPublicKey: '5a8d38864820197c3394b92613b20b91633cbd897119273bf8e4a6f4eec0a650'
 homeNetworkPublicKeyId: 1
 routingIndicator: '0000'
