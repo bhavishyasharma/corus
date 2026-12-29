@@ -177,7 +177,7 @@ impl Ue {
         let _ = self.send_ngap(&release).await;
         tracing::info!(amf_ue_ngap_id = source_id, %supi, "UE handed over to another AMF");
         // Its sessions and registration are the target AMF's now.
-        self.transferred = true;
+        self.successor = Some(super::deregistration::Successor::OtherSet);
         self.sessions_moved = true;
         Err(Abort::Gone)
     }

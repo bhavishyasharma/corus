@@ -392,15 +392,14 @@ pub(crate) struct Ue {
     /// Restored from a context another AMF of the set saved: this AMF
     /// takes the UE over ([`Ue::take_over`]).
     taken_over: bool,
-    /// Another AMF of the set took the UE over: what the UE had is that
-    /// AMF's now, and this one leaves it be.
-    moved_in_set: bool,
     /// The UE's context went to a new AMF, which has not yet said whether
-    /// it took the UE (UEContextTransfer, TS 29.518 §5.2.2.2.1).
-    transfer_pending: bool,
-    /// A new AMF took the UE (RegistrationStatusUpdate `TRANSFERRED`):
-    /// this one drops its context without deregistering it.
-    transferred: bool,
+    /// it took the UE (UEContextTransfer, TS 29.518 §5.2.2.2.1): how long
+    /// the UDM's notification that the UE is registered there waits for it
+    /// (TS 23.502 §4.2.2.2.2 steps 5 and 14d).
+    transfer_pending: Option<tokio::time::Instant>,
+    /// Another AMF serves the UE now: this one drops its context without
+    /// deregistering it.
+    successor: Option<deregistration::Successor>,
     /// Saves the UE's context in the UDSF ([`context`]), once started.
     writer: Option<tokio::sync::watch::Sender<context::Keep>>,
     /// The context last handed to it.
@@ -479,9 +478,8 @@ impl Ue {
             restrictions_due: false,
             sessions_moved: false,
             taken_over: false,
-            moved_in_set: false,
-            transfer_pending: false,
-            transferred: false,
+            transfer_pending: None,
+            successor: None,
             writer: None,
             last_kept: None,
             reachable_until: None,
@@ -541,6 +539,17 @@ impl Ue {
         self.serve(Err(Abort::Gone)).await;
     }
 
+    /// A kept context whose UE another AMF or the MME serves now, by the
+    /// UDM's notification: drop it, with what of it did not move.
+    pub(crate) async fn drop_kept(mut self, deregistration: Deregistration) {
+        self.udm_registered = false;
+        self.leave_to_other(deregistration);
+        if let Some(supi) = self.supi.clone() {
+            self.amf.add_supi(&supi, self.events_tx.clone());
+        }
+        self.serve(Err(Abort::Gone)).await;
+    }
+
     /// Serve the registered UE in CM-CONNECTED (after `outcome`, of
     /// registration or of coming back from CM-IDLE) until it deregisters or
     /// is lost, then release what it had.
@@ -568,12 +577,16 @@ impl Ue {
         if let Some(supi) = self.supi.clone() {
             let supi = &supi;
             self.amf.remove_supi(supi, &self.events_tx);
-            // Deregistered, unless it registered afresh in another task, or
-            // another AMF of the set has it.
-            if self.transferred {
-                // Registered at the UDM by the new AMF.
-                self.forget();
-            } else if self.amf.ue_by_supi(supi).is_none() && !self.moved_in_set {
+            if self.amf.ue_by_supi(supi).is_some() {
+                // Registered afresh in another task.
+            } else if let Some(successor) = self.successor {
+                // Registered with another AMF, not deregistered: the AUSF
+                // and the UDM are not told.
+                if successor == deregistration::Successor::OtherSet {
+                    self.forget();
+                }
+                self.amf.events.moved(supi);
+            } else {
                 self.forget();
                 let reason = if self.implicitly_deregistered {
                     "MAX_DETECTION_TIME_EXPIRED"
@@ -591,7 +604,7 @@ impl Ue {
                 }
             }
         }
-        if self.moved_in_set {
+        if self.successor == Some(deregistration::Successor::SameSet { took_over: true }) {
             // The AMF that took the UE over has them.
             self.sdm_subscription = None;
             self.am_policy = None;
@@ -603,7 +616,8 @@ impl Ue {
         self.unsubscribe_from_changes().await;
         self.delete_am_policy().await;
         self.delete_ue_policy().await;
-        if !self.sessions_moved {
+        // With a new AMF, the UE's SMS context at the SMSF is that AMF's.
+        if !self.sessions_moved && self.successor.is_none() {
             self.deactivate_sms().await;
         }
         self.amf.remove_ue(self.amf_ue_ngap_id);

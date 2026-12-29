@@ -12,6 +12,13 @@
 //! When another AMF, or the MME, has taken over the UE, the UE's context is
 //! removed without NAS signalling; the PDU sessions that moved with the UE
 //! stay at their SMFs.
+//!
+//! **Another AMF** (TS 23.502 §4.2.2.2.2 step 14d). The UDM tells the old AMF
+//! also when the new one is of its set, and the notification may come to
+//! another AMF of the set than it was meant for, the new one included (TS
+//! 29.500 §6.12.4). So the AMF asks the UDM which AMF the UE is registered
+//! with ([`crate::Amf::ue_registered_elsewhere`]), and lets go of what is its
+//! own only ([`Successor`]).
 
 use std::time::Duration;
 
@@ -28,14 +35,31 @@ const REREGISTRATION_REQUIRED: u8 = 0x04;
 /// Switch off, UE to network.
 const SWITCH_OFF: u8 = 0x08;
 
+/// The AMF that serves the UE after this one, which so does not deregister
+/// it, but only drops its context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Successor {
+    /// Of another AMF Set. The Record in this set's UDSF realm, the SDM
+    /// subscription and the policy associations are this AMF's to end.
+    OtherSet,
+    /// Of this AMF's set, which has the UE's Record now. `took_over`: the
+    /// UE came with its context, whose SDM subscription and policy
+    /// associations that AMF replaces; else they are this AMF's to end.
+    SameSet { took_over: bool },
+}
+
 /// What the UE's task does for the UDM's deregistration notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deregistration {
     /// Deregister the UE, telling it whether to register again.
     Signalled { reregister: bool },
-    /// Another AMF, or the MME, serves the UE: remove its context without
-    /// signalling. `moved`: its PDU sessions went with it.
-    Local { moved: bool },
+    /// The MME serves the UE, its PDU sessions moved there: remove its
+    /// context without signalling.
+    ToEps,
+    /// Another AMF serves the UE: remove its context without signalling.
+    /// `initial`: the UE registered afresh there, so nothing moved.
+    /// `same_set`: that AMF is of this one's set.
+    ToAmf { initial: bool, same_set: bool },
     /// NSSAA left the UE no S-NSSAI: deregister it with #62 and its
     /// Rejected NSSAI (TS 24.501 §5.4.7.3).
     NoSlices,
@@ -50,10 +74,15 @@ impl Deregistration {
             "REREGISTRATION_REQUIRED" => Deregistration::Signalled { reregister: true },
             // The UE registered afresh at another AMF: nothing moved
             // (TS 23.502 §4.2.2.2.2 step 14).
-            "UE_INITIAL_REGISTRATION" => Deregistration::Local { moved: false },
-            "UE_REGISTRATION_AREA_CHANGE" | "5GS_TO_EPS_MOBILITY" | "5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION" => {
-                Deregistration::Local { moved: true }
-            }
+            "UE_INITIAL_REGISTRATION" => Deregistration::ToAmf {
+                initial: true,
+                same_set: false,
+            },
+            "UE_REGISTRATION_AREA_CHANGE" => Deregistration::ToAmf {
+                initial: false,
+                same_set: false,
+            },
+            "5GS_TO_EPS_MOBILITY" | "5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION" => Deregistration::ToEps,
             _ => return None,
         })
     }
@@ -69,8 +98,8 @@ impl Ue {
             "network-initiated deregistration"
         );
         match deregistration {
-            Deregistration::Local { moved } => {
-                self.sessions_moved = moved;
+            Deregistration::ToEps | Deregistration::ToAmf { .. } => {
+                self.leave_to_other(deregistration);
                 Err(Abort::Release(cause::deregister()))
             }
             Deregistration::Signalled { reregister } => {
@@ -89,8 +118,21 @@ impl Ue {
     /// Deregister the UE in CM-IDLE: implicitly, without paging.
     pub(super) fn idle_deregistration_by_network(&mut self, deregistration: Deregistration) {
         tracing::info!(supi = ?self.supi, ?deregistration, "deregistered by the network in CM-IDLE");
-        if let Deregistration::Local { moved } = deregistration {
-            self.sessions_moved = moved;
+        self.leave_to_other(deregistration);
+    }
+
+    /// Note what of the UE is another AMF's, or the MME's, now.
+    pub(super) fn leave_to_other(&mut self, deregistration: Deregistration) {
+        match deregistration {
+            Deregistration::ToEps => self.sessions_moved = true,
+            Deregistration::ToAmf { initial, same_set } => {
+                self.sessions_moved = !initial;
+                self.successor = Some(match same_set {
+                    true => Successor::SameSet { took_over: !initial },
+                    false => Successor::OtherSet,
+                });
+            }
+            Deregistration::Signalled { .. } | Deregistration::NoSlices => {}
         }
     }
 

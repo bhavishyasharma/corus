@@ -27,22 +27,6 @@ fn guti_of(accept: &GmmMessage) -> Guti {
     guti
 }
 
-/// The UDM's `DeregistrationData` for the test subscriber.
-async fn dereg_notify(core: &Core, reason: &str, access: &str) -> http::StatusCode {
-    let body = serde_json::json!({ "deregReason": reason, "accessType": access });
-    let (status, _, _) = corus_sbi::client::SbiClient::new()
-        .unwrap()
-        .send_raw(
-            http::Method::POST,
-            &format!("{}/namf-callback/v1/{SUPI}/dereg-notify", core.amf.sbi_api_root()),
-            Some(("application/json", serde_json::to_vec(&body).unwrap())),
-            &[],
-        )
-        .await
-        .unwrap();
-    status
-}
-
 /// The DEREGISTRATION REQUEST to the UE: its de-registration type.
 async fn deregistration_request(gnb: &mut Gnb, ue: &mut Ue) -> u8 {
     let downlink = gnb.downlink().await;
@@ -84,7 +68,7 @@ async fn a_withdrawn_subscription_deregisters_the_ue() {
     let guti = guti_of(&accept);
 
     assert_eq!(
-        dereg_notify(&core, "SUBSCRIPTION_WITHDRAWN", "3GPP_ACCESS").await,
+        dereg_notify(&core.amf, "SUBSCRIPTION_WITHDRAWN", "3GPP_ACCESS").await,
         http::StatusCode::NO_CONTENT
     );
     assert_eq!(deregistration_request(&mut gnb, &mut ue).await, 0x01);
@@ -105,7 +89,7 @@ async fn reregistration_required_is_sent_again_on_t3522() {
     let mut ue = Ue::new(0);
     let (amf_id, _) = register(&mut gnb, &mut ue).await;
 
-    dereg_notify(&core, "REREGISTRATION_REQUIRED", "3GPP_ACCESS").await;
+    dereg_notify(&core.amf, "REREGISTRATION_REQUIRED", "3GPP_ACCESS").await;
     assert_eq!(deregistration_request(&mut gnb, &mut ue).await, 0x05);
     // No answer: T3522 (1 s here) expires.
     assert_eq!(deregistration_request(&mut gnb, &mut ue).await, 0x05);
@@ -124,7 +108,7 @@ async fn a_deregistration_from_the_ue_meanwhile_ends_it() {
     let (amf_id, accept) = register(&mut gnb, &mut ue).await;
     let guti = guti_of(&accept);
 
-    dereg_notify(&core, "SUBSCRIPTION_WITHDRAWN", "3GPP_ACCESS").await;
+    dereg_notify(&core.amf, "SUBSCRIPTION_WITHDRAWN", "3GPP_ACCESS").await;
     deregistration_request(&mut gnb, &mut ue).await;
     let request = GmmBody::DeregistrationRequestUeOriginating {
         deregistration_type: 0x01,
@@ -152,7 +136,7 @@ async fn a_ue_in_cm_idle_is_deregistered_implicitly() {
     gnb.ue_context_release_complete(amf_id, RAN_ID).await;
     until("the UE in CM-IDLE", || core.amf.ue_count() == 0).await;
 
-    dereg_notify(&core, "REREGISTRATION_REQUIRED", "3GPP_ACCESS").await;
+    dereg_notify(&core.amf, "REREGISTRATION_REQUIRED", "3GPP_ACCESS").await;
     assert!(
         tokio::time::timeout(Duration::from_millis(300), gnb.from_amf.recv())
             .await
@@ -173,11 +157,37 @@ async fn a_ue_another_amf_serves_is_released_locally() {
     let (amf_id, accept) = register(&mut gnb, &mut ue).await;
     let guti = guti_of(&accept);
 
-    dereg_notify(&core, "UE_REGISTRATION_AREA_CHANGE", "3GPP_ACCESS").await;
+    registered_with_another_amf(&core, &uuid::Uuid::new_v4().to_string(), "010080").await;
+    dereg_notify(&core.amf, "UE_REGISTRATION_AREA_CHANGE", "3GPP_ACCESS").await;
     gnb.expect_release().await;
     gnb.ue_context_release_complete(amf_id, RAN_ID).await;
     until("the UE context removed", || core.amf.ue_count() == 0).await;
     unknown(&mut gnb, &mut ue, &guti, RAN_ID + 1).await;
+}
+
+/// A notification that another AMF serves the UE, while the UDM has this
+/// one registered (it was meant for another AMF of the set, or the UE came
+/// back since): the UE is kept.
+#[tokio::test]
+async fn a_ue_registered_with_this_amf_is_kept() {
+    let core = Core::start("000000000000", 6).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    register(&mut gnb, &mut ue).await;
+    for reason in ["UE_REGISTRATION_AREA_CHANGE", "UE_INITIAL_REGISTRATION"] {
+        assert_eq!(
+            dereg_notify(&core.amf, reason, "3GPP_ACCESS").await,
+            http::StatusCode::NO_CONTENT
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), gnb.from_amf.recv())
+            .await
+            .is_err(),
+        "nothing sent"
+    );
+    assert_eq!(core.amf.registered_count(), 1);
 }
 
 /// Notifications that are not for this AMF's 3GPP registration change
@@ -188,7 +198,7 @@ async fn other_notifications_change_nothing() {
     let mut gnb = core.connect().await;
     assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
     assert_eq!(
-        dereg_notify(&core, "SUBSCRIPTION_WITHDRAWN", "3GPP_ACCESS").await,
+        dereg_notify(&core.amf, "SUBSCRIPTION_WITHDRAWN", "3GPP_ACCESS").await,
         http::StatusCode::NO_CONTENT,
         "no such UE"
     );
@@ -199,7 +209,10 @@ async fn other_notifications_change_nothing() {
         ("SUBSCRIPTION_WITHDRAWN", "NON_3GPP_ACCESS"),
         ("SMF_CONTEXT_TRANSFERRED", "3GPP_ACCESS"),
     ] {
-        assert_eq!(dereg_notify(&core, reason, access).await, http::StatusCode::NO_CONTENT);
+        assert_eq!(
+            dereg_notify(&core.amf, reason, access).await,
+            http::StatusCode::NO_CONTENT
+        );
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(300), gnb.from_amf.recv())

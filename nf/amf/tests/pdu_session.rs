@@ -1736,6 +1736,149 @@ async fn a_forged_registration_gets_no_context() {
     assert_eq!(core.amf.registered_count(), 1, "the old AMF keeps the UE");
 }
 
+// ---- The UDM's notification after an AMF change (F3d) ------------------
+
+/// The AMFs with an SDM subscription for the test subscriber.
+async fn sdm_subscribers(core: &Core) -> Vec<String> {
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let udr = corus_sbi::nrf::NrfClient::new(client.clone(), &core.nrf.api_root)
+        .discover_api_root("UDR", "UDM", "nudr-dr")
+        .await
+        .unwrap()
+        .unwrap();
+    let url = format!("{udr}/nudr-dr/v2/subscription-data/subs-to-notify?ue-id={SUPI}");
+    let found = client.get::<serde_json::Value>(&url).await;
+    let list = found.ok().and_then(|r| r.body).unwrap_or_default();
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            let callback = s["sdmSubscription"]["callbackReference"].as_str();
+            callback.is_some_and(|c| c.contains("/namf-callback/"))
+        })
+        .filter_map(|s| Some(s["sdmSubscription"]["nfInstanceId"].as_str()?.to_string()))
+        .collect()
+}
+
+/// The AMF Pointer in the UE's only Record.
+fn record_pointer(records: &[(String, corus_udsf::store::Record)]) -> Option<u64> {
+    let [(_, record)] = records else { return None };
+    let amf = &record.blocks.iter().find(|b| b.id == "amf")?.body;
+    serde_json::from_slice::<serde_json::Value>(amf).ok()?["pointer"].as_u64()
+}
+
+/// Another AMF of the set took the UE over while the old one still has it.
+/// Told by the UDM, the old one drops it and leaves its Record, SDM
+/// subscription and session to the new one. Told the same (the notification
+/// goes to any AMF of the set), the new one keeps it, and so does the old
+/// one, which no longer has it.
+#[tokio::test]
+async fn the_old_amf_of_the_set_leaves_the_ue_to_the_new_one() {
+    let mut core = Core::start_with_udsf().await;
+    let upf = core.upf.take().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, &upf).await;
+    until_kept(&core, "the UE context in CM-IDLE", |records| records.len() == 1).await;
+    let b = core.another_amf(|c| c.guami.pointer = OTHER_POINTER).await;
+    let mut gnb_b = b.connect_gnb("gnb-b", 0x10).await;
+    assert!(is_ng_setup_response(&gnb_b.ng_setup("001", "01").await));
+    let nas = service_request(&mut ue, s_tmsi(&guti), 1);
+    gnb_b.initial_ue_message(RAN_ID + 1, nas).await;
+    let ics = gnb_b.downlink().await;
+    assert_eq!(ue.read(&ics.nas).body, GmmBody::ServiceAccept);
+    let new = u64::from(OTHER_POINTER);
+    until_kept(&core, "the new AMF's Record", |r| record_pointer(r) == Some(new)).await;
+    assert_eq!(core.amf.registered_count(), 1, "the old AMF still has the UE");
+
+    dereg_notify(&core.amf, "UE_REGISTRATION_AREA_CHANGE", "3GPP_ACCESS").await;
+    until("the old AMF dropped the UE", || core.amf.registered_count() == 0).await;
+    for amf in [&core.amf, &b.amf] {
+        dereg_notify(amf, "UE_REGISTRATION_AREA_CHANGE", "3GPP_ACCESS").await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(core.amf.registered_count(), 0, "not restored");
+    assert_eq!(b.amf.registered_count(), 1, "the new AMF keeps the UE");
+    assert_eq!(record_pointer(&kept(&core).await), Some(new));
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 1);
+    assert_eq!(sdm_subscribers(&core).await, [b.amf.nf_instance_id.to_string()]);
+}
+
+/// An AMF that restarted is told that an AMF of another set serves a UE it
+/// has only the Record of: the Record and its SDM subscription go. The
+/// session goes too if the UE registered afresh there; if it moved, it
+/// stays.
+#[tokio::test]
+async fn a_kept_ue_that_left_the_set_is_dropped() {
+    for (reason, sessions) in [("UE_REGISTRATION_AREA_CHANGE", 1), ("UE_INITIAL_REGISTRATION", 0)] {
+        let mut core = Core::start_with_udsf().await;
+        let upf = core.upf.take().unwrap();
+        let mut gnb = core.connect().await;
+        assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+        let mut ue = Ue::new(0);
+        idle_with_session(&mut gnb, &mut ue, &upf).await;
+        until_kept(&core, "the UE context in CM-IDLE", |records| records.len() == 1).await;
+        core.restart_amf().await;
+        assert_eq!(sdm_subscribers(&core).await.len(), 1);
+
+        registered_with_another_amf(&core, &uuid::Uuid::new_v4().to_string(), "010080").await;
+        dereg_notify(&core.amf, reason, "3GPP_ACCESS").await;
+        until_kept(&core, "the Record deleted", |records| records.is_empty()).await;
+        until("the UE dropped", || core.amf.registered_count() == 0).await;
+        for _ in 0..100 {
+            if sdm_subscribers(&core).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(sdm_subscribers(&core).await.is_empty(), "{reason}");
+        assert_eq!(core.smf.as_ref().unwrap().session_count(), sessions, "{reason}");
+    }
+}
+
+/// The UDM's notification overtakes the new AMF's word that it took the UE
+/// (RegistrationStatusUpdate): the old AMF waits for it, and so does not
+/// release the session that went with the UE.
+#[tokio::test]
+async fn the_notification_waits_for_the_transfer_status() {
+    let mut core = Core::start_with_smf().await;
+    let upf = core.upf.take().unwrap();
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let guti = idle_with_session(&mut gnb, &mut ue, &upf).await;
+
+    let request = registration_update(&mut ue, &guti, MOBILITY, false, &SESSION_1, None);
+    let context = format!("{}/namf-comm/v1/ue-contexts/{SUPI}", core.amf.sbi_api_root());
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let data = serde_json::json!({
+        "accessType": "3GPP_ACCESS",
+        "reason": "MOBI_REG",
+        "regRequest": { "n1MessageClass": "5GMM", "n1MessageContent": { "contentId": "r" } },
+    });
+    let part = corus_sbi::multipart::Part::new("r", corus_sbi::multipart::NAS, request);
+    client
+        .send_multipart::<_, serde_json::Value>(http::Method::POST, &format!("{context}/transfer"), &data, &[part])
+        .await
+        .expect("the UE's context");
+
+    registered_with_another_amf(&core, &uuid::Uuid::new_v4().to_string(), "010080").await;
+    dereg_notify(&core.amf, "UE_INITIAL_REGISTRATION", "3GPP_ACCESS").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(core.amf.registered_count(), 1, "the UE is not dropped yet");
+
+    let status = serde_json::json!({ "transferStatus": "TRANSFERRED" });
+    let done = client
+        .post::<_, serde_json::Value>(&format!("{context}/transfer-update"), &status)
+        .await
+        .unwrap();
+    assert_eq!(done.body.unwrap()["regStatusTransferComplete"], true);
+    until("the old AMF dropped the UE", || core.amf.registered_count() == 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(core.smf.as_ref().unwrap().session_count(), 1, "the session is kept");
+}
+
 fn s_tmsi(guti: &corus_nas::types::Guti) -> STmsi {
     STmsi {
         amf_set_id: guti.amf_set_id,

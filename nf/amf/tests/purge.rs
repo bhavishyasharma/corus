@@ -106,17 +106,8 @@ async fn no_purge_after_the_udm_deregisters_the_ue() {
     assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
     let mut ue = Ue::new(0);
     let (amf_id, _) = register(&mut gnb, &mut ue).await;
-    let body = serde_json::json!({ "deregReason": "UE_INITIAL_REGISTRATION", "accessType": "3GPP_ACCESS" });
-    let (status, _, _) = corus_sbi::client::SbiClient::new()
-        .unwrap()
-        .send_raw(
-            http::Method::POST,
-            &format!("{}/namf-callback/v1/{SUPI}/dereg-notify", core.amf.sbi_api_root()),
-            Some(("application/json", serde_json::to_vec(&body).unwrap())),
-            &[],
-        )
-        .await
-        .unwrap();
+    registered_with_another_amf(&core, &uuid::Uuid::new_v4().to_string(), "010080").await;
+    let status = dereg_notify(&core.amf, "UE_INITIAL_REGISTRATION", "3GPP_ACCESS").await;
     assert_eq!(status, http::StatusCode::NO_CONTENT);
     gnb.expect_release().await;
     gnb.ue_context_release_complete(amf_id, RAN_ID).await;
@@ -129,4 +120,19 @@ async fn no_purge_after_the_udm_deregisters_the_ue() {
     assert_eq!(core.amf.ue_count(), 0);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(registration(&core).await.unwrap().get("purgeFlag").is_none());
+    // Nor is the AUSF told: its K_AUSF is that of the UE's registration
+    // with the new AMF.
+    let client = corus_sbi::client::SbiClient::new().unwrap();
+    let ausf = corus_sbi::nrf::NrfClient::new(client.clone(), &core.nrf.api_root)
+        .discover_api_root("AUSF", "AMF", "nausf-auth")
+        .await
+        .unwrap()
+        .unwrap();
+    client
+        .post::<_, Value>(
+            &format!("{ausf}/nausf-auth/v1/ue-authentications/deregister"),
+            &serde_json::json!({ "supi": SUPI }),
+        )
+        .await
+        .expect("the AUSF still has the UE's K_AUSF");
 }

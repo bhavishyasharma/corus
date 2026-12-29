@@ -12,8 +12,9 @@
 //!   or service request.
 //!
 //! The context saved next names this AMF. The other AMF, if it still has a
-//! task for the UE, finds that when its mobile reachable timer expires and
-//! leaves the UE be.
+//! task for the UE, drops it when the UDM notifies it of the registration
+//! ([`super::deregistration`]), or else finds the new Record when its
+//! mobile reachable timer expires, and leaves the UE be.
 
 use serde_json::{Value, json};
 

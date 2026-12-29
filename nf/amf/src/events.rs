@@ -390,6 +390,11 @@ impl Events {
         self.change(amf_id, supi, None, Some(reason));
     }
 
+    /// Another AMF serves the UE now, still registered: nothing is reported.
+    pub fn moved(&self, supi: &str) {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).remove(supi);
+    }
+
     fn change(&self, amf_id: &str, supi: &str, new: Option<UeStatus>, loss: Option<&'static str>) {
         let old = {
             let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());

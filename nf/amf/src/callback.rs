@@ -186,9 +186,6 @@ async fn sdm_change(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// A `DeregistrationData` from the UDM: the UE's task deregisters it
-/// ([`crate::ue::Deregistration`]). A UE the AMF no longer has is
-/// deregistered already.
 /// `N2InformationNotification` from the target AMF of a handover to
 /// another AMF's gNB (TS 29.518 §5.2.2.3.6, at `n2NotifyUri`):
 /// `HANDOVER_COMPLETED`, the UE arrived there.
@@ -206,6 +203,9 @@ async fn n2_notify(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// A `DeregistrationData` from the UDM: the UE's task deregisters it
+/// ([`crate::ue::Deregistration`]). A UE the AMF no longer has is
+/// deregistered already.
 async fn dereg_notify(
     State(amf): State<Arc<Amf>>,
     Path(supi): Path<String>,
@@ -224,8 +224,23 @@ async fn dereg_notify(
     let Some(deregistration) = Deregistration::for_reason(reason).filter(|_| access == "3GPP_ACCESS") else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    if let Some(ue) = amf.ue_for_sbi(&supi).await {
-        let _ = ue.send(UeEvent::Deregister(deregistration)).await;
+    match deregistration {
+        // Answered before the UDM is asked in turn.
+        Deregistration::ToAmf { initial, .. } => {
+            tokio::spawn(async move {
+                if let Some(deregistration) = amf.ue_registered_elsewhere(&supi, initial).await {
+                    amf.ue_left(&supi, deregistration).await;
+                }
+            });
+        }
+        Deregistration::ToEps => {
+            tokio::spawn(async move { amf.ue_left(&supi, deregistration).await });
+        }
+        _ => {
+            if let Some(ue) = amf.ue_for_sbi(&supi).await {
+                let _ = ue.send(UeEvent::Deregister(deregistration)).await;
+            }
+        }
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }

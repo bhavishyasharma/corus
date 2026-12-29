@@ -853,6 +853,47 @@ impl Amf {
         Ok(())
     }
 
+    /// The UDM notified that another AMF registered for the UE: what to do
+    /// about it, by the registration the UDM has now (Nudm_UECM_Get, TS
+    /// 29.503 §5.3.2.5.2). `None` if that is this AMF's: the notification
+    /// was for another AMF of the set, or the UE has come back since. Also
+    /// if the UDM does not say: the UE is then left to its mobile reachable
+    /// timer, rather than dropped by the AMF that serves it.
+    pub(crate) async fn ue_registered_elsewhere(&self, supi: &str, initial: bool) -> Option<ue::Deregistration> {
+        let registration = async {
+            let root = self.udm_api_root().await?;
+            let url = format!("{root}/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access");
+            match self.client.get::<Value>(&url).await {
+                Ok(r) => Ok(r.body.unwrap_or_default()),
+                // Gone from the new AMF too.
+                Err(ClientError::Problem(p)) if p.status == http::StatusCode::NOT_FOUND => Ok(Value::Null),
+                Err(e) => Err(describe(e)),
+            }
+        };
+        let registration = match registration.await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(%supi, error = %e, "the UDM does not say which AMF serves the UE; the UE is kept");
+                return None;
+            }
+        };
+        let own = self.nf_instance_id.to_string();
+        if registration["amfInstanceId"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&own))
+        {
+            tracing::info!(%supi, "the UE is registered with this AMF; it is kept");
+            return None;
+        }
+        // The AMF Region and Set of an AMF ID, without the AMF Pointer.
+        let set = |guami: &Value| {
+            let id = u32::from_str_radix(guami["amfId"].as_str()?, 16).ok()?;
+            Some((guami["plmnId"].clone(), id >> 6))
+        };
+        let same_set = set(&registration["guami"]).is_some_and(|s| Some(s) == set(&self.guami_json()));
+        Some(ue::Deregistration::ToAmf { initial, same_set })
+    }
+
     /// Tell the AUSF the UE is deregistered (Nausf_UEAuthentication_Deregister,
     /// TS 29.509), so that it drops the UE's K_AUSF. An AUSF that kept
     /// nothing for the UE (404) is not a failure.

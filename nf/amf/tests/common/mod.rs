@@ -2503,3 +2503,30 @@ pub async fn next_gsm(gnb: &mut Gnb, ue: &mut Ue) -> (&'static str, corus_nas::g
         return (kind, corus_nas::gsm::GsmMessage::decode(&payload_container).unwrap());
     }
 }
+
+/// The UDM has another AMF registered for the test subscriber, with this
+/// NF Instance ID and AMF ID (Region, Set and Pointer).
+pub async fn registered_with_another_amf(core: &Core, instance: &str, amf_id: &str) {
+    let key = corus_udr::store::Key::new(SUPI, "context-amf-3gpp-access");
+    let mut registration = core.store.get(&key).await.unwrap().expect("registered");
+    registration["amfInstanceId"] = serde_json::json!(instance);
+    registration["guami"]["amfId"] = serde_json::json!(amf_id);
+    core.store.put(&key, registration).await.unwrap();
+}
+
+/// The UDM's deregistration notification for the test subscriber to `amf`:
+/// a `DeregistrationData`.
+pub async fn dereg_notify(amf: &Amf, reason: &str, access: &str) -> http::StatusCode {
+    let body = serde_json::json!({ "deregReason": reason, "accessType": access });
+    corus_sbi::client::SbiClient::new()
+        .unwrap()
+        .send_raw(
+            http::Method::POST,
+            &format!("{}/namf-callback/v1/{SUPI}/dereg-notify", amf.sbi_api_root()),
+            Some(("application/json", serde_json::to_vec(&body).unwrap())),
+            &[],
+        )
+        .await
+        .unwrap()
+        .0
+}

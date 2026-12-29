@@ -387,8 +387,9 @@ log, so the gNB waits for an answer that never comes.
     has a task for the UE leaves it be at its mobile reachable expiry if
     the Record is another AMF's. A 5G-S-TMSI of another set is no longer
     matched by its 5G-TMSI alone (#9). Gaps: the corus UDM sends no
-    deregistration notification to the old AMF on re-registration (TS
-    29.503 §5.3.2.2.2; UDM D4 with F3d), hence the check at expiry; event exposure
+    deregistration notification to the old AMF on re-registration yet (TS
+    29.503 §5.3.2.2.2; UDM D4, which F3d is ready for), hence the check at
+    expiry; event exposure
     subscriptions and N1 message subscriptions live in the old AMF's
     memory and are not moved.
   - [x] **F3b** UEContextTransfer and RegistrationStatusUpdate (ADR 0022
@@ -431,16 +432,30 @@ log, so the gNB waits for an answer that never comes.
     does not re-derive K_AMF (horizontal derivation); sessions the target
     did not admit are cancelled and deactivated rather than sent
     HANDOVER_RES_ALLOC_FAIL.
-  - [ ] **F3d** The UDM's deregistration notification after an AMF
-    change (TS 29.503 §5.3.2.3.2, for UDM D4 in
-    [UDM-COMPLIANCE.md](UDM-COMPLIANCE.md)): `UE_REGISTRATION_AREA_CHANGE`
-    or `UE_INITIAL_REGISTRATION` for a UE that another AMF now serves,
-    including one of the same set, releases only what is this AMF's. A UE
-    without a task here is not restored from the UDSF for it when its
-    Record names another AMF (`pointer`), and a task whose UE was taken
-    over in the set or transferred leaves the Record, SDM subscription and
-    policy associations to the new AMF. The expiry check of F3a stays as a
-    fallback.
+  - [x] **F3d** The UDM's deregistration notification after an AMF
+    change (TS 29.503 §5.3.2.3.2, TS 23.502 §4.2.2.2.2 step 14d; for UDM D4
+    in [UDM-COMPLIANCE.md](UDM-COMPLIANCE.md)). On
+    `UE_REGISTRATION_AREA_CHANGE` or `UE_INITIAL_REGISTRATION` the AMF asks
+    the UDM which AMF is registered (Nudm_UECM_Get). If it is this one, the
+    UE is kept: the notification may reach another AMF of the set than it
+    was meant for, the new one included (TS 29.500 §6.12.4), or the UE came
+    back. Otherwise the AMF drops only what is its own:
+    - new AMF in another set: the Record, SDM subscription, policy
+      associations and N2 connection go; the PDU sessions too for an initial
+      registration, else they stay;
+    - new AMF in the same set: the Record is left to it, and after an area
+      change also the SDM subscription and policy associations.
+
+    The AUSF and the SMSF are not told, the UE is not purged at the UDM, and
+    event exposure reports no loss. A UE without a task here is not restored
+    for the notification: if it left the set, its Record is dropped directly
+    (also for `5GS_TO_EPS_MOBILITY`), else nothing is done. While a new AMF
+    that was given the context has yet to send RegistrationStatusUpdate, the
+    notification waits for it, 30 s at most. The expiry check of F3a stays
+    as a fallback. Gaps: if the UDM cannot be asked, the UE is kept until
+    its mobile reachable timer expires; a UE that registers afresh with its
+    SUCI at another AMF of the set, after its old AMF is gone, leaves its
+    old sessions, SDM subscription and policy associations behind.
 - [x] **F4** AMF overload and AMF status (TS 38.413 §8.7.6, §8.7.5, TS
   23.501 §5.19): OVERLOAD START/STOP to the gNBs and AMF STATUS INDICATION
   (unavailable GUAMIs) when the AMF stops; NAS back-off (T3346).

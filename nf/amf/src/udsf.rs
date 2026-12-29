@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::Amf;
 use crate::ue::context::{Kept, STORAGE, stmsi_tag};
-use crate::ue::{Ue, UeEvent};
+use crate::ue::{Deregistration, Ue, UeEvent};
 
 /// How long a failed UDSF discovery is remembered before trying again.
 const RETRY_DISCOVERY: Duration = Duration::from_secs(10);
@@ -383,6 +383,42 @@ impl Amf {
         tracing::info!(supi = ?kept.supi(), "UE context restored from the UDSF");
         tokio::spawn(restored.ue.run_restored(restored.connected, restored.reachable_until));
         Some(tx)
+    }
+
+    /// Another AMF, or the MME, serves the UE now, by the UDM's
+    /// notification: its task drops it. Without one, its kept context is
+    /// dropped without restoring the UE, which would deactivate sessions
+    /// that moved; unless the UE is still in this AMF Set, whose AMF that
+    /// serves it has the Record.
+    pub(crate) async fn ue_left(self: &Arc<Self>, supi: &str, deregistration: Deregistration) {
+        if let Some(ue) = self.ue_by_supi(supi) {
+            let _ = ue.send(UeEvent::Deregister(deregistration)).await;
+            return;
+        }
+        if !self.keeps_ue_contexts() || matches!(deregistration, Deregistration::ToAmf { same_set: true, .. }) {
+            return;
+        }
+        let _restoring = self.restoring.lock().await;
+        if let Some(ue) = self.ue_by_supi(supi) {
+            let _ = ue.send(UeEvent::Deregister(deregistration)).await;
+            return;
+        }
+        let kept = match self.get_ue_context(supi).await {
+            Ok(Some(kept)) => kept,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(%supi, error = %e, "reading the UE context from the UDSF failed");
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel(1);
+        match Ue::restore(self.clone(), &kept, (tx, rx)) {
+            Ok(restored) => {
+                tracing::info!(%supi, ?deregistration, "kept UE context dropped");
+                tokio::spawn(restored.ue.drop_kept(deregistration));
+            }
+            Err(e) => tracing::warn!(%supi, error = %e, "a kept UE context could not be read"),
+        }
     }
 
     /// A kept UE context expired at the UDSF: nobody restored the UE within

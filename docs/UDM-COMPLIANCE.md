@@ -99,13 +99,13 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   registered (not purged), POST `DeregistrationData` to its
   `deregCallbackUri`: `UE_INITIAL_REGISTRATION` with
   `initialRegistrationInd`, else `UE_REGISTRATION_AREA_CHANGE`. None when
-  the `amfInstanceId` is the same (§5.3.2.3.2), and also within an AMF
-  Set (the spec says so explicitly). Needs **AMF F3d** first: today an
-  old AMF of the same set would restore the UE from the shared UDSF
-  Record and release it, deleting the new AMF's Record, SDM subscription
-  and policy associations. Delivery to another instance of the set when
-  the old one is gone is ADR 0024 S2/S3 (binding indications), done in
-  that work.
+  the `amfInstanceId` is the same. It is sent also when both AMFs are of
+  one AMF Set (§5.3.2.3.2 says so explicitly). **AMF F3d**, which this
+  waited for, is done: the old AMF asks for the registration
+  (Nudm_UECM_Get) when it is notified, so notify only once the new one is
+  stored. Delivery to another instance of the set when the old one is gone
+  is ADR 0024 S2/S3 (binding indications), done in that work; that instance
+  may be the new AMF itself, which then keeps the UE.
 - [x] **D5** Subscription withdrawal (TS 23.502 §4.2.2.3.3 step 1,
   TS 29.503 §5.3.2.3.2): when the UE's subscription is removed from the
   store (its `am-data` or the whole subscriber, by the provisioning

@@ -24,7 +24,8 @@ use corus_sbi::multipart::Multipart;
 use http::Method;
 use serde_json::{Value, json};
 
-use super::{Abort, Reconnect, Step, Ue, UeEvent, gmm_cause};
+use super::deregistration::Successor;
+use super::{Abort, Deregistration, Reconnect, Step, Ue, UeEvent, gmm_cause};
 use crate::ngap::{self, InitialContextSetup, cause};
 
 /// The mobile reachable timer beyond T3512 (TS 24.501 §5.3.7: by default
@@ -33,6 +34,11 @@ pub(super) const MOBILE_REACHABLE_MARGIN: Duration = Duration::from_secs(240);
 
 /// Paging (TS 24.501 §5.6.2): attempts, each T3513 apart.
 pub(super) const PAGING_ATTEMPTS: u8 = 3;
+
+/// How long a new AMF that was given the UE's context has to say whether it
+/// took the UE, once the UDM has said that the UE is registered there: a
+/// registration's T3550 with its retransmissions (TS 24.501 §10.2).
+const TRANSFER_WAIT: Duration = Duration::from_secs(30);
 
 /// How long the gNB has to answer INITIAL CONTEXT SETUP REQUEST.
 const CONTEXT_SETUP_WAIT: Duration = Duration::from_secs(10);
@@ -224,7 +230,15 @@ impl Ue {
         // The Paging Priority of what the UE is paged for, if any.
         let mut priority: Option<u8> = None;
         loop {
-            if let Some(deregistration) = self.deregistration.take() {
+            // For a UE whose context a new AMF was given, that AMF's word
+            // on it comes first: it says that the sessions moved.
+            let awaited = self
+                .transfer_pending
+                .filter(|until| *until > tokio::time::Instant::now())
+                .filter(|_| matches!(self.deregistration, Some(Deregistration::ToAmf { .. })));
+            if awaited.is_none()
+                && let Some(deregistration) = self.deregistration.take()
+            {
                 self.idle_deregistration_by_network(deregistration);
                 return Err(Abort::Gone);
             }
@@ -234,9 +248,12 @@ impl Ue {
                 continue;
             }
             let wake = paging.map_or(deadline, |(next, _)| next.min(deadline));
+            let wake = awaited.map_or(wake, |until| until.min(wake));
             let event = match self.stashed.take() {
                 Some(r) => UeEvent::Reconnect(r),
                 None => match tokio::time::timeout_at(wake, self.recv()).await {
+                    // Acted on at the top of the loop.
+                    Err(_) if awaited.is_some_and(|until| until <= tokio::time::Instant::now()) => continue,
                     Err(_) if tokio::time::Instant::now() < deadline => {
                         paging = match paging {
                             Some((_, left)) if left > 0 => {
@@ -255,7 +272,7 @@ impl Ue {
                     }
                     Err(_) if self.moved_elsewhere_in_set().await => {
                         tracing::info!(supi = ?self.supi, "another AMF of the set took the UE over");
-                        self.moved_in_set = true;
+                        self.successor = Some(Successor::SameSet { took_over: true });
                         self.sessions_moved = true;
                         return Err(Abort::Gone);
                     }
@@ -334,15 +351,15 @@ impl Ue {
                 }
                 UeEvent::ContextTransfer { request, reply } => {
                     let context = self.context_for_transfer(&request);
-                    self.transfer_pending = context.is_some();
+                    self.transfer_pending = context.is_some().then(|| tokio::time::Instant::now() + TRANSFER_WAIT);
                     let _ = reply.send(context);
                 }
                 UeEvent::TransferStatus { transferred, reply } => {
-                    let pending = std::mem::take(&mut self.transfer_pending);
+                    let pending = self.transfer_pending.take().is_some();
                     let _ = reply.send(pending);
                     if pending && transferred {
                         tracing::info!(supi = ?self.supi, "UE context transferred to a new AMF");
-                        self.transferred = true;
+                        self.successor = Some(Successor::OtherSet);
                         self.sessions_moved = true;
                         return Err(Abort::Gone);
                     }
