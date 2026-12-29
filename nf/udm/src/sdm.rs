@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use crate::Udm;
 use crate::features::{self, withhold};
+use crate::pp::Provided;
 use crate::shared;
 use crate::ue_update::{self, Purpose};
 
@@ -568,8 +569,8 @@ pub(crate) async fn provisioned(
 }
 
 /// The UDR's provisioned data `raw` as a consumer with the features `used`
-/// gets it: with references to shared data, or combined with it; without
-/// what is not for it. And the shared data combined with it.
+/// gets it: with references to shared data, or combined with it; with the
+/// parameters AFs provisioned for the UE; without what is not for it. And the shared data combined with it.
 pub(crate) async fn served(
     udm: &Udm,
     supi: &str,
@@ -584,6 +585,9 @@ pub(crate) async fn served(
         let resolved = shared::resolve(udm, resource, raw).await?;
         (resolved.doc, resolved.ids)
     };
+    if crate::pp::part_of(resource) {
+        Provided::read(udm, supi).await?.put_in(resource, &mut doc);
+    }
     withhold(resource, &mut doc, used);
     // Only NFs of the home network trace a subscriber (TS 29.503 table
     // 6.1.6.2.4-1).

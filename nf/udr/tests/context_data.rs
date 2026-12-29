@@ -157,6 +157,35 @@ async fn identity_and_context_data() {
         store.put(&key, profile.clone()).await.unwrap();
         assert_eq!(c.get::<Value>(&at).await.unwrap().body.unwrap(), profile);
 
+        // What AFs provisioned: made by the first patch, and by AF.
+        let at = format!("{base}/{supi}/pp-data");
+        assert!(not_found(c.get::<Value>(&at).await), "{name}");
+        let mps = json!({ "ppMpsMsgIndication": false });
+        let ops = json!([{ "op": "add", "path": "/communicationCharacteristics", "value": mps }]);
+        c.patch::<_, Value>(&at, &ops).await.unwrap();
+        c.patch::<_, Value>(&at, &ops).await.unwrap();
+        assert_eq!(
+            c.get::<Value>(&at).await.unwrap().body.unwrap(),
+            json!({ "communicationCharacteristics": mps })
+        );
+        let wrong = json!([{ "op": "add", "path": "/communicationCharacteristics", "value": 1 }]);
+        assert!(c.patch::<_, Value>(&at, &wrong).await.is_err());
+        let entries = format!("{base}/{supi}/pp-data-store");
+        let entry = json!({ "referenceId": 1 });
+        for status in [201, 204] {
+            let r = c.put::<_, Value>(&format!("{entries}/af%2F1"), &entry).await.unwrap();
+            assert_eq!(r.status, status, "{name}");
+        }
+        assert_eq!(
+            c.get::<Value>(&entries).await.unwrap().body.unwrap(),
+            json!({ "ppDataEntryList": [entry] })
+        );
+        c.delete::<Value>(&format!("{entries}/af%2F1")).await.unwrap();
+        assert!(not_found(c.get::<Value>(&format!("{entries}/af%2F1")).await));
+        assert!(not_found(
+            c.get::<Value>(&format!("{base}/{supi}/pp-profile-data")).await
+        ));
+
         // An EE subscription, with its AMF subscriptions.
         let ees = format!("{base}/{supi}/context-data/ee-subscriptions");
         assert!(not_found(c.get::<Value>(&ees).await), "{name}");

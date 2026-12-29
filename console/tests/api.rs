@@ -124,6 +124,7 @@ async fn resources_and_schemas() {
             "policy-am-data",
             "policy-sm-data",
             "policy-ue-policy-set",
+            "pp-profile-data",
             "sm-data",
             "smf-selection-subscription-data",
             "sms-data",

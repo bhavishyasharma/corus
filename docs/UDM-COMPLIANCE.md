@@ -318,9 +318,31 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   Not done: GPSIs generated for an AF (TS 23.501 §5.20); a subscription to
   changes of the translation; the UDR's `app-port-id` filter (it returns
   all); the NEF does not use the translation yet, as Nudm_EE takes a GPSI.
-- [ ] **D17** Nudm_PP (§5.6): `pp-data` (expected UE behaviour,
+- [x] **D17** Nudm_PP (§5.6): `pp-data` (expected UE behaviour,
   communication patterns), passed to the AMF by an `am-data` change; 5G
   VN groups (`5g-vn-groups`) later.
+  Done for one UE: `nf/udm/src/pp.rs`, `pp-data` and
+  `pp-data-store/{afInstanceId}`, kept at the UDR apart from the operator's
+  data and merged into `am-data` and `sm-data` when they are read. Expected
+  UE behaviour (also with confidence and accuracy levels, feature
+  `ExpectedBehaviourMap`) goes to the AMF, and by DNN to the SMF. The
+  lowest maximum latency of all AFs is the subscribed periodic registration
+  timer, the highest maximum response time the active time (TS 23.502
+  §4.15.6.3a). Subscribers to `am-data` and `sm-data` are notified of
+  changes, and when parameters expire (`validityTime`). Who may provision
+  what is in the UE's `pp-profile-data`, which the console can write;
+  without it, any AF the NEF lets through may.
+  Limits: a UDM restarted before a `validityTime` stops counting the
+  parameter then, but notifies nobody until the next change; an SMF is
+  notified of a change that is only for the AMF, and the reverse.
+  Not done, and reported to a consumer with `PatchReport`: the other parts
+  of `PpData` (enhanced coverage, ACS, STN-SR, LCS and ranging privacy, SoR
+  information, 5MBS, slice usage control, CAG, static IP addresses,
+  behaviour by application); 501 for those of `PpDataEntry` (ECS
+  addresses, …). Also: 5G VN and MBS groups, `anyUE`, thresholds for
+  confidence and accuracy, `Nhss_PP`.
+  **The AMF and SMF do not act on the parameters yet** (the AMF's T3512 is
+  configured), and the NEF has no `CpProvisioning` API (TS 29.122) for AFs.
 - [ ] **D18** Nudm_MT (§5.7): ProvideUeInfo (T-ADS and the like, from the
   AMF's Namf_MT, AMF F7a) and ProvideLocationInfo (AMF F7b), for the HSS
   and IMS terminating domain selection (ADR 0020, ADR 0021).

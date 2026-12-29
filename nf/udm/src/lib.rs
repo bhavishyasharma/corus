@@ -21,6 +21,7 @@ pub mod ee_events;
 pub mod features;
 pub mod identifiers;
 pub mod managed;
+pub mod pp;
 pub mod sdm;
 pub mod sdm_subscriptions;
 pub mod shared;
@@ -63,6 +64,11 @@ pub const SERVICES: &[Service] = &[
     },
     Service {
         name: "nudm-ee",
+        api_version_in_uri: "v1",
+        api_full_version: "1.4.1",
+    },
+    Service {
+        name: "nudm-pp",
         api_version_in_uri: "v1",
         api_full_version: "1.4.1",
     },
@@ -200,7 +206,8 @@ where
             .merge(uecm::router(udm.clone()))
             .merge(withdrawal::router(udm.clone()))
             .merge(smsf_registration::router(udm.clone()))
-            .merge(ee::router(udm)),
+            .merge(ee::router(udm.clone()))
+            .merge(pp::router(udm)),
         shutdown,
     )
     .await;

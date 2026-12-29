@@ -18,6 +18,7 @@ pub mod context;
 pub mod data_subscriptions;
 pub mod group_id_map;
 pub mod managed;
+pub mod parameter_provision;
 pub mod subscriptions;
 pub mod ud;
 pub mod ud_soap;
@@ -196,6 +197,7 @@ where
     tracing::info!(addr = %local, "UDR serving SBI");
     let router = api::router(store.clone(), cache_max_age)
         .merge(group_id_map::router(store.clone(), group_ids))
+        .merge(parameter_provision::router(store.clone()))
         .merge(context::router(store, cache_max_age))
         .merge(data_subscriptions::router(udr.clone()))
         .merge(subscriptions::router(udr));

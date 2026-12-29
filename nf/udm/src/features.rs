@@ -77,11 +77,23 @@ pub mod ee {
     pub const SUPPORTED: Features = Features::of(&[PATCH_REPORT, IERSR]);
 }
 
+/// Features of Nudm_PP (table 6.5.8-1). Not supported: `MembersData` (3),
+/// of 5G VN groups.
+pub mod pp {
+    use super::Features;
+
+    pub const PATCH_REPORT: u32 = 1;
+    pub const EXPECTED_BEHAVIOUR_MAP: u32 = 2;
+
+    pub const SUPPORTED: Features = Features::of(&[PATCH_REPORT, EXPECTED_BEHAVIOUR_MAP]);
+}
+
 /// The features of each service, for the UDM's NF profile.
 pub const OF_SERVICES: &[(&str, Features)] = &[
     ("nudm-sdm", sdm::SUPPORTED),
     ("nudm-uecm", uecm::SUPPORTED),
     ("nudm-ee", ee::SUPPORTED),
+    ("nudm-pp", pp::SUPPORTED),
 ];
 
 /// Take from the provisioned data `doc` of the UDR's `resource` what the

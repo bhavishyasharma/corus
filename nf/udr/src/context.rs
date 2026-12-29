@@ -91,7 +91,7 @@ pub fn router(store: SubscriberStore, max_age: std::time::Duration) -> Router {
 }
 
 /// Check a body against its model.
-fn check<T: DeserializeOwned>(name: &str, body: &Value) -> Result<(), SbiError> {
+pub(crate) fn check<T: DeserializeOwned>(name: &str, body: &Value) -> Result<(), SbiError> {
     serde_json::from_value::<T>(body.clone()).map(drop).map_err(|e| {
         let cause = if e.to_string().starts_with("missing field") {
             Cause::MandatoryIeMissing
@@ -102,7 +102,7 @@ fn check<T: DeserializeOwned>(name: &str, body: &Value) -> Result<(), SbiError> 
     })
 }
 
-fn not_found(what: &str, ue_id: &str) -> SbiError {
+pub(crate) fn not_found(what: &str, ue_id: &str) -> SbiError {
     SbiError::new(
         Cause::Other(StatusCode::NOT_FOUND, "DATA_NOT_FOUND".into()),
         format!("no {what} for {ue_id}"),
@@ -110,7 +110,7 @@ fn not_found(what: &str, ue_id: &str) -> SbiError {
 }
 
 /// `http://{authority}` of the request, for Location.
-fn origin(headers: &HeaderMap, uri: &Uri) -> String {
+pub(crate) fn origin(headers: &HeaderMap, uri: &Uri) -> String {
     let authority = uri
         .authority()
         .map(ToString::to_string)

@@ -57,6 +57,8 @@ const CONSUMERS: &[(&str, &[&str])] = &[
     ),
     ("nudm-ueau", &["AUSF", "HSS"]),
     ("nudm-ee", &["NEF", "NWDAF", "SMS_GMSC"]),
+    // And the AMF, for the UE's privacy settings (TS 29.503 §5.6.2.2.2).
+    ("nudm-pp", &["NEF", "AF", "AMF"]),
     // Table 5.2.5.1-1 (the PCF's).
     ("npcf-am-policy-control", &["AMF"]),
     ("npcf-smpolicycontrol", &["SMF"]),

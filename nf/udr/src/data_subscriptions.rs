@@ -24,8 +24,8 @@ use corus_sbi::{Cause, Json, SbiError, apply_patch};
 use corus_sbi_models::{PatchItem, SubscriptionDataSubscriptions};
 use corus_subscriber_store::Key;
 use corus_subscriber_store::resource::{
-    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, SHARED_DATA, SM_DATA,
-    SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA, TRACE_DATA,
+    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, PP_DATA, PP_DATA_STORE,
+    SHARED_DATA, SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA, TRACE_DATA,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
@@ -194,7 +194,8 @@ async fn remove(State(udr): State<Arc<Udr>>, Path(id): Path<String>) -> Result<S
 }
 
 /// Whether `resource` is data a subscription may monitor: provisioned
-/// data, shared data, or an AMF, SMF or SMSF registration.
+/// data, shared data, parameters AFs provisioned, or an AMF, SMF or SMSF
+/// registration.
 fn monitorable(resource: &str) -> bool {
     [
         AM_DATA,
@@ -204,6 +205,8 @@ fn monitorable(resource: &str) -> bool {
         SMS_MNG_DATA,
         TRACE_DATA,
         SHARED_DATA,
+        PP_DATA,
+        PP_DATA_STORE,
         CONTEXT_AMF_3GPP_ACCESS,
         CONTEXT_SMF_REGISTRATION,
         CONTEXT_SMSF_3GPP_ACCESS,
@@ -216,7 +219,8 @@ fn monitorable(resource: &str) -> bool {
 /// (`…/subscription-data/{ueId}/{servingPlmnId}/provisioned-data/…`), the
 /// resource itself or the UE's whole provisioned data; an SMF registration
 /// (`…/subscription-data/{ueId}/context-data/smf-registrations`), the
-/// registration of the PDU session; shared data
+/// registration of the PDU session, and likewise an AF's parameters
+/// (`…/subscription-data/{ueId}/pp-data-store`); shared data
 /// (`…/subscription-data/shared-data/{sharedDataId}`), itself.
 fn covering(subscription: &Value, key: &Key) -> Option<String> {
     if key.resource == SHARED_DATA {
@@ -244,6 +248,11 @@ fn covering(subscription: &Value, key: &Key) -> Option<String> {
                 u.ends_with("/context-data/amf-3gpp-access").then(|| u.to_string())
             } else if resource == CONTEXT_SMSF_3GPP_ACCESS {
                 u.ends_with("/context-data/smsf-3gpp-access").then(|| u.to_string())
+            } else if resource == PP_DATA {
+                u.ends_with("/pp-data").then(|| u.to_string())
+            } else if resource == PP_DATA_STORE {
+                u.ends_with("/pp-data-store")
+                    .then(|| format!("{u}/{}", corus_sbi::nrf::percent(&key.key)))
             } else if u.ends_with(&format!("/provisioned-data/{resource}")) {
                 Some(u.to_string())
             } else if u.ends_with("/provisioned-data") {
@@ -346,6 +355,13 @@ mod tests {
             covering(&s, &Key::new("imsi-1", CONTEXT_SMF_REGISTRATION).with_key("5")),
             None
         );
+        let store = "http://udr/nudr-dr/v2/subscription-data/imsi-5/pp-data-store";
+        let s = json!({ "monitoredResourceUris": [store] });
+        assert_eq!(
+            covering(&s, &Key::new("imsi-5", PP_DATA_STORE).with_key("af@1")),
+            Some(format!("{store}/af%401"))
+        );
+        assert_eq!(covering(&s, &Key::new("imsi-5", PP_DATA)), None);
         let shared = "http://udr/nudr-dr/v2/subscription-data/shared-data/00101-gold";
         let s = json!({ "monitoredResourceUris": [shared] });
         assert_eq!(covering(&s, &Key::shared_data("00101-gold")).as_deref(), Some(shared));

@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 
 use crate::Udm;
 use crate::features::{sdm as feature, withhold_shared};
+use crate::pp;
 use crate::sdm::{
     BASE_PATH, Selection, data_set, features, filter_sm_data, nssai_of, served, serving_plmn, typed, whole,
 };
@@ -164,6 +165,14 @@ async fn at_udr(udm: &Udm, supi: &str, sdm: &Value) -> Result<Vec<String>, SbiEr
         let uri = udm.udr.uri(&resource).await?;
         if !monitored.contains(&uri) {
             monitored.push(uri);
+        }
+        if name != NSSAI && udr_resource(name).is_some_and(pp::part_of) {
+            for resource in pp::resources(supi) {
+                let uri = udm.udr.uri(&resource).await?;
+                if !monitored.contains(&uri) {
+                    monitored.push(uri);
+                }
+            }
         }
     }
     if monitored.is_empty() {
@@ -629,6 +638,31 @@ fn change_to(op: &Value, path: &Value, value: Option<Value>) -> Value {
     }
 }
 
+/// The items to notify a UE's subscriber of when the parameters AFs
+/// provisioned for the UE have changed: the data they are part of, as a
+/// whole.
+async fn parameters_changed(udm: &Udm, supi: &str, sdm: &Value) -> Result<Vec<Value>, SbiError> {
+    let plmn = serving_plmn(sdm.get("plmnId"), supi);
+    let mut items = Vec::new();
+    for uri in sdm["monitoredResourceUris"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let name = resource_name(uri);
+        let Some(resource) = udr_resource(name).filter(|r| name != NSSAI && pp::part_of(r)) else {
+            continue;
+        };
+        if let Some(raw) = udm.udr.provisioned(supi, &plmn, resource).await? {
+            let (seen, _) = as_subscribed(udm, supi, sdm, name, raw).await?;
+            let change = change_to(&json!("REPLACE"), &json!(""), seen);
+            items.push(json!({ "resourceId": uri, "changes": [change] }));
+        }
+    }
+    Ok(items)
+}
+
 /// The items to notify a UE's subscriber of when the shared data `id` has
 /// changed: the UE's data that it is combined with, as a whole.
 async fn shared_changed(udm: &Udm, supi: &str, sdm: &Value, id: &str) -> Result<Vec<Value>, SbiError> {
@@ -722,6 +756,13 @@ async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> S
             match shared_changed(&udm, supi, sdm, &id).await {
                 Ok(changed) => items.extend(changed),
                 Err(e) => tracing::warn!(%supi, error = %e, shared = %id, "reading data with shared data failed"),
+            }
+            continue;
+        }
+        if pp::is_resource(resource_id) {
+            match parameters_changed(&udm, supi, sdm).await {
+                Ok(changed) => items.extend(changed),
+                Err(e) => tracing::warn!(%supi, error = %e, "reading data with provisioned parameters failed"),
             }
             continue;
         }

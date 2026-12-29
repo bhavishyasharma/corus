@@ -315,7 +315,7 @@ async fn delete_auth_status_for(
 }
 
 /// Read a resource and check it against its model.
-async fn read<T: DeserializeOwned>(store: &SubscriberStore, key: &Key) -> Result<T, SbiError> {
+pub(crate) async fn read<T: DeserializeOwned>(store: &SubscriberStore, key: &Key) -> Result<T, SbiError> {
     let doc = store.get(key).await?.ok_or_else(|| not_found(key))?;
     from_stored(doc)
 }
