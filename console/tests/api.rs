@@ -120,6 +120,7 @@ async fn resources_and_schemas() {
             "am-data",
             "authentication-subscription",
             "ee-profile-data",
+            "identity-data",
             "policy-am-data",
             "policy-sm-data",
             "policy-ue-policy-set",

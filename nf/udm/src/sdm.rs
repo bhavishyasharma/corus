@@ -60,7 +60,7 @@ pub fn router(udm: Arc<Udm>) -> Router {
         .merge(cacheable)
 }
 
-type Params = Query<HashMap<String, String>>;
+pub(crate) type Params = Query<HashMap<String, String>>;
 
 /// `GetDataSets` (`GET /{supi}`): the data sets `dataset-names` lists (two
 /// or more), each as its own resource serves it for the other query
@@ -636,7 +636,7 @@ pub(crate) fn typed<T: DeserializeOwned>(doc: Value) -> Result<T, SbiError> {
     })
 }
 
-fn not_found(supi: &str, what: &str) -> SbiError {
+pub(crate) fn not_found(supi: &str, what: &str) -> SbiError {
     SbiError::new(
         Cause::Other(StatusCode::NOT_FOUND, "DATA_NOT_FOUND".into()),
         format!("no {what} for {supi}"),

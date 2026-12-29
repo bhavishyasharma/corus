@@ -17,6 +17,10 @@ pub const TRACE_DATA: &str = "trace-data";
 /// Which events of the UE may be monitored, and by whom (`EeProfileData`);
 /// without it, any by anyone.
 pub const EE_PROFILE_DATA: &str = "ee-profile-data";
+/// Which AFs may have the UE's identity translated, and the GPSIs that
+/// particular AFs know the UE by (`IdentityData`). Its SUPI and its other
+/// GPSIs are not in it: the UDR has those from [`AM_DATA`].
+pub const IDENTITY_DATA: &str = "identity-data";
 /// Data that subscribers' provisioned data refers to by its ID (TS 29.503
 /// `SharedData`), of no one UE: kept as the UE ID [`SHARED_DATA`], keyed by
 /// the shared data ID.
@@ -59,9 +63,9 @@ pub const IMS_REPOSITORY_DATA: &str = "ims-repository-data";
 pub const IMS_SDM_SUBSCRIPTIONS: &str = "ims-sdm-subscriptions";
 
 use corus_sbi_models::{
-    AmPolicyData, AuthenticationSubscription, EeProfileData, ImsProfileData, ImsSdmSubscription, NudmSdmSharedData,
-    PrivateIdentities, RepositoryData, ScscfRegistration, SessionManagementSubscriptionData, SmPolicyData,
-    SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
+    AmPolicyData, AuthenticationSubscription, EeProfileData, IdentityData, ImsProfileData, ImsSdmSubscription,
+    NudmSdmSharedData, PrivateIdentities, RepositoryData, ScscfRegistration, SessionManagementSubscriptionData,
+    SmPolicyData, SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
     SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, TraceDataOrSharedTraceDataId,
     UePolicySet,
 };
@@ -78,6 +82,7 @@ pub const SERVED: &[&str] = &[
     SMS_MNG_DATA,
     TRACE_DATA,
     EE_PROFILE_DATA,
+    IDENTITY_DATA,
     POLICY_AM_DATA,
     POLICY_SM_DATA,
     POLICY_UE_POLICY_SET,
@@ -99,6 +104,12 @@ pub fn check(resource: &str, doc: &Value) -> Option<Result<(), String>> {
         SMS_MNG_DATA => fits::<SubscriptionDataSmsManagementSubscriptionData>(doc),
         TRACE_DATA => fits::<TraceDataOrSharedTraceDataId>(doc),
         EE_PROFILE_DATA => fits::<EeProfileData>(doc),
+        IDENTITY_DATA => fits::<IdentityData>(doc).and_then(|()| {
+            match ["supiList", "gpsiList"].iter().find(|list| doc.get(**list).is_some()) {
+                Some(list) => Err(format!("{list} is not kept here: a UE's GPSIs are in its am-data")),
+                None => Ok(()),
+            }
+        }),
         SHARED_DATA => fits::<NudmSdmSharedData>(doc),
         POLICY_AM_DATA => fits::<AmPolicyData>(doc),
         POLICY_SM_DATA => fits::<SmPolicyData>(doc),

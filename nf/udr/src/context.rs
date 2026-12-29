@@ -2,7 +2,9 @@
 //! UE while it is served, rather than what is provisioned.
 //!
 //! - `identity-data`: the SUPI of a GPSI (and the GPSIs of a SUPI), from
-//!   the GPSIs of the access and mobility subscription data.
+//!   the GPSIs of the access and mobility subscription data; and for a
+//!   SUPI, what is provisioned of AFs: which may have it translated, and
+//!   the GPSIs of particular ones.
 //! - `context-data/amf-3gpp-access`: the AMF that registered for the UE
 //!   over 3GPP access (Nudm_UECM).
 //! - `context-data/smsf-3gpp-access`: the SMSF that registered for the UE
@@ -32,7 +34,7 @@ use corus_sbi_models::{
 };
 use corus_subscriber_store::resource::{
     AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_EE_AMF_SUBSCRIPTIONS, CONTEXT_EE_SUBSCRIPTION, CONTEXT_PEI_INFO,
-    CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, UE_UPDATE_SOR_DATA, UE_UPDATE_UPU_DATA,
+    CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, IDENTITY_DATA, UE_UPDATE_SOR_DATA, UE_UPDATE_UPU_DATA,
 };
 use corus_subscriber_store::{Key, SubscriberStore};
 use http::{HeaderMap, StatusCode, Uri, header};
@@ -118,7 +120,8 @@ fn origin(headers: &HeaderMap, uri: &Uri) -> String {
 }
 
 /// `GetIdentityData`: for a GPSI, the SUPI whose subscription lists it; for
-/// a SUPI, its GPSIs.
+/// a SUPI, its GPSIs, and what of its identity is provisioned for AFs. (All
+/// of it, also with `app-port-id`.)
 async fn identity_data(
     State(store): State<SubscriberStore>,
     Path(ue_id): Path<String>,
@@ -135,7 +138,14 @@ async fn identity_data(
         .await?
         .ok_or_else(|| not_found("identity data", &ue_id))?;
     let gpsis = am["gpsis"].as_array().cloned().unwrap_or_default();
-    Ok(Json(json!({ "supiList": [ue_id], "gpsiList": gpsis })))
+    let mut identity = store
+        .get(&Key::new(&ue_id, IDENTITY_DATA))
+        .await?
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    identity["supiList"] = json!([ue_id]);
+    identity["gpsiList"] = gpsis.into();
+    Ok(Json(identity))
 }
 
 /// `QueryContextData`: the UE's context data sets named, two or more, of

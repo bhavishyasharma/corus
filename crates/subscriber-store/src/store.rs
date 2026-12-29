@@ -390,25 +390,34 @@ impl SubscriberStore {
     }
 
     /// The UEs whose access and mobility subscription data lists `gpsi`
-    /// (`msisdn-…` or `extid-…`), in order.
+    /// (`msisdn-…` or `extid-…`), or whose identity data has it as the one
+    /// a particular AF knows the UE by; in order.
     pub async fn ue_ids_with_gpsi(&self, gpsi: &str) -> Result<Vec<String>, SbiError> {
         match self {
-            SubscriberStore::Memory(m) => Ok(m
-                .map
-                .lock()
-                .await
-                .iter()
-                .filter(|(k, v)| {
-                    k.resource == crate::resource::AM_DATA
-                        && v["gpsis"]
+            SubscriberStore::Memory(m) => {
+                let map = m.map.lock().await;
+                let ues: std::collections::BTreeSet<&String> = map
+                    .iter()
+                    .filter(|(k, v)| match &*k.resource {
+                        crate::resource::AM_DATA => v["gpsis"]
                             .as_array()
-                            .is_some_and(|g| g.iter().any(|g| g.as_str() == Some(gpsi)))
-                })
-                .map(|(k, _)| k.ue_id.clone())
-                .collect()),
-            SubscriberStore::Postgres(pool) => sqlx::query_scalar(
-                "SELECT ue_id FROM subscription_data WHERE resource = 'am-data' AND data -> 'gpsis' ? $1 ORDER BY ue_id",
-            )
+                            .is_some_and(|g| g.iter().any(|g| g.as_str() == Some(gpsi))),
+                        crate::resource::IDENTITY_DATA => af_gpsis(v).any(|g| g == gpsi),
+                        _ => false,
+                    })
+                    .map(|(k, _)| &k.ue_id)
+                    .collect();
+                Ok(ues.into_iter().cloned().collect())
+            }
+            // The expressions match the indexes of 0003_gpsis.sql and
+            // 0006_af_gpsis.sql.
+            SubscriberStore::Postgres(pool) => sqlx::query_scalar(&format!(
+                "SELECT ue_id FROM subscription_data WHERE resource = 'am-data' AND data -> 'gpsis' ? $1 \
+                 UNION \
+                 SELECT ue_id FROM subscription_data WHERE resource = 'identity-data' \
+                 AND jsonb_path_query_array(data, '{AF_GPSIS_PATH}') ? $1 \
+                 ORDER BY ue_id"
+            ))
             .bind(gpsi)
             .fetch_all(pool)
             .await
@@ -516,6 +525,17 @@ impl SubscriberStore {
 const IMPUS_PATH: &str = "$.imsServiceProfiles[*].publicIdentifierList[*].publicIdentity.imsPublicId";
 /// The IMPIs of an IMS subscription's private identities.
 const IMPIS_PATH: &str = r#"$.privateIdentities[*] ? (@.privateIdentityType == "IMPI").privateIdentity"#;
+
+/// The GPSIs in the maps of identity data (by AF, application port and MTC
+/// provider), as 0006_af_gpsis.sql indexes them.
+const AF_GPSIS_PATH: &str = "$.*.*";
+
+fn af_gpsis(doc: &Value) -> impl Iterator<Item = &str> {
+    let maps = doc.as_object().into_iter().flat_map(|d| d.values());
+    maps.filter_map(Value::as_object)
+        .flat_map(|m| m.values())
+        .filter_map(Value::as_str)
+}
 
 fn impus(doc: &Value) -> Vec<&str> {
     let profiles = doc["imsServiceProfiles"].as_array().into_iter().flatten();

@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn defaults_and_checks() {
         let c = Config::from_toml("").unwrap();
-        assert_eq!(c.resources.len(), 11);
+        assert_eq!(c.resources.len(), 12);
         assert!(
             Config::from_toml(r#"bind = "0.0.0.0:7790""#).is_err(),
             "no operators, not loopback"

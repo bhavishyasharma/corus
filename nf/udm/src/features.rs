@@ -12,7 +12,7 @@ use serde_json::Value;
 /// shared session management data (9), `nfChangeFilter` (10),
 /// `LimitedSubscriptions` (13), SNPN IDs (14, 19), `UeConSmfDataSubFilter`
 /// (15: the filter is taken, but changes outside it are notified too),
-/// several SUPIs to GPSIs (21), data migration (23) and `PCPDEIVID` (25).
+/// data migration (23) and `PCPDEIVID` (25).
 pub mod sdm {
     use super::Features;
 
@@ -28,6 +28,7 @@ pub mod sdm {
     pub const EXPECTED_BEHAVIOUR_MAP: u32 = 17;
     pub const SHARED_DATA_EXT: u32 = 18;
     pub const ODB_EXEMPTED_DNN: u32 = 20;
+    pub const MULTI_SUPI_TO_GPSI: u32 = 21;
     pub const CAG_VALIDITY: u32 = 22;
     pub const RAT_USAGE_CONTROL: u32 = 24;
 
@@ -44,6 +45,7 @@ pub mod sdm {
         EXPECTED_BEHAVIOUR_MAP,
         SHARED_DATA_EXT,
         ODB_EXEMPTED_DNN,
+        MULTI_SUPI_TO_GPSI,
         CAG_VALIDITY,
         RAT_USAGE_CONTROL,
     ]);

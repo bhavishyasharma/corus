@@ -303,8 +303,21 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   (`DGEM`). Needs group identifiers in the store and the UDR
   (`group-data/group-identifiers`, `group-data/{ueGroupId}/ee-subscriptions`),
   and subscriptions by group in the AMF.
-- [ ] **D16** `id-translation-result` (§5.2.2.2.14): GPSI to SUPI and
+- [x] **D16** `id-translation-result` (§5.2.2.2.10): GPSI to SUPI and
   back for the NEF, from the UDR's identity data.
+  Done: `nf/udm/src/identifiers.rs`, with `multiple-identifiers`
+  (§5.2.2.2.25, and its feature `MultiSupiToGpsiTranslation`) for several
+  UEs at once. Which AFs may have a UE's identity translated, and the GPSI
+  a particular AF, application port or MTC provider knows it by, are in the
+  UE's `identity-data`, which the console can write; a UE is found by such
+  a GPSI too, wherever the UDM takes one. An AF that is not listed is refused
+  (403 `AF_NOT_ALLOWED`); without a list any AF may ask. **An AF gets a
+  UE's MSISDN only if it is listed** (or the MSISDN is provisioned for it):
+  the operator's policy and the user's consent of §6.1.6.2.18. An AF never
+  gets the UE's other GPSIs.
+  Not done: GPSIs generated for an AF (TS 23.501 §5.20); a subscription to
+  changes of the translation; the UDR's `app-port-id` filter (it returns
+  all); the NEF does not use the translation yet, as Nudm_EE takes a GPSI.
 - [ ] **D17** Nudm_PP (§5.6): `pp-data` (expected UE behaviour,
   communication patterns), passed to the AMF by an `am-data` change; 5G
   VN groups (`5g-vn-groups`) later.

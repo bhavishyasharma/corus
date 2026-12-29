@@ -70,6 +70,27 @@ async fn identity_and_context_data() {
             "{name}"
         );
 
+        // What an AF knows the UE by.
+        let extid = format!("extid-{n}@af.example");
+        let identity = json!({ "allowedAfIds": ["af1"], "afIdGpsis": { "af1": extid } });
+        let key = corus_subscriber_store::Key::new(&supi, "identity-data");
+        store.put(&key, identity).await.unwrap();
+        let get = async |ue: &str| {
+            let at = format!("{base}/{ue}/identity-data");
+            c.get::<Value>(&at).await.unwrap().body.unwrap()
+        };
+        assert_eq!(
+            get(&supi).await,
+            json!({
+                "supiList": [supi], "gpsiList": [format!("msisdn-{msisdn}")],
+                "allowedAfIds": ["af1"], "afIdGpsis": { "af1": extid },
+            }),
+            "{name}"
+        );
+        assert_eq!(get(&extid).await, json!({ "supiList": [supi], "gpsiList": [extid] }));
+        // The AFs allowed are no GPSIs.
+        assert_eq!(store.ue_ids_with_gpsi("af1").await.unwrap(), Vec::<String>::new());
+
         // The AMF's registration: created, then replaced.
         let amf = format!("{base}/{supi}/context-data/amf-3gpp-access");
         let registration = json!({

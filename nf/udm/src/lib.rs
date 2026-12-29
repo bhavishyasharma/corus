@@ -19,6 +19,7 @@ pub mod config;
 pub mod ee;
 pub mod ee_events;
 pub mod features;
+pub mod identifiers;
 pub mod managed;
 pub mod sdm;
 pub mod sdm_subscriptions;
@@ -193,6 +194,7 @@ where
         ueau::router(udm.clone())
             .merge(sdm::router(udm.clone()))
             .merge(shared::router(udm.clone()))
+            .merge(identifiers::router(udm.clone()))
             .merge(ue_update::router(udm.clone()))
             .merge(sdm_subscriptions::router(udm.clone()))
             .merge(uecm::router(udm.clone()))
