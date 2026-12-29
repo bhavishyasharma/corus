@@ -15,6 +15,17 @@ pub struct Config {
     pub sbi: SbiConfig,
     pub nf_management: NfManagementConfig,
     pub discovery: DiscoveryConfig,
+    /// Other PLMNs' NRFs that are not where TS 23.003 §28.3.2.3 has them.
+    pub partners: Vec<PartnerNrf>,
+}
+
+/// The NRF of another PLMN, reached through a SEPP.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PartnerNrf {
+    pub plmn: corus_sbi::interconnect::Plmn,
+    /// Its apiRoot, by an FQDN that names its PLMN.
+    pub api_root: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

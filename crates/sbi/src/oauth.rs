@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::interconnect::{Plmn, PlmnDomain};
 use crate::server::ClientIdentity;
 use crate::tls::{Identity, Tls};
 
@@ -94,6 +95,9 @@ pub struct Grant {
     pub audience: Audience,
     pub scope: Vec<String>,
     pub lifetime: Duration,
+    /// The consumer's and the producer's PLMNs, if they differ (TS 33.501
+    /// §13.4.1.2.2).
+    pub plmns: Option<(Plmn, Plmn)>,
 }
 
 /// An access token for `grant`, signed with `tls` (the NRF's identity) at
@@ -107,7 +111,7 @@ pub fn issue(tls: &Tls, grant: &Grant, now: i64) -> Option<String> {
         Audience::NfType(t) => json!(t),
         Audience::Instances(ids) => json!(ids),
     };
-    let claims = json!({
+    let mut claims = json!({
         "iss": issuer,
         "sub": grant.subject,
         "aud": aud,
@@ -115,6 +119,10 @@ pub fn issue(tls: &Tls, grant: &Grant, now: i64) -> Option<String> {
         "iat": now,
         "exp": now + i64::try_from(grant.lifetime.as_secs()).unwrap_or(i64::MAX),
     });
+    if let Some((consumer, producer)) = &grant.plmns {
+        claims["consumerPlmnId"] = json!(consumer);
+        claims["producerPlmnId"] = json!(producer);
+    }
     let input = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(header.to_string()),
@@ -230,6 +238,13 @@ pub async fn verify(token: &str, service: &str, client: &ClientIdentity) -> Resu
     if !aud_ok {
         return Err(invalid("the token is not for this NF"));
     }
+    // For a producer of another PLMN than this NF's (TS 33.501
+    // §13.4.1.2.2 step 2).
+    if !claims["producerPlmnId"].is_null()
+        && !plmn_claim(&claims, "producerPlmnId").is_some_and(|p| crate::interconnect::is_own(&p, &me))
+    {
+        return Err(invalid("the token is for a producer of another PLMN"));
+    }
     // In direct communication, the consumer's own (TS 33.501 §13.4.1.1.2).
     if let ClientIdentity::Certificate(client) = client
         && !client.is_relay()
@@ -244,6 +259,11 @@ pub async fn verify(token: &str, service: &str, client: &ClientIdentity) -> Resu
         return Err(Refusal::Scope(format!("the token is not for {service}")));
     }
     Ok(claims)
+}
+
+/// The PLMN in a token's claim.
+pub(crate) fn plmn_claim(claims: &Value, name: &str) -> Option<PlmnDomain> {
+    PlmnDomain::new(claims[name]["mcc"].as_str()?, claims[name]["mnc"].as_str()?)
 }
 
 fn chrono_now() -> i64 {
@@ -337,9 +357,30 @@ pub fn learn_required(service: &str) {
         .insert(service.to_string());
 }
 
+/// [`learn_required`], of a producer in another PLMN if `inter_plmn`.
+pub(crate) fn learn_required_in(service: &str, inter_plmn: Option<&InterPlmn>) {
+    learn_required(&key(service, inter_plmn));
+}
+
 /// Whether requests to `service` carry a token from the start.
-pub fn required(service: &str) -> bool {
-    REQUIRED.read().unwrap_or_else(|e| e.into_inner()).contains(service)
+pub(crate) fn required(service: &str, inter_plmn: Option<&InterPlmn>) -> bool {
+    let required = REQUIRED.read().unwrap_or_else(|e| e.into_inner());
+    required.contains(service) || required.contains(&key(service, inter_plmn))
+}
+
+/// A consumer's PLMN and the other it uses a service of.
+#[derive(Debug, Clone)]
+pub(crate) struct InterPlmn {
+    pub requester: Plmn,
+    pub target: PlmnDomain,
+}
+
+/// What is kept of `service`: by itself, or for each other PLMN.
+fn key(service: &str, inter_plmn: Option<&InterPlmn>) -> String {
+    match inter_plmn {
+        Some(i) => format!("{service}@{}", i.target),
+        None => service.to_string(),
+    }
 }
 
 /// Why a consumer could not get a token.
@@ -353,12 +394,23 @@ pub struct TokenUnavailable {
 /// A token for `service`: kept, or (if `fresh`, or none is kept) asked of
 /// the NRF (`Nnrf_AccessToken_Get`, TS 29.510 §5.4.2.2).
 pub async fn token(service: &str, fresh: bool) -> Result<String, TokenUnavailable> {
+    token_for(service, None, fresh).await
+}
+
+/// [`token`], for producers of another PLMN if `inter_plmn`: the NRF asks
+/// that PLMN's.
+pub(crate) async fn token_for(
+    service: &str,
+    inter_plmn: Option<&InterPlmn>,
+    fresh: bool,
+) -> Result<String, TokenUnavailable> {
+    let kept = key(service, inter_plmn);
     let fail = |why: String| TokenUnavailable {
         service: service.to_string(),
         why,
     };
     if !fresh
-        && let Some((token, until)) = TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get(service)
+        && let Some((token, until)) = TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get(&kept)
         && Instant::now() < *until
     {
         return Ok(token.clone());
@@ -386,17 +438,29 @@ pub async fn token(service: &str, fresh: bool) -> Result<String, TokenUnavailabl
         );
     }
     let scope = scope.join(" ");
-    let form = [
+    let id = id.to_string();
+    let mut form = vec![
         ("grant_type", "client_credentials"),
-        ("nfInstanceId", &id.to_string()),
+        ("nfInstanceId", &id),
         ("nfType", nf_type),
         ("targetNfType", target),
         ("scope", &scope),
-    ]
-    .iter()
-    .map(|(k, v)| format!("{k}={}", form_encode(v)))
-    .collect::<Vec<_>>()
-    .join("&");
+    ];
+    let plmns = inter_plmn.map(|i| {
+        let (mcc, mnc) = i.target.parts();
+        (
+            json!(i.requester).to_string(),
+            json!({ "mcc": mcc, "mnc": mnc }).to_string(),
+        )
+    });
+    if let Some((requester, target)) = &plmns {
+        form.extend([("requesterPlmn", requester.as_str()), ("targetPlmn", target)]);
+    }
+    let form = form
+        .iter()
+        .map(|(k, v)| format!("{k}={}", form_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
     let client = crate::client::SbiClient::new()
         .map_err(|e| fail(e.to_string()))?
         .direct();
@@ -426,7 +490,7 @@ pub async fn token(service: &str, fresh: bool) -> Result<String, TokenUnavailabl
     TOKENS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(service.to_string(), (token.clone(), until));
+        .insert(kept, (token.clone(), until));
     tracing::debug!(%service, "access token obtained from the NRF");
     Ok(token)
 }

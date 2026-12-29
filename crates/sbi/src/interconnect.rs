@@ -46,7 +46,7 @@ impl PlmnDomain {
 
 impl PlmnDomain {
     /// The MCC, and the MNC in three digits.
-    fn parts(&self) -> (&str, &str) {
+    pub fn parts(&self) -> (&str, &str) {
         let (mnc, mcc) = self.0.split_once('.').expect("as made in new");
         (&mcc[3..], &mnc[3..])
     }
@@ -259,13 +259,45 @@ impl ClientCertVerifier for PlmnAnchors {
 /// The PLMN a request comes from (TS 29.500 §5.2.3.2.15).
 pub const ORIGINATING_NETWORK_ID: &str = "3gpp-sbi-originating-network-id";
 
+/// The PLMN in a `3gpp-Sbi-Originating-Network-Id`; `None` for an SNPN or
+/// anything else.
+pub fn originating_plmn(value: &str) -> Option<PlmnDomain> {
+    let id = value.split(';').next()?.trim();
+    let mut parts = id.split('-');
+    let plmn = PlmnDomain::new(parts.next()?, parts.next()?)?;
+    parts.next().is_none().then_some(plmn)
+}
+
+/// The PLMNs this process's NF serves, as configured ([`serves`]).
+static OWN: std::sync::RwLock<Vec<PlmnDomain>> = std::sync::RwLock::new(Vec::new());
+
+/// This process's NF serves `plmns`: tokens for producers of them are for
+/// it ([`crate::oauth::verify`]).
+pub fn serves(plmns: impl IntoIterator<Item = PlmnDomain>) {
+    let mut own = OWN.write().unwrap_or_else(|e| e.into_inner());
+    for plmn in plmns {
+        if !own.contains(&plmn) {
+            own.push(plmn);
+        }
+    }
+}
+
+/// Whether `plmn` is this process's NF's: configured, or in its
+/// certificate's names. An NF that knows no PLMN takes any.
+pub(crate) fn is_own(plmn: &PlmnDomain, certificate: &Identity) -> bool {
+    let own = OWN.read().unwrap_or_else(|e| e.into_inner());
+    let named = certificate.plmns();
+    (own.is_empty() && named.is_empty()) || own.contains(plmn) || named.contains(plmn)
+}
+
 /// An NF's way to other PLMNs: the SEPPs of its own that reach them (TS
 /// 29.500 §6.1.4.3.3), found at its NRF.
 #[derive(Debug)]
 pub(crate) struct Outside {
     own: Vec<PlmnDomain>,
-    /// This NF's PLMN in `3gpp-Sbi-Originating-Network-Id`.
-    pub(crate) origin: String,
+    /// This NF's PLMN, in `3gpp-Sbi-Originating-Network-Id` and in its
+    /// access token requests.
+    pub(crate) plmn: Plmn,
     nf_type: String,
     nrf: crate::nrf::NrfClient,
 }
@@ -281,20 +313,29 @@ impl Outside {
         for name in [&nrf.fqdn, &nrf_host].into_iter().flatten() {
             own.extend(PlmnDomain::of_fqdn(name).filter(|p| !own.contains(p)));
         }
-        let origin = match (nrf.plmns.iter().find(|p| p.domain().is_some()), own.first()) {
-            (Some(p), _) => format!("{}-{}", p.mcc, p.mnc),
+        let plmn = match (nrf.plmns.iter().find(|p| p.domain().is_some()), own.first()) {
+            (Some(p), _) => p.clone(),
             (None, Some(p)) => {
                 let (mcc, mnc) = p.parts();
-                format!("{mcc}-{mnc}")
+                Plmn {
+                    mcc: mcc.to_string(),
+                    mnc: mnc.to_string(),
+                }
             }
             (None, None) => return Ok(None),
         };
+        serves(own.iter().cloned());
         Ok(Some(Outside {
             own,
-            origin,
+            plmn,
             nf_type: nf_type.to_string(),
             nrf: crate::nrf::NrfClient::new(crate::client::SbiClient::new()?, &nrf.api_root),
         }))
+    }
+
+    /// This NF's PLMN as `3gpp-Sbi-Originating-Network-Id` has it.
+    pub(crate) fn origin(&self) -> String {
+        format!("{}-{}", self.plmn.mcc, self.plmn.mnc)
     }
 
     /// The PLMN `host` names, if it is another.
@@ -432,7 +473,7 @@ mod tests {
             &[("999", "70")],
         ))
         .unwrap();
-        assert_eq!(o.origin, "999-70");
+        assert_eq!(o.origin(), "999-70");
         for own in [
             "ausf.5gc.mnc001.mcc001.3gppnetwork.org",
             "ausf.5gc.mnc070.mcc999.3gppnetwork.org",
@@ -451,6 +492,20 @@ mod tests {
             &[],
         ))
         .unwrap();
-        assert_eq!(o.origin, "001-001");
+        assert_eq!(o.origin(), "001-001");
+    }
+
+    #[test]
+    fn a_producers_plmns_are_in_its_certificate() {
+        let certificate = |name: &str| Identity {
+            nf_instance_id: None,
+            nf_types: vec![],
+            dns_names: vec![name.into()],
+        };
+        let own = certificate("udm.5gc.mnc089.mcc999.3gppnetwork.org");
+        assert!(is_own(&PlmnDomain::new("999", "89").unwrap(), &own));
+        assert!(!is_own(&PlmnDomain::new("999", "88").unwrap(), &own));
+        assert_eq!(originating_plmn("999-89; src: SEPP-x"), PlmnDomain::new("999", "89"));
+        assert_eq!(originating_plmn("999-89-000007ed9d5"), None);
     }
 }

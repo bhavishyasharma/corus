@@ -4,11 +4,13 @@
 //! heartbeat, deregister and read operations ([`nfm`]), with NFs marked
 //! `SUSPENDED` when their heartbeats stop, and its NF status subscriptions
 //! and notifications ([`subscriptions`]); the `Nnrf_NFDiscovery` service's
-//! NF discover operation ([`disc`]); and `Nnrf_AccessToken` ([`token`]).
+//! NF discover operation ([`disc`]); and `Nnrf_AccessToken` ([`token`]);
+//! these two also for and from other PLMNs ([`interplmn`]).
 //! Profiles and subscriptions are held in memory.
 
 pub mod config;
 pub mod disc;
+pub mod interplmn;
 pub mod managed;
 pub mod nfm;
 pub mod registry;
@@ -35,6 +37,8 @@ pub struct Nrf {
     pub config: Config,
     pub registry: Registry,
     pub subscriptions: subscriptions::Subscriptions,
+    /// Tokens of other PLMNs' NRFs ([`interplmn`]).
+    pub partner_tokens: interplmn::Tokens,
 }
 
 impl Nrf {
@@ -44,6 +48,7 @@ impl Nrf {
             config,
             registry,
             subscriptions: Default::default(),
+            partner_tokens: Default::default(),
         }
     }
 
@@ -82,6 +87,8 @@ pub async fn serve<F>(listener: TcpListener, config: Config, shutdown: F) -> any
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    // Its own services' tokens are for producers of its PLMNs.
+    corus_sbi::interconnect::serves(config.plmn_list.iter().filter_map(interplmn::domain));
     let nrf = Arc::new(Nrf::new(config));
     tracing::info!(addr = %listener.local_addr()?, "NRF serving SBI");
     let watchdog = tokio::spawn(watch_heartbeats(nrf.clone()));

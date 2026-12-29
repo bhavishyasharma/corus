@@ -21,15 +21,17 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Form, Router};
+use corus_sbi::interconnect::Plmn;
 use corus_sbi::multipart::{self, Part};
 use corus_sbi::oauth::{self, Audience, Grant, THUMBPRINT};
 use corus_sbi::server::ClientIdentity;
 use corus_sbi::{Json, SbiError};
-use http::{StatusCode, header};
+use http::{HeaderMap, StatusCode, header};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::Nrf;
+use crate::interplmn::allows_plmn;
 
 /// How long a token lasts.
 pub const LIFETIME: Duration = Duration::from_secs(3600);
@@ -155,9 +157,24 @@ fn allows(doc: &Value, nf_type: &str) -> bool {
     }
 }
 
+/// `producer` with the services it lets NFs of `plmn` use, if any.
+fn admitting(mut producer: Value, plmn: &corus_sbi::interconnect::PlmnDomain) -> Option<Value> {
+    if !allows_plmn(&producer, plmn) {
+        return None;
+    }
+    if let Some(services) = producer.get_mut("nfServices").and_then(Value::as_array_mut) {
+        services.retain(|s| allows_plmn(s, plmn));
+    }
+    if let Some(services) = producer.get_mut("nfServiceList").and_then(Value::as_object_mut) {
+        services.retain(|_, s| allows_plmn(s, plmn));
+    }
+    Some(producer)
+}
+
 async fn token(
     State(nrf): State<Arc<Nrf>>,
     client: ClientIdentity,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     if form.get("grant_type").map(String::as_str) != Some("client_credentials") {
@@ -184,8 +201,21 @@ async fn token(
             );
         }
     };
+    // Between PLMNs (TS 33.501 §13.4.1.2.2): whose NF asks, and for whose.
+    let plmn = |name: &str| form.get(name).map(|v| serde_json::from_str::<Plmn>(v));
+    let (requester, target) = match (plmn("requesterPlmn").transpose(), plmn("targetPlmn").transpose()) {
+        (Ok(r), Ok(t)) => (r, t),
+        _ => return refuse("invalid_request", "requesterPlmn or targetPlmn is not a PLMN ID"),
+    };
+    let requesters: Vec<_> = requester.iter().filter_map(Plmn::domain).collect();
+    let other = match nrf.requesting_plmn(&headers, &requesters) {
+        Ok(other) => other,
+        Err(e) => return refuse("invalid_request", e.problem.detail.unwrap_or_default()),
+    };
     match &client {
         ClientIdentity::Anonymous => return refuse("invalid_client", "the client has no certificate"),
+        // Another PLMN's NRF has authenticated its NF: the SEPP, that PLMN.
+        ClientIdentity::Certificate(identity) if other.is_some() && identity.is_relay() => {}
         ClientIdentity::Certificate(identity) if !identity.is_scp() => {
             if identity.nf_instance_id != Some(consumer) {
                 return refuse("invalid_client", "nfInstanceId is not the client certificate's");
@@ -195,6 +225,31 @@ async fn token(
             }
         }
         _ => {}
+    }
+    if let Some(target) = target.as_ref().and_then(Plmn::domain)
+        && !nrf.is_own(&target)
+    {
+        if other.is_some() {
+            return refuse("invalid_request", format!("{target} is not this NRF's PLMN"));
+        }
+        let mut form = form.clone();
+        form.insert("nfType".into(), consumer_type.clone());
+        return match nrf.token_in(&target, &form).await {
+            Ok((status, _, body)) => {
+                tracing::info!(%consumer, %consumer_type, plmn = %target, %status, "access token asked of another PLMN's NRF");
+                (
+                    status,
+                    [
+                        (header::CONTENT_TYPE, corus_sbi::APPLICATION_JSON),
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    body,
+                )
+                    .into_response()
+            }
+            Err(e) => e.into_response(),
+        };
     }
     // The producers it would use: registered ones, or the NRF itself for
     // its own services.
@@ -225,6 +280,10 @@ async fn token(
         ),
         (None, None) => return refuse("invalid_request", "targetNfType or targetNfInstanceId is needed"),
     };
+    let producers: Vec<Value> = match &other {
+        Some(plmn) => producers.into_iter().filter_map(|p| admitting(p, plmn)).collect(),
+        None => producers,
+    };
     let scope = match grant_scopes(&scope, &producers, &consumer_type, consumer) {
         Ok(scope) => scope,
         Err(why) => return refuse("invalid_scope", why),
@@ -239,11 +298,33 @@ async fn token(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
+    let plmns = other.as_ref().and_then(|other| {
+        let consumer = requester.unwrap_or_else(|| {
+            let (mcc, mnc) = other.parts();
+            Plmn {
+                mcc: mcc.into(),
+                mnc: mnc.into(),
+            }
+        });
+        let own = &nrf.config.plmn_list;
+        let producer = target
+            .as_ref()
+            .and_then(|t| own.iter().find(|p| crate::interplmn::domain(p) == t.domain()))
+            .or(own.first())?;
+        Some((
+            consumer,
+            Plmn {
+                mcc: producer.mcc.to_string(),
+                mnc: producer.mnc.to_string(),
+            },
+        ))
+    });
     let grant = Grant {
         subject: consumer,
         audience,
         scope: scope.clone(),
         lifetime: LIFETIME,
+        plmns,
     };
     let Some(access_token) = oauth::issue(tls, &grant, now) else {
         return SbiError::without_cause(

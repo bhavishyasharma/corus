@@ -637,6 +637,20 @@ pub fn nf_api_root(profile: &Value) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
+/// The NRF's API root for a PLMN, self-constructed as TS 23.003
+/// §28.3.2.3.2 specifies: `nrf.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`.
+/// The three-digit MNC is zero-padded.
+///
+/// TS 23.003 §28.3.2.3.3 has the "https" scheme on its default port, 443:
+/// so it is with the SBI's TLS identity installed. Without one (a lab or
+/// test core in cleartext) it is "http" on port 80.
+pub fn nrf_api_root(mcc: &str, mnc: &str) -> String {
+    format!(
+        "{}://nrf.5gc.mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org",
+        crate::tls::scheme()
+    )
+}
+
 /// A SEPP's apiRoot, toward its PLMN's NFs, from its profile (TS 29.510
 /// `SeppInfo`): on its port for this process's scheme, else the scheme's
 /// default.

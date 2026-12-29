@@ -23,6 +23,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::routing::get;
+use corus_sbi::interconnect::PlmnDomain;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{Guami, PlmnId, SearchResult, Snssai, Tai};
 use serde::de::DeserializeOwned;
@@ -30,6 +31,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::Nrf;
+use crate::interplmn::{domain_of, view};
 
 /// API name and version in request paths.
 pub const BASE_PATH: &str = "/nnrf-disc/v1";
@@ -45,6 +47,7 @@ const EVALUATED: &[&str] = &[
     "service-names",
     "snssais",
     "target-plmn-list",
+    "requester-plmn-list",
     "dnn",
     "tai",
     "guami",
@@ -73,13 +76,20 @@ pub fn router(nrf: Arc<Nrf>) -> Router {
 async fn search(
     State(nrf): State<Arc<Nrf>>,
     client: corus_sbi::server::ClientIdentity,
+    headers: http::HeaderMap,
     claims: Option<axum::Extension<corus_sbi::oauth::Claims>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<SearchResult>, SbiError> {
     let mut search = Search::from_query(&query)?;
+    // A requester of another PLMN, whose SEPP's requests come from ours.
+    let requesters: Vec<PlmnDomain> = json_param::<Vec<PlmnId>>(&query, "requester-plmn-list")?
+        .iter()
+        .filter_map(domain_of)
+        .collect();
+    let other = nrf.requesting_plmn(&headers, &requesters)?;
     let complete = match query.get("complete-profile").map(String::as_str) {
         None => false,
-        Some("true") => may_read_complete_profiles(&client, claims.as_ref().map(|c| &c.0)),
+        Some("true") => other.is_none() && may_read_complete_profiles(&client, claims.as_ref().map(|c| &c.0)),
         Some(_) => return Err(invalid("complete-profile", "only true may be given")),
     };
     // The NRF authorizes discovery by the requester's NF type (TS 33.501
@@ -91,13 +101,26 @@ async fn search(
             return Err(crate::nfm::forbidden("the client has no certificate".to_string()));
         }
         corus_sbi::server::ClientIdentity::Certificate(identity) => {
-            if !identity.is_scp() && !identity.has_type(&search.requester_nf_type) {
+            let relayed = identity.is_scp() || (other.is_some() && identity.is_relay());
+            if !relayed && !identity.has_type(&search.requester_nf_type) {
                 return Err(crate::nfm::forbidden(format!(
                     "requester-nf-type {} is not among the NF types the client's certificate names, {:?}",
                     search.requester_nf_type, identity.nf_types
                 )));
             }
         }
+    }
+    // NFs of another PLMN: its NRF knows them (§5.3.2.2.3). Between PLMNs
+    // only the first target counts.
+    if other.is_none()
+        && let Some(target) = search.target_plmns.first().and_then(domain_of)
+        && !nrf.is_own(&target)
+        && nrf.reaches(&target)
+    {
+        let result = nrf.discover_in(&target, &query).await?;
+        return serde_json::from_value(result)
+            .map(Json)
+            .map_err(|e| SbiError::new(Cause::SystemFailure, format!("the answer of the NRF of {target}: {e}")));
     }
     let nrf_plmns: Vec<Value> = nrf.config.plmn_list.iter().map(to_json).collect::<Result<_, _>>()?;
     if search.needs_group_map(&nrf) {
@@ -116,7 +139,7 @@ async fn search(
         }
         if search.limit.is_none_or(|limit| found.len() < limit) {
             let mut doc = doc;
-            if search.select(&mut doc, &nrf_plmns, true) {
+            if search.select(&mut doc, &nrf_plmns, true) && other.as_ref().is_none_or(|plmn| view(&mut doc, plmn)) {
                 crate::subscriptions::without_authorization_attributes(&mut doc);
                 found.push(doc);
             }

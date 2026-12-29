@@ -3,7 +3,8 @@
 //!
 //! - PLMNs: `plmnInfoList`.
 //! - SBI: the `sAP` of its `ManagedNFService`s.
-//! - Timers: vendor data `corus-nrf` (`nf-management`, `discovery`).
+//! - Timers, and other PLMNs' NRFs that are not at TS 23.003's FQDN:
+//!   vendor data `corus-nrf` (`nf-management`, `discovery`, `partners`).
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, attributes, vsdata};
@@ -11,7 +12,7 @@ use corus_sbi_models::PlmnId;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::config::{Config, DiscoveryConfig, NfManagementConfig, SbiConfig};
+use crate::config::{Config, DiscoveryConfig, NfManagementConfig, PartnerNrf, SbiConfig};
 
 /// `vsData` of the `corus-nrf` container.
 #[derive(Debug, Default, Deserialize)]
@@ -19,6 +20,7 @@ use crate::config::{Config, DiscoveryConfig, NfManagementConfig, SbiConfig};
 pub struct VsData {
     pub nf_management: NfManagementConfig,
     pub discovery: DiscoveryConfig,
+    pub partners: Vec<PartnerNrf>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -54,6 +56,7 @@ impl Function for Nrf {
             },
             nf_management: vs.nf_management,
             discovery: vs.discovery,
+            partners: vs.partners,
         })
     }
 

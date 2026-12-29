@@ -311,8 +311,9 @@ When an NF lands, move it to "Done" with the commit, and update
   PLMN, the service and the partner's rate. Tested between two SEPPs.
 - **Done (step 2):** NFs and the SCP send what is for another PLMN's
   FQDN to the SEPP that the NRF says reaches it.
-- **Not yet:** the NRF between PLMNs (step 3), roaming UEs (4), its
-  package and the k8s test (5); PRINS, telescopic
+- **Done (step 3):** NFs discover another PLMN's NFs, and get access
+  tokens for them, through both PLMNs' NRFs.
+- **Not yet:** roaming UEs (step 4), its package and the k8s test (5); PRINS, telescopic
   FQDNs, topology hiding, SNPNs.
 
 ## Analytics

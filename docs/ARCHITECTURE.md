@@ -163,7 +163,8 @@ negotiated over mutual TLS; and the partner's requests to this PLMN's NFs,
 for the services partners may use. NFs, or the SCP for them, find the SEPP
 at the NRF when a target's FQDN names another PLMN, and say which PLMN
 they are of (`3gpp-Sbi-Originating-Network-Id`); their profiles carry an
-`interPlmnFqdn`.
+`interPlmnFqdn`. For NFs of another PLMN, and access tokens to use them, an
+NF asks its own NRF, which asks the other PLMN's.
 
 AFs reach the core through the NEF (T8, TS 29.122). For monitoring events,
 the NEF subscribes at the UDM (Nudm_EE); the UDM takes the subscription to

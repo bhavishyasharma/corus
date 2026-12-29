@@ -245,7 +245,7 @@ impl SbiClient {
             request = request.header(name, value);
         }
         if let (Some((outside, _)), false) = (other, named) {
-            request = request.header(ORIGINATING_NETWORK_ID, &outside.origin);
+            request = request.header(ORIGINATING_NETWORK_ID, outside.origin());
         }
         request
     }
@@ -446,8 +446,17 @@ impl SbiClient {
             .ok()
             .and_then(|u| u.path_segments().and_then(|mut s| s.next()).map(str::to_string))
             .unwrap_or_default();
-        let mut token = if crate::oauth::required(&service) {
-            match crate::oauth::token(&service, false).await {
+        // For a producer of another PLMN, a token of its NRF.
+        let inter_plmn = self.outside.as_ref().and_then(|outside| {
+            let target = outside.other(reqwest::Url::parse(url).ok()?.host_str()?)?;
+            Some(crate::oauth::InterPlmn {
+                requester: outside.plmn.clone(),
+                target,
+            })
+        });
+        let inter_plmn = inter_plmn.as_ref();
+        let mut token = if crate::oauth::required(&service, inter_plmn) {
+            match crate::oauth::token_for(&service, inter_plmn, false).await {
                 Ok(t) => Some(t),
                 Err(e) => {
                     tracing::warn!(error = %e, "sending without an access token");
@@ -500,9 +509,9 @@ impl SbiClient {
             };
             if challenged && !renewed && crate::tls::installed().is_some() {
                 renewed = true;
-                match crate::oauth::token(&service, true).await {
+                match crate::oauth::token_for(&service, inter_plmn, true).await {
                     Ok(t) => {
-                        crate::oauth::learn_required(&service);
+                        crate::oauth::learn_required_in(&service, inter_plmn);
                         token = Some(t);
                         continue;
                     }

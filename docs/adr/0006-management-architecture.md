@@ -505,8 +505,8 @@ to the VNF:
     its own certificate. A consumer gets a token for them from the NRF
     when challenged, before it is registered too. `Nnrf_AccessToken`
     itself takes none.
-  - Not yet: roaming (tokens from the home NRF via the visited one,
-    TS 33.501 §13.4.1.2).
+  - Between PLMNs, the NRF asks the other PLMN's for the token (TS 33.501
+    §13.4.1.2), through the SEPPs: ADR 0025.
 - **FQDNs.** Over "https" the NFs reach each other by FQDN, not IP
   literal (TS 33.310 §6.1.3c.3 NOTE 2):
   - An NF's FQDN is its `sBIFqdn` (the SCP's: its `address`, when that is

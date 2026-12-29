@@ -237,6 +237,18 @@ pub async fn authorize(client: ClientIdentity, mut request: Request, next: Next)
                 Ok(claims) => claims,
                 Err(refusal) => return refuse_token(&refusal, &realm, &service),
             };
+            // The PLMN the request says it comes from is the token's
+            // consumer's (TS 33.501 §13.4.1.2.2 step 2).
+            let origin = request
+                .headers()
+                .get(crate::interconnect::ORIGINATING_NETWORK_ID)
+                .and_then(|v| v.to_str().ok());
+            if let (Some(origin), Some(consumer)) = (origin, crate::oauth::plmn_claim(&claims, "consumerPlmnId"))
+                && crate::interconnect::originating_plmn(origin).as_ref() != Some(&consumer)
+            {
+                let refusal = crate::oauth::Refusal::Invalid(format!("the token's consumer is of {consumer}"));
+                return refuse_token(&refusal, &realm, &service);
+            }
             if let Some(needed) =
                 missing_operation_scopes(&service, request.method().as_str(), request.uri().path(), &claims)
             {

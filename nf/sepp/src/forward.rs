@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use corus_sbi::client::{ClientError, TARGET_API_ROOT};
-use corus_sbi::interconnect::{ORIGINATING_NETWORK_ID, PlmnDomain};
+use corus_sbi::interconnect::{ORIGINATING_NETWORK_ID, PlmnDomain, originating_plmn};
 use corus_sbi::server::ClientIdentity;
 use corus_sbi::{Cause, SbiError};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
@@ -190,15 +190,6 @@ fn check_body(content_type: Option<&str>, body: &[u8]) -> Result<(), SbiError> {
         Ok(EncBlockIndex(true)) => Err(malformed("the body has an encBlockIndex".into())),
         Err(e) => Err(malformed(format!("the body is not JSON: {e}"))),
     }
-}
-
-/// The PLMN in a `3gpp-Sbi-Originating-Network-Id`; `None` for an SNPN or
-/// anything else.
-fn originating_plmn(value: &str) -> Option<PlmnDomain> {
-    let id = value.split(';').next()?.trim();
-    let mut parts = id.split('-');
-    let plmn = PlmnDomain::new(parts.next()?, parts.next()?)?;
-    parts.next().is_none().then_some(plmn)
 }
 
 /// The request's origin must be one of `plmns` (TS 33.501 §5.9.3.2);
