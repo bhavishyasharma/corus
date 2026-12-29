@@ -93,7 +93,7 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
 
 ## P2: Registrations (TS 29.503 §5.3, TS 23.502 §4.2.2)
 
-- [ ] **D4** Deregistration notification to the old AMF (TS 29.503
+- [x] **D4** Deregistration notification to the old AMF (TS 29.503
   §5.3.2.2.2 step 2a, §5.3.2.3.2; TS 23.502 §4.2.2.2.2 step 14d): when
   an AMF registers for the UE's 3GPP access and another AMF instance is
   registered (not purged), POST `DeregistrationData` to its
@@ -106,6 +106,11 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   stored. Delivery to another instance of the set when the old one is gone
   is ADR 0024 S2/S3 (binding indications), done in that work; that instance
   may be the new AMF itself, which then keeps the UE.
+  Done. The new AMF's registration does not wait for the old AMF, and a
+  notification that fails is logged and not sent again: the old AMF then
+  keeps the UE until its own checks (AMF F3a). Gap: the UDM stores
+  `initialRegistrationInd` and returns it to a GET, for which the spec has
+  it not applicable (Table 6.2.6.2.2-1).
 - [x] **D5** Subscription withdrawal (TS 23.502 §4.2.2.3.3 step 1,
   TS 29.503 §5.3.2.3.2): when the UE's subscription is removed from the
   store (its `am-data` or the whole subscriber, by the provisioning

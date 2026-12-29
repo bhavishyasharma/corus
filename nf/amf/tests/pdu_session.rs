@@ -1767,7 +1767,7 @@ fn record_pointer(records: &[(String, corus_udsf::store::Record)]) -> Option<u64
     serde_json::from_slice::<serde_json::Value>(amf).ok()?["pointer"].as_u64()
 }
 
-/// Another AMF of the set took the UE over while the old one still has it.
+/// Another AMF of the set takes the UE over while the old one still has it.
 /// Told by the UDM, the old one drops it and leaves its Record, SDM
 /// subscription and session to the new one. Told the same (the notification
 /// goes to any AMF of the set), the new one keeps it, and so does the old
@@ -1790,9 +1790,7 @@ async fn the_old_amf_of_the_set_leaves_the_ue_to_the_new_one() {
     assert_eq!(ue.read(&ics.nas).body, GmmBody::ServiceAccept);
     let new = u64::from(OTHER_POINTER);
     until_kept(&core, "the new AMF's Record", |r| record_pointer(r) == Some(new)).await;
-    assert_eq!(core.amf.registered_count(), 1, "the old AMF still has the UE");
-
-    dereg_notify(&core.amf, "UE_REGISTRATION_AREA_CHANGE", "3GPP_ACCESS").await;
+    // The UDM tells it (UDM D4).
     until("the old AMF dropped the UE", || core.amf.registered_count() == 0).await;
     for amf in [&core.amf, &b.amf] {
         dereg_notify(amf, "UE_REGISTRATION_AREA_CHANGE", "3GPP_ACCESS").await;
@@ -1802,6 +1800,27 @@ async fn the_old_amf_of_the_set_leaves_the_ue_to_the_new_one() {
     assert_eq!(b.amf.registered_count(), 1, "the new AMF keeps the UE");
     assert_eq!(record_pointer(&kept(&core).await), Some(new));
     assert_eq!(core.smf.as_ref().unwrap().session_count(), 1);
+    assert_eq!(sdm_subscribers(&core).await, [b.amf.nf_instance_id.to_string()]);
+}
+
+/// The UE registers afresh, with its SUCI, at an AMF of another set, which
+/// so has no context from the old one: the UDM tells the old AMF (UDM D4),
+/// which drops the UE and releases its session.
+#[tokio::test]
+async fn the_udm_tells_the_old_amf_of_an_initial_registration() {
+    let mut core = Core::start_with_smf().await;
+    let (_, _, b, mut gnb_b) = two_amf_sets(&mut core).await;
+    let smf = core.smf.clone().unwrap();
+    assert_eq!((core.amf.registered_count(), smf.session_count()), (1, 1));
+
+    register(&mut gnb_b, &mut Ue::new(0)).await;
+    until("the old AMF dropped the UE", || core.amf.registered_count() == 0).await;
+    until("its session released", || smf.session_count() == 0).await;
+    assert_eq!(b.amf.registered_count(), 1);
+    let key = corus_udr::store::Key::new(SUPI, "context-amf-3gpp-access");
+    let registration = core.store.get(&key).await.unwrap().unwrap();
+    assert_eq!(registration["amfInstanceId"], b.amf.nf_instance_id.to_string());
+    assert!(registration.get("purgeFlag").is_none(), "not purged by the old AMF");
     assert_eq!(sdm_subscribers(&core).await, [b.amf.nf_instance_id.to_string()]);
 }
 

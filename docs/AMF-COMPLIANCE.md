@@ -386,10 +386,8 @@ log, so the gNB waits for an answer that never comes.
     service request). The Record names its saving AMF (`pointer`). An old AMF that still
     has a task for the UE leaves it be at its mobile reachable expiry if
     the Record is another AMF's. A 5G-S-TMSI of another set is no longer
-    matched by its 5G-TMSI alone (#9). Gaps: the corus UDM sends no
-    deregistration notification to the old AMF on re-registration yet (TS
-    29.503 §5.3.2.2.2; UDM D4, which F3d is ready for), hence the check at
-    expiry; event exposure
+    matched by its 5G-TMSI alone (#9). The UDM now tells the old AMF (UDM
+    D4, F3d), so that check is a fallback. Gaps: event exposure
     subscriptions and N1 message subscriptions live in the old AMF's
     memory and are not moved.
   - [x] **F3b** UEContextTransfer and RegistrationStatusUpdate (ADR 0022

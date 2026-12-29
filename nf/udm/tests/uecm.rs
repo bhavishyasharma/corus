@@ -568,6 +568,61 @@ async fn the_old_smf_of_a_pdu_session_is_deregistered() {
     assert!(notified.try_recv().is_err(), "no one else was told");
 }
 
+/// The old AMF of a UE is told that another registered for it (TS 29.503
+/// §5.3.2.3.2; UDM D4), also one of its AMF Set, once the new one is
+/// registered; but not itself, nor an AMF that purged the UE.
+#[tokio::test]
+async fn the_old_amf_of_a_ue_is_deregistered() {
+    let (uecm, client, _stops) = start().await;
+    let (nf, mut notified) = sink().await;
+    let url = format!("{uecm}/{SUPI}/registrations/amf-3gpp-access");
+    let register = |n: u8, amf_id: &str, initial: Option<bool>| {
+        let mut body = json!({
+            "amfInstanceId": format!("5f8e7c1a-0000-4000-8000-0000000000{n:02}"),
+            "deregCallbackUri": format!("{nf}/amf/{n}"),
+            "guami": guami(amf_id),
+            "ratType": "NR",
+        });
+        if let Some(initial) = initial {
+            body["initialRegistrationInd"] = json!(initial);
+        }
+        let (client, url) = (client.clone(), url.clone());
+        async move { client.put::<_, Value>(&url, &body).await.unwrap().status.as_u16() }
+    };
+    let told = |n: u8, reason: &str| {
+        (
+            format!("/amf/{n}"),
+            json!({ "deregReason": reason, "accessType": "3GPP_ACCESS" }),
+        )
+    };
+
+    assert_eq!(register(1, "cafe00", Some(true)).await, 201);
+    assert_eq!(
+        register(1, "cafe01", Some(true)).await,
+        200,
+        "the same AMF, another GUAMI"
+    );
+    // Of the same set, then of another.
+    assert_eq!(register(2, "cafe02", None).await, 200);
+    assert_eq!(notified.recv().await.unwrap(), told(1, "UE_REGISTRATION_AREA_CHANGE"));
+    register(3, "caf000", Some(false)).await;
+    assert_eq!(notified.recv().await.unwrap(), told(2, "UE_REGISTRATION_AREA_CHANGE"));
+    register(4, "cafe00", Some(true)).await;
+    assert_eq!(notified.recv().await.unwrap(), told(3, "UE_INITIAL_REGISTRATION"));
+
+    let purge = json!({ "guami": guami("cafe00"), "purgeFlag": true });
+    client.merge_patch::<_, Value>(&url, &purge).await.unwrap();
+    register(5, "caf000", Some(true)).await;
+    register(6, "cafe00", Some(true)).await;
+    assert_eq!(
+        notified.recv().await.unwrap(),
+        told(5, "UE_INITIAL_REGISTRATION"),
+        "not AMF 4, which purged the UE"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(notified.try_recv().is_err(), "nothing else was sent");
+}
+
 /// The AMF updates the PEI of its registration; the HSS has the UDM
 /// deregister the AMF, which is notified with the reason given and purged;
 /// all the UE's registrations are read at once, by SUPI or GPSI.

@@ -14,6 +14,10 @@
 //! read all of a UE's registrations at once (`GetRegistrations`,
 //! §5.3.2.5.x), by SUPI or GPSI.
 //!
+//! When an AMF registers for a UE that another AMF is registered for, that
+//! one, of the same AMF Set or not, is sent a deregistration notification
+//! (§5.3.2.3.2), and drops the UE.
+//!
 //! When an SMF registers for a PDU session that another SMF, not of its NF
 //! Set, is registered for, that one is sent a deregistration notification
 //! (§5.3.2.3.2) and releases the session.
@@ -363,7 +367,8 @@ async fn get_smf_registrations(State(udm): State<Arc<Udm>>, Path(supi): Path<Str
 }
 
 /// `3GppRegistration` (§5.3.2.2.2): 201 for a new registration, 200 when
-/// it replaces one.
+/// it replaces one. Another AMF whose registration it replaces is told
+/// ([`tell_old_amf`]).
 async fn register(
     State(udm): State<Arc<Udm>>,
     Path(supi): Path<String>,
@@ -401,6 +406,11 @@ async fn register(
         if let Err(e) = crate::withdrawal::watch(&udm, &supi, &origin, &body).await {
             tracing::warn!(%supi, error = %e, "watching the subscription for withdrawal failed");
         }
+        if let Some(old) = replaced {
+            // Not awaited: the old AMF may be gone. It asks the UDM which
+            // AMF is registered, so only now that the new one is stored.
+            tokio::spawn(tell_old_amf(udm.clone(), supi.clone(), old, body.clone()));
+        }
         (created, happened)
     };
     let amf = registration.amf_instance_id.to_string();
@@ -423,6 +433,39 @@ async fn register(
     } else {
         Ok((StatusCode::OK, Json(body)).into_response())
     }
+}
+
+/// The AMF registered for the UE is told that another one now is (TS 29.503
+/// §5.3.2.2.2 step 2a, §5.3.2.3.2; TS 23.502 §4.2.2.2.2 step 14d), also one
+/// of its AMF Set: `UE_INITIAL_REGISTRATION` if the UE registered afresh,
+/// else `UE_REGISTRATION_AREA_CHANGE`. Not an AMF that purged the UE, which
+/// has nothing left of it.
+async fn tell_old_amf(udm: Arc<Udm>, supi: String, old: Value, new: Value) {
+    if same_id(&old["amfInstanceId"], &new["amfInstanceId"]) || old["purgeFlag"] == true {
+        return;
+    }
+    let Some(callback) = old["deregCallbackUri"].as_str() else {
+        return;
+    };
+    let reason = if new["initialRegistrationInd"] == true {
+        "UE_INITIAL_REGISTRATION"
+    } else {
+        "UE_REGISTRATION_AREA_CHANGE"
+    };
+    match crate::withdrawal::notify_deregistration(&udm, callback, amf_binding(&old), reason).await {
+        Ok(()) => tracing::info!(%supi, %callback, reason, "old AMF deregistered"),
+        Err(e) => tracing::warn!(%supi, %callback, error = %e, "AMF deregistration notification failed"),
+    }
+}
+
+/// The AMF of a registration and its AMF Set, by which another of the set
+/// is found if it does not answer.
+fn amf_binding(registration: &Value) -> Option<(String, String)> {
+    let amf = registration["amfInstanceId"].as_str()?;
+    Some((
+        amf.to_string(),
+        crate::sdm_subscriptions::guami_set(&registration["guami"])?,
+    ))
 }
 
 /// Whether the subscription lets the UE register with this AMF (TS 29.503
@@ -705,11 +748,7 @@ async fn dereg_amf(
     let Some(callback) = registration["deregCallbackUri"].as_str() else {
         return Err(context_not_found(format!("the AMF of {supi} takes no deregistration")));
     };
-    let bound = registration["amfInstanceId"]
-        .as_str()
-        .zip(crate::sdm_subscriptions::guami_set(&registration["guami"]))
-        .map(|(nf, set)| (nf.to_string(), set));
-    match crate::withdrawal::notify_deregistration(&udm, callback, bound, &reason).await {
+    match crate::withdrawal::notify_deregistration(&udm, callback, amf_binding(&registration), &reason).await {
         Ok(()) => tracing::info!(%supi, %callback, %reason, "AMF deregistered"),
         Err(e) => tracing::warn!(%supi, %callback, error = %e, "AMF deregistration notification failed"),
     }
