@@ -42,6 +42,12 @@ impl Key {
         Key::new(crate::resource::SHARED_DATA, crate::resource::SHARED_DATA).with_key(id)
     }
 
+    /// The IDs of the group of UEs with the external ID `ext`.
+    pub fn group(ext: impl Into<String>) -> Self {
+        use crate::resource::GROUP_IDENTIFIERS;
+        Key::new(GROUP_IDENTIFIERS, GROUP_IDENTIFIERS).with_key(ext)
+    }
+
     pub fn with_key(mut self, key: impl Into<String>) -> Self {
         self.key = key.into();
         self
@@ -355,7 +361,8 @@ impl SubscriberStore {
     }
 
     /// UE IDs with any data that start with `prefix`, in order, after
-    /// `after`, at most `limit`. Shared data is no UE's.
+    /// `after`, at most `limit`. Shared data is no UE's, nor is what there is
+    /// of groups and of any UE.
     pub async fn ue_ids(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>, SbiError> {
         match self {
             SubscriberStore::Memory(m) => {
@@ -363,7 +370,7 @@ impl SubscriberStore {
                 let mut ids: Vec<String> = Vec::new();
                 for key in map.keys() {
                     if !key.ue_id.starts_with(prefix)
-                        || key.ue_id == crate::resource::SHARED_DATA
+                        || no_ue(&key.ue_id)
                         || after.is_some_and(|a| key.ue_id.as_str() <= a)
                         || ids.last() == Some(&key.ue_id)
                     {
@@ -378,7 +385,9 @@ impl SubscriberStore {
             }
             SubscriberStore::Postgres(pool) => sqlx::query_scalar(
                 "SELECT DISTINCT ue_id FROM subscription_data
-                 WHERE ue_id > $1 AND starts_with(ue_id, $3) AND ue_id <> 'shared-data' ORDER BY ue_id LIMIT $2",
+                 WHERE ue_id > $1 AND starts_with(ue_id, $3)
+                 AND ue_id NOT IN ('shared-data', 'group-identifiers', 'anyUE')
+                 AND NOT starts_with(ue_id, 'extgroupid-') ORDER BY ue_id LIMIT $2",
             )
             .bind(after.unwrap_or(""))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
@@ -422,6 +431,43 @@ impl SubscriberStore {
             .fetch_all(pool)
             .await
             .map_err(db_error),
+        }
+    }
+
+    /// The members of the group with the internal group ID `group`, each
+    /// with its GPSIs, from their access and mobility subscription data; in
+    /// the order of the SUPIs.
+    pub async fn group_members(&self, group: &str) -> Result<Vec<(String, Vec<String>)>, SbiError> {
+        let has = |list: &Value| -> Vec<String> {
+            let list = list.as_array().into_iter().flatten();
+            list.filter_map(|v| v.as_str().map(str::to_string)).collect()
+        };
+        match self {
+            SubscriberStore::Memory(m) => Ok(m
+                .map
+                .lock()
+                .await
+                .iter()
+                .filter(|(k, v)| {
+                    k.resource == crate::resource::AM_DATA && has(&v["internalGroupIds"]).iter().any(|g| g == group)
+                })
+                .map(|(k, v)| (k.ue_id.clone(), has(&v["gpsis"])))
+                .collect()),
+            // The expression matches the index of 0007_groups.sql.
+            SubscriberStore::Postgres(pool) => {
+                let rows: Vec<(String, Option<Value>)> = sqlx::query_as(
+                    "SELECT ue_id, data -> 'gpsis' FROM subscription_data
+                     WHERE resource = 'am-data' AND data -> 'internalGroupIds' ? $1 ORDER BY ue_id",
+                )
+                .bind(group)
+                .fetch_all(pool)
+                .await
+                .map_err(db_error)?;
+                Ok(rows
+                    .into_iter()
+                    .map(|(ue, gpsis)| (ue, has(&gpsis.unwrap_or_default())))
+                    .collect())
+            }
         }
     }
 
@@ -535,6 +581,12 @@ fn af_gpsis(doc: &Value) -> impl Iterator<Item = &str> {
     maps.filter_map(Value::as_object)
         .flat_map(|m| m.values())
         .filter_map(Value::as_str)
+}
+
+/// Whether what is kept as this UE ID is of no one UE.
+fn no_ue(ue_id: &str) -> bool {
+    use crate::resource::{ANY_UE, GROUP_IDENTIFIERS, GROUP_PREFIX, SHARED_DATA};
+    [SHARED_DATA, GROUP_IDENTIFIERS, ANY_UE].contains(&ue_id) || ue_id.starts_with(GROUP_PREFIX)
 }
 
 fn impus(doc: &Value) -> Vec<&str> {

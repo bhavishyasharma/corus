@@ -13,7 +13,8 @@
 //!   registered for each PDU session of the UE (Nudm_UECM).
 //! - `context-data/ee-subscriptions`: the UE's event exposure subscriptions
 //!   (Nudm_EE), each with the subscriptions made for it at AMFs
-//!   (`…/{subsId}/amf-subscriptions`).
+//!   (`…/{subsId}/amf-subscriptions`); and the same of a group of UEs, or
+//!   of any UE (`group-data/{ueGroupId}/ee-subscriptions`).
 //! - `context-data/pei-info`: the UE's PEI and when it changed, read with
 //!   other sets by `context-data`.
 //! - `ue-update-confirmation-data/sor-data` and `…/upu-data`: the state of
@@ -45,6 +46,8 @@ use crate::api::BASE_PATH;
 
 pub fn router(store: SubscriberStore, max_age: std::time::Duration) -> Router {
     let ue = format!("{BASE_PATH}/subscription-data/{{ueId}}");
+    // The same of a group of UEs, or any UE, kept as if it were a UE.
+    let group = format!("{BASE_PATH}/subscription-data/group-data/{{ueGroupId}}");
     let identity = Router::new()
         .route(&format!("{ue}/identity-data"), get(identity_data))
         .with_state(store.clone());
@@ -74,6 +77,17 @@ pub fn router(store: SubscriberStore, max_age: std::time::Duration) -> Router {
         )
         .route(
             &format!("{ue}/context-data/ee-subscriptions/{{subsId}}/amf-subscriptions"),
+            get(get_amf_subscriptions)
+                .put(put_amf_subscriptions)
+                .delete(delete_amf_subscriptions),
+        )
+        .route(&format!("{group}/ee-subscriptions"), get(list_ee).post(create_ee))
+        .route(
+            &format!("{group}/ee-subscriptions/{{subsId}}"),
+            get(get_ee).put(put_ee).delete(delete_ee),
+        )
+        .route(
+            &format!("{group}/ee-subscriptions/{{subsId}}/amf-subscriptions"),
             get(get_amf_subscriptions)
                 .put(put_amf_subscriptions)
                 .delete(delete_amf_subscriptions),
@@ -349,6 +363,15 @@ async fn delete_smf(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The path of the EE subscriptions of a UE, of a group or of any UE.
+fn ee_subscriptions(ue_id: &str) -> String {
+    let of = match crate::group_data::is_group(ue_id) {
+        true => format!("group-data/{}", corus_sbi::nrf::percent(ue_id)),
+        false => format!("{ue_id}/context-data"),
+    };
+    format!("{BASE_PATH}/subscription-data/{of}/ee-subscriptions")
+}
+
 /// `Queryeesubscriptions`: the UE's subscriptions, each with its AMF
 /// subscriptions (`EeSubscriptionExt`).
 async fn list_ee(State(store): State<SubscriberStore>, Path(ue_id): Path<String>) -> Result<Json<Value>, SbiError> {
@@ -391,10 +414,7 @@ async fn create_ee(
     store
         .put(&Key::new(&ue_id, CONTEXT_EE_SUBSCRIPTION).with_key(&id), body.clone())
         .await?;
-    let location = format!(
-        "{}{BASE_PATH}/subscription-data/{ue_id}/context-data/ee-subscriptions/{id}",
-        origin(&headers, &uri)
-    );
+    let location = format!("{}{}/{id}", origin(&headers, &uri), ee_subscriptions(&ue_id));
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
 }
 
@@ -474,8 +494,9 @@ async fn put_amf_subscriptions(
     let key = Key::new(&ue_id, CONTEXT_EE_AMF_SUBSCRIPTIONS).with_key(&id);
     if store.put(&key, body.clone()).await? {
         let location = format!(
-            "{}{BASE_PATH}/subscription-data/{ue_id}/context-data/ee-subscriptions/{id}/amf-subscriptions",
-            origin(&headers, &uri)
+            "{}{}/{id}/amf-subscriptions",
+            origin(&headers, &uri),
+            ee_subscriptions(&ue_id)
         );
         Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(body)).into_response())
     } else {

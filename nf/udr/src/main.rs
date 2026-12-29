@@ -4,7 +4,8 @@
 //! and runs the UDR once its EM has created its `UdrFunction` (ADR 0006).
 //! `corus-udr --config <bootstrap.toml> subscriber …` provisions
 //! subscribers in the store of the bootstrap's `[deployment.store]`, and
-//! `corus-udr --config <bootstrap.toml> shared-data …` the data they share.
+//! `corus-udr --config <bootstrap.toml> shared-data …` the data they share,
+//! and `corus-udr --config <bootstrap.toml> group …` groups of them.
 //! Set `RUST_LOG` to change logging (default `info`).
 
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use clap::{Parser, Subcommand};
 use corus_crypto::protection::{ProtectionKey, ProtectionKeys};
 use corus_mns::host::Bootstrap;
 use corus_udr::config::StoreConfig;
+use corus_udr::groups;
 use corus_udr::managed::{Deployment, Udr};
 use corus_udr::protect;
 use corus_udr::provision::{self, Credentials, Profile};
@@ -38,6 +40,48 @@ enum Command {
     /// `SharedData`) in the configured store.
     #[command(subcommand)]
     SharedData(SharedDataCommand),
+    /// Manage groups of subscribers in the configured store.
+    #[command(subcommand)]
+    Group(GroupCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum GroupCommand {
+    /// Add a group, or replace the AFs of one.
+    Set {
+        /// The external group ID, such as extgroupid-meters@example.com.
+        #[arg(long)]
+        external_id: String,
+        /// The internal group ID (TS 23.003 §19.9), such as
+        /// 0000000a-001-01-01.
+        #[arg(long)]
+        internal_id: String,
+        /// An AF that may have the group's IDs translated (repeatable);
+        /// without any, every AF may.
+        #[arg(long = "allowed-af")]
+        allowed_afs: Vec<String>,
+    },
+    /// Put a subscriber in a group.
+    AddMember {
+        #[arg(long)]
+        external_id: String,
+        #[arg(long)]
+        supi: String,
+    },
+    /// Take a subscriber out of a group.
+    RemoveMember {
+        #[arg(long)]
+        external_id: String,
+        #[arg(long)]
+        supi: String,
+    },
+    /// Print the groups and their members as JSON.
+    Show,
+    /// Remove a group. Its members stay, without it.
+    Delete {
+        #[arg(long)]
+        external_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -267,7 +311,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let Some(path) = &cli.config else {
-        bail!("usage: corus-udr --config <bootstrap.toml> [subscriber …|shared-data …]");
+        bail!("usage: corus-udr --config <bootstrap.toml> [subscriber …|shared-data …|group …]");
     };
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let bootstrap = Bootstrap::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -296,6 +340,48 @@ async fn main() -> anyhow::Result<()> {
                         bail!("no shared data {id}");
                     }
                     println!("deleted {id}");
+                }
+            }
+            Ok(())
+        }
+        Some(Command::Group(command)) => {
+            let store = store(&deployment).await?;
+            match command {
+                GroupCommand::Set {
+                    external_id,
+                    internal_id,
+                    allowed_afs,
+                } => {
+                    let created = groups::set(&store, &external_id, &internal_id, &allowed_afs).await?;
+                    println!("{} {external_id}", if created { "added" } else { "replaced" });
+                }
+                GroupCommand::AddMember { external_id, supi } => {
+                    match groups::set_member(&store, &external_id, &supi, true).await? {
+                        true => println!("added {supi} to {external_id}"),
+                        false => println!("{supi} was in {external_id} already"),
+                    }
+                }
+                GroupCommand::RemoveMember { external_id, supi } => {
+                    if !groups::set_member(&store, &external_id, &supi, false).await? {
+                        bail!("{supi} is not in {external_id}");
+                    }
+                    println!("removed {supi} from {external_id}");
+                }
+                GroupCommand::Show => {
+                    let mut all = groups::all(&store).await?;
+                    for group in &mut all {
+                        let members = store
+                            .group_members(group["intGroupId"].as_str().unwrap_or_default())
+                            .await?;
+                        group["members"] = members.into_iter().map(|(supi, _)| supi).collect();
+                    }
+                    println!("{}", serde_json::to_string_pretty(&all)?);
+                }
+                GroupCommand::Delete { external_id } => {
+                    if !groups::delete(&store, &external_id).await? {
+                        bail!("no group {external_id}");
+                    }
+                    println!("deleted {external_id}");
                 }
             }
             Ok(())

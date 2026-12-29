@@ -1,7 +1,9 @@
-//! Identifier translation (TS 29.503 §5.2.2.2.10, §5.2.2.2.25), for the NEF
+//! Identifier translation (TS 29.503 §5.2.2.2.10, §5.2.2.2.14, §5.2.2.2.25), for the NEF
 //! and others that serve AFs: the SUPI of a GPSI and the GPSI of a SUPI,
 //! for one UE (`/{ueId}/id-translation-result`) or several
-//! (`/multiple-identifiers`), from the UDR's identity data.
+//! (`/multiple-identifiers`), from the UDR's identity data; and the internal
+//! ID of an external group ID, or the other way around, with the group's
+//! members if asked for (`/group-data/group-identifiers`).
 //!
 //! A translation for an AF (`af-id`) is refused if the UE's identity data
 //! lists the AFs allowed and not this one. Of the UE's GPSIs, an AF gets
@@ -9,6 +11,8 @@
 //! without one, the UE's first (§6.1.6.2.18). That one is an MSISDN only
 //! for an AF that is listed: the list is where the operator has the user's
 //! consent to give the number away. An AF does not get the other GPSIs.
+//! The same goes for the members of a group, and a group can have a list of
+//! AFs of its own.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,7 +22,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use corus_sbi::nrf::percent;
 use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::{AppPortId, IdTranslationResult, UeIdentifiers};
+use corus_sbi_models::{AppPortId, IdTranslationResult, NudmSdmGroupIdentifiers, UeIdentifiers};
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 
@@ -34,6 +38,10 @@ pub fn router(udm: Arc<Udm>) -> Router {
             get(id_translation_result),
         )
         .route(&format!("{BASE_PATH}/multiple-identifiers"), get(multiple_identifiers))
+        .route(
+            &format!("{BASE_PATH}/group-data/group-identifiers"),
+            get(group_identifiers),
+        )
         .with_state(udm);
     corus_sbi::conditional::cacheable(router, max_age)
 }
@@ -254,6 +262,66 @@ async fn multiple_identifiers(State(udm): State<Arc<Udm>>, Query(q): Params) -> 
     }
     let attribute = if of_gpsis { "ueIdList" } else { "ueIdGpsiList" };
     typed(json!({ attribute: found })).map(Json)
+}
+
+/// `GetGroupIdentifiers` (`GET /group-data/group-identifiers`): of the group
+/// with the `ext-group-id` or the `int-group-id`. For an AF, those members
+/// are left out that do not let it have their identity.
+async fn group_identifiers(
+    State(udm): State<Arc<Udm>>,
+    Query(q): Params,
+) -> Result<Json<NudmSdmGroupIdentifiers>, SbiError> {
+    let (id, external) = match (q.get("ext-group-id"), q.get("int-group-id")) {
+        (Some(ext), None) => (ext, true),
+        (None, Some(int)) => (int, false),
+        (None, None) => {
+            return Err(SbiError::new(
+                Cause::MandatoryQueryParamMissing,
+                "ext-group-id or int-group-id is needed",
+            )
+            .with_invalid_param("ext-group-id", "missing, as is int-group-id"));
+        }
+        (Some(_), Some(_)) => {
+            return Err(SbiError::new(
+                Cause::InvalidQueryParam,
+                "ext-group-id and int-group-id exclude each other",
+            )
+            .with_invalid_param("int-group-id", "with ext-group-id"));
+        }
+    };
+    let members = q.get("ue-id-ind").is_some_and(|v| v == "true");
+    let mut group = crate::ee_groups::identifiers(&udm, id, external, members)
+        .await?
+        .ok_or_else(|| {
+            SbiError::new(
+                Cause::Other(StatusCode::NOT_FOUND, "GROUP_IDENTIFIER_NOT_FOUND".into()),
+                format!("no group {id}"),
+            )
+        })?;
+    let asked = Asked {
+        af_id: q.get("af-id").cloned(),
+        ..Default::default()
+    };
+    asked.authorize(&group)?;
+    if asked.for_af() && !group["ueIdList"].is_null() {
+        let mut allowed = Vec::new();
+        for ue in group["ueIdList"].as_array().into_iter().flatten() {
+            let Some(supi) = ue["supi"].as_str() else { continue };
+            let identity = identity_data(&udm, supi).await?;
+            if asked.authorize(&identity).is_ok() {
+                let gpsis = asked.gpsis(&identity);
+                allowed.push(match gpsis.is_empty() {
+                    true => json!({ "supi": supi }),
+                    false => json!({ "supi": supi, "gpsiList": gpsis }),
+                });
+            }
+        }
+        group["ueIdList"] = allowed.into();
+    }
+    if let Some(group) = group.as_object_mut() {
+        group.remove("allowedAfIds");
+    }
+    typed(group).map(Json)
 }
 
 /// The `SupiInfo` of a GPSI, or the `GpsiInformation` of a SUPI.

@@ -71,10 +71,13 @@ pub mod ee {
     use super::Features;
 
     pub const PATCH_REPORT: u32 = 1;
+    /// Group members can be left out of a subscription, and are when they
+    /// leave the group.
+    pub const DGEM: u32 = 3;
     /// The answer to a subscription has the immediate reports of another NF.
     pub const IERSR: u32 = 4;
 
-    pub const SUPPORTED: Features = Features::of(&[PATCH_REPORT, IERSR]);
+    pub const SUPPORTED: Features = Features::of(&[PATCH_REPORT, DGEM, IERSR]);
 }
 
 /// Features of Nudm_PP (table 6.5.8-1). Not supported: `MembersData` (3),

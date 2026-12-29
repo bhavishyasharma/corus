@@ -225,3 +225,68 @@ async fn identity_and_context_data() {
         let _ = stop.send(());
     }
 }
+
+#[tokio::test]
+async fn groups() {
+    for (name, store) in stores().await {
+        let n = uuid::Uuid::new_v4().as_u128() % 10_000_000_000;
+        let (supi, ext) = (format!("imsi-00101{n:010}"), format!("extgroupid-{n}@corus.example"));
+        let int = format!("{:08x}-001-01-0a", n % 0xffff_ffff);
+        provision::set_profile(&store, &supi, &Profile::default())
+            .await
+            .unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!(
+            "http://{}/nudr-dr/v2/subscription-data/group-data",
+            l.local_addr().unwrap()
+        );
+        tokio::spawn(corus_udr::serve(l, store.clone(), std::future::pending()));
+        let c = SbiClient::new().unwrap();
+
+        let ids = format!("{base}/group-identifiers");
+        assert!(not_found(c.get::<Value>(&format!("{ids}?ext-group-id={ext}")).await));
+        assert!(matches!(
+            c.get::<Value>(&ids).await,
+            Err(ClientError::Problem(p)) if p.status == StatusCode::BAD_REQUEST
+        ));
+        corus_udr::groups::set(&store, &ext, &int, &["af1".into()])
+            .await
+            .unwrap();
+        let get = async |query: String| c.get::<Value>(&format!("{ids}?{query}")).await.unwrap().body.unwrap();
+        let group = json!({ "extGroupId": ext, "intGroupId": int, "allowedAfIds": ["af1"] });
+        assert_eq!(get(format!("int-group-id={int}&ue-id-ind=true")).await, group, "{name}");
+        corus_udr::groups::set_member(&store, &ext, &supi, true).await.unwrap();
+        assert_eq!(get(format!("ext-group-id={ext}")).await, group, "{name}");
+        assert_eq!(
+            get(format!("ext-group-id={ext}&ue-id-ind=true")).await["ueIdList"],
+            json!([{ "supi": supi }]),
+            "{name}"
+        );
+
+        // Its EE profile and subscriptions, which no UE's are.
+        let profile = json!({ "restrictedEventTypes": ["ROAMING_STATUS"] });
+        let at = format!("{base}/{ext}/ee-profile-data");
+        assert!(not_found(c.get::<Value>(&at).await));
+        let key = corus_subscriber_store::Key::new(&ext, "ee-profile-data");
+        store.put(&key, profile.clone()).await.unwrap();
+        assert_eq!(c.get::<Value>(&at).await.unwrap().body.unwrap(), profile);
+        let ees = format!("{base}/{ext}/ee-subscriptions");
+        let ee = json!({
+            "callbackReference": "http://nef/cb",
+            "monitoringConfigurations": { "1": { "eventType": "LOCATION_REPORTING" } },
+        });
+        let created = c.post::<_, Value>(&ees, &ee).await.unwrap();
+        let location = created.headers[header::LOCATION].to_str().unwrap().to_string();
+        let infos = json!([{ "amfInstanceId": uuid::Uuid::new_v4().to_string(), "subscriptionId": "http://amf/s/1" }]);
+        let amf_subs = format!("{location}/amf-subscriptions");
+        c.put::<_, Value>(&amf_subs, &infos).await.unwrap();
+        let list = c.get::<Value>(&ees).await.unwrap().body.unwrap();
+        assert_eq!(list[0]["amfSubscriptionInfoList"], infos, "{name}");
+        c.delete::<Value>(&location).await.unwrap();
+        assert!(not_found(c.get::<Value>(&ees).await), "{name}");
+
+        corus_udr::groups::delete(&store, &ext).await.unwrap();
+        provision::delete(&store, &ext).await.unwrap();
+        provision::delete(&store, &supi).await.unwrap();
+    }
+}

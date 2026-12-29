@@ -297,15 +297,13 @@ async fn register(
     // The UE's event exposure subscriptions go to the AMF only if it has
     // none: an AMF that took over the UE's context from another got them
     // with it (TS 29.503 §6.2.6.2.2 `noEeSubscriptionInd`).
-    let follow = body["noEeSubscriptionInd"] == true;
+    let none = body["noEeSubscriptionInd"] == true;
     let reachable = body["ueReachableInd"].as_str() != Some("NOT_REACHABLE");
     {
         let (udm, supi, origin) = (udm.clone(), supi.clone(), origin.clone());
         tokio::spawn(async move {
             ee_events::happened(udm.clone(), supi.clone(), happened, None).await;
-            if follow {
-                crate::ee::follow_ue(udm, supi, amf, reachable, origin).await;
-            }
+            crate::ee::follow_ue(udm, supi, amf, none.then_some(reachable), origin).await;
         });
     }
     if created {

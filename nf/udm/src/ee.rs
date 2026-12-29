@@ -1,6 +1,7 @@
 //! The `Nudm_EventExposure` service (TS 29.503 §5.5; TS 23.502
 //! §4.15.3.2.2): an NF, such as the NEF, subscribes to events of a UE,
-//! named by SUPI or GPSI.
+//! named by SUPI or GPSI, of a group of UEs or of any UE
+//! ([`crate::ee_groups`]).
 //!
 //! The UDM keeps the subscription in the UDR. Events are detected
 //!
@@ -24,7 +25,7 @@
 //! far as the UDM sees them: the AMF counts those it sends. What may be
 //! monitored, and by whom, is in the UE's `ee-profile-data`, if it has any.
 //!
-//! Not supported: groups of UEs and any UE, and events the SMF detects.
+//! Not supported: events the SMF detects.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,13 +36,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::{DateTime, Utc};
 use corus_sbi::features::Features;
+use corus_sbi::nrf::percent;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{NudmEeEeSubscription, PatchItem};
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Map, Value, json};
 
 use crate::Udm;
-use crate::ee_events::{Happened, expired, forget_counts, happened, limit, now, reports_of, state, through_udm};
+use crate::ee_events::{Happened, Only, expired, forget_counts, happened, limit, now, reports_of, state, through_udm};
+use crate::ee_groups::{self, is_group, is_many};
 use crate::features::ee as feature;
 use crate::uecm::{origin, parse};
 
@@ -59,7 +62,7 @@ pub fn router(udm: Arc<Udm>) -> Router {
             axum::routing::patch(modify).delete(remove),
         )
         .route(
-            &format!("{CALLBACK_PATH}/{{supi}}/{{subscriptionId}}/{{referenceId}}"),
+            &format!("{CALLBACK_PATH}/{{ueIdentity}}/{{subscriptionId}}/{{referenceId}}"),
             post(ue_active),
         )
         .with_state(udm)
@@ -88,9 +91,11 @@ fn detector(config: &Value) -> Option<Detector> {
         "REGISTRATION_STATE_REPORT" => Detector::Amf("REGISTRATION_STATE_REPORT"),
         "LOSS_OF_CONNECTIVITY" => Detector::Amf("LOSS_OF_CONNECTIVITY"),
         "UE_REACHABILITY_FOR_SMS" => Detector::Activity,
-        "ROAMING_STATUS" | "CHANGE_OF_SUPI_PEI_ASSOCIATION" | "CN_TYPE_CHANGE" | "UE_MEMORY_AVAILABLE_FOR_SMS" => {
-            Detector::Udm
-        }
+        "ROAMING_STATUS"
+        | "CHANGE_OF_SUPI_PEI_ASSOCIATION"
+        | "CN_TYPE_CHANGE"
+        | "UE_MEMORY_AVAILABLE_FOR_SMS"
+        | "GROUP_MEMBER_LIST_CHANGE" => Detector::Udm,
         _ => return None,
     })
 }
@@ -115,8 +120,25 @@ pub(crate) async fn supi_of(udm: &Udm, ue_identity: &str) -> Result<String, SbiE
         .ok_or_else(|| not_found("USER_NOT_FOUND", format!("no SUPI for {ue_identity}")))
 }
 
+/// Whose subscriptions a UE identity in a request names: the UE's, by its
+/// SUPI, or those of a group or any UE, as given.
+async fn owner(udm: &Udm, ue_identity: &str) -> Result<String, SbiError> {
+    match is_many(ue_identity) {
+        true => Ok(ue_identity.to_string()),
+        false => supi_of(udm, ue_identity).await,
+    }
+}
+
+/// The EE subscriptions of `of` ([`owner`]) at the UDR.
+fn subscriptions(of: &str) -> String {
+    match is_many(of) {
+        true => format!("group-data/{}/ee-subscriptions", percent(of)),
+        false => format!("{of}/context-data/ee-subscriptions"),
+    }
+}
+
 /// The monitoring configurations of a subscription, by reference.
-fn configurations(ee: &Value) -> impl Iterator<Item = (&String, &Value)> {
+pub(crate) fn configurations(ee: &Value) -> impl Iterator<Item = (&String, &Value)> {
     ee["monitoringConfigurations"].as_object().into_iter().flatten()
 }
 
@@ -155,12 +177,15 @@ fn check(ee: &Value) -> Result<(), SbiError> {
 }
 
 /// Why a configuration cannot be served, if so (`FailedCause`), given the
-/// UE's `EeProfileData` (null for none).
-fn failure(ee: &Value, config: &Value, profile: &Value) -> Option<&'static str> {
+/// `EeProfileData` of `of` (null for none).
+fn failure(of: &str, ee: &Value, config: &Value, profile: &Value) -> Option<&'static str> {
     let Some(detector) = detector(config) else {
         return Some("UNSUPPORTED_MONITORING_EVENT_TYPE");
     };
     let event = config["eventType"].as_str().unwrap_or_default();
+    if event == "GROUP_MEMBER_LIST_CHANGE" && !is_group(of) {
+        return Some("UNSUPPORTED_MONITORING_EVENT_TYPE");
+    }
     if profile["restrictedEventTypes"]
         .as_array()
         .is_some_and(|restricted| restricted.iter().any(|e| e == event))
@@ -227,12 +252,12 @@ fn none_served(failed: Map<String, Value>) -> Response {
         .into_response()
 }
 
-async fn profile(udm: &Udm, supi: &str) -> Result<Value, SbiError> {
-    Ok(udm
-        .udr
-        .get(&format!("{supi}/ee-profile-data"))
-        .await?
-        .unwrap_or_default())
+async fn profile(udm: &Udm, of: &str) -> Result<Value, SbiError> {
+    let path = match is_many(of) {
+        true => format!("group-data/{}/ee-profile-data", percent(of)),
+        false => format!("{of}/ee-profile-data"),
+    };
+    Ok(udm.udr.get(&path).await?.unwrap_or_default())
 }
 
 /// `CreateEeSubscription` (§5.5.2.2): 201 `CreatedEeSubscription`.
@@ -244,13 +269,15 @@ async fn create(
     Json(mut body): Json<Value>,
 ) -> Result<Response, SbiError> {
     let _: NudmEeEeSubscription = parse(&body, "EeSubscription")?;
-    if ue_identity.starts_with("extgroupid-") || ue_identity == "anyUE" {
-        return Err(SbiError::new(
-            Cause::Other(StatusCode::NOT_IMPLEMENTED, "UNSUPPORTED_UE_IDENTITY".into()),
-            format!("events of {ue_identity} (a group or any UE) are not supported"),
-        ));
-    }
-    let supi = supi_of(&udm, &ue_identity).await?;
+    let of = owner(&udm, &ue_identity).await?;
+    let group = match is_group(&of) {
+        true => Some(
+            ee_groups::identifiers(&udm, &of, true, true)
+                .await?
+                .ok_or_else(|| not_found("USER_NOT_FOUND", format!("no group {of}")))?,
+        ),
+        false => None,
+    };
     let used = Features::negotiate(&mut body, feature::SUPPORTED);
     check(&body)?;
     if let Some(body) = body.as_object_mut() {
@@ -258,13 +285,26 @@ async fn create(
         for attribute in ["contextInfo", "gpsi", "subscriptionId"] {
             body.remove(attribute);
         }
+        if !used.has(feature::DGEM) || group.is_none() {
+            for list in ee_groups::LISTS {
+                body.remove(list);
+            }
+        }
+    }
+    if let Some(group) = &group
+        && let Some(gpsi) = ee_groups::settle_lists(&mut body, &Value::Null, group)
+    {
+        return Err(SbiError::new(
+            optional_incorrect(),
+            format!("no member of {of} has the GPSI {gpsi}"),
+        ));
     }
 
     // Keep the configurations the UDM can serve; the rest fail.
-    let profile = profile(&udm, &supi).await?;
+    let profile = profile(&udm, &of).await?;
     let failed: Map<String, Value> = configurations(&body)
         .filter_map(|(reference, config)| {
-            let cause = failure(&body, config, &profile)?;
+            let cause = failure(&of, &body, config, &profile)?;
             Some((
                 reference.clone(),
                 json!({ "eventType": config["eventType"], "failedCause": cause }),
@@ -286,15 +326,19 @@ async fn create(
 
     // One at a time for the UE, with the UE registering at an AMF
     // ([`follow_ue`]): the subscription is taken to its AMF once.
-    let _ue = udm.ue_lock(&supi).lock().await;
-    let path = format!("{supi}/context-data/ee-subscriptions");
+    let _lock = udm.ue_lock(&of).lock().await;
+    let path = subscriptions(&of);
     let id = udm.udr.create(&path, &ee).await?;
     ee["subscriptionId"] = json!(id);
     body["subscriptionId"] = json!(id);
-    tracing::info!(%supi, subscription = %id, configs = ?configurations(&body).count(), "EE subscription created");
+    tracing::info!(%of, subscription = %id, configs = ?configurations(&body).count(), "EE subscription created");
 
-    let begun = begin(&udm, &supi, &id, &mut ee, &origin, None).await?;
+    ee_groups::watch(&udm, &of, &id, &ee, &origin).await?;
+    let begun = begin(&udm, &of, &id, &mut ee, &origin, None).await?;
     let mut created = json!({});
+    if let Some(group) = &group {
+        created["numberOfUes"] = json!(ee_groups::count(group));
+    }
     if let Some(expiry) = ee["reportingOptions"]["expiry"].as_str() {
         body["reportingOptions"]["expiry"] = json!(expiry);
     }
@@ -316,12 +360,12 @@ async fn create(
     if used.has(feature::IERSR) {
         reports.extend(begun.of_amf);
     } else if !begun.of_amf.is_empty() {
-        let (udm, supi, ee) = (udm.clone(), supi.clone(), ee.clone());
-        tokio::spawn(async move { notify(&udm, &supi, &ee, &begun.of_amf).await });
+        let (udm, of, ee) = (udm.clone(), of.clone(), ee.clone());
+        tokio::spawn(async move { notify(&udm, &of, &ee, &begun.of_amf).await });
     }
     if configurations(&ee).next().is_none() {
         // Each has had its last report already.
-        end(&udm, &supi, &id).await?;
+        end(&udm, &of, &id).await?;
         body["reportingOptions"]["expiry"] = json!(now());
     } else if begun.changed {
         udm.udr.put(&format!("{path}/{id}"), &ee).await?;
@@ -353,13 +397,14 @@ struct Begun {
 }
 
 /// Start monitoring for the subscription's configurations, or for those
-/// named in `only`: subscribe at the serving AMF, if there is one, and see
+/// named in `only`: subscribe at the serving AMF, if there is one, or for a
+/// group or any UE at each AMF there is, and see
 /// what there is to report at once. The configurations that have had their
 /// last report with that are taken out of `ee`, and an `expiry` the AMF
 /// brought forward is put in it. For a caller that holds the UE's lock.
 async fn begin(
     udm: &Udm,
-    supi: &str,
+    of: &str,
     id: &str,
     ee: &mut Value,
     origin: &str,
@@ -372,36 +417,41 @@ async fn begin(
         .collect();
     let mut begun = Begun::default();
     let mut active = Vec::new();
-    if let Some(amf) = serving_amf(udm, supi).await? {
-        let at_amf = take_to_amf(udm, supi, id, ee, &asked, &amf, origin).await?;
+    for amf in amfs_of(udm, of).await? {
+        let at_amf = take_to_amf(udm, of, id, ee, &asked, &amf, origin).await?;
         if let Some(expiry) = at_amf.expiry {
             ee["reportingOptions"]["expiry"] = json!(expiry);
         }
-        begun.of_amf = at_amf.reports;
-        active = at_amf.active.into_iter().map(|r| (r, amf.clone())).collect();
+        begun.of_amf.extend(at_amf.reports);
+        active.extend(at_amf.active.into_iter().map(|r| (r, amf.clone())));
     }
     let sms = match active.is_empty() {
         true => false,
-        false => udm.udr.get(&crate::smsf_registration::resource(supi)).await?.is_some(),
+        false => udm.udr.get(&crate::smsf_registration::resource(of)).await?.is_some(),
     };
     for (reference, amf) in active {
         let mut state = vec![Happened::Reachable { amf }];
         if sms {
             state.push(Happened::ReachableForSms);
         }
-        begun.own.extend(reports_of(ee, supi, &state, Some(&reference), None).0);
+        begun
+            .own
+            .extend(reports_of(ee, of, &state, Some(&reference), None, None).0);
     }
     for (reference, config) in &asked {
         if detector(config) == Some(Detector::Udm)
             && immediate(config)
-            && let Some(state) = state(udm, supi, config).await?
+            && !is_many(of)
+            && let Some(state) = state(udm, of, config).await?
         {
             let pei = match config["peiRequested"] == true {
-                true => udm.udr.get(&format!("{supi}/context-data/amf-3gpp-access")).await?,
+                true => udm.udr.get(&format!("{of}/context-data/amf-3gpp-access")).await?,
                 false => None,
             };
             let pei = pei.as_ref().and_then(|r| r["pei"].as_str());
-            begun.own.extend(reports_of(ee, supi, &[state], Some(reference), pei).0);
+            begun
+                .own
+                .extend(reports_of(ee, of, &[state], Some(reference), pei, None).0);
         }
         // The AMF ends its subscription by itself, after a last report.
         let reports = begun
@@ -421,7 +471,7 @@ async fn begin(
         .filter(|reference| ee["monitoringConfigurations"].get(reference).is_none())
         .collect();
     if !done.is_empty() {
-        drop_at_amfs(udm, supi, id, Some(&done)).await;
+        drop_at_amfs(udm, of, id, Some(&done)).await;
     }
     begun.changed = *ee != before;
     Ok(begun)
@@ -452,11 +502,17 @@ async fn modify(
     ];
     let forbidden =
         |cause: &str, detail: String| SbiError::new(Cause::Other(StatusCode::FORBIDDEN, cause.into()), detail);
-    let supi = supi_of(&udm, &ue_identity).await?;
+    let of = owner(&udm, &ue_identity).await?;
+    let _lock = udm.ue_lock(&of).lock().await;
+    let path = format!("{}/{id}", subscriptions(&of));
+    let current = find(&udm, &of, &id).await?;
+    let dynamic = ee_groups::dynamic(&of, &current);
     let modifiable = |pointer: Option<&str>| {
         pointer.is_none_or(|p| {
             let mut segments = p.split('/').skip(1);
-            segments.next().is_some_and(|first| MODIFIABLE.contains(&first))
+            segments
+                .next()
+                .is_some_and(|first| MODIFIABLE.contains(&first) || (dynamic && ee_groups::LISTS.contains(&first)))
         })
     };
     let (ops, others): (Vec<PatchItem>, Vec<PatchItem>) = ops
@@ -467,9 +523,6 @@ async fn modify(
         .map(|op| json!({ "path": op.path, "reason": "cannot be modified" }))
         .collect();
 
-    let _ue = udm.ue_lock(&supi).lock().await;
-    let path = format!("{supi}/context-data/ee-subscriptions/{id}");
-    let current = find(&udm, &supi, &id).await?;
     if ops.is_empty() && !others.is_empty() {
         return Err(forbidden(
             "MODIFICATION_NOT_ALLOWED",
@@ -482,9 +535,9 @@ async fn modify(
         || ee["monitoringConfigurations"] != current["monitoringConfigurations"]
     {
         check(&ee)?;
-        let profile = profile(&udm, &supi).await?;
+        let profile = profile(&udm, &of).await?;
         for (reference, config) in configurations(&ee) {
-            if let Some(cause) = failure(&ee, config, &profile) {
+            if let Some(cause) = failure(&of, &ee, config, &profile) {
                 return Err(
                     forbidden(cause, format!("the configuration {reference} cannot be served"))
                         .with_invalid_param(format!("/monitoringConfigurations/{reference}"), cause),
@@ -499,9 +552,26 @@ async fn modify(
         }
     }
 
-    let all_anew = ["callbackReference", "reportingOptions", "notifyCorrelationId"]
-        .iter()
-        .any(|attribute| ee[attribute] != current[attribute]);
+    let listed = |ee: &Value| ee_groups::LISTS.map(|list| ee[list].clone());
+    if listed(&ee) != listed(&current) {
+        let group = ee_groups::identifiers(&udm, &of, true, true).await?.unwrap_or_default();
+        if let Some(gpsi) = ee_groups::settle_lists(&mut ee, &current, &group) {
+            return Err(forbidden(
+                "MODIFICATION_NOT_ALLOWED",
+                format!("no member of {of} has the GPSI {gpsi}"),
+            ));
+        }
+    }
+
+    // The AMFs are told whom to leave out.
+    let all_anew = [
+        "callbackReference",
+        "reportingOptions",
+        "notifyCorrelationId",
+        "excludeGpsiList",
+    ]
+    .iter()
+    .any(|attribute| ee[attribute] != current[attribute]);
     let old = &current["monitoringConfigurations"];
     let anew: Vec<String> = configurations(&ee)
         .filter(|(reference, config)| all_anew || old.get(reference) != Some(config))
@@ -525,8 +595,9 @@ async fn modify(
         .collect();
     forget_counts(&mut ee, &counted_anew);
     udm.udr.put(&path, &ee).await?;
+    ee_groups::watch(&udm, &of, &id, &ee, &origin(&headers, &uri)).await?;
     if !stopped.is_empty() {
-        drop_at_amfs(&udm, &supi, &id, Some(&stopped)).await;
+        drop_at_amfs(&udm, &of, &id, Some(&stopped)).await;
     }
     if !anew.is_empty() {
         // Only of what is new is the state reported at once.
@@ -539,7 +610,7 @@ async fn modify(
                 }
             }
         }
-        let begun = begin(&udm, &supi, &id, &mut quiet, &origin(&headers, &uri), Some(&anew)).await?;
+        let begun = begin(&udm, &of, &id, &mut quiet, &origin(&headers, &uri), Some(&anew)).await?;
         if let Some(expiry) = quiet["reportingOptions"]["expiry"].as_str() {
             ee["reportingOptions"]["expiry"] = json!(expiry);
         }
@@ -551,18 +622,18 @@ async fn modify(
             configs.retain(|reference, _| quiet["monitoringConfigurations"].get(reference).is_some());
         }
         if configurations(&ee).next().is_none() {
-            end(&udm, &supi, &id).await?;
+            end(&udm, &of, &id).await?;
         } else if begun.changed {
             udm.udr.put(&path, &ee).await?;
         }
         let mut reports = begun.own;
         reports.extend(begun.of_amf);
         if !reports.is_empty() {
-            let (udm, supi) = (udm.clone(), supi.clone());
-            tokio::spawn(async move { notify(&udm, &supi, &ee, &reports).await });
+            let (udm, of) = (udm.clone(), of.clone());
+            tokio::spawn(async move { notify(&udm, &of, &ee, &reports).await });
         }
     }
-    tracing::info!(%supi, subscription = %id, "EE subscription modified");
+    tracing::info!(%of, subscription = %id, "EE subscription modified");
     let reports = Features::of_query(&q, feature::SUPPORTED).is_some_and(|f| f.has(feature::PATCH_REPORT));
     Ok(if reports && !discarded.is_empty() {
         Json(json!({ "report": discarded })).into_response()
@@ -571,19 +642,21 @@ async fn modify(
     })
 }
 
-/// The subscription `id` of the UE, unless it has expired.
-async fn find(udm: &Udm, supi: &str, id: &str) -> Result<Value, SbiError> {
-    let ee = udm
-        .udr
-        .get(&format!("{supi}/context-data/ee-subscriptions/{id}"))
-        .await?;
-    if let Some(ee) = ee {
-        if !expired(&ee) {
-            return Ok(ee);
-        }
-        end(udm, supi, id).await?;
+/// The subscription `id` of `of` ([`owner`]), unless it has expired.
+async fn find(udm: &Udm, of: &str, id: &str) -> Result<Value, SbiError> {
+    live(udm, of, id)
+        .await?
+        .ok_or_else(|| not_found("SUBSCRIPTION_NOT_FOUND", format!("no EE subscription {id}")))
+}
+
+/// The same; `None` if there is none, or it has expired, which ends it.
+pub(crate) async fn live(udm: &Udm, of: &str, id: &str) -> Result<Option<Value>, SbiError> {
+    let ee = udm.udr.get(&format!("{}/{id}", subscriptions(of))).await?;
+    if ee.as_ref().is_some_and(expired) {
+        end(udm, of, id).await?;
+        return Ok(None);
     }
-    Err(not_found("SUBSCRIPTION_NOT_FOUND", format!("no EE subscription {id}")))
+    Ok(ee)
 }
 
 /// `DeleteEeSubscription` (§5.5.2.3), with its subscriptions at AMFs.
@@ -591,46 +664,78 @@ async fn remove(
     State(udm): State<Arc<Udm>>,
     Path((ue_identity, id)): Path<(String, String)>,
 ) -> Result<StatusCode, SbiError> {
-    let supi = supi_of(&udm, &ue_identity).await?;
-    let _ue = udm.ue_lock(&supi).lock().await;
-    find(&udm, &supi, &id).await?;
-    end(&udm, &supi, &id).await?;
-    tracing::info!(%supi, subscription = %id, "EE subscription deleted");
+    let of = owner(&udm, &ue_identity).await?;
+    let _lock = udm.ue_lock(&of).lock().await;
+    find(&udm, &of, &id).await?;
+    end(&udm, &of, &id).await?;
+    tracing::info!(%of, subscription = %id, "EE subscription deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// End a subscription, at the AMFs too.
-pub(crate) async fn end(udm: &Udm, supi: &str, id: &str) -> Result<(), SbiError> {
-    drop_at_amfs(udm, supi, id, None).await;
-    udm.udr
-        .delete(&format!("{supi}/context-data/ee-subscriptions/{id}"))
-        .await
-        .map(drop)
+pub(crate) async fn end(udm: &Udm, of: &str, id: &str) -> Result<(), SbiError> {
+    drop_at_amfs(udm, of, id, None).await;
+    ee_groups::unwatch(udm, of, id).await?;
+    udm.udr.delete(&format!("{}/{id}", subscriptions(of))).await.map(drop)
 }
 
-/// The UE's EE subscriptions, each with its subscriptions at AMFs.
-pub(crate) async fn subscriptions_of(udm: &Udm, supi: &str) -> Result<Vec<Value>, SbiError> {
+/// Keep a subscription after reports, that was `before`: without the
+/// configurations that are `finished`, or end it if it has no other.
+pub(crate) async fn save(
+    udm: &Udm,
+    of: &str,
+    id: &str,
+    before: &Value,
+    ee: &mut Value,
+    finished: &[String],
+) -> Result<(), SbiError> {
+    if ee == before {
+        return Ok(());
+    }
+    if configurations(ee).next().is_none() {
+        end(udm, of, id).await?;
+        tracing::info!(%of, subscription = %id, "EE subscription done");
+        return Ok(());
+    }
+    if !finished.is_empty() {
+        drop_at_amfs(udm, of, id, Some(finished)).await;
+    }
+    if let Some(ee) = ee.as_object_mut() {
+        ee.remove("amfSubscriptionInfoList");
+    }
+    udm.udr.put(&format!("{}/{id}", subscriptions(of)), ee).await.map(drop)
+}
+
+/// The EE subscriptions of `of` ([`owner`]), each with its subscriptions at
+/// AMFs.
+pub(crate) async fn subscriptions_of(udm: &Udm, of: &str) -> Result<Vec<Value>, SbiError> {
     Ok(udm
         .udr
-        .get(&format!("{supi}/context-data/ee-subscriptions"))
+        .get(&subscriptions(of))
         .await?
         .and_then(|l| l.as_array().cloned())
         .unwrap_or_default())
 }
 
-/// An AMF's notification of the UE's activity (`AmfEventNotification`), for
+/// An AMF's notification of a UE's activity (`AmfEventNotification`), for
 /// a configuration whose events the UDM reports.
 async fn ue_active(
     State(udm): State<Arc<Udm>>,
-    Path((supi, id, reference)): Path<(String, String, String)>,
+    Path((of, id, reference)): Path<(String, String, String)>,
     Json(body): Json<Value>,
 ) -> StatusCode {
-    let amf = body["reportList"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|r| r["type"] == REACHABILITY && r["reachability"] == "REACHABLE");
-    if amf {
+    let reports = body["reportList"].as_array().into_iter().flatten();
+    let mut active: Vec<String> = reports
+        .filter(|r| r["type"] == REACHABILITY && r["reachability"] == "REACHABLE")
+        .filter_map(|r| match is_many(&of) {
+            true => r["supi"].as_str().map(str::to_string),
+            false => Some(of.clone()),
+        })
+        .collect();
+    active.dedup();
+    let only = Only { of, id, reference };
+    for supi in active {
+        let (udm, only) = (udm.clone(), only.clone());
         tokio::spawn(async move {
             let mut what = vec![Happened::Reachable {
                 amf: serving_amf(&udm, &supi).await.ok().flatten().unwrap_or_default(),
@@ -641,10 +746,32 @@ async fn ue_active(
             ) {
                 what.push(Happened::ReachableForSms);
             }
-            happened(udm, supi, what, Some((id, reference))).await;
+            happened(udm, supi, what, Some(only)).await;
         });
     }
     StatusCode::NO_CONTENT
+}
+
+/// The NF instance IDs of the AMFs that have the UEs of `of` ([`owner`]):
+/// the UE's, if it has one, or every one the NRF knows.
+async fn amfs_of(udm: &Udm, of: &str) -> Result<Vec<String>, SbiError> {
+    if !is_many(of) {
+        return Ok(serving_amf(udm, of).await?.into_iter().collect());
+    }
+    let Some(nrf) = &udm.nrf else {
+        return Ok(Vec::new());
+    };
+    match nrf.discover("AMF", "UDM", &["namf-evts"]).await {
+        Ok(found) => Ok(found
+            .nf_instances
+            .iter()
+            .map(|amf| amf.nf_instance_id.to_string())
+            .collect()),
+        Err(e) => {
+            tracing::warn!(%of, error = %e, "finding the AMFs for an EE subscription failed");
+            Ok(Vec::new())
+        }
+    }
 }
 
 /// The NF instance ID of the AMF registered for the UE, if one is and has
@@ -676,7 +803,7 @@ struct AtAmf {
 /// not take is logged, and left until the UE registers at another.
 async fn take_to_amf(
     udm: &Udm,
-    supi: &str,
+    of: &str,
     id: &str,
     ee: &Value,
     configs: &[(String, Value)],
@@ -699,16 +826,19 @@ async fn take_to_amf(
         None => None,
     };
     let Some(root) = root else {
-        tracing::warn!(%supi, %amf, "no namf-evts of the AMF found, for an EE subscription");
+        tracing::warn!(%of, %amf, "no namf-evts of the AMF found, for an EE subscription");
         return Ok(at_amf);
     };
-    let path = format!("{supi}/context-data/ee-subscriptions/{id}/amf-subscriptions");
+    let path = format!("{}/{id}/amf-subscriptions", subscriptions(of));
+    let Some(ues) = ee_groups::at_amf(udm, of, ee).await? else {
+        return Ok(at_amf);
+    };
     let mut infos = match udm.udr.get(&path).await? {
         Some(Value::Array(infos)) => infos,
         _ => Vec::new(),
     };
     for (reference, config, detector) in configs {
-        let subscription = amf_subscription(udm, supi, id, ee, reference, config, detector, origin);
+        let subscription = amf_subscription(udm, of, &ues, id, ee, reference, config, detector, origin);
         let created = udm
             .client
             .post::<_, Value>(&format!("{root}/namf-evts/v1/subscriptions"), &subscription)
@@ -716,7 +846,7 @@ async fn take_to_amf(
         let created = match created {
             Ok(created) => created,
             Err(e) => {
-                tracing::warn!(%supi, %amf, event = %config["eventType"], error = %e, "subscribing at the AMF failed");
+                tracing::warn!(%of, %amf, event = %config["eventType"], error = %e, "subscribing at the AMF failed");
                 continue;
             }
         };
@@ -751,7 +881,7 @@ async fn take_to_amf(
                 at_amf.reports.extend(monitoring_report(ee, reference, report, amf));
             }
         }
-        tracing::info!(%supi, subscription = %id, %amf, event = %config["eventType"], "EE subscription taken to the AMF");
+        tracing::info!(%of, subscription = %id, %amf, event = %config["eventType"], "EE subscription taken to the AMF");
     }
     if !infos.is_empty() {
         udm.udr.put(&path, &infos.into()).await?;
@@ -760,11 +890,13 @@ async fn take_to_amf(
 }
 
 /// The `AmfCreateEventSubscription` for a configuration: with the
-/// subscriber's callback, or the UDM's for a UE's activity.
+/// subscriber's callback, or the UDM's for a UE's activity. `ues` is whom
+/// it is for.
 #[allow(clippy::too_many_arguments)]
 fn amf_subscription(
     udm: &Udm,
-    supi: &str,
+    of: &str,
+    ues: &Value,
     id: &str,
     ee: &Value,
     reference: &str,
@@ -777,7 +909,7 @@ fn amf_subscription(
         _ => REACHABILITY,
     };
     let mut event = json!({ "type": kind, "refId": reference.parse::<u64>().unwrap_or_default() });
-    if immediate(config) {
+    if immediate(config) && !is_many(of) {
         event["immediateFlag"] = json!(true);
     }
     if kind == REACHABILITY {
@@ -808,24 +940,27 @@ fn amf_subscription(
         mode["expiry"] = options["expiry"].clone();
     }
     let callback = match detector {
-        Detector::Activity => json!(format!("{origin}{CALLBACK_PATH}/{supi}/{id}/{reference}")),
+        Detector::Activity => json!(format!("{origin}{CALLBACK_PATH}/{}/{id}/{reference}", percent(of))),
         _ => ee["callbackReference"].clone(),
     };
-    json!({ "subscription": {
+    let mut subscription = json!({
         "eventList": [event],
         "eventNotifyUri": callback,
         "notifyCorrelationId": ee["notifyCorrelationId"].as_str().unwrap_or(id),
         "nfId": udm.nf_instance_id.to_string(),
-        "supi": supi,
         "options": mode,
         "sourceNfType": "UDM",
-    } })
+    });
+    for (attribute, value) in ues.as_object().into_iter().flatten() {
+        subscription[attribute] = value.clone();
+    }
+    json!({ "subscription": subscription })
 }
 
 /// End the EE subscription's subscriptions at AMFs, wherever they are: all,
 /// or those for the configurations `only`.
-pub(crate) async fn drop_at_amfs(udm: &Udm, supi: &str, id: &str, only: Option<&[String]>) {
-    let path = format!("{supi}/context-data/ee-subscriptions/{id}/amf-subscriptions");
+pub(crate) async fn drop_at_amfs(udm: &Udm, of: &str, id: &str, only: Option<&[String]>) {
+    let path = format!("{}/{id}/amf-subscriptions", subscriptions(of));
     let Ok(Some(Value::Array(infos))) = udm.udr.get(&path).await else {
         return;
     };
@@ -842,7 +977,7 @@ pub(crate) async fn drop_at_amfs(udm: &Udm, supi: &str, id: &str, only: Option<&
         if let Some(uri) = info["subscriptionId"].as_str()
             && let Err(e) = udm.client.delete::<Value>(uri).await
         {
-            tracing::debug!(%supi, error = %e, "ending an AMF subscription failed");
+            tracing::debug!(%of, error = %e, "ending an AMF subscription failed");
         }
     }
     let written = if kept.is_empty() {
@@ -853,32 +988,45 @@ pub(crate) async fn drop_at_amfs(udm: &Udm, supi: &str, id: &str, only: Option<&
         udm.udr.put(&path, &kept.into()).await
     };
     if let Err(e) = written {
-        tracing::warn!(%supi, subscription = %id, error = %e, "keeping the AMF subscriptions failed");
+        tracing::warn!(%of, subscription = %id, error = %e, "keeping the AMF subscriptions failed");
     }
 }
 
 /// The UE registered with `amf`: take each of its EE subscriptions there,
 /// from the AMF that had it, and notify the subscriber of the new AMF's
-/// immediate reports. A subscription already at `amf` stays as it is. Of
-/// a UE the AMF says is not reachable (`reachable` false: `ueReachableInd`
-/// `NOT_REACHABLE`), no reachability is reported at once. `origin` is this
-/// UDM's, as the AMF reached it.
-pub(crate) async fn follow_ue(udm: Arc<Udm>, supi: String, amf: String, reachable: bool, origin: String) {
-    if let Err(e) = follow(&udm, &supi, &amf, reachable, &origin).await {
+/// immediate reports; and those of its groups and of any UE, which stay at
+/// the other AMFs too. A subscription already at `amf` stays as it is.
+/// `none`: the AMF has none of the UE's own, and says whether the UE is
+/// reachable (`ueReachableInd`): of one that is not, no reachability is
+/// reported at once. `origin` is this UDM's, as the AMF reached it.
+pub(crate) async fn follow_ue(udm: Arc<Udm>, supi: String, amf: String, none: Option<bool>, origin: String) {
+    if let Some(reachable) = none
+        && let Err(e) = follow(&udm, &supi, &amf, reachable, &origin).await
+    {
         tracing::warn!(%supi, %amf, error = %e, "taking EE subscriptions to the AMF failed");
+    }
+    let member = ee_groups::member(&udm, &supi).await.unwrap_or_else(|e| {
+        tracing::warn!(%supi, error = %e, "finding the UE's groups failed");
+        Default::default()
+    });
+    for of in member.of {
+        if let Err(e) = follow(&udm, &of, &amf, false, &origin).await {
+            tracing::warn!(%of, %amf, error = %e, "taking EE subscriptions to the AMF failed");
+        }
     }
 }
 
-async fn follow(udm: &Udm, supi: &str, amf: &str, reachable: bool, origin: &str) -> Result<(), SbiError> {
+/// Take the EE subscriptions of `of` ([`owner`]) to the AMF.
+async fn follow(udm: &Udm, of: &str, amf: &str, reachable: bool, origin: &str) -> Result<(), SbiError> {
     let mut to_send = Vec::new();
     {
-        let _ue = udm.ue_lock(supi).lock().await;
-        for mut ee in subscriptions_of(udm, supi).await? {
+        let _lock = udm.ue_lock(of).lock().await;
+        for mut ee in subscriptions_of(udm, of).await? {
             let Some(id) = ee["subscriptionId"].as_str().map(str::to_string) else {
                 continue;
             };
             if expired(&ee) {
-                end(udm, supi, &id).await?;
+                end(udm, of, &id).await?;
                 continue;
             }
             // Already at this AMF, which keeps it across the UE's
@@ -891,8 +1039,8 @@ async fn follow(udm: &Udm, supi: &str, amf: &str, reachable: bool, origin: &str)
             {
                 continue;
             }
-            if infos.is_some() {
-                drop_at_amfs(udm, supi, &id, None).await;
+            if infos.is_some() && !is_many(of) {
+                drop_at_amfs(udm, of, &id, None).await;
             }
             // What the UE's activity means, its registration does too.
             let configs: Vec<(String, Value)> = configurations(&ee)
@@ -906,23 +1054,21 @@ async fn follow(udm: &Udm, supi: &str, amf: &str, reachable: bool, origin: &str)
                     (reference.clone(), config)
                 })
                 .collect();
-            let at_amf = take_to_amf(udm, supi, &id, &ee, &configs, amf, origin).await?;
+            let at_amf = take_to_amf(udm, of, &id, &ee, &configs, amf, origin).await?;
             if let Some(expiry) = &at_amf.expiry {
                 ee["reportingOptions"]["expiry"] = json!(expiry);
-                udm.udr
-                    .put(&format!("{supi}/context-data/ee-subscriptions/{id}"), &ee)
-                    .await?;
+                udm.udr.put(&format!("{}/{id}", subscriptions(of)), &ee).await?;
             }
             to_send.push((id, ee, at_amf));
         }
     }
     for (id, ee, at_amf) in to_send {
-        notify(udm, supi, &ee, &at_amf.reports).await;
+        notify(udm, of, &ee, &at_amf.reports).await;
         // §5.5.2.4.5.
         if let (Some(expiry), Some(callback)) = (at_amf.expiry, ee["subscriptionUpdateCallbackUri"].as_str()) {
             let update = json!({ "subscriptionId": id, "expiryTime": expiry });
             if let Err(e) = udm.client.post::<_, Value>(callback, &update).await {
-                tracing::warn!(%supi, error = %e, "notifying an EE subscription's new expiry failed");
+                tracing::warn!(%of, error = %e, "notifying an EE subscription's new expiry failed");
             }
         }
     }
@@ -931,12 +1077,12 @@ async fn follow(udm: &Udm, supi: &str, amf: &str, reachable: bool, origin: &str)
 
 /// Notify the subscriber of `reports` (`MonitoringReport`s), if any. A
 /// failure is logged.
-pub(crate) async fn notify(udm: &Udm, supi: &str, ee: &Value, reports: &[Value]) {
+pub(crate) async fn notify(udm: &Udm, of: &str, ee: &Value, reports: &[Value]) {
     if !reports.is_empty()
         && let Some(callback) = ee["callbackReference"].as_str()
         && let Err(e) = udm.client.post::<_, Value>(callback, &reports).await
     {
-        tracing::warn!(%supi, error = %e, "notifying the EE subscriber failed");
+        tracing::warn!(%of, error = %e, "notifying the EE subscriber failed");
     }
 }
 

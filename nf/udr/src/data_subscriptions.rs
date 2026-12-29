@@ -6,7 +6,10 @@
 //! (`DataChangeNotify`), however the data changed: through the UDR, or
 //! written into the store by a provisioning tool. The notification carries
 //! the subscription, with the UDM's `sdmSubscription`, so that the UDM keeps
-//! no state of its own for it. A subscription ends at its `expiry`, if it
+//! no state of its own for it. The identifiers of a group of UEs can be
+//! monitored too (`…/group-data/group-identifiers?ext-group-id=…`, with
+//! `ue-id-ind=true` for its members): the notification then has the old
+//! value as well as the new one. A subscription ends at its `expiry`, if it
 //! has one.
 //!
 //! Like the policy data subscriptions ([`crate::subscriptions`]), these are
@@ -24,8 +27,8 @@ use corus_sbi::{Cause, Json, SbiError, apply_patch};
 use corus_sbi_models::{PatchItem, SubscriptionDataSubscriptions};
 use corus_subscriber_store::Key;
 use corus_subscriber_store::resource::{
-    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, PP_DATA, PP_DATA_STORE,
-    SHARED_DATA, SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA, TRACE_DATA,
+    AM_DATA, CONTEXT_AMF_3GPP_ACCESS, CONTEXT_SMF_REGISTRATION, CONTEXT_SMSF_3GPP_ACCESS, GROUP_IDENTIFIERS, PP_DATA,
+    PP_DATA_STORE, SHARED_DATA, SM_DATA, SMF_SELECTION_DATA, SMS_DATA, SMS_MNG_DATA, TRACE_DATA,
 };
 use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::{Value, json};
@@ -101,6 +104,10 @@ async fn create(
         resources = ?body["monitoredResourceUris"],
         "subscription data subscription created"
     );
+    if let Some(uri) = group_uri(&body) {
+        let known = group(&udr, uri).await?.unwrap_or_default();
+        udr.known_groups.lock().insert(id.clone(), known);
+    }
     live(&udr).insert(id.clone(), body.clone());
     let authority = uri
         .authority()
@@ -263,18 +270,105 @@ fn covering(subscription: &Value, key: &Key) -> Option<String> {
         })
 }
 
+/// The group's identifiers that a subscription monitors, if it does.
+fn group_uri(subscription: &Value) -> Option<&str> {
+    subscription["monitoredResourceUris"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|u| u.contains("/subscription-data/group-data/group-identifiers?"))
+}
+
+/// The identifiers of the group at `uri`, as they are now.
+async fn group(udr: &Udr, uri: &str) -> Result<Option<Value>, SbiError> {
+    let wrong = |e: String| {
+        SbiError::new(Cause::MandatoryIeIncorrect, format!("monitored resource {uri}: {e}"))
+            .with_invalid_param("/monitoredResourceUris", "not a group's identifiers")
+    };
+    let parsed: Uri = uri.parse().map_err(|e| wrong(format!("{e}")))?;
+    let Query(query) = Query::try_from_uri(&parsed).map_err(|e| wrong(e.to_string()))?;
+    crate::group_data::find(&udr.store, &query).await
+}
+
+/// A group, or the groups of a UE, may have changed: notify the subscribers
+/// to those that did.
+async fn notify_of_groups(udr: &Arc<Udr>) {
+    let subscriptions: Vec<(String, Value)> = live(udr)
+        .iter()
+        .filter(|(_, s)| group_uri(s).is_some())
+        .map(|(id, s)| (id.clone(), s.clone()))
+        .collect();
+    udr.known_groups
+        .lock()
+        .retain(|id, _| subscriptions.iter().any(|(s, _)| s == id));
+    for (id, subscription) in subscriptions {
+        let Some(uri) = group_uri(&subscription) else {
+            continue;
+        };
+        let now = match group(udr, uri).await {
+            Ok(now) => now.unwrap_or_default(),
+            Err(e) => {
+                tracing::warn!(%uri, error = ?e, "reading a group's identifiers failed");
+                continue;
+            }
+        };
+        let before = udr.known_groups.lock().insert(id, now.clone()).unwrap_or_default();
+        if before == now {
+            continue;
+        }
+        let mut change = match (before.is_null(), now.is_null()) {
+            (true, _) => json!({ "op": "ADD", "path": "", "newValue": now }),
+            (_, true) => json!({ "op": "REMOVE", "path": "" }),
+            _ => json!({ "op": "REPLACE", "path": "", "newValue": now }),
+        };
+        if !before.is_null() {
+            change["origValue"] = before;
+        }
+        send(udr, &subscription, uri, change, None);
+    }
+}
+
+/// Send the subscriber a `DataChangeNotify` of a change of the resource at
+/// `uri`, of the UE `ue` if of one.
+fn send(udr: &Arc<Udr>, subscription: &Value, uri: &str, change: Value, ue: Option<&str>) {
+    let Some(target) = subscription["callbackReference"].as_str().map(str::to_string) else {
+        return;
+    };
+    let mut notification = json!({
+        "notifyItems": [{ "resourceId": uri, "changes": [change] }],
+        "subscriptionDataSubscriptions": [subscription],
+    });
+    // Shared data is no UE's, but a UE's subscription may monitor it.
+    if let Some(ue) = ue.map(|ue| json!(ue)).or_else(|| subscription.get("ueId").cloned()) {
+        notification["ueId"] = ue;
+    }
+    if let Some(sdm) = subscription.get("sdmSubscription") {
+        notification["sdmSubscription"] = sdm.clone();
+    }
+    if let Some(original) = subscription.get("originalCallbackReference") {
+        notification["originalCallbackReference"] = json!([original]);
+    }
+    let (client, uri) = (udr.client.clone(), uri.to_string());
+    tokio::spawn(async move {
+        match client.post::<_, Value>(&target, &notification).await {
+            Ok(_) => tracing::info!(%target, resource = %uri, "subscription data change notified"),
+            Err(e) => tracing::warn!(%target, error = %e, "subscription data change notification failed"),
+        }
+    });
+}
+
 /// Notify the subscribers to a changed resource, if it may be monitored.
 pub(crate) async fn notify(udr: &Arc<Udr>, key: &Key) {
+    if key.resource == AM_DATA || key.resource == GROUP_IDENTIFIERS {
+        notify_of_groups(udr).await;
+    }
     if !monitorable(&key.resource) {
         return;
     }
-    // (callback, subscription, the changed resource's URI)
-    let targets: Vec<(String, Value, String)> = live(udr)
+    // (subscription, the changed resource's URI)
+    let targets: Vec<(Value, String)> = live(udr)
         .values()
-        .filter_map(|s| {
-            let uri = covering(s, key)?;
-            Some((s["callbackReference"].as_str()?.to_string(), s.clone(), uri))
-        })
+        .filter_map(|s| Some((s.clone(), covering(s, key)?)))
         .collect();
     if targets.is_empty() {
         return;
@@ -286,34 +380,13 @@ pub(crate) async fn notify(udr: &Arc<Udr>, key: &Key) {
             return;
         }
     };
-    for (target, subscription, uri) in targets {
+    let ue = (key.resource != SHARED_DATA).then_some(key.ue_id.as_str());
+    for (subscription, uri) in targets {
         let change = match &doc {
             Some(doc) => json!({ "op": "REPLACE", "path": "", "newValue": doc }),
             None => json!({ "op": "REMOVE", "path": "" }),
         };
-        let mut notification = json!({
-            "notifyItems": [{ "resourceId": uri, "changes": [change] }],
-            "subscriptionDataSubscriptions": [subscription],
-        });
-        // Shared data is no UE's, but a UE's subscription may monitor it.
-        if key.resource != SHARED_DATA {
-            notification["ueId"] = json!(key.ue_id);
-        } else if let Some(ue) = subscription.get("ueId") {
-            notification["ueId"] = ue.clone();
-        }
-        if let Some(sdm) = subscription.get("sdmSubscription") {
-            notification["sdmSubscription"] = sdm.clone();
-        }
-        if let Some(original) = subscription.get("originalCallbackReference") {
-            notification["originalCallbackReference"] = json!([original]);
-        }
-        let client = udr.client.clone();
-        tokio::spawn(async move {
-            match client.post::<_, Value>(&target, &notification).await {
-                Ok(_) => tracing::info!(%target, resource = %uri, "subscription data change notified"),
-                Err(e) => tracing::warn!(%target, error = %e, "subscription data change notification failed"),
-            }
-        });
+        send(udr, &subscription, &uri, change, ue);
     }
 }
 

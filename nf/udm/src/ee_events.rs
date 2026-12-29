@@ -12,10 +12,11 @@
 //!   or reports the UE reachable;
 //! - `UE_REACHABILITY_FOR_DATA` through the UDM (`INDIRECT_REPORT`), at the
 //!   same;
-//! - `UE_MEMORY_AVAILABLE_FOR_SMS`: the SMSF says so.
+//! - `UE_MEMORY_AVAILABLE_FOR_SMS`: the SMSF says so;
+//! - `GROUP_MEMBER_LIST_CHANGE`, of a group ([`crate::ee_groups`]).
 //!
-//! The reports are counted by monitoring configuration, against
-//! `maxNumOfReports`. The count is kept with the subscription in the UDR, in
+//! The reports are counted by monitoring configuration, and of a group or
+//! any UE by UE as well, against `maxNumOfReports`. The count is kept with the subscription in the UDR, in
 //! the `contextInfo` that is there for the UDM's own use.
 
 use std::collections::BTreeMap;
@@ -23,10 +24,12 @@ use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use corus_sbi::SbiError;
+use corus_sbi::nrf::percent;
 use serde_json::{Value, json};
 
 use crate::Udm;
-use crate::ee::{drop_at_amfs, end, notify, subscriptions_of};
+use crate::ee::{end, notify, save, subscriptions_of};
+use crate::ee_groups::{self, is_many};
 
 /// How the count of reports starts in `contextInfo.origHeaders`.
 const COUNTS: &str = "corus-ee-reported: ";
@@ -50,6 +53,8 @@ pub(crate) enum Happened {
     ReachableForSms,
     /// It has memory for short messages again.
     MemoryAvailable,
+    /// UEs joined or left the group, by GPSI.
+    Members { added: Vec<String>, removed: Vec<String> },
 }
 
 impl Happened {
@@ -104,6 +109,15 @@ impl Happened {
                 Some(json!({ "reachabilityForSmsReport": { "smsfAccessType": "3GPP_ACCESS" } }))
             }
             ("UE_MEMORY_AVAILABLE_FOR_SMS", Happened::MemoryAvailable) => Some(json!({})),
+            ("GROUP_MEMBER_LIST_CHANGE", Happened::Members { added, removed }) => {
+                let mut change = json!({});
+                for (attribute, ues) in [("addedUEs", added), ("removedUEs", removed)] {
+                    if !ues.is_empty() {
+                        change[attribute] = json!(ues);
+                    }
+                }
+                Some(json!({ "report": change }))
+            }
             _ => None,
         }
     }
@@ -144,7 +158,8 @@ pub(crate) fn limit(ee: &Value, config: &Value) -> Option<i64> {
     ee["reportingOptions"]["maxNumOfReports"].as_i64()
 }
 
-/// The reports so far, by the reference of the configuration.
+/// The reports so far, by the reference of the configuration; of one of
+/// several UEs, by [`of_member`].
 fn counts(ee: &Value) -> BTreeMap<String, i64> {
     ee["contextInfo"]["origHeaders"]
         .as_array()
@@ -153,10 +168,16 @@ fn counts(ee: &Value) -> BTreeMap<String, i64> {
         .filter_map(|h| h.as_str()?.strip_prefix(COUNTS))
         .flat_map(|list| list.split(','))
         .filter_map(|entry| {
-            let (reference, n) = entry.split_once('=')?;
+            let (reference, n) = entry.rsplit_once('=')?;
             Some((reference.to_string(), n.parse().ok()?))
         })
         .collect()
+}
+
+/// What the reports of a configuration are counted by for one of the UEs of a
+/// group, or of any UE.
+fn of_member(reference: &str, supi: &str) -> String {
+    format!("{reference}/{}", percent(supi))
 }
 
 fn set_counts(ee: &mut Value, counts: &BTreeMap<String, i64>) {
@@ -176,20 +197,27 @@ fn set_counts(ee: &mut Value, counts: &BTreeMap<String, i64>) {
 /// Start counting anew for these configurations.
 pub(crate) fn forget_counts(ee: &mut Value, references: &[String]) {
     let mut counts = counts(ee);
-    counts.retain(|reference, _| !references.contains(reference));
+    counts.retain(|counted, _| {
+        let reference = counted
+            .split_once('/')
+            .map_or(counted.as_str(), |(reference, _)| reference);
+        !references.iter().any(|r| r == reference)
+    });
     set_counts(ee, &counts);
 }
 
 /// The reports of what happened that the subscription asks for (of one of
 /// its configurations only, if `only` names it), counted in it. The
 /// configurations that have then had their last report are taken out of the
-/// subscription; their references.
+/// subscription; their references. For a subscription of a group or any UE,
+/// `member` is the UE's GPSI: the configurations stay, for the others.
 pub(crate) fn reports_of(
     ee: &mut Value,
     supi: &str,
     happened: &[Happened],
     only: Option<&str>,
     pei: Option<&str>,
+    member: Option<&str>,
 ) -> (Vec<Value>, Vec<String>) {
     let mut counts = counts(ee);
     let (mut reports, mut finished) = (Vec::new(), Vec::new());
@@ -199,8 +227,12 @@ pub(crate) fn reports_of(
             continue;
         }
         let limit = limit(ee, config);
+        let counted = match member {
+            Some(_) => of_member(reference, supi),
+            None => reference.clone(),
+        };
         for happened in happened {
-            let so_far = counts.get(reference).copied().unwrap_or(0);
+            let so_far = counts.get(&counted).copied().unwrap_or(0);
             if limit.is_some_and(|limit| so_far >= limit) {
                 break;
             }
@@ -212,8 +244,8 @@ pub(crate) fn reports_of(
                 "eventType": config["eventType"],
                 "timeStamp": now(),
             });
-            if !ee["gpsi"].is_null() {
-                report["gpsi"] = ee["gpsi"].clone();
+            if let Some(gpsi) = member.or(ee["gpsi"].as_str()) {
+                report["gpsi"] = json!(gpsi);
             }
             if config["peiRequested"] == true
                 && let Some(pei) = pei
@@ -224,9 +256,11 @@ pub(crate) fn reports_of(
                 report[attribute] = value.clone();
             }
             reports.push(report);
-            counts.insert(reference.clone(), so_far + 1);
+            if member.is_none() || limit.is_some() {
+                counts.insert(counted.clone(), so_far + 1);
+            }
         }
-        if limit.is_some_and(|limit| counts.get(reference).copied().unwrap_or(0) >= limit) {
+        if member.is_none() && limit.is_some_and(|limit| counts.get(reference).copied().unwrap_or(0) >= limit) {
             counts.remove(reference);
             finished.push(reference.clone());
         }
@@ -238,30 +272,77 @@ pub(crate) fn reports_of(
     (reports, finished)
 }
 
-/// Report what happened to the UE to the subscribers that ask for it: of
-/// one configuration of one subscription only, if `only` names them.
-pub(crate) async fn happened(udm: Arc<Udm>, supi: String, happened: Vec<Happened>, only: Option<(String, String)>) {
-    if let Err(e) = report(&udm, &supi, &happened, only.as_ref()).await {
+/// One monitoring configuration of one subscription.
+#[derive(Debug, Clone)]
+pub(crate) struct Only {
+    /// Whose subscription: of the UE, a group or any UE.
+    pub of: String,
+    pub id: String,
+    pub reference: String,
+}
+
+/// Report what happened to the UE to the subscribers that ask for it: to
+/// its own, to those of its groups, and to those of any UE; or for one
+/// configuration only, if `only` names it.
+pub(crate) async fn happened(udm: Arc<Udm>, supi: String, happened: Vec<Happened>, only: Option<Only>) {
+    if only.as_ref().is_none_or(|only| only.of == supi)
+        && let Err(e) = report(&udm, &supi, &supi, &happened, only.as_ref(), None).await
+    {
         tracing::warn!(%supi, error = %e, "reporting events failed");
+    }
+    if only.as_ref().is_some_and(|only| !is_many(&only.of)) {
+        return;
+    }
+    let member = match ee_groups::member(&udm, &supi).await {
+        Ok(member) => member,
+        Err(e) => {
+            tracing::warn!(%supi, error = %e, "finding the UE's groups failed");
+            return;
+        }
+    };
+    for of in &member.of {
+        if only.as_ref().is_none_or(|only| only.of == *of)
+            && let Err(e) = report(&udm, of, &supi, &happened, only.as_ref(), Some(&member.gpsis)).await
+        {
+            tracing::warn!(%supi, %of, error = %e, "reporting events failed");
+        }
     }
 }
 
-async fn report(udm: &Udm, supi: &str, happened: &[Happened], only: Option<&(String, String)>) -> Result<(), SbiError> {
+/// The same to the subscribers of `of`: the UE, or a group or any UE, for
+/// which its GPSIs are given.
+async fn report(
+    udm: &Udm,
+    of: &str,
+    supi: &str,
+    happened: &[Happened],
+    only: Option<&Only>,
+    gpsis: Option<&[String]>,
+) -> Result<(), SbiError> {
     let mut to_send = Vec::new();
     {
-        let _ue = udm.ue_lock(supi).lock().await;
+        let _lock = udm.ue_lock(of).lock().await;
         let mut pei: Option<Option<String>> = None;
-        for mut ee in subscriptions_of(udm, supi).await? {
+        for mut ee in subscriptions_of(udm, of).await? {
             let Some(id) = ee["subscriptionId"].as_str().map(str::to_string) else {
                 continue;
             };
-            if only.is_some_and(|(of, _)| *of != id) {
+            if only.is_some_and(|only| only.id != id) {
                 continue;
             }
             if expired(&ee) {
-                end(udm, supi, &id).await?;
+                end(udm, of, &id).await?;
                 continue;
             }
+            // A subscriber of several UEs knows them by GPSI.
+            let member = match gpsis {
+                Some([]) => {
+                    tracing::debug!(%supi, %of, "no GPSI to report the UE by");
+                    continue;
+                }
+                Some(gpsis) if ee_groups::excluded(&ee, gpsis) => continue,
+                gpsis => gpsis.map(|g| g[0].as_str()),
+            };
             let asks_for_pei = ee["monitoringConfigurations"]
                 .as_object()
                 .into_iter()
@@ -271,38 +352,24 @@ async fn report(udm: &Udm, supi: &str, happened: &[Happened], only: Option<&(Str
                 let registration = udm.udr.get(&format!("{supi}/context-data/amf-3gpp-access")).await?;
                 pei = Some(registration.and_then(|r| r["pei"].as_str().map(str::to_string)));
             }
+            let before = ee.clone();
             let (reports, finished) = reports_of(
                 &mut ee,
                 supi,
                 happened,
-                only.map(|(_, reference)| reference.as_str()),
+                only.map(|only| only.reference.as_str()),
                 pei.as_ref().and_then(Option::as_deref),
+                member,
             );
             if reports.is_empty() {
                 continue;
             }
-            let left = ee["monitoringConfigurations"]
-                .as_object()
-                .is_some_and(|c| !c.is_empty());
-            if left {
-                if !finished.is_empty() {
-                    drop_at_amfs(udm, supi, &id, Some(&finished)).await;
-                }
-                if let Some(ee) = ee.as_object_mut() {
-                    ee.remove("amfSubscriptionInfoList");
-                }
-                udm.udr
-                    .put(&format!("{supi}/context-data/ee-subscriptions/{id}"), &ee)
-                    .await?;
-            } else {
-                end(udm, supi, &id).await?;
-                tracing::info!(%supi, subscription = %id, "EE subscription done");
-            }
+            save(udm, of, &id, &before, &mut ee, &finished).await?;
             to_send.push((ee, reports));
         }
     }
     for (ee, reports) in to_send {
-        notify(udm, supi, &ee, &reports).await;
+        notify(udm, of, &ee, &reports).await;
     }
     Ok(())
 }
@@ -440,17 +507,21 @@ mod tests {
             },
             "reportingOptions": { "maxNumOfReports": 2 },
         });
-        let (reports, finished) = reports_of(&mut ee, SUPI, &[served("02")], None, None);
+        let (reports, finished) = reports_of(&mut ee, SUPI, &[served("02")], None, None, None);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0]["referenceId"], 1);
         assert_eq!(reports[0]["report"]["roaming"], true);
         assert!(finished.is_empty());
         assert_eq!(counts(&ee), BTreeMap::from([("1".to_string(), 1)]));
         // Of another configuration only.
-        assert!(reports_of(&mut ee, SUPI, &[served("01")], Some("3"), None).0.is_empty());
+        assert!(
+            reports_of(&mut ee, SUPI, &[served("01")], Some("3"), None, None)
+                .0
+                .is_empty()
+        );
         // The second, and last; reachability for SMS once.
         let events = [served("01"), Happened::ReachableForSms, served("02")];
-        let (reports, finished) = reports_of(&mut ee, SUPI, &events, None, None);
+        let (reports, finished) = reports_of(&mut ee, SUPI, &events, None, None, None);
         assert_eq!(reports.len(), 2);
         assert_eq!(reports[0]["report"]["roaming"], false);
         assert_eq!(finished, ["1", "2"]);
@@ -458,6 +529,37 @@ mod tests {
             ee["monitoringConfigurations"],
             json!({ "3": { "eventType": "UE_MEMORY_AVAILABLE_FOR_SMS" } })
         );
+        assert!(ee.get("contextInfo").is_none());
+    }
+
+    #[test]
+    fn counted_by_member() {
+        let mut ee = json!({
+            "monitoringConfigurations": {
+                "1": { "eventType": "UE_MEMORY_AVAILABLE_FOR_SMS" },
+                "2": { "eventType": "GROUP_MEMBER_LIST_CHANGE" },
+            },
+            "reportingOptions": { "maxNumOfReports": 1 },
+        });
+        let memory = [Happened::MemoryAvailable];
+        let mut of = |supi: &str, gpsi: &str| reports_of(&mut ee, supi, &memory, None, None, Some(gpsi));
+        let (reports, finished) = of(SUPI, "msisdn-1");
+        assert_eq!(reports[0]["gpsi"], "msisdn-1");
+        assert!(finished.is_empty());
+        // Its last; another UE has its own.
+        assert!(of(SUPI, "msisdn-1").0.is_empty());
+        assert_eq!(of("nai-a=b,c@d", "msisdn-2").0.len(), 1);
+        assert!(of("nai-a=b,c@d", "msisdn-2").0.is_empty());
+        // The change of the members is of no one UE.
+        let change = Happened::Members {
+            added: vec!["msisdn-3".into()],
+            removed: vec![],
+        };
+        let (reports, finished) = reports_of(&mut ee, "", &[change], None, None, None);
+        assert_eq!(reports[0]["report"], json!({ "addedUEs": ["msisdn-3"] }));
+        assert_eq!(finished, ["2"]);
+        assert_eq!(counts(&ee).len(), 2);
+        forget_counts(&mut ee, &["1".into()]);
         assert!(ee.get("contextInfo").is_none());
     }
 

@@ -623,7 +623,10 @@ impl Ue {
     /// event subscription follows the UE's location or areas of interest,
     /// and stop it when none does (TS 38.413 §8.12.1, TS 23.502 §4.10).
     async fn follow_location(&mut self) -> Step<()> {
-        let wanted = self.supi.as_deref().is_some_and(|s| self.amf.events.wants_location(s));
+        let wanted = self
+            .supi
+            .as_deref()
+            .is_some_and(|supi| self.amf.events.wants_location(supi, &self.identities()));
         if wanted == self.location_reporting {
             return Ok(());
         }
@@ -654,6 +657,15 @@ impl Ue {
         }
     }
 
+    /// What event subscriptions may know the UE by, other than its SUPI.
+    fn identities(&self) -> crate::events::Identities {
+        let subscription = self.subscription.as_ref();
+        crate::events::Identities {
+            gpsi: subscription.and_then(|s| s.msisdn.clone()),
+            groups: subscription.map(|s| s.groups.clone()).unwrap_or_default(),
+        }
+    }
+
     /// Tell event exposure the registered UE's status
     /// ([`crate::events`]): in CM-CONNECTED or not, and where it is.
     pub(crate) fn report_status(&self, connected: bool) {
@@ -663,7 +675,7 @@ impl Ue {
         let status = crate::events::UeStatus {
             connected,
             location: self.tai.clone(),
-            gpsi: self.subscription.as_ref().and_then(|s| s.msisdn.clone()),
+            identities: self.identities(),
         };
         self.amf
             .events

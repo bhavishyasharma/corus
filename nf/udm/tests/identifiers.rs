@@ -222,3 +222,48 @@ async fn several_at_once() {
         error(400, "INVALID_QUERY_PARAM")
     );
 }
+
+#[tokio::test]
+async fn groups() {
+    let lab = Lab::start().await;
+    let (ext, int) = ("extgroupid-meters@corus.example", "0000000a-001-01-0a");
+    let at = |query: String| format!("group-data/group-identifiers?{query}");
+    let by_ext = format!("ext-group-id={}", percent(ext));
+    assert_eq!(
+        lab.get(&at(by_ext.clone())).await.unwrap_err(),
+        (404, "GROUP_IDENTIFIER_NOT_FOUND".into())
+    );
+    assert_eq!(lab.get("group-data/group-identifiers").await.unwrap_err().0, 400);
+    corus_udr::groups::set(&lab.store, ext, int, &["af1".into(), "af2".into()])
+        .await
+        .unwrap();
+    for supi in [SUPI, OTHER] {
+        corus_udr::groups::set_member(&lab.store, ext, supi, true)
+            .await
+            .unwrap();
+    }
+    let ids = json!({ "extGroupId": ext, "intGroupId": int });
+    assert_eq!(lab.get(&at(by_ext.clone())).await.unwrap(), ids);
+    assert_eq!(lab.get(&at(format!("int-group-id={int}"))).await.unwrap(), ids);
+    let members = format!("{by_ext}&ue-id-ind=true");
+    assert_eq!(
+        lab.get(&at(members.clone())).await.unwrap()["ueIdList"],
+        json!([{ "supi": SUPI, "gpsiList": [MSISDN, EXTID] }, { "supi": OTHER }])
+    );
+
+    // For AFs: only those allowed, and the members and GPSIs they may have.
+    assert_eq!(
+        lab.get(&at(format!("{by_ext}&af-id=af3"))).await.unwrap_err(),
+        (403, "AF_NOT_ALLOWED".into())
+    );
+    let own = json!({ "allowedAfIds": ["af1"], "afIdGpsis": { "af1": AF_EXTID } });
+    lab.identity(SUPI, own).await;
+    assert_eq!(
+        lab.get(&at(format!("{members}&af-id=af1"))).await.unwrap()["ueIdList"],
+        json!([{ "supi": SUPI, "gpsiList": [AF_EXTID] }, { "supi": OTHER }])
+    );
+    assert_eq!(
+        lab.get(&at(format!("{members}&af-id=af2"))).await.unwrap()["ueIdList"],
+        json!([{ "supi": OTHER }])
+    );
+}

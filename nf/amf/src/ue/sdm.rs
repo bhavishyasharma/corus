@@ -65,6 +65,9 @@ impl Ue {
         let restrictions = self.restrictions().cloned();
         let ladns = self.ladns();
         self.subscription = Some(subscription);
+        // The groups it is in now, for event exposure.
+        self.report_status(connected);
+        self.amf.location_wanted(&supi);
         // Sent once the UE is connected (registered loop).
         self.take_ue_updates();
         self.select_slices().await;

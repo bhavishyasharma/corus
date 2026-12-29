@@ -18,6 +18,7 @@
 pub mod config;
 pub mod ee;
 pub mod ee_events;
+mod ee_groups;
 pub mod features;
 pub mod identifiers;
 pub mod managed;
@@ -242,6 +243,7 @@ where
             .merge(withdrawal::router(udm.clone()))
             .merge(smsf_registration::router(udm.clone()))
             .merge(ee::router(udm.clone()))
+            .merge(ee_groups::router(udm.clone()))
             .merge(pp::router(udm.clone()))
             .merge(mt::router(udm)),
         shutdown,

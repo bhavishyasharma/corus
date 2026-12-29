@@ -255,6 +255,11 @@ pub async fn set_profile(store: &SubscriberStore, supi: &str, p: &Profile) -> an
     let mut sm = Value::Array(sm);
     set_trace_in(&mut am, trace.as_ref());
     set_trace_in(&mut sm, trace.as_ref());
+    // The groups the subscriber is in are not of its profile.
+    let old = store.get(&Key::new(supi, crate::resource::AM_DATA)).await?;
+    let groups = old.as_ref().map(crate::groups::groups_of).unwrap_or_default();
+    crate::groups::set_groups_in(&mut am, &groups);
+    crate::groups::set_groups_in(&mut sm, &groups);
     let old_msisdn = msisdn(store, supi).await?;
     store.put(&Key::new(supi, crate::resource::AM_DATA), am).await?;
     if old_msisdn != p.msisdn {

@@ -24,6 +24,8 @@ pub struct Subscription {
     pub dnns: Option<Vec<(SNssai, String)>>,
     /// The UE's MSISDN, as a GPSI (`msisdn-…`), if it has one.
     pub msisdn: Option<String>,
+    /// The groups the UE is in, by internal group ID.
+    pub groups: Vec<String>,
     pub restrictions: MobilityRestrictions,
     /// The subscribed S-NSSAIs subject to network slice-specific
     /// authentication and authorization (`requiredAuthnAuthz`, TS 29.503
@@ -33,6 +35,12 @@ pub struct Subscription {
     /// UDM, for the UE ([`super::ue_update`]); taken once sent.
     pub sor: Option<super::ue_update::Delivery>,
     pub upu: Option<super::ue_update::Delivery>,
+}
+
+/// The strings of a list.
+pub(super) fn strings(list: &Value) -> Vec<String> {
+    let list = list.as_array().into_iter().flatten();
+    list.filter_map(|v| v.as_str().map(str::to_string)).collect()
 }
 
 fn snssai(v: &Value) -> Option<SNssai> {
@@ -126,6 +134,7 @@ impl Subscription {
             lbo_dnns,
             dnns,
             msisdn,
+            groups: strings(&am["internalGroupIds"]),
             restrictions: MobilityRestrictions::from_am(am),
             sor: am.get("sorInfo").and_then(super::ue_update::sor_delivery),
             upu: am.get("upuInfo").and_then(super::ue_update::upu_delivery),

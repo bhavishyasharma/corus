@@ -269,6 +269,9 @@ impl Ue {
             if let Some(msisdn) = &sub.msisdn {
                 ue_context["gpsiList"] = json!([msisdn]);
             }
+            if !sub.groups.is_empty() {
+                ue_context["groupList"] = json!(sub.groups);
+            }
             if let Some(a) = sub.ue_ambr {
                 ue_context["subUeAmbr"] = ambr_json(a);
             }
@@ -453,6 +456,7 @@ impl Ue {
             lbo_dnns: pairs(&s["lboDnns"]),
             dnns: s.get("dnns").map(pairs),
             msisdn: c["gpsiList"][0].as_str().map(str::to_string),
+            groups: super::subscription::strings(&c["groupList"]),
             restrictions: super::restrictions::MobilityRestrictions::from_ue_context(c),
             nssaa_slices: snssais(&s["nssaaSlices"]),
             // Taken when the subscription was read, not kept.

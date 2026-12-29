@@ -3,7 +3,9 @@
 //! UE this AMF serves, and the AMF reports them to the subscription's
 //! `eventNotifyUri` as they happen.
 //!
-//! Events of one UE (by SUPI) or of any UE:
+//! Events of one UE (by SUPI), of a group of UEs (by its internal group ID,
+//! which the members' subscription data has; without those excluded, and
+//! with those included), or of any UE:
 //!
 //! - `LOCATION_REPORT`: the UE's TAI and NR cell, when they change.
 //! - `REACHABILITY_REPORT`: `REACHABLE` when the UE enters CM-CONNECTED,
@@ -28,8 +30,9 @@
 //! reported at once, in the response, where the AMF has a status for the UE.
 //! A report has the `refId` of the event it answers, if that has one.
 //! Reachability with the filter `UE_REACHABLE_DL_TRAFFIC` is reported only
-//! when the UE is reachable. `maxReports` and `expiry` end a subscription. Notifications go out in the
-//! order the events happened.
+//! when the UE is reachable. `maxReports` and `expiry` end a subscription;
+//! of a group or any UE, `maxReports` is of each UE, and nothing is reported
+//! at once. Notifications go out in the order the events happened.
 //!
 //! Subscriptions are kept in the AMF's memory.
 
@@ -77,8 +80,65 @@ pub(crate) const EVENTS: &[&str] = &[
 pub(crate) struct UeStatus {
     pub connected: bool,
     pub location: Option<Location>,
+    pub identities: Identities,
+}
+
+/// What a UE is known by, other than its SUPI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Identities {
     /// `msisdn-…`, for the reports.
     pub gpsi: Option<String>,
+    /// The internal group IDs of the groups it is in.
+    pub groups: Vec<String>,
+}
+
+/// The UEs a subscription is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Of {
+    Ue(String),
+    /// The members of a group, but for `without`, and `with`: SUPIs and
+    /// GPSIs.
+    Group {
+        id: String,
+        without: Vec<String>,
+        with: Vec<String>,
+    },
+    Any,
+}
+
+impl Of {
+    /// From an `AmfEventSubscription`; `None` if it names no UEs.
+    fn from_json(v: &Value) -> Option<Of> {
+        if let Some(supi) = v["supi"].as_str() {
+            return Some(Of::Ue(supi.into()));
+        }
+        if let Some(id) = v["groupId"].as_str() {
+            let ids = |lists: [&str; 2]| {
+                let lists = lists.iter().filter_map(|l| v[*l].as_array()).flatten();
+                lists.filter_map(|i| i.as_str().map(str::to_string)).collect()
+            };
+            return Some(Of::Group {
+                id: id.into(),
+                without: ids(["excludeSupiList", "excludeGpsiList"]),
+                with: ids(["includeSupiList", "includeGpsiList"]),
+            });
+        }
+        (v["anyUE"] == true).then_some(Of::Any)
+    }
+
+    fn includes(&self, supi: &str, identities: &Identities) -> bool {
+        match self {
+            Of::Ue(of) => of == supi,
+            Of::Group { id, without, with } => {
+                let listed = |list: &[String]| {
+                    list.iter()
+                        .any(|i| i == supi || Some(i.as_str()) == identities.gpsi.as_deref())
+                };
+                !listed(without) && (listed(with) || identities.groups.iter().any(|g| g.eq_ignore_ascii_case(id)))
+            }
+            Of::Any => true,
+        }
+    }
 }
 
 /// An event subscribed to (`AmfEvent`).
@@ -124,14 +184,16 @@ impl Event {
 
 #[derive(Debug)]
 struct Subscription {
-    /// `None` for any UE.
-    supi: Option<String>,
+    of: Of,
     events: Vec<Event>,
     /// The areas of interest.
     areas: Vec<Area>,
     notify_uri: String,
     correlation_id: String,
-    remaining: Option<i64>,
+    /// The most reports there may be, of each UE.
+    max: Option<i64>,
+    /// The reports so far, by SUPI, if there is a limit.
+    reported: HashMap<String, i64>,
     expiry: Option<DateTime<Utc>>,
 }
 
@@ -223,15 +285,30 @@ impl Area {
 
 impl Subscription {
     fn expired(&self) -> bool {
-        self.remaining.is_some_and(|r| r <= 0) || self.expiry.is_some_and(|e| e <= Utc::now())
+        let done = matches!(&self.of, Of::Ue(supi) if self.done_with(supi));
+        done || self.expiry.is_some_and(|e| e <= Utc::now())
     }
 
-    /// Count `n` reports; the reports left, if there is a limit.
-    fn count(&mut self, n: usize) -> Option<i64> {
-        if let Some(r) = &mut self.remaining {
-            *r -= i64::try_from(n).unwrap_or(i64::MAX);
-        }
-        self.remaining
+    /// The reports left of a UE, if there is a limit.
+    fn remaining(&self, supi: &str) -> Option<i64> {
+        Some(self.max? - self.reported.get(supi).copied().unwrap_or(0))
+    }
+
+    /// The UE has had its last report.
+    fn done_with(&self, supi: &str) -> bool {
+        self.remaining(supi).is_some_and(|r| r <= 0)
+    }
+
+    /// Count `n` reports of a UE; the reports left, if there is a limit.
+    fn count(&mut self, supi: &str, n: usize) -> Option<i64> {
+        self.max?;
+        *self.reported.entry(supi.to_string()).or_default() += i64::try_from(n).unwrap_or(i64::MAX);
+        self.remaining(supi)
+    }
+
+    /// Whether it follows where UEs are.
+    fn follows_location(&self) -> bool {
+        self.events.iter().any(|e| e.kind == LOCATION || e.kind == AOI)
     }
 }
 
@@ -281,16 +358,25 @@ impl Events {
     /// Whether a subscription follows the UE's location or its presence in
     /// areas of interest: the gNB is then to report each change of its
     /// serving cell.
-    pub fn wants_location(&self, supi: &str) -> bool {
+    pub fn wants_location(&self, supi: &str, identities: &Identities) -> bool {
         self.subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .any(|s| {
-                !s.expired()
-                    && s.supi.as_deref().is_none_or(|x| x == supi)
-                    && s.events.iter().any(|e| e.kind == LOCATION || e.kind == AOI)
-            })
+            .any(|s| !s.expired() && s.of.includes(supi, identities) && !s.done_with(supi) && s.follows_location())
+    }
+
+    /// The registered UEs that a subscription is for.
+    fn ues(&self, of: &Of) -> Vec<String> {
+        if let Of::Ue(supi) = of {
+            return vec![supi.clone()];
+        }
+        let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        status
+            .iter()
+            .filter(|(supi, status)| of.includes(supi, &status.identities))
+            .map(|(supi, _)| supi.clone())
+            .collect()
     }
 
     /// The UE's new status, or `None` once it is deregistered: report what
@@ -335,7 +421,7 @@ impl Events {
 
         let mut subscriptions = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
         for (id, s) in subscriptions.iter_mut() {
-            if s.supi.as_deref().is_some_and(|x| x != supi) || s.expired() {
+            if !s.of.includes(supi, &shown.identities) || s.done_with(supi) || s.expired() {
                 continue;
             }
             let wanted: Vec<Event> = s
@@ -358,7 +444,7 @@ impl Events {
             if wanted.is_empty() && moved.is_empty() {
                 continue;
             }
-            let remaining = s.count(wanted.len() + moved.len());
+            let remaining = s.count(supi, wanted.len() + moved.len());
             let mut reports: Vec<Value> = wanted
                 .iter()
                 .filter_map(|event| event.report(supi, &shown, registered, loss, remaining))
@@ -418,7 +504,7 @@ fn report(
         "timeStamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         "supi": supi,
     });
-    if let Some(gpsi) = &status.gpsi {
+    if let Some(gpsi) = &status.identities.gpsi {
         report["gpsi"] = json!(gpsi);
     }
     match kind {
@@ -496,11 +582,16 @@ async fn subscribe(
         SbiError::new(cause, format!("AmfCreateEventSubscription: {e}"))
     })?;
     let request = &body["subscription"];
-    let supi = request["supi"].as_str().map(str::to_string);
-    if supi.is_none() && request["anyUE"] != true {
-        return Err(SbiError::new(Cause::MandatoryIeMissing, "neither supi nor anyUE")
-            .with_invalid_param("/subscription/supi", "missing"));
-    }
+    let Some(of) = Of::from_json(request) else {
+        return Err(
+            SbiError::new(Cause::MandatoryIeMissing, "neither supi, groupId nor anyUE")
+                .with_invalid_param("/subscription/supi", "missing"),
+        );
+    };
+    let supi = match &of {
+        Of::Ue(supi) => Some(supi.clone()),
+        _ => None,
+    };
     let events = request["eventList"].as_array().cloned().unwrap_or_default();
     let mut areas = Vec::new();
     for (i, event) in events.iter().enumerate() {
@@ -532,12 +623,13 @@ async fn subscribe(
     let options = &request["options"];
     let one_time = options["trigger"] == "ONE_TIME";
     let mut subscription = Subscription {
-        supi: supi.clone(),
+        of: of.clone(),
         events: events.iter().filter_map(Event::from_json).collect(),
         areas,
         notify_uri: request["eventNotifyUri"].as_str().unwrap_or_default().to_string(),
         correlation_id: request["notifyCorrelationId"].as_str().unwrap_or_default().to_string(),
-        remaining: options["maxReports"].as_i64().or(one_time.then_some(1)),
+        max: options["maxReports"].as_i64().or(one_time.then_some(1)),
+        reported: HashMap::new(),
         expiry: options["expiry"]
             .as_str()
             .and_then(|e| DateTime::parse_from_rfc3339(e).ok())
@@ -576,7 +668,7 @@ async fn subscribe(
             .filter(|e| e.kind != AOI && e.report(supi, status, true, None, None).is_some())
             .collect();
         if !immediate.is_empty() || !areas.is_empty() {
-            let remaining = subscription.count(immediate.len() + areas.len());
+            let remaining = subscription.count(supi, immediate.len() + areas.len());
             reports = immediate
                 .iter()
                 .filter_map(|event| event.report(supi, status, true, None, remaining))
@@ -590,8 +682,8 @@ async fn subscribe(
     }
 
     let id = uuid::Uuid::new_v4().to_string();
-    tracing::info!(subscription = %id, supi = ?subscription.supi, events = ?subscription.events, immediate = reports.len(), "AMF event subscription created");
-    let follows = subscription.events.iter().any(|e| e.kind == LOCATION || e.kind == AOI);
+    tracing::info!(subscription = %id, of = ?subscription.of, events = ?subscription.events, immediate = reports.len(), "AMF event subscription created");
+    let follows = subscription.follows_location();
     if !subscription.expired() {
         amf.events
             .subscriptions
@@ -599,9 +691,11 @@ async fn subscribe(
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), subscription);
     }
-    // The UE's task has the gNB report its cell changes now.
-    if follows && let Some(supi) = &supi {
-        amf.location_wanted(supi);
+    // The UEs' tasks have the gNBs report their cell changes now.
+    if follows {
+        for supi in amf.events.ues(&of) {
+            amf.location_wanted(&supi);
+        }
     }
     let authority = uri
         .authority()
@@ -621,17 +715,19 @@ async fn subscribe(
 
 /// `DeleteSubscription` (§5.3.2.3.2).
 async fn unsubscribe(State(amf): State<Arc<Amf>>, Path(id): Path<String>) -> Result<StatusCode, SbiError> {
-    match amf
+    let removed = amf
         .events
         .subscriptions
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&id)
-    {
+        .remove(&id);
+    match removed {
         Some(s) => {
             tracing::info!(subscription = %id, "AMF event subscription deleted");
-            if let Some(supi) = &s.supi {
-                amf.location_wanted(supi);
+            if s.follows_location() {
+                for supi in amf.events.ues(&s.of) {
+                    amf.location_wanted(&supi);
+                }
             }
             Ok(StatusCode::NO_CONTENT)
         }

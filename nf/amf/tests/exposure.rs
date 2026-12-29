@@ -233,7 +233,7 @@ async fn location_reporting_while_registered() {
     assert_eq!(notified[0]["eventType"], "LOCATION_REPORTING");
     ee["supportedFeatures"] = json!("F");
     let created = af.post::<_, Value>(&at, &ee).await.unwrap().body.unwrap();
-    assert_eq!(created["eeSubscription"]["supportedFeatures"], "9");
+    assert_eq!(created["eeSubscription"]["supportedFeatures"], "d");
     assert_eq!(created["eventReports"][0]["referenceId"], 7);
     assert!(x.notifications.try_recv().is_err());
 
@@ -409,4 +409,119 @@ async fn loss_of_connectivity_and_changes() {
     assert_eq!(report["monitoringType"], "LOSS_OF_CONNECTIVITY");
     assert_eq!(report["lossOfConnectReason"], 6, "detached");
     assert_eq!(x.nef_state.subscription_count(), 0);
+}
+
+/// A group's events: subscribed at the AMF before any member registers, by
+/// the group's internal ID, and reported by member.
+#[tokio::test]
+async fn events_of_a_group() {
+    use corus_udr::groups;
+    let mut core = Core::start("000000000000", 6).await;
+    let mut x = exposure(&mut core).await;
+    let consumer = SbiClient::new().unwrap();
+    let group = "extgroupid-meters@corus.example";
+    groups::set(&core.store, group, "0000000a-001-01-0a", &[])
+        .await
+        .unwrap();
+    groups::set_member(&core.store, group, SUPI, true).await.unwrap();
+    let nrf = corus_sbi::nrf::NrfClient::new(SbiClient::new().unwrap(), &core.nrf.api_root);
+    let udm = nrf.discover_api_root("UDM", "NEF", "nudm-ee").await.unwrap().unwrap();
+    until("the AMF at the NRF", async || {
+        nrf.discover_api_root("AMF", "NEF", "namf-evts")
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let ee = json!({
+        "callbackReference": x.af,
+        "supportedFeatures": "4",
+        "monitoringConfigurations": {
+            "1": { "eventType": "LOCATION_REPORTING", "locationReportingConfiguration": { "currentLocation": false } },
+            "2": { "eventType": "UE_REACHABILITY_FOR_DATA", "reachabilityForDataCfg": { "reportCfg": "INDIRECT_REPORT" } },
+        },
+        "reportingOptions": { "maxNumOfReports": 1 },
+    });
+    let at = format!("{udm}/nudm-ee/v1/{group}/ee-subscriptions");
+    let created = consumer.post::<_, Value>(&at, &ee).await.unwrap();
+    let link = created.headers[http::header::LOCATION].to_str().unwrap().to_string();
+    assert_eq!(created.body.unwrap()["numberOfUes"], 1);
+    let of_group = core.store.all(group).await.unwrap();
+    let infos = of_group
+        .iter()
+        .find(|(k, _)| k.resource == corus_subscriber_store::resource::CONTEXT_EE_AMF_SUBSCRIPTIONS)
+        .expect("subscribed at the AMF");
+    assert_eq!(infos.1.as_array().unwrap().len(), 2);
+
+    // Of any UE, as if the AMF had come later: it gets the subscription when
+    // a UE registers there.
+    let any = json!({
+        "callbackReference": x.af,
+        "monitoringConfigurations": { "3": { "eventType": "LOSS_OF_CONNECTIVITY" } },
+        "reportingOptions": { "maxNumOfReports": 1 },
+    });
+    let at = format!("{udm}/nudm-ee/v1/anyUE/ee-subscriptions");
+    consumer.post::<_, Value>(&at, &any).await.unwrap();
+    let infos = async || {
+        let all = core.store.all("anyUE").await.unwrap();
+        let resource = corus_subscriber_store::resource::CONTEXT_EE_AMF_SUBSCRIPTIONS;
+        all.into_iter().map(|(k, _)| k).find(|k| k.resource == resource)
+    };
+    let at_amf = infos().await.expect("subscribed at the AMF");
+    core.store.delete(&at_amf).await.unwrap();
+
+    // The AMF reports the location to the subscriber itself; the UDM, that
+    // the UE is active.
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    let (amf_id, _) = register(&mut gnb, &mut ue).await;
+    let gpsi = format!("msisdn-{MSISDN}");
+    let (mut location, mut active) = (0, 0);
+    for _ in 0..2 {
+        let n = x.next().await;
+        if let Some(report) = n["reportList"].get(0) {
+            assert_eq!(
+                (&report["type"], &report["refId"]),
+                (&json!("LOCATION_REPORT"), &json!(1))
+            );
+            assert_eq!(report["gpsi"], gpsi.as_str());
+            location += 1;
+        } else {
+            assert_eq!((&n[0]["referenceId"], &n[0]["gpsi"]), (&json!(2), &json!(gpsi)), "{n}");
+            active += 1;
+        }
+    }
+    assert_eq!((location, active), (1, 1));
+    until("the subscription of any UE at the AMF", async || {
+        infos().await.is_some()
+    })
+    .await;
+
+    // It had its last reports. Counted anew, but left out of it: nothing.
+    let patch = json!([
+        { "op": "replace", "path": "/reportingOptions/maxNumOfReports", "value": 9 },
+        { "op": "add", "path": "/excludeGpsiList", "value": [gpsi] },
+    ]);
+    consumer.patch::<_, Value>(&link, &patch).await.unwrap();
+    gnb.location_report(amf_id, RAN_ID, 1, 0x42).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if let Ok(more) = x.notifications.try_recv() {
+        panic!("unexpected {more}");
+    }
+    let patch = json!([{ "op": "remove", "path": "/excludeGpsiList" }]);
+    consumer.patch::<_, Value>(&link, &patch).await.unwrap();
+    gnb.location_report(amf_id, RAN_ID, 1, 0x43).await;
+    assert_eq!(x.next().await["reportList"][0]["type"], "LOCATION_REPORT");
+
+    // Out of the group, once the AMF has the UE's data again.
+    groups::set_member(&core.store, group, SUPI, false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gnb.location_report(amf_id, RAN_ID, 1, 0x44).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if let Ok(more) = x.notifications.try_recv() {
+        panic!("unexpected {more}");
+    }
+    consumer.delete::<Value>(&link).await.unwrap();
+    assert!(core.store.all(group).await.unwrap().is_empty());
 }

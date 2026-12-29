@@ -6,7 +6,8 @@
 //! selection and session management data (TS 29.505), and the UE's access
 //! and mobility and session management policy data (TS 29.519), kept in
 //! PostgreSQL or in memory ([`store`]); identity data and the UE's context
-//! data, which the UDM writes ([`context`]); and subscriptions to policy
+//! data, which the UDM writes ([`context`]); groups of UEs
+//! ([`group_data`]); and subscriptions to policy
 //! data changes ([`subscriptions`]) and to provisioned subscription data
 //! changes ([`data_subscriptions`]); Ud for the HSS ([`ud`],
 //! TS 29.335, ADR 0020); and the NF group serving a subscriber, for NRF
@@ -16,6 +17,7 @@ pub mod api;
 pub mod config;
 pub mod context;
 pub mod data_subscriptions;
+pub mod group_data;
 pub mod group_id_map;
 pub mod managed;
 pub mod parameter_provision;
@@ -34,7 +36,7 @@ use tokio::net::TcpListener;
 
 pub use config::Config;
 use config::StoreConfig;
-pub use corus_subscriber_store::{SubscriberStore, protect, provision, store};
+pub use corus_subscriber_store::{SubscriberStore, groups, protect, provision, store};
 
 /// The services this UDR offers.
 pub const SERVICES: &[Service] = &[
@@ -73,6 +75,8 @@ pub struct Udr {
     pub subscriptions: subscriptions::Subscriptions,
     /// Subscriptions to subscription data changes.
     pub data_subscriptions: subscriptions::Subscriptions,
+    /// Of those to a group's identifiers, what the subscriber last knew.
+    known_groups: subscriptions::Subscriptions,
     client: SbiClient,
 }
 
@@ -190,6 +194,7 @@ where
         store: store.clone(),
         subscriptions: Default::default(),
         data_subscriptions: Default::default(),
+        known_groups: Default::default(),
         client: SbiClient::for_nf(nrf.as_ref())?,
     });
     let changes = store.changes().await.context("following the store's changes")?;
@@ -198,6 +203,7 @@ where
     let router = api::router(store.clone(), cache_max_age)
         .merge(group_id_map::router(store.clone(), group_ids))
         .merge(parameter_provision::router(store.clone()))
+        .merge(group_data::router(store.clone()))
         .merge(context::router(store, cache_max_age))
         .merge(data_subscriptions::router(udr.clone()))
         .merge(subscriptions::router(udr));

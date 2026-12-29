@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use corus_sbi::client::{ClientError, SbiClient};
 use corus_udm::Config;
-use corus_udr::SubscriberStore;
 use corus_udr::provision::{Profile, set_profile};
 use corus_udr::store::Key;
+use corus_udr::{SubscriberStore, groups};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -78,15 +78,17 @@ impl Lab {
 
     /// An AMF of the PLMN registers.
     async fn register(&self, mnc: &str, pei: &str, initial: bool) {
+        self.register_ue(SUPI, mnc, pei, initial).await;
+    }
+
+    async fn register_ue(&self, supi: &str, mnc: &str, pei: &str, initial: bool) {
         let body = json!({
             "amfInstanceId": NF, "deregCallbackUri": "http://127.0.0.1:1/dereg", "ratType": "NR",
             "guami": { "plmnId": { "mcc": "001", "mnc": mnc }, "amfId": "cafe00" },
             "pei": pei, "initialRegistrationInd": initial,
         });
-        self.client
-            .put::<_, Value>(&self.uecm("amf-3gpp-access"), &body)
-            .await
-            .unwrap();
+        let at = format!("{}/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access", self.root);
+        self.client.put::<_, Value>(&at, &body).await.unwrap();
     }
 
     fn uecm(&self, path: &str) -> String {
@@ -282,7 +284,12 @@ async fn what_cannot_be_monitored() {
             &json!({ "callbackReference": lab.callback, "monitoringConfigurations": one("ROAMING_STATUS") }),
         )
         .await;
-    assert_eq!(problem(group.unwrap_err()).0, 501);
+    assert_eq!(problem(group.unwrap_err()), (404, Some("USER_NOT_FOUND".into())));
+    // There is no group whose members could change.
+    assert_eq!(
+        refused(one("GROUP_MEMBER_LIST_CHANGE"), json!({})).await,
+        (501, "UNSUPPORTED_MONITORING_EVENT_TYPE".into())
+    );
 
     // As the UE's profile has it.
     let profile = json!({
@@ -391,4 +398,155 @@ async fn modification_and_expiry() {
         gone
     );
     assert_eq!(problem(lab.client.delete::<Value>(&link).await.unwrap_err()), gone);
+}
+
+const GROUP: &str = "extgroupid-meters@corus.example";
+
+/// UEs 2 and 3, the second with an MSISDN; UEs 1 and 2 are in a group.
+async fn with_group(lab: &Lab) -> [String; 2] {
+    let ues = [2, 3].map(|n| format!("imsi-00101000000000{n}"));
+    for (n, supi) in [(2, &ues[0]), (3, &ues[1])] {
+        let profile = Profile {
+            msisdn: (n == 2).then(|| "15550000002".into()),
+            ..Default::default()
+        };
+        set_profile(&lab.store, supi, &profile).await.unwrap();
+    }
+    groups::set(&lab.store, GROUP, "0000000a-001-01-0a", &[]).await.unwrap();
+    for supi in [SUPI, ues[0].as_str()] {
+        groups::set_member(&lab.store, GROUP, supi, true).await.unwrap();
+    }
+    ues
+}
+
+#[tokio::test]
+async fn a_group_and_any_ue() {
+    let mut lab = Lab::start().await;
+    let [second, third] = with_group(&lab).await;
+    let subscribe = |ue: &str, reference: &str, max: u8| {
+        let body = json!({
+            "callbackReference": lab.callback, "supportedFeatures": "F",
+            "monitoringConfigurations": { reference: { "eventType": "ROAMING_STATUS", "immediateFlag": true } },
+            "reportingOptions": { "maxNumOfReports": max },
+        });
+        let (client, at) = (lab.client.clone(), lab.at(ue));
+        async move { client.post::<_, Value>(&at, &body).await.unwrap() }
+    };
+    let of_group = subscribe(GROUP, "1", 1).await;
+    let link = of_group.headers["location"].to_str().unwrap().to_string();
+    let created = of_group.body.unwrap();
+    assert_eq!(created["numberOfUes"], 2);
+    assert_eq!(created["currentStatusNotAvailableList"], json!(["ROAMING_STATUS"]));
+    assert_eq!(created["eeSubscription"]["supportedFeatures"], "d");
+    let any = subscribe("anyUE", "2", 5).await;
+    let any_link = any.headers["location"].to_str().unwrap().to_string();
+    assert!(any.body.unwrap().get("numberOfUes").is_none());
+
+    // Each member's one report, by GPSI; and any UE's.
+    for (supi, gpsi) in [(SUPI, "msisdn-15550000001"), (&second, "msisdn-15550000002")] {
+        lab.register_ue(supi, "01", OLD_PEI, true).await;
+        for reference in [1, 2] {
+            let n = lab.next().await;
+            assert_eq!(n[0]["referenceId"], reference);
+            assert_eq!(n[0]["gpsi"], gpsi);
+        }
+        lab.register_ue(supi, "02", OLD_PEI, true).await;
+        assert_eq!(lab.next().await[0]["referenceId"], 2);
+    }
+    lab.quiet().await;
+    // One in no group, but without a GPSI to report it by.
+    lab.register_ue(&third, "01", OLD_PEI, true).await;
+    lab.quiet().await;
+
+    lab.client.delete::<Value>(&any_link).await.unwrap();
+    // Counted anew for everyone.
+    let more = json!([{ "op": "replace", "path": "/reportingOptions/maxNumOfReports", "value": 3 }]);
+    lab.client.patch::<_, Value>(&link, &more).await.unwrap();
+    lab.register_ue(&second, "01", OLD_PEI, true).await;
+    assert_eq!(lab.next().await[0]["gpsi"], "msisdn-15550000002");
+    // The subscription can be ended when the group is gone.
+    groups::delete(&lab.store, GROUP).await.unwrap();
+    lab.register_ue(&second, "02", OLD_PEI, true).await;
+    lab.quiet().await;
+    lab.client.delete::<Value>(&link).await.unwrap();
+    for of in [GROUP, "anyUE"] {
+        assert!(lab.store.all(of).await.unwrap().is_empty(), "{of}");
+    }
+}
+
+#[tokio::test]
+async fn members_that_come_and_go() {
+    let mut lab = Lab::start().await;
+    let [second, _] = with_group(&lab).await;
+    let (one, two) = ("msisdn-15550000001", "msisdn-15550000002");
+    let body = |features: &str, excluded: &str| {
+        json!({
+            "callbackReference": lab.callback, "secondCallbackRef": lab.callback, "supportedFeatures": features,
+            "excludeGpsiList": [excluded],
+            "monitoringConfigurations": {
+                "1": { "eventType": "ROAMING_STATUS" },
+                "2": { "eventType": "GROUP_MEMBER_LIST_CHANGE" },
+            },
+        })
+    };
+    let e = lab
+        .client
+        .post::<_, Value>(&lab.at(GROUP), &body("4", "msisdn-1"))
+        .await
+        .unwrap_err();
+    assert_eq!(problem(e), (400, Some("OPTIONAL_IE_INCORRECT".into())));
+    // Without the feature there is no such list.
+    let plain = lab
+        .client
+        .post::<_, Value>(&lab.at(GROUP), &body("1", two))
+        .await
+        .unwrap();
+    assert!(plain.body.unwrap()["eeSubscription"].get("excludeGpsiList").is_none());
+    let link = plain.headers["location"].to_str().unwrap().to_string();
+    lab.client.delete::<Value>(&link).await.unwrap();
+
+    let created = lab
+        .client
+        .post::<_, Value>(&lab.at(GROUP), &body("4", two))
+        .await
+        .unwrap();
+    let link = created.headers["location"].to_str().unwrap().to_string();
+    lab.register_ue(&second, "01", OLD_PEI, true).await;
+    lab.quiet().await;
+    lab.register("01", OLD_PEI, true).await;
+    assert_eq!(lab.next().await[0]["gpsi"], one);
+    // The other way around.
+    let swap = json!([
+        { "op": "replace", "path": "/excludeGpsiList", "value": [one] },
+        { "op": "add", "path": "/includeGpsiList", "value": [two] },
+    ]);
+    lab.client.patch::<_, Value>(&link, &swap).await.unwrap();
+    lab.register("02", OLD_PEI, true).await;
+    lab.quiet().await;
+    lab.register_ue(&second, "02", OLD_PEI, true).await;
+    assert_eq!(lab.next().await[0]["gpsi"], two);
+    let stranger = json!([{ "op": "add", "path": "/includeGpsiList/-", "value": "msisdn-1" }]);
+    let e = lab.client.patch::<_, Value>(&link, &stranger).await.unwrap_err();
+    assert_eq!(problem(e), (403, Some("MODIFICATION_NOT_ALLOWED".into())));
+
+    // One leaves: reported, and no longer monitored. Of the one that was
+    // left out already, only the change.
+    groups::set_member(&lab.store, GROUP, &second, false).await.unwrap();
+    let n = lab.next().await;
+    assert_eq!(n[0]["eventType"], "GROUP_MEMBER_LIST_CHANGE");
+    assert_eq!(n[0]["report"], json!({ "removedUEs": [two] }));
+    assert_eq!(
+        lab.next().await,
+        json!({
+            "revokedMonitoringEventList": {
+                "1": { "eventType": "ROAMING_STATUS", "revokedCause": "EXCLUDED_FROM_GROUP" },
+            },
+            "excludeGpsiList": [two],
+        })
+    );
+    corus_udr::provision::delete(&lab.store, SUPI).await.unwrap();
+    assert_eq!(lab.next().await[0]["report"], json!({ "removedUEs": [one] }));
+    groups::set_member(&lab.store, GROUP, &second, true).await.unwrap();
+    assert_eq!(lab.next().await[0]["report"], json!({ "addedUEs": [two] }));
+    lab.quiet().await;
 }

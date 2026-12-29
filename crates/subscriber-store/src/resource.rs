@@ -32,6 +32,15 @@ pub const IDENTITY_DATA: &str = "identity-data";
 /// `SharedData`), of no one UE: kept as the UE ID [`SHARED_DATA`], keyed by
 /// the shared data ID.
 pub const SHARED_DATA: &str = "shared-data";
+/// The IDs of a group of UEs (`GroupIdentifiers`, without the members), of
+/// no one UE: kept as the UE ID [`GROUP_IDENTIFIERS`], keyed by the external
+/// group ID. The members have the internal one in their [`AM_DATA`]
+/// ([`crate::groups`]).
+pub const GROUP_IDENTIFIERS: &str = "group-identifiers";
+/// The UE ID of what is kept for any UE, such as event exposure
+/// subscriptions; for a group, it is the external group ID.
+pub const ANY_UE: &str = "anyUE";
+pub const GROUP_PREFIX: &str = "extgroupid-";
 /// Context data (TS 29.505 `context-data/…`), which NFs write: the AMF
 /// registered for 3GPP access, the SMSF registered for it, the SMF
 /// registered for each PDU session
@@ -73,8 +82,9 @@ use corus_sbi_models::{
     AmPolicyData, AuthenticationSubscription, EeProfileData, IdentityData, ImsProfileData, ImsSdmSubscription,
     NudmSdmSharedData, PpProfileData, PrivateIdentities, RepositoryData, ScscfRegistration,
     SessionManagementSubscriptionData, SmPolicyData, SubscriptionDataAccessAndMobilitySubscriptionData,
-    SubscriptionDataSmfSelectionSubscriptionData, SubscriptionDataSmsManagementSubscriptionData,
-    SubscriptionDataSmsSubscriptionData, TraceDataOrSharedTraceDataId, UePolicySet,
+    SubscriptionDataGroupIdentifiers, SubscriptionDataSmfSelectionSubscriptionData,
+    SubscriptionDataSmsManagementSubscriptionData, SubscriptionDataSmsSubscriptionData, TraceDataOrSharedTraceDataId,
+    UePolicySet,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -120,6 +130,7 @@ pub fn check(resource: &str, doc: &Value) -> Option<Result<(), String>> {
             }
         }),
         SHARED_DATA => fits::<NudmSdmSharedData>(doc),
+        GROUP_IDENTIFIERS => fits::<SubscriptionDataGroupIdentifiers>(doc),
         POLICY_AM_DATA => fits::<AmPolicyData>(doc),
         POLICY_SM_DATA => fits::<SmPolicyData>(doc),
         POLICY_UE_POLICY_SET => fits::<UePolicySet>(doc),

@@ -303,11 +303,32 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   registration that is not an initial one for a UE without an AMF. The UE's
   first registration is reported for both the registration and the
   activity. The NEF does not offer the new events to AFs yet.
-- [ ] **D15b** Event exposure for groups (`extgroupid-…`) and any UE
+- [x] **D15b** Event exposure for groups (`extgroupid-…`) and any UE
   (`anyUE`), with `GROUP_MEMBER_LIST_CHANGE` and changes of the members
-  (`DGEM`). Needs group identifiers in the store and the UDR
-  (`group-data/group-identifiers`, `group-data/{ueGroupId}/ee-subscriptions`),
-  and subscriptions by group in the AMF.
+  (`DGEM`).
+  Done: `nf/udm/src/ee_groups.rs`. A group is its external and internal
+  IDs in the store; its members are the UEs whose subscription data has the
+  internal one (`internalGroupIds`, in the access and mobility data for the
+  AMF and the session management data for the SMF), so there is one list of
+  them. `corus-udr group` manages both. The UDR serves
+  `group-data/group-identifiers`, and `ee-subscriptions` and
+  `ee-profile-data` of a group or any UE, and notifies changes of a group's
+  members. The UDM translates group IDs for others (`group-data/
+  group-identifiers` of Nudm_SDM, §5.2.2.2.14; for an AF only the members
+  and GPSIs it may have). A subscription is taken to each AMF of the NRF
+  once, by the internal group ID, and to an AMF that comes later when a UE
+  registers there. Reports name the UE by its GPSI, and `maxNumOfReports`
+  is of each UE, in the AMF too (it was of all UEs together there, for any
+  UE). With `DGEM`, members are left out and included again by PATCH, and a
+  member that leaves the group is told of at `secondCallbackRef`.
+  Limits: a UE without a GPSI is not reported by the UDM; there are no
+  immediate reports, which are for one UE; `guardTime` and `samplingRatio`
+  are ignored; a member's reports start their count anew at another AMF,
+  and after a change of who is left out; the first event of the first UE at
+  a new AMF can be missed; for reachability for SMS of any UE, the
+  subscription keeps an entry for each UE reported. An unknown group is 404
+  `USER_NOT_FOUND`, as Table 6.4.7.3-1 has no cause for it. The NEF does
+  not offer groups to AFs yet. No Nudm_PP data for groups (501).
 - [x] **D16** `id-translation-result` (§5.2.2.2.10): GPSI to SUPI and
   back for the NEF, from the UDR's identity data.
   Done: `nf/udm/src/identifiers.rs`, with `multiple-identifiers`

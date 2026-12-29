@@ -66,19 +66,19 @@ const COMMUNICATION: &str = "communicationCharacteristics";
 const BEHAVIOUR: &str = "expectedUeBehaviourParameters";
 const BEHAVIOUR_MAP: &str = "expectedUeBehaviourExtension";
 
-/// The UE's SUPI. Groups of UEs there are none, and data for any UE is not
-/// supported.
+/// The UE's SUPI. Data for a group of UEs, or for any UE, is not supported.
 async fn supi_of(udm: &Udm, ue_id: &str) -> Result<String, SbiError> {
-    if ue_id.starts_with("extgroupid-") {
+    let group = ue_id.starts_with("extgroupid-");
+    if group && crate::ee_groups::identifiers(udm, ue_id, true, false).await?.is_none() {
         return Err(SbiError::new(
             Cause::Other(StatusCode::NOT_FOUND, "GROUP_IDENTIFIER_NOT_FOUND".into()),
             format!("no group {ue_id}"),
         ));
     }
-    if ue_id == "anyUE" {
+    if group || ue_id == "anyUE" {
         return Err(SbiError::without_cause(
             StatusCode::NOT_IMPLEMENTED,
-            "parameters for any UE are not supported",
+            "parameters for a group or any UE are not supported",
         ));
     }
     crate::ee::supi_of(udm, ue_id).await
