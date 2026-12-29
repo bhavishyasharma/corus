@@ -6,14 +6,15 @@
 //! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
 //! - Vendor data `corus-udm`: a serving SCP, the UDR's and AUSF's
 //!   addresses, the files of the home network private keys for SUCIs
-//!   (`suci`), and the policy for AMF registrations (`uecm`) and for
+//!   (`suci`) and of the keys that subscribers' keys are protected with
+//!   (`key-protection`), and the policy for AMF registrations (`uecm`) and for
 //!   consumers' caches (`sdm`).
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, attributes, vsdata};
 use serde::Deserialize;
 
-use crate::config::{AusfConfig, Config, SbiConfig, SdmConfig, SuciKey, UdrConfig, UecmConfig};
+use crate::config::{AusfConfig, Config, KeyProtection, SbiConfig, SdmConfig, SuciKey, UdrConfig, UecmConfig};
 
 /// `vsData` of the `corus-udm` container.
 #[derive(Debug, Default, Deserialize)]
@@ -24,6 +25,8 @@ pub struct VsData {
     pub udr: UdrConfig,
     /// Home network private keys (TS 33.501 Annex C), by file.
     pub suci: Vec<SuciKey>,
+    /// The keys that protect subscribers' keys, by file.
+    pub key_protection: Vec<KeyProtection>,
     pub ausf: AusfConfig,
     /// Roaming partners and whether a registration needs a successful
     /// authentication.
@@ -50,6 +53,7 @@ impl Function for Udm {
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             udr: vs.udr,
             suci: vs.suci,
+            key_protection: vs.key_protection,
             ausf: vs.ausf,
             uecm: vs.uecm,
             sdm: vs.sdm,

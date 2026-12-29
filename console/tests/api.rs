@@ -3,7 +3,7 @@
 //!
 //! Runs against PostgreSQL too when `CORUS_TEST_DATABASE_URL` is set.
 
-use corus_console::config::Operator;
+use corus_console::config::{KeyProtection, Operator};
 use corus_console::{Config, Console};
 use corus_sbi::client::SbiClient;
 use corus_subscriber_store::{Key, SubscriberStore};
@@ -28,12 +28,17 @@ struct Api {
 
 impl Api {
     async fn start(store: SubscriberStore) -> Self {
+        Self::start_with(store, None).await
+    }
+
+    async fn start_with(store: SubscriberStore, key_protection: Option<KeyProtection>) -> Self {
         let (token, hash) = corus_console::auth::new_token().unwrap();
         let config = Config {
             operators: vec![Operator {
                 name: "test".into(),
                 token_sha256: hash,
             }],
+            key_protection,
             ..Config::default()
         };
         let console = Console::with_store(&config, store.clone()).unwrap();
@@ -304,4 +309,84 @@ async fn search_and_pages() {
         let (_, none) = api.get(&format!("/subscribers?prefix={prefix}9")).await;
         assert_eq!(none["subscribers"], json!([]), "{name}");
     }
+}
+
+/// With a key for that, the console stores the keys it is given protected.
+#[tokio::test]
+async fn keys_are_stored_protected() {
+    const K: &str = "465b5ce8b199b49faa5f0a2ee238a6bc";
+    const OPC: &str = "cd63cb71954a9f4e48a5994e37a02baf";
+    let file = std::env::temp_dir().join(format!("corus-console-{}.key", uuid::Uuid::new_v4()));
+    std::fs::write(&file, "0b".repeat(32)).unwrap();
+    let with = |id: &str| {
+        Some(KeyProtection {
+            id: id.into(),
+            key_file: file.clone(),
+        })
+    };
+    let store = SubscriberStore::memory();
+    let clear = Api::start(store.clone()).await;
+    let api = Api::start_with(store.clone(), with("k1")).await;
+    let other = Api::start_with(store.clone(), with("k2")).await;
+    std::fs::remove_file(&file).unwrap();
+    let ue = supi();
+    let path = format!("/subscribers/{ue}/authentication-subscription");
+    let stored = async || {
+        let key = Key::new(&ue, "authentication-subscription");
+        store.get(&key).await.unwrap().unwrap()
+    };
+    let put = async |api: &Api, doc: &Value| api.send(reqwest::Method::PUT, &path, doc).await.0;
+    let key = corus_crypto::protection::ProtectionKey::new("k1", &[0x0b; 32]).unwrap();
+    let opens = |doc: &Value, name: &str, value: &str| {
+        let opened = key.open(&ue, name, doc[name].as_str().unwrap()).unwrap();
+        assert_eq!(opened, hex::decode(value).unwrap(), "{name}");
+    };
+
+    let (status, _) = api
+        .send(reqwest::Method::POST, "/subscribers", &new_subscriber(&ue))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let first = stored().await;
+    assert_eq!(first["protectionParameterId"], "k1");
+    opens(&first, "encPermanentKey", K);
+    opens(&first, "encOpcKey", OPC);
+
+    // Any console keeps what is left out.
+    let (_, mut doc) = api.get(&path).await;
+    assert!(doc.get("encPermanentKey").is_none());
+    doc["authenticationManagementField"] = json!("8001");
+    for console in [&api, &clear, &other] {
+        assert_eq!(put(console, &doc).await, StatusCode::NO_CONTENT);
+        let now = stored().await;
+        assert_eq!(now["encPermanentKey"], first["encPermanentKey"]);
+        assert_eq!(now["protectionParameterId"], "k1");
+        assert_eq!(now["authenticationManagementField"], "8001");
+    }
+
+    // One new key: only where it can be protected like the other.
+    let new = "00112233445566778899aabbccddeeff";
+    doc["encOpcKey"] = json!(new);
+    for console in [&clear, &other] {
+        assert_eq!(put(console, &doc).await, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(put(&api, &doc).await, StatusCode::NO_CONTENT);
+    let now = stored().await;
+    opens(&now, "encPermanentKey", K);
+    opens(&now, "encOpcKey", new);
+
+    // Both: in the clear without a key, unless said to be protected.
+    doc["encPermanentKey"] = json!(K);
+    assert_eq!(put(&clear, &doc).await, StatusCode::BAD_REQUEST);
+    doc.as_object_mut().unwrap().remove("protectionParameterId");
+    assert_eq!(put(&clear, &doc).await, StatusCode::NO_CONTENT);
+    let now = stored().await;
+    assert_eq!((&now["encPermanentKey"], &now["encOpcKey"]), (&json!(K), &json!(new)));
+    assert!(now.get("protectionParameterId").is_none());
+
+    // Keys in the clear are protected with the next change.
+    let (_, doc) = api.get(&path).await;
+    assert_eq!(put(&api, &doc).await, StatusCode::NO_CONTENT);
+    let now = stored().await;
+    assert_eq!(now["protectionParameterId"], "k1");
+    opens(&now, "encOpcKey", new);
 }

@@ -337,6 +337,67 @@ async fn ecies_sucis() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Keys that a provisioning system protected in the store are decrypted
+/// with the key of the configuration, read from its file; only for the
+/// subscriber they are of. Those in the clear still work.
+#[tokio::test]
+async fn protected_keys() {
+    use corus_crypto::protection::ProtectionKey;
+    use corus_udm::config::KeyProtection;
+    use corus_udr::provision::{self, Credentials};
+
+    let mut core = Core::start().await;
+    let file = std::env::temp_dir().join(format!("corus-udm-protection-{}.key", std::process::id()));
+    std::fs::write(&file, format!("{}\n", "0b".repeat(32))).unwrap();
+    let ueau = core
+        .start_udm_with(Config {
+            key_protection: vec![KeyProtection {
+                id: "k1".into(),
+                key_file: file.clone(),
+            }],
+            ..Default::default()
+        })
+        .await;
+    core.provision(None).await;
+    core.generate_at(&ueau, SUPI, None).await.unwrap();
+
+    let mut credentials = Credentials {
+        supi: SUPI.into(),
+        k: K.into(),
+        opc: OPC.into(),
+        amf: "8000".into(),
+        sqn: "000000000000".into(),
+        eap_aka_prime: false,
+        akma: false,
+    };
+    let key = ProtectionKey::from_file("k1", &file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    provision::add_with(&core.store, &credentials, Some(&key))
+        .await
+        .unwrap();
+    let at = Key::new(SUPI, "authentication-subscription");
+    let stored = core.store.get(&at).await.unwrap().unwrap();
+    assert_eq!(stored["protectionParameterId"], "k1");
+    assert!(!stored.to_string().contains(K) && !stored.to_string().contains(OPC));
+    // Twice: claiming an SQN leaves the keys as they are.
+    for _ in 0..2 {
+        let result = core.generate_at(&ueau, SUPI, None).await.unwrap();
+        ue_side(&result["authenticationVector"]);
+    }
+
+    // A UDM without the key, and another subscriber's keys.
+    let e = problem(core.generate(SUPI, None).await.unwrap_err());
+    assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
+    credentials.supi = "imsi-001010000000002".into();
+    provision::add_with(&core.store, &credentials, Some(&key))
+        .await
+        .unwrap();
+    let other = Key::new("imsi-001010000000002", "authentication-subscription");
+    core.store.put(&other, stored).await.unwrap();
+    let e = problem(core.generate_at(&ueau, "imsi-001010000000002", None).await.unwrap_err());
+    assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
 /// A provisioned AMF without the separation bit still gives 5G vectors
 /// with it (TS 33.501 §6.1.3.2 step 1), and IMS vectors without it.
 #[tokio::test]

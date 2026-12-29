@@ -14,6 +14,9 @@ pub struct Config {
     pub bind: SocketAddr,
     /// The subscriber store: the same one the UDR serves.
     pub store: StoreConfig,
+    /// The key to protect subscribers' K and OPc with in the store. The
+    /// UDM needs it too. Without it they are stored in the clear.
+    pub key_protection: Option<KeyProtection>,
     /// A directory of 3GPP OpenAPI files to load the data models from,
     /// instead of the ones embedded in this build. Documents valid under a
     /// newer spec are still refused if this build's UDR could not read
@@ -32,6 +35,15 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct KeyProtection {
+    /// The `protectionParameterId` of the subscribers it protects.
+    pub id: String,
+    /// A file holding the key, 32 octets in hex.
+    pub key_file: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Operator {
     pub name: String,
     /// SHA-256 of the operator's bearer token, in hex (`corus-console
@@ -44,6 +56,7 @@ impl Default for Config {
         Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 7790)),
             store: StoreConfig::default(),
+            key_protection: None,
             spec_dir: None,
             resources: corus_subscriber_store::resource::SERVED
                 .iter()

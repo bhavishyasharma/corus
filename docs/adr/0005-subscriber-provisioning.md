@@ -40,6 +40,12 @@ specifications define, with no extra methods, paths or ports.
 - The long-term keys (`encPermanentKey`, `encOpcKey`, `encTopcKey`) are
   write-only: the console never returns them, and a write that leaves them
   out keeps the stored ones.
+- They are encrypted at rest: whoever provisions them encrypts them with
+  a protection key it shares with the UDM, which
+  `protectionParameterId` names (AES-256-GCM, bound to the SUPI and the
+  attribute). The store and the UDR never have that key. To change it:
+  give the UDMs the new key beside the old one, run `corus-udr subscriber
+  protect-keys` with both, then take the old one away.
 - Operators authenticate with bearer tokens; the configuration holds only
   their SHA-256. Without operators the console must bind a loopback
   address. TLS is terminated by a proxy in front of the console.

@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use corus_crypto::aka::{self, next_sqn, sqn_bytes, sqn_from_bytes};
 use corus_crypto::milenage::Milenage;
+use corus_crypto::protection::ProtectionKeys;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
     AuthEvent, AuthenticationInfoRequest, AuthenticationInfoResult, AuthenticationSubscription, AvImsGbaEapAka,
@@ -61,7 +62,7 @@ async fn generate_auth_data(
     Path(supi_or_suci): Path<String>,
     Json(request): Json<AuthenticationInfoRequest>,
 ) -> Result<Json<AuthenticationInfoResult>, SbiError> {
-    let supi = suci::resolve(&supi_or_suci, &udm.suci_keys)?;
+    let supi = suci::resolve(&supi_or_suci, &udm.keys.suci)?;
     let serving_network_name = request.serving_network_name.to_string();
 
     let resync = request
@@ -246,7 +247,7 @@ async fn claim_sqns(
             .authentication_subscription(supi)
             .await?
             .ok_or_else(|| user_not_found(supi))?;
-        let credentials = credentials(supi, &subscription, usage)?;
+        let credentials = credentials(supi, &subscription, usage, &udm.keys.protection)?;
         let stored = subscription
             .sequence_number
             .as_ref()
@@ -298,7 +299,34 @@ async fn claim_sqns(
     Err(SbiError::new(Cause::SystemFailure, "could not claim an SQN"))
 }
 
-fn credentials(supi: &str, subscription: &AuthenticationSubscription, usage: Use) -> Result<Credentials, SbiError> {
+/// A key of the subscription, decrypted if it is protected
+/// (`protectionParameterId`).
+fn long_term_key(
+    supi: &str,
+    subscription: &AuthenticationSubscription,
+    name: &str,
+    value: Option<&str>,
+    protection: &ProtectionKeys,
+) -> Result<[u8; 16], SbiError> {
+    let value = value.ok_or_else(|| bad_subscription(supi, &format!("no {name}")))?;
+    let Some(id) = &subscription.protection_parameter_id else {
+        return hex_array(value).ok_or_else(|| bad_subscription(supi, &format!("invalid {name}")));
+    };
+    let key = protection
+        .get(id)
+        .ok_or_else(|| bad_subscription(supi, &format!("protected with {id}, a key this UDM does not have")))?;
+    key.open(supi, name, value)
+        .map_err(|e| bad_subscription(supi, &format!("{name}: {e}")))?
+        .try_into()
+        .map_err(|_| bad_subscription(supi, &format!("{name} is not 128 bits")))
+}
+
+fn credentials(
+    supi: &str,
+    subscription: &AuthenticationSubscription,
+    usage: Use,
+    protection: &ProtectionKeys,
+) -> Result<Credentials, SbiError> {
     let method = subscription.authentication_method.to_string();
     let eap_aka_prime = method == "EAP_AKA_PRIME";
     if usage == Use::FiveG && method != "5G_AKA" && !eap_aka_prime {
@@ -313,12 +341,9 @@ fn credentials(supi: &str, subscription: &AuthenticationSubscription, usage: Use
             "algorithm {algorithm} is not supported; only MILENAGE is"
         )));
     }
-    // Keys are stored in the clear for now (no protectionParameterId).
-    let k = subscription.enc_permanent_key.as_deref().and_then(hex_array::<16>);
-    let opc = subscription.enc_opc_key.as_deref().and_then(hex_array::<16>);
-    let (Some(k), Some(opc)) = (k, opc) else {
-        return Err(bad_subscription(supi, "missing or invalid K or OPc"));
-    };
+    let key = |name, value: &Option<String>| long_term_key(supi, subscription, name, value.as_deref(), protection);
+    let k = key("encPermanentKey", &subscription.enc_permanent_key)?;
+    let opc = key("encOpcKey", &subscription.enc_opc_key)?;
     let amf = match &subscription.authentication_management_field {
         Some(amf) => hex_array(&amf.to_string()).ok_or_else(|| bad_subscription(supi, "invalid AMF"))?,
         None => [0x80, 0x00],

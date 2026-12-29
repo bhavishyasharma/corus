@@ -13,7 +13,8 @@
 //!   documents; remove the subscriber.
 //! - `GET`, `PUT`, `DELETE /api/v1/subscribers/{supi}/{resource}`: one
 //!   document. A `PUT` may leave out write-only fields (the keys) to keep
-//!   the stored ones.
+//!   the stored ones. Keys are given in the clear, and stored protected
+//!   if the console has a key for that (`[key-protection]`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,7 +23,9 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router, middleware};
+use corus_crypto::protection::ProtectionKey;
 use corus_sbi::SbiError;
+use corus_subscriber_store::protect::{KEYS, PARAMETER_ID, is_clear, protect};
 use corus_subscriber_store::provision::{self, Credentials, Profile};
 use corus_subscriber_store::{Key, resource};
 use http::{StatusCode, header};
@@ -233,7 +236,9 @@ async fn create(
     // Check everything before writing anything.
     let staging = corus_subscriber_store::SubscriberStore::memory();
     let bad = |e: anyhow::Error| problem(StatusCode::BAD_REQUEST, e.to_string());
-    provision::add(&staging, &credentials).await.map_err(bad)?;
+    provision::add_with(&staging, &credentials, console.key_protection.as_ref())
+        .await
+        .map_err(bad)?;
     provision::set_profile(&staging, &new.supi, &profile)
         .await
         .map_err(bad)?;
@@ -300,6 +305,77 @@ async fn get_document(
     }
 }
 
+/// Put the stored keys that `doc` leaves out in it, and protect those in
+/// the clear if the console has a key for that. All have to be protected
+/// the same way, as `protectionParameterId` is for all of them.
+fn keep_keys(doc: &mut Value, current: &Value, supi: &str, with: Option<&ProtectionKey>) -> Result<(), SbiError> {
+    let refused = |param: &str, reason: &str| {
+        problem(StatusCode::BAD_REQUEST, reason).with_invalid_param(format!("/{param}"), reason)
+    };
+    let given: Vec<&str> = KEYS.into_iter().filter(|k| !doc[k].is_null()).collect();
+    let kept: Vec<&str> = KEYS
+        .into_iter()
+        .filter(|k| doc[k].is_null() && !current[k].is_null())
+        .collect();
+    // The console protects the keys it is given itself. Otherwise they can
+    // be protected before.
+    let given_as = match with {
+        Some(_) => Value::Null,
+        None => doc[PARAMETER_ID].clone(),
+    };
+    for name in &given {
+        if with.is_some() && !is_clear(&doc[name]) {
+            return Err(refused(name, "not a key of 128 or 256 bits in hex"));
+        }
+        if !given_as.is_null() && is_clear(&doc[name]) {
+            return Err(refused(
+                name,
+                "in the clear, with a protectionParameterId; the console has no key to protect it with",
+            ));
+        }
+    }
+    let kept_as = &current[PARAMETER_ID];
+    let mut protected_as = if kept.is_empty() {
+        given_as.clone()
+    } else {
+        kept_as.clone()
+    };
+    if !given.is_empty() && !kept.is_empty() && *kept_as != given_as {
+        // Those kept are protected with the console's key: so are these.
+        match with {
+            Some(key) if *kept_as == key.id() => {
+                let mut new = json!({});
+                for name in &given {
+                    new[name] = doc[name].take();
+                }
+                protect(&mut new, supi, key).map_err(|e| problem(StatusCode::BAD_REQUEST, e.to_string()))?;
+                for name in &given {
+                    doc[name] = new[name].take();
+                }
+            }
+            _ => {
+                return Err(refused(
+                    PARAMETER_ID,
+                    "the stored keys that are left out are protected differently; give all of them",
+                ));
+            }
+        }
+    }
+    for name in kept {
+        doc[name] = current[name].clone();
+    }
+    if let Some(doc) = doc.as_object_mut() {
+        doc.remove(PARAMETER_ID);
+    }
+    if let (Some(key), true) = (with, protected_as.is_null()) {
+        return protect(doc, supi, key).map_err(|e| problem(StatusCode::BAD_REQUEST, e.to_string()));
+    }
+    if !protected_as.is_null() {
+        doc[PARAMETER_ID] = protected_as.take();
+    }
+    Ok(())
+}
+
 /// 400 if `doc` does not fit the resource's model, in the loaded spec or
 /// in this build.
 fn invalid(r: &Resource, doc: &Value) -> Result<(), SbiError> {
@@ -334,16 +410,11 @@ async fn put_document(
     let key = Key::new(&supi, name.clone());
     // Write-only fields left out keep their stored values.
     let fields = write_only(&name);
-    if !fields.is_empty()
-        && let (Some(current), Some(obj)) = (console.store.get(&key).await?, doc.as_object_mut())
-    {
-        for field in fields {
-            if !obj.contains_key(*field)
-                && let Some(v) = current.get(*field)
-            {
-                obj.insert(field.to_string(), v.clone());
-            }
-        }
+    if !fields.is_empty() && doc.is_object() {
+        let current = console.store.get(&key).await?.unwrap_or_default();
+        // As given, before the keys are protected.
+        invalid(r, &doc)?;
+        keep_keys(&mut doc, &current, &supi, console.key_protection.as_ref())?;
     }
     invalid(r, &doc)?;
     let mut docs = documents(&console, &supi).await?;

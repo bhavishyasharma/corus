@@ -65,7 +65,8 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   low-order points are refused), and `[[suci]]` in the configuration
   (`suci` in the vendor data): `id`, `scheme` and `private-key-file`
   (32 octets in hex), read at start. Not done: NAI-format SUPIs (D20).
-- [ ] **D2b** The UDM's chart mounts a Secret of SUCI private keys
+- [ ] **D2b** The UDM's chart mounts a Secret of SUCI private keys, and
+  of the keys that protect subscribers' keys (D19)
   (`cargo xtask package udm`), and the Kubernetes test conceals the
   UEs' SUPIs with Profile A (UERANSIM's `protectionScheme`).
 - [x] **D3** Authentication results per AUSF (TS 33.501 §6.1.4.1,
@@ -363,10 +364,21 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
 
 ## P5: Smaller gaps
 
-- [ ] **D19** Keys at rest (TS 33.501 §6.1.2, TS 29.505
-  `AuthenticationSubscription.protectionParameterId`): K and OPc stored
-  encrypted and decrypted by the UDM; today they are in the clear.
-  Needs the store and its provisioning (ADR 0005).
+- [x] **D19** Keys at rest (TS 33.501 §6.1.2, TS 29.505
+  `AuthenticationSubscription.protectionParameterId`): K and OPc are
+  stored encrypted, and only the UDM decrypts them (ADR 0005). 3GPP
+  leaves the algorithm open: here AES-256-GCM
+  (`corus_crypto::protection`), bound to the subscriber and the
+  attribute, with the key that `protectionParameterId` names. The UDM
+  has its keys from files (`[[key-protection]]` in the configuration,
+  `key-protection` in the vendor data: `id` and `key-file`, 32 octets in
+  hex), read at start; several, for a change of key. `corus-udr
+  subscriber add --protection-key ID=FILE` and the console
+  (`[key-protection]`) encrypt as they write; `subscriber protect-keys`
+  does so for the subscribers in the store, and moves them from an old
+  key to a new one. The UDR itself has no key. Keys in the clear still
+  work, and without a protection key provisioning warns and stores them
+  so. The chart does not mount the key yet (D2b).
 - [ ] **D20** SUCIs of NAI-format SUPIs (SUPI type 1) and
   `encTopcKey`; TUAK (TS 35.231) as an algorithm (501 today).
 

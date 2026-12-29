@@ -8,6 +8,7 @@
 //! through this crate, as a UDC provisioning system writes the UDR's data
 //! store (TS 23.335).
 
+pub mod protect;
 pub mod provision;
 pub mod resource;
 pub mod store;

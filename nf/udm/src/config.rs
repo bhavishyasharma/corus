@@ -21,6 +21,9 @@ pub struct Config {
     /// The home network private keys that de-conceal SUCIs (TS 33.501
     /// Annex C), one `[[suci]]` table each.
     pub suci: Vec<SuciKey>,
+    /// The keys that subscribers' K and OPc are protected with in the UDR,
+    /// one `[[key-protection]]` table each.
+    pub key_protection: Vec<KeyProtection>,
     pub uecm: UecmConfig,
     pub sdm: SdmConfig,
 }
@@ -77,6 +80,18 @@ pub struct SuciKey {
     /// A file holding the private key, 32 octets in hex (for Profile B, the
     /// scalar). Kept out of the configuration: mount it from a secret.
     pub private_key_file: PathBuf,
+}
+
+/// A key that decrypts subscribers' keys (`corus_crypto::protection`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct KeyProtection {
+    /// The `protectionParameterId` of the subscribers whose keys it
+    /// protects (TS 29.505 `AuthenticationSubscription`).
+    pub id: String,
+    /// A file holding the key, 32 octets in hex. Kept out of the
+    /// configuration: mount it from a secret.
+    pub key_file: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]

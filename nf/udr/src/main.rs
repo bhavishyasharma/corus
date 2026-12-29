@@ -11,9 +11,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
+use corus_crypto::protection::{ProtectionKey, ProtectionKeys};
 use corus_mns::host::Bootstrap;
 use corus_udr::config::StoreConfig;
 use corus_udr::managed::{Deployment, Udr};
+use corus_udr::protect;
 use corus_udr::provision::{self, Credentials, Profile};
 use tracing_subscriber::EnvFilter;
 
@@ -65,6 +67,33 @@ fn json_of(file: &std::path::Path) -> anyhow::Result<serde_json::Value> {
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
     };
     Ok(serde_json::from_str(&text)?)
+}
+
+/// `<ID>=<file>`: a key that protects subscribers' keys, 32 octets in hex.
+#[derive(Debug, Clone)]
+struct KeyArg {
+    id: String,
+    file: PathBuf,
+}
+
+impl std::str::FromStr for KeyArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.split_once('=') {
+            Some((id, file)) if !id.is_empty() && !file.is_empty() => Ok(KeyArg {
+                id: id.into(),
+                file: file.into(),
+            }),
+            _ => Err("not <ID>=<file>".into()),
+        }
+    }
+}
+
+impl KeyArg {
+    fn read(&self) -> anyhow::Result<ProtectionKey> {
+        ProtectionKey::from_file(&self.id, &self.file).with_context(|| format!("protection key {}", self.id))
+    }
 }
 
 /// The configured store, for provisioning.
@@ -133,6 +162,17 @@ enum SubscriberCommand {
         #[arg(long, conflicts_with_all = ["file", "shared"])]
         remove: bool,
     },
+    /// Protect the keys (K, OPc) of all subscribers in the store: those in
+    /// the clear, and those protected with an old key. Give the UDMs the
+    /// key first; they need the old ones until this is done.
+    ProtectKeys {
+        /// The key to protect them with, as for `add`.
+        #[arg(long, value_name = "ID=FILE")]
+        protection_key: KeyArg,
+        /// A key that some are protected with now (repeatable).
+        #[arg(long, value_name = "ID=FILE")]
+        old_protection_key: Vec<KeyArg>,
+    },
     /// Print a subscriber's data as JSON.
     Show {
         #[arg(long)]
@@ -156,6 +196,11 @@ struct AddArgs {
     /// OPc (32 hex digits).
     #[arg(long)]
     opc: String,
+    /// Protect K and OPc in the store with the key in a file, 32 octets in
+    /// hex. The UDM needs the key, under the same ID. Without it they are
+    /// stored in the clear.
+    #[arg(long, value_name = "ID=FILE")]
+    protection_key: Option<KeyArg>,
     /// Authentication management field (4 hex digits).
     #[arg(long, default_value = "8000")]
     amf: String,
@@ -257,6 +302,7 @@ async fn main() -> anyhow::Result<()> {
                         supi,
                         k,
                         opc,
+                        protection_key,
                         amf,
                         sqn,
                         eap_aka_prime,
@@ -273,7 +319,11 @@ async fn main() -> anyhow::Result<()> {
                         restricted_rats,
                         nssaa_slices,
                     } = *args;
-                    let created = provision::add(
+                    let protection = protection_key.map(|k| k.read()).transpose()?;
+                    if protection.is_none() {
+                        tracing::warn!(%supi, "no --protection-key: K and OPc are stored in the clear");
+                    }
+                    let created = provision::add_with(
                         &store,
                         &Credentials {
                             supi: supi.clone(),
@@ -284,6 +334,7 @@ async fn main() -> anyhow::Result<()> {
                             eap_aka_prime,
                             akma,
                         },
+                        protection.as_ref(),
                     )
                     .await?;
                     if !categories.is_empty() {
@@ -355,6 +406,29 @@ async fn main() -> anyhow::Result<()> {
                     let done = if trace.is_some() { "set" } else { "removed" };
                     provision::set_trace(&store, &supi, trace).await?;
                     println!("trace data {done} for {supi}");
+                }
+                SubscriberCommand::ProtectKeys {
+                    protection_key,
+                    old_protection_key,
+                } => {
+                    let old = old_protection_key
+                        .iter()
+                        .map(KeyArg::read)
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    let result =
+                        protect::protect_all(&store, &protection_key.read()?, &ProtectionKeys::new(old)?).await?;
+                    println!(
+                        "protected {}, {} already were, {} failed",
+                        result.done,
+                        result.already,
+                        result.failed.len()
+                    );
+                    for (supi, reason) in &result.failed {
+                        eprintln!("{supi}: {reason}");
+                    }
+                    if !result.failed.is_empty() {
+                        bail!("some subscribers' keys are as they were");
+                    }
                 }
                 SubscriberCommand::Show { supi } => {
                     let all = provision::show_all(&store, &supi).await?;

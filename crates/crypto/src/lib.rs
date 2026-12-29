@@ -15,6 +15,7 @@
 //! - [`nas`]: NAS ciphering and integrity (NEA0/NIA0, 128-NEA2/128-NIA2).
 //! - [`suci`]: SUCI concealment and de-concealment with the ECIES profiles
 //!   (TS 33.501 Annex C).
+//! - [`protection`]: subscribers' long-term keys at rest.
 //!
 //! SNOW 3G and ZUC based algorithms are still to come.
 
@@ -24,4 +25,5 @@ pub mod eap_aka_prime;
 pub mod kdf;
 pub mod milenage;
 pub mod nas;
+pub mod protection;
 pub mod suci;

@@ -4,6 +4,7 @@
 //! operator's provisioning system writes the UDR's store), so this writes the
 //! store, checking each resource against its TS 29.505 model.
 
+use corus_crypto::protection::ProtectionKey;
 use corus_sbi_models::{
     AmPolicyData, AuthenticationSubscription, ImsProfileData, PrivateIdentities, SessionManagementSubscriptionData,
     SmPolicyData, SubscriptionDataAccessAndMobilitySubscriptionData, SubscriptionDataSmfSelectionSubscriptionData,
@@ -33,9 +34,18 @@ pub struct Credentials {
     pub akma: bool,
 }
 
-/// Create or replace a subscriber's authentication subscription. Returns
-/// whether it was created.
+/// Create or replace a subscriber's authentication subscription, with its
+/// keys in the clear. Returns whether it was created.
 pub async fn add(store: &SubscriberStore, c: &Credentials) -> anyhow::Result<bool> {
+    add_with(store, c, None).await
+}
+
+/// Like [`add`], with the keys protected, given a key for that.
+pub async fn add_with(
+    store: &SubscriberStore,
+    c: &Credentials,
+    protection: Option<&ProtectionKey>,
+) -> anyhow::Result<bool> {
     anyhow::ensure!(
         c.supi.starts_with("imsi-") && c.supi.len() > 5 && c.supi[5..].bytes().all(|b| b.is_ascii_digit()),
         "SUPI must be imsi-<digits>"
@@ -61,6 +71,9 @@ pub async fn add(store: &SubscriberStore, c: &Credentials) -> anyhow::Result<boo
     });
     if c.akma {
         doc["akmaAllowed"] = json!(true);
+    }
+    if let Some(key) = protection {
+        crate::protect::protect(&mut doc, &c.supi, key)?;
     }
     // Check against the model before storing.
     serde_json::from_value::<AuthenticationSubscription>(doc.clone())?;

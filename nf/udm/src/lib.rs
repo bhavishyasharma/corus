@@ -38,6 +38,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Context;
+use corus_crypto::protection::{ProtectionKey, ProtectionKeys};
 use corus_sbi::client::SbiClient;
 use corus_sbi::nrf::{NrfClient, Registration, Service, advertised, nf_profile};
 use tokio::net::TcpListener;
@@ -96,9 +97,31 @@ pub struct Udm {
     pub nrf: Option<NrfClient>,
     /// This UDM's NF instance ID.
     pub nf_instance_id: Uuid,
-    /// The home network private keys for SUCIs.
-    pub suci_keys: suci::HomeNetworkKeys,
+    pub keys: Keys,
     ue_locks: Vec<tokio::sync::Mutex<()>>,
+}
+
+/// The secret keys the UDM works with, from the files of its configuration.
+#[derive(Debug, Default)]
+pub struct Keys {
+    /// The home network private keys for SUCIs.
+    pub suci: suci::HomeNetworkKeys,
+    /// The keys that subscribers' K and OPc are protected with.
+    pub protection: ProtectionKeys,
+}
+
+impl Keys {
+    pub fn load(config: &Config) -> anyhow::Result<Self> {
+        let protection = config
+            .key_protection
+            .iter()
+            .map(|k| ProtectionKey::from_file(&k.id, &k.key_file).with_context(|| format!("key protection {}", k.id)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Keys {
+            suci: suci::HomeNetworkKeys::load(&config.suci)?,
+            protection: ProtectionKeys::new(protection)?,
+        })
+    }
 }
 
 impl Udm {
@@ -109,7 +132,7 @@ impl Udm {
         paging_client: SbiClient,
         nrf: Option<NrfClient>,
         nf_instance_id: Uuid,
-        suci_keys: suci::HomeNetworkKeys,
+        keys: Keys,
     ) -> Self {
         Udm {
             config,
@@ -118,7 +141,7 @@ impl Udm {
             paging_client,
             nrf,
             nf_instance_id,
-            suci_keys,
+            keys,
             ue_locks: (0..UE_LOCKS).map(|_| tokio::sync::Mutex::new(())).collect(),
         }
     }
@@ -183,7 +206,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let local = listener.local_addr()?;
-    let suci_keys = suci::HomeNetworkKeys::load(&config.suci)?;
+    let keys = Keys::load(&config)?;
     let client = SbiClient::for_nf(config.nrf.as_ref())?;
     let scp = config.nrf.as_ref().and_then(|n| n.scp.as_deref());
     let paging_client = SbiClient::with_timeout(mt::PAGING_TIMEOUT)?.with_scp(scp);
@@ -205,7 +228,7 @@ where
         Registration::start(nrf, profile)
     });
 
-    let udm = Arc::new(Udm::new(config, udr, client, paging_client, nrf, id, suci_keys));
+    let udm = Arc::new(Udm::new(config, udr, client, paging_client, nrf, id, keys));
     tracing::info!(addr = %local, "UDM serving SBI");
     let result = corus_sbi::server::serve(
         listener,

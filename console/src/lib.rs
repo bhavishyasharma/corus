@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use axum::Router;
+use corus_crypto::protection::ProtectionKey;
 use corus_subscriber_store::SubscriberStore;
 use tokio::net::TcpListener;
 
@@ -34,6 +35,8 @@ pub struct Console {
     pub catalogue: Catalogue,
     pub operators: Vec<Operator>,
     pub gui_dir: Option<PathBuf>,
+    /// What subscribers' keys are protected with.
+    pub key_protection: Option<ProtectionKey>,
 }
 
 impl Console {
@@ -57,11 +60,20 @@ impl Console {
             resources = ?catalogue.resources.keys().collect::<Vec<_>>(),
             "data models loaded"
         );
+        let key_protection = config
+            .key_protection
+            .as_ref()
+            .map(|k| ProtectionKey::from_file(&k.id, &k.key_file).with_context(|| format!("key protection {}", k.id)))
+            .transpose()?;
+        if key_protection.is_none() {
+            tracing::warn!("no [key-protection]: subscribers' keys are stored in the clear");
+        }
         Ok(Arc::new(Console {
             store,
             catalogue,
             operators: config.operators.clone(),
             gui_dir: config.gui_dir.clone(),
+            key_protection,
         }))
     }
 }

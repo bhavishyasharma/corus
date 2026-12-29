@@ -20,6 +20,7 @@ corus-mns.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 axum.workspace = true
+corus-crypto.workspace = true
 corus-sbi.workspace = true
 corus-sbi-models.workspace = true
 corus-subscriber-store.workspace = true

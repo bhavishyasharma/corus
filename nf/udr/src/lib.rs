@@ -34,7 +34,7 @@ use tokio::net::TcpListener;
 
 pub use config::Config;
 use config::StoreConfig;
-pub use corus_subscriber_store::{SubscriberStore, provision, store};
+pub use corus_subscriber_store::{SubscriberStore, protect, provision, store};
 
 /// The services this UDR offers.
 pub const SERVICES: &[Service] = &[
