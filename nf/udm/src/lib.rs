@@ -21,6 +21,7 @@ pub mod ee_events;
 pub mod features;
 pub mod identifiers;
 pub mod managed;
+pub mod mt;
 pub mod pp;
 pub mod sdm;
 pub mod sdm_subscriptions;
@@ -72,6 +73,11 @@ pub const SERVICES: &[Service] = &[
         api_version_in_uri: "v1",
         api_full_version: "1.4.1",
     },
+    Service {
+        name: "nudm-mt",
+        api_version_in_uri: "v1",
+        api_full_version: "1.3.1",
+    },
 ];
 
 /// Number of locks that serialise SQN claims per UE (see [`Udm::ue_lock`]).
@@ -84,6 +90,8 @@ pub struct Udm {
     pub udr: UdrClient,
     /// For the AMFs (event exposure) and the subscribers' callbacks.
     pub client: SbiClient,
+    /// For requests that an AMF answers once it has paged the UE.
+    pub paging_client: SbiClient,
     /// To find AMFs by NF instance ID.
     pub nrf: Option<NrfClient>,
     /// This UDM's NF instance ID.
@@ -98,6 +106,7 @@ impl Udm {
         config: Config,
         udr: UdrClient,
         client: SbiClient,
+        paging_client: SbiClient,
         nrf: Option<NrfClient>,
         nf_instance_id: Uuid,
         suci_keys: suci::HomeNetworkKeys,
@@ -106,6 +115,7 @@ impl Udm {
             config,
             udr,
             client,
+            paging_client,
             nrf,
             nf_instance_id,
             suci_keys,
@@ -175,6 +185,8 @@ where
     let local = listener.local_addr()?;
     let suci_keys = suci::HomeNetworkKeys::load(&config.suci)?;
     let client = SbiClient::for_nf(config.nrf.as_ref())?;
+    let scp = config.nrf.as_ref().and_then(|n| n.scp.as_deref());
+    let paging_client = SbiClient::with_timeout(mt::PAGING_TIMEOUT)?.with_scp(scp);
     let nrf = config.nrf.as_ref().map(|n| NrfClient::new(client.clone(), &n.api_root));
     let udr = match (&config.udr.api_root, &nrf) {
         (Some(root), _) => UdrClient::fixed(client.clone(), root),
@@ -193,7 +205,7 @@ where
         Registration::start(nrf, profile)
     });
 
-    let udm = Arc::new(Udm::new(config, udr, client, nrf, id, suci_keys));
+    let udm = Arc::new(Udm::new(config, udr, client, paging_client, nrf, id, suci_keys));
     tracing::info!(addr = %local, "UDM serving SBI");
     let result = corus_sbi::server::serve(
         listener,
@@ -207,7 +219,8 @@ where
             .merge(withdrawal::router(udm.clone()))
             .merge(smsf_registration::router(udm.clone()))
             .merge(ee::router(udm.clone()))
-            .merge(pp::router(udm)),
+            .merge(pp::router(udm.clone()))
+            .merge(mt::router(udm)),
         shutdown,
     )
     .await;

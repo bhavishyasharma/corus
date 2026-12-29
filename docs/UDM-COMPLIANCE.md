@@ -343,9 +343,23 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   confidence and accuracy, `Nhss_PP`.
   **The AMF and SMF do not act on the parameters yet** (the AMF's T3512 is
   configured), and the NEF has no `CpProvisioning` API (TS 29.122) for AFs.
-- [ ] **D18** Nudm_MT (§5.7): ProvideUeInfo (T-ADS and the like, from the
-  AMF's Namf_MT, AMF F7a) and ProvideLocationInfo (AMF F7b), for the HSS
-  and IMS terminating domain selection (ADR 0020, ADR 0021).
+- [x] **D18** Nudm_MT (§5.8, §6.7), for the HSS (TS 23.632 §5.4), and IMS
+  terminating domain selection through it (ADR 0020, ADR 0021).
+  ProvideUeInfo, by `fields`: `tadsInfo` from the serving AMF's Namf_MT
+  (AMF F7a); `userState` from a one-time subscription to the AMF's
+  `5GS_USER_STATE_REPORT`, which the AMF now has (`DEREGISTERED` without
+  an AMF registration, `NOT_PROVIDED_FROM_AMF` if the AMF does not tell);
+  `5gSrvccInfo` from the AMF's registration and the subscription's
+  `stnSr` and `cMsisdn`. What is not available is left out, 404
+  `DATA_NOT_FOUND` if that is all. ProvideLocationInfo: the serving PLMN,
+  AMF and SMSF, and from the AMF's Namf_Location (AMF F7b) the location,
+  RAT type and time zone; for the current location the UDM waits up to
+  30 s for the AMF to page the UE, and takes the last known one if there
+  is no answer. Should the AMF be gone, another of its set is asked.
+  Limits: 3GPP access only; an SCP does not wait as long as paging can
+  take, so through one the last known location may be given; the AMF does
+  not report the UE's 5G SRVCC capability, so it is false.
+  **The HSS does not call it yet.**
 
 ## P5: Smaller gaps
 

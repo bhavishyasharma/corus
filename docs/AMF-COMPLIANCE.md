@@ -505,6 +505,9 @@ log, so the gNB waits for an answer that never comes.
     allowed area; 409 for a higher priority request under way;
     EnableGroupReachability (MBS); VoPS per tracking area or for
     non-3GPP access.
+    The user state for the UDM's Nudm_MT is an event of
+    Namf_EventExposure, `5GS_USER_STATE_REPORT` (UDM D18): a registered UE
+    is `CONNECTED_REACHABLE_FOR_PAGING`, as the AMF has no MICO mode.
   - [x] **F7b** Namf_Location. ProvideLocationInfo gives the last known
     location (with its age and timestamp), the RAT type and the
     configured time zone. With `reqCurrentLoc`, a UE in CM-IDLE is paged

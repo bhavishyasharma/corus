@@ -10,6 +10,8 @@
 //!   `UNREACHABLE` when it leaves it or deregisters.
 //! - `CONNECTIVITY_STATE_REPORT`: CM-IDLE or CM-CONNECTED, when it changes.
 //! - `REGISTRATION_STATE_REPORT`: registered or deregistered.
+//! - `5GS_USER_STATE_REPORT`: whether the UE is registered; one that is can
+//!   be paged (there is no MICO mode here).
 //! - `LOSS_OF_CONNECTIVITY`: the UE is deregistered: `DEREGISTERED`, or
 //!   `MAX_DETECTION_TIME_EXPIRED` when its mobile reachable timer expired.
 //! - `PRESENCE_IN_AOI_REPORT`: the UE enters or leaves an area of interest:
@@ -55,12 +57,20 @@ const LOCATION: &str = "LOCATION_REPORT";
 const REACHABILITY: &str = "REACHABILITY_REPORT";
 const CONNECTIVITY: &str = "CONNECTIVITY_STATE_REPORT";
 const REGISTRATION: &str = "REGISTRATION_STATE_REPORT";
+const USER_STATE: &str = "5GS_USER_STATE_REPORT";
 const LOSS: &str = "LOSS_OF_CONNECTIVITY";
 const AOI: &str = "PRESENCE_IN_AOI_REPORT";
 
 /// The event types this AMF reports (`amfEvents` in its NF profile).
-pub(crate) const EVENTS: &[&str] = &[LOCATION, REACHABILITY, CONNECTIVITY, REGISTRATION, LOSS, AOI];
-const SUPPORTED: &[&str] = &[LOCATION, REACHABILITY, CONNECTIVITY, REGISTRATION, LOSS, AOI];
+pub(crate) const EVENTS: &[&str] = &[
+    LOCATION,
+    REACHABILITY,
+    CONNECTIVITY,
+    REGISTRATION,
+    USER_STATE,
+    LOSS,
+    AOI,
+];
 
 /// What the AMF reports of a registered UE.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -307,7 +317,7 @@ impl Events {
         }
         let mut changed = Vec::new();
         if old.is_some() != new.is_some() {
-            changed.push(REGISTRATION);
+            changed.extend([REGISTRATION, USER_STATE]);
             if new.is_none() {
                 changed.push(LOSS);
             }
@@ -435,6 +445,14 @@ fn report(
             let rm = if registered { "REGISTERED" } else { "DEREGISTERED" };
             report["rmInfoList"] = json!([{ "rmState": rm, "accessType": access }]);
         }
+        USER_STATE => {
+            let state = if registered {
+                "CONNECTED_REACHABLE_FOR_PAGING"
+            } else {
+                "DEREGISTERED"
+            };
+            report["5gsUserStateList"] = json!([{ "5gsUserState": state, "accessType": access }]);
+        }
         _ => return None,
     }
     Some(report)
@@ -487,7 +505,7 @@ async fn subscribe(
     let mut areas = Vec::new();
     for (i, event) in events.iter().enumerate() {
         let kind = event["type"].as_str().unwrap_or_default();
-        if !SUPPORTED.contains(&kind) {
+        if !EVENTS.contains(&kind) {
             return Err(SbiError::new(
                 Cause::MandatoryIeIncorrect,
                 format!("event type {kind} is not supported"),
