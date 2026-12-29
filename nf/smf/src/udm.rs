@@ -8,6 +8,10 @@
 //! SE_AMBR_CH or DEF_QOS_CH (TS 29.512). Without a PCF the subscription is
 //! the policy, and the SMF applies it as it would a PCF's decision. A
 //! session whose DNN is no longer subscribed is released.
+//!
+//! The UDM may end a registration itself (DeregistrationNotification, TS
+//! 29.503 §5.3.2.3.2), as when another SMF registers for the same PDU
+//! session: the SMF releases the session.
 
 use std::sync::Arc;
 
@@ -57,6 +61,7 @@ impl Smf {
                     "dnn": c.dnn,
                     "plmnId": plmn,
                     "registrationTime": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "deregCallbackUri": format!("{callback_root}/nsmf-callback/v1/udm-dereg-notify/{reference}"),
                 });
                 let mut body = body;
                 if c.emergency {
@@ -137,6 +142,37 @@ impl Smf {
             Ok(_) => tracing::info!(%supi, psi, "deregistered at the UDM"),
             Err(e) => tracing::warn!(%supi, psi, error = %e, "deregistration at the UDM failed"),
         }
+    }
+
+    /// The UDM ended the session's registration, for `data`'s reason: the
+    /// session is released (TS 29.503 §5.3.2.3.2).
+    ///
+    /// Another SMF has the PDU session now (its context transferred, or a
+    /// duplicate): released here alone. The AMF is not notified, as its
+    /// context for the PDU session is the other SMF's, and the registration
+    /// at the UDM is the other SMF's too, so it is not deleted. Otherwise
+    /// the network releases it at the UE, which is asked to establish it
+    /// again if the UDM wants it reactivated (#39).
+    pub(crate) async fn deregistered_by_udm(
+        self: &Arc<Self>,
+        reference: &str,
+        data: corus_sbi_models::NudmUecmDeregistrationData,
+    ) {
+        use corus_sbi_models::NudmUecmDeregistrationReason as Reason;
+        use corus_sbi_models::NudmUecmDeregistrationReasonKnown as Known;
+        let Ok(c) = self.context(reference) else { return };
+        let (supi, psi, reason) = (&c.supi, c.pdu_session_id, &data.dereg_reason);
+        tracing::info!(%supi, psi, %reason, new_smf = ?data.new_smf_instance_id, "deregistered by the UDM; PDU session released");
+        let gsm_cause = match reason {
+            Reason::Known(Known::SmfContextTransferred | Known::DuplicatePduSession) => {
+                self.with_context(reference, |c| c.udm_registered = false);
+                self.remove(reference, false).await;
+                return;
+            }
+            Reason::Known(Known::PduSessionReactivationRequired) => cause::REACTIVATION_REQUESTED,
+            _ => cause::REGULAR_DEACTIVATION,
+        };
+        self.release_by_network(reference, gsm_cause).await;
     }
 
     /// A change of the session's subscription data (a Nudm_SDM

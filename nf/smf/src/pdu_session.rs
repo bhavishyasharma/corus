@@ -48,6 +48,10 @@ pub fn router(smf: Arc<Smf>) -> Router {
         )
         .route("/nsmf-callback/v1/sdm-notify/{smContextRef}", post(sdm_notify))
         .route(
+            "/nsmf-callback/v1/udm-dereg-notify/{smContextRef}",
+            post(udm_dereg_notify),
+        )
+        .route(
             "/nsmf-callback/v1/pcscf-restoration/{smContextRef}",
             post(pcscf_restoration),
         )
@@ -990,6 +994,37 @@ async fn sdm_notify(
 ) -> Result<StatusCode, SbiError> {
     smf.context(&reference)?;
     tokio::spawn(async move { smf.subscription_changed(&reference, notification).await });
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The UDM's `DeregistrationData` (Nudm_UECM DeregistrationNotification,
+/// TS 29.503 §5.3.2.3.2), at the `deregCallbackUri` the SMF registered for
+/// the session. Answered at once; the session is released after.
+async fn udm_dereg_notify(
+    State(smf): State<Arc<Smf>>,
+    Path(reference): Path<String>,
+    corus_sbi::Json(notification): corus_sbi::Json<Value>,
+) -> Result<StatusCode, SbiError> {
+    let c = smf.context(&reference)?;
+    if notification["deregReason"].is_null() {
+        return Err(
+            SbiError::new(Cause::MandatoryIeMissing, "DeregistrationData: no deregReason")
+                .with_invalid_param("/deregReason", "missing"),
+        );
+    }
+    let data = serde_json::from_value::<corus_sbi_models::NudmUecmDeregistrationData>(notification)
+        .map_err(|e| SbiError::new(Cause::MandatoryIeIncorrect, format!("DeregistrationData: {e}")))?;
+    if data
+        .pdu_session_id
+        .as_ref()
+        .is_some_and(|p| p.to_string() != c.pdu_session_id.to_string())
+    {
+        return Err(
+            SbiError::new(Cause::MandatoryIeIncorrect, "not the session's PDU session ID")
+                .with_invalid_param("/pduSessionId", "another session's"),
+        );
+    }
+    tokio::spawn(async move { smf.deregistered_by_udm(&reference, data).await });
     Ok(StatusCode::NO_CONTENT)
 }
 

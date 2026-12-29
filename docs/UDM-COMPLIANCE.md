@@ -152,7 +152,7 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   with that `registrationReason`, `DUPLICATE_PDU_SESSION` otherwise);
   `Update` (PATCH) of an SMF registration. Needs **SMF U5** (the SMF
   gives a `deregCallbackUri` and releases the session on it, without an
-  SM context status notification).
+  SM context status notification; done).
 - [x] **D8** UE context in SMF data (TS 29.503 §5.2.2.2.7, `GET
   /{supi}/ue-context-in-smf-data`, `UeContextInSmfData`): the PDU
   sessions from the SMF registrations, and monitorable through

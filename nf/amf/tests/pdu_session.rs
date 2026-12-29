@@ -3669,6 +3669,106 @@ async fn subscription_withdrawn_releases_the_session() {
     until_registered(&core, 1, false).await;
 }
 
+/// Posts a `DeregistrationData` to the `deregCallbackUri` the SMF
+/// registered for PDU session 1, as the UDM would.
+async fn deregister_session_1(
+    core: &Core,
+    data: serde_json::Value,
+) -> Result<http::StatusCode, corus_sbi::client::ClientError> {
+    let registration = registered_at_udm(core, 1).await;
+    let callback = registration["deregCallbackUri"].as_str().expect("a deregCallbackUri");
+    corus_sbi::client::SbiClient::new()
+        .unwrap()
+        .post::<_, serde_json::Value>(callback, &data)
+        .await
+        .map(|r| r.status)
+}
+
+/// Another SMF has the PDU session now (TS 29.503 §5.3.2.3.2): this one
+/// releases it alone. The AMF is not told, so it keeps its context for the
+/// PDU session, and the other SMF's registration at the UDM stays.
+#[tokio::test]
+async fn session_taken_by_another_smf_released_silently() {
+    use corus_subscriber_store::{Key, resource::CONTEXT_SMF_REGISTRATION};
+    for reason in ["DUPLICATE_PDU_SESSION", "SMF_CONTEXT_TRANSFERRED"] {
+        let core = Core::start_with_smf().await;
+        let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+        let mut gnb = core.connect().await;
+        assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+        let mut ue = Ue::new(0);
+        let guti = idle_with_session(&mut gnb, &mut ue, upf).await;
+        let mut registration = registered_at_udm(&core, 1).await;
+        until("the SDM subscription", || smf.sdm_subscription_count() == 1).await;
+
+        // Refused: no reason, or another PDU session's.
+        for wrong in [
+            serde_json::json!({ "pduSessionId": 1 }),
+            serde_json::json!({ "deregReason": reason, "pduSessionId": 2 }),
+        ] {
+            assert!(deregister_session_1(&core, wrong).await.is_err());
+        }
+        assert_eq!(smf.session_count(), 1);
+
+        // The other SMF's registration, with this one's callback left in it
+        // for the helper.
+        let other = "11111111-2222-4333-8444-555555555555";
+        registration["smfInstanceId"] = serde_json::json!(other);
+        let key = Key::new(SUPI, CONTEXT_SMF_REGISTRATION).with_key("1");
+        core.store.put(&key, registration).await.unwrap();
+        let told = serde_json::json!({ "deregReason": reason, "pduSessionId": 1, "newSmfInstanceId": other });
+        assert_eq!(
+            deregister_session_1(&core, told).await.unwrap(),
+            http::StatusCode::NO_CONTENT
+        );
+        until("the PFCP session deleted", || {
+            !upf.received(m::SESSION_DELETION_REQUEST).is_empty()
+        })
+        .await;
+        until("the SDM subscription ended", || smf.sdm_subscription_count() == 0).await;
+        assert_eq!(smf.session_count(), 0);
+        // Long enough for a wrong notification or deregistration to land.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(smf_registration(&core, 1).await.unwrap()["smfInstanceId"], other);
+
+        // The AMF still has the PDU session, and the UE was sent nothing.
+        let nas = registration_update(&mut ue, &guti, PERIODIC, false, &SESSION_1, None);
+        gnb.initial_ue_message(RAN_ID + 1, nas).await;
+        let accept = ue.read(&gnb.downlink().await.nas);
+        assert_eq!(
+            accept.ies.get(iei::PDU_SESSION_STATUS),
+            Some(&SESSION_1[..]),
+            "{reason}"
+        );
+    }
+}
+
+/// The UDM wants the PDU session reactivated: the network releases it with
+/// #39, and the SMF deregisters. For another reason, with #36.
+#[tokio::test]
+async fn deregistration_by_the_udm_releases_the_session() {
+    for (reason, cause) in [
+        ("PDU_SESSION_REACTIVATION_REQUIRED", 39),
+        ("SUBSCRIPTION_WITHDRAWN", 36),
+    ] {
+        let core = Core::start_with_smf().await;
+        let (upf, smf) = (core.upf.as_ref().unwrap(), core.smf.as_ref().unwrap());
+        let mut gnb = core.connect().await;
+        assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+        let mut ue = Ue::new(0);
+        let (amf_id, _) = register(&mut gnb, &mut ue).await;
+        active_session(&mut gnb, &mut ue, amf_id, upf, 1).await;
+        let told = serde_json::json!({ "deregReason": reason });
+        assert_eq!(
+            deregister_session_1(&core, told).await.unwrap(),
+            http::StatusCode::NO_CONTENT
+        );
+        assert_eq!(expect_session_release(&mut gnb, &mut ue).await, cause, "{reason}");
+        release_complete(&gnb, &mut ue, amf_id, 1).await;
+        until("the session released", || smf.session_count() == 0).await;
+        until_registered(&core, 1, false).await;
+    }
+}
+
 /// With a PCF, a change of the subscription is the PCF's to act on: it is
 /// reported with the triggers the PCF armed (SE_AMBR_CH, DEF_QOS_CH).
 #[tokio::test]
