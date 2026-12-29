@@ -76,8 +76,8 @@ the items for what changed.)
   `UdmFunction.udmInfo` (TS 28.541). The AUSF asks by the routing
   indicator the AMF gave or the SUCI's, or the SUPI, and the AMF's
   `udmGroupId`; the UDM it got the vector from gets the result and any
-  resynchronisation. Not done: SUCIs of type NAI (no routing indicator
-  is read from them); `target-plmn-list` for the home PLMN (A13).
+  resynchronisation. SUCIs of type NAI too (UDM D20). Not done:
+  `target-plmn-list` for the home PLMN (A13).
 - [x] **A6** AUSF selection (TS 23.501 §6.3.4, TS 29.510 `AusfInfo`): the
   AUSF advertises `ausfInfo` (`groupId`, `supiRanges`, `routingIndicators`)
   and the NRF matches `routing-indicator`, `group-id-list` and `supi`

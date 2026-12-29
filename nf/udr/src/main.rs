@@ -18,7 +18,7 @@ use corus_udr::config::StoreConfig;
 use corus_udr::groups;
 use corus_udr::managed::{Deployment, Udr};
 use corus_udr::protect;
-use corus_udr::provision::{self, Credentials, Profile};
+use corus_udr::provision::{self, Credentials, OperatorCode, Profile};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -156,7 +156,8 @@ async fn store(deployment: &Deployment) -> anyhow::Result<corus_udr::SubscriberS
 
 #[derive(Debug, Subcommand)]
 enum SubscriberCommand {
-    /// Add or replace a subscriber's 5G-AKA (MILENAGE) credentials.
+    /// Add or replace a subscriber's credentials for 5G-AKA or EAP-AKA',
+    /// with MILENAGE (`--opc`) or TUAK (`--topc`).
     Add(Box<AddArgs>),
     /// Set a subscriber's policy data (TS 29.519): its subscriber
     /// categories, for each slice and DNN. The PCF is notified of the
@@ -212,7 +213,7 @@ enum SubscriberCommand {
         #[arg(long, conflicts_with_all = ["file", "shared"])]
         remove: bool,
     },
-    /// Protect the keys (K, OPc) of all subscribers in the store: those in
+    /// Protect the keys (K, OPc, TOPc) of all subscribers in the store: those in
     /// the clear, and those protected with an old key. Give the UDMs the
     /// key first; they need the old ones until this is done.
     ProtectKeys {
@@ -237,16 +238,23 @@ enum SubscriberCommand {
 
 #[derive(Debug, clap::Args)]
 struct AddArgs {
-    /// SUPI, such as imsi-001010000000001.
+    /// SUPI, such as imsi-001010000000001 or nai-alice@example.com.
     #[arg(long)]
     supi: String,
-    /// Long-term key K (32 hex digits).
+    /// Long-term key K (32 hex digits; or 64, with TUAK).
     #[arg(long)]
     k: String,
-    /// OPc (32 hex digits).
-    #[arg(long)]
-    opc: String,
-    /// Protect K and OPc in the store with the key in a file, 32 octets in
+    /// OPc (32 hex digits), for MILENAGE.
+    #[arg(long, required_unless_present = "topc")]
+    opc: Option<String>,
+    /// TOPc (64 hex digits), for TUAK.
+    #[arg(long, conflicts_with = "opc")]
+    topc: Option<String>,
+    /// The UDM's name for the parameters of the subscriber's TUAK
+    /// (`algorithmId`): `tuak`, or one of its configuration.
+    #[arg(long, requires = "topc", default_value = provision::TUAK)]
+    tuak_parameters: String,
+    /// Protect K and OPc or TOPc in the store with the key in a file, 32 octets in
     /// hex; standard input if `-`. The UDM needs the key, under the same ID. Without it they are
     /// stored in the clear.
     #[arg(long, value_name = "ID=FILE")]
@@ -394,6 +402,8 @@ async fn main() -> anyhow::Result<()> {
                         supi,
                         k,
                         opc,
+                        topc,
+                        tuak_parameters,
                         protection_key,
                         amf,
                         sqn,
@@ -413,14 +423,14 @@ async fn main() -> anyhow::Result<()> {
                     } = *args;
                     let protection = protection_key.map(|k| k.read()).transpose()?;
                     if protection.is_none() {
-                        tracing::warn!(%supi, "no --protection-key: K and OPc are stored in the clear");
+                        tracing::warn!(%supi, "no --protection-key: K and OPc or TOPc are stored in the clear");
                     }
                     let created = provision::add_with(
                         &store,
                         &Credentials {
                             supi: supi.clone(),
                             k,
-                            opc,
+                            opc: OperatorCode::new(opc, topc.clone(), topc.map(|_| tuak_parameters))?,
                             amf,
                             sqn,
                             eap_aka_prime,

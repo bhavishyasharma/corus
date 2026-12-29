@@ -185,6 +185,8 @@ mod tests {
         let suci = "suci-0-001-01-0012-0-0-0000000001";
         assert_eq!(by(suci, None, None), [("routing-indicator", "0012".to_string())]);
         assert_eq!(by(suci, Some("7"), None), [("routing-indicator", "7".to_string())]);
+        let nai = "suci-1-my-plant.example-84-0-0-robot-7";
+        assert_eq!(by(nai, None, None), [("routing-indicator", "84".to_string())]);
         assert_eq!(
             by("imsi-001010000000001", None, Some("udm-a")),
             [

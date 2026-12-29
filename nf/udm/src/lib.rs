@@ -35,11 +35,13 @@ pub mod ueau;
 pub mod uecm;
 pub mod withdrawal;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Context;
 use corus_crypto::protection::{ProtectionKey, ProtectionKeys};
+use corus_crypto::tuak;
 use corus_sbi::client::SbiClient;
 use corus_sbi::nrf::{NrfClient, Registration, Service, advertised, nf_profile};
 use tokio::net::TcpListener;
@@ -107,8 +109,10 @@ pub struct Udm {
 pub struct Keys {
     /// The home network private keys for SUCIs.
     pub suci: suci::HomeNetworkKeys,
-    /// The keys that subscribers' K and OPc are protected with.
+    /// The keys that subscribers' K, OPc and TOPc are protected with.
     pub protection: ProtectionKeys,
+    /// The parameters of TUAK, by `algorithmId` in lower case.
+    pub tuak: HashMap<String, tuak::Parameters>,
 }
 
 impl Keys {
@@ -118,7 +122,21 @@ impl Keys {
             .iter()
             .map(|k| ProtectionKey::from_file(&k.id, &k.key_file).with_context(|| format!("key protection {}", k.id)))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut tuak = HashMap::from([("tuak".to_string(), tuak::Parameters::default())]);
+        for set in &config.tuak {
+            let id = set.id.to_ascii_lowercase();
+            let parameters = tuak::Parameters {
+                res_bits: set.res_bits,
+                iterations: set.keccak_iterations,
+            };
+            anyhow::ensure!(
+                parameters.valid() && !id.is_empty() && id != "milenage",
+                "TUAK parameters {id:?}: an ID of their own, a RES of 32, 64 or 128 bits, and an iteration at least"
+            );
+            tuak.insert(id, parameters);
+        }
         Ok(Keys {
+            tuak,
             suci: suci::HomeNetworkKeys::load(&config.suci)?,
             protection: ProtectionKeys::new(protection)?,
         })

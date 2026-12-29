@@ -114,7 +114,7 @@ corus_amf.mf                               the manifest: metadata, a digest of e
 
   - `suci`: the home network private keys that de-conceal SUPIs (TS 33.501
     Annex C), whose public keys are in the USIMs.
-  - `key-protection`: the keys that subscribers' K and OPc are encrypted
+  - `key-protection`: the keys that subscribers' K, OPc and TOPc are encrypted
     with in the UDR's store. Whoever provisions subscribers has the key
     too; the UDR does not. Its command takes it from standard input:
     `kubectl -n vnf-udr exec -i deploy/corus-udr -- /usr/local/bin/corus-nf

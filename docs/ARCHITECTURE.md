@@ -175,7 +175,7 @@ accepts only requests with a token for them.
 | N2 | NGAP over SCTP | TS 38.413, 38.412 | `corus-ngap` | ASN.1 APER, generated from the spec ASN.1 |
 | N4 | PFCP over UDP | TS 29.244 | `corus-pfcp` | Hand-written TLV codec |
 | N3, N9 | GTP-U over UDP | TS 29.281 | `corus-gtpu` | Header and extension codec, used by the UPF and tests |
-| Security | 5G-AKA, EAP-AKA', NAS security, SUCI | TS 33.501, 35.205–208 | `corus-crypto` | Milenage, KDFs, NEA/NIA 1–3, ECIES profiles A and B |
+| Security | 5G-AKA, EAP-AKA', NAS security, SUCI | TS 33.501, 35.205–208, 35.231 | `corus-crypto` | Milenage, TUAK, KDFs, NEA/NIA 1–3, ECIES profiles A and B |
 
 Codec crates have no I/O and no async. They take bytes and return typed
 messages, and the reverse. This keeps them fuzzable and reusable by other

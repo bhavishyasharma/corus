@@ -342,9 +342,16 @@ async fn admit(udm: &Udm, supi: &str, registration: &Value, used: Features) -> R
         ));
     };
     if let Some(partners) = &udm.config.uecm.roaming_partners {
-        let home = supi
-            .strip_prefix("imsi-")
-            .is_some_and(|imsi| imsi.starts_with(&format!("{mcc}{mnc}")));
+        // Of an NAI, the PLMN that its realm names, if it does (TS 23.003
+        // §28.2); one with another realm has the home PLMN among the
+        // partners.
+        let home = match supi.split_once('-') {
+            Some(("nai", nai)) => nai.rsplit_once('@').is_some_and(|(_, realm)| {
+                format!(".{realm}").ends_with(&format!(".mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org"))
+            }),
+            Some(("imsi", imsi)) => imsi.starts_with(&format!("{mcc}{mnc}")),
+            _ => false,
+        };
         if !home && !partners.iter().any(|p| p.mcc == mcc && p.mnc == mnc) {
             return Err(forbidden(
                 "ROAMING_NOT_ALLOWED",

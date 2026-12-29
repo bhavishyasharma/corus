@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use anyhow::Context;
 use corus_crypto::suci::{PROFILE_A, PROFILE_B, PrivateKey, SuciError, msin_from_bcd};
+use corus_sbi::suci::{Suci, is_nai_part};
 use corus_sbi::{Cause, SbiError};
 use http::StatusCode;
 
@@ -47,59 +48,67 @@ impl HomeNetworkKeys {
 
 /// Resolve a `supiOrSuci` path parameter (TS 29.503 §6.3.3.2.2) to a SUPI.
 ///
-/// A SUPI (`imsi-…`, `nai-…`) is returned as is. A SUCI
-/// `suci-<type>-<mcc>-<mnc>-<routing indicator>-<scheme>-<key id>-<output>`
-/// (TS 23.003 §28.7.3) is de-concealed. Errors are those of TS 29.503
-/// Table 6.3.7.3-1.
+/// A SUPI (`imsi-…`, `nai-…`) is returned as is. A SUCI (TS 29.503 Annex C)
+/// of an IMSI or of a network specific identifier is de-concealed; an
+/// anonymous one gives the anonymous SUPI of its realm. Errors are those of
+/// TS 29.503 Table 6.3.7.3-1.
 pub fn resolve(supi_or_suci: &str, keys: &HomeNetworkKeys) -> Result<String, SbiError> {
     if !supi_or_suci.starts_with("suci-") {
         return Ok(supi_or_suci.to_string());
     }
-    let parts: Vec<&str> = supi_or_suci.split('-').collect();
-    let [_, supi_type, mcc, mnc, _routing, scheme, key_id, output] = parts[..] else {
-        return Err(invalid_suci(supi_or_suci, "expected 8 fields"));
-    };
-    if supi_type != "0" {
-        return Err(invalid_suci(
+    let suci = Suci::parse(supi_or_suci).ok_or_else(|| invalid_suci(supi_or_suci, "not a SUCI"))?;
+    match suci.supi_type {
+        0 => imsi(supi_or_suci, &suci, keys),
+        1 => network_specific_identifier(supi_or_suci, &suci, keys),
+        _ => Err(invalid_suci(
             supi_or_suci,
-            "only IMSI-based SUCIs (SUPI type 0) are supported",
-        ));
+            "only SUCIs of IMSIs and network specific identifiers (SUPI types 0 and 1) are supported",
+        )),
     }
+}
+
+fn imsi(text: &str, suci: &Suci<'_>, keys: &HomeNetworkKeys) -> Result<String, SbiError> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (mcc, mnc) = suci.home_network.split_once('-').unwrap_or_default();
     if !(mcc.len() == 3 && digits(mcc) && (2..=3).contains(&mnc.len()) && digits(mnc)) {
-        return Err(invalid_suci(supi_or_suci, "invalid MCC or MNC"));
+        return Err(invalid_suci(text, "invalid MCC or MNC"));
     }
-    let msin = match scheme.parse::<u8>() {
-        Ok(0) if digits(output) => output.to_string(),
-        Ok(0) => {
-            return Err(invalid_suci(
-                supi_or_suci,
-                "the null-scheme output must be the MSIN digits",
-            ));
-        }
-        Ok(scheme @ (PROFILE_A | PROFILE_B)) => {
-            let key = key_id
-                .parse::<u8>()
-                .ok()
-                .and_then(|id| keys.0.get(&(scheme, id)))
-                .ok_or_else(|| {
-                    SbiError::new(
-                        Cause::Other(StatusCode::FORBIDDEN, "INVALID_HN_PUBLIC_KEY_IDENTIFIER".into()),
-                        format!("no home network key {key_id} for protection scheme {scheme}"),
-                    )
-                })?;
-            let output = hex::decode(output).map_err(|_| invalid_output("the scheme output is not hex"))?;
-            let input = key.deconceal(&output).map_err(|e| {
-                tracing::warn!(suci = supi_or_suci, error = %e, "SUCI de-concealment failed");
-                invalid_output(match e {
-                    SuciError::MacMismatch => "the MAC tag does not verify",
-                    _ => "the scheme output is malformed",
-                })
-            })?;
-            let msin = msin_from_bcd(&input).ok_or_else(|| invalid_output("the scheme input is not an MSIN in BCD"))?;
-            tracing::info!(scheme, key_id, "SUCI de-concealed");
-            msin
-        }
+    let msin = match scheme_input(text, suci, keys)? {
+        None if digits(suci.scheme_output) => suci.scheme_output.to_string(),
+        None => return Err(invalid_suci(text, "the null-scheme output must be the MSIN digits")),
+        Some(input) => msin_from_bcd(&input).ok_or_else(|| invalid_output("the scheme input is not an MSIN in BCD"))?,
+    };
+    if mcc.len() + mnc.len() + msin.len() > 15 {
+        return Err(invalid_output("the IMSI is longer than 15 digits"));
+    }
+    Ok(format!("imsi-{mcc}{mnc}{msin}"))
+}
+
+/// `nai-<user name>@<realm>`: the user name is what was concealed (TS
+/// 33.501 §6.12.2). One left out, with the null scheme, or `anonymous` is
+/// an anonymous SUPI's (TS 29.503 Table 6.3.3.2.2-1 NOTE 3).
+fn network_specific_identifier(text: &str, suci: &Suci<'_>, keys: &HomeNetworkKeys) -> Result<String, SbiError> {
+    let realm = suci.home_network;
+    if !is_nai_part(realm) {
+        return Err(invalid_suci(text, "not a realm"));
+    }
+    let username = match scheme_input(text, suci, keys)? {
+        None if is_nai_part(suci.scheme_output) => suci.scheme_output.to_string(),
+        None => return Err(invalid_suci(text, "the null-scheme output must be a user name")),
+        Some(input) => String::from_utf8(input)
+            .ok()
+            .filter(|name| !name.is_empty() && is_nai_part(name))
+            .ok_or_else(|| invalid_output("the scheme input is not a user name"))?,
+    };
+    Ok(format!("nai-{username}@{realm}"))
+}
+
+/// The scheme input that a SUCI conceals, or `None` with the null scheme.
+fn scheme_input(text: &str, suci: &Suci<'_>, keys: &HomeNetworkKeys) -> Result<Option<Vec<u8>>, SbiError> {
+    let (scheme, key_id) = (suci.protection_scheme, suci.home_network_public_key_id);
+    let scheme = match scheme.parse::<u8>() {
+        Ok(0) => return Ok(None),
+        Ok(scheme @ (PROFILE_A | PROFILE_B)) => scheme,
         _ => {
             return Err(SbiError::new(
                 Cause::Other(StatusCode::NOT_IMPLEMENTED, "UNSUPPORTED_PROTECTION_SCHEME".into()),
@@ -107,10 +116,26 @@ pub fn resolve(supi_or_suci: &str, keys: &HomeNetworkKeys) -> Result<String, Sbi
             ));
         }
     };
-    if mcc.len() + mnc.len() + msin.len() > 15 {
-        return Err(invalid_output("the IMSI is longer than 15 digits"));
-    }
-    Ok(format!("imsi-{mcc}{mnc}{msin}"))
+    let key = key_id
+        .parse::<u8>()
+        .ok()
+        .and_then(|id| keys.0.get(&(scheme, id)))
+        .ok_or_else(|| {
+            SbiError::new(
+                Cause::Other(StatusCode::FORBIDDEN, "INVALID_HN_PUBLIC_KEY_IDENTIFIER".into()),
+                format!("no home network key {key_id} for protection scheme {scheme}"),
+            )
+        })?;
+    let output = hex::decode(suci.scheme_output).map_err(|_| invalid_output("the scheme output is not hex"))?;
+    let input = key.deconceal(&output).map_err(|e| {
+        tracing::warn!(suci = text, error = %e, "SUCI de-concealment failed");
+        invalid_output(match e {
+            SuciError::MacMismatch => "the MAC tag does not verify",
+            _ => "the scheme output is malformed",
+        })
+    })?;
+    tracing::info!(scheme, key_id, "SUCI de-concealed");
+    Ok(Some(input))
 }
 
 fn invalid_suci(suci: &str, reason: &str) -> SbiError {
@@ -187,6 +212,58 @@ mod tests {
         assert_eq!(err.cause(), Some("INVALID_SCHEME_OUTPUT"));
     }
 
+    /// TS 33.501 Annex C.4.2.2, C.4.3.2 and C.4.4.2: the SUPI
+    /// verylongusername1@3gpp.com.
+    #[test]
+    fn network_specific_identifiers() {
+        const SUPI: &str = "nai-verylongusername1@3gpp.com";
+        let keys = keys();
+        let a = "977D8B2FDAA7B64AA700D04227D5B440630EA4EC50F9082273A26BB678C92222\
+                 8E358A1582ADB15322C10E515141D2039A12E1D7783A97F1AC";
+        let b = "03759BB22C563D9F4A6B3C1419E543FC2F39D6823F02A9D71162B39399218B244B\
+                 BE22D8B9F856A52ED381CD7EAF4CF2D5253CDDC61A0A7882EB";
+        for suci in [
+            "suci-1-3gpp.com-0-0-0-verylongusername1".to_string(),
+            format!("suci-1-3gpp.com-0-1-1-{a}"),
+            format!("suci-1-3gpp.com-0-2-1-{b}"),
+        ] {
+            assert_eq!(resolve(&suci, &keys).unwrap(), SUPI);
+        }
+        // With another realm it is another SUPI: the realm is not concealed.
+        let other = resolve(&format!("suci-1-my-plant.example-0-1-1-{a}"), &keys).unwrap();
+        assert_eq!(other, "nai-verylongusername1@my-plant.example");
+        // Anonymous SUCIs, with and without the user name.
+        for (output, supi) in [("anonymous", "nai-anonymous@operator.com"), ("", "nai-@operator.com")] {
+            let suci = format!("suci-1-operator.com-3456-0-0-{output}");
+            assert_eq!(resolve(&suci, &keys).unwrap(), supi);
+        }
+    }
+
+    /// What was concealed goes into URIs: only a user name that can.
+    #[test]
+    fn bad_user_names() {
+        use corus_crypto::suci::conceal;
+        let keys = keys();
+        let public = keys.0[&(PROFILE_A, 1)].public_key();
+        for name in [&b"a/../b"[..], b"a@b", b"a?b", b"a%2fb", b"\xff"] {
+            let output = hex::encode(conceal(PROFILE_A, &public, &[0x42; 32], name).unwrap());
+            let err = resolve(&format!("suci-1-example.com-0-1-1-{output}"), &keys).unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+            assert_eq!(err.cause(), Some("INVALID_SCHEME_OUTPUT"));
+        }
+        for bad in [
+            "suci-1-example.com-0-0-0-a/b",
+            "suci-1-exam/ple.com-0-0-0-a",
+            "suci-2-example.com-0-0-0-a",
+        ] {
+            assert_eq!(
+                resolve(bad, &keys).unwrap_err().status,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn supi_passes_through() {
         let keys = HomeNetworkKeys::default();
@@ -207,10 +284,6 @@ mod tests {
         );
         assert_eq!(
             resolve("suci-0-001-01-0000-0-0-12ab", &keys).unwrap_err().status,
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            resolve("suci-1-001-01-0000-0-0-1234", &keys).unwrap_err().status,
             StatusCode::BAD_REQUEST
         );
     }

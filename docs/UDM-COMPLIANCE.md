@@ -15,11 +15,11 @@ document: [AMF-COMPLIANCE.md](AMF-COMPLIANCE.md),
 
 ## What the UDM does today
 
-- **Nudm_UEAU:** 5G HE AVs and EAP-AKA' AVs (MILENAGE) with SQN claims
+- **Nudm_UEAU:** 5G HE AVs and EAP-AKA' AVs (MILENAGE, TUAK) with SQN claims
   in the UDR by conditional JSON Patch, resynchronisation from AUTS, the
   AKMA indication, IMS AKA vectors for the HSS (GetHssAv), and
   authentication results kept as the UDR's `authentication-status`. SUCIs
-  with the null scheme only.
+  of IMSIs and NAIs, with the null scheme and ECIES Profiles A and B.
 - **Nudm_SDM:** `am-data`, `smf-select-data`, `sm-data` (filtered by
   slice and DNN), `sms-data`, `sms-mng-data`, read per serving PLMN;
   Subscribe and Unsubscribe, held as UDR `subs-to-notify` subscriptions
@@ -64,7 +64,7 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   Profile B key must be a compressed point, X25519 shared secrets of
   low-order points are refused), and `[[suci]]` in the configuration
   (`suci` in the vendor data): `id`, `scheme` and `private-key-file`
-  (32 octets in hex), read at start. Not done: NAI-format SUPIs (D20).
+  (32 octets in hex), read at start. NAI-format SUPIs: D20.
 - [x] **D2b** The UDM's keys in Kubernetes: its chart mounts a Secret of
   the operator's (`secrets.keys.secretName`) with the SUCI private keys
   and the keys that protect subscribers' keys (D19), which the vendor
@@ -404,8 +404,32 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   key to a new one. The UDR itself has no key. Keys in the clear still
   work, and without a protection key provisioning warns and stores them
   so. In Kubernetes the key is in the UDM's Secret (D2b).
-- [ ] **D20** SUCIs of NAI-format SUPIs (SUPI type 1) and
-  `encTopcKey`; TUAK (TS 35.231) as an algorithm (501 today).
+- [x] **D20** SUCIs of NAI-format SUPIs (SUPI type 1) and
+  `encTopcKey`; TUAK (TS 35.231) as an algorithm (501 before).
+  Done, SUCIs: `suci-1-<realm>-…` (TS 29.503 Annex C) with the null
+  scheme and Profiles A and B, checked against TS 33.501 Annex C.4.2.2,
+  C.4.3.2 and C.4.4.2, gives `nai-<user name>@<realm>`; an anonymous one
+  gives the realm's anonymous SUPI, which needs a subscription as any
+  other. A `-` may be in the realm and the user name
+  (`corus_sbi::suci`); as SUPIs are in URIs, characters that would need
+  encoding there are refused. The AMF reads the UE's SUCI in NAI format
+  (TS 24.501 §9.11.3.4) and re-encodes it, AUSFs and UDMs are discovered
+  by its routing indicator, and the AMF and the AUSF derive K_AMF and the
+  AKMA keys from the NAI (TS 33.501 Annex A.7.0). With
+  `uecm.roaming-partners`, an NAI is at home in the PLMN that its realm
+  names (`….mnc<MNC>.mcc<MCC>.3gppnetwork.org`); for other realms the
+  home PLMN has to be among the partners.
+  Done, TUAK: `corus_crypto::tuak`, checked against the six test sets of
+  TS 35.233; K of 128 or 256 bits, `encTopcKey` in the clear or protected
+  (D19), for 5G-AKA, EAP-AKA' and IMS AKA. `algorithmId` is `tuak` (RES
+  of 64 bits, one Keccak permutation) or names a `[[tuak]]` of the
+  configuration (`tuak` in the vendor data): `id`, `res-bits` (32, 64,
+  128), `keccak-iterations`. `corus-udr subscriber add --topc` and the
+  console's API (`topc`, `algorithmId`) provision it; both take NAIs.
+  Not done: SUCIs of GCIs and GLIs (SUPI types 2 and 3; no W-AGF); SUPI
+  ranges of NAIs only by `pattern`; TOPc in the console's form for a new
+  subscriber (its editor of `authentication-subscription` has
+  `encTopcKey`).
 
 ## P6: Blocked or out of scope
 

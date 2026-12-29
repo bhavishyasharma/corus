@@ -14,15 +14,64 @@ use serde_json::{Value, json};
 
 use crate::store::{Key, SubscriberStore};
 
+/// The operator's variant of the authentication functions for a subscriber,
+/// which tells the algorithm.
+#[derive(Debug, Clone)]
+pub enum OperatorCode {
+    /// OPc, 32 hex digits: MILENAGE.
+    Opc(String),
+    /// TOPc, 64 hex digits, and the `algorithmId`, which names the UDM's
+    /// parameters: TUAK.
+    Topc { topc: String, algorithm: String },
+}
+
+/// The `algorithmId` of TUAK with the parameters every UDM has.
+pub const TUAK: &str = "tuak";
+
+impl From<&str> for OperatorCode {
+    fn from(opc: &str) -> Self {
+        OperatorCode::Opc(opc.to_string())
+    }
+}
+
+impl OperatorCode {
+    /// From OPc or TOPc, of which there is to be one, and an `algorithmId`
+    /// for TUAK, by default [`TUAK`].
+    pub fn new(opc: Option<String>, topc: Option<String>, algorithm: Option<String>) -> anyhow::Result<Self> {
+        match (opc, topc, algorithm) {
+            (Some(opc), None, None) => Ok(OperatorCode::Opc(opc)),
+            (None, Some(topc), algorithm) => Ok(OperatorCode::Topc {
+                topc,
+                algorithm: algorithm.unwrap_or_else(|| TUAK.to_string()),
+            }),
+            (Some(_), None, Some(_)) => anyhow::bail!("an algorithm ID is for TOPc (TUAK)"),
+            _ => anyhow::bail!("give either OPc (MILENAGE) or TOPc (TUAK)"),
+        }
+    }
+}
+
+/// Whether a string is a SUPI: `imsi-<digits>`, or `nai-<user name>@<realm>`
+/// (TS 29.571) with characters that a URI carries as they are.
+pub fn is_supi(supi: &str) -> bool {
+    use corus_sbi::suci::is_nai_part;
+    match supi.split_once('-') {
+        Some(("imsi", digits)) => (5..=15).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()),
+        Some(("nai", nai)) => nai.split_once('@').is_some_and(|(user, realm)| {
+            is_nai_part(user) && is_nai_part(realm) && !realm.is_empty() && nai.len() <= 253
+        }),
+        _ => false,
+    }
+}
+
 /// A subscriber's credentials for 5G-AKA or EAP-AKA'.
 #[derive(Debug, Clone)]
 pub struct Credentials {
-    /// SUPI, such as `imsi-001010000000001`.
+    /// SUPI, such as `imsi-001010000000001` or `nai-alice@example.com`.
     pub supi: String,
-    /// The long-term key K, 32 hex digits.
+    /// The long-term key K, 32 hex digits; or 64, for TUAK only.
     pub k: String,
-    /// OPc, 32 hex digits.
-    pub opc: String,
+    /// OPc, for MILENAGE; or TOPc, for TUAK.
+    pub opc: OperatorCode,
     /// The authentication management field, 4 hex digits (usually `8000`).
     pub amf: String,
     /// The last SQN used, 12 hex digits.
@@ -47,15 +96,25 @@ pub async fn add_with(
     protection: Option<&ProtectionKey>,
 ) -> anyhow::Result<bool> {
     anyhow::ensure!(
-        c.supi.starts_with("imsi-") && c.supi.len() > 5 && c.supi[5..].bytes().all(|b| b.is_ascii_digit()),
-        "SUPI must be imsi-<digits>"
+        is_supi(&c.supi),
+        "SUPI must be imsi-<5 to 15 digits> or nai-<user name>@<realm>"
     );
-    for (name, value, len) in [
-        ("K", &c.k, 32),
-        ("OPc", &c.opc, 32),
-        ("AMF", &c.amf, 4),
-        ("SQN", &c.sqn, 12),
-    ] {
+    let (code, code_key, algorithm) = match &c.opc {
+        OperatorCode::Opc(opc) => (("OPc", opc, 32), "encOpcKey", "milenage"),
+        OperatorCode::Topc { topc, algorithm } => {
+            anyhow::ensure!(
+                !algorithm.is_empty() && !algorithm.eq_ignore_ascii_case("milenage"),
+                "{algorithm:?} is no algorithm ID for TUAK"
+            );
+            (("TOPc", topc, 64), "encTopcKey", algorithm.as_str())
+        }
+    };
+    let k_len = if code_key == "encTopcKey" && c.k.len() == 64 {
+        64
+    } else {
+        32
+    };
+    for (name, value, len) in [("K", &c.k, k_len), code, ("AMF", &c.amf, 4), ("SQN", &c.sqn, 12)] {
         anyhow::ensure!(
             value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit()),
             "{name} must be {len} hex digits"
@@ -64,11 +123,11 @@ pub async fn add_with(
     let mut doc = json!({
         "authenticationMethod": if c.eap_aka_prime { "EAP_AKA_PRIME" } else { "5G_AKA" },
         "encPermanentKey": c.k.to_ascii_lowercase(),
-        "encOpcKey": c.opc.to_ascii_lowercase(),
         "authenticationManagementField": c.amf.to_ascii_lowercase(),
-        "algorithmId": "milenage",
+        "algorithmId": algorithm,
         "sequenceNumber": { "sqnScheme": "NON_TIME_BASED", "sqn": c.sqn.to_ascii_lowercase() },
     });
+    doc[code_key] = json!(code.1.to_ascii_lowercase());
     if c.akma {
         doc["akmaAllowed"] = json!(true);
     }
@@ -783,6 +842,51 @@ mod tests {
         assert!(add(&store, &c).await.is_err());
         let mut c = creds();
         c.supi = "001010000000001".into();
+        assert!(add(&store, &c).await.is_err());
+        for bad in ["nai-alice", "nai-a@", "nai-a/b@example.com", "nai-a@b@c", "imsi-1"] {
+            c.supi = bad.into();
+            assert!(add(&store, &c).await.is_err(), "{bad}");
+        }
+        // 256 bits of K are for TUAK.
+        let mut c = creds();
+        c.k = "2b".repeat(32);
+        assert!(add(&store, &c).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tuak_credentials() {
+        let store = SubscriberStore::memory();
+        let supi = "nai-alice@example.com";
+        let key = ProtectionKey::new("k1", &[7; 32]).unwrap();
+        for k in ["2B".repeat(16), "2B".repeat(32)] {
+            let c = Credentials {
+                supi: supi.into(),
+                k: k.clone(),
+                opc: OperatorCode::new(None, Some("5C".repeat(32)), None).unwrap(),
+                ..creds()
+            };
+            add(&store, &c).await.unwrap();
+            let doc = show(&store, supi).await.unwrap().unwrap();
+            assert_eq!(doc["algorithmId"], TUAK);
+            assert_eq!(doc["encPermanentKey"], k.to_lowercase());
+            assert_eq!(doc["encTopcKey"], "5c".repeat(32));
+            assert!(doc.get("encOpcKey").is_none());
+
+            add_with(&store, &c, Some(&key)).await.unwrap();
+            let doc = show(&store, supi).await.unwrap().unwrap();
+            let topc = key.open(supi, "encTopcKey", doc["encTopcKey"].as_str().unwrap());
+            assert_eq!(topc.unwrap(), [0x5c; 32]);
+        }
+        let new = |opc: Option<&str>, topc: Option<&str>, id: Option<&str>| {
+            OperatorCode::new(opc.map(Into::into), topc.map(Into::into), id.map(Into::into))
+        };
+        assert!(new(None, None, None).is_err());
+        assert!(new(Some("1"), Some("1"), None).is_err());
+        assert!(new(Some("1"), None, Some("tuak-2")).is_err());
+        let c = Credentials {
+            opc: new(None, Some(&"5c".repeat(32)), Some("milenage")).unwrap(),
+            ..creds()
+        };
         assert!(add(&store, &c).await.is_err());
     }
 }

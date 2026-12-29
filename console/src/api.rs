@@ -26,7 +26,7 @@ use axum::{Extension, Json, Router, middleware};
 use corus_crypto::protection::ProtectionKey;
 use corus_sbi::SbiError;
 use corus_subscriber_store::protect::{KEYS, PARAMETER_ID, is_clear, protect};
-use corus_subscriber_store::provision::{self, Credentials, Profile};
+use corus_subscriber_store::provision::{self, Credentials, OperatorCode, Profile};
 use corus_subscriber_store::{Key, resource};
 use http::{StatusCode, header};
 use serde::Deserialize;
@@ -55,12 +55,7 @@ fn problem(status: StatusCode, detail: impl Into<String>) -> SbiError {
 }
 
 fn check_supi(supi: &str) -> Result<(), SbiError> {
-    let ok = match supi.split_once('-') {
-        Some(("imsi", digits)) => (5..=15).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()),
-        Some(("nai", nai)) => !nai.is_empty() && nai.len() <= 250,
-        _ => false,
-    };
-    if ok {
+    if provision::is_supi(supi) {
         Ok(())
     } else {
         Err(problem(
@@ -142,7 +137,12 @@ async fn list(State(console): State<Arc<Console>>, Query(q): Query<ListQuery>) -
 struct NewSubscriber {
     supi: String,
     k: String,
-    opc: String,
+    /// OPc, for MILENAGE; or else TOPc, for TUAK.
+    opc: Option<String>,
+    topc: Option<String>,
+    /// The UDM's name for the parameters of the subscriber's TUAK, by
+    /// default `tuak`.
+    algorithm_id: Option<String>,
     #[serde(default = "default_amf")]
     amf: String,
     #[serde(default = "default_sqn")]
@@ -227,7 +227,8 @@ async fn create(
     let credentials = Credentials {
         supi: new.supi.clone(),
         k: new.k,
-        opc: new.opc,
+        opc: OperatorCode::new(new.opc, new.topc, new.algorithm_id)
+            .map_err(|e| problem(StatusCode::BAD_REQUEST, e.to_string()).with_invalid_param("opc", e.to_string()))?,
         amf: new.amf,
         sqn: new.sqn,
         eap_aka_prime: new.eap_aka_prime,

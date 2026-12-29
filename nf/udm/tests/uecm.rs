@@ -377,6 +377,34 @@ async fn registrations_the_subscription_does_not_allow() {
         .await
         .unwrap();
     assert_eq!(reg("002", "02").await, Ok(200), "a roaming partner");
+
+    // An NAI is at home in the PLMN that its realm names, if any.
+    for (supi, home) in [
+        ("nai-a@5gc.mnc001.mcc001.3gppnetwork.org", true),
+        ("nai-a@example.com", false),
+        ("nai-a@xmnc001.mcc001.3gppnetwork.org", false),
+    ] {
+        let key = |resource: &'static str| corus_udr::store::Key::new(supi, resource);
+        store.put(&key("am-data"), am.clone()).await.unwrap();
+        store
+            .put(
+                &key("authentication-status"),
+                authenticated(true, "5G:mnc001.mcc001.3gppnetwork.org"),
+            )
+            .await
+            .unwrap();
+        let url = format!("{uecm}/{supi}/registrations/amf-3gpp-access");
+        let expected = if home {
+            Ok(201)
+        } else {
+            forbidden("ROAMING_NOT_ALLOWED")
+        };
+        assert_eq!(
+            register(client.clone(), url, "001", "01", "NR").await,
+            expected,
+            "{supi}"
+        );
+    }
 }
 
 /// The UE context in SMF data (TS 29.503 §5.2.2.2.7): the PDU sessions of

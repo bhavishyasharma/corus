@@ -533,7 +533,7 @@ pub fn subscriber_params(
     if supi_or_suci.starts_with("suci-") {
         if let Some(ri) = routing_indicator
             .map(str::to_string)
-            .or_else(|| suci_routing_indicator(supi_or_suci))
+            .or_else(|| Some(crate::suci::Suci::parse(supi_or_suci)?.routing_indicator.to_string()))
         {
             params.push(("routing-indicator", ri));
         }
@@ -544,16 +544,6 @@ pub fn subscriber_params(
         params.push(("group-id-list", group.to_string()));
     }
     params
-}
-
-/// The routing indicator of an IMSI-based SUCI
-/// (`suci-0-<mcc>-<mnc>-<routing indicator>-...`, TS 29.571 `Suci`).
-fn suci_routing_indicator(suci: &str) -> Option<String> {
-    let mut fields = suci.split('-');
-    (fields.nth(1)? == "0")
-        .then(|| fields.nth(2))
-        .flatten()
-        .map(str::to_string)
 }
 
 /// A query parameter value, percent-encoded (RFC 3986 unreserved

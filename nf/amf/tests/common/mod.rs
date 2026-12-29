@@ -14,7 +14,7 @@ use corus_crypto::milenage::Milenage;
 use corus_crypto::nas::{CipheringAlgorithm, Direction, IntegrityAlgorithm};
 use corus_nas::gmm::{GmmBody, GmmMessage, RegistrationType, iei};
 use corus_nas::security::{NasKeys, Protected, header_type, protect, unprotect};
-use corus_nas::types::{MobileIdentity, Ngksi, Nssai, PlmnId, SNssai, Suci, UeSecurityCapability};
+use corus_nas::types::{MobileIdentity, NaiSuci, Ngksi, Nssai, PlmnId, SNssai, Suci, UeSecurityCapability};
 use corus_ngap::*;
 use corus_sbi::nrf::{NrfClient, NrfConfig};
 use corus_udr::SubscriberStore;
@@ -1705,6 +1705,8 @@ pub struct Ue {
     pub registration_kind: u8,
     /// The MNC of its home PLMN (MCC 001): 01, the AMF's, unless set.
     pub home_mnc: &'static str,
+    /// Its SUPI's user name and realm, if it is an NAI and no IMSI.
+    pub nai: Option<(&'static str, &'static str)>,
     /// Its K_AUSF from the last authentication.
     pub kausf: Option<[u8; 32]>,
 }
@@ -1732,6 +1734,7 @@ impl Ue {
             eap_in_smc: None,
             registration_kind: RegistrationType::INITIAL,
             home_mnc: "01",
+            nai: None,
             kausf: None,
         }
     }
@@ -1739,6 +1742,15 @@ impl Ue {
     /// Its SUPI's digits.
     pub fn imsi(&self) -> String {
         format!("001{}{MSIN}", self.home_mnc)
+    }
+
+    /// What its keys are derived with (TS 33.501 Annex A.7.0): the IMSI's
+    /// digits or the NAI.
+    pub fn identity(&self) -> String {
+        match self.nai {
+            Some((username, realm)) => format!("{username}@{realm}"),
+            None => self.imsi(),
+        }
     }
 
     pub fn registration_request(&self) -> GmmMessage {
@@ -1753,6 +1765,12 @@ impl Ue {
             home_network_public_key_id: 0,
             scheme_output: msin,
         });
+        let suci = match self.nai {
+            Some((username, realm)) => {
+                MobileIdentity::NaiSuci(NaiSuci::parse(&format!("type1.rid0.schid0.userid{username}@{realm}")).unwrap())
+            }
+            None => suci,
+        };
         let mut request = GmmMessage::new(GmmBody::RegistrationRequest {
             registration_type: RegistrationType {
                 follow_on_request: true,
@@ -1814,7 +1832,7 @@ impl Ue {
         let kausf = kdf::kausf(&out.ck, &out.ik, &sn, &sqn_xor_ak);
         self.kausf = Some(kausf);
         let kseaf = kdf::kseaf(&kausf, &sn);
-        self.kamf = Some(kdf::kamf(&kseaf, &self.imsi(), &kdf::ABBA_INITIAL));
+        self.kamf = Some(kdf::kamf(&kseaf, &self.identity(), &kdf::ABBA_INITIAL));
         let mut response = GmmMessage::new(GmmBody::AuthenticationResponse);
         response.ies.set(iei::RES, res_star.to_vec()).unwrap();
         response
@@ -1851,11 +1869,11 @@ impl Ue {
         let sn = kdf::serving_network_name("001", "01");
         assert_eq!(challenge.network_name, sn, "AT_KDF_INPUT");
         let (ck_p, ik_p) = kdf::ck_ik_prime(&out.ck, &out.ik, &sn, &sqn_xor_ak);
-        let keys = aka::Keys::derive(&ik_p, &ck_p, &self.imsi());
+        let keys = aka::Keys::derive(&ik_p, &ck_p, &self.identity());
         assert!(aka::mac_verifies(&keys.k_aut, &request), "AT_MAC verifies");
         self.kausf = Some(keys.kausf());
         let kseaf = kdf::kseaf(&keys.kausf(), &sn);
-        self.kamf = Some(kdf::kamf(&kseaf, &self.imsi(), &kdf::ABBA_INITIAL));
+        self.kamf = Some(kdf::kamf(&kseaf, &self.identity(), &kdf::ABBA_INITIAL));
         let answer = aka::challenge_response(request.identifier, &out.res, &keys.k_aut);
         response.ies.set(iei::EAP_MESSAGE, answer.encode()).unwrap();
         response

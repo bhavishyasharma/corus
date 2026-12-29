@@ -220,6 +220,54 @@ async fn establish_and_release_on_deregistration() {
     assert_eq!(smf.session_count(), 0);
 }
 
+/// A subscriber whose SUPI is a network specific identifier (TS 23.003
+/// §28.7.2) registers with its SUCI, with 5G-AKA and EAP-AKA', and has a PDU
+/// session; NAS security shows that both ends derived the keys from its NAI.
+#[tokio::test]
+async fn a_network_specific_identifier() {
+    use corus_udr::provision::{self, Credentials};
+    const SUPI: &str = "nai-robot-7@site-5.my-plant.example";
+    for eap_aka_prime in [false, true] {
+        let core = Core::start_with_smf().await;
+        let credentials = Credentials {
+            supi: SUPI.into(),
+            k: K.into(),
+            opc: OPC.into(),
+            amf: "8000".into(),
+            sqn: "000000000000".into(),
+            eap_aka_prime,
+            akma: false,
+        };
+        provision::add(&core.store, &credentials).await.unwrap();
+        provision::set_profile(&core.store, SUPI, &default_profile())
+            .await
+            .unwrap();
+        let mut gnb = core.connect().await;
+        assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+        let mut ue = Ue::new(0);
+        ue.nai = Some(("robot-7", "site-5.my-plant.example"));
+        let (amf_id, _) = register(&mut gnb, &mut ue).await;
+        let status = corus_udr::store::Key::new(SUPI, "authentication-status");
+        let status = core.store.get(&status).await.unwrap();
+        assert_eq!(status.unwrap()["success"], true);
+
+        let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &establishment_request(1));
+        gnb.uplink_nas(amf_id, RAN_ID, request).await;
+        let setup = gnb.recv().await;
+        assert!(
+            matches!(
+                &setup,
+                NGAP_PDU::InitiatingMessage(InitiatingMessage {
+                    value: InitiatingMessageValue::Id_PDUSessionResourceSetup(_),
+                    ..
+                })
+            ),
+            "{setup:?}"
+        );
+        assert_eq!(core.smf.as_ref().unwrap().session_count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn unknown_dnn_is_rejected() {
     // Subscribed, so the AMF looks for an SMF.

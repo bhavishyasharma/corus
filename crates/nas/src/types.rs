@@ -106,6 +106,65 @@ impl Suci {
     }
 }
 
+/// A SUCI whose SUPI is a network specific identifier (TS 24.501 §9.11.3.4,
+/// SUPI format 1), which the UE sends as an NAI (TS 23.003 §28.7.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaiSuci {
+    /// `type1.rid<routing indicator>.schid<scheme>.…@<realm>`.
+    nai: String,
+    /// Its `suci-…` string.
+    suci: String,
+}
+
+impl NaiSuci {
+    /// From the NAI, if it is one of TS 23.003 §28.7.3 with only
+    /// characters that the SBIs can carry in a URI.
+    pub fn parse(nai: &str) -> Option<Self> {
+        let characters = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&b))
+        };
+        let number = |s: &str, digits| (1..=digits).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+        let (username, realm) = nai.split_once('@')?;
+        if nai.len() > 253 || realm.is_empty() || !characters(username) || !characters(realm) {
+            return None;
+        }
+        let rest = username.strip_prefix("type1.rid")?;
+        let (routing_indicator, rest) = rest.split_once(".schid")?;
+        let (scheme, rest) = rest.split_once('.')?;
+        if !number(routing_indicator, 4) || scheme.len() != 1 || !scheme.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let (key, output) = if scheme == "0" {
+            ("0", rest.strip_prefix("userid")?.to_string())
+        } else {
+            let (key, rest) = rest.strip_prefix("hnkey")?.split_once('.')?;
+            let output = match rest.strip_prefix("out") {
+                Some(output) => output.to_string(),
+                None => {
+                    let (public_key, rest) = rest.strip_prefix("ecckey")?.split_once(".cip")?;
+                    let (ciphertext, mac) = rest.split_once(".mac")?;
+                    [public_key, ciphertext, mac].concat()
+                }
+            };
+            if !number(key, 3) || output.is_empty() || !output.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            (key, output)
+        };
+        Some(NaiSuci {
+            suci: format!("suci-1-{realm}-{routing_indicator}-{scheme}-{key}-{output}"),
+            nai: nai.to_string(),
+        })
+    }
+
+    /// The `suci-…` string that the AMF sends to the AUSF (TS 29.503 Annex
+    /// C).
+    pub fn to_suci_string(&self) -> String {
+        self.suci.clone()
+    }
+}
+
 /// A 5G-GUTI (TS 24.501 §9.11.3.4, TS 23.003 §2.10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Guti {
@@ -131,16 +190,26 @@ pub struct STmsi {
 pub enum MobileIdentity {
     NoIdentity,
     Suci(Suci),
+    NaiSuci(NaiSuci),
     Guti(Guti),
     Imei(String),
     STmsi(STmsi),
     Imeisv(String),
-    /// Any other identity (such as a SUCI of an NAI-based SUPI, or a MAC
+    /// Any other identity (such as a SUCI of a GCI or GLI, or a MAC
     /// address), as its octets.
     Other(Vec<u8>),
 }
 
 impl MobileIdentity {
+    /// The `suci-…` string of a SUCI.
+    pub fn suci_string(&self) -> Option<String> {
+        match self {
+            MobileIdentity::Suci(suci) => Some(suci.to_suci_string()),
+            MobileIdentity::NaiSuci(suci) => Some(suci.to_suci_string()),
+            _ => None,
+        }
+    }
+
     pub fn decode(v: &[u8]) -> Result<Self, Error> {
         let first = *v.first().ok_or(Error::Invalid("empty mobile identity"))?;
         let mut r = Reader::new(&v[1..]);
@@ -153,6 +222,10 @@ impl MobileIdentity {
                 home_network_public_key_id: r.u8()?,
                 scheme_output: r.rest().to_vec(),
             }),
+            1 if (first >> 4) & 0x07 == 1 => std::str::from_utf8(&v[1..])
+                .ok()
+                .and_then(NaiSuci::parse)
+                .map_or_else(|| MobileIdentity::Other(v.to_vec()), MobileIdentity::NaiSuci),
             2 => {
                 let plmn = PlmnId::decode(&r.array()?)?;
                 let amf_region_id = r.u8()?;
@@ -199,6 +272,10 @@ impl MobileIdentity {
                 out.push(s.protection_scheme & 0x0f);
                 out.push(s.home_network_public_key_id);
                 out.extend_from_slice(&s.scheme_output);
+            }
+            MobileIdentity::NaiSuci(s) => {
+                out.push(0x11);
+                out.extend_from_slice(s.nai.as_bytes());
             }
             MobileIdentity::Guti(g) => {
                 out.push(0xf2);
@@ -635,6 +712,53 @@ mod tests {
         };
         assert_eq!(suci.to_suci_string(), "suci-0-208-93-0-0-0-0000000001");
         assert_eq!(MobileIdentity::Suci(suci).encode().unwrap(), v);
+    }
+
+    /// The examples of TS 29.503 Annex C, as the UE sends them and as the
+    /// SBIs carry them.
+    #[test]
+    fn suci_of_a_network_specific_identifier() {
+        let read = |nai: &str| {
+            let v = [&[0x11], nai.as_bytes()].concat();
+            let identity = MobileIdentity::decode(&v).unwrap();
+            assert_eq!(identity.encode().unwrap(), v);
+            identity.suci_string()
+        };
+        for (nai, suci) in [
+            (
+                "type1.rid84.schid2.hnkey250.ecckey02ab.cip023b.macb45d@example.com",
+                "suci-1-example.com-84-2-250-02ab023bb45d",
+            ),
+            (
+                "type1.rid3456.schid0.useridanonymous@operator.com",
+                "suci-1-operator.com-3456-0-0-anonymous",
+            ),
+            (
+                "type1.rid3456.schid0.userid@operator.com",
+                "suci-1-operator.com-3456-0-0-",
+            ),
+            (
+                "type1.rid0.schid0.useridfirst.last@my-plant.example",
+                "suci-1-my-plant.example-0-0-0-first.last",
+            ),
+            (
+                "type1.rid0.schidC.hnkey1.outab12@example.com",
+                "suci-1-example.com-0-C-1-ab12",
+            ),
+        ] {
+            assert_eq!(read(nai).as_deref(), Some(suci));
+        }
+        for bad in [
+            "alice@example.com",
+            "type1.rid0.schid0.useridalice",
+            "type1.rid0.schid0.useridalice@",
+            "type1.rid0.schid0.userida/../b@example.com",
+            "type1.rid0.schid0.userida%2fb@example.com",
+            "type1.rid0.schid1.hnkey1.ecckeyzz.cip00.mac00@example.com",
+            "type3.rid0.schid0.userid00-00-5E-00-53-00@example.com",
+        ] {
+            assert_eq!(read(bad), None, "{bad}");
+        }
     }
 
     #[test]

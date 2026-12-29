@@ -845,8 +845,10 @@ impl Ue {
                 self.pei = Some(format!("imeisv-{imeisv}"));
                 None
             }
-            MobileIdentity::Suci(suci) => Some(suci.to_suci_string()),
-            _ => Some(self.identify().await?),
+            identity => Some(match identity.suci_string() {
+                Some(suci) => suci,
+                None => self.identify().await?,
+            }),
         };
         if self.ue_security_capability.is_none() {
             self.reject_registration(gmm_cause::UE_SECURITY_CAPABILITIES_MISMATCH)
@@ -997,11 +999,13 @@ impl Ue {
     async fn identify(&mut self) -> Step<String> {
         let request = GmmMessage::new(GmmBody::IdentityRequest { identity_type: 1 });
         let answer = self.exchange_plain(&request).await?;
-        match answer.body {
-            GmmBody::IdentityResponse {
-                mobile_identity: MobileIdentity::Suci(suci),
-            } => Ok(suci.to_suci_string()),
-            _ => {
+        let suci = match answer.body {
+            GmmBody::IdentityResponse { mobile_identity } => mobile_identity.suci_string(),
+            _ => None,
+        };
+        match suci {
+            Some(suci) => Ok(suci),
+            None => {
                 self.reject_registration(gmm_cause::UE_IDENTITY_CANNOT_BE_DERIVED)
                     .await?;
                 Err(Abort::Release(cause::unspecified()))
@@ -1222,8 +1226,9 @@ impl Ue {
             return Err(Abort::Release(cause::unspecified()));
         };
         let supi = self.supi.clone().expect("authenticated");
-        let supi_digits = supi.strip_prefix("imsi-").unwrap_or(&supi);
-        let kamf = kdf::kamf(&kseaf, supi_digits, &kdf::ABBA_INITIAL);
+        // The IMSI's digits or the NAI (TS 33.501 Annex A.7.0).
+        let identity = supi.split_once('-').map_or(supi.as_str(), |(_, value)| value);
+        let kamf = kdf::kamf(&kseaf, identity, &kdf::ABBA_INITIAL);
         self.security_mode_with(ksi, kamf, integrity, ciphering).await
     }
 
@@ -2304,7 +2309,7 @@ fn processed_unprotected(body: &GmmBody) -> bool {
         body,
         GmmBody::RegistrationRequest { .. }
             | GmmBody::IdentityResponse {
-                mobile_identity: MobileIdentity::Suci(_)
+                mobile_identity: MobileIdentity::Suci(_) | MobileIdentity::NaiSuci(_)
             }
             | GmmBody::AuthenticationResponse
             | GmmBody::AuthenticationFailure { .. }

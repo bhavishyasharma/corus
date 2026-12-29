@@ -15,7 +15,7 @@ use crate::Ausf;
 impl Ausf {
     pub(crate) async fn register_akma(&self, supi: &str, kausf: &[u8; 32], rid: &str, serving_network_name: &str) {
         // P1 is the IMSI digits, or the NAI (TS 33.501 Annex A.7.0).
-        let identity = supi.strip_prefix("imsi-").unwrap_or(supi);
+        let identity = supi.split_once('-').map_or(supi, |(_, value)| value);
         let Some((mcc, mnc)) = home_network(&self.config, serving_network_name) else {
             tracing::warn!(%supi, "no home network to name in the A-KID; AKMA keys not registered");
             return;

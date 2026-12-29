@@ -7,14 +7,16 @@
 //! - Vendor data `corus-udm`: a serving SCP, the UDR's and AUSF's
 //!   addresses, the files of the home network private keys for SUCIs
 //!   (`suci`) and of the keys that subscribers' keys are protected with
-//!   (`key-protection`), and the policy for AMF registrations (`uecm`) and for
+//!   (`key-protection`), parameters of TUAK (`tuak`), and the policy for AMF registrations (`uecm`) and for
 //!   consumers' caches (`sdm`).
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, attributes, vsdata};
 use serde::Deserialize;
 
-use crate::config::{AusfConfig, Config, KeyProtection, SbiConfig, SdmConfig, SuciKey, UdrConfig, UecmConfig};
+use crate::config::{
+    AusfConfig, Config, KeyProtection, SbiConfig, SdmConfig, SuciKey, TuakParameters, UdrConfig, UecmConfig,
+};
 
 /// `vsData` of the `corus-udm` container.
 #[derive(Debug, Default, Deserialize)]
@@ -27,6 +29,8 @@ pub struct VsData {
     pub suci: Vec<SuciKey>,
     /// The keys that protect subscribers' keys, by file.
     pub key_protection: Vec<KeyProtection>,
+    /// Parameters of TUAK, by `algorithmId`.
+    pub tuak: Vec<TuakParameters>,
     pub ausf: AusfConfig,
     /// Roaming partners and whether a registration needs a successful
     /// authentication.
@@ -54,6 +58,7 @@ impl Function for Udm {
             udr: vs.udr,
             suci: vs.suci,
             key_protection: vs.key_protection,
+            tuak: vs.tuak,
             ausf: vs.ausf,
             uecm: vs.uecm,
             sdm: vs.sdm,
@@ -92,7 +97,9 @@ mod tests {
         vs["suci"] = serde_json::json!([{ "id": 1, "scheme": 1, "private-key-file": "/etc/corus-keys/suci-1" }]);
         vs["key-protection"] =
             serde_json::json!([{ "id": "subscribers-1", "key-file": "/etc/corus-keys/subscribers-1" }]);
+        vs["tuak"] = serde_json::json!([{ "id": "tuak-128", "res-bits": 128 }]);
         let config = corus_mns::host::derive_seed(Udm, &me, &toml::Table::new()).unwrap();
+        assert_eq!((config.tuak[0].res_bits, config.tuak[0].keccak_iterations), (128, 1));
         assert_eq!((config.suci[0].id, config.suci[0].scheme), (1, 1));
         assert_eq!(config.key_protection[0].id, "subscribers-1");
         assert!(config.key_protection[0].key_file.ends_with("subscribers-1"));

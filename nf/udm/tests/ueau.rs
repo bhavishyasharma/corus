@@ -280,7 +280,7 @@ async fn errors() {
     assert_eq!(err.status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(err.cause(), Some("UNSUPPORTED_AUTHENTICATION_METHOD"));
 
-    core.provision_with(None, json!({ "algorithmId": "tuak" })).await;
+    core.provision_with(None, json!({ "algorithmId": "comp128" })).await;
     let err = problem(core.generate(SUPI, None).await.unwrap_err());
     assert_eq!(err.cause(), Some("UNSUPPORTED_AUTHENTICATION_METHOD"));
 }
@@ -396,6 +396,118 @@ async fn protected_keys() {
     core.store.put(&other, stored).await.unwrap();
     let e = problem(core.generate_at(&ueau, "imsi-001010000000002", None).await.unwrap_err());
     assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// Subscribers with TUAK (TS 35.231), one of them with a K of 256 bits and
+/// its keys protected, and one with parameters of the configuration: 5G-AKA,
+/// EAP-AKA' and IMS AKA vectors, and resynchronisation.
+#[tokio::test]
+async fn tuak() {
+    use corus_crypto::aka::AkaFunctions;
+    use corus_crypto::protection::ProtectionKey;
+    use corus_crypto::tuak::{Parameters, Tuak};
+    use corus_udm::config::{KeyProtection, TuakParameters};
+    use corus_udr::provision::{self, Credentials, OperatorCode};
+
+    let mut core = Core::start().await;
+    let file = std::env::temp_dir().join(format!("corus-udm-tuak-{}.key", std::process::id()));
+    std::fs::write(&file, "0c".repeat(32)).unwrap();
+    let ueau = core
+        .start_udm_with(Config {
+            key_protection: vec![KeyProtection {
+                id: "k1".into(),
+                key_file: file.clone(),
+            }],
+            tuak: vec![TuakParameters {
+                id: "tuak-long-res".into(),
+                res_bits: 128,
+                keccak_iterations: 2,
+            }],
+            ..Default::default()
+        })
+        .await;
+    let key = ProtectionKey::from_file("k1", &file).unwrap();
+
+    let long = Parameters {
+        res_bits: 128,
+        iterations: 2,
+    };
+    for (k, id, parameters, protection) in [
+        (vec![0x2b; 16], None, Parameters::default(), None),
+        (vec![0x2b; 32], None, Parameters::default(), Some(&key)),
+        (vec![0x2b; 32], Some("tuak-long-res".to_string()), long, None),
+    ] {
+        let topc = [0x5c; 32];
+        let usim = Tuak::new(&k, &topc, parameters).unwrap();
+        let mut credentials = Credentials {
+            supi: SUPI.into(),
+            k: hex::encode(&k),
+            opc: OperatorCode::new(None, Some(hex::encode(topc)), id).unwrap(),
+            amf: "8000".into(),
+            sqn: "000000000000".into(),
+            eap_aka_prime: false,
+            akma: false,
+        };
+        provision::add_with(&core.store, &credentials, protection)
+            .await
+            .unwrap();
+
+        // The USIM's part: the SQN and the outputs, once AUTN verifies.
+        let accept = |av: &Value| {
+            let (rand, autn) = (
+                h::<16>(av["rand"].as_str().unwrap()),
+                h::<16>(av["autn"].as_str().unwrap()),
+            );
+            let out = usim.f2345(&rand);
+            let sqn: [u8; 6] = std::array::from_fn(|i| autn[i] ^ out.ak[i]);
+            assert_eq!(usim.f1(&rand, &sqn, &[autn[6], autn[7]]), autn[8..], "MAC-A verifies");
+            (rand, sqn, out)
+        };
+        let av = core.generate_at(&ueau, SUPI, None).await.unwrap()["authenticationVector"].clone();
+        let (rand, _, out) = accept(&av);
+        assert_eq!(out.res.len() * 8, usize::from(parameters.res_bits));
+        let res_star = kdf::res_star(&out.ck, &out.ik, SN, &rand, &out.res);
+        assert_eq!(av["xresStar"], hex::encode(res_star));
+
+        // Resynchronisation: AUTS = (SQN_MS xor AK*) || MAC-S.
+        let (sqn_ms, ak_star) = (sqn_bytes(0x1000), usim.f5_star(&rand));
+        let mut auts: Vec<u8> = (0..6).map(|i| sqn_ms[i] ^ ak_star[i]).collect();
+        auts.extend(usim.f1_star(&rand, &sqn_ms, &[0, 0]));
+        let resync = json!({ "rand": hex::encode(rand), "auts": hex::encode(auts) });
+        let result = core.generate_at(&ueau, SUPI, Some(resync)).await.unwrap();
+        let (_, sqn, _) = accept(&result["authenticationVector"]);
+        assert_eq!(sqn_from_bytes(&sqn), 0x1020);
+
+        let url = format!("{ueau}/{SUPI}/hss-security-information/IMS_AKA/generate-av");
+        let request = json!({ "hssAuthType": "IMS_AKA", "numOfRequestedVectors": 1 });
+        let ims = core
+            .client
+            .post::<_, Value>(&url, &request)
+            .await
+            .unwrap()
+            .body
+            .unwrap();
+        let av = &ims["hssAuthenticationVectors"][0];
+        let (_, _, out) = accept(av);
+        assert_eq!(av["xres"], hex::encode(&out.res));
+
+        credentials.eap_aka_prime = true;
+        provision::add_with(&core.store, &credentials, protection)
+            .await
+            .unwrap();
+        let av = core.generate_at(&ueau, SUPI, None).await.unwrap()["authenticationVector"].clone();
+        let (_, _, out) = accept(&av);
+        assert_eq!(av["xres"], hex::encode(&out.res));
+    }
+
+    std::fs::remove_file(&file).unwrap();
+
+    // A UDM without the parameters, and a subscription without TOPc.
+    let err = problem(core.generate(SUPI, None).await.unwrap_err());
+    assert_eq!(err.cause(), Some("UNSUPPORTED_AUTHENTICATION_METHOD"));
+    core.provision_with(None, json!({ "algorithmId": "TUAK" })).await;
+    let err = problem(core.generate(SUPI, None).await.unwrap_err());
+    assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 /// A provisioned AMF without the separation bit still gives 5G vectors

@@ -92,6 +92,37 @@ fn new_subscriber(supi: &str) -> Value {
     })
 }
 
+/// A subscriber with TUAK and an NAI as its SUPI.
+#[tokio::test]
+async fn tuak_and_nai() {
+    let api = Api::start(SubscriberStore::memory()).await;
+    let supi = "nai-alice@example.com";
+    let mut new = new_subscriber(supi);
+    let both = {
+        new["topc"] = json!("5c".repeat(32));
+        api.send(reqwest::Method::POST, "/subscribers", &new).await
+    };
+    assert_eq!(both.0, StatusCode::BAD_REQUEST);
+    new.as_object_mut().unwrap().remove("opc");
+    let (status, body) = api.send(reqwest::Method::POST, "/subscribers", &new).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let key = Key::new(supi, "authentication-subscription");
+    let stored = api.store.get(&key).await.unwrap().unwrap();
+    assert_eq!(stored["algorithmId"], "tuak");
+    assert_eq!(stored["encTopcKey"], "5c".repeat(32));
+    let (_, all) = api.get(&format!("/subscribers/{supi}")).await;
+    assert!(all["authentication-subscription"].get("encTopcKey").is_none());
+
+    let (status, _) = api
+        .send(
+            reqwest::Method::POST,
+            "/subscribers",
+            &new_subscriber("nai-a/b@example.com"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn needs_a_token() {
     let api = Api::start(SubscriberStore::memory()).await;

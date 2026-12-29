@@ -24,8 +24,35 @@ pub struct Config {
     /// The keys that subscribers' K and OPc are protected with in the UDR,
     /// one `[[key-protection]]` table each.
     pub key_protection: Vec<KeyProtection>,
+    /// Parameters of TUAK besides the ones every UDM has (`tuak`), one
+    /// `[[tuak]]` table each.
+    pub tuak: Vec<TuakParameters>,
     pub uecm: UecmConfig,
     pub sdm: SdmConfig,
+}
+
+/// What an operator chose for the TUAK of some of its USIMs (TS 35.231
+/// §7.2), which subscribers name with their `algorithmId`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct TuakParameters {
+    /// The `algorithmId` of the subscribers with these parameters (TS
+    /// 29.505 `AuthenticationSubscription`). `tuak` changes the default.
+    pub id: String,
+    /// The length of RES: 32, 64 or 128 bits.
+    #[serde(default = "default_res_bits")]
+    pub res_bits: u16,
+    /// How often the Keccak permutation is applied.
+    #[serde(default = "default_iterations")]
+    pub keccak_iterations: u8,
+}
+
+fn default_res_bits() -> u16 {
+    corus_crypto::tuak::Parameters::default().res_bits
+}
+
+fn default_iterations() -> u8 {
+    corus_crypto::tuak::Parameters::default().iterations
 }
 
 /// Operator policy for subscriber data management.

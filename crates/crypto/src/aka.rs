@@ -6,6 +6,63 @@ use subtle::ConstantTimeEq;
 use crate::kdf;
 use crate::milenage::Milenage;
 
+/// The authentication and key generation functions of a subscriber (TS
+/// 33.102 §6.3), with its long-term key: [`Milenage`] or
+/// [`Tuak`](crate::tuak::Tuak).
+pub trait AkaFunctions: Send + Sync {
+    /// f1: the network authentication code MAC-A.
+    fn f1(&self, rand: &[u8; 16], sqn: &[u8; 6], amf: &[u8; 2]) -> [u8; 8];
+    /// f1*: the resynchronisation authentication code MAC-S.
+    fn f1_star(&self, rand: &[u8; 16], sqn: &[u8; 6], amf: &[u8; 2]) -> [u8; 8];
+    /// f2, f3, f4 and f5.
+    fn f2345(&self, rand: &[u8; 16]) -> Outputs;
+    /// f5*: the anonymity key used in resynchronisation.
+    fn f5_star(&self, rand: &[u8; 16]) -> [u8; 6];
+}
+
+/// The outputs of f2, f3, f4 and f5 for one RAND.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Outputs {
+    /// f2: the response RES (32 to 128 bits).
+    pub res: Vec<u8>,
+    /// f3: the cipher key CK.
+    pub ck: [u8; 16],
+    /// f4: the integrity key IK.
+    pub ik: [u8; 16],
+    /// f5: the anonymity key AK.
+    pub ak: [u8; 6],
+}
+
+impl std::fmt::Debug for Outputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Outputs { .. }")
+    }
+}
+
+impl AkaFunctions for Milenage {
+    fn f1(&self, rand: &[u8; 16], sqn: &[u8; 6], amf: &[u8; 2]) -> [u8; 8] {
+        Milenage::f1(self, rand, sqn, amf).0
+    }
+
+    fn f1_star(&self, rand: &[u8; 16], sqn: &[u8; 6], amf: &[u8; 2]) -> [u8; 8] {
+        Milenage::f1(self, rand, sqn, amf).1
+    }
+
+    fn f2345(&self, rand: &[u8; 16]) -> Outputs {
+        let out = Milenage::f2345(self, rand);
+        Outputs {
+            res: out.res.to_vec(),
+            ck: out.ck,
+            ik: out.ik,
+            ak: out.ak,
+        }
+    }
+
+    fn f5_star(&self, rand: &[u8; 16]) -> [u8; 6] {
+        Milenage::f5_star(self, rand)
+    }
+}
+
 /// A 5G home environment authentication vector (TS 33.501 §6.1.3.2.0).
 #[derive(Clone, PartialEq, Eq)]
 pub struct HeAv {
@@ -24,8 +81,14 @@ impl std::fmt::Debug for HeAv {
 
 /// Generate a 5G HE AV for `sqn`, the authentication management field `amf`
 /// and a fresh `rand`, for the given serving network.
-pub fn generate_he_av(m: &Milenage, sqn: &[u8; 6], amf: &[u8; 2], rand: &[u8; 16], serving_network_name: &str) -> HeAv {
-    let (mac_a, _) = m.f1(rand, sqn, amf);
+pub fn generate_he_av(
+    m: &dyn AkaFunctions,
+    sqn: &[u8; 6],
+    amf: &[u8; 2],
+    rand: &[u8; 16],
+    serving_network_name: &str,
+) -> HeAv {
+    let mac_a = m.f1(rand, sqn, amf);
     let out = m.f2345(rand);
     let sqn_xor_ak: [u8; 6] = std::array::from_fn(|i| sqn[i] ^ out.ak[i]);
 
@@ -63,13 +126,13 @@ impl std::fmt::Debug for EapAv {
 
 /// Generate an EAP-AKA' vector, as [`generate_he_av`] for 5G-AKA.
 pub fn generate_eap_av(
-    m: &Milenage,
+    m: &dyn AkaFunctions,
     sqn: &[u8; 6],
     amf: &[u8; 2],
     rand: &[u8; 16],
     serving_network_name: &str,
 ) -> EapAv {
-    let (mac_a, _) = m.f1(rand, sqn, amf);
+    let mac_a = m.f1(rand, sqn, amf);
     let out = m.f2345(rand);
     let sqn_xor_ak: [u8; 6] = std::array::from_fn(|i| sqn[i] ^ out.ak[i]);
     let mut autn = [0u8; 16];
@@ -80,7 +143,7 @@ pub fn generate_eap_av(
     EapAv {
         rand: *rand,
         autn,
-        xres: out.res.to_vec(),
+        xres: out.res,
         ck_prime,
         ik_prime,
     }
@@ -91,7 +154,7 @@ pub fn generate_eap_av(
 #[derive(Clone, PartialEq, Eq)]
 pub struct UmtsAv {
     pub rand: [u8; 16],
-    pub xres: [u8; 8],
+    pub xres: Vec<u8>,
     pub ck: [u8; 16],
     pub ik: [u8; 16],
     pub autn: [u8; 16],
@@ -107,8 +170,8 @@ impl std::fmt::Debug for UmtsAv {
 
 /// Generate a UMTS AV, as [`generate_he_av`] for 5G-AKA but with no key
 /// derivation from CK and IK.
-pub fn generate_umts_av(m: &Milenage, sqn: &[u8; 6], amf: &[u8; 2], rand: &[u8; 16]) -> UmtsAv {
-    let (mac_a, _) = m.f1(rand, sqn, amf);
+pub fn generate_umts_av(m: &dyn AkaFunctions, sqn: &[u8; 6], amf: &[u8; 2], rand: &[u8; 16]) -> UmtsAv {
+    let mac_a = m.f1(rand, sqn, amf);
     let out = m.f2345(rand);
     let mut autn = [0u8; 16];
     for i in 0..6 {
@@ -140,10 +203,10 @@ impl std::error::Error for InvalidAuts {}
 /// Verify a resynchronisation token AUTS = (SQN_MS ⊕ AK*) ‖ MAC-S sent by the
 /// UE for `rand`, and return the UE's SQN_MS (TS 33.102 §6.3.3, §6.3.5).
 /// MAC-S is computed with the dummy AMF 0x0000.
-pub fn resync(m: &Milenage, rand: &[u8; 16], auts: &[u8; 14]) -> Result<[u8; 6], InvalidAuts> {
+pub fn resync(m: &dyn AkaFunctions, rand: &[u8; 16], auts: &[u8; 14]) -> Result<[u8; 6], InvalidAuts> {
     let ak_star = m.f5_star(rand);
     let sqn_ms: [u8; 6] = std::array::from_fn(|i| auts[i] ^ ak_star[i]);
-    let (_, mac_s) = m.f1(rand, &sqn_ms, &[0, 0]);
+    let mac_s = m.f1_star(rand, &sqn_ms, &[0, 0]);
     if bool::from(mac_s.ct_eq(&auts[6..14])) {
         Ok(sqn_ms)
     } else {
@@ -258,6 +321,34 @@ mod tests {
         assert_eq!(resync(&m, &rand, &auts), Ok(sqn_ms));
 
         auts[13] ^= 1;
+        assert_eq!(resync(&m, &rand, &auts), Err(InvalidAuts));
+    }
+
+    /// The home network and a USIM with TUAK, with RES of 128 bits.
+    #[test]
+    fn tuak_vectors() {
+        use crate::tuak::{Parameters, Tuak};
+        let parameters = Parameters {
+            res_bits: 128,
+            iterations: 1,
+        };
+        let m = Tuak::new(&[0x2b; 32], &[0x55; 32], parameters).unwrap();
+        let (sqn, amf, rand) = (h("000000000a40"), h("8000"), [7; 16]);
+        let out = m.f2345(&rand);
+        let av = generate_he_av(&m, &sqn, &amf, &rand, SN);
+        assert_eq!(av.xres_star, kdf::res_star(&out.ck, &out.ik, SN, &rand, &out.res));
+        assert_eq!(av.autn[8..], m.f1(&rand, &sqn, &amf));
+        assert_eq!(generate_eap_av(&m, &sqn, &amf, &rand, SN).xres.len(), 16);
+        assert_eq!(generate_umts_av(&m, &sqn, &amf, &rand).xres, out.res);
+
+        let ak_star = m.f5_star(&rand);
+        let mut auts = [0u8; 14];
+        for i in 0..6 {
+            auts[i] = sqn[i] ^ ak_star[i];
+        }
+        auts[6..].copy_from_slice(&m.f1_star(&rand, &sqn, &[0, 0]));
+        assert_eq!(resync(&m, &rand, &auts), Ok(sqn));
+        auts[6] ^= 1;
         assert_eq!(resync(&m, &rand, &auts), Err(InvalidAuts));
     }
 

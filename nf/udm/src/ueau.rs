@@ -10,9 +10,9 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
-use corus_crypto::aka::{self, next_sqn, sqn_bytes, sqn_from_bytes};
+use corus_crypto::aka::{self, AkaFunctions, next_sqn, sqn_bytes, sqn_from_bytes};
 use corus_crypto::milenage::Milenage;
-use corus_crypto::protection::ProtectionKeys;
+use corus_crypto::tuak::Tuak;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
     AuthEvent, AuthenticationInfoRequest, AuthenticationInfoResult, AuthenticationSubscription, AvImsGbaEapAka,
@@ -22,7 +22,7 @@ use http::{HeaderMap, StatusCode, Uri, header};
 use serde_json::json;
 
 use crate::udr::Update;
-use crate::{Udm, suci};
+use crate::{Keys, Udm, suci};
 
 /// API name and version in request paths.
 pub const BASE_PATH: &str = "/nudm-ueau/v1";
@@ -78,7 +78,7 @@ async fn generate_auth_data(
     let amf = [credentials.amf[0] | 0x80, credentials.amf[1]];
     if credentials.eap_aka_prime {
         let av = aka::generate_eap_av(
-            &credentials.milenage,
+            &*credentials.functions,
             &sqn_bytes(sqn),
             &amf,
             &rand,
@@ -103,7 +103,7 @@ async fn generate_auth_data(
             .map_err(|e| SbiError::new(Cause::SystemFailure, format!("building the result: {e}")));
     }
     let av = aka::generate_he_av(
-        &credentials.milenage,
+        &*credentials.functions,
         &sqn_bytes(sqn),
         &amf,
         &rand,
@@ -174,7 +174,7 @@ async fn generate_hss_av(
     let amf = [credentials.amf[0] & 0x7f, credentials.amf[1]];
     let mut vectors = Vec::with_capacity(sqns.len());
     for &sqn in &sqns {
-        let av = aka::generate_umts_av(&credentials.milenage, &sqn_bytes(sqn), &amf, &fresh_rand()?);
+        let av = aka::generate_umts_av(&*credentials.functions, &sqn_bytes(sqn), &amf, &fresh_rand()?);
         let av = json!({
             "avType": "IMS_AKA",
             "rand": hex::encode(av.rand),
@@ -212,7 +212,8 @@ enum Use {
 }
 
 struct Credentials {
-    milenage: Milenage,
+    /// MILENAGE or TUAK, with the subscriber's keys.
+    functions: Box<dyn AkaFunctions>,
     amf: [u8; 2],
     /// EAP-AKA', not 5G-AKA.
     eap_aka_prime: bool,
@@ -247,7 +248,7 @@ async fn claim_sqns(
             .authentication_subscription(supi)
             .await?
             .ok_or_else(|| user_not_found(supi))?;
-        let credentials = credentials(supi, &subscription, usage, &udm.keys.protection)?;
+        let credentials = credentials(supi, &subscription, usage, &udm.keys)?;
         let stored = subscription
             .sequence_number
             .as_ref()
@@ -267,7 +268,7 @@ async fn claim_sqns(
                     return Err(SbiError::new(Cause::MandatoryIeIncorrect, "invalid RAND or AUTS")
                         .with_invalid_param("/resynchronizationInfo", "invalid RAND or AUTS"));
                 };
-                let sqn_ms = aka::resync(&credentials.milenage, &rand, &auts).map_err(|_| {
+                let sqn_ms = aka::resync(&*credentials.functions, &rand, &auts).map_err(|_| {
                     tracing::warn!(%supi, "AUTS does not verify");
                     authentication_rejected("AUTS does not verify")
                 })?;
@@ -306,26 +307,57 @@ fn long_term_key(
     subscription: &AuthenticationSubscription,
     name: &str,
     value: Option<&str>,
-    protection: &ProtectionKeys,
-) -> Result<[u8; 16], SbiError> {
+    keys: &Keys,
+) -> Result<Vec<u8>, SbiError> {
     let value = value.ok_or_else(|| bad_subscription(supi, &format!("no {name}")))?;
     let Some(id) = &subscription.protection_parameter_id else {
-        return hex_array(value).ok_or_else(|| bad_subscription(supi, &format!("invalid {name}")));
+        return hex::decode(value).map_err(|_| bad_subscription(supi, &format!("invalid {name}")));
     };
-    let key = protection
+    let key = keys
+        .protection
         .get(id)
         .ok_or_else(|| bad_subscription(supi, &format!("protected with {id}, a key this UDM does not have")))?;
     key.open(supi, name, value)
-        .map_err(|e| bad_subscription(supi, &format!("{name}: {e}")))?
-        .try_into()
-        .map_err(|_| bad_subscription(supi, &format!("{name} is not 128 bits")))
+        .map_err(|e| bad_subscription(supi, &format!("{name}: {e}")))
+}
+
+/// The authentication functions that the subscription's `algorithmId`
+/// names, with its keys: MILENAGE, also without one, or TUAK with a set of
+/// parameters.
+fn functions(
+    supi: &str,
+    subscription: &AuthenticationSubscription,
+    keys: &Keys,
+) -> Result<Box<dyn AkaFunctions>, SbiError> {
+    let key = |name, value: &Option<String>| long_term_key(supi, subscription, name, value.as_deref(), keys);
+    let wrong_length = |name: &str, bits| bad_subscription(supi, &format!("{name} is not {bits} bits"));
+    let algorithm = subscription.algorithm_id.as_deref().unwrap_or("milenage");
+    let algorithm = algorithm.to_ascii_lowercase();
+    if algorithm == "milenage" {
+        let k = key("encPermanentKey", &subscription.enc_permanent_key)?;
+        let opc = key("encOpcKey", &subscription.enc_opc_key)?;
+        return Ok(Box::new(Milenage::new(
+            &k.try_into().map_err(|_| wrong_length("encPermanentKey", "128"))?,
+            &opc.try_into().map_err(|_| wrong_length("encOpcKey", "128"))?,
+        )));
+    }
+    let parameters = keys
+        .tuak
+        .get(&algorithm)
+        .ok_or_else(|| unsupported_method(format!("algorithm {algorithm} is not MILENAGE or a TUAK of this UDM")))?;
+    let k = key("encPermanentKey", &subscription.enc_permanent_key)?;
+    let topc = key("encTopcKey", &subscription.enc_topc_key)?;
+    let topc = topc.try_into().map_err(|_| wrong_length("encTopcKey", "256"))?;
+    Tuak::new(&k, &topc, *parameters)
+        .map(|tuak| Box::new(tuak) as _)
+        .map_err(|_| wrong_length("encPermanentKey", "128 or 256"))
 }
 
 fn credentials(
     supi: &str,
     subscription: &AuthenticationSubscription,
     usage: Use,
-    protection: &ProtectionKeys,
+    keys: &Keys,
 ) -> Result<Credentials, SbiError> {
     let method = subscription.authentication_method.to_string();
     let eap_aka_prime = method == "EAP_AKA_PRIME";
@@ -334,16 +366,7 @@ fn credentials(
             "authentication method {method} is not supported yet"
         )));
     }
-    if let Some(algorithm) = &subscription.algorithm_id
-        && !algorithm.eq_ignore_ascii_case("milenage")
-    {
-        return Err(unsupported_method(format!(
-            "algorithm {algorithm} is not supported; only MILENAGE is"
-        )));
-    }
-    let key = |name, value: &Option<String>| long_term_key(supi, subscription, name, value.as_deref(), protection);
-    let k = key("encPermanentKey", &subscription.enc_permanent_key)?;
-    let opc = key("encOpcKey", &subscription.enc_opc_key)?;
+    let functions = functions(supi, subscription, keys)?;
     let amf = match &subscription.authentication_management_field {
         Some(amf) => hex_array(&amf.to_string()).ok_or_else(|| bad_subscription(supi, "invalid AMF"))?,
         None => [0x80, 0x00],
@@ -356,7 +379,7 @@ fn credentials(
             .map_or_else(|| "0".to_string(), |r| r.to_string())
     });
     Ok(Credentials {
-        milenage: Milenage::new(&k, &opc),
+        functions,
         amf,
         eap_aka_prime,
         akma,
