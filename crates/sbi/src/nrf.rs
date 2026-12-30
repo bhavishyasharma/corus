@@ -563,6 +563,16 @@ pub fn subscriber_params(
     params
 }
 
+/// The discovery parameter for NFs in `plmn` (TS 29.510 §6.2.3.2.3.1), as
+/// of a subscriber's home PLMN ([`SbiClient::home_plmn`]).
+pub fn in_plmn(plmn: &crate::interconnect::PlmnDomain) -> (&'static str, String) {
+    let (mcc, mnc) = plmn.parts();
+    (
+        "target-plmn-list",
+        serde_json::json!([{ "mcc": mcc, "mnc": mnc }]).to_string(),
+    )
+}
+
 /// A query parameter value, percent-encoded (RFC 3986 unreserved
 /// characters kept).
 pub fn percent(value: &str) -> String {

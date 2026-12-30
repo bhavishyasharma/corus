@@ -220,6 +220,18 @@ pub(crate) enum UecmFailure {
     Failed(anyhow::Error),
 }
 
+/// The AUSF does not let this network serve the UE (TS 33.501 §6.1.2).
+#[derive(Debug)]
+pub(crate) struct ServingNetworkNotAuthorized;
+
+impl std::fmt::Display for ServingNetworkNotAuthorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the home network does not authorize this serving network")
+    }
+}
+
+impl std::error::Error for ServingNetworkNotAuthorized {}
+
 /// The AUSF's answer to an EAP packet from the UE.
 pub(crate) enum EapAnswer {
     /// Another EAP request for the UE.
@@ -740,21 +752,36 @@ impl Amf {
         at.api_root()
     }
 
-    async fn udm_api_root(&self) -> anyhow::Result<String> {
-        if let Some(root) = &self.config.udm.api_root {
-            return Ok(root.trim_end_matches('/').to_string());
-        }
-        let nrf = self.nrf.as_ref().context("no NRF")?;
-        nrf.discover_api_root("UDM", "AMF", "nudm-sdm")
+    /// The UDM of a subscriber: for a roaming UE, in its home PLMN (TS
+    /// 23.501 §6.3.8), found through the NRFs; else configured, or
+    /// discovered.
+    async fn udm_api_root(&self, supi: &str) -> anyhow::Result<String> {
+        self.find_udm(supi, "nudm-sdm")
             .await?
             .context("no UDM found through the NRF")
+    }
+
+    /// [`Self::udm_api_root`], for `service`; `None` if there is no UDM.
+    async fn find_udm(&self, supi: &str, service: &str) -> anyhow::Result<Option<String>> {
+        let home = self.client.home_plmn(supi).await;
+        if let (None, Some(root)) = (&home, &self.config.udm.api_root) {
+            return Ok(Some(root.trim_end_matches('/').to_string()));
+        }
+        let Some(nrf) = self.nrf.as_ref() else {
+            return Ok(None);
+        };
+        let params = match &home {
+            Some(plmn) => vec![corus_sbi::nrf::in_plmn(plmn), ("supi", supi.to_string())],
+            None => Vec::new(),
+        };
+        Ok(nrf.discover_api_root_with("UDM", "AMF", service, &params).await?)
     }
 
     /// Pass the UE's acknowledgement of steering of roaming information or
     /// a UE parameters update to the UDM (Nudm_SDM_Info, TS 29.503
     /// §5.2.2.6.2, §5.2.2.6.3): `resource` `sor-ack` or `upu-ack`.
     pub(crate) async fn udm_acknowledge(&self, supi: &str, resource: &str, body: &Value) -> anyhow::Result<()> {
-        let root = self.udm_api_root().await?;
+        let root = self.udm_api_root(supi).await?;
         self.client
             .put::<_, Value>(&format!("{root}/nudm-sdm/v2/{supi}/am-data/{resource}"), body)
             .await
@@ -771,19 +798,11 @@ impl Amf {
         pei: Option<&str>,
         initial: bool,
     ) -> Result<(), UecmFailure> {
-        let root = match &self.config.udm.api_root {
-            Some(root) => root.trim_end_matches('/').to_string(),
-            None => {
-                let nrf = self
-                    .nrf
-                    .as_ref()
-                    .ok_or_else(|| UecmFailure::NoUdm(anyhow::anyhow!("no NRF")))?;
-                nrf.discover_api_root("UDM", "AMF", "nudm-uecm")
-                    .await
-                    .map_err(|e| UecmFailure::Failed(anyhow::anyhow!(e)))?
-                    .ok_or_else(|| UecmFailure::NoUdm(anyhow::anyhow!("no UDM found through the NRF")))?
-            }
-        };
+        let root = self
+            .find_udm(supi, "nudm-uecm")
+            .await
+            .map_err(UecmFailure::Failed)?
+            .ok_or_else(|| UecmFailure::NoUdm(anyhow::anyhow!("no UDM configured, or found through an NRF")))?;
         let mut registration = json!({
             "amfInstanceId": self.nf_instance_id.to_string(),
             "deregCallbackUri": format!("{}/namf-callback/v1/{supi}/dereg-notify", self.sbi_api_root()),
@@ -841,7 +860,7 @@ impl Amf {
     /// `purgeFlag` in this AMF's registration (TS 29.503 §5.3.2.4.2), so
     /// that the UDM no longer takes this AMF to serve the UE.
     pub(crate) async fn purge_at_udm(&self, supi: &str) -> anyhow::Result<()> {
-        let root = self.udm_api_root().await?;
+        let root = self.udm_api_root(supi).await?;
         let patch = json!({ "guami": self.guami_json(), "purgeFlag": true });
         self.client
             .merge_patch::<_, Value>(
@@ -861,7 +880,7 @@ impl Amf {
     /// timer, rather than dropped by the AMF that serves it.
     pub(crate) async fn ue_registered_elsewhere(&self, supi: &str, initial: bool) -> Option<ue::Deregistration> {
         let registration = async {
-            let root = self.udm_api_root().await?;
+            let root = self.udm_api_root(supi).await?;
             let url = format!("{root}/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access");
             match self.client.get::<Value>(&url).await {
                 Ok(r) => Ok(r.body.unwrap_or_default()),
@@ -917,7 +936,7 @@ impl Amf {
     /// selection data (Nudm_SDM_Subscribe, TS 29.503 §5.2.2.3): the
     /// subscription's URI.
     pub(crate) async fn sdm_subscribe(&self, supi: &str) -> anyhow::Result<String> {
-        let root = self.udm_api_root().await?;
+        let root = self.udm_api_root(supi).await?;
         let g = &self.config.guami;
         let resource = |data: &str| format!("{root}/nudm-sdm/v2/{supi}/{data}");
         let body = json!({
@@ -955,7 +974,7 @@ impl Amf {
     /// The UE's subscription (Nudm_SDM, TS 29.503 §5.2.2.2): `None` if the UDM
     /// has no access and mobility data for it.
     pub(crate) async fn subscription(&self, supi: &str) -> anyhow::Result<Option<ue::subscription::Subscription>> {
-        let root = self.udm_api_root().await?;
+        let root = self.udm_api_root(supi).await?;
         let g = &self.config.guami;
         let plmn = format!("{{\"mcc\":\"{}\",\"mnc\":\"{}\"}}", g.mcc, g.mnc);
         let plmn: String = plmn
@@ -980,14 +999,17 @@ impl Amf {
         Ok(Some(ue::subscription::Subscription::from_json(&am, selection.as_ref())))
     }
 
-    /// The AUSF for a subscriber (TS 23.501 §6.3.4): configured, or else
-    /// discovered by the SUCI's routing indicator or the SUPI.
+    /// The AUSF for a subscriber (TS 23.501 §6.3.4): for a roaming UE, in
+    /// its home PLMN; else configured, or else discovered. It is discovered
+    /// by the SUCI's routing indicator or the SUPI.
     async fn ausf_api_root(&self, supi_or_suci: &str) -> anyhow::Result<String> {
-        if let Some(root) = &self.config.ausf.api_root {
+        let home = self.client.home_plmn(supi_or_suci).await;
+        if let (None, Some(root)) = (&home, &self.config.ausf.api_root) {
             return Ok(root.trim_end_matches('/').to_string());
         }
         let nrf = self.nrf.as_ref().context("no NRF")?;
-        let params = corus_sbi::nrf::subscriber_params(supi_or_suci, None, None);
+        let mut params = corus_sbi::nrf::subscriber_params(supi_or_suci, None, None);
+        params.extend(home.as_ref().map(corus_sbi::nrf::in_plmn));
         nrf.discover_api_root_with("AUSF", "AMF", "nausf-auth", &params)
             .await?
             .context("no AUSF found through the NRF")
@@ -1009,7 +1031,12 @@ impl Amf {
             .client
             .post(&format!("{root}/nausf-auth/v1/ue-authentications"), &info)
             .await
-            .map_err(describe)?
+            .map_err(|e| match e {
+                ClientError::Problem(p) if p.cause() == Some("SERVING_NETWORK_NOT_AUTHORIZED") => {
+                    ServingNetworkNotAuthorized.into()
+                }
+                e => describe(e),
+            })?
             .body
             .context("empty authentication context")?;
         if ctx["authType"] == "EAP_AKA_PRIME" {

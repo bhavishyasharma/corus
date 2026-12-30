@@ -13,6 +13,10 @@ pub struct Config {
     /// serving network name of one of them (TS 33.501 §6.1.2). Empty: any
     /// name is taken, with a warning at start.
     pub plmn_list: Vec<Plmn>,
+    /// The visited PLMNs whose SEAFs may authenticate this network's
+    /// subscribers, by way of the SEPP. If not given, any PLMN whose SEPP
+    /// is a partner of this one's.
+    pub roaming_partners: Option<Vec<Plmn>>,
     /// The NRF to register with and discover the UDM through.
     pub nrf: Option<NrfConfig>,
     pub udm: UdmConfig,

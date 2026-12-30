@@ -391,3 +391,30 @@ async fn a_udm_refusing_uecm_rejects_the_registration() {
     assert_eq!(ue.read(&reject.nas).body, GmmBody::RegistrationReject { cause: 11 });
     gnb.expect_release().await;
 }
+
+/// The AUSF does not let this network serve the UE (TS 33.501 §6.1.2): the
+/// UE is told, to look for another.
+#[tokio::test]
+async fn a_serving_network_the_home_does_not_authorize() {
+    let (l, root) = listener().await;
+    let ausf = corus_ausf::Config {
+        plmn_list: vec![corus_ausf::config::Plmn {
+            mcc: "999".into(),
+            mnc: "99".into(),
+        }],
+        ..Default::default()
+    };
+    tokio::spawn(corus_ausf::serve(l, ausf, std::future::pending()));
+    let core = Core::start_with_amf_tweak(Box::new(move |c| c.ausf.api_root = Some(root))).await;
+    let mut gnb = core.connect().await;
+    assert!(is_ng_setup_response(&gnb.ng_setup("001", "01").await));
+    let mut ue = Ue::new(0);
+    gnb.initial_ue_message(RAN_ID, ue.registration_request().encode().unwrap())
+        .await;
+    let dl = gnb.downlink().await;
+    let reject = ue.read(&dl.nas);
+    assert!(
+        matches!(reject.body, GmmBody::RegistrationReject { cause: 73 }),
+        "{reject:?}"
+    );
+}

@@ -313,8 +313,12 @@ When an NF lands, move it to "Done" with the commit, and update
   FQDN to the SEPP that the NRF says reaches it.
 - **Done (step 3):** NFs discover another PLMN's NFs, and get access
   tokens for them, through both PLMNs' NRFs.
-- **Not yet:** roaming UEs (step 4), its package and the k8s test (5); PRINS, telescopic
-  FQDNs, topology hiding, SNPNs.
+- **Done (step 4, first part):** a roaming UE registers with a visited
+  AMF, authenticated and authorized by its home AUSF and UDM, which notify
+  the AMF through the SEPPs.
+- **Not yet:** roaming UEs' PDU sessions (step 4, second part), its
+  package and the k8s test (5); PRINS, telescopic FQDNs, topology hiding,
+  SNPNs.
 
 ## Analytics
 

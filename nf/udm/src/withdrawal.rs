@@ -177,7 +177,8 @@ pub(crate) async fn send_deregistration(
     bound: Option<(&str, &str)>,
     notification: &Value,
 ) -> Result<(), corus_sbi::client::ClientError> {
-    let send = |uri: String| async move { udm.client.post::<_, Value>(&uri, notification).await };
+    let client = &udm.client.callback("Nudm_UECM_DeregistrationNotification", 1);
+    let send = |uri: String| async move { client.post::<_, Value>(&uri, notification).await };
     match &udm.nrf {
         Some(nrf) if bound.is_some() => nrf.send_callback(callback, bound, "UDM", send).await,
         _ => send(callback.to_string()).await,

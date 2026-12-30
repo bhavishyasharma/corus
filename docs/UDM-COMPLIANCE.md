@@ -460,6 +460,5 @@ AUSF A8, A9, AMF F8, F9), and `udmInfo` in the NF profile (AUSF A5).
   registration: no NF needs them yet.
 - EPS interworking (PGW-C+SMF info, `drFlag`, `eps5GsMobilityWoN26`):
   waits on AMF F6 and SMF F11.
-- Roaming (serving PLMN checks against roaming partners, SEPP): AUSF A13.
 - CAG and `subscribed-snssais-ack`, `cag-ack`, disaster roaming, SNPN
   credentials holders.

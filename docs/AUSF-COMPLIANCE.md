@@ -28,8 +28,7 @@ the items for what changed.)
   SEPP for visited networks yet; and when the request carries
   `3gpp-Sbi-Originating-Network-Id` (TS 29.500), its PLMN must
   match the name's. Otherwise: 403 `SERVING_NETWORK_NOT_AUTHORIZED`, and
-  the UDM is not asked for a vector. Roaming partners come with the SEPP
-  (NF roadmap #17).
+  the UDM is not asked for a vector. Roaming partners: A13.
   Done: the PLMNs are `plmnInfoList` (`plmn-list` in TOML); with none
   configured any name is taken, with a warning at start.
 - [x] **A2** Keep K_AUSF (TS 33.501 §6.14, §6.15; TS 33.535 §6.1): after a
@@ -76,8 +75,8 @@ the items for what changed.)
   `UdmFunction.udmInfo` (TS 28.541). The AUSF asks by the routing
   indicator the AMF gave or the SUCI's, or the SUPI, and the AMF's
   `udmGroupId`; the UDM it got the vector from gets the result and any
-  resynchronisation. SUCIs of type NAI too (UDM D20). Not done:
-  `target-plmn-list` for the home PLMN (A13).
+  resynchronisation. SUCIs of type NAI too (UDM D20). For a roaming UE,
+  this AUSF is in the home PLMN, and finds its own UDM (A13).
 - [x] **A6** AUSF selection (TS 23.501 §6.3.4, TS 29.510 `AusfInfo`): the
   AUSF advertises `ausfInfo` (`groupId`, `supiRanges`, `routingIndicators`)
   and the NRF matches `routing-indicator`, `group-id-list` and `supi`
@@ -169,8 +168,14 @@ the items for what changed.)
   Done by the AKMA work for the MMTel AS (6e4bdac, ADR 0023): the AAnF,
   the UDM's `akmaInd`, and the AUSF's registration after a successful
   5G-AKA or EAP-AKA' authentication (configured or discovered AAnF).
-- [ ] **A13** Roaming: visited serving networks in A1, and UDM
-  discovery in another PLMN. Comes with step 4 of the SEPP (ADR 0025).
+- [x] **A13** Roaming (step 4 of the SEPP, ADR 0025): visited serving
+  networks in A1.
+  Done: the AUSF takes a visited PLMN's serving network name from a
+  request that comes from that PLMN (`3gpp-Sbi-Originating-Network-Id`)
+  by way of a SEPP; with `roaming-partners` (vendor data), only of those
+  PLMNs. A visited network's deregistration drops only what was
+  authenticated for it. UDM discovery needs no `target-plmn-list`: the
+  AUSF is in the UE's home PLMN, as its UDM is.
 - Not planned until their NFs exist: 5G-RG and FN-RG authentication
   (`/rg-authentications`, W-AGF, NF roadmap #20); ProSe authentication
   (`/prose-authentications`, #25); NSWO (`nswoInd`, MSK); EAP-TLS and

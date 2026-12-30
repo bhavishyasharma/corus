@@ -171,13 +171,14 @@ pub fn router(ausf: Arc<Ausf>) -> Router {
 /// §6.1.3.2 steps 5–6, §6.1.3.1 step 4).
 async fn authenticate(
     State(ausf): State<Arc<Ausf>>,
+    client: corus_sbi::server::ClientIdentity,
     headers: HeaderMap,
     uri: Uri,
     Json(info): Json<AuthenticationInfo>,
 ) -> Result<Response, SbiError> {
     let serving_network_name = info.serving_network_name.to_string();
     let supi_or_suci = info.supi_or_suci.to_string();
-    if let Err(e) = crate::serving_network::authorize(&ausf.config.plmn_list, &headers, &serving_network_name) {
+    if let Err(e) = crate::serving_network::authorize(&ausf.config, &client, &headers, &serving_network_name) {
         tracing::warn!(%supi_or_suci, serving_network_name, "serving network not authorized");
         return Err(e);
     }
@@ -511,18 +512,32 @@ async fn remove(State(ausf): State<Arc<Ausf>>, Path(id): Path<String>) -> Result
 
 /// `POST /ue-authentications/deregister` (Nausf_UEAuthentication_Deregister,
 /// TS 29.509): the UE is deregistered; the AUSF drops its K_AUSF and its
-/// authentications in progress. 404 when it has neither.
+/// authentications in progress. 404 when it has neither. A visited network
+/// has only what was authenticated for it.
 async fn deregister(
     State(ausf): State<Arc<Ausf>>,
+    headers: HeaderMap,
     Json(info): Json<DeregistrationInfo>,
 ) -> Result<StatusCode, SbiError> {
     let supi = info.supi.to_string();
-    let had_key = ausf.keys.forget(&supi).await.map_err(store_error)?;
-    let ids = ausf.store.ids_of(STORAGE, &supi).await.map_err(store_error)?;
-    for id in &ids {
-        ausf.store.delete(STORAGE, id).await.map_err(store_error)?;
+    let may = |serving_network_name: &str| crate::serving_network::may_act_on(&headers, serving_network_name);
+    let mut had_key = false;
+    if let Some(kept) = ausf.keys.get(&supi).await.map_err(store_error)?
+        && may(&kept.serving_network_name)?
+    {
+        had_key = ausf.keys.forget(&supi).await.map_err(store_error)?;
     }
-    let had_contexts = !ids.is_empty();
+    let mut had_contexts = false;
+    for id in ausf.store.ids_of(STORAGE, &supi).await.map_err(store_error)? {
+        if let Ok(id) = id.parse::<Uuid>()
+            && let Some((ctx, _)) = ausf.load_context(id).await?
+            && !may(&ctx.serving_network_name)?
+        {
+            continue;
+        }
+        ausf.store.delete(STORAGE, &id).await.map_err(store_error)?;
+        had_contexts = true;
+    }
     if !(had_key || had_contexts) {
         return Err(SbiError::new(
             Cause::Other(StatusCode::NOT_FOUND, "CONTEXT_NOT_FOUND".into()),

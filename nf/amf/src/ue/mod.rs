@@ -75,6 +75,7 @@ mod gmm_cause {
     pub const MESSAGE_TYPE_NON_EXISTENT: u8 = 97;
     pub const MESSAGE_TYPE_NOT_COMPATIBLE: u8 = 98;
     pub const PROTOCOL_ERROR: u8 = 111;
+    pub const SERVING_NETWORK_NOT_AUTHORIZED: u8 = 73;
     pub const PAYLOAD_NOT_FORWARDED: u8 = 90;
     pub const DNN_NOT_SUPPORTED_IN_SLICE: u8 = 91;
 }
@@ -1041,10 +1042,23 @@ impl Ue {
         // A resynchronisation, and an identification, each start a new
         // attempt.
         for _ in 0..3 {
-            let ctx = self.amf.ausf_authenticate(&subject, &serving_network_name, resync.take()).await.map_err(|e| {
-                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "authentication at the AUSF failed");
-                Abort::Release(cause::authentication_failure())
-            })?;
+            let started = self
+                .amf
+                .ausf_authenticate(&subject, &serving_network_name, resync.take())
+                .await;
+            let ctx = match started {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "authentication at the AUSF failed");
+                    // The UE is to look for another network (TS 24.501
+                    // §5.5.1.2.5), unless it goes on unauthenticated.
+                    if e.is::<crate::ServingNetworkNotAuthorized>() && !self.unauthenticated_allowed() {
+                        self.reject_registration(gmm_cause::SERVING_NETWORK_NOT_AUTHORIZED)
+                            .await?;
+                    }
+                    return Err(Abort::Release(cause::authentication_failure()));
+                }
+            };
             let answer = match ctx {
                 crate::AuthContext::FiveGAka(ctx) => match self.five_g_aka(ksi, &ctx).await? {
                     Attempt::Done(supi, kseaf) => return self.authenticated(ksi, supi, kseaf),

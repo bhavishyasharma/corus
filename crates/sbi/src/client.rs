@@ -37,6 +37,9 @@ pub struct SbiClient {
 /// §5.2.3.2.4).
 pub const TARGET_API_ROOT: &str = "3gpp-sbi-target-apiroot";
 
+/// Says that a request is a callback, and which (TS 29.500 §5.2.3.2.3).
+pub const CALLBACK: &str = "3gpp-sbi-callback";
+
 /// A successful response: status, headers, and the decoded body if there was one.
 #[derive(Debug)]
 pub struct SbiResponse<T> {
@@ -194,6 +197,25 @@ impl SbiClient {
         let mut client = self.clone();
         client.extra.push((name, value));
         client
+    }
+
+    /// This client, for a notification or callback of type `name` (TS
+    /// 29.500 Annex B) of an API of major version `version`: SCPs, and the
+    /// SEPPs between PLMNs, know it by that.
+    pub fn callback(&self, name: &str, version: u8) -> Self {
+        let value = match version {
+            1 => name.to_string(),
+            v => format!("{name}; apiversion={v}"),
+        };
+        self.with_header(header::HeaderName::from_static(CALLBACK), value)
+    }
+
+    /// The home PLMN of a subscriber (a SUPI or SUCI), if it is another
+    /// than this NF's that a SEPP reaches: its UDM and AUSF are there (TS
+    /// 23.501 §6.3.4, §6.3.8). A subscriber of a PLMN no SEPP reaches is
+    /// taken as this network's.
+    pub async fn home_plmn(&self, supi_or_suci: &str) -> Option<crate::interconnect::PlmnDomain> {
+        self.outside.as_ref()?.home(supi_or_suci).await
     }
 
     /// The SCP requests go through, if any.

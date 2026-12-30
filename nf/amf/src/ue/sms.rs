@@ -16,7 +16,7 @@ const BASE_PATH: &str = "/nsmsf-sms/v2";
 impl Ue {
     /// Whether the UDM has the UE subscribed to SMS (sms-data).
     async fn sms_subscribed(&self, supi: &str) -> bool {
-        let Ok(root) = self.amf.udm_api_root().await else {
+        let Ok(root) = self.amf.udm_api_root(supi).await else {
             return false;
         };
         match self

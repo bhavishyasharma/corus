@@ -835,3 +835,57 @@ async fn the_smsf_registers_for_3gpp_access() {
     current.delete::<Value>(&url).await.unwrap();
     assert_eq!(problem(client.get::<Value>(&url).await.unwrap_err()).0, 404);
 }
+
+/// An AMF registers for its own PLMN only, if it comes from another; its
+/// notifications say what they are (TS 29.500 §5.2.3.2.3), for the SEPPs.
+#[tokio::test]
+async fn an_amf_of_another_plmn() {
+    let (uecm, client, _stops) = start().await;
+    let url = format!("{uecm}/{SUPI}/registrations/amf-3gpp-access");
+    let (tx, mut callbacks) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().fallback(move |headers: http::HeaderMap| {
+        let _ = tx.send(
+            headers
+                .get("3gpp-sbi-callback")
+                .map(|v| v.to_str().unwrap().to_string()),
+        );
+        async { http::StatusCode::NO_CONTENT }
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let amf = format!("http://{}/dereg", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await });
+    let registration = |id: u8, mnc: &str| {
+        json!({
+            "amfInstanceId": format!("5f8e7c1a-0000-4000-8000-00000000000{id}"),
+            "deregCallbackUri": amf,
+            "guami": { "plmnId": { "mcc": "001", "mnc": mnc }, "amfId": "cafe00" },
+            "ratType": "NR",
+        })
+    };
+    let from = |origin: &str| {
+        client.with_header(
+            http::HeaderName::from_static("3gpp-sbi-originating-network-id"),
+            origin.into(),
+        )
+    };
+    for (origin, mnc) in [("001-03", "02"), ("001-02", "01"), ("nonsense", "02")] {
+        let e = from(origin)
+            .put::<_, Value>(&url, &registration(1, mnc))
+            .await
+            .unwrap_err();
+        assert_eq!(problem(e).0, 403, "{origin}");
+    }
+    from("001-02")
+        .put::<_, Value>(&url, &registration(1, "02"))
+        .await
+        .unwrap();
+    // It is told of the next one.
+    client.put::<_, Value>(&url, &registration(2, "01")).await.unwrap();
+    let callback = tokio::time::timeout(std::time::Duration::from_secs(5), callbacks.recv())
+        .await
+        .expect("the old AMF is told");
+    assert_eq!(
+        callback.unwrap().as_deref(),
+        Some("Nudm_UECM_DeregistrationNotification")
+    );
+}

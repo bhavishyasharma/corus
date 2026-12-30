@@ -848,7 +848,7 @@ async fn data_changed(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> S
         let binding = bound
             .as_ref()
             .and_then(|(nf, set)| corus_sbi::binding::bound(nf, Some(set)));
-        let client = udm.client.routed(binding.as_ref());
+        let client = udm.client.routed(binding.as_ref()).callback("Nudm_SDM_Notification", 2);
         let send = |uri: String| {
             let (client, notification) = (&client, &notification);
             async move { client.post::<_, Value>(&uri, notification).await }

@@ -2,50 +2,41 @@
 //! the requesting SEAF is entitled to the serving network name it sent,
 //! before asking the UDM for a vector.
 //!
-//! The serving networks it takes are the PLMNs it serves. A request that
-//! came from another PLMN (`3gpp-Sbi-Originating-Network-Id`, TS 29.500)
-//! must name that PLMN. Visited networks need a SEPP, which
-//! corus does not have yet.
+//! The serving networks it takes are the PLMNs it serves, and, for requests
+//! that the SEPP brings from them, visited PLMNs: a request says which PLMN
+//! it comes from (`3gpp-Sbi-Originating-Network-Id`, TS 29.500), which the
+//! SEPPs verify, and must name that one.
 
+use corus_sbi::interconnect::{PlmnDomain, originating_plmn};
+use corus_sbi::server::ClientIdentity;
 use corus_sbi::{Cause, SbiError};
 use http::{HeaderMap, StatusCode};
 
-use crate::config::Plmn;
+use crate::config::{Config, Plmn};
 
 /// The header naming the PLMN a request came from (TS 29.500).
 pub use corus_sbi::interconnect::ORIGINATING_NETWORK_ID;
 
-/// The MCC and three-digit MNC of a serving network name
-/// (`5G:mnc<MNC>.mcc<MCC>.3gppnetwork.org`, TS 24.501 §9.12.1, with an
-/// optional `:<NID>` for an SNPN).
-fn plmn_of(serving_network_name: &str) -> Option<(&str, &str)> {
-    let rest = serving_network_name.strip_prefix("5G:mnc")?;
-    let (mnc, rest) = rest.split_once(".mcc")?;
-    let (mcc, rest) = rest.split_once('.')?;
-    let rest = rest.strip_prefix("3gppnetwork.org")?;
-    if !(rest.is_empty() || rest.starts_with(':')) {
-        return None;
+/// The PLMN of a serving network name (`5G:mnc<MNC>.mcc<MCC>.3gppnetwork.org`,
+/// TS 24.501 §9.12.1, with an optional `:<NID>` for an SNPN).
+fn plmn_of(serving_network_name: &str) -> Option<PlmnDomain> {
+    let name = serving_network_name.strip_prefix("5G:")?;
+    let name = name.split_once(':').map_or(name, |(name, _)| name);
+    name.starts_with("mnc").then(|| PlmnDomain::of_fqdn(name))?
+}
+
+/// The PLMN a request came from, if it says; an error if that is none.
+fn origin(headers: &HeaderMap) -> Result<Option<PlmnDomain>, SbiError> {
+    let Some(value) = headers.get(ORIGINATING_NETWORK_ID) else {
+        return Ok(None);
+    };
+    match value.to_str().ok().and_then(originating_plmn) {
+        Some(plmn) => Ok(Some(plmn)),
+        None => Err(not_authorized(format!(
+            "{} is not a PLMN's ID",
+            String::from_utf8_lossy(value.as_bytes())
+        ))),
     }
-    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
-    (digits(mcc, 3) && digits(mnc, 3)).then_some((mcc, mnc))
-}
-
-/// Whether `plmn` is the PLMN of the name's MCC and three-digit MNC.
-fn is(plmn: &Plmn, mcc: &str, mnc: &str) -> bool {
-    plmn.mcc == mcc && format!("{:0>3}", plmn.mnc) == mnc
-}
-
-/// The PLMN of a `3gpp-Sbi-Originating-Network-Id` value: `<mcc>-<mnc>`,
-/// then an optional NID and `; src: ...`.
-fn originating(value: &str) -> Option<Plmn> {
-    let id = value.split(';').next()?.trim();
-    let mut parts = id.split('-');
-    let (mcc, mnc) = (parts.next()?, parts.next()?);
-    let digits = |s: &str, n: &[usize]| n.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
-    (digits(mcc, &[3]) && digits(mnc, &[2, 3])).then(|| Plmn {
-        mcc: mcc.to_string(),
-        mnc: mnc.to_string(),
-    })
 }
 
 fn not_authorized(detail: String) -> SbiError {
@@ -55,36 +46,67 @@ fn not_authorized(detail: String) -> SbiError {
     )
 }
 
-/// Check the serving network name against the PLMNs served (none: any) and
-/// the PLMN the request came from, if it says.
-pub fn authorize(served: &[Plmn], headers: &HeaderMap, serving_network_name: &str) -> Result<(), SbiError> {
-    let Some((mcc, mnc)) = plmn_of(serving_network_name) else {
+fn listed(plmns: &[Plmn], plmn: &PlmnDomain) -> bool {
+    plmns
+        .iter()
+        .any(|p| PlmnDomain::new(&p.mcc, &p.mnc).as_ref() == Some(plmn))
+}
+
+/// Check the serving network name: of a PLMN served (none configured: any),
+/// or of the visited PLMN that the request came from by way of `client`, if
+/// that is a roaming partner (none configured: any whose SEPP is).
+pub fn authorize(
+    config: &Config,
+    client: &ClientIdentity,
+    headers: &HeaderMap,
+    serving_network_name: &str,
+) -> Result<(), SbiError> {
+    let Some(plmn) = plmn_of(serving_network_name) else {
         return Err(not_authorized(format!(
             "{serving_network_name} is not a PLMN's serving network name"
         )));
     };
-    if !served.is_empty() && !served.iter().any(|p| is(p, mcc, mnc)) {
+    let origin = origin(headers)?;
+    if let Some(origin) = origin.as_ref().filter(|o| **o != plmn) {
+        return Err(not_authorized(format!(
+            "a request from {origin} may not use {serving_network_name}"
+        )));
+    }
+    if config.plmn_list.is_empty() || listed(&config.plmn_list, &plmn) {
+        return Ok(());
+    }
+    // Only a SEPP (or an SCP that got it from one) brings requests from
+    // other PLMNs.
+    let relayed = match client {
+        ClientIdentity::Certificate(identity) => identity.is_relay(),
+        ClientIdentity::Cleartext => true,
+        ClientIdentity::Anonymous => false,
+    };
+    if origin.is_none() || !relayed {
         return Err(not_authorized(format!(
             "{serving_network_name} is not a network this AUSF serves"
         )));
     }
-    if let Some(value) = headers.get(ORIGINATING_NETWORK_ID) {
-        let from = value.to_str().ok().and_then(originating);
-        if !from.is_some_and(|p| is(&p, mcc, mnc)) {
-            return Err(not_authorized(format!(
-                "a request from {} may not use {serving_network_name}",
-                String::from_utf8_lossy(value.as_bytes())
-            )));
-        }
+    if config.roaming_partners.as_ref().is_some_and(|p| !listed(p, &plmn)) {
+        return Err(not_authorized(format!("{plmn} is not a roaming partner")));
     }
     Ok(())
 }
 
+/// Whether a request may act on what was authenticated for
+/// `serving_network_name`: one from another PLMN only if that is its own.
+pub fn may_act_on(headers: &HeaderMap, serving_network_name: &str) -> Result<bool, SbiError> {
+    Ok(origin(headers)?.is_none_or(|origin| plmn_of(serving_network_name) == Some(origin)))
+}
+
 #[cfg(test)]
 mod tests {
+    use corus_sbi::tls::Identity;
+
     use super::*;
 
     const SN: &str = "5G:mnc001.mcc001.3gppnetwork.org";
+    const VISITED: &str = "5G:mnc002.mcc001.3gppnetwork.org";
 
     fn plmn(mcc: &str, mnc: &str) -> Plmn {
         Plmn {
@@ -93,10 +115,21 @@ mod tests {
         }
     }
 
+    fn serving(plmns: &[Plmn]) -> Config {
+        Config {
+            plmn_list: plmns.to_vec(),
+            ..Default::default()
+        }
+    }
+
     fn from(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(ORIGINATING_NETWORK_ID, value.parse().unwrap());
         headers
+    }
+
+    fn check(config: &Config, headers: &HeaderMap, name: &str) -> Result<(), SbiError> {
+        authorize(config, &ClientIdentity::Cleartext, headers, name)
     }
 
     fn refused(result: Result<(), SbiError>) -> bool {
@@ -107,33 +140,70 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(plmn_of(SN), Some(("001", "001")));
+        assert_eq!(plmn_of(SN), PlmnDomain::new("001", "001"));
         assert_eq!(
             plmn_of("5G:mnc456.mcc123.3gppnetwork.org:000007ED9D3"),
-            Some(("123", "456"))
+            PlmnDomain::new("123", "456")
         );
-        assert_eq!(plmn_of("5G:mnc01.mcc001.3gppnetwork.org"), None);
-        assert_eq!(plmn_of("5G:mnc001.mcc001.3gppnetwork.org.evil"), None);
-        assert_eq!(plmn_of("5G:NSWO"), None);
+        for none in [
+            "5G:mnc01.mcc001.3gppnetwork.org",
+            "5G:mnc001.mcc001.3gppnetwork.org.evil",
+            "5G:evil.mnc001.mcc001.3gppnetwork.org",
+            "5G:NSWO",
+        ] {
+            assert_eq!(plmn_of(none), None, "{none}");
+        }
     }
 
     #[test]
     fn served_plmns() {
-        let served = [plmn("001", "01"), plmn("310", "260")];
+        let served = serving(&[plmn("001", "01"), plmn("310", "260")]);
         let none = HeaderMap::new();
-        assert!(authorize(&served, &none, SN).is_ok(), "a two-digit MNC padded");
-        assert!(authorize(&served, &none, "5G:mnc260.mcc310.3gppnetwork.org").is_ok());
-        assert!(refused(authorize(&served, &none, "5G:mnc002.mcc001.3gppnetwork.org")));
-        assert!(authorize(&[], &none, "5G:mnc002.mcc001.3gppnetwork.org").is_ok());
+        assert!(check(&served, &none, SN).is_ok(), "a two-digit MNC padded");
+        assert!(check(&served, &none, "5G:mnc260.mcc310.3gppnetwork.org").is_ok());
+        assert!(refused(check(&served, &none, VISITED)));
+        assert!(check(&serving(&[]), &none, VISITED).is_ok());
     }
 
     #[test]
     fn originating_network() {
-        let served = [plmn("001", "01")];
-        assert!(authorize(&served, &from("001-01"), SN).is_ok());
-        assert!(authorize(&served, &from("001-001; src: SEPP"), SN).is_ok());
-        assert!(refused(authorize(&served, &from("002-01"), SN)));
-        assert!(refused(authorize(&served, &from("garbage"), SN)));
-        assert!(refused(authorize(&[], &from("002-01"), SN)));
+        let served = serving(&[plmn("001", "01")]);
+        assert!(check(&served, &from("001-01"), SN).is_ok());
+        assert!(check(&served, &from("001-001; src: SEPP"), SN).is_ok());
+        assert!(refused(check(&served, &from("002-01"), SN)));
+        assert!(refused(check(&served, &from("garbage"), SN)));
+        assert!(refused(check(&serving(&[]), &from("002-01"), SN)));
+    }
+
+    #[test]
+    fn visited_networks() {
+        let mut home = serving(&[plmn("001", "01")]);
+        assert!(check(&home, &from("001-02"), VISITED).is_ok());
+        assert!(refused(check(&home, &from("001-03"), VISITED)), "not its own");
+        home.roaming_partners = Some(vec![plmn("001", "03")]);
+        assert!(refused(check(&home, &from("001-02"), VISITED)));
+        home.roaming_partners = Some(vec![plmn("001", "02")]);
+        assert!(check(&home, &from("001-02"), VISITED).is_ok());
+        // Over TLS, by way of a SEPP; not an AMF that says it is visited.
+        let by = |nf_type: &str| {
+            let client = ClientIdentity::Certificate(
+                Identity {
+                    nf_instance_id: None,
+                    nf_types: vec![nf_type.into()],
+                    dns_names: vec![],
+                }
+                .into(),
+            );
+            authorize(&home, &client, &from("001-02"), VISITED)
+        };
+        assert!(by("SEPP").is_ok());
+        assert!(refused(by("AMF")));
+    }
+
+    #[test]
+    fn what_a_visited_network_authenticated() {
+        assert!(may_act_on(&HeaderMap::new(), SN).unwrap());
+        assert!(may_act_on(&from("001-02"), VISITED).unwrap());
+        assert!(!may_act_on(&from("001-02"), SN).unwrap());
     }
 }

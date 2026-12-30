@@ -61,6 +61,8 @@ corus-eir = { path = "../eir" }
 corus-nssf = { path = "../nssf" }
 corus-chf = { path = "../chf" }
 corus-smsf = { path = "../smsf" }
+corus-sepp = { path = "../sepp" }
+corus-sbi = { workspace = true, features = ["test-pki"] }
 corus-gtpu = { path = "../../crates/gtpu" }
 corus-pfcp = { path = "../../crates/pfcp" }
 corus-smf = { path = "../smf" }

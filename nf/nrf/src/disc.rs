@@ -448,7 +448,8 @@ impl Search {
             || plmns.iter().any(|plmn| {
                 self.target_plmns
                     .iter()
-                    .any(|t| plmn["mcc"] == t["mcc"] && plmn["mnc"] == t["mnc"])
+                    // 01 and 001 are the same MNC in the FQDNs that say it.
+                    .any(|t| plmn == t || domain_of(plmn).is_some_and(|p| domain_of(t) == Some(p)))
             })
     }
 

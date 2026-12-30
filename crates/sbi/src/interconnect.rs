@@ -343,6 +343,17 @@ impl Outside {
         PlmnDomain::of_fqdn(host).filter(|p| !self.own.contains(p))
     }
 
+    /// The home PLMN of a subscriber (SUPI or SUCI), if it is another that
+    /// a SEPP reaches.
+    pub(crate) async fn home(&self, supi_or_suci: &str) -> Option<PlmnDomain> {
+        for plmn in homes(&self.own, supi_or_suci) {
+            if self.sepp(&plmn).await.is_some() {
+                return Some(plmn);
+            }
+        }
+        None
+    }
+
     /// The apiRoot of a SEPP that reaches `plmn`, if the NRF has one.
     /// Boxed: the query is a request within one of the same client type.
     pub(crate) fn sepp<'a>(
@@ -382,6 +393,39 @@ impl Outside {
         }
         None
     }
+}
+
+/// What the home PLMN of a subscriber may be, if it is none of `own`: a
+/// SUCI names it, and an NAI's realm may (TS 23.003 §28.7.2). An IMSI does
+/// not say whether its MNC has two digits or three, so it gives both; no
+/// two PLMNs' IDs begin alike.
+fn homes(own: &[PlmnDomain], supi_or_suci: &str) -> Vec<PlmnDomain> {
+    let not_own = |plmn: Option<PlmnDomain>| plmn.filter(|p| !own.contains(p)).into_iter().collect();
+    if let Some(suci) = crate::suci::Suci::parse(supi_or_suci) {
+        return not_own(match suci.home_network.split_once('-') {
+            Some((mcc, mnc)) if suci.supi_type == 0 => PlmnDomain::new(mcc, mnc),
+            _ => PlmnDomain::of_fqdn(suci.home_network),
+        });
+    }
+    if let Some(nai) = supi_or_suci.strip_prefix("nai-") {
+        return not_own(nai.rsplit_once('@').and_then(|(_, realm)| PlmnDomain::of_fqdn(realm)));
+    }
+    let Some(imsi) = supi_or_suci.strip_prefix("imsi-") else {
+        return Vec::new();
+    };
+    let begins = |plmn: &PlmnDomain| {
+        let (mcc, mnc) = plmn.parts();
+        let two_digits = mnc.strip_prefix('0');
+        imsi.strip_prefix(mcc)
+            .is_some_and(|rest| rest.starts_with(mnc) || two_digits.is_some_and(|m| rest.starts_with(m)))
+    };
+    if own.iter().any(begins) {
+        return Vec::new();
+    }
+    [3..5, 3..6]
+        .into_iter()
+        .filter_map(|mnc| PlmnDomain::new(imsi.get(..3)?, imsi.get(mnc)?))
+        .collect()
 }
 
 #[cfg(test)]
@@ -493,6 +537,38 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(o.origin(), "001-001");
+    }
+
+    #[test]
+    fn home_plmns() {
+        let plmn = |mcc: &str, mnc: &str| PlmnDomain::new(mcc, mnc).unwrap();
+        let own = [plmn("999", "70"), plmn("310", "260")];
+        for at_home in [
+            "suci-0-999-70-0-0-0-0000000001",
+            "imsi-999700000000001",
+            "imsi-310260000000001",
+            "nai-robot@5gc.mnc070.mcc999.3gppnetwork.org",
+            // Of no PLMN that they name.
+            "nai-robot@my-plant.example",
+            "suci-1-my-plant.example-0-0-0-robot",
+            "imei-350000000000006",
+            "imsi-99",
+        ] {
+            assert_eq!(homes(&own, at_home), [], "{at_home}");
+        }
+        assert_eq!(homes(&own, "suci-0-999-71-0-0-0-0000000001"), [plmn("999", "71")]);
+        assert_eq!(
+            homes(&own, "suci-1-5gc.mnc071.mcc999.3gppnetwork.org-0-0-0-robot"),
+            [plmn("999", "71")]
+        );
+        assert_eq!(
+            homes(&own, "nai-robot@5gc.mnc071.mcc999.3gppnetwork.org"),
+            [plmn("999", "71")]
+        );
+        assert_eq!(
+            homes(&own, "imsi-310410000000001"),
+            [plmn("310", "41"), plmn("310", "410")]
+        );
     }
 
     #[test]

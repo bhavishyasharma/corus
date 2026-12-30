@@ -7,7 +7,7 @@
 //!   `nFSrvGroupId` as the profile's `groupId`).
 //! - The NRF: found from `plmnInfoList` (TS 23.003 §28.3.2.3).
 //! - The home network, named in A-KIDs: the first PLMN of `plmnInfoList`.
-//! - Vendor data `corus-ausf`: a serving SCP, the UDM's, AAnF's and
+//! - Vendor data `corus-ausf`: a serving SCP, `roaming-partners`, the UDM's, AAnF's and
 //!   UDSF's addresses, the authentication lifetime.
 
 use corus_mns::host::{self, BoxFuture, Context, Function};
@@ -22,6 +22,8 @@ use crate::config::{AanfConfig, Config, HomeNetwork, Plmn, SbiConfig, UdmConfig,
 pub struct VsData {
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
+    /// The visited PLMNs whose SEAFs may authenticate subscribers here.
+    pub roaming_partners: Option<Vec<Plmn>>,
     pub udm: UdmConfig,
     pub aanf: AanfConfig,
     /// Seconds an authentication waits for the UE's answer.
@@ -78,6 +80,7 @@ impl Function for Ausf {
         let sap = host::sbi_sap(ctx.function)?;
         Ok(Config {
             plmn_list: plmns(attributes(ctx.function).get("plmnInfoList"))?,
+            roaming_partners: vs.roaming_partners,
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },

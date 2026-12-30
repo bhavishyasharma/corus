@@ -324,8 +324,9 @@ async fn restore_pcscf(State(udm): State<Arc<Udm>>, Json(body): Json<Value>) -> 
         notification["failedPcscf"] = body["failedPcscf"].clone();
     }
     let mut taken = false;
+    let client = udm.client.callback("Nudm_UECM_PCSCFRestorationNotification", 1);
     for target in &targets {
-        match udm.client.post::<_, Value>(target, &notification).await {
+        match client.post::<_, Value>(target, &notification).await {
             Ok(_) => taken = true,
             Err(e) => tracing::warn!(%supi, %target, error = %e, "P-CSCF restoration notification failed"),
         }
@@ -384,6 +385,7 @@ async fn register(
         };
         SbiError::new(cause, format!("Amf3GppAccessRegistration: {e}"))
     })?;
+    from_its_plmn(&headers, &body["guami"]["plmnId"])?;
     let used = Features::negotiate(&mut body, feature::SUPPORTED);
     admit(&udm, &supi, &body, used).await?;
     let origin = origin(&headers, &uri);
@@ -465,6 +467,27 @@ fn amf_binding(registration: &Value) -> Option<(String, String)> {
     Some((
         amf.to_string(),
         crate::sdm_subscriptions::guami_set(&registration["guami"])?,
+    ))
+}
+
+/// A request that comes from another PLMN (`3gpp-Sbi-Originating-Network-Id`,
+/// which the SEPPs verify) registers an NF of that PLMN, `plmn`, not of a
+/// third.
+fn from_its_plmn(headers: &HeaderMap, plmn: &Value) -> Result<(), SbiError> {
+    let Some(origin) = headers.get(corus_sbi::interconnect::ORIGINATING_NETWORK_ID) else {
+        return Ok(());
+    };
+    let origin = origin.to_str().ok().and_then(corus_sbi::interconnect::originating_plmn);
+    let (mcc, mnc) = (
+        plmn["mcc"].as_str().unwrap_or_default(),
+        plmn["mnc"].as_str().unwrap_or_default(),
+    );
+    if origin.is_some() && origin == corus_sbi::interconnect::PlmnDomain::new(mcc, mnc) {
+        return Ok(());
+    }
+    Err(SbiError::without_cause(
+        StatusCode::FORBIDDEN,
+        format!("the request does not come from PLMN {mcc}-{mnc}"),
     ))
 }
 
