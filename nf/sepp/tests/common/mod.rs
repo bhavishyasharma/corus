@@ -129,6 +129,7 @@ impl Network {
                 plmns: vec![plmn(partner.mnc)],
                 purposes: ROAMING.map(str::to_string).to_vec(),
                 initiate: true,
+                prins: false,
                 max_requests_per_second: None,
             }],
             nrf: None,

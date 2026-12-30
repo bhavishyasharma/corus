@@ -2,28 +2,46 @@
 //! N32-f has (here TLS), which PLMNs each SEPP stands for, and what the
 //! connection may be used for. It also tears N32-f down (feature NFTLST).
 //!
+//! With PRINS, the SEPPs then agree on keys ([`crate::prins`]) with the
+//! parameter exchange (§5.2.3), which is done again before the keys are
+//! used up. A context is ended with §5.2.4's procedure, and a message that
+//! could not be processed is told of with §5.2.5's.
+//!
 //! Each side of a context has an ID (`n32HandshakeId`) that the other puts
 //! in its N32-f requests (`3gpp-Sbi-N32-Handshake-Id`, §5.3.3.2).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use corus_sbi::client::{ClientError, DEFAULT_TIMEOUT, SbiClient};
+use corus_sbi::client::{DEFAULT_TIMEOUT, SbiClient};
 use corus_sbi::features::Features;
 use corus_sbi::interconnect::PlmnDomain;
-use corus_sbi::server::ClientIdentity;
+use corus_sbi::server::{ClientIdentity, ConnectionKey, Exported};
+use corus_sbi::tls::Identity;
 use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::{IntendedN32Purpose, SecNegotiateReqData, SecNegotiateRspData};
+use corus_sbi_models::{
+    IntendedN32Purpose, N32fContextInfo, N32fErrorInfo, SecNegotiateReqData, SecNegotiateRspData, SecParamExchReqData,
+    SecParamExchRspData,
+};
 use http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::config::{DEFAULT_PURPOSES, Plmn, domains};
+use crate::n32c::{Connection, Failure};
+use crate::prins::{self, N32fContext, Role, Suite};
 use crate::{PeerState, Sepp};
 
 pub const EXCHANGE_CAPABILITY: &str = "/n32c-handshake/v1/exchange-capability";
+pub const EXCHANGE_PARAMS: &str = "/n32c-handshake/v1/exchange-params";
+pub const N32F_TERMINATE: &str = "/n32c-handshake/v1/n32f-terminate";
+pub const N32F_ERROR: &str = "/n32c-handshake/v1/n32f-error";
+
+/// Both SEPPs started; the other's request goes on (TS 29.573 §6.1.6.3).
+const ONGOING: &str = "N32C_EXCHANGE_CAPABILITY_ONGOING";
+const COLLISION: &str = "SECURITY_PARAM_EXCHANGE_COLLISION";
 
 /// The features this SEPP supports (TS 29.573 §6.1.7): tearing down N32-f
 /// (NFTLST) and the peer's N32-f FQDN and port (SNDN32F).
@@ -33,6 +51,10 @@ const FEATURES: Features = Features::of(&[NFTLST, SNDN32F]);
 
 /// How long a stopping SEPP waits to tell its peers.
 const FAREWELL: Duration = Duration::from_secs(2);
+
+/// How long to wait for the peer's own handshake to complete, when it is
+/// the one to go on.
+const THEIRS: Duration = Duration::from_secs(3);
 
 /// What two SEPPs agreed on (TS 33.501 §13.1.2): the correlated N32-f
 /// connections' context.
@@ -57,6 +79,14 @@ pub struct N32Context {
     pub api_root: String,
     /// The N32-f connections: closed with the context.
     pub(crate) client: SbiClient,
+    /// With PRINS, the keys.
+    pub prins: Option<prins::Contexts>,
+}
+
+/// The protection agreed with a peer, by its name in the negotiation: the
+/// configured one, and never the other instead (TS 33.501 §13.1.2).
+fn protection(peer: &PeerState) -> &'static str {
+    if peer.config.prins { "PRINS" } else { "TLS" }
 }
 
 fn new_id() -> String {
@@ -65,11 +95,10 @@ fn new_id() -> String {
     id.iter().map(|b| format!("{b:02X}")).collect()
 }
 
+const NOT_ALLOWED: &str = "NEGOTIATION_NOT_ALLOWED";
+
 fn not_allowed(detail: impl Into<String>) -> SbiError {
-    SbiError::new(
-        Cause::Other(StatusCode::FORBIDDEN, "NEGOTIATION_NOT_ALLOWED".into()),
-        detail,
-    )
+    SbiError::new(Cause::Other(StatusCode::FORBIDDEN, NOT_ALLOWED.into()), detail)
 }
 
 /// The peer cannot be reached over N32 (TS 29.500 Table 5.2.7.4-1).
@@ -146,13 +175,14 @@ impl Sepp {
             terminates: said.features.has(NFTLST),
             api_root: format!("https://{host}:{port}"),
             client,
+            prins: peer.config.prins.then(prins::Contexts::default),
         })
     }
 
     fn established(&self, peer: &PeerState, context: N32Context) -> Arc<N32Context> {
         tracing::info!(
             peer = %peer.config.fqdn, plmns = ?context.plmns, purposes = ?context.purposes,
-            n32f = %context.api_root, "N32 context established (TLS)"
+            n32f = %context.api_root, "N32 context established ({})", protection(peer)
         );
         let context = Arc::new(context);
         peer.set_context(Some(context.clone()));
@@ -176,42 +206,59 @@ pub async fn context(sepp: &Sepp, peer: &PeerState) -> Result<Arc<N32Context>, S
     if let Some(context) = peer.context() {
         return Ok(context);
     }
-    peer.awaiting.store(true, Ordering::Release);
-    let negotiated = negotiate(sepp, peer).await;
-    peer.awaiting.store(false, Ordering::Release);
-    match negotiated {
-        Ok(context) => Ok(sepp.established(peer, context)),
-        // Both started: the peer goes on with its own request (§5.2.2),
-        // which may have been answered already.
-        Err(e) => peer.context().ok_or(e),
+    match negotiate(sepp, peer).await {
+        Ok(context) => Ok(context),
+        Err(e) => {
+            // Both started: the peer goes on with its own request (§5.2.2,
+            // §5.2.3.2).
+            let theirs = if collided(&e) {
+                peer.context_within(THEIRS).await
+            } else {
+                peer.context()
+            };
+            theirs.ok_or_else(|| unreachable(format!("the handshake with {}: {}", peer.config.fqdn, e.why)))
+        }
     }
 }
 
-/// POST `body` to the peer on a connection of its own, which N32-c is
-/// (TS 29.573 §4.3.2.4): closed when done.
-async fn post(sepp: &Sepp, peer: &PeerState, body: &Value) -> Result<SecNegotiateRspData, String> {
-    let client = SbiClient::with_tls(DEFAULT_TIMEOUT, Some(&sepp.tls)).map_err(|e| e.to_string())?;
-    let url = format!("https://{}:{}{EXCHANGE_CAPABILITY}", peer.config.fqdn, peer.config.port);
-    let body = serde_json::to_vec(body).expect("JSON serializes");
-    let (status, _, answer) = client
-        .send_raw(http::Method::POST, &url, Some((corus_sbi::APPLICATION_JSON, body)), &[])
-        .await
-        .map_err(|e| describe(&e))?;
-    if status != StatusCode::OK {
-        let problem: Value = serde_json::from_slice(&answer).unwrap_or_default();
-        return Err(format!("{status} {}", problem["cause"].as_str().unwrap_or_default()));
-    }
-    let answer: SecNegotiateRspData = corus_sbi::parse_json(&answer).map_err(|e| format!("a malformed answer: {e}"))?;
+fn collided(failure: &Failure) -> bool {
+    matches!(failure.cause.as_deref(), Some(ONGOING | COLLISION))
+}
+
+/// `POST /exchange-capability` on `link`.
+async fn say(link: &mut Connection, peer: &PeerState, body: &Value) -> Result<SecNegotiateRspData, Failure> {
+    let answer = link.post(EXCHANGE_CAPABILITY, body).await?;
+    let answer: SecNegotiateRspData = parse(&answer)?;
     if !answer.sender.eq_ignore_ascii_case(&peer.config.fqdn) {
-        return Err(format!("the answer is from {}", *answer.sender));
+        return Err(format!("the answer is from {}", *answer.sender).into());
     }
     Ok(answer)
 }
 
+fn parse<T: serde::de::DeserializeOwned>(answer: &[u8]) -> Result<T, Failure> {
+    corus_sbi::parse_json(answer).map_err(|e| format!("a malformed answer: {e}").into())
+}
+
+/// Set while a request of this SEPP's awaits its answer.
+struct Awaiting<'a>(&'a AtomicBool);
+
+impl<'a> Awaiting<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Awaiting(flag)
+    }
+}
+
+impl Drop for Awaiting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// An error with its causes: TLS's reasons are among them.
-pub(crate) fn describe(error: &ClientError) -> String {
+pub(crate) fn describe(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
-    let mut source = std::error::Error::source(error);
+    let mut source = error.source();
     while let Some(e) = source {
         let e_text = e.to_string();
         if !text.contains(&e_text) {
@@ -227,7 +274,7 @@ fn capability(c: &corus_sbi_models::SecurityCapability) -> String {
 }
 
 /// Security capability negotiation, as the initiating SEPP.
-async fn negotiate(sepp: &Sepp, peer: &PeerState) -> Result<N32Context, SbiError> {
+async fn negotiate(sepp: &Sepp, peer: &PeerState) -> Result<Arc<N32Context>, Failure> {
     let fqdn = &peer.config.fqdn;
     let our_id = new_id();
     let purposes: Vec<Value> = peer
@@ -238,26 +285,29 @@ async fn negotiate(sepp: &Sepp, peer: &PeerState) -> Result<N32Context, SbiError
         .collect();
     let mut request = json!({
         "sender": sepp.config.fqdn,
-        "supportedSecCapabilityList": ["TLS"],
-        "3GppSbiTargetApiRootSupported": true,
+        "supportedSecCapabilityList": [protection(peer)],
         "n32HandshakeId": our_id,
         "plmnIdList": sepp.config.plmns,
         "targetPlmnId": peer.config.plmns[0],
         "intendedUsagePurpose": purposes,
         "supportedFeatures": FEATURES,
     });
+    if !peer.config.prins {
+        request["3GppSbiTargetApiRootSupported"] = json!(true);
+    }
     if let Some(port) = sepp.config.n32.port {
         request["senderN32fPortList"] = json!([port]);
     }
-    let answer = post(sepp, peer, &request)
-        .await
-        .map_err(|e| unreachable(format!("the handshake with {fqdn}: {e}")))?;
-    let refuse = |why: &str| unreachable(format!("the handshake with {fqdn}: {why}"));
-    if capability(&answer.selected_sec_capability) != "TLS" {
-        return Err(refuse("it did not select TLS"));
+    let mut link = Connection::open(sepp, peer).await?;
+    let answer = {
+        let _awaiting = Awaiting::new(&peer.awaiting);
+        say(&mut link, peer, &request).await?
+    };
+    if capability(&answer.selected_sec_capability) != protection(peer) {
+        return Err(format!("it did not select {}", protection(peer)).into());
     }
-    if answer.x3gpp_sbi_target_api_root_supported != Some(true) {
-        return Err(refuse("it does not support 3gpp-Sbi-Target-apiRoot"));
+    if !peer.config.prins && answer.x3gpp_sbi_target_api_root_supported != Some(true) {
+        return Err("it does not support 3gpp-Sbi-Target-apiRoot".into());
     }
     // Without purposes in the answer, those that need no naming.
     let allowed: Vec<String> = if answer.allowed_usage_purpose.is_empty() {
@@ -273,7 +323,7 @@ async fn negotiate(sepp: &Sepp, peer: &PeerState) -> Result<N32Context, SbiError
         .cloned()
         .collect();
     if purposes.is_empty() {
-        return Err(refuse("it allows no purpose"));
+        return Err("it allows no purpose".into());
     }
     let said = Said {
         plmn_ids: plmn_ids(&answer.plmn_id_list),
@@ -289,8 +339,274 @@ async fn negotiate(sepp: &Sepp, peer: &PeerState) -> Result<N32Context, SbiError
         purposes,
         certificate_plmns: sepp.anchors.server_plmns(fqdn),
     };
-    sepp.context_with(peer, said, our_id)
-        .map_err(|e| refuse(e.problem.detail.as_deref().unwrap_or_default()))
+    let context = sepp
+        .context_with(peer, said, our_id)
+        .map_err(|e| e.problem.detail.unwrap_or_default())?;
+    if context.prins.is_none() {
+        return Ok(sepp.established(peer, context));
+    }
+    let install = |new| {
+        if let Some(keys) = &context.prins {
+            keys.renew(new);
+        }
+        sepp.established(peer, context)
+    };
+    agree_on_keys(sepp, peer, &mut link, install).await
+}
+
+/// The state of the parameter exchange with a peer, under one lock: both
+/// SEPPs must end up with the same keys, whatever crosses on the way.
+#[derive(Debug, Default)]
+pub(crate) struct Exchange {
+    /// What the peer's `exchange-capability` agreed on, until its
+    /// `exchange-params`.
+    agreed: Option<N32Context>,
+    /// Whether this SEPP's request awaits its answer.
+    awaiting: bool,
+    /// Whether the peer's was taken meanwhile.
+    crossed: bool,
+}
+
+/// This SEPP's request awaits its answer, until this is dropped.
+struct Exchanging<'a>(&'a PeerState);
+
+impl<'a> Exchanging<'a> {
+    fn new(peer: &'a PeerState) -> Self {
+        let mut exchange = peer.exchange();
+        (exchange.awaiting, exchange.crossed) = (true, false);
+        Exchanging(peer)
+    }
+}
+
+impl Drop for Exchanging<'_> {
+    fn drop(&mut self) {
+        self.0.exchange().awaiting = false;
+    }
+}
+
+/// How often the parameters are exchanged again, when both SEPPs' requests
+/// were taken.
+const ATTEMPTS: usize = 3;
+
+/// The parameter exchange, as the initiating SEPP: `install`s a new N32-f
+/// context, with keys from `link`.
+async fn agree_on_keys<T>(
+    sepp: &Sepp,
+    peer: &PeerState,
+    link: &mut Connection,
+    install: impl FnOnce(N32fContext) -> T,
+) -> Result<T, Failure> {
+    let master = link.key.clone().ok_or("PRINS needs TLS 1.3 on N32-c")?;
+    for _ in 0..ATTEMPTS {
+        let our_id = new_id();
+        let request = json!({
+            "n32fContextId": our_id,
+            "jweCipherSuiteList": Suite::ALL.map(Suite::name),
+            "jwsCipherSuiteList": [prins::SIGNATURE],
+            "sender": sepp.config.fqdn,
+        });
+        let _exchanging = Exchanging::new(peer);
+        let answer: SecParamExchRspData = parse(&link.post(EXCHANGE_PARAMS, &request).await?)?;
+        if let Some(sender) = &answer.sender
+            && !sender.eq_ignore_ascii_case(&peer.config.fqdn)
+        {
+            return Err(format!("the answer is from {}", **sender).into());
+        }
+        let suite = Suite::select(answer.selected_jwe_cipher_suite.as_slice())
+            .ok_or("it selected no JWE cipher suite that was offered")?;
+        if answer.selected_jws_cipher_suite.as_deref() != Some(prins::SIGNATURE) {
+            return Err(format!("it did not select {}", prins::SIGNATURE).into());
+        }
+        let their_id = answer.n32f_context_id.to_string();
+        let new = N32fContext::new(Role::Initiator, suite, &master, our_id, their_id);
+        // Installed before the peer's next request is looked at.
+        let mut exchange = peer.exchange();
+        if !exchange.crossed {
+            exchange.agreed = None;
+            return Ok(install(new));
+        }
+        // Each SEPP took the other's request, the peer when it was not
+        // awaiting its answer: before it sent its own, or after. Which one
+        // it took last is not known here, so once more: now the peer either
+        // refuses, awaiting its answer, and its request stands, or it takes
+        // this one last.
+    }
+    Err("its requests keep crossing this SEPP's".into())
+}
+
+/// New keys with `peer`, on a new connection: the old ones are nearly used
+/// up. Without them the context goes on as it is, unless the peer has none.
+pub async fn renew(sepp: &Sepp, peer: &PeerState) {
+    let _negotiating = peer.negotiating.lock().await;
+    let Some(context) = peer.context() else { return };
+    let Some(keys) = &context.prins else { return };
+    let renewed = async {
+        let mut link = Connection::open(sepp, peer).await?;
+        agree_on_keys(sepp, peer, &mut link, |new| keys.renew(new)).await
+    };
+    match renewed.await {
+        Ok(()) => tracing::info!(peer = %peer.config.fqdn, "N32-f context renewed"),
+        // The peer renews it.
+        Err(e) if collided(&e) => {}
+        Err(e) => {
+            tracing::warn!(peer = %peer.config.fqdn, why = %e.why, "renewing the N32-f context failed");
+            if e.cause.as_deref() == Some(NOT_ALLOWED) {
+                peer.forget(&context);
+            }
+        }
+    }
+}
+
+/// The answer to a request on N32-c, an error in this SEPP's name.
+fn reply(sepp: &Sepp, client: &ClientIdentity, what: &str, result: Result<Response, SbiError>) -> Response {
+    result.unwrap_or_else(|e| {
+        let from = client.certificate().map(|c| c.dns_names.clone()).unwrap_or_default();
+        tracing::warn!(
+            ?from,
+            cause = e.cause().unwrap_or_default(),
+            detail = e.problem.detail.as_deref().unwrap_or_default(),
+            "{what} refused"
+        );
+        sepp.refusal(e)
+    })
+}
+
+/// The partner's SEPP that sent a request, by its certificate, and its name
+/// if it gave one.
+fn sender_of<'a>(
+    sepp: &'a Sepp,
+    client: &'a ClientIdentity,
+    named: Option<&str>,
+) -> Result<(&'a PeerState, &'a Identity), SbiError> {
+    let identity = client
+        .certificate()
+        .ok_or_else(|| not_allowed("N32-c needs a certificate"))?;
+    let peer = sepp.peers.iter().find(|p| {
+        let fqdn = &p.config.fqdn;
+        named.is_none_or(|n| n.eq_ignore_ascii_case(fqdn)) && identity.has_dns_name(fqdn)
+    });
+    let peer = peer.ok_or_else(|| not_allowed("the client's certificate is not that of a partner's SEPP it names"))?;
+    Ok((peer, identity))
+}
+
+/// `POST /exchange-params`: the responding SEPP's side.
+pub(crate) async fn exchange_params(
+    State(sepp): State<Arc<Sepp>>,
+    client: ClientIdentity,
+    ConnectionKey(key): ConnectionKey,
+    Json(request): Json<SecParamExchReqData>,
+) -> Response {
+    let answer = respond_params(&sepp, &client, key.as_deref(), &request);
+    reply(
+        &sepp,
+        &client,
+        "N32 parameter exchange",
+        answer.map(|a| Json(a).into_response()),
+    )
+}
+
+fn respond_params(
+    sepp: &Sepp,
+    client: &ClientIdentity,
+    key: Option<&Exported>,
+    request: &SecParamExchReqData,
+) -> Result<Value, SbiError> {
+    let conflict = |cause: &str, why: &str| SbiError::new(Cause::Other(StatusCode::CONFLICT, cause.into()), why);
+    let mismatch = |why: &str| conflict("REQUESTED_PARAM_MISMATCH", why);
+    let (peer, identity) = sender_of(sepp, client, request.sender.as_ref().map(|s| s.as_str()))?;
+    // Both started: the one whose FQDN comes first goes on.
+    let mut exchange = peer.exchange();
+    if exchange.awaiting && precedes(&sepp.config.fqdn, &peer.config.fqdn) {
+        return Err(conflict(COLLISION, "this SEPP's own request is under way"));
+    }
+    let suite =
+        Suite::select(&request.jwe_cipher_suite_list).ok_or_else(|| mismatch("no JWE cipher suite in common"))?;
+    if !request.jws_cipher_suite_list.iter().any(|s| s == prins::SIGNATURE) {
+        return Err(mismatch("the JWS cipher suite is ES256"));
+    }
+    let master = key.ok_or_else(|| mismatch("PRINS needs TLS 1.3 on N32-c"))?;
+    let our_id = new_id();
+    let their_id = request.n32f_context_id.to_string();
+    let new = N32fContext::new(Role::Responder, suite, master, our_id.clone(), their_id);
+
+    // What `exchange-capability` just agreed on, or new keys for the
+    // context there is.
+    let current = peer.context();
+    let context = exchange.agreed.as_ref().or(current.as_deref());
+    let (context, keys) = context
+        .and_then(|c| Some((c, c.prins.as_ref()?)))
+        .ok_or_else(|| not_allowed("PRINS has not been agreed on with exchange-capability"))?;
+    if let Some(other) = identity.plmns().iter().find(|p| !context.certificate_plmns.contains(p)) {
+        return Err(not_allowed(format!("the certificate did not name {other} before")));
+    }
+    keys.renew(new);
+    exchange.crossed = exchange.awaiting;
+    match exchange.agreed.take() {
+        Some(context) => drop(sepp.established(peer, context)),
+        None => tracing::info!(peer = %peer.config.fqdn, "N32-f context renewed by the peer"),
+    }
+    Ok(json!({
+        "n32fContextId": our_id,
+        "selectedJweCipherSuite": suite.name(),
+        "selectedJwsCipherSuite": prins::SIGNATURE,
+        "sender": sepp.config.fqdn,
+    }))
+}
+
+/// `POST /n32f-terminate`: the peer ends a context (TS 29.573 §5.2.4).
+/// Messages under way still have it.
+pub(crate) async fn n32f_terminate(
+    State(sepp): State<Arc<Sepp>>,
+    client: ClientIdentity,
+    Json(request): Json<N32fContextInfo>,
+) -> Response {
+    let end = || {
+        let (peer, _) = sender_of(&sepp, &client, None)?;
+        let context = peer.context();
+        let named = context
+            .as_ref()
+            .and_then(|c| Some((c, c.prins.as_ref()?.named(&request.n32f_context_id)?)));
+        let (context, ended) = named.ok_or_else(|| {
+            SbiError::new(
+                Cause::Other(StatusCode::FORBIDDEN, "CONTEXT_NOT_FOUND".into()),
+                "no such N32-f context",
+            )
+        })?;
+        if !context.prins.as_ref().is_some_and(|keys| keys.drop_previous(&ended)) {
+            peer.forget(context);
+            tracing::info!(peer = %peer.config.fqdn, "N32 context terminated by the peer");
+        }
+        Ok(Json(json!({ "n32fContextId": ended.their_id })).into_response())
+    };
+    reply(&sepp, &client, "N32-f context termination", end())
+}
+
+/// `POST /n32f-error`: the peer could not process a message (TS 29.573
+/// §5.2.5).
+pub(crate) async fn n32f_error(
+    State(sepp): State<Arc<Sepp>>,
+    client: ClientIdentity,
+    Json(error): Json<N32fErrorInfo>,
+) -> Response {
+    let taken = sender_of(&sepp, &client, None).map(|(peer, _)| {
+        tracing::warn!(
+            peer = %peer.config.fqdn, message = ?error.n32f_message_id, context = ?error.n32f_context_id,
+            error = ?error.n32f_error_type, details = ?error.error_details_list,
+            policy = ?error.policy_mismatch_list, modifications = ?error.failed_modification_list,
+            "the peer could not process an N32-f message"
+        );
+        StatusCode::NO_CONTENT.into_response()
+    });
+    reply(&sepp, &client, "N32-f error report", taken)
+}
+
+/// Tell the peer of a message of its that could not be processed.
+pub async fn report(sepp: &Sepp, peer: &PeerState, error: &N32fErrorInfo) {
+    let error = serde_json::to_value(error).expect("JSON serializes");
+    let told = async { Connection::open(sepp, peer).await?.post(N32F_ERROR, &error).await };
+    if let Err(e) = told.await {
+        tracing::warn!(peer = %peer.config.fqdn, why = %e.why, "reporting an N32-f error failed");
+    }
 }
 
 /// `POST /exchange-capability`: the responding SEPP's side, and tearing
@@ -300,31 +616,13 @@ pub(crate) async fn exchange_capability(
     client: ClientIdentity,
     Json(request): Json<SecNegotiateReqData>,
 ) -> Response {
-    match respond(&sepp, &client, &request) {
-        Ok(answer) => Json(answer).into_response(),
-        Err(e) => {
-            tracing::warn!(
-                sender = %*request.sender, cause = e.cause().unwrap_or_default(),
-                detail = e.problem.detail.as_deref().unwrap_or_default(), "N32 handshake refused"
-            );
-            sepp.refusal(e)
-        }
-    }
+    let answer = respond(&sepp, &client, &request);
+    reply(&sepp, &client, "N32 handshake", answer.map(|a| Json(a).into_response()))
 }
 
 fn respond(sepp: &Sepp, client: &ClientIdentity, request: &SecNegotiateReqData) -> Result<Value, SbiError> {
     let sender: &str = &request.sender;
-    let identity = client
-        .certificate()
-        .ok_or_else(|| not_allowed("N32-c needs a certificate"))?;
-    let peer = sepp
-        .peers
-        .iter()
-        .find(|p| p.config.fqdn.eq_ignore_ascii_case(sender))
-        .ok_or_else(|| not_allowed(format!("{sender} is not a partner's SEPP")))?;
-    if !identity.has_dns_name(sender) {
-        return Err(not_allowed(format!("the client's certificate is not {sender}'s")));
-    }
+    let (peer, identity) = sender_of(sepp, client, Some(sender))?;
     if let Some(target) = plmn_ids(request.target_plmn_id.as_slice()).first()
         && !target.domain().is_some_and(|t| sepp.plmns.contains(&t))
     {
@@ -337,6 +635,7 @@ fn respond(sepp: &Sepp, client: &ClientIdentity, request: &SecNegotiateReqData) 
     let id = request.n32_handshake_id.as_ref().map(|i| i.to_string());
 
     if offered.iter().any(|c| c == "NONE") {
+        peer.exchange().agreed = None;
         // Tear down: the context the request's ID names, if it names one.
         // One already gone needs nothing.
         if let Some(context) = peer.context()
@@ -355,14 +654,15 @@ fn respond(sepp: &Sepp, client: &ClientIdentity, request: &SecNegotiateReqData) 
     // Both started: the one whose FQDN comes first goes on.
     if peer.awaiting() && precedes(&sepp.config.fqdn, sender) {
         return Err(SbiError::new(
-            Cause::Other(StatusCode::CONFLICT, "N32C_EXCHANGE_CAPABILITY_ONGOING".into()),
+            Cause::Other(StatusCode::CONFLICT, ONGOING.into()),
             "this SEPP's own request is under way",
         ));
     }
-    let Some(tls) = offered.iter().position(|c| c == "TLS") else {
-        return Err(not_allowed(format!("this SEPP supports TLS, not {offered:?}")));
+    let protection = protection(peer);
+    let Some(place) = offered.iter().position(|c| c == protection) else {
+        return Err(not_allowed(format!("this SEPP supports {protection}, not {offered:?}")));
     };
-    if request.x3gpp_sbi_target_api_root_supported != Some(true) {
+    if !peer.config.prins && request.x3gpp_sbi_target_api_root_supported != Some(true) {
         return Err(not_allowed("this SEPP needs 3gpp-Sbi-Target-apiRoot"));
     }
     let requested: Vec<String> = if request.intended_usage_purpose.is_empty() {
@@ -387,7 +687,7 @@ fn respond(sepp: &Sepp, client: &ClientIdentity, request: &SecNegotiateReqData) 
             // One port for each capability offered, in their order.
             request
                 .sender_n32f_port_list
-                .get(tls)
+                .get(place)
                 .and_then(|p| p.to_string().parse().ok()),
         ),
         id: id.clone(),
@@ -396,16 +696,23 @@ fn respond(sepp: &Sepp, client: &ClientIdentity, request: &SecNegotiateReqData) 
     };
     let sends_port = said.features.has(SNDN32F);
     let context = sepp.context_with(peer, said, our_id.clone())?;
-    sepp.established(peer, context);
+    if peer.config.prins {
+        // Until the peer has exchanged the parameters, what there was stays.
+        peer.exchange().agreed = Some(context);
+    } else {
+        sepp.established(peer, context);
+    }
 
     let mut answer = json!({
         "sender": sepp.config.fqdn,
-        "selectedSecCapability": "TLS",
-        "3GppSbiTargetApiRootSupported": true,
+        "selectedSecCapability": protection,
         "plmnIdList": sepp.config.plmns,
         "allowedUsagePurpose": allowed.iter().map(|p| json!({ "usagePurpose": p })).collect::<Vec<_>>(),
         "supportedFeatures": FEATURES,
     });
+    if !peer.config.prins {
+        answer["3GppSbiTargetApiRootSupported"] = json!(true);
+    }
     if !rejected.is_empty() {
         answer["rejectedUsagePurpose"] = rejected.iter().map(|p| json!({ "usagePurpose": p })).collect();
     }
@@ -431,23 +738,34 @@ pub(crate) async fn terminate_all(sepp: &Arc<Sepp>) {
             continue;
         };
         sepp.peers[i].forget(&context);
-        if !context.terminates {
+        let keys = context.prins.as_ref().and_then(|keys| keys.current());
+        if !context.terminates && keys.is_none() {
             continue;
         }
         let sepp = sepp.clone();
         tasks.spawn(async move {
             let peer = &sepp.peers[i];
-            let mut request = json!({
-                "sender": sepp.config.fqdn,
-                "supportedSecCapabilityList": ["NONE"],
-                "supportedFeatures": FEATURES,
-            });
-            if let Some(id) = &context.their_id {
-                request["n32HandshakeId"] = json!(id);
-            }
-            match tokio::time::timeout(FAREWELL, post(&sepp, peer, &request)).await {
-                Ok(Ok(_)) => tracing::info!(peer = %peer.config.fqdn, "N32 context terminated"),
-                Ok(Err(why)) => tracing::warn!(peer = %peer.config.fqdn, %why, "terminating the N32 context failed"),
+            let end = async {
+                let mut link = Connection::open(&sepp, peer).await?;
+                if let Some(keys) = keys {
+                    let ended = json!({ "n32fContextId": keys.their_id });
+                    return link.post(N32F_TERMINATE, &ended).await.map(drop);
+                }
+                let mut request = json!({
+                    "sender": sepp.config.fqdn,
+                    "supportedSecCapabilityList": ["NONE"],
+                    "supportedFeatures": FEATURES,
+                });
+                if let Some(id) = &context.their_id {
+                    request["n32HandshakeId"] = json!(id);
+                }
+                say(&mut link, peer, &request).await.map(drop)
+            };
+            match tokio::time::timeout(FAREWELL, end).await {
+                Ok(Ok(())) => tracing::info!(peer = %peer.config.fqdn, "N32 context terminated"),
+                Ok(Err(e)) => {
+                    tracing::warn!(peer = %peer.config.fqdn, why = %e.why, "terminating the N32 context failed");
+                }
                 Err(_) => tracing::warn!(peer = %peer.config.fqdn, "terminating the N32 context timed out"),
             }
         });

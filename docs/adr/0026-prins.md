@@ -47,7 +47,21 @@ and the operators must agree.
   counter that is never reused: a new exchange, with new context IDs, well
   before it ends. The old context is kept a short while for messages on
   their way.
-- A request received twice is refused, by its counter.
+- The keys are bound to an "N32-Context-ID", and each SEPP has its own: TS
+  33.501 does not say which is meant, nor how it is written. corus takes the
+  receiving SEPP's, which is the one in the messages the key protects, as
+  the 16 characters exchanged. HKDF's hash is not named either: SHA-256.
+  Another vendor's SEPP may differ, so this is to be checked with the first
+  one; it is in one function (`N32fContext::new`).
+- PRINS needs TLS 1.3 on N32-c: TLS 1.2's exporter is bound to its
+  connection only with an extension (RFC 7627) that a peer may lack.
+- Both SEPPs may exchange the parameters at once. §5.2.3.2's rule (the first
+  FQDN goes on) is for a request that comes while one's own awaits its
+  answer. When one SEPP was not awaiting, both requests are taken, and the
+  SEPPs could go by different ones: then the one that gives way exchanges
+  once more.
+- A message received twice is refused, by its counter, as is one more than
+  65536 behind the latest.
 - `n32f-terminate` ends a context, and `n32f-error` tells the peer of a
   message that could not be processed. As for TLS, contexts are kept in
   memory, and a lost one is negotiated again.
@@ -115,9 +129,12 @@ partner its RI, the encryption policy and the RI's modification policy.
 ## Steps
 
 1. **Contexts.** The N32-c client with the exporter, `exchange-params`,
-   `n32f-terminate`, `n32f-error`, key derivation, renewal.
+   `n32f-terminate`, `n32f-error`, key derivation, renewal, replay
+   protection. **Done** (`nf/sepp/src/{n32c,prins}.rs`); `prins` on a peer
+   in the SEPP's own configuration turns it on, and no messages are sent to
+   that peer yet.
 2. **Messages.** The placement mapping from the OpenAPI files, reformatting
-   both ways, JWE, replay protection; two SEPPs without an RI.
+   both ways, JWE, the policies' exchange; two SEPPs without an RI.
 3. **Intermediaries.** TLS to the RI, `CONNECT`, signed modifications and
    their policy, RIs' errors; tests with one RI and with two.
 4. **The roaming test** (AMF, two networks) over PRINS through an RI, as

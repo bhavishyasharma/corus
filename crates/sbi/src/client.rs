@@ -89,19 +89,23 @@ pub(crate) fn learned(name: &str) -> Option<std::net::IpAddr> {
         .copied()
 }
 
+/// Where `host` is: as learned from NF profiles ([`learn`]), else from DNS.
+/// For connections of one's own; an [`SbiClient`] does this itself.
+pub async fn resolve(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    match learned(host) {
+        Some(ip) => Ok(vec![std::net::SocketAddr::new(ip, port)]),
+        None => Ok(tokio::net::lookup_host((host, port)).await?.collect()),
+    }
+}
+
 /// Names learned from NF profiles first ([`learn`]), then DNS.
 struct ProfileResolver;
 
 impl reqwest::dns::Resolve for ProfileResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        if let Some(ip) = learned(name.as_str()) {
-            let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(std::net::SocketAddr::new(ip, 0)));
-            return Box::pin(std::future::ready(Ok(addrs)));
-        }
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            let addrs: reqwest::dns::Addrs = Box::new(resolve(&host, 0).await?.into_iter());
             Ok(addrs)
         })
     }

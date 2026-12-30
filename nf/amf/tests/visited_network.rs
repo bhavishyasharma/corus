@@ -125,6 +125,7 @@ impl Network {
                 plmns: vec![plmn(partner.mnc)],
                 purposes: vec!["ROAMING".into()],
                 initiate: true,
+                prins: false,
                 max_requests_per_second: None,
             }],
             // Everything here works without either network knowing the

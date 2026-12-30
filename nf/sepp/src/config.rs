@@ -166,6 +166,11 @@ pub struct Peer {
     /// Whether this SEPP starts the handshake; if not it only answers.
     #[serde(default = "yes")]
     pub initiate: bool,
+    /// Whether there are roaming intermediaries between, so that N32-f is
+    /// protected with PRINS, not TLS (ADR 0026). Not complete: no messages
+    /// are sent yet.
+    #[serde(default)]
+    pub prins: bool,
     /// How many requests a second it may send; no limit without.
     #[serde(default)]
     pub max_requests_per_second: Option<u32>,

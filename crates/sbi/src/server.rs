@@ -63,18 +63,45 @@ pub async fn serve_with<F>(listener: TcpListener, router: Router, tls: Option<Tl
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let service = router.into_make_service_with_connect_info::<Client>();
     match tls {
-        Some(tls) => {
-            let listener = TlsListener::start(listener, tls)?;
-            axum::serve(listener, service).with_graceful_shutdown(shutdown).await
-        }
+        Some(tls) => serve_tls(listener, router, tls, None, shutdown).await,
         None => {
+            let service = router.into_make_service_with_connect_info::<Client>();
             axum::serve(PlainListener(listener), service)
                 .with_graceful_shutdown(shutdown)
                 .await
         }
     }
+}
+
+/// [`serve_with`] TLS, for handlers that need keying material of their
+/// connection ([`Exported`]), exported under `label`.
+pub async fn serve_exporting<F>(
+    listener: TcpListener,
+    router: Router,
+    tls: Tls,
+    label: &'static [u8],
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_tls(listener, router, tls, Some(label), shutdown).await
+}
+
+async fn serve_tls<F>(
+    listener: TcpListener,
+    router: Router,
+    tls: Tls,
+    label: Option<&'static [u8]>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let service = router.into_make_service_with_connect_info::<Client>();
+    let listener = TlsListener::start(listener, tls, label)?;
+    axum::serve(listener, service).with_graceful_shutdown(shutdown).await
 }
 
 /// A connection's client: its address, whether it came over TLS, and what
@@ -84,6 +111,8 @@ pub struct Client {
     pub addr: SocketAddr,
     pub tls: bool,
     pub identity: Option<Arc<Identity>>,
+    /// Keying material of the connection ([`serve_exporting`]).
+    exported: Option<Arc<Exported>>,
 }
 
 impl Connected<IncomingStream<'_, TlsListener>> for Client {
@@ -140,6 +169,49 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIdentity {
     }
 }
 
+/// The length of the keying material exported (TS 33.501 §13.2.4.4.1).
+pub const EXPORTED_LEN: usize = 64;
+
+/// Keying material that both ends of a TLS connection export from it (RFC
+/// 8446 §7.5), with an empty context.
+#[derive(Clone)]
+pub struct Exported(pub [u8; EXPORTED_LEN]);
+
+impl std::fmt::Debug for Exported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Exported(..)")
+    }
+}
+
+impl Exported {
+    /// `connection`'s, under `label`. Only TLS 1.3's: TLS 1.2's is bound to
+    /// the connection only with an extension (RFC 7627) that a peer may
+    /// lack.
+    pub fn of<D>(connection: &rustls::ConnectionCommon<D>, label: &[u8]) -> Option<Exported> {
+        if connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
+            return None;
+        }
+        connection
+            .export_keying_material([0; EXPORTED_LEN], label, Some(b""))
+            .ok()
+            .map(Exported)
+    }
+}
+
+/// For a handler: its connection's keying material, if served by
+/// [`serve_exporting`] over TLS 1.3.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionKey(pub Option<Arc<Exported>>);
+
+impl<S: Send + Sync> FromRequestParts<S> for ConnectionKey {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut http::request::Parts, _: &S) -> Result<Self, Infallible> {
+        let client = parts.extensions.get::<ConnectInfo<Client>>();
+        Ok(ConnectionKey(client.and_then(|c| c.0.exported.clone())))
+    }
+}
+
 /// TCP connections in cleartext, TCP_NODELAY.
 struct PlainListener(TcpListener);
 
@@ -156,6 +228,7 @@ impl axum::serve::Listener for PlainListener {
                 addr,
                 tls: false,
                 identity: None,
+                exported: None,
             },
         )
     }
@@ -165,6 +238,7 @@ impl axum::serve::Listener for PlainListener {
             addr: self.0.local_addr()?,
             tls: false,
             identity: None,
+            exported: None,
         })
     }
 }
@@ -189,7 +263,7 @@ struct TlsListener {
 }
 
 impl TlsListener {
-    fn start(listener: TcpListener, tls: Tls) -> std::io::Result<Self> {
+    fn start(listener: TcpListener, tls: Tls, label: Option<&'static [u8]>) -> std::io::Result<Self> {
         let local = listener.local_addr()?;
         let (tx, accepted) = mpsc::channel(64);
         let task = tokio::spawn(async move {
@@ -208,9 +282,8 @@ impl TlsListener {
                 tokio::spawn(async move {
                     match tokio::time::timeout(HANDSHAKE, acceptor.accept(tcp)).await {
                         Ok(Ok(stream)) => {
-                            let identity = stream
-                                .get_ref()
-                                .1
+                            let connection = stream.get_ref().1;
+                            let identity = connection
                                 .peer_certificates()
                                 .and_then(|chain| chain.first())
                                 .map(|cert| Arc::new(Identity::of(cert)));
@@ -218,6 +291,7 @@ impl TlsListener {
                                 addr: peer,
                                 tls: true,
                                 identity,
+                                exported: label.and_then(|l| Exported::of(connection, l)).map(Arc::new),
                             };
                             let _ = tx.send((stream, client)).await;
                         }
@@ -254,6 +328,7 @@ impl axum::serve::Listener for TlsListener {
             addr: self.local,
             tls: true,
             identity: None,
+            exported: None,
         })
     }
 }

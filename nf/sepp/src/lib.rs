@@ -17,21 +17,24 @@
 //!
 //! Partners may see this PLMN's NFs by hidden names only ([`hiding`]).
 //!
-//! N32-f is protected with TLS, not PRINS: there are no roaming
-//! intermediaries. The contexts the handshakes agree on are kept in
-//! memory; lost ones are negotiated again.
+//! N32-f is protected with TLS. With PRINS, for partners reached through
+//! roaming intermediaries (ADR 0026), so far only the keys are agreed on
+//! ([`prins`]): no messages are sent. The contexts the handshakes agree on
+//! are kept in memory; lost ones are negotiated again.
 
 pub mod config;
 pub mod forward;
 pub mod handshake;
 pub mod hiding;
 pub mod managed;
+mod n32c;
+pub mod prins;
 pub mod rename;
 pub mod telescopic;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -42,11 +45,11 @@ use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain};
 use corus_sbi::nrf::{NrfClient, Registration, advertised, nf_profile};
 use corus_sbi::tls::Tls;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 pub use config::Config;
 use config::{Peer, domains};
-use handshake::N32Context;
+use handshake::{Exchange, N32Context};
 use hiding::Hiding;
 use telescopic::Telescope;
 
@@ -64,6 +67,10 @@ pub struct PeerState {
     /// Whether a request of this SEPP's awaits its answer (TS 29.573
     /// §5.2.2, collisions).
     awaiting: AtomicBool,
+    /// The parameter exchange with it, for PRINS.
+    exchange: Mutex<Exchange>,
+    /// Notified of a new context.
+    arrived: Notify,
     bucket: Mutex<Bucket>,
 }
 
@@ -86,6 +93,8 @@ impl PeerState {
             context: Mutex::default(),
             negotiating: tokio::sync::Mutex::default(),
             awaiting: AtomicBool::new(false),
+            exchange: Mutex::default(),
+            arrived: Notify::new(),
         })
     }
 
@@ -97,6 +106,17 @@ impl PeerState {
     fn set_context(&self, context: Option<Arc<N32Context>>) {
         // The old one's N32-f connections close with its client.
         *self.context.lock().unwrap_or_else(|e| e.into_inner()) = context;
+        self.arrived.notify_waiters();
+    }
+
+    /// The context, waiting for one if there is none.
+    async fn context_within(&self, limit: Duration) -> Option<Arc<N32Context>> {
+        let mut arrived = std::pin::pin!(self.arrived.notified());
+        arrived.as_mut().enable();
+        if self.context().is_none() {
+            let _ = tokio::time::timeout(limit, arrived).await;
+        }
+        self.context()
     }
 
     /// Drop `context`, unless another has replaced it.
@@ -105,6 +125,10 @@ impl PeerState {
         if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, context)) {
             *current = None;
         }
+    }
+
+    fn exchange(&self) -> MutexGuard<'_, Exchange> {
+        self.exchange.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether the partner may send a request now (its rate limit).
@@ -161,21 +185,33 @@ fn sbi_router(sepp: Arc<Sepp>) -> Router {
 fn n32_router(sepp: Arc<Sepp>) -> Router {
     Router::new()
         .route(handshake::EXCHANGE_CAPABILITY, post(handshake::exchange_capability))
+        .route(handshake::EXCHANGE_PARAMS, post(handshake::exchange_params))
+        .route(handshake::N32F_TERMINATE, post(handshake::n32f_terminate))
+        .route(handshake::N32F_ERROR, post(handshake::n32f_error))
         .fallback(forward::inbound)
         .with_state(sepp)
 }
 
 /// Negotiate with every partner this SEPP starts handshakes with, whenever
-/// there is no context with it.
+/// there is no context with it, or its keys are nearly used up.
 async fn keep(sepp: Arc<Sepp>) {
     let mut every = tokio::time::interval(RETRY_EVERY);
     loop {
         every.tick().await;
         let mut tasks = tokio::task::JoinSet::new();
         for i in 0..sepp.peers.len() {
-            if sepp.peers[i].config.initiate && sepp.peers[i].context().is_none() {
+            let peer = &sepp.peers[i];
+            if !peer.config.initiate {
+                continue;
+            }
+            let context = peer.context();
+            let keys = context.as_ref().and_then(|c| c.prins.as_ref()?.current());
+            if context.is_none() || keys.is_some_and(|k| k.worn()) {
                 let sepp = sepp.clone();
                 tasks.spawn(async move {
+                    if sepp.peers[i].context().is_some() {
+                        return handshake::renew(&sepp, &sepp.peers[i]).await;
+                    }
                     if let Err(e) = handshake::context(&sepp, &sepp.peers[i]).await {
                         let why = e.problem.detail.unwrap_or_default();
                         tracing::warn!(peer = %sepp.peers[i].config.fqdn, %why, "no N32 context");
@@ -301,7 +337,7 @@ where
     };
     let result = tokio::try_join!(
         corus_sbi::server::serve_as_is(sbi, sbi_router(sepp.clone()), until(stopped.clone())),
-        corus_sbi::server::serve_with(n32, n32_router(sepp.clone()), Some(tls), until(stopped)),
+        corus_sbi::server::serve_exporting(n32, n32_router(sepp.clone()), tls, prins::EXPORTER, until(stopped)),
     );
     stopping.abort();
     keeper.abort();

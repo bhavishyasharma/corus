@@ -127,6 +127,7 @@ impl Function for Sepp {
                 plmns,
                 purposes: more.purposes.unwrap_or_else(default_purposes),
                 initiate: more.initiate.unwrap_or(true),
+                prins: false,
                 max_requests_per_second: more.max_requests_per_second,
             });
         }

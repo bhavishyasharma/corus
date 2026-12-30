@@ -560,6 +560,12 @@ async fn to_peer(
             Ok(context) => context,
             Err(e) => return Ok(Err(e)),
         };
+        if context.prins.is_some() {
+            return Ok(Err(unreachable(format!(
+                "messages to {} need PRINS, which this SEPP does not yet have",
+                peer.config.fqdn
+            ))));
+        }
         if !context.plmns.contains(&target.plmn) {
             return Ok(Err(unreachable(format!(
                 "{} does not stand for {}",
@@ -634,7 +640,8 @@ async fn correlate<'a>(
     let identity = client.certificate().ok_or_else(|| none("N32-f needs a certificate"))?;
     // The answer to this SEPP's own handshake may be on its way.
     for peer in &sepp.peers {
-        if peer.context().is_none() && peer.awaiting() && identity.has_dns_name(&peer.config.fqdn) {
+        let negotiating = || peer.negotiating.try_lock().is_err();
+        if peer.context().is_none() && identity.has_dns_name(&peer.config.fqdn) && negotiating() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), peer.negotiating.lock()).await;
         }
     }
@@ -647,6 +654,9 @@ async fn correlate<'a>(
             c.fqdns.iter().any(|f| identity.has_dns_name(f)) && id.is_none_or(|id| id.eq_ignore_ascii_case(&c.our_id))
         })
         .ok_or_else(|| none("no N32-c context for this connection"))?;
+    if context.prins.is_some() {
+        return Err(none("PRINS, not TLS, is agreed on with this partner"));
+    }
     if let Some(other) = identity.plmns().iter().find(|p| !context.certificate_plmns.contains(p)) {
         return Err(none(&format!("the certificate on N32-c did not name {other}")));
     }
