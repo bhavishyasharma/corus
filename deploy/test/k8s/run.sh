@@ -1270,14 +1270,25 @@ PY
   echo "the data network pinged the idle UE: the AMF paged it"
   # Periodic registration update: idle until the UE's T3512 (20 s in
   # deploy/test/nrm/amf.json) expires; released again whenever it reconnects.
+  # UERANSIM's UE asks for service once for a session's uplink data, and not
+  # again until it has sent some while connected: released before that, it
+  # stays idle whatever it has to send. So it sends some before each release.
+  sends() { ran ue ping -I uesimtun0 -c 2 -i 0.3 -W 1 "$DN_GATEWAY" >/dev/null 2>&1 || true; }
   go_idle "$GNB1" || true
-  updates=$(count amf "registration updated.*$UE1"); connected=$(count amf CM-CONNECTED)
+  updates=$(count amf "registration updated.*$UE1")
+  connected=$(count amf CM-CONNECTED); connected1=$(count amf "CM-CONNECTED.*$UE1")
   for _ in $(seq 90); do
     more amf "registration updated.*$UE1" "$updates" && break
-    if more amf CM-CONNECTED "$connected"; then release "$GNB1"; connected=$(count amf CM-CONNECTED); fi
+    if more amf CM-CONNECTED "$connected"; then
+      if more amf "CM-CONNECTED.*$UE1" "$connected1"; then sends; fi
+      release "$GNB1"
+      connected=$(count amf CM-CONNECTED); connected1=$(count amf "CM-CONNECTED.*$UE1")
+    fi
     sleep 1
   done
   more amf "registration updated.*$UE1" "$updates" || fail "the UE made no periodic registration update"
+  sends
+  go_idle "$GNB1" || fail "the UE did not go to CM-IDLE after its periodic registration update"
   ran ue ping -I uesimtun0 -c 3 -W 3 "$DN_GATEWAY" >/dev/null || fail "the UE could not ping after its periodic registration update"
   echo "the UE made a periodic registration update, kept its context, and pinged again"
 
