@@ -57,6 +57,28 @@ impl std::fmt::Display for Root {
 pub trait Names {
     /// `None` for one that keeps its name.
     fn rename(&self, root: &Root) -> Option<Root>;
+
+    /// Whether NF profiles lose the NFs' addresses even if they are not
+    /// renamed.
+    fn drops_addresses(&self) -> bool {
+        false
+    }
+}
+
+/// The addresses out of an NF profile or service (TS 29.510); whether
+/// there were any.
+fn drop_addresses(object: &mut Map<String, Value>) -> bool {
+    let mut changed = false;
+    for name in ["ipv4Addresses", "ipv6Addresses"] {
+        changed |= object.remove(name).is_some();
+    }
+    let endpoints = object.get_mut("ipEndPoints").and_then(Value::as_array_mut);
+    for endpoint in endpoints.into_iter().flatten().filter_map(Value::as_object_mut) {
+        for name in ["ipv4Address", "ipv6Address"] {
+            changed |= endpoint.remove(name).is_some();
+        }
+    }
+    changed
 }
 
 /// The attributes whose FQDNs are NFs' on the SBI (TS 29.510 NF profiles,
@@ -72,10 +94,11 @@ const FQDNS: [&str; 6] = [
 ];
 
 /// The headers that have URIs (RFC 9110, RFC 8288, TS 29.500 §5.2.3).
-const URI_HEADERS: [&str; 6] = [
+const URI_HEADERS: [&str; 7] = [
     "location",
     "content-location",
     "link",
+    "www-authenticate",
     "3gpp-sbi-target-apiroot",
     "3gpp-sbi-nrf-uri",
     "3gpp-sbi-nrf-uri-callback",
@@ -230,6 +253,11 @@ pub fn json(value: &mut Value, names: &dyn Names) -> bool {
             if object.contains_key("serviceInstanceId") {
                 // Its FQDN is then the new one, which has no other name.
                 changed |= service(object, names);
+            }
+            if names.drops_addresses()
+                && (object.contains_key("nfInstanceId") || object.contains_key("serviceInstanceId"))
+            {
+                changed |= drop_addresses(object);
             }
             for (name, value) in object.iter_mut() {
                 changed |= if FQDNS.contains(&name.as_str()) {

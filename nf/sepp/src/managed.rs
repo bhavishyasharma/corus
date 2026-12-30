@@ -9,6 +9,9 @@
 //!   trust anchors by PLMN (`trust-anchors`), the services they may use
 //!   (`services`), whether NFs may use telescopic FQDNs (`telescopic`), and more of each partner's SEPP by its `EP_N32`'s id
 //!   (`peers`).
+//! - Topology hiding is on with vendor data `topology-hiding`, which has
+//!   the names that are not hidden; its key is a secret, so not managed
+//!   data but the bootstrap's `[deployment.topology-hiding]`.
 //! - The certificate on N32 is the bootstrap's `[tls.n32]`.
 
 use std::collections::BTreeMap;
@@ -19,7 +22,9 @@ use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::config::{Config, N32Config, Peer, Plmn, SbiConfig, Telescopic, TrustAnchor, default_purposes};
+use crate::config::{
+    Config, N32Config, Peer, Plmn, SbiConfig, Telescopic, TopologyHiding, TrustAnchor, default_purposes,
+};
 
 /// `vsData` of the `corus-sepp` container.
 #[derive(Debug, Default, Deserialize)]
@@ -31,6 +36,7 @@ pub struct VsData {
     pub trust_anchors: Vec<TrustAnchor>,
     pub services: Option<Vec<String>>,
     pub telescopic: Option<Telescopic>,
+    pub topology_hiding: Option<VsHiding>,
     pub peers: BTreeMap<String, VsPeer>,
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
@@ -54,6 +60,27 @@ pub struct VsPeer {
     pub purposes: Option<Vec<String>>,
     pub initiate: Option<bool>,
     pub max_requests_per_second: Option<u32>,
+}
+
+/// Topology hiding: all but its key.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct VsHiding {
+    pub visible: Vec<String>,
+}
+
+/// The NF's own deployment.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct Deployment {
+    topology_hiding: HidingKey,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct HidingKey {
+    /// Empty if the VNF was given none.
+    key: String,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -127,6 +154,18 @@ impl Function for Sepp {
         let tls = ctx.tls.get("n32").cloned().ok_or_else(|| {
             MnsError::limitation("N32 needs a certificate (the bootstrap's [tls.n32]): it is always TLS")
         })?;
+        let topology_hiding = match vs.topology_hiding {
+            Some(VsHiding { visible }) => {
+                let key = ctx.deployment::<Deployment>()?.topology_hiding.key;
+                if key.is_empty() {
+                    return Err(MnsError::limitation(
+                        "topology hiding needs its key in the bootstrap's [deployment.topology-hiding]",
+                    ));
+                }
+                Some(TopologyHiding { key, visible })
+            }
+            None => None,
+        };
         let config = Config {
             fqdn: fqdn.to_string(),
             plmns,
@@ -142,6 +181,7 @@ impl Function for Sepp {
             peers,
             services: vs.services,
             telescopic: vs.telescopic,
+            topology_hiding,
             nrf,
         };
         config
@@ -194,6 +234,18 @@ mod tests {
         assert_eq!(nrf.fqdn.as_deref(), Some(config.fqdn.as_str()));
 
         assert!(config.telescopic.is_none());
+
+        // Topology hiding needs its key.
+        let mut hiding = me.clone();
+        hiding["SeppFunction"][0]["VsDataContainer"][0]["attributes"]["vsData"]["topology-hiding"] = json!({});
+        assert!(host::derive_seed_with(Sepp, &hiding, settings()).is_err());
+        let with_key = |key: &str| {
+            let mut settings = settings();
+            settings.deployment = toml::from_str(&format!("[topology-hiding]\nkey = \"{key}\"")).unwrap();
+            host::derive_seed_with(Sepp, &hiding, settings)
+        };
+        assert!(with_key(&"ab".repeat(32)).unwrap().hiding().unwrap().is_some());
+        assert!(with_key("abcd").is_err() && with_key("").is_err());
 
         // N32 is never cleartext.
         assert!(host::derive_seed(Sepp, &me, &toml::Table::new()).is_err());

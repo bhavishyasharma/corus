@@ -324,7 +324,9 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Done (step 6, telescopic FQDNs):** NFs that do not use
   `3gpp-Sbi-Target-apiRoot` reach partners' NFs by names under the SEPP's
   (`nsepp-telescopic`).
-- **Not yet:** topology hiding, PRINS, SNPNs.
+- **Done (step 6, topology hiding):** partners see the PLMN's NFs by
+  hidden names only, and none of its addresses and proxies.
+- **Not yet:** PRINS, SNPNs.
 
 ## Analytics
 

@@ -4,6 +4,18 @@ product-name = "corus SEPP"
 description = "Security Edge Protection Proxy"
 class = "SeppFunction"
 
+# Topology hiding's key (TS 33.501 §5.9.3.2), a secret, so in the bootstrap
+# (a Secret) rather than in the managed objects, which turn it on.
+deployment = """
+[deployment.topology-hiding]
+key = "@hidingKey@"
+"""
+
+[[setting]]
+name = "hidingKey"
+default = ""
+description = "Topology hiding's key: 64 hexadecimal digits, the same in every SEPP of the PLMN; partners' NFs keep the names made with it, so a new one ends what they have. Empty without topology hiding"
+
 # Its N32 contexts are runtime state in its worker: one worker.
 [worker]
 cpu = [100, 2000]          # milli-CPU: requested, limit

@@ -131,9 +131,8 @@ impl Network {
                 initiate: true,
                 max_requests_per_second: None,
             }],
-            services: None,
-            telescopic: None,
             nrf: None,
+            ..Default::default()
         }
     }
 

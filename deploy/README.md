@@ -166,7 +166,10 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     port and address in their `EP_N32`'s vendor data (`peers`). With
     telescopic FQDNs (vendor data `telescopic`), the SEPP's `sbi`
     certificate is also for `*.<the SEPP's FQDN>`, and the PLMN's DNS gives
-    those names the sbi Service too.
+    those names the sbi Service too. To hide the PLMN's NFs from partners,
+    the VNF is given a key (its setting `hidingKey`, the same in all of the
+    PLMN's SEPPs) and the EM sets vendor data `topology-hiding`, whose
+    `visible` lists the NFs that partners are configured with.
   - The worker waits for every certificate's Secret. Renewed in place, a certificate
     takes effect within a minute or so, without a restart.
 - **Configuration:**
@@ -332,7 +335,8 @@ The test passes when all of these hold:
 - a subscriber of the second PLMN roams in the first: its home AUSF and
   UDM authenticate it, with an access token of its home NRF for the
   visited AMF; its session is home-routed, with an address of the home
-  SMF, and it and the data network ping each other through both UPFs; it
+  SMF, and it and the data network ping each other through both UPFs; the
+  home network knows the visited SMF by a hidden name only (`hidingKey`); it
   deregisters, and the home SMF releases the session;
 - the NRF, its certificate renewed in its Secret, serves the new one
   without a restart;

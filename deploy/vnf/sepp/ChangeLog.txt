@@ -5,4 +5,5 @@ Each package version lists what changed in the package's constituents.
 0.1.0
 - First package: the VNFD (SOL 001 V5.4.1), the Helm chart of the SEPP
   worker and its ConfigMap (the managed objects), the corus-sepp image,
-  N32 as an interface with a certificate of its own.
+  N32 as an interface with a certificate of its own, and topology hiding's
+  key as a setting.

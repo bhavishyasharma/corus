@@ -196,6 +196,8 @@ MRF_MEDIA=10.210.6.31
 UD_PASSWORD=$(openssl rand -hex 16)
 # The IBCF's topology hiding key (its VNF's deployment setting), for this run.
 THIG_KEY=$(openssl rand -hex 32)
+# The first PLMN's SEPP's, which hides its NFs from the second.
+HIDING_KEY=$(openssl rand -hex 32)
 # The UDM's keys (secrets.keys): the private key for the UEs' SUCIs, of TS
 # 33.501 Annex C.4's test data (ueransim/ue.yaml has the public one), and the
 # key that the first subscriber's K and OPc are encrypted with.
@@ -394,6 +396,7 @@ NAD
     values=(--set secrets.keys.secretName=corus-udm-keys)
   fi
   if [ "$nf" = hss ]; then values=(--set "settings.udPassword=$UD_PASSWORD"); fi
+  if [ "$nf" = sepp ]; then values=(--set "settings.hidingKey=$HIDING_KEY"); fi
   if [ "$nf" = ibcf ]; then values=(--set "settings.thigKey=$THIG_KEY"); fi
   # The test's node is one small machine (a CI runner's 4 CPUs) for every
   # VNF, whose CPU requests together exceed it: the VNFM requests less
@@ -605,18 +608,20 @@ for nf in $NFS; do
       "$WORK/$nf.json" > "$WORK/$nf.home.json" && mv "$WORK/$nf.home.json" "$WORK/$nf.json"
   fi
   # The SEPPs: N32 at the n32 Service, with the other PLMN's SEPP at its own
-  # and that PLMN's CA for its certificate.
+  # and that PLMN's CA for its certificate. The first hides its NFs.
   if [ "$(pkg "$nf")" = sepp ]; then
     other=sepp-h; plmn=$HOME_PLMN
     if home "$nf"; then other=sepp; plmn='{"mcc": "001", "mnc": "01"}'; fi
-    jq --argjson plmn "$plmn" --arg fqdn "$(fqdn "$other")" --arg bind "$(svc_ip "$nf" n32):8443" \
+    jq --argjson hide "$(home "$nf" && echo false || echo true)" \
+      --argjson plmn "$plmn" --arg fqdn "$(fqdn "$other")" --arg bind "$(svc_ip "$nf" n32):8443" \
       --arg address "$(has "$other" && svc_ip "$other" n32 || echo 192.0.2.1)" --rawfile ca "$PKI/n32$(net "$other")-ca.pem" '
       .SeppFunction[0] |= (
         .EP_N32 = [{id: "partner", attributes: {remotePlmnId: $plmn, remoteSeppAddress: $fqdn, withIPX: false}}]
         | .VsDataContainer[0].attributes.vsData |= (
             .n32.bind = $bind
             | .["trust-anchors"] = [{plmns: [$plmn], certificates: $ca}]
-            | .peers = {partner: {port: 8443, address: $address, "max-requests-per-second": 1000}}))' \
+            | .peers = {partner: {port: 8443, address: $address, "max-requests-per-second": 1000}}
+            | if $hide then .["topology-hiding"] = {} else . end))' \
       "$WORK/$nf.json" > "$WORK/$nf.n32.json" && mv "$WORK/$nf.n32.json" "$WORK/$nf.json"
   fi
   # The second AMF of the set: AMF Pointer 1, its GUAMI's AMF ID with it.
@@ -1356,7 +1361,8 @@ PY
     wait_for "the home NRF issued the visited AMF a token for the home AUSF" \
       logged nrf-h "access token issued consumer=$(cat "$WORK/amf.id") consumer_type=AMF scope=nausf-auth"
     wait_for "the home SMF made the session for the visited SMF" \
-      logged smf-h "home-routed PDU session created.*$ROAMER.*$(fqdn smf)"
+      logged smf-h "home-routed PDU session created.*$ROAMER.*//nf-[a-z2-7]*[.]5gc[.]mnc001[.]"
+    ! logged smf-h "$(fqdn smf)" || fail "the home SMF was told the visited SMF's name"
     echo "authenticated by its home AUSF and UDM, with an access token of the home NRF; its session is the home SMF's"
     ran ue ping -I "$roamer_if" -c 3 -W 2 "$DN_GATEWAY" > "$WORK/ping.log" 2>&1 || user_plane_fail "the roaming UE could not ping the data network"
     tail -2 "$WORK/ping.log"

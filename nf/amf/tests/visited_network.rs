@@ -25,7 +25,7 @@ use corus_sbi::interconnect::Plmn;
 use corus_sbi::nrf::{NrfClient, NrfConfig};
 use corus_sbi::tls::test_pki::TestCa;
 use corus_sbi::tls::{Tls, TlsConfig};
-use corus_sepp::config::{N32Config, Peer, TrustAnchor};
+use corus_sepp::config::{N32Config, Peer, TopologyHiding, TrustAnchor};
 use corus_subscriber_store::{Key, resource::AM_DATA, resource::SMF_SELECTION_DATA};
 use corus_udr::SubscriberStore;
 use corus_udr::provision::{self, Credentials};
@@ -127,6 +127,12 @@ impl Network {
                 initiate: true,
                 max_requests_per_second: None,
             }],
+            // Everything here works without either network knowing the
+            // other's NFs.
+            topology_hiding: Some(TopologyHiding {
+                key: "0f".repeat(32),
+                ..Default::default()
+            }),
             nrf: Some(self.nrf_config("sepp")),
             ..Default::default()
         };
@@ -134,6 +140,12 @@ impl Network {
         let n32 = self.n32.take().unwrap();
         tokio::spawn(corus_sepp::serve_with(sbi, n32, config, stopper(stops), |_| {}));
     }
+}
+
+/// Whether `uri` names an NF of `mnc` as that PLMN's SEPP hides it.
+fn is_hidden(uri: &str, mnc: &str) -> bool {
+    let host = uri.strip_prefix("https://nf-").and_then(|u| u.split('/').next());
+    host.is_some_and(|h| h.ends_with(&fqdn("", mnc)) && h.matches('.').count() == 5)
 }
 
 /// The subscriber's services: "internet", "ims", and "iot", which no SMF
@@ -315,7 +327,7 @@ async fn a_roaming_ue_is_served_through_its_home_network() {
     };
     assert_eq!(guti.plmn.mnc, "01");
 
-    // The home UDM has the visited AMF, by its FQDN.
+    // The home UDM has the visited AMF, by a hidden name.
     let udm = NrfClient::new(SbiClient::new().unwrap(), &home.nrf_root)
         .discover_api_root("UDM", "AMF", "nudm-uecm")
         .await
@@ -327,10 +339,7 @@ async fn a_roaming_ue_is_served_through_its_home_network() {
     assert_eq!(registration["guami"]["plmnId"], json!(plmn("01")));
     assert_eq!(registration["amfInstanceId"], amf.amf.nf_instance_id.to_string());
     let callback = registration["deregCallbackUri"].as_str().unwrap();
-    assert!(
-        callback.starts_with(&format!("https://{}:", fqdn("amf", "01"))),
-        "{callback}"
-    );
+    assert!(is_hidden(callback, "01"), "{callback}");
 
     // A change of the subscription: notified to the AMF through the SEPPs.
     let key = Key::new(ROAMER, AM_DATA);
@@ -382,10 +391,7 @@ async fn a_roaming_ue_is_served_through_its_home_network() {
     assert_eq!(session["smfInstanceId"], v_smf.nf_instance_id.to_string());
     assert_eq!(session["plmnId"], json!(plmn("01")));
     let callback = session["deregCallbackUri"].as_str().unwrap();
-    assert!(
-        callback.starts_with(&format!("https://{}:", fqdn("smf", "01"))),
-        "{callback}"
-    );
+    assert!(is_hidden(callback, "01"), "{callback}");
 
     // One whose DNN no SMF of the home network serves: it does not break
     // out here instead.

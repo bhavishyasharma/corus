@@ -21,7 +21,8 @@ use serde_json::Value;
 
 use crate::config::{DEFAULT_PURPOSES, Plmn};
 use crate::handshake::{self, N32Context, unreachable};
-use crate::rename::{self, Names};
+use crate::hiding::{self, Hiding};
+use crate::rename::{self, Names, Root};
 use crate::telescopic::Telescope;
 use crate::{PeerState, Sepp};
 
@@ -130,6 +131,18 @@ impl Target {
 }
 
 impl Target {
+    /// The NF of a partner's request where names are hidden: by its hidden
+    /// name, or its own if that is visible. Any other is refused as one
+    /// that is not there.
+    fn opened(self, hiding: &Hiding) -> Result<Self, SbiError> {
+        let https = self.api_root.starts_with("https:");
+        match hiding.open(&Root::new(https, &self.host, None)) {
+            Some(root) => Target::parse(&root.to_string()),
+            None if hiding.is_visible(&self.host.to_ascii_lowercase()) => Ok(self),
+            None => Err(bad_target(format!("{} is not an NF of this PLMN", self.host))),
+        }
+    }
+
     fn of_telescopic(telescope: &Telescope, host: &str) -> Result<Self, SbiError> {
         let root = telescope.original(host).ok_or_else(|| {
             SbiError::new(
@@ -330,7 +343,29 @@ fn rename_answer(answer: &mut Answer, names: &dyn Names) {
     }
 }
 
+/// `answer` as a partner may see it.
+fn hide_answer(answer: &mut Answer, hiding: &Hiding) {
+    rename_answer(answer, &hiding.hider());
+    let (_, headers, body) = answer;
+    hiding::headers(headers);
+    if let Some(problem) = text(headers, "content-type").and_then(|t| hiding::problem(t, body)) {
+        *body = problem;
+    }
+}
+
 impl Relayed {
+    /// As a partner may see it.
+    fn hide(&mut self, hiding: &Hiding) {
+        self.rename(&hiding.hider());
+        self.headers = std::mem::take(&mut self.headers)
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let value = hiding::header(name.as_str(), &value)?;
+                Some((name, value))
+            })
+            .collect();
+    }
+
     /// With NFs renamed.
     fn rename(&mut self, names: &dyn Names) {
         if let Some(path) = rename::path_and_query(&self.path, names) {
@@ -487,12 +522,18 @@ async fn send_out(
     if let Some(telescope) = telescope {
         request.rename(&telescope.collapse());
     }
+    if let Some(hiding) = &sepp.hiding {
+        request.hide(hiding);
+    }
     let extend = telescope.filter(|_| telescopic).map(Telescope::extend);
 
     let mut last = unreachable(format!("no SEPP of {} is a partner", target.plmn));
     for peer in sepp.peers.iter().filter(|p| p.plmns.contains(&target.plmn)) {
         match to_peer(sepp, peer, &target, headers, &request).await? {
             Ok(mut answer) => {
+                if let Some(hiding) = &sepp.hiding {
+                    rename_answer(&mut answer, &hiding.opener());
+                }
                 if let Some(names) = &extend {
                     rename_answer(&mut answer, names);
                 }
@@ -670,6 +711,11 @@ async fn take_in(
     if !sepp.plmns.contains(&target.plmn) || is_sepp {
         return Err(bad_target(format!("{} is not an NF of this PLMN", target.host)));
     }
+    let name = target.host.clone();
+    let target = match &sepp.hiding {
+        Some(hiding) => target.opened(hiding)?,
+        None => target,
+    };
     check_service(sepp, &target, uri.path())?;
     let named = check_origin(headers, &context.plmns)?;
     check_purpose(headers, &context.purposes)?;
@@ -683,6 +729,9 @@ async fn take_in(
             .push((HeaderName::from_static(ORIGINATING_NETWORK_ID), origin));
     }
     let telescope = sepp.telescope.as_ref();
+    if let Some(hiding) = &sepp.hiding {
+        request.rename(&hiding.opener());
+    }
     if let Some(telescope) = telescope.filter(|t| t.is_for(&target.host)) {
         request.rename(&telescope.extend());
     }
@@ -691,6 +740,9 @@ async fn take_in(
             if let Some(telescope) = telescope {
                 rename_answer(&mut answer, &telescope.collapse());
             }
+            if let Some(hiding) = &sepp.hiding {
+                hide_answer(&mut answer, hiding);
+            }
             Ok(sepp.answer(answer))
         }
         Err(e) => {
@@ -698,7 +750,7 @@ async fn take_in(
             // Without the reason, which is this PLMN's own business.
             Err(SbiError::new(
                 Cause::Other(StatusCode::GATEWAY_TIMEOUT, "TARGET_NF_NOT_REACHABLE".into()),
-                format!("{} is not reachable", target.host),
+                format!("{name} is not reachable"),
             ))
         }
     }

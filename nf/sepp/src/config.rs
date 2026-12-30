@@ -10,6 +10,8 @@ use corus_sbi::nrf::NrfConfig;
 use corus_sbi::tls::TlsConfig;
 use serde::Deserialize;
 
+use crate::hiding::Hiding;
+
 /// The purposes assumed when none are given (TS 29.573 §5.2.2, TS 29.500
 /// §6.14.3).
 pub const DEFAULT_PURPOSES: [&str; 2] = ["ROAMING", "INTER_PLMN_MOBILITY"];
@@ -49,6 +51,8 @@ pub struct Config {
     /// Whether NFs may have partners' NFs by telescopic FQDNs, which needs
     /// a certificate on the SBI for `*.<fqdn>`.
     pub telescopic: Option<Telescopic>,
+    /// Whether this PLMN's NFs are hidden from partners.
+    pub topology_hiding: Option<TopologyHiding>,
     /// The NRF to register with.
     pub nrf: Option<NrfConfig>,
 }
@@ -109,6 +113,28 @@ pub struct Telescopic {
     /// partners' requests, such as in callback URIs. In the answers to its
     /// own requests an NF gets them if it uses them.
     pub nfs: Vec<String>,
+}
+
+/// Topology hiding (TS 33.501 §5.9.3.2; [`crate::hiding`]).
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct TopologyHiding {
+    /// The key names are hidden with: 64 hexadecimal digits, the same in
+    /// all of the PLMN's SEPPs.
+    pub key: String,
+    /// The NFs, by FQDN or the domain they are under, that partners see and
+    /// reach by their own names, besides the NRF, the NSSF and the SEPP:
+    /// those they are configured with or make the names of, such as an AMF
+    /// (TS 23.003 §28.3.2.5).
+    pub visible: Vec<String>,
+}
+
+impl std::fmt::Debug for TopologyHiding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TopologyHiding")
+            .field("visible", &self.visible)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The root certificates (PEM) that certificates of these PLMNs' SEPPs
@@ -180,6 +206,14 @@ impl Config {
         PlmnAnchors::new(&anchors).context("the partners' trust anchors")
     }
 
+    /// What hides this PLMN's NFs, if configured.
+    pub fn hiding(&self) -> anyhow::Result<Option<Hiding>> {
+        self.topology_hiding
+            .as_ref()
+            .map(|t| Hiding::new(&t.key, &self.fqdn, domains(&self.plmns)?, &t.visible).map_err(anyhow::Error::msg))
+            .transpose()
+    }
+
     /// Check what the types do not say, but the trust anchors'
     /// certificates ([`Config::anchors`]).
     pub fn check(&self) -> anyhow::Result<()> {
@@ -198,10 +232,12 @@ impl Config {
                 own[0]
             ),
         }
-        for name in self.telescopic.iter().flat_map(|t| &t.nfs) {
+        self.hiding()?;
+        let visible = self.topology_hiding.iter().flat_map(|t| &t.visible);
+        for name in self.telescopic.iter().flat_map(|t| &t.nfs).chain(visible) {
             ensure!(
                 of(name).is_some_and(|plmn| own.contains(&plmn)),
-                "{name:?} (telescopic) is not an FQDN under the domain of the SEPP's PLMN"
+                "{name:?} is not an FQDN under the domain of the SEPP's PLMN"
             );
         }
         let mut anchored: Vec<PlmnDomain> = Vec::new();

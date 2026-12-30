@@ -15,6 +15,8 @@
 //! NFs that do not use `3gpp-Sbi-Target-apiRoot` may have partners' NFs
 //! under this SEPP's name instead ([`telescopic`]).
 //!
+//! Partners may see this PLMN's NFs by hidden names only ([`hiding`]).
+//!
 //! N32-f is protected with TLS, not PRINS: there are no roaming
 //! intermediaries. The contexts the handshakes agree on are kept in
 //! memory; lost ones are negotiated again.
@@ -22,6 +24,7 @@
 pub mod config;
 pub mod forward;
 pub mod handshake;
+pub mod hiding;
 pub mod managed;
 pub mod rename;
 pub mod telescopic;
@@ -44,6 +47,7 @@ use tokio::sync::watch;
 pub use config::Config;
 use config::{Peer, domains};
 use handshake::N32Context;
+use hiding::Hiding;
 use telescopic::Telescope;
 
 /// How often a handshake is tried with the partners without a context.
@@ -139,6 +143,8 @@ pub struct Sepp {
     client: SbiClient,
     /// If it gives partners' NFs telescopic FQDNs.
     pub(crate) telescope: Option<Telescope>,
+    /// If it hides this PLMN's NFs from partners.
+    pub(crate) hiding: Option<Hiding>,
 }
 
 /// The SBI: requests of this PLMN's NFs for partners', and the SEPP's own
@@ -271,6 +277,7 @@ where
         tls: tls.clone(),
         anchors,
         telescope,
+        hiding: config.hiding()?,
         config,
     });
     started(sepp.clone());
