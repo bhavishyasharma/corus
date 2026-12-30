@@ -372,12 +372,28 @@ impl NrfClient {
         service_name: &str,
         params: &[(&str, String)],
     ) -> Result<Option<String>, ClientError> {
+        Ok(self
+            .discover_instance_with(target_nf_type, requester_nf_type, service_name, params)
+            .await?
+            .map(|(_, root)| root))
+    }
+
+    /// [`Self::discover_api_root_with`], with the NF instance's ID before
+    /// the apiRoot.
+    pub async fn discover_instance_with(
+        &self,
+        target_nf_type: &str,
+        requester_nf_type: &str,
+        service_name: &str,
+        params: &[(&str, String)],
+    ) -> Result<Option<(String, String)>, ClientError> {
         let result = self
             .discover_with(target_nf_type, requester_nf_type, &[service_name], params)
             .await?;
         Ok(result.nf_instances.iter().find_map(|profile| {
             let profile = serde_json::to_value(profile).ok()?;
-            service_api_root(&profile, service_name)
+            let id = profile["nfInstanceId"].as_str()?.to_string();
+            Some((id, service_api_root(&profile, service_name)?))
         }))
     }
 

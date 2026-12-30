@@ -132,8 +132,17 @@ async fn create(
     body: &Value,
     psi: u8,
 ) -> Result<corus_sbi::client::SbiResponse<corus_sbi::multipart::Multipart<Value>>, ClientError> {
-    SbiClient::new()
-        .unwrap()
+    create_with(&SbiClient::new().unwrap(), smf_api, body, psi).await
+}
+
+/// [`create`], sent by `client`.
+async fn create_with(
+    client: &SbiClient,
+    smf_api: &str,
+    body: &Value,
+    psi: u8,
+) -> Result<corus_sbi::client::SbiResponse<corus_sbi::multipart::Multipart<Value>>, ClientError> {
+    client
         .send_multipart::<_, Value>(
             Method::POST,
             &format!("{smf_api}/nsmf-pdusession/v1/pdu-sessions"),
@@ -444,5 +453,16 @@ async fn home_routed_session_rejected() {
         panic!("not refused");
     };
     assert_eq!(problem.status, StatusCode::BAD_REQUEST);
+
+    // A V-SMF that comes from another PLMN than the serving one it names.
+    let from = SbiClient::new().unwrap().with_header(
+        http::HeaderName::from_static("3gpp-sbi-originating-network-id"),
+        "001-03".into(),
+    );
+    let body = create_data(&vsmf.root, 5, "internet");
+    let Err(ClientError::Problem(problem)) = create_with(&from, api, &body, 5).await else {
+        panic!("not refused");
+    };
+    assert_eq!(problem.status, StatusCode::FORBIDDEN);
     assert_eq!(smf.session_count(), 0);
 }

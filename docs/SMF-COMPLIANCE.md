@@ -337,8 +337,9 @@ Items that need the UPF too name the item in
     V-UPF. Not yet: a V-UPF change, flows the access network failed
     reported to the H-SMF, `ueLocation` to the H-SMF.
   - [x] The AMF's `hSmfUri` (`nf/amf/src/ue/sessions.rs`): H-SMFs are
-    configured per home PLMN (`smf.home`, standing in for discovery
-    through the home NRF and the SEPP); a UE whose IMSI is of such a PLMN
+    configured per home PLMN (`smf.home`), or discovered there through the
+    home NRF and the SEPPs (ADR 0025, step 4;
+    `nf/amf/tests/visited_network.rs`); a UE whose IMSI is of such a PLMN
     gets home-routed sessions, except emergency ones and DNNs its SMF
     selection data marks `lboRoamingAllowed`. `nf/amf/tests/roaming.rs`
     runs the AMF, a corus V-SMF and a corus H-SMF, each with a simulated

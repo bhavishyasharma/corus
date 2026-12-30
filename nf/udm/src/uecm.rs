@@ -125,6 +125,7 @@ async fn register_smf(
         )
         .with_invalid_param("/pduSessionId", "differs from the URI"));
     }
+    from_its_plmn(&headers, &body["plmnId"])?;
     Features::negotiate(&mut body, feature::SUPPORTED);
     if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
         return Err(user_not_found(&supi));
@@ -474,15 +475,11 @@ fn amf_binding(registration: &Value) -> Option<(String, String)> {
 /// which the SEPPs verify) registers an NF of that PLMN, `plmn`, not of a
 /// third.
 fn from_its_plmn(headers: &HeaderMap, plmn: &Value) -> Result<(), SbiError> {
-    let Some(origin) = headers.get(corus_sbi::interconnect::ORIGINATING_NETWORK_ID) else {
-        return Ok(());
-    };
-    let origin = origin.to_str().ok().and_then(corus_sbi::interconnect::originating_plmn);
     let (mcc, mnc) = (
         plmn["mcc"].as_str().unwrap_or_default(),
         plmn["mnc"].as_str().unwrap_or_default(),
     );
-    if origin.is_some() && origin == corus_sbi::interconnect::PlmnDomain::new(mcc, mnc) {
+    if corus_sbi::interconnect::speaks_for(headers, mcc, mnc) {
         return Ok(());
     }
     Err(SbiError::without_cause(

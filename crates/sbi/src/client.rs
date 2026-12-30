@@ -218,6 +218,12 @@ impl SbiClient {
         self.outside.as_ref()?.home(supi_or_suci).await
     }
 
+    /// This NF's PLMN, if it knows one: the serving PLMN of the UEs it
+    /// serves from others.
+    pub fn plmn(&self) -> Option<&crate::interconnect::Plmn> {
+        self.outside.as_ref().map(|outside| &outside.plmn)
+    }
+
     /// The SCP requests go through, if any.
     pub fn scp(&self) -> Option<&str> {
         self.scp.as_deref()

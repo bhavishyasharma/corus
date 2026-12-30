@@ -257,8 +257,8 @@ log, so the gNB waits for an answer that never comes.
   SMF does not set, so every SMF matched). (SMF side: SMF U4, which put
   `smfInfo` in the SMF's profile and noted this as an AMF item.) Not yet:
   the SMF's load or locality among several that match (the first is
-  taken), and the H-SMF of a home-routed session, still configured (ADR
-  0019).
+  taken). The H-SMF of a home-routed session is discovered too, in the
+  UE's home PLMN (ADR 0025, step 4).
 - [x] **S2** N1N2 transfers for a UE in CM-IDLE (TS 23.502 §4.2.3.3 step
   3a, 4): held while the UE is paged (and while its context is set up
   again), no longer an N1 message dropped. The UE's answer (Service

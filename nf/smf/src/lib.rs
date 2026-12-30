@@ -251,6 +251,17 @@ impl Smf {
         self.contexts.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// How many sessions the SMF hears of subscription changes of from the
+    /// UDM.
+    pub fn sessions_subscribed(&self) -> usize {
+        self.contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| c.sdm_subscription.is_some())
+            .count()
+    }
+
     /// The tracking areas the SMF last heard its sessions' UEs are in.
     pub fn session_tacs(&self) -> Vec<Option<String>> {
         self.contexts

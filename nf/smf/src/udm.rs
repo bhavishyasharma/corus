@@ -51,7 +51,12 @@ impl Smf {
             return;
         }
         let (supi, psi) = (&c.supi, c.pdu_session_id);
-        match self.udm_api_root("nudm-uecm").await {
+        // An emergency session is of the serving network alone: a roaming
+        // UE's home UDM does not hear of it (TS 23.502 §4.3.2.2.1 step 4).
+        if c.emergency && self.client.home_plmn(supi).await.is_some() {
+            return;
+        }
+        match self.udm_api_root(supi, "nudm-uecm").await {
             Ok(root) => {
                 let url = format!("{root}/nudm-uecm/v1/{supi}/registrations/smf-registrations/{psi}");
                 let body = json!({
@@ -88,7 +93,7 @@ impl Smf {
         if c.emergency {
             return;
         }
-        let root = match self.udm_sdm_api_root().await {
+        let root = match self.udm_sdm_api_root(supi).await {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(%supi, psi, error = %e, "no UDM to subscribe at");
@@ -131,7 +136,7 @@ impl Smf {
         if !context.udm_registered {
             return;
         }
-        let url = match self.udm_api_root("nudm-uecm").await {
+        let url = match self.udm_api_root(supi, "nudm-uecm").await {
             Ok(root) => format!("{root}/nudm-uecm/v1/{supi}/registrations/smf-registrations/{psi}"),
             Err(e) => {
                 tracing::warn!(%supi, psi, error = %e, "no UDM to deregister at");

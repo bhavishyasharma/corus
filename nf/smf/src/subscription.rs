@@ -269,21 +269,28 @@ fn percent(s: &str) -> String {
 }
 
 impl Smf {
-    /// The UDM's apiRoot for Nudm_SDM: configured, or discovered.
-    pub(crate) async fn udm_sdm_api_root(&self) -> anyhow::Result<String> {
-        self.udm_api_root("nudm-sdm").await
+    /// The apiRoot of `supi`'s UDM for Nudm_SDM ([`Self::udm_api_root`]).
+    pub(crate) async fn udm_sdm_api_root(&self, supi: &str) -> anyhow::Result<String> {
+        self.udm_api_root(supi, "nudm-sdm").await
     }
 
-    /// The UDM's apiRoot for a service: configured, or discovered.
-    pub(crate) async fn udm_api_root(&self, service: &str) -> anyhow::Result<String> {
-        if let Some(root) = &self.config.udm_api_root {
+    /// The apiRoot of `supi`'s UDM for a service (TS 23.501 §6.3.8): for a
+    /// roaming UE, whose session breaks out here, in its home PLMN; else
+    /// configured, or else discovered.
+    pub(crate) async fn udm_api_root(&self, supi: &str, service: &str) -> anyhow::Result<String> {
+        let home = self.client.home_plmn(supi).await;
+        if let (None, Some(root)) = (&home, &self.config.udm_api_root) {
             return Ok(root.trim_end_matches('/').to_string());
         }
         let nrf = self
             .nrf
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no UDM configured and no NRF"))?;
-        nrf.discover_api_root("UDM", "SMF", service)
+        let params = match &home {
+            Some(plmn) => vec![corus_sbi::nrf::in_plmn(plmn), ("supi", supi.to_string())],
+            None => Vec::new(),
+        };
+        nrf.discover_api_root_with("UDM", "SMF", service, &params)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("no UDM found through the NRF"))
@@ -326,15 +333,20 @@ impl Smf {
     }
 
     /// The UE's session management data in `slice` (Nudm_SDM sm-data), for
-    /// `dnn` or all: `Value::Null` if there is none.
+    /// `dnn` or all: `Value::Null` if there is none. For a roaming UE, that
+    /// for this network as its serving PLMN.
     pub(crate) async fn sm_data(&self, supi: &str, slice: &SNssai, dnn: Option<&str>) -> anyhow::Result<Value> {
-        let root = self.udm_sdm_api_root().await?;
+        let root = self.udm_sdm_api_root(supi).await?;
         let mut url = format!(
             "{root}/nudm-sdm/v2/{supi}/sm-data?single-nssai={}",
             percent(&snssai_json(slice).to_string())
         );
         if let Some(dnn) = dnn {
             url.push_str(&format!("&dnn={}", percent(dnn)));
+        }
+        if let (Some(_), Some(plmn)) = (self.client.home_plmn(supi).await, self.client.plmn()) {
+            let plmn = json!({ "mcc": plmn.mcc, "mnc": plmn.mnc }).to_string();
+            url.push_str(&format!("&plmn-id={}", percent(&plmn)));
         }
         match self.client.get(&url).await {
             Ok(r) => Ok(r.body.unwrap_or_default()),

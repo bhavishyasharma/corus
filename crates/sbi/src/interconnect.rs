@@ -268,6 +268,18 @@ pub fn originating_plmn(value: &str) -> Option<PlmnDomain> {
     parts.next().is_none().then_some(plmn)
 }
 
+/// Whether a request that says it is about PLMN `mcc`-`mnc`'s own NF or
+/// network may: one from another PLMN, by the
+/// `3gpp-Sbi-Originating-Network-Id` that the SEPPs verify, speaks for that
+/// PLMN only.
+pub fn speaks_for(headers: &http::HeaderMap, mcc: &str, mnc: &str) -> bool {
+    let Some(origin) = headers.get(ORIGINATING_NETWORK_ID) else {
+        return true;
+    };
+    let origin = origin.to_str().ok().and_then(originating_plmn);
+    origin.is_some() && origin == PlmnDomain::new(mcc, mnc)
+}
+
 /// The PLMNs this process's NF serves, as configured ([`serves`]).
 static OWN: std::sync::RwLock<Vec<PlmnDomain>> = std::sync::RwLock::new(Vec::new());
 
@@ -454,6 +466,23 @@ mod tests {
         }
         assert_eq!(PlmnDomain::new("1", "01"), None);
         assert_eq!(PlmnDomain::new("001", "x1"), None);
+    }
+
+    #[test]
+    fn whom_a_request_speaks_for() {
+        let from = |origin: Option<&'static str>| {
+            let mut headers = http::HeaderMap::new();
+            if let Some(origin) = origin {
+                headers.insert(ORIGINATING_NETWORK_ID, http::HeaderValue::from_static(origin));
+            }
+            headers
+        };
+        assert!(speaks_for(&from(None), "001", "02"));
+        assert!(speaks_for(&from(Some("001-01")), "001", "01"));
+        assert!(speaks_for(&from(Some("001-001; src: SEPP")), "001", "01"));
+        assert!(!speaks_for(&from(Some("001-01")), "001", "02"));
+        assert!(!speaks_for(&from(Some("nonsense")), "001", "01"));
+        assert!(!speaks_for(&from(Some("nonsense")), "", ""));
     }
 
     /// The certificate's PLMNs choose the roots: a partner's CA vouches for

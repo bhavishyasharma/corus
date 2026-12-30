@@ -2531,3 +2531,6 @@ pub async fn dereg_notify(amf: &Amf, reason: &str, access: &str) -> http::Status
         .unwrap()
         .0
 }
+
+// After the macros, which it uses.
+pub mod sessions;

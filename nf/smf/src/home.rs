@@ -70,6 +70,15 @@ async fn create(
             .ok_or_else(|| missing("vcnTunnelInfo"))?,
     };
     let data = sm_context_data(&data)?;
+    // A V-SMF of another PLMN speaks for its own.
+    let serving = &data.serving_network;
+    let (mcc, mnc) = (serving.mcc.to_string(), serving.mnc.to_string());
+    if !corus_sbi::interconnect::speaks_for(&headers, &mcc, &mnc) {
+        return Err(SbiError::without_cause(
+            StatusCode::FORBIDDEN,
+            format!("the request does not come from PLMN {mcc}-{mnc}"),
+        ));
+    }
     let root = api_root(&headers, &uri);
     let e = match admit(&smf, root.clone(), data, &parts, Some(home)).await? {
         Ok(e) => e,
@@ -220,6 +229,7 @@ impl Smf {
             body["n1SmInfoToUe"] = json!({ "contentId": "n1SmInfoToUe" });
             let answer = self
                 .client
+                .callback("Nsmf_PDUSession_Update", 1)
                 .send_multipart::<_, Value>(
                     http::Method::POST,
                     &format!("{}/modify", home.vsmf_uri),

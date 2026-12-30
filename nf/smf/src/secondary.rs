@@ -309,7 +309,9 @@ impl Smf {
             return;
         }
         let body = json!({ "statusInfo": { "resourceStatus": "RELEASED" } });
-        if let Err(e) = self.client.post::<_, Value>(status_uri, &body).await {
+        // Secondary authentication is not done for home-routed sessions.
+        let client = self.client.callback(crate::pdu_session::status_callback(false), 1);
+        if let Err(e) = client.post::<_, Value>(status_uri, &body).await {
             tracing::warn!(supi = %target.supi, error = %e, "SM context status notification failed");
         }
     }

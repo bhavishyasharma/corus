@@ -316,8 +316,10 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Done (step 4, first part):** a roaming UE registers with a visited
   AMF, authenticated and authorized by its home AUSF and UDM, which notify
   the AMF through the SEPPs.
-- **Not yet:** roaming UEs' PDU sessions (step 4, second part), its
-  package and the k8s test (5); PRINS, telescopic FQDNs, topology hiding,
+- **Done (step 4, second part):** its PDU sessions are home-routed through
+  an H-SMF discovered in the home network, or break out in the visited one
+  where its subscription allows it.
+- **Not yet:** its package and the k8s test (5); PRINS, telescopic FQDNs, topology hiding,
   SNPNs.
 
 ## Analytics

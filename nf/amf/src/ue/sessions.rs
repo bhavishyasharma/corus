@@ -288,6 +288,27 @@ impl Ue {
                 .not_forwarded_for(payload_container_type::N1_SM, n1, gmm_cause::DNN_NOT_SUPPORTED_IN_SLICE)
                 .await;
         }
+        // A home-routed session (TS 23.502 §4.3.2.2.2; ADR 0019): the UE is
+        // another PLMN's, and its subscription does not allow the DNN local
+        // breakout. Without an H-SMF there is no session: it may not break
+        // out here.
+        let breaks_out = |d: &str| {
+            self.subscription
+                .as_ref()
+                .is_some_and(|s| s.local_breakout(&SNssai::new(s_nssai.sst, s_nssai.sd), d))
+        };
+        let home = match &dnn {
+            _ if emergency => Ok(None),
+            Some(d) if breaks_out(d) => Ok(None),
+            d => amf.home_smf(&supi, &s_nssai, d.as_deref()).await,
+        };
+        let home = match home {
+            Ok(home) => home,
+            Err(e) => {
+                tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, psi, error = %e, "no H-SMF");
+                return self.not_forwarded(payload_container_type::N1_SM, n1).await;
+            }
+        };
         // A new session for an SSC mode 3 one moving to another anchor
         // (TS 23.502 §4.3.5.2): the old session's ID, which the same SMF
         // serves.
@@ -308,7 +329,12 @@ impl Ue {
                 Some(root) => Ok(root.trim_end_matches('/').to_string()),
                 None => amf.smf_api_root(&s_nssai, ecd.dnn.as_deref(), self.tai.as_ref()).await,
             },
-            (None, false) => amf.smf_api_root(&s_nssai, dnn.as_deref(), self.tai.as_ref()).await,
+            // The DNN is the H-SMF's to serve, not the V-SMF's (TS 23.501
+            // §6.3.2).
+            (None, false) => {
+                let dnn = dnn.as_deref().filter(|_| home.is_none());
+                amf.smf_api_root(&s_nssai, dnn, self.tai.as_ref()).await
+            }
         };
         let smf = match selected {
             Ok(root) => root,
@@ -317,8 +343,8 @@ impl Ue {
                 // An SMF serves the slice, but none the DNN in it: #91;
                 // otherwise #90 (TS 24.501 §5.4.5.2.5).
                 let in_slice = match &dnn {
-                    Some(_) => amf.smf_api_root(&s_nssai, None, self.tai.as_ref()).await.is_ok(),
-                    None => false,
+                    Some(_) if home.is_none() => amf.smf_api_root(&s_nssai, None, self.tai.as_ref()).await.is_ok(),
+                    _ => false,
                 };
                 let cause = if in_slice {
                     gmm_cause::DNN_NOT_SUPPORTED_IN_SLICE
@@ -353,17 +379,8 @@ impl Ue {
         if let Some(pei) = &self.pei {
             data["pei"] = json!(pei);
         }
-        // A home-routed session (TS 23.502 §4.3.2.2.2; ADR 0019): the
-        // UE's home PLMN has an H-SMF, and its subscription does not allow
-        // the DNN local breakout.
-        if let Some(home) = amf.config.smf.home_smf(&supi).filter(|_| !emergency)
-            && let Some(dnn) = &dnn
-            && !self
-                .subscription
-                .as_ref()
-                .is_some_and(|s| s.local_breakout(&s_nssai, dnn))
-        {
-            data["hSmfUri"] = json!(format!("{}/nsmf-pdusession/v1", home.api_root.trim_end_matches('/')));
+        if let Some(home) = &home {
+            data["hSmfUri"] = json!(format!("{}/nsmf-pdusession/v1", home.api_root));
             if let Some(id) = &home.nf_instance_id {
                 data["hSmfId"] = json!(id);
             }

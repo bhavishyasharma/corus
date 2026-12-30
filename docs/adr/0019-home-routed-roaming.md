@@ -163,7 +163,8 @@ its subscription does not allow local breakout for
 The H-SMF would be found through the home network's NRF, over a SEPP.
 Neither exists yet, so the AMF takes home SMFs from its configuration, per
 home PLMN, as the SMF takes its peers now. This stands in for the
-discovery until the SEPP (NF 17).
+discovery until the SEPP (NF 17). (Since then the AMF discovers it, for a
+home PLMN not configured: ADR 0025, step 4.)
 
 Serving roaming UEs themselves is not part of F7: registration and
 authentication through the home network's AUSF and UDM. Tests drive a

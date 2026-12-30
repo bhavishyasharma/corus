@@ -3561,7 +3561,8 @@ impl Smf {
             return;
         }
         let body = json!({ "statusInfo": { "resourceStatus": "RELEASED" } });
-        match self.client.post::<_, Value>(&context.status_uri, &body).await {
+        let client = self.client.callback(status_callback(context.home.is_some()), 1);
+        match client.post::<_, Value>(&context.status_uri, &body).await {
             Ok(_) => {
                 tracing::debug!(supi = %context.supi, psi = context.pdu_session_id, "the AMF knows the SM context is released")
             }
@@ -4606,6 +4607,17 @@ pub(crate) fn snssai_json(s: &SNssai) -> Value {
     match s.sd {
         Some(sd) => json!({ "sst": s.sst, "sd": hex::encode(sd) }),
         None => json!({ "sst": s.sst }),
+    }
+}
+
+/// The callback type (TS 29.500 Annex B) of a session's status
+/// notifications: to the V-SMF of a home-routed session (TS 29.502
+/// §5.2.2.10), else to the AMF (§5.2.2.5).
+pub(crate) fn status_callback(home_routed: bool) -> &'static str {
+    if home_routed {
+        "Nsmf_PDUSession_StatusNotify"
+    } else {
+        "Nsmf_PDUSession_smContextStatusNotification"
     }
 }
 

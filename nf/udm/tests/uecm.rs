@@ -837,6 +837,30 @@ async fn the_smsf_registers_for_3gpp_access() {
 }
 
 /// An AMF registers for its own PLMN only, if it comes from another; its
+/// An SMF of another PLMN, of a session that breaks out there, registers
+/// itself for that PLMN only.
+#[tokio::test]
+async fn an_smf_of_another_plmn() {
+    let (uecm, client, _stops) = start().await;
+    let url = format!("{uecm}/{SUPI}/registrations/smf-registrations/5");
+    let registration = |mnc: &str| {
+        json!({
+            "smfInstanceId": "5f8e7c1a-0000-4000-8000-000000000001",
+            "pduSessionId": 5,
+            "singleNssai": { "sst": 1 },
+            "dnn": "internet",
+            "plmnId": { "mcc": "001", "mnc": mnc },
+        })
+    };
+    let client = client.with_header(
+        http::HeaderName::from_static("3gpp-sbi-originating-network-id"),
+        "001-02".into(),
+    );
+    let e = client.put::<_, Value>(&url, &registration("01")).await.unwrap_err();
+    assert_eq!(problem(e).0, 403);
+    client.put::<_, Value>(&url, &registration("02")).await.unwrap();
+}
+
 /// notifications say what they are (TS 29.500 §5.2.3.2.3), for the SEPPs.
 #[tokio::test]
 async fn an_amf_of_another_plmn() {

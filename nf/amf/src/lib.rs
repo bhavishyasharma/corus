@@ -185,6 +185,12 @@ pub struct Amf {
     restoring: tokio::sync::Mutex<()>,
 }
 
+/// The H-SMF of a home-routed session ([`Amf::home_smf`]).
+pub(crate) struct HomeSmf {
+    pub(crate) api_root: String,
+    pub(crate) nf_instance_id: Option<String>,
+}
+
 /// An authentication started at the AUSF (TS 29.509 §5.2.2.2.2).
 #[derive(Debug)]
 pub(crate) enum AuthContext {
@@ -598,6 +604,37 @@ impl Amf {
         nrf.discover_api_root_with("SMF", "AMF", "nsmf-pdusession", &params)
             .await?
             .with_context(|| format!("no SMF found through the NRF for {s_nssai:?} and DNN {dnn:?}"))
+    }
+
+    /// The H-SMF of a session of `supi` that does not break out here: the
+    /// one configured for its home PLMN, or, for a UE of a PLMN that a SEPP
+    /// reaches, one discovered there that serves the DNN in the slice (TS
+    /// 23.502 §4.3.2.2.3.3). `None` for the network's own subscribers.
+    async fn home_smf(&self, supi: &str, s_nssai: &SNssai, dnn: Option<&str>) -> anyhow::Result<Option<HomeSmf>> {
+        if let (Some(home), Some(_)) = (self.config.smf.home_smf(supi), dnn) {
+            return Ok(Some(HomeSmf {
+                api_root: home.api_root.trim_end_matches('/').to_string(),
+                nf_instance_id: home.nf_instance_id.clone(),
+            }));
+        }
+        let Some(plmn) = self.client.home_plmn(supi).await else {
+            return Ok(None);
+        };
+        let dnn = dnn.with_context(|| format!("no DNN for a session in {plmn}"))?;
+        let nrf = self.nrf.as_ref().context("no NRF")?;
+        let params = [
+            corus_sbi::nrf::in_plmn(&plmn),
+            ("snssais", json!([ue::snssai_json(s_nssai)]).to_string()),
+            ("dnn", dnn.to_string()),
+        ];
+        let (id, api_root) = nrf
+            .discover_instance_with("SMF", "AMF", "nsmf-pdusession", &params)
+            .await?
+            .with_context(|| format!("no SMF found in {plmn} for {s_nssai:?} and DNN {dnn}"))?;
+        Ok(Some(HomeSmf {
+            api_root,
+            nf_instance_id: Some(id),
+        }))
     }
 
     /// The PCF to use for `service`: configured, or else discovered through

@@ -1,25 +1,32 @@
 //! A roaming UE (TS 23.502 §4.2.2.2.2; TS 33.501 §6.1.2): the AMF of PLMN
 //! 001-01 registers a subscriber of 001-02, whose AUSF and UDM it finds
-//! through both PLMNs' NRFs, and uses through both SEPPs.
+//! through both PLMNs' NRFs, and uses through both SEPPs. Its PDU sessions
+//! are home-routed, through an SMF of each PLMN, or break out in the
+//! visited one where its subscription allows it (TS 23.502 §4.3.2.2).
 //!
 //! A process has one SBI identity: its certificate stands for every NF of
 //! both PLMNs, also as an SCP, which lets it register them all.
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use common::sessions::*;
 use common::*;
 use corus_amf::{Amf, Config};
 use corus_nas::gmm::{GmmBody, GmmMessage, iei};
+use corus_nas::gsm::{self, GsmBody, GsmMessage};
 use corus_nas::security::header_type;
 use corus_nas::types::{MobileIdentity, Ngksi};
+use corus_pfcp::types::message as m;
 use corus_sbi::client::SbiClient;
 use corus_sbi::interconnect::Plmn;
 use corus_sbi::nrf::{NrfClient, NrfConfig};
 use corus_sbi::tls::test_pki::TestCa;
 use corus_sbi::tls::{Tls, TlsConfig};
 use corus_sepp::config::{N32Config, Peer, TrustAnchor};
+use corus_subscriber_store::{Key, resource::AM_DATA, resource::SMF_SELECTION_DATA};
 use corus_udr::SubscriberStore;
 use corus_udr::provision::{self, Credentials};
 use serde_json::{Value, json};
@@ -62,7 +69,7 @@ impl Network {
     async fn new(mnc: &'static str, scratch: &Scratch) -> Self {
         let (nrf, _) = listener().await;
         let (n32, _) = listener().await;
-        for nf in ["nrf", "ausf", "udm", "amf", "sepp", "udr"] {
+        for nf in ["nrf", "ausf", "udm", "amf", "sepp", "udr", "smf"] {
             corus_sbi::client::learn(&fqdn(nf, mnc), "127.0.0.1".parse().unwrap());
         }
         let ca = TestCa::new(mnc);
@@ -129,6 +136,48 @@ impl Network {
     }
 }
 
+/// The subscriber's services: "internet", "ims", and "iot", which no SMF
+/// serves.
+fn profile() -> corus_udr::provision::Profile {
+    corus_udr::provision::Profile {
+        dnns: vec!["internet".into(), "ims".into(), "iot".into()],
+        ..default_profile()
+    }
+}
+
+/// An SMF of `network` with a simulated UPF. Its addresses are its own:
+/// `10.{net}.0.0/16` for "internet", the next for "ims".
+async fn smf(network: &Network, net: u8, stops: &mut Vec<oneshot::Sender<()>>) -> (Arc<corus_smf::Smf>, FakeUpf) {
+    let upf = FakeUpf::start().await;
+    let dnn = |name: &str, net: u8| corus_smf::config::DnnConfig {
+        dnn: name.into(),
+        pool: format!("10.{net}.0.0/16"),
+        ..Default::default()
+    };
+    let config = corus_smf::Config {
+        nrf: Some(network.nrf_config("smf")),
+        n4: corus_smf::config::N4Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            address: None,
+            heartbeat_interval: 1,
+            gtpu_port: 0,
+        },
+        upfs: vec![corus_smf::config::UpfConfig {
+            n4: upf.addr,
+            ..Default::default()
+        }],
+        dnns: vec![dnn("internet", net), dnn("ims", net + 1)],
+        ..Default::default()
+    };
+    let (l, _) = listener().await;
+    let (smf, serving) = corus_smf::start(l, config).await.unwrap();
+    for u in &smf.upfs {
+        assert!(u.n4.wait_associated(Duration::from_secs(5)).await, "PFCP association");
+    }
+    tokio::spawn(serving.serve(smf.clone(), stopper(stops)));
+    (smf, upf)
+}
+
 /// Wait until the NRF at `root` finds the NF.
 async fn found(root: &str, target: &str, requester: &str, service: Option<&str>, params: &[(&str, String)]) {
     let nrf = NrfClient::new(SbiClient::new().unwrap(), root);
@@ -157,9 +206,14 @@ async fn home_network(home: &Network, stops: &mut Vec<oneshot::Sender<()>>) -> S
         akma: false,
     };
     provision::add(&store, &credentials).await.unwrap();
-    provision::set_profile(&store, ROAMER, &default_profile())
-        .await
-        .unwrap();
+    provision::set_profile(&store, ROAMER, &profile()).await.unwrap();
+    // "ims" may break out in the visited network.
+    let key = Key::new(ROAMER, SMF_SELECTION_DATA);
+    let mut selection = store.get(&key).await.unwrap().unwrap();
+    for slice in selection["subscribedSnssaiInfos"].as_object_mut().unwrap().values_mut() {
+        slice["dnnInfos"][1]["lboRoamingAllowed"] = json!(true);
+    }
+    store.put(&key, selection).await.unwrap();
     let (l, _) = listener().await;
     let udr = Some(home.nrf_config("udr"));
     tokio::spawn(corus_udr::serve_registered(l, store.clone(), udr, stopper(stops)));
@@ -190,16 +244,27 @@ async fn home_network(home: &Network, stops: &mut Vec<oneshot::Sender<()>>) -> S
     store
 }
 
+/// What an SMF registered at the UDM, once it has.
+async fn registered(client: &SbiClient, url: &str) -> Value {
+    for _ in 0..250 {
+        if let Ok(r) = client.get::<Value>(url).await {
+            return r.body.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no registration at {url}");
+}
+
 #[tokio::test]
-async fn a_roaming_ue_registers_through_its_home_network() {
+async fn a_roaming_ue_is_served_through_its_home_network() {
     let scratch = Scratch(std::env::temp_dir().join(format!("corus-roaming-{}", uuid::Uuid::new_v4())));
-    let names: Vec<String> = ["nrf", "sepp", "udm", "ausf", "udr", "amf"]
+    let names: Vec<String> = ["nrf", "sepp", "udm", "ausf", "udr", "amf", "smf"]
         .iter()
         .flat_map(|nf| [fqdn(nf, "01"), fqdn(nf, "02")])
         .chain(["127.0.0.1".to_string()])
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let types = ["AMF", "AUSF", "UDM", "UDR", "NRF", "SEPP", "SCP"];
+    let types = ["AMF", "AUSF", "UDM", "UDR", "NRF", "SEPP", "SCP", "SMF"];
     let id = uuid::Uuid::new_v4();
     let files = TestCa::new("operators").write_for(&scratch.0.join("sbi"), &names, Some(id), &types);
     corus_sbi::tls::install(Tls::load(files).unwrap()).unwrap();
@@ -209,6 +274,8 @@ async fn a_roaming_ue_registers_through_its_home_network() {
     visited.start(&home, &mut stops).await;
     home.start(&visited, &mut stops).await;
     let store = home_network(&home, &mut stops).await;
+    let (v_smf, v_upf) = smf(&visited, 55, &mut stops).await;
+    let (h_smf, h_upf) = smf(&home, 45, &mut stops).await;
 
     let config = Config {
         nrf: Some(visited.nrf_config("amf")),
@@ -227,9 +294,14 @@ async fn a_roaming_ue_registers_through_its_home_network() {
         found(&network.nrf_root, "SEPP", "AMF", None, &remote).await;
     }
     let target = [("target-plmn-list", json!([plmn("02")]).to_string())];
-    for (nf, requester, service) in [("AUSF", "AMF", "nausf-auth"), ("UDM", "AMF", "nudm-uecm")] {
+    for (nf, requester, service) in [
+        ("AUSF", "AMF", "nausf-auth"),
+        ("UDM", "AMF", "nudm-uecm"),
+        ("SMF", "AMF", "nsmf-pdusession"),
+    ] {
         found(&visited.nrf_root, nf, requester, Some(service), &target).await;
     }
+    found(&visited.nrf_root, "SMF", "AMF", Some("nsmf-pdusession"), &[]).await;
 
     let amf = OtherAmf { amf, associations };
     let mut gnb = amf.connect_gnb("test-gnb", GNB_ID).await;
@@ -261,9 +333,10 @@ async fn a_roaming_ue_registers_through_its_home_network() {
     );
 
     // A change of the subscription: notified to the AMF through the SEPPs.
-    let mut profile = default_profile();
-    profile.ue_ambr = "500 Mbps".into();
-    provision::set_profile(&store, ROAMER, &profile).await.unwrap();
+    let key = Key::new(ROAMER, AM_DATA);
+    let mut access = store.get(&key).await.unwrap().unwrap();
+    access["subscribedUeAmbr"] = json!({ "uplink": "500 Mbps", "downlink": "500 Mbps" });
+    store.put(&key, access).await.unwrap();
     let pdu = tokio::time::timeout(Duration::from_secs(5), gnb.recv())
         .await
         .expect("the changed UE-AMBR goes to the gNB");
@@ -278,7 +351,78 @@ async fn a_roaming_ue_registers_through_its_home_network() {
     );
     assert!(from.put::<_, Value>(&url, &third).await.is_err());
 
-    // Deregistered: the home UDM is told.
+    // A home-routed session: the AMF finds the H-SMF in the home PLMN.
+    let smfs = HomeRouted {
+        v_smf: &v_smf,
+        v_upf: &v_upf,
+        h_smf: &h_smf,
+        h_upf: &h_upf,
+    };
+    establish(&smfs, &mut gnb, &mut ue, amf_id).await;
+    let sessions = format!("{udm}/nudm-uecm/v1/{ROAMER}/registrations/smf-registrations");
+    let session = registered(&direct, &format!("{sessions}/1")).await;
+    assert_eq!(session["smfInstanceId"], h_smf.nf_instance_id.to_string());
+    // The UE releases it: through the V-SMF to the H-SMF.
+    gsm_up(&gnb, &mut ue, amf_id, GsmMessage::new(1, 3, GsmBody::ReleaseRequest)).await;
+    let command = release_command(&mut gnb, &mut ue).await;
+    assert_eq!(command.body, GsmBody::ReleaseCommand { cause: 36 });
+    gsm_up(&gnb, &mut ue, amf_id, GsmMessage::new(1, 3, GsmBody::ReleaseComplete)).await;
+    until("both sessions released", || {
+        v_smf.session_count() == 0 && h_smf.session_count() == 0
+    })
+    .await;
+
+    // One that breaks out here: the visited SMF's alone, with the
+    // subscription of the home UDM, where it registers.
+    let (accept, _) = open(&mut gnb, &mut ue, amf_id, 2, "ims").await;
+    assert_eq!(&accept.ies.get(gsm::iei::PDU_ADDRESS).unwrap()[..3], [1, 10, 56]);
+    gnb.send(setup_response(amf_id, 2)).await;
+    assert_eq!((v_smf.session_count(), h_smf.session_count()), (1, 0));
+    let session = registered(&direct, &format!("{sessions}/2")).await;
+    assert_eq!(session["smfInstanceId"], v_smf.nf_instance_id.to_string());
+    assert_eq!(session["plmnId"], json!(plmn("01")));
+    let callback = session["deregCallbackUri"].as_str().unwrap();
+    assert!(
+        callback.starts_with(&format!("https://{}:", fqdn("smf", "01"))),
+        "{callback}"
+    );
+
+    // One whose DNN no SMF of the home network serves: it does not break
+    // out here instead.
+    let request = establishment_request(4, "iot");
+    let request = ue.protect(header_type::INTEGRITY_PROTECTED_AND_CIPHERED, &request);
+    gnb.uplink_nas(amf_id, RAN_ID, request).await;
+    let answer = gnb.downlink().await;
+    let answer = ue.read(&answer.nas);
+    assert!(matches!(answer.body, GmmBody::DlNasTransport { .. }), "{answer:?}");
+    assert_eq!(answer.ies.get(iei::CAUSE), Some(&[90][..]), "payload was not forwarded");
+    assert_eq!((v_smf.session_count(), h_smf.session_count()), (1, 0));
+
+    // A home-routed one that the home network ends, as its DNN is no longer
+    // subscribed: the H-SMF tells the V-SMF.
+    let (accept, _) = open(&mut gnb, &mut ue, amf_id, 3, "internet").await;
+    assert_eq!(&accept.ies.get(gsm::iei::PDU_ADDRESS).unwrap()[..3], [1, 10, 45]);
+    gnb.send(setup_response(amf_id, 3)).await;
+    assert_eq!((v_smf.session_count(), h_smf.session_count()), (2, 1));
+    until("the H-SMF hears of the subscription", || {
+        h_smf.sessions_subscribed() == 1
+    })
+    .await;
+    let mut profile = profile();
+    profile.dnns = vec!["ims".into()];
+    profile.ue_ambr = "500 Mbps".into();
+    provision::set_profile(&store, ROAMER, &profile).await.unwrap();
+    let command = release_command(&mut gnb, &mut ue).await;
+    assert_eq!(command.pdu_session_id, 3);
+    assert_eq!(command.body, GsmBody::ReleaseCommand { cause: 36 });
+    gsm_up(&gnb, &mut ue, amf_id, GsmMessage::new(3, 0, GsmBody::ReleaseComplete)).await;
+    until("the home-routed session released, the other not", || {
+        v_smf.session_count() == 1 && h_smf.session_count() == 0
+    })
+    .await;
+    assert_eq!(h_upf.received(m::SESSION_DELETION_REQUEST).len(), 2);
+
+    // Deregistered: the home UDM is told, by the SMF too.
     let request = GmmMessage::new(GmmBody::DeregistrationRequestUeOriginating {
         deregistration_type: 0x01,
         ngksi: Ngksi { mapped: false, ksi: 0 },
@@ -303,4 +447,14 @@ async fn a_roaming_ue_registers_through_its_home_network() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(purged, "purged at the home UDM");
+    until("the last session released", || v_smf.session_count() == 0).await;
+    let mut gone = false;
+    for _ in 0..250 {
+        gone = direct.get::<Value>(&format!("{sessions}/2")).await.is_err();
+        if gone {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(gone, "deregistered at the home UDM");
 }
