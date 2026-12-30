@@ -58,6 +58,12 @@
 # (the focus), brings the second UE in with a REFER, each hears the
 # other's tone through the MRF's mix, and it takes the second out and
 # leaves.
+# With the SEPP (ADR 0025), a second PLMN, 001/02, of the NFs that roaming
+# needs (its NRF, UDR, UDM, AUSF, SMF, UPF and SEPP: VNF instances vnf-<nf>-h)
+# and CAs of its own: a subscriber of it attaches through the first PLMN's
+# gNB, is authenticated by its home network over N32, gets a home-routed
+# session (its address from the home SMF, N9 between the UPFs) and pings the
+# data network behind the home UPF.
 # The NRF's certificate is renewed: it serves the new one without a
 # restart. Each NF keeps its managed objects in its ConfigMap, which only
 # its own service account may use (ADR 0006 §6).
@@ -127,6 +133,10 @@ issue() { # <ca> <dir> <common name> <subjectAltName> [NF types, comma-separated
 }
 # The third, for Ut, is the CA the UEs trust.
 new_ca sba; new_ca oam; new_ca ut
+# The second PLMN's SBA CA, which no NF of the first trusts (nor the other
+# way round), and each PLMN's for its SEPP's certificate on N32 (TS 33.310
+# §6.1.3c.5), which the other PLMN's SEPP trusts for that PLMN alone.
+new_ca sba-h; new_ca n32; new_ca n32-h
 # The EM's certificate, and that of an operator's tool reading NFs' SBIs.
 # The tool reads the UDSF's records as an AMF does, and so is a consumer
 # of the AMF type with an NF Instance ID of its own (not registered): the
@@ -136,14 +146,20 @@ new_ca sba; new_ca oam; new_ca ut
 issue oam "$PKI/em" "corus test EM" "DNS:em.test"
 OPS_ID=$(uuidgen | tr 'A-Z' 'a-z')
 issue sba "$PKI/ops" "corus test operator" "DNS:ops.test,URI:urn:uuid:$OPS_ID" AMF,UDM,NWDAF
+issue sba-h "$PKI/ops-h" "corus test operator" "DNS:ops.test,URI:urn:uuid:$OPS_ID" AMF
 ut_curl() { curl --http2 --cacert "$PKI/ut-ca.pem" "$@"; }
 em_curl() { curl --cert "$PKI/em/tls.crt" --key "$PKI/em/tls.key" --cacert "$PKI/em/ca.crt" "$@"; }
 # A LibreSSL curl (macOS's) refuses the URN an SBI certificate's
 # subjectAltName has (TS 33.310 §6.1.3c.3) as "invalid name syntax": it
 # then reads the SBIs without checking them. (The NFs do check them.)
-OPS_VERIFY=(--cacert "$PKI/ops/ca.crt")
-curl --version | grep -q LibreSSL && OPS_VERIFY=(--insecure)
-ops_curl() { curl --http2 --cert "$PKI/ops/tls.crt" --key "$PKI/ops/tls.key" "${OPS_VERIFY[@]}" "$@"; }
+LIBRESSL=""
+curl --version | grep -q LibreSSL && LIBRESSL=1
+# With NET=-h, the tool of the second PLMN's operator; likewise nrf below.
+ops_curl() {
+  local mine="$PKI/ops${NET:-}" verify
+  verify=(--cacert "$mine/ca.crt"); [ -z "$LIBRESSL" ] || verify=(--insecure)
+  curl --http2 --cert "$mine/tls.crt" --key "$mine/tls.key" "${verify[@]}" "$@"
+}
 # In GitHub Actions, failures are also annotations, readable without the log.
 annotate() { [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=Kubernetes test::$*"; }
 fail() { echo "FAIL: $*" >&2; annotate "$*"; exit 1; }
@@ -156,11 +172,17 @@ k() { kubectl "$@"; }
 # The NFs in the order the EM configures them: the NRF first, the SCP that
 # the others' requests go through, then the rest.
 # amf2 is a second VNF instance of the AMF's package: another AMF of its
-# AMF Set (ADR 0024).
-ORDER="upf nrf scp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mrf mmtel-as scscf icscf pcscf bgcf ibcf smf amf amf2"
-pkg() { case $1 in amf2) echo amf ;; *) echo "$1" ;; esac; } # <nf>: its VNF package, which names its objects
-# The UPF's addresses on the test's N3 and N6 networks.
+# AMF Set (ADR 0024). <nf>-h are the second PLMN's NFs (ADR 0025), each a
+# second VNF instance of its package: the home network of the roaming UE.
+HOME_ORDER="upf-h nrf-h udr-h udm-h ausf-h smf-h sepp-h"
+ORDER="upf nrf scp sepp udr udm ausf aanf bsf udsf pcf nssf chf smsf eir nef hss mrf mmtel-as scscf icscf pcscf bgcf ibcf smf amf amf2 $HOME_ORDER"
+pkg() { case $1 in amf2) echo amf ;; *) echo "${1%-h}" ;; esac; } # <nf>: its VNF package, which names its objects
+home() { case $1 in *-h) return 0 ;; *) return 1 ;; esac; } # <nf>: it is the second PLMN's
+net() { ! home "$1" || echo -h; } # <nf>: the suffix of its PLMN's NFs
+# The UPF's addresses on the test's N3 and N6 networks, and the second
+# PLMN's UPF's: N9 between them is on the N3 network too.
 UPF_N3=10.210.3.10; UPF_N6=10.210.6.10; DN_GATEWAY=10.210.6.1
+HOME_UPF_N3=10.210.3.11; HOME_UPF_N6=10.210.6.11
 # The test gNBs' addresses on N3: the first's (TA 1) and the second's
 # (TA 2), which the UE moves to.
 GNB_N3=10.210.3.20; GNB2_N3=10.210.3.21
@@ -182,8 +204,15 @@ echo c53c22208b61860b06c62e5406a7b330c2b577aa5558981510d128247d38bd1d > "$WORK/u
 openssl rand -hex 32 > "$WORK/udm-keys/subscribers-1"
 IMS_DOMAIN=ims.mnc001.mcc001.3gppnetwork.org
 UT_FQDN=xcap.$IMS_DOMAIN
+packaged() { ls "$PKGS"/corus-"$(pkg "$1")"-*.csar >/dev/null 2>&1; }
+# The second PLMN: with all its NFs, and the first's to roam in.
+ROAMING=1
+for nf in $HOME_ORDER scp amf; do packaged "$nf" || ROAMING=""; done
 NFS=""
-for nf in $ORDER; do ls "$PKGS"/corus-"$(pkg "$nf")"-*.csar >/dev/null 2>&1 && NFS="$NFS $nf"; done
+for nf in $ORDER; do
+  if home "$nf" && [ -z "$ROAMING" ]; then continue; fi
+  ! packaged "$nf" || NFS="$NFS $nf"
+done
 [ -n "$NFS" ] || fail "no packages in $PKGS"
 echo "NFs:$NFS"
 vm sudo modprobe sctp
@@ -238,7 +267,7 @@ done
 has() { case " $NFS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 # The NFs with no SBI and no NF type in TS 29.510: no SBI certificate, no NF
 # Instance ID, not at the NRF.
-sbi_less() { case $1 in upf|bgcf|ibcf) return 0 ;; *) return 1 ;; esac; }
+sbi_less() { case $(pkg "$1") in upf|bgcf|ibcf) return 0 ;; *) return 1 ;; esac; }
 
 if has upf; then
   step "The cluster's side for the UPF: Multus, the forwarding sysctl, N3 and N6 networks"
@@ -305,22 +334,24 @@ step "VNFM: instantiate every package (helm install)"
 for nf in $NFS; do
   k delete namespace "vnf-$nf" --ignore-not-found --wait >/dev/null
   values=()
-  if [ "$nf" = upf ]; then
-    k create namespace vnf-upf >/dev/null
+  if [ "$(pkg "$nf")" = upf ]; then
+    k create namespace "vnf-$nf" >/dev/null
+    n3=$UPF_N3; n6=$UPF_N6
+    if home "$nf"; then n3=$HOME_UPF_N3; n6=$HOME_UPF_N6; fi
     for net in n3 n6; do
       subnet=10.210.${net#n}
       k apply -f - >/dev/null <<NAD
 apiVersion: k8s.cni.cncf.io/v1
 kind: NetworkAttachmentDefinition
-metadata: { name: $net, namespace: vnf-upf }
+metadata: { name: $net, namespace: vnf-$nf }
 spec:
   config: '{"cniVersion": "0.3.1", "name": "corus-$net", "type": "bridge", "bridge": "corus-$net", "isGateway": true,
     "capabilities": {"ips": true}, "ipam": {"type": "host-local", "ranges": [[{"subnet": "$subnet.0/24", "gateway": "$subnet.1"}]]}}'
 NAD
     done
     # The chart values a VNFM sets for the UPF's external virtual links.
-    values=(--set networks.n3.name=n3 --set "networks.n3.ips={$UPF_N3/24}"
-            --set networks.n6.name=n6 --set "networks.n6.ips={$UPF_N6/24}")
+    values=(--set networks.n3.name=n3 --set "networks.n3.ips={$n3/24}"
+            --set networks.n6.name=n6 --set "networks.n6.ips={$n6/24}")
   fi
   if [ "$nf" = pcscf ]; then
     # Gm on the N6 bridge, with the UEs' pool behind the UPF's N6 address.
@@ -357,9 +388,9 @@ NAD
     values=(-f "$WORK/udr-values.yaml")
   fi
   # The UDM's keys: a Secret the operator makes.
-  if [ "$nf" = udm ]; then
-    k create namespace vnf-udm >/dev/null
-    k -n vnf-udm create secret generic corus-udm-keys --from-file="$WORK/udm-keys" >/dev/null
+  if [ "$(pkg "$nf")" = udm ]; then
+    k create namespace "vnf-$nf" >/dev/null
+    k -n "vnf-$nf" create secret generic corus-udm-keys --from-file="$WORK/udm-keys" >/dev/null
     values=(--set secrets.keys.secretName=corus-udm-keys)
   fi
   if [ "$nf" = hss ]; then values=(--set "settings.udPassword=$UD_PASSWORD"); fi
@@ -370,7 +401,7 @@ NAD
   values+=(--set resources.requests.cpu=20m)
   # Only the UDR and the UDSF have a store: a store value would give any
   # other NF's chart one.
-  case $nf in udr|udsf) values+=(--set store.resources.requests.cpu=20m) ;; esac
+  case $(pkg "$nf") in udr|udsf) values+=(--set store.resources.requests.cpu=20m) ;; esac
   "$HELM" install "$nf" "$WORK/$(pkg "$nf")"/Artifacts/Charts/*.tgz -n "vnf-$nf" --create-namespace ${values[@]+"${values[@]}"} >/dev/null
 done
 svc_ip() { k -n "vnf-$1" get svc "corus-$(pkg "$1")-$2" -o jsonpath='{.spec.clusterIP}'; }
@@ -380,20 +411,21 @@ has_svc() { k -n "vnf-$1" get svc "corus-$(pkg "$1")-$2" >/dev/null 2>&1; }
 # provisions them (sBIFqdn), the operator's DNS (the cluster's, here) names
 # them, and their certificates do. The NRF's is TS 23.003's.
 DOMAIN=5gc.mnc001.mcc001.3gppnetwork.org
-fqdn() { echo "$1.$DOMAIN"; }
+HOME_DOMAIN=5gc.mnc002.mcc001.3gppnetwork.org # the second PLMN's
+fqdn() { if home "$1"; then echo "$(pkg "$1").$HOME_DOMAIN"; else echo "$1.$DOMAIN"; fi; }
 NRF_FQDN=$(fqdn nrf)
 secret() { # <nf> <use> <dir>: the VNF's certificate Secret, created or renewed
   k -n "vnf-$1" create secret generic "corus-$(pkg "$1")-$2-certificate" --type kubernetes.io/tls \
     --from-file="$3/tls.crt" --from-file="$3/tls.key" --from-file="$3/ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
 }
-sbi_certificate() { # <nf> <dir>: from the SBA CA, with the NF's Instance ID, type and FQDN and
+sbi_certificate() { # <nf> <dir>: from its PLMN's SBA CA, with the NF's Instance ID, type and FQDN and
   # its SBI Service's addresses
   local san="URI:urn:uuid:$(cat "$WORK/$1.id"),DNS:$(fqdn "$1")"
   # An NF serving no SBI (the I-CSCF) has no Service to name.
   if has_svc "$1" sbi; then san="$san,IP:$(svc_ip "$1" sbi),DNS:$(svc_dns "$1" sbi)"; fi
   local nf_type; nf_type=$(pkg "$1" | tr a-z A-Z); [ "$1" = eir ] && nf_type=5G_EIR
   [ "$1" = mmtel-as ] && nf_type=IMS_AS
-  issue sba "$2" "corus-$1-sbi" "$san" "$nf_type"
+  issue "sba$(net "$1")" "$2" "corus-$1-sbi" "$san" "$nf_type"
 }
 step "VNFM: the VNFs' certificates from the operator's CAs"
 for nf in $NFS; do
@@ -416,27 +448,36 @@ if has mmtel-as; then
   secret mmtel-as ut "$PKI/mmtel-as-ut"
   echo "mmtel-as: Ut certificate for $UT_FQDN"
 fi
+for nf in sepp sepp-h; do
+  # The SEPPs' certificates on N32, by their FQDNs, from their PLMNs' CAs.
+  has "$nf" || continue
+  issue "n32$(net "$nf")" "$PKI/$nf-n32" "corus-$nf-n32" "DNS:$(fqdn "$nf")"
+  secret "$nf" n32 "$PKI/$nf-n32"
+  echo "$nf: N32 certificate for $(fqdn "$nf")"
+done
 for nf in $NFS; do
   k -n "vnf-$nf" rollout status "deploy/corus-$(pkg "$nf")" --timeout 5m >/dev/null || fail "corus-$nf did not start"
   # The UDR's and the UDSF's store.
-  if k -n "vnf-$nf" get statefulset "corus-$nf-store" >/dev/null 2>&1; then
-    k -n "vnf-$nf" rollout status "statefulset/corus-$nf-store" --timeout 5m >/dev/null || fail "corus-$nf-store did not start"
+  if k -n "vnf-$nf" get statefulset "corus-$(pkg "$nf")-store" >/dev/null 2>&1; then
+    k -n "vnf-$nf" rollout status "statefulset/corus-$(pkg "$nf")-store" --timeout 5m >/dev/null || fail "corus-$nf-store did not start"
   fi
 done
 k get pods -A -l app.kubernetes.io/part-of=corus
 
-step "DNS: the NFs of PLMN 001/01 at their FQDNs, the NRF at TS 23.003's"
-hosts=""
-for nf in $NFS; do
-  has_svc "$nf" sbi || continue
-  hosts="$hosts
+step "DNS: the NFs of each PLMN at their FQDNs, the NRFs at TS 23.003's"
+zone() { # <domain>: a server of the NFs' names in it
+  local nf hosts=""
+  for nf in $NFS; do
+    has_svc "$nf" sbi || continue
+    case "$(fqdn "$nf")" in *."$1") ;; *) continue ;; esac
+    hosts="$hosts
       $(svc_ip "$nf" sbi) $(fqdn "$nf")"
-done
+  done
+  printf '%s:53 {\n    hosts {%s\n    }\n}\n' "$1" "$hosts"
+}
 k -n kube-system create configmap coredns-custom --dry-run=client -o yaml \
-  --from-literal=3gppnetwork.server="$DOMAIN:53 {
-    hosts {$hosts
-    }
-}" | k apply -f - >/dev/null
+  --from-literal=3gppnetwork.server="$(zone "$DOMAIN")
+$(zone "$HOME_DOMAIN")" | k apply -f - >/dev/null
 k -n kube-system rollout restart deploy/coredns >/dev/null
 k -n kube-system rollout status deploy/coredns --timeout 2m >/dev/null
 
@@ -502,18 +543,22 @@ fi
 step "EM: configure every NF through its provisioning MnS"
 (cd "$ROOT" && cargo build -q -p corus-mns --bin corus-test-em)
 EM="$TARGET/debug/corus-test-em"
-scp_url="https://$(fqdn scp)"
-upf_n4=$(has upf && svc_ip upf n4 || echo 192.0.2.1)
+HOME_PLMN='{"mcc": "001", "mnc": "02"}'
 for nf in $NFS; do
   sbi=$(has_svc "$nf" sbi && svc_ip "$nf" sbi || true)
   n2=$(case $nf in (amf|amf2) svc_ip "$nf" n2 ;; esac)
-  n4=""; if [ "$nf" = smf ] || [ "$nf" = upf ]; then n4=$(svc_ip "$nf" n4); fi
+  n4=""; case "$(pkg "$nf")" in smf|upf) n4=$(svc_ip "$nf" n4) ;; esac
+  # Its PLMN's UPF, and its SCP: the second PLMN has none, and its NFs send
+  # their requests themselves.
+  upf=upf$(net "$nf"); upf_n4=$(has "$upf" && svc_ip "$upf" n4 || echo 192.0.2.1)
+  n3=$UPF_N3; n6=$UPF_N6; scp_url="https://$(fqdn scp)"
+  if home "$nf"; then n3=$HOME_UPF_N3; n6=$HOME_UPF_N6; scp_url=""; fi
   # The test seed at this VNF's addresses: SBI at its Service, port 443; the
   # AMF's N2 and the SMF's N4 at theirs; the others' requests through the
   # SCP. The SMF's N4 peer is the UPF's N4 Service (a documentation
   # address without a UPF); the UPF's N3 and N6 are its addresses on the
   # test's networks. No CAPIF: the NEF runs without it. Each NF's FQDN is
-  # its sBIFqdn, the SCP's its address (TS 28.541). The AUSF's, the UDM's
+  # its sBIFqdn, the SCP's its address, the SEPP's its fqdn (TS 28.541). The AUSF's, the UDM's
   # authentication, the AMF's communication, the UDSF's and the NRF's own
   # services require OAuth 2.0 access tokens from the NRF (oauth2Required,
   # TS 33.501 §13.4.1); the first three allow each consumer's NF type only
@@ -522,20 +567,20 @@ for nf in $NFS; do
   # AAnF's AKMA service too (TS 33.535): the AUSF registers anchor keys,
   # the MMTel AS (an AF, for Ut) gets application keys.
   n1n2='["namf-comm:n1-n2-messages"]'
-  case "$nf" in
+  case "$(pkg "$nf")" in
     ausf) oauth='{"nausf-auth": {"AMF": ["nausf-auth:ue-authentications"]}}' ;;
     udm) oauth='{"nudm-ueau": {"AUSF": ["nudm-ueau:security-information:generate-auth-data:invoke", "nudm-ueau:auth-events:create"],
                                "HSS": ["nudm-ueau:hss-security-information:generate-av:invoke"]}}' ;;
-    amf|amf2) oauth="{\"namf-comm\": {\"SMF\": $n1n2, \"PCF\": $n1n2, \"SMSF\": $n1n2}}" ;;
+    amf) oauth="{\"namf-comm\": {\"SMF\": $n1n2, \"PCF\": $n1n2, \"SMSF\": $n1n2}}" ;;
     nrf) oauth='{"nnrf-nfm": null, "nnrf-disc": null}' ;;
     udsf) oauth='{"nudsf-dr": null}' ;;
     aanf) oauth='{"naanf-akma": {"AUSF": ["naanf-akma:anchorkey"], "IMS_AS": ["naanf-akma:applicationkeyget"]}}' ;;
     *) oauth='{}' ;;
   esac
   jq --arg sbi "$sbi" --arg n2 "$n2" --arg n4 "$n4" --arg scp "$scp_url" --arg upf_n4 "$upf_n4" \
-     --arg n3 "$UPF_N3" --arg n6 "$UPF_N6" --arg gw "$DN_GATEWAY" --arg fqdn "$(fqdn "$nf")" --argjson oauth "$oauth" '
+     --arg n3 "$n3" --arg n6 "$n6" --arg gw "$DN_GATEWAY" --arg fqdn "$(fqdn "$nf")" --argjson oauth "$oauth" '
     with_entries(if (.key | test("Function$")) and ([.key] | inside(["UpfFunction", "BGCFFunction", "IBCFFunction"]) | not) then
-        .key as $class | .value |= map(.attributes += (if $class == "ScpFunction" then {address: $fqdn} else {sBIFqdn: $fqdn} end)
+        .key as $class | .value |= map(.attributes += (if $class == "ScpFunction" then {address: $fqdn} elif $class == "SeppFunction" then {fqdn: $fqdn} else {sBIFqdn: $fqdn} end)
           | reduce ($oauth | to_entries[]) as $s (.; .attributes.managedNFProfile.nfServiceList[$s.key] =
               ({serviceInstanceId: $s.key, serviceName: $s.key, oauth2Required: true}
                + if $s.value then {allowedOperationsPerNfType: ($s.value | tojson)} else {} end)))
@@ -546,9 +591,34 @@ for nf in $NFS; do
     | (.. | objects | select(has("EP_N4")) | .EP_N4[].attributes.localAddress.addressWithVlan.iPAddress) |= $n4
     | (.. | objects | select(has("EP_N3")) | .EP_N3[].attributes.localAddress.addressWithVlan.iPAddress) |= $n3
     | (.. | objects | select(has("EP_N6")) | .EP_N6[].attributes) |= (.localAddress.addressWithVlan.iPAddress = $n6 | .remoteAddress = $gw)
-    | (.. | objects | select(has("vsData")) | .vsData) |= ((if has("scp") then .scp = $scp else . end) | del(.capif) | del(.["nrf-api-root"]))
+    | (.. | objects | select(has("vsData")) | .vsData) |= ((if $scp == "" then del(.scp) elif has("scp") then .scp = $scp else . end) | del(.capif) | del(.["nrf-api-root"]))
     | (.. | objects | select(has("isCAPIFSup")) | .isCAPIFSup) |= false
   ' "$ROOT/deploy/test/nrm/$(pkg "$nf").json" > "$WORK/$nf.json"
+  # The second PLMN's: its PLMN ID, its UEs' addresses, and the first PLMN,
+  # whose AMFs may authenticate and register its subscribers.
+  if home "$nf"; then
+    jq '(.. | objects | select(.mcc? == "001" and .mnc? == "01") | .mnc) |= "02"
+      | (.. | objects | select(has("dnns")) | .dnns[].pool) |= sub("^10[.]45[.]"; "10.46.")
+      | [{mcc: "001", mnc: "01"}] as $partners
+      | (.. | objects | select(.vsDataType? == "corus-ausf") | .vsData) |= . + {"roaming-partners": $partners}
+      | (.. | objects | select(.vsDataType? == "corus-udm") | .vsData) |= . + {uecm: {"roaming-partners": $partners, "require-authentication": true}}' \
+      "$WORK/$nf.json" > "$WORK/$nf.home.json" && mv "$WORK/$nf.home.json" "$WORK/$nf.json"
+  fi
+  # The SEPPs: N32 at the n32 Service, with the other PLMN's SEPP at its own
+  # and that PLMN's CA for its certificate.
+  if [ "$(pkg "$nf")" = sepp ]; then
+    other=sepp-h; plmn=$HOME_PLMN
+    if home "$nf"; then other=sepp; plmn='{"mcc": "001", "mnc": "01"}'; fi
+    jq --argjson plmn "$plmn" --arg fqdn "$(fqdn "$other")" --arg bind "$(svc_ip "$nf" n32):8443" \
+      --arg address "$(has "$other" && svc_ip "$other" n32 || echo 192.0.2.1)" --rawfile ca "$PKI/n32$(net "$other")-ca.pem" '
+      .SeppFunction[0] |= (
+        .EP_N32 = [{id: "partner", attributes: {remotePlmnId: $plmn, remoteSeppAddress: $fqdn, withIPX: false}}]
+        | .VsDataContainer[0].attributes.vsData |= (
+            .n32.bind = $bind
+            | .["trust-anchors"] = [{plmns: [$plmn], certificates: $ca}]
+            | .peers = {partner: {port: 8443, address: $address, "max-requests-per-second": 1000}}))' \
+      "$WORK/$nf.json" > "$WORK/$nf.n32.json" && mv "$WORK/$nf.n32.json" "$WORK/$nf.json"
+  fi
   # The second AMF of the set: AMF Pointer 1, its GUAMI's AMF ID with it.
   if [ "$nf" = amf2 ]; then
     jq '(.. | objects | select(has("amfIdentifier")) | .amfIdentifier.amfPointer) |= 1
@@ -592,11 +662,11 @@ for nf in $NFS; do
     mv "$WORK/ibcf.peer.json" "$WORK/ibcf.json"
   fi
   # The UDM's keys, by their files (deploy/README.md).
-  if [ "$nf" = udm ]; then
+  if [ "$(pkg "$nf")" = udm ]; then
     jq '(.. | objects | select(has("vsDataType")) | .vsData) |= . + {
         "suci": [{"id": 1, "scheme": 1, "private-key-file": "/etc/corus-keys/suci-1"}],
         "key-protection": [{"id": "subscribers-1", "key-file": "/etc/corus-keys/subscribers-1"}]}' \
-      "$WORK/udm.json" > "$WORK/udm2.json" && mv "$WORK/udm2.json" "$WORK/udm.json"
+      "$WORK/$nf.json" > "$WORK/$nf.keys.json" && mv "$WORK/$nf.keys.json" "$WORK/$nf.json"
   fi
   # The SCP has no PLMN to find the NRF from: provision it (TS 23.003 §28.3.2.3.1).
   # Its event exposure reports every 5 s, for the test.
@@ -609,11 +679,13 @@ for nf in $NFS; do
 done
 
 forward vnf-nrf svc/corus-nrf-sbi 18099 443 "$NRF_FQDN" ops
+! has nrf-h || NET=-h forward vnf-nrf-h svc/corus-nrf-sbi 18093 443 "$(fqdn nrf-h)" ops
+nrf_at() { if [ -n "${NET:-}" ]; then echo "$(fqdn nrf-h):18093"; else echo "$NRF_FQDN:18099"; fi; } # the NRF, forwarded
 ops_token() { # <service> <producer NF type>: the tool's access token, from the NRF (kept 30 min)
-  local kept="$WORK/token-$1" form
+  local kept="$WORK/token${NET:-}-$1" form
   if [ -z "$(find "$kept" -mmin -30 2>/dev/null)" ]; then
     form="grant_type=client_credentials&nfInstanceId=$OPS_ID&nfType=AMF&targetNfType=$2&scope=$1"
-    ops_curl -sf --resolve "$NRF_FQDN:18099:127.0.0.1" -d "$form" "https://$NRF_FQDN:18099/oauth2/token" \
+    ops_curl -sf --resolve "$(nrf_at):127.0.0.1" -d "$form" "https://$(nrf_at)/oauth2/token" \
       | jq -er .access_token > "$kept.new" && mv "$kept.new" "$kept" || { rm -f "$kept.new"; return 1; }
   fi
   cat "$kept"
@@ -622,23 +694,24 @@ with_token() { # <service> <producer NF type> <curl args…>: the tool's request
   # once more with a new one if refused (a token from before the NRF's certificate was renewed)
   local service=$1 type=$2 token; shift 2
   token=$(ops_token "$service" "$type") && ops_curl -H "Authorization: Bearer $token" "$@" && return
-  rm -f "$WORK/token-$service"
+  rm -f "$WORK/token${NET:-}-$service"
   token=$(ops_token "$service" "$type") || return 1
   ops_curl -H "Authorization: Bearer $token" "$@"
 }
-nrf() { # <path> <curl args…>: an operator's tool's request to the NRF, at its FQDN
+nrf() { # <path> <curl args…>: an operator's tool's request to the NRF (with NET=-h, the second
+  # PLMN's), at its FQDN
   local path=$1; shift
-  with_token "$(echo "$path" | cut -d/ -f2)" NRF --resolve "$NRF_FQDN:18099:127.0.0.1" "$@" "https://$NRF_FQDN:18099$path"
+  with_token "$(echo "$path" | cut -d/ -f2)" NRF --resolve "$(nrf_at):127.0.0.1" "$@" "https://$(nrf_at)$path"
 }
 instance_id() { # <nf>
   local me; me=$(jq -r .id "$WORK/$1.json")
   em "$1" -sf "$(mns "$1")/ManagedElement=$me?scopeType=BASE_ALL" | jq -r '[.. | .nfInstanceID? // empty][0] // empty'
 }
-registered() { # <nf> <id>: the NRF has its profile, at its SBI Service's address and by its FQDN
+registered() { # <nf> <id>: its PLMN's NRF has its profile, at its SBI Service's address and by its FQDN
   # (by its FQDN alone for an NF serving no SBI, the I-CSCF)
   local ip=""
   if has_svc "$1" sbi; then ip=$(svc_ip "$1" sbi); fi
-  nrf "/nnrf-nfm/v1/nf-instances/$2" -sf \
+  NET=$(net "$1") nrf "/nnrf-nfm/v1/nf-instances/$2" -sf \
     | jq -e --arg ip "$ip" --arg fqdn "$(fqdn "$1")" \
       '($ip == "" or ((.ipv4Addresses // []) + [.nfServices[]?.ipEndPoints[]?.ipv4Address] | index($ip))) and .fqdn == $fqdn' >/dev/null
 }
@@ -656,15 +729,15 @@ for nf in $NFS; do
   case $nf in bgcf|ibcf) echo "$nf: no NF type in TS 29.510, so not at the NRF"; continue ;; esac
   wait_for "$nf reports its NF Instance ID" test -n "$(instance_id "$nf")"
   id=$(instance_id "$nf")
-  if [ "$nf" != upf ]; then
+  if [ "$(pkg "$nf")" != upf ]; then
     [ "$id" = "$(cat "$WORK/$nf.id")" ] || fail "$nf reports $id, not its certificate's $(cat "$WORK/$nf.id")"
   fi
-  if [ "$nf" != nrf ] && [ "$nf" != upf ]; then
+  if [ "$(pkg "$nf")" != nrf ] && [ "$(pkg "$nf")" != upf ]; then
     wait_for "$nf registered with the NRF" registered "$nf" "$id"
     echo "$nf: $id, registered as https://$(fqdn "$nf")$(has_svc "$nf" sbi && echo " at $(svc_ip "$nf" sbi):443")"
-    case "$nf" in ausf) svc=nausf-auth ;; udm) svc=nudm-ueau ;; amf|amf2) svc=namf-comm ;; *) svc="" ;; esac
+    case "$(pkg "$nf")" in ausf) svc=nausf-auth ;; udm) svc=nudm-ueau ;; amf) svc=namf-comm ;; *) svc="" ;; esac
     if [ -n "$svc" ]; then
-      oauth_required() { nrf "/nnrf-nfm/v1/nf-instances/$2" -sf | jq -e --arg s "$3" '[.nfServices[] | select(.serviceName == $s) | .oauth2Required and (.allowedOperationsPerNfType | length > 0)] == [true]' >/dev/null; }
+      oauth_required() { NET=$(net "$1") nrf "/nnrf-nfm/v1/nf-instances/$2" -sf | jq -e --arg s "$3" '[.nfServices[] | select(.serviceName == $s) | .oauth2Required and (.allowedOperationsPerNfType | length > 0)] == [true]' >/dev/null; }
       wait_for "$nf's $svc requires access tokens and restricts its operations" oauth_required "$nf" "$id" "$svc"
       echo "$nf: $svc requires OAuth 2.0 access tokens, with the operations each NF type may use"
     fi
@@ -679,20 +752,45 @@ nf_log() { # <nf>: the NF's worker's log, without colours
 logged() { # <nf> <text>: the NF's worker logged it
   nf_log "$1" | grep "$2" >/dev/null
 }
-if has upf; then
-  step "The UPF: XDP on N3 and N6, uplink to N6's gateway, the PFCP association"
-  wait_for "the UPF attached XDP to n3" logged upf 'XDP program attached.*interface="n3"'
-  wait_for "the UPF attached XDP to n6" logged upf 'XDP program attached.*interface="n6"'
-  wait_for "the UPF routed uplink to $DN_GATEWAY" logged upf "uplink routed to the data network.*gateway=$DN_GATEWAY"
+for upf in upf upf-h; do
+  has "$upf" || continue
+  smf=smf$(net "$upf")
+  step "The UPF ($upf): XDP on N3 and N6, uplink to N6's gateway, the PFCP association"
+  wait_for "$upf attached XDP to n3" logged "$upf" 'XDP program attached.*interface="n3"'
+  wait_for "$upf attached XDP to n6" logged "$upf" 'XDP program attached.*interface="n6"'
+  wait_for "$upf routed uplink to $DN_GATEWAY" logged "$upf" "uplink routed to the data network.*gateway=$DN_GATEWAY"
   echo "XDP on n3 and n6; uplink via $DN_GATEWAY on n6"
-  if has smf; then
-    wait_for "the SMF set up a PFCP association with the UPF" logged smf "PFCP association set up"
-    echo "the SMF and the UPF are associated over N4"
+  if has "$smf"; then
+    wait_for "$smf set up a PFCP association with $upf" logged "$smf" "PFCP association set up"
+    echo "$smf and $upf are associated over N4"
   fi
+done
+if [ -n "$ROAMING" ]; then
+  step "The SEPPs: N32 between the PLMNs"
+  for nf in sepp sepp-h; do wait_for "$nf set up an N32 context" logged "$nf" "N32 context established"; done
+  echo "the SEPPs have negotiated N32 over TLS, each trusting the other PLMN's CA for that PLMN"
+  # An NF of the first PLMN, the test's tool, sees the second's UDM through
+  # both NRFs and both SEPPs: by its FQDN, without its addresses.
+  partner_udm() {
+    nrf /nnrf-disc/v1/nf-instances -sf -G -d target-nf-type=UDM -d requester-nf-type=AMF \
+      --data-urlencode "target-plmn-list=[$HOME_PLMN]" \
+      | jq -e --arg fqdn "$(fqdn udm-h)" '[.nfInstances[].fqdn] == [$fqdn] and ([.. | .ipv4Addresses? // empty] == [])' >/dev/null
+  }
+  wait_for "the first PLMN's NRF found the second's UDM" partner_udm
+  echo "the second PLMN's UDM is discovered through both NRFs, by its FQDN alone"
+  # Its UDR's services are not for partners: the second PLMN's SEPP refuses.
+  forward vnf-sepp svc/corus-sepp-sbi 18092 443 "$(fqdn sepp)" ops
+  status=$(ops_curl -s -o "$WORK/refused.json" -w '%{http_code}' --resolve "$(fqdn sepp):18092:127.0.0.1" \
+    -H "3gpp-Sbi-Target-apiRoot: https://$(fqdn udr-h)" \
+    "https://$(fqdn sepp):18092/nudr-dr/v2/subscription-data/imsi-001020000000001/authentication-data/authentication-subscription")
+  [ "$status" = 403 ] || fail "a request to the second PLMN's UDR was not refused: $status $(cat "$WORK/refused.json")"
+  wait_for "the second PLMN's SEPP refused the request" logged sepp-h "request over N32 refused.*path=.*nudr-dr"
+  echo "the second PLMN's SEPP refuses a request to its UDR"
 fi
 
 # The UDR's own command in its pod, on the subscribers in its store.
 udr_cli() { k -n vnf-udr exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" >/dev/null 2>&1; }
+udr_h_cli() { k -n vnf-udr-h exec deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" >/dev/null 2>&1; } # the second PLMN's
 udr_cli_in() { k -n vnf-udr exec -i deploy/corus-udr -- /usr/local/bin/corus-nf --config /etc/corus/bootstrap.toml "$@" 2>/dev/null; }
 if has amf && has upf && has smf && has udr; then
   step "A UE attaches through a gNB, opens a PDU session and pings the data network"
@@ -750,14 +848,18 @@ NAD
     cp "$HERE/ueransim/ue.yaml" "$WORK/ue.yaml"
   fi
   sed 's/imsi-001010000000001/imsi-001010000000002/' "$WORK/ue.yaml" > "$WORK/ue2.yaml"
+  # The roaming UE: a subscriber of the second PLMN.
+  ROAMER=imsi-001020000000001
+  sed "s/imsi-001010000000001/$ROAMER/; s/^mnc: '01'/mnc: '02'/" "$HERE/ueransim/ue.yaml" > "$WORK/ue3.yaml"
   k -n ran create configmap ueransim --from-file="$HERE/ueransim/gnb.yaml" --from-file="$HERE/ueransim/gnb.sh" \
-    --from-file="$WORK/ue.yaml" --from-file="$WORK/ue2.yaml" >/dev/null
+    --from-file="$WORK/ue.yaml" --from-file="$WORK/ue2.yaml" --from-file="$WORK/ue3.yaml" >/dev/null
   # The second UE, in the first's container, which starts when told (after
   # the first has its sessions: uesimtun0, and 1 with the IMS). They share
   # its /etc/iproute2/rt_tables, where UERANSIM numbers the routing tables
   # of their interfaces. With the IMS, the IMS client, which shares the
-  # UEs' interfaces in the pod.
-  ue_command="[sh, -c, 'nr-ue -c /config/ue.yaml & until [ -e /tmp/second ]; do sleep 1; done; nr-ue -c /config/ue2.yaml & wait']"
+  # UEs' interfaces in the pod. The roaming UE, the third, likewise when told.
+  ue_command="[sh, -c, 'nr-ue -c /config/ue.yaml & until [ -e /tmp/second ]; do sleep 1; done; nr-ue -c /config/ue2.yaml & \
+    until [ -e /tmp/roamer ]; do sleep 1; done; nr-ue -c /config/ue3.yaml & echo \$! > /tmp/roamer.pid; wait']"
   ims_containers=""
   [ -z "$IMS" ] || ims_containers="
     - name: ims
@@ -1205,6 +1307,47 @@ PY
   fi
   echo "the UE deregistered: its charging records written, its policy counters and bindings closed$( [ -n "$AF" ] && echo ", the AF told")"
   ATTACHED=1
+
+  if [ -n "$ROAMING" ]; then
+    step "A UE of the second PLMN roams in the first: its home network authenticates it and routes its session"
+    # Its credentials and subscription are in the second PLMN's UDR alone.
+    # The AMF finds the home AUSF, UDM and SMF through both NRFs, and uses
+    # them through the SCP and both SEPPs; the home SMF gives the UE its
+    # address (10.46.0.0/17), and the home UPF, joined to the visited one by
+    # N9, has its N6.
+    udr_h_cli subscriber add --supi "$ROAMER" \
+      --k 465B5CE8B199B49FAA5F0A2EE238A6BC --opc E8ED289DEBA952E4283B54E88E6183CA \
+      --session-ambr "1 Gbps" --dnn internet || fail "provisioning the roaming subscriber at home"
+    ! udr_cli subscriber show --supi "$ROAMER" || fail "the visited PLMN's UDR has the roaming subscriber"
+    vm sudo ip route replace 10.46.0.0/16 via "$HOME_UPF_N6"
+    ran ue touch /tmp/roamer
+    roamer_tun() { # its session's interface and address
+      k -n ran logs ueransim -c ue 2>/dev/null | sed -n 's/.*TUN interface\[\([a-z0-9]*\), \(10\.46\.[0-9.]*\)\].*/\1 \2/p' | tail -1
+    }
+    has_roamer_tun() { test -n "$(roamer_tun)"; }
+    if ! wait_for_quietly has_roamer_tun; then
+      k -n ran logs ueransim -c ue 2>/dev/null | tail -20 | sed "s/^/  ue: /"
+      for nf in amf smf sepp sepp-h ausf-h udm-h smf-h nrf-h; do nf_log "$nf" | tail -12 | cut -c1-300 | sed "s/^/  $nf: /"; done
+      fail "the roaming UE has no home-routed session"
+    fi
+    read -r roamer_if roamer_ip <<< "$(roamer_tun)"
+    echo "the roaming UE registered and has $roamer_ip, from its home network"
+    wait_for "the home UDM de-concealed its SUCI" logged udm-h "SUCI de-concealed.*scheme=1"
+    wait_for "the visited AMF authenticated it" logged amf "authenticated.*$ROAMER"
+    wait_for "the home NRF issued the visited AMF a token for the home AUSF" \
+      logged nrf-h "access token issued consumer=$(cat "$WORK/amf.id") consumer_type=AMF scope=nausf-auth"
+    wait_for "the home SMF made the session for the visited SMF" \
+      logged smf-h "home-routed PDU session created.*$ROAMER.*$(fqdn smf)"
+    echo "authenticated by its home AUSF and UDM, with an access token of the home NRF; its session is the home SMF's"
+    ran ue ping -I "$roamer_if" -c 3 -W 2 "$DN_GATEWAY" | tail -2 || true
+    ran ue ping -I "$roamer_if" -c 3 -W 2 "$DN_GATEWAY" >/dev/null || fail "the roaming UE could not ping the data network"
+    vm ping -c 3 -W 2 "$roamer_ip" >/dev/null || fail "the data network could not ping the roaming UE"
+    echo "the roaming UE and the data network ping each other through both UPFs, over N9"
+    ran ue nr-cli "$ROAMER" -e "deregister normal" >/dev/null || fail "the roaming UE could not deregister"
+    wait_for "the home SMF released the session" logged smf-h "home-routed PDU session released by the V-SMF.*$ROAMER"
+    ran ue sh -c 'kill -INT "$(cat /tmp/roamer.pid)"'
+    echo "it deregistered, and its home network released the session"
+  fi
 fi
 
 has amf || { printf '\nPASS\n'; exit 0; }

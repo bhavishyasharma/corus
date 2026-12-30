@@ -57,6 +57,8 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     and the IBCF's (Mx, Ici): 5060, over UDP and TCP, one Service port
     each (`sip`, `sip-tcp`);
   - the MMTel AS's Ut: 8443 (HTTPS, with the `ut` certificate);
+  - the SEPP's N32: 8443 (https, with the `n32` certificate), for other
+    PLMNs' SEPPs;
   - the UDR's Ud for the HSSs: 389 (LDAP).
 - **The UPF's N3 and N6** are its pod's interfaces `n3` and `n6` on
   secondary networks:
@@ -154,6 +156,14 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     `ut.fqdn`) and the ut Service's IP address and FQDN. A package
     declares such a certificate on its interface (`certificate` in
     `package.toml`).
+  - `n32` (VNFCI_CERT), the SEPP's only: its inter-domain certificate, for
+    mutually authenticated TLS with other PLMNs' SEPPs (TS 33.310
+    §6.1.3c.5). Its issuer is a CA the partners trust for this PLMN, and
+    its subjectAltName has the SEPP's FQDN. The partners' own CAs are the
+    managed vendor data `trust-anchors`, each for its PLMN IDs only. The
+    SEPP's FQDN is its name on N32 and on the SBI: the PLMN's DNS gives its
+    NFs the sbi Service, and the partners reach the n32 Service, at the
+    port and address in their `EP_N32`'s vendor data (`peers`).
   - The worker waits for every certificate's Secret. Renewed in place, a certificate
     takes effect within a minute or so, without a restart.
 - **Configuration:**
@@ -311,6 +321,16 @@ The test passes when all of these hold:
   NRF, scoped to the operations their NF types are allowed; NFs register
   and discover with tokens for the NRF's own services; and the AMF, and
   the test's tool, reach the UDSF's records with tokens;
+- a second PLMN, 001/02, of the NFs that roaming needs (`vnf-nrf-h`, and
+  the UDR, UDM, AUSF, SMF, UPF and SEPP), with CAs of its own, is joined to
+  the first by the two SEPPs' N32 alone, and by N9 between the UPFs (ADR
+  0025): NFs of the first discover the second's through both NRFs; a
+  request to its UDR is refused by its SEPP;
+- a subscriber of the second PLMN roams in the first: its home AUSF and
+  UDM authenticate it, with an access token of its home NRF for the
+  visited AMF; its session is home-routed, with an address of the home
+  SMF, and it and the data network ping each other through both UPFs; it
+  deregisters, and the home SMF releases the session;
 - the NRF, its certificate renewed in its Secret, serves the new one
   without a restart;
 - every NF has its managed objects in its ConfigMap, which its service

@@ -1,0 +1,29 @@
+UERANSIM v3.2.7's UE selects only its home PLMN and PLMNs equivalent to
+the one it is registered in, so it never registers in a visited network.
+With this patch it also selects any other PLMN it finds that is not
+forbidden, after those (TS 23.122 §4.4.3.1.1), so that the Kubernetes
+test's roaming UE attaches (ADR 0025).
+
+diff --git a/src/ue/nas/mm/radio.cpp b/src/ue/nas/mm/radio.cpp
+index 6cf9b8b..c7d1dd4 100644
+--- a/src/ue/nas/mm/radio.cpp
++++ b/src/ue/nas/mm/radio.cpp
+@@ -93,6 +93,18 @@ void NasMm::performPlmnSelection()
+             candidates.push_back(plmn);
+     }
+ 
++    // Then any other allowable PLMN (TS 23.122 4.4.3.1.1): the UE roams.
++    for (auto &plmn : plmns)
++    {
++        if (plmn == m_base->config->hplmn || m_storage->equivalentPlmnList->contains(plmn))
++            continue; // already added above
++        if (m_storage->forbiddenPlmnList->contains(plmn))
++            continue;
++        if (nas::utils::ServiceAreaListForbidsPlmn(m_storage->serviceAreaList->get(), nas::utils::PlmnFrom(plmn)))
++            continue;
++        candidates.push_back(plmn);
++    }
++
+     Plmn selected = candidates.empty() ? Plmn{} : candidates[0];
+ 
+     if (!selected.hasValue())

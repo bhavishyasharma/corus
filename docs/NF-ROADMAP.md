@@ -319,8 +319,9 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Done (step 4, second part):** its PDU sessions are home-routed through
   an H-SMF discovered in the home network, or break out in the visited one
   where its subscription allows it.
-- **Not yet:** its package and the k8s test (5); PRINS, telescopic FQDNs, topology hiding,
-  SNPNs.
+- **Done (step 5):** its VNF package, and in the Kubernetes test a second
+  PLMN whose subscriber roams in the first, home-routed.
+- **Not yet:** PRINS, telescopic FQDNs, topology hiding, SNPNs.
 
 ## Analytics
 

@@ -157,24 +157,29 @@ fn an_sbi_client_has_the_sbi_certificate() {
 }
 
 /// The MMTel AS's Ut has a certificate of its own, from the CA the UEs
-/// trust: a Certificate node and a Secret named after the interface.
+/// trust, and the SEPP's N32 one from a CA the partners trust: a
+/// Certificate node and a Secret named after the interface.
 #[test]
 fn an_interface_has_its_own_certificate() {
-    let dir = scratch("mmtel-as");
-    let (csar, _) = build_nf("mmtel-as", &dir.0, DEFAULT_REGISTRY, false);
-    let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
-    let vnfd = String::from_utf8(files["Definitions/corus_mmtel-as.yaml"].clone()).unwrap();
-    assert!(
-        vnfd.contains("        - installable_certificate: ut_certificate\n"),
-        "{vnfd}"
-    );
-    assert!(vnfd.contains("    ut_certificate:\n"), "{vnfd}");
-    let chart = csar::read_chart(&files["Artifacts/Charts/corus-mmtel-as-0.1.0.tgz"]).unwrap();
-    let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
-    assert!(
-        values.contains("  ut:\n    secretName: corus-mmtel-as-ut-certificate\n"),
-        "{values}"
-    );
+    for (nf, interface) in [("mmtel-as", "ut"), ("sepp", "n32")] {
+        let dir = scratch(&format!("certificate-{nf}"));
+        let (csar, _) = build_nf(nf, &dir.0, DEFAULT_REGISTRY, false);
+        let files = csar::read_zip(&std::fs::read(&csar).unwrap()).unwrap();
+        let vnfd = String::from_utf8(files[&format!("Definitions/corus_{nf}.yaml")].clone()).unwrap();
+        assert!(
+            vnfd.contains(&format!("        - installable_certificate: {interface}_certificate\n")),
+            "{vnfd}"
+        );
+        assert!(vnfd.contains(&format!("    {interface}_certificate:\n")), "{vnfd}");
+        let chart = csar::read_chart(&files[&format!("Artifacts/Charts/corus-{nf}-0.1.0.tgz")]).unwrap();
+        let values = String::from_utf8(chart["values.yaml"].clone()).unwrap();
+        assert!(
+            values.contains(&format!(
+                "  {interface}:\n    secretName: corus-{nf}-{interface}-certificate\n"
+            )),
+            "{values}"
+        );
+    }
 }
 
 /// The UDM's keys are in a Secret the operator makes, which the chart

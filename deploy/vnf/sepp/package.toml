@@ -1,0 +1,23 @@
+# corus-sepp's VNF (ADR 0006 §2, ADR 0025; deploy/README.md). `cargo xtask
+# package sepp` makes its VNFD and its chart's values from this file.
+product-name = "corus SEPP"
+description = "Security Edge Protection Proxy"
+class = "SeppFunction"
+
+# Its N32 contexts are runtime state in its worker: one worker.
+[worker]
+cpu = [100, 2000]          # milli-CPU: requested, limit
+memory-mib = [64, 512]
+
+[[interface]]
+name = "sbi"
+protocol = "tcp"
+port = 443
+description = "The SEPP's SBI (HTTP/2 over TLS, TS 29.500) for its own PLMN's NFs and SCP"
+
+[[interface]]
+name = "n32"
+protocol = "tcp"
+port = 8443
+description = "N32-c and N32-f (TS 29.573, HTTP/2 over TLS) with the SEPPs of other PLMNs"
+certificate = "The SEPP's inter-domain certificate on N32 (TS 33.310 §6.1.3c.5), for mutually authenticated TLS with other PLMNs' SEPPs; its issuer is a CA the partners trust for this PLMN"

@@ -27,7 +27,7 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     RUSTUP_TOOLCHAIN="$(rustup default | cut -d' ' -f1)" cargo build --release --locked \
-      -p corus-nrf -p corus-scp -p corus-udr -p corus-udm -p corus-ausf -p corus-bsf -p corus-udsf \
+      -p corus-nrf -p corus-scp -p corus-sepp -p corus-udr -p corus-udm -p corus-ausf -p corus-bsf -p corus-udsf \
       -p corus-pcf -p corus-nssf -p corus-chf -p corus-smsf -p corus-eir -p corus-nef -p corus-smf \
       -p corus-amf -p corus-upf -p corus-capif \
       -p corus-hss -p corus-icscf -p corus-scscf -p corus-pcscf -p corus-mmtel-as -p corus-aanf -p corus-bgcf -p corus-ibcf -p corus-mrf -p corus-ims-test --bins \
