@@ -910,10 +910,29 @@ POD
   echo "the UE registered and has $ue_ip"
   logged udm "SUCI de-concealed.*scheme=1" || fail "the UE's SUPI was not concealed with Profile A"
   echo "its SUPI was concealed with Profile A, and its K and OPc are encrypted in the UDR's store"
-  k -n ran exec ueransim -c ue -- ping -I uesimtun0 -c 3 -W 2 "$DN_GATEWAY" | tail -2
-  k -n ran exec ueransim -c ue -- ping -I uesimtun0 -c 3 -W 2 "$DN_GATEWAY" >/dev/null || fail "the UE could not ping the data network"
-  vm ping -c 3 -W 2 "$ue_ip" | tail -2
-  vm ping -c 3 -W 2 "$ue_ip" >/dev/null || fail "the data network could not ping the UE"
+  user_plane_fail() { # <what>: where the user plane's packets got to, then fail
+    local nf file
+    trap - ERR; set +e
+    [ ! -s "$WORK/ping.log" ] || sed 's/^/  ping: /' "$WORK/ping.log"
+    for nf in upf upf-h; do
+      has "$nf" || continue
+      for file in /proc/net/arp /proc/net/dev /proc/net/route; do
+        echo "  $nf $file:"; k -n "vnf-$nf" exec deploy/corus-upf -- cat "$file" 2>&1 | sed 's/^/    /'
+      done
+    done
+    echo "  the UEs' pod:"
+    k -n ran exec ueransim -c ue -- sh -c 'cat /proc/net/arp /proc/net/dev; ip rule; ip route show table all | grep -v local' 2>&1 | sed 's/^/    /'
+    echo "  the node:"
+    vm sudo sh -c 'ip -4 neigh; ip -4 addr show corus-n3; ip -4 addr show corus-n6; ip -s link show corus-n6; ip -4 route; bridge fdb show | grep corus-n' 2>&1 | sed 's/^/    /'
+    fail "$1"
+  }
+  # Both pings twice, the first shown.
+  ran ue ping -I uesimtun0 -c 3 -W 2 "$DN_GATEWAY" > "$WORK/ping.log" 2>&1 || user_plane_fail "the UE could not ping the data network"
+  tail -2 "$WORK/ping.log"
+  ran ue ping -I uesimtun0 -c 3 -W 2 "$DN_GATEWAY" > "$WORK/ping.log" 2>&1 || user_plane_fail "the UE could not ping the data network again"
+  vm ping -c 3 -W 2 "$ue_ip" > "$WORK/ping.log" 2>&1 || user_plane_fail "the data network could not ping the UE"
+  tail -2 "$WORK/ping.log"
+  vm ping -c 3 -W 2 "$ue_ip" > "$WORK/ping.log" 2>&1 || user_plane_fail "the data network could not ping the UE again"
   echo "the UE and the data network ping each other through the UPF"
   if [ -n "$IMS" ]; then
     step "IMS: two UEs register through the P-CSCF's Gm and one calls the other"
@@ -1339,9 +1358,9 @@ PY
     wait_for "the home SMF made the session for the visited SMF" \
       logged smf-h "home-routed PDU session created.*$ROAMER.*$(fqdn smf)"
     echo "authenticated by its home AUSF and UDM, with an access token of the home NRF; its session is the home SMF's"
-    ran ue ping -I "$roamer_if" -c 3 -W 2 "$DN_GATEWAY" | tail -2 || true
-    ran ue ping -I "$roamer_if" -c 3 -W 2 "$DN_GATEWAY" >/dev/null || fail "the roaming UE could not ping the data network"
-    vm ping -c 3 -W 2 "$roamer_ip" >/dev/null || fail "the data network could not ping the roaming UE"
+    ran ue ping -I "$roamer_if" -c 3 -W 2 "$DN_GATEWAY" > "$WORK/ping.log" 2>&1 || user_plane_fail "the roaming UE could not ping the data network"
+    tail -2 "$WORK/ping.log"
+    vm ping -c 3 -W 2 "$roamer_ip" > "$WORK/ping.log" 2>&1 || user_plane_fail "the data network could not ping the roaming UE"
     echo "the roaming UE and the data network ping each other through both UPFs, over N9"
     ran ue nr-cli "$ROAMER" -e "deregister normal" >/dev/null || fail "the roaming UE could not deregister"
     wait_for "the home SMF released the session" logged smf-h "home-routed PDU session released by the V-SMF.*$ROAMER"
