@@ -321,7 +321,10 @@ When an NF lands, move it to "Done" with the commit, and update
   where its subscription allows it.
 - **Done (step 5):** its VNF package, and in the Kubernetes test a second
   PLMN whose subscriber roams in the first, home-routed.
-- **Not yet:** PRINS, telescopic FQDNs, topology hiding, SNPNs.
+- **Done (step 6, telescopic FQDNs):** NFs that do not use
+  `3gpp-Sbi-Target-apiRoot` reach partners' NFs by names under the SEPP's
+  (`nsepp-telescopic`).
+- **Not yet:** topology hiding, PRINS, SNPNs.
 
 ## Analytics
 

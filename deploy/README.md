@@ -163,7 +163,10 @@ corus_amf.mf                               the manifest: metadata, a digest of e
     managed vendor data `trust-anchors`, each for its PLMN IDs only. The
     SEPP's FQDN is its name on N32 and on the SBI: the PLMN's DNS gives its
     NFs the sbi Service, and the partners reach the n32 Service, at the
-    port and address in their `EP_N32`'s vendor data (`peers`).
+    port and address in their `EP_N32`'s vendor data (`peers`). With
+    telescopic FQDNs (vendor data `telescopic`), the SEPP's `sbi`
+    certificate is also for `*.<the SEPP's FQDN>`, and the PLMN's DNS gives
+    those names the sbi Service too.
   - The worker waits for every certificate's Secret. Renewed in place, a certificate
     takes effect within a minute or so, without a restart.
 - **Configuration:**

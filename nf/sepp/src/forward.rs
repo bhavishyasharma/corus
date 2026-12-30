@@ -21,6 +21,8 @@ use serde_json::Value;
 
 use crate::config::{DEFAULT_PURPOSES, Plmn};
 use crate::handshake::{self, N32Context, unreachable};
+use crate::rename::{self, Names};
+use crate::telescopic::Telescope;
 use crate::{PeerState, Sepp};
 
 /// The N32-c context of an N32-f request (TS 29.573 §5.3.3.3).
@@ -68,7 +70,8 @@ impl Target {
     /// could hide which service the request is for.
     fn parse(api_root: &str) -> Result<Self, SbiError> {
         let url = reqwest::Url::parse(api_root).map_err(|e| bad_target(e.to_string()))?;
-        let host = url.host_str().unwrap_or_default().to_string();
+        // "x.org." is "x.org".
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.').to_string();
         if !matches!(url.scheme(), "http" | "https")
             || !matches!(url.path(), "" | "/")
             || url.query().is_some()
@@ -88,27 +91,53 @@ impl Target {
         })
     }
 
-    /// Of a request from this PLMN's NFs: its `3gpp-Sbi-Target-apiRoot`,
-    /// or, without TLS to the SEPP, its own authority.
-    fn of_request(client: &ClientIdentity, headers: &HeaderMap, uri: &Uri) -> Result<Self, SbiError> {
-        if let Some(target) = headers.get(TARGET_API_ROOT) {
-            return Target::parse(target.to_str().map_err(|e| bad_target(e.to_string()))?);
+    /// Of a request from this PLMN's NFs, and whether it is by a telescopic
+    /// FQDN. That is its authority, whatever `3gpp-Sbi-Target-apiRoot` says
+    /// (TS 29.500 §6.1.4.3.3), or in that header (TS 33.501 §13.1.1.1);
+    /// else the target is the header's, or, without TLS to the SEPP, the
+    /// request's own authority.
+    fn of_request(
+        client: &ClientIdentity,
+        telescope: Option<&Telescope>,
+        headers: &HeaderMap,
+        uri: &Uri,
+    ) -> Result<(Self, bool), SbiError> {
+        let authority = uri.authority().map(|a| a.as_str()).or_else(|| text(headers, "host"));
+        let host = authority.map(|a| a.split(':').next().unwrap_or(a));
+        if let (Some(telescope), Some(host)) = (telescope, host)
+            && telescope.is_under(host)
+        {
+            return Target::of_telescopic(telescope, host).map(|t| (t, true));
         }
-        let authority = match client {
-            ClientIdentity::Cleartext => uri
-                .authority()
-                .map(|a| a.as_str())
-                .or_else(|| text(headers, "host"))
-                .filter(|a| PlmnDomain::of_fqdn(a.split(':').next().unwrap_or(a)).is_some()),
-            _ => None,
-        };
+        if let Some(target) = headers.get(TARGET_API_ROOT) {
+            let target = Target::parse(target.to_str().map_err(|e| bad_target(e.to_string()))?)?;
+            return match telescope {
+                Some(t) if t.is_under(&target.host) => Target::of_telescopic(t, &target.host).map(|t| (t, true)),
+                _ => Ok((target, false)),
+            };
+        }
+        let authority = authority.filter(|_| {
+            matches!(client, ClientIdentity::Cleartext) && host.is_some_and(|h| PlmnDomain::of_fqdn(h).is_some())
+        });
         match authority {
-            Some(authority) => Target::parse(&format!("http://{authority}")),
+            Some(authority) => Ok((Target::parse(&format!("http://{authority}"))?, false)),
             None => Err(SbiError::new(
                 Cause::MandatoryIeMissing,
                 "3gpp-Sbi-Target-apiRoot is missing",
             )),
         }
+    }
+}
+
+impl Target {
+    fn of_telescopic(telescope: &Telescope, host: &str) -> Result<Self, SbiError> {
+        let root = telescope.original(host).ok_or_else(|| {
+            SbiError::new(
+                Cause::Other(StatusCode::GATEWAY_TIMEOUT, "TARGET_NF_NOT_REACHABLE".into()),
+                format!("{host} is no telescopic FQDN of this SEPP's"),
+            )
+        })?;
+        Target::parse(&root.to_string())
     }
 }
 
@@ -170,14 +199,8 @@ fn check_body(content_type: Option<&str>, body: &[u8]) -> Result<(), SbiError> {
     let Some(content_type) = content_type.filter(|_| !body.is_empty()) else {
         return Ok(());
     };
-    let media = content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
     let root;
-    let json = if media == "application/json" || media.ends_with("+json") {
+    let json = if rename::is_json(content_type) {
         body
     } else if corus_sbi::multipart::is_multipart(content_type) {
         root = corus_sbi::multipart::decode(content_type, body)?.0;
@@ -282,13 +305,54 @@ struct Relayed {
     body: Bytes,
 }
 
+/// A response: its status, headers and body.
+type Answer = (StatusCode, HeaderMap, Vec<u8>);
+
+/// `answer` with NFs renamed.
+fn rename_answer(answer: &mut Answer, names: &dyn Names) {
+    let (_, headers, body) = answer;
+    if let Some((content_type, renamed)) =
+        text(headers, "content-type").and_then(|content_type| rename::body(content_type, body, names))
+    {
+        *body = renamed;
+        if let Ok(content_type) = content_type.parse() {
+            headers.insert(header::CONTENT_TYPE, content_type);
+        }
+    }
+    for (name, value) in headers.iter_mut() {
+        let renamed = value
+            .to_str()
+            .ok()
+            .and_then(|v| rename::header(name.as_str(), v, names));
+        if let Some(renamed) = renamed.and_then(|v| v.parse().ok()) {
+            *value = renamed;
+        }
+    }
+}
+
 impl Relayed {
+    /// With NFs renamed.
+    fn rename(&mut self, names: &dyn Names) {
+        if let Some(path) = rename::path_and_query(&self.path, names) {
+            self.path = path;
+        }
+        for (name, value) in &mut self.headers {
+            if let Some(renamed) = rename::header(name.as_str(), value, names) {
+                *value = renamed;
+            }
+        }
+        let content_type = self.content_type.as_deref().unwrap_or_default();
+        if let Some((content_type, body)) = rename::body(content_type, &self.body, names) {
+            (self.content_type, self.body) = (Some(content_type), body.into());
+        }
+    }
+
     async fn send(
         &self,
         client: &corus_sbi::client::SbiClient,
         api_root: &str,
         more: &[(&'static str, &str)],
-    ) -> Result<(StatusCode, HeaderMap, Vec<u8>), ClientError> {
+    ) -> Result<Answer, ClientError> {
         let mut headers = self.headers.clone();
         headers.extend(
             more.iter()
@@ -362,7 +426,7 @@ impl Sepp {
 
     /// The answer as it came, with this SEPP in `Via` (TS 29.500
     /// §6.10.8.3).
-    fn answer(&self, (status, headers, body): (StatusCode, HeaderMap, Vec<u8>)) -> Response {
+    fn answer(&self, (status, headers, body): Answer) -> Response {
         let mut response = (status, body).into_response();
         response.headers_mut().remove(header::CONTENT_TYPE);
         for (name, value) in &headers {
@@ -403,7 +467,8 @@ async fn send_out(
     headers: &HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, SbiError> {
-    let target = Target::of_request(client, headers, uri)?;
+    let telescope = sepp.telescope.as_ref();
+    let (target, telescopic) = Target::of_request(client, telescope, headers, uri)?;
     if sepp.plmns.contains(&target.plmn) {
         return Err(bad_target(format!("{} is in this PLMN", target.host)));
     }
@@ -417,10 +482,22 @@ async fn send_out(
             .push((HeaderName::from_static(ORIGINATING_NETWORK_ID), origin));
     }
 
+    // The partner knows its NFs by their own names. This PLMN's NF gets
+    // telescopic ones if it uses them (TS 29.500 §6.1.4.3.1).
+    if let Some(telescope) = telescope {
+        request.rename(&telescope.collapse());
+    }
+    let extend = telescope.filter(|_| telescopic).map(Telescope::extend);
+
     let mut last = unreachable(format!("no SEPP of {} is a partner", target.plmn));
     for peer in sepp.peers.iter().filter(|p| p.plmns.contains(&target.plmn)) {
         match to_peer(sepp, peer, &target, headers, &request).await? {
-            Ok(response) => return Ok(response),
+            Ok(mut answer) => {
+                if let Some(names) = &extend {
+                    rename_answer(&mut answer, names);
+                }
+                return Ok(sepp.answer(answer));
+            }
             Err(e) => last = e,
         }
     }
@@ -435,7 +512,7 @@ async fn to_peer(
     target: &Target,
     headers: &HeaderMap,
     request: &Relayed,
-) -> Result<Result<Response, SbiError>, SbiError> {
+) -> Result<Result<Answer, SbiError>, SbiError> {
     // Once more if the peer has lost the context.
     for again in [true, false] {
         let context = match handshake::context(sepp, peer).await {
@@ -461,7 +538,7 @@ async fn to_peer(
                     continue;
                 }
                 tracing::debug!(target = %target.api_root, status = %answer.0, "forwarded over N32");
-                return Ok(Ok(sepp.answer(answer)));
+                return Ok(Ok(answer));
             }
             Err(e) => {
                 let why = format!("{} over N32: {}", peer.config.fqdn, handshake::describe(&e));
@@ -480,7 +557,7 @@ async fn to_peer(
 
 /// Whether the peer SEPP itself, not the producer behind it, answered that
 /// it has no context for the connection (TS 29.573 §5.3.3.4).
-fn lost_context((status, headers, body): &(StatusCode, HeaderMap, Vec<u8>), peer: &PeerState) -> bool {
+fn lost_context((status, headers, body): &Answer, peer: &PeerState) -> bool {
     *status == StatusCode::FORBIDDEN
         && text(headers, "server").is_some_and(|s| s.eq_ignore_ascii_case(&format!("SEPP-{}", peer.config.fqdn)))
         && serde_json::from_slice::<Value>(body).is_ok_and(|p| p["cause"] == "CONTEXT_NOT_FOUND")
@@ -585,7 +662,12 @@ async fn take_in(
     let target = text(headers, TARGET_API_ROOT)
         .ok_or_else(|| SbiError::new(Cause::MandatoryIeMissing, "3gpp-Sbi-Target-apiRoot is missing"))?;
     let target = Target::parse(target)?;
-    if !sepp.plmns.contains(&target.plmn) || target.host.eq_ignore_ascii_case(&sepp.config.fqdn) {
+    // A telescopic FQDN would lead to another partner.
+    let is_sepp = target.host == sepp.config.fqdn.to_ascii_lowercase()
+        || target
+            .host
+            .ends_with(&format!(".{}", sepp.config.fqdn.to_ascii_lowercase()));
+    if !sepp.plmns.contains(&target.plmn) || is_sepp {
         return Err(bad_target(format!("{} is not an NF of this PLMN", target.host)));
     }
     check_service(sepp, &target, uri.path())?;
@@ -600,8 +682,17 @@ async fn take_in(
             .headers
             .push((HeaderName::from_static(ORIGINATING_NETWORK_ID), origin));
     }
+    let telescope = sepp.telescope.as_ref();
+    if let Some(telescope) = telescope.filter(|t| t.is_for(&target.host)) {
+        request.rename(&telescope.extend());
+    }
     match request.send(&sepp.client, &target.api_root, &[]).await {
-        Ok(answer) => Ok(sepp.answer(answer)),
+        Ok(mut answer) => {
+            if let Some(telescope) = telescope {
+                rename_answer(&mut answer, &telescope.collapse());
+            }
+            Ok(sepp.answer(answer))
+        }
         Err(e) => {
             tracing::warn!(target = %target.api_root, error = %handshake::describe(&e), "producer not reachable");
             // Without the reason, which is this PLMN's own business.
@@ -626,6 +717,8 @@ mod tests {
         let t = Target::parse("https://NRF.5gc.mnc070.mcc999.3gppnetwork.org:8443/").unwrap();
         assert_eq!(t.api_root, "https://nrf.5gc.mnc070.mcc999.3gppnetwork.org:8443");
         assert_eq!(t.plmn.to_string(), "mnc070.mcc999");
+        let t = Target::parse("https://nrf.5gc.mnc070.mcc999.3gppnetwork.org.").unwrap();
+        assert_eq!(t.host, "nrf.5gc.mnc070.mcc999.3gppnetwork.org");
         for bad in [
             "https://10.0.0.1",
             "https://udm.example.org",

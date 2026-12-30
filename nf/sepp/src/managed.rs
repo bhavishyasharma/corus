@@ -7,7 +7,7 @@
 //!   `remoteSeppAddress`, an FQDN.
 //! - Vendor data `corus-sepp`: where N32 listens (`n32`), the partners'
 //!   trust anchors by PLMN (`trust-anchors`), the services they may use
-//!   (`services`), and more of each partner's SEPP by its `EP_N32`'s id
+//!   (`services`), whether NFs may use telescopic FQDNs (`telescopic`), and more of each partner's SEPP by its `EP_N32`'s id
 //!   (`peers`).
 //! - The certificate on N32 is the bootstrap's `[tls.n32]`.
 
@@ -19,7 +19,7 @@ use corus_mns::{MnsError, vsdata};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::config::{Config, N32Config, Peer, Plmn, SbiConfig, TrustAnchor, default_purposes};
+use crate::config::{Config, N32Config, Peer, Plmn, SbiConfig, Telescopic, TrustAnchor, default_purposes};
 
 /// `vsData` of the `corus-sepp` container.
 #[derive(Debug, Default, Deserialize)]
@@ -30,6 +30,7 @@ pub struct VsData {
     pub plmns: Vec<Plmn>,
     pub trust_anchors: Vec<TrustAnchor>,
     pub services: Option<Vec<String>>,
+    pub telescopic: Option<Telescopic>,
     pub peers: BTreeMap<String, VsPeer>,
     /// The serving SCP's API root (TS 23.501 §6.3.16).
     pub scp: Option<String>,
@@ -140,6 +141,7 @@ impl Function for Sepp {
             trust_anchors: vs.trust_anchors,
             peers,
             services: vs.services,
+            telescopic: vs.telescopic,
             nrf,
         };
         config
@@ -191,6 +193,8 @@ mod tests {
         assert_eq!(nrf.api_root, "http://nrf.5gc.mnc001.mcc001.3gppnetwork.org");
         assert_eq!(nrf.fqdn.as_deref(), Some(config.fqdn.as_str()));
 
+        assert!(config.telescopic.is_none());
+
         // N32 is never cleartext.
         assert!(host::derive_seed(Sepp, &me, &toml::Table::new()).is_err());
         let changed = |change: &dyn Fn(&mut Value)| {
@@ -199,6 +203,12 @@ mod tests {
             host::derive_seed_with(Sepp, &me, settings())
         };
         assert!(changed(&|_| {}).is_ok());
+        let telescopic = |nf: &str| {
+            changed(&|f| f["VsDataContainer"][0]["attributes"]["vsData"]["telescopic"] = json!({ "nfs": [nf] }))
+        };
+        let config = telescopic("5gc.mnc001.mcc001.3gppnetwork.org").unwrap();
+        assert_eq!(config.telescopic.unwrap().nfs.len(), 1);
+        assert!(telescopic("smf.5gc.mnc070.mcc999.3gppnetwork.org").is_err());
         assert!(changed(&|f| f["EP_N32"][0]["attributes"]["withIPX"] = json!(true)).is_err());
         assert!(changed(&|f| f["EP_N32"][0]["attributes"]["remoteSeppAddress"] = json!("10.0.0.1")).is_err());
         assert!(

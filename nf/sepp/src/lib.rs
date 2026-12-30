@@ -12,6 +12,9 @@
 //!   partner's PLMNs only ([`corus_sbi::interconnect`]): the handshake
 //!   (N32-c, [`handshake`]), and the partners' NFs' requests (N32-f).
 //!
+//! NFs that do not use `3gpp-Sbi-Target-apiRoot` may have partners' NFs
+//! under this SEPP's name instead ([`telescopic`]).
+//!
 //! N32-f is protected with TLS, not PRINS: there are no roaming
 //! intermediaries. The contexts the handshakes agree on are kept in
 //! memory; lost ones are negotiated again.
@@ -20,6 +23,8 @@ pub mod config;
 pub mod forward;
 pub mod handshake;
 pub mod managed;
+pub mod rename;
+pub mod telescopic;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use axum::Router;
-use axum::routing::post;
+use axum::routing::{get, post};
 use corus_sbi::client::SbiClient;
 use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain};
 use corus_sbi::nrf::{NrfClient, Registration, advertised, nf_profile};
@@ -39,6 +44,7 @@ use tokio::sync::watch;
 pub use config::Config;
 use config::{Peer, domains};
 use handshake::N32Context;
+use telescopic::Telescope;
 
 /// How often a handshake is tried with the partners without a context.
 const RETRY_EVERY: Duration = Duration::from_secs(10);
@@ -131,11 +137,18 @@ pub struct Sepp {
     anchors: Arc<PlmnAnchors>,
     /// To this PLMN's NFs, through the SCP if there is one.
     client: SbiClient,
+    /// If it gives partners' NFs telescopic FQDNs.
+    pub(crate) telescope: Option<Telescope>,
 }
 
-/// The SBI: requests of this PLMN's NFs for partners'.
+/// The SBI: requests of this PLMN's NFs for partners', and the SEPP's own
+/// service.
 fn sbi_router(sepp: Arc<Sepp>) -> Router {
-    Router::new().fallback(forward::outbound).with_state(sepp)
+    Router::new()
+        .route(telescopic::MAPPING, get(telescopic::mapping))
+        .route_layer(axum::middleware::from_fn(corus_sbi::authz::authorize))
+        .fallback(forward::outbound)
+        .with_state(sepp)
 }
 
 /// N32: the handshake, and the partners' NFs' requests.
@@ -219,9 +232,26 @@ where
         .as_ref()
         .and_then(|n| n.nf_instance_id)
         .unwrap_or_else(uuid::Uuid::new_v4);
+    let partners = domains(&config.peers.iter().flat_map(|p| p.plmns.clone()).collect::<Vec<_>>())?;
+    let telescope = config.telescopic.as_ref().map(|t| {
+        let https = corus_sbi::tls::installed().is_some();
+        Telescope::new(&config.fqdn, local.port(), https, partners, &t.nfs)
+    });
+    let wildcard = format!("*.{}", config.fqdn);
+    if telescope.is_some()
+        && corus_sbi::tls::installed()
+            .is_some_and(|t| !t.identity().dns_names.iter().any(|n| n.eq_ignore_ascii_case(&wildcard)))
+    {
+        tracing::warn!("NFs cannot use telescopic FQDNs: the SBI certificate is not for {wildcard}");
+    }
+    let services: &[_] = if telescope.is_some() {
+        &[telescopic::SERVICE]
+    } else {
+        &[]
+    };
     let registration = config.nrf.as_ref().map(|nrf_config| {
         let nrf = NrfClient::new(SbiClient::new()?, &nrf_config.api_root);
-        let profile = nf_profile(nf_instance_id, "SEPP", advertised(nrf_config, local), &[]);
+        let profile = nf_profile(nf_instance_id, "SEPP", advertised(nrf_config, local), services);
         anyhow::Ok(Registration::start(
             nrf,
             with_sepp_info(&profile, &config, local.port())?,
@@ -240,6 +270,7 @@ where
         nf_instance_id,
         tls: tls.clone(),
         anchors,
+        telescope,
         config,
     });
     started(sepp.clone());

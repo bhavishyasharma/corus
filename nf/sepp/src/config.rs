@@ -46,6 +46,9 @@ pub struct Config {
     /// The services partners' NFs may use here; [`DEFAULT_SERVICES`]
     /// without.
     pub services: Option<Vec<String>>,
+    /// Whether NFs may have partners' NFs by telescopic FQDNs, which needs
+    /// a certificate on the SBI for `*.<fqdn>`.
+    pub telescopic: Option<Telescopic>,
     /// The NRF to register with.
     pub nrf: Option<NrfConfig>,
 }
@@ -96,6 +99,16 @@ impl Default for N32Config {
             tls: None,
         }
     }
+}
+
+/// Telescopic FQDNs (TS 29.500 §6.1.4.3.2).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Telescopic {
+    /// The NFs, by FQDN or the domain they are under, that get them in
+    /// partners' requests, such as in callback URIs. In the answers to its
+    /// own requests an NF gets them if it uses them.
+    pub nfs: Vec<String>,
 }
 
 /// The root certificates (PEM) that certificates of these PLMNs' SEPPs
@@ -184,6 +197,12 @@ impl Config {
                 self.fqdn,
                 own[0]
             ),
+        }
+        for name in self.telescopic.iter().flat_map(|t| &t.nfs) {
+            ensure!(
+                of(name).is_some_and(|plmn| own.contains(&plmn)),
+                "{name:?} (telescopic) is not an FQDN under the domain of the SEPP's PLMN"
+            );
         }
         let mut anchored: Vec<PlmnDomain> = Vec::new();
         for anchor in &self.trust_anchors {

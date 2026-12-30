@@ -127,8 +127,8 @@ impl Network {
                 initiate: true,
                 max_requests_per_second: None,
             }],
-            services: None,
             nrf: Some(self.nrf_config("sepp")),
+            ..Default::default()
         };
         let (sbi, _) = listener().await;
         let n32 = self.n32.take().unwrap();

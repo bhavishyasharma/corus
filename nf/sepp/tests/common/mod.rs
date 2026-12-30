@@ -132,6 +132,7 @@ impl Network {
                 max_requests_per_second: None,
             }],
             services: None,
+            telescopic: None,
             nrf: None,
         }
     }
