@@ -11,7 +11,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use common::{Network, Running, Scratch, network, plmn, until};
+use common::{Network, Nf, Running, Scratch, network, plmn, until};
 use corus_sbi::client::SbiClient;
 use corus_sbi::multipart::{self, Part};
 use corus_sbi::server::{ConnectionKey, Exported};
@@ -23,7 +23,7 @@ use corus_sepp::n32f::PROCESS;
 use corus_sepp::placement::{Placement, Policy};
 use corus_sepp::prins::{EXPORTER, Kind, N32fContext, Role, Suite};
 use corus_sepp::reformat::{self, Line, Message, MetaData};
-use http::{HeaderMap, HeaderName, Method, StatusCode};
+use http::{HeaderMap, Method, StatusCode};
 use serde_json::{Value, json};
 
 const SUPI: &str = "imsi-999700000000001";
@@ -32,42 +32,6 @@ fn config(of: &Network, partner: &Network) -> Config {
     let mut config = of.config(partner);
     config.peers[0].prins = true;
     config
-}
-
-/// An NF of `from`'s, whose requests are for `to`'s.
-struct Nf {
-    client: SbiClient,
-    root: String,
-    target: String,
-}
-
-impl Nf {
-    fn new(from: &Network, to: &Network) -> Nf {
-        Nf {
-            client: SbiClient::with_tls(Duration::from_secs(5), None).unwrap(),
-            root: from.sbi_root.clone(),
-            target: to.nf.clone(),
-        }
-    }
-
-    async fn send(
-        &self,
-        method: Method,
-        path: &str,
-        headers: &[(&'static str, &str)],
-        body: Option<(&str, Vec<u8>)>,
-    ) -> (StatusCode, HeaderMap, Value) {
-        let mut all = vec![(HeaderName::from_static("3gpp-sbi-target-apiroot"), self.target.clone())];
-        all.extend(headers.iter().map(|(n, v)| (HeaderName::from_static(n), v.to_string())));
-        let url = format!("{}{path}", self.root);
-        let (status, headers, body) = self.client.send_raw(method, &url, body, &all).await.unwrap();
-        (status, headers, serde_json::from_slice(&body).unwrap_or_default())
-    }
-
-    async fn get(&self, path: &str) -> (StatusCode, Value) {
-        let (status, _, body) = self.send(Method::GET, path, &[], None).await;
-        (status, body)
-    }
 }
 
 fn am_data() -> String {

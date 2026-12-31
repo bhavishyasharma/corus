@@ -33,9 +33,11 @@ pub fn seal(keys: &N32fContext, kind: Kind, block: &Block, secret: &[Value]) -> 
 
 /// A message that has come, before it is known to be the peer's: only for
 /// finding the keys to know it by.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Received {
     pub block: Block,
+    /// The same as it came: what roaming intermediaries' patches are of.
+    pub clear: Value,
     authenticated: Vec<u8>,
     sealed: Sealed,
     cipher: String,
@@ -53,8 +55,10 @@ impl Received {
         if header["alg"] != "dir" || header.get("crit").is_some() || header.get("zip").is_some() || has_key {
             return None;
         }
+        let clear: Value = serde_json::from_slice(&decode(aad)?).ok()?;
         Some(Received {
-            block: serde_json::from_slice(&decode(aad)?).ok()?,
+            block: serde_json::from_value(clear.clone()).ok()?,
+            clear,
             authenticated: authenticated(protected, aad),
             sealed: Sealed {
                 iv: decode(jwe.iv.as_ref()?)?.try_into().ok()?,
@@ -63,6 +67,11 @@ impl Received {
             },
             cipher: header["enc"].as_str()?.to_string(),
         })
+    }
+
+    /// Its authentication tag.
+    pub fn tag(&self) -> [u8; 16] {
+        self.sealed.tag
     }
 
     /// What is in the clear, now known to be the peer's, and what was
@@ -77,4 +86,23 @@ impl Received {
         let secret = secret["dataToEncrypt"].as_array().cloned().unwrap_or_default();
         Ok((self.block, secret))
     }
+}
+
+/// The only part, `metaData`, of a message that a roaming intermediary made
+/// (TS 29.573 §5.5.3.3.2, §5.5.3.4.2); none if it is not one. Nothing in it
+/// is authentic but what the intermediary signed.
+pub fn made_by_an_intermediary(jwe: &FlatJweJson) -> Option<Value> {
+    let is_empty = |part: &Option<String>| part.as_ref().is_none_or(|p| p.is_empty());
+    let clear = URL_SAFE_NO_PAD.decode(jwe.aad.as_ref()?).ok()?;
+    let clear: Value = serde_json::from_slice(&clear).ok()?;
+    let is_alone = clear.as_object()?.len() == 1 && clear["metaData"]["authorizedIpxId"] == "";
+    (is_alone && jwe.ciphertext.is_empty() && is_empty(&jwe.tag)).then_some(clear)
+}
+
+/// The answer to one (TS 29.573 §5.5.4.2). It is not protected, as the
+/// intermediary's own messages are not: with this SEPP's keys it could be
+/// passed off to the partner as an answer to a request of its own.
+pub fn for_an_intermediary(block: &Block) -> Value {
+    let aad = serde_json::to_vec(block).expect("JSON serializes");
+    json!({ "aad": URL_SAFE_NO_PAD.encode(aad), "ciphertext": "" })
 }

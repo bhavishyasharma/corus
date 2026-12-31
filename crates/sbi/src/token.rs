@@ -6,11 +6,14 @@
 //! Keys are hex: the private key its 32-octet scalar, the public key the
 //! uncompressed point (65 octets, `04…`).
 
+use std::time::Duration;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use serde_json::{Value, json};
+use x509_cert::der::Decode;
 
 /// Why a token was not accepted.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -127,20 +130,65 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Check an ES256 signature (RFC 7518 §3.4: r and s) of `message` with the
-/// public key of `certificate` (DER), a P-256 key.
+/// A P-256 public key that ES256 signatures (RFC 7518 §3.4: r and s) are
+/// checked with.
+#[derive(Debug, Clone)]
+pub struct PublicKey {
+    key: VerifyingKey,
+    /// When its certificate is valid, if it is from one: since the epoch.
+    valid: Option<(Duration, Duration)>,
+}
+
+impl PublicKey {
+    fn of(info: &x509_cert::spki::SubjectPublicKeyInfoOwned) -> Result<VerifyingKey, String> {
+        let key = info.subject_public_key.raw_bytes();
+        VerifyingKey::from_sec1_bytes(key).map_err(|_| "the key is not P-256".to_string())
+    }
+
+    /// A certificate's (DER).
+    pub fn from_certificate(certificate: &[u8]) -> Result<Self, String> {
+        let cert = x509_cert::Certificate::from_der(certificate).map_err(|e| e.to_string())?;
+        let valid = &cert.tbs_certificate.validity;
+        Ok(PublicKey {
+            key: PublicKey::of(&cert.tbs_certificate.subject_public_key_info)?,
+            valid: Some((valid.not_before.to_unix_duration(), valid.not_after.to_unix_duration())),
+        })
+    }
+
+    /// The first in a text (RFC 7468): a certificate's, or by itself (§13).
+    pub fn from_pem(text: &str) -> Result<Self, String> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
+        if let Ok(certificate) = CertificateDer::from_pem_slice(text.as_bytes()) {
+            return PublicKey::from_certificate(&certificate);
+        }
+        let info = SubjectPublicKeyInfoDer::from_pem_slice(text.as_bytes())
+            .map_err(|_| "neither a certificate nor a public key".to_string())?;
+        let info = x509_cert::spki::SubjectPublicKeyInfoOwned::from_der(&info).map_err(|e| e.to_string())?;
+        Ok(PublicKey {
+            key: PublicKey::of(&info)?,
+            valid: None,
+        })
+    }
+
+    /// Whether its certificate, if it is from one, is valid `at` this time
+    /// since the epoch.
+    pub fn is_valid(&self, at: Duration) -> bool {
+        self.valid.is_none_or(|(from, to)| (from..=to).contains(&at))
+    }
+
+    pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), String> {
+        let signature = Signature::from_slice(signature).map_err(|_| "the signature is malformed".to_string())?;
+        self.key
+            .verify(message, &signature)
+            .map_err(|_| "the signature does not verify".to_string())
+    }
+}
+
+/// Check an ES256 signature of `message` with the public key of
+/// `certificate` (DER), a P-256 key.
 pub fn verify_with_certificate(certificate: &[u8], message: &[u8], signature: &[u8]) -> Result<(), String> {
-    use x509_cert::der::Decode;
-    let cert = x509_cert::Certificate::from_der(certificate).map_err(|e| e.to_string())?;
-    let key = cert
-        .tbs_certificate
-        .subject_public_key_info
-        .subject_public_key
-        .raw_bytes();
-    let key = VerifyingKey::from_sec1_bytes(key).map_err(|_| "the certificate's key is not P-256".to_string())?;
-    let signature = Signature::from_slice(signature).map_err(|_| "the signature is malformed".to_string())?;
-    key.verify(message, &signature)
-        .map_err(|_| "the token's signature does not verify".to_string())
+    PublicKey::from_certificate(certificate)?.verify(message, signature)
 }
 
 #[cfg(test)]
@@ -173,5 +221,36 @@ mod tests {
         );
         assert_eq!(verifier.verify(&none, 1000), Err(TokenError::Algorithm));
         assert!(TokenVerifier::from_hex("04ff").is_err());
+    }
+
+    /// A certificate's key and a key by itself, for what the certificate's
+    /// owner signs.
+    #[test]
+    fn public_keys_from_texts() {
+        use crate::tls::Tls;
+        let dir = std::env::temp_dir().join(format!("corus-keys-{}", uuid::Uuid::new_v4()));
+        let files = crate::tls::test_pki::TestCa::new("x").write(&dir, &["ri.x.example"], None);
+        let certificate = std::fs::read_to_string(&files.certificate).unwrap();
+        let tls = Tls::load(files).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let signature = tls.sign_es256(b"message").unwrap();
+
+        let from_certificate = PublicKey::from_pem(&certificate).unwrap();
+        let der = x509_cert::Certificate::from_der(&tls.certificate_chain()[0]).unwrap();
+        let info = x509_cert::der::Encode::to_der(&der.tbs_certificate.subject_public_key_info).unwrap();
+        let info = base64::engine::general_purpose::STANDARD.encode(info);
+        let text = format!("-----BEGIN PUBLIC KEY-----\n{info}\n-----END PUBLIC KEY-----\n");
+        let alone = PublicKey::from_pem(&text).unwrap();
+        for key in [&from_certificate, &alone] {
+            key.verify(b"message", &signature).unwrap();
+            assert!(key.verify(b"another", &signature).is_err() && key.verify(b"message", b"x").is_err());
+        }
+        assert!(PublicKey::from_pem("x").is_err());
+
+        let (from, to) = from_certificate.valid.unwrap();
+        let second = Duration::from_secs(1);
+        assert!(from_certificate.is_valid(from) && from_certificate.is_valid(to));
+        assert!(!from_certificate.is_valid(from - second) && !from_certificate.is_valid(to + second));
+        assert!(alone.is_valid(Duration::ZERO));
     }
 }

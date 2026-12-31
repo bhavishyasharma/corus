@@ -25,6 +25,7 @@ use crate::hiding::{self, Hiding};
 use crate::n32f;
 use crate::reformat::{Line, Message};
 use crate::rename::{self, Names, Root};
+use crate::ri::NoAnswer;
 use crate::telescopic::Telescope;
 use crate::{PeerState, Sepp};
 
@@ -592,11 +593,16 @@ async fn to_peer(
             ))));
         }
         check_purpose(headers, &context.purposes)?;
+        let mut lost = false;
         let sent = if context.prins.is_some() {
             let message = request.message(&target.api_root);
             match n32f::send(sepp, peer, &context, &message).await {
                 Err(n32f::Failed::Refused(e)) => return Err(e),
-                Err(n32f::Failed::Transport(e)) => Err(e),
+                Err(n32f::Failed::NoAnswer(e)) => Err(e),
+                Err(n32f::Failed::NoContext(answer)) => {
+                    lost = true;
+                    Ok(*answer)
+                }
                 Ok(answer) => Ok(answer),
             }
         } else {
@@ -604,11 +610,13 @@ async fn to_peer(
             if let Some(id) = &context.their_id {
                 more.push((HANDSHAKE_ID, id));
             }
-            request.send(&context.client, &context.api_root, &more).await
+            let sent = request.send(&context.client, &context.api_root, &more).await;
+            lost = sent.as_ref().is_ok_and(|answer| lost_context(answer, peer));
+            sent.map_err(no_answer)
         };
         match sent {
             Ok(answer) => {
-                if again && lost_context(&answer, peer) {
+                if again && lost {
                     tracing::info!(peer = %peer.config.fqdn, "the peer has no N32 context: negotiating again");
                     peer.forget(&context);
                     continue;
@@ -617,10 +625,9 @@ async fn to_peer(
                 return Ok(Ok(answer));
             }
             Err(e) => {
-                let why = format!("{} over N32: {}", peer.config.fqdn, handshake::describe(&e));
+                let why = format!("{} over N32: {}", peer.config.fqdn, e.why);
                 // Only one that was not sent may go elsewhere.
-                let unsent = matches!(&e, ClientError::Transport(t) if t.is_connect());
-                return if unsent {
+                return if e.unsent {
                     Ok(Err(unreachable(why)))
                 } else {
                     Err(unreachable(why))
@@ -629,6 +636,13 @@ async fn to_peer(
         }
     }
     unreachable!("the second round returns")
+}
+
+pub(crate) fn no_answer(e: ClientError) -> NoAnswer {
+    NoAnswer {
+        unsent: matches!(&e, ClientError::Transport(t) if t.is_connect()),
+        why: handshake::describe(&e),
+    }
 }
 
 /// Whether the peer SEPP itself, not the producer behind it, answered that
@@ -659,7 +673,8 @@ pub(crate) async fn inbound(
 }
 
 /// The peer and context of an N32-f connection (TS 29.573 §5.3.3.2; TS
-/// 33.501 §13.1.2): by its certificate, and the context's ID in the message.
+/// 33.501 §13.1.2): by its certificate, or that of the roaming intermediary
+/// before it, and the context's ID in the message.
 pub(crate) async fn correlate<'a>(
     sepp: &'a Sepp,
     client: &ClientIdentity,
@@ -671,11 +686,12 @@ pub(crate) async fn correlate<'a>(
         sepp.peers
             .iter()
             .filter_map(|p| Some((p, p.context()?)))
-            .find(|(_, c)| c.fqdns.iter().any(|f| identity.has_dns_name(f)) && is_its(c))
+            .find(|(p, c)| p.is_reached_by(identity, &c.fqdns) && is_its(c))
     };
     let mut found = find();
     // The answer to this SEPP's own handshake may be on its way.
-    for peer in sepp.peers.iter().filter(|p| identity.has_dns_name(&p.config.fqdn)) {
+    let its = |p: &&PeerState| p.is_reached_by(identity, std::slice::from_ref(&p.config.fqdn));
+    for peer in sepp.peers.iter().filter(its) {
         if found.is_none() && peer.negotiating.try_lock().is_err() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), peer.negotiating.lock()).await;
             found = find();

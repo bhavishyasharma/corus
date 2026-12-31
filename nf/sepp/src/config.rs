@@ -1,16 +1,19 @@
 //! SEPP configuration: its names and PLMN, where it serves the SBI and
 //! N32, whom it trusts for which PLMN, and the partners' SEPPs.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, bail, ensure};
 pub use corus_sbi::interconnect::Plmn;
-use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain};
+use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain, is_under};
 use corus_sbi::nrf::NrfConfig;
 use corus_sbi::tls::TlsConfig;
+use corus_sbi::token::PublicKey;
 use serde::Deserialize;
 
 use crate::hiding::Hiding;
+use crate::modify::{Modifiable, Rules};
 use crate::placement::Policy;
 
 /// The purposes assumed when none are given (TS 29.573 §5.2.2, TS 29.500
@@ -46,6 +49,8 @@ pub struct Config {
     pub trust_anchors: Vec<TrustAnchor>,
     /// The partners' SEPPs.
     pub peers: Vec<Peer>,
+    /// The roaming intermediaries that this PLMN has a contract with.
+    pub intermediaries: Vec<Intermediary>,
     /// The services partners' NFs may use here; [`DEFAULT_SERVICES`]
     /// without.
     pub services: Option<Vec<String>>,
@@ -147,6 +152,70 @@ pub struct TrustAnchor {
     pub certificates: String,
 }
 
+/// A roaming intermediary (an IPX provider, a roaming hub), by the node of
+/// its that N32 goes through (TS 29.573 §5.5; ADR 0026).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Intermediary {
+    /// The node's FQDN, which its certificate names.
+    pub fqdn: String,
+    #[serde(default = "https")]
+    pub port: u16,
+    /// Its address, if not from DNS.
+    #[serde(default)]
+    pub address: Option<IpAddr>,
+    /// Its operator's domain; without, the one that the node's FQDN is
+    /// directly under.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// The root certificates (PEM) that its nodes' chain to.
+    pub trust_anchors: String,
+    /// The nodes that sign what they change in messages.
+    pub nodes: Vec<Node>,
+}
+
+/// A node of an intermediary's, and the keys it signs with: P-256 ones, in
+/// certificates or by themselves (PEM).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Node {
+    pub fqdn: String,
+    #[serde(default)]
+    pub certificates: Vec<String>,
+    #[serde(default)]
+    pub public_keys: Vec<String>,
+}
+
+impl Intermediary {
+    pub fn domain(&self) -> &str {
+        let parent = || self.fqdn.split_once('.').map_or("", |(_, domain)| domain);
+        self.domain.as_deref().unwrap_or_else(parent)
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
+        let (name, domain) = (&self.fqdn, self.domain());
+        ensure!(
+            crate::ri::is_domain(domain),
+            "{name}: {domain:?} is no roaming intermediary's domain"
+        );
+        ensure!(!self.nodes.is_empty(), "{name}: no node that signs");
+        for fqdn in self.nodes.iter().map(|n| &n.fqdn).chain([name]) {
+            ensure!(
+                corus_sbi::nrf::is_fqdn(fqdn) && is_under(fqdn, domain),
+                "{fqdn:?} is not an FQDN under {domain}"
+            );
+        }
+        for node in &self.nodes {
+            let keys = node.certificates.iter().chain(&node.public_keys);
+            ensure!(keys.clone().next().is_some(), "{}: the node has no key", node.fqdn);
+            for key in keys {
+                PublicKey::from_pem(key).map_err(|why| anyhow::anyhow!("{}: a key: {why}", node.fqdn))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A partner's SEPP.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -167,17 +236,29 @@ pub struct Peer {
     /// Whether this SEPP starts the handshake; if not it only answers.
     #[serde(default = "yes")]
     pub initiate: bool,
-    /// Whether there are roaming intermediaries between, so that N32-f is
-    /// protected with PRINS, not TLS (ADR 0026). Not complete: messages go
-    /// to the partner's SEPP itself, and none may change them.
+    /// Whether N32-f is protected with PRINS, not TLS (ADR 0026): if there
+    /// are roaming intermediaries between.
     #[serde(default)]
     pub prins: bool,
+    /// The intermediary, by its node's FQDN, that this SEPP reaches the
+    /// partner through; without, it reaches it directly.
+    #[serde(default)]
+    pub intermediary: Option<String>,
+    /// What that intermediary may change in messages, whichever way they
+    /// go.
+    #[serde(default)]
+    pub modifiable: Vec<Modifiable>,
+    /// What the partner's own may change, as agreed with the partner.
+    /// Without, what the partner's SEPP says is taken.
+    #[serde(default)]
+    pub partner_modifiable: Option<Vec<Modifiable>>,
     /// Whether PRINS encrypts SUPIs, GPSIs and the like, besides what it
     /// always does (TS 33.501 §5.9.3.3).
     #[serde(default = "yes")]
     pub encrypt_identities: bool,
     /// What to do if its encryption policy is not this one, or its messages
-    /// are not encrypted as this one says.
+    /// are not encrypted as this one says; or if its modification policy is
+    /// not `partner-modifiable`, which then goes on to hold.
     #[serde(default)]
     pub policy_mismatch: Mismatch,
     /// How many requests a second it may send; no limit without.
@@ -230,14 +311,29 @@ impl Config {
         }
     }
 
-    /// The partners' trust anchors.
+    pub(crate) fn intermediary(&self, fqdn: &str) -> Option<usize> {
+        let mut all = self.intermediaries.iter();
+        all.position(|r| r.fqdn.eq_ignore_ascii_case(fqdn))
+    }
+
+    /// The partners' and the intermediaries' trust anchors.
     pub fn anchors(&self) -> anyhow::Result<PlmnAnchors> {
         let anchors: Vec<(Vec<PlmnDomain>, &str)> = self
             .trust_anchors
             .iter()
             .map(|a| Ok((domains(&a.plmns)?, a.certificates.as_str())))
             .collect::<anyhow::Result<_>>()?;
-        PlmnAnchors::new(&anchors).context("the partners' trust anchors")
+        let mut others: BTreeMap<String, String> = BTreeMap::new();
+        for ri in &self.intermediaries {
+            let roots = others.entry(ri.domain().to_ascii_lowercase()).or_default();
+            roots.push_str(&ri.trust_anchors);
+            roots.push('\n');
+        }
+        let others: Vec<(&str, &str)> = others.iter().map(|(d, c)| (&**d, &**c)).collect();
+        PlmnAnchors::new(&anchors)
+            .context("the partners' trust anchors")?
+            .with_intermediaries(&others)
+            .context("the roaming intermediaries' trust anchors")
     }
 
     /// What hides this PLMN's NFs, if configured.
@@ -274,6 +370,16 @@ impl Config {
                 "{name:?} is not an FQDN under the domain of the SEPP's PLMN"
             );
         }
+        for (i, ri) in self.intermediaries.iter().enumerate() {
+            ri.check()?;
+            ensure!(
+                !self.intermediaries[..i]
+                    .iter()
+                    .any(|r| r.fqdn.eq_ignore_ascii_case(&ri.fqdn)),
+                "{} is configured twice",
+                ri.fqdn
+            );
+        }
         let mut anchored: Vec<PlmnDomain> = Vec::new();
         for anchor in &self.trust_anchors {
             anchored.extend(domains(&anchor.plmns)?);
@@ -294,6 +400,23 @@ impl Config {
                 ensure!(anchored.contains(plmn), "{name}: {plmn} has no trust anchor");
             }
             ensure!(!peer.purposes.is_empty(), "{name}: the peer has no purpose");
+            let policies = [Some(&peer.modifiable), peer.partner_modifiable.as_ref()];
+            for policy in policies.into_iter().flatten() {
+                Rules::configured(policy).map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
+            }
+            match &peer.intermediary {
+                Some(ri) => {
+                    ensure!(peer.prins, "{name}: with an intermediary, PRINS is needed");
+                    ensure!(
+                        self.intermediary(ri).is_some(),
+                        "{name}: {ri} is no intermediary that is configured"
+                    );
+                }
+                None => ensure!(
+                    peer.modifiable.is_empty(),
+                    "{name}: there is no intermediary to change messages"
+                ),
+            }
             ensure!(
                 !self.peers[..i].iter().any(|p| p.fqdn.eq_ignore_ascii_case(name)),
                 "{name} is configured twice"

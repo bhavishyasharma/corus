@@ -31,6 +31,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+json-patch.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
 ring.workspace = true
@@ -49,3 +50,4 @@ uuid.workspace = true
 corus-nrf = { path = "../nrf" }
 corus-scp = { path = "../scp" }
 corus-sbi = { workspace = true, features = ["test-pki"] }
+hyper = { workspace = true, features = ["server"] }

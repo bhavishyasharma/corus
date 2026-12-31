@@ -5,23 +5,17 @@
 //! PRINS's keys come from the TLS connection that the parameters were
 //! exchanged on (TS 33.501 §13.2.4.4.1), which reqwest does not show.
 
-use std::sync::Arc;
-use std::time::Duration;
-
-use corus_sbi::client::{CONNECT_TIMEOUT, DEFAULT_TIMEOUT};
+use corus_sbi::client::DEFAULT_TIMEOUT;
 use corus_sbi::server::Exported;
 use http::{Request, header};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper::client::conn::http2::{SendRequest, handshake};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use rustls::pki_types::ServerName;
 use serde_json::Value;
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::handshake::describe;
 use crate::prins::EXPORTER;
+use crate::ri::{self, Http, Tunnel, within};
 use crate::{PeerState, Sepp};
 
 /// The largest answer taken.
@@ -46,49 +40,47 @@ impl From<&str> for Failure {
     }
 }
 
-async fn within<T>(limit: Duration, what: &str, work: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
-    tokio::time::timeout(limit, work)
-        .await
-        .unwrap_or_else(|_| Err(format!("{what} timed out").into()))
-}
-
 #[derive(Debug)]
 pub(crate) struct Connection {
-    http: SendRequest<Full<Bytes>>,
+    http: Http,
+    /// To the roaming intermediary, if the connection is through one.
+    _intermediary: Option<Http>,
+    /// The purposes that the intermediary allows, if it says so.
+    pub purposes: Option<Vec<String>>,
     root: String,
     /// N32-f's master key, if over TLS 1.3.
     pub key: Option<Exported>,
 }
 
 impl Connection {
+    /// To `peer`, end to end, through the roaming intermediary if there is
+    /// one.
     pub async fn open(sepp: &Sepp, peer: &PeerState) -> Result<Self, Failure> {
         let (fqdn, port) = (peer.config.fqdn.trim_end_matches('.'), peer.config.port);
-        let tcp = within(CONNECT_TIMEOUT, "connecting", async {
-            let at = corus_sbi::client::resolve(fqdn, port).await.map_err(|e| describe(&e))?;
-            Ok(TcpStream::connect(&at[..]).await.map_err(|e| describe(&e))?)
-        })
-        .await?;
-        tcp.set_nodelay(true).map_err(|e| describe(&e))?;
-        within(DEFAULT_TIMEOUT, "the TLS handshake", async {
-            let name = ServerName::try_from(fqdn.to_string()).map_err(|e| describe(&e))?;
-            let tls = TlsConnector::from(Arc::new(sepp.tls.client_config()))
-                .connect(name, tcp)
-                .await
-                .map_err(|e| describe(&e))?;
-            let key = Exported::of(tls.get_ref().1, EXPORTER);
-            let (http, connection) = handshake(TokioExecutor::new(), TokioIo::new(tls))
-                .await
-                .map_err(|e| describe(&e))?;
-            // It ends when `http` is dropped.
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    tracing::debug!(error = %describe(&e), "an N32-c connection failed");
-                }
+        if let Some(ri) = &peer.ri {
+            let Tunnel { io, http, purposes } = ri.tunnel(sepp, peer).await?;
+            let connection = Connection::over(sepp, fqdn, port, io).await?;
+            return Ok(Connection {
+                _intermediary: Some(http),
+                purposes,
+                ..connection
             });
+        }
+        Connection::over(sepp, fqdn, port, ri::tcp(fqdn, port).await?).await
+    }
+
+    async fn over<S>(sepp: &Sepp, fqdn: &str, port: u16, io: S) -> Result<Self, Failure>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        within(DEFAULT_TIMEOUT, "the TLS handshake", async {
+            let tls = ri::tls(sepp, fqdn, io).await?;
             Ok(Connection {
-                http,
+                key: Exported::of(tls.get_ref().1, EXPORTER),
+                http: ri::http(tls).await?,
+                _intermediary: None,
+                purposes: None,
                 root: format!("https://{fqdn}:{port}"),
-                key,
             })
         })
         .await
@@ -104,11 +96,7 @@ impl Connection {
         within(DEFAULT_TIMEOUT, "the request", async {
             let answer = self.http.send_request(request).await.map_err(|e| describe(&e))?;
             let status = answer.status();
-            let body = Limited::new(answer.into_body(), LARGEST)
-                .collect()
-                .await
-                .map_err(|e| describe(&*e))?
-                .to_bytes();
+            let body = ri::body(answer.into_body(), LARGEST).await?;
             if status.is_success() {
                 return Ok(body);
             }

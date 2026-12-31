@@ -212,9 +212,19 @@ impl Placement {
     }
 }
 
+/// Whether the mapping has the operation, by its path as the API's
+/// specification has it.
+pub fn is_operation(method: &str, path: &str) -> bool {
+    MAPPING.operations.iter().any(|o| o.method == method && o.path == path)
+}
+
+pub fn is_callback(name: &str) -> bool {
+    MAPPING.callbacks.keys().any(|n| n.eq_ignore_ascii_case(name))
+}
+
 /// How many of the segments of `template` are literally those of `path`, if
 /// it is of that template.
-fn matches(template: &str, path: &[&str]) -> Option<usize> {
+pub(crate) fn matches(template: &str, path: &[&str]) -> Option<usize> {
     let mut path = path.iter();
     let mut literal = 0;
     for segment in template[1..].split('/') {

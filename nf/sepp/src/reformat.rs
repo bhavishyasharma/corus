@@ -35,11 +35,11 @@ use crate::forward::HOP_BY_HOP;
 use crate::placement::{self, DataType, Place, Placement, Policy, has_identity};
 use crate::rename::is_json;
 
-const INDEX: &str = "encBlockIndex";
+pub(crate) const INDEX: &str = "encBlockIndex";
 const FORM: &str = "application/x-www-form-urlencoded";
 
 /// How deep a body may be: that is how deep serde_json reads.
-const DEEPEST: usize = 128;
+pub(crate) const DEEPEST: usize = 128;
 
 /// The shortest text that is looked for elsewhere in the message, when it
 /// is encrypted: shorter ones, such as a country code, tell nothing.
@@ -72,7 +72,7 @@ pub struct MetaData {
     pub authorized_ipx_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestLine {
     pub method: String,

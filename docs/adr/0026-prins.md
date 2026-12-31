@@ -108,6 +108,15 @@ SEPP (all in `reformat.rs` and `placement.rs`):
   change, with wildcards; nothing unless configured. The sending SEPP's RI
   is known from the exchange, the receiving SEPP's own RI from its
   configuration.
+- What an RI may change is given by operation (or callback), as names of
+  headers, path variables and query parameters, and JSON pointers into the
+  body, with `*` for any one name. The partner's SEPP is told it in the
+  parameter exchange (`isModifiableByIpx`). What the partner's RI may change
+  is taken as the partner tells it, or, if configured (`partner-modifiable`),
+  compared with that; the configured one then holds.
+- What a patch did is seen from the message before and after it, not from
+  its operations. An encrypted value may go, if its place may be changed; it
+  may not come, move, or be replaced.
 - The receiving SEPP refuses a message whose signature is wrong, whose
   patch goes beyond the policy, that lacks the entry of the RI it was given
   to (someone removed it), or that has more than two. Whatever the policy, a
@@ -125,7 +134,24 @@ SEPP (all in `reformat.rs` and `placement.rs`):
   29.573 §5.5.2), and in it the TLS connection to the partner's SEPP. An
   RI's refusal is reported with its reason.
 - RIs' own errors (§5.5.3) are taken, if signed by the RI next to the SEPP,
-  and answered to the NF.
+  and answered to the NF: only 4xx and 5xx, as an RI may refuse for the
+  partner but not say yes. An RI that rejects a message on N32-f itself does
+  so on its TLS connection, without a signature; the NF gets the status and
+  problem it suggests, if it does.
+- An RI's error report, in a message of its own, may have the SEPP end the
+  context, and begin again or not. If not, the SEPP does not until the
+  partner does, or it is restarted. The answer to a report is not protected:
+  with this SEPP's keys, the RI could pass it off to the partner as the
+  answer to another request.
+- A partner that has lost the context says so in the outer answer
+  (`CONTEXT_NOT_FOUND`), and the context is negotiated again, whoever the
+  `Server` header names: an RI may not relay it.
+
+Read this way here, where the specifications leave room:
+
+- `CONNECT` goes over TLS to the RI, as N32-f does; they speak of TCP only.
+- The SEPP's own RI signs every message it passes on, even unchanged, or the
+  partner refuses it. The receiver's RI need not, if it changes nothing.
 
 ### With the rest of the SEPP
 
@@ -158,7 +184,11 @@ partner its RI, the encryption policy and the RI's modification policy.
    `xtask/src/codegen/placement.rs`). A partner's SEPP has
    `encrypt-identities` (true) and `policy-mismatch` (`refuse` or `warn`).
 3. **Intermediaries.** TLS to the RI, `CONNECT`, signed modifications and
-   their policy, RIs' errors; tests with one RI and with two.
+   their policy, RIs' errors; tests with one RI and with two. **Done**
+   (`nf/sepp/src/{ri,modify}.rs`; the tests' RI is in
+   `nf/sepp/tests/common`). The configuration has `[[intermediaries]]`, and
+   a partner's SEPP its `intermediary`, `modifiable` and
+   `partner-modifiable`.
 4. **The roaming test** (AMF, two networks) over PRINS through an RI, as
    well as over TLS. `withIPX` is accepted from this step on.
 
@@ -167,7 +197,9 @@ partner its RI, the encryption policy and the RI's modification policy.
 - Requests that a roaming hub starts itself (TS 29.573 §5.5.3.5), such as to
   deregister a UE: it would speak for a partner without that partner's
   SEPP. They are refused.
-- An RI's request to move to another RI (`alternativeRi`).
+- An RI's request to move to another RI (`alternativeRi`): it is logged only.
+- Another of the partner's SEPPs than the one asked for, to which an RI leads
+  a `CONNECT` (`p-sepp-fqdn`): the connection is refused.
 - Security profiles (PSEPRO): 3GPP defines none.
 - IPsec (NDS/IP) instead of TLS toward the RI: the operator's network can
   provide it below the SEPP.

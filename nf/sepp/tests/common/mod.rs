@@ -1,6 +1,8 @@
 //! Two PLMNs' SEPPs, for tests.
 #![allow(dead_code)]
 
+pub mod ri;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -130,6 +132,9 @@ impl Network {
                 purposes: ROAMING.map(str::to_string).to_vec(),
                 initiate: true,
                 prins: false,
+                intermediary: None,
+                modifiable: Vec::new(),
+                partner_modifiable: None,
                 encrypt_identities: true,
                 policy_mismatch: Default::default(),
                 max_requests_per_second: None,
@@ -213,4 +218,47 @@ pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("not in time: {what}");
+}
+
+/// An NF of `from`'s, whose requests are for `to`'s.
+pub struct Nf {
+    client: corus_sbi::client::SbiClient,
+    root: String,
+    target: String,
+}
+
+impl Nf {
+    pub fn new(from: &Network, to: &Network) -> Nf {
+        Nf {
+            client: corus_sbi::client::SbiClient::with_tls(Duration::from_secs(5), None).unwrap(),
+            root: from.sbi_root.clone(),
+            target: to.nf.clone(),
+        }
+    }
+
+    pub async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&'static str, &str)],
+        body: Option<(&str, Vec<u8>)>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut all = vec![(
+            http::HeaderName::from_static("3gpp-sbi-target-apiroot"),
+            self.target.clone(),
+        )];
+        all.extend(
+            headers
+                .iter()
+                .map(|(n, v)| (http::HeaderName::from_static(n), v.to_string())),
+        );
+        let url = format!("{}{path}", self.root);
+        let (status, headers, body) = self.client.send_raw(method, &url, body, &all).await.unwrap();
+        (status, headers, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    pub async fn get(&self, path: &str) -> (StatusCode, Value) {
+        let (status, _, body) = self.send(Method::GET, path, &[], None).await;
+        (status, body)
+    }
 }

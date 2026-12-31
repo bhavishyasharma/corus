@@ -2,7 +2,8 @@
 //! consists of a list of trusted root certificates and a list of
 //! corresponding PLMN-IDs", and the PLMN IDs a peer's certificate names
 //! choose the roots it must chain to. So one partner's CA cannot issue
-//! another partner's certificates.
+//! another partner's certificates. Roaming intermediaries (RIs), which have
+//! no PLMN, have trust anchors of their own, by their operators' domains.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -72,6 +73,13 @@ impl Plmn {
     }
 }
 
+/// Whether `fqdn` is `domain` or under it.
+pub fn is_under(fqdn: &str, domain: &str) -> bool {
+    let (fqdn, domain) = (fqdn.to_ascii_lowercase(), domain.to_ascii_lowercase());
+    fqdn.strip_suffix(&domain)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
 /// The trust anchors of the PLMNs connected to, checking the certificates
 /// of both servers and clients.
 pub struct PlmnAnchors {
@@ -84,14 +92,21 @@ pub struct PlmnAnchors {
 
 struct Anchor {
     plmns: Vec<PlmnDomain>,
+    /// Or the domain of an RI's operator.
+    intermediary: Option<String>,
     servers: Arc<WebPkiServerVerifier>,
     clients: Arc<dyn ClientCertVerifier>,
 }
 
 impl std::fmt::Debug for PlmnAnchors {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.anchors.iter().map(|a| &a.plmns)).finish()
+        let names = self.anchors.iter().map(|a| (&a.plmns, &a.intermediary));
+        f.debug_list().entries(names).finish()
     }
+}
+
+fn unfit(why: impl Into<String>) -> TlsError {
+    TlsError::Verifier(why.into())
 }
 
 fn refused(why: impl Into<String>) -> rustls::Error {
@@ -102,49 +117,77 @@ impl PlmnAnchors {
     /// From each trust anchor's PLMNs and root certificates (PEM). A PLMN
     /// is in at most one.
     pub fn new(anchors: &[(Vec<PlmnDomain>, &str)]) -> Result<Self, TlsError> {
-        let provider = crate::tls::crypto_provider();
-        let error = |e: &dyn std::fmt::Display| TlsError::Verifier(e.to_string());
-        let mut hints = Vec::new();
-        let mut loaded: Vec<Anchor> = Vec::new();
-        for (plmns, pem) in anchors {
-            if plmns.is_empty() {
-                return Err(error(&"a trust anchor without a PLMN"));
-            }
-            if let Some(p) = plmns.iter().find(|p| loaded.iter().any(|a| a.plmns.contains(p))) {
-                return Err(error(&format!("{p} is in more than one trust anchor")));
-            }
-            let mut roots = RootCertStore::empty();
-            for certificate in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-                let certificate = certificate.map_err(|e| error(&e))?;
-                roots.add(certificate).map_err(|e| error(&e))?;
-            }
-            if roots.is_empty() {
-                return Err(error(&format!("the trust anchor of {} has no certificate", plmns[0])));
-            }
-            hints.extend(roots.subjects());
-            let roots = Arc::new(roots);
-            loaded.push(Anchor {
-                plmns: plmns.clone(),
-                servers: WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
-                    .build()
-                    .map_err(|e| error(&e))?,
-                clients: WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
-                    .build()
-                    .map_err(|e| error(&e))?,
-            });
-        }
-        Ok(PlmnAnchors {
-            anchors: loaded,
-            hints,
-            provider,
+        let mut all = PlmnAnchors {
+            anchors: Vec::new(),
+            hints: Vec::new(),
+            provider: crate::tls::crypto_provider(),
             servers: Mutex::default(),
-        })
+        };
+        for (plmns, pem) in anchors {
+            let first = plmns.first().ok_or_else(|| unfit("a trust anchor without a PLMN"))?;
+            if let Some(p) = plmns.iter().find(|p| all.anchors.iter().any(|a| a.plmns.contains(p))) {
+                return Err(unfit(format!("{p} is in more than one trust anchor")));
+            }
+            all.add(&first.to_string(), plmns.clone(), None, pem)?;
+        }
+        Ok(all)
+    }
+
+    /// With those of roaming intermediaries (TS 33.501 §13.1.2): the domain
+    /// of each one's operator, and root certificates (PEM).
+    pub fn with_intermediaries(mut self, anchors: &[(&str, &str)]) -> Result<Self, TlsError> {
+        for (domain, pem) in anchors {
+            let mut others = self.anchors.iter().filter_map(|a| a.intermediary.as_deref());
+            if let Some(other) = others.find(|o| is_under(domain, o) || is_under(o, domain)) {
+                return Err(unfit(format!("{domain} and {other} are not apart")));
+            }
+            self.add(domain, Vec::new(), Some(domain.to_string()), pem)?;
+        }
+        Ok(self)
+    }
+
+    fn add(&mut self, of: &str, plmns: Vec<PlmnDomain>, ri: Option<String>, pem: &str) -> Result<(), TlsError> {
+        let mut roots = RootCertStore::empty();
+        for certificate in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            let certificate = certificate.map_err(|e| unfit(e.to_string()))?;
+            roots.add(certificate).map_err(|e| unfit(e.to_string()))?;
+        }
+        if roots.is_empty() {
+            return Err(unfit(format!("the trust anchor of {of} has no certificate")));
+        }
+        self.hints.extend(roots.subjects());
+        let roots = Arc::new(roots);
+        self.anchors.push(Anchor {
+            plmns,
+            intermediary: ri,
+            servers: WebPkiServerVerifier::builder_with_provider(roots.clone(), self.provider.clone())
+                .build()
+                .map_err(|e| unfit(e.to_string()))?,
+            clients: WebPkiClientVerifier::builder_with_provider(roots, self.provider.clone())
+                .build()
+                .map_err(|e| unfit(e.to_string()))?,
+        });
+        Ok(())
     }
 
     /// The trust anchor of the PLMNs a certificate names: all in one, or
     /// the certificate is refused.
     fn choose(&self, certificate: &CertificateDer<'_>) -> Result<(&Anchor, Vec<PlmnDomain>), rustls::Error> {
-        let plmns = Identity::of(certificate).plmns();
+        let identity = Identity::of(certificate);
+        let plmns = identity.plmns();
+        let mut intermediaries = self.anchors.iter().filter(|a| {
+            let domain = a.intermediary.as_deref();
+            domain.is_some_and(|d| identity.dns_names.iter().any(|n| is_under(n, d)))
+        });
+        if let Some(anchor) = intermediaries.next() {
+            // It speaks for no PLMN, and for one operator.
+            if !plmns.is_empty() || intermediaries.next().is_some() {
+                return Err(refused(
+                    "a roaming intermediary's certificate names a PLMN or another intermediary",
+                ));
+            }
+            return Ok((anchor, plmns));
+        }
         let first = plmns
             .first()
             .ok_or_else(|| refused("the peer's certificate names no PLMN"))?;
@@ -517,6 +560,26 @@ mod tests {
         assert!(check(&a, &[&fqdn("010"), &fqdn("020")]).is_err(), "two anchors");
         assert!(check(&a, &[&fqdn("030")]).is_err(), "no anchor");
         assert!(check(&a, &["sepp.example.org"]).is_err(), "no PLMN");
+
+        // An intermediary's vouches for its operator's names only.
+        let r = TestCa::new("R");
+        let ca_r = r.certificate();
+        let with = |domain: &str| {
+            let plmns = PlmnAnchors::new(&[(vec![plmn("010")], ca_a.as_str())]).unwrap();
+            plmns.with_intermediaries(&[("ipx.example", ca_r.as_str()), (domain, ca_b.as_str())])
+        };
+        let anchors = with("other.example").unwrap();
+        let check = |ca: &TestCa, names: &[&str]| {
+            let pem = ca.issue(names, None).certificate;
+            let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+            anchors.verify_client_cert(&der, &[], UnixTime::now()).is_ok()
+        };
+        assert!(check(&r, &["ri1.IPX.example"]) && check(&a, &[&fqdn("010")]));
+        assert!(!check(&r, &[&fqdn("010")]) && !check(&a, &["ri1.ipx.example"]));
+        assert!(!check(&b, &["ri1.ipx.example"]) && !check(&r, &["ri1.notipx.example"]));
+        assert!(!check(&r, &["ri1.ipx.example", &fqdn("010")]));
+        assert!(!check(&r, &["ri1.ipx.example", "ri1.other.example"]));
+        assert!(with("ipx.example").is_err() && with("a.ipx.example").is_err() && with("example").is_err());
 
         assert!(PlmnAnchors::new(&[(vec![plmn("010")], &ca_a), (vec![plmn("010")], &ca_b)]).is_err());
         assert!(PlmnAnchors::new(&[(vec![plmn("010")], "")]).is_err());

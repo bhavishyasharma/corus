@@ -19,9 +19,10 @@
 //!
 //! N32-f is protected with TLS, or, for partners reached through roaming
 //! intermediaries, with PRINS (ADR 0026): the SEPPs agree on keys
-//! ([`prins`]) and exchange each message as an encrypted object ([`n32f`]).
-//! So far no intermediary may be between. The contexts the handshakes agree
-//! on are kept in memory; lost ones are negotiated again.
+//! ([`prins`]) and exchange each message as an encrypted object ([`n32f`]),
+//! which goes by way of the intermediary next to this SEPP ([`ri`]) and has
+//! what intermediaries changed in it ([`modify`]). The contexts the
+//! handshakes agree on are kept in memory; lost ones are negotiated again.
 
 pub mod config;
 pub mod forward;
@@ -29,12 +30,14 @@ pub mod handshake;
 pub mod hiding;
 pub mod jwe;
 pub mod managed;
+pub mod modify;
 mod n32c;
 pub mod n32f;
 pub mod placement;
 pub mod prins;
 pub mod reformat;
 pub mod rename;
+pub mod ri;
 pub mod telescopic;
 
 use std::future::Future;
@@ -47,9 +50,9 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use corus_sbi::client::SbiClient;
-use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain};
+use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain, is_under};
 use corus_sbi::nrf::{NrfClient, Registration, advertised, nf_profile};
-use corus_sbi::tls::Tls;
+use corus_sbi::tls::{Identity, Tls};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 
@@ -57,6 +60,8 @@ pub use config::Config;
 use config::{Peer, domains};
 use handshake::{Exchange, N32Context};
 use hiding::Hiding;
+use modify::Rules;
+use ri::Ri;
 use telescopic::Telescope;
 
 /// How often a handshake is tried with the partners without a context.
@@ -79,6 +84,15 @@ pub struct PeerState {
     arrived: Notify,
     /// Whether it is being told of a message that was not processed.
     telling: AtomicBool,
+    /// The roaming intermediary that it is reached through.
+    pub ri: Option<Arc<Ri>>,
+    /// What that may change in its messages.
+    pub(crate) rules: Rules,
+    /// What its own may, if this SEPP knows without being told.
+    pub(crate) partner_rules: Option<Rules>,
+    /// Whether an intermediary has told not to connect to it again. A
+    /// handshake that it starts ends that.
+    barred: AtomicBool,
     /// What it is told PRINS encrypts, made when it is first needed.
     protection_policy: OnceLock<serde_json::Value>,
     bucket: Mutex<Bucket>,
@@ -92,8 +106,19 @@ struct Bucket {
 }
 
 impl PeerState {
-    fn new(config: Peer) -> anyhow::Result<Self> {
+    fn new(config: Peer, intermediaries: &[Arc<Ri>]) -> anyhow::Result<Self> {
+        let rules = |m: &[_]| Rules::configured(m).map_err(anyhow::Error::msg);
+        let is_its = |r: &&Arc<Ri>| {
+            config
+                .intermediary
+                .as_deref()
+                .is_some_and(|i| i.eq_ignore_ascii_case(&r.config.fqdn))
+        };
         Ok(PeerState {
+            ri: intermediaries.iter().find(is_its).cloned(),
+            rules: rules(&config.modifiable)?,
+            partner_rules: config.partner_modifiable.as_deref().map(rules).transpose()?,
+            barred: AtomicBool::new(false),
             plmns: domains(&config.plmns)?,
             bucket: Mutex::new(Bucket {
                 tokens: config.max_requests_per_second.unwrap_or(0).into(),
@@ -141,6 +166,15 @@ impl PeerState {
 
     fn exchange(&self) -> MutexGuard<'_, Exchange> {
         self.exchange.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a connection of the client with this certificate brings its
+    /// messages of N32-f: its SEPP, or the intermediary before it.
+    fn is_reached_by(&self, client: &Identity, fqdns: &[String]) -> bool {
+        match &self.ri {
+            Some(ri) => client.dns_names.iter().any(|n| is_under(n, ri.domain())),
+            None => fqdns.iter().any(|f| client.has_dns_name(f)),
+        }
     }
 
     /// Whether the partner may send a request now (its rate limit).
@@ -224,7 +258,7 @@ async fn keep(sepp: Arc<Sepp>) {
         let mut tasks = tokio::task::JoinSet::new();
         for i in 0..sepp.peers.len() {
             let peer = &sepp.peers[i];
-            if !peer.config.initiate {
+            if !peer.config.initiate || peer.barred.load(Ordering::Acquire) {
                 continue;
             }
             let context = peer.context();
@@ -289,6 +323,18 @@ where
             corus_sbi::client::learn(&peer.fqdn, address);
         }
     }
+    for ri in &config.intermediaries {
+        if let Some(address) = ri.address {
+            corus_sbi::client::learn(&ri.fqdn, address);
+        }
+    }
+    let intermediaries: Vec<Arc<Ri>> = config
+        .intermediaries
+        .iter()
+        .cloned()
+        .map(Ri::new)
+        .map(Arc::new)
+        .collect();
 
     let local = sbi.local_addr()?;
     let n32_local = n32.local_addr()?;
@@ -330,7 +376,7 @@ where
             .peers
             .iter()
             .cloned()
-            .map(PeerState::new)
+            .map(|p| PeerState::new(p, &intermediaries))
             .collect::<anyhow::Result<_>>()?,
         nf_instance_id,
         tls: tls.clone(),
