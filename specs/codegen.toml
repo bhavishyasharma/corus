@@ -74,3 +74,22 @@ roots = [
     "TS29522_*",
     "TS29562_Nhss_ims*",
 ]
+
+# Where the services that partners may use carry what PRINS encrypts (TS
+# 33.501 §13.2.3.3; ADR 0026): those of `DEFAULT_SERVICES` in corus-sepp,
+# and others that an operator may open to partners.
+[placement]
+output = "nf/sepp/src/placement.json"
+roots = [
+    "TS29510_Nnrf_NFDiscovery",
+    "TS29510_Nnrf_NFManagement",
+    "TS29510_Nnrf_AccessToken",
+    "TS29509_Nausf_*",
+    "TS29503_Nudm_*",
+    "TS29502_Nsmf_PDUSession",
+    "TS29518_Namf_*",
+    "TS29531_Nnssf_*",
+    "TS29525_Npcf_UEPolicyControl",
+    "TS29540_Nsmsf_SMService",
+    "TS29526_Nnssaaf_NSSAA",
+]

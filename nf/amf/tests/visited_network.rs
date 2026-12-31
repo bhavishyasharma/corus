@@ -126,6 +126,8 @@ impl Network {
                 purposes: vec!["ROAMING".into()],
                 initiate: true,
                 prins: false,
+                encrypt_identities: true,
+                policy_mismatch: Default::default(),
                 max_requests_per_second: None,
             }],
             // Everything here works without either network knowing the

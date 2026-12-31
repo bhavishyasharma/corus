@@ -11,7 +11,7 @@ use corus_sbi::tls::Tls;
 use corus_sepp::config::Config;
 use corus_sepp::handshake::{EXCHANGE_CAPABILITY, EXCHANGE_PARAMS, N32F_ERROR, N32F_TERMINATE, context, renew};
 use corus_sepp::prins::{Kind, N32fContext, Suite};
-use http::{Method, StatusCode};
+use http::Method;
 use serde_json::{Value, json};
 
 fn config(of: &Network, partner: &Network) -> Config {
@@ -105,13 +105,6 @@ async fn keys_are_agreed_on_and_renewed() {
         exchange(&keys(&sepp_a).unwrap(), &keys(&sepp_b).unwrap());
     }
 
-    // Until messages can be protected, none is sent.
-    let client = SbiClient::with_tls(Duration::from_secs(5), None).unwrap();
-    let to = [(http::HeaderName::from_static("3gpp-sbi-target-apiroot"), b.nf.clone())];
-    let url = format!("{}/nausf-auth/v1/x", a.sbi_root);
-    let (status, _, _) = client.send_raw(Method::GET, &url, None, &to).await.unwrap();
-    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-
     // A SEPP that stops ends the context.
     sepp_b.stop().await;
     assert!(sepp_a.peer().context().is_none());
@@ -178,8 +171,12 @@ async fn what_the_responding_sepp_refuses() {
             "supportedSecCapabilityList": offered,
             "3GppSbiTargetApiRootSupported": true,
             "plmnIdList": [plmn("420")],
+            "supportedFeatures": "4",
         })
     };
+    let mut old = capability(&["PRINS"]);
+    old["supportedFeatures"] = json!("9");
+    assert_eq!(raw.refusal(EXCHANGE_CAPABILITY, &old).await, not_allowed);
     assert_eq!(
         raw.refusal(EXCHANGE_CAPABILITY, &capability(&["TLS"])).await,
         not_allowed
@@ -193,6 +190,7 @@ async fn what_the_responding_sepp_refuses() {
         json!({ "jweCipherSuiteList": ["A128CBC-HS256"] }),
         json!({ "jweCipherSuiteList": null }),
         json!({ "jwsCipherSuiteList": ["ES384"] }),
+        json!({ "protectionPolicyInfo": { "apiIeMappingList": [], "dataTypeEncPolicy": ["LOCATION"] } }),
     ] {
         assert_eq!(raw.refusal(EXCHANGE_PARAMS, &changed(change)).await, mismatch);
     }
@@ -208,6 +206,16 @@ async fn what_the_responding_sepp_refuses() {
     let first = keys(&sepp).unwrap();
     assert_eq!(answer["n32fContextId"], first.our_id);
     assert_eq!(first.their_id, "0600AD1855BD6007");
+    // The policies may be exchanged by themselves.
+    let mut policies = json!({ "protectionPolicyInfo": { "apiIeMappingList": [] } });
+    policies["n32fContextId"] = params["n32fContextId"].clone();
+    let (status, answer) = raw.post(EXCHANGE_PARAMS, &policies).await;
+    assert_eq!((status, &answer["n32fContextId"]), (200, &json!(first.our_id)));
+    let policy = &answer["selProtectionPolicyInfo"];
+    assert_eq!(policy["dataTypeEncPolicy"].as_array().unwrap().len(), 6);
+    assert!(!policy["apiIeMappingList"].as_array().unwrap().is_empty());
+    policies["n32fContextId"] = json!("0000000000000000");
+    assert_eq!(raw.refusal(EXCHANGE_PARAMS, &policies).await, not_allowed);
 
     // N32-f over TLS is not what was agreed on.
     assert_eq!(
@@ -250,6 +258,7 @@ async fn requests_that_cross_leave_one_context() {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let capability = json!({
         "sender": b.fqdn(), "selectedSecCapability": "PRINS", "plmnIdList": [plmn("510")],
+        "supportedFeatures": "4",
     });
     let params = {
         let asked = asked.clone();

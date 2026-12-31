@@ -130,6 +130,8 @@ impl Network {
                 purposes: ROAMING.map(str::to_string).to_vec(),
                 initiate: true,
                 prins: false,
+                encrypt_identities: true,
+                policy_mismatch: Default::default(),
                 max_requests_per_second: None,
             }],
             nrf: None,

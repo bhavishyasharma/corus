@@ -105,7 +105,7 @@ pub(super) fn expand_roots(spec_dir: &Path, patterns: &[String]) -> anyhow::Resu
 }
 
 /// Load the root files and every file they reference, transitively.
-fn load_closure(spec_dir: &Path, roots: &[String]) -> anyhow::Result<BTreeMap<String, Value>> {
+pub(super) fn load_closure(spec_dir: &Path, roots: &[String]) -> anyhow::Result<BTreeMap<String, Value>> {
     let mut files = BTreeMap::new();
     let mut queue: VecDeque<String> = roots.iter().cloned().collect();
     while let Some(stem) = queue.pop_front() {

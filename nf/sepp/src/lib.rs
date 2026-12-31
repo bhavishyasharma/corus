@@ -17,28 +17,34 @@
 //!
 //! Partners may see this PLMN's NFs by hidden names only ([`hiding`]).
 //!
-//! N32-f is protected with TLS. With PRINS, for partners reached through
-//! roaming intermediaries (ADR 0026), so far only the keys are agreed on
-//! ([`prins`]): no messages are sent. The contexts the handshakes agree on
-//! are kept in memory; lost ones are negotiated again.
+//! N32-f is protected with TLS, or, for partners reached through roaming
+//! intermediaries, with PRINS (ADR 0026): the SEPPs agree on keys
+//! ([`prins`]) and exchange each message as an encrypted object ([`n32f`]).
+//! So far no intermediary may be between. The contexts the handshakes agree
+//! on are kept in memory; lost ones are negotiated again.
 
 pub mod config;
 pub mod forward;
 pub mod handshake;
 pub mod hiding;
+pub mod jwe;
 pub mod managed;
 mod n32c;
+pub mod n32f;
+pub mod placement;
 pub mod prins;
+pub mod reformat;
 pub mod rename;
 pub mod telescopic;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use corus_sbi::client::SbiClient;
 use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain};
@@ -71,6 +77,10 @@ pub struct PeerState {
     exchange: Mutex<Exchange>,
     /// Notified of a new context.
     arrived: Notify,
+    /// Whether it is being told of a message that was not processed.
+    telling: AtomicBool,
+    /// What it is told PRINS encrypts, made when it is first needed.
+    protection_policy: OnceLock<serde_json::Value>,
     bucket: Mutex<Bucket>,
 }
 
@@ -95,6 +105,8 @@ impl PeerState {
             awaiting: AtomicBool::new(false),
             exchange: Mutex::default(),
             arrived: Notify::new(),
+            telling: AtomicBool::new(false),
+            protection_policy: OnceLock::new(),
         })
     }
 
@@ -147,6 +159,11 @@ impl PeerState {
         true
     }
 
+    /// Whether it is being told of a message that was not processed.
+    pub fn is_being_told(&self) -> bool {
+        self.telling.load(Ordering::Acquire)
+    }
+
     fn awaiting(&self) -> bool {
         self.awaiting.load(Ordering::Acquire)
     }
@@ -188,6 +205,12 @@ fn n32_router(sepp: Arc<Sepp>) -> Router {
         .route(handshake::EXCHANGE_PARAMS, post(handshake::exchange_params))
         .route(handshake::N32F_TERMINATE, post(handshake::n32f_terminate))
         .route(handshake::N32F_ERROR, post(handshake::n32f_error))
+        .route(
+            n32f::PROCESS,
+            post(n32f::process)
+                .options(n32f::options)
+                .layer(DefaultBodyLimit::max(n32f::LARGEST)),
+        )
         .fallback(forward::inbound)
         .with_state(sepp)
 }

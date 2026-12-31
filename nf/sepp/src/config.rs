@@ -11,6 +11,7 @@ use corus_sbi::tls::TlsConfig;
 use serde::Deserialize;
 
 use crate::hiding::Hiding;
+use crate::placement::Policy;
 
 /// The purposes assumed when none are given (TS 29.573 §5.2.2, TS 29.500
 /// §6.14.3).
@@ -167,13 +168,41 @@ pub struct Peer {
     #[serde(default = "yes")]
     pub initiate: bool,
     /// Whether there are roaming intermediaries between, so that N32-f is
-    /// protected with PRINS, not TLS (ADR 0026). Not complete: no messages
-    /// are sent yet.
+    /// protected with PRINS, not TLS (ADR 0026). Not complete: messages go
+    /// to the partner's SEPP itself, and none may change them.
     #[serde(default)]
     pub prins: bool,
+    /// Whether PRINS encrypts SUPIs, GPSIs and the like, besides what it
+    /// always does (TS 33.501 §5.9.3.3).
+    #[serde(default = "yes")]
+    pub encrypt_identities: bool,
+    /// What to do if its encryption policy is not this one, or its messages
+    /// are not encrypted as this one says.
+    #[serde(default)]
+    pub policy_mismatch: Mismatch,
     /// How many requests a second it may send; no limit without.
     #[serde(default)]
     pub max_requests_per_second: Option<u32>,
+}
+
+/// What a SEPP does about policies that differ, "according to operator
+/// policy" (TS 33.501 §13.2.3.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mismatch {
+    #[default]
+    Refuse,
+    /// Log a warning.
+    Warn,
+}
+
+impl Peer {
+    /// What PRINS encrypts for it.
+    pub fn policy(&self) -> Policy {
+        Policy {
+            identities: self.encrypt_identities,
+        }
+    }
 }
 
 fn https() -> u16 {

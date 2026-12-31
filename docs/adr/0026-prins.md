@@ -79,9 +79,28 @@ and the operators must agree.
   partners may use has a mapping.
 - A message that the mapping does not cover is not sent: to send it in the
   clear could break the first rule.
+- Besides, whatever the mapping says: headers with tokens; anything that
+  looks like a subscriber's or device's identity (`imsi-…`, such as in a
+  resource's ID or a callback's path); values of any type, such as a
+  patch's; and a value that is encrypted elsewhere in the message.
+- The receiving SEPP checks a message against its own mapping. What should
+  be encrypted and is not is a `POLICY_MISMATCH`; more encryption than
+  needed is taken.
+- A callback is known by `3gpp-Sbi-Callback` only (TS 29.500 has the NF send
+  it), so one without it is not sent.
 - The two SEPPs' encryption policies "shall be equal". Each compares the
   partner's with its own; a difference is refused, or only logged, as
   configured (TS 33.501 §13.2.3.6).
+
+Open in the specification, so to be checked with the first other vendor's
+SEPP (all in `reformat.rs` and `placement.rs`):
+
+- `encBlockIndex` is from 0; Annex B's examples are from 1.
+- An empty object or array is a leaf. Members named `0`, `1`, … are an
+  array's items, unless an empty object comes at their pointer first.
+- The access token request is a form, for which there is no rule: its fields
+  are as JSON's.
+- In the exchanged policy an array's items are `*` in a pointer.
 
 ### What RIs may change
 
@@ -134,7 +153,10 @@ partner its RI, the encryption policy and the RI's modification policy.
    in the SEPP's own configuration turns it on, and no messages are sent to
    that peer yet.
 2. **Messages.** The placement mapping from the OpenAPI files, reformatting
-   both ways, JWE, the policies' exchange; two SEPPs without an RI.
+   both ways, JWE, the policies' exchange; two SEPPs without an RI. **Done**
+   (`nf/sepp/src/{placement,reformat,jwe,n32f}.rs`,
+   `xtask/src/codegen/placement.rs`). A partner's SEPP has
+   `encrypt-identities` (true) and `policy-mismatch` (`refuse` or `warn`).
 3. **Intermediaries.** TLS to the RI, `CONNECT`, signed modifications and
    their policy, RIs' errors; tests with one RI and with two.
 4. **The roaming test** (AMF, two networks) over PRINS through an RI, as

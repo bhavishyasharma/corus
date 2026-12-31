@@ -128,6 +128,8 @@ impl Function for Sepp {
                 purposes: more.purposes.unwrap_or_else(default_purposes),
                 initiate: more.initiate.unwrap_or(true),
                 prins: false,
+                encrypt_identities: true,
+                policy_mismatch: Default::default(),
                 max_requests_per_second: more.max_requests_per_second,
             });
         }

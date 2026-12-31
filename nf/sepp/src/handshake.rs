@@ -23,14 +23,15 @@ use corus_sbi::server::{ClientIdentity, ConnectionKey, Exported};
 use corus_sbi::tls::Identity;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
-    IntendedN32Purpose, N32fContextInfo, N32fErrorInfo, SecNegotiateReqData, SecNegotiateRspData, SecParamExchReqData,
-    SecParamExchRspData,
+    IntendedN32Purpose, N32fContextInfo, N32fErrorInfo, ProtectionPolicy, SecNegotiateReqData, SecNegotiateRspData,
+    SecParamExchReqData, SecParamExchRspData,
 };
 use http::StatusCode;
 use serde_json::{Value, json};
 
-use crate::config::{DEFAULT_PURPOSES, Plmn, domains};
+use crate::config::{DEFAULT_PURPOSES, Mismatch, Plmn, domains};
 use crate::n32c::{Connection, Failure};
+use crate::placement;
 use crate::prins::{self, N32fContext, Role, Suite};
 use crate::{PeerState, Sepp};
 
@@ -44,10 +45,12 @@ const ONGOING: &str = "N32C_EXCHANGE_CAPABILITY_ONGOING";
 const COLLISION: &str = "SECURITY_PARAM_EXCHANGE_COLLISION";
 
 /// The features this SEPP supports (TS 29.573 §6.1.7): tearing down N32-f
-/// (NFTLST) and the peer's N32-f FQDN and port (SNDN32F).
+/// (NFTLST), encrypted parts of URIs (PSIU), and the peer's N32-f FQDN and
+/// port (SNDN32F).
 const NFTLST: u32 = 1;
+const PSIU: u32 = 3;
 const SNDN32F: u32 = 4;
-const FEATURES: Features = Features::of(&[NFTLST, SNDN32F]);
+const FEATURES: Features = Features::of(&[NFTLST, PSIU, SNDN32F]);
 
 /// How long a stopping SEPP waits to tell its peers.
 const FAREWELL: Duration = Duration::from_secs(2);
@@ -89,7 +92,7 @@ fn protection(peer: &PeerState) -> &'static str {
     if peer.config.prins { "PRINS" } else { "TLS" }
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     let mut id = [0u8; 8];
     getrandom::fill(&mut id).expect("randomness");
     id.iter().map(|b| format!("{b:02X}")).collect()
@@ -146,6 +149,12 @@ impl Sepp {
         // SEPP is authorized to use the PLMN ID" (TS 33.501 §5.9.3.2).
         if let Some(other) = plmns.iter().find(|p| !peer.plmns.contains(p)) {
             return Err(not_allowed(format!("{} does not stand for {other}", peer.config.fqdn)));
+        }
+        if peer.config.prins && !said.features.has(PSIU) {
+            return Err(not_allowed(format!(
+                "{} does not support encrypted parts of URIs, which PRINS needs",
+                peer.config.fqdn
+            )));
         }
         let mut fqdns = vec![peer.config.fqdn.clone()];
         let (mut host, mut port) = (peer.config.fqdn.clone(), u64::from(peer.config.port));
@@ -351,7 +360,35 @@ async fn negotiate(sepp: &Sepp, peer: &PeerState) -> Result<Arc<N32Context>, Fai
         }
         sepp.established(peer, context)
     };
-    agree_on_keys(sepp, peer, &mut link, install).await
+    let policy = protection_policy(sepp, peer);
+    agree_on_keys(sepp, peer, &mut link, Some(policy), install).await
+}
+
+/// `protectionPolicyInfo` for `peer`.
+fn protection_policy<'a>(sepp: &Sepp, peer: &'a PeerState) -> &'a Value {
+    let new = || placement::protection_policy(peer.config.policy(), |s| sepp.config.allows(s));
+    peer.protection_policy.get_or_init(new)
+}
+
+/// Whether the peer encrypts what this SEPP does, if it says so; and else
+/// whether this SEPP does without (TS 33.501 §13.2.3.6).
+fn check_policy(peer: &PeerState, theirs: Option<&ProtectionPolicy>) -> Result<(), String> {
+    let theirs: Vec<String> = theirs
+        .iter()
+        .flat_map(|p| p.data_type_enc_policy.iter().map(|t| t.to_string()))
+        .collect();
+    let ours = peer.config.policy();
+    if theirs.is_empty() || ours.is(&theirs) {
+        return Ok(());
+    }
+    let why = format!("one SEPP encrypts {theirs:?}, the other {:?}", ours.types());
+    match peer.config.policy_mismatch {
+        Mismatch::Refuse => Err(why),
+        Mismatch::Warn => {
+            tracing::warn!(peer = %peer.config.fqdn, "the encryption policies differ: {why}");
+            Ok(())
+        }
+    }
 }
 
 /// The state of the parameter exchange with a peer, under one lock: both
@@ -394,17 +431,21 @@ async fn agree_on_keys<T>(
     sepp: &Sepp,
     peer: &PeerState,
     link: &mut Connection,
+    policy: Option<&Value>,
     install: impl FnOnce(N32fContext) -> T,
 ) -> Result<T, Failure> {
     let master = link.key.clone().ok_or("PRINS needs TLS 1.3 on N32-c")?;
     for _ in 0..ATTEMPTS {
         let our_id = new_id();
-        let request = json!({
+        let mut request = json!({
             "n32fContextId": our_id,
             "jweCipherSuiteList": Suite::ALL.map(Suite::name),
             "jwsCipherSuiteList": [prins::SIGNATURE],
             "sender": sepp.config.fqdn,
         });
+        if let Some(policy) = policy {
+            request["protectionPolicyInfo"] = policy.clone();
+        }
         let _exchanging = Exchanging::new(peer);
         let answer: SecParamExchRspData = parse(&link.post(EXCHANGE_PARAMS, &request).await?)?;
         if let Some(sender) = &answer.sender
@@ -417,6 +458,7 @@ async fn agree_on_keys<T>(
         if answer.selected_jws_cipher_suite.as_deref() != Some(prins::SIGNATURE) {
             return Err(format!("it did not select {}", prins::SIGNATURE).into());
         }
+        check_policy(peer, answer.sel_protection_policy_info.as_ref())?;
         let their_id = answer.n32f_context_id.to_string();
         let new = N32fContext::new(Role::Initiator, suite, &master, our_id, their_id);
         // Installed before the peer's next request is looked at.
@@ -442,7 +484,8 @@ pub async fn renew(sepp: &Sepp, peer: &PeerState) {
     let Some(keys) = &context.prins else { return };
     let renewed = async {
         let mut link = Connection::open(sepp, peer).await?;
-        agree_on_keys(sepp, peer, &mut link, |new| keys.renew(new)).await
+        // The policy is as it was.
+        agree_on_keys(sepp, peer, &mut link, None, |new| keys.renew(new)).await
     };
     match renewed.await {
         Ok(()) => tracing::info!(peer = %peer.config.fqdn, "N32-f context renewed"),
@@ -514,6 +557,14 @@ fn respond_params(
     let conflict = |cause: &str, why: &str| SbiError::new(Cause::Other(StatusCode::CONFLICT, cause.into()), why);
     let mismatch = |why: &str| conflict("REQUESTED_PARAM_MISMATCH", why);
     let (peer, identity) = sender_of(sepp, client, request.sender.as_ref().map(|s| s.as_str()))?;
+    check_policy(peer, request.protection_policy_info.as_ref()).map_err(|why| mismatch(&why))?;
+    let policy = request
+        .protection_policy_info
+        .is_some()
+        .then(|| protection_policy(sepp, peer).clone());
+    if request.jwe_cipher_suite_list.is_empty() && request.jws_cipher_suite_list.is_empty() && policy.is_some() {
+        return policy_only(peer, request, policy);
+    }
     // Both started: the one whose FQDN comes first goes on.
     let mut exchange = peer.exchange();
     if exchange.awaiting && precedes(&sepp.config.fqdn, &peer.config.fqdn) {
@@ -545,12 +596,27 @@ fn respond_params(
         Some(context) => drop(sepp.established(peer, context)),
         None => tracing::info!(peer = %peer.config.fqdn, "N32-f context renewed by the peer"),
     }
-    Ok(json!({
+    let mut answer = json!({
         "n32fContextId": our_id,
         "selectedJweCipherSuite": suite.name(),
         "selectedJwsCipherSuite": prins::SIGNATURE,
         "sender": sepp.config.fqdn,
-    }))
+    });
+    if let Some(policy) = policy {
+        answer["selProtectionPolicyInfo"] = policy;
+    }
+    Ok(answer)
+}
+
+/// The exchange of the policies apart from that of the keys (TS 29.573
+/// §5.2.3.3), which came before.
+fn policy_only(peer: &PeerState, request: &SecParamExchReqData, policy: Option<Value>) -> Result<Value, SbiError> {
+    let context = peer.context();
+    let keys = context.as_ref().and_then(|c| c.prins.as_ref()?.current());
+    let keys = keys
+        .filter(|k| k.their_id.eq_ignore_ascii_case(&request.n32f_context_id))
+        .ok_or_else(|| not_allowed("no cipher suite has been agreed on for this context"))?;
+    Ok(json!({ "n32fContextId": keys.our_id, "selProtectionPolicyInfo": policy }))
 }
 
 /// `POST /n32f-terminate`: the peer ends a context (TS 29.573 §5.2.4).

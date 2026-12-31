@@ -1,7 +1,7 @@
-//! N32-f over TLS (TS 29.573 §5.3.3; TS 29.500 §6.1.4.3.3, §6.1.4.3.4):
-//! the NFs' requests as they are, each with its target in
-//! `3gpp-Sbi-Target-apiRoot`, after the checks TS 33.501 §5.9.3.2 has a
-//! SEPP make (ADR 0025 lists them).
+//! The NFs' requests over N32-f, after the checks TS 33.501 §5.9.3.2 has a
+//! SEPP make (ADR 0025 lists them): with TLS as they are, each with its
+//! target in `3gpp-Sbi-Target-apiRoot` (TS 29.573 §5.3.3; TS 29.500
+//! §6.1.4.3.3, §6.1.4.3.4), or protected with PRINS ([`crate::n32f`]).
 
 use std::sync::Arc;
 
@@ -22,6 +22,8 @@ use serde_json::Value;
 use crate::config::{DEFAULT_PURPOSES, Plmn};
 use crate::handshake::{self, N32Context, unreachable};
 use crate::hiding::{self, Hiding};
+use crate::n32f;
+use crate::reformat::{Line, Message};
 use crate::rename::{self, Names, Root};
 use crate::telescopic::Telescope;
 use crate::{PeerState, Sepp};
@@ -33,7 +35,7 @@ pub const INTERPLMN_PURPOSE: &str = "3gpp-sbi-interplmn-purpose";
 
 /// Headers of one hop, not passed on (RFC 9110 §7.6.1), with those set
 /// again for the next.
-const HOP_BY_HOP: &[&str] = &[
+pub(crate) const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -305,7 +307,7 @@ fn check_token(headers: &HeaderMap, plmns: &[PlmnDomain]) -> Result<(), SbiError
 }
 
 /// The body, or why it was not read.
-fn read(body: Result<Bytes, BytesRejection>) -> Result<Bytes, SbiError> {
+pub(crate) fn read(body: Result<Bytes, BytesRejection>) -> Result<Bytes, SbiError> {
     body.map_err(|e| SbiError::without_cause(e.status(), e.body_text()))
 }
 
@@ -319,7 +321,7 @@ struct Relayed {
 }
 
 /// A response: its status, headers and body.
-type Answer = (StatusCode, HeaderMap, Vec<u8>);
+pub(crate) type Answer = (StatusCode, HeaderMap, Vec<u8>);
 
 /// `answer` with NFs renamed.
 fn rename_answer(answer: &mut Answer, names: &dyn Names) {
@@ -379,6 +381,26 @@ impl Relayed {
         let content_type = self.content_type.as_deref().unwrap_or_default();
         if let Some((content_type, body)) = rename::body(content_type, &self.body, names) {
             (self.content_type, self.body) = (Some(content_type), body.into());
+        }
+    }
+
+    /// As one for `api_root`'s NF, to be protected.
+    fn message(&self, api_root: &str) -> Message {
+        let mut headers = HeaderMap::new();
+        let content_type = self.content_type.iter().map(|t| (header::CONTENT_TYPE, t));
+        for (name, value) in self.headers.iter().map(|(n, v)| (n.clone(), v)).chain(content_type) {
+            if let Ok(value) = value.parse() {
+                headers.append(name, value);
+            }
+        }
+        Message {
+            line: Line::Request {
+                method: self.method.clone(),
+                api_root: api_root.into(),
+                path: self.path.clone(),
+            },
+            headers,
+            body: self.body.clone(),
         }
     }
 
@@ -459,19 +481,22 @@ impl Sepp {
         })
     }
 
-    /// The answer as it came, with this SEPP in `Via` (TS 29.500
-    /// §6.10.8.3).
-    fn answer(&self, (status, headers, body): Answer) -> Response {
-        let mut response = (status, body).into_response();
-        response.headers_mut().remove(header::CONTENT_TYPE);
-        for (name, value) in &headers {
-            if !HOP_BY_HOP.contains(&name.as_str()) {
-                response.headers_mut().append(name.clone(), value.clone());
-            }
+    /// The answer as it came but for its hop's headers, with this SEPP in
+    /// `Via` (TS 29.500 §6.10.8.3).
+    pub(crate) fn passed(&self, (status, mut headers, body): Answer) -> Answer {
+        for name in HOP_BY_HOP {
+            headers.remove(*name);
         }
         if let Ok(via) = HeaderValue::from_str(&format!("2.0 {}", self.name())) {
-            response.headers_mut().append(header::VIA, via);
+            headers.append(header::VIA, via);
         }
+        (status, headers, body)
+    }
+
+    fn answer(&self, answer: Answer) -> Response {
+        let (status, headers, body) = self.passed(answer);
+        let mut response = (status, body).into_response();
+        *response.headers_mut() = headers;
         response
     }
 }
@@ -495,7 +520,7 @@ pub(crate) async fn outbound(
 }
 
 async fn send_out(
-    sepp: &Sepp,
+    sepp: &Arc<Sepp>,
     client: &ClientIdentity,
     method: Method,
     uri: &Uri,
@@ -548,7 +573,7 @@ async fn send_out(
 /// Send to one of the target PLMN's SEPPs. The inner error: this SEPP did
 /// not take the request, and another may.
 async fn to_peer(
-    sepp: &Sepp,
+    sepp: &Arc<Sepp>,
     peer: &PeerState,
     target: &Target,
     headers: &HeaderMap,
@@ -560,12 +585,6 @@ async fn to_peer(
             Ok(context) => context,
             Err(e) => return Ok(Err(e)),
         };
-        if context.prins.is_some() {
-            return Ok(Err(unreachable(format!(
-                "messages to {} need PRINS, which this SEPP does not yet have",
-                peer.config.fqdn
-            ))));
-        }
         if !context.plmns.contains(&target.plmn) {
             return Ok(Err(unreachable(format!(
                 "{} does not stand for {}",
@@ -573,11 +592,21 @@ async fn to_peer(
             ))));
         }
         check_purpose(headers, &context.purposes)?;
-        let mut more = vec![(TARGET_API_ROOT, target.api_root.as_str())];
-        if let Some(id) = &context.their_id {
-            more.push((HANDSHAKE_ID, id));
-        }
-        match request.send(&context.client, &context.api_root, &more).await {
+        let sent = if context.prins.is_some() {
+            let message = request.message(&target.api_root);
+            match n32f::send(sepp, peer, &context, &message).await {
+                Err(n32f::Failed::Refused(e)) => return Err(e),
+                Err(n32f::Failed::Transport(e)) => Err(e),
+                Ok(answer) => Ok(answer),
+            }
+        } else {
+            let mut more = vec![(TARGET_API_ROOT, target.api_root.as_str())];
+            if let Some(id) = &context.their_id {
+                more.push((HANDSHAKE_ID, id));
+            }
+            request.send(&context.client, &context.api_root, &more).await
+        };
+        match sent {
             Ok(answer) => {
                 if again && lost_context(&answer, peer) {
                     tracing::info!(peer = %peer.config.fqdn, "the peer has no N32 context: negotiating again");
@@ -630,37 +659,48 @@ pub(crate) async fn inbound(
 }
 
 /// The peer and context of an N32-f connection (TS 29.573 §5.3.3.2; TS
-/// 33.501 §13.1.2): by its certificate, and the handshake ID if given.
-async fn correlate<'a>(
+/// 33.501 §13.1.2): by its certificate, and the context's ID in the message.
+pub(crate) async fn correlate<'a>(
     sepp: &'a Sepp,
     client: &ClientIdentity,
-    headers: &HeaderMap,
+    is_its: impl Fn(&N32Context) -> bool,
 ) -> Result<(&'a PeerState, Arc<N32Context>), SbiError> {
     let none = |why: &str| forbidden("CONTEXT_NOT_FOUND", why);
     let identity = client.certificate().ok_or_else(|| none("N32-f needs a certificate"))?;
+    let find = || {
+        sepp.peers
+            .iter()
+            .filter_map(|p| Some((p, p.context()?)))
+            .find(|(_, c)| c.fqdns.iter().any(|f| identity.has_dns_name(f)) && is_its(c))
+    };
+    let mut found = find();
     // The answer to this SEPP's own handshake may be on its way.
-    for peer in &sepp.peers {
-        let negotiating = || peer.negotiating.try_lock().is_err();
-        if peer.context().is_none() && identity.has_dns_name(&peer.config.fqdn) && negotiating() {
+    for peer in sepp.peers.iter().filter(|p| identity.has_dns_name(&p.config.fqdn)) {
+        if found.is_none() && peer.negotiating.try_lock().is_err() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), peer.negotiating.lock()).await;
+            found = find();
         }
     }
-    let id = headers.get(HANDSHAKE_ID).map(|v| v.to_str().unwrap_or_default().trim());
-    let (peer, context) = sepp
-        .peers
-        .iter()
-        .filter_map(|p| Some((p, p.context()?)))
-        .find(|(_, c)| {
-            c.fqdns.iter().any(|f| identity.has_dns_name(f)) && id.is_none_or(|id| id.eq_ignore_ascii_case(&c.our_id))
-        })
-        .ok_or_else(|| none("no N32-c context for this connection"))?;
-    if context.prins.is_some() {
-        return Err(none("PRINS, not TLS, is agreed on with this partner"));
-    }
+    let (peer, context) = found.ok_or_else(no_context)?;
     if let Some(other) = identity.plmns().iter().find(|p| !context.certificate_plmns.contains(p)) {
         return Err(none(&format!("the certificate on N32-c did not name {other}")));
     }
     Ok((peer, context))
+}
+
+pub(crate) fn no_context() -> SbiError {
+    forbidden("CONTEXT_NOT_FOUND", "no N32-c context for this connection")
+}
+
+/// Refuse a request beyond the partner's rate.
+pub(crate) fn admit(peer: &PeerState) -> Result<(), SbiError> {
+    if peer.admit() {
+        return Ok(());
+    }
+    Err(SbiError::new(
+        Cause::Other(StatusCode::TOO_MANY_REQUESTS, "NF_CONGESTION_RISK".into()),
+        "more requests than agreed",
+    ))
 }
 
 /// A service in `path` that is not among those `allowed`, if there is one.
@@ -703,13 +743,30 @@ async fn take_in(
     headers: &HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, SbiError> {
-    let (peer, context) = correlate(sepp, client, headers).await?;
-    if !peer.admit() {
-        return Err(SbiError::new(
-            Cause::Other(StatusCode::TOO_MANY_REQUESTS, "NF_CONGESTION_RISK".into()),
-            "more requests than agreed",
+    let id = headers.get(HANDSHAKE_ID).map(|v| v.to_str().unwrap_or_default().trim());
+    let is_named = |c: &N32Context| id.is_none_or(|id| id.eq_ignore_ascii_case(&c.our_id));
+    let (peer, context) = correlate(sepp, client, is_named).await?;
+    if context.prins.is_some() {
+        return Err(forbidden(
+            "CONTEXT_NOT_FOUND",
+            "PRINS, not TLS, is agreed on with this partner",
         ));
     }
+    admit(peer)?;
+    let answer = pass_in(sepp, &context, method, uri, headers, read(body)?).await?;
+    Ok(sepp.answer(answer))
+}
+
+/// A partner's request that came by either way, to the NF it is for if it
+/// may be sent: the NF's answer as the partner may see it.
+pub(crate) async fn pass_in(
+    sepp: &Sepp,
+    context: &N32Context,
+    method: Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Answer, SbiError> {
     let target = text(headers, TARGET_API_ROOT)
         .ok_or_else(|| SbiError::new(Cause::MandatoryIeMissing, "3gpp-Sbi-Target-apiRoot is missing"))?;
     let target = Target::parse(target)?;
@@ -730,7 +787,6 @@ async fn take_in(
     let named = check_origin(headers, &context.plmns)?;
     check_purpose(headers, &context.purposes)?;
     check_token(headers, &context.plmns)?;
-    let body = read(body)?;
     check_body(text(headers, "content-type"), &body)?;
     let mut request = sepp.relay(method, uri, headers, body)?;
     if let (false, Some(origin)) = (named, origin(&context.plmn_ids, &sepp.config.fqdn)) {
@@ -753,7 +809,7 @@ async fn take_in(
             if let Some(hiding) = &sepp.hiding {
                 hide_answer(&mut answer, hiding);
             }
-            Ok(sepp.answer(answer))
+            Ok(answer)
         }
         Err(e) => {
             tracing::warn!(target = %target.api_root, error = %handshake::describe(&e), "producer not reachable");

@@ -326,8 +326,8 @@ When an NF lands, move it to "Done" with the commit, and update
   (`nsepp-telescopic`).
 - **Done (step 6, topology hiding):** partners see the PLMN's NFs by
   hidden names only, and none of its addresses and proxies.
-- **Not yet:** PRINS (ADR 0026: keys and contexts are done, messages are
-  next), SNPNs.
+- **Not yet:** PRINS through roaming intermediaries (ADR 0026: keys
+  and messages between two SEPPs are done), SNPNs.
 
 ## Analytics
 
