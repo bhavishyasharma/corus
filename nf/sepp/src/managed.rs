@@ -4,11 +4,13 @@
 //! - `plmnId`, `fqdn`: the SEPP's PLMN, and its name on N32 and the SBI.
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - The partners' SEPPs: an `EP_N32` each, with `remotePlmnId` and
-//!   `remoteSeppAddress`, an FQDN.
+//!   `remoteSeppAddress`, an FQDN. `withIPX`: roaming intermediaries are
+//!   between, so N32-f is protected with PRINS (ADR 0026).
 //! - Vendor data `corus-sepp`: where N32 listens (`n32`), the partners'
 //!   trust anchors by PLMN (`trust-anchors`), the services they may use
-//!   (`services`), whether NFs may use telescopic FQDNs (`telescopic`), and more of each partner's SEPP by its `EP_N32`'s id
-//!   (`peers`).
+//!   (`services`), whether NFs may use telescopic FQDNs (`telescopic`), the
+//!   PLMN's roaming intermediaries (`intermediaries`), and more of each
+//!   partner's SEPP by its `EP_N32`'s id (`peers`).
 //! - Topology hiding is on with vendor data `topology-hiding`, which has
 //!   the names that are not hidden; its key is a secret, so not managed
 //!   data but the bootstrap's `[deployment.topology-hiding]`.
@@ -23,8 +25,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{
-    Config, N32Config, Peer, Plmn, SbiConfig, Telescopic, TopologyHiding, TrustAnchor, default_purposes,
+    Config, Intermediary, Mismatch, N32Config, Peer, Plmn, SbiConfig, Telescopic, TopologyHiding, TrustAnchor,
+    default_purposes,
 };
+use crate::modify::Modifiable;
 
 /// `vsData` of the `corus-sepp` container.
 #[derive(Debug, Default, Deserialize)]
@@ -34,6 +38,7 @@ pub struct VsData {
     /// More PLMN IDs of the SEPP's PLMN than its `plmnId`.
     pub plmns: Vec<Plmn>,
     pub trust_anchors: Vec<TrustAnchor>,
+    pub intermediaries: Vec<Intermediary>,
     pub services: Option<Vec<String>>,
     pub telescopic: Option<Telescopic>,
     pub topology_hiding: Option<VsHiding>,
@@ -59,6 +64,13 @@ pub struct VsPeer {
     pub plmns: Vec<Plmn>,
     pub purposes: Option<Vec<String>>,
     pub initiate: Option<bool>,
+    /// With `withIPX`, the one of `intermediaries` on this SEPP's side, by
+    /// its FQDN; without, there are the partner's only.
+    pub intermediary: Option<String>,
+    pub modifiable: Vec<Modifiable>,
+    pub partner_modifiable: Option<Vec<Modifiable>>,
+    pub encrypt_identities: Option<bool>,
+    pub policy_mismatch: Mismatch,
     pub max_requests_per_second: Option<u32>,
 }
 
@@ -108,11 +120,6 @@ impl Function for Sepp {
         for ep in corus_mns::children(ctx.function, "EP_N32") {
             let id = ep.get("id").and_then(Value::as_str).unwrap_or_default();
             let attrs = corus_mns::attributes(ep);
-            if attrs.get("withIPX").and_then(Value::as_bool) == Some(true) {
-                return Err(MnsError::limitation(format!(
-                    "EP_N32 {id}: withIPX needs PRINS, which this SEPP does not support"
-                )));
-            }
             let more = vs.peers.remove(id).unwrap_or_default();
             let mut plmns = vec![plmn(attrs.get("remotePlmnId"), &format!("EP_N32 {id}: remotePlmnId"))?];
             plmns.extend(more.plmns);
@@ -127,12 +134,12 @@ impl Function for Sepp {
                 plmns,
                 purposes: more.purposes.unwrap_or_else(default_purposes),
                 initiate: more.initiate.unwrap_or(true),
-                prins: false,
-                intermediary: None,
-                modifiable: Vec::new(),
-                partner_modifiable: None,
-                encrypt_identities: true,
-                policy_mismatch: Default::default(),
+                prins: attrs.get("withIPX").and_then(Value::as_bool) == Some(true),
+                intermediary: more.intermediary,
+                modifiable: more.modifiable,
+                partner_modifiable: more.partner_modifiable,
+                encrypt_identities: more.encrypt_identities.unwrap_or(true),
+                policy_mismatch: more.policy_mismatch,
                 max_requests_per_second: more.max_requests_per_second,
             });
         }
@@ -185,7 +192,7 @@ impl Function for Sepp {
             },
             trust_anchors: vs.trust_anchors,
             peers,
-            intermediaries: Vec::new(),
+            intermediaries: vs.intermediaries,
             services: vs.services,
             telescopic: vs.telescopic,
             topology_hiding,
@@ -268,7 +275,32 @@ mod tests {
         let config = telescopic("5gc.mnc001.mcc001.3gppnetwork.org").unwrap();
         assert_eq!(config.telescopic.unwrap().nfs.len(), 1);
         assert!(telescopic("smf.5gc.mnc070.mcc999.3gppnetwork.org").is_err());
-        assert!(changed(&|f| f["EP_N32"][0]["attributes"]["withIPX"] = json!(true)).is_err());
+
+        // Through a roaming intermediary, or with the partner's only.
+        assert!(!config.peers[0].prins);
+        let with = |ipx: bool, peer: Value| {
+            changed(&|f| {
+                f["EP_N32"][0]["attributes"]["withIPX"] = json!(ipx);
+                let vs = &mut f["VsDataContainer"][0]["attributes"]["vsData"];
+                let ca = corus_sbi::tls::test_pki::TestCa::new("ri").certificate();
+                vs["intermediaries"] = json!([{
+                    "fqdn": "ri1.ipx.example", "trust-anchors": ca,
+                    "nodes": [{ "fqdn": "ri1.ipx.example", "certificates": [ca] }],
+                }]);
+                vs["peers"]["999-70"] = peer.clone();
+            })
+        };
+        let through = json!({
+            "intermediary": "ri1.ipx.example", "policy-mismatch": "warn",
+            "modifiable": [{ "operation": "GET /nudm-sdm/v2/{supi}/am-data", "request": { "headers": ["X-Ri"] } }],
+        });
+        let config = with(true, through.clone()).unwrap();
+        let peer = &config.peers[0];
+        assert!(peer.prins && peer.encrypt_identities && peer.policy_mismatch == Mismatch::Warn);
+        assert_eq!((peer.modifiable.len(), config.intermediaries.len()), (1, 1));
+        assert!(with(true, json!({})).unwrap().peers[0].prins);
+        assert!(with(false, through).is_err(), "an intermediary without withIPX");
+        assert!(with(true, json!({ "intermediary": "ri2.ipx.example" })).is_err());
         assert!(changed(&|f| f["EP_N32"][0]["attributes"]["remoteSeppAddress"] = json!("10.0.0.1")).is_err());
         assert!(
             changed(&|f| f["EP_N32"][0]["id"] = json!("other")).is_err(),

@@ -326,8 +326,10 @@ When an NF lands, move it to "Done" with the commit, and update
   (`nsepp-telescopic`).
 - **Done (step 6, topology hiding):** partners see the PLMN's NFs by
   hidden names only, and none of its addresses and proxies.
-- **Not yet:** PRINS through roaming intermediaries (ADR 0026: only
-  the roaming test through one is left), SNPNs.
+- **Done (step 6, PRINS):** N32-f through roaming intermediaries, which
+  may change what they are allowed to and read what is not encrypted
+  (ADR 0026, `withIPX`).
+- **Not yet:** SNPNs.
 
 ## Analytics
 

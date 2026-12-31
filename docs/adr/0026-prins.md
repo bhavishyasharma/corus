@@ -166,7 +166,8 @@ patches and signs, and misbehaves on request; it is not a product.
 
 ### Managed objects
 
-`withIPX` on `EP_N32`. The rest is vendor data `corus-sepp`: the RIs
+`withIPX` on `EP_N32`: PRINS with that partner. Without an RI of this
+PLMN's (`intermediary`), the partner has the only ones. The rest is vendor data `corus-sepp`: the RIs
 (FQDN, address, trust anchor, certificates for signatures), and for a
 partner its RI, the encryption policy and the RI's modification policy.
 `EP_N32.n32fPolicy` is a string without a defined content, so not used.
@@ -190,7 +191,9 @@ partner its RI, the encryption policy and the RI's modification policy.
    a partner's SEPP its `intermediary`, `modifiable` and
    `partner-modifiable`.
 4. **The roaming test** (AMF, two networks) over PRINS through an RI, as
-   well as over TLS. `withIPX` is accepted from this step on.
+   well as over TLS. `withIPX` is accepted from this step on. **Done**
+   (`nf/amf/tests/visited_network_prins.rs`), with an RI of each PLMN's:
+   neither can read who the UE is.
 
 ## Not done
 
